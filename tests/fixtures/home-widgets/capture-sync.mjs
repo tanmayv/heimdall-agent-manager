@@ -144,7 +144,7 @@ try {
   let desktop;
   for (let i = 0; i < 100; i++) { desktop = await a.api(); if (desktop.body.data.version === 1) break; await wait(25); }
   assert.equal(desktop.status, 200); assert.equal(desktop.etag, '"1"');
-  assert.deepEqual(desktop.body.data.widgets.map(w => w.id), ['activity', 'uptime', 'chains', 'fleet']);
+  assert.deepEqual(desktop.body.data.widgets.map(w => w.id), ['activity', 'uptime', 'chains', 'fleet', 'recall']);
   await b.evaluate('window.dispatchEvent(new Event("focus"))');
   await b.until('document.querySelectorAll(".home-widget-slot")[1]?.dataset.debugId === "home-layout-slot-uptime"', 'second client focus refresh');
   assert.deepEqual(await b.order(), await a.order());
@@ -157,7 +157,7 @@ try {
   for (let i = 0; i < 100; i++) { mobile = await b.api(); if (mobile.body.data.version === 2) break; await wait(25); }
   assert.equal(mobile.body.data.version, 2);
   assert.deepEqual(mobile.body.data.widgets.map(w => w.id), desktop.body.data.widgets.map(w => w.id));
-  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet']);
+  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet', 'recall']);
   assert.equal(mobile.body.data.widgets.find(w => w.id === 'chains').options.mobile_order, 0);
   await b.screenshot('mobile-390-saved-edit');
   await b.click('home-layout-add-menu', true);
@@ -180,7 +180,7 @@ try {
   await b.call('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
   await b.click('home-layout-down-chains', true);
   await b.until('document.querySelector("[data-debug-id=home-layout-error]")?.textContent.includes("could not be saved")', 'offline truthful failure');
-  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet'], 'offline rollback');
+  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet', 'recall'], 'offline rollback');
   assert.deepEqual((await a.api()).body.data, mobile.body.data);
   await b.screenshot('mobile-390-offline-rollback');
   await b.call('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
@@ -199,7 +199,7 @@ try {
   await b.click('home-layout-down-chains', true);
   await b.until('document.querySelector("[data-debug-id=home-layout-error]")?.textContent.includes("changed elsewhere")', 'real stale-save conflict feedback');
   await b.evaluate('window.dispatchEvent(new Event("focus"))');
-  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet'], 'conflict rolls back and retains last confirmed layout');
+  assert.deepEqual(await b.order(), ['chains', 'uptime', 'fleet', 'recall'], 'conflict rolls back and retains last confirmed layout');
   await b.screenshot('mobile-390-conflict');
   await b.click('home-layout-reload', true);
   await b.until('!document.querySelector("[data-debug-id=home-layout-error]") && !document.querySelector("[data-debug-id=home-layout-slot-fleet]")', 'explicit reload reads winner');

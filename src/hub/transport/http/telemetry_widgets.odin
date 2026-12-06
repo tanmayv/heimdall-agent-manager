@@ -2,7 +2,9 @@ package http
 
 import "core:fmt"
 import "core:strconv"
+import "core:strings"
 import "core:time"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
@@ -43,7 +45,25 @@ Telemetry_Recall_Bridge :: struct {
 }
 Telemetry_Recall_Widget :: struct {
 	window_ms: i64,
+	// "Heimdall / Recall" dashboard URL when the operator configured Grafana
+	// (--grafana-url); empty otherwise. The UI adds ?var-bridge=<bridge_id>.
+	grafana_dashboard_url: string,
 	bridges: []Telemetry_Recall_Bridge,
+}
+
+// Must match "uid" in tools/telemetry/hub/grafana/dashboards/recall.json.
+TELEMETRY_RECALL_DASHBOARD_UID :: "heimdall-recall"
+
+// telemetry_grafana_base_url accepts only an absolute http(s) URL without
+// query, fragment, credentials or whitespace, and drops a trailing slash.
+// Anything else disables the link rather than rendering an unsafe href.
+telemetry_grafana_base_url :: proc(value: string) -> string {
+	v := strings.trim_space(value)
+	scheme := len("https://") if strings.has_prefix(v, "https://") else len("http://") if strings.has_prefix(v, "http://") else 0
+	if scheme == 0 || strings.index_any(v, "?#@ \t\r\n\"'<>`\\") >= 0 do return ""
+	for len(v) > scheme && v[len(v) - 1] == '/' do v = v[:len(v) - 1]
+	if len(v) == scheme || v[scheme] == '/' do return ""
+	return v
 }
 
 telemetry_widget_day :: proc(ms: i64) -> string {
@@ -212,7 +232,8 @@ telemetry_recall_widget_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		append(&rows, row)
 	}
 	if requested != "" && len(rows) == 0 do return respond_error(domain.domain_error(.Not_Found, "bridge not found"), req.request_id)
-	return respond_success_typed(Telemetry_Recall_Widget{30 * 60 * 1000, rows[:]}, req.request_id, auth_ctx_server_time(req))
+	dashboard := fmt.tprintf("%s/d/%s", h.grafana_url, TELEMETRY_RECALL_DASHBOARD_UID) if h.grafana_url != "" else ""
+	return respond_success_typed(Telemetry_Recall_Widget{contracts.BRIDGE_TELEMETRY_WINDOW_MS, dashboard, rows[:]}, req.request_id, auth_ctx_server_time(req))
 }
 
 @(private = "file")

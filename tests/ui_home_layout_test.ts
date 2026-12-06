@@ -36,22 +36,22 @@ test('Removing/readding keeps previous slot and width; reorder takes the target 
   layout = setWidgetHidden(layout, 'chains', false);
   assert.deepEqual(layout, defaultHomeLayout());
   layout = moveHomeWidget(layout, 'activity', 'uptime');
-  assert.deepEqual(layout.widgets.map((item) => item.id), ['chains', 'uptime', 'activity', 'fleet']);
+  assert.deepEqual(layout.widgets.map((item) => item.id), ['chains', 'uptime', 'activity', 'fleet', 'recall']);
   assert.equal(layout.widgets[2].width, 2);
   assert.equal(moveHomeWidget(layout, 'fleet', 'fleet'), layout);
 });
 test('Mobile default, reorder/reload and reset retain desktop order and widths', async () => {
   const adapter = createLocalHomeLayoutAdapter(memoryStorage());
   const initial = defaultHomeLayout();
-  assert.deepEqual(visibleHomeWidgets(initial, true).map((item) => item.id), ['uptime', 'chains', 'fleet']);
+  assert.deepEqual(visibleHomeWidgets(initial, true).map((item) => item.id), ['uptime', 'chains', 'fleet', 'recall']);
   const mobileEdit = moveHomeWidget(initial, 'uptime', 'fleet', true);
-  assert.deepEqual(visibleHomeWidgets(mobileEdit, true).map((item) => item.id), ['chains', 'fleet', 'uptime']);
+  assert.deepEqual(visibleHomeWidgets(mobileEdit, true).map((item) => item.id), ['chains', 'fleet', 'uptime', 'recall']);
   assert.deepEqual(mobileEdit.widgets.map(({ id, width }) => ({ id, width })), initial.widgets.map(({ id, width }) => ({ id, width })));
   await adapter.save('mobile-user', mobileEdit, 0);
   const reloaded = await adapter.load('mobile-user');
-  assert.deepEqual(visibleHomeWidgets(reloaded, true).map((item) => item.id), ['chains', 'fleet', 'uptime']);
-  assert.deepEqual(visibleHomeWidgets(reloaded, false).map((item) => item.id), ['activity', 'chains', 'uptime', 'fleet']);
-  assert.deepEqual(visibleHomeWidgets(defaultHomeLayout(), true).map((item) => item.id), ['uptime', 'chains', 'fleet']);
+  assert.deepEqual(visibleHomeWidgets(reloaded, true).map((item) => item.id), ['chains', 'fleet', 'uptime', 'recall']);
+  assert.deepEqual(visibleHomeWidgets(reloaded, false).map((item) => item.id), ['activity', 'chains', 'uptime', 'fleet', 'recall']);
+  assert.deepEqual(visibleHomeWidgets(defaultHomeLayout(), true).map((item) => item.id), ['uptime', 'chains', 'fleet', 'recall']);
 });
 
 test('Local adapter roundtrips versioned per-user layouts, drops unknown/duplicate ids and handles corrupt data', async () => {
@@ -72,7 +72,7 @@ test('Local adapter roundtrips versioned per-user layouts, drops unknown/duplica
   const clean = normalizeHomeLayout(raw);
   assert.equal(clean.widgets.filter((item) => item.id === 'fleet').length, 1);
   assert.deepEqual(clean.widgets[0], { id: 'fleet', width: 2, hidden: true });
-  assert.equal(clean.widgets.length, 4);
+  assert.equal(clean.widgets.length, 5);
 });
 test('Session debounces for 500ms after the final edit and flushes navigation edits', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -183,7 +183,7 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
   const { act } = await import('react');
   const { HomeDashboard } = await import('../src/ui/components/home/HomePage.tsx');
   const { WidgetHeading } = await import('../src/ui/components/home/WidgetShared.tsx');
-  const widgets = Object.fromEntries(['activity', 'chains', 'uptime', 'fleet'].map((id) => [id,
+  const widgets = Object.fromEntries(['activity', 'chains', 'uptime', 'fleet', 'recall'].map((id) => [id,
     React.createElement('section', { 'data-debug-id': 'test-widget-' + id }, React.createElement(WidgetHeading, { id: id + '-title', title: id }), React.createElement('input', { 'data-debug-id': 'test-control-' + id })),
   ]));
   const storage = memoryStorage();
@@ -208,16 +208,16 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
     await act(async () => get('home-layout-earlier-chains').dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
     assert.equal(doc.activeElement, get('home-layout-later-chains'));
     await act(async () => (doc.activeElement as HTMLElement).click());
-    assert.deepEqual(order(), ['activity', 'uptime', 'chains', 'fleet']);
+    assert.deepEqual(order(), ['activity', 'uptime', 'chains', 'fleet', 'recall']);
     assert.equal(doc.activeElement, get('home-layout-handle-chains'));
     await click('home-layout-handle-chains'); await click('home-layout-width-chains');
     assert.equal(get('home-layout-slot-chains').getAttribute('data-stored-width'), '2');
     await click('home-layout-remove-uptime');
     assert.equal(get('home-layout-slot-uptime'), null);
     await click('home-layout-add-uptime');
-    assert.deepEqual(order(), ['activity', 'uptime', 'chains', 'fleet']);
+    assert.deepEqual(order(), ['activity', 'uptime', 'chains', 'fleet', 'recall']);
     await click('home-layout-add-menu');
-    assert.equal(doc.querySelectorAll('[role="menuitemcheckbox"]').length, 4);
+    assert.equal(doc.querySelectorAll('[role="menuitemcheckbox"]').length, 5);
     assert.match(doc.querySelector('[role="menu"]')!.textContent!, /Daily heatmap of tasks, chains, agents and bridges/);
     await click('home-layout-toggle-activity');
     assert.equal(get('home-layout-slot-activity'), null);
@@ -233,36 +233,38 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
     await drag('home-layout-slot-uptime', 'dragover');
     assert.ok(get('home-layout-slot-uptime').classList.contains('is-drop-target'));
     await drag('home-layout-slot-uptime', 'drop');
-    assert.deepEqual(order(), ['fleet', 'uptime', 'chains']);
+    assert.deepEqual(order(), ['fleet', 'uptime', 'chains', 'recall']);
     assert.equal(doc.querySelector('.is-dragging'), null);
     // Fixture navigation flushes Alice's per-user local adapter; Bob gets defaults.
     await render('bob');
-    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet']);
+    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet', 'recall']);
     await render('alice');
-    assert.deepEqual(order(), ['fleet', 'uptime', 'chains']);
+    assert.deepEqual(order(), ['fleet', 'uptime', 'chains', 'recall']);
     await click('home-layout-edit');
     await click('home-layout-add-activity');
     await click('home-layout-handle-fleet'); await click('home-layout-reset-fleet');
-    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet']);
+    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet', 'recall']);
     await act(async () => { mobile = true; mediaListeners.forEach((fn) => fn()); });
     assert.equal(get('home-layout-slot-activity'), null);
-    assert.deepEqual(order(), ['uptime', 'chains', 'fleet']);
+    assert.deepEqual(order(), ['uptime', 'chains', 'fleet', 'recall']);
     assert.equal(get('home-layout-handle-uptime'), null);
     assert.equal(doc.querySelector('[draggable="true"]'), null);
     assert.equal((get('home-layout-up-uptime') as HTMLButtonElement).disabled, true);
-    assert.equal((get('home-layout-down-fleet') as HTMLButtonElement).disabled, true);
+    assert.equal((get('home-layout-down-recall') as HTMLButtonElement).disabled, true);
     assert.equal(get('home-layout-up-chains').getAttribute('aria-label'), 'Move Task chains widget up');
     get('home-layout-down-uptime').focus();
     await click('home-layout-down-uptime');
-    assert.deepEqual(order(), ['chains', 'uptime', 'fleet']);
+    assert.deepEqual(order(), ['chains', 'uptime', 'fleet', 'recall']);
     assert.ok(doc.activeElement === get('home-layout-down-uptime'), 'retain activated arrow focus after moving');
-    assert.equal(get('home-layout-announcement').textContent, 'Uptime moved to position 2 of 3.');
+    assert.equal(get('home-layout-announcement').textContent, 'Uptime moved to position 2 of 4.');
     await click('home-layout-down-uptime');
-    assert.deepEqual(order(), ['chains', 'fleet', 'uptime']);
+    assert.deepEqual(order(), ['chains', 'fleet', 'uptime', 'recall']);
+    await click('home-layout-down-uptime');
+    assert.deepEqual(order(), ['chains', 'fleet', 'recall', 'uptime']);
     assert.ok(doc.activeElement === get('home-layout-up-uptime'), 'focus enabled sibling at the boundary');
-    await click('home-layout-up-uptime');
+    await click('home-layout-up-uptime'); await click('home-layout-up-uptime');
     await render('bob'); await render('alice');
-    assert.deepEqual(order(), ['chains', 'uptime', 'fleet']);
+    assert.deepEqual(order(), ['chains', 'uptime', 'fleet', 'recall']);
     await click('home-layout-edit');
     await click('home-layout-options-chains');
     assert.ok(get('home-layout-actions-sheet-chains')?.matches('[role="dialog"][aria-modal="true"]'));
@@ -276,7 +278,7 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
     await click('home-layout-add-menu');
     assert.ok(get('home-layout-add-sheet')?.matches('[role="dialog"][aria-modal="true"]'));
     assert.equal(get('home-layout-add-menu').getAttribute('aria-haspopup'), 'dialog');
-    assert.equal(doc.querySelectorAll('[role="menuitemcheckbox"]').length, 3);
+    assert.equal(doc.querySelectorAll('[role="menuitemcheckbox"]').length, 4);
     assert.equal(get('home-layout-toggle-activity'), null);
     assert.ok(get('home-layout-add-sheet').contains(doc.activeElement));
     assert.equal(doc.body.style.overflow, 'hidden');
@@ -310,9 +312,9 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
     assert.equal(get('home-layout-add-menu').getAttribute('aria-expanded'), 'false');
     await finishSheetExit();
     await render('bob'); await render('alice');
-    assert.deepEqual(order(), ['chains', 'uptime', 'fleet'], 'remove/add persists with mobile order');
+    assert.deepEqual(order(), ['chains', 'uptime', 'fleet', 'recall'], 'remove/add persists with mobile order');
     await act(async () => { mobile = false; mediaListeners.forEach((fn) => fn()); });
-    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet'], 'mobile reorder preserves desktop order');
+    assert.deepEqual(order(), ['activity', 'chains', 'uptime', 'fleet', 'recall'], 'mobile reorder preserves desktop order');
     await act(async () => { mobile = true; mediaListeners.forEach((fn) => fn()); });
     await click('home-layout-edit');
     await click('home-layout-options-chains');
@@ -331,11 +333,11 @@ test('Dashboard edit controls: keyboard menu reorder/width, removal, checkbox me
     assert.equal(doc.activeElement, get('home-layout-edit'));
     await click('home-layout-edit');
     await click('home-layout-options-chains'); await click('home-layout-reset-chains');
-    assert.deepEqual(order(), ['uptime', 'chains', 'fleet']);
-    for (const id of ['uptime', 'chains', 'fleet']) await click('home-layout-remove-' + id);
+    assert.deepEqual(order(), ['uptime', 'chains', 'fleet', 'recall']);
+    for (const id of ['uptime', 'chains', 'fleet', 'recall']) await click('home-layout-remove-' + id);
     assert.match(get('home-layout-empty').textContent!, /No widgets on your home page/);
     await click('home-layout-add-all');
-    assert.equal(order().length, 3);
+    assert.equal(order().length, 4);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

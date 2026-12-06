@@ -6,8 +6,8 @@ import "core:encoding/json"
 HOME_LAYOUT_MAX_BYTES :: 32 * 1024
 HOME_LAYOUT_MAX_OPTIONS_BYTES :: 8 * 1024
 HOME_LAYOUT_MAX_VERSION :: 9_007_199_254_740_991 // JavaScript Number.MAX_SAFE_INTEGER
-HOME_LAYOUT_WIDGET_IDS :: [4]string{"activity", "chains", "uptime", "fleet"}
-HOME_LAYOUT_WIDGET_WIDTHS :: [4]int{2, 1, 1, 2}
+HOME_LAYOUT_WIDGET_IDS :: [5]string{"activity", "chains", "uptime", "fleet", "recall"}
+HOME_LAYOUT_WIDGET_WIDTHS :: [5]int{2, 1, 1, 2, 2}
 
 Home_Widget_Layout :: struct {
 	id: string,
@@ -72,8 +72,8 @@ home_layout_parse :: proc(payload: string, strict: bool) -> (Home_Layout, Domain
 	version, version_ok := home_layout_integer(root["version"])
 	items, array_ok := root["widgets"].(json.Array)
 	if !version_ok || !array_ok || len(items) > 64 do return {}, invalid
-	widgets := make([dynamic]Home_Widget_Layout, 0, 4, context.temp_allocator)
-	seen: [4]bool
+	widgets := make([dynamic]Home_Widget_Layout, 0, len(HOME_LAYOUT_WIDGET_IDS), context.temp_allocator)
+	seen: [len(HOME_LAYOUT_WIDGET_IDS)]bool
 	for raw in items {
 		item, item_ok := raw.(json.Object)
 		if !item_ok {

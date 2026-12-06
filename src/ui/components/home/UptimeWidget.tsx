@@ -1,19 +1,21 @@
 import { Text, Link } from '@ui';
 import { useGetHomeUptimeQuery } from '../../api/endpoints/home';
-import { loadMockUptime } from './homeWidgetFixtures';
 import { dateFromKey, type UptimeData, type UptimeDay, type WidgetLoader, type WidgetResource } from './widgetData';
+
+// Without a custom loader the endpoint resource is supplied, so this loader never runs.
+const noLoader: WidgetLoader<UptimeData> = async () => { throw new Error('Unable to load uptime'); };
 import { Legend, useWidgetData, WidgetHeading, WidgetStat, WidgetState } from './WidgetShared';
 
 export function uptimeDayLabel(day: UptimeDay): string {
   const date = dateFromKey(day.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
   const minutes = Math.round(day.downSeconds / 60);
   const duration = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
-  return `${date}: ${day.state === 'none' ? 'Not enrolled yet' : day.state === 'up' ? 'Up all day' : `Down ${duration}`}`;
+  return `${date}: ${day.state === 'none' ? 'No record' : day.state === 'up' ? 'Up all day' : `Down ${duration}`}`;
 }
 export function UptimeWidget({ resource: supplied, load }: { resource?: WidgetResource<UptimeData>; load?: WidgetLoader<UptimeData> } = {}) {
   const query = useGetHomeUptimeQuery(undefined, { skip: Boolean(supplied || load) });
   const endpointResource: WidgetResource<UptimeData> = query.isError ? { status: 'error', message: 'Unable to load uptime' } : query.data ? { status: 'ready', data: query.data } : { status: 'loading' };
-  const custom = useWidgetData(load || loadMockUptime, supplied || (load ? undefined : endpointResource));
+  const custom = useWidgetData(load || noLoader, supplied || (load ? undefined : endpointResource));
   const { resource } = custom;
   const retry = load ? custom.retry : () => { void query.refetch(); };
   const data = resource.status === 'ready' ? resource.data : undefined;
@@ -28,9 +30,9 @@ export function UptimeWidget({ resource: supplied, load }: { resource?: WidgetRe
             <div className="home-uptime-strip" role="img" aria-label={`${bridge.label}: ${bridge.uptimePercent}% uptime over 30 days, ${bridge.incidents} incidents.`}>
               {bridge.days.map((day) => <span key={day.date} tabIndex={0} data-debug-id={`home-uptime-day-${bridge.id}-${day.date}`} className={`home-uptime-bar home-uptime-${day.state}`} aria-label={uptimeDayLabel(day)} data-tooltip={uptimeDayLabel(day)}><span className="home-bar-tooltip" aria-hidden="true">{uptimeDayLabel(day)}</span></span>)}
             </div>
-            <div className="home-row"><Text role="caption" tone="muted"><i className={`home-presence-dot ${bridge.online ? 'is-online' : ''}`} />{bridge.online ? `Connected ${bridge.connectedFor}` : 'Disconnected'}</Text><Text role="caption" tone="muted">{bridge.incidents ? `${bridge.incidents} incident${bridge.incidents === 1 ? '' : 's'}` : 'No incidents'}</Text></div>
+            <div className="home-row"><Text role="caption" tone="muted"><i className={`home-presence-dot ${bridge.online ? 'is-online' : ''}`} />{bridge.online ? bridge.connectedFor ? `Connected ${bridge.connectedFor}` : 'Connected' : 'Disconnected'}</Text><Text role="caption" tone="muted">{bridge.incidents ? `${bridge.incidents} incident${bridge.incidents === 1 ? '' : 's'}` : 'No incidents'}</Text></div>
           </div>)}
-          <footer className="home-widget-footer"><Legend items={[{ label: 'Up', tone: 'success' }, { label: 'Partly down', tone: 'warning' }, { label: 'Down', tone: 'danger' }]} /><Text role="caption" tone="muted">30 days ago → today</Text></footer>
+          <footer className="home-widget-footer"><Legend items={[{ label: 'Up', tone: 'success' }, { label: 'Partly down', tone: 'warning' }, { label: 'Down', tone: 'danger' }, { label: 'No record', tone: 'border-subtle' }]} /><Text role="caption" tone="muted">Last 30 days, UTC</Text></footer>
         </>}
     </div>
   </section>;

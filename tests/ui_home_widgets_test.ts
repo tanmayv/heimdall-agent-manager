@@ -6,8 +6,10 @@ import './ui_home_task_chains_test.ts';
 import { makeVaultStore } from './helpers/vaultEndpointHarness.ts';
 import {
   activeWidgetChains, activityLevel, chainProgress, chainWidgetPage, summarizeActivity, activityFromWire, uptimeFromWire, fleetFromWire,
+  recallFromWire, recallQuantile, recallStatus,
 } from '../src/ui/components/home/widgetData.ts';
-import { loadMockFleet, mockActivity, mockUptime, activityFixture, uptimeFixture, fleetFixture } from '../src/ui/components/home/homeWidgetFixtures.ts';
+import { loadMockFleet, mockActivity, mockUptime, activityFixture, uptimeFixture, fleetFixture, recallFixture } from './fixtures/home-widgets/homeWidgetFixtures.ts';
+import type { ActivityMetric } from '../src/ui/components/home/widgetData.ts';
 
 test('Activity fixture covers 53 Sunday–Saturday weeks and reproduces the design summary', () => {
   const data = mockActivity('tasks_completed', new Date(2026, 10, 25, 12));
@@ -66,9 +68,15 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
   globalThis.fetch = async (input: any) => {
     const url = String(input?.url ?? input);
     let data: any = {};
-    if (url.includes('/task-chains?')) data = Array.from({ length: 9 }, (_, index) => ({
+    if (url.includes('/me/widgets/activity')) data = activityFixture(new URL(url, 'http://localhost').searchParams.get('metric') as ActivityMetric);
+    else if (url.includes('/me/widgets/uptime')) data = uptimeFixture();
+    else if (url.includes('/me/widgets/recall')) data = recallFixture('live', Date.now());
+    else if (/\/bridges$/.test(url)) data = fleetFixture().bridges;
+    else if (url.includes('/task-chains?')) data = Array.from({ length: 9 }, (_, index) => ({
       chain_id: 'chain-' + index, title: 'Chain ' + index, status: index === 8 ? 'completed' : index === 7 ? 'archived' : 'active',
       updated_at: '2026-11-' + (10 + index), task_count: 4, completed_task_count: 1,
+      // The list's delivery rollup carries the per-state counts the cards show.
+      task_counts_by_state: { done: 1, in_review: 1, in_progress: 1, ready: 1 },
     }));
     else if (/\/task-chains\/chain-\d/.test(url)) data = { chain_id: url.match(/\/task-chains\/(chain-\d+)/)![1], members: [], tasks: [{ task_id: 'a', state: 'done' }, { task_id: 'b', state: 'in_review' }, { task_id: 'c', state: 'in_progress' }, { task_id: 'd', state: 'ready' }] };
     const text = JSON.stringify({ data });
@@ -81,6 +89,7 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
   const { UptimeWidget } = await import('../src/ui/components/home/UptimeWidget.tsx');
   const { FleetWidget } = await import('../src/ui/components/home/FleetWidget.tsx');
   const { TaskChainsWidget } = await import('../src/ui/components/home/TaskChainsWidget.tsx');
+  const { RecallWidget } = await import('../src/ui/components/home/RecallWidget.tsx');
   const { HomeHeader } = await import('../src/ui/components/home/HomePage.tsx');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
   const store = await makeVaultStore();
@@ -98,7 +107,17 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     await render(React.createElement(React.Fragment, null,
       React.createElement(HomeHeader, { editing: false, onEdit: () => edits++ }),
       React.createElement(ActivityWidget), React.createElement(UptimeWidget), React.createElement(FleetWidget, { resource: { status: 'ready', data: fleetFromWire(fleetFixture()) } }), React.createElement(TaskChainsWidget),
+      React.createElement(RecallWidget),
     ));
+    // Recall reads /me/widgets/recall and labels bridges from /bridges.
+    const recall = get('home-widget-recall');
+    assert.equal(get('home-recall-status').textContent, 'Ready');
+    assert.match(recall.textContent!, /Semantic share/);
+    assert.match(recall.textContent!, /Updated \d+ min ago, 30-minute windows/);
+    assert.equal(get('home-recall-grafana').getAttribute('href'), 'https://grafana.example.net/d/heimdall-recall?var-bridge=mock-bridge-0');
+    assert.equal(get('home-recall-grafana').getAttribute('rel'), 'noopener noreferrer');
+    assert.ok(get('home-recall-sparkline'));
+    assert.match(get('home-recall-bridge').textContent!, /riverwood/);
     assert.equal(get('home-new-shell').getAttribute('href'), '#/new?intent=shell');
     assert.equal(get('home-new-conversation').getAttribute('href'), '#/new?intent=agent');
     await click('home-layout-edit'); assert.equal(edits, 1);
@@ -167,6 +186,24 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     assert.match(get('home-widget-uptime').textContent!, /No bridges yet/);
     assert.match(get('home-widget-fleet').textContent!, /No bridges yet/);
 
+    // Recall states: opted out (with a settings link), waiting, empty and error.
+    const labels = { 'mock-bridge-0': 'riverwood', 'mock-bridge-1': 'dawnstar' };
+    const now = Date.UTC(2026, 11, 6, 9, 12);
+    await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: recallFromWire(recallFixture('opted-out', now), labels) }, now }));
+    assert.match(get('home-widget-recall').textContent!, /Telemetry is off for this bridge/);
+    assert.equal(get('home-recall-settings-link').getAttribute('href'), '#/settings/bridges?bridge=mock-bridge-0');
+    assert.equal(get('home-recall-grafana'), null, 'no Grafana link without telemetry');
+    await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: recallFromWire(recallFixture('waiting', now), labels) }, now }));
+    assert.match(get('home-widget-recall').textContent!, /Waiting for the first 30-minute window/);
+    await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: recallFromWire(recallFixture('empty', now), labels) }, now }));
+    assert.match(get('home-widget-recall').textContent!, /No bridges yet/);
+    await render(React.createElement(RecallWidget, { resource: { status: 'error', message: 'Unable to load recall health' }, now }));
+    assert.match(get('home-widget-recall').textContent!, /Unable to load recall health/);
+    const noGrafana = recallFromWire({ ...recallFixture('live', now), grafana_dashboard_url: '' }, labels);
+    await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: noGrafana }, now }));
+    assert.equal(get('home-recall-grafana'), null, 'no Grafana link unless configured');
+    assert.match(get('home-recall-updated').textContent!, /Updated 12 min ago/);
+
     let attempts = 0;
     await render(React.createElement(FleetWidget, { load: async () => { if (++attempts === 1) throw new Error('Fleet unavailable'); return []; } }));
     assert.match(get('home-widget-fleet').textContent!, /Fleet unavailable/);
@@ -193,10 +230,46 @@ test('Wire-shaped fixtures round-trip sparse days, summary names and bridge sett
   assert.equal(activityFromWire(activity).summary.total, 834);
   const uptime = uptimeFixture(today);
   assert.equal(uptime.fleet.uptime_pct, 98.79);
-  assert.equal(uptime.bridges[0].days.length, 1);
+  assert.equal(uptime.bridges[0].days.length, 30);
   assert.equal(uptimeFromWire(uptime, today).bridges[0].days.length, 30);
+  // Hub shape: UTC day keys, unobserved days stay unknown, empty connected_since is not NaN.
+  const hub = uptimeFromWire({ tz: 'UTC', window_days: 2, fleet: { connected: 1, total: 1, uptime_pct: 100 },
+    bridges: [{ bridge_id: 'b', label: 'b', status: 'online', connected_since: '', uptime_pct: 100, incidents: 0, days: [{ date: '2026-12-06', down_s: 0, state: 'up' }] }] }, new Date(Date.UTC(2026, 11, 6, 23, 30)));
+  assert.deepEqual(hub.bridges[0].days.map((day) => [day.date, day.state]), [['2026-12-05', 'none'], ['2026-12-06', 'up']]);
+  assert.equal(hub.bridges[0].connectedFor, '');
   const fleet = fleetFixture();
   assert.equal(fleet.defaults['mock-bridge-0'].provider, 'claude');
   assert.equal(fleet.overrides['mock-bridge-0'][0].agent_id, 'mock-worker');
   assert.equal(fleetFromWire(fleet)[0].overrides[0].agent, 'Worker');
+});
+
+test('Recall p50/p95 match the Hub estimate and the status never averages worker states', () => {
+  // Same cases as http.test_telemetry_histogram_quantile (contracts.telemetry_histogram_quantile).
+  const row = { count: 10, min: 2, max: 40, buckets: [0, 2, 6, 2, 0, 0, 0, 0] };
+  assert.equal(recallQuantile(row, 0.5), 12.5);
+  assert.equal(recallQuantile(row, 0.95), 40);
+  assert.equal(recallQuantile({ count: 4, min: 0.2, max: 0.9, buckets: [4, 0, 0, 0, 0, 0, 0, 0] }, 0.5), 0.5);
+  assert.equal(recallQuantile({ count: 2, min: 1200, max: 3800, buckets: [0, 0, 0, 0, 0, 0, 0, 2] }, 0.5), 2400);
+  assert.equal(recallQuantile({ count: 0, min: 0, max: 0, buckets: [] }, 0.5), null);
+  assert.deepEqual([[2, 2], [1, 2], [0, 0], [2, 3], [0, 1]].map(([min, max]) => recallStatus({ min, max })), ['ready', 'warming', 'off', 'unavailable', 'warming']);
+});
+
+test('Recall wire adapter keeps the latest window, gaps and opted-out bridges', () => {
+  const now = Date.UTC(2026, 11, 6, 9, 12);
+  const data = recallFromWire(recallFixture('live', now), { 'mock-bridge-0': 'riverwood' });
+  assert.equal(data.grafanaUrl, 'https://grafana.example.net/d/heimdall-recall');
+  const [live, off] = data.bridges;
+  assert.equal(live.label, 'riverwood');
+  assert.equal(off.label, 'mock-bridge-1', 'falls back to the id without a label');
+  assert.equal(live.series.length, 48);
+  assert.equal(live.updatedAt, Date.UTC(2026, 11, 6, 9, 0));
+  assert.equal(live.latest!.status, 'ready');
+  assert.equal(live.latest!.docs, 1859);
+  assert.equal(live.latest!.workerBytes, 431_000_000);
+  assert.ok(live.latest!.semanticShare! > 0.5 && live.latest!.semanticShare! < 0.65);
+  assert.equal(live.series[20].p95, null, 'a window without queries has no latency');
+  assert.equal(live.series[20].queries, 0);
+  assert.equal(off.enabled, false);
+  assert.equal(off.latest, null);
+  assert.equal(recallFromWire({ window_ms: 1800000, grafana_dashboard_url: '', bridges: [{ bridge_id: 'x', telemetry_enabled: true, windows: null }] }).bridges[0].updatedAt, null);
 });

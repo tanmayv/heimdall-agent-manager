@@ -21,6 +21,7 @@ bridge_telemetry_effective :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -
 }
 
 bridge_telemetry_apply_preference :: proc(h: ^Bridge_Handlers, bridge_id: string, enabled: bool) {
+	if !enabled do project_service.fleet_metrics_clear_telemetry(bridge_id)
 	if h.bridge_runtime_registry == nil do return
 	project_service.bridge_runtime_registry_set_telemetry_enabled(h.bridge_runtime_registry, bridge_id, enabled)
 	if !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge_id) do return
@@ -83,7 +84,10 @@ bridge_telemetry_receive :: proc(h: ^Bridge_Handlers, connection: ^project_servi
 	if err != nil do return false
 	// The repository rechecks the current persistent consent atomically with
 	// insertion so a concurrent opt-out cannot race and resurrect samples.
-	return h.telemetry.ingest(h.telemetry.ctx, bridge_id, batch.window_start_ms, string(raw))
+	if !h.telemetry.ingest(h.telemetry.ctx, bridge_id, batch.window_start_ms, string(raw)) do return false
+	// /metrics shows only a window the store accepted (one per window per bridge).
+	project_service.fleet_metrics_apply_telemetry(bridge_id, batch.window_start_ms, batch.rows)
+	return true
 }
 
 Telemetry_Default_Body :: struct {

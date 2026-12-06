@@ -2,7 +2,6 @@ import { useCallback, useState } from 'react';
 import { Button, Text } from '@ui';
 import { WidgetTitle } from './WidgetLayoutChrome';
 import { useGetHomeActivityQuery } from '../../api/endpoints/home';
-import { loadMockActivity } from './homeWidgetFixtures';
 import { ACTIVITY_METRICS, activityLevel, dateFromKey, type ActivityData, type ActivityMetric, type WidgetResource } from './widgetData';
 import { useWidgetData, WidgetState, WidgetStat } from './WidgetShared';
 
@@ -13,7 +12,8 @@ export interface ActivityWidgetProps {
 export function ActivityWidget({ resource: supplied, load }: ActivityWidgetProps = {}) {
   const [metric, setMetric] = useState<ActivityMetric>('tasks_completed');
   const query = useGetHomeActivityQuery(metric, { skip: Boolean(supplied || load) });
-  const loader = useCallback((signal: AbortSignal) => (load || loadMockActivity)(metric, signal), [load, metric]);
+  // Without a custom loader the endpoint resource is supplied, so this loader never runs.
+  const loader = useCallback((signal: AbortSignal) => load ? load(metric, signal) : Promise.reject(new Error('Unable to load activity')), [load, metric]);
   const endpointResource: WidgetResource<ActivityData> = query.isError ? { status: 'error', message: 'Unable to load activity' } : query.currentData ? { status: 'ready', data: query.currentData } : { status: 'loading' };
   const custom = useWidgetData(loader, supplied || (load ? undefined : endpointResource));
   const { resource } = custom;

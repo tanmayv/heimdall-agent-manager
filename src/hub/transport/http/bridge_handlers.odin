@@ -50,6 +50,9 @@ import bots "odin_test:hub/service/bots"
 Bridge_Handlers :: struct {
 	work_delivery: ^work_delivery.Service,
 	telemetry: iface.Telemetry_Store,
+	// Optional Grafana base URL (--grafana-url); the Recall widget links to the
+	// "Heimdall / Recall" dashboard under it. Empty hides the link.
+	grafana_url: string,
 	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,

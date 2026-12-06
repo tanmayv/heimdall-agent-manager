@@ -10,9 +10,10 @@ import ActivityWidget from '../../../src/ui/components/home/ActivityWidget';
 import TaskChainsWidget from '../../../src/ui/components/home/TaskChainsWidget';
 import UptimeWidget from '../../../src/ui/components/home/UptimeWidget';
 import FleetWidget from '../../../src/ui/components/home/FleetWidget';
+import RecallWidget from '../../../src/ui/components/home/RecallWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
-import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture } from '../../../src/ui/components/home/homeWidgetFixtures';
-import { summarizeActivity, fleetFromWire } from '../../../src/ui/components/home/widgetData';
+import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, type RecallFixtureState } from './homeWidgetFixtures';
+import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
 import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
 import { createLocalHomeLayoutAdapter, HomeLayoutConflict } from '../../../src/ui/components/home/homeLayout';
 import '../../../src/ui/styles.css';
@@ -23,6 +24,10 @@ const params = new URLSearchParams(location.search);
 // contacting a Hub or restarting a live instance.
 const fixtureFleet = fleetFromWire(fleetFixture());
 const fleetState = params.get('fleet-state') || 'normal';
+// /me/widgets/* state for the Activity, Uptime and Recall widgets: live | opted-out | empty | waiting | error.
+const widgetState = params.get('widget-state') || 'live';
+/** Pinned clock so "Updated ..." reads the same in every capture. */
+const RECALL_NOW = Date.UTC(2026, 11, 6, 9, 12);
 let fixtureUser = 'home-visual-fixture';
 const visualLayout = createLocalHomeLayoutAdapter(localStorage);
 setExpectedUserId(fixtureUser);
@@ -62,6 +67,15 @@ window.fetch = async (input, init) => {
     const detail = chainDetailFixture(id);
     data = { ...detail, members: detail.members.map((member) => ({ ...member, agent_instance_id: 'fixture-coordinator-' + id })), tasks: detail.tasks.map((task, i) => ({ ...task, task_id: id + '-task-' + i, chain_id: id })) };
   }
+  else if (path.startsWith('/api/v1/me/widgets/') && widgetState === 'error') return new Response(JSON.stringify({ error: { message: 'Controlled widget failure' } }), { status: 503 });
+  else if (path === '/api/v1/me/widgets/activity') {
+    const metric = (url.searchParams.get('metric') || 'tasks_completed') as ActivityMetric;
+    const live = activityFixture(metric);
+    // Activity is Hub-owned, so a bridge telemetry opt-out does not change it.
+    data = widgetState === 'empty' ? { ...live, days: [], summary: { ...(live.kind === 'counter' ? { total: 0 } : { avg: 0 }), best: { date: live.to, value: 0 }, active_days: 0, streak_days: 0 } } : live;
+  }
+  else if (path === '/api/v1/me/widgets/uptime') data = widgetState === 'empty' ? { tz: 'UTC', window_days: 30, fleet: { connected: 0, total: 0, uptime_pct: 0 }, bridges: [] } : uptimeFixture();
+  else if (path === '/api/v1/me/widgets/recall') data = recallFixture((widgetState === 'error' ? 'live' : widgetState) as RecallFixtureState, RECALL_NOW);
   else if (path === '/api/v1/bridges') data = fleetFixture().bridges;
   else if (path === '/api/v1/agents') data = [...new Map(fixtureFleet.flatMap((b) => b.availableAgents || []).map((a) => [a.agent_id, { ...a, state: 'active' }])).values()];
   else if (path.endsWith('/provider-status')) data = { providers: [
@@ -101,6 +115,21 @@ function SheetProbes() {
       options={[{ value: 'blocked', label: 'Unavailable choice', disabled: true }]} />
   </section>;
 }
+/**
+ * The three /me/widgets/* widgets for one ?widget-state, through the production
+ * endpoints and adapters. Phones hide Activity by design; ?show-activity forces
+ * it visible so its states can be reviewed at 390px too.
+ */
+function WidgetMatrix() {
+  return <div className="home-dashboard" data-debug-id="home-widget-matrix" data-widget-state={widgetState}>
+    {params.has('show-activity') && <style>{'.home-activity{display:block!important}'}</style>}
+    <div className="home-widget-grid">
+      <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><ActivityWidget /></div>
+      <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><UptimeWidget /></div>
+      <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><RecallWidget now={RECALL_NOW} /></div>
+    </div>
+  </div>;
+}
 const fixtureRoot = createRoot(document.getElementById('root')!);
 function renderFixture(user: string | null = fixtureUser) {
   fixtureRoot.render(user === null ? null : <Provider store={store}><div className="fixture-shell"><aside className="fixture-sidebar">Ninjy</aside><main className="fixture-main">
@@ -110,7 +139,8 @@ function renderFixture(user: string | null = fixtureUser) {
       chains: <TaskChainsWidget resource={{ status: 'ready', data: [] }} />,
       uptime: <UptimeWidget resource={{ status: 'ready', data: { connected: 0, total: 0, uptimePercent: 0, bridges: [] } }} />,
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
-    }} /> : <HomePage />}
+      recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
+    }} /> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}
 </main></div></Provider>);

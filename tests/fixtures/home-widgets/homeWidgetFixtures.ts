@@ -1,6 +1,7 @@
-import { localDate, summarizeActivity, fleetFromWire, type ActivityData, type ActivityMetric, type ActivityDay, type UptimeData, type FleetBridge, type WidgetLoader, type ActivityWire, type UptimeWire, type FleetWire, type HomeChainPage, type HomeChainDetail } from './widgetData';
+import { localDate, summarizeActivity, fleetFromWire, type ActivityData, type ActivityMetric, type ActivityDay, type UptimeData, type FleetBridge, type WidgetLoader, type ActivityWire, type UptimeWire, type FleetWire, type HomeChainPage, type HomeChainDetail, type RecallWire, type RecallRowWire } from '../../../src/ui/components/home/widgetData';
 
-/** Deterministic local-day fixture. Replace this loader when Activity ships its API. */
+/** Test-only fixtures: production widgets read /api/v1/me/widgets/* (src/ui/api/endpoints/home.ts). */
+/** Deterministic local-day fixture. */
 export function mockActivity(metric: ActivityMetric, today = new Date()): ActivityData {
   const end = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12);
   end.setDate(end.getDate() + 6 - end.getDay());
@@ -73,7 +74,8 @@ export function uptimeFixture(today = new Date()): UptimeWire {
       bridge_id: bridge.id, label: bridge.label, status: bridge.online ? 'online' : 'offline',
       connected_since: new Date(today.getTime() - ({ '4d 3h': 99, '12d 6h': 294, '21d 9h': 513 }[bridge.connectedFor] || 0) * 3600000).toISOString(),
       uptime_pct: bridge.uptimePercent, incidents: bridge.incidents,
-      days: bridge.days.filter((day) => day.state !== 'up').map((day) => ({ date: day.date, down_s: day.downSeconds, state: day.state })),
+      // Like the Hub, every day in the window is present.
+      days: bridge.days.map((day) => ({ date: day.date, down_s: day.downSeconds, state: day.state })),
     })),
   };
 }
@@ -123,3 +125,44 @@ export function chainDetailFixture(id: string): HomeChainDetail {
 }
 
 export const loadMockFleet: WidgetLoader<FleetBridge[]> = async () => fleetFromWire(fleetFixture());
+
+export type RecallFixtureState = 'live' | 'opted-out' | 'empty' | 'waiting';
+/**
+ * Wire-shaped /me/widgets/recall fixture: 48 half-hour windows for an opted-in bridge.
+ * `now` pins the latest window so "Updated ..." is stable in screenshots.
+ */
+export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC(2026, 11, 6, 9, 12)): RecallWire {
+  const windowMs = 30 * 60 * 1000;
+  const lastStart = now - now % windowMs - windowMs;
+  const bridges = [
+    { bridge_id: 'mock-bridge-0', enabled: state !== 'opted-out' },
+    { bridge_id: 'mock-bridge-1', enabled: false },
+  ];
+  const rows = (i: number): RecallRowWire[] => {
+    const quiet = i === 20 || i === 21; // overnight: no queries, so the line breaks
+    const recall = quiet ? 0 : 6 + (i * 7) % 11;
+    const search = quiet ? 0 : 2 + (i * 3) % 4;
+    const slow = i % 9 === 0 ? 1 : 0;
+    const histogram = (count: number): number[] => count ? [0, 1, count - 3 - slow, 2, slow, 0, 0, 0] : [];
+    const out: RecallRowWire[] = [];
+    if (recall) out.push({ metric: 'recall.latency_ms', count: recall, sum: recall * 14, min: 3, max: slow ? 88 : 42, buckets: histogram(recall) });
+    if (search) out.push({ metric: 'recall.search_latency_ms', count: search, sum: search * 9, min: 2, max: 30, buckets: [0, 1, search - 1, 0, 0, 0, 0, 0] });
+    if (recall + search) out.push({ metric: 'recall.query_count', count: recall + search, sum: recall + search, min: 1, max: 1 });
+    if (recall) out.push({ metric: 'recall.semantic_count', count: Math.round((recall + search) * 0.58), sum: Math.round((recall + search) * 0.58), min: 1, max: 1 });
+    if (i % 4 === 0) out.push({ metric: 'recall.hint_fired_count', count: 3, sum: 3, min: 1, max: 1 });
+    if (i % 8 === 0) out.push({ metric: 'recall.hint_cited_count', count: 1, sum: 1, min: 1, max: 1 });
+    out.push({ metric: 'recall.index_docs', count: 40, sum: 40 * (1812 + i), min: 1812 + i, max: 1812 + i });
+    out.push({ metric: 'recall.index_vectors', count: 40, sum: 40 * (1640 + i), min: 1640 + i, max: 1640 + i });
+    out.push({ metric: 'recall.worker_rss_bytes', count: 40, sum: 40 * 431_000_000, min: 431_000_000, max: 431_000_000 });
+    out.push({ metric: 'recall.worker_state', count: 40, sum: 80, min: 2, max: 2 });
+    return out;
+  };
+  return {
+    window_ms: windowMs,
+    grafana_dashboard_url: 'https://grafana.example.net/d/heimdall-recall',
+    bridges: state === 'empty' ? [] : bridges.map(({ bridge_id, enabled }) => ({
+      bridge_id, telemetry_enabled: enabled,
+      windows: !enabled || state === 'waiting' ? [] : Array.from({ length: 48 }, (_, i) => rows(i).map((row) => ({ window_start_ms: lastStart - (47 - i) * windowMs, row }))).flat(),
+    })),
+  };
+}

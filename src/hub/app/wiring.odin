@@ -721,6 +721,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bridge_handlers = http.Bridge_Handlers{
 		work_delivery = &graph.work_delivery,
 		telemetry = sqlite.telemetry_create_store(&graph.db),
+		grafana_url = http.telemetry_grafana_base_url(config.grafana_url),
 		frame_budget = graph.budgets.bridge_frames,
 		tunnel_budget = graph.budgets.tunnel_bytes,
 		uow_factory = &graph.uow_factory,

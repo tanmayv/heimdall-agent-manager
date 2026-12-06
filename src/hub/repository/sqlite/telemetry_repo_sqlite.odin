@@ -43,17 +43,37 @@ telemetry_write_default :: proc(ctx: rawptr, owner: string, enabled: bool) -> bo
 }
 
 @(private = "file")
+// telemetry_ingest reports whether this call stored a new window. It is false
+// when the statement fails, when the durable gate drops the batch, and for a
+// window the receipt already fences (a duplicate, or one purged by opt-out).
+// The intake trigger's own writes are invisible to sqlite3_changes, so the
+// receipt is checked before and the stored rows after, under one write guard.
 telemetry_ingest :: proc(ctx: rawptr, bridge_id: string, start: i64, rows_json: string) -> bool {
 	conn := (^Conn)(ctx)
 	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
+	fenced, fenced_ok := telemetry_window_exists(conn, "SELECT EXISTS(SELECT 1 FROM telemetry_window_receipt WHERE bridge_id=?1 AND window_start_ms=?2)", bridge_id, start)
+	if !fenced_ok do return false
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(conn.db, "INSERT INTO bridge_telemetry_intake(bridge_id,window_start_ms,rows) VALUES(?1,?2,?3)", -1, &stmt, nil) != SQLITE_OK do return false
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, bridge_id)
 	sqlite3_bind_int64(stmt, 2, start)
 	bind_text(stmt, 3, rows_json)
-	return sqlite3_step(stmt) == SQLITE_DONE
+	if sqlite3_step(stmt) != SQLITE_DONE || fenced do return false
+	stored, stored_ok := telemetry_window_exists(conn, "SELECT EXISTS(SELECT 1 FROM metric_rollup WHERE bridge_id=?1 AND window_start_ms=?2)", bridge_id, start)
+	return stored_ok && stored
+}
+
+@(private = "file")
+telemetry_window_exists :: proc(conn: ^Conn, query: cstring, bridge_id: string, start: i64) -> (exists, ok: bool) {
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(conn.db, query, -1, &stmt, nil) != SQLITE_OK do return false, false
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, bridge_id)
+	sqlite3_bind_int64(stmt, 2, start)
+	if sqlite3_step(stmt) != SQLITE_ROW do return false, false
+	return sqlite3_column_int64(stmt, 0) == 1, true
 }
 
 telemetry_prune :: proc(conn: ^Conn, now_ms: i64) -> bool {

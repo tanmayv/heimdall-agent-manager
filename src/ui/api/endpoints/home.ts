@@ -2,23 +2,47 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, customQueryError } from '../cookieFetch';
 import { bridgeIdOf, bridgeIsOnline, bridgeLabel } from '../../utils/bridgeLaunchOptions';
 import {
-  activityFixture, uptimeFixture,
-} from '../../components/home/homeWidgetFixtures';
-import { activityFromWire, uptimeFromWire, type ActivityData, type ActivityMetric, type FleetBridge, type UptimeData } from '../../components/home/widgetData';
+  activityFromWire, recallFromWire, uptimeFromWire,
+  type ActivityData, type ActivityMetric, type FleetBridge, type RecallData, type UptimeData,
+} from '../../components/home/widgetData';
 
 /**
- * Activity/Uptime retain their UI-first fixtures. Fleet reads real
- * bridge metadata; each bridge owns independent live settings/catalog queries.
+ * Home widgets read the Hub's /me/widgets/* family (docs/bridge-telemetry.md).
+ * Activity and Uptime come from Hub-owned records; Recall comes from opt-in
+ * bridge telemetry in 30-minute windows. Fixtures live only in tests.
  */
 export const homeApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
     getHomeActivity: build.query<ActivityData, ActivityMetric>({
-      // GET /me/activity?metric=&days=371&tz=
-      queryFn: async (metric) => ({ data: activityFromWire(activityFixture(metric)) }),
+      queryFn: async (metric) => {
+        try {
+          return { data: activityFromWire(await cookieJsonFetch(`/me/widgets/activity?metric=${encodeURIComponent(metric)}`)) };
+        } catch (error) { return { error: customQueryError(error) as any }; }
+      },
     }),
     getHomeUptime: build.query<UptimeData, void>({
-      // GET /me/uptime?days=30&tz=
-      queryFn: async () => ({ data: uptimeFromWire(uptimeFixture()) }),
+      queryFn: async () => {
+        try {
+          return { data: uptimeFromWire(await cookieJsonFetch('/me/widgets/uptime?days=30')) };
+        } catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: [{ type: 'Bridges', id: 'LIST' }],
+    }),
+    getHomeRecall: build.query<RecallData, void>({
+      // Labels come from the bridge list; a label failure must not hide the metrics.
+      queryFn: async () => {
+        try {
+          const [recall, bridges] = await Promise.all([
+            cookieJsonFetch('/me/widgets/recall?days=1'),
+            cookieJsonFetch('/bridges').catch(() => []),
+          ]);
+          const rows = Array.isArray(bridges) ? bridges : bridges?.bridges || [];
+          const labels = Object.fromEntries(rows.map((b: any) => [bridgeIdOf(b), bridgeLabel(b)]));
+          return { data: recallFromWire(recall, labels) };
+        } catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      // Telemetry preferences live on the bridge rows; toggling them refreshes this widget.
+      providesTags: [{ type: 'Bridges', id: 'LIST' }],
     }),
     getHomeFleet: build.query<FleetBridge[], void>({
       // Settings, catalog and identity failures remain local to each bridge row.
@@ -38,5 +62,5 @@ export const homeApi = heimdallApi.injectEndpoints({
   }),
 });
 export const {
-  useGetHomeActivityQuery, useGetHomeUptimeQuery, useGetHomeFleetQuery,
+  useGetHomeActivityQuery, useGetHomeUptimeQuery, useGetHomeRecallQuery, useGetHomeFleetQuery,
 } = homeApi;

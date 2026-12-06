@@ -97,18 +97,28 @@ export function activityFromWire(data: ActivityWire): ActivityData {
   });
   return { metric: data.metric, kind: data.kind, days, levels: data.levels, summary: { total: data.summary.total, average: data.summary.avg, best: data.summary.best, activeDays: data.summary.active_days, streakDays: data.summary.streak_days } };
 }
+/** The last `count` day keys ending today, in the wire's day zone (the Hub reports UTC days). */
+function wireDayKeys(count: number, today: Date, tz: string): string[] {
+  return Array.from({ length: count }, (_, index) => {
+    if (tz === 'UTC') return new Date(today.getTime() - (count - 1 - index) * 86400000).toISOString().slice(0, 10);
+    const date = new Date(today); date.setDate(date.getDate() - count + 1 + index);
+    return localDate(date);
+  });
+}
 export function uptimeFromWire(data: UptimeWire, today = new Date()): UptimeData {
   return {
     connected: data.fleet.connected, total: data.fleet.total, uptimePercent: data.fleet.uptime_pct,
     bridges: data.bridges.map((bridge) => {
-      const hours = Math.max(0, Math.floor((today.getTime() - Date.parse(bridge.connected_since)) / 3600000));
+      const since = Date.parse(bridge.connected_since);
+      const hours = Number.isFinite(since) ? Math.max(0, Math.floor((today.getTime() - since) / 3600000)) : null;
+      const days = new Map(bridge.days.map((day) => [day.date, day]));
       return {
         id: bridge.bridge_id, label: bridge.label, online: bridge.status === 'online', uptimePercent: bridge.uptime_pct, incidents: bridge.incidents,
-        connectedFor: `${Math.floor(hours / 24)}d ${hours % 24}h`,
-        days: Array.from({ length: data.window_days }, (_, index) => {
-          const date = new Date(today); date.setDate(date.getDate() - data.window_days + 1 + index);
-          const key = localDate(date); const day = bridge.days.find((item) => item.date === key);
-          return { date: key, state: day?.state || 'up', downSeconds: day?.down_s || 0 };
+        connectedFor: hours === null ? '' : `${Math.floor(hours / 24)}d ${hours % 24}h`,
+        // A day the Hub did not observe is unknown, never shown as uptime.
+        days: wireDayKeys(data.window_days, today, data.tz).map((key) => {
+          const day = days.get(key);
+          return { date: key, state: day?.state || 'none', downSeconds: day?.down_s || 0 };
         }),
       };
     }),
@@ -125,4 +135,108 @@ export function fleetFromWire(data: FleetWire): FleetBridge[] {
       provider: item.provider, model: item.model,
     })),
   }));
+}
+
+/* Recall health (opt-in bridge telemetry, 30-minute windows; docs/bridge-telemetry.md). */
+export interface RecallRowWire { metric: string; provider?: string; count: number; sum: number; min: number; max: number; buckets?: number[] }
+export interface RecallWire {
+  window_ms: number;
+  grafana_dashboard_url: string;
+  bridges: { bridge_id: string; telemetry_enabled: boolean; windows: { window_start_ms: number; row: RecallRowWire }[] | null }[];
+}
+export type RecallStatus = 'ready' | 'warming' | 'unavailable' | 'off';
+export interface RecallPoint { start: number; p50: number | null; p95: number | null; queries: number }
+export interface RecallWindowStats {
+  status: RecallStatus | null;
+  queries: number; searches: number;
+  p50: number | null; p95: number | null;
+  semanticShare: number | null;
+  hintsFired: number; hintsCited: number;
+  docs: number | null; vectors: number | null; workerBytes: number | null;
+}
+export interface RecallBridge {
+  id: string; label: string; enabled: boolean;
+  /** End of the latest window (ms), or null before the first window lands. */
+  updatedAt: number | null;
+  latest: RecallWindowStats | null;
+  /** Oldest first; one point per received window. */
+  series: RecallPoint[];
+}
+export interface RecallData { windowMs: number; grafanaUrl: string; bridges: RecallBridge[] }
+
+/** Inclusive upper bounds (ms); bucket 7 is overflow. Mirrors RECALL_TELEMETRY_LATENCY_BOUNDS_MS. */
+export const RECALL_LATENCY_BOUNDS_MS = [1, 5, 20, 50, 100, 250, 1000];
+/**
+ * Mirrors contracts.telemetry_histogram_quantile (src/contracts/bridge_telemetry.odin), so
+ * the widget and the Grafana "Heimdall / Recall" dashboard show the same p50/p95.
+ */
+export function recallQuantile(row: Pick<RecallRowWire, 'count' | 'min' | 'max' | 'buckets'>, q: number): number | null {
+  const buckets = row.buckets || [];
+  if (row.count < 1 || buckets.length !== RECALL_LATENCY_BOUNDS_MS.length + 1 || q < 0 || q > 1) return null;
+  const rank = q * row.count;
+  let cumulative = 0;
+  for (let i = 0; i < buckets.length; i++) {
+    const count = buckets[i];
+    if (count === 0) continue;
+    if (cumulative + count >= rank || i === buckets.length - 1) {
+      const lower = i > 0 ? RECALL_LATENCY_BOUNDS_MS[i - 1] : 0;
+      const upper = i < RECALL_LATENCY_BOUNDS_MS.length ? RECALL_LATENCY_BOUNDS_MS[i] : Math.max(row.max, lower);
+      const value = lower + (upper - lower) * Math.max(rank - cumulative, 0) / count;
+      return Math.min(Math.max(value, row.min), row.max);
+    }
+    cumulative += count;
+  }
+  return null;
+}
+/** Same rule as the dashboard's Status panel: never an average of worker states. */
+export function recallStatus(row: Pick<RecallRowWire, 'min' | 'max'> | undefined): RecallStatus | null {
+  if (!row) return null;
+  if (row.max === 3) return 'unavailable';
+  if (row.min === 2) return 'ready';
+  return row.max >= 1 ? 'warming' : 'off';
+}
+function recallWindowStats(rows: Map<string, RecallRowWire>): RecallWindowStats {
+  const recall = rows.get('recall.latency_ms');
+  const search = rows.get('recall.search_latency_ms');
+  const queries = recall?.count || 0;
+  const searches = search?.count || 0;
+  const semantic = rows.get('recall.semantic_count')?.count || 0;
+  const mean = (metric: string) => { const row = rows.get(metric); return row ? Math.round(row.sum / row.count) : null; };
+  return {
+    status: recallStatus(rows.get('recall.worker_state')),
+    queries, searches,
+    p50: recall ? recallQuantile(recall, 0.5) : null,
+    p95: recall ? recallQuantile(recall, 0.95) : null,
+    semanticShare: queries + searches > 0 ? Math.min(1, semantic / (queries + searches)) : null,
+    hintsFired: rows.get('recall.hint_fired_count')?.count || 0,
+    hintsCited: rows.get('recall.hint_cited_count')?.count || 0,
+    docs: mean('recall.index_docs'), vectors: mean('recall.index_vectors'), workerBytes: mean('recall.worker_rss_bytes'),
+  };
+}
+export function recallFromWire(data: RecallWire, labels: Record<string, string> = {}): RecallData {
+  return {
+    windowMs: data.window_ms,
+    grafanaUrl: data.grafana_dashboard_url || '',
+    bridges: data.bridges.map((bridge) => {
+      const windows = new Map<number, Map<string, RecallRowWire>>();
+      for (const item of bridge.windows || []) {
+        const rows = windows.get(item.window_start_ms) || new Map<string, RecallRowWire>();
+        // Per-provider rows (instance resources) are not part of the Recall view.
+        if (!item.row.provider) rows.set(item.row.metric, item.row);
+        windows.set(item.window_start_ms, rows);
+      }
+      const starts = [...windows.keys()].sort((a, b) => a - b);
+      const series = starts.map((start) => {
+        const stats = recallWindowStats(windows.get(start)!);
+        return { start, p50: stats.p50, p95: stats.p95, queries: stats.queries };
+      });
+      const last = starts[starts.length - 1];
+      return {
+        id: bridge.bridge_id, label: labels[bridge.bridge_id] || bridge.bridge_id, enabled: bridge.telemetry_enabled,
+        updatedAt: last === undefined ? null : last + data.window_ms,
+        latest: last === undefined ? null : recallWindowStats(windows.get(last)!),
+        series,
+      };
+    }),
+  };
 }

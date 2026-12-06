@@ -1,0 +1,670 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [
+    {
+      "asDropdown": true,
+      "includeVars": false,
+      "keepTime": true,
+      "tags": [
+        "heimdall"
+      ],
+      "targetBlank": false,
+      "title": "Heimdall dashboards",
+      "type": "dashboards"
+    }
+  ],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 136,
+      "panels": [],
+      "title": "Status and reading guide",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "Embedding worker state over the latest window (see the guide).",
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "text",
+                  "text": "Off"
+                },
+                "1": {
+                  "color": "orange",
+                  "text": "Warming"
+                },
+                "2": {
+                  "color": "green",
+                  "text": "Ready"
+                },
+                "3": {
+                  "color": "red",
+                  "text": "Unavailable"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 1
+      },
+      "id": 137,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "(heimdall_bridge_recall_worker_state{kind=\"max\",bridge_id=~\"$bridge\"} == 3) or ignoring(kind) (heimdall_bridge_recall_worker_state{kind=\"min\",bridge_id=~\"$bridge\"} == 2) or ignoring(kind) clamp_max(heimdall_bridge_recall_worker_state{kind=\"max\",bridge_id=~\"$bridge\"}, 1)",
+          "instant": true,
+          "legendFormat": "{{bridge_id}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Status",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No queries",
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 1
+      },
+      "id": 138,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_latency_p50_milliseconds{kind=\"recall\",bridge_id=~\"$bridge\"}",
+          "instant": true,
+          "legendFormat": "p50 {{bridge_id}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_latency_p95_milliseconds{kind=\"recall\",bridge_id=~\"$bridge\"}",
+          "instant": true,
+          "legendFormat": "p95 {{bridge_id}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Recall p50 / p95",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No queries",
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 1
+      },
+      "id": 139,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_semantic_queries{bridge_id=~\"$bridge\"} / on(bridge_id) sum by (bridge_id) (heimdall_bridge_recall_queries{bridge_id=~\"$bridge\"})",
+          "instant": true,
+          "legendFormat": "{{bridge_id}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Semantic share",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Telemetry off",
+          "unit": "dateTimeFromNow"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "id": 140,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "(heimdall_bridge_telemetry_window_start_timestamp_seconds{bridge_id=~\"$bridge\"} + 1800) * 1000",
+          "instant": true,
+          "legendFormat": "{{bridge_id}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Last window ended",
+      "type": "stat"
+    },
+    {
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "id": 141,
+      "options": {
+        "content": "**30-minute grain.** Bridges send one telemetry batch per completed 30-minute UTC window, and only\nwhen telemetry is on for that bridge (Settings \u2192 Bridges). Each series shows the **latest window**\nand steps at most once per window; a bridge with telemetry off has no series. Gaps mean the bridge\nwas offline or opted out, not zero traffic: a received window with no queries reports `0` queries.\n\n* **Status** follows the widget: *Unavailable* if the embedding worker was unavailable at any sample,\n  *Ready* if it was ready throughout, *Warming* otherwise, *Off* when there is no model.\n* **p50 / p95** are interpolated from the bridge's latency histogram (bounds 1, 5, 20, 50, 100, 250,\n  1000 ms) and clamped to the observed min/max, exactly as on Home.\n* **Semantic share** = queries that used the vector arm \u00f7 all queries (recall + search).\n",
+        "mode": "markdown"
+      },
+      "title": "How to read this dashboard",
+      "type": "text"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "id": 142,
+      "panels": [],
+      "title": "Queries and latency",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "agent.recall (recall) and agent.search (search) answered on the bridge's local endpoint, per 30-minute window.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "id": 143,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_queries{bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Queries per window",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "Interpolated from the bridge histogram; absent for a window without queries of that kind.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "id": 144,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_latency_p50_milliseconds{bridge_id=~\"$bridge\"}",
+          "legendFormat": "p50 {{bridge_id}} {{kind}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_latency_p95_milliseconds{bridge_id=~\"$bridge\"}",
+          "legendFormat": "p95 {{bridge_id}} {{kind}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Latency p50 / p95",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "",
+      "fieldConfig": {
+        "defaults": {
+          "max": 1,
+          "min": 0,
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "id": 145,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_semantic_queries{bridge_id=~\"$bridge\"} / on(bridge_id) sum by (bridge_id) (heimdall_bridge_recall_queries{bridge_id=~\"$bridge\"})",
+          "legendFormat": "{{bridge_id}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Semantic share",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "fired: message-time hints delivered to an agent. cited: distinct hint-shown memories or topics an agent later cited.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "id": 146,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_hints{bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Hints fired / cited",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "id": 147,
+      "panels": [],
+      "title": "Index and worker",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "Documents and vectors in the bridge-local recall index (window mean).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "id": 148,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_index_entries{bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Index size",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "RSS of ham-embedding processes (window mean).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "id": 149,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_telemetry_resident_bytes{kind=\"recall_worker\",bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Embedding worker memory",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "0 off, 1 warming, 2 ready, 3 unavailable. Never average it.",
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "text",
+                  "text": "Off"
+                },
+                "1": {
+                  "color": "orange",
+                  "text": "Warming"
+                },
+                "2": {
+                  "color": "green",
+                  "text": "Ready"
+                },
+                "3": {
+                  "color": "red",
+                  "text": "Unavailable"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "max": 3,
+          "min": 0,
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "id": 150,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_worker_state{bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Worker state (min / max)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 39,
+  "tags": [
+    "heimdall",
+    "recall"
+  ],
+  "templating": {
+    "list": [
+      {
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "heimdall-prometheus"
+        },
+        "includeAll": true,
+        "multi": true,
+        "name": "bridge",
+        "query": "label_values(heimdall_bridge_telemetry_window_start_timestamp_seconds, bridge_id)",
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Heimdall / Recall",
+  "uid": "heimdall-recall",
+  "version": 1
+}

@@ -165,6 +165,10 @@ Hub_Config :: struct {
 	// `<url>/insert/loki/api/v1/push`. Empty (the default) disables the push;
 	// the SQLite ring and the owner API work regardless.
 	log_push_url: string,
+	// Optional operator Grafana base URL (http/https, e.g. https://grafana.example).
+	// When set, the Home Recall widget offers "Open in Grafana" on the
+	// "Heimdall / Recall" dashboard (tools/telemetry/hub). Empty hides the link.
+	grafana_url: string,
 	// DB latency telemetry (docs/reference/db-telemetry.md). Read once at boot
 	// from HEIMDALL_DB_TELEMETRY ("" / "basic" = default basic, "off" opts out;
 	// "full" is not implemented and is rejected), HEIMDALL_DB_SLOW_MS (default 250, 0
@@ -238,6 +242,7 @@ default_config :: proc() -> Hub_Config {
 		metrics_addr = "",
 		retention_modes = "",
 		log_push_url = "",
+		grafana_url = "",
 		db_telemetry = "",
 		db_slow_ms = -1,
 		db_sample_n = -1,

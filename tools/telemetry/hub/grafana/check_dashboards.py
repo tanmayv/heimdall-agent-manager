@@ -242,6 +242,41 @@ else:
             err(f"phase-1 family {fam} has no hub-db panel")
     print(f"hub-db: {len(seen)} families validated against src/")
 
+# --- 3b: bridge telemetry window series (Fleet resources, Recall) ----------
+# Every heimdall_bridge_telemetry_* / heimdall_bridge_recall_* series a dashboard
+# uses must be registered in src/ with the labels the query selects or groups by,
+# and every literal kind value must be emitted by src/ (telemetry_metrics.odin).
+TELEMETRY_FAMILY = re.compile(r"\b(heimdall_bridge_(?:telemetry|recall)_\w+)\b")
+telemetry_src = open(os.path.join(root, "src/hub/service/project/telemetry_metrics.odin")).read()
+telemetry_seen = set()
+for name, d in dashboards.items():
+    for p in d.get("panels", []):
+        for t in p.get("targets", []):
+            expr = t.get("expr", "")
+            fams = set(TELEMETRY_FAMILY.findall(expr))
+            if not fams:
+                continue
+            for fam in fams:
+                telemetry_seen.add(fam)
+                if fam not in families:
+                    err(f"{name} panel {p['id']}: {fam} is not registered in src/")
+            for metric, body in re.findall(r"\b(heimdall_bridge_(?:telemetry|recall)_\w+)\s*\{([^}]*)\}", expr):
+                for label, op, value in re.findall(r'(\w+)\s*(=~|!~|!=|=)\s*"([^"]*)"', body):
+                    if label not in families.get(metric, set()):
+                        err(f"{name} panel {p['id']}: label {label!r} is not a label of {metric}")
+                    elif label == "kind" and "$" not in value and f'"{value}"' not in telemetry_src:
+                        err(f"{name} panel {p['id']}: kind={value!r} on {metric} is never emitted by telemetry_metrics.odin")
+            allowed = set().union(*(families.get(f, set()) for f in fams)) | {"bridge_id"}
+            for clause in re.findall(r"\b(?:by|on|ignoring)\s*\(([^)]*)\)", expr):
+                for label in {x.strip() for x in clause.split(",") if x.strip()} - SKIP_LABELS - allowed:
+                    err(f"{name} panel {p['id']}: by/on ({label}) is not a label of {sorted(fams)}")
+if "recall.json" not in dashboards:
+    err("recall.json (Heimdall / Recall) missing")
+for fam in sorted(f for f in families if f.startswith(("heimdall_bridge_telemetry_", "heimdall_bridge_recall_"))):
+    if fam not in telemetry_seen:
+        err(f"telemetry family {fam} has no dashboard panel")
+print(f"telemetry: {len(telemetry_seen)} window families validated against src/")
+
 # --- 4: PromQL for promtool -------------------------------------------------
 SAMPLES = {"__range": "1h", "__rate_interval": "5m", "job": "heimdall-hub", "instance": "127.0.0.1:9464",
            "conn": "main", "owner": ".*", "bridge": ".*", "bridge_id": ".*", "code": ".*", "level": ".*"}

@@ -876,7 +876,7 @@
       },
       "id": 48,
       "panels": [],
-      "title": "Bridge host resources (from heartbeat stats)",
+      "title": "Bridge host resources (30-minute telemetry windows, opt-in)",
       "type": "row"
     },
     {
@@ -884,7 +884,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "",
+      "description": "Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes"
@@ -913,8 +913,8 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "heimdall_bridge_process_resident_bytes{bridge_id=~\"$bridge\"} * on(bridge_id) group_left(owner) heimdall_bridge_info{owner=~\"$owner\"}",
-          "legendFormat": "{{bridge_id}} {{process}}",
+          "expr": "heimdall_bridge_telemetry_resident_bytes{bridge_id=~\"$bridge\"} * on(bridge_id) group_left(owner) heimdall_bridge_info{owner=~\"$owner\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
           "refId": "A"
         }
       ],
@@ -926,7 +926,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "",
+      "description": "Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -955,7 +955,7 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "rate(heimdall_bridge_process_cpu_seconds_total{bridge_id=~\"$bridge\"}[5m]) * on(bridge_id) group_left(owner) heimdall_bridge_info{owner=~\"$owner\"}",
+          "expr": "heimdall_bridge_telemetry_cpu_cores{bridge_id=~\"$bridge\"} * on(bridge_id) group_left(owner) heimdall_bridge_info{owner=~\"$owner\"}",
           "legendFormat": "{{bridge_id}}",
           "refId": "A"
         }
@@ -968,7 +968,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "",
+      "description": "Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "unit": "bytes"
@@ -997,8 +997,8 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "sum by (bridge_id, provider) (heimdall_instance_resident_bytes{bridge_id=~\"$bridge\"})",
-          "legendFormat": "{{bridge_id}} {{provider}}",
+          "expr": "sum by (bridge_id, kind) (heimdall_bridge_telemetry_instance_resident_bytes{bridge_id=~\"$bridge\"})",
+          "legendFormat": "{{bridge_id}} {{kind}}",
           "refId": "A"
         }
       ],
@@ -1010,7 +1010,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "",
+      "description": "Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -1039,8 +1039,8 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "sum by (bridge_id, provider) (rate(heimdall_instance_cpu_seconds_total{bridge_id=~\"$bridge\"}[5m]))",
-          "legendFormat": "{{bridge_id}} {{provider}}",
+          "expr": "sum by (bridge_id, kind) (heimdall_bridge_telemetry_instance_cpu_cores{bridge_id=~\"$bridge\"})",
+          "legendFormat": "{{bridge_id}} {{kind}}",
           "refId": "A"
         }
       ],
@@ -1052,7 +1052,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "",
+      "description": "Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "max": 1,
@@ -1083,7 +1083,7 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "heimdall_bridge_host_memory_bytes{kind=\"available\",bridge_id=~\"$bridge\"} / on(bridge_id) heimdall_bridge_host_memory_bytes{kind=\"total\"}",
+          "expr": "heimdall_bridge_telemetry_host_memory_bytes{kind=\"available\",bridge_id=~\"$bridge\"} / on(bridge_id) heimdall_bridge_telemetry_host_memory_bytes{kind=\"total\"}",
           "legendFormat": "{{bridge_id}}",
           "refId": "A"
         }
@@ -1096,7 +1096,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "Disk is a panel, never a page: it is the customer's machine.",
+      "description": "Disk is a panel, never a page: it is the customer's machine. Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). Values change at most once per window and disappear on disconnect or opt-out.",
       "fieldConfig": {
         "defaults": {
           "unit": "short"
@@ -1125,7 +1125,7 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "heimdall_bridge_host_load1{bridge_id=~\"$bridge\"}",
+          "expr": "heimdall_bridge_telemetry_host_load1{bridge_id=~\"$bridge\"}",
           "legendFormat": "load1 {{bridge_id}}",
           "refId": "A"
         },
@@ -1134,7 +1134,7 @@
             "type": "prometheus",
             "uid": "heimdall-prometheus"
           },
-          "expr": "heimdall_bridge_disk_free_bytes{bridge_id=~\"$bridge\"} / 1e9",
+          "expr": "heimdall_bridge_telemetry_disk_free_bytes{bridge_id=~\"$bridge\"} / 1e9",
           "legendFormat": "disk free GB {{bridge_id}}",
           "refId": "B"
         }

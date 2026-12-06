@@ -13,6 +13,9 @@ BRIDGE_TELEMETRY_GRACE_MS :: i64(2 * 60 * 1000)
 // EARLY_SKEW (ahead) of the Hub's. Receipts keep one write per window.
 BRIDGE_TELEMETRY_SEND_DELAY_MS :: i64(60 * 1000)
 BRIDGE_TELEMETRY_EARLY_SKEW_MS :: i64(60 * 1000)
+// The bridge samples resources (and recall gauges) at this cadence; the Hub
+// uses it to turn a window's cumulative CPU-seconds range into cores.
+BRIDGE_TELEMETRY_SAMPLE_INTERVAL_MS :: i64(45 * 1000)
 BRIDGE_TELEMETRY_RETENTION_MS :: i64(90 * 24 * 60 * 60 * 1000)
 BRIDGE_TELEMETRY_MAX_BYTES :: 16 * 1024
 BRIDGE_TELEMETRY_MAX_ROWS :: 64
@@ -128,4 +131,28 @@ telemetry_bridge_row_valid :: proc(row: Telemetry_Row) -> bool {
 telemetry_latency_bucket :: proc(ms: f64) -> int {
 	for bound, i in RECALL_TELEMETRY_LATENCY_BOUNDS_MS do if ms <= bound do return i
 	return BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS - 1
+}
+
+// telemetry_histogram_quantile estimates quantile q (0..1) of a recall latency
+// histogram row: find the bucket holding rank q*count and interpolate linearly
+// inside it (lower edge 0 for the first bucket; the overflow bucket ends at the
+// row's max), then clamp to the row's observed [min, max]. The Home Recall
+// widget (src/ui/components/home/widgetData.ts recallQuantile) mirrors this
+// exactly so the widget and Grafana show the same p50/p95.
+telemetry_histogram_quantile :: proc(row: Telemetry_Row, q: f64) -> (value: f64, ok: bool) {
+	if row.count < 1 || len(row.buckets) != BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS || q < 0 || q > 1 do return 0, false
+	bounds := RECALL_TELEMETRY_LATENCY_BOUNDS_MS
+	rank := q * f64(row.count)
+	cumulative: i64
+	for count, i in row.buckets {
+		if count == 0 do continue
+		if f64(cumulative + count) >= rank || i == len(row.buckets) - 1 {
+			lower := bounds[i - 1] if i > 0 else 0
+			upper := bounds[i] if i < len(bounds) else max(row.max, lower)
+			value = lower + (upper - lower) * max(rank - f64(cumulative), 0) / f64(count)
+			return clamp(value, row.min, row.max), true
+		}
+		cumulative += count
+	}
+	return 0, false
 }

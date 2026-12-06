@@ -19,6 +19,7 @@ import bridge_service "odin_test:hub/service/bridge"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import project_service "odin_test:hub/service/project"
 import user_service "odin_test:hub/service/user"
+import metrics "odin_test:lib/metrics"
 
 // REQ-TEL-1: write_bridge_json serializes telemetry_enabled
 @(test)
@@ -154,6 +155,7 @@ setup_telemetry_test_fixture :: proc(t: ^testing.T, tag: string) -> ^telemetry_h
 
 @(test)
 test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
+	project_service.fleet_metrics_init(metrics.init_global())
 	f := setup_telemetry_test_fixture(t, "telemetry_window")
 	defer teardown_telemetry_test_fixture(f)
 	start := contracts.telemetry_window_start(time.to_unix_nanoseconds(time.now()) / 1_000_000)
@@ -177,7 +179,7 @@ test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
 	testing.expect(t, !bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "off connection drops the batch before parsing")
 	// A stale in-memory flag must not override the durable gate.
 	conn.telemetry_enabled = true
-	testing.expect(t, bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at))
+	testing.expect(t, !bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "durable gate off: not stored")
 	store := f.bh.telemetry
 	before, before_ok := store.recall(store.ctx, f.owner_user_id, f.bridge_id, start)
 	testing.expect(t, before_ok && len(before) == 0)
@@ -185,6 +187,12 @@ test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
 	testing.expect(t, bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at))
 	after, after_ok := store.recall(store.ctx, f.owner_user_id, f.bridge_id, start)
 	testing.expect(t, after_ok && len(after) == 1)
+	// Only an accepted window reaches /metrics; opting out removes it.
+	window_series := metrics.with(project_service.fleet_metrics.telemetry_window_start, f.bridge_id)
+	testing.expect_value(t, metrics.gauge_value(window_series), start / 1000)
+	testing.expect(t, !bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "duplicate window is refused")
+	bridge_telemetry_apply_preference(&f.bh, f.bridge_id, false)
+	testing.expect(t, metrics.series_is_dead(window_series), "opt-out removes the window series")
 }
 
 @(test)
@@ -200,7 +208,11 @@ test_telemetry_widget_endpoint_shapes_and_confirmed_account_default :: proc(t: ^
 	resp = telemetry_uptime_widget_handler(&f.bh, req)
 	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"window_days":2`) && strings.contains(resp.body, `"fleet"`), resp.body)
 	resp = telemetry_recall_widget_handler(&f.bh, req)
-	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"telemetry_enabled":false`) && strings.contains(resp.body, `"window_ms":1800000`), resp.body)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"telemetry_enabled":false`) && strings.contains(resp.body, `"window_ms":1800000`) && strings.contains(resp.body, `"grafana_dashboard_url":""`), resp.body)
+	f.bh.grafana_url = telemetry_grafana_base_url("https://grafana.example.net/")
+	resp = telemetry_recall_widget_handler(&f.bh, req)
+	testing.expect(t, strings.contains(resp.body, `"grafana_dashboard_url":"https://grafana.example.net/d/heimdall-recall"`), resp.body)
+	f.bh.grafana_url = ""
 	req.method, req.body = "PUT", `{"enabled":true}`
 	resp = bridge_telemetry_default_handler(&f.bh, req)
 	testing.expect_value(t, resp.status, 200)

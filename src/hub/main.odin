@@ -195,6 +195,9 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	if v := os.get_env_alloc("HEIMDALL_LOG_PUSH_URL", context.allocator); v != "" {
 		config.log_push_url = v
 	}
+	if v := os.get_env_alloc("HEIMDALL_GRAFANA_URL", context.allocator); v != "" {
+		config.grafana_url = v
+	}
 	// DB telemetry is env-only (boot-time; docs/reference/db-telemetry.md).
 	config.db_lock = os.get_env_alloc("HEIMDALL_DB_LOCK", context.allocator)
 	if v := os.get_env_alloc("HEIMDALL_DB_READ_POOL_SIZE", context.allocator); v != "" {
@@ -334,6 +337,8 @@ parse_args :: proc(config: ^app.Hub_Config) {
 			config.metrics_addr = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--log-push-url" && i + 1 < len(os.args) {
 			config.log_push_url = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--grafana-url" && i + 1 < len(os.args) {
+			config.grafana_url = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--retention" {
 			// A missing value must not be dropped: this is also the off switch.
 			if i + 1 >= len(os.args) {

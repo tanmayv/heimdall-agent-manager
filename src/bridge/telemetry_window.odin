@@ -8,7 +8,7 @@ import "core:time"
 import contracts "odin_test:contracts"
 import ws "odin_test:lib/ws"
 
-BRIDGE_TELEMETRY_SAMPLE_INTERVAL :: 45 * time.Second
+BRIDGE_TELEMETRY_SAMPLE_INTERVAL :: time.Duration(contracts.BRIDGE_TELEMETRY_SAMPLE_INTERVAL_MS) * time.Millisecond
 
 Bridge_Telemetry_Window :: struct {
 	start: i64,

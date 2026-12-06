@@ -31,11 +31,12 @@ test_telemetry_rollup_consent_rate_retention :: proc(t: ^testing.T) {
 	newer :: start + contracts.BRIDGE_TELEMETRY_WINDOW_MS
 	enabled, lookup_ok := store.get_default(store.ctx, "owner")
 	testing.expect(t, lookup_ok && !enabled, "missing preference is off")
-	testing.expect(t, store.ingest(store.ctx, "fresh", start, rows))
+	testing.expect(t, !store.ingest(store.ctx, "fresh", start, rows), "gate off: nothing stored")
 	testing.expect_value(t, telemetry_test_count(t, &conn, "SELECT COUNT(*) FROM metric_rollup"), 0)
 	testing.expect(t, store.set_default(store.ctx, "owner", true))
-	for bridge in ([]string{"fresh", "fresh", "explicit", "off", "other"}) {
-		testing.expect(t, store.ingest(store.ctx, bridge, start, rows))
+	// ingest reports a newly stored window: duplicates and gated bridges are false.
+	for bridge, i in ([]string{"fresh", "fresh", "explicit", "off", "other"}) {
+		testing.expectf(t, store.ingest(store.ctx, bridge, start, rows) == (i == 0 || i == 2), "ingest %d (%s)", i, bridge)
 	}
 	testing.expect_value(t, telemetry_test_count(t, &conn, "SELECT COUNT(*) FROM metric_rollup"), 4)
 	testing.expect_value(t, telemetry_test_count(t, &conn, "SELECT sum FROM metric_rollup WHERE bridge_id='fresh' AND metric='resource.rss_bytes'"), 60)
@@ -46,7 +47,7 @@ test_telemetry_rollup_consent_rate_retention :: proc(t: ^testing.T) {
 	testing.expect(t, store.set_default(store.ctx, "owner", false))
 	testing.expect_value(t, telemetry_test_count(t, &conn, "SELECT COUNT(*) FROM metric_rollup"), 2)
 	testing.expect(t, store.set_default(store.ctx, "owner", true))
-	testing.expect(t, store.ingest(store.ctx, "fresh", start, rows), "the old receipt still fences this window")
+	testing.expect(t, !store.ingest(store.ctx, "fresh", start, rows), "the old receipt still fences this window")
 	testing.expect_value(t, telemetry_test_count(t, &conn, "SELECT COUNT(*) FROM metric_rollup WHERE bridge_id='fresh'"), 0)
 	testing.expect(t, store.ingest(store.ctx, "fresh", newer, rows))
 	testing.expect(t, exec(&conn, "UPDATE bridges SET telemetry_enabled='disabled' WHERE bridge_id='fresh'"))

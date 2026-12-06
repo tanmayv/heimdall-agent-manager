@@ -27,7 +27,9 @@ uses Hub-observed connection transitions and does not require consent.
   `days` defaults to 30 and accepts 1–90. Unknown dates have state `none`
   and do not count as downtime or uptime.
 - `GET /api/v1/me/widgets/recall` returns
-  `{ window_ms, bridges: [{ bridge_id, telemetry_enabled, windows }] }`.
+  `{ window_ms, grafana_dashboard_url, bridges: [{ bridge_id, telemetry_enabled, windows }] }`.
+  `grafana_dashboard_url` is the *Heimdall / Recall* dashboard when the Hub has
+  `--grafana-url`, otherwise empty.
   A window entry contains `{ window_start_ms, row }`, where `row` contains
   `metric`, `count`, `sum`, `min`, `max`, and histogram `buckets` when
   applicable. Filter with `bridge_id` and/or `days` (1–7, default 1).
@@ -37,7 +39,16 @@ The registry is in `src/contracts/bridge_telemetry.odin`. Recall latency
 histograms use non-cumulative buckets with inclusive upper bounds of
 1, 5, 20, 50, 100, 250, and 1,000 ms, plus overflow. Worker states are
 0 (off), 1 (warming), 2 (ready), and 3 (unavailable). Do not use average
-worker state as a status indicator. Recall widgets land as a separate task.
+worker state as a status indicator.
+
+The Home *Recall health* widget shows the latest window per bridge: status
+(max 3 unavailable, else min 2 ready, else max >= 1 warming, else off), recall
+p50/p95 with a 24-hour sparkline, semantic share (semantic / (recall + search)),
+hints fired/cited, index docs/vectors and embedding-worker memory. p50/p95 use
+`contracts.telemetry_histogram_quantile`, mirrored by `recallQuantile` in
+`src/ui/components/home/widgetData.ts`, so the widget, `/metrics` and the
+Grafana dashboard agree. The Hub exports the same latest-window figures on
+`/metrics` (`tools/telemetry/hub/README.md`, *Bridge telemetry windows*).
 
 ## Recall producers (bridge)
 

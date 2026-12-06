@@ -50,6 +50,25 @@ Fleet_Metrics :: struct {
 	instance_resident:        ^metrics.Family, // {bridge_id, provider}
 	instance_cpu:             ^metrics.Family, // {bridge_id, provider} counter, value pushed
 
+	// Opt-in 30-minute telemetry windows (bridge_telemetry_v1, docs/bridge-telemetry.md),
+	// set from the latest accepted window only (telemetry_metrics.odin). Labels are
+	// bridge_id and, where a metric has variants, a bounded `kind`.
+	telemetry_window_start:   ^metrics.Family, // {bridge_id}
+	telemetry_resident:       ^metrics.Family, // {bridge_id, kind=bridge|pty_host|recall_worker}
+	telemetry_cpu_cores:      ^metrics.Family, // {bridge_id, kind=bridge}
+	telemetry_instance_resident: ^metrics.Family, // {bridge_id, kind=<provider>}
+	telemetry_instance_cpu_cores: ^metrics.Family, // {bridge_id, kind=<provider>}
+	telemetry_host_memory:    ^metrics.Family, // {bridge_id, kind=total|available}
+	telemetry_host_load1:     ^metrics.Family, // {bridge_id}
+	telemetry_disk_free:      ^metrics.Family, // {bridge_id}
+	recall_queries:           ^metrics.Family, // {bridge_id, kind=recall|search}
+	recall_latency_p50:       ^metrics.Family, // {bridge_id, kind=recall|search}
+	recall_latency_p95:       ^metrics.Family, // {bridge_id, kind=recall|search}
+	recall_semantic_queries:  ^metrics.Family, // {bridge_id}
+	recall_hints:             ^metrics.Family, // {bridge_id, kind=fired|cited}
+	recall_index_entries:     ^metrics.Family, // {bridge_id, kind=docs|vectors}
+	recall_worker_state:      ^metrics.Family, // {bridge_id, kind=min|max}
+
 	// Bridge error-event relay (bridge_logs plan v2 §4.1/§4.2). `code` and
 	// `level` come from the shared enum (unknown code -> "other"); the
 	// per-bridge family carries bridge_id ONLY.
@@ -133,6 +152,7 @@ fleet_metrics_init :: proc(reg: ^metrics.Registry) {
 	m.bridge_disk_free = metrics.new_gauge(reg, "heimdall_bridge_disk_free_bytes", "Free bytes on the bridge's scratch filesystem. Removed on disconnect.", {"bridge_id"})
 	m.instance_resident = metrics.new_gauge(reg, "heimdall_instance_resident_bytes", "Resident memory of agent instance process trees per provider (summed on the bridge). Removed on disconnect.", {"bridge_id", "provider"})
 	m.instance_cpu = metrics.new_counter(reg, "heimdall_instance_cpu_seconds_total", "Cumulative CPU seconds of agent instance process trees per provider (pushed value). Removed on disconnect.", {"bridge_id", "provider"}, 2)
+	fleet_metrics_init_telemetry(reg, m)
 	m.bridge_errors = metrics.new_counter(reg, "heimdall_bridge_errors_total", "Bridge warn/error events relayed over the bridge WebSocket, by code and level (fleet-wide; count-weighted).", {"code", "level"})
 	m.bridge_errors_by_bridge = metrics.new_counter(reg, "heimdall_bridge_errors_by_bridge_total", "Bridge warn/error events per bridge (count-weighted). One series per bridge, no code.", {"bridge_id"})
 	m.bridge_log_entries = metrics.with(metrics.new_counter(reg, "heimdall_bridge_log_entries_total", "bridge_log entries the hub accepted (count-weighted)."))
@@ -177,6 +197,7 @@ fleet_metrics_tombstone_bridge :: proc(bridge_id: string) {
 	metrics.remove_where(m.bridge_breaker_trips, 0, bridge_id)
 	metrics.remove_where(m.bridge_diagnostics_last_sample, 0, bridge_id)
 	metrics.remove_where(m.bridge_diagnostics_restarts, 0, bridge_id)
+	fleet_metrics_clear_telemetry(bridge_id)
 	bridge_diagnostics_forget(bridge_id)
 	for hook in bridge_tombstone_hooks do hook(bridge_id)
 }

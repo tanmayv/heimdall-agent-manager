@@ -189,6 +189,8 @@ write("hub-health.json", dashboard)
 # Fleet: per-bridge view with an `owner` variable resolved through bridge_info.
 OWNER_JOIN = ' * on(bridge_id) group_left(owner) heimdall_bridge_info{owner=~"$owner"}'
 BRIDGE_SEL = 'bridge_id=~"$bridge"'
+TELEMETRY_WINDOW_DESC = ("Window mean of the latest 30-minute telemetry window (opt-in bridges only; Settings > Bridges). "
+                         "Values change at most once per window and disappear on disconnect or opt-out.")
 
 fleet_panels = [
     row("Fleet", 0),
@@ -223,16 +225,23 @@ fleet_panels = [
     panel("Reconciled gone (10m)", [('increase(heimdall_agent_instances_reconciled_gone_total[10m])', "gone")], 0, 54, unit="short", h=6),
     panel("Bridge updates", [('sum by (result) (increase(heimdall_bridge_updates_total[1h]))', "{{result}}")], 12, 54, unit="short", h=6),
 
-    row("Bridge host resources (from heartbeat stats)", 60),
-    panel("Bridge process RSS", [('heimdall_bridge_process_resident_bytes{' + BRIDGE_SEL + '}' + OWNER_JOIN, "{{bridge_id}} {{process}}")], 0, 61, unit="bytes"),
-    panel("Bridge CPU (cores)", [('rate(heimdall_bridge_process_cpu_seconds_total{' + BRIDGE_SEL + '}[5m])' + OWNER_JOIN, "{{bridge_id}}")], 12, 61, unit="short"),
-    panel("Instance RSS by provider", [('sum by (bridge_id, provider) (heimdall_instance_resident_bytes{' + BRIDGE_SEL + '})', "{{bridge_id}} {{provider}}")], 0, 69, unit="bytes"),
-    panel("Instance CPU by provider (cores)", [('sum by (bridge_id, provider) (rate(heimdall_instance_cpu_seconds_total{' + BRIDGE_SEL + '}[5m]))', "{{bridge_id}} {{provider}}")], 12, 69, unit="short"),
-    panel("Host memory available %", [('heimdall_bridge_host_memory_bytes{kind="available",' + BRIDGE_SEL + '} / on(bridge_id) heimdall_bridge_host_memory_bytes{kind="total"}', "{{bridge_id}}")], 0, 77, unit="percentunit", extra_fc={"min": 0, "max": 1}),
+    # Resource stats left the heartbeat (TELF-2): they arrive once per 30-minute
+    # telemetry window, only for opted-in bridges, as heimdall_bridge_telemetry_*.
+    row("Bridge host resources (30-minute telemetry windows, opt-in)", 60),
+    panel("Bridge process RSS", [('heimdall_bridge_telemetry_resident_bytes{' + BRIDGE_SEL + '}' + OWNER_JOIN, "{{bridge_id}} {{kind}}")], 0, 61, unit="bytes",
+          desc=TELEMETRY_WINDOW_DESC),
+    panel("Bridge CPU (cores)", [('heimdall_bridge_telemetry_cpu_cores{' + BRIDGE_SEL + '}' + OWNER_JOIN, "{{bridge_id}}")], 12, 61, unit="short",
+          desc=TELEMETRY_WINDOW_DESC),
+    panel("Instance RSS by provider", [('sum by (bridge_id, kind) (heimdall_bridge_telemetry_instance_resident_bytes{' + BRIDGE_SEL + '})', "{{bridge_id}} {{kind}}")], 0, 69, unit="bytes",
+          desc=TELEMETRY_WINDOW_DESC),
+    panel("Instance CPU by provider (cores)", [('sum by (bridge_id, kind) (heimdall_bridge_telemetry_instance_cpu_cores{' + BRIDGE_SEL + '})', "{{bridge_id}} {{kind}}")], 12, 69, unit="short",
+          desc=TELEMETRY_WINDOW_DESC),
+    panel("Host memory available %", [('heimdall_bridge_telemetry_host_memory_bytes{kind="available",' + BRIDGE_SEL + '} / on(bridge_id) heimdall_bridge_telemetry_host_memory_bytes{kind="total"}', "{{bridge_id}}")], 0, 77, unit="percentunit", extra_fc={"min": 0, "max": 1},
+          desc=TELEMETRY_WINDOW_DESC),
     panel("Host load1 / disk free", [
-        ('heimdall_bridge_host_load1{' + BRIDGE_SEL + '}', "load1 {{bridge_id}}"),
-        ('heimdall_bridge_disk_free_bytes{' + BRIDGE_SEL + '} / 1e9', "disk free GB {{bridge_id}}"),
-    ], 12, 77, unit="short", desc="Disk is a panel, never a page: it is the customer's machine."),
+        ('heimdall_bridge_telemetry_host_load1{' + BRIDGE_SEL + '}', "load1 {{bridge_id}}"),
+        ('heimdall_bridge_telemetry_disk_free_bytes{' + BRIDGE_SEL + '} / 1e9', "disk free GB {{bridge_id}}"),
+    ], 12, 77, unit="short", desc="Disk is a panel, never a page: it is the customer's machine. " + TELEMETRY_WINDOW_DESC),
 
     # bridge_logs plan v2 section 5: errors/h per bridge (one series per bridge,
     # no code) and the raw events of the selected bridge(s) from VictoriaLogs.
@@ -570,3 +579,76 @@ hub_db.update({
 })
 hub_db["templating"]["list"][2]["options"][0]["value"] = "$__all"
 write("hub-db.json", hub_db)
+
+# ---------------------------------------------------------------------------
+# Recall: the Grafana twin of the Home "Recall health" widget (REQ-TELF-4).
+# Every series is the latest 30-minute telemetry window of an opted-in bridge
+# (src/hub/service/project/telemetry_metrics.odin); the widget reads the same
+# windows from /api/v1/me/widgets/recall and computes p50/p95 the same way.
+RSEL = 'bridge_id=~"$bridge"'
+RECALL_GUIDE = """\
+**30-minute grain.** Bridges send one telemetry batch per completed 30-minute UTC window, and only
+when telemetry is on for that bridge (Settings → Bridges). Each series shows the **latest window**
+and steps at most once per window; a bridge with telemetry off has no series. Gaps mean the bridge
+was offline or opted out, not zero traffic: a received window with no queries reports `0` queries.
+
+* **Status** follows the widget: *Unavailable* if the embedding worker was unavailable at any sample,
+  *Ready* if it was ready throughout, *Warming* otherwise, *Off* when there is no model.
+* **p50 / p95** are interpolated from the bridge's latency histogram (bounds 1, 5, 20, 50, 100, 250,
+  1000 ms) and clamped to the observed min/max, exactly as on Home.
+* **Semantic share** = queries that used the vector arm ÷ all queries (recall + search).
+"""
+worker_status = ('(heimdall_bridge_recall_worker_state{kind="max",' + RSEL + '} == 3)'
+                 ' or ignoring(kind) (heimdall_bridge_recall_worker_state{kind="min",' + RSEL + '} == 2)'
+                 ' or ignoring(kind) clamp_max(heimdall_bridge_recall_worker_state{kind="max",' + RSEL + '}, 1)')
+status_map = [{"type": "value", "options": {"0": {"text": "Off", "color": "text"}, "1": {"text": "Warming", "color": "orange"},
+                                             "2": {"text": "Ready", "color": "green"}, "3": {"text": "Unavailable", "color": "red"}}}]
+recall_panels = [
+    row("Status and reading guide", 0),
+    panel("Status", [(worker_status, "{{bridge_id}}", True)], 0, 1, w=6, h=4, kind="stat",
+          options={**stat_opts, "textMode": "value_and_name", "colorMode": "background"}, extra_fc={"mappings": status_map},
+          desc="Embedding worker state over the latest window (see the guide)."),
+    panel("Recall p50 / p95", [
+        ('heimdall_bridge_recall_latency_p50_milliseconds{kind="recall",' + RSEL + '}', "p50 {{bridge_id}}", True),
+        ('heimdall_bridge_recall_latency_p95_milliseconds{kind="recall",' + RSEL + '}', "p95 {{bridge_id}}", True),
+    ], 6, 1, w=6, h=4, kind="stat", unit="ms", options={**stat_opts, "textMode": "value_and_name"}, no_value="No queries"),
+    panel("Semantic share", [('heimdall_bridge_recall_semantic_queries{' + RSEL + '} / on(bridge_id) sum by (bridge_id) (heimdall_bridge_recall_queries{' + RSEL + '})', "{{bridge_id}}", True)],
+          12, 1, w=6, h=4, kind="stat", unit="percentunit", options={**stat_opts, "textMode": "value_and_name"}, no_value="No queries"),
+    panel("Last window ended", [('(heimdall_bridge_telemetry_window_start_timestamp_seconds{' + RSEL + '} + 1800) * 1000', "{{bridge_id}}", True)],
+          18, 1, w=6, h=4, kind="stat", unit="dateTimeFromNow", options={**stat_opts, "textMode": "value_and_name"}, no_value="Telemetry off"),
+    text_panel("How to read this dashboard", RECALL_GUIDE, 0, 5, h=7),
+
+    row("Queries and latency", 12),
+    panel("Queries per window", [('heimdall_bridge_recall_queries{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 13, unit="short",
+          extra_fc={"custom": {"drawStyle": "bars", "fillOpacity": 60}}, desc="agent.recall (recall) and agent.search (search) answered on the bridge's local endpoint, per 30-minute window."),
+    panel("Latency p50 / p95", [
+        ('heimdall_bridge_recall_latency_p50_milliseconds{' + RSEL + '}', "p50 {{bridge_id}} {{kind}}"),
+        ('heimdall_bridge_recall_latency_p95_milliseconds{' + RSEL + '}', "p95 {{bridge_id}} {{kind}}"),
+    ], 12, 13, unit="ms", desc="Interpolated from the bridge histogram; absent for a window without queries of that kind."),
+    panel("Semantic share", [('heimdall_bridge_recall_semantic_queries{' + RSEL + '} / on(bridge_id) sum by (bridge_id) (heimdall_bridge_recall_queries{' + RSEL + '})', "{{bridge_id}}")],
+          0, 21, unit="percentunit", extra_fc={"min": 0, "max": 1}),
+    panel("Hints fired / cited", [('heimdall_bridge_recall_hints{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 12, 21, unit="short",
+          extra_fc={"custom": {"drawStyle": "bars", "fillOpacity": 60}}, desc="fired: message-time hints delivered to an agent. cited: distinct hint-shown memories or topics an agent later cited."),
+
+    row("Index and worker", 29),
+    panel("Index size", [('heimdall_bridge_recall_index_entries{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 30, unit="short",
+          desc="Documents and vectors in the bridge-local recall index (window mean)."),
+    panel("Embedding worker memory", [('heimdall_bridge_telemetry_resident_bytes{kind="recall_worker",' + RSEL + '}', "{{bridge_id}}")], 12, 30, unit="bytes",
+          desc="RSS of ham-embedding processes (window mean)."),
+    panel("Worker state (min / max)", [('heimdall_bridge_recall_worker_state{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 38, w=24, unit="short",
+          extra_fc={"min": 0, "max": 3, "mappings": status_map}, desc="0 off, 1 warming, 2 ready, 3 unavailable. Never average it."),
+]
+recall = dict(dashboard)
+recall.update({
+    "uid": "heimdall-recall",
+    "title": "Heimdall / Recall",
+    "tags": ["heimdall", "recall"],
+    "time": {"from": "now-24h", "to": "now"},
+    "refresh": "5m",
+    "panels": recall_panels,
+    "templating": {"list": [
+        # Only opted-in bridges have window series. Home's "Open in Grafana" sets var-bridge.
+        {"name": "bridge", "type": "query", "datasource": DS, "query": 'label_values(heimdall_bridge_telemetry_window_start_timestamp_seconds, bridge_id)', "refresh": 2, "includeAll": True, "multi": True, "allValue": ".*", "current": {"text": "All", "value": "$__all"}, "sort": 1},
+    ]},
+})
+write("recall.json", recall)
