@@ -103,7 +103,7 @@ function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boo
 
 function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
   const label = caption.state === 'command' ? caption.text : caption.state === 'not-sent' ? 'Not sent: ' + caption.reason :
-    caption.state === 'sending' ? 'Sending' : caption.state === 'sent' ? 'Sent' : '';
+    caption.state === 'sending' ? 'Sending' : caption.state === 'sent' ? 'Sent' : caption.state === 'held' ? 'Held until you say “over”' : '';
   return <p className="mt-2 flex min-w-0 flex-wrap gap-x-2 text-body-sm text-muted" data-debug-id="voice-transcript-caption">
     {caption.state !== 'not-sent' && caption.state !== 'command' && <span className="min-w-0 [overflow-wrap:anywhere]">
       <span className="font-medium text-primary">You:</span>{' '}
@@ -114,27 +114,28 @@ function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
 }
 
 const HINTS = ['Computer, mute', 'Computer, unmute', 'Computer, end call'];
+const WALKIE_HINTS = ['over', 'over and out', 'Computer, mute'];
 
 /**
  * Now and then a voice-command hint takes the waveform's place for a few
  * seconds (a random 7–14 s gap, about 3.5 s on screen), then the waveform returns.
  */
-function useCommandHint(enabled: boolean): string {
+function useCommandHint(enabled: boolean, hints: readonly string[] = HINTS): string {
   const [hint, setHint] = useState('');
   useEffect(() => {
     if (!enabled) { setHint(''); return; }
     let timer: ReturnType<typeof setTimeout>;
-    let next = Math.floor(Math.random() * HINTS.length);
+    let next = Math.floor(Math.random() * hints.length);
     const schedule = () => {
       timer = setTimeout(() => {
-        setHint(HINTS[next % HINTS.length]);
+        setHint(hints[next % hints.length]);
         next += 1;
         timer = setTimeout(() => { setHint(''); schedule(); }, 3500);
       }, 7000 + Math.random() * 7000);
     };
     schedule();
     return () => clearTimeout(timer);
-  }, [enabled]);
+  }, [enabled, hints]);
   return hint;
 }
 
@@ -167,7 +168,12 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
   const here = active?.target.conversationId === conversationId;
   const issue = error?.target.conversationId === conversationId ? error.text : '';
   const live = Boolean(here && active && active.state !== 'waking' && active.state !== 'paused');
-  const hint = useCommandHint(live);
+  const walkie = Boolean(here && active?.walkieTalkie);
+  const randomHint = useCommandHint(live && !active?.walkieHint, walkie ? WALKIE_HINTS : HINTS);
+  // Held speech after ~10 s of silence: the reminder stays until you speak again.
+  const sayOver = Boolean(here && active?.walkieHint);
+  const hint = sayOver ? '' : randomHint;
+  const showHint = sayOver || Boolean(hint);
   const elapsed = useElapsed(here && active && active.state !== 'waking' ? active.since : undefined);
   const [menuOpen, setMenuOpen] = useState(false);
   const [copyResult, setCopyResult] = useState('');
@@ -196,17 +202,19 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
         </span>
         <span className="text-caption text-muted" data-debug-id="voice-call-phase" role="status">{stateText}</span>
         {elapsed && <time className="font-mono text-caption tabular-nums text-faint">{elapsed}</time>}
+        {walkie && <span className="text-caption text-faint" data-debug-id="voice-walkie-talkie-badge" title="Say “over” to send, “over and out” to end the call">· Walkie-talkie</span>}
       </span>
       {active.state === 'paused' &&
         <IconButton icon="play" label="Resume" variant="solid" size="sm" className={callAction}
           onClick={manager.resumeAudio} data-debug-id="voice-call-resume-btn" />}
       <div className="relative flex h-7 min-w-[64px] flex-1 items-center">
-        <div className={'flex w-full items-center transition-opacity duration-300 ' + (hint ? 'opacity-0' : 'opacity-100')}>
+        <div className={'flex w-full items-center transition-opacity duration-300 ' + (showHint ? 'opacity-0' : 'opacity-100')}>
           <Waveform analyser={active.analyser} running={active.state === 'speaking'} />
         </div>
         <p aria-live="polite" data-debug-id="voice-call-command-hint"
-          className={'pointer-events-none absolute inset-0 flex items-center justify-center gap-2 truncate text-caption text-muted transition-opacity duration-300 ' + (hint ? 'opacity-100' : 'opacity-0')}>
-          {hint ? <><Icon name="mic" size="sm" className="shrink-0" /><span className="truncate">Try saying <span className="text-primary">“{hint}”</span></span></> : null}
+          className={'pointer-events-none absolute inset-0 flex items-center justify-center gap-2 truncate text-caption transition-opacity duration-300 ' + (showHint ? 'opacity-100' : 'opacity-0') + (sayOver ? ' text-accent' : ' text-muted')}>
+          {sayOver ? <><Icon name="mic" size="sm" className="shrink-0" /><span className="truncate">Say <span className="font-semibold">“over”</span> to send your message</span></>
+            : hint ? <><Icon name="mic" size="sm" className="shrink-0" /><span className="truncate">Try saying <span className="text-primary">“{hint}”</span></span></> : null}
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1">
@@ -214,6 +222,10 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
           size="sm" className={callAction} onClick={manager.toggleMute} data-debug-id="voice-call-mute-btn" />
         <Menu align="end" side="top" label="Call options" open={menuOpen} onOpenChange={setMenuOpen}
           trigger={<IconButton icon="more-horizontal" label="Call options" size="sm" className={callAction} data-debug-id="voice-call-options-btn" />}>
+          <Menu.CheckboxItem checked={walkie} data-debug-id="voice-walkie-talkie-toggle"
+            onClick={() => manager.setWalkieTalkie(!walkie)}>
+            Walkie-talkie mode
+          </Menu.CheckboxItem>
           <Menu.Item data-debug-id="voice-copy-diagnostics" onClick={() => { copyDiagnostics(); setMenuOpen(false); }}>
             <Icon name="copy" size={15} />
             <span>Copy voice diagnostics</span>

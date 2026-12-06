@@ -2475,3 +2475,31 @@ test('agent handoff keeps the same call but fences old playback and routes new s
   await setImmediate();
   assert.deepEqual(releases, [returned]);
 });
+
+test('walkie-talkie ending: only a trailing "over" or "over and out" ends a message', async () => {
+  const { walkieEnding } = await import('../src/ui/services/voice/CallManager.ts');
+  assert.deepEqual(walkieEnding('Check the logs, over.'), { body: 'Check the logs', end: 'over' });
+  assert.deepEqual(walkieEnding('Over'), { body: '', end: 'over' });
+  assert.deepEqual(walkieEnding('Can you go over the plan again'), { body: 'Can you go over the plan again', end: null });
+  assert.deepEqual(walkieEnding('Looks good. Over and out.'), { body: 'Looks good', end: 'out' });
+  assert.deepEqual(walkieEnding('game over and outage'), { body: 'game over and outage', end: null });
+});
+
+test('walkie-talkie mode holds speech until "over" and ends the call on "over and out"', async t => {
+  const f = await fixture(t);
+  f.manager.setWalkieTalkie(true);
+  try {
+    assert.equal(f.manager.snapshot().active?.walkieTalkie, true);
+    await f.say('Check the build logs');
+    assert.deepEqual(f.spoken, [], 'nothing is sent before "over"');
+    assert.deepEqual(f.manager.snapshot().active?.transcript, { state: 'held', text: 'Check the build logs' });
+    await f.say('and go over the failures, over.');
+    assert.deepEqual(f.spoken, ['Check the build logs and go over the failures'], 'held speech goes as one message; a mid-sentence "over" does not send');
+    await f.say('Looks good. Over and out.');
+    await setImmediate();
+    assert.deepEqual(f.spoken.at(-1), 'Looks good');
+    assert.equal(f.manager.snapshot().active, undefined, '"over and out" ends the call');
+  } finally {
+    f.manager.setWalkieTalkie(false);
+  }
+});

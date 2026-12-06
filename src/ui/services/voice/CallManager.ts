@@ -61,7 +61,9 @@ type TranscriptNotSentReason = 'no speech' | 'filtered as echo' | 'call muted' |
 export type TranscriptCaption =
   | { state: 'preview' | 'sending' | 'sent'; text: string }
   | { state: 'command'; text: 'Muted' | 'Unmuted' }
-  | { state: 'not-sent'; reason: TranscriptNotSentReason };
+  | { state: 'not-sent'; reason: TranscriptNotSentReason }
+  /** Walkie-talkie mode: what you said so far, kept until you say "over". */
+  | { state: 'held'; text: string };
 interface Active {
   target: CallTarget;
   since: number;
@@ -70,6 +72,10 @@ interface Active {
   caption: string;
   transcript?: TranscriptCaption;
   analyser?: AnalyserNode;
+  /** Walkie-talkie mode: speech is held and sent when you say "over"; "over and out" also ends the call. */
+  walkieTalkie?: boolean;
+  /** Held speech has waited WALKIE_HINT_MS in silence: remind the user to say "over". */
+  walkieHint?: boolean;
 }
 export interface SpokenReply {
   conversationId: string;
@@ -124,6 +130,12 @@ const ACK_WINDOW = 64;
 const DEBUG_REPLY_BUFFER_UNITS = 1024 * 1024;
 const ECHO_TAIL_MS = 1500;
 const TRANSCRIPT_RESULT_MS = 5000;
+/** Silence after held speech before the "say over" reminder. */
+export const WALKIE_HINT_MS = 10_000;
+const WALKIE_STORAGE_KEY = 'heimdall:voice:walkieTalkie';
+function readWalkieTalkie(): boolean {
+  try { return globalThis.localStorage?.getItem(WALKIE_STORAGE_KEY) === '1'; } catch { return false; }
+}
 const MAX_NATIVE_HYPOTHESIS_CHARS = 4096;
 
 interface EchoOutput {
@@ -321,6 +333,9 @@ interface Run {
   posting: Map<string, { interrupted: boolean; debugInterruptionReason?: string; deliveredInput?: string; earlyInputs?: readonly string[] }>;
   retrySpeech?: { speech: Utterance; text: string };
   profile: VoiceProfile;
+  /** Walkie-talkie mode: final transcripts not sent yet. */
+  walkieHeld: string[];
+  walkieTimer?: ReturnType<typeof setTimeout>;
 }
 const NO_HEARD = new Map<string, number>();
 export const EMPTY_CALL: CallSnapshot = { heard: NO_HEARD };
@@ -380,6 +395,18 @@ function speechServiceError(code: string): string {
 }
 const word = /[\p{L}\p{M}\p{N}]+/gu;
 function words(text: string) { return Array.from(text.matchAll(word)); }
+
+/**
+ * Walkie-talkie ending: "over" or "over and out" as the LAST words (case and
+ * punctuation ignored). body is the text before it, punctuation trimmed.
+ */
+export function walkieEnding(text: string): { body: string; end: 'over' | 'out' | null } {
+  const trimmed = text.trim();
+  const m = trimmed.match(/^(.*?)[\s,.;:!?-]*\bover(?:[\s,.;:!?-]+and[\s,.;:!?-]+out)?[\s,.;:!?]*$/isu);
+  if (!m) return { body: trimmed, end: null };
+  const out = /\band[\s,.;:!?-]+out[\s,.;:!?]*$/iu.test(trimmed);
+  return { body: m[1].replace(/[\s,;:-]+$/u, '').trim(), end: out ? 'out' : 'over' };
+}
 function signature(token: RegExpMatchArray) { return token[0].normalize('NFC').toLowerCase(); }
 
 function withoutEcho(text: string, references: string[]): string {
@@ -426,7 +453,23 @@ export class CallManager {
   // The failed-wake cue may outlive its run while the error is shown.
   private statusCancel?: () => void;
   private foreground = true;
+  private walkieTalkie = readWalkieTalkie();
   constructor(private readonly env: CallEnvironment) {}
+
+  /** Walkie-talkie mode (kept across calls): hold speech until "over"; "over and out" ends the call. */
+  setWalkieTalkie = (on: boolean) => {
+    this.walkieTalkie = on;
+    try { globalThis.localStorage?.setItem(WALKIE_STORAGE_KEY, on ? '1' : '0'); } catch { /* storage unavailable */ }
+    const r = this.run;
+    if (!r) return;
+    if (!on && r.walkieHeld.length) {
+      // Turning it off sends nothing held: the user never said "over".
+      r.walkieHeld = [];
+      clearTimeout(r.walkieTimer);
+      this.clearTranscript(r);
+    }
+    this.view(r, { walkieTalkie: on, walkieHint: false });
+  };
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.state;
   spokenReplySnapshot = () => this.spokenReply;
@@ -589,7 +632,7 @@ export class CallManager {
     this.log(r, 'log', 'call.start', { phase: 'waking',
       sttProviderKind: 'stt', ttsProviderKind: 'tts',
       maxSocketBytes: BUFFER_LIMIT, maxFrameBytes: FRAME_BYTES });
-    this.update({ debugging: debug?.startedAt, active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser } });
+    this.update({ debugging: debug?.startedAt, active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser, walkieTalkie: this.walkieTalkie } });
     this.keepAwake(r);
     try {
       // A redial must not race a preceding Hang up, including one whose
@@ -625,7 +668,7 @@ export class CallManager {
   }
 
   private newRun(target: CallTarget, profile: VoiceProfile, playback: CallPlayback, muted: boolean, debug?: VoiceDebugRecorder): Run {
-    return { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], ttsUnavailable: false,
+    return { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], walkieHeld: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
@@ -822,6 +865,7 @@ export class CallManager {
     this.run = undefined;
     r.abort.abort();
     clearTimeout(r.timer);
+    clearTimeout(r.walkieTimer);
     this.releaseWakeLock(r);
     this.closeAttachment(r, keepStatus);
     r.playback.close();
@@ -1046,6 +1090,10 @@ export class CallManager {
   }
   private speechStart(r: Run, onsetSamples = 0) {
     if (!this.isCurrent(r) || !r.ready) return;
+    if (r.walkieHeld.length) {
+      clearTimeout(r.walkieTimer);
+      if (this.state.active?.walkieHint) this.view(r, { walkieHint: false });
+    }
     r.held = true;
     if (r.profile.speaker_lock?.enabled) {
       if (r.speakerCandidate) this.dropSpeaker(r, r.speakerCandidate, 'superseded by new speech');
@@ -1521,7 +1569,37 @@ export class CallManager {
     if (r.profile.speaker_lock?.enabled && !speech.speakerVerified) return;
     const text = speech.final;
     if (!text || speech.discarded || r.muted) return;
+    if (this.walkieTalkie) { this.submitWalkie(r, speech, text); return; }
     void this.sendSpeech(r, speech, text);
+  }
+  /**
+   * Walkie-talkie: each utterance is held until one ENDS with "over" (an "over"
+   * mid-sentence is just a word); then everything held is sent as one message.
+   * "Over and out" sends what is held, if anything, and ends the call.
+   */
+  private submitWalkie(r: Run, speech: Utterance, text: string) {
+    const { body, end } = walkieEnding(text);
+    clearTimeout(r.walkieTimer);
+    if (body) r.walkieHeld.push(body);
+    const held = r.walkieHeld.join(' ').trim();
+    if (!end) {
+      this.view(r, { walkieHint: false });
+      if (held) {
+        this.showTranscript(r, speech, { state: 'held', text: held });
+        r.walkieTimer = setTimeout(() => {
+          if (this.isCurrent(r) && r.walkieHeld.length && !r.speech) this.view(r, { walkieHint: true });
+        }, WALKIE_HINT_MS);
+      }
+      return;
+    }
+    r.walkieHeld = [];
+    this.view(r, { walkieHint: false });
+    const send = held ? this.sendSpeech(r, speech, held) : Promise.resolve();
+    if (end === 'out') {
+      void send.finally(() => {
+        if (this.dispose(r, true)) this.env.playCommandCue?.('hangup');
+      });
+    }
   }
   private async sendSpeech(r: Run, speech: Utterance, text: string) {
     const socket = r.socket;
