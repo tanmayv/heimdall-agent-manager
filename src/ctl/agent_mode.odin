@@ -2013,6 +2013,7 @@ extension_from_mime :: proc(mime: string) -> string {
 	case "image/gif": return "gif"
 	case "image/webp": return "webp"
 	case "image/svg+xml": return "svg"
+	case "video/mp4": return "mp4"
 	case "application/pdf": return "pdf"
 	case "application/zip": return "zip"
 	case "application/gzip": return "gz"
@@ -2031,6 +2032,7 @@ extension_from_kind :: proc(kind: string) -> string {
 	case "jpeg", "jpg": return "jpg"
 	case "gif": return "gif"
 	case "webp": return "webp"
+	case "video", "mp4": return "mp4"
 	case "pdf": return "pdf"
 	}
 	return ""

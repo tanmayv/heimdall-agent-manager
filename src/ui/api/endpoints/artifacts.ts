@@ -6,6 +6,7 @@ import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { HTML_BUNDLE_KIND } from '../../utils/htmlBundle';
 import { openArtifactContentBlob, type ArtifactLockReason } from '../../utils/artifactContentVault';
 import { AUDIO_ARTIFACT_KIND, isAudioArtifact } from '../../utils/audioArtifact';
+import { VIDEO_ARTIFACT_KIND, isVideoArtifact } from '../../utils/videoArtifact';
 import {
   isVaultArmored,
   encryptVaultText,
@@ -177,6 +178,7 @@ function inferKind(kind: string, mime: string, ext: string, name: string, render
   if (normalizedMime === 'text/csv' || normalizedExt === '.csv' || normalizedName.endsWith('.csv')) return 'csv';
   if (normalizedMime === 'text/html' || ['.html', '.htm'].includes(normalizedExt) || normalizedName.endsWith('.html') || normalizedName.endsWith('.htm')) return 'html';
   if (isAudioArtifact({ mime: normalizedMime, ext: normalizedExt, name: normalizedName })) return AUDIO_ARTIFACT_KIND;
+  if (isVideoArtifact({ mime: normalizedMime, ext: normalizedExt, name: normalizedName })) return VIDEO_ARTIFACT_KIND;
   return '';
 }
 
@@ -196,6 +198,8 @@ function inferMime(kind: string, explicitMime: string): string {
       return 'text/csv';
     case 'html':
       return 'text/html';
+    case VIDEO_ARTIFACT_KIND:
+      return 'video/mp4';
     default:
       return '';
   }

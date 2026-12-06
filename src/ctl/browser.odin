@@ -15,6 +15,8 @@ import contracts "odin_test:contracts"
 // holds control of the tab, with exit code 3.
 
 CTL_BROWSER_EXIT_HUMAN_CONTROL :: 3
+// Mirrors BROWSER_RECORD_MAX_SECONDS on the Bridge, which checks it again.
+CTL_BROWSER_RECORD_MAX_SECONDS :: 600
 
 ctl_browser_usage :: proc() {
 	fmt.println("ham-ctl browser tabs [--json]                                  sessions you may use: yours and your owner's Browser tabs")
@@ -28,6 +30,8 @@ ctl_browser_usage :: proc() {
 	fmt.println("ham-ctl browser type <id> --text <t> [--ref e123 | --x --y] [--clear] [--submit]")
 	fmt.println("ham-ctl browser press <id> <key>                               Enter, Tab, Escape, ArrowDown, a, Control+a ...")
 	fmt.println("ham-ctl browser scroll <id> --dy <px> [--dx <px>] [--ref e123 | --x --y]")
+	fmt.println("ham-ctl browser record start <id> [--max-seconds N]               record the tab (default 120 s, at most 600)")
+	fmt.println("ham-ctl browser record stop <id> [--out f.mp4] [--artifact [--name n]]  stop and save the MP4")
 	fmt.println("Coordinates are CSS pixels in the tab's viewport. Input and navigation exit 3 while a person has control: wait, then retry.")
 }
 
@@ -37,6 +41,7 @@ Ctl_Browser_Params :: struct {
 	xy: bool,
 	x, y, dx, dy: f64,
 	full_page, submit, clear: bool,
+	max_seconds: int,
 }
 
 Ctl_Browser_Request :: struct {
@@ -47,7 +52,7 @@ Ctl_Browser_Request :: struct {
 }
 
 @(private = "file")
-CTL_BROWSER_VALUE_FLAGS :: [?]string{"--ref", "--text", "--x", "--y", "--dx", "--dy", "--format", "--out", "--name",
+CTL_BROWSER_VALUE_FLAGS :: [?]string{"--ref", "--text", "--x", "--y", "--dx", "--dy", "--format", "--out", "--name", "--max-seconds",
 	"--bridge-endpoint", "--agent-token", "--task", "--chain", "--description"}
 @(private = "file")
 CTL_BROWSER_BOOL_FLAGS :: [?]string{"--json", "--full-page", "--artifact", "--submit", "--clear", "--agent-mode"}
@@ -103,6 +108,14 @@ ctl_browser_parse :: proc(argv: []string) -> (req: Ctl_Browser_Request, err: str
 	case "press":
 		err = want(args, 2, "press <id> <key>")
 		if err == "" do p.key = args[1]
+	case "record":
+		// `record start|stop <id>` is agent.browser.record_start|record_stop.
+		err = want(args, 2, "record start|stop <id>")
+		if err == "" && args[0] != "start" && args[0] != "stop" do err = "usage: ham-ctl browser record start|stop <id>"
+		if err == "" {
+			req.verb = strings.concatenate({"record_", args[0]}, context.temp_allocator)
+			args = args[1:]
+		}
 	case:
 		return {}, fmt.tprintf("unknown browser command %q", req.verb)
 	}
@@ -143,7 +156,14 @@ ctl_browser_parse :: proc(argv: []string) -> (req: Ctl_Browser_Request, err: str
 	if (pointing || values["--text"] != "") && req.verb != "click" && req.verb != "hover" && req.verb != "type" && req.verb != "scroll" {
 		return {}, fmt.tprintf("%s takes no --ref, --x/--y or --text", req.verb)
 	}
-	if (req.artifact || req.out != "" || p.full_page) && req.verb != "screenshot" do return {}, "--out, --artifact and --full-page are for screenshot"
+	if p.full_page && req.verb != "screenshot" do return {}, "--full-page is for screenshot"
+	if (req.artifact || req.out != "") && req.verb != "screenshot" && req.verb != "record_stop" do return {}, "--out and --artifact are for screenshot and record stop"
+	if raw, has := values["--max-seconds"]; has {
+		if req.verb != "record_start" do return {}, "--max-seconds is for record start"
+		seconds, ok := strconv.parse_int(raw, 10)
+		if !ok || seconds < 1 || seconds > CTL_BROWSER_RECORD_MAX_SECONDS do return {}, fmt.tprintf("--max-seconds is 1 to %d", CTL_BROWSER_RECORD_MAX_SECONDS)
+		p.max_seconds = seconds
+	}
 	if _, has := values["--format"]; has && req.verb != "snapshot" do return {}, "--format is for snapshot"
 	return req, ""
 }
@@ -157,7 +177,7 @@ ctl_browser :: proc(endpoint, token: string, argv: []string) {
 	if result.upload_path == "" do return
 	// --artifact: upload the written PNG through the ordinary artifact path.
 	artifact_args := make([dynamic]string, context.temp_allocator)
-	append(&artifact_args, "--name", result.upload_name, "--kind", "image", "--file", result.upload_path, "--content-type", "image/png")
+	append(&artifact_args, "--name", result.upload_name, "--kind", result.upload_kind, "--file", result.upload_path, "--content-type", result.upload_type)
 	for flag in ([?]string{"--task", "--chain", "--description"}) {
 		if v := option_value(argv, flag, ""); v != "" do append(&artifact_args, flag, v)
 	}
@@ -167,7 +187,8 @@ ctl_browser :: proc(endpoint, token: string, argv: []string) {
 Ctl_Browser_Result :: struct {
 	stdout, stderr: string,
 	exit_code: int,
-	upload_path, upload_name: string, // A screenshot to upload with --artifact.
+	upload_path, upload_name: string, // A screenshot or recording to upload with --artifact.
+	upload_kind, upload_type: string, // Its artifact kind and content type.
 }
 
 // Runs one browser command against the local Bridge without printing or
@@ -196,13 +217,14 @@ ctl_browser_exec :: proc(endpoint, token: string, argv: []string) -> (result: Ct
 	if !reply.ok {
 		if req.json_out do result.stdout = strings.concatenate({raw, "\n"}, context.temp_allocator)
 		message := reply.error.message if reply.error.message != "" else "the Bridge refused the command"
-		result.stderr = fmt.tprintf("ham-ctl browser %s: %s (%s)\n", req.verb, message, reply.error.code)
+		result.stderr = fmt.tprintf("ham-ctl browser %s: %s (%s)\n", ctl_browser_verb_label(req.verb), message, reply.error.code)
 		result.exit_code = CTL_BROWSER_EXIT_HUMAN_CONTROL if reply.error.code == "human_control" else 1
 		return
 	}
 	data := ctl_browser_data(raw)
 	switch {
 	case req.verb == "screenshot": return ctl_browser_screenshot(req, data)
+	case req.verb == "record_stop": return ctl_browser_recording(req, data)
 	case req.json_out: result.stdout = strings.concatenate({data, "\n"}, context.temp_allocator)
 	case: result.stdout = ctl_browser_text(req, data)
 	}
@@ -253,6 +275,10 @@ ctl_browser_text :: proc(req: Ctl_Browser_Request, data: string) -> string {
 		if snap.truncated do fmt.sbprintf(&b, "(truncated after %d nodes)\n", snap.count)
 	case "close":
 		strings.write_string(&b, "closed\n")
+	case "record_start":
+		started: struct {max_seconds: int}
+		_ = json.unmarshal_string(data, &started, allocator = context.temp_allocator)
+		fmt.sbprintf(&b, "recording; it stops capturing after %d s. Save it with `ham-ctl browser record stop %s`\n", started.max_seconds, req.params.session_id)
 	case:
 		done: struct {done: string, x, y: f64}
 		_ = json.unmarshal_string(data, &done, allocator = context.temp_allocator)
@@ -265,13 +291,19 @@ ctl_browser_text :: proc(req: Ctl_Browser_Request, data: string) -> string {
 	return strings.to_string(b)
 }
 
-// Where a screenshot goes without --out: the temp directory, never the
-// agent's working tree.
-ctl_browser_default_png :: proc(session_id: string) -> string {
+// "record_stop" is typed as `record stop`.
+ctl_browser_verb_label :: proc(verb: string) -> string {
+	if strings.has_prefix(verb, "record_") do return strings.concatenate({"record ", verb[len("record_"):]}, context.temp_allocator)
+	return verb
+}
+
+// Where a screenshot or recording goes without --out: the temp directory,
+// never the agent's working tree.
+ctl_browser_default_path :: proc(session_id, extension: string) -> string {
 	dir := os.get_env("TMPDIR", context.temp_allocator)
 	if dir == "" do dir = "/tmp"
 	stamp := time.now()._nsec / 1_000_000
-	return fmt.tprintf("%s/ham-browser-%s-%d.png", strings.trim_right(dir, "/"), session_id[:8], stamp)
+	return fmt.tprintf("%s/ham-browser-%s-%d.%s", strings.trim_right(dir, "/"), session_id[:8], stamp, extension)
 }
 
 ctl_browser_screenshot :: proc(req: Ctl_Browser_Request, data: string) -> (result: Ctl_Browser_Result) {
@@ -285,7 +317,7 @@ ctl_browser_screenshot :: proc(req: Ctl_Browser_Request, data: string) -> (resul
 		result.stderr, result.exit_code = "ham-ctl browser screenshot: the image is not valid base64\n", 1
 		return
 	}
-	path := req.out if req.out != "" else ctl_browser_default_png(req.params.session_id)
+	path := req.out if req.out != "" else ctl_browser_default_path(req.params.session_id, "png")
 	if write_err := os.write_entire_file(path, png); write_err != nil {
 		result.stderr, result.exit_code = fmt.tprintf("ham-ctl browser screenshot: cannot write %s: %v\n", path, write_err), 1
 		return
@@ -298,10 +330,59 @@ ctl_browser_screenshot :: proc(req: Ctl_Browser_Request, data: string) -> (resul
 	}
 	if req.artifact {
 		result.upload_path = path
+		result.upload_kind, result.upload_type = "image", "image/png"
 		result.upload_name = req.name
 		if result.upload_name == "" {
 			result.upload_name = strings.concatenate({"Screenshot: ", shot.title}, context.temp_allocator) if shot.title != "" else "Browser screenshot"
 		}
+	}
+	return
+}
+
+// `record stop`: writes the MP4 and, with --artifact, uploads it as a video
+// artifact unless it is over the artifact limit, in which case the file stays
+// where it was written and the command says so (exit 1).
+ctl_browser_recording :: proc(req: Ctl_Browser_Request, data: string) -> (result: Ctl_Browser_Result) {
+	video: struct {data, stopped_early, url, title: string, bytes, frames, width, height: int, duration_ms: i64}
+	if json.unmarshal_string(data, &video, allocator = context.temp_allocator) != nil || video.data == "" {
+		result.stderr, result.exit_code = "ham-ctl browser record stop: the Bridge returned no video\n", 1
+		return
+	}
+	mp4, decode_err := base64.decode(video.data, allocator = context.temp_allocator)
+	if decode_err != nil {
+		result.stderr, result.exit_code = "ham-ctl browser record stop: the video is not valid base64\n", 1
+		return
+	}
+	path := req.out if req.out != "" else ctl_browser_default_path(req.params.session_id, "mp4")
+	if write_err := os.write_entire_file(path, mp4); write_err != nil {
+		result.stderr, result.exit_code = fmt.tprintf("ham-ctl browser record stop: cannot write %s: %v\n", path, write_err), 1
+		return
+	}
+	seconds := f64(video.duration_ms) / 1000
+	if req.json_out {
+		encoded, _ := json.marshal(struct {path, url, title, stopped_early: string, width, height, frames, bytes: int, duration_seconds: f64}{
+			path, video.url, video.title, video.stopped_early, video.width, video.height, video.frames, len(mp4), seconds}, allocator = context.temp_allocator)
+		result.stdout = strings.concatenate({string(encoded), "\n"}, context.temp_allocator)
+	} else {
+		result.stdout = fmt.tprintf("%s  (%dx%d, %.1f s, %d frames, %d bytes)\n", path, video.width, video.height, seconds, video.frames, len(mp4))
+	}
+	switch video.stopped_early {
+	case "max_seconds": result.stderr = "ham-ctl browser record stop: the recording reached its --max-seconds limit before stop\n"
+	case "disk": result.stderr = "ham-ctl browser record stop: the recording reached the Bridge's disk limit before stop\n"
+	case "write_failed": result.stderr = "ham-ctl browser record stop: the Bridge could not write more frames; the video ends there\n"
+	}
+	if !req.artifact do return
+	if size_err := ctl_artifact_content_size_error(len(mp4)); size_err != "" {
+		result.stderr = fmt.tprintf("%sham-ctl browser record stop: not uploaded: the video is %.1f MiB, over the %s artifact limit. It stays at %s; record a shorter stretch to upload it.\n",
+			result.stderr, f64(len(mp4)) / (1024 * 1024), contracts.ARTIFACT_MAX_CONTENT_LABEL, path)
+		result.exit_code = 1
+		return
+	}
+	result.upload_path = path
+	result.upload_kind, result.upload_type = "video", "video/mp4"
+	result.upload_name = req.name
+	if result.upload_name == "" {
+		result.upload_name = strings.concatenate({"Recording: ", video.title, ".mp4"}, context.temp_allocator) if video.title != "" else "Browser recording.mp4"
 	}
 	return
 }

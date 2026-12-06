@@ -8,6 +8,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:log"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -546,4 +547,142 @@ agent_test_screenshots_keep_screencast :: proc(t: ^testing.T, s: ^Browser_Sessio
 		}
 		log.infof("screencast during screenshot (full_page=%v): %v", full_page, frames)
 	}
+}
+
+// Recording a real tab: start, capture with no viewer and with one, stop,
+// and check the MP4 with ffprobe (codec, size, duration). Also the time
+// limit and the frames directory going away. Needs HEIMDALL_TEST_CHROMIUM and
+// ffmpeg and ffprobe on PATH.
+@(test)
+test_browser_record_real_chromium :: proc(t: ^testing.T) {
+	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
+	if binary == "" do return
+	ffmpeg := bridge_runtime_find_on_path("ffmpeg")
+	ffprobe := bridge_runtime_find_on_path("ffprobe")
+	defer { delete(ffmpeg); delete(ffprobe) }
+	if !testing.expect(t, ffmpeg != "" && ffprobe != "", "ffmpeg and ffprobe on PATH") do return
+	sync.mutex_lock(&browser_test_registry_mu) // One real browser at a time.
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	context.allocator = context.temp_allocator
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	profile := fmt.tprintf("%s/profile", root)
+	port := stream_profile_port(profile, 0)
+	agent_test_profile, agent_test_port, agent_test_binary = profile, port, binary
+	defer {
+		agent_test_reset()
+		if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+			_ = stream_cdp_command(&conn, 99, "", "Browser.close", struct {}{})
+			httpc.websocket_close(&conn)
+			start := time.tick_now()
+			for time.tick_since(start) < 5 * time.Second {
+				if _, again := stream_cdp_verified(port, profile); again == .Absent do break
+				time.sleep(50 * time.Millisecond)
+			}
+		}
+		for _ in 0 ..< 20 {
+			if os.remove_all(root) == nil && !os.exists(root) do break
+			time.sleep(100 * time.Millisecond)
+		}
+		agent_test_profile, agent_test_port, agent_test_binary = "", 0, ""
+	}
+	// A page that keeps moving, so the screencast keeps sending frames.
+	page := fmt.tprintf("%s/moving.html", root)
+	html := `<!doctype html><title>Moving</title><div id="b" style="width:200px;height:200px;background:#c33"></div>` +
+		`<script>let i=0;setInterval(()=>{document.getElementById('b').style.marginLeft=(i++%60*10)+'px'},40)</script>`
+	testing.expect(t, os.write_entire_file(page, transmute([]byte)string(html)) == nil)
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id = strings.clone(AGENT_TEST_SESSION, runtime.heap_allocator())
+	s.owner = strings.clone("owner_1", runtime.heap_allocator())
+	s.state.session_id = s.id
+	s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
+	s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
+	browser_control_init(&s.control)
+	append(&s.commands, Browser_Command{strings.clone("open", runtime.heap_allocator()), "open", strings.clone(fmt.tprintf("file://%s", page), runtime.heap_allocator())})
+	sync.mutex_lock(&browser_mu)
+	browser_sessions[0] = s
+	s.worker = agent_test_start(s)
+	sync.mutex_unlock(&browser_mu)
+	if !testing.expect_value(t, browser_agent_wait_opened(AGENT_TEST_SESSION, 30 * time.Second), "") do return
+	id := AGENT_TEST_SESSION
+	frames_dir := fmt.tprintf("%s/recordings/%s", root, id)
+
+	// With no viewer attached the session has no screencast; recording starts one.
+	started := agent_test_ok(t, "record_start", {session_id = id})
+	testing.expect(t, strings.contains(started, `"max_seconds":120`), started)
+	testing.expect_value(t, agent_test_code("record_start", {session_id = id}), "busy")
+	time.sleep(1500 * time.Millisecond)
+	sync.mutex_lock(&browser_mu)
+	captured := len(s.recording.offsets) if s.recording != nil else 0
+	attached := s.pacer.attached
+	sync.mutex_unlock(&browser_mu)
+	testing.expectf(t, captured >= 5 && !attached, "frames captured with no viewer: %d", captured)
+	testing.expect(t, os.is_dir(frames_dir), "frames on disk while recording")
+
+	// A viewer joins mid-recording and keeps getting paced frames of the tab.
+	sync.mutex_lock(&browser_mu)
+	browser_pacer_attach(&s.pacer, 0, 0)
+	sync.mutex_unlock(&browser_mu)
+	watched := browser_frames_test_watch(s, 1500 * time.Millisecond)
+	testing.expectf(t, len(watched) >= 5, "the viewer gets frames while recording: %d", len(watched))
+	for f in watched do testing.expectf(t, f.width > 0 && f.width <= contracts.BROWSER_DEFAULT_WIDTH && f.height <= contracts.BROWSER_DEFAULT_HEIGHT, "frame %dx%d", f.width, f.height)
+
+	data, code, message := browser_agent_run("record_stop", {session_id = id}, AGENT_TEST_CALLER)
+	if !testing.expectf(t, code == "", "record_stop: %s %s", code, message) do return
+	video: struct {data, stopped_early, title: string, bytes, frames, width, height: int, duration_ms: i64}
+	testing.expect(t, json.unmarshal_string(data, &video) == nil)
+	testing.expectf(t, video.duration_ms >= 2900 && video.duration_ms <= 4500 && video.stopped_early == "" && video.title == "Moving",
+		"about 3 s recorded: %d ms, stopped early %q, title %q", video.duration_ms, video.stopped_early, video.title)
+	testing.expectf(t, video.width == 1280 && video.height == 800 && video.frames >= 10, "%dx%d, %d frames", video.width, video.height, video.frames)
+	testing.expect(t, !os.exists(frames_dir), "stop removes the frames")
+	mp4_path := fmt.tprintf("%s/recording.mp4", root)
+	mp4, decode_err := base64.decode(video.data)
+	testing.expect(t, decode_err == nil && len(mp4) == video.bytes && os.write_entire_file(mp4_path, mp4) == nil)
+	probe := agent_test_probe(t, ffprobe, mp4_path)
+	testing.expectf(t, probe.codec == "h264" && probe.width == 1280 && probe.height == 800 && probe.frames >= 10, "ffprobe: %v", probe)
+	testing.expectf(t, abs(probe.duration - f64(video.duration_ms) / 1000) < 0.1, "MP4 lasts %.3f s, recorded %d ms", probe.duration, video.duration_ms)
+	log.infof("recording: %d ms, %d frames, %d bytes; ffprobe %v", video.duration_ms, video.frames, video.bytes, probe)
+
+	// The viewer keeps getting frames after the recording stopped.
+	after := browser_frames_test_watch(s, 1 * time.Second)
+	testing.expectf(t, len(after) >= 3, "frames for the viewer after stop: %d", len(after))
+	sync.mutex_lock(&browser_mu)
+	browser_pacer_detach(&s.pacer)
+	sync.mutex_unlock(&browser_mu)
+
+	// The time limit stops the capture; the video lasts exactly that long.
+	agent_test_ok(t, "record_start", {session_id = id, max_seconds = 1})
+	time.sleep(2 * time.Second)
+	data, code, message = browser_agent_run("record_stop", {session_id = id}, AGENT_TEST_CALLER)
+	if testing.expectf(t, code == "", "record_stop: %s %s", code, message) {
+		testing.expect(t, json.unmarshal_string(data, &video) == nil)
+		testing.expectf(t, video.duration_ms == 1000 && video.stopped_early == BROWSER_RECORD_STOPPED_TIME, "%d ms, %q", video.duration_ms, video.stopped_early)
+		mp4, decode_err = base64.decode(video.data)
+		testing.expect(t, decode_err == nil && os.write_entire_file(mp4_path, mp4) == nil)
+		probe = agent_test_probe(t, ffprobe, mp4_path)
+		testing.expectf(t, probe.codec == "h264" && abs(probe.duration - 1) < 0.1, "1 s video: %v", probe)
+	}
+
+	// A recording nobody stops goes away with its session.
+	agent_test_ok(t, "record_start", {session_id = id})
+	time.sleep(300 * time.Millisecond)
+	testing.expect(t, os.is_dir(frames_dir))
+	agent_test_reset()
+	testing.expect(t, !os.exists(frames_dir), "the session's end removes the frames")
+}
+
+@(private = "file")
+Agent_Test_Probe :: struct {codec: string, width, height, frames: int, duration: f64}
+
+@(private = "file")
+agent_test_probe :: proc(t: ^testing.T, ffprobe, path: string) -> (probe: Agent_Test_Probe) {
+	state, stdout, stderr, err := os.process_exec({command = {ffprobe, "-v", "error", "-select_streams", "v:0", "-count_packets",
+		"-show_entries", "stream=codec_name,width,height,nb_read_packets:format=duration", "-of", "json", path}}, context.temp_allocator)
+	if !testing.expectf(t, err == nil && state.success, "ffprobe: %v %s", err, string(stderr)) do return
+	parsed: struct {streams: []struct {codec_name, nb_read_packets: string, width, height: int}, format: struct {duration: string}}
+	if !testing.expect(t, json.unmarshal(stdout, &parsed) == nil && len(parsed.streams) == 1, string(stdout)) do return
+	probe.codec, probe.width, probe.height = parsed.streams[0].codec_name, parsed.streams[0].width, parsed.streams[0].height
+	probe.frames, _ = strconv.parse_int(parsed.streams[0].nb_read_packets)
+	probe.duration, _ = strconv.parse_f64(parsed.format.duration)
+	return
 }

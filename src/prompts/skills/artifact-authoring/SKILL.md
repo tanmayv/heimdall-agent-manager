@@ -60,6 +60,9 @@ ham-ctl artifact create --name auth-review.md --kind markdown --file auth-review
 # Existing image file
 ham-ctl artifact create --name latency-p95-by-region.png --kind image --content-type image/png --file out/latency.png
 
+# Screen recording (MP4, H.264); plays inline in the Artifact Viewer
+ham-ctl artifact create --name demo.mp4 --kind video --content-type video/mp4 --file demo.mp4
+
 # Static site from a directory (index.html at its root); add --entry docs/index.html if the landing page is elsewhere
 ham-ctl artifact create --name release-notes --kind html-bundle --directory ./site
 
@@ -73,7 +76,7 @@ ham-ctl artifact create --name release-notes --kind html-bundle --directory ./si
 - Read back: `artifact list [--kind <k>] [--project <id>] [--task <id>] [--chain <id>] [--limit <n>]`, `artifact show <id> [--with-content]`, `artifact content <id>`, `artifact download <id> --dir <dir>`.
 
 ## 4. Verify before you deliver
-- Read the reply: `ok:true`, the expected `kind` and `content_type` (`text/markdown`, `image/png`, `application/zip` for bundles). For bundles read stderr: skipped symlinks are reported there.
+- Read the reply: `ok:true`, the expected `kind` and `content_type` (`text/markdown`, `image/png`, `video/mp4`, `application/zip` for bundles). For bundles read stderr: skipped symlinks are reported there.
 - Round-trip it: `ham-ctl artifact content <art-id>` for text, or `ham-ctl artifact download <art-id> --dir <scratch-dir>` and compare with the source (`cmp`), or list a bundle's ZIP members to confirm `heimdall-artifact.json` and the entry.
 - If the upload is wrong, fix the source and create a new artifact; deliver only the good id.
 
