@@ -41,6 +41,7 @@ bridge_hint_queue: Recall_Hint_Queue
 Recall_Hint_Result :: enum {
 	Sent, Expired, Duplicate, Full, Not_Ready, Missing_Message, Replied,
 	Missing_Scope, Vault_Locked, Invalid_Body, No_Relevant_Hit, Deadline, Queue_Failed, Query_Error, Contended,
+	Too_Short, // appended so logged reason numbers stay stable
 }
 
 bridge_hint_log :: proc(req: Recall_Hint_Request, queued, query_time: time.Duration,
@@ -271,6 +272,7 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	case .Vault_Locked, .Fenced: return .Vault_Locked
 	case .Invalid_Query: return .Invalid_Body
 	case .Query_Error: return .Query_Error
+	case .Too_Short: return .Too_Short
 	case .Ready:
 	case: return .Not_Ready
 	}

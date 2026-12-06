@@ -131,6 +131,7 @@ Recall_Delivery_Status :: enum {
 	Ready, Disabled, No_Owner, Invalid_Query, Missing_Scope, Busy, Cold,
 	Vault_Locked, Stale, Deadline, Query_Error, Fenced, Key_Unavailable,
 	Unseal_Failed, No_Space, Encode_Failed, Queue_Failed,
+	Too_Short, // message recall only: not substantive enough to look up
 }
 
 Recall_Delivery_Trace :: struct {

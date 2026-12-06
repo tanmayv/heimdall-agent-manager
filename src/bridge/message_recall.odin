@@ -13,6 +13,22 @@ RECALL_MESSAGE_BUDGET :: time.Second
 RECALL_MESSAGE_ITEMS :: 3
 RECALL_MESSAGE_CANDIDATES :: 32
 RECALL_MESSAGE_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
+// A message must be substantive before any lookup runs: at least this many
+// useful terms (recall_delivery_terms: 4+ letters, not filler or project-wide
+// nouns) and this many characters after quoted context is stripped. Replies
+// such as "ok", "continue with the deploy." or "lets test recall" skip the
+// embedding and both SQL arms entirely. A copied citation is always looked up.
+RECALL_MESSAGE_MIN_TERMS :: 3
+RECALL_MESSAGE_MIN_CHARS :: 24
+
+// O(len(query)) on the first 512 bytes; no lock, model or SQLite.
+recall_message_substantive :: proc(query: string) -> bool {
+	if kind, _ := recall_delivery_citation_key(query); kind != "" do return true
+	if len(strings.trim_space(query)) < RECALL_MESSAGE_MIN_CHARS do return false
+	useful := 0
+	for _, ok in recall_delivery_terms(query) do if ok do useful += 1
+	return useful >= RECALL_MESSAGE_MIN_TERMS
+}
 
 Recall_Message_IDs :: map[string]struct{}
 
@@ -86,6 +102,7 @@ recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, input, omit
 		trace.status = .Invalid_Query
 		return nil
 	}
+	if !recall_message_substantive(query) { trace.status = .Too_Short; return nil }
 	if recall_delivery_deadline_passed(deadline) { trace.status = .Deadline; return nil }
 	buffer: [1024]f32
 	defer crypto.zero_explicit(&buffer, size_of(buffer))
