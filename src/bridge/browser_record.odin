@@ -139,8 +139,11 @@ browser_record_seconds :: proc(requested: int) -> (seconds: int, ok: bool) {
 	return requested, true
 }
 
+// bridge_profile: the bridge's shared-browser profile, where a desktop
+// session's frames go (it has no profile of its own); empty resolves it from
+// the bridge config. Tests pass a fixture path.
 browser_record_start :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Caller, configured_encoder: string,
-	lookup: Browser_Binary_Lookup = bridge_runtime_find_on_path) -> (data, code, message: string) {
+	lookup: Browser_Binary_Lookup = bridge_runtime_find_on_path, bridge_profile := "") -> (data, code, message: string) {
 	seconds, seconds_ok := browser_record_seconds(p.max_seconds)
 	if !seconds_ok do return "", "bad_request", fmt.tprintf("--max-seconds is 1 to %d", BROWSER_RECORD_MAX_SECONDS)
 	encoder, problem := browser_record_encoder_resolve(configured_encoder, lookup, runtime.heap_allocator())
@@ -152,7 +155,23 @@ browser_record_start :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Call
 		delete(encoder, runtime.heap_allocator())
 		return "", "not_found", "no such browser session (see `ham-ctl browser tabs`)"
 	}
-	if s.cdp_profile == "" {
+	profile := s.cdp_profile
+	if s.desktop {
+		// A desktop webview is reached through the desktop app's relay, so it has
+		// no shared-browser profile (cdp_profile stays empty). Its worker runs the
+		// same screencast through the relay; the frames go beside the bridge's own
+		// profile, so startup cleanup covers them too. Ready once the app bound it.
+		if s.target == "" {
+			delete(encoder, runtime.heap_allocator())
+			return "", "not_ready", "the desktop app has not shown this tab yet; try again in a moment"
+		}
+		profile = bridge_profile
+		if profile == "" {
+			resolved := bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
+			profile = strings.clone(resolved, context.temp_allocator)
+			delete(resolved)
+		}
+	} else if profile == "" {
 		// Listed, but its worker has not reached the browser yet.
 		delete(encoder, runtime.heap_allocator())
 		return "", "not_ready", "this tab is not ready to record yet; try again in a moment"
@@ -167,7 +186,7 @@ browser_record_start :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Call
 		delete(encoder, runtime.heap_allocator())
 		return "", "limit", fmt.tprintf("%d recordings are already running on this bridge; stop one first", BROWSER_RECORD_MAX_PER_BRIDGE)
 	}
-	root := browser_record_root(s.cdp_profile, context.temp_allocator)
+	root := browser_record_root(profile, context.temp_allocator)
 	dir, join_err := filepath.join({root, s.id}, runtime.heap_allocator())
 	if root == "" || join_err != nil {
 		delete(encoder, runtime.heap_allocator())

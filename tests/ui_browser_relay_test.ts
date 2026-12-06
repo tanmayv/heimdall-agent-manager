@@ -53,12 +53,12 @@ async function startRelay() {
   return relay;
 }
 
-function rawRequest(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
+function rawRequest(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path, headers }, (res) => {
       let body = '';
       res.on('data', (d) => { body += d; });
-      res.on('end', () => resolve({ status: res.statusCode || 0, body }));
+      res.on('end', () => resolve({ status: res.statusCode || 0, body, headers: res.headers }));
     });
     req.on('error', reject);
     req.end();
@@ -110,7 +110,11 @@ test('relay binds loopback only and requires the per-launch token', async () => 
     assert.equal(relay.server.address().address, '127.0.0.1');
     assert.match(relay.endpoint(), /^http:\/\/127\.0\.0\.1:\d+\/tok_test_123\/$/);
     const port = relay.port;
-    assert.equal((await rawRequest(port, '/tok_test_123/json/version')).status, 200);
+    const versionReply = await rawRequest(port, '/tok_test_123/json/version');
+    assert.equal(versionReply.status, 200);
+    // A plain length, never chunked: DevTools clients and the bridge proxy read it.
+    assert.equal(versionReply.headers['content-length'], String(Buffer.byteLength(versionReply.body)));
+    assert.equal(versionReply.headers['transfer-encoding'], undefined);
     assert.equal((await rawRequest(port, '/json/version')).status, 404);
     assert.equal((await rawRequest(port, '/wrong_token/json/version')).status, 404);
     // A web page (Origin header) or a rebound host name is refused even with the token.

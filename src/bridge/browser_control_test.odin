@@ -337,6 +337,18 @@ test_browser_proxy_frames_and_http :: proc(t: ^testing.T) {
 	testing.expect_value(t, browser_proxy_rewrite_request("GET /json HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n").status, 400)
 	testing.expect_value(t, browser_proxy_rewrite_request("BREW /pot\r\n\r\n").status, 400)
 
+	// Chunked replies (the desktop relay) are decoded before the body is rewritten.
+	decoded, done, valid := browser_proxy_dechunk(transmute([]byte)string("5\r\nhello\r\n7;x=y\r\n, world\r\n0\r\nTrailer: t\r\n\r\n"))
+	testing.expect(t, done && valid && string(decoded) == "hello, world", string(decoded))
+	_, done, valid = browser_proxy_dechunk(transmute([]byte)string("5\r\nhel"))
+	testing.expect(t, !done && valid, "a chunk still arriving is incomplete, not malformed")
+	_, done, valid = browser_proxy_dechunk(transmute([]byte)string("5\r\nhello\r\n"))
+	testing.expect(t, !done && valid, "no last chunk yet")
+	_, done, valid = browser_proxy_dechunk(transmute([]byte)string("zz\r\nhello\r\n0\r\n\r\n"))
+	testing.expect(t, !done && !valid, "a size that is not hex")
+	_, done, valid = browser_proxy_dechunk(transmute([]byte)string("5\r\nhelloXX0\r\n\r\n"))
+	testing.expect(t, !done && !valid, "chunk data must end with CRLF")
+
 	body := browser_proxy_rewrite_body(`{"webSocketDebuggerUrl":"ws://127.0.0.1:31000/devtools/browser/x","devtoolsFrontendUrl":"/devtools/inspector.html?ws=localhost:31000/devtools/page/Y","n":"131000"}`, 31000, 4100)
 	testing.expect_value(t, body, `{"webSocketDebuggerUrl":"ws://127.0.0.1:4100/devtools/browser/x","devtoolsFrontendUrl":"/devtools/inspector.html?ws=localhost:4100/devtools/page/Y","n":"131000"}`)
 }

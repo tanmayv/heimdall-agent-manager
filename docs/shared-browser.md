@@ -544,11 +544,17 @@ Recording only reads frames, so it works while a person holds control.
   the pacer, so attached viewers keep their ack-paced flow (they get the
   full-quality frames meanwhile). When the capture ends the worker returns
   to the viewers' screencast (or none). Frames taken during a full-page
-  screenshot's hold are not recorded.
+  screenshot's hold are not recorded. A desktop-backed tab is recorded the
+  same way: its worker runs the record screencast on the webview through the
+  desktop app's relay (viewers see the webview itself, so this is its only
+  screencast), at the webview's size. Like screenshots, that needs the
+  desktop window on screen.
 - **Storage.** Each frame is written as `f<n>.jpg` with its arrival time in
   milliseconds under `<profile parent>/recordings/<session id>/` in the
   bridge's state (`<data_dir>/browser-profiles/<bridge id>/recordings/`).
-  Two frames in one millisecond keep the newer.
+  A desktop tab has no profile of its own; its frames go to the same
+  `recordings/` beside the bridge's profile. Two frames in one millisecond
+  keep the newer.
 - **Encoding.** Stop encodes with ffmpeg: a concat list gives each frame the
   time until the next one (the last lasts until stop), each read at a 1000
   fps time base, then `libx264` (`-preset veryfast -crf 28`, no B-frames,
@@ -579,7 +585,7 @@ Recording only reads frames, so it works while a person holds control.
   session that ends while recording discards its recording, and the bridge
   removes the whole `recordings/` directory, kept videos included, when it
   starts. A tab the bridge lists but has not attached to yet answers
-  `not_ready`.
+  `not_ready`, and so does a desktop tab the app has not bound yet.
 - **ham-ctl.** `record stop` writes the MP4 to `--out` or
   `$TMPDIR/ham-browser-<id>-<ms>.mp4` and prints path, size, duration and
   frames. `--artifact` uploads it as an artifact of kind `video`
@@ -697,7 +703,10 @@ agent access, cursor events, end reasons) works the same for both.
 - **Agents.** The CDP proxy serves the registered relay under `/desktop/`
   (`http://127.0.0.1:<proxy port>/desktop/json/version`, and the
   `/desktop/devtools/...` sockets). The relay token never reaches agents:
-  URLs are rewritten to the proxy and the token is masked. Input and
+  URLs are rewritten to the proxy and the token is masked. The relay is a
+  Node http server and may answer chunked; the proxy decodes that and sends
+  the rewritten body with a `Content-Length` (Node clients such as
+  Playwright reject a reply carrying both). Input and
   navigation on a relay page that is not a bound desktop session fail with
   "not a shared browser session yet"; on a bound one they follow the same
   control gating and cursor events as stream sessions. `browser_session_cdp`
@@ -829,7 +838,8 @@ Desktop-backed sessions: `contracts.test_browser_backing_on_the_wire`,
 `main.test_browser_desktop_relay_url_and_auth`,
 `main.test_browser_desktop_sessions_registration_and_control` and
 `main.test_browser_desktop_session_through_relay` (a fake desktop relay over
-real sockets: register, open, bind, agent input through the `/desktop/`
+real sockets: register, open, bind, the relay's chunked `json/version`
+arriving unchunked with a length, agent input through the `/desktop/`
 proxy route, native-input take and refusal, relay loss), plus
 `browser.test_browser_sessions_backing` and
 `http.test_browser_session_api_desktop_backing` (Hub).
@@ -853,7 +863,9 @@ Recording: `main.test_browser_record_concat_list_keeps_durations`,
 `main.test_browser_record_add_frames_and_limits`,
 `main.test_browser_record_bitrate_cap_fits_every_capture`,
 `main.test_browser_record_keep_moves_large_video` and
-`main.test_browser_record_start_stop_rules` (bridge, no browser or ffmpeg).
+`main.test_browser_record_start_stop_rules` (bridge, no browser or ffmpeg;
+it also covers a desktop tab: `not_ready` until bound, then recorded beside
+the bridge's profile).
 `main.test_browser_record_real_chromium` needs `HEIMDALL_TEST_CHROMIUM` and
 `ffmpeg` and `ffprobe` on `PATH`: it records a moving page with no viewer
 and then with one, checks the viewer's frames during and after the
@@ -908,3 +920,14 @@ The binaries must run on the host: with nix-portable, `nix build` outputs
 only run inside its namespace. `HEIMDALL_E2E_CHROMIUM` defaults to the newest
 `~/.cache/ms-playwright` Chromium; `HEIMDALL_E2E_KEEP=1` leaves the stack
 running for inspection.
+
+The desktop app was verified by hand the same way (private Hub and bridge,
+a fixture agent instance whose provider binary only runs
+`ham-ctl agent start-success` and stays alive, so `ham-ctl browser` runs with
+a real agent token). The app ran from `electron-dist` with `HEIMDALL_UI_URL`,
+`HEIMDALL_HUB_API_URL` and `HEIMDALL_DESKTOP_BROWSER_CONTROL` pointing at the
+private stack, inside a headless wlroots compositor (`cage` with
+`WLR_BACKENDS=headless`, Electron on `--ozone-platform=wayland`) so the
+window is shown and paints without appearing on the desktop; `grim` on that
+compositor captures the native webview and the cursor overlay, which a page
+screenshot of the app renderer leaves out.

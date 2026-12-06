@@ -443,34 +443,82 @@ browser_proxy_http :: proc(client, up: net.TCP_Socket, browser_port, proxy_port:
 	}
 	lines := strings.split(string(buf[:head_len - 4]), "\r\n", context.temp_allocator)
 	length := -1
+	chunked := false
 	for line in lines[1:] {
 		colon := strings.index_byte(line, ':')
-		if colon > 0 && strings.equal_fold(strings.trim_space(line[:colon]), "Content-Length") {
+		if colon <= 0 do continue
+		name := strings.trim_space(line[:colon])
+		if strings.equal_fold(name, "Content-Length") {
 			length, _ = strconv.parse_int(strings.trim_space(line[colon + 1:]), 10)
+		} else if strings.equal_fold(name, "Transfer-Encoding") {
+			value := strings.to_lower(line[colon + 1:], context.temp_allocator)
+			chunked = strings.contains(value, "chunked")
 		}
 	}
+	// A chunked reply (the desktop relay is a Node http server) is decoded: the
+	// client gets the rewritten body with a Content-Length and no chunk framing.
+	if chunked do length = -1
 	chunk: [16 * 1024]byte
+	decoded: []byte
 	for length < 0 || len(buf) - head_len < length {
+		if chunked {
+			body, done, valid := browser_proxy_dechunk(buf[head_len:])
+			if !valid {
+				browser_proxy_respond(client, 502, "Bad Gateway", "the Heimdall shared browser sent a malformed response\n")
+				return
+			}
+			if done {
+				decoded = body
+				break
+			}
+		}
 		if len(buf) - head_len > BROWSER_PROXY_MAX_HTTP_BODY do return
 		n, err := net.recv_tcp(up, chunk[:])
 		if err != nil || n == 0 do break
 		append(&buf, ..chunk[:n])
 	}
+	if chunked && decoded == nil {
+		browser_proxy_respond(client, 502, "Bad Gateway", "the Heimdall shared browser sent an incomplete response\n")
+		return
+	}
 	body_end := len(buf) if length < 0 else min(len(buf), head_len + length)
-	body := browser_proxy_rewrite_body(string(buf[head_len:body_end]), browser_port, proxy_port, desktop_token = desktop_token)
+	raw := string(decoded) if chunked else string(buf[head_len:body_end])
+	body := browser_proxy_rewrite_body(raw, browser_port, proxy_port, desktop_token = desktop_token)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, lines[0])
 	strings.write_string(&b, "\r\n")
 	for line in lines[1:] {
 		colon := strings.index_byte(line, ':')
 		name := strings.trim_space(line[:colon]) if colon > 0 else ""
-		if strings.equal_fold(name, "Content-Length") || strings.equal_fold(name, "Connection") do continue
+		if strings.equal_fold(name, "Content-Length") || strings.equal_fold(name, "Connection") || strings.equal_fold(name, "Transfer-Encoding") do continue
 		strings.write_string(&b, line)
 		strings.write_string(&b, "\r\n")
 	}
 	fmt.sbprintf(&b, "Content-Length: %d\r\nConnection: close\r\n\r\n", len(body))
 	strings.write_string(&b, body)
 	_ = browser_proxy_send_all(client, transmute([]byte)strings.to_string(b))
+}
+
+// Decodes an HTTP/1.1 chunked body. done is false until the last (zero-size)
+// chunk has arrived; trailers after it are ignored. ok is false for framing
+// that is not chunked encoding.
+browser_proxy_dechunk :: proc(data: []byte, allocator := context.temp_allocator) -> (body: []byte, done, ok: bool) {
+	out := make([dynamic]byte, allocator)
+	pos := 0
+	for {
+		line_end := strings.index(string(data[pos:]), "\r\n")
+		if line_end < 0 do return nil, false, len(data) - pos <= 64
+		size_text := strings.trim_space(string(data[pos:pos + line_end]))
+		if semi := strings.index_byte(size_text, ';'); semi >= 0 do size_text = strings.trim_space(size_text[:semi])
+		size, parsed := strconv.parse_int(size_text, 16)
+		if !parsed || size < 0 || size > BROWSER_PROXY_MAX_HTTP_BODY do return nil, false, false
+		pos += line_end + 2
+		if size == 0 do return out[:], true, true
+		if len(data) - pos < size + 2 do return nil, false, true
+		if string(data[pos + size:pos + size + 2]) != "\r\n" do return nil, false, false
+		append(&out, ..data[pos:pos + size])
+		pos += size + 2
+	}
 }
 
 // ---- WebSocket framing -----------------------------------------------------

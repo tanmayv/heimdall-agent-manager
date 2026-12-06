@@ -299,6 +299,15 @@ fake_relay_http :: proc(sock: net.TCP_Socket, status: int, body: string) {
 	_, _ = net.send_tcp(sock, transmute([]byte)reply)
 }
 
+// Like Node's http server when the handler sets no length: chunked, in two chunks.
+@(private = "file")
+fake_relay_http_chunked :: proc(sock: net.TCP_Socket, body: string) {
+	half := len(body) / 2
+	reply := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n%x;ext=1\r\n%s\r\n0\r\n\r\n",
+		half, body[:half], len(body) - half, body[half:])
+	_, _ = net.send_tcp(sock, transmute([]byte)reply)
+}
+
 @(private = "file")
 fake_relay_serve :: proc(sock: net.TCP_Socket) {
 	context.allocator = runtime.heap_allocator()
@@ -334,7 +343,7 @@ fake_relay_serve :: proc(sock: net.TCP_Socket) {
 	if key == "" {
 		switch rest {
 		case "/json/version":
-			fake_relay_http(sock, 200, strings.concatenate({`{"Browser":"Fake","webSocketDebuggerUrl":"`, base, `/devtools/browser/fakebrowser"}`}, context.temp_allocator))
+			fake_relay_http_chunked(sock, strings.concatenate({`{"Browser":"Fake","webSocketDebuggerUrl":"`, base, `/devtools/browser/fakebrowser"}`}, context.temp_allocator))
 		case "/json/list":
 			fake_relay_http(sock, 200, strings.concatenate({`[{"id":"`, DESKTOP_TEST_VIEW, `","type":"page","webSocketDebuggerUrl":"`, base, `/devtools/page/`, DESKTOP_TEST_VIEW, `"}]`}, context.temp_allocator))
 		case:
@@ -549,6 +558,12 @@ test_browser_desktop_session_through_relay :: proc(t: ^testing.T) {
 	info: struct {webSocketDebuggerUrl: string}
 	_ = json.unmarshal(resp.body, &info, allocator = context.temp_allocator)
 	testing.expect_value(t, info.webSocketDebuggerUrl, fmt.tprintf("ws://127.0.0.1:%d/desktop/devtools/browser/fakebrowser", server.port))
+	// The relay answered chunked: the agent gets one plain body with its length
+	// (Node clients such as Playwright reject Content-Length with Transfer-Encoding).
+	raw_version := desktop_test_raw_http(server.port, "GET /desktop/json/version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	raw_head, _, raw_body := strings.partition(raw_version, "\r\n\r\n")
+	testing.expect(t, strings.has_prefix(raw_head, "HTTP/1.1 200") && !strings.contains(strings.to_lower(raw_head, context.temp_allocator), "transfer-encoding"), raw_head)
+	testing.expect(t, strings.contains(raw_head, fmt.tprintf("Content-Length: %d", len(raw_body))) && strings.has_prefix(raw_body, "{") && strings.has_suffix(raw_body, "}"), raw_version)
 	list, list_err := httpc.send({method = .GET, url = url, path = {"desktop", "json", "list"}, timeout_ms = 3000, max_response_bytes = 16 * 1024})
 	defer httpc.response_destroy(&list)
 	testing.expect(t, list_err == .None && strings.contains(string(list.body), fmt.tprintf("ws://127.0.0.1:%d/desktop/devtools/page/%s", server.port, DESKTOP_TEST_VIEW)), string(list.body))
@@ -643,7 +658,13 @@ desktop_test_raw_http :: proc(port: u16, request: string) -> string {
 	if dial_err != nil do return ""
 	defer net.close(raw)
 	_, _ = net.send_tcp(raw, transmute([]byte)request)
-	answer: [512]byte
-	n, _ := net.recv_tcp(raw, answer[:])
-	return strings.clone(string(answer[:max(n, 0)]), context.temp_allocator)
+	// The proxy closes after its reply: read it whole.
+	answer := make([dynamic]byte, context.temp_allocator)
+	buf: [4096]byte
+	for len(answer) < 64 * 1024 {
+		n, err := net.recv_tcp(raw, buf[:])
+		if err != nil || n <= 0 do break
+		append(&answer, ..buf[:n])
+	}
+	return string(answer[:])
 }
