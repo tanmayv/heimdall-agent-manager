@@ -123,7 +123,20 @@ export interface DesktopBrowserViewsApi {
   destroy(sessionId: string): Promise<{ ok: boolean; error?: string }>;
   /** Loopback CDP endpoint (with the per-launch token) serving only these views. */
   relay(): Promise<{ ok: boolean; endpoint?: string; error?: string }>;
+  /**
+   * Desktop-backed sessions (absent in apps that only have the views): the ids
+   * of bridges running on this machine, registering the relay with one of
+   * them, a view bound to a desktop session on it, and this renderer's view of
+   * that session (Hub viewer id for native input, the agent cursor).
+   */
+  localBridges?(): Promise<{ ok: boolean; bridgeIds?: string[]; error?: string }>;
+  connectBridge?(bridgeId: string): Promise<{ ok: boolean; code?: string; error?: string }>;
+  attach?(sessionId: string, bridgeId: string, url?: string): Promise<{ ok: boolean; targetId?: string; code?: string; error?: string }>;
+  update?(sessionId: string, update: { viewer?: string; cursor?: DesktopBrowserCursor | null }): Promise<{ ok: boolean; error?: string }>;
 }
+
+/** The agent cursor drawn over a desktop view: page fractions, click count and token colors. */
+export interface DesktopBrowserCursor { x: number; y: number; clicks: number; color: string; labelColor: string }
 
 const BROWSER_VIEW_METHODS = ['create', 'setBounds', 'destroy', 'relay'] as const;
 

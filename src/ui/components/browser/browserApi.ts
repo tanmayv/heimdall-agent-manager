@@ -2,7 +2,22 @@
 import { apiAbsoluteUrl } from '../../api/apiBase.ts';
 import { isBrowserSessionId } from './browserProtocol.ts';
 
-export type BrowserBridge = { bridgeId: string; label: string; online: boolean; supported: boolean; sessions: number };
+export type BrowserBridge = {
+  bridgeId: string;
+  label: string;
+  online: boolean;
+  supported: boolean;
+  /** The bridge also hosts desktop-backed sessions (a desktop app webview on its machine). */
+  desktop: boolean;
+  sessions: number;
+};
+
+/** Where a session's page is rendered: the bridge's shared browser (streamed) or a desktop app webview. */
+export type BrowserBacking = 'stream' | 'desktop';
+
+export function browserBacking(value: unknown): BrowserBacking {
+  return value === 'desktop' ? 'desktop' : 'stream';
+}
 
 export type BrowserSession = {
   sessionId: string;
@@ -17,6 +32,7 @@ export type BrowserSession = {
   /** Holder kind: none, viewer or agent. */
   control: string;
   viewers: number;
+  backing: BrowserBacking;
 };
 
 /**
@@ -64,6 +80,7 @@ function toSession(row: any): BrowserSession | undefined {
     canGoForward: Boolean(row.can_go_forward),
     control: String(row.control || 'none'),
     viewers: Number(row.viewers) || 0,
+    backing: browserBacking(row.backing),
   };
 }
 
@@ -76,6 +93,7 @@ export async function listBrowserBridges(signal?: AbortSignal): Promise<BrowserB
         label: String(row.label || row.bridge_id),
         online: Boolean(row.online),
         supported: Boolean(row.supported),
+        desktop: Boolean(row.desktop),
         sessions: Number(row.sessions) || 0,
       }]
     : []);
@@ -92,11 +110,12 @@ export async function getBrowserSession(sessionId: string, signal?: AbortSignal)
   return session;
 }
 
-export async function openBrowserSession(bridgeId: string, url: string, signal?: AbortSignal): Promise<BrowserSession> {
+/** Opens a session; `backing` is sent only for a desktop-backed one (the stream request is unchanged). */
+export async function openBrowserSession(bridgeId: string, url: string, signal?: AbortSignal, backing: BrowserBacking = 'stream'): Promise<BrowserSession> {
   const session = toSession(await browserJson('/api/v1/browser/sessions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bridge_id: bridgeId, url }),
+    body: JSON.stringify(backing === 'desktop' ? { bridge_id: bridgeId, url, backing } : { bridge_id: bridgeId, url }),
     signal,
   }));
   if (!session) throw new BrowserApiError(500, 'invalid session');

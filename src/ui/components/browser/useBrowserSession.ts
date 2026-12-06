@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { createFramePieceAssembler } from './browserFrames.ts';
 import { isContinuousInput, type StreamInputEvent } from '../streams/streamInput.ts';
-import { BrowserApiError, browserViewUrl, getBrowserSession } from './browserApi.ts';
+import { BrowserApiError, browserViewUrl, getBrowserSession, type BrowserBacking } from './browserApi.ts';
 import {
   BROWSER_MAX_FRAME_BYTES,
   BROWSER_MAX_FRAME_SEQ,
@@ -18,7 +18,8 @@ import {
 } from './browserProtocol.ts';
 
 /**
- * connecting: first connection, no frame yet. live: frames are arriving.
+ * connecting: first connection, no frame yet. live: frames are arriving (a
+ * desktop-backed session: the Hub said hello; its page is a native view).
  * reconnecting: the socket dropped; trying again. offline: the bridge is away;
  * the session comes back when it reconnects. ended: final (see endedReason).
  */
@@ -51,6 +52,8 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
   const [control, setControl] = useState<BrowserControl>();
   const [instance, setInstance] = useState('');
   const [bridgeId, setBridgeId] = useState('');
+  const [backing, setBacking] = useState<BrowserBacking>();
+  const [viewer, setViewer] = useState('');
   const [cursor, setCursor] = useState<BrowserCursorState>();
   const [frameSize, setFrameSize] = useState<Box>();
   const [notice, setNotice] = useState('');
@@ -103,6 +106,8 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
     setControl(undefined);
     setCursor(undefined);
     setFrameSize(undefined);
+    setBacking(undefined);
+    setViewer('');
     if (!isBrowserSessionId(sessionId)) {
       setEndedReason('not_found');
       setStatus('ended');
@@ -176,6 +181,7 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
         if (disposed) return;
         setBridgeId(session.bridgeId);
         setInstance(session.instance);
+        setBacking(session.backing);
         setTab((current) => current ?? {
           url: session.url, title: session.title, loading: session.loading,
           canGoBack: session.canGoBack, canGoForward: session.canGoForward,
@@ -211,7 +217,11 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
               failures = 0;
               setBridgeId(event.bridgeId);
               setInstance(event.instance);
-              setStatus((current) => (current === 'live' ? current : 'connecting'));
+              setBacking(event.backing);
+              setViewer(event.viewer);
+              // A desktop-backed session sends no frames: it is live once the
+              // Hub has answered, and the page shows in the desktop view.
+              setStatus((current) => (current === 'live' || event.backing === 'desktop' ? 'live' : 'connecting'));
               // Viewers join at the default size: report ours straight away.
               sendViewport();
               return;
@@ -294,6 +304,8 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
     control,
     instance,
     bridgeId,
+    backing,
+    viewer,
     cursor: cursorShown ? cursor : undefined,
     frameSize,
     notice,

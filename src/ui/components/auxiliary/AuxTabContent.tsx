@@ -290,11 +290,12 @@ function renderAuxTabBody({
         <BrowserAuxTab
           sessionId={bound}
           bridgeId={c.bridgeId || ctx.bridgeId}
+          preferStream={Boolean(c.preferStream)}
           isMobile={isMobile}
-          onBindSession={(sessionId, bridgeId, title) =>
-            onRekeyTab(tab.id, { type: 'browser', sessionId, bridgeId }, title)
+          onBindSession={(sessionId, bridgeId, title, options) =>
+            onRekeyTab(tab.id, { type: 'browser', sessionId, bridgeId, ...(options?.preferStream ? { preferStream: true } : {}) }, title)
           }
-          onReset={() => onRekeyTab(tab.id, newBrowserTabContent({ bridgeId: c.bridgeId }), 'Browser')}
+          onReset={() => onRekeyTab(tab.id, newBrowserTabContent({ bridgeId: c.bridgeId, ...(c.preferStream ? { preferStream: true } : {}) }), 'Browser')}
           onTitle={(title) => title !== tab.title && onUpdateTab(tab.id, {}, title)}
         />
       );

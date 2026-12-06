@@ -9,6 +9,7 @@ import {
   decodeAuxTabId,
   isAuxContent,
   isFixedAuxTabId,
+  isProvisionalBrowserSessionId,
   normalizeAuxContent,
   type AuxContent,
   type AuxTab,
@@ -429,6 +430,22 @@ export const selectAuxPanesState = (state: any): AuxPanesState => extract(state)
 export const selectCurrentAuxTreeId = createSelector([selectMainTree], (tree) =>
   resolveAuxTreeId(tree),
 );
+
+/**
+ * Session ids of every bound Browser tab in any strip, sorted and joined with
+ * spaces (a stable string, so subscribers re-render only when the set changes).
+ * Desktop webviews of sessions not in it are torn down.
+ */
+export const selectOpenBrowserSessionKey = (state: any): string => {
+  const ids = new Set<string>();
+  for (const pane of Object.values(extract(state).agentPanes || {})) {
+    for (const tab of pane?.tabs || []) {
+      const content = tab?.content;
+      if (content?.type === 'browser' && content.sessionId && !isProvisionalBrowserSessionId(content.sessionId)) ids.add(content.sessionId);
+    }
+  }
+  return [...ids].sort().join(' ');
+};
 
 /** Whether the aux dock is open (one state for every agent conversation). */
 export const selectAuxOpen = (state: any): boolean => Boolean(extract(state).isOpen);

@@ -8,10 +8,23 @@ import {
   closeBrowserSession,
   listBrowserBridges,
   listBrowserSessions,
-  openBrowserSession,
+  type BrowserBacking,
   type BrowserBridge,
   type BrowserSession,
 } from './browserApi.ts';
+import {
+  agentCursorColors,
+  chooseBrowserBacking,
+  coveredByFloatingUi,
+  desktopBrowserHost,
+  desktopViewPlacement,
+  localBrowserBridges,
+  noteDesktopBrowserView,
+  openBrowserPage,
+  placementKey,
+  takeDesktopOpeningUrl,
+  type DesktopBrowserHost,
+} from './desktopBrowserHost.ts';
 import {
   BROWSER_INPUT_LIMITS,
   browserControlLabel,
@@ -29,9 +42,11 @@ export interface BrowserAuxTabProps {
   sessionId?: string;
   /** Bridge preselected in the picker. */
   bridgeId?: string;
+  /** The person switched this tab to the stream: pages it opens are never desktop views. */
+  preferStream?: boolean;
   isMobile?: boolean;
   /** Binds this tab to a session (an opened or an existing one). */
-  onBindSession: (sessionId: string, bridgeId: string, title?: string) => void;
+  onBindSession: (sessionId: string, bridgeId: string, title?: string, options?: { preferStream?: boolean }) => void;
   /** Returns this tab to the picker (after its session ended or was closed). */
   onReset: () => void;
   /** The page title changed: the tab strip follows it. */
@@ -71,7 +86,33 @@ function usePageVisible(): boolean {
   return visible;
 }
 
-function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: BrowserAuxTabProps & { sessionId: string }) {
+/**
+ * Whether this window can show a bridge's pages in a desktop view: the desktop
+ * app's host, the bridge running on this machine and advertising desktop
+ * sessions. undefined while that is being checked.
+ */
+function useDesktopAvailability(host: DesktopBrowserHost | null, bridgeId: string): { local?: boolean; desktop?: boolean } {
+  const [state, setState] = useState<{ local?: boolean; desktop?: boolean }>({});
+  useEffect(() => {
+    if (!host || !bridgeId) {
+      setState(host ? {} : { local: false, desktop: false });
+      return;
+    }
+    let cancelled = false;
+    const abort = new AbortController();
+    Promise.all([
+      localBrowserBridges(host),
+      listBrowserBridges(abort.signal).catch(() => [] as BrowserBridge[]),
+    ]).then(([local, bridges]) => {
+      if (cancelled) return;
+      setState({ local: local.has(bridgeId), desktop: Boolean(bridges.find((bridge) => bridge.bridgeId === bridgeId)?.desktop) });
+    });
+    return () => { cancelled = true; abort.abort(); };
+  }, [host, bridgeId]);
+  return state;
+}
+
+function BrowserSessionView({ sessionId, isMobile = false, preferStream = false, onReset, onTitle, onBindSession }: BrowserAuxTabProps & { sessionId: string }) {
   const areaRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const box = useElementBox(areaRef);
@@ -79,7 +120,20 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
   const session = useBrowserSession(sessionId, canvasRef, { box, visible });
   const { status, tab, frameSize, cursor } = session;
   const youControl = session.control === 'you';
-  const control = useStreamControl(youControl && status === 'live', areaRef, canvasRef, session.sendInput, BROWSER_INPUT_LIMITS);
+  const host = useMemo(desktopBrowserHost, []);
+  const desktop = session.backing === 'desktop';
+  const availability = useDesktopAvailability(host, session.bridgeId);
+  // This window shows the page in its own native view; a desktop session
+  // anywhere else (web UI, phone, another computer) cannot be shown here.
+  const hostsHere = desktop && Boolean(host) && availability.local === true;
+  const elsewhere = desktop && (!host || availability.local === false);
+  const [desktopError, setDesktopError] = useState('');
+  const [switching, setSwitching] = useState(false);
+  // Pages the person opened (never an agent's) can switch between the stream
+  // and the desktop view, when this window can host one.
+  const canSwitch = !session.instance && status !== 'ended' && Boolean(session.backing) &&
+    (desktop || (Boolean(host) && availability.local === true && availability.desktop === true));
+  const control = useStreamControl(youControl && status === 'live' && !desktop, areaRef, canvasRef, session.sendInput, BROWSER_INPUT_LIMITS);
   const [address, setAddress] = useState('');
   const [editing, setEditing] = useState(false);
   const [addressError, setAddressError] = useState('');
@@ -140,6 +194,29 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
     // eslint-disable-next-line react-hooks/exhaustive-deps
   ], [ended, sessionId]);
   useAuxTabActions(actions);
+
+  // Reopens this tab's page with the other backing and closes the old session
+  // (its desktop view, if any, goes when no tab shows it any more).
+  const switchBacking = async (target: BrowserBacking) => {
+    if (switching || !session.bridgeId) return;
+    setSwitching(true);
+    setDesktopError('');
+    const url = tab?.url || 'about:blank';
+    try {
+      const next = await openBrowserPage(session.bridgeId, url, target, host);
+      if (target === 'desktop' && next.backing !== 'desktop') {
+        void closeBrowserSession(next.sessionId).catch(() => undefined);
+        setDesktopError('This page could not be shown in the desktop view.');
+        setSwitching(false);
+        return;
+      }
+      void closeBrowserSession(sessionId).catch(() => undefined);
+      onBindSession(next.sessionId, session.bridgeId, browserTabTitle(tab), { preferStream: target === 'stream' });
+    } catch (failure) {
+      setDesktopError(failure instanceof BrowserApiError && failure.code ? browserErrorMessage(failure.code) : 'The page could not be reopened.');
+      setSwitching(false);
+    }
+  };
 
   const submitAddress = (event: FormEvent) => {
     event.preventDefault();
@@ -214,6 +291,16 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
             />
           </label>
         </form>
+        {canSwitch ? (
+          <IconButton
+            icon={desktop ? 'globe' : 'device'}
+            label={desktop ? 'Show as stream' : 'Show in desktop view'}
+            size={iconSize}
+            loading={switching}
+            onClick={() => void switchBacking(desktop ? 'stream' : 'desktop')}
+            data-debug-id="browser-backing-toggle"
+          />
+        ) : null}
         <Button
           ref={control.toggle}
           size="sm"
@@ -233,13 +320,43 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
           {live || session.control ? browserControlLabel(session.control) : ''}
         </Text>
         {session.instance ? <Badge tone="info">Agent session</Badge> : null}
-        {addressError || session.notice ? (
+        {desktop ? <Badge tone="neutral" data-debug-id="browser-backing-desktop">Desktop view</Badge> : null}
+        {addressError || session.notice || desktopError ? (
           <Text role="caption" tone="danger" className="ml-auto truncate" data-debug-id="browser-notice" aria-live="polite">
-            {addressError || session.notice}
+            {addressError || session.notice || desktopError}
           </Text>
         ) : null}
       </div>
       <div className="relative min-h-0 flex-1 overflow-hidden bg-surface">
+        {hostsHere && host ? (
+          <DesktopBrowserViewport
+            host={host}
+            sessionId={sessionId}
+            bridgeId={session.bridgeId}
+            url={tab?.url}
+            live={live}
+            pageVisible={visible}
+            viewer={session.viewer}
+            cursor={cursor}
+            control={session.control}
+            onError={setDesktopError}
+          />
+        ) : null}
+        {elsewhere && status !== 'ended' ? (
+          <div className="absolute inset-0 z-10 grid place-items-center bg-surface p-4 text-center" data-debug-id="browser-desktop-elsewhere">
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4">
+              <Icon name="device" size="lg" className="text-muted" />
+              <Text role="body-sm" tone="muted">
+                This page is open in the desktop app on the bridge's computer, so it is not streamed here.
+              </Text>
+              {canSwitch ? (
+                <Button size="sm" variant="secondary" loading={switching} onClick={() => void switchBacking('stream')} data-debug-id="browser-show-as-stream">
+                  Show here as a stream
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
         <div
           ref={areaRef}
           data-debug-id="browser-viewport"
@@ -253,7 +370,7 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
           onContextMenu={(event) => { if (control.active) event.preventDefault(); }}
         >
           <div
-            className="relative"
+            className={desktop ? 'hidden' : 'relative'}
             style={drawn ? { width: drawn.width, height: drawn.height } : { width: 0, height: 0 }}
           >
             <canvas
@@ -318,6 +435,100 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
   );
 }
 
+const requestFrame = (callback: () => void): number =>
+  typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+    ? window.requestAnimationFrame(callback)
+    : (setTimeout(callback, 50) as unknown as number);
+const cancelFrame = (handle: number) => {
+  if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(handle);
+  clearTimeout(handle);
+};
+
+/**
+ * The page area of a desktop-backed session shown in this window: the desktop
+ * app's native view is created (once per session) and kept over this element
+ * each frame (pane resizes and moves, tab switches, window zoom). It hides
+ * while the element has no size, the window is hidden, the session is not live
+ * or a menu or dialog overlaps it, and when this tab unmounts; it is destroyed
+ * only once no tab shows the session (retainDesktopBrowserViews). The control
+ * state frames it, and the agent cursor is drawn over it by the app.
+ */
+function DesktopBrowserViewport({ host, sessionId, bridgeId, url, live, pageVisible, viewer, cursor, control, onError }: {
+  host: DesktopBrowserHost;
+  sessionId: string;
+  bridgeId: string;
+  url?: string;
+  live: boolean;
+  pageVisible: boolean;
+  viewer: string;
+  cursor?: { x: number; y: number; clicks: number };
+  control?: string;
+  onError: (message: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [attached, setAttached] = useState(false);
+  const state = useRef({ live, pageVisible });
+  state.current = { live, pageVisible };
+  const hasUrl = url !== undefined;
+
+  useEffect(() => {
+    if (!hasUrl) return;
+    let cancelled = false;
+    noteDesktopBrowserView(sessionId, bridgeId);
+    host.attach(sessionId, bridgeId, takeDesktopOpeningUrl(sessionId, url)).then((reply) => {
+      if (cancelled) return;
+      if (reply?.ok) setAttached(true);
+      else onError(reply?.error || 'The desktop view could not be opened.');
+    }, () => { if (!cancelled) onError('The desktop view could not be opened.'); });
+    return () => { cancelled = true; };
+    // The view is created once per session; later URLs come from the page itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [host, sessionId, bridgeId, hasUrl]);
+
+  useEffect(() => {
+    if (!attached) return;
+    let frame = 0;
+    let last = '';
+    let bounds = { x: 0, y: 0, width: 0, height: 0 };
+    const tick = () => {
+      const node = ref.current;
+      const rect = node?.getBoundingClientRect();
+      const covered = rect ? coveredByFloatingUi(rect, node?.ownerDocument) : false;
+      const placement = desktopViewPlacement(rect, { ...state.current, covered });
+      const key = placementKey(placement);
+      if (key !== last) {
+        last = key;
+        bounds = placement.bounds;
+        void host.setBounds(sessionId, placement.bounds, placement.visible).catch(() => undefined);
+      }
+      frame = requestFrame(tick);
+    };
+    tick();
+    return () => {
+      cancelFrame(frame);
+      // Leaving the tab hides the view; closing the tab destroys it.
+      void host.setBounds(sessionId, bounds, false).catch(() => undefined);
+    };
+  }, [attached, host, sessionId]);
+
+  useEffect(() => {
+    if (attached) void host.update(sessionId, { viewer }).catch(() => undefined);
+  }, [attached, host, sessionId, viewer]);
+
+  useEffect(() => {
+    if (!attached) return;
+    void host.update(sessionId, { cursor: cursor ? { x: cursor.x, y: cursor.y, clicks: cursor.clicks, ...agentCursorColors() } : null })
+      .catch(() => undefined);
+  }, [attached, host, sessionId, cursor?.x, cursor?.y, cursor?.clicks, Boolean(cursor)]);
+
+  const frameTone = control === 'you' ? 'border-accent' : control === 'agent' ? 'border-info' : 'border-subtle';
+  return (
+    <div className={`absolute inset-0 border-2 ${frameTone}`} data-debug-id="browser-desktop-view" data-control={control || 'none'}>
+      <div ref={ref} className="h-full w-full" data-debug-id="browser-desktop-area" />
+    </div>
+  );
+}
+
 /** Where the agent points in the shared browser, with a pulse on each click. */
 function AgentCursor({ x, y, clicks }: { x: number; y: number; clicks: number }) {
   return (
@@ -345,7 +556,9 @@ function AgentCursor({ x, y, clicks }: { x: number; y: number; clicks: number })
   );
 }
 
-function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, onBindSession }: BrowserAuxTabProps) {
+function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, preferStream = false, onBindSession }: BrowserAuxTabProps) {
+  const host = useMemo(desktopBrowserHost, []);
+  const [local, setLocal] = useState<ReadonlySet<string>>(new Set());
   const [bridges, setBridges] = useState<BrowserBridge[]>();
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
   const [loadError, setLoadError] = useState('');
@@ -375,11 +588,12 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
   useEffect(() => {
     const abort = new AbortController();
     setLoadError('');
-    Promise.all([listBrowserBridges(abort.signal), listBrowserSessions(abort.signal)])
-      .then(([bridgeRows, sessionRows]) => {
+    Promise.all([listBrowserBridges(abort.signal), listBrowserSessions(abort.signal), localBrowserBridges(host)])
+      .then(([bridgeRows, sessionRows, localIds]) => {
         if (abort.signal.aborted) return;
         setBridges(bridgeRows);
         setSessions(sessionRows);
+        setLocal(localIds);
       })
       .catch(() => {
         if (!abort.signal.aborted) setLoadError('Could not load your bridges.');
@@ -411,8 +625,13 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
     setError('');
     setOpening(true);
     try {
-      const session = await openBrowserSession(bridgeId, url);
-      onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session.url === 'about:blank' ? undefined : session));
+      // In the desktop app a bridge on this computer shows the page in a native view.
+      const backing = chooseBrowserBacking({
+        host: Boolean(host), local: local.has(bridgeId), preferStream,
+        bridgeDesktop: Boolean(usable.find((bridge) => bridge.bridgeId === bridgeId)?.desktop),
+      });
+      const session = await openBrowserPage(bridgeId, url, backing, host);
+      onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session.url === 'about:blank' ? undefined : session), { preferStream });
     } catch (failure) {
       setError(failure instanceof BrowserApiError && failure.code ? browserErrorMessage(failure.code) : 'The page could not be opened.');
       setOpening(false);
@@ -467,7 +686,13 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
                     <Icon name="device" size="md" className="shrink-0 text-muted" />
                     <span className="min-w-0 flex-1">
                       <Text as="span" role="title" className="block truncate">{bridge.label}</Text>
-                      <Text as="span" role="code-sm" tone="muted" className="block truncate">{bridge.bridgeId}</Text>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Text as="span" role="code-sm" tone="muted" className="truncate">{bridge.bridgeId}</Text>
+                        {/* Pages on this computer's bridge open in a desktop view. */}
+                        {local.has(bridge.bridgeId) && bridge.desktop && host ? (
+                          <Badge tone="neutral" className="shrink-0" data-debug-id={`browser-picker-local-${bridge.bridgeId}`}>This computer</Badge>
+                        ) : null}
+                      </span>
                     </span>
                     {bridge.bridgeId === bridgeId ? <Icon name="check" size="sm" className="shrink-0 text-accent" /> : null}
                   </label>
@@ -514,7 +739,7 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
                   <button
                     type="button"
                     data-debug-id={`browser-picker-session-${session.sessionId}`}
-                    onClick={() => onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session))}
+                    onClick={() => onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session), { preferStream })}
                     className="flex min-h-12 min-w-0 flex-1 items-center justify-between gap-3 rounded-[var(--radius-lg)] px-3 py-2 text-left focus-visible:outline-none focus-visible:shadow-focus"
                   >
                     <span className="min-w-0">

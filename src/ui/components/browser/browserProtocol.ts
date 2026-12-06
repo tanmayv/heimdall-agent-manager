@@ -35,7 +35,7 @@ export type BrowserTabState = {
 export type BrowserCursor = { x: number; y: number; kind: 'move' | 'click' };
 
 export type BrowserViewerEvent =
-  | { type: 'hello'; sessionId: string; viewer: string; bridgeId: string; instance: string }
+  | { type: 'hello'; sessionId: string; viewer: string; bridgeId: string; instance: string; backing: 'stream' | 'desktop' }
   | ({ type: 'tab' } & BrowserTabState)
   | { type: 'control'; control: BrowserControl }
   | ({ type: 'cursor' } & BrowserCursor)
@@ -83,7 +83,8 @@ export function decodeBrowserViewerMessage(raw: string, sessionId: string): Brow
     case 'browser_viewer_hello': {
       const [id, viewer, bridgeId, instance] = [str(p.session_id), str(p.viewer), str(p.bridge_id), str(p.instance)];
       if (id !== sessionId || viewer === undefined || bridgeId === undefined || instance === undefined) return undefined;
-      return { type: 'hello', sessionId: id, viewer, bridgeId, instance };
+      // backing: absent from Hubs older than desktop-backed sessions (stream).
+      return { type: 'hello', sessionId: id, viewer, bridgeId, instance, backing: p.backing === 'desktop' ? 'desktop' : 'stream' };
     }
     case 'browser_tab_state': {
       const [url, title] = [str(p.url), str(p.title)];
