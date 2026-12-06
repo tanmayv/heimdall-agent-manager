@@ -149,7 +149,7 @@ test('Live widget: vault-safe labels and account cache reset never expose old-ow
   });
 });
 
-test('Pending Home cards use the same snapshot and label counts without probing chains', async () => {
+test('Home chain cards label delivery counts from the same snapshot without probing chains', async () => {
   await withWidget(async (h) => {
     h.state.rows = [
       row('a', { delivery_rollup: { pending_tasks: 1, needs_integration: 1, unknown: 0, landed: 2 } }),
@@ -160,8 +160,7 @@ test('Pending Home cards use the same snapshot and label counts without probing 
     const widget = h.get('home-widget-chains');
     assert.ok(widget.querySelector('[aria-label="1 ticket · Pending"]'));
     assert.ok(widget.querySelector('[aria-label="0 tracked tickets · No delivery data"]'));
-    await h.act(async () => widget.querySelector('input[type=checkbox]').click());
-    assert.deepEqual([...widget.querySelectorAll('.home-chain-title')].map((el: any) => el.textContent), ['Chain a']);
+    assert.equal(widget.querySelector('input[type=checkbox]'), null, 'no pending-work filter on Home');
     assert.equal(h.requests.length, 1);
   });
 });

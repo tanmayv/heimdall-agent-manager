@@ -3,7 +3,7 @@ import { ButtonLink, IconButton, Link, StatusDot, StatusPill, Text } from '@ui';
 import { useFetchHomeTaskChainsQuery, type ChainListItem } from '../../api/endpoints/tasks';
 import { chainConversationRoute } from '../../utils/chainConversation';
 import { buildRouteHash } from '../../utils/appLocation';
-import { DeliveryCounts, DeliveryFilter } from '../workDelivery/DeliveryStatus';
+import { DeliveryCounts } from '../workDelivery/DeliveryStatus';
 import { VaultText } from '../vault/VaultText';
 import { activeWidgetChains, chainWidgetPage, type ChainProgress, type WidgetResource } from './widgetData';
 import { Legend, WidgetHeading, WidgetState } from './WidgetShared';
@@ -44,23 +44,18 @@ function TaskChainCard({ chain }: { chain: ChainListItem }) {
 }
 export function TaskChainsWidget({ resource: supplied, onRetry }: { resource?: WidgetResource<ChainListItem[]>; onRetry?: () => void } = {}) {
   const [pageIndex, setPageIndex] = useState(0);
-  const [pendingOnly, setPendingOnly] = useState(false);
   const query = useFetchHomeTaskChainsQuery(undefined, { skip: Boolean(supplied) });
   const resource: WidgetResource<ChainListItem[]> = supplied || (query.isError ? { status: 'error', message: 'Unable to load task chains' } : query.currentData ? { status: 'ready', data: query.currentData.chains } : { status: 'loading' });
   const active = resource.status === 'ready' ? activeWidgetChains(resource.data) : [];
-  const chains = pendingOnly ? active.filter((chain) => (chain.deliveryRollup?.pending_tasks ?? 0) > 0) : active;
+  const chains = active;
   const total = chains.length;
   const page = chainWidgetPage(chains, pageIndex);
   // Clamp during render so a shrinking snapshot never mounts an empty/stale page.
   if (resource.status === 'ready' && page.index !== pageIndex) setPageIndex(page.index);
   return <section data-debug-id="home-widget-chains" className="home-chains" aria-labelledby="home-chains-title">
     <WidgetHeading id="home-chains-title" title="Task chains"><Text role="body-sm" tone="muted">{total ? `${total} active` : 'None running'}</Text><Link variant="standalone" href="#/chains" data-debug-id="home-chains-all">All chains</Link></WidgetHeading>
-    {resource.status === 'ready' && <div className="mb-2">
-      <DeliveryFilter checked={pendingOnly} onChange={(checked) => { setPendingOnly(checked); setPageIndex(0); }} />
-    </div>}
     <div className="home-card">
       {resource.status !== 'ready' ? <WidgetState status={resource.status} name="Task chains" message={resource.status === 'error' ? resource.message : undefined} onRetry={onRetry || (() => { void query.refetch(); })} />
-        : pendingOnly && !chains.length ? <div className="home-widget-state"><Text role="body-sm" tone="muted">No chains with pending work</Text></div>
         : !chains.length ? <div className="home-widget-state"><Text role="body-sm" tone="muted">No active task chains</Text><Text role="body-sm" tone="muted">Nothing is running right now. Start a conversation and its chain will show up here.</Text><ButtonLink href="#/new" variant="secondary" data-debug-id="home-chains-new-conversation">New conversation</ButtonLink></div>
         : <>{page.rows.map((chain) => <TaskChainCard key={chain.chainId} chain={chain} />)}
           <footer className="home-widget-footer"><Legend items={[{ label: 'Done', tone: 'success' }, { label: 'In review', tone: 'warning' }, { label: 'In progress', tone: 'info' }]} />{total > 3 && <div className="home-chain-pagination"><Text role="caption" tone="muted" aria-live="polite">{page.start === page.end ? page.start : `${page.start}–${page.end}`} of {total}</Text>

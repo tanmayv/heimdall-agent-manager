@@ -16,7 +16,8 @@ import { keyFor, ticketKeys } from '../tasks/ticketModel';
 import { VaultText } from '../vault/VaultText';
 import { agentRuntimeSections, usePanelNow } from '../agentSettings/AgentRuntimeSections';
 import { useAgentRuntimeConfig } from '../agentSettings/useAgentRuntimeConfig';
-import { AGENTS_PAGE_SIZE, agentTiles, agentsSummary, spritePixels, type AgentTile, type AttentionRef } from './agentsWidgetModel';
+import { AGENTS_PAGE_SIZE, agentTiles, agentsSummary, type AgentTile, type AttentionRef } from './agentsWidgetModel';
+import { PixelAvatar } from '../agents/PixelAvatar';
 import { HomeSelect } from './HomeSelect';
 import { WidgetHeading, WidgetState } from './WidgetShared';
 
@@ -26,23 +27,9 @@ const CONTEXT_FILL: Record<AgentTile['context']['tone'], string> = {
   danger: 'var(--color-warning)',
 };
 
-export function AgentAvatar({ tile, size = 40, animate = true }: { tile: Pick<AgentTile, 'sprite' | 'color' | 'state'>; size?: number; animate?: boolean }) {
-  const body = useMemo(() => spritePixels(tile.sprite, 'X'), [tile.sprite]);
-  const eyes = useMemo(() => spritePixels(tile.sprite, 'O'), [tile.sprite]);
-  const motion = !animate ? '' : tile.state === 'working' ? 'home-agent-bob' : tile.state === 'needs' ? 'home-agent-hop' : '';
-  return (
-    <span className="home-agent-avatar" aria-hidden="true">
-      <svg className={motion} width={size} height={size * 0.8} viewBox="0 0 10 8" shapeRendering="crispEdges">
-        {body.map((p) => <rect key={`${p.x}-${p.y}`} x={p.x} y={p.y} width="1" height="1" fill={tile.color} />)}
-        <g className={animate ? 'home-agent-blink' : undefined}>
-          {eyes.map((p) => <rect key={`${p.x}-${p.y}`} x={p.x} y={p.y} width="1" height="1" fill="#141414" />)}
-        </g>
-      </svg>
-      {animate && tile.state === 'working' ? <span className="home-agent-sparks">{[0, 1, 2].map((i) => <i key={i} style={{ background: tile.color, animationDelay: `${i * 0.25}s` }} />)}</span> : null}
-      {animate && tile.state === 'needs' ? <span className="home-agent-alert">!</span> : null}
-      {animate && tile.state === 'idle' ? <span className="home-agent-zz">z</span> : null}
-    </span>
-  );
+/** The tile's critter: its provider, animated by state while on screen. */
+function AgentAvatar({ tile, size = 40, animate = true }: { tile: Pick<AgentTile, 'provider' | 'state'>; size?: number; animate?: boolean }) {
+  return <PixelAvatar provider={tile.provider} size={size} state={animate ? tile.state : 'still'} />;
 }
 
 function ContextBar({ tile, thick = false }: { tile: AgentTile; thick?: boolean }) {

@@ -89,6 +89,12 @@ function actorLabel(names: TaskNames, kind: string, id: string): string {
   return (id && (names.participant(id) || names.instance(id))) || (kind === 'coordinator' ? 'Coordinator' : 'An agent');
 }
 
+/** People and the Hub keep a letter tile; agents get their critter, by instance when the id is one. */
+function actorAvatar(kind: string, id: string): { instanceId?: string; agent?: boolean } {
+  if (kind === 'user' || kind === 'hub' || kind === 'system') return {};
+  return id.startsWith('inst_') ? { instanceId: id } : { agent: true };
+}
+
 /** Requirement revisions, newest first, each with its reason and diff. */
 function RequirementChanges({ history, rawHistory, names, now, truncated }: { history: RequirementRevisionEntry[] | null; rawHistory: string; names: TaskNames; now: number; truncated: boolean }) {
   if (history === null) {
@@ -188,7 +194,7 @@ const EventRow = React.memo(function EventRow({ event: e, chainId, taskId, names
   const attemptNo = Number(e.payload?.attempt_no) || 0;
   return (
     <li data-debug-id="task-timeline-event" className="flex gap-3">
-      <TicketAgentAvatar name={actor} state="idle" />
+      <TicketAgentAvatar name={actor} {...actorAvatar(String(e.actor_kind || ''), String(e.actor_id || ''))} />
       <span className="min-w-0 flex-1">
         <span className="block text-body-sm text-primary">
           <span className="font-semibold">{actor}</span> <span className="text-muted">{text}</span>

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agentContext, agentTile, agentTiles, agentsSummary, needsYou, providerAvatar, spritePixels } from '../src/ui/components/home/agentsWidgetModel.ts';
+import { agentContext, agentTile, agentTiles, agentsSummary, needsYou } from '../src/ui/components/home/agentsWidgetModel.ts';
+import { AGENT_SPRITES, providerAvatar, spriteCells } from '../src/ui/components/agents/pixelAvatars.ts';
 
 const NOW = Date.parse('2026-12-06T12:00:00Z');
 const instance = (id: string, extra: any = {}) => ({
@@ -43,9 +44,12 @@ test('context comes from the token usage snapshot, toned by the bridge threshold
   assert.equal(tile.uptime, 'up 18m');
 });
 
-test('each provider has its own critter; unknown providers get a neutral one', () => {
-  assert.notEqual(providerAvatar('claude').sprite, providerAvatar('codex').sprite);
-  assert.equal(providerAvatar('Claude').color, providerAvatar('claude').color);
+test('each provider has its own critter; profiles share it; unknown providers get a neutral one', () => {
+  const providers = ['claude', 'codex', 'antigravity', 'pi', 'copilot', 'grok', 'kiro', 'opencode'];
+  assert.equal(new Set(providers.map((p) => providerAvatar(p).sprite)).size, providers.length, 'one critter each');
+  assert.equal(providerAvatar('Claude').body, providerAvatar('claude').body);
+  assert.equal(providerAvatar('claude-secondary').sprite, providerAvatar('claude').sprite);
   assert.equal(providerAvatar('something-new').sprite, 'slime');
-  assert.equal(spritePixels('blob', 'O').length, 2, 'two eyes');
+  for (const rows of Object.values(AGENT_SPRITES)) assert.ok(rows.length === 12 && rows.every((row) => row.length === 12), '12x12');
+  assert.ok(spriteCells('critter', providerAvatar('claude')).some((cell) => cell.eye), 'eyes blink');
 });

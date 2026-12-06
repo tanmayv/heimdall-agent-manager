@@ -290,20 +290,6 @@
 .home-agent-state { color: var(--color-text-muted); font-size: var(--text-caption-size); line-height: var(--text-caption-leading); }
 .home-agent-state.is-working { color: var(--color-info); }
 .home-agent-state.is-needs { color: var(--color-accent); }
-.home-agent-avatar { position: relative; display: inline-grid; place-items: center; }
-.home-agent-sparks { position: absolute; left: 78%; top: 2px; display: flex; gap: 2px; }
-.home-agent-sparks > i { width: 3px; height: 3px; animation: home-agent-spark 1s ease-in-out infinite; }
-.home-agent-alert { position: absolute; left: 76%; top: -6px; font: 600 13px/1 var(--font-mono); color: var(--color-accent); }
-.home-agent-zz { position: absolute; left: 74%; top: -2px; font: 10px/1 var(--font-mono); color: var(--color-text-muted); animation: home-agent-zz 2.4s ease-out infinite; }
-.home-agent-bob { animation: home-agent-bob 0.9s ease-in-out infinite; }
-.home-agent-hop { animation: home-agent-hop 1.4s ease-in-out infinite; }
-.home-agent-blink { animation: home-agent-blink 3.6s steps(1) infinite; }
-@keyframes home-agent-bob { 0%, 100% { transform: translateY(0) } 50% { transform: translateY(-3px) } }
-@keyframes home-agent-hop { 0%, 55%, 100% { transform: translateY(0) } 20% { transform: translateY(-7px) } 40% { transform: translateY(0) } 48% { transform: translateY(-2px) } }
-@keyframes home-agent-blink { 0%, 90%, 100% { opacity: 1 } 93%, 96% { opacity: 0 } }
-@keyframes home-agent-zz { 0% { opacity: 0; transform: translate(0, 0) scale(.8) } 40% { opacity: 1 } 100% { opacity: 0; transform: translate(8px, -12px) scale(1.1) } }
-@keyframes home-agent-spark { 0%, 100% { opacity: .15 } 50% { opacity: 1 } }
-@media (prefers-reduced-motion: reduce) { .home-agent-bob, .home-agent-hop, .home-agent-blink, .home-agent-zz, .home-agent-sparks > i { animation: none; } }
 .home-agent-view, .home-agent-settings { display: flex; flex-direction: column; min-height: 392px; }
 .home-agent-view { gap: var(--space-3); padding: var(--space-3) var(--space-4) var(--space-4); }
 .home-agent-view-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
