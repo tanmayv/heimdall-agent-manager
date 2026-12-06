@@ -246,7 +246,8 @@ be open at once, each bound to its own session.
 
 - **Picker:** the caller's online bridges that advertise `browser_session_v1`
   and an address bar (`POST /api/v1/browser/sessions`; an empty address opens
-  `about:blank`). It also lists open pages, people's and agents', to join.
+  `about:blank`). It also lists open pages, people's and agents', to join
+  or close.
 - **Toolbar:** back, forward, reload (spins while the page loads), the address
   bar (Enter navigates; a bare host gets `https://`; other schemes are refused
   before they reach the Hub) and Take control / Release. The tab title follows
@@ -264,7 +265,7 @@ be open at once, each bound to its own session.
 - Only the active aux tab is mounted, so switching away closes that tab's
   viewer socket (the session keeps running) and switching back reconnects.
   Closing the tab leaves the session open; the tab's menu has **Close browser
-  session**, which closes it. A dropped socket reconnects with backoff; a
+  session**, and the picker's open pages can be closed too. A dropped socket reconnects with backoff; a
   bridge that goes offline is retried every 5 seconds until it re-announces.
 
 ## Control

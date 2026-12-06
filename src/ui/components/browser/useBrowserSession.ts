@@ -80,8 +80,8 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
   useEffect(() => {
     if (!socketRef.current) return;
     clearTimeout(viewportTimer.current);
-    // Visibility changes apply at once; size changes settle first, because each
-    // one makes the bridge restart its capture.
+    // Hiding applies at once so the bridge stops capturing; showing and size
+    // changes settle first, because each one makes the bridge re-attach.
     viewportTimer.current = setTimeout(sendViewport, visible ? VIEWPORT_DEBOUNCE_MS : 0);
     return () => clearTimeout(viewportTimer.current);
   }, [box?.width, box?.height, visible, sendViewport]);

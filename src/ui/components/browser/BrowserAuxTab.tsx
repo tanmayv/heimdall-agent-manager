@@ -150,8 +150,12 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
   };
 
   const toggleControl = (event: React.MouseEvent<HTMLButtonElement>) => {
-    if (control.active || youControl) {
+    if (control.active) {
+      // The control.active effect sends the release once.
       control.disable(true);
+      return;
+    }
+    if (youControl) {
       session.releaseControl();
       return;
     }
@@ -173,7 +177,7 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
           onClick={() => session.history('back')} data-debug-id="browser-back" />
         <IconButton icon="arrow-right" label="Forward" size={iconSize} disabled={!live || !tab?.canGoForward}
           onClick={() => session.history('forward')} data-debug-id="browser-forward" />
-        <IconButton icon="refresh" label={busy ? 'Loading, reload' : 'Reload'} size={iconSize} disabled={ended}
+        <IconButton icon="refresh" label={busy ? 'Loading, reload' : 'Reload'} size={iconSize} disabled={!live}
           loading={busy} onClick={() => session.history('reload')} data-debug-id="browser-reload" />
         <form onSubmit={submitAddress} className="order-last flex min-w-0 basis-full items-center sm:order-none sm:basis-0 sm:flex-1">
           <label className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-2 focus-within:border-accent focus-within:shadow-focus">
@@ -257,17 +261,27 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
           </div>
         </div>
         {!live ? (
-          <div className="absolute inset-0 grid place-items-center p-6 text-center" data-debug-id={`browser-state-${status}`}>
-            {status === 'ended' ? (
-              <div className="space-y-3">
-                <Text role="body-sm" tone="muted">{browserEndedMessage(session.endedReason)}</Text>
-                <Button size="sm" variant="secondary" onClick={onReset} data-debug-id="browser-open-another">Open another page</Button>
-              </div>
-            ) : status === 'offline' ? (
-              <Text role="body-sm" tone="muted">The bridge is offline. This page comes back when it reconnects.</Text>
-            ) : (
-              <Spinner size="lg" label={status === 'reconnecting' ? 'Reconnecting to the shared browser' : 'Connecting to the shared browser'} />
-            )}
+          // While reconnecting the last frame stays visible behind a card; any
+          // other state covers it, so a stale page never reads as live.
+          <div
+            className={`absolute inset-0 grid place-items-center p-4 text-center ${status === 'reconnecting' ? '' : 'bg-surface'}`}
+            data-debug-id={`browser-state-${status}`}
+          >
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4" aria-live="polite">
+              {status === 'ended' ? (
+                <>
+                  <Text role="body-sm" tone="muted">{browserEndedMessage(session.endedReason)}</Text>
+                  <Button size="sm" variant="secondary" onClick={onReset} data-debug-id="browser-open-another">Open another page</Button>
+                </>
+              ) : status === 'offline' ? (
+                <Text role="body-sm" tone="muted">The bridge is offline. This page comes back when it reconnects.</Text>
+              ) : (
+                <>
+                  <Spinner size="md" label={status === 'reconnecting' ? 'Reconnecting to the shared browser' : 'Connecting to the shared browser'} />
+                  <Text role="body-sm" tone="muted" aria-hidden="true">{status === 'reconnecting' ? 'Reconnecting to the shared browser' : 'Connecting to the shared browser'}</Text>
+                </>
+              )}
+            </div>
           </div>
         ) : null}
         <textarea
@@ -333,6 +347,22 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
   const [opening, setOpening] = useState(false);
   const [reload, setReload] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const [closing, setClosing] = useState<ReadonlySet<string>>(new Set());
+
+  // Closing an aux tab leaves its session running, so open pages can be closed here.
+  const closeSession = (sessionId: string) => {
+    setClosing((current) => new Set(current).add(sessionId));
+    closeBrowserSession(sessionId)
+      .then(() => setSessions((current) => current.filter((row) => row.sessionId !== sessionId)))
+      .catch((failure) => {
+        setError(failure instanceof BrowserApiError && failure.code ? browserErrorMessage(failure.code) : 'The page could not be closed.');
+      })
+      .finally(() => setClosing((current) => {
+        const next = new Set(current);
+        next.delete(sessionId);
+        return next;
+      }));
+  };
 
   useEffect(() => {
     const abort = new AbortController();
@@ -409,7 +439,7 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
         ) : (
           <form onSubmit={open} className="space-y-3" data-debug-id="browser-picker-form">
             <fieldset className="space-y-2">
-              <legend className="text-[length:var(--text-overline-size)] font-semibold uppercase tracking-wider text-faint">Bridge</legend>
+              <legend><Text as="span" role="overline" tone="faint">Bridge</Text></legend>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {usable.map((bridge) => (
                   <label
@@ -428,8 +458,8 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
                     />
                     <Icon name="device" size="md" className="shrink-0 text-muted" />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-semibold text-primary">{bridge.label}</span>
-                      <span className="block truncate font-mono text-[length:var(--text-code-sm-size)] text-muted">{bridge.bridgeId}</span>
+                      <Text as="span" role="title" className="block truncate">{bridge.label}</Text>
+                      <Text as="span" role="code-sm" tone="muted" className="block truncate">{bridge.bridgeId}</Text>
                     </span>
                     {bridge.bridgeId === bridgeId ? <Icon name="check" size="sm" className="shrink-0 text-accent" /> : null}
                   </label>
@@ -437,7 +467,7 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
               </div>
             </fieldset>
             <label className="block space-y-2">
-              <span className="text-[length:var(--text-overline-size)] font-semibold uppercase tracking-wider text-faint">Web address</span>
+              <Text as="span" role="overline" tone="faint" className="block">Web address</Text>
               <span className="flex flex-col gap-2 sm:flex-row">
                 <input
                   ref={inputRef}
@@ -465,24 +495,37 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, o
 
         {sessions.length > 0 ? (
           <section className="space-y-2" data-debug-id="browser-picker-sessions">
-            <h4 className="text-[length:var(--text-overline-size)] font-semibold uppercase tracking-wider text-faint">Open pages</h4>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Text as="h4" role="overline" tone="faint">Open pages</Text>
+            {/* One column: page titles and addresses need the width. */}
+            <div className="grid grid-cols-1 gap-2">
               {sessions.map((session) => (
-                <button
+                <div
                   key={session.sessionId}
-                  type="button"
-                  data-debug-id={`browser-picker-session-${session.sessionId}`}
-                  onClick={() => onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session))}
-                  className="flex min-h-12 items-center justify-between gap-3 rounded-[var(--radius-lg)] border border-subtle bg-surface px-3 py-2 text-left hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus"
+                  className="flex min-h-12 items-center gap-1 rounded-[var(--radius-lg)] border border-subtle bg-surface pr-1 hover:bg-surface-raised"
                 >
-                  <span className="min-w-0">
-                    <span className="block truncate text-sm font-medium text-primary">{browserTabTitle(session)}</span>
-                    <span className="block truncate font-mono text-[length:var(--text-code-sm-size)] text-muted">
-                      {session.url || labelOf(session.bridgeId)}
+                  <button
+                    type="button"
+                    data-debug-id={`browser-picker-session-${session.sessionId}`}
+                    onClick={() => onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session))}
+                    className="flex min-h-12 min-w-0 flex-1 items-center justify-between gap-3 rounded-[var(--radius-lg)] px-3 py-2 text-left focus-visible:outline-none focus-visible:shadow-focus"
+                  >
+                    <span className="min-w-0">
+                      <Text as="span" role="title" className="block truncate">{browserTabTitle(session)}</Text>
+                      <Text as="span" role="code-sm" tone="muted" className="block truncate">
+                        {session.url || labelOf(session.bridgeId)}
+                      </Text>
                     </span>
-                  </span>
-                  <Badge tone={session.instance ? 'info' : 'neutral'}>{session.instance ? 'Agent' : labelOf(session.bridgeId)}</Badge>
-                </button>
+                    <Badge tone={session.instance ? 'info' : 'neutral'}>{session.instance ? 'Agent' : labelOf(session.bridgeId)}</Badge>
+                  </button>
+                  <IconButton
+                    icon="close"
+                    label={`Close ${browserTabTitle(session)}`}
+                    size={isMobile ? 'md' : 'sm'}
+                    loading={closing.has(session.sessionId)}
+                    data-debug-id={`browser-picker-close-${session.sessionId}`}
+                    onClick={() => closeSession(session.sessionId)}
+                  />
+                </div>
               ))}
             </div>
           </section>

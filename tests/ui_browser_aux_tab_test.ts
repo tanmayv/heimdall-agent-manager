@@ -313,6 +313,13 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
       const events = socket.sentOf('browser_viewer_input').flatMap((m) => m.payload.events);
       assert.deepEqual(events.map((e: any) => [e.kind, e.action, e.x, e.y]), [['pointer', 'down', 0.5, 0.4], ['pointer', 'up', 0.5, 0.4]]);
 
+      // Release sends exactly one release and stops input locally.
+      await React.act(async () => q('browser-control-toggle').click());
+      assert.deepEqual(socket.sentOf('browser_viewer_control').map((m) => m.payload.action), ['take', 'release']);
+      const afterRelease = socket.sentOf('browser_viewer_input').length;
+      await React.act(async () => pointer(dom, viewport, 'pointerdown', 20, 20));
+      assert.equal(socket.sentOf('browser_viewer_input').length, afterRelease, 'no input after Release');
+
       // Another viewer takes over: input stops.
       await React.act(async () => socket.receive(hub('browser_viewer_control_state', { control: 'another-viewer' })));
       const before = socket.sentOf('browser_viewer_input').length;
@@ -353,11 +360,48 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
   });
 });
 
+test('closing the tab closes its viewer socket and nothing more is sent', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async (input: string) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
+      return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example', loading: false,
+        can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    await React.act(async () => root.render(React.createElement(BrowserAuxTab, {
+      sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+    })));
+    await settle();
+    const socket = FakeSocket.instances.at(-1)!;
+    await React.act(async () => {
+      socket.open();
+      socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '' }));
+    });
+    const sent = socket.sent.length;
+    await React.act(async () => root.unmount());
+    assert.equal(socket.readyState, 3, 'socket closed on unmount');
+    assert.equal(socket.onmessage, null);
+    assert.equal(socket.onclose, null);
+    socket.receive(piece(1n, 0, 1, 'late frame'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(socket.sent.length, sent, 'no ack or input after close');
+    assert.equal(FakeSocket.instances.length, 1, 'no reconnect after close');
+  });
+});
+
 test('the picker lists usable bridges and open pages and opens a session with a normalized address', async () => {
   await withDom(async (dom) => {
     const posts: unknown[] = [];
+    const deletes: string[] = [];
     (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
+      if (init?.method === 'DELETE') {
+        deletes.push(url.pathname);
+        return json({ closed: true });
+      }
       if (url.pathname === '/api/v1/browser/bridges') {
         return json([
           { bridge_id: 'brg_old', label: 'Old', online: true, supported: false, sessions: 0 },
@@ -393,6 +437,12 @@ test('the picker lists usable bridges and open pages and opens a session with a 
 
       await React.act(async () => q(`browser-picker-session-${SID}`).click());
       assert.deepEqual(bound.at(-1), [SID, 'brg_1', 'Agent page']);
+
+      // An open page can be closed from the list without joining it.
+      await React.act(async () => q(`browser-picker-close-${SID}`).click());
+      await settle();
+      assert.deepEqual(deletes, [`/api/v1/browser/sessions/${SID}`]);
+      assert.equal(q(`browser-picker-session-${SID}`), null);
 
       const input = q('browser-picker-url');
       const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
