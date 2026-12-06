@@ -47,6 +47,8 @@ export interface ChainSidePanelProps {
   onOpenChange: (open: boolean) => void;
   /** The conversation's own agent (marked in the list). */
   agentInstanceId?: string;
+  /** Project Explorer (the VCS / project experiment) is on: show Files and Changes. */
+  showExplorer?: boolean;
   onOpenTab: (content: AuxContent, title?: string) => void;
   onOpenAgentChat?: (agentInstanceId: string, name: string) => void;
 }
@@ -56,7 +58,7 @@ export interface ChainSidePanelProps {
  * (mobile): cards for what needs you, the agents working and their tickets,
  * and links into the side pane. Quiet by design: one gold action at most.
  */
-export function ChainSidePanel({ chainId, isMobile = false, open, onOpenChange, agentInstanceId, onOpenTab, onOpenAgentChat }: ChainSidePanelProps) {
+export function ChainSidePanel({ chainId, isMobile = false, open, onOpenChange, agentInstanceId, showExplorer = false, onOpenTab, onOpenAgentChat }: ChainSidePanelProps) {
   if (isMobile) {
     return (
       <Drawer open={open} onOpenChange={onOpenChange} side="bottom" variant="sheet" title="Chain overview">
@@ -66,6 +68,7 @@ export function ChainSidePanel({ chainId, isMobile = false, open, onOpenChange, 
               chainId={chainId}
               isMobile
               agentInstanceId={agentInstanceId}
+              showExplorer={showExplorer}
               onOpenTab={(content, title) => {
                 onOpenChange(false);
                 onOpenTab(content, title);
@@ -85,11 +88,12 @@ export function ChainSidePanel({ chainId, isMobile = false, open, onOpenChange, 
     <aside
       aria-label="Chain overview"
       data-debug-id="chain-side-panel"
-      className="m-3 ml-0 flex w-[340px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface"
+      className="m-3 ml-0 flex max-h-[calc(100%-1.5rem)] w-[340px] shrink-0 flex-col self-start overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface"
     >
       <ChainPanelBody
         chainId={chainId}
         agentInstanceId={agentInstanceId}
+        showExplorer={showExplorer}
         onOpenTab={onOpenTab}
         onOpenAgentChat={onOpenAgentChat}
         onClose={() => onOpenChange(false)}
@@ -102,6 +106,7 @@ function ChainPanelBody({
   chainId,
   isMobile = false,
   agentInstanceId,
+  showExplorer = false,
   onOpenTab,
   onOpenAgentChat,
   onClose,
@@ -109,6 +114,7 @@ function ChainPanelBody({
   chainId: string;
   isMobile?: boolean;
   agentInstanceId?: string;
+  showExplorer?: boolean;
   onOpenTab: (content: AuxContent, title?: string) => void;
   onOpenAgentChat?: (agentInstanceId: string, name: string) => void;
   onClose?: () => void;
@@ -135,7 +141,7 @@ function ChainPanelBody({
   const rowPad = isMobile ? 'min-h-11 py-2' : 'py-2';
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-col">
       <div className="flex flex-col gap-2 border-b border-subtle px-4 pb-3 pt-3.5">
         <div className="flex items-baseline gap-2">
           <span className="text-title text-primary">Progress</span>
@@ -160,7 +166,7 @@ function ChainPanelBody({
         )}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex min-h-0 flex-col overflow-y-auto">
         {data.isLoading && !tasks.length ? (
           <p className="px-4 py-6 text-caption text-muted">Loading the chain…</p>
         ) : null}
@@ -259,8 +265,12 @@ function ChainPanelBody({
 
       <nav aria-label="Chain sections" className="flex flex-col border-t border-subtle p-2">
         <PanelLink icon="tasks" label="Tickets" meta={`${openTickets} open`} isMobile={isMobile} debugId="chain-side-panel-tickets" onClick={() => onOpenTab({ type: 'tasks' })} />
-        <PanelLink icon="git-branch" label="Changes" isMobile={isMobile} debugId="chain-side-panel-changes" onClick={() => onOpenTab({ type: 'vcs' })} />
-        <PanelLink icon="folder" label="Files" isMobile={isMobile} debugId="chain-side-panel-files" onClick={() => onOpenTab({ type: 'files' })} />
+        {showExplorer ? (
+          <>
+            <PanelLink icon="git-branch" label="Changes" isMobile={isMobile} debugId="chain-side-panel-changes" onClick={() => onOpenTab({ type: 'vcs' })} />
+            <PanelLink icon="folder" label="Files" isMobile={isMobile} debugId="chain-side-panel-files" onClick={() => onOpenTab({ type: 'files' })} />
+          </>
+        ) : null}
         <button
           type="button"
           aria-expanded={showTokens}

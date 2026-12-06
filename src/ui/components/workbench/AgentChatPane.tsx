@@ -3872,7 +3872,8 @@ export function AgentChatPane({
       </header>
       ) : null}
 
-      {/* Transcript + Composer Dock */}
+      {/* Transcript + Composer Dock, with the chain overview beside it (below the header). */}
+      <div className="flex min-h-0 min-w-0 flex-1">
       <div
         data-debug-id="conversation-thread-transcript"
         className={`relative flex w-full min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-x-hidden p-0 sm:px-4 sm:py-3`}
@@ -4024,8 +4025,6 @@ export function AgentChatPane({
           {renderComposer()}
         </FloatingComposerDock>
       </div>
-      </div>
-
       {!isAuxSubagent && chainId ? (
         <ChainSidePanel
           chainId={chainId}
@@ -4033,10 +4032,13 @@ export function AgentChatPane({
           open={chainPanelOpen}
           onOpenChange={(open) => setChainPanelOpen(isMobile, open)}
           agentInstanceId={agentInstanceId}
+          showExplorer={projectVcsEnabled}
           onOpenTab={openAux}
           onOpenAgentChat={openChainAgent}
         />
       ) : null}
+      </div>
+      </div>
 
       <AgentSettingsPanel
         state={settingsPanel}
