@@ -343,3 +343,94 @@ test_browser_session_api_open_view_control_close_and_teardown :: proc(t: ^testin
 	offline := router_dispatch(&router, secure_form_test_request("POST", BROWSER_SESSIONS_PATH, "", `{"bridge_id":"brg_browser_api","url":"about:blank"}`, alice, ""))
 	testing.expect_value(t, offline.status, 409)
 }
+
+// A tab an agent shares (`ham-ctl stream share`) is a browser session the
+// bridge announces with the agent instance. Its secure-forms route lists that
+// instance's pending forms on that bridge only, like the stream route did.
+@(test)
+test_browser_session_secure_forms_follow_the_sharing_agent :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, _ := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated) do return
+	user_impl: sqlite.User_Repo_SQLite
+	session_impl: sqlite.Session_Repo_SQLite
+	user_repo := sqlite.new_user_repository(&user_impl, &conn)
+	session_repo := sqlite.new_session_repository(&session_impl, &conn)
+	clock := platform.Clock{now = proc(_: rawptr) -> string { return "2026-12-06T10:00:00Z" }}
+	user_svc := users.new_user_service_basic(&user_repo, &clock, nil)
+	for id in ([]string{"alice", "bob"}) {
+		_, saved, _ := iface.user_save(&user_repo, domain.User{user_id = domain.User_ID(id), name = id, status = .Active})
+		if !testing.expect(t, saved) do return
+	}
+	auth := auth_service.Auth_Service{users = &user_svc, clock = &clock, sessions = &session_repo,
+		web = {enabled = true, ui_origin = UI_ORIGIN}}
+	alice, a_ok := auth_service.mint_session(&auth, "alice", ensure_user = false)
+	bob, b_ok := auth_service.mint_session(&auth, "bob", ensure_user = false)
+	if !testing.expect(t, a_ok && b_ok) do return
+	router := new_router()
+	defer router_free(&router)
+	tickets := new_user_ws_ticket_store()
+	defer user_ws_ticket_store_free(&tickets)
+	tickets.auth = &auth
+	registry: project.Bridge_Runtime_Registry
+	defer project.bridge_runtime_registry_destroy(&registry)
+	h := Bridge_Handlers{auth = &auth, bridge_runtime_registry = &registry}
+	defer browser_frames_destroy(&h)
+	defer {
+		for _, route in h.secure_forms.forms do secure_form_route_free(route)
+		delete(h.secure_forms.forms)
+	}
+	router_add_browser_sessions(&router, &h, &tickets)
+	bridge, bridge_ok := stream_test_pair(t)
+	if !bridge_ok do return
+	defer stream_test_pair_close(bridge)
+	hello, connected, _ := bridge_runtime.runtime_accept_hello(&registry, BRIDGE_ID, bridge_runtime.PROTOCOL_VERSION, "", owner_user_id = "alice")
+	if !testing.expect(t, connected) do return
+	project.bridge_runtime_registry_set_command_socket(&registry, BRIDGE_ID, bridge.hub, hello.generation)
+	gen := hello.generation
+
+	shared := "0123456789abcdef0123456789abcdef" // Announced by the bridge for an agent's tab.
+	own := "fedcba9876543210fedcba9876543210" // A person's own session: no instance.
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{shared, "alice", "inst_agent"})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{own, "alice", ""})
+
+	now := secure_form_now_ms()
+	for fixture in ([]struct { id, owner, bridge, instance: string, accepted: bool }{
+		{"matching-public-form", "alice", BRIDGE_ID, "inst_agent", false},
+		{"wrong-instance", "alice", BRIDGE_ID, "inst_idle", false},
+		{"wrong-owner", "bob", BRIDGE_ID, "inst_agent", false},
+		{"wrong-bridge", "alice", "brg_other", "inst_agent", false},
+		{"accepted-form", "alice", BRIDGE_ID, "inst_agent", true},
+	}) {
+		request := contracts.Secure_Form_Request{request_id = fixture.id, owner = fixture.owner, bridge = fixture.bridge, instance = fixture.instance}
+		deadline := now + 30_000
+		testing.expect_value(t, secure_form_route_insert(&h.secure_forms, request, "{}", gen, now, deadline, deadline + 60_000, 16), Secure_Form_Register_Result.Registered)
+		if form := h.secure_forms.forms[fixture.id]; form != nil {
+			form.registered = true
+			if fixture.accepted do form.state = .Accepted
+		}
+	}
+
+	path := strings.concatenate({BROWSER_SESSIONS_PATH, "/", shared, "/secure-forms"}, context.temp_allocator)
+	views := router_dispatch(&router, secure_form_test_request("GET", path, "", "", alice, ""))
+	testing.expect_value(t, views.status, 200)
+	testing.expect(t, strings.contains(views.body, "matching-public-form") && strings.contains(views.body, `"instance":"inst_agent"`), views.body)
+	for excluded in ([]string{"wrong-instance", "wrong-owner", "wrong-bridge", "accepted-form"}) {
+		testing.expect(t, !strings.contains(views.body, excluded), excluded)
+	}
+	testing.expect_value(t, header_value(views.headers, "Cache-Control"), "no-store")
+
+	own_path := strings.concatenate({BROWSER_SESSIONS_PATH, "/", own, "/secure-forms"}, context.temp_allocator)
+	own_views := router_dispatch(&router, secure_form_test_request("GET", own_path, "", "", alice, ""))
+	testing.expect_value(t, own_views.status, 200)
+	testing.expect(t, !strings.contains(own_views.body, "matching-public-form") && strings.contains(own_views.body, `"forms":[]`), own_views.body) // No agent, no forms.
+
+	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", path, "", "", bob, "")).status, 404)
+	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", path, "", "", "", "")).status, 401)
+	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", path, "", "", alice, "https://foreign.test")).status, 403)
+	unknown := strings.concatenate({BROWSER_SESSIONS_PATH, "/00000000000000000000000000000000/secure-forms"}, context.temp_allocator)
+	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", unknown, "", "", alice, "")).status, 404)
+}

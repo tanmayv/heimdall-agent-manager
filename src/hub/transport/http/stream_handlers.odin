@@ -186,13 +186,21 @@ Stream_Secure_Forms_View :: struct {
 
 // Read public registration descriptors only, while holding the routing lock.
 stream_pending_secure_forms :: proc(h: ^Bridge_Handlers, info: contracts.Stream_Registration, now: u64) -> []Secure_Form_Status_View {
+	return secure_forms_pending_for(h, info.owner, info.bridge, info.instance, now)
+}
+
+// The pending secure forms of one agent instance on one of owner's bridges:
+// what a person watching that agent's shared tab may be asked to fill in
+// (a stream here, a browser session in browser_sessions.odin).
+secure_forms_pending_for :: proc(h: ^Bridge_Handlers, owner, bridge, instance: string, now: u64) -> []Secure_Form_Status_View {
 	routing := &h.secure_forms
 	sync.lock(&routing.mu)
 	defer sync.unlock(&routing.mu)
 	secure_form_route_sweep(routing, now)
 	items := make([dynamic]Secure_Form_Status_View)
+	if instance == "" do return items[:]
 	for _, route in routing.forms {
-		if !route.registered || route.owner != info.owner || route.bridge != info.bridge || route.instance != info.instance do continue
+		if !route.registered || route.owner != owner || route.bridge != bridge || route.instance != instance do continue
 		secure_form_route_refresh(h, route, now)
 		if route.state == .Pending do append(&items, secure_form_status_view(route))
 	}

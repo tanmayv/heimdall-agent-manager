@@ -30,6 +30,8 @@ import ws "odin_test:lib/ws"
 //   GET    /api/v1/browser/sessions/{id}        one session
 //   DELETE /api/v1/browser/sessions/{id}        close the session and its tab
 //   GET    /api/v1/browser/sessions/{id}/view   viewer WebSocket (ws ticket)
+//   GET    /api/v1/browser/sessions/{id}/secure-forms
+//                                               pending secure forms of the agent sharing the tab
 
 BROWSER_API_PATH :: "/api/v1/browser"
 BROWSER_SESSIONS_PATH :: BROWSER_API_PATH + "/sessions"
@@ -249,6 +251,33 @@ browser_session_get_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	sync.unlock(&h.browser_frames.mu)
 	if r == nil do return browser_code_error(req, "not_found")
 	return secure_form_no_store(respond_success_typed(view, req.request_id, ""))
+}
+
+// The pending secure forms of the agent instance whose tab the session shows
+// (a tab shared with `ham-ctl stream share`), so a person watching it can fill
+// in a password without typing it into the page. A person's own session has
+// no instance and no forms. Same scoping as the stream route
+// (stream_secure_forms_handler): owner, bridge and instance must all match.
+browser_session_secure_forms_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth, ok, refused := browser_auth(h, req)
+	if !ok do return refused
+	origin := header_value(req.headers, "Origin")
+	csrf_ok, _ := csrf_decide(req.method, req.headers, h.auth.web.ui_origin, false)
+	if !csrf_ok || (origin != "" && !csrf_origin_equal(origin, h.auth.web.ui_origin)) {
+		return browser_no_store_error(req, .Forbidden, "same-origin request required")
+	}
+	id := browser_path_session(req.path, "/secure-forms")
+	if id == "" do return browser_code_error(req, "not_found")
+	bridge, instance: string
+	sync.lock(&h.browser_frames.mu)
+	r := browser.lookup_owner(&h.browser_frames, id, auth.user_id)
+	if r != nil do bridge, instance = strings.clone(r.bridge, context.temp_allocator), strings.clone(r.instance, context.temp_allocator)
+	sync.unlock(&h.browser_frames.mu)
+	if r == nil do return browser_code_error(req, "not_found")
+	// Never nest the browser and form routing mutexes.
+	items := secure_forms_pending_for(h, auth.user_id, bridge, instance, secure_form_now_ms())
+	return secure_form_no_store(respond_success_typed(Stream_Secure_Forms_View{instance, bridge, items}, req.request_id, ""))
 }
 
 // Sends a navigate, history or close command for owner's session. viewer and
@@ -638,5 +667,6 @@ router_add_browser_sessions :: proc(router: ^Router, h: ^Bridge_Handlers, ticket
 	router_add(router, "POST", BROWSER_SESSIONS_PATH, h, browser_sessions_open_handler)
 	router_add(router, "GET", BROWSER_SESSIONS_PATH + "/*", h, browser_session_get_handler)
 	router_add(router, "DELETE", BROWSER_SESSIONS_PATH + "/*", h, browser_session_close_handler)
+	router_add(router, "GET", BROWSER_SESSIONS_PATH + "/*/secure-forms", h, browser_session_secure_forms_handler)
 	router_add_upgrade(router, "GET", BROWSER_SESSIONS_PATH + "/*/view", h, browser_view_handler)
 }
