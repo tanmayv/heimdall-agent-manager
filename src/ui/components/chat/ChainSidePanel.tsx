@@ -138,7 +138,7 @@ function ChainPanelBody({
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-col gap-2 border-b border-subtle px-4 pb-3 pt-3.5">
         <div className="flex items-baseline gap-2">
-          <span className="text-title text-primary">Chain</span>
+          <span className="text-title text-primary">Progress</span>
           <span className="text-caption text-faint" data-debug-id="chain-side-panel-progress">
             {progress.total ? `${progress.done}/${progress.total} done` : 'No tickets yet'}
           </span>
