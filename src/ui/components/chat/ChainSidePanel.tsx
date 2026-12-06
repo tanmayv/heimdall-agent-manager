@@ -120,7 +120,7 @@ function ChainPanelBody({
   onClose?: () => void;
 }) {
   const data = useChainPanelData(chainId);
-  const { tasks, members, needsYou, agents, progress } = data;
+  const { tasks, needsYou, agents, progress } = data;
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
   const [showIdle, setShowIdle] = useState(false);
   // Mounted only while expanded: an open section registers a token-usage viewer (and its refetches).

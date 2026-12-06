@@ -191,7 +191,7 @@ test('no standalone permission card: only the attention surfaces render blockers
   assert.equal(fs.existsSync(`${root}/src/ui/components/extension/PermissionCards.tsx`), false);
   const pane = read('src/ui/components/workbench/AgentChatPane.tsx');
   assert.doesNotMatch(pane, /PermissionCards|InstancePermissionCards/);
-  for (const file of ['AttentionDeck', 'ActionTray']) {
+  for (const file of ['AttentionDeck']) {
     assert.match(read(`src/ui/components/attention/${file}.tsx`), /<CompactAttentionCard/);
   }
   const compact = read('src/ui/components/attention/CompactAttentionCard.tsx');

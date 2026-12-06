@@ -117,13 +117,6 @@ function renderAuxTabBody({
     return <ExplorerUnavailableNotice access={ctx.projectExplorerAccess ?? 'loading'} />;
   }
   switch (c.type) {
-    case 'chainOverview':
-      // Retired: the chain overview sits beside the conversation (AuxDock closes these tabs).
-      return (
-        <EmptyNotice debugId="aux-overview-moved">
-          The chain overview is now beside the conversation.
-        </EmptyNotice>
-      );
     case 'files':
       return (
         <Suspense fallback={null}>

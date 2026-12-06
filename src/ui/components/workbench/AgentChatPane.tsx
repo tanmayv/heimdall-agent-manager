@@ -19,7 +19,6 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useId,
   useRef,
   useState,
 } from 'react';
@@ -29,8 +28,6 @@ import { desktopUpdateFrozen, desktopUpdatePreparation } from '../../utils/deskt
 import { writeClientStorageChecked, writeComposerDraftChecked } from '../../utils/clientPersistence';
 import {
   CommandPalette,
-  Icon as UiIcon,
-  IconButton as UiIconButton,
   Menu,
   Modal,
   StatusDot,
@@ -1175,11 +1172,6 @@ export function AgentChatPane({
     },
     [agentInstanceId, openAux],
   );
-
-  const handleOpenPtyTab = useCallback(() => {
-    const label = agentDisplayName || editableTitle || agentInstanceId;
-    openAux({ type: 'agentPty', agentInstanceId }, `${label} terminal`);
-  }, [agentDisplayName, editableTitle, agentInstanceId, openAux]);
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);

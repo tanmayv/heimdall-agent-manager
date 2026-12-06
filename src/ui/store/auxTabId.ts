@@ -5,7 +5,6 @@
  * generated at random. That keeps ids deterministic (opening the same thing
  * focuses the existing tab), URL-safe and persistable.
  *
- *   chainOverview            -> 'overview'                 (fixed)
  *   files                    -> 'files'                    (fixed)
  *   vcs                      -> 'vcs'                      (fixed)
  *   tasks                    -> 'tasks'                    (fixed)
@@ -30,7 +29,6 @@
 export const NEW_TAB_ID = 'newTab__empty';
 
 export const AUX_TAB_KINDS = [
-  'chainOverview',
   'files',
   'vcs',
   'tasks',
@@ -46,7 +44,6 @@ export const AUX_TAB_KINDS = [
 export type AuxTabKind = (typeof AUX_TAB_KINDS)[number];
 
 export type AuxContent =
-  | { type: 'chainOverview' }
   | {
       type: 'files';
       /** Transient: a file/dir to reveal once the explorer mounts. */
@@ -89,7 +86,8 @@ export interface AuxTab {
 }
 
 /** Fixed (payload-less) ids. */
-export const OVERVIEW_TAB_ID = 'overview';
+/** A tab id saved before the chain overview moved beside the chat; opens as Tickets now. */
+export const LEGACY_OVERVIEW_TAB_ID = 'overview';
 export const FILES_TAB_ID = 'files';
 export const VCS_TAB_ID = 'vcs';
 export const TASKS_TAB_ID = 'tasks';
@@ -138,7 +136,6 @@ const TAB_ID_PREFIXES = {
 } as const;
 
 const FIXED_TAB_IDS: Record<string, AuxContent> = {
-  [OVERVIEW_TAB_ID]: { type: 'chainOverview' },
   [FILES_TAB_ID]: { type: 'files' },
   [VCS_TAB_ID]: { type: 'vcs' },
   [TASKS_TAB_ID]: { type: 'tasks' },
@@ -151,8 +148,6 @@ function clean(value: unknown): string {
 /** Canonical aux tab id for a piece of content. */
 export function auxTabId(content: AuxContent): string {
   switch (content.type) {
-    case 'chainOverview':
-      return OVERVIEW_TAB_ID;
     case 'files':
       return FILES_TAB_ID;
     case 'vcs':
@@ -240,7 +235,6 @@ export function isAuxContent(value: unknown): value is AuxContent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   switch (v.type) {
-    case 'chainOverview':
     case 'files':
     case 'vcs':
     case 'tasks':
@@ -308,13 +302,6 @@ export interface AuxTabDescriptor {
 }
 
 export const AUX_TAB_REGISTRY: Record<AuxTabKind, AuxTabDescriptor> = {
-  chainOverview: {
-    kind: 'chainOverview',
-    label: 'Chain Overview',
-    shortLabel: 'Overview',
-    description: 'Task chain agents, attention, tickets, artifacts and changes.',
-    multiInstance: false,
-  },
   files: {
     kind: 'files',
     label: 'Files',
@@ -432,10 +419,10 @@ export function resolveLegacyPanelToAuxContent(
       return { type: 'files', path: params.filePath || null };
     case 'vcs':
       return { type: 'vcs', filePath: params.filePath || null };
+    // The chain overview now sits beside the chat; its old links open Tickets.
     case 'chain':
     case 'chainOverview':
     case 'overview':
-      return { type: 'chainOverview' };
     case 'tasks': {
       // A ticket deep link opens that ticket's own tab when the chain is known.
       const chainId = clean(params.chainId);

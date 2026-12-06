@@ -210,9 +210,6 @@ function AuxNewTabLauncherBody({
         // The tab itself offers the bridge picker and the address bar.
         onSelect(newBrowserTabContent(bridgeId ? { bridgeId } : {}), 'Browser');
         return;
-      case 'chainOverview':
-        onSelect({ type: 'chainOverview' });
-        return;
       case 'files':
       case 'vcs':
       case 'tasks':
@@ -281,7 +278,7 @@ function AuxNewTabLauncherBody({
             }).map((kind) => {
               const meta = AUX_TAB_REGISTRY[kind];
               const disabled =
-                ((kind === 'chainOverview' || kind === 'tasks') && !chainId) ||
+                (kind === 'tasks' && !chainId) ||
                 ((kind === 'files' || kind === 'vcs') && !projectId && !ownerAgentId) ||
                 (kind === 'agentPty' && !ownerAgentId) ||
                 (kind === 'shell' && aliveBridges.length === 0);

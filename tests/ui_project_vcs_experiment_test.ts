@@ -114,7 +114,7 @@ test('unavailable copy matches the server message and links to Experimental sett
 test('only files and vcs aux content count as the explorer', () => {
   assert.equal(isExplorerAuxContent({ type: 'files' }), true);
   assert.equal(isExplorerAuxContent({ type: 'vcs' }), true);
-  for (const type of ['chainOverview', 'tasks', 'shell', 'agentPty', 'preview', 'subagentChat', 'artifact'] as const) {
+  for (const type of ['tasks', 'shell', 'agentPty', 'preview', 'subagentChat', 'artifact'] as const) {
     assert.equal(isExplorerAuxContent({ type }), false, type);
   }
 });
@@ -124,7 +124,6 @@ test('opening explorer tabs is refused unless enabled; other tabs unaffected', (
     assert.equal(isAuxContentAllowed({ type: 'files', openSearch: true }, { explorerEnabled }), false);
     assert.equal(isAuxContentAllowed({ type: 'vcs', filePath: 'a.ts' }, { explorerEnabled }), false);
     assert.equal(isAuxContentAllowed({ type: 'tasks' }, { explorerEnabled }), true);
-    assert.equal(isAuxContentAllowed({ type: 'chainOverview' }, { explorerEnabled }), true);
   }
   assert.equal(isAuxContentAllowed({ type: 'files' }, { explorerEnabled: true }), true);
   assert.equal(isAuxContentAllowed({ type: 'vcs' }, { explorerEnabled: true }), true);
@@ -132,13 +131,13 @@ test('opening explorer tabs is refused unless enabled; other tabs unaffected', (
 
 test('restored explorer tabs leave the strip while disabled and return when enabled', () => {
   const tabs = [
-    { id: 'chain', content: { type: 'chainOverview' as const } },
+    { id: 'tasks', content: { type: 'tasks' as const } },
     { id: 'files', content: { type: 'files' as const } },
     { id: 'shell__s1', content: { type: 'shell' as const, sessionId: 's1' } },
     { id: 'vcs', content: { type: 'vcs' as const } },
   ];
-  assert.deepEqual(filterExplorerAuxTabs(tabs, false).map((t) => t.id), ['chain', 'shell__s1']);
-  assert.deepEqual(filterExplorerAuxTabs(tabs, true).map((t) => t.id), ['chain', 'files', 'shell__s1', 'vcs']);
+  assert.deepEqual(filterExplorerAuxTabs(tabs, false).map((t) => t.id), ['tasks', 'shell__s1']);
+  assert.deepEqual(filterExplorerAuxTabs(tabs, true).map((t) => t.id), ['tasks', 'files', 'shell__s1', 'vcs']);
 });
 
 test('seeded Files default falls back to the launcher; stored explorer tab stays to explain', () => {

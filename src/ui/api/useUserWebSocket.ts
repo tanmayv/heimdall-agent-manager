@@ -37,9 +37,10 @@ import {
 //
 // Auth model: browsers open `/api/v1/user-ws` with the Hub session cookie (the
 // Hub checks Origin == ui_origin on cookie WebSocket upgrades and re-validates the
-// session while the socket lives). Tool activity and live voice sockets use the
-// same cookie path (userStreamUrl.ts); only a few non-browser-API clients still
-// mint a short-lived `POST /api/v1/me/ws-ticket` and connect with `?ticket=...`.
+// session while the socket lives). Every other browser stream (tool activity,
+// live voice, agent and shell panes, shared-browser viewer, LSP) uses the same
+// cookie + expected_user path (userStreamUrl.ts). The Hub's `?ticket=` path is
+// left for non-browser clients; no UI code mints one.
 // The packaged Electron app loads the Hub HTTPS origin and takes
 // this same cookie path (Chromium carries the HttpOnly OIDC session cookie); its
 // preload exposes no bearer-token bridge. See ElectronDeviceAuthGate.

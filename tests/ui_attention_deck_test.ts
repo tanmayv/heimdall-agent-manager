@@ -72,7 +72,7 @@ function jsonResponse(body: any) {
 
 type DeckHarness = { dom: any; store: any; hiddenCards: any; text: () => string; q: (sel: string) => any; act: any; closed: () => number; ranges: string[]; hits: string[]; /** As requested, before any origin is added. */ urls: string[]; writes: any[]; reveal: (cardId: string, ...visible: boolean[]) => void; setOpen: (open: boolean) => Promise<void>; serve: (items: any[]) => void; later: () => void; inits: any[]; release: () => void; hold: () => void; holdRoutes: () => void; releaseRoutes: () => void };
 
-async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; tray?: boolean; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean; decide?: (verb: string) => { remaining: any[]; response: Response } } = {}) {
+async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<void>, opts: { unlocked?: boolean; routes?: Record<string, any>; acceptFailures?: number; refuse?: RegExp; page?: (url: URL, items: any[]) => any; range?: string; controlledVisibility?: boolean; gistOverflow?: boolean; brokenImages?: boolean; decide?: (verb: string) => { remaining: any[]; response: Response } } = {}) {
   let items = initialItems;
   // hold() makes /attention responses wait until release(), to observe the deck mid-refetch.
   let gate: Promise<void> | null = null;
@@ -176,19 +176,13 @@ async function withDeck(initialItems: any[], run: (h: DeckHarness) => Promise<vo
   const store = await makeVaultStore();
   if (opts.unlocked) await unlockVault(store, '00'.repeat(32));
   const { AttentionDeck } = await import('../src/ui/components/attention/AttentionDeck.tsx');
-  const { ActionTray, useActionTrayItems } = await import('../src/ui/components/attention/ActionTray.tsx');
-  const { AttentionErrorToast } = await import('../src/ui/components/attention/AttentionErrorToast.tsx');
   // later() lets the moment after an action pass, in which a repeat is ignored.
   let skew = 0;
   const hiddenCards = createHiddenCards({ timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), now: () => Date.now() + skew } });
   let closedCount = 0;
   const ranges: string[] = [];
   const root = createRoot(dom.window.document.getElementById('root')!);
-  function TrayFixture() {
-    const page = useActionTrayItems({ chainId: 'chain_secret_id', agentInstanceId: 'inst_other' }, { hiddenCards });
-    return React.createElement(React.Fragment, null, React.createElement(ActionTray, { ...page, mobile: true, onCollapse: () => {}, hiddenCards }), React.createElement(AttentionErrorToast, { hiddenCards }));
-  }
-  const render = (open: boolean) => root.render(React.createElement(Provider, { store }, opts.tray ? React.createElement(TrayFixture) : React.createElement(AttentionDeck, {
+  const render = (open: boolean) => root.render(React.createElement(Provider, { store }, React.createElement(AttentionDeck, {
     open, onClose: () => { closedCount += 1; }, range: opts.range ?? 'all', onRangeChange: (next: string) => { ranges.push(next); }, hiddenCards,
   })));
   try {
@@ -550,34 +544,34 @@ test('Delete sends only the discard at once for every stored kind, without a mes
   }
 });
 
-test('a fix card shows its launch error as one plain line under the sentence, in deck and tray', async () => {
+test('a fix card shows its launch error as one plain line under the sentence', async () => {
   const fix = (over: any = {}) => taskItem('fix', {
     type: 'fix', primary_op: 'agent.start', headline: 'Publish the release', gist: ['Its agent is not running.'], hub_options: true,
     options: [{ id: 'start', label: 'Start agent' }, { id: 'cancel', label: 'Cancel ticket' }], ...over,
   });
   const line = (h: DeckHarness) => h.q('[data-debug-id$="-launch-error"]');
-  for (const tray of [false, true]) {
+  {
     await withDeck([fix({ launch_error: 'exec <b>claude</b>: **denied**\nby agt_secret_worker' })], async (h) => {
       assert.equal(line(h).textContent, 'exec <b>claude</b>: **denied** by');
       assert.ok(line(h).previousElementSibling.textContent.endsWith('Its agent is not running.'), 'right under the sentence');
-    }, { tray });
+    });
     await withDeck([fix()], async (h) => {
       assert.match(h.text(), /Its agent is not running\./);
       assert.ok(line(h) === null, 'no error, no line');
-    }, { tray });
+    });
   }
   await withDeck([fix({ launch_error: 'é'.repeat(200) })], async (h) => {
     assert.equal(Array.from(line(h).textContent).length, 160);
   });
 });
 
-test('a fix card shows one sentence and its buttons in deck and tray, and each does what it says', async () => {
+test('a fix card shows one sentence and its buttons, and each does what it says', async () => {
   const fix = (over: any = {}) => taskItem('fix', {
     type: 'fix', primary_op: 'task.answer', headline: 'Publish the release', gist: ['It was recovered once and failed again: it is out of attempts.'],
     hub_options: true, options: [{ id: 'retry', label: 'Try again' }, { id: 'open', label: 'Open ticket' }, { id: 'cancel', label: 'Cancel ticket' }], ...over,
   });
   const labels = (h: DeckHarness) => Array.from(h.q('[data-attention-options]').querySelectorAll('button')).map((b: any) => b.textContent.replace(/^\d/, ''));
-  for (const tray of [false, true]) {
+  {
     await withDeck([fix()], async (h) => {
       assert.match(h.text(), /It was recovered once and failed again/);
       assert.deepEqual(labels(h), ['Try again', 'Cancel ticket', 'Other…'], 'the Ticket link already opens it');
@@ -585,7 +579,7 @@ test('a fix card shows one sentence and its buttons in deck and tray, and each d
       const block = fix().action_refs.block_id;
       assert.deepEqual(h.writes.at(-1), block ? { option_id: 'retry', expected_block: block } : { option_id: 'retry' });
       assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_fix/accept'].map((hit) => hit.replace('crd_fix', fix().card_id)));
-    }, { tray });
+    });
   }
   await withDeck([fix()], async (h) => {
     assert.equal(h.q('[data-debug-id="attention-action-cancel-task"]'), null, 'not twice: the bar leaves out what is a button');
@@ -652,15 +646,6 @@ test('a second press, a held key and a double tap never act on the next card', a
     await press(h, 'd');
     assert.equal(posts(h).at(-1), 'POST /api/v1/cards/crd_task_three/discard', 'a later press is a new decision');
   });
-  await withDeck(cards, async (h) => {
-    const shownDelete = () => Array.from(h.dom.window.document.querySelectorAll('[data-debug-id$="-approve"]')).find((node: any) => !node.closest('[inert]')) as HTMLElement;
-    await h.act(async () => shownDelete().click());
-    await h.act(async () => shownDelete().click());
-    assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_task_one/accept']);
-    h.later();
-    await h.act(async () => shownDelete().click());
-    assert.equal(posts(h).length, 2);
-  }, { tray: true });
   const typed = async (h: DeckHarness) => {
     await press(h, 'c');
     const { Simulate } = await import('react-dom/test-utils');
@@ -730,20 +715,6 @@ test('a failure reaches the user after they moved to another card', async () => 
       assert.match(h.q('[data-debug-id$="-failure"]').textContent, new RegExp(`^${label} failed`));
     }, { refuse });
   }
-});
-
-test('outside the deck a failure is reported by the app toast, even when the tray emptied', async () => {
-  await withDeck([taskItem('only')], async (h) => {
-    h.holdRoutes();
-    await click(h, 'Approve');
-    assert.equal(h.q('[data-debug-id="action-tray"]'), null);
-    await h.act(async () => h.releaseRoutes());
-    await settle(h);
-    assert.ok(h.q('[data-debug-id="action-tray"]'));
-    assert.match(h.q('[data-debug-id="attention-error-toast"] [role="alert"]').textContent, /^Approve failed: changed/);
-    await click(h, 'Dismiss');
-    assert.equal(h.q('[data-debug-id="attention-error-toast"]'), null);
-  }, { tray: true, refuse: /\/accept$/ });
 });
 
 test('a refused typed answer comes back with its draft', async () => {
@@ -840,31 +811,13 @@ test('a comment posts without settling the card', async () => {
   });
 });
 
-test('the tray shows one card per page with a pager, beside the same card actions', async () => {
-  await withDeck([taskItem('one'), messageItem('m'), taskItem('two')], async (h) => {
-    assert.match(h.text(), /3 need you/);
-    assert.equal(h.q('[data-debug-id="action-tray-page"]').textContent, '1 / 3');
-    const inert = () => Array.from(h.dom.window.document.querySelectorAll('[data-debug-id$="-page"][class*="snap-start"]')).map((node: any) => node.hasAttribute('inert'));
-    assert.deepEqual(inert(), [false, true, true]);
-    assert.equal(h.hits.some((hit) => hit.includes('/messages')), false, 'a page off screen loads no details');
-    await h.act(async () => h.q('[data-debug-id="action-tray-next"]').click());
-    await h.act(async () => { await new Promise((r) => setTimeout(r, 20)); });
-    assert.deepEqual(inert(), [true, false, true]);
-    assert.ok(h.hits.some((hit) => hit.includes('/chats/chat_secret_id/messages')));
-    assert.deepEqual(posts(h), []);
-    await menu(h, 'Delete');
-    assert.match(posts(h).join(), /^POST \/api\/v1\/cards\/crd_msg_inst_m\/discard$/);
-    assert.equal(h.q('[data-debug-id="action-tray-notice"]').textContent, 'Deleted');
-  }, { tray: true });
-});
-
-test('desk and tray share the guarded plan actions and the tray scopes before paging', async () => {
+test('the deck guards plan actions and loads plans only on demand', async () => {
   const review = taskItem('desk', {
     plan_refs: [{ label: 'Rollout plan', task_id: 'task_upstream', attempt_no: 4, kind: 'plan' }],
     plan_count: 4,
     plan_stale: true,
   });
-  for (const tray of [false, true]) {
+  {
     await withDeck([review], async (h) => {
       assert.equal(button(h, 'Approve')?.disabled, true);
       assert.match(h.text(), /The plan changed/);
@@ -872,7 +825,7 @@ test('desk and tray share the guarded plan actions and the tray scopes before pa
       assert.ok(button(h, 'Request changes'));
       const listHit = h.hits.find((hit) => hit.includes('/attention?'));
       assert.match(listHit!, /view=light/);
-      assert.equal(listHit!.includes('chain_id=chain_secret_id'), tray);
+      assert.equal(listHit!.includes('chain_id=chain_secret_id'), false);
       assert.doesNotMatch(listHit!, /agent_instance_id=/);
       assert.ok(!h.hits.some((hit) => hit.includes('/facets/')));
       await click(h, 'Rollout plan');
@@ -880,7 +833,7 @@ test('desk and tray share the guarded plan actions and the tray scopes before pa
       assert.ok(h.hits.some((hit) => hit.endsWith('/tasks/task_upstream/attempts/4/facets/plan')));
       assert.match(h.text(), /Review the pilot rollout/);
       assert.doesNotMatch(h.text(), /task_upstream/);
-    }, { tray, routes: { '/facets/plan': { body: { content: 'Review the pilot rollout' } } } });
+    }, { routes: { '/facets/plan': { body: { content: 'Review the pilot rollout' } } } });
   }
 });
 
@@ -1054,17 +1007,8 @@ test('the Request changes modal keeps the attempt seen before a refetch', async 
   });
 });
 
-test('long gist wraps and reveals any clipped rows without losing the third line', async () => {
+test('long gist shows in full in the deck', async () => {
   const gist = ['A'.repeat(119) + '.', 'B'.repeat(119) + '.', 'C'.repeat(119) + '.'];
-  await withDeck([taskItem('long', { gist })], async (h) => {
-    const target = button(h, 'Read full gist');
-    assert.equal(target?.getAttribute('aria-expanded'), 'false');
-    await click(h, 'Read full gist');
-    assert.equal(button(h, 'Show less')?.getAttribute('aria-expanded'), 'true');
-    const lines = h.q('#attention-card-crd_task_long-gist').querySelectorAll('p');
-    assert.deepEqual(Array.from(lines).map((node: any) => node.textContent), gist);
-    assert.ok(Array.from(lines).every((node: any) => !node.classList.contains('truncate')));
-  }, { gistOverflow: true, tray: true });
   await withDeck([taskItem('long', { gist })], async (h) => {
     assert.equal(button(h, 'Read full gist'), undefined, 'the deck scrolls instead of clipping');
     assert.ok(h.text().includes(gist[2]));
@@ -1102,15 +1046,15 @@ const actionCard = (extra: any = {}) => ({
 });
 
 test('an action card names each operation, approves, rejects and keeps its context', async () => {
-  for (const tray of [false, true]) {
+  {
     await withDeck([actionCard()], async (h) => {
       assert.match(h.text(), /Save to memory.*Keeps the rule for later work/);
       assert.deepEqual(Array.from(h.q('[data-debug-id$="-operations"]').querySelectorAll('li')).map((node: any) => node.textContent), ['Approve a memory', 'Create issue']);
       assert.doesNotMatch(h.text(), /raw_payload|memory\.approve|crd_approval|task_secret|chain_secret/);
-      if (tray) await menu(h, 'Open context'); else await click(h, 'Open context');
+      await click(h, 'Open context');
       assert.equal(h.dom.window.location.hash, '#/chains/chain_secret_id/tasks/task_secret_approval');
       assert.deepEqual(posts(h), []);
-    }, { tray });
+    });
     // A curator's card has no agent waiting in a chat.
     for (const [label, verb] of [['Approve', 'accept'], ['Reject', 'reject']] as const) {
       await withDeck([actionCard()], async (h) => {
@@ -1118,7 +1062,7 @@ test('an action card names each operation, approves, rejects and keeps its conte
         await settle(h);
         assert.deepEqual(posts(h), [`POST /api/v1/cards/crd_approval/${verb}`]);
         assert.equal(h.q('[data-attention-card]'), null);
-      }, { tray });
+      });
     }
   }
   await withDeck([actionCard()], async (h) => {
@@ -1241,10 +1185,10 @@ test('a ticket question linked to a chat message that takes no answer here sends
 const BODY_ROUTE = (cardId: string, body: string) => ({ [`/attention/${cardId}/body`]: { card_id: cardId, request_key: 'rk1', body } });
 const withBody = (id: string, extra: any = {}) => taskItem(id, { has_body: true, request_key: 'rk1', ...extra });
 
-test('an ask body renders as Markdown in deck and tray, below a gist with inline Markdown', async () => {
+test('an ask body renders as Markdown, below a gist with inline Markdown', async () => {
   const source = '## Plan\n\n- one\n- two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n> quoted\n\n```js\nlet a = 1;\n```\n\nSee [notes](https://example.com).';
   const item = withBody('md', { gist: ['Pilot **first** in `eu`, see [why](https://example.com/why) <b>x</b>.'] });
-  for (const tray of [false, true]) {
+  {
     await withDeck([item], async (h) => {
       await settle(h);
       const body = h.q('[data-debug-id$="-body"]');
@@ -1255,7 +1199,7 @@ test('an ask body renders as Markdown in deck and tray, below a gist with inline
       assert.equal(gist.querySelector('a').getAttribute('href'), 'https://example.com/why');
       assert.equal(gist.querySelector('b'), null);
       assert.ok(h.hits.includes(`GET /api/v1/attention/${item.card_id}/body?request_key=rk1`));
-    }, { unlocked: true, tray, routes: BODY_ROUTE(item.card_id, source) });
+    }, { unlocked: true, routes: BODY_ROUTE(item.card_id, source) });
   }
 });
 
@@ -1263,7 +1207,7 @@ test('a body is read only for the shown card, its request and an open vault, and
   const a = withBody('a');
   const b = withBody('b');
   const routes = { ...BODY_ROUTE(a.card_id, 'Body **of a**'), ...BODY_ROUTE(b.card_id, 'Body of b') };
-  for (const tray of [false, true]) {
+  {
     await withDeck([a, b], async (h) => {
       const reads = () => h.hits.filter((hit) => hit.includes('/body'));
       assert.equal(reads().length, 0, 'nothing before the card is on screen');
@@ -1274,7 +1218,7 @@ test('a body is read only for the shown card, its request and an open vault, and
       await h.act(async () => lockVaultFully(h.store));
       assert.equal(h.q('[data-debug-id$="-body"]'), null);
       assert.doesNotMatch(h.text(), /Body of a/);
-    }, { unlocked: true, tray, controlledVisibility: true, routes });
+    }, { unlocked: true, controlledVisibility: true, routes });
   }
   await withDeck([a, memoryItem('m')], async (h) => {
     assert.ok(!h.hits.some((hit) => /\/body|\/memories\//.test(hit)), 'locked: not even requested');
@@ -1338,7 +1282,7 @@ test('a sealed chat question has a plain one-line headline that its body does no
       const extra = { headline: 'Answer the agent', gist: ['The agent is waiting for your reply.'], sealed_title: sealed[i] };
       const linked = taskItem('linked', { ...extra, type: 'answer', primary_op: 'task.answer',
         action_refs: { chain_id: 'chain_secret_id', task_id: 'task_secret_linked', block_id: 'b1', conversation_id: 'chat_secret_id', message_id: 'msg_secret_id', agent_instance_id: 'inst_asker' } });
-      for (const item of [messageItem('sealed', extra), linked]) for (const tray of [false, true]) {
+      for (const item of [messageItem('sealed', extra), linked]) {
         const routes = chatRows({ body: sealed[i], metadata: { options: [] } });
         await withDeck([item], async (h) => {
           await settle(h);
@@ -1350,7 +1294,7 @@ test('a sealed chat question has a plain one-line headline that its body does no
           await h.act(async () => lockVaultFully(h.store));
           assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
           assert.ok(!h.text().includes('Deploy target?'));
-        }, { unlocked: true, tray, routes });
+        }, { unlocked: true, routes });
       }
       await withDeck([messageItem('sealed', extra)], async (h) => {
         assert.equal(h.q('h3').textContent, 'Encrypted · vault locked');
@@ -1579,7 +1523,7 @@ const askTask = (extra: any = {}) => taskItem('ask', {
 });
 
 test('a ticket question is answered by its buttons, the recommended one marked; Other… is the only typed path', async () => {
-  for (const tray of [false, true]) {
+  {
     await withDeck([askTask()], async (h) => {
       const shown = Array.from(h.q('[data-attention-options]').querySelectorAll('button')) as HTMLElement[];
       assert.deepEqual(shown.map((node) => node.textContent!.replace(/^\d/, '')), ['ProductionEveryone sees it', 'StagingRecommended', 'Other…']);
@@ -1588,7 +1532,7 @@ test('a ticket question is answered by its buttons, the recommended one marked; 
       assert.equal(h.q('textarea'), null);
       await h.act(async () => shown[1].click());
       assert.deepEqual(h.writes, [{ option_id: 'stage', expected_block: 'b1' }]);
-    }, { tray });
+    });
   }
   await withDeck([askTask()], async (h) => {
     await press(h, '1');
@@ -1654,11 +1598,11 @@ test('grouped questions are answered inside the card and keep a half-filled or r
     await h.act(async () => part(h, 'question-notes-other').click());
     await h.act(async () => Simulate.change(part(h, 'question-notes-custom'), { target: { value: 'Failures only' } } as any));
   };
-  for (const tray of [false, true]) {
+  {
     await withDeck([item], async (h) => {
       assert.equal(h.q('[data-attention-options]'), null);
       await fill(h);
-      if (!tray) await swipe(h, [[200, 100], [100, 100]], { on: '[data-debug-id$="-questions-form"]' });
+      await swipe(h, [[200, 100], [100, 100]], { on: '[data-debug-id$="-questions-form"]' });
       assert.deepEqual(posts(h), []);
       await h.act(async () => Simulate.submit(part(h, 'form')));
       await settle(h);
@@ -1668,7 +1612,7 @@ test('grouped questions are answered inside the card and keep a half-filled or r
       assert.deepEqual(question_answer.answers[0], { question_id: 'target', option_ids: ['stage'] });
       assert.equal(await decryptVaultText(question_answer.answers[1].custom_text, getActiveVaultKey()!), 'Failures only');
       assert.equal(h.q('[data-attention-card]') && part(h, 'form'), null, 'the card hides once the hub has the answers');
-    }, { tray, unlocked: true, routes });
+    }, { unlocked: true, routes });
   }
   await withDeck([item, messageItem('other', { headline: 'Other', action_refs: { conversation_id: 'chat_other', agent_instance_id: 'inst_o', message_id: 'msg_o' } })], async (h) => {
     await fill(h);
@@ -1806,9 +1750,9 @@ test('who can take a card: the hub\'s refusals are left out and an agent of the 
 });
 
 test('Assign opens on a suggestion, then More, then New instance with machine and model filled in', async () => {
-  for (const tray of [false, true]) {
+  {
     await withDeck([taskItem('one'), taskItem('two')], async (h) => {
-      if (tray) await h.act(async () => h.q('[data-debug-id="attention-card-crd_task_one-assign"]').click()); else await press(h, 's');
+      await press(h, 's');
       await settle(h);
       assert.deepEqual(posts(h), []);
       assert.equal(dialog(h, 'suggested').textContent, 'Assign to scout');
@@ -1822,7 +1766,7 @@ test('Assign opens on a suggestion, then More, then New instance with machine an
       assert.match(h.text(), /Assigned to scout/);
       assert.equal(dialog(h, 'suggested'), null);
       assert.equal(h.q('[data-debug-id="attention-card-crd_task_one"]'), null, 'the card left this list');
-    }, { tray, unlocked: true, routes: PEOPLE });
+    }, { unlocked: true, routes: PEOPLE });
   }
   await withDeck([askTask()], async (h) => {
     await press(h, 's');
@@ -1961,16 +1905,16 @@ test('the Assigned tab names the agent and offers Take back; the deck never move
 
 test('a returned card shows what its agent recommends, marks it, and is still the user\'s to decide', async () => {
   const review = taskItem('back', { assignment: assignment('returned', { recommendation: 'Ship it, the **tests** pass.', recommended_option_id: 'approve' }) });
-  for (const tray of [false, true]) {
+  {
     await withDeck([review], async (h) => {
       const note = h.q('[data-debug-id$="-recommendation"]');
       assert.match(note.textContent, /scout recommends.*Ship it, the tests pass/);
-      const marked = tray ? button(h, 'Approve · Recommended') : h.q('[data-debug-id="attention-action-approve"][data-recommended="true"]');
+      const marked = h.q('[data-debug-id="attention-action-approve"][data-recommended="true"]');
       assert.ok(marked);
       assert.equal(button(h, 'Take back'), undefined, 'not after it was submitted');
-      if (!tray) await press(h, 'r');
+      await press(h, 'r');
       assert.deepEqual(posts(h), []);
-    }, { tray, unlocked: true });
+    }, { unlocked: true });
   }
   await withDeck([askTask({ recommended: 'prod', assignment: assignment('returned', { recommended_option_id: 'stage' }) })], async (h) => {
     assert.equal(h.dom.window.document.querySelectorAll('[data-attention-options] [data-recommended]').length, 1);
@@ -2031,7 +1975,7 @@ test('no button repeats a link shown on the card, and every source stays reachab
     ['terminal prompt with its chat linked', blocker('terminal_prompt', { links: [{ label: 'Chat', ref: 'chat:chat_secret_id' }] }), null, 'Open terminal', 'o', '#/conversations/inst_t?panel=terminal'],
   ];
   for (const [name, item, link, label, key, target] of cases) {
-    for (const tray of [false, true]) {
+    {
       await withDeck([item], async (h) => {
         const controls = async () => {
           const more = h.q('[aria-label="More actions"]');
@@ -2050,7 +1994,7 @@ test('no button repeats a link shown on the card, and every source stays reachab
         await h.act(async () => (chip ?? shown[0]).click());
         assert.equal(h.dom.window.location.hash, target, name);
         assert.deepEqual(posts(h), [], name);
-      }, { tray });
+      });
     }
     await withDeck([item], async (h) => {
       await press(h, key);
@@ -2059,7 +2003,7 @@ test('no button repeats a link shown on the card, and every source stays reachab
   }
 });
 
-test('Assign is on every card, in the bar and the tray, and only opens its dialog', async () => {
+test('Assign is on every card and only opens its dialog', async () => {
   const blocker = { card_id: 'blk:x', kind: 'agent_blocker', type: 'allow', headline: 'Allow?', gist: [], reason: 'permission', tool_input_preview: 'ls', action_refs: { agent_instance_id: 'inst_t', blocker_id: 'blk_t' }, context: {} };
   const placement = taskItem('placement', { type: 'fix', reason: 'placement' });
   for (const item of [taskItem('t'), askTask(), taskItem('f', { type: 'fix' }), placement, messageItem('m'), memoryItem('x'), actionCard(), blocker, { ...blocker, reason: 'terminal_prompt' }, { ...blocker, reason: 'startup' }]) {
@@ -2070,9 +2014,6 @@ test('Assign is on every card, in the bar and the tray, and only opens its dialo
       assert.ok(h.q('[data-debug-id$="-dialog-assign"]'), item.card_id);
       assert.deepEqual(posts(h), []);
     }, { routes: PEOPLE });
-    await withDeck([item], async (h) => {
-      assert.ok(button(h, 'Assign'), item.card_id);
-    }, { tray: true });
   }
   const group = [memoryItem('a', { memory_group: 'g' }), memoryItem('b', { memory_group: 'g' })];
   await withDeck(group, async (h) => {
@@ -2101,10 +2042,10 @@ test('automation alert: its own tab, counted, first when it is the only kind wai
   assert.equal(model.requestHideKey(item), `${item.card_id}#${item.attention_since}`, 'a new failure episode shows again at once');
 });
 
-test('automation alert names automation, target and reason; Start agent accepts it, in deck and tray', async () => {
-  for (const tray of [false, true]) {
+test('automation alert names automation, target and reason; Start agent accepts it', async () => {
+  {
     await withDeck([automationItem('a')], async (h) => {
-      if (!tray) assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Automations1');
+      assert.equal(h.q('[role="tab"][aria-selected="true"]').textContent, 'Automations1');
       assert.match(h.text(), /Automation "Nightly a" failed for Night bot #1/);
       assert.match(h.text(), /Automation · Night bot #1/, 'the source line says what it is');
       assert.match(h.text(), /did not pick up the prompt.*Start the agent, or open the automation.*clears when a run is delivered/);
@@ -2115,7 +2056,7 @@ test('automation alert names automation, target and reason; Start agent accepts 
       assert.deepEqual(posts(h), ['POST /api/v1/cards/crd_automation_act_secret_a_inst_secret/accept']);
       assert.deepEqual(h.writes.at(-1), {}, 'no task guard and no answer: the hub starts the target');
       assert.equal(h.q('[data-attention-card]'), null);
-    }, { tray });
+    });
   }
   // The hub refuses (the agent is running again, or the launch failed): the card comes back with why.
   await withDeck([automationItem('a')], async (h) => {

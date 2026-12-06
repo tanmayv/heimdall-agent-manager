@@ -1,5 +1,4 @@
 import type { TaskWire } from '../../api/taskWire';
-import { awaitingYourReview } from '../tasks/taskActions';
 import { normalizeTaskState } from '../tasks/taskV2Types';
 
 /** The ticket a chain member is on right now, read from the lease it holds. */
@@ -29,51 +28,4 @@ export function buildMemberCurrentTaskMap(tasks: readonly TaskWire[]): Map<strin
     }
   }
   return map;
-}
-
-/** Plain-text form of a member's ticket, e.g. for a tooltip. */
-export function memberTicketText(current: MemberCurrentTask | undefined): string {
-  if (!current) return 'No ticket';
-  const title = String(current.task.title || current.task.task_id || '');
-  if (current.kind === 'work') return title;
-  return `Reviewing: ${title}`;
-}
-
-/** Tasks someone is on: being worked (in_progress) or reviewed (in_review). */
-export function isOngoingTask(task: TaskWire): boolean {
-  const state = normalizeTaskState(task.state);
-  return state === 'in_progress' || state === 'in_review';
-}
-
-/**
- * In review and nothing moves until you act: you are the review gate (and
- * have not approved yet), or the task has no reviewer at all.
- */
-export function isAttentionNeeded(task: TaskWire): boolean {
-  if (normalizeTaskState(task.state) !== 'in_review') return false;
-  return awaitingYourReview(task) || !hasReviewer(task);
-}
-
-export function attentionReason(task: TaskWire): string {
-  return hasReviewer(task) ? 'Review required by you' : 'No reviewer assigned';
-}
-
-/**
- * Someone is assigned to review: you, a listed reviewer agent
- * (brief.reviewers), a gate, or an agent already holding a review lease.
- */
-function hasReviewer(task: TaskWire): boolean {
-  return (
-    Boolean(task.requires_user_approval) ||
-    (task.brief?.reviewers || []).length > 0 ||
-    task.kind === 'gate' ||
-    reviewHolders(task).length > 0
-  );
-}
-
-/** Instance ids holding a review lease on the task, in wire order. */
-export function reviewHolders(task: TaskWire): string[] {
-  return (Array.isArray(task.leases) ? task.leases : [])
-    .filter((l) => l?.kind === 'review' && l.holder_instance_id)
-    .map((l) => String(l.holder_instance_id));
 }

@@ -6,7 +6,6 @@ import { configureStore } from '@reduxjs/toolkit';
 import {
   FILES_TAB_ID,
   NEW_TAB_ID,
-  OVERVIEW_TAB_ID,
   TASKS_TAB_ID,
   auxTabId,
   auxTabTitle,
@@ -59,7 +58,6 @@ const B: AuxTreeId = { kind: 'agent', agentInstanceId: 'agent-b' };
 
 test('tab codec: content-derived ids round-trip and ignore transient params', () => {
   const cases: Array<[AuxContent, string]> = [
-    [{ type: 'chainOverview' }, 'overview'],
     [{ type: 'files', path: '/x/y.ts' }, 'files'],
     [{ type: 'vcs', filePath: 'a.ts' }, 'vcs'],
     [{ type: 'tasks', taskId: 't1' }, 'tasks'],
@@ -86,7 +84,8 @@ test('tab codec: content-derived ids round-trip and ignore transient params', ()
   assert.equal(isAuxContent({ type: 'files' }), true);
   assert.equal(createAuxTab({ type: 'preview', sessionId: ' s ', port: 80, path: '//a' }).content.type, 'preview');
   assert.equal(auxTabTitle({ content: { type: 'preview', sessionId: 's', port: 80 } }), 'Preview :80');
-  assert.deepEqual(resolveLegacyPanelToAuxContent('chain'), { type: 'chainOverview' });
+  assert.deepEqual(resolveLegacyPanelToAuxContent('chain'), { type: 'tasks' }, 'old Chain Overview links open Tickets');
+  assert.equal(isAuxContent({ type: 'chainOverview' }), false, 'the retired Chain Overview tab is not restored');
   assert.deepEqual(resolveLegacyPanelToAuxContent('tasks', { taskId: 't' }), { type: 'tasks', taskId: 't' });
   assert.equal(resolveLegacyPanelToAuxContent('chat'), null);
 });
@@ -265,6 +264,8 @@ test('hydrate sanitizes persisted aux strips (drops bad tabs, duplicates, smuggl
   assert.deepEqual(clean.agentPanes.activityOnly, { tabs: [], activeTabId: NEW_TAB_ID });
   assert.deepEqual(clean.agentPanes.derivedActivity, { tabs: [], activeTabId: NEW_TAB_ID });
   assert.equal(clean.isOpen, true, 'a legacy per-strip open flag migrates to the global one');
+  assert.deepEqual(sanitizeAuxPanesState({ agentPanes: { c: { tabs: [{ content: { type: 'chainOverview' } }], activeTabId: 'overview' } } }).agentPanes.c,
+    { tabs: [], activeTabId: 'tasks' }, 'a strip saved on the retired overview tab resumes on Tickets');
   assert.equal(clean.agentPanes._new, undefined);
   assert.equal((clean as any).multiPane, undefined, 'the old shared split strip is dropped');
   const store = makeStore();

@@ -6,19 +6,9 @@
 import './helpers/vaultEndpointHarness.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import {
-  attentionReason,
-  buildMemberCurrentTaskMap,
-  isAttentionNeeded,
-  isOngoingTask,
-  memberTicketText,
-  reviewHolders,
-} from '../src/ui/components/chat/chainMemberTickets.ts';
+import { buildMemberCurrentTaskMap } from '../src/ui/components/chat/chainMemberTickets.ts';
 import type { TaskLeaseWire, TaskWire } from '../src/ui/api/taskWire.ts';
 
-const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
 function lease(holder: string, kind: 'work' | 'review'): TaskLeaseWire {
   return {
@@ -84,46 +74,3 @@ test('buildMemberCurrentTaskMap ignores legacy fields and terminal tasks; work b
   assert.equal(map.get('inst-worker')?.task.task_id, 'task-work');
   assert.equal(map.get('inst-worker')?.kind, 'work');
 });
-
-test('memberTicketText names work, review and no ticket', () => {
-  const map = buildMemberCurrentTaskMap([workTask, reviewTask]);
-  assert.equal(memberTicketText(map.get('inst-worker')), 'Title task-work');
-  assert.equal(memberTicketText(map.get('inst-sec')), 'Reviewing: Title task-review');
-  assert.equal(memberTicketText(undefined), 'No ticket');
-});
-
-test('ongoing and attention helpers read v2 state, including in_review', () => {
-  assert.equal(isOngoingTask(workTask), true);
-  assert.equal(isOngoingTask(reviewTask), true);
-  assert.equal(isOngoingTask(makeTask('t', { state: 'ready' })), false);
-  assert.equal(isOngoingTask(makeTask('t', { status: 'in_progress' })), false, 'legacy status is not read');
-
-  assert.equal(isAttentionNeeded(reviewTask), false, 'agent reviewers only: nothing on you');
-  const onYou = makeTask('t-you', { state: 'in_review', requires_user_approval: true });
-  assert.equal(isAttentionNeeded(onYou), true);
-  assert.equal(attentionReason(onYou), 'Review required by you');
-  const approved = makeTask('t-ok', {
-    state: 'in_review',
-    requires_user_approval: true,
-    reviews: [{ reviewer: 'user', reviewer_kind: 'user', reviewer_instance_id: '', verdict: 'approve', created_at: '' }],
-  });
-  assert.equal(isAttentionNeeded(approved), false, 'you already approved');
-  const noReviewer = makeTask('t-none', { state: 'in_review' });
-  assert.equal(isAttentionNeeded(noReviewer), true);
-  assert.equal(attentionReason(noReviewer), 'No reviewer assigned');
-  assert.equal(isAttentionNeeded(makeTask('t-legacy', { status: 'validated_not_good' })), false);
-  // Reviewer agent only (brief.reviewers, no user gate).
-  const named = makeTask('t-named', { state: 'in_review' });
-  named.brief = { reviewers: ['agt_reviewer'] } as TaskWire['brief'];
-  assert.equal(isAttentionNeeded(named), false, 'named reviewer: not on you');
-  assert.equal(attentionReason(named), 'Review required by you', 'named reviewer: not unassigned');
-  const namedLive = { ...named, task_id: 't-named-live', leases: [lease('inst-named', 'review')] };
-  assert.equal(isAttentionNeeded(namedLive), false, 'named reviewer holding its lease: not on you');
-  assert.equal(attentionReason(namedLive), 'Review required by you');
-  const leaseOnly = makeTask('t-lease', { state: 'in_review', leases: [lease('inst-r', 'review')] });
-  assert.equal(isAttentionNeeded(leaseOnly), false, 'a live review lease means someone is reviewing');
-
-  assert.deepEqual(reviewHolders(reviewTask), ['inst-sec', 'inst-code']);
-  assert.deepEqual(reviewHolders(workTask), []);
-});
-
