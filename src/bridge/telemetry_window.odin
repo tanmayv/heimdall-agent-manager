@@ -14,6 +14,10 @@ Bridge_Telemetry_Window :: struct {
 	start: i64,
 	rows: [contracts.BRIDGE_TELEMETRY_MAX_ROWS]contracts.Telemetry_Row,
 	length: int,
+	// Recall latency buckets live with the window, not behind a row slice,
+	// because windows are copied by value (bridge_telemetry_window_rows).
+	histograms: [Recall_Telemetry_Op][contracts.BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS]i64,
+	histogram_rows: [Recall_Telemetry_Op]int, // row index + 1; 0 = no row
 }
 
 Bridge_Telemetry_State :: struct {
@@ -40,6 +44,7 @@ bridge_telemetry_discard :: proc() {
 	s.window = {}
 	s.pending = {}
 	s.last_sample_ns = 0
+	recall_telemetry_discard()
 }
 
 bridge_telemetry_add :: proc(w: ^Bridge_Telemetry_Window, metric: string, value: f64, provider := "") {
@@ -77,12 +82,18 @@ bridge_telemetry_add_resources :: proc(w: ^Bridge_Telemetry_Window, stats: Heart
 
 // Advance only while holding the state lock. Never fill gaps with synthetic
 // samples, nor carry a sample across a wall-clock boundary.
-bridge_telemetry_advance :: proc(s: ^Bridge_Telemetry_State, now_ms: i64) {
+bridge_telemetry_advance :: proc(s: ^Bridge_Telemetry_State, now_ms: i64, recall: ^Recall_Telemetry_Counters = nil) {
 	start := contracts.telemetry_window_start(now_ms)
 	if s.pending.length != 0 && !contracts.telemetry_batch_window_valid(s.pending.start, now_ms) {
 		s.pending = {}
 	}
 	if start == s.window.start do return
+	// Recall counters accumulate between boundaries; they belong to the window
+	// that is closing now. Before the first window they are dropped.
+	if recall != nil {
+		snapshot := recall_telemetry_drain_counters(recall)
+		if s.window.start != 0 do bridge_telemetry_add_recall(&s.window, snapshot)
+	}
 	if s.window.length != 0 && contracts.telemetry_batch_window_valid(s.window.start, now_ms) {
 		s.pending = s.window
 	}
@@ -100,10 +111,12 @@ bridge_telemetry_worker :: proc() {
 		generation, start := s.generation, s.window.start
 		sync.mutex_unlock(&s.mutex)
 		stats := heartbeat_stats_collect(context.temp_allocator)
+		recall := recall_telemetry_gauges_collect(stats)
 		sync.mutex_lock(&s.mutex)
 		if generation == s.generation && start == s.window.start &&
 		   start == contracts.telemetry_window_start(time.to_unix_nanoseconds(time.now()) / 1_000_000) {
 			bridge_telemetry_add_resources(&s.window, stats)
+			bridge_telemetry_add_recall_gauges(&s.window, recall)
 		}
 		sync.mutex_unlock(&s.mutex)
 		free_all(context.temp_allocator)
@@ -118,7 +131,7 @@ bridge_telemetry_tick :: proc(conn: ^ws.Connection, now_ns: i64) {
 		thread.create_and_start(bridge_telemetry_worker, runtime.default_context())
 	})
 	sync.mutex_lock(&s.mutex)
-	bridge_telemetry_advance(s, now_ns / 1_000_000)
+	bridge_telemetry_advance(s, now_ns / 1_000_000, &bridge_recall_telemetry)
 	if bridge_hub_heartbeat_due(&s.last_sample_ns, now_ns, i64(BRIDGE_TELEMETRY_SAMPLE_INTERVAL)) {
 		s.requested = true
 		sync.cond_signal(&s.ready)
@@ -132,7 +145,7 @@ bridge_telemetry_tick :: proc(conn: ^ws.Connection, now_ns: i64) {
 	pending := s.pending
 	s.pending = {}
 	sync.mutex_unlock(&s.mutex)
-	batch := contracts.Bridge_Telemetry_Batch{type = contracts.BRIDGE_TELEMETRY_FRAME, window_start_ms = pending.start, rows = pending.rows[:pending.length]}
+	batch := contracts.Bridge_Telemetry_Batch{type = contracts.BRIDGE_TELEMETRY_FRAME, window_start_ms = pending.start, rows = bridge_telemetry_window_rows(&pending)}
 	// There is no queue or retry loop here. An interrupted best-effort write
 	// is a missed window, never a reason to hold up the liveness socket.
 	if raw, err := json.marshal(batch, allocator = context.temp_allocator); err == nil &&

@@ -352,6 +352,7 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		if state.stale do append(&notes, json.String("index_stale"))
 		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
 		if vector.fingerprint == "" do append(&notes, json.String("semantic_unavailable"))
+		else do recall_telemetry_note_semantic()
 		cursor.model_fingerprint = vector.fingerprint
 		if vector.fingerprint != "" do cursor.vector_revision = state.index.vector_revision
 		plan.filter.chains_only = !snapshot.recall_ready

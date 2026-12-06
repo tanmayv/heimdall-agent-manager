@@ -443,6 +443,7 @@ bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool
 			num += 1
 		}
 		if delivered && num > 0 {
+			recall_telemetry_hint_fired()
 			sync.mutex_lock(&state.message_recall_seen_mu)
 			recall_message_remember(state,row.req.conversation,hits[:num])
 			sync.mutex_unlock(&state.message_recall_seen_mu)

@@ -60,6 +60,7 @@ Heartbeat_Stats :: struct {
 	has_load1:      bool,
 	disk_free:      i64,
 	has_disk_free:  bool,
+	embedding_rss:  i64, // embedding worker processes (recall telemetry)
 	instances:      [dynamic]Stats_Instance,
 }
 
@@ -188,6 +189,7 @@ heartbeat_stats_collect :: proc(allocator := context.allocator) -> (st: Heartbea
 			st.cpu_seconds = p.cpu_seconds
 		}
 		if strings.contains(p.args, "ham-pty-host") do st.pty_host_rss += p.rss_bytes
+		if recall_telemetry_embedding_process(p.args) do st.embedding_rss += p.rss_bytes
 	}
 	st.instances = make([dynamic]Stats_Instance, allocator)
 	// Instance trees: root pid + program from the pty host, descendants from ps.

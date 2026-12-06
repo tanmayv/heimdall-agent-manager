@@ -37,5 +37,28 @@ The registry is in `src/contracts/bridge_telemetry.odin`. Recall latency
 histograms use non-cumulative buckets with inclusive upper bounds of
 1, 5, 20, 50, 100, 250, and 1,000 ms, plus overflow. Worker states are
 0 (off), 1 (warming), 2 (ready), and 3 (unavailable). Do not use average
-worker state as a status indicator. Recall event producers and widgets
-land as separate tasks.
+worker state as a status indicator. Recall widgets land as a separate task.
+
+## Recall producers (bridge)
+
+`src/bridge/recall_telemetry.odin` holds fixed integer counters. Producers
+record nothing while telemetry is off, and never record query text, result
+content or identifiers.
+
+| Metric | Source |
+|---|---|
+| `recall.latency_ms`, `recall.search_latency_ms` | each successful `agent.recall` / `agent.search` on the local endpoint, timed from request start |
+| `recall.query_count` | sum of both histogram counts |
+| `recall.semantic_count` | those queries that used the vector arm (share = semantic / query) |
+| `recall.hint_fired_count` | message-time hints delivered to an agent |
+| `recall.hint_cited_count` | distinct memory or topic IDs cited in an agent write that a delivered hint had shown |
+| `recall.index_docs`, `recall.index_vectors` | row counts sampled with the resource sampler (skipped while the index is busy or locked) |
+| `recall.worker_rss_bytes` | RSS of `ham-embedding` processes from the same `ps` run |
+| `recall.worker_state` | 0 no model or no probed backend (the sampler never spawns a probe), 1 vectors not ready, 2 ready, 3 vault locked or model failed |
+
+Counter rows are `count` samples of value 1. The window drains the counters at
+each boundary into the closing window; counts from before the first window
+are dropped. A query that races the drain can split across two windows, so
+rows are clamped to stay valid. The query hook costs one bucket increment,
+one sum add and one vDSO clock read (`recall_telemetry_tick_now`);
+`main.test_recall_telemetry_overhead_microbenchmark` checks p95 < 1 us.
