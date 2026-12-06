@@ -10,7 +10,6 @@ import {
 } from '../../store/auxTabId';
 
 export const AUX_TAB_ICONS: Record<AuxTabKind, IconName> = {
-  chainOverview: 'layers',
   files: 'folder',
   vcs: 'git-branch',
   tasks: 'tasks',

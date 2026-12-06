@@ -451,11 +451,6 @@ function ComposerDemo() {
       // In the app this opens the native file chooser and uploads; here it queues a fake file.
       onUpload: () =>
         setAttachments((prev) => [...prev, { localId: `demo-a${prev.length + 1}-${Date.now()}`, name: `notes-${prev.length + 1}.md` }]),
-      // Terminal button. In the app, AgentChatPane passes `handleOpenPtyTab`, i.e.
-      // openAux({ type: 'agentPty', agentInstanceId }).
-      onPaneToggle: () => showStubToast('Would open Terminal tab'),
-      // Tasks button. In the app: openAux({ type: 'tasks' }) -> the chain's Tasks aux tab.
-      onOpenTasks: () => showStubToast('Would open Tickets tab'),
     }),
     [desktop, showStubToast],
   );

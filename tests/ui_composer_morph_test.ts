@@ -43,12 +43,12 @@ async function mount(element: React.ReactElement) {
 }
 
 const q = <T extends Element = HTMLElement>(container: Element, id: string) => container.querySelector<T>(`[data-debug-id="${id}"]`);
-const actionsProps = { debugPrefix: 'conversation', mobile: false, provider: 'claude', model: 'opus', onSettings: () => {}, onUpload: () => {}, onOpenTasks: () => {}, onPaneToggle: () => {} };
+const actionsProps = { debugPrefix: 'conversation', mobile: false, provider: 'claude', model: 'opus', onSettings: () => {}, onUpload: () => {}, onRecord: () => {} };
 
 let lastExpansion: Expansion | undefined;
 /** Every committed expansion, so transient collapses between focusout and focusin show up. */
 const committed: boolean[] = [];
-function Morph({ inputs = {}, initialDraft = '', onFieldKeyDown, outside = true, sendDisabled, onUpload, onPaneToggle }: { inputs?: Partial<Inputs>; initialDraft?: string; onFieldKeyDown?: (event: React.KeyboardEvent<HTMLTextAreaElement>) => void; outside?: boolean; sendDisabled?: boolean; onUpload?: () => void; onPaneToggle?: () => void }) {
+function Morph({ inputs = {}, initialDraft = '', onFieldKeyDown, outside = true, sendDisabled, onUpload, onRecord }: { inputs?: Partial<Inputs>; initialDraft?: string; onFieldKeyDown?: (event: React.KeyboardEvent<HTMLTextAreaElement>) => void; outside?: boolean; sendDisabled?: boolean; onUpload?: () => void; onPaneToggle?: () => void }) {
   const [draft, setDraft] = React.useState(initialDraft);
   const expansion = useComposerExpanded({ draft, ...inputs });
   lastExpansion = expansion;
@@ -57,7 +57,7 @@ function Morph({ inputs = {}, initialDraft = '', onFieldKeyDown, outside = true,
     h(MessageComposerMorphShell, {
       expansion, debugPrefix: 'conversation',
       context: h('button', { type: 'button', 'data-debug-id': 'conversation-composer-bridge-chip' }, 'riverwood'),
-      actions: h(MessageComposerActions, { ...actionsProps, ...(onUpload ? { onUpload } : {}), ...(onPaneToggle ? { onPaneToggle } : {}), sendDisabled: sendDisabled ?? draft.trim().length === 0, morph: { expanded: expansion.expanded }, pendingActions: inputs.pendingActions ? h('button', { type: 'button', 'data-debug-id': 'pending-approve-btn' }, 'Approve') : undefined, readOnly: inputs.readOnly }),
+      actions: h(MessageComposerActions, { ...actionsProps, ...(onUpload ? { onUpload } : {}), ...(onRecord ? { onRecord } : {}), sendDisabled: sendDisabled ?? draft.trim().length === 0, morph: { expanded: expansion.expanded }, pendingActions: inputs.pendingActions ? h('button', { type: 'button', 'data-debug-id': 'pending-approve-btn' }, 'Approve') : undefined, readOnly: inputs.readOnly }),
       children: h(MessageComposerInput, { morph: true, mobile: false, debugId: 'conversation-composer-input', value: draft, placeholder: 'Message the agent', onChange: event => setDraft(event.target.value), onKeyDown: onFieldKeyDown }),
     }),
     outside ? h('button', { type: 'button', 'data-debug-id': 'outside-btn' }, 'Elsewhere') : null,
@@ -77,7 +77,7 @@ test('collapsed by default; hidden context and tools are inert and aria-hidden, 
     assert.equal(region.getAttribute('aria-hidden'), 'true', `${id} must leave the accessibility tree`);
   }
   // The classic toolbar IDs survive inside the morph layout.
-  for (const id of ['conversation-composer-toolbar', 'conversation-attach-btn', 'conversation-request-pane-btn', 'conversation-tasks-btn', 'conversation-runtime-menu-btn', 'conversation-composer-send-btn', 'conversation-composer-morph-trailing', 'conversation-composer-morph-spacer']) {
+  for (const id of ['conversation-composer-toolbar', 'conversation-attach-btn', 'conversation-mic-btn', 'conversation-runtime-menu-btn', 'conversation-composer-send-btn', 'conversation-composer-morph-trailing', 'conversation-composer-morph-spacer']) {
     assert.ok(q(container, id), `missing ${id}`);
   }
   assert.equal(q(container, 'conversation-composer-morph-trailing')!.closest('[inert]'), null);
@@ -99,7 +99,7 @@ test('focus opens; moving focus between the field and composer controls keeps it
   committed.length = 0;
   // Separate acts per native event: React renders between focusout and focusin, so a
   // containment bug would commit a collapsed (inert) frame while focus is in transit.
-  const tasks = q<HTMLButtonElement>(container, 'conversation-tasks-btn')!;
+  const tasks = q<HTMLButtonElement>(container, 'conversation-mic-btn')!;
   const chip = q<HTMLButtonElement>(container, 'conversation-composer-bridge-chip')!;
   for (const [from, to] of [[field, tasks], [tasks, chip]] as const) {
     await act(async () => { from.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true, relatedTarget: to })); });
@@ -138,20 +138,20 @@ async function webkitPress(target: HTMLElement, order: 'desktop' | 'ios' | 'penc
 
 // pencil: iPadOS Apple Pencil, same order as iOS touch (compatibility mousedown after pointerup).
 for (const order of ['desktop', 'ios', 'pencil'] as const) {
-  test(`WebKit ${order} press on + and terminal (blur relatedTarget null, button never focused) runs the handler and keeps the composer open`, async () => {
+  test(`WebKit ${order} press on + and the mic (blur relatedTarget null, button never focused) runs the handler and keeps the composer open`, async () => {
     const calls: string[] = [];
-    const { container } = await mount(h(Morph, { onUpload: () => calls.push('upload'), onPaneToggle: () => calls.push('terminal') }));
+    const { container } = await mount(h(Morph, { onUpload: () => calls.push('upload'), onRecord: () => calls.push('record') }));
     const field = fieldOf(container);
     await act(async () => field.focus());
     committed.length = 0;
-    for (const [id, call] of [['conversation-attach-btn', 'upload'], ['conversation-request-pane-btn', 'terminal']] as const) {
+    for (const [id, call] of [['conversation-attach-btn', 'upload'], ['conversation-mic-btn', 'record']] as const) {
       const button = q<HTMLButtonElement>(container, id)!;
       assert.equal(await webkitPress(button, order), true, `${id} was inert (collapsed) when its click would be dispatched`);
       assert.equal(calls.at(-1), call, `${id} handler ran`);
       assert.notEqual(document.activeElement, button, 'models WebKit: the button did not take focus');
       assert.equal(expandedOf(container), 'true');
     }
-    assert.deepEqual(calls, ['upload', 'terminal']);
+    assert.deepEqual(calls, ['upload', 'record']);
     assert.ok(committed.every(Boolean), `no collapsed frame during either press: ${committed}`);
     // Engaged with focus on <body>: a press truly outside ends it.
     const outside = q<HTMLButtonElement>(container, 'outside-btn')!;
@@ -165,7 +165,7 @@ test('after a WebKit control press, focus returning to the field, Tab/Shift+Tab 
   const { container } = await mount(h(Morph));
   const field = fieldOf(container);
   await act(async () => field.focus());
-  await webkitPress(q<HTMLButtonElement>(container, 'conversation-tasks-btn')!);
+  await webkitPress(q<HTMLButtonElement>(container, 'conversation-mic-btn')!);
   assert.equal(expandedOf(container), 'true');
   // Keyboard focus anywhere in the composer (Tab / Shift+Tab land on its controls) keeps it open.
   const bridge = q<HTMLButtonElement>(container, 'conversation-composer-bridge-chip')!;
@@ -434,8 +434,8 @@ test('unopted callers (NewConversationPage) keep the classic input and toolbar D
 test('open trailing group reserves the tool row width so a long model chip truncates instead of covering tools', async () => {
   const widths: Record<string, string> = {};
   for (const [label, props] of [
-    ['three', {}],
-    ['one', { onOpenTasks: undefined, onPaneToggle: undefined }],
+    ['two', {}],
+    ['one', { onRecord: undefined }],
     ['extra', { extraActions: h(React.Fragment, null, h('button', { type: 'button', key: 'a' }, 'a'), h('button', { type: 'button', key: 'b' }, 'b')) }],
     ['pending', { pendingActions: h('button', { type: 'button' }, 'Apply') }],
   ] as const) {
@@ -443,7 +443,7 @@ test('open trailing group reserves the tool row width so a long model chip trunc
     widths[label] = q(container, 'conversation-composer-toolbar')!.style.getPropertyValue('--composer-morph-tools-width');
   }
   // 44px buttons with 4px gaps; tools are not rendered beside pending actions.
-  assert.deepEqual(widths, { three: '140px', one: '44px', extra: '236px', pending: '0px' });
+  assert.deepEqual(widths, { two: '92px', one: '44px', extra: '188px', pending: '0px' });
   assert.match(MORPH_CSS, /\[data-expanded='true'\] \[data-composer-morph-trailing\] \{[^}]*max-width: calc\(100% - 34px - var\(--composer-morph-tools-width, 0px\)\)/);
 });
 

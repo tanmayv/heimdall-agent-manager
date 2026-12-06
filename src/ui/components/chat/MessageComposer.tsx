@@ -127,11 +127,9 @@ export type ComposerActionsProps = {
   recordDisabled?: boolean;
   /** A recording is in progress or being previewed: the mic button shows pressed. */
   recordActive?: boolean;
-  onPaneToggle?: () => void; paneExpanded?: boolean; sendDisabled: boolean;
-  /** Opens the chain's Tasks surface; the button is hidden when omitted (no chain). */
-  onOpenTasks?: () => void;
+  sendDisabled: boolean;
   pendingActions?: ReactNode; readOnly?: boolean;
-  /** Extra buttons after upload/terminal/tasks in the toolbar's leading group. */
+  /** Extra buttons after upload and the mic in the toolbar's leading group. */
   extraActions?: ReactNode;
   /** Opt in to the morphing layout (inside `MessageComposerMorphShell`, pass the hook's
    *  state): leading tools fade in at the lower left only while expanded and leave the tab
@@ -146,7 +144,7 @@ export function MessageComposerActions(props: ComposerActionsProps) {
   return props.morph ? <MorphComposerActions {...props} morph={props.morph} /> : <ClassicComposerActions {...props} />;
 }
 
-function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, onPaneToggle, paneExpanded, sendDisabled, onOpenTasks, pendingActions, readOnly, extraActions }: ComposerActionsProps) {
+function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, readOnly, extraActions }: ComposerActionsProps) {
   const btn = mobile ? 'h-10 w-10 rounded-full' : 'h-9 w-9 rounded-xl';
   const iconSize = mobile ? 20 : 18;
   const send = !readOnly && !pendingActions ? <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button> : null;
@@ -154,8 +152,6 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
     {!pendingActions && !readOnly ? <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
       {onUpload ? <button type="button" data-debug-id={`${p}-attach-btn`} disabled={uploadDisabled} aria-label="Upload attachment" onClick={onUpload} className={`grid ${btn} place-items-center text-muted hover:bg-neutral-soft disabled:opacity-40`}><Icon name="plus" size={mobile ? 22 : 19} /></button> : null}
       {onRecord ? <button type="button" data-debug-id={`${p}-mic-btn`} disabled={recordDisabled} aria-label="Record voice message" aria-pressed={Boolean(recordActive)} onClick={onRecord} className={`grid ${btn} place-items-center ${recordActive ? 'bg-accent/20 text-accent' : 'text-muted hover:bg-neutral-soft'} disabled:opacity-40`}><Icon name="mic" size={iconSize} /></button> : null}
-      {onPaneToggle ? <button type="button" data-debug-id={`${p}-request-pane-btn`} aria-label="Open terminal" aria-pressed={paneExpanded} onClick={onPaneToggle} className={`grid ${btn} place-items-center ${paneExpanded ? 'bg-accent/20 text-accent' : 'text-muted hover:bg-neutral-soft'}`}><Icon name="terminal" size={iconSize} /></button> : null}
-      {onOpenTasks ? <button type="button" data-debug-id={`${p}-tasks-btn`} aria-label="Open tickets" onClick={onOpenTasks} className={`grid ${btn} place-items-center text-muted hover:bg-neutral-soft`}><Icon name="tasks" size={iconSize} /></button> : null}
       {extraActions}
     </div> : <span />}
     <div className="ml-auto flex min-w-0 items-center justify-end gap-1.5 sm:gap-2">
@@ -167,11 +163,11 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
 
 /** Morph layout: same controls, debug IDs and labels as the classic toolbar. The toolbar
  *  wrapper is `display: contents` so both groups position against the shell. */
-function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, onPaneToggle, paneExpanded, sendDisabled, onOpenTasks, pendingActions, readOnly, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
+function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, readOnly, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
   const tool = 'grid h-11 w-11 shrink-0 place-items-center rounded-[var(--radius-md)]';
   const hidden = !morph.expanded;
   const toolCount = !pendingActions && !readOnly
-    ? (onUpload ? 1 : 0) + (onRecord ? 1 : 0) + (onPaneToggle ? 1 : 0) + (onOpenTasks ? 1 : 0) + countControls(extraActions) : 0;
+    ? (onUpload ? 1 : 0) + (onRecord ? 1 : 0) + countControls(extraActions) : 0;
   const showTools = toolCount > 0;
   // Width of the open tool row (44px buttons, 4px gaps), so the open trailing group can stop
   // short of it: on a phone-width card a long model name would otherwise cover the tools.
@@ -181,8 +177,6 @@ function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, o
     {showTools ? <div data-debug-id={`${p}-composer-morph-tools`} data-composer-morph-tools="" {...inertWhen(hidden)} className="flex items-center gap-1">
       {onUpload ? <button type="button" data-debug-id={`${p}-attach-btn`} disabled={uploadDisabled} aria-label="Upload attachment" onClick={onUpload} className={`${tool} text-muted hover:bg-neutral-soft hover:text-primary disabled:opacity-40`}><Icon name="plus" size={20} /></button> : null}
       {onRecord ? <button type="button" data-debug-id={`${p}-mic-btn`} disabled={recordDisabled} aria-label="Record voice message" aria-pressed={Boolean(recordActive)} onClick={onRecord} className={`${tool} ${recordActive ? 'bg-accent/20 text-accent' : 'text-muted hover:bg-neutral-soft hover:text-primary'} disabled:opacity-40`}><Icon name="mic" size={20} /></button> : null}
-      {onPaneToggle ? <button type="button" data-debug-id={`${p}-request-pane-btn`} aria-label="Open terminal" aria-pressed={paneExpanded} onClick={onPaneToggle} className={`${tool} ${paneExpanded ? 'bg-accent/20 text-accent' : 'text-muted hover:bg-neutral-soft hover:text-primary'}`}><Icon name="terminal" size={20} /></button> : null}
-      {onOpenTasks ? <button type="button" data-debug-id={`${p}-tasks-btn`} aria-label="Open tickets" onClick={onOpenTasks} className={`${tool} text-muted hover:bg-neutral-soft hover:text-primary`}><Icon name="tasks" size={20} /></button> : null}
       {extraActions}
     </div> : null}
     <div data-debug-id={`${p}-composer-morph-trailing`} data-composer-morph-trailing="" className="flex min-w-0 items-center justify-end gap-2">

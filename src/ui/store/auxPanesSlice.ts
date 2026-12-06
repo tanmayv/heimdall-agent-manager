@@ -3,7 +3,7 @@ import { getContentPaneIds, type PaneTreeState } from '../tiling';
 import {
   FILES_TAB_ID,
   NEW_TAB_ID,
-  OVERVIEW_TAB_ID,
+  LEGACY_OVERVIEW_TAB_ID,
   TASKS_TAB_ID,
   auxTabId,
   createAuxTab,
@@ -377,7 +377,9 @@ function sanitizePane(raw: any): AuxTabbedPane | null {
     seen.add(tab.id);
     tabs.push(tab);
   }
-  const rawActive = typeof raw.activeTabId === 'string' ? raw.activeTabId : undefined;
+  // A strip saved on the retired Chain Overview tab resumes on Tickets.
+  const rawActive = raw.activeTabId === LEGACY_OVERVIEW_TAB_ID ? TASKS_TAB_ID
+    : typeof raw.activeTabId === 'string' ? raw.activeTabId : undefined;
   const activeTabId =
     rawActive === NEW_TAB_ID || (rawActive && (seen.has(rawActive) || isFixedAuxTabId(rawActive)))
       ? rawActive
