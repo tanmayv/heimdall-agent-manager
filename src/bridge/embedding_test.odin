@@ -172,3 +172,31 @@ test_embedding_foreground_is_admitted_ahead_of_next_backfill_batch :: proc(t: ^t
 		testing.expect(t, !next_batch, "a queued/running query must have priority over the next batch")
 	}
 }
+
+// EMB-6: an index with nothing to embed never requests a worker, so the idle
+// provisioner must fetch the weights once, and never block or repeat.
+@(test)
+test_embedding_provision_idle_prepares_once_without_waiting :: proc(t: ^testing.T) {
+	@(static) calls: int
+	calls = 0
+	fake_prepare :: proc(rt: ^Bridge_Embedding_Runtime, dir: string, m: contracts.Bridge_Embedding_Model) -> string {
+		calls += 1
+		rt^ = {model = m}
+		return "weights"
+	}
+	model := contracts.Bridge_Embedding_Model{id = "bge-small", sha256 = "abc", bytes = 3}
+	rt: Bridge_Embedding_Runtime
+	mu: sync.Mutex
+	testing.expect(t, !bridge_embedding_provision_idle(&rt, &mu, "/nonexistent", {}, fake_prepare), "no selected model: nothing to provision")
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, bridge_embedding_provision_idle(&rt, &mu, "/nonexistent", model, fake_prepare), "an unprepared model is provisioned")
+	testing.expect_value(t, calls, 1)
+	testing.expect_value(t, rt.model.id, "bge-small")
+	testing.expect(t, !bridge_embedding_provision_idle(&rt, &mu, "/nonexistent", model, fake_prepare), "a prepared model is not fetched again")
+	testing.expect_value(t, calls, 1)
+	other := Bridge_Embedding_Runtime{}
+	sync.mutex_lock(&mu)
+	testing.expect(t, !bridge_embedding_provision_idle(&other, &mu, "/nonexistent", model, fake_prepare), "a busy runtime is skipped, not waited for")
+	sync.mutex_unlock(&mu)
+	testing.expect_value(t, calls, 1)
+}
