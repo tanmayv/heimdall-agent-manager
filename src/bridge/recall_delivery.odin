@@ -48,18 +48,23 @@ recall_delivery_citation_key :: proc(query: string) -> (kind, id: string) {
 	return
 }
 
-// Long briefs otherwise expand up to 64 prefix terms, including common
-// words. Delivery uses a smaller, distinct-token, whole-term query with
-// FTS's normal stemming. Explicit Search and Recall keep prefix behavior.
-recall_delivery_match :: proc(query: string) -> string {
+// Function words never carry recall evidence. As OR'd prefix terms they
+// expand to unrelated tokens ("to"* matches "today") and flood the bounded
+// lexical shortlist that rank fusion then scores by position.
+RECALL_MATCH_STOPWORDS :: "|a|an|and|are|as|at|be|been|but|by|can|could|did|do|does|for|from|go|had|has|have|how|i|if|in|is|it|its|just|me|my|not|of|on|or|our|please|so|than|that|the|them|then|there|these|they|this|to|us|use|was|we|were|what|when|where|which|who|why|will|with|would|you|your|ahead|thanks|thank|yes|"
+
+// Builds an OR of distinct lowercased terms. Terms at least prefix_min
+// bytes long become FTS prefix terms; prefix_min 0 keeps every term whole.
+// With skip_stop, stopwords and one-character terms are dropped.
+recall_match_build :: proc(query: string, max_terms, prefix_min: int, skip_stop: bool) -> string {
 	ta := context.temp_allocator
 	parts := strings.fields(query, ta)
 	seen := make(map[string]bool, ta)
 	b := strings.builder_make(ta)
-	stop :: "|a|an|and|are|as|at|be|been|but|by|can|could|did|do|does|for|from|go|had|has|have|how|i|if|in|is|it|its|just|me|my|not|of|on|or|our|please|so|than|that|the|them|then|there|these|they|this|to|us|use|was|we|were|what|when|where|which|who|why|will|with|would|you|your|ahead|thanks|thank|yes|"
 	for part in parts {
 		term := strings.to_lower(strings.trim(part, `.,:;!?()[]{}<>/\"'`), ta)
-		if len(term) < 2 || seen[term] || strings.contains(stop, fmt.tprintf("|%s|", term)) do continue
+		if term == "" || seen[term] do continue
+		if skip_stop && (len(term) < 2 || strings.contains(RECALL_MATCH_STOPWORDS, fmt.tprintf("|%s|", term))) do continue
 		seen[term] = true
 		if len(b.buf) > 0 do strings.write_string(&b, " OR ")
 		strings.write_byte(&b, '"')
@@ -68,9 +73,30 @@ recall_delivery_match :: proc(query: string) -> string {
 			strings.write_rune(&b, ch)
 		}
 		strings.write_byte(&b, '"')
-		if len(seen) == 18 do break
+		if prefix_min > 0 && len(term) >= prefix_min do strings.write_byte(&b, '*')
+		if len(seen) == max_terms do break
 	}
 	return strings.to_string(b)
+}
+
+// Long briefs otherwise expand up to 64 prefix terms, including common
+// words. Delivery uses a smaller, distinct-token, whole-term query with
+// FTS's normal stemming. Interactive Search keeps prefix behavior.
+recall_delivery_match :: proc(query: string) -> string {
+	return recall_match_build(query, 18, 0, true)
+}
+
+RECALL_SENTENCE_MAX_TERMS :: 32
+RECALL_SENTENCE_PREFIX_MIN :: 4
+
+// Explicit recall and brief-driven selection take whole sentences, not
+// keystrokes: drop stopwords and keep prefix expansion only for words long
+// enough to be specific. A query made only of stopwords still matches those
+// words whole, so it is never silently empty.
+recall_sentence_match :: proc(query: string) -> string {
+	match := recall_match_build(query, RECALL_SENTENCE_MAX_TERMS, RECALL_SENTENCE_PREFIX_MIN, true)
+	if match == "" do match = recall_match_build(query, RECALL_SENTENCE_MAX_TERMS, 0, false)
+	return match
 }
 
 // Exact-title and phrase boosts are only calculated over the bounded
@@ -105,6 +131,7 @@ Recall_Delivery_Status :: enum {
 	Ready, Disabled, No_Owner, Invalid_Query, Missing_Scope, Busy, Cold,
 	Vault_Locked, Stale, Deadline, Query_Error, Fenced, Key_Unavailable,
 	Unseal_Failed, No_Space, Encode_Failed, Queue_Failed,
+	Too_Short, // message recall only: not substantive enough to look up
 }
 
 Recall_Delivery_Trace :: struct {
@@ -217,7 +244,10 @@ recall_delivery_message_text :: proc(text: string) -> string {
 
 recall_delivery_terms :: proc(text: string) -> map[string]bool {
 	terms := prompt_recall_dead_tokens(text)
-	stop :: "|about|after|again|agent|agents|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|live|make|more|need|next|only|other|over|page|plan|quick|same|show|should|some|task|tasks|test|tests|than|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
+	// Conversational filler ("lets", "also", "please") is never evidence; a
+	// short question would otherwise need it to match. Project-wide nouns such
+	// as bridge/build/live stay listed: they occur in most records here.
+	stop :: "|about|after|again|agent|agents|also|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|lets|live|make|more|need|next|only|other|over|page|plan|please|quick|same|show|should|some|task|tasks|test|tests|than|thanks|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
 	acronyms :: "|acp|fts|nas|png|pty|rpc|ssh|tag|tls|vcs|wal|"
 	for term in terms {
 		key := fmt.tprintf("|%s|", term)

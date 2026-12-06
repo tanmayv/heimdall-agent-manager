@@ -305,18 +305,20 @@ stream_view_input :: proc(h: ^Bridge_Handlers, owner, id: string, serial: u64, r
 // across receive deadlines. Only text input messages are accepted.
 stream_view_handler :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	h := (^Bridge_Handlers)(ctx)
-	ticket := query_value(req.query, "ticket")
-	if ticket == "" || h.stream_tickets == nil {
-		write_stream_error(socket, stream_http_error(req, .Unauthenticated, "websocket ticket required"))
+	auth, ok, refused := user_ws_authenticate_with(h.stream_tickets, h.auth, req)
+	if !ok {
+		project.ws_track_rejected(project.WS_KIND_STREAM_VIEW, "auth_failed")
+		write_stream_error(socket, secure_form_no_store(refused))
 		return
 	}
-	auth, ok := user_ws_ticket_store_consume(h.stream_tickets, ticket)
-	if !ok || !stream_interactive_auth(auth) {
-		write_stream_error(socket, stream_http_error(req, .Unauthenticated, "invalid websocket ticket"))
+	if !stream_interactive_auth(auth) {
+		project.ws_track_rejected(project.WS_KIND_STREAM_VIEW, "auth_failed")
+		write_stream_error(socket, stream_http_error(req, .Forbidden, "owner authentication required"))
 		return
 	}
 	origin := header_value(req.headers, "Origin")
 	if origin != "" && (h.auth == nil || !csrf_origin_equal(origin, h.auth.web.ui_origin)) {
+		project.ws_track_rejected(project.WS_KIND_STREAM_VIEW, "auth_failed")
 		write_stream_error(socket, stream_http_error(req, .Forbidden, "same-origin request required"))
 		return
 	}
