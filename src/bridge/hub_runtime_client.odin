@@ -3128,6 +3128,13 @@ bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) ->
 	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile)
 }
 
+// An unknown model is a configuration error, not a missing provider binary:
+// report it before the spawn builder folds it into provider_missing.
+bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: string) -> string {
+	if pp == nil || !profile_has_model(pp, provider, model) do return "model_unavailable"
+	return ""
+}
+
 // bridge_runtime_launch_agent_pty_host is the wrapper-free launch path (BR-2).
 // The bootstrap was already assembled/published above; here we (1) materialize
 // the run_dir + HEIMDALL_* env directly on disk via BR-1, (2) lazy-start the
@@ -3148,6 +3155,9 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 		return false, profile_error_code(pp_err), bridge_error(.agent_launch_failed, .unsupported)
 	}
 	pp_ref: ^Provider_Profile = &pp
+	if detail := bridge_launch_model_problem(pp_ref, provider, model); detail != "" {
+		return false, detail, bridge_error(.agent_launch_failed, .unsupported)
+	}
 	// Bootstrap files were already clean-slated + written to run_dir by
 	// bridge_bootstrap_launch_materialize_run_dir in the caller (the bridge is the
 	// sole materializer in the pty-host runtime). Here we only build the agent env.
