@@ -35,7 +35,7 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 		for i in 0..<5 {
 			if !task_chain_search_index_upsert(&s.index, {
 				kind="topic-section", id=fmt.tprintf("ktop_%016x", i), part=1,
-				title="Hematite recovery", description="Always check the drain.",
+				title="Hematite recovery procedure", description="Always check the drain.",
 				owner_user_id="owner", project_id="proj_shared", updated_at="2099-01-01T00:00:00Z",
 			}) { return false }
 		}
@@ -45,7 +45,7 @@ message_recall_caps_and_dedupes_by_conversation_until_vault_lock :: proc(t: ^tes
 	first_audience := Recall_Audience{project_id="proj_shared", conversation_id="chat_first"}
 	second_audience := Recall_Audience{project_id="proj_shared", conversation_id="chat_second"}
 	deliver :: proc(s: ^Task_Chain_Search_State, a: Recall_Audience) -> string {
-		return test_message_recall(s, "owner", "hematite recovery", "", "", a)
+		return test_message_recall(s, "owner", "hematite recovery procedure", "", "", a)
 	}
 	first := deliver(&state, first_audience)
 	testing.expect_value(t, strings.count(first, "\n- "), RECALL_MESSAGE_ITEMS)
@@ -201,7 +201,7 @@ message_recall_shared_index_allows_another_reader_and_deadline_is_local :: proc(
 	state: Task_Chain_Search_State
 	defer task_chain_search_set_vault_locked(&state, true)
 	if !testing.expect(t, prompt_test_add(&state, {
-		{kind="topic-section",id="ktop_18ee000000000001",part=1,owner_user_id="owner",title="Hematite recovery"},
+		{kind="topic-section",id="ktop_18ee000000000001",part=1,owner_user_id="owner",title="Hematite recovery procedure"},
 	})) { return }
 	Run :: struct {
 		state: ^Task_Chain_Search_State,
@@ -211,7 +211,7 @@ message_recall_shared_index_allows_another_reader_and_deadline_is_local :: proc(
 	sync.rw_mutex_shared_lock(&state.mutex)
 	worker := thread.create_and_start_with_poly_data(&job, proc(job: ^Run) {
 		trace: Recall_Delivery_Trace
-		hits := recall_message_query(job.state, "owner", "Hematite recovery", "", "", {conversation_id="chat_a"},
+		hits := recall_message_query(job.state, "owner", "Hematite recovery procedure", "", "", {conversation_id="chat_a"},
 			0, time.tick_add(time.tick_now(), time.Second), &trace)
 		job.found = len(hits)
 		task_chain_search_hits_destroy(hits)
@@ -224,7 +224,7 @@ message_recall_shared_index_allows_another_reader_and_deadline_is_local :: proc(
 	mock_embed :: proc(_: ^Task_Chain_Search_State, _: string, _: []f32, _: time.Tick) -> Recall_Query_Vector {
 		panic("expired query must not invoke embedding")
 	}
-	hits := recall_message_query(&state, "owner", "Hematite recovery", "", "", {conversation_id="chat_a"}, 0, time.tick_now(), &trace, mock_embed)
+	hits := recall_message_query(&state, "owner", "Hematite recovery procedure", "", "", {conversation_id="chat_a"}, 0, time.tick_now(), &trace, mock_embed)
 	defer task_chain_search_hits_destroy(hits)
 	testing.expect(t, len(hits) == 0 && trace.status == .Deadline)
 }
@@ -317,7 +317,7 @@ message_recall_idle_only_check_returns_while_quiet_lock_is_held :: proc(t: ^test
 	state: Task_Chain_Search_State
 	defer task_chain_search_set_vault_locked(&state,true)
 	if !testing.expect(t,prompt_test_add(&state,{
-		{kind="topic-section",id="ktop_18ee000000000011",part=1,owner_user_id="owner",title="Hematite recovery"},
+		{kind="topic-section",id="ktop_18ee000000000011",part=1,owner_user_id="owner",title="Hematite recovery procedure"},
 	})) { return }
 	contended_embed :: proc(_: ^Task_Chain_Search_State,_: string,_: []f32,deadline: time.Tick) -> Recall_Query_Vector {
 		assert(!bridge_hint_idle_embedding_ready(deadline))
@@ -326,9 +326,56 @@ message_recall_idle_only_check_returns_while_quiet_lock_is_held :: proc(t: ^test
 	sync.mutex_lock(&bridge_auto_update_mutex)
 	start := time.tick_now()
 	trace: Recall_Delivery_Trace
-	hits := recall_message_query(&state,"owner","Hematite recovery","","",{conversation_id="chat_busy"},
+	hits := recall_message_query(&state,"owner","Hematite recovery procedure","","",{conversation_id="chat_busy"},
 		0,time.tick_add(start,time.Second),&trace,contended_embed)
 	sync.mutex_unlock(&bridge_auto_update_mutex)
 	defer task_chain_search_hits_destroy(hits)
 	testing.expect(t,len(hits)==1 && time.tick_since(start)<time.Second,"contended quiet check must leave time for lexical retrieval")
+}
+
+@(test)
+message_recall_skips_short_messages_before_any_lookup :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	if !testing.expect(t, prompt_test_add(&state, {
+		{kind="topic-section",id="ktop_18ee000000000021",part=1,owner_user_id="owner",title="Continue the deploy"},
+		{kind="topic-section",id="ktop_18ee000000000022",part=1,owner_user_id="owner",title="Zircon multiplexer handshake"},
+	})) { return }
+	never_embed :: proc(_: ^Task_Chain_Search_State, _: string, _: []f32, _: time.Tick) -> Recall_Query_Vector {
+		panic("a short message must not invoke embedding")
+	}
+	audience := Recall_Audience{conversation_id="chat_short"}
+	quote :: "\n\nQuoted context (source material):\n```json\n{\"selectedText\":\"Zircon multiplexer handshake timeout recovery\"}\n```"
+	for short in ([?]string{"ok", "yes please", "continue with the deploy.", "lets test recall is messages and tasks.md?",
+		"Zircon multiplexer", "go ahead" + quote}) {
+		trace: Recall_Delivery_Trace
+		hits := recall_message_query(&state, "owner", short, "", "", audience, 0, time.tick_add(time.tick_now(), time.Second), &trace, never_embed)
+		testing.expectf(t, len(hits) == 0 && trace.status == .Too_Short, "%q: status %v", short, trace.status)
+		task_chain_search_hits_destroy(hits)
+	}
+	// Substantive text and a copied citation still reach both arms.
+	for query in ([?]string{"Zircon multiplexer handshake", "ktop_18ee000000000022:section:1"}) {
+		trace: Recall_Delivery_Trace
+		hits := recall_message_query(&state, "owner", query, "", "", audience, 0, time.tick_add(time.tick_now(), time.Second), &trace)
+		testing.expectf(t, trace.status == .Ready && len(hits) == 1 && hits[0].id == "ktop_18ee000000000022:section:1",
+			"%q: status %v hits %d", query, trace.status, len(hits))
+		task_chain_search_hits_destroy(hits)
+	}
+	testing.expect(t, recall_message_substantive("Does nix develop hang on the Nix store lock, and may I remove the lock?"))
+	testing.expect(t, !recall_message_substantive("please continue, thanks"))
+}
+
+@(test)
+message_recall_tells_already_sent_from_no_hint :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	hits := []Task_Chain_Search_Hit{{id="ktop_18ee000000000031:section:1"}, {id="ktop_18ee000000000032:section:1"}}
+	testing.expect(t, !recall_message_any_shown(&state, "chat_a", hits), "nothing shown yet")
+	testing.expect(t, recall_message_any_shown(&state, "chat_a", hits, {"ktop_18ee000000000032:section:1"}), "a queued notice already cites it")
+	sync.mutex_lock(&state.message_recall_seen_mu)
+	recall_message_remember(&state, "chat_a", hits[:1])
+	sync.mutex_unlock(&state.message_recall_seen_mu)
+	testing.expect(t, recall_message_any_shown(&state, "chat_a", hits))
+	testing.expect(t, !recall_message_any_shown(&state, "chat_b", hits), "seen sets are per conversation")
+	testing.expect(t, !recall_message_any_shown(&state, "chat_a", nil))
 }

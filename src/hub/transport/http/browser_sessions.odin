@@ -543,18 +543,21 @@ browser_view_poll :: proc(v: ^Browser_Viewer_Socket) -> (p: Browser_View_Poll) {
 
 browser_view_handler :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	h := (^Bridge_Handlers)(ctx)
-	ticket := query_value(req.query, "ticket")
-	if ticket == "" || h.stream_tickets == nil {
-		write_stream_error(socket, browser_no_store_error(req, .Unauthenticated, "websocket ticket required"))
+	auth, ok, refused := user_ws_authenticate_with(h.stream_tickets, h.auth, req)
+	if !ok {
+		project.ws_track_rejected(project.WS_KIND_BROWSER_VIEW, "auth_failed")
+		write_stream_error(socket, secure_form_no_store(refused))
 		return
 	}
-	auth, ok := user_ws_ticket_store_consume(h.stream_tickets, ticket)
-	if !ok || !contracts.is_interactive_browser_auth(auth) {
-		write_stream_error(socket, browser_no_store_error(req, .Unauthenticated, "invalid websocket ticket"))
+	// The viewer drives the owner's browser: a browser session only.
+	if !contracts.is_interactive_browser_auth(auth) {
+		project.ws_track_rejected(project.WS_KIND_BROWSER_VIEW, "auth_failed")
+		write_stream_error(socket, browser_no_store_error(req, .Forbidden, "owner authentication required"))
 		return
 	}
 	origin := header_value(req.headers, "Origin")
 	if origin != "" && (h.auth == nil || !csrf_origin_equal(origin, h.auth.web.ui_origin)) {
+		project.ws_track_rejected(project.WS_KIND_BROWSER_VIEW, "auth_failed")
 		write_stream_error(socket, browser_no_store_error(req, .Forbidden, "same-origin request required"))
 		return
 	}

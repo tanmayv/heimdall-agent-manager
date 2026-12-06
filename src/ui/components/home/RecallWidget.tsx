@@ -3,7 +3,7 @@ import { Link, StatusPill, Text, type Tone } from '@ui';
 import { useGetHomeRecallQuery } from '../../api/endpoints/home';
 import { buildRouteHash } from '../../utils/appLocation';
 import { HomeSelect } from './HomeSelect';
-import type { RecallBridge, RecallData, RecallPoint, RecallStatus, WidgetResource } from './widgetData';
+import { RECALL_DAYS, type RecallBridge, type RecallData, type RecallDay, type RecallPoint, type RecallStatus, type WidgetResource } from './widgetData';
 import { Legend, WidgetHeading, WidgetStat, WidgetState } from './WidgetShared';
 
 const STATUS: Record<RecallStatus, { label: string; tone: Tone }> = {
@@ -67,6 +67,53 @@ export function RecallSparkline({ series, windowMs, label }: { series: RecallPoi
   </svg>;
 }
 
+interface DailySegment { key: string; label: string; tone: string; pick: (day: RecallDay) => number }
+const MESSAGE_SEGMENTS: DailySegment[] = [
+  { key: 'fresh', label: 'New hint', tone: 'success', pick: (day) => day.messages.fresh },
+  { key: 'sent', label: 'Already sent', tone: 'info', pick: (day) => day.messages.sent },
+  { key: 'none', label: 'No hint', tone: 'text-faint', pick: (day) => day.messages.none },
+];
+const TASK_SEGMENTS: DailySegment[] = [
+  { key: 'attached', label: 'Prior work attached', tone: 'success', pick: (day) => day.tasks.attached },
+  { key: 'empty', label: 'Nothing relevant', tone: 'text-faint', pick: (day) => day.tasks.empty },
+  { key: 'unavailable', label: 'Not loaded', tone: 'warning', pick: (day) => day.tasks.unavailable },
+];
+const dayLabel = (day: number) => new Date(day).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+/** One stacked bar per UTC day, oldest left; hover a bar for its counts. */
+export function RecallDailyBars({ id, title, unit, days, segments }: { id: string; title: string; unit: string; days: RecallDay[]; segments: DailySegment[] }) {
+  const [hovered, setHovered] = useState<number | null>(null);
+  const totals = days.map((day) => segments.reduce((sum, segment) => sum + segment.pick(day), 0));
+  const top = Math.max(...totals, 0);
+  const describe = (day: RecallDay, total: number) => `${dayLabel(day.day)}: ${total.toLocaleString('en-GB')} ${unit}${total ? ` (${segments.map((segment) => `${segment.pick(day).toLocaleString('en-GB')} ${segment.label.toLowerCase()}`).join(', ')})` : ''}`;
+  const shown = hovered ?? days.length - 1;
+  const width = 280, height = 72, gap = 6, bar = (width - gap * (days.length - 1)) / Math.max(days.length, 1);
+  return <div className="home-recall-daily" data-debug-id={`home-recall-${id}`}>
+    <Text role="label">{title}</Text>
+    {top === 0 ? <Text role="caption" tone="muted" data-debug-id={`home-recall-${id}-empty`}>No {unit} in the last {RECALL_DAYS} days</Text> : <>
+      <svg className="home-recall-bars" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img"
+        aria-label={`${title}, last ${RECALL_DAYS} days: ${days.map((day, i) => describe(day, totals[i])).join('; ')}.`} onMouseLeave={() => setHovered(null)}>
+        {days.map((day, i) => {
+          let y = height;
+          return <g key={day.day} onMouseEnter={() => setHovered(i)} data-debug-id={`home-recall-${id}-day`}>
+            <rect x={i * (bar + gap)} y={0} width={bar} height={height} className="home-recall-bar-hit" />
+            {segments.map((segment) => {
+              const value = segment.pick(day);
+              if (!value) return null;
+              const h = height * value / top;
+              y -= h;
+              return <rect key={segment.key} x={i * (bar + gap)} y={y} width={bar} height={h} style={{ fill: `var(--color-${segment.tone})` }} />;
+            })}
+            <title>{describe(day, totals[i])}</title>
+          </g>;
+        })}
+      </svg>
+      <Text role="caption" tone="muted" aria-live="polite" data-debug-id={`home-recall-${id}-detail`}>{days[shown] ? describe(days[shown], totals[shown]) : ''}</Text>
+    </>}
+    <Legend items={segments.map(({ label, tone }) => ({ label, tone }))} />
+  </div>;
+}
+
 function RecallBody({ bridge, windowMs, now }: { bridge: RecallBridge; windowMs: number; now: number }) {
   if (!bridge.enabled) return <div className="home-widget-state" data-debug-id="home-recall-opted-out">
     <Text role="title">Telemetry is off for this bridge</Text>
@@ -79,7 +126,6 @@ function RecallBody({ bridge, windowMs, now }: { bridge: RecallBridge; windowMs:
     <Text role="body-sm" tone="muted">Telemetry is on. The bridge sends its first batch a few minutes after the next half hour.</Text>
   </div>;
   const status = latest.status ? STATUS[latest.status] : { label: 'No worker data', tone: 'neutral' as Tone };
-  const total = latest.queries + latest.searches;
   const p95s = bridge.series.map((point) => point.p95).filter((value): value is number => value !== null);
   return <>
     <div className="home-recall-summary">
@@ -89,12 +135,15 @@ function RecallBody({ bridge, windowMs, now }: { bridge: RecallBridge; windowMs:
     <div className="home-recall-stats">
       <WidgetStat label="Recall p50 / p95" value={latest.p50 === null ? 'No queries' : `${formatMs(latest.p50)} / ${formatMs(latest.p95)}`}
         detail={`${latest.queries.toLocaleString('en-GB')} recall, ${latest.searches.toLocaleString('en-GB')} search queries`} />
-      <WidgetStat label="Semantic share" value={latest.semanticShare === null ? 'No queries' : `${Math.round(latest.semanticShare * 100)}%`}
-        detail={total ? `of ${total.toLocaleString('en-GB')} queries used vectors` : 'in the last window'} />
-      <WidgetStat label="Hints" value={`${latest.hintsFired.toLocaleString('en-GB')} fired`} detail={`${latest.hintsCited.toLocaleString('en-GB')} cited`} />
+      {/* Hint outcomes per day are in the Messages chart; citations stay as the last window's figure. */}
+      <WidgetStat label="Hints cited" value={latest.hintsCited.toLocaleString('en-GB')} detail="hint-shown items cited, last window" />
       <WidgetStat label="Index" value={latest.docs === null ? 'No index' : `${latest.docs.toLocaleString('en-GB')} docs`}
         detail={latest.vectors === null ? 'No vectors' : `${latest.vectors.toLocaleString('en-GB')} vectors`} />
       <WidgetStat label="Worker memory" value={formatBytes(latest.workerBytes)} detail="embedding worker" />
+    </div>
+    <div className="home-recall-dailies">
+      <RecallDailyBars id="messages" title="Messages" unit="messages" days={bridge.days} segments={MESSAGE_SEGMENTS} />
+      <RecallDailyBars id="tasks" title="Tasks" unit="task leases" days={bridge.days} segments={TASK_SEGMENTS} />
     </div>
     <div className="home-recall-trend">
       {p95s.length ? <RecallSparkline series={bridge.series} windowMs={windowMs}

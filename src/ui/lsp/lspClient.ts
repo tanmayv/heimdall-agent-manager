@@ -24,7 +24,7 @@
 // therefore a bare JSON-RPC object as text. Do not add headers here; the server
 // would see them twice.
 
-import { apiAbsoluteUrl } from '../api/apiBase';
+import { authenticatedStreamUrl } from '../api/userStreamUrl';
 import {
   isJsonRpcNotification,
   isJsonRpcResponse,
@@ -60,43 +60,14 @@ export type LspClientOptions = {
   onNotification?: (method: string, params: unknown) => void;
 };
 
-// http(s) -> ws(s) swap that PRESERVES the path already present in the URL
-// (overwriting the pathname would discard a preview prefix).
-function httpUrlToWs(absoluteUrl: string): URL {
-  const parsed = new URL(absoluteUrl);
-  parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-  parsed.hash = '';
-  return parsed;
-}
-
-// Ticket auth, following src/ui/components/shells/useShellStream.ts:38-55 rather
-// than inventing a second shape: the long-lived bearer token must never appear
-// in a WebSocket URL, so a short-lived single-use ticket is minted over
-// authenticated fetch and spent on the upgrade.
+// Session cookie plus expected_user, like every other stream (see
+// authenticatedStreamUrl): no 30s ws-ticket to expire while Firefox holds the
+// upgrade in its reconnect delay. authenticatedStreamUrl resolves against the API
+// base, so the shell-session preview prefix (`/api/v1/preview/<session>/`) is kept.
 async function lspStreamUrl(sessionId: string): Promise<string> {
-  const path = `/api/v1/lsp/${encodeURIComponent(sessionId)}/stream`;
-  // The URLs must be resolved against `document.baseURI`, not the bare origin: under the shell-session preview prefix
-  // (`/api/v1/preview/<session>/`) an origin-rooted path drops the prefix and lands
-  // on the Hub root instead of the previewed app. `apiAbsoluteUrl` is exactly the
-  // helper apiBase.ts documents for this ("a WebSocket, an `<a href>`").
-  const res = await fetch(apiAbsoluteUrl('/api/v1/me/ws-ticket'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-  });
-  const text = await res.text();
-  let body: any = {};
-  try {
-    body = JSON.parse(text);
-  } catch {
-    body = {};
-  }
-  const data = body?.data !== undefined ? body.data : body;
-  if (!res.ok) throw new Error(String(data?.error?.message || data?.message || `WS ticket failed (${res.status})`));
-  const ticket = String(data?.ticket || '');
-  if (!ticket) throw new Error('WS ticket missing ticket field');
-  const url = httpUrlToWs(apiAbsoluteUrl(path));
-  url.searchParams.set('ticket', ticket);
-  return url.toString();
+  const url = await authenticatedStreamUrl(`/api/v1/lsp/${encodeURIComponent(sessionId)}/stream`);
+  if (!url) throw new Error('LSP stream needs a browser window');
+  return url;
 }
 
 // The session id is browser-chosen and namespaced per user by the Hub, so it
@@ -125,7 +96,7 @@ export class LspClient {
   private status: LspClientStatus = 'idle';
   // disposed is the authority on "this client is finished". Every async
   // continuation checks it, because a React StrictMode double-mount tears the
-  // first client down while its ticket fetch is still in flight.
+  // first client down while its URL resolution is still in flight.
   private disposed = false;
   private initialised = false;
   private serverCapabilities: any = null;
@@ -162,7 +133,7 @@ export class LspClient {
       this.setStatus('error', err instanceof Error ? err.message : String(err));
       return;
     }
-    // The ticket fetch is awaited, so a teardown may have landed meanwhile.
+    // The URL is resolved asynchronously, so a teardown may have landed meanwhile.
     // Opening the socket now would leak it past dispose().
     if (this.disposed) return;
 

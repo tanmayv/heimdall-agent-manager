@@ -698,6 +698,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// reap on restart.
 	graph.lsp_session_stream_handlers = http.Lsp_Session_Stream_Handlers{
 		ws_tickets          = &graph.user_handlers.ws_tickets,
+		auth                = &graph.auth,
 		bridges             = &graph.bridges,
 		experiments         = &graph.experiment_repo,
 		lsp_configs         = &graph.lsp_server_config_repo,

@@ -127,23 +127,39 @@ issue_user_ws_ticket_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success_typed(User_WS_Ticket_Reply{ticket = ticket, expires_in = expires_in}, req.request_id, auth_ctx_server_time(req))
 }
 
-user_ws_authenticate :: proc(handlers: ^User_Handlers, req: Request) -> (contracts.Auth_Context, bool, Response) {
+// user_ws_authenticate_with is the one authentication step of every user-facing
+// WebSocket upgrade (user-ws, voice, browser/stream views, lsp, shell, agent and
+// tool-activity streams). Browsers send the session cookie: server.odin's
+// csrf_decide has already required Origin == ui_origin for a cookie-bearing
+// upgrade, and ?expected_user= runs the REQ-SWFIX-STALE-1 gate (an upgrade cannot
+// carry the header). ?ticket= stays for callers without the cookie (CLI, e2e).
+// Route-specific authorization (principal kind, experiments, ownership) stays in
+// each handler, after this.
+user_ws_authenticate_with :: proc(tickets: ^User_WS_Ticket_Store, auth: ^auth_service.Auth_Service, req: Request) -> (contracts.Auth_Context, bool, Response) {
 	ticket := query_value(req.query, "ticket")
 	if ticket != "" {
 		// A ticket is a credential: an invalid or expired one is a failed sign-in
 		// (charged to the IP), not an unmetered request.
 		budget_auth_attempted()
-		principal, ok := user_ws_ticket_store_consume(&handlers.ws_tickets, ticket)
+		principal, ok := user_ws_ticket_store_consume(tickets, ticket) // nil store: never ok
 		if !ok do return {}, false, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket is invalid or expired"), req.request_id)
 		return principal, true, {}
 	}
-	principal, ok, resp := require_auth(handlers.auth, req)
+	if auth == nil {
+		budget_auth_attempted()
+		return {}, false, respond_error(domain.domain_error(.Unauthenticated, "authentication required for this websocket"), req.request_id)
+	}
+	principal, ok, resp := require_auth(auth, req)
 	if !ok do return principal, false, resp
 	// Browsers cannot set headers on a WebSocket upgrade: REQ-SWFIX-STALE-1 allows the query.
 	if gate_ok, gate_resp := expected_user_gate(principal, query_value(req.query, "expected_user"), req.request_id); !gate_ok {
 		return {}, false, gate_resp
 	}
 	return principal, true, {}
+}
+
+user_ws_authenticate :: proc(handlers: ^User_Handlers, req: Request) -> (contracts.Auth_Context, bool, Response) {
+	return user_ws_authenticate_with(&handlers.ws_tickets, handlers.auth, req)
 }
 
 user_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {

@@ -69,10 +69,18 @@ bridge_telemetry_decode :: proc(text: string, now_ms: i64, allocator := context.
 	   !contracts.telemetry_batch_window_valid(batch.window_start_ms, now_ms) {
 		return
 	}
-	for row, i in batch.rows {
+	// A newer bridge may send metric names this Hub does not know yet: skip
+	// those rows and keep the window. A known row that is invalid still
+	// rejects the whole batch.
+	known := make([dynamic]contracts.Telemetry_Row, 0, len(batch.rows), allocator)
+	for row in batch.rows {
+		if _, is_known := contracts.telemetry_metric(row.metric); !is_known do continue
 		if !contracts.telemetry_bridge_row_valid(row) do return
-		for j in 0 ..< i do if row.metric == batch.rows[j].metric && row.provider == batch.rows[j].provider do return
+		for prior in known do if row.metric == prior.metric && row.provider == prior.provider do return
+		append(&known, row)
 	}
+	if len(known) == 0 do return
+	batch.rows = known[:]
 	return batch, true
 }
 
