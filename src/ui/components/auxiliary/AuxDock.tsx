@@ -147,11 +147,14 @@ export function AuxDock({
 
   // REQ-EXP-GATE-2: restored explorer tabs leave the strip while the explorer is
   // not enabled; an active one renders AuxTabContent's unavailable notice instead.
+  // The chain overview moved beside the conversation: a restored Chain Overview
+  // tab leaves the strip and Tickets takes its place (see the effect below).
   const tabs = useMemo(
-    () => filterExplorerAuxTabs(visibleAuxTabs(pane), ctx.projectVcsEnabled),
+    () => filterExplorerAuxTabs(visibleAuxTabs(pane), ctx.projectVcsEnabled).filter((t) => t.content.type !== 'chainOverview'),
     [ctx.projectVcsEnabled, pane],
   );
-  const activeTab = explorerSafeActiveTab(resolveActiveAuxTab(pane), pane?.tabs ?? [], ctx.projectVcsEnabled);
+  const resolvedActive = explorerSafeActiveTab(resolveActiveAuxTab(pane), pane?.tabs ?? [], ctx.projectVcsEnabled);
+  const activeTab = resolvedActive?.content.type === 'chainOverview' ? null : resolvedActive;
   const activeTabId = activeTab?.id ?? NEW_TAB_ID;
   const hasChain = Boolean(ctx.chainId);
   const [tabMotion, setTabMotion] = useState<'forward' | 'backward' | null>(null);
@@ -173,6 +176,18 @@ export function AuxDock({
     },
     [ctx.agentInstanceId, ctx.chainId, ctx.participantIds, ctx.projectVcsEnabled, dispatch, hasChain, treeId],
   );
+
+  // Retire a restored Chain Overview tab: close it and show Tickets instead.
+  const retiredOverview = (pane?.tabs ?? []).some((t) => t.content.type === 'chainOverview') || resolvedActive?.content.type === 'chainOverview';
+  useEffect(() => {
+    if (!retiredOverview) return;
+    const wasActive = resolvedActive?.content.type === 'chainOverview';
+    const ids = new Set((pane?.tabs ?? []).filter((t) => t.content.type === 'chainOverview').map((t) => t.id));
+    if (wasActive && resolvedActive) ids.add(resolvedActive.id);
+    for (const id of ids) dispatch(closeAuxTab({ treeId, tabId: id }));
+    if (wasActive && hasChain) dispatch(openAuxTab({ treeId, content: { type: 'tasks' }, hasChain, openPane: false }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retiredOverview, treeId]);
 
   const fullView = useCallback(
     (agentInstanceId: string) => {

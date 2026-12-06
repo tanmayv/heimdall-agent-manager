@@ -4,32 +4,34 @@ name: Ninjy
 description: "The Ninjy (Heimdall) agent workspace: quiet neutral-grey dark surfaces, one gold accent taken from the logo for action and focus, serif for page titles, headings and agent replies, IBM Plex for the interface, and status colours that always come with a word. Borders, not shadows; one radius per role; every value is a token in src/ui/tokens.css."
 
 colors:
-  bg-000: "#0f0f0f"
-  bg-100: "#191919"
-  bg-200: "#1f1f1f"
-  bg-300: "#252525"
-  bg-400: "#303030"
-  bg-500: "#3b3b3b"
-  border: "#303030"
-  border-strong: "#3b3b3b"
-  ink: "#efefef"
-  ink-muted: "#9c9c9c"
-  ink-subtle: "#8a8a8a"
-  accent: "#e8ba5a"
+  bg-000: "#0d0d0e"
+  bg-100: "#151516"
+  bg-200: "#1b1b1d"
+  bg-300: "#232326"
+  bg-400: "#2a2a2e"
+  bg-500: "#333338"
+  border: "#26262a"
+  border-strong: "#34343a"
+  ink: "#ececee"
+  ink-muted: "#a3a3a9"
+  ink-subtle: "#85858c"
+  accent: "#f4b740"
   brand-gold: "#e8ba5a"
   brand-teal: "#36c6b7"
   on-brand: "#0b0b0d"
-  on-accent: "#121212"
-  accent-tint: "#363022"
-  success: "#9dcd6a"
-  success-tint: "#2b3224"
-  info: "#7cceff"
-  info-tint: "#252f35"
-  warning: "#f28c4f"
-  warning-tint: "#372921"
-  danger: "#ef8a80"
-  danger-tint: "#372927"
-  focus: "#e8ba5a"
+  on-accent: "#141414"
+  accent-tint: "#2e2618"
+  success: "#5cc97b"
+  success-tint: "#1a2a1f"
+  info: "#5ab0ff"
+  info-tint: "#172433"
+  warning: "#ff8f57"
+  warning-tint: "#2f1f17"
+  danger: "#ff7070"
+  danger-tint: "#301b1c"
+  review: "#a990ff"
+  review-tint: "#221d33"
+  focus: "#f4b740"
 
 typography:
   display:
@@ -235,8 +237,8 @@ All surfaces come from the `bg-` scale; never introduce another grey.
 
 - `bg-000` — sidebar and app frame. `bg-100` — main canvas and side panels. `bg-200` — cards, modals, tiles. `bg-300` — selected/hovered rows. `bg-400` — inputs, search, composer. `bg-500` — secondary buttons and neutral badges.
 - Text: `ink` for primary text, `ink-muted` for descriptions and metadata, `ink-subtle` for placeholders and section labels. `ink-subtle` passes 4.5:1 only on `bg-000`–`bg-200`; on deeper fills use `ink-muted`.
-- `accent` is the logo gold (#e8ba5a, `brand-gold`): the primary button, links, the selected tab underline, inline code and focus. Text on an `accent` or `success` fill is `on-accent` (near-black), never white.
-- Status: `success` done/linked/online, `info` running, `warning` needs attention, `danger` failed or destructive. Each has a `-tint` ground for badges and icon wells; pair the tint with its own color as text.
+- `accent` is a warmer, brighter take on the logo gold (#f4b740; `brand-gold` #e8ba5a stays for the logo): the primary button, links, the selected tab underline, inline code and focus. Text on an `accent` or `success` fill is `on-accent` (near-black), never white.
+- Status: `success` done/linked/online, `info` running, `warning` needs attention, `danger` failed or destructive, `review` in review (waiting on reviewers). Each has a `-tint` ground for badges and icon wells; pair the tint with its own color as text.
 - `success` and `danger` differ mostly by hue, so every status carries a word or icon.
 - `brand-gold` is the source of `accent`; in UI code always reference `accent`, so the action color can change in one place. `brand-teal` is for the logo, the cover and marketing only — never in UI. `warning` is a redder orange so it never reads as the accent, and every warning carries a word.
 

@@ -1,0 +1,313 @@
+import React, { useMemo, useState } from 'react';
+import { Button, Drawer, Icon, IconButton, StatusDot, type IconName } from '@ui';
+import { useFetchTaskChainSummaryQuery, useFetchTaskSummariesQuery } from '../../api/endpoints/tasks';
+import type { TaskWire } from '../../api/taskWire';
+import type { AuxContent } from '../../store/auxTabId';
+import { VaultText } from '../vault/VaultText';
+import { maskVaultArmored } from '../../utils/vaultContent';
+import { keyFor, needsYouContext, ticketKeys, ticketTabTitle } from '../tasks/ticketModel';
+import { buildTaskNames } from '../tasks/taskNames';
+import {
+  NEEDS_YOU_ACTIONS,
+  NEEDS_YOU_LABELS,
+  chainAgents,
+  chainPanelProgress,
+  needsYouItems,
+  overviewBadge,
+  type OverviewBadge,
+} from './chainPanelModel';
+
+/** The chain's tickets and members, shared by the header badge and the panel (one cached query each). */
+export function useChainPanelData(chainId: string) {
+  const summary = useFetchTaskChainSummaryQuery({ chainId }, { skip: !chainId });
+  const list = useFetchTaskSummariesQuery({ chainId }, { skip: !chainId });
+  const tasks: TaskWire[] = useMemo(() => (list.currentData?.tasks || []) as TaskWire[], [list.currentData?.tasks]);
+  const members: any[] = useMemo(() => summary.currentData?.chain?.members || [], [summary.currentData?.chain?.members]);
+  const needsYou = useMemo(() => needsYouItems(tasks), [tasks]);
+  const agents = useMemo(() => chainAgents(members, tasks), [members, tasks]);
+  const progress = useMemo(() => chainPanelProgress(tasks), [tasks]);
+  const badge: OverviewBadge = overviewBadge(needsYou.length, agents.running.length);
+  return {
+    tasks,
+    members,
+    needsYou,
+    agents,
+    progress,
+    badge,
+    isLoading: summary.isLoading || list.isLoading,
+  };
+}
+
+export interface ChainSidePanelProps {
+  chainId: string;
+  isMobile?: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** The conversation's own agent (marked in the list). */
+  agentInstanceId?: string;
+  onOpenTab: (content: AuxContent, title?: string) => void;
+  onOpenAgentChat?: (agentInstanceId: string, name: string) => void;
+}
+
+/**
+ * The chain overview beside the conversation (desktop) or as a slide-up sheet
+ * (mobile): cards for what needs you, the agents working and their tickets,
+ * and links into the side pane. Quiet by design: one gold action at most.
+ */
+export function ChainSidePanel({ chainId, isMobile = false, open, onOpenChange, agentInstanceId, onOpenTab, onOpenAgentChat }: ChainSidePanelProps) {
+  if (isMobile) {
+    return (
+      <Drawer open={open} onOpenChange={onOpenChange} side="bottom" variant="sheet" title="Chain overview">
+        <Drawer.Body>
+          {open ? (
+            <ChainPanelBody
+              chainId={chainId}
+              isMobile
+              agentInstanceId={agentInstanceId}
+              onOpenTab={(content, title) => {
+                onOpenChange(false);
+                onOpenTab(content, title);
+              }}
+              onOpenAgentChat={onOpenAgentChat ? (id, name) => {
+                onOpenChange(false);
+                onOpenAgentChat(id, name);
+              } : undefined}
+            />
+          ) : null}
+        </Drawer.Body>
+      </Drawer>
+    );
+  }
+  if (!open) return null;
+  return (
+    <aside
+      aria-label="Chain overview"
+      data-debug-id="chain-side-panel"
+      className="m-3 ml-0 flex w-[340px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface"
+    >
+      <ChainPanelBody
+        chainId={chainId}
+        agentInstanceId={agentInstanceId}
+        onOpenTab={onOpenTab}
+        onOpenAgentChat={onOpenAgentChat}
+        onClose={() => onOpenChange(false)}
+      />
+    </aside>
+  );
+}
+
+function ChainPanelBody({
+  chainId,
+  isMobile = false,
+  agentInstanceId,
+  onOpenTab,
+  onOpenAgentChat,
+  onClose,
+}: {
+  chainId: string;
+  isMobile?: boolean;
+  agentInstanceId?: string;
+  onOpenTab: (content: AuxContent, title?: string) => void;
+  onOpenAgentChat?: (agentInstanceId: string, name: string) => void;
+  onClose?: () => void;
+}) {
+  const data = useChainPanelData(chainId);
+  const { tasks, members, needsYou, agents, progress } = data;
+  const keys = useMemo(() => ticketKeys(tasks), [tasks]);
+  const names = useMemo(() => buildTaskNames({ tasks, members }), [tasks, members]);
+  const [showIdle, setShowIdle] = useState(false);
+  const openTickets = tasks.filter((t) => {
+    const s = String(t.state || '').toLowerCase();
+    return s !== 'done' && s !== 'cancelled';
+  }).length;
+  const donePct = progress.total ? (progress.done / progress.total) * 100 : 0;
+  const flightPct = progress.total ? (progress.inFlight / progress.total) * 100 : 0;
+
+  const openTicket = (task: TaskWire, focus?: 'decision') =>
+    onOpenTab(
+      { type: 'ticket', chainId, taskId: task.task_id, ...(focus ? { focus } : {}) },
+      ticketTabTitle(keyFor(keys, task.task_id), String(task.title || '')),
+    );
+
+  const rowPad = isMobile ? 'min-h-11 py-2' : 'py-2';
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex flex-col gap-2 border-b border-subtle px-4 pb-3 pt-3.5">
+        <div className="flex items-baseline gap-2">
+          <span className="text-title text-primary">Chain</span>
+          <span className="text-caption text-faint" data-debug-id="chain-side-panel-progress">
+            {progress.total ? `${progress.done}/${progress.total} done` : 'No tickets yet'}
+          </span>
+          {onClose ? (
+            <span className="ml-auto">
+              <IconButton icon="close" label="Hide chain overview" size="sm" variant="ghost" onClick={onClose} data-debug-id="chain-side-panel-close" />
+            </span>
+          ) : null}
+        </div>
+        {progress.total > 0 && (
+          <div
+            role="img"
+            aria-label={`${progress.done} of ${progress.total} tickets done, ${progress.inFlight} in progress or review`}
+            className="flex h-[3px] overflow-hidden rounded-pill bg-neutral-soft"
+          >
+            <span className="h-full bg-success" style={{ width: `${donePct}%` }} />
+            <span className="h-full bg-info" style={{ width: `${flightPct}%` }} />
+          </div>
+        )}
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {data.isLoading && !tasks.length ? (
+          <p className="px-4 py-6 text-caption text-muted">Loading the chain…</p>
+        ) : null}
+
+        {needsYou.length > 0 && (
+          <section aria-label="Needs you" data-debug-id="chain-side-panel-needs-you" className="flex flex-col gap-2 px-2 pb-1 pt-3">
+            <h3 className="px-2 text-overline uppercase text-faint">Needs you · {needsYou.length}</h3>
+            {needsYou.map(({ task, ask }, i) => {
+              const key = keyFor(keys, task.task_id);
+              const first = i === 0;
+              return (
+                <div
+                  key={task.task_id}
+                  data-debug-id={`chain-side-panel-needs-you-${task.task_id}`}
+                  className={`flex flex-col gap-1.5 rounded-[var(--radius-md)] border bg-surface-raised p-3 ${first ? 'border-strong' : 'border-subtle'}`}
+                >
+                  <div className="flex items-center gap-2 text-caption">
+                    <span className={`font-semibold ${first ? 'text-accent' : 'text-primary'}`}>{NEEDS_YOU_LABELS[ask]}</span>
+                    <span className="font-mono text-faint">{key}</span>
+                  </div>
+                  <VaultText value={task.title} fallback="Untitled ticket" className="line-clamp-2 text-body-sm font-medium text-primary" />
+                  <p className="truncate text-caption text-muted" title={needsYouContext(task, names)}>{needsYouContext(task, names)}</p>
+                  <div className="mt-0.5 flex gap-2">
+                    <Button
+                      size={isMobile ? 'md' : 'sm'}
+                      variant={first ? 'primary' : 'secondary'}
+                      onClick={() => openTicket(task, ask === 'review' || ask === 'answer' ? 'decision' : undefined)}
+                      data-debug-id={`chain-side-panel-act-${task.task_id}`}
+                    >
+                      {NEEDS_YOU_ACTIONS[ask]}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        )}
+
+        <section aria-label="Running" data-debug-id="chain-side-panel-running" className="flex flex-col px-2 pb-1 pt-3">
+          <h3 className="px-2 pb-1.5 text-overline uppercase text-faint">Running · {agents.running.length}</h3>
+          {agents.running.length === 0 ? (
+            <p className="px-2 pb-1 text-caption text-muted">No agent is on a ticket right now.</p>
+          ) : (
+            agents.running.map((a) => {
+              const key = keyFor(keys, a.current.task.task_id);
+              const name = maskVaultArmored(a.name);
+              return (
+                <div key={a.instanceId} className={`group flex items-start gap-2.5 rounded-[var(--radius-md)] px-2 ${rowPad} hover:bg-neutral-soft`}>
+                  <span className="mt-1.5"><StatusDot size="sm" tone="info" label="Working" /></span>
+                  <button
+                    type="button"
+                    data-debug-id={`chain-side-panel-agent-${a.instanceId}`}
+                    onClick={() => onOpenAgentChat?.(a.instanceId, name)}
+                    className="min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:shadow-focus"
+                    title={`Open ${name}`}
+                  >
+                    <span className="flex items-baseline gap-2">
+                      <span className={`truncate text-body-sm font-semibold ${a.instanceId === agentInstanceId ? 'text-accent' : 'text-primary'}`}>{name}</span>
+                      <span className="ml-auto shrink-0 text-caption text-faint">{a.attemptLabel}</span>
+                    </span>
+                    <span className="block truncate text-caption text-muted">
+                      <span className="font-mono text-faint">{key}</span>{' '}
+                      <VaultText value={a.current.task.title} fallback="Untitled ticket" as="span" />
+                    </span>
+                  </button>
+                  <span className="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    <IconButton
+                      icon="terminal"
+                      label={`Open ${name} terminal`}
+                      size="sm"
+                      variant="ghost"
+                      data-debug-id={`chain-side-panel-pty-${a.instanceId}`}
+                      onClick={() => onOpenTab({ type: 'agentPty', agentInstanceId: a.instanceId }, `${name} terminal`)}
+                    />
+                  </span>
+                </div>
+              );
+            })
+          )}
+          {agents.idle.length > 0 && (
+            <>
+              <button
+                type="button"
+                aria-expanded={showIdle}
+                data-debug-id="chain-side-panel-idle-toggle"
+                onClick={() => setShowIdle((v) => !v)}
+                className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 ${rowPad} text-left text-caption text-muted hover:bg-neutral-soft hover:text-primary`}
+              >
+                <span className="ml-[1px] inline-block size-1.5 rounded-full border border-strong" aria-hidden="true" />
+                {agents.idle.length} idle {agents.idle.length === 1 ? 'agent' : 'agents'}
+                <Icon name={showIdle ? 'chevron-up' : 'chevron-down'} size={12} className="ml-auto" />
+              </button>
+              {showIdle &&
+                agents.idle.map((m) => {
+                  const name = maskVaultArmored(m.name);
+                  return (
+                    <button
+                      key={m.instanceId}
+                      type="button"
+                      onClick={() => onOpenAgentChat?.(m.instanceId, name)}
+                      className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 ${isMobile ? 'min-h-11' : 'py-1.5'} pl-6 text-left text-caption text-muted hover:bg-neutral-soft hover:text-primary`}
+                    >
+                      <span className="truncate">{name}</span>
+                      <span className="ml-auto shrink-0 text-faint">{m.status}</span>
+                    </button>
+                  );
+                })}
+            </>
+          )}
+        </section>
+      </div>
+
+      <nav aria-label="Chain sections" className="flex flex-col border-t border-subtle p-2">
+        <PanelLink icon="tasks" label="Tickets" meta={`${openTickets} open`} isMobile={isMobile} debugId="chain-side-panel-tickets" onClick={() => onOpenTab({ type: 'tasks' })} />
+        <PanelLink icon="git-branch" label="Changes" isMobile={isMobile} debugId="chain-side-panel-changes" onClick={() => onOpenTab({ type: 'vcs' })} />
+        <PanelLink icon="folder" label="Files" isMobile={isMobile} debugId="chain-side-panel-files" onClick={() => onOpenTab({ type: 'files' })} />
+      </nav>
+    </div>
+  );
+}
+
+function PanelLink({ icon, label, meta, isMobile, debugId, onClick }: { icon: IconName; label: string; meta?: string; isMobile: boolean; debugId: string; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      data-debug-id={debugId}
+      onClick={onClick}
+      className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 text-left text-body-sm text-primary hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'h-8'}`}
+    >
+      <Icon name={icon} size={15} className="text-muted" />
+      {label}
+      {meta ? <span className="ml-auto text-caption text-faint">{meta}</span> : null}
+      <Icon name="chevron-right" size={12} className={`${meta ? 'ml-1' : 'ml-auto'} text-faint`} />
+    </button>
+  );
+}
+
+/** Small count on the overview button: gold when something needs you, blue for agents working. */
+export function OverviewBadgeDot({ badge }: { badge: OverviewBadge }) {
+  if (!badge) return null;
+  return (
+    <span
+      aria-hidden="true"
+      data-debug-id="chain-overview-badge"
+      data-tone={badge.tone}
+      className={`pointer-events-none absolute -right-0.5 -top-0.5 grid h-[15px] min-w-[15px] place-items-center rounded-full px-1 text-[10px] font-semibold leading-none ring-2 ring-canvas ${
+        badge.tone === 'attention' ? 'bg-accent text-accent-fg' : 'bg-info-soft text-info'
+      }`}
+    >
+      {badge.count}
+    </span>
+  );
+}

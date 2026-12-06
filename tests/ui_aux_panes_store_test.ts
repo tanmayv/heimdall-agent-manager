@@ -7,6 +7,7 @@ import {
   FILES_TAB_ID,
   NEW_TAB_ID,
   OVERVIEW_TAB_ID,
+  TASKS_TAB_ID,
   auxTabId,
   auxTabTitle,
   createAuxTab,
@@ -137,8 +138,8 @@ test('the dock open state is global: switching agents keeps it, strips seed lazi
   assert.equal(selectAuxOpen(store.getState()), false, 'A stays closed: no jitter on switch');
 });
 
-test('seeding mirrors Jetski createDefaultPaneState: no tabs, fixed overview active (Files without a chain)', () => {
-  assert.deepEqual(createDefaultAuxPane(true), { tabs: [], activeTabId: OVERVIEW_TAB_ID });
+test('seeding mirrors Jetski createDefaultPaneState: no tabs, fixed Tickets active (Files without a chain)', () => {
+  assert.deepEqual(createDefaultAuxPane(true), { tabs: [], activeTabId: TASKS_TAB_ID });
   assert.deepEqual(createDefaultAuxPane(false), { tabs: [], activeTabId: FILES_TAB_ID });
 
   const store = makeStore();
@@ -146,8 +147,8 @@ test('seeding mirrors Jetski createDefaultPaneState: no tabs, fixed overview act
   store.dispatch(ensureAuxPane({ treeId: B, hasChain: false }));
   const a = selectAuxPane(store.getState(), A)!;
   assert.deepEqual(a.tabs, []);
-  assert.equal(resolveActiveAuxTab(a)!.content.type, 'chainOverview');
-  assert.deepEqual(visibleAuxTabs(a).map((t) => t.id), ['overview'], 'derived overview tab is shown');
+  assert.equal(resolveActiveAuxTab(a)!.content.type, 'tasks');
+  assert.deepEqual(visibleAuxTabs(a).map((t) => t.id), ['tasks'], 'derived Tickets tab is shown');
   assert.equal(resolveActiveAuxTab(selectAuxPane(store.getState(), B))!.content.type, 'files');
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'vcs' } }));
   // ensure is idempotent
@@ -155,18 +156,18 @@ test('seeding mirrors Jetski createDefaultPaneState: no tabs, fixed overview act
   assert.equal(selectAuxPane(store.getState(), A)!.tabs.length, 2);
 });
 
-test('openAuxTab dedupes by content-derived id, materializes the seeded overview and opens the dock', () => {
+test('openAuxTab dedupes by content-derived id, materializes the seeded Tickets tab and opens the dock', () => {
   const store = makeStore();
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'shell', sessionId: 's1' }, hasChain: true }));
   let pane = selectAuxPane(store.getState(), A)!;
-  assert.deepEqual(pane.tabs.map((t) => t.id), ['overview', 'shell__s1']);
+  assert.deepEqual(pane.tabs.map((t) => t.id), ['tasks', 'shell__s1']);
   assert.equal(pane.activeTabId, 'shell__s1');
   assert.equal(selectAuxOpen(store.getState()), true);
 
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'files', path: 'src/a.ts' } }));
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'files', path: 'src/b.ts' } }));
   pane = selectAuxPane(store.getState(), A)!;
-  assert.deepEqual(pane.tabs.map((t) => t.id), ['overview', 'shell__s1', 'files']);
+  assert.deepEqual(pane.tabs.map((t) => t.id), ['tasks', 'shell__s1', 'files']);
   const files = pane.tabs.find((t) => t.id === 'files')!;
   assert.equal(files.content.type === 'files' && files.content.path, 'src/b.ts', 're-open merges params');
 
@@ -183,21 +184,21 @@ test('tab lifecycle: select, new-tab launcher, close neighbours, reorder, params
   store.dispatch(openAuxNewTab({ treeId: A }));
   let pane = selectAuxPane(store.getState(), A)!;
   assert.equal(pane.activeTabId, NEW_TAB_ID);
-  assert.deepEqual(pane.tabs.map((t) => t.id), ['overview'], 'derived overview materialized before the launcher');
+  assert.deepEqual(pane.tabs.map((t) => t.id), ['tasks'], 'derived Tickets materialized before the launcher');
 
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'agentPty', agentInstanceId: 'agent-a' } }));
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'shell', sessionId: 'new' } }));
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'vcs' } }));
   pane = selectAuxPane(store.getState(), A)!;
-  assert.deepEqual(pane.tabs.map((t) => t.id), ['overview', 'pty__agent-a', 'shell__new', 'vcs']);
+  assert.deepEqual(pane.tabs.map((t) => t.id), ['tasks', 'pty__agent-a', 'shell__new', 'vcs']);
 
   store.dispatch(moveAuxTab({ treeId: A, tabId: 'vcs', toIndex: 0 }));
-  assert.deepEqual(selectAuxPane(store.getState(), A)!.tabs.map((t) => t.id), ['vcs', 'overview', 'pty__agent-a', 'shell__new']);
+  assert.deepEqual(selectAuxPane(store.getState(), A)!.tabs.map((t) => t.id), ['vcs', 'tasks', 'pty__agent-a', 'shell__new']);
 
   // Provisional shell rekeyed once bound -> another new shell can coexist.
   store.dispatch(rekeyAuxTab({ treeId: A, tabId: 'shell__new', content: { type: 'shell', sessionId: 's9' } }));
   pane = selectAuxPane(store.getState(), A)!;
-  assert.deepEqual(pane.tabs.map((t) => t.id), ['vcs', 'overview', 'pty__agent-a', 'shell__s9']);
+  assert.deepEqual(pane.tabs.map((t) => t.id), ['vcs', 'tasks', 'pty__agent-a', 'shell__s9']);
   store.dispatch(openAuxTab({ treeId: A, content: { type: 'shell', sessionId: 'new' } }));
   assert.equal(selectAuxPane(store.getState(), A)!.tabs.length, 5);
   // Rekey onto an existing id dedupes.
@@ -214,8 +215,8 @@ test('tab lifecycle: select, new-tab launcher, close neighbours, reorder, params
   assert.ok(selectAuxPane(store.getState(), A)!.tabs.some((t) => t.id === 'pty__agent-a'));
 
   // Close the active tab -> its right neighbour (or left) becomes active.
-  store.dispatch(setActiveAuxTab({ treeId: A, tabId: 'overview' }));
-  store.dispatch(closeAuxTab({ treeId: A, tabId: 'overview' }));
+  store.dispatch(setActiveAuxTab({ treeId: A, tabId: 'tasks' }));
+  store.dispatch(closeAuxTab({ treeId: A, tabId: 'tasks' }));
   assert.equal(selectAuxPane(store.getState(), A)!.activeTabId, 'pty__agent-a');
   for (const t of [...selectAuxPane(store.getState(), A)!.tabs]) {
     store.dispatch(closeAuxTab({ treeId: A, tabId: t.id }));
@@ -235,7 +236,7 @@ test('one open state for every tree; previous agent strips are retained', () => 
   assert.equal(selectAuxOpen(store.getState()), true, 'B does not reset the dock');
   store.dispatch(toggleAuxPane({ treeId: B }));
   assert.equal(selectAuxOpen(store.getState()), false, 'toggling from B closes it everywhere');
-  assert.deepEqual(selectAuxPane(store.getState(), A)!.tabs.map((t) => t.id), ['overview', 'vcs'], 'A strip retained');
+  assert.deepEqual(selectAuxPane(store.getState(), A)!.tabs.map((t) => t.id), ['tasks', 'vcs'], 'A strip retained');
 });
 
 test('hydrate sanitizes persisted aux strips (drops bad tabs, duplicates, smuggled NEW_TAB_ID)', () => {

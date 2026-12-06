@@ -61,6 +61,7 @@ export default {
         warning: { DEFAULT: 'var(--color-warning)', soft: 'var(--color-warning-soft)' },
         danger: { DEFAULT: 'var(--color-danger)', soft: 'var(--color-danger-soft)' },
         info: { DEFAULT: 'var(--color-info)', soft: 'var(--color-info-soft)' },
+        review: { DEFAULT: 'var(--color-review)', soft: 'var(--color-review-soft)' },
         // Neutral: no solid base (neutral text uses `text-muted`), only the soft tint.
         neutral: { soft: 'var(--color-neutral-soft)' },
         focus: 'var(--color-focus-ring)',

@@ -38,7 +38,6 @@ export interface AuxNewTabLauncherProps {
 }
 
 const LAUNCHER_ORDER: AuxTabKind[] = [
-  'chainOverview',
   'files',
   'vcs',
   'tasks',

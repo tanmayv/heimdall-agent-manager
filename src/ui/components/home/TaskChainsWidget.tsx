@@ -23,7 +23,8 @@ function updatedLabel(value: string) {
 }
 function TaskChainCard({ chain }: { chain: ChainListItem }) {
   const counts: ChainProgress = {
-    total: chain.taskCount,
+    // Cancelled tickets do not count toward progress.
+    total: Math.max(0, chain.taskCount - (chain.taskCountsByState?.cancelled ?? 0)),
     done: chain.taskCountsByState?.done ?? chain.completedTaskCount,
     review: chain.taskCountsByState?.in_review ?? 0,
     progress: chain.taskCountsByState?.in_progress ?? 0,

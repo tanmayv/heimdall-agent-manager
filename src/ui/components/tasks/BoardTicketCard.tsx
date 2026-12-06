@@ -1,14 +1,13 @@
 import { DeliveryStatus } from '../workDelivery/DeliveryStatus';
 import React from 'react';
 import { useDispatch } from 'react-redux';
-import { Badge, Button, Icon, IconButton, Menu, StatusPill, Text } from '@ui';
+import { Badge, Button, Icon, IconButton, Menu, StatusDot } from '@ui';
 import type { TaskWire } from '../../api/taskWire';
 import { TASK_STATE_LABELS, TASK_STATE_TONE, holdSummary, normalizeTaskState, reviewLeaseHolders, reviewingSentenceRest, inProgressSentenceRest, taskHold } from './taskV2Types';
 import { TASK_ACTION_LABELS, editLock, getTaskActions, recheckToast, type TaskActionId } from './taskActions';
 import { showToast } from '../../store/toastSlice';
 import { useTaskActions } from './useTaskActions';
 import { VaultText, useDecryptedText } from '../vault/VaultText';
-import { TicketAgentAvatar } from './TicketAgentAvatar';
 import { usePrefersReducedMotion } from './useTicketClock';
 import { HoldReasonDialog } from './HoldReasonDialog';
 import type { TaskEditField } from './TaskEditModal';
@@ -144,6 +143,29 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
   const replacedKey = replacedByTaskId ? keyFor(keys, replacedByTaskId) : '';
 
+  // One line of context per ticket: what it needs, who is on it, or what it waits for.
+  const contextTone: 'muted' | 'danger' | 'warning' = ask === 'agent_down' ? 'danger' : !ask && hold ? 'warning' : 'muted';
+  const contextText = ask
+    ? needsYouContext(task, names)
+    : lease && state !== 'in_review'
+      ? `${holderName || 'An agent'} ${inProgressSentenceRest(lease.phase, lease.waitReason)}`
+      : state === 'in_review'
+        ? `${reviewing.length
+            ? reviewing.map((h) => `${names.instance(h.instanceId) || 'A reviewer'} ${reviewingSentenceRest(h.phase, h.waitReason)}`).join(' · ')
+            : 'Waiting for a reviewer'}${attempt.no > 1 || attempt.exhausted ? ` · ${attempt.label}` : ''}`
+        : hold
+          ? holdSummary(hold, now, names)
+          : upNextContext(task, keys, tasks, names);
+  const showAttempt = Boolean(lease && state !== 'in_review' && !ask);
+  const statusDebugId = !ask && hold && !(lease && state !== 'in_review') && state !== 'in_review' ? `task-card-hold-${id}` : `task-card-status-${id}`;
+  // Delivery only says something once work exists: an open ticket with no work or
+  // an unknown delivery shows nothing rather than a chip that conveys nothing.
+  const delivery = task.delivery_bucket || 'no_work';
+  const showDelivery = state === 'done' || (delivery !== 'no_work' && delivery !== 'unknown');
+  const stateLabel = hold ? 'Held' : TASK_STATE_LABELS[state];
+  const stateTone = hold ? 'warning' : TASK_STATE_TONE[state];
+  const hasExtras = Boolean(reqLine || rework || replacedKey || primary.length > 0);
+
   return (
     <article
       data-debug-id={`task-card-${id}`}
@@ -152,29 +174,56 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
       data-highlight={highlight || undefined}
       aria-label={`${key} ${title}`}
       onClick={() => onOpen(id)}
-      className={`group cursor-pointer rounded-lg border p-3 text-left transition-colors duration-slow hover:border-strong motion-reduce:transition-none sm:p-4 ${highlight ? 'border-info bg-info-soft' : 'border-subtle bg-surface hover:bg-surface-raised'}`}
+      className={`group cursor-pointer rounded-md border px-2 py-1.5 text-left transition-colors duration-slow motion-reduce:transition-none ${
+        highlight
+          ? 'border-info bg-info-soft'
+          : ask
+            ? 'border-strong bg-surface-raised hover:bg-surface-raised'
+            : 'border-transparent hover:bg-surface-raised'
+      }`}
     >
-      <div className="flex min-w-0 items-start gap-2">
-        <span className="mt-px shrink-0 font-mono text-caption text-faint">{key}</span>
-        <button
-          type="button"
-          data-debug-id={`task-card-toggle-${id}`}
-          onClick={(e) => {
-            stop(e);
-            onOpen(id);
-          }}
-          className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-none focus-visible:shadow-focus"
-        >
-          <VaultText value={task.title} fallback="Untitled ticket" className="line-clamp-2 text-title text-primary" />
-        </button>
-        <span className="flex shrink-0 items-center gap-1">
-          <DeliveryStatus status={task.delivery_bucket || 'no_work'} />
+      <div className="flex min-h-8 min-w-0 items-center gap-3">
+        <span className="w-12 shrink-0 font-mono text-caption text-faint">{key}</span>
+        <div className="flex min-w-0 flex-1 flex-col sm:flex-row sm:items-center sm:gap-3">
+          <button
+            type="button"
+            data-debug-id={`task-card-toggle-${id}`}
+            onClick={(e) => {
+              stop(e);
+              onOpen(id);
+            }}
+            className="min-w-0 flex-1 truncate rounded-sm text-left text-body-sm text-primary focus-visible:outline-none focus-visible:shadow-focus"
+            title={title}
+          >
+            <VaultText value={task.title} fallback="Untitled ticket" className="truncate" />
+          </button>
+          <span
+            data-debug-id={statusDebugId}
+            title={contextText}
+            className={`min-w-0 truncate text-caption sm:w-[34%] sm:max-w-[280px] sm:shrink-0 ${
+              contextTone === 'danger' ? 'text-danger' : contextTone === 'warning' ? 'text-warning' : 'text-muted'
+            }`}
+          >
+            {(task.depends_on || []).length > 0 && !ask && !lease && state !== 'in_review' && !hold ? (
+              <Icon name="git-branch" size={11} className="mr-1 inline-block align-[-1px] text-faint" />
+            ) : null}
+            {contextText}
+            {showAttempt ? (
+              attempt.exhausted ? <span className="text-warning"> · {attempt.label} · budget spent</span> : <span className="text-faint"> · {attempt.label}</span>
+            ) : null}
+          </span>
+        </div>
+        <span className="flex shrink-0 items-center gap-1.5">
+          {showDelivery && <DeliveryStatus status={delivery} />}
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (
-            <StatusPill tone={hold ? 'warning' : TASK_STATE_TONE[state]}>{hold ? 'Held' : TASK_STATE_LABELS[state]}</StatusPill>
+            <span className="inline-flex w-[88px] items-center gap-1.5 text-caption text-muted" data-debug-id={`task-card-state-${id}`}>
+              <StatusDot size="sm" tone={stateTone} label={stateLabel} />
+              <span className="truncate">{stateLabel}</span>
+            </span>
           )}
-          {(more.length > 0 || editItems.length > 0) && (
+          {(more.length > 0 || editItems.length > 0) ? (
             <span onClick={stop}>
               <Menu
                 label={`More actions for ${key}`}
@@ -193,95 +242,64 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
                 ))}
               </Menu>
             </span>
+          ) : (
+            <span className="w-7" aria-hidden="true" />
           )}
         </span>
       </div>
 
-      <div className="mt-2 space-y-1.5 pl-0 text-body-sm sm:pl-9">
-        {ask ? (
-          <Text as="p" role="body-sm" tone={ask === 'agent_down' ? 'danger' : 'muted'} data-debug-id={`task-card-status-${id}`}>
-            {needsYouContext(task, names)}
-          </Text>
-        ) : lease && state !== 'in_review' ? (
-          <div data-debug-id={`task-card-status-${id}`} className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="inline-flex min-w-0 items-center gap-2">
-              <TicketAgentAvatar name={holderName || 'Agent'} state={lease.phase === 'waiting' ? 'waiting' : 'working'} />
-              <span className="truncate text-primary">{holderName || 'An agent'} {inProgressSentenceRest(lease.phase, lease.waitReason)}</span>
+      {hasExtras && (
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5 pb-0.5 pl-[60px] text-caption">
+          {reqLine && (
+            <button
+              type="button"
+              data-debug-id={`task-card-requirements-line-${id}`}
+              onClick={(e) => {
+                stop(e);
+                onOpen(id, 'requirement_changes');
+              }}
+              className="inline-flex flex-wrap items-center gap-1.5 rounded-sm text-left text-caption text-info hover:underline focus-visible:outline-none focus-visible:shadow-focus"
+            >
+              <Icon name="clock" size={12} />
+              <span>Requirements changed{reqLine.changedAtMs !== null ? ` ${formatAgo(reqLine.changedAtMs, now)}` : ''}</span>
+              <Badge tone="neutral">Rev {reqLine.revision}</Badge>
+              {reqLine.pendingReaders.length > 0 && (
+                <span>{reqLine.pendingReaders.map((r) => names.instance(r) || 'the worker').join(', ')} reads it next</span>
+              )}
+            </button>
+          )}
+          {rework && <Badge tone="warning" data-debug-id={`task-card-rework-${id}`}>Rework</Badge>}
+          {replacedKey && replacedByTaskId && (
+            <button
+              type="button"
+              data-debug-id={`task-card-replaced-by-${id}`}
+              onClick={(e) => {
+                stop(e);
+                onOpen(replacedByTaskId);
+              }}
+              className="rounded-sm text-caption text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus"
+            >
+              Replaced by {replacedKey}
+            </button>
+          )}
+          {primary.length > 0 && (
+            <span className="flex flex-wrap items-center gap-2" onClick={stop}>
+              {primary.map((action) => (
+                <Button
+                  key={action}
+                  size="sm"
+                  variant={action === 'approve' || action === 'publish' ? 'primary' : 'secondary'}
+                  disabled={actions.busy || (action === 'approve' && rework)}
+                  data-debug-id={`task-action-${action}-${id}`}
+                  onClick={() => void run(action)}
+                >
+                  {TASK_ACTION_LABELS[action]}
+                </Button>
+              ))}
             </span>
-            {attempt.exhausted ? <Badge tone="warning">{attempt.label} · budget spent</Badge> : <span className="text-muted">{attempt.label}</span>}
-          </div>
-        ) : state === 'in_review' ? (
-          <Text as="p" role="body-sm" tone="muted" data-debug-id={`task-card-status-${id}`}>
-            {reviewing.length
-              ? reviewing.map((h) => `${names.instance(h.instanceId) || 'A reviewer'} ${reviewingSentenceRest(h.phase, h.waitReason)}`).join(' · ')
-              : 'Waiting for a reviewer'}
-            {attempt.no > 1 || attempt.exhausted ? ` · ${attempt.label}` : ''}
-          </Text>
-        ) : hold ? (
-          <Text as="p" role="body-sm" tone="warning" data-debug-id={`task-card-hold-${id}`}>
-            {holdSummary(hold, now, names)}
-          </Text>
-        ) : (
-          <Text as="p" role="body-sm" tone="muted" data-debug-id={`task-card-status-${id}`} className="flex items-center gap-1.5">
-            {(task.depends_on || []).length > 0 && <Icon name="git-branch" size={12} className="text-faint" />}
-            {upNextContext(task, keys, tasks, names)}
-          </Text>
-        )}
-
-        {reqLine && (
-          <button
-            type="button"
-            data-debug-id={`task-card-requirements-line-${id}`}
-            onClick={(e) => {
-              stop(e);
-              onOpen(id, 'requirement_changes');
-            }}
-            className="inline-flex flex-wrap items-center gap-1.5 rounded-sm text-left text-caption text-info hover:underline focus-visible:outline-none focus-visible:shadow-focus"
-          >
-            <Icon name="clock" size={12} />
-            <span>Requirements changed{reqLine.changedAtMs !== null ? ` ${formatAgo(reqLine.changedAtMs, now)}` : ''}</span>
-            <Badge tone="neutral">Rev {reqLine.revision}</Badge>
-            {reqLine.pendingReaders.length > 0 && (
-              <span>{reqLine.pendingReaders.map((r) => names.instance(r) || 'the worker').join(', ')} reads it next</span>
-            )}
-          </button>
-        )}
-        {(rework || replacedKey) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {rework && <Badge tone="warning" data-debug-id={`task-card-rework-${id}`}>Rework</Badge>}
-            {replacedKey && replacedByTaskId && (
-              <button
-                type="button"
-                data-debug-id={`task-card-replaced-by-${id}`}
-                onClick={(e) => {
-                  stop(e);
-                  onOpen(replacedByTaskId);
-                }}
-                className="rounded-sm text-caption text-accent hover:underline focus-visible:outline-none focus-visible:shadow-focus"
-              >
-                Replaced by {replacedKey}
-              </button>
-            )}
-          </div>
-        )}
-
-        {primary.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1" onClick={stop}>
-            {primary.map((action) => (
-              <Button
-                key={action}
-                size="sm"
-                variant={action === 'approve' || action === 'publish' ? 'primary' : 'secondary'}
-                disabled={actions.busy || (action === 'approve' && rework)}
-                data-debug-id={`task-action-${action}-${id}`}
-                onClick={() => void run(action)}
-              >
-                {TASK_ACTION_LABELS[action]}
-              </Button>
-            ))}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       <span onClick={stop}>
         <HoldReasonDialog ticketKey={key} open={holdOpen} busy={actions.busy} onHold={actions.hold} onClose={() => setHoldOpen(false)} />
       </span>

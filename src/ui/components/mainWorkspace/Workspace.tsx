@@ -1,4 +1,5 @@
 import { useWindowChrome } from '../../hooks/useWindowChrome';
+import { toggleChainPanel } from '../chat/chainPanelState';
 import { desktopUpdateFrozen, desktopUpdatePreparation } from '../../utils/desktopUpdatePreparation';
 import { flushWorkspaceForDesktopUpdate } from '../../utils/desktopUpdatePersistence';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -444,10 +445,10 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
       disabled={!auxTreeId}
       onClick={toggleAux}
       className={`grid ${chromeIconButtonSizeClass(isMobile)} shrink-0 place-items-center transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-        auxOpen ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-neutral-soft hover:text-primary'
+        auxOpen ? 'bg-neutral-soft text-primary' : 'text-muted hover:bg-neutral-soft hover:text-primary'
       }`}
     >
-      <Icon name="panel-right" size={isMobile ? 20 : 18} />
+      <Icon name="panel-right" size={isMobile ? 20 : 17} />
     </button>
   );
 
@@ -692,11 +693,11 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
     },
     {
       id: 'workspace.toggle-aux-chat-overview',
-      title: 'Toggle Chat overview in auxiliary pane',
+      title: 'Toggle chain overview beside the conversation',
       category: 'Workspace',
       sequence: ['s', 'a', 'c'],
       isEnabled: () => Boolean(auxTreeId && isAgentPaneId(focusedAgentId) && ctx.isResolved && ctx.chainId),
-      run: () => toggleAuxContent({ type: 'chainOverview' }),
+      run: () => toggleChainPanel(isMobile),
     },
     {
       id: 'workspace.toggle-aux-agent-pty',

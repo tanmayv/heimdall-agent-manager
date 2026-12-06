@@ -11,15 +11,18 @@ import { useVoiceRecorder, type VoiceRecorder, type VoiceRecorderEnv } from './u
  * Cancel and Stop; a stopped recording previews in the inline player with Discard and Send.
  * Errors (permission denied, no microphone) show inline until dismissed or retried.
  */
-export function VoiceRecorderPanel({ recorder, debugPrefix: p, sendDisabled = false, onSend }: {
+export function VoiceRecorderPanel({ recorder, debugPrefix: p, sendDisabled = false, onSend, inlineRecording = false }: {
   recorder: VoiceRecorder;
   isMobile: boolean;
   debugPrefix: string;
   sendDisabled?: boolean;
   onSend: () => void;
+  /** The composer shows recording itself (VoiceRecordingControls): no strip while requesting or recording. */
+  inlineRecording?: boolean;
 }) {
   const { phase, error } = recorder;
   if (phase === 'idle' && !error) return null;
+  if (inlineRecording && (phase === 'requesting' || phase === 'recording')) return null;
   return (
     <div data-debug-id={`${p}-voice-recorder`} data-phase={phase}
       className="mb-2 rounded-2xl border border-subtle bg-surface-raised p-2 text-sm text-primary">
@@ -66,6 +69,44 @@ export function VoiceRecorderPanel({ recorder, debugPrefix: p, sendDisabled = fa
   );
 }
 
+const METER_SLOTS = 16;
+
+/**
+ * Recording inside the composer: a small live level meter (recent levels as bars, the rest
+ * as dots), Cancel and Done. Done stops and attaches the recording to the message.
+ */
+export function VoiceRecordingControls({ recorder, debugPrefix: p, onDone, isMobile = false }: {
+  recorder: VoiceRecorder;
+  debugPrefix: string;
+  onDone: () => void;
+  isMobile?: boolean;
+}) {
+  const requesting = recorder.phase === 'requesting';
+  const levels = recorder.amplitudes.slice(-METER_SLOTS);
+  const elapsed = formatAudioTime(recorder.elapsedMs / 1000);
+  const btn = `grid ${isMobile ? 'h-10 w-10' : 'h-8 w-8'} shrink-0 place-items-center rounded-[var(--radius-md)] bg-neutral-soft text-primary hover:bg-surface-raised disabled:opacity-40`;
+  return (
+    <div data-debug-id={`${p}-voice-inline`} data-phase={recorder.phase} className="flex items-center gap-2">
+      <span className="sr-only" role="status">{requesting ? 'Waiting for microphone access' : `Recording ${elapsed}`}</span>
+      <div data-debug-id={`${p}-voice-meter`} aria-hidden="true" title={requesting ? undefined : elapsed}
+        className="mr-1 flex h-5 items-center gap-[3px]">
+        {Array.from({ length: METER_SLOTS }, (_, i) => {
+          const level = levels[i];
+          return level === undefined
+            ? <span key={i} className="h-[2px] w-[2px] rounded-full bg-faint" />
+            : <span key={i} className="w-[2px] rounded-full bg-muted" style={{ height: `${Math.max(4, Math.min(1, level) * 18)}px` }} />;
+        })}
+      </div>
+      <button type="button" data-debug-id={`${p}-voice-cancel`} aria-label={requesting ? 'Cancel microphone access' : 'Cancel recording'} onClick={recorder.cancel} className={btn}>
+        <Icon name="close" size={16} />
+      </button>
+      <button type="button" data-debug-id={`${p}-voice-done`} aria-label="Finish recording" disabled={requesting} onClick={onDone} className={btn}>
+        <Icon name="check" size={16} />
+      </button>
+    </div>
+  );
+}
+
 /**
  * Glue between the recorder and a composer's attachment flow: Send uploads the recording as
  * an `audio` artifact through the composer's own `uploadAttachment` and, once that upload
@@ -100,9 +141,31 @@ export function useVoiceMessage({ attachments, uploadAttachment, onReadyToSend, 
     void uploadAttachment(file, localId);
   }
 
+  // Done (inline recording): stop, then attach the recording to the message without sending.
+  const [finishing, setFinishing] = useState(false);
+  useEffect(() => {
+    if (!finishing || recorder.phase !== 'preview') return;
+    setFinishing(false);
+    const file = recorder.take();
+    if (file) void uploadAttachment(file, `voice_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [finishing, recorder.phase]);
+  useEffect(() => {
+    if (finishing && recorder.phase === 'idle') setFinishing(false);
+  }, [finishing, recorder.phase]);
+
+  function finish() {
+    if (recorder.phase !== 'recording') return;
+    setFinishing(true);
+    recorder.stop();
+  }
+
   return {
     recorder,
     send,
+    finish,
+    /** Done was pressed: the stopped recording is about to attach (no preview strip meanwhile). */
+    finishing,
     /** Recording, previewing or uploading-to-send: keeps a morphing composer open. */
     active: recorder.phase !== 'idle' || Boolean(pendingId),
   };
