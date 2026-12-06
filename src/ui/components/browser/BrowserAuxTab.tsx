@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Badge, Button, Icon, IconButton, Spinner, Text } from '@ui';
 import { useAuxTabActions, type AuxTabAction } from '../auxiliary/auxTabActions';
+import { SharedTabSecureForms } from '../chat/SecureForm';
 import { useStreamControl } from '../streams/useStreamControl.ts';
 import {
   BrowserApiError,
@@ -84,6 +85,11 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
   const [addressError, setAddressError] = useState('');
   const takeFocus = useRef<boolean | undefined>(undefined);
   const wasActive = useRef(false);
+  // Each time the viewer is live again, recheck the agent's pending secure forms.
+  const [formRefresh, setFormRefresh] = useState(0);
+  useEffect(() => {
+    if (status === 'live') setFormRefresh((n) => n + 1);
+  }, [status]);
 
   // The URL bar shows the page's address unless the person is typing in it.
   useEffect(() => {
@@ -305,6 +311,8 @@ function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: B
             <Text role="caption" tone="muted">You have control. Press Esc to release. Use secure forms for passwords.</Text>
           </div>
         ) : null}
+        {/* An agent's shared tab: its secure forms (passwords) are filled in here, never typed into the page. */}
+        {session.instance && status !== 'ended' ? <SharedTabSecureForms sessionId={sessionId} reconnect={formRefresh} /> : null}
       </div>
     </div>
   );

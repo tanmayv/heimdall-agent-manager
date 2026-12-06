@@ -1,23 +1,23 @@
-// Stream piece wire contract (src/contracts/stream.odin), shared by tab streams
-// (wire kind 0x04) and shared-browser frames (BROWSER_WIRE_KIND_FRAME, 0x06).
+import { BROWSER_MAX_FRAME_BYTES, BROWSER_WIRE_KIND_FRAME } from './browserProtocol.ts';
+
+// Frame pieces from the Hub: the piece layout of src/contracts/stream.odin
+// (Stream_Piece) under BROWSER_WIRE_KIND_FRAME (0x06), with the session ID in
+// the ID slot. A JPEG frame arrives as pieces of at most 12 KiB.
 const ID_BYTES = 32;
 const PIECE_HEADER = 4 + ID_BYTES + 13;
 const PIECE_LIMIT = 12 * 1024;
 const JPEG_MIME = 'image/jpeg';
 
-export const STREAM_WIRE_KIND_PIECE = 4;
-export const STREAM_FRAME_LIMIT = 1_000_000;
-
 export type AssembledFrame = { seq: bigint; frame: Blob };
 
 /**
- * Reassembles JPEG frames from wire pieces for one stream or browser session.
+ * Reassembles JPEG frames from wire pieces for one browser session.
  * Returns a frame once its last piece arrives; never returns a frame older than
  * the newest one already returned.
  */
 export function createFramePieceAssembler(
   id: string,
-  { kind = STREAM_WIRE_KIND_PIECE, frameLimit = STREAM_FRAME_LIMIT }: { kind?: number; frameLimit?: number } = {},
+  { kind = BROWSER_WIRE_KIND_FRAME, frameLimit = BROWSER_MAX_FRAME_BYTES }: { kind?: number; frameLimit?: number } = {},
 ) {
   let pending: { seq: bigint; count: number; parts: Uint8Array<ArrayBuffer>[]; bytes: number } | undefined;
   let latest: bigint | undefined;
@@ -55,10 +55,4 @@ export function createFramePieceAssembler(
     pending = undefined;
     return { seq, frame };
   };
-}
-
-/** Tab-stream assembler: returns only the frame. */
-export function createFrameAssembler(streamId: string) {
-  const assemble = createFramePieceAssembler(streamId);
-  return (wire: ArrayBuffer): Blob | undefined => assemble(wire)?.frame;
 }

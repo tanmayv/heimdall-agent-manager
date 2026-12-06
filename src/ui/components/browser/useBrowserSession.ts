@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
-import { createFramePieceAssembler } from '../streams/streamFrames.ts';
+import { createFramePieceAssembler } from './browserFrames.ts';
 import { isContinuousInput, type StreamInputEvent } from '../streams/streamInput.ts';
 import { BrowserApiError, browserViewUrl, getBrowserSession } from './browserApi.ts';
 import {

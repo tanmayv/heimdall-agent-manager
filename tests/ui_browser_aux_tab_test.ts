@@ -26,7 +26,7 @@ import {
   normalizeBrowserUrl,
   viewportForBox,
 } from '../src/ui/components/browser/browserProtocol.ts';
-import { createFramePieceAssembler } from '../src/ui/components/streams/streamFrames.ts';
+import { createFramePieceAssembler } from '../src/ui/components/browser/browserFrames.ts';
 
 const SID = '0123456789abcdef0123456789abcdef';
 const SID2 = 'fedcba9876543210fedcba9876543210';
@@ -225,6 +225,16 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(status
 
 const settle = () => React.act(async () => { for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve)); });
 
+// The app renders every aux tab inside its Redux store; the Browser tab reads
+// the vault owner from it for an agent session's secure forms.
+async function appProvider() {
+  const { Provider } = await import('react-redux');
+  const { configureStore } = await import('@reduxjs/toolkit');
+  const { default: deviceVault } = await import('../src/ui/store/deviceVaultSlice.ts');
+  const store = configureStore({ reducer: { deviceVault } });
+  return (child: React.ReactElement) => React.createElement(Provider, { store }, child);
+}
+
 function pointer(dom: any, node: Element, type: string, x: number, y: number) {
   const event = new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1 });
   Object.assign(event, { pointerId: 1, isPrimary: true, pointerType: 'mouse' });
@@ -246,13 +256,14 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
     };
     const { createRoot } = await import('react-dom/client');
     const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
     const titles: string[] = [];
     const root = createRoot(dom.window.document.getElementById('root')!);
     const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
     try {
-      await React.act(async () => root.render(React.createElement(BrowserAuxTab, {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
         sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: (title: string) => titles.push(title),
-      })));
+      }))));
       await settle();
       assert.ok(q('browser-state-connecting'), 'connecting state before frames');
       const socket = FakeSocket.instances.at(-1)!;
@@ -370,10 +381,11 @@ test('closing the tab closes its viewer socket and nothing more is sent', async 
     };
     const { createRoot } = await import('react-dom/client');
     const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
     const root = createRoot(dom.window.document.getElementById('root')!);
-    await React.act(async () => root.render(React.createElement(BrowserAuxTab, {
+    await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
       sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
-    })));
+    }))));
     await settle();
     const socket = FakeSocket.instances.at(-1)!;
     await React.act(async () => {
@@ -422,13 +434,14 @@ test('the picker lists usable bridges and open pages and opens a session with a 
     };
     const { createRoot } = await import('react-dom/client');
     const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
     const bound: unknown[][] = [];
     const root = createRoot(dom.window.document.getElementById('root')!);
     const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
     try {
-      await React.act(async () => root.render(React.createElement(BrowserAuxTab, {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
         onBindSession: (...args: unknown[]) => bound.push(args), onReset: () => {}, onTitle: () => {},
-      })));
+      }))));
       await settle();
       assert.ok(q('browser-picker-bridge-brg_1'));
       assert.equal(q('browser-picker-bridge-brg_old'), null, 'bridges without browser sessions are not offered');

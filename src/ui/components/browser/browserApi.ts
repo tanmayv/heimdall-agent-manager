@@ -19,6 +19,15 @@ export type BrowserSession = {
   viewers: number;
 };
 
+/**
+ * Pending secure forms of the agent sharing a session's tab (the Hub's
+ * GET /api/v1/browser/sessions/{id}/secure-forms). Fetched by the secure-form
+ * code, which sends its own owner header.
+ */
+export function browserSecureFormsPath(sessionId: string): string {
+  return `/api/v1/browser/sessions/${sessionId}/secure-forms`;
+}
+
 export class BrowserApiError extends Error {
   readonly status: number;
   /** The bridge or Hub code the message starts with (limit, bridge_offline, ...), when present. */

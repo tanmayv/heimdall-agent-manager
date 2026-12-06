@@ -15,6 +15,7 @@ import lightLogo from '../../../../assets/brand/logos/ninjy-icon-light-gold.png'
 
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { closeViewer } from '../../utils/viewerBack';
+import { browserSecureFormsPath } from '../browser/browserApi.ts';
 import ViewerHeader from '../ViewerHeader';
 
 const path = '/api/v1/secure-forms';
@@ -474,15 +475,20 @@ function LinkedSecureForm({ owner, id }: { owner: string; id: string }) {
 }
 
 
-export function StreamSecureForms({ streamId, reconnect }: { streamId: string; reconnect: number }) {
+/**
+ * Pending secure forms of the agent whose tab a shared browser session shows
+ * (a tab shared with `ham-ctl stream share`), over the session. `reconnect`
+ * changes when the viewer reconnects, so the list is refreshed.
+ */
+export function SharedTabSecureForms({ sessionId, reconnect }: { sessionId: string; reconnect: number }) {
   const owner = useSelector((state: ReturnType<typeof store.getState>) => state.deviceVault.userId);
   const stale = useSelector((state: ReturnType<typeof store.getState>) => state.deviceVault.staleHead);
   const vault = useSyncExternalStore(subscribeKeyringSession, keyringGeneration);
-  if (!owner || stale || !getKeyringSession() || !/^[0-9a-f]{32}$/.test(streamId)) return null;
-  return <StreamSecureFormsForOwner key={owner + ':' + streamId + ':' + vault} {...{ owner, streamId, reconnect }} />;
+  if (!owner || stale || !getKeyringSession() || !/^[0-9a-f]{32}$/.test(sessionId)) return null;
+  return <SharedTabSecureFormsForOwner key={owner + ':' + sessionId + ':' + vault} {...{ owner, sessionId, reconnect }} />;
 }
 
-function StreamSecureFormsForOwner({ owner, streamId, reconnect }: { owner: string; streamId: string; reconnect: number }) {
+function SharedTabSecureFormsForOwner({ owner, sessionId, reconnect }: { owner: string; sessionId: string; reconnect: number }) {
   const [cards, setCards] = useState<Card[]>([]);
   const controller = useRef<AbortController | null>(null);
   const decided = useRef(new Set<string>());
@@ -504,7 +510,7 @@ function StreamSecureFormsForOwner({ owner, streamId, reconnect }: { owner: stri
       inFlight = true;
       try {
         const scope = await request<{ instance: string; bridge: string; forms: FormView[] }>(
-          '', owner, abort.signal, undefined, '/api/v1/streams/' + streamId + '/secure-forms');
+          '', owner, abort.signal, undefined, browserSecureFormsPath(sessionId));
         if (!scope.instance || !scope.bridge || !Array.isArray(scope.forms)) throw new Error(blocked);
         const { entries } = await verifyViews(scope.forms, owner, undefined, undefined, scope);
         if (abort.signal.aborted) return;
@@ -540,7 +546,7 @@ function StreamSecureFormsForOwner({ owner, streamId, reconnect }: { owner: stri
       window.removeEventListener(secureFormChanged, reload);
       window.removeEventListener(USER_WS_RESYNC_EVENT, reload);
     };
-  }, [owner, streamId]);
+  }, [owner, sessionId]);
 
   useEffect(() => { refreshNow.current(); }, [reconnect]);
 

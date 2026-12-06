@@ -66,7 +66,6 @@ import {
   isAgentConversationRoute,
 } from './shellChrome';
 import { useWindowChrome } from '../../hooks/useWindowChrome';
-import { closeViewer } from '../../utils/viewerBack';
 import { artifactIdFromPath, closeArtifactPage, handleArtifactPageLink } from '../../utils/artifactPage';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
 import { setApprovalPageOpener } from '../../bridge/desktopBridgeSession';
@@ -120,7 +119,7 @@ const BotChatPage = lazy(() => import('../bots/BotChatPage'));
 const NewConversationPage = lazy(() => import('../chat/NewConversationPage'));
 const DeviceApprovalPage = lazy(() => import('../devices/DeviceApprovalPage'));
 const SecureFormLinkPage = lazy(() => import('../chat/SecureForm').then((module) => ({ default: module.SecureFormLinkPage })));
-const StreamViewerPage = lazy(() => import('../streams/StreamViewerPage'));
+const SharedTabLinkPage = lazy(() => import('../browser/SharedTabLink'));
 const SetupWizardPage = lazy(() => import('../setup/SetupWizardPage'));
 const McpConsentPage = lazy(() => import('../devices/McpConsentPage'));
 const DevicesPanel = lazy(() => import('../settings/DevicesPanel'));
@@ -1957,13 +1956,14 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
     );
   }
 
+  // Shared-tab links (`ham-ctl stream share`) open the agent's conversation
+  // with the shared browser session in a Browser tab of the side panel.
   if (path.startsWith('/streams/')) {
-    const streamId = path.slice('/streams/'.length);
+    const sessionId = path.slice('/streams/'.length);
     return (
       <main className="window-gate-pad fixed inset-x-0 top-0 app-viewport-height w-full overflow-hidden bg-canvas text-primary">
-        <Suspense fallback={<div className="grid h-full place-items-center"><Spinner size="lg" label="Connecting" /></div>}>
-          <StreamViewerPage key={streamId} streamId={streamId} onBack={() => closeViewer()}
-            onSwitch={id => { window.location.hash = buildRouteHash('/streams/' + id, ''); }} />
+        <Suspense fallback={<div className="grid h-full place-items-center"><Spinner size="lg" label="Opening the shared tab" /></div>}>
+          <SharedTabLinkPage key={sessionId} sessionId={sessionId} />
         </Suspense>
       </main>
     );
