@@ -37,7 +37,9 @@ test_browser_messages_round_trip :: proc(t: ^testing.T) {
 		Browser_History{TEST_BROWSER_ID, "cmd_3", BROWSER_HISTORY_FORWARD},
 		Browser_History{TEST_BROWSER_ID, "cmd_3", BROWSER_HISTORY_RELOAD},
 		Browser_Close{TEST_BROWSER_ID, "cmd_4"},
-		Browser_Attach{TEST_BROWSER_ID},
+		Browser_Attach{TEST_BROWSER_ID, 0, 0},
+		Browser_Attach{TEST_BROWSER_ID, 390, 844},
+		Browser_Attach{TEST_BROWSER_ID, BROWSER_MAX_ATTACH_DIMENSION, BROWSER_MAX_ATTACH_DIMENSION},
 		Browser_Detach{TEST_BROWSER_ID},
 		Browser_Frame_Ack{TEST_BROWSER_ID, 1},
 		Browser_Frame_Ack{TEST_BROWSER_ID, BROWSER_MAX_FRAME_SEQ},
@@ -77,6 +79,8 @@ test_browser_encode_rejects_invalid :: proc(t: ^testing.T) {
 		Browser_Navigate{TEST_BROWSER_ID, "cmd", "https://example.com/é"},
 		Browser_History{TEST_BROWSER_ID, "cmd", "home"},
 		Browser_Frame_Ack{TEST_BROWSER_ID, 0},
+		Browser_Attach{TEST_BROWSER_ID, -1, 0},
+		Browser_Attach{TEST_BROWSER_ID, 0, BROWSER_MAX_ATTACH_DIMENSION + 1},
 		Browser_Frame_Ack{TEST_BROWSER_ID, BROWSER_MAX_FRAME_SEQ + 1},
 		Browser_Control{TEST_BROWSER_ID, {BROWSER_HOLDER_NONE, ""}, BROWSER_CONTROL_TAKE},
 		Browser_Control{TEST_BROWSER_ID, {BROWSER_HOLDER_VIEWER, ""}, BROWSER_CONTROL_TAKE},
@@ -138,6 +142,11 @@ test_browser_decode_rejects_invalid_shapes :: proc(t: ^testing.T) {
 		`{"type":"browser_input","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","viewer":"v","events":[{"kind":"text","text":"a","text":"b"}]}}`,
 		`{"type":"browser_input","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","viewer":"v","events":[{"kind":"pointer","action":"tap","button":0,"x":0,"y":0}]}}`,
 		`{"type":"browser_session_ended","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","reason":"stopped"}}`,
+		`{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef"}}`,
+		`{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","max_width":800}}`,
+		`{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","max_width":800.5,"max_height":600}}`,
+		`{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","max_width":"800","max_height":600}}`,
+		`{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","max_width":800,"max_height":600,"max_height":700}}`,
 	}
 	for raw in bad {
 		_, ok := browser_decode(raw)
@@ -204,4 +213,24 @@ test_browser_frame_piece_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, browser_encode_frame_piece(piece, context.temp_allocator) == nil)
 	piece.frame_seq = u64(BROWSER_MAX_FRAME_SEQ) + 1
 	testing.expect(t, browser_encode_frame_piece(piece, context.temp_allocator) == nil)
+}
+
+@(test)
+test_browser_frame_size_clamps :: proc(t: ^testing.T) {
+	cases := [?][4]int{
+		{0, 0, BROWSER_DEFAULT_WIDTH, BROWSER_DEFAULT_HEIGHT},
+		{390, 844, 390, 844},
+		{1, 10, BROWSER_MIN_FRAME_DIMENSION, BROWSER_MIN_FRAME_DIMENSION},
+		{3840, 2160, BROWSER_MAX_WIDTH, BROWSER_MAX_HEIGHT},
+		{0, 600, BROWSER_DEFAULT_WIDTH, 600},
+		{BROWSER_MAX_ATTACH_DIMENSION, 0, BROWSER_MAX_WIDTH, BROWSER_DEFAULT_HEIGHT},
+	}
+	for c in cases {
+		w, h := browser_frame_size(c[0], c[1])
+		testing.expectf(t, w == c[2] && h == c[3], "%v -> %dx%d", c, w, h)
+	}
+	raw := `{"type":"browser_attach","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","max_width":1024,"max_height":768}}`
+	message, ok := browser_decode(raw)
+	attach, is_attach := message.(Browser_Attach)
+	testing.expect(t, ok && is_attach && attach.max_width == 1024 && attach.max_height == 768)
 }

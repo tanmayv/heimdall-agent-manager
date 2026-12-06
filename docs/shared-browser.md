@@ -92,7 +92,8 @@ at 8 KiB (`browser_input` at 200 KiB).
 | `browser_navigate` | `session_id, command_id, url` | |
 | `browser_history` | `session_id, command_id, action` | `back`, `forward` or `reload` |
 | `browser_close` | `session_id, command_id` | closes the tab |
-| `browser_attach` / `browser_detach` | `session_id` | first viewer connected / last viewer left; frames flow only while attached |
+| `browser_attach` | `session_id, max_width, max_height` | a viewer joined or the viewers changed; the size is the largest viewer viewport in device pixels (0 for the default 1280x800, clamped to 1920x1200); frames flow only while attached |
+| `browser_detach` | `session_id` | last viewer left or every viewer is hidden; frames stop |
 | `browser_frame_ack` | `session_id, frame_seq` | viewer has drawn that frame |
 | `browser_control` | `session_id, holder {kind, id}, action` | `kind` is `viewer` or `agent`; `action` is `take` or `release` |
 | `browser_input` | `session_id, viewer, events[]` | events are the stream input events (pointer, wheel, key, text) with normalized coordinates |
@@ -127,8 +128,34 @@ Frames are binary messages in the stream piece layout (`Stream_Piece`) under
 wire kind `BROWSER_WIRE_KIND_FRAME` (`0x06`), with the session ID in the ID
 slot. A JPEG frame is split into pieces of at most 12 KiB. `frame_seq` starts
 at 1 and increases by one per frame, up to 2^53 - 1 so it stays exact in
-JavaScript. The bridge keeps at most `BROWSER_MAX_FRAMES_IN_FLIGHT` (2)
-unacknowledged frames per session and stays within 30 fps and 4 MB/s.
+JavaScript.
+
+The screencast is ack-paced. The bridge sends a frame only when the previous
+one is acknowledged (`BROWSER_MAX_FRAMES_IN_FLIGHT` is 1) and at least 33 ms
+after the last one, so a viewer that keeps up sees up to 30 fps and a slow one
+gets fewer frames. Only the newest captured frame waits to be sent; older ones
+are replaced. There is no bytes-per-second cap; one frame is at most
+`BROWSER_MAX_FRAME_BYTES` and larger frames are dropped. A frame whose CDP
+message exceeds `STREAM_MAX_CDP_MESSAGE_BYTES` (a JPEG over about 1.45 MB)
+still ends the session with `source_error`, because the CDP reader cannot yet
+skip an oversize message. An ack missing for a second counts the frame as
+lost, so a dropped ack never stalls the session.
+
+While the page scrolls or moves, frames use reduced size and JPEG quality.
+When no new frame has arrived for 300 ms, the bridge restarts the screencast
+at full size and quality; its first frame is the still. The screencast scales
+frames itself, so taking the still does not repaint the page (a downscaled
+screenshot would, and its repaint looked like new motion), and a settled page
+stays quiet. Any later frame, even one that keeps the scroll position (a
+checkbox, a menu), is a real change: it is sent at once and the screencast
+returns to motion settings, so a new still follows once the page settles. Frame size follows the viewport in `browser_attach`.
+
+The Hub reassembles frames and gives each viewer a queue of at most two
+frames, dropping the oldest, so a slow viewer never builds a backlog. A frame
+the Hub discards (broken pieces, oversize, no viewers) is acknowledged on the
+viewers' behalf. When a bridge re-announces a session that still has viewers,
+the Hub sends `browser_attach` again, because the bridge forgets its viewers
+with the Hub connection.
 
 Acknowledgements are cumulative: `browser_frame_ack` with `frame_seq` N
 acknowledges every frame up to N. The Hub aggregates its viewers and forwards
@@ -165,9 +192,12 @@ The bridge dispatches viewer input only from the viewer that holds control
 
 The bridge implements open, navigate, history, reload, close, tab state,
 announce, results, session end and closing the tab of a failed session.
-Attach/detach, frame acks, control (including `browser_control_state` on
+It also streams ack-paced frames while attached, with adaptive quality. The
+Hub relays frames and acks (`hub/service/browser`, wired in
+`transport/http/browser_frames.odin`); the viewer WebSocket that calls it is
+part of the Hub session API. Control (including `browser_control_state` on
 reconnect and the holder resets above) and viewer input are decoded and
-accepted, and are wired by the follow-up frame, control and Hub work, which
+accepted, and are wired by the follow-up control and Hub work, which
 extend the bridge through these contracts.
 
 ## Tests

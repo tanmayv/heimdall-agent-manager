@@ -955,6 +955,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	bridge_runtime_service.runtime_command_cache_destroy(&graph.bridge_runtime_registry)
 	http.secure_form_routing_destroy(&graph.bridge_handlers.secure_forms)
 	http.stream_routing_destroy(&graph.bridge_handlers)
+	http.browser_frames_destroy(&graph.bridge_handlers)
 	http.router_free(&graph.router)
 	http.user_ws_ticket_store_free(&graph.user_handlers.ws_tickets)
 	http.voice_handlers_destroy(&graph.voice_handlers)
