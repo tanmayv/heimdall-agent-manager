@@ -51,6 +51,7 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	switch resource {
 	case "voice": ctl_agent_voice(endpoint, token, rest, args); return
 	case "stream": ctl_stream(endpoint, token, rest, args); return
+	case "browser": ctl_browser(endpoint, token, args); return
 	case "automations": ctl_v2_automations(endpoint, token, rest, args); return
 	case "context":       ctl_agentmode_context(endpoint, token, args); return
 	case "start-success": ctl_agent_call(endpoint, token, "agent.start_success", "{}"); return
@@ -2094,6 +2095,7 @@ print_agent_help :: proc(cmd: []string) {
 		fmt.println("ham-ctl voice transfer <instance-id|name> --summary <text>")
 		fmt.println("ham-ctl voice transfer --back --summary <text>")
 	case "stream": ctl_stream_usage()
+	case "browser": ctl_browser_usage()
 	case "secure-form":
 		fmt.println("ham-ctl secure-form run --form <form.json> --script <absolute-path> [--timeout 180] [--execution-timeout 60]")
 		fmt.println("ham-ctl secure-form retry --request <request-id> --after-attempt <number>")

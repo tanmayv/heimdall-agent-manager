@@ -400,6 +400,14 @@ Browser_Session :: struct {
 	// it; closing the session only detaches. run_count pins the sharing run.
 	adopted: bool,
 	run_count: int,
+	// Opened by an agent with `ham-ctl browser open` (browser_agent.odin): the
+	// tab is the session's own, and the session ends when that run stops.
+	agent_opened: bool,
+	// The browser endpoint the worker attached to, for agent browser commands
+	// (browser_agent.odin), which open their own connection to the tab. Set
+	// once the browser is verified; cdp_profile is heap-owned. Under browser_mu.
+	cdp_port: u16,
+	cdp_profile: string,
 }
 
 browser_mu: sync.Mutex
@@ -432,6 +440,7 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.state.url, runtime.heap_allocator())
 	delete(s.state.title, runtime.heap_allocator())
 	delete(s.target, runtime.heap_allocator())
+	delete(s.cdp_profile, runtime.heap_allocator())
 	browser_control_destroy(&s.control)
 	browser_pacer_destroy(&s.pacer)
 	free(s, runtime.heap_allocator())
@@ -594,8 +603,9 @@ browser_share_open :: proc(id, owner, instance: string, run_count: int, target: 
 	return nil
 }
 
-// Ends an adopted session without closing its tab. reason (a static string,
-// like every end reason) is what the Hub and viewers see.
+// Ends a session from the bridge side: an adopted session detaches and keeps
+// its tab; any other session closes its tab. reason (a static string, like
+// every end reason) is what the Hub and viewers see.
 browser_share_end_locked :: proc(s: ^Browser_Session, reason: string) {
 	if s.ended || s.end_reason != "" do return
 	s.end_reason = reason
@@ -1110,6 +1120,9 @@ browser_session_worker :: proc(data: rawptr) {
 	defer httpc.websocket_close(&conn)
 	w.conn = &conn
 	port = used_port
+	sync.mutex_lock(&browser_mu)
+	s.cdp_port, s.cdp_profile = port, browser_clone(profile)
+	sync.mutex_unlock(&browser_mu)
 	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
