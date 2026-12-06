@@ -56,6 +56,8 @@ export interface TaskChainSelectorModalProps {
    */
   onSelectChain?: (chain: { chainId: string; coordinatorAgentInstanceId?: string }) => void;
   chainGroups?: ChainProjectGroup[];
+  /** `sheet`: slides up from the bottom (phones); the search box waits for a tap so the keyboard stays down. */
+  presentation?: 'dialog' | 'sheet';
 }
 
 export function TaskChainSelectorModal({
@@ -65,7 +67,9 @@ export function TaskChainSelectorModal({
   onNavigate,
   onSelectChain,
   chainGroups: chainGroupsProp,
+  presentation = 'dialog',
 }: TaskChainSelectorModalProps) {
+  const sheet = presentation === 'sheet';
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
@@ -244,7 +248,8 @@ export function TaskChainSelectorModal({
     }
 
     const timer = setTimeout(() => {
-      inputRef.current?.focus();
+      if (sheet) panelRef.current?.focus();
+      else inputRef.current?.focus();
       const el = listRef.current?.querySelector(`[data-chain-index="${initialIndex}"]`) as HTMLElement | null;
       if (el) {
         el.scrollIntoView({ block: 'nearest' });
@@ -252,7 +257,7 @@ export function TaskChainSelectorModal({
     }, 0);
 
     return () => clearTimeout(timer);
-  }, [open, currentChainId, allChains.length]);
+  }, [open, currentChainId, allChains.length, sheet]);
 
   // Scroll active item into view during keyboard navigation
   useEffect(() => {
@@ -331,7 +336,10 @@ export function TaskChainSelectorModal({
     <div
       data-debug-id="task-chain-selector-modal"
       role="presentation"
-      className="fixed inset-x-0 top-0 app-viewport-height z-modal flex items-start justify-center bg-surface-overlay/80 px-2 pt-[max(env(safe-area-inset-top),0.5rem)] backdrop-blur-sm sm:px-4 sm:pt-[calc(var(--app-viewport-height)*0.12)]"
+      data-presentation={presentation}
+      className={sheet
+        ? 'fixed inset-x-0 top-0 app-viewport-height z-modal flex items-end bg-scrim animate-fade-in'
+        : 'fixed inset-x-0 top-0 app-viewport-height z-modal flex items-start justify-center bg-surface-overlay/80 px-2 pt-[max(env(safe-area-inset-top),0.5rem)] backdrop-blur-sm sm:px-4 sm:pt-[calc(var(--app-viewport-height)*0.12)]'}
       onClick={onClose}
     >
       <div
@@ -341,9 +349,12 @@ export function TaskChainSelectorModal({
         aria-modal="true"
         aria-label="Select task chain"
         data-debug-id="task-chain-selector-panel"
-        className="flex max-h-[calc(var(--app-viewport-height)-1rem)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-subtle bg-surface-overlay shadow-overlay outline-none sm:max-h-[calc(var(--app-viewport-height)*0.7)]"
+        className={sheet
+          ? 'flex max-h-[calc(var(--app-viewport-height)*0.85)] w-full flex-col overflow-hidden rounded-t-[var(--radius-xl)] border-t border-subtle bg-surface-overlay pb-[env(safe-area-inset-bottom)] shadow-overlay outline-none animate-sheet-in'
+          : 'flex max-h-[calc(var(--app-viewport-height)-1rem)] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-subtle bg-surface-overlay shadow-overlay outline-none sm:max-h-[calc(var(--app-viewport-height)*0.7)]'}
         onClick={(e) => e.stopPropagation()}
       >
+        {sheet ? <span aria-hidden="true" className="mx-auto mb-1 mt-2 block h-1 w-9 flex-none rounded-[var(--radius-pill)] bg-strong" /> : null}
         <div className="flex items-center gap-3 border-b border-subtle px-4 py-3">
           <span aria-hidden="true" className="text-muted">
             <Icon name="search" size={16} />
@@ -369,7 +380,7 @@ export function TaskChainSelectorModal({
             autoComplete="off"
             spellCheck={false}
           />
-          <kbd className="rounded border border-subtle bg-neutral-soft px-1.5 py-0.5 text-[10px] text-muted">esc</kbd>
+          {sheet ? null : <kbd className="rounded border border-subtle bg-neutral-soft px-1.5 py-0.5 text-[10px] text-muted">esc</kbd>}
         </div>
 
         <div

@@ -1,4 +1,4 @@
-import { CallButton, CallStrip } from '../voice/CallControls';
+import { CallButton, CallMenuItem, CallStrip } from '../voice/CallControls';
 import { ChainSidePanel, OverviewBadgeDot, useChainPanelData } from '../chat/ChainSidePanel';
 import { setChainPanelOpen, showChainPanelForChain, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
 import { overviewButtonLabel } from '../chat/chainPanelModel';
@@ -1275,6 +1275,8 @@ export function AgentChatPane({
   // share a persona or an encrypted conversation title.
   const callRecipientName = [instanceQuery.currentData?.instance?.display_name?.trim(), agentBreadcrumbLabel, agentDisplayName]
     .find(label => label && !isVaultArmored(label)) || agentInstanceId;
+  const callTarget = { agentId: agentInstanceId, conversationId, name: callRecipientName,
+    href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined };
   // Agent settings subtitle: "<agent> #<n>" (the instance's numbered display name).
   const agentInstanceLabel =
     chainMemberTitle || String(instance?.display_name || '').trim() || agentDisplayName || agentId;
@@ -1415,6 +1417,8 @@ export function AgentChatPane({
   // works is the runtime's declared capability (send-now `send_now`): `members` sends the
   // turn-held rows (ACP); `notice` (PTY) asks the agent to read its unread messages now.
   const acpConversation = runtimeTransportTraits(instance?.runtime_transport).structuredChat;
+  const callBlockedReason = writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
+    !acpConversation ? 'Calls require an ACP agent.' : undefined);
   const hasAcpDelivery = useMemo(() => chatMessages.some((m) => m.acpDelivery), [chatMessages]);
   const sendNowQuery = useFetchSendNowStateQuery({ conversationId }, { skip: !conversationId });
   const sendNowKind = sendNowQuery.data?.sendNow ?? '';
@@ -2858,22 +2862,50 @@ export function AgentChatPane({
               </button>
             </div>
           ) : (
+            isMobile ? (
+              // Phone: one 44px target. The chain title gets the first line; the
+              // project and agent sit under it. Tapping opens the chain picker as
+              // a bottom sheet; the agent switcher is desktop-only.
+              <button
+                type="button"
+                data-debug-id="conversation-thread-title"
+                data-pane-crumb
+                aria-label="Select task chain"
+                onClick={() => {
+                  setChainSelectorPlacement('replace');
+                  setChainSelectorOpen(true);
+                }}
+                className="flex min-h-11 min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 text-left active:bg-neutral-soft"
+              >
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-[15px] font-semibold leading-5 text-primary">
+                    <VaultText value={chainTitle || title} as="span" />
+                  </span>
+                  <span data-debug-id="conversation-thread-subtitle" className="flex min-w-0 items-center gap-1 text-xs leading-4 text-muted">
+                    {projectId ? (
+                      <>
+                        <span className="min-w-0 shrink-[4] truncate"><VaultText value={projectName} fallback="Project" /></span>
+                        <span aria-hidden="true" className="shrink-0 text-faint">·</span>
+                      </>
+                    ) : null}
+                    <span className="min-w-0 truncate text-secondary"><VaultText value={agentBreadcrumbLabel} fallback="Agent" /></span>
+                  </span>
+                </span>
+                <Icon name="chevron-down" size={14} className="shrink-0 text-muted" />
+              </button>
+            ) : (
             <div
               data-debug-id="conversation-thread-breadcrumb"
               className="flex min-w-0 items-center gap-1.5 text-sm font-medium"
             >
-              {!isMobile ? (
-                <>
-                  <span
-                    data-debug-id="conversation-breadcrumb-project"
-                    data-pane-crumb
-                    className="truncate text-muted"
-                  >
-                    <VaultText value={projectName} fallback="Project" />
-                  </span>
-                  <span className="shrink-0 text-faint">/</span>
-                </>
-              ) : null}
+              <span
+                data-debug-id="conversation-breadcrumb-project"
+                data-pane-crumb
+                className="truncate text-muted"
+              >
+                <VaultText value={projectName} fallback="Project" />
+              </span>
+              <span className="shrink-0 text-faint">/</span>
               <button
                 type="button"
                 data-debug-id="conversation-thread-title"
@@ -2884,7 +2916,7 @@ export function AgentChatPane({
                   setChainSelectorPlacement('replace');
                   setChainSelectorOpen(true);
                 }}
-                className={`group flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left ${isMobile ? 'min-h-11 text-[15px]' : 'text-sm'} font-medium text-primary hover:bg-neutral-soft hover:text-accent transition-colors cursor-pointer`}
+                className="group flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-sm font-medium text-primary hover:bg-neutral-soft hover:text-accent transition-colors cursor-pointer"
               >
                 <span className="truncate">
                   <VaultText value={chainTitle || title} as="span" />
@@ -2907,30 +2939,28 @@ export function AgentChatPane({
                   setChainAgentSwitcherOpen(true);
                   refetchIfStarted(chainDetailQuery);
                 }}
-                className={`flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-primary hover:bg-neutral-soft ${isMobile ? 'min-h-11 text-[15px]' : ''}`}
+                className="flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-primary hover:bg-neutral-soft"
               >
-                {/* REQ-PORT-5: on mobile the runtime dot lives in the composer card instead. */}
-                {!isMobile ? (
-                  <StatusDot
-                    size="sm"
-                    tone={runtimeStatusToTone(runtimeStatus)}
-                    label={
-                      needsStart
-                        ? 'Stopped'
-                        : runtimeStopping
-                        ? 'Stopping'
-                        : isStarting
-                        ? 'Starting'
-                        : 'Running'
-                    }
-                  />
-                ) : null}
+                <StatusDot
+                  size="sm"
+                  tone={runtimeStatusToTone(runtimeStatus)}
+                  label={
+                    needsStart
+                      ? 'Stopped'
+                      : runtimeStopping
+                      ? 'Stopping'
+                      : isStarting
+                      ? 'Starting'
+                      : 'Running'
+                  }
+                />
                 <span className="truncate">
                   <VaultText value={agentBreadcrumbLabel} fallback="Agent" />
                 </span>
                 <Icon name="chevron-down" size={13} className="shrink-0 text-muted" />
               </button>
             </div>
+            )
           )}
           {titleError ? (
             <div
@@ -2974,6 +3004,7 @@ export function AgentChatPane({
               </button>
             }
           >
+            {isMobile ? <CallMenuItem target={callTarget} disabledReason={callBlockedReason}  onDone={() => setHeaderActionsOpen(false)} /> : null}
             <Menu.Item
               data-debug-id="conversation-thread-rename-action"
               onClick={beginRenameFromHeader}
@@ -3098,10 +3129,7 @@ export function AgentChatPane({
               ) : null}
             </div>
           </Menu>
-          <CallButton target={{ agentId: agentInstanceId, conversationId, name: callRecipientName,
-            href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
-            disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
-              !acpConversation ? 'Calls require an ACP agent.' : undefined)} />
+          {isMobile ? null : <CallButton target={callTarget} disabledReason={callBlockedReason} />}
           {chainId ? (
             <button
               type="button"
@@ -3373,6 +3401,7 @@ export function AgentChatPane({
       <TaskChainSelectorModal
         open={chainSelectorOpen}
         onClose={() => setChainSelectorOpen(false)}
+        presentation={isMobile ? 'sheet' : 'dialog'}
         currentChainId={chainId}
         // Per-pane (REQ-TV2-7): picking a chain swaps THIS pane's target to
         // `chain:<id>` in place (deduped by the workspace); other panes never

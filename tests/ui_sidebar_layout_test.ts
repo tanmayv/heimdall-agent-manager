@@ -117,15 +117,15 @@ test('REQ-MOB-1: mobile window chrome uses 44px round buttons in a 56px row; des
   assert.equal(source.split('height: chromeHeight').length - 1, 3, 'cluster, sidebar header and top bar share the chrome height');
 });
 
-test('mobile conversation header omits the project breadcrumb segment and first separator', () => {
-  const breadcrumb = chatSource.slice(
-    chatSource.indexOf('data-debug-id="conversation-thread-breadcrumb"'),
-    chatSource.indexOf('data-debug-id="conversation-chain-agent-switcher-btn"'),
-  );
-  assert.match(breadcrumb, /\{!isMobile \? \(/);
-  assert.match(breadcrumb, /data-debug-id="conversation-breadcrumb-project"/);
-  assert.match(breadcrumb, /<VaultText value=\{projectName\} fallback="Project" \/>/);
-  assert.match(breadcrumb, /<span className="shrink-0 text-faint">\/<\/span>[\s\S]*\) : null\}/);
+test('mobile conversation header is one chain button (title over project and agent); desktop keeps the breadcrumb and agent switcher', () => {
+  const header = chatSource.slice(chatSource.indexOf('isMobile ? (\n              // Phone: one 44px target'), chatSource.indexOf('data-debug-id="conversation-thread-title-error"'));
+  const [phone, desktop] = header.split('data-debug-id="conversation-thread-breadcrumb"');
+  assert.match(phone, /data-debug-id="conversation-thread-title"/);
+  assert.match(phone, /data-debug-id="conversation-thread-subtitle"/);
+  assert.doesNotMatch(phone, /conversation-chain-agent-switcher-btn/);
+  assert.match(desktop, /data-debug-id="conversation-breadcrumb-project"/);
+  assert.match(desktop, /data-debug-id="conversation-chain-agent-switcher-btn"/);
+  assert.match(chatSource, /presentation=\{isMobile \? 'sheet' : 'dialog'\}/);
 });
 
 test('mobile aux hides the fixed Ninjy and sidebar controls', () => {

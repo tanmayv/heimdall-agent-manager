@@ -12,7 +12,8 @@ const focus = 'focus-visible:outline focus-visible:outline-2 focus-visible:outli
 const callAction = 'window-no-drag shrink-0 max-sm:min-h-11 max-sm:min-w-11 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11';
 
 
-export function CallButton({ target, disabledReason }: { target: CallTarget; disabledReason?: string }) {
+/** Whether a call to `target` can start now, why not, and how to start it. */
+function useCallAction(target: CallTarget, disabledReason?: string) {
   const manager = useCallManager();
   const { active } = useCallSnapshot();
   const profile = useVoiceCallProfile(undefined, { skip: !manager || Boolean(disabledReason), refetchOnMountOrArgChange: true });
@@ -23,13 +24,36 @@ export function CallButton({ target, disabledReason }: { target: CallTarget; dis
     (profile.isError ? 'Voice settings could not be loaded.' : '') ||
     (!profile.currentData ? 'Set up a voice profile under Voice in Settings.' : !profile.currentData.enabled ? 'Voice is off under Voice in Settings.' :
       !profile.currentData.stt_provider_id || !profile.currentData.tts_provider_id ? 'Choose speech providers under Voice in Settings.' : '');
+  const start = () => { if (!reason && profile.currentData) void manager.start(target, profile.currentData); };
+  return { reason, start };
+}
+
+export function CallButton({ target, disabledReason }: { target: CallTarget; disabledReason?: string }) {
+  const call = useCallAction(target, disabledReason);
+  if (!call) return null;
+  const { reason, start } = call;
   return <button type="button" aria-label={reason ? 'Call unavailable. ' + reason : 'Call ' + target.name}
     aria-disabled={Boolean(reason)} title={reason || 'Call ' + target.name} data-debug-id="conversation-call-btn"
     className={'window-no-drag inline-flex size-11 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-muted transition-colors md:size-8 ' +
       'aria-disabled:opacity-[.45] aria-[disabled=false]:hover:bg-neutral-soft aria-[disabled=false]:hover:text-primary ' + focus}
-    onClick={() => { if (!reason && profile.currentData) void manager.start(target, profile.currentData); }}>
+    onClick={start}>
     <Icon name="phone" size="md" />
   </button>;
+}
+
+/** The call action as a row in a menu (the phone header keeps its room for the chain title). */
+export function CallMenuItem({ target, disabledReason, onDone }: { target: CallTarget; disabledReason?: string; onDone?: () => void }) {
+  const call = useCallAction(target, disabledReason);
+  if (!call) return null;
+  const { reason, start } = call;
+  return <Menu.Item data-debug-id="conversation-call-menu-item" disabled={Boolean(reason)} title={reason || undefined}
+    onClick={() => { onDone?.(); start(); }}>
+    <Icon name="phone" size={15} />
+    <span className="min-w-0">
+      <span className="block truncate">{'Call ' + target.name}</span>
+      {reason ? <span className="block truncate text-caption text-faint">{reason}</span> : null}
+    </span>
+  </Menu.Item>;
 }
 
 function Waveform({ analyser, running }: { analyser?: AnalyserNode; running: boolean }) {
