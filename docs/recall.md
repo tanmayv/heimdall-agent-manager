@@ -251,7 +251,9 @@ decisions", and it appears in the event catalog.
 
 An agent reads the check with `ham-ctl task-chain knowledge-check <chain-id>`
 and closes it with `--check <check-id> --outcome acted|discarded [--note
-<text>]`. `task-chain show` reports the same state.
+<text>]`. `task-chain show` reports the same state. For an example rule and
+prompt that routes these checks to an agent, see "Chain knowledge checks" in
+[knowledge-topics.md](knowledge-topics.md).
 
 ## Recall evaluation
 

@@ -91,6 +91,68 @@ current answer (including ciphertext the current keyring cannot open),
 or send a replacement list, including an empty list to remove it. Pin
 sends only the updated header. Edit and pin both return a pending card.
 
+## Chain knowledge checks
+
+When a chain completes, the Hub queues a knowledge check for it. The
+unlocked Bridge matches the chain's changed done tasks against your topics and
+reports which topics several tasks share (see "Knowledge check" in
+[recall.md](recall.md) for the count rule and privacy). The check then has one
+of four states:
+
+| State | Meaning |
+|---|---|
+| `unchecked` | Waiting for a Bridge pass. A reopened chain or a changed task returns it here. |
+| `needs_action` | Topics were found; an agent should look. Shown as stale after 7 days. |
+| `no_action` | Nothing worth reviewing. |
+| `handled` | An agent recorded `acted` or `discarded`. |
+
+A `needs_action` result fires `chain.knowledge_check` with ids and counts:
+`project_id`, `generation`, `topic_ids`, `topic_count`, `max_task_count` and
+the new task, decision and dead-end counts. Nothing fires for `no_action`.
+The per-topic task ids stay on the check:
+
+```sh
+ham-ctl task-chain knowledge-check <chain-id>            # state, check_id, topics and task ids
+ham-ctl task-chain knowledge-check <chain-id> --check <check-id> \
+  --outcome acted --note "Added the ledger rule to Migrations"
+```
+
+`--outcome` is `acted` or `discarded`; the note is sealed. Repeating the same
+close is harmless. A `check_id` from before the chain changed is refused.
+
+### Routing checks to an agent
+
+No rule exists until you create one. This example sends one prompt a day
+listing every check from that day to one agent:
+
+```sh
+ham-ctl automations create --name "Knowledge check digest" \
+  --agent-id <agent-id> --project <project-id> \
+  --trigger "event:chain.knowledge_check" --aggregate 24h \
+  --prompt "$(cat knowledge-check-prompt.md)"
+```
+
+Use the presets "Topics touched" or "Chain with new decisions" (for example
+`--trigger "event:chain.knowledge_check,new_decision_count=ne:0"`) to narrow
+it. A prompt that works well:
+
+```text
+Completed chains touched knowledge topics:
+{{run.events}}
+
+For each chain above:
+1. Run `ham-ctl task-chain knowledge-check <chain-id>` to get the topics and
+   the task ids that matched each.
+2. Read each topic (`ham-ctl topic show <topic-id>`) and the listed tasks'
+   decisions and dead ends (`ham-ctl task show <task-id>`).
+3. Add new facts with `ham-ctl topic append`, or propose corrections with
+   `ham-ctl topic edit` (the owner approves those). Skip anything already
+   covered.
+4. Close the check: `--check <check-id> --outcome acted` if you changed a
+   topic, `--outcome discarded` if nothing needed changing, with a one-line
+   `--note` saying why.
+```
+
 ## Storage boundary
 
 The Hub is responsible for scope, owner, revision and approval enforcement,
