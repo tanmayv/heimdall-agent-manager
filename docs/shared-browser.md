@@ -714,6 +714,11 @@ capture), checks the `--max-seconds` limit (a 1.000 s video) and that the
 frames go away on stop and when the session ends. The Artifact Viewer's
 inline player is covered by `tests/ui_aux_dock_test.ts` and the video
 helpers by `tests/ui_video_artifact_test.ts`.
+`tests/e2e/video_artifact_browser_check.mjs` (real Chromium, `ffmpeg` on
+`PATH`; `PLAYWRIGHT_MODULE`, `CHROMIUM`, `VIDEO_SCREENSHOT_DIR`) plays a
+1280x800 MP4 in the viewer at 390 px and 1440 px wide, checks it stays in
+the viewport with no horizontal scroll, and screenshots ready, playing,
+loading, vault locked, other vault and unavailable.
 
 Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
 a fake Electron): loopback bind, token, Origin and Host checks, Target

@@ -327,7 +327,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                 <Spinner size="lg" label="Loading artifact content" />
               </div>
             ) : contentError ? (
-              <div data-debug-id="artifact-viewer-content-error" className="rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{contentError}</div>
+              <div data-debug-id="artifact-viewer-content-error" className="m-3 rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{contentError}</div>
             ) : previewKind === 'html-bundle' ? (
               <HtmlBundlePreview blob={contentState.blob} locked={contentState.locked} lockReason={contentState.lockReason} />
             ) : previewKind === 'image' ? (
@@ -347,7 +347,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                     playsInline
                     preload="metadata"
                     aria-label={isVaultArmored(title) ? 'Video' : title}
-                    className="max-h-[calc(var(--app-viewport-height)*0.7)] w-full max-w-full rounded-xl border border-subtle bg-surface-raised"
+                    className="h-auto max-h-[calc(var(--app-viewport-height)*0.7)] w-auto max-w-full rounded-xl border border-subtle bg-surface-raised"
                   />
                 ) : (
                   <div data-debug-id="artifact-viewer-video-status" className="rounded-xl border border-subtle bg-surface-raised px-4 py-3 text-sm text-muted">{videoContentStatus(contentState)}</div>
