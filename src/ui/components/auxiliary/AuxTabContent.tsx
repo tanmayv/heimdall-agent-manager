@@ -8,7 +8,6 @@ import {
   type AuxTab,
 } from '../../store/auxTabId';
 import { isAuxContentAllowed } from '../../store/auxTabGuards';
-import ChainOverviewPanel from '../chat/ChainOverviewPanel';
 import {
   EXPERIMENTAL_SETTINGS_HREF,
   projectExplorerUnavailableMessage,
@@ -119,31 +118,11 @@ function renderAuxTabBody({
   }
   switch (c.type) {
     case 'chainOverview':
-      if (!ctx.chainId) {
-        return (
-          <EmptyNotice debugId="aux-overview-no-chain">
-            This agent is not part of a task chain.
-          </EmptyNotice>
-        );
-      }
+      // Retired: the chain overview sits beside the conversation (AuxDock closes these tabs).
       return (
-        <ChainOverviewPanel
-          chainId={ctx.chainId}
-          projectId={ctx.projectId}
-          bridgeId={ctx.bridgeId}
-          agentInstanceId={ctx.agentInstanceId}
-          projectVcsEnabled={ctx.projectVcsEnabled}
-          isMobile={isMobile}
-          onSelectTask={(taskId) => onOpenTab({ type: 'tasks', ...(taskId ? { taskId } : {}) })}
-          onOpenFileDiff={(filePath) => onOpenTab({ type: 'vcs', filePath })}
-          onOpenVcsFiles={() => onOpenTab({ type: 'vcs' })}
-          onOpenAgentChat={(agentInstanceId, title) => {
-            openAgentChat(agentInstanceId, title);
-          }}
-          onOpenAgentPty={(agentInstanceId, title) =>
-            onOpenTab({ type: 'agentPty', agentInstanceId }, title ? `${title} terminal` : undefined)
-          }
-        />
+        <EmptyNotice debugId="aux-overview-moved">
+          The chain overview is now beside the conversation.
+        </EmptyNotice>
       );
     case 'files':
       return (

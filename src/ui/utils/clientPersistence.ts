@@ -117,32 +117,6 @@ export function consumeAddAccountIntent(now = Date.now()): boolean {
   } catch { return false; }
 }
 
-export function readChainOverviewCollapsedState(agentInstanceId?: string): Record<string, boolean> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const key = 'heimdall:chainOverview:collapsed:' + (agentInstanceId || 'default');
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, boolean>;
-    }
-    return {};
-  } catch {
-    return {};
-  }
-}
-
-export function writeChainOverviewCollapsedState(state: Record<string, boolean>, agentInstanceId?: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const key = 'heimdall:chainOverview:collapsed:' + (agentInstanceId || 'default');
-    window.localStorage.setItem(key, JSON.stringify(state));
-  } catch {
-    /* ignore */
-  }
-}
-
 // --- Sidebar Chain Filter (REQ-CHAIN-UI-SIDEBAR-1) --------------------------
 // --- Workspace (Main + Aux) Persistence --------------------------------------
 // Never keyed by task chain. The open Main pane set lives in the URL and split

@@ -387,7 +387,7 @@ test('aux PTY tab + chain overview open 60s: integration-head cadences vs this b
   const { agentsApi } = await import('../src/ui/api/endpoints/agents.ts');
   const { projectVcsApi } = await import('../src/ui/api/endpoints/projectVcs.ts');
   const { visiblePollInterval } = await import('../src/ui/components/workbench/paneVisibility.tsx');
-  // Integration head: AgentPtyWorkbenchPane instance poll 10s; ChainOverviewPanel VCS
+  // Integration head: AgentPtyWorkbenchPane instance poll 10s; chain panel VCS
   // status (like artifacts/VCS files) 30s regardless of visibility. This branch: no PTY
   // instance poll (events patch it); chain overview polls 30s only while on screen.
   const measure = async (ptyPoll: number, overviewPoll: number) => {

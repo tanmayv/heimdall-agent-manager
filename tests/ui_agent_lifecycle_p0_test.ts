@@ -123,13 +123,13 @@ for (const [code, message, expected] of [
 test('migrated lifecycle surfaces use the shared hook and retain inline failure regions', () => {
   for (const rel of [
     'agents/AgentListPage.tsx', 'agents/AgentDetail.tsx', 'workbench/AgentChatPane.tsx',
-    'chat/ChainOverviewPanel.tsx', 'workbench/AgentPtyWorkbenchPane.tsx', 'projects/ProjectLaunchModal.tsx',
+    'workbench/AgentPtyWorkbenchPane.tsx', 'projects/ProjectLaunchModal.tsx',
   ]) {
     const src = read('src/ui/components/' + rel);
     assert.match(src, /useAgentLifecycle/);
     assert.doesNotMatch(src, /use(?:StartInstance|StartAgentInstance|StopAgentInstance|RestartAgentInstance|CreateAgentInstance|ApplyInstanceConfiguration|RetryInstanceConfiguration)Mutation/);
   }
-  for (const rel of ['chat/ChainOverviewPanel.tsx', 'workbench/AgentPtyWorkbenchPane.tsx']) {
+  for (const rel of ['workbench/AgentPtyWorkbenchPane.tsx']) {
     assert.match(read('src/ui/components/' + rel), /role="alert"/);
   }
 });

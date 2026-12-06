@@ -7,6 +7,7 @@ import { VaultText } from '../vault/VaultText';
 import { maskVaultArmored } from '../../utils/vaultContent';
 import { keyFor, needsYouContext, ticketKeys, ticketTabTitle } from '../tasks/ticketModel';
 import { buildTaskNames } from '../tasks/taskNames';
+import { ChainTokenUsageSection } from '../taskchain/ChainTokenUsage';
 import {
   NEEDS_YOU_ACTIONS,
   NEEDS_YOU_LABELS,
@@ -116,6 +117,8 @@ function ChainPanelBody({
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
   const names = useMemo(() => buildTaskNames({ tasks, members }), [tasks, members]);
   const [showIdle, setShowIdle] = useState(false);
+  // Mounted only while expanded: an open section registers a token-usage viewer (and its refetches).
+  const [showTokens, setShowTokens] = useState(false);
   const openTickets = tasks.filter((t) => {
     const s = String(t.state || '').toLowerCase();
     return s !== 'done' && s !== 'cancelled';
@@ -274,6 +277,22 @@ function ChainPanelBody({
         <PanelLink icon="tasks" label="Tickets" meta={`${openTickets} open`} isMobile={isMobile} debugId="chain-side-panel-tickets" onClick={() => onOpenTab({ type: 'tasks' })} />
         <PanelLink icon="git-branch" label="Changes" isMobile={isMobile} debugId="chain-side-panel-changes" onClick={() => onOpenTab({ type: 'vcs' })} />
         <PanelLink icon="folder" label="Files" isMobile={isMobile} debugId="chain-side-panel-files" onClick={() => onOpenTab({ type: 'files' })} />
+        <button
+          type="button"
+          aria-expanded={showTokens}
+          data-debug-id="chain-side-panel-token-usage-toggle"
+          onClick={() => setShowTokens((v) => !v)}
+          className={`flex items-center gap-2.5 rounded-[var(--radius-md)] px-2 text-left text-body-sm text-primary hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus ${isMobile ? 'min-h-11' : 'h-8'}`}
+        >
+          <Icon name="zap" size={15} className="text-muted" />
+          Token usage
+          <Icon name={showTokens ? 'chevron-up' : 'chevron-down'} size={12} className="ml-auto text-faint" />
+        </button>
+        {showTokens ? (
+          <div data-debug-id="chain-side-panel-token-usage" className="max-h-[40vh] overflow-y-auto px-1 pb-1">
+            <ChainTokenUsageSection chainId={chainId} embedded />
+          </div>
+        ) : null}
       </nav>
     </div>
   );
