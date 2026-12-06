@@ -18,6 +18,7 @@ import { agentRuntimeSections, usePanelNow } from '../agentSettings/AgentRuntime
 import { useAgentRuntimeConfig } from '../agentSettings/useAgentRuntimeConfig';
 import { AGENTS_PAGE_SIZE, agentTiles, agentsSummary, type AgentTile, type AttentionRef } from './agentsWidgetModel';
 import { PixelAvatar } from '../agents/PixelAvatar';
+import ProviderIcon from '../providers/ProviderIcon';
 import { HomeSelect } from './HomeSelect';
 import { WidgetHeading, WidgetState } from './WidgetShared';
 
@@ -115,6 +116,7 @@ function AgentView({ tile, chainId, bridgeLabel, position, onBack, onStep, onCha
         <dt>Working on</dt><dd><WorkingOn tile={tile} chainId={chainId} /></dd>
         <dt>Runs as</dt>
         <dd className="home-agent-runs-as">
+          <ProviderIcon provider={tile.provider} size={16} fallback={null} />
           <Text role="body-sm">{tile.providerLabel}</Text><Text role="code-sm" tone="muted">{tile.model || '—'}</Text>
           <Button variant="ghost" size="sm" data-debug-id="home-agents-change" className="ml-auto" onClick={onChange}>Change</Button>
         </dd>
