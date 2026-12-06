@@ -42,7 +42,9 @@ Browser_Control_Live :: struct {
 browser_control_init :: proc(c: ^Browser_Control_Live) {
 	c.holder = {contracts.BROWSER_HOLDER_NONE, ""}
 	c.cursors = make([dynamic]contracts.Browser_Cursor, runtime.heap_allocator())
-	c.viewport_w, c.viewport_h = contracts.BROWSER_MAX_WIDTH, contracts.BROWSER_MAX_HEIGHT
+	// The size the tab is created with (Target.createTarget), until the first
+	// Page.getLayoutMetrics reply. Not BROWSER_MAX_*: that only caps frames.
+	c.viewport_w, c.viewport_h = contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT
 }
 
 browser_control_destroy :: proc(c: ^Browser_Control_Live) {

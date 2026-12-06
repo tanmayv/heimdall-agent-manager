@@ -103,8 +103,6 @@ control_test_open :: proc(t: ^testing.T) -> ^Browser_Session {
 	clear(&s.commands)
 	s.target = strings.clone(CONTROL_TEST_TARGET, runtime.heap_allocator())
 	s.opened, s.announce_pending, s.control.dirty = true, true, true
-	// What a Page.getLayoutMetrics reply sets; cursor coordinates below assume it.
-	browser_control_set_viewport_locked(s, 1280, 800)
 	return s
 }
 
@@ -153,6 +151,13 @@ test_browser_control_state_machine :: proc(t: ^testing.T) {
 	defer control_test_close()
 	s := control_test_open(t)
 	if s == nil do return
+	// Before any Page.getLayoutMetrics reply, coordinates refer to the size the
+	// tab is created with (the cursor checks below rely on it).
+	sync.mutex_lock(&browser_mu)
+	viewport_w, viewport_h := s.control.viewport_w, s.control.viewport_h
+	sync.mutex_unlock(&browser_mu)
+	testing.expect_value(t, viewport_w, f64(contracts.BROWSER_DEFAULT_WIDTH))
+	testing.expect_value(t, viewport_h, f64(contracts.BROWSER_DEFAULT_HEIGHT))
 
 	// Open reports announce, then control state (unclaimed); tab state is not dirty.
 	browser_hub_drain(nil, control_test_record)
