@@ -110,10 +110,12 @@ test('the composer settings panel renders the toggle and restarts through the re
   assert.match(pane, /permissionToggleState\(/);
   assert.match(pane, /data-debug-id="conversation-permission-toggle"/);
   assert.match(pane, /Bypass permissions/);
-  // The old modal's toggle restarts through the shared lifecycle reconfigure.
-  assert.match(pane, /const request = permissionToggleRequest\(/);
-  assert.match(pane, /lifecycle\.reconfigure\(\{\s*\.\.\.request,/);
-  assert.match(pane, /setAcceptedOperation\(result\.data\)/);
+  // The old modal's toggle restarts through the shared lifecycle reconfigure (useAgentRuntimeConfig).
+  assert.match(pane, /togglePermissionBypassConfig\(/);
+  const config = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/agentSettings/useAgentRuntimeConfig.ts', import.meta.url)), 'utf8');
+  assert.match(config, /const request = permissionToggleRequest\(/);
+  assert.match(config, /lifecycle\.reconfigure\(\{\s*\.\.\.request,/);
+  assert.match(config, /setAcceptedOperation\(result\.data\)/);
   // The agent editor keeps the durable default.
   const form = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/agents/AgentFormPage.tsx', import.meta.url)), 'utf8');
   assert.match(form, /permission_mode|permissionMode/);

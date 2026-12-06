@@ -22,7 +22,6 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { lifecycleResult, useAgentLifecycle, type LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { useDispatch, useSelector, useStore } from 'react-redux';
 import { desktopUpdateFrozen, desktopUpdatePreparation } from '../../utils/desktopUpdatePreparation';
 import { writeClientStorageChecked, writeComposerDraftChecked } from '../../utils/clientPersistence';
@@ -63,28 +62,12 @@ import {
   type SendNowBatch,
 } from '../chat/acpDelivery';
 import {
-  useFetchAgentInstanceQuery,
   useFetchAgentIdentityQuery,
-  useListInstanceReconfigurationsQuery,
-  useCancelInstanceConfigurationMutation,
-  type InstanceReconfiguration,
-  reconfigurationSettled,
-  reconfigurationBlocksInput,
   isCancelledReconfiguration,
-  agentErrorText,
 } from '../../api/endpoints/agents';
-import { useFetchProjectQuery } from '../../api/endpoints/projects';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
 import {
-  normalizeBridgeCapabilities,
-  useBridgeProviderStatus,
-  useDiscoverBridgeProvidersMutation,
-  useInstallAcpAdapterMutation,
   useListBridgeProvidersQuery,
-  useListBridgesQuery,
-  useRefreshBridgeModelsMutation,
-  useUpdateBridgeMutation,
-  type AcpAvailabilityFix,
   type BridgeCapability,
 } from '../../api/endpoints/bridgeSupport';
 import {
@@ -106,7 +89,6 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { buildConversationHash } from '../../utils/conversationUrl';
 import { useRegisterActions } from '../../services/shortcuts/useRegisterActions';
 import { readComposerDraft, writeComposerDraft } from '../../utils/clientPersistence';
-import { conversationConfigurationIssues } from '../../utils/conversationConfigurationValidity';
 import {
   isVaultArmored,
   containsVaultArmored,
@@ -143,30 +125,12 @@ import InstanceReconfigurationProgress from '../chat/InstanceReconfigurationProg
 import { MessageComposerInput, MessageComposerActions, MessageComposerStatus, useComposerDockInset, useComposerExpanded } from '../chat/MessageComposer';
 import RuntimeConfigurationOptions from '../chat/RuntimeConfigurationOptions';
 import { AgentSettingsPanel } from '../agentSettings/AgentSettingsPanel';
-import { RuntimeSection, forceStopVisible, providerDisplayName, runtimeSectionView } from '../agentSettings/RuntimeSection';
+import { forceStopVisible } from '../agentSettings/RuntimeSection';
 import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from '../agentSettings/ForceStopDialog';
-import { BridgeSection } from '../agentSettings/BridgeSection';
-import { ModelSection } from '../agentSettings/ModelSection';
-import { ConnectionSection } from '../agentSettings/ConnectionSection';
-import { PermissionsSection } from '../agentSettings/PermissionsSection';
-import { ApplyFooter } from '../agentSettings/ApplyFooter';
-import { applyFooterView, useApplyAgentSettings } from '../agentSettings/useApplyAgentSettings';
-import { acpAvailabilityCopy } from '../agentSettings/acpAvailabilityCopy';
-import {
-  applyBlockedReason,
-  bridgeRowsView,
-  draftDiff,
-  lastCheckedAt,
-  providerOptionsFromStatus,
-  reconcileDraftProviders,
-  reduceAgentDraft,
-  type AgentConfig,
-  type AgentDraftAction,
-  type RuntimeTransport,
-} from '../agentSettings/agentSettingsDraft';
-import { runtimeTransportOr, runtimeTransportTraits } from '../../api/runtimeTransport';
-import { projectEditHref } from '../projects/projectModel';
+import { runtimeTransportTraits } from '../../api/runtimeTransport';
 import { useAgentSettingsPanelState } from '../agentSettings/useAgentSettingsPanelState';
+import { useAgentRuntimeConfig } from '../agentSettings/useAgentRuntimeConfig';
+import { agentRuntimeSections, usePanelNow } from '../agentSettings/AgentRuntimeSections';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
 import { AGENT_SETTINGS_PANEL_EXPERIMENT_KEY, resolveExperimentFlag } from '../settings/experimentFlags';
 import { usePaneDeferredRefresh, usePaneMarkRead, usePanePollPolicy, usePaneVisible, visiblePollInterval } from './paneVisibility';
@@ -176,7 +140,7 @@ import {
   reconcileOlderPages,
   type ConversationMessagesRead,
 } from '../../api/conversationMessageEvents';
-import { effectivePermissionMode, permissionToggleRequest, permissionToggleState } from './permissionToggleModel';
+import { permissionToggleState } from './permissionToggleModel';
 import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcriptGrouping';
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
@@ -646,20 +610,6 @@ function conversationDisplayTitle(
   return rawTitle;
 }
 
-function runtimeNeedsStart(status: string): boolean {
-  const normalized = String(status || '').toLowerCase();
-  return (
-    !normalized ||
-    normalized === 'stopped' ||
-    normalized === 'failed' ||
-    normalized === 'unreachable'
-  );
-}
-
-function runtimeIsStopping(status: string): boolean {
-  return String(status || '').toLowerCase() === 'stopping';
-}
-
 function deliveryStatusFor(message: ChatMessage): ChatDeliveryStatus {
   if (!message.isUser) return EMPTY_DELIVERY;
   if (message.sending) return { glyph: '…', label: 'Sending', tone: 'text-muted' };
@@ -895,26 +845,6 @@ export function AgentChatPane({
   }
   const [answerQuestions] = useAnswerConversationQuestionsMutation();
   const [markRead] = useMarkConversationReadMutation();
-  const configurationIntent = useRef<{ signature: string; key: string } | null>(null);
-  function configurationIntentKey(request: object) {
-    const signature = JSON.stringify(request);
-    if (configurationIntent.current?.signature !== signature) {
-      configurationIntent.current = {
-        signature,
-        key: globalThis.crypto?.randomUUID?.() || `apply-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      };
-    }
-    return configurationIntent.current.key;
-  }
-  function finishConfigurationIntent(result: LifecycleResult) {
-    // Only ambiguous delivery may replay this intent. Acceptance identifies the
-    // operation; applying again after it fails is a new attempt, even if the
-    // destination never committed and the configuration revision is unchanged.
-    if (result.status !== 'failed' || (result.httpStatus !== undefined && result.httpStatus < 500)) {
-      configurationIntent.current = null;
-    }
-  }
-  const lifecycle = useAgentLifecycle({ inline: result => { if (result) setReconfigStatus(result.message); } });
 
   const agentId = String(conversation?.agent_id || conversation?.agentId || '');
   const agentInstanceId = String(
@@ -998,75 +928,6 @@ export function AgentChatPane({
     }
   };
 
-  // agent_instance/* events carry the complete instance summary (status, config,
-  // current task, run_count/started_at for restarts) and are patched into this entry.
-  const instanceQuery = useFetchAgentInstanceQuery(
-    { instanceId: agentInstanceId },
-    { skip: !agentInstanceId },
-  );
-  const instance = instanceQuery.data?.instance || null;
-  const { data: liveProjects } = useGetAgentsLiveQuery(undefined);
-  const agentIdentityQuery = useFetchAgentIdentityQuery({ agentId }, { skip: !agentId });
-  const agentIdentity = agentIdentityQuery.data?.agent || null;
-  const agentDisplayName = String(
-    agentIdentity?.name || conversationAgentLabel(conversation) || agentId || '',
-  ).trim();
-  const agentPersona = String(
-    agentIdentity?.instructions ||
-      agentIdentity?.persona ||
-      agentIdentity?.template_persona ||
-      '',
-  ).trim();
-  const instanceProvider = String(instance?.provider || '');
-  const instanceModel = String(instance?.model || '');
-  const instanceBridgeId = String(instance?.bridge_id || instance?.bridgeId || '');
-  const projectId = String(
-    instance
-      ? instance.project_id ?? instance.projectId ?? ''
-      : conversation?.project_id || conversation?.projectId || '',
-  );
-  const projectQuery = useFetchProjectQuery({ projectId }, { skip: !projectId });
-  const projectName = String(
-    projectQuery.data?.project?.name ||
-      projectQuery.data?.project?.display_name ||
-      projectId ||
-      '',
-  ).trim();
-  const conversationRuntimeStatus = String(
-    conversation?.runtime_status || conversation?.runtimeStatus || '',
-  );
-  const runtimeStatus = String(
-    instance?.runtime_status || instance?.runtimeStatus || conversationRuntimeStatus || '',
-  );
-  const startupStatus = String(
-    instance?.startup_status ||
-      instance?.startupStatus ||
-      conversation?.startup_status ||
-      conversation?.startupStatus ||
-      '',
-  ).toLowerCase();
-  const isStarting =
-    startupStatus === 'starting' || runtimeStateFromStatus(runtimeStatus) === 'starting';
-  const activityStatus = String(
-    instance?.activity_status || instance?.activityStatus || '',
-  ).toLowerCase();
-  const isWorking =
-    runtimeStateFromStatus(runtimeStatus) === 'live' &&
-    (activityStatus === 'active' ||
-      activityStatus === 'busy' ||
-      activityStatus === 'working');
-
-  const [stagedBridgeId, setStagedBridgeId] = useState<string | null>(null);
-  const [provider, setProvider] = useState('');
-  const [providerProfile, setProviderProfile] = useState('');
-  const [model, setModel] = useState('');
-  // Agent settings panel draft (T6): transport and bypass staged like bridge/provider/
-  // model above; null follows the running instance.
-  const [stagedTransport, setStagedTransport] = useState<RuntimeTransport | null>(null);
-  const [stagedBypass, setStagedBypass] = useState<boolean | null>(null);
-  // A bridge picked in the panel whose provider status has not answered yet: once it
-  // does, the draft falls back to an installed provider (reconcileDraftProviders).
-  const [draftBridgeCheck, setDraftBridgeCheck] = useState<string | null>(null);
   const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false);
   // Agent settings: the docked panel (agent_settings_panel experiment, default on) or,
   // with the experiment off or not loaded yet, the previous modal.
@@ -1079,34 +940,58 @@ export function AgentChatPane({
     if (settingsPanelEnabled) settingsPanel.setOpen(true);
     else setRuntimeMenuOpen(true);
   };
-  // The Runtime card's uptime ticks while the panel is open.
-  const [panelNow, setPanelNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!settingsPanel.open) return;
-    setPanelNow(Date.now());
-    const timer = setInterval(() => setPanelNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, [settingsPanel.open]);
+  const panelNow = usePanelNow(settingsPanel.open);
   // Either settings surface is open: provider status is fetched live only then.
   const settingsOpen = runtimeMenuOpen || settingsPanel.open;
-  const editingRuntime =
-    settingsOpen ||
-    stagedBridgeId !== null ||
-    Boolean(provider && provider !== instanceProvider) ||
-    Boolean(providerProfile && providerProfile !== (instance?.provider_profile || instanceProvider)) ||
-    Boolean(model && model !== instanceModel);
-  // Bridge status/update/revoke events patch or invalidate this list; opening the
-  // runtime picker fetches only the selected bridge's provider status.
-  const bridgesQuery = useListBridgesQuery(undefined);
-  const bridges = bridgesQuery.data?.bridges || [];
-  const instanceBridgeRow = useMemo(
-    () => bridges.find((b: any) => bridgeId(b) === instanceBridgeId),
-    [bridges, instanceBridgeId],
-  );
-  // Provider status for this pane's bridge only (it gates sending); polled only while
-  // the runtime is being edited.
-  const instanceProviders = useBridgeProviderStatus(instanceBridgeRow, { live: editingRuntime });
-  const instanceBridge = instanceProviders.bridge;
+  // The instance, its bridges, the reconfiguration operation, the staged draft and the
+  // runtime actions (agentSettings/useAgentRuntimeConfig.ts), shared with the Home Agents widget.
+  const runtimeConfig = useAgentRuntimeConfig({
+    instanceId: agentInstanceId,
+    agentId,
+    fallbackProjectId: String(conversation?.project_id || conversation?.projectId || ''),
+    fallbackRuntimeStatus: String(conversation?.runtime_status || conversation?.runtimeStatus || ''),
+    fallbackStartupStatus: String(conversation?.startup_status || conversation?.startupStatus || ''),
+    settingsOpen,
+    panelOpen: settingsPanel.open,
+    placement: writePolicy ? { allows: allowsBotDestination, rulesLoaded: botRules !== undefined } : undefined,
+    // While an operation this pane accepted is unsettled, a slow focused fallback covers
+    // a missed frame between resyncs; idle panes never poll.
+    operationPollMs: (accepted) =>
+      pollPolicy.isTerminal('instance') || pollPolicy.isTerminal('reconfigurations')
+        ? 0
+        : accepted && !['ready', 'failed', 'recovery_required'].includes(accepted.phase)
+          ? visiblePollInterval(paneVisible, RECONFIGURATION_ACTIVE_FALLBACK_MS)
+          : 0,
+  });
+  const {
+    instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel, instanceBridgeId,
+    runtimeStatus, isStarting, isWorking, reconfigStatus,
+    bridges, bridgeLabel, caps,
+    destinationBridgeId, operationQuery, operation, operationInFlight, operationBlocksInput,
+    provider, providerProfile, model, effectiveProfile, selectionChangesConfig,
+    draftApplyBlocked, configurationIssues, stagedConfigurationIssues, pendingReconfig,
+    needsStart, runtimeStopping, runtimeActionBusy, forceActionBusy, forceBridgeOffline,
+    toggleRuntime: toggleRuntimeConfig, forceRuntime, resetRuntimeConfiguration,
+    togglePermissionBypass: togglePermissionBypassConfig, stageSelection,
+  } = runtimeConfig;
+  const { data: liveProjects } = useGetAgentsLiveQuery(undefined);
+  const agentIdentityQuery = useFetchAgentIdentityQuery({ agentId }, { skip: !agentId });
+  const agentIdentity = agentIdentityQuery.data?.agent || null;
+  const agentDisplayName = String(
+    agentIdentity?.name || conversationAgentLabel(conversation) || agentId || '',
+  ).trim();
+  const agentPersona = String(
+    agentIdentity?.instructions ||
+      agentIdentity?.persona ||
+      agentIdentity?.template_persona ||
+      '',
+  ).trim();
+  const projectName = String(
+    projectQuery.data?.project?.name ||
+      projectQuery.data?.project?.display_name ||
+      projectId ||
+      '',
+  ).trim();
 
   const baseMessages: Message[] = messagesQuery.data?.messages || [];
   const [olderMessages, setOlderMessages] = useState<Message[]>([]);
@@ -1231,10 +1116,6 @@ export function AgentChatPane({
   const [localMessages, setLocalMessages] = useState<Message[]>([]);
   useEffect(() => { setLocalMessages(current => current.filter(item => !(item as any).hasQuoteContext)); }, [quoteEpoch, quoteVaultKey]);
 
-  const settingsEditedRef = useRef(false);
-  const [acceptedOperation, setAcceptedOperation] =
-    useState<InstanceReconfiguration | null>(null);
-  const [reconfigStatus, setReconfigStatus] = useState('');
   const [forceAction, setForceAction] = useState<ForceAction>('stop');
   const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
   const [isSmallComposer, setIsSmallComposer] = useState(false);
@@ -1413,71 +1294,12 @@ export function AgentChatPane({
   const [titleDraft, setTitleDraft] = useState('');
   const [titleError, setTitleError] = useState('');
 
-  const destinationBridgeId = stagedBridgeId ?? instanceBridgeId;
-  const destinationProjectId = projectId;
-  const destinationBridgeRow = useMemo(
-    () => bridges.find((item: any) => bridgeId(item) === destinationBridgeId),
-    [bridges, destinationBridgeId],
-  );
-  const stagingOtherBridge = destinationBridgeId !== instanceBridgeId;
-  const destinationProviders = useBridgeProviderStatus(destinationBridgeRow, {
-    skip: !stagingOtherBridge,
-    live: editingRuntime,
-  });
-  const destination = stagingOtherBridge ? destinationProviders : instanceProviders;
-  const destinationBridge = destination.bridge;
-  const destinationProjectQuery = projectQuery;
-  const operationQuery = useListInstanceReconfigurationsQuery(
-    { instanceId: agentInstanceId },
-    {
-      // A deleted instance (404) has no reconfigurations to poll either.
-      skip: !agentInstanceId,
-      // Event-driven: every phase advance publishes agent_instance_reconfiguration and
-      // the hub reaper progresses operations without client reads. While an operation
-      // this pane accepted is unsettled, a slow focused fallback covers a missed frame
-      // between resyncs; idle panes never poll.
-      pollingInterval:
-        pollPolicy.isTerminal('instance') || pollPolicy.isTerminal('reconfigurations')
-          ? 0
-          : acceptedOperation &&
-              !['ready', 'failed', 'recovery_required'].includes(acceptedOperation.phase)
-            ? visiblePollInterval(paneVisible, RECONFIGURATION_ACTIVE_FALLBACK_MS)
-            : 0,
-      skipPollingIfUnfocused: true,
-    },
-  );
   pollPolicy.useReportErrors({
     conversation: convQuery.error,
     messages: messagesQuery.error,
     instance: instanceQuery.error,
     reconfigurations: operationQuery.error,
   });
-  const serverOperation = operationQuery.data?.operations?.[0];
-  const operation =
-    acceptedOperation &&
-    (!serverOperation ||
-      (serverOperation.operation_id === acceptedOperation.operation_id &&
-        serverOperation.revision < acceptedOperation.revision))
-      ? acceptedOperation
-      : serverOperation;
-  const operationInFlight = Boolean(
-    operation &&
-      ['prepared', 'stopping', 'source_stopped', 'launching'].includes(operation.phase),
-  );
-  // A change queued after the current turn (waiting_for_idle) keeps the
-  // conversation and runtime actions usable, exactly like the Hub.
-  const operationBlocksInput = reconfigurationBlocksInput(operation);
-  const bridgeLabel = String(
-    instanceBridge?.label || instanceBridge?.machine_hostname || instanceBridgeId || '',
-  );
-  const currentCaps = useMemo(
-    () => normalizeBridgeCapabilities(instanceBridge),
-    [instanceBridge],
-  );
-  const caps = useMemo(
-    () => normalizeBridgeCapabilities(destinationBridge),
-    [destinationBridge],
-  );
 
   const providerOptions = useMemo(() => {
     const list = caps.map((c) => c.provider).filter(Boolean);
@@ -1709,13 +1531,6 @@ export function AgentChatPane({
       (member.role === 'coordinator' || member.isCoordinator === true))
   );
 
-  const needsStart = runtimeNeedsStart(runtimeStatus);
-  const runtimeStopping = runtimeIsStopping(runtimeStatus);
-  const runtimeActionBusy =
-    operationInFlight ||
-    lifecycle.isPending('retry') ||
-    lifecycle.isPending('reconfigure') ||
-    lifecycle.isPending();
   // Composer "Bypass permissions" toggle: the catalog descriptor for the
   // instance's provider comes from the bridge provider-status (only fetched
   // while the settings panel is open).
@@ -1762,59 +1577,6 @@ export function AgentChatPane({
   // No catch-up refetch on show: nothing polls, and events/resyncs reach a hidden
   // pane's subscriptions the same as a visible one's.
   useEffect(() => {
-    if (settingsEditedRef.current) return;
-    setProvider(instanceProvider);
-    setProviderProfile(String(instance?.provider_profile || instanceProvider));
-    setModel(instanceModel);
-  }, [instanceProvider, instanceModel, instance?.provider_profile]);
-  const observedOperationRef = useRef<InstanceReconfiguration | undefined>(undefined);
-  useEffect(() => {
-    observedOperationRef.current = undefined;
-    settingsEditedRef.current = false;
-    setStagedBridgeId(null);
-    setStagedTransport(null);
-    setStagedBypass(null);
-    setDraftBridgeCheck(null);
-    setAcceptedOperation(null);
-    setProvider(instanceProvider);
-    setProviderProfile(String(instance?.provider_profile || instanceProvider));
-    setModel(instanceModel);
-    setReconfigStatus('');
-  }, [agentInstanceId]);
-  useEffect(() => {
-    if (
-      !operation ||
-      !operationBlocksInput ||
-      operation.failure_code === 'force_stopping'
-    )
-      return;
-    settingsEditedRef.current = true;
-    setStagedBridgeId(operation.destination.bridge_id);
-    setProvider(operation.destination.provider);
-    setProviderProfile(operation.destination.provider_profile || operation.destination.provider);
-    setModel(operation.destination.model);
-  }, [operation?.operation_id, operation?.phase]);
-  // React to an operation settling WHILE this pane watches it, never to a settled
-  // operation it merely loads (an instance reconfigured long ago reports `ready` on
-  // every open). Refreshing the instance, conversation and messages is the API
-  // layer's job (listInstanceReconfigurations invalidates their tags).
-  useEffect(() => {
-    const previous = observedOperationRef.current;
-    observedOperationRef.current = operation;
-    if (!operation || !reconfigurationSettled(previous, operation)) return;
-    setAcceptedOperation(null);
-    setReconfigStatus('');
-    if (operation.phase !== 'ready') return;
-    settingsEditedRef.current = false;
-    setStagedBridgeId(null);
-    setStagedTransport(null);
-    setStagedBypass(null);
-    setDraftBridgeCheck(null);
-    setProvider(operation.destination.provider);
-    setProviderProfile(operation.destination.provider_profile || operation.destination.provider);
-    setModel(operation.destination.model);
-  }, [operation?.operation_id, operation?.phase, operation?.failure_code]);
-  useEffect(() => {
     setOlderMessages([]);
     setOlderCursor('');
     setOlderHasMore(false);
@@ -1859,204 +1621,6 @@ export function AgentChatPane({
     return () => window.removeEventListener(CONVERSATION_MESSAGES_READ_EVENT, onRead);
   }, [conversationId]);
 
-  const instanceProfile = String(instance?.provider_profile || instanceProvider);
-  const effectiveProfile = providerProfile || instanceProfile;
-  const effectiveProvider = provider || instanceProvider;
-  const effectiveModel = model || instanceModel;
-  const selectionChangesConfig =
-    Boolean(agentInstanceId) &&
-    (destinationBridgeId !== instanceBridgeId ||
-      (effectiveProvider && effectiveProvider !== instanceProvider) ||
-      effectiveProfile !== instanceProfile ||
-      (effectiveModel && effectiveModel !== instanceModel));
-  // ---- Agent settings panel draft (T6; rules in agentSettings/agentSettingsDraft.ts).
-  const instanceTransport: RuntimeTransport = runtimeTransportOr(instance?.runtime_transport);
-  const instanceBypass = effectivePermissionMode(instance) === 'yolo';
-  const currentConfig: AgentConfig = {
-    bridgeId: instanceBridgeId, provider: instanceProvider, providerProfile: instanceProfile,
-    model: instanceModel, transport: instanceTransport, bypass: instanceBypass,
-  };
-  const draftConfig: AgentConfig = {
-    bridgeId: destinationBridgeId, provider: effectiveProvider, providerProfile: effectiveProfile,
-    model: effectiveModel, transport: stagedTransport ?? instanceTransport, bypass: stagedBypass ?? instanceBypass,
-  };
-  // Provider rows (installed or not, versions, models, acp_availability) for the DRAFT
-  // bridge. provider_status_changed on the user WebSocket refetches it (live installs).
-  const draftProvidersQuery = useListBridgeProvidersQuery(
-    { bridgeId: destinationBridgeId },
-    { skip: !destinationBridgeId || !settingsPanel.open },
-  );
-  const draftProviderOptions = useMemo(
-    () => providerOptionsFromStatus(draftProvidersQuery.currentData).flatMap(option => {
-      if (!writePolicy) return [option];
-      const models = option.models.filter(model => allowsBotDestination(destinationBridgeId, option.provider, model));
-      return models.length ? [{ ...option, models }] : [];
-    }),
-    [draftProvidersQuery.currentData, Boolean(writePolicy), botRules, destinationBridgeId],
-  );
-  const draftProvidersLoaded = Boolean(draftProvidersQuery.currentData) || draftProvidersQuery.isError;
-  const bridgeLabelOf = (id: string) => {
-    const row = bridges.find((b: any) => bridgeId(b) === id);
-    return String(row?.label || row?.machine_hostname || id || '');
-  };
-  const providerLabelOf = (config: AgentConfig) =>
-    draftProviderOptions.find((p) => p.id === (config.providerProfile || config.provider))?.label
-      || providerDisplayName(config.provider);
-  const draftChanges = agentInstanceId
-    ? draftDiff(currentConfig, draftConfig, { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf })
-    : [];
-  // Model refresh and the ACP fixes act on the DRAFT bridge through the existing paths.
-  const [refreshBridgeModels, refreshModelsState] = useRefreshBridgeModelsMutation();
-  const [updateBridgeRequest, updateBridgeState] = useUpdateBridgeMutation();
-  const [installAcpAdapter, installAcpState] = useInstallAcpAdapterMutation();
-  const [discoverBridgeProviders, discoverProvidersState] = useDiscoverBridgeProvidersMutation();
-  const [draftRefreshError, setDraftRefreshError] = useState('');
-  const [draftFixError, setDraftFixError] = useState('');
-  useEffect(() => { setDraftRefreshError(''); setDraftFixError(''); }, [destinationBridgeId]);
-  async function refreshDraftModels() {
-    if (!destinationBridgeId) return;
-    setDraftRefreshError('');
-    try { await refreshBridgeModels({ bridgeId: destinationBridgeId }).unwrap(); }
-    catch (err) { setDraftRefreshError(agentErrorText(err, 'Could not check models.')); }
-  }
-  async function fixDraftConnection(fix: AcpAvailabilityFix) {
-    if (!destinationBridgeId) return;
-    setDraftFixError('');
-    try {
-      if (fix === 'update_bridge') await updateBridgeRequest({ bridgeId: destinationBridgeId }).unwrap();
-      else if (fix === 'install_adapter') await installAcpAdapter({ bridgeId: destinationBridgeId, provider: draftConfig.provider }).unwrap();
-      // check_now: provider discovery is the stage that records the ACP adapter state.
-      else await discoverBridgeProviders({ bridgeId: destinationBridgeId }).unwrap();
-    } catch (err) {
-      setDraftFixError(agentErrorText(err, 'The request failed.'));
-    }
-  }
-  // The panel's gate. The old modal (panel closed, flag off) keeps its own rules: the
-  // draft bridge's provider status is not even fetched there.
-  const draftApplyBlocked = settingsPanel.open
-    ? applyBlockedReason(draftConfig, draftProvidersLoaded ? draftProviderOptions : null)
-    : null;
-  // Staged-changes footer (T7): the panel's Apply flow (useApplyAgentSettings.ts).
-  const [cancelInstanceConfiguration] = useCancelInstanceConfigurationMutation();
-  const applyFlow = useApplyAgentSettings({
-    instanceId: agentInstanceId,
-    projectId: destinationProjectId,
-    current: currentConfig,
-    draft: draftConfig,
-    revision: Number(instance?.configuration_revision || 0),
-    launchEpoch: String((instance as any)?.launch_epoch || ''),
-    running: runtimeStateFromStatus(runtimeStatus) === 'live',
-    midTurn: isWorking,
-    operation,
-    labels: { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf },
-    // The footer shows the outcome; the Runtime card's inline message would repeat it.
-    reconfigure: async (args) => { const result = await lifecycle.reconfigure(args); setReconfigStatus(''); return result; },
-    retry: async (args) => { const result = await lifecycle.retry(args); setReconfigStatus(''); return result; },
-    cancel: (args) => lifecycleResult('reconfigure', () => cancelInstanceConfiguration(args).unwrap()),
-    refetchInstance: () => refetchIfStarted(instanceQuery),
-    onAccepted: (accepted) => setAcceptedOperation(accepted),
-  });
-  function commitDraft(next: AgentConfig) {
-    settingsEditedRef.current = true;
-    setStagedBridgeId(next.bridgeId === instanceBridgeId ? null : next.bridgeId);
-    setProvider(next.provider);
-    setProviderProfile(next.providerProfile || next.provider);
-    setModel(next.model);
-    setStagedTransport(next.transport === instanceTransport ? null : next.transport);
-    setStagedBypass(next.bypass === instanceBypass ? null : next.bypass);
-  }
-  function dispatchDraft(action: AgentDraftAction) {
-    const next = reduceAgentDraft(draftConfig, action);
-    if (action.type === 'bridge' && next.bridgeId !== draftConfig.bridgeId) setDraftBridgeCheck(next.bridgeId);
-    if (next !== draftConfig) commitDraft(next);
-  }
-  // A picked bridge's provider status arrived: keep the provider if it is installed
-  // there, else switch to the first installed one and its first model.
-  useEffect(() => {
-    if (!draftBridgeCheck || draftBridgeCheck !== destinationBridgeId || !draftProvidersQuery.currentData) return;
-    setDraftBridgeCheck(null);
-    const next = reconcileDraftProviders(draftConfig, draftProviderOptions);
-    if (next !== draftConfig) commitDraft(next);
-  }, [draftBridgeCheck, destinationBridgeId, draftProvidersQuery.currentData]);
-  const validityInput = {
-    instanceLoaded: Boolean(instance),
-    instanceError: instanceQuery.isError,
-    bridgeId: instanceBridgeId,
-    bridge: instanceBridge,
-    bridgesLoaded: Boolean(bridgesQuery.data),
-    bridgesError: bridgesQuery.isError,
-    projectId,
-    project: projectQuery.data?.project,
-    projectLoaded: Boolean(projectQuery.data),
-    projectError: projectQuery.isError,
-    provider: instanceProvider,
-    providerProfile: instanceProfile,
-    model: instanceModel,
-    capabilities: currentCaps,
-    capabilitiesLoaded: !instanceBridge || instanceProviders.loaded,
-  };
-  const configurationIssues = conversationConfigurationIssues(validityInput);
-  const stagedConfigurationIssues = conversationConfigurationIssues({
-    ...validityInput,
-    bridgeId: destinationBridgeId,
-    bridge: destinationBridge,
-    projectId: destinationProjectId,
-    project: destinationProjectQuery.data?.project,
-    projectLoaded: Boolean(destinationProjectQuery.data),
-    projectError: destinationProjectQuery.isError,
-    provider: effectiveProvider,
-    providerProfile: effectiveProfile,
-    model: effectiveModel,
-    capabilities: caps,
-    capabilitiesLoaded: !destinationBridge || destination.loaded,
-  });
-  if (writePolicy && selectionChangesConfig && !allowsBotDestination(destinationBridgeId, effectiveProvider, effectiveModel)) {
-    stagedConfigurationIssues.push(botRules === undefined
-      ? 'Bot placement rules are unavailable. Check placement in Settings before applying.'
-      : 'This machine, provider and model are not allowed by the bot placement rules.');
-  }
-  if (
-    destinationBridge &&
-    destinationBridge.runtime_connected !== true &&
-    !stagedConfigurationIssues.some((issue) =>
-      issue.includes('connection is disconnected'),
-    )
-  ) {
-    stagedConfigurationIssues.push(
-      'Destination bridge is not connected. Reconnect it or choose a connected bridge before Apply.',
-    );
-  }
-  if (destinationBridge && !destinationBridge.reconfiguration_supported) {
-    stagedConfigurationIssues.push(
-      'Update the destination bridge before applying configuration changes.',
-    );
-  }
-  if (instanceBridge && !instanceBridge.reconfiguration_supported) {
-    stagedConfigurationIssues.push(
-      'Update the source bridge before applying configuration changes.',
-    );
-  }
-  if (operation?.failure_code === 'force_stopping') {
-    stagedConfigurationIssues.push(
-      'Waiting for Force stop confirmation before allowing Apply.',
-    );
-  }
-  if (operationBlocksInput) {
-    configurationIssues.push(
-      operation?.failure_message ||
-        'Configuration change is in progress. Messages are disabled until the destination is ready.',
-    );
-  }
-  if (operationQuery.isLoading) {
-    configurationIssues.push(
-      'Checking for an in-progress configuration change before allowing messages.',
-    );
-  }
-  if (operationQuery.isError) {
-    configurationIssues.push(
-      'Configuration operation state could not be verified. Refresh before sending.',
-    );
-  }
   if (writePolicy?.readOnlyReason) configurationIssues.push(writePolicy.readOnlyReason);
   const conversationReadOnly = configurationIssues.length > 0;
   const configurationInputBlocked =
@@ -2543,127 +2107,10 @@ export function AgentChatPane({
     );
   }
 
-  async function toggleRuntime() {
-    if (!agentId || !agentInstanceId || runtimeActionBusy) return;
-    setStatusMenuOpen(false);
-    setReconfigStatus(needsStart ? 'Starting…' : 'Stopping…');
-    await (needsStart
-      ? lifecycle.start({ agentId, instanceId: agentInstanceId })
-      : lifecycle.stop({ agentId, instanceId: agentInstanceId }));
-  }
-
-  async function applyReconfigure() {
-    if (!agentInstanceId || runtimeActionBusy || stagedConfigurationIssues.length > 0)
-      return;
-    if (operation?.phase === 'recovery_required') {
-      setReconfigStatus('Retrying configuration change…');
-      const result = await lifecycle.retry({
-        instanceId: agentInstanceId,
-        idempotency_key: operation.idempotency_key,
-        expected_operation_revision: operation.revision,
-      });
-      if (result.status === 'accepted') {
-        setAcceptedOperation(result.data);
-        setReconfigStatus('');
-      }
-      return;
-    }
-    const nextProvider = provider || providerOptions[0] || '';
-    const nextModel = model || modelOptions[0] || '';
-    if (!nextProvider || !nextModel) {
-      setReconfigStatus('Choose a provider and model first.');
-      return;
-    }
-    if (draftApplyBlocked) {
-      setReconfigStatus(draftApplyBlocked.message);
-      return;
-    }
-    // The panel's draft also stages the connection and bypass; send them only when
-    // they change, so the old modal's requests stay exactly as before.
-    const draftExtras = {
-      ...(draftConfig.transport !== instanceTransport ? { runtime_transport: draftConfig.transport } : {}),
-      ...(draftConfig.bypass !== instanceBypass ? { permission_mode: draftConfig.bypass ? 'yolo' as const : 'ask' as const } : {}),
-    };
-    setRuntimeMenuOpen(false);
-    setReconfigStatus(
-      `Applying configuration on ${bridgeLabel || instanceBridgeId || 'this bridge'}…`,
-    );
-    const result = await lifecycle.reconfigure({
-      instanceId: agentInstanceId,
-      bridge_id: destinationBridgeId,
-      project_id: destinationProjectId,
-      provider: nextProvider,
-      provider_profile: effectiveProfile,
-      model: nextModel,
-      ...draftExtras,
-      expected_revision: Number(instance?.configuration_revision || 0),
-      idempotency_key: configurationIntentKey({
-        instanceId: agentInstanceId, bridge_id: destinationBridgeId, project_id: destinationProjectId,
-        provider: nextProvider, provider_profile: effectiveProfile, model: nextModel, ...draftExtras,
-        expected_revision: Number(instance?.configuration_revision || 0),
-      }),
-    });
-    finishConfigurationIntent(result);
-    if (result.status === 'accepted') {
-      setAcceptedOperation(result.data);
-      setReconfigStatus('');
-    }
-  }
-
-  async function togglePermissionBypass(bypass: boolean) {
-    if (!agentInstanceId || !instance || runtimeActionBusy) return;
-    setRuntimeMenuOpen(false);
-    setReconfigStatus(bypass ? 'Requesting permission bypass…' : 'Requesting permission approvals…');
-    const request = permissionToggleRequest(
-      { ...instance, agent_instance_id: agentInstanceId }, bypass, '',
-    );
-    const result = await lifecycle.reconfigure({
-      ...request, idempotency_key: configurationIntentKey(request),
-    });
-    finishConfigurationIntent(result);
-    if (result.status === 'accepted') {
-      setAcceptedOperation(result.data);
-      setReconfigStatus('');
-    }
-  }
-
-  const forceActionBusy =
-    !agentInstanceId ||
-    lifecycle.isPending('force_stop') ||
-    lifecycle.isPending('force_restart') ||
-    lifecycle.isPending('reconfigure') ||
-    lifecycle.isPending('retry');
-  const forceBridgeOffline = instanceBridge?.runtime_connected !== true;
-
-  // Answers once the bridge proved the process gone; a restart has then been launched.
-  async function forceRuntime(action: ForceAction) {
-    if (forceActionBusy || forceBridgeOffline) return;
-    setReconfigStatus(action === 'restart' ? 'Force restarting…' : 'Force stopping…');
-    const result = await lifecycle.forceReset({ agentId, instanceId: agentInstanceId, action });
-    if (result.status === 'accepted') setReconfigStatus('');
-  }
-
-  async function restartRuntime() {
-    if (!agentId || !agentInstanceId || runtimeActionBusy || needsStart) return;
-    setReconfigStatus('Restarting…');
-    const result = await lifecycle.restart({ agentId, instanceId: agentInstanceId });
-    if (result.status === 'accepted') setReconfigStatus('');
-  }
-
-  function resetRuntimeConfiguration() {
-    settingsEditedRef.current = false;
-    setStagedBridgeId(null);
-    setStagedTransport(null);
-    setStagedBypass(null);
-    setDraftBridgeCheck(null);
-    setProvider(instanceProvider);
-    setProviderProfile(String(instance?.provider_profile || instanceProvider));
-    setModel(instanceModel);
-    setReconfigStatus('');
-  }
-
-  const pendingReconfig =
-    selectionChangesConfig || draftChanges.length > 0 || operation?.phase === 'recovery_required';
+  const toggleRuntime = () => toggleRuntimeConfig(() => setStatusMenuOpen(false));
+  const applyReconfigure = () =>
+    runtimeConfig.applyReconfigure({ provider: providerOptions[0] || '', model: modelOptions[0] || '' }, () => setRuntimeMenuOpen(false));
+  const togglePermissionBypass = (bypass: boolean) => togglePermissionBypassConfig(bypass, () => setRuntimeMenuOpen(false));
   // Morphing composer: a 56px pill that grows into the full card while focused or while
   // anything below holds it open (MessageComposer.tsx useComposerExpanded).
   const composerExpansion = useComposerExpanded({
@@ -2803,13 +2250,7 @@ export function AgentChatPane({
         selection={{ bridgeId: destinationBridgeId, provider, providerProfile: effectiveProfile, model }}
         requireReconfiguration
         disabled={runtimeActionBusy || operationBlocksInput || isStarting}
-        onChange={(next) => {
-          settingsEditedRef.current = true;
-          setStagedBridgeId(next.bridgeId);
-          setProvider(next.provider);
-          setProviderProfile(next.providerProfile || next.provider);
-          setModel(next.model);
-        }}
+        onChange={stageSelection}
       />
       <div className="mt-1.5 flex items-center gap-2 border-t border-subtle px-2 pt-2 text-[12px] text-muted">
         <Icon
@@ -2849,148 +2290,14 @@ export function AgentChatPane({
       ) : null}
     </>
   );
-  const runtimeSection = settingsPanel.open ? (
-    <RuntimeSection
-      view={runtimeSectionView({
-        runtimeStatus,
-        startupStatus,
-        activityStatus,
-        startedAt: String(instance?.started_at || instance?.startedAt || ''),
-        stopReason: String(instance?.stop_reason || ''),
-        operations: operationQuery.data?.operations,
-        operationInFlight,
-        restartPending: lifecycle.isPending('restart') || applyFlow.state.phase === 'restarting',
-        now: panelNow,
-      })}
-      bridgeLabel={bridgeLabel}
-      provider={instanceProvider}
-      model={instanceModel}
-      transport={runtimeTransportOr(instance?.runtime_transport)}
-      folder={String(instance?.project_path || '')}
-      agentLabel={agentInstanceLabel}
-      touch={settingsPanel.mode === 'page'}
-      actionsDisabled={
-        !agentInstanceId ||
-        runtimeActionBusy ||
-        runtimeStopping ||
-        operationBlocksInput ||
-        (needsStart && conversationReadOnly)
-      }
-      showForceStop={forceStopVisible(runtimeStatus, operationBlocksInput)}
-      forceDisabled={forceActionBusy}
-      bridgeOffline={forceBridgeOffline}
-      pendingAction={
-        lifecycle.isPending('force_restart') ? 'force_restart'
-          : lifecycle.isPending('force_stop') ? 'force_stop'
-          : lifecycle.isPending('restart') ? 'restart'
-          : lifecycle.isPending('start') ? 'start'
-            : lifecycle.isPending('stop') ? 'stop'
-              : null
-      }
-      statusMessage={reconfigStatus}
-      onStart={() => void toggleRuntime()}
-      onStop={() => void toggleRuntime()}
-      onRestart={() => void restartRuntime()}
-      onForceStop={() => void forceRuntime('stop')}
-      onForceRestart={() => void forceRuntime('restart')}
-    />
-  ) : null;
-  // Sections 2-5 (T6): every control edits the draft above; nothing applies on click.
-  const draftBridgeLabel = bridgeLabelOf(destinationBridgeId);
-  const draftProviderOption = draftProviderOptions.find((p) => p.id === (draftConfig.providerProfile || draftConfig.provider));
-  // A change queued after this turn locks the draft: the footer shows and Restart now
-  // sends exactly what is queued; Cancel it to edit again.
-  const draftControlsDisabled = !agentInstanceId || runtimeActionBusy || operationBlocksInput || isStarting
-    || operation?.phase === 'waiting_for_idle';
-  const panelTouch = settingsPanel.mode === 'page';
-  const settingsSections = settingsPanel.open ? (
-    <>
-      <BridgeSection
-        view={bridgeRowsView({
-          bridges: writePolicy ? bridges.filter(b => allowsBotDestination(bridgeId(b))) : bridges,
-          currentBridgeId: instanceBridgeId,
-          projectId,
-          bridgePaths: projectQuery.data?.bridge_paths || [],
-          defaultPath: String(projectQuery.data?.project?.default_path || ''),
-          currentFolder: String(instance?.project_path || ''),
-        })}
-        selected={destinationBridgeId}
-        onSelect={(id) => dispatchDraft({ type: 'bridge', bridgeId: id, providers: null })}
-        manageFoldersHref={projectId ? projectEditHref(projectId) : undefined}
-        disabled={draftControlsDisabled}
-        loading={!bridgesQuery.data}
-        touch={panelTouch}
-      />
-      <ModelSection
-        providers={draftProviderOptions}
-        loaded={draftProvidersLoaded}
-        selectedProvider={draftConfig.providerProfile || draftConfig.provider}
-        selectedModel={draftConfig.model}
-        bridgeLabel={draftBridgeLabel}
-        onSelectProvider={(id) => dispatchDraft({ type: 'provider', id, providers: draftProviderOptions })}
-        onSelectModel={(next) => dispatchDraft({ type: 'model', model: next })}
-        onRefresh={() => void refreshDraftModels()}
-        refreshing={refreshModelsState.isLoading}
-        checkedAt={lastCheckedAt(draftProviderOptions)}
-        refreshError={draftRefreshError}
-        disabled={draftControlsDisabled}
-        touch={panelTouch}
-      />
-      <ConnectionSection
-        selected={draftConfig.transport}
-        onSelect={(transport) => dispatchDraft({ type: 'transport', transport })}
-        acp={acpAvailabilityCopy(draftProviderOption?.acp, {
-          provider: providerLabelOf(draftConfig),
-          bridge: draftBridgeLabel,
-        })}
-        onFix={(fix) => void fixDraftConnection(fix)}
-        fixPending={discoverProvidersState.isLoading || updateBridgeState.isLoading || installAcpState.isLoading}
-        fixError={draftFixError}
-        disabled={draftControlsDisabled}
-        touch={panelTouch}
-      />
-      <PermissionsSection
-        bypass={draftConfig.bypass}
-        transport={draftConfig.transport}
-        providerLabel={providerLabelOf(draftConfig)}
-        onChange={(bypass) => dispatchDraft({ type: 'bypass', bypass })}
-        disabled={draftControlsDisabled}
-        touch={panelTouch}
-      />
-    </>
-  ) : null;
-  const destinationFolder = bridgeRowsView({
-    bridges,
-    currentBridgeId: instanceBridgeId,
-    projectId,
-    bridgePaths: projectQuery.data?.bridge_paths || [],
-    defaultPath: String(projectQuery.data?.project?.default_path || ''),
-    currentFolder: String(instance?.project_path || ''),
-  }).rows.find((row) => row.bridgeId === destinationBridgeId)?.folder || '';
-  const applyFooter = settingsPanel.open ? (
-    <ApplyFooter
-      view={applyFooterView({
-        changes: applyFlow.changes,
-        flow: applyFlow.state,
-        midTurn: isWorking,
-        stopped: needsStart,
-        destinationBridge: draftBridgeLabel,
-        destinationFolder,
-        blockedMessage: draftApplyBlocked?.message || '',
-        issues: applyFlow.changes.length ? stagedConfigurationIssues : [],
-        busy:
-          !agentInstanceId ||
-          runtimeActionBusy ||
-          (operation?.phase !== 'recovery_required' && (operationBlocksInput || isStarting || runtimeStopping)),
-        now: panelNow,
-      })}
-      touch={panelTouch}
-      onApply={() => void (operation?.phase === 'recovery_required' ? applyFlow.retry() : applyFlow.apply())}
-      onRestartNow={() => void applyFlow.restartNow()}
-      onCancel={() => void applyFlow.cancelWaiting()}
-      onDiscard={() => { applyFlow.clear(); resetRuntimeConfiguration(); }}
-    />
-  ) : null;
+  // The panel's content (agentSettings/AgentRuntimeSections.tsx), shared with the Home Agents widget.
+  const panelParts = settingsPanel.open ? agentRuntimeSections(runtimeConfig, {
+    agentLabel: agentInstanceLabel,
+    now: panelNow,
+    touch: settingsPanel.mode === 'page',
+    allowsBridge: writePolicy ? (id) => allowsBotDestination(id) : undefined,
+    startBlocked: conversationReadOnly,
+  }) : null;
   const runtimeControls = (
     <div data-debug-id="conversation-runtime-controls" className="text-left">
       {runtimeStatusCard}
@@ -4003,10 +3310,10 @@ export function AgentChatPane({
         }
         agentLabel={<VaultText value={agentInstanceLabel} fallback="Agent" />}
         projectLabel={projectId ? <VaultText value={projectName} fallback="Project" /> : undefined}
-        runtime={runtimeSection}
-        footer={applyFooter}
+        runtime={panelParts?.runtime}
+        footer={panelParts?.footer}
       >
-        {settingsSections}
+        {panelParts?.sections}
       </AgentSettingsPanel>
 
       <Modal

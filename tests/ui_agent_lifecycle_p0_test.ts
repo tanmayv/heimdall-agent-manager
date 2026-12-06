@@ -122,7 +122,7 @@ for (const [code, message, expected] of [
 
 test('migrated lifecycle surfaces use the shared hook and retain inline failure regions', () => {
   for (const rel of [
-    'agents/AgentListPage.tsx', 'agents/AgentDetail.tsx', 'workbench/AgentChatPane.tsx',
+    'agents/AgentListPage.tsx', 'agents/AgentDetail.tsx', 'agentSettings/useAgentRuntimeConfig.ts',
     'workbench/AgentPtyWorkbenchPane.tsx', 'projects/ProjectLaunchModal.tsx',
   ]) {
     const src = read('src/ui/components/' + rel);
