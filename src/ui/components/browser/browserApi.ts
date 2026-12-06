@@ -1,5 +1,6 @@
 // Hub session API for shared-browser sessions (docs/shared-browser.md, "Hub session API").
 import { apiAbsoluteUrl } from '../../api/apiBase.ts';
+import { authenticatedStreamUrl } from '../../api/userStreamUrl.ts';
 import { isBrowserSessionId } from './browserProtocol.ts';
 
 export type BrowserBridge = {
@@ -126,15 +127,10 @@ export async function closeBrowserSession(sessionId: string): Promise<void> {
   await browserJson(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
 }
 
+// The viewer socket rides the session cookie plus expected_user; the Hub keeps the
+// route Session-only and Origin-checked. No ws-ticket: see authenticatedStreamUrl.
 export async function browserViewUrl(sessionId: string, signal?: AbortSignal): Promise<string> {
-  const reply: any = await browserJson('/api/v1/me/ws-ticket', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal,
-  });
-  if (typeof reply?.ticket !== 'string' || !reply.ticket) throw new BrowserApiError(500, 'invalid ticket');
-  const url = new URL(apiAbsoluteUrl(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}/view`));
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.searchParams.set('ticket', reply.ticket);
-  return url.toString();
+  const url = await authenticatedStreamUrl(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}/view`, signal);
+  if (!url) throw new BrowserApiError(500, 'no browser window');
+  return url;
 }

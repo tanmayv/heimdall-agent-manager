@@ -253,7 +253,6 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
         return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'about:blank', title: '', loading: false,
           can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
       }
-      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
       throw new Error(`unexpected fetch ${url.pathname}`);
     };
     const { createRoot } = await import('react-dom/client');
@@ -269,7 +268,9 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
       await settle();
       assert.ok(q('browser-state-connecting'), 'connecting state before frames');
       const socket = FakeSocket.instances.at(-1)!;
-      assert.match(socket.url, new RegExp(`/api/v1/browser/sessions/${SID}/view\\?ticket=tkt$`));
+      // Session cookie auth: no ws-ticket is minted and none rides the URL.
+      assert.match(socket.url, new RegExp(`/api/v1/browser/sessions/${SID}/view$`));
+      assert.ok(!requests.some((request) => request.includes('ws-ticket')), 'the viewer mints no ws-ticket');
       assert.ok(socket.url.startsWith('ws://'));
 
       await React.act(async () => {
@@ -373,11 +374,80 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
   });
 });
 
+test('a handshake Firefox holds back is not aborted; an open socket with no hello is retried with backoff', async (t) => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async (input: string) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === `/api/v1/browser/sessions/${SID}`) {
+        return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'about:blank', title: '', loading: false,
+          can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
+      }
+      throw new Error(`unexpected fetch ${url.pathname}`);
+    };
+    const savedRandom = Math.random;
+    Math.random = () => 0; // no jitter: the full backoff ceiling
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const tick = (ms: number) => React.act(async () => { t.mock.timers.tick(ms); });
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const held = FakeSocket.instances.at(-1)!;
+      // Firefox's delay-failed-reconnects can hold an upgrade for tens of seconds.
+      await tick(60_000);
+      assert.equal(held.readyState, 0, 'a handshake still opening at 60s is left alone');
+      assert.equal(FakeSocket.instances.length, 1, 'no retry while the handshake is pending');
+      await tick(15_000);
+      assert.equal(held.readyState, 3, 'a handshake stuck past the guard is closed');
+
+      // Once open, the Hub's hello is due within 10s; a silent socket is retried.
+      await React.act(async () => held.onclose?.());
+      await tick(1_000);
+      await settle();
+      const silent = FakeSocket.instances.at(-1)!;
+      assert.notEqual(silent, held, 'first retry after 1s');
+      await React.act(async () => silent.open());
+      await tick(9_999);
+      assert.equal(silent.readyState, 1);
+      await tick(1);
+      assert.equal(silent.readyState, 3, 'no hello within 10s of open closes the socket');
+      await React.act(async () => silent.onclose?.());
+      await tick(1_999);
+      await settle();
+      assert.equal(FakeSocket.instances.at(-1), silent, 'the second retry backs off to 2s');
+      await tick(1);
+      await settle();
+      const live = FakeSocket.instances.at(-1)!;
+      assert.notEqual(live, silent);
+
+      // A hello is protocol-ready: the hello timer stops and the backoff resets.
+      await React.act(async () => {
+        live.open();
+        live.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '' }));
+      });
+      await tick(30_000);
+      assert.equal(live.readyState, 1, 'a socket that said hello stays open');
+      await React.act(async () => { live.close(); live.onclose?.(); });
+      await tick(1_000);
+      await settle();
+      assert.notEqual(FakeSocket.instances.at(-1), live, 'after a hello the retry starts again at 1s');
+    } finally {
+      await React.act(async () => root.unmount());
+      t.mock.timers.reset();
+      Math.random = savedRandom;
+    }
+  });
+});
+
 test('closing the tab closes its viewer socket and nothing more is sent', async () => {
   await withDom(async (dom) => {
     (globalThis as any).fetch = async (input: string) => {
       const url = new URL(String(input), 'http://localhost');
-      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
       return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example', loading: false,
         can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
     };
@@ -714,7 +784,6 @@ test('a desktop-backed tab places the native view over its page area, follows co
         return json({ session_id: SID2, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: '', loading: false,
           can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'stream' }, 201);
       }
-      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
       throw new Error(`unexpected fetch ${url.pathname}`);
     };
     host.noteDesktopOpeningUrl(SID, 'https://example.com/');
@@ -816,7 +885,6 @@ test('a desktop-backed session outside the desktop app is not streamed and offer
   await withDom(async (dom) => {
     (globalThis as any).fetch = async (input: string) => {
       const url = new URL(String(input), 'http://localhost');
-      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
       return json({ session_id: SID, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: 'Example', loading: false,
         can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'desktop' });
     };
@@ -850,7 +918,6 @@ test('a stream tab on the web shows no backing switch', async () => {
   await withDom(async (dom) => {
     (globalThis as any).fetch = async (input: string) => {
       const url = new URL(String(input), 'http://localhost');
-      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
       return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example', loading: false,
         can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'stream' });
     };
