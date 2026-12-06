@@ -7,7 +7,7 @@ import { ApiError, apiUrl, cookieJsonFetch, cookieMutation, errorFromResponse } 
 import { chatEndpoints, useFetchConversationMessagesQuery } from '../../api/endpoints/chats';
 import { useFetchAgentInstanceQuery } from '../../api/endpoints/agents';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
-import { authenticatedStreamUrl } from '../../api/userStreamUrl';
+import { voiceSessionStreamUrl } from '../../api/userStreamUrl';
 import { getExpectedUserGeneration, getExpectedUserId } from '../../utils/expectedUser';
 import { prepareChatWriteIntent } from '../../utils/chatWriteIntent';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
@@ -116,14 +116,9 @@ export function CallProvider({ children, manager: injected, userId = '' }: { chi
       })) || undefined;
     },
     async connect(focus, opus, signal, debug) {
-      const { ticket } = await cookieMutation('/me/ws-ticket', 'POST');
-      if (!ticket) throw new Error('Could not attach voice socket.');
-      const url = new URL(await authenticatedStreamUrl('/api/v1/voice/sessions/' + encodeURIComponent(focus.session_id)));
-      url.searchParams.set('device_id', this.deviceId);
-      url.searchParams.set('epoch', String(focus.epoch));
-      url.searchParams.set('ticket', ticket);
-      if (opus) url.searchParams.set('ogg_opus', '1');
-      if (debug) url.searchParams.set('debug_report', '1');
+      // Cookie + expected_user auth, like /api/v1/user-ws (see voiceSessionStreamUrl).
+      const url = await voiceSessionStreamUrl(focus.session_id, { deviceId: this.deviceId, epoch: focus.epoch, opus, debug });
+      if (!url) throw new Error('Could not attach voice socket.');
       signal.throwIfAborted();
       return new WebSocket(url);
     },

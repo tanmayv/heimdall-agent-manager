@@ -427,3 +427,61 @@ test_budget_http_longpoll_is_configurable :: proc(t: ^testing.T) {
 	testing.expect_value(t, limit, 3)
 	testing.expect_value(t, mode, budget.Mode.Enforce)
 }
+
+// Voice WS 401 loop (chain_18ee9c8d1598161e): an expired or invalid ?ticket= on a
+// user WebSocket upgrade is a failed sign-in charged to the IP, never an unmetered
+// request; browser voice sockets authenticate with the session cookie and
+// expected_user, exactly like /api/v1/user-ws.
+@(test)
+test_budget_user_ws_invalid_ticket_is_metered_and_cookie_auth_gates_expected_user :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	graph: app.App_Graph
+	db_path, ok := budget_test_graph(t, &graph, "wsticket")
+	defer _ = os.remove(db_path)
+	if !ok do return
+	defer app.shutdown_graph(&graph)
+	graph.budgets.http_ip.mode = .Off
+
+	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil, "listen_tcp must succeed")
+	if listen_err != nil do return
+	defer net.close(listener)
+	bound, _ := net.bound_endpoint(listener)
+	browser, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = bound.port})
+	testing.expect(t, dial_err == nil, "dial_tcp must succeed")
+	if dial_err != nil do return
+	defer net.close(browser)
+	hub_sock, _, accept_err := net.accept_tcp(listener)
+	testing.expect(t, accept_err == nil, "accept_tcp must succeed")
+	if accept_err != nil do return
+	defer net.close(hub_sock)
+
+	upgrade_headers := []contracts.HTTP_Header{{name = "Upgrade", value = "websocket"}, {name = "Sec-WebSocket-Key", value = "dGhlIHNhbXBsZSBub25jZQ=="}}
+	for path in ([]string{"/api/v1/voice/sessions/vc_18eea004995a35d0", "/api/v1/user-ws"}) {
+		before := sync.atomic_load(&graph.budgets.unmetered_seen)
+		req := api_http.Request{method = "GET", path = path, query = "device_id=tab&epoch=1&ticket=uwst_expired", request_id = "req_ws_ticket", remote_addr = "192.0.2.40", headers = upgrade_headers}
+		matched := api_http.router_dispatch_long_lived(&graph.router, req, hub_sock, .Upgrade)
+		testing.expectf(t, matched, "%s is an upgrade route", path)
+		buf: [512]u8
+		n, _ := net.recv_tcp(browser, buf[:])
+		reply := string(buf[:n])
+		testing.expectf(t, strings.has_prefix(reply, "HTTP/1.1 401"), "%s: expired ticket is refused with 401, got %q", path, reply)
+		testing.expectf(t, strings.contains(reply, "websocket ticket is invalid or expired"), "%s: refusal names the ticket, got %q", path, reply)
+		testing.expectf(t, sync.atomic_load(&graph.budgets.unmetered_seen) == before, "%s: invalid ticket counted as unmetered", path)
+		testing.expect(t, !budget.scope_active(), "the scope is closed after the upgrade probe")
+	}
+
+	// Cookie auth on the voice path: the session cookie authenticates, and
+	// expected_user must name the signed-in user (REQ-SWFIX-STALE-1).
+	alice := hub_test_user_headers(&graph, "alice")
+	voice := "/api/v1/voice/sessions/vc_18eea004995a35d0"
+	principal, authed, _ := api_http.user_ws_authenticate(&graph.user_handlers, api_http.Request{method = "GET", path = voice, query = "device_id=tab&epoch=1&expected_user=alice", request_id = "req_ws_cookie", headers = alice[:]})
+	testing.expect(t, authed, "session cookie + matching expected_user authenticates the voice socket")
+	testing.expect_value(t, principal.user_id, "alice")
+	testing.expect_value(t, principal.kind, contracts.Auth_Kind.Session)
+	_, mismatched, refusal := api_http.user_ws_authenticate(&graph.user_handlers, api_http.Request{method = "GET", path = voice, query = "device_id=tab&epoch=1&expected_user=bob", request_id = "req_ws_cookie_mismatch", headers = alice[:]})
+	testing.expect(t, !mismatched, "expected_user for another account is refused")
+	testing.expect(t, strings.contains(refusal.body, "signed-in account changed"), refusal.body)
+	_, anonymous, _ := api_http.user_ws_authenticate(&graph.user_handlers, api_http.Request{method = "GET", path = voice, query = "device_id=tab&epoch=1&expected_user=alice", request_id = "req_ws_anon"})
+	testing.expect(t, !anonymous, "no cookie and no ticket is refused")
+}

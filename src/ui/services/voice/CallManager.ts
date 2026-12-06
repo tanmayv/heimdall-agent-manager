@@ -108,6 +108,8 @@ export interface CallEnvironment {
   release(focus: CallFocus): Promise<void>;
   follow?(focus: CallFocus): Promise<CallFocus | undefined>;
   connect(focus: CallFocus, opus: boolean, signal: AbortSignal, debug?: boolean): Promise<WebSocket>;
+  /** Jitter source for reconnect backoff, in [0, 1). Defaults to Math.random. */
+  random?(): number;
   capture(events: CaptureEvents, settings: VadSettings, signal: AbortSignal, audioContext?: AudioContext, playbackReference?: AudioNode): Promise<Capture>;
   playback(playing: (playing: boolean) => void, log: VoiceLog): CallPlayback;
   supportsOpus(): Promise<boolean>;
@@ -124,6 +126,11 @@ const MAX_UTTERANCE_FRAMES = 1750; // 56s, below the relay cap.
 const MAX_ENDED_SPEAKER_SEGMENTS = 3; // Keep one additional slot for live capture.
 const BUFFER_LIMIT = 256 * 1024;
 const PAUSE_GRACE_MS = 120_000;
+// Paused calls retry with bounded exponential backoff (1.25s, 2.5s, 5s, 10s, then 15s),
+// each delay jittered down by up to half. A fixed short retry kept feeding Firefox's
+// per-host WebSocket reconnect delay (network.websocket.delay-failed-reconnects).
+const RECONNECT_BASE_MS = 1_250;
+const RECONNECT_MAX_MS = 15_000;
 const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
@@ -292,6 +299,8 @@ interface Run {
   muted: boolean;
   muteRevision: number;
   pausedAt?: number;
+  /** Reconnect attempts scheduled since the call was last ready; drives the backoff. */
+  reconnectAttempts: number;
   timer?: ReturnType<typeof setTimeout>;
   watchdog?: ReturnType<typeof setTimeout>;
   statusTimer?: ReturnType<typeof setTimeout>;
@@ -668,7 +677,7 @@ export class CallManager {
   }
 
   private newRun(target: CallTarget, profile: VoiceProfile, playback: CallPlayback, muted: boolean, debug?: VoiceDebugRecorder): Run {
-    return { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, statusQueue: [], walkieHeld: [], ttsUnavailable: false,
+    return { target, debug, playback, abort: new AbortController(), ready: false, muted, muteRevision: 0, reconnectAttempts: 0, statusQueue: [], walkieHeld: [], ttsUnavailable: false,
       wakeFailed: false, sawWake: false, up: 0, down: 0, turnSeq: 0, played: false, ring: [], held: false,
       sent: new Set(), pending: [], resolved: new Set(), finalized: new Set(), completedReplies: new Set(), interrupted: new Map(), work: Promise.resolve(),
       opus: false, profile, posting: new Map(), observed: new Map(), recentOutput: [], outputSeq: 0 };
@@ -883,9 +892,17 @@ export class CallManager {
     this.setPhase(r);
     clearTimeout(r.timer);
     const remaining = PAUSE_GRACE_MS - (Date.now() - r.pausedAt);
+    const delay = this.reconnectDelay(r.reconnectAttempts);
     if (remaining <= 0) this.expirePause(r);
-    else if (this.foreground && remaining > 1250) r.timer = setTimeout(() => { void this.attach(r); }, 1250);
-    else r.timer = setTimeout(() => this.expirePause(r), remaining);
+    else if (this.foreground && remaining > delay) {
+      r.reconnectAttempts++;
+      r.timer = setTimeout(() => { void this.attach(r); }, delay);
+    } else r.timer = setTimeout(() => this.expirePause(r), remaining);
+  }
+  private reconnectDelay(attempt: number) {
+    const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(attempt, 16));
+    const jitter = Math.min(Math.max(this.env.random?.() ?? Math.random(), 0), 1);
+    return Math.round(ceiling * (1 - jitter / 2));
   }
   private expirePause(r: Run) {
     if (!this.isCurrent(r) || !r.pausedAt) return;
@@ -2043,6 +2060,7 @@ export class CallManager {
         if (phase === 'ready' && this.isCurrent(r)) {
           r.ready = true;
           r.pausedAt = undefined;
+          r.reconnectAttempts = 0;
           clearTimeout(r.timer);
           this.setPhase(r);
           this.ensureCapture(r);

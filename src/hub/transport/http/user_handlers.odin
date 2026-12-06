@@ -130,6 +130,9 @@ issue_user_ws_ticket_handler :: proc(ctx: rawptr, req: Request) -> Response {
 user_ws_authenticate :: proc(handlers: ^User_Handlers, req: Request) -> (contracts.Auth_Context, bool, Response) {
 	ticket := query_value(req.query, "ticket")
 	if ticket != "" {
+		// A ticket is a credential: an invalid or expired one is a failed sign-in
+		// (charged to the IP), not an unmetered request.
+		budget_auth_attempted()
 		principal, ok := user_ws_ticket_store_consume(&handlers.ws_tickets, ticket)
 		if !ok do return {}, false, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket is invalid or expired"), req.request_id)
 		return principal, true, {}

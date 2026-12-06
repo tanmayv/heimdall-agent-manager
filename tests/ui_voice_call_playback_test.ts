@@ -2503,3 +2503,105 @@ test('walkie-talkie mode holds speech until "over" and ends the call on "over an
     f.manager.setWalkieTalkie(false);
   }
 });
+
+test('a paused call reconnects with bounded exponential backoff that resets once ready and ends at the grace', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const sockets: any[] = [];
+  let attempts = 0;
+  let healthy = false;
+  const flush = async () => { for (let i = 0; i < 5; i++) await setImmediate(); };
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() {
+      return { conflict: false, focus: { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' } };
+    },
+    async connect() {
+      attempts++;
+      if (attempts > 1 && !healthy) throw new Error('401 websocket ticket is invalid or expired');
+      const socket: any = { readyState: 1, bufferedAmount: 0, send() {}, close() {} };
+      sockets.push(socket);
+      return socket as WebSocket;
+    },
+    async capture() { return { mute() {}, close() {} }; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+    random: () => 0, // no jitter: the full delay
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  await manager.start(target, profile);
+  assert.equal(attempts, 1);
+  sockets[0].onclose({ code: 1006, wasClean: false });
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  // Each failed attach doubles the wait, capped at 15s.
+  let expected = 1;
+  for (const delay of [1_250, 2_500, 5_000, 10_000, 15_000, 15_000]) {
+    t.mock.timers.tick(delay - 1);
+    await flush();
+    assert.equal(attempts, expected, 'no retry before ' + delay + 'ms');
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(attempts, ++expected, 'retry after ' + delay + 'ms');
+    assert.equal(manager.snapshot().active?.state, 'paused');
+  }
+  // A healthy connection resets the backoff.
+  healthy = true;
+  t.mock.timers.tick(15_000);
+  await flush();
+  assert.equal(attempts, ++expected);
+  const live = sockets.at(-1);
+  live.onmessage({ data: JSON.stringify({ type: 'voice_status', phase: 'ready' }) });
+  live.onmessage({ data: JSON.stringify({ type: 'voice_codec', codec: 'pcm16' }) });
+  assert.notEqual(manager.snapshot().active?.state, 'paused');
+  healthy = false;
+  live.onclose({ code: 1006, wasClean: false });
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  t.mock.timers.tick(1_249);
+  await flush();
+  assert.equal(attempts, expected, 'reset backoff starts at the base delay');
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(attempts, ++expected);
+  // Retries continue (1.25s+2.5s+5s+10s+15s*n) until the next wait would outlast
+  // PAUSE_GRACE_MS; then the call expires exactly at the grace, without another attach.
+  let elapsed = 1_250;
+  for (const delay of [2_500, 5_000, 10_000, 15_000, 15_000, 15_000, 15_000, 15_000, 15_000]) {
+    t.mock.timers.tick(delay);
+    await flush();
+    elapsed += delay;
+    assert.equal(attempts, ++expected);
+  }
+  assert.equal(elapsed, 108_750);
+  t.mock.timers.tick(120_000 - elapsed - 1);
+  await flush();
+  assert.equal(manager.snapshot().active?.state, 'paused');
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(manager.snapshot().active, undefined);
+  assert.match(manager.snapshot().error?.text ?? '', /could not reconnect/);
+  assert.equal(attempts, expected, 'no attach is wasted past the grace');
+});
+
+test('reconnect backoff jitter only shortens the delay, by at most half', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  let attempts = 0;
+  const socket: any = { readyState: 1, bufferedAmount: 0, send() {}, close() {} };
+  const manager = new CallManager({
+    deviceId: 'tab',
+    async acquire() {
+      return { conflict: false, focus: { session_id: 'call', epoch: 1, device_id: 'tab', agent_instance_id: 'agent' } };
+    },
+    async connect() { if (++attempts > 1) throw new Error('refused'); return socket as WebSocket; },
+    playback: playbackStub,
+    async supportsOpus() { return false; },
+    random: () => 0.9999,
+  } as CallEnvironment);
+  t.after(() => manager.destroy());
+  await manager.start(target, profile);
+  socket.onclose({ code: 1006, wasClean: false });
+  t.mock.timers.tick(624);
+  await setImmediate();
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(attempts, 2, 'first retry at half of 1.25s');
+});
