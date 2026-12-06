@@ -106,7 +106,26 @@ export interface DesktopCapabilities {
   daemonUrl: string;
   /** Read-only window chrome state (see hooks/useWindowChrome.ts), or null. */
   windowChrome: unknown;
+  /** Desktop webview browser tabs (src/ui/electron/browserViews.cts), or null on the web or an older app. */
+  browserViews: DesktopBrowserViewsApi | null;
 }
+
+export interface DesktopBrowserViewBounds { x: number; y: number; width: number; height: number }
+
+/**
+ * Native browser views for shared-browser sessions, keyed by session id. Bounds
+ * are CSS pixels of the app page; the main process scales them by the zoom.
+ */
+export interface DesktopBrowserViewsApi {
+  schemaVersion: 1;
+  create(sessionId: string, url?: string): Promise<{ ok: boolean; sessionId?: string; targetId?: string; error?: string }>;
+  setBounds(sessionId: string, bounds: DesktopBrowserViewBounds, visible?: boolean): Promise<{ ok: boolean; error?: string }>;
+  destroy(sessionId: string): Promise<{ ok: boolean; error?: string }>;
+  /** Loopback CDP endpoint (with the per-launch token) serving only these views. */
+  relay(): Promise<{ ok: boolean; endpoint?: string; error?: string }>;
+}
+
+const BROWSER_VIEW_METHODS = ['create', 'setBounds', 'destroy', 'relay'] as const;
 
 export function desktopCapabilities(): DesktopCapabilities {
   let api: any = null;
@@ -123,6 +142,8 @@ export function desktopCapabilities(): DesktopCapabilities {
     openExternal: typeof api?.openExternal === 'function' ? api.openExternal : null,
     daemonUrl: String(api?.daemonUrl || ''),
     windowChrome: api?.windowChrome && typeof api.windowChrome === 'object' ? api.windowChrome : null,
+    browserViews: api?.browserViews?.schemaVersion === 1 && BROWSER_VIEW_METHODS.every((name) => typeof api.browserViews[name] === 'function')
+      ? api.browserViews as DesktopBrowserViewsApi : null,
   };
 }
 

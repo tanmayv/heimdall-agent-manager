@@ -524,6 +524,62 @@ base64 PNG and its pixel size from the PNG header; replies up to 48 MiB are
 read. `ham-ctl` writes the PNG to `--out` or `$TMPDIR/ham-browser-<id>-<ms>.png`
 and prints the path.
 
+## Desktop webview tabs (Electron host)
+
+In the desktop app a shared-browser session can be shown as a native view
+instead of streamed frames. This section covers the Electron side only
+(`src/ui/electron/browserViews.cts`, `browserRelay.cts`); the bridge and UI
+wiring build on it.
+
+- **Views.** `window.odinApi.browserViews` (`desktopCapabilities().browserViews`)
+  has `create(sessionId, url?)`, `setBounds(sessionId, {x, y, width, height},
+  visible?)`, `destroy(sessionId)` and `relay()`. Each session gets one
+  `WebContentsView` in the main window, in partition
+  `persist:heimdall-browser`, sandboxed, with context isolation, no preload,
+  no Node integration and no `<webview>`. Bounds are CSS pixels of the app page;
+  the main process scales them by the page zoom. A view starts hidden until it
+  is positioned; bounds set while it is still being created apply once it
+  exists. A session's entry is registered before any await, so a second
+  `create` for the same id returns the first one's result, a `destroy` during
+  `create` makes that create close its view and fail, and pending creates
+  count toward the limit of 8 views. A reload or new document in the app
+  window closes them all. URLs must be http(s) or `about:blank`; the partition
+  cancels `file:`, `chrome:` and other schemes, grants no permissions, cancels
+  page-started downloads (no save dialog), and its user agent drops the
+  Electron and app tokens. Popups load in the same view.
+- **IPC.** The four channels (`heimdall-browser-view:create|set-bounds|destroy|relay`)
+  are registered through `bridgeHandler`, so only the main window's own
+  document on the trusted UI origin can call them.
+- **Relay.** The main process attaches `webContents.debugger` to each view and
+  serves those debuggers, and nothing else, on `127.0.0.1` with an OS-chosen
+  port and a random per-launch token: `relay()` returns
+  `http://127.0.0.1:<port>/<token>/`. `json/version`, `json/list` and the
+  `devtools/browser/<id>` and `devtools/page/<targetId>` WebSockets all sit
+  under the token; a wrong token is a 404, and a request with an `Origin`
+  header or a host other than `127.0.0.1`/`localhost` on that port is a 403.
+  The relay synthesizes the browser-level Target domain (`Browser.getVersion`,
+  `Target.setAutoAttach` in flatten mode, `setDiscoverTargets`, `getTargets`,
+  `getTargetInfo`, `attachToTarget`, `detachFromTarget`), so Playwright
+  `connectOverCDP(relay)` sees exactly the views as pages; iframes and workers
+  arrive through the view's own auto-attach. It refuses `Target.createTarget`
+  and `closeTarget` (tabs are opened and closed from Heimdall),
+  `attachToBrowserTarget`, and in page sessions every other `Target`
+  command, the `Browser`, `SystemInfo`, `Tethering` and `Tracing` domains,
+  `Page.setDownloadBehavior`, and `Page.navigate` to anything but http(s) or
+  `about:blank`. `DOM.setFileInputFiles` (Playwright `setInputFiles`) stays
+  available: the token holder is a local process that can already read those
+  files. When the last
+  client leaves a view, its debugger is detached and re-attached so no
+  interception or emulation is left behind.
+- **Never the UI.** The app never opens `--remote-debugging-port` or a debugging
+  pipe, and the UI renderer is never registered with the relay: it is not
+  listed, and attaching to its target id fails.
+- **Screenshots need a shown window.** `Page.captureScreenshot` (and so
+  screencast frames and Playwright screenshots) waits for a compositor frame:
+  it times out while the app window is minimized or hidden, and under
+  `--ozone-platform=headless`. A view hidden with `setBounds(..., false)` in a
+  shown window still captures.
+
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
@@ -580,6 +636,12 @@ tab's shape and settle on one still. On the
 ctl side, `main.test_browser_argv_parses_commands`,
 `main.test_browser_exec_against_bridge` and
 `main.test_browser_screenshot_writes_png` run against a fake bridge endpoint.
+
+Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
+a fake Electron): loopback bind, token, Origin and Host checks, Target
+synthesis and filtering, the UI target never listed or attachable, child
+sessions, fragmented and large WebSocket messages, view preferences,
+validation, bounds and teardown.
 
 ### End to end
 

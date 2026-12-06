@@ -49,6 +49,16 @@ contextBridge.exposeInMainWorld('odinApi', {
     show: (plan: { title: string; body: string; tag: string; route: string }) =>
       ipcRenderer.invoke('heimdall-notifications:show', plan),
   },
+  // Desktop webview browser tabs, by shared-browser session id. The main
+  // process re-checks the sender origin (bridgeHandler) and validates input.
+  browserViews: {
+    schemaVersion: 1,
+    create: (sessionId: string, url?: string) => ipcRenderer.invoke('heimdall-browser-view:create', sessionId, url || ''),
+    setBounds: (sessionId: string, bounds: { x: number; y: number; width: number; height: number }, visible = true) =>
+      ipcRenderer.invoke('heimdall-browser-view:set-bounds', sessionId, bounds, visible),
+    destroy: (sessionId: string) => ipcRenderer.invoke('heimdall-browser-view:destroy', sessionId),
+    relay: () => ipcRenderer.invoke('heimdall-browser-view:relay'),
+  },
   pickDirectory: () => ipcRenderer.invoke('odin-api:pick-directory'),
   daemonUrl: process.env.HEIMDALL_DAEMON_URL || '',
   hubApiBaseUrl: process.env.HEIMDALL_HUB_API_URL || process.env.HEIMDALL_HUB_URL || '',
