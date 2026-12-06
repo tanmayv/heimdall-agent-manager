@@ -213,6 +213,33 @@ a user decides, and they still hold the chain back from auto-archive.
 A completion stays pending if the Bridge cannot read any of its stored outcome
 evidence.
 
+### Knowledge check
+
+After a chain completes, the unlocked Bridge checks it against knowledge
+topics as one more step of its 30-second refresh pass. It pulls up to 16
+unchecked chains from `GET /api/v1/bridge/knowledge-checks`, and for each
+changed done task builds a query from the task's title and goal, decisions,
+dead ends and then its description (1,500 bytes at most, clipped from the end,
+so the description goes first). A part that still holds a sealed `vault:`
+token is left out. It ranks the topic sections the
+task's project can see and takes the best topic per task.
+
+A topic is kept when it is the best match for at least 2 tasks or 20% of
+them, at most 3 topics. With fewer than 3 tasks, only a topic every task
+matched counts. With 3 to 5 tasks, 20% is a single task, so each task's best
+topic counts. The result goes to `POST /api/v1/bridge/events` as
+`chain.knowledge_check` (topics found) or `chain.knowledge_check_clear`, keyed
+`<chain_id>:<generation>`. It carries ids and counts only, never task text.
+
+Nothing is kept on the Bridge between passes. If the vault locks, the index
+changes or a post fails, the chain stays unchecked on the Hub and is redone;
+the key makes a repeat a duplicate. A pass scores about 200 tasks and always
+finishes its first chain.
+
+Completed tasks are compacted and their rows carry no text. The Hub still sends
+a compacted task's title and goal, and the Bridge keeps them in a table search
+cannot read, only for this check.
+
 ## Recall evaluation
 
 The recall harness measures whether a retriever returns the evidence an agent needs.

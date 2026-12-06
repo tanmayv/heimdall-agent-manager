@@ -29,3 +29,19 @@ Knowledge_Check :: struct {
 	// needs_action for longer than Knowledge_Check_Stale_Days.
 	stale: bool `json:"stale,omitempty"`,
 }
+
+// Bridge -> Hub result of one check, sent through Bridge_Events_Path with
+// idempotency key "<chain_id>:<generation>". Data keys (TOPQ-4b registers them):
+//   project_id (id, optional), generation (int), through (id),
+//   new_task_count, new_decision_count, new_dead_end_count (int),
+//   and for Knowledge_Check_Event_Type only: topic_ids (id list, at most
+//   Knowledge_Check_Max_Topics), topic_count, max_task_count (int) and
+//   matches (id list of "<topic_id>:<task_id>", at most
+//   Knowledge_Check_Max_Topic_Tasks per topic; stored on the check row, not
+//   carried in the emitted event).
+Knowledge_Check_Event_Type :: "chain.knowledge_check"
+Knowledge_Check_Clear_Event_Type :: "chain.knowledge_check_clear"
+Knowledge_Check_Max_Topics :: 3
+// shortcut: the agent sees at most this many matched tasks per topic; the
+// event's counts stay exact.
+Knowledge_Check_Max_Topic_Tasks :: 20
