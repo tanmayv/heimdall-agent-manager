@@ -3128,12 +3128,6 @@ bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) ->
 	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile)
 }
 
-// bridge_runtime_launch_agent_pty_host is the wrapper-free launch path (BR-2).
-// The bootstrap was already assembled/published above; here we (1) materialize
-// the run_dir + HEIMDALL_* env directly on disk via BR-1, (2) lazy-start the
-// ham-pty-host daemon, and (3) spawn (or restart, if the instance is already
-// registered) the agent under the daemon PTY. Retry/backoff on spawn preserves
-// AC-5 launch resilience.
 // An unknown model is a configuration error, not a missing provider binary:
 // report it before the spawn builder folds it into provider_missing.
 bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: string) -> string {
@@ -3141,6 +3135,12 @@ bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: stri
 	return ""
 }
 
+// bridge_runtime_launch_agent_pty_host is the wrapper-free launch path (BR-2).
+// The bootstrap was already assembled/published above; here we (1) materialize
+// the run_dir + HEIMDALL_* env directly on disk via BR-1, (2) lazy-start the
+// ham-pty-host daemon, and (3) spawn (or restart, if the instance is already
+// registered) the agent under the daemon PTY. Retry/backoff on spawn preserves
+// AC-5 launch resilience.
 bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "") -> (ok: bool, detail: string, err: Bridge_Error) {
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
