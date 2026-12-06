@@ -348,7 +348,7 @@ browser_encode :: proc(message: Browser_Message, allocator := context.allocator)
 
 // Map parsing collapses duplicate members and ignores numeric conversion
 // failures, so count members and check numbers lexically.
-@(private = "file")
+@(private)
 browser_members_valid :: proc(raw: string, expected: int) -> bool {
 	t := json.make_tokenizer(raw, .JSON, true)
 	count := 0
@@ -367,21 +367,21 @@ browser_members_valid :: proc(raw: string, expected: int) -> bool {
 	}
 }
 
-@(private = "file")
+@(private)
 browser_keys :: proc(o: json.Object, keys: ..string) -> bool {
 	if len(o) != len(keys) do return false
 	for k in keys do if k not_in o do return false
 	return true
 }
 
-@(private = "file")
+@(private)
 browser_str :: proc(o: json.Object, key: string, out: ^string) -> bool {
 	s, ok := o[key].(json.String)
 	out^ = string(s)
 	return ok
 }
 
-@(private = "file")
+@(private)
 browser_bool :: proc(o: json.Object, key: string, out: ^bool) -> bool {
 	b, ok := o[key].(json.Boolean)
 	out^ = bool(b)
