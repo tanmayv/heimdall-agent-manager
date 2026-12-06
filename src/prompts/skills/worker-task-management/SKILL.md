@@ -59,11 +59,18 @@ The Bridge writes `<run_dir>/TASK.md` before your turn. It is your authoritative
 `ham-ctl lease next` returns your lease (`status: current` when active, `waiting` when waiting), grants a ready task
 (`granted`, rewrites `TASK.md`) or returns `none` (with the task and the first refusal reason when an item for you exists but cannot be granted). A review lease's JSON carries `lease.review_focus` when the brief names one for your agent.
 
-### Reuse prior work when the brief calls for it
+### Before you start: recall prior work
 
-Start with this task's dependency handoffs, decisions and dead ends. If you need
-earlier work in the project, use a short, budgeted local recall; keep the query
-scoped to the problem in the brief.
+Start with this task's dependency handoffs, decisions and dead ends. Then, if
+`TASK.md` has no `## Relevant prior work` section or it says `Prior work not
+loaded`, run one budgeted local recall on the brief's goal before you change
+anything (it takes seconds and often surfaces a dead end you would repeat):
+
+```sh
+./bin/ham-ctl recall "<the brief's goal in a few words>" --limit 5 --token-budget 1800
+```
+
+For narrower questions later, keep the query scoped to the problem in the brief.
 
 ```sh
 ./bin/ham-ctl recall "What failed when validating the migration?" --scope task,memory --near-project-id proj_123 --limit 5 --token-budget 1800
@@ -108,6 +115,15 @@ The tasks after yours see only their `TASK.md`. What you write here is what they
 | `--output-file` | dependents (inline when small), workflow fan-out / templates |
 
 **Record every decision others might re-open and every dead end in these flags, not only in the summary text** (protocol rule 11).
+
+When you submit, check you have given:
+- **Decisions, each with its why**: the choice, the alternative you rejected and the reason.
+- **Dead ends**: what you tried that failed, and the symptom, so nobody retries it.
+- **Gotchas**: a build quirk, flaky test or environment trap you hit (as a dead end or decision).
+
+Good: `--decision "Hint on stderr, not an error: submit must never block"` `--dead-end "dev-odin.sh test without nix develop: libham_nats missing at link"`.
+Bad: `--decision "Implemented the feature"` (no choice, no why) or no flags at all.
+`lease submit` prints a one-line hint when neither flag is given; it never blocks.
 
 ```bash
 # Finished

@@ -98,6 +98,7 @@ Agents see only their `TASK.md`. Use the channels the Hub carries forward:
 |---|---|---|
 | Conventions every task must follow ("use `pytest -q`", "never touch `legacy/`") | `task-chain summary set` (≤ 60 lines) | every agent, every attempt |
 | What a task produced, decided, ruled out | worker's `lease submit` `--summary`, `--decision`, `--dead-end`, `--output-file` | dependents (full), every task (summary line 1 + dead ends in the chain summary) |
+| Prior work for a new brief | `ham-ctl recall "<goal>" --limit 5` before you write the brief; cite what applies in `brief.inputs` | that task |
 | Extra context for one task | `brief.inputs` | that task |
 | Lessons that outlive the chain (build quirks, project rules) | `ham-ctl memory propose` (project scope) | future chains |
 
@@ -175,7 +176,7 @@ For a worker block (`waiting_on coordinator`), read the reason and task comment,
 ## 8. You as assignee and reviewer
 Your agent is an ordinary assignee and reviewer: assign a task to it (`brief.assignee`) or list it in `reviewers`, and you serve that item yourself. Nothing is pushed to you and you are never started, stopped or restarted for a task:
 - `[taskv2] ready for you: task …` or `… review of task …` means run `lease next`. It returns, in order: your active lease, a review you owe, rework on a task assigned to you, new ready work assigned to you, otherwise `none` (with the task and the first refusal reason when an item exists but cannot be granted).
-- Work an assigned task per `worker-task-management` and `lease submit`. Your lease is deleted on submit or block, so you can pull the next item at once; rework comes back as a ready task assigned to you.
+- Work an assigned task per `worker-task-management`: run `ham-ctl recall "<goal>"` first when `TASK.md` has no or a not-loaded `## Relevant prior work` section, and `lease submit` with `--decision` (choice and why) and `--dead-end` items. Your lease is deleted on submit or block, so you can pull the next item at once; rework comes back as a ready task assigned to you.
 - Review per `worker-task-management` §7 and `review post`. Nobody approves their own work: you may not review, or post `--on-behalf-of user` for, an attempt your agent authored (`author_self_review`).
 - `requires_user_approval` has no default; list `user` in `reviewers` (or pass `--require-user-approval`) when the user must review.
 - Urgent request mid-task: create the task assigned to your agent, then `lease switch <task_id> --summary "<where you left off>"`.
