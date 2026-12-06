@@ -110,13 +110,14 @@ Recall_Delivery_Status :: enum {
 Recall_Delivery_Trace :: struct {
 	status: Recall_Delivery_Status,
 	candidates, attached, score, duplicate, limit, scope, prose, bytes: int,
+	elapsed: time.Duration, // selection wall time, including lock wait and embedding
 }
 
 recall_delivery_log :: proc(surface: string, trace: Recall_Delivery_Trace) {
 	if !recall_timing_enabled() do return
-	fmt.eprintfln("recall_delivery surface=%s candidates=%d attached=%d status=%d drop_score=%d drop_duplicate=%d drop_limit=%d drop_scope=%d drop_prose=%d drop_bytes=%d",
+	fmt.eprintfln("recall_delivery surface=%s candidates=%d attached=%d status=%d drop_score=%d drop_duplicate=%d drop_limit=%d drop_scope=%d drop_prose=%d drop_bytes=%d elapsed_ms=%d",
 		surface, trace.candidates, trace.attached, int(trace.status), trace.score,
-		trace.duplicate, trace.limit, trace.scope, trace.prose, trace.bytes)
+		trace.duplicate, trace.limit, trace.scope, trace.prose, trace.bytes, i64(trace.elapsed)/i64(time.Millisecond))
 }
 
 // One handler per connection, one deadline per calling thread. SQLite

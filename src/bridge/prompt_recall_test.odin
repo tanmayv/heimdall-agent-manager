@@ -57,7 +57,10 @@ prompt_test_seed :: proc(state: ^Task_Chain_Search_State) -> bool {
 	})
 }
 
-prompt_test_retrieve :: proc(state: ^Task_Chain_Search_State, budget := PROMPT_RECALL_SQL_BUDGET) -> Prompt_Recall {
+// Unavailable cases wait out the whole budget; keep them short here.
+PROMPT_TEST_SHORT_BUDGET :: 45 * time.Millisecond
+
+prompt_test_retrieve :: proc(state: ^Task_Chain_Search_State, budget := PROMPT_TEST_SHORT_BUDGET) -> Prompt_Recall {
 	return prompt_recall_select(state, "FTS timeout SQLite lock regression", "owner", {chain="chain_current", task="task_current"},
 		true, prompt_test_now(), budget)
 }
@@ -266,18 +269,25 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 	}}
 	mem := bridge_bootstrap_render_memory(blob)
 	defer delete(mem)
+	// The optional section is replaced by one visible line; every original
+	// section and MEMORY.md stay byte-identical.
+	not_loaded :: proc(base, reason: string) -> string {
+		return fmt.tprintf("%s\n## Relevant prior work\nPrior work not loaded (%s); run `ham-ctl recall \"FTS timeout SQLite lock regression\"`\n", base, reason)
+	}
 	assert_fallback :: proc(t: ^testing.T, r: Prompt_Recall, task, memory: string, blob: contracts.Bootstrap_Memory_Blob) {
 		selection := r
 		defer prompt_recall_destroy(&selection)
 		if !testing.expect(t, !selection.available) do return
-		actual_task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&selection)
+		prior: int
+		actual_task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&selection, prior_bytes=&prior)
 		defer delete(actual_task)
 		actual_memory := bridge_bootstrap_render_memory(blob, recall=&selection)
 		defer delete(actual_memory)
 		testing.expect_value(t, actual_task, task)
 		testing.expect_value(t, actual_memory, memory)
+		testing.expect_value(t, prior, 0) // never a bootstrap marker or a strippable excerpt
 	}
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // cold
+	assert_fallback(t, prompt_test_retrieve(&state), not_loaded(base, "index warming up"), mem, blob) // cold
 	if !testing.expect(t, prompt_test_seed(&state)) do return
 	sync.rw_mutex_shared_lock(&state.mutex)
 	alongside_reader := prompt_test_retrieve(&state, time.Second)
@@ -285,13 +295,13 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 	testing.expect(t, alongside_reader.available)
 	prompt_recall_destroy(&alongside_reader)
 	sync.rw_mutex_lock(&state.mutex)
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // active writer
+	assert_fallback(t, prompt_test_retrieve(&state), not_loaded(base, "index busy"), mem, blob) // active writer
 	sync.rw_mutex_unlock(&state.mutex)
 	state.vault_locked = true
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob)
+	assert_fallback(t, prompt_test_retrieve(&state), not_loaded(base, "vault locked"), mem, blob)
 	state.vault_locked = false
 	state.stale = true
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob)
+	assert_fallback(t, prompt_test_retrieve(&state), not_loaded(base, "index refreshing"), mem, blob)
 	state.stale = false
 	fenced := prompt_test_retrieve(&state, 1*time.Second)
 	defer prompt_recall_destroy(&fenced)
@@ -303,13 +313,79 @@ prompt_recall_unavailable_preserves_all_original_sections :: proc(t: ^testing.T)
 		defer delete(fenced_task)
 		fenced_mem := bridge_bootstrap_render_memory(blob, recall=&fenced)
 		defer delete(fenced_mem)
-		testing.expect_value(t, fenced_task, base)
+		// The stale excerpts are dropped; only the not-loaded line remains.
+		testing.expect_value(t, fenced_task, not_loaded(base, "index changed while rendering"))
+		testing.expect(t, !strings.contains(fenced_task, "task_18ee000000000001"))
 		testing.expect_value(t, fenced_mem, mem)
 	}
+	state.stale = false
 
-	assert_fallback(t, prompt_test_retrieve(&state, -1*time.Second), base, mem, blob)
+	assert_fallback(t, prompt_test_retrieve(&state, -1*time.Second), not_loaded(base, "timeout"), mem, blob)
 	testing.expect(t, task_chain_search_exec(&state.index, "DROP TABLE task_chain_search_fts"))
-	assert_fallback(t, prompt_test_retrieve(&state), base, mem, blob) // query error
+	assert_fallback(t, prompt_test_retrieve(&state), not_loaded(base, "query error"), mem, blob) // query error
+}
+
+// The selection shares one wall-clock budget with the warm query embedder and
+// the lock wait. A slow embedder or a writer holding the index ends it within
+// that budget, and TASK.md still says prior work was not loaded.
+@(test)
+prompt_recall_budget_timeout_renders_not_loaded_line :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	if !testing.expect(t, prompt_test_seed(&state)) do return
+	query :: "FTS timeout SQLite lock regression"
+	scope := Recall_Closeness{chain="chain_current", task="task_current"}
+	line :: "\n## Relevant prior work\nPrior work not loaded (timeout); run `ham-ctl recall \"FTS timeout SQLite lock regression\"`\n"
+
+	slow :: proc(_: ^Task_Chain_Search_State, _: string, _: []f32, _: time.Tick) -> Recall_Query_Vector {
+		time.sleep(80*time.Millisecond)
+		return {}
+	}
+	started := time.tick_now()
+	late := prompt_recall_select(&state, query, "owner", scope, true, prompt_test_now(), 50*time.Millisecond, embed=slow)
+	defer prompt_recall_destroy(&late)
+	testing.expect(t, time.tick_since(started) < 500*time.Millisecond)
+	testing.expect_value(t, late.trace.status, Recall_Delivery_Status.Deadline)
+	testing.expect(t, !late.available && len(late.prior) == 0)
+	testing.expect(t, late.trace.elapsed >= 50*time.Millisecond)
+	task := bridge_taskv2_render_task_md(PROMPT_TEST_PACK, recall=&late)
+	defer delete(task)
+	testing.expect(t, strings.has_suffix(task, line))
+	testing.expect_value(t, strings.count(task, "## Relevant prior work"), 1)
+
+	// The embedder gets only its share of the budget, and a ready index
+	// still answers within the same call.
+	Seen :: struct { started, deadline: time.Tick }
+	seen := Seen{started=time.tick_now()}
+	context.user_ptr = &seen
+	record :: proc(_: ^Task_Chain_Search_State, _: string, _: []f32, deadline: time.Tick) -> Recall_Query_Vector {
+		(^Seen)(context.user_ptr).deadline = deadline
+		return {}
+	}
+	ready := prompt_recall_select(&state, query, "owner", scope, true, prompt_test_now(), embed=record)
+	defer prompt_recall_destroy(&ready)
+	testing.expect(t, ready.available && len(ready.prior) > 0)
+	testing.expect(t, time.tick_diff(seen.started, seen.deadline) <= PROMPT_RECALL_EMBED_BUDGET + 100*time.Millisecond)
+	testing.expect(t, time.tick_diff(seen.started, seen.deadline) < PROMPT_RECALL_BUDGET/2)
+	testing.expect(t, ready.trace.elapsed > 0 && ready.trace.elapsed < PROMPT_RECALL_BUDGET)
+
+	// A writer holding the index for longer than the budget: the render
+	// path gives up at the 1 s budget, not later.
+	sync.rw_mutex_lock(&state.mutex)
+	started = time.tick_now()
+	busy := prompt_recall_select(&state, query, "owner", scope, true, prompt_test_now())
+	waited := time.tick_since(started)
+	sync.rw_mutex_unlock(&state.mutex)
+	defer prompt_recall_destroy(&busy)
+	testing.expect_value(t, busy.trace.status, Recall_Delivery_Status.Busy)
+	testing.expect(t, waited >= PROMPT_RECALL_BUDGET && waited < PROMPT_RECALL_BUDGET + 250*time.Millisecond)
+
+	// The suggested command pastes safely and never repeats sealed text.
+	testing.expect_value(t, prompt_recall_command_query("Fix `rm -rf $HOME` \"now\"\\\nsecond line"), "Fix rm -rf HOME now")
+	testing.expect(t, strings.contains(prompt_recall_not_loaded(.Deadline, "vault:v2:abc", 4096), `"<your goal>"`))
+	testing.expect_value(t, prompt_recall_not_loaded(.Disabled, query, 4096), "")
+	testing.expect_value(t, prompt_recall_not_loaded(.Invalid_Query, query, 4096), "")
+	testing.expect_value(t, prompt_recall_not_loaded(.Deadline, query, 40), "")
 }
 
 @(test)
