@@ -42,33 +42,69 @@ resulting path is checked before use.
 the profile path, and the bridge can override it with `browser_cdp_port`. Never
 assume a common port such as 9222. The endpoint must stay local to the bridge.
 
-On current bridges the port is served by the bridge's CDP proxy, which starts
-the browser on demand and forwards CDP to it (the browser itself listens on a
-private port). The probe and profile check below pass through it unchanged,
-so step 2 only applies when nothing listens. A browser launched on this port
-before the proxy existed is closed and relaunched behind the proxy when the
-first shared browser session opens; reconnect on the same port. While a person controls a shared
-browser session tab in Heimdall, the proxy refuses input and navigation for
-that tab with a CDP error containing `human has control, wait`; reads still
-work. See [shared-browser.md](shared-browser.md#agents-and-the-cdp-proxy).
+The port is served by the bridge's **CDP proxy** on `127.0.0.1`. The proxy
+starts the shared browser on demand and forwards CDP to it; the browser
+itself listens on a private loopback port derived from the profile, which
+agents do not use. The probe and profile check below pass through the proxy
+unchanged. A browser of this profile found listening on the proxy port (one
+launched before the proxy existed) is closed and relaunched behind the proxy
+when the next shared browser session opens; reconnect on the same port. See
+[shared-browser.md](shared-browser.md#agents-and-the-cdp-proxy).
 
 1. Probe `http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT/json/version`. On the
    browser WebSocket at the same address and port, call
    `Browser.getBrowserCommandLine`. Require exactly one `--user-data-dir`
    argument matching `HEIMDALL_BROWSER_PROFILE_DIR`. If the listener exists
    but cannot be verified, stop without attaching or launching.
-2. If no listener exists, start Chromium with a blank tab, `--headless=new`,
-   `--enable-automation`, `--remote-debugging-address=127.0.0.1`,
-   `--remote-debugging-port="$HEIMDALL_BROWSER_CDP_PORT"` and
-   `--user-data-dir="$HEIMDALL_BROWSER_PROFILE_DIR"`.
-3. If the profile is busy or Chromium hands off to an existing process,
-   retry the probe and profile check on the same endpoint. A zero launch exit
-   after handoff does not establish ownership. If the configured endpoint
-   cannot be verified, report the blocker. Never remove lock files.
-4. Configure the agent's MCP server to run pinned
+2. If nothing answers, the bridge is not serving the proxy: report
+   **browser unavailable**. Do not launch a browser on that port (the bridge
+   would close it) or on any other. If the browser cannot start because the
+   profile is busy, report **browser busy**. Never remove lock files.
+3. Configure the agent's MCP server to run pinned
    `npx -y @playwright/mcp@0.0.86 --cdp-endpoint` with the verified endpoint
    as its next argument. Expand the bridge port in the configuration. No
    launcher helper or global install is needed.
+
+## Shared control
+
+People use the same browser from the **Browser** tab of the Heimdall side
+panel: pages they open there, and agent tabs shared with
+`ham-ctl stream share` (below). Such a tab is a browser session with one
+controller at a time:
+
+- A person's **Take control** always succeeds, also while an agent is using
+  the tab. While a person holds control, the proxy refuses the agent's input
+  and navigation on that tab (`Input.*`, `Page.navigate`, `Page.reload`,
+  history navigation, closing the tab) with a CDP error containing
+  `human has control, wait`. Reads (DOM, screenshots, target lists) and
+  script still pass.
+- An agent that gets the error waits: it stops input on that tab, keeps
+  reading if useful and retries every few seconds. Its commands work again
+  once the person releases control or leaves. It never switches to another
+  tab, port or the browser's private port to get around it.
+- People see the agent's pointer and clicks as an **Agent** cursor.
+
+Tabs that are not browser sessions (an agent's own, unshared tabs) are never
+gated.
+
+## Sharing an agent tab
+
+`ham-ctl stream list --sources tabs` lists the shared browser's tabs and
+`ham-ctl stream share --tab <cdp-target-id>` shares one of them. The bridge
+adopts the tab as a browser session for the agent (it attaches to the tab;
+it does not open a new one) and prints a link,
+`<Heimdall UI>/#/streams/<session-id>`. Opening it takes the owner to the
+agent's conversation with the tab live in a Browser tab of the side panel,
+under the shared control above. Sharing the same tab again returns the same
+link. The share ends with `ham-ctl stream stop <session-id>`, when the tab
+closes, or when the agent instance stops; the tab itself stays open. Each
+share uses one of the bridge's eight browser session slots.
+
+The sharing agent's pending secure forms appear over the page in that
+Browser tab as well as in chat, so the owner can answer them while watching.
+Passwords still go through secure forms, never through the page: a person's
+input in the Browser tab passes through the Hub without secure-form
+encryption.
 
 The bridge itself starts or attaches to the same browser the same way when
 the Heimdall UI opens a shared browser session; see
@@ -76,8 +112,8 @@ the Heimdall UI opens a shared browser session; see
 set, otherwise Chromium on `PATH`, otherwise the newest Playwright Chromium
 under `~/.cache/ms-playwright` (Linux).
 
-Use only your own tab. Leave the shared browser running, including when you
-launched it. Never close another tab or the shared browser. For confidential
+Use only your own tab. Leave the shared browser running. Never close another
+tab or the shared browser. For confidential
 input, use the secure-form script in the [credential and browser skill](../src/prompts/skills/credential-and-browser-use/SKILL.md).
 Do not type or fill secrets through Playwright MCP.
 
@@ -88,16 +124,11 @@ revokes local reuse independently of the credential vault.
 
 ## If a shared tab stops updating
 
-The viewer keeps the last image when a connected stream has no complete
-frame for about 10 seconds. It shows **Paused** and reconnects once. If it
-stays paused, **Reconnect** remains available. A static page can stop
-producing frames without a tab or connection failure.
-
-While a viewer is attached, the Bridge reports cumulative frame counts and
-the time since the last CDP frame about every 10 seconds. These diagnostics
-contain no tab identifiers, URLs, titles, or images. Compare consecutive
-samples. If received frames stop and all received frames have an ACK, no
-frame credit is outstanding. If frames keep being received and sent but the
-viewer is paused, check the relay and viewer transport. A short-lived gap
-between received frames and ACK commands is expected while a frame is queued
-or being sent.
+The Browser tab draws a new frame only when the page changes; a settled page
+keeps its last frame, which is current. When the viewer connection drops the
+tab shows **Reconnecting** over the last frame and retries with backoff. When
+the bridge goes offline it shows that the bridge is offline and retries every
+five seconds until the bridge re-announces the session. A share whose tab
+closed or whose agent stopped shows that the page has ended. Closing the
+Browser tab or switching to another side-panel tab disconnects only that
+viewer; the session keeps running.

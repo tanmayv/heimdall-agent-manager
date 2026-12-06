@@ -5,8 +5,12 @@ import "core:fmt"
 import "core:os"
 import contracts "odin_test:contracts"
 
+// Sharing goes through the local Bridge, which adopts the tab as a shared
+// browser session (src/bridge/stream.odin).
 ctl_stream_usage :: proc() {
-	fmt.println("ham-ctl stream share --tab <cdp-target-id> | stop <id> | list --sources tabs")
+	fmt.println("ham-ctl stream share --tab <cdp-target-id>   share your tab; prints a link that opens it in the Heimdall Browser tab")
+	fmt.println("ham-ctl stream stop <id>                     stop sharing (the ID ends the link; the tab stays open)")
+	fmt.println("ham-ctl stream list --sources tabs           list the shared browser's tabs")
 }
 
 ctl_stream_parse :: proc(tokens, argv: []string) -> (method, key, value: string) {

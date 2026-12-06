@@ -11,6 +11,10 @@ is a trusted bridge convention, not isolation between agents.
 
 ## Attach first
 
+`HEIMDALL_BROWSER_CDP_PORT` is the bridge's **CDP proxy** on `127.0.0.1`. It
+starts the shared browser on demand and forwards CDP to it; the browser
+itself listens on a private port you do not use.
+
 1. Require `HEIMDALL_BROWSER_PROFILE_DIR` and `HEIMDALL_BROWSER_CDP_PORT`.
    Probe `http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT/json/version`.
    Connect to the browser socket on that same loopback port and call
@@ -18,22 +22,15 @@ is a trusted bridge convention, not isolation between agents.
    `--user-data-dir` equal to the bridge-provided path. Do not attach if the
    listener responds but identity is missing or wrong. Do not log its command
    line or switch to a different port or profile.
-2. If there is no listener, launch installed Chromium headless by default
-   with these flags. Use the same profile and original OS cookie store.
-   If a step requires direct desktop interaction, report **display required**
-   and coordinate with the owner. If the original OS cookie store is
-   unavailable, report **session unavailable**.
-
-   ```bash
-   chromium --headless=new --enable-automation --remote-debugging-address=127.0.0.1 \
-     --remote-debugging-port="$HEIMDALL_BROWSER_CDP_PORT" \
-     --user-data-dir="$HEIMDALL_BROWSER_PROFILE_DIR" about:blank
-   ```
-3. If launch hands off or the profile is busy, re-probe the configured port
-   and attach only after the same profile check. If verification fails, stop
-   and report **browser busy** or **browser identity unverified**. Never
-   delete native locks or kill, restart or close the shared browser.
-4. Configure the agent's Playwright MCP server to run the following command
+2. If nothing answers on the port, the bridge is not serving the proxy:
+   report **browser unavailable**. Do not launch your own browser on that
+   port or any other; the bridge closes a browser it finds on its proxy port.
+   If the probe reports a busy profile or the browser cannot start, report
+   **browser busy**. If a step requires direct desktop interaction, report
+   **display required** and coordinate with the owner. If the original OS
+   cookie store is unavailable, report **session unavailable**. Never delete
+   native locks or kill, restart or close the shared browser.
+3. Configure the agent's Playwright MCP server to run the following command
    with the bridge's actual port expanded in the config arguments. No global
    install, launcher helper or browser controller is needed.
 
@@ -41,16 +38,33 @@ is a trusted bridge convention, not isolation between agents.
    npx -y @playwright/mcp@0.0.86 --cdp-endpoint "http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT"
    ```
 
-   The port is the bridge's CDP proxy: it starts the shared browser on demand,
-   so step 2 normally never runs. If a command fails with
-   `human has control, wait`, a person is using that tab in Heimdall: stop
-   input there, keep reading if useful, and retry after they release control.
-   Do not work around it with another tab or port.
-
    Create a tab for this operation and use only that tab. Check the active
    account before acting. Do not read or save cookies, share screenshots of
    confidential inputs, or use MCP type/fill/evaluate tools for secrets. Do
    not snapshot the page while secret inputs are populated.
+
+## Shared control
+
+People see and use browser tabs in the **Browser** tab of the Heimdall side
+panel: pages they open there, and your tabs once you share them (see
+**Share a live browser tab**). One controller at a time:
+
+- A person can **Take control** of such a tab at any time, also while you are
+  using it. While they hold it, the proxy refuses your input and navigation
+  on that tab (`Input.*`, `Page.navigate`, `Page.reload`, history, closing
+  the tab) with a CDP error containing `human has control, wait`. Playwright
+  reports it as `Protocol error (...): human has control, wait`.
+- When you see that error, **wait**: stop input and navigation on that tab,
+  tell the owner in chat what you were about to do if it matters, and retry
+  every few seconds until the command succeeds (the person has released
+  control). Reading still works meanwhile (DOM, snapshots, screenshots). Do
+  not work around it with another tab, a script, a different port or the
+  browser's private port.
+- Your commands work again as soon as the person releases control or leaves
+  the tab. You can never take control from a person.
+- People see where you point and click as an **Agent** cursor on the page.
+  Script (`Runtime.evaluate`) is not gated; do not use it to change a page
+  someone is controlling.
 
 ## Request values privately
 
@@ -221,9 +235,9 @@ expected signed-in state without reading the secret values.
 
 ## Share a live browser tab
 
-Share the tab when the owner wants to follow what you are doing. Confirm that
-the target is the tab you are working in, not another agent's tab in the shared
-Chromium profile.
+Share your tab when the owner wants to follow or help with what you are
+doing. Confirm that the target is the tab you are working in, not another
+agent's tab in the shared Chromium profile.
 
 ```sh
 ham-ctl stream list --sources tabs
@@ -231,22 +245,25 @@ ham-ctl stream share --tab <cdp-target-id>
 ```
 
 Send the exact link printed by `stream share` to the owner in Heimdall chat.
-Re-sharing a tab with a live stream returns the existing link without using
-another stream slot. The link is not a credential. Only the signed-in Heimdall owner can open it.
-The viewer starts in watch-only mode and shows the page, not browser chrome or OS dialogs.
-The owner can turn on **Control** to act in the streamed tab, for example to complete
-a sign-in step the agent cannot do. The agent can still interact with the same tab
-while Control is on, so coordinate before acting on the same page.
-Stream input passes through the Hub in memory and does not have secure-form
-encryption. Keep using secure forms for passwords rather than typing them into the stream.
+It opens your conversation with the tab live in a **Browser** tab of the side
+panel. Sharing the same tab again returns the same link. The link is not a
+credential: only the signed-in Heimdall owner can open it. Each share is one
+of the bridge's eight browser sessions (people's pages count too); with none
+free, `stream share` fails with `unavailable`.
+
+The owner watches the page itself (not browser chrome or OS dialogs) and can
+**Take control** to act in it, for example to complete a sign-in step you
+cannot do. Follow **Shared control** while they hold it. Their input passes
+through the Hub in memory without secure-form encryption: keep using secure
+forms for passwords. Your pending secure forms also appear over the page in
+that Browser tab, so the owner can fill them in while watching.
 
 Anything visible on the page is visible to the owner while they watch,
-including account details and codes. A secure form does not pause the stream.
+including account details and codes. A secure form does not hide the page.
 Do not put unmasked secret values on screen or share a tab whose visible
-content the owner should not see. The Hub relays the capture without recording
-frames or storing stream metadata.
+content the owner should not see. The Hub relays the page without recording
+frames.
 
-Capture starts when the first viewer opens the link and stops when the last
-viewer leaves. The link can be reopened until it expires (normally after two
-hours) or the tab closes. To end the share sooner, run
-`ham-ctl stream stop <stream-id>` with the ID at the end of the link.
+The share lasts until you run `ham-ctl stream stop <id>` with the ID at the
+end of the link, the tab closes, or your agent instance stops. Stopping the
+share leaves your tab open. Frames flow only while someone is watching.

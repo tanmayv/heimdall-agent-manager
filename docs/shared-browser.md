@@ -9,8 +9,9 @@ holds it. The Hub relays between viewers and the bridge.
 The contracts live in `src/contracts/browser_session.odin`; the bridge side in
 `src/bridge/browser_session.odin`, with control in
 `src/bridge/browser_control.odin` and the agent CDP proxy in
-`src/bridge/browser_cdp_proxy.odin`. The older `agent.stream.*` tab-share path
-(`src/contracts/stream.odin`) is separate and keeps working unchanged.
+`src/bridge/browser_cdp_proxy.odin`. `ham-ctl stream share` shares an agent's
+existing tab as a browser session (see Shared agent tabs); the frame and
+input wire formats come from `src/contracts/stream.odin`.
 
 ## Lifecycle
 
@@ -203,6 +204,7 @@ bridges and sessions; another owner's session reads as `404`.
 | `GET /api/v1/browser/sessions/{id}` | one session: `session_id, bridge_id, instance, url, title, loading, can_go_back, can_go_forward, control, viewers` |
 | `DELETE /api/v1/browser/sessions/{id}` | sends `browser_close` and answers `{"closed":true}` once the tab is closed |
 | `GET /api/v1/browser/sessions/{id}/view` | the viewer WebSocket (below) |
+| `GET /api/v1/browser/sessions/{id}/secure-forms` | the pending secure forms of the agent instance that shares the tab, on that bridge (`instance, bridge, forms`); none for a person's own session |
 
 A command the bridge refuses maps its code to an HTTP error whose message
 starts with the code: `invalid` 400, `unauthorized` 403, `not_found` 404,
@@ -284,11 +286,47 @@ be open at once, each bound to its own session.
 - **Agent cursor:** `browser_cursor` draws a pointer glyph labelled Agent at the
   reported position, with a pulse on each click; it hides after 5 seconds
   without updates.
+- **Secure forms:** for an agent's session the tab shows that agent's pending
+  secure forms over the page (`GET /api/v1/browser/sessions/{id}/secure-forms`,
+  refreshed on reconnect and on form changes), so the owner can answer them
+  while watching.
+- **Shared-tab links:** `#/streams/<session_id>` (printed by
+  `ham-ctl stream share`) opens the agent's conversation with this tab
+  (`src/ui/components/browser/SharedTabLink.tsx`).
 - Only the active aux tab is mounted, so switching away closes that tab's
   viewer socket (the session keeps running) and switching back reconnects.
   Closing the tab leaves the session open; the tab's menu has **Close browser
   session**, and the picker's open pages can be closed too. A dropped socket reconnects with backoff; a
   bridge that goes offline is retried every 5 seconds until it re-announces.
+
+## Shared agent tabs
+
+`ham-ctl stream share --tab <cdp-target-id>` (the bridge's local
+`agent.stream.share`, `src/bridge/stream.odin`) shares one of the agent's tabs
+in the shared browser:
+
+- The bridge **adopts** the tab: it creates a browser session with a new
+  `session_id`, the agent's instance and the tab as its target, attaches to
+  the tab instead of creating one (`browser_share_open`) and announces it with
+  `browser_session_announce`. No `browser_open` or command result is involved.
+  The share needs a Hub connection and a free session slot; otherwise it
+  fails with `unavailable`. If the tab cannot be attached within 10 seconds,
+  the share fails with `source_error`.
+- It prints `<ui origin>/#/streams/<session_id>`. The UI resolves that link
+  with `GET /api/v1/browser/sessions/{id}` and opens the sharing agent's
+  conversation with the session in a Browser tab of the side panel; an ended
+  or foreign session shows that the tab is no longer open.
+- Sharing a tab that already has a live share returns the same session,
+  whichever of the owner's agents asks.
+- `ham-ctl stream stop <session_id>` (only the sharing instance, in the run
+  that shared it), the agent instance stopping (`instance_ended`, checked by
+  the hub loop) or the tab closing (`tab_closed`) end the session. Ending an
+  adopted session, also through `DELETE /api/v1/browser/sessions/{id}`,
+  detaches from the tab and **never closes it**: the tab belongs to the agent.
+- `ham-ctl stream list --sources tabs` still lists the browser's page targets.
+
+Control, frames, the agent cursor and the CDP proxy's gating work as for any
+other session.
 
 ## Control
 
@@ -400,12 +438,14 @@ The bridge implements open, navigate, history, reload, close, tab state,
 announce, results, session end and closing the tab of a failed session;
 control (take, release, detach, Hub disconnect, auto-take, generations,
 `browser_control_state` on change and reconnect), viewer input dispatch, the
-agent CDP proxy and agent cursor events. It also streams ack-paced frames
-while attached, with adaptive quality. The Hub relays frames and acks
-(`hub/service/browser`, wired in `transport/http/browser_frames.odin`); the
-viewer WebSocket that calls it is part of the Hub session API. Relaying
-control, viewer input and cursor events through the Hub belongs to the
-follow-up Hub work, which extends the bridge through these contracts.
+agent CDP proxy and agent cursor events, and adopted sessions for shared
+agent tabs. It also streams ack-paced frames while attached, with adaptive
+quality. The Hub relays frames and acks (`hub/service/browser`, wired in
+`transport/http/browser_frames.odin`), and control, viewer input, cursor
+events and secure forms through the Hub session API and its viewer
+WebSocket. The UI's Browser tab is the only viewer; the former full-page
+stream viewer is gone. The Hub's `/api/v1/streams` routes remain only for
+bridges that still register tab streams.
 
 ## Tests
 
@@ -415,10 +455,15 @@ nix develop -c odin build src/bridge -build-mode:test -collection:odin_test=src 
 $HOME/.cache/heimdall-tests/bridge -tests:main.test_browser_hub_receive_routes_and_drains,...
 ```
 
+Shared agent tabs: `main.test_stream_share_adopts_tab_as_browser_session`
+(bridge), `http.test_browser_session_secure_forms_follow_the_sharing_agent`
+(Hub) and `tests/ui_shared_tab_link_test.ts` (link page).
+
 `main.test_browser_session_real_chromium` runs only with
 `HEIMDALL_TEST_CHROMIUM=/path/to/chrome`. It launches a private browser on a
 temporary profile, then checks open, tab state, navigate, back, forward,
-reload and close.
+reload and close, and that an adopted tab attaches, reports its state and
+stays open when its share ends.
 
 Control and the proxy: `main.test_browser_control_state_machine`,
 `main.test_browser_proxy_frames_and_http`, `main.test_browser_proxy_decisions`
