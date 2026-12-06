@@ -7,15 +7,16 @@ import { createInputCoalescer, type InputCoalescer } from './ptyInputCoalescer.t
 import { createVisibilityGate } from './paneVisibilityGate.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
-import { apiAbsoluteUrl } from '../../api/apiBase.ts';
+import { authenticatedStreamUrl } from '../../api/userStreamUrl.ts';
+import { reconnectBackoffMs } from '../../api/reconnectBackoff.ts';
 import { shellResizeFrame } from './shellStreamFrames.ts';
 import { getActiveVaultKey } from '../../store/vaultSlice.ts';
 import { bytesToBase64 } from '../../utils/vaultContent.ts';
 import { isVaultLockedError } from '../../utils/vaultLockedError.ts';
 
 const HEARTBEAT_INTERVAL_MS = 30000;
-const INITIAL_RECONNECT_DELAY_MS = 1000;
-const MAX_RECONNECT_DELAY_MS = 5000;
+// Jittered 1s, 2s, 4s (capped at 5s); the attempt count resets when a socket opens.
+const RECONNECT_BACKOFF = { baseMs: 1000, maxMs: 5000 };
 const MAX_RECONNECT_ATTEMPTS = 3;
 
 // Control frames only (REQ-PTY-NET-2): pty output/screen bytes are binary frames, see ptyWire.ts.
@@ -78,20 +79,10 @@ export interface UseShellStreamResult {
   reconnect: () => void;
 }
 
-function httpUrlToWs(httpUrl: string): string {
-  const url = new URL(httpUrl);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  return url.toString();
-}
-
-/**
- * Resolves the WebSocket stream URL directly using browser cookie session authentication,
- * eliminating the mandatory HTTP pre-flight ticket request per user directive.
- * Resolves via apiAbsoluteUrl to preserve preview tunnel prefixes.
- */
-async function shellStreamUrl(sessionId: string): Promise<string> {
-  const path = `/api/v1/shells/${encodeURIComponent(sessionId)}/stream`;
-  return httpUrlToWs(apiAbsoluteUrl(path));
+// Session cookie plus expected_user (authenticatedStreamUrl): no pre-flight ticket,
+// and the URL follows the API base so preview tunnel prefixes are kept.
+function shellStreamUrl(sessionId: string): Promise<string> {
+  return authenticatedStreamUrl(`/api/v1/shells/${encodeURIComponent(sessionId)}/stream`);
 }
 
 /**
@@ -519,10 +510,7 @@ export function useShellStream({
 
           // Auto-reconnect with exponential backoff if not explicitly stopped
           if (!stoppedRef.current && enabled && reconnectAttemptsRef.current < MAX_RECONNECT_ATTEMPTS) {
-            const delay = Math.min(
-              INITIAL_RECONNECT_DELAY_MS * Math.pow(2, reconnectAttemptsRef.current),
-              MAX_RECONNECT_DELAY_MS
-            );
+            const delay = reconnectBackoffMs(reconnectAttemptsRef.current, RECONNECT_BACKOFF);
             console.log(`[useShellStream] scheduling auto-reconnect attempt #${reconnectAttemptsRef.current + 1} in ${delay}ms`);
             reconnectAttemptsRef.current += 1;
             reconnectTimerRef.current = window.setTimeout(() => {

@@ -2,7 +2,7 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, customQueryError } from '../cookieFetch';
 import { bridgeIdOf, bridgeIsOnline, bridgeLabel } from '../../utils/bridgeLaunchOptions';
 import {
-  activityFromWire, recallFromWire, uptimeFromWire,
+  activityFromWire, recallFromWire, uptimeFromWire, RECALL_DAYS,
   type ActivityData, type ActivityMetric, type FleetBridge, type RecallData, type UptimeData,
 } from '../../components/home/widgetData';
 
@@ -33,7 +33,7 @@ export const homeApi = heimdallApi.injectEndpoints({
       queryFn: async () => {
         try {
           const [recall, bridges] = await Promise.all([
-            cookieJsonFetch('/me/widgets/recall?days=1'),
+            cookieJsonFetch(`/me/widgets/recall?days=${RECALL_DAYS}`),
             cookieJsonFetch('/bridges').catch(() => []),
           ]);
           const rows = Array.isArray(bridges) ? bridges : bridges?.bridges || [];

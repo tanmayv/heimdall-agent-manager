@@ -418,6 +418,7 @@ bridgeHandler('heimdall-bridge:run', (kind: unknown, target: unknown, options: a
     purge: options?.purge === true,
     replaceOtherAccount: options?.replaceOtherAccount === true,
     separateAccount: options?.separateAccount === true,
+    version: operation === 'update' && typeof options?.version === 'string' ? options.version : '',
   };
   const inAppApproval = options?.inAppApproval === true;
   return bridgeManager.runOperation(operation, bridgeTarget(target), (payload: any) => sendBridgeEvent(payload, inAppApproval), clean);

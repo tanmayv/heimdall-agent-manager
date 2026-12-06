@@ -150,17 +150,29 @@ export interface RecallWindowStats {
   status: RecallStatus | null;
   queries: number; searches: number;
   p50: number | null; p95: number | null;
-  semanticShare: number | null;
   hintsFired: number; hintsCited: number;
   docs: number | null; vectors: number | null; workerBytes: number | null;
 }
+/** Outcome counts for one UTC day (sum of that day's 30-minute windows). */
+export interface RecallDay {
+  /** UTC midnight, ms. */
+  day: number;
+  /** User messages: a new hint, relevant but already shown in that chat, or no hint (too short or nothing relevant). */
+  messages: { fresh: number; sent: number; none: number };
+  /** Task leases: prior work attached, nothing relevant, or not loaded (timeout, busy, warming up). */
+  tasks: { attached: number; empty: number; unavailable: number };
+}
+export const RECALL_DAYS = 7;
+const DAY_MS = 24 * 60 * 60 * 1000;
 export interface RecallBridge {
   id: string; label: string; enabled: boolean;
   /** End of the latest window (ms), or null before the first window lands. */
   updatedAt: number | null;
   latest: RecallWindowStats | null;
-  /** Oldest first; one point per received window. */
+  /** Last 24 hours before the latest window's end, oldest first; one point per received window. */
   series: RecallPoint[];
+  /** RECALL_DAYS UTC days ending with the latest window's day, oldest first; days without windows are zero. */
+  days: RecallDay[];
 }
 export interface RecallData { windowMs: number; grafanaUrl: string; bridges: RecallBridge[] }
 
@@ -200,14 +212,12 @@ function recallWindowStats(rows: Map<string, RecallRowWire>): RecallWindowStats 
   const search = rows.get('recall.search_latency_ms');
   const queries = recall?.count || 0;
   const searches = search?.count || 0;
-  const semantic = rows.get('recall.semantic_count')?.count || 0;
   const mean = (metric: string) => { const row = rows.get(metric); return row ? Math.round(row.sum / row.count) : null; };
   return {
     status: recallStatus(rows.get('recall.worker_state')),
     queries, searches,
     p50: recall ? recallQuantile(recall, 0.5) : null,
     p95: recall ? recallQuantile(recall, 0.95) : null,
-    semanticShare: queries + searches > 0 ? Math.min(1, semantic / (queries + searches)) : null,
     hintsFired: rows.get('recall.hint_fired_count')?.count || 0,
     hintsCited: rows.get('recall.hint_cited_count')?.count || 0,
     docs: mean('recall.index_docs'), vectors: mean('recall.index_vectors'), workerBytes: mean('recall.worker_rss_bytes'),
@@ -226,16 +236,34 @@ export function recallFromWire(data: RecallWire, labels: Record<string, string> 
         windows.set(item.window_start_ms, rows);
       }
       const starts = [...windows.keys()].sort((a, b) => a - b);
-      const series = starts.map((start) => {
+      const last = starts[starts.length - 1];
+      const count = (rows: Map<string, RecallRowWire>, metric: string) => rows.get(metric)?.count || 0;
+      const lastDay = last === undefined ? 0 : last - last % DAY_MS;
+      const days: RecallDay[] = last === undefined ? [] : Array.from({ length: RECALL_DAYS }, (_, i) => ({
+        day: lastDay - (RECALL_DAYS - 1 - i) * DAY_MS,
+        messages: { fresh: 0, sent: 0, none: 0 }, tasks: { attached: 0, empty: 0, unavailable: 0 },
+      }));
+      for (const start of starts) {
+        const day = days[RECALL_DAYS - 1 - (lastDay - (start - start % DAY_MS)) / DAY_MS];
+        if (!day) continue;
+        const rows = windows.get(start)!;
+        day.messages.fresh += count(rows, 'recall.hint_fired_count');
+        day.messages.sent += count(rows, 'recall.hint_duplicate_count');
+        day.messages.none += count(rows, 'recall.hint_none_count');
+        day.tasks.attached += count(rows, 'recall.task_attached_count');
+        day.tasks.empty += count(rows, 'recall.task_empty_count');
+        day.tasks.unavailable += count(rows, 'recall.task_unavailable_count');
+      }
+      const recent = last === undefined ? [] : starts.filter((start) => start > last - DAY_MS);
+      const series = recent.map((start) => {
         const stats = recallWindowStats(windows.get(start)!);
         return { start, p50: stats.p50, p95: stats.p95, queries: stats.queries };
       });
-      const last = starts[starts.length - 1];
       return {
         id: bridge.bridge_id, label: labels[bridge.bridge_id] || bridge.bridge_id, enabled: bridge.telemetry_enabled,
         updatedAt: last === undefined ? null : last + data.window_ms,
         latest: last === undefined ? null : recallWindowStats(windows.get(last)!),
-        series,
+        series, days,
       };
     }),
   };

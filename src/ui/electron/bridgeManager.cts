@@ -39,7 +39,7 @@ type Platform = NodeJS.Platform;
 type BridgeProfile = { hub: string; profile?: string; service?: string };
 type OperationKind = 'setup' | 'update' | 'reenroll' | 'uninstall';
 type Emit = (event: any) => void;
-type OperationOptions = { bridgeId?: string; purge?: boolean; replaceOtherAccount?: boolean; separateAccount?: boolean; fetchImpl?: FetchLike };
+type OperationOptions = { bridgeId?: string; purge?: boolean; replaceOtherAccount?: boolean; separateAccount?: boolean; version?: string; fetchImpl?: FetchLike };
 
 function supportedPlatform(platform: Platform = process.platform): boolean {
   return platform === 'darwin' || platform === 'win32' || platform === 'linux';
@@ -329,30 +329,60 @@ function latestRelease(releases: any, target: string, platform: Platform = proce
   return '';
 }
 
+function normalizeReleaseTag(raw: unknown): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (!VERSION_PATTERN.test(trimmed)) throw new Error(`Invalid Bridge release version ${trimmed}.`);
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
+}
+
 // prepareBinary (F27) downloads and SHA-256-verifies the latest release and
 // returns its ham-bridge. The bundle shipped inside the app is only the
-// offline fallback, used when the release cannot be fetched.
+// offline fallback, used when the release cannot be fetched. When updating an
+// installed Bridge (`installedVersion`), any release or fallback older than it
+// is refused rather than downgrading the profile.
 async function prepareBinary(
   emit: Emit,
   register: (running: Running) => void,
-  options: { fetchImpl?: FetchLike; version?: string } = {},
+  options: { fetchImpl?: FetchLike; version?: string; installedVersion?: string } = {},
 ): Promise<{ binary: string; version: string; source: 'release' | 'bundled' | 'override' }> {
   if (process.env.HEIMDALL_HAM_BRIDGE) return { binary: process.env.HEIMDALL_HAM_BRIDGE, version: '', source: 'override' };
   const platform = process.platform;
   const target = releaseTarget(platform);
   const fetchImpl: FetchLike = options.fetchImpl || (globalThis as any).fetch;
+  const installed = String(options.installedVersion || '').trim();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUTS.download);
   register({ proc: null, kill: () => controller.abort() });
   let olderRelease = '';
+  let refused = false;
+  let requested = '';
   try {
+    try {
+      requested = normalizeReleaseTag(options.version);
+    } catch (err) {
+      refused = true;
+      throw err;
+    }
+    if (requested && installed && compareVersions(requested, installed) < 0) {
+      refused = true;
+      throw new Error(`Installed Bridge v${installed.replace(/^v/, '')} is newer than ${requested}; refusing to downgrade it.`);
+    }
     emit({ step: 'download', state: 'start', pct: 0, message: 'Looking up the latest Bridge release…' });
-    const version = options.version || latestRelease(await (await fetchWithTimeout(fetchImpl, LATEST_RELEASE_URL, controller.signal)).json(), target, platform);
+    const version = requested || latestRelease(await (await fetchWithTimeout(fetchImpl, LATEST_RELEASE_URL, controller.signal)).json(), target, platform);
     if (!version) throw new Error(`No published Bridge release for ${target}.`);
     // Never install a Bridge older than the one bundled with this app: the
     // promoted release can lag the app (an app from a pre-release), and an older
     // ham-bridge may predate `setup` and run as a bridge instead.
-    const bundled = options.version ? '' : bundledVersion(platform);
+    const bundled = requested ? '' : bundledVersion(platform);
+    if (installed && compareVersions(version, installed) < 0) {
+      if (bundled && compareVersions(bundled, installed) >= 0) {
+        olderRelease = version;
+        throw new Error(`the latest promoted release ${version} is older than the bundled Bridge ${bundled}`);
+      }
+      refused = true;
+      throw new Error(`Installed Bridge v${installed.replace(/^v/, '')} is already newer than the latest published release (${version}); refusing to downgrade it.`);
+    }
     if (bundled && compareVersions(version, bundled) < 0) {
       olderRelease = version;
       throw new Error(`the latest promoted release ${version} is older than the bundled Bridge ${bundled}`);
@@ -381,11 +411,14 @@ async function prepareBinary(
     preparedBinary = binary;
     return { binary, version: version.replace(/^v/, ''), source: 'release' };
   } catch (error: any) {
-    if (controller.signal.aborted && cancelRequested) throw error;
+    if (refused || (controller.signal.aborted && cancelRequested)) throw error;
     const files = bundledResources(platform);
     const version = bundledVersion(platform);
     if (!version || !fs.existsSync(files.bundle) || !fs.existsSync(files.checksums)) {
       throw new Error(`Unable to download the Bridge (${String(error?.message || error)}) and this app has no bundled Bridge to fall back to.`);
+    }
+    if (installed && compareVersions(version, installed) < 0) {
+      throw new Error(`Unable to download Bridge ${requested || 'release'} (${String(error?.message || error)}) and the bundled Bridge v${version.replace(/^v/, '')} is older than installed v${installed.replace(/^v/, '')}; refusing to downgrade it.`);
     }
     emit(olderRelease
       ? { step: 'download', state: 'progress', pct: 50, message: `The latest release (${olderRelease}) is older than this app's Bridge; using the Bridge ${version} bundled with this app.` }
@@ -578,7 +611,11 @@ async function performOperation(
     let binary = '';
     let bundleDir = '';
     if (kind === 'setup' || kind === 'update') {
-      const prepared = await prepareBinary(onProgress, register, { fetchImpl: options.fetchImpl });
+      const prepared = await prepareBinary(onProgress, register, {
+        fetchImpl: options.fetchImpl,
+        version: kind === 'update' ? options.version : undefined,
+        installedVersion: kind === 'update' ? String(before.version || '') : '',
+      });
       binary = prepared.binary;
       bundleDir = path.dirname(binary).endsWith(`${path.sep}bin`) ? path.dirname(path.dirname(binary)) : path.dirname(binary);
     } else {
@@ -733,6 +770,7 @@ module.exports = {
   compareVersions,
   listProfiles,
   normalizeHubUrl,
+  normalizeReleaseTag,
   operationArgs,
   operationRunning,
   parseProgressLine,

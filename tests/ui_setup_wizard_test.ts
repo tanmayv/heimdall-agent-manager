@@ -153,10 +153,15 @@ test('identity plan: a new bridge at capacity needs a bridge to sunset', () => {
   assert.equal(revoked.ok, false);
 });
 
-test('update badge needs an installable artifact', () => {
+test('update badge needs an installable artifact and never advertises a downgrade', () => {
   assert.equal(model.bridgeHasUpdate({ update_available: true }), true);
   assert.equal(model.bridgeHasUpdate({ update_available: true, update_artifact_available: false }), false);
   assert.equal(model.bridgeHasUpdate(null), false);
+  assert.equal(model.bridgeHasUpdate({ update_available: true, latest_version: '0.5.107' }, '0.5.127'), false);
+  assert.equal(model.bridgeHasUpdate({ update_available: true, latest_version: '0.5.127' }, '0.5.127'), false);
+  assert.equal(model.bridgeHasUpdate({ update_available: true, latest_version: '0.5.127-rc.1' }, '0.5.127'), false);
+  assert.equal(model.bridgeHasUpdate({ update_available: true, latest_version: '0.5.128' }, '0.5.127'), true);
+  assert.equal(model.bridgeHasUpdate({ update_available: true, latest_version: '0.5.127' }, '0.5.127-rc.1'), true);
 });
 
 test('setup is remembered per account', () => {
