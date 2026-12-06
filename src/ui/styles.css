@@ -1067,6 +1067,18 @@ body {
   animation: agent-action-shimmer 1.4s linear infinite;
 }
 
+/* The chain overview's pulse line traces like a heartbeat while something needs you. */
+.chain-overview-pulse path {
+  stroke-dasharray: 38;
+  animation: chain-overview-pulse 1.8s ease-in-out infinite;
+}
+@keyframes chain-overview-pulse {
+  0% { stroke-dashoffset: 38; opacity: 1; }
+  45% { stroke-dashoffset: 0; opacity: 1; }
+  80% { stroke-dashoffset: 0; opacity: 1; }
+  100% { stroke-dashoffset: 0; opacity: 0.3; }
+}
+
 /* Respect reduced-motion: still rings, plain fades, no shimmer. */
 @media (prefers-reduced-motion: reduce) {
   .working-rings-a, .working-rings-b, .working-rings-over { animation: none; opacity: 1; stroke-dashoffset: 0; transform: none; }
@@ -1075,6 +1087,7 @@ body {
   .agent-action-in { animation: agent-action-in 120ms linear both; }
   .agent-action-exit { animation: agent-action-out 120ms linear both; }
   .agent-action-detail { animation: none; background: none; color: var(--color-text-muted); }
+  .chain-overview-pulse path { animation: none; stroke-dasharray: none; }
 }
 
 /* Incoming reply text (streamReveal.ts, ChatMessageList reply chrome). The working
