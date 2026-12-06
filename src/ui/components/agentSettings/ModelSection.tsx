@@ -8,6 +8,7 @@
  * re-runs model discovery on the draft bridge (refreshBridgeModels) and shows
  * "Checking models…" with a spinner while it runs. Edits the draft only.
  */
+import ProviderIcon from '../providers/ProviderIcon';
 import React, { useId } from 'react';
 import { Button, Icon, Select, Text } from '@ui';
 import { AgentPanelSection } from './AgentSettingsPanel';
@@ -40,6 +41,22 @@ const PROVIDER_MARKS: Record<string, string> = { claude: 'C', codex: 'X', gemini
 
 export function providerMark(option: Pick<ProviderOption, 'provider' | 'label'>): string {
   return PROVIDER_MARKS[option.provider] || option.label.charAt(0).toUpperCase() || '?';
+}
+
+/** The provider's logo from the Hub's catalog, or its letter until (or unless) there is one. */
+function ProviderMark({ option, size }: { option?: Pick<ProviderOption, 'provider' | 'label'>; size: number }) {
+  const letter = (
+    <span aria-hidden="true" style={{ width: size, height: size }}
+      className={`inline-flex shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft font-semibold text-primary ${size > 20 ? 'text-caption' : 'text-[11px]'}`}>
+      {option ? providerMark(option) : '?'}
+    </span>
+  );
+  if (!option?.provider) return letter;
+  return (
+    <span aria-hidden="true" style={{ width: size, height: size }} className="inline-flex shrink-0 items-center justify-center">
+      <ProviderIcon provider={option.provider} size={Math.round(size * 0.8)} fallback={letter} />
+    </span>
+  );
 }
 
 /** "7:30 PM" in the viewer's locale ('' for an unknown time). */
@@ -100,9 +117,7 @@ export function ModelSection(props: ModelSectionProps) {
             onClick={() => setProvidersOpen((v) => !v)}
             className={`flex w-full items-center gap-3 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-3 text-left hover:border-strong focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45] ${touch ? 'min-h-12' : 'min-h-11'}`}
           >
-            <span aria-hidden="true" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-caption font-semibold text-primary">
-              {current ? providerMark(current) : '?'}
-            </span>
+            <ProviderMark option={current} size={24} />
             <Text as="span" role="body" className="min-w-0 flex-1 truncate text-primary">{current?.label || 'Choose a provider'}</Text>
             {current?.version ? <Text as="span" role="caption" tone="muted" className="shrink-0">v{String(current.version).replace(/^v/, '')}</Text> : null}
             <Icon name={providersOpen ? 'chevron-up' : 'chevron-down'} size={14} className="shrink-0 text-faint" />
@@ -140,9 +155,7 @@ export function ModelSection(props: ModelSectionProps) {
                     rowDisabled ? 'cursor-not-allowed opacity-[0.45]' : 'cursor-pointer hover:bg-neutral-soft',
                   ].filter(Boolean).join(' ')}
                 >
-                  <span aria-hidden="true" className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-[11px] font-semibold text-primary">
-                    {providerMark(option)}
-                  </span>
+                  <ProviderMark option={option} size={20} />
                   <Text as="span" role="body-sm" className="min-w-0 flex-1 truncate text-primary">{option.label}</Text>
                   <Text as="span" role="caption" tone="muted" className="shrink-0 truncate">{providerStatusLine(option, bridgeLabel)}</Text>
                   <span className="w-4 shrink-0">{isChecked ? <Icon name="check" size="sm" className="text-accent" /> : null}</span>
