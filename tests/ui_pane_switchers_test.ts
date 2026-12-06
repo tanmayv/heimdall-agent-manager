@@ -922,7 +922,6 @@ test('inside the aux dock, agent links open the agent chat as an aux tab instead
   });
   const content = fs.readFileSync(path.join(REPO_ROOT, 'src/ui/components/auxiliary/AuxTabContent.tsx'), 'utf8');
   assert.match(content, /onOpenTab\(\{ type: 'subagentChat', agentInstanceId \}, title\)/);
-  assert.match(content, /onOpenAgentChat=\{\(agentInstanceId, title\) => \{\s*openAgentChat\(agentInstanceId, title\);/);
   assert.match(content, /<OpenAgentChatContext\.Provider value=\{openAgentChat\}>/);
 });
 

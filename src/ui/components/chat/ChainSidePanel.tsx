@@ -5,8 +5,9 @@ import type { TaskWire } from '../../api/taskWire';
 import type { AuxContent } from '../../store/auxTabId';
 import { VaultText } from '../vault/VaultText';
 import { maskVaultArmored } from '../../utils/vaultContent';
-import { keyFor, needsYouContext, ticketKeys, ticketTabTitle } from '../tasks/ticketModel';
-import { buildTaskNames } from '../tasks/taskNames';
+import { formatAgo, keyFor, ticketKeys, ticketTabTitle, type TicketAsk } from '../tasks/ticketModel';
+import { useTaskActions } from '../tasks/useTaskActions';
+import { useTicketClock } from '../tasks/useTicketClock';
 import { ChainTokenUsageSection } from '../taskchain/ChainTokenUsage';
 import {
   NEEDS_YOU_ACTIONS,
@@ -115,7 +116,6 @@ function ChainPanelBody({
   const data = useChainPanelData(chainId);
   const { tasks, members, needsYou, agents, progress } = data;
   const keys = useMemo(() => ticketKeys(tasks), [tasks]);
-  const names = useMemo(() => buildTaskNames({ tasks, members }), [tasks, members]);
   const [showIdle, setShowIdle] = useState(false);
   // Mounted only while expanded: an open section registers a token-usage viewer (and its refetches).
   const [showTokens, setShowTokens] = useState(false);
@@ -166,36 +166,20 @@ function ChainPanelBody({
         ) : null}
 
         {needsYou.length > 0 && (
-          <section aria-label="Needs you" data-debug-id="chain-side-panel-needs-you" className="flex flex-col gap-2 px-2 pb-1 pt-3">
-            <h3 className="px-2 text-overline uppercase text-faint">Needs you · {needsYou.length}</h3>
-            {needsYou.map(({ task, ask }, i) => {
-              const key = keyFor(keys, task.task_id);
-              const first = i === 0;
-              return (
-                <div
-                  key={task.task_id}
-                  data-debug-id={`chain-side-panel-needs-you-${task.task_id}`}
-                  className={`flex flex-col gap-1.5 rounded-[var(--radius-md)] border bg-surface-raised p-3 ${first ? 'border-strong' : 'border-subtle'}`}
-                >
-                  <div className="flex items-center gap-2 text-caption">
-                    <span className={`font-semibold ${first ? 'text-accent' : 'text-primary'}`}>{NEEDS_YOU_LABELS[ask]}</span>
-                    <span className="font-mono text-faint">{key}</span>
-                  </div>
-                  <VaultText value={task.title} fallback="Untitled ticket" className="line-clamp-2 text-body-sm font-medium text-primary" />
-                  <p className="truncate text-caption text-muted" title={needsYouContext(task, names)}>{needsYouContext(task, names)}</p>
-                  <div className="mt-0.5 flex gap-2">
-                    <Button
-                      size={isMobile ? 'md' : 'sm'}
-                      variant={first ? 'primary' : 'secondary'}
-                      onClick={() => openTicket(task, ask === 'review' || ask === 'answer' ? 'decision' : undefined)}
-                      data-debug-id={`chain-side-panel-act-${task.task_id}`}
-                    >
-                      {NEEDS_YOU_ACTIONS[ask]}
-                    </Button>
-                  </div>
-                </div>
-              );
-            })}
+          <section aria-label="Needs you" data-debug-id="chain-side-panel-needs-you" className="flex flex-col px-2 pt-3">
+            <h3 className="px-2 pb-1 text-overline uppercase text-faint">Needs you · {needsYou.length}</h3>
+            {needsYou.map(({ task, ask }, i) => (
+              <NeedsYouCard
+                key={task.task_id}
+                chainId={chainId}
+                task={task}
+                ask={ask}
+                ticketKey={keyFor(keys, task.task_id)}
+                primary={i === 0}
+                isMobile={isMobile}
+                onOpenTicket={openTicket}
+              />
+            ))}
           </section>
         )}
 
@@ -294,6 +278,97 @@ function ChainPanelBody({
           </div>
         ) : null}
       </nav>
+    </div>
+  );
+}
+
+const ASK_TONE: Record<TicketAsk, string> = {
+  review: 'text-review',
+  answer: 'text-accent',
+  agent_down: 'text-danger',
+  publish: 'text-muted',
+};
+const ASK_DOT: Record<TicketAsk, string> = {
+  review: 'bg-review',
+  answer: 'bg-accent',
+  agent_down: 'bg-danger',
+  publish: 'bg-faint',
+};
+
+/** Open this ticket's card in the "What needs you" tray (AppShell listens). */
+export const OPEN_ATTENTION_EVENT = 'heimdall:open-attention';
+export function openInAttentionTray(chainId: string, taskId: string): void {
+  window.dispatchEvent(new CustomEvent(OPEN_ATTENTION_EVENT, { detail: { chainId, taskId } }));
+}
+
+/**
+ * One needs-you card in the chain panel, the tray's look made compact: kind,
+ * key and age, the title, and the action. Clicking the card opens it in the
+ * tray; its buttons act in place and never open it.
+ */
+function NeedsYouCard({ chainId, task, ask, ticketKey, primary, isMobile, onOpenTicket }: {
+  chainId: string;
+  task: TaskWire;
+  ask: TicketAsk;
+  ticketKey: string;
+  primary: boolean;
+  isMobile: boolean;
+  onOpenTicket: (task: TaskWire, focus?: 'decision') => void;
+}) {
+  const actions = useTaskActions(chainId, task.task_id, String(task.title || ''), task);
+  const now = useTicketClock();
+  const ago = formatAgo(task.updated_at || task.created_at, now);
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const size = isMobile ? 'md' : 'sm';
+  const open = () => openInAttentionTray(chainId, task.task_id);
+  return (
+    <div
+      data-debug-id={`chain-side-panel-needs-you-${task.task_id}`}
+      onClick={open}
+      className="group flex cursor-pointer flex-col gap-1.5 border-b border-subtle px-2 py-2.5 last:border-b-0 hover:bg-neutral-soft/50"
+    >
+      <div className="flex items-center gap-1.5 text-caption text-faint">
+        <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${ASK_DOT[ask]}`} />
+        <span className={`font-semibold ${ASK_TONE[ask]}`}>{NEEDS_YOU_LABELS[ask]}</span>
+        <span className="font-mono">{ticketKey}</span>
+        {ago ? <span className="ml-auto">{ago}</span> : null}
+      </div>
+      <button
+        type="button"
+        onClick={(e) => {
+          stop(e);
+          open();
+        }}
+        aria-label={`Open ${ticketKey} in What needs you`}
+        className="rounded-sm text-left focus-visible:outline-none focus-visible:shadow-focus"
+      >
+        <VaultText
+          value={task.title}
+          fallback="Untitled ticket"
+          className="line-clamp-2 font-[family-name:var(--font-display)] text-[15px] leading-[21px] text-primary"
+        />
+      </button>
+      <div className="mt-0.5 flex flex-wrap gap-1.5" onClick={stop}>
+        {ask === 'review' ? (
+          <>
+            <Button size={size} variant={primary ? 'primary' : 'secondary'} disabled={actions.busy} onClick={() => void actions.approve()} data-debug-id={`chain-side-panel-approve-${task.task_id}`}>
+              Approve
+            </Button>
+            <Button size={size} variant="ghost" onClick={() => onOpenTicket(task, 'decision')} data-debug-id={`chain-side-panel-changes-${task.task_id}`}>
+              Request changes
+            </Button>
+          </>
+        ) : ask === 'publish' ? (
+          <Button size={size} variant={primary ? 'primary' : 'secondary'} disabled={actions.busy} onClick={() => void actions.publish()} data-debug-id={`chain-side-panel-publish-${task.task_id}`}>
+            Publish
+          </Button>
+        ) : (
+          <Button size={size} variant={primary ? 'primary' : 'secondary'} onClick={() => onOpenTicket(task, ask === 'answer' ? 'decision' : undefined)} data-debug-id={`chain-side-panel-act-${task.task_id}`}>
+            {NEEDS_YOU_ACTIONS[ask]}
+          </Button>
+        )}
+      </div>
+      {actions.error ? <p role="alert" className="text-caption text-danger">{actions.error}</p> : null}
     </div>
   );
 }

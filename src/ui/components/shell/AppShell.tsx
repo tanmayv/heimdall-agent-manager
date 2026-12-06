@@ -1412,6 +1412,18 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   // this cache, so the pill reads the cache directly (lastAttentionTotal bridges
   // the moment an invalidation drops the unsubscribed entry).
   const [attentionOpen, setAttentionOpen] = useState(false);
+  // A needs-you card clicked in a chain panel opens the tray on that ticket.
+  const [attentionFocus, setAttentionFocus] = useState<{ chainId: string; taskId: string; nonce: number } | null>(null);
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const d = (e as CustomEvent<{ chainId?: string; taskId?: string }>).detail || {};
+      if (!d.taskId) return;
+      setAttentionFocus({ chainId: String(d.chainId || ''), taskId: String(d.taskId), nonce: Date.now() });
+      setAttentionOpen(true);
+    };
+    window.addEventListener('heimdall:open-attention', onOpen);
+    return () => window.removeEventListener('heimdall:open-attention', onOpen);
+  }, []);
   const [attentionRange, setAttentionRangeState] = useState<AttentionRange>(() => readAttentionRange());
   const setAttentionRange = useCallback((range: AttentionRange) => {
     setAttentionRangeState(range);
@@ -2187,7 +2199,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
           },
         }}
       />
-      <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} range={attentionRange} onRangeChange={setAttentionRange} />
+      <AttentionDeck open={attentionOpen} onClose={() => setAttentionOpen(false)} range={attentionRange} onRangeChange={setAttentionRange} focusTask={attentionFocus} />
       {attentionOpen ? null : <AttentionErrorToast />}
       <AppLinkReveal />
 

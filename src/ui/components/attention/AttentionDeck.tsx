@@ -77,8 +77,10 @@ function isText(target: EventTarget | null): boolean {
  * back with the error. Each tab reads its own light pages; only the shown card
  * loads details.
  */
-export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards = appHiddenCards }: {
+export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards = appHiddenCards, focusTask = null }: {
   open: boolean;
+  /** Open on this ticket's card (from the chain panel); nonce changes per request. */
+  focusTask?: { chainId: string; taskId: string; nonce: number } | null;
   onClose: () => void;
   range: AttentionRange;
   onRangeChange: (range: AttentionRange) => void;
@@ -239,6 +241,21 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
     shown.current = { cards, key: current ? cardKey(current) : undefined };
     if (kept >= 0 && kept !== index) setIndex(kept);
   });
+
+  // A card clicked in the chain panel: show its tab, then its card once loaded.
+  const focusDone = useRef(0);
+  useEffect(() => {
+    if (!open || !focusTask || focusDone.current === focusTask.nonce) return;
+    picked.current = true;
+    if (tab !== 'task') { selectTab('task'); return; }
+    const at = cards.findIndex((members) => members.some((item) => (item.action_refs as any)?.task_id === focusTask.taskId));
+    if (at >= 0) {
+      focusDone.current = focusTask.nonce;
+      if (at !== safeIndex) setIndex(at);
+    } else if (fresh && !more.length) {
+      focusDone.current = focusTask.nonce;
+    }
+  }, [open, focusTask?.nonce, tab, cards, fresh, more.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A focused control leaves with its card: keep focus inside the deck.
   useEffect(() => {
