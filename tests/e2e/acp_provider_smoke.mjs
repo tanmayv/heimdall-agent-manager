@@ -1,6 +1,6 @@
 // Opt-in, authenticated ACP smoke for a System (detect-only) provider such as
 // copilot or antigravity, against a NAMED local Hub/Bridge; never production.
-// Generalises tests/e2e/codex_app_server_smoke.mjs. Setup mirrors docs/codex-app-server-smoke.md (local-hub.sh / local-bridge.sh with a named stack).
+// Generalises tests/e2e/codex_app_server_smoke.mjs. See docs/acp-system-providers-smoke.md.
 //
 // Environment (all required unless a default is shown):
 //   ACP_SMOKE_NAME      local-hub.sh / local-bridge.sh instance name (e.g. t3-acp)
@@ -14,7 +14,7 @@
 //   ACP_SMOKE_STATE     local runtime state root (default ~/.local/state/heimdall-local)
 //   ACP_SMOKE_EVIDENCE  evidence dir (default .heimdall/acp-smoke-evidence/<provider>)
 //
-// Modes: setup | status | prompt <text> | resolve <blocker> <decision> | journal | start | stop
+// Modes: setup | status | prompt <text> | resolve <blocker> <decision> | watch [allow|deny] | journal | start | stop
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -49,7 +49,7 @@ const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, '
 const [mode = 'status', ...args] = process.argv.slice(2);
 const selection = env('ACP_SMOKE_INSTANCE', 'ask');
 if (!['yolo', 'ask'].includes(selection)) throw new Error('ACP_SMOKE_INSTANCE must be yolo or ask');
-if (!['setup', 'status', 'prompt', 'resolve', 'journal', 'start', 'stop'].includes(mode)) throw new Error('Unknown smoke mode: ' + mode);
+if (!['setup', 'status', 'prompt', 'resolve', 'watch', 'journal', 'start', 'stop'].includes(mode)) throw new Error('Unknown smoke mode: ' + mode);
 
 const cookie = await hubLogin(base, 'tanmay');
 const headers = { ...sessionHeaders(cookie, uiOrigin), 'Content-Type': 'application/json' };
@@ -113,11 +113,24 @@ if (mode === 'setup') {
   // One instance at a time: concurrent admission is a known separate issue.
   for (const permission_mode of [selection]) {
     if (state[permission_mode]) continue;
-    const agent = await api('POST', '/agents', {
-      name: 'ACP smoke ' + provider + ' ' + permission_mode, slug: 'acp-smoke-' + provider + '-' + permission_mode, permission_mode,
-      instructions: 'Isolated ACP protocol smoke fixture. Keep replies below 10 words. Do not inspect files or run tools unless the user requests them. Reply READY to startup. Follow the smoke prompts exactly.',
-    });
-    const body = { agent_id: agent.agent_id, bridge_id: state.bridge, provider };
+    // Keep the agent id so a failed instance launch can be retried without a slug conflict.
+    const agentKey = permission_mode + '_agent';
+    const slug = 'acp-smoke-' + provider + '-' + permission_mode;
+    if (!state[agentKey]) {
+      const existing = await api('GET', '/agents');
+      const list = Array.isArray(existing) ? existing : existing?.agents || [];
+      const found = list.find((a) => a.slug === slug);
+      if (found) state[agentKey] = found.agent_id;
+    }
+    if (!state[agentKey]) {
+      const agent = await api('POST', '/agents', {
+        name: 'ACP smoke ' + provider + ' ' + permission_mode, slug, permission_mode,
+        instructions: 'Isolated ACP protocol smoke fixture. Keep replies below 10 words. Do not inspect files or run tools unless the user requests them. Reply READY to startup. Follow the smoke prompts exactly.',
+      });
+      state[agentKey] = agent.agent_id;
+      record('state', state);
+    }
+    const body = { agent_id: state[agentKey], bridge_id: state.bridge, provider };
     if (model) body.model = model;
     const inst = await api('POST', '/agent-instances', body);
     state[permission_mode] = inst.agent_instance_id;
@@ -154,11 +167,57 @@ if (mode === 'setup') {
   const selected = {
     instance: v.instance, launch_epoch: v.launch_epoch, sessionId: v.sessionId, selected_model: v.selected_model,
     selected_mode: v.selected_mode, last_stdout_seq: v.last_stdout_seq, runtime: JSON.parse(v.runtime_json),
-    pending_inbound: (v.pending_inbound || []).map((x) => ({ method: x.method, blocker_id: x.blocker_id })),
+    pending_inbound: (v.pending_inbound || []).map((x) => {
+      let options;
+      try { options = JSON.parse(x.params_json || '{}').options?.map((o) => ({ optionId: o.optionId, kind: o.kind })); } catch { options = undefined; }
+      return { method: x.method, blocker_id: x.blocker_id, options, response: x.response_json || '' };
+    }),
     pending_outbound: (v.pending_outbound || []).map((x) => ({ method: x.method })),
   };
   record(instance() + '-journal-summary', selected);
   console.log(JSON.stringify(selected, null, 2));
+} else if (mode === 'watch') {
+  // Act as a viewer the way the UI does (src/ui/api/toolActivityStream.ts): the
+  // bridge forwards blocker snapshots only while a tool-stream lease is held
+  // (bridge_blockers_drain_outgoing -> bridge_tool_live_demands), so a bare REST
+  // GET of /blockers stays empty when nobody watches the conversation.
+  const decision = args[0] || '';
+  if (decision && !['allow', 'deny'].includes(decision)) throw new Error('watch decision must be allow or deny');
+  const chat = await api('GET', '/chats/by-instance/' + instance());
+  const ticket = await api('POST', '/me/ws-ticket', {});
+  const ws = new WebSocket(hubBase.replace(/^http/, 'ws') + '/api/v1/tool-activity/stream?ticket=' + encodeURIComponent(ticket.ticket), { headers: { Origin: uiOrigin } });
+  ws.on('message', (bytes) => fs.appendFileSync(path.join(root, instance() + '-tool-stream.jsonl'), JSON.stringify({ received_at: new Date().toISOString(), frame: String(bytes).slice(0, 4000) }) + '\n'));
+  await new Promise((r, j) => { ws.once('open', r); ws.once('error', j); });
+  const subscribe = () => {
+    ws.send(JSON.stringify({ type: 'subscribe', version: 2, instance_ids: [instance()], views: [{ conversation_id: chat.conversation_id, instance_ids: [instance()] }] }));
+    ws.send(JSON.stringify({ type: 'ping' }));
+  };
+  subscribe();
+  const timer = setInterval(subscribe, 5000);
+  const deadline = Date.now() + Number(process.env.ACP_SMOKE_WAIT_MS || 30000);
+  let seen = null;
+  try {
+    while (Date.now() < deadline) {
+      await delay(1000);
+      const blockers = await open(await api('GET', route() + '/blockers'));
+      if (!seen && blockers.blockers?.length) {
+        seen = { seen_at: new Date().toISOString(), blockers };
+        record(instance() + '-blocker-seen', seen);
+        console.log('blocker', JSON.stringify(blockers));
+        if (decision) {
+          const id = blockers.blockers[0].blocker_id;
+          const res = await api('POST', route() + '/blockers/' + id + '/resolve', { decision, message: 'smoke ' + decision + ' once' });
+          record(instance() + '-blocker-resolved', { resolved_at: new Date().toISOString(), blocker_id: id, decision, res });
+          console.log('resolved', id, decision);
+        } else break;
+      }
+    }
+  } finally {
+    clearInterval(timer);
+    ws.close();
+  }
+  if (!seen) console.log('no blocker seen while watching');
+  await status();
 } else if (mode === 'start') {
   console.log(JSON.stringify(await api('POST', route() + '/start', {})));
 } else if (mode === 'stop') {

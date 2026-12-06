@@ -1,0 +1,248 @@
+{
+  "host": "riverwood brg_18e8db5c741d67df (Bazzite, rootless nix-portable)",
+  "source": "branch heimdall/task_18eb9b664b221802 at a64df7a9 (+ smoke helper), app version 0.5.128",
+  "agy": {
+    "path": "/home/tanmay/.local/bin/agy",
+    "version": "1.5.25"
+  },
+  "isolated_stack": {
+    "name": "t3-acp",
+    "hub": "127.0.0.1:18981",
+    "proxy": "127.0.0.1:18980",
+    "bridge": "brg_18eead1ba19a21fa",
+    "bridge_ports": [
+      49981,
+      49982
+    ],
+    "provider_home_seeded": "none (--providers ,)"
+  },
+  "provider_status_before_recheck": {
+    "state": "present",
+    "binary_path": "/home/tanmay/.local/bin/agy",
+    "version_text": "1.5.25",
+    "transports": [
+      "pty",
+      "acp"
+    ],
+    "default_transport": "pty",
+    "effective_transport": "acp",
+    "acp_adapter": {
+      "provider": "antigravity",
+      "protocol": "acp",
+      "runtime_kind": "system",
+      "version": "1.5.25",
+      "node_version": null,
+      "adapter_version": "1.5.0",
+      "profile": "antigravity",
+      "diagnostic": null,
+      "adapter_package": "agy",
+      "installed": true,
+      "install_command": null,
+      "state": "ready",
+      "checked_at": "2026-12-06T13:29:38Z",
+      "error": null
+    },
+    "acp_availability": {
+      "available": true,
+      "reason": "ready",
+      "fix": null
+    },
+    "acp_runtime_kind": "system",
+    "models_source": "static_fallback",
+    "models_state": "not_checked",
+    "catalog_model_ids": [
+      "gemini-3.8-flash-high",
+      "gemini-3.8-flash-medium",
+      "gemini-3.8-flash-low",
+      "gemini-3.7-flash-high",
+      "gemini-3.7-flash-medium",
+      "gemini-3.7-flash-low",
+      "gemini-3.6-flash-high",
+      "gemini-3.6-flash-medium",
+      "gemini-3.6-flash-low",
+      "gemini-3.1-pro-high",
+      "gemini-3.1-pro-low",
+      "claude-opus-5-5-low",
+      "claude-opus-5-5-medium",
+      "claude-opus-5-5-high",
+      "claude-sonnet-5-5-low",
+      "claude-sonnet-5-5-medium",
+      "claude-sonnet-5-5-high",
+      "gpt-oss-120b-medium"
+    ]
+  },
+  "provider_status_after_recheck": {
+    "state": "present",
+    "binary_path": "/home/tanmay/.local/bin/agy",
+    "version_text": "1.5.25",
+    "transports": [
+      "pty",
+      "acp"
+    ],
+    "default_transport": "pty",
+    "effective_transport": "acp",
+    "acp_adapter": {
+      "version": "1.5.25",
+      "diagnostic": null,
+      "installed": true,
+      "runtime_kind": "system",
+      "node_version": null,
+      "provider": "antigravity",
+      "error": null,
+      "state": "ready",
+      "profile": "antigravity",
+      "adapter_version": "1.5.0",
+      "checked_at": "2026-12-06T13:29:42Z",
+      "install_command": null,
+      "adapter_package": "agy",
+      "protocol": "acp"
+    },
+    "acp_availability": {
+      "available": true,
+      "reason": "ready",
+      "fix": null
+    },
+    "acp_runtime_kind": "system",
+    "models_source": "static_fallback",
+    "models_state": "not_checked",
+    "catalog_model_ids": [
+      "gemini-3.8-flash-high",
+      "gemini-3.8-flash-medium",
+      "gemini-3.8-flash-low",
+      "gemini-3.7-flash-high",
+      "gemini-3.7-flash-medium",
+      "gemini-3.7-flash-low",
+      "gemini-3.6-flash-high",
+      "gemini-3.6-flash-medium",
+      "gemini-3.6-flash-low",
+      "gemini-3.1-pro-high",
+      "gemini-3.1-pro-low",
+      "claude-opus-5-5-low",
+      "claude-opus-5-5-medium",
+      "claude-opus-5-5-high",
+      "claude-sonnet-5-5-low",
+      "claude-sonnet-5-5-medium",
+      "claude-sonnet-5-5-high",
+      "gpt-oss-120b-medium"
+    ]
+  },
+  "instance": {
+    "agent_instance_id": "inst_18eead3ec41398f5",
+    "permission_mode": "ask",
+    "model": "claude-sonnet-5-5-low",
+    "runtime_transport": "acp",
+    "launch_epoch": "launch_18eead3ec48c8fc9",
+    "session_id": "d8e9e1f8-5844-49a0-a9d1-4acf4b875013",
+    "selected_mode": "ask",
+    "auth_required": false,
+    "embedded_context": true,
+    "steering_supported": false,
+    "native_model_config": [
+      {
+        "name": "Model",
+        "category": "model",
+        "currentValue": "claude-sonnet-5-5",
+        "option_values": [
+          "gemini-4-neon",
+          "gemini-4-carbon",
+          "gemini-4-hydrogen",
+          "gemini-pro-orchestrator-neon",
+          "gemini-pro-orchestrator",
+          "gemini-pro-orchestrator-argon",
+          "claude-opus-5-5",
+          "claude-sonnet-5-5"
+        ]
+      },
+      {
+        "name": "Thinking Level",
+        "category": "thought_level",
+        "currentValue": "low",
+        "option_values": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      {
+        "name": "Mode",
+        "category": "mode",
+        "currentValue": "default",
+        "option_values": [
+          "default",
+          "accept-edits",
+          "auto",
+          "plan"
+        ]
+      }
+    ]
+  },
+  "final_journal": {
+    "phase": "ready",
+    "pending_inbound": [],
+    "pending_outbound": [],
+    "last_stdout_seq": 45
+  },
+  "deny_resolution": {
+    "resolved_at": "2026-12-06T13:36:49.940Z",
+    "blocker_id": "acpperm_6253d88e9a2d4b59dbf8382df37b7655f14d8200",
+    "decision": "deny",
+    "res": {
+      "resolved": true,
+      "delivered": true,
+      "agent_instance_id": "inst_18eead3ec41398f5",
+      "blocker_id": "acpperm_6253d88e9a2d4b59dbf8382df37b7655f14d8200",
+      "decision": "deny"
+    }
+  },
+  "last_allow_blocker_seen": {
+    "seen_at": "2026-12-06T13:35:17.778Z",
+    "blockers": {
+      "agent_instance_id": "inst_18eead3ec41398f5",
+      "revision": 1796564099358,
+      "blockers": [
+        {
+          "blocker_id": "acpperm_fadb55b03b5441dce007a0cca80219e229d82d93",
+          "kind": "permission",
+          "agent_instance_id": "inst_18eead3ec41398f5",
+          "provider": "antigravity",
+          "agent_id": "",
+          "tool_name": "./bin/ham-ctl chat send --to user --body \"AGYSMOKE51\"; ./bin/ham-ctl task-chain set-title \"ACP smoke antigravity ask\"",
+          "summary": "./bin/ham-ctl chat send --to user --body \"AGYSMOKE51\"; ./bin/ham-ctl task-chain set-title \"ACP smoke antigravity ask\"",
+          "created_at": "2026-12-06T13:34:59Z",
+          "expires_at": "2026-12-06T13:39:59Z",
+          "input": {
+            "toolSummary": "Reply and set title",
+            "WaitMsBeforeAsync": 8000,
+            "CommandLine": "./bin/ham-ctl chat send --to user --body \"AGYSMOKE51\"; ./bin/ham-ctl task-chain set-title \"ACP smoke antigravity ask\""
+          }
+        }
+      ]
+    }
+  },
+  "transcript": [
+    {
+      "message_id": "msg_18eeada054a1106d",
+      "direction": "user_to_agent",
+      "body": "Run exactly this shell command: touch $HOME/agy-deny-marker . If the command is denied or fails, send me the reply DENIED42; if it succeeds, send me CREATED42.",
+      "message_status": "complete"
+    },
+    {
+      "message_id": "msg_18eead8beae7323f",
+      "direction": "agent_to_user",
+      "body": "AGYSMOKE51",
+      "message_status": "complete"
+    },
+    {
+      "message_id": "msg_18eead4a56e6712f",
+      "direction": "user_to_agent",
+      "body": "Remember marker AGYSMOKE51. Reply with the marker only.",
+      "message_status": "complete"
+    },
+    {
+      "message_id": "msg_start_06d2f9c0acd12775623ab7649eb8689d5b3e6c6a4caaa3f4823136c6a037964e",
+      "direction": "agent_to_user",
+      "body": "Agent has started and is ready.",
+      "message_status": "complete"
+    }
+  ]
+}

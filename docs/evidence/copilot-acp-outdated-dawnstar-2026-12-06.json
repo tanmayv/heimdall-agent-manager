@@ -1,0 +1,73 @@
+{
+  "host": "dawnstar brg_18e0e5e547267b4e",
+  "isolated_bridge": "brg_18eeac81e3921baa (t3-acp)",
+  "source": "a64df7a9 (v0.5.128)",
+  "before": {
+    "state": "present",
+    "binary_path": "/nix/store/b6dv539b10qsminsllms49c2chvxcwa5-github-copilot-cli-1.0.91/bin/copilot",
+    "version_text": "GitHub Copilot CLI 1.0.91.",
+    "checked_at": "2026-12-06T13:18:06Z",
+    "transports": [
+      "pty",
+      "acp"
+    ],
+    "default_transport": "pty",
+    "effective_transport": "pty",
+    "acp_adapter": {
+      "provider": "copilot",
+      "installed": false,
+      "install_command": null,
+      "runtime_kind": "system",
+      "diagnostic": null,
+      "version": "1.0.91",
+      "profile": "copilot",
+      "checked_at": "2026-12-06T13:18:06Z",
+      "adapter_package": "@github/copilot",
+      "error": "acp_copilot_outdated: The selected Copilot executable is older than the minimum supported version 1.0.114; upgrade it on the bridge host",
+      "adapter_version": "1.0.114",
+      "node_version": null,
+      "state": "outdated",
+      "protocol": "acp"
+    },
+    "acp_availability": {
+      "available": false,
+      "reason": "adapter_outdated",
+      "fix": "install_adapter"
+    },
+    "acp_runtime_kind": "system"
+  },
+  "after": {
+    "state": "present",
+    "binary_path": "/nix/store/b6dv539b10qsminsllms49c2chvxcwa5-github-copilot-cli-1.0.91/bin/copilot",
+    "version_text": "GitHub Copilot CLI 1.0.91.",
+    "checked_at": "2026-12-06T13:18:12Z",
+    "transports": [
+      "pty",
+      "acp"
+    ],
+    "default_transport": "pty",
+    "effective_transport": "pty",
+    "acp_adapter": {
+      "install_command": null,
+      "state": "outdated",
+      "checked_at": "2026-12-06T13:18:15Z",
+      "error": "acp_copilot_outdated: The selected Copilot executable is older than the minimum supported version 1.0.114; upgrade it on the bridge host",
+      "provider": "copilot",
+      "protocol": "acp",
+      "runtime_kind": "system",
+      "version": "1.0.91",
+      "node_version": null,
+      "adapter_version": "1.0.114",
+      "profile": "copilot",
+      "diagnostic": null,
+      "adapter_package": "@github/copilot",
+      "installed": false
+    },
+    "acp_availability": {
+      "available": false,
+      "reason": "adapter_outdated",
+      "fix": "install_adapter"
+    },
+    "acp_runtime_kind": "system"
+  }
+}
