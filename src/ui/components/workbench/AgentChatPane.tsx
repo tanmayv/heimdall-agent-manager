@@ -610,27 +610,6 @@ function conversationDisplayTitle(
   return rawTitle;
 }
 
-/** Why sending is off, in one line: the first reason, the rest behind "+N more". */
-function ReadOnlyLine({ issues }: { issues: string[] }) {
-  const [open, setOpen] = useState(false);
-  const rest = issues.length - 1;
-  return (
-    <div data-debug-id="conversation-configuration-read-only" role="status" aria-live="polite" className="px-1 py-2 text-xs text-muted">
-      <div className="flex min-w-0 items-center gap-2">
-        <Icon name="alert" size={14} className="shrink-0 text-warning" />
-        <span className="min-w-0 flex-1 truncate" title={issues[0]}>Can't send: {issues[0]}</span>
-        {rest > 0 ? (
-          <button type="button" data-debug-id="conversation-configuration-read-only-more" aria-expanded={open} onClick={() => setOpen(!open)}
-            className="shrink-0 rounded-[var(--radius-sm)] px-1.5 py-0.5 font-medium text-muted hover:bg-neutral-soft hover:text-primary">
-            {open ? 'Less' : `+${rest} more`}
-          </button>
-        ) : null}
-      </div>
-      {open ? <ul className="mt-1.5 list-disc space-y-1 pl-9">{issues.slice(1).map((issue) => <li key={issue}>{issue}</li>)}</ul> : null}
-    </div>
-  );
-}
-
 function deliveryStatusFor(message: ChatMessage): ChatDeliveryStatus {
   if (!message.isUser) return EMPTY_DELIVERY;
   if (message.sending) return { glyph: '…', label: 'Sending', tone: 'text-muted' };
@@ -1678,10 +1657,10 @@ export function AgentChatPane({
     return () => window.removeEventListener(CONVERSATION_MESSAGES_READ_EVENT, onRead);
   }, [conversationId]);
 
-  if (writePolicy?.readOnlyReason) configurationIssues.push(writePolicy.readOnlyReason);
-  const conversationReadOnly = configurationIssues.length > 0;
+  // The composer is never read-only: a message to an agent whose bridge or
+  // configuration is unavailable waits in the Hub. Only starting the agent needs them.
+  const runtimeStartBlocked = configurationIssues.length > 0 || Boolean(writePolicy?.readOnlyReason);
   const configurationInputBlocked =
-    conversationReadOnly ||
     selectionChangesConfig ||
     runtimeActionBusy ||
     runtimeStopping ||
@@ -2180,7 +2159,6 @@ export function AgentChatPane({
     // The open settings panel owns Apply (one primary action per decision).
     // With the panel enabled its footer owns Apply (one primary action per decision).
     pendingActions: pendingReconfig && !settingsPanelEnabled,
-    readOnly: conversationReadOnly,
   });
   const permissionToggle = permissionToggleState({
     catalogExtension: instanceCatalogExtension,
@@ -2214,7 +2192,7 @@ export function AgentChatPane({
             runtimeActionBusy ||
             runtimeStopping ||
             operationBlocksInput ||
-            (needsStart && conversationReadOnly)
+            (needsStart && runtimeStartBlocked)
           }
           onClick={() => void toggleRuntime()}
           className="min-h-11 rounded-xl border border-subtle px-3 text-sm text-primary disabled:opacity-40"
@@ -2353,7 +2331,7 @@ export function AgentChatPane({
     now: panelNow,
     touch: settingsPanel.mode === 'page',
     allowsBridge: writePolicy ? (id) => allowsBotDestination(id) : undefined,
-    startBlocked: conversationReadOnly,
+    startBlocked: runtimeStartBlocked,
   }) : null;
   const runtimeControls = (
     <div data-debug-id="conversation-runtime-controls" className="text-left">
@@ -2371,7 +2349,7 @@ export function AgentChatPane({
         debugId="conversation-composer-input"
         ref={textareaRef}
         value={draft}
-        disabled={normalSendBusy || configurationInputBlocked}
+        disabled={normalSendBusy}
         onChange={(e) => {
           if (desktopUpdateFrozen()) return;
           updateDraft(e.target.value);
@@ -2635,13 +2613,12 @@ export function AgentChatPane({
                     </>
                   ) : null}
                 </div>
-                {!conversationReadOnly ? <div className="ml-auto flex shrink-0">{runtimeStatusMenu}</div> : null}
+                <div className="ml-auto flex shrink-0">{runtimeStatusMenu}</div>
               </div>
             }
             actions={
               <MessageComposerActions
                 {...composerActions}
-                readOnly={conversationReadOnly}
                 pendingActions={
                   voiceRecordingInline ? (
                     <VoiceRecordingControls recorder={voice.recorder} debugPrefix="conversation" isMobile={isMobile} onDone={voice.finish} />
@@ -2691,11 +2668,7 @@ export function AgentChatPane({
                   onClose={() => setMentionQuery(null)}
                 />
               )}
-              {conversationReadOnly ? (
-                <ReadOnlyLine issues={configurationIssues} />
-              ) : (
-                composerInput
-              )}
+              {composerInput}
             </div>
           </FloatingComposerCard>
         </div>

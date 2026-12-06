@@ -57,7 +57,7 @@ function Morph({ inputs = {}, initialDraft = '', onFieldKeyDown, outside = true,
     h(MessageComposerMorphShell, {
       expansion, debugPrefix: 'conversation',
       context: h('button', { type: 'button', 'data-debug-id': 'conversation-composer-bridge-chip' }, 'riverwood'),
-      actions: h(MessageComposerActions, { ...actionsProps, ...(onUpload ? { onUpload } : {}), ...(onRecord ? { onRecord } : {}), sendDisabled: sendDisabled ?? draft.trim().length === 0, morph: { expanded: expansion.expanded }, pendingActions: inputs.pendingActions ? h('button', { type: 'button', 'data-debug-id': 'pending-approve-btn' }, 'Approve') : undefined, readOnly: inputs.readOnly }),
+      actions: h(MessageComposerActions, { ...actionsProps, ...(onUpload ? { onUpload } : {}), ...(onRecord ? { onRecord } : {}), sendDisabled: sendDisabled ?? draft.trim().length === 0, morph: { expanded: expansion.expanded }, pendingActions: inputs.pendingActions ? h('button', { type: 'button', 'data-debug-id': 'pending-approve-btn' }, 'Approve') : undefined }),
       children: h(MessageComposerInput, { morph: true, mobile: false, debugId: 'conversation-composer-input', value: draft, placeholder: 'Message the agent', onChange: event => setDraft(event.target.value), onKeyDown: onFieldKeyDown }),
     }),
     outside ? h('button', { type: 'button', 'data-debug-id': 'outside-btn' }, 'Elsewhere') : null,
@@ -250,8 +250,8 @@ test('any draft character holds it open after blur, including whitespace and res
   assert.equal(expandedOf(container), 'false', 'clearing a blurred field collapses');
 });
 
-test('explicit flags (attachments, quotes, owned menu/portal, upload, pending, read-only) each hold it open', async () => {
-  const flags: [keyof Inputs, string][] = [['hasAttachments', 'attachments'], ['hasQuotes', 'quotes'], ['menuOpen', 'menu'], ['uploadActive', 'upload'], ['pendingActions', 'pending-actions'], ['readOnly', 'read-only']];
+test('explicit flags (attachments, quotes, owned menu/portal, upload, pending) each hold it open', async () => {
+  const flags: [keyof Inputs, string][] = [['hasAttachments', 'attachments'], ['hasQuotes', 'quotes'], ['menuOpen', 'menu'], ['uploadActive', 'upload'], ['pendingActions', 'pending-actions']];
   for (const [flag, reason] of flags) {
     assert.deepEqual(composerExpansionReasons({ draft: '', [flag]: true }, false), [reason]);
   }
@@ -269,7 +269,7 @@ test('explicit flags (attachments, quotes, owned menu/portal, upload, pending, r
   assert.equal(expandedOf(container), 'false');
 });
 
-test('pending actions replace send and tools; read-only keeps the chip but no send', async () => {
+test('pending actions replace send and tools', async () => {
   const pending = await mount(h(Morph, { inputs: { pendingActions: true } }));
   assert.equal(expandedOf(pending.container), 'true');
   assert.ok(q(pending.container, 'pending-approve-btn'));
@@ -277,10 +277,6 @@ test('pending actions replace send and tools; read-only keeps the chip but no se
   assert.equal(q(pending.container, 'conversation-composer-morph-tools'), null);
   assert.equal(q(pending.container, 'pending-approve-btn')!.closest('[inert]'), null);
 
-  const readOnly = await mount(h(Morph, { inputs: { readOnly: true } }));
-  assert.equal(q(readOnly.container, 'conversation-composer-send-btn'), null);
-  assert.ok(q(readOnly.container, 'conversation-runtime-menu-btn'));
-  assert.equal(q(readOnly.container, 'conversation-composer-morph-tools'), null);
 });
 
 test('Escape on an empty field blurs and collapses; drafts, IME composition, open menus and handled events are left alone', async () => {

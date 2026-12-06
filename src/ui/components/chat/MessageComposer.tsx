@@ -128,7 +128,7 @@ export type ComposerActionsProps = {
   /** A recording is in progress or being previewed: the mic button shows pressed. */
   recordActive?: boolean;
   sendDisabled: boolean;
-  pendingActions?: ReactNode; readOnly?: boolean;
+  pendingActions?: ReactNode;
   /** Extra buttons after upload and the mic in the toolbar's leading group. */
   extraActions?: ReactNode;
   /** Opt in to the morphing layout (inside `MessageComposerMorphShell`, pass the hook's
@@ -144,12 +144,12 @@ export function MessageComposerActions(props: ComposerActionsProps) {
   return props.morph ? <MorphComposerActions {...props} morph={props.morph} /> : <ClassicComposerActions {...props} />;
 }
 
-function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, readOnly, extraActions }: ComposerActionsProps) {
+function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, extraActions }: ComposerActionsProps) {
   const btn = mobile ? 'h-10 w-10 rounded-full' : 'h-9 w-9 rounded-xl';
   const iconSize = mobile ? 20 : 18;
-  const send = !readOnly && !pendingActions ? <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button> : null;
+  const send = !pendingActions ? <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button> : null;
   return <div data-debug-id={`${p}-composer-toolbar`} className="mt-2 flex min-w-0 items-center justify-between gap-1.5">
-    {!pendingActions && !readOnly ? <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
+    {!pendingActions ? <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
       {onUpload ? <button type="button" data-debug-id={`${p}-attach-btn`} disabled={uploadDisabled} aria-label="Upload attachment" onClick={onUpload} className={`grid ${btn} place-items-center text-muted hover:bg-neutral-soft disabled:opacity-40`}><Icon name="plus" size={mobile ? 22 : 19} /></button> : null}
       {onRecord ? <button type="button" data-debug-id={`${p}-mic-btn`} disabled={recordDisabled} aria-label="Record voice message" aria-pressed={Boolean(recordActive)} onClick={onRecord} className={`grid ${btn} place-items-center ${recordActive ? 'bg-accent/20 text-accent' : 'text-muted hover:bg-neutral-soft'} disabled:opacity-40`}><Icon name="mic" size={iconSize} /></button> : null}
       {extraActions}
@@ -163,10 +163,10 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
 
 /** Morph layout: same controls, debug IDs and labels as the classic toolbar. The toolbar
  *  wrapper is `display: contents` so both groups position against the shell. */
-function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, readOnly, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
+function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
   const tool = 'grid h-11 w-11 shrink-0 place-items-center rounded-[var(--radius-md)]';
   const hidden = !morph.expanded;
-  const toolCount = !pendingActions && !readOnly
+  const toolCount = !pendingActions
     ? (onUpload ? 1 : 0) + (onRecord ? 1 : 0) + countControls(extraActions) : 0;
   const showTools = toolCount > 0;
   // Width of the open tool row (44px buttons, 4px gaps), so the open trailing group can stop
@@ -185,7 +185,7 @@ function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, o
         {!compactModel ? <span className="min-w-0 truncate">{model || 'Choose model'}</span> : null}
         <span data-composer-morph-chevron="" aria-hidden="true"><Icon name="chevron-down" size={16} className="shrink-0" /></span>
       </button> : null}
-      {pendingActions || (!readOnly ? <button type="submit" data-debug-id={`${p}-composer-send-btn`} data-composer-morph-send="" disabled={sendDisabled} aria-label="Send message" className="grid shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40"><Icon name="arrow-up" size={20} /></button> : null)}
+      {pendingActions || (<button type="submit" data-debug-id={`${p}-composer-send-btn`} data-composer-morph-send="" disabled={sendDisabled} aria-label="Send message" className="grid shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40"><Icon name="arrow-up" size={20} /></button>)}
     </div>
   </div>;
 }
@@ -217,11 +217,9 @@ export type ComposerExpansionInputs = {
   uploadActive?: boolean;
   /** Pending action buttons replace send; keep them visible at full size. */
   pendingActions?: boolean;
-  /** Read-only composers keep their current, always-visible UI. */
-  readOnly?: boolean;
 };
 
-export type ComposerExpansionReason = 'focus' | 'draft' | 'attachments' | 'quotes' | 'menu' | 'upload' | 'pending-actions' | 'read-only';
+export type ComposerExpansionReason = 'focus' | 'draft' | 'attachments' | 'quotes' | 'menu' | 'upload' | 'pending-actions';
 
 export type ComposerExpansion = {
   expanded: boolean;
@@ -250,7 +248,6 @@ export function composerExpansionReasons(inputs: ComposerExpansionInputs, focusW
   if (inputs.menuOpen) reasons.push('menu');
   if (inputs.uploadActive) reasons.push('upload');
   if (inputs.pendingActions) reasons.push('pending-actions');
-  if (inputs.readOnly) reasons.push('read-only');
   return reasons;
 }
 
