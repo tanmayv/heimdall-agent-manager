@@ -682,8 +682,15 @@ agent_action_chain_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain, got, err := taskchain_service.get_chain_for_read(h.taskchains, auth, domain.Task_Chain_ID(chain_id))
 	if !got do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "chain_show", "viewed the chain")
+	// The chain's knowledge-check state (REQ-TOPQ-7); absent until it first completes.
+	knowledge_check: Maybe(contracts.Knowledge_Check)
+	if repo := h.taskchains.repo; repo != nil && repo.knowledge_check_get != nil {
+		check, found, check_err := repo.knowledge_check_get(repo.ctx, chain.owner_user_id, string(chain.chain_id))
+		if check_err.code != .None do return respond_error(check_err, req.request_id)
+		if found do knowledge_check = check
+	}
 	b := strings.builder_make()
-	write_chain_json(&b, chain, chain_coordinator_chat_url(h.chain_chat_origin, chain.chain_id))
+	write_chain_json(&b, chain, chain_coordinator_chat_url(h.chain_chat_origin, chain.chain_id), knowledge_check)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 

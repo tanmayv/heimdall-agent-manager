@@ -1234,6 +1234,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", contracts.Topic_Automation_Path, rawptr(&graph.agent_action_handlers), http.topic_automation_handler)
 	http.router_add(&graph.router, "GET", contracts.Recall_Completion_Path, rawptr(&graph.content_handlers), http.recall_completion_handler)
 	http.router_add(&graph.router, "POST", contracts.Recall_Completion_Path, rawptr(&graph.content_handlers), http.recall_completion_handler)
+	http.router_add(&graph.router, "GET", contracts.Knowledge_Check_Path, rawptr(&graph.content_handlers), http.knowledge_check_pending_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains", rawptr(&graph.taskchain_handlers), http.create_task_chain_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/search/relay", rawptr(&graph.bridge_handlers), http.task_chain_search_relay_handler)
 	http.router_add(&graph.router, "GET", contracts.Chain_Archive_Readiness_Path, rawptr(&graph.taskchain_handlers), http.chain_archive_readiness_handler)

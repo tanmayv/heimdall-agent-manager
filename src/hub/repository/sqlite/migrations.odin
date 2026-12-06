@@ -935,6 +935,8 @@ MIGRATION_339_PROVIDER_BRAND_ICONS :: #load("migrations/339_provider_brand_icons
 
 MIGRATION_340_EXTENSION_VERSION_SYNC :: #load("migrations/340_extension_version_sync_0_5_131.sql", string)
 
+MIGRATION_341_CHAIN_KNOWLEDGE_CHECKS :: #load("migrations/341_chain_knowledge_checks.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1327,6 +1329,7 @@ migration_order :: [?]string {
 	"338_extension_version_sync_0_5_130.sql",
 	"339_provider_brand_icons.sql",
 	"340_extension_version_sync_0_5_131.sql",
+	"341_chain_knowledge_checks.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1973,6 +1976,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "341_chain_knowledge_checks.sql" do return strings.clone(MIGRATION_341_CHAIN_KNOWLEDGE_CHECKS)
 	if name == "340_extension_version_sync_0_5_131.sql" do return strings.clone(MIGRATION_340_EXTENSION_VERSION_SYNC)
 	if name == "339_provider_brand_icons.sql" do return strings.clone(MIGRATION_339_PROVIDER_BRAND_ICONS)
 	if name == "338_extension_version_sync_0_5_130.sql" do return strings.clone(MIGRATION_338_EXTENSION_VERSION_SYNC)

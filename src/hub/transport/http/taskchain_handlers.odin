@@ -154,6 +154,7 @@ Task_Chain_Wire :: struct {
 	pinned_at:                     string     `json:"pinned_at"`,
 	max_parallel:                  int        `json:"max_parallel"`,
 	review_reserve:                int        `json:"review_reserve"`,
+	knowledge_check: Maybe(contracts.Knowledge_Check) `json:"knowledge_check,omitempty"`,
 }
 
 Chain_List_Item_Wire :: struct {
@@ -2593,9 +2594,10 @@ chain_coordinator_chat_url :: proc(origin: string, chain_id: domain.Task_Chain_I
 	return strings.concatenate({origin, "/#/conversations/chain:", id}, context.temp_allocator)
 }
 
-write_chain_json :: proc(b: ^strings.Builder, c: domain.Task_Chain, coordinator_conversation_url := "") {
+write_chain_json :: proc(b: ^strings.Builder, c: domain.Task_Chain, coordinator_conversation_url := "", knowledge_check: Maybe(contracts.Knowledge_Check) = nil) {
 	wire := make_chain_wire(c)
 	wire.coordinator_conversation_url = coordinator_conversation_url
+	wire.knowledge_check = knowledge_check
 	data, _ := json.marshal(wire, JSON_MARSHAL_OPT, allocator = context.temp_allocator)
 	strings.write_string(b, string(data))
 }
