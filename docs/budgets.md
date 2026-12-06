@@ -301,6 +301,10 @@ the charge is made while serving an HTTP request (or a socket's upgrade).
   cannot afford is held until the 25 ms release tick. Siblings take turns, and
   each bridge connection has its own sender for released credit. The wire
   protocol is unchanged. In observe mode, credit is returned immediately.
+- `bridge.events` limits each Bridge to 60 events a minute (burst 32) on
+  `POST /api/v1/bridge/events`, keyed by `bridge:<bridge_id>`. It ships in
+  enforce: an over-limit item is rejected as `rate_limited` and the Bridge
+  repeats it on a later pass.
 - `bridge.frames` meters the authenticated bridge's text and binary messages
   before dispatch, including chunk envelopes before reassembly. App-stream
   payloads and tunnel data yield the Hub's bridge writer to waiting control

@@ -7,6 +7,10 @@ import "core:testing"
 import contracts "odin_test:contracts"
 import sqlite "odin_test:hub/repository/sqlite"
 import content "odin_test:hub/service/content"
+import iface "odin_test:hub/repository/iface"
+import platform "odin_test:hub/platform"
+import budgets "odin_test:hub/service/budgets"
+import budget "odin_test:lib/budget"
 
 @(test)
 test_recall_completion_wire_does_not_return_legacy_prose_or_foreign_rows :: proc(t: ^testing.T) {
@@ -84,4 +88,56 @@ test_knowledge_check_pull_is_bridge_only_owner_scoped_and_ids_only :: proc(t: ^t
 	testing.expect(t,strings.contains(resp.body,"chain_kc_own") && strings.contains(resp.body,"task_kc_own"),resp.body)
 	testing.expect(t,!strings.contains(resp.body,"chain_kc_other"))
 	testing.expect(t,!strings.contains(resp.body,"private"),"no task or chain text leaves the Hub")
+}
+
+@(test)
+test_bridge_events_endpoint_answers_per_item_and_rate_limits_per_bridge :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := mq_http_base_open(t)
+	defer mq_http_base_close(f)
+	tc_impl: sqlite.Taskchain_Repo_SQLite
+	outbox_impl: sqlite.Event_Outbox_Repo_SQLite
+	repos := iface.Repositories{taskchains = sqlite.new_taskchain_repository(&tc_impl, &f.conn), event_outbox = sqlite.new_event_outbox_repository(&outbox_impl, &f.conn)}
+	uow_impl: sqlite.SQLite_Unit_Of_Work_Factory
+	factory := sqlite.new_unit_of_work_factory(&uow_impl, &f.conn, &repos)
+	clock := platform.real_clock()
+	service := content.Content_Service{taskchains = &repos.taskchains, uow_factory = &factory, clock = &clock}
+	h := Content_Handlers{auth = &f.auth_svc, content = &service}
+	req := Request{method = "POST", path = contracts.Bridge_Events_Path, remote_addr = "127.0.0.1:4141", request_id = "bridge_events"}
+	one := `{"events":[{"type":"chain.unregistered","idempotency_key":"k","entity":{"kind":"chain","id":"c"},"data":{}}]}`
+	req.body = one
+	testing.expect_value(t, bridge_events_handler(&h, req).status, 401)
+	req.headers = http_test_session_headers(&f.auth_svc, f.owner_user_id)
+	testing.expect_value(t, bridge_events_handler(&h, req).status, 403)
+	headers := [1]contracts.HTTP_Header{{"Authorization", strings.concatenate({"Bearer ", f.bridge_token}, context.temp_allocator)}}
+	req.headers = headers[:]
+	for body in ([]string{`{"events":[]}`, `not json`}) {
+		req.body = body
+		testing.expect_value(t, bridge_events_handler(&h, req).status, 400)
+	}
+	many := strings.builder_make()
+	strings.write_string(&many, `{"events":[`)
+	for i in 0 ..< contracts.Bridge_Event_Batch_Max + 1 {
+		if i > 0 do strings.write_string(&many, ",")
+		strings.write_string(&many, `{"type":"chain.unregistered","idempotency_key":"k","entity":{"kind":"chain","id":"c"}}`)
+	}
+	strings.write_string(&many, `]}`)
+	req.body = strings.to_string(many)
+	testing.expect_value(t, bridge_events_handler(&h, req).status, 400)
+
+	// Per item: unknown types are rejected; with the per-Bridge bucket empty,
+	// later items are rate limited before anything else is looked at.
+	c: budgets.Catalog
+	budgets.catalog_init(&c)
+	defer budgets.catalog_destroy(&c)
+	ok, message := budgets.apply_settings(&c, `{"bridge.events": {"rate": 0.001, "burst": 2, "mode": "enforce"}}`)
+	if !testing.expect(t, ok, message) do return
+	budget.scope_begin(&c, "127.0.0.1")
+	defer _ = budget.scope_end()
+	req.body = `{"events":[` + `{"type":"chain.unregistered","idempotency_key":"a","entity":{"kind":"chain","id":"c"}},` + `{"type":"chain.unregistered","idempotency_key":"b","entity":{"kind":"chain","id":"c"}},` + `{"type":"chain.unregistered","idempotency_key":"c","entity":{"kind":"chain","id":"c"}}]}`
+	resp := bridge_events_handler(&h, req)
+	if !testing.expect(t, resp.status == 200, resp.body) do return
+	testing.expect(t, strings.contains(resp.body, `{"index":0,"status":"rejected","reason":"unknown_type"}`), resp.body)
+	testing.expect(t, strings.contains(resp.body, `{"index":1,"status":"rejected","reason":"unknown_type"}`), resp.body)
+	testing.expect(t, strings.contains(resp.body, `{"index":2,"status":"rejected","reason":"rate_limited"}`), resp.body)
 }

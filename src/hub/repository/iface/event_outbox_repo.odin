@@ -28,4 +28,7 @@ Event_Outbox_Repository :: struct {
 	mark_published: proc(ctx: rawptr, seq: i64, published_at: string) -> domain.Domain_Error,
 	backlog:        proc(ctx: rawptr) -> (i64, domain.Domain_Error),
 	prune:          proc(ctx: rawptr, before: string) -> domain.Domain_Error,
+	// Bridge event receipts (REQ-TOPQ-4): false when the key was already seen.
+	bridge_receipt_insert: proc(ctx: rawptr, owner, bridge_id, event_type, key, at: string) -> (bool, domain.Domain_Error),
+	bridge_receipt_count_since: proc(ctx: rawptr, owner, event_type, since: string) -> (int, domain.Domain_Error),
 }

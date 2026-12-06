@@ -23,6 +23,8 @@ new_event_outbox_repository :: proc(impl: ^Event_Outbox_Repo_SQLite, conn: ^Conn
 		backlog = outbox_backlog,
 	backlog_owner = outbox_backlog_owner,
 		prune = outbox_prune,
+		bridge_receipt_insert = outbox_bridge_receipt_insert,
+		bridge_receipt_count_since = outbox_bridge_receipt_count_since,
 	}
 }
 outbox_contains :: proc(ctx:rawptr,id:string)->(bool,domain.Domain_Error) {
@@ -121,7 +123,33 @@ outbox_prune :: proc(ctx: rawptr, before: string) -> domain.Domain_Error {
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, before)
 	if sqlite3_step(stmt) != SQLITE_DONE do return domain.domain_error(.Internal_Error, "failed to prune event outbox")
+	// Bridge event receipts outlive the outbox: a replay within 30 days is
+	// still recognised as a duplicate.
+	receipts, receipts_err := outbox_prepare(ctx, "DELETE FROM bridge_event_receipts WHERE received_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 days');")
+	if receipts_err.code != .None do return receipts_err
+	defer sqlite3_finalize(receipts)
+	if sqlite3_step(receipts) != SQLITE_DONE do return domain.domain_error(.Internal_Error, "failed to prune bridge event receipts")
 	return {}
+}
+
+outbox_bridge_receipt_insert :: proc(ctx: rawptr, owner, bridge_id, event_type, key, at: string) -> (bool, domain.Domain_Error) {
+	stmt, err := outbox_prepare(ctx, "INSERT INTO bridge_event_receipts(owner_user_id,bridge_id,event_type,idempotency_key,received_at) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING 1;")
+	if err.code != .None do return false, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, owner); bind_text(stmt, 2, bridge_id); bind_text(stmt, 3, event_type); bind_text(stmt, 4, key); bind_text(stmt, 5, at)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_ROW do return true, {}
+	if rc == SQLITE_DONE do return false, {}
+	return false, domain.domain_error(.Internal_Error, "failed to record bridge event receipt")
+}
+
+outbox_bridge_receipt_count_since :: proc(ctx: rawptr, owner, event_type, since: string) -> (int, domain.Domain_Error) {
+	stmt, err := outbox_prepare(ctx, "SELECT COUNT(*) FROM bridge_event_receipts WHERE owner_user_id=? AND event_type=? AND received_at>=?;")
+	if err.code != .None do return 0, err
+	defer sqlite3_finalize(stmt)
+	bind_text(stmt, 1, owner); bind_text(stmt, 2, event_type); bind_text(stmt, 3, since)
+	if sqlite3_step(stmt) != SQLITE_ROW do return 0, domain.domain_error(.Internal_Error, "failed to count bridge event receipts")
+	return int(sqlite3_column_int64(stmt, 0)), {}
 }
 
 // Versions and topics are protected by the same caller-owned UoW as the outbox.
