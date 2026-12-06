@@ -134,7 +134,8 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
     const busy = Boolean(session.operation || status?.busy);
     const updating = session.operation === 'update';
     const hasUpdate = bridgeHasUpdate(row, status?.version) && !updating;
-    const version = formatBridgeVersion(row) || (status?.version ? `v${String(status.version).replace(/^v/, '')}` : '');
+    // Prefer what the local Bridge reports: the Hub row can lag (or lead) the installed binary.
+    const version = (status?.version ? `v${String(status.version).replace(/^v/, '')}` : '') || formatBridgeVersion(row);
     return (
       <>
         <StepHeading eyebrow="This machine" title="This machine is already connected">
