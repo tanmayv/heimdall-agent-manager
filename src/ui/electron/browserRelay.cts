@@ -374,7 +374,13 @@ class BrowserRelay {
   handleHttp(req: any, res: any) {
     const send = (status: number, body: any) => {
       const text = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
-      res.writeHead(status, { 'Content-Type': typeof body === 'string' ? 'text/plain' : 'application/json; charset=UTF-8', 'Cache-Control': 'no-store' });
+      // An explicit length: without it Node answers chunked, which plain
+      // DevTools clients (and the bridge proxy before it decoded chunks) don't expect.
+      res.writeHead(status, {
+        'Content-Type': typeof body === 'string' ? 'text/plain' : 'application/json; charset=UTF-8',
+        'Content-Length': Buffer.byteLength(text),
+        'Cache-Control': 'no-store',
+      });
       res.end(text);
     };
     const auth = this.authorize(req);
