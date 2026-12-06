@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:c"
+import "core:encoding/json"
 import "core:fmt"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
@@ -73,42 +74,42 @@ knowledge_check_tasks :: proc(db: sqlite3, owner: domain.User_ID, source: ^contr
 
 // The Bridge records its result for the generation it read. A chain that
 // changed since then has a new generation and must be checked again.
-knowledge_check_record_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, needs_action: bool, through: string) -> domain.Domain_Error {
+// matches_json is a JSON array of "<topic_id>:<task_id>" ids.
+knowledge_check_record_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, needs_action: bool, through, matches_json: string) -> domain.Domain_Error {
 	state := "needs_action" if needs_action else "no_action"
-	sql :: `UPDATE chain_knowledge_checks SET state=?,
-		watermark=CASE WHEN ?>watermark THEN ? ELSE watermark END,
+	matches := matches_json if needs_action && matches_json != "" else "[]"
+	sql :: `UPDATE chain_knowledge_checks SET state=?1,
+		watermark=CASE WHEN ?2>watermark THEN ?2 ELSE watermark END,
+		matches=?3, note='', outcome='', handled_at='',
 		checked_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-	WHERE owner_user_id=? AND chain_id=? AND generation=? AND state='unchecked'
+	WHERE owner_user_id=?4 AND chain_id=?5 AND generation=?6 AND state='unchecked'
 	  AND EXISTS (SELECT 1 FROM task_chains c WHERE c.chain_id=chain_knowledge_checks.chain_id AND c.status='completed')
 	RETURNING chain_id;`
-	return knowledge_check_move(ctx, owner, chain_id, generation, state, "", sql, through)
+	return knowledge_check_move(ctx, owner, chain_id, generation, state, "", sql, {state, through, matches})
 }
 
-// The consuming agent closes a needs_action row as acted or discarded.
-knowledge_check_handle_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, outcome: string) -> domain.Domain_Error {
+// The consuming agent closes a needs_action row as acted or discarded, with
+// an optional sealed note.
+knowledge_check_handle_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, outcome, note: string) -> domain.Domain_Error {
 	if outcome != "acted" && outcome != "discarded" do return domain.domain_error(.Validation_Failed, "outcome must be acted or discarded")
-	sql :: `UPDATE chain_knowledge_checks SET state='handled',outcome=?,
+	sql :: `UPDATE chain_knowledge_checks SET state='handled',outcome=?1,note=?2,
 		handled_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-	WHERE owner_user_id=? AND chain_id=? AND generation=? AND state='needs_action'
+	WHERE owner_user_id=?4 AND chain_id=?5 AND generation=?6 AND state='needs_action'
 	RETURNING chain_id;`
-	return knowledge_check_move(ctx, owner, chain_id, generation, "handled", outcome, sql, "")
+	return knowledge_check_move(ctx, owner, chain_id, generation, "handled", outcome, sql, {outcome, note, ""})
 }
 
+// binds fill ?1..?3; ?4..?6 are owner, chain and generation.
 @(private = "file")
-knowledge_check_move :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, state, outcome, sql, through: string) -> domain.Domain_Error {
+knowledge_check_move :: proc(ctx: rawptr, owner: domain.User_ID, chain_id: string, generation: i64, state, outcome, sql: string, binds: [3]string) -> domain.Domain_Error {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(sql)), c.int(len(sql)), &stmt, nil) != SQLITE_OK do return knowledge_check_sql_error()
 	defer sqlite3_finalize(stmt)
-	n := 1
-	if state == "handled" {
-		bind_text(stmt, n, outcome); n += 1
-	} else {
-		bind_text(stmt, n, state); bind_text(stmt, n+1, through); bind_text(stmt, n+2, through); n += 3
-	}
-	bind_text(stmt, n, string(owner)); bind_text(stmt, n+1, chain_id); sqlite3_bind_int64(stmt, c.int(n+2), generation)
+	for value, i in binds do if i < 2 || state != "handled" do bind_text(stmt, i+1, value)
+	bind_text(stmt, 4, string(owner)); bind_text(stmt, 5, chain_id); sqlite3_bind_int64(stmt, 6, generation)
 	rc := sqlite3_step(stmt)
 	if rc == SQLITE_ROW do return {}
 	if rc != SQLITE_DONE do return knowledge_check_sql_error()
@@ -126,7 +127,8 @@ knowledge_check_get_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id:
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
-	sql :: `SELECT k.state,k.generation,k.outcome,k.watermark,k.unchecked_at,k.checked_at,k.handled_at,` + KNOWLEDGE_CHECK_STALE + `
+	sql :: `SELECT k.state,k.generation,k.outcome,k.watermark,k.unchecked_at,k.checked_at,k.handled_at,` + KNOWLEDGE_CHECK_STALE + `,
+		k.matches,k.note
 	FROM chain_knowledge_checks k WHERE k.owner_user_id=? AND k.chain_id=?;`
 	if sqlite3_prepare_v2(impl.conn.db, sql, -1, &stmt, nil) != SQLITE_OK do return {}, false, knowledge_check_sql_error()
 	defer sqlite3_finalize(stmt)
@@ -135,12 +137,18 @@ knowledge_check_get_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, chain_id:
 	rc := sqlite3_step(stmt)
 	if rc == SQLITE_DONE do return {}, false, {}
 	if rc != SQLITE_ROW do return {}, false, knowledge_check_sql_error()
-	return contracts.Knowledge_Check{
+	check := contracts.Knowledge_Check{
+		check_id = fmt.tprintf("%s:%d", chain_id, sqlite3_column_int64(stmt, 1)),
 		state = recall_completion_text(stmt, 0), generation = sqlite3_column_int64(stmt, 1),
 		outcome = recall_completion_text(stmt, 2), watermark = recall_completion_text(stmt, 3),
 		unchecked_at = recall_completion_text(stmt, 4), checked_at = recall_completion_text(stmt, 5),
 		handled_at = recall_completion_text(stmt, 6), stale = sqlite3_column_int64(stmt, 7) != 0,
-	}, true, {}
+		note = recall_completion_text(stmt, 9),
+	}
+	matches: []string
+	if json.unmarshal_string(recall_completion_text(stmt, 8), &matches, allocator = context.temp_allocator) != nil do return {}, false, knowledge_check_sql_error()
+	check.topics = contracts.knowledge_check_topics(matches)
+	return check, true, {}
 }
 
 knowledge_check_sql_error :: proc() -> domain.Domain_Error {

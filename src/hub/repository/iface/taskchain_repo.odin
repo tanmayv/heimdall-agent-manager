@@ -85,8 +85,10 @@ Taskchain_Repository :: struct {
 	recall_completion_index_receipt: proc(rawptr, domain.User_ID, []i64) -> domain.Domain_Error,
 	chain_archive_facts: proc(rawptr, domain.User_ID, string) -> (Chain_Archive_Facts, domain.Domain_Error),
 	knowledge_check_pending: proc(rawptr, domain.User_ID, i64, int) -> ([]contracts.Knowledge_Check_Source, domain.Domain_Error),
-	knowledge_check_record: proc(rawptr, domain.User_ID, string, i64, bool, string) -> domain.Domain_Error,
-	knowledge_check_handle: proc(rawptr, domain.User_ID, string, i64, string) -> domain.Domain_Error,
+	// (owner, chain, generation, needs_action, through, matches_json)
+	knowledge_check_record: proc(rawptr, domain.User_ID, string, i64, bool, string, string) -> domain.Domain_Error,
+	// (owner, chain, generation, outcome, sealed note)
+	knowledge_check_handle: proc(rawptr, domain.User_ID, string, i64, string, string) -> domain.Domain_Error,
 	knowledge_check_get: proc(rawptr, domain.User_ID, string) -> (contracts.Knowledge_Check, bool, domain.Domain_Error),
 	chain_archive_candidates: proc(rawptr, domain.User_ID, string, string, int) -> ([]Chain_Archive_Candidate, domain.Domain_Error),
 	chain_archive_record: proc(rawptr, domain.User_ID, i64, string) -> domain.Domain_Error,

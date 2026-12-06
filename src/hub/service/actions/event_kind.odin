@@ -81,6 +81,13 @@ EVENT_DESCRIPTORS := [?]Event_Descriptor{
 	 presets   = {{id = "chain_completed", label = "Task chain completed", filter_json = `{"all":[{"field":"data.state","op":"eq","value":"completed"}]}`}}},
 	{event_type = "chain.work_finished", class = "occurrence", label = "Task chain work finished", scope = "chain", still_valid=chain_work_finished_still_valid,
 	 data_keys = {{key = "outcome", values = {}}}, presets = {}},
+	// Sent by the Bridge through the generic event endpoint (REQ-TOPQ-4).
+	{event_type = "chain.knowledge_check", class = "occurrence", label = "Chain knowledge check found topics", scope = "chain",
+	 data_keys = {{key = "project_id"}, {key = "topic_count"}, {key = "max_task_count"}, {key = "new_decision_count"}},
+	 presets = {
+		{id = "topics_touched", label = "Topics touched", filter_json = `{"all":[{"not":{"field":"data.topic_count","op":"eq","value":0}}]}`},
+		{id = "chain_new_decisions", label = "Chain with new decisions", filter_json = `{"all":[{"not":{"field":"data.new_decision_count","op":"eq","value":0}}]}`},
+	 }},
 	{event_type = "memory.state", class = "state", label = "Memory status changed", scope = "memory",
 	 data_keys = {
 		{key="status", values={"pending", "active", "rejected", "archived"}},

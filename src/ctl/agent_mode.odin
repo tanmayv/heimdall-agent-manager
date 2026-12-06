@@ -337,6 +337,11 @@ ctl_v2_task_chain :: proc(endpoint, token: string, tokens, args: []string) {
 		append(&fields, json_kv("status", status))
 		if v := option_value(args, "--chain", ""); v != "" do append(&fields, json_kv("chain_id", v))
 		ctl_agent_call(endpoint, token, "agent.task_chain.set_status", json_object_from_slice(fields[:]))
+	case "knowledge-check":
+		// REQ-TOPQ-5: show the chain's knowledge check, or close it.
+		params := ctl_knowledge_check_params(args, pos(tokens, 1))
+		if params == "" { print_agent_help([]string{"task-chain"}); os.exit(2) }
+		ctl_agent_call_and_decrypt(endpoint, token, "agent.task_chain.knowledge_check", params, args)
 	case "archive-readiness":
 		id, after := chain_archive_cli_params(args,pos(tokens,1))
 		ctl_agent_call_and_decrypt(endpoint,token,"agent.task_chain.archive_readiness",json_object(json_kv("chain_id",id),json_kv("after",after)),args)
@@ -2302,6 +2307,10 @@ print_help_task_chain :: proc() {
 	fmt.println("                                      of them never taken by work (default 1, at most n - 1).")
 	fmt.println("  archive [<chain-id>]                Archive a task chain (any agent of the owner).")
 	fmt.println("  archive-readiness [<chain-id>] [--after <cursor>]  Check one chain or list the owner hygiene report.")
+	fmt.println("  knowledge-check [<chain-id>] [--check <check-id> --outcome acted|discarded [--note <text>]]")
+	fmt.println("                                      Show a completed chain's knowledge check (topics and the task")
+	fmt.println("                                      ids that matched each), or close it. --check is the check_id")
+	fmt.println("                                      shown (<chain-id>:<generation>); the note is sealed.")
 	fmt.println("  unarchive [<chain-id>]              Restore an archived task chain to active (any agent of the owner).")
 	fmt.println("  publish <chain-id>                  Publish a DRAFT chain of your owner. Validates briefs; cascades")
 	fmt.println("                                      published to its tasks — until then nothing in the")
@@ -2804,4 +2813,26 @@ ctl_agents_identity_request :: proc(verb, id: string, args: []string) -> (Ctl_Re
 	}
 	if len(fields) == 0 do return {}, false, usage
 	return {method = .PATCH, path = ctl_api("agents", id), body = httpc.json_body(fields)}, true, ""
+}
+
+// Params for agent.task_chain.knowledge_check, in the temp allocator; "" on a
+// usage error. A plaintext note is sealed here, so the Hub only stores ciphertext.
+ctl_knowledge_check_params :: proc(args: []string, chain_arg: string) -> string {
+	context.allocator = context.temp_allocator
+	fields := make([dynamic]string, context.temp_allocator)
+	if cid := option_value(args, "--chain", chain_arg); cid != "" do append(&fields, json_kv("chain_id", cid))
+	check := option_value(args, "--check", "")
+	outcome := option_value(args, "--outcome", "")
+	note := option_value(args, "--note", "")
+	if outcome == "" {
+		if check != "" || note != "" do return ""
+		return json_object_from_slice(fields[:])
+	}
+	if check == "" || (outcome != "acted" && outcome != "discarded") do return ""
+	append(&fields, json_kv("check_id", check), json_kv("outcome", outcome))
+	if note != "" {
+		if !is_vault_armored(note) do note = ctl_seal_or_exit(note, ctl_vault_keyring_for_write(args))
+		append(&fields, json_kv("note", note))
+	}
+	return json_object_from_slice(fields[:])
 }

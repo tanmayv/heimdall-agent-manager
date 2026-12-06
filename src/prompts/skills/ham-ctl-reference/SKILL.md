@@ -137,6 +137,7 @@ access never substitutes for a verdict. Unpublish is unsupported.
   and the coordinator role are not required. Cancel with `task-chain set-status cancelled --chain <id>` (there is no standalone chain cancel verb). Completion uses `task-chain complete` with a work revision and final summary.
 - `task-chain archive [<chain-id>]` / `unarchive [<chain-id>]` — archive or restore a chain (any agent instance of the chain's owner).
 - `task-chain archive-readiness [<chain-id>] [--after <cursor>]` — explain why a chain cannot auto-archive, or list completed and automatically archived chains for the owner. Follow `next_after` for more rows.
+- `task-chain knowledge-check [<chain-id>]` — show a completed chain's knowledge check: `state` (`unchecked`, `needs_action`, `no_action`, `handled`), `check_id` and the `topics` with the task ids that matched each. After updating or deliberately skipping the topics, close it with `task-chain knowledge-check <chain-id> --check <check-id> --outcome acted|discarded [--note <text>]` (the note is sealed). Repeating the same close is harmless; a `check_id` from an older generation is refused because the chain changed since.
 - `task-chain pin <chain-id>` / `unpin <chain-id>` — pin a chain to the top of the sidebar.
 
 

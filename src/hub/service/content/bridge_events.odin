@@ -15,7 +15,7 @@ import vault "odin_test:lib/vault"
 // Registry of event types a Bridge may send (REQ-TOPQ-4). Add an entry here
 // and, when it emits, a matching actions EVENT_DESCRIPTORS entry so it can be
 // an automation trigger (a test enforces the pair).
-Bridge_Data_Kind :: enum { Id, Enum, Int, Bool, Vault_Token }
+Bridge_Data_Kind :: enum { Id, Enum, Int, Bool, Vault_Token, Id_List }
 Bridge_Owned :: enum { None, Chain, Task }
 
 Bridge_Data_Key :: struct {
@@ -23,8 +23,12 @@ Bridge_Data_Key :: struct {
 	kind: Bridge_Data_Kind,
 	required: bool,
 	values: []string, // Enum
-	max_len: int,     // Id and Vault_Token; 0 = default
+	max_len: int,     // Id, Id_List items and Vault_Token; 0 = default
+	max_items: int,   // Id_List; 0 = BRIDGE_EVENT_LIST_MAX
 	owned: Bridge_Owned,
+	// Kept for the apply hook but left out of the emitted event, e.g. data too
+	// large for an automation snapshot.
+	stored_only: bool,
 }
 
 // Runs inside the event's unit of work. A non-empty reason rejects the event
@@ -40,10 +44,11 @@ Bridge_Event_Type :: struct {
 	apply: Bridge_Event_Apply,
 }
 
-BRIDGE_EVENT_TYPES: []Bridge_Event_Type
+// BRIDGE_EVENT_TYPES (the registry) is in knowledge_check_events.odin.
 
 BRIDGE_EVENT_ID_MAX :: 128
 BRIDGE_EVENT_TOKEN_MAX :: 4096
+BRIDGE_EVENT_LIST_MAX :: 64
 
 bridge_event_type_find :: proc(types: []Bridge_Event_Type, name: string) -> (^Bridge_Event_Type, bool) {
 	for &t in types do if t.type == name do return &t, true
@@ -101,6 +106,14 @@ bridge_event_value_ok :: proc(d: ^Bridge_Data_Key, value: json.Value) -> bool {
 	case .Vault_Token:
 		s, ok := value.(json.String)
 		return ok && recall_completion_envelope(string(s), d.max_len if d.max_len > 0 else BRIDGE_EVENT_TOKEN_MAX)
+	case .Id_List:
+		items, ok := value.(json.Array)
+		if !ok || len(items) > (d.max_items if d.max_items > 0 else BRIDGE_EVENT_LIST_MAX) do return false
+		for item in items {
+			s, is_string := item.(json.String)
+			if !is_string || !bridge_event_id_ok(string(s), d.max_len if d.max_len > 0 else BRIDGE_EVENT_ID_MAX) do return false
+		}
+		return true
 	}
 	return false
 }
@@ -193,8 +206,14 @@ bridge_event_ingest :: proc(s: ^Content_Service, auth: contracts.Auth_Context, e
 	event_id := ""
 	if t.emit {
 		data := "{}"
-		if event.data != nil {
-			encoded, encode_err := json.marshal(event.data, allocator = context.temp_allocator)
+		if object, is_object := event.data.(json.Object); is_object {
+			public := make(json.Object, len(object), context.temp_allocator)
+			for key, value in object {
+				decl: ^Bridge_Data_Key
+				for &d in t.data_keys do if d.key == key do decl = &d
+				if decl == nil || !decl.stored_only do public[key] = value
+			}
+			encoded, encode_err := json.marshal(public, allocator = context.temp_allocator)
 			if encode_err != nil do return result
 			data = string(encoded)
 		}
