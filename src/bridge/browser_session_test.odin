@@ -211,6 +211,8 @@ browser_test_cmd :: proc(kind, payload: string) -> string {
 // Receive/drain share package globals; keep them in one test.
 @(test)
 test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
 	defer browser_test_reset()
 	open := browser_test_cmd("browser_open", `{"session_id":"0123456789abcdef0123456789abcdef","command_id":"c1","owner":"owner_1","instance":"","url":"https://example.com/"}`)
 	testing.expect(t, !browser_hub_receive(`{"type":"stream_attach"}`, browser_test_start, browser_test_owner), "non-browser text passes through")
@@ -262,11 +264,16 @@ test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
 	browser_hub_drain(nil, browser_test_record)
 	testing.expect_value(t, len(browser_test_sent), 6) // Nothing new.
 
-	// Reconnect re-announces and resends state.
+	// Reconnect re-announces and resends tab state, then control state.
 	browser_connection(false)
 	browser_connection(true)
 	browser_hub_drain(nil, browser_test_record)
-	testing.expect_value(t, len(browser_test_sent), 8)
+	testing.expect_value(t, len(browser_test_sent), 9)
+	if len(browser_test_sent) == 9 {
+		testing.expect(t, strings.contains(browser_test_sent[6], `"type":"browser_session_announce"`))
+		testing.expect(t, strings.contains(browser_test_sent[7], `"type":"browser_tab_state"`))
+		testing.expect(t, strings.contains(browser_test_sent[8], `"type":"browser_control_state"`))
+	}
 
 	sync.mutex_lock(&browser_mu)
 	s.ended, s.end_reason = true, "tab_closed"
@@ -274,15 +281,15 @@ test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
 	sync.mutex_unlock(&browser_mu)
 	thread.join(worker)
 	browser_hub_drain(nil, browser_test_record)
-	testing.expect_value(t, len(browser_test_sent), 9)
-	if len(browser_test_sent) == 9 do testing.expect(t, strings.contains(browser_test_sent[8], `"reason":"tab_closed"`))
+	testing.expect_value(t, len(browser_test_sent), 10)
+	if len(browser_test_sent) == 10 do testing.expect(t, strings.contains(browser_test_sent[9], `"reason":"tab_closed"`))
 	sync.mutex_lock(&browser_mu)
 	testing.expect(t, browser_find_locked(TEST_SESSION) == nil, "ended session is freed after its end is sent")
 	sync.mutex_unlock(&browser_mu)
 	after := browser_test_cmd("browser_close", `{"session_id":"0123456789abcdef0123456789abcdef","command_id":"c9"}`)
 	testing.expect(t, browser_hub_receive(after, browser_test_start, browser_test_owner))
 	browser_hub_drain(nil, browser_test_record)
-	testing.expect(t, len(browser_test_sent) == 10 && strings.contains(browser_test_sent[9], `"code":"not_found"`))
+	testing.expect(t, len(browser_test_sent) == 11 && strings.contains(browser_test_sent[10], `"code":"not_found"`))
 }
 
 // ---- Real Chromium (opt-in: HEIMDALL_TEST_CHROMIUM=/path/to/chrome) ------
@@ -337,6 +344,8 @@ browser_test_enqueue :: proc(s: ^Browser_Session, command_id, action, url: strin
 test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
 	if binary == "" do return
+	sync.mutex_lock(&browser_test_registry_mu) // One real browser at a time.
+	defer sync.mutex_unlock(&browser_test_registry_mu)
 	root, root_err := bridge_browser_test_root()
 	if !testing.expect(t, root_err == nil) do return
 	profile := fmt.tprintf("%s/profile", root)

@@ -42,6 +42,14 @@ resulting path is checked before use.
 the profile path, and the bridge can override it with `browser_cdp_port`. Never
 assume a common port such as 9222. The endpoint must stay local to the bridge.
 
+On current bridges the port is served by the bridge's CDP proxy, which starts
+the browser on demand and forwards CDP to it (the browser itself listens on a
+private port). The probe and profile check below pass through it unchanged,
+so step 2 only applies when nothing listens. While a person controls a shared
+browser session tab in Heimdall, the proxy refuses input and navigation for
+that tab with a CDP error containing `human has control, wait`; reads still
+work. See [shared-browser.md](shared-browser.md#agents-and-the-cdp-proxy).
+
 1. Probe `http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT/json/version`. On the
    browser WebSocket at the same address and port, call
    `Browser.getBrowserCommandLine`. Require exactly one `--user-data-dir`

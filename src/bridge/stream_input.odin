@@ -162,30 +162,41 @@ stream_cdp_drain_input :: proc(conn: ^httpc.WebSocket, capture: ^Stream_CDP_Capt
 // focus or tab activation command for input.
 stream_cdp_dispatch_input :: proc(conn: ^httpc.WebSocket, capture: ^Stream_CDP_Capture, event: contracts.Stream_Input_Event) -> bool {
 	capture.request_id += 1
-	id, session := capture.request_id, capture.session
+	_, ok := stream_cdp_input_command(conn, capture.request_id, capture.session, capture.input_frame, &capture.input_buttons, event)
+	return ok
+}
+
+// Sends one input event as CDP request id on session. frame maps normalized
+// coordinates to viewport CSS pixels; held tracks pressed mouse buttons.
+// sent is false when the event was skipped (no usable frame); ok is false on
+// transport failure. Shared by tab streams and browser sessions.
+stream_cdp_input_command :: proc(conn: ^httpc.WebSocket, id: int, session: string, frame: Stream_Input_Frame, held: ^int,
+	event: contracts.Stream_Input_Event) -> (sent, ok: bool) {
 	switch e in event {
 	case contracts.Stream_Input_Pointer:
-		x, y, ok := stream_input_viewport(capture.input_frame, e.x, e.y)
-		if !ok do return true
+		x, y, mapped := stream_input_viewport(frame, e.x, e.y)
+		if !mapped do return false, true
 		buttons := [?]string{"left", "middle", "right", "back", "forward"}
 		masks := [?]int{1, 4, 2, 8, 16}
 		button, kind, clicks := "none", "mouseMoved", 0
 		if e.action == "down" {
 			button, kind, clicks = buttons[e.button], "mousePressed", 1
-			capture.input_buttons |= masks[e.button]
+			held^ |= masks[e.button]
 		} else if e.action == "up" {
 			button, kind, clicks = buttons[e.button], "mouseReleased", 1
-			capture.input_buttons &~= masks[e.button]
+			held^ &~= masks[e.button]
 		}
-		if held, supplied := e.buttons.?; supplied do capture.input_buttons = held
-		return stream_cdp_command(conn, id, session, "Input.dispatchMouseEvent",
+		if pressed, supplied := e.buttons.?; supplied do held^ = pressed
+		ok = stream_cdp_command(conn, id, session, "Input.dispatchMouseEvent",
 			struct {type: string, x, y: f64, button: string, buttons, clickCount: int}{
-				kind, x, y, button, capture.input_buttons, clicks})
+				kind, x, y, button, held^, clicks})
+		return ok, ok
 	case contracts.Stream_Input_Wheel:
-		x, y, ok := stream_input_viewport(capture.input_frame, e.x, e.y)
-		if !ok do return true
-		return stream_cdp_command(conn, id, session, "Input.dispatchMouseEvent",
+		x, y, mapped := stream_input_viewport(frame, e.x, e.y)
+		if !mapped do return false, true
+		ok = stream_cdp_command(conn, id, session, "Input.dispatchMouseEvent",
 			struct {type: string, x, y, deltaX, deltaY: f64}{"mouseWheel", x, y, e.dx, e.dy})
+		return ok, ok
 	case contracts.Stream_Input_Key:
 		kind, text := "keyUp", ""
 		if e.action == "down" {
@@ -198,13 +209,15 @@ stream_cdp_dispatch_input :: proc(conn: ^httpc.WebSocket, capture: ^Stream_CDP_C
 			}
 			if e.key == "Enter" && e.modifiers & 7 == 0 do kind, text = "keyDown", "\r"
 		}
-		return stream_cdp_command(conn, id, session, "Input.dispatchKeyEvent",
+		ok = stream_cdp_command(conn, id, session, "Input.dispatchKeyEvent",
 			struct {type, key, code, text: string, modifiers, windowsVirtualKeyCode: int}{
 				kind, e.key, e.code, text, e.modifiers, stream_input_virtual_key(e.key, e.code)})
+		return ok, ok
 	case contracts.Stream_Input_Text:
-		return stream_cdp_command(conn, id, session, "Input.insertText", struct {text: string}{e.text})
+		ok = stream_cdp_command(conn, id, session, "Input.insertText", struct {text: string}{e.text})
+		return ok, ok
 	}
-	return true
+	return false, true
 }
 
 stream_input_virtual_key :: proc(key, code: string) -> int {

@@ -7,7 +7,9 @@ the Heimdall UI. Agents read it at any time and take control when nobody else
 holds it. The Hub relays between viewers and the bridge.
 
 The contracts live in `src/contracts/browser_session.odin`; the bridge side in
-`src/bridge/browser_session.odin`. The older `agent.stream.*` tab-share path
+`src/bridge/browser_session.odin`, with control in
+`src/bridge/browser_control.odin` and the agent CDP proxy in
+`src/bridge/browser_cdp_proxy.odin`. The older `agent.stream.*` tab-share path
 (`src/contracts/stream.odin`) is separate and keeps working unchanged.
 
 ## Lifecycle
@@ -54,13 +56,23 @@ sequenceDiagram
 
 ## Starting the shared browser
 
-On the first `browser_open`, the bridge connects to the profile's fixed
-debugging port (`HEIMDALL_BROWSER_CDP_PORT`). If something listens there, it
+The browser listens on a **private** loopback debugging port derived from the
+profile (`browser_private_port`), distinct from the agent port
+`HEIMDALL_BROWSER_CDP_PORT`. The agent port belongs to the bridge's CDP proxy
+(see Agents and the CDP proxy); agents never get the private port.
+
+On the first `browser_open` (or the first agent connection to the proxy), the
+bridge connects to the private port. If something listens there, it
 attaches only after `Browser.getBrowserCommandLine` shows exactly the bridge
 profile as `--user-data-dir`; a listener for any other profile is refused
 (`browser_unavailable`). If nothing listens, it launches Chromium with the
-documented flags (`--headless=new`, loopback debugging address, the profile
-port and directory) and waits up to 15 seconds for the verified endpoint.
+documented flags (`--headless=new`, loopback debugging address, the private
+port and the profile directory) and waits up to 15 seconds for the verified
+endpoint. A browser of the same profile that is already running on another
+port (its `DevToolsActivePort`, for example one an agent launched on the agent
+port before the proxy existed) is verified and used where it is. While such a
+browser holds the agent port, the proxy cannot bind it; the bridge logs that
+once and retries every five seconds until the port is free.
 
 Binary order:
 
@@ -161,14 +173,74 @@ The bridge dispatches viewer input only from the viewer that holds control
 (`browser_input_allowed`). Each viewer sees control as `you`,
 `another-viewer`, `agent` or `unclaimed` (`browser_control_view`).
 
+On the bridge (`browser_control.odin`):
+
+- A viewer that sends `browser_input` to an **unclaimed** tab takes control
+  with that input. It never takes control from an agent or another viewer
+  this way; that needs an explicit `take`.
+- Every holder change bumps the session's control generation and drops viewer
+  input queued under the previous holder, so nothing queued before a take is
+  dispatched after it. Agent commands are checked as the proxy forwards each
+  one, so an agent command that arrives after a person takes control is
+  refused.
+- A `browser_control` request is always answered with `browser_control_state`,
+  even when it changes nothing (a refused agent take, a repeated take), so the
+  requester learns the current holder.
+- Viewer input is dispatched one CDP command at a time (a press cannot be
+  overtaken by a move) in CSS pixels of the tab's layout viewport
+  (`Page.getLayoutMetrics`, refreshed with the title).
+
+## Agents and the CDP proxy
+
+Agents get `HEIMDALL_BROWSER_CDP_PORT` and use it as before, for example
+`npx -y @playwright/mcp@0.0.86 --cdp-endpoint http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT`.
+The bridge listens there on `127.0.0.1` and forwards to the browser's private
+port, starting the browser on demand:
+
+- **HTTP** (`/json/version`, `/json/list`, ...): relayed one request per
+  connection, with every `host:port` of the browser in the body rewritten to
+  the proxy port, so `webSocketDebuggerUrl` values point back at the proxy.
+- **WebSockets** (`/devtools/browser/<id>`, `/devtools/page/<id>`): the
+  handshake and frames are relayed unchanged; compression extensions are
+  stripped from the request so frames stay readable.
+- Requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` are refused
+  with 403 (as the browser itself does), so a web page cannot reach the proxy
+  through DNS rebinding. At most 32 proxy connections run at once.
+
+The proxy reads every agent command before forwarding it. It maps the command
+to a tab: the CDP `sessionId` (learned from `Target.attachedToTarget` /
+`Target.detachedFromTarget` events before the agent sees them), the page of a
+`/devtools/page/<id>` socket, or the target of a `Target.sendMessageToTarget`
+wrapper, whose inner command is the one decided. For a tab that is a browser
+session (`browser_agent_command_check`):
+
+- While a **person holds control**, `Input.*` commands (except
+  `Input.setInterceptDrags`) and `Page.navigate`, `Page.reload` and
+  `Page.navigateToHistoryEntry` are refused. The agent gets a CDP error reply
+  with code `-32000` and a message containing `human has control, wait`;
+  the command never reaches the browser. Playwright reports it as
+  `Protocol error (Input.dispatchMouseEvent): ...`.
+- Everything else passes: reads (`Runtime.evaluate`, `DOM.*`, screenshots,
+  `Target.*`) always pass, whoever holds control.
+- Allowed `Input.dispatchMouseEvent` commands become `browser_cursor` events:
+  `mouseMoved` and `mouseWheel` as `move`, `mousePressed` as `click`, at the
+  command's CSS pixel position normalized to the tab's viewport. Consecutive
+  moves collapse into the newest; at most 16 are queued per session.
+
+Tabs that are not browser sessions (an agent's own tabs) are not shared and
+are never gated. A message the proxy cannot read reliably (malformed JSON,
+duplicate keys in the top two object levels) is not forwarded; the proxy
+closes that agent connection.
+
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
-announce, results, session end and closing the tab of a failed session.
-Attach/detach, frame acks, control (including `browser_control_state` on
-reconnect and the holder resets above) and viewer input are decoded and
-accepted, and are wired by the follow-up frame, control and Hub work, which
-extend the bridge through these contracts.
+announce, results, session end and closing the tab of a failed session;
+control (take, release, detach, Hub disconnect, auto-take, generations,
+`browser_control_state` on change and reconnect), viewer input dispatch, the
+agent CDP proxy and agent cursor events. Attach and frame acks are decoded and
+accepted, and are wired by the follow-up frame and Hub work, which extend the
+bridge through these contracts.
 
 ## Tests
 
@@ -182,3 +254,12 @@ $HOME/.cache/heimdall-tests/bridge -tests:main.test_browser_hub_receive_routes_a
 `HEIMDALL_TEST_CHROMIUM=/path/to/chrome`. It launches a private browser on a
 temporary profile, then checks open, tab state, navigate, back, forward,
 reload and close.
+
+Control and the proxy: `main.test_browser_control_state_machine`,
+`main.test_browser_proxy_frames_and_http`, `main.test_browser_proxy_decisions`
+and `main.test_browser_proxy_relay` (a fake DevTools endpoint over real
+sockets). `main.test_browser_proxy_real_chromium` also needs
+`HEIMDALL_TEST_CHROMIUM`; it drives a session tab through the proxy over the
+browser and page sockets. With `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
+`playwright-core` package directory it also runs Playwright's
+`connectOverCDP` against the proxy (node must be on `PATH`).

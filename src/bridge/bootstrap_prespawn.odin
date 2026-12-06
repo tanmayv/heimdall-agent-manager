@@ -126,7 +126,7 @@ bridge_browser_registration_valid :: proc(id: string) -> bool {
 //   HEIMDALL_BRIDGE_ENDPOINT   — local bridge socket the ctl shim dials
 //   HEIMDALL_AGENT_TOKEN       — this instance's agent token
 //   HEIMDALL_AGENT_INSTANCE_ID — the agent instance id
-//   HEIMDALL_BROWSER_CDP_PORT — fixed loopback debugging port
+//   HEIMDALL_BROWSER_CDP_PORT — fixed loopback port of the bridge CDP proxy to the shared browser
 //   HEIMDALL_BROWSER_PROFILE_DIR — verified profile path, empty if unavailable
 //   HEIMDALL_CTL_BIN           — absolute path to the materialized ham-ctl shim
 //

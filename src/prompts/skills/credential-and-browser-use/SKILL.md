@@ -41,6 +41,12 @@ is a trusted bridge convention, not isolation between agents.
    npx -y @playwright/mcp@0.0.86 --cdp-endpoint "http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT"
    ```
 
+   The port is the bridge's CDP proxy: it starts the shared browser on demand,
+   so step 2 normally never runs. If a command fails with
+   `human has control, wait`, a person is using that tab in Heimdall: stop
+   input there, keep reading if useful, and retry after they release control.
+   Do not work around it with another tab or port.
+
    Create a tab for this operation and use only that tab. Check the active
    account before acting. Do not read or save cookies, share screenshots of
    confidential inputs, or use MCP type/fill/evaluate tools for secrets. Do

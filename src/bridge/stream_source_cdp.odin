@@ -70,11 +70,13 @@ stream_cdp_tabs :: proc(conn: ^httpc.WebSocket) -> ([]Stream_Tab, bool) {
 }
 
 stream_cdp_list :: proc(profile: string) -> (tabs: []Stream_Tab, port: u16, occupied, ok: bool) {
-	port = stream_profile_port(profile, bridge_config.browser_cdp_port)
+	// The browser itself listens on its private port; the agent port is the
+	// bridge CDP proxy, which this bridge-internal lookup does not go through.
+	port = browser_private_port(profile, stream_profile_port(profile, bridge_config.browser_cdp_port))
 	if port == 0 do return
 	candidates := [2]u16{port, stream_cdp_profile_port(profile)}
 	for candidate in candidates {
-		if candidate == 0 do continue
+		if candidate == 0 || candidate == browser_proxy_bound_port() do continue
 		conn, state := stream_cdp_verified(candidate, profile)
 		if state == .Foreign do return nil, 0, true, false
 		if state == .Absent do continue

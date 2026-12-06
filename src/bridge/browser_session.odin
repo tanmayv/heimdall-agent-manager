@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 
+import "core:crypto/hash"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -21,9 +22,9 @@ import ws "odin_test:lib/ws"
 // Shared browser sessions: the bridge owns one tab per session in the shared
 // headless Chromium on the bridge profile, driven over CDP. The Hub sends
 // browser_* commands (contracts/browser_session.odin); the bridge replies with
-// command results, session announcements, tab state and session end. Frames,
-// control and viewer input are carried by the same contracts and are wired by
-// later work; this file does not touch the agent.stream.* share path.
+// command results, session announcements, tab state and session end. Control
+// and viewer input live in browser_control.odin, the agent CDP proxy in
+// browser_cdp_proxy.odin. This file does not touch the agent.stream.* path.
 
 // ---- Browser binary and launch ------------------------------------------
 
@@ -133,24 +134,44 @@ browser_reap :: proc(data: rawptr) {
 	_, _ = os.process_wait(process)
 }
 
-// Attach to the shared browser on the profile port after the identity check,
-// or launch it when nothing listens there. The caller closes the connection.
-browser_ensure :: proc(profile: string, port: u16, configured_binary: string) -> (httpc.WebSocket, Browser_Ensure, string) {
+// The shared browser's own debugging port, derived from the profile like the
+// agent port but distinct from it. Agents reach the browser only through the
+// bridge CDP proxy on the agent port (HEIMDALL_BROWSER_CDP_PORT,
+// browser_cdp_proxy.odin); this port is loopback-only and not advertised.
+browser_private_port :: proc(profile: string, agent_port: u16) -> u16 {
+	if profile == "" do return 0
+	digest: [32]byte
+	hash.hash_string_to_buffer(.SHA256, strings.concatenate({profile, "\x00shared-browser"}, context.temp_allocator), digest[:])
+	first := u32(digest[0]) << 24 | u32(digest[1]) << 16 | u32(digest[2]) << 8 | u32(digest[3])
+	port := 20000 + first % 40000
+	if u16(port) == agent_port do port = 20000 + (port - 20000 + 1) % 40000
+	return u16(port)
+}
+
+// Attach to the shared browser on its private port after the identity check,
+// or launch it there when nothing listens. A browser of this profile already
+// running on another port (DevToolsActivePort, for example one an agent started
+// before the CDP proxy existed) is used where it is, except through the proxy
+// itself. Returns the port in use; the caller closes the connection.
+browser_ensure :: proc(profile: string, port: u16, configured_binary: string) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
 	conn, identity := stream_cdp_verified(port, profile)
 	switch identity {
-	case .Verified: return conn, .Ready, ""
-	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port"
+	case .Verified: return conn, .Ready, "", port
+	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
 	case .Absent:
+	}
+	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != browser_proxy_bound_port() {
+		if existing, state := stream_cdp_verified(active, profile); state == .Verified do return existing, .Ready, "", active
 	}
 	cache := browser_playwright_cache(context.temp_allocator)
 	binary, problem := browser_binary_resolve(configured_binary, cache, allocator = context.temp_allocator)
-	if binary == "" do return {}, .No_Binary, problem
+	if binary == "" do return {}, .No_Binary, problem, 0
 	null_path := "NUL" when ODIN_OS == .Windows else "/dev/null"
 	null, null_err := os.open(null_path, os.O_WRONLY)
-	if null_err != nil do return {}, .Launch_Failed, "could not open the null device"
+	if null_err != nil do return {}, .Launch_Failed, "could not open the null device", 0
 	defer os.close(null)
 	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port), stdout = null, stderr = null})
-	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary"
+	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary", 0
 	fmt.eprintln("bridge browser: launched the shared browser")
 	held := new(os.Process, runtime.heap_allocator())
 	held^ = process
@@ -164,12 +185,12 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string) ->
 		time.sleep(250 * time.Millisecond)
 		conn, identity = stream_cdp_verified(port, profile)
 		switch identity {
-		case .Verified: return conn, .Ready, ""
-		case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port"
+		case .Verified: return conn, .Ready, "", port
+		case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
 		case .Absent:
 		}
 	}
-	return {}, .Launch_Failed, "the browser did not open its debugging port"
+	return {}, .Launch_Failed, "the browser did not open its debugging port", 0
 }
 
 // ---- Tab state from CDP --------------------------------------------------
@@ -183,6 +204,7 @@ Browser_CDP_Message :: struct {
 		targetId, sessionId, errorText: string,
 		currentIndex: int,
 		entries: []Browser_History_Entry,
+		cssLayoutViewport: struct {clientWidth, clientHeight: f64},
 	},
 	params: json.Object,
 	error: struct {code: int, message: string},
@@ -337,6 +359,8 @@ Browser_Session :: struct {
 	// [bridge].browser_binary; tests point these at a private fixture.
 	profile, binary: string,
 	port: u16,
+	target: string, // Chromium target ID once the tab exists; heap, under browser_mu.
+	control: Browser_Control_Live, // Under browser_mu; see browser_control.odin.
 }
 
 browser_mu: sync.Mutex
@@ -367,6 +391,8 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.results)
 	delete(s.state.url, runtime.heap_allocator())
 	delete(s.state.title, runtime.heap_allocator())
+	delete(s.target, runtime.heap_allocator())
+	browser_control_destroy(&s.control)
 	free(s, runtime.heap_allocator())
 }
 
@@ -440,6 +466,7 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 		s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
 		s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
 		s.state.session_id = s.id
+		browser_control_init(&s.control)
 		browser_enqueue_locked(s, m.command_id, "open", m.url)
 		s.worker = start(s)
 		if s.worker == nil {
@@ -454,9 +481,11 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 		browser_route_locked(m.session_id, m.command_id, m.action, "")
 	case contracts.Browser_Close:
 		browser_route_locked(m.session_id, m.command_id, "close", "")
+	case contracts.Browser_Control, contracts.Browser_Detach, contracts.Browser_Input:
+		browser_control_receive_locked(message)
 	case:
-		// Attach/detach, frame acks, control and viewer input belong to the
-		// frame and control work built on this protocol; accept and ignore.
+		// Attach and frame acks belong to the frame work built on this
+		// protocol; accept and ignore.
 	}
 	return true
 }
@@ -484,10 +513,14 @@ browser_connection :: proc(connected: bool) {
 		if connected && s.opened {
 			s.announce_pending = true
 			s.state_dirty = true
+			s.control.dirty = true
 		}
 		if !connected {
 			for r in s.results do browser_result_free(r)
 			clear(&s.results)
+			// No viewer can hold control without a Hub to relay its input.
+			browser_control_drop_viewer_locked(s)
+			clear(&s.control.cursors)
 		}
 	}
 	if !connected {
@@ -535,6 +568,7 @@ browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_sen
 			if s.state_dirty && !s.announce_pending {
 				s.state_dirty = !send(conn, s.state)
 			}
+			browser_control_drain_locked(s, conn, send)
 		}
 		if s.ended && !s.end_sent {
 			s.end_sent = !s.opened || send(conn, contracts.Browser_Session_Ended{s.id, s.end_reason})
@@ -561,6 +595,10 @@ Browser_Worker :: struct {
 	history_at: time.Tick, // Last history request, for the periodic title refresh.
 	close_requested: bool,
 	target_gone: bool, // Chromium confirmed the tab is closed.
+	metrics_request: int, // Page.getLayoutMetrics in flight, for the viewport size.
+	// Viewer input: one command in flight so a move cannot overtake a press.
+	input_id, input_buttons: int,
+	input_sent: time.Tick,
 }
 
 BROWSER_TITLE_REFRESH :: 2 * time.Second
@@ -668,7 +706,34 @@ browser_request_history :: proc(w: ^Browser_Worker) -> bool {
 	if w.history_request != 0 do return true
 	w.history_request = browser_next_id(w)
 	w.history_at = time.tick_now()
-	return stream_cdp_command(w.conn, w.history_request, w.cdp_session, "Page.getNavigationHistory", struct {}{})
+	if !stream_cdp_command(w.conn, w.history_request, w.cdp_session, "Page.getNavigationHistory", struct {}{}) do return false
+	// The viewport size, which normalized viewer and cursor coordinates refer
+	// to, follows the same refresh (after each load and every two seconds).
+	if w.metrics_request != 0 do return true
+	w.metrics_request = browser_next_id(w)
+	return stream_cdp_command(w.conn, w.metrics_request, w.cdp_session, "Page.getLayoutMetrics", struct {}{})
+}
+
+// Dispatches the controlling viewer's next queued input event, one at a time.
+@(private = "file")
+browser_worker_drain_input :: proc(w: ^Browser_Worker) -> bool {
+	if w.input_id != 0 {
+		if time.tick_since(w.input_sent) < 750 * time.Millisecond do return true
+		w.input_id = 0
+	}
+	event, has_event := browser_control_next_input(w.session)
+	if !has_event do return true
+	defer stream_input_release(event)
+	sync.mutex_lock(&browser_mu)
+	frame := Stream_Input_Frame{width = w.session.control.viewport_w, height = w.session.control.viewport_h, scale = 1, valid = true}
+	sync.mutex_unlock(&browser_mu)
+	id := browser_next_id(w)
+	sent, ok := stream_cdp_input_command(w.conn, id, w.cdp_session, frame, &w.input_buttons, event)
+	if sent {
+		w.input_id = id
+		w.input_sent = time.tick_now()
+	}
+	return ok
 }
 
 // Sends the CDP request for a queued command. Returns false on transport failure.
@@ -703,6 +768,19 @@ browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) ->
 
 @(private = "file")
 browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> (ended: string) {
+	if message.id == w.input_id {
+		w.input_id = 0
+		return
+	}
+	if message.id == w.metrics_request {
+		w.metrics_request = 0
+		if message.error.code == 0 {
+			sync.mutex_lock(&browser_mu)
+			browser_control_set_viewport_locked(w.session, message.result.cssLayoutViewport.clientWidth, message.result.cssLayoutViewport.clientHeight)
+			sync.mutex_unlock(&browser_mu)
+		}
+		return
+	}
 	if message.id == w.history_request {
 		w.history_request = 0
 		if message.error.code == 0 && browser_tab_apply_history(&w.tab, message.result.currentIndex, message.result.entries) {
@@ -769,14 +847,14 @@ browser_session_worker :: proc(data: rawptr) {
 	profile, port, binary := s.profile, s.port, s.binary
 	if profile == "" {
 		profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
-		port = stream_profile_port(profile, bridge_config.browser_cdp_port)
+		port = browser_private_port(profile, stream_profile_port(profile, bridge_config.browser_cdp_port))
 		binary = bridge_config.browser_binary
 	}
 	defer if raw_data(profile) != raw_data(s.profile) do delete(profile)
 	if profile == "" || port == 0 { reason = "browser_unavailable"; return }
 	// Serialize so two first opens do not both launch Chromium.
 	sync.mutex_lock(&browser_launch_mu)
-	conn, ensured, problem := browser_ensure(profile, port, binary)
+	conn, ensured, problem, used_port := browser_ensure(profile, port, binary)
 	sync.mutex_unlock(&browser_launch_mu)
 	if ensured != .Ready {
 		fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
@@ -785,6 +863,7 @@ browser_session_worker :: proc(data: rawptr) {
 	}
 	defer httpc.websocket_close(&conn)
 	w.conn = &conn
+	port = used_port
 	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
@@ -801,6 +880,9 @@ browser_session_worker :: proc(data: rawptr) {
 	created, created_ok := browser_worker_wait(&w, id, &buf)
 	if !created_ok || !stream_cdp_target_valid(created.result.targetId) do return
 	w.target = browser_clone(created.result.targetId)
+	sync.mutex_lock(&browser_mu)
+	s.target = browser_clone(w.target) // The CDP proxy maps agent commands to sessions by target.
+	sync.mutex_unlock(&browser_mu)
 	id = browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.attachToTarget", struct {targetId: string, flatten: bool}{w.target, true}) do return
 	attached, attached_ok := browser_worker_wait(&w, id, &buf)
@@ -814,6 +896,7 @@ browser_session_worker :: proc(data: rawptr) {
 	sync.mutex_lock(&browser_mu)
 	s.opened = true
 	s.announce_pending = true
+	s.control.dirty = true // Announce, then tab state, then control state.
 	browser_push_result_locked(s, open_command.command_id, true, "")
 	sync.mutex_unlock(&browser_mu)
 	fmt.eprintln("bridge browser: session opened")
@@ -831,6 +914,7 @@ browser_session_worker :: proc(data: rawptr) {
 		if has_command do command = pop_front(&s.commands)
 		sync.mutex_unlock(&browser_mu)
 		if has_command && !browser_worker_dispatch(&w, command) do return
+		if !browser_worker_drain_input(&w) do return
 		// Pages may change their title at any time; refresh it while idle.
 		if time.tick_since(w.history_at) >= BROWSER_TITLE_REFRESH && !browser_request_history(&w) do return
 		complete, read_ok := stream_cdp_read(w.conn, &buf)

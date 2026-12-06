@@ -294,6 +294,8 @@ main :: proc() {
 	bridge_credential_refresh_start(bridge_config.credential_file)
 	bridge_hub_runtime_start()
 	bridge_task_chain_search_start()
+	// Agents reach the shared browser through the CDP proxy on their port.
+	browser_proxy_start()
 	bridge_auto_update_start()
 	if bridge_config.chunk_bytes <= 0 do bridge_config.chunk_bytes = contracts.BRIDGE_WS_DEFAULT_CHUNK_BYTES
 	_ = run_bridge_server(bridge_config)
