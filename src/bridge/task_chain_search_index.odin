@@ -164,6 +164,18 @@ CREATE TABLE recall_topic_headers (
 CREATE TABLE recall_topic_usage (
   topic_id TEXT PRIMARY KEY, hits INTEGER NOT NULL
 );
+-- Title and goal of a compacted task, keyed by its docs row. Not searchable:
+-- read only by the chain knowledge check (REQ-TOPQ-3).
+CREATE TABLE recall_task_text (
+  rowid INTEGER PRIMARY KEY,
+  text TEXT NOT NULL
+);
+CREATE TRIGGER recall_task_text_update AFTER UPDATE ON task_chain_search_docs BEGIN
+  DELETE FROM recall_task_text WHERE rowid = old.rowid;
+END;
+CREATE TRIGGER recall_task_text_delete AFTER DELETE ON task_chain_search_docs BEGIN
+  DELETE FROM recall_task_text WHERE rowid = old.rowid;
+END;
 CREATE TABLE recall_vectors (
   rowid INTEGER PRIMARY KEY,
   embedding BLOB NOT NULL

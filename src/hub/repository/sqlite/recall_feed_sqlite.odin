@@ -139,9 +139,11 @@ recall_feed_document :: proc(stmt: sqlite3_stmt) -> contracts.Recall_Feed_Docume
 		budget, _ := jsonx.extract_raw_object(brief_raw, "budget", true, context.temp_allocator)
 		limit := jsonx.extract_int(budget, "max_attempts", 0, true)
 		doc.history_attempt_limit = limit if limit > 0 else domain.TASK_MAX_ATTEMPTS
+		// A compacted task keeps its title and goal for the Bridge's chain
+		// knowledge check (REQ-TOPQ-3); the Bridge does not make them searchable.
+		doc.goal = recall_feed_string(brief, "goal", &malformed)
 		if !doc.compacted {
 			doc.description = recall_feed_envelope(column_text_unowned(stmt, 21), &malformed)
-			doc.goal = recall_feed_string(brief, "goal", &malformed)
 			doc.acceptance = recall_feed_array(brief, "acceptance", &malformed)
 		}
 	case "handoff":

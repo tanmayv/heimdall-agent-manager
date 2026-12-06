@@ -1,0 +1,279 @@
+package main
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import contracts "odin_test:contracts"
+import httpc "odin_test:lib/httpc"
+import vault "odin_test:lib/vault"
+
+KC_TOPICS :: [?][2]string{
+	{"ktop_migration", "SQLite migration ledger: register every migration in migration_order and keep ledger names unique"},
+	{"ktop_jetstream", "JetStream redelivery: consumers acknowledge after commit and dedupe redelivered messages by stream sequence"},
+	{"ktop_arena", "Arena allocator: use a growing virtual arena for scratch memory and destroy the arena after each pass"},
+	{"ktop_telegram", "Telegram webhook: verify the webhook secret header before parsing Telegram updates"},
+	{"ktop_cursor", "Button cursor styling: buttons use the pointer cursor on hover"},
+}
+
+// 35 done tasks: 14 migration, 10 JetStream, 7 arena, 2 Telegram, 2 with no
+// matching topic; plus one unfinished Telegram task that must be ignored.
+kc_fixture :: proc(t: ^testing.T, state: ^Task_Chain_Search_State, kr: ^vault.Vault_Keyring) -> (task_ids: []string, ok: bool) {
+	docs := make([dynamic]Task_Chain_Search_Document, context.temp_allocator)
+	ids := make([dynamic]string, context.temp_allocator)
+	add :: proc(docs: ^[dynamic]Task_Chain_Search_Document, ids: ^[dynamic]string, n: int, title, body: string, status := "done") {
+		id := fmt.tprintf("task_kc%03d", len(ids))
+		append(ids, id)
+		append(docs, Task_Chain_Search_Document{kind = "task", id = id, task_id = id, chain_id = "chain_kc", project_id = "proj_kc",
+			owner_user_id = "owner", status = status, title = fmt.tprintf("%s %d", title, n), description = body, updated_at = "2026-12-01T00:00:00Z"})
+	}
+	for i in 0 ..< 14 do add(&docs, &ids, i, "Register migration ledger entry", "Add the migration to migration_order")
+	for i in 0 ..< 10 do add(&docs, &ids, i, "Fix JetStream redelivery", "Dedupe redelivered messages by stream sequence")
+	for i in 0 ..< 7 do add(&docs, &ids, i, "Scratch arena allocator", "Destroy the growing virtual arena")
+	for i in 0 ..< 2 do add(&docs, &ids, i, "Telegram webhook secret", "Verify the Telegram webhook header")
+	for i in 0 ..< 2 do add(&docs, &ids, i, "Quarterly invoice wording", "Reword the invoice footer")
+	add(&docs, &ids, 9, "Telegram webhook secret", "Verify the Telegram webhook header", "in_progress")
+	// Decisions and dead ends of a migration task count and feed its query.
+	append(&docs, Task_Chain_Search_Document{kind = "decision", id = "task_kc000", task_id = "task_kc000", attempt_no = 1, part = 1,
+		chain_id = "chain_kc", owner_user_id = "owner", description = "Keep ledger names unique"})
+	append(&docs, Task_Chain_Search_Document{kind = "dead_end", id = "task_kc000", task_id = "task_kc000", attempt_no = 1, part = 1,
+		chain_id = "chain_kc", owner_user_id = "owner", description = "Renumbering a migration broke the ledger"})
+	// Another owner's task with the same id shape is never read.
+	append(&docs, Task_Chain_Search_Document{kind = "task", id = "task_kc900", task_id = "task_kc900", chain_id = "chain_kc",
+		owner_user_id = "other", status = "done", title = "Telegram webhook secret"})
+	if !testing.expect(t, prompt_test_add(state, docs[:])) do return
+	for topic, i in KC_TOPICS {
+		doc := recall_topic_fixture(kr, topic[0], strings.to_lower(topic[0][5:], context.temp_allocator), topic[0][5:], topic[1])
+		rev := i64(100 + i)
+		page := contracts.Recall_Feed_Page{next_revision = rev, documents = []contracts.Recall_Feed_Document{{
+			revision = rev, operation = "upsert", owner_user_id = "owner", kind = "topic", id = topic[0], topic = doc}}}
+		if !testing.expect(t, recall_feed_apply_page(&state.index, page, "owner", kr)) do return
+	}
+	state.index.recall_ready = true
+	return ids[:], true
+}
+
+kc_check :: proc(task_ids: []string, generation: i64 = 1) -> contracts.Knowledge_Check_Source {
+	return {chain_id = "chain_kc", project_id = "proj_kc", generation = generation, queue_seq = 7, through = "2026-12-01T00:00:00Z", task_ids = task_ids}
+}
+
+kc_topic_ids :: proc(score: Knowledge_Check_Score) -> string {
+	ids := make([dynamic]string, context.temp_allocator)
+	for topic in score.topics do append(&ids, fmt.tprintf("%s=%d", topic.id, len(topic.task_ids)))
+	return strings.join(ids[:], ",", context.temp_allocator)
+}
+
+@(test)
+knowledge_check_picks_topics_most_tasks_share :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
+	score, scored := knowledge_check_score(&env, kc_check(ids))
+	if !testing.expect(t, scored) do return
+	// Telegram (2 tasks) passes the count rule but the three larger topics fill the cap.
+	testing.expect_value(t, kc_topic_ids(score), "ktop_migration=14,ktop_jetstream=10,ktop_arena=7")
+	testing.expect_value(t, score.tasks, 35)
+	testing.expect_value(t, score.decisions, 1)
+	testing.expect_value(t, score.dead_ends, 1)
+
+	event := knowledge_check_event(kc_check(ids), score)
+	testing.expect_value(t, event.type, contracts.Knowledge_Check_Event_Type)
+	testing.expect_value(t, event.idempotency_key, "chain_kc:1")
+	data := event.data.(json.Object)
+	testing.expect_value(t, len(data["matches"].(json.Array)), 14 + 10 + 7)
+	testing.expect_value(t, data["max_task_count"].(json.Integer), 14)
+	// Ids and counts only: no task text reaches the Hub.
+	body, _ := json.marshal(event, allocator = context.temp_allocator)
+	testing.expect(t, !strings.contains(string(body), "ledger") && !strings.contains(string(body), "Telegram"), string(body))
+}
+
+// A reopened chain lists only the tasks changed since the last check. With
+// fewer than 3 tasks a topic counts only when every task matched it.
+@(test)
+knowledge_check_reopened_chain_scores_only_new_tasks :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
+	both_jetstream := []string{ids[14], ids[15]}
+	score, scored := knowledge_check_score(&env, kc_check(both_jetstream, 2))
+	if !testing.expect(t, scored) do return
+	testing.expect_value(t, kc_topic_ids(score), "ktop_jetstream=2")
+	testing.expect_value(t, score.tasks, 2)
+	mixed := []string{ids[14], ids[24]}
+	score, scored = knowledge_check_score(&env, kc_check(mixed, 3))
+	testing.expect(t, scored && len(score.topics) == 0)
+	event := knowledge_check_event(kc_check(mixed, 3), score)
+	testing.expect_value(t, event.type, contracts.Knowledge_Check_Clear_Event_Type)
+	testing.expect(t, !("matches" in event.data.(json.Object)))
+	testing.expect_value(t, event.data.(json.Object)["new_task_count"].(json.Integer), 2)
+}
+
+Kc_Hub :: struct {
+	checks: []contracts.Knowledge_Check_Source,
+	gets, posts, accepted, lose_responses: int,
+	keys: map[string]bool,
+	afters: [dynamic]string,
+	lock_on_get: ^Task_Chain_Search_State,
+}
+
+@(thread_local) kc_hub: ^Kc_Hub
+
+kc_fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+	h := kc_hub
+	if req.method == .GET {
+		h.gets += 1
+		append(&h.afters, req.query[0].value)
+		body, _ := json.marshal(struct{data: struct{checks: []contracts.Knowledge_Check_Source}}{{h.checks}})
+		return {status = 200, body = body}, .None
+	}
+	h.posts += 1
+	input: contracts.Bridge_Events_Input
+	encoded, _ := req.body.(httpc.Json_Body)
+	if json.unmarshal(encoded.encoded, &input, allocator = context.temp_allocator) != nil do return {status = 400}, .None
+	results := make([dynamic]contracts.Bridge_Event_Result, context.temp_allocator)
+	for event, i in input.events {
+		status := "duplicate" if h.keys[event.idempotency_key] else "accepted"
+		if status == "accepted" {
+			h.keys[strings.clone(event.idempotency_key)] = true
+			h.accepted += 1
+		}
+		append(&results, contracts.Bridge_Event_Result{index = i, status = status})
+	}
+	if h.lose_responses > 0 {
+		h.lose_responses -= 1
+		return {}, .Recv // stored, but the Bridge never hears back
+	}
+	body, _ := json.marshal(struct{data: struct{results: []contracts.Bridge_Event_Result}}{{results[:]}})
+	return {status = 200, body = body}, .None
+}
+
+// The Bridge stops after storing the result but before hearing back. After a
+// restart (fresh cursor) it redoes the check; the Hub sees one result.
+@(test)
+knowledge_check_restart_mid_check_yields_one_result :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	hub := Kc_Hub{checks = []contracts.Knowledge_Check_Source{kc_check(ids)}, lose_responses = 1}
+	defer {for k in hub.keys do delete(k); delete(hub.keys); delete(hub.afters)}
+	kc_hub = &hub
+	cursor: i64 = 0
+	env := Knowledge_Check_Env{state = &state, fetch = kc_fetch, credential = "test", cursor = &cursor, now = prompt_test_now()}
+	bridge_knowledge_check_refresh("owner", 0, env)
+	testing.expect_value(t, hub.posts, 1)
+	restarted: i64 = 0
+	env.cursor = &restarted
+	bridge_knowledge_check_refresh("owner", 0, env)
+	bridge_knowledge_check_refresh("owner", 0, env)
+	testing.expect_value(t, hub.posts, 3)
+	testing.expect_value(t, hub.accepted, 1)
+	testing.expect_value(t, len(hub.keys), 1)
+	testing.expect(t, hub.keys["chain_kc:1"])
+	// A short page wraps the cursor so chains left unchecked come round again.
+	testing.expect_value(t, restarted, 0)
+}
+
+knowledge_check_lock_vector :: proc(state: ^Task_Chain_Search_State, query: string, buffer: []f32) -> Recall_Query_Vector {
+	task_chain_search_set_vault_locked(state, true)
+	return {}
+}
+
+// Locked before the pass: no Hub traffic. Locked mid-check: nothing posted.
+@(test)
+knowledge_check_locked_vault_writes_nothing :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	hub := Kc_Hub{checks = []contracts.Knowledge_Check_Source{kc_check(ids)}}
+	defer {delete(hub.keys); delete(hub.afters)}
+	kc_hub = &hub
+	cursor: i64 = 5
+	env := Knowledge_Check_Env{state = &state, fetch = kc_fetch, credential = "test", cursor = &cursor, now = prompt_test_now()}
+	env.vector_for = knowledge_check_lock_vector
+	bridge_knowledge_check_refresh("owner", 0, env)
+	testing.expect_value(t, hub.gets, 1)
+	testing.expect_value(t, hub.posts, 0)
+	testing.expect_value(t, cursor, 5)
+	sync.rw_mutex_shared_lock(&state.mutex)
+	locked := state.vault_locked
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	testing.expect(t, locked)
+	bridge_knowledge_check_refresh("owner", 0, env)
+	testing.expect_value(t, hub.gets, 1)
+	testing.expect_value(t, hub.posts, 0)
+}
+
+@(test)
+knowledge_check_count_rule :: proc(t: ^testing.T) {
+	names :: proc(topics: []Knowledge_Check_Topic) -> string {
+		out := make([dynamic]string, context.temp_allocator)
+		for topic in topics do append(&out, topic.id)
+		return strings.join(out[:], ",", context.temp_allocator)
+	}
+	tasks := []string{"t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10"}
+	// 10 tasks: a topic needs 2 tasks (20% of 10 is also 2); singletons drop.
+	testing.expect_value(t, names(knowledge_check_pick(tasks, {"a", "a", "b", "c", "c", "c", "d", "", "e", "a"})), "a,c")
+	// Fewer than 3 tasks: only a topic both matched.
+	testing.expect_value(t, names(knowledge_check_pick(tasks[:2], {"a", "a"})), "a")
+	testing.expect_value(t, names(knowledge_check_pick(tasks[:2], {"a", "b"})), "")
+	testing.expect_value(t, names(knowledge_check_pick(tasks[:1], {""})), "")
+	// 5 tasks: one task is 20%.
+	testing.expect_value(t, names(knowledge_check_pick(tasks[:5], {"b", "a", "", "", ""})), "a,b")
+	// At most 3, most matched first, ties by id.
+	testing.expect_value(t, names(knowledge_check_pick(tasks, {"d", "d", "c", "c", "b", "b", "a", "a", "a", ""})), "a,b,c")
+}
+
+// Completed chains are compacted: the task row keeps no text. The check still
+// reads each task's title and goal, which recall search cannot match.
+@(test)
+knowledge_check_reads_compacted_task_title_and_goal :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	if _, ok := kc_fixture(t, &state, &kr); !ok do return
+	ids := []string{"task_cp1", "task_cp2", "task_cp3"}
+	for id, i in ids {
+		title, _ := vault.seal_string(fmt.tprintf("Redelivery fix %d", i), &kr, context.temp_allocator)
+		goal, _ := vault.seal_string("Dedupe JetStream redelivered messages by stream sequence", &kr, context.temp_allocator)
+		rev := i64(200 + i)
+		page := contracts.Recall_Feed_Page{next_revision = rev, documents = []contracts.Recall_Feed_Document{{
+			revision = rev, operation = "upsert", owner_user_id = "owner", kind = "task", id = id, task_id = id,
+			chain_id = "chain_cp", project_id = "proj_kc", state = "done", chain_state = "completed", compacted = true,
+			title = title, goal = goal, updated_at = "2026-12-01T00:00:00Z"}}}
+		if !testing.expect(t, recall_feed_apply_page(&state.index, page, "owner", &kr)) do return
+	}
+	hits, found := task_chain_search_index_query_filtered(&state.index, "JetStream redelivery", {owner = "owner", kinds = "task", chains = "chain_cp"}, 10)
+	defer task_chain_search_hits_destroy(hits)
+	testing.expect(t, found && len(hits) == 0, "compacted task text stays out of search")
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
+	check := kc_check(ids)
+	check.chain_id = "chain_cp"
+	score, scored := knowledge_check_score(&env, check)
+	testing.expect(t, scored)
+	testing.expect_value(t, kc_topic_ids(score), "ktop_jetstream=3")
+	// A replacement drops the kept text with its row.
+	page := contracts.Recall_Feed_Page{next_revision = 300, documents = []contracts.Recall_Feed_Document{{
+		revision = 300, operation = "delete", owner_user_id = "owner", kind = "task", id = "task_cp1"}}}
+	testing.expect(t, recall_feed_apply_page(&state.index, page, "owner", &kr))
+	stmt: Task_Chain_Search_Stmt
+	testing.expect_value(t, sqlite3_prepare_v2(state.index.db, "SELECT count(*) FROM recall_task_text", -1, &stmt, nil), TASK_CHAIN_SEARCH_SQLITE_OK)
+	defer sqlite3_finalize(stmt)
+	testing.expect_value(t, sqlite3_step(stmt), TASK_CHAIN_SEARCH_SQLITE_ROW)
+	testing.expect_value(t, sqlite3_column_int64(stmt, 0), 2)
+}
