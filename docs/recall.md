@@ -240,6 +240,19 @@ Completed tasks are compacted and their rows carry no text. The Hub still sends
 a compacted task's title and goal, and the Bridge keeps them in a table search
 cannot read, only for this check.
 
+The Hub registers both types. A result moves the chain's check row for the
+generation the Bridge read: `needs_action` with the matched topics and tasks,
+or `no_action`. A result for any other generation is refused as `stale`. Only
+`chain.knowledge_check` fires an event, with ids and counts (`project_id`,
+`generation`, `topic_ids`, `topic_count`, `max_task_count` and the new task,
+decision and dead-end counts); the per-task matches stay on the row. It is an
+automation trigger with the presets "Topics touched" and "Chain with new
+decisions", and it appears in the event catalog.
+
+An agent reads the check with `ham-ctl task-chain knowledge-check <chain-id>`
+and closes it with `--check <check-id> --outcome acted|discarded [--note
+<text>]`. `task-chain show` reports the same state.
+
 ## Recall evaluation
 
 The recall harness measures whether a retriever returns the evidence an agent needs.

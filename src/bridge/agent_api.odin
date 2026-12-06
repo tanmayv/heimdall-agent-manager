@@ -166,6 +166,8 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		// chain_id is optional: the hub defaults to the caller instance's own chain
 		// and returns the full chain (incl. description). No context-snapshot fallback.
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chain", "show")}
+	case "agent.task_chain.knowledge_check":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chain", "knowledge-check")}
 	case "agent.task_chain.set_title":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "chain", "set-title")}
 	case "agent.task_chain.set_description":
@@ -457,7 +459,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.agents.instance_reconfigure", "agent.agents.instance_reconfigurations",
 	     "agent.agents.instance_reconfiguration_cancel",
 	     // task-chain + task
-	     "agent.task_chain.create", "agent.task_chain.list", "agent.task_chain.show", "agent.task_chain.archive_readiness", "agent.task_chain.set_title",
+	     "agent.task_chain.create", "agent.task_chain.list", "agent.task_chain.show", "agent.task_chain.knowledge_check", "agent.task_chain.archive_readiness", "agent.task_chain.set_title",
 	     "agent.task_chain.set_description", "agent.task_chain.set_status", "agent.task_chain.update",
 	     "agent.task_chain.set_summary", "agent.chain.summary", "agent.task_chain.get_summary",
 	     "agent.task_chain.propose", "agent.chain.propose",

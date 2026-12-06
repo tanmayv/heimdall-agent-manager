@@ -694,6 +694,28 @@ agent_action_chain_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
 }
 
+// POST /api/v1/agent-actions/chain/knowledge-check
+// params: {chain_id?, check_id?, outcome?, note?} (REQ-TOPQ-5). Without an
+// outcome it returns the check (topics and task ids). With one it closes a
+// needs_action check as acted or discarded; check_id ("<chain>:<generation>")
+// pins the generation, so a check that changed since it was read is refused.
+agent_action_chain_knowledge_check_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	params := json_object_raw(req.body, "params")
+	chain_id := strings.trim_space(json_string(params, "chain_id"))
+	if chain_id == "" do chain_id = inst.chain_id
+	if chain_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "no chain for this instance; pass chain_id"), req.request_id)
+	chain, got, err := taskchain_service.get_chain_for_read(h.taskchains, auth, domain.Task_Chain_ID(chain_id))
+	if !got do return respond_error(err, req.request_id)
+	check, check_err := content_service.knowledge_check_close(h.content, auth, chain,
+		strings.trim_space(json_string(params, "check_id")), strings.trim_space(json_string(params, "outcome")), json_string(params, "note"))
+	if check_err.code != .None do return respond_error(check_err, req.request_id)
+	publish_agent_action(h, inst, "chain_knowledge_check", "closed the chain knowledge check" if check.state == "handled" else "viewed the chain knowledge check")
+	return respond_success_typed(check, req.request_id, auth_ctx_server_time(req))
+}
+
 // POST /api/v1/agent-actions/chain/summary  params: {chain_id?, summary}
 agent_action_chain_summary_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)

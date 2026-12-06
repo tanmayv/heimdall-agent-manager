@@ -18,7 +18,14 @@ Knowledge_Check_Source :: struct {
 	task_ids: []string,
 }
 
+Knowledge_Check_Topic :: struct {
+	topic_id: string `json:"topic_id"`,
+	task_ids: []string `json:"task_ids"`,
+}
+
 Knowledge_Check :: struct {
+	// "<chain_id>:<generation>": what `task-chain knowledge-check --check` takes.
+	check_id: string `json:"check_id"`,
 	state: string `json:"state"`,
 	generation: i64 `json:"generation"`,
 	outcome: string `json:"outcome,omitempty"`,
@@ -28,6 +35,31 @@ Knowledge_Check :: struct {
 	handled_at: string `json:"handled_at,omitempty"`,
 	// needs_action for longer than Knowledge_Check_Stale_Days.
 	stale: bool `json:"stale,omitempty"`,
+	// What the Bridge found, most matched topic first.
+	topics: []Knowledge_Check_Topic `json:"topics,omitempty"`,
+	note: string `json:"note,omitempty"`, // sealed
+}
+
+// Groups "<topic_id>:<task_id>" matches by topic, keeping first-seen order.
+knowledge_check_topics :: proc(matches: []string, allocator := context.temp_allocator) -> []Knowledge_Check_Topic {
+	topics := make([dynamic]Knowledge_Check_Topic, allocator)
+	tasks := make([dynamic][dynamic]string, allocator)
+	outer: for match in matches {
+		at := -1
+		for i := len(match) - 1; i > 0; i -= 1 do if match[i] == ':' { at = i; break }
+		if at <= 0 do continue
+		topic, task := match[:at], match[at+1:]
+		for &t, i in topics do if t.topic_id == topic {
+			append(&tasks[i], task)
+			continue outer
+		}
+		append(&topics, Knowledge_Check_Topic{topic_id = topic})
+		list := make([dynamic]string, allocator)
+		append(&list, task)
+		append(&tasks, list)
+	}
+	for &t, i in topics do t.task_ids = tasks[i][:]
+	return topics[:]
 }
 
 // Bridge -> Hub result of one check, sent through Bridge_Events_Path with
