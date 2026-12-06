@@ -114,8 +114,10 @@ t2_provider_status_exposes_acp_availability_per_provider :: proc(t: ^testing.T) 
     before := bridge_provider_status_handler(&f.ph, req)
     testing.expect_value(t, before.status, 200)
     testing.expect_value(t, availability(t, before.body, "claude"), `{"available":false,"reason":"unsupported_bridge","fix":"update_bridge"}`)
+    // A system runtime with a recipe (antigravity, migration 338) needs acp_runtime_v1 like an adapter runtime.
+    testing.expect_value(t, availability(t, before.body, "antigravity"), `{"available":false,"reason":"unsupported_bridge","fix":"update_bridge"}`)
     // A catalog provider without an ACP recipe never asks for a bridge update.
-    testing.expect_value(t, availability(t, before.body, "antigravity"), `{"available":false,"reason":"no_recipe","fix":null}`)
+    testing.expect_value(t, availability(t, before.body, "pi"), `{"available":false,"reason":"no_recipe","fix":null}`)
 
     bridge, found, err := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
     if !testing.expect(t, found && err.code == .None) do return
@@ -127,6 +129,8 @@ t2_provider_status_exposes_acp_availability_per_provider :: proc(t: ^testing.T) 
     testing.expect(t, saved_ok && save_err.code == .None)
     unchecked := bridge_provider_status_handler(&f.ph, req)
     testing.expect_value(t, availability(t, unchecked.body, "claude"), `{"available":false,"reason":"not_checked","fix":"check_now"}`)
+    testing.expect_value(t, availability(t, unchecked.body, "antigravity"), `{"available":false,"reason":"not_checked","fix":"check_now"}`)
+    testing.expect_value(t, availability(t, unchecked.body, "pi"), `{"available":false,"reason":"no_recipe","fix":null}`)
 
     d, _ := contracts.acp_provider_descriptor("claude")
     for item in ([]struct{adapter, want: string}{
