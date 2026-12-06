@@ -117,7 +117,7 @@ export function BridgeSection({ view, selected, onSelect, manageFoldersHref, dis
             ) : null}
             <Icon name={open ? 'chevron-up' : 'chevron-down'} size={14} className="shrink-0 text-faint" />
           </button>
-          <div id="agent-panel-bridge-list" hidden={!open} className="flex flex-col gap-1">
+          <div id="agent-panel-bridge-list" hidden={!open} className={open ? 'flex flex-col gap-1' : 'hidden'}>
             <div className="flex items-center justify-between px-3 pt-1">
               <Text as="span" role="caption" tone="muted" data-debug-id="agent-panel-bridge-count">{view.header}</Text>
             </div>
@@ -141,7 +141,7 @@ export function BridgeSection({ view, selected, onSelect, manageFoldersHref, dis
                     {unavailable.length} unavailable {unavailable.length === 1 ? 'bridge' : 'bridges'}
                     <Icon name={showUnavailable ? 'chevron-up' : 'chevron-down'} size={12} className="ml-auto" />
                   </button>
-                  <div hidden={!showUnavailable} className="flex flex-col">{unavailable.map(renderRow)}</div>
+                  <div hidden={!showUnavailable} className={showUnavailable ? 'flex flex-col' : 'hidden'}>{unavailable.map(renderRow)}</div>
                 </>
               ) : null}
             </div>

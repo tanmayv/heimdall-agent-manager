@@ -113,7 +113,7 @@ export function ModelSection(props: ModelSectionProps) {
             role="radiogroup"
             aria-label={`Provider on ${bridgeLabel}`}
             onKeyDown={radioGroupKeyDown(items, selectedProvider, select)}
-            className="flex flex-col"
+            className={providersOpen ? 'flex flex-col' : 'hidden'}
           >
             {providers.map((option) => {
               const isChecked = option.id === selectedProvider;

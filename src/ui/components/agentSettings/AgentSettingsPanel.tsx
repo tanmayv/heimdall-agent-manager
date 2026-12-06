@@ -104,18 +104,25 @@ export function AgentSettingsPanel({ state, agentLabel, projectLabel, closeRight
     ) : (
       <header
         data-debug-id="agent-panel-header"
-        className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-subtle pl-4 pr-2"
+        className="flex h-12 shrink-0 items-center gap-2 border-b border-subtle pl-4 pr-2"
       >
-        <Text
-          as="h2"
-          role="heading"
-          id={headingId}
-          ref={state.headingRef}
-          tabIndex={-1}
-          className="min-w-0 truncate font-[family-name:var(--font-display)] outline-none"
-        >
-          Agent
-        </Text>
+        <div className="flex min-w-0 flex-1 items-baseline gap-2">
+          <Text
+            as="h2"
+            role="heading"
+            id={headingId}
+            ref={state.headingRef}
+            tabIndex={-1}
+            className="min-w-0 shrink truncate font-[family-name:var(--font-display)] text-[18px] outline-none"
+          >
+            {agentLabel || 'Agent'}
+          </Text>
+          {projectLabel ? (
+            <Text as="span" role="body-sm" tone="muted" className="min-w-0 truncate text-[12px]" data-debug-id="agent-panel-subtitle">
+              {projectLabel}
+            </Text>
+          ) : null}
+        </div>
         <IconButton
           icon="close"
           label="Close agent settings"
@@ -144,11 +151,6 @@ export function AgentSettingsPanel({ state, agentLabel, projectLabel, closeRight
       {header}
       {/* scroll-py-4: scrollIntoView keeps the 16px panel padding (the ACP alert clears the footer). */}
       <div className="chat-scrollbar flex min-h-0 flex-1 scroll-py-4 flex-col overflow-y-auto [&>section+section]:border-t [&>section+section]:border-subtle [&>section]:px-4 [&>section]:py-4">
-        {mode !== 'page' ? (
-          <Text role="body-sm" tone="muted" className="-mb-3 shrink-0 truncate" data-debug-id="agent-panel-subtitle">
-            {subtitle}
-          </Text>
-        ) : null}
         {runtime}
         {children}
       </div>

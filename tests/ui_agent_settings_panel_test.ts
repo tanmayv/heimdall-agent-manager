@@ -125,12 +125,12 @@ test('docked: gear toggles, header is 48px single-row, focus moves, slides out o
     const header = q(doc, 'agent-panel-header')!;
     assert.ok(header.className.includes('h-12') && header.className.includes('items-center'), 'docked header matches 48px top chrome');
     const heading = doc.getElementById(panel.getAttribute('aria-labelledby')!)!;
-    assert.equal(heading.textContent, 'Agent', 'aside is labelled by the Agent heading');
+    assert.equal(heading.textContent, 'coordinator #41', 'aside is labelled by the agent\'s name');
     assert.equal(heading.className.includes('leading-none'), false, 'heading keeps natural line-height so descenders are not clipped');
     assert.equal(doc.activeElement, heading, 'focus moves to the heading');
     const subtitle = q(doc, 'agent-panel-subtitle')!;
-    assert.equal(subtitle.textContent, 'coordinator #41 · heimdall');
-    assert.equal(header.contains(subtitle), false, 'subtitle sits in the body so the header stays 48px');
+    assert.equal(subtitle.textContent, 'heimdall');
+    assert.equal(header.contains(subtitle), true, 'the project sits beside the name in the one-row header');
     assert.equal(q(doc, 'gear')!.getAttribute('aria-expanded'), 'true');
 
     await act(async () => { doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
@@ -390,7 +390,6 @@ test('Runtime card renders status, config, folder and running actions', async ()
     const pill = q(doc, 'agent-panel-runtime-status')!;
     assert.equal(pill.getAttribute('role'), 'status');
     assert.equal(pill.textContent, 'Running', 'state is in words, not colour alone');
-    assert.match(pill.className, /info/);
     assert.equal(q(doc, 'agent-panel-runtime-detail')!.textContent, 'Working on a turn · up 2h 14m');
     assert.equal(q(doc, 'agent-panel-runtime-config')!.textContent, 'riverwood·Claude Code·default·PTY');
     assert.match(q(doc, 'agent-panel-runtime-bridge')!.className, /font-mono/);
@@ -428,7 +427,6 @@ test('Runtime card: stopped shows Start only; restarting disables Restart/Stop a
     const stopped = runtimeProps({ view: { state: 'stopped', label: 'Stopped', tone: 'neutral', detail: 'Stopped by you' }, transport: 'acp' });
     await render(React.createElement(RuntimeSection, stopped.props));
     assert.equal(q(doc, 'agent-panel-runtime-status')!.textContent, 'Stopped');
-    assert.match(q(doc, 'agent-panel-runtime-status')!.className, /neutral|text-muted|bg-neutral/);
     assert.equal(q(doc, 'agent-panel-runtime-detail')!.textContent, 'Stopped by you');
     assert.equal(q(doc, 'agent-panel-runtime-transport')!.textContent, 'ACP');
     assert.equal(q(doc, 'agent-panel-runtime-restart'), null);

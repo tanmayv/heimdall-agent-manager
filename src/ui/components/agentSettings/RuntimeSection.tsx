@@ -10,7 +10,7 @@
  * `runtimeSectionView` is the pure status model (exported for tests).
  */
 import React, { useState } from 'react';
-import { Button, Icon, IconButton, StatusPill, Text, type Tone } from '@ui';
+import { Button, Icon, IconButton, Text, type Tone } from '@ui';
 import { agentStopReasonLabel } from '../../utils/agentStatus';
 import { runtimeTransportLabel, type RuntimeTransport } from '../../api/runtimeTransport';
 import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from './ForceStopDialog';
@@ -146,6 +146,10 @@ export interface RuntimeSectionProps {
   onForceRestart: () => void;
 }
 
+const STATUS_DOT: Record<Tone, string> = {
+  neutral: 'bg-[var(--color-text-faint)]', info: 'bg-info', success: 'bg-success', warning: 'bg-warning', danger: 'bg-danger', pending: 'bg-warning',
+};
+
 export function RuntimeSection(props: RuntimeSectionProps) {
   const { view, touch = false, actionsDisabled = false, pendingAction = null } = props;
   // The action outlives the open flag, so a closing dialog keeps its title.
@@ -173,20 +177,20 @@ export function RuntimeSection(props: RuntimeSectionProps) {
       </Text>
       <div className="flex flex-col gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <StatusPill
+          <span
             role="status"
-            tone={view.tone}
             data-debug-id="agent-panel-runtime-status"
             data-state={view.state}
+            className="inline-flex items-center gap-2 text-[13px] font-medium text-primary"
           >
             {view.state === 'restarting' ? (
-              <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-full border border-current border-t-transparent motion-safe:animate-spin" />
+              <span aria-hidden="true" className="inline-block h-2.5 w-2.5 rounded-full border border-info border-t-transparent motion-safe:animate-spin" />
             ) : (
-              <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${stopped ? 'bg-current opacity-60' : 'bg-current'}`} />
+              <span aria-hidden="true" className={`h-2 w-2 rounded-full ${STATUS_DOT[view.tone]} ${view.state === 'running' ? 'shadow-[0_0_0_4px_var(--color-info-soft)]' : ''}`} />
             )}
             {view.label}
-          </StatusPill>
-          <Text as="span" role="body-sm" tone="muted" data-debug-id="agent-panel-runtime-detail" className="min-w-0">
+          </span>
+          <Text as="span" role="body-sm" tone="muted" data-debug-id="agent-panel-runtime-detail" className="min-w-0 text-[13px]">
             {view.detail}
           </Text>
         </div>
@@ -261,13 +265,12 @@ export function RuntimeSection(props: RuntimeSectionProps) {
           </span>
         </div>
         {/* Rare and destructive: tucked behind ⋯, each still asks to confirm. */}
-        <div id="agent-panel-runtime-force-actions" hidden={!moreOpen} className="flex min-w-0 flex-wrap gap-1.5" data-debug-id="agent-panel-runtime-force-actions">
+        <div id="agent-panel-runtime-force-actions" hidden={!moreOpen} className={moreOpen ? 'flex min-w-0 flex-wrap gap-1.5' : 'hidden'} data-debug-id="agent-panel-runtime-force-actions">
           <Button
             variant="ghost"
             size="sm"
-            tone="danger"
             data-debug-id="agent-panel-runtime-force-restart"
-            className={`${touch ? 'min-h-11' : ''} min-w-0`}
+            className={`${touch ? 'min-h-11' : ''} min-w-0 !text-danger`}
             disabled={forceDisabled}
             loading={pendingAction === 'force_restart'}
             onClick={() => ask('restart')}
@@ -278,9 +281,8 @@ export function RuntimeSection(props: RuntimeSectionProps) {
             <Button
               variant="ghost"
               size="sm"
-              tone="danger"
               data-debug-id="agent-panel-runtime-force-stop"
-              className={`${touch ? 'min-h-11' : ''} min-w-0`}
+              className={`${touch ? 'min-h-11' : ''} min-w-0 !text-danger`}
               disabled={forceDisabled}
               loading={pendingAction === 'force_stop'}
               onClick={() => ask('stop')}
