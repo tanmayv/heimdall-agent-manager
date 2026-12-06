@@ -10,8 +10,8 @@ import project "odin_test:hub/service/project"
 // Shared-browser frames between bridges and viewers (docs/shared-browser.md).
 // The bridge announces each live session; its frame pieces are reassembled
 // into per-viewer queues by the relay (hub/service/browser). The viewer
-// WebSocket (Hub session API) calls the browser_viewer_* procs below to join,
-// drain frames, ack and leave.
+// WebSocket (browser_sessions.odin) calls the browser_viewer_* procs below to
+// join, drain frames, ack and leave.
 
 browser_send_to_bridge :: proc(h: ^Bridge_Handlers, bridge: string, generation: int, message: contracts.Browser_Message) -> bool {
 	c := project.bridge_runtime_connection_acquire(h.bridge_runtime_registry, bridge, generation)
@@ -22,8 +22,9 @@ browser_send_to_bridge :: proc(h: ^Bridge_Handlers, bridge: string, generation: 
 	return len(bytes) != 0 && write_ws_text_frame_locked(h, bridge, c.socket, string(bytes))
 }
 
-// browser_session_announce and browser_session_ended from a bridge. Other
-// browser_* reports belong to the session API.
+// Every browser_* report from a bridge: announce, ended, command results,
+// tab and control state and the agent cursor. Reports for a session bound to
+// another bridge connection are ignored.
 browser_bridge_text :: proc(h: ^Bridge_Handlers, bridge: string, generation: int, raw: string) {
 	message, ok := contracts.browser_decode(raw)
 	if !ok do return
@@ -42,6 +43,7 @@ browser_bridge_text :: proc(h: ^Bridge_Handlers, bridge: string, generation: int
 		sync.lock(&h.browser_frames.mu)
 		if browser.announce(&h.browser_frames, m.session_id, m.owner, bridge, generation) {
 			r := browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation)
+			if r != nil do browser.set_instance(r, m.instance)
 			if r != nil && len(r.viewers) > 0 do reattach, attach = true, browser.attach_message(r)
 		}
 		sync.unlock(&h.browser_frames.mu)
@@ -50,8 +52,24 @@ browser_bridge_text :: proc(h: ^Bridge_Handlers, bridge: string, generation: int
 	case contracts.Browser_Session_Ended:
 		sync.lock(&h.browser_frames.mu)
 		if browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation) != nil {
-			browser.remove(&h.browser_frames, m.session_id)
+			browser.end_session(&h.browser_frames, m.session_id, m.reason)
 		}
+		sync.unlock(&h.browser_frames.mu)
+	case contracts.Browser_Command_Result:
+		sync.lock(&h.browser_frames.mu)
+		_ = browser.command_result(&h.browser_frames, m, bridge, generation)
+		sync.unlock(&h.browser_frames.mu)
+	case contracts.Browser_Tab_State:
+		sync.lock(&h.browser_frames.mu)
+		if r := browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation); r != nil do browser.set_tab_state(r, m)
+		sync.unlock(&h.browser_frames.mu)
+	case contracts.Browser_Control_State:
+		sync.lock(&h.browser_frames.mu)
+		if r := browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation); r != nil do browser.set_control_state(r, m.holder)
+		sync.unlock(&h.browser_frames.mu)
+	case contracts.Browser_Cursor:
+		sync.lock(&h.browser_frames.mu)
+		if r := browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation); r != nil do browser.set_cursor(r, m)
 		sync.unlock(&h.browser_frames.mu)
 	}
 }

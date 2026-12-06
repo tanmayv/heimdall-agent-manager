@@ -47,6 +47,13 @@ Relay :: struct {
 	viewers: [dynamic]^Viewer,
 	forwarded: i64, // Newest ack sent to the bridge.
 	frames, discarded: u64,
+	// Session state for viewers (sessions.odin). Strings are owned.
+	instance: string,
+	tab: contracts.Browser_Tab_State,
+	holder: contracts.Browser_Holder,
+	cursor: contracts.Browser_Cursor,
+	// Bumped on every change, so a viewer sends only what changed.
+	tab_version, control_version, cursor_version: u64,
 }
 
 // Callers hold mu around every call below. Relays are never retained across
@@ -54,6 +61,13 @@ Relay :: struct {
 Registry :: struct {
 	mu: sync.Mutex,
 	relays: map[string]^Relay,
+	// Commands waiting for browser_command_result (sessions.odin). Signal
+	// changed after every result, expiry or prune; waiters use mu.
+	pending: map[string]^Pending,
+	changed: sync.Cond,
+	// Recently ended sessions, oldest first, so a viewer learns why.
+	ended: [dynamic]Ended,
+	viewer_sockets: map[string]int, // Open viewer sockets per owner.
 }
 
 @(private = "file")
@@ -71,6 +85,9 @@ relay_free :: proc(r: ^Relay) {
 	delete(r.session_id)
 	delete(r.owner)
 	delete(r.bridge)
+	delete(r.instance)
+	tab_state_free(&r.tab)
+	holder_free(&r.holder)
 	free(r)
 }
 
@@ -96,6 +113,7 @@ announce :: proc(reg: ^Registry, session_id, owner, bridge: string, generation: 
 	r.session_id, r.owner, r.bridge = strings.clone(session_id), strings.clone(owner), strings.clone(bridge)
 	r.generation = generation
 	reg.relays[r.session_id] = r
+	ended_forget(reg, session_id)
 	return true
 }
 
@@ -120,19 +138,24 @@ remove :: proc(reg: ^Registry, session_id: string) {
 	relay_free(r)
 }
 
-// Drops the sessions of a bridge connection that went away. The bridge
+// Drops the sessions of a bridge connection that went away and fails its
+// outstanding commands. Their viewers end with bridge_offline. The bridge
 // re-announces live sessions when it reconnects.
 prune_bridge :: proc(reg: ^Registry, bridge: string, generation: int) {
 	stale: [dynamic]string
 	defer delete(stale)
 	for id, r in reg.relays do if r.bridge == bridge && r.generation == generation do append(&stale, id)
-	for id in stale do remove(reg, id)
+	for id in stale do end_session(reg, id, contracts.BROWSER_VIEWER_END_BRIDGE_OFFLINE)
+	pending_fail_bridge(reg, bridge, generation)
 }
 
 destroy :: proc(reg: ^Registry) {
 	for _, r in reg.relays do relay_free(r)
 	delete(reg.relays)
 	reg.relays = nil
+	pending_destroy(reg)
+	ended_destroy(reg)
+	viewer_sockets_destroy(reg)
 }
 
 @(private = "file")
@@ -243,4 +266,13 @@ viewer_ack :: proc(r: ^Relay, id: string, seq: i64) -> (forward: i64) {
 	if seq <= r.forwarded do return 0
 	r.forwarded = seq
 	return seq
+}
+
+// A viewer reported a new viewport. Returns whether it is joined; the caller
+// then sends attach_message(r) so the bridge adopts the new frame size.
+viewer_resize :: proc(r: ^Relay, id: string, max_width, max_height: int) -> bool {
+	_, v := viewer_find(r, id)
+	if v == nil do return false
+	v.max_width, v.max_height = max_width, max_height
+	return true
 }
