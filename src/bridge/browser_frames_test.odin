@@ -318,7 +318,6 @@ frames_test_jpeg_size :: proc(data: []byte) -> (width, height: int) {
 	return 0, 0
 }
 
-@(private = "file")
 Frames_Test_Frame :: struct {seq: u64, width, height: int, at: time.Tick}
 
 // Drives the pacer as the hub loop and a viewer would (send, then ack each
@@ -447,4 +446,13 @@ test_browser_pacer_decodes_base64_frames_when_sent :: proc(t: ^testing.T) {
 	for &b in big do b = 'A'
 	testing.expect_value(t, browser_pacer_offer(&p, big, 24, is_base64 = true), 24)
 	testing.expect_value(t, p.stats.oversize, u64(1))
+}
+
+// For other real-Chromium tests (browser_agent_test.odin): watches session s
+// as a viewer for duration and returns the frames received.
+browser_frames_test_watch :: proc(s: ^Browser_Session, duration: time.Duration) -> []Frames_Test_Frame {
+	frames_test_session = s.id
+	defer frames_test_session = ""
+	defer frames_test_reset()
+	return frames_test_view(s, duration)
 }

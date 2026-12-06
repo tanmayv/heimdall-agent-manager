@@ -68,9 +68,11 @@ when the next shared browser session opens; reconnect on the same port. See
 ## Shared control
 
 People use the same browser from the **Browser** tab of the Heimdall side
-panel: pages they open there, and agent tabs shared with
-`ham-ctl stream share` (below). Such a tab is a browser session with one
-controller at a time:
+panel: pages they open there, agent tabs shared with `ham-ctl stream share`
+(below) and tabs agents open with `ham-ctl browser open`. Such a tab is a
+browser session with one controller at a time. Agents use sessions with the
+`ham-ctl browser` commands (see Agent browser commands in
+[shared-browser.md](shared-browser.md)), which follow the same rules:
 
 - A person's **Take control** always succeeds, also while an agent is using
   the tab. While a person holds control, the proxy refuses the agent's input

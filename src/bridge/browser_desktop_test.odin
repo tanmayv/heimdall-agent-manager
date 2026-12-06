@@ -596,14 +596,30 @@ test_browser_desktop_session_through_relay :: proc(t: ^testing.T) {
 		testing.expect(t, replied && strings.contains(raw, "not a shared browser session yet"), raw)
 	}
 
-	// Released, the agent drives the webview again.
-	testing.expect(t, desktop_test_control(BROWSER_DESKTOP_VIEWER, "release"))
+	// The agent browser commands (`ham-ctl browser`) see the desktop tab and
+	// are refused the same way while the person holds control.
+	{
+		context.allocator = context.temp_allocator // The commands allocate like the local endpoint's arena.
+		agent := Browser_Agent_Caller{owner = "owner_1", instance = "inst_desktop_agent", run_count = 1}
+		tabs, _, _ := browser_agent_run("tabs", {}, agent)
+		testing.expect(t, strings.contains(tabs, DESKTOP_TEST_SESSION) && strings.contains(tabs, `"backing":"desktop"`), tabs)
+		press := Browser_Agent_Params{session_id = DESKTOP_TEST_SESSION, key = "Enter"}
+		_, code, _ := browser_agent_run("press", press, agent)
+		testing.expect_value(t, code, BROWSER_AGENT_HUMAN_CONTROL)
+
+		// Released, the agent drives the webview again.
+		testing.expect(t, desktop_test_control(BROWSER_DESKTOP_VIEWER, "release"))
+		pressed, press_code, press_message := browser_agent_run("press", press, agent)
+		testing.expect(t, press_code == "" && strings.contains(pressed, `"done":"press"`), press_message)
+	}
 	testing.expect(t, stream_cdp_send(&conn, strings.replace_all(click, `"id":2`, `"id":6`, context.temp_allocator) or_else ""))
 	raw, replied = desktop_test_reply(&conn, 6)
 	testing.expect(t, replied && strings.contains(raw, `"echo":"Input.dispatchMouseEvent"`), raw)
 	methods = fake_relay_methods()
 	testing.expect_value(t, strings.count(methods, "Input.dispatchMouseEvent@"), 2) // The refused click never reached the relay.
 	testing.expect(t, !strings.contains(methods, "Input.insertText"), methods)
+	// Key down and up from the released press only: the refused press sent nothing.
+	testing.expectf(t, strings.count(methods, "Input.dispatchKeyEvent@") == 2, "%s", methods)
 
 	// The desktop app quits: the session ends with source_error and the
 	// registration is dropped, so new desktop opens fail fast.

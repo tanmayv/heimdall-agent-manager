@@ -64,18 +64,9 @@ stream_local_call :: proc(id, method, raw: string, rec: Bridge_Local_Agent_Token
 	}
 	if !found do return bridge_local_response_error(id, "not_found", "unknown tab")
 	owner := bridge_enrolled_owner_user_id(bridge_config.daemon_id)
-	origin, origin_ok := bridge_hub_canonical_base(bridge_config.daemon_url, context.temp_allocator)
-	if owner == "" || !origin_ok do return bridge_local_response_error(id, "unavailable", "Bridge is not enrolled")
-
-	path := [?]string{"api", "v1", "agent-actions", "context"}
-	relay := bridge_local_relay_agent_envelope(path[:], "agent.context.get", "{}", rec, 5000)
-	defer delete(relay.body)
-	if !relay.ok || relay.status != 200 do return bridge_local_response_error(id, "unavailable", "agent context is unavailable")
-	ctx := bridge_local_extract_json_object(relay.body, "data", context.temp_allocator)
-	// Older Hubs omit ui_origin. Keep the enrolled Hub base as their fallback.
-	if ui_origin := bridge_local_extract_json_string(ctx, "ui_origin", "", context.temp_allocator); ui_origin != "" {
-		origin = ui_origin
-	}
+	if owner == "" do return bridge_local_response_error(id, "unavailable", "Bridge is not enrolled")
+	origin, origin_code, origin_message := stream_ui_origin(rec)
+	if origin_code != "" do return bridge_local_response_error(id, origin_code, origin_message)
 
 	session_id, code := stream_share_session(owner, rec.agent_instance_id, rec.run_count, params["tab"])
 	if code != "" {
@@ -85,6 +76,22 @@ stream_local_call :: proc(id, method, raw: string, rec: Bridge_Local_Agent_Token
 	}
 	encoded, _ := json.marshal(struct {link: string}{stream_share_link(origin, session_id)}, allocator = context.temp_allocator)
 	return bridge_local_response_data(id, string(encoded))
+}
+
+// The Heimdall UI origin that shared-tab links start with, from the agent
+// context; older Hubs omit ui_origin, so the enrolled Hub base is the fallback.
+stream_ui_origin :: proc(rec: Bridge_Local_Agent_Token_Record) -> (origin, code, message: string) {
+	base, base_ok := bridge_hub_canonical_base(bridge_config.daemon_url, context.temp_allocator)
+	if !base_ok do return "", "unavailable", "Bridge is not enrolled"
+	path := [?]string{"api", "v1", "agent-actions", "context"}
+	relay := bridge_local_relay_agent_envelope(path[:], "agent.context.get", "{}", rec, 5000)
+	defer delete(relay.body)
+	if !relay.ok || relay.status != 200 do return "", "unavailable", "agent context is unavailable"
+	ctx := bridge_local_extract_json_object(relay.body, "data", context.temp_allocator)
+	if ui_origin := bridge_local_extract_json_string(ctx, "ui_origin", "", context.temp_allocator); ui_origin != "" {
+		return ui_origin, "", ""
+	}
+	return base, "", ""
 }
 
 stream_share_link :: proc(origin, session_id: string, allocator := context.temp_allocator) -> string {
@@ -138,7 +145,8 @@ stream_share_stop :: proc(session_id, instance: string, run_count: int) -> bool 
 	return true
 }
 
-// Called from the hub loop: ends shares whose agent instance stopped. The
+// Called from the hub loop: ends shares and agent-opened sessions
+// (`ham-ctl browser open`) whose agent instance stopped. The
 // liveness check runs outside browser_mu, which instance lookups must not nest.
 stream_share_sweep :: proc(instance_live := stream_instance_live) {
 	Candidate :: struct {id, instance: string, run_count: int}
@@ -146,7 +154,7 @@ stream_share_sweep :: proc(instance_live := stream_instance_live) {
 	count := 0
 	sync.mutex_lock(&browser_mu)
 	for s in browser_sessions {
-		if s == nil || !s.adopted || s.ended || s.end_reason != "" do continue
+		if s == nil || !s.adopted && !s.agent_opened || s.ended || s.end_reason != "" do continue
 		candidates[count] = {strings.clone(s.id, context.temp_allocator), strings.clone(s.instance, context.temp_allocator), s.run_count}
 		count += 1
 	}
@@ -154,7 +162,7 @@ stream_share_sweep :: proc(instance_live := stream_instance_live) {
 	for c in candidates[:count] {
 		if instance_live(c.instance, c.run_count) do continue
 		sync.mutex_lock(&browser_mu)
-		if s := browser_find_locked(c.id); s != nil && s.adopted do browser_share_end_locked(s, "instance_ended")
+		if s := browser_find_locked(c.id); s != nil && (s.adopted || s.agent_opened) do browser_share_end_locked(s, "instance_ended")
 		sync.mutex_unlock(&browser_mu)
 	}
 }

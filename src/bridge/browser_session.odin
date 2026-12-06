@@ -407,6 +407,22 @@ Browser_Session :: struct {
 	// bind; the session never screencasts and never closes the webview.
 	desktop: bool,
 	desktop_generation: u64,
+	// Opened by an agent with `ham-ctl browser open` (browser_agent.odin): the
+	// tab is the session's own, and the session ends when that run stops.
+	agent_opened: bool,
+	// The browser endpoint the worker attached to, for agent browser commands
+	// (browser_agent.odin), which open their own connection to the tab. Set
+	// once the browser is verified; cdp_profile is heap-owned. Under browser_mu.
+	cdp_port: u16,
+	cdp_profile: string,
+	// A full-page agent screenshot lays the page out beyond the viewport, and
+	// the screencast would show that tall layout to viewers. While any capture
+	// holds the session (capture_holds > 0), the worker acks screencast frames
+	// without passing them on; refresh asks it to restart the screencast
+	// afterwards so viewers get a current still. Under browser_mu
+	// (browser_agent.odin).
+	capture_holds: int,
+	capture_refresh: bool,
 }
 
 browser_mu: sync.Mutex
@@ -439,6 +455,7 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.state.url, runtime.heap_allocator())
 	delete(s.state.title, runtime.heap_allocator())
 	delete(s.target, runtime.heap_allocator())
+	delete(s.cdp_profile, runtime.heap_allocator())
 	browser_control_destroy(&s.control)
 	browser_pacer_destroy(&s.pacer)
 	free(s, runtime.heap_allocator())
@@ -609,8 +626,9 @@ browser_share_open :: proc(id, owner, instance: string, run_count: int, target: 
 	return nil
 }
 
-// Ends an adopted session without closing its tab. reason (a static string,
-// like every end reason) is what the Hub and viewers see.
+// Ends a session from the bridge side: an adopted session detaches and keeps
+// its tab; any other session closes its tab. reason (a static string, like
+// every end reason) is what the Hub and viewers see.
 browser_share_end_locked :: proc(s: ^Browser_Session, reason: string) {
 	if s.ended || s.end_reason != "" do return
 	s.end_reason = reason
@@ -1001,6 +1019,8 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 	acks := make([]int, len(p.cdp_acks), context.temp_allocator)
 	copy(acks, p.cdp_acks[:])
 	clear(&p.cdp_acks)
+	refresh := w.session.capture_refresh
+	w.session.capture_refresh = false
 	sync.mutex_unlock(&browser_mu)
 	if generation != w.screencast_generation {
 		w.screencast_generation = generation
@@ -1008,6 +1028,8 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 		if !browser_worker_screencast(w, .Motion if attached else .Off) do return false
 	}
 	if w.screencast_retry && !browser_worker_screencast(w, w.motion.mode) do return false
+	// After a full-page capture: start over with a still of the page as it is.
+	if refresh && attached && w.screencasting && !browser_worker_screencast(w, .Still) do return false
 	for cdp in acks {
 		if !browser_worker_cdp_ack(w, cdp) do return false
 	}
@@ -1049,8 +1071,9 @@ browser_worker_offer :: proc(w: ^Browser_Worker, encoded: string, cdp: int) -> (
 	copy(data, encoded) // Decoded by the pacer only if the frame is sent.
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
-	// A frame from before the latest attach/detach belongs to an old screencast.
-	if w.session.pacer.generation != w.screencast_generation {
+	// A frame from before the latest attach/detach belongs to an old screencast;
+	// one taken during a full-page capture shows a layout viewers never see.
+	if w.session.pacer.generation != w.screencast_generation || w.session.capture_holds > 0 {
 		delete(data, runtime.heap_allocator())
 		return cdp
 	}
@@ -1194,6 +1217,13 @@ browser_session_worker :: proc(data: rawptr) {
 	}
 	connected = true
 	w.conn = &conn
+	if !s.desktop {
+		// Desktop sessions are reached through the relay instead
+		// (browser_session_cdp); cdp_port stays 0 for them.
+		sync.mutex_lock(&browser_mu)
+		s.cdp_port, s.cdp_profile = port, browser_clone(profile)
+		sync.mutex_unlock(&browser_mu)
+	}
 	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
