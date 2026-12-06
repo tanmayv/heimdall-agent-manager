@@ -59,7 +59,16 @@ test('windowChrome keeps native controls on each desktop and the kill switch res
   const chrome = loadCts('windowChrome');
   assert.deepEqual(plain(chrome.windowChromeOptions('darwin', {})), { titleBarStyle: 'hidden', trafficLightPosition: { x: 16, y: 17 } });
   assert.deepEqual(plain(chrome.windowChromeArgs('darwin', {})), ['--heimdall-window-chrome=mac-hidden']);
-  for (const platform of ['linux']) {
+  // REQ-LINUX-CHROME-1: Linux hides the native title bar and menu bar; window controls overlay the 48px row.
+  assert.equal(chrome.windowChromeStyle('linux', {}), 'win-overlay');
+  assert.deepEqual(plain(chrome.windowChromeOptions('linux', {})), {
+    titleBarStyle: 'hidden', titleBarOverlay: { height: 48, color: '#00000000', symbolColor: '#8a90a2' }, autoHideMenuBar: true,
+  });
+  assert.deepEqual(plain(chrome.windowChromeArgs('linux', {})), ['--heimdall-window-chrome=win-overlay']);
+  assert.equal(chrome.windowChromeStyle('linux', { HEIMDALL_NATIVE_TITLE_BAR: '1' }), 'native');
+  assert.deepEqual(plain(chrome.windowChromeOptions('linux', { HEIMDALL_NATIVE_TITLE_BAR: '1' })), {});
+  assert.deepEqual(plain(chrome.windowChromeArgs('linux', { HEIMDALL_NATIVE_TITLE_BAR: '1' })), []);
+  for (const platform of ['freebsd']) {
     assert.deepEqual(plain(chrome.windowChromeOptions(platform, {})), {});
     assert.deepEqual(plain(chrome.windowChromeArgs(platform, {})), []);
   }
