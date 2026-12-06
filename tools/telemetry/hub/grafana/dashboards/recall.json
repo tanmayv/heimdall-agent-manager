@@ -425,7 +425,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "fired: message-time hints delivered to an agent. cited: distinct hint-shown memories or topics an agent later cited.",
+      "description": "Per user message: fired = new hint delivered; duplicate = relevant hits all shown before in that conversation; none = too short or nothing relevant. cited: distinct hint-shown memories or topics an agent later cited.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -463,7 +463,53 @@
           "refId": "A"
         }
       ],
-      "title": "Hints fired / cited",
+      "title": "Message hints",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "heimdall-prometheus"
+      },
+      "description": "Per task lease (first TASK.md render): attached = prior work listed; empty = nothing relevant; unavailable = the not-loaded line (timeout, busy, warming).",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "id": 147,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "heimdall-prometheus"
+          },
+          "expr": "heimdall_bridge_recall_task_prompts{bridge_id=~\"$bridge\"}",
+          "legendFormat": "{{bridge_id}} {{kind}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Task prior work",
       "type": "timeseries"
     },
     {
@@ -472,9 +518,9 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 29
+        "y": 37
       },
-      "id": 147,
+      "id": 148,
       "panels": [],
       "title": "Index and worker",
       "type": "row"
@@ -495,9 +541,9 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 30
+        "y": 38
       },
-      "id": 148,
+      "id": 149,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -537,9 +583,9 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 30
+        "y": 38
       },
-      "id": 149,
+      "id": 150,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -604,9 +650,9 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 38
+        "y": 46
       },
-      "id": 150,
+      "id": 151,
       "options": {
         "legend": {
           "displayMode": "list",

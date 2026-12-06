@@ -168,15 +168,17 @@ test('close codes: 4401/4403 stop, 1013 is transient, 1006 is unknown (probe HTT
 
 test('retry delay is capped, jittered and bounded in count', () => {
   for (let f = 0; f < 40; f++) {
-    const lo = reconnectDelayMs(f, () => 0);
-    const hi = reconnectDelayMs(f, () => 0.999999);
+    // Equal jitter (reconnectBackoffMs): random 0 is the full ceiling, ~1 halves it.
+    const lo = reconnectDelayMs(f, () => 0.999999);
+    const hi = reconnectDelayMs(f, () => 0);
     assert.ok(lo >= INITIAL_BACKOFF_MS / 2, `delay floor at ${f}`);
     assert.ok(hi <= MAX_BACKOFF_MS, `delay cap at ${f}`);
     assert.ok(hi > lo, 'jitter spreads the delay');
   }
-  assert.equal(reconnectDelayMs(30, () => 0), MAX_BACKOFF_MS / 2);
+  assert.equal(reconnectDelayMs(30, () => 1), MAX_BACKOFF_MS / 2);
+  assert.equal(reconnectDelayMs(30, () => 0), MAX_BACKOFF_MS);
   // Total wait before the hook parks is finite and bounded.
   let total = 0;
-  for (let f = 0; f < MAX_CONSECUTIVE_FAILURES; f++) total += reconnectDelayMs(f, () => 1);
+  for (let f = 0; f < MAX_CONSECUTIVE_FAILURES; f++) total += reconnectDelayMs(f, () => 0);
   assert.ok(total <= MAX_CONSECUTIVE_FAILURES * MAX_BACKOFF_MS);
 });

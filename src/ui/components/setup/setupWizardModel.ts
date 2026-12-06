@@ -193,9 +193,30 @@ export function sunsetFailureNote(sunset: { bridge_id: string; label: string }, 
 // Updates and first-run bookkeeping.
 // ---------------------------------------------------------------------------
 
+export function compareBridgeVersions(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [core, pre = ''] = String(v || '').trim().replace(/^v/, '').split('-', 2);
+    return { nums: core.split('.').map((n) => Number.parseInt(n, 10) || 0), pre };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    const d = (x.nums[i] || 0) - (y.nums[i] || 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
 /** The Hub's row for this machine's bridge has a newer release it can install. */
-export function bridgeHasUpdate(row: any): boolean {
-  return Boolean(row?.update_available) && row?.update_artifact_available !== false;
+export function bridgeHasUpdate(row: any, installedVersion?: string): boolean {
+  if (!row?.update_available || row?.update_artifact_available === false) return false;
+  const latest = String(row?.latest_version || '').trim();
+  const current = String(installedVersion || row?.version || '').trim();
+  if (latest && current && compareBridgeVersions(latest, current) <= 0) return false;
+  return true;
 }
 
 const SEEN_PREFIX = 'ninjy.setup.done.';

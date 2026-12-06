@@ -13,8 +13,10 @@ import contracts "odin_test:contracts"
 import app "odin_test:hub/app"
 import budgets "odin_test:hub/service/budgets"
 import events "odin_test:hub/service/events"
+import project_service "odin_test:hub/service/project"
 import api_http "odin_test:hub/transport/http"
 import budget "odin_test:lib/budget"
+import metrics "odin_test:lib/metrics"
 
 @(private = "file")
 budget_test_graph :: proc(t: ^testing.T, graph: ^app.App_Graph, name: string) -> (db_path: string, ok: bool) {
@@ -484,4 +486,92 @@ test_budget_user_ws_invalid_ticket_is_metered_and_cookie_auth_gates_expected_use
 	testing.expect(t, strings.contains(refusal.body, "signed-in account changed"), refusal.body)
 	_, anonymous, _ := api_http.user_ws_authenticate(&graph.user_handlers, api_http.Request{method = "GET", path = voice, query = "device_id=tab&epoch=1&expected_user=alice", request_id = "req_ws_anon"})
 	testing.expect(t, !anonymous, "no cookie and no ticket is refused")
+}
+
+@(private = "file")
+User_WS_Route :: struct {
+	path, kind: string,
+}
+
+// Every user-facing WebSocket upgrade authenticates through user_ws_authenticate_with:
+// an invalid ?ticket= is a metered failed sign-in counted as auth_failed for its kind,
+// no credential is refused, and the session cookie works with ?expected_user= gating
+// (REQ-SWFIX-STALE-1). Dispatched through the real router over loopback.
+@(test)
+test_budget_user_ws_routes_share_cookie_and_ticket_auth :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	app.init_metrics()
+	graph: app.App_Graph
+	db_path, ok := budget_test_graph(t, &graph, "wsroutes")
+	defer _ = os.remove(db_path)
+	if !ok do return
+	defer app.shutdown_graph(&graph)
+	graph.budgets.http_ip.mode = .Off
+
+	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	testing.expect(t, listen_err == nil, "listen_tcp must succeed")
+	if listen_err != nil do return
+	defer net.close(listener)
+	bound, _ := net.bound_endpoint(listener)
+	browser, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = bound.port})
+	testing.expect(t, dial_err == nil, "dial_tcp must succeed")
+	if dial_err != nil do return
+	defer net.close(browser)
+	hub_sock, _, accept_err := net.accept_tcp(listener)
+	testing.expect(t, accept_err == nil, "accept_tcp must succeed")
+	if accept_err != nil do return
+	defer net.close(hub_sock)
+
+	routes := []User_WS_Route{
+		{"/api/v1/user-ws", project_service.WS_KIND_USER},
+		{"/api/v1/voice/sessions/vc_18eea004995a35d0", project_service.WS_KIND_VOICE},
+		{"/api/v1/browser/sessions/bs_x/view", project_service.WS_KIND_BROWSER_VIEW},
+		{"/api/v1/lsp/main/stream", project_service.WS_KIND_LSP},
+		{"/api/v1/streams/st_x/view", project_service.WS_KIND_STREAM_VIEW},
+		{"/api/v1/agent-instances/inst_x/stream", project_service.WS_KIND_AGENT_STREAM},
+		{"/api/v1/shells/sh_x/stream", project_service.WS_KIND_SHELL},
+		{"/api/v1/tool-activity/stream", project_service.WS_KIND_TOOL},
+	}
+	with_key := []contracts.HTTP_Header{{name = "Upgrade", value = "websocket"}, {name = "Sec-WebSocket-Key", value = "dGhlIHNhbXBsZSBub25jZQ=="}}
+	alice := hub_test_user_headers(&graph, "alice")
+	// No Sec-WebSocket-Key on the cookie probes: an authenticated request stops at a
+	// route-specific refusal (missing key, experiment off, not found) instead of upgrading.
+	cookie := []contracts.HTTP_Header{{name = "Upgrade", value = "websocket"}, alice[0]}
+
+	dispatch :: proc(t: ^testing.T, graph: ^app.App_Graph, hub_sock, browser: net.TCP_Socket, path, query: string, headers: []contracts.HTTP_Header) -> string {
+		req := api_http.Request{method = "GET", path = path, query = query, request_id = "req_ws_routes", remote_addr = "192.0.2.41", headers = headers}
+		matched := api_http.router_dispatch_long_lived(&graph.router, req, hub_sock, .Upgrade)
+		testing.expectf(t, matched, "%s is an upgrade route", path)
+		testing.expect(t, !budget.scope_active(), "the scope is closed after the upgrade probe")
+		if !matched do return ""
+		buf: [2048]u8
+		n, _ := net.recv_tcp(browser, buf[:])
+		return strings.clone(string(buf[:n]))
+	}
+
+	for route in routes {
+		// Invalid ticket: 401, metered (no unmetered count), auth_failed for its kind.
+		rejected := metrics.with(project_service.fleet_metrics.ws_connections_total, route.kind, "auth_failed")
+		rejected_before := metrics.counter_value(rejected)
+		before := sync.atomic_load(&graph.budgets.unmetered_seen)
+		reply := dispatch(t, &graph, hub_sock, browser, route.path, "device_id=tab&epoch=1&ticket=uwst_expired", with_key)
+		testing.expectf(t, strings.has_prefix(reply, "HTTP/1.1 401"), "%s: invalid ticket is refused with 401, got %q", route.path, reply)
+		testing.expectf(t, strings.contains(reply, "websocket ticket is invalid or expired"), "%s: refusal names the ticket, got %q", route.path, reply)
+		testing.expectf(t, sync.atomic_load(&graph.budgets.unmetered_seen) == before, "%s: invalid ticket counted as unmetered", route.path)
+		testing.expectf(t, metrics.counter_value(rejected) - rejected_before == 1, "%s: auth_failed counted once for kind %s", route.path, route.kind)
+
+		// No credential at all: 401 and metered.
+		before = sync.atomic_load(&graph.budgets.unmetered_seen)
+		reply = dispatch(t, &graph, hub_sock, browser, route.path, "device_id=tab&epoch=1", with_key)
+		testing.expectf(t, strings.has_prefix(reply, "HTTP/1.1 401"), "%s: anonymous upgrade is refused with 401, got %q", route.path, reply)
+		testing.expectf(t, sync.atomic_load(&graph.budgets.unmetered_seen) == before, "%s: anonymous upgrade counted as unmetered", route.path)
+
+		// Session cookie naming another account: 409 account_mismatch.
+		reply = dispatch(t, &graph, hub_sock, browser, route.path, "device_id=tab&epoch=1&expected_user=bob", cookie)
+		testing.expectf(t, strings.has_prefix(reply, "HTTP/1.1 409") && strings.contains(reply, "signed-in account changed"), "%s: expected_user mismatch is refused, got %q", route.path, reply)
+
+		// Session cookie for the signed-in account: authenticated (past 401/account_mismatch).
+		reply = dispatch(t, &graph, hub_sock, browser, route.path, "device_id=tab&epoch=1&expected_user=alice", cookie)
+		testing.expectf(t, strings.has_prefix(reply, "HTTP/1.1 4") && !strings.has_prefix(reply, "HTTP/1.1 401") && !strings.contains(reply, "signed-in account changed"), "%s: cookie + matching expected_user authenticates, got %q", route.path, reply)
+	}
 }

@@ -11,6 +11,7 @@ import agent_service "odin_test:hub/service/agent"
 import auth_service "odin_test:hub/service/auth"
 import live "odin_test:lib/tool_live"
 import events "odin_test:hub/service/events"
+import project_service "odin_test:hub/service/project"
 import ws "odin_test:lib/ws"
 import budget "odin_test:lib/budget"
 
@@ -21,23 +22,17 @@ tool_stream_error :: proc(h: ^Agent_Handlers, client: net.TCP_Socket, code, mess
     data, _ := json.marshal(struct {type, code, message: string}{"error", code, message}, allocator = context.temp_allocator)
     _ = agent_service.tool_stream_write(h.agents, client, string(data))
 }
-// Dedicated JSON stream; uses the existing single-use user WS ticket mechanism.
+// Dedicated JSON stream; session cookie or single-use ticket (user_ws_authenticate_with).
 tool_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
     h := (^Agent_Handlers)(ctx)
-    auth: contracts.Auth_Context
-    if ticket := query_value(req.query, "ticket"); ticket != "" {
-        c, ok := user_ws_ticket_store_consume(h.ws_tickets, ticket)
-        if !ok {
-            write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "invalid websocket ticket"), req.request_id))
-            return
-        }
-        auth = c
-    } else {
-        c, ok, resp := require_auth(h.auth, req)
-        if !ok { write_stream_error(client, resp); return }
-        auth = c
+    auth, auth_ok, auth_resp := user_ws_authenticate_with(h.ws_tickets, h.auth, req)
+    if !auth_ok {
+        project_service.ws_track_rejected(project_service.WS_KIND_TOOL, "auth_failed")
+        write_stream_error(client, auth_resp)
+        return
     }
     if auth.user_id == "" || !contracts.is_user_auth(auth) {
+        project_service.ws_track_rejected(project_service.WS_KIND_TOOL, "auth_failed")
         write_stream_error(client, respond_error(domain.domain_error(.Forbidden, "user authentication required"), req.request_id))
         return
     }

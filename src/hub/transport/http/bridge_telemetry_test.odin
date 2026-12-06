@@ -175,6 +175,11 @@ test_telemetry_window_decode_and_hub_gate :: proc(t: ^testing.T) {
 	_, too_long := bridge_telemetry_decode(strings.concatenate({text, padding}, context.temp_allocator), completed_at)
 	_, unknown := bridge_telemetry_decode(fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"activity.tasks_completed","count":1,"sum":1,"min":1,"max":1}}]}}`, start), completed_at)
 	testing.expect(t, !early && !expired && !too_long && !unknown)
+	// A newer bridge's metric names are skipped; the known rows are kept.
+	newer, newer_ok := bridge_telemetry_decode(fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"recall.future_count","count":1,"sum":1,"min":1,"max":1}},{{"metric":"recall.hint_fired_count","count":2,"sum":2,"min":1,"max":1}}]}}`, start), completed_at)
+	testing.expect(t, newer_ok && len(newer.rows) == 1 && newer.rows[0].metric == "recall.hint_fired_count")
+	_, only_unknown := bridge_telemetry_decode(fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[{{"metric":"recall.future_count","count":1,"sum":1,"min":1,"max":1}}]}}`, start), completed_at)
+	testing.expect(t, !only_unknown, "a window of unknown names only is not stored")
 	conn: project_service.Bridge_Runtime_Connection
 	testing.expect(t, !bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "off connection drops the batch before parsing")
 	// A stale in-memory flag must not override the durable gate.

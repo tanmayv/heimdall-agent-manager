@@ -215,3 +215,48 @@ test('shared detector loads once without polling and supports explicit refresh',
   await act(async () => { await latest.refresh(); });
   assert.equal(targets.length, 2, 'explicit refresh still reloads status');
 }));
+
+test('REQ-NODOWNGRADE-2: Manage flow delegates Update to onUpdate, passes Hub target version otherwise, and suppresses stale downgrade rows', async () => ui(async ({ render, dom, store }: any) => {
+  const { default: ThisMachineCard } = await import('../src/ui/components/settings/ThisMachineCard.tsx');
+  let bridgesPayload: any[] = [{ bridge_id: 'brg_owned', status: 'online', version: '0.5.127', latest_version: '0.5.128', update_available: true, update_artifact_available: true }];
+  globalThis.fetch = (async () => Response.json({ data: { bridges: bridgesPayload } })) as typeof fetch;
+  const localVersioned = { ...own, version: '0.5.127' };
+  const delegated: string[] = [];
+  const { manager, runs } = createManager({
+    list: async () => ({ ok: true, profiles: [localVersioned] }),
+    getStatus: async () => localVersioned,
+  });
+  const find = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLButtonElement | null;
+
+  // 1. Inside Settings > Bridges (onUpdate provided), Manage -> Update delegates to BridgesPanel's version modal.
+  await render(React.createElement(ThisMachineCard, { manager, onUpdate: (id: string) => delegated.push(id) }));
+  await act(async () => { find('settings-this-machine-manage-btn')!.click(); });
+  const manageUpdate = find('setup-machine-update-btn');
+  assert.ok(manageUpdate, 'upgrade v0.5.127 -> v0.5.128 offers update');
+  await act(async () => { manageUpdate!.click(); });
+  assert.deepEqual(delegated, ['brg_owned']);
+  assert.deepEqual(runs, [], 'local GitHub /releases/latest updater is not run when BridgesPanel modal handler is present');
+
+  // 2. Standalone fallback (no onUpdate, e.g. /setup): passes the Hub's target version ('0.5.128') to manager.run.
+  // Remount so the Manage flow opened in step 1 does not carry over.
+  await render(null);
+  await render(React.createElement(ThisMachineCard, { manager }));
+  await act(async () => { find('settings-this-machine-manage-btn')!.click(); });
+  await act(async () => { find('setup-machine-update-btn')!.click(); });
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].kind, 'update');
+  assert.equal(runs[0].options.version, '0.5.128', 'update carries the Hub target version');
+
+  // 3. Stale Hub row advertising an older release (0.5.107 < local 0.5.127) never shows Update.
+  //    Clear step 2's still-running mocked update first, then reopen Manage.
+  await render(null);
+  session.resetDesktopBridgeSessionForTests();
+  await render(React.createElement(ThisMachineCard, { manager }));
+  await act(async () => { find('settings-this-machine-manage-btn')!.click(); });
+  bridgesPayload = [{ bridge_id: 'brg_owned', status: 'online', version: '0.5.107', latest_version: '0.5.107', update_available: true, update_artifact_available: true }];
+  await act(async () => { store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Bridges', id: 'LIST' }])); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  assert.equal(find('setup-machine-update-btn'), null, 'stale older latest_version is suppressed');
+  assert.match(dom.window.document.body.textContent || '', /Up to date/);
+  assert.equal(find('setup-machine-version')?.textContent, 'v0.5.127', 'shows the installed version, not the stale Hub row');
+}));
