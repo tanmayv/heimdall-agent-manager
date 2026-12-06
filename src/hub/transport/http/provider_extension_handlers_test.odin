@@ -1815,11 +1815,13 @@ r2_provider_status_reports_acp_runtime_kind :: proc(t: ^testing.T) {
 	// G9: the runtime's wire protocol, so the UI labels an app-server runtime from data.
 	testing.expect_value(t, protocols["claude"], "acp")
 	testing.expect_value(t, protocols["codex"], "codex_app_server")
-	testing.expect_value(t, protocols["antigravity"], "null")
+	testing.expect_value(t, protocols["antigravity"], "acp")
+	testing.expect_value(t, protocols["pi"], "null")
 	testing.expect_value(t, kinds["claude"], "adapter")
 	testing.expect_value(t, kinds["copilot"], "system")
 	testing.expect_value(t, kinds["opencode"], "system")
-	testing.expect_value(t, kinds["antigravity"], "null")
+	testing.expect_value(t, kinds["antigravity"], "system")
+	testing.expect_value(t, kinds["pi"], "null")
 }
 
 // A gate Re-check that joins the user's own install never fails it as lost.

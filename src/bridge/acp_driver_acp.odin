@@ -25,8 +25,10 @@ acp_runtime_configure :: proc(r: ^ACP_Runtime, category, value, failure: string)
         acp_runtime_ready(r)
         return
     }
-    bound := r.descriptor.model_category if category == "model" else r.descriptor.permission_category
-    id, ok := acp_config_selection(r.d.config_json, bound, value)
+    id: string
+    ok: bool
+    if category == "model" do id, ok = acp_config_model_selection(r.d.config_json, r.descriptor, value)
+    else do id, ok = acp_config_selection(r.d.config_json, r.descriptor.permission_category, value)
     defer delete(id)
     if !ok { acp_runtime_error(r, failure); return }
     acp_runtime_replace(&r.d.phase, category)
@@ -129,16 +131,17 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         meta, _ := obj["_meta"].(json.Object)
         steering, _ := meta["steering"].(json.Object)
         supported, _ := steering["supported"].(json.Boolean); r.d.steering_supported = bool(supported)
-        if r.recovering {
-            if !r.load_session { acp_runtime_error(r, "acp_pipe_lost"); return }
-            r.d.replay_only = true; acp_runtime_replace(&r.d.phase, "load")
-            raw, _ := json.marshal(struct{sessionId, cwd: string, mcpServers: []string}{r.session, r.run_dir, {}}, allocator = context.temp_allocator)
-            acp_runtime_request(r, "session/load", string(raw))
-        } else {
-            if !acp_runtime_bootstrap_supported(r) { acp_runtime_error(r, "acp_bootstrap_unsupported"); return }
-            acp_runtime_replace(&r.d.phase, "new")
-            acp_runtime_request(r, "session/new", acp_runtime_session_params(r))
+        if r.recovering && !r.load_session { acp_runtime_error(r, "acp_pipe_lost"); return }
+        if !r.recovering && !acp_runtime_bootstrap_supported(r) { acp_runtime_error(r, "acp_bootstrap_unsupported"); return }
+        if method := acp_driver_acp_env_auth_method(r, obj); method != "" {
+            acp_runtime_replace(&r.d.phase, "authenticate")
+            raw, _ := json.marshal(struct{methodId: string}{method}, allocator = context.temp_allocator)
+            acp_runtime_request(r, "authenticate", string(raw))
+            return
         }
+        acp_driver_acp_open_session(r)
+    case "authenticate":
+        acp_driver_acp_open_session(r)
     case "new", "load":
         if r.d.phase == "new" {
             session, _ := obj["sessionId"].(json.String)
@@ -152,8 +155,11 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
     case "model", "mode":
         category := r.d.phase
         value := r.model if category == "model" else r.mode
-        bound := r.descriptor.model_category if category == "model" else r.descriptor.permission_category
-        id, selected := acp_config_selection(result.result_json, bound, value, selected = true); delete(id)
+        id: string
+        selected: bool
+        if category == "model" do id, selected = acp_config_model_selection(result.result_json, r.descriptor, value, selected = true)
+        else do id, selected = acp_config_selection(result.result_json, r.descriptor.permission_category, value, selected = true)
+        delete(id)
         if !selected { acp_runtime_error(r, "acp_model_unavailable" if category == "model" else "acp_permission_mode_unsupported"); return }
         acp_runtime_replace(&r.d.config_json, result.result_json)
         if category == "model" { acp_runtime_configure(r, "mode", r.mode, "acp_permission_mode_unsupported") }
@@ -171,6 +177,42 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         acp_runtime_turn_idle(r)
         acp_runtime_drain(r)
     }
+}
+
+// After initialize (and any authenticate): load the saved session when
+// recovering, else open a new one.
+acp_driver_acp_open_session :: proc(r: ^ACP_Runtime) {
+    if r.recovering {
+        r.d.replay_only = true; acp_runtime_replace(&r.d.phase, "load")
+        raw, _ := json.marshal(struct{sessionId, cwd: string, mcpServers: []string}{r.session, r.run_dir, {}}, allocator = context.temp_allocator)
+        acp_runtime_request(r, "session/load", string(raw))
+    } else {
+        acp_runtime_replace(&r.d.phase, "new")
+        acp_runtime_request(r, "session/new", acp_runtime_session_params(r))
+    }
+}
+
+// The auth method to request explicitly: the profile's auth_method when the
+// descriptor lists it as environment-backed and the agent advertises it in
+// initialize authMethods; "" otherwise (cached CLI credentials apply).
+acp_driver_acp_env_auth_method :: proc(r: ^ACP_Runtime, initialize: json.Object) -> string {
+    if len(r.descriptor.env_auth_methods) == 0 do return ""
+    pp, perr := profile_lookup(r.provider, r.profile)
+    if perr != .None do return ""
+    return acp_env_auth_method(r.descriptor, pp.config.auth_method, initialize)
+}
+
+acp_env_auth_method :: proc(d: contracts.ACP_Provider_Descriptor, selected: string, initialize: json.Object) -> string {
+    if selected == "" do return ""
+    listed := false
+    for method in d.env_auth_methods do if method == selected do listed = true
+    if !listed do return ""
+    methods, _ := initialize["authMethods"].(json.Array)
+    for item in methods {
+        method, _ := item.(json.Object)
+        if id, _ := method["id"].(json.String); string(id) == selected do return selected
+    }
+    return ""
 }
 
 acp_driver_acp_notification :: proc(r: ^ACP_Runtime, method, params: string) {
@@ -252,6 +294,7 @@ acp_driver_acp_probe :: proc(c: ^ACP_RPC_Client, p: ^ACP_Adapter_Probe) -> bool 
 acp_driver_acp_rpc_role :: proc(method: string) -> ACP_RPC_Role {
     switch method {
     case "initialize": return .Initialize
+    case "authenticate": return .Config
     case "session/new": return .New
     case "session/load": return .Load
     case "session/set_config_option": return .Config
@@ -275,7 +318,7 @@ acp_driver_acp_cancel_timeout :: proc(method: string) -> i64 {
 
 acp_driver_acp_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
     switch d.phase {
-    case "initialize", "new", "load", "model", "mode", "ready", "prompt":
+    case "initialize", "authenticate", "new", "load", "model", "mode", "ready", "prompt":
     case: return false
     }
     switch d.error {

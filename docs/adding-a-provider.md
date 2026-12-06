@@ -122,8 +122,9 @@ Pick the smallest kind that fits. Most providers need only data.
 | **PTY + hooks** | A terminal UI whose plugin/hook system Heimdall can use | Data, plus one small `Hook_Adapter` and an `extensions/<provider>/` bundle | Antigravity (`agy`) |
 | **New wire protocol** | The CLI has its own non-ACP JSON-RPC server | Data, plus one `ACP_Protocol_Driver` | Codex (`codex app-server`, `Codex_App_Server`) |
 
-The kinds combine. Claude and Codex are PTY + hooks providers that also offer ACP, so their catalog
-`transports` is `["pty","acp"]`. Kiro and OpenCode are ACP-only (`'["acp"]'`).
+The kinds combine. Claude, Codex and Antigravity (`agy acp`, agy >= 1.5.0) are PTY + hooks providers
+that also offer ACP, so their catalog `transports` is `["pty","acp"]`. Kiro and OpenCode are ACP-only
+(`'["acp"]'`).
 
 ## 3. Step-by-step recipe
 
@@ -234,6 +235,15 @@ open an ACP initialize/session probe and read the model config options. Other pr
 `Codex_App_Server`, `Pi_Rpc`, `Copilot_Rpc`, `Agy_Models`) are fixed CLI recipes in the same function.
 Until discovery is verified, list only an agent-default model in the catalog (Kiro and OpenCode list
 `default`).
+
+**Shared PTY/ACP models and env-backed auth.** When the CLI's own model list (used by PTY `--model`)
+combines model and effort (`gemini-4-neon-high`) but its ACP session splits them into a `model` option and a
+level option, set `model_level_category` (Antigravity: `thought_level`): a catalog id that is not an
+advertised model value then selects `<model>` and `<level>`, and both must be current after the set. When a
+profile can choose an auth method whose credentials come from the environment, list it in
+`env_auth_methods` (Antigravity: `gemini-api-key`, `agent-platform`); the runtime sends ACP `authenticate`
+with it before opening a session, only if the agent advertises it. Browser sign-in methods are never
+requested; they rely on cached CLI credentials.
 
 ### 3.3 PTY kinds: the catalog recipe and key data
 

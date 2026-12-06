@@ -137,7 +137,9 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "antigravity", display_name = "Antigravity",
 		program_names = {"antigravity", "agy"},
 		log_sym = .antigravity, binary = "agy",
-		version_format = .Raw, // `agy --version` output format not verified
+		// `agy --version` prints only the version ("1.2.16\n", verified on
+		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
+		version_format = .Bare,
 		// No profile field sets it; extension detection reads it.
 		config_dir_env = "GEMINI_CONFIG_DIR", config_dir_default = ".gemini",
 		config_file = "hooks.json",
@@ -152,7 +154,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		extension = .Antigravity_Plugin, extension_dir = "antigravity",
 		model_probe = .Agy_Models,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
-		auth_guidance = "Google OAuth: token at ~/.gemini/antigravity-cli/antigravity-oauth-token",
+		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host (works over SSH; Google OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
 	},
 	{
 		provider = "pi", display_name = "Pi",

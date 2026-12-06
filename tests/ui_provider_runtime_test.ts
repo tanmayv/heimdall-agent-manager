@@ -500,6 +500,29 @@ test('OpenCode is detect-only and exposes no PTY transport', async () => {
   } finally { await h.cleanup(); }
 });
 
+test('Antigravity offers ACP beside its default PTY as a detect-only system CLI', async () => {
+  // Before the Hub's ACP descriptor reaches this row, PTY is the only choice.
+  const ptyOnly = normalizeProviderRuntime({ transports: ['pty'], default_transport: 'pty', effective_transport: 'pty', acp_adapter: null });
+  const runtime = normalizeProviderRuntime({ transports: ['pty', 'acp'], default_transport: 'pty', effective_transport: 'pty', acp_adapter: {
+    ...adapter, provider: 'antigravity', profile: 'antigravity', runtime_kind: 'system', node_version: null,
+    version: '1.2.16', installed: false, state: 'outdated', error: null,
+  } });
+  assert.equal(runtime.effective_transport, 'pty');
+  const h = await browser();
+  try {
+    const legacy = row({ provider: 'antigravity', profile_id: 'antigravity', display_name: 'Antigravity', acp_runtime_kind: null, ...ptyOnly });
+    await h.render(React.createElement(ProviderRuntimeControl, { setup: setup({ providers: [legacy] }), status: legacy, onChange() {} }));
+    assert.deepEqual(Array.from(h.doc.querySelectorAll('select option')).map(option => (option as HTMLOptionElement).value), ['pty']);
+    const status = row({ provider: 'antigravity', profile_id: 'antigravity', display_name: 'Antigravity', acp_runtime_kind: 'system', acp_protocol: 'acp', ...runtime });
+    await h.render(React.createElement(ProviderRuntimeControl, { setup: setup({ providers: [status] }), status, onChange() {} }));
+    const select = h.doc.querySelector('select')!;
+    assert.equal(select.value, 'pty');
+    assert.deepEqual(Array.from(select.querySelectorAll('option')).map(option => (option as HTMLOptionElement).value), ['pty', 'acp']);
+    assert.equal(h.doc.querySelector('[data-debug-id="providers-acp-install-antigravity"]')?.textContent, 'Re-check');
+    assert.doesNotMatch(h.doc.body.textContent || '', /Node|Install adapter|Install runtime/);
+  } finally { await h.cleanup(); }
+});
+
 test('Codex app-server is an opt-in system runtime with PTY reset and Re-check', async () => {
   const runtime = normalizeProviderRuntime({ transports: ['pty', 'acp'], default_transport: 'pty', effective_transport: 'pty', acp_adapter: {
     ...adapter, provider: 'codex', profile: 'codex', runtime_kind: 'system', protocol: 'codex_app_server', version: '0.162.0', node_version: null,

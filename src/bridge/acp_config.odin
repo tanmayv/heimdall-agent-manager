@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/json"
 import "core:strings"
+import contracts "odin_test:contracts"
 
 acp_option_has_value :: proc(options: json.Array, wanted: string) -> bool {
     for item in options {
@@ -36,6 +37,27 @@ acp_config_selection :: proc(raw, category, value: string, selected := false) ->
     }
     if count != 1 || !matches do return "", false
     return strings.clone(id), true
+}
+
+// The model option's configId for a catalog model id: an exact advertised
+// value, or (descriptor model_level_category) "<model>-<level>" whose <model>
+// is advertised. The combined id is sent as the value and the agent splits it.
+// Before the set only <model> is checked, since the level choices advertised
+// belong to the current model; once selected, the agent must report both
+// <model> and <level> as current values.
+acp_config_model_selection :: proc(raw: string, d: contracts.ACP_Provider_Descriptor, value: string, selected := false) -> (string, bool) {
+    if id, ok := acp_config_selection(raw, d.model_category, value, selected); ok do return id, true
+    if d.model_level_category == "" do return "", false
+    cut := strings.last_index_byte(value, '-')
+    if cut <= 0 || cut == len(value) - 1 do return "", false
+    id, ok := acp_config_selection(raw, d.model_category, value[:cut], selected)
+    if !ok do return "", false
+    if selected {
+        level, level_ok := acp_config_selection(raw, d.model_level_category, value[cut+1:], true)
+        delete(level)
+        if !level_ok { delete(id); return "", false }
+    }
+    return id, true
 }
 
 // Profile inventories use the same category and exact value IDs as selection.

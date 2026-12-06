@@ -946,6 +946,7 @@ MIGRATION_344_EXTENSION_VERSION_SYNC :: #load("migrations/344_extension_version_
 MIGRATION_345_EXTENSION_VERSION_SYNC :: #load("migrations/345_extension_version_sync_0_5_133.sql", string)
 
 MIGRATION_346_COPILOT_ACP_NO_AUTO_UPDATE :: #load("migrations/346_copilot_acp_no_auto_update.sql", string)
+MIGRATION_347_ANTIGRAVITY_ACP_TRANSPORT :: #load("migrations/347_antigravity_acp_transport.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1346,6 +1347,7 @@ migration_order :: [?]string {
 	"344_extension_version_sync_0_5_132.sql",
 	"345_extension_version_sync_0_5_133.sql",
 	"346_copilot_acp_no_auto_update.sql",
+	"347_antigravity_acp_transport.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1992,6 +1994,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "347_antigravity_acp_transport.sql" do return strings.clone(MIGRATION_347_ANTIGRAVITY_ACP_TRANSPORT)
 	if name == "346_copilot_acp_no_auto_update.sql" do return strings.clone(MIGRATION_346_COPILOT_ACP_NO_AUTO_UPDATE)
 	if name == "345_extension_version_sync_0_5_133.sql" do return strings.clone(MIGRATION_345_EXTENSION_VERSION_SYNC)
 	if name == "344_extension_version_sync_0_5_132.sql" do return strings.clone(MIGRATION_344_EXTENSION_VERSION_SYNC)

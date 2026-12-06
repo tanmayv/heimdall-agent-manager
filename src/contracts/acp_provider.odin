@@ -62,6 +62,18 @@ ACP_Provider_Descriptor :: struct {
     bootstrap_filename: string,
     permission_policy: ACP_Permission_Policy,
     model_category, permission_category, ask_mode, yolo_mode: string,
+    // ACP only. When set, a catalog model id "<model>-<level>" that is not
+    // itself an advertised model value selects advertised model <model> with
+    // <level> on the option of this category (set as the one combined value,
+    // which the agent splits). Lets one CLI-wide model list serve both a PTY
+    // `--model` and an ACP session whose options split model and level.
+    model_level_category: string,
+    // ACP only. Auth method ids (a subset of the provider's
+    // profile_auth_methods) whose credentials come from the child environment.
+    // When the profile selects one and the agent advertises it, the runtime
+    // sends `authenticate` before opening a session. Interactive methods
+    // (browser OAuth) are never requested; they rely on cached CLI credentials.
+    env_auth_methods: []string,
     legacy: ACP_Legacy_Runtime, // Adapter only; zero when there is none
     superseded: ACP_Superseded_Revision, // zero when there is none
 }
@@ -131,11 +143,47 @@ ACP_OPENCODE_DESCRIPTOR :: ACP_Provider_Descriptor{
     permission_policy = .Once_Only, model_category = "model",
 }
 
+// Antigravity is detect-only: `agy acp` (agy >= 1.5.0) is the CLI's own ACP v1
+// stdio server ("Antigravity ACP Server"); the PTY transport stays the default.
+// Evidence: https://antigravity.google/docs/ide/extensions/acp/ and third-party
+// wire probes of agy 1.5.2-1.5.14 (openclaw/acpx#1039, charliek/craze#153,
+// openclaw/openclaw#213281). Not yet verified by Heimdall against a live
+// agy >= 1.5.0 (the test bridge has agy 1.2.16, which has no `acp`):
+//   - configOptions: `model` (category model; base ids such as gemini-4-neon),
+//     `thinking_level` (category thought_level) and `mode` (default,
+//     accept-edits, auto, plan). set_config_option on `model` accepts a
+//     suffixed `agy models` id (gemini-4-neon-high) and splits it, which
+//     model_level_category relies on so the PTY catalog ids work over ACP.
+//   - Tool approval arrives as session/request_permission (Allow/Deny), so the
+//     bridge enforces ask/yolo per request (Once_Only) and leaves `mode` at the
+//     agent's default; `auto` is not documented as approve-all.
+//   - promptCapabilities.embeddedContext is true, so the bootstrap file is
+//     embedded and no resource_link fallback is needed.
+//   - A signed-in CLI needs no `authenticate`; without credentials session/new
+//     fails with -32000 (acp_auth_required). gemini-api-key reads
+//     GEMINI_API_KEY and agent-platform GOOGLE_CLOUD_PROJECT/LOCATION from the
+//     child env (profile fields), so those two are requested explicitly.
+//   - A question may arrive as an `ask_question` tool call rather than a
+//     permission request; it is shown as ordinary tool activity.
+// Models are discovered with `agy models` (the registry's Agy_Models probe),
+// shared with the PTY transport, not via an ACP session probe. system_os: the
+// official CLI installers cover macOS, Linux and Windows
+// (https://antigravity.google/download/).
+ACP_ANTIGRAVITY_DESCRIPTOR :: ACP_Provider_Descriptor{
+    protocol = .ACP, provider = "antigravity", id = "antigravity-acp", display_name = "Antigravity", revision = 1, launch = .System,
+    pkg = {"agy", "1.5.0", ""}, system_os = {"linux", "darwin", "windows"},
+    command = "agy", args = {"acp"}, protocol_version = 1,
+    bootstrap_filename = "AGENTS.md",
+    permission_policy = .Once_Only, model_category = "model",
+    model_level_category = "thought_level",
+    env_auth_methods = {"gemini-api-key", "agent-platform"},
+}
+
 // Persistent backing storage is required: returning a descriptor copied from
 // a constant slice literal leaves its nested env/argv slices on the caller's
 // stack in Odin. Descriptors returned by lookup retain these immutable arrays.
 @(private)
-acp_provider_descriptors := [?]ACP_Provider_Descriptor{ACP_CLAUDE_DESCRIPTOR, ACP_COPILOT_DESCRIPTOR, ACP_KIRO_DESCRIPTOR, ACP_CODEX_DESCRIPTOR, ACP_OPENCODE_DESCRIPTOR}
+acp_provider_descriptors := [?]ACP_Provider_Descriptor{ACP_CLAUDE_DESCRIPTOR, ACP_COPILOT_DESCRIPTOR, ACP_KIRO_DESCRIPTOR, ACP_CODEX_DESCRIPTOR, ACP_OPENCODE_DESCRIPTOR, ACP_ANTIGRAVITY_DESCRIPTOR}
 
 acp_provider_descriptor :: proc(provider: string) -> (ACP_Provider_Descriptor, bool) {
     for d in acp_provider_descriptors do if d.provider == provider do return d, true
@@ -165,6 +213,14 @@ acp_descriptor_shape_valid :: proc(d: ACP_Provider_Descriptor) -> bool {
     if d.protocol != .ACP && d.protocol != .Codex_App_Server do return false
     // Discovery opens an ACP session, whatever launches the runtime.
     if d.discover_models_via_acp && d.protocol != .ACP do return false
+    if (d.model_level_category != "" || len(d.env_auth_methods) != 0) && d.protocol != .ACP do return false
+    if d.model_level_category == d.model_category do return false
+    for method, i in d.env_auth_methods {
+        offered := false
+        for profile_method in provider.profile_auth_methods do if profile_method == method do offered = true
+        if !offered do return false
+        for previous in d.env_auth_methods[:i] do if previous == method do return false
+    }
     if d.superseded.revision != 0 && (d.superseded.revision != d.revision - 1 || !acp_env_pairs_valid(d.superseded.env)) do return false
     if d.legacy != {} && (d.launch != .Adapter || d.legacy.id == "" || d.legacy.revision < 1 || !exact_adapter_version(d.legacy.version) ||
        d.legacy.root == "" || strings.has_prefix(d.legacy.root, "/") || strings.contains(d.legacy.root, "..")) { return false }

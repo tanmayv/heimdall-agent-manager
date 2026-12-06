@@ -1,6 +1,7 @@
 package contracts
 
 import "core:testing"
+import "core:strings"
 
 @(test)
 acp_descriptor_once_only_policy_is_independent_of_session_modes :: proc(t: ^testing.T) {
@@ -271,4 +272,38 @@ acp_descriptor_legacy_runtime_is_descriptor_data :: proc(t: ^testing.T) {
     testing.expect(t, !acp_descriptor_shape_valid(discovering))
     testing.expect_value(t, ACP_PROTOCOL_NAMES[.ACP], "acp")
     testing.expect_value(t, ACP_PROTOCOL_NAMES[.Codex_App_Server], "codex_app_server")
+}
+
+@(test)
+acp_antigravity_system_descriptor_recipe_and_version_floor :: proc(t: ^testing.T) {
+    d, known := acp_provider_descriptor("antigravity")
+    testing.expect(t, known && d.launch == .System && d.protocol == .ACP && acp_descriptor_shape_valid(d))
+    testing.expect(t, d.id == "antigravity-acp" && d.command == "agy" && len(d.args) == 1 && d.args[0] == "acp" && d.pkg.version == "1.5.0")
+    for os in ([]string{"linux", "darwin", "windows"}) do testing.expect(t, acp_descriptor_system_os_supported(d, os))
+    testing.expect(t, d.permission_policy == .Once_Only && d.agent_default_model == "" && !d.discover_models_via_acp)
+    p, _ := provider_descriptor("antigravity")
+    testing.expect(t, p.version_format == .Bare && provider_min_version(p) == "1.5.0")
+    testing.expect(t, strings.contains(p.auth_guidance, "agy acp --login"))
+    for version in ([]string{"1.5.0", "1.5.16", "1.10.0", "2.0.0"}) do testing.expectf(t, acp_descriptor_cli_version_accepted(d, version), "rejected %s", version)
+    for version in ([]string{"1.4.9", "1.2.16", "1.5", ""}) do testing.expectf(t, !acp_descriptor_cli_version_accepted(d, version), "accepted %s", version)
+    raw :: `{"command":"agy","args":["acp"],"env":{},"protocol_version":1,"adapter_package":"agy","adapter_version":"1.5.0"}`
+    testing.expect(t, acp_provider_recipe_valid("antigravity", raw))
+    testing.expect(t, !acp_provider_recipe_valid("opencode", raw))
+    testing.expect(t, !acp_provider_recipe_valid("antigravity", `{"command":"agy","args":["acp","--dangerously-skip-permissions"],"env":{},"protocol_version":1,"adapter_package":"agy","adapter_version":"1.5.0"}`))
+}
+
+@(test)
+acp_descriptor_model_level_and_env_auth_shape :: proc(t: ^testing.T) {
+    d := ACP_ANTIGRAVITY_DESCRIPTOR
+    unknown := d; unknown.env_auth_methods = {"gemini-api-key", "made-up"}
+    testing.expect(t, !acp_descriptor_shape_valid(unknown))
+    duplicate := d; duplicate.env_auth_methods = {"gemini-api-key", "gemini-api-key"}
+    testing.expect(t, !acp_descriptor_shape_valid(duplicate))
+    same := d; same.model_level_category = d.model_category
+    testing.expect(t, !acp_descriptor_shape_valid(same))
+    // Providers without profile auth methods cannot list any.
+    opencode := ACP_OPENCODE_DESCRIPTOR; opencode.env_auth_methods = {"gemini-api-key"}
+    testing.expect(t, !acp_descriptor_shape_valid(opencode))
+    codex := ACP_CODEX_DESCRIPTOR; codex.model_level_category = "thought_level"
+    testing.expect(t, !acp_descriptor_shape_valid(codex))
 }

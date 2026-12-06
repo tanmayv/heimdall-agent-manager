@@ -398,3 +398,55 @@ test_copilot_catalog_recipe_drops_forced_auto_update :: proc(t: ^testing.T) {
  derived, derived_err := provider.catalog_etag(&service); defer delete(derived)
  testing.expectf(t, stored_err.code == .None && derived_err.code == .None && stored == derived, "stored %s derived %s", stored, derived)
 }
+
+// 338 only adds the opt-in ACP transport: PTY stays the default, every other
+// catalog field and model is unchanged, and saved settings and running
+// instances keep their transport.
+@(test)
+test_antigravity_catalog_adds_acp_and_keeps_pty_default :: proc(t: ^testing.T) {
+ conn, opened, _ := open(":memory:")
+ if !testing.expect(t, opened) do return
+ defer close(&conn)
+ migrated, err := run_migrations(&conn, stop_before="347_antigravity_acp_transport.sql")
+ if !testing.expect(t, migrated, err.message) do return
+ impl: Provider_Repo_SQLite
+ repo := new_provider_repository(&impl, &conn)
+ before, found, before_err := iface.provider_catalog_get(&repo,"antigravity")
+ if !testing.expect(t,found && before_err.code==.None) do return
+ defer domain.provider_catalog_entry_destroy(before)
+ testing.expect(t,before.transports_json==`["pty"]` && before.default_transport=="pty" && before.acp_recipe_json=="")
+ testing.expect(t,exec(&conn,"INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('agy_upgrade','owner','','');"))
+ testing.expect(t,exec(&conn,"INSERT INTO bridge_provider_settings(bridge_id,profile_id,provider,enabled,updated_at,transport) VALUES('agy_upgrade','antigravity','antigravity',1,'','pty');"))
+ testing.expect(t,exec(&conn,"INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,provider,runtime_status,runtime_transport,created_at,updated_at) VALUES('agy_existing','owner','agent','agy_upgrade','antigravity','running','pty','','');"))
+ migrated,err=run_migrations(&conn)
+ if !testing.expect(t,migrated,err.message) do return
+ entry, exists, entry_err := iface.provider_catalog_get(&repo,"antigravity")
+ if !testing.expect(t,exists && entry_err.code==.None) do return
+ defer domain.provider_catalog_entry_destroy(entry)
+ testing.expect(t,entry.transports_json==`["pty","acp"]` && entry.default_transport=="pty")
+ testing.expect(t,contracts.acp_provider_recipe_valid("antigravity",entry.acp_recipe_json))
+ same := entry
+ same.transports_json=before.transports_json;same.default_transport=before.default_transport;same.acp_recipe_json=before.acp_recipe_json
+ old_entries:=make([dynamic]domain.Provider_Catalog_Entry,context.temp_allocator);append(&old_entries,before)
+ new_entries:=make([dynamic]domain.Provider_Catalog_Entry,context.temp_allocator);append(&new_entries,same)
+ old_body:=provider.catalog_body_json(old_entries);defer delete(old_body)
+ new_body:=provider.catalog_body_json(new_entries);defer delete(new_body)
+ testing.expect_value(t,new_body,old_body)
+ settings,settings_err:=iface.bridge_provider_setting_list(&repo,"agy_upgrade")
+ defer domain.bridge_provider_settings_destroy(settings)
+ testing.expect(t,settings_err.code==.None && len(settings)==1 && settings[0].transport=="pty")
+ stored,stored_err:=iface.provider_catalog_etag(&repo);defer delete(stored)
+ service:=provider.Provider_Service{repo=&repo}
+ derived,derived_err:=provider.catalog_etag(&service);defer delete(derived)
+ testing.expect(t,stored_err.code==.None && derived_err.code==.None && stored==derived)
+ embedded:=migration_sql("347_antigravity_acp_transport.sql","");defer delete(embedded)
+ disk:=migration_sql("347_antigravity_acp_transport.sql","src/hub/repository/sqlite/migrations");defer delete(disk)
+ testing.expect_value(t,embedded,disk)
+ agent_impl:Agent_Repo_SQLite
+ agents:=new_agent_repository(&agent_impl,&conn)
+ inst,inst_found,inst_err:=iface.agent_get_instance(&agents,"agy_existing")
+ defer domain.agent_instance_destroy(&inst)
+ testing.expect(t,inst_found && inst_err.code==.None && inst.runtime_transport=="pty")
+ migrated,err=run_migrations(&conn)
+ testing.expect(t,migrated,err.message)
+}
