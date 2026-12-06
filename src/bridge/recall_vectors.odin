@@ -214,16 +214,36 @@ bridge_recall_embedding_worker :: proc() {
 	}
 }
 
+// Downloads and verifies the selected model's public weights once per process
+// when no vector batch will. Never waits: a running query or batch owns the
+// runtime, and an earlier failure keeps its one-minute retry delay (prepare).
+bridge_embedding_provision_idle :: proc(rt: ^Bridge_Embedding_Runtime, mu: ^sync.Mutex, dir: string,
+	model: contracts.Bridge_Embedding_Model, prepare := bridge_embedding_prepare) -> (attempted: bool) {
+	if model.id == "" || sync.atomic_load(&bridge_embedding_vault_gate.foreground) != 0 || !sync.mutex_try_lock(mu) do return false
+	defer sync.mutex_unlock(mu)
+	if rt.model.id == model.id do return false // already prepared; status re-verifies the file
+	_ = prepare(rt, dir, model)
+	return true
+}
+
 bridge_recall_embed_run :: proc() {
 	dir := bridge_embedding_dir()
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	cfg.tier, cfg.model = model.tier, model.id
 	state := &bridge_task_chain_search_state
 	sync.rw_mutex_lock(&state.mutex)
-	admitted := !state.vault_locked && state.index.db != nil
-	if admitted do admitted = recall_index_set_model(&state.index, model.sha256) && state.index.vector_pending
+	open := !state.vault_locked && state.index.db != nil
+	admitted := open && recall_index_set_model(&state.index, model.sha256) && state.index.vector_pending
 	sync.rw_mutex_unlock(&state.mutex)
-	if !admitted || model.id == "" || (cfg.idle_only && !bridge_auto_update_quiet()) do return
+	if model.id == "" || (cfg.idle_only && !bridge_auto_update_quiet()) do return
+	if open && !admitted {
+		// Nothing to embed (an empty or fully cached index) never asks for a
+		// worker, so the weights would wait for the first query and Settings
+		// would show Downloading until then. Provision them now.
+		_ = bridge_embedding_provision_idle(&bridge_embedding_runtime, &bridge_embedding_mu, bridge_embedding_dir(), model)
+		return
+	}
+	if !admitted do return
 
 	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
 	if admission.epoch == 0 do return
