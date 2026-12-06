@@ -552,6 +552,9 @@ Recording only reads frames, so it works while a person holds control.
   time until the next one (the last lasts until stop), each read at a 1000
   fps time base, then `libx264` (`-preset veryfast -crf 28`, no B-frames,
   `-fps_mode vfr`, `+faststart`; `libopenh264` when ffmpeg has no libx264),
+  with a bitrate cap of three quarters of 40 MiB spread over the capture
+  (`-maxrate`, at most 8 Mbit/s; about 420 kbit/s for ten minutes), so every
+  capture the limits allow fits the reply,
   scaled and padded to the first frame's size in `yuv420p`. The video starts
   with the first frame and lasts exactly as long as the capture, to the
   millisecond. Chromium sends frames only when the page changes, so a still
@@ -566,11 +569,16 @@ Recording only reads frames, so it works while a person holds control.
   capture stops (even with no new frames) and `stop` still returns the video
   of exactly that length, reporting `stopped_early: max_seconds`. Frames are
   capped at 512 MiB on disk (`disk`); a failed frame write ends the capture
-  (`write_failed`). An MP4 over 40 MiB is refused (`too_large`). Encoding is
-  killed after five minutes.
+  (`write_failed`). Encoding is killed after five minutes. An MP4 that still
+  comes out over 40 MiB is not sent back: the bridge moves it to
+  `recordings/kept/<session id>-<ms>.mp4` and replies with its `path`;
+  `ham-ctl` copies it to `--out` (removing the kept copy) or, without
+  `--out`, prints that path and says the bridge removes it when it restarts.
 - **Cleanup.** Stop removes the frames directory whatever the outcome. A
   session that ends while recording discards its recording, and the bridge
-  removes the whole `recordings/` directory when it starts.
+  removes the whole `recordings/` directory, kept videos included, when it
+  starts. A tab the bridge lists but has not attached to yet answers
+  `not_ready`.
 - **ham-ctl.** `record stop` writes the MP4 to `--out` or
   `$TMPDIR/ham-browser-<id>-<ms>.mp4` and prints path, size, duration and
   frames. `--artifact` uploads it as an artifact of kind `video`
@@ -694,7 +702,9 @@ ctl side, `main.test_browser_argv_parses_commands`,
 
 Recording: `main.test_browser_record_concat_list_keeps_durations`,
 `main.test_browser_record_jpeg_size_and_limits`,
-`main.test_browser_record_add_frames_and_limits` and
+`main.test_browser_record_add_frames_and_limits`,
+`main.test_browser_record_bitrate_cap_fits_every_capture`,
+`main.test_browser_record_keep_moves_large_video` and
 `main.test_browser_record_start_stop_rules` (bridge, no browser or ffmpeg).
 `main.test_browser_record_real_chromium` needs `HEIMDALL_TEST_CHROMIUM` and
 `ffmpeg` and `ffprobe` on `PATH`: it records a moving page with no viewer

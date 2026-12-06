@@ -205,4 +205,24 @@ test_browser_record_writes_mp4 :: proc(t: ^testing.T) {
 	testing.expect(t, result.upload_path == "" && strings.contains(result.stderr, "not uploaded") && strings.contains(result.stderr, out) && strings.contains(result.stdout, out), result.stderr)
 	info, stat_err := os.stat(out, context.temp_allocator)
 	testing.expect(t, stat_err == nil && info.size == i64(len(big)), "the large video stays at --out")
+
+	// Too large for the reply: the Bridge kept it on this machine and sent its path.
+	kept_reply :: proc(path: string) -> string {
+		return strings.concatenate({`{"path":"`, path, `","bytes":52428800,"frames":9,"width":1280,"height":800,"duration_ms":600000,"stopped_early":"max_seconds","title":"Feed"}`})
+	}
+	kept := fmt.tprintf("%s/kept.mp4", dir)
+	testing.expect(t, os.write_entire_file(kept, transmute([]byte)mp4) == nil)
+	plain_req, _ := ctl_browser_parse({"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID})
+	result = ctl_browser_recording(plain_req, kept_reply(kept))
+	testing.expect_value(t, result.exit_code, 0)
+	testing.expect(t, strings.has_prefix(result.stdout, kept) && strings.contains(result.stderr, "too large to pass back") && strings.contains(result.stderr, "--max-seconds limit"), result.stderr)
+	testing.expect(t, os.exists(kept), "without --out the kept file is the result")
+	// With --out it is copied there and the Bridge's copy removed; --artifact refuses it.
+	moved := fmt.tprintf("%s/moved.mp4", dir)
+	out_req, _ := ctl_browser_parse({"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--out", moved, "--artifact"})
+	result = ctl_browser_recording(out_req, kept_reply(kept))
+	testing.expect_value(t, result.exit_code, 1)
+	copied, copied_err := os.read_entire_file(moved, context.temp_allocator)
+	testing.expect(t, copied_err == nil && string(copied) == mp4 && !os.exists(kept), "copied to --out")
+	testing.expect(t, result.upload_path == "" && strings.contains(result.stderr, "not uploaded") && strings.contains(result.stderr, moved), result.stderr)
 }

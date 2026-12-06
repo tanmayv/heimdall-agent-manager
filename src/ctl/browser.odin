@@ -343,38 +343,62 @@ ctl_browser_screenshot :: proc(req: Ctl_Browser_Request, data: string) -> (resul
 // artifact unless it is over the artifact limit, in which case the file stays
 // where it was written and the command says so (exit 1).
 ctl_browser_recording :: proc(req: Ctl_Browser_Request, data: string) -> (result: Ctl_Browser_Result) {
-	video: struct {data, stopped_early, url, title: string, bytes, frames, width, height: int, duration_ms: i64}
-	if json.unmarshal_string(data, &video, allocator = context.temp_allocator) != nil || video.data == "" {
+	// data: the base64 MP4; or, for a video too large for the reply, path:
+	// where the Bridge (on this machine) kept it.
+	video: struct {data, path, stopped_early, url, title: string, bytes, frames, width, height: int, duration_ms: i64}
+	if json.unmarshal_string(data, &video, allocator = context.temp_allocator) != nil || (video.data == "" && video.path == "") {
 		result.stderr, result.exit_code = "ham-ctl browser record stop: the Bridge returned no video\n", 1
 		return
 	}
-	mp4, decode_err := base64.decode(video.data, allocator = context.temp_allocator)
-	if decode_err != nil {
-		result.stderr, result.exit_code = "ham-ctl browser record stop: the video is not valid base64\n", 1
-		return
-	}
+	mp4: []byte
 	path := req.out if req.out != "" else ctl_browser_default_path(req.params.session_id, "mp4")
-	if write_err := os.write_entire_file(path, mp4); write_err != nil {
-		result.stderr, result.exit_code = fmt.tprintf("ham-ctl browser record stop: cannot write %s: %v\n", path, write_err), 1
-		return
+	if video.data != "" {
+		decode_err: base64.Error
+		mp4, decode_err = base64.decode(video.data, allocator = context.temp_allocator)
+		if decode_err != nil {
+			result.stderr, result.exit_code = "ham-ctl browser record stop: the video is not valid base64\n", 1
+			return
+		}
+	} else if req.out == "" {
+		path = video.path
+	} else {
+		read_err: os.Error
+		if mp4, read_err = os.read_entire_file(video.path, context.temp_allocator); read_err != nil {
+			result.stderr, result.exit_code = fmt.tprintf("ham-ctl browser record stop: cannot read the kept video %s: %v\n", video.path, read_err), 1
+			return
+		}
 	}
+	if mp4 != nil {
+		if write_err := os.write_entire_file(path, mp4); write_err != nil {
+			result.stderr, result.exit_code = fmt.tprintf("ham-ctl browser record stop: cannot write %s: %v\n", path, write_err), 1
+			return
+		}
+		if video.data == "" do _ = os.remove(video.path)
+	}
+	size := len(mp4) if video.data != "" else video.bytes
 	seconds := f64(video.duration_ms) / 1000
 	if req.json_out {
 		encoded, _ := json.marshal(struct {path, url, title, stopped_early: string, width, height, frames, bytes: int, duration_seconds: f64}{
-			path, video.url, video.title, video.stopped_early, video.width, video.height, video.frames, len(mp4), seconds}, allocator = context.temp_allocator)
+			path, video.url, video.title, video.stopped_early, video.width, video.height, video.frames, size, seconds}, allocator = context.temp_allocator)
 		result.stdout = strings.concatenate({string(encoded), "\n"}, context.temp_allocator)
 	} else {
-		result.stdout = fmt.tprintf("%s  (%dx%d, %.1f s, %d frames, %d bytes)\n", path, video.width, video.height, seconds, video.frames, len(mp4))
+		result.stdout = fmt.tprintf("%s  (%dx%d, %.1f s, %d frames, %d bytes)\n", path, video.width, video.height, seconds, video.frames, size)
 	}
+	if mp4 == nil {
+		// Copy it with --out to keep it: the Bridge removes kept videos when it restarts.
+		result.stderr = fmt.tprintf("ham-ctl browser record stop: the video is %.1f MiB, too large to pass back, so the Bridge kept it at %s until it restarts; copy it somewhere to keep it\n", f64(size) / (1024 * 1024), path)
+	}
+	early := ""
 	switch video.stopped_early {
-	case "max_seconds": result.stderr = "ham-ctl browser record stop: the recording reached its --max-seconds limit before stop\n"
-	case "disk": result.stderr = "ham-ctl browser record stop: the recording reached the Bridge's disk limit before stop\n"
-	case "write_failed": result.stderr = "ham-ctl browser record stop: the Bridge could not write more frames; the video ends there\n"
+	case "max_seconds": early = "ham-ctl browser record stop: the recording reached its --max-seconds limit before stop\n"
+	case "disk": early = "ham-ctl browser record stop: the recording reached the Bridge's disk limit before stop\n"
+	case "write_failed": early = "ham-ctl browser record stop: the Bridge could not write more frames; the video ends there\n"
 	}
+	result.stderr = strings.concatenate({early, result.stderr}, context.temp_allocator)
 	if !req.artifact do return
-	if size_err := ctl_artifact_content_size_error(len(mp4)); size_err != "" {
+	if size_err := ctl_artifact_content_size_error(size); size_err != "" {
 		result.stderr = fmt.tprintf("%sham-ctl browser record stop: not uploaded: the video is %.1f MiB, over the %s artifact limit. It stays at %s; record a shorter stretch to upload it.\n",
-			result.stderr, f64(len(mp4)) / (1024 * 1024), contracts.ARTIFACT_MAX_CONTENT_LABEL, path)
+			result.stderr, f64(size) / (1024 * 1024), contracts.ARTIFACT_MAX_CONTENT_LABEL, path)
 		result.exit_code = 1
 		return
 	}

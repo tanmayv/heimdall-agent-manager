@@ -37,7 +37,15 @@ BROWSER_RECORD_MAX_PER_BRIDGE :: 2
 // 100-200 KiB a frame, so this holds several minutes of constant motion.
 BROWSER_RECORD_MAX_DISK :: 512 * 1024 * 1024
 // The MP4 goes back to ham-ctl base64 in one local reply (64 MiB line cap).
+// The encoder's bitrate is capped from the capture's length so that every
+// capture the limits allow fits (browser_record_max_kbps); a video that still
+// comes out larger is kept on disk and its path returned instead.
 BROWSER_RECORD_MAX_OUTPUT :: 40 * 1024 * 1024
+// Videos too large for the reply, beside the frames under recordings/.
+BROWSER_RECORD_KEPT_DIR :: "kept"
+// Bitrate cap bounds, in kbit/s. The floor is only reached past ten minutes.
+BROWSER_RECORD_MIN_KBPS :: 150
+BROWSER_RECORD_MAX_KBPS :: 8000
 BROWSER_RECORD_ENCODE_TIMEOUT :: 5 * time.Minute
 BROWSER_RECORD_DIR :: "recordings"
 // H.264 encoders in order of preference; the second is a fallback for ffmpeg
@@ -140,9 +148,14 @@ browser_record_start :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Call
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	s := browser_find_locked(p.session_id)
-	if !browser_agent_visible_locked(s, caller) || s.cdp_profile == "" {
+	if !browser_agent_visible_locked(s, caller) {
 		delete(encoder, runtime.heap_allocator())
 		return "", "not_found", "no such browser session (see `ham-ctl browser tabs`)"
+	}
+	if s.cdp_profile == "" {
+		// Listed, but its worker has not reached the browser yet.
+		delete(encoder, runtime.heap_allocator())
+		return "", "not_ready", "this tab is not ready to record yet; try again in a moment"
 	}
 	if s.recording != nil {
 		delete(encoder, runtime.heap_allocator())
@@ -178,7 +191,8 @@ browser_record_start :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Call
 }
 
 Browser_Record_Result :: struct {
-	data: string, // Base64 MP4.
+	data: string, // Base64 MP4, or "" when the video was too large for the reply:
+	path: string, // then it is kept here, on the bridge's disk.
 	bytes, frames, width, height: int,
 	duration_ms: i64,
 	stopped_early: string, // A BROWSER_RECORD_STOPPED_* reason, or "".
@@ -210,9 +224,11 @@ browser_record_stop :: proc(p: Browser_Agent_Params, caller: Browser_Agent_Calle
 	if r.stopped == "" do end_ms = i64(min(time.tick_since(r.started), r.limit) / time.Millisecond)
 	if len(r.offsets) == 0 do return "", "no_frames", "the tab showed no frames while recording"
 	mp4: []byte
-	if mp4, code, message = browser_record_encode(r, end_ms); code != "" do return
+	kept: string
+	size: int
+	if mp4, kept, size, code, message = browser_record_encode(r, end_ms); code != "" do return
 	result := Browser_Record_Result{
-		data = base64.encode(mp4), bytes = len(mp4), frames = len(r.offsets),
+		data = base64.encode(mp4) if kept == "" else "", path = kept, bytes = size, frames = len(r.offsets),
 		width = browser_record_even(r.width), height = browser_record_even(r.height),
 		duration_ms = end_ms, stopped_early = r.stopped, url = url, title = title,
 	}
@@ -355,48 +371,88 @@ browser_record_concat_list :: proc(offsets: []i64, end_ms: i64, allocator := con
 	return strings.to_string(b)
 }
 
-browser_record_ffmpeg_args :: proc(encoder, codec, list, out: string, width, height: int, allocator := context.temp_allocator) -> []string {
+// The bitrate cap for a capture of duration_ms: BROWSER_RECORD_MAX_OUTPUT
+// spread over the video with a quarter left for the container and the rate
+// control overshooting, bounded by BROWSER_RECORD_MIN/MAX_KBPS. 600 s gets
+// about 420 kbit/s, plenty for a screen at 1280x800.
+browser_record_max_kbps :: proc(duration_ms: i64) -> int {
+	ms := max(duration_ms, 1000)
+	kbps := i64(BROWSER_RECORD_MAX_OUTPUT) * 8 * 3 / 4 / ms // bits per ms = kbit/s
+	return int(clamp(kbps, BROWSER_RECORD_MIN_KBPS, BROWSER_RECORD_MAX_KBPS))
+}
+
+browser_record_ffmpeg_args :: proc(encoder, codec, list, out: string, width, height, max_kbps: int, allocator := context.temp_allocator) -> []string {
 	w, h := browser_record_even(width), browser_record_even(height)
 	filter := fmt.aprintf("scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,format=yuv420p", w, h, w, h, allocator = allocator)
 	args := make([dynamic]string, allocator)
 	append(&args, encoder, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 		"-f", "concat", "-safe", "0", "-i", list,
 		"-vf", filter, "-fps_mode", "vfr", "-c:v", codec)
-	if codec == "libx264" do append(&args, "-preset", "veryfast", "-crf", "28")
+	rate := fmt.aprintf("%dk", max_kbps, allocator = allocator)
+	if codec == "libx264" {
+		// Quality target crf 28, never above the cap.
+		append(&args, "-preset", "veryfast", "-crf", "28", "-maxrate", rate, "-bufsize", fmt.aprintf("%dk", 2 * max_kbps, allocator = allocator))
+	} else {
+		append(&args, "-b:v", rate)
+	}
 	// No B-frames: with them the MP4 edit list misstates the duration of a
 	// variable frame rate video.
 	append(&args, "-bf", "0", "-video_track_timescale", "1000", "-movflags", "+faststart", out)
 	return args[:]
 }
 
-// Encodes r's frames into an MP4 and returns its bytes (heap; the reply
-// arena of the local call frees nothing, so allocate from context).
-browser_record_encode :: proc(r: ^Browser_Recording, end_ms: i64) -> (mp4: []byte, code, message: string) {
+// Encodes r's frames into an MP4 and returns its bytes (from context; the
+// local call's arena), or, when it is over BROWSER_RECORD_MAX_OUTPUT, moves it
+// to recordings/kept/ (which the stop's cleanup leaves alone and the bridge
+// clears at startup) and returns that path. size is the MP4's size either way.
+browser_record_encode :: proc(r: ^Browser_Recording, end_ms: i64) -> (mp4: []byte, kept: string, size: int, code, message: string) {
 	list_path := strings.concatenate({r.dir, "/frames.ffconcat"}, context.temp_allocator)
 	out_path := strings.concatenate({r.dir, "/recording.mp4"}, context.temp_allocator)
 	log_path := strings.concatenate({r.dir, "/ffmpeg.log"}, context.temp_allocator)
 	list := browser_record_concat_list(r.offsets[:], end_ms, context.temp_allocator)
 	if err := os.write_entire_file(list_path, transmute([]byte)list); err != nil {
-		return nil, "encode_failed", "could not write the frame list"
+		return nil, "", 0, "encode_failed", "could not write the frame list"
 	}
 	width, height := r.width, r.height
 	if width <= 0 || height <= 0 do width, height = contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT
 	detail := ""
 	for codec in BROWSER_RECORD_ENCODERS {
 		ok: bool
-		ok, detail = browser_record_run(browser_record_ffmpeg_args(r.encoder, codec, list_path, out_path, width, height), log_path)
+		ok, detail = browser_record_run(browser_record_ffmpeg_args(r.encoder, codec, list_path, out_path, width, height, browser_record_max_kbps(end_ms)), log_path)
 		if ok do break
 		// Only a missing encoder is worth another try.
-		if !strings.contains(detail, codec) do return nil, "encode_failed", fmt.tprintf("ffmpeg failed: %s", detail)
+		if !strings.contains(detail, codec) do return nil, "", 0, "encode_failed", fmt.tprintf("ffmpeg failed: %s", detail)
 	}
 	info, stat_err := os.stat(out_path, context.temp_allocator)
-	if stat_err != nil || info.size <= 0 do return nil, "encode_failed", fmt.tprintf("ffmpeg made no video: %s", detail)
-	if info.size > BROWSER_RECORD_MAX_OUTPUT {
-		return nil, "too_large", fmt.tprintf("the video is %d MiB, more than the %d MiB a recording may be; record a shorter stretch", info.size / (1024 * 1024), BROWSER_RECORD_MAX_OUTPUT / (1024 * 1024))
+	if stat_err != nil || info.size <= 0 do return nil, "", 0, "encode_failed", fmt.tprintf("ffmpeg made no video: %s", detail)
+	size = int(info.size)
+	if size > BROWSER_RECORD_MAX_OUTPUT {
+		kept, code, message = browser_record_keep(r.dir, out_path)
+		return nil, kept, size, code, message
 	}
 	data, read_err := os.read_entire_file(out_path, context.allocator)
-	if read_err != nil do return nil, "encode_failed", "could not read the encoded video"
-	return data, "", ""
+	if read_err != nil do return nil, "", 0, "encode_failed", "could not read the encoded video"
+	return data, "", size, "", ""
+}
+
+// Moves a finished video out of a recording's directory (dir, which stop
+// removes) to <recordings>/kept/<session>-<ms>.mp4 and returns that path.
+browser_record_keep :: proc(dir, video: string) -> (kept, code, message: string) {
+	root: string
+	{
+		context.allocator = context.temp_allocator
+		root = filepath.dir(dir)
+	}
+	kept_dir := strings.concatenate({root, "/", BROWSER_RECORD_KEPT_DIR}, context.temp_allocator)
+	if err := os.make_directory_all(kept_dir); err != nil && !os.is_dir(kept_dir) {
+		return "", "encode_failed", "the video is too large to return and could not be kept"
+	}
+	session := filepath.base(dir)
+	kept = fmt.aprintf("%s/%s-%d.mp4", kept_dir, session, time.now()._nsec / 1_000_000)
+	if err := os.rename(video, kept); err != nil {
+		return "", "encode_failed", "the video is too large to return and could not be kept"
+	}
+	return kept, "", ""
 }
 
 // Runs ffmpeg with its stderr in log_path, killing it after

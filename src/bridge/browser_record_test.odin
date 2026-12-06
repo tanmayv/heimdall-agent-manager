@@ -39,11 +39,48 @@ test_browser_record_concat_list_keeps_durations :: proc(t: ^testing.T) {
 	testing.expect_value(t, list, want)
 	// A frame at the very end still lasts a millisecond.
 	testing.expect(t, strings.contains(browser_record_concat_list([]i64{0, 500}, 500), "file 'f000001.jpg'\noption framerate 1000\nduration 0.001\n"))
-	args := browser_record_ffmpeg_args("/bin/ffmpeg", "libx264", "/r/list", "/r/out.mp4", 1279, 801)
+	args := browser_record_ffmpeg_args("/bin/ffmpeg", "libx264", "/r/list", "/r/out.mp4", 1279, 801, 4000)
 	joined := strings.join(args, " ")
 	testing.expect(t, strings.contains(joined, "-f concat -safe 0 -i /r/list") && strings.contains(joined, "scale=1278:800:") &&
-		strings.contains(joined, "-fps_mode vfr -c:v libx264 -preset veryfast") && strings.contains(joined, "-bf 0") && strings.has_suffix(joined, "+faststart /r/out.mp4"), joined)
-	testing.expect(t, !strings.contains(strings.join(browser_record_ffmpeg_args("ff", "libopenh264", "l", "o", 2, 2), " "), "-preset"), "x264 options only for libx264")
+		strings.contains(joined, "-fps_mode vfr -c:v libx264 -preset veryfast -crf 28 -maxrate 4000k -bufsize 8000k") && strings.contains(joined, "-bf 0") && strings.has_suffix(joined, "+faststart /r/out.mp4"), joined)
+	openh264 := strings.join(browser_record_ffmpeg_args("ff", "libopenh264", "l", "o", 2, 2, 420), " ")
+	testing.expect(t, !strings.contains(openh264, "-preset") && strings.contains(openh264, "-b:v 420k"), openh264)
+}
+
+@(test)
+test_browser_record_bitrate_cap_fits_every_capture :: proc(t: ^testing.T) {
+	// The cap times the length, with the MP4's overhead, stays under the reply
+	// limit for every length the limits allow.
+	for seconds in ([]i64{1, 5, 30, 42, 120, 300, 599, 600}) {
+		kbps := browser_record_max_kbps(seconds * 1000)
+		testing.expect(t, kbps >= BROWSER_RECORD_MIN_KBPS && kbps <= BROWSER_RECORD_MAX_KBPS, "bounded")
+		budget := i64(kbps) * 1000 / 8 * seconds
+		testing.expectf(t, budget <= i64(BROWSER_RECORD_MAX_OUTPUT) * 3 / 4 + 1000, "%d s at %d kbit/s is %d bytes", seconds, kbps, budget)
+	}
+	testing.expect_value(t, browser_record_max_kbps(600_000), 419)
+	testing.expect_value(t, browser_record_max_kbps(10_000), BROWSER_RECORD_MAX_KBPS)
+	testing.expect_value(t, browser_record_max_kbps(0), BROWSER_RECORD_MAX_KBPS)
+}
+
+@(test)
+test_browser_record_keep_moves_large_video :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root, root_err := os.make_directory_temp("", "ham-record-keep-*", context.temp_allocator)
+	if !testing.expect(t, root_err == nil) do return
+	defer _ = os.remove_all(root)
+	dir := fmt.tprintf("%s/%s/bs_keep", root, BROWSER_RECORD_DIR)
+	testing.expect(t, os.make_directory_all(dir) == nil)
+	video := fmt.tprintf("%s/recording.mp4", dir)
+	testing.expect(t, os.write_entire_file(video, transmute([]byte)string("mp4")) == nil)
+	kept, code, _ := browser_record_keep(dir, video)
+	testing.expect_value(t, code, "")
+	testing.expect(t, strings.has_prefix(kept, fmt.tprintf("%s/%s/%s/bs_keep-", root, BROWSER_RECORD_DIR, BROWSER_RECORD_KEPT_DIR)) && strings.has_suffix(kept, ".mp4"), kept)
+	testing.expect(t, os.exists(kept) && !os.exists(video), "moved out of the frames dir")
+	// Stop's cleanup of the frames dir leaves it; startup cleanup removes it.
+	testing.expect(t, os.remove_all(dir) == nil)
+	testing.expect(t, os.exists(kept))
+	browser_record_remove_all(fmt.tprintf("%s/profile", root))
+	testing.expect(t, !os.exists(kept), "startup removes kept videos")
 }
 
 @(test)
@@ -162,6 +199,15 @@ test_browser_record_start_stop_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, start(ids[0], seconds = 601), "bad_request")
 	testing.expect_value(t, start("40000000000000000000000000000004"), "not_found")
 	testing.expect_value(t, start(ids[0], caller = {owner = "owner_2", instance = "inst_a", run_count = 1}), "not_found")
+	// Listed but not yet attached to the browser.
+	sync.mutex_lock(&browser_mu)
+	saved := browser_sessions[0].cdp_profile
+	browser_sessions[0].cdp_profile = ""
+	sync.mutex_unlock(&browser_mu)
+	testing.expect_value(t, start(ids[0]), "not_ready")
+	sync.mutex_lock(&browser_mu)
+	browser_sessions[0].cdp_profile = saved
+	sync.mutex_unlock(&browser_mu)
 	testing.expect_value(t, start(ids[0]), "")
 	testing.expect_value(t, start(ids[0]), "busy")
 	testing.expect_value(t, start(ids[1], seconds = 1), "")

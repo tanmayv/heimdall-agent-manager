@@ -53,6 +53,8 @@ ham-ctl browser screenshot <id> --out /tmp/page.png
   arrive only when the page changes, so a still page makes a small video.
   Videos over the 15 MiB artifact limit are not uploaded: the MP4 stays at the
   printed path and the command exits 1; record a shorter stretch to upload.
+  A rare video too large to pass back stays on the bridge's disk until it
+  restarts; pass `--out` to copy it somewhere lasting.
 
 ## Raw CDP and Playwright
 
