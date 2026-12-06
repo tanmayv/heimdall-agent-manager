@@ -87,12 +87,13 @@ try {
   await wait(() => window.fixture.captions.includes('Ready.'));
   await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
   await page.context().grantPermissions(['clipboard-read'], { origin });
+  await q('voice-call-options-btn').click();
   await q('voice-copy-diagnostics').click();
   await q('conversation-call-strip').getByText('Voice diagnostics copied', { exact: true }).waitFor();
   assert.match(await evaluate(() => navigator.clipboard.readText()), /call[.]phase .*"to":"listening"/);
-  await q('voice-call-command-hint').getByText('Say “Computer mute”, “Computer unmute”, or “Computer end call”.',
-    { exact: true }).waitFor();
-  await fits('conversation-call-strip', 'button, [data-debug-id="voice-call-command-hint"]');
+  // Voice-command hints now appear only now and then, in the waveform's place.
+  await q('voice-call-command-hint').waitFor({ state: 'attached' });
+  await fits('conversation-call-strip', 'button');
   const idleWaveform = () => q('voice-playback-waveform').evaluate(canvas => {
     const context = canvas.getContext('2d');
     const { width, height } = canvas;
