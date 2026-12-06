@@ -78,7 +78,8 @@ export async function seed({ api, record, user = '', fetchImpl = fetch, log = co
     if (state.seeded[f.key]) { skip(f.key, 'recorded'); continue; }
     const hit = memories.find((m) => m.title === f.title);
     if (hit) { state.seeded[f.key] = hit.memory_id; save(); skip(f.key, 'exists'); continue; }
-    const id = (await call('POST', '/api/v1/memories', { type: f.type, title: f.title, body: f.body })).data.memory_id;
+    // A local hub has no projects yet, and a memory without one must be global.
+    const id = (await call('POST', '/api/v1/memories', { type: f.type, title: f.title, body: f.body, scope: 'global' })).data.memory_id;
     // Approval is the normal human step; the seeding user is that human here.
     await call('POST', `/api/v1/memories/${encodeURIComponent(id)}/approve`, {});
     done(f.key, id);

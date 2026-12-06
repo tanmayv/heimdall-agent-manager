@@ -21,6 +21,9 @@
 #   --build MODE                nix | odin | none (default nix)
 #   --bin-dir DIR               take ham-bridge/ham-ctl/ham-pty-host from DIR
 #   --pty-host-bin PATH         ham-pty-host to run agents with (default: built, else PATH)
+#   --browser-binary PATH       Chromium for the shared browser ([bridge] browser_binary);
+#                               an isolated home does not see ~/.cache/ms-playwright.
+#                               Recorded and reused on restart; --browser-binary auto clears it
 #   --shared-home               run providers with your real HOME (see "Provider home")
 #   --isolated-home             the default for a new instance on Linux (macOS: opt
 #                               in, not yet verified there); refused for an instance
@@ -75,7 +78,7 @@ usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURC
 
 CMD="${1:-help}"; [ $# -gt 0 ] && shift
 NAME=default HUB_URL="" HUB_NAME="" PORT="" EP_PORT="" AUTO=0 APPROVE_URL="" APPROVER_KEY="" APPROVE_USER="" APPROVAL_BASE_URL=""
-BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" PTY_BIN="" HOME_MODE="" PROVIDERS="" PURGE_HOME=0
+BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" PTY_BIN="" HOME_MODE="" PROVIDERS="" PURGE_HOME=0 BROWSER_BIN=""
 # Captured before anything can change HOME: the developer's real home, which seeds
 # an isolated provider home and stays the directory picker's root.
 REAL_HOME="$HOME"
@@ -92,6 +95,7 @@ while [ $# -gt 0 ]; do
     --build) BUILD="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; BUILD=none; shift 2 ;;
     --pty-host-bin) PTY_BIN="$2"; shift 2 ;;
+    --browser-binary) BROWSER_BIN="$2"; shift 2 ;;
     --shared-home) HOME_MODE=0; shift ;;
     --isolated-home) HOME_MODE=1; shift ;;
     --providers) PROVIDERS="$2"; shift 2 ;;
@@ -154,6 +158,11 @@ resolve() {
     lr_log "WARN: --isolated-home on macOS is not verified yet (Keychain sign-ins); use --shared-home if providers or enroll misbehave"
   fi
   PROVIDERS="${PROVIDERS:-$(lr_env_get "$ENV_FILE" PROVIDERS)}"
+  BROWSER_BIN="${BROWSER_BIN:-$(lr_env_get "$ENV_FILE" BROWSER_BINARY)}"
+  [ "$BROWSER_BIN" = auto ] && BROWSER_BIN=""
+  if [ -n "$BROWSER_BIN" ]; then
+    [[ "$BROWSER_BIN" = /* ]] && [ -x "$BROWSER_BIN" ] || lr_die "--browser-binary must be an absolute path to an executable"
+  fi
   PROVIDERS="${PROVIDERS:-claude,codex,gemini,pi,git}"
   ISO_ENV=()
   if [ "$ISOLATED" = 1 ]; then
@@ -179,9 +188,10 @@ prepare() {
   fi
   lr_env_write "$ENV_FILE" "KIND=bridge" "NAME=$NAME" "HUB_URL=$HUB_URL" "HUB_NAME=$HUB_NAME" \
     "BRIDGE_PORT=$PORT" "APPROVAL_BASE_URL=$APPROVAL_BASE_URL" "LOCAL_ENDPOINT_PORT=$EP_PORT" "CONFIG=$CFG" "TOKEN_FILE=$TOKEN" "CHECKOUT=$LR_ROOT" \
-    "BIN_DIR=${BIN_DIR:-$DIR/bin}" "ISOLATED_HOME=$ISOLATED" "PROVIDERS=$PROVIDERS" "HOME_DIR=$([ "$ISOLATED" = 1 ] && echo "$PHOME" || echo "$REAL_HOME")"
+    "BIN_DIR=${BIN_DIR:-$DIR/bin}" "ISOLATED_HOME=$ISOLATED" "PROVIDERS=$PROVIDERS" "BROWSER_BINARY=$BROWSER_BIN" "HOME_DIR=$([ "$ISOLATED" = 1 ] && echo "$PHOME" || echo "$REAL_HOME")"
   local fs_args=()
   [ "$ISOLATED" = 1 ] && fs_args=(--fs-root "$REAL_HOME")
+  [ -n "$BROWSER_BIN" ] && fs_args+=(--browser-binary "$BROWSER_BIN")
   node "$LR_HELPERS/bridge-config.mjs" --template "$LR_ROOT/config.toml" --out "$CFG" \
     --dir "$DIR" --hub-url "$HUB_URL" --port "$PORT" --name "$NAME" ${fs_args[@]+"${fs_args[@]}"}
   if [ "$ISOLATED" = 1 ] && [ ! -f "$PHOME/.heimdall-home-manifest.json" ]; then

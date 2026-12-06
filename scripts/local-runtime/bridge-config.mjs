@@ -3,7 +3,7 @@
 //
 //   node scripts/local-runtime/bridge-config.mjs --template config.toml --out <cfg>
 //        --dir <instance-dir> --hub-url <url> --port <bridge-port> --name <instance>
-//        [--fs-root <abs-path>]
+//        [--fs-root <abs-path>] [--browser-binary <abs-path>]
 //
 // Starts from the repo's config.toml and rewrites every path and endpoint the
 // bridge persists to so it points inside <instance-dir> and at <hub-url>. Keys the
@@ -12,11 +12,14 @@
 // dropped: a local bridge federates with nothing. Shared by local-bridge.sh/.ps1.
 // --fs-root pins [bridge].fs_root (the directory picker's sandbox, which defaults to
 // $HOME): an isolated-home instance passes the real HOME so its projects stay visible.
+// --browser-binary sets [bridge].browser_binary (the shared browser's Chromium). An
+// isolated-home bridge cannot see ~/.cache/ms-playwright of the real HOME, so it
+// needs the binary named explicitly when no Chromium is on PATH.
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
-export function renderBridgeConfig(template, { dir, hubUrl, port, name, existing = '', fsRoot = '' }) {
+export function renderBridgeConfig(template, { dir, hubUrl, port, name, existing = '', fsRoot = '', browserBinary = '' }) {
   const d = dir.replace(/\\/g, '/').replace(/\/+$/, '');
   const enrolledId = (existing.match(/^daemon_id\s*=\s*"([^"]*)"/m) || [])[1];
   const values = {
@@ -31,6 +34,10 @@ export function renderBridgeConfig(template, { dir, hubUrl, port, name, existing
     'ctl.daemon_url': `"${hubUrl}"`,
   };
   if (fsRoot) values['bridge.fs_root'] = JSON.stringify(fsRoot.replace(/\\/g, '/'));
+  // Keys the template need not carry: written right under the first [bridge]
+  // header, and any template line for the same key is dropped.
+  const added = {};
+  if (browserBinary) added['bridge.browser_binary'] = JSON.stringify(browserBinary.replace(/\\/g, '/'));
   const seen = new Set();
   const out = [];
   let section = '';
@@ -41,12 +48,19 @@ export function renderBridgeConfig(template, { dir, hubUrl, port, name, existing
       inPeer = line.trim() === '[[peer]]';
       section = header[1];
       if (inPeer) continue;
+      if (section === 'bridge' && !seen.has('[bridge]')) {
+        seen.add('[bridge]');
+        out.push(line);
+        for (const [key, value] of Object.entries(added)) out.push(`${key.slice('bridge.'.length)} = ${value}`);
+        continue;
+      }
     }
     if (inPeer) continue;
     // The template ships fs_root commented out; enable it when it is pinned.
     const kv = line.match(/^(\s*)([a-z_]+)(\s*=\s*)(.*)$/)
       || (fsRoot && section === 'bridge' && line.match(/^(\s*)# (fs_root)(\s*=\s*)(.*)$/));
     const key = kv && `${section}.${kv[2]}`;
+    if (kv && key in added) continue;
     if (kv && key in values && !seen.has(key)) {
       seen.add(key);
       out.push(`${kv[1]}${kv[2]}${kv[3]}${values[key]}`);
@@ -54,6 +68,7 @@ export function renderBridgeConfig(template, { dir, hubUrl, port, name, existing
     }
     out.push(line);
   }
+  if (Object.keys(added).length && !seen.has('[bridge]')) throw new Error('template lacks a [bridge] section');
   const missing = Object.keys(values).filter((k) => !seen.has(k));
   if (missing.length) throw new Error(`template lacks keys: ${missing.join(', ')}`);
   return out.join('\n');
@@ -68,6 +83,7 @@ function main(argv) {
   const existing = existsSync(a.out) ? readFileSync(a.out, 'utf8') : '';
   const text = renderBridgeConfig(readFileSync(a.template, 'utf8'), {
     dir: a.dir, hubUrl: a['hub-url'], port: a.port, name: a.name, existing, fsRoot: a['fs-root'] || '',
+    browserBinary: a['browser-binary'] || '',
   });
   mkdirSync(dirname(a.out), { recursive: true });
   writeFileSync(`${a.out}.tmp`, text, { mode: 0o600 });
