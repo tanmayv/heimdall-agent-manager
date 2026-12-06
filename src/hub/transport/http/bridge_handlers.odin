@@ -39,6 +39,7 @@ import taskchain_service "odin_test:hub/service/taskchain"
 import taskv2 "odin_test:hub/service/taskv2"
 import ws "odin_test:lib/ws"
 import stream_svc "odin_test:hub/service/stream"
+import browser_svc "odin_test:hub/service/browser"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
@@ -52,6 +53,7 @@ Bridge_Handlers :: struct {
 	frame_budget, tunnel_budget: ^budget.Resource,
 	secure_forms: Secure_Form_Routing,
 	streams: stream_svc.Registry,
+	browser_frames: browser_svc.Registry, // Shared-browser frame relay (browser_frames.odin).
 	stream_controls: sync.Mutex,
 	stream_tickets: ^User_WS_Ticket_Store,
 	// Always wired in production; nil only for in-memory repository doubles.
@@ -2023,6 +2025,7 @@ bridge_ws_disconnect :: proc(
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
 	project_service.bridge_runtime_registry_mark_offline(h.bridge_runtime_registry, bridge_id, connection_generation)
 	stream_bridge_disconnected(h, bridge_id, connection_generation)
+	browser_bridge_disconnected(h, bridge_id, connection_generation)
 	// The bridge ends its app streams with this connection; the other ends hear of it.
 	if h.app_streams != nil do appstream.relay_bridge_gone(h.app_streams, bridge_id, connection_generation)
 	// Per-bridge gauges (bridge_info with its owner/version labels, heartbeat
@@ -2412,6 +2415,8 @@ bridge_ws_process_binary_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, c
 		if h.app_streams != nil do _ = appstream.relay_handle_binary(h.app_streams, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.STREAM_WIRE_KIND_PIECE:
 		stream_bridge_piece(h, bridge_id, connection_generation, transmute([]byte)raw)
+	case contracts.BROWSER_WIRE_KIND_FRAME:
+		browser_bridge_frame_piece(h, bridge_id, connection_generation, transmute([]byte)raw)
 	case contracts.PTY_WIRE_KIND_OUTPUT:
 		metrics.counter_inc(metrics.with(project_service.fleet_metrics.bridge_ws_frames, "rx", "shell_pty_output"))
 		if h.shell_sessions != nil && len(payload) > 0 {
@@ -2540,6 +2545,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		secure_form_bridge_register(h, bridge_id, connection_generation, client, text)
 	case "stream_register", "stream_ended":
 		stream_bridge_control(h, bridge_id, connection_generation, text)
+	case "browser_session_announce", "browser_session_ended":
+		browser_bridge_text(h, bridge_id, connection_generation, text)
 	case contracts.SECURE_FORM_ACK_FRAME, contracts.SECURE_FORM_CANCEL_FRAME:
 		secure_form_bridge_status(h, bridge_id, connection_generation, type, text)
 	case "provider_catalog_request":
