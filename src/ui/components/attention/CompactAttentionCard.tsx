@@ -16,6 +16,7 @@ import { appendArtifactLinks } from '../../utils/artifactUpload';
 import { openArtifactPage } from '../../utils/artifactPage';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
+import { VaultText } from '../vault/VaultText';
 import { resolveCardTitle } from '../../utils/vaultCardOps';
 import type { VaultKeyring } from '../../utils/vaultKeyring';
 import { useArtifactPreview } from '../ArtifactAttachmentPreview';
@@ -176,6 +177,26 @@ function MemoryAudience({ scope }: { scope: NonNullable<AttentionItem['context']
 
 function memoryText(memory: any): string {
   return [memory?.description, memory?.body].filter((part, i, all) => typeof part === 'string' && part.trim() && all.indexOf(part) === i).join('\n\n');
+}
+
+/** One proposal in a group card: its title, the start of its text, and Open. */
+function GroupedMemory({ row, show, onOpen }: { row: AttentionItem; show: boolean; onOpen: () => void }) {
+  const refs = [row.card_id, ...Object.values(row.action_refs)];
+  const memoryId = row.kind === 'memory' ? row.action_refs.memory_id : '';
+  const memory = useGetMemoryQuery({ memoryId }, { skip: !show || !memoryId });
+  const text = memoryText(memory.currentData) || cardGist(row).join(' ');
+  // Sealed text decrypts in VaultText; plain text loses its Markdown marks for a two-line preview.
+  const preview = !text ? '' : isVaultArmored(text) ? text : maskToolRefs(text.replace(/[#*_`>]+/g, '').replace(/\s+/g, ' ').trim(), refs);
+  return (
+    <li data-debug-id={`attention-memory-row-${row.card_id}`} className="flex items-start gap-3 px-3 py-2.5">
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-semibold text-primary"><CardName value={row.sealed_title || row.headline} fallback="Memory proposal" refs={refs} /></p>
+        {preview ? <p className="line-clamp-2 text-sm text-muted"><VaultText value={preview} /></p>
+          : show && memory.isFetching ? <p role="status" className="text-sm text-faint">Loading…</p> : null}
+      </div>
+      <Button size="sm" variant="ghost" data-debug-id={`attention-memory-row-open-${row.card_id}`} onClick={onOpen}>Open</Button>
+    </li>
+  );
 }
 
 /** One proposal of a group, read before it is approved. */
@@ -761,7 +782,15 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
       {/* touch-pan-y: vertical scrolling stays here, horizontal gestures go to the deck's pointer swipe. */}
       <div ref={scroller} data-debug-id={deck ? `${debug}-content` : undefined} className={`${deck ? 'mt-3 space-y-3' : 'mt-2 space-y-2'} relative min-h-0 flex-1 ${nativeSwipe ? '' : 'touch-pan-y'} ${folded ? 'overflow-hidden' : 'overflow-y-auto overscroll-y-contain'} pr-1`}>
         {grouped || gist.length ? <div data-card-text className="select-text">
-          {grouped ? <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p> :
+          {grouped ? <>
+            <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p>
+            <ul data-debug-id={`${debug}-memories`} className="mt-2 divide-y divide-subtle rounded-[var(--radius-md)] border border-subtle">
+              {members.filter((row) => row.kind === 'memory').map((row) => (
+                <GroupedMemory key={row.card_id} row={row} show={show}
+                  onOpen={() => card.goto(`/memory/${encodeURIComponent(row.kind === 'memory' ? row.action_refs.memory_id : '')}/edit`)} />
+              ))}
+            </ul>
+          </> :
             <Gist lines={gist} debug={debug} bounded={nativeSwipe} onNavigate={card.onNavigate} />}
         </div> : null}
         {launchError ? <p data-card-text data-debug-id={`${debug}-launch-error`} className="select-text break-words text-sm leading-5 text-danger">{launchError}</p> : null}
