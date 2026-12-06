@@ -247,4 +247,27 @@ test_browser_record_start_stop_rules :: proc(t: ^testing.T) {
 	testing.expect(t, os.is_dir(fmt.tprintf("%s/recordings/%s", root, ids[1])))
 	browser_record_remove_all(profile)
 	testing.expect(t, !os.exists(fmt.tprintf("%s/recordings", root)), "startup removes leftover recordings")
+
+	// A desktop webview session has no profile of its own: it can be recorded
+	// once the desktop app bound its view, and its frames go beside the
+	// bridge's own profile (where startup cleanup finds them).
+	desk_id := "50000000000000000000000000000005"
+	sync.mutex_lock(&browser_mu)
+	desk := record_test_session(2, desk_id, "")
+	desk.desktop = true
+	sync.mutex_unlock(&browser_mu)
+	desk_start :: proc(id, bridge_profile: string) -> string {
+		_, code, _ := browser_record_start({session_id = id}, RECORD_TEST_CALLER, "", record_test_ffmpeg, bridge_profile)
+		return code
+	}
+	testing.expect_value(t, desk_start(desk_id, profile), "not_ready")
+	sync.mutex_lock(&browser_mu)
+	desk.target = strings.clone("VIEWTARGET1", runtime.heap_allocator())
+	sync.mutex_unlock(&browser_mu)
+	testing.expect_value(t, desk_start(desk_id, profile), "")
+	testing.expect(t, os.is_dir(fmt.tprintf("%s/recordings/%s", root, desk_id)), "a desktop tab records beside the bridge's profile")
+	sync.mutex_lock(&browser_mu)
+	testing.expect(t, desk.record_live && desk.record_generation == 1, "the worker starts a recording screencast")
+	sync.mutex_unlock(&browser_mu)
+	browser_record_remove_all(profile)
 }

@@ -404,7 +404,8 @@ Browser_Session :: struct {
 	run_count: int,
 	// Desktop-backed: the page is a desktop app webview behind the relay of
 	// desktop_generation (browser_desktop.odin). target is set by the app's
-	// bind; the session never screencasts and never closes the webview.
+	// bind; the session screencasts only while it is recorded (viewers see
+	// the webview itself) and never closes the webview.
 	desktop: bool,
 	desktop_generation: u64,
 	// Opened by an agent with `ham-ctl browser open` (browser_agent.odin): the
