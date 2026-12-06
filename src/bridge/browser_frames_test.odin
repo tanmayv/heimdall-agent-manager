@@ -3,7 +3,6 @@ package main
 
 import "base:runtime"
 
-import "core:encoding/json"
 import "core:log"
 import "core:strings"
 import "core:sync"
@@ -207,51 +206,42 @@ test_browser_adaptive_quality :: proc(t: ^testing.T) {
 	testing.expect(t, w == 960 && h == 600, "motion frames are scaled down")
 	_, w, h = browser_motion_params(contracts.BROWSER_MIN_FRAME_DIMENSION, contracts.BROWSER_MIN_FRAME_DIMENSION)
 	testing.expect(t, w == contracts.BROWSER_MIN_FRAME_DIMENSION && h == contracts.BROWSER_MIN_FRAME_DIMENSION)
+	quality, w, h = browser_screencast_params(.Still, 1280, 800)
+	testing.expect(t, quality == BROWSER_STILL_QUALITY && w == 1280 && h == 800, "the still is full size and quality")
 
 	m: Browser_Motion
 	t0 := time.tick_now()
-	testing.expect(t, !browser_still_due(m, t0), "no frame yet")
-	view := Browser_Frame_View{0, 240, 1280, 800}
-	testing.expect(t, browser_motion_frame(&m, view, t0), "first frame is motion")
+	testing.expect_value(t, browser_motion_frame(&m, t0), Browser_Frame_Action.Drop) // No screencast.
+	browser_motion_started(&m, .Motion)
+	testing.expect_value(t, browser_motion_frame(&m, t0), Browser_Frame_Action.Drop) // Previous screencast's frame.
+	testing.expect(t, !browser_still_due(m, time.tick_add(t0, 5 * time.Second)), "no frame yet")
+	browser_motion_start_replied(&m)
+	testing.expect_value(t, browser_motion_frame(&m, t0), Browser_Frame_Action.Send)
 	testing.expect(t, !browser_still_due(m, time.tick_add(t0, BROWSER_SETTLE - time.Millisecond)), "still moving")
 	testing.expect(t, browser_still_due(m, time.tick_add(t0, BROWSER_SETTLE)), "settled")
+
+	// The still is the first frame of the full-quality screencast; the page
+	// is then quiet, and no further still is due however long it stays so.
 	t1 := time.tick_add(t0, BROWSER_SETTLE)
-	browser_motion_still(&m, t1)
-	testing.expect(t, !browser_still_due(m, time.tick_add(t0, 5 * time.Second)), "one still per settle")
+	browser_motion_started(&m, .Still)
+	testing.expect_value(t, browser_motion_frame(&m, t1), Browser_Frame_Action.Drop) // A late motion frame.
+	browser_motion_start_replied(&m)
+	testing.expect_value(t, browser_motion_frame(&m, time.tick_add(t1, 20 * time.Millisecond)), Browser_Frame_Action.Send)
+	testing.expect(t, !browser_still_due(m, time.tick_add(t1, 10 * time.Second)), "a settled page stays settled")
 
-	// Frames of the unchanged page right after the still are its echoes: they
-	// do not re-arm the still, so a settled page never loops.
-	for i in 0..<BROWSER_STILL_ECHOES {
-		testing.expectf(t, !browser_motion_frame(&m, view, time.tick_add(t1, time.Duration(i + 1) * 20 * time.Millisecond)), "echo %d", i)
-	}
-	testing.expect(t, !browser_still_due(m, time.tick_add(t1, 10 * time.Second)), "echoes keep the page settled")
-	// Past the echo budget, a frame is motion again.
-	testing.expect(t, browser_motion_frame(&m, view, time.tick_add(t1, 100 * time.Millisecond)))
-	testing.expect(t, browser_still_due(m, time.tick_add(t1, 100 * time.Millisecond + BROWSER_SETTLE)), "moved and settled again")
+	// Any later frame is a real change, even one that keeps the scroll
+	// position (a checkbox clicked right after the still): it is sent at once
+	// and motion resumes, so a new still follows once the page settles.
+	t2 := time.tick_add(t1, 100 * time.Millisecond)
+	testing.expect_value(t, browser_motion_frame(&m, t2), Browser_Frame_Action.Send_Then_Motion)
+	browser_motion_started(&m, .Motion)
+	browser_motion_start_replied(&m)
+	testing.expect_value(t, browser_motion_frame(&m, time.tick_add(t2, 10 * time.Millisecond)), Browser_Frame_Action.Send)
+	testing.expect(t, browser_still_due(m, time.tick_add(t2, 10 * time.Millisecond + BROWSER_SETTLE)), "a new still after the change")
 
-	// A changed view (scroll) or a frame after the echo window is motion.
-	t2 := time.tick_add(t1, time.Second)
-	browser_motion_still(&m, t2)
-	scrolled := Browser_Frame_View{0, 300, 1280, 800}
-	testing.expect(t, browser_motion_frame(&m, scrolled, time.tick_add(t2, 10 * time.Millisecond)), "scroll right after a still")
-	browser_motion_still(&m, t2)
-	testing.expect(t, browser_motion_frame(&m, scrolled, time.tick_add(t2, BROWSER_STILL_ECHO_WINDOW)), "after the echo window")
-	browser_motion_still(&m, t2)
-	testing.expect(t, !browser_motion_frame(&m, {}, time.tick_add(t2, 10 * time.Millisecond)), "no metadata counts as the same view")
-	m.still_taken = false
-	testing.expect(t, browser_motion_frame(&m, {}, time.tick_add(t2, 6 * time.Second)), "no still pending: motion")
-	testing.expect(t, m.view == scrolled && !m.still_taken, "no metadata keeps the last view")
-
-	clip := browser_still_clip(view, 640, 600)
-	testing.expect(t, clip.x == 0 && clip.y == 240 && clip.width == 1280 && clip.height == 800 && clip.scale == 0.5, "scaled to the viewport")
-	clip = browser_still_clip(view, contracts.BROWSER_MAX_WIDTH, contracts.BROWSER_MAX_HEIGHT)
-	testing.expect_value(t, clip.scale, 1.0)
-
-	raw := `{"data":"x","sessionId":3,"metadata":{"offsetTop":0,"pageScaleFactor":1,"deviceWidth":1280,"deviceHeight":800.5,"scrollOffsetX":0,"scrollOffsetY":120.25}}`
-	params: json.Value
-	testing.expect(t, json.unmarshal_string(raw, &params, allocator = context.temp_allocator) == nil)
-	got := browser_frame_view(params.(json.Object))
-	testing.expect(t, got == Browser_Frame_View{0, 120.25, 1280, 800.5}, "frame view from screencast metadata")
+	browser_motion_started(&m, .Off)
+	testing.expect_value(t, browser_motion_frame(&m, t2), Browser_Frame_Action.Drop)
+	testing.expect(t, !browser_still_due(m, time.tick_add(t2, 10 * time.Second)), "no still while detached")
 }
 
 // Receive/drain share package globals, so test_browser_hub_receive_routes_and_drains
@@ -360,7 +350,7 @@ frames_test_view :: proc(s: ^Browser_Session, duration: time.Duration) -> []Fram
 // With the session showing a static page: motion frames come reduced, a
 // full-size still follows once the page settles, an animated page streams at
 // well over the old fixed 8 fps, and detach stops frames.
-browser_frames_test_real_chromium :: proc(t: ^testing.T, s: ^Browser_Session, animated_url: string) {
+browser_frames_test_real_chromium :: proc(t: ^testing.T, s: ^Browser_Session, animated_url, repaint_url: string) {
 	defer frames_test_reset()
 	frames_test_session = s.id
 	defer frames_test_session = ""
@@ -382,6 +372,25 @@ browser_frames_test_real_chromium :: proc(t: ^testing.T, s: ^Browser_Session, an
 	testing.expectf(t, len(frames) <= 3, "static page settles, got %d frames: %v", len(frames), frames)
 	if len(frames) > 0 do testing.expectf(t, frames[len(frames) - 1].width > motion_w, "the still stays the last frame: %v", frames)
 	for f in frames do log.infof("static page frame %d: %dx%d", f.seq, f.width, f.height)
+
+	// A repaint that keeps the view, soon after the page settled, is motion:
+	// the viewer gets it and then a new still, never staying on the old still.
+	sync.mutex_lock(&browser_mu)
+	append(&s.commands, Browser_Command{strings.clone("repaint", runtime.heap_allocator()), "navigate", strings.clone(repaint_url, runtime.heap_allocator())})
+	sync.mutex_unlock(&browser_mu)
+	frames = frames_test_view(s, 3 * time.Second)
+	stills, motion_after_still := 0, false
+	for f in frames {
+		if f.width > motion_w {
+			stills += 1
+		} else if stills > 0 {
+			motion_after_still = true
+		}
+		log.infof("repainting page frame %d: %dx%d", f.seq, f.width, f.height)
+	}
+	testing.expectf(t, stills >= 2 && motion_after_still, "a motion frame and a new still after the repaint: %v", frames)
+	if len(frames) > 0 do testing.expectf(t, frames[len(frames) - 1].width > motion_w, "the page settles on a still: %v", frames)
+	testing.expectf(t, len(frames) <= 8, "the repainting page settles, got %d frames: %v", len(frames), frames)
 
 	sync.mutex_lock(&browser_mu)
 	append(&s.commands, Browser_Command{strings.clone("anim", runtime.heap_allocator()), "navigate", strings.clone(animated_url, runtime.heap_allocator())})

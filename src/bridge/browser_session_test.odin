@@ -412,9 +412,14 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	// Screencast: pacing, adaptive quality and detach (browser_frames_test.odin).
 	page_anim := fmt.tprintf("%s/anim.html", root)
 	testing.expect(t, os.write_entire_file(page_anim, transmute([]byte)string(`<!doctype html><title>Anim</title><style>div{width:200px;height:200px;background:#c33;animation:m 1s linear infinite alternate}@keyframes m{to{transform:translateX(800px)}}</style><div></div>`)) == nil)
-	browser_frames_test_real_chromium(t, s, fmt.tprintf("file://%s", page_anim))
+	// Repaints once without scrolling, shortly after the page has settled.
+	page_repaint := fmt.tprintf("%s/repaint.html", root)
+	testing.expect(t, os.write_entire_file(page_repaint, transmute([]byte)string(`<!doctype html><title>Repaint</title><body style="background:#fff"><p>box</p><script>setTimeout(function(){document.body.style.background='#3a6'},900)</script>`)) == nil)
+	browser_frames_test_real_chromium(t, s, fmt.tprintf("file://%s", page_anim), fmt.tprintf("file://%s", page_repaint))
 	ok, code = browser_test_await_result(s, "anim")
 	testing.expectf(t, ok, "navigate to the animated page: %s", code)
+	ok, code = browser_test_await_result(s, "repaint")
+	testing.expectf(t, ok, "navigate to the repainting page: %s", code)
 
 
 	browser_test_enqueue(s, "close", "close", "")

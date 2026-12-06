@@ -3,7 +3,6 @@ package main
 import "base:runtime"
 
 import "core:encoding/base64"
-import "core:encoding/json"
 import "core:time"
 import contracts "odin_test:contracts"
 import ws "odin_test:lib/ws"
@@ -17,7 +16,8 @@ import ws "odin_test:lib/ws"
 // BROWSER_MIN_FRAME_INTERVAL_MS have passed, so a fast viewer sees up to
 // BROWSER_MAX_FPS and a slow one simply gets fewer frames. While the page
 // moves, frames use a reduced size and quality; once no new frame has arrived
-// for BROWSER_SETTLE the worker captures one full-quality still.
+// for BROWSER_SETTLE the worker restarts the screencast at full quality for
+// one still frame.
 
 // A lost ack must not stall the session for good: after this long the
 // outstanding frame counts as dropped.
@@ -27,12 +27,6 @@ BROWSER_SETTLE :: 300 * time.Millisecond
 BROWSER_MOTION_QUALITY :: 55
 BROWSER_MOTION_SCALE_PERCENT :: 75
 BROWSER_STILL_QUALITY :: 85
-// Capturing a still can make Chromium emit a screencast frame of the
-// unchanged page. Up to this many frames with the same view, within this long
-// after the still, are echoes: they neither replace the still nor re-arm it,
-// so a settled page stays settled.
-BROWSER_STILL_ECHOES :: 3
-BROWSER_STILL_ECHO_WINDOW :: 1 * time.Second
 // Pieces sent per hub-loop turn, so a large frame does not hold up other traffic.
 BROWSER_PIECES_PER_DRAIN :: 16
 
@@ -192,65 +186,59 @@ browser_motion_params :: proc(width, height: int) -> (quality, max_width, max_he
 		max(contracts.BROWSER_MIN_FRAME_DIMENSION, height * BROWSER_MOTION_SCALE_PERCENT / 100)
 }
 
-// The visible page area from the latest screencast frame, in CSS pixels.
-Browser_Frame_View :: struct {scroll_x, scroll_y, width, height: f64}
+// Screencast modes. Motion runs at reduced size and quality. Once the page
+// settles the worker restarts the screencast at full size and quality: Chromium
+// sends the current page as the first frame of a screencast, and that frame is
+// the still. The still comes from the screencast's own scaling, so taking it
+// does not touch the page (a downscaled screenshot emulates a different
+// viewport and repaints the page, which looked like new motion). Any later
+// frame is a real change: it is sent at once and the worker returns to motion.
+Browser_Screencast_Mode :: enum {Off, Motion, Still}
 
 Browser_Motion :: struct {
-	last_frame: time.Tick, // Last screencast frame; zero before the first.
-	still_taken: bool, // A still was captured since that frame.
-	still_at: time.Tick,
-	echoes: int, // Frames absorbed as echoes of that still.
-	view: Browser_Frame_View,
+	mode: Browser_Screencast_Mode,
+	// The screencast for mode was requested and has not replied yet: frames
+	// until then belong to the previous screencast and are dropped.
+	starting: bool,
+	still_shown: bool, // The still screencast delivered its first frame.
+	last_frame: time.Tick, // Last frame that showed motion; zero before the first.
 }
 
-// A screencast frame arrived. Returns false for an echo of the last still
-// (same view, shortly after it): the caller drops the frame and the page
-// counts as still settled. Any other frame is motion and re-arms the still.
-browser_motion_frame :: proc(m: ^Browser_Motion, view: Browser_Frame_View, now: time.Tick) -> (motion: bool) {
-	same_view := view.width <= 0 || view.height <= 0 || view == m.view
-	if m.still_taken && same_view && m.echoes < BROWSER_STILL_ECHOES && time.tick_diff(m.still_at, now) < BROWSER_STILL_ECHO_WINDOW {
-		m.echoes += 1
-		return false
+Browser_Frame_Action :: enum {
+	Drop, // From the previous screencast: ack it to Chromium and drop it.
+	Send,
+	Send_Then_Motion, // A change while showing the still: send it, restart in motion mode.
+}
+
+// The worker requested a screencast in mode.
+browser_motion_started :: proc(m: ^Browser_Motion, mode: Browser_Screencast_Mode) {
+	m.mode, m.starting, m.still_shown = mode, mode != .Off, false
+}
+
+// Chromium replied to that request.
+browser_motion_start_replied :: proc(m: ^Browser_Motion) {
+	m.starting = false
+}
+
+// A screencast frame arrived.
+browser_motion_frame :: proc(m: ^Browser_Motion, now: time.Tick) -> Browser_Frame_Action {
+	if m.mode == .Off || m.starting do return .Drop
+	if m.mode == .Still && !m.still_shown {
+		m.still_shown = true
+		return .Send
 	}
 	m.last_frame = now
-	m.still_taken = false
-	if view.width > 0 && view.height > 0 do m.view = view
-	return true
+	return .Send_Then_Motion if m.mode == .Still else .Send
 }
 
-// The worker starts capturing a still.
-browser_motion_still :: proc(m: ^Browser_Motion, now: time.Tick) {
-	m.still_taken, m.still_at, m.echoes = true, now, 0
-}
-
-// A still is due once the page has produced no frame for BROWSER_SETTLE.
+// The still is due once a motion screencast has produced no frame for
+// BROWSER_SETTLE.
 browser_still_due :: proc(m: Browser_Motion, now: time.Tick) -> bool {
-	return m.last_frame._nsec != 0 && !m.still_taken && m.view.width > 0 && m.view.height > 0 &&
-		time.tick_diff(m.last_frame, now) >= BROWSER_SETTLE
+	return m.mode == .Motion && !m.starting && m.last_frame._nsec != 0 && time.tick_diff(m.last_frame, now) >= BROWSER_SETTLE
 }
 
-Browser_Clip :: struct {x, y, width, height, scale: f64}
-
-// The still covers the visible area, scaled down to the frame size limit.
-browser_still_clip :: proc(view: Browser_Frame_View, width, height: int) -> Browser_Clip {
-	scale := min(1, f64(width) / view.width, f64(height) / view.height)
-	return {view.scroll_x, view.scroll_y, view.width, view.height, scale}
-}
-
-@(private = "file")
-browser_json_number :: proc(v: json.Value) -> f64 {
-	#partial switch n in v {
-	case json.Integer: return f64(n)
-	case json.Float: return f64(n)
-	}
-	return 0
-}
-
-// Reads Page.screencastFrame metadata (CSS pixels).
-browser_frame_view :: proc(params: json.Object) -> Browser_Frame_View {
-	meta, _ := params["metadata"].(json.Object)
-	return {
-		browser_json_number(meta["scrollOffsetX"]), browser_json_number(meta["scrollOffsetY"]),
-		browser_json_number(meta["deviceWidth"]), browser_json_number(meta["deviceHeight"]),
-	}
+// Page.startScreencast settings for a mode, for frames up to width x height.
+browser_screencast_params :: proc(mode: Browser_Screencast_Mode, width, height: int) -> (quality, max_width, max_height: int) {
+	if mode == .Still do return BROWSER_STILL_QUALITY, width, height
+	return browser_motion_params(width, height)
 }

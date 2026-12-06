@@ -142,11 +142,13 @@ skip an oversize message. An ack missing for a second counts the frame as
 lost, so a dropped ack never stalls the session.
 
 While the page scrolls or moves, frames use reduced size and JPEG quality.
-When no new frame has arrived for 300 ms, the bridge captures one
-full-quality still. Capturing it can make Chromium emit a frame of the
-unchanged page; up to three such frames with the same view within a second
-are treated as echoes of the still (not sent, and they do not trigger another
-still), so a settled page stays quiet. Frame size follows the viewport in `browser_attach`.
+When no new frame has arrived for 300 ms, the bridge restarts the screencast
+at full size and quality; its first frame is the still. The screencast scales
+frames itself, so taking the still does not repaint the page (a downscaled
+screenshot would, and its repaint looked like new motion), and a settled page
+stays quiet. Any later frame, even one that keeps the scroll position (a
+checkbox, a menu), is a real change: it is sent at once and the screencast
+returns to motion settings, so a new still follows once the page settles. Frame size follows the viewport in `browser_attach`.
 
 The Hub reassembles frames and gives each viewer a queue of at most two
 frames, dropping the oldest, so a slow viewer never builds a backlog. A frame

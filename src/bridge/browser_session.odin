@@ -181,7 +181,6 @@ Browser_CDP_Message :: struct {
 	method, sessionId: string,
 	result: struct {
 		targetId, sessionId, errorText: string,
-		data: string, // Page.captureScreenshot (base64).
 		currentIndex: int,
 		entries: []Browser_History_Entry,
 	},
@@ -583,7 +582,7 @@ Browser_Worker :: struct {
 	screencast_generation: int, // Pacer generation the screencast follows.
 	screencasting: bool,
 	frame_width, frame_height: int,
-	still_request: int,
+	screencast_start: int, // Page.startScreencast request awaiting its reply.
 	motion: Browser_Motion,
 }
 
@@ -727,9 +726,10 @@ browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) ->
 
 @(private = "file")
 browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> (ended: string) {
-	if message.id == w.still_request {
-		w.still_request = 0
-		browser_worker_still(w, message)
+	if w.screencast_start != 0 && message.id == w.screencast_start {
+		w.screencast_start = 0
+		browser_motion_start_replied(&w.motion)
+		if message.error.code != 0 do fmt.eprintfln("bridge browser: screencast start failed: %s", message.error.message)
 		return
 	}
 	if message.id == w.history_request {
@@ -761,8 +761,8 @@ browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -
 }
 
 // Follows the pacer: starts or stops the screencast on attach/detach, acks
-// Chromium frames the hub loop consumed and captures a still once the page
-// settles. Returns false on transport failure.
+// Chromium frames the hub loop consumed and switches to the still screencast
+// once the page settles. Returns false on transport failure.
 @(private = "file")
 browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 	sync.mutex_lock(&browser_mu)
@@ -775,33 +775,33 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 	sync.mutex_unlock(&browser_mu)
 	if generation != w.screencast_generation {
 		w.screencast_generation = generation
-		if w.screencasting {
-			w.screencasting = false
-			if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.stopScreencast", struct {}{}) do return false
-		}
 		w.motion = {}
-		w.still_request = 0
-		if attached {
-			quality, max_width, max_height := browser_motion_params(w.frame_width, w.frame_height)
-			if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.startScreencast",
-				struct {format: string, quality, maxWidth, maxHeight, everyNthFrame: int}{"jpeg", quality, max_width, max_height, 1}) {
-				return false
-			}
-			w.screencasting = true
-		}
+		if !browser_worker_screencast(w, .Motion if attached else .Off) do return false
 	}
 	for cdp in acks {
 		if !browser_worker_cdp_ack(w, cdp) do return false
 	}
-	if w.screencasting && w.still_request == 0 && browser_still_due(w.motion, time.tick_now()) {
-		browser_motion_still(&w.motion, time.tick_now())
-		w.still_request = browser_next_id(w)
-		clip := browser_still_clip(w.motion.view, w.frame_width, w.frame_height)
-		if !stream_cdp_command(w.conn, w.still_request, w.cdp_session, "Page.captureScreenshot",
-			struct {format: string, quality: int, clip: Browser_Clip}{"jpeg", BROWSER_STILL_QUALITY, clip}) {
-			return false
-		}
+	if browser_still_due(w.motion, time.tick_now()) && !browser_worker_screencast(w, .Still) do return false
+	return true
+}
+
+// Stops the running screencast and starts one in mode (none for .Off).
+@(private = "file")
+browser_worker_screencast :: proc(w: ^Browser_Worker, mode: Browser_Screencast_Mode) -> bool {
+	browser_motion_started(&w.motion, mode)
+	w.screencast_start = 0
+	if w.screencasting {
+		w.screencasting = false
+		if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.stopScreencast", struct {}{}) do return false
 	}
+	if mode == .Off do return true
+	quality, max_width, max_height := browser_screencast_params(mode, w.frame_width, w.frame_height)
+	id := browser_next_id(w)
+	if !stream_cdp_command(w.conn, id, w.cdp_session, "Page.startScreencast",
+		struct {format: string, quality, maxWidth, maxHeight, everyNthFrame: int}{"jpeg", quality, max_width, max_height, 1}) {
+		return false
+	}
+	w.screencasting, w.screencast_start = true, id
 	return true
 }
 
@@ -826,25 +826,17 @@ browser_worker_offer :: proc(w: ^Browser_Worker, encoded: string, cdp: int) -> (
 	return browser_pacer_offer(&w.session.pacer, data, cdp, is_base64 = true)
 }
 
-// A screencast frame: the page moved. Returns false on transport failure.
+// A screencast frame. Returns false on transport failure.
 @(private = "file")
 browser_worker_screencast_frame :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -> bool {
 	if message.sessionId != w.cdp_session do return true
 	cdp, _ := message.params["sessionId"].(json.Integer)
 	if !w.screencasting do return browser_worker_cdp_ack(w, int(cdp))
-	if !browser_motion_frame(&w.motion, browser_frame_view(message.params), time.tick_now()) {
-		return browser_worker_cdp_ack(w, int(cdp)) // An echo of the still: keep showing the still.
-	}
+	action := browser_motion_frame(&w.motion, time.tick_now())
+	if action == .Drop do return browser_worker_cdp_ack(w, int(cdp))
 	encoded, _ := message.params["data"].(json.String)
-	return browser_worker_cdp_ack(w, browser_worker_offer(w, string(encoded), int(cdp)))
-}
-
-// The full-quality still after the page settled. A newer screencast frame
-// since the capture started supersedes it.
-@(private = "file")
-browser_worker_still :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) {
-	if message.error.code != 0 || message.result.data == "" || !w.screencasting || !w.motion.still_taken do return
-	_ = browser_worker_offer(w, message.result.data, 0)
+	if !browser_worker_cdp_ack(w, browser_worker_offer(w, string(encoded), int(cdp))) do return false
+	return action != .Send_Then_Motion || browser_worker_screencast(w, .Motion)
 }
 
 browser_session_worker :: proc(data: rawptr) {
