@@ -138,6 +138,7 @@ Release_Opts :: struct {
 	sup_behaviour: string, // supervisor (test hook): "" | noready | exit78
 	stable:        bool, // becomes /releases/latest (else a prerelease)
 	pad_bytes:     int, // extra file in the bundle (slower extraction)
+	embedding:     bool, // synthetic versioned worker payload
 }
 
 files_for :: proc(s: ^Suite, version: string, o: Release_Opts) -> []testkit.Bundle_File {
@@ -145,6 +146,9 @@ files_for :: proc(s: ^Suite, version: string, o: Release_Opts) -> []testkit.Bund
 	append(&f, testkit.Bundle_File{path = strings.concatenate({"bin/", exe("ham-supervisor")}, context.temp_allocator), data = s.supervisor, exec = true})
 	append(&f, testkit.Bundle_File{path = strings.concatenate({"bin/", exe("ham-bridge")}, context.temp_allocator), data = s.bridge, exec = true})
 	append(&f, testkit.Bundle_File{path = "bin/test-version.txt", data = transmute([]byte)strings.clone(version, context.temp_allocator)})
+	if o.embedding {
+		append(&f, testkit.Bundle_File{path = "bin/ham-embedding", data = transmute([]byte)strings.clone(version, context.temp_allocator), exec = true})
+	}
 	behaviour := o.behaviour if o.behaviour != "" else "good"
 	append(&f, testkit.Bundle_File{path = "bin/behaviour.txt", data = transmute([]byte)strings.clone(behaviour, context.temp_allocator)})
 	if o.sup_behaviour != "" {

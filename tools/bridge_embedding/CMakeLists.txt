@@ -5,10 +5,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # This optional worker is built on the host that runs it. Operators
 # distributing it across machines may explicitly choose the portable build.
 option(HEIMDALL_EMBEDDING_NATIVE "Use the target Bridge CPU instruction set" ON)
+option(HEIMDALL_EMBEDDING_AVX2 "Require the fixed x86 AVX2 feature set selected by the release launcher" OFF)
 set(GGML_NATIVE ${HEIMDALL_EMBEDDING_NATIVE} CACHE BOOL "" FORCE)
 if(NOT HEIMDALL_EMBEDDING_NATIVE)
   foreach(feature SSE42 AVX AVX2 BMI2 FMA F16C)
-    set(GGML_${feature} OFF CACHE BOOL "" FORCE)
+    set(GGML_${feature} ${HEIMDALL_EMBEDDING_AVX2} CACHE BOOL "" FORCE)
   endforeach()
 endif()
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

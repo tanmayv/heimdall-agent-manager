@@ -21,6 +21,7 @@ IDS = {
     "ham-pty-host": "works.earendil.heimdall.pty-host",
     "ham-launcher": "works.earendil.heimdall.launcher",
     "ham-supervisor": "works.earendil.heimdall.supervisor",
+    "ham-embedding": "works.earendil.heimdall.embedding",
 }
 
 FAKE = textwrap.dedent(r'''
@@ -60,7 +61,7 @@ def details(name, team="ABCDE12345", flags="0x10000(runtime)", timestamp=True,
 
 
 class Fixture:
-    def __init__(self, names=("ham-bridge", "ham-ctl", "ham-pty-host", "ham-launcher", "ham-supervisor")):
+    def __init__(self, names=("ham-bridge", "ham-ctl", "ham-pty-host", "ham-launcher", "ham-supervisor", "ham-embedding")):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.bin = root / "bin"
@@ -98,7 +99,7 @@ def test_valid_bundle_passes_dir_and_tarball():
     fx = Fixture()
     r = fx.run()
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "verified 5 Developer ID" in r.stdout
+    assert "verified 6 Developer ID" in r.stdout
     tgz = Path(fx.tmp.name) / "b.tar.gz"
     with tarfile.open(tgz, "w:gz") as t:
         t.add(fx.bin, arcname="bin")
@@ -154,10 +155,10 @@ def test_rejects_failed_verify_and_get_task_allow():
 
 def test_notarization_required_only_when_asked():
     fx = Fixture()
-    (fx.fake / "ham-pty-host.notnotarized").write_text("")
+    (fx.fake / "ham-embedding.notnotarized").write_text("")
     assert fx.run().returncode == 0
-    expect_fail(fx, "ham-pty-host: not notarized", notarized=True)
-    (fx.fake / "ham-pty-host.notnotarized").unlink()
+    expect_fail(fx, "ham-embedding: not notarized", notarized=True)
+    (fx.fake / "ham-embedding.notnotarized").unlink()
     r = fx.run(notarized=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "timestamp + notarization signatures" in r.stdout
@@ -170,7 +171,9 @@ FAKE_NOTARY = textwrap.dedent(r'''
     echo "$*" >> "$FAKE_NOTARY_CALLS"
     case "$1" in
       submit) [ -f "$2" ] || exit 9
-              unzip -l "$2" | grep -q 'bin/ham-bridge' || exit 8
+              contents=$(unzip -Z -1 "$2") || exit 8
+              grep -Fxq 'bin/ham-bridge' <<< "$contents" || exit 8
+              grep -Fxq 'bin/ham-embedding' <<< "$contents" || exit 8
               printf '%s' "$FAKE_NOTARY_REPLY"; exit "${FAKE_NOTARY_RC:-0}" ;;
       log) echo "issues: hardened runtime missing"; exit 0 ;;
     esac
@@ -183,6 +186,7 @@ def run_notarize(reply, rc=0, creds=True):
     root = Path(tmp.name)
     (root / "bin").mkdir()
     (root / "bin/ham-bridge").write_bytes(MACHO)
+    (root / "bin/ham-embedding").write_bytes(MACHO)
     tgz = root / "b.tar.gz"
     with tarfile.open(tgz, "w:gz") as t:
         t.add(root / "bin", arcname="bin")

@@ -153,6 +153,36 @@ setup_test_make :: proc(home: string, args: []string) -> Bridge_Setup {
 	}
 }
 
+@(test)
+test_setup_swaps_embedding_dispatcher_with_bridge :: proc(t: ^testing.T) {
+	home, mk_err := os.mkdir_temp("", "setup-embedding-", context.temp_allocator)
+	if !testing.expect(t, mk_err == nil) do return
+	defer os.remove_all(home)
+	s := setup_test_make(home, nil)
+	s.bundle_dir = bridgesvc.pjoin(home, "new-bundle")
+	s.plan.replace_binaries = true
+	s.snapshot_taken = true // this test owns no running service
+	testing.expect(t, os.make_directory_all(s.bundle_dir) == nil)
+	testing.expect(t, os.make_directory_all(s.layout.bin_dir) == nil)
+	// Use literal release names so dropping a required entry from setup's
+	// allow-list makes the fixture fail.
+	PEERS :: [?]string{"ham-bridge", "ham-embedding", "ham-embedding-baseline", "ham-embedding-avx2"}
+	for name in PEERS {
+		testing.expect(t, os.write_entire_file_from_string(bridgesvc.pjoin(s.bundle_dir, name), "new") == nil)
+		testing.expect(t, os.write_entire_file_from_string(bridgesvc.pjoin(s.layout.bin_dir, name), "old") == nil)
+	}
+	if !testing.expect(t, bridge_setup_run(&s, .Stage).ok) do return
+	for name in PEERS {
+		testing.expect(t, bridge_setup_file_is(bridgesvc.pjoin(s.staging, name), "new"))
+		testing.expect(t, bridge_setup_file_is(bridgesvc.pjoin(s.layout.bin_dir, name), "old"))
+	}
+	if !testing.expect(t, bridge_setup_run(&s, .Binaries).ok) do return
+	for name in PEERS {
+		testing.expect(t, bridge_setup_file_is(bridgesvc.pjoin(s.layout.bin_dir, name), "new"))
+		testing.expect(t, bridge_setup_file_is(bridgesvc.pjoin(s.binary_backup, name), "old"))
+	}
+}
+
 // S2: a healthy instance is not touched by any step: no stop, no file, no restart.
 @(test)
 test_setup_s2_noop_plan_skips_every_mutating_step :: proc(t: ^testing.T) {
