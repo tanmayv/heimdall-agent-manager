@@ -9,11 +9,13 @@ import { apiUrl } from '../../api/cookieFetch';
  * the object URL, and a provider without an icon is remembered as such.
  */
 const icons = new Map<string, Promise<string | null>>();
+/** Bumped when the Hub ships new icons (migration 339: brand logos), past the 24h HTTP cache. */
+const ICON_REVISION = '339';
 
 function loadIcon(provider: string): Promise<string | null> {
   let pending = icons.get(provider);
   if (!pending) {
-    pending = fetch(apiUrl(`/providers/${encodeURIComponent(provider)}/icon`), { credentials: 'include' })
+    pending = fetch(apiUrl(`/providers/${encodeURIComponent(provider)}/icon?v=${ICON_REVISION}`), { credentials: 'include' })
       .then(async (response) => (response.ok ? URL.createObjectURL(await response.blob()) : null))
       .catch(() => { icons.delete(provider); return null; });
     icons.set(provider, pending);
