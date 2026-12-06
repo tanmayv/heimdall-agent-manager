@@ -79,13 +79,13 @@ test('fetchTaskChainSummary opens member names without requesting task detail', 
   }
 });
 
-test('Chain Agents panel masks a member name it cannot open', async () => {
+test('chain panel masks a member name it cannot open', async () => {
   installWindowShim();
   const React = (await import('react')).default;
   const { Provider } = await import('react-redux');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { tasksApi } = await import('../src/ui/api/endpoints/tasks.ts');
-  const ChainOverviewPanel = (await import('../src/ui/components/chat/ChainOverviewPanel.tsx')).default;
+  const { ChainSidePanel } = await import('../src/ui/components/chat/ChainSidePanel.tsx');
   await clearActiveKey();
   const store = await makeVaultStore();
   await store.dispatch(
@@ -96,14 +96,21 @@ test('Chain Agents panel masks a member name it cannot open', async () => {
       },
     }),
   );
+  // The member holds a work lease, so it is listed under Running.
+  await store.dispatch(
+    tasksApi.util.upsertQueryData('fetchTaskSummaries', { chainId: 'chain_mcp' }, {
+      tasks: [{ task_id: 'tsk_1', chain_id: 'chain_mcp', title: 'Ticket', state: 'in_progress', publish_state: 'published', kind: 'task', attempt_no: 1,
+        leases: [{ lease_id: 'l1', kind: 'work', holder_instance_id: 'inst_mcp' }] }],
+    } as any),
+  );
   const html = renderToStaticMarkup(
     React.createElement(Provider, {
       store,
-      children: React.createElement(ChainOverviewPanel, { chainId: 'chain_mcp', projectId: '', projectVcsEnabled: false }),
+      children: React.createElement(ChainSidePanel, { chainId: 'chain_mcp', open: true, onOpenChange: () => {}, onOpenTab: () => {} }),
     }),
   );
   store.dispatch(tasksApi.util.resetApiState());
-  assert.match(html, /data-debug-id="chain-overview-agent-row-inst_mcp"/);
+  assert.match(html, /data-debug-id="chain-side-panel-agent-inst_mcp"/);
   assert.doesNotMatch(html, /vault:v2:/, 'ciphertext must not reach the DOM (text or title attribute)');
   assert.match(html, /Encrypted/);
 });
