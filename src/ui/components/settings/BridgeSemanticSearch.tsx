@@ -32,17 +32,25 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
   const [saving, setSaving] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  // Counts finished reads, so every read (even one with the same reply or a
+  // failed one) schedules the next poll while the bridge is still working.
+  const [reads, setReads] = useState(0);
   const savingRef = useRef(false);
+  // A save answers for the bridge it was sent to; ignore it once the page shows another.
+  const pathRef = useRef(path);
+  pathRef.current = path;
   const ids = useId();
   const debug = `settings-bridge-semantic-${bridgeId}`;
   const platformReason = semanticPlatformUnsupported(bridge);
 
+  useEffect(() => { setReply(undefined); setDetailsOpen(false); setSaveError(''); }, [path]);
   useEffect(() => {
     let active = true;
     setLoadError('');
     if (!online) { setReply(undefined); return; }
     void cookieJsonFetch(path).then((raw) => { if (active) setReply(parseEmbeddingReply(raw)); })
-      .catch((err) => { if (active) setLoadError(apiErrorText(err, 'Could not load the semantic search setting')); });
+      .catch((err) => { if (active) setLoadError(apiErrorText(err, 'Could not load the semantic search setting')); })
+      .finally(() => { if (active) setReads((n) => n + 1); });
     return () => { active = false; };
   }, [online, path, refresh]);
 
@@ -52,7 +60,7 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
     if (!online || !status || !semanticStillWorking(status.state) || saving) return;
     const timer = setTimeout(() => setRefresh((n) => n + 1), pollMs);
     return () => clearTimeout(timer);
-  }, [online, status?.state, status?.text, saving, pollMs]);
+  }, [online, status?.state, reads, saving, pollMs]);
 
   async function save(body: ReturnType<typeof semanticSwitchBody>) {
     if (savingRef.current) return;
@@ -60,9 +68,10 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
     setSaving(true);
     setSaveError('');
     try {
-      setReply(parseEmbeddingReply(await cookieMutation(path, 'PUT', body)));
+      const saved = parseEmbeddingReply(await cookieMutation(path, 'PUT', body));
+      if (pathRef.current === path) { setReply(saved); setReads((n) => n + 1); }
     } catch (err) {
-      setSaveError(apiErrorText(err, 'Could not save the semantic search setting'));
+      if (pathRef.current === path) setSaveError(apiErrorText(err, 'Could not save the semantic search setting'));
     } finally {
       savingRef.current = false;
       setSaving(false);

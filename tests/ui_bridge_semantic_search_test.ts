@@ -202,3 +202,54 @@ test('a save error keeps the last setting and is announced', async () => {
     assert.match(view.q('-error').textContent!, /offline|Could not save/i);
   } finally { view.close(); }
 });
+
+test('polling continues while a repeated or failed read leaves the status unchanged', async () => {
+  // Review finding (attempt 1): the poll only re-armed when the status text changed.
+  let gets = 0;
+  const building = () => reply({ state: 'building', status: 'busy', vectors_built: 0, vectors_total: 8000 });
+  const view = await render({}, () => {
+    gets += 1;
+    if (gets <= 3) return building(); // initial read, then the same reply twice
+    if (gets === 4) return new Response(JSON.stringify({ error: { message: 'Bridge busy' } }), { status: 503 });
+    return reply({ state: 'ready', status: 'ready' });
+  });
+  try {
+    assert.equal(view.q('-status').textContent, 'Building vectors 0 / 8,000');
+    for (let i = 0; i < 20 && !/^Ready\. /.test(view.q('-status').textContent!); i += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    }
+    assert.match(view.q('-status').textContent!, /^Ready\. /);
+    assert.ok(gets >= 5, `kept polling through repeated and failed reads (${gets} reads)`);
+  } finally { view.close(); }
+});
+
+test('a save answered after the page moved to another bridge is ignored, and Details resets', async () => {
+  const container = dom.window.document.createElement('div');
+  dom.window.document.body.replaceChildren(container);
+  const previousFetch = globalThis.fetch;
+  let finishPut: (() => void) | undefined;
+  globalThis.fetch = (async (input: any, init: any = {}) => {
+    const url = String(input);
+    if ((init.method || 'GET') === 'PUT') {
+      await new Promise<void>((resolve) => { finishPut = resolve; });
+      return Response.json({ data: reply({ state: 'downloading', download_bytes: 1, download_total: SMALL.bytes }) });
+    }
+    return Response.json({ data: url.includes('brg-2') ? reply({ config: OFF, status: 'disabled', state: 'off' }) : reply({ state: 'ready', status: 'ready' }) });
+  }) as typeof fetch;
+  const root = createRoot(container);
+  const show = async (bridgeId: string) => act(async () => {
+    root.render(React.createElement(BridgeSemanticSearch, { bridgeId, bridge: { machine_os: 'linux' }, online: true, pollMs: 1000 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const q = (id: string, suffix: string) => container.querySelector(`[data-debug-id="settings-bridge-semantic-${id}${suffix}"]`) as HTMLElement;
+  try {
+    await show('brg-1');
+    await click(q('brg-1', '-details-toggle'));
+    assert.ok(q('brg-1', '-details'));
+    await act(async () => { q('brg-1', '-idle-only').click(); });
+    await show('brg-2');
+    assert.equal(q('brg-2', '-details'), null, 'Details does not carry over to another bridge');
+    await act(async () => { finishPut!(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    assert.match(q('brg-2', '-status').textContent!, /^Off\./, 'the late brg-1 reply is not shown for brg-2');
+  } finally { act(() => root.unmount()); globalThis.fetch = previousFetch; }
+});
