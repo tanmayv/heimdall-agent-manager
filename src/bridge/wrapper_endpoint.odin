@@ -314,6 +314,8 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
 	if bridge_local_spoofable_params(params) do return bridge_local_response_error(request_id, "forbidden", "local callers cannot spoof owner, sender, instance, or Hub credentials")
 	// The supervisor's agent gate: its own control token, never an agent token.
 	if strings.has_prefix(method, "supervisor.") do return bridge_supervisor_control_handle(request_id, method, token)
+	// The desktop app's browser relay: its own control token (browser_desktop.odin).
+	if strings.has_prefix(method, "desktop.") do return bridge_desktop_control_handle(request_id, method, token, params)
 	rec, ok := bridge_agent_token_verify(token)
 	if !ok do return bridge_local_response_error(request_id, "unauthenticated", "local agent token is invalid or rotated")
 	if !bridge_local_method_allowed(method, rec.role) do return bridge_local_response_error(request_id, "forbidden", "method is not allowed for this local token role")

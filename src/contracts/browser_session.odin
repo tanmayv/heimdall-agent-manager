@@ -20,6 +20,11 @@ import "core:unicode/utf8"
 
 BROWSER_PROTOCOL_VERSION :: 1
 BRIDGE_FEATURE_BROWSER_SESSION_V1 :: "browser_session_v1"
+// The bridge hosts desktop-backed sessions (backing "desktop"): the page lives
+// in the Heimdall desktop app's webview on the bridge's machine and the bridge
+// drives it through the app's relay (docs/shared-browser.md, "Desktop-backed
+// sessions").
+BRIDGE_FEATURE_BROWSER_DESKTOP_V1 :: "browser_desktop_v1"
 
 BROWSER_MAX_MESSAGE_BYTES :: 8 * 1024
 BROWSER_MAX_INPUT_BYTES :: STREAM_MAX_INPUT_BYTES
@@ -68,6 +73,14 @@ BROWSER_CONTROL_VIEW_ANOTHER_VIEWER :: "another-viewer"
 BROWSER_CONTROL_VIEW_AGENT :: "agent"
 BROWSER_CONTROL_VIEW_UNCLAIMED :: "unclaimed"
 
+// Where a session's page lives. stream: a tab in the bridge's shared headless
+// Chromium, shown to viewers as screencast frames. desktop: a webview of the
+// Heimdall desktop app on the bridge's machine, which the person sees natively;
+// the bridge sends no frames for it. On the wire the member is present only for
+// desktop, so stream sessions encode exactly as before backing existed.
+BROWSER_BACKING_STREAM :: "stream"
+BROWSER_BACKING_DESKTOP :: "desktop"
+
 // Agent cursor kinds.
 BROWSER_CURSOR_MOVE :: "move"
 BROWSER_CURSOR_CLICK :: "click"
@@ -75,8 +88,9 @@ BROWSER_CURSOR_CLICK :: "click"
 // ---- Hub -> bridge -------------------------------------------------------
 
 // Opens a new tab owned by the session. instance is empty for a person's
-// session and names the agent instance for an agent's session.
-Browser_Open :: struct {session_id, command_id, owner, instance, url: string}
+// session and names the agent instance for an agent's session. backing is a
+// BROWSER_BACKING_* value ("" reads as stream).
+Browser_Open :: struct {session_id, command_id, owner, instance, url, backing: string}
 Browser_Navigate :: struct {session_id, command_id, url: string}
 Browser_History :: struct {session_id, command_id, action: string}
 Browser_Close :: struct {session_id, command_id: string}
@@ -111,7 +125,7 @@ Browser_Command_Result :: struct {session_id, command_id: string, ok: bool, code
 // Sent after a successful open and again for every live session after each
 // (re)connect, followed by browser_tab_state and browser_control_state, so
 // the Hub can rebuild its registry.
-Browser_Session_Announce :: struct {session_id, owner, instance: string}
+Browser_Session_Announce :: struct {session_id, owner, instance, backing: string}
 Browser_Tab_State :: struct {
 	session_id, url, title: string,
 	loading, can_go_back, can_go_forward: bool,
@@ -146,6 +160,18 @@ BROWSER_END_REASONS :: [?]string{
 	"browser_exited",// the shared browser went away
 	"source_error",  // CDP failure
 	"instance_ended",// the owning agent instance stopped
+}
+
+// "" (absent on the wire) is a stream session.
+browser_backing_valid :: proc(backing: string) -> bool {
+	return backing == "" || backing == BROWSER_BACKING_STREAM || backing == BROWSER_BACKING_DESKTOP
+}
+
+browser_backing_is_desktop :: proc(backing: string) -> bool { return backing == BROWSER_BACKING_DESKTOP }
+
+// The backing as reported to people and the session API: never empty.
+browser_backing_name :: proc(backing: string) -> string {
+	return BROWSER_BACKING_DESKTOP if backing == BROWSER_BACKING_DESKTOP else BROWSER_BACKING_STREAM
 }
 
 browser_code_valid :: proc(code: string) -> bool {
@@ -233,7 +259,7 @@ browser_message_valid :: proc(message: Browser_Message) -> bool {
 	case Browser_Open:
 		return browser_session_id_valid(m.session_id) && multi_question_valid_id(m.command_id) &&
 			multi_question_valid_id(m.owner) && (m.instance == "" || multi_question_valid_id(m.instance)) &&
-			browser_url_valid(m.url)
+			browser_url_valid(m.url) && browser_backing_valid(m.backing)
 	case Browser_Navigate:
 		return browser_session_id_valid(m.session_id) && multi_question_valid_id(m.command_id) && browser_url_valid(m.url)
 	case Browser_History:
@@ -263,7 +289,7 @@ browser_message_valid :: proc(message: Browser_Message) -> bool {
 		return m.code == "" if m.ok else browser_code_valid(m.code)
 	case Browser_Session_Announce:
 		return browser_session_id_valid(m.session_id) && multi_question_valid_id(m.owner) &&
-			(m.instance == "" || multi_question_valid_id(m.instance))
+			(m.instance == "" || multi_question_valid_id(m.instance)) && browser_backing_valid(m.backing)
 	case Browser_Tab_State:
 		return browser_session_id_valid(m.session_id) && browser_reported_url_valid(m.url) && browser_title_valid(m.title)
 	case Browser_Control_State:
@@ -327,7 +353,11 @@ browser_encode :: proc(message: Browser_Message, allocator := context.allocator)
 	if !browser_message_valid(message) do return nil
 	kind := browser_message_type(message)
 	switch m in message {
-	case Browser_Open: return browser_marshal(kind, m, allocator)
+	case Browser_Open:
+		if browser_backing_is_desktop(m.backing) do return browser_marshal(kind, m, allocator)
+		return browser_marshal(kind, struct {session_id, command_id, owner, instance, url: string}{
+			m.session_id, m.command_id, m.owner, m.instance, m.url,
+		}, allocator)
 	case Browser_Navigate: return browser_marshal(kind, m, allocator)
 	case Browser_History: return browser_marshal(kind, m, allocator)
 	case Browser_Close: return browser_marshal(kind, m, allocator)
@@ -337,7 +367,9 @@ browser_encode :: proc(message: Browser_Message, allocator := context.allocator)
 	case Browser_Control: return browser_marshal(kind, m, allocator)
 	case Browser_Input: return browser_encode_input(m, allocator)
 	case Browser_Command_Result: return browser_marshal(kind, m, allocator)
-	case Browser_Session_Announce: return browser_marshal(kind, m, allocator)
+	case Browser_Session_Announce:
+		if browser_backing_is_desktop(m.backing) do return browser_marshal(kind, m, allocator)
+		return browser_marshal(kind, struct {session_id, owner, instance: string}{m.session_id, m.owner, m.instance}, allocator)
 	case Browser_Tab_State: return browser_marshal(kind, m, allocator)
 	case Browser_Control_State: return browser_marshal(kind, m, allocator)
 	case Browser_Cursor: return browser_marshal(kind, m, allocator)
@@ -388,6 +420,18 @@ browser_bool :: proc(o: json.Object, key: string, out: ^bool) -> bool {
 	return ok
 }
 
+// The optional backing member: absent is stream; present must be desktop (a
+// stream session never carries it, so "stream" on the wire is refused too).
+@(private = "file")
+browser_backing_parse :: proc(o: json.Object, out: ^string) -> (present, ok: bool) {
+	if "backing" not_in o {
+		out^ = BROWSER_BACKING_STREAM
+		return false, true
+	}
+	if !browser_str(o, "backing", out) || out^ != BROWSER_BACKING_DESKTOP do return true, false
+	return true, true
+}
+
 @(private = "file")
 browser_holder_parse :: proc(v: json.Value) -> (Browser_Holder, bool) {
 	o, ok := v.(json.Object)
@@ -415,7 +459,9 @@ browser_decode :: proc(raw: string, allocator := context.temp_allocator) -> (Bro
 	switch string(kind) {
 	case "browser_open":
 		m: Browser_Open
-		valid = browser_keys(p, "session_id", "command_id", "owner", "instance", "url") &&
+		has_backing, backing_ok := browser_backing_parse(p, &m.backing)
+		valid = backing_ok && (browser_keys(p, "session_id", "command_id", "owner", "instance", "url", "backing") if has_backing else
+				browser_keys(p, "session_id", "command_id", "owner", "instance", "url")) &&
 			browser_str(p, "session_id", &m.session_id) && browser_str(p, "command_id", &m.command_id) &&
 			browser_str(p, "owner", &m.owner) && browser_str(p, "instance", &m.instance) && browser_str(p, "url", &m.url)
 		message = m
@@ -485,7 +531,9 @@ browser_decode :: proc(raw: string, allocator := context.temp_allocator) -> (Bro
 		message = m
 	case "browser_session_announce":
 		m: Browser_Session_Announce
-		valid = browser_keys(p, "session_id", "owner", "instance") && browser_str(p, "session_id", &m.session_id) &&
+		has_backing, backing_ok := browser_backing_parse(p, &m.backing)
+		valid = backing_ok && (browser_keys(p, "session_id", "owner", "instance", "backing") if has_backing else
+				browser_keys(p, "session_id", "owner", "instance")) && browser_str(p, "session_id", &m.session_id) &&
 			browser_str(p, "owner", &m.owner) && browser_str(p, "instance", &m.instance)
 		message = m
 	case "browser_tab_state":

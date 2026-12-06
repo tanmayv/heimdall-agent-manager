@@ -56,7 +56,9 @@ Browser_Viewer_Request :: union {
 
 // First message on the socket. viewer is the Hub-assigned viewer ID that
 // control states refer to; instance names the agent of an agent's session.
-Browser_Viewer_Hello :: struct {session_id, viewer, bridge_id, instance: string}
+// backing is stream or desktop (browser_backing_name): a desktop session's
+// page is shown by the desktop app's webview, and no frames follow.
+Browser_Viewer_Hello :: struct {session_id, viewer, bridge_id, instance, backing: string}
 // control is one of the BROWSER_CONTROL_VIEW_* values for this viewer.
 Browser_Viewer_Control_State :: struct {control: string}
 // The outcome of this viewer's navigate or history request. code is empty

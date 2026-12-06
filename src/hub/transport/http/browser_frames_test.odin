@@ -34,10 +34,10 @@ test_browser_frames_relay_between_bridge_and_viewers :: proc(t: ^testing.T) {
 	gen := hello.generation
 
 	// Another owner's announce is ignored; frames for unknown sessions too.
-	other_owner := contracts.browser_encode(contracts.Browser_Session_Announce{BROWSER_TEST_SESSION, "bob", ""}, context.temp_allocator)
+	other_owner := contracts.browser_encode(contracts.Browser_Session_Announce{BROWSER_TEST_SESSION, "bob", "", ""}, context.temp_allocator)
 	browser_bridge_text(&h, BROWSER_TEST_BRIDGE, gen, string(other_owner))
 	testing.expect(t, !browser_viewer_join(&h, "bob", BROWSER_TEST_SESSION, "v1", 0, 0))
-	announce := contracts.browser_encode(contracts.Browser_Session_Announce{BROWSER_TEST_SESSION, "alice", ""}, context.temp_allocator)
+	announce := contracts.browser_encode(contracts.Browser_Session_Announce{BROWSER_TEST_SESSION, "alice", "", ""}, context.temp_allocator)
 	browser_bridge_text(&h, BROWSER_TEST_BRIDGE, gen, string(announce))
 	testing.expect(t, !browser_viewer_join(&h, "bob", BROWSER_TEST_SESSION, "v1", 0, 0), "only the owner may view")
 

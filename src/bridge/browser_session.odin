@@ -25,7 +25,9 @@ import ws "odin_test:lib/ws"
 // command results, session announcements, tab state and session end. Control
 // and viewer input live in browser_control.odin, the agent CDP proxy in
 // browser_cdp_proxy.odin. An agent's own tab shared with `ham-ctl stream share`
-// (stream.odin) becomes an adopted session here.
+// (stream.odin) becomes an adopted session here. A desktop-backed session's
+// page is a webview of the Heimdall desktop app, reached through the app's
+// relay (browser_desktop.odin).
 
 // ---- Browser binary and launch ------------------------------------------
 
@@ -400,6 +402,11 @@ Browser_Session :: struct {
 	// it; closing the session only detaches. run_count pins the sharing run.
 	adopted: bool,
 	run_count: int,
+	// Desktop-backed: the page is a desktop app webview behind the relay of
+	// desktop_generation (browser_desktop.odin). target is set by the app's
+	// bind; the session never screencasts and never closes the webview.
+	desktop: bool,
+	desktop_generation: u64,
 }
 
 browser_mu: sync.Mutex
@@ -503,8 +510,15 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 			browser_orphan_result_locked(m.session_id, m.command_id, "limit")
 			return true
 		}
+		desktop := contracts.browser_backing_is_desktop(m.backing)
+		// A desktop session needs the desktop app's relay on this machine.
+		if desktop && browser_desktop_relay.port == 0 {
+			browser_orphan_result_locked(m.session_id, m.command_id, "browser_unavailable")
+			return true
+		}
 		s := new(Browser_Session, runtime.heap_allocator())
 		s.id, s.owner, s.instance = browser_clone(m.session_id), browser_clone(m.owner), browser_clone(m.instance)
+		s.desktop, s.desktop_generation = desktop, browser_desktop_relay.generation
 		s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
 		s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
 		s.state.session_id = s.id
@@ -526,7 +540,8 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 	case contracts.Browser_Control, contracts.Browser_Input:
 		browser_control_receive_locked(message)
 	case contracts.Browser_Attach:
-		if s := browser_find_locked(m.session_id); s != nil && !s.ended {
+		// The person sees a desktop session's page natively: no frames.
+		if s := browser_find_locked(m.session_id); s != nil && !s.ended && !s.desktop {
 			browser_pacer_attach(&s.pacer, m.max_width, m.max_height)
 		}
 	case contracts.Browser_Detach:
@@ -667,7 +682,8 @@ browser_hub_drain :: proc(conn: ^ws.Connection, send: Browser_Send = browser_sen
 		clear(&s.results)
 		if s.opened && !s.end_sent {
 			if s.announce_pending {
-				s.announce_pending = !send(conn, contracts.Browser_Session_Announce{s.id, s.owner, s.instance})
+				backing := contracts.BROWSER_BACKING_DESKTOP if s.desktop else contracts.BROWSER_BACKING_STREAM
+				s.announce_pending = !send(conn, contracts.Browser_Session_Announce{s.id, s.owner, s.instance, backing})
 			}
 			if s.state_dirty && !s.announce_pending {
 				s.state_dirty = !send(conn, s.state)
@@ -782,8 +798,9 @@ browser_worker_size_contents :: proc(w: ^Browser_Worker, buf: ^[dynamic]byte) ->
 // failed read leaves it mid-message).
 @(private = "file")
 browser_worker_release_target :: proc(w: ^Browser_Worker, profile: string, port: u16) {
-	// An adopted tab belongs to the agent; closing the connection detaches.
-	if w.target == "" || w.target_gone || w.session.adopted do return
+	// An adopted tab belongs to the agent and a desktop webview to the desktop
+	// app; closing the connection detaches.
+	if w.target == "" || w.target_gone || w.session.adopted || w.session.desktop do return
 	buf := make([dynamic]byte, context.temp_allocator)
 	id := browser_next_id(w)
 	if stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target}) {
@@ -905,8 +922,8 @@ browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) ->
 		sent = stream_cdp_command(w.conn, id, w.cdp_session, "Page.navigateToHistoryEntry", struct {entryId: int}{entry})
 	case "close":
 		w.close_requested = true
-		if w.session.adopted {
-			// Stop sharing: the agent keeps its tab.
+		if w.session.adopted || w.session.desktop {
+			// Stop sharing: the agent keeps its tab, the desktop app its webview.
 			sent = stream_cdp_command(w.conn, id, "", "Target.detachFromTarget", struct {sessionId: string}{w.cdp_session})
 		} else {
 			sent = stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target})
@@ -1053,11 +1070,66 @@ browser_worker_screencast_frame :: proc(w: ^Browser_Worker, message: Browser_CDP
 	return action != .Send_Then_Motion || browser_worker_screencast(w, .Motion)
 }
 
+// The desktop half of a session's start. The open is answered as soon as the
+// relay answers, because the desktop app creates the webview only once the
+// Hub has returned the session; the worker then waits for the app's bind and
+// connects to the relay's browser endpoint. A close before the bind ends the
+// session (closed); the bind timing out or the relay changing ends it with
+// source_error.
+@(private = "file")
+browser_desktop_worker_connect :: proc(w: ^Browser_Worker, open_command_id: string, reason: ^string) -> (conn: httpc.WebSocket, ok: bool) {
+	s := w.session
+	port, token, current := browser_desktop_relay_of(s.desktop_generation)
+	if !current { reason^ = "browser_unavailable"; return }
+	browser_id, answered := browser_desktop_probe(port, token)
+	if !answered { reason^ = "browser_unavailable"; return }
+	sync.mutex_lock(&browser_mu)
+	s.opened = true
+	s.announce_pending = true
+	s.control.dirty = true
+	browser_push_result_locked(s, open_command_id, true, "")
+	sync.mutex_unlock(&browser_mu)
+	start := time.tick_now()
+	for {
+		sync.mutex_lock(&browser_mu)
+		bound := s.target != ""
+		closing := -1
+		for c, i in s.commands do if c.action == "close" { closing = i; break }
+		if !bound && closing >= 0 {
+			c := s.commands[closing]
+			ordered_remove(&s.commands, closing)
+			browser_push_result_locked(s, c.command_id, true, "")
+			sync.mutex_unlock(&browser_mu)
+			browser_command_free(c)
+			reason^ = "closed"
+			return
+		}
+		sync.mutex_unlock(&browser_mu)
+		if bound do break
+		if time.tick_since(start) >= BROWSER_DESKTOP_BIND_TIMEOUT {
+			fmt.eprintln("bridge browser: the desktop app did not bind a desktop session's webview in time")
+			return
+		}
+		if _, _, still := browser_desktop_relay_of(s.desktop_generation); !still do return
+		time.sleep(20 * time.Millisecond)
+	}
+	port, token, current = browser_desktop_relay_of(s.desktop_generation)
+	if !current do return
+	url := fmt.tprintf("ws://127.0.0.1:%d/%s/devtools/browser/%s", port, token, browser_id)
+	err: httpc.Error
+	conn, err, _ = httpc.websocket_connect(url, "", 2000)
+	if err != .None do return {}, false
+	return conn, true
+}
+
 browser_session_worker :: proc(data: rawptr) {
 	s := cast(^Browser_Session)data
 	w := Browser_Worker{session = s}
 	reason := "source_error"
 	open_command: Browser_Command
+	// Runs last: a desktop session whose relay connection failed checks
+	// whether the desktop app is gone, which ends its other sessions too.
+	defer if s.desktop && reason == "source_error" do browser_desktop_relay_check(s.desktop_generation)
 	sync.mutex_lock(&browser_mu)
 	if len(s.commands) > 0 && s.commands[0].action == "open" {
 		open_command = s.commands[0]
@@ -1088,28 +1160,40 @@ browser_session_worker :: proc(data: rawptr) {
 		delete(w.cdp_session, runtime.heap_allocator())
 	}
 
+	conn: httpc.WebSocket
+	connected := false
+	defer if connected do httpc.websocket_close(&conn)
 	profile, port, binary := s.profile, s.port, s.binary
-	agent_port := s.agent_port
-	if profile == "" {
-		profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
-		agent_port = stream_profile_port(profile, bridge_config.browser_cdp_port)
-		port = browser_private_port(profile, agent_port)
-		binary = bridge_config.browser_binary
-	}
 	defer if raw_data(profile) != raw_data(s.profile) do delete(profile)
-	if profile == "" || port == 0 { reason = "browser_unavailable"; return }
-	// Serialize so two first opens do not both launch Chromium.
-	sync.mutex_lock(&browser_launch_mu)
-	conn, ensured, problem, used_port := browser_ensure(profile, port, binary, agent_port)
-	sync.mutex_unlock(&browser_launch_mu)
-	if ensured != .Ready {
-		fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
-		reason = "browser_unavailable"
-		return
+	if s.desktop {
+		ok: bool
+		conn, ok = browser_desktop_worker_connect(&w, open_command.command_id, &reason)
+		if !ok do return
+	} else {
+		agent_port := s.agent_port
+		if profile == "" {
+			profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
+			agent_port = stream_profile_port(profile, bridge_config.browser_cdp_port)
+			port = browser_private_port(profile, agent_port)
+			binary = bridge_config.browser_binary
+		}
+		if profile == "" || port == 0 { reason = "browser_unavailable"; return }
+		// Serialize so two first opens do not both launch Chromium.
+		sync.mutex_lock(&browser_launch_mu)
+		ensured: Browser_Ensure
+		problem: string
+		used_port: u16
+		conn, ensured, problem, used_port = browser_ensure(profile, port, binary, agent_port)
+		sync.mutex_unlock(&browser_launch_mu)
+		if ensured != .Ready {
+			fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
+			reason = "browser_unavailable"
+			return
+		}
+		port = used_port
 	}
-	defer httpc.websocket_close(&conn)
+	connected = true
 	w.conn = &conn
-	port = used_port
 	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
@@ -1118,9 +1202,9 @@ browser_session_worker :: proc(data: rawptr) {
 	id := browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.setDiscoverTargets", struct {discover: bool}{true}) do return
 	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
-	if s.adopted {
+	if s.adopted || s.desktop {
 		sync.mutex_lock(&browser_mu)
-		w.target = browser_clone(s.target) // Set before the worker starts.
+		w.target = browser_clone(s.target) // Set before the worker starts, or bound by the desktop app.
 		sync.mutex_unlock(&browser_mu)
 		if !stream_cdp_target_valid(w.target) do return
 	} else {
@@ -1147,18 +1231,22 @@ browser_session_worker :: proc(data: rawptr) {
 	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
 	free_all(context.temp_allocator)
 
-	sync.mutex_lock(&browser_mu)
-	s.opened = true
-	s.announce_pending = true
-	s.control.dirty = true // Announce, then tab state, then control state.
-	browser_push_result_locked(s, open_command.command_id, true, "")
-	sync.mutex_unlock(&browser_mu)
+	if !s.desktop { // A desktop session answered its open before the bind.
+		sync.mutex_lock(&browser_mu)
+		s.opened = true
+		s.announce_pending = true
+		s.control.dirty = true // Announce, then tab state, then control state.
+		browser_push_result_locked(s, open_command.command_id, true, "")
+		sync.mutex_unlock(&browser_mu)
+	}
 	fmt.eprintln("bridge browser: session opened")
 	// The open result reports the tab; the navigation shows in tab state.
 	if !browser_request_history(&w) do return
 	browser_worker_publish(&w)
 
-	reason = "browser_exited"
+	// The shared browser going away ends a stream session; for a desktop
+	// session it is the relay failing (browser_desktop_relay_check follows).
+	reason = "source_error" if s.desktop else "browser_exited"
 	for {
 		// Take one queued command per turn; the rest stay queued (and get a
 		// result) if the transport fails.

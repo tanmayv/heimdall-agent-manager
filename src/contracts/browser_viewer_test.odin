@@ -58,7 +58,8 @@ test_browser_viewer_decode_rejects_malformed_requests :: proc(t: ^testing.T) {
 
 @(test)
 test_browser_viewer_encoders_use_the_envelope :: proc(t: ^testing.T) {
-	hello := string(browser_viewer_encode_hello({"abcdef0123456789abcdef0123456789", "view_1", "brg_a", ""}, context.temp_allocator))
+	hello := string(browser_viewer_encode_hello({"abcdef0123456789abcdef0123456789", "view_1", "brg_a", "", BROWSER_BACKING_DESKTOP}, context.temp_allocator))
+	testing.expect(t, strings.contains(hello, `"backing":"desktop"`))
 	testing.expect(t, strings.has_prefix(hello, `{"type":"browser_viewer_hello","protocol_version":1,"payload":{`))
 	state := string(browser_viewer_encode_control_state({BROWSER_CONTROL_VIEW_YOU}, context.temp_allocator))
 	testing.expect(t, strings.contains(state, `"control":"you"`))

@@ -30,8 +30,8 @@ test_browser_messages_round_trip :: proc(t: ^testing.T) {
 		Stream_Input_Text{"héllo"},
 	}
 	messages := [?]Browser_Message{
-		Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "", "https://example.com/a?b=c#d"},
-		Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "inst_1", "about:blank"},
+		Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "", "https://example.com/a?b=c#d", ""},
+		Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "inst_1", "about:blank", ""},
 		Browser_Navigate{TEST_BROWSER_ID, "cmd_2", "http://localhost:5173/"},
 		Browser_History{TEST_BROWSER_ID, "cmd_3", BROWSER_HISTORY_BACK},
 		Browser_History{TEST_BROWSER_ID, "cmd_3", BROWSER_HISTORY_FORWARD},
@@ -48,7 +48,9 @@ test_browser_messages_round_trip :: proc(t: ^testing.T) {
 		Browser_Input{TEST_BROWSER_ID, "view_1", events[:]},
 		Browser_Command_Result{TEST_BROWSER_ID, "cmd_1", true, ""},
 		Browser_Command_Result{TEST_BROWSER_ID, "cmd_1", false, "browser_unavailable"},
-		Browser_Session_Announce{TEST_BROWSER_ID, "owner_1", "inst_1"},
+		Browser_Session_Announce{TEST_BROWSER_ID, "owner_1", "inst_1", ""},
+		Browser_Session_Announce{TEST_BROWSER_ID, "owner_1", "", BROWSER_BACKING_DESKTOP},
+		Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "", "https://example.com/", BROWSER_BACKING_DESKTOP},
 		Browser_Tab_State{TEST_BROWSER_ID, "https://example.com/", "Example \"title\" 漢", true, true, false},
 		Browser_Tab_State{TEST_BROWSER_ID, "", "", false, false, false},
 		Browser_Control_State{TEST_BROWSER_ID, {BROWSER_HOLDER_NONE, ""}},
@@ -66,10 +68,12 @@ test_browser_messages_round_trip :: proc(t: ^testing.T) {
 @(test)
 test_browser_encode_rejects_invalid :: proc(t: ^testing.T) {
 	bad := [?]Browser_Message{
-		Browser_Open{"0123", "cmd", "owner", "", "https://example.com"},
-		Browser_Open{TEST_BROWSER_ID, "", "owner", "", "https://example.com"},
-		Browser_Open{TEST_BROWSER_ID, "cmd", "owner", "bad id", "https://example.com"},
-		Browser_Open{TEST_BROWSER_ID, "cmd", "owner", "", "file:///etc/passwd"},
+		Browser_Open{"0123", "cmd", "owner", "", "https://example.com", ""},
+		Browser_Open{TEST_BROWSER_ID, "", "owner", "", "https://example.com", ""},
+		Browser_Open{TEST_BROWSER_ID, "cmd", "owner", "bad id", "https://example.com", ""},
+		Browser_Open{TEST_BROWSER_ID, "cmd", "owner", "", "file:///etc/passwd", ""},
+		Browser_Open{TEST_BROWSER_ID, "cmd", "owner", "", "https://example.com", "webview"},
+		Browser_Session_Announce{TEST_BROWSER_ID, "owner", "", "native"},
 		Browser_Navigate{TEST_BROWSER_ID, "cmd", "javascript:alert(1)"},
 		Browser_Navigate{TEST_BROWSER_ID, "cmd", "chrome://settings"},
 		Browser_Navigate{TEST_BROWSER_ID, "cmd", "data:text/html,hi"},
@@ -233,4 +237,37 @@ test_browser_frame_size_clamps :: proc(t: ^testing.T) {
 	message, ok := browser_decode(raw)
 	attach, is_attach := message.(Browser_Attach)
 	testing.expect(t, ok && is_attach && attach.max_width == 1024 && attach.max_height == 768)
+}
+
+// Stream sessions keep their wire format (no backing member); desktop
+// sessions carry backing "desktop", and nothing else is accepted there.
+@(test)
+test_browser_backing_on_the_wire :: proc(t: ^testing.T) {
+	stream := string(browser_encode(Browser_Open{TEST_BROWSER_ID, "cmd_1", "owner_1", "", "about:blank", BROWSER_BACKING_STREAM}, context.temp_allocator))
+	testing.expect_value(t, stream, `{"type":"browser_open","protocol_version":1,"payload":{"session_id":"0123456789abcdef0123456789abcdef","command_id":"cmd_1","owner":"owner_1","instance":"","url":"about:blank"}}`)
+	legacy := string(browser_encode(Browser_Session_Announce{TEST_BROWSER_ID, "owner_1", "", ""}, context.temp_allocator))
+	testing.expect(t, !strings.contains(legacy, "backing"), legacy)
+	desktop := string(browser_encode(Browser_Session_Announce{TEST_BROWSER_ID, "owner_1", "", BROWSER_BACKING_DESKTOP}, context.temp_allocator))
+	testing.expect(t, strings.contains(desktop, `"backing":"desktop"`), desktop)
+
+	// A message without the member is a stream session.
+	got, ok := browser_decode(stream)
+	open, is_open := got.(Browser_Open)
+	testing.expect(t, ok && is_open && open.backing == BROWSER_BACKING_STREAM)
+	got, ok = browser_decode(desktop)
+	announce, is_announce := got.(Browser_Session_Announce)
+	testing.expect(t, ok && is_announce && announce.backing == BROWSER_BACKING_DESKTOP)
+
+	for raw in ([?]string{
+		strings.concatenate({stream[:len(stream) - 2], `,"backing":"stream"}}`}, context.temp_allocator),
+		strings.concatenate({stream[:len(stream) - 2], `,"backing":"webview"}}`}, context.temp_allocator),
+		strings.concatenate({stream[:len(stream) - 2], `,"backing":null}}`}, context.temp_allocator),
+		strings.concatenate({stream[:len(stream) - 2], `,"backing":"desktop","backing":"desktop"}}`}, context.temp_allocator),
+		strings.concatenate({desktop[:len(desktop) - 2], `,"extra":1}}`}, context.temp_allocator),
+	}) {
+		_, accepted := browser_decode(raw)
+		testing.expectf(t, !accepted, "accepted %s", raw)
+	}
+	testing.expect_value(t, browser_backing_name(""), BROWSER_BACKING_STREAM)
+	testing.expect_value(t, browser_backing_name(BROWSER_BACKING_DESKTOP), BROWSER_BACKING_DESKTOP)
 }

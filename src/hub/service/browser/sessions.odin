@@ -30,6 +30,7 @@ Command_Kind :: enum u8 {Open, Navigate, History, Close}
 
 Pending :: struct {
 	command_id, session_id, owner, bridge: string,
+	backing: string, // Opens: the requested contracts.BROWSER_BACKING_*.
 	viewer, ref: string, // Set for commands a viewer sent; results go back to it.
 	generation: int,
 	kind: Command_Kind,
@@ -76,6 +77,7 @@ pending_free :: proc(p: ^Pending) {
 	delete(p.session_id)
 	delete(p.owner)
 	delete(p.bridge)
+	delete(p.backing)
 	delete(p.viewer)
 	delete(p.ref)
 	delete(p.code)
@@ -131,7 +133,8 @@ session_counts :: proc(reg: ^Registry, owner, bridge: string) -> (by_owner, by_b
 
 // Reserves a session slot for an open the caller is about to send. The slot
 // counts against both limits until the bridge answers or the command times out.
-open_begin :: proc(reg: ^Registry, session_id, command_id, owner, bridge: string, generation: int, now: time.Tick) -> Begin_Error {
+// backing is the session's contracts.BROWSER_BACKING_* ("" for stream).
+open_begin :: proc(reg: ^Registry, session_id, command_id, owner, bridge: string, generation: int, now: time.Tick, backing := "") -> Begin_Error {
 	if session_id in reg.relays || command_id in reg.pending do return .Duplicate
 	for _, p in reg.pending do if p.session_id == session_id do return .Duplicate
 	if pending_count(reg, owner) >= MAX_PENDING_PER_USER do return .Busy
@@ -139,6 +142,7 @@ open_begin :: proc(reg: ^Registry, session_id, command_id, owner, bridge: string
 	if by_bridge >= contracts.BROWSER_MAX_SESSIONS_PER_BRIDGE do return .Bridge_Limit
 	if by_owner >= MAX_SESSIONS_PER_USER do return .User_Limit
 	pending_add(reg, .Open, command_id, session_id, owner, bridge, generation, "", "", now)
+	reg.pending[command_id].backing = strings.clone(contracts.browser_backing_name(backing))
 	return .None
 }
 
@@ -179,6 +183,7 @@ command_result :: proc(reg: ^Registry, m: contracts.Browser_Command_Result, brid
 	switch p.kind {
 	case .Open:
 		if ok && !announce(reg, p.session_id, p.owner, bridge, generation) do ok, code = false, "limit"
+		if ok do set_backing(reg.relays[p.session_id], p.backing)
 	case .Close:
 		if ok do end_session(reg, p.session_id, "closed")
 	case .Navigate, .History:
@@ -316,6 +321,13 @@ set_instance :: proc(r: ^Relay, instance: string) {
 	r.instance = strings.clone(instance)
 }
 
+set_backing :: proc(r: ^Relay, backing: string) {
+	name := contracts.browser_backing_name(backing)
+	if r.backing == name do return
+	delete(r.backing)
+	r.backing = strings.clone(name)
+}
+
 set_tab_state :: proc(r: ^Relay, m: contracts.Browser_Tab_State) {
 	if r.tab_version > 0 && r.tab.url == m.url && r.tab.title == m.title && r.tab.loading == m.loading &&
 	   r.tab.can_go_back == m.can_go_back && r.tab.can_go_forward == m.can_go_forward {
@@ -361,6 +373,7 @@ state_of :: proc(r: ^Relay, allocator := context.temp_allocator) -> State {
 // One session as the session API lists it.
 Session_View :: struct {
 	session_id, bridge_id, instance, url, title: string,
+	backing: string, // stream or desktop
 	loading, can_go_back, can_go_forward: bool,
 	control: string, // Holder kind: none, viewer or agent.
 	viewers: int,
@@ -371,6 +384,7 @@ session_view :: proc(r: ^Relay, allocator := context.temp_allocator) -> Session_
 	return {
 		strings.clone(r.session_id, allocator), strings.clone(r.bridge, allocator), strings.clone(r.instance, allocator),
 		strings.clone(r.tab.url, allocator), strings.clone(r.tab.title, allocator),
+		strings.clone(contracts.browser_backing_name(r.backing), allocator),
 		r.tab.loading, r.tab.can_go_back, r.tab.can_go_forward,
 		strings.clone(control, allocator), len(r.viewers),
 	}

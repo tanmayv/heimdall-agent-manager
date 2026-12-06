@@ -494,6 +494,68 @@ wiring build on it.
   `--ozone-platform=headless`. A view hidden with `setBounds(..., false)` in a
   shown window still captures.
 
+## Desktop-backed sessions (bridge and Hub)
+
+A session has a **backing**: `stream` (the default; the bridge's shared
+browser renders the page and streams frames) or `desktop` (the page is a
+desktop app webview, above). Everything else (tab state, navigation, control,
+agent access, cursor events, end reasons) works the same for both.
+
+- **Contracts.** `browser_open` and `browser_session_announce` carry an
+  optional `backing` member, present only as `"desktop"`; absent means stream,
+  so stream messages are byte-for-byte unchanged and any other value is
+  rejected. `browser_viewer_hello` carries `backing` (`stream`|`desktop`).
+  Bridges that host desktop sessions advertise the `browser_desktop_v1`
+  runtime feature.
+- **Hub.** `POST /api/v1/browser/sessions` takes an optional
+  `"backing":"desktop"` (409 `bridge_too_old` when the bridge lacks the
+  feature; 400 for other values). Session views and `GET .../bridges` entries
+  report `backing` and `desktop` respectively. The Hub never relays frames for
+  a desktop session: pieces are dropped and acked.
+- **Registration.** The bridge writes `desktop-browser.json` (mode 0600) next
+  to its config: `{v, endpoint, token, pid, bridge_id}`, a per-start desktop
+  control token separate from agent tokens and the supervisor token. The desktop
+  app sends JSONL requests on that local endpoint (unix socket or loopback TCP)
+  with that token:
+
+  | Method | Params | Result |
+  | --- | --- | --- |
+  | `desktop.browser.register` | `relay` | `{"registered":true,"generation":N}` |
+  | `desktop.browser.unregister` | none | `{"registered":false}` |
+  | `desktop.browser.bind` | `session_id`, `target_id` | `{"bound":true}` |
+  | `desktop.browser.input` | `session_id`, `viewer?` | `{"taken":true}` |
+
+  The relay must be exactly `http://127.0.0.1:<port>/<token>/` and answer
+  `json/version` with a matching browser socket, or it is refused
+  (`invalid`/`unavailable`). Registering the same relay again is a no-op; a
+  different relay (the app restarted) ends the old relay's sessions. Errors:
+  `unauthenticated`, `invalid`, `unavailable`, `not_found`, `duplicate`,
+  `forbidden` (unknown method).
+- **Opening.** A desktop `browser_open` with no relay registered fails with
+  `browser_unavailable`. Otherwise the bridge answers the open at once (the
+  desktop app needs the session id to create its view), then waits up to 30 s
+  for `desktop.browser.bind` with the view's relay target id, attaches to it
+  through the relay and reports tab state as usual. `browser_attach` is
+  ignored (no frames). Closing detaches; the webview is closed by the app.
+- **Native input.** The app reports a person's input in the webview with
+  `desktop.browser.input`: it is a viewer take (holder id `viewer`, or
+  `desktop` when none is given), so the generation bumps and agent input is
+  refused until the person releases, exactly like taking control in a
+  Browser tab.
+- **Ending.** When the relay connection drops, the session ends with
+  `source_error`; the bridge then probes the relay and, if it no longer
+  answers, unregisters it (later desktop opens fail fast).
+- **Agents.** The CDP proxy serves the registered relay under `/desktop/`
+  (`http://127.0.0.1:<proxy port>/desktop/json/version`, and the
+  `/desktop/devtools/...` sockets). The relay token never reaches agents:
+  URLs are rewritten to the proxy and the token is masked. Input and
+  navigation on a relay page that is not a bound desktop session fail with
+  "not a shared browser session yet"; on a bound one they follow the same
+  control gating and cursor events as stream sessions. `browser_session_cdp`
+  in `src/bridge/browser_desktop.odin` returns the CDP route (relay port,
+  prefix, target, or the shared browser) for a session, for the agent
+  `agent.browser.*` commands.
+
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
@@ -537,6 +599,15 @@ agent port is closed and the session runs on the private port) also need
 over the browser and page sockets; with `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
 `playwright-core` package directory it also runs Playwright's
 `connectOverCDP` against the proxy (node must be on `PATH`).
+
+Desktop-backed sessions: `contracts.test_browser_backing_on_the_wire`,
+`main.test_browser_desktop_relay_url_and_auth`,
+`main.test_browser_desktop_sessions_registration_and_control` and
+`main.test_browser_desktop_session_through_relay` (a fake desktop relay over
+real sockets: register, open, bind, agent input through the `/desktop/`
+proxy route, native-input take and refusal, relay loss), plus
+`browser.test_browser_sessions_backing` and
+`http.test_browser_session_api_desktop_backing` (Hub).
 
 Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
 a fake Electron): loopback bind, token, Origin and Host checks, Target

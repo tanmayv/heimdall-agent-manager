@@ -49,6 +49,7 @@ Relay :: struct {
 	frames, discarded: u64,
 	// Session state for viewers (sessions.odin). Strings are owned.
 	instance: string,
+	backing: string, // contracts.BROWSER_BACKING_*; set from the open and every announce.
 	tab: contracts.Browser_Tab_State,
 	holder: contracts.Browser_Holder,
 	cursor: contracts.Browser_Cursor,
@@ -86,6 +87,7 @@ relay_free :: proc(r: ^Relay) {
 	delete(r.owner)
 	delete(r.bridge)
 	delete(r.instance)
+	delete(r.backing)
 	tab_state_free(&r.tab)
 	holder_free(&r.holder)
 	free(r)
@@ -185,7 +187,8 @@ viewer_push :: proc(v: ^Viewer, frame: Frame) {
 // behalf (0 for none) when the relay throws a frame away: out-of-order or
 // mismatched pieces, a frame over BROWSER_MAX_FRAME_BYTES, or no viewers.
 accept_piece :: proc(r: ^Relay, p: contracts.Stream_Piece) -> (ack: i64) {
-	if p.mime != contracts.BROWSER_MIME_JPEG do return relay_discard(r, p.frame_seq)
+	// A desktop session's page is shown by the desktop app: it has no frames.
+	if p.mime != contracts.BROWSER_MIME_JPEG || contracts.browser_backing_is_desktop(r.backing) do return relay_discard(r, p.frame_seq)
 	if p.piece_index == 0 {
 		clear(&r.partial)
 		r.seq, r.next_piece, r.count = p.frame_seq, 0, p.piece_count

@@ -128,6 +128,7 @@ Browser_Bridge_View :: struct {
 	bridge_id, label: string,
 	online: bool,    // connected now
 	supported: bool, // the bridge advertises browser sessions
+	desktop: bool,   // and desktop-backed sessions (backing "desktop")
 	sessions: int,   // the caller's live sessions on it
 }
 
@@ -146,6 +147,7 @@ browser_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 				bridge_id = b.bridge_id, label = label,
 				online = browser_bridge_generation(h, auth.user_id, b.bridge_id) != 0,
 				supported = placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1),
+				desktop = placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1),
 			})
 		}
 	}
@@ -168,7 +170,11 @@ browser_sessions_list_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return secure_form_no_store(respond_success_typed(sessions[:], req.request_id, ""))
 }
 
-Browser_Open_Request :: struct {bridge_id, url: string}
+// backing is optional: stream (the default) or desktop. A desktop session's
+// page is a webview of the Heimdall desktop app on the bridge's machine, so
+// only that app asks for one; the bridge refuses it (browser_unavailable)
+// when no desktop app has registered with it.
+Browser_Open_Request :: struct {bridge_id, url, backing: string}
 
 browser_sessions_open_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Bridge_Handlers)(ctx)
@@ -184,12 +190,20 @@ browser_sessions_open_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !contracts.browser_url_valid(input.url) {
 		return browser_no_store_error(req, .Validation_Failed, "url must be http(s) with a host, or about:blank")
 	}
+	if !contracts.browser_backing_valid(input.backing) {
+		return browser_no_store_error(req, .Validation_Failed, "backing must be stream or desktop")
+	}
+	desktop := contracts.browser_backing_is_desktop(input.backing)
+	backing := contracts.BROWSER_BACKING_DESKTOP if desktop else ""
 	if h.bridges != nil {
 		b, found, err := bridge_service.get_bridge(h.bridges, auth, input.bridge_id)
 		if err.code != .None && err.code != .Not_Found do return secure_form_no_store(respond_error(err, req.request_id))
 		if !found || string(b.owner_user_id) != auth.user_id do return browser_no_store_error(req, .Not_Found, "bridge not found")
 		if !placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1) {
 			return browser_no_store_error(req, .Conflict, "bridge_too_old: update the bridge to use the shared browser")
+		}
+		if desktop && !placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1) {
+			return browser_no_store_error(req, .Conflict, "bridge_too_old: update the bridge to use desktop browser tabs")
 		}
 	}
 	generation := browser_bridge_generation(h, auth.user_id, input.bridge_id)
@@ -200,11 +214,11 @@ browser_sessions_open_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		context.allocator = runtime.heap_allocator() // Registry entries outlive the request.
 		sync.lock(&h.browser_frames.mu)
 		browser.pending_expire(&h.browser_frames, time.tick_now())
-		err := browser.open_begin(&h.browser_frames, session_id, command_id, auth.user_id, input.bridge_id, generation, time.tick_now())
+		err := browser.open_begin(&h.browser_frames, session_id, command_id, auth.user_id, input.bridge_id, generation, time.tick_now(), backing)
 		sync.unlock(&h.browser_frames.mu)
 		if err != .None do return browser_begin_error(req, err)
 	}
-	sent := browser_send_to_bridge(h, input.bridge_id, generation, contracts.Browser_Open{session_id, command_id, auth.user_id, "", input.url})
+	sent := browser_send_to_bridge(h, input.bridge_id, generation, contracts.Browser_Open{session_id, command_id, auth.user_id, "", input.url, backing})
 	if !sent {
 		context.allocator = runtime.heap_allocator()
 		sync.lock(&h.browser_frames.mu)
@@ -564,13 +578,16 @@ browser_view_handler :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) 
 		delete(v.session_id, heap)
 		delete(v.viewer, heap)
 	}
-	bridge_id, instance: string
+	bridge_id, instance, backing: string
 	{
 		context.allocator = runtime.heap_allocator()
 		sync.lock(&h.browser_frames.mu)
 		r := browser.lookup_owner(&h.browser_frames, id, auth.user_id)
 		admitted := r != nil && browser.viewer_socket_open(&h.browser_frames, auth.user_id)
-		if r != nil do bridge_id, instance = strings.clone(r.bridge, context.temp_allocator), strings.clone(r.instance, context.temp_allocator)
+		if r != nil {
+			bridge_id, instance = strings.clone(r.bridge, context.temp_allocator), strings.clone(r.instance, context.temp_allocator)
+			backing = strings.clone(contracts.browser_backing_name(r.backing), context.temp_allocator)
+		}
 		sync.unlock(&h.browser_frames.mu)
 		if r == nil {
 			write_stream_error(socket, browser_code_error(req, "not_found"))
@@ -601,7 +618,7 @@ browser_view_handler :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) 
 	reader.max_buffer_bytes = contracts.BROWSER_VIEWER_MAX_MESSAGE_BYTES + 8192
 	defer bridge_ws_reader_destroy(&reader)
 	guard := stream_auth_guard_make(h.auth, auth)
-	if !browser_view_text(socket, contracts.browser_viewer_encode_hello({id, v.viewer, bridge_id, instance}, context.temp_allocator)) do return
+	if !browser_view_text(socket, contracts.browser_viewer_encode_hello({id, v.viewer, bridge_id, instance, backing}, context.temp_allocator)) do return
 	browser_view_loop(&v, socket, &reader, &guard)
 }
 

@@ -27,6 +27,14 @@ import httpc "odin_test:lib/httpc"
 // Input (and navigation) for a tab a person controls is refused with a CDP
 // error and never reaches the browser; everything else passes. Allowed mouse
 // input becomes agent cursor events for the tab's viewers.
+//
+// Under /desktop/ the proxy serves the desktop app's relay instead
+// (browser_desktop.odin): the desktop-backed sessions' webviews, as their own
+// browser (connectOverCDP("http://127.0.0.1:<port>/desktop")). The relay's
+// token never reaches the agent: the proxy adds it to each request and
+// rewrites it out of the relay's answers. The same checks apply, and every
+// relay page is a person's tab, so input to a page that is not (yet) a bound
+// desktop session is refused too.
 
 BROWSER_PROXY_MAX_CONNECTIONS :: 32
 BROWSER_PROXY_MAX_HEAD :: 16 * 1024
@@ -197,7 +205,10 @@ Browser_Proxy_Request :: struct {
 	page_target: string, // Target ID of a /devtools/page/<id> socket.
 	close_target: string, // Target ID of a /json/close/<id> request.
 	status: int, // Non-zero: answer with this status instead of forwarding.
+	desktop: bool, // A /desktop/... request, for the desktop relay.
 }
+
+BROWSER_PROXY_DESKTOP_PREFIX :: "/desktop"
 
 // Hosts the DevTools endpoint answers for. Anything else is refused, as the
 // browser itself does, so a web page cannot reach the proxy through DNS
@@ -272,6 +283,10 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 	}
 	path := parts[1]
 	if query := strings.index_byte(path, '?'); query >= 0 do path = path[:query]
+	if path == BROWSER_PROXY_DESKTOP_PREFIX || strings.has_prefix(path, BROWSER_PROXY_DESKTOP_PREFIX + "/") {
+		req.desktop = true
+		path = path[len(BROWSER_PROXY_DESKTOP_PREFIX):]
+	}
 	if strings.has_prefix(path, "/devtools/page/") {
 		// A page socket's commands are checked against its target, so an ID
 		// the proxy cannot read is refused rather than relayed unchecked.
@@ -297,14 +312,43 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 }
 
 // Points the browser's own addresses in a DevTools HTTP body back at the proxy.
-browser_proxy_rewrite_body :: proc(body: string, browser_port, proxy_port: u16, allocator := context.temp_allocator) -> string {
+// For the desktop relay (desktop_token set) its token path becomes /desktop,
+// and the token is never passed on.
+browser_proxy_rewrite_body :: proc(body: string, browser_port, proxy_port: u16, allocator := context.temp_allocator, desktop_token := "") -> string {
 	out := body
 	for host in ([?]string{"127.0.0.1", "localhost", "[::1]"}) {
+		if desktop_token != "" {
+			from := fmt.tprintf("%s:%d/%s", host, browser_port, desktop_token)
+			to := fmt.tprintf("%s:%d%s", host, proxy_port, BROWSER_PROXY_DESKTOP_PREFIX)
+			out, _ = strings.replace_all(out, from, to, allocator)
+			continue
+		}
 		from := fmt.tprintf("%s:%d", host, browser_port)
 		to := fmt.tprintf("%s:%d", host, proxy_port)
 		out, _ = strings.replace_all(out, from, to, allocator)
 	}
+	if desktop_token != "" do out, _ = strings.replace_all(out, desktop_token, "-", allocator)
 	return out
+}
+
+// A checked /desktop/... request head for the relay: the path gets the token
+// instead of /desktop and Host names the relay, which accepts nothing else.
+browser_proxy_desktop_head :: proc(head: string, relay_port: u16, token: string, allocator := context.temp_allocator) -> string {
+	lines := strings.split(strings.trim_suffix(head, "\r\n\r\n"), "\r\n", context.temp_allocator)
+	b := strings.builder_make(allocator)
+	parts := strings.split(lines[0], " ", context.temp_allocator)
+	fmt.sbprintf(&b, "%s /%s%s %s\r\n", parts[0], token, parts[1][len(BROWSER_PROXY_DESKTOP_PREFIX):], parts[2])
+	for line in lines[1:] {
+		colon := strings.index_byte(line, ':')
+		if colon > 0 && strings.equal_fold(strings.trim_space(line[:colon]), "Host") {
+			fmt.sbprintf(&b, "Host: 127.0.0.1:%d\r\n", relay_port)
+			continue
+		}
+		strings.write_string(&b, line)
+		strings.write_string(&b, "\r\n")
+	}
+	strings.write_string(&b, "\r\n")
+	return strings.to_string(b)
 }
 
 @(private = "file")
@@ -343,14 +387,34 @@ browser_proxy_handle :: proc(client: net.TCP_Socket, proxy_port: u16, upstream: 
 		return
 	}
 	// Closing a tab a person controls is refused like any other action on it.
-	if req.close_target != "" && browser_agent_command_check(req.close_target, "Target.closeTarget") == .Refuse {
-		browser_proxy_respond(client, 409, "Conflict", strings.concatenate({BROWSER_HUMAN_CONTROL_ERROR, "\n"}, context.temp_allocator))
-		return
+	if req.close_target != "" {
+		switch browser_agent_command_check(req.close_target, "Target.closeTarget", desktop = req.desktop) {
+		case .Pass:
+		case .Refuse:
+			browser_proxy_respond(client, 409, "Conflict", strings.concatenate({BROWSER_HUMAN_CONTROL_ERROR, "\n"}, context.temp_allocator))
+			return
+		case .Unshared:
+			browser_proxy_respond(client, 409, "Conflict", strings.concatenate({BROWSER_DESKTOP_UNSHARED_ERROR, "\n"}, context.temp_allocator))
+			return
+		}
 	}
-	browser_port, up_ok := upstream()
-	if !up_ok {
-		browser_proxy_respond(client, 502, "Bad Gateway", "the Heimdall shared browser is not available; see the bridge log\n")
-		return
+	browser_port: u16
+	desktop_token: string
+	if req.desktop {
+		relay_port, token, registered := browser_desktop_relay_current()
+		if !registered {
+			browser_proxy_respond(client, 502, "Bad Gateway", "no Heimdall desktop app has registered desktop browser tabs with this bridge\n")
+			return
+		}
+		browser_port, desktop_token = relay_port, token
+		req.head = browser_proxy_desktop_head(req.head, relay_port, token)
+	} else {
+		up_ok: bool
+		browser_port, up_ok = upstream()
+		if !up_ok {
+			browser_proxy_respond(client, 502, "Bad Gateway", "the Heimdall shared browser is not available; see the bridge log\n")
+			return
+		}
 	}
 	up, dial_err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, int(browser_port)})
 	if dial_err != nil {
@@ -362,15 +426,15 @@ browser_proxy_handle :: proc(client: net.TCP_Socket, proxy_port: u16, upstream: 
 	_ = net.set_option(up, .Send_Timeout, BROWSER_PROXY_SEND_TIMEOUT)
 	if !browser_proxy_send_all(up, transmute([]byte)req.head) || !browser_proxy_send_all(up, buf[head_len:]) do return
 	if req.upgrade {
-		browser_proxy_websocket(client, up, req.page_target)
+		browser_proxy_websocket(client, up, req.page_target, req.desktop)
 	} else {
-		browser_proxy_http(client, up, browser_port, proxy_port)
+		browser_proxy_http(client, up, browser_port, proxy_port, desktop_token)
 	}
 }
 
 // Relays one DevTools HTTP response with its URLs rewritten for the proxy.
 @(private = "file")
-browser_proxy_http :: proc(client, up: net.TCP_Socket, browser_port, proxy_port: u16) {
+browser_proxy_http :: proc(client, up: net.TCP_Socket, browser_port, proxy_port: u16, desktop_token: string) {
 	buf := make([dynamic]byte, context.temp_allocator)
 	head_len, ok := browser_proxy_read_head(up, &buf)
 	if !ok {
@@ -393,7 +457,7 @@ browser_proxy_http :: proc(client, up: net.TCP_Socket, browser_port, proxy_port:
 		append(&buf, ..chunk[:n])
 	}
 	body_end := len(buf) if length < 0 else min(len(buf), head_len + length)
-	body := browser_proxy_rewrite_body(string(buf[head_len:body_end]), browser_port, proxy_port)
+	body := browser_proxy_rewrite_body(string(buf[head_len:body_end]), browser_port, proxy_port, desktop_token = desktop_token)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, lines[0])
 	strings.write_string(&b, "\r\n")
@@ -512,6 +576,7 @@ Browser_Proxy_Sessions :: struct {
 	mu: sync.Mutex,
 	targets: map[string]string, // CDP session ID -> target ID, heap-owned.
 	page_target: string, // The target of a /devtools/page/<id> socket.
+	desktop: bool, // A connection to the desktop relay (/desktop/...).
 }
 
 browser_proxy_sessions_destroy :: proc(m: ^Browser_Proxy_Sessions) {
@@ -654,11 +719,16 @@ browser_proxy_decide :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) -> (de
 			mouse = Browser_Agent_Mouse{event.params.type, event.params.x, event.params.y}
 		}
 	}
-	if browser_agent_command_check(target, method, mouse) == .Pass do return .Pass, nil
-	return .Refuse, browser_proxy_refusal(cmd, BROWSER_HUMAN_CONTROL_ERROR)
+	switch browser_agent_command_check(target, method, mouse, m.desktop) {
+	case .Pass: return .Pass, nil
+	case .Refuse: return .Refuse, browser_proxy_refusal(cmd, BROWSER_HUMAN_CONTROL_ERROR)
+	case .Unshared: return .Refuse, browser_proxy_refusal(cmd, BROWSER_DESKTOP_UNSHARED_ERROR)
+	}
+	return .Close, nil
 }
 
 BROWSER_UNKNOWN_SESSION_ERROR :: "Heimdall shared browser: this CDP session was not seen attaching through the proxy, so input and navigation on it are refused; attach to the target again."
+BROWSER_DESKTOP_UNSHARED_ERROR :: "Heimdall shared browser: this desktop browser tab is not a shared browser session yet, so input and navigation on it are refused; retry once it is open in Heimdall."
 
 // The CDP error reply for a refused command.
 browser_proxy_refusal :: proc(cmd: Browser_Proxy_Command, message: string) -> []byte {
@@ -683,12 +753,13 @@ Browser_Proxy_Link :: struct {
 }
 
 @(private = "file")
-browser_proxy_websocket :: proc(client, up: net.TCP_Socket, page_target: string) {
+browser_proxy_websocket :: proc(client, up: net.TCP_Socket, page_target: string, desktop: bool) {
 	link := new(Browser_Proxy_Link, runtime.heap_allocator())
 	defer free(link, runtime.heap_allocator())
 	link.client, link.up = client, up
 	link.sessions.targets = make(map[string]string, runtime.heap_allocator())
 	link.sessions.page_target = page_target
+	link.sessions.desktop = desktop
 	defer browser_proxy_sessions_destroy(&link.sessions)
 	link.up_reader = {up, make([dynamic]byte, runtime.heap_allocator())}
 	defer delete(link.up_reader.buf)

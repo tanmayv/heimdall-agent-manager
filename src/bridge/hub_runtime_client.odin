@@ -3302,6 +3302,7 @@ bridge_runtime_ensure_local_endpoint :: proc() -> (string, bool) {
 	local_config := bridge_local_endpoint_config_default(bridge_config.local_endpoint_run_dir, bridge_config.local_endpoint_port)
 	if !bridge_runtime_local_endpoint_started {
 		bridge_supervisor_control_mint()
+		bridge_desktop_control_mint()
 		bridge_runtime_local_endpoint_unix_started = bridge_local_endpoint_start_unix(local_config)
 		bridge_runtime_local_endpoint_loopback_started = bridge_local_endpoint_start_loopback(local_config)
 		bridge_runtime_local_endpoint_started = bridge_runtime_local_endpoint_unix_started || bridge_runtime_local_endpoint_loopback_started
@@ -3310,6 +3311,10 @@ bridge_runtime_ensure_local_endpoint :: proc() -> (string, bool) {
 			// The supervisor reaches the agent gate through this endpoint (supervisor_gate.odin).
 			if !bridge_supervisor_control_publish(bridge_config.local_endpoint_run_dir, bridge_runtime_local_endpoint_descriptor) {
 				fmt.println("bridge supervisor gate: cannot write", SUPERVISOR_CONTROL_FILE, "in", bridge_config.local_endpoint_run_dir)
+			}
+			// The desktop app registers its browser relay through this endpoint.
+			if dir := bridge_desktop_control_dir(); dir != "" && !bridge_desktop_control_publish(dir, bridge_runtime_local_endpoint_descriptor) {
+				fmt.println("bridge browser: cannot write", DESKTOP_CONTROL_FILE, "in", dir)
 			}
 		}
 	}
@@ -5013,7 +5018,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

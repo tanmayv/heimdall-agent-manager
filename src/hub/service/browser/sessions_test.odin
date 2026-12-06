@@ -208,3 +208,32 @@ test_browser_sessions_state_versions_and_listing :: proc(t: ^testing.T) {
 	attach := attach_message(r)
 	testing.expect(t, attach.max_width == 1024 && attach.max_height == 768)
 }
+
+// The backing an open asked for is the session's, also before the bridge's
+// announce; a desktop session's frame pieces are dropped and acked.
+@(test)
+test_browser_sessions_backing :: proc(t: ^testing.T) {
+	reg: Registry
+	defer destroy(&reg)
+	desk, stream := session_id_n(0), session_id_n(1)
+	testing.expect_value(t, open_begin(&reg, desk, "cmd_d", "alice", "brg_a", 1, tick(0), contracts.BROWSER_BACKING_DESKTOP), Begin_Error.None)
+	testing.expect_value(t, open_begin(&reg, stream, "cmd_s", "alice", "brg_a", 1, tick(0)), Begin_Error.None)
+	testing.expect(t, command_result(&reg, result(desk, "cmd_d", true), "brg_a", 1))
+	testing.expect(t, command_result(&reg, result(stream, "cmd_s", true), "brg_a", 1))
+	views := list_owner(&reg, "alice")
+	testing.expect(t, len(views) == 2)
+	for v in views {
+		testing.expect_value(t, v.backing, contracts.BROWSER_BACKING_DESKTOP if v.session_id == desk else contracts.BROWSER_BACKING_STREAM)
+	}
+
+	r := lookup_bridge(&reg, desk, "brg_a", 1)
+	if !testing.expect(t, r != nil) do return
+	testing.expect(t, viewer_join(r, "view_1", 0, 0))
+	piece := contracts.Stream_Piece{desk, 7, 0, 1, contracts.BROWSER_MIME_JPEG, transmute([]byte)string("jpeg")}
+	testing.expect_value(t, accept_piece(r, piece), i64(7))
+	_, has_frame := viewer_next(r, "view_1")
+	testing.expect(t, !has_frame, "no frame reaches a desktop session's viewers")
+	// An announce without the member (an older bridge) reads as stream.
+	set_backing(r, "")
+	testing.expect_value(t, session_view(r).backing, contracts.BROWSER_BACKING_STREAM)
+}

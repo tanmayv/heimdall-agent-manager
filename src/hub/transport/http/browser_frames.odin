@@ -43,7 +43,10 @@ browser_bridge_text :: proc(h: ^Bridge_Handlers, bridge: string, generation: int
 		sync.lock(&h.browser_frames.mu)
 		if browser.announce(&h.browser_frames, m.session_id, m.owner, bridge, generation) {
 			r := browser.lookup_bridge(&h.browser_frames, m.session_id, bridge, generation)
-			if r != nil do browser.set_instance(r, m.instance)
+			if r != nil {
+				browser.set_instance(r, m.instance)
+				browser.set_backing(r, m.backing)
+			}
 			if r != nil && len(r.viewers) > 0 do reattach, attach = true, browser.attach_message(r)
 		}
 		sync.unlock(&h.browser_frames.mu)

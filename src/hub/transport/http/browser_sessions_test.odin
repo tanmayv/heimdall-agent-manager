@@ -171,6 +171,8 @@ test_browser_session_api_open_view_control_close_and_teardown :: proc(t: ^testin
 	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", BROWSER_SESSIONS_PATH, "", "", "", "")).status, 401)
 	bad_url := router_dispatch(&router, secure_form_test_request("POST", BROWSER_SESSIONS_PATH, "", `{"bridge_id":"brg_browser_api","url":"file:///etc/passwd"}`, alice, ""))
 	testing.expect_value(t, bad_url.status, 400)
+	bad_backing := router_dispatch(&router, secure_form_test_request("POST", BROWSER_SESSIONS_PATH, "", `{"bridge_id":"brg_browser_api","url":"about:blank","backing":"webview"}`, alice, ""))
+	testing.expect_value(t, bad_backing.status, 400)
 	// Bob cannot open a session on Alice's bridge: to him it is offline.
 	foreign_bridge := router_dispatch(&router, secure_form_test_request("POST", BROWSER_SESSIONS_PATH, "", `{"bridge_id":"brg_browser_api","url":"https://example.test/"}`, bob, ""))
 	testing.expect_value(t, foreign_bridge.status, 409)
@@ -186,15 +188,15 @@ test_browser_session_api_open_view_control_close_and_teardown :: proc(t: ^testin
 		_, _ = call_finish(open_thread, &open_call)
 		return
 	}
-	testing.expect(t, open.owner == "alice" && open.instance == "" && open.url == "https://example.test/start")
+	testing.expect(t, open.owner == "alice" && open.instance == "" && open.url == "https://example.test/start" && open.backing == contracts.BROWSER_BACKING_STREAM)
 	sid := strings.clone(open.session_id)
 	from_bridge(&h, gen, contracts.Browser_Command_Result{sid, "cmd_unrelated", true, ""}) // Ignored.
 	from_bridge(&h, gen, contracts.Browser_Command_Result{sid, open.command_id, true, ""})
-	from_bridge(&h, gen, contracts.Browser_Session_Announce{sid, "alice", ""})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{sid, "alice", "", ""})
 	from_bridge(&h, gen, contracts.Browser_Tab_State{sid, "https://example.test/start", "Start page", false, false, false})
 	status, body := call_finish(open_thread, &open_call)
 	testing.expect_value(t, status, 201)
-	testing.expect(t, strings.contains(body, sid) && strings.contains(body, BRIDGE_ID))
+	testing.expect(t, strings.contains(body, sid) && strings.contains(body, BRIDGE_ID) && strings.contains(body, `"backing":"stream"`))
 
 	// Owner isolation for list, get and close.
 	session_path := strings.concatenate({BROWSER_SESSIONS_PATH, "/", sid})
@@ -232,6 +234,7 @@ test_browser_session_api_open_view_control_close_and_teardown :: proc(t: ^testin
 	if !testing.expect(t, strings.contains(stream_test_http_header(viewer.peer), "101 Switching Protocols")) do return
 	_, _ = to_bridge(t, bridge.peer, "browser_attach")
 	hello_text := expect_text(t, viewer.peer, `"type":"browser_viewer_hello"`)
+	testing.expect(t, strings.contains(hello_text, `"backing":"stream"`), hello_text)
 	at := strings.index(hello_text, `"viewer":"`)
 	if !testing.expect(t, at >= 0) do return
 	vid := hello_text[at + len(`"viewer":"`):]
@@ -320,7 +323,7 @@ test_browser_session_api_open_view_control_close_and_teardown :: proc(t: ^testin
 	// An agent's session the bridge announces is listed and viewable; when
 	// the bridge goes away its viewer ends with bridge_offline.
 	agent_sid := "0123456789abcdef0123456789abcdef"
-	from_bridge(&h, gen, contracts.Browser_Session_Announce{agent_sid, "alice", "inst_agent"})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{agent_sid, "alice", "inst_agent", ""})
 	list = router_dispatch(&router, secure_form_test_request("GET", BROWSER_SESSIONS_PATH, "", "", alice, ""))
 	testing.expect(t, strings.contains(list.body, agent_sid) && strings.contains(list.body, "inst_agent"))
 	second, second_ok := stream_test_pair(t)
@@ -394,8 +397,8 @@ test_browser_session_secure_forms_follow_the_sharing_agent :: proc(t: ^testing.T
 
 	shared := "0123456789abcdef0123456789abcdef" // Announced by the bridge for an agent's tab.
 	own := "fedcba9876543210fedcba9876543210" // A person's own session: no instance.
-	from_bridge(&h, gen, contracts.Browser_Session_Announce{shared, "alice", "inst_agent"})
-	from_bridge(&h, gen, contracts.Browser_Session_Announce{own, "alice", ""})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{shared, "alice", "inst_agent", ""})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{own, "alice", "", ""})
 
 	now := secure_form_now_ms()
 	for fixture in ([]struct { id, owner, bridge, instance: string, accepted: bool }{
@@ -433,4 +436,93 @@ test_browser_session_secure_forms_follow_the_sharing_agent :: proc(t: ^testing.T
 	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", path, "", "", alice, "https://foreign.test")).status, 403)
 	unknown := strings.concatenate({BROWSER_SESSIONS_PATH, "/00000000000000000000000000000000/secure-forms"}, context.temp_allocator)
 	testing.expect_value(t, router_dispatch(&router, secure_form_test_request("GET", unknown, "", "", alice, "")).status, 404)
+}
+
+// A desktop-backed session: the desktop app asks for backing desktop, the
+// bridge gets it in browser_open and announces it, the session API and the
+// viewer hello report it, and frame pieces are never relayed for it (the
+// page is the desktop app's webview).
+@(test)
+test_browser_session_api_desktop_backing :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, _ := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated) do return
+	user_impl: sqlite.User_Repo_SQLite
+	session_impl: sqlite.Session_Repo_SQLite
+	user_repo := sqlite.new_user_repository(&user_impl, &conn)
+	session_repo := sqlite.new_session_repository(&session_impl, &conn)
+	clock := platform.Clock{now = proc(_: rawptr) -> string { return "2026-12-06T10:00:00Z" }}
+	user_svc := users.new_user_service_basic(&user_repo, &clock, nil)
+	_, saved, _ := iface.user_save(&user_repo, domain.User{user_id = "alice", name = "alice", status = .Active})
+	if !testing.expect(t, saved) do return
+	auth := auth_service.Auth_Service{users = &user_svc, clock = &clock, sessions = &session_repo,
+		web = {enabled = true, ui_origin = UI_ORIGIN}}
+	alice, a_ok := auth_service.mint_session(&auth, "alice", ensure_user = false)
+	if !testing.expect(t, a_ok) do return
+	router := new_router()
+	defer router_free(&router)
+	tickets := new_user_ws_ticket_store()
+	defer user_ws_ticket_store_free(&tickets)
+	tickets.auth = &auth
+	registry: project.Bridge_Runtime_Registry
+	defer project.bridge_runtime_registry_destroy(&registry)
+	h := Bridge_Handlers{auth = &auth, bridge_runtime_registry = &registry}
+	defer browser_frames_destroy(&h)
+	router_add_browser_sessions(&router, &h, &tickets)
+	bridge, bridge_ok := stream_test_pair(t)
+	if !bridge_ok do return
+	defer stream_test_pair_close(bridge)
+	hello, connected, _ := bridge_runtime.runtime_accept_hello(&registry, BRIDGE_ID, bridge_runtime.PROTOCOL_VERSION, "", owner_user_id = "alice")
+	if !testing.expect(t, connected) do return
+	project.bridge_runtime_registry_set_command_socket(&registry, BRIDGE_ID, bridge.hub, hello.generation)
+	gen := hello.generation
+	owner_auth, _, _ := require_auth(&auth, secure_form_test_request("GET", BROWSER_SESSIONS_PATH, "", "", alice, ""))
+
+	open_call := Call{router = &router, req = secure_form_test_request("POST", BROWSER_SESSIONS_PATH, "", `{"bridge_id":"brg_browser_api","url":"https://example.test/desk","backing":"desktop"}`, alice, "")}
+	open_thread := call_start(&open_call)
+	message, decoded := to_bridge(t, bridge.peer, "browser_open")
+	open, is_open := message.(contracts.Browser_Open)
+	if !testing.expect(t, decoded && is_open && open.backing == contracts.BROWSER_BACKING_DESKTOP) {
+		_, _ = call_finish(open_thread, &open_call)
+		return
+	}
+	sid := strings.clone(open.session_id)
+	from_bridge(&h, gen, contracts.Browser_Command_Result{sid, open.command_id, true, ""})
+	from_bridge(&h, gen, contracts.Browser_Session_Announce{sid, "alice", "", contracts.BROWSER_BACKING_DESKTOP})
+	status, body := call_finish(open_thread, &open_call)
+	testing.expect_value(t, status, 201)
+	testing.expect(t, strings.contains(body, `"backing":"desktop"`), body)
+	list := router_dispatch(&router, secure_form_test_request("GET", BROWSER_SESSIONS_PATH, "", "", alice, ""))
+	testing.expect(t, strings.contains(list.body, sid) && strings.contains(list.body, `"backing":"desktop"`), list.body)
+
+	viewer, viewer_ok := stream_test_pair(t)
+	if !viewer_ok do return
+	defer stream_test_pair_close(viewer)
+	user_ws_ticket_store_put(&tickets, "desk_view", owner_auth, 60)
+	viewer_req := Stream_Test_Viewer{&router, view_request(sid, "desk_view", UI_ORIGIN), viewer.hub}
+	viewer_thread := thread.create_and_start_with_data(&viewer_req, stream_test_run_viewer, self_cleanup = false)
+	defer stream_test_join(viewer_thread, viewer.peer)
+	if !testing.expect(t, strings.contains(stream_test_http_header(viewer.peer), "101 Switching Protocols")) do return
+	_, _ = to_bridge(t, bridge.peer, "browser_attach") // The bridge ignores it for a desktop session.
+	testing.expect(t, strings.contains(expect_text(t, viewer.peer, `"type":"browser_viewer_hello"`), `"backing":"desktop"`))
+	from_bridge(&h, gen, contracts.Browser_Tab_State{sid, "https://example.test/desk", "Desk", false, false, false})
+	testing.expect(t, strings.contains(expect_text(t, viewer.peer, `"type":"browser_tab_state"`), "Desk"))
+
+	// A frame piece for the session is dropped (and acked on the viewers' behalf).
+	piece := contracts.browser_encode_frame_piece({sid, 1, 0, 1, contracts.BROWSER_MIME_JPEG, transmute([]byte)string(FRAME_MARKER)}, context.temp_allocator)
+	browser_bridge_frame_piece(&h, BRIDGE_ID, gen, piece)
+	message, decoded = to_bridge(t, bridge.peer, "browser_frame_ack")
+	ack, is_ack := message.(contracts.Browser_Frame_Ack)
+	testing.expect(t, decoded && is_ack && ack.frame_seq == 1)
+	// Native input taken by the desktop app reaches viewers as control state.
+	from_bridge(&h, gen, contracts.Browser_Control_State{sid, {"viewer", "desktop"}})
+	testing.expect(t, strings.contains(expect_text(t, viewer.peer, `"type":"browser_viewer_control_state"`), `"control":"another-viewer"`))
+	expect_quiet(t, viewer.peer)
+
+	// The desktop app quitting ends the session for its viewers.
+	from_bridge(&h, gen, contracts.Browser_Session_Ended{sid, "source_error"})
+	testing.expect(t, strings.contains(expect_text(t, viewer.peer, `"type":"browser_viewer_ended"`), `"reason":"source_error"`))
 }

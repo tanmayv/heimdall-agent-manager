@@ -183,7 +183,8 @@ browser_agent_method_gated :: proc(method: string) -> bool {
 	return false
 }
 
-Browser_Agent_Verdict :: enum {Pass, Refuse}
+// Unshared: a desktop relay page that is not a bound desktop session.
+Browser_Agent_Verdict :: enum {Pass, Refuse, Unshared}
 
 // Agent mouse input, for the cursor. type is the Input.dispatchMouseEvent type.
 Browser_Agent_Mouse :: struct {type: string, x, y: f64}
@@ -192,13 +193,16 @@ Browser_Agent_Mouse :: struct {type: string, x, y: f64}
 // the command is not for a page session). Tabs that are not browser sessions
 // are not shared and always pass. Allowed mouse input becomes agent cursor
 // events. The check runs right before the proxy forwards the command, so a
-// command that arrives after a person takes control is refused.
-browser_agent_command_check :: proc(target, method: string, mouse: Maybe(Browser_Agent_Mouse) = nil) -> Browser_Agent_Verdict {
-	if target == "" || !browser_agent_method_gated(method) do return .Pass
+// command that arrives after a person takes control is refused. desktop: the
+// command goes to the desktop relay, whose pages are all people's webviews,
+// so one that is not a bound desktop session fails closed (Unshared).
+browser_agent_command_check :: proc(target, method: string, mouse: Maybe(Browser_Agent_Mouse) = nil, desktop := false) -> Browser_Agent_Verdict {
+	if !browser_agent_method_gated(method) do return .Pass
+	if target == "" do return .Unshared if desktop else .Pass
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
-	s := browser_find_target_locked(target)
-	if s == nil do return .Pass
+	s := browser_find_target_locked(target, desktop)
+	if s == nil do return .Unshared if desktop else .Pass
 	if s.control.holder.kind == contracts.BROWSER_HOLDER_VIEWER do return .Refuse
 	if m, has := mouse.?; has && method == "Input.dispatchMouseEvent" {
 		switch m.type {
@@ -209,10 +213,12 @@ browser_agent_command_check :: proc(target, method: string, mouse: Maybe(Browser
 	return .Pass
 }
 
-browser_find_target_locked :: proc(target: string) -> ^Browser_Session {
+// The live session of a target in the shared browser, or (desktop) behind the
+// desktop relay.
+browser_find_target_locked :: proc(target: string, desktop := false) -> ^Browser_Session {
 	if target == "" do return nil
 	for s in browser_sessions {
-		if s != nil && s.opened && !s.ended && s.target == target do return s
+		if s != nil && s.opened && !s.ended && s.desktop == desktop && s.target == target do return s
 	}
 	return nil
 }
