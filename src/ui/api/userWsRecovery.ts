@@ -22,6 +22,8 @@
 // one `heimdall:user-ws-resync` window event ({detail: {reason}}), so stores outside RTK
 // Query can refresh too. `heimdall:user-ws-reconnected` still fires on reconnect.
 
+import { reconnectBackoffMs } from './reconnectBackoff';
+
 export type UserWsResyncReason = 'initial' | 'reconnect' | 'gap' | 'epoch_changed' | 'resync_required';
 
 export const USER_WS_RESYNC_EVENT = 'heimdall:user-ws-resync';
@@ -135,12 +137,10 @@ export const MAX_CONSECUTIVE_FAILURES = 12;
 // delay, with a full resync each cycle.
 export const STABLE_CONNECTION_MS = 30000;
 
-// reconnectDelayMs: exponential, capped, with jitter (half fixed, half random) so many
-// tabs do not reconnect in lockstep after a hub restart.
+// reconnectDelayMs: exponential, capped, with equal jitter (reconnectBackoffMs) so
+// many tabs do not reconnect in lockstep after a hub restart.
 export function reconnectDelayMs(failures: number, random: () => number = Math.random): number {
-  const exp = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * 2 ** Math.max(0, failures));
-  const half = exp / 2;
-  return Math.round(half + random() * half);
+  return reconnectBackoffMs(failures, { baseMs: INITIAL_BACKOFF_MS, maxMs: MAX_BACKOFF_MS }, random);
 }
 
 export type CloseClass = 'auth' | 'forbidden' | 'replaced' | 'transient' | 'unknown';

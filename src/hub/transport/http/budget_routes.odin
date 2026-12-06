@@ -91,6 +91,8 @@ UPGRADE_ROUTE_BUDGETS := [?]Upgrade_Budget{
 	{"GET", "/api/v1/lsp/*/stream", "ws.lsp"},
 	{"ANY", "/api/v1/preview/**", "ws.tunnel"},
 	{"GET", "/api/v1/streams/*/view", "ws.stream_view"},
+	// The shared-browser viewer admits with ws_admit(.Stream_View).
+	{"GET", "/api/v1/browser/sessions/*/view", "ws.stream_view"},
 	{"GET", "/api/v1/voice/sessions/*", "ws.voice"},
 }
 

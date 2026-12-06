@@ -49,6 +49,8 @@ export interface DesktopBridgeOperationOptions {
   replaceOtherAccount?: boolean;
   /** `setup --separate-account`: install into a profile no Ninjy account has enrolled yet. */
   separateAccount?: boolean;
+  /** Target release version for `update` (e.g. from the Hub's bridge record); downgrades are refused. */
+  version?: string;
   /** The renderer opens /device/add itself for the pairing code (no external browser). */
   inAppApproval?: boolean;
 }

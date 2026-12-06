@@ -106,32 +106,10 @@ post_agent_instance_resize_handler :: agent_instance_resize_handler
 agent_instance_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
 	h := (^Agent_Handlers)(ctx)
 
-	auth_ctx: contracts.Auth_Context
-	ticket := query_value(req.query, "ticket")
-	if ticket != "" {
-		if h.ws_tickets == nil {
-			project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "auth_failed")
-			write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "ticket store not configured"), req.request_id))
-			return
-		}
-		c, ok := user_ws_ticket_store_consume(h.ws_tickets, ticket)
-		if !ok {
-			project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "auth_failed")
-			write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket is invalid or expired"), req.request_id))
-			return
-		}
-		auth_ctx = c
-	} else if h.auth != nil {
-		c, ok, resp := require_auth(h.auth, req)
-		if !ok {
-			project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "auth_failed")
-			write_stream_error(client, resp)
-			return
-		}
-		auth_ctx = c
-	} else {
+	auth_ctx, auth_ok, auth_resp := user_ws_authenticate_with(h.ws_tickets, h.auth, req)
+	if !auth_ok {
 		project_service.ws_track_rejected(project_service.WS_KIND_AGENT_STREAM, "auth_failed")
-		write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "authentication required for agent instance stream"), req.request_id))
+		write_stream_error(client, auth_resp)
 		return
 	}
 
