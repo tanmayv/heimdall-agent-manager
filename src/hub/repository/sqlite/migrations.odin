@@ -943,6 +943,8 @@ MIGRATION_343_KNOWLEDGE_CHECK_MATCHES :: #load("migrations/343_knowledge_check_m
 
 MIGRATION_344_EXTENSION_VERSION_SYNC :: #load("migrations/344_extension_version_sync_0_5_132.sql", string)
 
+MIGRATION_345_EXTENSION_VERSION_SYNC :: #load("migrations/345_extension_version_sync_0_5_133.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1340,6 +1342,7 @@ migration_order :: [?]string {
 	"actions_012_trigger_aggregate.sql",
 	"343_knowledge_check_matches.sql",
 	"344_extension_version_sync_0_5_132.sql",
+	"345_extension_version_sync_0_5_133.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1986,6 +1989,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "345_extension_version_sync_0_5_133.sql" do return strings.clone(MIGRATION_345_EXTENSION_VERSION_SYNC)
 	if name == "344_extension_version_sync_0_5_132.sql" do return strings.clone(MIGRATION_344_EXTENSION_VERSION_SYNC)
 	if name == "342_bridge_event_receipts.sql" do return strings.clone(MIGRATION_342_BRIDGE_EVENT_RECEIPTS)
 	if name == "343_knowledge_check_matches.sql" do return strings.clone(MIGRATION_343_KNOWLEDGE_CHECK_MATCHES)
