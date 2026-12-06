@@ -212,39 +212,51 @@ async function waitNewProcess(acct, id, beforePid, label, ms = 180_000) {
   }
 }
 
-// --- process sampling (VmRSS / VmHWM from /proc) ---------------------------------
+// --- process sampling ---------------------------------------------------------
+// The worker sets PR_SET_DUMPABLE 0 (it holds plaintext), so /proc/<pid>/exe is not
+// readable for it: identify processes by comm, cmdline and parent instead.
 function procs() {
   const out = [];
   for (const pid of fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d))) {
-    let exe = '';
-    try { exe = fs.readlinkSync(`/proc/${pid}/exe`); } catch { continue; }
-    const base = path.basename(exe.replace(/ \(deleted\)$/, ''));
-    if (base !== 'ham-bridge' && !base.startsWith('ham-embedding')) continue;
+    let comm = '';
     let status = '';
-    try { status = fs.readFileSync(`/proc/${pid}/status`, 'utf8'); } catch { continue; }
-    const kb = (k) => Number((new RegExp(`^${k}:\\s+(\\d+)`, 'm').exec(status) || [])[1] || 0) * 1024;
-    out.push({ pid: Number(pid), exe, base, rss: kb('VmRSS'), hwm: kb('VmHWM') });
+    let argv0 = '';
+    try {
+      comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+      if (comm !== 'ham-bridge' && !comm.startsWith('ham-embedding')) continue;
+      status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+      argv0 = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0];
+    } catch { continue; }
+    const field = (k) => Number((new RegExp(`^${k}:\\s+(\\d+)`, 'm').exec(status) || [])[1] || 0);
+    out.push({ pid: Number(pid), ppid: field('PPid'), comm, argv0, rss: field('VmRSS') * 1024, hwm: field('VmHWM') * 1024 });
   }
   return out;
 }
 function startSampler() {
-  const s = { peakTotal: 0, peakByKind: {}, embeddingPids: new Set(), embeddingExes: new Set(), samples: 0 };
+  const s = { peakTotal: 0, peakByKind: {}, workers: new Map(), samples: 0 };
   const tick = () => {
-    const ps = procs().filter((p) => p.exe.startsWith(P.data) || p.base === 'ham-bridge');
+    const bridge = runtimeStatus().pid;
+    const ps = procs().filter((p) => p.pid === bridge || (p.comm.startsWith('ham-embedding') && p.ppid === bridge));
     let total = 0;
     for (const p of ps) {
-      const kind = p.base.startsWith('ham-embedding') ? 'ham-embedding' : 'ham-bridge';
+      const kind = p.comm.startsWith('ham-embedding') ? 'ham-embedding' : 'ham-bridge';
       total += p.rss;
       s.peakByKind[kind] = Math.max(s.peakByKind[kind] || 0, p.hwm, p.rss);
-      if (kind === 'ham-embedding') { s.embeddingPids.add(p.pid); s.embeddingExes.add(p.exe); }
+      if (kind === 'ham-embedding') s.workers.set(p.pid, { ppid: p.ppid, argv0: p.argv0 });
     }
     s.peakTotal = Math.max(s.peakTotal, total);
     s.samples += 1;
   };
   tick();
-  const timer = setInterval(tick, 200);
+  const timer = setInterval(tick, 50);
   return { s, stop: () => { clearInterval(timer); tick(); return s; } };
 }
+// Peak memory of the whole service cgroup (Bridge + every worker child) since it started.
+function cgroupPeak() {
+  const cg = spawnSync('systemctl', ['--user', 'show', '-p', 'ControlGroup', '--value', `${P.service}.service`], { encoding: 'utf8' }).stdout.trim();
+  try { return Number(fs.readFileSync(`/sys/fs/cgroup${cg}/memory.peak`, 'utf8').trim()); } catch { return 0; }
+}
+const peaks = (s) => ({ sampled_total: mb(s.peakTotal), ...Object.fromEntries(Object.entries(s.peakByKind).map(([k, v]) => [k, mb(v)])), service_cgroup_peak: mb(cgroupPeak()) });
 const mb = (n) => Math.round((n / 1048576) * 10) / 10;
 
 // --- semantic switch + recall ---------------------------------------------------
@@ -389,7 +401,7 @@ async function main() {
     expect(sameWorkers(installedWorkers(), report.bundles.a.workers), 'setup installed bundle A\'s embedding workers');
     const off = await http(acct, 'GET', embeddingPath(S.id));
     expect(off.status === 200 && off.data?.state === 'off', `semantic search starts Off (${off.status} ${off.data?.state})`);
-    report.steps.install = { bridge_id: S.id, version: (await bridgeRow(acct, S.id)).version, idle_rss_mb: mb(procs().filter((p) => p.base === 'ham-bridge' && p.exe.startsWith(P.data)).reduce((n, p) => n + p.rss, 0)) };
+    report.steps.install = { bridge_id: S.id, version: (await bridgeRow(acct, S.id)).version, idle_rss_mb: mb(procs().filter((p) => p.pid === runtimeStatus().pid).reduce((n, p) => n + p.rss, 0)), service_cgroup_peak_mb: mb(cgroupPeak()) };
   });
 
   await step('1b seed an agent token and a sealed corpus; recall is lexical while Off', async () => {
@@ -420,9 +432,8 @@ async function main() {
       const s = sampler.stop();
       report.steps.enable = { time_to_ready_ms: ready.ms, timeline: ready.timeline, model: ready.reply.config?.model, fingerprint: ready.reply.fingerprint,
         vectors: { built: ready.reply.vectors_built, total: ready.reply.vectors_total }, download_total: ready.reply.download_total, worker: ready.reply.worker,
-        peak_rss_mb: { total: mb(s.peakTotal), ...Object.fromEntries(Object.entries(s.peakByKind).map(([k, v]) => [k, mb(v)])) },
-        embedding_processes: [...s.embeddingExes], samples: s.samples };
-      expect(true, `Ready after ${ready.ms} ms; vectors ${ready.reply.vectors_built}/${ready.reply.vectors_total}; peak RSS total ${mb(s.peakTotal)} MB`);
+        peak_mb: peaks(s), worker_processes: [...s.workers.values()], samples: s.samples };
+      expect(true, `Ready after ${ready.ms} ms; vectors ${ready.reply.vectors_built}/${ready.reply.vectors_total}; peaks ${JSON.stringify(report.steps.enable.peak_mb)}`);
     } finally { sampler.stop(); }
   });
 
@@ -430,9 +441,9 @@ async function main() {
     const sampler = startSampler();
     const hybrid = await waitHybrid(path.join(A, 'ham-ctl'), 'recall A');
     const s = sampler.stop();
-    report.steps.recall_a = { ...hybrid, peak_rss_mb: { total: mb(s.peakTotal), ...Object.fromEntries(Object.entries(s.peakByKind).map(([k, v]) => [k, mb(v)])) }, embedding_processes: [...s.embeddingExes] };
-    S.workerPidsA = [...s.embeddingPids];
-    expect(S.workerPidsA.length > 0, `an embedding worker process served the query (${S.workerPidsA})`);
+    report.steps.recall_a = { ...hybrid, peak_mb: peaks(s), worker_processes: [...s.workers.entries()] };
+    S.workerPidsA = [...s.workers.keys()];
+    expect(S.workerPidsA.length > 0, `an embedding worker child of the Bridge served the query (${S.workerPidsA})`);
   });
 
   await step('4 hub update to bundle B replaces the worker; recall stays hybrid', async () => {
@@ -453,12 +464,12 @@ async function main() {
     const ready = await waitReady(acct, S.id, 'after update');
     const hybrid = await waitHybrid(path.join(B, 'ham-ctl'), 'recall B');
     const s = sampler.stop();
-    const pids = [...s.embeddingPids];
-    expect(pids.length > 0 && pids.every((p) => !S.workerPidsA.includes(p)), `a new worker process serves recall (${pids} vs ${S.workerPidsA})`);
-    const exes = [...s.embeddingExes];
-    expect(exes.length > 0 && exes.every((e) => e.startsWith(path.join(P.data, 'bin')) && !e.endsWith(' (deleted)')),
-      `running workers execute the newly installed files, not the replaced ones (${exes})`);
-    report.steps.update = { ...u, ready_after_update_ms: ready.ms, ...hybrid, worker_pids: pids, worker_exes: exes };
+    const pids = [...s.workers.keys()];
+    const bridgePid = runtimeStatus().pid;
+    expect(pids.length > 0 && pids.every((p) => !S.workerPidsA.includes(p)) && [...s.workers.values()].every((w) => w.ppid === bridgePid),
+      `a new worker process, child of the updated Bridge ${bridgePid}, serves recall (${pids} vs ${S.workerPidsA})`);
+    const exes = [...s.workers.values()].map((w) => w.argv0);
+    report.steps.update = { ...u, ready_after_update_ms: ready.ms, ...hybrid, worker_pids: pids, worker_argv0: exes, peak_mb: peaks(s) };
   });
 
   await step('5 hub rollback to bundle A restores A\'s worker; recall stays hybrid', async () => {
