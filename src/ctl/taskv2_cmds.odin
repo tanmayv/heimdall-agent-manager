@@ -594,24 +594,38 @@ ctl_v2_lease_submit_params :: proc(args: []string, handoff_json := "", output_js
 	return json_object_from_slice(fields[:]), true
 }
 
-ctl_lease_submit_reminder :: proc(lease: Ctl_Lease_Peek, found: bool, handoff, explicit_lease: string) -> string {
-	if !found || !lease.handoff_reminder || lease.status == "waiting" ||
-	   (explicit_lease != "" && explicit_lease != lease.lease_id) {
-		return ""
-	}
-	if handoff != "" {
-		fields, err := json.parse(transmute([]byte)handoff, json.DEFAULT_SPECIFICATION, false, context.temp_allocator)
-		if obj, ok := fields.(json.Object); err == nil && ok {
-			for key in ([?]string{"decisions", "dead_ends"}) {
-				if items, has := obj[key].(json.Array); has {
-					for item in items {
-						if value, is_string := item.(json.String); is_string && strings.trim_space(string(value)) != "" do return ""
-					}
-				}
-			}
+// LEASE_SUBMIT_LEARNINGS_HINT: the non-blocking stderr hint printed when a
+// submit records no decision and no dead end (recall and later tasks learn
+// only from those). The submit still goes through.
+LEASE_SUBMIT_LEARNINGS_HINT :: "ham-ctl: hint: no --decision or --dead-end given. Recall and later tasks learn from them: add the choice and why, and what did not work."
+
+// ctl_handoff_has_learnings reports whether the handoff JSON carries at least
+// one non-blank decision or dead end. Pure.
+ctl_handoff_has_learnings :: proc(handoff: string) -> bool {
+	if handoff == "" do return false
+	fields, err := json.parse(transmute([]byte)handoff, json.DEFAULT_SPECIFICATION, false, context.temp_allocator)
+	obj, ok := fields.(json.Object)
+	if err != nil || !ok do return false
+	for key in ([?]string{"decisions", "dead_ends"}) {
+		items, has := obj[key].(json.Array)
+		if !has do continue
+		for item in items {
+			if value, is_string := item.(json.String); is_string && strings.trim_space(string(value)) != "" do return true
 		}
 	}
-	return "ham-ctl: this task had review rounds or blocks. If applicable, record what changed with --decision and what did not work with --dead-end."
+	return false
+}
+
+// ctl_lease_submit_reminder: the one-line stderr reminder for a submit without
+// decisions or dead ends ("" when it has some). A task with review rounds or
+// blocks on the current lease gets the stronger friction wording. Pure.
+ctl_lease_submit_reminder :: proc(lease: Ctl_Lease_Peek, found: bool, handoff, explicit_lease: string) -> string {
+	if ctl_handoff_has_learnings(handoff) do return ""
+	if found && lease.handoff_reminder && lease.status != "waiting" &&
+	   (explicit_lease == "" || explicit_lease == lease.lease_id) {
+		return "ham-ctl: this task had review rounds or blocks. If applicable, record what changed with --decision and what did not work with --dead-end."
+	}
+	return LEASE_SUBMIT_LEARNINGS_HINT
 }
 
 ctl_v2_lease_submit :: proc(endpoint, token: string, args: []string) {
