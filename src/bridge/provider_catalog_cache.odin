@@ -360,14 +360,21 @@ bridge_provider_profile_from_catalog :: proc(provider: Bridge_Catalog_Provider) 
 	}
 }
 
+// A discovered model matches by its launch id or by the concrete id it resolves
+// to: Claude lists aliases (opus) with resolvedModel claude-opus-5-5, and both
+// are valid --model values.
+bridge_models_list_has :: proc(models: []Bridge_Discovered_Model, model_id: string) -> bool {
+	for m in models do if m.model_id == model_id || (m.resolved_model != "" && m.resolved_model == model_id) do return true
+	return false
+}
+
 bridge_provider_catalog_has_model :: proc(provider_name, model_id: string) -> bool {
 	if strings.trim_space(provider_name) == "" || strings.trim_space(model_id) == "" do return false
 	observed := bridge_models_get(provider_name)
 	defer bridge_models_destroy(&observed)
 	if observed.has_snapshot {
 		if _, active := bridge_provider_catalog_profile(provider_name); !active do return false
-		for model in observed.models do if model.model_id==model_id do return true
-		return false
+		return bridge_models_list_has(observed.models, model_id)
 	}
 	bridge_provider_catalog_init()
 	sync.rw_mutex_shared_lock(&bridge_provider_catalog_mutex)

@@ -188,8 +188,7 @@ profile_has_model :: proc(p: ^Provider_Profile, provider, model: string) -> bool
 	observed := bridge_models_get(provider, profile_id = p.profile_id)
 	defer bridge_models_destroy(&observed)
 	if observed.has_snapshot {
-		for m in observed.models do if m.model_id == model do return true
-		return false
+		return bridge_models_list_has(observed.models, model)
 	}
 	// A new custom profile may use catalog seeds, but must not borrow the
 	// default profile's account-specific discovered snapshot.
