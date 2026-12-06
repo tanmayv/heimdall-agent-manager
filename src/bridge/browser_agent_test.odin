@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
+import "core:log"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -169,6 +170,7 @@ test_browser_agent_tabs_visibility_and_control :: proc(t: ^testing.T) {
 	sync.mutex_lock(&browser_mu)
 	browser_sessions[0] = agent_test_session(AGENT_TEST_SESSION, "", "TARGET1")
 	browser_sessions[1] = agent_test_session(AGENT_TEST_OTHER, "inst_other", "TARGET2")
+	browser_sessions[1].run_count = 1
 	sync.mutex_unlock(&browser_mu)
 
 	data, code, _ := browser_agent_run("tabs", {}, AGENT_TEST_CALLER)
@@ -191,6 +193,10 @@ test_browser_agent_tabs_visibility_and_control :: proc(t: ^testing.T) {
 	other.instance = "inst_other"
 	data, _, _ = browser_agent_run("tabs", {}, other)
 	testing.expect(t, strings.contains(data, `"opened_by":"you"`) && strings.contains(data, AGENT_TEST_OTHER), data)
+	// A later run of that instance does not inherit the earlier run's session.
+	other.run_count = 2
+	data, _, _ = browser_agent_run("tabs", {}, other)
+	testing.expect(t, !strings.contains(data, AGENT_TEST_OTHER), data)
 
 	// A person holds control: closing is refused and the tab stays.
 	sync.mutex_lock(&browser_mu)
@@ -355,6 +361,26 @@ test_browser_agent_commands_real_chromium :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, browser_agent_wait_opened(AGENT_TEST_SESSION, 30 * time.Second), "") do return
 	id := AGENT_TEST_SESSION
 
+	// A failed attach (the tab went away between lookup and attach) closes
+	// its browser connection: no file descriptors pile up in the bridge.
+	when ODIN_OS == .Linux {
+		fds_before := agent_test_open_fds()
+		sync.mutex_lock(&browser_mu)
+		real_target := s.target
+		s.target = strings.clone("0000000000000000000000000000DEAD", runtime.heap_allocator())
+		sync.mutex_unlock(&browser_mu)
+		for _ in 0 ..< 5 {
+			_, failed, _ := browser_agent_run("snapshot", {session_id = AGENT_TEST_SESSION}, AGENT_TEST_CALLER)
+			testing.expect_value(t, failed, "source_error")
+		}
+		sync.mutex_lock(&browser_mu)
+		delete(s.target, runtime.heap_allocator())
+		s.target = real_target
+		sync.mutex_unlock(&browser_mu)
+		fds_after := agent_test_open_fds()
+		testing.expectf(t, fds_after < fds_before + 2, "failed attaches leak connections: %d fds before, %d after", fds_before, fds_after)
+	}
+
 	// Listing and reading.
 	tabs := agent_test_ok(t, "tabs", {})
 	testing.expect(t, strings.contains(tabs, id) && strings.contains(tabs, `"opened_by":"person"`), tabs)
@@ -411,6 +437,11 @@ test_browser_agent_commands_real_chromium :: proc(t: ^testing.T) {
 	png, decode_err = base64.decode(shot.data)
 	testing.expect(t, decode_err == nil && len(png) > 8 && string(png[1:4]) == "PNG", "a full-page PNG")
 
+	// Screenshots do not disturb people watching: every screencast frame keeps
+	// the tab's 1280x800 shape (no tall full-page layout reaches viewers) and
+	// the page settles back on one still, without a motion/still loop.
+	agent_test_screenshots_keep_screencast(t, s)
+
 	// A person takes control: page-acting commands are refused, reads still work.
 	_ = agent_test_take_cursors(id)
 	agent_test_set_holder(id, contracts.BROWSER_HOLDER_VIEWER, "viewer_1")
@@ -457,5 +488,62 @@ test_browser_agent_commands_real_chromium :: proc(t: ^testing.T) {
 		closed := browser_find_locked(opened.session_id)
 		testing.expect(t, closed != nil && closed.ended && closed.end_reason == "closed", "the agent's session ended")
 		sync.mutex_unlock(&browser_mu)
+	}
+}
+
+@(private = "file")
+agent_test_open_fds :: proc() -> int {
+	dir, err := os.open("/proc/self/fd")
+	if err != nil do return -1
+	defer os.close(dir)
+	entries, read_err := os.read_dir(dir, -1, context.temp_allocator)
+	if read_err != nil do return -1
+	return len(entries)
+}
+
+@(private = "file")
+Agent_Test_Shot :: struct {full_page: bool, code: string, done: bool}
+
+@(private = "file")
+agent_test_shoot :: proc(shot: ^Agent_Test_Shot) {
+	_, code, _ := browser_agent_run("screenshot", {session_id = AGENT_TEST_SESSION, full_page = shot.full_page}, AGENT_TEST_CALLER)
+	shot.code = code
+	sync.atomic_store(&shot.done, true)
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+agent_test_screenshots_keep_screencast :: proc(t: ^testing.T, s: ^Browser_Session) {
+	sync.mutex_lock(&browser_mu)
+	browser_pacer_attach(&s.pacer, 0, 0) // A viewer at the default 1280x800.
+	sync.mutex_unlock(&browser_mu)
+	defer {
+		sync.mutex_lock(&browser_mu)
+		browser_pacer_detach(&s.pacer)
+		sync.mutex_unlock(&browser_mu)
+	}
+	_, motion_w, _ := browser_motion_params(contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT)
+	settled := browser_frames_test_watch(s, 2 * time.Second)
+	if !testing.expectf(t, len(settled) > 0 && settled[len(settled) - 1].width > motion_w, "the page settles on a still before the screenshots: %v", settled) do return
+	still := settled[len(settled) - 1]
+	for full_page in ([?]bool{false, true}) {
+		shot := Agent_Test_Shot{full_page = full_page}
+		// The capture runs while the viewer keeps watching.
+		worker := thread.create_and_start_with_poly_data(&shot, agent_test_shoot)
+		frames := browser_frames_test_watch(s, 3 * time.Second)
+		thread.join(worker)
+		thread.destroy(worker)
+		testing.expectf(t, shot.code == "", "screenshot (full_page=%v): %s", full_page, shot.code)
+		for f in frames {
+			testing.expectf(t, f.width > 0 && f.width <= contracts.BROWSER_DEFAULT_WIDTH && f.height <= contracts.BROWSER_DEFAULT_HEIGHT &&
+				abs(f64(f.width) / f64(f.height) - f64(still.width) / f64(still.height)) < 0.02,
+				"full_page=%v: frame %d is %dx%d, the tab is %dx%d", full_page, f.seq, f.width, f.height, still.width, still.height)
+		}
+		testing.expectf(t, len(frames) <= 4, "full_page=%v: the page settles after the screenshot, got %d frames: %v", full_page, len(frames), frames)
+		if len(frames) > 0 {
+			last := frames[len(frames) - 1]
+			testing.expectf(t, last.width == still.width && last.height == still.height, "full_page=%v: ends on a still like before (%dx%d): %v", full_page, still.width, still.height, frames)
+		}
+		log.infof("screencast during screenshot (full_page=%v): %v", full_page, frames)
 	}
 }

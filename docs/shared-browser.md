@@ -457,13 +457,15 @@ instance must be running (in the run that holds the token).
 | `snapshot <id> [--format text\|json]` | `agent.browser.snapshot` | a compact accessibility tree with element refs |
 | `screenshot <id> [--full-page] [--out f.png] [--artifact]` | `agent.browser.screenshot` | a full-scale PNG; `--artifact` uploads it with `artifact create --kind image` |
 | `click`, `hover <id> (--ref r \| --x --y)` | `agent.browser.click`, `.hover` | mouse at the element's centre or at viewport CSS pixels |
-| `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | `agent.browser.type` | clicks the target, then `Input.insertText`; `--clear` is Control+A and Backspace, `--submit` is Enter |
+| `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | `agent.browser.type` | clicks the target, then `Input.insertText`; `--clear` is select all (Control+A, Meta+A on macOS) and Backspace, `--submit` is Enter |
 | `press <id> <key>` | `agent.browser.press` | one key with optional `Alt+`, `Control+`, `Meta+`, `Shift+` |
 | `scroll <id> --dy px [--dx px] [--ref r \| --x --y]` | `agent.browser.scroll` | a wheel event at the target or the viewport centre |
 
 **Visibility.** An agent sees the live sessions of the bridge's enrolled owner
 that a person opened (empty `instance`) and its own (opened with `browser
-open` or shared with `stream share`). Other agents' sessions are not listed
+open` or shared with `stream share`) from its current run; a restarted
+instance does not inherit its previous run's sessions, which end with
+`instance_ended`. Other agents' sessions are not listed
 and answer `not_found`. `controller` is `none`, `person` (a viewer holds
 control) or `agent`; `backing` is `stream`.
 
@@ -478,7 +480,8 @@ that opened it stops, and its tab is closed.
 **Connection.** Each call opens its own connection to the browser's private
 port (recorded on the session by its worker, after the identity check),
 attaches to the session's tab with a flattened CDP session, and detaches when
-done. The session worker keeps owning the tab and reporting its state.
+done; the connection is closed on every path, also when the attach fails.
+The session worker keeps owning the tab and reporting its state.
 
 **Control.** Every command that acts on the page is checked with
 `browser_agent_command_check` right before it is sent, exactly as the proxy
@@ -510,7 +513,13 @@ whose element is gone answers `stale_ref`.
 **Screenshot.** `Page.captureScreenshot` as PNG at full scale. A downscaled
 capture (clip `scale` below 1) repaints the page and disturbs the screencast,
 so there is none. `--full-page` captures `cssContentSize` (capped at 16,384
-CSS pixels per side) with `captureBeyondViewport`. The reply carries the
+CSS pixels per side) with `captureBeyondViewport`. Chromium lays the page out
+at that full size for the capture, and the screencast would show viewers the
+tall layout, so the session holds its screencast while the capture runs
+(`capture_holds`: the worker acks frames without passing them on). A quarter
+of a second after the capture it releases the hold and restarts the
+screencast, so viewers get one current still. A viewport screenshot needs no
+hold; it costs viewers at most one motion frame and a new still. The reply carries the
 base64 PNG and its pixel size from the PNG header; replies up to 48 MiB are
 read. `ham-ctl` writes the PNG to `--out` or `$TMPDIR/ham-browser-<id>-<ms>.png`
 and prints the path.
@@ -564,7 +573,10 @@ Agent browser commands: `main.test_browser_agent_parse_key`,
 `main.test_browser_agent_tabs_visibility_and_control` (bridge, no browser);
 `main.test_browser_agent_commands_real_chromium` (needs
 `HEIMDALL_TEST_CHROMIUM`) drives every command on a real session, including
-the refusals while a person holds control and an agent-opened session. On the
+the refusals while a person holds control, an agent-opened session, that a
+failed attach leaves no open connection, and that screenshots (viewport and
+full page) taken while a viewer watches keep every screencast frame at the
+tab's shape and settle on one still. On the
 ctl side, `main.test_browser_argv_parses_commands`,
 `main.test_browser_exec_against_bridge` and
 `main.test_browser_screenshot_writes_png` run against a fake bridge endpoint.

@@ -60,6 +60,7 @@ test_browser_argv_parses_commands :: proc(t: ^testing.T) {
 		{"ham-ctl", "browser", "tabs", "--frobnicate"},
 		{"ham-ctl", "browser", "press", BROWSER_TEST_ID},
 		{"ham-ctl", "browser", "navigate", BROWSER_TEST_ID},
+		{"ham-ctl", "browser", "screenshot", BROWSER_TEST_ID, "--format", "json"},
 	}
 	for argv in bad {
 		_, err := ctl_browser_parse(argv)

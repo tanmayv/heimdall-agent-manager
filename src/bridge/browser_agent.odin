@@ -108,8 +108,10 @@ browser_agent_run :: proc(method: string, p: Browser_Agent_Params, caller: Brows
 	case "close": return browser_agent_close(p, caller)
 	}
 	c: Browser_Agent_Conn
-	if code, message = browser_agent_connect(&c, p.session_id, caller); code != "" do return
+	// Before connecting: a connect that fails after the socket opened (the
+	// attach) must still close it. Disconnect does nothing when unconnected.
 	defer browser_agent_disconnect(&c)
+	if code, message = browser_agent_connect(&c, p.session_id, caller); code != "" do return
 	switch method {
 	case "navigate", "back", "forward", "reload": return browser_agent_navigate(&c, method, p)
 	case "snapshot": return browser_agent_snapshot(&c, p)
@@ -124,9 +126,12 @@ browser_agent_run :: proc(method: string, p: Browser_Agent_Params, caller: Brows
 
 // ---- Sessions the agent may see -----------------------------------------
 
+// A person's session, or one of the caller's own in its current run (a new
+// run of the same instance does not inherit the previous run's sessions,
+// which stream_share_sweep ends).
 browser_agent_visible_locked :: proc(s: ^Browser_Session, caller: Browser_Agent_Caller) -> bool {
 	return s != nil && s.opened && !s.ended && s.end_reason == "" && s.owner == caller.owner &&
-		(s.instance == "" || s.instance == caller.instance)
+		(s.instance == "" || s.instance == caller.instance && s.run_count == caller.run_count)
 }
 
 // The controller as agents see it: a person (any viewer), an agent or none.
@@ -683,6 +688,8 @@ browser_agent_screenshot :: proc(c: ^Browser_Agent_Conn, p: Browser_Agent_Params
 		width = clamp(math.ceil(width), 1, BROWSER_AGENT_MAX_CAPTURE)
 		height = clamp(math.ceil(height), 1, BROWSER_AGENT_MAX_CAPTURE)
 		Clip :: struct {x, y, width, height, scale: f64}
+		browser_agent_capture_hold(c.session_id, true)
+		defer browser_agent_capture_hold(c.session_id, false)
 		result, err = browser_agent_call(c, "Page.captureScreenshot",
 			struct {format: string, captureBeyondViewport: bool, clip: Clip}{"png", true, {0, 0, width, height, 1}},
 			timeout = 60 * time.Second)
@@ -697,6 +704,26 @@ browser_agent_screenshot :: proc(c: ^Browser_Agent_Conn, p: Browser_Agent_Params
 	out, _ := json.marshal(struct {url, title, format, data: string, width, height: int}{
 		page.url, page.title, "png", encoded, width, height})
 	return string(out), "", ""
+}
+
+// Holds the session's screencast frames during a full-page capture (see
+// Browser_Session.capture_holds). Releasing waits a moment first, because the
+// worker reads its frames on another connection and the last frame of the
+// tall layout may still be on its way; then the worker restarts the screencast.
+BROWSER_AGENT_CAPTURE_GRACE :: 250 * time.Millisecond
+
+browser_agent_capture_hold :: proc(session_id: string, hold: bool) {
+	if !hold do time.sleep(BROWSER_AGENT_CAPTURE_GRACE)
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	s := browser_find_locked(session_id)
+	if s == nil do return
+	if hold {
+		s.capture_holds += 1
+	} else {
+		s.capture_holds = max(s.capture_holds - 1, 0)
+		s.capture_refresh = s.capture_holds == 0
+	}
 }
 
 // The pixel size of a base64 PNG, from its IHDR chunk (bytes 16 to 23).
@@ -826,7 +853,9 @@ browser_agent_type :: proc(c: ^Browser_Agent_Conn, p: Browser_Agent_Params) -> (
 		if code, message = browser_agent_click_at(c, x, y); code != "" do return
 	}
 	if p.clear {
-		if code, message = browser_agent_press(c, "Control+a"); code != "" do return
+		// Select all is Meta+A on macOS and Control+A elsewhere.
+		select_all :: "Meta+a" when ODIN_OS == .Darwin else "Control+a"
+		if code, message = browser_agent_press(c, select_all); code != "" do return
 		if code, message = browser_agent_press(c, "Backspace"); code != "" do return
 	}
 	if p.text != "" {

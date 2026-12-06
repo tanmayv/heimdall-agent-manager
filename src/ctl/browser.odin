@@ -144,6 +144,7 @@ ctl_browser_parse :: proc(argv: []string) -> (req: Ctl_Browser_Request, err: str
 		return {}, fmt.tprintf("%s takes no --ref, --x/--y or --text", req.verb)
 	}
 	if (req.artifact || req.out != "" || p.full_page) && req.verb != "screenshot" do return {}, "--out, --artifact and --full-page are for screenshot"
+	if _, has := values["--format"]; has && req.verb != "snapshot" do return {}, "--format is for snapshot"
 	return req, ""
 }
 
