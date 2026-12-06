@@ -222,7 +222,18 @@ changed done task builds a query from the task's title and goal, decisions,
 dead ends and then its description (1,500 bytes at most, clipped from the end,
 so the description goes first). A part that still holds a sealed `vault:`
 token is left out. It ranks the topic sections the
-task's project can see and takes the best topic per task.
+task's project can see and takes the best topic per task, but only when the
+match is strong enough on its own; something always ranks first, so rank alone
+is not evidence:
+
+- With embeddings ready, the best section's cosine similarity must be at least
+  0.70. On the production model (bge-small-en-v1.5) related tasks scored 0.71
+  to 0.96 against the live topics and unrelated ones 0.55 to 0.69.
+- Without them, the section must share at least 3 meaningful words with the
+  task (short, filler and project-wide words such as "bridge" or "build" don't
+  count).
+
+A task with no match still counts toward the total.
 
 A topic is kept when it is the best match for at least 2 tasks or 20% of
 them, at most 3 topics. With fewer than 3 tasks, only a topic every task

@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
@@ -170,6 +171,90 @@ knowledge_check_pick :: proc(task_ids, tops: []string) -> []Knowledge_Check_Topi
 	return kept[:min(len(kept), contracts.Knowledge_Check_Max_Topics)]
 }
 
+// A task counts toward a topic only on absolute evidence. Within topic
+// sections something always ranks first, so the fused (rank-based) score
+// cannot tell a real match from the least bad one.
+// - With usable vectors: the best section's raw cosine. Calibrated on the
+//   production model (bge-small-en-v1.5) against the live topics: related
+//   tasks scored 0.71-0.96, unrelated ones 0.55-0.69.
+// - Lexical only: whole-term BM25 without stopwords, and the section must
+//   share at least KNOWLEDGE_CHECK_MIN_SHARED_TERMS meaningful words with the
+//   task (recall_delivery_terms drops short, filler and project-wide words).
+KNOWLEDGE_CHECK_MIN_COSINE :: 0.70
+KNOWLEDGE_CHECK_MIN_SHARED_TERMS :: 3
+KNOWLEDGE_CHECK_LEXICAL_DEPTH :: 5
+
+// Returns the topic id of the best section that clears the floor, or "".
+// found=false only when the index could not be read. Caller holds the lock.
+knowledge_check_best_topic :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
+	vector: Recall_Query_Vector) -> (topic: string, found: bool) {
+	topic_of :: proc(hit: Task_Chain_Search_Hit) -> string {
+		end := strings.index(hit.id, ":section:")
+		return hit.id[:end] if end > 0 else ""
+	}
+	if vector.fingerprint != "" && vector.fingerprint == index.vector_fingerprint {
+		hits, ok := recall_index_arm(index, query, filter, 1, .Vector, vector.values)
+		defer task_chain_search_hits_destroy(hits)
+		if !ok do return "", false
+		if len(hits) > 0 && hits[0].score >= KNOWLEDGE_CHECK_MIN_COSINE do topic = strings.clone(topic_of(hits[0]), context.temp_allocator)
+		return topic, true
+	}
+	match := recall_delivery_match(query)
+	if match == "" do return "", true
+	hits, ok := recall_index_arm(index, query, filter, KNOWLEDGE_CHECK_LEXICAL_DEPTH, .Lexical, delivery_match = match)
+	defer task_chain_search_hits_destroy(hits)
+	if !ok do return "", false
+	terms := recall_delivery_terms(query)
+	for hit in hits {
+		id := topic_of(hit)
+		if id == "" do continue
+		text, read := knowledge_check_section_text(index, hit.rowid)
+		if !read do return "", false
+		shared := knowledge_check_shared_terms(terms, text)
+		crypto.zero_explicit(raw_data(text), len(text))
+		if shared >= KNOWLEDGE_CHECK_MIN_SHARED_TERMS do return strings.clone(id, context.temp_allocator), true
+	}
+	return "", true
+}
+
+// The section's full title and body (the lexical hit carries only a snippet),
+// in the temp allocator.
+knowledge_check_section_text :: proc(index: ^Task_Chain_Search_Index, rowid: i64) -> (text: string, ok: bool) {
+	stmt: Task_Chain_Search_Stmt
+	if sqlite3_prepare_v2(index.db, "SELECT title || ' ' || description FROM task_chain_search_docs WHERE rowid = ? AND kind = 'topic-section'", -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return "", false
+	defer sqlite3_finalize(stmt)
+	if sqlite3_bind_int64(stmt, 1, rowid) != TASK_CHAIN_SEARCH_SQLITE_OK do return "", false
+	switch sqlite3_step(stmt) {
+	case TASK_CHAIN_SEARCH_SQLITE_ROW:
+		value := task_chain_search_column_text(stmt, 0)
+		defer if value != "" {
+			crypto.zero_explicit(raw_data(value), len(value))
+			delete(value, runtime.default_allocator())
+		}
+		return strings.clone(value, context.temp_allocator), true
+	case TASK_CHAIN_SEARCH_SQLITE_DONE: return "", true
+	}
+	return "", false
+}
+
+// Counts the useful query terms that occur as whole words in text, split as
+// prompt_recall_dead_tokens does but over the whole text.
+knowledge_check_shared_terms :: proc(terms: map[string]bool, text: string) -> int {
+	lower := strings.to_lower(text, context.temp_allocator)
+	defer crypto.zero_explicit(raw_data(lower), len(lower))
+	words := make(map[string]bool, context.temp_allocator)
+	start := 0
+	for ch, i in lower {
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 128 do continue
+		if i > start do words[lower[start:i]] = true
+		start = i+1
+	}
+	if start < len(lower) do words[lower[start:]] = true
+	shared := 0
+	for term, useful in terms do if useful && words[term] do shared += 1
+	return shared
+}
+
 // Scores one chain. ok=false when the vault locked or the index changed
 // generation mid-check: nothing may be posted then.
 knowledge_check_score :: proc(env: ^Knowledge_Check_Env, check: contracts.Knowledge_Check_Source) -> (score: Knowledge_Check_Score, ok: bool) {
@@ -200,15 +285,9 @@ knowledge_check_score :: proc(env: ^Knowledge_Check_Env, check: contracts.Knowle
 			return
 		}
 		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
-		hits, found := recall_hybrid_query(&state.index, task.query,
-			{owner = env.owner, kinds = "topic-section", viewer_project = check.project_id}, 5, vector, env.now, {project = check.project_id})
-		for hit in hits {
-			if end := strings.index(hit.id, ":section:"); end > 0 {
-				tops[i] = strings.clone(hit.id[:end], ta)
-				break
-			}
-		}
-		task_chain_search_hits_destroy(hits)
+		top, found := knowledge_check_best_topic(&state.index, task.query,
+			{owner = env.owner, kinds = "topic-section", viewer_project = check.project_id}, vector)
+		tops[i] = top // temp allocator, like tops
 		sync.rw_mutex_shared_unlock(&state.mutex)
 		if !found do return
 	}

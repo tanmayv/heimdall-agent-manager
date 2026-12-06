@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
@@ -276,4 +277,75 @@ knowledge_check_reads_compacted_task_title_and_goal :: proc(t: ^testing.T) {
 	defer sqlite3_finalize(stmt)
 	testing.expect_value(t, sqlite3_step(stmt), TASK_CHAIN_SEARCH_SQLITE_ROW)
 	testing.expect_value(t, sqlite3_column_int64(stmt, 0), 2)
+}
+
+// Something always ranks first among topic sections, so a task counts only on
+// absolute evidence: on the lexical path, enough meaningful shared words.
+@(test)
+knowledge_check_unrelated_task_matches_no_topic :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	near := Task_Chain_Search_Document{kind = "task", id = "task_kc_near", task_id = "task_kc_near", chain_id = "chain_kc",
+		project_id = "proj_kc", owner_user_id = "owner", status = "done", title = "Button hover colour",
+		description = "Pick a warmer hover colour for the primary button", updated_at = "2026-12-01T00:00:00Z", source_revision = 900}
+	if !testing.expect(t, task_chain_search_index_upsert(&state.index, near)) do return
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
+	for single, i in ([?][]string{{ids[33]}, {"task_kc_near"}}) {
+		score, scored := knowledge_check_score(&env, kc_check(single, i64(4 + i)))
+		testing.expect(t, scored && len(score.topics) == 0, kc_topic_ids(score))
+		testing.expect_value(t, score.tasks, 1)
+	}
+	// A related single task still matches.
+	score, scored := knowledge_check_score(&env, kc_check({ids[31]}, 6))
+	testing.expect(t, scored)
+	testing.expect_value(t, kc_topic_ids(score), "ktop_telegram=1")
+}
+
+@(thread_local) kc_cosine_query: [2]f32
+
+kc_fixed_vector :: proc(state: ^Task_Chain_Search_State, query: string, buffer: []f32) -> Recall_Query_Vector {
+	buffer[0], buffer[1] = kc_cosine_query[0], kc_cosine_query[1]
+	return {buffer[:2], "model"}
+}
+
+// With usable vectors the best section's raw cosine decides, whatever the
+// lexical ranking says.
+@(test)
+knowledge_check_vector_match_needs_minimum_cosine :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	ids, ok := kc_fixture(t, &state, &kr)
+	if !ok do return
+	if !testing.expect(t, recall_index_set_model(&state.index, "model")) do return
+	stmt: Task_Chain_Search_Stmt
+	if !testing.expect(t, sqlite3_prepare_v2(state.index.db, "SELECT rowid, id, source_revision FROM task_chain_search_docs WHERE kind = 'topic-section'", -1, &stmt, nil) == TASK_CHAIN_SEARCH_SQLITE_OK) do return
+	sections := 0
+	for sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_ROW {
+		id := task_chain_search_column_text(stmt, 1)
+		migration := id == "ktop_migration"
+		delete(id, runtime.default_allocator())
+		// Migration points along x; every other topic points away from both queries.
+		a, b: f32 = 1, 0
+		if !migration do a, b = 0, -1
+		testing.expect(t, recall_test_store_vector(&state.index, sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 2), a, b))
+		sections += 1
+	}
+	sqlite3_finalize(stmt)
+	testing.expect_value(t, sections, len(KC_TOPICS))
+	state.index.vector_ready = true
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now(), vector_for = kc_fixed_vector}
+	both_migration := []string{ids[0], ids[1]}
+	kc_cosine_query = {0.8, 0.6} // cosine 0.80 with the migration section
+	score, scored := knowledge_check_score(&env, kc_check(both_migration, 2))
+	testing.expect(t, scored)
+	testing.expect_value(t, kc_topic_ids(score), "ktop_migration=2")
+	kc_cosine_query = {0.6, 0.8} // 0.60: below the floor although the words match
+	score, scored = knowledge_check_score(&env, kc_check(both_migration, 3))
+	testing.expect(t, scored && len(score.topics) == 0, kc_topic_ids(score))
 }
