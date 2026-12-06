@@ -223,8 +223,9 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 
 // Keeps a compacted task's title and goal beside its metadata-only row.
 recall_task_text_store :: proc(index: ^Task_Chain_Search_Index, d: Task_Chain_Search_Document, goal: string) -> bool {
-	text := strings.trim_space(strings.join({d.title, goal}, "\n", context.temp_allocator))
-	defer recall_feed_destroy_plain(text)
+	joined := strings.join({d.title, goal}, "\n")
+	defer recall_feed_destroy_plain(joined)
+	text := strings.trim_space(joined)
 	if text == "" do return true
 	stmt: Task_Chain_Search_Stmt
 	sql :: `INSERT OR REPLACE INTO recall_task_text(rowid, text)
