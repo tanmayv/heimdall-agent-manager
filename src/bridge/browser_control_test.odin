@@ -1,3 +1,4 @@
+#+build !windows
 #+feature dynamic-literals
 package main
 
