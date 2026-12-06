@@ -1,6 +1,6 @@
 ---
 name: credential-and-browser-use
-description: Reuse the bridge's shared Chromium profile and request confidential form values without exposing them to agent tools.
+description: Drive the bridge's shared Chromium with `ham-ctl browser` (tabs, snapshot, screenshot, click, type), reuse its profile and request confidential form values without exposing them to agent tools.
 ---
 
 # Browser and confidential input
@@ -9,8 +9,47 @@ Use the shared Chromium only for the requested account and site. Agents on the
 same registration run as the same OS user and share authenticated access. This
 is a trusted bridge convention, not isolation between agents.
 
-## Attach first
+## Browser commands
 
+Use `ham-ctl browser` for ordinary browsing: it needs no CDP client,
+Playwright or MCP server. Each tab is a **browser session** that the owner can
+watch and use in the **Browser** tab of the Heimdall side panel.
+
+```sh
+ham-ctl browser tabs                         # your sessions and the owner's open Browser tabs
+ham-ctl browser open https://example.com/    # prints the session id, then a Browser-tab link
+ham-ctl browser snapshot <id>                # accessibility tree with refs like [ref=e42]
+ham-ctl browser click <id> --ref e42
+ham-ctl browser type <id> --ref e57 --text "search words" --submit
+ham-ctl browser screenshot <id> --out /tmp/page.png
+```
+
+| Command | Does |
+| --- | --- |
+| `tabs [--json]` | Lists session `id`, `control` (`none`, `person` or `agent`), `opened_by` (`person` or `you`), `backing`, title and URL |
+| `open <url>` | Opens a new tab (http(s) or `about:blank`); prints the session id and a link that opens it for the owner. It closes when your instance stops |
+| `navigate <id> <url>`, `back`, `forward`, `reload <id>` | Waits up to 15 s for the page to load, then prints URL and title (`(still loading)` when it did not finish) |
+| `close <id>` | Closes the tab; a tab you shared with `stream share` is only unshared |
+| `snapshot <id> [--format text\|json]` | The page as a compact accessibility tree: role, name, value, states and a `ref` per element |
+| `screenshot <id> [--full-page] [--out f.png] [--artifact [--name n]]` | Full-scale PNG (default path in `$TMPDIR`); `--artifact` also uploads it as an image artifact |
+| `click`, `hover <id> (--ref r \| --x px --y px)` | Points at the element's centre (scrolled into view) or at viewport CSS pixels |
+| `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | Clicks the target first (if given), `--clear` selects all and deletes, `--submit` presses Enter |
+| `press <id> <key>` | `Enter`, `Tab`, `Escape`, `ArrowDown`, `F5`, `a`, `Control+a`, `Shift+Tab` ... |
+| `scroll <id> --dy px [--dx px] [--ref r \| --x --y]` | Wheel scroll at the target or the viewport centre; positive scrolls down or right |
+
+- Refs come from the latest snapshot and stay valid while the element exists.
+  After navigation or a large page change, take a new snapshot; a gone element
+  fails with `stale_ref`.
+- You see your own sessions and the owner's; other agents' sessions are not
+  listed.
+- Exit codes: `0` done, `1` failed (the reason is on stderr), `2` usage,
+  `3` a person has control of the tab (see **Shared control**).
+- Do not type secrets with `type`; use **Request values privately**. Do not
+  snapshot or screenshot a page while secret inputs are populated.
+
+## Raw CDP and Playwright
+
+Use the proxy directly only for what the browser commands do not cover.
 `HEIMDALL_BROWSER_CDP_PORT` is the bridge's **CDP proxy** on `127.0.0.1`. It
 starts the shared browser on demand and forwards CDP to it; the browser
 itself listens on a private port you do not use.
@@ -30,9 +69,10 @@ itself listens on a private port you do not use.
    **display required** and coordinate with the owner. If the original OS
    cookie store is unavailable, report **session unavailable**. Never delete
    native locks or kill, restart or close the shared browser.
-3. Configure the agent's Playwright MCP server to run the following command
-   with the bridge's actual port expanded in the config arguments. No global
-   install, launcher helper or browser controller is needed.
+3. When you need Playwright, configure the agent's Playwright MCP server to
+   run the following command with the bridge's actual port expanded in the
+   config arguments. No global install, launcher helper or browser controller
+   is needed.
 
    ```bash
    npx -y @playwright/mcp@0.0.86 --cdp-endpoint "http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT"
@@ -53,7 +93,10 @@ panel: pages they open there, and your tabs once you share them (see
   using it. While they hold it, the proxy refuses your input and navigation
   on that tab (`Input.*`, `Page.navigate`, `Page.reload`, history, closing
   the tab) with a CDP error containing `human has control, wait`. Playwright
-  reports it as `Protocol error (...): human has control, wait`.
+  reports it as `Protocol error (...): human has control, wait`. The browser
+  commands refuse `click`, `hover`, `type`, `press`, `scroll`, `navigate`,
+  `back`, `forward`, `reload` and `close` with exit code `3` and the same
+  message.
 - When you see that error, **wait**: stop input and navigation on that tab,
   tell the owner in chat what you were about to do if it matters, and retry
   every few seconds until the command succeeds (the person has released
@@ -235,8 +278,9 @@ expected signed-in state without reading the secret values.
 
 ## Share a live browser tab
 
-Share your tab when the owner wants to follow or help with what you are
-doing. Confirm that the target is the tab you are working in, not another
+A tab you open with `ham-ctl browser open` is already visible to the owner:
+send them the link it prints. Share a tab you created yourself over CDP when
+the owner wants to follow or help with what you are doing. Confirm that the target is the tab you are working in, not another
 agent's tab in the shared Chromium profile.
 
 ```sh

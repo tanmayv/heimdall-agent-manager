@@ -10,8 +10,10 @@ The contracts live in `src/contracts/browser_session.odin`; the bridge side in
 `src/bridge/browser_session.odin`, with control in
 `src/bridge/browser_control.odin` and the agent CDP proxy in
 `src/bridge/browser_cdp_proxy.odin`. `ham-ctl stream share` shares an agent's
-existing tab as a browser session (see Shared agent tabs); the frame and
-input wire formats come from `src/contracts/stream.odin`.
+existing tab as a browser session (see Shared agent tabs), and `ham-ctl
+browser` gives agents commands for sessions without raw CDP (see Agent
+browser commands, `src/bridge/browser_agent.odin`); the frame and input wire
+formats come from `src/contracts/stream.odin`.
 
 ## Lifecycle
 
@@ -54,9 +56,10 @@ sequenceDiagram
   browser, unowned; a restarted bridge does not adopt them.
 - A session ends with `browser_session_ended` when it is closed, its tab is
   closed outside Heimdall (`tab_closed`), the browser goes away
-  (`browser_exited`) or CDP fails (`source_error`). `instance_ended` is
-  reserved for agent sessions whose instance stops, which the agent control
-  work wires up. A failed open ends with its failed result only.
+  (`browser_exited`) or CDP fails (`source_error`). `instance_ended` ends an
+  agent's session (a shared tab or one opened with `ham-ctl browser open`)
+  when the agent instance stops. A failed open ends with its failed result
+  only.
 - When a session ends for any reason other than its tab closing, the bridge
   closes the tab, over a fresh verified connection if the session's own
   connection broke, so no unowned tabs pile up in the shared browser.
@@ -438,14 +441,88 @@ Limits:
   agents are given. An agent that dials that port directly bypasses control.
   Enforcing control against such an agent needs OS-level isolation.
 
+## Agent browser commands
+
+`ham-ctl browser` (`src/ctl/browser.odin`) calls the local bridge's
+`agent.browser.*` methods (`src/bridge/browser_agent.odin`), so agents list,
+open, read and drive sessions without a CDP client. The calling agent
+instance must be running (in the run that holds the token).
+
+| Command | Bridge method | Does |
+|---|---|---|
+| `tabs [--json]` | `agent.browser.tabs` | the sessions the agent may use: `id, url, title, controller, backing, opened_by, loading` |
+| `open <url>` | `agent.browser.open` | a new session for the agent (http(s) with a host, or `about:blank`); prints the session ID and `<ui origin>/#/streams/<id>` |
+| `navigate <id> <url>`, `back`, `forward`, `reload <id>` | `agent.browser.navigate` ... | waits up to 15 s for the load, then gives `url, title, loading` |
+| `close <id>` | `agent.browser.close` | ends the session with `closed`; an adopted (shared) tab is only detached |
+| `snapshot <id> [--format text\|json]` | `agent.browser.snapshot` | a compact accessibility tree with element refs |
+| `screenshot <id> [--full-page] [--out f.png] [--artifact]` | `agent.browser.screenshot` | a full-scale PNG; `--artifact` uploads it with `artifact create --kind image` |
+| `click`, `hover <id> (--ref r \| --x --y)` | `agent.browser.click`, `.hover` | mouse at the element's centre or at viewport CSS pixels |
+| `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | `agent.browser.type` | clicks the target, then `Input.insertText`; `--clear` is Control+A and Backspace, `--submit` is Enter |
+| `press <id> <key>` | `agent.browser.press` | one key with optional `Alt+`, `Control+`, `Meta+`, `Shift+` |
+| `scroll <id> --dy px [--dx px] [--ref r \| --x --y]` | `agent.browser.scroll` | a wheel event at the target or the viewport centre |
+
+**Visibility.** An agent sees the live sessions of the bridge's enrolled owner
+that a person opened (empty `instance`) and its own (opened with `browser
+open` or shared with `stream share`). Other agents' sessions are not listed
+and answer `not_found`. `controller` is `none`, `person` (a viewer holds
+control) or `agent`; `backing` is `stream`.
+
+**Agent-opened sessions.** `open` creates the session on the bridge (like a
+share, without a Hub `browser_open`): the worker creates the tab, and the
+session announces itself to the Hub, so people see it in their Browser tab
+and the link opens the agent's conversation with it. It needs the Hub
+connection and a free session slot (`unavailable` otherwise) and waits up to
+30 seconds for the tab. The session ends with `instance_ended` when the run
+that opened it stops, and its tab is closed.
+
+**Connection.** Each call opens its own connection to the browser's private
+port (recorded on the session by its worker, after the identity check),
+attaches to the session's tab with a flattened CDP session, and detaches when
+done. The session worker keeps owning the tab and reporting its state.
+
+**Control.** Every command that acts on the page is checked with
+`browser_agent_command_check` right before it is sent, exactly as the proxy
+checks forwarded commands: `Input.dispatchMouseEvent`,
+`Input.dispatchKeyEvent`, `Input.insertText`, `Page.navigate`, `Page.reload`
+and `Page.navigateToHistoryEntry` are refused while a person holds control,
+and `close` is refused too. A refusal answers `human_control` with the
+proxy's `human has control, wait` message; `ham-ctl browser` exits with code
+3 (other failures exit 1, usage errors 2). Pointer commands check before they
+scroll a ref into view. Reads (`tabs`, `snapshot`, `screenshot`, history
+lookups, `Runtime.evaluate` of the page's URL and title) always work. Allowed
+mouse input becomes `browser_cursor` events through the same check, so people
+see the agent cursor at each move and click.
+
+**Snapshot.** The tree comes from `Accessibility.getFullAXTree` (main frame).
+Ignored nodes, inline text boxes and unnamed grouping roles (`generic`,
+`paragraph`, `group`, ...) are left out and their children move up; text that
+only repeats its parent's name is dropped. Each line is
+`- role "name" value="..." [state] [ref=e<backendDOMNodeId>]`; states are
+`level`, `checked`, `pressed`, `expanded`, `selected` and the flags
+`focused`, `disabled`, `required`, `readonly`, `multiselectable`, `modal`.
+Names are whitespace-collapsed and cut at 160 bytes; at most 2,000 nodes are
+returned (`truncated`). `--format json` nests the same nodes under
+`children`. A ref is the element's backend node ID, so it stays valid while
+the element exists, across snapshots; click, type, scroll and hover resolve
+it with `DOM.scrollIntoViewIfNeeded` and `DOM.getContentQuads`, and a ref
+whose element is gone answers `stale_ref`.
+
+**Screenshot.** `Page.captureScreenshot` as PNG at full scale. A downscaled
+capture (clip `scale` below 1) repaints the page and disturbs the screencast,
+so there is none. `--full-page` captures `cssContentSize` (capped at 16,384
+CSS pixels per side) with `captureBeyondViewport`. The reply carries the
+base64 PNG and its pixel size from the PNG header; replies up to 48 MiB are
+read. `ham-ctl` writes the PNG to `--out` or `$TMPDIR/ham-browser-<id>-<ms>.png`
+and prints the path.
+
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
 announce, results, session end and closing the tab of a failed session;
 control (take, release, detach, Hub disconnect, auto-take, generations,
 `browser_control_state` on change and reconnect), viewer input dispatch, the
-agent CDP proxy and agent cursor events, and adopted sessions for shared
-agent tabs. It also streams ack-paced frames while attached, with adaptive
+agent CDP proxy and agent cursor events, adopted sessions for shared agent
+tabs, and the agent browser commands. It also streams ack-paced frames while attached, with adaptive
 quality. The Hub relays frames and acks (`hub/service/browser`, wired in
 `transport/http/browser_frames.odin`), and control, viewer input, cursor
 events and secure forms through the Hub session API and its viewer
@@ -481,6 +558,16 @@ agent port is closed and the session runs on the private port) also need
 over the browser and page sockets; with `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
 `playwright-core` package directory it also runs Playwright's
 `connectOverCDP` against the proxy (node must be on `PATH`).
+
+Agent browser commands: `main.test_browser_agent_parse_key`,
+`main.test_browser_agent_snapshot_tree_is_compact` and
+`main.test_browser_agent_tabs_visibility_and_control` (bridge, no browser);
+`main.test_browser_agent_commands_real_chromium` (needs
+`HEIMDALL_TEST_CHROMIUM`) drives every command on a real session, including
+the refusals while a person holds control and an agent-opened session. On the
+ctl side, `main.test_browser_argv_parses_commands`,
+`main.test_browser_exec_against_bridge` and
+`main.test_browser_screenshot_writes_png` run against a fake bridge endpoint.
 
 ### End to end
 
