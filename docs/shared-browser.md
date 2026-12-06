@@ -701,7 +701,9 @@ phones, older desktop apps and bridges on other computers keep the stream.
   `desktop.browser.input` with that viewer, at most once per 400 ms, so it
   takes control exactly like Take control. The agent's own CDP `Input.*`
   commands also fire Electron input events; input within 400 ms of one is not
-  reported. The agent cursor cannot be drawn by the app page over a native
+  reported. So while the agent sends input continuously (typing faster than
+  one command per 400 ms), a click in the view does not take control; Take
+  control in the toolbar always does. The agent cursor cannot be drawn by the app page over a native
   view, so `update({cursor})` positions a small transparent overlay view (its
   own partition, sandboxed, no preload, a static page with the pointer glyph
   and token colors) above the page view; it hides with the view and when the
