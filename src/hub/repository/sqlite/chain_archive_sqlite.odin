@@ -5,19 +5,6 @@ import "core:encoding/json"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
-recall_completion_link_proposal_sqlite :: proc(ctx: rawptr, completion_id: i64, memory_id: string) -> domain.Domain_Error {
-	impl := (^Taskchain_Repo_SQLite)(ctx)
-	guard := tx_repository_enter()
-	defer tx_repository_leave(guard)
-	stmt: sqlite3_stmt
-	if sqlite3_prepare_v2(impl.conn.db, "INSERT INTO recall_chain_digest_proposals VALUES (?,?);", -1, &stmt, nil) != SQLITE_OK do return recall_completion_sql_error()
-	defer sqlite3_finalize(stmt)
-	sqlite3_bind_int64(stmt, 1, completion_id)
-	bind_text(stmt, 2, memory_id)
-	if sqlite3_step(stmt) != SQLITE_DONE do return recall_completion_sql_error()
-	return {}
-}
-
 recall_completion_index_receipt_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, ids: []i64) -> domain.Domain_Error {
 	encoded, err := json.marshal(ids, allocator=context.temp_allocator)
 	if err != nil do return recall_completion_sql_error()

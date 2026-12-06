@@ -9,12 +9,10 @@ Recall_Completion_Index_Receipt :: struct {
 }
 
 Recall_Completion_Batch :: 16
-Recall_Completion_Max_Proposals :: 4
-Recall_Completion_Memory_Page_Size :: 64
 Recall_Completion_Max_Plain_Digest :: 12000
 
 Recall_Completion_Source :: struct {
-	completion_id, recall_revision, memory_revision: i64,
+	completion_id, recall_revision: i64,
 	chain_id, project_id, outcome: string,
 	commits: []Recall_Completion_Commit,
 	outcome_fallbacks: []string,
@@ -23,25 +21,13 @@ Recall_Completion_Commit :: struct {
 	head, base, directory: string,
 }
 
-Recall_Completion_Memory :: struct {
-	id, body: string,
-	active: bool,
-}
-
-Recall_Completion_Memory_Page :: struct {
-	memories: []Recall_Completion_Memory,
-	next_after: string,
-}
-
+// Bridges older than this change also send memory_revision and proposals.
+// Unknown JSON fields are skipped on decode, so the Hub stores their digest and
+// ignores the proposals (chain completion no longer proposes memories).
 Recall_Completion_Write :: struct {
 	completion_id: i64,
 	project_id: string,
-	memory_revision: i64,
 	digest: string,
-	proposals: []Recall_Completion_Proposal,
-}
-Recall_Completion_Proposal :: struct {
-	title, body, evidence, supersedes: string,
 }
 
 recall_completion_git_oid :: proc(oid: string) -> bool {

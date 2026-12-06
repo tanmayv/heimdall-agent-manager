@@ -94,50 +94,6 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 	files := recall_completion_files(source.commits,{run=fake_git})
 	built, ok := recall_completion_build(&index,"owner",source,files,&kr)
 	if !testing.expect(t,ok) do return
-	testing.expect_value(t,len(built.proposals),2)
-	unrelated := seal("unrelated fixture memory",&kr)
-	for i in 0..<64 {
-		sealed_body := seal("different memory with old access unavailable",&recovered) if i==0 else unrelated
-		if !testing.expect(t,sqlite.exec(&conn,fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,project_ids,status,title,body,created_at,updated_at)
-		  VALUES('mem_a%03d','owner','["proj_compact"]','pending','fixture','%s','1','1');`,i,sealed_body))) { return }
-	}
-	related := seal("Avoid cobalt global scratch directory",&kr)
-	sealed_duplicate := seal("Use zirconium revision checkpoints",&recovered)
-	if !testing.expect(t,sqlite.exec(&conn,fmt.tprintf(`INSERT INTO memories(memory_id,owner_user_id,project_ids,status,title,body,created_at,updated_at)
-	  VALUES('mem_zduplicate','owner','["proj_compact"]','active','fixture','%s','1','1'),
-	  ('mem_zrelated','owner','["proj_compact"]','active','fixture','%s','1','1');`,sealed_duplicate,related))) { return }
-	refresh, revision_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",0)
-	if !testing.expect(t,revision_err.code==.None && len(refresh)==1) do return
-	source = refresh[0]
-	if !apply(t,&repo,&index,&kr) do return
-	matches := make(map[string]Recall_Completion_Hint,context.temp_allocator)
-	page1, err1 := repo.recall_completion_memories(repo.ctx,"owner",source.completion_id,source.memory_revision,"")
-	if !testing.expect(t,err1.code==.None && page1.next_after!="" && len(page1.memories)==64,err1.message) do return
-	page2, err2 := repo.recall_completion_memories(repo.ctx,"owner",source.completion_id,source.memory_revision,page1.next_after)
-	if !testing.expect(t,err2.code==.None && page2.next_after=="" && len(page2.memories)==2,err2.message) do return
-	for page in ([]contracts.Recall_Completion_Memory_Page{page1,page2}) {
-		if !testing.expect(t,recall_completion_update_matches(&index,"owner",source.chain_id,page.memories,&kr,&matches,context.temp_allocator)) do return
-	}
-	deferred, deferred_ok := recall_completion_build(&index,"owner",source,files,&kr,matches)
-	if !testing.expect(t,!deferred_ok && deferred.digest=="" && len(deferred.proposals)==0,
-		"an unreadable candidate stays inconclusive across pages, even with a later readable hint") { return }
-	retry_source, retry_source_err := repo.recall_completion_pending(repo.ctx,"owner","bridge",0)
-	if !testing.expect(t,retry_source_err.code==.None && len(retry_source)==1 && retry_source[0].completion_id==source.completion_id) do return
-	if !apply(t,&repo,&index,&recovered) do return
-	clear(&matches)
-	for page in ([]contracts.Recall_Completion_Memory_Page{page1,page2}) {
-		if !testing.expect(t,recall_completion_update_matches(&index,"owner",source.chain_id,page.memories,&recovered,&matches,context.temp_allocator)) do return
-	}
-	filtered, filtered_ok := recall_completion_build(&index,"owner",retry_source[0],files,&recovered,matches)
-	if !testing.expect(t,filtered_ok && len(filtered.proposals)==1) do return
-	testing.expect_value(t,filtered.proposals[0].supersedes,"mem_zrelated")
-	built = filtered
-	if !testing.expect(t,sqlite.exec(&conn,`DELETE FROM memories WHERE owner_user_id='owner';`)) do return
-	for p in built.proposals {
-		evidence, opened_evidence := bridge_decrypt_vault_token(p.evidence,&recovered)
-		defer recall_feed_destroy_plain(evidence)
-		testing.expect(t,opened_evidence && strings.contains(evidence,"/tasks/task_compact/attempts/1/facets/handoff"))
-	}
 	plain, opened_digest := bridge_decrypt_vault_token(built.digest,&recovered)
 	defer recall_feed_destroy_plain(plain)
 	testing.expect(t,opened_digest)
@@ -146,11 +102,11 @@ recall_completion_round_trip_compacts_and_restores :: proc(t: ^testing.T) {
 		testing.expect(t,!strings.contains(built.digest,term),term)
 	}
 	testing.expect(t,!strings.contains(plain,"platinum") && !strings.contains(plain,"indium"))
-	_, _, _, wrong := repo.recall_completion_insert(repo.ctx,"other",built.completion_id,built.digest,-1)
+	_, _, _, wrong := repo.recall_completion_insert(repo.ctx,"other",built.completion_id,built.digest)
 	testing.expect(t,wrong.code == .Not_Found)
-	inserted, _, _, save_err := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest,-1)
+	inserted, _, _, save_err := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest)
 	if !testing.expect(t,inserted,save_err.message) do return
-	again, _, _, retry_err := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest,-1)
+	again, _, _, retry_err := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest)
 	testing.expect(t,!again && retry_err.code == .None)
 	if !apply(t,&repo,&index,&kr) do return
 	testing.expect_value(t,search(t,&index,"indium"),0)
@@ -263,7 +219,7 @@ recall_completion_offline_archive_and_unavailable_epoch_do_not_starve :: proc(t:
 	defer recall_feed_destroy_plain(opened_digest)
 	testing.expect(t,digest_ok && strings.contains(opened_digest,"sealed legacy outcome only in handoff"))
 	testing.expect(t,!strings.contains(opened_digest,"old unsealed acceptance"))
-	inserted, _, _, stored := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest,source.memory_revision)
+	inserted, _, _, stored := repo.recall_completion_insert(repo.ctx,"owner",built.completion_id,built.digest)
 	if !testing.expect(t,inserted && stored.code==.None,stored.message) do return
 	still_pending, _ := repo.recall_completion_pending(repo.ctx,"owner","bridge",recall_completion_next_cursor(first))
 	testing.expect_value(t,len(still_pending),0)

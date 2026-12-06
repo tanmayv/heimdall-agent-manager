@@ -42,4 +42,9 @@ test_recall_completion_wire_does_not_return_legacy_prose_or_foreign_rows :: proc
 	req.method = "POST"
 	req.body = `{"completion_id":1,"digest":"unsealed prose"}`
 	testing.expect_value(t,recall_completion_handler(&h,req).status,400)
+	// Older Bridges ask for memory candidates first; they get an empty page.
+	req.method, req.body, req.query = "GET", "", "completion_id=1&memory_revision=0"
+	legacy := recall_completion_handler(&h,req)
+	if !testing.expect(t,legacy.status==200,legacy.body) do return
+	testing.expect(t,strings.contains(legacy.body,`"memories":[]`),legacy.body)
 }

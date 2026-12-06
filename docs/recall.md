@@ -205,14 +205,13 @@ evidence, including exact task IDs. Reopening a chain restores indexing from the
 The synthetic compaction test reduced indexed prose from 7,469 to 473 UTF-8
 bytes (94%). This measures the retained text payload, not process RSS.
 
-The Bridge can propose up to four project-scoped memories from decisions and
-dead ends. Its paged equality check covers the chain and eligible active and
-pending memories in the same project. Proposed memories include evidence links
-and, where relevant, a supersede hint.
-Proposals stay pending until a user or curator approves them. Neither a
-completion retry nor an archive approves or recreates a proposal. A completion
-stays pending if the Bridge cannot read any of its stored outcome evidence or
-cannot determine whether a proposed memory already exists.
+Chain completion does not propose memories. The digest is its only output, and
+memories are written later, on purpose, by an agent reading this record. The Hub
+still stores the digest from older Bridges that send proposals, but ignores the
+proposals. Memories already pending from earlier completions stay pending until
+a user decides, and they still hold the chain back from auto-archive.
+A completion stays pending if the Bridge cannot read any of its stored outcome
+evidence.
 
 ## Recall evaluation
 

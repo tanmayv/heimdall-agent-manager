@@ -17,8 +17,7 @@ recall_completion_pending_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, bri
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
 	sql :: `SELECT w.completion_id,c.chain_id,c.work_project_id,w.summary,
-		COALESCE((SELECT MAX(revision) FROM recall_search_changes WHERE owner_user_id=c.owner_user_id),0),
-		` + RECALL_COMPLETION_MEMORY_REV + `
+		COALESCE((SELECT MAX(revision) FROM recall_search_changes WHERE owner_user_id=c.owner_user_id),0)
 	FROM task_chains c JOIN work_chain_completions w ON w.completion_id=(` + RECALL_CURRENT_COMPLETION + `)
 	LEFT JOIN recall_chain_digests d ON d.completion_id=w.completion_id
 	WHERE c.owner_user_id=? AND c.status IN ('completed','archived') AND d.completion_id IS NULL AND w.completion_id>?
@@ -37,7 +36,6 @@ recall_completion_pending_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, bri
 			completion_id = sqlite3_column_int64(stmt,0),
 			chain_id = recall_completion_text(stmt,1), project_id = recall_completion_text(stmt,2),
 			recall_revision = sqlite3_column_int64(stmt,4),
-			memory_revision = sqlite3_column_int64(stmt,5),
 		}
 		malformed := false
 		source.outcome = recall_feed_envelope(column_text_unowned(stmt,3), &malformed)
@@ -87,12 +85,12 @@ recall_completion_refs :: proc(db: sqlite3, owner: domain.User_ID, chain_id, bri
 	}
 }
 
-recall_completion_insert_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: i64, digest: string, memory_revision: i64) -> (bool, string, string, domain.Domain_Error) {
+recall_completion_insert_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: i64, digest: string) -> (bool, string, string, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
-	sql :: `SELECT c.chain_id,c.work_project_id,d.completion_id IS NOT NULL, ` + RECALL_COMPLETION_MEMORY_REV + ` FROM task_chains c
+	sql :: `SELECT c.chain_id,c.work_project_id,d.completion_id IS NOT NULL FROM task_chains c
 	JOIN work_chain_completions w ON w.completion_id=(` + RECALL_CURRENT_COMPLETION + `)
 	LEFT JOIN recall_chain_digests d ON d.completion_id=w.completion_id
 	WHERE c.owner_user_id=? AND c.status IN ('completed','archived') AND w.completion_id=?;`
@@ -104,9 +102,6 @@ recall_completion_insert_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, id: 
 	if rc == SQLITE_DONE do return false,"","",domain.domain_error(.Not_Found, "current chain completion not found")
 	if rc != SQLITE_ROW do return false,"","",recall_completion_sql_error()
 	if sqlite3_column_int64(stmt, 2) != 0 do return false,"","",{}
-	if memory_revision >= 0 && sqlite3_column_int64(stmt,3) != memory_revision {
-		return false,"","",domain.domain_error(.Conflict, "memory proposals changed; refresh completion inputs")
-	}
 	chain, project := recall_completion_text(stmt,0), recall_completion_text(stmt,1)
 	insert: sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db, "INSERT INTO recall_chain_digests(completion_id,digest,tracks_proposals) VALUES (?,?,1);", -1, &insert, nil) != SQLITE_OK do return false,"","",recall_completion_sql_error()
@@ -142,9 +137,6 @@ recall_completion_text :: proc(stmt: sqlite3_stmt, col: int) -> string {
 	return strings.clone(column_text_unowned(stmt,col),context.temp_allocator)
 }
 
-RECALL_COMPLETION_MEMORY_REV :: `COALESCE((SELECT MAX(revision) FROM recall_search_changes WHERE owner_user_id=c.owner_user_id AND kind='memory'),0)`
-
-
 // Read sealed handoff outcome evidence directly from its immutable source.
 // Archived feeds can stay compact even before a Bridge has published a digest.
 recall_completion_fallbacks :: proc(db: sqlite3, owner: domain.User_ID, chain_id: string) -> ([]string, bool) {
@@ -165,50 +157,4 @@ recall_completion_fallbacks :: proc(db: sqlite3, owner: domain.User_ID, chain_id
 		if value!="" do append(&out,value)
 	}
 	return out[:],true
-}
-
-// Page only the completion's exact project scope and a consistent memory
-// snapshot. Nothing from this path reaches a different account or project.
-recall_completion_memories_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, completion_id, revision: i64, after: string) -> (contracts.Recall_Completion_Memory_Page, domain.Domain_Error) {
-	impl := (^Taskchain_Repo_SQLite)(ctx)
-	guard := tx_repository_enter()
-	defer tx_repository_leave(guard)
-	current: sqlite3_stmt
-	select_chain :: `SELECT c.work_project_id,` + RECALL_COMPLETION_MEMORY_REV + ` FROM task_chains c
-	WHERE c.owner_user_id=? AND c.status IN ('completed','archived') AND (` + RECALL_CURRENT_COMPLETION + `)=?;`
-	if sqlite3_prepare_v2(impl.conn.db,select_chain,-1,&current,nil)!=SQLITE_OK do return {},recall_completion_sql_error()
-	defer sqlite3_finalize(current)
-	bind_text(current,1,string(owner))
-	sqlite3_bind_int64(current,2,completion_id)
-	rc := sqlite3_step(current)
-	if rc==SQLITE_DONE do return {},domain.domain_error(.Not_Found,"current chain completion not found")
-	if rc!=SQLITE_ROW do return {},recall_completion_sql_error()
-	if sqlite3_column_int64(current,1)!=revision do return {},domain.domain_error(.Conflict,"memory proposal snapshot changed")
-	project := column_text_unowned(current,0)
-	if project=="" do return {},{}
-	stmt: sqlite3_stmt
-	sql :: `SELECT memory_id,body,status FROM memories
-	WHERE owner_user_id=? AND status IN ('active','pending') AND memory_id>?
-	  AND agent_ids='[]' AND bridge_ids='[]' AND template_ids='[]'
-	  AND json_array_length(project_ids)=1 AND json_extract(project_ids,'$[0]')=?
-	ORDER BY memory_id LIMIT ?;`
-	if sqlite3_prepare_v2(impl.conn.db,sql,-1,&stmt,nil)!=SQLITE_OK do return {},recall_completion_sql_error()
-	defer sqlite3_finalize(stmt)
-	bind_text(stmt,1,string(owner))
-	bind_text(stmt,2,after)
-	bind_text(stmt,3,project)
-	sqlite3_bind_int(stmt,4,contracts.Recall_Completion_Memory_Page_Size+1)
-	out := make([dynamic]contracts.Recall_Completion_Memory,context.temp_allocator)
-	next := ""
-	for i:=0;;i+=1 {
-		step := sqlite3_step(stmt)
-		if step==SQLITE_DONE do return {out[:],""},{}
-		if step!=SQLITE_ROW do return {},recall_completion_sql_error()
-		if i==contracts.Recall_Completion_Memory_Page_Size do return {out[:],next},{}
-		next = recall_completion_text(stmt,0)
-		malformed := false
-		body := recall_feed_envelope(column_text_unowned(stmt,1),&malformed)
-		if body=="" do continue
-		append(&out,contracts.Recall_Completion_Memory{id=next,body=body,active=column_text_unowned(stmt,2)=="active"})
-	}
 }

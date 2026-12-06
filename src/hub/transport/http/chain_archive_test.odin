@@ -41,7 +41,7 @@ test_archive_readiness_and_receipt_routes_are_owner_scoped :: proc(t: ^testing.T
 		sources, source_err := repo.recall_completion_pending(repo.ctx,o,"none",0)
 		if !testing.expect(t,source_err.code==.None && len(sources)==1,source_err.message) do return
 		ids[i] = sources[0].completion_id
-		inserted, _, _, err := repo.recall_completion_insert(repo.ctx,o,ids[i],sealed,sources[0].memory_revision)
+		inserted, _, _, err := repo.recall_completion_insert(repo.ctx,o,ids[i],sealed)
 		if !testing.expect(t,inserted,err.message) do return
 	}
 	req := Request{method="GET",path=contracts.Chain_Archive_Readiness_Path,remote_addr="127.0.0.1:4141",request_id="req_archive"}

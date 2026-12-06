@@ -3,7 +3,6 @@ package main
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
-import "core:mem"
 import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
@@ -57,64 +56,6 @@ recall_completion_evidence :: proc(index: ^Task_Chain_Search_Index, owner, chain
 	}
 }
 
-recall_completion_compact_text :: proc(text: string) -> string {
-	// Equality is case/space-insensitive, but preserve the original as evidence.
-	fields := strings.fields(text, context.temp_allocator)
-	out := strings.join(fields, " ", context.temp_allocator)
-	defer if len(out) > 0 do crypto.zero_explicit(raw_data(out),len(out))
-	return strings.to_lower(out, context.temp_allocator)
-}
-
-
-recall_completion_words :: proc(text: string) -> map[string]bool {
-	words := make(map[string]bool,context.temp_allocator)
-	start := 0
-	for i in 0..=len(text) {
-		if i < len(text) {
-			b := text[i]
-			if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b >= 128 do continue
-		}
-		if i-start >= 3 do words[text[start:i]] = true
-		start = i+1
-	}
-	return words
-}
-
-Recall_Completion_Hint :: struct {
-	id: string,
-	score: f64,
-	duplicate, incomplete: bool,
-}
-
-recall_completion_hint :: proc(candidates: []contracts.Recall_Completion_Memory, normalized: string, kr: ^vault.Vault_Keyring) -> Recall_Completion_Hint {
-	terms := recall_completion_words(normalized)
-	hint := ""
-	best := 0.0
-	incomplete := false
-	for candidate in candidates {
-		body, ok := bridge_decrypt_vault_token(candidate.body,kr)
-		if !ok {
-			incomplete = true
-			continue
-		}
-		defer recall_feed_destroy_plain(body)
-		if strings.contains(body,"vault:") do continue
-		other := recall_completion_compact_text(body)
-		defer if len(other)>0 do crypto.zero_explicit(raw_data(other),len(other))
-		if other == normalized do return {duplicate=true}
-		if !candidate.active do continue
-		words := recall_completion_words(other)
-		shared := 0
-		for word in words do if terms[word] do shared += 1
-		if shared < 3 do continue
-		score := f64(shared)/f64(len(words)+len(terms)-shared)
-		if score >= 0.5 && (score > best || score == best && candidate.id < hint) {
-			hint,best = candidate.id,score
-		}
-	}
-	return {id=hint,score=best,incomplete=incomplete}
-}
-
 recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git := WD_Git{run=wd_git_exact_process}) -> []string {
 	out := make([dynamic]string, context.temp_allocator)
 	seen := make(map[string]bool,context.temp_allocator)
@@ -142,7 +83,6 @@ recall_completion_files :: proc(refs: []contracts.Recall_Completion_Commit, git 
 
 recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 	source: contracts.Recall_Completion_Source, files: []string, kr: ^vault.Vault_Keyring,
-	matches: map[string]Recall_Completion_Hint = nil,
 ) -> (contracts.Recall_Completion_Write, bool) {
 	if owner == "" || index.db == nil || !index.recall_ready || source.recall_revision > index.recall_revision do return {},false
 	rows, ok := recall_completion_evidence(index,owner,source.chain_id)
@@ -180,10 +120,9 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		// Do not consume this completion before recovering its only outcome evidence.
 		if !found_fallback do return {},false
 	}
+	// The digest is the only completion output. Memories are written later, on
+	// purpose, by an agent that reads this record (no automatic proposals).
 	section := ""
-	proposals := make([dynamic]contracts.Recall_Completion_Proposal, context.temp_allocator)
-	seen := make(map[string]bool,context.temp_allocator)
-	defer for key in seen do if len(key)>0 do crypto.zero_explicit(raw_data(key),len(key))
 	for row in rows {
 		cap := 320
 		header := "Decisions"
@@ -200,23 +139,6 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 		strings.write_string(&builder,"\n- ")
 		strings.write_string(&builder,recall_completion_clip(row.text,cap))
 		fmt.sbprintf(&builder," [%s]",row.id)
-		if source.project_id == "" || (row.kind != "decision" && row.kind != "dead_end") || len(proposals) >= contracts.Recall_Completion_Max_Proposals do continue
-		key := recall_completion_compact_text(row.text)
-		if len(key) == 0 do continue
-		if seen[key] {
-			crypto.zero_explicit(raw_data(key),len(key))
-			continue
-		}
-		seen[key] = true
-		hint := matches[row.id]
-		if hint.duplicate do continue
-		if hint.incomplete do return {},false
-		title, a := bridge_encrypt_vault_text(recall_completion_clip(row.text,120),kr,context.temp_allocator)
-		body, b := bridge_encrypt_vault_text(row.text,kr,context.temp_allocator)
-		citation := fmt.tprintf("[%s](/api/v1/task-chains/%s/tasks/%s/attempts/%d/facets/handoff)",row.id,source.chain_id,row.task_id,row.attempt)
-		evidence, c := bridge_encrypt_vault_text(citation,kr,context.temp_allocator)
-		if !(a && b && c) do return {},false
-		append(&proposals,contracts.Recall_Completion_Proposal{title,body,evidence,hint.id})
 	}
 	for name, i in files {
 		if i == 0 do strings.write_string(&builder,"\n\nKey files")
@@ -231,7 +153,7 @@ recall_completion_build :: proc(index: ^Task_Chain_Search_Index, owner: string,
 	}
 	sealed, sealed_ok := bridge_encrypt_vault_text(recall_completion_clip(strings.to_string(builder),
 		contracts.Recall_Completion_Max_Plain_Digest),kr,context.temp_allocator)
-	return {completion_id=source.completion_id, memory_revision=source.memory_revision, project_id=source.project_id, digest=sealed, proposals=proposals[:]},sealed_ok
+	return {completion_id=source.completion_id, project_id=source.project_id, digest=sealed},sealed_ok
 }
 
 bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring, generation: i64) {
@@ -263,15 +185,13 @@ bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring
 		state := &bridge_task_chain_search_state
 		gen, open := bridge_task_chain_search_admission()
 		if !open || gen != generation do return
-		matches, matched := bridge_recall_completion_matches(owner,source,kr,generation,headers[:],path)
-		if !matched do continue
 		files := recall_completion_files(source.commits)
 		defer for file in files do crypto.zero_explicit(raw_data(file),len(file))
 		sync.rw_mutex_shared_lock(&state.mutex)
 		input: contracts.Recall_Completion_Write
 		ok := false
 		if !state.vault_locked && state.vault_generation == generation {
-			input, ok = recall_completion_build(&state.index,owner,source,files,kr,matches)
+			input, ok = recall_completion_build(&state.index,owner,source,files,kr)
 		}
 		sync.rw_mutex_shared_unlock(&state.mutex)
 		if !ok do continue
@@ -285,80 +205,4 @@ bridge_recall_completion_refresh :: proc(owner: string, kr: ^vault.Vault_Keyring
 
 recall_completion_next_cursor :: proc(rows: []contracts.Recall_Completion_Source) -> i64 {
 	return rows[contracts.Recall_Completion_Batch-1].completion_id if len(rows)>=contracts.Recall_Completion_Batch else 0
-}
-
-bridge_recall_completion_matches :: proc(owner: string, source: contracts.Recall_Completion_Source,
-	kr: ^vault.Vault_Keyring, generation: i64, headers: []httpc.Header, path: []string,
-) -> (map[string]Recall_Completion_Hint,bool) {
-	if source.project_id=="" do return nil,true
-	matches := make(map[string]Recall_Completion_Hint,context.temp_allocator)
-	after := ""
-	id_buf, rev_buf: [32]byte
-	id := strconv.write_int(id_buf[:],source.completion_id,10)
-	revision := strconv.write_int(rev_buf[:],source.memory_revision,10)
-	state := &bridge_task_chain_search_state
-	for {
-		gen, open := bridge_task_chain_search_admission()
-		if !open || gen!=generation do return nil,false
-		more := ""
-		{
-			scratch: virtual.Arena
-			if virtual.arena_init_growing(&scratch)!=nil do return nil,false
-			defer virtual.arena_destroy(&scratch)
-			persist := context.temp_allocator
-			context.temp_allocator=virtual.arena_allocator(&scratch)
-			defer context.temp_allocator=persist
-			resp, err := bridge_http_request_retry({method=.GET,url=bridge_hub_url(),path=path,headers=headers,
-				query={{"completion_id",id},{"memory_revision",revision},{"after_memory_id",after}}})
-			defer httpc.response_destroy(&resp)
-			if err!=.None || resp.status!=200 do return nil,false
-			raw, found := jsonx.extract_raw_object(httpc.text(resp),"data",true,context.temp_allocator)
-			page: contracts.Recall_Completion_Memory_Page
-			if !found || json.unmarshal_string(raw,&page,allocator=context.temp_allocator)!=nil do return nil,false
-
-			sync.rw_mutex_shared_lock(&state.mutex)
-			defer sync.rw_mutex_shared_unlock(&state.mutex)
-			if state.vault_locked || state.vault_generation!=generation || state.index.db==nil ||
-			   source.recall_revision>state.index.recall_revision { return nil,false }
-			if !recall_completion_update_matches(&state.index,owner,source.chain_id,page.memories,kr,&matches,persist) do return nil,false
-			more=strings.clone(page.next_after,persist)
-		}
-		if more=="" do return matches,true
-		if more<=after do return nil,false
-		after=more
-	}
-}
-
-recall_completion_update_matches :: proc(index: ^Task_Chain_Search_Index, owner, chain: string,
-	candidates: []contracts.Recall_Completion_Memory, kr: ^vault.Vault_Keyring,
-	matches: ^map[string]Recall_Completion_Hint, persist: mem.Allocator,
-) -> bool {
-	rows, ok := recall_completion_evidence(index,owner,chain)
-	defer for row in rows {
-		if len(row.text)>0 do crypto.zero_explicit(raw_data(row.text),len(row.text))
-	}
-	if !ok do return false
-	for row in rows {
-		if row.kind!="decision" && row.kind!="dead_end" do continue
-		prior := matches^[row.id]
-		if prior.duplicate do continue
-		term := recall_completion_compact_text(row.text)
-		defer if len(term)>0 do crypto.zero_explicit(raw_data(term),len(term))
-		candidate := recall_completion_hint(candidates,term,kr)
-		// A readable exact match is conclusive. Otherwise, an unreadable
-		// candidate on any page still leaves equality undecidable.
-		replaces_hint := candidate.duplicate || candidate.score>prior.score ||
-			(candidate.score>0 && candidate.score==prior.score && candidate.id<prior.id)
-		incomplete := !candidate.duplicate && (prior.incomplete || candidate.incomplete)
-		if replaces_hint {
-			prior.id = strings.clone(candidate.id,persist)
-			prior.score, prior.duplicate = candidate.score, candidate.duplicate
-		}
-		if replaces_hint || prior.incomplete != incomplete {
-			prior.incomplete = incomplete
-			// Do not retain a key slice from the page's scratch arena.
-			matches^[strings.clone(row.id,persist)] = prior
-		}
-	}
-	return true
 }

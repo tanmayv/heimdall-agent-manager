@@ -73,7 +73,7 @@ archive_test_digest :: proc(t: ^testing.T, f: ^Archive_Test, id: string, ack := 
 	if !testing.expect(t,err.code==.None,err.message) do return 0,""
 	for row in pending {
 		if row.chain_id != id do continue
-		saved, _, _, serr := repo.recall_completion_insert(repo.ctx,ARCHIVE_TEST_OWNER,row.completion_id,sealed,row.memory_revision)
+		saved, _, _, serr := repo.recall_completion_insert(repo.ctx,ARCHIVE_TEST_OWNER,row.completion_id,sealed)
 		if !testing.expect(t,saved,serr.message) do return 0,""
 		if ack do testing.expect_value(t,repo.recall_completion_index_receipt(repo.ctx,ARCHIVE_TEST_OWNER,{row.completion_id}).code,domain.Error_Code.None)
 		return row.completion_id,sealed
@@ -109,7 +109,8 @@ test_archive_readiness_reports_each_blocker_and_sweep_fails_closed :: proc(t: ^t
 		if id == "chain_proposal" {
 			if !archive_test_sql(t,&f,`INSERT INTO memories(memory_id,owner_user_id,status,body,expires_at,created_at,updated_at)
 			 VALUES('mem_distilled','archive_owner','pending','fixture','2026-03-02T10:00:00Z','2026-03-01T10:00:00Z','2026-03-01T10:00:00Z');`) { return }
-			testing.expect_value(t,f.service.repo.recall_completion_link_proposal(f.service.repo.ctx,completion,"mem_distilled").code,domain.Error_Code.None)
+			// Historical proposal link from before completions stopped proposing memories.
+			if !archive_test_sql(t,&f,fmt.tprintf(`INSERT INTO recall_chain_digest_proposals VALUES (%d,'mem_distilled');`,completion)) { return }
 		}
 		if id == "chain_unindexed" {
 			testing.expect_value(t,f.service.repo.recall_completion_index_receipt(f.service.repo.ctx,"foreign",{completion}).code,domain.Error_Code.None)
