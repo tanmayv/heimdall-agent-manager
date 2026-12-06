@@ -44,6 +44,7 @@ Catalog :: struct {
 	ws_voice:       ^budget.Resource,
 	// Byte streams and bridge frames (wired in Q3)
 	bridge_frames:  ^budget.Resource,
+	bridge_events:  ^budget.Resource,
 	relay_bytes:    ^budget.Resource,
 	tunnel_bytes:   ^budget.Resource,
 	// Stored bytes per owner (Q6, section 8.5; storage.odin)
@@ -91,6 +92,8 @@ catalog_init :: proc(c: ^Catalog, lookup: budget.Limit_Lookup = {}) {
 	// allows one live call per audio focus. Named so the socket is admitted
 	// through a resource; off until a value is chosen (Q2a).
 	c.ws_voice = budget.declare(r, {name = "ws.voice", kind = .Concurrency, unit = "socket", scope = .Owner, max = budget.UNLIMITED, mode = .Off})
+	// POST /api/v1/bridge/events, per Bridge (principal "bridge:<id>"): 60/min, burst 32.
+	c.bridge_events = budget.declare(r, {name = "bridge.events", kind = .Rate, unit = "event", scope = .Owner, rate = 1, burst = 32, mode = .Enforce})
 	c.bridge_frames = budget.declare(r, {name = "bridge.frames", kind = .Rate, unit = "frame", scope = .Owner, rate = 5000, burst = 20000, on_full = .Delay, mode = .Observe})
 	c.relay_bytes = budget.declare(r, {name = "relay.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 32 * MIB, burst = 64 * MIB, on_full = .Delay, mode = .Observe})
 	c.tunnel_bytes = budget.declare(r, {name = "tunnel.bytes", kind = .Rate, unit = "byte", scope = .Owner, rate = 16 * MIB, burst = 32 * MIB, on_full = .Delay, mode = .Observe})
