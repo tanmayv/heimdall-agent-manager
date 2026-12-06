@@ -919,6 +919,8 @@ MIGRATION_330_EXTENSION_VERSION_SYNC :: #load("migrations/330_extension_version_
 
 MIGRATION_332_EXTENSION_VERSION_SYNC :: #load("migrations/332_extension_version_sync_0_5_124.sql", string)
 
+MIGRATION_333_EXTENSION_VERSION_SYNC :: #load("migrations/333_extension_version_sync_0_5_125.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1303,6 +1305,7 @@ migration_order :: [?]string {
 	"330_extension_version_sync_0_5_123.sql",
 	"331_bridge_telemetry_rollup.sql",
 	"332_extension_version_sync_0_5_124.sql",
+	"333_extension_version_sync_0_5_125.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1949,6 +1952,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "333_extension_version_sync_0_5_125.sql" do return strings.clone(MIGRATION_333_EXTENSION_VERSION_SYNC)
 	if name == "332_extension_version_sync_0_5_124.sql" do return strings.clone(MIGRATION_332_EXTENSION_VERSION_SYNC)
 	if name == "330_extension_version_sync_0_5_123.sql" do return strings.clone(MIGRATION_330_EXTENSION_VERSION_SYNC)
 	if name == "326_recall_topics_chat.sql" do return strings.clone(MIGRATION_326_RECALL_TOPICS_CHAT)
