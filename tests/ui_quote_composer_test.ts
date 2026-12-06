@@ -216,11 +216,8 @@ test('whole chat pane routes worker Quote into coordinator draft, retains it on 
     await wait(() => Boolean(q('composer-quote-chips')));
     await wait(() => (q('conversation-composer-input') as HTMLTextAreaElement)?.value === 'Keep this coordinator draft');
     await wait(() => !(q('conversation-composer-send-btn') as HTMLButtonElement)?.disabled);
-    assert.ok(q('action-tray-need-you-pill'), 'pending review is present beside the normal composer');
-    await act(async () => q('action-tray-need-you-pill').click());
-    assert.ok(q('action-tray'));
     await act(async () => store.dispatch(addComposerQuote({ target: 'chain:c', quote: sample })));
-    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'Keep this coordinator draft', 'open attention rows leave the draft and quotes in place');
+    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'Keep this coordinator draft', 'adding a quote leaves the draft in place');
     await act(async () => q('composer-quote-remove-q1').click());
     assert.equal(posts.length, 0, 'Quote only stages context');
     assert.equal(Object.values(dom.window.localStorage).some(v => String(v).includes('Quote just this selected message text')), false, 'selected text is not persisted');

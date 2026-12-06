@@ -291,10 +291,6 @@ test('the composer dock padding is static geometry, never the inferred keyboard 
   const shared = fs.readFileSync(path.join(REPO_ROOT, 'src/ui/components/chat/FloatingComposerDock.tsx'), 'utf8');
   assert.match(pane, /<FloatingComposerForm mobile={isMobile}/, 'agent composer uses the shared mobile form');
   assert.match(shared, /mobile \? 'ui-float-dock-pad' : 'pb-4'/, 'shared mobile form applies static padding');
-  // The action tray sits above the composer in the dock, so only the composer pads the screen's edge.
-  const tray = pane.match(/data-debug-id="conversation-action-tray"\s+className="([^"]*)"/)?.[1] ?? '';
-  assert.deepEqual(tray.split(' ').filter((name) => /^p[xytb]?-|dock-pad|safe-area/.test(name)), ['px-3', 'pb-2'], 'action tray keeps static padding');
-  assert.ok(pane.indexOf('conversation-action-tray') < pane.indexOf('{renderComposer()}', pane.indexOf('conversation-action-tray')), 'the composer is drawn below the tray');
   for (const rel of ['src/ui/components/workbench/AgentChatPane.tsx', 'src/ui/dev/composerDemo.tsx', 'src/ui/components/chat/MessageComposer.tsx', 'src/ui/components/chat/FloatingComposerDock.tsx']) {
     const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     assert.doesNotMatch(src.replace(/function KeyboardReadout[\s\S]*?\n}\n/, ''), /--app-viewport-bottom-offset|visualViewport|innerHeight/, `${rel}: composer reads no keyboard geometry`);

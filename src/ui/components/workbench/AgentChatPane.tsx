@@ -184,8 +184,6 @@ import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcript
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
-import { ActionTray, NeedYouPill, useActionTrayItems } from '../attention/ActionTray';
-import { useLiveChatQuestion } from '../attention/useLiveChatQuestion';
 
 export const COMPOSER_DRAFT_KEY = 'heimdall:composer:draft';
 
@@ -1607,22 +1605,12 @@ export function AgentChatPane({
     [transcriptSource],
   );
 
-  const liveAttentionQuestion = useLiveChatQuestion(conversationId, transcriptMessages, quoteVaultUnlocked ? quoteVaultKey : null);
-  const { items: trayItemList, next: trayNext, paging: trayPaging, pageError: trayPageError } = useActionTrayItems(
-    { chainId, agentInstanceId, conversationId, liveQuestionId: liveAttentionQuestion },
-    { skip: isAuxSubagent || !agentInstanceId },
-  );
   const [sendNotice, setSendNotice] = useState('');
   useEffect(() => {
     if (!sendNotice) return;
     const id = setTimeout(() => setSendNotice(''), 3500);
     return () => clearTimeout(id);
   }, [sendNotice]);
-  const attentionRowsId = useId();
-  const [attentionRowsOpen, setAttentionRowsOpen] = useState(false);
-  const showTray = attentionRowsOpen && trayItemList.length > 0;
-  useEffect(() => { setAttentionRowsOpen(false); }, [conversationId]);
-  useEffect(() => { if (!trayItemList.length) setAttentionRowsOpen(false); }, [trayItemList.length]);
 
   // Send now: one batch for the turn-held snapshot. Between the click and the Send now
   // state refetch that follows it, the clicked snapshot (then the POST's own batch) is
@@ -3017,7 +3005,6 @@ export function AgentChatPane({
 
   function renderComposer() {
     const activeProvider = instanceProvider || provider;
-    const showNeedYouPill = !showTray && trayItemList.length > 0;
     const composerInput = (
       <MessageComposerInput
         mobile={isMobile}
@@ -3146,7 +3133,7 @@ export function AgentChatPane({
       </Menu>
     );
     return (
-      <FloatingComposerForm mobile={isMobile} raised={showNeedYouPill}
+      <FloatingComposerForm mobile={isMobile} raised={false}
         ref={composerContainerRef as any}
         onSubmit={submit}
         data-debug-id="conversation-composer-shell"
@@ -3211,15 +3198,6 @@ export function AgentChatPane({
             // REQ-FROST-1/2: the frost rim and stacked backdrop layers stay; the shell owns
             // geometry, borders while open, and motion.
             leading={<>
-              {showNeedYouPill ? (
-                <div className="absolute -top-4 right-4 z-10">
-                  <NeedYouPill
-                    count={trayItemList.length}
-                    controls={attentionRowsId}
-                    onClick={() => setAttentionRowsOpen(true)}
-                  />
-                </div>
-              ) : null}
               {replacedCoordinator ? (
                 <div
                   data-debug-id="conversation-replaced-coordinator"
@@ -4001,25 +3979,6 @@ export function AgentChatPane({
               >
                 {sendNotice}
               </div>
-            </div>
-          ) : null}
-          {showTray ? (
-            <div
-              data-debug-id="conversation-action-tray"
-              className="mx-auto w-full max-w-[calc(56rem+1.5rem)] px-3 pb-2"
-            >
-              <ActionTray
-                id={attentionRowsId}
-                items={trayItemList}
-                next={trayNext}
-                paging={trayPaging}
-                pageError={trayPageError}
-                mobile={isMobile}
-                onCollapse={() => {
-                  setAttentionRowsOpen(false);
-                  requestAnimationFrame(() => textareaRef.current?.focus());
-                }}
-              />
             </div>
           ) : null}
           {renderComposer()}

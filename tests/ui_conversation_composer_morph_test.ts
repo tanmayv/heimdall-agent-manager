@@ -188,46 +188,13 @@ function reviewCard(id = 'review', extra: any = {}) {
     action_refs: { chain_id: 'c', task_id: `task_${id}`, attempt_no: 1 }, context: { chain_id: 'c', chain_title: 'Test chain' }, ...extra };
 }
 
-test('attention rows start collapsed beside the composer and opening them keeps the draft', async () => {
+test('the composer shows no needs-you pill or attention rows (the chain overview and What needs you cover them)', async () => {
   await fixture({ attention: [reviewCard()], draft: 'half a message' }, async ({ q, wait }) => {
-    await wait(() => Boolean(q('action-tray-need-you-pill')), 'attention pill');
-    assert.ok(q('conversation-composer-input'));
-    assert.equal(q('action-tray'), null, 'a waiting card never takes the dock');
-    assert.match(q('action-tray-need-you-pill').textContent, /1 need you/);
-    await act(async () => q('action-tray-need-you-pill').click());
-    assert.ok(q('action-tray'));
-    assert.ok(q('attention-card-crd_review-approve'));
-    assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).value, 'half a message');
-    await act(async () => q('action-tray-collapse').click());
+    await wait(() => Boolean(q('conversation-composer-input')), 'composer');
+    assert.equal(q('action-tray-need-you-pill'), null);
     assert.equal(q('action-tray'), null);
-    assert.ok(q('action-tray-need-you-pill'));
   });
 });
-
-const liveQuestion = { message_id: 'msg_live', direction: 'agent_to_user', sender_agent_instance_id: 'worker', body: 'Which approach?', created_unix_ms: 100,
-  is_latest_message: true, metadata: { options: ['Keep it', 'Skip it'] } };
-const questionRefs = { conversation_id: 'workerchat', message_id: 'msg_live', agent_instance_id: 'worker' };
-const questionCards: Record<string, any> = {
-  standalone: { card_id: 'crd_question', kind: 'message', type: 'answer', headline: 'Which approach?', gist: [], status: 'pending', snoozed: false, urgency: 'info',
-    action_refs: questionRefs, context: { chain_id: 'c', chain_title: 'Test chain' } },
-  linked: reviewCard('question', { type: 'answer', headline: 'Which approach?', action_refs: { chain_id: 'c', task_id: 'task_question', block_id: 'b1', ...questionRefs } }),
-};
-for (const [kind, card] of Object.entries(questionCards)) {
-  test(`a ${kind} question card is left out only while its chat controls are live, and the count follows`, async () => {
-    const messages: any[] = [liveQuestion];
-    await fixture({ attention: [card, reviewCard()], messages }, async ({ q, wait }) => {
-      await wait(() => /1 need you/.test(q('action-tray-need-you-pill')?.textContent || ''), 'only the review is counted');
-      await act(async () => q('action-tray-need-you-pill').click());
-      assert.equal(q('attention-card-crd_question'), null);
-      assert.ok(q('attention-card-crd_review'));
-      const { expireConversationOptions } = await import('../src/ui/api/conversationMessageEvents.ts');
-      messages.splice(0, 1, { ...liveQuestion, is_latest_message: false });
-      await act(async () => expireConversationOptions('workerchat'));
-      await wait(() => Boolean(q('attention-card-crd_question')), 'superseded question returns as a row');
-      assert.match(q('action-tray').textContent, /2 need you/);
-    });
-  });
-}
 
 test('pending reconfiguration (recovery, read-only) keeps Reset/Apply and the read-only notice visible at full size while unfocused', async () => {
   await fixture({ recovery: true }, async ({ q, wait, expanded }) => {
