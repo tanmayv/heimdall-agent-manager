@@ -143,6 +143,8 @@ test('artifact viewer shows a page header with back and icon actions, and no hea
         { name: 'heimdall-artifact.json', data: '{"format_version":1,"entrypoint":"index.html"}' },
         { name: 'index.html', data: '<h2>Rendered site</h2>' },
       ]), selector: '[data-debug-id="artifact-viewer-html-bundle-frame"]' },
+      // A shared-browser recording (`ham-ctl browser record stop --artifact`) plays inline.
+      { id: 'art_video', name: 'Recording.mp4', kind: 'video', mime: 'video/mp4', body: Buffer.from('000000186674797069736f6d', 'hex'), selector: '[data-debug-id="artifact-viewer-video-player"]' },
     ];
     const oldParser = Object.getOwnPropertyDescriptor(globalThis, 'DOMParser');
     Object.defineProperty(globalThis, 'DOMParser', { value: dom.window.DOMParser, configurable: true });
@@ -194,6 +196,12 @@ test('artifact viewer shows a page header with back and icon actions, and no hea
           if (fixture.kind === 'image') {
             assert.equal(preview.getAttribute('alt'), fixture.name);
             assert.match(preview.getAttribute('src') ?? '', /^blob:/);
+          }
+          if (fixture.kind === 'video') {
+            assert.equal(preview.tagName, 'VIDEO');
+            assert.match(preview.getAttribute('src') ?? '', /^blob:/);
+            assert.ok(preview.hasAttribute('controls') && preview.hasAttribute('playsinline'));
+            assert.equal(preview.getAttribute('aria-label'), fixture.name);
           }
           if (fixture.kind === 'html-bundle') {
             assert.match(preview.getAttribute('srcdoc') || '', /Rendered site/);

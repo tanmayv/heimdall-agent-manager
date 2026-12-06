@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 
 @(private = "file")
 BROWSER_TEST_ID :: "0123456789abcdef0123456789abcdef"
@@ -36,6 +37,10 @@ test_browser_argv_parses_commands :: proc(t: ^testing.T) {
 	testing.expect(t, req.params.dy == -300 && req.params.dx == 0)
 	req = parse(t, "ham-ctl", "browser", "screenshot", BROWSER_TEST_ID, "--full-page", "--out", "/tmp/x.png", "--artifact", "--name", "Home")
 	testing.expect(t, req.params.full_page && req.out == "/tmp/x.png" && req.artifact && req.name == "Home")
+	req = parse(t, "ham-ctl", "browser", "record", "start", BROWSER_TEST_ID, "--max-seconds", "30")
+	testing.expect(t, req.verb == "record_start" && req.params.session_id == BROWSER_TEST_ID && req.params.max_seconds == 30)
+	req = parse(t, "ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--out", "/tmp/r.mp4", "--artifact", "--name", "Demo")
+	testing.expect(t, req.verb == "record_stop" && req.out == "/tmp/r.mp4" && req.artifact && req.name == "Demo")
 	req = parse(t, "ham-ctl", "browser", "snapshot", BROWSER_TEST_ID, "--format", "json")
 	testing.expect(t, req.params.format == "json")
 
@@ -61,6 +66,15 @@ test_browser_argv_parses_commands :: proc(t: ^testing.T) {
 		{"ham-ctl", "browser", "press", BROWSER_TEST_ID},
 		{"ham-ctl", "browser", "navigate", BROWSER_TEST_ID},
 		{"ham-ctl", "browser", "screenshot", BROWSER_TEST_ID, "--format", "json"},
+		{"ham-ctl", "browser", "record", BROWSER_TEST_ID},
+		{"ham-ctl", "browser", "record", "pause", BROWSER_TEST_ID},
+		{"ham-ctl", "browser", "record", "start"},
+		{"ham-ctl", "browser", "record", "start", BROWSER_TEST_ID, "--max-seconds", "0"},
+		{"ham-ctl", "browser", "record", "start", BROWSER_TEST_ID, "--max-seconds", "601"},
+		{"ham-ctl", "browser", "record", "start", BROWSER_TEST_ID, "--out", "x.mp4"},
+		{"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--max-seconds", "5"},
+		{"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--full-page"},
+		{"ham-ctl", "browser", "screenshot", BROWSER_TEST_ID, "--max-seconds", "5"},
 	}
 	for argv in bad {
 		_, err := ctl_browser_parse(argv)
@@ -140,4 +154,75 @@ test_browser_screenshot_writes_png :: proc(t: ^testing.T) {
 	written, read_err := os.read_entire_file(out, context.temp_allocator)
 	testing.expect(t, read_err == nil && string(written) == png, "the PNG is written as sent")
 	testing.expect(t, result.upload_path == out && result.upload_name == "Screenshot: Example", "--artifact uploads the file")
+}
+
+// record start/stop reach the Bridge as agent.browser.record_start|record_stop;
+// stop writes the MP4 and uploads it as a video artifact only when it fits
+// the artifact limit.
+@(test)
+test_browser_record_writes_mp4 :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	result, request := browser_test_exec(t, browser_test_line(`{"recording":true,"max_seconds":45}`),
+		"ham-ctl", "browser", "record", "start", BROWSER_TEST_ID, "--max-seconds", "45")
+	testing.expect(t, strings.contains(request, `"method":"agent.browser.record_start"`) && strings.contains(request, `"max_seconds":45`), request)
+	testing.expect_value(t, result.exit_code, 0)
+	testing.expect(t, strings.has_prefix(result.stdout, "recording; it stops capturing after 45 s.") && strings.contains(result.stdout, BROWSER_TEST_ID), result.stdout)
+
+	failed := `{"v":1,"id":"ham-ctl-agent","ok":false,"error":{"code":"encoder_missing","message":"ffmpeg is not installed"}}` + "\n"
+	result, _ = browser_test_exec(t, failed, "ham-ctl", "browser", "record", "start", BROWSER_TEST_ID)
+	testing.expect(t, result.exit_code == 1 && result.stderr == "ham-ctl browser record start: ffmpeg is not installed (encoder_missing)\n", result.stderr)
+
+	dir, dir_err := os.make_directory_temp("", "ham-browser-record-*", context.temp_allocator)
+	if !testing.expect(t, dir_err == nil) do return
+	defer os.remove_all(dir)
+	out := fmt.tprintf("%s/rec.mp4", dir)
+	mp4 := "\x00\x00\x00\x18ftypmp42 fake video bytes"
+	reply :: proc(video, stopped: string) -> string {
+		return strings.concatenate({`{"data":"`, base64.encode(transmute([]byte)video), `","bytes":`, fmt.tprintf("%d", len(video)),
+			`,"frames":75,"width":1280,"height":800,"duration_ms":3000,"stopped_early":"`, stopped, `","url":"https://example.com/","title":"Example"}`})
+	}
+	result, request = browser_test_exec(t, browser_test_line(reply(mp4, "")), "ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--out", out, "--artifact")
+	testing.expect(t, strings.contains(request, `"method":"agent.browser.record_stop"`), request)
+	testing.expect_value(t, result.exit_code, 0)
+	testing.expect_value(t, result.stdout, fmt.tprintf("%s  (1280x800, 3.0 s, 75 frames, %d bytes)\n", out, len(mp4)))
+	written, read_err := os.read_entire_file(out, context.temp_allocator)
+	testing.expect(t, read_err == nil && string(written) == mp4, "the MP4 is written as sent")
+	testing.expect(t, result.upload_path == out && result.upload_kind == "video" && result.upload_type == "video/mp4" && result.upload_name == "Recording: Example.mp4", "--artifact uploads a video")
+
+	// The time limit is reported; without --out the file goes to the temp directory.
+	result, _ = browser_test_exec(t, browser_test_line(reply(mp4, "max_seconds")), "ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--json")
+	testing.expect(t, result.exit_code == 0 && strings.contains(result.stderr, "--max-seconds limit"), result.stderr)
+	shown: struct {path: string, duration_seconds: f64}
+	testing.expect(t, json.unmarshal_string(result.stdout, &shown) == nil && strings.has_suffix(shown.path, ".mp4") && shown.duration_seconds == 3, result.stdout)
+	if shown.path != "" do os.remove(shown.path)
+
+	// Over the artifact limit: the file stays local, nothing is uploaded, exit 1.
+	// (Straight to the output step: a 15 MiB reply through the fake Bridge is slow.)
+	big := strings.repeat("v", contracts.ARTIFACT_MAX_CONTENT_BYTES + 1)
+	big_req, _ := ctl_browser_parse({"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--out", out, "--artifact"})
+	result = ctl_browser_recording(big_req, reply(big, ""))
+	testing.expect_value(t, result.exit_code, 1)
+	testing.expect(t, result.upload_path == "" && strings.contains(result.stderr, "not uploaded") && strings.contains(result.stderr, out) && strings.contains(result.stdout, out), result.stderr)
+	info, stat_err := os.stat(out, context.temp_allocator)
+	testing.expect(t, stat_err == nil && info.size == i64(len(big)), "the large video stays at --out")
+
+	// Too large for the reply: the Bridge kept it on this machine and sent its path.
+	kept_reply :: proc(path: string) -> string {
+		return strings.concatenate({`{"path":"`, path, `","bytes":52428800,"frames":9,"width":1280,"height":800,"duration_ms":600000,"stopped_early":"max_seconds","title":"Feed"}`})
+	}
+	kept := fmt.tprintf("%s/kept.mp4", dir)
+	testing.expect(t, os.write_entire_file(kept, transmute([]byte)mp4) == nil)
+	plain_req, _ := ctl_browser_parse({"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID})
+	result = ctl_browser_recording(plain_req, kept_reply(kept))
+	testing.expect_value(t, result.exit_code, 0)
+	testing.expect(t, strings.has_prefix(result.stdout, kept) && strings.contains(result.stderr, "too large to pass back") && strings.contains(result.stderr, "--max-seconds limit"), result.stderr)
+	testing.expect(t, os.exists(kept), "without --out the kept file is the result")
+	// With --out it is copied there and the Bridge's copy removed; --artifact refuses it.
+	moved := fmt.tprintf("%s/moved.mp4", dir)
+	out_req, _ := ctl_browser_parse({"ham-ctl", "browser", "record", "stop", BROWSER_TEST_ID, "--out", moved, "--artifact"})
+	result = ctl_browser_recording(out_req, kept_reply(kept))
+	testing.expect_value(t, result.exit_code, 1)
+	copied, copied_err := os.read_entire_file(moved, context.temp_allocator)
+	testing.expect(t, copied_err == nil && string(copied) == mp4 && !os.exists(kept), "copied to --out")
+	testing.expect(t, result.upload_path == "" && strings.contains(result.stderr, "not uploaded") && strings.contains(result.stderr, moved), result.stderr)
 }

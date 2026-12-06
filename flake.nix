@@ -375,7 +375,9 @@
           # transport (HAM_TLS_BACKEND); openssl stays for the s_client fallback
           # and socat's OpenSSL engine. Outbound HTTPS uses the linked libcurl;
           # the curl CLI stays on the runtime PATH for the bridge's child processes.
-          ham-bridge = mkOdinPackageWithRuntime pkgs odin "ham-bridge" "src/bridge" [ pkgs.sqlite pkgs.curl.bin pkgs.openssl pkgs.socat ];
+          # ffmpeg encodes shared-browser recordings (`ham-ctl browser record`,
+          # src/bridge/browser_record.odin); [bridge] video_encoder overrides it.
+          ham-bridge = mkOdinPackageWithRuntime pkgs odin "ham-bridge" "src/bridge" [ pkgs.sqlite pkgs.curl.bin pkgs.openssl pkgs.socat pkgs.ffmpeg-headless ];
           ham-dev-proxy = mkOdinPackage pkgs odin "ham-dev-proxy" "src/dev_proxy";
           ham-ctl = mkOdinCtlPackage pkgs odin;
           ham-test-agent = mkOdinPackage pkgs odin "ham-test-agent" "src/test_agent";

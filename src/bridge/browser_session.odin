@@ -423,6 +423,14 @@ Browser_Session :: struct {
 	// (browser_agent.odin).
 	capture_holds: int,
 	capture_refresh: bool,
+	// A recording of the tab (browser_record.odin), owned by the session until
+	// `record stop` takes it. record_live: frames are being captured, so the
+	// worker keeps a full-quality screencast running, with or without viewers.
+	// record_generation changes when that starts or stops, like the pacer's
+	// generation. Under browser_mu.
+	recording: ^Browser_Recording,
+	record_live: bool,
+	record_generation: int,
 }
 
 browser_mu: sync.Mutex
@@ -456,6 +464,7 @@ browser_session_free :: proc(s: ^Browser_Session) {
 	delete(s.state.title, runtime.heap_allocator())
 	delete(s.target, runtime.heap_allocator())
 	delete(s.cdp_profile, runtime.heap_allocator())
+	browser_record_discard(s.recording) // Normally taken by the worker as it ends.
 	browser_control_destroy(&s.control)
 	browser_pacer_destroy(&s.pacer)
 	free(s, runtime.heap_allocator())
@@ -742,6 +751,7 @@ Browser_Worker :: struct {
 	input_sent: time.Tick,
 	// Screencast (browser_frames.odin).
 	screencast_generation: int, // Pacer generation the screencast follows.
+	record_generation: int, // Session record_generation the screencast follows.
 	screencasting: bool,
 	frame_width, frame_height: int,
 	screencast_start: int, // Page.startScreencast request awaiting its reply.
@@ -1021,15 +1031,22 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 	clear(&p.cdp_acks)
 	refresh := w.session.capture_refresh
 	w.session.capture_refresh = false
+	browser_record_expire_locked(w.session, time.tick_now())
+	recording, record_generation := w.session.record_live, w.session.record_generation
+	if recording {
+		// Record the whole page, whatever size viewers asked for.
+		w.frame_width, w.frame_height = contracts.browser_frame_size(int(w.session.control.viewport_w), int(w.session.control.viewport_h))
+	}
 	sync.mutex_unlock(&browser_mu)
-	if generation != w.screencast_generation {
-		w.screencast_generation = generation
+	if generation != w.screencast_generation || record_generation != w.record_generation {
+		w.screencast_generation, w.record_generation = generation, record_generation
 		w.motion, w.screencast_retry = {}, false
-		if !browser_worker_screencast(w, .Motion if attached else .Off) do return false
+		mode := Browser_Screencast_Mode.Record if recording else .Motion if attached else .Off
+		if !browser_worker_screencast(w, mode) do return false
 	}
 	if w.screencast_retry && !browser_worker_screencast(w, w.motion.mode) do return false
 	// After a full-page capture: start over with a still of the page as it is.
-	if refresh && attached && w.screencasting && !browser_worker_screencast(w, .Still) do return false
+	if refresh && (attached || recording) && w.screencasting && !browser_worker_screencast(w, .Record if recording else .Still) do return false
 	for cdp in acks {
 		if !browser_worker_cdp_ack(w, cdp) do return false
 	}
@@ -1089,6 +1106,9 @@ browser_worker_screencast_frame :: proc(w: ^Browser_Worker, message: Browser_CDP
 	action := browser_motion_frame(&w.motion, time.tick_now())
 	if action == .Drop do return browser_worker_cdp_ack(w, int(cdp))
 	encoded, _ := message.params["data"].(json.String)
+	// Tee the frame into the recording. When it reaches a limit, the changed
+	// record_generation makes the next turn restart the screencast for viewers.
+	if w.motion.mode == .Record do _ = browser_record_frame(w.session, string(encoded), time.tick_now())
 	if !browser_worker_cdp_ack(w, browser_worker_offer(w, string(encoded), int(cdp))) do return false
 	return action != .Send_Then_Motion || browser_worker_screencast(w, .Motion)
 }
@@ -1175,7 +1195,11 @@ browser_session_worker :: proc(data: rawptr) {
 		clear(&s.commands)
 		s.ended = true
 		if s.end_reason == "" do s.end_reason = reason
+		// The session is over: a recording nobody stopped is discarded.
+		recording := s.recording
+		s.recording, s.record_live = nil, false
 		sync.mutex_unlock(&browser_mu)
+		browser_record_discard(recording)
 		browser_command_free(open_command)
 		delete(w.pending)
 		browser_tab_live_destroy(&w.tab)

@@ -193,7 +193,11 @@ browser_motion_params :: proc(width, height: int) -> (quality, max_width, max_he
 // does not touch the page (a downscaled screenshot emulates a different
 // viewport and repaints the page, which looked like new motion). Any later
 // frame is a real change: it is sent at once and the worker returns to motion.
-Browser_Screencast_Mode :: enum {Off, Motion, Still}
+//
+// Record (browser_record.odin) runs one screencast at still quality and full
+// size for as long as a recording captures, with no motion/still switching:
+// every frame goes to the recording and, if viewers are attached, to the pacer.
+Browser_Screencast_Mode :: enum {Off, Motion, Still, Record}
 
 Browser_Motion :: struct {
 	mode: Browser_Screencast_Mode,
@@ -239,6 +243,6 @@ browser_still_due :: proc(m: Browser_Motion, now: time.Tick) -> bool {
 
 // Page.startScreencast settings for a mode, for frames up to width x height.
 browser_screencast_params :: proc(mode: Browser_Screencast_Mode, width, height: int) -> (quality, max_width, max_height: int) {
-	if mode == .Still do return BROWSER_STILL_QUALITY, width, height
+	if mode == .Still || mode == .Record do return BROWSER_STILL_QUALITY, width, height
 	return browser_motion_params(width, height)
 }

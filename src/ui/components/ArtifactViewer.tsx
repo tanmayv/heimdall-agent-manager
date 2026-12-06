@@ -15,6 +15,7 @@ import { isVaultArmored } from '../utils/vaultContent';
 import { audioMimeForArtifact, isAudioArtifact } from '../utils/audioArtifact';
 import { AudioPlayer } from './chat/AudioPlayer';
 import { audioContentStatus, useAudioBlobUrl } from './ArtifactAudioPreview';
+import { isVideoArtifact, videoContentStatus, videoMimeForArtifact } from '../utils/videoArtifact';
 
 type ArtifactViewerProps = {
   artifactId: string;
@@ -36,13 +37,13 @@ type ArtifactMeta = {
   renderer?: string;
 };
 
-type PreviewKind = 'html-bundle' | 'markdown' | 'text' | 'json' | 'diff' | 'image' | 'audio' | 'unsupported';
+type PreviewKind = 'html-bundle' | 'markdown' | 'text' | 'json' | 'diff' | 'image' | 'audio' | 'video' | 'unsupported';
 type CopyState = 'idle' | 'copied' | 'error';
 
 // UI-10: kind-aware rendering. text/markdown -> rendered markdown; json ->
 // pretty-printed; diff -> monospace diff; images (including PNG) -> ZoomableImage;
-// audio/voice (REQ-VOICE-3) -> the inline AudioPlayer.
-function classifyPreview(meta: ArtifactMeta | null): PreviewKind {
+// audio/voice (REQ-VOICE-3) -> the inline AudioPlayer; video (kind `video`, video/*) -> <video>.
+export function classifyPreview(meta: ArtifactMeta | null): PreviewKind {
   if (!meta) return 'unsupported';
   const kind = String(meta.kind || '').toLowerCase();
   const mime = String(meta.mime || meta.content_type || meta.contentType || '').toLowerCase();
@@ -76,6 +77,9 @@ function classifyPreview(meta: ArtifactMeta | null): PreviewKind {
   }
   if (isAudioArtifact(meta)) {
     return 'audio';
+  }
+  if (isVideoArtifact(meta)) {
+    return 'video';
   }
   if (mime.startsWith('text/')) {
     return 'text';
@@ -238,8 +242,10 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   const previewKind = classifyPreview(meta);
   const contentState = useArtifactContentState({ daemonUrl, clientToken, artifactId });
   const contentUrl = contentState.url;
-  const previewNeedsContent = previewKind === 'image' || previewKind === 'html-bundle' || previewKind === 'audio';
+  const previewNeedsContent = previewKind === 'image' || previewKind === 'html-bundle' || previewKind === 'audio' || previewKind === 'video';
   const audioUrl = useAudioBlobUrl(previewKind === 'audio' && !contentState.locked ? contentState.blob : null, audioMimeForArtifact(meta));
+  // The hook only types the blob for playback; it is not specific to audio.
+  const videoUrl = useAudioBlobUrl(previewKind === 'video' && !contentState.locked ? contentState.blob : null, videoMimeForArtifact(meta));
   const textQuery = useFetchArtifactTextContentQuery(
     { artifactId, versionNo: null, ...artifactRequestAuth },
     { skip: !artifactId || !clientToken || previewKind !== 'markdown' },
@@ -321,7 +327,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                 <Spinner size="lg" label="Loading artifact content" />
               </div>
             ) : contentError ? (
-              <div data-debug-id="artifact-viewer-content-error" className="rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{contentError}</div>
+              <div data-debug-id="artifact-viewer-content-error" className="m-3 rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{contentError}</div>
             ) : previewKind === 'html-bundle' ? (
               <HtmlBundlePreview blob={contentState.blob} locked={contentState.locked} lockReason={contentState.lockReason} />
             ) : previewKind === 'image' ? (
@@ -330,6 +336,22 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
               <div data-debug-id="artifact-viewer-audio" className="rounded-xl border border-subtle bg-surface-raised px-4 py-3">
                 <AudioPlayer src={audioUrl} debugId="artifact-viewer-audio-player" label="Audio" />
                 {!audioUrl ? <div data-debug-id="artifact-viewer-audio-status" className="mt-2 text-sm text-muted">{audioContentStatus(contentState)}</div> : null}
+              </div>
+            ) : previewKind === 'video' ? (
+              <div data-debug-id="artifact-viewer-video" className="flex justify-center p-3">
+                {videoUrl ? (
+                  <video
+                    data-debug-id="artifact-viewer-video-player"
+                    src={videoUrl}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    aria-label={isVaultArmored(title) ? 'Video' : title}
+                    className="h-auto max-h-[calc(var(--app-viewport-height)*0.7)] w-auto max-w-full rounded-xl border border-subtle bg-surface-raised"
+                  />
+                ) : (
+                  <div data-debug-id="artifact-viewer-video-status" className="rounded-xl border border-subtle bg-surface-raised px-4 py-3 text-sm text-muted">{videoContentStatus(contentState)}</div>
+                )}
               </div>
             ) : previewKind === 'markdown' ? (
               loadingText ? (

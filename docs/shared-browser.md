@@ -525,6 +525,68 @@ base64 PNG and its pixel size from the PNG header; replies up to 48 MiB are
 read. `ham-ctl` writes the PNG to `--out` or `$TMPDIR/ham-browser-<id>-<ms>.png`
 and prints the path.
 
+### Recording a tab
+
+```sh
+ham-ctl browser record start <id> [--max-seconds N]
+ham-ctl browser record stop <id> [--out f.mp4] [--artifact [--name n]]
+```
+
+`agent.browser.record_start` and `record_stop`
+(`src/bridge/browser_record.odin`) record a session's tab to an H.264 MP4.
+Recording only reads frames, so it works while a person holds control.
+
+- **Frames.** A recording tees the session's own screencast; it never opens
+  a second one. While it captures, the session worker runs the screencast in
+  a record mode: still quality (85) at the tab's viewport size (1280x800 by
+  default), with no motion/still switching, and keeps it running when no
+  viewer is attached. Each frame goes to the recording and, as before, to
+  the pacer, so attached viewers keep their ack-paced flow (they get the
+  full-quality frames meanwhile). When the capture ends the worker returns
+  to the viewers' screencast (or none). Frames taken during a full-page
+  screenshot's hold are not recorded.
+- **Storage.** Each frame is written as `f<n>.jpg` with its arrival time in
+  milliseconds under `<profile parent>/recordings/<session id>/` in the
+  bridge's state (`<data_dir>/browser-profiles/<bridge id>/recordings/`).
+  Two frames in one millisecond keep the newer.
+- **Encoding.** Stop encodes with ffmpeg: a concat list gives each frame the
+  time until the next one (the last lasts until stop), each read at a 1000
+  fps time base, then `libx264` (`-preset veryfast -crf 28`, no B-frames,
+  `-fps_mode vfr`, `+faststart`; `libopenh264` when ffmpeg has no libx264),
+  with a bitrate cap of three quarters of 40 MiB spread over the capture
+  (`-maxrate`, at most 8 Mbit/s; about 420 kbit/s for ten minutes), so every
+  capture the limits allow fits the reply,
+  scaled and padded to the first frame's size in `yuv420p`. The video starts
+  with the first frame and lasts exactly as long as the capture, to the
+  millisecond. Chromium sends frames only when the page changes, so a still
+  page costs one frame. The reply carries the base64 MP4, its size, frames,
+  duration and whether a limit ended the capture early.
+- **Encoder.** `[bridge] video_encoder` in the bridge config, else `ffmpeg`
+  on `PATH`; the Nix bridge package puts `ffmpeg-headless` on its `PATH`. A
+  configured path that does not exist, or no ffmpeg at all, fails
+  `record start` with `encoder_missing` before anything is captured.
+- **Limits.** One recording per session (`busy`), two per bridge (`limit`).
+  `--max-seconds` defaults to 120 and is at most 600; at the limit the
+  capture stops (even with no new frames) and `stop` still returns the video
+  of exactly that length, reporting `stopped_early: max_seconds`. Frames are
+  capped at 512 MiB on disk (`disk`); a failed frame write ends the capture
+  (`write_failed`). Encoding is killed after five minutes. An MP4 that still
+  comes out over 40 MiB is not sent back: the bridge moves it to
+  `recordings/kept/<session id>-<ms>.mp4` and replies with its `path`;
+  `ham-ctl` copies it to `--out` (removing the kept copy) or, without
+  `--out`, prints that path and says the bridge removes it when it restarts.
+- **Cleanup.** Stop removes the frames directory whatever the outcome. A
+  session that ends while recording discards its recording, and the bridge
+  removes the whole `recordings/` directory, kept videos included, when it
+  starts. A tab the bridge lists but has not attached to yet answers
+  `not_ready`.
+- **ham-ctl.** `record stop` writes the MP4 to `--out` or
+  `$TMPDIR/ham-browser-<id>-<ms>.mp4` and prints path, size, duration and
+  frames. `--artifact` uploads it as an artifact of kind `video`
+  (`video/mp4`), which the Artifact Viewer plays inline. A video over the
+  15 MiB artifact limit is not uploaded: the file stays at the printed path,
+  stderr says so and the command exits 1.
+
 ## Desktop webview tabs (Electron host)
 
 In the desktop app a shared-browser session can be shown as a native view
@@ -654,7 +716,7 @@ announce, results, session end and closing the tab of a failed session;
 control (take, release, detach, Hub disconnect, auto-take, generations,
 `browser_control_state` on change and reconnect), viewer input dispatch, the
 agent CDP proxy and agent cursor events, adopted sessions for shared agent
-tabs, and the agent browser commands. It also streams ack-paced frames while attached, with adaptive
+tabs, the agent browser commands and tab recording. It also streams ack-paced frames while attached, with adaptive
 quality. The Hub relays frames and acks (`hub/service/browser`, wired in
 `transport/http/browser_frames.odin`), and control, viewer input, cursor
 events and secure forms through the Hub session API and its viewer
@@ -710,8 +772,29 @@ failed attach leaves no open connection, and that screenshots (viewport and
 full page) taken while a viewer watches keep every screencast frame at the
 tab's shape and settle on one still. On the
 ctl side, `main.test_browser_argv_parses_commands`,
-`main.test_browser_exec_against_bridge` and
-`main.test_browser_screenshot_writes_png` run against a fake bridge endpoint.
+`main.test_browser_exec_against_bridge`,
+`main.test_browser_screenshot_writes_png` and
+`main.test_browser_record_writes_mp4` run against a fake bridge endpoint.
+
+Recording: `main.test_browser_record_concat_list_keeps_durations`,
+`main.test_browser_record_jpeg_size_and_limits`,
+`main.test_browser_record_add_frames_and_limits`,
+`main.test_browser_record_bitrate_cap_fits_every_capture`,
+`main.test_browser_record_keep_moves_large_video` and
+`main.test_browser_record_start_stop_rules` (bridge, no browser or ffmpeg).
+`main.test_browser_record_real_chromium` needs `HEIMDALL_TEST_CHROMIUM` and
+`ffmpeg` and `ffprobe` on `PATH`: it records a moving page with no viewer
+and then with one, checks the viewer's frames during and after the
+recording, probes the MP4 (H.264, 1280x800, duration within 0.1 s of the
+capture), checks the `--max-seconds` limit (a 1.000 s video) and that the
+frames go away on stop and when the session ends. The Artifact Viewer's
+inline player is covered by `tests/ui_aux_dock_test.ts` and the video
+helpers by `tests/ui_video_artifact_test.ts`.
+`tests/e2e/video_artifact_browser_check.mjs` (real Chromium, `ffmpeg` on
+`PATH`; `PLAYWRIGHT_MODULE`, `CHROMIUM`, `VIDEO_SCREENSHOT_DIR`) plays a
+1280x800 MP4 in the viewer at 390 px and 1440 px wide, checks it stays in
+the viewport with no horizontal scroll, and screenshots ready, playing,
+loading, vault locked, other vault and unavailable.
 
 Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
 a fake Electron): loopback bind, token, Origin and Host checks, Target

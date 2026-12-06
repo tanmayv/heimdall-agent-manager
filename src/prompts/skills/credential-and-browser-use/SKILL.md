@@ -1,6 +1,6 @@
 ---
 name: credential-and-browser-use
-description: Drive the bridge's shared Chromium with `ham-ctl browser` (tabs, snapshot, screenshot, click, type), reuse its profile and request confidential form values without exposing them to agent tools.
+description: Drive the bridge's shared Chromium with `ham-ctl browser` (tabs, snapshot, screenshot, record video, click, type), reuse its profile and request confidential form values without exposing them to agent tools.
 ---
 
 # Browser and confidential input
@@ -36,6 +36,8 @@ ham-ctl browser screenshot <id> --out /tmp/page.png
 | `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | Clicks the target first (if given), `--clear` selects all and deletes, `--submit` presses Enter |
 | `press <id> <key>` | `Enter`, `Tab`, `Escape`, `ArrowDown`, `F5`, `a`, `Control+a`, `Shift+Tab` ... |
 | `scroll <id> --dy px [--dx px] [--ref r \| --x --y]` | Wheel scroll at the target or the viewport centre; positive scrolls down or right |
+| `record start <id> [--max-seconds N]` | Starts recording the tab to video (default 120 s, at most 600; capture stops by itself at the limit). One recording per tab, two per bridge |
+| `record stop <id> [--out f.mp4] [--artifact [--name n]]` | Stops and saves an H.264 MP4 (default path in `$TMPDIR`); `--artifact` uploads it as a `video` artifact that plays inline |
 
 - Refs come from the latest snapshot and stay valid while the element exists.
   After navigation or a large page change, take a new snapshot; a gone element
@@ -45,7 +47,14 @@ ham-ctl browser screenshot <id> --out /tmp/page.png
 - Exit codes: `0` done, `1` failed (the reason is on stderr), `2` usage,
   `3` a person has control of the tab (see **Shared control**).
 - Do not type secrets with `type`; use **Request values privately**. Do not
-  snapshot or screenshot a page while secret inputs are populated.
+  snapshot, screenshot or record a page while secret inputs are populated.
+- Recording needs ffmpeg on the bridge (`encoder_missing` otherwise). A
+  recording works with nobody watching and while a person has control; frames
+  arrive only when the page changes, so a still page makes a small video.
+  Videos over the 15 MiB artifact limit are not uploaded: the MP4 stays at the
+  printed path and the command exits 1; record a shorter stretch to upload.
+  A rare video too large to pass back stays on the bridge's disk until it
+  restarts; pass `--out` to copy it somewhere lasting.
 
 ## Raw CDP and Playwright
 

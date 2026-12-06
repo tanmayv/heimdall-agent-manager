@@ -35,7 +35,7 @@ BROWSER_AGENT_METHODS :: [?]string{
 	"agent.browser.tabs", "agent.browser.open", "agent.browser.navigate", "agent.browser.back",
 	"agent.browser.forward", "agent.browser.reload", "agent.browser.close", "agent.browser.snapshot",
 	"agent.browser.screenshot", "agent.browser.click", "agent.browser.type", "agent.browser.press",
-	"agent.browser.scroll", "agent.browser.hover",
+	"agent.browser.scroll", "agent.browser.hover", "agent.browser.record_start", "agent.browser.record_stop",
 }
 
 BROWSER_AGENT_CALL_TIMEOUT :: 15 * time.Second
@@ -64,6 +64,7 @@ Browser_Agent_Params :: struct {
 	xy: bool, // x and y are given (CSS pixels in the viewport).
 	x, y, dx, dy: f64,
 	full_page, submit, clear: bool,
+	max_seconds: int, // record_start: capture time limit (0 for the default).
 }
 
 // Who is calling: the bridge's enrolled owner and the agent instance (in its
@@ -106,6 +107,9 @@ browser_agent_run :: proc(method: string, p: Browser_Agent_Params, caller: Brows
 	case "tabs": return browser_agent_tabs(caller), "", ""
 	case "open": return browser_agent_open(p, caller, start)
 	case "close": return browser_agent_close(p, caller)
+	// Recording only reads frames, so it works while a person has control.
+	case "record_start": return browser_record_start(p, caller, bridge_config.video_encoder)
+	case "record_stop": return browser_record_stop(p, caller)
 	}
 	c: Browser_Agent_Conn
 	// Before connecting: a connect that fails after the socket opened (the
