@@ -243,7 +243,10 @@ recall_delivery_message_text :: proc(text: string) -> string {
 
 recall_delivery_terms :: proc(text: string) -> map[string]bool {
 	terms := prompt_recall_dead_tokens(text)
-	stop :: "|about|after|again|agent|agents|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|live|make|more|need|next|only|other|over|page|plan|quick|same|show|should|some|task|tasks|test|tests|than|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
+	// Conversational filler ("lets", "also", "please") is never evidence; a
+	// short question would otherwise need it to match. Project-wide nouns such
+	// as bridge/build/live stay listed: they occur in most records here.
+	stop :: "|about|after|again|agent|agents|also|approved|before|being|both|branch|bridge|build|change|check|commit|context|could|done|each|first|from|head|have|here|into|just|lets|live|make|more|need|next|only|other|over|page|plan|please|quick|same|show|should|some|task|tasks|test|tests|than|thanks|that|their|them|then|there|these|they|thing|this|through|time|using|user|users|want|were|what|when|where|which|will|with|work|would|your|"
 	acronyms :: "|acp|fts|nas|png|pty|rpc|ssh|tag|tls|vcs|wal|"
 	for term in terms {
 		key := fmt.tprintf("|%s|", term)

@@ -111,7 +111,9 @@ prompt_recall_files_share_ranked_scoped_selection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(task, "## Relevant prior work"))
 	testing.expect(t, strings.contains(task, "[task `task_18ee000000000001`]") && strings.contains(task, "Use a dedicated handle"))
 	testing.expect(t, strings.contains(task, "[memory `mem_18ee000000000004`]") && !strings.contains(task, "mem_18ee000000000005"))
-	testing.expect(t, !strings.contains(task, "task_18ee000000000002") && !strings.contains(task, "task_18ee000000000003"))
+	// Other owners never leak; a same-chain sibling is prior work now.
+	testing.expect(t, !strings.contains(task, "task_18ee000000000002"))
+	testing.expect(t, strings.contains(task, "[task `task_18ee000000000003`]") && strings.contains(task, "Same chain evidence"))
 	testing.expect(t, len(prior) == 1 && prior[0] == "mem_18ee000000000004")
 	testing.expect(t, strings.contains(task, "Curated coordinator note"))
 	testing.expect(t, strings.count(task, "SQLite FTS lock contention") == 1)
@@ -602,4 +604,62 @@ prompt_recall_prior_work_requires_task_title_evidence :: proc(t: ^testing.T) {
 	defer prompt_recall_destroy(&r)
 	block := prompt_recall_prior(&r,nil,2048,nil,&r.trace)
 	testing.expect(t, strings.contains(block,"task_18ee000000000052") && !strings.contains(block,"task_18ee000000000051"))
+}
+
+@(test)
+prompt_recall_prior_work_keeps_siblings_but_skips_self_dependencies_and_chain_dead_ends :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_index_close(&state.index)
+	fixed := []Task_Chain_Search_Document{
+		{kind="task", id="task_18ee0000000000c1", task_id="task_18ee0000000000c1", chain_id="chain_current", owner_user_id="owner", updated_at="2026-11-28T00:00:00Z",
+		 title="Deploy telemetry framework to dawnstar", description="This task itself"},
+		{kind="task", id="task_18ee0000000000d1", task_id="task_18ee0000000000d1", chain_id="chain_current", owner_user_id="owner", updated_at="2026-11-28T00:00:00Z",
+		 title="Telemetry framework widgets for dawnstar deploy", description="Dependency already rendered"},
+		{kind="handoff", id="task_18ee0000000000d1", task_id="task_18ee0000000000d1", attempt_no=1, part=0, chain_id="chain_current", owner_user_id="owner", updated_at="2026-11-28T00:00:00Z",
+		 description="Telemetry framework dawnstar deploy handoff of the dependency"},
+		{kind="task", id="task_18ee0000000000e1", task_id="task_18ee0000000000e1", chain_id="chain_current", owner_user_id="owner", updated_at="2026-11-28T00:00:00Z",
+		 title="Release and deploy telemetry framework to dawnstar", description="Sibling release task"},
+		{kind="dead_end", id="task_18ee0000000000e1", task_id="task_18ee0000000000e1", attempt_no=1, part=1, chain_id="chain_current", owner_user_id="owner", updated_at="2026-11-28T00:00:00Z",
+		 description="Deploy telemetry framework to dawnstar failed on a sqlite PATH"},
+	}
+	rows := make([dynamic]Task_Chain_Search_Document, context.temp_allocator)
+	append(&rows, ..fixed)
+	// Unrelated rows give the query words realistic BM25 weight.
+	for i in 0..<60 {
+		append(&rows, Task_Chain_Search_Document{kind="task", id=fmt.tprintf("task_u%d", i), task_id=fmt.tprintf("task_u%d", i),
+			chain_id="chain_other", owner_user_id="owner", title=fmt.tprintf("Unrelated item %d", i), description="Palette tokens and cursor padding"})
+	}
+	if !testing.expect(t, prompt_test_add(&state, rows[:])) do return
+	selection := prompt_recall_select(&state, "Deploy telemetry framework to dawnstar", "owner", {chain="chain_current", task="task_18ee0000000000c1"},
+		false, prompt_test_now(), time.Second, dependencies=[]string{"task_18ee0000000000d1"})
+	defer prompt_recall_destroy(&selection)
+	if !testing.expect(t, selection.available) do return
+	trace: Recall_Delivery_Trace
+	out := prompt_recall_prior(&selection, nil, 4096, nil, &trace)
+	testing.expectf(t, strings.contains(out, "[task `task_18ee0000000000e1`]"), "out=%q trace=%v", out, selection.trace)
+	testing.expect(t, !strings.contains(out, "task_18ee0000000000c1"), out)
+	testing.expect(t, !strings.contains(out, "task_18ee0000000000d1"), out)
+	// Same-chain dead ends already appear in the chain summary's Dead Ends.
+	testing.expect(t, !strings.contains(out, "[dead_end"), out)
+}
+
+@(test)
+recall_delivery_terms_ignore_conversational_filler :: proc(t: ^testing.T) {
+	terms := recall_delivery_terms("lets also please check recall messages thanks")
+	useful := 0
+	for term, ok in terms do if ok {
+		useful += 1
+		testing.expectf(t, term == "recall" || term == "messages", "unexpected evidence term %s", term)
+	}
+	testing.expect_value(t, useful, 2)
+}
+
+@(test)
+prompt_recall_dependency_ids_read_the_pack :: proc(t: ^testing.T) {
+	ids := prompt_recall_dependency_ids(`{"task_id":"task_x","dependencies":[{"task_id":"task_a","title":"vault:x"},{"task_id":"task_b"},{"title":"no id"}]}`)
+	if testing.expect_value(t, len(ids), 2) {
+		testing.expect_value(t, ids[0], "task_a")
+		testing.expect_value(t, ids[1], "task_b")
+	}
+	testing.expect_value(t, len(prompt_recall_dependency_ids(`{"task_id":"task_x"}`)), 0)
 }

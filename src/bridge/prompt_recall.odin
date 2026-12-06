@@ -27,13 +27,31 @@ Prompt_Recall :: struct {
 	vault_generation: i64,
 	available: bool,
 	trace: Recall_Delivery_Trace,
+	chain: string, // owned; same-chain dead ends are already in the chain summary
 }
 
 prompt_recall_destroy :: proc(selection: ^Prompt_Recall) {
 	for hits in ([?][]Task_Chain_Search_Hit{selection.prior, selection.memory, selection.dead, selection.recent}) {
 		task_chain_search_hits_destroy(hits)
 	}
+	delete(selection.chain)
 	selection^ = {}
+}
+
+// Task ids under "dependencies" in the pack. Their handoffs are already
+// rendered in "From The Tasks This One Waits For", so prior work skips them.
+prompt_recall_dependency_ids :: proc(pack: string) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	arr, has := bridge_provider_json_extract_array(pack, "dependencies")
+	if !has do return out[:]
+	defer delete(arr)
+	objs := bridge_provider_json_top_level_objects(arr)
+	defer bridge_bootstrap_free_object_slice(objs)
+	for obj in objs {
+		id := jsonx.extract_string(obj, "task_id", "", true, context.temp_allocator)
+		if id != "" && !strings.contains(id, ",") do append(&out, id)
+	}
+	return out[:]
 }
 
 bridge_prompt_recall :: proc(pack, project: string, prose: Bridge_Task_Md_Prose, include_memory := false, template := "") -> Prompt_Recall {
@@ -61,7 +79,8 @@ bridge_prompt_recall_via :: proc(pack, project, owner: string, prose: Bridge_Tas
 	if title == goal do title = ""
 	query := strings.concatenate({bridge_taskv2_utf8_head(title, 300), " ", bridge_taskv2_utf8_head(goal, 700)}, ta)
 	defer crypto.zero_explicit(raw_data(query), len(query))
-	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template, focus=prose.title)
+	deps := prompt_recall_dependency_ids(pack)
+	selection := prompt_recall_select(state, strings.trim_space(query), owner, scope, include_memory, time.now(), template=template, focus=prose.title, dependencies=deps)
 	if capture != nil && selection.available do capture(.Prior_Work, query, scope.task, "", scope.project, selection.vault_generation)
 	return selection
 }
@@ -84,9 +103,10 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 	delivery := true,
 	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead,
 	focus := "",
-	embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector = bridge_hint_query_vector) -> Prompt_Recall {
+	embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector = bridge_hint_query_vector,
+	dependencies: []string = nil) -> Prompt_Recall {
 	started := time.tick_now()
-	selection := prompt_recall_select_by(state, query, owner, scope, include_memory, now, started, budget, template, delivery, recent_dead, focus, embed)
+	selection := prompt_recall_select_by(state, query, owner, scope, include_memory, now, started, budget, template, delivery, recent_dead, focus, embed, dependencies)
 	selection.trace.elapsed = time.tick_since(started)
 	return selection
 }
@@ -95,7 +115,8 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 prompt_recall_select_by :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
 	include_memory: bool, now: time.Time, started: time.Tick, budget: time.Duration, template: string, delivery: bool,
 	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool),
-	focus: string, embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector) -> (selection: Prompt_Recall) {
+	focus: string, embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector,
+	dependencies: []string) -> (selection: Prompt_Recall) {
 	if owner == "" { selection.trace.status = .No_Owner; return }
 	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
 	deadline := time.tick_add(started, budget)
@@ -112,10 +133,20 @@ prompt_recall_select_by :: proc(state: ^Task_Chain_Search_State, query, owner: s
 	recall_delivery_deadline = deadline
 	defer recall_delivery_deadline = previous
 
+	// Same-chain siblings are prior work too (a release task for the deploy
+	// task that waits on it). Skip only this task and the ones it waits for,
+	// whose handoffs TASK.md already renders in full.
+	excluded := scope.task
+	if len(dependencies) > 0 {
+		ids := make([dynamic]string, 0, len(dependencies)+1, context.temp_allocator)
+		append(&ids, scope.task)
+		append(&ids, ..dependencies)
+		excluded = strings.join(ids[:], ",", context.temp_allocator)
+	}
 	ok: bool
 	selection.prior, ok = recall_hybrid_query(index, query, {
 		owner = owner, kinds = PROMPT_RECALL_KINDS + ",memory" if include_memory else PROMPT_RECALL_KINDS,
-		not_chains = scope.chain, not_tasks = scope.task,
+		not_tasks = excluded,
 		viewer_project = scope.project, viewer_template = template,
 	}, 64, vector, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil, focus=focus)
 	if !ok || recall_delivery_deadline_passed(deadline) {
@@ -127,6 +158,7 @@ prompt_recall_select_by :: proc(state: ^Task_Chain_Search_State, query, owner: s
 	selection.state = state
 	selection.vault_generation = state.vault_generation
 	selection.available = true
+	selection.chain = strings.clone(scope.chain)
 	if include_memory && !recall_delivery_deadline_passed(deadline) {
 		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, vector, now, scope, sentence = true)
 	}
@@ -229,6 +261,10 @@ prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[strin
 		if count == PROMPT_RECALL_PRIOR_LIMIT {
 			trace.limit += len(selection.prior)-i
 			break
+		}
+		if hit.kind == "dead_end" && selection.chain != "" && hit.chain_id == selection.chain {
+			trace.duplicate += 1
+			continue
 		}
 		if !prompt_recall_prior_eligible(hit, allowed_memory, PROMPT_RECALL_MIN_SCORE) {
 			if hit.score < PROMPT_RECALL_MIN_SCORE do trace.score += 1
