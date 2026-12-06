@@ -64,8 +64,10 @@ browser_proxy_start :: proc() {
 	}
 }
 
-// Binds the agent port, retrying while something else holds it (for example a
-// browser an agent launched there before this proxy existed).
+// Binds the agent port, retrying every second while something else holds it.
+// A browser of the bridge profile there (one an agent launched before this
+// proxy existed) is closed by browser_ensure before any shared session opens,
+// so sessions never run in a browser agents reach without this proxy.
 browser_proxy_service :: proc() {
 	reported := false
 	for {
@@ -79,10 +81,10 @@ browser_proxy_service :: proc() {
 		socket, err := net.listen_tcp({address = net.IP4_Loopback, port = int(port)})
 		if err != nil {
 			if !reported {
-				fmt.eprintfln("bridge browser: CDP proxy cannot listen on 127.0.0.1:%d yet (%v); agents reach whatever holds that port until it is free", port, err)
+				fmt.eprintfln("bridge browser: CDP proxy cannot listen on 127.0.0.1:%d yet (%v); retrying. Opening a shared browser session closes a shared browser listening there", port, err)
 				reported = true
 			}
-			time.sleep(5 * time.Second)
+			time.sleep(1 * time.Second)
 			continue
 		}
 		reported = false
@@ -102,7 +104,7 @@ browser_proxy_shared_upstream :: proc() -> (u16, bool) {
 	agent_port := stream_profile_port(profile, bridge_config.browser_cdp_port)
 	if agent_port == 0 do return 0, false
 	sync.mutex_lock(&browser_launch_mu)
-	conn, ensured, problem, port := browser_ensure(profile, browser_private_port(profile, agent_port), bridge_config.browser_binary)
+	conn, ensured, problem, port := browser_ensure(profile, browser_private_port(profile, agent_port), bridge_config.browser_binary, agent_port)
 	sync.mutex_unlock(&browser_launch_mu)
 	if ensured != .Ready {
 		fmt.eprintfln("bridge browser: CDP proxy: shared browser unavailable: %s", problem)
@@ -193,6 +195,7 @@ Browser_Proxy_Request :: struct {
 	head: string, // Rewritten head for the browser.
 	upgrade: bool,
 	page_target: string, // Target ID of a /devtools/page/<id> socket.
+	close_target: string, // Target ID of a /json/close/<id> request.
 	status: int, // Non-zero: answer with this status instead of forwarding.
 }
 
@@ -270,8 +273,16 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 	path := parts[1]
 	if query := strings.index_byte(path, '?'); query >= 0 do path = path[:query]
 	if strings.has_prefix(path, "/devtools/page/") {
+		// A page socket's commands are checked against its target, so an ID
+		// the proxy cannot read is refused rather than relayed unchecked.
 		id := path[len("/devtools/page/"):]
-		if stream_cdp_target_valid(id) do req.page_target = strings.clone(id, allocator)
+		if !stream_cdp_target_valid(id) { req.status = 404; return }
+		req.page_target = strings.clone(id, allocator)
+	}
+	if strings.has_prefix(path, "/json/close/") {
+		id := path[len("/json/close/"):]
+		if !stream_cdp_target_valid(id) { req.status = 404; return }
+		req.close_target = strings.clone(id, allocator)
 	}
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, lines[0])
@@ -324,8 +335,16 @@ browser_proxy_handle :: proc(client: net.TCP_Socket, proxy_port: u16, upstream: 
 	case 403:
 		browser_proxy_respond(client, 403, "Forbidden", "Host header is not a loopback address\n")
 		return
+	case 404:
+		browser_proxy_respond(client, 404, "Not Found", "unknown target\n")
+		return
 	case:
 		browser_proxy_respond(client, 400, "Bad Request", "malformed request\n")
+		return
+	}
+	// Closing a tab a person controls is refused like any other action on it.
+	if req.close_target != "" && browser_agent_command_check(req.close_target, "Target.closeTarget") == .Refuse {
+		browser_proxy_respond(client, 409, "Conflict", strings.concatenate({BROWSER_HUMAN_CONTROL_ERROR, "\n"}, context.temp_allocator))
 		return
 	}
 	browser_port, up_ok := upstream()
@@ -503,34 +522,40 @@ browser_proxy_sessions_destroy :: proc(m: ^Browser_Proxy_Sessions) {
 	delete(m.targets)
 }
 
-// The target a command with this CDP session ID acts on; "" when unknown.
-browser_proxy_target :: proc(m: ^Browser_Proxy_Sessions, session_id: string) -> string {
-	if session_id == "" do return m.page_target
+// The target a command with this CDP session ID acts on. known is false for
+// a session ID the proxy never saw attached; such commands fail closed.
+browser_proxy_target :: proc(m: ^Browser_Proxy_Sessions, session_id: string) -> (target: string, known: bool) {
+	if session_id == "" do return m.page_target, true
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	target := m.targets[session_id] or_else ""
-	return strings.clone(target, context.temp_allocator)
+	found: string
+	found, known = m.targets[session_id]
+	return strings.clone(found, context.temp_allocator), known
 }
 
 // Tracks sessions from a browser message before the agent sees it, so a
-// command for a new session is never checked against a stale map.
-browser_proxy_observe :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) {
+// command for a new session is never checked against a stale map. Returns
+// false when the connection holds too many sessions to track; the proxy then
+// closes it rather than relay sessions it cannot check.
+browser_proxy_observe :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) -> bool {
 	raw := string(payload)
 	attached := strings.contains(raw, `"Target.attachedToTarget"`)
-	if !attached && !strings.contains(raw, `"Target.detachedFromTarget"`) do return
+	if !attached && !strings.contains(raw, `"Target.detachedFromTarget"`) do return true
 	event: struct {
 		method: string,
 		params: struct {sessionId: string, targetInfo: struct {targetId: string}},
 	}
-	if json.unmarshal(payload, &event, allocator = context.temp_allocator) != nil do return
+	// Unreadable: any session it announced stays unknown and fails closed.
+	if json.unmarshal(payload, &event, allocator = context.temp_allocator) != nil do return true
 	session := event.params.sessionId
-	if session == "" do return
+	if session == "" do return true
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
 	switch event.method {
 	case "Target.attachedToTarget":
 		target := event.params.targetInfo.targetId
-		if target == "" || session in m.targets || len(m.targets) >= BROWSER_PROXY_MAX_TRACKED_SESSIONS do return
+		if target == "" || session in m.targets do return true
+		if len(m.targets) >= BROWSER_PROXY_MAX_TRACKED_SESSIONS do return false
 		m.targets[strings.clone(session, runtime.heap_allocator())] = strings.clone(target, runtime.heap_allocator())
 	case "Target.detachedFromTarget":
 		if session in m.targets {
@@ -539,6 +564,7 @@ browser_proxy_observe :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) {
 			delete(value, runtime.heap_allocator())
 		}
 	}
+	return true
 }
 
 Browser_Proxy_Decision :: enum {Pass, Refuse, Close}
@@ -596,7 +622,7 @@ browser_proxy_parse_command :: proc(payload: []byte) -> (cmd: Browser_Proxy_Comm
 browser_proxy_decide :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) -> (decision: Browser_Proxy_Decision, reply: []byte) {
 	cmd, ok := browser_proxy_parse_command(payload)
 	if !ok do return .Close, nil
-	target := browser_proxy_target(m, cmd.sessionId)
+	target, known := browser_proxy_target(m, cmd.sessionId)
 	method := cmd.method
 	params_source := payload
 	if method == "Target.sendMessageToTarget" {
@@ -607,8 +633,19 @@ browser_proxy_decide :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) -> (de
 		inner, inner_ok := browser_proxy_parse_command(inner_payload)
 		if !inner_ok || inner.method == "Target.sendMessageToTarget" do return .Close, nil
 		target = outer.params.targetId
-		if target == "" && outer.params.sessionId != "" do target = browser_proxy_target(m, outer.params.sessionId)
+		if target == "" && outer.params.sessionId != "" do target, known = browser_proxy_target(m, outer.params.sessionId)
 		method, params_source = inner.method, inner_payload
+	}
+	if method == "Target.closeTarget" {
+		// Browser-level: the tab is named in the parameters.
+		closing: struct {params: struct {targetId: string}}
+		if json.unmarshal(params_source, &closing, allocator = context.temp_allocator) != nil do return .Close, nil
+		target, known = closing.params.targetId, true
+	}
+	// A session the proxy never saw attached cannot be mapped to its tab, so
+	// it is never allowed to act (reads still pass).
+	if !known && browser_agent_method_gated(method) {
+		return .Refuse, browser_proxy_refusal(cmd, BROWSER_UNKNOWN_SESSION_ERROR)
 	}
 	mouse: Maybe(Browser_Agent_Mouse)
 	if method == "Input.dispatchMouseEvent" {
@@ -618,18 +655,20 @@ browser_proxy_decide :: proc(m: ^Browser_Proxy_Sessions, payload: []byte) -> (de
 		}
 	}
 	if browser_agent_command_check(target, method, mouse) == .Pass do return .Pass, nil
-	return .Refuse, browser_proxy_refusal(cmd)
+	return .Refuse, browser_proxy_refusal(cmd, BROWSER_HUMAN_CONTROL_ERROR)
 }
 
+BROWSER_UNKNOWN_SESSION_ERROR :: "Heimdall shared browser: this CDP session was not seen attaching through the proxy, so input and navigation on it are refused; attach to the target again."
+
 // The CDP error reply for a refused command.
-browser_proxy_refusal :: proc(cmd: Browser_Proxy_Command) -> []byte {
+browser_proxy_refusal :: proc(cmd: Browser_Proxy_Command, message: string) -> []byte {
 	Error :: struct {code: int, message: string}
 	raw: []byte
 	if cmd.sessionId != "" {
 		raw, _ = json.marshal(struct {id: i64, sessionId: string, error: Error}{cmd.id, cmd.sessionId,
-			{BROWSER_HUMAN_CONTROL_ERROR_CODE, BROWSER_HUMAN_CONTROL_ERROR}}, allocator = context.temp_allocator)
+			{BROWSER_HUMAN_CONTROL_ERROR_CODE, message}}, allocator = context.temp_allocator)
 	} else {
-		raw, _ = json.marshal(struct {id: i64, error: Error}{cmd.id, {BROWSER_HUMAN_CONTROL_ERROR_CODE, BROWSER_HUMAN_CONTROL_ERROR}},
+		raw, _ = json.marshal(struct {id: i64, error: Error}{cmd.id, {BROWSER_HUMAN_CONTROL_ERROR_CODE, message}},
 			allocator = context.temp_allocator)
 	}
 	return raw
@@ -743,7 +782,10 @@ browser_proxy_pump_down :: proc(link: ^Browser_Proxy_Link) {
 		if f.length <= BROWSER_PROXY_MAX_MESSAGE {
 			total := f.header + int(f.length)
 			if !browser_proxy_fill(r, total) do return
-			if f.opcode == 1 && f.fin do browser_proxy_observe(&link.sessions, r.buf[f.header:total])
+			if f.opcode == 1 && f.fin && !browser_proxy_observe(&link.sessions, r.buf[f.header:total]) {
+				fmt.eprintln("bridge browser: CDP proxy closed an agent connection with too many CDP sessions to track")
+				return
+			}
 			sync.mutex_lock(&link.client_mu)
 			sent := browser_proxy_send_all(link.client, r.buf[:total])
 			sync.mutex_unlock(&link.client_mu)

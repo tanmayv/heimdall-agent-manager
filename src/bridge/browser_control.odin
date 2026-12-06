@@ -113,19 +113,21 @@ browser_control_receive_locked :: proc(message: contracts.Browser_Message) {
 	}
 }
 
-// Takes the next queued viewer input event for the worker. The caller owns
-// the event (stream_input_release). The queue only ever holds input of the
-// current holder: a holder change clears it under the same lock.
-browser_control_next_input :: proc(s: ^Browser_Session) -> (event: contracts.Stream_Input_Event, ok: bool) {
+// Takes the next queued viewer input event for the worker, with the control
+// generation it was queued under. The caller owns the event
+// (stream_input_release). The queue only ever holds input of the current
+// holder: a holder change clears it under the same lock.
+browser_control_next_input :: proc(s: ^Browser_Session) -> (event: contracts.Stream_Input_Event, generation: u64, ok: bool) {
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	q := &s.control.input
-	if s.ended || q.count == 0 || s.control.holder.kind != contracts.BROWSER_HOLDER_VIEWER do return nil, false
+	generation = s.control.generation
+	if s.ended || q.count == 0 || s.control.holder.kind != contracts.BROWSER_HOLDER_VIEWER do return nil, generation, false
 	event = q.events[0]
 	q.count -= 1
 	copy(q.events[:q.count], q.events[1:q.count + 1])
 	q.events[q.count] = nil
-	return event, true
+	return event, generation, true
 }
 
 // Records the tab's CSS viewport, which normalized coordinates refer to.
@@ -167,11 +169,13 @@ browser_control_drain_locked :: proc(s: ^Browser_Session, conn: ^ws.Connection, 
 // Methods that act on a tab rather than read it. While a person holds
 // control they are refused for that tab. Every Input.* dispatch counts
 // (Input.setInterceptDrags only configures drag interception); navigation
-// counts too, so an agent cannot move a page out from under a person.
+// and closing count too, so an agent cannot move or close a page out from
+// under a person. Script that acts on the page (Runtime.evaluate) is not
+// told apart from reads and passes.
 browser_agent_method_gated :: proc(method: string) -> bool {
 	if strings.has_prefix(method, "Input.") do return method != "Input.setInterceptDrags"
 	switch method {
-	case "Page.navigate", "Page.reload", "Page.navigateToHistoryEntry":
+	case "Page.navigate", "Page.reload", "Page.navigateToHistoryEntry", "Page.close", "Target.closeTarget":
 		return true
 	}
 	return false

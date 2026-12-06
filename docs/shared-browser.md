@@ -59,7 +59,8 @@ sequenceDiagram
 The browser listens on a **private** loopback debugging port derived from the
 profile (`browser_private_port`), distinct from the agent port
 `HEIMDALL_BROWSER_CDP_PORT`. The agent port belongs to the bridge's CDP proxy
-(see Agents and the CDP proxy); agents never get the private port.
+(see Agents and the CDP proxy). Agents are not given the private port, but
+that is a convention, not isolation (see the limits there).
 
 On the first `browser_open` (or the first agent connection to the proxy), the
 bridge connects to the private port. If something listens there, it
@@ -68,11 +69,20 @@ profile as `--user-data-dir`; a listener for any other profile is refused
 (`browser_unavailable`). If nothing listens, it launches Chromium with the
 documented flags (`--headless=new`, loopback debugging address, the private
 port and the profile directory) and waits up to 15 seconds for the verified
-endpoint. A browser of the same profile that is already running on another
-port (its `DevToolsActivePort`, for example one an agent launched on the agent
-port before the proxy existed) is verified and used where it is. While such a
-browser holds the agent port, the proxy cannot bind it; the bridge logs that
-once and retries every five seconds until the port is free.
+endpoint.
+
+Shared sessions never run in a browser listening on the agent port, which
+agents would reach without the proxy's control checks. If a verified browser
+of the bridge profile listens there (one an agent launched before the proxy
+existed), the next session open closes it with `Browser.close`, waits up to
+10 seconds for the port to be released and relaunches the browser on the
+private port; the proxy, which retries binding every second, then takes the
+agent port. Agents connected to the old browser lose that connection once and
+reconnect on the same port, now through the proxy; the profile (cookies,
+logins) is unchanged. If that browser cannot be closed, the open fails with
+`browser_unavailable`. A foreign browser on the agent port is never touched;
+the proxy logs that it cannot bind. A browser of the bridge profile on any
+other port (its `DevToolsActivePort`) is verified and used where it is.
 
 Binary order:
 
@@ -215,22 +225,44 @@ wrapper, whose inner command is the one decided. For a tab that is a browser
 session (`browser_agent_command_check`):
 
 - While a **person holds control**, `Input.*` commands (except
-  `Input.setInterceptDrags`) and `Page.navigate`, `Page.reload` and
-  `Page.navigateToHistoryEntry` are refused. The agent gets a CDP error reply
-  with code `-32000` and a message containing `human has control, wait`;
-  the command never reaches the browser. Playwright reports it as
-  `Protocol error (Input.dispatchMouseEvent): ...`.
-- Everything else passes: reads (`Runtime.evaluate`, `DOM.*`, screenshots,
-  `Target.*`) always pass, whoever holds control.
+  `Input.setInterceptDrags`), `Page.navigate`, `Page.reload`,
+  `Page.navigateToHistoryEntry`, `Page.close` and `Target.closeTarget` (and
+  HTTP `/json/close/<id>`, answered 409) are refused. The agent gets a CDP
+  error reply with code `-32000` and a message containing
+  `human has control, wait`; the command never reaches the browser.
+  Playwright reports it as `Protocol error (Input.dispatchMouseEvent): ...`.
+- Everything else passes, whoever holds control: reads (`DOM.*`,
+  screenshots, `Target.getTargets`) and also script (`Runtime.evaluate`),
+  which the proxy cannot tell apart from reads even when it changes the page.
 - Allowed `Input.dispatchMouseEvent` commands become `browser_cursor` events:
   `mouseMoved` and `mouseWheel` as `move`, `mousePressed` as `click`, at the
   command's CSS pixel position normalized to the tab's viewport. Consecutive
   moves collapse into the newest; at most 16 are queued per session.
 
 Tabs that are not browser sessions (an agent's own tabs) are not shared and
-are never gated. A message the proxy cannot read reliably (malformed JSON,
-duplicate keys in the top two object levels) is not forwarded; the proxy
-closes that agent connection.
+are never gated. The proxy fails closed where it cannot tell which tab a
+command acts on:
+
+- A gated command on a CDP session the proxy never saw attached (or saw
+  detached) is refused with its own error (`not seen attaching through the
+  proxy`); reads on it pass.
+- A connection that would hold more than 4,096 tracked sessions is closed.
+- A `/devtools/page/<id>` or `/json/close/<id>` request whose ID is not a
+  valid target ID is answered 404.
+- A message the proxy cannot read reliably (malformed JSON, duplicate keys in
+  the top two object levels) is not forwarded; the proxy closes that agent
+  connection.
+
+Limits:
+
+- The check and the forward are not atomic: a command checked just before a
+  person's take lands may still reach the browser after it (a window of
+  microseconds). Commands checked after the take are refused.
+- The proxy is the advertised path, not an isolation boundary. Agents run as
+  the same OS user as the bridge and Chromium, and Chromium writes its private
+  port to `DevToolsActivePort` inside `HEIMDALL_BROWSER_PROFILE_DIR`, which
+  agents are given. An agent that dials that port directly bypasses control.
+  Enforcing control against such an agent needs OS-level isolation.
 
 ## Implementation status
 
@@ -258,8 +290,10 @@ reload and close.
 Control and the proxy: `main.test_browser_control_state_machine`,
 `main.test_browser_proxy_frames_and_http`, `main.test_browser_proxy_decisions`
 and `main.test_browser_proxy_relay` (a fake DevTools endpoint over real
-sockets). `main.test_browser_proxy_real_chromium` also needs
-`HEIMDALL_TEST_CHROMIUM`; it drives a session tab through the proxy over the
-browser and page sockets. With `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
+sockets). `main.test_browser_proxy_real_chromium` and
+`main.test_browser_session_never_behind_agent_port` (a browser launched on the
+agent port is closed and the session runs on the private port) also need
+`HEIMDALL_TEST_CHROMIUM`. The first drives a session tab through the proxy
+over the browser and page sockets; with `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
 `playwright-core` package directory it also runs Playwright's
 `connectOverCDP` against the proxy (node must be on `PATH`).

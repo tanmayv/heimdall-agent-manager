@@ -45,7 +45,9 @@ assume a common port such as 9222. The endpoint must stay local to the bridge.
 On current bridges the port is served by the bridge's CDP proxy, which starts
 the browser on demand and forwards CDP to it (the browser itself listens on a
 private port). The probe and profile check below pass through it unchanged,
-so step 2 only applies when nothing listens. While a person controls a shared
+so step 2 only applies when nothing listens. A browser launched on this port
+before the proxy existed is closed and relaunched behind the proxy when the
+first shared browser session opens; reconnect on the same port. While a person controls a shared
 browser session tab in Heimdall, the proxy refuses input and navigation for
 that tab with a CDP error containing `human has control, wait`; reads still
 work. See [shared-browser.md](shared-browser.md#agents-and-the-cdp-proxy).

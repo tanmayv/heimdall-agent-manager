@@ -184,6 +184,8 @@ test_browser_control_state_machine :: proc(t: ^testing.T) {
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Input.dispatchMouseEvent", Browser_Agent_Mouse{"mousePressed", 10, 10}), Browser_Agent_Verdict.Refuse)
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Input.insertText"), Browser_Agent_Verdict.Refuse)
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Page.navigate"), Browser_Agent_Verdict.Refuse)
+	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Page.close"), Browser_Agent_Verdict.Refuse)
+	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Target.closeTarget"), Browser_Agent_Verdict.Refuse)
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Runtime.evaluate"), Browser_Agent_Verdict.Pass)
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Page.captureScreenshot"), Browser_Agent_Verdict.Pass)
 	testing.expect_value(t, browser_agent_command_check(CONTROL_TEST_TARGET, "Input.setInterceptDrags"), Browser_Agent_Verdict.Pass)
@@ -197,7 +199,7 @@ test_browser_control_state_machine :: proc(t: ^testing.T) {
 	testing.expect_value(t, holder, contracts.Browser_Holder{"viewer", "v2"})
 	testing.expect_value(t, generation, 2)
 	testing.expect_value(t, queued, 0)
-	_, has_input := browser_control_next_input(s)
+	_, _, has_input := browser_control_next_input(s)
 	testing.expect(t, !has_input, "nothing queued under the old holder is left")
 	// Only the holder releases.
 	testing.expect(t, control_test_control("viewer", "v1", "release"))
@@ -205,7 +207,8 @@ test_browser_control_state_machine :: proc(t: ^testing.T) {
 	testing.expect_value(t, holder, contracts.Browser_Holder{"viewer", "v2"})
 	// The holder's input is dispatched in order.
 	testing.expect(t, control_test_click("v2"))
-	event, next_ok := browser_control_next_input(s)
+	event, event_generation, next_ok := browser_control_next_input(s)
+	testing.expect_value(t, event_generation, 2)
 	pointer, is_pointer := event.(contracts.Stream_Input_Pointer)
 	testing.expect(t, next_ok && is_pointer && pointer.action == "down", "first queued event is the press")
 	stream_input_release(event)
@@ -350,9 +353,15 @@ test_browser_proxy_decisions :: proc(t: ^testing.T) {
 	m.targets = make(map[string]string, runtime.heap_allocator())
 	defer browser_proxy_sessions_destroy(&m)
 
-	// Before the browser announces the session, its commands are not mapped.
+	// A session the proxy never saw attached fails closed: its input is
+	// refused (with its own error), its reads pass.
 	decision, reply := control_test_decide(&m, `{"id":1,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":1,"y":2},"sessionId":"S1"}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Refuse)
+	testing.expect(t, strings.contains(reply, "not seen attaching") && strings.contains(reply, `"sessionId":"S1"`), reply)
+	decision, _ = control_test_decide(&m, `{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"},"sessionId":"S9"}`)
 	testing.expect_value(t, decision, Browser_Proxy_Decision.Pass)
+	decision, _ = control_test_decide(&m, `{"id":1,"method":"Target.sendMessageToTarget","params":{"sessionId":"S9","message":"{\"id\":1,\"method\":\"Page.navigate\",\"params\":{\"url\":\"about:blank\"}}"}}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Refuse)
 	browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.attachedToTarget","params":{"sessionId":"S1","targetInfo":{"targetId":"TARGET0123456789","type":"page","url":"https://example.com/"},"waitingForDebugger":false}}`))
 	browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.attachedToTarget","params":{"sessionId":"S2","targetInfo":{"targetId":"OTHER","type":"page"}}}`))
 
@@ -389,9 +398,31 @@ test_browser_proxy_decisions :: proc(t: ^testing.T) {
 	decision, _ = control_test_decide(&m, `{"id":17,"method":"Target.sendMessageToTarget","params":{"sessionId":"S1","message":"{\"id\":3,\"method\":\"DOM.getDocument\"}"}}`)
 	testing.expect_value(t, decision, Browser_Proxy_Decision.Pass)
 
-	// A detached session is forgotten.
+	// Closing the tab a person controls is refused; other tabs may close.
+	decision, _ = control_test_decide(&m, `{"id":18,"method":"Target.closeTarget","params":{"targetId":"TARGET0123456789"}}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Refuse)
+	decision, _ = control_test_decide(&m, `{"id":19,"method":"Target.closeTarget","params":{"targetId":"OTHER"}}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Pass)
+	decision, _ = control_test_decide(&m, `{"id":20,"method":"Page.close","sessionId":"S1"}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Refuse)
+
+	// A detached session is forgotten, and its input then fails closed.
 	browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.detachedFromTarget","params":{"sessionId":"S1","targetId":"TARGET0123456789"}}`))
-	testing.expect_value(t, browser_proxy_target(&m, "S1"), "")
+	target, known := browser_proxy_target(&m, "S1")
+	testing.expect(t, target == "" && !known)
+	decision, _ = control_test_decide(&m, `{"id":21,"method":"Input.insertText","params":{"text":"x"},"sessionId":"S1"}`)
+	testing.expect_value(t, decision, Browser_Proxy_Decision.Refuse)
+
+	// At the tracking cap the connection is given up rather than leaving new
+	// sessions unchecked.
+	sync.mutex_lock(&m.mu)
+	for i := 0; len(m.targets) < BROWSER_PROXY_MAX_TRACKED_SESSIONS; i += 1 {
+		m.targets[fmt.aprintf("F%d", i, allocator = runtime.heap_allocator())] = strings.clone("OTHER", runtime.heap_allocator())
+	}
+	sync.mutex_unlock(&m.mu)
+	testing.expect(t, browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.detachedFromTarget","params":{"sessionId":"F0"}}`)), "detach below the cap")
+	testing.expect(t, browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.attachedToTarget","params":{"sessionId":"F0","targetInfo":{"targetId":"OTHER"}}}`)), "attach that fits")
+	testing.expect(t, !browser_proxy_observe(&m, transmute([]byte)string(`{"method":"Target.attachedToTarget","params":{"sessionId":"S3","targetInfo":{"targetId":"TARGET0123456789"}}}`)), "attach over the cap")
 
 	// A /devtools/page/<id> socket targets its page without a session ID.
 	page: Browser_Proxy_Sessions
@@ -601,6 +632,12 @@ test_browser_proxy_relay :: proc(t: ^testing.T) {
 	testing.expect(t, stream_cdp_send(&conn, `{"id":2,"method":"Runtime.evaluate","params":{"expression":"1"},"sessionId":"S1"}`))
 	reply, got = control_test_wait_reply(&conn, 2)
 	testing.expect(t, got && reply.result.echo == "Runtime.evaluate")
+	// Over HTTP: the person's tab cannot be closed, and a page socket whose
+	// target the proxy cannot read is refused rather than relayed unchecked.
+	answer := control_test_raw_http(server.port, "GET /json/close/TARGET0123456789 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	testing.expect(t, strings.has_prefix(answer, "HTTP/1.1 409") && strings.contains(answer, "human has control, wait"), answer)
+	answer = control_test_raw_http(server.port, "GET /devtools/page/../browser/x HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	testing.expect(t, strings.has_prefix(answer, "HTTP/1.1 404"), answer)
 	// After release the same input passes and draws the agent cursor.
 	testing.expect(t, control_test_control("viewer", "v1", "release"))
 	browser_hub_drain(nil, control_test_record)
@@ -624,14 +661,33 @@ test_browser_proxy_relay :: proc(t: ^testing.T) {
 	testing.expect_value(t, methods, "Runtime.evaluate,Input.dispatchMouseEvent,Runtime.evaluate")
 
 	// A non-loopback Host is refused before anything reaches the browser.
-	raw, dial_err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, int(server.port)})
-	if testing.expect(t, dial_err == nil) {
-		defer net.close(raw)
-		_, _ = net.send_tcp(raw, transmute([]byte)string("GET /json/version HTTP/1.1\r\nHost: rebind.example:80\r\n\r\n"))
-		answer: [256]byte
-		n, _ := net.recv_tcp(raw, answer[:])
-		testing.expect(t, strings.has_prefix(string(answer[:n]), "HTTP/1.1 403"), string(answer[:n]))
+	answer = control_test_raw_http(server.port, "GET /json/version HTTP/1.1\r\nHost: rebind.example:80\r\n\r\n")
+	testing.expect(t, strings.has_prefix(answer, "HTTP/1.1 403"), answer)
+}
+
+// Removes a fixture root. A closing Chromium may still write to its profile
+// after its debugging port is gone, so retry until the directory is gone.
+@(private = "file")
+control_test_remove_root :: proc(root: string) {
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		_ = os.remove_all(root)
+		if !os.exists(root) do break
+		time.sleep(100 * time.Millisecond)
 	}
+	delete(root)
+}
+
+// Sends one raw HTTP request to the proxy and returns the start of the answer.
+@(private = "file")
+control_test_raw_http :: proc(port: u16, request: string) -> string {
+	raw, dial_err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, int(port)})
+	if dial_err != nil do return ""
+	defer net.close(raw)
+	_, _ = net.send_tcp(raw, transmute([]byte)request)
+	answer: [512]byte
+	n, _ := net.recv_tcp(raw, answer[:])
+	return strings.clone(string(answer[:max(n, 0)]), context.temp_allocator)
 }
 
 // ---- Proxy against real Chromium (opt-in: HEIMDALL_TEST_CHROMIUM) ---------
@@ -645,11 +701,11 @@ test_browser_proxy_relay :: proc(t: ^testing.T) {
 @(private = "file")
 real_proxy_profile, real_proxy_binary: string
 @(private = "file")
-real_proxy_port: u16
+real_proxy_port, real_proxy_agent_port: u16
 
 @(private = "file")
 real_proxy_start :: proc(s: ^Browser_Session) -> ^thread.Thread {
-	s.profile, s.port, s.binary = real_proxy_profile, real_proxy_port, real_proxy_binary
+	s.profile, s.port, s.binary, s.agent_port = real_proxy_profile, real_proxy_port, real_proxy_binary, real_proxy_agent_port
 	return thread.create_and_start_with_data(s, browser_session_worker)
 }
 
@@ -716,7 +772,7 @@ test_browser_proxy_real_chromium :: proc(t: ^testing.T) {
 	if !testing.expect(t, root_err == nil) do return
 	profile := fmt.tprintf("%s/profile", root)
 	port := stream_profile_port(profile, 0)
-	real_proxy_profile, real_proxy_binary, real_proxy_port = profile, binary, port
+	real_proxy_profile, real_proxy_binary, real_proxy_port, real_proxy_agent_port = profile, binary, port, 0
 	defer {
 		if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
 			_ = stream_cdp_command(&conn, 99, "", "Browser.close", struct {}{})
@@ -727,8 +783,7 @@ test_browser_proxy_real_chromium :: proc(t: ^testing.T) {
 				time.sleep(50 * time.Millisecond)
 			}
 		}
-		_ = os.remove_all(root)
-		delete(root)
+		control_test_remove_root(root)
 	}
 	// A browser session, opened the way the Hub opens one (sessions only open
 	// http(s) and about:blank; the title is set over the proxy below).
@@ -839,4 +894,99 @@ test_browser_proxy_real_chromium :: proc(t: ^testing.T) {
 	sent := control_test_take_sent()
 	control_test_cursors(t, sent, {x = 0, y = 0, kind = "click"})
 	control_test_free_sent(sent)
+}
+
+// A shared browser an agent launched on the agent port (before the proxy
+// existed) is reachable without the proxy. Opening a session must not run
+// it there: the bridge closes that browser and relaunches it on the private
+// port, which frees the agent port for the proxy.
+@(test)
+test_browser_session_never_behind_agent_port :: proc(t: ^testing.T) {
+	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
+	if binary == "" do return
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	profile := fmt.tprintf("%s/profile", root)
+	agent_port := stream_profile_port(profile, 0)
+	private := browser_private_port(profile, agent_port)
+	testing.expect(t, private != 0 && private != agent_port)
+	defer {
+		for port in ([?]u16{private, agent_port}) {
+			if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+				_ = stream_cdp_command(&conn, 99, "", "Browser.close", struct {}{})
+				httpc.websocket_close(&conn)
+			}
+		}
+		start := time.tick_now()
+		for time.tick_since(start) < 5 * time.Second {
+			_, a := stream_cdp_verified(private, profile)
+			_, b := stream_cdp_verified(agent_port, profile)
+			if a == .Absent && b == .Absent do break
+			time.sleep(50 * time.Millisecond)
+		}
+		control_test_remove_root(root)
+	}
+
+	// The legacy setup: the agent launched the shared browser on its port.
+	null, null_err := os.open("/dev/null", os.O_WRONLY)
+	if !testing.expect(t, null_err == nil) do return
+	legacy, start_err := os.process_start({command = browser_launch_args(binary, profile, agent_port), stdout = null, stderr = null})
+	os.close(null)
+	if !testing.expect(t, start_err == nil) do return
+	defer {
+		if state, wait_err := os.process_wait(legacy, 5 * time.Second); wait_err != nil || !state.exited {
+			_ = os.process_kill(legacy)
+			_, _ = os.process_wait(legacy)
+		}
+	}
+	verified := false
+	start := time.tick_now()
+	for time.tick_since(start) < 15 * time.Second && !verified {
+		if conn, identity := stream_cdp_verified(agent_port, profile); identity == .Verified {
+			httpc.websocket_close(&conn)
+			verified = true
+		} else {
+			time.sleep(100 * time.Millisecond)
+		}
+	}
+	if !testing.expect(t, verified, "legacy browser on the agent port") do return
+
+	// A session opened the way the Hub opens one.
+	real_proxy_profile, real_proxy_binary, real_proxy_port, real_proxy_agent_port = profile, binary, private, agent_port
+	open := control_test_msg("browser_open", strings.concatenate({`{"session_id":"`, CONTROL_TEST_SESSION,
+		`","command_id":"c1","owner":"owner_1","instance":"","url":"about:blank"}`}, context.temp_allocator))
+	testing.expect(t, browser_hub_receive(open, real_proxy_start, control_test_owner))
+	defer {
+		close := control_test_msg("browser_close", strings.concatenate({`{"session_id":"`, CONTROL_TEST_SESSION, `","command_id":"c9"}`}, context.temp_allocator))
+		_ = browser_hub_receive(close, real_proxy_start, control_test_owner)
+		control_test_close()
+	}
+	target := ""
+	start = time.tick_now()
+	for time.tick_since(start) < 30 * time.Second && target == "" {
+		sync.mutex_lock(&browser_mu)
+		if s := browser_find_locked(CONTROL_TEST_SESSION); s != nil && s.opened && s.target != "" {
+			target = strings.clone(s.target, context.temp_allocator)
+		}
+		sync.mutex_unlock(&browser_mu)
+		if target == "" do time.sleep(20 * time.Millisecond)
+	}
+	if !testing.expect(t, target != "", "session opened") do return
+
+	// The session's tab lives in the browser on the private port; nothing of
+	// this profile answers on the agent port, which the proxy can now bind.
+	conn, identity := stream_cdp_verified(private, profile)
+	if testing.expect_value(t, identity, Stream_Identity.Verified) {
+		tabs, tabs_ok := stream_cdp_tabs(&conn)
+		found := false
+		for tab in tabs do if tab.id == target do found = true
+		testing.expect(t, tabs_ok && found, "session tab is in the browser on the private port")
+		httpc.websocket_close(&conn)
+	}
+	_, on_agent_port := stream_cdp_verified(agent_port, profile)
+	testing.expect_value(t, on_agent_port, Stream_Identity.Absent)
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = int(agent_port)})
+	if testing.expectf(t, listen_err == nil, "agent port free for the proxy: %v", listen_err) do net.close(listener)
 }

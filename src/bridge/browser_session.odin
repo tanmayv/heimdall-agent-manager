@@ -149,18 +149,30 @@ browser_private_port :: proc(profile: string, agent_port: u16) -> u16 {
 }
 
 // Attach to the shared browser on its private port after the identity check,
-// or launch it there when nothing listens. A browser of this profile already
-// running on another port (DevToolsActivePort, for example one an agent started
-// before the CDP proxy existed) is used where it is, except through the proxy
-// itself. Returns the port in use; the caller closes the connection.
-browser_ensure :: proc(profile: string, port: u16, configured_binary: string) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
+// or launch it there when nothing listens.
+//
+// Shared sessions never run in a browser that listens on the agent port
+// (agent_port, HEIMDALL_BROWSER_CDP_PORT): agents would reach it directly,
+// bypassing the CDP proxy's control checks. A browser of this profile found
+// there (one an agent launched before the proxy existed) is closed over CDP,
+// so the proxy can bind the port, and the browser is relaunched on the private
+// port. A browser of this profile on any other port (DevToolsActivePort) is
+// used where it is. Returns the port in use; the caller closes the connection.
+browser_ensure :: proc(profile: string, port: u16, configured_binary: string, agent_port: u16 = 0) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
 	conn, identity := stream_cdp_verified(port, profile)
 	switch identity {
 	case .Verified: return conn, .Ready, "", port
 	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
 	case .Absent:
 	}
-	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != browser_proxy_bound_port() {
+	// While the proxy holds the agent port, nothing else can listen there (and
+	// probing it would loop back into the proxy).
+	if agent_port != 0 && agent_port != port && agent_port != browser_proxy_bound_port() {
+		if !browser_close_on_agent_port(profile, agent_port) {
+			return {}, .Launch_Failed, "a browser on the agent port could not be closed for the CDP proxy", 0
+		}
+	}
+	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != agent_port && active != browser_proxy_bound_port() {
 		if existing, state := stream_cdp_verified(active, profile); state == .Verified do return existing, .Ready, "", active
 	}
 	cache := browser_playwright_cache(context.temp_allocator)
@@ -191,6 +203,25 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string) ->
 		}
 	}
 	return {}, .Launch_Failed, "the browser did not open its debugging port", 0
+}
+
+// Closes this profile's browser listening on the agent port, if any, and
+// waits for the port to be released. A foreign browser there is left alone
+// (the proxy cannot bind and logs it; it never carries shared sessions).
+// Returns false only when this profile's browser is there and stays.
+browser_close_on_agent_port :: proc(profile: string, agent_port: u16) -> bool {
+	conn, identity := stream_cdp_verified(agent_port, profile)
+	if identity != .Verified do return true
+	fmt.eprintfln("bridge browser: the shared browser listens on the agent port %d, which agents would reach without the CDP proxy; closing it to relaunch it behind the proxy", agent_port)
+	_ = stream_cdp_command(&conn, 1, "", "Browser.close", struct {}{})
+	httpc.websocket_close(&conn)
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		time.sleep(100 * time.Millisecond)
+		_, again := stream_cdp_verified(agent_port, profile)
+		if again != .Verified do return true
+	}
+	return false
 }
 
 // ---- Tab state from CDP --------------------------------------------------
@@ -359,6 +390,7 @@ Browser_Session :: struct {
 	// [bridge].browser_binary; tests point these at a private fixture.
 	profile, binary: string,
 	port: u16,
+	agent_port: u16, // The agents' (proxy) port that sessions must not run behind.
 	target: string, // Chromium target ID once the tab exists; heap, under browser_mu.
 	control: Browser_Control_Live, // Under browser_mu; see browser_control.odin.
 }
@@ -598,6 +630,7 @@ Browser_Worker :: struct {
 	metrics_request: int, // Page.getLayoutMetrics in flight, for the viewport size.
 	// Viewer input: one command in flight so a move cannot overtake a press.
 	input_id, input_buttons: int,
+	input_generation: u64, // Control generation input_buttons belongs to.
 	input_sent: time.Tick,
 }
 
@@ -721,9 +754,15 @@ browser_worker_drain_input :: proc(w: ^Browser_Worker) -> bool {
 		if time.tick_since(w.input_sent) < 750 * time.Millisecond do return true
 		w.input_id = 0
 	}
-	event, has_event := browser_control_next_input(w.session)
+	event, generation, has_event := browser_control_next_input(w.session)
 	if !has_event do return true
 	defer stream_input_release(event)
+	if generation != w.input_generation {
+		// Buttons the previous holder pressed are not the new holder's: a press
+		// left over would turn the new holder's moves into a drag.
+		w.input_generation = generation
+		w.input_buttons = 0
+	}
 	sync.mutex_lock(&browser_mu)
 	frame := Stream_Input_Frame{width = w.session.control.viewport_w, height = w.session.control.viewport_h, scale = 1, valid = true}
 	sync.mutex_unlock(&browser_mu)
@@ -845,16 +884,18 @@ browser_session_worker :: proc(data: rawptr) {
 	}
 
 	profile, port, binary := s.profile, s.port, s.binary
+	agent_port := s.agent_port
 	if profile == "" {
 		profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
-		port = browser_private_port(profile, stream_profile_port(profile, bridge_config.browser_cdp_port))
+		agent_port = stream_profile_port(profile, bridge_config.browser_cdp_port)
+		port = browser_private_port(profile, agent_port)
 		binary = bridge_config.browser_binary
 	}
 	defer if raw_data(profile) != raw_data(s.profile) do delete(profile)
 	if profile == "" || port == 0 { reason = "browser_unavailable"; return }
 	// Serialize so two first opens do not both launch Chromium.
 	sync.mutex_lock(&browser_launch_mu)
-	conn, ensured, problem, used_port := browser_ensure(profile, port, binary)
+	conn, ensured, problem, used_port := browser_ensure(profile, port, binary, agent_port)
 	sync.mutex_unlock(&browser_launch_mu)
 	if ensured != .Ready {
 		fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
