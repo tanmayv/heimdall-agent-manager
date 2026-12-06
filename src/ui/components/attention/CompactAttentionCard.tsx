@@ -80,7 +80,8 @@ function ChatHeadline({ sealed, fallback, refs }: { sealed: string; fallback: st
   return <>{chatLead(text, refs)?.headline || fallback}</>;
 }
 
-function Shot({ id, index, debug }: { id: string; index: number; debug: string }) {
+/** A screenshot on a card: alone it spans the card's width at its own height; in a pair or more it is a 16:10 cell of a two-column grid. */
+function Shot({ id, index, debug, single }: { id: string; index: number; debug: string; single: boolean }) {
   const unlocked = useSelector(selectIsVaultUnlocked);
   const [open, setOpen] = useState(false);
   useEffect(() => { if (!unlocked) setOpen(false); }, [unlocked]);
@@ -92,9 +93,9 @@ function Shot({ id, index, debug }: { id: string; index: number; debug: string }
   return (
     <>
       <button type="button" aria-label={`Enlarge ${label.toLowerCase()}`} data-debug-id={`${debug}-shot-${index}`}
-        className="grid h-20 w-24 shrink-0 place-items-center overflow-hidden rounded-lg border border-subtle bg-surface text-xs text-muted sm:w-32"
+        className={`grid w-full place-items-center overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface text-xs text-muted ${single && url ? '' : 'aspect-[16/10]'}`}
         onClick={() => setOpen(true)} disabled={!url}>
-        {url ? <img src={url} alt={label} className="h-full w-full object-cover object-top" /> :
+        {url ? <img src={url} alt={label} className={single ? 'block h-auto max-h-[420px] w-full object-contain' : 'h-full w-full object-cover object-top'} /> :
           <span className="px-1">{!unlocked || preview.locked ? 'Vault locked' : preview.error ? 'Unavailable' : 'Loading…'}</span>}
       </button>
       {open && url ? (
@@ -753,7 +754,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         {show && topicProposal ? <KnowledgeTopicPreview card={topicProposal} issues={card.failures.get(hideKey(item))?.topicIssues} /> : null}
         {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
-        {card.visible && shots.length ? <div aria-label="Screenshots" className="flex flex-wrap gap-1.5">{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} />)}</div> : null}
+        {card.visible && shots.length ? <div aria-label="Screenshots" className={shots.length > 1 ? 'grid grid-cols-2 gap-2' : 'block'}>{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} single={shots.length === 1} />)}</div> : null}
         {links.length > 0 && !grouped ? (
           <div className="flex flex-wrap items-center gap-1.5" aria-label="Related links">
             {links.map((link) => <button key={`${link.kind}:${link.id}`} type="button" className={chip} data-debug-id={`${debug}-link-${link.kind}-${link.id}`} onClick={() => void card.openLink(link)}>{link.label}<Icon name="arrow-right" size={12} /></button>)}
