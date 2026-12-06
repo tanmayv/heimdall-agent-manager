@@ -583,6 +583,8 @@ Browser_Worker :: struct {
 	screencasting: bool,
 	frame_width, frame_height: int,
 	screencast_start: int, // Page.startScreencast request awaiting its reply.
+	screencast_retry: bool, // The start got an error reply: retry it once on the next worker turn.
+	screencast_retried: bool, // The running start is that retry.
 	motion: Browser_Motion,
 }
 
@@ -729,7 +731,10 @@ browser_worker_reply :: proc(w: ^Browser_Worker, message: Browser_CDP_Message) -
 	if w.screencast_start != 0 && message.id == w.screencast_start {
 		w.screencast_start = 0
 		browser_motion_start_replied(&w.motion)
-		if message.error.code != 0 do fmt.eprintfln("bridge browser: screencast start failed: %s", message.error.message)
+		if message.error.code != 0 {
+			fmt.eprintfln("bridge browser: screencast start failed%s: %s", " again" if w.screencast_retried else ", retrying", message.error.message)
+			w.screencast_retry = !w.screencast_retried
+		}
 		return
 	}
 	if message.id == w.history_request {
@@ -775,9 +780,10 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 	sync.mutex_unlock(&browser_mu)
 	if generation != w.screencast_generation {
 		w.screencast_generation = generation
-		w.motion = {}
+		w.motion, w.screencast_retry = {}, false
 		if !browser_worker_screencast(w, .Motion if attached else .Off) do return false
 	}
+	if w.screencast_retry && !browser_worker_screencast(w, w.motion.mode) do return false
 	for cdp in acks {
 		if !browser_worker_cdp_ack(w, cdp) do return false
 	}
@@ -789,7 +795,8 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 @(private = "file")
 browser_worker_screencast :: proc(w: ^Browser_Worker, mode: Browser_Screencast_Mode) -> bool {
 	browser_motion_started(&w.motion, mode)
-	w.screencast_start = 0
+	// Any start supersedes a pending retry; it is itself the retry only if one was pending.
+	w.screencast_start, w.screencast_retried, w.screencast_retry = 0, w.screencast_retry, false
 	if w.screencasting {
 		w.screencasting = false
 		if !stream_cdp_command(w.conn, browser_next_id(w), w.cdp_session, "Page.stopScreencast", struct {}{}) do return false
