@@ -159,11 +159,9 @@ function ZoomableImage({ contentUrl, alt }: { contentUrl: string; alt: string })
   return (
     <div
       data-debug-id="artifact-viewer-zoomable-image"
-      className="relative flex touch-none select-none items-center justify-center overflow-hidden"
-      // REQ-MODAL-2: a MIN-height is the opposite direction from the caps and still belongs on
-      // the visible region. Against the layout viewport this floor stayed 325px however short
-      // the visible region got, so it forced the capped panel to overflow and scroll with the
-      // keyboard up. Tracking the visible region means the floor shrinks with it instead.
+      // Fills the viewer (page, modal or aux pane) and centres the picture in it, whole.
+      // REQ-MODAL-2: the floor tracks the visible region, so it shrinks with the keyboard up.
+      className="relative flex h-full w-full touch-none select-none items-center justify-center overflow-hidden p-3"
       style={{ minHeight: 'calc(var(--app-viewport-height) * 0.4)' }}
       onDoubleClick={reset}
       onWheel={handleWheel}
@@ -180,7 +178,7 @@ function ZoomableImage({ contentUrl, alt }: { contentUrl: string; alt: string })
         src={contentUrl}
         alt={alt}
         draggable={false}
-        className="max-h-[calc(var(--app-viewport-height)*0.7)] max-w-full select-none"
+        className="max-h-full max-w-full select-none object-contain"
         style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: 'center center', transition: dragRef.current ? 'none' : 'transform 0.08s ease-out' }}
       />
     </div>
