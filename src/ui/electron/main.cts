@@ -186,7 +186,7 @@ function createWindow() {
     title: APP_DISPLAY_NAME,
     icon: appIcon,
     backgroundColor: '#0f172a',
-    // REQ-MAC-CHROME-1: macOS-only hidden title bar; {} elsewhere.
+    // REQ-MAC-CHROME-1 / REQ-LINUX-CHROME-1: hidden title bar on macOS and Linux; {} on Windows.
     ...windowChrome.windowChromeOptions(process.platform, process.env),
     webPreferences: {
       contextIsolation: true,

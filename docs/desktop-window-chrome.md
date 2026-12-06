@@ -12,7 +12,23 @@ separate File/Edit/View/Window application menu row is removed from both the
 main and sign-in windows, including Alt access to that row. Windows system
 commands such as Alt+Space and Alt+F4 remain. macOS keeps its application menu.
 
-Linux, the browser and the PWA retain their existing layout.
+On Linux the main window hides the native title bar and the menu bar as well
+(REQ-LINUX-CHROME-1). Electron draws the minimize/maximize/close buttons as a
+Window Controls Overlay over the right end of the UI's 48px top row, which
+the shell reports to the renderer as the `win-overlay` style. The overlay is
+`titleBarStyle: 'hidden'` with `titleBarOverlay { height: 48, color:
+'#00000000', symbolColor: '#8a90a2' }` and `autoHideMenuBar: true`:
+
+- The overlay background is transparent, so the header's theme colour shows
+  through instead of a fixed grey block.
+- The button icons use one mid-grey, legible on the dark themes and about 3:1 on
+  the light ones. Following the active theme exactly would need a
+  renderer-to-main message, which this design avoids.
+- The App updates/Edit/View/Window menu is hidden but appears while Alt is
+  held; its accelerators (copy, paste, reload, zoom) keep working.
+- The OIDC sign-in window keeps its native title bar, as on macOS.
+
+The browser and the PWA retain their existing layout.
 
 | Piece | Where | Ships with |
 | --- | --- | --- |
@@ -39,7 +55,7 @@ Under a desktop-reported `mac-hidden` or `win-overlay` style only:
 
 In fullscreen the control insets drop to 0.
 
-For older Windows shells that still report `win-overlay`, the read-only Window Controls Overlay geometry determines the
+For the Linux shell, and older Windows shells, that report `win-overlay`, the read-only Window Controls Overlay geometry determines the
 right inset in CSS pixels. Geometry changes and viewport resize update it.
 Until valid geometry arrives, a conservative 160px reservation protects the
 caption buttons. The fixed workspace cluster moves left, and pane/dock headers
