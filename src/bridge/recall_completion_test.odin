@@ -270,3 +270,37 @@ recall_completion_offline_archive_and_unavailable_epoch_do_not_starve :: proc(t:
 	retry, e3 := repo.recall_completion_pending(repo.ctx,"owner","bridge",recall_completion_next_cursor(next))
 	testing.expect(t,e3.code==.None && len(retry)==len(first) && retry[0].completion_id==first[0].completion_id)
 }
+
+// A compacted task keeps a metadata-only parent. Its exact ID still resolves
+// (archived only on request), but its stripped text never matches.
+@(test)
+recall_compacted_task_resolves_by_exact_id_only :: proc(t: ^testing.T) {
+	index, ok := task_chain_search_index_open()
+	if !testing.expect(t,ok) do return
+	state := Task_Chain_Search_State{index=index, ready=true}
+	defer task_chain_search_index_close(&state.index)
+	state.index.recall_ready = true
+	for chain in ([]string{"completed","archived"}) {
+		id := fmt.tprintf("chain_%s",chain)
+		testing.expect(t,task_chain_search_index_upsert(&state.index,{chain_id=id,owner_user_id="owner",status=chain,title="basalt digest",source_revision=1}))
+		testing.expect(t,task_chain_search_index_upsert(&state.index,{kind="task",id=fmt.tprintf("task_%s",chain),task_id=fmt.tprintf("task_%s",chain),
+			chain_id=id,owner_user_id="owner",status="done",chain_status=chain,source_revision=2}))
+	}
+	recall :: proc(state: ^Task_Chain_Search_State, params: string) -> string {
+		reply, _ := bridge_agent_recall_rpc_via("1",params,"owner",state)
+		defer delete(reply)
+		return strings.clone(reply,context.temp_allocator)
+	}
+	completed := recall(&state,`{"query":"task_completed"}`)
+	testing.expect(t,strings.contains(completed,`"kind":"task","id":"task_completed"`),completed)
+	testing.expect(t,strings.contains(completed,`"chain_id":"chain_completed"`),completed)
+	archived := recall(&state,`{"query":"task_archived"}`)
+	testing.expect(t,!strings.contains(archived,`"id":"task_archived"`),archived)
+	archived_opt_in := recall(&state,`{"query":"task_archived","include_archived":true}`)
+	testing.expect(t,strings.contains(archived_opt_in,`"id":"task_archived"`),archived_opt_in)
+	// Text and prefix queries must not surface the metadata-only parents.
+	for query in ([]string{`{"query":"basalt","include_archived":true}`,`{"query":"task_","include_archived":true}`}) {
+		reply := recall(&state,query)
+		testing.expect(t,!strings.contains(reply,`"kind":"task"`),reply)
+	}
+}
