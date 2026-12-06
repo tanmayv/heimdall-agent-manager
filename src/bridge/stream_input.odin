@@ -1,45 +1,15 @@
 package main
 
 import "base:runtime"
-import "core:encoding/json"
-import "core:math"
-import "core:mem/virtual"
 import "core:strings"
-import "core:sync"
-import "core:time"
 import "core:unicode/utf8"
 import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
-import jsonx "odin_test:lib/jsonx"
 
 STREAM_INPUT_PENDING :: 2 * contracts.STREAM_MAX_INPUT_EVENTS
 Stream_Input_Queue :: struct {
 	events: [STREAM_INPUT_PENDING]contracts.Stream_Input_Event,
 	count: int,
-}
-
-stream_input_receive :: proc(raw: string) -> bool {
-	if !strings.contains(raw, "\"stream_input\"") do return false
-	arena: virtual.Arena
-	if virtual.arena_init_growing(&arena) != nil do return true
-	defer virtual.arena_destroy(&arena)
-	allocator := virtual.arena_allocator(&arena)
-	context.temp_allocator = allocator
-	input, ok := contracts.stream_decode_input(raw, allocator)
-	if !ok {
-		// Consume recognized but invalid input without falling through to the
-		// generic command dispatcher. Other stream frames keep their route.
-		return jsonx.extract_string(raw, "type", top_level_only = true, allocator = allocator) == "stream_input"
-	}
-	sync.mutex_lock(&stream_mu)
-	defer sync.mutex_unlock(&stream_mu)
-	live := stream_find_locked(input.stream_id)
-	if live == nil || !stream_connected || !live.accepted || !live.attached ||
-	   live.worker == nil || live.worker_stop || live.worker_watching || live.reason != "" ||
-	   live.reg.expires <= u64(bridge_runtime_now_ms()) ||
-	   live.reg.source.kind != contracts.STREAM_SOURCE_BROWSER_TAB { return true }
-	stream_input_enqueue(&live.input, input.events)
-	return true
 }
 
 stream_input_is_move :: proc(event: contracts.Stream_Input_Event) -> bool {
@@ -102,74 +72,19 @@ Stream_Input_Frame :: struct {
 	valid: bool,
 }
 
-stream_input_number :: proc(o: json.Object, field: string) -> f64 {
-	#partial switch n in o[field] {
-	case json.Integer: return f64(n)
-	case json.Float: return f64(n)
-	}
-	return math.nan_f64()
-}
-
-stream_input_frame :: proc(params: json.Object) -> (frame: Stream_Input_Frame) {
-	m, ok := params["metadata"].(json.Object)
-	if !ok do return
-	frame = {stream_input_number(m, "deviceWidth"), stream_input_number(m, "deviceHeight"),
-		stream_input_number(m, "offsetTop"), stream_input_number(m, "pageScaleFactor"),
-		stream_input_number(m, "scrollOffsetX"), stream_input_number(m, "scrollOffsetY"), false}
-	frame.valid = frame.width > 0 && frame.height > 0 && frame.scale > 0 &&
-		frame.top >= 0 && frame.top < frame.height &&
-		!math.is_inf(frame.width) && !math.is_inf(frame.height) && !math.is_inf(frame.scale)
-	return
-}
-
-// Screencast metadata describes the original surface, not the resized JPEG.
-// CDP expects main-frame viewport CSS coordinates. The document scroll origin
+// Maps normalized coordinates on a surface (width x height device pixels,
+// top offset, page scale) to the main-frame viewport CSS coordinates CDP
+// expects. The document scroll origin
 // is deliberately not added: Chromium applies scroll when it hit-tests.
 stream_input_viewport :: proc(f: Stream_Input_Frame, x, y: f64) -> (f64, f64, bool) {
 	if !f.valid do return 0, 0, false
 	return x * f.width / f.scale, max(0, y * f.height - f.top) / f.scale, true
 }
 
-// Chromium's hit-testing and input acknowledgement are asynchronous. Keep
-// one input command in flight so a move cannot overtake a press and a text
-// commit cannot overtake a click. Frames and frame ACKs still flow normally.
-stream_cdp_drain_input :: proc(conn: ^httpc.WebSocket, capture: ^Stream_CDP_Capture) {
-	if capture.input_id != 0 {
-		if time.tick_since(capture.input_sent) < 750 * time.Millisecond do return
-		capture.input_id = 0
-	}
-	live := capture.live
-	event: contracts.Stream_Input_Event
-	sync.mutex_lock(&stream_mu)
-	if live.attached && !live.worker_stop && capture.input_frame.valid && live.input.count > 0 &&
-	   live.reg.expires > u64(bridge_runtime_now_ms()) {
-		q := &live.input
-		event = q.events[0]
-		q.count -= 1
-		copy(q.events[:q.count], q.events[1:q.count + 1])
-		q.events[q.count] = nil
-	}
-	sync.mutex_unlock(&stream_mu)
-	if event == nil do return
-	defer stream_input_release(event)
-	if stream_cdp_dispatch_input(conn, capture, event) {
-		capture.input_id = capture.request_id
-		capture.input_sent = time.tick_now()
-	}
-}
-
-// This uses only the already attached session. The Bridge issues no explicit
-// focus or tab activation command for input.
-stream_cdp_dispatch_input :: proc(conn: ^httpc.WebSocket, capture: ^Stream_CDP_Capture, event: contracts.Stream_Input_Event) -> bool {
-	capture.request_id += 1
-	_, ok := stream_cdp_input_command(conn, capture.request_id, capture.session, capture.input_frame, &capture.input_buttons, event)
-	return ok
-}
-
 // Sends one input event as CDP request id on session. frame maps normalized
 // coordinates to viewport CSS pixels; held tracks pressed mouse buttons.
 // sent is false when the event was skipped (no usable frame); ok is false on
-// transport failure. Shared by tab streams and browser sessions.
+// transport failure. Used by browser sessions (browser_session.odin).
 stream_cdp_input_command :: proc(conn: ^httpc.WebSocket, id: int, session: string, frame: Stream_Input_Frame, held: ^int,
 	event: contracts.Stream_Input_Event) -> (sent, ok: bool) {
 	switch e in event {

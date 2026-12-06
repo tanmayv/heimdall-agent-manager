@@ -1,22 +1,18 @@
 package main
 
-import "core:encoding/json"
 import "core:testing"
 import contracts "odin_test:contracts"
 
 @(test)
 test_stream_input_coordinates_are_viewport_relative :: proc(t: ^testing.T) {
-	raw := `{"metadata":{"deviceWidth":1600,"deviceHeight":840,"offsetTop":40,"pageScaleFactor":2.0,"scrollOffsetX":100,"scrollOffsetY":600}}`
-	params: json.Object
-	if !testing.expect(t, json.unmarshal(transmute([]byte)raw, &params, allocator = context.temp_allocator) == nil) do return
-	f := stream_input_frame(params)
+	f := Stream_Input_Frame{width = 1600, height = 840, top = 40, scale = 2, scroll_x = 100, scroll_y = 600, valid = true}
 	x, y, ok := stream_input_viewport(f, 0.5, 0.5)
 	testing.expect(t, ok)
 	testing.expect_value(t, x, 400.0)
 	testing.expect_value(t, y, 190.0)
 	_, top, _ := stream_input_viewport(f, 0.5, 0.0)
 	testing.expect_value(t, top, 0.0)
-	_, _, missing := stream_input_viewport(stream_input_frame(nil), 0.5, 0.5)
+	_, _, missing := stream_input_viewport({}, 0.5, 0.5)
 	testing.expect(t, !missing)
 }
 

@@ -24,7 +24,8 @@ import ws "odin_test:lib/ws"
 // browser_* commands (contracts/browser_session.odin); the bridge replies with
 // command results, session announcements, tab state and session end. Control
 // and viewer input live in browser_control.odin, the agent CDP proxy in
-// browser_cdp_proxy.odin. This file does not touch the agent.stream.* path.
+// browser_cdp_proxy.odin. An agent's own tab shared with `ham-ctl stream share`
+// (stream.odin) becomes an adopted session here.
 
 // ---- Browser binary and launch ------------------------------------------
 
@@ -394,11 +395,17 @@ Browser_Session :: struct {
 	target: string, // Chromium target ID once the tab exists; heap, under browser_mu.
 	control: Browser_Control_Live, // Under browser_mu; see browser_control.odin.
 	pacer: Browser_Pacer, // Frames, under browser_mu (browser_frames.odin).
+	// Adopted: an agent's existing tab shared with `ham-ctl stream share`. The
+	// session attaches to target instead of creating a tab and never closes
+	// it; closing the session only detaches. run_count pins the sharing run.
+	adopted: bool,
+	run_count: int,
 }
 
 browser_mu: sync.Mutex
 browser_launch_mu: sync.Mutex
 browser_sessions: [contracts.BROWSER_MAX_SESSIONS_PER_BRIDGE]^Browser_Session
+browser_hub_connected: bool // Under browser_mu.
 
 @(private = "file")
 browser_clone :: proc(s: string) -> string { return strings.clone(s, runtime.heap_allocator()) }
@@ -439,6 +446,7 @@ browser_find_locked :: proc(id: string) -> ^Browser_Session {
 
 @(private = "file")
 browser_push_result_locked :: proc(s: ^Browser_Session, command_id: string, ok: bool, code: string) {
+	if command_id == "" do return // Bridge-internal commands (adopted open, share stop) have no Hub result.
 	append(&s.results, contracts.Browser_Command_Result{s.id, browser_clone(command_id), ok, "" if ok else code})
 }
 
@@ -546,10 +554,59 @@ browser_route_locked :: proc(session_id, command_id, action, url: string) {
 	browser_enqueue_locked(s, command_id, action, url)
 }
 
+// ---- Adopted sessions (`ham-ctl stream share`) ---------------------------
+
+// The live adopted session of owner for target, if any.
+browser_share_find_locked :: proc(owner, target: string) -> ^Browser_Session {
+	for s in browser_sessions {
+		if s != nil && s.adopted && !s.ended && s.owner == owner && s.target == target do return s
+	}
+	return nil
+}
+
+// Starts a session that attaches to an existing tab (target) of the shared
+// browser on behalf of an agent instance. Returns nil when the Hub is not
+// connected, the ID is taken or every session slot is in use. The session
+// announces itself to the Hub once attached, like any other.
+browser_share_open :: proc(id, owner, instance: string, run_count: int, target: string,
+	start: Browser_Session_Start = browser_session_start_worker) -> ^Browser_Session {
+	sync.mutex_lock(&browser_mu)
+	defer sync.mutex_unlock(&browser_mu)
+	if !browser_hub_connected || browser_find_locked(id) != nil || !stream_cdp_target_valid(target) do return nil
+	for &slot in browser_sessions {
+		if slot != nil do continue
+		s := new(Browser_Session, runtime.heap_allocator())
+		s.id, s.owner, s.instance = browser_clone(id), browser_clone(owner), browser_clone(instance)
+		s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
+		s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
+		s.state.session_id = s.id
+		s.target = browser_clone(target)
+		s.adopted, s.run_count = true, run_count
+		browser_control_init(&s.control)
+		s.worker = start(s)
+		if s.worker == nil {
+			browser_session_free(s)
+			return nil
+		}
+		slot = s
+		return s
+	}
+	return nil
+}
+
+// Ends an adopted session without closing its tab. reason (a static string,
+// like every end reason) is what the Hub and viewers see.
+browser_share_end_locked :: proc(s: ^Browser_Session, reason: string) {
+	if s.ended || s.end_reason != "" do return
+	s.end_reason = reason
+	append(&s.commands, Browser_Command{"", "close", ""})
+}
+
 // Sessions survive a Hub reconnect: announce them again with fresh state.
 browser_connection :: proc(connected: bool) {
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
+	browser_hub_connected = connected
 	for s in browser_sessions {
 		if s == nil do continue
 		if connected && s.opened {
@@ -698,7 +755,8 @@ browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) ->
 // failed read leaves it mid-message).
 @(private = "file")
 browser_worker_release_target :: proc(w: ^Browser_Worker, profile: string, port: u16) {
-	if w.target == "" || w.target_gone do return
+	// An adopted tab belongs to the agent; closing the connection detaches.
+	if w.target == "" || w.target_gone || w.session.adopted do return
 	buf := make([dynamic]byte, context.temp_allocator)
 	id := browser_next_id(w)
 	if stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target}) {
@@ -820,7 +878,12 @@ browser_worker_dispatch :: proc(w: ^Browser_Worker, command: Browser_Command) ->
 		sent = stream_cdp_command(w.conn, id, w.cdp_session, "Page.navigateToHistoryEntry", struct {entryId: int}{entry})
 	case "close":
 		w.close_requested = true
-		sent = stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target})
+		if w.session.adopted {
+			// Stop sharing: the agent keeps its tab.
+			sent = stream_cdp_command(w.conn, id, "", "Target.detachFromTarget", struct {sessionId: string}{w.cdp_session})
+		} else {
+			sent = stream_cdp_command(w.conn, id, "", "Target.closeTarget", struct {targetId: string}{w.target})
+		}
 	case:
 		browser_worker_result(w, command.command_id, false, "invalid")
 		browser_command_free(command)
@@ -1028,17 +1091,24 @@ browser_session_worker :: proc(data: rawptr) {
 	id := browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.setDiscoverTargets", struct {discover: bool}{true}) do return
 	if _, ok := browser_worker_wait(&w, id, &buf); !ok do return
-	id = browser_next_id(&w)
-	// Open at the requested URL so history has no leading blank entry.
-	// Chromium sizes only new windows, so each session gets its own window.
-	if !stream_cdp_command(w.conn, id, "", "Target.createTarget",
-		struct {url: string, width, height: int, newWindow: bool}{open_command.url, contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT, true}) { return }
-	created, created_ok := browser_worker_wait(&w, id, &buf)
-	if !created_ok || !stream_cdp_target_valid(created.result.targetId) do return
-	w.target = browser_clone(created.result.targetId)
-	sync.mutex_lock(&browser_mu)
-	s.target = browser_clone(w.target) // The CDP proxy maps agent commands to sessions by target.
-	sync.mutex_unlock(&browser_mu)
+	if s.adopted {
+		sync.mutex_lock(&browser_mu)
+		w.target = browser_clone(s.target) // Set before the worker starts.
+		sync.mutex_unlock(&browser_mu)
+		if !stream_cdp_target_valid(w.target) do return
+	} else {
+		id = browser_next_id(&w)
+		// Open at the requested URL so history has no leading blank entry.
+		// Chromium sizes only new windows, so each session gets its own window.
+		if !stream_cdp_command(w.conn, id, "", "Target.createTarget",
+			struct {url: string, width, height: int, newWindow: bool}{open_command.url, contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT, true}) { return }
+		created, created_ok := browser_worker_wait(&w, id, &buf)
+		if !created_ok || !stream_cdp_target_valid(created.result.targetId) do return
+		w.target = browser_clone(created.result.targetId)
+		sync.mutex_lock(&browser_mu)
+		s.target = browser_clone(w.target) // The CDP proxy maps agent commands to sessions by target.
+		sync.mutex_unlock(&browser_mu)
+	}
 	id = browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.attachToTarget", struct {targetId: string, flatten: bool}{w.target, true}) do return
 	attached, attached_ok := browser_worker_wait(&w, id, &buf)

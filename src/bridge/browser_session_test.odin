@@ -437,7 +437,68 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }), "session ends after close")
 	testing.expect_value(t, s.end_reason, "closed")
 
+	browser_test_adopted_tab_stays_open(t, profile, port, binary, page_a)
 	browser_test_error_exit_closes_tab(t, profile, port, binary, page_a)
+}
+
+// Sends one raw CDP request and waits up to 10 seconds for its reply.
+@(private = "file")
+browser_test_cdp_call :: proc(conn: ^httpc.WebSocket, id: int, raw: string) -> (Browser_CDP_Message, bool) {
+	if !stream_cdp_send(conn, raw) do return {}, false
+	buf := make([dynamic]byte, context.temp_allocator)
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		complete, ok := stream_cdp_read(conn, &buf)
+		if !ok do return {}, false
+		if !complete { time.sleep(5 * time.Millisecond); continue }
+		reply: Browser_CDP_Message
+		if json.unmarshal(buf[:], &reply, allocator = context.temp_allocator) == nil && reply.id == id do return reply, reply.error.code == 0
+		clear(&buf)
+	}
+	return {}, false
+}
+
+// An agent's own tab shared with `ham-ctl stream share` is adopted: the
+// session attaches to it, reports its state, and ending the session (the
+// share's stop) leaves the tab open.
+@(private = "file")
+browser_test_adopted_tab_stays_open :: proc(t: ^testing.T, profile: string, port: u16, binary, page: string) {
+	conn, identity := stream_cdp_verified(port, profile)
+	if !testing.expect(t, identity == .Verified, "browser for the adopted tab") do return
+	defer httpc.websocket_close(&conn)
+	created, created_ok := browser_test_cdp_call(&conn, 70, strings.concatenate({`{"id":70,"method":"Target.createTarget","params":{"url":"file://`, page, `"}}`}, context.temp_allocator))
+	if !testing.expect(t, created_ok && stream_cdp_target_valid(created.result.targetId), "agent tab created") do return
+	target := strings.clone(created.result.targetId, context.temp_allocator)
+	defer { _, _ = browser_test_cdp_call(&conn, 71, strings.concatenate({`{"id":71,"method":"Target.closeTarget","params":{"targetId":"`, target, `"}}`}, context.temp_allocator)) }
+	before := browser_test_page_count(profile, port)
+
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id = strings.clone(TEST_SESSION, runtime.heap_allocator())
+	s.owner = strings.clone("owner_1", runtime.heap_allocator())
+	s.instance = strings.clone("inst_agent", runtime.heap_allocator())
+	s.state.session_id = s.id
+	s.target = strings.clone(target, runtime.heap_allocator())
+	s.adopted, s.run_count = true, 1
+	s.profile, s.port, s.binary = profile, port, binary
+	worker := thread.create_and_start_with_data(s, browser_session_worker)
+	defer {
+		thread.join(worker)
+		thread.destroy(worker)
+		s.profile, s.binary = "", ""
+		browser_session_free(s)
+	}
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.opened }), "adopted tab attaches")
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool {
+		return s.state.title == "Page A" && strings.has_suffix(s.state.url, "/a.html")
+	}), "adopted tab reports its state")
+	testing.expect_value(t, len(s.results), 0) // No Hub command, so no result.
+
+	sync.mutex_lock(&browser_mu)
+	browser_share_end_locked(s, "closed")
+	sync.mutex_unlock(&browser_mu)
+	testing.expect(t, browser_test_wait_for(s, proc(s: ^Browser_Session) -> bool { return s.ended }), "the share ends")
+	testing.expect_value(t, s.end_reason, "closed")
+	testing.expect_value(t, browser_test_page_count(profile, port), before) // The agent keeps its tab.
 }
 
 @(private = "file")

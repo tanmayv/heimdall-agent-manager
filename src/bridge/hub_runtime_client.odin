@@ -777,8 +777,6 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	defer bridge_voice_disconnected()
 	app_streams_connected()
 	connection_generation := bridge_command_dispatch_begin_connection()
-	stream_connection(true)
-	defer stream_connection(false)
 	browser_connection(true)
 	defer browser_connection(false)
 	secure_form_hub_connected(secure_form_generation)
@@ -849,11 +847,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 				assembled, complete, ok := hub_command_reassemble(&reassemblies, text)
 				if !ok { ws.abort(conn); delete(text); break }
 				if ok && complete {
-					if !bridge_voice_receive(assembled, conn) && !app_streams_hub_text(assembled) && !stream_hub_receive(assembled) && !browser_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
+					if !bridge_voice_receive(assembled, conn) && !app_streams_hub_text(assembled) && !browser_hub_receive(assembled) && !secure_form_hub_receive(conn, secure_form_generation, assembled) && !bridge_command_dispatch(conn, assembled, connection_generation) do bridge_hub_handle_command(conn, assembled)
 					delete(assembled)
 				}
 			} else {
-				if !bridge_voice_receive(text, conn) && !app_streams_hub_text(text) && !stream_hub_receive(text) && !browser_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
+				if !bridge_voice_receive(text, conn) && !app_streams_hub_text(text) && !browser_hub_receive(text) && !secure_form_hub_receive(conn, secure_form_generation, text) && !bridge_command_dispatch(conn, text, connection_generation) do bridge_hub_handle_command(conn, text)
 			}
 			delete(text)
 			if sync.atomic_load(&bridge_hub_traffic_stopped) do break
@@ -930,11 +928,11 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.
-		stream_more := stream_hub_drain(conn)
+		stream_share_sweep() // Shares of stopped agent instances end (stream.odin).
 		browser_more := browser_hub_drain(conn)
 		if !conn.connected do break
 		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
-		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || browser_more || app_streams_more || voice_more || len(conn.curl_message) > 0
+		busy := inbound_count > 0 || pty_more || tunnel_more || browser_more || app_streams_more || voice_more || len(conn.curl_message) > 0
 		_ = bridge_hub_wait(&wake, 1 * time.Millisecond if busy else 25 * time.Millisecond)
 	}
 }

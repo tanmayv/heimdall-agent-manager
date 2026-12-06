@@ -1,12 +1,8 @@
 package main
 
-import "base:runtime"
-
 import "core:encoding/json"
 import "core:crypto/hash"
-import "core:encoding/base64"
 import "core:time"
-import "core:sync"
 import "core:unicode/utf8"
 import "core:fmt"
 import "core:os"
@@ -179,165 +175,6 @@ stream_cdp_verified :: proc(port: u16, profile: string) -> (httpc.WebSocket, Str
 	return conn, .Verified
 }
 
-stream_capture_worker :: proc(data: rawptr) {
-	live := cast(^Stream_Live)data
-	reason := "source_error"
-	stage := "verify"
-	defer {
-		sync.mutex_lock(&stream_mu)
-		if !live.worker_stop && live.reason == "" { live.reason, live.source_stage = reason, stage }
-		sync.mutex_unlock(&stream_mu)
-	}
-	conn, identity := stream_cdp_verified(live.port, live.profile)
-	if identity != .Verified do return
-	defer httpc.websocket_close(&conn)
-	if live.worker_watching {
-		reason = stream_watch_source(&conn, live)
-		return
-	}
-	stage = "attach_send"
-	if !stream_cdp_target_valid(live.reg.source.ref) { stage = "target"; return }
-	if !stream_cdp_command(&conn, 2, "", "Target.attachToTarget",
-		struct {targetId: string, flatten: bool}{live.reg.source.ref, true}) { return }
-	stage = "attach_wait"
-	attach, attached := stream_cdp_wait(&conn, 2)
-	if !attached {
-		if attach.error.code != 0 { reason, stage = "source_closed", "attach_cdp_error" }
-		return
-	}
-	session := strings.clone(attach.result.sessionId)
-	defer delete(session)
-	stage = "session"
-	if !stream_cdp_target_valid(session) do return
-	fmt.eprintln("bridge stream: CDP attached")
-	// Headless/background tabs can accept startScreencast without producing
-	// compositor frames until the flattened page session is prepared.
-	stage = "page_enable"
-	if !stream_cdp_command(&conn, 3, session, "Page.enable", struct {}{}) do return
-	if _, enabled := stream_cdp_wait(&conn, 3); !enabled do return
-	stage = "focus_emulation"
-	if !stream_cdp_command(&conn, 4, session, "Emulation.setFocusEmulationEnabled", struct {enabled: bool}{true}) do return
-	if _, enabled := stream_cdp_wait(&conn, 4); !enabled do return
-	stage = "start"
-	capture := Stream_CDP_Capture{live = live, session = session, request_id = 5, first_frame = true}
-	if !stream_cdp_command(&conn, 5, session, "Page.startScreencast",
-		struct {format: string, quality, maxWidth, maxHeight: int}{"jpeg", 60, contracts.STREAM_MAX_WIDTH, contracts.STREAM_MAX_HEIGHT}) { return }
-	if _, started := stream_cdp_wait(&conn, 5, stream_cdp_capture_event, &capture); !started {
-		if capture.stage != "" do stage = capture.stage
-		if capture.closed do reason = "source_closed"
-		return
-	}
-	fmt.eprintln("bridge stream: screencast started")
-	defer _ = stream_cdp_command(&conn, capture.request_id + 1, session, "Page.stopScreencast", struct {}{})
-
-	buf := make([dynamic]byte)
-	defer delete(buf)
-	stage = "receive"
-	first_frame_wait := time.tick_now()
-	last_ack_report := first_frame_wait
-	reported_wait := false
-	for {
-		sync.mutex_lock(&stream_mu)
-		stop := live.worker_stop
-		acked, ack_session := live.acked, live.ack_session
-		live.acked = 0
-		stats := live.ack_stats
-		sync.mutex_unlock(&stream_mu)
-		if stop do return
-		stream_cdp_drain_input(&conn, &capture)
-		if time.tick_since(last_ack_report) >= 10 * time.Second {
-			age := i64(-1)
-			if stats.last_frame._nsec != 0 do age = i64(time.tick_since(stats.last_frame) / time.Millisecond)
-			fmt.eprintfln("bridge stream: frame counts received=%d offered=%d sent=%d acked=%d discarded=%d budget_refused=%d last_frame_age_ms=%d",
-				stats.received, stats.offered, stats.sent, stats.acked, stats.discarded, stats.budget_refused, age)
-			last_ack_report = time.tick_now()
-		}
-		if capture.first_frame && !reported_wait && time.tick_since(first_frame_wait) >= 5 * time.Second {
-			fmt.eprintln("bridge stream: waiting for first screencast frame")
-			reported_wait = true
-		}
-		for _ in 0..<acked {
-			capture.request_id += 1
-			if !stream_cdp_ack(&conn, live, capture.request_id, session, ack_session) do return
-		}
-		complete, read_ok := stream_cdp_read(&conn, &buf)
-		if !read_ok { stage = "read"; return }
-		if !complete { time.sleep(2 * time.Millisecond); continue }
-		defer free_all(context.temp_allocator)
-		message: Stream_CDP_Message
-		parse_err := json.unmarshal(buf[:], &message, allocator = context.temp_allocator)
-		clear(&buf)
-		if parse_err != nil { stage = "parse"; return }
-		if !stream_cdp_capture_event(&conn, &capture, message) {
-			if capture.stage != "" do stage = capture.stage
-			if capture.closed do reason = "source_closed"
-			return
-		}
-	}
-}
-
-Stream_CDP_Capture :: struct {
-	live: ^Stream_Live,
-	session, stage: string,
-	request_id: int,
-	first_frame, closed: bool,
-	input_frame: Stream_Input_Frame,
-	input_buttons, input_id: int,
-	input_sent: time.Tick,
-}
-
-// CDP events are independent of command replies. Route frames through this
-// same path even if they arrive before the start command's reply.
-stream_cdp_capture_event :: proc(conn: ^httpc.WebSocket, state: rawptr, message: Stream_CDP_Message) -> bool {
-	capture := cast(^Stream_CDP_Capture)state
-	live := capture.live
-	if message.id != 0 && message.id == capture.input_id {
-		capture.input_id = 0
-		return true
-	}
-	if message.method == "Target.detachedFromTarget" || message.method == "Inspector.detached" {
-		capture.closed = true
-		return false
-	}
-	if message.method != "Page.screencastFrame" || message.sessionId != capture.session do return true
-	frame_session, has_session := message.params["sessionId"].(json.Integer)
-	if !has_session || frame_session <= 0 { capture.stage = "frame_metadata"; return false }
-	sync.mutex_lock(&stream_mu)
-	live.ack_stats.received += 1
-	live.ack_stats.last_frame = time.tick_now()
-	sync.mutex_unlock(&stream_mu)
-	encoded, _ := message.params["data"].(json.String)
-	data, decode_err := base64.decode(string(encoded), allocator = runtime.heap_allocator())
-	discard_session := 0
-	if decode_err != nil || len(data) == 0 || len(data) > contracts.STREAM_MAX_FRAME_BYTES {
-		sync.mutex_lock(&stream_mu)
-		live.ack_stats.discarded += 1
-		sync.mutex_unlock(&stream_mu)
-		delete(data, runtime.heap_allocator())
-		discard_session = int(frame_session)
-	} else {
-		capture.input_frame = stream_input_frame(message.params)
-		discard_session = stream_offer_frame(live, data, int(frame_session))
-		if capture.first_frame {
-			fmt.eprintln("bridge stream: first screencast frame")
-			capture.first_frame = false
-		}
-	}
-	if discard_session == 0 do return true
-	capture.request_id += 1
-	if stream_cdp_ack(conn, live, capture.request_id, capture.session, discard_session) do return true
-	capture.stage = "frame_ack"
-	return false
-}
-
-stream_cdp_ack :: proc(conn: ^httpc.WebSocket, live: ^Stream_Live, id: int, session: string, frame_session: int) -> bool {
-	if !stream_cdp_command(conn, id, session, "Page.screencastFrameAck", struct {sessionId: int}{frame_session}) do return false
-	sync.mutex_lock(&stream_mu)
-	live.ack_stats.acked += 1
-	sync.mutex_unlock(&stream_mu)
-	return true
-}
-
 stream_cdp_title :: proc(raw_title: string) -> string {
 	if !utf8.valid_string(raw_title) do return "Browser tab"
 	title := strings.trim_space(raw_title)
@@ -350,30 +187,6 @@ stream_cdp_title :: proc(raw_title: string) -> string {
 		}
 	}
 	return title
-}
-
-// A shared link can have zero viewers. Watch target lifetime without starting a
-// screencast, so closing the tab ends the link even before the first attach.
-stream_watch_source :: proc(conn: ^httpc.WebSocket, live: ^Stream_Live) -> string {
-	last_poll: time.Tick
-	for {
-		sync.mutex_lock(&stream_mu)
-		stop := live.worker_stop
-		sync.mutex_unlock(&stream_mu)
-		if stop do return "stopped"
-		if last_poll._nsec == 0 || time.tick_since(last_poll) >= 2 * time.Second {
-			defer free_all(context.temp_allocator)
-			tabs, ok := stream_cdp_tabs(conn)
-			if !ok do return "source_error"
-			found := false
-			for tab in tabs {
-				if tab.id == live.reg.source.ref { found = true; break }
-			}
-			if !found do return "source_closed"
-			last_poll = time.tick_now()
-		}
-		time.sleep(25 * time.Millisecond)
-	}
 }
 
 stream_cdp_command :: proc(conn: ^httpc.WebSocket, id: int, session, method: string, params: $T) -> bool {
