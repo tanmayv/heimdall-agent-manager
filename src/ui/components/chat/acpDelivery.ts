@@ -7,12 +7,12 @@
  *
  * - `tray_eligible` (queued or dispatching, hold_reason turn_active, unread) is the ONLY
  *   signal for the "After this turn" group and Send now.
- * - Rows not yet delivered or read (still sending, `sent`, `dispatch_pending`, a steer in
- *   flight) wait above the composer as "Sending" bubbles; a Hub save is not delivery, and
- *   no "Waiting for connection" is shown because no per-message offline state exists.
- * - `delivered` / `read` rows (and `not_delivered`, and failed sends) are in the
- *   transcript. PTY / non-ACP / pre-migration rows have no `acp_delivery` and keep
- *   today's behaviour.
+ * - Every user row is in the transcript from the moment it is sent, where it landed.
+ *   Rows not yet delivered or read (still sending, `sent`, `dispatch_pending`, a steer in
+ *   flight) say Sending; turn-held rows carry the Send now line (DeliveryActions.tsx). A
+ *   Hub save is not delivery, and no "Waiting for connection" is shown because no
+ *   per-message offline state exists. PTY / non-ACP / pre-migration rows have no
+ *   `acp_delivery` and keep today's behaviour.
  */
 
 import { agentNotifiedThrough, coveredByNotice, type AgentNotifiedThrough } from '../../api/agentNotified.ts';
@@ -72,6 +72,7 @@ export type DeliveryRow = {
   metadata?: any;
 };
 
+/** Where a row is in its delivery: with the agent (`transcript`), turn-held (`queued`) or on its way (`sending`). */
 export type Placement = 'transcript' | 'queued' | 'sending';
 
 /**
@@ -100,30 +101,25 @@ export function answeredInputIds(metadata: any): string[] {
 }
 
 /**
- * Causal transcript order for a conversation with ACP delivery records. A delivered or
- * read user row is placed when the agent got it (delivered_at, else agent_read_at), never
- * after a reply that answers it (metadata.acp.input_ids). Other rows keep created time.
- * Timestamps are whole seconds, so ties are broken by: an answering reply comes after its
- * input; otherwise the row created first goes first; otherwise input order.
+ * Transcript order for a conversation with ACP delivery records. A user row stays where it
+ * landed when it was sent (created time): delivery never moves it, so a message sent
+ * mid-turn sits after what the agent had said by then. A reply never precedes an input it
+ * answers (metadata.acp.input_ids), whatever the clocks say. Timestamps are whole seconds,
+ * so ties are broken by: an answering reply comes after its input; otherwise the row
+ * created first goes first; otherwise input order.
  * Returns the input unchanged when no row has a delivery record (PTY / legacy).
  */
 export function orderTranscript<T extends DeliveryRow>(rows: readonly T[]): T[] {
   if (!rows.some((row) => row.acpDelivery)) return rows as T[];
-  const answeredBy = new Map<string, number>();
-  for (const row of rows) {
-    if (row.isUser) continue;
-    for (const id of answeredInputIds(row.metadata)) {
-      const prev = answeredBy.get(id);
-      if (prev === undefined || row.createdUnixMs < prev) answeredBy.set(id, row.createdUnixMs);
-    }
-  }
+  const createdById = new Map<string, number>();
+  for (const row of rows) if (row.isUser) createdById.set(row.messageId, row.createdUnixMs);
   const keyOf = (row: T): number => {
-    const d = row.acpDelivery;
-    if (!row.isUser || !d) return row.createdUnixMs;
-    const reached = d.deliveredUnixMs || d.agentReadUnixMs;
-    let key = reached ? Math.max(row.createdUnixMs, reached) : row.createdUnixMs;
-    const reply = answeredBy.get(row.messageId);
-    if (reply !== undefined && reply > 0 && reply < key) key = reply;
+    if (row.isUser) return row.createdUnixMs;
+    let key = row.createdUnixMs;
+    for (const id of answeredInputIds(row.metadata)) {
+      const input = createdById.get(id);
+      if (input !== undefined && input > key) key = input;
+    }
     return key;
   };
   const answers = (reply: T, input: T) => !reply.isUser && input.isUser && answeredInputIds(reply.metadata).includes(input.messageId);

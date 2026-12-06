@@ -3,7 +3,7 @@
 //     causal transcript order, tray/batch view, status labels.
 //   - chats.ts: GET/POST /chats/{cid}/send-now, incl. the 503 {outcome:"failed"} body.
 //   - wsInvalidation.ts: messages_delivery refetches only the newest page + Send now state.
-//   - QueuedMessages.tsx: left bubbles without timestamps, ONE batch action, a11y text.
+//   - DeliveryActions.tsx: the line under the newest waiting bubble, ONE batch action, a11y text.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_acp_send_now_test.ts
 
@@ -87,7 +87,7 @@ test('status labels: Sent -> Queued -> Delivered -> Read, never from read_at', (
   assert.doesNotMatch(Object.values({ a: sendNowErrorText('bridge_offline') }).join(), /Waiting for connection/);
 });
 
-test('causal order: a held message sits where the agent got it, before the reply that answers it', () => {
+test('order: a held message stays where it landed when sent; a reply never precedes what it answers', () => {
   const rows = [
     user('u0', 0, delivery({ status: 'delivered', state: 'delivered', delivered_at: iso(0) })),
     agent('a0', 1),
@@ -96,14 +96,14 @@ test('causal order: a held message sits where the agent got it, before the reply
     agent('a0b', 5), // more text of the first turn, a later segment
     agent('a1', 9, ['u1']), // same second as the delivery
   ];
-  assert.deepEqual(orderTranscript(rows).map((r) => r.messageId), ['u0', 'a0', 'a0b', 'u1', 'a1']);
+  assert.deepEqual(orderTranscript(rows).map((r) => r.messageId), ['u0', 'a0', 'u1', 'a0b', 'a1'], 'delivery never moves u1');
   // A reply that answers an input never precedes it, whatever the clock says.
   const skew = [agent('a2', 4, ['u2']), user('u2', 3, delivery({ status: 'read', state: 'delivered', delivered_at: iso(8), agent_read_at: iso(8) }))];
   assert.deepEqual(orderTranscript(skew).map((r) => r.messageId), ['u2', 'a2']);
   // Same second, no input_ids: the row created first goes first (idle send then reply).
   const idle = [agent('a3', 10), user('u3', 9, delivery({ status: 'delivered', state: 'delivered', delivered_at: iso(10) }))];
   assert.deepEqual(orderTranscript(idle).map((r) => r.messageId), ['u3', 'a3']);
-  // Same second, held across a reply created earlier in that second: the reply first.
+  // A reply created earlier than the user's message stays before it.
   const held2 = [user('u4', 12, delivery({ status: 'delivered', state: 'delivered', delivered_at: iso(12) })), agent('a4', 11)];
   assert.deepEqual(orderTranscript(held2).map((r) => r.messageId), ['a4', 'u4']);
   // PTY / legacy: untouched, same array.
@@ -272,37 +272,34 @@ test('API: POST send-now keeps the 503 failed batch, 409 keeps its status; messa
   }
 });
 
-test('QueuedMessages: left bubbles without time, one batch action, honest states', async () => {
+test('QueuedSendNow: one line under the newest waiting bubble, one action, honest states', async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.test/', pretendToBeVisual: true });
   const names = ['window', 'document', 'HTMLElement', 'Node', 'IS_REACT_ACT_ENVIRONMENT'];
   const previous = Object.fromEntries(names.map((name) => [name, (globalThis as any)[name]]));
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true });
   try {
-    const { QueuedMessages } = await import('../src/ui/components/chat/QueuedMessages.tsx');
+    const { QueuedSendNow, queuedAnchors } = await import('../src/ui/components/chat/DeliveryActions.tsx');
     const root = createRoot(dom.window.document.getElementById('root')!);
     const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
     const all = (sel: string) => [...dom.window.document.querySelectorAll(sel)] as HTMLElement[];
     const sent: string[][] = [];
     let retried = 0;
-    const els = new Map<string, HTMLElement | null>();
     const rows = [user('m2', 2, held()), user('m1', 1, held()), user('s1', 3, delivery({ status: 'sent', state: 'sent' }))];
     const render = async (batch: SendNowBatch | null, localError = '') => {
-      await act(async () => root.render(React.createElement(QueuedMessages, {
-        view: trayView(rows, true, batch), tooltip: 'tip', localError,
-        onSendNow: (ids: string[]) => sent.push(ids), onRetry: () => { retried += 1; },
-        renderBody: (m: ChatMessage) => React.createElement('p', null, m.body), bubbleRef: (k: string, el: HTMLElement | null) => els.set(k, el),
-      })));
+      const view = trayView(rows, true, batch);
+      const anchors = queuedAnchors(view);
+      await act(async () => root.render(React.createElement(React.Fragment, null,
+        anchors.batch ? React.createElement(QueuedSendNow, { view, group: 'batch', tooltip: 'tip', localError,
+          onSendNow: (ids: string[]) => sent.push(ids), onRetry: () => { retried += 1; } }) : null,
+        anchors.waiting ? React.createElement(QueuedSendNow, { view, group: 'waiting', tooltip: 'tip', localError,
+          onSendNow: (ids: string[]) => sent.push(ids), onRetry: () => { retried += 1; } }) : null)));
+      return anchors;
     };
-    await render(null);
-    assert.equal(all('time').length, 0, 'no timestamps above the composer');
+    const anchors = await render(null);
+    assert.deepEqual(anchors, { batch: '', waiting: 'm2' }, 'the line sits under the newest waiting bubble');
     assert.equal(all('[data-debug-id="conversation-queued-send-now"]').length, 1, 'exactly one Send now');
     assert.equal(q('conversation-queued-title')!.textContent, 'After this turn');
-    assert.equal(q('conversation-queued-sending-title')!.textContent, 'Sending');
-    assert.ok(!dom.window.document.body.textContent!.includes('Waiting for connection'));
-    assert.equal(all('[data-queued-item]').map((e) => e.getAttribute('data-queued-item')).join(), 's1,m1,m2');
-    assert.ok(all('[data-queued-item]').every((li) => li.className.includes('justify-start')), 'left aligned');
-    assert.ok(els.get('m1') && els.get('m1')!.hasAttribute('data-queued-bubble'), 'bubble registered as animation origin');
     const button = q('conversation-queued-send-now')!;
     assert.equal(button.getAttribute('aria-label'), 'Send all 2 waiting messages now');
     await act(async () => button.click());
@@ -318,18 +315,14 @@ test('QueuedMessages: left bubbles without time, one batch action, honest states
     // The messages are saved at the Hub; only the agent notification failed: warning, not red.
     assert.equal(q('conversation-queued-title')!.textContent, 'Saved \u2013 agent not notified');
     assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning');
-    assert.ok(q('conversation-queued-title')!.className.includes('text-warning'));
     assert.ok(!dom.window.document.body.innerHTML.includes('text-danger'), 'no error red for a saved message');
-    assert.ok(!dom.window.document.body.textContent!.includes('Not sent yet'));
     assert.equal(q('conversation-queued-retry')!.textContent!.trim(), 'Retry');
     assert.match(q('conversation-queued-status')!.textContent!, /2 messages saved, the agent was not notified/);
     await act(async () => q('conversation-queued-retry')!.click());
     assert.equal(retried, 1);
-    assert.match(q('conversation-queued-status')!.textContent!, /Couldn't stop the current turn in time/);
 
     await render(null, sendNowErrorText('stale_epoch'));
     assert.equal(q('conversation-queued-title')!.textContent, 'Saved \u2013 agent not notified');
-    assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning');
     assert.match(q('conversation-queued-title')!.getAttribute('title')!, /^Saved, but the agent was not notified yet\. The agent restarted/);
     assert.equal(all('[data-debug-id="conversation-queued-send-now"]').length, 1, 'a new Send now is offered');
     await act(async () => root.unmount());
@@ -345,7 +338,7 @@ test('UnreadSendNow: a failed notice or local error says the messages are saved 
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node, IS_REACT_ACT_ENVIRONMENT: true });
   try {
-    const { UnreadSendNow } = await import('../src/ui/components/chat/QueuedMessages.tsx');
+    const { UnreadSendNow } = await import('../src/ui/components/chat/DeliveryActions.tsx');
     const root = createRoot(dom.window.document.getElementById('root')!);
     const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
     let retried = 0;

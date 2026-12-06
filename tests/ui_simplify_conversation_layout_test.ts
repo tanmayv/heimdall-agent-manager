@@ -139,6 +139,11 @@ test('REQ-TEST-VERIFICATION-17: Agent start/restart system messages render as su
   assert.ok(isAgentStartMessage({ messageType: 'agent_start' } as any));
   assert.ok(isAgentStartMessage(makeSystem('s4', '', 0, { system_type: 'agent_start' })));
   assert.ok(isAgentStartMessage(makeSystem('s5', '', 0, { system_type: 'startup' })));
+  // What the user wrote stays theirs, sending or sent; an agent's typed reply too.
+  assert.equal(isAgentStartMessage({ ...makeSystem('u1', 'restart the hub, is it ready?'), messageType: '', isUser: true, sending: true }), false);
+  assert.equal(isAgentStartMessage({ ...makeSystem('u2', 'restart the hub'), messageType: 'text', isUser: true }), false);
+  assert.equal(isAgentStartMessage({ ...makeSystem('a1', 'Ready. I restarted the build.'), messageType: 'text' }), false);
+  assert.equal(isAgentStartMessage({ ...makeSystem('a2', 'Ready. I restarted the build.'), messageType: '' }), false, 'an untyped reply too');
 
   // Single isolated start message preserves system message type
   const solo = groupTranscriptMessages([makeSystem('s1', 'Agent has started and is ready.', 1700000000000)]);

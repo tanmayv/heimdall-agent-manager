@@ -5,18 +5,13 @@ import type { ChatMessage } from './types';
  */
 export function isAgentStartMessage(message: ChatMessage): boolean {
   if (message.messageType === 'agent_start' || message.messageType === 'agent_start_clubbed') return true;
-  // tool_activity bodies are generated counts, and previous_context bodies are
-  // free-form agent handoffs that routinely mention a restart: never sniff
-  // either for "started"/"restart", or they get clubbed into start dividers.
-  if (message.messageType === 'tool_activity' || message.messageType === 'previous_context') return false;
+  // Something the user wrote is never a start notice, however it is worded
+  // ("restart the hub", "ready?"), sent or still sending.
+  if (message.isUser) return false;
   if (message.messageType === 'system') return true;
-  const body = (message.body || '').toLowerCase();
-  return (
-    body.includes('started') ||
-    body.includes('ready') ||
-    body.includes('restart') ||
-    Boolean(message.metadata?.system_type === 'agent_start' || message.metadata?.system_type === 'startup')
-  );
+  // The Hub types its start notice (system); nothing else is sniffed for "started",
+  // "ready" or "restart": replies, tool counts and handoffs use those words freely.
+  return message.metadata?.system_type === 'agent_start' || message.metadata?.system_type === 'startup';
 }
 
 // Keep raw server pages/cursors intact. Filter only the rendered transcript,
