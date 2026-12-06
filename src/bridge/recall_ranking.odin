@@ -248,7 +248,8 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
 	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
-	delivery: ^Recall_Delivery_Trace = nil, focus := "", collapse_comments := false, page := 0) -> ([]Task_Chain_Search_Hit, bool) {
+	delivery: ^Recall_Delivery_Trace = nil, focus := "", collapse_comments := false, page := 0,
+	sentence := false) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
@@ -262,6 +263,8 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 			if match == "" do return nil, true
 		}
 		depth = RECALL_DELIVERY_ARM_DEPTH
+	} else if sentence {
+		match = recall_sentence_match(query)
 	}
 	exact: []Task_Chain_Search_Hit
 	defer if delivery == nil || citation do task_chain_search_hits_destroy(exact)

@@ -102,6 +102,10 @@ async function harness(panel = false, initial = {}) {
   });
   Socket.instances = [];
   Socket.rejectSetup = false;
+  // reconnectBackoffMs jitters each delay into [ceiling/2, ceiling]; random 0 pins
+  // the ceiling so the timers below land on exactly 1s, 2s and 4s.
+  const savedRandom = Math.random;
+  Math.random = () => 0;
   let sequence = 0;
   const timers = new Map<number, {fn: () => void; ms: number; interval: boolean}>();
   dom.window.setTimeout = ((fn: () => void, ms: number) => {
@@ -160,6 +164,7 @@ async function harness(panel = false, initial = {}) {
       await act(async () => root.unmount());
       assert.equal(timers.size, 0, 'unmount cancels all hook timers');
       dom.window.close();
+      Math.random = savedRandom;
       for (const [key, descriptor] of saved) {
         if (descriptor) Object.defineProperty(globalThis, key, descriptor);
         else delete (globalThis as any)[key];

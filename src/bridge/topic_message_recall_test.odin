@@ -108,7 +108,7 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	for i in 0..<9 {
 		conversation := room
 		author := owner
-		body := fmt.tprintf("tungsten repair step %d", i)
+		body := fmt.tprintf("tungsten repair procedure step %d", i)
 		stamp := "2099-07-20T00:00:00Z"
 		switch i {
 		case 5: conversation, body = "chat_other", "tungsten other conversation"
@@ -123,10 +123,10 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	}
 	for i in 0..<3 {
 		id := fmt.tprintf("ktop_%016x", i)
-		project, role, title := "proj_current", "tmpl_current", "Tungsten repair"
+		project, role, title := "proj_current", "tmpl_current", "Tungsten repair procedure"
 		if i == 1 do project, title = "proj_other", "Private project"
 		if i == 2 do role, title = "tmpl_other", "Private role"
-		row := recall_topic_fixture(&kr, id, fmt.tprintf("topic-%d",i), title, "tungsten is the approved repair")
+		row := recall_topic_fixture(&kr, id, fmt.tprintf("topic-%d",i), title, "tungsten is the approved repair procedure")
 		row.header, _ = topicvault.seal_header({key=fmt.tprintf("topic-%d",i), title=title, last_updated="2099-07-20T00:00:00Z"}, &kr)
 		if !testing.expect(t, sqlite.exec(&conn, fmt.tprintf(
 			`INSERT INTO knowledge_topics(topic_id,owner_user_id,project_id,template_id,key_tag,sealed_key,header,sections_json)
@@ -154,19 +154,19 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	testing.expect(t, strings.contains(by_id, cite))
 
 	deadline := time.tick_add(time.tick_now(), time.Second)
-	block := test_message_recall(&state, owner, "tungsten repair", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline)
+	block := test_message_recall(&state, owner, "tungsten repair procedure", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline)
 	testing.expect(t, strings.has_prefix(block, "Context you may need\n- [topic-section ktop_0000000000000000:section:1]"))
 	testing.expect_value(t, strings.count(block, "\n- "), RECALL_MESSAGE_ITEMS)
 	for hidden in ([?]string{"msg_0000000000000005", "msg_0000000000000006", "msg_0000000000000007", "msg_0000000000000008", "legacy", "Private"}) {
 		testing.expect(t, !strings.contains(block, hidden))
 	}
-	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair", "msg_0000000000000007", "", audience, time.tick_now()), "")
+	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair procedure", "msg_0000000000000007", "", audience, time.tick_now()), "")
 	sync.rw_mutex_lock(&state.mutex)
-	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair", "msg_0000000000000007", "", audience,
+	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair procedure", "msg_0000000000000007", "", audience,
 		time.tick_add(time.tick_now(), RECALL_MESSAGE_BUDGET)), "")
 	sync.rw_mutex_unlock(&state.mutex)
 	task_chain_search_set_vault_locked(&state, true)
-	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline), "")
+	testing.expect_value(t, test_message_recall(&state, owner, "tungsten repair procedure", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline), "")
 	task_chain_search_set_vault_locked(&state, false)
 	state.index, opened = task_chain_search_index_open()
 	if !testing.expect(t, opened && recall_feed_apply_page(&state.index, decoded, owner, &kr)) do return
@@ -174,7 +174,7 @@ topic_message_recall_round_trips_sealed_feed_and_fails_open :: proc(t: ^testing.
 	if !testing.expect(t, sqlite.exec(&conn, "DELETE FROM knowledge_topics WHERE topic_id='ktop_0000000000000000';")) do return
 	delta, _ := iface.taskchain_recall_feed_page(&repo, owner, decoded.next_revision, 50)
 	if !testing.expect(t, recall_feed_apply_page(&state.index, delta, owner, &kr)) do return
-	after := test_message_recall(&state, owner, "tungsten repair", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline)
+	after := test_message_recall(&state, owner, "tungsten repair procedure", "msg_0000000000000007", "2099-07-22T00:00:00Z", audience, deadline)
 	testing.expect(t, strings.contains(after, "[message") && !strings.contains(after, cite))
 }
 

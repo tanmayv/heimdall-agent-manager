@@ -627,15 +627,17 @@ recall_panels = [
     ], 12, 13, unit="ms", desc="Interpolated from the bridge histogram; absent for a window without queries of that kind."),
     panel("Semantic share", [('heimdall_bridge_recall_semantic_queries{' + RSEL + '} / on(bridge_id) sum by (bridge_id) (heimdall_bridge_recall_queries{' + RSEL + '})', "{{bridge_id}}")],
           0, 21, unit="percentunit", extra_fc={"min": 0, "max": 1}),
-    panel("Hints fired / cited", [('heimdall_bridge_recall_hints{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 12, 21, unit="short",
-          extra_fc={"custom": {"drawStyle": "bars", "fillOpacity": 60}}, desc="fired: message-time hints delivered to an agent. cited: distinct hint-shown memories or topics an agent later cited."),
+    panel("Message hints", [('heimdall_bridge_recall_hints{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 12, 21, unit="short",
+          extra_fc={"custom": {"drawStyle": "bars", "fillOpacity": 60}}, desc="Per user message: fired = new hint delivered; duplicate = relevant hits all shown before in that conversation; none = too short or nothing relevant. cited: distinct hint-shown memories or topics an agent later cited."),
+    panel("Task prior work", [('heimdall_bridge_recall_task_prompts{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 29, w=24, unit="short",
+          extra_fc={"custom": {"drawStyle": "bars", "fillOpacity": 60}}, desc="Per task lease (first TASK.md render): attached = prior work listed; empty = nothing relevant; unavailable = the not-loaded line (timeout, busy, warming)."),
 
-    row("Index and worker", 29),
-    panel("Index size", [('heimdall_bridge_recall_index_entries{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 30, unit="short",
+    row("Index and worker", 37),
+    panel("Index size", [('heimdall_bridge_recall_index_entries{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 38, unit="short",
           desc="Documents and vectors in the bridge-local recall index (window mean)."),
-    panel("Embedding worker memory", [('heimdall_bridge_telemetry_resident_bytes{kind="recall_worker",' + RSEL + '}', "{{bridge_id}}")], 12, 30, unit="bytes",
+    panel("Embedding worker memory", [('heimdall_bridge_telemetry_resident_bytes{kind="recall_worker",' + RSEL + '}', "{{bridge_id}}")], 12, 38, unit="bytes",
           desc="RSS of ham-embedding processes (window mean)."),
-    panel("Worker state (min / max)", [('heimdall_bridge_recall_worker_state{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 38, w=24, unit="short",
+    panel("Worker state (min / max)", [('heimdall_bridge_recall_worker_state{' + RSEL + '}', "{{bridge_id}} {{kind}}")], 0, 46, w=24, unit="short",
           extra_fc={"min": 0, "max": 3, "mappings": status_map}, desc="0 off, 1 warming, 2 ready, 3 unavailable. Never average it."),
 ]
 recall = dict(dashboard)

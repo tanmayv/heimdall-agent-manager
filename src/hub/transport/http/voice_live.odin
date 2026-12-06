@@ -399,8 +399,13 @@ voice_live_join_start :: proc(h: ^Voice_Handlers, auth: c.Auth_Context, original
 voice_call_ws :: proc(ctx: rawptr, req: Request, socket: net.TCP_Socket) {
 	h := (^Voice_Handlers)(ctx)
 	auth, authed, refusal := user_ws_authenticate(h.user, req)
-	if !authed { write_stream_error(socket, refusal); return }
+	if !authed {
+		project.ws_track_rejected(project.WS_KIND_VOICE, "auth_failed")
+		write_stream_error(socket, refusal)
+		return
+	}
 	if auth.user_id == "" || (auth.kind != .Session && auth.kind != .OIDC) {
+		project.ws_track_rejected(project.WS_KIND_VOICE, "auth_failed")
 		write_stream_error(socket, voice_error(req, d.domain_error(.Forbidden, "voice calls require a user session")))
 		return
 	}
