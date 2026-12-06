@@ -25,6 +25,9 @@ import {
   needsYouHeadline,
   parseRequirementsHistory,
   progressCaption,
+  progressSegments,
+  countedTotal,
+  doneRatio,
   progressCounts,
   replacedByComment,
   replacementLinks,
@@ -176,12 +179,27 @@ test('REQ-B2: progress counts and caption agree with the groups', () => {
   const c = progressCounts(ALL);
   assert.deepEqual(c, { done: 2, inProgress: 1, inReview: 1, ready: 2, backlog: 0, cancelled: 1, total: 7 });
   const cap = progressCaption(c);
-  assert.equal(cap.lead, '2 of 7 done');
+  assert.equal(cap.lead, '2/6 done', 'cancelled tickets are not counted');
   assert.equal(cap.rest, '1 in review · 1 in progress · 2 ready · 1 cancelled');
   const withBacklog = progressCounts([...ALL, makeTask({ task_id: 'b', state: 'backlog' })]);
   assert.equal(withBacklog.ready, 2, 'backlog is not waiting for a worker');
   assert.equal(withBacklog.backlog, 1);
   assert.match(progressCaption(withBacklog).rest, /1 in backlog/);
+});
+
+test('progress leaves cancelled tickets out of the total: 10 tickets, 4 cancelled, 3 done is 3/6 at 50%', () => {
+  const tasks = [
+    ...[0, 1, 2].map((i) => makeTask({ task_id: `d${i}`, state: 'done' })),
+    ...[0, 1, 2, 3].map((i) => makeTask({ task_id: `c${i}`, state: 'cancelled' })),
+    ...[0, 1, 2].map((i) => makeTask({ task_id: `r${i}`, state: 'ready' })),
+  ];
+  const c = progressCounts(tasks);
+  assert.equal(countedTotal(c), 6);
+  assert.equal(doneRatio(c), 0.5);
+  assert.equal(progressCaption(c).lead, '3/6 done');
+  const segs = progressSegments(c);
+  assert.equal(segs.find((s) => s.key === 'done')!.percent, 50);
+  assert.equal(segs.some((s) => (s.key as string) === 'cancelled'), false);
 });
 
 /* Cards -------------------------------------------------------------- */

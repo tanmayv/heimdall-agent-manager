@@ -234,18 +234,31 @@ export function progressCounts(tasks: readonly TaskWire[]): ProgressCounts {
   return c;
 }
 
-/** Bar segments in order: done, in progress (incl. review), ready, cancelled. Widths in percent. */
-export function progressSegments(c: ProgressCounts): { key: 'done' | 'in_progress' | 'ready' | 'cancelled'; count: number; percent: number }[] {
-  const total = c.total || 1;
+/**
+ * Tickets that count toward progress: cancelled ones are dropped from the
+ * total, so 10 tickets with 4 cancelled and 3 done read 3/6 (50%).
+ */
+export function countedTotal(c: Pick<ProgressCounts, 'total' | 'cancelled'>): number {
+  return Math.max(0, c.total - c.cancelled);
+}
+
+/** Share of counted tickets that are done, 0–1 (0 when nothing counts). */
+export function doneRatio(c: Pick<ProgressCounts, 'done' | 'total' | 'cancelled'>): number {
+  const total = countedTotal(c);
+  return total ? c.done / total : 0;
+}
+
+/** Bar segments in order: done, in progress (incl. review), ready. Widths are percent of the counted total. */
+export function progressSegments(c: ProgressCounts): { key: 'done' | 'in_progress' | 'ready'; count: number; percent: number }[] {
+  const total = countedTotal(c) || 1;
   return [
     { key: 'done' as const, count: c.done },
     { key: 'in_progress' as const, count: c.inProgress + c.inReview },
     { key: 'ready' as const, count: c.ready },
-    { key: 'cancelled' as const, count: c.cancelled },
   ].map((s) => ({ ...s, percent: (s.count / total) * 100 }));
 }
 
-/** "18 of 23 done · 1 in review · 2 in progress · 2 cancelled" (zero parts dropped). */
+/** "18/21 done · 1 in review · 2 in progress · 2 cancelled" (zero parts dropped; cancelled are not counted). */
 export function progressCaption(c: ProgressCounts): { lead: string; rest: string } {
   const rest = [
     c.inReview ? `${c.inReview} in review` : '',
@@ -254,7 +267,7 @@ export function progressCaption(c: ProgressCounts): { lead: string; rest: string
     c.backlog ? `${c.backlog} in backlog` : '',
     c.cancelled ? `${c.cancelled} cancelled` : '',
   ].filter(Boolean);
-  return { lead: `${c.done} of ${c.total} done`, rest: rest.join(' · ') };
+  return { lead: `${c.done}/${countedTotal(c)} done`, rest: rest.join(' · ') };
 }
 
 export type TicketAsk = 'review' | 'answer' | 'agent_down' | 'publish';

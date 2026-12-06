@@ -181,7 +181,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
               role="img"
               aria-label={segments.map((s) => `${s.count} ${SEGMENT_LABEL[s.key]}`).join(', ')}
               data-debug-id="ticket-board-progress"
-              className="flex h-1.5 w-full gap-0.5 overflow-hidden rounded-pill bg-neutral-soft"
+              className="flex h-1 w-full gap-0.5 overflow-hidden rounded-pill bg-neutral-soft"
             >
               {segments
                 .filter((s) => s.count > 0)
@@ -233,14 +233,14 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
           {pendingOnly ? 'No tickets with pending work in this view.' : filter === 'open' ? 'No open tickets. Everything here is finished.' : 'Nothing finished yet.'}
         </Text>
       ) : (
-        <div className="flex flex-col gap-6">
+        <div className="flex flex-col gap-5">
           {groups.map((group) => {
             const isFinished = group.key === 'finished';
             const visible = isFinished && !showAllFinished ? group.tasks.slice(0, FINISHED_PREVIEW) : group.tasks;
             const hidden = group.tasks.length - visible.length;
             return (
-              <section key={group.key} aria-label={group.label} data-debug-id={`task-board-section-${group.key}`} className="flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
+              <section key={group.key} aria-label={group.label} data-debug-id={`task-board-section-${group.key}`} className={`flex flex-col ${group.key === 'finished' ? 'gap-2' : 'gap-0.5'}`}>
+                <div className="flex items-center justify-between gap-2 px-2 pb-1">
                   <Text as="h3" role="overline" tone={group.key === 'needs_you' ? 'warning' : 'faint'}>
                     {group.label} <span className="tabular-nums">{group.tasks.length}</span>
                   </Text>

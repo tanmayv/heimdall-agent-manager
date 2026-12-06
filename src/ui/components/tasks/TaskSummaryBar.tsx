@@ -138,8 +138,9 @@ export const TaskSummaryBar: React.FC<TaskSummaryBarProps> = ({
   const runComplete = stages.length > 0 && stages.every((st) => st.complete);
 
   const doneCount = isWorkflow && stages.length ? stages.filter((s) => s.complete).length : counts.done;
-  const totalCount = isWorkflow && stages.length ? stages.length : tasks.length;
-  const progressLabel = `${doneCount} of ${totalCount} ${isWorkflow && stages.length ? 'stages' : 'tasks'} done`;
+  // Cancelled tickets do not count toward progress (10 tickets, 4 cancelled, 3 done = 3/6).
+  const totalCount = isWorkflow && stages.length ? stages.length : tasks.length - counts.cancelled;
+  const progressLabel = `${doneCount}/${totalCount} ${isWorkflow && stages.length ? 'stages' : 'tasks'} done`;
 
   // Segments of the stacked progress bar: finished work first, then work in
   // flight, then what has not started. Widths are shares of the total.
