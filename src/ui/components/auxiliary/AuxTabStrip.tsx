@@ -20,6 +20,7 @@ export const AUX_TAB_ICONS: Record<AuxTabKind, IconName> = {
   subagentChat: 'chat',
   artifact: 'file',
   ticket: 'tasks',
+  browser: 'globe',
 };
 
 export const AUX_TAB_DRAG_MIME = 'application/x-heimdall-aux-tab';

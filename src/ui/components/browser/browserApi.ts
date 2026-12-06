@@ -1,0 +1,112 @@
+// Hub session API for shared-browser sessions (docs/shared-browser.md, "Hub session API").
+import { apiAbsoluteUrl } from '../../api/apiBase.ts';
+import { isBrowserSessionId } from './browserProtocol.ts';
+
+export type BrowserBridge = { bridgeId: string; label: string; online: boolean; supported: boolean; sessions: number };
+
+export type BrowserSession = {
+  sessionId: string;
+  bridgeId: string;
+  /** Agent instance of an agent's session; empty for a person's. */
+  instance: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  /** Holder kind: none, viewer or agent. */
+  control: string;
+  viewers: number;
+};
+
+export class BrowserApiError extends Error {
+  readonly status: number;
+  /** The bridge or Hub code the message starts with (limit, bridge_offline, ...), when present. */
+  readonly code: string;
+  constructor(status: number, message: string) {
+    super(message || `Request failed (${status})`);
+    this.status = status;
+    this.code = /^([a-z_]+)\b/.exec(message)?.[1] ?? '';
+  }
+}
+
+async function browserJson(path: string, init: RequestInit = {}): Promise<unknown> {
+  const response = await fetch(apiAbsoluteUrl(path), { ...init, credentials: 'include', cache: 'no-store' });
+  let body: any;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  if (!response.ok) throw new BrowserApiError(response.status, String(body?.error?.message || ''));
+  return body?.data;
+}
+
+function toSession(row: any): BrowserSession | undefined {
+  if (!row || !isBrowserSessionId(row.session_id) || typeof row.bridge_id !== 'string') return undefined;
+  return {
+    sessionId: row.session_id,
+    bridgeId: row.bridge_id,
+    instance: String(row.instance || ''),
+    url: String(row.url || ''),
+    title: String(row.title || ''),
+    loading: Boolean(row.loading),
+    canGoBack: Boolean(row.can_go_back),
+    canGoForward: Boolean(row.can_go_forward),
+    control: String(row.control || 'none'),
+    viewers: Number(row.viewers) || 0,
+  };
+}
+
+export async function listBrowserBridges(signal?: AbortSignal): Promise<BrowserBridge[]> {
+  const rows = await browserJson('/api/v1/browser/bridges', { signal });
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap((row: any) => typeof row?.bridge_id === 'string' && row.bridge_id
+    ? [{
+        bridgeId: row.bridge_id,
+        label: String(row.label || row.bridge_id),
+        online: Boolean(row.online),
+        supported: Boolean(row.supported),
+        sessions: Number(row.sessions) || 0,
+      }]
+    : []);
+}
+
+export async function listBrowserSessions(signal?: AbortSignal): Promise<BrowserSession[]> {
+  const rows = await browserJson('/api/v1/browser/sessions', { signal });
+  return Array.isArray(rows) ? rows.flatMap((row) => toSession(row) ?? []) : [];
+}
+
+export async function getBrowserSession(sessionId: string, signal?: AbortSignal): Promise<BrowserSession> {
+  const session = toSession(await browserJson(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}`, { signal }));
+  if (!session) throw new BrowserApiError(500, 'invalid session');
+  return session;
+}
+
+export async function openBrowserSession(bridgeId: string, url: string, signal?: AbortSignal): Promise<BrowserSession> {
+  const session = toSession(await browserJson('/api/v1/browser/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bridge_id: bridgeId, url }),
+    signal,
+  }));
+  if (!session) throw new BrowserApiError(500, 'invalid session');
+  return session;
+}
+
+export async function closeBrowserSession(sessionId: string): Promise<void> {
+  await browserJson(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+}
+
+export async function browserViewUrl(sessionId: string, signal?: AbortSignal): Promise<string> {
+  const reply: any = await browserJson('/api/v1/me/ws-ticket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+  });
+  if (typeof reply?.ticket !== 'string' || !reply.ticket) throw new BrowserApiError(500, 'invalid ticket');
+  const url = new URL(apiAbsoluteUrl(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}/view`));
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('ticket', reply.ticket);
+  return url.toString();
+}

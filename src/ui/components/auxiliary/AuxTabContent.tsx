@@ -1,6 +1,8 @@
 import React, { Suspense } from 'react';
 import {
+  isProvisionalBrowserSessionId,
   isProvisionalShellSessionId,
+  newBrowserTabContent,
   newShellTabContent,
   type AuxContent,
   type AuxTab,
@@ -21,6 +23,7 @@ import { ShellWorkbenchPane } from '../workbench/ShellWorkbenchPane';
 import type { AgentAuxContext } from './useAgentAuxContext';
 import { OpenAgentChatContext } from './openAgentChatContext';
 import ArtifactViewer from '../ArtifactViewer';
+import { BrowserAuxTab } from '../browser/BrowserAuxTab';
 
 const ProjectFilesPanel = React.lazy(() => import('../chat/ProjectFilesPanel'));
 const ProjectVcsPanel = React.lazy(() => import('../chat/ProjectVcsPanel'));
@@ -276,6 +279,23 @@ function renderAuxTabBody({
           isMobile={isMobile}
           projectVcsEnabled={ctx.projectVcsEnabled}
           onOpenAuxTab={onOpenTab}
+        />
+      );
+    }
+    case 'browser': {
+      // One shared-browser session per tab (several tabs may be open at once);
+      // a provisional tab shows the bridge picker until a session is bound.
+      const bound = isProvisionalBrowserSessionId(c.sessionId) ? undefined : c.sessionId;
+      return (
+        <BrowserAuxTab
+          sessionId={bound}
+          bridgeId={c.bridgeId || ctx.bridgeId}
+          isMobile={isMobile}
+          onBindSession={(sessionId, bridgeId, title) =>
+            onRekeyTab(tab.id, { type: 'browser', sessionId, bridgeId }, title)
+          }
+          onReset={() => onRekeyTab(tab.id, newBrowserTabContent({ bridgeId: c.bridgeId }), 'Browser')}
+          onTitle={(title) => title !== tab.title && onUpdateTab(tab.id, {}, title)}
         />
       );
     }

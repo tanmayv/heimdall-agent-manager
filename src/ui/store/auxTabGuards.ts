@@ -10,6 +10,9 @@ import type { AuxContent } from './auxTabId';
  *   the owner agent.
  * - `files` / `vcs` (the Project Explorer): only when the per-user project_vcs
  *   experiment is enabled; loading, disabled and failed flags all refuse.
+ * - `browser`: any Browser tab with a session id (provisional or bound). Shared-
+ *   browser sessions belong to the signed-in person, not to a chain, and the
+ *   Hub only ever shows their own; so a Browser tab opens with or without a chain.
  * - Everything else is always allowed.
  */
 export interface AuxContentGuardContext {
@@ -58,6 +61,7 @@ export function isAuxContentAllowed(
     if (!target || target === owner || !chainId || !participants) return false;
     return participants.has(target);
   }
+  if (content.type === 'browser') return String(content.sessionId || '').trim().length > 0;
   if (content.type === 'agentPty') {
     const target = String(content.agentInstanceId || '').trim();
     if (!target) return false;
