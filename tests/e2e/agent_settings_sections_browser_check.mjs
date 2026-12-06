@@ -53,7 +53,7 @@ try {
     await q('conversation-agent-settings-btn').waitFor();
     await q('conversation-agent-settings-btn').click();
     for (const id of ['agent-panel-bridge', 'agent-panel-model', 'agent-panel-connection', 'agent-panel-permissions']) await q(id).waitFor();
-    await q('agent-panel-model-provider-claude').waitFor();
+    await q('agent-panel-model-provider-picker').waitFor();
 
     // Every list is a radiogroup of role=radio with aria-checked; one checked per group.
     const groups = await page.evaluate(() => [...document.querySelectorAll('[data-debug-id="agent-panel"] [role="radiogroup"]')].map((g) => ({

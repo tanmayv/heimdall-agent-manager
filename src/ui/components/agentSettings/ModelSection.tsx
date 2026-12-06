@@ -4,7 +4,7 @@
  * Scoped to the DRAFT bridge: a provider radiogroup (mark, name, "Installed · v<ver>"
  * or "Not installed on <bridge>", disabled), then a full-width Select "Model for
  * <Provider> on <bridge>" listing that provider's discovered models ("default" reads
- * "default (provider picks)"). The header's ghost "Refresh · checked <time>" button
+ * "default (provider picks)"). The header's ghost "Checked <time>" button
  * re-runs model discovery on the draft bridge (refreshBridgeModels) and shows
  * "Checking models…" with a spinner while it runs. Edits the draft only.
  */
@@ -54,9 +54,11 @@ export function ModelSection(props: ModelSectionProps) {
   const selectId = useId();
   const items = providers.map((p) => ({ value: p.id, disabled: disabled || !p.installed }));
   const tabStop = radioTabStop(items, selectedProvider);
+  const [providersOpen, setProvidersOpen] = React.useState(false);
   const select = (id: string) => {
     const item = items.find((i) => i.value === id);
     if (item && !item.disabled && id !== selectedProvider) props.onSelectProvider(id);
+    if (item && !item.disabled) setProvidersOpen(false);
   };
   const current = providers.find((p) => p.id === selectedProvider);
   const providerName = current?.label || selectedProvider || 'the provider';
@@ -77,70 +79,83 @@ export function ModelSection(props: ModelSectionProps) {
       disabled={disabled || !bridgeLabel}
       onClick={props.onRefresh}
     >
-      {props.refreshing ? 'Checking models…' : checked ? `Refresh · checked ${checked}` : 'Refresh'}
+      {props.refreshing ? 'Checking models…' : checked ? `Checked ${checked}` : 'Refresh'}
     </Button>
   );
 
   return (
     <AgentPanelSection id="model" label="Model" trailing={refresh}>
       {providers.length === 0 ? (
-        <Text role="body-sm" tone="muted" data-debug-id="agent-panel-model-empty" className="rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4">
+        <Text role="body-sm" tone="muted" data-debug-id="agent-panel-model-empty">
           {props.loaded ? `No providers found on ${bridgeLabel}.` : 'Checking providers…'}
         </Text>
       ) : (
-        <div
-          role="radiogroup"
-          aria-label={`Provider on ${bridgeLabel}`}
-          onKeyDown={radioGroupKeyDown(items, selectedProvider, select)}
-          className="overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface-raised"
-        >
-          {providers.map((option, index) => {
-            const isChecked = option.id === selectedProvider;
-            const rowDisabled = disabled || !option.installed;
-            return (
-              <div
-                key={option.id}
-                role="radio"
-                aria-checked={isChecked}
-                aria-disabled={rowDisabled || undefined}
-                tabIndex={option.id === tabStop ? 0 : -1}
-                data-radio-value={option.id}
-                data-debug-id={`agent-panel-model-provider-${option.id}`}
-                onClick={() => select(option.id)}
-                onKeyDown={(event) => {
-                  if (event.key === ' ' || event.key === 'Enter') {
-                    event.preventDefault();
-                    select(option.id);
-                  }
-                }}
-                className={[
-                  'flex items-center gap-3 px-4 py-3 outline-none focus-visible:shadow-focus',
-                  touch ? 'min-h-11' : '',
-                  index > 0 ? 'border-t border-subtle' : '',
-                  isChecked ? 'bg-surface-overlay' : '',
-                  rowDisabled ? 'cursor-not-allowed opacity-[0.45]' : 'cursor-pointer',
-                ].filter(Boolean).join(' ')}
-              >
-                <span
-                  aria-hidden="true"
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-[length:var(--text-body-sm-size)] font-semibold text-primary"
+        <>
+          <button
+            type="button"
+            aria-expanded={providersOpen}
+            aria-controls={`${selectId}-providers`}
+            data-debug-id="agent-panel-model-provider-picker"
+            disabled={disabled}
+            onClick={() => setProvidersOpen((v) => !v)}
+            className={`flex w-full items-center gap-3 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-3 text-left hover:border-strong focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45] ${touch ? 'min-h-12' : 'min-h-11'}`}
+          >
+            <span aria-hidden="true" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-caption font-semibold text-primary">
+              {current ? providerMark(current) : '?'}
+            </span>
+            <Text as="span" role="body" className="min-w-0 flex-1 truncate text-primary">{current?.label || 'Choose a provider'}</Text>
+            {current?.version ? <Text as="span" role="caption" tone="muted" className="shrink-0">v{String(current.version).replace(/^v/, '')}</Text> : null}
+            <Icon name={providersOpen ? 'chevron-up' : 'chevron-down'} size={14} className="shrink-0 text-faint" />
+          </button>
+          <div
+            id={`${selectId}-providers`}
+            hidden={!providersOpen}
+            role="radiogroup"
+            aria-label={`Provider on ${bridgeLabel}`}
+            onKeyDown={radioGroupKeyDown(items, selectedProvider, select)}
+            className="flex flex-col"
+          >
+            {providers.map((option) => {
+              const isChecked = option.id === selectedProvider;
+              const rowDisabled = disabled || !option.installed;
+              return (
+                <div
+                  key={option.id}
+                  role="radio"
+                  aria-checked={isChecked}
+                  aria-disabled={rowDisabled || undefined}
+                  tabIndex={option.id === tabStop ? 0 : -1}
+                  data-radio-value={option.id}
+                  data-debug-id={`agent-panel-model-provider-${option.id}`}
+                  onClick={() => select(option.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') {
+                      event.preventDefault();
+                      select(option.id);
+                    }
+                  }}
+                  className={[
+                    'flex items-center gap-2.5 rounded-[var(--radius-sm)] px-3 outline-none focus-visible:shadow-focus',
+                    touch ? 'min-h-11' : 'min-h-9',
+                    rowDisabled ? 'cursor-not-allowed opacity-[0.45]' : 'cursor-pointer hover:bg-neutral-soft',
+                  ].filter(Boolean).join(' ')}
                 >
-                  {providerMark(option)}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <Text as="div" role="body" className="truncate text-primary">{option.label}</Text>
-                  <Text as="div" role="body-sm" tone="muted" className="truncate">{providerStatusLine(option, bridgeLabel)}</Text>
+                  <span aria-hidden="true" className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-[11px] font-semibold text-primary">
+                    {providerMark(option)}
+                  </span>
+                  <Text as="span" role="body-sm" className="min-w-0 flex-1 truncate text-primary">{option.label}</Text>
+                  <Text as="span" role="caption" tone="muted" className="shrink-0 truncate">{providerStatusLine(option, bridgeLabel)}</Text>
+                  <span className="w-4 shrink-0">{isChecked ? <Icon name="check" size="sm" className="text-accent" /> : null}</span>
                 </div>
-                {isChecked ? <Icon name="check" size="sm" className="shrink-0 text-accent" /> : null}
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        </>
       )}
       {current ? (
-        <div className="mt-2 flex flex-col gap-1.5">
-          <Text as="label" role="body-sm" tone="muted" id={`${selectId}-label`}>
-            Model for {providerName} on <Text as="span" role="code-sm">{bridgeLabel}</Text>
+        <div className="flex flex-col gap-1.5">
+          <Text as="label" role="body-sm" tone="muted" id={`${selectId}-label`} className="sr-only">
+            Model for {providerName} on {bridgeLabel}
           </Text>
           <Select
             aria-labelledby={`${selectId}-label`}

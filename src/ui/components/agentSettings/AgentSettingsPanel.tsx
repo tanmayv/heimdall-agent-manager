@@ -143,7 +143,7 @@ export function AgentSettingsPanel({ state, agentLabel, projectLabel, closeRight
     >
       {header}
       {/* scroll-py-4: scrollIntoView keeps the 16px panel padding (the ACP alert clears the footer). */}
-      <div className="chat-scrollbar flex min-h-0 flex-1 scroll-py-4 flex-col gap-6 overflow-y-auto p-4">
+      <div className="chat-scrollbar flex min-h-0 flex-1 scroll-py-4 flex-col overflow-y-auto [&>section+section]:border-t [&>section+section]:border-subtle [&>section]:px-4 [&>section]:py-4">
         {mode !== 'page' ? (
           <Text role="body-sm" tone="muted" className="-mb-3 shrink-0 truncate" data-debug-id="agent-panel-subtitle">
             {subtitle}

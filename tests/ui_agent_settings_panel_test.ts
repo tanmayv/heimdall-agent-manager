@@ -403,29 +403,6 @@ test('Runtime card renders status, config, folder and running actions', async ()
   });
 });
 
-test('Runtime card: actions are equal-width cells of a 2x2 grid that fits a phone', async () => {
-  await withDom(375, async ({ doc, render }) => {
-    const { RuntimeSection } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');
-    const { props } = runtimeProps();
-    await render(React.createElement(RuntimeSection, props));
-    for (const row of ['agent-panel-runtime-actions', 'agent-panel-runtime-force-actions']) {
-      const cls = q(doc, row)!.className.split(/\s+/);
-      assert.ok(cls.includes('grid') && cls.includes('grid-cols-2'), `${row} is a two-column grid`);
-      assert.ok(!cls.includes('flex-wrap'), `${row} no longer wraps unevenly`);
-    }
-    const ids = ['restart', 'stop', 'force-restart', 'force-stop'];
-    for (const id of ids) {
-      const cls = q(doc, `agent-panel-runtime-${id}`)!.className.split(/\s+/);
-      assert.ok(cls.includes('w-full') && cls.includes('min-w-0'), `${id} fills its cell and may shrink`);
-    }
-    assert.deepEqual(
-      ids.map((id) => q(doc, `agent-panel-runtime-${id}`)!.parentElement!.getAttribute('data-debug-id')),
-      ['agent-panel-runtime-actions', 'agent-panel-runtime-actions', 'agent-panel-runtime-force-actions', 'agent-panel-runtime-force-actions'],
-      'two buttons per row: lifecycle, then force',
-    );
-  });
-});
-
 test('Reconfiguration progress: "Needs attention" is a solid warning StatusPill, not a transparent span', async () => {
   await withDom(1440, async ({ doc, render }) => {
     const { default: InstanceReconfigurationProgress } = await import('../src/ui/components/chat/InstanceReconfigurationProgress.tsx');

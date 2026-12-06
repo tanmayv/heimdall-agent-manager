@@ -53,13 +53,13 @@ try {
     await page.goto(`http://127.0.0.1:${port}/tests/fixtures/agent-settings-panel.html?state=${c.state}&acp=${c.acp || 'ready'}`);
     await q('conversation-agent-settings-btn').waitFor();
     await q('conversation-agent-settings-btn').click();
-    await q('agent-panel-model-provider-claude').waitFor();
+    await q('agent-panel-model-provider-picker').waitFor();
     if (!c.edit && !c.status) assert.equal(await q('agent-panel-apply').count(), 0, `${label}: no footer without changes`);
 
-    if (c.edit === 'model') await q('agent-panel-model-provider-codex').click();
+    if (c.edit === 'model') { await q('agent-panel-model-provider-picker').click(); await q('agent-panel-model-provider-codex').click(); }
     if (c.edit === 'bridge') {
-      await q('agent-panel-bridge-option-brg_dawnstar').click();
-      await q('agent-panel-model-provider-claude').waitFor();
+      { await q('agent-panel-bridge-picker').click(); await q('agent-panel-bridge-option-brg_dawnstar').click(); }
+      await q('agent-panel-model-provider-picker').waitFor();
     }
     if (c.edit === 'acp') await q('agent-panel-connection-acp').click();
 

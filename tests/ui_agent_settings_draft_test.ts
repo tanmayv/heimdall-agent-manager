@@ -276,7 +276,6 @@ test('Runs on: radiogroup rows, Current badge, disabled offline/no-folder rows, 
     assert.equal(radios.length, 3);
     assert.deepEqual(radios.map((r) => r.getAttribute('aria-checked')), ['true', 'false', 'false']);
     assert.deepEqual(radios.map((r) => r.tabIndex), [0, -1, -1]);
-    assert.ok(radios[0].className.includes('bg-surface-overlay'));
     assert.ok(radios[0].querySelector('.text-accent'), 'gold check on the selected row');
     assert.ok(!radios[1].querySelector('.text-accent'));
     assert.equal(radios[2].getAttribute('aria-disabled'), 'true');
@@ -322,7 +321,7 @@ test('Model: provider radiogroup scoped to the bridge, model Select labelled, re
     assert.equal(doc.getElementById(labelId)?.textContent, 'Model for Claude Code on riverwood');
     assert.match(select.textContent || '', /default \(provider picks\)/);
     const refresh = q(doc, 'agent-panel-model-refresh')!;
-    assert.match(refresh.textContent || '', /^Refresh · checked /);
+    assert.match(refresh.textContent || '', /^Checked /);
     await act(async () => refresh.click());
     assert.deepEqual(chosen, ['refresh']);
     await render(React.createElement(ModelSection, { ...props, refreshing: true }));
@@ -330,7 +329,7 @@ test('Model: provider radiogroup scoped to the bridge, model Select labelled, re
   });
 });
 
-test('Connection: two radio cards; ACP alert role=alert with the hub fix; installing status row', async () => {
+test('Connection: two-way switch; ACP alert role=alert with the hub fix; installing status row', async () => {
   await withDom(async ({ doc, render }) => {
     const { ConnectionSection } = await import('../src/ui/components/agentSettings/ConnectionSection.tsx');
     const { acpAvailabilityCopy } = await copyMod();
@@ -342,10 +341,8 @@ test('Connection: two radio cards; ACP alert role=alert with the hub fix; instal
     const section = q(doc, 'agent-panel-connection')!;
     const radios = Array.from(section.querySelectorAll('[role="radio"]')) as HTMLElement[];
     assert.deepEqual(radios.map((r) => r.getAttribute('aria-checked')), ['true', 'false']);
-    assert.ok(radios[0].className.includes('border-accent'), 'gold border on the selected card');
-    assert.ok(!radios[1].className.includes('border-accent'));
-    assert.match(radios[0].textContent || '', /PTYTerminal.*Runs the provider's own terminal UI\. Works with every provider and bridge\./);
-    assert.match(radios[1].textContent || '', /ACPStructured.*Messages, tool calls and approvals as native chat\. Supports Send now\./);
+    assert.match(radios[0].textContent || '', /Terminal \(PTY\).*Runs the provider's own terminal UI\. Works with every provider and bridge\./);
+    assert.match(radios[1].textContent || '', /Structured \(ACP\).*Messages, tool calls and approvals as native chat\. Supports Send now\./);
     assert.equal(section.querySelector('[role="alert"]'), null, 'PTY shows no ACP alert');
     await act(async () => radios[1].click());
     assert.deepEqual(events, ['acp']);

@@ -49,17 +49,17 @@ async function open(page, query) {
   await page.goto(`http://127.0.0.1:${port}/tests/fixtures/agent-settings-panel.html?${query}`);
   await q('conversation-agent-settings-btn').waitFor();
   await q('conversation-agent-settings-btn').click();
-  await q('agent-panel-model-provider-claude').waitFor();
+  await q('agent-panel-model-provider-picker').waitFor();
   return q;
 }
 
 async function stage(page, q, edits) {
   for (const e of edits) {
     if (e === 'bridge') {
-      await q('agent-panel-bridge-option-brg_dawnstar').click();
-      await q('agent-panel-model-provider-claude').waitFor();
+      { await q('agent-panel-bridge-picker').click(); await q('agent-panel-bridge-option-brg_dawnstar').click(); }
+      await q('agent-panel-model-provider-picker').waitFor();
     }
-    if (e === 'model') await q('agent-panel-model-provider-codex').click();
+    if (e === 'model') { await q('agent-panel-model-provider-picker').click(); await q('agent-panel-model-provider-codex').click(); }
     if (e === 'acp') await q('agent-panel-connection-acp').click();
     if (e === 'bypass') await page.locator('[data-debug-id="agent-panel-permissions"] [role="switch"]').click();
   }

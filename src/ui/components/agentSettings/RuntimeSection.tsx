@@ -10,7 +10,7 @@
  * `runtimeSectionView` is the pure status model (exported for tests).
  */
 import React, { useState } from 'react';
-import { Button, Icon, StatusPill, Text, type Tone } from '@ui';
+import { Button, Icon, IconButton, StatusPill, Text, type Tone } from '@ui';
 import { agentStopReasonLabel } from '../../utils/agentStatus';
 import { runtimeTransportLabel, type RuntimeTransport } from '../../api/runtimeTransport';
 import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from './ForceStopDialog';
@@ -151,9 +151,9 @@ export function RuntimeSection(props: RuntimeSectionProps) {
   // The action outlives the open flag, so a closing dialog keeps its title.
   const [forceAction, setForceAction] = useState<ForceAction>('stop');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const ask = (action: ForceAction) => { setForceAction(action); setConfirmOpen(true); };
   const forceDisabled = Boolean(props.forceDisabled || props.bridgeOffline);
-  const controlSize = touch ? 'min-h-11' : 'min-h-9';
   const stopped = view.state === 'stopped';
   const configParts = [
     { key: 'bridge', text: props.bridgeLabel || 'no bridge', mono: true },
@@ -171,7 +171,7 @@ export function RuntimeSection(props: RuntimeSectionProps) {
       <Text as="h3" role="overline" tone="muted" id="agent-panel-runtime-heading" className="sr-only">
         Runtime
       </Text>
-      <div className="rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4">
+      <div className="flex flex-col gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <StatusPill
             role="status"
@@ -191,31 +191,26 @@ export function RuntimeSection(props: RuntimeSectionProps) {
           </Text>
         </div>
 
-        <div data-debug-id="agent-panel-runtime-config" className="mt-3 flex min-w-0 flex-wrap items-baseline gap-x-1.5 text-primary">
+        {/* The sections below show bridge, model and connection; this summary is for screen readers. */}
+        <div data-debug-id="agent-panel-runtime-config" className="sr-only">
           {configParts.map((part, index) => (
             <React.Fragment key={part.key}>
-              {index > 0 ? <span aria-hidden="true" className="text-faint">·</span> : null}
-              <Text as="span" role={part.mono ? 'code' : 'body-sm'} className="min-w-0 truncate" data-debug-id={`agent-panel-runtime-${part.key}`}>
+              {index > 0 ? <span aria-hidden="true">·</span> : null}
+              <Text as="span" role={part.mono ? 'code' : 'body-sm'} data-debug-id={`agent-panel-runtime-${part.key}`}>
                 {part.text}
               </Text>
             </React.Fragment>
           ))}
         </div>
-        {props.folder ? (
-          <Text as="div" role="code-sm" tone="muted" data-debug-id="agent-panel-runtime-folder" className="mt-1 truncate" title={props.folder}>
-            {props.folder}
-          </Text>
-        ) : null}
+        {props.folder ? <Text as="span" role="code-sm" className="sr-only" data-debug-id="agent-panel-runtime-folder">{props.folder}</Text> : null}
 
-        {/* The runtime actions are equal-width cells of a 2x2 grid (lifecycle row, then the
-            force row) so they line up and stay readable at phone width. */}
-        <div className="mt-4 grid min-w-0 grid-cols-2 gap-2" data-debug-id="agent-panel-runtime-actions">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-debug-id="agent-panel-runtime-actions">
           {stopped ? (
             <Button
               variant="secondary"
+              size="sm"
               data-debug-id="agent-panel-runtime-start"
-              width="full"
-              className={`${controlSize} min-w-0`}
+              className={`${touch ? 'min-h-11' : ''} min-w-0`}
               leading={<Icon name="play" size="sm" />}
               disabled={actionsDisabled}
               loading={pendingAction === 'start'}
@@ -227,9 +222,9 @@ export function RuntimeSection(props: RuntimeSectionProps) {
             <>
               <Button
                 variant="secondary"
+                size="sm"
                 data-debug-id="agent-panel-runtime-restart"
-                width="full"
-                className={`${controlSize} min-w-0`}
+                className={`${touch ? 'min-h-11' : ''} min-w-0`}
                 leading={<Icon name="refresh" size="sm" />}
                 disabled={actionsDisabled || view.state !== 'running'}
                 loading={pendingAction === 'restart'}
@@ -239,9 +234,9 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               </Button>
               <Button
                 variant="secondary"
+                size="sm"
                 data-debug-id="agent-panel-runtime-stop"
-                width="full"
-                className={`${controlSize} min-w-0`}
+                className={`${touch ? 'min-h-11' : ''} min-w-0`}
                 leading={<Icon name="stop" size="sm" />}
                 disabled={actionsDisabled || view.state !== 'running'}
                 loading={pendingAction === 'stop'}
@@ -251,14 +246,28 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               </Button>
             </>
           )}
+          <span className="ml-auto">
+            <IconButton
+              icon="more-horizontal"
+              label={moreOpen ? 'Hide force actions' : 'Force restart or stop'}
+              size="sm"
+              variant="ghost"
+              aria-expanded={moreOpen}
+              aria-controls="agent-panel-runtime-force-actions"
+              className={touch ? 'min-h-11 min-w-11' : undefined}
+              data-debug-id="agent-panel-runtime-more"
+              onClick={() => setMoreOpen((v) => !v)}
+            />
+          </span>
         </div>
-        <div className="mt-2 grid min-w-0 grid-cols-2 gap-2" data-debug-id="agent-panel-runtime-force-actions">
+        {/* Rare and destructive: tucked behind ⋯, each still asks to confirm. */}
+        <div id="agent-panel-runtime-force-actions" hidden={!moreOpen} className="flex min-w-0 flex-wrap gap-1.5" data-debug-id="agent-panel-runtime-force-actions">
           <Button
-            variant="secondary"
+            variant="ghost"
+            size="sm"
             tone="danger"
             data-debug-id="agent-panel-runtime-force-restart"
-            width="full"
-            className={`${controlSize} min-w-0`}
+            className={`${touch ? 'min-h-11' : ''} min-w-0`}
             disabled={forceDisabled}
             loading={pendingAction === 'force_restart'}
             onClick={() => ask('restart')}
@@ -267,11 +276,11 @@ export function RuntimeSection(props: RuntimeSectionProps) {
           </Button>
           {props.showForceStop ? (
             <Button
-              variant="secondary"
+              variant="ghost"
+              size="sm"
               tone="danger"
               data-debug-id="agent-panel-runtime-force-stop"
-              width="full"
-              className={`${controlSize} min-w-0`}
+              className={`${touch ? 'min-h-11' : ''} min-w-0`}
               disabled={forceDisabled}
               loading={pendingAction === 'force_stop'}
               onClick={() => ask('stop')}
@@ -279,14 +288,14 @@ export function RuntimeSection(props: RuntimeSectionProps) {
               Force stop
             </Button>
           ) : null}
+          {props.bridgeOffline ? (
+            <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-force-offline" className="basis-full">
+              {FORCE_OFFLINE_NOTE}
+            </Text>
+          ) : null}
         </div>
-        {props.bridgeOffline ? (
-          <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-force-offline" className="mt-2">
-            {FORCE_OFFLINE_NOTE}
-          </Text>
-        ) : null}
         {props.statusMessage ? (
-          <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-message" className="mt-2">
+          <Text role="caption" tone="muted" data-debug-id="agent-panel-runtime-message">
             {props.statusMessage}
           </Text>
         ) : null}

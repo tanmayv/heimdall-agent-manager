@@ -115,7 +115,7 @@ try {
       }
       if (width === 1440 && state === 'running') {
         await q('agent-panel-runtime-more').click();
-        await q('agent-panel-runtime-force-stop').click();
+        { await q('agent-panel-runtime-more').click(); await q('agent-panel-runtime-force-stop').click(); }
         await q('agent-panel-force-stop-dialog').waitFor();
         await page.screenshot({ path: path.join(evidence, `${width}-force-stop-confirm.png`) });
       }

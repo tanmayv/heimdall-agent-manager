@@ -24,12 +24,12 @@ export interface PermissionsSectionProps {
 export function PermissionsSection({ bypass, transport, providerLabel, onChange, disabled = false, touch = false }: PermissionsSectionProps) {
   return (
     <AgentPanelSection id="permissions" label="Permissions">
-      <div className="flex items-start gap-4 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4">
+      <div className="flex items-start gap-4">
         <div className="min-w-0 flex-1">
           <Text as="div" role="body" id="agent-panel-permissions-label" className="font-medium text-primary">
             Bypass permissions
           </Text>
-          <Text as="p" role="body-sm" tone="muted" id="agent-panel-permissions-description" className="mt-0.5">
+          <Text as="p" role="body-sm" tone="muted" id="agent-panel-permissions-description" className="sr-only">
             {PERMISSIONS_DESCRIPTION}
           </Text>
           <Text as="p" role="body-sm" tone="muted" id="agent-panel-permissions-detail" data-debug-id="agent-panel-permissions-detail">
