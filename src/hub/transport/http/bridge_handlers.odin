@@ -2545,7 +2545,8 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		secure_form_bridge_register(h, bridge_id, connection_generation, client, text)
 	case "stream_register", "stream_ended":
 		stream_bridge_control(h, bridge_id, connection_generation, text)
-	case "browser_session_announce", "browser_session_ended":
+	case "browser_session_announce", "browser_session_ended", "browser_command_result", "browser_tab_state",
+	     "browser_control_state", "browser_cursor":
 		browser_bridge_text(h, bridge_id, connection_generation, text)
 	case contracts.SECURE_FORM_ACK_FRAME, contracts.SECURE_FORM_CANCEL_FRAME:
 		secure_form_bridge_status(h, bridge_id, connection_generation, type, text)

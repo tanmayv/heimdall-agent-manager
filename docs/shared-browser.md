@@ -187,6 +187,77 @@ cannot wedge pacing (a slow viewer simply skips frames). `browser_attach`
 resets the in-flight window to zero outstanding frames, so a reconnecting
 viewer always restarts the flow. Frames for a detached session are dropped.
 
+## Hub session API
+
+People reach their sessions through the Hub
+(`src/hub/transport/http/browser_sessions.odin`, state in
+`src/hub/service/browser`). Every route needs an interactive owner login,
+answers with `Cache-Control: no-store`, and only ever shows the caller's own
+bridges and sessions; another owner's session reads as `404`.
+
+| Route | Does |
+|---|---|
+| `GET /api/v1/browser/bridges` | the caller's bridges: `bridge_id, label, online, supported, sessions` (`supported` means the bridge advertises `browser_session_v1`) |
+| `GET /api/v1/browser/sessions` | the caller's live sessions, people's and agents' |
+| `POST /api/v1/browser/sessions` | body `{bridge_id, url}`; sends `browser_open`, waits for the result and answers `201` with the session |
+| `GET /api/v1/browser/sessions/{id}` | one session: `session_id, bridge_id, instance, url, title, loading, can_go_back, can_go_forward, control, viewers` |
+| `DELETE /api/v1/browser/sessions/{id}` | sends `browser_close` and answers `{"closed":true}` once the tab is closed |
+| `GET /api/v1/browser/sessions/{id}/view` | the viewer WebSocket (below) |
+
+A command the bridge refuses maps its code to an HTTP error whose message
+starts with the code: `invalid` 400, `unauthorized` 403, `not_found` 404,
+`duplicate`, `limit` and `no_history` 409, `navigation_failed` 422,
+`browser_unavailable` and `source_error` 503. A bridge that is offline (or
+not the caller's) gives `bridge_offline` 409, no answer within 30 seconds
+gives `timeout` 504 (and the Hub closes the tab if it shows up later), and
+too many outstanding commands give `busy` 429.
+
+Limits, counted on the Hub:
+
+- 8 sessions per bridge (`BROWSER_MAX_SESSIONS_PER_BRIDGE`) and 16 per user
+  across bridges; an open still waiting for its result counts.
+- 8 viewers per session and 16 viewer sockets per user (hidden ones
+  included), on top of the Hub's per-user WebSocket budget.
+- 32 commands per user waiting for a bridge result.
+- 120 input messages per viewer per second; more are dropped.
+
+### Viewer WebSocket
+
+The UI gets a ticket with `POST /api/v1/me/ws-ticket` and connects
+to `/api/v1/browser/sessions/{id}/view?ticket=...`. A request with an
+`Origin` other than the UI origin is refused. Messages use the
+`browser_*` envelope and are defined in `src/contracts/browser_viewer.odin`.
+
+Hub to viewer:
+
+| Type | Payload | Notes |
+|---|---|---|
+| `browser_viewer_hello` | `session_id, viewer, bridge_id, instance` | first message; `viewer` is this socket's ID |
+| `browser_tab_state` | as from the bridge | on connect and on every change |
+| `browser_viewer_control_state` | `control` | `you`, `another-viewer`, `agent` or `unclaimed`; on connect and on every change |
+| `browser_cursor` | as from the bridge | the agent's pointer |
+| `browser_viewer_result` | `ref, command, ok, code` | outcome of this viewer's `navigate` or `history` request |
+| `browser_viewer_ended` | `reason` | last message: a bridge end reason, `bridge_offline` or `not_found` |
+| frames | binary | `BROWSER_WIRE_KIND_FRAME` pieces, as the bridge sends them |
+
+Viewer to Hub:
+
+| Type | Payload | Notes |
+|---|---|---|
+| `browser_viewer_ack` | `frame_seq` | cumulative, after drawing a frame |
+| `browser_viewer_input` | `events[]` | stream input events; relayed only while this viewer holds control (or within two seconds of asking for it) |
+| `browser_viewer_control` | `action` | `take` or `release` |
+| `browser_viewer_navigate` | `ref, url` | `ref` is optional (empty), echoed in the result |
+| `browser_viewer_history` | `ref, action` | `back`, `forward` or `reload` |
+| `browser_viewer_viewport` | `max_width, max_height, visible` | device pixels; a hidden viewer gets no frames, and when every viewer is hidden the bridge stops capturing |
+
+A new viewer joins at the default frame size and should send its viewport
+straight away. When a viewer that holds control disconnects, the Hub sends
+`release` for it before leaving. When the bridge disconnects, its sessions
+end on the Hub, their viewers get `browser_viewer_ended` with
+`bridge_offline` and the sockets close; the sessions reappear in the list
+when the bridge reconnects and re-announces them.
+
 ## Control
 
 One controller at a time (`browser_control_apply`):
