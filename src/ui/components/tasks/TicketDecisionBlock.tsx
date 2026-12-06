@@ -149,7 +149,7 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now, onOpen
                 const label = names.participant(v.reviewer) || names.instance(v.reviewer_instance_id) || 'A reviewer';
                 return (
                   <li key={`${v.reviewer}-${i}`} className="inline-flex items-center gap-1.5 text-body-sm">
-                    <TicketAgentAvatar name={label} state="idle" />
+                    <TicketAgentAvatar name={label} instanceId={v.reviewer_instance_id || ''} agent />
                     <span className={rework ? 'text-faint line-through' : 'text-primary'}>{label}</span>
                     <span className="text-muted">{v.verdict === 'approve' ? 'approved' : 'requested changes'}</span>
                     {rework && <Badge tone="neutral">for rev {submitted || current - 1} · no longer counts</Badge>}

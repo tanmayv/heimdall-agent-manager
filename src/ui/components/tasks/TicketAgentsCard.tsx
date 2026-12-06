@@ -91,7 +91,7 @@ export function TicketAgentsCard({
                 title={clickable ? `Open ${r.name}'s conversation` : r.state === 'not_running' ? 'Hub starts it when needed' : undefined}
                 className="flex min-h-11 w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left enabled:hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus disabled:cursor-default"
               >
-                <TicketAgentAvatar name={r.name} state={r.state} />
+                <TicketAgentAvatar name={r.name} state={r.state} instanceId={r.instanceId} agent={r.id !== 'user'} />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-body-sm font-semibold text-primary">{r.name}</span>
                   <span className="block truncate text-caption text-muted">{r.sub}</span>

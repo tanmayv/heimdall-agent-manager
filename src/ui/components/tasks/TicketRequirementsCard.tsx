@@ -136,7 +136,7 @@ export function TicketRequirementsCard({
             <ul className="flex flex-wrap gap-x-4 gap-y-1">
               {acks.map((a) => (
                 <li key={a.lease_id} className="inline-flex items-center gap-1.5 text-body-sm">
-                  <TicketAgentAvatar name={names.instance(a.holder_instance_id) || 'Agent'} state={a.pending ? 'working' : 'idle'} />
+                  <TicketAgentAvatar name={names.instance(a.holder_instance_id) || 'Agent'} state={a.pending ? 'working' : 'idle'} instanceId={a.holder_instance_id || ''} agent />
                   <span className="text-primary">{names.instance(a.holder_instance_id) || 'Agent'}</span>
                   <Badge tone={a.pending ? 'info' : 'success'}>{a.pending ? 'Notified · reads at next step' : 'Read'}</Badge>
                 </li>

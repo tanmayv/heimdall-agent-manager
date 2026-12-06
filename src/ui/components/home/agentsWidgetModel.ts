@@ -1,6 +1,6 @@
 /**
  * The Home Agents widget's rules: which running agents show, what state each is
- * in, its avatar and its context reading. Pure (tests/ui_agents_widget_test.ts).
+ * in and its context reading (the avatar is components/agents/pixelAvatars.ts). Pure (tests/ui_agents_widget_test.ts).
  *
  * Data: GET /agent-instances?runtime_status=running (the instance JSON carries the
  * provider, model, bridge, activity, current task and token usage) and the What
@@ -12,41 +12,6 @@ import { formatUptime, providerDisplayName } from '../agentSettings/RuntimeSecti
 export const AGENTS_PAGE_SIZE = 16;
 
 export type AgentTileState = 'working' | 'needs' | 'idle';
-
-/** One original pixel critter per provider (X body, O eye), 10x8. */
-export const AGENT_SPRITES = {
-  blob: ['..XXXXXX..', '.XXXXXXXX.', 'XXOXXXXOXX', 'XXXXXXXXXX', 'XXXXXXXXXX', '.XXXXXXXX.', '.X.X..X.X.', '..........'],
-  bot: ['....X.....', '...XXX....', '.XXXXXXXX.', '.XOXXXXOX.', '.XXXXXXXX.', '.XXXXXXXX.', '.XX.XX.XX.', '..X....X..'],
-  jelly: ['..XXXXXX..', '.XXXXXXXX.', 'XXOXXXXOXX', 'XXXXXXXXXX', 'X.X.XX.X.X', 'X.X.X..X.X', '..X....X..', '..........'],
-  ghost: ['..XXXXXX..', '.XXXXXXXX.', '.XOXXXXOX.', '.XXXXXXXX.', '.XXXXXXXX.', '.XXXXXXXX.', '.XX.XX.XX.', '.X..X..X..'],
-  owl: ['.X......X.', '.XXXXXXXX.', 'XXOXXXXOXX', 'XXXXXXXXXX', 'XXXXXXXXXX', '.XXXXXXXX.', '..XX..XX..', '..........'],
-  frog: ['.XX....XX.', 'XOX....XOX', 'XXXXXXXXXX', 'XXXXXXXXXX', '.XXXXXXXX.', '.XXXXXXXX.', 'X.X....X.X', '..........'],
-  cat: ['.X......X.', '.XX....XX.', '.XXXXXXXX.', '.XOXXXXOX.', '.XXXXXXXX.', '..XXXXXX..', '..X.XX.X..', '..........'],
-  slime: ['..........', '...XXXX...', '..XXXXXX..', '.XXOXXOXX.', '.XXXXXXXX.', 'XXXXXXXXXX', 'XXXXXXXXXX', '..........'],
-} as const;
-export type AgentSprite = keyof typeof AGENT_SPRITES;
-
-/** Avatar per provider: a creature and its colour. Unknown providers get the slime in grey. */
-const PROVIDER_AVATARS: Record<string, { sprite: AgentSprite; color: string }> = {
-  claude: { sprite: 'blob', color: '#e8875d' },
-  codex: { sprite: 'bot', color: '#5cc9b5' },
-  antigravity: { sprite: 'jelly', color: '#6aa7ff' },
-  gemini: { sprite: 'jelly', color: '#6aa7ff' },
-  kiro: { sprite: 'ghost', color: '#a990ff' },
-  pi: { sprite: 'owl', color: '#c7c7cc' },
-  opencode: { sprite: 'frog', color: '#7fd27a' },
-  copilot: { sprite: 'cat', color: '#e6a7d8' },
-};
-
-export function providerAvatar(provider: string): { sprite: AgentSprite; color: string } {
-  return PROVIDER_AVATARS[String(provider || '').toLowerCase()] || { sprite: 'slime', color: '#a3a3a9' };
-}
-
-export function spritePixels(sprite: AgentSprite, ch: 'X' | 'O'): { x: number; y: number }[] {
-  const out: { x: number; y: number }[] = [];
-  AGENT_SPRITES[sprite].forEach((row, y) => row.split('').forEach((c, x) => { if (c === ch) out.push({ x, y }); }));
-  return out;
-}
 
 export interface AttentionRef {
   agent_instance_id?: string;
@@ -82,8 +47,6 @@ export interface AgentTile {
   outputTokens: string;
   toolCalls: string;
   compactions: string;
-  sprite: AgentSprite;
-  color: string;
 }
 
 const WORKING = new Set(['active', 'busy', 'working']);
@@ -127,7 +90,6 @@ export function agentTile(instance: any, refs: readonly AttentionRef[], now: num
   const activity = String(instance?.activity_status || '').toLowerCase();
   const state: AgentTileState = needsYou(instance, refs) ? 'needs' : WORKING.has(activity) ? 'working' : 'idle';
   const provider = String(instance?.provider || '');
-  const avatar = providerAvatar(provider);
   const uptime = formatUptime(String(instance?.started_at || ''), now);
   return {
     id: String(instance?.agent_instance_id || ''),
@@ -149,8 +111,6 @@ export function agentTile(instance: any, refs: readonly AttentionRef[], now: num
     outputTokens: usage?.outputTokensTotal != null ? formatTokens(usage.outputTokensTotal) : '—',
     toolCalls: usage ? String(usage.toolCalls) : '—',
     compactions: usage ? String(usage.compactions) : '—',
-    sprite: avatar.sprite,
-    color: avatar.color,
   };
 }
 
