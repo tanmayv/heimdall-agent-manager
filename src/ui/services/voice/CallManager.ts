@@ -181,13 +181,6 @@ interface SpeakerCandidate {
   ended?: boolean;
   overlap?: { turn: Turn; samples: number };
 }
-interface ReplySegment {
-  revision: number;
-  text: string;
-  complete: boolean;
-  final: boolean;
-  sent: number;
-}
 interface Turn {
   id: string;
   seq: number;
@@ -199,9 +192,10 @@ interface Turn {
   heard: number;
   progress?: Pick<SpokenReply, 'chunks' | 'heard' | 'preview'>;
   replyIds: Set<string>;
-  segments: Map<number, ReplySegment>;
-  nextSegment: number;
-  segmentBoundaries: Set<number>;
+  /** Live revision of the first streamed segment; only that segment is spoken before the durable final. */
+  streamRevision?: number;
+  /** The first streamed segment closed: later live text waits for the durable final. */
+  streamClosed: boolean;
   cancelled: boolean;
   final: boolean;
   playbackDone: boolean;
@@ -216,13 +210,13 @@ function replyDebugFields(event: ReplyObservation, text: string): DebugFields {
 }
 
 function durableSuffix(turn: Turn, text: string, check?: (fields: DebugFields) => void): string | undefined {
-  const { raw, segmentBoundaries } = turn;
+  const { raw } = turn;
   const prefix = text.startsWith(raw);
   check?.({ check: 'durable_starts_with_streamed', streamed: raw, durable: text, result: prefix });
   if (prefix) return text.slice(raw.length);
 
   // Compare whitespace runs in place to keep the cut in the original durable
-  // text. Only the edges and known ACP boundaries may add or omit a whole run.
+  // text. Only the edges may add or omit a whole run.
   const space = /\s/;
   let streamed = 0;
   let durable = 0;
@@ -231,11 +225,7 @@ function durableSuffix(turn: Turn, text: string, check?: (fields: DebugFields) =
   while (streamed < raw.length) {
     const start = streamed;
     const durableStart = durable;
-    let atBoundary = segmentBoundaries.has(start);
-    while (streamed < raw.length && space.test(raw[streamed])) {
-      streamed++;
-      atBoundary ||= segmentBoundaries.has(streamed);
-    }
+    while (streamed < raw.length && space.test(raw[streamed])) streamed++;
     while (durable < text.length && space.test(text[durable])) durable++;
     if ((start === streamed) !== (durableStart === durable) && start !== 0) {
       if (streamed === raw.length) {
@@ -247,7 +237,7 @@ function durableSuffix(turn: Turn, text: string, check?: (fields: DebugFields) =
         if (tail && !/^\p{P}/u.test(tail)) { traceOverlap?.(false, 'missing punctuation'); return undefined; }
         if (/^[-‐‑'’\p{Pc}][\p{L}\p{M}\p{N}]/u.test(tail) &&
             /[\p{L}\p{M}\p{N}]$/u.test(raw.slice(0, start))) { traceOverlap?.(false, 'in-word joiner'); return undefined; }
-      } else if (!atBoundary) { traceOverlap?.(false, 'whitespace outside a segment boundary'); return undefined; }
+      } else { traceOverlap?.(false, 'whitespace mismatch'); return undefined; }
     }
     if (streamed === raw.length) break;
     if (raw[streamed] !== text[durable]) { traceOverlap?.(false, 'different character'); return undefined; }
@@ -1728,16 +1718,10 @@ export class CallManager {
         this.showSpokenReply(r, turn);
         const suffix = durableSuffix(turn, text, r.debug ? fields => r.debug?.add('consistency_check', fields, turn) : undefined);
         r.debug?.add('consistency_check', { check: 'durable_suffix', streamed: turn.raw, durable: text,
-          result: suffix !== undefined, suffix, segmentBoundaries: [...turn.segmentBoundaries] }, turn);
-        turn.segments.clear();
-        if (suffix !== undefined) {
-          this.sendText(r, turn, suffix, true);
-        } else {
-          // Without a stable overlap we cannot splice the new text into
-          // already-played speech. Leave the authoritative reply in chat.
-          this.error(r, 'reply_final_mismatch', 'The final reply differed from the streamed text. Read the complete reply in chat.');
-          this.sendText(r, turn, '', true);
-        }
+          result: suffix !== undefined, suffix }, turn);
+        // A final that continues the spoken text adds only the rest. Otherwise
+        // (e.g. it holds only a later piece of the turn) speak all of it.
+        this.sendText(r, turn, suffix ?? (turn.raw && !/\s$/.test(turn.raw) ? ` ${text}` : text), true);
         this.finishReply(r, event.messageId, turn.inputs);
       }
     }).catch(cause => {
@@ -1821,38 +1805,20 @@ export class CallManager {
   }
 
   private streamSegment(r: Run, turn: Turn, index: number, event: ReplyObservation, text: string) {
-    const inOrder = Number.isSafeInteger(index) && index >= turn.nextSegment;
-    r.debug?.add('consistency_check', { check: 'segment_order', index, nextSegment: turn.nextSegment, result: inOrder }, turn);
-    if (!inOrder) return;
-    const old = turn.segments.get(index);
+    // Speak only the first streamed piece (segment 0 and its growing revisions)
+    // for low latency. Later pieces wait for the durable final reply.
     const revision = event.revision ?? 0;
-    if (old) {
-      const newer = revision > old.revision;
-      const prefix = newer && text.startsWith(old.text);
-      r.debug?.add('consistency_check', { check: 'segment_revision', index, revision, previousRevision: old.revision, result: newer }, turn);
-      if (newer) r.debug?.add('consistency_check', { check: 'segment_starts_with', index, previous: old.text, text, result: prefix }, turn);
-      if (!prefix) return;
-    }
-    turn.segments.set(index, { revision, text, sent: old?.sent ?? 0,
-      complete: Boolean(event.segmentComplete), final: event.final });
-
+    const speak = index === 0 && !turn.streamClosed &&
+      (turn.streamRevision === undefined || revision > turn.streamRevision) && text.startsWith(turn.raw);
+    r.debug?.add('consistency_check', { check: 'first_segment', index, revision,
+      previousRevision: turn.streamRevision, closed: turn.streamClosed, result: speak }, turn);
+    if (!speak) return;
+    turn.streamRevision = revision;
+    turn.streamClosed = Boolean(event.segmentComplete || event.final);
     turn.replyIds.add(event.messageId);
     this.showSpokenReply(r, turn);
-
-    // The bridge can move a superseding snapshot behind newer segments.
-    // Only a closed segment makes it safe to send the next one's text.
-    for (let segment = turn.segments.get(turn.nextSegment); segment; segment = turn.segments.get(turn.nextSegment)) {
-      this.sendText(r, turn, segment.text.slice(segment.sent), segment.final);
-      segment.sent = segment.text.length;
-      if (segment.final) {
-        turn.segments.clear();
-        for (const id of turn.inputs) this.remember(r.finalized, id);
-        return;
-      }
-      if (!segment.complete) return;
-      turn.segments.delete(turn.nextSegment++);
-      turn.segmentBoundaries.add(turn.raw.length);
-    }
+    this.sendText(r, turn, text.slice(turn.raw.length), event.final);
+    if (event.final) for (const id of turn.inputs) this.remember(r.finalized, id);
   }
   private skipInterrupted(r: Run, event: ReplyObservation): boolean {
     const heard = event.inputIds.map(input => r.interrupted.get(input)).find(value => value !== undefined);
@@ -1899,8 +1865,7 @@ export class CallManager {
     clearTimeout(r.statusTimer);
     r.segment = undefined;
     const turn: Turn = r.turn = { id: id(), seq: ++r.turnSeq, inputs: new Set(inputs), acpTurnId, replyId, status, raw: '', heard: 0,
-      cancelled: false, final: false, playbackDone: false, audioBytes: 0, replyIds: new Set([replyId]), segments: new Map(),
-      nextSegment: 0, segmentBoundaries: new Set() };
+      cancelled: false, final: false, playbackDone: false, audioBytes: 0, replyIds: new Set([replyId]), streamClosed: false };
     this.log(r, 'log', 'playback.turn_start', { status });
     return turn;
   }

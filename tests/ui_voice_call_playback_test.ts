@@ -391,7 +391,7 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   const first = 'Build is green.';
   f.acknowledge('first');
   f.observe(first + ' ', ['first'], { messageId: 'reply-first', turnId: 'acp:first:s0', revision: 1, segmentComplete: true });
-  f.observe(first + ' Check the logs.', ['first'], { messageId: 'reply-second', turnId: 'acp:first:s1', revision: 1, final: true });
+  f.observe(first + ' Check the logs.', ['first'], { messageId: 'reply-second', final: true });
   await setImmediate();
   const { turn_id, turn_seq } = f.tts()[0];
   const play = (segment_id: string, text: string, audio = true) => {
@@ -415,7 +415,8 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   assert.equal(f.manager.snapshot(), call, 'progress does not rerender other call consumers');
   assert.ok(notifications.includes(1));
   const replacement = await f.manager.typed('chat');
-  assert.equal(replacement?.heard_until, (first + ' ' + first).length, 'existing interrupt metadata is unchanged');
+  // The reply text holds the sentence once (the durable final adds only the suffix), so the repeated relay chunk cannot advance past it.
+  assert.equal(replacement?.heard_until, first.length, 'existing interrupt metadata is unchanged');
   assert.equal(current(), undefined);
 
   f.manager.register('chat', replacement!, 'second');
@@ -457,7 +458,7 @@ test('hanging up during a voice reply clears pending playback progress', async t
 });
 
 for (const debug of [false, true]) {
-  test('voice debug opt-in captures a mismatch without changing speech, enabled=' + debug, async t => {
+  test('voice debug opt-in records a non-matching final without logging reply text, enabled=' + debug, async t => {
     const logs: string[] = [];
     t.mock.method(console, 'log', (line: string) => logs.push(line));
     t.mock.method(console, 'warn', (line: string) => logs.push(line));
@@ -471,8 +472,8 @@ for (const debug of [false, true]) {
     const [{ turn_id, turn_seq }] = f.tts();
     f.control({ type: 'debug.tts', stage: 'filter_before', text: 'Hidden code', turn_id, turn_seq });
     f.control({ type: 'debug.tts', stage: 'filter_after', text: '', turn_id, turn_seq });
-    assert.deepEqual(f.tts().map(({ text, final }) => [text, final]), [['The check passed ', false], ['', true]]);
-    assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+    assert.deepEqual(f.tts().map(({ text, final }) => [text, final]), [['The check passed ', false], ['The check failed.', true]]);
+    assert.equal(f.manager.snapshot().error, undefined);
     f.manager.hangup();
     const report = f.manager.snapshot().debugReport;
     assert.doesNotMatch(logs.join('\n'), /The check passed|The check failed|Hidden code/);
@@ -483,8 +484,8 @@ for (const debug of [false, true]) {
     const comparison = report.entries.find(entry => entry.fields.check === 'durable_suffix');
     assert.equal(comparison?.turnId, turn_id);
     assert.deepEqual(comparison?.fields, { check: 'durable_suffix', streamed: 'The check passed ',
-      durable: 'The check failed.', result: false, suffix: undefined, segmentBoundaries: [] });
-    assert.ok(report.entries.some(entry => entry.kind === 'error' && entry.fields.code === 'reply_final_mismatch'));
+      durable: 'The check failed.', result: false, suffix: undefined });
+    assert.ok(!report.entries.some(entry => entry.kind === 'error'));
     assert.ok(report.entries.some(entry => entry.kind === 'reply_observation' && entry.fields.acpTurnId === 'acp:s0' && entry.fields.revision === 1));
     assert.ok(report.entries.some(entry => entry.kind === 'tts_provider' && entry.fields.stage === 'filter_after' && entry.fields.text === ''));
   });
@@ -947,7 +948,7 @@ function liveAssistantReply(t, f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
-test('a tool-separated reply still speaks in order when the later snapshot arrives first', async t => {
+test('a tool-separated reply speaks the first piece live and the rest from the durable final', async t => {
   const f = await fixture(t);
   const live = liveAssistantReply(t, f);
   f.acknowledge('spoken');
@@ -963,12 +964,11 @@ test('a tool-separated reply still speaks in order when the later snapshot arriv
   f.observe(final, ['spoken'], { final: true });
   await setImmediate();
 
-  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.equal(f.manager.snapshot().error, undefined);
   assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
     { text: 'Checking. ', final: false },
     { text: 'Thanks for waiting. ', final: false },
-    { text: 'The checks passed. ', final: false },
-    { text: 'There are no warnings.', final: true },
+    { text: 'The checks passed. There are no warnings.', final: true },
   ]);
   assert.equal(new Set(f.tts().map(item => item.turn_id)).size, 1);
 });
@@ -998,13 +998,13 @@ test('the durable reply fills a missing live revision without replaying the pref
   f.observe('Checking. All done. Nothing failed.', ['spoken'], { final: true });
   live('Checking. All done. ', 2, false, 'complete');
   await setImmediate();
-  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.equal(f.manager.snapshot().error, undefined);
   assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
     { text: 'Checking. ', final: false }, { text: 'All done. Nothing failed.', final: true },
   ]);
 });
 
-test('the durable suffix is spoken once despite whitespace changes at segment boundaries', async t => {
+test('the durable suffix is spoken once despite whitespace changes at the streamed edge', async t => {
   const f = await fixture(t);
   const live = liveAssistantReply(t, f);
   f.acknowledge('spoken');
@@ -1012,11 +1012,10 @@ test('the durable suffix is spoken once despite whitespace changes at segment bo
   live('All  clear. ', 1, true);
   f.observe('I checked.\n\nAll clear. One optional update remains.', ['spoken'], { final: true });
   await setImmediate();
-  assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.equal(f.manager.snapshot().error, undefined);
   assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
     { text: '  I checked.', final: false },
-    { text: 'All  clear. ', final: false },
-    { text: 'One optional update remains.', final: true },
+    { text: '\n\nAll clear. One optional update remains.', final: true },
   ]);
 });
 
@@ -1037,7 +1036,7 @@ for (const [boundary, prefix, suffix] of [
     f.observe(final, ['spoken'], { final: true });
     f.observe(final, ['spoken'], { final: true });
     await setImmediate();
-    assert.doesNotMatch(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+    assert.equal(f.manager.snapshot().error, undefined);
     assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
       { text: streamed, final: false }, { text: suffix, final: true },
     ]);
@@ -1051,20 +1050,21 @@ for (const final of [
   'The check passed‑off as genuine.',
   'The check passed’s spelling was different.',
 ]) {
-  test('a rewritten durable reply falls back to chat without divergent speech: ' + final, async t => {
+  test('a rewritten durable reply is spoken in full after the streamed piece: ' + final, async t => {
     const f = await fixture(t);
     f.acknowledge('spoken');
     f.observe('The check passed ', ['spoken'], { turnId: 'acp', revision: 1 });
     f.observe(final, ['spoken'], { final: true });
     await setImmediate();
-    assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+    assert.equal(f.manager.snapshot().error, undefined);
     assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
-      { text: 'The check passed ', final: false }, { text: '', final: true },
+      { text: 'The check passed ', final: false }, { text: final, final: true },
     ]);
+    assert.equal(f.manager.snapshot().active?.state, 'listening');
   });
 }
 
-test('closing a segment without a turn stop does not make a rewritten suffix safe to speak', async t => {
+test('a rewritten durable reply after a closed first segment is spoken in full', async t => {
   const f = await fixture(t);
   const live = liveAssistantReply(t, f);
   f.acknowledge('spoken');
@@ -1072,9 +1072,9 @@ test('closing a segment without a turn stop does not make a rewritten suffix saf
   live('The check passed ', 2, false, 'complete');
   f.observe('The check passed-off as genuine.', ['spoken'], { final: true });
   await setImmediate();
-  assert.match(f.manager.snapshot().error?.text ?? '', /The final reply differed/);
+  assert.equal(f.manager.snapshot().error, undefined);
   assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
-    { text: 'The check passed ', final: false }, { text: '', final: true },
+    { text: 'The check passed ', final: false }, { text: 'The check passed-off as genuine.', final: true },
   ]);
 });
 
@@ -1096,7 +1096,7 @@ for (const pendingReceipt of [false, true]) {
   });
 }
 
-test('segments from one batched ACP turn share a TTS sequence before its durable reply', async t => {
+test('a batched ACP turn speaks its first segment, then the durable suffix, in one TTS sequence', async t => {
   const f = await fixture(t);
   f.acknowledge('one');
   f.acknowledge('two');
@@ -1108,8 +1108,54 @@ test('segments from one batched ACP turn share a TTS sequence before its durable
   const sent = f.tts();
   assert.equal(new Set(sent.map(item => item.turn_id)).size, 1);
   assert.deepEqual(sent.map(({ text, final }) => ({ text, final })), [
-    { text: 'First segment. ', final: false }, { text: 'Second segment.', final: false }, { text: '', final: true },
+    { text: 'First segment. ', final: false }, { text: 'Second segment.', final: true },
   ]);
+  assert.equal(f.manager.snapshot().active?.state, 'listening');
+});
+
+test('one streamed piece then a matching final speaks only the unspoken suffix', async t => {
+  const f = await fixture(t);
+  f.acknowledge('spoken');
+  f.observe('Working on it.', ['spoken'], { turnId: 'acp', revision: 1 });
+  f.observe('Working on it. ', ['spoken'], { turnId: 'acp', revision: 2, segmentComplete: true });
+  await setImmediate();
+  f.observe('Working on it. Done, all tests pass.', ['spoken'], { final: true });
+  await setImmediate();
+  assert.equal(f.manager.snapshot().error, undefined);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'Working on it.', final: false }, { text: ' ', final: false }, { text: 'Done, all tests pass.', final: true },
+  ]);
+  assert.equal(new Set(f.tts().map(item => item.turn_id)).size, 1);
+  assert.equal(f.manager.snapshot().active?.state, 'listening');
+});
+
+test('several streamed pieces then a non-matching final speak the first piece and the whole final', async t => {
+  const f = await fixture(t);
+  f.acknowledge('spoken');
+  f.observe('Let me check.', ['spoken'], { turnId: 'acp', revision: 1, segmentComplete: true });
+  f.observe('Looking at the logs.', ['spoken'], { turnId: 'acp:s1', messageId: 'tail-1', revision: 1, segmentComplete: true });
+  f.observe('Found it.', ['spoken'], { turnId: 'acp:s2', messageId: 'tail-2', revision: 1, segmentComplete: true, final: true });
+  await setImmediate();
+  // Later pieces are neither spoken nor allowed to finish the turn.
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [{ text: 'Let me check.', final: false }]);
+  assert.notEqual(f.manager.snapshot().active?.state, 'listening');
+  f.observe('Found it. The cache was stale.', ['spoken'], { messageId: 'tail-2', final: true });
+  await setImmediate();
+  assert.equal(f.manager.snapshot().error, undefined);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [
+    { text: 'Let me check.', final: false }, { text: ' Found it. The cache was stale.', final: true },
+  ]);
+  assert.equal(new Set(f.tts().map(item => item.turn_id)).size, 1);
+  assert.equal(f.manager.snapshot().active?.state, 'listening');
+});
+
+test('a final reply with no streamed output is spoken in full', async t => {
+  const f = await fixture(t);
+  f.acknowledge('spoken');
+  f.observe('All done. Nothing failed.', ['spoken'], { final: true });
+  await setImmediate();
+  assert.equal(f.manager.snapshot().error, undefined);
+  assert.deepEqual(f.tts().map(({ text, final }) => ({ text, final })), [{ text: 'All done. Nothing failed.', final: true }]);
   assert.equal(f.manager.snapshot().active?.state, 'listening');
 });
 
