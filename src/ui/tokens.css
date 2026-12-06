@@ -24,36 +24,38 @@
    * ---------------------------------------------------------------- */
   --color-backdrop: rgb(0 0 0 / 0.55);
   --color-scrim: rgb(0 0 0 / 0.6);
-  --color-canvas: #0f0f0f;
-  --color-surface: #191919;
-  --color-surface-raised: #1f1f1f;
+  --color-canvas: #0d0d0e;
+  --color-surface: #151516;
+  --color-surface-raised: #1b1b1d;
   --color-surface-overlay: var(--color-surface);
 
-  --color-border-subtle: #303030;
-  --color-border-strong: #3b3b3b;
+  --color-border-subtle: #26262a;
+  --color-border-strong: #34343a;
 
-  --color-text-primary: #efefef;
-  --color-text-muted: #9c9c9c;
-  --color-text-faint: #8a8a8a;
+  --color-text-primary: #ececee;
+  --color-text-muted: #a3a3a9;
+  --color-text-faint: #85858c;
 
   /* Accent decision (02-tokens.md §1): the declared brand accent / focus color.
    * Gold, shared with the Heimdall landing page and docs site, so the product
    * and the marketing surfaces read as one brand. */
   /* Accent = the Ninjy logo gold (design system `accent` / `brand-gold`). */
-  --color-accent: #e8ba5a;
-  --color-accent-fg: #121212;
+  --color-accent: #f4b740;
+  --color-accent-fg: #141414;
 
-  --color-success: #9dcd6a;
-  --color-warning: #f28c4f;
-  --color-danger: #ef8a80;
+  --color-success: #5cc97b;
+  --color-warning: #ff8f57;
+  --color-danger: #ff7070;
   /* Info stays blue and is NOT tied to the accent. Gold sits at the same
    * luminance as the amber warning (1.02 contrast between them), so a gold
    * `info` would be near-indistinguishable from `warning` at a glance and for
    * colour-vision deficiency. Branding is gold; status language is unchanged. */
-  --color-info: #7cceff;
+  --color-info: #5ab0ff;
+  /* In review: a ticket waiting on reviewers, kept apart from running (info). */
+  --color-review: #a990ff;
 
   /* Activity uses one info-hue ramp; status colors remain reserved for status. */
-  --color-activity-0: #252525;
+  --color-activity-0: #232326;
   --color-activity-1: #334650;
   --color-activity-2: #46687d;
   --color-activity-3: #5c92b3;
@@ -68,6 +70,7 @@
   --color-success-soft: color-mix(in oklab, var(--color-success), transparent 86%);
   --color-warning-soft: color-mix(in oklab, var(--color-warning), transparent 86%);
   --color-danger-soft: color-mix(in oklab, var(--color-danger), transparent 86%);
+  --color-review-soft: color-mix(in oklab, var(--color-review), transparent 86%);
   /* Accent tint: the "needs you" card surface (ticket board). */
   --color-accent-soft: color-mix(in oklab, var(--color-accent), transparent 90%);
 
@@ -245,21 +248,23 @@
 
 [data-theme="default-dark"] {
   color-scheme: dark;
-  --color-canvas: #0f0f0f;
-  --color-surface: #191919;
-  --color-surface-raised: #1f1f1f;
+  --color-canvas: #0d0d0e;
+  --color-surface: #151516;
+  --color-surface-raised: #1b1b1d;
   --color-surface-overlay: var(--color-surface);
-  --color-border-subtle: #303030;
-  --color-border-strong: #3b3b3b;
-  --color-text-primary: #efefef;
-  --color-text-muted: #9c9c9c;
-  --color-text-faint: #8a8a8a;
-  --color-accent: #e8ba5a;
-  --color-accent-fg: #121212;
-  --color-success: #9dcd6a;
-  --color-warning: #f28c4f;
-  --color-danger: #ef8a80;
-  --color-info: #7cceff;
+  --color-border-subtle: #26262a;
+  --color-border-strong: #34343a;
+  --color-text-primary: #ececee;
+  --color-text-muted: #a3a3a9;
+  --color-text-faint: #85858c;
+  --color-accent: #f4b740;
+  --color-accent-fg: #141414;
+  --color-success: #5cc97b;
+  --color-warning: #ff8f57;
+  --color-danger: #ff7070;
+  --color-info: #5ab0ff;
+  /* In review: a ticket waiting on reviewers, kept apart from running (info). */
+  --color-review: #a990ff;
 
   --color-focus-ring: var(--color-accent);
   --color-neutral-soft: color-mix(in oklab, var(--color-text-primary), transparent 92%);
@@ -267,6 +272,7 @@
   --color-success-soft: color-mix(in oklab, var(--color-success), transparent 86%);
   --color-warning-soft: color-mix(in oklab, var(--color-warning), transparent 86%);
   --color-danger-soft: color-mix(in oklab, var(--color-danger), transparent 86%);
+  --color-review-soft: color-mix(in oklab, var(--color-review), transparent 86%);
 }
 
 [data-theme="catppuccin-mocha"] {
