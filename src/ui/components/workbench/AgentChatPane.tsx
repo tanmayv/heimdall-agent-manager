@@ -3114,7 +3114,7 @@ export function AgentChatPane({
                 chainPanelOpen && !isMobile ? 'bg-neutral-soft text-primary' : 'text-muted hover:bg-neutral-soft hover:text-primary'
               }`}
             >
-              <Icon name="activity" size={isMobile ? 20 : 17} />
+              <Icon name="activity" size={isMobile ? 20 : 17} className={chainPanel.badge?.tone === 'attention' ? 'chain-overview-pulse text-accent' : undefined} />
               <OverviewBadgeDot badge={chainPanel.badge} />
             </button>
           ) : null}
