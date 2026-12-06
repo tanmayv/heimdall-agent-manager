@@ -41,12 +41,13 @@ export function StepHeading({ eyebrow, title, children }: { eyebrow: string; tit
   );
 }
 
-export function MachineSteps({ manager, step, onStep, onConnected, onContinue, showOperationFeedback = true }: {
+export function MachineSteps({ manager, step, onStep, onConnected, onContinue, onUpdate, showOperationFeedback = true }: {
   manager: DesktopBridgeManagerApi;
   step: SetupStep;
   onStep: (step: SetupStep) => void;
   onConnected: (bridgeId: string) => void;
   onContinue?: () => void;
+  onUpdate?: (bridgeId: string) => void;
   showOperationFeedback?: boolean;
 }) {
   const detection = useThisMachineBridge(manager);
@@ -72,6 +73,7 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, s
   }, [detection.phase, status, session.operation, session.wizard.failedStep, session.wizard.cancelled]);
   const checks = detection.phase === 'present' || detection.phase === 'absent' ? 3 : 1;
   const otherAccounts = detection.otherAccounts;
+  const matchedRow = bridges.find((b: any) => String(b.bridge_id || b.id || '') === String(status?.bridge_id || ''));
   const run = async (kind: 'setup' | 'update' | 'uninstall') => {
     if (!config || (detection.phase !== 'present' && detection.phase !== 'absent')) return;
     setError('');
@@ -82,8 +84,17 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, s
       if (failure) setError(failure);
       return;
     }
+    if (kind === 'update' && onUpdate && status?.bridge_id) {
+      onUpdate(String(status.bridge_id));
+      return;
+    }
     const target = { hub: config.hubUrl, profile: String(status?.profile || '') };
-    const failure = await runDesktopBridgeOperation(manager, kind, target, kind === 'uninstall' ? { purge: false } : {});
+    const options = kind === 'uninstall'
+      ? { purge: false }
+      : kind === 'update' && matchedRow?.latest_version
+        ? { version: String(matchedRow.latest_version) }
+        : {};
+    const failure = await runDesktopBridgeOperation(manager, kind, target, options);
     if (failure) setError(failure);
   };
 
@@ -118,11 +129,11 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, s
   }
 
   if (step === 'machine') {
-    const row = bridges.find((b: any) => String(b.bridge_id || b.id || '') === String(status?.bridge_id || ''));
+    const row = matchedRow;
     const label = desktopBridgeStatusLabel(status);
     const busy = Boolean(session.operation || status?.busy);
     const updating = session.operation === 'update';
-    const hasUpdate = bridgeHasUpdate(row) && !updating;
+    const hasUpdate = bridgeHasUpdate(row, status?.version) && !updating;
     const version = formatBridgeVersion(row) || (status?.version ? `v${String(status.version).replace(/^v/, '')}` : '');
     return (
       <>

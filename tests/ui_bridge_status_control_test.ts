@@ -699,6 +699,115 @@ test('F27: a promoted release older than the bundled Bridge is never installed',
   assert.equal(bridgeManager.compareVersions('0.10.0', '0.9.9'), 1);
 });
 
+test('REQ-NODOWNGRADE-1: update never downgrades an installed Bridge when /releases/latest or bundled fallback lags before.version', { skip: process.platform !== 'linux' }, async (t) => {
+  const fixture = releaseFixture(t, 'v9.0.0');
+  const newerBundle = releaseFixture(t, 'v9.2.0');
+  const home = path.join(fixture.dir, 'home');
+  const installedBin = path.join(home, '.local', 'share', 'heimdall', 'bridges', 'heimdall-bridge-hub-example', 'bin', 'ham-bridge');
+  fs.mkdirSync(path.dirname(installedBin), { recursive: true });
+  fs.writeFileSync(installedBin, '#!/bin/sh\n', { mode: 0o755 });
+  t.mock.method(os, 'homedir', () => home);
+  const noBundle = path.join(fixture.dir, 'no-bundle');
+  process.env.HEIMDALL_BRIDGE_RESOURCES = noBundle;
+  process.env.HEIMDALL_BRIDGE_CACHE = path.join(fixture.dir, 'cache');
+  const prevOverride = process.env.HEIMDALL_HAM_BRIDGE;
+  delete process.env.HEIMDALL_HAM_BRIDGE;
+  t.after(() => {
+    delete process.env.HEIMDALL_BRIDGE_RESOURCES;
+    delete process.env.HEIMDALL_BRIDGE_CACHE;
+    if (prevOverride !== undefined) process.env.HEIMDALL_HAM_BRIDGE = prevOverride;
+  });
+
+  // 1. End-to-end runOperation('update') with unbundled app: installed 9.1.0 > /releases/latest v9.0.0.
+  const spawned: string[][] = [];
+  t.mock.method(childProcess, 'spawn', (_cmd: string, args: string[]) => {
+    spawned.push(args);
+    const proc: any = new EventEmitter();
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    proc.pid = 91000 + spawned.length;
+    proc.exitCode = null;
+    proc.kill = () => true;
+    setImmediate(() => {
+      if (args[0] === 'status') {
+        proc.stdout.emit('data', line({ installed: true, state: 'connected', version: '9.1.0', bridge_id: 'brg_live' }));
+      }
+      proc.emit('close', 0);
+    });
+    return proc;
+  });
+  const fetched: string[] = [];
+  const olderLatestFetch = async (url: string) => {
+    fetched.push(url);
+    if (url.endsWith('/releases/latest')) return Response.json({ tag_name: 'v9.0.0', assets: [{ name: fixture.archive }, { name: 'SHA256SUMS' }] });
+    return new Response('', { status: 404 });
+  };
+  const events: any[] = [];
+  const refused = await bridgeManager.runOperation('update', HUB, (e: any) => events.push(e), { fetchImpl: olderLatestFetch });
+  assert.equal(refused.ok, false);
+  assert.match(refused.error || '', /v9\.1\.0.*newer than.*v9\.0\.0.*refusing to downgrade/);
+  assert.deepEqual(fetched.filter((u) => !u.endsWith('/releases/latest')), [], 'older archive is never downloaded');
+  assert.equal(spawned.some((args) => args[0] === 'update'), false, 'ham-bridge update is never invoked');
+
+  // 2. Older bundled fallback (v9.0.0) is ALSO refused when installedVersion is 9.1.0 (both online-older and offline).
+  const oldResources = path.join(fixture.dir, 'old-resources');
+  fs.mkdirSync(oldResources);
+  const bundledName = `heimdall-local-${fixture.target}.tar.gz`;
+  fs.copyFileSync(path.join(fixture.dir, fixture.archive), path.join(oldResources, bundledName));
+  fs.writeFileSync(path.join(oldResources, 'SHA256SUMS'), fixture.sums.replace(fixture.archive, bundledName));
+  fs.writeFileSync(path.join(oldResources, 'METADATA.json'), '{"version":"v9.0.0"}');
+  process.env.HEIMDALL_BRIDGE_RESOURCES = oldResources;
+  await assert.rejects(
+    bridgeManager.prepareBinary(() => undefined, () => undefined, { fetchImpl: olderLatestFetch, installedVersion: '9.1.0' }),
+    /v9\.1\.0.*newer than.*v9\.0\.0.*refusing to downgrade/,
+  );
+  await assert.rejects(
+    bridgeManager.prepareBinary(() => undefined, () => undefined, { fetchImpl: async () => { throw new Error('offline'); }, installedVersion: '9.1.0' }),
+    /bundled Bridge v9\.0\.0 is older than installed v9\.1\.0; refusing to downgrade/,
+  );
+
+  // 3. Newer bundled fallback (v9.2.0 >= installed 9.1.0) still succeeds when /releases/latest lags at v9.0.0.
+  t.mock.restoreAll();
+  const newResources = path.join(fixture.dir, 'new-resources');
+  fs.mkdirSync(newResources);
+  fs.copyFileSync(path.join(newerBundle.dir, newerBundle.archive), path.join(newResources, bundledName));
+  fs.writeFileSync(path.join(newResources, 'SHA256SUMS'), newerBundle.sums.replace(newerBundle.archive, bundledName));
+  fs.writeFileSync(path.join(newResources, 'METADATA.json'), '{"version":"v9.2.0"}');
+  process.env.HEIMDALL_BRIDGE_RESOURCES = newResources;
+  const upgradedFromBundle = await bridgeManager.prepareBinary(() => undefined, () => undefined, { fetchImpl: olderLatestFetch, installedVersion: '9.1.0' });
+  assert.equal(upgradedFromBundle.source, 'bundled');
+  assert.equal(upgradedFromBundle.version, '9.2.0');
+
+  // 4. Explicit target version ('9.2.0' without leading 'v') normalizes to 'v9.2.0', skips /releases/latest, and enforces the floor.
+  assert.equal(bridgeManager.normalizeReleaseTag('9.2.0'), 'v9.2.0');
+  assert.equal(bridgeManager.normalizeReleaseTag('v9.2.0-rc.1'), 'v9.2.0-rc.1');
+  assert.throws(() => bridgeManager.normalizeReleaseTag('../evil'), /Invalid Bridge release version/);
+  const explicitUrls: string[] = [];
+  await assert.rejects(
+    bridgeManager.prepareBinary(() => undefined, () => undefined, {
+      version: '9.0.0',
+      installedVersion: '9.1.0',
+      fetchImpl: async (url: string) => { explicitUrls.push(url); return new Response('', { status: 404 }); },
+    }),
+    /Installed Bridge v9\.1\.0 is newer than v9\.0\.0; refusing to downgrade/,
+  );
+  assert.deepEqual(explicitUrls, [], 'downgrade version is rejected before any network call');
+  const explicitPrepared = await bridgeManager.prepareBinary(() => undefined, () => undefined, {
+    version: '9.2.0',
+    installedVersion: '9.1.0',
+    fetchImpl: async (url: string) => {
+      explicitUrls.push(url);
+      if (url.endsWith('/v9.2.0/SHA256SUMS')) return new Response(newerBundle.sums);
+      if (url.endsWith(`/v9.2.0/${newerBundle.archive}`)) return new Response(newerBundle.bytes);
+      return new Response('', { status: 404 });
+    },
+  });
+  assert.equal(explicitPrepared.source, 'release');
+  assert.equal(explicitPrepared.version, '9.2.0');
+  assert.equal(explicitUrls.some((u) => u.endsWith('/releases/latest')), false, 'explicit version skips /releases/latest');
+  assert.match(mainSource, /version:\s*operation === 'update' && typeof options\?\.version === 'string' \? options\.version : ''/);
+});
+
 test('REQ-ENR-12: the wizard shows automatic recovery inline and offers Retry only once it is exhausted', () => {
   assert.equal(wizardStepFor('ports'), 'install');
   assert.equal(wizardStepFor('extensions'), 'providers');
