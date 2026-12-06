@@ -55,6 +55,7 @@ expected_identifier() {
     ham-pty-host) echo works.earendil.heimdall.pty-host ;;
     ham-launcher) echo works.earendil.heimdall.launcher ;;
     ham-supervisor) echo works.earendil.heimdall.supervisor ;;
+    ham-embedding) echo works.earendil.heimdall.embedding ;;
     *) echo "works.earendil.heimdall.$(printf '%s' "$1" | tr -cs 'A-Za-z0-9.-' '-')" ;;
   esac
 }
@@ -82,11 +83,11 @@ for f in "$bin_dir"/*; do
   details="$("$codesign_bin" -d --verbose=4 "$f" 2>&1)" || die "$name: codesign -d failed: $details"
 
   authorities="$(printf '%s\n' "$details" | sed -n 's/^Authority=//p')"
-  printf '%s\n' "$authorities" | head -n 1 | grep -q '^Developer ID Application: ' \
+  [[ "${authorities%%$'\n'*}" == "Developer ID Application: "* ]] \
     || die "$name: leaf authority is not Developer ID Application"
-  printf '%s\n' "$authorities" | grep -qx 'Developer ID Certification Authority' \
+  grep -qx 'Developer ID Certification Authority' <<< "$authorities" \
     || die "$name: chain lacks Developer ID Certification Authority"
-  printf '%s\n' "$authorities" | grep -qx 'Apple Root CA' \
+  grep -qx 'Apple Root CA' <<< "$authorities" \
     || die "$name: chain lacks Apple Root CA"
 
   # CodeDirectory v=20500 size=... flags=0x10000(runtime) hashes=...
@@ -96,7 +97,7 @@ for f in "$bin_dir"/*; do
     *) die "$name: hardened runtime is not enabled (flags=${flags:-none})" ;;
   esac
 
-  printf '%s\n' "$details" | grep -q '^Timestamp=' \
+  grep -q '^Timestamp=' <<< "$details" \
     || die "$name: no secure timestamp (signed without --timestamp)"
 
   identifier="$(printf '%s\n' "$details" | sed -n 's/^Identifier=//p' | head -n 1)"
@@ -117,7 +118,7 @@ for f in "$bin_dir"/*; do
   fi
 
   entitlements="$("$codesign_bin" -d --entitlements - --xml "$f" 2>/dev/null || true)"
-  if printf '%s' "$entitlements" | grep -q 'com.apple.security.get-task-allow'; then
+  if [[ "$entitlements" == *com.apple.security.get-task-allow* ]]; then
     die "$name: carries the debug-only get-task-allow entitlement"
   fi
 

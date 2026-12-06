@@ -3,6 +3,9 @@
 // verified model and context, then the process exits before vault lock proceeds.
 // --serve-v1 keeps the verified model loaded for query embeddings until the
 // idle deadline expires, the Bridge closes its channel, or the process is killed.
+#if defined(__APPLE__)
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
 #include "llama.h"
 #include <chrono>
 #include <cmath>
@@ -10,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <sys/resource.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -18,9 +20,18 @@
 #include <cerrno>
 #include <cstring>
 #include <openssl/evp.h>
+#if defined(__linux__)
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#elif defined(__APPLE__)
+#include <sys/ptrace.h>
+#include <string>
+#else
+#error "ham-embedding requires Linux or macOS"
+#endif
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 static void *model_open(const char *path, int32_t dims) noexcept {
@@ -71,11 +82,20 @@ static int32_t normalize(const float *pooled, float *out, int32_t dims) {
     return 1;
 }
 
+static void wipe_bytes(void *data, size_t bytes) noexcept {
+    if (!bytes) return;
+#if defined(__APPLE__)
+    memset_s(data, bytes, 0, bytes);
+#else
+    explicit_bzero(data, bytes);
+#endif
+}
+
 // Own and wipe the buffers under this worker's control on every exit path.
 struct Wipe {
     void *data;
     size_t bytes;
-    ~Wipe() { if (bytes) explicit_bzero(data, bytes); }
+    ~Wipe() { wipe_bytes(data, bytes); }
 };
 
 static std::vector<llama_token> tokenize(llama_model *model, const char *text, size_t size) {
@@ -85,7 +105,7 @@ static std::vector<llama_token> tokenize(llama_model *model, const char *text, s
     if (count >= 0 || count < -512) return {};
     std::vector<llama_token> tokens(-count);
     if (llama_tokenize(vocab, text, size, tokens.data(), tokens.size(), true, false) != -count) {
-        explicit_bzero(tokens.data(), tokens.size() * sizeof(llama_token));
+        wipe_bytes(tokens.data(), tokens.size() * sizeof(llama_token));
         return {};
     }
     return tokens;
@@ -102,12 +122,21 @@ static int32_t infer(llama_model *model, llama_context *ctx, const char *text,
 
 struct ScopedBatch {
     llama_batch batch = llama_batch_init(512, 0, 1);
-    ~ScopedBatch() { llama_batch_free(batch); }
+    ~ScopedBatch() {
+        wipe_bytes(batch.token, batch.n_tokens * sizeof(llama_token));
+        llama_batch_free(batch);
+    }
 };
 
 static int infer_batch(llama_model *model, llama_context *ctx, const char *input,
                        size_t size, int32_t dims) {
-    struct Row { std::vector<llama_token> tokens; int seq = -1; };
+    struct Row {
+        std::vector<llama_token> tokens;
+        int seq = -1;
+        explicit Row(std::vector<llama_token> t) : tokens(std::move(t)) {}
+        Row(Row &&) = default;
+        ~Row() { wipe_bytes(tokens.data(), tokens.size() * sizeof(llama_token)); }
+    };
     std::vector<Row> rows;
     rows.reserve(64);
     for (size_t offset = 0; offset < size;) {
@@ -116,7 +145,7 @@ static int infer_batch(llama_model *model, llama_context *ctx, const char *input
         const auto length = size_t(p[0]) | (size_t(p[1]) << 8);
         offset += 2;
         if (length == 0 || length > size - offset) return 1;
-        rows.push_back({tokenize(model, input + offset, length)});
+        rows.emplace_back(tokenize(model, input + offset, length));
         offset += length;
     }
     ScopedBatch storage;
@@ -124,6 +153,7 @@ static int infer_batch(llama_model *model, llama_context *ctx, const char *input
     for (size_t begin = 0; begin < rows.size();) {
         size_t end = begin;
         int32_t seq = 0;
+        wipe_bytes(batch.token, batch.n_tokens * sizeof(llama_token));
         batch.n_tokens = 0;
         while (end < rows.size()) {
             auto &row = rows[end];
@@ -147,6 +177,7 @@ static int infer_batch(llama_model *model, llama_context *ctx, const char *input
         }
         for (auto i = begin; i < end; ++i) {
             float out[1024]{};
+            const Wipe wipe_out{out, sizeof(out)};
             const auto seq_id = rows[i].seq;
             if (seq_id >= 0 && !normalize(llama_get_embeddings_seq(ctx, seq_id), out, dims))
                 return 1;
@@ -164,10 +195,8 @@ struct ScopedFd {
     ~ScopedFd() { if (fd >= 0) close(fd); }
 };
 
-// Verify the exact bytes llama.cpp will map. The cache path can be renamed,
-// overwritten, or deleted between Bridge preparation and worker load. A
-// sealed anonymous fd freezes the hashed bytes and never becomes a disk file.
-static bool snapshot_weights(const char *path, int target, long size,
+// Hash the same bytes we copy, never the cache path llama.cpp would reopen.
+static bool copy_verified_weights(const char *path, int target, long size,
                              const char *expected) {
     ScopedFd src{open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
     struct stat st{};
@@ -200,8 +229,51 @@ static bool snapshot_weights(const char *path, int target, long size,
         actual[2*i] = hex[digest[i] >> 4];
         actual[2*i+1] = hex[digest[i] & 15];
     }
-    return std::strcmp(actual, expected) == 0 &&
-        fcntl(target, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
+    return std::strcmp(actual, expected) == 0;
+}
+
+static bool snapshot_weights(const char *path, long size, const char *expected,
+                             ScopedFd &snapshot) {
+#if defined(__linux__)
+    snapshot.fd = memfd_create("ham-embedding-weights", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    return snapshot.fd >= 0 && copy_verified_weights(path, snapshot.fd, size, expected) &&
+        fcntl(snapshot.fd, F_ADD_SEALS,
+              F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
+#else
+    const char *tmp = std::getenv("TMPDIR");
+    std::string dir = tmp && tmp[0] == '/' ? tmp : "/tmp";
+    dir += "/ham-embedding.XXXXXX";
+    std::string name = dir + "/weights";
+    if (!mkdtemp(dir.data())) return false; // mode 0700
+    std::memcpy(name.data(), dir.data(), dir.size());
+    ScopedFd writer{open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
+    if (writer.fd < 0) {
+        rmdir(dir.c_str());
+        return false;
+    }
+    // Darwin /dev/fd duplicates the supplied descriptor. Open a separate
+    // read-only descriptor, unlink the private name before writing anything,
+    // then let the writer close before the read-only fd goes to llama.cpp.
+    snapshot.fd = open(name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const bool unlinked = unlink(name.c_str()) == 0;
+    const bool removed = rmdir(dir.c_str()) == 0;
+    struct stat read_stat{}, write_stat{};
+    return snapshot.fd >= 0 && unlinked && removed &&
+        fstat(snapshot.fd, &read_stat) == 0 && fstat(writer.fd, &write_stat) == 0 &&
+        read_stat.st_dev == write_stat.st_dev && read_stat.st_ino == write_stat.st_ino &&
+        read_stat.st_nlink == 0 &&
+        copy_verified_weights(path, writer.fd, size, expected);
+#endif
+}
+
+static bool disable_dumps() {
+    const struct rlimit no_core = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &no_core) != 0) return false;
+#if defined(__linux__)
+    return prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
+#else
+    return ptrace(PT_DENY_ATTACH, 0, nullptr, 0) == 0;
+#endif
 }
 
 using QueryClock = std::chrono::steady_clock;
@@ -268,12 +340,15 @@ static int serve(llama_model *model, int32_t dims) {
 }
 
 int main(int argc, char **argv) try {
+    if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
+        if (std::puts("ham-embedding protocol=1 modes=single,--batch-v1,--serve-v1") == EOF)
+            return 1;
+        return std::fflush(stdout) == 0 ? 0 : 1;
+    }
     // Prevent a crash in the worker from dumping a plaintext prompt or vector.
-    const struct rlimit no_core = {0, 0};
     const bool batch = argc == 6 && std::strcmp(argv[5], "--batch-v1") == 0;
     const bool serving = argc == 6 && std::strcmp(argv[5], "--serve-v1") == 0;
-    if ((argc != 5 && !batch && !serving) || setrlimit(RLIMIT_CORE, &no_core) != 0 ||
-        prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return 1;
+    if ((argc != 5 && !batch && !serving) || !disable_dumps()) return 1;
     char *end = nullptr;
     const long dims = std::strtol(argv[2], &end, 10);
     if (*end || dims < 1 || dims > 1024) return 1;
@@ -281,16 +356,20 @@ int main(int argc, char **argv) try {
     const long bytes = std::strtol(argv[4], &end, 10);
     if (errno || *end || bytes < 1 || bytes > 512L * 1024 * 1024 || std::strlen(argv[3]) != 64)
         return 1;
-    ScopedFd snapshot{memfd_create("ham-embedding-weights", MFD_CLOEXEC | MFD_ALLOW_SEALING)};
-    if (snapshot.fd < 0 || !snapshot_weights(argv[1], snapshot.fd, bytes, argv[3]))
-        return 3;
+    ScopedFd snapshot{-1};
+    if (!snapshot_weights(argv[1], bytes, argv[3], snapshot)) return 3;
     char verified[64];
+#if defined(__linux__)
     std::snprintf(verified, sizeof(verified), "/proc/self/fd/%d", snapshot.fd);
+#else
+    std::snprintf(verified, sizeof(verified), "/dev/fd/%d", snapshot.fd);
+#endif
     std::unique_ptr<void, decltype(&model_close)> model(model_open(verified, dims), model_close);
     if (!model) return 1;
 
     if (serving) return serve(static_cast<llama_model *>(model.get()), dims);
     char input[4097];
+    const Wipe wipe_input{input, sizeof(input)};
     const size_t size = std::fread(input, 1, sizeof(input), stdin);
     if (std::ferror(stdin) || size == 0 || size == sizeof(input)) return 1;
     static_assert(sizeof(float) == 4, "Bridge worker protocol uses native float32");
@@ -299,6 +378,7 @@ int main(int argc, char **argv) try {
     if (!ctx) return 1;
     if (!batch) {
         float out[1024];
+        const Wipe wipe_out{out, sizeof(out)};
         const int result = infer(loaded, ctx.get(), input, size, out, dims);
         if (result != 1) return result == -1 ? 2 : 1;
         return std::fwrite(out, sizeof(float), dims, stdout) == static_cast<size_t>(dims)

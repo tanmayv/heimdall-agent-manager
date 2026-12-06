@@ -19,8 +19,21 @@ size, and SHA-256. Only a registry model can be selected. The configured model
 is downloaded over HTTPS only on first use, verified before publication to
 the local cache, and rechecked before use. The worker verifies the exact snapshot it maps, so replacing
 or deleting cached weights cannot make it report another model under the pin.
-The sealed snapshot is temporary and uses memory roughly equal to the GGUF
-size in addition to inference working memory.
+On Linux the snapshot is a sealed anonymous memory file. On macOS the worker
+unlinks a private temporary file before copying into it and closes the writer
+before loading through the read-only descriptor. Only public model weights
+are copied. The snapshot takes roughly the size of the GGUF in addition to
+inference working memory.
+
+The worker can report its protocol and supported modes without a model or any
+input. The output is one line on stdout:
+
+```text
+ham-embedding protocol=1 modes=single,--batch-v1,--serve-v1
+```
+
+`single` is the default one-shot mode with no mode argument. `--batch-v1`
+and `--serve-v1` are the framed batch and resident query modes.
 
 ## Linux runtime
 
@@ -48,9 +61,21 @@ The profile state directory is `<bridge data_dir>/bridge/<profile namespace>`.
 The helper and its public model cache are in its `embedding/` subdirectory.
 This keeps separate Bridge profiles independently configurable and leaves
 the existing static Linux Bridge build unchanged. The worker has no network API.
-macOS, Windows and Android/Termux retain their existing builds and use lexical
-search with no supported worker. Linux profiles without the worker behave the
-same way. Model weights are not shipped in Bridge release bundles.
+The macOS worker can be built from source, but the macOS Bridge still uses
+lexical search until worker integration lands. Windows, Android/Termux and
+Linux profiles without the worker also use lexical search. Model weights are
+not shipped in Bridge release bundles.
+
+To check a candidate worker against an existing Linux build with the pinned
+BGE-small GGUF, run the offline smoke and stream the 20 synthetic reference
+vectors through a pipe:
+
+```sh
+python3 tools/bridge_embedding/smoke.py "$candidate" "$model" 384
+set -o pipefail
+python3 tools/bridge_embedding/benchmark_query.py "$linux_reference" "$model" --emit-reference |
+  python3 tools/bridge_embedding/benchmark_query.py "$candidate" "$model" --compare-reference
+```
 
 Idle-only uses the Bridge's active or starting agent check. While busy, embeddings
 are skipped and retrieval can use lexical results. A missing or unavailable

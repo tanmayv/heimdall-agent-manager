@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'USAGE'
-usage: package-local-binary-tarball.sh <target> <version> <out-dir> <ham-bridge-out> <ham-ctl-out> [ham-pty-host-out [ham-launcher-out ham-supervisor-out]]
+usage: package-local-binary-tarball.sh <target> <version> <out-dir> <ham-bridge-out> <ham-ctl-out> [ham-pty-host-out [ham-launcher-out ham-supervisor-out [ham-embedding-out]]]
 
 Creates dist tarball: <out-dir>/heimdall-local-<target>.tar.gz
 Tarball root contains: bin/ham-bridge, bin/ham-ctl, share/heimdall/extensions/, README.md, LICENSE, METADATA.json
@@ -12,6 +12,8 @@ When the optional <ham-pty-host-out> is given, bin/ham-pty-host is also shipped
 When <ham-launcher-out> and <ham-supervisor-out> are given (T15, Phase 1), bin/ham-launcher
 and bin/ham-supervisor are shipped too. They are dormant: the service still runs
 bin/ham-bridge; Phase 2 makes the launcher the service entry point.
+When <ham-embedding-out> is given, Linux and macOS bundles also ship the CPU
+embedding worker, including both dispatcher variants on Linux amd64.
 USAGE
 }
 
@@ -20,7 +22,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   exit 0
 fi
 
-if [ "$#" -lt 5 ] || [ "$#" -gt 8 ] || [ "$#" -eq 7 ]; then
+if [ "$#" -lt 5 ] || [ "$#" -gt 9 ] || [ "$#" -eq 7 ]; then
   usage
   exit 2
 fi
@@ -33,8 +35,13 @@ ham_ctl_out="$5"
 ham_pty_host_out="${6:-}"
 ham_launcher_out="${7:-}"
 ham_supervisor_out="${8:-}"
+ham_embedding_out="${9:-}"
 if [ -n "$ham_launcher_out" ] && [ -z "$ham_pty_host_out" ]; then
   echo "ham-launcher/ham-supervisor need the ham-pty-host argument too" >&2
+  exit 2
+fi
+if [ "$#" -eq 9 ] && { [ -z "$ham_launcher_out" ] || [ -z "$ham_supervisor_out" ] || [ -z "$ham_embedding_out" ]; }; then
+  usage
   exit 2
 fi
 
@@ -45,6 +52,10 @@ case "$target" in
   darwin-arm64|darwin-amd64|linux-amd64|linux-arm64|termux-arm64) ;;
   *) echo "unsupported release target: $target" >&2; exit 2 ;;
 esac
+if [ "$target" = termux-arm64 ] && [ -n "$ham_embedding_out" ]; then
+  echo "ham-embedding is not supported in Termux bundles" >&2
+  exit 2
+fi
 
 for spec in \
   "$ham_bridge_out/bin/ham-bridge" \
@@ -110,6 +121,16 @@ if [ -n "$ham_launcher_out" ]; then
   install -m 0755 "$ham_supervisor_out/bin/ham-supervisor" "$stage/bin/ham-supervisor"
   engine_shipped=true
 fi
+embedding_bins=()
+if [ -n "$ham_embedding_out" ]; then
+  embedding_bins=(ham-embedding)
+  if [ "$target" = linux-amd64 ]; then
+    embedding_bins+=(ham-embedding-baseline ham-embedding-avx2)
+  fi
+  for name in "${embedding_bins[@]}"; do
+    install -m 0755 "$ham_embedding_out/bin/$name" "$stage/bin/$name"
+  done
+fi
 install -m 0644 README.md "$stage/README.md"
 install -m 0644 LICENSE "$stage/LICENSE"
 
@@ -129,14 +150,14 @@ install -m 0644 LICENSE "$stage/LICENSE"
 #     the OS's own -- any other dylib, or a /nix/store rpath, is a hard error.
 # Non-binary payloads (shell stubs, README) are skipped by magic bytes, so test
 # fixtures that stage #!/bin/sh stubs keep passing.
-DARWIN_SYSTEM_DYLIBS='/usr/lib/libSystem.B.dylib /usr/lib/libobjc.A.dylib /usr/lib/libiconv.2.dylib /usr/lib/libsqlite3.dylib'
+DARWIN_SYSTEM_DYLIBS='/usr/lib/libSystem.B.dylib /usr/lib/libobjc.A.dylib /usr/lib/libiconv.2.dylib /usr/lib/libsqlite3.dylib /usr/lib/libc++.1.dylib'
 # Frameworks the binaries use: the pinned libcurl (Security and CoreFoundation
 # for Apple SecTrust; CoreServices and SystemConfiguration for its macOS
 # resolver/proxy glue), the bridge keystore (Security, CoreFoundation) and
 # Odin's core library: core:sys/info -> core:sys/darwin/Foundation links Foundation
 # AND Cocoa (objc.odin), and core:sys/darwin can pull in CoreGraphics and System.
 # All are Apple-shipped frameworks on the sealed system volume.
-DARWIN_FRAMEWORKS='Cocoa CoreFoundation CoreGraphics CoreServices Foundation Security System SystemConfiguration'
+DARWIN_FRAMEWORKS='Accelerate Cocoa CoreFoundation CoreGraphics CoreServices Foundation Security System SystemConfiguration'
 
 file_magic() {
   od -A n -t x1 -N 4 "$1" 2>/dev/null | tr -d ' \n'
@@ -292,6 +313,7 @@ if [[ "$target" == darwin-* ]]; then
         ham-pty-host) identifier=works.earendil.heimdall.pty-host ;;
         ham-launcher) identifier=works.earendil.heimdall.launcher ;;
         ham-supervisor) identifier=works.earendil.heimdall.supervisor ;;
+        ham-embedding) identifier=works.earendil.heimdall.embedding ;;
         *) identifier="works.earendil.heimdall.$(basename "$staged" | tr -cs 'A-Za-z0-9.-' '-')" ;;
       esac
       codesign --force --sign "$signing_identity" --identifier "$identifier" --options runtime --timestamp "$staged"
@@ -316,6 +338,9 @@ elif [ "$ham_pty_host_shipped" = true ]; then
 else
   binaries_json='["ham-bridge", "ham-ctl"]'
 fi
+for name in ${embedding_bins[@]+"${embedding_bins[@]}"}; do
+  binaries_json="${binaries_json%]}, \"$name\"]"
+done
 if [[ "$target" == darwin-* ]] && [ -n "${HEIMDALL_MACOS_CODESIGN_IDENTITY:-}" ]; then
   signed_json=true
 else
@@ -361,6 +386,9 @@ fi
 if [ "$engine_shipped" = true ]; then
   required_entries+=("bin/ham-launcher" "bin/ham-supervisor")
 fi
+for name in ${embedding_bins[@]+"${embedding_bins[@]}"}; do
+  required_entries+=("bin/$name")
+done
 # List once into a file: piping tar into `grep -q` races under pipefail
 # (grep exits on first match -> tar hits EPIPE -> false "missing entry").
 tar -tzf "$tarball" > "$work_dir/tarball-entries.txt"
