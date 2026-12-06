@@ -8,6 +8,7 @@ import TaskChainsWidget from './TaskChainsWidget';
 import UptimeWidget from './UptimeWidget';
 import FleetWidget from './FleetWidget';
 import RecallWidget from './RecallWidget';
+import AgentsWidget from './AgentsWidget';
 import { getRouteSearch } from '../../utils/appLocation';
 import { HOME_WIDGETS, visibleHomeWidgets, moveHomeWidget, packHomeRows, setWidgetHidden, type HomeLayoutAdapter, type HomeWidgetId } from './homeLayout';
 import { useHomeLayout } from './useHomeLayout';
@@ -34,7 +35,7 @@ export function HomeHeader({ editing, onEdit, addWidget, busy, today = new Date(
   </header>;
 }
 const widgetContent: Record<HomeWidgetId, ReactNode> = {
-  activity: <ActivityWidget />, chains: <TaskChainsWidget />, uptime: <UptimeWidget />, fleet: <FleetWidget />, recall: <RecallWidget />,
+  activity: <ActivityWidget />, chains: <TaskChainsWidget />, uptime: <UptimeWidget />, agents: <AgentsWidget />, fleet: <FleetWidget />, recall: <RecallWidget />,
 };
 function useMobileHome() {
   const [mobile, setMobile] = useState(() => window.matchMedia('(max-width: 767px)').matches);

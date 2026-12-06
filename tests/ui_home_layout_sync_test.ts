@@ -81,7 +81,7 @@ test('Legacy import normalizes retired/duplicate widgets and restores missing de
   wire(t, (call) => reply(call.method === 'GET' ? defaultHomeLayout() : { ...call.body!, version: 1 }));
   const result = await adapterFor(backup).load('alice');
   assert.deepEqual(result.widgets[0], { id: 'fleet', width: 2, hidden: true });
-  assert.equal(result.widgets.length, 5);
+  assert.equal(result.widgets.length, 6);
 });
 
 test('Two independent importing clients race once; loser reads the winner without overwriting', async (t) => {
