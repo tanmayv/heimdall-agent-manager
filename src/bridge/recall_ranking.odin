@@ -95,17 +95,13 @@ Recall_Scored_Hit :: struct {
 	score: f64,
 }
 
+// Requested recall and search order by evidence tier, then fused score.
+// Topic sections get no kind tier here: a weak lexical topic match must not
+// precede a task or chain with a higher fused score (real-chain eval, F2).
 recall_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
 	ax, bx := a.row.exact != 0, b.row.exact != 0
-	// An exact copied citation is authoritative, even over a matching topic.
-	ai, bi := ax && a.row.hit.score == 3, bx && b.row.hit.score == 3
-	if ai != bi do return ai
-	// Text-matching topics answer questions directly. Vector-only topics
-	// stay in the normal ranker and cannot swamp phrase or title matches.
-	at := a.row.hit.kind == "topic-section" && (ax || a.row.lexical != 0)
-	bt := b.row.hit.kind == "topic-section" && (bx || b.row.lexical != 0)
-	if at != bt do return at
 	if ax != bx do return ax
+	// Exact arm score is identifier > title equality > literal phrase.
 	if ax && a.row.hit.score != b.row.hit.score do return a.row.hit.score > b.row.hit.score
 	// At the same match tier keep explicit evidence ahead of derived hiccups.
 	ah, bh := a.row.hit.kind == "hiccup", b.row.hit.kind == "hiccup"
@@ -115,10 +111,114 @@ recall_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
 	return strings.compare(a.row.hit.kind, b.row.hit.kind) < 0
 }
 
+// Message-time hints show a few items from separate topic and message
+// budgets. There a text-matching topic answers the message directly, so it
+// leads; vector-only topics stay in the normal order and cannot swamp phrase
+// or title matches. An exact copied citation still comes first.
+recall_delivery_order_less :: proc(a, b: Recall_Scored_Hit) -> bool {
+	ax, bx := a.row.exact != 0, b.row.exact != 0
+	ai, bi := ax && a.row.hit.score == 3, bx && b.row.hit.score == 3
+	if ai != bi do return ai
+	at := a.row.hit.kind == "topic-section" && (ax || a.row.lexical != 0)
+	bt := b.row.hit.kind == "topic-section" && (bx || b.row.lexical != 0)
+	if at != bt do return at
+	return recall_order_less(a, b)
+}
+
+// At most this share (tenths) of a requested page may be topic sections.
+RECALL_TOPIC_PAGE_TENTHS :: 3
+
+recall_topic_page_cap :: proc(page: int) -> int {
+	return max(1, page * RECALL_TOPIC_PAGE_TENTHS / 10)
+}
+
+// Shape an ordered candidate list for paged recall and search:
+//   - With collapse_comments (agent.recall bundles), a comment whose parent
+//     task is also a candidate credits that task with its score and gives up
+//     its slot; otherwise only the best comment of each task keeps a slot.
+//     Exact-tier comments (copied citation or literal phrase) always keep
+//     their own slot and tier.
+//     Search listings keep every comment so paging can reach them.
+//   - Each page of `page` slots holds at most recall_topic_page_cap topic
+//     sections. Overflow topics move to the next page with room, ahead of
+//     lower-ranked hits, so paging still reaches every kept candidate. When
+//     nothing else remains, leftover topics fill the final slots.
+// The result depends only on the candidates and page size, never on the
+// offset, so cursors neither skip nor repeat hits.
+recall_shape_page :: proc(ranked: []Recall_Scored_Hit, page: int, collapse_comments := false) -> []Recall_Scored_Hit {
+	if len(ranked) == 0 || page <= 0 do return ranked
+	ta := context.temp_allocator
+	kept := recall_collapse_comments(ranked) if collapse_comments else ranked
+	topic_cap := recall_topic_page_cap(page)
+	out := make([dynamic]Recall_Scored_Hit, 0, len(kept), ta)
+	deferred := make([dynamic]Recall_Scored_Hit, 0, 8, ta)
+	next_deferred := 0
+	topics := 0 // topic sections in the page that holds len(out)
+	for r in kept {
+		// Deferred topics outrank r, so they take room in a new page first.
+		for next_deferred < len(deferred) && topics < topic_cap {
+			append(&out, deferred[next_deferred])
+			next_deferred += 1
+			topics += 1
+			if len(out) % page == 0 do topics = 0
+		}
+		if r.row.hit.kind == "topic-section" {
+			if topics >= topic_cap || next_deferred < len(deferred) {
+				append(&deferred, r)
+				continue
+			}
+			topics += 1
+		}
+		append(&out, r)
+		if len(out) % page == 0 do topics = 0
+	}
+	append(&out, ..deferred[next_deferred:])
+	copy(kept, out[:])
+	return kept
+}
+
+// Fold comment hits into their parent task for budgeted recall bundles.
+recall_collapse_comments :: proc(ranked: []Recall_Scored_Hit) -> []Recall_Scored_Hit {
+	ta := context.temp_allocator
+	task_at := make(map[string]int, len(ranked), ta)
+	for r, i in ranked do if r.row.hit.kind == "task" && r.row.hit.id != "" && r.row.hit.id not_in task_at do task_at[r.row.hit.id] = i
+	keep := make([]bool, len(ranked), ta)
+	comment_seen := make(map[string]bool, len(ranked), ta)
+	credited := false
+	for r, i in ranked {
+		keep[i] = true
+		if r.row.hit.kind != "comment" || r.row.hit.task_id == "" do continue
+		if r.row.exact != 0 {
+			comment_seen[r.row.hit.task_id] = true
+			continue
+		}
+		if at, ok := task_at[r.row.hit.task_id]; ok {
+			if r.score > ranked[at].score {
+				ranked[at].score = r.score
+				credited = true
+			}
+			keep[i] = false
+		} else if comment_seen[r.row.hit.task_id] {
+			keep[i] = false
+		} else {
+			comment_seen[r.row.hit.task_id] = true
+		}
+	}
+	n := 0
+	for r, i in ranked {
+		if !keep[i] do continue
+		ranked[n] = r
+		n += 1
+	}
+	kept := ranked[:n]
+	if credited do slice.stable_sort_by(kept, recall_order_less)
+	return kept
+}
+
 // Borrow the best presentation of a row (exact, then lexical, then semantic).
 // The caller owns the arm slices until it has serialized or taken its page.
 recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
-	now: time.Time, scope: Recall_Closeness) -> []Recall_Scored_Hit {
+	now: time.Time, scope: Recall_Closeness, delivery := false) -> []Recall_Scored_Hit {
 	ta := context.temp_allocator
 	rows := make([dynamic]Recall_Scored_Hit, 0, len(exact)+len(lexical)+len(semantic), ta)
 	positions := make(map[i64]int, cap(rows), ta)
@@ -141,14 +241,14 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 		}
 	}
 	for &row in rows do row.score = recall_rank_score(row.row, now, scope)
-	slice.sort_by(rows[:], recall_order_less)
+	slice.sort_by(rows[:], recall_delivery_order_less if delivery else recall_order_less)
 	return rows[:]
 }
 
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
 	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
-	delivery: ^Recall_Delivery_Trace = nil, focus := "") -> ([]Task_Chain_Search_Hit, bool) {
+	delivery: ^Recall_Delivery_Trace = nil, focus := "", collapse_comments := false, page := 0) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
@@ -203,7 +303,7 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 	defer task_chain_search_hits_destroy(semantic)
 	fusion_start := recall_timing_start(timing)
 	defer if timing != nil do timing.fusion = time.tick_since(fusion_start)
-	ranked := recall_rank(exact, lexical, semantic, now, scope)
+	ranked := recall_rank(exact, lexical, semantic, now, scope, delivery != nil)
 	if delivery != nil do delivery.candidates = len(ranked)
 	if min_score != 0 || excluded_ids != nil || delivery != nil {
 		// Select before paging so prior hints don't consume the small message-time
@@ -238,6 +338,8 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		}
 		ranked = ranked[:n]
 	}
+	// page is the client's page size when limit over-fetches a has-more probe.
+	if delivery == nil do ranked = recall_shape_page(ranked, page if page > 0 else limit, collapse_comments)
 	lo := clamp(filter.offset, 0, len(ranked))
 	if delivery != nil do delivery.limit = max(0, len(ranked)-lo-limit)
 	out := make([]Task_Chain_Search_Hit, min(limit, len(ranked)-lo), runtime.default_allocator())
