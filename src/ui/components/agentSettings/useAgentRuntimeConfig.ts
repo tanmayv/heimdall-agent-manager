@@ -31,7 +31,7 @@ import {
 } from '../../api/endpoints/bridgeSupport';
 import { useFetchProjectQuery } from '../../api/endpoints/projects';
 import { runtimeTransportOr } from '../../api/runtimeTransport';
-import { lifecycleResult, useAgentLifecycle, type LifecycleResult } from '../../hooks/useAgentLifecycle';
+import { lifecycleResult, useAgentLifecycle, type LifecycleAction, type LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { conversationConfigurationIssues } from '../../utils/conversationConfigurationValidity';
 import { runtimeStateFromStatus } from '../ui/patterns/RuntimeChip';
 import { effectivePermissionMode, permissionToggleRequest } from '../workbench/permissionToggleModel';
@@ -86,7 +86,14 @@ export interface AgentRuntimeConfigInput {
 export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const { instanceId: agentInstanceId, settingsOpen, panelOpen, placement } = input;
   const [reconfigStatus, setReconfigStatus] = useState('');
-  const lifecycle = useAgentLifecycle({ inline: result => { if (result) setReconfigStatus(result.message); } });
+  // The last start/stop/restart/force asked from this surface and how it answered (the
+  // conversation's runtime line shows a failure until the next request).
+  const lastAction = useRef<LifecycleAction | null>(null);
+  const [lastResult, setLastResult] = useState<{ action: LifecycleAction; result: LifecycleResult } | null>(null);
+  const lifecycle = useAgentLifecycle({ inline: result => {
+    if (result) setReconfigStatus(result.message);
+    setLastResult(result && lastAction.current ? { action: lastAction.current, result } : null);
+  } });
 
   // agent_instance/* events carry the complete instance summary and are patched into this entry.
   const instanceQuery = useFetchAgentInstanceQuery({ instanceId: agentInstanceId }, { skip: !agentInstanceId });
@@ -357,8 +364,8 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     operation,
     labels: { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf },
     // The footer shows the outcome; the Runtime card's inline message would repeat it.
-    reconfigure: async (args) => { const result = await lifecycle.reconfigure(args); setReconfigStatus(''); return result; },
-    retry: async (args) => { const result = await lifecycle.retry(args); setReconfigStatus(''); return result; },
+    reconfigure: async (args) => { lastAction.current = null; const result = await lifecycle.reconfigure(args); setReconfigStatus(''); return result; },
+    retry: async (args) => { lastAction.current = null; const result = await lifecycle.retry(args); setReconfigStatus(''); return result; },
     cancel: (args) => lifecycleResult('reconfigure', () => cancelInstanceConfiguration(args).unwrap()),
     refetchInstance: () => { if (!instanceQuery.isUninitialized) void instanceQuery.refetch(); },
     onAccepted: (accepted) => setAcceptedOperation(accepted),
@@ -421,6 +428,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   async function toggleRuntime(onSending?: () => void) {
     if (!agentId || !agentInstanceId || runtimeActionBusy) return;
     onSending?.();
+    lastAction.current = needsStart ? 'start' : 'stop';
     setReconfigStatus(needsStart ? 'Starting…' : 'Stopping…');
     await (needsStart
       ? lifecycle.start({ agentId, instanceId: agentInstanceId })
@@ -429,12 +437,14 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   // Answers once the bridge proved the process gone; a restart has then been launched.
   async function forceRuntime(action: ForceAction) {
     if (forceActionBusy || forceBridgeOffline) return;
+    lastAction.current = action === 'restart' ? 'force_restart' : 'force_stop';
     setReconfigStatus(action === 'restart' ? 'Force restarting…' : 'Force stopping…');
     const result = await lifecycle.forceReset({ agentId, instanceId: agentInstanceId, action });
     if (result.status === 'accepted') setReconfigStatus('');
   }
   async function restartRuntime() {
     if (!agentId || !agentInstanceId || runtimeActionBusy || needsStart) return;
+    lastAction.current = 'restart';
     setReconfigStatus('Restarting…');
     const result = await lifecycle.restart({ agentId, instanceId: agentInstanceId });
     if (result.status === 'accepted') setReconfigStatus('');
@@ -450,6 +460,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   async function applyReconfigure(fallback: { provider: string; model: string }, onSending?: () => void) {
     if (!agentInstanceId || runtimeActionBusy || stagedConfigurationIssues.length > 0) return;
     if (operation?.phase === 'recovery_required') {
+      lastAction.current = null;
       setReconfigStatus('Retrying configuration change…');
       const result = await lifecycle.retry({
         instanceId: agentInstanceId,
@@ -478,6 +489,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
       ...(draftConfig.bypass !== instanceBypass ? { permission_mode: draftConfig.bypass ? 'yolo' as const : 'ask' as const } : {}),
     };
     onSending?.();
+    lastAction.current = null;
     setReconfigStatus(`Applying configuration on ${bridgeLabel || instanceBridgeId || 'this bridge'}…`);
     const expected_revision = Number(instance?.configuration_revision || 0);
     const result = await lifecycle.reconfigure({
@@ -504,6 +516,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   async function togglePermissionBypass(bypass: boolean, onSending?: () => void) {
     if (!agentInstanceId || !instance || runtimeActionBusy) return;
     onSending?.();
+    lastAction.current = null;
     setReconfigStatus(bypass ? 'Requesting permission bypass…' : 'Requesting permission approvals…');
     const request = permissionToggleRequest({ ...instance, agent_instance_id: agentInstanceId }, bypass, '');
     const result = await lifecycle.reconfigure({ ...request, idempotency_key: configurationIntentKey(request) });
@@ -521,7 +534,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     instanceProvider, instanceModel, instanceProfile, instanceBridgeId, instanceTransport, instanceBypass,
     runtimeStatus, startupStatus, isStarting, activityStatus, isWorking,
     needsStart, runtimeStopping, runtimeActionBusy,
-    lifecycle, reconfigStatus, setReconfigStatus,
+    lifecycle, reconfigStatus, setReconfigStatus, lastResult,
     bridgesQuery, bridges, instanceBridge, instanceProviders, bridgeLabel, currentCaps, caps,
     destinationBridgeId, destinationProjectId, destinationBridge, destination,
     operationQuery, operation, operationInFlight, operationBlocksInput, acceptedOperation,

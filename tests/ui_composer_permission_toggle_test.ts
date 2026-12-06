@@ -119,8 +119,8 @@ test('the composer settings panel renders the toggle and restarts through the re
   // The agent editor keeps the durable default.
   const form = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/agents/AgentFormPage.tsx', import.meta.url)), 'utf8');
   assert.match(form, /permission_mode|permissionMode/);
-  // The progress card names the permission change for a permission-only operation.
-  const progress = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/chat/InstanceReconfigurationProgress.tsx', import.meta.url)), 'utf8');
-  assert.match(progress, /permissionChanged/);
-  assert.match(progress, /Approvals required/);
+  // The runtime line names the permission change for a permission-only operation.
+  const line = fs.readFileSync(fileURLToPath(new URL('../src/ui/components/chat/runtimeActivityModel.ts', import.meta.url)), 'utf8');
+  assert.match(line, /onlyPermission/);
+  assert.match(line, /approvals/);
 });

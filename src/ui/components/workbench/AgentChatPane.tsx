@@ -17,7 +17,6 @@ import React, {
   type FormEvent,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -63,7 +62,6 @@ import {
 } from '../chat/acpDelivery';
 import {
   useFetchAgentIdentityQuery,
-  isCancelledReconfiguration,
 } from '../../api/endpoints/agents';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
 import {
@@ -121,7 +119,9 @@ import AgentActivityBubbles from '../chat/AgentActivityBubbles';
 import AtMentionPopup, { type MentionEntity } from '../chat/AtMentionPopup';
 import ChatMessageList from '../chat/ChatMessageList';
 import { useSettleWithoutReveal, type StreamRevealOptions } from '../chat/streamReveal';
-import InstanceReconfigurationProgress from '../chat/InstanceReconfigurationProgress';
+import { RuntimeActivityLine } from '../chat/RuntimeActivityLine';
+import { runtimeActivityLine, type RuntimeLineAction } from '../chat/runtimeActivityModel';
+import type { LifecycleAction } from '../../hooks/useAgentLifecycle';
 import { MessageComposerInput, MessageComposerActions, MessageComposerStatus, useComposerDockInset, useComposerExpanded } from '../chat/MessageComposer';
 import RuntimeConfigurationOptions from '../chat/RuntimeConfigurationOptions';
 import { AgentSettingsPanel } from '../agentSettings/AgentSettingsPanel';
@@ -610,6 +610,27 @@ function conversationDisplayTitle(
   return rawTitle;
 }
 
+/** Why sending is off, in one line: the first reason, the rest behind "+N more". */
+function ReadOnlyLine({ issues }: { issues: string[] }) {
+  const [open, setOpen] = useState(false);
+  const rest = issues.length - 1;
+  return (
+    <div data-debug-id="conversation-configuration-read-only" role="status" aria-live="polite" className="px-1 py-2 text-xs text-muted">
+      <div className="flex min-w-0 items-center gap-2">
+        <Icon name="alert" size={14} className="shrink-0 text-warning" />
+        <span className="min-w-0 flex-1 truncate" title={issues[0]}>Can't send: {issues[0]}</span>
+        {rest > 0 ? (
+          <button type="button" data-debug-id="conversation-configuration-read-only-more" aria-expanded={open} onClick={() => setOpen(!open)}
+            className="shrink-0 rounded-[var(--radius-sm)] px-1.5 py-0.5 font-medium text-muted hover:bg-neutral-soft hover:text-primary">
+            {open ? 'Less' : `+${rest} more`}
+          </button>
+        ) : null}
+      </div>
+      {open ? <ul className="mt-1.5 list-disc space-y-1 pl-9">{issues.slice(1).map((issue) => <li key={issue}>{issue}</li>)}</ul> : null}
+    </div>
+  );
+}
+
 function deliveryStatusFor(message: ChatMessage): ChatDeliveryStatus {
   if (!message.isUser) return EMPTY_DELIVERY;
   if (message.sending) return { glyph: '…', label: 'Sending', tone: 'text-muted' };
@@ -967,7 +988,7 @@ export function AgentChatPane({
     instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel, instanceBridgeId,
     runtimeStatus, isStarting, isWorking, reconfigStatus,
     bridges, bridgeLabel, caps,
-    destinationBridgeId, operationQuery, operation, operationInFlight, operationBlocksInput,
+    destinationBridgeId, operationQuery, operation, operationBlocksInput,
     provider, providerProfile, model, effectiveProfile, selectionChangesConfig,
     draftApplyBlocked, configurationIssues, stagedConfigurationIssues, pendingReconfig,
     needsStart, runtimeStopping, runtimeActionBusy, forceActionBusy, forceBridgeOffline,
@@ -1495,6 +1516,34 @@ export function AgentChatPane({
   // REQ-PIN-1: a send plays its animation from the composer into its place in the
   // transcript at once; a refetch, remount or reload never replays it.
   const pinOnSend = useCallback((message: ChatMessage) => isOptimisticSend(message), []);
+  // The agent's runtime step, where Working… shows (chat/runtimeActivityModel.ts).
+  const finishedAt = operation?.phase === 'ready' ? Date.parse(operation.updated_at || '') : NaN;
+  const [finishedSeen, setFinishedSeen] = useState(0);
+  const operationJustFinished = Number.isFinite(finishedAt) && Date.now() - finishedAt < 5000 && finishedSeen !== finishedAt;
+  useEffect(() => {
+    if (!operationJustFinished) return;
+    const timer = setTimeout(() => setFinishedSeen(finishedAt), Math.max(0, 5000 - (Date.now() - finishedAt)));
+    return () => clearTimeout(timer);
+  }, [operationJustFinished, finishedAt]);
+  const runtimeLine = runtimeActivityLine({
+    runtimeStatus,
+    startupStatus: String(instance?.startup_status || ''),
+    pending: (Object.values(runtimeConfig.lifecycle.pending)[0] as LifecycleAction | undefined) ?? null,
+    lastResult: runtimeConfig.lastResult,
+    operation,
+    operationJustFinished,
+  });
+  const runRuntimeLineAction = (id: RuntimeLineAction) => {
+    if (id === 'restart_now') void runtimeConfig.applyFlow.restartNow();
+    else if (id === 'retry') void runtimeConfig.applyFlow.retry();
+    else if (id === 'force_stop') void forceRuntime('stop');
+    else {
+      const last = runtimeConfig.lastResult?.action;
+      if (last === 'restart') void runtimeConfig.restartRuntime();
+      else if (last === 'force_stop' || last === 'force_restart') void forceRuntime(last === 'force_stop' ? 'stop' : 'restart');
+      else void toggleRuntime();
+    }
+  };
   const queuedAnchor = useMemo(() => queuedAnchors(queuedView), [queuedView]);
   // The delivery line under the newest waiting bubble of each group (DeliveryActions.tsx).
   const renderDeliveryFooter = (message: ChatMessage) => {
@@ -2435,7 +2484,6 @@ export function AgentChatPane({
           <Icon name={needsStart ? 'play' : 'stop'} size={15} />
           <span>{needsStart ? 'Start agent' : 'Stop agent'}</span>
         </Menu.Item>
-        {reconfigStatus ? <Menu.Label>{reconfigStatus}</Menu.Label> : null}
       </Menu>
     );
     return (
@@ -2540,56 +2588,6 @@ export function AgentChatPane({
                   </ul>
                 </div>
               ) : null}
-              {operation && !isCancelledReconfiguration(operation) ? (
-                <InstanceReconfigurationProgress operation={operation} />
-              ) : null}
-              {operationBlocksInput ? (
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-subtle px-3 py-2">
-                  <p className="min-w-0 flex-1 text-xs text-muted">
-                    {operation?.failure_code === 'force_stopping'
-                      ? 'Waiting for confirmed termination. Settings will unlock once the agent is stopped.'
-                      : 'To change the model or bridge, force stop this run first. Settings unlock after the bridge confirms termination.'}
-                  </p>
-                  <button
-                    type="button"
-                    data-debug-id="conversation-recovery-force-stop-btn"
-                    disabled={forceActionBusy || forceBridgeOffline}
-                    onClick={() => void forceRuntime('stop')}
-                    className="min-h-10 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
-                  >
-                    Force stop
-                  </button>
-                </div>
-              ) : null}
-              {!operationInFlight &&
-              (runtimeStopping || isStarting || reconfigStatus) ? (
-                <div
-                  data-debug-id="conversation-runtime-transition"
-                  role="status"
-                  aria-live="polite"
-                  className="mt-4 rounded-xl border border-subtle bg-neutral-soft px-3 py-2 text-sm"
-                >
-                  <div className="font-medium text-primary">
-                    {runtimeStopping
-                      ? 'Stopping agent'
-                      : isStarting
-                      ? 'Starting agent'
-                      : 'Runtime configuration'}
-                  </div>
-                  <div className="mt-0.5 truncate text-xs text-muted">
-                    {bridgeLabel || instanceBridgeId || 'Current bridge'}
-                    {projectId ? (
-                      <>
-                        {' '}
-                        · <VaultText value={projectName} fallback="Project" />
-                      </>
-                    ) : null}
-                  </div>
-                  {reconfigStatus ? (
-                    <div className="mt-1 text-xs text-muted">{reconfigStatus}</div>
-                  ) : null}
-                </div>
-              ) : null}
             </>}
             // Reference context row: bridge · project, runtime status (start/stop menu) at the end.
             context={
@@ -2690,25 +2688,7 @@ export function AgentChatPane({
                 />
               )}
               {conversationReadOnly ? (
-                <div
-                  data-debug-id="conversation-configuration-read-only"
-                  role="status"
-                  aria-live="polite"
-                  className="mt-4 rounded-xl border border-subtle bg-neutral-soft px-4 py-3 text-sm"
-                >
-                  <div className="font-semibold text-primary">
-                    This conversation is read-only
-                  </div>
-                  <p className="mt-1 text-xs text-muted">
-                    Messages are disabled until the following configuration issues are
-                    resolved.
-                  </p>
-                  <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-muted">
-                    {configurationIssues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
-                </div>
+                <ReadOnlyLine issues={configurationIssues} />
               ) : (
                 composerInput
               )}
@@ -3178,6 +3158,8 @@ export function AgentChatPane({
           agentActivity={<>
             <AgentOutputBlocks conversationId={conversationId} />
             <AgentActivityBubbles key={agentInstanceId} instanceId={agentInstanceId} isWorking={isWorking} isResponding={hasLiveAgentOutput(agentOutputTurns)} />
+            <RuntimeActivityLine line={runtimeLine} busy={runtimeConfig.applyFlow.state.phase === 'submitting'}
+              onAction={runRuntimeLineAction} onCancel={() => void runtimeConfig.applyFlow.cancelWaiting()} />
           </>}
           bottomInset={composerDockHeight}
           pinOnSend={pinOnSend}

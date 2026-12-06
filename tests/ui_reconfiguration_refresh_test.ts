@@ -342,12 +342,3 @@ test('ordinal phase 7 normalizes to waiting_for_idle', async () => {
   } finally { fetch.restore(); }
 });
 
-test('progress banner shows a queued change as queued, not as a failure', async () => {
-  const { renderToStaticMarkup } = await import('react-dom/server');
-  const { default: Progress } = await import('../src/ui/components/chat/InstanceReconfigurationProgress.tsx');
-  const html = renderToStaticMarkup(React.createElement(Progress, { operation: op('q', 'waiting_for_idle', { source_stopped: false }) }));
-  assert.match(html, /Restart queued after this turn/);
-  assert.match(html, />Running</);
-  assert.match(html, />Queued</);
-  assert.doesNotMatch(html, /needs attention/i);
-});
