@@ -410,6 +410,10 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 		predicate = "?1 = 'recent'"
 		snippet = "substr(d.description,1,240)"
 	}
+	// A compacted task keeps only a metadata-only parent row. Hide it from
+	// text, vector and recent arms, but let its exact public ID resolve so a
+	// copied task citation from a completed chain still names its chain.
+	compacted_exempt := "(" + RECALL_PUBLIC_ID_SQL + ") = ?1 OR " if arm == .Exact else ""
 	defer if arm == .Lexical && delivery_match == "" do delete(match_query)
 	if match_query == "" do return nil, true
 	sql := strings.clone_to_cstring(strings.concatenate({`SELECT d.chain_id, coalesce(nullif(chain.project_id,''),d.project_id),
@@ -445,7 +449,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?19 = '' OR d.id <> ?19)
       AND (d.kind <> 'message' OR ?20 = '' OR d.updated_at < ?20)
       AND (?21 != 0 OR (d.chain_status <> 'archived' AND COALESCE(chain.status, '') <> 'archived'))
-      AND NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(NULLIF(d.chain_status,''),chain.status,'') IN ('completed','archived'))
+      AND (`, compacted_exempt, `NOT (d.kind = 'task' AND d.title = '' AND d.description = '' AND COALESCE(NULLIF(d.chain_status,''),chain.status,'') IN ('completed','archived')))
     ORDER BY `, inferred_order, `7 DESC, d.updated_at DESC, d.kind, d.id, d.attempt_no, d.part
     LIMIT ?12 OFFSET ?13;`}, context.temp_allocator), context.temp_allocator)
 	stmt: Task_Chain_Search_Stmt

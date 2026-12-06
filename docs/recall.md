@@ -194,9 +194,14 @@ summaries before either native or agent transport. Recall does not fetch legacy
 plaintext outcomes. It can use saved sealed handoffs as outcome evidence, even
 if the chain was archived before the Bridge fetched it.
 
+The task itself stays in the index only as a metadata-only row with no title
+or text. Text and semantic queries never match it, but its exact task ID still
+resolves to it, with its chain ID, so a copied citation from a completed chain
+leads to the chain digest.
+
 Archived chains are cold and excluded by default. Use
 `ham-ctl recall "checkpoint" --include-archived` to consult their compact
-evidence. Reopening a chain restores indexing from the unchanged source rows.
+evidence, including exact task IDs. Reopening a chain restores indexing from the unchanged source rows.
 The synthetic compaction test reduced indexed prose from 7,469 to 473 UTF-8
 bytes (94%). This measures the retained text payload, not process RSS.
 
@@ -280,6 +285,79 @@ private in-memory index, rejects vault envelope tokens in indexed content or
 queries, and closes the index before exiting. It makes no network requests and
 prints only the question count and aggregate scores. It does not use or change
 the running Bridge's index, which is still cleared on vault lock.
+
+### Build or refresh the real-chain fixture
+
+The private live fixture is version 1 JSON with a `note` and a list of
+`questions`. Each question has a unique `id`, a `category` (`chain`, `task` or
+`natural`), a `query`, and `expected`, a list of Heimdall IDs. Follow these
+rules when you write or refresh it:
+
+- Each expected entry must be a full `chain_…` or `task_…` ID that
+  `agent.recall` can return as `source.id`. Short labels, titles or step names
+  never match and score zero.
+- Use only chains and tasks of the Bridge owner. A task or chain that was
+  deleted, or belongs to another owner, cannot be found.
+- When a gold task's chain is completed, its task text is compacted. Only
+  its exact ID, the chain digest, decisions, dead ends and hiccups remain.
+  A `task` or `natural` question about it can only find that evidence. Label
+  the chain ID too, or move the question to a task in an active chain. Labels
+  in archived chains also need `include_archived`.
+- Recheck the labels after chains complete or are archived, and before you
+  compare scores across runs.
+
+Before scoring, run this coverage check in the same agent session as the
+evaluation below. It looks up every expected ID by exact ID and prints only
+counts per category.
+
+```sh
+python3 - <<'PY'
+import json
+import os
+import re
+import socket
+from collections import Counter
+from pathlib import Path
+
+def recall_ids(query):
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(30)
+    request = {
+        "v": 1, "id": "recall-coverage", "token": os.environ["HEIMDALL_AGENT_TOKEN"],
+        "method": "agent.recall",
+        "params": {"query": query, "limit": 10, "include_archived": True},
+    }
+    with sock:
+        sock.connect(os.environ["HEIMDALL_BRIDGE_ENDPOINT"].removeprefix("unix:"))
+        sock.sendall((json.dumps(request) + "\n").encode())
+        with sock.makefile("rb") as stream:
+            reply = json.loads(stream.readline(1 << 20))
+    if not reply.get("ok"):
+        raise ValueError("Recall is not available")
+    return {hit["source"]["id"] for hit in reply["data"]["items"]}
+
+fixture = json.loads(Path(
+    "~/.config/heimdall/recall-eval/real.json"
+).expanduser().read_text())
+counts = Counter()
+for question in fixture["questions"]:
+    for expected in set(question["expected"]):
+        if not re.fullmatch(r"(chain|task)_[0-9a-f]{16}", expected):
+            outcome = "not an ID"
+        elif expected in recall_ids(expected):
+            outcome = "found"
+        else:
+            outcome = "missing"
+        counts[(question["category"], outcome)] += 1
+for (category, outcome), n in sorted(counts.items()):
+    print(f"{category}: {outcome} {n}")
+PY
+```
+
+Fix every `not an ID` label. For a `missing` ID, run `ham-ctl task show` or
+`ham-ctl task-chain show` on it yourself, without sharing the ID, to see
+whether it was deleted or belongs to another owner. If it exists, wait for
+the recall feed to catch up, then check again.
 
 ### Run against real chains after deployment
 
