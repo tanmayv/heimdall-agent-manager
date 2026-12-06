@@ -364,3 +364,18 @@ message_recall_skips_short_messages_before_any_lookup :: proc(t: ^testing.T) {
 	testing.expect(t, recall_message_substantive("Does nix develop hang on the Nix store lock, and may I remove the lock?"))
 	testing.expect(t, !recall_message_substantive("please continue, thanks"))
 }
+
+@(test)
+message_recall_tells_already_sent_from_no_hint :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	defer task_chain_search_set_vault_locked(&state, true)
+	hits := []Task_Chain_Search_Hit{{id="ktop_18ee000000000031:section:1"}, {id="ktop_18ee000000000032:section:1"}}
+	testing.expect(t, !recall_message_any_shown(&state, "chat_a", hits), "nothing shown yet")
+	testing.expect(t, recall_message_any_shown(&state, "chat_a", hits, {"ktop_18ee000000000032:section:1"}), "a queued notice already cites it")
+	sync.mutex_lock(&state.message_recall_seen_mu)
+	recall_message_remember(&state, "chat_a", hits[:1])
+	sync.mutex_unlock(&state.message_recall_seen_mu)
+	testing.expect(t, recall_message_any_shown(&state, "chat_a", hits))
+	testing.expect(t, !recall_message_any_shown(&state, "chat_b", hits), "seen sets are per conversation")
+	testing.expect(t, !recall_message_any_shown(&state, "chat_a", nil))
+}

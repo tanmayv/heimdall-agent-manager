@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
@@ -32,9 +33,20 @@ Recall_Telemetry_Latency :: struct #align(64) {
 	min_inv: u64,
 }
 
+// Outcome of the prior-work section of one task lease's TASK.md.
+Recall_Task_Outcome :: enum u8 {Attached, Empty, Unavailable}
+
+RECALL_TELEMETRY_TASK_METRICS :: [Recall_Task_Outcome]string {
+	.Attached = "recall.task_attached_count",
+	.Empty = "recall.task_empty_count",
+	.Unavailable = "recall.task_unavailable_count",
+}
+
 Recall_Telemetry_Counters :: struct {
 	latency: [Recall_Telemetry_Op]Recall_Telemetry_Latency,
 	semantic, hint_fired, hint_cited: u64,
+	hint_duplicate, hint_none: u64,
+	task: [Recall_Task_Outcome]u64,
 }
 
 // One drained window of counters, in plain integers.
@@ -44,6 +56,8 @@ Recall_Telemetry_Snapshot :: struct {
 		sum_us, max_us, min_inv: u64,
 	},
 	semantic, hint_fired, hint_cited: u64,
+	hint_duplicate, hint_none: u64,
+	task: [Recall_Task_Outcome]u64,
 }
 
 Recall_Telemetry_Gauges :: struct {
@@ -119,6 +133,47 @@ recall_telemetry_hint_fired :: proc() {
 	if bridge_heartbeat_stats_enabled() do sync.atomic_add_explicit(&bridge_recall_telemetry.hint_fired, 1, .Relaxed)
 }
 
+// Message outcomes that did not deliver a hint. A delivered hint is counted
+// on delivery (recall_telemetry_hint_fired); operational misses (expired,
+// replied, vault locked, deadline, busy) are not message outcomes.
+recall_telemetry_hint_outcome :: proc(result: Recall_Hint_Result) {
+	recall_telemetry_hint_outcome_into(&bridge_recall_telemetry, bridge_heartbeat_stats_enabled(), result)
+}
+
+recall_telemetry_hint_outcome_into :: proc "contextless" (c: ^Recall_Telemetry_Counters, enabled: bool, result: Recall_Hint_Result) {
+	if !enabled do return
+	#partial switch result {
+	case .Already_Sent: sync.atomic_add_explicit(&c.hint_duplicate, 1, .Relaxed)
+	case .No_Relevant_Hit, .Too_Short: sync.atomic_add_explicit(&c.hint_none, 1, .Relaxed)
+	}
+}
+
+// TASK.md is re-rendered on every refresh of a lease; only the first render of
+// a lease counts. The set holds lease IDs only and is bounded: when full it is
+// cleared, which can recount a long-lived lease once.
+RECALL_TELEMETRY_TASK_SEEN_MAX :: 4096
+@(private = "file") recall_telemetry_task_seen_mu: sync.Mutex
+@(private = "file") recall_telemetry_task_seen: map[string]struct{}
+
+recall_telemetry_task_outcome :: proc(lease_id: string, outcome: Recall_Task_Outcome) {
+	if lease_id == "" || !bridge_heartbeat_stats_enabled() do return
+	if recall_telemetry_task_first(lease_id) do sync.atomic_add_explicit(&bridge_recall_telemetry.task[outcome], 1, .Relaxed)
+}
+
+recall_telemetry_task_first :: proc(lease_id: string) -> bool {
+	a := runtime.default_allocator()
+	sync.mutex_lock(&recall_telemetry_task_seen_mu)
+	defer sync.mutex_unlock(&recall_telemetry_task_seen_mu)
+	if recall_telemetry_task_seen == nil do recall_telemetry_task_seen = make(map[string]struct{}, a)
+	if lease_id in recall_telemetry_task_seen do return false
+	if len(recall_telemetry_task_seen) >= RECALL_TELEMETRY_TASK_SEEN_MAX {
+		for id in recall_telemetry_task_seen do delete(id, a)
+		clear(&recall_telemetry_task_seen)
+	}
+	recall_telemetry_task_seen[strings.clone(lease_id, a)] = {}
+	return true
+}
+
 recall_telemetry_hints_cited :: proc(n: int) {
 	if n > 0 && bridge_heartbeat_stats_enabled() do sync.atomic_add_explicit(&bridge_recall_telemetry.hint_cited, u64(n), .Relaxed)
 }
@@ -167,6 +222,9 @@ recall_telemetry_drain_counters :: proc "contextless" (c: ^Recall_Telemetry_Coun
 	out.semantic = sync.atomic_exchange_explicit(&c.semantic, 0, .Relaxed)
 	out.hint_fired = sync.atomic_exchange_explicit(&c.hint_fired, 0, .Relaxed)
 	out.hint_cited = sync.atomic_exchange_explicit(&c.hint_cited, 0, .Relaxed)
+	out.hint_duplicate = sync.atomic_exchange_explicit(&c.hint_duplicate, 0, .Relaxed)
+	out.hint_none = sync.atomic_exchange_explicit(&c.hint_none, 0, .Relaxed)
+	for &n, outcome in c.task do out.task[outcome] = sync.atomic_exchange_explicit(&n, 0, .Relaxed)
 	return
 }
 
@@ -210,6 +268,10 @@ bridge_telemetry_add_recall :: proc(w: ^Bridge_Telemetry_Window, snapshot: Recal
 	recall_telemetry_add_count(w, "recall.semantic_count", min(snapshot.semantic, queries))
 	recall_telemetry_add_count(w, "recall.hint_fired_count", snapshot.hint_fired)
 	recall_telemetry_add_count(w, "recall.hint_cited_count", snapshot.hint_cited)
+	recall_telemetry_add_count(w, "recall.hint_duplicate_count", snapshot.hint_duplicate)
+	recall_telemetry_add_count(w, "recall.hint_none_count", snapshot.hint_none)
+	task_metrics := RECALL_TELEMETRY_TASK_METRICS
+	for n, outcome in snapshot.task do recall_telemetry_add_count(w, task_metrics[outcome], n)
 }
 
 // Binds histogram rows to the bucket storage of the window that holds them.

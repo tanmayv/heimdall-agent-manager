@@ -86,7 +86,8 @@ changes nothing. Labels are only `bridge_id` and a bounded `kind`.
 | `heimdall_bridge_recall_queries` | `recall`, `search` | queries in the window (0 when quiet) |
 | `heimdall_bridge_recall_latency_p50_milliseconds`, `..._p95_milliseconds` | `recall`, `search` | interpolated from the bridge histogram; absent without queries |
 | `heimdall_bridge_recall_semantic_queries` | none | queries that used vectors |
-| `heimdall_bridge_recall_hints` | `fired`, `cited` | count |
+| `heimdall_bridge_recall_hints` | `fired`, `duplicate`, `none`, `cited` | count |
+| `heimdall_bridge_recall_task_prompts` | `attached`, `empty`, `unavailable` | count |
 | `heimdall_bridge_recall_index_entries` | `docs`, `vectors` | mean |
 | `heimdall_bridge_recall_worker_state` | `min`, `max` | 0 off, 1 warming, 2 ready, 3 unavailable; never average it |
 

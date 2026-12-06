@@ -75,8 +75,13 @@
 .home-recall .home-widget-heading-actions { flex: 1; justify-content: flex-end; flex-wrap: wrap; }
 .home-recall-bridge-select { min-width: 0; max-width: 240px; }
 .home-recall-summary { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding: var(--space-4) var(--space-4) 0; }
-.home-recall-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); }
+.home-recall-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-4); }
 .home-recall-stats .home-stat-value { overflow-wrap: anywhere; }
+.home-recall-dailies { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); padding: 0 var(--space-4) var(--space-4); }
+.home-recall-daily { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.home-recall-bars { display: block; width: 100%; height: 72px; }
+.home-recall-bar-hit { fill: transparent; }
+.home-recall-bars g:hover .home-recall-bar-hit { fill: var(--color-border-subtle); }
 .home-recall-trend { padding: 0 var(--space-4) var(--space-4); }
 .home-recall-sparkline { display: block; width: 100%; height: 64px; overflow: visible; }
 .home-recall-axis { stroke: var(--color-border-subtle); stroke-width: 1px; }
@@ -90,6 +95,7 @@
 }
 @media (max-width: 767px) {
   .home-recall-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .home-recall-dailies { grid-template-columns: minmax(0, 1fr); }
   .home-recall-bridge-select { max-width: none; flex: 1; }
 }
 .home-fleet .home-widget-heading-actions { flex: 1; }

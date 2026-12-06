@@ -134,6 +134,18 @@ recall_message_query :: proc(state: ^Task_Chain_Search_State, owner, input, omit
 	return hits
 }
 
+// Whether a hit was withheld because this conversation already saw it or a
+// queued notice cites it, which tells "already sent" apart from "no hint".
+recall_message_any_shown :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit, pending: []string = nil) -> bool {
+	for hit in hits do for id in pending do if hit.id == id do return true
+	sync.mutex_lock(&state.message_recall_seen_mu)
+	defer sync.mutex_unlock(&state.message_recall_seen_mu)
+	seen := state.message_recall_seen[conversation]
+	if seen == nil do return false
+	for hit in hits do if hit.id in seen^ do return true
+	return false
+}
+
 recall_message_render :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit,
 	shown: ^[RECALL_MESSAGE_ITEMS]Task_Chain_Search_Hit, count: ^int, pending: []string = nil) -> string {
 	// Narrow lock. No model, SQLite, transport, or scope lookup runs under it.

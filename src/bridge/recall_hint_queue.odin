@@ -42,6 +42,7 @@ Recall_Hint_Result :: enum {
 	Sent, Expired, Duplicate, Full, Not_Ready, Missing_Message, Replied,
 	Missing_Scope, Vault_Locked, Invalid_Body, No_Relevant_Hit, Deadline, Queue_Failed, Query_Error, Contended,
 	Too_Short, // appended so logged reason numbers stay stable
+	Already_Sent, // relevant hits exist, but every one was shown or is queued in this conversation
 }
 
 bridge_hint_log :: proc(req: Recall_Hint_Request, queued, query_time: time.Duration,
@@ -291,7 +292,7 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	pending := bridge_hint_pending_citations(q, source.conversation)
 	block := recall_message_render(state, source.conversation, hits, &shown, &count, pending)
 	sync.rw_mutex_shared_unlock(&state.mutex)
-	if count == 0 do return .No_Relevant_Hit
+	if count == 0 do return .Already_Sent if recall_message_any_shown(state, source.conversation, hits, pending) else .No_Relevant_Hit
 	defer crypto.zero_explicit(raw_data(block), len(block))
 	// PTY inbox files can be unsealed, so pass armor on both transports.
 	// A volatile ticket also fences a queued notice across lock or restart.
@@ -336,6 +337,7 @@ bridge_hint_worker :: proc() {
 		query_time: time.Duration
 		trace: Recall_Delivery_Trace
 		result := bridge_hint_process(req, &query_time, &trace)
+		recall_telemetry_hint_outcome(result)
 		bridge_hint_log(req, queued, query_time, trace.candidates, result)
 		bridge_hint_finish(q, req.serial)
 		free_all(context.temp_allocator)
