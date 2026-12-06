@@ -1006,7 +1006,9 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 
 	prior_budget := 2_400 if max_bytes <= 0 else min(2_400, max_bytes - len(rendered))
 	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered, &trace)
+	// Only real excerpts count: the bootstrap marker and vault-lock strip key off them.
 	if prior_bytes != nil do prior_bytes^ = len(doc.prior_work)
+	if doc.prior_work == "" do doc.prior_work = prompt_recall_not_loaded(trace.status, goal if goal != "" else title, prior_budget)
 	if doc.prior_work != "" do rendered = bridge_taskv2_build_task_md(&doc)
 	return strings.clone(rendered, allocator)
 }

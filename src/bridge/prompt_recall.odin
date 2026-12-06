@@ -16,7 +16,10 @@ PROMPT_RECALL_MIN_SCORE :: RECALL_DELIVERY_MIN_SCORE
 PROMPT_RECALL_PRIOR_LIMIT :: 3
 PROMPT_RECALL_DEAD_LIMIT :: 7
 PROMPT_RECALL_DEAD_RECENT :: 2
-PROMPT_RECALL_SQL_BUDGET :: 45 * time.Millisecond
+// Same bound as message hints: lock wait, warm query embedding and SQL share it.
+PROMPT_RECALL_BUDGET :: RECALL_MESSAGE_BUDGET
+// Leave most of the budget for FTS and vector SQL, as message hints do.
+PROMPT_RECALL_EMBED_BUDGET :: 350 * time.Millisecond
 
 Prompt_Recall :: struct {
 	prior, memory, dead, recent: []Task_Chain_Search_Hit,
@@ -72,21 +75,39 @@ prompt_recall_recent_dead :: proc(index: ^Task_Chain_Search_Index, filter: Task_
 	return recall_index_arm(index, "", filter, 32, .Recent)
 }
 
-// The lock wait and SQLite statements share one budget. They never wait for
-// a model worker or network, and a failure in auxiliary ranking must not
-// discard a completed, generation-bound prior-work result.
+// The warm query embedding, lock wait and SQLite statements share one budget.
+// Like message hints they never start a model or wait for a worker lock or the
+// network; a cold or contended embedder leaves lexical recall. A failure in
+// auxiliary ranking must not discard a completed, generation-bound result.
 prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
-	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_SQL_BUDGET, template := "",
+	include_memory: bool, now: time.Time, budget := PROMPT_RECALL_BUDGET, template := "",
 	delivery := true,
 	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool) = prompt_recall_recent_dead,
-	focus := "") -> (selection: Prompt_Recall) {
+	focus := "",
+	embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector = bridge_hint_query_vector) -> Prompt_Recall {
+	started := time.tick_now()
+	selection := prompt_recall_select_by(state, query, owner, scope, include_memory, now, started, budget, template, delivery, recent_dead, focus, embed)
+	selection.trace.elapsed = time.tick_since(started)
+	return selection
+}
+
+@(private="file")
+prompt_recall_select_by :: proc(state: ^Task_Chain_Search_State, query, owner: string, scope: Recall_Closeness,
+	include_memory: bool, now: time.Time, started: time.Tick, budget: time.Duration, template: string, delivery: bool,
+	recent_dead: proc(^Task_Chain_Search_Index, Task_Chain_Search_Filter) -> ([]Task_Chain_Search_Hit, bool),
+	focus: string, embed: proc(^Task_Chain_Search_State, string, []f32, time.Tick) -> Recall_Query_Vector) -> (selection: Prompt_Recall) {
 	if owner == "" { selection.trace.status = .No_Owner; return }
 	if !recall_query_input_valid(query) { selection.trace.status = .Invalid_Query; return }
-	deadline := time.tick_add(time.tick_now(), budget)
+	deadline := time.tick_add(started, budget)
+	buffer: [1024]f32
+	defer crypto.zero_explicit(&buffer, size_of(buffer))
+	vector: Recall_Query_Vector
+	if embed != nil do vector = embed(state, query, buffer[:], time.tick_add(started, min(budget, PROMPT_RECALL_EMBED_BUDGET)))
 	selection.trace.status = recall_delivery_lock(state, deadline)
 	if selection.trace.status != .Ready do return
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	index := &state.index
+	if !recall_vectors_usable(index) do vector = {}
 	previous := recall_delivery_deadline
 	recall_delivery_deadline = deadline
 	defer recall_delivery_deadline = previous
@@ -96,7 +117,7 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 		owner = owner, kinds = PROMPT_RECALL_KINDS + ",memory" if include_memory else PROMPT_RECALL_KINDS,
 		not_chains = scope.chain, not_tasks = scope.task,
 		viewer_project = scope.project, viewer_template = template,
-	}, 64, {}, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil, focus=focus)
+	}, 64, vector, now, scope, min_score=PROMPT_RECALL_MIN_SCORE if delivery else 0, delivery=&selection.trace if delivery else nil, focus=focus)
 	if !ok || recall_delivery_deadline_passed(deadline) {
 		task_chain_search_hits_destroy(selection.prior)
 		selection.prior = nil
@@ -107,11 +128,11 @@ prompt_recall_select :: proc(state: ^Task_Chain_Search_State, query, owner: stri
 	selection.vault_generation = state.vault_generation
 	selection.available = true
 	if include_memory && !recall_delivery_deadline_passed(deadline) {
-		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, {}, now, scope)
+		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, vector, now, scope)
 	}
 	if scope.chain != "" && !recall_delivery_deadline_passed(deadline) {
 		filter := Task_Chain_Search_Filter{owner = owner, kinds = "dead_end", chains = scope.chain, raw_excerpt = true}
-		ranked, ranked_ok := recall_hybrid_query(index, query, filter, 24, {}, now, scope)
+		ranked, ranked_ok := recall_hybrid_query(index, query, filter, 24, vector, now, scope)
 		recent: []Task_Chain_Search_Hit
 		recent_ok: bool
 		if ranked_ok && !recall_delivery_deadline_passed(deadline) do recent, recent_ok = recent_dead(index, filter)
@@ -233,6 +254,49 @@ prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[strin
 	}
 	trace.attached = count
 	return strings.to_string(b)
+}
+
+// A selection that could have run but did not finish leaves a visible line in
+// place of the section, so an agent knows to look instead of assuming nothing
+// relevant exists. Disabled, unscoped or sealed briefs stay silent as before.
+prompt_recall_not_loaded_reason :: proc(status: Recall_Delivery_Status) -> string {
+	#partial switch status {
+	case .Deadline: return "timeout"
+	case .Busy: return "index busy"
+	case .Cold: return "index warming up"
+	case .Stale: return "index refreshing"
+	case .Fenced: return "index changed while rendering"
+	case .Vault_Locked: return "vault locked"
+	case .Query_Error: return "query error"
+	}
+	return ""
+}
+
+// The goal is already plaintext in TASK.md. Keep one line that pastes safely
+// inside double quotes: no quote, backtick, dollar, backslash or control byte.
+prompt_recall_command_query :: proc(text: string) -> string {
+	head := bridge_taskv2_utf8_head(prompt_recall_first_line(text), 160)
+	b := strings.builder_make(context.temp_allocator)
+	space := false
+	for ch in head {
+		if ch < ' ' || ch == 0x7f || ch == '"' || ch == '`' || ch == '$' || ch == '\\' || ch == ' ' {
+			space = strings.builder_len(b) > 0
+			continue
+		}
+		if space do strings.write_byte(&b, ' ')
+		space = false
+		strings.write_rune(&b, ch)
+	}
+	return strings.to_string(b)
+}
+
+prompt_recall_not_loaded :: proc(status: Recall_Delivery_Status, goal: string, max_bytes: int) -> string {
+	reason := prompt_recall_not_loaded_reason(status)
+	if reason == "" do return ""
+	query := prompt_recall_command_query(goal) if prompt_recall_plain(goal) else ""
+	if query == "" do query = "<your goal>"
+	text := fmt.tprintf("\n## Relevant prior work\nPrior work not loaded (%s); run `ham-ctl recall \"%s\"`\n", reason, query)
+	return text if len(text) <= max_bytes else ""
 }
 
 Prompt_Dead_End :: struct {
