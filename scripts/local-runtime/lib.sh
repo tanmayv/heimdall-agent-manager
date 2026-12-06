@@ -6,7 +6,9 @@
 # the PowerShell launchers and the preview integration can follow it exactly.
 # Sourced, never executed. Every function is prefixed lr_.
 
-LR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Physical path (pwd -P): Vite rooted at a symlinked path (e.g. /home -> /var/home)
+# resolves modules to the real path and then serves them untransformed.
+LR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 LR_HELPERS="$LR_ROOT/scripts/local-runtime"
 
 lr_log() { printf '[%s] %s\n' "${LR_TAG:-local}" "$*"; }
