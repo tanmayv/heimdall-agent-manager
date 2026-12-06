@@ -97,6 +97,7 @@ recall_feed_replace :: proc(index: ^Task_Chain_Search_Index, wire: contracts.Rec
 			parent := d
 			parent.title = ""
 			if !task_chain_search_index_upsert(index, parent) do return false
+			if !recall_task_text_store(index, d, doc.goal) do return false
 			return !doc.history_complete || recall_history_index(index, d, doc.history, doc.history_attempt_limit, kr)
 		}
 		parts := make([dynamic]string, 0, len(doc.acceptance) + 2)
@@ -213,8 +214,23 @@ bridge_recall_feed_refresh :: proc(kr: ^vault.Vault_Keyring, generation: i64) {
 		if !page.has_more {
 			bridge_recall_completion_refresh(owner, kr, generation)
 			bridge_topic_automation_tick(kr,generation)
+			bridge_knowledge_check_refresh(owner, generation)
 			return
 		}
 		after = page.next_revision
 	}
+}
+
+// Keeps a compacted task's title and goal beside its metadata-only row.
+recall_task_text_store :: proc(index: ^Task_Chain_Search_Index, d: Task_Chain_Search_Document, goal: string) -> bool {
+	text := strings.trim_space(strings.join({d.title, goal}, "\n", context.temp_allocator))
+	defer recall_feed_destroy_plain(text)
+	if text == "" do return true
+	stmt: Task_Chain_Search_Stmt
+	sql :: `INSERT OR REPLACE INTO recall_task_text(rowid, text)
+		SELECT rowid, ? FROM task_chain_search_docs WHERE kind = 'task' AND id = ? AND attempt_no = 0 AND part = 0`
+	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return false
+	defer sqlite3_finalize(stmt)
+	if !task_chain_search_bind_text(stmt, 1, text) || !task_chain_search_bind_text(stmt, 2, d.id) do return false
+	return sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_DONE
 }
