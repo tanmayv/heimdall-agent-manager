@@ -128,11 +128,11 @@ prompt_recall_select_by :: proc(state: ^Task_Chain_Search_State, query, owner: s
 	selection.vault_generation = state.vault_generation
 	selection.available = true
 	if include_memory && !recall_delivery_deadline_passed(deadline) {
-		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, vector, now, scope)
+		selection.memory, _ = recall_hybrid_query(index, query, {owner = owner, kinds = "memory"}, RECALL_ARM_DEPTH, vector, now, scope, sentence = true)
 	}
 	if scope.chain != "" && !recall_delivery_deadline_passed(deadline) {
 		filter := Task_Chain_Search_Filter{owner = owner, kinds = "dead_end", chains = scope.chain, raw_excerpt = true}
-		ranked, ranked_ok := recall_hybrid_query(index, query, filter, 24, vector, now, scope)
+		ranked, ranked_ok := recall_hybrid_query(index, query, filter, 24, vector, now, scope, sentence = true)
 		recent: []Task_Chain_Search_Hit
 		recent_ok: bool
 		if ranked_ok && !recall_delivery_deadline_passed(deadline) do recent, recent_ok = recent_dead(index, filter)
