@@ -4,6 +4,7 @@ import {
   FILES_TAB_ID,
   NEW_TAB_ID,
   OVERVIEW_TAB_ID,
+  TASKS_TAB_ID,
   auxTabId,
   createAuxTab,
   decodeAuxTabId,
@@ -92,11 +93,11 @@ export function auxTreeKey(treeId: AuxTreeId | null | undefined): string {
 
 /**
  * Jetski `createDefaultPaneState()`: no stored tabs, the fixed overview tab
- * active. In Heimdall the overview is the Chain Overview, or Files for an agent
- * that has no chain.
+ * active. In Heimdall that is Tickets for a chain (the chain overview now sits
+ * beside the conversation), or Files for an agent that has no chain.
  */
 export function createDefaultAuxPane(hasChain: boolean): AuxTabbedPane {
-  return { tabs: [], activeTabId: hasChain ? OVERVIEW_TAB_ID : FILES_TAB_ID };
+  return { tabs: [], activeTabId: hasChain ? TASKS_TAB_ID : FILES_TAB_ID };
 }
 
 export function getAuxPane(

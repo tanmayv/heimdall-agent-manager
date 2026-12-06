@@ -338,9 +338,9 @@ test('aux dock: one strip, only the active tab is mounted, multiple shell tabs, 
         await settle();
       });
 
-      // ONE strip with every tab (seeded overview materialized + 2 shells + preview).
+      // ONE strip with every tab (seeded Tickets materialized + 2 shells + preview).
       assert.equal(qa('[data-debug-id^="aux-tab-strip-"]').length, 1);
-      for (const id of ['overview', 'shell__s-1', 'shell__s-2', 'preview__srv:3000']) {
+      for (const id of ['tasks', 'shell__s-1', 'shell__s-2', 'preview__srv:3000']) {
         assert.ok(q(`[data-debug-id="aux-tab-${id}"]`), `strip shows ${id}`);
       }
       // No split controls inside the aux.

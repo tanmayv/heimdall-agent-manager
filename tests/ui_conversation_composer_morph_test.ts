@@ -112,7 +112,7 @@ test('conversation composer is the morph shell: collapsed pill keeps classic IDs
     assert.ok(card.classList.contains('ui-frost-card'), 'frost rim kept');
     for (const id of ['conversation-composer-shell', 'conversation-composer-frost', 'conversation-composer-context', 'conversation-composer-bridge-chip',
       'conversation-runtime-status-chip', 'conversation-composer-status', 'conversation-composer-input', 'conversation-composer-toolbar', 'conversation-attach-btn',
-      'conversation-attach-input', 'conversation-request-pane-btn', 'conversation-tasks-btn', 'conversation-runtime-menu-btn', 'conversation-composer-send-btn',
+      'conversation-attach-input', 'conversation-runtime-menu-btn', 'conversation-composer-send-btn',
       'conversation-composer-morph-context', 'conversation-composer-morph-tools', 'conversation-composer-morph-trailing', 'conversation-composer-morph-spacer']) {
       assert.ok(q(id), `${id} rendered`);
     }
@@ -283,7 +283,7 @@ test('aux sub-agent chat: the mobile sheet is the visible region and the chat si
 // click is only dispatched when the target is not inert (a browser never delivers it into an
 // inert subtree; jsdom does not model inert, so it is checked at dispatch time).
 for (const aux of [false, true]) {
-  test(`${aux ? 'aux sub-agent' : 'main'} chat: WebKit-style presses on + and terminal run their handlers; the card stays open until a press outside`, async () => {
+  test(`${aux ? 'aux sub-agent' : 'main'} chat: WebKit-style presses on + run their handlers; the card stays open until a press outside`, async () => {
     const opened: string[] = [];
     // Main chat: the workbench owns the aux dock, so the pane's opener is a prop. Aux: the
     // real AuxDock opener adds a tab to the store.
@@ -314,22 +314,10 @@ for (const aux of [false, true]) {
       assert.equal(expanded(), 'true', 'still engaged after the chooser closes: focus never left for somewhere else');
       await press(outside);
       assert.equal(expanded(), 'false', 'a press outside the composer collapses it');
-      // Terminal: open the card again, press it, and the handler must run.
-      await focusIn(q('conversation-composer-input'));
-      const terminal = q('conversation-request-pane-btn');
-      assert.ok(terminal, 'terminal button rendered');
-      const before = JSON.stringify(store.getState().auxPanes);
-      assert.equal(await press(terminal), true, 'terminal was inert when its click was dispatched');
-      if (aux) {
-        // In the aux dock the terminal opens as the active tab, replacing this chat.
-        assert.notEqual(JSON.stringify(store.getState().auxPanes), before);
-        assert.match(JSON.stringify(store.getState().auxPanes), /"activeTabId":"pty__worker"/, 'terminal button opened the terminal tab');
-      } else {
-        assert.deepEqual(opened, ['agentPty'], 'terminal button opened a terminal tab');
-        assert.equal(expanded(), 'true', 'still engaged after the terminal press');
-        await press(outside);
-        assert.equal(expanded(), 'false');
-      }
+      // The terminal and tickets buttons left the composer (the chain overview and the side pane cover them).
+      assert.equal(q('conversation-request-pane-btn'), null);
+      assert.equal(q('conversation-tasks-btn'), null);
+      void store; void opened;
     });
   });
 }

@@ -1,4 +1,7 @@
 import { CallButton, CallStrip } from '../voice/CallControls';
+import { ChainSidePanel, OverviewBadgeDot, useChainPanelData } from '../chat/ChainSidePanel';
+import { setChainPanelOpen, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
+import { overviewButtonLabel } from '../chat/chainPanelModel';
 import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
@@ -7,7 +10,7 @@ import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
 import { formatMessageTimestamp } from '../chat/formatMessageTimestamp';
 import { ComposerAttachmentTray } from '../chat/ComposerAttachmentTray';
 import { useComposerAttachments } from '../chat/useComposerAttachments';
-import { VoiceRecorderPanel, useVoiceMessage } from '../chat/VoiceRecorderPanel';
+import { VoiceRecorderPanel, VoiceRecordingControls, useVoiceMessage } from '../chat/VoiceRecorderPanel';
 import { agentRepliesLoaded, hasLiveAgentOutput, newestAgentReplyId, selectAgentOutputTurns } from '../../store/agentOutputSlice';
 import AgentOutputBlocks from '../chat/AgentOutputBlocks';
 import React, {
@@ -1164,6 +1167,17 @@ export function AgentChatPane({
     [onOpenAuxTab],
   );
 
+  // Chain overview beside the conversation (desktop column / mobile sheet).
+  const chainPanelOpen = useChainPanelOpen(isMobile);
+  const chainPanel = useChainPanelData(isAuxSubagent ? '' : chainId);
+  const openChainAgent = useCallback(
+    (targetInstanceId: string, name: string) => {
+      if (!targetInstanceId || targetInstanceId === agentInstanceId) return;
+      openAux({ type: 'subagentChat', agentInstanceId: targetInstanceId }, name);
+    },
+    [agentInstanceId, openAux],
+  );
+
   const handleOpenPtyTab = useCallback(() => {
     const label = agentDisplayName || editableTitle || agentInstanceId;
     openAux({ type: 'agentPty', agentInstanceId }, `${label} terminal`);
@@ -1206,6 +1220,8 @@ export function AgentChatPane({
   // Mirrors updateFilePickerPending as render state: the native file chooser holds the
   // morphing composer open until it reports a choice or a cancel.
   const [filePickerOpen, setFilePickerOpen] = useState(false);
+  // Recording happens inside the composer: "Listening…" in the field, meter + Cancel/Done in the toolbar.
+  const voiceRecordingInline = voice.recorder.phase === 'recording' || voice.recorder.phase === 'requesting' || voice.finishing;
   const updateBlockers = useRef({ attachments, quotes, voiceActive: voice.active });
   updateBlockers.current = { attachments, quotes, voiceActive: voice.active };
   useEffect(() => desktopUpdatePreparation.register({
@@ -3056,7 +3072,9 @@ export function AgentChatPane({
         }}
         onPaste={handleComposerPaste}
         placeholder={
-          isMobile
+          voiceRecordingInline
+            ? 'Listening…'
+            : isMobile
             ? 'Message the agent…'
             : 'Message the agent… (Cmd/Ctrl+Enter to send)'
         }
@@ -3068,16 +3086,14 @@ export function AgentChatPane({
       compactModel: isSmallComposer,
       provider: activeProvider,
       model: instanceModel,
-      onSettings: openAgentSettings,
+      onSettings: voiceRecordingInline ? undefined : openAgentSettings,
       onUpload: openAttachmentPicker,
       uploadDisabled: normalSendBusy || configurationInputBlocked,
       onRecord: () => { if (!desktopUpdateFrozen()) void voice.recorder.start(); },
       recordDisabled: voice.recorder.phase !== 'idle' || normalSendBusy || configurationInputBlocked,
       recordActive: voice.recorder.phase !== 'idle',
       sendDisabled,
-      paneExpanded: false,
-      onPaneToggle: handleOpenPtyTab,
-      onOpenTasks: chainId ? () => openAux({ type: 'tasks' }) : undefined,
+      // Terminal and Tickets live in the side pane and the chain overview, not the composer.
     };
     const runtimeLabel = needsStart
       ? 'Stopped'
@@ -3176,8 +3192,10 @@ export function AgentChatPane({
           <ComposerAttachmentTray attachments={attachments} isMobile={isMobile} disabled={normalSendBusy}
             onRetry={a => void uploadAttachment(a.file, a.localId)}
             onRemove={localId => setAttachments(prev => prev.filter(item => item.localId !== localId))} />
-          <VoiceRecorderPanel recorder={voice.recorder} isMobile={isMobile} debugPrefix="conversation"
-            sendDisabled={normalSendBusy || Boolean(writeBlockReason)} onSend={voice.send} />
+          {!voice.finishing ? (
+            <VoiceRecorderPanel recorder={voice.recorder} isMobile={isMobile} debugPrefix="conversation" inlineRecording
+              sendDisabled={normalSendBusy || Boolean(writeBlockReason)} onSend={voice.send} />
+          ) : null}
           <input
             ref={fileInputRef}
             data-debug-id="conversation-attach-input"
@@ -3339,6 +3357,9 @@ export function AgentChatPane({
                 {...composerActions}
                 readOnly={conversationReadOnly}
                 pendingActions={
+                  voiceRecordingInline ? (
+                    <VoiceRecordingControls recorder={voice.recorder} debugPrefix="conversation" isMobile={isMobile} onDone={voice.finish} />
+                  ) :
                   // With the settings panel enabled its staged-changes footer owns
                   // Discard/Apply for the draft, so the composer shows none.
                   pendingReconfig && !settingsPanelEnabled ? (
@@ -3645,10 +3666,6 @@ export function AgentChatPane({
                 </span>
                 <Icon name="chevron-down" size={13} className="shrink-0 text-muted" />
               </button>
-              <CallButton target={{ agentId: agentInstanceId, conversationId, name: callRecipientName,
-                href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
-                disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
-                  !acpConversation ? 'Calls require an ACP agent.' : undefined)} />
             </div>
           )}
           {titleError ? (
@@ -3675,18 +3692,6 @@ export function AgentChatPane({
           ) : null}
 
           {headerTrailing}
-          {settingsPanelEnabled ? (
-            <UiIconButton
-              ref={settingsPanel.gearRef}
-              icon="gear"
-              label="Agent settings"
-              variant={settingsPanel.open ? 'solid' : 'ghost'}
-              size={isMobile ? 'md' : 'sm'}
-              aria-expanded={settingsPanel.open}
-              data-debug-id="conversation-agent-settings-btn"
-              onClick={settingsPanel.toggle}
-            />
-          ) : null}
           <Menu
             align="end"
             label="Conversation options"
@@ -3829,6 +3834,26 @@ export function AgentChatPane({
               ) : null}
             </div>
           </Menu>
+          <CallButton target={{ agentId: agentInstanceId, conversationId, name: callRecipientName,
+            href: buildConversationHash([routeInstanceId]), writeGeneration: writeGeneration || undefined }}
+            disabledReason={writeBlockReason || vaultSendBlocked?.message || (!conversationId ? 'Conversation is unavailable.' :
+              !acpConversation ? 'Calls require an ACP agent.' : undefined)} />
+          {chainId ? (
+            <button
+              type="button"
+              data-debug-id="conversation-chain-overview-btn"
+              aria-label={overviewButtonLabel(chainPanelOpen, chainPanel.badge)}
+              title={overviewButtonLabel(chainPanelOpen, chainPanel.badge)}
+              aria-pressed={chainPanelOpen}
+              onClick={() => toggleChainPanel(isMobile)}
+              className={`relative grid ${chromeIconButtonSizeClass(isMobile)} shrink-0 place-items-center transition-colors ${
+                chainPanelOpen && !isMobile ? 'bg-neutral-soft text-primary' : 'text-muted hover:bg-neutral-soft hover:text-primary'
+              }`}
+            >
+              <Icon name="activity" size={isMobile ? 20 : 17} />
+              <OverviewBadgeDot badge={chainPanel.badge} />
+            </button>
+          ) : null}
           {/* Jetski: in split view the focused pane shows a close ✕. */}
           {isMultiPane && isFocusedPane && onClosePane ? (
             <button
@@ -4000,6 +4025,18 @@ export function AgentChatPane({
         </FloatingComposerDock>
       </div>
       </div>
+
+      {!isAuxSubagent && chainId ? (
+        <ChainSidePanel
+          chainId={chainId}
+          isMobile={isMobile}
+          open={chainPanelOpen}
+          onOpenChange={(open) => setChainPanelOpen(isMobile, open)}
+          agentInstanceId={agentInstanceId}
+          onOpenTab={openAux}
+          onOpenAgentChat={openChainAgent}
+        />
+      ) : null}
 
       <AgentSettingsPanel
         state={settingsPanel}

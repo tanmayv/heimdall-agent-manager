@@ -287,8 +287,8 @@ test('Fresh bot pane: the shared model picker excludes providers outside owner p
     experiments: [{ key: 'agent_settings_panel', enabled: true }],
     placement: [{ bridge_id: 'b', provider: 'claude', model: 'opus', tier: 'allowed' }] };
   await fixture(hub, async ({ q, wait }) => {
-    await wait(() => Boolean(q('conversation-agent-settings-btn')));
-    await act(async () => q('conversation-agent-settings-btn')!.click());
+    await wait(() => Boolean(q('conversation-runtime-menu-btn')));
+    await act(async () => q('conversation-runtime-menu-btn')!.click());
     await wait(() => Boolean(q('agent-panel-model-provider-claude')), 'allowed model provider shown');
     assert.equal(q('agent-panel-model-provider-codex'), null, 'installed but policy-forbidden provider is not selectable');
   });
@@ -541,19 +541,17 @@ test('ACP pane: a failed batch says so and Retry reuses its request_id for the m
 // Agent settings panel (agent_settings_panel experiment): the gear and the composer
 // settings chip open the panel (a drawer at jsdom's 1024px) instead of the modal, the
 // Runtime card shows this instance, and the staged-changes footer applies the draft.
-test('Agent settings panel: flag on opens the panel from the gear and the composer chip; flag off keeps the modal', async () => {
+test('Agent settings panel: flag on opens the panel from the composer chip; flag off keeps the modal', async () => {
   const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
     experiments: [{ key: 'agent_settings_panel', enabled: true }] };
   await fixture(hub, async ({ q, wait, dom }) => {
-    await wait(() => Boolean(q('conversation-agent-settings-btn')), 'gear rendered');
-    const gear = q('conversation-agent-settings-btn')!;
-    assert.equal(gear.getAttribute('aria-label'), 'Agent settings');
-    assert.equal(gear.getAttribute('aria-expanded'), 'false');
-    await act(async () => gear.click());
+    await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
+    // The header keeps call, overview and side-pane toggles; Agent settings lives in the ⋮ menu and the composer chip.
+    assert.equal(q('conversation-agent-settings-btn'), null, 'no gear in the header');
+    await act(async () => q('conversation-runtime-menu-btn')!.click());
     await wait(() => Boolean(q('agent-panel-runtime')), 'panel with runtime section');
     assert.equal(q('agent-panel')!.getAttribute('data-mode'), 'drawer');
     assert.equal(q('conversation-runtime-modal'), null, 'no modal');
-    assert.equal(gear.getAttribute('aria-expanded'), 'true');
     assert.equal(q('agent-panel-runtime-status')!.textContent, 'Running');
     assert.equal(q('agent-panel-runtime-provider')!.textContent, 'Claude Code');
     assert.equal(q('agent-panel-runtime-model')!.textContent, 'opus');
@@ -593,8 +591,8 @@ test('Agent settings panel draft: connection and bypass stage, ACP gate blocks A
     experiments: [{ key: 'agent_settings_panel', enabled: true }],
     acpAvailability: { available: false, reason: 'adapter_missing', fix: 'install_adapter' } };
   await fixture(hub, async ({ q, wait }) => {
-    await wait(() => Boolean(q('conversation-agent-settings-btn')), 'gear rendered');
-    await act(async () => q('conversation-agent-settings-btn')!.click());
+    await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
+    await act(async () => q('conversation-runtime-menu-btn')!.click());
     for (const id of ['agent-panel-bridge', 'agent-panel-model', 'agent-panel-connection', 'agent-panel-permissions']) {
       await wait(() => Boolean(q(id)), `${id} rendered`);
     }
@@ -630,8 +628,8 @@ test('Agent settings panel draft: connection and bypass stage, ACP gate blocks A
   const ready: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
     experiments: [{ key: 'agent_settings_panel', enabled: true }], acpAvailability: { available: true, reason: 'ready', fix: null } };
   await fixture(ready, async ({ q, wait }) => {
-    await wait(() => Boolean(q('conversation-agent-settings-btn')), 'gear rendered');
-    await act(async () => q('conversation-agent-settings-btn')!.click());
+    await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
+    await act(async () => q('conversation-runtime-menu-btn')!.click());
     await wait(() => Boolean(q('agent-panel-model-provider-claude')), 'provider rows loaded');
     await act(async () => q('agent-panel-connection-acp')!.click());
     assert.equal(q('agent-panel-connection-acp-alert'), null, 'ready: no alert');
@@ -657,8 +655,8 @@ test('Agent settings panel: each ACP fix calls its existing endpoint on the draf
     const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
       experiments: [{ key: 'agent_settings_panel', enabled: true }], acpAvailability: c.availability, bridgePosts: [] };
     await fixture(hub, async ({ q, wait }) => {
-      await wait(() => Boolean(q('conversation-agent-settings-btn')), 'gear rendered');
-      await act(async () => q('conversation-agent-settings-btn')!.click());
+      await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
+      await act(async () => q('conversation-runtime-menu-btn')!.click());
       await wait(() => Boolean(q('agent-panel-model-provider-claude')), 'provider rows loaded');
       await act(async () => q('agent-panel-connection-acp')!.click());
       await wait(() => Boolean(q(c.button)), `${c.availability.reason}: fix button`);

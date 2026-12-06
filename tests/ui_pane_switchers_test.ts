@@ -412,14 +412,14 @@ test('auxiliary content chords toggle Tasks, Chat overview, and the focused agen
         act,
       );
       await waitFor(
-        () => selectAuxPane(store.getState(), treeId)?.activeTabId === 'overview',
+        () => selectAuxPane(store.getState(), treeId)?.activeTabId === 'tasks',
         act,
       );
 
       await press('s', 'a');
       let hud = doc.querySelector('[data-debug-id="shortcut-chord-hud"]');
       assert.match(hud?.textContent || '', /Tickets/);
-      assert.match(hud?.textContent || '', /Chat overview/);
+      assert.match(hud?.textContent || '', /chain overview/i);
       assert.match(hud?.textContent || '', /Agent PTY/);
       assert.match(hud?.textContent || '', /esc close/i);
       assert.match(hud?.textContent || '', /enter run current/i);
@@ -441,9 +441,12 @@ test('auxiliary content chords toggle Tasks, Chat overview, and the focused agen
       await press('s', 'a', 't');
       assert.equal(selectAuxOpen(store.getState()), false, 'same active target closes the dock');
 
+      // The chain overview sits beside the conversation now, not in the dock.
+      const { isChainPanelOpen } = await import('../src/ui/components/chat/chainPanelState.ts');
+      const before = `${isChainPanelOpen(true)}/${isChainPanelOpen(false)}`;
       await press('s', 'a', 'c');
-      assert.equal(selectAuxPane(store.getState(), treeId)?.activeTabId, 'overview');
-      assert.equal(selectAuxOpen(store.getState()), true);
+      assert.notEqual(`${isChainPanelOpen(true)}/${isChainPanelOpen(false)}`, before, 's a c toggles the chain overview');
+      assert.equal(selectAuxOpen(store.getState()), false, 'the dock stays closed');
 
       // The HUD assertion above verifies that the focused-agent PTY action is
       // registered and enabled. Avoid opening it here: xterm requires browser
@@ -554,7 +557,8 @@ test('s o a opens only the focused pane same-chain agent switcher and reuses in-
       for (const chain of ['chain-1', 'chain-2']) {
         assert.ok(chatChainReads.some(url => url.endsWith(`/task-chains/${chain}?view=summary`)), 'chat loads the chain header');
       }
-      assert.ok(!chatChainReads.some(url => /\/tasks(?:[/?]|$)/.test(url)), 'chat alone never asks for task rows or detail');
+      // The chain overview beside the chat (and its header badge) reads the ticket list; no ticket detail.
+      assert.ok(!chatChainReads.some(url => /\/tasks\/[^/?]+/.test(url)), 'chat alone never asks for ticket detail');
 
       // Pane B starts focused, so its registration must win even though pane A
       // registered the same sequence first.

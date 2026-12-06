@@ -97,6 +97,7 @@ export type IconName =
   | 'save'
   | 'git-branch'
   | 'layers'
+  | 'activity'
   | 'pin'
   | 'star'
   | 'star-filled'
@@ -379,6 +380,9 @@ const PATHS: Record<IconName, ReactElement> = {
       <polyline points="17 21 17 13 7 13 7 21" />
       <polyline points="7 3 7 8 15 8" />
     </g>
+  ),
+  activity: (
+    <path d="M3 12h4l3-7 4 14 3-7h4" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
   ),
   layers: (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
