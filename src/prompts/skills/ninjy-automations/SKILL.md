@@ -24,6 +24,7 @@ An automation is a rule: one or more triggers plus a prompt delivered to a targe
 
 - `./bin/ham-ctl automations trigger-types` lists the event types, their fields, operators and allowed values. Read it before writing an event filter; do not guess field names.
 - `--delay <seconds|Ns|Nm|Nh>` (after the trigger it applies to) waits before delivering, so a burst settles first. `--min-interval <seconds>` on the rule stops it firing more often than that.
+- `--aggregate <duration>` (after an event trigger) collects every match for that window into one prompt, for digests such as `--aggregate 24h`. Put `{{run.events}}` in the prompt to list the events.
 - Bot default: `./bin/ham-ctl automations create --prompt "<text>" --target bot --trigger "cron:0 9 * * 1-5@Asia/Kolkata"`. Explicit `--bot <id>`, `--instance <id>` or `--agent-id <id>` select another owned target.
 - Event example: `--trigger "event:chain.state,state=eq:completed" --entity <chain_id> --delay 30`. Do not send the removed data map/chain_id.
 - An automation can wake an agent the user stopped. Say so when the target is not you.

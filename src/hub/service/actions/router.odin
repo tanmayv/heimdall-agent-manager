@@ -261,7 +261,9 @@ route_prompt :: proc(r:^Router,uow:^iface.Unit_Of_Work,action:domain.Action,run:
  repo:=&uow.repos.actions
  joined,e:=repo.run_joined_count(repo.ctx,run.run_id)
  if e.code!=.None do return "","",e
- body:=render(action.prompt_text,action,run,joined,context.temp_allocator)
+ events_text,events_err:=run_events_text(repo,action,run,joined)
+ if events_err.code!=.None do return "","",events_err
+ body:=render(action.prompt_text,action,run,joined,context.temp_allocator,events_text=events_text)
  metadata,me:=prompt_metadata(repo,action,run,joined)
  if me.code!=.None do return "","",me
  if batch_metadata!="" {body=batch_body; metadata=batch_metadata}
@@ -442,7 +444,9 @@ drain_run :: proc(r:^Router,id:string,hinted:bool,hint_deadline:string="",prepar
   open, exists, open_err := repo.run_open(repo.ctx, action.id)
   if open_err.code != .None do return
   if exists {
-   if open.settle_key!=run.settle_key {
+   // A new aggregate window never folds into an earlier one still being
+   // delivered: its events must reach the agent in their own prompt.
+   if open.settle_key!=run.settle_key || run.settle_key==AGGREGATE_SETTLE_KEY {
     // A trusted timer is already ready even when the hub clock trails NATS.
     // Persist that fact so the terminal wake can find it without another timer.
     if trusted_hint && run.not_before>now {
@@ -491,8 +495,9 @@ drain_run :: proc(r:^Router,id:string,hinted:bool,hint_deadline:string="",prepar
   }
  }
  // Validate before planning: planning can spawn or start an instance.
- // Immediate and rate-limit-only runs never perform this lookup.
- if run.delay_s > 0 {
+ // Immediate and rate-limit-only runs never perform this lookup. An aggregate
+ // run lists many events, so one entity's newer state does not void it.
+ if run.delay_s > 0 && run.settle_key != AGGREGATE_SETTLE_KEY {
   valid, why := event_still_valid(uow.repos, run)
   if !valid {
    if why == "" do why = "superseded"

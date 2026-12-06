@@ -100,7 +100,9 @@ batch_render :: proc(repo:^iface.Action_Repository,members:[]Prepared_Run)->(str
   fired,_:=object["triggered_at"].(string)
   events:=""
   if joined>0 do events=fmt.tprintf(", %d events",joined+1)
-  strings.write_string(&body,fmt.tprintf("\n### %d. %s  (%s, %s%s)\n%s\n",i+1,item.action.name,item.run.event_type,fired,events,render(item.action.prompt_text,item.action,item.run,joined,context.temp_allocator,&untrusted)))
+  events_text,events_err:=run_events_text(repo,item.action,item.run,joined)
+  if events_err.code!=.None do return "","",0,events_err
+  strings.write_string(&body,fmt.tprintf("\n### %d. %s  (%s, %s%s)\n%s\n",i+1,item.action.name,item.run.event_type,fired,events,render(item.action.prompt_text,item.action,item.run,joined,context.temp_allocator,&untrusted,events_text)))
   entry:=make(json.Object,context.temp_allocator)
   for key in ([]string{"action_id","action_name","run_id","trigger_id","event_type","event_id","joined_count"}) do entry[key]=object[key]
   append(&runs,entry)

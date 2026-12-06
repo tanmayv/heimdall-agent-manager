@@ -390,6 +390,9 @@ event:<type>[,<field>=<op>:<value>]..., every:<seconds>, at:<RFC3339>.
 --trigger-json accepts a full trigger object. --entity <id>, --delay <seconds|Ns|Nm|Nh>,
 --filter <field>=<op>:<value> and --filter-file <path> apply to the preceding trigger;
 filters and entity apply to events. Delay zero disables delay; maximum 24 hours.
+--aggregate <seconds|Ns|Nm|Nh> on an event trigger opens one fixed window at the
+first match and collects every later match into the same run; {{run.events}}
+in the prompt lists them (one line each, "+N more" past 16 KiB).
 Tree JSON supports all/any/not and field/op/value checks. Shorthand supports
 eq/ne string values, in/not_in pipe-separated strings, exists:true/false.
 Bare fields mean data.<field>; bare values mean eq. Comma checks form all-of.

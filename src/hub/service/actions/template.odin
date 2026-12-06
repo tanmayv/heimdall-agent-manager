@@ -3,11 +3,13 @@ package actions
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 
 // Scan only the original prompt. Replacement text is never interpreted again.
-render :: proc(prompt: string, action: domain.Action, run: domain.Action_Run, joined_count: int, allocator: mem.Allocator, webhook_data_used:^bool=nil) -> string {
+render :: proc(prompt: string, action: domain.Action, run: domain.Action_Run, joined_count: int, allocator: mem.Allocator, webhook_data_used:^bool=nil, events_text:="") -> string {
 	value: json.Value
 	_ = json.unmarshal(transmute([]u8)run.event_params_json, &value, allocator=allocator)
 	defer json.destroy_value(value, allocator=allocator)
@@ -26,6 +28,10 @@ render :: proc(prompt: string, action: domain.Action, run: domain.Action_Run, jo
 		right += left+2
 		key := strings.trim_space(prompt[left+2:right])
 		replacement, known := render_value(key,action,run,joined_count,params)
+		if key == "run.events" {
+			replacement, known = events_text, true
+			if run.event_type == "webhook.received" && events_text != "" do untrusted = true
+		}
 		if known {
    if run.event_type=="webhook.received" && strings.has_prefix(key,"event.") && replacement!="" {
     if strings.has_prefix(key,"event.data.") || key=="event.json" do untrusted=true
@@ -90,3 +96,51 @@ render_value :: proc(key: string, action: domain.Action, run: domain.Action_Run,
 	return "",false
 }
 
+
+// {{run.events}}: one line per event in the run (its own event, then every
+// joined one), capped so the prompt stays inside the 24 KiB batch limit.
+RUN_EVENTS_MAX_BYTES :: 16 * 1024
+// shortcut: lists at most this many joined rows; the history cap (200 runs per
+// action) can also drop older ones in a very busy window.
+RUN_EVENTS_MAX_ROWS :: 500
+
+run_events_text :: proc(repo: ^iface.Action_Repository, action: domain.Action, run: domain.Action_Run, joined_count: int) -> (string, domain.Domain_Error) {
+	if !strings.contains(action.prompt_text, "run.events") do return "", {}
+	joined, err := repo.run_joined_events(repo.ctx, run.run_id, RUN_EVENTS_MAX_ROWS)
+	if err.code != .None do return "", err
+	total := max(joined_count, len(joined)) + 1
+	b := strings.builder_make(context.temp_allocator)
+	shown := 0
+	for i in 0 ..< 1 + len(joined) {
+		row := run if i == 0 else joined[i-1]
+		line := run_event_line(row)
+		if strings.builder_len(b) + len(line) > RUN_EVENTS_MAX_BYTES do break
+		strings.write_string(&b, line)
+		shown += 1
+	}
+	if shown < total do strings.write_string(&b, fmt.tprintf("+%d more\n", total - shown))
+	return strings.trim_right(strings.to_string(b), "\n"), {}
+}
+
+@(private = "file")
+run_event_line :: proc(row: domain.Action_Run) -> string {
+	value: json.Value
+	_ = json.unmarshal(transmute([]u8)row.event_params_json, &value, allocator = context.temp_allocator)
+	params, _ := value.(json.Object)
+	entity, _ := params["entity"].(json.Object)
+	kind, _ := entity["kind"].(string)
+	id, _ := entity["id"].(string)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, fmt.tprintf("- %s %s:%s", row.event_type, kind, id))
+	data, _ := params["data"].(json.Object)
+	keys := make([dynamic]string, context.temp_allocator)
+	for k in data do append(&keys, k)
+	slice.sort(keys[:])
+	for k in keys {
+		text, scalar := scalar_text(data[k])
+		if !scalar do text = snapshot_encode(data[k])
+		strings.write_string(&b, fmt.tprintf(" %s=%s", k, webhook_prompt_value(text)))
+	}
+	strings.write_string(&b, "\n")
+	return strings.to_string(b)
+}

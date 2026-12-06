@@ -25,3 +25,16 @@ snapshots never reach it. A chain reopening during planning is an accepted race.
 Chain state snapshots compare state plus completion/update timestamp; work
 completion compares work revision. Prompt metadata includes `chain_id` and
 `event_id` when available.
+
+## Aggregate windows
+
+`--aggregate <duration>` (trigger field `aggregate: true` with `delay_s`)
+turns the delay into one fixed window for the whole trigger. The first match
+opens a deferred run due after `delay_s`; every later match in the window is
+stored as a joined run and does not move the timer or replace the snapshot.
+At the deadline the run is delivered once. `{{run.events}}` renders one line
+per event (`- <type> <kind>:<id> key=value ...`), the run's own event first,
+then joined events in stream order, capped at 16 KiB with `+N more`. A match
+after the window has been promoted opens a new window; that window waits for
+the previous run to finish instead of joining it. Triggers without `aggregate`
+behave as before.

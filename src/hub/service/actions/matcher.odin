@@ -177,9 +177,14 @@ handle_message :: proc(r: ^Runtime, msg: Event_View, sweep_before_match:=true) -
 
 // Occurrence receipts retain deduplication even after a pending run is updated
 // to the latest event. A redelivery therefore cannot restart its timer.
+// An aggregate trigger (REQ-TOPQ-6) uses one key for every entity and never
+// moves its timer: the first match opens a fixed window, later matches only
+// add joined receipts, which {{run.events}} lists.
+AGGREGATE_SETTLE_KEY :: "aggregate"
+
 settle_match :: proc(r: ^Runtime, uow: ^iface.Unit_Of_Work, trigger: domain.Action_Trigger, msg: Event_View, run: domain.Action_Run, now: string) -> (bool, domain.Domain_Error) {
  repo := &uow.repos.actions
- key := entity_settle_key(msg)
+ key := AGGREGATE_SETTLE_KEY if trigger.aggregate else entity_settle_key(msg)
  pending, found, err := repo.run_settle_pending(repo.ctx, trigger.trigger_id, key)
  defer domain.action_run_destroy(&pending)
  if err.code != .None do return false, err
@@ -205,6 +210,7 @@ settle_match :: proc(r: ^Runtime, uow: ^iface.Unit_Of_Work, trigger: domain.Acti
  }
  inserted, insert_err := repo.run_insert(repo.ctx, receipt)
  if insert_err.code != .None || !inserted do return inserted, insert_err
+ if found && trigger.aggregate do return true, {}
  if found {
   // Ordered stream delivery normally guarantees this; stale redeliveries must
   // never replace a newer occurrence or move its timer.

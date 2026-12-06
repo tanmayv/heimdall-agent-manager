@@ -42,6 +42,7 @@ new_action_repository :: proc(impl: ^Action_Repo_SQLite, conn: ^Conn) -> iface.A
 		run_transition = actions_run_transition,
 		run_last_started_at = actions_run_last_started_at,
 		run_joined_count = actions_run_joined_count,
+		run_joined_events = actions_run_joined_events,
 		runs_list = actions_runs_list,
 		runs_prune = actions_runs_prune,
 	}
@@ -109,7 +110,9 @@ actions_action_query :: proc(ctx: rawptr, query: string, params: []string) -> ([
 	return result, {}
 }
 
-ACTIONS_TRIGGER_COLUMNS :: "trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s"
+// Columns read by actions_trigger_read; extra selected columns follow them.
+ACTIONS_TRIGGER_COLUMN_COUNT :: 15
+ACTIONS_TRIGGER_COLUMNS :: "trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s,aggregate"
 actions_trigger_read :: proc(stmt: sqlite3_stmt) -> domain.Action_Trigger {
 	return {
 		trigger_id = string(column_text(stmt,0)),
@@ -126,6 +129,7 @@ actions_trigger_read :: proc(stmt: sqlite3_stmt) -> domain.Action_Trigger {
 		created_at = string(column_text(stmt,11)),
 		updated_at = string(column_text(stmt,12)),
         delay_s = int(sqlite3_column_int64(stmt,13)),
+		aggregate = sqlite3_column_int64(stmt,14) != 0,
 	}
 }
 
@@ -243,12 +247,12 @@ actions_trigger_retire :: proc(ctx:rawptr,id:string,rev:int,now:string)->(bool,d
  return actions_write(ctx,"UPDATE action_triggers SET enabled=0,rev=rev+1,updated_at=?3 WHERE trigger_id=?1 AND rev=?2 AND enabled=1;",{id,fmt.tprintf("%d",rev),now})
 }
 
-ACTIONS_SQL_TRIGGER_SAVE :: "INSERT INTO action_triggers(trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) ON CONFLICT(trigger_id) DO UPDATE SET kind=excluded.kind,config=excluded.config,event_type=excluded.event_type,subject_filter=excluded.subject_filter,match_key=excluded.match_key,data_filter=excluded.data_filter,enabled=excluded.enabled,rev=excluded.rev,updated_at=excluded.updated_at,delay_s=excluded.delay_s;"
+ACTIONS_SQL_TRIGGER_SAVE :: "INSERT INTO action_triggers(trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s,aggregate) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) ON CONFLICT(trigger_id) DO UPDATE SET kind=excluded.kind,config=excluded.config,event_type=excluded.event_type,subject_filter=excluded.subject_filter,match_key=excluded.match_key,data_filter=excluded.data_filter,enabled=excluded.enabled,rev=excluded.rev,updated_at=excluded.updated_at,delay_s=excluded.delay_s,aggregate=excluded.aggregate;"
 
 actions_trigger_save :: proc(ctx: rawptr, v: domain.Action_Trigger) -> domain.Domain_Error {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
-	_, err := actions_write(ctx,ACTIONS_SQL_TRIGGER_SAVE,{string(v.trigger_id),string(v.action_id),string(v.owner_user_id),string(v.kind),string(v.config_json),string(v.event_type),string(v.subject_filter),string(v.match_key),string(v.data_filter_json),("1" if v.enabled else "0"),fmt.tprintf("%d",v.rev),string(v.created_at),string(v.updated_at),fmt.tprintf("%d",v.delay_s)})
+	_, err := actions_write(ctx,ACTIONS_SQL_TRIGGER_SAVE,{string(v.trigger_id),string(v.action_id),string(v.owner_user_id),string(v.kind),string(v.config_json),string(v.event_type),string(v.subject_filter),string(v.match_key),string(v.data_filter_json),("1" if v.enabled else "0"),fmt.tprintf("%d",v.rev),string(v.created_at),string(v.updated_at),fmt.tprintf("%d",v.delay_s),("1" if v.aggregate else "0")})
 	return err
 }
 
@@ -283,7 +287,7 @@ actions_get :: proc(ctx: rawptr, id: domain.Action_ID) -> (domain.Action, bool, 
 	return rows[0],true,{}
 }
 
-ACTIONS_SQL_TRIGGER_GET :: "SELECT trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s FROM action_triggers WHERE trigger_id=?1;"
+ACTIONS_SQL_TRIGGER_GET :: "SELECT trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s,aggregate FROM action_triggers WHERE trigger_id=?1;"
 
 actions_trigger_get :: proc(ctx: rawptr, id: string) -> (domain.Action_Trigger, bool, domain.Domain_Error) {
 	guard := tx_repository_enter()
@@ -332,7 +336,7 @@ actions_rules_list :: proc(ctx: rawptr, id: domain.Action_ID) -> ([]domain.Actio
 	return actions_rule_query(ctx,ACTIONS_SQL_RULES_LIST,{string(id)})
 }
 
-ACTIONS_SQL_TRIGGERS_LIST :: "SELECT trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s FROM action_triggers WHERE action_id=?1 ORDER BY created_at,trigger_id;"
+ACTIONS_SQL_TRIGGERS_LIST :: "SELECT trigger_id,action_id,owner_user_id,kind,config,event_type,subject_filter,match_key,data_filter,enabled,rev,created_at,updated_at,delay_s,aggregate FROM action_triggers WHERE action_id=?1 ORDER BY created_at,trigger_id;"
 
 actions_triggers_list :: proc(ctx: rawptr, id: domain.Action_ID) -> ([]domain.Action_Trigger, domain.Domain_Error) {
 	guard := tx_repository_enter()
@@ -340,7 +344,7 @@ actions_triggers_list :: proc(ctx: rawptr, id: domain.Action_ID) -> ([]domain.Ac
 	return actions_trigger_query(ctx,ACTIONS_SQL_TRIGGERS_LIST,{string(id)})
 }
 
-ACTIONS_SQL_TRIGGERS_EFFECTIVE :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE t.kind=?1 AND t.enabled=1 AND a.enabled=1 ORDER BY t.created_at,t.trigger_id;"
+ACTIONS_SQL_TRIGGERS_EFFECTIVE :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s,t.aggregate FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE t.kind=?1 AND t.enabled=1 AND a.enabled=1 ORDER BY t.created_at,t.trigger_id;"
 
 actions_triggers_effective :: proc(ctx: rawptr, kind: string) -> ([]domain.Action_Trigger, domain.Domain_Error) {
 	guard := tx_repository_enter()
@@ -348,7 +352,7 @@ actions_triggers_effective :: proc(ctx: rawptr, kind: string) -> ([]domain.Actio
 	return actions_trigger_query(ctx,ACTIONS_SQL_TRIGGERS_EFFECTIVE,{kind})
 }
 
-ACTIONS_SQL_TRIGGERS_EFFECTIVE_OWNER :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE t.owner_user_id=?1 AND t.enabled=1 AND a.enabled=1 ORDER BY t.created_at,t.trigger_id;"
+ACTIONS_SQL_TRIGGERS_EFFECTIVE_OWNER :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s,t.aggregate FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE t.owner_user_id=?1 AND t.enabled=1 AND a.enabled=1 ORDER BY t.created_at,t.trigger_id;"
 actions_triggers_effective_owner :: proc(ctx:rawptr,owner:string)->([]domain.Action_Trigger,domain.Domain_Error) {
  guard:=tx_repository_enter()
  defer tx_repository_leave(guard)
@@ -369,7 +373,7 @@ actions_projection_rules_owner :: proc(ctx:rawptr,owner:string)->([]iface.Action
   rc:=sqlite3_step(stmt)
   if rc==SQLITE_DONE do break
   if rc!=SQLITE_ROW {iface.action_projection_rows_destroy(rows[:]);return nil,domain.domain_error(.Internal_Error,"could not read action projection rules")}
-  append(&rows,iface.Action_Projection_Row{trigger=actions_trigger_read(stmt),prompt_text=string(column_text(stmt,14))})
+  append(&rows,iface.Action_Projection_Row{trigger=actions_trigger_read(stmt),prompt_text=string(column_text(stmt,ACTIONS_TRIGGER_COLUMN_COUNT))})
  }
  result:=make([]iface.Action_Projection_Row,len(rows))
  copy(result,rows[:]);delete(rows)
@@ -476,6 +480,23 @@ actions_run_joined_count :: proc(ctx: rawptr, run_id: string) -> (int, domain.Do
 	return int(sqlite3_column_int64(stmt, 0)), {}
 }
 
+// Events that joined a run, oldest first: the source of {{run.events}}.
+actions_run_joined_events :: proc(ctx: rawptr, run_id: string, limit: int) -> ([]domain.Action_Run, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := actions_prepare(ctx, "SELECT event_type,event_params FROM action_runs WHERE joined_run_id=?1 AND state='joined' ORDER BY stream_sequence,created_at,run_id LIMIT ?2;", {run_id, fmt.tprintf("%d", limit)})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Action_Run, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, domain.domain_error(.Internal_Error, "could not list joined runs")
+		append(&out, domain.Action_Run{event_type = strings.clone(string(column_text(stmt,0)), context.temp_allocator), event_params_json = strings.clone(string(column_text(stmt,1)), context.temp_allocator)})
+	}
+	return out[:], {}
+}
+
 ACTIONS_SQL_RUNS_PRUNE :: "DELETE FROM action_runs WHERE action_id=?1 AND state NOT IN ('queued','deferred','routed') AND (created_at<?2 OR run_id NOT IN (SELECT run_id FROM action_runs WHERE action_id=?1 ORDER BY created_at DESC,run_id DESC LIMIT ?3));"
 
 actions_runs_prune :: proc(ctx: rawptr, id: domain.Action_ID, keep: int, cutoff: string) -> domain.Domain_Error {
@@ -504,7 +525,7 @@ actions_rules_for_owner :: proc(ctx:rawptr,owner:string)->([]iface.Action_Rule_R
   append(&rows,iface.Action_Rule_Row{column_text(stmt,4),actions_rule_read(stmt)})
  }
 }
-ACTIONS_SQL_TRIGGERS_OWNER :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE a.owner_user_id=?1 ORDER BY t.action_id,t.created_at,t.trigger_id;"
+ACTIONS_SQL_TRIGGERS_OWNER :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s,t.aggregate FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE a.owner_user_id=?1 ORDER BY t.action_id,t.created_at,t.trigger_id;"
 actions_triggers_for_owner :: proc(ctx:rawptr,owner:string)->([]domain.Action_Trigger,domain.Domain_Error) {
  guard:=tx_repository_enter(); defer tx_repository_leave(guard)
  return actions_trigger_query(ctx,ACTIONS_SQL_TRIGGERS_OWNER,{owner})

@@ -122,7 +122,7 @@ ctl_automation_request :: proc(tokens, args: []string) -> (Ctl_Request, bool) {
 		switch flag {
 		case "--disabled", "--disable", "--enable":
  body["enabled"]=json.Boolean(flag=="--enable")
-		case "--prompt", "--name", "--min-interval", "--agent-id", "--project", "--instance-strategy", "--rule", "--instance", "--bot", "--target", "--trigger", "--trigger-json", "--delay", "--filter", "--filter-file", "--entity":
+		case "--prompt", "--name", "--min-interval", "--agent-id", "--project", "--instance-strategy", "--rule", "--instance", "--bot", "--target", "--trigger", "--trigger-json", "--delay", "--aggregate", "--filter", "--filter-file", "--entity":
 			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "--") do return {}, false
 			i += 1
 			value := args[i]
@@ -155,6 +155,15 @@ ctl_automation_request :: proc(tokens, args: []string) -> (Ctl_Request, bool) {
                 trigger, valid_object := triggers[len(triggers)-1].(json.Object)
                 if !valid_object do return {}, false
                 trigger["delay_s"] = json.Integer(delay)
+   case "--aggregate":
+                // One fixed window collecting every match into one run.
+                if len(triggers) == 0 do return {}, false
+                window, valid := ctl_action_delay(value)
+                if !valid || window == 0 do return {}, false
+                trigger, valid_object := triggers[len(triggers)-1].(json.Object)
+                if !valid_object do return {}, false
+                trigger["delay_s"] = json.Integer(window)
+                trigger["aggregate"] = json.Boolean(true)
             case "--prompt":
 				body["prompt_text"] = json.String(value)
 			case "--name":
@@ -349,6 +358,8 @@ Triggers:
   --filter-file <path>            JSON filter tree on preceding event; any/all/not allowed.
   --entity <id>                   Pin preceding event trigger to an owned entity.
   --delay <seconds|Ns|Nm|Nh>       Preceding trigger delay; 0 disables, max 24 hours.
+  --aggregate <seconds|Ns|Nm|Nh>   Preceding event trigger collects every match for this
+                                 window into one run; list them with {{run.events}}.
 Filter shorthand: eq/ne use a string; in/not_in use | separated strings;
 exists:true or exists:false. A missing op means eq. Bare fields mean data.<field>.
 Several comma checks form all-of. Use --filter-file instead of shorthand for a tree.
@@ -357,6 +368,7 @@ Examples:
   ham-ctl automations create --prompt 'Review' --bot bot_1 --trigger 'cron:0 9 * * 1-5@Asia/Kolkata'
   ham-ctl automations create --prompt 'Summarize' --instance inst_1 --trigger 'event:chain.state,state=in:completed|cancelled' --entity chain_1 --delay 30
   ham-ctl automations update act_1 --trigger event:chain.state --filter-file rule.json
+  ham-ctl automations create --prompt 'Daily digest: {{run.events}}' --agent-id agt_1 --trigger event:chain.state --aggregate 24h
 `
 ctl_automation_help :: proc(verb:string)->string {
  switch verb {
@@ -393,7 +405,7 @@ ctl_automation_flags_valid :: proc(verb:string,args:[]string)->bool {
   switch flag {
   case "--bridge-endpoint","--agent-token": allowed=true
   case "--enable","--disable","--disabled": allowed=verb=="create" || verb=="update";takes_value=false
-  case "--name","--prompt","--min-interval","--agent-id","--project","--instance-strategy","--rule","--instance","--bot","--target","--trigger","--trigger-json","--filter","--entity","--delay":
+  case "--name","--prompt","--min-interval","--agent-id","--project","--instance-strategy","--rule","--instance","--bot","--target","--trigger","--trigger-json","--filter","--entity","--delay","--aggregate":
    allowed=verb=="create" || verb=="update"
   case "--filter-file": allowed=verb=="create" || verb=="update" || verb=="filter-test"
   case "--event-type","--event-file": allowed=verb=="filter-test"

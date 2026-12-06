@@ -42,6 +42,8 @@ Action_Trigger :: struct {
 	owner_user_id:          User_ID,
 	kind:                   string,
 	delay_s:                int,
+	// With delay_s: one fixed window collecting every match (REQ-TOPQ-6).
+	aggregate:              bool,
 	config_json:            string, // column config
 	event_type:             string,
 	subject_filter:         string,

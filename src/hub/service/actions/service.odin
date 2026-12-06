@@ -36,7 +36,7 @@ Target_Input :: struct {
 	kind, agent_id, project_id, instance_id, bot_id, instance_strategy, selector: string,
 	rules: []Rule_Input,
 }
-Trigger_Input :: struct { id, kind: string, config: json.Object, enabled: Maybe(bool), delay_s: Maybe(int) }
+Trigger_Input :: struct { id, kind: string, config: json.Object, enabled: Maybe(bool), delay_s: Maybe(int), aggregate: Maybe(bool) }
 Action_Input :: struct {
 	name, prompt_text: Maybe(string),
 	enabled: Maybe(bool),
@@ -350,15 +350,18 @@ write_action :: proc(s: ^Service, owner, action_id: string, in_: Action_Input, c
 				t.rev = old.rev
 				replace_string(&t.created_at, old.created_at)
 			}
-			if old != nil do t.delay_s = old.delay_s
+			if old != nil do t.delay_s, t.aggregate = old.delay_s, old.aggregate
 			if delay, present := input.delay_s.?; present do t.delay_s = delay
+			if aggregate, present := input.aggregate.?; present do t.aggregate = aggregate
+			// The window length is delay_s; aggregation without one means nothing.
+			if t.aggregate && (t.delay_s <= 0 || input.kind != "event") do return {}, detail_error("aggregate_needs_delay")
 			if t.delay_s>0 && input.kind=="event" {
     descriptor:=event_descriptor_find(t.event_type)
     if descriptor!=nil && descriptor.no_delay do return {},detail_error("delay_not_supported")
    }
    if t.delay_s < 0 || t.delay_s > domain.ACTION_MAX_DELAY_S do return {}, detail_error("delay_out_of_range")
 			if enabled, present := input.enabled.?; present do t.enabled = enabled
-			if old != nil && (old.config_json != t.config_json || old.enabled != t.enabled || old.delay_s != t.delay_s || old_enabled != v.action.enabled) do t.rev += 1
+			if old != nil && (old.config_json != t.config_json || old.enabled != t.enabled || old.delay_s != t.delay_s || old.aggregate != t.aggregate || old_enabled != v.action.enabled) do t.rev += 1
 		}
 	} else {
 		// Transfer ownership to next; v retains only the original action/rules.

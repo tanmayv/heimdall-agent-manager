@@ -119,3 +119,14 @@ test_ctl_automations_filter_files :: proc(t:^testing.T) {
   _,_,ok=ctl_automation_call({"filter-test"},{"--event-type","chain.state"});testing.expect(t,!ok)
  })
 }
+@(test)
+test_ctl_automations_aggregate_window :: proc(t:^testing.T) {
+ ctl_actions_test_tracked(t,proc(t:^testing.T) {
+  req,ok:=ctl_automation_request({"update","act_1"},{"--trigger","event:chain.state","--aggregate","24h"})
+  testing.expect(t,ok)
+  ctl_actions_test_json(t,req,`{"triggers":[{"kind":"event","config":{"event_type":"chain.state"},"delay_s":86400,"aggregate":true}]}`)
+  for bad in ([][]string{{"--aggregate","1h"},{"--trigger","event:chain.state","--aggregate","0"},{"--trigger","event:chain.state","--aggregate","2d"}}) {
+   _,bad_ok:=ctl_automation_request({"update","act_1"},bad);testing.expect(t,!bad_ok)
+  }
+ })
+}
