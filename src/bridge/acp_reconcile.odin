@@ -406,7 +406,7 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
         valid := path_ok && readable && saved.instance == id && saved.launch_epoch == intent.epoch && rec.run_count == intent.run_count && epoch_matches &&
             saved.provider == intent.provider && saved.profile == profile_effective_id(intent.provider, intent.profile)
         restart_reason := ""
-        legacy := raw_err == nil && (!readable || saved.runtime_binding_version == 0)
+        legacy := raw_err == nil && (!readable || saved.runtime_binding_version == 0 || acp_provider_binding_superseded(saved.binding))
         if legacy {
             restart_reason = "acp_restart_required"
             if valid {

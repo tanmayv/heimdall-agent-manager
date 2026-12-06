@@ -142,7 +142,10 @@ acp_state_decode :: proc(raw: string) -> (state: ACP_State, ok: bool) {
     if (state.schema_version != 1 && state.schema_version != 3) || state.effective_transport != "acp" ||
        !acp_state_component_ok(state.instance) || !acp_state_component_ok(state.launch_epoch) ||
        state.next_rpc_id == 0 || state.next_delivery_id == 0 { return state, false }
-    if state.schema_version == 3 && (state.runtime_binding_version != 1 || !acp_provider_binding_valid(state.binding)) do return state, false
+    // A superseded binding decodes so reconcile can re-bind it; a runtime is
+    // still only built from a currently valid binding (acp_runtime_from_state).
+    if state.schema_version == 3 && (state.runtime_binding_version != 1 ||
+       !acp_provider_binding_valid(state.binding) && !acp_provider_binding_superseded(state.binding)) { return state, false }
     partial, err := base64.decode(state.partial_line_base64)
     defer delete(partial)
     if err != nil || len(partial) > ACP_RPC_MAX_LINE || strings.contains(string(partial), "\n") do return state, false

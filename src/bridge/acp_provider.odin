@@ -43,6 +43,27 @@ acp_provider_binding_equal :: proc(a, b: ACP_Runtime_Binding) -> bool {
         a.bootstrap_filename == b.bootstrap_filename && a.profile_revision == b.profile_revision
 }
 
+// A binding to a descriptor's superseded revision (contracts
+// ACP_Superseded_Revision): same descriptor id and package identity, previous
+// revision. It launched the same CLI and differs only in the fixed environment
+// of children spawned later, so a live journal re-binds instead of restarting.
+acp_provider_binding_superseded :: proc(b: ACP_Runtime_Binding) -> bool {
+    d, known := contracts.acp_provider_descriptor(b.provider)
+    return known && d.superseded.revision != 0 && b.descriptor_id == d.id && b.descriptor_revision == d.superseded.revision &&
+        b.package_name == d.pkg.name && b.package_version == d.pkg.version && b.package_integrity == d.pkg.integrity
+}
+
+// Keeps the frozen CLI version, profile, profile revision, platform and
+// bootstrap file. The result borrows b's strings; callers copy it before
+// replacing b.
+acp_provider_binding_rebase :: proc(b: ACP_Runtime_Binding) -> (ACP_Runtime_Binding, bool) {
+    d, known := contracts.acp_provider_descriptor(b.provider)
+    if !known || !acp_provider_binding_superseded(b) do return {}, false
+    rebound := acp_provider_binding(d, b.profile, b.cli_version, b.bootstrap_filename, b.profile_revision)
+    if rebound.platform != b.platform do return {}, false
+    return rebound, acp_provider_binding_valid(rebound)
+}
+
 acp_provider_binding_copy :: proc(b: ACP_Runtime_Binding) -> ACP_Runtime_Binding {
     result := b
     result.provider = strings.clone(b.provider); result.descriptor_id = strings.clone(b.descriptor_id)
@@ -114,6 +135,9 @@ acp_legacy_bootstrap_filename :: proc(run_dir, instance: string) -> (string, boo
 // provider/profile matches the authoritative launch intent. No RPC is sent.
 acp_runtime_upgrade_legacy_state :: proc(s: ^ACP_State, intent: ACP_Hub_Intent, path: string, rec: Bridge_Local_Agent_Token_Record) -> (bool, string) {
     context.allocator = runtime.heap_allocator()
+    if s.schema_version == 3 && s.runtime_binding_version == 1 && acp_provider_binding_superseded(s.binding) {
+        return acp_runtime_rebind_superseded_state(s, intent, path, rec)
+    }
     d, known := contracts.acp_provider_descriptor(s.provider)
     if !known || !contracts.acp_descriptor_legacy_runtime(d) || s.schema_version != 1 || s.runtime_binding_version != 0 ||
        !acp_provider_binding_equal(s.binding, {}) ||
@@ -135,6 +159,27 @@ acp_runtime_upgrade_legacy_state :: proc(s: ^ACP_State, intent: ACP_Hub_Intent, 
     if corrupted do return false, "acp_restart_required"
     if !acp_state_write(path, s) do return false, "acp_state_write_failed"
     fmt.printf("ACP_LEGACY_BIND instance=%q provider=%q profile=%q revision=%d cli_version=%q\n", s.instance, s.provider, s.profile, binding.profile_revision, binding.cli_version)
+    return true, ""
+}
+
+// The live child keeps running: only the journal's descriptor identity moves
+// to the current revision. No RPC is sent and no profile is re-probed.
+acp_runtime_rebind_superseded_state :: proc(s: ^ACP_State, intent: ACP_Hub_Intent, path: string, rec: Bridge_Local_Agent_Token_Record) -> (bool, string) {
+    context.allocator = runtime.heap_allocator()
+    if s.provider != intent.provider || s.profile == "" || s.profile != profile_effective_id(intent.provider, intent.profile) ||
+       s.binding.provider != s.provider || s.binding.profile != s.profile { return false, "acp_restart_required" }
+    rebased, ok := acp_provider_binding_rebase(s.binding)
+    if !ok do return false, "acp_restart_required"
+    previous := s.binding.descriptor_revision
+    rebound := acp_provider_binding_copy(rebased)
+    acp_provider_binding_delete(&s.binding); s.binding = rebound
+    r, valid := acp_runtime_from_state(s, rec)
+    if !valid do return false, "acp_restart_required"
+    corrupted := r.d.error == "acp_protocol_error"
+    acp_runtime_destroy(r)
+    if corrupted do return false, "acp_restart_required"
+    if !acp_state_write(path, s) do return false, "acp_state_write_failed"
+    fmt.printf("ACP_REBIND instance=%q provider=%q descriptor=%q revision=%d->%d cli_version=%q\n", s.instance, s.provider, s.binding.descriptor_id, previous, s.binding.descriptor_revision, s.binding.cli_version)
     return true, ""
 }
 

@@ -26,6 +26,15 @@ ACP_Legacy_Runtime :: struct {
     // The old install root, relative to the bridge data directory.
     root: string,
 }
+// The immediately previous revision of a descriptor whose launch contract
+// changed only in its fixed environment. The package name and version must be
+// unchanged. During a rollout a bridge still accepts a catalog recipe carrying
+// the previous env (Hub not yet migrated), and a live journal bound to the
+// previous revision re-binds to the current one without a restart.
+ACP_Superseded_Revision :: struct {
+    revision: int,
+    env: [][2]string,
+}
 ACP_Provider_Descriptor :: struct {
     provider, id, display_name: string,
     revision: int,
@@ -54,6 +63,7 @@ ACP_Provider_Descriptor :: struct {
     permission_policy: ACP_Permission_Policy,
     model_category, permission_category, ask_mode, yolo_mode: string,
     legacy: ACP_Legacy_Runtime, // Adapter only; zero when there is none
+    superseded: ACP_Superseded_Revision, // zero when there is none
 }
 
 ACP_CLAUDE_DESCRIPTOR :: ACP_Provider_Descriptor{
@@ -71,14 +81,17 @@ ACP_CLAUDE_DESCRIPTOR :: ACP_Provider_Descriptor{
 // Copilot is detect-only: the user installs the GitHub Copilot CLI (npm
 // package @github/copilot, Homebrew or WinGet) and pkg.version is the minimum
 // accepted version. The catalog recipe names the npm package, so pkg.name is
-// that package rather than the `copilot` binary.
+// that package rather than the `copilot` binary. Revision 2 stops forcing
+// COPILOT_AUTO_UPDATE=false: with a minimum (not exact) version there is no
+// pin for a self-update to break, so the user's own setting applies.
 ACP_COPILOT_DESCRIPTOR :: ACP_Provider_Descriptor{
-    protocol = .ACP, provider = "copilot", id = "copilot-acp", display_name = "Copilot", revision = 1, launch = .System,
+    protocol = .ACP, provider = "copilot", id = "copilot-acp", display_name = "Copilot", revision = 2, launch = .System,
     pkg = {"@github/copilot", "1.0.114", ""}, system_os = {"linux", "darwin", "windows"},
-    command = "copilot", args = {"--acp", "--stdio"}, env = {{"COPILOT_AUTO_UPDATE", "false"}},
+    command = "copilot", args = {"--acp", "--stdio"},
     protocol_version = 1,
     bootstrap_filename = "AGENTS.md",
     permission_policy = .Once_Only, model_category = "model",
+    superseded = {revision = 1, env = {{"COPILOT_AUTO_UPDATE", "false"}}},
 }
 
 // Kiro is detect-only: pkg names the user-installed CLI and pkg.version is the
@@ -152,6 +165,7 @@ acp_descriptor_shape_valid :: proc(d: ACP_Provider_Descriptor) -> bool {
     if d.protocol != .ACP && d.protocol != .Codex_App_Server do return false
     // Discovery opens an ACP session, whatever launches the runtime.
     if d.discover_models_via_acp && d.protocol != .ACP do return false
+    if d.superseded.revision != 0 && (d.superseded.revision != d.revision - 1 || !acp_env_pairs_valid(d.superseded.env)) do return false
     if d.legacy != {} && (d.launch != .Adapter || d.legacy.id == "" || d.legacy.revision < 1 || !exact_adapter_version(d.legacy.version) ||
        d.legacy.root == "" || strings.has_prefix(d.legacy.root, "/") || strings.contains(d.legacy.root, "..")) { return false }
     switch d.launch {
@@ -202,11 +216,28 @@ acp_semver_compare :: proc(a, b: string) -> int {
     return len(pa) - len(pb)
 }
 
+// A catalog recipe matches the current descriptor, or (only while a Hub has
+// not yet applied the catalog migration) the superseded revision's env.
 acp_descriptor_recipe_matches :: proc(d: ACP_Provider_Descriptor, r: ACP_Recipe) -> bool {
     if r.command != d.command || r.adapter_package != d.pkg.name || r.adapter_version != d.pkg.version ||
-       r.protocol_version != d.protocol_version || len(r.args) != len(d.args) || len(r.env) != len(d.env) { return false }
+       r.protocol_version != d.protocol_version || len(r.args) != len(d.args) { return false }
     for arg, i in r.args do if arg != d.args[i] do return false
-    for pair in d.env do if value, exists := r.env[pair[0]]; !exists || value != pair[1] do return false
+    return acp_recipe_env_equal(r.env, d.env) || (d.superseded.revision != 0 && acp_recipe_env_equal(r.env, d.superseded.env))
+}
+
+@(private)
+acp_recipe_env_equal :: proc(env: map[string]string, pairs: [][2]string) -> bool {
+    if len(env) != len(pairs) do return false
+    for pair in pairs do if value, exists := env[pair[0]]; !exists || value != pair[1] do return false
+    return true
+}
+
+@(private)
+acp_env_pairs_valid :: proc(pairs: [][2]string) -> bool {
+    for pair, i in pairs {
+        if pair[0] == "" do return false
+        for previous in pairs[:i] do if previous[0] == pair[0] do return false
+    }
     return true
 }
 

@@ -7,7 +7,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 
 TRANSPORT_TEST_RECIPE :: `{"command":"claude-agent-acp","args":[],"env":{"CLAUDE_AGENT_ACP_PROTOCOL":"v1"},"protocol_version":1,"adapter_package":"@agentclientprotocol/claude-agent-acp","adapter_version":"0.108.0"}`
-COPILOT_TRANSPORT_TEST_RECIPE :: `{"command":"copilot","args":["--acp","--stdio"],"env":{"COPILOT_AUTO_UPDATE":"false"},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`
+COPILOT_TRANSPORT_TEST_RECIPE :: `{"command":"copilot","args":["--acp","--stdio"],"env":{},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`
 
 Transport_Test_Store :: struct {
  override, features, adapter, transports, recipe, default_transport: string,

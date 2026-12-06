@@ -90,7 +90,7 @@ c2_acp_copilot_profile_env_and_system_argv :: proc(t: ^testing.T) {
     st := p1c_test_setup(t); defer p1c_test_teardown(st)
     context.allocator = context.temp_allocator
     binary := profile_join(st.dir, "profile-copilot")
-    p1c_put(t, binary, "#!/bin/sh\n[ \"$COPILOT_AUTO_UPDATE\" = false ] && [ \"$COPILOT_GITHUB_TOKEN\" = synthetic-token ] && [ -n \"$COPILOT_HOME\" ] && [ -z \"$HEIMDALL_AGENT_TOKEN\" ] || exit 42\nprintf 'GitHub Copilot CLI 1.0.114.\\n'\n", true)
+    p1c_put(t, binary, "#!/bin/sh\n[ \"$COPILOT_AUTO_UPDATE\" = true ] && [ \"$COPILOT_GITHUB_TOKEN\" = synthetic-token ] && [ -n \"$COPILOT_HOME\" ] && [ -z \"$HEIMDALL_AGENT_TOKEN\" ] || exit 42\nprintf 'GitHub Copilot CLI 1.0.114.\\n'\n", true)
     pp := Provider_Profile{provider = "copilot", profile_id = "work", enabled = true, config = {binary_path = binary},
         environment = {{name = "COPILOT_HOME", value = profile_join(st.dir, "work-home")}, {name = "COPILOT_GITHUB_TOKEN", value = "synthetic-token", sensitive = true},
             {name = "COPILOT_AUTO_UPDATE", value = "true"}, {name = "HEIMDALL_AGENT_TOKEN", value = "must-not-leak"}}}
@@ -100,11 +100,14 @@ c2_acp_copilot_profile_env_and_system_argv :: proc(t: ^testing.T) {
     defer acp_runtime_destroy(r)
     spawn, built := acp_runtime_build_spawn(r, "endpoint", "synthetic-agent-token", &pp)
     testing.expect(t, built && len(spawn.argv) == 3 && spawn.argv[0] == binary && spawn.argv[1] == "--acp" && spawn.argv[2] == "--stdio")
+    saw_auto_update := false
     for pair in spawn.env {
-        if pair[0] == "COPILOT_AUTO_UPDATE" do testing.expect_value(t, pair[1], "false")
+        // Descriptor revision 2 forces nothing: the profile's own value applies.
+        if pair[0] == "COPILOT_AUTO_UPDATE" { saw_auto_update = true; testing.expect_value(t, pair[1], "true") }
         if pair[0] == "COPILOT_HOME" do testing.expect_value(t, pair[1], profile_join(st.dir, "work-home"))
         if pair[0] == "HEIMDALL_AGENT_TOKEN" do testing.expect_value(t, pair[1], "synthetic-agent-token")
     }
+    testing.expect(t, saw_auto_update, "the profile COPILOT_AUTO_UPDATE reaches the child")
 }
 
 @(private = "file") t4_adapter_bad_integrity: bool

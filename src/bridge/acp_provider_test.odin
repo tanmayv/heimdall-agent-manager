@@ -277,3 +277,82 @@ acp_opencode_detects_plain_version_and_preserves_argv_boundaries :: proc(t: ^tes
         testing.expect(t, built && len(argv) == 2 && argv[0] == binary && argv[1] == "acp")
     }
 }
+
+// A live Copilot descriptor revision 1 journal (which forced
+// COPILOT_AUTO_UPDATE=false) re-binds to revision 2 instead of requiring a
+// restart. Only the descriptor revision moves; package identity, frozen CLI
+// version, profile, profile revision, platform and bootstrap are kept.
+@(test)
+acp_copilot_revision_1_binding_rebinds_to_current_descriptor :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    d := contracts.ACP_COPILOT_DESCRIPTOR
+    previous := acp_provider_binding(d, "work", "1.0.114", "AGENTS.md", 7)
+    previous.descriptor_revision = 1
+    testing.expect(t, !acp_provider_binding_valid(previous) && acp_provider_binding_superseded(previous))
+    rebound, ok := acp_provider_binding_rebase(previous)
+    testing.expect(t, ok && acp_provider_binding_valid(rebound))
+    testing.expect(t, rebound.descriptor_revision == d.revision && rebound.package_name == d.pkg.name && rebound.package_version == d.pkg.version)
+    testing.expect(t, rebound.cli_version == "1.0.114" && rebound.profile == "work" && rebound.profile_revision == 7 && rebound.bootstrap_filename == "AGENTS.md")
+    for field in 0..<6 {
+        changed := previous
+        switch field {
+        case 0: changed.provider = "claude"
+        case 1: changed.descriptor_revision = 0
+        case 2: changed.package_name = "copilot"
+        case 3: changed.package_version = "1.0.115"
+        case 4: changed.descriptor_id = "other"
+        case 5: changed.package_integrity = "sha512-x"
+        }
+        testing.expect(t, !acp_provider_binding_superseded(changed))
+        _, rebased := acp_provider_binding_rebase(changed)
+        testing.expect(t, !rebased)
+    }
+    moved := previous; moved.platform = "other/platform"
+    _, rebased := acp_provider_binding_rebase(moved)
+    testing.expect(t, !rebased, "a journal from another platform never re-binds")
+    below := previous; below.cli_version = "1.0.91"
+    _, rebased = acp_provider_binding_rebase(below)
+    testing.expect(t, !rebased, "the re-bound journal must still meet the minimum")
+    current := acp_provider_binding(d, "work", "1.0.114", "AGENTS.md", 7)
+    testing.expect(t, !acp_provider_binding_superseded(current))
+    // Providers without a superseded revision never re-bind.
+    kiro := acp_provider_binding(contracts.ACP_KIRO_DESCRIPTOR, "kiro", "3.5.0", "AGENTS.md", 1)
+    kiro.descriptor_revision = 0
+    testing.expect(t, !acp_provider_binding_superseded(kiro))
+}
+
+@(test)
+acp_copilot_revision_1_journal_rebinds_without_restart :: proc(t: ^testing.T) {
+    // Journals are decoded and re-bound with the heap allocator, as in reconcile.
+    context.allocator = runtime.heap_allocator()
+    st := p1c_test_setup(t); defer p1c_test_teardown(st)
+    previous := acp_provider_binding(contracts.ACP_COPILOT_DESCRIPTOR, "work", "1.0.114", "AGENTS.md", 7)
+    previous.descriptor_revision = 1
+    instance := "inst_r2_rebind"
+    run_dir := bridge_runtime_default_run_dir(instance); defer delete(run_dir)
+    state := ACP_State{schema_version = 3, runtime_binding_version = 1, provider = "copilot", profile = "work", bridge = bridge_config.daemon_id,
+        instance = instance, launch_epoch = "copilot_epoch", run_dir = run_dir, pipe_generation = "saved-generation",
+        adapter_version = "1.0.114", selected_mode = "ask", runtime_json = `{"phase":"initialize"}`, effective_transport = "acp",
+        next_rpc_id = 1, next_delivery_id = 1, binding = previous}
+    // acp_state_write restricts three ancestors, so keep them inside st.dir.
+    path := profile_join(st.dir, "data/bridge/acp/inst_r2_rebind/copilot_epoch/state.json")
+    raw, _ := json.marshal(state, allocator = context.temp_allocator)
+    decoded, readable := acp_state_decode(string(raw))
+    defer acp_state_delete(&decoded)
+    testing.expect(t, readable && acp_provider_binding_superseded(decoded.binding))
+    _, restored := acp_runtime_from_state(&decoded, {})
+    testing.expect(t, !restored, "a superseded binding never builds a runtime before re-binding")
+    intent := ACP_Hub_Intent{status = "running", epoch = "copilot_epoch", transport = "acp", provider = "copilot", profile = "work"}
+    wrong := intent; wrong.profile = "personal"
+    migrated, reason := acp_runtime_upgrade_legacy_state(&decoded, wrong, path, {})
+    testing.expect(t, !migrated && reason == "acp_restart_required")
+    migrated, reason = acp_runtime_upgrade_legacy_state(&decoded, intent, path, {})
+    testing.expect(t, migrated && reason == "", reason)
+    saved, saved_ok := acp_state_read(path)
+    defer acp_state_delete(&saved)
+    testing.expect(t, saved_ok && acp_provider_binding_valid(saved.binding) && saved.binding.descriptor_revision == contracts.ACP_COPILOT_DESCRIPTOR.revision)
+    testing.expect(t, saved.binding.cli_version == "1.0.114" && saved.binding.profile_revision == 7)
+    r, built := acp_runtime_from_state(&saved, {})
+    testing.expect(t, built && r != nil)
+    if r != nil do acp_runtime_destroy(r)
+}

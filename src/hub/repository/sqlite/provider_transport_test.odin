@@ -363,3 +363,38 @@ test_opencode_catalog_is_acp_only :: proc(t: ^testing.T) {
  derived, derived_err := provider.catalog_etag(&service); defer delete(derived)
  testing.expect(t, stored_err.code == .None && derived_err.code == .None && stored == derived)
 }
+
+// Migration 346 drops the forced COPILOT_AUTO_UPDATE=false from the Copilot
+// recipe (descriptor revision 2) without touching transports or settings, and
+// rehashes the catalog.
+@(test)
+test_copilot_catalog_recipe_drops_forced_auto_update :: proc(t: ^testing.T) {
+ conn, opened, _ := open(":memory:")
+ if !testing.expect(t, opened) do return
+ defer close(&conn)
+ migrated, err := run_migrations(&conn, stop_before="346_copilot_acp_no_auto_update.sql")
+ if !testing.expect(t, migrated, err.message) do return
+ impl: Provider_Repo_SQLite
+ repo := new_provider_repository(&impl, &conn)
+ before, found, before_err := iface.provider_catalog_get(&repo, "copilot")
+ if !testing.expect(t, found && before_err.code == .None) do return
+ defer domain.provider_catalog_entry_destroy(before)
+ testing.expect(t, strings.contains(before.acp_recipe_json, `"COPILOT_AUTO_UPDATE":"false"`), "revision 1 recipe before the migration")
+ testing.expect(t, exec(&conn, "INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('r2','owner','','');"))
+ testing.expect(t, exec(&conn, "INSERT INTO bridge_provider_settings(bridge_id,profile_id,provider,enabled,updated_at,transport) VALUES('r2','copilot','copilot',1,'','acp');"))
+ migrated, err = run_migrations(&conn)
+ if !testing.expect(t, migrated, err.message) do return
+ entry, exists, entry_err := iface.provider_catalog_get(&repo, "copilot")
+ if !testing.expect(t, exists && entry_err.code == .None) do return
+ defer domain.provider_catalog_entry_destroy(entry)
+ testing.expect(t, contracts.acp_provider_recipe_valid("copilot", entry.acp_recipe_json))
+ testing.expect(t, !strings.contains(entry.acp_recipe_json, "COPILOT_AUTO_UPDATE") && strings.contains(entry.acp_recipe_json, `"adapter_package":"@github/copilot"`))
+ testing.expect(t, entry.transports_json == before.transports_json && entry.default_transport == before.default_transport)
+ settings, settings_err := iface.bridge_provider_setting_list(&repo, "r2")
+ defer domain.bridge_provider_settings_destroy(settings)
+ testing.expect(t, settings_err.code == .None && len(settings) == 1 && settings[0].transport == "acp", "an ACP opt-in survives the recipe change")
+ stored, stored_err := iface.provider_catalog_etag(&repo); defer delete(stored)
+ service := provider.Provider_Service{repo=&repo}
+ derived, derived_err := provider.catalog_etag(&service); defer delete(derived)
+ testing.expectf(t, stored_err.code == .None && derived_err.code == .None && stored == derived, "stored %s derived %s", stored, derived)
+}

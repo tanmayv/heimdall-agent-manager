@@ -177,13 +177,22 @@ acp_recipe_value_valid :: proc(value: json.Value) -> bool {
 	if !cok || !pok || !vok || !iok || !aok || !eok do return false
 	for d in acp_provider_descriptors {
 		if string(command) != d.command || string(pkg) != d.pkg.name || string(version) != d.pkg.version ||
-		   int(protocol) != d.protocol_version || len(args) != len(d.args) || len(env) != len(d.env) { continue }
+		   int(protocol) != d.protocol_version || len(args) != len(d.args) { continue }
 		matches := true
 		for arg, i in args do if s, valid := arg.(json.String); !valid || string(s) != d.args[i] do matches = false
-		for pair in d.env do if s, valid := env[pair[0]].(json.String); !valid || string(s) != pair[1] do matches = false
-		if matches do return true
+		// As in acp_descriptor_recipe_matches: the current env, or the
+		// superseded revision's env while a catalog migration rolls out.
+		env_matches := acp_recipe_json_env_equal(env, d.env) || (d.superseded.revision != 0 && acp_recipe_json_env_equal(env, d.superseded.env))
+		if matches && env_matches do return true
 	}
 	return false
+}
+
+@(private)
+acp_recipe_json_env_equal :: proc(env: json.Object, pairs: [][2]string) -> bool {
+	if len(env) != len(pairs) do return false
+	for pair in pairs do if s, valid := env[pair[0]].(json.String); !valid || string(s) != pair[1] do return false
+	return true
 }
 
 // Bind a valid recipe to its catalog provider, preventing a copied Claude

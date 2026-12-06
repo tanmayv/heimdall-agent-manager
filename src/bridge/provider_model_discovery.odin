@@ -274,6 +274,9 @@ bridge_models_probe :: proc(provider, binary: string, timeout := BRIDGE_MODEL_PR
 	if env_err != nil { os.close(in_r); os.close(out_w); return }
 	}
 	clean_env := make([dynamic]string, context.temp_allocator)
+	// Probe-only: a seconds-long metadata probe must not start a Copilot
+	// self-update. Managed ACP runtimes no longer force this (descriptor
+	// revision 2); the user's own setting applies there.
 	for e in env {
 		if strings.has_prefix(e, "CLAUDECODE=") || strings.has_prefix(e, "COPILOT_AUTO_UPDATE=") do continue
 		if acp && strings.has_prefix(strings.to_upper(e, context.temp_allocator), "HEIMDALL_") do continue

@@ -63,9 +63,46 @@ acp_copilot_system_descriptor_is_detect_only_with_minimum :: proc(t: ^testing.T)
     testing.expect(t, !acp_descriptor_system_os_supported(d, "freebsd"))
     provider, _ := provider_descriptor("copilot")
     testing.expect_value(t, provider_min_version(provider), "1.0.114")
-    // The catalog recipe (migration 224) still binds unchanged.
-    raw :: `{"command":"copilot","args":["--acp","--stdio"],"env":{"COPILOT_AUTO_UPDATE":"false"},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`
+    // Revision 2 forces no COPILOT_AUTO_UPDATE; the user's setting applies.
+    testing.expect_value(t, d.revision, 2)
+    testing.expect_value(t, len(d.env), 0)
+    raw :: `{"command":"copilot","args":["--acp","--stdio"],"env":{},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`
     testing.expect(t, acp_provider_recipe_valid("copilot", raw))
+}
+
+// Rollout skew: a bridge on revision 2 still binds a Hub catalog that has not
+// applied migration 346 (revision 1 recipe with COPILOT_AUTO_UPDATE=false).
+// Nothing else matches.
+@(test)
+acp_copilot_recipe_accepts_superseded_revision_env_only :: proc(t: ^testing.T) {
+    d, _ := acp_provider_descriptor("copilot")
+    testing.expect_value(t, d.superseded.revision, 1)
+    recipe := ACP_Recipe{command = "copilot", args = {"--acp", "--stdio"}, protocol_version = 1,
+        adapter_package = "@github/copilot", adapter_version = "1.0.114", env = make(map[string]string)}
+    defer delete(recipe.env)
+    testing.expect(t, acp_descriptor_recipe_matches(d, recipe), "current recipe (no env)")
+    recipe.env["COPILOT_AUTO_UPDATE"] = "false"
+    testing.expect(t, acp_descriptor_recipe_matches(d, recipe), "superseded revision 1 recipe")
+    recipe.env["COPILOT_AUTO_UPDATE"] = "true"
+    testing.expect(t, !acp_descriptor_recipe_matches(d, recipe), "a different env value")
+    recipe.env["COPILOT_AUTO_UPDATE"] = "false"; recipe.env["EXTRA"] = "1"
+    testing.expect(t, !acp_descriptor_recipe_matches(d, recipe), "an extra env pair")
+    // Without a superseded revision the old recipe no longer binds.
+    plain := d; plain.superseded = {}
+    testing.expect(t, !acp_descriptor_recipe_matches(plain, recipe))
+    delete_key(&recipe.env, "EXTRA")
+    testing.expect(t, !acp_descriptor_recipe_matches(plain, recipe))
+    // The JSON catalog validator (Hub and bridge) agrees.
+    testing.expect(t, acp_provider_recipe_valid("copilot", `{"command":"copilot","args":["--acp","--stdio"],"env":{"COPILOT_AUTO_UPDATE":"false"},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`))
+    testing.expect(t, !acp_provider_recipe_valid("copilot", `{"command":"copilot","args":["--acp","--stdio"],"env":{"COPILOT_AUTO_UPDATE":"true"},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`))
+    testing.expect(t, !acp_provider_recipe_valid("copilot", `{"command":"copilot","args":["--acp","--stdio"],"env":{"COPILOT_AUTO_UPDATE":"false","EXTRA":"1"},"protocol_version":1,"adapter_package":"@github/copilot","adapter_version":"1.0.114"}`))
+    // Shape: only the immediately previous revision, with distinct named pairs.
+    invalid := d; invalid.superseded.revision = 2
+    testing.expect(t, !acp_descriptor_shape_valid(invalid))
+    invalid = d; invalid.superseded.env = {{"", "x"}}
+    testing.expect(t, !acp_descriptor_shape_valid(invalid))
+    invalid = d; invalid.superseded.env = {{"A", "1"}, {"A", "2"}}
+    testing.expect(t, !acp_descriptor_shape_valid(invalid))
 }
 
 @(test)

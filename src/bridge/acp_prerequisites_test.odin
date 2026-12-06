@@ -182,9 +182,13 @@ r2_acp_copilot_user_installed_minimum_detected_without_restart :: proc(t: ^testi
     snapshot.providers[1] = {provider = "copilot", binary = "copilot", state = "active", transports = {"pty", "acp"}, default_transport = "pty",
         acp_recipe = {command = "copilot", args = {"--acp", "--stdio"}, protocol_version = 1,
             adapter_package = "@github/copilot", adapter_version = "1.0.114", env = make(map[string]string)}}
-    snapshot.providers[1].acp_recipe.env["COPILOT_AUTO_UPDATE"] = "false"
     defer delete(snapshot.providers[1].acp_recipe.env)
     testing.expect(t, bridge_catalog_transport_valid(snapshot.providers[1]))
+    // A Hub that has not applied migration 346 still serves the revision 1
+    // recipe (COPILOT_AUTO_UPDATE=false); it keeps binding during the rollout.
+    snapshot.providers[1].acp_recipe.env["COPILOT_AUTO_UPDATE"] = "false"
+    testing.expect(t, bridge_catalog_transport_valid(snapshot.providers[1]))
+    delete_key(&snapshot.providers[1].acp_recipe.env, "COPILOT_AUTO_UPDATE")
     binary := profile_join(st.dir, "copilot")
     pp := Provider_Profile{profile_id = "copilot", provider = "copilot", enabled = true, config = {binary_path = binary}}
     raw, _ := json.marshal(Provider_Profile_Store_Wire{version = PROFILE_STORE_VERSION, profiles = {pp}})
