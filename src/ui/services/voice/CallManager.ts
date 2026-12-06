@@ -1,4 +1,5 @@
 import type { VoiceSpeakerLock } from '../../api/voice';
+import { reconnectBackoffMs } from '../../api/reconnectBackoff';
 import type { CallPlayback, Capture, CaptureEvents } from './browserAudio';
 import { DEFAULT_BARGE_IN_MS, MAX_BARGE_IN_MS, VAD_SAMPLE_RATE, type VadSettings } from './vadSettings';
 import { buildConversationHash } from '../../utils/conversationUrl';
@@ -127,10 +128,10 @@ const MAX_ENDED_SPEAKER_SEGMENTS = 3; // Keep one additional slot for live captu
 const BUFFER_LIMIT = 256 * 1024;
 const PAUSE_GRACE_MS = 120_000;
 // Paused calls retry with bounded exponential backoff (1.25s, 2.5s, 5s, 10s, then 15s),
-// each delay jittered down by up to half. A fixed short retry kept feeding Firefox's
-// per-host WebSocket reconnect delay (network.websocket.delay-failed-reconnects).
-const RECONNECT_BASE_MS = 1_250;
-const RECONNECT_MAX_MS = 15_000;
+// each delay jittered down by up to half (reconnectBackoffMs). A fixed short retry
+// kept feeding Firefox's per-host WebSocket reconnect delay
+// (network.websocket.delay-failed-reconnects).
+const RECONNECT_BACKOFF = { baseMs: 1_250, maxMs: 15_000 };
 const PING_TIMEOUT_MS = 65_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const ACK_WINDOW = 64;
@@ -900,9 +901,7 @@ export class CallManager {
     } else r.timer = setTimeout(() => this.expirePause(r), remaining);
   }
   private reconnectDelay(attempt: number) {
-    const ceiling = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(attempt, 16));
-    const jitter = Math.min(Math.max(this.env.random?.() ?? Math.random(), 0), 1);
-    return Math.round(ceiling * (1 - jitter / 2));
+    return reconnectBackoffMs(attempt, RECONNECT_BACKOFF, this.env.random ?? Math.random);
   }
   private expirePause(r: Run) {
     if (!this.isCurrent(r) || !r.pausedAt) return;

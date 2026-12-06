@@ -46,12 +46,24 @@ test_recall_telemetry_rows_are_valid_and_carry_no_text :: proc(t: ^testing.T) {
 	recall_telemetry_record(&c, true, .Search, 2 * time.Second, false)
 	sync.atomic_add(&c.hint_fired, 2)
 	sync.atomic_add(&c.hint_cited, 1)
+	// Message outcomes: only already-sent and no-hint results count; operational misses do not.
+	for result in ([?]Recall_Hint_Result{.Already_Sent, .No_Relevant_Hit, .Too_Short, .Expired, .Replied, .Vault_Locked, .Deadline, .Sent}) {
+		recall_telemetry_hint_outcome_into(&c, true, result)
+	}
+	recall_telemetry_hint_outcome_into(&c, false, .Too_Short)
+	sync.atomic_add(&c.task[.Attached], 3)
+	sync.atomic_add(&c.task[.Unavailable], 1)
 	w := Bridge_Telemetry_Window{start = contracts.BRIDGE_TELEMETRY_WINDOW_MS * 100}
 	bridge_telemetry_add_recall(&w, recall_telemetry_drain_counters(&c))
 	testing.expect_value(t, recall_telemetry_drain_counters(&c), Recall_Telemetry_Snapshot{})
 
 	rows := recall_telemetry_test_rows(t, &w)
-	testing.expect_value(t, len(rows), 6)
+	testing.expect_value(t, len(rows), 10)
+	testing.expect_value(t, rows["recall.hint_duplicate_count"].count, 1)
+	testing.expect_value(t, rows["recall.hint_none_count"].count, 2)
+	testing.expect_value(t, rows["recall.task_attached_count"].count, 3)
+	testing.expect_value(t, rows["recall.task_unavailable_count"].count, 1)
+	testing.expect(t, !("recall.task_empty_count" in rows), "a zero counter sends no row")
 	recall := rows["recall.latency_ms"]
 	testing.expect_value(t, recall.count, 2)
 	testing.expect_value(t, recall.min, 0.5)
@@ -268,4 +280,11 @@ test_recall_telemetry_overhead_microbenchmark :: proc(t: ^testing.T) {
 	recall_telemetry_bench_run(&single)
 	log.infof("recall telemetry overhead, opted out: p95=%.0f ns per query", recall_telemetry_p95(samples))
 	testing.expect_value(t, recall_telemetry_drain_counters(&c), Recall_Telemetry_Snapshot{})
+}
+
+@(test)
+test_recall_telemetry_task_outcome_counts_a_lease_once :: proc(t: ^testing.T) {
+	testing.expect(t, recall_telemetry_task_first("lease_t5_once"))
+	testing.expect(t, !recall_telemetry_task_first("lease_t5_once"), "a TASK.md refresh in the same lease is not a new task")
+	testing.expect(t, recall_telemetry_task_first("lease_t5_other"))
 }

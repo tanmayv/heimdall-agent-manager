@@ -80,27 +80,10 @@ write_stream_error :: proc(client: net.TCP_Socket, resp: Response) {
 shell_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
 	h := (^Shell_Session_Stream_Handlers)(ctx)
 
-	auth_ctx: contracts.Auth_Context
-	ticket := query_value(req.query, "ticket")
-	if ticket != "" {
-		c, ok := user_ws_ticket_store_consume(h.ws_tickets, ticket)
-		if !ok {
-			project_service.ws_track_rejected(project_service.WS_KIND_SHELL, "auth_failed")
-			write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket is invalid or expired"), req.request_id))
-			return
-		}
-		auth_ctx = c
-	} else if h.auth != nil {
-		c, ok, resp := require_auth(h.auth, req)
-		if !ok {
-			project_service.ws_track_rejected(project_service.WS_KIND_SHELL, "auth_failed")
-			write_stream_error(client, resp)
-			return
-		}
-		auth_ctx = c
-	} else {
+	auth_ctx, auth_ok, auth_resp := user_ws_authenticate_with(h.ws_tickets, h.auth, req)
+	if !auth_ok {
 		project_service.ws_track_rejected(project_service.WS_KIND_SHELL, "auth_failed")
-		write_stream_error(client, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket required for shell stream"), req.request_id))
+		write_stream_error(client, auth_resp)
 		return
 	}
 

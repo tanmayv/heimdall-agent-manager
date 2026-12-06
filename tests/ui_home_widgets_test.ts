@@ -70,7 +70,7 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     let data: any = {};
     if (url.includes('/me/widgets/activity')) data = activityFixture(new URL(url, 'http://localhost').searchParams.get('metric') as ActivityMetric);
     else if (url.includes('/me/widgets/uptime')) data = uptimeFixture();
-    else if (url.includes('/me/widgets/recall')) data = recallFixture('live', Date.now());
+    else if (url.includes('/me/widgets/recall')) { assert.match(url, /days=7/); data = recallFixture('live', Date.now()); }
     else if (/\/bridges$/.test(url)) data = fleetFixture().bridges;
     else if (url.includes('/task-chains?')) data = Array.from({ length: 9 }, (_, index) => ({
       chain_id: 'chain-' + index, title: 'Chain ' + index, status: index === 8 ? 'completed' : index === 7 ? 'archived' : 'active',
@@ -112,7 +112,11 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     // Recall reads /me/widgets/recall and labels bridges from /bridges.
     const recall = get('home-widget-recall');
     assert.equal(get('home-recall-status').textContent, 'Ready');
-    assert.match(recall.textContent!, /Semantic share/);
+    assert.doesNotMatch(recall.textContent!, /Semantic share/);
+    assert.equal(get('home-recall-messages').querySelectorAll('[data-debug-id="home-recall-messages-day"]').length, 7);
+    assert.equal(get('home-recall-tasks').querySelectorAll('[data-debug-id="home-recall-tasks-day"]').length, 7);
+    assert.match(get('home-recall-messages').textContent!, /New hint.*Already sent.*No hint/s);
+    assert.match(get('home-recall-tasks').textContent!, /Prior work attached.*Nothing relevant.*Not loaded/s);
     assert.match(recall.textContent!, /Updated \d+ min ago, 30-minute windows/);
     assert.equal(get('home-recall-grafana').getAttribute('href'), 'https://grafana.example.net/d/heimdall-recall?var-bridge=mock-bridge-0');
     assert.equal(get('home-recall-grafana').getAttribute('rel'), 'noopener noreferrer');
@@ -202,6 +206,17 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     const noGrafana = recallFromWire({ ...recallFixture('live', now), grafana_dashboard_url: '' }, labels);
     await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: noGrafana }, now }));
     assert.equal(get('home-recall-grafana'), null, 'no Grafana link unless configured');
+    // Hover totals: the latest day by default, then the hovered day.
+    assert.match(get('home-recall-messages-detail').textContent!, /^Sun 6 Dec: 27 messages \(12 new hint, 3 already sent, 12 no hint\)$/);
+    const firstDay = get('home-recall-tasks').querySelector('[data-debug-id="home-recall-tasks-day"]')!;
+    await act(async () => { firstDay.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
+    assert.match(get('home-recall-tasks-detail').textContent!, /^Mon 30 Nov: /);
+    // A week with no outcomes shows a zero state, not empty bars.
+    const quiet = recallFromWire(recallFixture('live', now), labels);
+    for (const day of quiet.bridges[0].days) { day.messages = { fresh: 0, sent: 0, none: 0 }; day.tasks = { attached: 0, empty: 0, unavailable: 0 }; }
+    await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: quiet }, now }));
+    assert.match(get('home-recall-messages-empty').textContent!, /No messages in the last 7 days/);
+    assert.match(get('home-recall-tasks-empty').textContent!, /No task leases in the last 7 days/);
     assert.match(get('home-recall-updated').textContent!, /Updated 12 min ago/);
 
     let attempts = 0;
@@ -266,7 +281,16 @@ test('Recall wire adapter keeps the latest window, gaps and opted-out bridges', 
   assert.equal(live.latest!.status, 'ready');
   assert.equal(live.latest!.docs, 1859);
   assert.equal(live.latest!.workerBytes, 431_000_000);
-  assert.ok(live.latest!.semanticShare! > 0.5 && live.latest!.semanticShare! < 0.65);
+  assert.equal('semanticShare' in live.latest!, false);
+  // Seven UTC days ending with the latest window's day, summed from the windows.
+  assert.deepEqual(live.days.map((day) => new Date(day.day).toISOString().slice(0, 10)),
+    ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06']);
+  // 30 Nov is a full day of 48 windows; 6 Dec ends with the 08:30 window (18 windows).
+  assert.deepEqual(live.days[0].messages, { fresh: 36, sent: 8, none: 32 });
+  assert.deepEqual(live.days[0].tasks, { attached: 10, empty: 7, unavailable: 0 });
+  assert.deepEqual(live.days[6].messages, { fresh: 12, sent: 3, none: 12 });
+  assert.equal(live.days[6].tasks.attached, 16);
+  assert.ok(live.days[6].tasks.attached > live.days[0].tasks.attached, 'tasks ramp up across the week');
   assert.equal(live.series[20].p95, null, 'a window without queries has no latency');
   assert.equal(live.series[20].queries, 0);
   assert.equal(off.enabled, false);

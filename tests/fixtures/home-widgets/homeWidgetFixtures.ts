@@ -128,7 +128,8 @@ export const loadMockFleet: WidgetLoader<FleetBridge[]> = async () => fleetFromW
 
 export type RecallFixtureState = 'live' | 'opted-out' | 'empty' | 'waiting';
 /**
- * Wire-shaped /me/widgets/recall fixture: 48 half-hour windows for an opted-in bridge.
+ * Wire-shaped /me/widgets/recall fixture: 7 days of half-hour windows for an opted-in bridge
+ * (the latency rows repeat daily, so the last 48 windows are the 24-hour sparkline).
  * `now` pins the latest window so "Updated ..." is stable in screenshots.
  */
 export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC(2026, 11, 6, 9, 12)): RecallWire {
@@ -138,7 +139,9 @@ export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC
     { bridge_id: 'mock-bridge-0', enabled: state !== 'opted-out' },
     { bridge_id: 'mock-bridge-1', enabled: false },
   ];
-  const rows = (i: number): RecallRowWire[] => {
+  const WINDOWS = 7 * 48;
+  const rows = (w: number): RecallRowWire[] => {
+    const i = w % 48;
     const quiet = i === 20 || i === 21; // overnight: no queries, so the line breaks
     const recall = quiet ? 0 : 6 + (i * 7) % 11;
     const search = quiet ? 0 : 2 + (i * 3) % 4;
@@ -151,6 +154,13 @@ export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC
     if (recall) out.push({ metric: 'recall.semantic_count', count: Math.round((recall + search) * 0.58), sum: Math.round((recall + search) * 0.58), min: 1, max: 1 });
     if (i % 4 === 0) out.push({ metric: 'recall.hint_fired_count', count: 3, sum: 3, min: 1, max: 1 });
     if (i % 8 === 0) out.push({ metric: 'recall.hint_cited_count', count: 1, sum: 1, min: 1, max: 1 });
+    const counter = (metric: string, count: number) => { if (count) out.push({ metric, count, sum: count, min: 1, max: 1 }); };
+    counter('recall.hint_duplicate_count', i % 6 === 0 ? 1 : 0);
+    counter('recall.hint_none_count', i % 3 === 0 ? 2 : 0);
+    // Tasks ramp up across the week so the bars differ by day.
+    counter('recall.task_attached_count', i % 5 === 0 ? 1 + Math.floor(w / 96) : 0);
+    counter('recall.task_empty_count', i % 7 === 0 ? 1 : 0);
+    counter('recall.task_unavailable_count', w % 97 === 0 ? 1 : 0);
     out.push({ metric: 'recall.index_docs', count: 40, sum: 40 * (1812 + i), min: 1812 + i, max: 1812 + i });
     out.push({ metric: 'recall.index_vectors', count: 40, sum: 40 * (1640 + i), min: 1640 + i, max: 1640 + i });
     out.push({ metric: 'recall.worker_rss_bytes', count: 40, sum: 40 * 431_000_000, min: 431_000_000, max: 431_000_000 });
@@ -162,7 +172,7 @@ export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC
     grafana_dashboard_url: 'https://grafana.example.net/d/heimdall-recall',
     bridges: state === 'empty' ? [] : bridges.map(({ bridge_id, enabled }) => ({
       bridge_id, telemetry_enabled: enabled,
-      windows: !enabled || state === 'waiting' ? [] : Array.from({ length: 48 }, (_, i) => rows(i).map((row) => ({ window_start_ms: lastStart - (47 - i) * windowMs, row }))).flat(),
+      windows: !enabled || state === 'waiting' ? [] : Array.from({ length: WINDOWS }, (_, w) => rows(w).map((row) => ({ window_start_ms: lastStart - (WINDOWS - 1 - w) * windowMs, row }))).flat(),
     })),
   };
 }

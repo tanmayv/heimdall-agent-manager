@@ -234,9 +234,12 @@ Limits, counted on the Hub:
 
 ### Viewer WebSocket
 
-The UI gets a ticket with `POST /api/v1/me/ws-ticket` and connects
-to `/api/v1/browser/sessions/{id}/view?ticket=...`. A request with an
-`Origin` other than the UI origin is refused. Messages use the
+The viewer connects to `/api/v1/browser/sessions/{id}/view` with the
+session cookie (and `?expected_user=<user id>`), or with a single-use
+`?ticket=` from `POST /api/v1/me/ws-ticket`, like every user WebSocket
+(`user_ws_authenticate_with`). Only browser-session principals are
+admitted, and a request with an `Origin` other than the UI origin is
+refused. Messages use the
 `browser_*` envelope and are defined in `src/contracts/browser_viewer.odin`.
 
 Hub to viewer:

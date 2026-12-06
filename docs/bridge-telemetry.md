@@ -63,6 +63,9 @@ content or identifiers.
 | `recall.semantic_count` | those queries that used the vector arm (share = semantic / query) |
 | `recall.hint_fired_count` | message-time hints delivered to an agent |
 | `recall.hint_cited_count` | distinct memory or topic IDs cited in an agent write that a delivered hint had shown |
+| `recall.hint_duplicate_count` | user messages with relevant hits that were all shown before (or queued) in that conversation, so no new hint |
+| `recall.hint_none_count` | user messages with no hint: too short to look up, or no relevant hit. Operational misses (expired, replied, vault locked, deadline, busy) are not counted |
+| `recall.task_attached_count`, `recall.task_empty_count`, `recall.task_unavailable_count` | TASK.md prior work per lease (first render only): items attached, nothing relevant, or the visible not-loaded line. Disabled or unscoped briefs are not counted |
 | `recall.index_docs`, `recall.index_vectors` | row counts sampled with the resource sampler (skipped while the index is busy or locked) |
 | `recall.worker_rss_bytes` | RSS of `ham-embedding` processes from the same `ps` run |
 | `recall.worker_state` | 0 no model or no probed backend (the sampler never spawns a probe), 1 vectors not ready, 2 ready, 3 vault locked or model failed |
@@ -73,3 +76,7 @@ are dropped. A query that races the drain can split across two windows, so
 rows are clamped to stay valid. The query hook costs one bucket increment,
 one sum add and one vDSO clock read (`recall_telemetry_tick_now`);
 `main.test_recall_telemetry_overhead_microbenchmark` checks p95 < 1 us.
+
+Deploy the Hub before bridges that send new metric names: a Hub that does not
+know a name rejects the whole window (`contracts.telemetry_bridge_row_valid`).
+Hubs built after RECALL-T5 skip unknown names instead and keep the rest.
