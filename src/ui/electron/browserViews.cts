@@ -27,7 +27,24 @@ const BROWSER_VIEW_CHANNELS = {
   setBounds: 'heimdall-browser-view:set-bounds',
   destroy: 'heimdall-browser-view:destroy',
   relay: 'heimdall-browser-view:relay',
+  localBridges: 'heimdall-browser-view:local-bridges',
+  connectBridge: 'heimdall-browser-view:connect-bridge',
+  attach: 'heimdall-browser-view:attach',
+  update: 'heimdall-browser-view:update',
 };
+
+// Native input that counts as a person taking control. Hovering (mouseMove,
+// mouseEnter/Leave) does not; key-up and mouse-up follow a down that already
+// took.
+const TAKE_INPUT_TYPES = new Set(['mouseDown', 'mouseWheel', 'rawKeyDown', 'keyDown', 'char', 'touchStart', 'gestureTapDown', 'gestureScrollBegin']);
+// Input events the agent's own CDP Input.* commands cause are not a person's:
+// input this soon after one is ignored.
+const AGENT_INPUT_QUIET_MS = 400;
+// At most one take report per session in this window (a typing burst).
+const TAKE_REPORT_MS = 400;
+// The agent cursor overlay: a small transparent view above the page.
+const CURSOR_OVERLAY_SIZE = { width: 96, height: 40 };
+const CSS_COLOR_PATTERN = /^(#[0-9a-fA-F]{3,8}|rgba?\([0-9.,%\s]+\))$/;
 
 function browserViewWebPreferences() {
   return {
@@ -65,6 +82,49 @@ function browserUserAgent(userAgent: string): string {
   return String(userAgent || '').replace(/\s(?:Electron|Ninjy|heimdall)\/\S+/gi, '');
 }
 
+// The agent cursor overlay page: the pointer glyph of the app's icon set and
+// an "Agent" label, updated through window.heimdallCursor(state).
+const CURSOR_OVERLAY_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:transparent;overflow:hidden;font:500 11px/16px system-ui,sans-serif}
+#c{position:absolute;left:4px;top:4px;display:none}
+svg{position:absolute;left:-4px;top:-2px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.45))}
+#l{position:absolute;left:12px;top:16px;padding:0 6px;border-radius:4px;white-space:nowrap}
+#p{position:absolute;left:-12px;top:-12px;width:20px;height:20px;border:2px solid;border-radius:50%;opacity:0}
+#p.on{animation:p .6s ease-out 1}
+@keyframes p{from{transform:scale(.4);opacity:1}to{transform:scale(1.6);opacity:0}}
+@media (prefers-reduced-motion:reduce){#p.on{animation:none}}
+</style></head><body><div id="c"><span id="p"></span><svg viewBox="0 0 24 24" width="16" height="16"><path d="m5 3 14 10-7 1-3 7L5 3Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span id="l">Agent</span></div>
+<script>window.heimdallCursor=function(s){var c=document.getElementById('c'),l=document.getElementById('l'),p=document.getElementById('p');
+if(!s){c.style.display='none';return}c.style.display='block';c.style.color=s.color;p.style.borderColor=s.color;l.style.background=s.color;l.style.color=s.labelColor;
+if(s.click){p.classList.remove('on');void p.offsetWidth;p.classList.add('on')}};</script></body></html>`;
+
+function cssColor(value: unknown, fallback: string): string {
+  return typeof value === 'string' && CSS_COLOR_PATTERN.test(value.trim()) ? value.trim() : fallback;
+}
+
+// The renderer's view of a session for its native view: the Hub viewer id
+// (native input is reported as that viewer's take) and the agent cursor.
+function viewUpdate(raw: any) {
+  const update: any = {};
+  if (raw && typeof raw === 'object' && 'viewer' in raw) {
+    update.viewer = typeof raw.viewer === 'string' && /^[A-Za-z0-9_-]{0,128}$/.test(raw.viewer) ? raw.viewer : '';
+  }
+  if (raw && typeof raw === 'object' && 'cursor' in raw) {
+    const c = raw.cursor;
+    const unit = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : NaN);
+    if (c && typeof c === 'object' && !Number.isNaN(unit(c.x)) && !Number.isNaN(unit(c.y))) {
+      update.cursor = {
+        x: unit(c.x), y: unit(c.y),
+        clicks: Number.isSafeInteger(c.clicks) && c.clicks >= 0 ? c.clicks : 0,
+        color: cssColor(c.color, '#7cceff'), labelColor: cssColor(c.labelColor, '#121212'),
+      };
+    } else {
+      update.cursor = null;
+    }
+  }
+  return update;
+}
+
 function requestAllowed(url: unknown): boolean {
   try { return ALLOWED_REQUEST_SCHEMES.has(new URL(String(url)).protocol); } catch { return false; }
 }
@@ -76,11 +136,16 @@ interface BrowserViewDeps {
   // Origin-checked IPC registrar: bridgeHandler in main.cts.
   handle: (channel: string, handler: (...args: any[]) => any) => void;
   chromeVersion: string;
+  // Bridges on this machine (browserBridgeLink.cts); without it, views are
+  // never bound to a bridge session.
+  bridges?: any;
+  now?: () => number;
   log?: (message: string) => void;
 }
 
 function installBrowserViews(deps: BrowserViewDeps) {
   const log = deps.log || ((message: string) => console.warn(`[heimdall] ${message}`));
+  const now = deps.now || Date.now;
   const views = new Map<string, any>();
   let partition: any = null;
   let relay: any = null;
@@ -186,6 +251,7 @@ function installBrowserViews(deps: BrowserViewDeps) {
     const entry: any = {
       sessionId, view: null, targetId: crypto.randomBytes(16).toString('hex').toUpperCase(),
       pending: true, destroyed: false, resetting: false, bounds: null, visible: false,
+      bridgeId: '', viewer: '', cursor: null, overlay: null, shownClicks: 0, agentInputAt: 0, takeAt: 0,
     };
     views.set(sessionId, entry);
     entry.ready = open(entry, win, target as string).then((result: any) => {
@@ -219,6 +285,9 @@ function installBrowserViews(deps: BrowserViewDeps) {
     wc.on('did-navigate', changed);
     wc.on('did-navigate-in-page', changed);
     wc.on('render-process-gone', () => { if (!entry.destroyed) log(`browser view ${entry.sessionId}: page process gone`); });
+    // A person's own input in the page takes control on the bridge.
+    wc.on('input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
+    wc.on('before-input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
     applyBounds(entry);
     win.contentView.addChildView(view);
     try {
@@ -231,7 +300,13 @@ function installBrowserViews(deps: BrowserViewDeps) {
     activeRelay.addTarget({
       targetId: entry.targetId,
       info: () => (entry.destroyed ? { title: '', url: '' } : { title: wc.getTitle(), url: wc.getURL() }),
-      send: (method: string, params: any, childSessionId?: string) => wc.debugger.sendCommand(method, params, childSessionId),
+      send: (method: string, params: any, childSessionId?: string) => {
+        if (typeof method !== 'string' || !method.startsWith('Input.')) return wc.debugger.sendCommand(method, params, childSessionId);
+        // The agent's input is not a person's take: mark it before and after
+        // it reaches the page.
+        entry.agentInputAt = now();
+        return wc.debugger.sendCommand(method, params, childSessionId).finally(() => { entry.agentInputAt = now(); });
+      },
       clientsChanged: (count: number) => { if (count === 0) void resetDebugger(entry); },
     });
     entry.registered = true;
@@ -243,7 +318,79 @@ function installBrowserViews(deps: BrowserViewDeps) {
   function applyBounds(entry: any) {
     if (!entry.view) return;
     if (entry.bounds) entry.view.setBounds(entry.bounds);
-    entry.view.setVisible(Boolean(entry.bounds) && entry.visible && entry.bounds.width > 0 && entry.bounds.height > 0);
+    entry.view.setVisible(shown(entry));
+    applyCursor(entry);
+  }
+
+  function shown(entry: any): boolean {
+    return Boolean(entry.bounds) && entry.visible && entry.bounds.width > 0 && entry.bounds.height > 0;
+  }
+
+  function nativeInput(entry: any, type: unknown) {
+    if (entry.destroyed || !entry.bridgeId || !deps.bridges || typeof type !== 'string' || !TAKE_INPUT_TYPES.has(type)) return;
+    const at = now();
+    if (at - entry.agentInputAt < AGENT_INPUT_QUIET_MS || at - entry.takeAt < TAKE_REPORT_MS) return;
+    entry.takeAt = at;
+    void Promise.resolve(deps.bridges.input(entry.bridgeId, entry.sessionId, entry.viewer)).catch(() => undefined);
+  }
+
+  // The agent cursor is a small transparent view stacked above the page view
+  // (the app's DOM cannot draw over a native view). It is created on first use
+  // and hidden whenever the page view is.
+  function applyCursor(entry: any) {
+    const cursor = entry.cursor;
+    const visible = Boolean(cursor) && shown(entry) && !entry.destroyed;
+    if (!visible) {
+      entry.overlay?.setVisible(false);
+      return;
+    }
+    const win = boundWindow;
+    if (!win || win.isDestroyed()) return;
+    if (!entry.overlay) {
+      const overlay = new deps.WebContentsView({ webPreferences: {
+        sandbox: true, contextIsolation: true, nodeIntegration: false, webviewTag: false, partition: 'heimdall-browser-cursor',
+      } });
+      overlay.setBackgroundColor?.('#00000000');
+      overlay.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+      overlay.webContents.on?.('will-navigate', (event: any) => event.preventDefault());
+      entry.overlay = overlay;
+      entry.overlayReady = overlay.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(CURSOR_OVERLAY_HTML)}`).catch(() => undefined);
+    }
+    // Adding again keeps the overlay on top of views created after it.
+    win.contentView.addChildView(entry.overlay);
+    const b = entry.bounds;
+    const left = Math.round(b.x + cursor.x * b.width);
+    const top = Math.round(b.y + cursor.y * b.height);
+    // The overlay starts 4 px up-left of the point (the glyph's tip) and is
+    // cut at the page view's right and bottom edges.
+    const x = Math.max(b.x, Math.min(left - 4, b.x + b.width - 1));
+    const y = Math.max(b.y, Math.min(top - 4, b.y + b.height - 1));
+    entry.overlay.setBounds({
+      x, y,
+      width: Math.max(0, Math.min(CURSOR_OVERLAY_SIZE.width, b.x + b.width - x)),
+      height: Math.max(0, Math.min(CURSOR_OVERLAY_SIZE.height, b.y + b.height - y)),
+    });
+    entry.overlay.setVisible(true);
+    const click = cursor.clicks > entry.shownClicks;
+    entry.shownClicks = cursor.clicks;
+    const state = JSON.stringify({ color: cursor.color, labelColor: cursor.labelColor, click });
+    const overlay = entry.overlay;
+    void Promise.resolve(entry.overlayReady).then(() => {
+      if (!overlay.webContents.isDestroyed?.()) return overlay.webContents.executeJavaScript(`window.heimdallCursor&&window.heimdallCursor(${state})`);
+    }).catch(() => undefined);
+  }
+
+  function update(sessionId: unknown, raw: unknown) {
+    if (!validSessionId(sessionId)) return { ok: false, error: 'Invalid browser session id.' };
+    const entry = views.get(sessionId);
+    if (!entry) return { ok: false, error: 'No desktop browser tab for that session.' };
+    const next = viewUpdate(raw);
+    if ('viewer' in next) entry.viewer = next.viewer;
+    if ('cursor' in next) {
+      entry.cursor = next.cursor;
+      applyCursor(entry);
+    }
+    return { ok: true };
   }
 
   function setBounds(sessionId: unknown, rawBounds: unknown, visible: unknown) {
@@ -268,6 +415,12 @@ function installBrowserViews(deps: BrowserViewDeps) {
     const view = entry.view;
     if (!view || entry.torndown) return;
     entry.torndown = true;
+    const overlay = entry.overlay;
+    entry.overlay = null;
+    if (overlay) {
+      try { if (boundWindow && !boundWindow.isDestroyed()) boundWindow.contentView.removeChildView(overlay); } catch { /* window gone */ }
+      try { if (!overlay.webContents.isDestroyed()) overlay.webContents.close(); } catch { /* already closed */ }
+    }
     const wc = view.webContents;
     try { if (wc.debugger.isAttached()) wc.debugger.detach(); } catch { /* already gone */ }
     try { if (boundWindow && !boundWindow.isDestroyed()) boundWindow.contentView.removeChildView(view); } catch { /* window gone */ }
@@ -292,20 +445,69 @@ function installBrowserViews(deps: BrowserViewDeps) {
     return { ok: true, endpoint: activeRelay.endpoint() };
   }
 
+  // ---- Bridge-bound views (desktop-backed sessions) ----
+
+  async function localBridges() {
+    if (!deps.bridges) return { ok: true, bridgeIds: [] };
+    try {
+      return { ok: true, bridgeIds: await deps.bridges.localBridges() };
+    } catch (error: any) {
+      return { ok: false, bridgeIds: [], error: String(error?.message || error) };
+    }
+  }
+
+  // Registers the relay with a bridge on this machine, before the renderer
+  // asks the Hub for a desktop session on it (the bridge refuses one without).
+  async function connectBridge(bridgeId: unknown) {
+    if (!deps.bridges) return { ok: false, code: 'unsupported', error: 'Desktop browser tabs are not available.' };
+    const result = await deps.bridges.connect(bridgeId);
+    return result.ok ? { ok: true } : { ok: false, code: result.code, error: result.error };
+  }
+
+  // Creates the session's view and binds it on the bridge. A view the bridge
+  // does not accept is closed again.
+  async function attach(sessionId: unknown, bridgeId: unknown, url: unknown) {
+    if (!deps.bridges) return { ok: false, code: 'unsupported', error: 'Desktop browser tabs are not available.' };
+    if (typeof bridgeId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(bridgeId)) return { ok: false, code: 'invalid', error: 'Invalid bridge id.' };
+    const existing = validSessionId(sessionId) ? views.get(sessionId) : undefined;
+    if (existing && existing.bridgeId && existing.bridgeId !== bridgeId) return { ok: false, code: 'duplicate', error: 'That browser tab belongs to another bridge.' };
+    const created = await create(sessionId, url);
+    if (!created.ok) return created;
+    const entry = views.get(sessionId as string);
+    if (!entry || entry.destroyed) return { ok: false, error: 'The browser tab was closed.' };
+    if (entry.bridgeId === bridgeId) return created;
+    const bound = await deps.bridges.bind(bridgeId, sessionId, created.targetId);
+    if (!bound.ok) {
+      destroyEntry(entry);
+      return { ok: false, code: bound.code, error: bound.error };
+    }
+    if (entry.destroyed) return { ok: false, error: 'The browser tab was closed.' };
+    entry.bridgeId = bridgeId;
+    return created;
+  }
+
   deps.handle(BROWSER_VIEW_CHANNELS.create, (sessionId: unknown, url: unknown) => create(sessionId, url));
   deps.handle(BROWSER_VIEW_CHANNELS.setBounds, (sessionId: unknown, bounds: unknown, visible: unknown) => setBounds(sessionId, bounds, visible));
   deps.handle(BROWSER_VIEW_CHANNELS.destroy, (sessionId: unknown) => destroy(sessionId));
   deps.handle(BROWSER_VIEW_CHANNELS.relay, () => relayInfo());
+  deps.handle(BROWSER_VIEW_CHANNELS.localBridges, () => localBridges());
+  deps.handle(BROWSER_VIEW_CHANNELS.connectBridge, (bridgeId: unknown) => connectBridge(bridgeId));
+  deps.handle(BROWSER_VIEW_CHANNELS.attach, (sessionId: unknown, bridgeId: unknown, url: unknown) => attach(sessionId, bridgeId, url));
+  deps.handle(BROWSER_VIEW_CHANNELS.update, (sessionId: unknown, raw: unknown) => update(sessionId, raw));
 
   return {
-    create, setBounds, destroy, destroyAll, relayInfo,
+    create, setBounds, destroy, destroyAll, relayInfo, localBridges, connectBridge, attach, update,
     views,
     get relay() { return relay; },
-    async dispose() { destroyAll(); await relay?.close(); relay = null; relayStarting = null; },
+    async dispose() {
+      destroyAll();
+      await Promise.resolve(deps.bridges?.dispose()).catch(() => undefined);
+      await relay?.close(); relay = null; relayStarting = null;
+    },
   };
 }
 
 module.exports = {
-  installBrowserViews, browserViewWebPreferences, viewBounds, browserUserAgent, requestAllowed,
+  installBrowserViews, browserViewWebPreferences, viewBounds, browserUserAgent, requestAllowed, viewUpdate,
   BROWSER_VIEW_PARTITION, BROWSER_VIEW_CHANNELS, MAX_BROWSER_VIEWS,
 };

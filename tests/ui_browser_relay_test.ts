@@ -19,7 +19,7 @@ function loadCts(name: string, modules: Record<string, any> = {}) {
   const module = { exports: {} as any };
   const require = (id: string) => (id in modules ? modules[id] : nodeRequire(id));
   vm.runInNewContext(transformSync(read(`src/ui/electron/${name}.cts`), { loader: 'ts', format: 'cjs' }).code,
-    { module, exports: module.exports, require, URL, Buffer, BigInt, setTimeout, clearTimeout, setImmediate, console });
+    { module, exports: module.exports, require, URL, Buffer, BigInt, setTimeout, clearTimeout, setImmediate, console, process });
   return module.exports;
 }
 
@@ -358,12 +358,16 @@ function fakeElectron() {
       wc.loadURL = async (url: string) => { wc.loaded.push(url); };
       wc.getTitle = () => 'Page'; wc.getURL = () => wc.loaded.at(-1) || '';
       wc.setWindowOpenHandler = (fn: any) => { wc.openHandler = fn; };
+      wc.scripts = [] as string[];
+      wc.executeJavaScript = async (code: string) => { wc.scripts.push(code); };
       wc.closed = false; wc.close = () => { wc.closed = true; }; wc.isDestroyed = () => wc.closed;
       this.webContents = wc;
       createdViews.push(this);
     }
+    background = '';
     setBounds(bounds: any) { this.bounds = bounds; }
     setVisible(visible: boolean) { this.visible = visible; }
+    setBackgroundColor(color: string) { this.background = color; }
   }
   const uiContents: any = new EventEmitter();
   uiContents.zoom = 1;
@@ -374,17 +378,19 @@ function fakeElectron() {
   win.webContents = uiContents;
   win.children = [] as any[];
   win.contentView = {
-    addChildView: (view: any) => win.children.push(view),
+    // Adding a child again moves it to the top, like Electron.
+    addChildView: (view: any) => { win.children = win.children.filter((v: any) => v !== view); win.children.push(view); },
     removeChildView: (view: any) => { win.children = win.children.filter((v: any) => v !== view); },
   };
   return { session, WebContentsView, win, partitions, createdViews, gate };
 }
 
-function installViews(electron = fakeElectron()) {
+function installViews(electron = fakeElectron(), extra: Record<string, any> = {}) {
   const handlers = new Map<string, Function>();
   const views = loadCts('browserViews', { './browserRelay.cjs': relayModule }).installBrowserViews({
     WebContentsView: electron.WebContentsView, session: electron.session, getWindow: () => electron.win,
     handle: (channel: string, fn: Function) => handlers.set(channel, fn), chromeVersion: '152.0.7977.169', log: () => {},
+    ...extra,
   });
   return { electron, handlers, views };
 }
@@ -393,7 +399,8 @@ test('browser views: isolated partition, sandboxed, no preload or node', async (
   const { electron, handlers, views } = installViews();
   try {
     same([...handlers.keys()].sort(), [
-      'heimdall-browser-view:create', 'heimdall-browser-view:destroy', 'heimdall-browser-view:relay', 'heimdall-browser-view:set-bounds',
+      'heimdall-browser-view:attach', 'heimdall-browser-view:connect-bridge', 'heimdall-browser-view:create', 'heimdall-browser-view:destroy',
+      'heimdall-browser-view:local-bridges', 'heimdall-browser-view:relay', 'heimdall-browser-view:set-bounds', 'heimdall-browser-view:update',
     ]);
     const created = await handlers.get('heimdall-browser-view:create')!('bs_123', 'https://example.test/');
     same(created, { ok: true, sessionId: 'bs_123', targetId: 'REAL1' });
@@ -582,8 +589,283 @@ test('main process registers browser views through the origin-checked bridgeHand
   // No app-wide debugging port or pipe, ever.
   assert.doesNotMatch(main, /remote-debugging/);
   for (const name of ['browserViews', 'browserRelay']) assert.doesNotMatch(read(`src/ui/electron/${name}.cts`), /remote-debugging-(port|pipe)['"]/);
-  // The preload only forwards to the four fixed channels.
+  // The preload only forwards to the fixed channels.
   const preload = read('src/ui/electron/preload.cts');
   const channels = [...preload.matchAll(/'(heimdall-browser-view:[a-z-]+)'/g)].map((m) => m[1]).sort();
-  same(channels, ['heimdall-browser-view:create', 'heimdall-browser-view:destroy', 'heimdall-browser-view:relay', 'heimdall-browser-view:set-bounds']);
+  same(channels, [
+    'heimdall-browser-view:attach', 'heimdall-browser-view:connect-bridge', 'heimdall-browser-view:create', 'heimdall-browser-view:destroy',
+    'heimdall-browser-view:local-bridges', 'heimdall-browser-view:relay', 'heimdall-browser-view:set-bounds', 'heimdall-browser-view:update',
+  ]);
+  // The bridge link gets its control files from installed profiles, and the
+  // views get the link: the tokens never reach the renderer.
+  assert.match(main, /createBridgeLink\(\{[\s\S]*?bridgeManager\.listProfiles\(\)[\s\S]*?\}\)/);
+  assert.match(main, /installBrowserViews\(\{[\s\S]*?bridges: browserBridgeLink,[\s\S]*?\}\)/);
+  const viewsApi = preload.slice(preload.indexOf('browserViews: {'), preload.indexOf('pickDirectory'));
+  assert.ok(viewsApi.includes('attach'));
+  assert.doesNotMatch(viewsApi, /token/i);
+});
+
+// ---------------------------------------------------------------------------
+// browserBridgeLink.cts: bridges on this machine (desktop-backed sessions)
+// ---------------------------------------------------------------------------
+
+const linkModule = loadCts('browserBridgeLink');
+const HEX_TOKEN = 'a'.repeat(64);
+const RELAY = 'http://127.0.0.1:41234/relaytoken0123456789abcdef/';
+
+test('bridge link: control files are parsed strictly and must be private and loopback', () => {
+  const { parseControl, endpointAddress, controlFileTrusted, extraControlFiles } = linkModule;
+  const good = { v: 1, endpoint: 'unix:/run/user/1000/heimdall/bridge.sock', token: HEX_TOKEN, pid: 4242, bridge_id: 'brg_local' };
+  same(parseControl(JSON.stringify(good), '/s/desktop-browser.json'),
+    { bridgeId: 'brg_local', endpoint: good.endpoint, token: HEX_TOKEN, pid: 4242, file: '/s/desktop-browser.json' });
+  for (const bad of [
+    { ...good, v: 2 }, { ...good, token: 'short' }, { ...good, token: 'has space in it 0123' }, { ...good, pid: 0 },
+    { ...good, bridge_id: '' }, { ...good, bridge_id: '../x' }, { ...good, endpoint: 'tcp:10.0.0.5:7000' },
+    { ...good, endpoint: 'unix:relative.sock' }, { ...good, endpoint: 'http://127.0.0.1:7000' },
+  ]) assert.equal(parseControl(JSON.stringify(bad), 'f'), null, JSON.stringify(bad));
+  assert.equal(parseControl('not json', 'f'), null);
+  same(endpointAddress('tcp:127.0.0.1:7000'), { host: '127.0.0.1', port: 7000 });
+  same(endpointAddress('tcp:localhost:7000'), { host: '127.0.0.1', port: 7000 });
+  assert.equal(endpointAddress('tcp:127.0.0.1:0'), null);
+  assert.equal(endpointAddress('tcp:example.com:7000'), null);
+  const stat = (mode: number, uid = 1000, file = true) => ({ isFile: () => file, mode, uid });
+  assert.equal(controlFileTrusted(stat(0o100600), 'linux', 1000), true);
+  assert.equal(controlFileTrusted(stat(0o100644), 'linux', 1000), false, 'readable by others');
+  assert.equal(controlFileTrusted(stat(0o100600, 0), 'linux', 1000), false, 'another user\'s file');
+  assert.equal(controlFileTrusted(stat(0o100600, 1000, false), 'linux', 1000), false, 'not a regular file');
+  assert.equal(controlFileTrusted(stat(0o100666), 'win32', -1), true);
+  same(extraControlFiles({ HEIMDALL_DESKTOP_BROWSER_CONTROL: ' /a/desktop-browser.json:relative.json: ' }), ['/a/desktop-browser.json']);
+});
+
+function fakeLink(overrides: Record<string, any> = {}) {
+  const files: Record<string, any> = {
+    '/state/default/desktop-browser.json': { v: 1, endpoint: 'unix:/run/a.sock', token: HEX_TOKEN, pid: 11, bridge_id: 'brg_local' },
+    '/state/account-2/desktop-browser.json': { v: 1, endpoint: 'tcp:127.0.0.1:7001', token: 'b'.repeat(64), pid: 22, bridge_id: 'brg_dead' },
+    '/dev/desktop-browser.json': { v: 1, endpoint: 'tcp:127.0.0.1:7002', token: 'c'.repeat(64), pid: 33, bridge_id: 'brg_dev' },
+    '/state/loose/desktop-browser.json': { v: 1, endpoint: 'tcp:127.0.0.1:7003', token: 'd'.repeat(64), pid: 44, bridge_id: 'brg_loose' },
+  };
+  const calls: any[] = [];
+  let listed = 0;
+  const replies: Record<string, any> = {};
+  const link = linkModule.createBridgeLink({
+    stateDirs: async () => { listed++; return ['/state/default', '/state/account-2', '/state/loose', '/state/missing']; },
+    relayEndpoint: async () => RELAY,
+    extraControlFiles: ['/dev/desktop-browser.json'],
+    readFile: (file: string) => { if (!(file in files)) throw new Error('ENOENT'); return JSON.stringify(files[file]); },
+    statFile: (file: string) => {
+      if (!(file in files)) throw new Error('ENOENT');
+      return { isFile: () => true, mode: file.includes('loose') ? 0o100644 : 0o100600, uid: typeof process.getuid === 'function' ? process.getuid() : 0 };
+    },
+    alive: (pid: number) => pid !== 22,
+    call: async (control: any, method: string, params: any) => {
+      calls.push({ bridge: control.bridgeId, token: control.token, method, params });
+      return replies[method] || { ok: true, data: {} };
+    },
+    log: () => {},
+    ...overrides,
+  });
+  return { link, calls, replies, files, listed: () => listed };
+}
+
+test('bridge link: local bridges are live control files; register, bind, input and unregister speak the desktop methods', async () => {
+  const { link, calls, replies, listed } = fakeLink();
+  same((await link.localBridges()).sort(), ['brg_dev', 'brg_local'], 'dead pid and group-readable file are not local');
+  await link.localBridges();
+  assert.equal(listed(), 1, 'the profile list is cached');
+
+  same(await link.connect('brg_remote'), { ok: false, code: 'not_local', error: 'That bridge is not running on this computer.' });
+  assert.equal(calls.length, 0, 'nothing is sent to a bridge that is not here');
+  assert.equal((await link.connect('../etc')).code, 'invalid');
+
+  assert.equal((await link.connect('brg_local')).ok, true);
+  same(calls.at(-1), { bridge: 'brg_local', token: HEX_TOKEN, method: 'desktop.browser.register', params: { relay: RELAY } });
+  // Connecting again registers again (a no-op on the bridge, a re-register
+  // after the bridge dropped the relay).
+  await link.connect('brg_local');
+  assert.equal(calls.filter((c) => c.method === 'desktop.browser.register').length, 2);
+
+  same(await link.bind('brg_local', 'bs_1', 'TARGET1'), { ok: true });
+  same(calls.at(-1).params, { session_id: 'bs_1', target_id: 'TARGET1' });
+  same(await link.input('brg_local', 'bs_1', 'v_7'), { ok: true });
+  same(calls.at(-1), { bridge: 'brg_local', token: HEX_TOKEN, method: 'desktop.browser.input', params: { session_id: 'bs_1', viewer: 'v_7' } });
+  await link.input('brg_local', 'bs_1', '');
+  same(calls.at(-1).params, { session_id: 'bs_1' }, 'no viewer: the bridge uses its desktop holder');
+
+  replies['desktop.browser.bind'] = { ok: false, error: { code: 'duplicate', message: 'already bound' } };
+  same(await link.bind('brg_local', 'bs_2', 'TARGET1'), { ok: false, code: 'duplicate', error: 'already bound' });
+
+  replies['desktop.browser.register'] = { ok: false, error: { code: 'unavailable', message: 'relay did not answer' } };
+  same(await link.connect('brg_dev'), { ok: false, code: 'unavailable', error: 'relay did not answer' });
+
+  await link.dispose();
+  same(calls.filter((c) => c.method === 'desktop.browser.unregister').map((c) => c.bridge), ['brg_local'], 'only registered bridges are told');
+});
+
+test('bridge link: one JSONL request per call over the local endpoint, with the reply id checked', async () => {
+  const { callEndpoint } = linkModule;
+  const seen: any[] = [];
+  const server = net.createServer((socket) => {
+    let buffer = '';
+    socket.on('data', (chunk) => {
+      buffer += chunk;
+      if (!buffer.includes('\n')) return;
+      const request = JSON.parse(buffer.slice(0, buffer.indexOf('\n')));
+      seen.push(request);
+      if (request.method === 'desktop.browser.unregister') socket.end(`${JSON.stringify({ v: 1, id: 'someone-else', ok: true, data: {} })}\n`);
+      else if (request.method === 'desktop.browser.input') { /* never answers */ }
+      else socket.end(`${JSON.stringify({ v: 1, id: request.id, ok: true, data: { registered: true, generation: 3 } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as any).port;
+  const control = { bridgeId: 'brg_local', endpoint: `tcp:127.0.0.1:${port}`, token: HEX_TOKEN, pid: 1, file: '' };
+  try {
+    const reply = await callEndpoint(control, 'desktop.browser.register', { relay: RELAY });
+    same(reply.data, { registered: true, generation: 3 });
+    same({ ...seen[0], id: 'x' }, { v: 1, id: 'x', token: HEX_TOKEN, method: 'desktop.browser.register', params: { relay: RELAY } });
+    assert.equal((await callEndpoint(control, 'desktop.browser.unregister', {})).error.code, 'invalid', 'a reply to another request is refused');
+    assert.equal((await callEndpoint(control, 'desktop.browser.input', { session_id: 'bs' }, { timeoutMs: 100 })).error.code, 'timeout');
+    assert.equal((await callEndpoint({ ...control, endpoint: 'tcp:127.0.0.1:1' }, 'desktop.browser.register', {})).ok, false);
+  } finally {
+    server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// browserViews.cts: views bound to desktop-backed sessions
+// ---------------------------------------------------------------------------
+
+function fakeBridges(overrides: Record<string, any> = {}) {
+  const calls: any[] = [];
+  return {
+    calls,
+    localBridges: async () => ['brg_local'],
+    connect: async (bridgeId: string) => { calls.push(['connect', bridgeId]); return bridgeId === 'brg_local' ? { ok: true } : { ok: false, code: 'not_local', error: 'not here' }; },
+    bind: async (bridgeId: string, sessionId: string, targetId: string) => { calls.push(['bind', bridgeId, sessionId, targetId]); return { ok: true }; },
+    input: async (bridgeId: string, sessionId: string, viewer: string) => { calls.push(['input', bridgeId, sessionId, viewer]); return { ok: true }; },
+    dispose: async () => { calls.push(['dispose']); },
+    ...overrides,
+  };
+}
+
+test('browser views: attach binds the view on the bridge, and a refused bind closes it', async () => {
+  const bridges = fakeBridges();
+  const { electron, handlers, views } = installViews(fakeElectron(), { bridges });
+  const attach = handlers.get('heimdall-browser-view:attach')!;
+  try {
+    same(await handlers.get('heimdall-browser-view:local-bridges')!(), { ok: true, bridgeIds: ['brg_local'] });
+    same(await handlers.get('heimdall-browser-view:connect-bridge')!('brg_local'), { ok: true });
+    same(await handlers.get('heimdall-browser-view:connect-bridge')!('brg_far'), { ok: false, code: 'not_local', error: 'not here' });
+
+    same(await attach('bs_one', 'brg_local', 'https://example.test/a'), { ok: true, sessionId: 'bs_one', targetId: 'REAL1' });
+    same(bridges.calls.at(-1), ['bind', 'brg_local', 'bs_one', 'REAL1']);
+    same(electron.createdViews[0].webContents.loaded, ['https://example.test/a']);
+    // Attaching again (the tab remounted) reuses the view without binding again.
+    same(await attach('bs_one', 'brg_local', 'https://example.test/other'), { ok: true, sessionId: 'bs_one', targetId: 'REAL1' });
+    assert.equal(bridges.calls.filter((c) => c[0] === 'bind').length, 1);
+    assert.equal(electron.createdViews.length, 1);
+    assert.equal((await attach('bs_one', 'brg_other', '')).code, 'duplicate', 'a view belongs to one bridge');
+    assert.equal((await attach('bs_two', '../x', '')).code, 'invalid');
+
+    bridges.bind = async () => ({ ok: false, code: 'not_found', error: 'no live desktop-backed session with that id' });
+    same(await attach('bs_gone', 'brg_local', 'https://example.test/'), { ok: false, code: 'not_found', error: 'no live desktop-backed session with that id' });
+    const refused = electron.createdViews.at(-1);
+    assert.equal(refused.webContents.closed, true, 'the unbound view is closed');
+    assert.equal(views.views.has('bs_gone'), false);
+    assert.equal(views.relay.targets.has('REAL2'), false, 'and unregistered from the relay');
+  } finally {
+    await views.dispose();
+  }
+  assert.deepEqual(bridges.calls.at(-1), ['dispose'], 'quitting unregisters from the bridges');
+});
+
+test('browser views: a person\'s native input takes control; hovering and the agent\'s own input do not', async () => {
+  let clock = 1_000;
+  const bridges = fakeBridges();
+  const { electron, handlers, views } = installViews(fakeElectron(), { bridges, now: () => clock });
+  try {
+    await handlers.get('heimdall-browser-view:attach')!('bs_a', 'brg_local', 'https://a.test/');
+    await handlers.get('heimdall-browser-view:attach')!('bs_b', 'brg_local', 'https://b.test/');
+    same(handlers.get('heimdall-browser-view:update')!('bs_a', { viewer: 'v_hub_1' }), { ok: true });
+    assert.equal(handlers.get('heimdall-browser-view:update')!('bs_missing', { viewer: 'x' }).ok, false);
+    const [a, b] = electron.createdViews;
+    const inputs = () => bridges.calls.filter((c) => c[0] === 'input');
+
+    a.webContents.emit('input-event', {}, { type: 'mouseMove' });
+    a.webContents.emit('input-event', {}, { type: 'mouseEnter' });
+    assert.equal(inputs().length, 0, 'hovering is not a take');
+
+    a.webContents.emit('input-event', {}, { type: 'mouseDown' });
+    same(inputs(), [['input', 'brg_local', 'bs_a', 'v_hub_1']], 'a click takes control as this window\'s Hub viewer');
+    a.webContents.emit('before-input-event', {}, { type: 'keyDown' });
+    assert.equal(inputs().length, 1, 'one report per burst');
+    clock += 500;
+    a.webContents.emit('before-input-event', {}, { type: 'keyDown' });
+    assert.equal(inputs().length, 2);
+
+    // Other sessions' views are separate: input in b reports b, without a's viewer.
+    clock += 500;
+    b.webContents.emit('input-event', {}, { type: 'mouseWheel' });
+    same(inputs().at(-1), ['input', 'brg_local', 'bs_b', '']);
+
+    // Input events right around the agent's own Input.* commands are not a person's.
+    clock += 1000;
+    const target = views.relay.targets.get('REAL1');
+    await target.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 1 });
+    a.webContents.emit('input-event', {}, { type: 'mouseDown' });
+    assert.equal(inputs().length, 3, 'agent input is not reported as a take');
+    await target.send('Runtime.evaluate', { expression: '1' });
+    clock += 1000;
+    a.webContents.emit('input-event', {}, { type: 'mouseDown' });
+    assert.equal(inputs().length, 4, 'a person\'s click later is');
+  } finally {
+    await views.dispose();
+  }
+});
+
+test('browser views: the agent cursor is a transparent overlay above its own view, hidden with it', async () => {
+  const bridges = fakeBridges();
+  const { electron, handlers, views } = installViews(fakeElectron(), { bridges });
+  const update = handlers.get('heimdall-browser-view:update')!;
+  const setBounds = handlers.get('heimdall-browser-view:set-bounds')!;
+  try {
+    await handlers.get('heimdall-browser-view:attach')!('bs_c', 'brg_local', 'https://c.test/');
+    const page = electron.createdViews[0];
+    // No overlay until there is a cursor, and none while the view is hidden.
+    update('bs_c', { cursor: { x: 0.5, y: 0.5, clicks: 0, color: '#7cceff', labelColor: '#121212' } });
+    assert.equal(electron.createdViews.length, 1, 'hidden view: no overlay yet');
+    setBounds('bs_c', { x: 100, y: 50, width: 400, height: 300 }, true);
+    const overlay = electron.createdViews[1];
+    assert.ok(overlay, 'overlay created once the view shows');
+    assert.equal(overlay.background, '#00000000');
+    assert.equal(overlay.options.webPreferences.sandbox, true);
+    assert.equal('preload' in overlay.options.webPreferences, false);
+    assert.notEqual(overlay.options.webPreferences.partition, 'persist:heimdall-browser', 'not the browsing partition');
+    assert.equal(overlay.visible, true);
+    same(overlay.bounds, { x: 296, y: 196, width: 96, height: 40 });
+    assert.equal(electron.win.children.at(-1), overlay, 'stacked above the page view');
+    assert.match(overlay.webContents.loaded[0], /^data:text\/html/);
+    await tick();
+    assert.match(overlay.webContents.scripts.at(-1), /"click":false/);
+
+    update('bs_c', { cursor: { x: 1, y: 1, clicks: 1, color: 'url(javascript:x)', labelColor: '#121212' } });
+    await tick();
+    same(overlay.bounds, { x: 496, y: 346, width: 4, height: 4 }, 'cut at the view edge');
+    assert.match(overlay.webContents.scripts.at(-1), /"click":true/);
+    assert.match(overlay.webContents.scripts.at(-1), /"color":"#7cceff"/, 'non-color values fall back to the token default');
+
+    setBounds('bs_c', { x: 100, y: 50, width: 400, height: 300 }, false);
+    assert.equal(page.visible, false);
+    assert.equal(overlay.visible, false, 'hidden with the page view');
+    setBounds('bs_c', { x: 100, y: 50, width: 400, height: 300 }, true);
+    assert.equal(overlay.visible, true);
+    update('bs_c', { cursor: null });
+    assert.equal(overlay.visible, false, 'an idle cursor hides');
+
+    handlers.get('heimdall-browser-view:destroy')!('bs_c');
+    assert.equal(overlay.webContents.closed, true);
+    assert.equal(electron.win.children.length, 0);
+  } finally {
+    await views.dispose();
+  }
 });

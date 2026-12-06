@@ -58,6 +58,13 @@ contextBridge.exposeInMainWorld('odinApi', {
       ipcRenderer.invoke('heimdall-browser-view:set-bounds', sessionId, bounds, visible),
     destroy: (sessionId: string) => ipcRenderer.invoke('heimdall-browser-view:destroy', sessionId),
     relay: () => ipcRenderer.invoke('heimdall-browser-view:relay'),
+    // Bridges running on this machine, by id; registering the relay with one;
+    // a view bound to a desktop-backed session on it; and the renderer's view
+    // of that session (Hub viewer id, agent cursor) for the native view.
+    localBridges: () => ipcRenderer.invoke('heimdall-browser-view:local-bridges'),
+    connectBridge: (bridgeId: string) => ipcRenderer.invoke('heimdall-browser-view:connect-bridge', bridgeId),
+    attach: (sessionId: string, bridgeId: string, url?: string) => ipcRenderer.invoke('heimdall-browser-view:attach', sessionId, bridgeId, url || ''),
+    update: (sessionId: string, update: { viewer?: string; cursor?: any }) => ipcRenderer.invoke('heimdall-browser-view:update', sessionId, update),
   },
   pickDirectory: () => ipcRenderer.invoke('odin-api:pick-directory'),
   daemonUrl: process.env.HEIMDALL_DAEMON_URL || '',

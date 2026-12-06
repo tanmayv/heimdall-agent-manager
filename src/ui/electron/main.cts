@@ -21,6 +21,7 @@ const installChoice = require('./installChoice.cjs');
 const { installNotifications } = require('./notifications.cjs');
 const { installMediaPermissions } = require('./mediaPermissions.cjs');
 const { installBrowserViews } = require('./browserViews.cjs');
+const { createBridgeLink, extraControlFiles } = require('./browserBridgeLink.cjs');
 const windowChrome = require('./windowChrome.cjs');
 const windowsIdentity = require('./windowsIdentity.cjs');
 
@@ -435,9 +436,19 @@ bridgeHandler('heimdall-bridge:open-log', (logPath: unknown) => {
 // Desktop webview browser tabs (shared-browser sessions shown natively). The
 // create/position/destroy and relay-endpoint calls use the same origin check
 // as the Bridge handlers; the views' scoped CDP relay never covers this window.
-const browserViews = installBrowserViews({
+// Bridges on this machine are found through their desktop-browser.json control
+// files (browserBridgeLink.cts); the control tokens stay in this process.
+let browserViews: any = null;
+const browserBridgeLink = createBridgeLink({
+  stateDirs: async () => (await bridgeManager.listProfiles())
+    .filter((profile: any) => profile?.installed)
+    .map((profile: any) => String(profile?.state_dir || '')),
+  relayEndpoint: async () => (await browserViews.relayInfo()).endpoint,
+  extraControlFiles: extraControlFiles(),
+});
+browserViews = installBrowserViews({
   WebContentsView, session, getWindow: () => mainWindow, handle: bridgeHandler,
-  chromeVersion: process.versions.chrome,
+  chromeVersion: process.versions.chrome, bridges: browserBridgeLink,
 });
 
 // Build an application menu whose FIRST submenu is titled with the app name.

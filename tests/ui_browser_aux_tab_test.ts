@@ -114,8 +114,10 @@ test('viewer messages carry exactly the contract members', () => {
 test('hub messages decode for this session only and reject malformed payloads', () => {
   assert.deepEqual(
     decodeBrowserViewerMessage(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '' }), SID),
-    { type: 'hello', sessionId: SID, viewer: 'v1', bridgeId: 'brg_1', instance: '' },
+    { type: 'hello', sessionId: SID, viewer: 'v1', bridgeId: 'brg_1', instance: '', backing: 'stream' },
   );
+  const desktopHello = decodeBrowserViewerMessage(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '', backing: 'desktop' }), SID) as any;
+  assert.equal(desktopHello.backing, 'desktop', 'a desktop-backed session says so in its hello');
   const tab = { session_id: SID, url: 'https://a.test/', title: 'A', loading: false, can_go_back: true, can_go_forward: false };
   assert.deepEqual(decodeBrowserViewerMessage(hub('browser_tab_state', tab), SID),
     { type: 'tab', url: 'https://a.test/', title: 'A', loading: false, canGoBack: true, canGoForward: false });
@@ -449,7 +451,7 @@ test('the picker lists usable bridges and open pages and opens a session with a 
       assert.match(q(`browser-picker-session-${SID}`).textContent, /Agent page/);
 
       await React.act(async () => q(`browser-picker-session-${SID}`).click());
-      assert.deepEqual(bound.at(-1), [SID, 'brg_1', 'Agent page']);
+      assert.deepEqual(bound.at(-1), [SID, 'brg_1', 'Agent page', { preferStream: false }]);
 
       // An open page can be closed from the list without joining it.
       await React.act(async () => q(`browser-picker-close-${SID}`).click());
@@ -473,8 +475,9 @@ test('the picker lists usable bridges and open pages and opens a session with a 
       });
       await React.act(async () => q('browser-picker-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
       await settle();
-      assert.deepEqual(posts, [{ bridge_id: 'brg_1', url: 'https://example.com/' }]);
-      assert.deepEqual(bound.at(-1), [SID2, 'brg_1', 'example.com']);
+      assert.deepEqual(posts, [{ bridge_id: 'brg_1', url: 'https://example.com/' }], 'the web UI always opens a stream');
+      assert.deepEqual(bound.at(-1), [SID2, 'brg_1', 'example.com', { preferStream: false }]);
+      assert.equal(q('browser-picker-local-brg_1'), null);
     } finally {
       await React.act(async () => root.unmount());
     }
@@ -507,6 +510,369 @@ test('the new-tab launcher offers Browser (globe icon) and opens a fresh Browser
       assert.equal(content.bridgeId, 'brg_1');
       assert.ok(isProvisionalBrowserSessionId(content.sessionId));
       assert.equal(title, 'Browser');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
+// ---- Desktop webview backing (desktop app + a bridge on this machine) -------
+
+const LOCAL = 'brg_local';
+
+test('backing selection: desktop only in the desktop app, for a local desktop-capable bridge, unless the tab prefers the stream', async () => {
+  const { chooseBrowserBacking } = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+  const base = { host: true, local: true, bridgeDesktop: true, preferStream: false };
+  assert.equal(chooseBrowserBacking(base), 'desktop');
+  assert.equal(chooseBrowserBacking({ ...base, host: false }), 'stream', 'web UI and phones stream');
+  assert.equal(chooseBrowserBacking({ ...base, local: false }), 'stream', 'a remote bridge streams');
+  assert.equal(chooseBrowserBacking({ ...base, bridgeDesktop: false }), 'stream', 'a bridge without desktop sessions streams');
+  assert.equal(chooseBrowserBacking({ ...base, preferStream: true }), 'stream', 'the tab was switched to the stream');
+});
+
+test('desktop view placement hides for no size, a hidden window, a non-live session or floating UI over it', async () => {
+  const { desktopViewPlacement, placementKey } = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+  const rect = { left: 10.4, top: 20.6, width: 400, height: 300 };
+  const shown = { pageVisible: true, live: true, covered: false };
+  assert.deepEqual(desktopViewPlacement(rect, shown), { bounds: { x: 10, y: 21, width: 400, height: 300 }, visible: true });
+  assert.equal(desktopViewPlacement({ ...rect, width: 0 }, shown).visible, false);
+  assert.equal(desktopViewPlacement(undefined, shown).visible, false);
+  assert.equal(desktopViewPlacement(rect, { ...shown, pageVisible: false }).visible, false);
+  assert.equal(desktopViewPlacement(rect, { ...shown, live: false }).visible, false, 'the state card shows instead');
+  assert.equal(desktopViewPlacement(rect, { ...shown, covered: true }).visible, false);
+  assert.notEqual(placementKey(desktopViewPlacement(rect, shown)), placementKey(desktopViewPlacement(rect, { ...shown, covered: true })));
+});
+
+test('views of sessions no tab shows any more are destroyed and their sessions closed; open ones stay', async () => {
+  const host = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+  const destroyed: string[] = [];
+  const closed: string[] = [];
+  host.noteDesktopBrowserView('bs_keep', LOCAL);
+  host.noteDesktopBrowserView('bs_drop', LOCAL);
+  const dropped = host.retainDesktopBrowserViews(new Set(['bs_keep', 'bs_stream_only']),
+    { destroy: async (id: string) => { destroyed.push(id); return { ok: true }; } },
+    async (id: string) => { closed.push(id); });
+  assert.deepEqual(dropped, ['bs_drop']);
+  assert.deepEqual(destroyed, ['bs_drop']);
+  assert.deepEqual(closed, ['bs_drop'], 'a desktop session cannot outlive its view');
+  assert.deepEqual([...host.hostedDesktopBrowserViews().keys()], ['bs_keep']);
+  host.retainDesktopBrowserViews(new Set(), { destroy: async () => ({ ok: true }) }, async () => {});
+  assert.equal(host.hostedDesktopBrowserViews().size, 0);
+
+  // The opening address is used once, then the page's own.
+  host.noteDesktopOpeningUrl('bs_new', 'https://first.test/');
+  assert.equal(host.takeDesktopOpeningUrl('bs_new', ''), 'https://first.test/');
+  assert.equal(host.takeDesktopOpeningUrl('bs_new', 'https://now.test/'), 'https://now.test/');
+  assert.equal(host.takeDesktopOpeningUrl('bs_new', ''), 'about:blank');
+});
+
+test('the open Browser session ids come from every strip, bound tabs only', async () => {
+  const { selectOpenBrowserSessionKey } = await import('../src/ui/store/auxPanesSlice.ts');
+  const state = { auxPanes: { isOpen: true, agentPanes: {
+    a: { tabs: [createAuxTab({ type: 'browser', sessionId: SID2 }), createAuxTab(newBrowserTabContent()), createAuxTab({ type: 'shell', sessionId: 'sh_1' })] },
+    b: { tabs: [createAuxTab({ type: 'browser', sessionId: SID, preferStream: true }), createAuxTab({ type: 'browser', sessionId: SID2 })] },
+  } } };
+  assert.equal(selectOpenBrowserSessionKey(state), [SID, SID2].sort().join(' '));
+  assert.equal(selectOpenBrowserSessionKey({ auxPanes: { isOpen: false, agentPanes: {} } }), '');
+});
+
+function fakeDesktopHost(overrides: Record<string, any> = {}) {
+  const calls: any[] = [];
+  const api: any = {
+    schemaVersion: 1,
+    create: async () => ({ ok: true }),
+    relay: async () => ({ ok: true, endpoint: 'http://127.0.0.1:1/t/' }),
+    localBridges: async () => { calls.push(['localBridges']); return { ok: true, bridgeIds: [LOCAL] }; },
+    connectBridge: async (bridgeId: string) => { calls.push(['connectBridge', bridgeId]); return { ok: true }; },
+    attach: async (sessionId: string, bridgeId: string, url: string) => { calls.push(['attach', sessionId, bridgeId, url]); return { ok: true, sessionId, targetId: 'T1' }; },
+    setBounds: async (sessionId: string, bounds: any, visible: boolean) => { calls.push(['setBounds', sessionId, bounds, visible]); return { ok: true }; },
+    update: async (sessionId: string, update: any) => { calls.push(['update', sessionId, update]); return { ok: true }; },
+    destroy: async (sessionId: string) => { calls.push(['destroy', sessionId]); return { ok: true }; },
+    ...overrides,
+  };
+  return { api, calls };
+}
+
+const pause = (ms: number) => React.act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+
+function bridgesReply() {
+  return json([
+    { bridge_id: LOCAL, label: 'This laptop', online: true, supported: true, desktop: true, sessions: 0 },
+    { bridge_id: 'brg_far', label: 'Server', online: true, supported: true, desktop: true, sessions: 0 },
+  ]);
+}
+
+test('in the desktop app the picker opens a local bridge\'s page in a desktop view, and anything else as a stream', async () => {
+  await withDom(async (dom) => {
+    const { resetLocalBrowserBridges } = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+    resetLocalBrowserBridges();
+    const { api, calls } = fakeDesktopHost();
+    dom.window.odinApi = { browserViews: api };
+    const posts: any[] = [];
+    let failDesktop = false;
+    (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/browser/bridges') return bridgesReply();
+      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        posts.push(body);
+        if (body.backing === 'desktop' && failDesktop) return json({ code: 'conflict', message: 'bridge_too_old' }, 409);
+        return json({ session_id: SID2, bridge_id: body.bridge_id, instance: '', url: body.url, title: '', loading: true,
+          can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: body.backing || 'stream' }, 201);
+      }
+      if (url.pathname === '/api/v1/browser/sessions') return json([]);
+      throw new Error(`unexpected fetch ${url.pathname}`);
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const bound: unknown[][] = [];
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+    // A picker binds its tab once; the dock then remounts it, so each open
+    // gets a fresh picker.
+    const openAt = async (bridgeId: string, address: string, props: Record<string, unknown> = {}) => {
+      const root = createRoot(dom.window.document.getElementById('root')!);
+      try {
+        await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+          bridgeId: LOCAL, onBindSession: (...args: unknown[]) => bound.push(args), onReset: () => {}, onTitle: () => {}, ...props,
+        }))));
+        await settle();
+        if (bridgeId === LOCAL && !props.preferStream) {
+          assert.ok(q(`browser-picker-local-${LOCAL}`), 'the local bridge is marked as this computer');
+          assert.equal(q('browser-picker-local-brg_far'), null);
+        }
+        await React.act(async () => q(`browser-picker-bridge-${bridgeId}`).querySelector('input').click());
+        await React.act(async () => {
+          setter.call(q('browser-picker-url'), address);
+          q('browser-picker-url').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+        });
+        await React.act(async () => q('browser-picker-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+        await settle();
+      } finally {
+        await React.act(async () => root.unmount());
+      }
+    };
+
+    await openAt(LOCAL, 'example.com');
+    assert.deepEqual(calls.filter((c) => c[0] === 'connectBridge'), [['connectBridge', LOCAL]], 'the relay is registered before the open');
+    assert.deepEqual(posts.at(-1), { bridge_id: LOCAL, url: 'https://example.com/', backing: 'desktop' });
+    assert.deepEqual(bound.at(-1), [SID2, LOCAL, 'example.com', { preferStream: false }]);
+
+    await openAt('brg_far', 'example.org');
+    assert.deepEqual(posts.at(-1), { bridge_id: 'brg_far', url: 'https://example.org/' }, 'a bridge on another computer streams');
+
+    // The bridge or Hub refuses a desktop session: the page opens as a stream.
+    failDesktop = true;
+    await openAt(LOCAL, 'example.net');
+    assert.deepEqual(posts.slice(-2), [
+      { bridge_id: LOCAL, url: 'https://example.net/', backing: 'desktop' },
+      { bridge_id: LOCAL, url: 'https://example.net/' },
+    ]);
+    failDesktop = false;
+
+    // The relay cannot be registered (the bridge restarted, an older bridge): stream.
+    api.connectBridge = async () => ({ ok: false, code: 'unavailable', error: 'no' });
+    const before = posts.length;
+    await openAt(LOCAL, 'example.io');
+    assert.deepEqual(posts.slice(before), [{ bridge_id: LOCAL, url: 'https://example.io/' }]);
+
+    // A tab switched to the stream keeps streaming.
+    await openAt(LOCAL, 'example.com', { preferStream: true });
+    assert.deepEqual(posts.at(-1), { bridge_id: LOCAL, url: 'https://example.com/' });
+    assert.deepEqual(bound.at(-1), [SID2, LOCAL, 'example.com', { preferStream: true }]);
+  });
+});
+
+test('a desktop-backed tab places the native view over its page area, follows control and cursor, hides on unmount and switches to the stream', async () => {
+  await withDom(async (dom) => {
+    const host = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+    host.resetLocalBrowserBridges();
+    host.retainDesktopBrowserViews(new Set(), null, async () => {});
+    const { api, calls } = fakeDesktopHost();
+    dom.window.odinApi = { browserViews: api };
+    const proto = dom.window.HTMLElement.prototype as any;
+    const area = { left: 10, top: 90, right: 410, bottom: 390, width: 400, height: 300, x: 10, y: 90 };
+    const originalRect = proto.getBoundingClientRect;
+    proto.getBoundingClientRect = function (this: any) {
+      if (this.dataset?.debugId === 'browser-desktop-area') return area;
+      if (this.dataset?.debugId === 'test-menu') return { left: 300, top: 100, right: 380, bottom: 200, width: 80, height: 100, x: 300, y: 100 };
+      return originalRect.call(this);
+    };
+    const posts: any[] = [];
+    const deletes: string[] = [];
+    (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (init?.method === 'DELETE') { deletes.push(url.pathname); return json({ closed: true }); }
+      if (url.pathname === '/api/v1/browser/bridges') return bridgesReply();
+      if (url.pathname === `/api/v1/browser/sessions/${SID}`) {
+        return json({ session_id: SID, bridge_id: LOCAL, instance: '', url: '', title: '', loading: true,
+          can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'desktop' });
+      }
+      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)));
+        return json({ session_id: SID2, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: '', loading: false,
+          can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'stream' }, 201);
+      }
+      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
+      throw new Error(`unexpected fetch ${url.pathname}`);
+    };
+    host.noteDesktopOpeningUrl(SID, 'https://example.com/');
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const bound: unknown[][] = [];
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    const bounds = () => calls.filter((c) => c[0] === 'setBounds');
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: (...args: unknown[]) => bound.push(args), onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v_hub_9', bridge_id: LOCAL, instance: '', backing: 'desktop' }));
+      });
+      await settle();
+      assert.ok(!q('browser-state-connecting'), 'live once the Hub says hello: no frames for a desktop session');
+      assert.ok(q('browser-backing-desktop'), 'the status row says Desktop view');
+      assert.deepEqual(calls.find((c) => c[0] === 'attach'), ['attach', SID, LOCAL, 'https://example.com/'], 'the view opens at the opening address');
+      assert.equal(calls.filter((c) => c[0] === 'attach').length, 1);
+      assert.equal(calls.filter((c) => c[0] === 'destroy').length, 0);
+      await pause(80);
+      assert.deepEqual(bounds().at(-1), ['setBounds', SID, { x: 10, y: 90, width: 400, height: 300 }, true], 'the view covers the page area');
+      assert.ok(calls.some((c) => c[0] === 'update' && c[2].viewer === 'v_hub_9'), 'native input is reported as this viewer');
+
+      // Control state frames the view; the agent cursor goes to the app.
+      await React.act(async () => {
+        socket.receive(hub('browser_viewer_control_state', { control: 'agent' }));
+        socket.receive(hub('browser_cursor', { session_id: SID, x: 0.25, y: 0.5, kind: 'click' }));
+      });
+      await settle();
+      assert.equal(q('browser-desktop-view').dataset.control, 'agent');
+      assert.match(q('browser-desktop-view').className, /border-info/);
+      assert.equal(q('browser-agent-cursor'), null, 'no DOM cursor under a native view');
+      const cursor = calls.filter((c) => c[0] === 'update' && c[2].cursor).at(-1)[2].cursor;
+      assert.deepEqual({ x: cursor.x, y: cursor.y, clicks: cursor.clicks }, { x: 0.25, y: 0.5, clicks: 1 });
+      assert.ok(cursor.color && cursor.labelColor, 'token colors travel with the cursor');
+      await React.act(async () => socket.receive(hub('browser_viewer_control_state', { control: 'you' })));
+      assert.match(q('browser-desktop-view').className, /border-accent/);
+      assert.equal(q('browser-control-toggle').textContent, 'Release');
+
+      // A menu opening over the page area hides the view until it closes.
+      const menu = dom.window.document.createElement('div');
+      menu.setAttribute('role', 'menu');
+      menu.dataset.debugId = 'test-menu';
+      dom.window.document.body.appendChild(menu);
+      await pause(80);
+      assert.equal(bounds().at(-1)[3], false, 'hidden under floating UI');
+      menu.remove();
+      await pause(80);
+      assert.equal(bounds().at(-1)[3], true);
+
+      // Reconnecting shows the state card, so the view hides.
+      await React.act(async () => socket.close());
+      await React.act(async () => socket.onclose?.());
+      await pause(80);
+      assert.equal(bounds().at(-1)[3], false, 'hidden while not live');
+      const next = FakeSocket.instances.at(-1)!;
+      await pause(1100);
+      const live = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        live.open();
+        live.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v_hub_9', bridge_id: LOCAL, instance: '', backing: 'desktop' }));
+        live.receive(hub('browser_tab_state', { session_id: SID, url: 'https://example.com/', title: 'Example', loading: false, can_go_back: false, can_go_forward: false }));
+      });
+      assert.ok(next);
+      await pause(80);
+      assert.equal(bounds().at(-1)[3], true);
+
+      // Switching to the stream reopens the page there and closes this session.
+      const toggle = q('browser-backing-toggle');
+      assert.equal(toggle.getAttribute('aria-label'), 'Show as stream');
+      await React.act(async () => toggle.click());
+      await settle();
+      assert.deepEqual(posts, [{ bridge_id: LOCAL, url: 'https://example.com/' }]);
+      assert.deepEqual(deletes, [`/api/v1/browser/sessions/${SID}`]);
+      assert.deepEqual(bound.at(-1), [SID2, LOCAL, 'Example', { preferStream: true }]);
+
+      // Leaving the tab hides the view; it is destroyed only when no tab shows it.
+      await React.act(async () => root.unmount());
+      assert.equal(bounds().at(-1)[3], false);
+      assert.equal(calls.filter((c) => c[0] === 'destroy').length, 0);
+      host.retainDesktopBrowserViews(new Set());
+      await settle();
+      assert.deepEqual(calls.filter((c) => c[0] === 'destroy'), [['destroy', SID]]);
+    } finally {
+      proto.getBoundingClientRect = originalRect;
+      try { await React.act(async () => root.unmount()); } catch { /* already unmounted */ }
+    }
+  });
+});
+
+test('a desktop-backed session outside the desktop app is not streamed and offers to reopen it as a stream', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async (input: string) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
+      return json({ session_id: SID, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: 'Example', loading: false,
+        can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'desktop' });
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: LOCAL, instance: '', backing: 'desktop' }));
+      });
+      await settle();
+      assert.ok(q('browser-desktop-elsewhere'), 'explains where the page is');
+      assert.ok(q('browser-show-as-stream'), 'and offers the stream');
+      assert.equal(q('browser-desktop-view'), null, 'no native view on the web');
+      assert.equal(q('browser-backing-toggle').getAttribute('aria-label'), 'Show as stream');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
+test('a stream tab on the web shows no backing switch', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async (input: string) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/me/ws-ticket') return json({ ticket: 'tkt' });
+      return json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example', loading: false,
+        can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'stream' });
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '', backing: 'stream' }));
+      });
+      await settle();
+      assert.equal(q('browser-backing-toggle'), null);
+      assert.equal(q('browser-desktop-elsewhere'), null);
+      assert.equal(q('browser-backing-desktop'), null);
     } finally {
       await React.act(async () => root.unmount());
     }

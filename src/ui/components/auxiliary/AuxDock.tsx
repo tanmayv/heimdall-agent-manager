@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Icon, Menu, StatusDot, runtimeStatusToTone } from '@ui';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
@@ -18,12 +18,14 @@ import {
   rekeyAuxTab,
   resolveActiveAuxTab,
   selectAuxPane,
+  selectOpenBrowserSessionKey,
   setActiveAuxTab,
   setAuxPaneOpen,
   updateAuxTabContent,
   visibleAuxTabs,
   type AuxTreeId,
 } from '../../store/auxPanesSlice';
+import { retainDesktopBrowserViews } from '../browser/desktopBrowserHost';
 import { buildConversationHash, navigateToHash } from '../../utils/conversationUrl';
 import {
   AUX_DEFAULT_WIDTH,
@@ -137,6 +139,11 @@ export function AuxDock({
   const treeKey = auxTreeKey(treeId);
   const publishComments = usePublishComments(ctx);
   const { actions, setActions } = useAuxTabActionsHost();
+  // Desktop webviews live as long as some Browser tab shows their session.
+  const openBrowserSessions = useSelector(selectOpenBrowserSessionKey);
+  useEffect(() => {
+    retainDesktopBrowserViews(new Set(openBrowserSessions.split(' ').filter(Boolean)));
+  }, [openBrowserSessions]);
 
   // REQ-EXP-GATE-2: restored explorer tabs leave the strip while the explorer is
   // not enabled; an active one renders AuxTabContent's unavailable notice instead.

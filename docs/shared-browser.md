@@ -591,8 +591,8 @@ Recording only reads frames, so it works while a person holds control.
 
 In the desktop app a shared-browser session can be shown as a native view
 instead of streamed frames. This section covers the Electron side only
-(`src/ui/electron/browserViews.cts`, `browserRelay.cts`); the bridge and UI
-wiring build on it.
+(`src/ui/electron/browserViews.cts`, `browserRelay.cts`); the bridge link and
+the Browser tab are in "Desktop webview Browser tabs" below.
 
 - **Views.** `window.odinApi.browserViews` (`desktopCapabilities().browserViews`)
   has `create(sessionId, url?)`, `setBounds(sessionId, {x, y, width, height},
@@ -610,7 +610,7 @@ wiring build on it.
   cancels `file:`, `chrome:` and other schemes, grants no permissions, cancels
   page-started downloads (no save dialog), and its user agent drops the
   Electron and app tokens. Popups load in the same view.
-- **IPC.** The four channels (`heimdall-browser-view:create|set-bounds|destroy|relay`)
+- **IPC.** The channels (`heimdall-browser-view:create|set-bounds|destroy|relay|local-bridges|connect-bridge|attach|update`)
   are registered through `bridgeHandler`, so only the main window's own
   document on the trusted UI origin can call them.
 - **Relay.** The main process attaches `webContents.debugger` to each view and
@@ -709,6 +709,77 @@ agent access, cursor events, end reasons) works the same for both.
   screenshots: a hidden or minimized desktop window does not paint, so
   `Page.captureScreenshot` times out there.
 
+## Desktop webview Browser tabs
+
+The Browser tab ties the pieces together: in the desktop app, a page on a
+bridge that runs on the same computer is shown in a native view
+(`src/ui/components/browser/desktopBrowserHost.ts`, `BrowserAuxTab.tsx`;
+`src/ui/electron/browserBridgeLink.cts` in the main process). The web UI,
+phones, older desktop apps and bridges on other computers keep the stream.
+
+- **Which bridges are local.** The main process reads
+  `<state_dir>/desktop-browser.json` of each profile `ham-bridge list --json`
+  reports (cached 15 s), plus any file named in
+  `HEIMDALL_DESKTOP_BROWSER_CONTROL` (path-list separated, for development
+  bridges that are not installed profiles). A file counts only when it is a
+  regular file of this OS user that nobody else can read or write (not
+  checked on Windows), parses (`v` 1, a token, a `unix:` path or a loopback
+  `tcp:` endpoint), and its `pid` is alive. The renderer only gets the bridge
+  ids (`browserViews.localBridges()`, cached 10 s); tokens never leave the
+  main process.
+- **Choosing the backing.** The picker opens a page as `desktop` when the
+  app's host API is complete, the bridge is local, the Hub reports it
+  `desktop` and the tab was not switched to the stream
+  (`chooseBrowserBacking`); everything else is a stream. A desktop open first
+  calls `connectBridge` (`desktop.browser.register` with the relay; repeated
+  before every desktop open, a no-op on the bridge), then posts the session
+  with `"backing":"desktop"`. If either step fails (older bridge or Hub, the
+  bridge restarted) the page opens as a stream instead. Local bridges show a
+  "This computer" badge in the picker.
+- **Attaching.** A desktop session answers `live` on the Hub's hello (no
+  frames). The tab calls `attach(sessionId, bridgeId, url)`: the main process
+  creates the view, loads the address the session was opened with (the
+  bridge never navigates a desktop view) and sends `desktop.browser.bind`
+  with the view's target id. A refused bind closes the view and the tab shows
+  the error. Attaching again (the tab remounted) reuses the view.
+- **Placement.** Each animation frame the tab measures its page area and
+  sends `setBounds` when it changed, so the view follows pane resizes and
+  moves, the tab strip and window zoom. The view is hidden while the area has
+  no size (tab or dock hidden), the window is hidden, the session is not live
+  (the reconnecting or ended card must show), or a menu, listbox, dialog or
+  tooltip overlaps it (a native view is drawn above the app page). The dock
+  mounts only the active tab, so switching tabs unmounts the tab and hides
+  its view; the view is destroyed, and its session closed, only when no
+  Browser tab in any strip shows that session any more
+  (`retainDesktopBrowserViews`, driven by `selectOpenBrowserSessionKey` in
+  the dock). A desktop session cannot outlive its view, so closing its tab
+  ends it, unlike a streamed one.
+- **Control and cursor.** The toolbar, URL bar, history and Take control /
+  Release work as for streams (over the viewer socket). A border around the
+  view shows who holds control (accent: you, info: the agent). The tab passes
+  its Hub viewer id to the view (`update({viewer})`); a person's own input in
+  the view (`mouseDown`, `mouseWheel`, `keyDown`, `rawKeyDown`, `char`,
+  touch and gesture starts; not hovering) is reported as
+  `desktop.browser.input` with that viewer, at most once per 400 ms, so it
+  takes control exactly like Take control. The agent's own CDP `Input.*`
+  commands also fire Electron input events; input within 400 ms of one is not
+  reported. So while the agent sends input continuously (typing faster than
+  one command per 400 ms), a click in the view does not take control; Take
+  control in the toolbar always does. The agent cursor cannot be drawn by the app page over a native
+  view, so `update({cursor})` positions a small transparent overlay view (its
+  own partition, sandboxed, no preload, a static page with the pointer glyph
+  and token colors) above the page view; it hides with the view and when the
+  cursor idles, and blocks clicks only on its 96 x 40 px while shown.
+- **Switching to the stream.** Pages the person opened (not an agent's) have
+  a toolbar button that reopens the current address with the other backing
+  and closes the old session; a tab switched to the stream remembers it
+  (`preferStream` on the tab) for pages it opens later. A desktop session
+  seen anywhere that cannot host it (the web UI, a phone, another computer)
+  shows a card instead of frames, with "Show here as a stream".
+- **Isolation.** Each session has its own view, target, bind and overlay;
+  input in one view reports only that session. A reload of the app window
+  closes its views (their sessions end with `source_error`).
+
 ## Implementation status
 
 The bridge implements open, navigate, history, reload, close, tab state,
@@ -721,7 +792,8 @@ quality. The Hub relays frames and acks (`hub/service/browser`, wired in
 `transport/http/browser_frames.odin`), and control, viewer input, cursor
 events and secure forms through the Hub session API and its viewer
 WebSocket. The UI's Browser tab is the only viewer; the former full-page
-stream viewer is gone. The Hub's `/api/v1/streams` routes remain only for
+stream viewer is gone. In the desktop app, pages on a bridge on the same
+computer are shown in desktop webviews (see Desktop webview Browser tabs). The Hub's `/api/v1/streams` routes remain only for
 bridges that still register tab streams.
 
 ## Tests
@@ -800,7 +872,15 @@ Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
 a fake Electron): loopback bind, token, Origin and Host checks, Target
 synthesis and filtering, the UI target never listed or attachable, child
 sessions, fragmented and large WebSocket messages, view preferences,
-validation, bounds and teardown.
+validation, bounds and teardown; and the desktop-session parts: control-file
+parsing and trust, the bridge link (register, bind, input, unregister, a
+JSONL round trip over a real socket), attach and refused binds, native input
+takes versus hovering and agent input, separate sessions, and the cursor
+overlay. `tests/ui_browser_aux_tab_test.ts` covers backing selection,
+placement, retention, the picker opening desktop or stream (with fallbacks),
+a desktop tab's view placement, control frame, cursor, floating-UI hiding,
+reconnect, unmount and the switch to the stream, and the card outside the
+desktop app.
 
 ### End to end
 
