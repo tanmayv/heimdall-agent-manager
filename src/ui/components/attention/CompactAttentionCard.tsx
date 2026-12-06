@@ -685,9 +685,11 @@ function Recommendation({ assignment, unlocked, debug, refs, onNavigate }: {
 }
 
 /** The same card in either surface: text, links, pictures and the panels its actions open. */
-export function CompactAttentionCard({ card, className = '', nativeSwipe = false }: {
+export function CompactAttentionCard({ card, className = '', nativeSwipe = false, deck = false }: {
   card: CardController;
   className?: string;
+  /** The What needs you deck: serif headline, and long text folds behind Show more. */
+  deck?: boolean;
   /** The surface scrolls sideways itself (the tray's pages), so the browser must keep horizontal pans. */
   nativeSwipe?: boolean;
 }) {
@@ -717,6 +719,22 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
   const shots = [...new Set([...shotRefs, ...attachments].filter((id): id is string => typeof id === 'string' && /^art_[a-z0-9_-]+$/i.test(id)))].slice(0, 3);
   const { links, assigned } = card;
   const more = card.actions.filter((action) => !action.primary && !action.keyOnly);
+  // Deck: text that does not fit folds behind Show more; forms and open panels never fold.
+  const scroller = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  const foldable = deck && !panel && !card.questionGroup && !card.permission;
+  const folded = foldable && !expanded;
+  useEffect(() => {
+    const el = scroller.current;
+    if (!foldable || !el || typeof ResizeObserver === 'undefined') { setOverflows(false); return; }
+    const check = () => setOverflows(el.scrollHeight > el.clientHeight + 2);
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(el);
+    for (const child of Array.from(el.children)) observer.observe(child);
+    return () => observer.disconnect();
+  }, [foldable, folded, body, shots.length, links.length]);
   return (
     <article ref={card.node} data-debug-id={debug} data-attention-card-type={card.kind} className={`flex min-h-0 min-w-0 flex-col text-left ${className}`}>
       <header className="flex shrink-0 items-start gap-2">
@@ -725,7 +743,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
             <CardName value={item.context.chain_title} fallback={card.chain ? 'Task chain' : item.kind === 'automation' ? 'Automation' : 'Outside a chain'} refs={refs} />
             {item.context.agent_name ? <> · {cardText(item.context.agent_name, 40, refs)}</> : null}
           </p>
-          <h3 data-card-text className="select-text break-words text-[15px] font-semibold leading-[22px] text-primary">
+          <h3 data-card-text className={`select-text break-words text-primary ${deck ? 'mt-1 font-[family-name:var(--font-display)] text-[22px] font-medium leading-[30px] tracking-[-0.01em] max-sm:text-[19px] max-sm:leading-[26px]' : 'text-[15px] font-semibold leading-[22px]'}`}>
             {grouped ? `${members.length} memory proposals` :
               sealedChat ? <ChatHeadline key={sealedChat} sealed={sealedChat} refs={refs} fallback={cardText(item.headline, 90, refs) || 'Needs your attention'} /> :
               <CardName key={item.sealed_title || item.headline} value={item.sealed_title || item.headline} refs={refs} fallback="Needs your attention" />}
@@ -741,7 +759,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         </Menu> : null}
       </header>
       {/* touch-pan-y: vertical scrolling stays here, horizontal gestures go to the deck's pointer swipe. */}
-      <div className={`mt-2 min-h-0 flex-1 ${nativeSwipe ? '' : 'touch-pan-y'} space-y-2 overflow-y-auto overscroll-y-contain pr-1`}>
+      <div ref={scroller} data-debug-id={deck ? `${debug}-content` : undefined} className={`${deck ? 'mt-3 space-y-3' : 'mt-2 space-y-2'} relative min-h-0 flex-1 ${nativeSwipe ? '' : 'touch-pan-y'} ${folded ? 'overflow-hidden' : 'overflow-y-auto overscroll-y-contain'} pr-1`}>
         {grouped || gist.length ? <div data-card-text className="select-text">
           {grouped ? <p className="text-sm text-muted">Approve or delete them together, or open the group to pick one at a time.</p> :
             <Gist lines={gist} debug={debug} bounded={nativeSwipe} onNavigate={card.onNavigate} />}
@@ -797,6 +815,15 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
         {failure && panel !== 'memories' ? <p role="alert" data-debug-id={`${debug}-failure`} className="text-sm text-danger">{failure}</p> : null}
       </div>
+      {foldable && (overflows || expanded) ? (
+        <div className="relative shrink-0">
+          {folded ? <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 -top-12 h-12 bg-gradient-to-b from-transparent to-[var(--color-surface)]" /> : null}
+          <button type="button" aria-expanded={expanded} data-debug-id={`${debug}-show-more`} onClick={() => setExpanded(!expanded)}
+            className="mt-1 inline-flex items-center gap-1 text-[13px] font-medium text-muted hover:text-primary">
+            {expanded ? 'Show less' : 'Show more'}<Icon name={expanded ? 'chevron-up' : 'chevron-down'} size={13} />
+          </button>
+        </div>
+      ) : null}
 
       {card.plan && card.chain ? <Plan chainId={card.chain} plan={card.plan} onClose={() => card.setPlan(null)} /> : null}
       {panel === 'cancel' && task ? (
@@ -836,20 +863,20 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
 /** One-tap answers, outside the scrolling text so a long message never hides them. Number keys send them in the deck. */
 export function QuickReplies({ card, keys = false, className = '' }: { card: CardController; keys?: boolean; className?: string }) {
   if (!card.choices.length) return null;
-  const chipClass = 'inline-flex min-h-9 max-w-full items-center gap-1.5 rounded-[18px] border px-3 py-1 text-left text-[13px]';
+  const chipClass = 'inline-flex min-h-8 max-w-full items-center gap-2 rounded-[var(--radius-md)] border px-3 py-1 text-left text-[13px]';
   return (
-    <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label={card.kind === 'fix' ? 'Fixes' : 'Answers'} className={`flex flex-wrap gap-2 ${className}`}>
+    <div data-debug-id={`${card.debug}-options`} data-attention-options data-no-drag role="group" aria-label={card.kind === 'fix' ? 'Fixes' : 'Answers'} className={`flex flex-wrap gap-1.5 ${className}`}>
       {card.choices.map((choice) => (
         <button key={choice.number} type="button" aria-keyshortcuts={keys ? String(choice.number) : undefined} data-debug-id={`${card.debug}-option-${choice.number - 1}`} data-recommended={choice.recommended || undefined} onClick={() => card.choose(choice)}
-          className={`${chipClass} text-warning ${choice.recommended ? 'border-warning bg-warning-soft font-semibold' : 'border-warning-soft hover:bg-warning-soft'}`}>
-          {keys ? <kbd aria-hidden="true" className="text-[11px] font-semibold not-italic">{choice.number}</kbd> : null}
+          className={`${chipClass} ${choice.recommended ? 'border-accent bg-accent-soft text-primary' : 'border-subtle bg-surface-raised text-primary hover:border-strong'}`}>
+          {keys ? <kbd aria-hidden="true" className={`min-w-4 rounded-[4px] px-1 text-center font-mono text-[10px] not-italic leading-4 ${choice.recommended ? 'bg-accent text-accent-fg' : 'bg-neutral-soft text-faint'} max-sm:hidden`}>{choice.number}</kbd> : null}
           <span className="min-w-0">{choice.label}{choice.hint ? <span className="block text-[11px] font-normal text-muted">{choice.hint}</span> : null}</span>
-          {choice.recommended ? <span className="shrink-0 text-[11px] font-normal">Recommended</span> : null}
+          {choice.recommended ? <span className="shrink-0 text-[11px] font-normal text-warning">Recommended</span> : null}
         </button>
       ))}
       {card.typed ? (
         <button type="button" data-debug-id={`${card.debug}-option-other`} aria-keyshortcuts={keys ? card.typed.key.toUpperCase() : undefined} onClick={card.typed.run}
-          className={`${chipClass} border-subtle text-muted hover:text-primary`}>{card.typed.label}</button>
+          className={`${chipClass} border-dashed border-strong text-muted hover:text-primary`}>{card.typed.label}</button>
       ) : null}
     </div>
   );

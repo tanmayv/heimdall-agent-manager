@@ -7,7 +7,7 @@ import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/
 import { ATTENTION_RANGE_LABELS } from '../../services/attention/attentionPrefs';
 import { useAttentionError } from './AttentionErrorToast';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
-import { CompactAttentionCard, QuickReplies, useCardController } from './CompactAttentionCard';
+import { CompactAttentionCard, QuickReplies, useCardController, type CardAction } from './CompactAttentionCard';
 import { DECK_TABS, clampIndex, defaultTab, hideKey, mergePagedItems, nextLiveTab, stepIndex, swipeAxis, swipeDelta, tabCounts, tabNeedsUser, tabOf, type DeckTab } from './attentionModel';
 import { cardKey, groupCards } from './compactCardModel';
 import { useAttentionPages } from './useAttentionPages';
@@ -34,24 +34,19 @@ const DECK_CSS = `
 [data-attention-sheet='closing'] { animation: attention-sheet-out ${SHEET_MS}ms ease-in forwards }
 [data-attention-backdrop='open'] { animation: attention-fade-in ${SHEET_MS}ms ease-out }
 [data-attention-backdrop='closing'] { animation: attention-fade-out ${SHEET_MS}ms ease-in forwards; pointer-events: none }
-[data-attention-top] { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: 'title title actions' 'tabs range range'; align-items: center; column-gap: 0.5rem; row-gap: 0.75rem }
-[data-attention-top] [data-attention-title] { grid-area: title; align-self: start }
-[data-attention-top] [data-attention-actions] { grid-area: actions; align-self: start; justify-self: end }
+[data-attention-top] { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: 'tabs range pager actions'; align-items: center; column-gap: 0.5rem }
 [data-attention-top] [data-attention-tabs] { grid-area: tabs; overflow-x: auto; scrollbar-width: none }
 [data-attention-top] [data-attention-tabs]::-webkit-scrollbar { display: none }
-[data-attention-top] [data-attention-range] { grid-area: range; justify-self: end }
-/* Compact: phones, foldables and short windows. One band: title, range and
-   close on the first row, the tabs (scrolling sideways if needed) on the second;
-   the subtitle goes and the rest of the chrome tightens so the card gets the room. */
-@media (max-width: 639px), (max-height: 760px) {
-  [data-attention-sheet] [data-attention-top] { grid-template-areas: 'title range actions' 'tabs tabs tabs'; row-gap: 0.5rem; padding-top: 0.625rem; padding-bottom: 0.5rem }
-  [data-attention-top] [data-attention-title], [data-attention-top] [data-attention-actions] { align-self: center }
-  [data-attention-top] [data-attention-title] h2 { font-size: 16px }
-  [data-attention-top] [data-attention-title] p { display: none }
-  [data-attention-sheet] [data-attention-card] { padding: 0.75rem }
-  [data-attention-sheet] [data-attention-options] { padding-top: 0.5rem }
-  [data-attention-sheet] [data-attention-counter] { padding-top: 0.25rem; padding-bottom: 0.25rem }
-  [data-attention-sheet] [data-attention-dock] { margin-bottom: 0.5rem; padding-top: 0.25rem; padding-bottom: 0.25rem }
+[data-attention-top] [data-attention-range] { grid-area: range }
+[data-attention-top] [data-attention-counter] { grid-area: pager }
+[data-attention-top] [data-attention-actions] { grid-area: actions }
+[data-attention-dock] { scrollbar-width: none }
+[data-attention-dock]::-webkit-scrollbar { display: none }
+/* Phones and narrow windows: range, pager and close on the first row, the tabs
+   (scrolling sideways if needed) on the second. */
+@media (max-width: 639px) {
+  [data-attention-top] { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: 'range pager actions' 'tabs tabs tabs'; row-gap: 0.25rem }
+  [data-attention-top] [data-attention-counter] { justify-self: center }
 }
 @media (prefers-reduced-motion: reduce) { [data-attention-slide], [data-attention-sheet], [data-attention-backdrop] { animation: none !important } }
 `;
@@ -334,29 +329,12 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
         data-attention-sheet={phase}
         ref={panelRef}
         tabIndex={-1}
-        className="relative mb-[var(--ui-bottom-chrome,32px)] flex h-[calc(100%-var(--ui-bottom-chrome,32px)-40px)] w-full max-w-[760px] flex-col overflow-hidden rounded-t-[var(--radius-lg)] border border-subtle bg-surface shadow-panel max-sm:mb-0 max-sm:h-full max-sm:rounded-none"
+        className="relative mb-[var(--ui-bottom-chrome,32px)] flex h-[calc(100%-var(--ui-bottom-chrome,32px)-40px)] w-full max-w-[760px] flex-col overflow-hidden rounded-t-[var(--radius-lg)] border border-strong bg-surface shadow-panel max-sm:mb-0 max-sm:h-full max-sm:rounded-none"
       >
-        {/* Header and filters share one grid so short / narrow screens (foldables,
-            phones in landscape) can reflow them into a single compact band; see
-            DECK_CSS. Desktop: title | close, then tabs | range. */}
-        <header data-attention-top className="px-4 pb-3 pt-4">
-          <div data-attention-title className="min-w-0">
-            <h2 className="truncate text-[18px] font-semibold text-primary">What needs you</h2>
-            <p className="text-[12px] text-muted">Questions from agents and tickets waiting on your review, across all chains.</p>
-          </div>
-          <div data-attention-actions className="flex items-center gap-2">
-            {ready && failed && !pending ? (
-              <button type="button" data-debug-id="attention-deck-refresh-error" className="text-[11px] text-danger underline" onClick={retry}>
-                Couldn't refresh · Retry
-              </button>
-            ) : ready && !fresh ? (
-              <span data-debug-id="attention-deck-checking" aria-live="polite" className="text-[11px] text-faint">Checking…</span>
-            ) : null}
-            <button type="button" data-debug-id="attention-deck-close" aria-label="Close" onClick={onClose} className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-subtle text-muted hover:text-primary">
-              <Icon name="close" size={14} />
-            </button>
-          </div>
-          <div role="tablist" aria-label="Kinds" data-attention-tabs className="flex min-w-0 gap-1">
+        {/* One slim band: kind tabs, time range, pager, close. The card gets the room. */}
+        <header data-attention-top className="shrink-0 border-b border-subtle py-1 pl-2 pr-2">
+          <h2 className="sr-only">What needs you</h2>
+          <div role="tablist" aria-label="Kinds" data-attention-tabs className="flex min-w-0 items-stretch">
             {DECK_TABS.map((t) => (
               <button
                 key={t.id}
@@ -365,14 +343,14 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
                 aria-selected={tab === t.id}
                 data-debug-id={`attention-deck-tab-${t.id}`}
                 onClick={() => { picked.current = true; selectTab(t.id); }}
-                className={`shrink-0 whitespace-nowrap rounded-full border px-3 py-1 text-[12px] ${tab === t.id ? 'border-strong bg-surface-raised text-primary' : 'border-subtle text-muted hover:text-primary'}`}
+                className={`relative flex h-9 shrink-0 items-center whitespace-nowrap px-2.5 text-[12px] ${tab === t.id ? 'font-semibold text-primary after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent' : 'text-muted hover:text-primary'}`}
               >
                 {t.label}
-                <span className={`ml-1.5 tabular-nums ${tab === t.id ? 'text-warning' : 'text-faint'}`}>{perTab[t.id]}</span>
+                <span className={`ml-1.5 tabular-nums ${tab === t.id ? 'text-warning' : perTab[t.id] ? 'text-muted' : 'text-faint'}`}>{perTab[t.id]}</span>
               </button>
             ))}
           </div>
-          <div role="group" aria-label="Time range" data-debug-id="attention-deck-range" data-attention-range className="flex rounded-[var(--radius-md)] border border-subtle p-0.5">
+          <div role="group" aria-label="Time range" data-debug-id="attention-deck-range" data-attention-range className="flex rounded-[var(--radius-md)] bg-surface-raised p-0.5">
             {ATTENTION_RANGES.map((r) => (
               <button
                 key={r}
@@ -380,11 +358,36 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
                 aria-pressed={range === r}
                 data-debug-id={`attention-deck-range-${r}`}
                 onClick={() => { onRangeChange(r); setIndex(0); }}
-                className={`whitespace-nowrap rounded-[var(--radius-sm)] px-2 py-0.5 text-[11px] ${range === r ? 'bg-surface-raised text-primary' : 'text-muted hover:text-primary'}`}
+                className={`whitespace-nowrap rounded-[var(--radius-sm)] px-2 py-0.5 text-[11px] ${range === r ? 'bg-surface text-primary' : 'text-muted hover:text-primary'}`}
               >
                 {ATTENTION_RANGE_LABELS[r]}
               </button>
             ))}
+          </div>
+          <div className="flex items-center text-[12px] tabular-nums text-muted" data-debug-id="attention-deck-counter" data-attention-counter>
+            {cards.length > 0 ? (
+              <>
+                <button type="button" aria-label="Previous card" title="Previous card (←)" data-debug-id="attention-deck-prev" disabled={cards.length < 2} onClick={() => go(-1)} className="grid h-8 w-8 place-items-center rounded-[var(--radius-md)] text-muted hover:bg-surface-raised hover:text-primary disabled:opacity-40">
+                  <Icon name="chevron-left" size={15} />
+                </button>
+                <span className="min-w-[3rem] text-center">{safeIndex + 1} / {total}</span>
+                <button type="button" aria-label="Next card" title="Next card (→)" data-debug-id="attention-deck-next" disabled={cards.length < 2} onClick={() => go(1)} className="grid h-8 w-8 place-items-center rounded-[var(--radius-md)] text-muted hover:bg-surface-raised hover:text-primary disabled:opacity-40">
+                  <Icon name="chevron-right" size={15} />
+                </button>
+              </>
+            ) : null}
+          </div>
+          <div data-attention-actions className="flex items-center gap-1">
+            {ready && failed && !pending ? (
+              <button type="button" data-debug-id="attention-deck-refresh-error" className="text-[11px] text-danger underline" onClick={retry}>
+                Couldn't refresh · Retry
+              </button>
+            ) : ready && !fresh ? (
+              <span data-debug-id="attention-deck-checking" aria-live="polite" className="text-[11px] text-faint">Checking…</span>
+            ) : null}
+            <button type="button" data-debug-id="attention-deck-close" aria-label="Close" onClick={onClose} className="grid h-8 w-8 shrink-0 place-items-center rounded-[var(--radius-md)] text-muted hover:bg-surface-raised hover:text-primary">
+              <Icon name="close" size={15} />
+            </button>
           </div>
         </header>
 
@@ -401,7 +404,7 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
           ) : (
             <div data-debug-id="attention-deck-empty" className="flex h-full flex-col items-center justify-center gap-2 text-center">
               <Icon name="check" size={28} />
-              <p className="text-[15px] font-semibold text-primary">All clear</p>
+              <p className="font-[family-name:var(--font-display)] text-[18px] text-primary">All clear</p>
               <p className="text-[12px] text-muted">
                 {DECK_TABS.some((t) => t.id !== tab && tabNeedsUser(t.id, perTab)) ? 'Nothing here. Another tab still has cards.' : tab === 'assigned' ? 'No agent has one of your cards in this time range.' : 'Nothing in this time range needs you.'}
               </p>
@@ -414,25 +417,16 @@ export function AttentionDeck({ open, onClose, range, onRangeChange, hiddenCards
           )}
         </div>
 
-        <div className="flex items-center justify-center gap-3 py-2 text-[12px] text-faint tabular-nums" data-debug-id="attention-deck-counter" data-attention-counter>
-          {cards.length > 0 ? (
-            <>
-              <button type="button" aria-label="Previous card" title="Previous card (←)" data-debug-id="attention-deck-prev" disabled={cards.length < 2} onClick={() => go(-1)} className="grid h-8 w-8 place-items-center rounded-full border border-subtle text-muted hover:border-strong hover:text-primary disabled:opacity-40">
-                <Icon name="chevron-left" size={16} />
-              </button>
-              <span className="min-w-[3.5rem] text-center">{safeIndex + 1} / {total}</span>
-              <button type="button" aria-label="Next card" title="Next card (→)" data-debug-id="attention-deck-next" disabled={cards.length < 2} onClick={() => go(1)} className="grid h-8 w-8 place-items-center rounded-full border border-subtle text-muted hover:border-strong hover:text-primary disabled:opacity-40">
-                <Icon name="chevron-right" size={16} />
-              </button>
-            </>
-          ) : null}
-          {pageFailed ? (
-            <button type="button" data-debug-id="attention-deck-load-more" className="text-danger underline" onClick={loadMore}>Couldn't load more · Retry</button>
-          ) : null}
-          {showOlder && cards.length > 0 ? (
-            <button type="button" data-debug-id="attention-deck-older" onClick={() => onRangeChange('all')} className="hover:text-primary">+{counts.older} older</button>
-          ) : null}
-        </div>
+        {pageFailed || (showOlder && cards.length > 0) ? (
+          <div className="flex items-center justify-center gap-3 pb-1 text-[12px] text-faint">
+            {pageFailed ? (
+              <button type="button" data-debug-id="attention-deck-load-more" className="text-danger underline" onClick={loadMore}>Couldn't load more · Retry</button>
+            ) : null}
+            {showOlder && cards.length > 0 ? (
+              <button type="button" data-debug-id="attention-deck-older" onClick={() => onRangeChange('all')} className="hover:text-primary">+{counts.older} older</button>
+            ) : null}
+          </div>
+        ) : null}
         {error ? (
           <p data-debug-id="attention-deck-error-notice" className="flex items-center justify-center gap-2 px-4 pb-1 text-center text-[12px] text-danger">
             <span role="alert">{error}</span>
@@ -508,48 +502,73 @@ function DeckCard({ members, hiddenCards, open, panelRef, dockEl, onClose, onNot
     return () => window.removeEventListener('keydown', onKey, true);
   });
 
+  const shown = card.actions.filter((action) => !action.keyOnly);
+  // The decision the user most likely wants leads in gold: the recommended one, else the first.
+  const lead = shown.find((action) => action.recommended && !action.disabled) ?? shown.find((action) => action.tone !== 'danger');
+  // Housekeeping that destroys (delete, cancel) sits at the far end as icons; a danger decision (Reject) keeps its words.
+  const iconOnly = (action: CardAction) => action.tone === 'danger' && !action.primary;
+  const firstDanger = shown.findIndex(iconOnly);
+  const hint = <span key="hint" aria-hidden="true" className="ml-auto mr-2 shrink-0 whitespace-nowrap text-[11px] text-faint max-sm:hidden">Swipe or <kbd className={KBD}>←</kbd> <kbd className={KBD}>→</kbd></span>;
   return (
     <>
-      <div className="min-h-0 flex-1 px-4">
-        <div
-          data-attention-slide
-          data-debug-id="attention-deck-card"
-          data-attention-card
-          className="h-full cursor-grab touch-pan-y select-none rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4 active:cursor-grabbing"
-          style={{
-            transform: dragX ? `translateX(${dragX}px) rotate(${dragX / 40}deg)` : undefined,
-            transition: dragX ? 'none' : 'transform 180ms ease',
-            animation: slide && !dragX ? `attention-in-${slide} 200ms ease-out` : undefined,
-          }}
-          onAnimationEnd={onSlideEnd}
-        >
-          <CompactAttentionCard card={card} className="h-full" />
-        </div>
+      <div
+        data-attention-slide
+        data-debug-id="attention-deck-card"
+        data-attention-card
+        className="flex min-h-0 flex-1 cursor-grab touch-pan-y select-none flex-col px-10 pb-3 pt-5 active:cursor-grabbing max-sm:px-4 max-sm:pt-3"
+        style={{
+          transform: dragX ? `translateX(${dragX}px)` : undefined,
+          opacity: dragX ? 1 - Math.min(Math.abs(dragX), 240) / 480 : undefined,
+          transition: dragX ? 'none' : 'transform 180ms ease, opacity 180ms ease',
+          animation: slide && !dragX ? `attention-in-${slide} 200ms ease-out` : undefined,
+        }}
+        onAnimationEnd={onSlideEnd}
+      >
+        <CompactAttentionCard card={card} deck className="h-full" />
       </div>
-      <QuickReplies card={card} keys className="justify-center px-4 pt-3" />
+      {card.choices.length ? (
+        <section aria-label="Quick reply" className="shrink-0 border-t border-subtle px-10 pb-3 pt-3 max-sm:px-4">
+          <p aria-hidden="true" className="mb-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-faint">Quick reply</p>
+          <QuickReplies card={card} keys />
+        </section>
+      ) : null}
       {dockEl ? createPortal(
-        <nav aria-label="Card actions" data-debug-id="attention-deck-dock" data-attention-dock className="mx-4 mb-4 flex justify-around rounded-[var(--radius-lg)] border border-subtle bg-surface-raised px-1 py-1.5">
-          {card.actions.filter((action) => !action.keyOnly).map((action) => (
-            <button
-              key={action.id}
-              type="button"
-              disabled={action.disabled}
-              data-debug-id={`attention-action-${action.id}`}
-              title={`${action.label} (${action.key.toUpperCase()})`}
-              aria-keyshortcuts={action.key.toUpperCase()}
-              data-recommended={action.recommended || undefined}
-              onClick={action.run}
-              className={`relative flex min-h-11 min-w-0 flex-1 flex-col items-center gap-0.5 rounded-[var(--radius-md)] px-1 py-1 text-[11px] leading-tight text-muted hover:bg-surface hover:text-primary disabled:opacity-40 ${action.recommended ? 'max-sm:ring-1 max-sm:ring-warning' : ''}`}
-            >
-              <Icon name={action.icon} size={18} />
-              <span className={action.tone === 'success' ? 'text-success' : action.tone === 'danger' ? 'text-danger' : undefined}>{action.label}</span>
-              {action.recommended ? <span className="text-[10px] text-warning max-sm:sr-only">Recommended</span> : null}
-              <span aria-hidden="true" className="absolute right-1 top-0.5 text-[9px] text-faint max-sm:hidden">{action.key.toUpperCase()}</span>
-            </button>
-          ))}
+        <nav aria-label="Card actions" data-debug-id="attention-deck-dock" data-attention-dock className="flex items-center gap-1 overflow-x-auto border-t border-subtle px-3 py-2.5 pl-8 max-sm:pl-3">
+          {shown.map((action, i) => {
+            const isLead = action === lead;
+            const danger = iconOnly(action);
+            const key = action.key.toUpperCase();
+            const button = (
+              <button
+                key={action.id}
+                type="button"
+                disabled={action.disabled}
+                data-debug-id={`attention-action-${action.id}`}
+                title={`${action.label} (${key})`}
+                aria-label={danger ? action.label : undefined}
+                aria-keyshortcuts={key}
+                data-recommended={action.recommended || undefined}
+                onClick={action.run}
+                className={isLead
+                  ? 'inline-flex h-9 shrink-0 items-center gap-2.5 rounded-[var(--radius-md)] bg-accent px-3.5 text-[13px] font-semibold text-accent-fg hover:brightness-110 disabled:opacity-40'
+                  : danger
+                    ? 'grid h-9 w-9 shrink-0 place-items-center rounded-[var(--radius-md)] text-muted hover:bg-surface-raised hover:text-danger disabled:opacity-40'
+                    : 'inline-flex h-9 shrink-0 items-center gap-2 rounded-[var(--radius-md)] px-3 text-[13px] text-muted hover:bg-surface-raised hover:text-primary disabled:opacity-40'}
+              >
+                {danger ? <Icon name={action.icon} size={16} /> : <>
+                  <span>{action.label}</span>
+                  <kbd aria-hidden="true" className={`${KBD} max-sm:hidden ${isLead ? '!bg-black/10 !text-accent-fg' : ''}`}>{key}</kbd>
+                </>}
+              </button>
+            );
+            return i === firstDanger ? [hint, button] : button;
+          })}
+          {firstDanger < 0 ? hint : null}
         </nav>, dockEl) : null}
     </>
   );
 }
+
+const KBD = 'inline-block min-w-4 rounded-[4px] bg-neutral-soft px-1 text-center font-mono text-[10px] leading-4 text-faint not-italic';
 
 export default AttentionDeck;
