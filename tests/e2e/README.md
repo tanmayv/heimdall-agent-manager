@@ -103,6 +103,15 @@ retired with that viewer. The bridge side is covered by
 adopts a real tab and leaves it open on stop); the link page by
 `tests/ui_shared_tab_link_test.ts`.
 
+## Shared browser end to end
+
+`shared_browser_e2e.mjs` checks the shared browser on a private Hub + bridge +
+UI (person opens a page, agent clicks through the CDP proxy with its cursor,
+take/release control, two Browser tabs, frame rate and bandwidth while
+scrolling, phone width). See "End to end" in
+[docs/shared-browser.md](../../docs/shared-browser.md#end-to-end) for the
+environment variables.
+
 ### Agent liveness through a Bridge-only restart (Linux)
 
 Use a private fixture stack and source-built `ham-hub`, `ham-bridge`,

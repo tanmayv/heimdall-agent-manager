@@ -39,6 +39,12 @@ sequenceDiagram
   command. Every command gets exactly one `browser_command_result`.
 - The bridge accepts `browser_open` only for its enrolled owner and at most
   `BROWSER_MAX_SESSIONS_PER_BRIDGE` (8) sessions.
+- Each session tab opens in its own window, and its page is 1280x800
+  (`BROWSER_DEFAULT_WIDTH`/`_HEIGHT`). `Target.createTarget` sizes the window's
+  outer bounds, which left the page 1280x600, so the bridge then sizes the
+  content area with `Browser.getWindowForTarget` and `Browser.setContentsSize`.
+  A browser without `Browser.setContentsSize` keeps the smaller page (logged);
+  input and the agent cursor follow the actual layout metrics either way.
 - Sessions survive a Hub reconnect. After each connect the bridge sends
   `browser_session_announce`, the current `browser_tab_state` and the current
   `browser_control_state` for every live session, so the Hub can rebuild its
@@ -475,3 +481,30 @@ agent port is closed and the session runs on the private port) also need
 over the browser and page sockets; with `HEIMDALL_TEST_PLAYWRIGHT_CORE` set to a
 `playwright-core` package directory it also runs Playwright's
 `connectOverCDP` against the proxy (node must be on `PATH`).
+
+### End to end
+
+`tests/e2e/shared_browser_e2e.mjs` runs the whole feature on a private Hub,
+bridge and browser UI under a temp root with its own `HOME`
+(`tests/e2e/lib/sharedBrowserStack.mjs`, using `scripts/local-hub.sh` and
+`scripts/local-bridge.sh --browser-binary`). It never touches a real Hub or
+bridge. A person (headless Chromium on the real UI) opens a page in a Browser
+tab; an agent (Playwright `connectOverCDP` on the bridge's proxy port) clicks
+with its cursor shown; the person takes control, the agent's input is refused
+while reads pass, the person releases and the agent resumes; a second Browser
+tab opens another page; frame rate and bandwidth are measured while the page
+scrolls (idle, agent wheel, continuous scroll in the side panel and
+maximized); and the tab is checked at phone width (390 px). Screenshots and
+`results.json` (steps and metrics) go to `HEIMDALL_E2E_OUT`.
+
+```sh
+HEIMDALL_E2E_BIN_DIR=<ham-hub ham-bridge ham-ctl ham-dev-proxy ham-pty-host> \
+HEIMDALL_E2E_PLAYWRIGHT_CORE=<playwright-core package dir> \
+HEIMDALL_E2E_NATS_BIN=<nats-server, if not on PATH> \
+HEIMDALL_E2E_OUT=<dir> node tests/e2e/shared_browser_e2e.mjs
+```
+
+The binaries must run on the host: with nix-portable, `nix build` outputs
+only run inside its namespace. `HEIMDALL_E2E_CHROMIUM` defaults to the newest
+`~/.cache/ms-playwright` Chromium; `HEIMDALL_E2E_KEEP=1` leaves the stack
+running for inspection.
