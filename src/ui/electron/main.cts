@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeImage, Menu, shell, session, Notification, systemPreferences } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, dialog, nativeImage, Menu, shell, session, Notification, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -20,6 +20,7 @@ let desktopUpdates: any = null;
 const installChoice = require('./installChoice.cjs');
 const { installNotifications } = require('./notifications.cjs');
 const { installMediaPermissions } = require('./mediaPermissions.cjs');
+const { installBrowserViews } = require('./browserViews.cjs');
 const windowChrome = require('./windowChrome.cjs');
 const windowsIdentity = require('./windowsIdentity.cjs');
 
@@ -431,6 +432,14 @@ bridgeHandler('heimdall-bridge:open-log', (logPath: unknown) => {
 });
 
 
+// Desktop webview browser tabs (shared-browser sessions shown natively). The
+// create/position/destroy and relay-endpoint calls use the same origin check
+// as the Bridge handlers; the views' scoped CDP relay never covers this window.
+const browserViews = installBrowserViews({
+  WebContentsView, session, getWindow: () => mainWindow, handle: bridgeHandler,
+  chromeVersion: process.versions.chrome,
+});
+
 // Build an application menu whose FIRST submenu is titled with the app name.
 // On macOS this is the entry next to the Apple logo; without a custom menu an
 // unpackaged Electron app shows "Electron" there regardless of app.setName().
@@ -533,7 +542,10 @@ app.on('before-quit', (event: any) => {
   }
   desktopNotifications.dispose();
 });
-app.on('will-quit', () => desktopUpdates?.stop());
+app.on('will-quit', () => {
+  desktopUpdates?.stop();
+  void browserViews.dispose();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
