@@ -46,7 +46,7 @@ import {
   useFetchSendNowStateQuery,
   useSendNowMutation,
 } from '../../api/endpoints/chats';
-import { QueuedMessages, UnreadSendNow } from '../chat/QueuedMessages';
+import { QueuedSendNow, UnreadSendNow, queuedAnchors } from '../chat/DeliveryActions';
 import {
   acpDeliveryLabel,
   newSendNowRequestId,
@@ -1388,12 +1388,11 @@ export function AgentChatPane({
     [activeVaultKey, chatMessages],
   );
 
-  // ACP delivery (docs/acp-send-now.md). User messages the agent has not received yet
-  // wait above the composer (QueuedMessages); only delivered/read rows (and failures)
-  // are in the transcript, placed causally. PTY/non-ACP conversations keep their transcript.
-  // Whether and how Send now works is the runtime's declared capability (send-now
-  // `send_now`): `members` is the tray above; `notice` (PTY) asks the agent to read its
-  // unread messages now.
+  // ACP delivery (docs/acp-send-now.md). Every user message is in the transcript from the
+  // moment it is sent, placed causally once the agent has it; until then a line under the
+  // newest waiting bubble carries Send now (DeliveryActions.tsx). Whether and how Send now
+  // works is the runtime's declared capability (send-now `send_now`): `members` sends the
+  // turn-held rows (ACP); `notice` (PTY) asks the agent to read its unread messages now.
   const acpConversation = runtimeTransportTraits(instance?.runtime_transport).structuredChat;
   const hasAcpDelivery = useMemo(() => chatMessages.some((m) => m.acpDelivery), [chatMessages]);
   const sendNowQuery = useFetchSendNowStateQuery({ conversationId }, { skip: !conversationId });
@@ -1401,20 +1400,23 @@ export function AgentChatPane({
   const notifiedThrough = sendNowQuery.data?.notifiedThrough;
   const agentRunning = runtimeStateFromStatus(runtimeStatus) === 'live';
   // Unread rows, and whether the bridge's typed unread notice covered all of them.
-  const { agentUnreadCount, agentUnreadState } = useMemo(() => {
-    if (sendNowKind !== 'notice') return { agentUnreadCount: 0, agentUnreadState: 'pending' as const };
+  const { agentUnreadCount, agentUnreadState, lastUnreadKey } = useMemo(() => {
+    if (sendNowKind !== 'notice') return { agentUnreadCount: 0, agentUnreadState: 'pending' as const, lastUnreadKey: '' };
     const unread = unreadUserRows(chatMessages);
-    return { agentUnreadCount: unread.length, agentUnreadState: unreadTrayState(unread, notifiedThrough, agentRunning) };
+    return {
+      agentUnreadCount: unread.length,
+      agentUnreadState: unreadTrayState(unread, notifiedThrough, agentRunning),
+      lastUnreadKey: unread[unread.length - 1]?.key ?? '',
+    };
   }, [agentRunning, chatMessages, notifiedThrough, sendNowKind]);
   const [sendNowRequest] = useSendNowMutation();
-  const aboveComposerMessages = useMemo(
+  // User rows the agent does not have yet (still sending, or held for the current turn).
+  const heldMessages = useMemo(
     () => (acpConversation || hasAcpDelivery ? chatMessages.filter((m) => placementFor(m, acpConversation) !== 'transcript') : []),
     [acpConversation, chatMessages, hasAcpDelivery],
   );
   const transcriptSource = useMemo(
-    () => (acpConversation || hasAcpDelivery
-      ? orderTranscript(chatMessages.filter((m) => placementFor(m, acpConversation) === 'transcript'))
-      : chatMessages),
+    () => (acpConversation || hasAcpDelivery ? orderTranscript(chatMessages) : chatMessages),
     [acpConversation, chatMessages, hasAcpDelivery],
   );
   const transcriptMessages = useMemo(
@@ -1444,8 +1446,8 @@ export function AgentChatPane({
     if (sendNowLocal && sendNowLocal.settledAt && !localBatch) setSendNowLocal(null);
   }, [localBatch, sendNowLocal]);
   const queuedView = useMemo(
-    () => trayView(aboveComposerMessages, acpConversation, localBatch ?? serverBatch),
-    [aboveComposerMessages, acpConversation, localBatch, serverBatch],
+    () => trayView(heldMessages, acpConversation, localBatch ?? serverBatch),
+    [heldMessages, acpConversation, localBatch, serverBatch],
   );
   const sendNowLocalError = sendNowError && sendNowError.conversationId === conversationId ? sendNowError.text : '';
   useEffect(() => {
@@ -1490,39 +1492,41 @@ export function AgentChatPane({
     });
   }, [instance, postSendNow, sendNowQuery.data?.launchEpoch]);
 
-  // REQ-PIN-1 for delivery: a message this mount showed above the composer plays the
-  // send animation once, from its own bubble, when it enters the transcript. Keys are
-  // recorded after commit and dropped once the row is in the transcript (ChatMessageList's
-  // layout effect, a child, runs first), so a refetch, remount or reload never replays it.
-  const queuedBubbleEls = useRef(new Map<string, HTMLElement>());
-  const queuedBubbleRef = useCallback((key: string, el: HTMLElement | null) => {
-    if (el) queuedBubbleEls.current.set(key, el);
-    else if (queuedBubbleEls.current.get(key)?.isConnected === false) queuedBubbleEls.current.delete(key);
-  }, []);
-  const seenAboveRef = useRef(new Set<string>());
-  useLayoutEffect(() => {
-    for (const m of aboveComposerMessages) seenAboveRef.current.add(m.key);
-  }, [aboveComposerMessages]);
-  useLayoutEffect(() => {
-    const seen = seenAboveRef.current;
-    if (!seen.size) return;
-    for (const m of transcriptSource) {
-      if (!seen.has(m.key)) continue;
-      seen.delete(m.key);
-      queuedBubbleEls.current.delete(m.key);
+  // REQ-PIN-1: a send plays its animation from the composer into its place in the
+  // transcript at once; a refetch, remount or reload never replays it.
+  const pinOnSend = useCallback((message: ChatMessage) => isOptimisticSend(message), []);
+  const queuedAnchor = useMemo(() => queuedAnchors(queuedView), [queuedView]);
+  // The delivery line under the newest waiting bubble of each group (DeliveryActions.tsx).
+  const renderDeliveryFooter = (message: ChatMessage) => {
+    if (!message.isUser) return null;
+    if (message.key === queuedAnchor.batch || message.key === queuedAnchor.waiting) {
+      return (
+        <QueuedSendNow
+          view={queuedView}
+          group={message.key === queuedAnchor.batch ? 'batch' : 'waiting'}
+          tooltip={sendNowTooltip(sendNowQuery.data?.steeringSupported ?? null)}
+          localError={sendNowLocalError}
+          onSendNow={handleSendNow}
+          onRetry={handleSendNowRetry}
+        />
+      );
     }
-  }, [transcriptSource]);
-  const pinOnSend = useCallback(
-    (message: ChatMessage) => isOptimisticSend(message) || seenAboveRef.current.has(message.key),
-    [],
-  );
-  const lastTranscriptKey = transcriptMessages[transcriptMessages.length - 1]?.key ?? '';
-  const pinOriginRef = useMemo<React.RefObject<HTMLElement | null>>(() => ({
-    get current() {
-      const bubble = queuedBubbleEls.current.get(lastTranscriptKey);
-      return bubble && bubble.isConnected ? bubble : textareaRef.current;
-    },
-  }), [lastTranscriptKey]);
+    if (message.key === lastUnreadKey && agentUnreadCount) {
+      return (
+        <UnreadSendNow
+          unread={agentUnreadCount}
+          state={agentUnreadState}
+          phase={noticePhase}
+          error={(localBatch ?? serverBatch)?.error ?? ''}
+          tooltip={sendNowTooltip(null, 'notice')}
+          localError={sendNowLocalError}
+          onSendNow={handleNoticeSendNow}
+          onRetry={handleSendNowRetry}
+        />
+      );
+    }
+    return null;
+  };
   const liveChain = chainDetailQuery.data?.chain;
   const isChainCoordinator = Boolean(chainId) && (
     String(liveChain?.coordinatorAgentInstanceId || '') === agentInstanceId ||
@@ -3177,7 +3181,8 @@ export function AgentChatPane({
           </>}
           bottomInset={composerDockHeight}
           pinOnSend={pinOnSend}
-          pinOriginRef={pinOriginRef}
+          pinOriginRef={textareaRef}
+          renderMessageFooter={renderDeliveryFooter}
           renderMessageBody={({ message, reveal }) => renderConversationMessageBody(message, reveal)}
           wrapperClassName="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden overflow-x-hidden"
           scrollClassName="chat-scrollbar h-full min-h-0 max-w-full space-y-3 overflow-y-auto overflow-x-hidden rounded-none bg-canvas px-1 py-3 sm:space-y-4 sm:rounded-[18px] sm:px-4 sm:py-4"
@@ -3240,38 +3245,6 @@ export function AgentChatPane({
           />
         </ChatMessageList>
         <FloatingComposerDock ref={composerDockRef} data-debug-id="conversation-thread-composer-dock">
-          {aboveComposerMessages.length ? (
-            // Same gutter and width as the composer form, so the bubble text lines up
-            // with the composer text (the send animation's origin).
-            <div className="mx-auto w-full max-w-[calc(56rem+1.5rem)] px-3 pt-2">
-              <div className="mx-auto w-full max-w-4xl">
-                <QueuedMessages
-                  view={queuedView}
-                  tooltip={sendNowTooltip(sendNowQuery.data?.steeringSupported ?? null)}
-                  localError={sendNowLocalError}
-                  onSendNow={handleSendNow}
-                  onRetry={handleSendNowRetry}
-                  renderBody={(message) => renderConversationMessageBody(message)}
-                  bubbleRef={queuedBubbleRef}
-                />
-              </div>
-            </div>
-          ) : agentUnreadCount ? (
-            <div className="mx-auto w-full max-w-[calc(56rem+1.5rem)] px-3 pt-2">
-              <div className="mx-auto w-full max-w-4xl">
-                <UnreadSendNow
-                  unread={agentUnreadCount}
-                  state={agentUnreadState}
-                  phase={noticePhase}
-                  error={(localBatch ?? serverBatch)?.error ?? ''}
-                  tooltip={sendNowTooltip(null, 'notice')}
-                  localError={sendNowLocalError}
-                  onSendNow={handleNoticeSendNow}
-                  onRetry={handleSendNowRetry}
-                />
-              </div>
-            </div>
-          ) : null}
           {sendNotice ? (
             <div className="pointer-events-none mb-2 flex justify-center px-3">
               <div

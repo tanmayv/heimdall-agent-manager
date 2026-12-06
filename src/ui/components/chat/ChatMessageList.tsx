@@ -343,6 +343,7 @@ export default function ChatMessageList({
   renderMessageBody,
   formatTimestamp = () => EMPTY_TIMESTAMP,
   renderMessageMeta,
+  renderMessageFooter,
   getDeliveryStatus = () => EMPTY_DELIVERY,
   agentIsWorking = false,
   agentActivity,
@@ -379,6 +380,8 @@ export default function ChatMessageList({
   /** Extra metadata in a message's action row, before its time (e.g. the bot chat's
    *  channel label and retry). Not rendered for dividers and clubbed groups. */
   renderMessageMeta?: (message: ChatMessage) => ReactNode;
+  /** Under a message's action row: the user's delivery line (Send now, Retry). */
+  renderMessageFooter?: (message: ChatMessage) => ReactNode;
   getDeliveryStatus?: (message: ChatMessage) => ChatDeliveryStatus;
   agentIsWorking?: boolean;
   /** Replaces the default working mark at the scrollable conversation tail. */
@@ -1307,7 +1310,7 @@ export default function ChatMessageList({
                   {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
                   <div data-chat-body=""
                     data-voice-reply-id={!message.isUser && !interrupted && (!message.messageType || message.messageType === 'text') ? message.messageId : undefined}
-                    className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? 'rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary' : 'w-full text-primary'}`}>
+                    className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? `rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary transition-opacity duration-300 ${message.sending ? 'opacity-55' : ''}` : 'w-full text-primary'}`}>
                     {message.channelQuote && <ChannelQuotePreview quote={message.channelQuote} />}
                     {interrupted ? <InterruptedVoiceBody body={message.body} heard={heardUntil} vault={activeKey} /> :
                       renderMessageBody ? renderMessageBody({ message, onReply: reply, reveal }) : <DefaultMessageBody body={message.body} reveal={reveal} />}
@@ -1374,6 +1377,7 @@ export default function ChatMessageList({
                       ) : null}
                     </div>
                   )}
+                  {renderMessageFooter ? renderMessageFooter(message) : null}
                   {playbackProvider && playback.issue?.key === message.key && (
                     <p role="status" className="text-body-sm text-muted">{playback.issue.text}</p>
                   )}

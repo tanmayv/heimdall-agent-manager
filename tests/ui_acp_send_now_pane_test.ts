@@ -166,7 +166,8 @@ async function fixture(hub: Hub, run: (ctx: any) => Promise<void>) {
   const wait = async (fn: () => boolean, label = '') => { for (let i = 0; i < 200; i++) { if (fn()) return; await act(async () => { await new Promise(r => setTimeout(r, 10)); }); } assert.ok(fn(), label); };
   const transcriptIds = () => [...dom.window.document.querySelectorAll('[data-debug-id^="conversation-thread-message-"]')]
     .map((el) => el.getAttribute('data-debug-id')!).filter((id) => /^conversation-thread-message-[^-]+$/.test(id)).map((id) => id.slice('conversation-thread-message-'.length));
-  const queuedIds = () => [...dom.window.document.querySelectorAll('[data-debug-id^="conversation-queued-item-"]')].map((el) => el.getAttribute('data-debug-id')!.slice('conversation-queued-item-'.length));
+  // User rows the agent does not have yet: in the transcript, labelled Sending / Sent / Queued.
+  const queuedIds = () => transcriptIds().filter((id) => /Sending|Sent|Queued/.test(q('conversation-thread-message-' + id + '-status')?.textContent || ''));
   const mount = async () => act(async () => root.render(React.createElement(Provider, { store, children: React.createElement(ShortcutProvider, {
     children: React.createElement(React.StrictMode, null, React.createElement(AgentChatPane, { agentInstanceId: 'worker', paneId: 'test-pane', isMobile: false } as any)) }) })));
   const delivery = async (ids: string[]) => {
@@ -344,7 +345,7 @@ for (const [failure, reuse] of [['network', true], [503, true], [409, false]] as
   });
 }
 
-test('ACP pane: turn-held rows wait above the composer; Send now posts one FIFO snapshot; delivery moves each row in once', async () => {
+test('ACP pane: every row is in the transcript; Send now under the newest turn-held bubble posts one FIFO snapshot; delivery never moves a row', async () => {
   const hub: Hub = { transport: 'acp', posts: [], sendNowReply: { status: 202, body: { data: { outcome: 'accepted', batch: {
     batch_id: 'b1', request_id: 'x', launch_epoch: 'ep1', attempt: 1, state: 'sent', error: '', message_ids: ['msg_m1', 'msg_m2'], excluded: [] } } } },
   messages: [
@@ -353,15 +354,16 @@ test('ACP pane: turn-held rows wait above the composer; Send now posts one FIFO 
     // read_at (bridge admission) is set on both: it must not read as Read or delivery.
     userRow('msg_m1', 2, acp('queued')),
     userRow('msg_m2', 3, acp('queued')),
-    // Hub-persisted only (bridge offline or not fetched yet): Sending, no Send now.
+    // Hub-persisted only (bridge offline or not fetched yet): Sent, no Send now.
     userRow('msg_s1', 4, acp('sent')),
   ] };
   await fixture(hub, async ({ q, wait, transcriptIds, queuedIds, delivery, dom }) => {
-    await wait(() => queuedIds().length === 3, 'queued area rendered');
-    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0']);
-    assert.deepEqual(queuedIds(), ['msg_s1', 'msg_m1', 'msg_m2'], 'Sending group, then the turn-held FIFO');
+    await wait(() => transcriptIds().length === 5, 'every row rendered in the transcript');
+    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_m1', 'msg_m2', 'msg_s1'], 'where each landed');
+    assert.deepEqual(queuedIds(), ['msg_m1', 'msg_m2', 'msg_s1']);
     assert.equal(dom.window.document.querySelectorAll('[data-debug-id="conversation-queued-send-now"]').length, 1);
-    assert.equal(q('conversation-queued')!.querySelectorAll('time').length, 0, 'no timestamps above the composer');
+    assert.ok(q('conversation-thread-message-msg_m2')!.querySelector('[data-debug-id="conversation-queued-send-now"]'), 'under the newest turn-held bubble');
+    assert.equal(q('conversation-thread-composer-dock')!.querySelector('[data-debug-id^="conversation-queued"]'), null, 'nothing above the composer');
     assert.ok(!dom.window.document.body.textContent!.includes('Waiting for connection'));
     assert.match(q('conversation-thread-message-msg_u0-status')?.textContent || '', /Delivered/);
 
@@ -370,60 +372,58 @@ test('ACP pane: turn-held rows wait above the composer; Send now posts one FIFO 
     const post = hub.posts[0];
     assert.equal(post.path, '/api/v1/chats/workerchat/send-now');
     assert.equal(post.body.launch_epoch, 'ep1');
-    assert.deepEqual(post.body.message_ids, ['msg_m1', 'msg_m2'], 'one FIFO snapshot, the Sending row excluded');
+    assert.deepEqual(post.body.message_ids, ['msg_m1', 'msg_m2'], 'one FIFO snapshot, the Sent row excluded');
     assert.match(post.body.request_id, /^sn_/);
     await wait(() => (q('conversation-queued-send-now')?.textContent || '').includes('Sending'), 'pending state shown');
 
-    // A later arrival during the batch waits separately.
+    // A later arrival during the batch waits separately, under its own bubble.
     hub.messages.push(userRow('msg_m3', 6, acp('queued')));
+    await delivery(['msg_m3']);
+    await wait(() => Boolean(q('conversation-queued-later')), 'later arrival labelled');
+    assert.ok(q('conversation-thread-message-msg_m3')!.querySelector('[data-debug-id="conversation-queued-later"]'));
     // The agent gets m1 (cancel + prompt) and actually reads m2 (read skips delivered).
     hub.messages[2] = userRow('msg_m1', 2, acp('delivered', { delivered_at: at(8), mode: 'prompt', batch_id: 'b1' }));
     hub.messages[3] = userRow('msg_m2', 3, acp('read', { state: 'queued', hold_reason: 'turn_active', agent_read_at: at(8), batch_id: 'b1' }));
     await delivery(['msg_m1', 'msg_m2', 'msg_m3']);
-    await wait(() => transcriptIds().includes('msg_m2'), 'delivered rows entered the transcript');
-    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_m1', 'msg_m2']);
-    assert.deepEqual(queuedIds(), ['msg_s1', 'msg_m3']);
-    assert.equal(q('conversation-thread-message-msg_m2')!.getAttribute('data-chat-pin-row'), 'true', 'the newest member plays the send animation');
-    assert.match(q('conversation-thread-message-msg_m2-status')?.textContent || '', /Read/);
+    await wait(() => /Read/.test(q('conversation-thread-message-msg_m2-status')?.textContent || ''), 'delivery shows in place');
+    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_m1', 'msg_m2', 'msg_s1', 'msg_m3'], 'delivery never moves a row');
     assert.match(q('conversation-thread-message-msg_m1-status')?.textContent || '', /Delivered/);
+    assert.equal(q('conversation-thread-message-msg_m2')!.getAttribute('data-chat-pin-row'), null, 'no animation replays on delivery');
 
-    // The reply is placed after the inputs it answers; a refetch never duplicates.
+    // The reply comes after the inputs it answers; a refetch never duplicates.
     hub.messages.push(agentRow('msg_a1', 8, ['msg_m1', 'msg_m2']));
     await delivery([]);
     await wait(() => transcriptIds().includes('msg_a1'), 'reply arrives');
-    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_m1', 'msg_m2', 'msg_a1']);
-
+    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_m1', 'msg_m2', 'msg_s1', 'msg_m3', 'msg_a1']);
   });
 });
 
-test('ACP pane: a new send stays above the composer until the agent gets it, then enters once', async () => {
+test('ACP pane: a new send lands in the transcript at once, dimmed until saved, and is never moved again', async () => {
   const hub: Hub = { transport: 'acp', posts: [], sendNowReply: { status: 200, body: { data: { outcome: 'empty', batch: null } } },
     messages: [userRow('msg_u0', 0, acp('delivered', { delivered_at: at(0) })), agentRow('msg_a0', 1, ['msg_u0'])] };
-  await fixture(hub, async ({ q, wait, transcriptIds, queuedIds, delivery }) => {
+  await fixture(hub, async ({ q, wait, transcriptIds, delivery }) => {
     await wait(() => transcriptIds().length === 2, 'history rendered');
     const { Simulate } = await import('react-dom/test-utils');
     await act(async () => Simulate.change(q('conversation-composer-input')!, { target: { value: 'new message' } } as any));
     await wait(() => !(q('conversation-composer-send-btn') as HTMLButtonElement)?.disabled, 'send enabled');
     await act(async () => q('conversation-composer-send-btn')!.click());
+    await wait(() => transcriptIds().length === 3, 'the send lands in the transcript');
     await wait(() => hub.posts.some((p) => p.path.endsWith('/messages')), 'message posted');
-    await wait(() => queuedIds().length === 1, 'the send waits above the composer');
-    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0'], 'a Hub save is not delivery');
-    assert.ok(q('conversation-queued-sending-title'), 'labelled Sending');
+    await wait(() => transcriptIds().includes('msg_new'), 'the saved row replaces the optimistic one');
+    const row = () => q('conversation-thread-message-msg_new')!;
+    assert.equal(row().getAttribute('data-chat-pin-row'), 'true', 'the send animation plays from the composer');
     assert.equal(q('conversation-queued-send-now'), null, 'not turn-held: no Send now');
 
-    // Idle agent: dispatch_pending, then delivered.
+    // Idle agent: dispatch_pending, then delivered; the row stays where it landed.
     hub.messages[2] = { ...hub.messages[2], acp_delivery: acp('sent', { state: 'queued', hold_reason: 'dispatch_pending' }) };
     await delivery(['msg_new']);
     await act(async () => { await new Promise(r => setTimeout(r, 40)); });
-    assert.equal(queuedIds().length, 1, 'dispatch_pending still waits, and is not turn-held');
     assert.equal(q('conversation-queued-send-now'), null);
     hub.messages[2] = { ...hub.messages[2], acp_delivery: acp('delivered', { delivered_at: at(31), mode: 'prompt' }) };
     await delivery(['msg_new']);
-    await wait(() => transcriptIds().includes('msg_new'), 'delivered send enters the transcript');
-    assert.equal(queuedIds().length, 0);
+    await wait(() => /Delivered/.test(q('conversation-thread-message-msg_new-status')?.textContent || ''), 'delivered in place');
     assert.equal(transcriptIds().filter((id) => id === 'msg_new').length, 1, 'exactly once');
-    const row = q('conversation-thread-message-msg_new')!;
-    assert.equal(row.getAttribute('data-chat-pin-row'), 'true', 'send animation from the waiting bubble');
+    assert.deepEqual(transcriptIds(), ['msg_u0', 'msg_a0', 'msg_new']);
   });
 });
 
@@ -448,9 +448,9 @@ test('PTY pane: transcript unchanged; Send now asks the agent to read its unread
   };
   await fixture(hub, async ({ q, wait, transcriptIds, queuedIds }) => {
     await wait(() => transcriptIds().length === 4, 'history rendered');
-    assert.equal(queuedIds().length, 0, 'unread PTY rows stay in the transcript');
     assert.match(q('conversation-thread-message-msg_p0-status')?.textContent || '', /Read/, 'legacy read_at semantics kept');
     await wait(() => Boolean(q('conversation-queued-send-now')), 'Send now offered by the runtime capability');
+    assert.ok(q('conversation-thread-message-msg_p2')!.querySelector('[data-debug-id="conversation-unread"]'), 'the line sits under the newest unread bubble');
     assert.match(q('conversation-queued-title')!.textContent || '', /Waiting for the current turn/, 'never notified yet');
     assert.match(q('conversation-queued-status')!.textContent || '', /2 messages waiting for the current turn/);
     await act(async () => q('conversation-queued-send-now')!.click());
@@ -520,6 +520,7 @@ test('ACP pane: a failed batch says so and Retry reuses its request_id for the m
   ] };
   await fixture(hub, async ({ q, wait, queuedIds }) => {
     await wait(() => queuedIds().length === 2, 'queued');
+    assert.ok(q('conversation-thread-message-msg_m2')!.querySelector('[data-debug-id="conversation-queued-send-now"]'), 'Send now under the newest held bubble');
     // The fake Hub answers with the failed batch for whatever request_id it is given.
     const origPush = hub.posts.push.bind(hub.posts);
     hub.posts.push = (...items: any[]) => { for (const it of items) if (it.path.endsWith('/send-now')) hub.sendNowReply = { status: 503, body: { data: { outcome: 'failed', batch: failedBatch(it.body.request_id) } } }; return origPush(...items); };
@@ -530,7 +531,7 @@ test('ACP pane: a failed batch says so and Retry reuses its request_id for the m
     assert.match(q('conversation-queued-title')!.textContent || '', /Saved \u2013 agent not notified/);
     assert.equal(q('conversation-queued-title')!.getAttribute('data-label-tone'), 'warning', 'saved messages never read as lost');
     assert.match(q('conversation-queued-status')!.textContent || '', /bridge is offline\. Still waiting/);
-    assert.deepEqual(queuedIds(), ['msg_m1', 'msg_m2'], 'nothing moved into the chat');
+    assert.deepEqual(queuedIds(), ['msg_m1', 'msg_m2'], 'still waiting, in place');
     await act(async () => q('conversation-queued-retry')!.click());
     await wait(() => hub.posts.length === 2, 'retry posted');
     assert.equal(hub.posts[1].body.request_id, hub.posts[0].body.request_id, 'same request_id');

@@ -95,6 +95,14 @@ steering_supported (null until reported), batch}`, for reloads and for the toolt
 (`contracts.runtime_transport_capabilities`): `members` (ACP), `notice` (PTY) or `""`
 (no Send now). The UI decides from it, never from the transport name.
 
+UI (src/ui/components/chat/acpDelivery.ts, DeliveryActions.tsx): a sent message lands in
+the transcript at once, dimmed until the Hub saved it, and stays where it landed; delivery
+only changes its status line (Sent, Queued, Delivered, Read). Turn-held rows get one line
+under the newest of them, "After this turn" with **Send now** (`conversation-queued-send-now`),
+Sending… while a batch is in flight, or "Saved – agent not notified" with **Retry**
+(`conversation-queued-retry`); rows that arrived during a batch get their own line
+(`conversation-queued-later`).
+
 WebSocket: `chat_event` with `event:"messages_delivery"`, `message_ids`, `batch_id` and
 `fetch_required:true`.
 
@@ -154,7 +162,7 @@ now needs no batch members:
 - **Steer** (when the profile's `pty_delivery.can_steer` is on, the default) stops a
   running turn with the interrupt keys, or types without them at a trusted idle, then
   types the notice and submits. With `can_steer` off, steer becomes send now.
-- **UI:** unread PTY rows stay in the transcript; one action above the composer
+- **UI:** unread PTY rows stay in the transcript; one line under the newest of them
   (`conversation-unread`) asks the agent to read them now. It keys off
   `send_now: "notice"` and the message high-water mark on GET send-now
   (`agent_notified_through_message_id` / `_created_at`,
