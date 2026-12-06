@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { createFramePieceAssembler } from './browserFrames.ts';
 import { isContinuousInput, type StreamInputEvent } from '../streams/streamInput.ts';
+import { reconnectBackoffMs } from '../../api/reconnectBackoff.ts';
 import { BrowserApiError, browserViewUrl, getBrowserSession, type BrowserBacking } from './browserApi.ts';
 import {
   BROWSER_MAX_FRAME_BYTES,
@@ -27,8 +28,15 @@ export type BrowserSessionStatus = 'connecting' | 'live' | 'reconnecting' | 'off
 
 export type BrowserCursorState = BrowserCursor & { clicks: number };
 
-const CONNECT_TIMEOUT_MS = 10_000;
-const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+// A socket still opening is given longer than Firefox's per-host WebSocket
+// reconnect delay (network.websocket.delay-failed-reconnects, up to 60s): aborting
+// a handshake Firefox is merely holding back counts as one more failure, which
+// grows both our backoff and Firefox's. Once open, the Hub's hello is the
+// protocol-ready signal, and a socket silent past HELLO_TIMEOUT_MS is retried.
+const HANDSHAKE_TIMEOUT_MS = 75_000;
+const HELLO_TIMEOUT_MS = 10_000;
+// Jittered 1s, 2s, 4s, 8s, then 15s; reset by the Hub's hello or a frame.
+const RETRY_BACKOFF = { baseMs: 1_000, maxMs: 15_000 };
 const OFFLINE_RETRY_MS = 5_000;
 const VIEWPORT_DEBOUNCE_MS = 200;
 const NOTICE_MS = 6_000;
@@ -192,9 +200,10 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
         const peer = new WebSocket(url);
         socket = peer;
         peer.binaryType = 'arraybuffer';
-        connectTimer = setTimeout(() => peer.close(), CONNECT_TIMEOUT_MS);
+        connectTimer = setTimeout(() => peer.close(), HANDSHAKE_TIMEOUT_MS);
         peer.onopen = () => {
           clearTimeout(connectTimer);
+          connectTimer = setTimeout(() => peer.close(), HELLO_TIMEOUT_MS);
           socketRef.current = peer;
           sentViewport.current = '';
         };
@@ -205,6 +214,7 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
             if (!piece) return;
             const seq = Number(piece.seq);
             if (!Number.isSafeInteger(seq) || seq < 1 || seq > BROWSER_MAX_FRAME_SEQ) return;
+            clearTimeout(connectTimer);
             failures = 0;
             if (drawing) queued = { seq, frame: piece.frame };
             else void draw(seq, piece.frame);
@@ -214,6 +224,7 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
           const event = decodeBrowserViewerMessage(data, sessionId);
           switch (event?.type) {
             case 'hello':
+              clearTimeout(connectTimer);
               failures = 0;
               setBridgeId(event.bridgeId);
               setInstance(event.instance);
@@ -248,7 +259,7 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
         peer.onclose = () => {
           if (disposed || socket !== peer) return;
           clearTimeout(connectTimer);
-          retry(RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], 'reconnecting');
+          retry(reconnectBackoffMs(failures++, RETRY_BACKOFF), 'reconnecting');
         };
       } catch (error) {
         if (disposed || signal.aborted) return;
@@ -258,7 +269,7 @@ export function useBrowserSession(sessionId: string, canvas: RefObject<HTMLCanva
         }
         // A bridge that went away reads as bridge_offline until it re-announces.
         const offline = error instanceof BrowserApiError && error.code === 'bridge_offline';
-        retry(offline ? OFFLINE_RETRY_MS : RETRY_DELAYS_MS[Math.min(failures++, RETRY_DELAYS_MS.length - 1)], offline ? 'offline' : 'reconnecting');
+        retry(offline ? OFFLINE_RETRY_MS : reconnectBackoffMs(failures++, RETRY_BACKOFF), offline ? 'offline' : 'reconnecting');
       }
     };
     void connect();

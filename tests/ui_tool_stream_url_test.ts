@@ -48,9 +48,15 @@ test('live voice sockets use the session cookie and expected_user, never a ws-ti
     assert.equal(plain.searchParams.has('ogg_opus'), false);
     assert.equal(plain.searchParams.has('debug_report'), false);
     assert.equal(fetches, 0, 'voice sockets mint no ticket');
-    // Streams outside user_ws_authenticate do not carry expected_user.
-    assert.equal(await authenticatedStreamUrl('/api/v1/tool-activity/stream'), 'wss://hub.test/api/v1/tool-activity/stream');
-    assert.equal(new URL(await authenticatedStreamUrl('/api/v1/user-ws')).searchParams.get('expected_user'), 'usr_alice');
+    // Every user stream authenticates through user_ws_authenticate_with, so every
+    // stream URL carries expected_user (no per-path allowlist to forget).
+    for (const path of ['/api/v1/user-ws', '/api/v1/tool-activity/stream', '/api/v1/agent-instances/inst_1/stream',
+      '/api/v1/shells/sh_1/stream', '/api/v1/lsp/lspui-1/stream', '/api/v1/browser/sessions/bs_1/view']) {
+      const url = new URL(await authenticatedStreamUrl(path));
+      assert.equal(url.pathname, path);
+      assert.equal(url.searchParams.get('expected_user'), 'usr_alice', path);
+      assert.equal(url.searchParams.has('ticket'), false, path);
+    }
   } finally {
     setExpectedUserId('');
     Object.assign(globalThis, { window: previousWindow, document: previousDocument });

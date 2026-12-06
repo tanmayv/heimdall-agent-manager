@@ -34,6 +34,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import contracts "odin_test:contracts"
+import auth_service "odin_test:hub/service/auth"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -479,6 +480,8 @@ lsp_client_session_id :: proc(reg: ^Lsp_Session_Registry, wire_id: string) -> (s
 
 Lsp_Session_Stream_Handlers :: struct {
 	ws_tickets:          ^User_WS_Ticket_Store,
+	// Session-cookie auth for the stream; nil leaves only ?ticket=.
+	auth:                ^auth_service.Auth_Service,
 	bridges:             ^bridge_service.Bridge_Service,
 	experiments:         ^iface.Experiment_Repository,
 	lsp_configs:         ^iface.Lsp_Server_Config_Repository,
@@ -599,16 +602,18 @@ lsp_error_frame :: proc(session_id, reason: string) -> string {
 lsp_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket) {
 	h := (^Lsp_Session_Stream_Handlers)(ctx)
 
-	ticket := query_value(req.query, "ticket")
-	if ticket == "" {
-		project_service.ws_track_rejected(project_service.WS_KIND_LSP, "auth_failed")
-		write_http_response(client, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket required for lsp stream"), req.request_id))
-		return
-	}
-	auth_ctx, auth_ok := user_ws_ticket_store_consume(h.ws_tickets, ticket)
+	auth_ctx, auth_ok, auth_resp := user_ws_authenticate_with(h.ws_tickets, h.auth, req)
 	if !auth_ok {
 		project_service.ws_track_rejected(project_service.WS_KIND_LSP, "auth_failed")
-		write_http_response(client, respond_error(domain.domain_error(.Unauthenticated, "websocket ticket is invalid or expired"), req.request_id))
+		write_http_response(client, auth_resp)
+		return
+	}
+	// The language server runs as the user on their bridge: user principals only
+	// (a ticket is always a Session; the cookie/bearer path must not admit agent
+	// or bridge tokens).
+	if auth_ctx.user_id == "" || !contracts.is_user_auth(auth_ctx) {
+		project_service.ws_track_rejected(project_service.WS_KIND_LSP, "auth_failed")
+		write_http_response(client, respond_error(domain.domain_error(.Forbidden, "user authentication required"), req.request_id))
 		return
 	}
 

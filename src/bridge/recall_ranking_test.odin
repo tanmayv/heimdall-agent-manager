@@ -24,6 +24,16 @@ recall_eval_vector :: proc(encoded: string, dst: []f32) -> bool {
 
 @(test)
 recall_small_tier_hybrid_quality_floor :: proc(t: ^testing.T) {
+	recall_small_tier_quality(t, false)
+}
+
+// Explicit recall builds sentence-mode lexical queries; it must hold the same floor.
+@(test)
+recall_small_tier_sentence_quality_floor :: proc(t: ^testing.T) {
+	recall_small_tier_quality(t, true)
+}
+
+recall_small_tier_quality :: proc(t: ^testing.T, sentence: bool) {
 	fixture, ok := recall_eval.fixture_parse(recall_eval.SYNTHETIC_FIXTURE, context.temp_allocator)
 	if !testing.expect(t, ok) do return
 	vectors: Recall_Eval_Vectors
@@ -58,9 +68,10 @@ recall_small_tier_hybrid_quality_floor :: proc(t: ^testing.T) {
 		vectors: ^Recall_Eval_Vectors,
 		queries: []recall_eval.Question,
 		now: time.Time,
+		sentence: bool,
 	}
 	now, _ := time.rfc3339_to_time_utc(fixture.now)
-	data := Eval{&index, &vectors, fixture.questions, now}
+	data := Eval{&index, &vectors, fixture.questions, now, sentence}
 	retrieve :: proc(query: string, k: int, user: rawptr) -> ([]string, bool) {
 		eval := cast(^Eval)user
 		vector: [384]f32
@@ -68,7 +79,7 @@ recall_small_tier_hybrid_quality_floor :: proc(t: ^testing.T) {
 			if question.query != query do continue
 			if !recall_eval_vector(eval.vectors.questions[question.id], vector[:]) do return nil, false
 			hits, ok := recall_hybrid_query(eval.index, query, {owner = "owner"}, k,
-				{vector[:], eval.vectors.fingerprint}, eval.now, {})
+				{vector[:], eval.vectors.fingerprint}, eval.now, {}, sentence = eval.sentence)
 			defer task_chain_search_hits_destroy(hits)
 			ids := make([]string, len(hits), context.temp_allocator)
 			for hit, i in hits do ids[i] = strings.clone(hit.id, context.temp_allocator)
@@ -84,8 +95,8 @@ recall_small_tier_hybrid_quality_floor :: proc(t: ^testing.T) {
 		if cat.category != "natural" do continue
 		natural, natural_count = cat.recall_at_10, cat.count
 	}
-	fmt.printf("small-tier synthetic questions=%d Recall@5=%.3f Recall@10=%.3f MRR=%.3f natural@10=%.3f (%d questions)\n",
-		report.count, report.recall_at_5, report.recall_at_10, report.mrr, natural, natural_count)
+	fmt.printf("small-tier synthetic sentence=%v questions=%d Recall@5=%.3f Recall@10=%.3f MRR=%.3f natural@10=%.3f (%d questions)\n",
+		sentence, report.count, report.recall_at_5, report.recall_at_10, report.mrr, natural, natural_count)
 	testing.expect(t, report.recall_at_10 >= 0.85)
 	testing.expect(t, natural_count > 0 && natural >= 0.5)
 }

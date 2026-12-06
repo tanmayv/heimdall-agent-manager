@@ -262,12 +262,18 @@ bridge_command_error_code :: proc(code: string) -> string {
 	return "other"
 }
 
-// ws_kind_from_route picks the ws_connections `kind` for a stream kind name.
+// The ws_connections `kind` label: a fixed set, one per WebSocket upgrade family.
 WS_KIND_BRIDGE :: "bridge"
 WS_KIND_USER :: "user"
 WS_KIND_AGENT_STREAM :: "agent_stream"
 WS_KIND_SHELL :: "shell"
 WS_KIND_LSP :: "lsp"
+// Kinds below only count refused upgrades (heimdall_ws_connections_total); their
+// open/close lifecycle is not tracked yet, so no gauge is pre-created for them.
+WS_KIND_VOICE :: "voice"
+WS_KIND_BROWSER_VIEW :: "browser_view"
+WS_KIND_STREAM_VIEW :: "stream_view"
+WS_KIND_TOOL :: "tool"
 
 // ws_track_open increments the open gauge + connects counter for a stream kind.
 // Returns the connect tick so ws_track_close can observe the duration.

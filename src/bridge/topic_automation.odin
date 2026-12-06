@@ -175,7 +175,7 @@ topic_scoped_draft :: proc(env: ^Topic_Automation, query: string, state_arg: ^Ta
 	defer sync.rw_mutex_shared_unlock(&state.mutex)
 	if state.vault_locked || state.vault_generation != env.generation || !state.index.recall_ready do return {},false
 	hits, ok := recall_hybrid_query(&state.index,query,{owner=env.owner,projects=env.project,
-		kinds="decision,handoff,task",raw_excerpt=true},12,{},env.now,{project=env.project})
+		kinds="decision,handoff,task",raw_excerpt=true},12,{},env.now,{project=env.project},sentence=true)
 	defer task_chain_search_hits_destroy(hits)
 	if !ok do return {},false
 	claims := make([dynamic]contracts.Topic_Claim,context.temp_allocator)
