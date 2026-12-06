@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react';
 
 /**
- * Whether the chain panel beside the conversation is open. One app-wide
- * preference (desktop: a column beside the transcript; mobile: a bottom sheet),
- * persisted on desktop so the panel comes back the way the user left it.
- * Mobile always starts closed: the sheet covers the conversation.
+ * Whether the chain panel beside the conversation is open (desktop: a column
+ * beside the transcript; mobile: a bottom sheet). On desktop every conversation
+ * opens with it showing; closing it holds until the user moves to another
+ * conversation (and across a reload of the same one). Mobile always starts
+ * closed: the sheet covers the conversation.
  */
 const STORAGE_KEY = 'heimdall:chainPanel:open';
 
@@ -45,6 +46,19 @@ export function setChainPanelOpen(isMobile: boolean, open: boolean): void {
     }
   }
   emit();
+}
+
+const CHAIN_KEY = 'heimdall:chainPanel:chain';
+let lastChain: string | null = (() => {
+  try { return globalThis.localStorage?.getItem(CHAIN_KEY) ?? null; } catch { return null; }
+})();
+
+/** Desktop: a conversation the user arrives at opens with the panel showing; a reload of the same one keeps the user's choice. */
+export function showChainPanelForChain(chainId: string): void {
+  if (!chainId || chainId === lastChain) return;
+  lastChain = chainId;
+  try { globalThis.localStorage?.setItem(CHAIN_KEY, chainId); } catch { /* in memory only */ }
+  setChainPanelOpen(false, true);
 }
 
 export function toggleChainPanel(isMobile: boolean): void {

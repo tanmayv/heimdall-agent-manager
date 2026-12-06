@@ -1,6 +1,6 @@
 import { CallButton, CallStrip } from '../voice/CallControls';
 import { ChainSidePanel, OverviewBadgeDot, useChainPanelData } from '../chat/ChainSidePanel';
-import { setChainPanelOpen, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
+import { setChainPanelOpen, showChainPanelForChain, toggleChainPanel, useChainPanelOpen } from '../chat/chainPanelState';
 import { overviewButtonLabel } from '../chat/chainPanelModel';
 import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
@@ -1165,6 +1165,9 @@ export function AgentChatPane({
   // Chain overview beside the conversation (desktop column / mobile sheet).
   const chainPanelOpen = useChainPanelOpen(isMobile);
   const chainPanel = useChainPanelData(isAuxSubagent ? '' : chainId);
+  useEffect(() => {
+    if (!isMobile && !isAuxSubagent && chainId) showChainPanelForChain(chainId);
+  }, [chainId, isMobile, isAuxSubagent]);
   const openChainAgent = useCallback(
     (targetInstanceId: string, name: string) => {
       if (!targetInstanceId || targetInstanceId === agentInstanceId) return;
