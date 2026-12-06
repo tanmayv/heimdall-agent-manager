@@ -1,0 +1,538 @@
+import React, { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Badge, Button, Icon, IconButton, Spinner, Text } from '@ui';
+import { useAuxTabActions, type AuxTabAction } from '../auxiliary/auxTabActions';
+import { useStreamControl } from '../streams/useStreamControl.ts';
+import {
+  BrowserApiError,
+  closeBrowserSession,
+  listBrowserBridges,
+  listBrowserSessions,
+  openBrowserSession,
+  type BrowserBridge,
+  type BrowserSession,
+} from './browserApi.ts';
+import {
+  BROWSER_INPUT_LIMITS,
+  browserControlLabel,
+  browserEndedMessage,
+  browserErrorMessage,
+  browserTabTitle,
+  containSize,
+  normalizeBrowserUrl,
+  type Box,
+} from './browserProtocol.ts';
+import { useBrowserSession } from './useBrowserSession.ts';
+
+export interface BrowserAuxTabProps {
+  /** The bound session, or undefined while the tab still shows the picker. */
+  sessionId?: string;
+  /** Bridge preselected in the picker. */
+  bridgeId?: string;
+  isMobile?: boolean;
+  /** Binds this tab to a session (an opened or an existing one). */
+  onBindSession: (sessionId: string, bridgeId: string, title?: string) => void;
+  /** Returns this tab to the picker (after its session ended or was closed). */
+  onReset: () => void;
+  /** The page title changed: the tab strip follows it. */
+  onTitle: (title: string) => void;
+}
+
+/** A Browser aux tab: a picker until it is bound to a session, then the live shared browser. */
+export function BrowserAuxTab(props: BrowserAuxTabProps) {
+  return props.sessionId ? <BrowserSessionView {...props} sessionId={props.sessionId} /> : <BrowserSessionPicker {...props} />;
+}
+
+function useElementBox(ref: React.RefObject<HTMLElement | null>): Box | undefined {
+  const [box, setBox] = useState<Box>();
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const measure = () => {
+      const { width, height } = node.getBoundingClientRect();
+      setBox((current) => (current?.width === width && current.height === height ? current : { width, height }));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [ref]);
+  return box;
+}
+
+function usePageVisible(): boolean {
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden');
+  useEffect(() => {
+    const update = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, []);
+  return visible;
+}
+
+function BrowserSessionView({ sessionId, isMobile = false, onReset, onTitle }: BrowserAuxTabProps & { sessionId: string }) {
+  const areaRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const box = useElementBox(areaRef);
+  const visible = usePageVisible();
+  const session = useBrowserSession(sessionId, canvasRef, { box, visible });
+  const { status, tab, frameSize, cursor } = session;
+  const youControl = session.control === 'you';
+  const control = useStreamControl(youControl && status === 'live', areaRef, canvasRef, session.sendInput, BROWSER_INPUT_LIMITS);
+  const [address, setAddress] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [addressError, setAddressError] = useState('');
+  const takeFocus = useRef<boolean | undefined>(undefined);
+  const wasActive = useRef(false);
+
+  // The URL bar shows the page's address unless the person is typing in it.
+  useEffect(() => {
+    if (!editing) setAddress(tab?.url && tab.url !== 'about:blank' ? tab.url : '');
+  }, [editing, tab?.url]);
+
+  const title = browserTabTitle(tab);
+  useEffect(() => {
+    if (tab) onTitle(title);
+    // onTitle is a fresh closure on every render of the dock.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [title, Boolean(tab)]);
+
+  // Input flows only once the Hub confirms this viewer holds control.
+  useEffect(() => {
+    if (youControl && status === 'live' && !control.active) {
+      const focus = takeFocus.current ?? false;
+      takeFocus.current = undefined;
+      control.enable(focus);
+      if (focus) control.input.current?.focus({ preventScroll: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [youControl, status]);
+
+  // Leaving control locally (Escape) gives it back to everyone else.
+  useEffect(() => {
+    if (wasActive.current && !control.active && youControl) session.releaseControl();
+    wasActive.current = control.active;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [control.active]);
+
+  const ended = status === 'ended';
+  const actions = useMemo<AuxTabAction[]>(() => [
+    { id: 'browser-reload', label: 'Reload page', icon: 'refresh', disabled: ended, onSelect: () => session.history('reload') },
+    {
+      id: 'browser-close-session',
+      label: ended ? 'Open another page' : 'Close browser session',
+      icon: ended ? 'plus' : 'trash',
+      tone: ended ? undefined : 'danger',
+      onSelect: () => {
+        if (ended) {
+          onReset();
+          return;
+        }
+        void closeBrowserSession(sessionId).catch(() => undefined).finally(onReset);
+      },
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ], [ended, sessionId]);
+  useAuxTabActions(actions);
+
+  const submitAddress = (event: FormEvent) => {
+    event.preventDefault();
+    const url = normalizeBrowserUrl(address);
+    if (!url) {
+      setAddressError('Enter a web address (http or https).');
+      return;
+    }
+    setAddressError('');
+    setEditing(false);
+    setAddress(url);
+    session.navigate(url);
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  };
+
+  const toggleControl = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (control.active) {
+      // The control.active effect sends the release once.
+      control.disable(true);
+      return;
+    }
+    if (youControl) {
+      session.releaseControl();
+      return;
+    }
+    // A mouse click or keyboard press gets the hidden keyboard field focused;
+    // a touch does not, so the on-screen keyboard stays closed until a tap.
+    takeFocus.current = event.detail === 0 || (event.nativeEvent as PointerEvent).pointerType === 'mouse';
+    session.takeControl();
+  };
+
+  const drawn = box && frameSize ? containSize(box, frameSize) : undefined;
+  const live = status === 'live';
+  const iconSize = isMobile ? 'md' : 'sm';
+  const busy = Boolean(tab?.loading);
+
+  return (
+    <div data-debug-id="browser-aux-tab" className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas text-primary">
+      <div data-debug-id="browser-toolbar" className="flex flex-wrap items-center gap-1 border-b border-subtle bg-surface px-2 py-1.5">
+        <IconButton icon="arrow-left" label="Back" size={iconSize} disabled={!live || !tab?.canGoBack}
+          onClick={() => session.history('back')} data-debug-id="browser-back" />
+        <IconButton icon="arrow-right" label="Forward" size={iconSize} disabled={!live || !tab?.canGoForward}
+          onClick={() => session.history('forward')} data-debug-id="browser-forward" />
+        <IconButton icon="refresh" label={busy ? 'Loading, reload' : 'Reload'} size={iconSize} disabled={!live}
+          loading={busy} onClick={() => session.history('reload')} data-debug-id="browser-reload" />
+        <form onSubmit={submitAddress} className="order-last flex min-w-0 basis-full items-center sm:order-none sm:basis-0 sm:flex-1">
+          <label className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-2 focus-within:border-accent focus-within:shadow-focus">
+            <span className="sr-only">Web address</span>
+            <Icon name={busy ? 'clock' : 'search'} size="sm" className="shrink-0 text-muted" />
+            <input
+              type="text"
+              inputMode="url"
+              enterKeyHint="go"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              value={address}
+              disabled={ended}
+              placeholder="Enter a web address"
+              data-debug-id="browser-url"
+              aria-invalid={addressError ? true : undefined}
+              onFocus={(event) => { setEditing(true); event.currentTarget.select(); }}
+              onBlur={() => setEditing(false)}
+              onChange={(event) => { setAddress(event.target.value); setAddressError(''); }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  setAddress(tab?.url && tab.url !== 'about:blank' ? tab.url : '');
+                  event.currentTarget.blur();
+                }
+              }}
+              className="min-w-0 flex-1 bg-transparent py-1.5 font-mono text-[length:var(--text-code-sm-size)] text-primary outline-none placeholder:font-sans placeholder:text-muted"
+            />
+          </label>
+        </form>
+        <Button
+          ref={control.toggle}
+          size="sm"
+          variant={youControl ? 'secondary' : 'primary'}
+          disabled={!live}
+          leading={<Icon name={youControl ? 'stop-outline' : 'pointer'} size="sm" />}
+          onClick={toggleControl}
+          onKeyDown={(event) => { if (event.key === 'Escape' && control.active) control.disable(true); }}
+          data-debug-id="browser-control-toggle"
+          className="ml-auto"
+        >
+          {youControl ? 'Release' : 'Take control'}
+        </Button>
+      </div>
+      <div className="flex min-h-7 items-center gap-2 border-b border-subtle px-3 py-1" data-debug-id="browser-status-row">
+        <Text role="caption" tone="muted" data-debug-id="browser-control-state" aria-live="polite">
+          {live || session.control ? browserControlLabel(session.control) : ''}
+        </Text>
+        {session.instance ? <Badge tone="info">Agent session</Badge> : null}
+        {addressError || session.notice ? (
+          <Text role="caption" tone="danger" className="ml-auto truncate" data-debug-id="browser-notice" aria-live="polite">
+            {addressError || session.notice}
+          </Text>
+        ) : null}
+      </div>
+      <div className="relative min-h-0 flex-1 overflow-hidden bg-surface">
+        <div
+          ref={areaRef}
+          data-debug-id="browser-viewport"
+          data-mobile-swipe-ignore={control.active ? 'true' : undefined}
+          className={`absolute inset-0 grid place-items-center overflow-hidden ${control.active ? 'touch-none cursor-default' : ''}`}
+          onPointerDown={(event) => { if (control.active) control.onPointer(event, 'down'); }}
+          onPointerMove={(event) => { if (control.active) control.onPointer(event, 'move'); }}
+          onPointerUp={(event) => { if (control.active) control.onPointer(event, 'up'); }}
+          onPointerCancel={(event) => { if (control.active) control.release(event); }}
+          onLostPointerCapture={(event) => { if (control.active) control.release(event); }}
+          onContextMenu={(event) => { if (control.active) event.preventDefault(); }}
+        >
+          <div
+            className="relative"
+            style={drawn ? { width: drawn.width, height: drawn.height } : { width: 0, height: 0 }}
+          >
+            <canvas
+              ref={canvasRef}
+              data-debug-id="browser-canvas"
+              role="img"
+              aria-label={tab?.title ? `Shared browser: ${tab.title}` : 'Shared browser'}
+              className={`block h-full w-full select-none ${control.active ? 'outline outline-1 outline-accent' : ''}`}
+            />
+            {cursor && drawn ? <AgentCursor x={cursor.x} y={cursor.y} clicks={cursor.clicks} /> : null}
+          </div>
+        </div>
+        {!live ? (
+          // While reconnecting the last frame stays visible behind a card; any
+          // other state covers it, so a stale page never reads as live.
+          <div
+            className={`absolute inset-0 grid place-items-center p-4 text-center ${status === 'reconnecting' ? '' : 'bg-surface'}`}
+            data-debug-id={`browser-state-${status}`}
+          >
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4" aria-live="polite">
+              {status === 'ended' ? (
+                <>
+                  <Text role="body-sm" tone="muted">{browserEndedMessage(session.endedReason)}</Text>
+                  <Button size="sm" variant="secondary" onClick={onReset} data-debug-id="browser-open-another">Open another page</Button>
+                </>
+              ) : status === 'offline' ? (
+                <Text role="body-sm" tone="muted">The bridge is offline. This page comes back when it reconnects.</Text>
+              ) : (
+                <>
+                  <Spinner size="md" label={status === 'reconnecting' ? 'Reconnecting to the shared browser' : 'Connecting to the shared browser'} />
+                  <Text role="body-sm" tone="muted" aria-hidden="true">{status === 'reconnecting' ? 'Reconnecting to the shared browser' : 'Connecting to the shared browser'}</Text>
+                </>
+              )}
+            </div>
+          </div>
+        ) : null}
+        <textarea
+          ref={control.input}
+          aria-label="Shared browser keyboard input"
+          tabIndex={control.active ? 0 : -1}
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          className="pointer-events-none absolute left-1/2 top-1/2 h-px w-px opacity-0"
+          onBlur={control.blur}
+          onKeyDown={(event) => { if (control.active) control.onKey(event, 'down'); }}
+          onKeyUp={(event) => { if (control.active) control.onKey(event, 'up'); }}
+          onInput={(event) => { if (control.active) control.commitText(event); }}
+          onCompositionStart={control.compositionStart}
+          onCompositionEnd={control.compositionEnd}
+          aria-describedby={control.active ? `browser-control-hint-${sessionId}` : undefined}
+        />
+        {control.active ? (
+          <div id={`browser-control-hint-${sessionId}`} className="pointer-events-none absolute inset-x-0 bottom-0 border-t border-subtle bg-canvas px-3 py-1.5 text-center">
+            <Text role="caption" tone="muted">You have control. Press Esc to release. Use secure forms for passwords.</Text>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Where the agent points in the shared browser, with a pulse on each click. */
+function AgentCursor({ x, y, clicks }: { x: number; y: number; clicks: number }) {
+  return (
+    <div
+      data-debug-id="browser-agent-cursor"
+      aria-hidden="true"
+      className="pointer-events-none absolute transition-[left,top] duration-fast ease-standard motion-reduce:transition-none"
+      style={{ left: `${x * 100}%`, top: `${y * 100}%` }}
+    >
+      {clicks > 0 ? (
+        <span
+          key={clicks}
+          data-debug-id="browser-agent-click"
+          className="absolute -left-3 -top-3 h-6 w-6 rounded-full border-2 border-info animate-ping motion-reduce:animate-none"
+          style={{ animationIterationCount: 1 }}
+        />
+      ) : null}
+      <span className="absolute -left-1 -top-0.5 text-info drop-shadow">
+        <Icon name="pointer" size="md" />
+      </span>
+      <span className="absolute left-3 top-4 rounded-[var(--radius-sm)] bg-info px-1.5 text-[length:var(--text-caption-size)] font-medium text-accent-fg">
+        Agent
+      </span>
+    </div>
+  );
+}
+
+function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, onBindSession }: BrowserAuxTabProps) {
+  const [bridges, setBridges] = useState<BrowserBridge[]>();
+  const [sessions, setSessions] = useState<BrowserSession[]>([]);
+  const [loadError, setLoadError] = useState('');
+  const [bridgeId, setBridgeId] = useState('');
+  const [address, setAddress] = useState('');
+  const [error, setError] = useState('');
+  const [opening, setOpening] = useState(false);
+  const [reload, setReload] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [closing, setClosing] = useState<ReadonlySet<string>>(new Set());
+
+  // Closing an aux tab leaves its session running, so open pages can be closed here.
+  const closeSession = (sessionId: string) => {
+    setClosing((current) => new Set(current).add(sessionId));
+    closeBrowserSession(sessionId)
+      .then(() => setSessions((current) => current.filter((row) => row.sessionId !== sessionId)))
+      .catch((failure) => {
+        setError(failure instanceof BrowserApiError && failure.code ? browserErrorMessage(failure.code) : 'The page could not be closed.');
+      })
+      .finally(() => setClosing((current) => {
+        const next = new Set(current);
+        next.delete(sessionId);
+        return next;
+      }));
+  };
+
+  useEffect(() => {
+    const abort = new AbortController();
+    setLoadError('');
+    Promise.all([listBrowserBridges(abort.signal), listBrowserSessions(abort.signal)])
+      .then(([bridgeRows, sessionRows]) => {
+        if (abort.signal.aborted) return;
+        setBridges(bridgeRows);
+        setSessions(sessionRows);
+      })
+      .catch(() => {
+        if (!abort.signal.aborted) setLoadError('Could not load your bridges.');
+      });
+    return () => abort.abort();
+  }, [reload]);
+
+  const usable = useMemo(() => (bridges || []).filter((bridge) => bridge.online && bridge.supported), [bridges]);
+  useEffect(() => {
+    if (usable.some((bridge) => bridge.bridgeId === bridgeId)) return;
+    const preferred = usable.find((bridge) => bridge.bridgeId === preferredBridgeId) ?? usable[0];
+    setBridgeId(preferred?.bridgeId ?? '');
+  }, [usable, bridgeId, preferredBridgeId]);
+
+  useEffect(() => {
+    if (!isMobile) inputRef.current?.focus();
+  }, [isMobile, bridges]);
+
+  const labelOf = (id: string) => (bridges || []).find((bridge) => bridge.bridgeId === id)?.label || id;
+
+  const open = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!bridgeId || opening) return;
+    const url = address.trim() ? normalizeBrowserUrl(address) : 'about:blank';
+    if (!url) {
+      setError('Enter a web address (http or https).');
+      return;
+    }
+    setError('');
+    setOpening(true);
+    try {
+      const session = await openBrowserSession(bridgeId, url);
+      onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session.url === 'about:blank' ? undefined : session));
+    } catch (failure) {
+      setError(failure instanceof BrowserApiError && failure.code ? browserErrorMessage(failure.code) : 'The page could not be opened.');
+      setOpening(false);
+    }
+  };
+
+  return (
+    <div data-debug-id="browser-picker" className="flex h-full min-h-0 w-full flex-col items-center overflow-y-auto bg-canvas p-4 text-primary sm:p-5">
+      <div className="w-full max-w-2xl space-y-5">
+        <div className="space-y-1">
+          <Text as="h3" role="heading">Shared browser</Text>
+          <Text role="body-sm" tone="muted">
+            Open a page in the browser on one of your bridges. You and your agents see the same page, and one of you
+            controls it at a time.
+          </Text>
+        </div>
+
+        {bridges === undefined && !loadError ? (
+          <Spinner size="md" label="Loading bridges" />
+        ) : loadError ? (
+          <div className="flex items-center gap-3">
+            <Text role="body-sm" tone="danger">{loadError}</Text>
+            <Button size="sm" variant="secondary" onClick={() => setReload((value) => value + 1)}>Try again</Button>
+          </div>
+        ) : usable.length === 0 ? (
+          <div data-debug-id="browser-picker-no-bridge" className="rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4">
+            <Text role="body-sm" tone="muted">
+              No online bridge has the shared browser. Start a bridge with browser sessions, then try again.
+            </Text>
+            <Button size="sm" variant="secondary" className="mt-3" onClick={() => setReload((value) => value + 1)}>Refresh</Button>
+          </div>
+        ) : (
+          <form onSubmit={open} className="space-y-3" data-debug-id="browser-picker-form">
+            <fieldset className="space-y-2">
+              <legend><Text as="span" role="overline" tone="faint">Bridge</Text></legend>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {usable.map((bridge) => (
+                  <label
+                    key={bridge.bridgeId}
+                    data-debug-id={`browser-picker-bridge-${bridge.bridgeId}`}
+                    className={`flex min-h-11 cursor-pointer items-center gap-3 rounded-[var(--radius-lg)] border px-3 py-2 ${
+                      bridge.bridgeId === bridgeId ? 'border-accent bg-surface-raised' : 'border-subtle bg-surface hover:bg-surface-raised'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="browser-bridge"
+                      className="sr-only"
+                      checked={bridge.bridgeId === bridgeId}
+                      onChange={() => setBridgeId(bridge.bridgeId)}
+                    />
+                    <Icon name="device" size="md" className="shrink-0 text-muted" />
+                    <span className="min-w-0 flex-1">
+                      <Text as="span" role="title" className="block truncate">{bridge.label}</Text>
+                      <Text as="span" role="code-sm" tone="muted" className="block truncate">{bridge.bridgeId}</Text>
+                    </span>
+                    {bridge.bridgeId === bridgeId ? <Icon name="check" size="sm" className="shrink-0 text-accent" /> : null}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <label className="block space-y-2">
+              <Text as="span" role="overline" tone="faint" className="block">Web address</Text>
+              <span className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  ref={inputRef}
+                  type="text"
+                  inputMode="url"
+                  enterKeyHint="go"
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  value={address}
+                  placeholder="example.com"
+                  data-debug-id="browser-picker-url"
+                  aria-invalid={error ? true : undefined}
+                  onChange={(event) => { setAddress(event.target.value); setError(''); }}
+                  className="min-h-10 min-w-0 flex-1 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-3 font-mono text-[length:var(--text-code-size)] text-primary outline-none placeholder:text-muted focus:border-accent focus:shadow-focus"
+                />
+                <Button type="submit" variant="primary" loading={opening} disabled={!bridgeId} data-debug-id="browser-picker-open">
+                  Open
+                </Button>
+              </span>
+            </label>
+            {error ? <Text role="body-sm" tone="danger" data-debug-id="browser-picker-error">{error}</Text> : null}
+          </form>
+        )}
+
+        {sessions.length > 0 ? (
+          <section className="space-y-2" data-debug-id="browser-picker-sessions">
+            <Text as="h4" role="overline" tone="faint">Open pages</Text>
+            {/* One column: page titles and addresses need the width. */}
+            <div className="grid grid-cols-1 gap-2">
+              {sessions.map((session) => (
+                <div
+                  key={session.sessionId}
+                  className="flex min-h-12 items-center gap-1 rounded-[var(--radius-lg)] border border-subtle bg-surface pr-1 hover:bg-surface-raised"
+                >
+                  <button
+                    type="button"
+                    data-debug-id={`browser-picker-session-${session.sessionId}`}
+                    onClick={() => onBindSession(session.sessionId, session.bridgeId, browserTabTitle(session))}
+                    className="flex min-h-12 min-w-0 flex-1 items-center justify-between gap-3 rounded-[var(--radius-lg)] px-3 py-2 text-left focus-visible:outline-none focus-visible:shadow-focus"
+                  >
+                    <span className="min-w-0">
+                      <Text as="span" role="title" className="block truncate">{browserTabTitle(session)}</Text>
+                      <Text as="span" role="code-sm" tone="muted" className="block truncate">
+                        {session.url || labelOf(session.bridgeId)}
+                      </Text>
+                    </span>
+                    <Badge tone={session.instance ? 'info' : 'neutral'}>{session.instance ? 'Agent' : labelOf(session.bridgeId)}</Badge>
+                  </button>
+                  <IconButton
+                    icon="close"
+                    label={`Close ${browserTabTitle(session)}`}
+                    size={isMobile ? 'md' : 'sm'}
+                    loading={closing.has(session.sessionId)}
+                    data-debug-id={`browser-picker-close-${session.sessionId}`}
+                    onClick={() => closeSession(session.sessionId)}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export default BrowserAuxTab;

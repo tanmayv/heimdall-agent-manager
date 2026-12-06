@@ -18,6 +18,9 @@
  *   subagentChat {agentId}   -> 'subagent_convo__<agentInstanceId>'
  *   artifact {artifactId}    -> 'artifact__<artifactId>'
  *   ticket {chainId, taskId} -> 'ticket__<chainId>:<taskId>' (one tab per ticket)
+ *   browser {sessionId}      -> 'browser__<sessionId>'     (one shared-browser session per tab; like shell, a
+ *                                                           fresh tab uses a provisional 'new-<nonce>' id until
+ *                                                           a session is opened or picked)
  *
  * `__` separates the type tag from the payload; payloads are embedded
  * verbatim, so decoding is by prefix only. Transient parameters (a file path to
@@ -37,6 +40,7 @@ export const AUX_TAB_KINDS = [
   'subagentChat',
   'artifact',
   'ticket',
+  'browser',
 ] as const;
 
 export type AuxTabKind = (typeof AUX_TAB_KINDS)[number];
@@ -65,6 +69,13 @@ export type AuxContent =
       taskId: string;
       /** Transient: the section to scroll to / select once the tab mounts. */
       focus?: 'decision' | 'requirement_changes' | null;
+    }
+  | {
+      type: 'browser';
+      /** Shared-browser session id, or a provisional id while the tab shows the picker. */
+      sessionId: string;
+      /** Bridge preselected in the picker / the session's bridge. */
+      bridgeId?: string;
     };
 
 export interface AuxTab {
@@ -100,6 +111,20 @@ export function newShellTabContent(extra: { bridgeId?: string; cwd?: string } = 
   return { type: 'shell', sessionId: `${NEW_SHELL_SESSION_ID}-${nonce}`, ...extra };
 }
 
+/** True for a Browser tab that is not yet bound to a session (it shows the picker). */
+export function isProvisionalBrowserSessionId(sessionId: string | null | undefined): boolean {
+  return isProvisionalShellSessionId(sessionId);
+}
+
+/**
+ * Content for a NEW Browser tab. Each call yields a distinct provisional id, so
+ * several Browser tabs (each its own session) can be open at once.
+ */
+export function newBrowserTabContent(extra: { bridgeId?: string } = {}): AuxContent {
+  const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  return { type: 'browser', sessionId: `${NEW_SHELL_SESSION_ID}-${nonce}`, ...extra };
+}
+
 const TAB_ID_PREFIXES = {
   shell: 'shell__',
   agentPty: 'pty__',
@@ -107,6 +132,7 @@ const TAB_ID_PREFIXES = {
   subagentChat: 'subagent_convo__',
   artifact: 'artifact__',
   ticket: 'ticket__',
+  browser: 'browser__',
 } as const;
 
 const FIXED_TAB_IDS: Record<string, AuxContent> = {
@@ -148,6 +174,8 @@ export function auxTabId(content: AuxContent): string {
       return `${TAB_ID_PREFIXES.artifact}${clean(content.artifactId)}`;
     case 'ticket':
       return `${TAB_ID_PREFIXES.ticket}${clean(content.chainId)}:${clean(content.taskId)}`;
+    case 'browser':
+      return `${TAB_ID_PREFIXES.browser}${clean(content.sessionId) || NEW_SHELL_SESSION_ID}`;
   }
 }
 
@@ -191,6 +219,10 @@ export function decodeAuxTabId(id: string | null | undefined): AuxContent | null
     const artifactId = id.slice(TAB_ID_PREFIXES.artifact.length);
     return artifactId ? { type: 'artifact', artifactId } : null;
   }
+  if (id.startsWith(TAB_ID_PREFIXES.browser)) {
+    const sessionId = id.slice(TAB_ID_PREFIXES.browser.length);
+    return sessionId ? { type: 'browser', sessionId } : null;
+  }
   if (id.startsWith(TAB_ID_PREFIXES.ticket)) {
     // Chain ids carry no ':'; the task id is everything after the first one.
     const payload = id.slice(TAB_ID_PREFIXES.ticket.length);
@@ -213,6 +245,7 @@ export function isAuxContent(value: unknown): value is AuxContent {
       return true;
     case 'shell':
     case 'preview':
+    case 'browser':
       return clean(v.sessionId).length > 0;
     case 'agentPty':
     case 'subagentChat':
@@ -257,6 +290,8 @@ export function normalizeAuxContent(content: AuxContent): AuxContent {
       return { ...content, artifactId: clean(content.artifactId) };
     case 'ticket':
       return { ...content, chainId: clean(content.chainId), taskId: clean(content.taskId) };
+    case 'browser':
+      return { ...content, sessionId: clean(content.sessionId) || NEW_SHELL_SESSION_ID };
     default:
       return { ...content };
   }
@@ -341,6 +376,13 @@ export const AUX_TAB_REGISTRY: Record<AuxTabKind, AuxTabDescriptor> = {
     description: 'One ticket: requirements, agents, attempts and activity.',
     multiInstance: true,
   },
+  browser: {
+    kind: 'browser',
+    label: 'Browser',
+    shortLabel: 'Browser',
+    description: 'Open a web page in the shared browser on a bridge. You and agents use it together.',
+    multiInstance: true,
+  },
 };
 
 /** Default human title for a tab (the strip renders this). */
@@ -364,6 +406,8 @@ export function auxTabTitle(tab: Pick<AuxTab, 'content' | 'title'>): string {
     case 'ticket':
       // The opener passes "T-21 Bridges auto-update"; this is the bare fallback.
       return 'Ticket';
+    case 'browser':
+      return 'Browser';
     default:
       return AUX_TAB_REGISTRY[c.type].label;
   }

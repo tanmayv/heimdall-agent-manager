@@ -258,6 +258,38 @@ end on the Hub, their viewers get `browser_viewer_ended` with
 `bridge_offline` and the sockets close; the sessions reappear in the list
 when the bridge reconnects and re-announces them.
 
+## Browser tab in the side panel
+
+People use sessions from the **Browser** tab of the aux pane
+(`src/ui/components/browser/`). The `+` launcher's Browser entry opens a new
+tab (aux kind `browser`, id `browser__<session_id>`; a fresh tab has a
+provisional id and shows a picker until it is bound). Several Browser tabs can
+be open at once, each bound to its own session.
+
+- **Picker:** the caller's online bridges that advertise `browser_session_v1`
+  and an address bar (`POST /api/v1/browser/sessions`; an empty address opens
+  `about:blank`). It also lists open pages, people's and agents', to join
+  or close.
+- **Toolbar:** back, forward, reload (spins while the page loads), the address
+  bar (Enter navigates; a bare host gets `https://`; other schemes are refused
+  before they reach the Hub) and Take control / Release. The tab title follows
+  the page title.
+- **Page:** frames are decoded with `createImageBitmap`, drawn on a canvas
+  letterboxed into the panel and acknowledged after drawing. The viewer sends
+  its size in device pixels after `browser_viewer_hello` and on resize, and
+  `visible: false` while the window is hidden.
+- **Input** (pointer, wheel, keys, text, IME) is sent only after the Hub
+  reports `you`; Esc or Release gives control back. Input is paced below the
+  Hub's 120 messages per second.
+- **Agent cursor:** `browser_cursor` draws a pointer glyph labelled Agent at the
+  reported position, with a pulse on each click; it hides after 5 seconds
+  without updates.
+- Only the active aux tab is mounted, so switching away closes that tab's
+  viewer socket (the session keeps running) and switching back reconnects.
+  Closing the tab leaves the session open; the tab's menu has **Close browser
+  session**, and the picker's open pages can be closed too. A dropped socket reconnects with backoff; a
+  bridge that goes offline is retried every 5 seconds until it re-announces.
+
 ## Control
 
 One controller at a time (`browser_control_apply`):

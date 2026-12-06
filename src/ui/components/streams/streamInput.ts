@@ -47,13 +47,21 @@ export function isContinuousInput(event: StreamInputEvent) {
   return event.kind === 'wheel' || (event.kind === 'pointer' && event.action === 'move');
 }
 
-// The Hub counts eleven 100 ms buckets for all viewers of a route. Restrict this
-// viewer's traffic in a full 1100 ms window, with separate headroom for discrete
-// events and a small margin for timer/network jitter.
-const WINDOW_MS = 1100;
-const MAX_TOTAL = 54;
-const MAX_CONTINUOUS = 36;
-const CONTINUOUS_INTERVAL = 50;
+export type InputPacerLimits = {
+  /** Rolling window the budgets below apply to. */
+  windowMs: number;
+  /** Events per window, discrete and continuous together. */
+  maxTotal: number;
+  /** Pointer-move and wheel events per window. */
+  maxContinuous: number;
+  /** Minimum gap between batches that carry only continuous events. */
+  continuousInterval: number;
+};
+
+// The Hub counts eleven 100 ms buckets for all viewers of a tab-stream route.
+// Restrict this viewer's traffic in a full 1100 ms window, with separate
+// headroom for discrete events and a small margin for timer/network jitter.
+export const STREAM_INPUT_LIMITS: InputPacerLimits = { windowMs: 1100, maxTotal: 54, maxContinuous: 36, continuousInterval: 50 };
 const clampDelta = (value: number) => Math.min(100_000, Math.max(-100_000, value));
 
 export function createStreamInputPacer(
@@ -61,7 +69,9 @@ export function createStreamInputPacer(
   now = () => performance.now(),
   schedule = (fn: () => void, delay: number) => setTimeout(fn, delay),
   cancel = (timer: ReturnType<typeof setTimeout>) => clearTimeout(timer),
+  limits: InputPacerLimits = STREAM_INPUT_LIMITS,
 ) {
+  const { windowMs: WINDOW_MS, maxTotal: MAX_TOTAL, maxContinuous: MAX_CONTINUOUS, continuousInterval: CONTINUOUS_INTERVAL } = limits;
   let queue: StreamInputEvent[] = [];
   let sent: number[] = [];
   let motionSent: number[] = [];

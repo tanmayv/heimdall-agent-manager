@@ -917,6 +917,8 @@ MIGRATION_323_RECALL_HISTORY :: #load("migrations/323_recall_history_invalidatio
 
 MIGRATION_330_EXTENSION_VERSION_SYNC :: #load("migrations/330_extension_version_sync_0_5_123.sql", string)
 
+MIGRATION_332_EXTENSION_VERSION_SYNC :: #load("migrations/332_extension_version_sync_0_5_124.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1300,6 +1302,7 @@ migration_order :: [?]string {
 	"329_knowledge_topic_archive.sql",
 	"330_extension_version_sync_0_5_123.sql",
 	"331_bridge_telemetry_rollup.sql",
+	"332_extension_version_sync_0_5_124.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1946,6 +1949,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "332_extension_version_sync_0_5_124.sql" do return strings.clone(MIGRATION_332_EXTENSION_VERSION_SYNC)
 	if name == "330_extension_version_sync_0_5_123.sql" do return strings.clone(MIGRATION_330_EXTENSION_VERSION_SYNC)
 	if name == "326_recall_topics_chat.sql" do return strings.clone(MIGRATION_326_RECALL_TOPICS_CHAT)
 	if name == "324_knowledge_topics.sql" do return strings.clone(MIGRATION_324_KNOWLEDGE_TOPICS)

@@ -86,6 +86,7 @@ export type IconName =
   | 'command'
   | 'rocket'
   | 'eye'
+  | 'globe'
   | 'eye-off'
   | 'pointer'
   | 'fit-width'
@@ -338,6 +339,13 @@ const PATHS: Record<IconName, ReactElement> = {
     <g fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round">
       <path d="M5 15c-1 1-1.5 4-1.5 4s3-.5 4-1.5M14 4c3 0 6 3 6 6-2 5-7 8-9 9l-6-6c1-2 4-7 9-9z" />
       <circle cx={14.5} cy={9.5} r={1.5} />
+    </g>
+  ),
+  // A globe: the shared browser (aux Browser tab).
+  globe: (
+    <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx={12} cy={12} r={9} />
+      <path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z" />
     </g>
   ),
   eye: (

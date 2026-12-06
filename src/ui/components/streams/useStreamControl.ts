@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type RefObject } from 'react';
-import { createStreamInputPacer, streamKey, streamPoint, streamText, type StreamInputEvent } from './streamInput.ts';
+import { createStreamInputPacer, streamKey, streamPoint, streamText, type InputPacerLimits, type StreamInputEvent } from './streamInput.ts';
 
 type Pointer = Extract<StreamInputEvent, { kind: 'pointer' }>;
 type Key = Extract<StreamInputEvent, { kind: 'key' }>;
@@ -9,8 +9,10 @@ const delta = (n: number) => Math.min(100_000, Math.max(-100_000, n));
 export function useStreamControl(
   ready: boolean,
   viewport: RefObject<HTMLDivElement | null>,
-  image: RefObject<HTMLImageElement | null>,
+  /** The element that shows the frame; input coordinates are relative to its box. */
+  image: RefObject<HTMLElement | null>,
   send: (events: StreamInputEvent[]) => void,
+  limits?: InputPacerLimits,
 ) {
   const [enabled, setEnabled] = useState(false);
   const active = ready && enabled;
@@ -22,7 +24,7 @@ export function useStreamControl(
   const touch = useRef(false);
   const sender = useRef(send);
   sender.current = send;
-  const [pacer] = useState(() => createStreamInputPacer(events => sender.current(events)));
+  const [pacer] = useState(() => createStreamInputPacer(events => sender.current(events), undefined, undefined, undefined, limits));
   const { push: queue, flush } = pacer;
 
   function release(e?: PointerEvent<HTMLDivElement>) {

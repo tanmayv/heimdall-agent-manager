@@ -6,6 +6,7 @@ import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { useListArtifactsQuery } from '../../api/endpoints/artifacts';
 import {
   AUX_TAB_REGISTRY,
+  newBrowserTabContent,
   newShellTabContent,
   type AuxContent,
   type AuxTabKind,
@@ -43,6 +44,7 @@ const LAUNCHER_ORDER: AuxTabKind[] = [
   'tasks',
   'shell',
   'agentPty',
+  'browser',
 ];
 
 interface BodyProps extends AuxNewTabLauncherProps {
@@ -96,6 +98,7 @@ function AuxNewTabLauncherBody({
   treeKey,
   ownerAgentId,
   chainId,
+  bridgeId,
   projectId,
   projectVcsEnabled = false,
   members = [],
@@ -203,6 +206,10 @@ function AuxNewTabLauncherBody({
         return;
       case 'agentPty':
         onSelect({ type: 'agentPty', agentInstanceId: ownerAgentId });
+        return;
+      case 'browser':
+        // The tab itself offers the bridge picker and the address bar.
+        onSelect(newBrowserTabContent(bridgeId ? { bridgeId } : {}), 'Browser');
         return;
       case 'chainOverview':
         onSelect({ type: 'chainOverview' });
