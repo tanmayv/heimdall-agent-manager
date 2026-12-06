@@ -212,14 +212,35 @@ test_browser_adaptive_quality :: proc(t: ^testing.T) {
 	t0 := time.tick_now()
 	testing.expect(t, !browser_still_due(m, t0), "no frame yet")
 	view := Browser_Frame_View{0, 240, 1280, 800}
-	browser_motion_frame(&m, view, t0)
+	testing.expect(t, browser_motion_frame(&m, view, t0), "first frame is motion")
 	testing.expect(t, !browser_still_due(m, time.tick_add(t0, BROWSER_SETTLE - time.Millisecond)), "still moving")
 	testing.expect(t, browser_still_due(m, time.tick_add(t0, BROWSER_SETTLE)), "settled")
-	m.still_taken = true
+	t1 := time.tick_add(t0, BROWSER_SETTLE)
+	browser_motion_still(&m, t1)
 	testing.expect(t, !browser_still_due(m, time.tick_add(t0, 5 * time.Second)), "one still per settle")
-	browser_motion_frame(&m, {}, time.tick_add(t0, 6 * time.Second)) // No metadata: keep the last view.
-	testing.expect(t, m.view == view && !m.still_taken)
-	testing.expect(t, browser_still_due(m, time.tick_add(t0, 7 * time.Second)), "moved and settled again")
+
+	// Frames of the unchanged page right after the still are its echoes: they
+	// do not re-arm the still, so a settled page never loops.
+	for i in 0..<BROWSER_STILL_ECHOES {
+		testing.expectf(t, !browser_motion_frame(&m, view, time.tick_add(t1, time.Duration(i + 1) * 20 * time.Millisecond)), "echo %d", i)
+	}
+	testing.expect(t, !browser_still_due(m, time.tick_add(t1, 10 * time.Second)), "echoes keep the page settled")
+	// Past the echo budget, a frame is motion again.
+	testing.expect(t, browser_motion_frame(&m, view, time.tick_add(t1, 100 * time.Millisecond)))
+	testing.expect(t, browser_still_due(m, time.tick_add(t1, 100 * time.Millisecond + BROWSER_SETTLE)), "moved and settled again")
+
+	// A changed view (scroll) or a frame after the echo window is motion.
+	t2 := time.tick_add(t1, time.Second)
+	browser_motion_still(&m, t2)
+	scrolled := Browser_Frame_View{0, 300, 1280, 800}
+	testing.expect(t, browser_motion_frame(&m, scrolled, time.tick_add(t2, 10 * time.Millisecond)), "scroll right after a still")
+	browser_motion_still(&m, t2)
+	testing.expect(t, browser_motion_frame(&m, scrolled, time.tick_add(t2, BROWSER_STILL_ECHO_WINDOW)), "after the echo window")
+	browser_motion_still(&m, t2)
+	testing.expect(t, !browser_motion_frame(&m, {}, time.tick_add(t2, 10 * time.Millisecond)), "no metadata counts as the same view")
+	m.still_taken = false
+	testing.expect(t, browser_motion_frame(&m, {}, time.tick_add(t2, 6 * time.Second)), "no still pending: motion")
+	testing.expect(t, m.view == scrolled && !m.still_taken, "no metadata keeps the last view")
 
 	clip := browser_still_clip(view, 640, 600)
 	testing.expect(t, clip.x == 0 && clip.y == 240 && clip.width == 1280 && clip.height == 800 && clip.scale == 0.5, "scaled to the viewport")
@@ -356,6 +377,10 @@ browser_frames_test_real_chromium :: proc(t: ^testing.T, s: ^Browser_Session, an
 	}
 	testing.expectf(t, saw_motion, "reduced motion frame among %v", frames)
 	testing.expectf(t, saw_still, "full-size still after settling among %v", frames)
+	// The page settles: one motion frame, the still, at most one stray frame;
+	// never a loop of stills.
+	testing.expectf(t, len(frames) <= 3, "static page settles, got %d frames: %v", len(frames), frames)
+	if len(frames) > 0 do testing.expectf(t, frames[len(frames) - 1].width > motion_w, "the still stays the last frame: %v", frames)
 	for f in frames do log.infof("static page frame %d: %dx%d", f.seq, f.width, f.height)
 
 	sync.mutex_lock(&browser_mu)
@@ -378,4 +403,39 @@ browser_frames_test_real_chromium :: proc(t: ^testing.T, s: ^Browser_Session, an
 	time.sleep(100 * time.Millisecond)
 	frames = frames_test_view(s, 500 * time.Millisecond)
 	testing.expectf(t, len(frames) == 0, "no frames after detach, got %d", len(frames))
+}
+
+@(private = "file")
+frames_test_base64 :: proc(s: string) -> []byte {
+	data := make([]byte, len(s), runtime.heap_allocator())
+	copy(data, s)
+	return data
+}
+
+// Chromium frames stay base64 until sent: a replaced frame is never decoded,
+// the sent one arrives decoded, and an undecodable one is dropped (its
+// Chromium frame acked) without using a frame_seq.
+@(test)
+test_browser_pacer_decodes_base64_frames_when_sent :: proc(t: ^testing.T) {
+	defer frames_test_reset()
+	p: Browser_Pacer
+	defer browser_pacer_destroy(&p)
+	browser_pacer_attach(&p, 0, 0)
+	t0 := time.tick_now()
+	testing.expect_value(t, browser_pacer_offer(&p, frames_test_base64("not base64 !!"), 21, is_base64 = true), 0)
+	testing.expect(t, p.pending_base64)
+	testing.expect(t, !browser_pacer_send(&p, FRAMES_TEST_SESSION, nil, t0, frames_test_send))
+	testing.expect(t, p.sent_seq == 0 && p.pending == nil && len(frames_test_pieces) == 0, "undecodable frame dropped")
+	testing.expect(t, len(p.cdp_acks) == 1 && p.cdp_acks[0] == 21)
+
+	testing.expect_value(t, browser_pacer_offer(&p, frames_test_base64("b2xk"), 22, is_base64 = true), 0) // "old"
+	testing.expect_value(t, browser_pacer_offer(&p, frames_test_base64("anBlZw=="), 23, is_base64 = true), 22) // "jpeg"
+	_ = browser_pacer_send(&p, FRAMES_TEST_SESSION, nil, t0, frames_test_send)
+	testing.expect(t, len(frames_test_pieces) == 1 && string(frames_test_pieces[0].data) == "jpeg" && p.sent_seq == 1, "newest frame sent decoded")
+
+	// The size cap applies to the decoded size.
+	big := make([]byte, (contracts.BROWSER_MAX_FRAME_BYTES / 3 + 1) * 4, runtime.heap_allocator())
+	for &b in big do b = 'A'
+	testing.expect_value(t, browser_pacer_offer(&p, big, 24, is_base64 = true), 24)
+	testing.expect_value(t, p.stats.oversize, u64(1))
 }

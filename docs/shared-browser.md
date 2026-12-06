@@ -135,12 +135,18 @@ one is acknowledged (`BROWSER_MAX_FRAMES_IN_FLIGHT` is 1) and at least 33 ms
 after the last one, so a viewer that keeps up sees up to 30 fps and a slow one
 gets fewer frames. Only the newest captured frame waits to be sent; older ones
 are replaced. There is no bytes-per-second cap; one frame is at most
-`BROWSER_MAX_FRAME_BYTES`. An ack missing for a second counts the frame as
+`BROWSER_MAX_FRAME_BYTES` and larger frames are dropped. A frame whose CDP
+message exceeds `STREAM_MAX_CDP_MESSAGE_BYTES` (a JPEG over about 1.45 MB)
+still ends the session with `source_error`, because the CDP reader cannot yet
+skip an oversize message. An ack missing for a second counts the frame as
 lost, so a dropped ack never stalls the session.
 
 While the page scrolls or moves, frames use reduced size and JPEG quality.
 When no new frame has arrived for 300 ms, the bridge captures one
-full-quality still. Frame size follows the viewport in `browser_attach`.
+full-quality still. Capturing it can make Chromium emit a frame of the
+unchanged page; up to three such frames with the same view within a second
+are treated as echoes of the still (not sent, and they do not trigger another
+still), so a settled page stays quiet. Frame size follows the viewport in `browser_attach`.
 
 The Hub reassembles frames and gives each viewer a queue of at most two
 frames, dropping the oldest, so a slow viewer never builds a backlog. A frame

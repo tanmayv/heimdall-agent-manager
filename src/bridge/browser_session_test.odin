@@ -427,12 +427,19 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+// The browser's page count, or -1 when it cannot be read. The CDP helpers use
+// sub-second timeouts, which a busy browser (a page loading, a screencast)
+// can miss, so the count is read up to three times.
 browser_test_page_count :: proc(profile: string, port: u16) -> int {
-	conn, identity := stream_cdp_verified(port, profile)
-	if identity != .Verified do return -1
-	defer httpc.websocket_close(&conn)
-	tabs, ok := stream_cdp_tabs(&conn)
-	return len(tabs) if ok else -1
+	for attempt in 0..<3 {
+		if attempt > 0 do time.sleep(200 * time.Millisecond)
+		conn, identity := stream_cdp_verified(port, profile)
+		if identity != .Verified do continue
+		tabs, ok := stream_cdp_tabs(&conn)
+		httpc.websocket_close(&conn)
+		if ok do return len(tabs)
+	}
+	return -1
 }
 
 // A session that fails after its tab exists must close the tab. An event

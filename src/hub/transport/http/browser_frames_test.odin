@@ -1,8 +1,10 @@
 package http
 
+import "base:runtime"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
+import browser "odin_test:hub/service/browser"
 import bridge_runtime "odin_test:hub/service/bridge_runtime"
 import project "odin_test:hub/service/project"
 
@@ -78,4 +80,13 @@ test_browser_frames_relay_between_bridge_and_viewers :: proc(t: ^testing.T) {
 	browser_bridge_text(&h, BROWSER_TEST_BRIDGE, gen, string(announce))
 	browser_bridge_disconnected(&h, BROWSER_TEST_BRIDGE, gen)
 	testing.expect(t, !browser_viewer_join(&h, "alice", BROWSER_TEST_SESSION, "v3", 0, 0), "pruned with its bridge connection")
+
+	// A session whose bridge connection is gone: the attach cannot be sent,
+	// so the join is rolled back and a retry is not refused as a duplicate.
+	{
+		context.allocator = runtime.heap_allocator() // Relays are heap-owned, as in browser_bridge_text.
+		_ = browser.announce(&h.browser_frames, BROWSER_TEST_SESSION, "alice", BROWSER_TEST_BRIDGE, gen + 7)
+	}
+	testing.expect(t, !browser_viewer_join(&h, "alice", BROWSER_TEST_SESSION, "v4", 0, 0), "attach not sent")
+	testing.expect_value(t, len(h.browser_frames.relays[BROWSER_TEST_SESSION].viewers), 0)
 }

@@ -32,8 +32,11 @@ BROWSER_MAX_SESSIONS_PER_BRIDGE :: 8
 BROWSER_MAX_FRAMES_IN_FLIGHT :: 1
 BROWSER_MAX_FPS :: 30
 BROWSER_MIN_FRAME_INTERVAL_MS :: 1000 / BROWSER_MAX_FPS
-// One encoded frame. Larger frames are dropped. The base64 form must fit one
-// CDP message the bridge buffers.
+// One encoded frame. The Hub drops larger frames, and so does the bridge when
+// the frame's CDP message fits STREAM_MAX_CDP_MESSAGE_BYTES (the assert
+// below). A CDP message over that cap (a raw JPEG over about 1.45 MB) fails
+// the CDP read and ends the session with source_error until the reader can
+// skip oversize messages.
 BROWSER_MAX_FRAME_BYTES :: 1_400_000
 #assert(BROWSER_MAX_FRAME_BYTES / 3 * 4 + 64 * 1024 <= STREAM_MAX_CDP_MESSAGE_BYTES)
 // Tab window size, and the frame size when a viewer reports none.

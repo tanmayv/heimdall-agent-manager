@@ -87,6 +87,8 @@ browser_frames_destroy :: proc(h: ^Bridge_Handlers) {
 
 // A viewer of owner's session connected (or became visible) with its viewport
 // in device pixels (0 for the default). Sends browser_attach to the bridge.
+// When that send fails the join is rolled back, so the caller may retry with
+// the same viewer id.
 browser_viewer_join :: proc(h: ^Bridge_Handlers, owner, session_id, viewer: string, max_width, max_height: int) -> bool {
 	context.allocator = runtime.heap_allocator()
 	sync.lock(&h.browser_frames.mu)
@@ -99,7 +101,12 @@ browser_viewer_join :: proc(h: ^Bridge_Handlers, owner, session_id, viewer: stri
 	sync.unlock(&h.browser_frames.mu)
 	// Relay strings stay under the lock: use the caller's copies.
 	attach.session_id = session_id
-	return joined && browser_send_to_bridge(h, bridge, generation, attach)
+	if !joined do return false
+	if browser_send_to_bridge(h, bridge, generation, attach) do return true
+	sync.lock(&h.browser_frames.mu)
+	if r := browser.lookup_owner(&h.browser_frames, session_id, owner); r != nil do _, _ = browser.viewer_leave(r, viewer)
+	sync.unlock(&h.browser_frames.mu)
+	return false
 }
 
 // A viewer disconnected or was hidden. The last one sends browser_detach;

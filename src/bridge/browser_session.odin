@@ -2,7 +2,6 @@ package main
 
 import "base:runtime"
 
-import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -795,7 +794,7 @@ browser_worker_frames :: proc(w: ^Browser_Worker) -> bool {
 		if !browser_worker_cdp_ack(w, cdp) do return false
 	}
 	if w.screencasting && w.still_request == 0 && browser_still_due(w.motion, time.tick_now()) {
-		w.motion.still_taken = true
+		browser_motion_still(&w.motion, time.tick_now())
 		w.still_request = browser_next_id(w)
 		clip := browser_still_clip(w.motion.view, w.frame_width, w.frame_height)
 		if !stream_cdp_command(w.conn, w.still_request, w.cdp_session, "Page.captureScreenshot",
@@ -814,11 +813,9 @@ browser_worker_cdp_ack :: proc(w: ^Browser_Worker, cdp: int) -> bool {
 
 @(private = "file")
 browser_worker_offer :: proc(w: ^Browser_Worker, encoded: string, cdp: int) -> (ack_now: int) {
-	data, err := base64.decode(encoded, allocator = runtime.heap_allocator())
-	if err != nil {
-		delete(data, runtime.heap_allocator())
-		return cdp
-	}
+	if encoded == "" do return cdp
+	data := make([]byte, len(encoded), runtime.heap_allocator())
+	copy(data, encoded) // Decoded by the pacer only if the frame is sent.
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	// A frame from before the latest attach/detach belongs to an old screencast.
@@ -826,7 +823,7 @@ browser_worker_offer :: proc(w: ^Browser_Worker, encoded: string, cdp: int) -> (
 		delete(data, runtime.heap_allocator())
 		return cdp
 	}
-	return browser_pacer_offer(&w.session.pacer, data, cdp)
+	return browser_pacer_offer(&w.session.pacer, data, cdp, is_base64 = true)
 }
 
 // A screencast frame: the page moved. Returns false on transport failure.
@@ -835,7 +832,9 @@ browser_worker_screencast_frame :: proc(w: ^Browser_Worker, message: Browser_CDP
 	if message.sessionId != w.cdp_session do return true
 	cdp, _ := message.params["sessionId"].(json.Integer)
 	if !w.screencasting do return browser_worker_cdp_ack(w, int(cdp))
-	browser_motion_frame(&w.motion, browser_frame_view(message.params), time.tick_now())
+	if !browser_motion_frame(&w.motion, browser_frame_view(message.params), time.tick_now()) {
+		return browser_worker_cdp_ack(w, int(cdp)) // An echo of the still: keep showing the still.
+	}
 	encoded, _ := message.params["data"].(json.String)
 	return browser_worker_cdp_ack(w, browser_worker_offer(w, string(encoded), int(cdp)))
 }

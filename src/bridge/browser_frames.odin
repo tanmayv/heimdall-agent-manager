@@ -2,6 +2,7 @@ package main
 
 import "base:runtime"
 
+import "core:encoding/base64"
 import "core:encoding/json"
 import "core:time"
 import contracts "odin_test:contracts"
@@ -26,6 +27,12 @@ BROWSER_SETTLE :: 300 * time.Millisecond
 BROWSER_MOTION_QUALITY :: 55
 BROWSER_MOTION_SCALE_PERCENT :: 75
 BROWSER_STILL_QUALITY :: 85
+// Capturing a still can make Chromium emit a screencast frame of the
+// unchanged page. Up to this many frames with the same view, within this long
+// after the still, are echoes: they neither replace the still nor re-arm it,
+// so a settled page stays settled.
+BROWSER_STILL_ECHOES :: 3
+BROWSER_STILL_ECHO_WINDOW :: 1 * time.Second
 // Pieces sent per hub-loop turn, so a large frame does not hold up other traffic.
 BROWSER_PIECES_PER_DRAIN :: 16
 
@@ -37,6 +44,7 @@ Browser_Pacer :: struct {
 	sent_seq, acked_seq: i64,
 	last_sent: time.Tick,
 	pending: []byte, // Newest frame not yet sent.
+	pending_base64: bool, // pending is still base64 (decoded only when sent).
 	pending_cdp: int, // Chromium frame to ack once pending is sent or dropped; 0 for a still.
 	sending: []byte, // Frame being split into pieces.
 	sending_seq: i64,
@@ -61,7 +69,7 @@ browser_pacer_drop_frames :: proc(p: ^Browser_Pacer) {
 	browser_pacer_queue_cdp_ack(p, p.pending_cdp)
 	delete(p.pending, runtime.heap_allocator())
 	delete(p.sending, runtime.heap_allocator())
-	p.pending, p.pending_cdp, p.sending, p.piece = nil, 0, nil, 0
+	p.pending, p.pending_cdp, p.pending_base64, p.sending, p.piece = nil, 0, false, nil, 0
 }
 
 browser_pacer_destroy :: proc(p: ^Browser_Pacer) {
@@ -94,11 +102,14 @@ browser_pacer_ack :: proc(p: ^Browser_Pacer, seq: i64) {
 	if seq > p.acked_seq && seq <= p.sent_seq do p.acked_seq = seq
 }
 
-// Takes ownership of data. Returns a Chromium frame the caller acks now: the
-// offered one when it is not kept, or the one it replaced.
-browser_pacer_offer :: proc(p: ^Browser_Pacer, data: []byte, cdp: int) -> (ack_now: int) {
-	if !p.attached || len(data) == 0 || len(data) > contracts.BROWSER_MAX_FRAME_BYTES {
-		if len(data) > contracts.BROWSER_MAX_FRAME_BYTES do p.stats.oversize += 1
+// Takes ownership of data (heap). Returns a Chromium frame the caller acks
+// now: the offered one when it is not kept, or the one it replaced. A base64
+// frame is decoded only when it is sent, so frames replaced by a newer one
+// before then (a viewer slower than Chromium) cost no decoding.
+browser_pacer_offer :: proc(p: ^Browser_Pacer, data: []byte, cdp: int, is_base64 := false) -> (ack_now: int) {
+	size := len(data) / 4 * 3 if is_base64 else len(data)
+	if !p.attached || len(data) == 0 || size > contracts.BROWSER_MAX_FRAME_BYTES {
+		if size > contracts.BROWSER_MAX_FRAME_BYTES do p.stats.oversize += 1
 		delete(data, runtime.heap_allocator())
 		return cdp
 	}
@@ -107,7 +118,7 @@ browser_pacer_offer :: proc(p: ^Browser_Pacer, data: []byte, cdp: int) -> (ack_n
 		ack_now = p.pending_cdp
 		delete(p.pending, runtime.heap_allocator())
 	}
-	p.pending, p.pending_cdp = data, cdp
+	p.pending, p.pending_cdp, p.pending_base64 = data, cdp, is_base64
 	p.stats.offered += 1
 	return
 }
@@ -135,10 +146,21 @@ browser_pacer_send :: proc(p: ^Browser_Pacer, session_id: string, conn: ^ws.Conn
 	send: Browser_Send_Binary) -> (more: bool) {
 	if p.sending == nil {
 		if !browser_pacer_ready(p, now) do return false
-		p.sent_seq += 1
-		p.sending, p.sending_seq, p.piece = p.pending, p.sent_seq, 0
+		frame := p.pending
+		if p.pending_base64 {
+			decoded, err := base64.decode(string(p.pending), allocator = runtime.heap_allocator())
+			delete(p.pending, runtime.heap_allocator())
+			frame = decoded
+			if err != nil || len(decoded) == 0 || len(decoded) > contracts.BROWSER_MAX_FRAME_BYTES {
+				delete(decoded, runtime.heap_allocator())
+				frame = nil
+			}
+		}
 		browser_pacer_queue_cdp_ack(p, p.pending_cdp)
-		p.pending, p.pending_cdp = nil, 0
+		p.pending, p.pending_cdp, p.pending_base64 = nil, 0, false
+		if frame == nil do return false // Undecodable: dropped, nothing sent.
+		p.sent_seq += 1
+		p.sending, p.sending_seq, p.piece = frame, p.sent_seq, 0
 		p.last_sent = now
 		p.stats.sent += 1
 	}
@@ -176,13 +198,29 @@ Browser_Frame_View :: struct {scroll_x, scroll_y, width, height: f64}
 Browser_Motion :: struct {
 	last_frame: time.Tick, // Last screencast frame; zero before the first.
 	still_taken: bool, // A still was captured since that frame.
+	still_at: time.Tick,
+	echoes: int, // Frames absorbed as echoes of that still.
 	view: Browser_Frame_View,
 }
 
-browser_motion_frame :: proc(m: ^Browser_Motion, view: Browser_Frame_View, now: time.Tick) {
+// A screencast frame arrived. Returns false for an echo of the last still
+// (same view, shortly after it): the caller drops the frame and the page
+// counts as still settled. Any other frame is motion and re-arms the still.
+browser_motion_frame :: proc(m: ^Browser_Motion, view: Browser_Frame_View, now: time.Tick) -> (motion: bool) {
+	same_view := view.width <= 0 || view.height <= 0 || view == m.view
+	if m.still_taken && same_view && m.echoes < BROWSER_STILL_ECHOES && time.tick_diff(m.still_at, now) < BROWSER_STILL_ECHO_WINDOW {
+		m.echoes += 1
+		return false
+	}
 	m.last_frame = now
 	m.still_taken = false
 	if view.width > 0 && view.height > 0 do m.view = view
+	return true
+}
+
+// The worker starts capturing a still.
+browser_motion_still :: proc(m: ^Browser_Motion, now: time.Tick) {
+	m.still_taken, m.still_at, m.echoes = true, now, 0
 }
 
 // A still is due once the page has produced no frame for BROWSER_SETTLE.
