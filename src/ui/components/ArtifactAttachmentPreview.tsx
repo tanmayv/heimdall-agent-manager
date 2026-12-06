@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { VaultText, useDecryptedText } from './vault/VaultText';
-import { Icon } from '@ui';
 import { selectIsVaultUnlocked } from '../store/vaultSlice';
 import { containsVaultArmored, getActiveVaultKey } from '../utils/vaultContent';
 import { openArtifactContentBlob, safeArtifactAltText, type ArtifactLockReason } from '../utils/artifactContentVault';
 import { isAudioArtifact } from '../utils/audioArtifact';
-import { ArtifactAudioPreview } from './ArtifactAudioPreview';
+import { isVideoArtifact } from '../utils/videoArtifact';
+import { ArtifactAudioPreview, ArtifactVideoPreview } from './ArtifactAudioPreview';
 
 export type ArtifactPreviewMeta = {
   artifact_id?: string;
@@ -242,23 +242,23 @@ export function ArtifactAttachmentPreview({
     return <ArtifactAudioPreview artifactId={id} meta={preview.meta} session={session} debugId={debugId} href={target} label={label} />;
   }
 
+  if (isVideoArtifact(preview.meta)) {
+    return <ArtifactVideoPreview artifactId={id} meta={preview.meta} session={session} debugId={debugId} href={target} label={label} />;
+  }
+
   if (preview.isImage) {
+    // The picture itself at its own shape, rounded, opening the artifact; the name is its
+    // alt text and tooltip. A placeholder holds room while it loads; the list keeps the
+    // reader's place when the picture replaces it (ChatMessageList REQ-SCROLL-3/4).
     return (
-      <a data-debug-id={`${debugId}-link`} href={target} className="group block min-w-0 max-w-[min(320px,100%)] overflow-hidden rounded-xl border border-subtle bg-surface text-left hover:border-accent/40 hover:bg-surface-raised">
-        {/* cdl_chat_scroll_fix §2.4.3: a reserved box (the image's full max height), so a
-            lazy image loading late never changes the chat's layout. */}
-        <div className="grid h-56 place-items-center overflow-hidden bg-surface-raised">
-          {preview.contentUrl ? (
-            <img data-debug-id={`${debugId}-image`} src={preview.contentUrl} alt={altText} loading="lazy" className="max-h-56 w-full object-contain" />
-          ) : (
-            <div className="px-3 py-8 text-xs text-faint">{artifactPreviewStatusText(preview)}</div>
-          )}
-        </div>
-        <div className="flex items-center gap-2 px-2.5 py-1.5 text-caption text-muted">
-          <Icon name="file" size={12} className="text-accent" />
-          <span className="min-w-0 flex-1 truncate"><VaultText value={label} fallback={id} /></span>
-          <span className="text-faint group-hover:text-accent">Open</span>
-        </div>
+      <a data-debug-id={`${debugId}-link`} href={target} title={altText}
+        className="block w-fit max-w-[min(360px,100%)] min-w-0 rounded-xl focus-visible:outline-none focus-visible:shadow-focus">
+        {preview.contentUrl ? (
+          <img data-debug-id={`${debugId}-image`} src={preview.contentUrl} alt={altText} loading="lazy"
+            className="block max-h-80 w-auto max-w-full rounded-xl border border-subtle object-contain transition-opacity hover:opacity-90" />
+        ) : (
+          <span className="grid h-40 w-[min(360px,100%)] place-items-center rounded-xl bg-neutral-soft px-3 text-xs text-faint">{artifactPreviewStatusText(preview)}</span>
+        )}
       </a>
     );
   }

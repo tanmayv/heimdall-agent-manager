@@ -424,7 +424,7 @@ test('transcript: an audio artifact renders the inline player from fetched (decr
     assert.deepEqual(requests, ['/api/v1/artifacts/art_v', '/api/v1/artifacts/art_v/content']);
     assert.match(q<HTMLAudioElement>(container, 't-audio-player-audio')!.getAttribute('src') || '', /^blob:/);
     assert.equal(q<HTMLButtonElement>(container, 't-audio-player-toggle')!.disabled, false);
-    assert.equal(q(container, 't-link')!.getAttribute('href'), '#/library/artifacts/art_v');
+    assert.equal(q(container, 't-link'), null, 'a playable clip is just the player');
   } finally {
     globalThis.fetch = realFetch;
   }
