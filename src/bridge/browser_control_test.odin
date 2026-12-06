@@ -852,6 +852,11 @@ test_browser_proxy_real_chromium :: proc(t: ^testing.T) {
 	testing.expect(t, stream_cdp_command(&conn, 7, cdp_session, "Runtime.evaluate", struct {expression: string}{"document.title = 'Page A'"}))
 	raw, got = real_proxy_reply(&conn, 7)
 	testing.expect(t, got && real_proxy_ok(raw), raw)
+	// The page itself gets the default size, not the window (which also holds
+	// Chromium's frame and was 1280x600 inside).
+	testing.expect(t, stream_cdp_command(&conn, 8, cdp_session, "Runtime.evaluate", struct {expression: string, returnByValue: bool}{"innerWidth + 'x' + innerHeight", true}))
+	raw, got = real_proxy_reply(&conn, 8)
+	testing.expect(t, got && strings.contains(raw, fmt.tprintf(`"value":"%dx%d"`, contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT)), raw)
 
 	// A person takes control: agent input and navigation are refused, reads pass.
 	testing.expect(t, control_test_control("viewer", "v1", "take"))

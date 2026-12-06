@@ -234,7 +234,7 @@ Browser_CDP_Message :: struct {
 	method, sessionId: string,
 	result: struct {
 		targetId, sessionId, errorText: string,
-		currentIndex: int,
+		currentIndex, windowId: int,
 		entries: []Browser_History_Entry,
 		cssLayoutViewport: struct {clientWidth, clientHeight: f64},
 	},
@@ -749,6 +749,33 @@ browser_worker_wait :: proc(w: ^Browser_Worker, id: int, buf: ^[dynamic]byte) ->
 	return browser_cdp_wait_reply(w.conn, id, buf)
 }
 
+// Target.createTarget sizes the new window's outer bounds, so the page got less
+// than the requested height (1280x600 in headless Chromium). Size the window's
+// content area to the default instead. Best effort: a browser that refuses
+// (older Chromium has no Browser.setContentsSize) keeps the smaller page, which
+// input and the agent cursor handle through the layout metrics. False only when
+// the connection fails.
+@(private = "file")
+browser_worker_size_contents :: proc(w: ^Browser_Worker, buf: ^[dynamic]byte) -> bool {
+	id := browser_next_id(w)
+	if !stream_cdp_command(w.conn, id, "", "Browser.getWindowForTarget", struct {targetId: string}{w.target}) do return false
+	window, window_ok := browser_worker_wait(w, id, buf)
+	if !window_ok {
+		if window.id != id do return false
+		fmt.eprintfln("bridge browser: no window for the new tab (%s); keeping its size", window.error.message)
+		return true
+	}
+	id = browser_next_id(w)
+	if !stream_cdp_command(w.conn, id, "", "Browser.setContentsSize",
+		struct {windowId, width, height: int}{window.result.windowId, contracts.BROWSER_DEFAULT_WIDTH, contracts.BROWSER_DEFAULT_HEIGHT}) { return false }
+	sized, sized_ok := browser_worker_wait(w, id, buf)
+	if !sized_ok {
+		if sized.id != id do return false
+		fmt.eprintfln("bridge browser: could not size the new tab (%s); keeping its size", sized.error.message)
+	}
+	return true
+}
+
 // A session that ends for any reason other than its tab closing must not
 // leave the tab behind: nothing in Heimdall would own it any more. Close it on
 // the session connection, or on a fresh verified one when that is broken (a
@@ -1108,6 +1135,7 @@ browser_session_worker :: proc(data: rawptr) {
 		sync.mutex_lock(&browser_mu)
 		s.target = browser_clone(w.target) // The CDP proxy maps agent commands to sessions by target.
 		sync.mutex_unlock(&browser_mu)
+		if !browser_worker_size_contents(&w, &buf) do return
 	}
 	id = browser_next_id(&w)
 	if !stream_cdp_command(w.conn, id, "", "Target.attachToTarget", struct {targetId: string, flatten: bool}{w.target, true}) do return
