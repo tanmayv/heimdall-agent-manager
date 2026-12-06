@@ -358,7 +358,7 @@ bridge_agent_search_rpc_via :: proc(request_id, params: string, rec: Bridge_Loca
 		plan.filter.chains_only = !snapshot.recall_ready
 		plan.filter.offset = cursor.offset
 		hits, found := recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit+1,
-			vector, time.unix(cursor.rank_time, 0), recall_query_closeness(object), timing = timing)
+			vector, time.unix(cursor.rank_time, 0), recall_query_closeness(object), timing = timing, page = plan.limit)
 		defer task_chain_search_hits_destroy(hits)
 		if !found do return bridge_local_response_error(request_id, "search_unavailable", "Bridge search index could not be queried")
 		render_start := recall_timing_start(timing)

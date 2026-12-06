@@ -136,6 +136,8 @@ recall_topic_page_cap :: proc(page: int) -> int {
 //   - With collapse_comments (agent.recall bundles), a comment whose parent
 //     task is also a candidate credits that task with its score and gives up
 //     its slot; otherwise only the best comment of each task keeps a slot.
+//     Exact-tier comments (copied citation or literal phrase) always keep
+//     their own slot and tier.
 //     Search listings keep every comment so paging can reach them.
 //   - Each page of `page` slots holds at most recall_topic_page_cap topic
 //     sections. Overflow topics move to the next page with room, ahead of
@@ -186,6 +188,10 @@ recall_collapse_comments :: proc(ranked: []Recall_Scored_Hit) -> []Recall_Scored
 	for r, i in ranked {
 		keep[i] = true
 		if r.row.hit.kind != "comment" || r.row.hit.task_id == "" do continue
+		if r.row.exact != 0 {
+			comment_seen[r.row.hit.task_id] = true
+			continue
+		}
 		if at, ok := task_at[r.row.hit.task_id]; ok {
 			if r.score > ranked[at].score {
 				ranked[at].score = r.score
@@ -242,7 +248,7 @@ recall_rank :: proc(exact, lexical, semantic: []Task_Chain_Search_Hit,
 recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filter: Task_Chain_Search_Filter,
 	limit: int, vector: Recall_Query_Vector, now: time.Time, scope: Recall_Closeness,
 	min_score: f64 = 0, excluded_ids: map[string]struct{} = nil, timing: ^Recall_Timing = nil,
-	delivery: ^Recall_Delivery_Trace = nil, focus := "", collapse_comments := false) -> ([]Task_Chain_Search_Hit, bool) {
+	delivery: ^Recall_Delivery_Trace = nil, focus := "", collapse_comments := false, page := 0) -> ([]Task_Chain_Search_Hit, bool) {
 	arm_filter := filter
 	arm_filter.offset = 0
 	depth := RECALL_ARM_DEPTH
@@ -332,7 +338,8 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		}
 		ranked = ranked[:n]
 	}
-	if delivery == nil do ranked = recall_shape_page(ranked, limit, collapse_comments)
+	// page is the client's page size when limit over-fetches a has-more probe.
+	if delivery == nil do ranked = recall_shape_page(ranked, page if page > 0 else limit, collapse_comments)
 	lo := clamp(filter.offset, 0, len(ranked))
 	if delivery != nil do delivery.limit = max(0, len(ranked)-lo-limit)
 	out := make([]Task_Chain_Search_Hit, min(limit, len(ranked)-lo), runtime.default_allocator())

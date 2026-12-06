@@ -343,4 +343,71 @@ recall_page_caps_topics_and_credits_comments_to_their_task :: proc(t: ^testing.T
 	testing.expect_value(t, collapsed[0].score, 0.8)
 	testing.expect_value(t, collapsed[1].row.hit.id, "task_mid")
 	testing.expect_value(t, collapsed[2].row.hit.id, "cmt_2")
+
+	// An exact-tier comment (citation or copied phrase) is never folded,
+	// even when its parent task is a candidate, and keeps the exact tier.
+	exact_comment := recall_test_scored("cmt_exact", "comment", 0.1, task_id = "task_parent")
+	exact_comment.row.exact = 1
+	exact_comment.row.hit.score = 3
+	cited := []Recall_Scored_Hit{
+		exact_comment,
+		recall_test_scored("task_parent", "task", 0.7, task_id = "task_parent"),
+		recall_test_scored("cmt_sibling", "comment", 0.6, task_id = "task_parent"),
+		recall_test_scored("task_other", "task", 0.5, task_id = "task_other"),
+	}
+	kept := recall_shape_page(cited, 10, collapse_comments = true)
+	if !testing.expect_value(t, len(kept), 3) do return
+	testing.expect_value(t, kept[0].row.hit.id, "cmt_exact")
+	testing.expect_value(t, kept[1].row.hit.id, "task_parent")
+	testing.expect_value(t, kept[1].score, 0.7)
+	testing.expect_value(t, kept[2].row.hit.id, "task_other")
+}
+
+@(test)
+recall_search_topic_cap_follows_the_client_page :: proc(t: ^testing.T) {
+	// agent.search over-fetches limit+1 to probe for more, so it shapes with
+	// page = limit. Reviewer scenario: 8 strong tasks, 10 topics, weaker tasks.
+	scenario :: proc() -> []Recall_Scored_Hit {
+		rows := make([dynamic]Recall_Scored_Hit, context.temp_allocator)
+		for i in 0..<8 do append(&rows, recall_test_scored(fmt.tprintf("task_a%d", i), "task", 0.9 - f64(i)*0.01))
+		for i in 0..<10 do append(&rows, recall_test_scored(fmt.tprintf("ktop_%d:section:1", i), "topic-section", 0.7 - f64(i)*0.01))
+		for i in 0..<20 do append(&rows, recall_test_scored(fmt.tprintf("task_z%02d", i), "task", 0.5 - f64(i)*0.01))
+		return rows[:]
+	}
+	worst_page :: proc(shaped: []Recall_Scored_Hit, limit: int) -> (worst: int) {
+		for lo := 0; lo < len(shaped); lo += limit {
+			n := 0
+			for r in shaped[lo:min(lo+limit, len(shaped))] do if r.row.hit.kind == "topic-section" do n += 1
+			worst = max(worst, n)
+		}
+		return
+	}
+	limit := 10
+	// Shaping on the over-fetch size misaligns the cap with the client's pages.
+	testing.expect(t, worst_page(recall_shape_page(scenario(), limit + 1), limit) > recall_topic_page_cap(limit))
+	shaped := recall_shape_page(scenario(), limit)
+	testing.expect_value(t, worst_page(shaped, limit), recall_topic_page_cap(limit))
+	testing.expect_value(t, len(shaped), 38)
+	testing.expect_value(t, shaped[8].row.hit.kind, "topic-section")
+	testing.expect_value(t, shaped[10].row.hit.kind, "topic-section")
+
+	// End to end through the index: search-style paging never repeats a hit.
+	index, opened := task_chain_search_index_open()
+	if !testing.expect(t, opened) do return
+	defer task_chain_search_index_close(&index)
+	for i in 0..<25 {
+		if !testing.expect(t, task_chain_search_index_upsert(&index, {kind = "task", id = fmt.tprintf("task_%02d", i),
+			owner_user_id = "owner", title = "lantern", source_revision = i64(i+1)})) { return }
+	}
+	seen := make(map[string]bool, context.temp_allocator)
+	for offset := 0; offset < 30; offset += limit {
+		hits, ok := recall_hybrid_query(&index, "lantern", {owner = "owner", offset = offset}, limit + 1, {}, time.unix(1700000000, 0), {}, page = limit)
+		if !testing.expect(t, ok) { task_chain_search_hits_destroy(hits); return }
+		for h in hits[:min(limit, len(hits))] {
+			testing.expect(t, !seen[h.id])
+			seen[strings.clone(h.id, context.temp_allocator)] = true
+		}
+		task_chain_search_hits_destroy(hits)
+	}
+	testing.expect_value(t, len(seen), 25)
 }
