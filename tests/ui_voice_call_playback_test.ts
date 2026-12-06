@@ -391,7 +391,7 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   const first = 'Build is green.';
   f.acknowledge('first');
   f.observe(first + ' ', ['first'], { messageId: 'reply-first', turnId: 'acp:first:s0', revision: 1, segmentComplete: true });
-  f.observe(first + ' Check the logs.', ['first'], { messageId: 'reply-second', final: true });
+  f.observe(first + ' ' + first + ' Check the logs.', ['first'], { messageId: 'reply-second', final: true });
   await setImmediate();
   const { turn_id, turn_seq } = f.tts()[0];
   const play = (segment_id: string, text: string, audio = true) => {
@@ -415,8 +415,7 @@ test('voice message progress follows the audio cursor and retires interrupted tu
   assert.equal(f.manager.snapshot(), call, 'progress does not rerender other call consumers');
   assert.ok(notifications.includes(1));
   const replacement = await f.manager.typed('chat');
-  // The reply text holds the sentence once (the durable final adds only the suffix), so the repeated relay chunk cannot advance past it.
-  assert.equal(replacement?.heard_until, first.length, 'existing interrupt metadata is unchanged');
+  assert.equal(replacement?.heard_until, (first + ' ' + first).length, 'existing interrupt metadata is unchanged');
   assert.equal(current(), undefined);
 
   f.manager.register('chat', replacement!, 'second');
