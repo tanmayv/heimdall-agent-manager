@@ -138,7 +138,8 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		plan.filter.conversation = audience.conversation_id
 		plan.filter.include_archived = bool(object["include_archived"].(json.Boolean) or_else false)
 		found: bool
-		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object), timing = timing)
+		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object),
+			timing = timing, collapse_comments = true)
 		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil
 	}
 	if capture != nil && !state.vault_locked && state.index.recall_ready && initial_generation == state.vault_generation {

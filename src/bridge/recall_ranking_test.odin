@@ -264,3 +264,83 @@ recall_batch_cannot_publish_replaced_or_armored_documents :: proc(t: ^testing.T)
 	testing.expect_value(t, batch.encoded, 0)
 	testing.expect_value(t, batch.size, 0)
 }
+
+recall_test_scored :: proc(id, kind: string, score: f64, task_id := "") -> Recall_Scored_Hit {
+	return {row = {hit = {id = id, kind = kind, task_id = task_id}, lexical = 1}, score = score}
+}
+
+@(test)
+recall_lower_scored_topic_cannot_precede_higher_scored_task :: proc(t: ^testing.T) {
+	now := time.unix(1700000000, 0)
+	// The real-chain failure: a topic with one weak lexical match was listed
+	// ahead of a task that both arms ranked first.
+	topic := Task_Chain_Search_Hit{rowid = 1, id = "ktop_a:section:1", kind = "topic-section", score = 1}
+	task := Task_Chain_Search_Hit{rowid = 2, id = "task_b", kind = "task", task_id = "task_b", score = 1}
+	filler := [4]Task_Chain_Search_Hit{
+		{rowid = 3, id = "c3", kind = "task-chain", score = 1}, {rowid = 4, id = "c4", kind = "task-chain", score = 1},
+		{rowid = 5, id = "c5", kind = "task-chain", score = 1}, {rowid = 6, id = "c6", kind = "task-chain", score = 1},
+	}
+	lexical := []Task_Chain_Search_Hit{task, filler[0], filler[1], filler[2], filler[3], topic}
+	semantic := []Task_Chain_Search_Hit{task}
+	rows := recall_rank(nil, lexical, semantic, now, {})
+	if !testing.expect_value(t, len(rows), 6) do return
+	testing.expect_value(t, rows[0].row.hit.id, "task_b")
+	for i in 1..<len(rows) do testing.expect(t, rows[i-1].score >= rows[i].score)
+	topic_at := -1
+	for r, i in rows do if r.row.hit.kind == "topic-section" do topic_at = i
+	testing.expect_value(t, topic_at, 5)
+
+	// Message-time hints keep their topic-first tier.
+	hint := recall_rank(nil, lexical, semantic, now, {}, delivery = true)
+	if testing.expect_value(t, len(hint), 6) do testing.expect_value(t, hint[0].row.hit.kind, "topic-section")
+}
+
+@(test)
+recall_page_caps_topics_and_credits_comments_to_their_task :: proc(t: ^testing.T) {
+	// Six strong topics cannot fill a ten-slot page: three stay, the rest
+	// move to the next page ahead of weaker hits.
+	rows := make([dynamic]Recall_Scored_Hit, context.temp_allocator)
+	for i in 0..<6 do append(&rows, recall_test_scored(fmt.tprintf("ktop_%d:section:1", i), "topic-section", 0.9 - f64(i)*0.01))
+	for i in 0..<12 do append(&rows, recall_test_scored(fmt.tprintf("task_%02d", i), "task", 0.5 - f64(i)*0.01))
+	shaped := recall_shape_page(rows[:], 10)
+	if !testing.expect_value(t, len(shaped), 18) do return
+	count :: proc(page: []Recall_Scored_Hit) -> (n: int) {
+		for r in page do if r.row.hit.kind == "topic-section" do n += 1
+		return
+	}
+	testing.expect_value(t, count(shaped[:10]), 3)
+	testing.expect_value(t, count(shaped[10:]), 3)
+	testing.expect_value(t, shaped[0].row.hit.id, "ktop_0:section:1")
+	testing.expect_value(t, shaped[3].row.hit.id, "task_00")
+	// The deferred topics lead the next page, still in score order.
+	testing.expect_value(t, shaped[10].row.hit.id, "ktop_3:section:1")
+	testing.expect_value(t, shaped[12].row.hit.id, "ktop_5:section:1")
+	seen := make(map[string]bool, context.temp_allocator)
+	for r in shaped {
+		testing.expect(t, !seen[r.row.hit.id])
+		seen[r.row.hit.id] = true
+	}
+
+	// With nothing else left, overflow topics still fill the page.
+	only := make([dynamic]Recall_Scored_Hit, context.temp_allocator)
+	for i in 0..<5 do append(&only, recall_test_scored(fmt.tprintf("ktop_%d:section:1", i), "topic-section", 0.9 - f64(i)*0.01))
+	testing.expect_value(t, len(recall_shape_page(only[:], 10)), 5)
+
+	// A comment credits its candidate parent task and gives up its slot;
+	// without a parent candidate only the best comment per task stays.
+	mixed := []Recall_Scored_Hit{
+		recall_test_scored("cmt_1", "comment", 0.8, task_id = "task_low"),
+		recall_test_scored("task_mid", "task", 0.6, task_id = "task_mid"),
+		recall_test_scored("cmt_2", "comment", 0.5, task_id = "task_orphan"),
+		recall_test_scored("cmt_3", "comment", 0.4, task_id = "task_orphan"),
+		recall_test_scored("task_low", "task", 0.2, task_id = "task_low"),
+	}
+	listed := recall_shape_page(mixed, 10)
+	testing.expect_value(t, len(listed), 5)
+	collapsed := recall_shape_page(mixed, 10, collapse_comments = true)
+	if !testing.expect_value(t, len(collapsed), 3) do return
+	testing.expect_value(t, collapsed[0].row.hit.id, "task_low")
+	testing.expect_value(t, collapsed[0].score, 0.8)
+	testing.expect_value(t, collapsed[1].row.hit.id, "task_mid")
+	testing.expect_value(t, collapsed[2].row.hit.id, "cmt_2")
+}
