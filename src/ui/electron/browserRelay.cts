@@ -64,6 +64,8 @@ function pageCommandRefusal(method: string, params: any): string {
   if (domain === 'Target' && !PAGE_TARGET_METHODS.has(method)) return `${method} is not available in a desktop browser tab`;
   if (domain === 'Target' && method === 'Target.getTargetInfo' && params?.targetId) return 'Target.getTargetInfo with a targetId is not available in a desktop browser tab';
   if (['Browser', 'SystemInfo', 'Tethering', 'Tracing'].includes(domain)) return `${method} is not available in a desktop browser tab`;
+  // Downloads are cancelled in the tab's partition; no client picks a folder.
+  if (method === 'Page.setDownloadBehavior') return `${method} is not available in a desktop browser tab`;
   if (method === 'Page.navigate' && !relayNavigationAllowed(params?.url)) return 'Only http(s) and about:blank can be opened in a desktop browser tab';
   return '';
 }

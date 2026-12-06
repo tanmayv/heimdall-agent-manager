@@ -452,10 +452,15 @@ wiring build on it.
   `persist:heimdall-browser`, sandboxed, with context isolation, no preload,
   no Node integration and no `<webview>`. Bounds are CSS pixels of the app page;
   the main process scales them by the page zoom. A view starts hidden until it
-  is positioned. At most 8 views are open; a reload or new document in the app
+  is positioned; bounds set while it is still being created apply once it
+  exists. A session's entry is registered before any await, so a second
+  `create` for the same id returns the first one's result, a `destroy` during
+  `create` makes that create close its view and fail, and pending creates
+  count toward the limit of 8 views. A reload or new document in the app
   window closes them all. URLs must be http(s) or `about:blank`; the partition
-  cancels `file:`, `chrome:` and other schemes, grants no permissions, and its
-  user agent drops the Electron and app tokens. Popups load in the same view.
+  cancels `file:`, `chrome:` and other schemes, grants no permissions, cancels
+  page-started downloads (no save dialog), and its user agent drops the
+  Electron and app tokens. Popups load in the same view.
 - **IPC.** The four channels (`heimdall-browser-view:create|set-bounds|destroy|relay`)
   are registered through `bridgeHandler`, so only the main window's own
   document on the trusted UI origin can call them.
@@ -473,8 +478,11 @@ wiring build on it.
   arrive through the view's own auto-attach. It refuses `Target.createTarget`
   and `closeTarget` (tabs are opened and closed from Heimdall),
   `attachToBrowserTarget`, and in page sessions every other `Target`
-  command, the `Browser`, `SystemInfo`, `Tethering` and `Tracing` domains and
-  `Page.navigate` to anything but http(s) or `about:blank`. When the last
+  command, the `Browser`, `SystemInfo`, `Tethering` and `Tracing` domains,
+  `Page.setDownloadBehavior`, and `Page.navigate` to anything but http(s) or
+  `about:blank`. `DOM.setFileInputFiles` (Playwright `setInputFiles`) stays
+  available: the token holder is a local process that can already read those
+  files. When the last
   client leaves a view, its debugger is detached and re-attached so no
   interception or emulation is left behind.
 - **Never the UI.** The app never opens `--remote-debugging-port` or a debugging

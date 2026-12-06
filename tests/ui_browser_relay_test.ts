@@ -195,6 +195,7 @@ test('relay lists and attaches only registered browser views, never the UI', asy
       ['Target.createTarget', { url: 'about:blank' }], ['Target.exposeDevToolsProtocol', { targetId: UI_TARGET }],
       ['Target.getTargetInfo', { targetId: UI_TARGET }], ['Browser.close', {}], ['Browser.getVersion', {}],
       ['Page.navigate', { url: 'file:///etc/passwd' }], ['Page.navigate', { url: 'chrome://settings' }],
+      ['Page.setDownloadBehavior', { behavior: 'allow', downloadPath: '/tmp' }],
     ] as const) {
       const refused = await client.send(method, params, sessionId);
       assert.ok(refused.error, `${method} should be refused in a page session`);
@@ -321,6 +322,8 @@ function fakeElectron() {
           webRequest: { onBeforeRequest: (fn: any) => { ses.requestFilter = fn; } },
           setPermissionRequestHandler: (fn: any) => { ses.permissionRequest = fn; },
           setPermissionCheckHandler: (fn: any) => { ses.permissionCheck = fn; },
+          handlers: {} as Record<string, Function>,
+          on: (name: string, fn: Function) => { ses.handlers[name] = fn; },
         };
         partitions.set(name, ses);
       }
@@ -328,6 +331,9 @@ function fakeElectron() {
     },
   };
   let nextTarget = 1;
+  // hold() keeps the next debugger attach unanswered until release().
+  const gate: any = { wait: Promise.resolve(), release: () => {} };
+  gate.hold = () => { gate.wait = new Promise<void>((resolve) => { gate.release = () => { gate.wait = Promise.resolve(); resolve(); }; }); };
   class WebContentsView {
     options: any; bounds: any = null; visible = true; webContents: any;
     constructor(options: any) {
@@ -341,7 +347,10 @@ function fakeElectron() {
       dbg.isAttached = () => dbg.attached;
       dbg.sendCommand = async (method: string, params: any, sessionId?: string) => {
         dbg.commands.push({ method, params, sessionId });
-        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId, type: 'page' } };
+        if (method === 'Target.getTargetInfo') {
+          await gate.wait;
+          return { targetInfo: { targetId, type: 'page' } };
+        }
         return {};
       };
       wc.debugger = dbg;
@@ -368,7 +377,7 @@ function fakeElectron() {
     addChildView: (view: any) => win.children.push(view),
     removeChildView: (view: any) => { win.children = win.children.filter((v: any) => v !== view); },
   };
-  return { session, WebContentsView, win, partitions, createdViews };
+  return { session, WebContentsView, win, partitions, createdViews, gate };
 }
 
 function installViews(electron = fakeElectron()) {
@@ -414,6 +423,9 @@ test('browser views: isolated partition, sandboxed, no preload or node', async (
     let granted: any; ses.permissionRequest(null, 'media', (g: boolean) => { granted = g; });
     assert.equal(granted, false);
     assert.equal(ses.permissionCheck(), false);
+    let prevented = false; let cancelled = false;
+    ses.handlers['will-download']({ preventDefault: () => { prevented = true; } }, { cancel: () => { cancelled = true; } });
+    assert.ok(prevented && cancelled, 'page-started downloads are cancelled, no save dialog');
 
     // Popups never open windows; allowed URLs load in the same tab.
     same(view.webContents.openHandler({ url: 'https://example.test/popup' }), { action: 'deny' });
@@ -497,6 +509,70 @@ test('browser views: input validation, limits, bounds and teardown', async () =>
     assert.equal(views.views.size, 0);
     assert.equal(views.relay.targets.size, 0);
     assert.ok(electron.createdViews.every((v: any) => v.webContents.closed));
+  } finally { await views.dispose(); }
+});
+
+test('browser views: overlapping creates for one session make one view and one target', async () => {
+  const { electron, handlers, views } = installViews();
+  const create = handlers.get('heimdall-browser-view:create')!;
+  try {
+    const [first, second] = await Promise.all([create('bs_dup', 'https://example.test/'), create('bs_dup', 'https://example.test/')]);
+    assert.equal(first.ok, true);
+    same(second, first);
+    assert.equal(electron.createdViews.length, 1);
+    assert.equal(electron.win.children.length, 1);
+    same([...views.relay.targets.keys()], [first.targetId]);
+    // After destroy nothing is left in the window or on the relay.
+    same(await handlers.get('heimdall-browser-view:destroy')!('bs_dup'), { ok: true });
+    assert.equal(electron.win.children.length, 0);
+    assert.equal(views.relay.targets.size, 0);
+    assert.ok(electron.createdViews[0].webContents.closed);
+    // Overlapping creates for different sessions cannot get past the limit.
+    const results = await Promise.all(Array.from({ length: 10 }, (_, i) => create(`bs_many_${i}`, 'https://example.test/')));
+    assert.equal(results.filter((r: any) => r.ok).length, 8);
+    assert.equal(views.relay.targets.size, 8);
+    assert.equal(electron.win.children.length, 8);
+  } finally { await views.dispose(); }
+});
+
+test('browser views: destroy while create is pending leaves no view and no target', async () => {
+  const { electron, handlers, views } = installViews();
+  const create = handlers.get('heimdall-browser-view:create')!;
+  const destroy = handlers.get('heimdall-browser-view:destroy')!;
+  try {
+    const pending = create('bs_race', 'https://example.test/');
+    same(destroy('bs_race'), { ok: true });
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(views.views.size, 0);
+    assert.equal(views.relay.targets.size, 0);
+    assert.equal(electron.win.children.length, 0);
+    assert.ok(electron.createdViews.every((v: any) => v.webContents.closed));
+
+    // Destroy after the view exists but before the debugger answers.
+    const before = electron.createdViews.length;
+    electron.gate.hold();
+    const slow = create('bs_race2', 'https://example.test/');
+    await tick();
+    const view = electron.createdViews.at(-1);
+    assert.equal(electron.createdViews.length, before + 1, 'view created, debugger not answered yet');
+    destroy('bs_race2');
+    electron.gate.release();
+    assert.equal((await slow).ok, false);
+    assert.equal(views.relay.targets.size, 0);
+    assert.equal(electron.win.children.length, 0);
+    assert.equal(view.webContents.closed, true);
+    assert.equal(view.webContents.debugger.isAttached(), false);
+
+    // The session id can be opened again afterwards; bounds set while it is
+    // pending apply when the view exists.
+    const again = create('bs_race', 'https://example.test/');
+    same(handlers.get('heimdall-browser-view:set-bounds')!('bs_race', { x: 1, y: 2, width: 30, height: 40 }, true), { ok: true });
+    assert.equal((await again).ok, true);
+    const reopened = electron.createdViews.at(-1);
+    same(reopened.bounds, { x: 1, y: 2, width: 30, height: 40 });
+    assert.equal(reopened.visible, true);
+    assert.equal(views.relay.targets.size, 1);
   } finally { await views.dispose(); }
 });
 
