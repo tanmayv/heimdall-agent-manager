@@ -1,9 +1,9 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Button, Icon, IconButton, StatusPill, Text } from '@ui';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Button, Icon, IconButton, Link, StatusPill, Text } from '@ui';
 import { HomeSelect as Select } from './HomeSelect';
 import { usePreviewBridgeFleetQuery, type FleetApplication, type FleetApplyInput, type FleetRuntime, type FleetSettings } from '../../api/endpoints/bridgeFleet';
 import { apiErrorText } from '../../api/cookieFetch';
-import { getRouteSearch } from '../../utils/appLocation';
+import { buildRouteHash, getRouteSearch } from '../../utils/appLocation';
 import type { FleetProviderCapability } from '../tasks/fleetSelection';
 import { catalogRuntime, fleetApplyInput, fleetDraftKey, initialFleetDraft, validFleetDraft, type FleetExcludedCounts } from './fleetDraft';
 import type { FleetBridge } from './widgetData';
@@ -55,8 +55,7 @@ function PreviewApply({ bridgeId, draft, valid, busy, dirty, replay, onApply }: 
   </div>;
 }
 
-export function FleetBridgeEditor({ bridge, settings, catalog, agents, initiallyExpanded = false, application, applicationError, excludedCounts, excludedCountsUnavailable, onRefreshApplication, onRetry, onApply, restoredInput, replay = false, embeddingSettings }: {
-  embeddingSettings?: ReactNode;
+export function FleetBridgeEditor({ bridge, settings, catalog, agents, initiallyExpanded = false, application, applicationError, excludedCounts, excludedCountsUnavailable, onRefreshApplication, onRetry, onApply, restoredInput, replay = false }: {
   bridge: FleetBridge; settings: FleetSettings; catalog: FleetProviderCapability[]; agents: { agent_id: string; name: string }[];
   excludedCounts?: FleetExcludedCounts; excludedCountsUnavailable?: boolean;
   initiallyExpanded?: boolean; application?: FleetApplication; applicationError?: string; onRefreshApplication?: () => void;
@@ -66,7 +65,6 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
   const focused = focus.get('widget') === 'fleet' && (!focus.get('bridge') || focus.get('bridge') === bridge.id);
   const focusAgent = focus.get('agent');
   const [expanded, setExpanded] = useState(initiallyExpanded || focused);
-  const [embeddingOpened, setEmbeddingOpened] = useState(initiallyExpanded || focused);
   const [edited, setEdited] = useState<FleetSettings | null>(() => restoredInput ? { bridge_id: bridge.id, revision: restoredInput.expected_revision, default_runtime: restoredInput.default_runtime, overrides: restoredInput.overrides } : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -116,7 +114,6 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
         // Override Selects use body portals. Return focus before their transient
         // popup state is cleared by the overrides key below.
         if (expanded && panel.current?.contains(document.activeElement)) toggle.current?.focus();
-        if (!expanded) setEmbeddingOpened(true);
         setExpanded((open) => !open);
       }}>
         <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" /><span className="home-device-icon"><Icon name="device" /></span>
@@ -142,7 +139,12 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
           </div>)}
           <Button size="sm" variant="secondary" leading={<Icon name="plus" size="sm" />} disabled={disabled || !available.length} data-debug-id={`home-fleet-add-override-${bridge.id}`} onClick={() => change({ ...draft, overrides: [...draft.overrides, { agent_id: available[0].agent_id, runtime: { ...draft.default_runtime } }] })}>Add override</Button>
         </div>
-        {(expanded || embeddingOpened) && embeddingSettings}
+        {/* EMB-5: semantic search is set on the bridge's settings page, not here. */}
+        <div className="home-fleet-overrides">
+          <Text as="p" role="body-sm" tone="muted">
+            <Link href={buildRouteHash('/settings/bridges', `bridge=${encodeURIComponent(bridge.id)}`)} data-debug-id={`home-fleet-semantic-link-${bridge.id}`}>Semantic search settings</Link> for this bridge
+          </Text>
+        </div>
         {onApply && <div className="home-fleet-footer">
           {!settings.revision && <Text role="caption" tone="muted">Not configured yet. Existing chain settings stay in use until the first Apply.</Text>}
           {stale && <Text role="caption" tone="warning" data-debug-id={`home-fleet-conflict-${bridge.id}`}>Settings changed elsewhere. Your draft is kept. Reset to load the latest saved settings.</Text>}

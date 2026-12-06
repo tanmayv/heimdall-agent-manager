@@ -103,6 +103,8 @@ control_test_open :: proc(t: ^testing.T) -> ^Browser_Session {
 	clear(&s.commands)
 	s.target = strings.clone(CONTROL_TEST_TARGET, runtime.heap_allocator())
 	s.opened, s.announce_pending, s.control.dirty = true, true, true
+	// What a Page.getLayoutMetrics reply sets; cursor coordinates below assume it.
+	browser_control_set_viewport_locked(s, 1280, 800)
 	return s
 }
 

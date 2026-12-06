@@ -72,4 +72,12 @@ Bridge_Embedding_Result :: struct {
 	status: string,
 	fingerprint: string,
 	models: []Bridge_Embedding_Model,
+	// off | downloading | building | ready | unsupported | error
+	state: string,
+	// Why the state is unsupported or error; empty otherwise.
+	last_error: string,
+	download_bytes, download_total: i64,
+	vectors_built, vectors_total: i64,
+	worker: string, // bundle | profile | "" when none is usable
+	worker_version: string, // the worker's --version line
 }

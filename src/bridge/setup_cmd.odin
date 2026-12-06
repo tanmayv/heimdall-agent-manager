@@ -33,6 +33,8 @@ import bridgesvc "odin_test:lib/bridgesvc"
 
 // Binaries a release bundle carries next to ham-bridge; only ham-bridge is required.
 BRIDGE_SETUP_BINARIES :: [?]string{"ham-bridge", "ham-pty-host", "ham-ctl", "ham-wrapper"}
+// Keep the Linux amd64 dispatcher and both variants in the same bin swap.
+BRIDGE_SETUP_EMBEDDING_BINARIES :: [?]string{"ham-embedding", "ham-embedding-baseline", "ham-embedding-avx2"}
 BRIDGE_SETUP_VERIFY_TIMEOUT :: 45 * time.Second
 
 Bridge_Setup :: struct {
@@ -562,7 +564,12 @@ bridge_setup_run :: proc(data: rawptr, step: bridgesvc.Step) -> bridgesvc.Step_R
 			return {failure = .Partial_Install, message = fmt.tprintf("leftover staging dir %s from an interrupted setup", s.staging)}
 		}
 		if err := os.make_directory_all(s.staging); err != nil && !os.is_dir(s.staging) do return {failure = .Fatal, message = fmt.tprintf("cannot create %s: %v", s.staging, err)}
-		for base in BRIDGE_SETUP_BINARIES {
+		binaries := make([dynamic]string, 0, len(BRIDGE_SETUP_BINARIES) + len(BRIDGE_SETUP_EMBEDDING_BINARIES), context.temp_allocator)
+		for base in BRIDGE_SETUP_BINARIES do append(&binaries, base)
+		if s.host.os == .Linux || s.host.os == .Darwin {
+			for base in BRIDGE_SETUP_EMBEDDING_BINARIES do append(&binaries, base)
+		}
+		for base in binaries {
 			name := bridgesvc.exe_name(s.host, base)
 			src := bridgesvc.pjoin(s.bundle_dir, name)
 			if !os.exists(src) {

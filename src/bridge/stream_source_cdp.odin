@@ -132,7 +132,7 @@ stream_cdp_read :: proc(conn: ^httpc.WebSocket, buf: ^[dynamic]byte) -> (complet
 	n, info, success := httpc.websocket_receive(conn, chunk[:])
 	if !success || info.kind == .Close do return false, false
 	if info.kind == .Again || info.kind == .Ping || info.kind == .Pong do return false, true
-	if info.kind != .Text || len(buf^) + n > 2 * contracts.STREAM_MAX_BYTES_PER_SECOND do return false, false
+	if info.kind != .Text || len(buf^) + n > contracts.STREAM_MAX_CDP_MESSAGE_BYTES do return false, false
 	append(buf, ..chunk[:n])
 	return info.bytes_left == 0 && !info.continuation, true
 }
@@ -309,7 +309,7 @@ stream_cdp_capture_event :: proc(conn: ^httpc.WebSocket, state: rawptr, message:
 	encoded, _ := message.params["data"].(json.String)
 	data, decode_err := base64.decode(string(encoded), allocator = runtime.heap_allocator())
 	discard_session := 0
-	if decode_err != nil || len(data) == 0 || len(data) > contracts.STREAM_MAX_BYTES_PER_SECOND {
+	if decode_err != nil || len(data) == 0 || len(data) > contracts.STREAM_MAX_FRAME_BYTES {
 		sync.mutex_lock(&stream_mu)
 		live.ack_stats.discarded += 1
 		sync.mutex_unlock(&stream_mu)

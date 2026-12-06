@@ -19,6 +19,21 @@ const rows = [
   { bridge_id: 'brg_offline', label: 'Laptop', machine_hostname: 'tanmay-laptop', machine_os: 'macOS', machine_arch: 'arm64', target: 'darwin-arm64',
     status: 'offline', version: '0.3.29', latest_version: '0.3.31', vault_status: 'locked', telemetry_enabled: 'disabled' },
 ];
+// EMB-5: ?semantic=off|downloading|building|ready|unsupported|error sets the
+// Semantic search state Dawnstar reports; unsupported makes it a Windows bridge.
+const semantic = new URLSearchParams(location.search).get('semantic') || 'off';
+if (semantic === 'unsupported') Object.assign(rows[0], { machine_os: 'Windows', target: 'windows-x64' });
+const small = { tier: 'small', id: 'bge-small-en-v1.5', dims: 384, bytes: 24808576 };
+const embedding = (bridgeId: string, put: any) => {
+  const state = bridgeId === 'brg_local' ? (put ? (put.tier === 'none' ? 'off' : 'downloading') : semantic === 'unsupported' ? 'off' : semantic) : 'off';
+  const on = state !== 'off';
+  return { config: on ? { tier: 'small', model: small.id, idle_only: put?.idle_only ?? false } : { tier: 'none', model: '', idle_only: put?.idle_only ?? false },
+    status: { off: 'disabled', downloading: 'pending', building: 'busy', ready: 'ready', error: 'unavailable' }[state as 'off'] || 'pending', models: [small], state,
+    last_error: state === 'error' ? 'The downloaded model did not match its SHA-256 pin. It is retried in a minute.' : '',
+    download_bytes: state === 'downloading' ? 12_000_000 : on ? small.bytes : 0, download_total: on ? small.bytes : 0,
+    vectors_built: state === 'building' ? 1240 : state === 'ready' ? 8000 : 0, vectors_total: state === 'building' || state === 'ready' ? 8000 : 0,
+    worker: on && state !== 'error' ? 'bundle' : '', worker_version: on && state !== 'error' ? 'ham-embedding protocol=1 modes=single,batch-v1,serve-v1' : '' };
+};
 const requests: any[] = [];
 const runs: any[] = [];
 const listeners = new Set<(event: any) => void>();
@@ -52,6 +67,7 @@ window.fetch = async (input, init = {}) => {
     finishPairLookup = () => resolve(json({ candidates: [], pairing_hub_origins: [] }));
   });
   if (url.endsWith('/bridges')) return json({ bridges: rows });
+  if (url.includes('/fleet/embedding')) return json(embedding(url.split('/bridges/')[1].split('/')[0], body));
   if (url.includes('/auto-update')) { if (body) autoUpdate = body.enabled; return json({ enabled: autoUpdate }); }
   if (url.includes('/telemetry')) { if (body) telemetry = body.enabled; return json({ enabled: telemetry }); }
   if (url.endsWith('/provider-status')) return json({ providers: [{ provider: 'claude', state: 'present', models: [] }], extension_commands: [] });

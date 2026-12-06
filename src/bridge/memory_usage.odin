@@ -136,6 +136,7 @@ bridge_report_memory_write_citations :: proc(method, params: string, relay: Brid
 	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
 	topics := make([dynamic]string, context.temp_allocator)
 	ids := bridge_memory_write_citation_ids(method, params, relay, open, &topics)
+	if bridge_heartbeat_stats_enabled() do recall_telemetry_hints_cited(recall_telemetry_count_hint_citations(state, ids, topics[:]))
 	if len(topics) > 0 {
 		sync.rw_mutex_lock(&state.mutex)
 		generation := state.vault_generation

@@ -10,8 +10,18 @@ import "core:unicode/utf8"
 STREAM_PROTOCOL_VERSION :: 1
 STREAM_MAX_CONTROL_BYTES :: 4 * 1024
 STREAM_MAX_PIECE_BYTES :: 12 * 1024
+// The legacy tab-share path (agent.stream.*) has no viewer acks, so it keeps a
+// fixed frame and byte budget. Shared-browser sessions are ack-paced instead
+// (browser_session.odin).
 STREAM_MAX_FPS :: 8
 STREAM_MAX_BYTES_PER_SECOND :: 1_000_000
+// One legacy tab-share JPEG frame. Before shared-browser frames existed the
+// per-second byte budget doubled as this cap.
+STREAM_MAX_FRAME_BYTES :: 1_000_000
+// One CDP message the bridge buffers while reading Chromium (screencast frames
+// arrive base64-encoded inside it).
+STREAM_MAX_CDP_MESSAGE_BYTES :: 2_000_000
+#assert(STREAM_MAX_FRAME_BYTES / 3 * 4 + 64 * 1024 <= STREAM_MAX_CDP_MESSAGE_BYTES)
 STREAM_MAX_WIDTH :: 1280
 STREAM_MAX_HEIGHT :: 800
 STREAM_MAX_PER_BRIDGE :: 4

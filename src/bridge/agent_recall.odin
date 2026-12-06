@@ -130,6 +130,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		if state.stale do append(&notes, "index_stale")
 		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
 		if vector.fingerprint == "" do append(&notes, "semantic_unavailable")
+		else do recall_telemetry_note_semantic()
 		fp = vector.fingerprint
 		plan.filter.chains_only = !state.index.recall_ready
 		plan.filter.viewer_project = audience.project_id

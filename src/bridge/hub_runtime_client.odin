@@ -931,10 +931,10 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.
 		stream_more := stream_hub_drain(conn)
-		browser_hub_drain(conn)
+		browser_more := browser_hub_drain(conn)
 		if !conn.connected do break
 		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
-		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || app_streams_more || voice_more || len(conn.curl_message) > 0
+		busy := inbound_count > 0 || pty_more || tunnel_more || stream_more || browser_more || app_streams_more || voice_more || len(conn.curl_message) > 0
 		_ = bridge_hub_wait(&wake, 1 * time.Millisecond if busy else 25 * time.Millisecond)
 	}
 }

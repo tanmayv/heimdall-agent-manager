@@ -1,9 +1,14 @@
 # Bridge-local embedding model
 
-Each Bridge starts with embeddings off. Home → Fleet → expand a Bridge → Local
-search embeddings shows the selection, current state, and idle-only control.
-The selection is separate from Fleet Apply for agent runtimes. The Bridge must
-be online to read or save it.
+Each Bridge starts with embeddings off. Settings → Bridges → <bridge> →
+Semantic search has one On / Off switch: On selects the `small` tier. Idle-only
+is suggested from the host type (on for macOS and the desktop app's own Bridge,
+off for other hosts) and can be changed under Details. The section shows the
+state in words (Downloading model 12 MB / 25 MB, Building vectors 1,240 /
+8,000, Ready, or the failure reason) and is disabled with the reason on Windows
+and Termux/Android Bridges. Home → Fleet links to this page; the setting is
+separate from Fleet Apply for agent runtimes. The Bridge must be online to read
+or save it. The CLI below sets any tier, including `medium` and `large`.
 
 ```sh
 ham-ctl bridge fleet embedding <bridge-id>
@@ -35,6 +40,44 @@ ham-embedding protocol=1 modes=single,--batch-v1,--serve-v1
 `single` is the default one-shot mode with no mode argument. `--batch-v1`
 and `--serve-v1` are the framed batch and resident query modes.
 
+## Which worker the Bridge runs
+
+The Bridge looks for `ham-embedding` in two places, in this order:
+
+1. Next to the running `ham-bridge` executable (the release bundle). This copy
+   is replaced with every Bridge update.
+2. The profile's `embedding/` directory (a worker built with
+   `scripts/build-bridge-embedding.sh`). It is used when no usable bundled
+   worker exists.
+
+The Bridge runs `--version` once for each binary (path plus file identity) and
+uses only the modes that answer lists: one-shot needs `single`, vector
+backfill needs `--batch-v1`, and warm queries need `--serve-v1`. A candidate
+must report protocol 1 with `single` and `--batch-v1` to be chosen. A worker
+built before the handshake existed does not answer and is not used; rebuild
+it or update the Bridge. Recall hints never start this check.
+
+When the chosen binary is replaced or removed (a Bridge update), the warm
+query worker is stopped by the next recall refresh, and the next query starts
+the new binary. A binary that reports a different `--version` line also
+replaces the warm worker.
+
+## Status for the UI
+
+`GET /api/v1/bridges/{id}/fleet/embedding` (and `PUT`) returns the legacy `status` word plus:
+
+| Field | Meaning |
+|---|---|
+| `state` | `off`, `downloading`, `building`, `ready`, `unsupported` or `error` |
+| `last_error` | Why the state is `unsupported` or `error`; fixed text only |
+| `download_bytes`, `download_total` | Model download progress in bytes |
+| `vectors_built`, `vectors_total` | Indexed documents with vectors for the current model, and all indexed documents |
+| `worker`, `worker_version` | `bundle` or `profile`, and the worker's `--version` line |
+
+`downloading` also covers a model queued for its first download. `building`
+covers a locked vault or an Idle-only bridge that is busy; `status` keeps that
+detail. Windows and Android/Termux report `unsupported` with a reason.
+
 ## Linux runtime
 
 Install the optional CPU-only worker once on the Linux Bridge host, as the user
@@ -63,9 +106,10 @@ This keeps separate Bridge profiles independently configurable and leaves
 the existing static Linux Bridge build unchanged. The worker has no network API.
 The macOS worker path is **macOS unverified**: its source compiles for arm64
 and x86_64 macOS 13 targets, but it has not been built, run or checked for
-vector parity on a Mac. The macOS Bridge still uses lexical search until worker
-integration lands. Windows, Android/Termux and
-Linux profiles without the worker also use lexical search. Model weights are
+vector parity on a Mac. The macOS Bridge uses the same worker resolution and a
+Unix socket query channel; its Odin code type-checks for `darwin_arm64` but has
+not run on a Mac. Windows, Android/Termux and
+profiles without a usable worker use lexical search. Model weights are
 not shipped in Bridge release bundles.
 
 To check a candidate worker against an existing Linux build with the pinned
@@ -92,7 +136,7 @@ It returns a normalized vector into caller-owned memory and supplies the weight
 digest to identify the model. The helper receives text and returns vectors over
 unnamed local IPC, never in process arguments or files. It disables core dumps
 before reading text. Document batches and fallback queries use one-shot
-processes. Recall queries normally reuse one Linux worker per Bridge process
+processes. Recall queries normally reuse one worker per Bridge process
 and its verified, sealed model snapshot. Warm queries check file and executable
 identity but reuse the verified snapshot without hashing the entire file again.
 Cold starts and one-shot inference still validate the pinned digest.

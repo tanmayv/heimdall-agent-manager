@@ -21,6 +21,8 @@ on:
       - 'scripts/e2e-bridge-enroll.ps1'
       - 'scripts/windows/**'
       - 'nix/nats-windows-pin.json'
+      - 'nix/ham-embedding.nix'
+      - 'tools/bridge_embedding/**'
       - '.github/workflows/bridge-lifecycle-e2e.yml'
   pull_request:
     paths:
@@ -35,6 +37,8 @@ on:
       - 'scripts/e2e-bridge-enroll.ps1'
       - 'scripts/windows/**'
       - 'nix/nats-windows-pin.json'
+      - 'nix/ham-embedding.nix'
+      - 'tools/bridge_embedding/**'
       - '.github/workflows/bridge-lifecycle-e2e.yml'
   workflow_dispatch:
 permissions:
@@ -108,7 +112,7 @@ jobs:
           security unlock-keychain -p e2e "$kc"
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           security default-keychain -d user -s "$kc"
-      - name: Build ham-hub and ham-bridge
+      - name: Build ham-hub and the Bridge bundle
         id: build
         shell: bash
         run: |
@@ -118,9 +122,10 @@ jobs:
           hub="$(nix build .#ham-hub --print-out-paths --no-link)"
           bridge="$(nix build .#release-ham-bridge --print-out-paths --no-link)"
           pty="$(nix build .#release-ham-pty-host --print-out-paths --no-link)"
+          embedding="$(nix build .#ham-embedding --print-out-paths --no-link)"
           bundle="$RUNNER_TEMP/lifecycle-bundle"
           mkdir -p "$bundle"
-          cp "$bridge/bin/ham-bridge" "$pty/bin/ham-pty-host" "$bundle/"
+          cp "$bridge/bin/ham-bridge" "$pty/bin/ham-pty-host" "$embedding"/bin/ham-embedding* "$bundle/"
           echo "HEIMDALL_E2E_HUB_BIN=$hub/bin/ham-hub" >> "$GITHUB_ENV"
           echo "HEIMDALL_E2E_BRIDGE_BIN=$bundle/ham-bridge" >> "$GITHUB_ENV"
       - name: NATS fixture lifecycle
@@ -130,6 +135,7 @@ jobs:
       - name: Lifecycle e2e
         env:
           HEIMDALL_E2E_SERVICE: ${{ matrix.service }}
+          HEIMDALL_E2E_EMBEDDING: '1'
         run: node --import ./tests/helpers/vaultEndpointHarness.ts tests/e2e/bridge_lifecycle_e2e.mjs
 
   windows:

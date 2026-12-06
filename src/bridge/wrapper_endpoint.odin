@@ -319,13 +319,20 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
 	if !bridge_local_method_allowed(method, rec.role) do return bridge_local_response_error(request_id, "forbidden", "method is not allowed for this local token role")
 	if strings.has_prefix(method, "wrapper.") do return bridge_local_handle_wrapper_method(request_id, method, params, rec)
 	if strings.has_prefix(method, "agent.") {
-		if (method == "agent.recall" || method == "agent.search") && recall_timing_enabled() {
+		if method != "agent.recall" && method != "agent.search" do return bridge_local_handle_agent_method(request_id, method, params, rec)
+		// Opt-in recall telemetry reuses this request's start tick, so it adds
+		// one clock read per query, and none while telemetry is off.
+		recall_telemetry_begin()
+		reply: string
+		if recall_timing_enabled() {
 			trace := Recall_Timing{endpoint = time.tick_since(started)}
-			reply := bridge_local_handle_agent_method(request_id, method, params, rec, timing = &trace)
+			reply = bridge_local_handle_agent_method(request_id, method, params, rec, timing = &trace)
 			recall_timing_log(trace, method, time.tick_since(started))
-			return reply
+		} else {
+			reply = bridge_local_handle_agent_method(request_id, method, params, rec)
 		}
-		return bridge_local_handle_agent_method(request_id, method, params, rec)
+		recall_telemetry_observe(.Recall if method == "agent.recall" else .Search, started, reply)
+		return reply
 	}
 	return bridge_local_response_error(request_id, "forbidden", "method is not allowlisted")
 }

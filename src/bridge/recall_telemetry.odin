@@ -1,0 +1,281 @@
+package main
+
+import "core:path/filepath"
+import "core:strings"
+import "core:sync"
+import "core:time"
+import contracts "odin_test:contracts"
+
+// Opt-in recall telemetry (REQ-TELF-2). Query paths only touch fixed integer
+// counters with relaxed atomics: no lock, no allocation, and no query text,
+// result content or identifier ever enters them. Nothing is recorded while
+// telemetry is off. The 30-minute telemetry window drains the counters at its
+// boundary (bridge_telemetry_advance) and samples the gauges on its worker.
+
+Recall_Telemetry_Op :: enum u8 {Recall, Search}
+
+RECALL_TELEMETRY_LATENCY_METRICS :: [Recall_Telemetry_Op]string {
+	.Recall = "recall.latency_ms",
+	.Search = "recall.search_latency_ms",
+}
+
+// Worker states as documented in docs/bridge-telemetry.md.
+Recall_Telemetry_Worker_State :: enum u8 {Off = 0, Warming = 1, Ready = 2, Unavailable = 3}
+
+// Padded so recall and search writers do not share a cache line.
+Recall_Telemetry_Latency :: struct #align(64) {
+	buckets: [contracts.BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS]u64,
+	sum_us: u64,
+	max_us: u64,
+	// Holds the maximum of ~us, that is the minimum of us. Zero means unset,
+	// so the zero value needs no initialisation and a drain resets it.
+	min_inv: u64,
+}
+
+Recall_Telemetry_Counters :: struct {
+	latency: [Recall_Telemetry_Op]Recall_Telemetry_Latency,
+	semantic, hint_fired, hint_cited: u64,
+}
+
+// One drained window of counters, in plain integers.
+Recall_Telemetry_Snapshot :: struct {
+	latency: [Recall_Telemetry_Op]struct {
+		buckets: [contracts.BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS]u64,
+		sum_us, max_us, min_inv: u64,
+	},
+	semantic, hint_fired, hint_cited: u64,
+}
+
+Recall_Telemetry_Gauges :: struct {
+	has_index: bool,
+	index_docs, index_vectors: i64,
+	has_worker_rss: bool,
+	worker_rss: i64,
+	worker_state: Recall_Telemetry_Worker_State,
+}
+
+bridge_recall_telemetry: Recall_Telemetry_Counters
+
+// Set by the recall and search handlers on the calling thread when the query
+// actually used the semantic arm; consumed by recall_telemetry_observe.
+@(thread_local, private = "file")
+recall_telemetry_semantic_flag: bool
+
+@(private = "file")
+recall_telemetry_atomic_max :: #force_inline proc "contextless" (p: ^u64, v: u64) {
+	current := sync.atomic_load_explicit(p, .Relaxed)
+	for v > current {
+		previous, swapped := sync.atomic_compare_exchange_weak_explicit(p, current, v, .Relaxed, .Relaxed)
+		if swapped do return
+		current = previous
+	}
+}
+
+recall_telemetry_begin :: #force_inline proc "contextless" () {
+	recall_telemetry_semantic_flag = false
+}
+
+recall_telemetry_note_semantic :: #force_inline proc "contextless" () {
+	recall_telemetry_semantic_flag = true
+}
+
+// Records one answered agent.recall or agent.search from the local endpoint's
+// request start. Only the operation, its duration and whether it used
+// semantic vectors are recorded; the reply is read only for its ok flag.
+recall_telemetry_observe :: proc(op: Recall_Telemetry_Op, started: time.Tick, reply: string) {
+	recall_telemetry_observe_into(&bridge_recall_telemetry, bridge_heartbeat_stats_enabled(), op, started, reply)
+}
+
+recall_telemetry_observe_into :: #force_inline proc(c: ^Recall_Telemetry_Counters, enabled: bool, op: Recall_Telemetry_Op, started: time.Tick, reply: string) {
+	semantic := recall_telemetry_semantic_flag
+	recall_telemetry_semantic_flag = false
+	if !enabled || !recall_telemetry_reply_ok(reply) do return
+	recall_telemetry_record(c, true, op, time.tick_diff(started, recall_telemetry_tick_now()), semantic)
+}
+
+// The common case is one bucket increment plus one sum add; min and max are
+// load-only unless the sample is a new extreme. Disabled records nothing.
+recall_telemetry_record :: #force_inline proc "contextless" (c: ^Recall_Telemetry_Counters, enabled: bool,
+	op: Recall_Telemetry_Op, elapsed: time.Duration, semantic: bool) {
+	if !enabled do return
+	us := u64(max(i64(elapsed), 0) / i64(time.Microsecond))
+	l := &c.latency[op]
+	sync.atomic_add_explicit(&l.buckets[recall_telemetry_bucket(us)], 1, .Relaxed)
+	sync.atomic_add_explicit(&l.sum_us, us, .Relaxed)
+	recall_telemetry_atomic_max(&l.max_us, us)
+	recall_telemetry_atomic_max(&l.min_inv, ~us)
+	if semantic do sync.atomic_add_explicit(&c.semantic, 1, .Relaxed)
+}
+
+// Integer form of contracts.telemetry_latency_bucket (inclusive upper bounds).
+recall_telemetry_bucket :: #force_inline proc "contextless" (us: u64) -> int {
+	BOUNDS_US :: [contracts.BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS-1]u64{1_000, 5_000, 20_000, 50_000, 100_000, 250_000, 1_000_000}
+	bounds := BOUNDS_US
+	for bound, i in bounds do if us <= bound do return i
+	return contracts.BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS - 1
+}
+
+recall_telemetry_hint_fired :: proc() {
+	if bridge_heartbeat_stats_enabled() do sync.atomic_add_explicit(&bridge_recall_telemetry.hint_fired, 1, .Relaxed)
+}
+
+recall_telemetry_hints_cited :: proc(n: int) {
+	if n > 0 && bridge_heartbeat_stats_enabled() do sync.atomic_add_explicit(&bridge_recall_telemetry.hint_cited, u64(n), .Relaxed)
+}
+
+// The local endpoint wraps every answer as {"v":1,"id":"…","ok":…}. The id
+// is JSON-escaped, so the first unescaped `","ok":` is the real field.
+recall_telemetry_reply_ok :: proc(reply: string) -> bool {
+	i := strings.index(reply, `","ok":`)
+	return i >= 0 && strings.has_prefix(reply[i+len(`","ok":`):], "true")
+}
+
+// Counts the distinct cited memory or topic-section IDs that a delivered
+// message-time hint showed in any conversation. Callers check the opt-in
+// first; this runs on agent writes, never on a query path.
+recall_telemetry_count_hint_citations :: proc(state: ^Task_Chain_Search_State, cited: ..[]string) -> int {
+	seen := make(map[string]bool, context.temp_allocator)
+	count := 0
+	sync.mutex_lock(&state.message_recall_seen_mu)
+	defer sync.mutex_unlock(&state.message_recall_seen_mu)
+	if len(state.message_recall_seen) == 0 do return 0
+	for ids in cited do for id in ids {
+		if id == "" || seen[id] do continue
+		seen[id] = true
+		for _, shown in state.message_recall_seen {
+			if id in shown^ {
+				count += 1
+				break
+			}
+		}
+	}
+	return count
+}
+
+recall_telemetry_drain :: proc() -> Recall_Telemetry_Snapshot {
+	return recall_telemetry_drain_counters(&bridge_recall_telemetry)
+}
+
+recall_telemetry_drain_counters :: proc "contextless" (c: ^Recall_Telemetry_Counters) -> (out: Recall_Telemetry_Snapshot) {
+	for op in Recall_Telemetry_Op {
+		l := &c.latency[op]
+		for &bucket, i in l.buckets do out.latency[op].buckets[i] = sync.atomic_exchange_explicit(&bucket, 0, .Relaxed)
+		out.latency[op].sum_us = sync.atomic_exchange_explicit(&l.sum_us, 0, .Relaxed)
+		out.latency[op].max_us = sync.atomic_exchange_explicit(&l.max_us, 0, .Relaxed)
+		out.latency[op].min_inv = sync.atomic_exchange_explicit(&l.min_inv, 0, .Relaxed)
+	}
+	out.semantic = sync.atomic_exchange_explicit(&c.semantic, 0, .Relaxed)
+	out.hint_fired = sync.atomic_exchange_explicit(&c.hint_fired, 0, .Relaxed)
+	out.hint_cited = sync.atomic_exchange_explicit(&c.hint_cited, 0, .Relaxed)
+	return
+}
+
+recall_telemetry_discard :: proc() {
+	_ = recall_telemetry_drain()
+}
+
+@(private = "file")
+recall_telemetry_add_count :: proc(w: ^Bridge_Telemetry_Window, metric: string, n: u64) {
+	if n == 0 || w.length == len(w.rows) do return
+	// A counter row is n samples of value 1, within the Hub's count cap.
+	count := i64(min(n, 1_000_000))
+	w.rows[w.length] = {metric = metric, count = count, sum = f64(count), min = 1, max = 1}
+	w.length += 1
+}
+
+// Adds the drained counters to a window as registry rows. A query that raced
+// the drain can leave one of its fields in each window, so every row is made
+// self-consistent here (the Hub rejects rows whose sum falls outside
+// count*[min, max]).
+bridge_telemetry_add_recall :: proc(w: ^Bridge_Telemetry_Window, snapshot: Recall_Telemetry_Snapshot) {
+	metrics := RECALL_TELEMETRY_LATENCY_METRICS
+	queries: u64
+	for op in Recall_Telemetry_Op {
+		h := snapshot.latency[op]
+		count: u64
+		for bucket in h.buckets do count += bucket
+		if count == 0 || count > 1_000_000 || w.length == len(w.rows) do continue
+		queries += count
+		max_ms := f64(h.max_us) / 1000
+		min_ms := f64(~h.min_inv) / 1000 if h.min_inv != 0 else max_ms
+		if min_ms > max_ms do min_ms = max_ms
+		sum_ms := clamp(f64(h.sum_us) / 1000, min_ms * f64(count), max_ms * f64(count))
+		row := contracts.Telemetry_Row{metric = metrics[op], count = i64(count), sum = sum_ms, min = min_ms, max = max_ms}
+		for bucket, i in h.buckets do w.histograms[op][i] = i64(bucket)
+		w.histogram_rows[op] = w.length + 1
+		w.rows[w.length] = row
+		w.length += 1
+	}
+	recall_telemetry_add_count(w, "recall.query_count", queries)
+	recall_telemetry_add_count(w, "recall.semantic_count", min(snapshot.semantic, queries))
+	recall_telemetry_add_count(w, "recall.hint_fired_count", snapshot.hint_fired)
+	recall_telemetry_add_count(w, "recall.hint_cited_count", snapshot.hint_cited)
+}
+
+// Binds histogram rows to the bucket storage of the window that holds them.
+// Windows are copied by value, so the slice is set only when sending.
+bridge_telemetry_window_rows :: proc(w: ^Bridge_Telemetry_Window) -> []contracts.Telemetry_Row {
+	for row_index, op in w.histogram_rows {
+		if row_index > 0 && row_index <= w.length do w.rows[row_index-1].buckets = w.histograms[op][:]
+	}
+	return w.rows[:w.length]
+}
+
+bridge_telemetry_add_recall_gauges :: proc(w: ^Bridge_Telemetry_Window, g: Recall_Telemetry_Gauges) {
+	if g.has_index {
+		bridge_telemetry_add(w, "recall.index_docs", f64(g.index_docs))
+		bridge_telemetry_add(w, "recall.index_vectors", f64(g.index_vectors))
+	}
+	if g.has_worker_rss do bridge_telemetry_add(w, "recall.worker_rss_bytes", f64(g.worker_rss))
+	bridge_telemetry_add(w, "recall.worker_state", f64(g.worker_state))
+}
+
+// Runs on the telemetry worker, never on a query path. Index counts use a
+// try-lock so a long refresh is skipped rather than waited for.
+recall_telemetry_gauges_collect :: proc(stats: Heartbeat_Stats, index_state: ^Task_Chain_Search_State = nil) -> (g: Recall_Telemetry_Gauges) {
+	state := index_state if index_state != nil else &bridge_task_chain_search_state
+	if stats.ok do g.has_worker_rss, g.worker_rss = true, stats.embedding_rss
+	vectors_ready, locked := false, true
+	if sync.rw_mutex_try_shared_lock(&state.mutex) {
+		locked = state.vault_locked
+		vectors_ready = !locked && recall_vectors_usable(&state.index) && state.index.vector_ready
+		if !locked && state.index.db != nil {
+			docs, docs_ok := recall_telemetry_count_rows(state.index.db, "SELECT COUNT(*) FROM task_chain_search_docs")
+			vectors, vectors_ok := recall_telemetry_count_rows(state.index.db, "SELECT COUNT(*) FROM recall_vectors")
+			if docs_ok && vectors_ok do g.has_index, g.index_docs, g.index_vectors = true, docs, vectors
+		}
+		sync.rw_mutex_shared_unlock(&state.mutex)
+	}
+	g.worker_state = recall_telemetry_worker_state(vectors_ready, locked)
+	return
+}
+
+recall_telemetry_worker_state :: proc(vectors_ready, vault_locked: bool) -> Recall_Telemetry_Worker_State {
+	dir := bridge_embedding_dir()
+	_, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
+	if model.id == "" || bridge_embedding_backend_path(dir, probe = false) == "" do return .Off
+	if vault_locked do return .Unavailable
+	if sync.mutex_try_lock(&bridge_embedding_mu) {
+		failed := bridge_embedding_runtime.failed.id == model.id
+		sync.mutex_unlock(&bridge_embedding_mu)
+		if failed do return .Unavailable
+	}
+	return .Ready if vectors_ready else .Warming
+}
+
+@(private = "file")
+recall_telemetry_count_rows :: proc(db: Task_Chain_Search_SQLite, query: cstring) -> (i64, bool) {
+	stmt: Task_Chain_Search_Stmt
+	if sqlite3_prepare_v2(db, query, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return 0, false
+	defer sqlite3_finalize(stmt)
+	if sqlite3_step(stmt) != TASK_CHAIN_SEARCH_SQLITE_ROW do return 0, false
+	return sqlite3_column_int64(stmt, 0), true
+}
+
+// True when a ps row is an embedding worker process (warm query worker or a
+// background indexing batch), judged by its program's basename.
+recall_telemetry_embedding_process :: proc(args: string) -> bool {
+	program := args
+	if space := strings.index_byte(program, ' '); space >= 0 do program = program[:space]
+	return strings.has_prefix(filepath.base(program), BRIDGE_EMBEDDING_WORKER_NAME)
+}

@@ -478,6 +478,9 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 	// worker owns preparation. Fall back to lexical when it isn't ready.
 	weights := bridge_app_join(dir,"/",model.sha256,".gguf")
 	if bridge_embedding_runtime.model.id != model.id || !os.exists(weights) do return
+	// Resolve (and, once per binary, handshake) outside the vault gate.
+	backend := bridge_embedding_backend_path(dir)
+	if backend == "" do return
 	i := 0
 	for i < len(inputs) {
 		if !topic_automation_snapshot_ok(env) do return
@@ -497,7 +500,7 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 		}
 		// Recurrence vectors are ephemeral. Do not retain a second cache of
 		// query-derived data beyond the query log's retention boundary.
-		result, embedded := bridge_embedding_run_batch(bridge_embedding_backend_path(dir),weights,model,&batch)
+		result, embedded := bridge_embedding_run_batch(backend,weights,model,&batch)
 		sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 		defer if len(result) > 0 {
 			crypto.zero_explicit(raw_data(result),len(result))

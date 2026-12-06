@@ -9,13 +9,12 @@ import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
 
-// A stand-in for ham-embedding --serve-v1 with dims=1: the first query
-// ("ab", frame of 4 bytes) embeds to 1.0, the second is not embeddable, then
-// it waits for stdin to close.
-@(private="file")
-FAKE_SERVE :: "#!/bin/sh\nhead -c 4 >/dev/null; printf '\\001\\000\\000\\200\\077'\nhead -c 4 >/dev/null; printf '\\000\\000\\000\\000\\000'\ncat >/dev/null\n"
+// A stand-in for ham-embedding --serve-v1 with dims=1: it answers the
+// --version handshake; the first query ("ab", frame of 4 bytes) embeds to
+// 1.0, the second is not embeddable, then it waits for stdin to close.
+FAKE_EMBEDDING_VERSION :: "[ \"$1\" = --version ] && { echo 'ham-embedding protocol=1 modes=single,--batch-v1,--serve-v1'; exit 0; }\n"
+FAKE_SERVE :: "#!/bin/sh\n" + FAKE_EMBEDDING_VERSION + "head -c 4 >/dev/null; printf '\\001\\000\\000\\200\\077'\nhead -c 4 >/dev/null; printf '\\000\\000\\000\\000\\000'\ncat >/dev/null\n"
 
-@(private="file")
 fake_worker :: proc(t: ^testing.T, script: string) -> (dir, backend: string, ok: bool) {
 	err: os.Error
 	dir, err = os.mkdir_temp("", "ham-embed-serve-", context.temp_allocator)
@@ -26,7 +25,6 @@ fake_worker :: proc(t: ^testing.T, script: string) -> (dir, backend: string, ok:
 	return dir, backend, true
 }
 
-@(private="file")
 FAKE_MODEL :: contracts.Bridge_Embedding_Model{id = "fake", dims = 1, bytes = 1,
 	sha256 = "0000000000000000000000000000000000000000000000000000000000000000"}
 
@@ -80,7 +78,8 @@ embedding_query_worker_stops_on_vault_lock_and_model_change :: proc(t: ^testing.
 
 @(test)
 embedding_query_worker_backs_off_when_the_worker_cannot_serve :: proc(t: ^testing.T) {
-	// An older worker rejects --serve-v1 and exits at once.
+	// An older worker has no --version handshake and exits at once, so the
+	// bridge never sends it --serve-v1.
 	dir, backend, ok := fake_worker(t, "#!/bin/sh\nexit 1\n")
 	if !ok do return
 	defer os.remove_all(dir)

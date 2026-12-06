@@ -290,6 +290,8 @@ test_browser_hub_receive_routes_and_drains :: proc(t: ^testing.T) {
 	testing.expect(t, browser_hub_receive(after, browser_test_start, browser_test_owner))
 	browser_hub_drain(nil, browser_test_record)
 	testing.expect(t, len(browser_test_sent) == 11 && strings.contains(browser_test_sent[10], `"code":"not_found"`))
+
+	browser_frames_test_hub_pacing(t)
 }
 
 // ---- Real Chromium (opt-in: HEIMDALL_TEST_CHROMIUM=/path/to/chrome) ------
@@ -416,6 +418,19 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 	ok, code = browser_test_await_result(s, "reload")
 	testing.expectf(t, ok, "reload: %s", code)
 
+	// Screencast: pacing, adaptive quality and detach (browser_frames_test.odin).
+	page_anim := fmt.tprintf("%s/anim.html", root)
+	testing.expect(t, os.write_entire_file(page_anim, transmute([]byte)string(`<!doctype html><title>Anim</title><style>div{width:200px;height:200px;background:#c33;animation:m 1s linear infinite alternate}@keyframes m{to{transform:translateX(800px)}}</style><div></div>`)) == nil)
+	// Repaints once without scrolling, shortly after the page has settled.
+	page_repaint := fmt.tprintf("%s/repaint.html", root)
+	testing.expect(t, os.write_entire_file(page_repaint, transmute([]byte)string(`<!doctype html><title>Repaint</title><body style="background:#fff"><p>box</p><script>setTimeout(function(){document.body.style.background='#3a6'},900)</script>`)) == nil)
+	browser_frames_test_real_chromium(t, s, fmt.tprintf("file://%s", page_anim), fmt.tprintf("file://%s", page_repaint))
+	ok, code = browser_test_await_result(s, "anim")
+	testing.expectf(t, ok, "navigate to the animated page: %s", code)
+	ok, code = browser_test_await_result(s, "repaint")
+	testing.expectf(t, ok, "navigate to the repainting page: %s", code)
+
+
 	browser_test_enqueue(s, "close", "close", "")
 	ok, code = browser_test_await_result(s, "close")
 	testing.expectf(t, ok, "close: %s", code)
@@ -426,12 +441,19 @@ test_browser_session_real_chromium :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+// The browser's page count, or -1 when it cannot be read. The CDP helpers use
+// sub-second timeouts, which a busy browser (a page loading, a screencast)
+// can miss, so the count is read up to three times.
 browser_test_page_count :: proc(profile: string, port: u16) -> int {
-	conn, identity := stream_cdp_verified(port, profile)
-	if identity != .Verified do return -1
-	defer httpc.websocket_close(&conn)
-	tabs, ok := stream_cdp_tabs(&conn)
-	return len(tabs) if ok else -1
+	for attempt in 0..<3 {
+		if attempt > 0 do time.sleep(200 * time.Millisecond)
+		conn, identity := stream_cdp_verified(port, profile)
+		if identity != .Verified do continue
+		tabs, ok := stream_cdp_tabs(&conn)
+		httpc.websocket_close(&conn)
+		if ok do return len(tabs)
+	}
+	return -1
 }
 
 // A session that fails after its tab exists must close the tab. An event

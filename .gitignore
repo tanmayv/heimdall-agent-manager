@@ -56,3 +56,6 @@ dist-*/
 # Python bytecode from the test suites (tests/*.py)
 __pycache__/
 *.pyc
+
+# Real-Chromium test fixtures left by an interrupted run.
+ham-browser-fixture-*/
