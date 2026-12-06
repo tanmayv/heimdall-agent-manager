@@ -164,11 +164,11 @@ test('SH-3: the selected pane (or focused aux dock) shows a thin accent line at 
   // Out of flow (absolute) and click-through: it cannot change any height or take input.
   assert.equal(decl.position, 'absolute');
   assert.equal(decl['pointer-events'], 'none');
-  // Mock art_18e6ead45be6d34c: ~3px, top edge, inset 16px to the content padding, theme accent.
+  // A quiet 2px line at the top edge, inset 16px to the content padding, a softened theme accent.
   assert.equal(decl.top, '0');
-  assert.equal(decl.height, '3px');
+  assert.equal(decl.height, '2px');
   assert.equal(decl.left, '16px');
   assert.equal(decl.right, '16px');
-  assert.equal(decl['background-color'], 'var(--color-accent)');
+  assert.match(decl['background-color'], /var\(--color-accent\)/);
   assert.ok(!('border-radius' in decl), 'square ends');
 });
