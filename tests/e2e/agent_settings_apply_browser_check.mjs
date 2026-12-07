@@ -94,7 +94,7 @@ try {
     if (c.blocked) assert.equal((await q('agent-panel-apply-blocked').textContent()).trim(), c.blocked);
     if (c.restartNow !== undefined) assert.equal(await q('agent-panel-apply-restart-now').count(), c.restartNow ? 1 : 0, `${label}: Restart now`);
     if (c.cancel) assert.equal(await q('agent-panel-apply-cancel').count(), 1, `${label}: Cancel`);
-    assert.equal(await q('conversation-reconfigure-apply-btn').count(), 0, `${label}: no composer Apply with the flag on`);
+    assert.equal(await q('conversation-reconfigure-apply-btn').count(), 0, `${label}: no composer Apply`);
 
     const m = await page.evaluate(() => {
       const buttons = [...document.querySelectorAll('[data-debug-id="agent-panel-apply"] button')].filter((el) => el.offsetParent !== null)

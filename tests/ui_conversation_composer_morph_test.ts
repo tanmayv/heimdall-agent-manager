@@ -198,15 +198,12 @@ test('the composer shows no needs-you pill or attention rows (the chain overview
   });
 });
 
-test('pending reconfiguration (recovery) keeps Reset/Apply visible at full size while unfocused, and the field stays editable', async () => {
-  await fixture({ recovery: true }, async ({ q, wait, expanded }) => {
-    await wait(() => Boolean(q('conversation-reconfigure-apply-btn')), 'pending actions');
-    assert.ok(q('conversation-reconfigure-reset-btn'));
-    assert.equal(q('conversation-configuration-read-only'), null, 'the composer is never read-only');
+test('a configuration change needing recovery leaves the composer alone (the settings panel owns Retry and Discard)', async () => {
+  await fixture({ recovery: true }, async ({ q, wait }) => {
+    await wait(() => Boolean(q('conversation-composer-input')), 'composer');
+    assert.equal(q('conversation-reconfigure-apply-btn'), null);
+    assert.equal(q('conversation-reconfigure-reset-btn'), null);
     assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).disabled, false, 'the field stays editable');
-    assert.equal(q('conversation-composer-send-btn'), null, 'pending actions replace send');
-    assert.equal(q('conversation-composer-morph-tools'), null, 'no tools beside pending actions');
-    assert.equal(expanded(), 'true', 'pending actions hold it open');
   });
 });
 
