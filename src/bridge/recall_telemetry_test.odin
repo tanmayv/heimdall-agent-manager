@@ -172,8 +172,9 @@ test_recall_telemetry_hint_citations_and_gauges :: proc(t: ^testing.T) {
 	testing.expect_value(t, cited, 2)
 
 	w: Bridge_Telemetry_Window
-	bridge_telemetry_add_recall_gauges(&w, {has_index = true, index_docs = 120, index_vectors = 80, has_worker_rss = true, worker_rss = 1 << 20, worker_state = .Ready})
-	bridge_telemetry_add_recall_gauges(&w, {worker_state = .Warming})
+	bridge_telemetry_add_recall_gauges(&w, {has_index = true, index_docs = 120, index_vectors = 80, has_worker_rss = true, worker_rss = 1 << 20, has_worker_state = true, worker_state = .Ready})
+	bridge_telemetry_add_recall_gauges(&w, {has_worker_state = true, worker_state = .Warming})
+	bridge_telemetry_add_recall_gauges(&w, {worker_state = .Unavailable}) // unknown sample: not reported
 	rows := recall_telemetry_test_rows(t, &w)
 	testing.expect_value(t, rows["recall.index_docs"].max, 120)
 	testing.expect_value(t, rows["recall.index_vectors"].count, 1)
@@ -184,6 +185,33 @@ test_recall_telemetry_hint_citations_and_gauges :: proc(t: ^testing.T) {
 	testing.expect(t, recall_telemetry_embedding_process("/opt/heimdall/libexec/ham-embedding /cache/abc.gguf 384 abc 1 --serve-v1"))
 	testing.expect(t, recall_telemetry_embedding_process("ham-embedding"))
 	testing.expect(t, !recall_telemetry_embedding_process("/usr/bin/ham-bridge --worker ham-embedding"))
+}
+
+@(test)
+test_recall_telemetry_busy_index_is_not_unavailable :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	unlocked :: proc() -> Vault_Status { return .Unlocked }
+	locked :: proc() -> Vault_Status { return .Locked }
+
+	// Idle index, unlocked vault: a state is reported.
+	idle := recall_telemetry_gauges_collect({}, &state, unlocked)
+	testing.expect(t, idle.has_worker_state)
+	testing.expect(t, idle.worker_state != .Unavailable)
+
+	// A writer holds the index while the vault is unlocked: no state, never Unavailable.
+	sync.rw_mutex_lock(&state.mutex)
+	busy := recall_telemetry_gauges_collect({}, &state, unlocked)
+	testing.expect(t, !busy.has_worker_state)
+	w: Bridge_Telemetry_Window
+	bridge_telemetry_add_recall_gauges(&w, busy)
+	_, has_state := recall_telemetry_test_rows(t, &w)["recall.worker_state"]
+	testing.expect(t, !has_state)
+
+	// A busy index with a locked vault still reports the locked-vault state.
+	busy_locked := recall_telemetry_gauges_collect({}, &state, locked)
+	sync.rw_mutex_unlock(&state.mutex)
+	testing.expect(t, busy_locked.has_worker_state)
+	testing.expect_value(t, busy_locked.worker_state, recall_telemetry_worker_state(false, true))
 }
 
 @(test)

@@ -65,6 +65,9 @@ Recall_Telemetry_Gauges :: struct {
 	index_docs, index_vectors: i64,
 	has_worker_rss: bool,
 	worker_rss: i64,
+	// false when the index was busy and the vault is unlocked: the state is
+	// unknown for this sample, so none is reported rather than a wrong one.
+	has_worker_state: bool,
 	worker_state: Recall_Telemetry_Worker_State,
 }
 
@@ -289,16 +292,25 @@ bridge_telemetry_add_recall_gauges :: proc(w: ^Bridge_Telemetry_Window, g: Recal
 		bridge_telemetry_add(w, "recall.index_vectors", f64(g.index_vectors))
 	}
 	if g.has_worker_rss do bridge_telemetry_add(w, "recall.worker_rss_bytes", f64(g.worker_rss))
-	bridge_telemetry_add(w, "recall.worker_state", f64(g.worker_state))
+	if g.has_worker_state do bridge_telemetry_add(w, "recall.worker_state", f64(g.worker_state))
 }
 
 // Runs on the telemetry worker, never on a query path. Index counts use a
 // try-lock so a long refresh is skipped rather than waited for.
-recall_telemetry_gauges_collect :: proc(stats: Heartbeat_Stats, index_state: ^Task_Chain_Search_State = nil) -> (g: Recall_Telemetry_Gauges) {
+//
+// A missed try-lock only means a writer (feed sync, vector build, hint queue)
+// holds the index. It says nothing about the vault, so it must not report
+// Unavailable: the widget and dashboard take the window max, and one busy
+// sample would mark a healthy bridge Unavailable for the whole window.
+recall_telemetry_gauges_collect :: proc(
+	stats: Heartbeat_Stats, index_state: ^Task_Chain_Search_State = nil,
+	vault_status: proc() -> Vault_Status = bridge_vault_status,
+) -> (g: Recall_Telemetry_Gauges) {
 	state := index_state if index_state != nil else &bridge_task_chain_search_state
 	if stats.ok do g.has_worker_rss, g.worker_rss = true, stats.embedding_rss
-	vectors_ready, locked := false, true
+	vectors_ready, locked, known := false, true, false
 	if sync.rw_mutex_try_shared_lock(&state.mutex) {
+		known = true
 		locked = state.vault_locked
 		vectors_ready = !locked && recall_vectors_usable(&state.index) && state.index.vector_ready
 		if !locked && state.index.db != nil {
@@ -307,8 +319,10 @@ recall_telemetry_gauges_collect :: proc(stats: Heartbeat_Stats, index_state: ^Ta
 			if docs_ok && vectors_ok do g.has_index, g.index_docs, g.index_vectors = true, docs, vectors
 		}
 		sync.rw_mutex_shared_unlock(&state.mutex)
+	} else if vault_status() != .Unlocked {
+		known = true // a locked vault is Unavailable whatever the index is doing
 	}
-	g.worker_state = recall_telemetry_worker_state(vectors_ready, locked)
+	if known do g.has_worker_state, g.worker_state = true, recall_telemetry_worker_state(vectors_ready, locked)
 	return
 }
 
