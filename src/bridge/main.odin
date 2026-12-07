@@ -43,7 +43,7 @@ Bridge_Config :: struct {
 	local_proxy_enabled: bool,
 	recall_prompt_context_enabled, recall_message_context_enabled: bool,
 	browser_cdp_port: u16,
-	browser_binary: string, // [bridge].browser_binary; see browser_session.odin.
+	browser_binary: string, // [bridge].browser_binary at startup; launches read the live bridge_browser_binary_get (browser_config.odin).
 	video_encoder: string, // [bridge].video_encoder (ffmpeg); see browser_record.odin.
 	fs_root: string,
 	fs_read_page_bytes: i64,
@@ -207,6 +207,7 @@ main :: proc() {
 	default_credential_path := bridge_enroll_default_credential_path(bridge_config.daemon_url, strings.trim_space(bridge_config.daemon_id))
 	bridge_adopt_default_credential_if_needed(&bridge_config, default_credential_path)
 	delete(default_credential_path)
+	bridge_browser_binary_set(bridge_config.browser_binary) // Live value; browser_config.odin.
     if recovery_command {
         if !bridge_recovery_resume(bridge_config, cfg_lib.config_path_from_args(os.args), os.args[2] == "resume-refresh") do os.exit(1)
         fmt.println("recovery resumed; restart the bridge with the repaired configuration")

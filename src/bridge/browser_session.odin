@@ -1315,7 +1315,7 @@ browser_session_worker :: proc(data: rawptr) {
 			profile = bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
 			agent_port = stream_profile_port(profile, bridge_config.browser_cdp_port)
 			port = browser_private_port(profile, agent_port)
-			binary = bridge_config.browser_binary
+			binary = bridge_browser_binary_get(context.temp_allocator)
 		}
 		if profile == "" || port == 0 {
 			fmt.eprintfln("bridge browser: shared browser unavailable: no browser profile directory or CDP port (data_dir=%q daemon_id=%q profile=%q port=%d); check [daemon] data_dir in config.toml",

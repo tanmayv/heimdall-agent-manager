@@ -228,8 +228,9 @@ home_dir :: proc(allocator := context.allocator) -> string {
 }
 
 expand_home :: proc(path: string) -> string {
-	// Only the "~" case hands `home` itself back; every other path owns a fresh
-	// string, so the lookup is freed here instead of leaking on each call.
+	// "~" hands `home` itself back and "~/..." a fresh string (both owned);
+	// any other path is returned as-is, NOT a copy, so callers free the result
+	// only when raw_data differs from the input. The lookup is freed here.
 	home := os.get_env_alloc("HEIMDALL_HOME", context.allocator)
 	if home == "" {
 		delete(home)
