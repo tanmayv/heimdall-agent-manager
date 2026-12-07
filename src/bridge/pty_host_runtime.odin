@@ -448,7 +448,7 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	for a, i in agent_argv { cloned_argv[i] = strings.clone(a) }
 	delete(agent_argv)
 
-	detect_json := bridge_runtime_startup_detection_arg(profile.startup_detection)
+	detect_json := bridge_runtime_startup_detection_arg(profile.startup_detection, profile.name)
 	// The optional environment key fences StartupInput and StartupLaunch; existing
 	// clients and Spawn codecs remain wire-compatible.
 	env_pairs := bridge_pty_host_env_pairs(env)
@@ -1022,15 +1022,32 @@ bridge_pty_host_apply_startup_ready :: proc(instance: string) {
 // "blocked" runtime state (active-but-not-ready), mirroring the wrapper's
 // wrapper.startup.report phase=startup_blocked path. reason_code/safe_diagnostic
 // are logged for operators; the status layer projects "blocked" upstream.
-bridge_pty_host_apply_startup_blocked :: proc(instance, reason_code, safe_diagnostic: string) {
+// REQ-DET-3: a classified fault (kind != .None) is recorded first, so the
+// blocked status frame already carries its structured error.
+bridge_pty_host_apply_startup_blocked :: proc(instance, reason_code, safe_diagnostic: string, fault := contracts.Provider_Fault{}) {
 	if strings.trim_space(instance) == "" do return
 	fmt.println("bridge pty-host: startup blocked", instance, "reason=", reason_code, "detail=", safe_diagnostic)
-	if blog_startup_reason_is_login(reason_code) {
+	if fault.kind != .None do bridge_runtime_record_provider_fault(instance, fault)
+	if blog_startup_reason_is_login(reason_code) || fault.kind == .Auth_Required {
 		provider_sym := Blog_Sym.other
 		if launch, has_launch := bridge_runtime_get_launch(instance); has_launch do provider_sym = launch.provider_sym
 		blog_warn(.provider_not_logged_in, blog_sym(.provider, provider_sym))
 	}
 	bridge_runtime_set_status(instance, "blocked", "idle")
+}
+
+// bridge_pty_host_apply_fault_detected records a REQ-DET-3 provider fault the
+// host classified after startup. A runtime fault (exit_code nil) leaves the
+// status alone (the CLI stays up and waits for its reset) but pushes a status
+// frame carrying the fault right away. An exit fault arrives just before its
+// ChildExited, whose failed status then carries it.
+bridge_pty_host_apply_fault_detected :: proc(instance: string, fault: contracts.Provider_Fault, exit_code: Maybe(i32) = nil) {
+	if strings.trim_space(instance) == "" || fault.kind == .None do return
+	code, exited := exit_code.?
+	fmt.println("bridge pty-host: provider fault", instance, "kind=", contracts.provider_fault_kind_name(fault.kind),
+		"scope=", contracts.provider_fault_scope_name(fault.scope), "phase=", contracts.provider_fault_phase_name(fault.phase),
+		"reason=", fault.reason_code, "exit_code=", code if exited else 0)
+	bridge_runtime_record_provider_fault(instance, fault)
 }
 
 // bridge_pty_host_apply_activity maps a classified burst to a hub activity report,
