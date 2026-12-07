@@ -73,7 +73,8 @@ knowledge_check_topics :: proc(matches: []string, allocator := context.temp_allo
 //   carried in the emitted event).
 Knowledge_Check_Event_Type :: "chain.knowledge_check"
 Knowledge_Check_Clear_Event_Type :: "chain.knowledge_check_clear"
-Knowledge_Check_Max_Topics :: 3
+// The Bridge keeps one topic per 10 done tasks, up to this many (REQ-KCFIX-3).
+Knowledge_Check_Max_Topics :: 10
 // shortcut: the agent sees at most this many matched tasks per topic; the
 // event's counts stay exact.
 Knowledge_Check_Max_Topic_Tasks :: 20

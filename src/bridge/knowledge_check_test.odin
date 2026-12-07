@@ -76,9 +76,12 @@ knowledge_check_picks_topics_most_tasks_share :: proc(t: ^testing.T) {
 	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
 	score, scored := knowledge_check_score(&env, kc_check(ids))
 	if !testing.expect(t, scored) do return
-	// Telegram (2 tasks) passes the count rule but the three larger topics fill the cap.
-	testing.expect_value(t, kc_topic_ids(score), "ktop_migration=14,ktop_jetstream=10,ktop_arena=7")
+	// 35 tasks keep up to 4 topics, most votes first; Telegram (2 votes) is
+	// the fourth. The invoice tasks match nothing.
+	testing.expect_value(t, kc_topic_ids(score), "ktop_migration=14,ktop_jetstream=10,ktop_arena=7,ktop_telegram=2")
 	testing.expect_value(t, score.tasks, 35)
+	testing.expect_value(t, score.items, 37) // 35 titles + 1 decision + 1 dead end
+	testing.expect(t, score.topics[0].votes > 14, "the migration decision and dead end vote too")
 	testing.expect_value(t, score.decisions, 1)
 	testing.expect_value(t, score.dead_ends, 1)
 
@@ -86,15 +89,15 @@ knowledge_check_picks_topics_most_tasks_share :: proc(t: ^testing.T) {
 	testing.expect_value(t, event.type, contracts.Knowledge_Check_Event_Type)
 	testing.expect_value(t, event.idempotency_key, "chain_kc:1")
 	data := event.data.(json.Object)
-	testing.expect_value(t, len(data["matches"].(json.Array)), 14 + 10 + 7)
+	testing.expect_value(t, len(data["matches"].(json.Array)), 14 + 10 + 7 + 2)
 	testing.expect_value(t, data["max_task_count"].(json.Integer), 14)
 	// Ids and counts only: no task text reaches the Hub.
 	body, _ := json.marshal(event, allocator = context.temp_allocator)
 	testing.expect(t, !strings.contains(string(body), "ledger") && !strings.contains(string(body), "Telegram"), string(body))
 }
 
-// A reopened chain lists only the tasks changed since the last check. With
-// fewer than 3 tasks a topic counts only when every task matched it.
+// A reopened chain lists only the tasks changed since the last check. A topic
+// needs 2 votes: one vote each for two topics keeps neither.
 @(test)
 knowledge_check_reopened_chain_scores_only_new_tasks :: proc(t: ^testing.T) {
 	state := Task_Chain_Search_State{}
@@ -220,23 +223,110 @@ knowledge_check_locked_vault_writes_nothing :: proc(t: ^testing.T) {
 }
 
 @(test)
-knowledge_check_count_rule :: proc(t: ^testing.T) {
+knowledge_check_vote_rule :: proc(t: ^testing.T) {
 	names :: proc(topics: []Knowledge_Check_Topic) -> string {
 		out := make([dynamic]string, context.temp_allocator)
-		for topic in topics do append(&out, topic.id)
+		for topic in topics do append(&out, fmt.tprintf("%s=%d/%d", topic.id, topic.votes, len(topic.task_ids)))
 		return strings.join(out[:], ",", context.temp_allocator)
 	}
-	tasks := []string{"t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10"}
-	// 10 tasks: a topic needs 2 tasks (20% of 10 is also 2); singletons drop.
-	testing.expect_value(t, names(knowledge_check_pick(tasks, {"a", "a", "b", "c", "c", "c", "d", "", "e", "a"})), "a,c")
-	// Fewer than 3 tasks: only a topic both matched.
-	testing.expect_value(t, names(knowledge_check_pick(tasks[:2], {"a", "a"})), "a")
-	testing.expect_value(t, names(knowledge_check_pick(tasks[:2], {"a", "b"})), "")
-	testing.expect_value(t, names(knowledge_check_pick(tasks[:1], {""})), "")
-	// 5 tasks: one task is 20%.
-	testing.expect_value(t, names(knowledge_check_pick(tasks[:5], {"b", "a", "", "", ""})), "a,b")
-	// At most 3, most matched first, ties by id.
-	testing.expect_value(t, names(knowledge_check_pick(tasks, {"d", "d", "c", "c", "b", "b", "a", "a", "a", ""})), "a,b,c")
+	// Two items of one task are 2 votes from 1 task; one item is not enough.
+	testing.expect_value(t, names(knowledge_check_pick({"t1", "t1"}, {"a", "a"}, 1)), "a=2/1")
+	testing.expect_value(t, names(knowledge_check_pick({"t1"}, {"a"}, 1)), "")
+	testing.expect_value(t, names(knowledge_check_pick({"t1", "t2"}, {"a", "b"}, 2)), "")
+	testing.expect_value(t, names(knowledge_check_pick({"t1"}, {""}, 1)), "")
+	// Most votes first, ties by id, singletons drop; the cap follows the task count.
+	items := []string{"t1", "t1", "t2", "t3", "t3", "t3", "t4", "t5", "t6", "t6"}
+	tops := []string{"d", "d", "c", "c", "c", "b", "e", "", "b", "a"}
+	testing.expect_value(t, names(knowledge_check_pick(items, tops, 25)), "c=3/2,b=2/2,d=2/1")
+	testing.expect_value(t, names(knowledge_check_pick(items, tops, 9)), "c=3/2")
+	// One topic per 10 done tasks, at least 1, at most Knowledge_Check_Max_Topics.
+	testing.expect_value(t, knowledge_check_cap(0), 1)
+	testing.expect_value(t, knowledge_check_cap(9), 1)
+	testing.expect_value(t, knowledge_check_cap(11), 2)
+	testing.expect_value(t, knowledge_check_cap(25), 3)
+	testing.expect_value(t, knowledge_check_cap(150), 10)
+	testing.expect_value(t, contracts.Knowledge_Check_Max_Topics, 10)
+}
+
+// The shape of the miss on chain_18eee21389a9ee4c: each task has long
+// decisions, then dead ends about testing. One clipped query per task (the old
+// check) was filled by the decisions and never reached the dead ends; per-item
+// queries let the dead ends vote for the testing topic.
+@(test)
+knowledge_check_dead_ends_vote_after_long_decisions :: proc(t: ^testing.T) {
+	state := Task_Chain_Search_State{}
+	defer task_chain_search_index_close(&state.index)
+	kr := test_keyring_from_hex(TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	filler := strings.repeat("Customer invoice footer wording stays formal and short for quarterly statements. ", 6, context.temp_allocator)
+	dead_end := "Linker failures for libcurl and sqlite outside the pinned devshell; running the suite inside the devshell fixed them"
+	docs := make([dynamic]Task_Chain_Search_Document, context.temp_allocator)
+	ids := []string{"task_ms1", "task_ms2", "task_ms3"}
+	for id, i in ids {
+		append(&docs, Task_Chain_Search_Document{kind = "task", id = id, task_id = id, chain_id = "chain_ms", project_id = "proj_kc",
+			owner_user_id = "owner", status = "done", title = fmt.tprintf("Invoice copy pass %d", i), description = "Polish invoice copy",
+			updated_at = "2026-12-01T00:00:00Z"})
+		for part in 1 ..= 3 {
+			append(&docs, Task_Chain_Search_Document{kind = "decision", id = id, task_id = id, attempt_no = 1, part = part,
+				chain_id = "chain_ms", owner_user_id = "owner", description = fmt.tprintf("%d. %s", part, filler)})
+		}
+		// Repeated on a second attempt: still one item.
+		for attempt in 1 ..= 2 {
+			append(&docs, Task_Chain_Search_Document{kind = "dead_end", id = id, task_id = id, attempt_no = attempt, part = 1,
+				chain_id = "chain_ms", owner_user_id = "owner", description = dead_end})
+		}
+	}
+	if !testing.expect(t, prompt_test_add(&state, docs[:])) do return
+	topic := recall_topic_fixture(&kr, "ktop_testing", "linker-failures", "Linker failures",
+		"Linker failures: libcurl and sqlite libraries come from the pinned devshell, so run the suite inside the devshell")
+	page := contracts.Recall_Feed_Page{next_revision = 400, documents = []contracts.Recall_Feed_Document{{
+		revision = 400, operation = "upsert", owner_user_id = "owner", kind = "topic", id = "ktop_testing", topic = topic}}}
+	if !testing.expect(t, recall_feed_apply_page(&state.index, page, "owner", &kr)) do return
+	// The old single query: title, then decisions, then dead ends, clipped.
+	old := strings.concatenate({"Invoice copy pass 0\n1. ", filler, "\n2. ", filler, "\n3. ", filler, "\n", dead_end}, context.temp_allocator)
+	testing.expect(t, !strings.contains(recall_completion_clip(old, KNOWLEDGE_CHECK_QUERY_BYTES), "devshell"), "the old query never reached the dead end")
+	env := Knowledge_Check_Env{owner = "owner", state = &state, now = prompt_test_now()}
+	check := kc_check(ids)
+	check.chain_id = "chain_ms"
+	score, scored := knowledge_check_score(&env, check)
+	if !testing.expect(t, scored) do return
+	testing.expect_value(t, kc_topic_ids(score), "ktop_testing=3")
+	testing.expect_value(t, score.items, 3 * (1 + 3 + 1))
+	testing.expect_value(t, score.dead_ends, 6)
+}
+
+// Batches stay under the Hub's body limit and event count, in order.
+@(test)
+knowledge_check_batches_fit_the_body_limit :: proc(t: ^testing.T) {
+	topics := make([]Knowledge_Check_Topic, contracts.Knowledge_Check_Max_Topics, context.temp_allocator)
+	for &topic, i in topics {
+		topic.id = fmt.tprintf("ktop_%016x", i)
+		topic.votes = 40
+		topic.task_ids = make([dynamic]string, context.temp_allocator)
+		for j in 0 ..< contracts.Knowledge_Check_Max_Topic_Tasks do append(&topic.task_ids, fmt.tprintf("task_%016x", j))
+	}
+	events := make([dynamic]contracts.Bridge_Event, context.temp_allocator)
+	for i in 0 ..< contracts.Knowledge_Check_Batch * 3 {
+		check := kc_check({"task_1"}, i64(i + 1))
+		check.chain_id = fmt.tprintf("chain_%016x", i)
+		append(&events, knowledge_check_event(check, {topics = topics, tasks = 150}))
+	}
+	single, _ := json.marshal(events[0], allocator = context.temp_allocator)
+	testing.expect(t, len(single) > 8 * 1024, "a full event is large enough that 8 per POST would not fit")
+	runs := knowledge_check_batches(events[:])
+	next := 0
+	for run in runs {
+		testing.expect_value(t, run[0], next)
+		testing.expect(t, run[1] > run[0] && run[1] - run[0] <= contracts.Bridge_Event_Batch_Max)
+		body, _ := json.marshal(contracts.Bridge_Events_Input{events[run[0]:run[1]]}, allocator = context.temp_allocator)
+		testing.expect(t, len(body) <= contracts.Bridge_Event_Max_Body, fmt.tprintf("batch %v is %d bytes", run, len(body)))
+		next = run[1]
+	}
+	testing.expect_value(t, next, len(events))
+	testing.expect(t, len(runs) > 1)
+	small := []contracts.Bridge_Event{{type = "x"}, {type = "y"}}
+	testing.expect_value(t, len(knowledge_check_batches(small)), 1)
+	testing.expect_value(t, len(knowledge_check_batches(nil)), 0)
 }
 
 // Completed chains are compacted: the task row keeps no text. The check still
@@ -299,10 +389,12 @@ knowledge_check_unrelated_task_matches_no_topic :: proc(t: ^testing.T) {
 		testing.expect(t, scored && len(score.topics) == 0, kc_topic_ids(score))
 		testing.expect_value(t, score.tasks, 1)
 	}
-	// A related single task still matches.
+	// A related single task is one vote: not enough alone. Two related tasks are.
 	score, scored := knowledge_check_score(&env, kc_check({ids[31]}, 6))
+	testing.expect(t, scored && len(score.topics) == 0, kc_topic_ids(score))
+	score, scored = knowledge_check_score(&env, kc_check({ids[31], ids[32]}, 7))
 	testing.expect(t, scored)
-	testing.expect_value(t, kc_topic_ids(score), "ktop_telegram=1")
+	testing.expect_value(t, kc_topic_ids(score), "ktop_telegram=2")
 }
 
 @(thread_local) kc_cosine_query: [2]f32

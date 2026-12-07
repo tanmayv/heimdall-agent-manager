@@ -14,19 +14,21 @@ import contracts "odin_test:contracts"
 import httpc "odin_test:lib/httpc"
 import jsonx "odin_test:lib/jsonx"
 
-// Chain knowledge check (REQ-TOPQ-3). For each completed chain the Hub lists
-// as unchecked, rank knowledge topics for every changed done task using the
-// task's own text from the local index, keep the topics many tasks share and
-// post one result per chain. Task text never leaves the Bridge; the Hub only
+// Chain knowledge check (REQ-TOPQ-3, REQ-KCFIX-1/3). For each completed chain
+// the Hub lists as unchecked, every changed done task gives several items
+// (title and goal, each decision, each dead end) from the local index; each
+// item votes for its best knowledge topic, and the topics with enough votes
+// are posted as one result per chain. Task text never leaves the Bridge; the Hub only
 // gets topic and task ids and counts. Nothing is kept between passes: a chain
 // whose result did not land stays unchecked on the Hub and is redone.
 
-// Tasks scored per pass (each may embed one query). The first chain of a pass
-// is always finished, however many tasks it has.
-KNOWLEDGE_CHECK_PASS_TASKS :: 200
+// Items scored per pass (each may embed one query). The first chain of a pass
+// is always finished, however many items it has.
+KNOWLEDGE_CHECK_PASS_ITEMS :: 200
 KNOWLEDGE_CHECK_QUERY_BYTES :: 1500
-// Events per POST: keeps the body well under contracts.Bridge_Event_Max_Body.
-KNOWLEDGE_CHECK_POST_BATCH :: 8
+// A POST stays under this many encoded bytes (and Bridge_Event_Batch_Max
+// events); the margin covers the {"events":[...]} envelope.
+KNOWLEDGE_CHECK_POST_BYTES :: contracts.Bridge_Event_Max_Body - 1024
 
 Knowledge_Check_Vector :: #type proc(state: ^Task_Chain_Search_State, query: string, buffer: []f32) -> Recall_Query_Vector
 
@@ -41,19 +43,21 @@ Knowledge_Check_Env :: struct {
 	now: time.Time,
 }
 
-Knowledge_Check_Task :: struct {
-	id, query: string,
+// One query of a done task: its title and goal, one decision or one dead end.
+Knowledge_Check_Item :: struct {
+	task_id, query: string,
 	text: string, // query is a prefix of text; wipe text
 }
 
 Knowledge_Check_Topic :: struct {
 	id: string,
-	task_ids: [dynamic]string,
+	votes: int,
+	task_ids: [dynamic]string, // distinct, first vote first
 }
 
 Knowledge_Check_Score :: struct {
 	topics: []Knowledge_Check_Topic,
-	tasks, decisions, dead_ends: int,
+	tasks, items, decisions, dead_ends: int,
 }
 
 knowledge_check_admitted :: proc(state: ^Task_Chain_Search_State, generation: i64) -> bool {
@@ -69,15 +73,18 @@ knowledge_check_append :: proc(b: ^strings.Builder, text: string) {
 	strings.write_string(b, text)
 }
 
-// The listed tasks that are done, with their query text: title, then
-// decisions and dead ends, then description and goal, so clipping drops the
-// longest and least specific text first. Caller holds the index lock; the
-// result is in the temp allocator and must be wiped (knowledge_check_wipe).
-knowledge_check_tasks :: proc(index: ^Task_Chain_Search_Index, owner, chain: string, task_ids: []string) -> (tasks: []Knowledge_Check_Task, decisions, dead_ends: int, ok: bool) {
+// The items of the listed tasks that are done: one for title and goal (and
+// description), one per decision and one per dead end, deduplicated across
+// attempts and each clipped to KNOWLEDGE_CHECK_QUERY_BYTES. Separate items
+// keep long decisions from crowding dead ends out of a single clipped query.
+// The submit summary is not used: it repeats the dead ends and is dropped
+// when a chain is compacted. Caller holds the index lock; the result is in the
+// temp allocator and must be wiped (knowledge_check_wipe).
+knowledge_check_items :: proc(index: ^Task_Chain_Search_Index, owner, chain: string, task_ids: []string) -> (items: []Knowledge_Check_Item, tasks, decisions, dead_ends: int, ok: bool) {
 	ta := context.temp_allocator
 	wanted := make(map[string]bool, len(task_ids), ta)
 	for id in task_ids do wanted[id] = true
-	Parts :: struct { title, notes, body: strings.Builder, done: bool }
+	Parts :: struct { head: strings.Builder, notes: [dynamic]string, seen: map[string]bool, done: bool }
 	parts := make(map[string]^Parts, len(task_ids), ta)
 	stmt: Task_Chain_Search_Stmt
 	// A completed chain's tasks are compacted: their title and goal live in
@@ -100,50 +107,62 @@ knowledge_check_tasks :: proc(index: ^Task_Chain_Search_Index, owner, chain: str
 		if p == nil {
 			if kind != "task" do continue // decisions of a task the index does not list
 			p = new(Parts, ta)
-			p.title = strings.builder_make(ta)
-			p.notes = strings.builder_make(ta)
-			p.body = strings.builder_make(ta)
+			p.head = strings.builder_make(ta)
+			p.notes = make([dynamic]string, ta)
+			p.seen = make(map[string]bool, ta)
 			parts[strings.clone(id, ta)] = p
 		}
 		switch kind {
 		case "task":
 			p.done = recall_borrow_column(stmt, 2) == "done"
-			knowledge_check_append(&p.title, recall_borrow_column(stmt, 3))
-			knowledge_check_append(&p.title, recall_borrow_column(stmt, 5))
-			knowledge_check_append(&p.body, recall_borrow_column(stmt, 4))
-		case "decision":
-			if p.done do decisions += 1
-			knowledge_check_append(&p.notes, recall_borrow_column(stmt, 4))
-		case "dead_end":
-			if p.done do dead_ends += 1
-			knowledge_check_append(&p.notes, recall_borrow_column(stmt, 4))
+			knowledge_check_append(&p.head, recall_borrow_column(stmt, 3))
+			knowledge_check_append(&p.head, recall_borrow_column(stmt, 5))
+			knowledge_check_append(&p.head, recall_borrow_column(stmt, 4))
+		case "decision", "dead_end":
+			if p.done && kind == "decision" do decisions += 1
+			if p.done && kind == "dead_end" do dead_ends += 1
+			note := strings.trim_space(recall_borrow_column(stmt, 4))
+			if note == "" || strings.contains(note, "vault:") || p.seen[note] do continue
+			note = strings.clone(note, ta)
+			p.seen[note] = true // a later attempt often repeats an earlier one
+			append(&p.notes, note)
 		}
 	}
-	out := make([dynamic]Knowledge_Check_Task, 0, len(task_ids), ta)
+	out := make([dynamic]Knowledge_Check_Item, 0, len(task_ids), ta)
+	add :: proc(out: ^[dynamic]Knowledge_Check_Item, id, text: string) {
+		query := recall_completion_clip(text, min(KNOWLEDGE_CHECK_QUERY_BYTES, contracts.AGENT_RECALL_MAX_QUERY_BYTES))
+		append(out, Knowledge_Check_Item{id, query, text})
+	}
 	for id in task_ids {
 		p := parts[id]
-		if p == nil || !p.done do continue
-		b := strings.builder_make(ta)
-		knowledge_check_append(&b, strings.to_string(p.title))
-		knowledge_check_append(&b, strings.to_string(p.notes))
-		knowledge_check_append(&b, strings.to_string(p.body))
-		for s in ([]^strings.Builder{&p.title, &p.notes, &p.body}) do crypto.zero_explicit(raw_data(s.buf), len(s.buf))
-		text := strings.to_string(b)
-		query := recall_completion_clip(text, min(KNOWLEDGE_CHECK_QUERY_BYTES, contracts.AGENT_RECALL_MAX_QUERY_BYTES))
-		append(&out, Knowledge_Check_Task{id, query, text})
+		if p == nil do continue
+		if !p.done {
+			crypto.zero_explicit(raw_data(p.head.buf), len(p.head.buf))
+			for note in p.notes do crypto.zero_explicit(raw_data(note), len(note))
+			continue
+		}
+		tasks += 1
+		add(&out, id, strings.to_string(p.head))
+		for note in p.notes do add(&out, id, note)
 	}
-	return out[:], decisions, dead_ends, true
+	return out[:], tasks, decisions, dead_ends, true
 }
 
-knowledge_check_wipe :: proc(tasks: []Knowledge_Check_Task) {
-	for task in tasks do if task.text != "" do crypto.zero_explicit(raw_data(task.text), len(task.text))
+knowledge_check_wipe :: proc(items: []Knowledge_Check_Item) {
+	for item in items do if item.text != "" do crypto.zero_explicit(raw_data(item.text), len(item.text))
 }
 
-// The count rule (REQ-TOPQ-3). tops[i] is task i's best topic ("" = none).
-// A topic is kept when it is the top match for at least 2 tasks or 20% of
-// them; with fewer than 3 tasks only a topic every task matched counts. At
-// most Knowledge_Check_Max_Topics, most matched first.
-knowledge_check_pick :: proc(task_ids, tops: []string) -> []Knowledge_Check_Topic {
+// Topics kept for a chain of done_tasks tasks (REQ-KCFIX-3): one per 10
+// tasks, at least 1 and at most Knowledge_Check_Max_Topics.
+knowledge_check_cap :: proc(done_tasks: int) -> int {
+	return clamp((done_tasks + 9) / 10, 1, contracts.Knowledge_Check_Max_Topics)
+}
+
+// The vote rule (REQ-KCFIX-1). tops[i] is item i's best topic ("" = none) and
+// item_tasks[i] its task. A topic is kept with at least 2 votes, which may
+// come from one task; the most voted knowledge_check_cap(done_tasks) topics
+// are returned, ties by id. task_ids lists each voting task once.
+knowledge_check_pick :: proc(item_tasks, tops: []string, done_tasks: int) -> []Knowledge_Check_Topic {
 	ta := context.temp_allocator
 	by_topic := make(map[string]int, ta)
 	topics := make([dynamic]Knowledge_Check_Topic, ta)
@@ -155,23 +174,20 @@ knowledge_check_pick :: proc(task_ids, tops: []string) -> []Knowledge_Check_Topi
 			by_topic[top] = at
 			append(&topics, Knowledge_Check_Topic{id = top, task_ids = make([dynamic]string, ta)})
 		}
-		append(&topics[at].task_ids, task_ids[i])
+		topic := &topics[at]
+		topic.votes += 1
+		if !slice.contains(topic.task_ids[:], item_tasks[i]) do append(&topic.task_ids, item_tasks[i])
 	}
-	n := len(tops)
 	kept := make([dynamic]Knowledge_Check_Topic, ta)
-	for topic in topics {
-		count := len(topic.task_ids)
-		keep := count == n if n < 3 else (count >= 2 || count * 5 >= n)
-		if keep do append(&kept, topic)
-	}
+	for topic in topics do if topic.votes >= 2 do append(&kept, topic)
 	slice.sort_by(kept[:], proc(a, b: Knowledge_Check_Topic) -> bool {
-		if len(a.task_ids) != len(b.task_ids) do return len(a.task_ids) > len(b.task_ids)
+		if a.votes != b.votes do return a.votes > b.votes
 		return a.id < b.id
 	})
-	return kept[:min(len(kept), contracts.Knowledge_Check_Max_Topics)]
+	return kept[:min(len(kept), knowledge_check_cap(done_tasks))]
 }
 
-// A task counts toward a topic only on absolute evidence. Within topic
+// An item counts toward a topic only on absolute evidence. Within topic
 // sections something always ranks first, so the fused (rank-based) score
 // cannot tell a real match from the least bad one.
 // - With usable vectors: the best section's raw cosine. Calibrated on the
@@ -260,39 +276,39 @@ knowledge_check_shared_terms :: proc(terms: map[string]bool, text: string) -> in
 knowledge_check_score :: proc(env: ^Knowledge_Check_Env, check: contracts.Knowledge_Check_Source) -> (score: Knowledge_Check_Score, ok: bool) {
 	ta := context.temp_allocator
 	state := env.state
-	tasks: []Knowledge_Check_Task
+	items: []Knowledge_Check_Item
 	{
 		sync.rw_mutex_shared_lock(&state.mutex)
 		defer sync.rw_mutex_shared_unlock(&state.mutex)
 		if state.vault_locked || state.vault_generation != env.generation || state.index.db == nil || !state.index.recall_ready do return
-		tasks, score.decisions, score.dead_ends, ok = knowledge_check_tasks(&state.index, env.owner, check.chain_id, check.task_ids)
+		items, score.tasks, score.decisions, score.dead_ends, ok = knowledge_check_items(&state.index, env.owner, check.chain_id, check.task_ids)
 		if !ok do return
 		ok = false
 	}
-	defer knowledge_check_wipe(tasks)
-	ids := make([]string, len(tasks), ta)
-	tops := make([]string, len(tasks), ta)
+	defer knowledge_check_wipe(items)
+	ids := make([]string, len(items), ta)
+	tops := make([]string, len(items), ta)
 	buffer: [1024]f32
 	defer crypto.zero_explicit(&buffer, size_of(buffer))
-	for task, i in tasks {
-		ids[i] = task.id
-		if !recall_query_input_valid(task.query) do continue // no readable text: counts, matches nothing
+	for item, i in items {
+		ids[i] = item.task_id
+		if !recall_query_input_valid(item.query) do continue // no readable text: matches nothing
 		// Embed outside the lock, then check the index is still the one read.
-		vector := env.vector_for(state, task.query, buffer[:]) if env.vector_for != nil else {}
+		vector := env.vector_for(state, item.query, buffer[:]) if env.vector_for != nil else {}
 		sync.rw_mutex_shared_lock(&state.mutex)
 		if state.vault_locked || state.vault_generation != env.generation || state.index.db == nil {
 			sync.rw_mutex_shared_unlock(&state.mutex)
 			return
 		}
 		if vector.fingerprint != state.index.vector_fingerprint || !recall_vectors_usable(&state.index) do vector = {}
-		top, found := knowledge_check_best_topic(&state.index, task.query,
+		top, found := knowledge_check_best_topic(&state.index, item.query,
 			{owner = env.owner, kinds = "topic-section", viewer_project = check.project_id}, vector)
 		tops[i] = top // temp allocator, like tops
 		sync.rw_mutex_shared_unlock(&state.mutex)
 		if !found do return
 	}
-	score.tasks = len(tasks)
-	score.topics = knowledge_check_pick(ids, tops)
+	score.items = len(items)
+	score.topics = knowledge_check_pick(ids, tops, score.tasks)
 	return score, true
 }
 
@@ -336,6 +352,26 @@ knowledge_check_event :: proc(check: contracts.Knowledge_Check_Source, score: Kn
 knowledge_check_next_cursor :: proc(checks: []contracts.Knowledge_Check_Source, handled: int) -> i64 {
 	if handled > 0 && handled < len(checks) do return checks[handled-1].queue_seq
 	return checks[len(checks)-1].queue_seq if len(checks) >= contracts.Knowledge_Check_Batch else 0
+}
+
+// Splits events into [start, end) runs whose encoded size stays under
+// KNOWLEDGE_CHECK_POST_BYTES and count under Bridge_Event_Batch_Max. With up
+// to Knowledge_Check_Max_Topics x Knowledge_Check_Max_Topic_Tasks matches an
+// event is about 10 KB, so a fixed count could pass the Hub's body limit.
+knowledge_check_batches :: proc(events: []contracts.Bridge_Event) -> [][2]int {
+	runs := make([dynamic][2]int, context.temp_allocator)
+	start, bytes := 0, 0
+	for event, i in events {
+		body, err := json.marshal(event, allocator = context.temp_allocator)
+		size := len(body) + 1 if err == nil else KNOWLEDGE_CHECK_POST_BYTES // unmeasurable: post it alone
+		if i > start && (bytes + size > KNOWLEDGE_CHECK_POST_BYTES || i - start >= contracts.Bridge_Event_Batch_Max) {
+			append(&runs, [2]int{start, i})
+			start, bytes = i, 0
+		}
+		bytes += size
+	}
+	if start < len(events) do append(&runs, [2]int{start, len(events)})
+	return runs[:]
 }
 
 // Posts one batch. false = retry later (transport failure or a result the Hub
@@ -392,17 +428,17 @@ bridge_knowledge_check_refresh :: proc(owner: string, generation: i64, env_arg :
 	events := make([dynamic]contracts.Bridge_Event, context.temp_allocator)
 	spent, handled := 0, 0
 	for check in checks {
-		if handled > 0 && spent >= KNOWLEDGE_CHECK_PASS_TASKS do break
+		if handled > 0 && spent >= KNOWLEDGE_CHECK_PASS_ITEMS do break
 		score, ok := knowledge_check_score(&env, check)
 		if !ok do return // locked or reindexed: post nothing, keep the cursor
 		append(&events, knowledge_check_event(check, score))
-		spent += max(score.tasks, 1)
+		spent += max(score.items, 1)
 		handled += 1
 	}
-	for start := 0; start < len(events); start += KNOWLEDGE_CHECK_POST_BATCH {
-		if !knowledge_check_post(&env, headers[:], events_path, events[start:min(start + KNOWLEDGE_CHECK_POST_BATCH, len(events))]) {
+	for batch in knowledge_check_batches(events[:]) {
+		if !knowledge_check_post(&env, headers[:], events_path, events[batch[0]:batch[1]]) {
 			// Earlier batches landed; their chains are no longer unchecked.
-			if start > 0 do env.cursor^ = checks[start-1].queue_seq
+			if batch[0] > 0 do env.cursor^ = checks[batch[0]-1].queue_seq
 			return
 		}
 	}

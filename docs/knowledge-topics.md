@@ -95,8 +95,8 @@ sends only the updated header. Edit and pin both return a pending card.
 
 When a chain completes, the Hub queues a knowledge check for it. The
 unlocked Bridge matches the chain's changed done tasks against your topics and
-reports which topics several tasks share (see "Knowledge check" in
-[recall.md](recall.md) for the count rule and privacy). The check then has one
+reports which topics its decisions, dead ends and goals point to (see
+"Knowledge check" in [recall.md](recall.md) for the vote rule and privacy). The check then has one
 of four states:
 
 | State | Meaning |

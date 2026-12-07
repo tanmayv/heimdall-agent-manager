@@ -1,5 +1,6 @@
 package actions
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
@@ -28,7 +29,7 @@ knowledge_check_events_scenario :: proc(t: ^testing.T, f: ^Action_Test) {
 	tc_impl: sqlite.Taskchain_Repo_SQLite
 	f.repos.taskchains = sqlite.new_taskchain_repository(&tc_impl, &f.db)
 	for q in ([]string{
-		`INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES('chain_kc','owner','c','1','1'),('chain_clear','owner','c','1','1'),('chain_fail','owner','c','1','1');`,
+		`INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES('chain_kc','owner','c','1','1'),('chain_clear','owner','c','1','1'),('chain_fail','owner','c','1','1'),('chain_ten','owner','c','1','1');`,
 		`UPDATE task_chains SET status='completed',completion_summary='done',completed_at='2026-12-01T04:00:00Z';`,
 	}) {
 		if !testing.expect(t, sqlite.exec(&f.db, q), q) do return
@@ -88,6 +89,24 @@ knowledge_check_events_scenario :: proc(t: ^testing.T, f: ^Action_Test) {
 	outbox, _ = bridge_test_counts(t, f, contracts.Knowledge_Check_Clear_Event_Type)
 	testing.expect_value(t, outbox, i64(1))
 
+	// Up to Knowledge_Check_Max_Topics (10) topics are accepted; one more is not.
+	topics_data :: proc(n: int) -> string {
+		ids := make([dynamic]string, context.temp_allocator)
+		matches := make([dynamic]string, context.temp_allocator)
+		for i in 0 ..< n {
+			append(&ids, fmt.tprintf(`"ktop_%02d"`, i))
+			append(&matches, fmt.tprintf(`"ktop_%02d:task_%02d"`, i, i))
+		}
+		return fmt.tprintf(`{{"generation":1,"through":"2026-12-01T02:00:00Z","new_task_count":%d,"new_decision_count":0,"new_dead_end_count":0,"topic_ids":[%s],"topic_count":%d,"max_task_count":1,"matches":[%s]}`,
+			n, strings.join(ids[:], ",", context.temp_allocator), n, strings.join(matches[:], ",", context.temp_allocator))
+	}
+	testing.expect_value(t, ingest(&svc, auth, bridge_test_event(contracts.Knowledge_Check_Event_Type, "chain_ten:1", "chain_ten", topics_data(contracts.Knowledge_Check_Max_Topics + 1))), "invalid_data")
+	testing.expect_value(t, ingest(&svc, auth, bridge_test_event(contracts.Knowledge_Check_Event_Type, "chain_ten:1", "chain_ten", topics_data(contracts.Knowledge_Check_Max_Topics))), "accepted")
+	ten, ten_found, _ := repo.knowledge_check_get(repo.ctx, "owner", "chain_ten")
+	testing.expect(t, ten_found && ten.state == "needs_action" && len(ten.topics) == contracts.Knowledge_Check_Max_Topics)
+	outbox, _ = bridge_test_counts(t, f, contracts.Knowledge_Check_Event_Type)
+	testing.expect_value(t, outbox, i64(2))
+
 	// A failure after the state write leaves the row, receipt and outbox untouched.
 	failing := make([]content.Bridge_Event_Type, len(content.BRIDGE_EVENT_TYPES), context.temp_allocator)
 	copy(failing, content.BRIDGE_EVENT_TYPES)
@@ -95,8 +114,8 @@ knowledge_check_events_scenario :: proc(t: ^testing.T, f: ^Action_Test) {
 	testing.expect_value(t, ingest(&svc, auth, bridge_test_event(contracts.Knowledge_Check_Event_Type, "chain_fail:1", "chain_fail", kc_found_data), failing), "internal_error")
 	testing.expect_value(t, state(repo, "chain_fail"), "unchecked")
 	outbox, receipts = bridge_test_counts(t, f, contracts.Knowledge_Check_Event_Type)
-	testing.expect_value(t, outbox, i64(1))
-	testing.expect_value(t, receipts, 1)
+	testing.expect_value(t, outbox, i64(2))
+	testing.expect_value(t, receipts, 2)
 
 	// The agent verb: generation-checked, idempotent, note sealed.
 	key: [32]byte

@@ -217,14 +217,16 @@ evidence.
 
 After a chain completes, the unlocked Bridge checks it against knowledge
 topics as one more step of its 30-second refresh pass. It pulls up to 16
-unchecked chains from `GET /api/v1/bridge/knowledge-checks`, and for each
-changed done task builds a query from the task's title and goal, decisions,
-dead ends and then its description (1,500 bytes at most, clipped from the end,
-so the description goes first). A part that still holds a sealed `vault:`
-token is left out. It ranks the topic sections the
-task's project can see and takes the best topic per task, but only when the
-match is strong enough on its own; something always ranks first, so rank alone
-is not evidence:
+unchecked chains from `GET /api/v1/bridge/knowledge-checks`, and turns each
+changed done task into several items: one for its title, goal and
+description, one per decision and one per dead end (repeats across attempts
+count once; each item is clipped at 1,500 bytes). Separate items stop long
+decisions from crowding the dead ends out of a single clipped query. The
+submit summary is not used: it repeats the dead ends and is dropped when a
+chain is compacted. A part that still holds a sealed `vault:` token is left
+out. Each item ranks the topic sections the task's project can see and votes
+for its best topic, but only when the match is strong enough on its own;
+something always ranks first, so rank alone is not evidence:
 
 - With embeddings ready, the best section's cosine similarity must be at least
   0.70. On the production model (bge-small-en-v1.5) related tasks scored 0.71
@@ -233,19 +235,18 @@ is not evidence:
   task (short, filler and project-wide words such as "bridge" or "build" don't
   count).
 
-A task with no match still counts toward the total.
-
-A topic is kept when it is the best match for at least 2 tasks or 20% of
-them, at most 3 topics. With fewer than 3 tasks, only a topic every task
-matched counts. With 3 to 5 tasks, 20% is a single task, so each task's best
-topic counts. The result goes to `POST /api/v1/bridge/events` as
+A topic is kept with at least 2 votes, which may come from one task. The
+chain keeps one topic per 10 done tasks (at least 1, at most 10), most votes
+first, ties by topic id; each topic lists the tasks that voted for it. The
+result goes to `POST /api/v1/bridge/events` as
 `chain.knowledge_check` (topics found) or `chain.knowledge_check_clear`, keyed
 `<chain_id>:<generation>`. It carries ids and counts only, never task text.
 
 Nothing is kept on the Bridge between passes. If the vault locks, the index
 changes or a post fails, the chain stays unchecked on the Hub and is redone;
-the key makes a repeat a duplicate. A pass scores about 200 tasks and always
-finishes its first chain.
+the key makes a repeat a duplicate. A pass scores about 200 items and always
+finishes its first chain. Results are posted in batches sized to stay under
+the Hub's 64 KB body limit.
 
 Completed tasks are compacted and their rows carry no text. The Hub still sends
 a compacted task's title and goal, and the Bridge keeps them in a table search
