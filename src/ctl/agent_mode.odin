@@ -252,6 +252,7 @@ ctl_v2_agents :: proc(endpoint, token: string, tokens, args: []string) {
 		if v := option_value(args, "--provider", ""); v != "" do append(&fields, json_kv("provider", v))
 		if v := option_value(args, "--model", ""); v != "" do append(&fields, json_kv("model", v))
 		if v := option_value(args, "--chain", ""); v != "" do append(&fields, json_kv("chain_id", v))
+		ctl_append_provider_group_fields(&fields, args)
 		ctl_agent_call(endpoint, token, "agent.agents.new_instance", json_object_from_slice(fields[:]))
 	case "force-stop", "force-restart":
 		inst := pos(tokens, 1)
@@ -456,7 +457,7 @@ ctl_v2_task_chain_fleet :: proc(endpoint, token: string, tokens, args: []string)
 		bm_file, _ := ctl_read_json_file_flag(args, "--bridge-models-file")
 		body, body_ok := ctl_v2_fleet_set_body(args, bm_file)
 		if chain_id == "" || agent_id == "" || !body_ok {
-			fmt.println("usage: ham-ctl task-chain fleet set <chain-id> --agent <agent_id> --capacity <N> [--bridge <id>] [--provider <p>] [--model <m>] [--bridge-models <json>]")
+			fmt.println("usage: ham-ctl task-chain fleet set <chain-id> --agent <agent_id> --capacity <N> [--bridge <id>] [--provider <p>] [--model <m>] [--provider-group <pg_id> [--strategy <s>]] [--bridge-models <json>]")
 			return
 		}
 		ctl_agent_rest(endpoint, token, {method = .PUT, path = ctl_api("task-chains", chain_id, "fleets", agent_id), body = httpc.json_body(body)})
@@ -1568,6 +1569,10 @@ ctl_agentmode_task_chain_create_params :: proc(args: []string, positional_title:
 	if model := option_value(args, "--model", ""); model != "" {
 		append(&fields, json_kv("model", model))
 	}
+	if profile := option_value(args, "--provider-profile", ""); profile != "" {
+		append(&fields, json_kv("provider_profile", profile))
+	}
+	ctl_append_provider_group_fields(&fields, args)
 	return json_object_from_slice(fields[:])
 }
 
@@ -2242,10 +2247,13 @@ print_help_agents :: proc() {
 	fmt.println("  instance list [--agent <id>] [--live]   List instances (durable, with token_usage/token_totals when known; or --live).")
 	fmt.println("  new-instance <agent-id>             Launch a NEW instance of a durable agent.")
 	fmt.println("      [--project <id>] [--bridge <id>] [--provider <p>] [--model <t>] [--chain <id>]")
+	fmt.println("      [--provider-group <pg_id> [--strategy round_robin|lru|mru|ordered]]  instead of --provider/--model.")
 	fmt.println("  start   <agent-instance-id>          Start a STOPPED instance (409 if already running).")
 	fmt.println("  instance reconfigure <agent-instance-id>   Change where/how an instance runs (restarts it with a")
 	fmt.println("      fresh session; the conversation stays). Unset flags keep the current value; the project is kept.")
 	fmt.println("      [--bridge <id>] [--provider <p>] [--profile <id>] [--model <m>] [--transport pty|acp]")
+	fmt.println("      [--provider-group <pg_id> [--strategy <s>]]  Move onto a Provider Group (\"\" moves off it);")
+	fmt.println("      a different --provider/--model alone also moves the instance off its group.")
 	fmt.println("      [--permission-mode yolo|ask] [--apply now|after_turn] [--expected-revision <n>] [--idempotency-key <k>]")
 	fmt.println("      --apply after_turn on a busy instance queues the change (phase waiting_for_idle).")
 	fmt.println("      --expected-revision defaults to the instance's current configuration_revision.")
@@ -2263,6 +2271,7 @@ print_help_agents :: proc() {
 	fmt.println("  ham-ctl agents list")
 	fmt.println("  ham-ctl agents instance reconfigure inst_123 --model opus --apply after_turn")
 	fmt.println("  ham-ctl agents instance reconfigure inst_123 --transport acp")
+	fmt.println("  ham-ctl agents instance reconfigure inst_123 --provider-group pg_123 --strategy ordered")
 	fmt.println("  ham-ctl agents instance cancel-reconfiguration inst_123")
 	fmt.println("  ham-ctl agents stop inst_123 --force")
 	fmt.println("  ham-ctl agents new-instance agt_abc --project proj_x --provider claude --model smart")

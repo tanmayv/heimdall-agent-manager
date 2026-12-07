@@ -252,7 +252,7 @@ ctl_task_chains_fleet_command :: proc(transport: Ctl_Transport, tokens: []string
 		bm_file, _ := ctl_read_json_file_flag(args, "--bridge-models-file")
 		body, body_ok := ctl_v2_fleet_set_body(args, bm_file)
 		if chain_id == "" || agent_id == "" || !body_ok {
-			fmt.println("usage: ham-ctl task-chains fleet set <chain-id> --agent <agent_id> --capacity <N> [--bridge <id>] [--provider <p>] [--model <m>] [--bridge-models <json>]")
+			fmt.println("usage: ham-ctl task-chains fleet set <chain-id> --agent <agent_id> --capacity <N> [--bridge <id>] [--provider <p>] [--model <m>] [--provider-group <pg_id> [--strategy <s>]] [--bridge-models <json>]")
 			return
 		}
 		ctl_tasks_request(transport, {method = .PUT, path = ctl_api("task-chains", chain_id, "fleets", agent_id), body = httpc.json_body(body)})
@@ -422,7 +422,7 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 	if action == "create" {
 		title := option_value(args, "--title", "")
 		if title == "" {
-			fmt.println("usage: ham-ctl task-chains create --title <title> [--description <text>] [--coordinator <agt_id> --bridge <brg_id> --provider <id> --model <id> [--provider-profile <id>]] [--project <id>]")
+			fmt.println("usage: ham-ctl task-chains create --title <title> [--description <text>] [--coordinator <agt_id> --bridge <brg_id> --provider <id> --model <id> [--provider-profile <id>] | --provider-group <pg_id> [--strategy <s>]] [--project <id>]")
 			return
 		}
 		desc := option_value(args, "--description", "")
@@ -444,6 +444,9 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 			provider_profile     = option_value(args, "--provider-profile", ""),
 			model                = option_value(args, "--model", ""),
 		}
+		group, strategy, _, group_ok, group_message := ctl_provider_group_flags(args)
+		if !group_ok { fmt.println(ctl_error_json(group_message)); os.exit(2) }
+		body.provider_group_id, body.provider_group_strategy = group, strategy
 		ctl_tasks_request(transport, {method = .POST, path = ctl_api("task-chains"), body = httpc.json_body(body)})
 		return
 	}
@@ -588,7 +591,7 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 	if action == "add-agent" {
 		agent_id := option_value(args, "--agent-id", option_value(args, "--agent", ""))
 		if agent_id == "" {
-			fmt.println("usage: ham-ctl task-chains add-agent --chain <id> --agent <id> [--bridge <id>] [--provider <profile>] [--model <model>] [--project <id>]")
+			fmt.println("usage: ham-ctl task-chains add-agent --chain <id> --agent <id> [--bridge <id>] [--provider <profile>] [--model <model>] [--provider-group <pg_id> [--strategy <s>]] [--project <id>]")
 			return
 		}
 		body := Ctl_Add_Agent_Body{
@@ -599,6 +602,9 @@ ctl_task_chains_command :: proc(cmd: []string, args: []string) {
 			model      = option_value(args, "--model", ""),
 			project_id = option_value(args, "--project-id", option_value(args, "--project", "")),
 		}
+		group, strategy, _, group_ok, group_message := ctl_provider_group_flags(args)
+		if !group_ok { fmt.println(ctl_error_json(group_message)); os.exit(2) }
+		body.provider_group_id, body.provider_group_strategy = group, strategy
 		ctl_tasks_request(transport, {method = .POST, path = ctl_api("agent-instances"), body = httpc.json_body(body)})
 		return
 	}
@@ -915,6 +921,9 @@ Ctl_Chain_Create_Body :: struct {
 	provider:             string `json:"provider,omitempty"`,
 	provider_profile:     string `json:"provider_profile,omitempty"`,
 	model:                string `json:"model,omitempty"`,
+	// A Provider Group replaces provider/model for the coordinator (REQ-PG-5).
+	provider_group_id:       string `json:"provider_group_id,omitempty"`,
+	provider_group_strategy: string `json:"provider_group_strategy,omitempty"`,
 }
 
 Ctl_Chain_Update_Body :: struct {
@@ -958,6 +967,8 @@ Ctl_Add_Agent_Body :: struct {
 	provider:   string `json:"provider,omitempty"`,
 	model:      string `json:"model,omitempty"`,
 	project_id: string `json:"project_id,omitempty"`,
+	provider_group_id:       string `json:"provider_group_id,omitempty"`,
+	provider_group_strategy: string `json:"provider_group_strategy,omitempty"`,
 }
 
 Ctl_Task_Create_Body :: struct {

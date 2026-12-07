@@ -38,6 +38,11 @@ Ctl_Reconfigure_Body :: struct {
 	provider:          string `json:"provider"`,
 	provider_profile:  string `json:"provider_profile,omitempty"`,
 	model:             string `json:"model"`,
+	// provider_group_id is sent only when --provider-group is given ("" moves
+	// the instance off its group); omitted keeps the group while provider,
+	// profile and model stay the same.
+	provider_group_id:       Maybe(string) `json:"provider_group_id,omitempty"`,
+	provider_group_strategy: string        `json:"provider_group_strategy,omitempty"`,
 	permission_mode:   string `json:"permission_mode,omitempty"`,
 	runtime_transport: string `json:"runtime_transport,omitempty"`,
 	apply:             string `json:"apply,omitempty"`,
@@ -125,10 +130,28 @@ ctl_reconfigure_params :: proc(instance_id: string, current: Ctl_Instance_Config
 		expected_revision = current.configuration_revision,
 		idempotency_key   = idempotency_key,
 	}
-	if body.bridge_id == "" || body.provider == "" || body.model == "" do return "", false, "--bridge, --provider and --model must not be empty"
+	strategy := strings.trim_space(option_value(args, "--strategy", ""))
+	if has_flag(args, "--provider-group") {
+		group := strings.trim_space(option_value(args, "--provider-group", ""))
+		body.provider_group_id = group
+		if group != "" {
+			// The hub selects the group's entry on the destination bridge; the
+			// concrete runtime is sent only when the caller names it.
+			body.provider = strings.trim_space(option_value(args, "--provider", ""))
+			body.model = strings.trim_space(option_value(args, "--model", ""))
+			if _, known := contracts.provider_group_strategy_parse(strategy); strategy != "" && !known do return "", false, "--strategy is not a known Provider Group strategy"
+			body.provider_group_strategy = strategy
+		} else if strategy != "" {
+			return "", false, "--strategy needs a non-empty --provider-group"
+		}
+	} else if strategy != "" {
+		return "", false, "--strategy needs --provider-group"
+	}
+	grouped := (body.provider_group_id.? or_else "") != ""
+	if body.bridge_id == "" || (!grouped && (body.provider == "" || body.model == "")) do return "", false, "--bridge, --provider and --model must not be empty"
 	if profile := strings.trim_space(option_value(args, "--profile", "")); profile != "" {
 		body.provider_profile = profile
-	} else if body.provider == current.provider {
+	} else if !grouped && body.provider == current.provider {
 		body.provider_profile = current.provider_profile
 	}
 	if mode := option_value(args, "--permission-mode", ""); mode != "" {

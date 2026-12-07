@@ -122,7 +122,7 @@ ctl_automation_request :: proc(tokens, args: []string) -> (Ctl_Request, bool) {
 		switch flag {
 		case "--disabled", "--disable", "--enable":
  body["enabled"]=json.Boolean(flag=="--enable")
-		case "--prompt", "--name", "--min-interval", "--agent-id", "--project", "--instance-strategy", "--rule", "--instance", "--bot", "--target", "--trigger", "--trigger-json", "--delay", "--aggregate", "--filter", "--filter-file", "--entity":
+		case "--prompt", "--name", "--min-interval", "--agent-id", "--project", "--instance-strategy", "--rule", "--provider-group", "--strategy", "--instance", "--bot", "--target", "--trigger", "--trigger-json", "--delay", "--aggregate", "--filter", "--filter-file", "--entity":
 			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "--") do return {}, false
 			i += 1
 			value := args[i]
@@ -211,6 +211,24 @@ ctl_automation_request :: proc(tokens, args: []string) -> (Ctl_Request, bool) {
 				rule["provider"] = json.String(parts[1])
 				rule["model"] = json.String(model)
 				append(&rules, rule)
+			case "--provider-group":
+				// A rule placing on a Provider Group's entries: <pg_id> on any
+				// bridge, or <bridge>:<pg_id>. --strategy after it overrides
+				// the group's strategy for this rule.
+				target_given = true
+				bridge, group := "*", strings.trim_space(value)
+				if colon := strings.index_byte(group, ':'); colon >= 0 do bridge, group = group[:colon], group[colon + 1:]
+				if bridge == "" || group == "" do return {}, false
+				rule := ctl_action_object()
+				rule["bridge_id"] = json.String(bridge)
+				rule["provider_group_id"] = json.String(group)
+				append(&rules, rule)
+			case "--strategy":
+				if len(rules) == 0 || !ctl_provider_group_strategy_valid(value) do return {}, false
+				last, is_object := rules[len(rules) - 1].(json.Object)
+				if !is_object do return {}, false
+				if _, grouped := last["provider_group_id"]; !grouped do return {}, false
+				last["provider_group_strategy"] = json.String(value)
 			case "--trigger", "--trigger-json":
 				triggers_given = true
 				trigger: json.Value
@@ -342,6 +360,8 @@ CTL_AUTOMATION_MUTATION_HELP :: `Targets (one; any target flag replaces the whol
   --project <id>                  Project for an agent target.
   --instance-strategy <strategy>  reuse (default) or fresh_per_run, agent only.
   --rule <bridge>:<provider>[:<model>]  Repeat in placement order; * is a wildcard.
+  --provider-group [<bridge>:]<pg_id> [--strategy <s>]  A rule placing on a Provider
+                                  Group's entries (bridge defaults to *); mixes with --rule.
 Fields:
   --prompt <text>                 Prompt to deliver (required on create).
   --name <text>                   Optional display name.
@@ -405,7 +425,7 @@ ctl_automation_flags_valid :: proc(verb:string,args:[]string)->bool {
   switch flag {
   case "--bridge-endpoint","--agent-token": allowed=true
   case "--enable","--disable","--disabled": allowed=verb=="create" || verb=="update";takes_value=false
-  case "--name","--prompt","--min-interval","--agent-id","--project","--instance-strategy","--rule","--instance","--bot","--target","--trigger","--trigger-json","--filter","--entity","--delay","--aggregate":
+  case "--name","--prompt","--min-interval","--agent-id","--project","--instance-strategy","--rule","--provider-group","--strategy","--instance","--bot","--target","--trigger","--trigger-json","--filter","--entity","--delay","--aggregate":
    allowed=verb=="create" || verb=="update"
   case "--filter-file": allowed=verb=="create" || verb=="update" || verb=="filter-test"
   case "--event-type","--event-file": allowed=verb=="filter-test"

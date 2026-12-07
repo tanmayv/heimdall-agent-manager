@@ -986,11 +986,14 @@ Ctl_Fleet_Set_Body :: struct {
 	provider:         Maybe(string) `json:"provider,omitempty"`,
 	model:            Maybe(string) `json:"model,omitempty"`,
 	bridge_models:    json.Value    `json:"bridge_models,omitempty"`,
+	// Provider Group row (REQ-PG-5): "" clears the group; omitted keeps it.
+	provider_group_id:       Maybe(string) `json:"provider_group_id,omitempty"`,
+	provider_group_strategy: Maybe(string) `json:"provider_group_strategy,omitempty"`,
 }
 
 ctl_v2_fleet_set_body :: proc(args: []string, bridge_models_file_json := "") -> (body: Ctl_Fleet_Set_Body, ok: bool) {
 	capacity_str := option_value(args, "--capacity", "")
-	has_placement := has_flag(args, "--bridge") || has_flag(args, "--bridge-id") || has_flag(args, "--provider") || has_flag(args, "--model") || has_flag(args, "--bridge-models") || bridge_models_file_json != ""
+	has_placement := has_flag(args, "--bridge") || has_flag(args, "--bridge-id") || has_flag(args, "--provider") || has_flag(args, "--model") || has_flag(args, "--bridge-models") || has_flag(args, "--provider-group") || bridge_models_file_json != ""
 	if capacity_str == "" && !has_placement do return {}, false
 
 	// The value is sent as given: the hub rejects capacity < 1 and names the
@@ -1012,6 +1015,10 @@ ctl_v2_fleet_set_body :: proc(args: []string, bridge_models_file_json := "") -> 
 	}
 	if has_flag(args, "--provider") do body.provider = option_value(args, "--provider", "")
 	if has_flag(args, "--model") do body.model = option_value(args, "--model", "")
+	group, strategy, has_group, group_ok, _ := ctl_provider_group_flags(args)
+	if !group_ok do return {}, false
+	if has_group do body.provider_group_id = group
+	if strategy != "" do body.provider_group_strategy = strategy
 	bm_raw := bridge_models_file_json
 	if bm_raw == "" {
 		bm_raw = strings.trim_space(option_value(args, "--bridge-models", ""))

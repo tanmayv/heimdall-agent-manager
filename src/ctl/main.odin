@@ -108,6 +108,12 @@ main :: proc() {
 		return
 	}
 
+	// Provider Groups (REQ-PG-6): one REST contract for user and agent tokens.
+	if cmd[0] == "provider-group" || cmd[0] == "provider-groups" {
+		ctl_provider_group_command(cmd[1:], os.args)
+		return
+	}
+
 	// Agent API v2: when running inside a Bridge-launched agent (local endpoint +
 	// token exported by the managed run-dir bin/ham-ctl shim), the agent-facing
 	// groups dispatch through agent mode WITHOUT the `agent` prefix. This takes
