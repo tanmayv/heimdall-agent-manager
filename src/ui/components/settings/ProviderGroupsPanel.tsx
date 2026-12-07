@@ -395,9 +395,10 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
           Add model
         </Button>
         {group && !confirmDelete ? (
-          <Button variant="ghost" size="sm" className="text-danger" data-debug-id="provider-group-editor-delete" disabled={busy} onClick={() => setConfirmDelete(true)}>
+          <button type="button" data-debug-id="provider-group-editor-delete" disabled={busy} onClick={() => setConfirmDelete(true)}
+            className="inline-flex min-h-8 items-center rounded-[var(--radius-md)] px-2.5 text-body-sm text-danger hover:bg-danger-soft focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45]">
             Delete group
-          </Button>
+          </button>
         ) : null}
       </div>
 

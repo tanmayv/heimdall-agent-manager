@@ -40,7 +40,7 @@ export function ProviderStack({ providers, size = 20, max = 3, className = '', '
 }) {
   const shown = providers.slice(0, max);
   const more = providers.length - shown.length;
-  const overlap = Math.round(size * 0.3);
+  const overlap = Math.round(size * 0.2);
   return (
     <span aria-hidden="true" data-debug-id={debugId} className={cx('inline-flex shrink-0 items-center', className)}>
       {shown.map((provider, index) => (

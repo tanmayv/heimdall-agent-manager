@@ -173,12 +173,11 @@ export function RuntimeMenu({
             {manageGroups ? (
               <div className="mt-1 border-t border-subtle pt-1">
                 <Menu.Item
-                  leading={<Icon name="layers" size="sm" />}
-                  className="text-accent"
+                  leading={<Icon name="layers" size="sm" className="text-accent" />}
                   data-debug-id={`${debugPrefix}-manage-groups`}
                   onClick={openProviderGroupSettings}
                 >
-                  Manage groups
+                  <span className="text-accent">Manage groups</span>
                 </Menu.Item>
               </div>
             ) : null}
