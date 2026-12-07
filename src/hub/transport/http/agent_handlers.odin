@@ -399,7 +399,7 @@ agent_input_from_body :: proc(body: string) -> agent_service.Create_Agent_Input 
 }
 
 instance_input_from_body :: proc(body: string) -> agent_service.Create_Instance_Input {
-	return agent_service.Create_Instance_Input{agent_id = json_string(body, "agent_id"), bridge_id = json_string(body, "bridge_id"), provider = json_string(body, "provider"),provider_profile=json_string(body,"provider_profile"), model = json_string(body, "model"), project_id = domain.Project_ID(json_string(body, "project_id")), chain_id = json_string(body, "chain_id"), display_name = json_string(body, "display_name")}
+	return agent_service.Create_Instance_Input{agent_id = json_string(body, "agent_id"), bridge_id = json_string(body, "bridge_id"), provider = json_string(body, "provider"),provider_profile=json_string(body,"provider_profile"), model = json_string(body, "model"), project_id = domain.Project_ID(json_string(body, "project_id")), chain_id = json_string(body, "chain_id"), display_name = json_string(body, "display_name"), provider_group_id = json_string(body, "provider_group_id"), provider_group_strategy = json_string(body, "provider_group_strategy")}
 }
 
 support_input_from_body :: proc(body: string) -> agent_service.Support_Input {
@@ -491,6 +491,10 @@ write_agent_instance_json :: proc(b: ^strings.Builder, inst: domain.Agent_Instan
 	strings.write_string(b,"\",\"runtime_transport_override\":\"");write_handler_json_string(b,domain.runtime_transport_override_normalize(inst.runtime_transport_override))
 	strings.write_string(b,"\",\"launch_epoch\":\"");write_handler_json_string(b,inst.launch_epoch)
 	strings.write_string(b, "\",\"model\":\""); write_handler_json_string(b, inst.model)
+	// provider_group_id: the Provider Group this instance launches from ("" =
+	// provider/model above); provider/model then hold the selected entry.
+	strings.write_string(b, "\",\"provider_group_id\":\""); write_handler_json_string(b, inst.provider_group_id)
+	strings.write_string(b, "\",\"provider_group_strategy\":\""); write_handler_json_string(b, domain.provider_group_strategy_normalize(inst.provider_group_strategy))
 	strings.write_string(b, "\",\"project_id\":\""); write_handler_json_string(b, string(inst.project_id))
 	strings.write_string(b, "\",\"project_path\":\""); write_handler_json_string(b, inst.project_path)
 	strings.write_string(b, "\",\"chain_id\":\""); write_handler_json_string(b, inst.chain_id)

@@ -77,6 +77,8 @@ action_view_json :: proc(s:^actions.Service,v:actions.Action_View) -> json.Objec
 		for rule,i in v.rules {
 			obj:=action_json_object()
 			obj["bridge_id"]=rule.bridge_id;obj["provider"]=rule.provider;obj["model"]=rule.model
+			// REQ-PG-5: a rule naming a Provider Group places on its entries.
+			obj["provider_group_id"]=rule.provider_group_id;obj["provider_group_strategy"]=domain.provider_group_strategy_normalize(rule.provider_group_strategy)
 			rules[i]=obj
 		}
 		target["rules"]=rules

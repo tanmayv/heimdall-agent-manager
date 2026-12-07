@@ -47,13 +47,22 @@ parse_apply_field :: proc(o: json.Object) -> (domain.Fleet_Apply_Input, string) 
 	return input, ""
 }
 
+// runtime_object: {provider, model[, provider_profile]} or, naming a Provider
+// Group (REQ-PG-5), {provider_group_id[, provider_group_strategy]} where
+// provider/profile/model are optional (the group's representative entry fills
+// them on save).
 runtime_object :: proc(value: json.Value) -> bool {
 	o, obj := value.(json.Object)
-	if !obj || len(o) < 2 || len(o) > 3 do return false
+	if !obj || len(o) < 1 || len(o) > 5 do return false
 	for key, v in o {
-		if key != "provider" && key != "provider_profile" && key != "model" do return false
+		switch key {
+		case "provider", "provider_profile", "model", "provider_group_id", "provider_group_strategy":
+		case: return false
+		}
 		if _, typed := v.(json.String); !typed do return false
 	}
+	if group, named := o["provider_group_id"].(json.String); named && strings.trim_space(string(group)) != "" do return true
+	if _, has_strategy := o["provider_group_strategy"]; has_strategy do return false
 	for key in ([]string{"provider", "model"}) {
 		v, typed := o[key].(json.String)
 		if !typed || strings.trim_space(string(v)) == "" do return false

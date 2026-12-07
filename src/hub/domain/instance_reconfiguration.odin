@@ -19,6 +19,12 @@ Instance_Configuration :: struct {
 	// ("" follow bridge/catalog | "pty" | "acp"); runtime_transport above is the
 	// value it resolved to. The move commit trigger copies it onto the instance.
 	runtime_transport_override: string,
+	// The Provider Group the instance launches from after the move (REQ-PG-5;
+	// "" = the plain provider/profile/model above, which then hold the entry
+	// selected for this launch). The move commit trigger copies both onto the
+	// instance (provider_groups_004); a payload without them keeps the row's.
+	provider_group_id: string,
+	provider_group_strategy: string,
 }
 
 Instance_Reconfiguration_Phase :: enum {
@@ -126,7 +132,7 @@ instance_reconfiguration_holds_slot :: proc(op: Instance_Reconfiguration) -> boo
 }
 
 instance_configuration_equal :: proc(a, b: Instance_Configuration) -> bool {
-	return a.bridge_id == b.bridge_id && a.project_id == b.project_id && a.project_path == b.project_path && a.provider == b.provider && profile_effective_id(a.provider,a.provider_profile)==profile_effective_id(b.provider,b.provider_profile) && a.model == b.model && a.permission_mode == b.permission_mode && a.runtime_transport==b.runtime_transport && runtime_transport_override_normalize(a.runtime_transport_override)==runtime_transport_override_normalize(b.runtime_transport_override)
+	return a.bridge_id == b.bridge_id && a.project_id == b.project_id && a.project_path == b.project_path && a.provider == b.provider && profile_effective_id(a.provider,a.provider_profile)==profile_effective_id(b.provider,b.provider_profile) && a.model == b.model && a.permission_mode == b.permission_mode && a.runtime_transport==b.runtime_transport && runtime_transport_override_normalize(a.runtime_transport_override)==runtime_transport_override_normalize(b.runtime_transport_override) && a.provider_group_id == b.provider_group_id && provider_group_strategy_normalize(a.provider_group_strategy) == provider_group_strategy_normalize(b.provider_group_strategy)
 }
 
 instance_configuration_destroy :: proc(config: ^Instance_Configuration) {
@@ -135,6 +141,7 @@ instance_configuration_destroy :: proc(config: ^Instance_Configuration) {
 	delete(config.project_id); delete(config.project_label); delete(config.project_path)
 	delete(config.provider_profile); delete(config.provider); delete(config.model); delete(config.permission_mode)
 	delete(config.runtime_transport_override)
+	delete(config.provider_group_id); delete(config.provider_group_strategy)
 	config^ = {}
 }
 

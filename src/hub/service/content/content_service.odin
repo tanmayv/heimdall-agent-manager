@@ -95,7 +95,9 @@ Memory_Filter :: struct {
 	bridge_id:   string,
 	template_id: string,
 }
-Chat_Input :: struct { agent_id,agent_instance_id,chain_id,title,initial_body,artifact_ids_json,bridge_id,provider,provider_profile,model: string, project_id: domain.Project_ID }
+// provider_group_id/strategy (REQ-PG-5): a new instance launches from that
+// Provider Group; provider/model may then be empty.
+Chat_Input :: struct { agent_id,agent_instance_id,chain_id,title,initial_body,artifact_ids_json,bridge_id,provider,provider_profile,model: string, project_id: domain.Project_ID, provider_group_id, provider_group_strategy: string }
 // reply_to_message_id: an agent reply's explicit answered input (chat send --reply-to).
 // action_card_id: the decided card a user message reports (action_card_outcome.odin).
 Message_Input :: struct { body,artifact_ids_json,message_type,metadata_json,reply_to_message_id,action_card_id: string }

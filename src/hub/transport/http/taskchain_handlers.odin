@@ -333,6 +333,10 @@ Task_Chain_Fleet_Wire :: struct {
 	updated_at:             string                         `json:"updated_at"`,
 	provider:               string                         `json:"provider"`,
 	model:                   string                         `json:"model"`,
+	// REQ-PG-5: "" = provider/provider_profile/model above; set, the row
+	// launches from this Provider Group ("" strategy = the group's own).
+	provider_group_id:       string                         `json:"provider_group_id"`,
+	provider_group_strategy: string                         `json:"provider_group_strategy"`,
 	bridge_id:              string                         `json:"bridge_id"`,
 	// REQ-SCHED-2: no new lease of any kind for this row.
 	paused:                 bool                           `json:"paused"`,
@@ -769,6 +773,8 @@ make_chain_fleet_wire :: proc(
 		provider_profile=domain.profile_effective_id(f.provider,f.provider_profile),
 		provider               = f.provider,
 		model                   = f.model,
+		provider_group_id       = f.provider_group_id,
+		provider_group_strategy = domain.provider_group_strategy_normalize(f.provider_group_strategy),
 		bridge_id              = f.bridge_id,
 		paused                 = f.paused,
 		restarted_instance_ids = restarted_ids_maybe,
@@ -1508,7 +1514,7 @@ create_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 	}
 	if h.agents == nil do return respond_error(domain.domain_error(.Internal_Error, "agent service is not configured"), req.request_id)
-	chain, ticket, prep_err := create_chain_with_prepared_coordinator(h, auth_ctx, chain_input, agent_service.Create_Instance_Input{agent_id = coord_agent_id, bridge_id = json_string(req.body, "bridge_id"), provider = json_string(req.body, "provider"), provider_profile = json_string(req.body, "provider_profile"), model = json_string(req.body, "model"), project_id = domain.Project_ID(json_string(req.body, "project_id"))})
+	chain, ticket, prep_err := create_chain_with_prepared_coordinator(h, auth_ctx, chain_input, agent_service.Create_Instance_Input{agent_id = coord_agent_id, bridge_id = json_string(req.body, "bridge_id"), provider = json_string(req.body, "provider"), provider_profile = json_string(req.body, "provider_profile"), model = json_string(req.body, "model"), project_id = domain.Project_ID(json_string(req.body, "project_id")), provider_group_id = json_string(req.body, "provider_group_id"), provider_group_strategy = json_string(req.body, "provider_group_strategy")})
 	if prep_err.code != .None do return respond_error(prep_err, req.request_id)
 	defer agent_service.start_ticket_destroy(&ticket)
 	// The start ticket was opened in the UOW; network I/O is post-commit.
@@ -2414,6 +2420,12 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	provider := json_string(req.body, "provider")
 	provider_profile:=json_string(req.body,"provider_profile");defer delete(provider_profile)
 	model := json_string(req.body, "model")
+	// provider_group_id (REQ-PG-5): present, the row launches from that group
+	// ("" clears it); absent keeps the row's group unless provider/model change.
+	has_group := jsonx.has_key(req.body, "provider_group_id", true)
+	group_id := strings.trim_space(json_string(req.body, "provider_group_id", context.temp_allocator))
+	group_strategy := strings.trim_space(json_string(req.body, "provider_group_strategy", context.temp_allocator))
+	if !has_group && group_strategy != "" do return respond_error(domain.domain_error(.Validation_Failed, "provider_group_strategy requires provider_group_id"), req.request_id)
 	bridge_models, bridge_models_present := jsonx.extract_raw_object(req.body, "bridge_models", top_level_only = true, allocator = context.temp_allocator)
 	if jsonx.has_key(req.body, "bridge_models", top_level_only = true) && !bridge_models_present do return respond_error(domain.domain_error(.Validation_Failed, "bridge_models must be an object"), req.request_id)
 	// Optional user-confirmed restart of the role's live instances when this PUT
@@ -2429,7 +2441,7 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		defer delete(prior_fleets)
 		for prior in prior_fleets {
 			if prior.agent_id == role {
-				restart_role_instances = fleet_provider_model_changed(prior.provider, prior.model, provider, model) || domain.profile_effective_id(prior.provider,prior.provider_profile)!=domain.profile_effective_id(provider,provider_profile) || (bridge_models_present && prior.bridge_models_json != bridge_models)
+				restart_role_instances = fleet_provider_model_changed(prior.provider, prior.model, provider, model) || domain.profile_effective_id(prior.provider,prior.provider_profile)!=domain.profile_effective_id(provider,provider_profile) || (bridge_models_present && prior.bridge_models_json != bridge_models) || (has_group && (prior.provider_group_id != group_id || domain.provider_group_strategy_normalize(prior.provider_group_strategy) != domain.provider_group_strategy_normalize(group_strategy)))
 				break
 			}
 		}
@@ -2445,7 +2457,7 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	fleet_bridge_ptr: ^string
 	if has_fleet_bridge do fleet_bridge_ptr = &fleet_bridge_id
 	fleet, err := taskchain_service.upsert_fleet(h.taskchains, auth_ctx, taskchain_service.Upsert_Fleet_Input{
-		has_runtime = jsonx.has_key(req.body, "provider", true) || jsonx.has_key(req.body, "model", true),
+		has_runtime = jsonx.has_key(req.body, "provider", true) || jsonx.has_key(req.body, "model", true) || has_group,
 		chain_id         = chain_id,
 		agent_id         = agent_id,
 		capacity         = capacity,
@@ -2460,6 +2472,8 @@ upsert_chain_fleet_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		has_roles        = has_roles,
 		bridge_id        = fleet_bridge_ptr,
 		paused           = &paused if has_paused else nil,
+		provider_group_id = &group_id if has_group else nil,
+		provider_group_strategy = group_strategy,
 	})
 	if err.code != .None do return respond_error(err, req.request_id)
 	restart_results := make([dynamic]Fleet_Restart_Result, context.temp_allocator)

@@ -9,6 +9,7 @@ import dbt "odin_test:hub/platform/dbtelemetry"
 import domain "odin_test:hub/domain"
 import placement "odin_test:hub/service/placement"
 import provider_service "odin_test:hub/service/provider"
+import providergroup "odin_test:hub/service/providergroup"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import project_service "odin_test:hub/service/project"
@@ -36,6 +37,37 @@ Reconfigure_Operation_Input :: struct {
 	// the same transaction that begins the new one). Retrying the queued key
 	// returns the queued operation unchanged; an omitted apply never supersedes.
 	apply: string,
+	// provider_group_id (REQ-PG-5): with has_provider_group, the destination
+	// launches from this Provider Group ("" clears the instance's group) and
+	// provider/profile/model are the entry selected on the destination bridge.
+	// Without it (older clients), the instance keeps its group only while the
+	// request leaves provider/profile/model unchanged (or empty); a different
+	// concrete choice clears it, as on chain fleet rows.
+	provider_group_id: string,
+	provider_group_strategy: string,
+	has_provider_group: bool `json:"-"`,
+}
+
+// reconfiguration_destination_group is the group the destination names (see
+// Reconfigure_Operation_Input.provider_group_id) and whether its entry must be
+// selected now (a new or explicit group, or no concrete provider/model given).
+reconfiguration_destination_group :: proc(inst: domain.Agent_Instance, input: Reconfigure_Operation_Input) -> (group_id, strategy: string, select_entry: bool, err: domain.Domain_Error) {
+	if input.has_provider_group {
+		group_id = strings.trim_space(input.provider_group_id)
+		if group_id == "" do return "", "", false, {}
+		strategy = strings.trim_space(input.provider_group_strategy)
+	} else {
+		if inst.provider_group_id == "" do return "", "", false, {}
+		unchanged := input.provider == inst.provider && input.model == inst.model && domain.profile_effective_id(input.provider, input.provider_profile) == domain.profile_effective_id(inst.provider, inst.provider_profile)
+		empty := input.provider == "" && input.model == ""
+		if !unchanged && !empty do return "", "", false, {}
+		group_id, strategy = inst.provider_group_id, inst.provider_group_strategy
+		if unchanged do return group_id, domain.provider_group_strategy_normalize(strategy), false, {}
+	}
+	if strategy != "" && domain.provider_group_strategy_normalize(strategy) == "" {
+		return "", "", false, providergroup.invalid_strategy_error()
+	}
+	return group_id, domain.provider_group_strategy_normalize(strategy), true, {}
 }
 
 // reconfiguration_apply_mode validates and normalizes a requested apply mode to a
@@ -114,7 +146,11 @@ reconfiguration_destination_permission_mode :: proc(auth: contracts.Auth_Context
 
 // reconfiguration_same_destination reports whether an existing operation (same
 // idempotency key) targets exactly the requested destination.
-reconfiguration_same_destination :: proc(existing: domain.Instance_Reconfiguration, input: Reconfigure_Operation_Input, permission_mode: string, transport_override: string) -> bool {
+reconfiguration_same_destination :: proc(existing: domain.Instance_Reconfiguration, input: Reconfigure_Operation_Input, permission_mode: string, transport_override: string, group_id := "", group_strategy := "", group_selected := false) -> bool {
+	if existing.destination.provider_group_id != group_id || domain.provider_group_strategy_normalize(existing.destination.provider_group_strategy) != group_strategy do return false
+	// A selected group entry may differ between retries (cooldowns, usage): the
+	// group, not the entry, is what the request named.
+	if group_selected do return domain.runtime_transport_override_normalize(existing.destination.runtime_transport_override) == transport_override && existing.destination.bridge_id == input.bridge_id && existing.destination.project_id == input.project_id && domain.agent_instance_permission_mode_normalize(existing.destination.permission_mode) == permission_mode
 	return domain.runtime_transport_override_normalize(existing.destination.runtime_transport_override) == transport_override && existing.destination.bridge_id == input.bridge_id && existing.destination.project_id == input.project_id && existing.destination.provider == input.provider && domain.profile_effective_id(existing.destination.provider,existing.destination.provider_profile)==domain.profile_effective_id(input.provider,input.provider_profile) && existing.destination.model == input.model && domain.agent_instance_permission_mode_normalize(existing.destination.permission_mode) == permission_mode
 }
 
@@ -134,7 +170,7 @@ reconfiguration_bridge_supported :: proc(bridge: domain.Bridge) -> bool {
 }
 
 configuration_snapshot :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> domain.Instance_Configuration {
-	config := domain.Instance_Configuration{runtime_transport=inst.runtime_transport,runtime_transport_override=domain.runtime_transport_override_normalize(inst.runtime_transport_override),bridge_id = inst.bridge_id, project_id = string(inst.project_id), project_path = inst.project_path, provider = inst.provider, provider_profile=inst.provider_profile, model = inst.model, permission_mode = domain.agent_instance_permission_mode_normalize(inst.permission_mode)}
+	config := domain.Instance_Configuration{provider_group_id = inst.provider_group_id, provider_group_strategy = domain.provider_group_strategy_normalize(inst.provider_group_strategy), runtime_transport=inst.runtime_transport,runtime_transport_override=domain.runtime_transport_override_normalize(inst.runtime_transport_override),bridge_id = inst.bridge_id, project_id = string(inst.project_id), project_path = inst.project_path, provider = inst.provider, provider_profile=inst.provider_profile, model = inst.model, permission_mode = domain.agent_instance_permission_mode_normalize(inst.permission_mode)}
 	if bridge, found, _ := iface.bridge_get_bridge(service.bridges, inst.bridge_id); found {
 		config.bridge_label = bridge.label
 		if config.bridge_label == "" do config.bridge_label = bridge.machine_hostname
@@ -159,7 +195,10 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	inst, found, err := get_instance(service, auth, instance_id)
 	if !found do return {}, false, err
 	defer domain.agent_instance_destroy(&inst)
-	if strings.trim_space(input.idempotency_key) == "" || len(input.idempotency_key) > 128 || input.bridge_id == "" || input.provider == "" || input.model == "" do return {}, false, domain.domain_error(.Validation_Failed, "idempotency key, bridge, provider and model are required")
+	input := input
+	group_id, group_strategy, group_select, group_err := reconfiguration_destination_group(inst, input)
+	if group_err.code != .None do return {}, false, group_err
+	if strings.trim_space(input.idempotency_key) == "" || len(input.idempotency_key) > 128 || input.bridge_id == "" || (!group_select && (input.provider == "" || input.model == "")) do return {}, false, domain.domain_error(.Validation_Failed, "idempotency key, bridge, provider and model (or a provider group) are required")
 	permission_mode, mode_ok, mode_err := reconfiguration_destination_permission_mode(auth, inst, input.permission_mode)
 	if !mode_ok do return {}, false, mode_err
 	transport_override, transport_ok, transport_err := reconfiguration_destination_transport_override(inst, input.runtime_transport)
@@ -167,7 +206,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	apply, apply_ok, apply_err := reconfiguration_apply_mode(input.apply)
 	if !apply_ok do return {}, false, apply_err
 	if existing, exists, _ := iface.instance_reconfiguration_get(service.agents, string(inst.owner_user_id), instance_id, input.idempotency_key); exists {
-		if !reconfiguration_same_destination(existing, input, permission_mode, transport_override) {
+		if !reconfiguration_same_destination(existing, input, permission_mode, transport_override, group_id, group_strategy, group_select) {
 			domain.instance_reconfiguration_destroy(&existing)
 			return {}, false, domain.domain_error(.Conflict, "idempotency key already belongs to another configuration")
 		}
@@ -188,7 +227,19 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
  if eligible,reason:=placement.bridge_eligible(&ps,destination_bridge,{owner=string(inst.owner_user_id),features={"instance_reconfiguration_v1"}}); !eligible do return {},false,agent_placement_error(&ps,destination_bridge,reason,"destination bridge must be online","update source and destination bridges before applying configuration changes")
  if !reconfiguration_bridge_supported(source_bridge) do return {},false,domain.domain_error(.Conflict,"update source and destination bridges before applying configuration changes")
 
+	// A Provider Group destination launches the entry selection picks on the
+	// destination bridge now (strategy, cooldowns, ACP readiness), with its
+	// effective transport; later launches and failovers select from the group.
+	group_transport := ""
+	if group_select {
+		if service.provider_groups == nil do return {}, false, providergroup.unavailable_error()
+		sel, sel_err := providergroup.select_for_bridge(service.provider_groups, providergroup.Select_Request{owner = string(inst.owner_user_id), agent_id = inst.agent_id, bridge_id = input.bridge_id, ref = domain.provider_group_ref_of(group_id, group_strategy, "", "", ""), instance_override = transport_override}, context.temp_allocator)
+		if sel_err.code != .None do return {}, false, sel_err
+		input.provider, input.provider_profile, input.model = sel.entry.provider, sel.entry.provider_profile, sel.model
+		group_transport = sel.transport
+	}
 	next := inst
+	next.provider_group_id = group_id; next.provider_group_strategy = group_strategy
 	next.bridge_id = input.bridge_id; next.project_id = domain.Project_ID(input.project_id)
 	next.provider_profile=domain.profile_effective_id(input.provider,input.provider_profile); next.provider = input.provider; next.model = input.model; next.project_path = ""
 	next.permission_mode = permission_mode
@@ -196,7 +247,11 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	resolved_provider, provider_ok, provider_err := validate_pinned_provider_model(service, auth, next, input.provider, input.model)
 	if !provider_ok do return {}, false, provider_err
 	if offered_err := reconfiguration_require_offered_model(input.model, resolved_provider.model, next.provider_profile); offered_err.code != .None do return {}, false, offered_err
-	if err:=freeze_runtime_transport(service,&next);err.code!=.None do return {},false,err
+	if group_transport != "" {
+		next.runtime_transport = group_transport
+	} else if err:=freeze_runtime_transport(service,&next);err.code!=.None {
+		return {},false,err
+	}
 	if input.project_id != "" {
 		project, project_ok, project_err := iface.project_get(service.projects, next.project_id)
 		if !project_ok do return {}, false, project_err
@@ -254,7 +309,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	// waiting. Recheck at the native acceptance boundary before persisting/sending.
 	if guard!=nil {if err:=guard(guard_ctx);err.code!=.None do return {},false,err}
 	if existing, exists, _ := iface.instance_reconfiguration_get(service.agents, string(inst.owner_user_id), instance_id, input.idempotency_key); exists {
-		if !reconfiguration_same_destination(existing, input, permission_mode, transport_override) {
+		if !reconfiguration_same_destination(existing, input, permission_mode, transport_override, group_id, group_strategy, group_select) {
 			domain.instance_reconfiguration_destroy(&existing)
 			return {}, false, domain.domain_error(.Conflict, "idempotency key already belongs to another configuration")
 		}
@@ -413,6 +468,8 @@ reconfiguration_launch_destination :: proc(service: ^Agent_Service, op: domain.I
 	next.permission_mode = domain.agent_instance_permission_mode_normalize(op.destination.permission_mode)
 	next.runtime_transport=op.destination.runtime_transport
 	next.runtime_transport_override=domain.runtime_transport_override_normalize(op.destination.runtime_transport_override)
+	next.provider_group_id = op.destination.provider_group_id
+	next.provider_group_strategy = domain.provider_group_strategy_normalize(op.destination.provider_group_strategy)
 	generation, admitted, _ := reserve_runtime_launch(service, next)
 	if !admitted {
 		failed, _, _ := reconfiguration_advance(service, op, .Recovery_Required, true, false, "destination_capacity", "Source is stopped; destination capacity is unavailable.")

@@ -44,7 +44,9 @@ bot_me_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(body, req.request_id, auth_ctx_server_time(req), 201 if req.method == "POST" else 200)
 }
 
-Bot_Placement_Row :: struct {bridge_id, provider, model, tier: string}
+// provider_group_id (REQ-PG-5): set, the candidate places on the Provider
+// Group's entries and provider/model are ignored; "" keeps provider/model.
+Bot_Placement_Row :: struct {bridge_id, provider, model, tier, provider_group_id, provider_group_strategy: string}
 Bot_Placement_View :: struct {
 	placement_revision: int,
 	candidates: []Bot_Placement_Row,
@@ -68,7 +70,7 @@ bot_placement_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		for row, i in input.candidates {
 			tier, tier_ok := domain.bot_placement_tier_from_text(row.tier)
 			if !tier_ok do return respond_error(domain.domain_error(.Validation_Failed, "tier must be preferred or allowed"), req.request_id)
-			rows[i] = {position = i, bridge_id = row.bridge_id, provider = row.provider, model = row.model, tier = tier}
+			rows[i] = {position = i, bridge_id = row.bridge_id, provider = row.provider, model = row.model, tier = tier, provider_group_id = strings.trim_space(row.provider_group_id), provider_group_strategy = strings.trim_space(row.provider_group_strategy)}
 		}
 		_, put_err := bots.bots_put_placement(h.bots, auth.user_id, input.expected_revision, rows)
 		if put_err.code != .None do return respond_error(put_err, req.request_id)
@@ -87,7 +89,7 @@ bot_placement_response :: proc(h: ^Bot_Handlers, owner: string, req: Request) ->
 	defer {for &row in rows do domain.bot_placement_candidate_destroy(&row); delete(rows)}
 	if list_err.code != .None do return respond_error(list_err, req.request_id)
 	wire := make([]Bot_Placement_Row, len(rows), context.temp_allocator)
-	for row, i in rows do wire[i] = {bridge_id = row.bridge_id, provider = row.provider, model = row.model, tier = domain.bot_placement_tier_text(row.tier)}
+	for row, i in rows do wire[i] = {bridge_id = row.bridge_id, provider = row.provider, model = row.model, tier = domain.bot_placement_tier_text(row.tier), provider_group_id = row.provider_group_id, provider_group_strategy = domain.provider_group_strategy_normalize(row.provider_group_strategy)}
 	return respond_success_typed(Bot_Placement_View{placement_revision = bot.placement_revision, candidates = wire}, req.request_id, auth_ctx_server_time(req))
 }
 

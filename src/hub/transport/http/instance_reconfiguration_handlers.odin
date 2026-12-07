@@ -22,17 +22,24 @@ create_instance_reconfiguration_handler :: proc(ctx: rawptr, req: Request) -> Re
 	// now (default) | after_turn: after_turn on a busy instance returns the
 	// operation in phase waiting_for_idle; an explicit "now" with a new key
 	// supersedes a queued operation (Restart now).
+	// provider_group_id (optional, REQ-PG-5): a non-empty group replaces
+	// provider and model (the entry is selected on the destination bridge);
+	// "" moves the instance off its group; omitted keeps it while provider,
+	// profile and model stay the same.
+	grouped := strings.trim_space(json_string(req.body, "provider_group_id", context.temp_allocator)) != ""
 	for field in ([]string{"bridge_id", "project_id", "provider", "model", "idempotency_key", "expected_revision"}) {
+		if grouped && (field == "provider" || field == "model") do continue
 		if !jsonx.has_key(req.body, field, true) do return respond_error(domain.domain_error(.Validation_Failed, "full destination and expected revision are required"), req.request_id)
 	}
 	value, parse_err := json.parse_string(req.body, .JSON, allocator = context.temp_allocator)
 	object, is_object := value.(json.Object)
 	if parse_err != nil || !is_object do return respond_error(domain.domain_error(.Validation_Failed, "request must be a JSON object"), req.request_id)
 	for key, _ in object {
-		if key != "bridge_id" && key != "project_id" && key != "provider" && key != "model" && key != "idempotency_key" && key != "expected_revision" && key != "permission_mode" && key != "provider_profile" && key != "runtime_transport" && key != "apply" do return respond_error(domain.domain_error(.Validation_Failed, "unknown reconfiguration field"), req.request_id)
+		if key != "bridge_id" && key != "project_id" && key != "provider" && key != "model" && key != "idempotency_key" && key != "expected_revision" && key != "permission_mode" && key != "provider_profile" && key != "runtime_transport" && key != "apply" && key != "provider_group_id" && key != "provider_group_strategy" do return respond_error(domain.domain_error(.Validation_Failed, "unknown reconfiguration field"), req.request_id)
 	}
 	input: agent_service.Reconfigure_Operation_Input
 	if json.unmarshal_string(req.body, &input, .JSON, context.temp_allocator) != nil do return respond_error(domain.domain_error(.Validation_Failed, "invalid reconfiguration request"), req.request_id)
+	input.has_provider_group = jsonx.has_key(req.body, "provider_group_id", true)
 	op, accepted, err := agent_service.begin_instance_reconfiguration(h.agents, auth, path_part(req.path, 4), input)
 	if !accepted do return respond_error(err, req.request_id)
 	defer domain.instance_reconfiguration_destroy(&op)
