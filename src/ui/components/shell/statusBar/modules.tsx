@@ -54,15 +54,10 @@ export const instancesModule: StatusBarModuleDef = {
 };
 
 /**
- * Attention deck pill: one number for everything that needs the user (task reviews
- * and agent questions), no per-kind breakdown -- the deck's tabs carry that. Amber
- * while something is waiting, quiet "All clear" otherwise. Opens the deck.
- */
-/**
- * What needs the user, in the bridge count's old place on the left. Waiting
- * items the user has not seen yet spin an amber ring around the pill (static
- * under reduced motion); once the deck is opened the ring stands still until
- * the count goes up again. All clear is quiet.
+ * What needs the user, as a plain status item like its neighbours: a bell and
+ * "3 need you" in amber while something waits, one number on phones. Items the user
+ * has not seen yet add a small pulsing dot (still under reduced motion); opening the
+ * deck stops it until the count goes up again. All clear is a quiet check, no text.
  */
 export const attentionModule: StatusBarModuleDef = {
   id: 'attention',
@@ -72,32 +67,27 @@ export const attentionModule: StatusBarModuleDef = {
     if (!data.attention) return null;
     const { total, unseen, onOpen } = data.attention;
     const waiting = (total ?? 0) > 0;
-    const ringing = waiting && unseen;
-    const label = total === null ? '…' : waiting ? `${formatCount(total)} need you` : 'All clear';
-    const short = total === null ? '…' : waiting ? formatCount(total) : '';
+    const fresh = waiting && unseen;
+    const label = total === null ? '…' : waiting ? (compact ? formatCount(total) : `${formatCount(total)} need you`) : '';
     return (
       <button
         type="button"
         data-debug-id="shell-attention-pill"
         data-state={total === null ? 'loading' : waiting ? 'waiting' : 'clear'}
-        data-ring={waiting ? (ringing ? 'spinning' : 'static') : 'none'}
+        data-new={fresh ? 'true' : 'false'}
         onClick={onOpen}
-        aria-label={total === null ? 'Attention: loading' : waiting ? `${total} items need you${ringing ? ', new' : ''}. Open the attention deck` : 'Nothing needs you. Open the attention deck'}
+        aria-label={total === null ? 'Attention: loading' : waiting ? `${total} items need you${fresh ? ', new' : ''}. Open the attention deck` : 'Nothing needs you. Open the attention deck'}
         title={waiting ? 'Open what needs you (g a)' : 'Nothing needs you (g a)'}
-        className={`relative mx-0.5 inline-flex overflow-hidden rounded-full p-[1.5px] font-semibold tabular-nums ${compact ? 'min-h-[28px] text-[13px]' : 'text-[11px]'}`}
+        className={`inline-flex items-center gap-1 rounded px-1.5 font-semibold tabular-nums hover:bg-surface-raised ${compact ? 'min-h-[28px] text-[13px]' : 'text-[11px]'} ${
+          waiting ? 'text-warning' : 'text-muted hover:text-primary'
+        }`}
       >
-        {waiting ? (
-          <span
-            aria-hidden="true"
-            data-debug-id="shell-attention-ring"
-            className={`absolute left-1/2 top-1/2 aspect-square w-[300%] -translate-x-1/2 -translate-y-1/2 ${ringing ? 'motion-safe:animate-[spin_2.5s_linear_infinite]' : ''}`}
-            style={{ background: ringing ? 'conic-gradient(var(--color-warning) 0deg, var(--color-warning) 70deg, transparent 160deg, transparent 300deg, var(--color-warning) 360deg)' : 'var(--color-warning)' }}
-          />
-        ) : null}
-        <span className={`relative inline-flex items-center gap-1 rounded-full bg-canvas px-2 ${waiting ? 'text-warning' : 'text-muted hover:text-primary'}`}>
-          <Icon name={waiting || total === null ? 'bell' : 'check'} size={compact ? 14 : 12} className={waiting ? '' : 'text-success'} />
-          {compact ? (short ? <span>{short}</span> : null) : <span>{label}</span>}
+        <span className="relative inline-flex">
+          <Icon name={waiting || total === null ? 'bell' : 'check'} size={compact ? 14 : 12} className={waiting || total === null ? '' : 'text-success'} />
+          {fresh ? <span aria-hidden="true" data-debug-id="shell-attention-new-dot"
+            className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" /> : null}
         </span>
+        {label ? <span>{label}</span> : null}
       </button>
     );
   },

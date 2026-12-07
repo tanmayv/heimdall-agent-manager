@@ -326,7 +326,7 @@ test('ws: a burst of attention_changed hints becomes one invalidation', async ()
   assert.equal(invalidations().length, 2, 'a later hint gets its own invalidation');
 });
 
-test('status bar: attention pill takes the left slot, rings for unseen items, reads as one number', async () => {
+test('status bar: attention item takes the left slot, marks unseen items, reads as one number', async () => {
   const { attentionModule } = await import('../src/ui/components/shell/statusBar/modules.tsx');
   const { renderToStaticMarkup } = await import('react-dom/server');
   assert.equal(attentionModule.slot, 'left');
@@ -336,21 +336,19 @@ test('status bar: attention pill takes the left slot, rings for unseen items, re
   const render = (attention: any, compact = false) => attentionModule.render({ compact, data: { ...base, attention } }) as any;
   const fresh = render({ total: 3, unseen: true, onOpen: () => { opened += 1; } });
   assert.equal(fresh.props['data-state'], 'waiting');
-  assert.equal(fresh.props['data-ring'], 'spinning');
+  assert.equal(fresh.props['data-new'], 'true');
   const freshHtml = renderToStaticMarkup(fresh);
   assert.match(freshHtml, />3 need you</);
-  assert.match(freshHtml, /animate-\[spin_2\.5s_linear_infinite\]/, 'the ring spins');
-  assert.match(freshHtml, /motion-safe:/, 'only when motion is allowed');
-  assert.match(freshHtml, /conic-gradient/);
+  assert.match(freshHtml, /shell-attention-new-dot/);
+  assert.match(freshHtml, /motion-safe:animate-pulse/, 'the dot pulses only when motion is allowed');
   fresh.props.onClick();
   assert.equal(opened, 1);
   const seen = render({ total: 3, unseen: false, onOpen: () => {} });
-  assert.equal(seen.props['data-ring'], 'static');
-  assert.doesNotMatch(renderToStaticMarkup(seen), /animate-/, 'seen: a still ring');
+  assert.equal(seen.props['data-new'], 'false');
+  assert.doesNotMatch(renderToStaticMarkup(seen), /shell-attention-new-dot/, 'seen: no dot');
   const clear = render({ total: 0, unseen: false, onOpen: () => {} });
   assert.equal(clear.props['data-state'], 'clear');
-  assert.equal(clear.props['data-ring'], 'none');
-  assert.match(renderToStaticMarkup(clear), />All clear</);
+  assert.doesNotMatch(renderToStaticMarkup(clear), /need you|All clear/, 'all clear is a quiet check');
   assert.match(renderToStaticMarkup(render({ total: 12, unseen: true, onOpen: () => {} }, true)), />12</);
   assert.equal(render({ total: null, unseen: false, onOpen: () => {} }).props['data-state'], 'loading');
 });
