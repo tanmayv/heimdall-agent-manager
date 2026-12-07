@@ -21,7 +21,8 @@ package main
 //   - the exit envelope and the RPC bodies are real JSON (round-trip through
 //     core:encoding/json);
 //   - ledger: inline prune (45m remote expiry, 5d TTL, 256 cap) and mtime sweep;
-//   - cross-bridge run ids and other agents' runs are refused.
+//   - other agents' runs are refused; a run on another bridge is never served from
+//     this bridge's store (it goes to the Hub relay, agent_run_remote_test.odin).
 
 import "base:runtime"
 import json "core:encoding/json"
@@ -654,19 +655,22 @@ agent_run_retention_reclaims_old_output_and_records_but_never_a_live_run :: proc
 // ---- scope -----------------------------------------------------------------------------
 
 @(test)
-agent_run_rpcs_refuse_other_bridges_and_other_agents :: proc(t: ^testing.T) {
+agent_run_rpcs_relay_other_bridges_and_refuse_other_agents :: proc(t: ^testing.T) {
 	env := _ar_begin("scope")
 	defer _ar_end(t, &env)
 	id := _ar_start(t, &env)
 	defer delete(id)
 
+	// Another bridge's run goes to the Hub relay, which needs the agent's Hub
+	// credential (this record has none): refused before any request, never served
+	// from the local store.
 	remote := agent_run_rpc("s1", "run.status", `{"run_id":"run_fedcba9876543210_0123456789ab"}`, _ar_rec())
 	defer delete(remote)
-	testing.expect(t, strings.contains(remote, AGENT_RUN_CROSS_BRIDGE_CODE), remote)
+	testing.expect(t, strings.contains(remote, `"unavailable"`), remote)
 
 	start_remote := agent_run_rpc("s2", "run.start", `{"cmd":"true","bridge_id":"brg_fedcba9876543210"}`, _ar_rec())
 	defer delete(start_remote)
-	testing.expect(t, strings.contains(start_remote, AGENT_RUN_CROSS_BRIDGE_CODE), start_remote)
+	testing.expect(t, strings.contains(start_remote, `"unavailable"`), start_remote)
 	testing.expect_value(t, _ar_fake.spawns, 1) // nothing was spawned for it
 
 	other_agent := agent_run_rpc("s3", "run.kill", fmt.tprintf(`{{"run_id":"%s"}}`, id), _ar_rec("inst_someone_else"))

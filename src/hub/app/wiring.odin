@@ -1439,6 +1439,12 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/delivery/integration", rawptr(&graph.taskchain_handlers), http.work_delivery_link_integration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
+	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs", rawptr(&graph.bridge_handlers), http.agent_run_start_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/agent-runs/*/status", rawptr(&graph.bridge_handlers), http.agent_run_status_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/agent-runs/*/log", rawptr(&graph.bridge_handlers), http.agent_run_log_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/agent-runs/*/background", rawptr(&graph.bridge_handlers), http.agent_run_background_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/bridges/*/agent-runs/*", rawptr(&graph.bridge_handlers), http.agent_run_kill_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/update-catalog", rawptr(&graph.bridge_handlers), http.bridge_auto_update_catalog_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/fleet/embedding", rawptr(&graph.bridge_handlers), http.bridge_embedding_config_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bridges/*/fleet/embedding", rawptr(&graph.bridge_handlers), http.bridge_embedding_config_handler)

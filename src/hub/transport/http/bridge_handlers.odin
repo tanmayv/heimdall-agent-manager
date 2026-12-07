@@ -2683,7 +2683,7 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		mcp_bridge_result(h,bridge_id,text,connection_generation)
 	case "provider_profiles_report":
 		if err:=bridge_provider_profiles_frame(h,bridge_id,text);err.code!=.None do fmt.eprintln("provider profiles report:",err.message)
-	case "session_projects_result", "auto_update_config_result", contracts.BRIDGE_EMBEDDING_CONFIG_RESULT, "provider_profile_op_result", "voice_secret_put_result", "voice_test_result", "speech_transcribe_result", "speech_synthesize_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_delivery_details_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_purge_log_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "work_delivery_git_result", "context_window_op_result":
+	case "session_projects_result", "auto_update_config_result", contracts.BRIDGE_EMBEDDING_CONFIG_RESULT, "provider_profile_op_result", "voice_secret_put_result", "voice_test_result", "speech_transcribe_result", "speech_synthesize_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_delivery_details_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_purge_log_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "work_delivery_git_result", "context_window_op_result", contracts.AGENT_RUN_RESULT_FRAME:
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension command result:", ext_err.message)
 		command_id := json_string(text, "command_id")
 		if h.delivery != nil && type == "command_result" && strings.has_prefix(command_id, contracts.DELIVERY_ID_PREFIX) do delivery.on_command_result(h.delivery, bridge_id, command_id, text)
@@ -2909,6 +2909,16 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		if h.shell_sessions != nil do bridge_proxy_handle_data(h, bridge_id, text)
 	case "proxy_close":
 		if h.shell_sessions != nil do bridge_proxy_handle_close(h, bridge_id, text)
+	case contracts.AGENT_RUN_EXITED_FRAME:
+		// A relayed agent run ended on THIS bridge (agent_run_handlers.odin): wake the
+		// caller's bridge and, when asked, route the durable notice. No row is written
+		// for the run itself; a refusal is answered so protocol drift shows.
+		owner := connection.owner_id if connection != nil else ""
+		if outcome := agent_run_exited_apply(h, bridge_id, owner, text); outcome == .Invalid {
+			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Validation_Failed, "invalid_agent_run_exited", "agent_run_exited could not be accepted"))
+			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
+			delete(refusal)
+		}
 	case contracts.AGENT_WAKE_STUCK_FRAME:
 		if _, ok := bridge_apply_wake_stuck_frame(h, bridge_id, text); !ok {
 			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Validation_Failed, "invalid_agent_wake_stuck", "agent_wake_stuck could not be parsed"))

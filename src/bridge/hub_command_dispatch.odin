@@ -333,6 +333,16 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1, retry_safe = true}, true
 	case "app_run_input", "app_volume_delete", "app_purge_log":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 2}, true
+	// Relayed agent runs: start spawns (Shell class, like app_start); the reads are
+	// bounded file reads; the wake is a tiny in-memory signal.
+	case "agent_run_start":
+		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
+	case "agent_run_status", "agent_run_log":
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 2, retry_safe = true}, true
+	case "agent_run_kill", "agent_run_background":
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1}, true
+	case "agent_run_wait_wake":
+		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1, retry_safe = true}, true
 	case "app_start":
 		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
 	// T2b: list/set/clear bridge-persisted context-window overrides (small JSON file).

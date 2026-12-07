@@ -30,6 +30,11 @@ Route_Input :: struct {
 	cause, ref, conversation_id, message_id:           string,
 	notice_line:                                       string,
 	notice_count:                                      int,
+	// contracts.DELIVERY_NOTICE_SHELL_RUN only (agent run exits): how the run ended,
+	// and quiet = never start a stopped agent for it (its user stopped it).
+	notice_run_status:                                 string,
+	notice_exit_code:                                  Maybe(int),
+	notice_quiet:                                      bool,
 	payload:                                           string,
 	lifetime:                                          time.Duration,
 	round:                                             int,
@@ -211,10 +216,11 @@ route :: proc(s: ^Service, uow: ^iface.Unit_Of_Work, input: Route_Input) -> (str
 		ref = input.ref,
 		conversation_id = input.conversation_id,
 		message_id = input.message_id,
-		notice = {line = input.notice_line, count = input.notice_count},
+		notice = {line = input.notice_line, count = input.notice_count, run_status = input.notice_run_status, exit_code = input.notice_exit_code},
 		expires_at = expires,
 		payload = input.payload,
 	}
+	if input.notice_quiet do wire.notice.quiet = true
 	body, be := json.marshal(wire)
 	if be != nil do return "", domain.domain_error(.Internal_Error, "failed to encode delivery")
 	defer delete(body)
