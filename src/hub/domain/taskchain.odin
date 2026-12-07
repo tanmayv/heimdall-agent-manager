@@ -302,6 +302,12 @@ Task_Chain_Fleet :: struct {
 	paused: bool,
 	created_at: string,
 	updated_at: string,
+	// provider_group_id (REQ-PG-5): "" keeps provider/profile/model (an inline
+	// 1-entry group); set, instances of this row launch from the Provider Group
+	// with provider_group_strategy ("" = the group's own). bridge_models_json
+	// entries still win on their bridges.
+	provider_group_id: string,
+	provider_group_strategy: string,
 }
 
 task_is_workable :: proc(task: Task) -> bool {

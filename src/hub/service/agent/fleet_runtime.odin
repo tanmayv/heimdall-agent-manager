@@ -5,7 +5,7 @@ import iface "odin_test:hub/repository/iface"
 import fleet_settings "odin_test:hub/service/fleet_settings"
 
 fleet_service :: proc(service: ^Agent_Service) -> fleet_settings.Service {
-	return {bridges = service.bridges, agents = service.agents, providers = service.providers}
+	return {bridges = service.bridges, agents = service.agents, providers = service.providers, groups = service.provider_groups}
 }
 
 // Fleet policy for a chain agent on a bridge. Package-private: callers decide

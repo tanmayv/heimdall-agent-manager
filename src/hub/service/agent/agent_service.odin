@@ -15,6 +15,8 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import provider_service "odin_test:hub/service/provider"
+import providergroup "odin_test:hub/service/providergroup"
+import fleet_settings "odin_test:hub/service/fleet_settings"
 import ownership "odin_test:hub/service/ownership"
 import project_service "odin_test:hub/service/project"
 import events "odin_test:hub/service/events"
@@ -62,6 +64,11 @@ Agent_Service :: struct {
 	// blockers: in-memory agent blockers fed by bridge snapshots (agent_blockers.odin).
 	blockers: Agent_Blocker_Store,
 	tool_live: Tool_Live_Store,
+	// provider_groups resolves every launch through Provider Groups and owns
+	// the cooldowns failover consults (provider_failover.odin). nil keeps the
+	// plain launch path (unit fixtures, embedders without the wiring).
+	provider_groups: ^providergroup.Service,
+	failover: Provider_Failover_Tracker,
 }
 
 Runtime_Policy_Hook :: struct {
@@ -98,6 +105,10 @@ Lifecycle_Hooks :: struct {
 	// hands the task to another instance — BEFORE the stop is sent, so the later
 	// terminal report finds nothing to expire (F4).
 	on_user_stopped:  proc(ctx: rawptr, instance_id: string),
+	// on_provider_failover: the instance was relaunched on another Provider
+	// Group entry, or its group is exhausted on this bridge (notice.exhausted).
+	// Called after the relaunch was sent, outside every lock; optional.
+	on_provider_failover: proc(ctx: rawptr, inst: domain.Agent_Instance, notice: Provider_Failover_Notice),
 }
 
 // STOPPED_BY_USER marks an instance a person stopped; the lease matcher never
@@ -123,13 +134,23 @@ Lifecycle_Fact :: struct {
 	instance_id: string,
 	terminal:    bool,
 	activity:    string,
+	// fault: the report carried a provider fault that fails over (REQ-DET-5);
+	// delivering the fact first tries provider_failover, and a relaunch replaces
+	// the terminal notification (the lease stays with the instance).
+	fault:       Maybe(Fault_Fact),
 }
 
 notify_facts :: proc(service: ^Agent_Service, facts: []Lifecycle_Fact) {
-	for f in facts {
-		if f.terminal do notify_instance_terminal(service, f.instance_id)
-		else do notify_instance_activity(service, f.instance_id, f.activity)
+	for f in facts do deliver_fact(service, f)
+}
+
+@(private = "file")
+deliver_fact :: proc(service: ^Agent_Service, f: Lifecycle_Fact) {
+	if fault, has_fault := f.fault.?; has_fault {
+		if provider_failover(service, fault, f.instance_id) do return
 	}
+	if f.terminal do notify_instance_terminal(service, f.instance_id)
+	else do notify_instance_activity(service, f.instance_id, f.activity)
 }
 
 // notify_instances_terminal delivers the terminal fact for every instance a
@@ -201,6 +222,11 @@ Create_Instance_Input :: struct {
 	chain_id: string,
 	display_name: string,
 	member_role: string,
+	// A Provider Group to launch from (REQ-PG-5; "" = provider/model inline).
+	// provider/model may be empty with a group: its representative entry is
+	// stored until the first launch selects one.
+	provider_group_id: string,
+	provider_group_strategy: string,
 }
 
 // run_fenced: send the run-scoped `cmd_task_stop_<run>_<id>` command whose Bridge
@@ -405,10 +431,16 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
  if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
 	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
-		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
+		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model, input.provider_group_id, input.provider_group_strategy})
 		if e.code != .None do return {}, 0, false, e
 		defer domain.fleet_runtime_destroy(runtime)
 		input.provider, input.provider_profile, input.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
+		input.provider_group_id, input.provider_group_strategy = strings.clone(runtime.provider_group_id, context.temp_allocator), strings.clone(runtime.provider_group_strategy, context.temp_allocator)
+	} else if input.provider_group_id != "" {
+		s := fleet_service(service)
+		grouped, e := fleet_settings.group_runtime_resolve(&s, owner, bridge.bridge_id, agent.agent_id, {provider_group_id = input.provider_group_id, provider_group_strategy = input.provider_group_strategy})
+		if e.code != .None do return {}, 0, false, e
+		input.provider, input.provider_profile, input.model, input.provider_group_strategy = grouped.provider, grouped.provider_profile, grouped.model, grouped.provider_group_strategy
 	}
 	resolved, resolved_ok, resolved_err := resolve_provider_model(service, auth, agent.agent_id, bridge.bridge_id, Run_Request{provider = input.provider, model = input.model,provider_profile=input.provider_profile})
 	if !resolved_ok do return domain.Agent_Instance{}, 0, false, resolved_err
@@ -434,7 +466,7 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	conversation_id := platform.generate_id(service.ids, "chat_")
 	display_name := strings.trim_space(input.display_name)
 	if display_name == "" do display_name = default_title
-	instance := domain.Agent_Instance{runtime_transport=transport,agent_instance_id = instance_id, owner_user_id = owner, agent_id = agent.agent_id, bridge_id = bridge.bridge_id, display_name = display_name, provider = resolved.provider, provider_profile=domain.profile_effective_id(resolved.provider,input.provider_profile), model = resolved.model, project_id = input.project_id, project_path = project_path, chain_id = chain_id, conversation_id = conversation_id, runtime_status = "stopped", startup_status = "stopped", activity_status = "unknown", last_applied_seq = 0, run_count = 0, created_at = now, updated_at = now}
+	instance := domain.Agent_Instance{runtime_transport=transport,agent_instance_id = instance_id, owner_user_id = owner, agent_id = agent.agent_id, bridge_id = bridge.bridge_id, display_name = display_name, provider = resolved.provider, provider_profile=domain.profile_effective_id(resolved.provider,input.provider_profile), model = resolved.model, project_id = input.project_id, project_path = project_path, chain_id = chain_id, conversation_id = conversation_id, runtime_status = "stopped", startup_status = "stopped", activity_status = "unknown", last_applied_seq = 0, run_count = 0, created_at = now, updated_at = now, provider_group_id = input.provider_group_id, provider_group_strategy = domain.provider_group_strategy_normalize(input.provider_group_strategy)}
 	saved, saved_ok, save_err := iface.agent_save_instance(service.agents, instance)
 	if !saved_ok do return domain.Agent_Instance{}, 0, false, save_err
 	scope := input.fleet_scope
@@ -1357,8 +1389,14 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		return {}, false, domain.domain_error(.Conflict, "superseded launch status report")
 	}
 	// Status frames are observations. Only the pty-host's generation-bound
-	// exit evidence can project a process into a terminal state.
-	if instance_runtime_is_terminal(runtime_status) {
+	// exit evidence can project a process into a terminal state, with one
+	// exception (REQ-DET-5): an ACP runtime the Bridge closed itself on a
+	// classified provider fault (acp_error_child_closed). There is no PTY exit
+	// to report; the matching launch_epoch (checked above) is the generation
+	// proof, so the fault can cool the entry down and fail over.
+	fault, is_fault := status_report_fault(error_json)
+	acp_fault_closed := is_fault && runtime_status == "stopped" && reason == "acp_error_child_closed" && inst.launch_epoch != "" && contracts.runtime_transport_capabilities(inst.runtime_transport).explicit_launch_epoch
+	if instance_runtime_is_terminal(runtime_status) && !acp_fault_closed {
 		if process_exit == nil || runtime_status == "unreachable" || process_exit.pid <= 0 || process_exit.exit_code == nil ||
 		   process_exit.run_count <= 0 || process_exit.run_count != inst.run_count || reason != "pty_child_exited" {
 			domain.agent_instance_destroy(&inst)
@@ -1441,8 +1479,14 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 	case "launching", "starting":
 		// A retry in flight keeps the failure (and its attempt count) until it succeeds.
 	case:
-		if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
-		inst.last_error_json = ""
+		// An exhausted Provider Group failover stays visible while the
+		// instance remains blocked or stopped on that run (REQ-DET-5); any
+		// other state clears it as before.
+		keep := (inst.runtime_status == "blocked" || inst.runtime_status == "stopped") && strings.contains(inst.last_error_json, `"provider_group_exhausted"`)
+		if !keep {
+			if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
+			inst.last_error_json = ""
+		}
 	}
 	switch inst.runtime_status {
 	case "running", "idle", "busy":
@@ -1474,7 +1518,15 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 			op_id = fmt.tprintf("pty_exit_%d_%d", process_exit.run_count, process_exit.pid)
 		}
 		log_runtime_terminal_transition(saved, prior_runtime, source, normalized_reason if normalized_reason != "" else ("reported_with_error" if error_json != "" else "reported_without_error"), op_id)
-		emit_fact(service, facts, Lifecycle_Fact{instance_id = instance_id, terminal = instance_runtime_is_terminal(saved.runtime_status), activity = activity_status})
+		fact := Lifecycle_Fact{instance_id = instance_id, terminal = instance_runtime_is_terminal(saved.runtime_status), activity = activity_status}
+		// REQ-DET-5: a classified auth/quota/rate/model fault cools the active
+		// choice down now and asks for a failover once the write committed.
+		// A fault the Bridge re-sends with later reports of the same run is
+		// recorded once, so its cooldown is not restarted by every report.
+		if is_fault && failover_fault_first(service, instance_id, saved.run_count, fault.kind) && record_instance_fault(service, saved, fault) {
+			fact.fault = Fault_Fact{run_count = saved.run_count, kind = fault.kind, scope = fault.scope, reason = fault.reason_code, retry_ms = fault.retry_after_ms}
+		}
+		emit_fact(service, facts, fact)
 	}
 	return saved, saved_ok, save_err
 }
@@ -1493,15 +1545,22 @@ log_runtime_terminal_transition :: proc(inst: domain.Agent_Instance, previous, s
 @(private = "file")
 emit_fact :: proc(service: ^Agent_Service, facts: ^[dynamic]Lifecycle_Fact, f: Lifecycle_Fact) {
 	if facts != nil {
-		append(facts, Lifecycle_Fact{instance_id = strings.clone(f.instance_id), terminal = f.terminal, activity = strings.clone(f.activity)})
+		out := Lifecycle_Fact{instance_id = strings.clone(f.instance_id), terminal = f.terminal, activity = strings.clone(f.activity)}
+		if fault, has_fault := f.fault.?; has_fault {
+			fault.reason = strings.clone(fault.reason)
+			out.fault = fault
+		}
+		append(facts, out)
 		return
 	}
-	if f.terminal do notify_instance_terminal(service, f.instance_id)
-	else do notify_instance_activity(service, f.instance_id, f.activity)
+	deliver_fact(service, f)
 }
 
 lifecycle_facts_destroy :: proc(facts: ^[dynamic]Lifecycle_Fact) {
-	for f in facts { delete(f.instance_id); delete(f.activity) }
+	for f in facts {
+		delete(f.instance_id); delete(f.activity)
+		if fault, has_fault := f.fault.?; has_fault do delete(fault.reason)
+	}
 	delete(facts^)
 }
 
@@ -2796,11 +2855,49 @@ resolve_launch_transport :: proc(service: ^Agent_Service, bridge_id, provider, p
 }
 
 // Only new launches call this helper. Re-delivery serializers use the snapshot.
-freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_Instance) -> domain.Domain_Error {
- transport,err:=resolve_launch_transport(service,inst.bridge_id,inst.provider,inst.provider_profile,domain.runtime_transport_override_normalize(inst.runtime_transport_override))
+// keep_frozen is the transport the instance's previous run of the same
+// provider and profile used ("" when there is none or it must not be kept);
+// see runtime_transport_keep_frozen.
+freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_Instance, keep_frozen: string = "") -> domain.Domain_Error {
+ svc:=provider_service.Provider_Service{repo=service.providers,bridges=service.bridges,redetector=service.acp_redetector}
+ resolution,err:=provider_service.resolve_runtime_transport_ex(&svc,inst.bridge_id,inst.provider,inst.provider_profile,domain.runtime_transport_override_normalize(inst.runtime_transport_override))
  if err.code!=.None do return err
- inst.runtime_transport=transport
+ transport:=runtime_transport_keep_frozen(resolution,keep_frozen)
+ if transport!=resolution.transport {
+  // Keep the frozen choice only while the catalog still supports it.
+  entry,found,cerr:=iface.provider_catalog_get(service.providers,inst.provider)
+  if cerr.code!=.None do return cerr
+  if found {
+   if provider_service.runtime_transport_validate(entry,transport).code!=.None do transport=resolution.transport
+   domain.provider_catalog_entry_destroy(entry)
+  } else do transport=resolution.transport
+ }
+ inst.runtime_transport=strings.clone(transport)
  return {}
+}
+
+// runtime_transport_keep_frozen applies REQ-ACP-DEF-2's rule for existing
+// instances (Open Decision #6): when the transport would come only from the
+// catalog default, an instance that already ran this provider and profile
+// keeps the transport it ran with, so the ACP default does not flip existing
+// PTY agents on their next start. Any explicit choice (instance override,
+// group entry pin, the profile's setting on the bridge) still wins, and a
+// frozen ACP that cannot run now gives way to the resolved fallback. The
+// result is a literal.
+runtime_transport_keep_frozen :: proc(resolution: provider_service.Runtime_Transport_Resolution, keep_frozen: string) -> string {
+ frozen:=contracts.runtime_transport_canonical(keep_frozen)
+ if resolution.source!=.Catalog_Default || frozen=="" do return resolution.transport
+ if frozen=="pty" do return "pty"
+ return resolution.transport
+}
+
+// launch_keep_frozen_transport is the frozen transport a start may keep: the
+// previous run's, when the instance ran before with the same provider and
+// profile it launches now. A reconfiguration re-resolves (explicit change).
+launch_keep_frozen_transport :: proc(previous, next: domain.Agent_Instance, reason: Start_Reason) -> string {
+ if reason==.Reconfiguration || previous.run_count<=0 do return ""
+ if previous.provider!=next.provider || domain.profile_effective_id(previous.provider,previous.provider_profile)!=domain.profile_effective_id(next.provider,next.provider_profile) do return ""
+ return previous.runtime_transport
 }
 
 // runtime_launch_epoch names a new launch. A runtime with explicit epochs (ACP,

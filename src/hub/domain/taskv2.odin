@@ -91,6 +91,11 @@ Task_Lease :: struct {
 	// extended_at: set once when the clock-jump rule granted the one-shot
 	// hub_resume extension (plan §2.4); "" otherwise.
 	extended_at:        string,
+	// The Provider Group the holder launches from (REQ-PG-5; "" = the inline
+	// provider/model above), recorded at grant. provider/model are the entry
+	// selected for that launch.
+	provider_group_id:       string,
+	provider_group_strategy: string,
 }
 
 // Task_Review: one verdict per (attempt, role, reviewer); an agent verdict has

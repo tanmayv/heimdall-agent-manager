@@ -115,7 +115,7 @@ batch_agent_fresh :: proc(t:^testing.T,f:^Action_Test) {
  for &a in actions {
   a.target_kind=domain.ACTION_TARGET_AGENT;a.target_agent_id="agent";a.instance_strategy=domain.ACTION_INSTANCE_STRATEGY_FRESH_PER_RUN
   _=f.repos.actions.save(f.repos.actions.ctx,a)
-  _=f.repos.actions.rules_replace(f.repos.actions.ctx,a.id,[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1"}})
+  _=f.repos.actions.rules_replace(f.repos.actions.ctx,a.id,[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1", "", ""}})
  }
  action_test_match(t,f,"fresh");drain_due(&f.runtime.router)
  testing.expect_value(t,p.created,3);testing.expect_value(t,f.routes,3)
@@ -133,7 +133,7 @@ batch_agent_reuse :: proc(t:^testing.T,f:^Action_Test) {
  for &a in actions {
   a.target_kind=domain.ACTION_TARGET_AGENT;a.target_agent_id="agent"
   _=f.repos.actions.save(f.repos.actions.ctx,a)
-  _=f.repos.actions.rules_replace(f.repos.actions.ctx,a.id,[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1"}})
+  _=f.repos.actions.rules_replace(f.repos.actions.ctx,a.id,[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1", "", ""}})
  }
  action_test_match(t,f,"reuse");drain_due(&f.runtime.router)
  testing.expect_value(t,p.created,1);testing.expect_value(t,f.routes,1)

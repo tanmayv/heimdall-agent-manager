@@ -43,6 +43,10 @@ Agent_Get_User_Activity_Proc :: proc(ctx: rawptr, instance_id: string) -> (at: s
 // set_stop_reason records why the Hub stopped the instance (stop_instance's
 // reason). Instance saves never write it; a new run (higher run_count) clears it.
 Agent_Set_Stop_Reason_Proc :: proc(ctx: rawptr, instance_id, reason: string) -> (bool, domain.Domain_Error)
+// set_provider_group points the instance at a Provider Group (REQ-PG-5; "" =
+// its inline provider/profile/model) with an optional strategy override.
+// Instance saves never rewrite these columns after the insert.
+Agent_Set_Provider_Group_Proc :: proc(ctx: rawptr, instance_id, provider_group_id, strategy: string) -> (bool, domain.Domain_Error)
 
 // Saved rows borrow the input fields, matching agent_save_instance. updated=false
 // with no error means the expected generation no longer matches.
@@ -97,6 +101,7 @@ Agent_Repository :: struct {
 	touch_user_activity: Agent_Touch_User_Activity_Proc,
 	get_user_activity: Agent_Get_User_Activity_Proc,
 	set_stop_reason: Agent_Set_Stop_Reason_Proc,
+	set_provider_group: Agent_Set_Provider_Group_Proc,
 }
 
 agent_next_title_counter :: proc(repo: ^Agent_Repository, agent_id: string, owner_user_id: domain.User_ID, now: string) -> (int, bool, domain.Domain_Error) {
@@ -182,6 +187,11 @@ agent_list_instances_by_chain :: proc(repo: ^Agent_Repository, owner_user_id: do
 agent_touch_user_activity :: proc(repo: ^Agent_Repository, instance_id, at: string) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.touch_user_activity == nil do return false, domain.domain_error(.Internal_Error, "agent repository is not configured")
 	return repo.touch_user_activity(repo.ctx, instance_id, at)
+}
+
+agent_set_provider_group :: proc(repo: ^Agent_Repository, instance_id, provider_group_id, strategy: string) -> (bool, domain.Domain_Error) {
+	if repo == nil || repo.set_provider_group == nil do return false, domain.domain_error(.Internal_Error, "provider group update unavailable")
+	return repo.set_provider_group(repo.ctx, instance_id, provider_group_id, strategy)
 }
 
 agent_set_stop_reason :: proc(repo: ^Agent_Repository, instance_id, reason: string) -> (bool, domain.Domain_Error) {

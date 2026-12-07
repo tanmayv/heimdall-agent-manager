@@ -36,7 +36,7 @@ apply_chain_row_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, 
 		if inst.agent_id != agent_id || inst.owner_user_id != owner || inst.chain_id != chain_id do continue
 		managed, scope_err := iface.fleet_scope_get(service.bridges, inst)
 		if scope_err.code != .None || !managed do continue
-		own := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+		own := domain.fleet_runtime_of_instance(inst)
 		desired, desired_err := new_instance_runtime(service, owner, chain_id, inst.bridge_id, agent_id, own)
 		if desired_err.code != .None do continue
 		defer domain.fleet_runtime_destroy(desired)
@@ -58,7 +58,11 @@ apply_chain_row_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, 
 				idempotency_key = key,
 				expected_revision = inst.configuration_revision,
 			})
-			if accepted {relaunched += 1; domain.instance_reconfiguration_destroy(&op)}
+			if accepted {
+				relaunched += 1
+				domain.instance_reconfiguration_destroy(&op)
+				instance_adopt_provider_group(service, inst, desired)
+			}
 		} else if fact.state == .Exited || fact.reason == .never_started {
 			next := inst
 			next.provider, next.provider_profile, next.model = desired.provider, domain.profile_effective_id(desired.provider, desired.provider_profile), desired.model
@@ -67,9 +71,18 @@ apply_chain_row_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, 
 			if ok {
 				// The saved row borrows next's strings; only its transport is its own.
 				if row.runtime_transport != next.runtime_transport do delete(row.runtime_transport)
+				instance_adopt_provider_group(service, inst, desired)
 				append(&out, strings.clone(inst.agent_instance_id, context.temp_allocator))
 			}
 		}
 	}
 	return out[:], relaunched
+}
+
+// instance_adopt_provider_group points an instance at the Provider Group a
+// Fleet runtime names ("" = none), when it differs from the instance's own.
+instance_adopt_provider_group :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, desired: domain.Fleet_Runtime) {
+	strategy := domain.provider_group_strategy_normalize(desired.provider_group_strategy)
+	if inst.provider_group_id == desired.provider_group_id && inst.provider_group_strategy == strategy do return
+	_, _ = iface.agent_set_provider_group(service.agents, inst.agent_instance_id, desired.provider_group_id, strategy)
 }

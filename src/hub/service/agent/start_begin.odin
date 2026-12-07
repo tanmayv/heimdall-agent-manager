@@ -11,6 +11,7 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import project_service "odin_test:hub/service/project"
+import providergroup "odin_test:hub/service/providergroup"
 import dbt "odin_test:hub/platform/dbtelemetry"
 
 START_REF_MAX_BYTES :: 128
@@ -31,7 +32,9 @@ Start_Request :: struct {
 	guard_factory: ^iface.Unit_Of_Work_Factory,
 	// An explicit current-settings confirmation keeps the effective mode for
 	// this launch without rewriting the instance's configured override.
-	confirmed_transport: string,
+	confirmed_transport: string,	// exclude: Provider Group entries a failover already tried in this cycle
+	// (Start_Reason.Provider_Failover; provider_failover.odin).
+	exclude: []contracts.Provider_Group_Entry,
 }
 
 Start_Ticket :: struct {
@@ -100,6 +103,10 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	// Automatic self-restarts cannot revive a completed/user-stopped process.
 	// Check before ref reuse and admission (manual start lock or task transaction).
 	if req.expected_run_count != nil && inst.run_count != req.expected_run_count^ do return {}, domain.domain_error(.Conflict, "superseded restart generation", `{"code":"start_raced"}`)
+	// A provider failover never revives an instance a person stopped, even when
+	// the stop landed between the fault and this start (it does not change
+	// run_count). Checked here, under reconfiguration_mutex like stop_instance.
+	if req.reason == .Provider_Failover && inst.stopped_by != "" do return {}, domain.domain_error(.Conflict, "instance stop superseded failover", `{"code":"start_raced"}`)
 	fact, observed := req.process_fact.?
 	if !observed do fact = start_process_fact(service, inst)
 	if req.require_live && (inst.stopped_by != "" || inst.stop_reason != "" || fact.state != .Alive) do return {}, domain.domain_error(.Conflict, "instance stop superseded restart", `{"code":"start_raced"}`)
@@ -146,18 +153,37 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	// the Fleet default is applied when a managed instance is created, and
 	// Fleet Apply changes a managed instance (relaunching a live one, saving
 	// the selection of a stopped one), never a start.
-	runtime, runtime_err := launch_selection(service, next)
-	if runtime_err.code != .None do return {}, runtime_err
-	defer domain.fleet_runtime_destroy(runtime)
-	next.provider, next.provider_profile, next.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
-	_, valid, validation_err := validate_pinned_provider_model(service, auth, next, next.provider, next.model)
-	if !valid do return {}, validation_err
+	// A named Provider Group decides the runtime itself; launch_selection is
+	// for an inline selection (the instance's own saved runtime).
+	if next.provider_group_id == "" {
+		runtime, runtime_err := launch_selection(service, next)
+		if runtime_err.code != .None do return {}, runtime_err
+		defer domain.fleet_runtime_destroy(runtime)
+		next.provider, next.provider_profile, next.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
+	}
+	if next.provider_group_id == "" {
+		_, valid, validation_err := validate_pinned_provider_model(service, auth, next, next.provider, next.model)
+		if !valid do return {}, validation_err
+	}
 	bridge, bridge_ok, bridge_err := iface.bridge_get_bridge(service.bridges, inst.bridge_id)
 	if !bridge_ok do return {}, bridge_err
 	defer domain.bridge_destroy(&bridge)
 	if bridge.owner_user_id != inst.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
 	ps := agent_placement(service)
 	if eligible, reason := placement.bridge_eligible(&ps, bridge, {owner=string(bridge.owner_user_id)}); !eligible do return {}, agent_placement_error(&ps, bridge, reason, "pinned bridge is offline")
+	// Every launch resolves its Provider_Group_Ref (REQ-PG-5) on its bridge:
+	// valid, not cooling down, by the group's strategy. An inline group's one
+	// entry is the saved selection itself (kept as saved, alias included); a
+	// named group's chosen entry becomes the active provider/profile/model.
+	group_launch, grouped, group_err := launch_group_select(service, next, req.reason, req.exclude)
+	if group_err.code != .None do return {}, group_err
+	if next.provider_group_id != "" {
+		if !grouped do return {}, providergroup.unavailable_error()
+		sel := group_launch.selection
+		next.provider, next.provider_profile, next.model = sel.entry.provider, sel.entry.provider_profile, sel.model
+		_, valid, validation_err := validate_pinned_provider_model(service, auth, next, next.provider, next.model)
+		if !valid do return {}, validation_err
+	}
 	next.stopped_by = ""
 	next.status_message = ""
 	next.runtime_status = "launching"
@@ -165,7 +191,12 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	next.activity_status = "unknown"
 	configured_override := next.runtime_transport_override
 	if req.confirmed_transport != "" do next.runtime_transport_override = req.confirmed_transport
-	if freeze_err := freeze_runtime_transport(service, &next); freeze_err.code != .None do return {}, freeze_err
+	keep_frozen := launch_keep_frozen_transport(inst, next, req.reason)
+	if grouped && req.confirmed_transport == "" && runtime_transport_keep_frozen(group_launch.resolution, keep_frozen) == group_launch.resolution.transport {
+		// The selection already resolved the transport (entry pin, ACP
+		// readiness, Pass 2 fallback); it is what launches.
+		next.runtime_transport = strings.clone(group_launch.resolution.transport)
+	} else if freeze_err := freeze_runtime_transport(service, &next, keep_frozen); freeze_err.code != .None do return {}, freeze_err
 	next.runtime_transport_override = configured_override
 	defer delete(next.runtime_transport)
 	if transport_err := validate_frozen_runtime_transport(service, next); transport_err.code != .None do return {}, transport_err
@@ -185,6 +216,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 		if save_err.code != .None do return {}, save_err
 		return {}, domain.domain_error(.Conflict, "instance changed before start", `{"code":"start_raced"}`)
 	}
+	if grouped do launch_group_selected(service, saved, group_launch, req.reason)
 	lifecycle_log_start(service, saved, req.reason)
 	t = start_ticket_for_row(service, saved, req.ref, false, false)
 	t.reservation = generation

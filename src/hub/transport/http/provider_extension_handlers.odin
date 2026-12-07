@@ -211,7 +211,7 @@ provider_acp_redetect_report :: proc(h: ^Bridge_Handlers, bridge_id, command_id,
 			acp_adapter_json = provider_acp_adapter_wire_json(item.acp_adapter),
 		})
 	}
-	if err := provider_service.apply_discovery_report(h.providers, bridge_id, statuses[:]); err.code != .None do return err
+	if err := provider_service.apply_discovery_report(h.providers, bridge_id, statuses[:], report_health = false); err.code != .None do return err
 	bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id)
 	if found {
 		defer domain.bridge_destroy(&bridge)

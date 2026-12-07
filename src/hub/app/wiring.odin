@@ -36,6 +36,7 @@ import domain "odin_test:hub/domain"
 import events "odin_test:hub/service/events"
 import project_service "odin_test:hub/service/project"
 import placement "odin_test:hub/service/placement"
+import providergroup "odin_test:hub/service/providergroup"
 import provider_service "odin_test:hub/service/provider"
 import push_service "odin_test:hub/service/push"
 import search_service "odin_test:hub/service/search"
@@ -134,6 +135,7 @@ App_Graph :: struct {
 	sqlite_bots: sqlite.Bot_Repo_SQLite,
 	sqlite_lsp_server_configs: sqlite.Lsp_Server_Config_Repo_SQLite,
 	sqlite_providers: sqlite.Provider_Repo_SQLite,
+	sqlite_provider_groups: sqlite.Provider_Group_Repo_SQLite,
 	sqlite_vault_directory: sqlite.Vault_Directory_Repo_SQLite,
 	sqlite_vault_directory_write: sqlite.Vault_Directory_Write_Conn,
 	vault_directory_repo: iface.Vault_Directory_Repository,
@@ -199,6 +201,9 @@ App_Graph :: struct {
 	bot_repo: iface.Bot_Repository,
 	lsp_server_config_repo: iface.Lsp_Server_Config_Repository,
 	provider_repo: iface.Provider_Repository,
+	provider_group_repo: iface.Provider_Group_Repository,
+	// Provider Groups (REQ-PG-5): launch selection and failover cooldowns.
+	provider_groups: providergroup.Service,
 	shell_session_service: shell_session_svc.Shell_Session_Service,
 	shell_session_stream_handlers: http.Shell_Session_Stream_Handlers,
 	lsp_session_registry:          http.Lsp_Session_Registry,
@@ -842,7 +847,15 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bot_command_sink = bridge_command_sink
 	graph.placement=placement.new_service(&graph.repos.bridges,&graph.repos.agents,&graph.providers,&graph.bridge_runtime_registry,billing_service.entitlement_lookup(&graph.billing))
  graph.placement_handlers={auth=&graph.auth,placement=&graph.placement}
-	graph.bots = bots_service.Bots_Service{channel_vault_directory=&graph.vault_directory_repo, channel_vault_exchange={ctx=&graph.bridge_runtime_registry, run=exchange_channel_vault}, placement=&graph.placement,ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
+	graph.provider_group_repo = sqlite.new_provider_group_repository(&graph.sqlite_provider_groups, &graph.db)
+	graph.provider_groups = providergroup.new_service(&graph.provider_group_repo, &graph.placement, &graph.clock, &graph.ids)
+	graph.agents.provider_groups = &graph.provider_groups
+	graph.fleet.settings.groups = &graph.provider_groups
+	graph.actions.groups = &graph.provider_groups
+	graph.action_router.groups = &graph.provider_groups
+	// A healthy discovery of a provider profile clears its auth cooldowns (REQ-DET-5).
+	graph.providers.health = {ctx = &graph.provider_groups, healthy = provider_group_discovery_healthy}
+	graph.bots = bots_service.Bots_Service{channel_vault_directory=&graph.vault_directory_repo, channel_vault_exchange={ctx=&graph.bridge_runtime_registry, run=exchange_channel_vault}, placement=&graph.placement, groups = &graph.provider_groups, ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
 	graph.agents.runtime_policy = {ctx=&graph.bots, check=bots_service.check_web_runtime_policy}
 	graph.bots.canonical_telegram = config.canonical_telegram
 	graph.bots.canonical_whatsapp_owner = config.canonical_whatsapp_owner
@@ -942,6 +955,8 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	delete(graph.actions.target_kinds,runtime.heap_allocator())
 	delete(graph.chain_archive_sweep_cursor,runtime.heap_allocator())
 	placement.service_destroy(&graph.placement)
+	providergroup.service_destroy(&graph.provider_groups)
+	agent_service.provider_failover_tracker_destroy(&graph.agents.failover)
 	bots_service.bots_service_destroy(&graph.bots)
 	channel.telegram_destroy(&graph.telegram)
 	channel.whatsapp_destroy(&graph.whatsapp)
@@ -1785,7 +1800,12 @@ action_agent_find :: proc(ctx:rawptr,owner,agent_id,project_id,prefer_instance:s
  chosen:domain.Agent_Instance
  found:=false
  for inst in rows {
-  if string(inst.project_id)!=project_id || (c.provider!=placement.ANY && inst.provider!=c.provider) || (c.model!=placement.ANY && inst.model!=c.model && inst.model!=c.resolved_model) do continue
+  if string(inst.project_id)!=project_id do continue
+  // A Provider Group candidate reuses an instance of the same group, whatever
+  // entry it runs now; a plain one an instance of that provider and model.
+  if c.provider_group_id!="" {
+   if inst.provider_group_id!=c.provider_group_id do continue
+  } else if inst.provider_group_id!="" || (c.provider!=placement.ANY && inst.provider!=c.provider) || (c.model!=placement.ANY && inst.model!=c.model && inst.model!=c.resolved_model) do continue
   if !found || inst.created_at>chosen.created_at || (inst.created_at==chosen.created_at && inst.agent_instance_id>chosen.agent_instance_id) {
    chosen=inst; found=true
   }
@@ -1800,7 +1820,7 @@ action_agent_create :: proc(ctx:rawptr,owner,agent_id,project_id:string,c:placem
  graph:=(^App_Graph)(ctx)
  context.allocator=context.temp_allocator
  inst,ok,err:=agent_service.create_instance_stopped(&graph.agents,{kind=.Internal_User,user_id=owner},
-  {fleet_scope="excluded",agent_id=agent_id,project_id=domain.Project_ID(project_id),bridge_id=c.bridge_id,provider=c.provider,provider_profile=c.provider_profile,model=c.model})
+  {fleet_scope="excluded",agent_id=agent_id,project_id=domain.Project_ID(project_id),bridge_id=c.bridge_id,provider=c.provider,provider_profile=c.provider_profile,model=c.model,provider_group_id=c.provider_group_id,provider_group_strategy=c.provider_group_strategy})
  if !ok {
   if err.code==.None do err=domain.domain_error(.Internal_Error,"instance creation refused")
   return "","",err
@@ -1911,4 +1931,11 @@ app_stream_send_binary :: proc(ctx: rawptr, bridge_id: string, frame: []byte) ->
 	graph := (^App_Graph)(ctx)
 	sent, _ := project_service.bridge_command_send_runtime_binary(graph.app_stream_sink, bridge_id, frame)
 	return sent
+}
+
+// provider_group_discovery_healthy: a provider discovery reported the profile
+// present on the bridge, so a login fixed since its auth fault is tried again
+// (its Profile and Entry cooldowns are dropped).
+provider_group_discovery_healthy :: proc(ctx: rawptr, bridge_id, provider, profile: string) {
+	providergroup.health_clear_auth((^providergroup.Service)(ctx), bridge_id, provider, profile)
 }

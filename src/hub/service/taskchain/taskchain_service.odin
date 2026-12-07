@@ -2057,6 +2057,11 @@ Upsert_Fleet_Input :: struct {
 	// paused (REQ-SCHED-2): nil keeps the row's pause switch; set, it is saved
 	// in the same write as the rest of the row.
 	paused:           ^bool,
+	// provider_group_id (REQ-PG-5): nil keeps the row's group, unless the call
+	// names a concrete provider/model (which clears it); set, the row launches
+	// from that Provider Group ("" clears it) with provider_group_strategy.
+	provider_group_id: ^string,
+	provider_group_strategy: string,
 }
 
 list_fleets :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, chain_id: domain.Task_Chain_ID) -> ([]domain.Task_Chain_Fleet, domain.Domain_Error) {
@@ -2066,6 +2071,17 @@ list_fleets :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, c
 }
 
 list_chain_fleets :: list_fleets
+
+// fleet_row_group is the Provider Group a fleet upsert saves: the input's when
+// it names one, else the stored row's unless the call sets a concrete
+// provider/model (choosing a runtime replaces the group).
+fleet_row_group :: proc(existing: domain.Task_Chain_Fleet, input: Upsert_Fleet_Input) -> (string, string) {
+	if input.provider_group_id != nil do return strings.trim_space(input.provider_group_id^), input.provider_group_strategy if input.provider_group_id^ != "" else ""
+	if input.provider != "" || input.model != "" {
+		if input.provider != existing.provider || input.model != existing.model do return "", ""
+	}
+	return existing.provider_group_id, existing.provider_group_strategy
+}
 
 upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Context, input: Upsert_Fleet_Input, runtime_change: ^Fleet_Row_Change = nil) -> (domain.Task_Chain_Fleet, domain.Domain_Error) {
 	input := input
@@ -2101,6 +2117,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 		s := agent.fleet_service(service.agent_service)
 		candidate := existing
 		candidate.provider, candidate.provider_profile, candidate.model = input.provider, input.provider_profile, input.model
+		candidate.provider_group_id, candidate.provider_group_strategy = fleet_row_group(existing, input)
 		if input.provider_profile == "" && !input.has_provider_profile && input.provider == existing.provider do candidate.provider_profile = existing.provider_profile
 		if input.bridge_models_json != "" do candidate.bridge_models_json = input.bridge_models_json
 		// Omitted runtime fields on a staffing-only call preserve legacy audit
@@ -2112,6 +2129,7 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 				runtime_preserved = true
 				input.provider, input.provider_profile, input.model = existing.provider, existing.provider_profile, existing.model
 				candidate.provider, candidate.provider_profile, candidate.model = existing.provider, existing.provider_profile, existing.model
+				candidate.provider_group_id, candidate.provider_group_strategy = fleet_row_group(existing, input)
 			}
 		}
 		if e := fleet_settings.guard_legacy_write(&s, chain.owner_user_id, existing, candidate); e.code != .None do return {}, e
@@ -2159,8 +2177,15 @@ upsert_fleet_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
  if profile_id!="" && profile_id!=input.provider && bridge_id!="" && service.agent_service!=nil && !profile_unused {
   if e:=provider_service.validate_profile(service.agent_service.providers,bridge_id,input.provider,profile_id);e.code!=.None do return {},e
  }
+	group_id, group_strategy := fleet_row_group(existing, input)
+	if group_id != "" && service.agent_service != nil {
+		s := agent.fleet_service(service.agent_service)
+		if e := fleet_settings.group_check(&s, chain.owner_user_id, bridge_id, trimmed_agent, {provider_group_id = group_id, provider_group_strategy = group_strategy}); e.code != .None do return {}, e
+	}
 	now := platform.clock_now(service.clock)
 	fleet := domain.Task_Chain_Fleet{
+		provider_group_id = group_id,
+		provider_group_strategy = domain.provider_group_strategy_normalize(group_strategy),
 		bridge_models_json = bridge_models,
 		task_chain_id    = chain.chain_id,
 		agent_id         = trimmed_agent,

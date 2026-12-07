@@ -45,10 +45,14 @@ fleet_application_record_destroy :: proc(r: ^Fleet_Application_Record) {
 }
 
 fleet_runtime_destroy :: proc(r: Fleet_Runtime) {
-	delete(r.provider); delete(r.provider_profile); delete(r.model)
+	delete(r.provider); delete(r.provider_profile); delete(r.model); delete(r.provider_group_id); delete(r.provider_group_strategy)
 }
 fleet_runtime_clone :: proc(r: Fleet_Runtime) -> Fleet_Runtime {
-	return {strings.clone(r.provider), strings.clone(r.provider_profile), strings.clone(r.model)}
+	return {strings.clone(r.provider), strings.clone(r.provider_profile), strings.clone(r.model), strings.clone(r.provider_group_id), strings.clone(r.provider_group_strategy)}
+}
+// fleet_runtime_of_instance is an instance's saved runtime (borrowed strings).
+fleet_runtime_of_instance :: proc(inst: Agent_Instance) -> Fleet_Runtime {
+	return {inst.provider, inst.provider_profile, inst.model, inst.provider_group_id, inst.provider_group_strategy}
 }
 fleet_settings_destroy :: proc(s: Fleet_Settings) {
 	delete(s.bridge_id)
@@ -56,6 +60,11 @@ fleet_settings_destroy :: proc(s: Fleet_Settings) {
 	for o in s.overrides { delete(o.agent_id); fleet_runtime_destroy(o.runtime) }
 	delete(s.overrides)
 }
+// Two runtimes naming a Provider Group are equal when they name the same group
+// and strategy: which of its entries an instance runs is the group's choice.
 fleet_runtime_equal :: proc(a, b: Fleet_Runtime) -> bool {
+	if a.provider_group_id != "" || b.provider_group_id != "" {
+		return a.provider_group_id == b.provider_group_id && provider_group_strategy_normalize(a.provider_group_strategy) == provider_group_strategy_normalize(b.provider_group_strategy)
+	}
 	return a.provider == b.provider && profile_effective_id(a.provider, a.provider_profile) == profile_effective_id(b.provider, b.provider_profile) && a.model == b.model
 }

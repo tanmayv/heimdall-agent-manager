@@ -73,6 +73,17 @@ detail_error :: proc(code: domain.Error_Code, cause, message: string) -> domain.
 	return e
 }
 
+// invalid_strategy_error refuses a strategy override that names no strategy.
+invalid_strategy_error :: proc() -> domain.Domain_Error {
+	return detail_error(.Unprocessable_Entity, "provider_group_invalid_strategy", "unknown provider group strategy")
+}
+
+// unavailable_error refuses a Provider Group reference where no Provider
+// Group service is wired.
+unavailable_error :: proc() -> domain.Domain_Error {
+	return detail_error(.Provider_Unavailable, "provider_group_unavailable", "provider groups are not available on this Hub")
+}
+
 // normalize_entries trims every field, stores the default profile under its
 // effective id (the provider id, as fleet settings do) so "" and "claude"
 // cannot be two entries, validates the list (contracts) and that each
@@ -438,4 +449,76 @@ record_use :: proc(s: ^Service, provider_group_id, bridge_id: string, entry: con
 // false when the fault kind does not cool down.
 record_fault :: proc(s: ^Service, bridge_id, provider_id, profile, model: string, fault: contracts.Provider_Fault) -> bool {
 	return health_record(&s.health, bridge_id, provider_id, profile, model, fault, service_now(s))
+}
+
+// earliest_retry_ms is how long until the first of entries stops cooling down
+// on bridge_id (0 when none is cooling): the retry hint of an exhausted
+// failover. An entry with model "" is judged by its Profile and Provider
+// cooldowns (its launched model is not known here).
+earliest_retry_ms :: proc(s: ^Service, bridge_id: string, entries: []contracts.Provider_Group_Entry) -> i64 {
+	if s == nil do return 0
+	now := service_now(s)
+	best: i64 = 0
+	for e in entries {
+		cooldown, cooling := health_cooling(&s.health, bridge_id, e.provider, e.provider_profile, e.model, now)
+		if !cooling do continue
+		ms := i64(time.duration_milliseconds(time.diff(now, cooldown.until)))
+		if ms > 0 && (best == 0 || ms < best) do best = ms
+	}
+	return best
+}
+
+// representative is the entry of ref's group that stands for it where a
+// concrete provider/profile/model is stored (Fleet settings, a new instance
+// before its first launch): the first entry in position order that is
+// launchable on bridge_id for agent_id (placement.launchable; the bridge need
+// not be online, cooldowns and ACP readiness are left to launch selection).
+// The model is the launched one (an entry's "" resolves to the provider's
+// first active model). Strings are allocated with `allocator`.
+representative :: proc(s: ^Service, owner, agent_id, bridge_id: string, ref: contracts.Provider_Group_Ref, allocator := context.allocator) -> (provider_id, profile, model: string, err: domain.Domain_Error) {
+	if s == nil || s.placement == nil || s.placement.providers == nil do return "", "", "", domain.domain_error(.Internal_Error, "provider group service is not configured")
+	spec, serr := resolve_spec(s, owner, ref, context.temp_allocator)
+	if serr.code != .None do return "", "", "", serr
+	skipped := make([dynamic]Entry_Skip, context.temp_allocator)
+	for e in spec.entries {
+		m := e.model
+		if m == "" {
+			first, found, merr := first_active_model(s, bridge_id, e.provider, e.provider_profile)
+			if merr.code != .None || !found {append(&skipped, Entry_Skip{e.position, .No_Model, merr.cause}); continue}
+			m = first
+		}
+		resolved, lerr := placement.launchable(s.placement, agent_id, bridge_id, e.provider, m, e.provider_profile)
+		if lerr.code != .None {append(&skipped, Entry_Skip{e.position, .Not_Launchable, skip_cause(lerr)}); continue}
+		defer {delete(resolved.provider); delete(resolved.model)}
+		return strings.clone(e.provider, allocator), strings.clone(domain.profile_effective_id(e.provider, e.provider_profile), allocator), strings.clone(resolved.model, allocator), {}
+	}
+	return "", "", "", no_valid_entry_error(spec, skipped[:])
+}
+
+// expand_rules turns placement rules that name a Provider Group (action target
+// rules, bot placement candidates; REQ-PG-5) into one rule per group entry,
+// in entry order, at the group rule's position, tier and bridge. Each keeps
+// the group, so the candidate it matches creates an instance that launches
+// from the group (select_for_bridge applies the strategy and cooldowns then).
+// An entry without a model matches any model of its provider. Plain rules pass
+// through. The result and its strings are allocated with `allocator`.
+expand_rules :: proc(s: ^Service, owner: string, rules: []placement.Rule, allocator := context.temp_allocator) -> ([]placement.Rule, domain.Domain_Error) {
+	grouped := false
+	for r in rules do if r.provider_group_id != "" {grouped = true; break}
+	if !grouped do return rules, {}
+	if s == nil do return nil, unavailable_error()
+	out := make([dynamic]placement.Rule, allocator)
+	for r in rules {
+		if r.provider_group_id == "" {append(&out, r); continue}
+		spec, err := resolve_spec(s, owner, domain.provider_group_ref_of(r.provider_group_id, r.provider_group_strategy, "", "", ""), allocator)
+		if err.code != .None do return nil, err
+		for e in spec.entries {
+			append(&out, placement.Rule{
+				position = r.position, bridge_id = r.bridge_id, tier = r.tier,
+				provider = e.provider, model = e.model if e.model != "" else placement.ANY,
+				provider_group_id = r.provider_group_id, provider_group_strategy = r.provider_group_strategy,
+			})
+		}
+	}
+	return out[:], {}
 }

@@ -5,11 +5,50 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import provider "odin_test:hub/service/provider"
+import providergroup "odin_test:hub/service/providergroup"
+import contracts "odin_test:contracts"
 
 Service :: struct {
 	bridges: ^iface.Bridge_Repository,
 	agents: ^iface.Agent_Repository,
 	providers: ^iface.Provider_Repository,
+	// groups resolves runtimes that name a Provider Group (REQ-PG-5); nil
+	// refuses them (no Provider Group wiring).
+	groups: ^providergroup.Service,
+}
+
+// group_runtime_resolve fills a runtime that names a Provider Group with the
+// group's representative entry on bridge_id (providergroup.representative),
+// keeping the group. A plain runtime is returned unchanged. Strings are temp.
+group_runtime_resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string, r: domain.Fleet_Runtime) -> (domain.Fleet_Runtime, domain.Domain_Error) {
+	if r.provider_group_id == "" do return r, {}
+	if r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
+		return {}, providergroup.invalid_strategy_error()
+	}
+	if s.groups == nil do return {}, providergroup.unavailable_error()
+	ref := domain.provider_group_ref_of(r.provider_group_id, r.provider_group_strategy, "", "", "")
+	p, profile, model, err := providergroup.representative(s.groups, string(owner), agent_id, bridge_id, ref, context.temp_allocator)
+	if err.code != .None do return {}, err
+	out := r
+	out.provider, out.provider_profile, out.model = p, profile, model
+	out.provider_group_strategy = domain.provider_group_strategy_normalize(r.provider_group_strategy)
+	return out, {}
+}
+// group_check validates a runtime's Provider Group for a saved row: a known
+// strategy and a group of the owner, with an entry launchable on bridge_id when
+// one is given (group_runtime_resolve). A plain runtime passes.
+group_check :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string, r: domain.Fleet_Runtime) -> domain.Domain_Error {
+	if r.provider_group_id == "" do return {}
+	if bridge_id != "" {
+		_, err := group_runtime_resolve(s, owner, bridge_id, agent_id, r)
+		return err
+	}
+	if r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
+		return providergroup.invalid_strategy_error()
+	}
+	if s.groups == nil do return providergroup.unavailable_error()
+	_, err := providergroup.resolve_spec(s.groups, string(owner), domain.provider_group_ref_of(r.provider_group_id, r.provider_group_strategy, "", "", ""), context.temp_allocator)
+	return err
 }
 Resolved :: struct {
 	runtime: domain.Fleet_Runtime,
@@ -27,6 +66,13 @@ resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string,
 	if snapshot.revision > 0 {
 		r, source = snapshot.default_runtime, "bridge_default"
 		for o in snapshot.overrides do if o.agent_id == agent_id {r, source = o.runtime, "agent_override"; break}
+	}
+	// A Provider Group decides its own entry; its representative stands in
+	// where a concrete runtime is needed (a new instance before its launch).
+	if r.provider_group_id != "" {
+		grouped, gerr := group_runtime_resolve(s, owner, bridge_id, agent_id, r)
+		if gerr.code != .None do return {}, gerr
+		return {domain.fleet_runtime_clone(grouped), source, snapshot.revision}, {}
 	}
 	// Placement selects policy before bridge/workspace eligibility. Keep catalog
 	// availability out of its configuration fingerprint and structural diagnosis.
@@ -52,7 +98,7 @@ resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string,
 				available, e := placement.launchable(&vs, agent_id, bridge_id, entry.provider, m.model_id, r.provider_profile)
 				delete(available.provider); delete(available.model)
 				if e.code == .None {
-					r = {entry.provider, domain.profile_effective_id(entry.provider, r.provider_profile), m.model_id}
+					r = {entry.provider, domain.profile_effective_id(entry.provider, r.provider_profile), m.model_id, "", ""}
 					return {domain.fleet_runtime_clone(r), "catalog_default", snapshot.revision}, {}
 				}
 			}
@@ -67,17 +113,17 @@ legacy_runtime :: proc(f: domain.Task_Chain_Fleet, bridge_id: string) -> domain.
 	if f.bridge_models_json != "" {
 		entries: map[string]domain.Fleet_Bridge_Model
 		if json.unmarshal_string(f.bridge_models_json, &entries, allocator = context.temp_allocator) == nil {
-			if r, found := entries[bridge_id]; found do return {r.provider, domain.profile_effective_id(r.provider, r.provider_profile), r.model}
+			if r, found := entries[bridge_id]; found do return {r.provider, domain.profile_effective_id(r.provider, r.provider_profile), r.model, "", ""}
 		}
 	}
-	return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model}
+	return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model, f.provider_group_id, f.provider_group_strategy}
 }
 
 // Whether saving a fleet row changes the legacy runtime it gives any bridge.
 // Pinning a bridge to what it already resolved to is not a change.
 legacy_runtime_changed :: proc(before, after: domain.Task_Chain_Fleet) -> bool {
 	base :: proc(f: domain.Task_Chain_Fleet) -> domain.Fleet_Runtime {
-		return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model}
+		return {f.provider, domain.profile_effective_id(f.provider, f.provider_profile), f.model, f.provider_group_id, f.provider_group_strategy}
 	}
 	if !domain.fleet_runtime_equal(base(before), base(after)) do return true
 	if before.bridge_models_json == after.bridge_models_json do return false
@@ -99,7 +145,7 @@ validate :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: d
 	if !found || b.owner_user_id != owner do return domain.domain_error(.Not_Found, "bridge not found")
 	ps := provider.Provider_Service{repo = s.providers}
 	vs := placement.Service{agents = s.agents, providers = &ps}
-	if e := validate_runtime(&vs, bridge_id, "", draft.default_runtime); e.code != .None do return e
+	if e := validate_group_runtime(s, owner, bridge_id, "", draft.default_runtime, &vs); e.code != .None do return e
 	seen := make(map[string]bool, context.temp_allocator)
 	for o in draft.overrides {
 		if seen[o.agent_id] do return domain.domain_error(.Unprocessable_Entity, "duplicate Fleet agent override")
@@ -108,9 +154,39 @@ validate :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: d
 		if ae.code != .None do return ae
 		if !exists || a.owner_user_id != owner do return domain.domain_error(.Not_Found, "agent not found")
 		if a.state != .Active do return domain.domain_error(.Unprocessable_Entity, "Fleet override agent is archived")
-		if e := validate_runtime(&vs, bridge_id, o.agent_id, o.runtime); e.code != .None do return e
+		if e := validate_group_runtime(s, owner, bridge_id, o.agent_id, o.runtime, &vs); e.code != .None do return e
 	}
 	return {}
+}
+
+// validate_group_runtime: a group runtime needs a group of the owner with an
+// entry launchable on the bridge (its representative); a plain one is checked
+// as before (validate_runtime).
+validate_group_runtime :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string, r: domain.Fleet_Runtime, vs: ^placement.Service) -> domain.Domain_Error {
+	if r.provider_group_id == "" do return validate_runtime(vs, bridge_id, agent_id, r)
+	_, err := group_runtime_resolve(s, owner, bridge_id, agent_id, r)
+	if err.code == .None || err.code == .Internal_Error do return err
+	return domain.domain_error(.Unprocessable_Entity, err.message, `{"code":"fleet_selection_unavailable"}` if err.code == .Provider_Unavailable && err.cause == "provider_group_no_valid_entry" else err.details_json)
+}
+
+// normalize_draft stores each group runtime with its representative entry
+// (so instance runtimes and Fleet Apply always have a concrete selection) and
+// a normalized strategy. Plain runtimes are unchanged. Strings are temp.
+normalize_draft :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: domain.Fleet_Settings_Draft) -> (domain.Fleet_Settings_Draft, domain.Domain_Error) {
+	out := draft
+	r, err := group_runtime_resolve(s, owner, bridge_id, "", draft.default_runtime)
+	if err.code != .None do return {}, err
+	out.default_runtime = r
+	if len(draft.overrides) > 0 {
+		overrides := make([]domain.Fleet_Agent_Override, len(draft.overrides), context.temp_allocator)
+		for o, i in draft.overrides {
+			overrides[i] = o
+			overrides[i].runtime, err = group_runtime_resolve(s, owner, bridge_id, o.agent_id, o.runtime)
+			if err.code != .None do return {}, err
+		}
+		out.overrides = overrides
+	}
+	return out, {}
 }
 
 validate_runtime :: proc(vs: ^placement.Service, bridge_id, agent_id: string, r: domain.Fleet_Runtime) -> domain.Domain_Error {
@@ -125,7 +201,9 @@ validate_runtime :: proc(vs: ^placement.Service, bridge_id, agent_id: string, r:
 
 save :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, draft: domain.Fleet_Settings_Draft) -> (domain.Fleet_Settings, bool, domain.Domain_Error) {
 	if e := validate(s, owner, bridge_id, draft); e.code != .None do return {}, false, e
-	return iface.fleet_settings_save(s.bridges, owner, bridge_id, draft)
+	normalized, ne := normalize_draft(s, owner, bridge_id, draft)
+	if ne.code != .None do return {}, false, ne
+	return iface.fleet_settings_save(s.bridges, owner, bridge_id, normalized)
 }
 
 managed_error :: proc() -> domain.Domain_Error {

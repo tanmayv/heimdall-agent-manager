@@ -206,7 +206,7 @@ routing_place_setup :: proc(t:^testing.T,f:^Action_Test)->^Action_Placement_Fixt
  a,_,_:=f.repos.actions.get(f.repos.actions.ctx,"action")
  a.target_kind=domain.ACTION_TARGET_AGENT;a.target_agent_id="agent";a.instance_strategy="reuse";a.placement_selector="first"
  _=f.repos.actions.save(f.repos.actions.ctx,a)
- _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1"},{1,"bridge2","alpha","m1"}})
+ _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1", "", ""},{1,"bridge2","alpha","m1", "", ""}})
  return p
 }
 routing_place_plan :: proc(f:^Action_Test)->Plan {
@@ -273,13 +273,13 @@ place_second :: proc(t:^testing.T,f:^Action_Test) {
 }
 place_any :: proc(t:^testing.T,f:^Action_Test) {
  p:=routing_place_setup(t,f);defer action_place_fixture_destroy(p)
- _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"*","*","*"}})
+ _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"*","*","*", "", ""}})
  plan:=routing_place_plan(f)
  testing.expect(t,plan.ok && plan.bridge_id=="bridge1" && p.last_provider=="alpha" && p.last_model=="m1")
 }
 place_model_any :: proc(t:^testing.T,f:^Action_Test) {
  p:=routing_place_setup(t,f);defer action_place_fixture_destroy(p)
- _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","beta","*"}})
+ _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","beta","*", "", ""}})
  plan:=routing_place_plan(f)
  testing.expect(t,plan.ok && p.last_provider=="beta" && p.last_model=="m1")
 }
@@ -295,7 +295,7 @@ place_feature :: proc(t:^testing.T,f:^Action_Test) {
 place_pinned :: proc(t:^testing.T,f:^Action_Test) {
  p:=routing_place_setup(t,f);defer action_place_fixture_destroy(p)
  p.bridges[0].status=.Offline
- _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1"}})
+ _=f.repos.actions.rules_replace(f.repos.actions.ctx,"action",[]domain.Action_Target_Rule{{0,"bridge1","alpha","m1", "", ""}})
  p.existing["bridge1"]="existing"
  plan:=routing_place_plan(f)
  testing.expect(t,plan.ok)
@@ -421,7 +421,7 @@ test_replace_retirement_error_rolls_back :: proc(t:^testing.T) {action_test_case
 old_bridge_pinned :: proc(t: ^testing.T, f: ^Action_Test) {
 	p := routing_place_setup(t, f); defer action_place_fixture_destroy(p)
 	p.bridges[0].capabilities_json = `{}`
-	err := f.repos.actions.rules_replace(f.repos.actions.ctx, "action", []domain.Action_Target_Rule{{0, "bridge1", "alpha", "m1"}})
+	err := f.repos.actions.rules_replace(f.repos.actions.ctx, "action", []domain.Action_Target_Rule{{0, "bridge1", "alpha", "m1", "", ""}})
 	testing.expect_value(t, err.code, domain.Error_Code.None)
 	action_test_match(t, f, "legacy-pinned"); drain_due(&f.runtime.router)
 	rows := action_test_rows(t, f)

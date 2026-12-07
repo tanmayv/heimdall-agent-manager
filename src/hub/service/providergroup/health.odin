@@ -169,3 +169,31 @@ health_clear_entry :: proc(h: ^Provider_Group_Health, bridge_id, provider, profi
 	delete(stored_key, h.allocator); delete(value.reason_code, h.allocator)
 	return true
 }
+
+// health_clear_auth drops the Auth_Required cooldowns a healthy discovery of
+// (bridge_id, provider, profile) answers: that profile's Profile and Entry
+// auth cooldowns and the provider's Provider-scope auth cooldown on the
+// bridge. Quota and rate cooldowns stay: presence says nothing about a quota.
+// Returns how many were dropped.
+health_clear_auth :: proc(s: ^Service, bridge_id, provider, profile: string) -> int {
+	if s == nil || bridge_id == "" || provider == "" do return 0
+	h := &s.health
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	if h.cooldowns == nil do return 0
+	effective := domain.profile_effective_id(provider, profile)
+	doomed := make([dynamic]string, context.temp_allocator)
+	for key, value in h.cooldowns {
+		if value.kind != .Auth_Required do continue
+		parts := strings.split(key, "\x00", context.temp_allocator)
+		if len(parts) < 3 || parts[1] != bridge_id || parts[2] != provider do continue
+		if parts[0] != "P" && (len(parts) < 4 || parts[3] != effective) do continue
+		append(&doomed, key)
+	}
+	for key in doomed {
+		stored_key, value := delete_key(&h.cooldowns, key)
+		delete(value.reason_code, h.allocator)
+		delete(stored_key, h.allocator)
+	}
+	return len(doomed)
+}

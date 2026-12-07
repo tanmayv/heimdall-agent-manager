@@ -31,6 +31,15 @@ Provider_Service :: struct {
 	test_runs:  [dynamic]Provider_Test_Run,
 	// G5 re-detection (acp_redetect.odin); nil disables it.
 	redetector: ^ACP_Redetector,
+	// health is told when a discovery reports a provider profile present, so
+	// the Provider Group cooldowns of a fixed login clear (REQ-DET-5). Set by
+	// wiring (the providergroup package imports this one); nil-safe.
+	health: Provider_Health_Hook,
+}
+
+Provider_Health_Hook :: struct {
+	ctx:     rawptr,
+	healthy: proc(ctx: rawptr, bridge_id, provider, profile: string),
 }
 
 Provider_Catalog_Result :: struct {
@@ -439,10 +448,14 @@ list_bridge_providers :: proc(service: ^Provider_Service, bridge_id: string) -> 
  return views,{}
 }
 
+// report_health: tell the health hook about present profiles (false for the
+// Hub's own ACP re-detect discovers, which launch selection itself triggers
+// and so must not clear the cooldowns that selection is honouring).
 apply_discovery_report :: proc(
 	service: ^Provider_Service,
 	bridge_id: string,
 	statuses: []domain.Bridge_Provider_Status,
+	report_health := true,
 ) -> domain.Domain_Error {
 	for status in statuses {
 		if status.bridge_id != bridge_id do return domain.domain_error(.Forbidden, "discovery report bridge does not match the authenticated connection")
@@ -471,6 +484,11 @@ apply_discovery_report :: proc(
 			stored.extension_version = ""
 		}
 		if _, save_err := iface.bridge_provider_status_upsert(service.repo, stored); save_err.code != .None do return save_err
+	}
+	if report_health && service.health.healthy != nil {
+		for status in statuses do if status.state == "present" {
+			service.health.healthy(service.health.ctx, bridge_id, status.provider, status.profile_id)
+		}
 	}
 	return {}
 }
