@@ -22,13 +22,14 @@ import vault "odin_test:lib/vault"
 // Bridge-generated topics (recurring questions, completion digests, document and
 // memory seeds) are off: their deterministic text read as snippet dumps and the
 // recurrence detector clustered task briefs and hiccup boilerplate as questions.
-// Agents and the topic maintainer create topics instead. Health updates, file
-// refreshes and drafts for empty agent-created topics still run.
+// Agents and the topic maintainer create topics instead. Usage health updates
+// and drafts for empty agent-created topics still run. The Bridge does not read
+// or act on cited sources (file refreshes and document seeds were removed).
 // Build with -define:HAM_TOPIC_AUTO_CREATE=true to restore.
 TOPIC_AUTO_CREATE :: #config(HAM_TOPIC_AUTO_CREATE, false)
 
 Topic_Automation :: struct {
-	owner, project, root, credential: string,
+	owner, project, credential: string,
 	generation: i64,
 	now: time.Time,
 	kr: ^vault.Vault_Keyring,
@@ -194,68 +195,6 @@ topic_scoped_draft :: proc(env: ^Topic_Automation, query: string, state_arg: ^Ta
 	return {title="Draft from prior work",claims=claims[:]},len(claims)>0
 }
 
-topic_file_relative :: proc(path: string) -> bool {
-	if path == "" || len(path) > 384 || strings.contains(path,"\\") || strings.contains(path,":") || strings.contains(path,"\x00") do return false
-	for part in strings.split(path,"/",context.temp_allocator) {
-		if part == "" || part == "." || part == ".." || strings.has_prefix(part,".") do return false
-	}
-	return true
-}
-
-Topic_File_Status :: enum { Unknown, Missing, Present }
-when ODIN_OS == .Windows {
-	// The current pilot checkout is POSIX-only. Do not fall back to a
-	// path-based check/open pair on a platform without this bound reader.
-	topic_read_bound_file :: proc(root, relative: string, bytes: []byte) -> (int,time.Time,Topic_File_Status) {
-		return 0,{},.Unknown
-	}
-}
-
-topic_file_snapshot :: proc(root, relative: string) -> (string,time.Time,Topic_File_Status) {
-	if !topic_file_relative(relative) do return "",{},.Unknown
-	bytes: [4096]byte
-	defer crypto.zero_explicit(raw_data(bytes[:]),len(bytes))
-	n,modified,status := topic_read_bound_file(root,relative,bytes[:])
-	if status != .Present || n == 0 do return "",modified,status
-	text := recall_completion_clip(strings.trim_space(string(bytes[:n])),900)
-	if !prompt_recall_plain(text) || strings.contains(text,"\x00") do text = ""
-	return strings.clone(text,context.temp_allocator),modified,.Present
-}
-
-topic_automation_file_plan :: proc(topic: contracts.Topic_View, root: string) -> (bool,Topic_Plan) {
-	if topic.locked || topic.project_id == "" do return false,{}
-	stale := false
-	updated := make([dynamic]contracts.Topic_Section,context.temp_allocator)
-	for section in topic.sections {
-		claims := make([dynamic]contracts.Topic_Claim,context.temp_allocator)
-		changed := false
-		for claim in section.claims {
-			new_claim := claim
-			remove := false
-			for ref in claim.sources {
-				if ref.kind != "file" do continue
-				text,modified,status := topic_file_snapshot(root,ref.id)
-				if status == .Unknown || (status == .Present && !topic_needs_refresh(topic.header.last_verified,modified)) do continue
-				stale = true
-				// Multiple-source claims need human synthesis. Preserve them;
-				// the status still tells the owner what needs review.
-				if len(claim.sources) != 1 do continue
-				if status == .Missing {
-					remove = true
-					changed = true
-				} else if text != "" && text != claim.text {
-					new_claim.text = text
-					changed = true
-				}
-			}
-			if !remove do append(&claims,new_claim)
-		}
-		if len(claims) > 0 do append(&updated,contracts.Topic_Section{section.title,claims[:],"" if changed else section.last_updated})
-	}
-	if !stale || topic.unreadable_sections > 0 do return stale,{}
-	return stale,{kind=.Replace,project=topic.project_id,topic=topic,sections=updated[:],verified=true}
-}
-
 topic_automation_health :: proc(env: ^Topic_Automation, topic: contracts.Topic_View, health: contracts.Topic_Health) {
 	if topic.locked || health == topic.health do return
 	sealed, ok := topicvault.seal(health,env.kr)
@@ -266,18 +205,7 @@ topic_automation_health :: proc(env: ^Topic_Automation, topic: contracts.Topic_V
 	delete(relay.body)
 }
 
-topic_automation_seed_doc :: proc(root,project,path: string, topics: []contracts.Topic_View) -> Topic_Plan {
-	key := topic_key_for("doc-",path)
-	if _, exists := topic_automation_by_key(topics,project,key); exists do return {}
-	text,_,status := topic_file_snapshot(root,path)
-	if status != .Present || text == "" do return {}
-	title := fmt.tprintf("What does %s cover?",path)
-	sections := slice.clone([]contracts.Topic_Section{topic_section("Seed from project documentation",text,{"file",path})},context.temp_allocator)
-	return {kind=.Create,project=project,key=key,title=title,verified=true,sections=sections}
-}
-
 topic_automation_seeds :: proc(env: ^Topic_Automation, topics: []contracts.Topic_View) {
-	for path in TOPIC_SEED_DOCS do _ = topic_automation_publish(env,topic_automation_seed_doc(env.root,env.project,path,topics))
 	cursor := ""
 	for topic_automation_snapshot_ok(env) {
 		relay := topic_automation_http(env,{{"seed_memories","true"},{"after_memory",cursor}})
@@ -561,12 +489,10 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 		health.retrieved |= observed.retrieved
 		health.cited |= observed.cited
 		health.retrieved_never_cited = health.retrieved && !health.cited
-		stale, plan := topic_automation_file_plan(topic, env.root)
-		health.possibly_stale = stale
+		// Sources are not tracked: clear any flag left by the removed file check.
+		health.possibly_stale = false
 		topic_automation_health(env,topic,health)
-		if plan.kind != .None {
-			_ = topic_automation_publish(env,plan)
-		} else if !topic.locked && topic.project_id == env.project && topic.unreadable_sections == 0 && len(topic.sections) == 0 {
+		if !topic.locked && topic.project_id == env.project && topic.unreadable_sections == 0 && len(topic.sections) == 0 {
 			if draft, found := topic_scoped_draft(env,topic.header.title); found {
 				_ = topic_automation_publish(env,{kind=.Append,project=env.project,topic=topic,sections={draft}})
 			}
@@ -612,7 +538,7 @@ bridge_topic_automation_tick :: proc(kr: ^vault.Vault_Keyring = nil, generation:
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
 	if owner == "" || credential == "" do return
-	env := Topic_Automation{owner=owner,root=TOPIC_AUTOMATION_ROOT,credential=credential,
+	env := Topic_Automation{owner=owner,credential=credential,
 		generation=generation,now=now,kr=kr,fetch=bridge_hub_http_send}
 	if !topic_automation_sweep(&env,&after) do next_sweep_ns = ns+i64(time.Minute)
 }

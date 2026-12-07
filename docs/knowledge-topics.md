@@ -207,12 +207,11 @@ or sees the plaintext query, claim, or status.
   claims as well as topic titles.
   Keyset pages scan the whole chat and memory source windows, and recurrence
   checks all eligible, deduplicated observations in the 30-day window.
-- A file source modified since the last verification (or missing) raises
-  **Possibly stale**. An updated or removed claim is a review card, never an
-  unattended overwrite. The Bridge cannot follow file references outside the
-  checkout. Successful topic reads and citations in committed task prose
-  inform **Retrieved, never cited**. Diagnostic fields are themselves sealed
-  and don't reset the content revision.
+- The Bridge does not read or act on cited sources: file sources are kept as
+  citations only, with no refresh, removal, document seeding or
+  **Possibly stale** flag (removed 2026-12-07). Successful topic reads and
+  citations in committed task prose inform **Retrieved, never cited**.
+  Diagnostic fields are themselves sealed and don't reset the content revision.
 - Creates and added sections apply directly. Replacements and removals need
   the user's decision. Refresh cards are revision-bound and keyed to the
   candidate, so a repeated sweep does not reopen a rejected proposal.

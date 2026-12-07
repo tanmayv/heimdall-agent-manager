@@ -10,7 +10,6 @@ TOPIC_RECURRENCE_MIN :: 3
 TOPIC_LEXICAL_THRESHOLD :: 0.64
 TOPIC_SEMANTIC_THRESHOLD :: 0.81
 TOPIC_AUTOMATION_ROOT :: contracts.Topic_Automation_Root
-TOPIC_SEED_DOCS :: [?]string{"README.md", "DESIGN.md", "docs/architecture.md", "AGENTS.md"}
 
 Topic_Evidence :: struct {
 	project, task, conversation, text: string,

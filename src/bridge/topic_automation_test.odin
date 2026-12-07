@@ -139,34 +139,6 @@ kt_topic_slug :: proc(kr: ^vault.Vault_Keyring, key: string) -> string {
 }
 
 @(test)
-topic_enrichment_file_change_and_removal_require_review :: proc(t: ^testing.T) {
-	root, err := os.mkdir_temp("", "ham-topic-source-", context.temp_allocator)
-	if !testing.expect(t,err==nil) { return }
-	defer os.remove_all(root)
-	path := strings.concatenate({root,"/README.md"},context.temp_allocator)
-	if !testing.expect(t,os.write_entire_file_from_string(path,"Updated release steps")==nil) { return }
-	seed := topic_automation_seed_doc(root,"proj_a","README.md",nil)
-	if !testing.expect(t,seed.kind==.Create && seed.key=="doc-readme-md" && seed.verified) do return
-	testing.expect(t,len(seed.sections)==1 && seed.sections[0].claims[0].sources[0].id=="README.md")
-	testing.expect_value(t,topic_automation_seed_doc(root,"proj_a","README.md",{{project_id="proj_a",header={key=seed.key}}}).kind,Topic_Plan_Kind.None)
-	topic := contracts.Topic_View{topic_id="ktop_document",project_id="proj_a",revision=1,
-		header={title="Release steps",last_verified="2000-01-01T00:00:00Z"},
-		sections={topic_section("Release","Old release steps",{"file","README.md"})}}
-	stale, proposed := topic_automation_file_plan(topic,root)
-	if !testing.expect(t,stale && proposed.kind==.Replace && len(proposed.sections)==1) do return
-	testing.expect_value(t,proposed.sections[0].claims[0].text,"Updated release steps")
-	testing.expect_value(t,topic.sections[0].claims[0].text,"Old release steps")
-	topic.header.last_verified="2100-01-01T00:00:00Z"
-	fresh, none := topic_automation_file_plan(topic,root)
-	testing.expect(t,!fresh && none.kind==.None)
-	if !testing.expect(t,os.remove(path)==nil) { return }
-	missing, removal := topic_automation_file_plan(topic,root)
-	testing.expect(t,missing && removal.kind==.Replace && len(removal.sections)==0)
-	_,_,outside := topic_file_snapshot(root,"../credentials")
-	testing.expect_value(t,outside,Topic_File_Status.Unknown)
-}
-
-@(test)
 topic_enrichment_draft_uses_only_the_target_project_and_keeps_citations :: proc(t: ^testing.T) {
 	index, opened := task_chain_search_index_open()
 	if !testing.expect(t,opened) do return
@@ -191,29 +163,6 @@ topic_enrichment_draft_uses_only_the_target_project_and_keeps_citations :: proc(
 	state.vault_locked=true
 	_, locked := topic_scoped_draft(&env,"Canary rollout",&state)
 	testing.expect(t,!locked)
-}
-
-@(test)
-topic_enrichment_bound_reader_resolves_checkout_alias_and_rejects_descendants :: proc(t: ^testing.T) {
-	when ODIN_OS == .Windows do return
-	dir, err := os.mkdir_temp("", "ham-topic-root-", context.temp_allocator)
-	if !testing.expect(t,err==nil) { return }
-	defer os.remove_all(dir)
-	proj := strings.concatenate({dir,"/canonical"},context.temp_allocator)
-	alias := strings.concatenate({dir,"/checkout"},context.temp_allocator)
-	secret := strings.concatenate({dir,"/outside.md"},context.temp_allocator)
-	if !testing.expect(t,os.make_directory_all(proj)==nil &&
-		os.symlink(proj,alias)==nil && os.write_entire_file_from_string(secret,"Outside content")==nil) { return }
-	if !testing.expect(t,os.make_directory_all(strings.concatenate({proj,"/docs"},context.temp_allocator))==nil) { return }
-	if !testing.expect(t,os.write_entire_file_from_string(strings.concatenate({proj,"/docs/architecture.md"},context.temp_allocator),"Inside content")==nil) { return }
-	if !testing.expect(t,os.symlink(secret,strings.concatenate({proj,"/escape.md"},context.temp_allocator))==nil &&
-		os.symlink(dir,strings.concatenate({proj,"/linkdir"},context.temp_allocator))==nil) { return }
-	text,mtime,kind := topic_file_snapshot(alias,"docs/architecture.md")
-	testing.expect(t,text=="Inside content" && kind==.Present && time.to_unix_nanoseconds(mtime)>0)
-	for relative in ([]string{"escape.md","linkdir/outside.md"}) {
-		out,_,escaped := topic_file_snapshot(alias,relative)
-		testing.expect(t,out=="" && escaped==.Unknown)
-	}
 }
 
 @(test)
@@ -477,9 +426,7 @@ topic_automation_refuses_generated_topic_creation :: proc(t: ^testing.T) {
 
 	topic_auto_create_fetches = 0
 	env := Topic_Automation{owner="tanmay",project="proj_a",now=now,fetch=topic_auto_create_fake_fetch}
-	seed := topic_automation_seed_doc("/nonexistent","proj_a","README.md",nil)
 	testing.expect(t,topic_automation_publish(&env,plans[0]))
 	testing.expect(t,topic_automation_publish(&env,{kind=.Create,project="proj_a",key="doc-readme-md",title="What does README.md cover?"}))
-	testing.expect(t,topic_automation_publish(&env,seed))
 	testing.expect_value(t,topic_auto_create_fetches,0)
 }
