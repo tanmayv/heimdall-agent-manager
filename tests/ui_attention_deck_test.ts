@@ -811,7 +811,7 @@ test('a comment posts without settling the card', async () => {
   });
 });
 
-test('the deck guards plan actions and loads plans only on demand', async () => {
+test('the deck guards plan actions, shows the plan inline, and opens it full page', async () => {
   const review = taskItem('desk', {
     plan_refs: [{ label: 'Rollout plan', task_id: 'task_upstream', attempt_no: 4, kind: 'plan' }],
     plan_count: 4,
@@ -827,12 +827,12 @@ test('the deck guards plan actions and loads plans only on demand', async () => 
       assert.match(listHit!, /view=light/);
       assert.equal(listHit!.includes('chain_id=chain_secret_id'), false);
       assert.doesNotMatch(listHit!, /agent_instance_id=/);
-      assert.ok(!h.hits.some((hit) => hit.includes('/facets/')));
-      await click(h, 'Rollout plan');
       await settle(h);
-      assert.ok(h.hits.some((hit) => hit.endsWith('/tasks/task_upstream/attempts/4/facets/plan')));
+      assert.ok(h.hits.some((hit) => hit.endsWith('/tasks/task_upstream/attempts/4/facets/plan')), 'the plan renders on the card');
       assert.match(h.text(), /Review the pilot rollout/);
       assert.doesNotMatch(h.text(), /task_upstream/);
+      await click(h, 'Rollout plan');
+      assert.match(window.location.hash, /\/library\/plans\/[^/]+\/task_upstream\/4$/, 'Plan opens the full-page viewer, not a popup');
     }, { routes: { '/facets/plan': { body: { content: 'Review the pilot rollout' } } } });
   }
 });

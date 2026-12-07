@@ -13,7 +13,7 @@ import { acceptCard, assignAttentionCard, cancelTask, discardCard, markConversat
 import { type HiddenCards } from '../../services/attention/hiddenCards';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { appendArtifactLinks } from '../../utils/artifactUpload';
-import { openArtifactPage } from '../../utils/artifactPage';
+import { openArtifactPage, openPlanPage } from '../../utils/artifactPage';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
 import { VaultText } from '../vault/VaultText';
@@ -108,16 +108,22 @@ function Shot({ id, index, debug, single }: { id: string; index: number; debug: 
   );
 }
 
-function Plan({ chainId, plan, onClose }: { chainId: string; plan: AttentionPlanRef; onClose: () => void }) {
+/** The plan itself, inline on the card: its opening lines at reading size, fading out;
+ *  the whole card area opens it full page (PlanViewer). */
+function PlanPreview({ chainId, plan, debug }: { chainId: string; plan: AttentionPlanRef; debug: string }) {
   const result = useFetchTaskFacetQuery({ chainId, taskId: plan.task_id, attemptNo: plan.attempt_no, kind: 'plan' });
   const content = result.currentData?.facet?.content;
+  const open = () => openPlanPage({ chainId, taskId: plan.task_id, attemptNo: plan.attempt_no });
+  if (!(typeof content === 'string' && content)) {
+    return result.isFetching ? <p role="status" data-debug-id={`${debug}-plan-preview-loading`} className="text-sm text-muted">Loading the plan…</p> : null;
+  }
   return (
-    <Modal open title={cardText(plan.label, 40, [plan.task_id]) || 'Plan'} size="lg" onOpenChange={(open) => { if (!open) onClose(); }} data-debug-id="attention-plan">
-      <ModalBody>
-        {typeof content === 'string' && content ? <DecryptedMarkdown source={content} /> :
-          <p role="status">{result.isFetching ? 'Loading plan…' : 'This plan is unavailable.'}</p>}
-      </ModalBody>
-    </Modal>
+    <button type="button" data-debug-id={`${debug}-plan-preview`} aria-label="Open the plan" onClick={open}
+      className="group relative block max-h-72 w-full overflow-hidden rounded-[var(--radius-lg)] border border-subtle bg-surface px-4 pb-6 pt-3 text-left hover:border-strong">
+      <DecryptedMarkdown source={content} className="pointer-events-none text-sm text-primary [&_h1]:text-lg [&_h2]:text-base" />
+      <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-b from-transparent to-[var(--color-surface)]" />
+      <span aria-hidden="true" className="absolute bottom-2 right-3 inline-flex items-center gap-1 text-xs font-medium text-muted group-hover:text-primary">Open plan<Icon name="arrow-right" size={12} /></span>
+    </button>
   );
 }
 
@@ -313,7 +319,6 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const [other, setOther] = useState(draft?.panel === 'changes');
   const [menu, setMenu] = useState(false);
   const [assigning, setAssigning] = useState<AttentionItem | null>(null);
-  const [plan, setPlan] = useState<AttentionPlanRef | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState('');
   const showing = useRef(false);
@@ -445,7 +450,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   };
   const openLink = async (link: CompactLink) => {
     if (link.kind === 'artifact') { openArtifactPage(link.id); onNavigate?.(); }
-    else if (link.kind === 'plan') setPlan(link.plan);
+    else if (link.kind === 'plan' && chain) { openPlanPage({ chainId: chain, taskId: link.plan.task_id, attemptNo: link.plan.attempt_no }); onNavigate?.(); }
     else if (link.kind === 'task') {
       const targetChain = linkedSource(item) === `task:${link.id}` ? chain : item.link_task_chains?.[link.id];
       if (!targetChain) { setError('This ticket is unavailable.'); return; }
@@ -684,7 +689,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     item, members, debug, node, visible, kind, grouped, chain, permission, blocker, blockerLoading: blockerQuery.isFetching,
     expanded, setExpanded, messageActive, source, choices, choose, typed, links, assigned, questionGroup, question, questionLoading: latest.isFetching && !source, vaultKey, submitQuestions,
     assigning, openAssign, assign, panel, openPanel, other, setOther, seen, draft, menu, setMenu, failures, error,
-    plan, setPlan, actions, onNavigate, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId: conversationId || message?.action_refs.conversation_id || '',
+    actions, onNavigate, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId: conversationId || message?.action_refs.conversation_id || '',
   };
 }
 
@@ -800,6 +805,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         {failed && !body ? <DetailsFailed debug={debug} retry={failed.refetch} busy={failed.isFetching} /> : null}
         {show && topicProposal ? <KnowledgeTopicPreview card={topicProposal} issues={card.failures.get(hideKey(item))?.topicIssues} /> : null}
         {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
+        {card.visible && !grouped && card.chain && item.plan_refs?.[0] ? <PlanPreview chainId={card.chain} plan={item.plan_refs[0]} debug={debug} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className={shots.length > 1 ? 'grid grid-cols-2 gap-2' : 'block'}>{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} single={shots.length === 1} />)}</div> : null}
         {links.length > 0 && !grouped ? (
@@ -854,7 +860,6 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         </div>
       ) : null}
 
-      {card.plan && card.chain ? <Plan chainId={card.chain} plan={card.plan} onClose={() => card.setPlan(null)} /> : null}
       {panel === 'cancel' && task ? (
         <Modal open title="Cancel ticket?" data-debug-id={`${debug}-dialog-cancel`} onOpenChange={(next) => { if (!next) card.openPanel(null); }}>
           <ModalBody>

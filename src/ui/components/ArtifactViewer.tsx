@@ -8,6 +8,7 @@ import {
 import { openArtifactPage } from '../utils/artifactPage';
 import { copyTextToClipboard } from '../utils/artifactAnnotations';
 import MarkdownBody from './MarkdownBody';
+import { DocumentViewerHeader } from './DocumentViewerHeader';
 import HtmlBundlePreview from './HtmlBundlePreview';
 import { HTML_BUNDLE_KIND } from '../utils/htmlBundle';
 import { VaultText } from './vault/VaultText';
@@ -288,18 +289,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
     <div data-debug-id={embedded ? 'artifact-viewer-embedded-shell' : 'artifact-viewer-page-shell'} className="flex h-full min-h-0 w-full flex-col bg-canvas">
       <div data-debug-id="artifact-viewer" className="flex h-full min-h-0 w-full flex-col overflow-hidden">
         {!embedded && (
-          <header
-            data-debug-id="artifact-viewer-header"
-            className="relative z-10 flex min-h-14 shrink-0 items-center gap-2 bg-canvas/90 px-3 py-2 shadow-sm backdrop-blur-md sm:min-h-12 sm:gap-3 sm:px-4"
-          >
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 -bottom-6 h-6 bg-gradient-to-b from-canvas/90 via-canvas/50 to-transparent backdrop-blur-sm"
-            />
-            <IconButton data-debug-id="artifact-viewer-back-btn" icon="arrow-left" label="Back" onClick={onClose} />
-            <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-primary" title={isVaultArmored(title) ? undefined : title}>
-              <VaultText value={title} fallback={artifactId} />
-            </h1>
+          <DocumentViewerHeader title={title} fallback={artifactId} onClose={onClose} debugPrefix="artifact-viewer">
             <IconButton
               data-debug-id="artifact-viewer-copy-link-btn"
               icon={copyLinkState === 'copied' ? 'check' : 'copy'}
@@ -314,7 +304,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
               disabled={!canDownload}
               onClick={handleDownload}
             />
-          </header>
+          </DocumentViewerHeader>
         )}
         <div data-debug-id="artifact-viewer-content" className="min-h-0 flex-1 overflow-auto">
           {loading && <Spinner size="lg" label="Loading artifact" className="m-4" />}

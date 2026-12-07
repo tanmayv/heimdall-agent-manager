@@ -66,7 +66,7 @@ import {
   isAgentConversationRoute,
 } from './shellChrome';
 import { useWindowChrome } from '../../hooks/useWindowChrome';
-import { artifactIdFromPath, closeArtifactPage, handleArtifactPageLink } from '../../utils/artifactPage';
+import { artifactIdFromPath, closeArtifactPage, handleArtifactPageLink, planRefFromPath } from '../../utils/artifactPage';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
 import { setApprovalPageOpener } from '../../bridge/desktopBridgeSession';
 import { Workspace } from '../mainWorkspace/Workspace';
@@ -153,6 +153,7 @@ const SettingsModal = lazy(() => import('../settings/SettingsModal'));
 const LspPanel = lazy(() => import('../settings/LspPanel'));
 const LibraryPage = lazy(() => import('../LibraryPage'));
 const ArtifactViewer = lazy(() => import('../ArtifactViewer'));
+const PlanViewer = lazy(() => import('../PlanViewer'));
 const ProvidersPanel = lazy(() => import('../settings/ProvidersPanel'));
 const ProviderEditorPage = lazy(() => import('../settings/ProvidersPanel').then((m) => ({ default: m.ProviderEditorPage })));
 
@@ -2031,6 +2032,17 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
       <main data-debug-id="artifact-standalone-page" className="window-gate-pad fixed inset-x-0 top-0 app-viewport-height w-full overflow-hidden bg-canvas text-primary">
         <Suspense fallback={null}>
           <ArtifactViewer artifactId={artifactId} daemonUrl="" clientToken="v1" onClose={closeArtifactPage} />
+        </Suspense>
+      </main>
+    );
+  }
+
+  const planRef = planRefFromPath(path);
+  if (planRef) {
+    return (
+      <main data-debug-id="plan-standalone-page" className="window-gate-pad fixed inset-x-0 top-0 app-viewport-height w-full overflow-hidden bg-canvas text-primary">
+        <Suspense fallback={null}>
+          <PlanViewer plan={planRef} onClose={closeArtifactPage} />
         </Suspense>
       </main>
     );
