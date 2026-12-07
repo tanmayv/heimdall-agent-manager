@@ -273,8 +273,13 @@ pub fn match_pty_fault(rules: &[PtyFaultRule], screen: &str, phase: FaultPhase) 
 /// Leading glyphs CLIs draw before their own status/error lines: claude's
 /// tool-result elbow `⎿`, codex's error square `■`, box-drawing borders and
 /// common warning marks. Stripped before the start-of-line anchor.
+///
+/// Deliberately NOT chrome: markdown list bullets (`-`, `*`, `+`) and the
+/// echoed prompt markers (`>`, `›`, `❯`). Those start agent replies rendered
+/// as lists and user/Heimdall messages in the prompt history, so a line
+/// starting with them never anchors.
 fn is_cli_chrome(c: char) -> bool {
-    matches!(c, '⎿' | '■' | '▪' | '│' | '┃' | '║' | '>' | '!' | '✗' | '✘' | '×' | '⚠' | '❯' | '›' | '*' | '-')
+    matches!(c, '⎿' | '■' | '▪' | '│' | '┃' | '║' | '!' | '✗' | '✘' | '×' | '⚠')
         || ('\u{2500}'..='\u{257f}').contains(&c) // box drawing
         || c.is_whitespace()
 }
@@ -711,6 +716,20 @@ pub(crate) mod tests {
         let wrapped = "● The CLI said that\n  the user had seen \"Please run /login\" earlier\n╭───╮\n│ > │\n╰───╯";
         for _ in 0..3 {
             assert!(m.observe(wrapped).is_none());
+        }
+        // Review round 2: a reply rendered as a list, and a user message echoed
+        // in the prompt history, both starting with a provider string.
+        let list = "● Probe results:\n  - You've hit your weekly limit · resets 10:30pm (claude)\n  \
+                    - The usage limit has been reached (pi)\n  * Usage limit reached · resets 5pm\n\n\
+                    ╭───╮\n│ > │\n╰───╯\n  ? for shortcuts\n";
+        let prompt = "> You've hit your weekly limit again, please switch\n\n● Sure.\n\n╭───╮\n│ > │\n╰───╯\n";
+        let codex_prompt = "› You've hit your usage limit, what now?\n\n• Switching.\n";
+        let claude_prompt = "❯ Usage limit reached · resets 5pm, so stop\n";
+        for screen in [list, prompt, codex_prompt, claude_prompt] {
+            let mut fresh = RuntimeFaultMatcher::new(&claude_rules());
+            for _ in 0..4 {
+                assert!(fresh.observe(screen).is_none(), "must not report: {screen}");
+            }
         }
         assert!(m.is_active());
     }
