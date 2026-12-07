@@ -17,3 +17,4 @@ export * from './taskChains';
 export * from './extension';
 
 export * from './bridges';
+export * from './providerGroups';

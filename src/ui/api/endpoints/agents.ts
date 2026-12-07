@@ -46,6 +46,10 @@ export interface AgentInstance extends AgentInstanceTokenFields {
   launch_epoch?: string;
   /** Why the Hub last stopped this run (e.g. coordinator_idle); '' when it did not. */
   stop_reason?: string;
+  /** The Provider Group this instance launches from ('' = provider/model above); provider/model then hold the active entry. */
+  provider_group_id?: string;
+  /** The group strategy override ('' = the group's own). */
+  provider_group_strategy?: string;
   [field: string]: any;
 }
 export function normalizeAgentInstance(raw: any): AgentInstance {
@@ -1069,6 +1073,14 @@ export type ApplyInstanceConfigurationInput = {
    * explicit 'now' with a new idempotency_key supersedes a queued change (Restart now).
    */
   apply?: ReconfigurationApply;
+  /**
+   * Provider Groups (REQ-PG-6): a group id launches from that group (provider/model
+   * are then the entry the Hub selects on the destination bridge); '' moves the
+   * instance off its group. Omitted keeps the group only while provider/profile/model
+   * stay unchanged.
+   */
+  provider_group_id?: string;
+  provider_group_strategy?: string;
 };
 /**
  * Mirrors the Hub's instance_reconfiguration_blocks_input: whether messages and

@@ -30,6 +30,7 @@ import {
   type AcpAvailabilityFix,
 } from '../../api/endpoints/bridgeSupport';
 import { useFetchProjectQuery } from '../../api/endpoints/projects';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
 import { runtimeTransportOr } from '../../api/runtimeTransport';
 import { lifecycleResult, useAgentLifecycle, type LifecycleAction, type LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { conversationConfigurationIssues } from '../../utils/conversationConfigurationValidity';
@@ -103,6 +104,9 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const instanceModel = String(instance?.model || '');
   const instanceBridgeId = String(instance?.bridge_id || instance?.bridgeId || '');
   const instanceProfile = String(instance?.provider_profile || instanceProvider);
+  // Provider Groups (REQ-PG-6): provider/model above are then the active entry.
+  const instanceGroupId = String(instance?.provider_group_id || '');
+  const instanceGroupStrategy = String(instance?.provider_group_strategy || '');
   const projectId = String(instance ? instance.project_id ?? instance.projectId ?? '' : input.fallbackProjectId || '');
   const projectQuery = useFetchProjectQuery({ projectId }, { skip: !projectId });
   const runtimeStatus = String(instance?.runtime_status || instance?.runtimeStatus || input.fallbackRuntimeStatus || '');
@@ -120,6 +124,9 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const [model, setModel] = useState('');
   const [stagedTransport, setStagedTransport] = useState<RuntimeTransport | null>(null);
   const [stagedBypass, setStagedBypass] = useState<boolean | null>(null);
+  // null follows the instance's group; '' leaves the group for the provider above.
+  const [stagedGroupId, setStagedGroupId] = useState<string | null>(null);
+  const [stagedGroupStrategy, setStagedGroupStrategy] = useState<string | null>(null);
   // A bridge picked in the panel whose provider status has not answered yet: once it
   // does, the draft falls back to an installed provider (reconcileDraftProviders).
   const [draftBridgeCheck, setDraftBridgeCheck] = useState<string | null>(null);
@@ -128,6 +135,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const editingRuntime =
     settingsOpen ||
     stagedBridgeId !== null ||
+    stagedGroupId !== null ||
     Boolean(provider && provider !== instanceProvider) ||
     Boolean(providerProfile && providerProfile !== instanceProfile) ||
     Boolean(model && model !== instanceModel);
@@ -190,6 +198,8 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     setStagedBridgeId(null);
     setStagedTransport(null);
     setStagedBypass(null);
+    setStagedGroupId(null);
+    setStagedGroupStrategy(null);
     setDraftBridgeCheck(null);
   };
   useEffect(() => {
@@ -228,9 +238,13 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const effectiveProfile = providerProfile || instanceProfile;
   const effectiveProvider = provider || instanceProvider;
   const effectiveModel = model || instanceModel;
+  const draftGroupId = stagedGroupId ?? instanceGroupId;
+  const draftGroupStrategy = draftGroupId ? (stagedGroupStrategy ?? (draftGroupId === instanceGroupId ? instanceGroupStrategy : '')) : '';
   const selectionChangesConfig =
     Boolean(agentInstanceId) &&
     (destinationBridgeId !== instanceBridgeId ||
+      draftGroupId !== instanceGroupId ||
+      (draftGroupId && draftGroupStrategy !== instanceGroupStrategy) ||
       (effectiveProvider && effectiveProvider !== instanceProvider) ||
       effectiveProfile !== instanceProfile ||
       (effectiveModel && effectiveModel !== instanceModel));
@@ -239,11 +253,17 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const currentConfig: AgentConfig = {
     bridgeId: instanceBridgeId, provider: instanceProvider, providerProfile: instanceProfile,
     model: instanceModel, transport: instanceTransport, bypass: instanceBypass,
+    providerGroupId: instanceGroupId, providerGroupStrategy: instanceGroupStrategy,
   };
   const draftConfig: AgentConfig = {
     bridgeId: destinationBridgeId, provider: effectiveProvider, providerProfile: effectiveProfile,
     model: effectiveModel, transport: stagedTransport ?? instanceTransport, bypass: stagedBypass ?? instanceBypass,
+    providerGroupId: draftGroupId, providerGroupStrategy: draftGroupStrategy,
   };
+  // The user's Provider Groups, listed inside the Provider selector (only while editing).
+  const providerGroupsQuery = useListProviderGroupsQuery(undefined, { skip: !panelOpen && !instanceGroupId });
+  const providerGroups = providerGroupsQuery.data || [];
+  const groupLabelOf = (id: string) => providerGroups.find((g) => g.provider_group_id === id)?.name || id;
   // Provider rows for the DRAFT bridge; provider_status_changed refetches it (live installs).
   const draftProvidersQuery = useListBridgeProvidersQuery({ bridgeId: destinationBridgeId }, { skip: !destinationBridgeId || !panelOpen });
   const draftProviderOptions = useMemo(
@@ -261,7 +281,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   };
   const providerLabelOf = (config: AgentConfig) =>
     draftProviderOptions.find((p) => p.id === (config.providerProfile || config.provider))?.label || providerDisplayName(config.provider);
-  const draftChanges = agentInstanceId ? draftDiff(currentConfig, draftConfig, { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf }) : [];
+  const draftChanges = agentInstanceId ? draftDiff(currentConfig, draftConfig, { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf, groupLabel: groupLabelOf }) : [];
 
   // Model refresh and the ACP fixes act on the DRAFT bridge.
   const [refreshBridgeModels, refreshModelsState] = useRefreshBridgeModelsMutation();
@@ -326,7 +346,14 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     capabilities: caps,
     capabilitiesLoaded: !destinationBridge || destination.loaded,
   });
-  if (placement && selectionChangesConfig && !placement.allows(destinationBridgeId, effectiveProvider, effectiveModel)) {
+  if (draftGroupId) {
+    // A group picks a launchable entry on the destination bridge itself (the Hub
+    // refuses the change when none is valid): the active entry's checks do not apply.
+    for (let i = stagedConfigurationIssues.length - 1; i >= 0; i--) {
+      if (/^(Provider\b|Model\/tier\b)/.test(stagedConfigurationIssues[i])) stagedConfigurationIssues.splice(i, 1);
+    }
+  }
+  if (placement && selectionChangesConfig && !draftGroupId && !placement.allows(destinationBridgeId, effectiveProvider, effectiveModel)) {
     stagedConfigurationIssues.push(!placement.rulesLoaded
       ? 'Bot placement rules are unavailable. Check placement in Settings before applying.'
       : 'This machine, provider and model are not allowed by the bot placement rules.');
@@ -362,7 +389,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     running: runtimeStateFromStatus(runtimeStatus) === 'live',
     midTurn: isWorking,
     operation,
-    labels: { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf },
+    labels: { bridgeLabel: bridgeLabelOf, providerLabel: providerLabelOf, groupLabel: groupLabelOf },
     // The footer shows the outcome; the Runtime card's inline message would repeat it.
     reconfigure: async (args) => { lastAction.current = null; const result = await lifecycle.reconfigure(args); setReconfigStatus(''); return result; },
     retry: async (args) => { lastAction.current = null; const result = await lifecycle.retry(args); setReconfigStatus(''); return result; },
@@ -378,6 +405,10 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     setModel(next.model);
     setStagedTransport(next.transport === instanceTransport ? null : next.transport);
     setStagedBypass(next.bypass === instanceBypass ? null : next.bypass);
+    const nextGroup = next.providerGroupId || '';
+    setStagedGroupId(nextGroup === instanceGroupId ? null : nextGroup);
+    const nextStrategy = nextGroup ? next.providerGroupStrategy || '' : '';
+    setStagedGroupStrategy(nextGroup && nextGroup === instanceGroupId && nextStrategy === instanceGroupStrategy ? null : nextStrategy);
   }
   function dispatchDraft(action: AgentDraftAction) {
     const next = reduceAgentDraft(draftConfig, action);
@@ -547,7 +578,8 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     operationQuery, operation, operationInFlight, operationBlocksInput, acceptedOperation,
     provider, providerProfile, model, effectiveProvider, effectiveProfile, effectiveModel, selectionChangesConfig,
     currentConfig, draftConfig, draftProviderOptions, draftProvidersLoaded, draftChanges, draftApplyBlocked,
-    bridgeLabelOf, providerLabelOf,
+    bridgeLabelOf, providerLabelOf, groupLabelOf,
+    instanceGroupId, instanceGroupStrategy, providerGroups, providerGroupsQuery,
     refreshDraftModels, refreshingModels: refreshModelsState.isLoading, draftRefreshError,
     fixDraftConnection, fixPending, draftFixError,
     configurationIssues, stagedConfigurationIssues,

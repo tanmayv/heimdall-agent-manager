@@ -878,6 +878,17 @@ function handleInstanceChanged(dispatch: any, payload: any, ctx: WsCtx, instance
   // The overview contains runtime projections; acceptance alone cannot settle them.
   const runtimeChanged = change === 'status_changed' && summary?.runtime_status !== undefined
     && previousRuntime !== undefined && summary.runtime_status !== previousRuntime;
+  // Provider Groups (REQ-PG-6): a group-backed instance's launch, failover relaunch
+  // (new run, new active entry) or fault moves the group's usage order and cooldowns
+  // on its bridge, so its resolve-preview (the instance's next-launch view) is stale.
+  const groupId = String(previousInstance?.provider_group_id || '');
+  if (groupId && (runtimeChanged || change === 'config_changed'
+    || (summary?.run_count !== undefined && summary.run_count !== previousInstance.run_count)
+    || (summary?.provider !== undefined && summary.provider !== previousInstance.provider)
+    || (summary?.model !== undefined && summary.model !== previousInstance.model))) {
+    const bridgeId = String(summary?.bridge_id || previousInstance.bridge_id || '');
+    queueInvalidation(dispatch, [{ type: 'ProviderGroupPreview', id: groupId + '@' + bridgeId }]);
+  }
   if (summary?.chain_id && (runtimeChanged || ['created', 'config_changed', 'current_task_changed'].includes(change))) {
     queueInvalidation(dispatch, [{ type: 'Chain', id: summary.chain_id }]);
   }
