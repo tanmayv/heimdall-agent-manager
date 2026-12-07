@@ -944,6 +944,13 @@ bridge_pty_host_apply_child_exited :: proc(instance: string, code: i32, observe 
 	if sync.atomic_load(&pty_host_stale_pending) do sync.atomic_store(&acp_probe_next_retry_ns, 1)
 	bridge_pty_host_publish_agent_exit(instance, code, observe)
 
+	// An agent run (agent_run.odin) is not a shell session: it has its own store and
+	// its own exit path, and never appears in the shell session map.
+	if strings.has_prefix(instance, AGENT_RUN_ID_PREFIX) {
+		agent_run_on_child_exited(instance, code)
+		return
+	}
+
 	// Emit shell_exited WS event for any T4-registered shell session matching this daemon shell_id.
 	// An OWNED snapshot: session_id is read after the map lock is released and after
 	// the finalize below has mutated the entry.
