@@ -156,6 +156,7 @@ App_Graph :: struct {
 	agents: agent_service.Agent_Service,
 	fleet: fleet_application.Service,
 	fleet_handlers: http.Fleet_Handlers,
+	provider_group_handlers: http.Provider_Group_Handlers,
 	bots: bots_service.Bots_Service,
 	bots_runtime: bots_service.Bots_Runtime,
 	telegram: channel.Telegram_Adapter,
@@ -588,6 +589,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	}
 	graph.fleet = fleet_application.Service{settings=agent_service.fleet_service(&graph.agents),agents=&graph.agents,factory=&graph.uow_factory,clock=&graph.clock,ids=&graph.ids,event_ctx=graph,on_changed=fleet_on_changed,on_instance_changed=fleet_on_instance_changed,authority_ctx=graph,authority_check=fleet_authority_check}
 	graph.fleet_handlers = http.Fleet_Handlers{auth=&graph.auth,service=&graph.fleet}
+	graph.provider_group_handlers = http.Provider_Group_Handlers{auth = &graph.auth, groups = &graph.provider_groups}
 	graph.search = search_service.new_search_service(&graph.repos.search)
 	graph.push = push_service.new_push_service(&graph.repos.push_subscriptions, &graph.clock, &graph.ids, push_service.Vapid_Config{
 		public_key = config.vapid_public_key,
@@ -1072,6 +1074,12 @@ register_routes :: proc(graph: ^App_Graph) {
 	// registered before the /* wildcard so first-match-wins selects it correctly.
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/lsp-servers", rawptr(&graph.lsp_server_config_handlers), http.lsp_server_config_create_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/lsp-servers", rawptr(&graph.lsp_server_config_handlers), http.lsp_server_config_list_handler)
+	// Provider Groups (REQ-PG-1..4). The literal cooldowns route precedes the {id} wildcards.
+	http.router_add(&graph.router, "POST", "/api/v1/provider-groups/cooldowns/clear", rawptr(&graph.provider_group_handlers), http.provider_group_cooldowns_clear_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/provider-groups", rawptr(&graph.provider_group_handlers), http.provider_groups_collection_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/provider-groups", rawptr(&graph.provider_group_handlers), http.provider_groups_collection_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/provider-groups/*/resolve-preview", rawptr(&graph.provider_group_handlers), http.provider_group_preview_handler)
+	for method in ([]string{"GET", "PUT", "DELETE"}) do http.router_add(&graph.router, method, "/api/v1/provider-groups/*", rawptr(&graph.provider_group_handlers), http.provider_group_item_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/launch-defaults", rawptr(&graph.fleet_handlers), http.fleet_settings_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/agent-overrides", rawptr(&graph.fleet_handlers), http.fleet_settings_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/fleet/apply", rawptr(&graph.fleet_handlers), http.fleet_apply_handler)

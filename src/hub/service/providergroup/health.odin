@@ -7,6 +7,7 @@ import "core:sync"
 import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 
 // Provider_Group_Health is the Hub's in-memory record of provider choices that
 // recently failed on a bridge with an auth or quota fault (REQ-DET-5), so
@@ -196,4 +197,23 @@ health_clear_auth :: proc(s: ^Service, bridge_id, provider, profile: string) -> 
 		delete(stored_key, h.allocator)
 	}
 	return len(doomed)
+}
+
+// clear_cooldowns is the user's manual retry (POST
+// /api/v1/provider-groups/cooldowns/clear): it drops cooldowns on one of the
+// owner's bridges. With model set (provider required) only that choice's
+// Entry cooldown goes; otherwise health_clear's narrowing applies (every
+// cooldown on the bridge, a provider's, or one profile's). The bridge need not
+// be online: clearing is Hub state only. Returns how many were dropped.
+clear_cooldowns :: proc(s: ^Service, owner, bridge_id, provider_id, profile, model: string) -> (int, domain.Domain_Error) {
+	if s == nil || s.placement == nil do return 0, unavailable_error()
+	bridge_id, provider_id, profile, model := strings.trim_space(bridge_id), strings.trim_space(provider_id), strings.trim_space(profile), strings.trim_space(model)
+	if bridge_id == "" do return 0, detail_error(.Validation_Failed, "bridge_required", "bridge_id is required")
+	if provider_id == "" && (profile != "" || model != "") do return 0, detail_error(.Validation_Failed, "provider_required", "provider is required with provider_profile or model")
+	b, found, err := iface.bridge_get_bridge(s.placement.bridges, bridge_id)
+	if err.code != .None && err.code != .Not_Found do return 0, err
+	defer if found do domain.bridge_destroy(&b)
+	if !found || string(b.owner_user_id) != owner do return 0, domain.domain_error(.Not_Found, "bridge not found")
+	if model != "" do return 1 if health_clear_entry(&s.health, bridge_id, provider_id, profile, model) else 0, {}
+	return health_clear(&s.health, bridge_id, provider_id, profile), {}
 }
