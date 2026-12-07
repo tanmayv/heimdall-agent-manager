@@ -1,7 +1,6 @@
-// App-level vault banners for approved devices:
+// App-level vault banners for approved devices (devices waiting for approval are a
+// separate, dismissable notice: PendingDevicesNotice):
 //  - a scheduled vault reset (72 h delay) with a Cancel action — any approved device may cancel;
-//  - an attention entry when devices are waiting for approval (no code is ever shown
-//    here: the code exists only on the new device's screen);
 //  - the M1 freshness guard: the verified log head is old and this device was offline,
 //    so automatic bridge key delivery / revokes pause until the user confirms the head
 //    against another approved device (or the head advances).
@@ -11,7 +10,6 @@ import { useSelector } from 'react-redux';
 import { Button, Icon } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
 import { cancelVaultReset, confirmDirectoryHeadCurrent } from '../../services/deviceVault';
-import { buildRouteHash } from '../../utils/appLocation';
 
 export function VaultResetBanner() {
   const state = useSelector(selectDeviceVault);
@@ -19,8 +17,7 @@ export function VaultResetBanner() {
   const [error, setError] = useState('');
   const [staleError, setStaleError] = useState('');
   if (state.status !== 'ready') return null;
-  const pending = state.pendingDevices.length;
-  if (!state.reset && pending === 0 && !state.staleHead) return null;
+  if (!state.reset && !state.staleHead) return null;
   const due = state.reset ? new Date(Date.parse(state.reset.effectiveAt)).toLocaleString() : '';
   return (
     <div className="pointer-events-none fixed inset-x-0 top-[env(safe-area-inset-top)] z-50 flex flex-col items-center gap-2 p-2">
@@ -65,16 +62,6 @@ export function VaultResetBanner() {
           </Button>
           {staleError ? <span data-debug-id="vault-stale-head-error" className="text-xs">{staleError}</span> : null}
         </div>
-      ) : null}
-      {pending > 0 ? (
-        <a
-          data-debug-id="vault-pending-devices-banner"
-          href={buildRouteHash('/settings/devices', '')}
-          className="pointer-events-auto inline-flex items-center gap-2 rounded-xl border border-warning/40 bg-warning-soft px-3 py-1.5 text-sm text-warning shadow hover:underline"
-        >
-          <Icon name="lock" size={14} />
-          {pending === 1 ? 'A device is waiting for approval' : `${pending} devices are waiting for approval`}
-        </a>
       ) : null}
     </div>
   );

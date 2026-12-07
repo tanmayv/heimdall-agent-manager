@@ -74,6 +74,7 @@ import { DeviceVaultGate } from '../devices/DeviceVaultScreens';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { setupSeen } from '../setup/setupWizardModel';
 import { VaultResetBanner } from '../devices/VaultResetBanner';
+import { PendingDevicesNotice } from '../devices/PendingDevicesNotice';
 import { autoUnsealLockedBridges } from '../../services/deviceVault';
 import { analytics } from '../../analytics/analytics';
 import { setTheme } from '../../store/themeSlice';
@@ -2230,6 +2231,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         }}
       />
       <VaultResetBanner />
+      <PendingDevicesNotice top={chromeHeight} />
       {planLimit && <div className="fixed bottom-12 left-4 right-4 z-50 mx-auto max-w-2xl"><UpgradePrompt details={planLimit} debugId="global-plan-limit" onDismiss={() => setPlanLimit(null)} /></div>}
       {settingsModalLoaded && (
         <Suspense fallback={null}>
