@@ -637,7 +637,7 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 			return bridge_local_response_data(request_id, data)
 		}
 		if method == "agent.chat.send" && route.path[len(route.path)-1] == "send-to-user" do bridge_hint_note_reply(rec.agent_instance_id)
-		bridge_report_memory_write_citations(method, eff_params, relay)
+		bridge_report_memory_write_citations(method, eff_params, relay, instance_id = rec.agent_instance_id)
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
