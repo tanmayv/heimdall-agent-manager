@@ -197,22 +197,27 @@ Agent_Run_Probe :: struct {
 // signalling, asking the supervisor about liveness and delivering the agent notice.
 // Production uses the pty-host daemon; tests install a fake so they never spawn or
 // signal a real process (see pty_host_test_fence_test.odin for why that matters).
+//
+// THE ROSTER IS THE ONLY LIVENESS AUTHORITY. Every run is spawned by the pty-host,
+// so a run absent from a roster that WAS read has nothing supervising it: no
+// ChildExited will ever arrive and no signal can reach it. A bare pid is never
+// trusted instead: after a host reboot pids are recycled, and an unrelated process
+// holding the old pid would keep the run "running" forever. When the roster cannot
+// be read the decision is deferred to a later sweep, never guessed.
 Agent_Run_Backend :: struct {
 	// err is owned by the caller when non-empty.
-	spawn:     proc(run_id, cmd, cwd, tee_path: string) -> (pid: int, ok: bool, err: string),
-	signal:    proc(run_id: string, sig: u8) -> (result: Pty_Host_Signal_Result, exit_code: i32),
+	spawn:  proc(run_id, cmd, cwd, tee_path: string) -> (pid: int, ok: bool, err: string),
+	signal: proc(run_id: string, sig: u8) -> (result: Pty_Host_Signal_Result, exit_code: i32),
 	// probe fills out[i] for run_ids[i]; false when the roster could not be read.
-	probe:     proc(run_ids: []string, out: []Agent_Run_Probe) -> bool,
-	pid_alive: proc(pid: int) -> bool,
-	notify:    proc(agent_instance_id, run_id, notice: string) -> bool,
+	probe:  proc(run_ids: []string, out: []Agent_Run_Probe) -> bool,
+	notify: proc(agent_instance_id, run_id, notice: string) -> bool,
 }
 
 agent_run_backend: Agent_Run_Backend = {
-	spawn     = agent_run_pty_spawn,
-	signal    = agent_run_pty_signal,
-	probe     = agent_run_pty_probe,
-	pid_alive = bridge_os_pid_alive,
-	notify    = agent_run_runtime_notify,
+	spawn  = agent_run_pty_spawn,
+	signal = agent_run_pty_signal,
+	probe  = agent_run_pty_probe,
+	notify = agent_run_runtime_notify,
 }
 
 // Kill escalation grace (SIGTERM -> SIGKILL). A variable only so tests are not slow.
@@ -432,8 +437,11 @@ agent_run_save_spec :: proc(dir: string, r: Agent_Run) -> bool {
 		started_unix_ms = r.started_unix_ms, finished_unix_ms = r.finished_unix_ms, deadline_unix_ms = r.deadline_unix_ms,
 		notify_on_exit = r.notify_on_exit, kill_requested = r.kill_requested, timeout_requested = r.timeout_requested,
 	}
-	payload, merr := json.marshal(spec, allocator = context.temp_allocator)
+	// Never the temp allocator: this runs on the pty-host events thread (ChildExited)
+	// and the sweep thread, which live for the whole daemon.
+	payload, merr := json.marshal(spec)
 	if merr != nil do return false
+	defer delete(payload)
 	_ = bridge_make_directory_all(dir)
 	path := agent_run_file_path(dir, r.run_id, AGENT_RUN_SPEC_SUFFIX)
 	defer delete(path)
@@ -456,12 +464,17 @@ agent_run_write_atomic :: proc(path: string, payload: []byte) -> bool {
 }
 
 // agent_run_load_spec reads one <run_id>.json; the result is a context.allocator clone.
+// The decode scratch lives in a local arena (not the temp allocator: the sweep and
+// retention threads call this and never reset theirs).
 agent_run_load_spec :: proc(path: string) -> (Agent_Run, bool) {
-	raw, rerr := os.read_entire_file(path, context.allocator)
+	arena: vm.Arena
+	if vm.arena_init_growing(&arena) != nil do return {}, false
+	defer vm.arena_destroy(&arena)
+	scratch := vm.arena_allocator(&arena)
+	raw, rerr := os.read_entire_file(path, scratch)
 	if rerr != nil do return {}, false
-	defer delete(raw)
 	spec: Agent_Run_Spec
-	if json.unmarshal(raw, &spec, allocator = context.temp_allocator) != nil do return {}, false
+	if json.unmarshal(raw, &spec, allocator = scratch) != nil do return {}, false
 	if _, valid := agent_run_id_bridge_hex(spec.run_id); !valid do return {}, false
 	r := Agent_Run{
 		run_id = spec.run_id, target_bridge_id = spec.target_bridge_id, agent_instance_id = spec.agent_instance_id,
@@ -568,6 +581,10 @@ agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: 
 // the ledger, release waiters and, when the agent asked to be told, enqueue the
 // durable notice. Returns false when the run is unknown or already terminal.
 agent_run_finalize :: proc(run_id: string, exit_code: int, exit_code_set: bool, forced: Maybe(Agent_Run_Status) = nil, now_ms: i64 = 0) -> bool {
+	// Callers include the pty-host events thread, which lives as long as the daemon and
+	// never resets its temp allocator: whatever the exit path (wait signalling, the
+	// outbox, notice delivery) puts there is released on return.
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	now := now_ms if now_ms > 0 else bridge_now_unix_ms()
 	final: Agent_Run
 	sync.mutex_lock(&_agent_runs_mu)
@@ -708,11 +725,9 @@ agent_run_kill_worker :: proc(run_id: string) {
 }
 
 // agent_run_resolve_gone finalizes a run the supervisor reports gone (exited in the
-// roster, or absent with a dead pid). Returns true when it finalized it.
+// roster, or absent from a roster that was read). An unreadable roster decides
+// nothing; the next sweep retries. Returns true when it finalized the run.
 agent_run_resolve_gone :: proc(run_id: string) -> bool {
-	r, ok := agent_run_snapshot(run_id)
-	if !ok do return false
-	defer agent_run_free(r)
 	ids := [1]string{run_id}
 	probes: [1]Agent_Run_Probe
 	if !agent_run_backend.probe(ids[:], probes[:]) do return false
@@ -721,7 +736,6 @@ agent_run_resolve_gone :: proc(run_id: string) -> bool {
 		if p.alive do return false
 		return agent_run_finalize(run_id, p.exit_code, p.has_exit_code)
 	}
-	if r.pid > 0 && agent_run_backend.pid_alive(r.pid) do return false
 	return agent_run_finalize(run_id, 0, false)
 }
 
@@ -823,9 +837,11 @@ Agent_Run_Log :: struct {
 }
 
 agent_run_output_state :: proc(dir, run_id: string) -> Bridge_Shell_Output_State {
-	path := agent_run_file_path(dir, run_id, BRIDGE_SHELL_OUTPUT_SUFFIX, context.temp_allocator)
+	path := agent_run_file_path(dir, run_id, BRIDGE_SHELL_OUTPUT_SUFFIX)
+	defer delete(path)
 	if os.exists(path) do return .Available
-	tomb := agent_run_file_path(dir, run_id, BRIDGE_SHELL_TOMBSTONE_SUFFIX, context.temp_allocator)
+	tomb := agent_run_file_path(dir, run_id, BRIDGE_SHELL_TOMBSTONE_SUFFIX)
+	defer delete(tomb)
 	if os.exists(tomb) do return .Reclaimed
 	return .Absent
 }
@@ -865,11 +881,20 @@ agent_run_read_tail :: proc(dir, run_id: string, threshold, keep: int) -> Agent_
 		raw, size, from_mid, ok := agent_run_read_window(path, window)
 		if !ok do return {text = strings.clone(""), state = .Absent}
 		chunk := string(raw)
+		can_widen := window < AGENT_RUN_LOG_WINDOW_MAX_BYTES && i64(window) < size
 		if from_mid {
 			// The window's first line is cut; drop it so a partial escape sequence or
 			// half a line is never shown.
-			if nl := strings.index_byte(chunk, '\n'); nl >= 0 do chunk = chunk[nl + 1:]
-			else do chunk = ""
+			if nl := strings.index_byte(chunk, '\n'); nl >= 0 {
+				chunk = chunk[nl + 1:]
+			} else if can_widen {
+				// Not one newline yet (\r progress bars): look further back first.
+				delete(raw)
+				window = min(window * 4, AGENT_RUN_LOG_WINDOW_MAX_BYTES)
+				continue
+			}
+			// Still no newline at the widest window: show its bytes rather than
+			// nothing; the sanitizer drops any escape cut at the window's start.
 		}
 		sanitized := bridge_shell_sanitize_output(chunk)
 		delete(raw)
@@ -882,7 +907,7 @@ agent_run_read_tail :: proc(dir, run_id: string, threshold, keep: int) -> Agent_
 		// The file is longer than the window, so it has more lines than the window
 		// shows. Enough lines in hand -> keep the last `keep`; otherwise widen.
 		tail, cut := bridge_shell_tail(sanitized, keep, keep)
-		if cut || window >= AGENT_RUN_LOG_WINDOW_MAX_BYTES || i64(window) >= size {
+		if cut || !can_widen {
 			out := strings.clone(tail)
 			delete(sanitized)
 			return {text = out, truncated = true, file_size = size, state = .Available}
@@ -926,8 +951,21 @@ agent_run_read_page :: proc(dir, run_id: string, offset, limit: int, grep: strin
 		if grep != "" && !strings.contains(line, grep) do return false, false
 		defer idx^ += 1
 		if idx^ < off do return false, false
-		if (limit > 0 && emitted^ >= limit) || strings.builder_len(b^) + len(line) + 16 > AGENT_RUN_LOG_PAGE_MAX_BYTES {
-			return true, true // a candidate beyond the page: stop and say so
+		if limit > 0 && emitted^ >= limit do return true, true // a candidate beyond the page: stop and say so
+		if strings.builder_len(b^) + len(line) + 16 > AGENT_RUN_LOG_PAGE_MAX_BYTES {
+			if emitted^ > 0 do return true, true
+			// The page's first line alone is over the cap: show its start, not nothing.
+			line = line[:max(AGENT_RUN_LOG_PAGE_MAX_BYTES - 16 - 24, 0)]
+			for len(line) > 0 && (line[len(line) - 1] & 0xC0) == 0x80 do line = line[:len(line) - 1] // no split rune
+			if len(line) > 0 && line[len(line) - 1] >= 0xC0 do line = line[:len(line) - 1]
+			if grep != "" {
+				strings.write_int(b, line_no)
+				strings.write_byte(b, ':')
+			}
+			strings.write_string(b, line)
+			strings.write_byte(b, '\n')
+			emitted^ += 1
+			return true, true
 		}
 		if grep != "" {
 			strings.write_int(b, line_no)
@@ -992,27 +1030,32 @@ _agent_run_outbox_pending: bool // atomic: the outbox may hold undelivered envel
 @(private = "file")
 _agent_run_outbox_mu: sync.Mutex
 
+// Agent_Run_Exited_Event is the durable exit envelope. Phase 3 drains the same
+// directory and parses it, so it is a struct round-tripped through core:encoding/json.
+// session_id repeats run_id because the shared outbox files envelopes by session id.
+Agent_Run_Exited_Event :: struct {
+	type:              string,
+	run_id:            string,
+	session_id:        string,
+	bridge_id:         string,
+	agent_instance_id: string,
+	status:            string,
+	exit_code:         Maybe(int) `json:"exit_code,omitempty"`,
+	finished_unix_ms:  i64,
+}
+
+AGENT_RUN_EXITED_EVENT_TYPE :: "agent_run_exited"
+
+// agent_run_exited_event_json marshals the envelope; "" when it cannot.
 agent_run_exited_event_json :: proc(r: Agent_Run, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, `{"type":"agent_run_exited","run_id":"`)
-	bridge_local_write_json_string(&b, r.run_id)
-	strings.write_string(&b, `","session_id":"`)
-	bridge_local_write_json_string(&b, r.run_id)
-	strings.write_string(&b, `","bridge_id":"`)
-	bridge_local_write_json_string(&b, r.target_bridge_id)
-	strings.write_string(&b, `","agent_instance_id":"`)
-	bridge_local_write_json_string(&b, r.agent_instance_id)
-	strings.write_string(&b, `","status":"`)
-	strings.write_string(&b, agent_run_status_str(r.status))
-	strings.write_byte(&b, '"')
-	if r.exit_code_set {
-		strings.write_string(&b, `,"exit_code":`)
-		strings.write_int(&b, r.exit_code)
+	ev := Agent_Run_Exited_Event{
+		type = AGENT_RUN_EXITED_EVENT_TYPE, run_id = r.run_id, session_id = r.run_id, bridge_id = r.target_bridge_id,
+		agent_instance_id = r.agent_instance_id, status = agent_run_status_str(r.status), finished_unix_ms = r.finished_unix_ms,
 	}
-	strings.write_string(&b, `,"finished_unix_ms":`)
-	strings.write_i64(&b, r.finished_unix_ms)
-	strings.write_byte(&b, '}')
-	return strings.to_string(b)
+	if r.exit_code_set do ev.exit_code = r.exit_code
+	payload, err := json.marshal(ev, allocator = allocator)
+	if err != nil do return ""
+	return string(payload)
 }
 
 // agent_run_outbox_enqueue persists the exit notice (at-least-once) under
@@ -1020,6 +1063,10 @@ agent_run_exited_event_json :: proc(r: Agent_Run, allocator := context.allocator
 agent_run_outbox_enqueue :: proc(dir: string, r: Agent_Run, now_ms: i64) {
 	event := agent_run_exited_event_json(r)
 	defer delete(event)
+	if event == "" {
+		fmt.eprintln("bridge agent_run: could not encode the exit notice for", r.run_id)
+		return
+	}
 	path := bridge_shell_exited_outbox_write(dir, r.run_id, event, now_ms, 0)
 	if path != "" do delete(path)
 	sync.atomic_store(&_agent_run_outbox_pending, true)
@@ -1032,6 +1079,14 @@ agent_run_outbox_drain :: proc() {
 	if !sync.mutex_try_lock(&_agent_run_outbox_mu) do return
 	defer sync.mutex_unlock(&_agent_run_outbox_mu)
 	sync.atomic_store(&_agent_run_outbox_pending, false)
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD() // see agent_run_finalize
+	arena: vm.Arena
+	if vm.arena_init_growing(&arena) != nil {
+		sync.atomic_store(&_agent_run_outbox_pending, true)
+		return
+	}
+	defer vm.arena_destroy(&arena)
+	scratch := vm.arena_allocator(&arena)
 
 	dir := _agent_run_current_dir()
 	defer delete(dir)
@@ -1040,12 +1095,18 @@ agent_run_outbox_drain :: proc() {
 	left := 0
 	for e in entries {
 		defer bridge_shell_exited_outbox_entry_free(e)
-		agent := extract_json_string(e.event_json, "agent_instance_id", "")
-		defer delete(agent)
-		status := extract_json_string(e.event_json, "status", "exited")
-		defer delete(status)
+		ev: Agent_Run_Exited_Event
+		if json.unmarshal_string(e.event_json, &ev, allocator = scratch) != nil || ev.type != AGENT_RUN_EXITED_EVENT_TYPE {
+			// Undecodable: it can never name its agent, so retrying it forever helps nobody.
+			fmt.eprintln("bridge agent_run: dropping an unreadable exit notice:", e.path)
+			bridge_shell_exited_outbox_remove(e.path)
+			continue
+		}
+		agent := ev.agent_instance_id
+		status := ev.status if ev.status != "" else "exited"
+		code_buf: [24]byte
 		code := ""
-		if strings.contains(e.event_json, `"exit_code":`) do code = fmt.tprintf("%d", extract_json_int(e.event_json, "exit_code", 0))
+		if c, has := ev.exit_code.?; has do code = fmt.bprintf(code_buf[:], "%d", c)
 		notice := bridge_shell_run_notice(e.session_id, status, code)
 		defer delete(notice)
 		if agent_run_backend.notify(agent, e.session_id, notice) {
@@ -1068,10 +1129,12 @@ agent_run_outbox_mark_pending :: proc() {
 //   1. evicts terminal runs from RAM AGENT_RUN_EVICT_AFTER_MS after they ended
 //      (no waiter parked on them; reads then come from disk);
 //   2. enforces the 30-minute deadline through the normal kill path (timed_out);
-//   3. finalizes runs whose ChildExited was lost (roster says exited, or absent with
-//      a dead pid) — the same rule as bridge_shell_session_sweep_one;
+//   3. finalizes runs whose ChildExited was lost: the roster says exited, or a roster
+//      that was read does not list the run at all (see Agent_Run_Backend: the roster
+//      is the only liveness authority; an unreadable roster defers to the next tick);
 //   4. retries undelivered exit notices.
-// Cheap when idle: no live run means no daemon RPC.
+// Cheap when idle: no live run means no daemon RPC. Its scratch memory is the
+// caller's temp allocator; the sweep thread frees it after every tick.
 agent_run_sweep_now :: proc(now_ms: i64) {
 	live := make([dynamic]string, context.temp_allocator)
 	overdue := make([dynamic]string, context.temp_allocator)
@@ -1110,12 +1173,8 @@ agent_run_sweep_now :: proc(now_ms: i64) {
 					}
 					continue
 				}
-				r, ok := agent_run_snapshot(id)
-				if !ok do continue
-				pid := r.pid
-				agent_run_free(r)
-				if pid > 0 && !agent_run_backend.pid_alive(pid) && agent_run_finalize(id, 0, false, now_ms = now_ms) {
-					fmt.println("bridge agent_run sweep: finalized", id, "as lost — not in the roster and pid", pid, "is gone")
+				if agent_run_finalize(id, 0, false, now_ms = now_ms) {
+					fmt.println("bridge agent_run sweep: finalized", id, "as lost — the pty-host no longer supervises it")
 				}
 			}
 		}
@@ -1127,11 +1186,17 @@ agent_run_sweep_now :: proc(now_ms: i64) {
 
 // agent_run_recover runs once at bridge start. Every <run_id>.json still saying
 // `running` belonged to the previous bridge process:
-//   - the supervisor still has it alive (or its pid is alive) -> adopted back into RAM;
-//   - the supervisor reports it exited                        -> finalized with that code;
-//   - otherwise its process is gone unobserved                -> failed_bridge_restart.
+//   - the roster lists it alive          -> adopted back into RAM;
+//   - the roster lists it exited         -> finalized with that code;
+//   - the roster was read, run absent    -> failed_bridge_restart (nothing supervises
+//     it; a pid that is "alive" is never trusted, see Agent_Run_Backend);
+//   - the roster could not be read       -> kept running in RAM; the 30s sweep
+//     resolves it once the roster is readable again.
 // A recovered run's foreground waiter died with the old bridge, so every recovered run
 // notifies on exit, and the ones finalized here go through the durable outbox now.
+// A `running` record minted for a DIFFERENT bridge id (the bridge re-enrolled while
+// reusing its data dir) can never be served or finalized here; it is closed on disk
+// as failed_bridge_restart so retention can reclaim it.
 agent_run_recover :: proc(now_ms: i64) {
 	dir := _agent_run_current_dir()
 	defer delete(dir)
@@ -1148,7 +1213,15 @@ agent_run_recover :: proc(now_ms: i64) {
 		if info.type != .Regular || !strings.has_suffix(info.name, AGENT_RUN_SPEC_SUFFIX) do continue
 		r, ok := agent_run_load_spec(info.fullpath)
 		if !ok do continue
-		if agent_run_is_terminal(r.status) || r.target_bridge_id != bridge_config.daemon_id {
+		if agent_run_is_terminal(r.status) {
+			agent_run_free(r)
+			continue
+		}
+		if r.target_bridge_id != bridge_config.daemon_id {
+			r.status = .Failed_Bridge_Restart
+			r.finished_unix_ms = now_ms
+			_ = agent_run_save_spec(dir, r)
+			fmt.println("bridge agent_run: run", r.run_id, "belongs to bridge", r.target_bridge_id, "(not this one); closed as failed_bridge_restart")
 			agent_run_free(r)
 			continue
 		}
@@ -1157,9 +1230,11 @@ agent_run_recover :: proc(now_ms: i64) {
 
 	agent_run_outbox_mark_pending()
 	if len(recovered) > 0 {
-		ids := make([]string, len(recovered), context.temp_allocator)
+		ids := make([]string, len(recovered))
+		defer delete(ids)
 		for r, i in recovered do ids[i] = r.run_id
-		probes := make([]Agent_Run_Probe, len(recovered), context.temp_allocator)
+		probes := make([]Agent_Run_Probe, len(recovered))
+		defer delete(probes)
 		have_roster := agent_run_backend.probe(ids, probes)
 
 		for &r, i in recovered {
@@ -1168,16 +1243,16 @@ agent_run_recover :: proc(now_ms: i64) {
 			_agent_run_insert_locked(r)
 			sync.mutex_unlock(&_agent_runs_mu)
 
-			p := probes[i] if have_roster else Agent_Run_Probe{}
+			p := probes[i]
 			switch {
+			case !have_roster:
+				_ = agent_run_save_spec(dir, r)
+				fmt.println("bridge agent_run: pty-host roster unreadable; run", r.run_id, "kept running until a sweep can resolve it")
 			case p.in_roster && p.alive:
 				_ = agent_run_save_spec(dir, r)
 				fmt.println("bridge agent_run: adopted live run", r.run_id, "after restart")
 			case p.in_roster:
 				_ = agent_run_finalize(r.run_id, p.exit_code, p.has_exit_code, now_ms = now_ms)
-			case r.pid > 0 && agent_run_backend.pid_alive(r.pid):
-				_ = agent_run_save_spec(dir, r)
-				fmt.println("bridge agent_run: adopted run", r.run_id, "(pid", r.pid, "alive) after restart")
 			case:
 				_ = agent_run_finalize(r.run_id, 0, false, Agent_Run_Status.Failed_Bridge_Restart, now_ms)
 				fmt.println("bridge agent_run: run", r.run_id, "was lost across a bridge restart; marked failed_bridge_restart")
@@ -1273,7 +1348,9 @@ agent_run_ledger_dir :: proc(data_dir: string, allocator := context.allocator) -
 // agent_run_ledger_path: the agent id is reduced to [A-Za-z0-9_-] so it cannot name a
 // file outside the ledger directory.
 agent_run_ledger_path :: proc(data_dir, agent_instance_id: string, allocator := context.allocator) -> string {
-	b := strings.builder_make(context.temp_allocator)
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, strings.trim_right(data_dir, "/"))
+	strings.write_string(&b, "/" + AGENT_RUN_DIR_NAME + "/" + AGENT_RUN_LEDGER_DIR_NAME + "/")
 	for ch in agent_instance_id {
 		switch {
 		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9', ch == '_', ch == '-':
@@ -1282,8 +1359,8 @@ agent_run_ledger_path :: proc(data_dir, agent_instance_id: string, allocator := 
 			strings.write_byte(&b, '_')
 		}
 	}
-	dir := agent_run_ledger_dir(data_dir, context.temp_allocator)
-	return strings.concatenate({dir, "/", strings.to_string(b), ".json"}, allocator)
+	strings.write_string(&b, ".json")
+	return strings.to_string(b)
 }
 
 agent_run_ledger_status_terminal :: proc(status: string) -> bool {
@@ -1378,24 +1455,20 @@ agent_run_ledger_record :: proc(data_dir: string, r: Agent_Run, now_ms: i64) {
 	}, now_ms)
 }
 
-// agent_run_ledger_list returns the agent's ledger, pruned, newest first, cloned into
-// `allocator` as one JSON array (what agent.run.list returns).
-agent_run_ledger_list_json :: proc(data_dir, agent_instance_id: string, limit: int, now_ms: i64, allocator := context.allocator) -> string {
-	arena: vm.Arena
-	if vm.arena_init_growing(&arena) != nil do return strings.clone("[]", allocator)
-	defer vm.arena_destroy(&arena)
-	alloc := vm.arena_allocator(&arena)
-
+// agent_run_ledger_list returns the agent's ledger, pruned, newest first, at most
+// `limit` entries (<= 0: all). Everything is allocated in `allocator` (an arena in
+// every caller); agent.run.list marshals the result.
+agent_run_ledger_list :: proc(data_dir, agent_instance_id: string, limit: int, now_ms: i64, allocator: runtime.Allocator) -> []Agent_Run_Ledger_Entry {
 	sync.mutex_lock(&_agent_run_ledger_mu)
-	path := agent_run_ledger_path(data_dir, agent_instance_id, alloc)
-	ledger := agent_run_ledger_load(path, alloc)
+	path := agent_run_ledger_path(data_dir, agent_instance_id, allocator)
+	ledger := agent_run_ledger_load(path, allocator)
 	sync.mutex_unlock(&_agent_run_ledger_mu)
 	agent_run_ledger_prune(&ledger.entries, now_ms, bridge_config.daemon_id)
 
 	// The in-RAM record is fresher than the ledger for a local run.
 	for &e in ledger.entries {
 		if r, ok := agent_run_snapshot(e.run_id); ok {
-			e.last_status = strings.clone(agent_run_status_str(r.status), alloc)
+			e.last_status = strings.clone(agent_run_status_str(r.status), allocator)
 			e.exit_code = r.exit_code
 			e.has_exit_code = r.exit_code_set
 			agent_run_free(r)
@@ -1404,9 +1477,7 @@ agent_run_ledger_list_json :: proc(data_dir, agent_instance_id: string, limit: i
 	slice.sort_by(ledger.entries[:], proc(a, b: Agent_Run_Ledger_Entry) -> bool { return a.started_at_ms > b.started_at_ms })
 	entries := ledger.entries[:]
 	if limit > 0 && len(entries) > limit do entries = entries[:limit]
-	payload, merr := json.marshal(entries, allocator = alloc)
-	if merr != nil do return strings.clone("[]", allocator)
-	return strings.clone(string(payload), allocator)
+	return entries
 }
 
 // agent_run_ledger_sweep deletes ledgers not written for 5 days: an agent that has
@@ -1431,38 +1502,65 @@ agent_run_ledger_sweep :: proc(data_dir: string, now_ms: i64) -> (removed: int) 
 
 // ---- JSON rendering ---------------------------------------------------------------
 
-// agent_run_write_json_fields writes `{` and the run's fields but NOT the closing
-// `}`, so each RPC appends its own fields (output, message, ...) and closes it.
-agent_run_write_json_fields :: proc(b: ^strings.Builder, r: Agent_Run, now_ms: i64) {
-	strings.write_string(b, `{"run_id":"`)
-	bridge_local_write_json_string(b, r.run_id)
-	strings.write_string(b, `","bridge_id":"`)
-	bridge_local_write_json_string(b, r.target_bridge_id)
-	strings.write_string(b, `","status":"`)
-	strings.write_string(b, agent_run_status_str(r.status))
-	strings.write_string(b, `","pid":`)
-	strings.write_int(b, r.pid)
-	strings.write_string(b, `,"cmd":"`)
-	bridge_local_write_json_string(b, r.cmd)
-	strings.write_string(b, `","cwd":"`)
-	bridge_local_write_json_string(b, r.cwd)
-	strings.write_string(b, `","label":"`)
-	bridge_local_write_json_string(b, r.label)
-	strings.write_string(b, `","start_time":"`)
-	bridge_local_write_json_string(b, r.started_at)
-	strings.write_string(b, `","background":`)
-	strings.write_string(b, "true" if r.notify_on_exit else "false")
-	if agent_run_is_terminal(r.status) {
-		if r.exit_code_set {
-			strings.write_string(b, `,"exit_code":`)
-			strings.write_int(b, r.exit_code)
-		}
-		strings.write_string(b, `,"execution_time_ms":`)
-		strings.write_i64(b, max(r.finished_unix_ms - r.started_unix_ms, 0))
-	} else {
-		strings.write_string(b, `,"elapsed_ms":`)
-		strings.write_i64(b, max(now_ms - r.started_unix_ms, 0))
+// Agent_Run_View is every agent.run.* response body: the run's fields, plus whichever
+// of the optional groups an op fills (output for wait/log, output_state for status,
+// one release flag and a message for a released wait or a kill). Maybe + omitempty
+// keeps an unset field out of the JSON rather than sending a zero.
+Agent_Run_View :: struct {
+	run_id:            string,
+	bridge_id:         string,
+	status:            string,
+	pid:               int,
+	cmd:               string,
+	cwd:               string,
+	label:             string,
+	start_time:        string,
+	background:        bool,
+	exit_code:         Maybe(int) `json:"exit_code,omitempty"`,
+	execution_time_ms: Maybe(i64) `json:"execution_time_ms,omitempty"`,
+	elapsed_ms:        Maybe(i64) `json:"elapsed_ms,omitempty"`,
+	output:            Maybe(string) `json:"output,omitempty"`,
+	truncated:         Maybe(bool) `json:"truncated,omitempty"`,
+	output_size_bytes: Maybe(i64) `json:"output_size_bytes,omitempty"`,
+	output_state:      string `json:"output_state,omitempty"`,
+	timed_out:         Maybe(bool) `json:"timed_out,omitempty"`,
+	disconnected:      Maybe(bool) `json:"disconnected,omitempty"`,
+	already_terminal:  Maybe(bool) `json:"already_terminal,omitempty"`,
+	killing:           Maybe(bool) `json:"killing,omitempty"`,
+	message:           string `json:"message,omitempty"`,
+}
+
+Agent_Run_List_View :: struct {
+	runs: []Agent_Run_Ledger_Entry,
+}
+
+// agent_run_view borrows r's strings; it must not outlive r.
+agent_run_view :: proc(r: Agent_Run, now_ms: i64) -> Agent_Run_View {
+	v := Agent_Run_View{
+		run_id = r.run_id, bridge_id = r.target_bridge_id, status = agent_run_status_str(r.status), pid = r.pid,
+		cmd = r.cmd, cwd = r.cwd, label = r.label, start_time = r.started_at, background = r.notify_on_exit,
 	}
+	if agent_run_is_terminal(r.status) {
+		if r.exit_code_set do v.exit_code = r.exit_code
+		v.execution_time_ms = max(r.finished_unix_ms - r.started_unix_ms, 0)
+	} else {
+		v.elapsed_ms = max(now_ms - r.started_unix_ms, 0)
+	}
+	return v
+}
+
+agent_run_view_set_output :: proc(v: ^Agent_Run_View, log: Agent_Run_Log) {
+	v.output = log.text
+	v.truncated = log.truncated
+	v.output_size_bytes = log.file_size
+}
+
+// agent_run_response_data marshals a response body into a local RPC success reply.
+agent_run_response_data :: proc(request_id: string, body: $T) -> string {
+	payload, err := json.marshal(body)
+	if err != nil do return bridge_local_response_error(request_id, "internal", "could not encode the agent run response")
+	defer delete(payload)
+	return bridge_local_response_data(request_id, string(payload))
 }
 
 // ---- local RPCs: agent.run.{start,wait,status,log,list,kill} ------------------------
@@ -1524,11 +1622,7 @@ agent_run_rpc_start :: proc(request_id, params: string, rec: Bridge_Local_Agent_
 	r, ok := agent_run_lookup(run_id)
 	if !ok do return bridge_local_response_error(request_id, "internal", "run vanished after start")
 	defer agent_run_free(r)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	agent_run_write_json_fields(&b, r, now)
-	strings.write_byte(&b, '}')
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	return agent_run_response_data(request_id, agent_run_view(r, now))
 }
 
 // agent_run_terminal_json renders a finished run with its tailed output — the answer
@@ -1543,39 +1637,34 @@ agent_run_terminal_json :: proc(request_id, run_id: string) -> string {
 	log := agent_run_read_tail(dir, run_id, BRIDGE_SHELL_TAIL_THRESHOLD, BRIDGE_SHELL_TAIL_KEEP)
 	defer delete(log.text)
 	if log.state == .Reclaimed do return bridge_local_response_error(request_id, BRIDGE_SHELL_OUTPUT_RECLAIMED_CODE, BRIDGE_SHELL_OUTPUT_RECLAIMED_MESSAGE)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	agent_run_write_json_fields(&b, r, bridge_now_unix_ms())
-	agent_run_write_output_fields(&b, log)
-	strings.write_byte(&b, '}')
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	v := agent_run_view(r, bridge_now_unix_ms())
+	agent_run_view_set_output(&v, log)
+	return agent_run_response_data(request_id, v)
 }
 
-agent_run_write_output_fields :: proc(b: ^strings.Builder, log: Agent_Run_Log) {
-	strings.write_string(b, `,"output":"`)
-	bridge_local_write_json_string(b, log.text)
-	strings.write_string(b, `","truncated":`)
-	strings.write_string(b, "true" if log.truncated else "false")
-	strings.write_string(b, `,"output_size_bytes":`)
-	strings.write_i64(b, log.file_size)
+// Agent_Run_Release says why a caller got the run back without its end.
+Agent_Run_Release :: enum {
+	None,
+	Timed_Out,
+	Disconnected,
+	Already_Terminal,
+	Killing,
 }
 
-agent_run_released_json :: proc(request_id, run_id, field, message: string) -> string {
+agent_run_released_json :: proc(request_id, run_id: string, release: Agent_Run_Release, message: string) -> string {
 	r, ok := agent_run_lookup(run_id)
 	if !ok do return bridge_local_response_error(request_id, "not_found", strings.concatenate({"no agent run with id ", run_id}, context.temp_allocator))
 	defer agent_run_free(r)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	agent_run_write_json_fields(&b, r, bridge_now_unix_ms())
-	if field != "" {
-		strings.write_string(&b, `,"`)
-		strings.write_string(&b, field)
-		strings.write_string(&b, `":true`)
+	v := agent_run_view(r, bridge_now_unix_ms())
+	switch release {
+	case .None:
+	case .Timed_Out:        v.timed_out = true
+	case .Disconnected:     v.disconnected = true
+	case .Already_Terminal: v.already_terminal = true
+	case .Killing:          v.killing = true
 	}
-	strings.write_string(&b, `,"message":"`)
-	bridge_local_write_json_string(&b, message)
-	strings.write_string(&b, `"}`)
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	v.message = message
+	return agent_run_response_data(request_id, v)
 }
 
 agent_run_rpc_wait :: proc(request_id, run_id, params: string) -> string {
@@ -1586,12 +1675,12 @@ agent_run_rpc_wait :: proc(request_id, run_id, params: string) -> string {
 	case .Terminal:
 		return agent_run_terminal_json(request_id, run_id)
 	case .Background:
-		return agent_run_released_json(request_id, run_id, "", "Run is in the background; you will be notified when it finishes.")
+		return agent_run_released_json(request_id, run_id, .None, "Run is in the background; you will be notified when it finishes.")
 	case .Timed_Out:
-		return agent_run_released_json(request_id, run_id, "timed_out", "Still running; the wait ended but the run was not affected. You will be notified when it finishes.")
+		return agent_run_released_json(request_id, run_id, .Timed_Out, "Still running; the wait ended but the run was not affected. You will be notified when it finishes.")
 	case .Disconnected:
 		// Nobody is left to read this; the run now notifies on exit.
-		return agent_run_released_json(request_id, run_id, "disconnected", "Caller disconnected; the run continues in the background.")
+		return agent_run_released_json(request_id, run_id, .Disconnected, "Caller disconnected; the run continues in the background.")
 	}
 	return bridge_local_response_error(request_id, "internal", "unknown wait outcome")
 }
@@ -1602,26 +1691,18 @@ agent_run_rpc_status :: proc(request_id, run_id: string) -> string {
 	defer agent_run_free(r)
 	dir := _agent_run_current_dir()
 	defer delete(dir)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	agent_run_write_json_fields(&b, r, bridge_now_unix_ms())
+	v := agent_run_view(r, bridge_now_unix_ms())
 	state := agent_run_output_state(dir, run_id)
-	strings.write_string(&b, `,"output_state":"`)
 	switch state {
-	case .Available: strings.write_string(&b, "available")
-	case .Reclaimed: strings.write_string(&b, "reclaimed")
-	case .Absent:    strings.write_string(&b, "absent")
+	case .Available: v.output_state = "available"
+	case .Reclaimed: v.output_state = "reclaimed"
+	case .Absent:    v.output_state = "absent"
 	}
-	strings.write_byte(&b, '"')
 	if state == .Available {
 		path := agent_run_file_path(dir, run_id, BRIDGE_SHELL_OUTPUT_SUFFIX, context.temp_allocator)
-		if info, err := os.stat(path, context.temp_allocator); err == nil {
-			strings.write_string(&b, `,"output_size_bytes":`)
-			strings.write_i64(&b, info.size)
-		}
+		if info, err := os.stat(path, context.temp_allocator); err == nil do v.output_size_bytes = info.size
 	}
-	strings.write_byte(&b, '}')
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	return agent_run_response_data(request_id, v)
 }
 
 // agent.run.log: `tail` (lines, default 100) reads from the end of the file;
@@ -1647,35 +1728,29 @@ agent_run_rpc_log :: proc(request_id, run_id, params: string) -> string {
 	r, ok := agent_run_lookup(run_id)
 	if !ok do return bridge_local_response_error(request_id, "not_found", strings.concatenate({"no agent run with id ", run_id}, context.temp_allocator))
 	defer agent_run_free(r)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	agent_run_write_json_fields(&b, r, bridge_now_unix_ms())
-	agent_run_write_output_fields(&b, log)
-	strings.write_byte(&b, '}')
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	v := agent_run_view(r, bridge_now_unix_ms())
+	agent_run_view_set_output(&v, log)
+	return agent_run_response_data(request_id, v)
 }
 
 agent_run_rpc_kill :: proc(request_id, run_id: string) -> string {
 	result := agent_run_kill(run_id)
 	if result == .Not_Found {
 		// Evicted from RAM, so it ended a while ago: answer with its record.
-		return agent_run_released_json(request_id, run_id, "already_terminal", "Run had already finished.")
+		return agent_run_released_json(request_id, run_id, .Already_Terminal, "Run had already finished.")
 	}
-	if result == .Already_Terminal do return agent_run_released_json(request_id, run_id, "already_terminal", "Run had already finished.")
-	return agent_run_released_json(request_id, run_id, "killing", "Kill sent (SIGTERM, then SIGKILL after a grace period).")
+	if result == .Already_Terminal do return agent_run_released_json(request_id, run_id, .Already_Terminal, "Run had already finished.")
+	return agent_run_released_json(request_id, run_id, .Killing, "Kill sent (SIGTERM, then SIGKILL after a grace period).")
 }
 
 agent_run_rpc_list :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
-	if strings.trim_space(rec.agent_instance_id) == "" do return bridge_local_response_data(request_id, `{"runs":[]}`)
+	if strings.trim_space(rec.agent_instance_id) == "" do return agent_run_response_data(request_id, Agent_Run_List_View{runs = {}})
 	limit := bridge_local_extract_json_int(params, "limit", 0)
 	data_dir := bridge_shell_data_dir()
 	defer delete(data_dir)
-	runs := agent_run_ledger_list_json(data_dir, rec.agent_instance_id, limit, bridge_now_unix_ms())
-	defer delete(runs)
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	strings.write_string(&b, `{"runs":`)
-	strings.write_string(&b, runs)
-	strings.write_byte(&b, '}')
-	return bridge_local_response_data(request_id, strings.to_string(b))
+	arena: vm.Arena
+	if vm.arena_init_growing(&arena) != nil do return bridge_local_response_error(request_id, "internal", "out of memory")
+	defer vm.arena_destroy(&arena)
+	runs := agent_run_ledger_list(data_dir, rec.agent_instance_id, limit, bridge_now_unix_ms(), vm.arena_allocator(&arena))
+	return agent_run_response_data(request_id, Agent_Run_List_View{runs = runs})
 }

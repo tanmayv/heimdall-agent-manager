@@ -239,6 +239,9 @@ bridge_shell_session_sweep_ensure_started :: proc() {
 			agent_run_sweep_now(bridge_now_unix_ms())
 			// Loopback listeners and registry snapshots of app runs that ended here (app_registry.odin).
 			app_remote_listeners_prune(&bridge_shell_session_map)
+			// This thread lives as long as the bridge; nothing outlives a tick, so its
+			// temp arena is released every iteration instead of growing for weeks.
+			free_all(context.temp_allocator)
 		}
 	})
 }

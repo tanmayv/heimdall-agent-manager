@@ -15,11 +15,16 @@ package main
 //   - kill (SIGTERM path) and the 30-minute cap (enforced by the sweep, timed_out);
 //   - terminal runs leave RAM after 5 minutes and stay readable from disk;
 //   - log tail/page read a bounded window and still return the right lines;
-//   - restart recovery: dead pid -> failed_bridge_restart + notice; live -> adopted;
+//   - restart recovery: absent from a READ roster -> failed_bridge_restart + notice even
+//     when the old pid is alive (pid reuse); live -> adopted; unreadable roster ->
+//     deferred to the sweep; a record minted for another bridge id is closed;
+//   - the exit envelope and the RPC bodies are real JSON (round-trip through
+//     core:encoding/json);
 //   - ledger: inline prune (45m remote expiry, 5d TTL, 256 cap) and mtime sweep;
 //   - cross-bridge run ids and other agents' runs are refused.
 
 import "base:runtime"
+import json "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -44,7 +49,7 @@ Ar_Fake :: struct {
 	signal_result: Pty_Host_Signal_Result,
 	signal_code:   i32,
 	roster:        map[string]Agent_Run_Probe,
-	pid_alive:     bool,
+	roster_broken: bool, // probe reports the roster unreadable
 	notify_ok:     bool,
 	notices:       [dynamic]string, // "<agent>|<run_id>"
 }
@@ -71,7 +76,7 @@ _ar_fake_reset :: proc() {
 	_ar_fake.spawn_fail = false
 	_ar_fake.signal_result = .Delivered
 	_ar_fake.signal_code = 0
-	_ar_fake.pid_alive = false
+	_ar_fake.roster_broken = false
 	_ar_fake.notify_ok = true
 }
 
@@ -122,13 +127,9 @@ AR_FAKE_BACKEND :: Agent_Run_Backend{
 	probe = proc(run_ids: []string, out: []Agent_Run_Probe) -> bool {
 		sync.mutex_lock(&_ar_fake.mu)
 		defer sync.mutex_unlock(&_ar_fake.mu)
+		if _ar_fake.roster_broken do return false
 		for id, i in run_ids do out[i] = _ar_fake.roster[id] or_else Agent_Run_Probe{}
 		return true
-	},
-	pid_alive = proc(pid: int) -> bool {
-		sync.mutex_lock(&_ar_fake.mu)
-		defer sync.mutex_unlock(&_ar_fake.mu)
-		return _ar_fake.pid_alive
 	},
 	notify = proc(agent_instance_id, run_id, notice: string) -> bool {
 		sync.mutex_lock(&_ar_fake.mu)
@@ -499,9 +500,9 @@ agent_run_page_offsets_limits_and_greps :: proc(t: ^testing.T) {
 // ---- restart recovery ------------------------------------------------------------------
 
 @(private = "file")
-_ar_write_running_spec :: proc(env: ^Ar_Env, run_id: string, pid: int) {
+_ar_write_running_spec :: proc(env: ^Ar_Env, run_id: string, pid: int, bridge := AR_TEST_BRIDGE) {
 	r := Agent_Run{
-		run_id = run_id, target_bridge_id = AR_TEST_BRIDGE, agent_instance_id = AR_TEST_AGENT,
+		run_id = run_id, target_bridge_id = bridge, agent_instance_id = AR_TEST_AGENT,
 		cmd = "sleep 100", started_at = "2026-12-07T00:00:00Z", pid = pid, status = .Running,
 		started_unix_ms = bridge_now_unix_ms(), deadline_unix_ms = bridge_now_unix_ms() + AGENT_RUN_HARD_TIMEOUT_MS,
 	}
@@ -691,4 +692,181 @@ agent_run_start_rejects_a_bad_cwd_and_cleans_up_a_failed_spawn :: proc(t: ^testi
 	for info in infos {
 		testing.expectf(t, info.type == .Directory, "a failed spawn leaves no record or output behind: %s", info.name)
 	}
+}
+
+// ---- review rework: roster authority, real JSON, bounded reads --------------------------
+
+// Regression (PID reuse): after a host reboot the old pid can belong to an unrelated
+// live process. A run absent from a roster that WAS read must still be closed; on
+// d178e8fa it was adopted as running and never finished.
+@(test)
+agent_run_restart_ignores_a_recycled_pid_when_the_roster_omits_the_run :: proc(t: ^testing.T) {
+	env := _ar_begin("recover-pid-reuse")
+	defer _ar_end(t, &env)
+	id := "run_0123456789abcdef_0000000a11ce"
+	// This test process's own pid: certainly alive, certainly not the run.
+	_ar_write_running_spec(&env, id, os.get_pid())
+
+	agent_run_recover(bridge_now_unix_ms())
+
+	testing.expect_value(t, _ar_status(id), Agent_Run_Status.Failed_Bridge_Restart)
+	testing.expect_value(t, _ar_fake_notice_count(), 1)
+	spec_path := agent_run_file_path(env.dir, id, AGENT_RUN_SPEC_SUFFIX)
+	defer delete(spec_path)
+	disk, ok := agent_run_load_spec(spec_path)
+	testing.expect(t, ok && disk.status == .Failed_Bridge_Restart, "the terminal status is on disk")
+	agent_run_free(disk)
+}
+
+@(test)
+agent_run_restart_defers_when_the_roster_is_unreadable :: proc(t: ^testing.T) {
+	env := _ar_begin("recover-no-roster")
+	defer _ar_end(t, &env)
+	id := "run_0123456789abcdef_0000000b0b00"
+	_ar_write_running_spec(&env, id, 4321)
+	_ar_fake.roster_broken = true
+
+	agent_run_recover(bridge_now_unix_ms())
+	testing.expect_value(t, _ar_status(id), Agent_Run_Status.Running)
+	testing.expect(t, agent_run_in_memory(id), "kept in RAM for the sweep to resolve")
+	testing.expect_value(t, _ar_fake_notice_count(), 0)
+
+	// Still unreadable: the sweep decides nothing either.
+	agent_run_sweep_now(bridge_now_unix_ms())
+	testing.expect_value(t, _ar_status(id), Agent_Run_Status.Running)
+
+	// Readable and the run is not in it: nothing supervises it any more.
+	_ar_fake.roster_broken = false
+	agent_run_sweep_now(bridge_now_unix_ms())
+	testing.expect(t, agent_run_is_terminal(_ar_status(id)), "finalized once the roster says it is gone")
+	testing.expect_value(t, _ar_fake_notice_count(), 1) // recovered runs notify on exit
+}
+
+@(test)
+agent_run_sweep_finalizes_a_run_missing_from_the_roster :: proc(t: ^testing.T) {
+	env := _ar_begin("sweep-absent")
+	defer _ar_end(t, &env)
+	id := _ar_start(t, &env)
+	defer delete(id)
+	_ar_fake_set_roster(id, {in_roster = true, alive = true})
+	agent_run_sweep_now(bridge_now_unix_ms())
+	testing.expect_value(t, _ar_status(id), Agent_Run_Status.Running)
+
+	// The daemon lost it (no ChildExited). The fake spawn's pid 4242 is irrelevant.
+	sync.mutex_lock(&_ar_fake.mu)
+	for k in _ar_fake.roster do delete(k, _ar_heap())
+	clear(&_ar_fake.roster)
+	sync.mutex_unlock(&_ar_fake.mu)
+	agent_run_sweep_now(bridge_now_unix_ms())
+	r, _ := agent_run_lookup(id)
+	defer agent_run_free(r)
+	testing.expect(t, r.status == .Exited && !r.exit_code_set, "finalized as lost, with no invented exit code")
+}
+
+@(test)
+agent_run_restart_closes_a_record_minted_for_another_bridge_id :: proc(t: ^testing.T) {
+	env := _ar_begin("recover-foreign")
+	defer _ar_end(t, &env)
+	id := "run_fedcba9876543210_00000000f00d"
+	_ar_write_running_spec(&env, id, 77, "brg_fedcba9876543210")
+	agent_run_recover(bridge_now_unix_ms())
+	spec_path := agent_run_file_path(env.dir, id, AGENT_RUN_SPEC_SUFFIX)
+	defer delete(spec_path)
+	disk, ok := agent_run_load_spec(spec_path)
+	testing.expect(t, ok && disk.status == .Failed_Bridge_Restart, "closed on disk so retention can reclaim it")
+	agent_run_free(disk)
+	testing.expect(t, !agent_run_in_memory(id), "never served from this bridge")
+}
+
+@(test)
+agent_run_exit_event_round_trips_through_json :: proc(t: ^testing.T) {
+	r := Agent_Run{run_id = "run_0123456789abcdef_0123456789ab", target_bridge_id = AR_TEST_BRIDGE, agent_instance_id = `inst_"quoted"`, status = .Killed, exit_code = 143, exit_code_set = true, finished_unix_ms = 99}
+	raw := agent_run_exited_event_json(r)
+	defer delete(raw)
+	ev: Agent_Run_Exited_Event
+	testing.expect(t, json.unmarshal_string(raw, &ev, allocator = context.temp_allocator) == nil, raw)
+	testing.expect_value(t, ev.type, AGENT_RUN_EXITED_EVENT_TYPE)
+	testing.expect_value(t, ev.agent_instance_id, `inst_"quoted"`)
+	testing.expect_value(t, ev.status, "killed")
+	code, has := ev.exit_code.?
+	testing.expect(t, has && code == 143, "exit code survives")
+	testing.expect_value(t, ev.finished_unix_ms, i64(99))
+
+	r.exit_code_set = false
+	no_code := agent_run_exited_event_json(r)
+	defer delete(no_code)
+	testing.expect(t, !strings.contains(no_code, "exit_code"), "an unknown exit code is omitted, not sent as 0")
+	ev2: Agent_Run_Exited_Event
+	testing.expect(t, json.unmarshal_string(no_code, &ev2, allocator = context.temp_allocator) == nil, no_code)
+	_, has2 := ev2.exit_code.?
+	testing.expect(t, !has2, "and reads back as absent")
+}
+
+@(test)
+agent_run_rpc_bodies_are_valid_json :: proc(t: ^testing.T) {
+	env := _ar_begin("rpc-json")
+	defer _ar_end(t, &env)
+	id := _ar_start(t, &env)
+	defer delete(id)
+	params := fmt.tprintf(`{{"run_id":"%s"}}`, id)
+	for op in ([]string{"run.status", "run.kill"}) {
+		resp := agent_run_rpc("j1", op, params, _ar_rec())
+		defer delete(resp)
+		// The local reply envelope is shared code; the body must parse as a view.
+		start := strings.index(resp, `"data":`)
+		testing.expectf(t, start >= 0, "%s: %s", op, resp)
+		if start < 0 do continue
+		v: json.Value
+		perr := json.unmarshal_string(resp, &v, allocator = context.temp_allocator)
+		testing.expectf(t, perr == nil, "%s reply is valid JSON: %s", op, resp)
+	}
+	resp := agent_run_rpc("j2", "run.kill", params, _ar_rec())
+	defer delete(resp)
+	testing.expect(t, strings.contains(resp, `"killing":true`) || strings.contains(resp, `"already_terminal":true`), resp)
+	testing.expect(t, !strings.contains(resp, `"timed_out"`), "unset release flags are omitted")
+	list := agent_run_rpc("j3", "run.list", "{}", _ar_rec(""))
+	defer delete(list)
+	testing.expect(t, strings.contains(list, `"runs":[]`), list)
+}
+
+@(test)
+agent_run_tail_of_output_without_newlines_is_not_empty :: proc(t: ^testing.T) {
+	env := _ar_begin("tail-no-newline")
+	defer _ar_end(t, &env)
+	id := _ar_start(t, &env)
+	defer delete(id)
+	// 2 MiB of \r progress-bar redraws and no newline at all.
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	for strings.builder_len(b) < 2 * 1024 * 1024 do strings.write_string(&b, "progress 42%\r")
+	strings.write_string(&b, "done")
+	path := agent_run_file_path(env.dir, id, BRIDGE_SHELL_OUTPUT_SUFFIX)
+	defer delete(path)
+	_ = os.write_entire_file(path, transmute([]byte)strings.to_string(b))
+
+	log := agent_run_read_tail(env.dir, id, 10, 10)
+	defer delete(log.text)
+	testing.expect(t, strings.contains(log.text, "done"), "the newest bytes are shown")
+	testing.expect(t, len(log.text) <= AGENT_RUN_LOG_WINDOW_MAX_BYTES, "still bounded by the window")
+}
+
+@(test)
+agent_run_page_shows_the_start_of_an_overlong_line :: proc(t: ^testing.T) {
+	env := _ar_begin("page-long-line")
+	defer _ar_end(t, &env)
+	id := _ar_start(t, &env)
+	defer delete(id)
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	for strings.builder_len(b) < AGENT_RUN_LOG_PAGE_MAX_BYTES + 4096 do strings.write_byte(&b, 'x')
+	strings.write_string(&b, "\nsecond\n")
+	path := agent_run_file_path(env.dir, id, BRIDGE_SHELL_OUTPUT_SUFFIX)
+	defer delete(path)
+	_ = os.write_entire_file(path, transmute([]byte)strings.to_string(b))
+
+	p := agent_run_read_page(env.dir, id, 0, 5, "")
+	defer delete(p.text)
+	testing.expect(t, len(p.text) > 1024 && strings.has_prefix(p.text, "xxxx"), "the long line's start is shown, not nothing")
+	testing.expect(t, len(p.text) <= AGENT_RUN_LOG_PAGE_MAX_BYTES, "within the page cap")
+	testing.expect(t, p.truncated, "and the page says it was cut")
 }
