@@ -260,3 +260,34 @@ test_match_acp_fault_rule_criteria_are_anded :: proc(t: ^testing.T) {
 	_, ok = match_acp_fault(rules, {code = -32002, message = "banned"}, .Startup)
 	testing.expect(t, !ok)
 }
+
+@(test)
+test_match_acp_fault_envelope_type_does_not_shadow_error :: proc(t: ^testing.T) {
+	// Anthropic API error bodies: the top-level "type":"error" is an envelope.
+	f, ok := match_acp_fault(nil, {code = -32603, data_json = `{"type":"error","error":{"type":"rate_limit_error","message":"x"}}`}, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Rate_Limited)
+	f, ok = match_acp_fault(nil, {code = -32603, data_json = `{"type":"error","error":{"type":"authentication_error"}}`}, .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Auth_Required)
+	// A specific key at the top level beats a generic nested type.
+	f, ok = match_acp_fault(nil, {code = -32603, data_json = `{"errorKind":"rate_limit","error":{"type":"invalid_request_error"}}`}, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Rate_Limited)
+	// claude -p --output-format json result (observed): api_error is read, so
+	// the claude usage_limit_reached rule is reachable from that payload.
+	claude_p := `{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","result":"You've hit your weekly limit"}`
+	f, ok = provider_match_acp_fault("claude", {data_json = claude_p}, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Quota_Exhausted)
+	testing.expect_value(t, f.reason_code, "claude_usage_limit")
+	f, ok = match_acp_fault(nil, {data_json = claude_p}, .Runtime) // generic: quota too
+	testing.expect(t, ok && f.kind == .Quota_Exhausted)
+	// codex exec --json error event: envelope type only, message decides.
+	f, ok = provider_match_acp_fault("codex", {data_json = `{"type":"error","message":"x"}`, message = "You’ve hit your usage limit. Visit …"}, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Quota_Exhausted)
+	// An envelope alone classifies nothing.
+	_, ok = match_acp_fault(nil, {code = -32603, data_json = `{"type":"error"}`}, .Runtime)
+	testing.expect(t, !ok)
+}

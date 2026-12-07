@@ -21,6 +21,11 @@ import jsonx "odin_test:lib/jsonx"
 //     You've), whitespace runs (newlines included) collapsed to one space;
 //   - a pattern also matches the normalized text with line breaks removed, so
 //     a word wrapped mid-line still matches.
+//
+// Memory: the matchers allocate the normalized text, each normalized pattern
+// and parsed error data on context.temp_allocator and return only static
+// reason codes, so a caller scanning in a long-lived loop (PTY screens, ACP
+// streams) must free_all(context.temp_allocator) per iteration.
 
 Provider_Fault_Kind :: enum u8 {
 	None,
@@ -400,36 +405,59 @@ Acp_Fault_Data :: struct {
 // acp_fault_data_parse reads the structured fields providers are seen to send:
 // claude-agent-acp data.errorKind ("rate_limit"), codex app-server
 // codexErrorInfo ("usageLimitExceeded", or an object keyed by the variant),
-// and the common type / code / status / retry-after members. It looks at the
-// top level and one nested "error" object.
+// claude -p json api_error ("usage_limit_reached") / api_error_type, and the
+// common type / code / status / retry-after members. It looks at the top level
+// and one nested "error" object.
+//
+// error_type is picked in two passes so an envelope discriminator never
+// shadows the real error: first the specific keys, nested "error" object
+// before the top level; then the generic "type" / "code", nested first,
+// ignoring envelope values such as "error" and "result". So the Anthropic API
+// body {"type":"error","error":{"type":"rate_limit_error"}} reads as
+// "rate_limit_error".
 @(private = "file")
 acp_fault_data_parse :: proc(data_json: string) -> (out: Acp_Fault_Data) {
 	if strings.trim_space(data_json) == "" do return
 	root, ok := jsonx.parse_body(data_json, context.temp_allocator)
 	if !ok do return
-	obj, is_obj := root.(json.Object)
+	top, is_obj := root.(json.Object)
 	if !is_obj do return
-	acp_fault_data_read(obj, &out)
-	if nested, has := obj["error"].(json.Object); has do acp_fault_data_read(nested, &out)
+	nested, has_nested := top["error"].(json.Object)
+
+	specific_keys := [?]string{"errorKind", "codexErrorInfo", "error_type", "errorType", "api_error", "api_error_type"}
+	generic_keys := [?]string{"type", "code"}
+	if has_nested do out.error_type = acp_fault_data_type(nested, specific_keys[:])
+	if out.error_type == "" do out.error_type = acp_fault_data_type(top, specific_keys[:])
+	if out.error_type == "" && has_nested do out.error_type = acp_fault_data_type(nested, generic_keys[:])
+	if out.error_type == "" do out.error_type = acp_fault_data_type(top, generic_keys[:])
+
+	acp_fault_data_read_numbers(top, &out)
+	if has_nested do acp_fault_data_read_numbers(nested, &out)
 	return
 }
 
+// acp_fault_data_type is the first usable string under keys (a codexErrorInfo
+// variant object yields its variant name); "" when none. Envelope
+// discriminators ("error", "result") are not error types.
 @(private = "file")
-acp_fault_data_read :: proc(obj: json.Object, out: ^Acp_Fault_Data) {
-	type_keys := [?]string{"errorKind", "codexErrorInfo", "error_type", "errorType", "type", "code"}
+acp_fault_data_type :: proc(obj: json.Object, keys: []string) -> string {
+	for key in keys {
+		#partial switch v in obj[key] {
+		case json.String:
+			if v != "" && v != "error" && v != "result" do return v
+		case json.Object:
+			// codexErrorInfo variants with a payload: {"httpConnectionFailed": {...}}
+			for k in v do return k
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+acp_fault_data_read_numbers :: proc(obj: json.Object, out: ^Acp_Fault_Data) {
 	status_keys := [?]string{"status", "httpStatus", "statusCode", "httpStatusCode", "api_error_status"}
 	ms_keys := [?]string{"retry_after_ms", "retryAfterMs"}
 	sec_keys := [?]string{"retry_after", "retryAfter", "retryAfterSeconds", "retry_after_seconds"}
-	for key in type_keys {
-		if out.error_type != "" do break
-		#partial switch v in obj[key] {
-		case json.String:
-			out.error_type = v
-		case json.Object:
-			// codexErrorInfo variants with a payload: {"httpConnectionFailed": {...}}
-			for k in v { out.error_type = k; break }
-		}
-	}
 	for key in status_keys {
 		if out.http_status != 0 do break
 		if n, has := json_number_i64(obj[key]); has && n >= 100 && n <= 599 do out.http_status = int(n)
