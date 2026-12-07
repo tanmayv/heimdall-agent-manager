@@ -238,36 +238,47 @@ fn parse_rule(v: &Value) -> Option<PtyFaultRule> {
 /// At startup the whole screen belongs to the CLI, so a pattern may sit
 /// anywhere (plain substring, as in the Odin matcher). At runtime the screen
 /// also holds the agent's own replies, which may quote these exact strings, so
-/// a pattern must be anchored to a CLI-owned line: see [`anchored_lines`].
+/// a pattern must start a CLI-owned line: see [`anchored_lines`].
 pub fn match_pty_fault(rules: &[PtyFaultRule], screen: &str, phase: FaultPhase) -> Option<ProviderFault> {
+    match_screen(rules, screen, phase, usize::MAX)
+}
+
+/// [`match_pty_fault`] restricted to the last `tail_lines` non-blank lines of
+/// `screen`. At runtime line ownership is still decided over the whole screen,
+/// so an agent reply whose marker line sits just above the tail keeps its
+/// continuation lines out of the match.
+fn match_screen(rules: &[PtyFaultRule], screen: &str, phase: FaultPhase, tail_lines: usize) -> Option<ProviderFault> {
     if rules.is_empty() || screen.trim().is_empty() {
         return None;
     }
-    let text = normalize(screen, false);
-    let joined = normalize(screen, true);
-    let anchored = if phase == FaultPhase::Runtime { anchored_lines(screen) } else { Vec::new() };
-    for rule in rules {
-        if !rule.applies(phase) {
-            continue;
+    let observed = |rule: &PtyFaultRule| if phase == FaultPhase::Both { rule.phase } else { phase };
+    let fault = |rule: &PtyFaultRule, retry: Option<i64>| ProviderFault {
+        kind: rule.kind,
+        scope: rule.scope,
+        phase: observed(rule),
+        reason_code: rule.reason_code.clone(),
+        retry_after_ms: retry.unwrap_or(rule.default_cooldown_ms),
+    };
+    if phase == FaultPhase::Runtime {
+        let anchored = anchored_lines(screen, tail_lines);
+        for rule in rules.iter().filter(|r| r.applies(phase)) {
+            // The retry hint is read from the anchored line (and its wrap)
+            // only, never from agent text elsewhere on the screen.
+            let hit = anchored.iter().find(|line| rule.patterns.iter().any(|p| line.starts_with(p.as_str())));
+            if let Some(line) = hit {
+                return Some(fault(rule, retry_after_from_text(line)));
+            }
         }
-        let hit = if phase == FaultPhase::Runtime {
-            rule.patterns.iter().any(|p| anchored.iter().any(|line| line.starts_with(p.as_str())))
-        } else {
-            rule.patterns.iter().any(|p| text.contains(p.as_str()) || joined.contains(p.as_str()))
-        };
-        if hit {
-            let retry = retry_after_from_text(&text).unwrap_or(rule.default_cooldown_ms);
-            let observed = if phase == FaultPhase::Both { rule.phase } else { phase };
-            return Some(ProviderFault {
-                kind: rule.kind,
-                scope: rule.scope,
-                phase: observed,
-                reason_code: rule.reason_code.clone(),
-                retry_after_ms: retry,
-            });
-        }
+        return None;
     }
-    None
+    let tail = screen_tail(screen, tail_lines);
+    let text = normalize(&tail, false);
+    let joined = normalize(&tail, true);
+    let rule = rules
+        .iter()
+        .filter(|r| r.applies(phase))
+        .find(|r| r.patterns.iter().any(|p| text.contains(p.as_str()) || joined.contains(p.as_str())))?;
+    Some(fault(rule, retry_after_from_text(&text)))
 }
 
 /// Leading glyphs CLIs draw before their own status/error lines: claude's
@@ -290,32 +301,83 @@ fn is_agent_output_marker(c: char) -> bool {
     matches!(c, '●' | '⏺' | '•')
 }
 
-/// Runtime anchor candidates: for each line of `screen` that is not agent
-/// output, the normalized line after its leading chrome glyphs and an optional
-/// short `<label> error:` / `warning:` prefix (pi prints `Codex error: The
-/// usage limit has been reached`). Each candidate also comes joined with the
-/// next line (with and without a space), so a pattern the terminal wrapped
-/// still matches, but only from the start of a CLI-owned line.
-pub fn anchored_lines(screen: &str) -> Vec<String> {
-    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
+/// Who drew a screen line, as far as the runtime anchor is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineOwner {
+    Blank,
+    /// Part of an agent-output block: never anchors.
+    Agent,
+    /// May be the CLI's own status/error line: an anchor candidate.
+    Cli,
+}
+
+/// Classify every line of `screen` (blank lines included, in order).
+///
+/// An agent-output block runs from a `●`/`⏺`/`•` line through the indented
+/// and blank lines after it (a fenced code block, a wrapped paragraph, a
+/// list), and ends at the first line that starts with CLI chrome (`⎿`, `■`,
+/// box drawing, ...) or is not indented. Indented lines at the very top of the
+/// screen, before any such boundary, are treated the same way: their marker
+/// line has scrolled off and their owner is unknown.
+fn line_owners(lines: &[&str]) -> Vec<LineOwner> {
+    let mut in_block = true;
+    lines
+        .iter()
+        .map(|raw| {
+            let clean = crate::detect::strip_ansi(raw);
+            let body = clean.trim_start();
+            if body.is_empty() {
+                return LineOwner::Blank;
+            }
+            if body.starts_with(is_agent_output_marker) {
+                in_block = true;
+                return LineOwner::Agent;
+            }
+            let indented = body.len() < clean.len();
+            let chrome = body.starts_with(|c: char| is_cli_chrome(c) && !c.is_whitespace());
+            if chrome || !indented {
+                in_block = false;
+            }
+            if in_block {
+                LineOwner::Agent
+            } else {
+                LineOwner::Cli
+            }
+        })
+        .collect()
+}
+
+/// Runtime anchor candidates from the last `tail_lines` non-blank lines of
+/// `screen`: for each CLI-owned line (see [`line_owners`]; ownership is decided
+/// over the whole screen), the normalized line after its leading chrome glyphs
+/// and an optional short `<label> error:` / `warning:` prefix (pi prints
+/// `Codex error: The usage limit has been reached`). The line alone comes
+/// first, then joined with the next non-blank line (with and without a space),
+/// so a pattern the terminal wrapped still matches, but only from the start of
+/// a CLI-owned line.
+pub fn anchored_lines(screen: &str, tail_lines: usize) -> Vec<String> {
+    let all: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let owners = line_owners(&all);
+    let lines: Vec<(&str, LineOwner)> =
+        all.iter().copied().zip(owners).filter(|(_, owner)| *owner != LineOwner::Blank).collect();
+    let start = lines.len().saturating_sub(tail_lines);
     let mut out = Vec::new();
-    for (i, raw) in lines.iter().enumerate() {
-        let clean = crate::detect::strip_ansi(raw);
-        let body = clean.trim_start_matches(|c: char| c.is_whitespace());
-        if body.starts_with(is_agent_output_marker) {
+    for (i, (raw, owner)) in lines.iter().enumerate().skip(start) {
+        if *owner != LineOwner::Cli {
             continue;
         }
-        let body = body.trim_start_matches(is_cli_chrome);
+        let clean = crate::detect::strip_ansi(raw);
+        let body = clean.trim_start_matches(is_cli_chrome);
         if body.is_empty() {
             continue;
         }
         let line = strip_error_label(&normalize(body, false)).to_string();
-        if let Some(next) = lines.get(i + 1) {
-            let next = normalize(&crate::detect::strip_ansi(next), false);
+        let next = lines.get(i + 1).map(|(next, _)| normalize(&crate::detect::strip_ansi(next), false));
+        out.push(line.clone());
+        if let Some(next) = next {
             out.push(format!("{line} {next}"));
             out.push(format!("{line}{next}"));
         }
-        out.push(line);
     }
     out
 }
@@ -443,9 +505,9 @@ pub const RUNTIME_DEBOUNCE_CAPTURES: u32 = 2;
 /// strings while working:
 ///   * only `runtime`/`both` rules apply (the generic defaults are startup-only);
 ///   * only the screen tail ([`RUNTIME_TAIL_LINES`]) is read, and a pattern
-///     must start a CLI-owned line there ([`anchored_lines`]): lines starting
-///     with an agent-output marker are skipped and text quoted mid-line never
-///     counts;
+///     must start a CLI-owned line there ([`anchored_lines`]): every line of an
+///     agent-output block (marker line, indented code block or wrapped
+///     paragraph after it) is skipped and text quoted mid-line never counts;
 ///   * the same rule must match on [`RUNTIME_DEBOUNCE_CAPTURES`] consecutive
 ///     captures (text streaming past the tail never reports);
 ///   * it latches after the first report: at most one fault per run.
@@ -486,8 +548,7 @@ impl RuntimeFaultMatcher {
         if !self.is_active() {
             return None;
         }
-        let tail = screen_tail(screen, RUNTIME_TAIL_LINES);
-        let Some(fault) = match_pty_fault(&self.rules, &tail, FaultPhase::Runtime) else {
+        let Some(fault) = match_screen(&self.rules, screen, FaultPhase::Runtime, RUNTIME_TAIL_LINES) else {
             self.candidate = None;
             self.seen = 0;
             return None;
@@ -537,7 +598,7 @@ pub fn classify_exit(
     } else {
         FaultPhase::Runtime
     };
-    match_pty_fault(rules, &screen_tail(final_screen, EXIT_TAIL_LINES), phase)
+    match_screen(rules, final_screen, phase, EXIT_TAIL_LINES)
 }
 
 #[cfg(test)]
@@ -732,6 +793,67 @@ pub(crate) mod tests {
             }
         }
         assert!(m.is_active());
+    }
+
+    #[test]
+    fn runtime_ignores_every_line_of_an_agent_output_block() {
+        // Review round 3: the indented lines that continue an agent reply are
+        // agent output too, not only the line carrying the marker.
+        let code_block = "● The probe printed:\n\n  You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)\n\n\
+                          ╭───╮\n│ > │\n╰───╯\n  ? for shortcuts\n";
+        let wrapped = "● I checked the secondary profile and the CLI answered with\n  Usage limit reached, so I stopped there.\n\n\
+                       ╭───╮\n│ > │\n╰───╯\n";
+        // codex renders its replies with `•` and the same 2-space indent.
+        let codex = "• Ran the probe; it printed\n\n  You've hit your usage limit. Try again later.\n\n› \n";
+        // The marker line scrolled above the 8-line tail, its block did not.
+        let mut long_reply = String::from("● Here is the full output:\n\n");
+        for i in 0..6 {
+            long_reply.push_str(&format!("  step {i} ok\n"));
+        }
+        long_reply.push_str("  You've hit your weekly limit · resets 10:30pm\n  Usage limit reached\n\n╭───╮\n│ > │\n╰───╯\n");
+        // The marker line scrolled off the screen entirely: indented lines at
+        // the top have no known owner and never anchor.
+        let orphan = "  You've hit your weekly limit · resets 10:30pm\n  more of the reply\n\n╭───╮\n│ > │\n╰───╯\n";
+        for screen in [code_block, wrapped, codex, long_reply.as_str(), orphan] {
+            let mut m = RuntimeFaultMatcher::new(&claude_rules());
+            for _ in 0..4 {
+                assert!(m.observe(screen).is_none(), "must not report: {screen}");
+            }
+            assert!(m.is_active());
+        }
+        // The block ends at CLI chrome or a non-indented line: the CLI's own
+        // lines right after an agent reply still report.
+        let after_tool = "● Bash(claude -p hi)\n  ⎿  You've hit your weekly limit · resets 10:30pm\n\n╭───╮\n│ > │\n╰───╯\n";
+        let after_reply = "● Working on it\n  still working\nUsage limit reached · resets 5pm\n";
+        let footer = "● Done.\n  All good.\n\n╭───╮\n│ > │\n╰───╯\n  Usage limit reached · resets 5pm\n";
+        let codex_error = "• Working\n  on it\n\n■ You\u{2019}ve hit your usage limit. Try again later.\n";
+        for screen in [after_tool, after_reply, footer, codex_error] {
+            let rules = if screen.starts_with('•') {
+                parse_fault_rules(
+                    r#"{"fault_rules":[{"kind":"quota_exhausted","scope":"profile","phase":"both","reason_code":"codex_usage_limit","patterns":["You've hit your usage limit"]}]}"#,
+                )
+            } else {
+                claude_rules()
+            };
+            let mut m = RuntimeFaultMatcher::new(&rules);
+            assert!(m.observe(screen).is_none());
+            let f = m.observe(screen).unwrap_or_else(|| panic!("must report: {screen}"));
+            assert_eq!(f.kind, FaultKind::QuotaExhausted);
+        }
+    }
+
+    #[test]
+    fn runtime_retry_hint_comes_only_from_the_anchored_line() {
+        let rules = claude_rules();
+        // Agent text elsewhere on the screen mentions a retry delay.
+        let screen = "● I will retry in 5s if it fails.\n  ⎿  You've hit your weekly limit · resets 10:30pm\n\n╭───╮\n│ > │\n╰───╯\n";
+        let f = match_pty_fault(&rules, screen, FaultPhase::Runtime).unwrap();
+        assert_eq!(f.retry_after_ms, 15 * MINUTE_MS, "agent text must not set the retry hint");
+        // A hint on the CLI line itself, or on its wrapped continuation, counts.
+        let own = "  ⎿  Usage limit reached · resets in 2h\n";
+        assert_eq!(match_pty_fault(&rules, own, FaultPhase::Runtime).unwrap().retry_after_ms, 2 * HOUR_MS);
+        let wrap = "  ⎿  You've hit your weekly\n  limit · resets in 3h\n";
+        assert_eq!(match_pty_fault(&rules, wrap, FaultPhase::Runtime).unwrap().retry_after_ms, 3 * HOUR_MS);
     }
 
     #[test]
