@@ -155,10 +155,10 @@ test('Live Fleet: stale previews, conflict preservation, duplicate/lost Apply, r
     // asynchronously; wait for both bridges rather than one fixed 150ms tick.
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await settle();
-      if (get('home-fleet-apply-b1') && /Could not load settings/.test(get('home-widget-fleet').textContent || '')) break;
+      if (get('home-fleet-apply-b1') && !/Unavailable bridge/.test(get('home-widget-fleet').textContent || '')) break;
     }
     assert.match(get('home-widget-fleet').textContent!, /First bridge/);
-    assert.match(get('home-widget-fleet').textContent!, /Could not load settings/);
+    assert.doesNotMatch(get('home-widget-fleet').textContent!, /Unavailable bridge|Could not load settings/, 'a bridge that fails to load is left out');
     assert.equal(countCalls('/agents'), 1, 'all bridges share the owner identity query');
     assert.equal((get('home-fleet-apply-b1') as HTMLButtonElement).disabled, true);
     assert.match(get('home-fleet-scope-b1').textContent!, /Checking/);
