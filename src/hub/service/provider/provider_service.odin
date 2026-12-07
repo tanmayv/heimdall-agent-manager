@@ -373,6 +373,17 @@ list_bridge_providers :: proc(service: ^Provider_Service, bridge_id: string) -> 
  settings,seterr:=iface.bridge_provider_setting_list(service.repo,bridge_id)
  if seterr.code!=.None do return nil,seterr
  defer domain.bridge_provider_settings_destroy(settings)
+ // The bridge's capabilities decide the catalog-default ACP fallback below;
+ // a service without a bridge repository shows the selection only.
+ bridge: domain.Bridge
+ has_bridge:=false
+ if service.bridges!=nil {
+  found_bridge: bool
+  berr: domain.Domain_Error
+  bridge,found_bridge,berr=iface.bridge_get_bridge(service.bridges,bridge_id)
+  has_bridge=found_bridge && berr.code==.None
+ }
+ defer domain.bridge_destroy(&bridge)
  views:=make([dynamic]Bridge_Provider_View)
  for p in identities {
   entry,found,eerr:=iface.provider_catalog_get(service.repo,p.provider)
@@ -401,13 +412,20 @@ list_bridge_providers :: proc(service: ^Provider_Service, bridge_id: string) -> 
   }
   v.enabled=v.enabled && p.enabled && p.state!="missing"
   for setting in settings do if setting.provider==p.provider && domain.profile_effective_id(setting.provider,setting.profile_id)==p.profile_id {v.transport=strings.clone(setting.transport);break}
-  // The selection only (launches add the live ACP readiness gate), with the
-  // entry and setting this loop already loaded: same precedence as
-  // resolve_runtime_transport, no extra reads per profile.
-  effective,terr:=runtime_transport_select(entry,v.transport,"")
-  v.effective_transport=strings.clone(effective if terr.code==.None else "")
   for status in statuses do if status.provider==p.provider && domain.profile_effective_id(status.provider,status.profile_id)==p.provider {v.acp_adapter_json=strings.clone(status.acp_adapter_json);v.acp_adapter_received_at=strings.clone(status.acp_adapter_received_at);break}
   for status in statuses do if p.profile_id!=p.provider && status.provider==p.provider && domain.profile_effective_id(status.provider,status.profile_id)==p.profile_id {v.profile_acp_adapter_json=strings.clone(status.acp_adapter_json);break}
+  // The selection, with the entry, setting and reports this loop already
+  // loaded: same precedence as resolve_runtime_transport, no extra reads per
+  // profile. Launches add the live ACP readiness gate; only the catalog-default
+  // PTY fallback (REQ-ACP-DEF-4) is mirrored here, when the bridge is known,
+  // so the view shows the transport a launch would get.
+  effective,source,terr:=runtime_transport_select_source(entry,v.transport,"","")
+  if terr.code==.None && effective=="acp" && has_bridge {
+   // Bridge support is checked before any report is read.
+   verdict,_:=classify_acp_profile_availability(entry.provider,entry.acp_recipe_json,bridge.capabilities_json,v.acp_adapter_json,p.profile_id,v.profile_acp_adapter_json)
+   if runtime_transport_default_falls_back(entry,source,verdict) do effective="pty"
+  }
+  v.effective_transport=strings.clone(effective if terr.code==.None else "")
   observation,oerr:=effective_model_observation(service.repo,bridge_id,&v.catalog,p.profile_id)
   if oerr.code!=.None {bridge_provider_view_destroy(v);bridge_provider_views_destroy(views);return nil,oerr}
   v.models_source=strings.clone(observation.models_source if observation.has_snapshot else "static_fallback")

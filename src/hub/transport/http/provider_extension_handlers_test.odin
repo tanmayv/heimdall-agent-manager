@@ -687,6 +687,9 @@ test_extension_update_fresh_discovery_restart_recovery_and_dedup :: proc(t: ^tes
 	testing.expect_value(t, f.sink_rec.count, 1)
 	// Recreate the service projection: opt-in and work survive a Hub restart.
 	replacement := provider_service.new_provider_service(&f.pr_repo)
+	// As wired in the app: the bridge decides whether the catalog-default ACP
+	// falls back to PTY (and so whether PTY extension hooks apply).
+	replacement.bridges = &f.br_repo
 	f.bh.providers = &replacement
 	f.ph.providers = &replacement
 	extension_test_restart(t, f, id)
@@ -1401,7 +1404,8 @@ test_provider_transport_http_presence_validation_and_atomic_updates :: proc(t:^t
   if view.profile_id!="work" do continue
   custom_found=true
   testing.expect_value(t,view.transport,"")
-  testing.expect_value(t,view.effective_transport,"pty")
+  // The catalog default is ACP (provider_groups_003) and ACP is ready here.
+  testing.expect_value(t,view.effective_transport,"acp")
   testing.expect_value(t,view.acp_adapter_json,ready)
  }
  testing.expect(t,custom_found)

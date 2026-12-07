@@ -65,7 +65,9 @@ test_codex_catalog_upgrade_preserves_pty_profiles_and_snapshot :: proc(t: ^testi
  head_derived,head_derived_err:=provider.catalog_etag(&service);defer delete(head_derived)
  testing.expect(t,head_stored_err.code==.None && head_derived_err.code==.None && head_stored==head_derived)
  head,head_found,_:=iface.provider_catalog_get(&repo,"codex");defer domain.provider_catalog_entry_destroy(head)
- testing.expect(t,head_found && head.transports_json==`["pty","acp"]` && head.default_transport=="pty")
+ // provider_groups_003 later makes ACP codex's catalog default (REQ-ACP-DEF-1);
+ // the saved profile settings and the instance's transport are kept (below).
+ testing.expect(t,head_found && head.transports_json==`["pty","acp"]` && head.default_transport=="acp")
  // The agent repository reads columns added after 234, so check the running
  // instance kept its transport on the fully migrated schema.
  agent_impl:Agent_Repo_SQLite
@@ -93,7 +95,8 @@ c2_copilot_catalog_upgrade_preserves_profiles_defaults_and_hash :: proc(t: ^test
  testing.expect(t,exec(&conn,"INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('c2','owner','','');"))
  testing.expect(t,exec(&conn,"INSERT INTO bridge_provider_profiles(bridge_id,profile_id,provider,state,enabled) VALUES('c2','work','copilot','ok',1);"))
  testing.expect(t,exec(&conn,"INSERT INTO bridge_provider_settings(bridge_id,profile_id,provider,enabled,updated_at,transport) VALUES('c2','copilot','copilot',1,'',NULL),('c2','work','copilot',0,'',NULL);"))
- migrated,err=run_migrations(&conn)
+ // Stop before provider_groups_003, which changes the catalog default later.
+ migrated,err=run_migrations(&conn,stop_before="provider_groups_003_acp_default.sql")
  if !testing.expect(t,migrated,err.message) do return
  entry, exists, entry_err := iface.provider_catalog_get(&repo,"copilot")
  testing.expect(t,exists && entry_err.code==.None)
@@ -114,9 +117,14 @@ c2_copilot_catalog_upgrade_preserves_profiles_defaults_and_hash :: proc(t: ^test
  // The stored/runtime-derived equality above remains valid across releases.
  pi,pi_found,_:=iface.provider_catalog_get(&repo,"pi");defer domain.provider_catalog_entry_destroy(pi)
  testing.expect(t,pi_found && pi.transports_json==`["pty"]`)
- // Replaying the migration ledger is idempotent.
+ // The rest of the ledger applies; ACP becomes copilot's default and the
+ // profiles' unset transports stay unset.
  migrated,err=run_migrations(&conn)
  testing.expect(t,migrated,err.message)
+ head,head_found,_:=iface.provider_catalog_get(&repo,"copilot");defer domain.provider_catalog_entry_destroy(head)
+ testing.expect(t,head_found && head.default_transport=="acp")
+ head_settings,_:=iface.bridge_provider_setting_list(&repo,"c2");defer domain.bridge_provider_settings_destroy(head_settings)
+ for setting in head_settings do testing.expect(t,setting.transport=="")
 }
 
 @(test)
@@ -179,7 +187,7 @@ test_transport_catalog_constraints_and_pin :: proc(t:^testing.T) {
  testing.expect(t,found,err.message)
  defer domain.provider_catalog_entry_destroy(entry)
  testing.expect_value(t,entry.transports_json,`["pty","acp"]`)
- testing.expect_value(t,entry.default_transport,"pty")
+ testing.expect_value(t,entry.default_transport,"acp") // provider_groups_003
  testing.expect(t,contracts.acp_recipe_valid(entry.acp_recipe_json))
  testing.expect(t,strings.contains(entry.acp_recipe_json,`"adapter_version":"0.108.0"`))
  for sql in ([]string{
@@ -382,7 +390,7 @@ test_copilot_catalog_recipe_drops_forced_auto_update :: proc(t: ^testing.T) {
  testing.expect(t, strings.contains(before.acp_recipe_json, `"COPILOT_AUTO_UPDATE":"false"`), "revision 1 recipe before the migration")
  testing.expect(t, exec(&conn, "INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('r2','owner','','');"))
  testing.expect(t, exec(&conn, "INSERT INTO bridge_provider_settings(bridge_id,profile_id,provider,enabled,updated_at,transport) VALUES('r2','copilot','copilot',1,'','acp');"))
- migrated, err = run_migrations(&conn)
+ migrated, err = run_migrations(&conn, stop_before="provider_groups_003_acp_default.sql")
  if !testing.expect(t, migrated, err.message) do return
  entry, exists, entry_err := iface.provider_catalog_get(&repo, "copilot")
  if !testing.expect(t, exists && entry_err.code == .None) do return
@@ -399,7 +407,7 @@ test_copilot_catalog_recipe_drops_forced_auto_update :: proc(t: ^testing.T) {
  testing.expectf(t, stored_err.code == .None && derived_err.code == .None && stored == derived, "stored %s derived %s", stored, derived)
 }
 
-// 338 only adds the opt-in ACP transport: PTY stays the default, every other
+// 347 only adds the opt-in ACP transport: PTY stays the default, every other
 // catalog field and model is unchanged, and saved settings and running
 // instances keep their transport.
 @(test)
@@ -418,7 +426,10 @@ test_antigravity_catalog_adds_acp_and_keeps_pty_default :: proc(t: ^testing.T) {
  testing.expect(t,exec(&conn,"INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('agy_upgrade','owner','','');"))
  testing.expect(t,exec(&conn,"INSERT INTO bridge_provider_settings(bridge_id,profile_id,provider,enabled,updated_at,transport) VALUES('agy_upgrade','antigravity','antigravity',1,'','pty');"))
  testing.expect(t,exec(&conn,"INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,provider,runtime_status,runtime_transport,created_at,updated_at) VALUES('agy_existing','owner','agent','agy_upgrade','antigravity','running','pty','','');"))
- migrated,err=run_migrations(&conn)
+ // Stop right after 347: later release migrations bump extension.min_version
+ // (348+) and provider_groups_003 makes ACP the default, so only this window
+ // isolates what 347 changed.
+ migrated,err=run_migrations(&conn,stop_before="348_extension_version_sync_0_5_134.sql")
  if !testing.expect(t,migrated,err.message) do return
  entry, exists, entry_err := iface.provider_catalog_get(&repo,"antigravity")
  if !testing.expect(t,exists && entry_err.code==.None) do return
@@ -442,11 +453,21 @@ test_antigravity_catalog_adds_acp_and_keeps_pty_default :: proc(t: ^testing.T) {
  embedded:=migration_sql("347_antigravity_acp_transport.sql","");defer delete(embedded)
  disk:=migration_sql("347_antigravity_acp_transport.sql","src/hub/repository/sqlite/migrations");defer delete(disk)
  testing.expect_value(t,embedded,disk)
+ migrated,err=run_migrations(&conn)
+ testing.expect(t,migrated,err.message)
+ // The agent repository reads columns added later (and by post-loop
+ // upgrades), so the instance is read on the fully migrated schema.
  agent_impl:Agent_Repo_SQLite
  agents:=new_agent_repository(&agent_impl,&conn)
- inst,inst_found,inst_err:=iface.agent_get_instance(&agents,"agy_existing")
- defer domain.agent_instance_destroy(&inst)
- testing.expect(t,inst_found && inst_err.code==.None && inst.runtime_transport=="pty")
+ // At the head ACP is the default; the explicit PTY setting and the running
+ // instance's transport are untouched (REQ-ACP-DEF-2).
+ head,head_found,_:=iface.provider_catalog_get(&repo,"antigravity");defer domain.provider_catalog_entry_destroy(head)
+ testing.expect(t,head_found && head.default_transport=="acp")
+ head_settings,_:=iface.bridge_provider_setting_list(&repo,"agy_upgrade");defer domain.bridge_provider_settings_destroy(head_settings)
+ testing.expect(t,len(head_settings)==1 && head_settings[0].transport=="pty")
+ head_inst,head_inst_found,head_inst_err:=iface.agent_get_instance(&agents,"agy_existing");defer domain.agent_instance_destroy(&head_inst)
+ testing.expect(t,head_inst_found && head_inst_err.code==.None && head_inst.runtime_transport=="pty")
+ // Replaying the migration ledger is idempotent.
  migrated,err=run_migrations(&conn)
  testing.expect(t,migrated,err.message)
 }
