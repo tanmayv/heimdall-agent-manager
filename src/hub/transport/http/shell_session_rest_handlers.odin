@@ -118,14 +118,6 @@ write_shell_session_json :: proc(b: ^strings.Builder, s: domain.Shell_Session, r
 	strings.write_string(b, ",\"preview_url\":\"")
 	write_handler_json_string(b, preview_url)
 	strings.write_string(b, "\"")
-	if s.background {
-		strings.write_string(b, ",\"background\":true")
-	} else {
-		strings.write_string(b, ",\"background\":false")
-	}
-	strings.write_string(b, ",\"conversation_id\":\"")
-	write_handler_json_string(b, s.conversation_id)
-	strings.write_string(b, "\"")
 	// REQ-SHELL-10 work item 3. Both are DERIVED, never stored — see
 	// shell_session_status_unknown. `status_unknown` is the one a client should render;
 	// `bridge_online` is the raw fact it is derived from, reported so the UI can say
@@ -183,9 +175,7 @@ shell_session_create_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		project_id        = json_string(req.body, "project_id"),
 		chain_id          = json_string(req.body, "chain_id"),
 		agent_instance_id = json_string(req.body, "agent_instance_id"),
-		conversation_id   = json_string(req.body, "conversation_id"),
 		server_port       = json_int(req.body, "server_port", 0),
-		background        = json_bool(req.body, "background"),
 		enc_spec          = json_string(req.body, "enc_spec"),
 		session_id        = json_string(req.body, "session_id"),
 	}
@@ -197,46 +187,12 @@ shell_session_create_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		delete(input.project_id)
 		delete(input.chain_id)
 		delete(input.agent_instance_id)
-		delete(input.conversation_id)
 		delete(input.enc_spec)
 		delete(input.session_id)
 	}
 
 	session, created, err := shell_session_svc.shell_session_create(h.shell_sessions, auth_ctx, input)
 	if !created do return respond_error(err, req.request_id)
-
-	b := strings.builder_make()
-	strings.write_string(&b, "{\"ok\":true,\"session\":")
-	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
-	strings.write_string(&b, "}")
-	body := strings.to_string(b)
-	return respond_success(body, req.request_id, auth_ctx_server_time(req))
-}
-
-// POST /api/v1/shells/{session_id}/background
-//
-// Converts a LIVE FOREGROUND run to a background one (REQ-SHELL-2 §3): the
-// blocked caller is released with the session id, and the run starts notifying on
-// completion. One-way — a run already background, or already terminal, is a 409
-// rather than a silent success, so a double-click cannot release a second waiter.
-//
-// Deliberately open to BOTH a user and an agent. The user is the one REQ-SHELL-6
-// builds the control for, and an agent that decides mid-flight it no longer wants
-// to block is asking for exactly the same transition. Ownership is what limits it:
-// the service resolves the session owner-scoped, so nobody can background another
-// owner's run.
-shell_session_background_handler :: proc(ctx: rawptr, req: Request) -> Response {
-	h := (^Shell_Session_Rest_Handlers)(ctx)
-	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
-	if !ok do return auth_resp
-
-	session_id := path_part(req.path, 4)
-	if session_id == "" {
-		return respond_error(domain.domain_error(.Validation_Failed, "session_id is required"), req.request_id)
-	}
-
-	session, done, err := shell_session_svc.shell_session_set_background(h.shell_sessions, auth_ctx, session_id)
-	if !done do return respond_error(err, req.request_id)
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"session\":")
@@ -309,8 +265,8 @@ shell_session_list_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	// Each scope-column filter also narrows by kind, per the domain's per-kind
 	// scope rules — the repository applies that, not this handler (REQ-SHELL-1 §5).
-	// agent_instance_id is here because it is kind=run's scope key; without it a
-	// run has no filter that names its own scope.
+	// agent_instance_id is accepted for compatibility; no kind is scoped by agent
+	// instance any more (agent runs live on the Bridge), so it matches nothing.
 	filter := iface.Shell_Session_List_Filter{
 		bridge_id         = query_value(req.query, "bridge_id"),
 		project_id        = query_value(req.query, "project_id"),

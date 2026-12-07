@@ -1,4 +1,4 @@
-// Behavioral tests for shell_session_service create, restart, backgrounding, caps, port conflict, and start failure.
+// Behavioral tests for shell_session_service create, restart, caps, port conflict, and start failure.
 #+private file
 package shell_session
 
@@ -186,21 +186,6 @@ test_shell_session_create_rejects_a_kind_missing_its_scope :: proc(t: ^testing.T
 	fixture_make(&fx)
 	defer fixture_free(&fx)
 
-	// run is AGENT scoped, so a run with no agent_instance_id has no scope at all.
-	//
-	// Started BY AN AGENT WITH NO INSTANCE ID ON ITS TOKEN, deliberately: a run from
-	// a user is refused by the starter rule before scope is ever reached, and an
-	// agent whose token names an instance has that instance filled in for it. This
-	// is the one shape that still reaches the scope check, which is what is under
-	// test here.
-	_, ok, err := shell_session_create(&fx.svc, test_agent_auth(), Shell_Session_Create_Input{
-		bridge_id = "brg_1",
-		kind      = domain.Shell_Session_Kind_Run,
-		cmd       = "echo hi",
-	})
-	testing.expect(t, !ok, "a run without an agent_instance_id is rejected")
-	testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
-
 	// server is CHAIN + BRIDGE scoped.
 	_, ok2, err2 := shell_session_create(&fx.svc, test_auth(), Shell_Session_Create_Input{
 		bridge_id = "brg_1",
@@ -249,18 +234,10 @@ test_shell_session_create_accepts_each_kind_with_its_own_scope :: proc(t: ^testi
 	fixture_make(&fx)
 	defer fixture_free(&fx)
 
-	// Each of the three, scoped per the rules. The sink answers not-ok, so create
-	// returns false — what is asserted here is that it got PAST validation, which
-	// the write count shows.
-	// Each kind is presented by a starter allowed to start it (REQ-SHELL-2 §1):
-	// run by an agent, shell by a user, server by either.
-	_, _, run_err := shell_session_create(&fx.svc, test_agent_auth("inst_1"), Shell_Session_Create_Input{
-		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Run,
-		cmd = "echo hi", agent_instance_id = "inst_1",
-	})
-	testing.expect(t, run_err.code != .Validation_Failed, "an agent-scoped run passes validation")
-	testing.expect(t, run_err.code != .Forbidden, "an agent may start a run")
-
+	// Each user-startable kind, scoped per the rules. The sink answers not-ok, so
+	// create returns false — what is asserted here is that it got PAST validation,
+	// which the send count shows. Each kind is presented by a starter allowed to
+	// start it (REQ-SHELL-2 §1): shell by a user, server by either.
 	_, _, shell_err := shell_session_create(&fx.svc, test_auth(), Shell_Session_Create_Input{
 		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Shell, cmd = "zsh",
 	})
@@ -272,7 +249,7 @@ test_shell_session_create_accepts_each_kind_with_its_own_scope :: proc(t: ^testi
 	})
 	testing.expect(t, server_err.code != .Validation_Failed, "a chain+bridge-scoped server passes validation")
 
-	testing.expect_value(t, fx.sink.sends, 3)
+	testing.expect_value(t, fx.sink.sends, 2)
 }
 
 // --- §1: the retired vocabulary is gone, not aliased -------------------------
@@ -283,7 +260,9 @@ test_shell_session_create_rejects_retired_kind_spellings :: proc(t: ^testing.T) 
 	fixture_make(&fx)
 	defer fixture_free(&fx)
 
-	for retired in ([]string{"command", "interactive", "agent"}) {
+	// "run" joined the retired spellings when agent command runs moved to the
+	// Bridge-owned agent_run store: the Hub no longer creates run sessions at all.
+	for retired in ([]string{"command", "interactive", "agent", "run"}) {
 		_, ok, err := shell_session_create(&fx.svc, test_auth(), Shell_Session_Create_Input{
 			bridge_id = "brg_1",
 			kind      = retired,
@@ -295,17 +274,8 @@ test_shell_session_create_rejects_retired_kind_spellings :: proc(t: ^testing.T) 
 	testing.expect_value(t, fx.f.writes, 0)
 }
 
-// An omitted kind defaults to `shell`, and never to a retired spelling.
-//
-// CHANGED BY REQ-SHELL-2 (N3). It used to default to `run`, which no user can
-// legitimately start: scope validation then refused with "agent_instance_id is
-// required for kind run", telling a plain REST caller about an agent field it had
-// never mentioned, for a kind it could never have meant. `shell` is the kind a
-// person opening a session means, and is what ham-ctl has always defaulted to.
-//
-// It cannot break a caller that worked before, because every existing caller
-// sends an explicit kind — so nothing is silently re-pointed at a different kind
-// by this default, it only replaces a guaranteed error with a useful one.
+// An omitted kind defaults to `shell`, the kind a person opening a session means,
+// and never to a retired spelling.
 @(test)
 test_shell_session_create_defaults_kind_to_shell :: proc(t: ^testing.T) {
 	fx: Fixture
@@ -319,8 +289,8 @@ test_shell_session_create_defaults_kind_to_shell :: proc(t: ^testing.T) {
 	testing.expect_value(t, fx.f.last.kind, domain.Shell_Session_Kind_Shell)
 }
 
-// The other half of N3: an AGENT that omits kind gets a refusal naming the kinds
-// it can actually start, rather than the old scope error about a column.
+// An AGENT that omits kind gets a refusal naming who may start a shell, rather
+// than a scope error about a column.
 @(test)
 test_shell_session_create_agent_omitting_kind_is_told_what_it_may_start :: proc(t: ^testing.T) {
 	fx: Fixture
@@ -529,28 +499,26 @@ agent_auth :: proc(inst := "inst_a") -> contracts.Auth_Context {
 	return contracts.Auth_Context{kind = .Instance_Token, user_id = "owner_a", agent_instance_id = inst}
 }
 
-// --- §1 / AC5: run is agent-only, enforced in the service --------------------
+// --- §1: run is no longer a shell session kind ---------------------------
 
-// AC5. A USER-authenticated caller attempting to create a kind=run session is
-// rejected. Asserted at the SERVICE, deliberately: the requirement is that this
-// is enforced at the API rather than only in the UI, and the service is the layer
-// every transport goes through — a check that lived only in the REST handler
-// would be bypassed by the next caller added.
+// Agent command runs moved to the Bridge-owned agent_run store, so the Hub refuses
+// kind=run outright, for an agent as well as a user, before anything is written or
+// dispatched.
 @(test)
-test_req2_a_user_cannot_start_a_run :: proc(t: ^testing.T) {
+test_req2_run_is_no_longer_a_shell_session_kind :: proc(t: ^testing.T) {
 	fx: Fx2
 	fx2_make(&fx)
 	defer fx2_free(&fx)
 
-	_, ok, err := shell_session_create(&fx.svc, user_auth(), Shell_Session_Create_Input{
-		bridge_id         = "brg_1",
-		kind              = domain.Shell_Session_Kind_Run,
-		cmd               = "echo hi",
-		agent_instance_id = "inst_a",
-	})
-	testing.expect(t, !ok, "a user may not start a run")
-	testing.expect_value(t, err.code, domain.Error_Code.Forbidden)
-	// Refused means nothing was written and the bridge was never asked to spawn.
+	for auth in ([]contracts.Auth_Context{agent_auth(), user_auth()}) {
+		_, ok, err := shell_session_create(&fx.svc, auth, Shell_Session_Create_Input{
+			bridge_id = "brg_1",
+			kind      = "run",
+			cmd       = "echo hi",
+		})
+		testing.expect(t, !ok, "kind=run is refused")
+		testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
+	}
 	testing.expect_value(t, fx.r.writes, 0)
 	testing.expect_value(t, len(fx.sink.bodies), 0)
 }
@@ -589,23 +557,6 @@ test_req2_a_server_may_be_started_by_either :: proc(t: ^testing.T) {
 		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Server, cmd = "serve", chain_id = "chain_1",
 	})
 	testing.expect(t, agent_err.code != .Forbidden, "and so may an agent")
-}
-
-// An agent's run is attributed from its TOKEN, not from the body, so a run cannot
-// be pinned on a different agent instance by asking.
-@(test)
-test_req2_a_run_is_attributed_from_the_token :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-
-	_, _, _ = shell_session_create(&fx.svc, agent_auth("inst_real"), Shell_Session_Create_Input{
-		bridge_id         = "brg_1",
-		kind              = domain.Shell_Session_Kind_Run,
-		cmd               = "echo hi",
-		agent_instance_id = "inst_someone_else",
-	})
-	testing.expect_value(t, fx.r.last.agent_instance_id, "inst_real")
 }
 
 // --- §10 / AC13: port conflicts ---------------------------------------------
@@ -685,30 +636,6 @@ test_req2_no_port_is_never_a_conflict :: proc(t: ^testing.T) {
 
 // --- §11 / AC14: caps --------------------------------------------------------
 
-// AC14, runs. The cap is PER AGENT, which is the scope a run already has — the
-// scope column the count narrows on is read from the domain rather than named
-// here, so the cap cannot drift from the scope rule.
-@(test)
-test_req2_run_cap_is_per_agent :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	fx.r.live_count = domain.SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT
-
-	_, ok, err := shell_session_create(&fx.svc, agent_auth("inst_busy"), Shell_Session_Create_Input{
-		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Run, cmd = "echo hi",
-	})
-	testing.expect(t, !ok, "an over-cap run is refused")
-	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
-	testing.expect(t, strings.contains(err.message, "agent instance"), "the refusal names the scope the cap applies to")
-	testing.expect_value(t, fx.r.writes, 0)
-
-	// It counted LIVE sessions of this kind, narrowed by the agent column.
-	testing.expect_value(t, fx.r.count_kind, domain.Shell_Session_Kind_Run)
-	testing.expect_value(t, fx.r.count_column, "agent_instance_id")
-	testing.expect_value(t, fx.r.count_value, "inst_busy")
-}
-
 // AC14, servers. Per CHAIN, again following that kind's own scope.
 @(test)
 test_req2_server_cap_is_per_chain :: proc(t: ^testing.T) {
@@ -734,12 +661,12 @@ test_req2_just_under_the_cap_is_allowed :: proc(t: ^testing.T) {
 	fx: Fx2
 	fx2_make(&fx)
 	defer fx2_free(&fx)
-	fx.r.live_count = domain.SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT - 1
+	fx.r.live_count = domain.SHELL_SESSION_MAX_LIVE_SERVERS_PER_CHAIN - 1
 
 	_, _, err := shell_session_create(&fx.svc, agent_auth("inst_a"), Shell_Session_Create_Input{
-		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Run, cmd = "echo hi",
+		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Server, cmd = "serve", chain_id = "chain_1",
 	})
-	testing.expect(t, err.code != .Conflict, "the last run under the cap is allowed")
+	testing.expect(t, err.code != .Conflict, "the last server under the cap is allowed")
 }
 
 // A `shell` has no cap: it is opened by a person, one at a time, and there is no
@@ -755,129 +682,6 @@ test_req2_a_shell_has_no_cap :: proc(t: ^testing.T) {
 		bridge_id = "brg_1", kind = domain.Shell_Session_Kind_Shell, cmd = "zsh",
 	})
 	testing.expect(t, err.code != .Conflict, "an interactive shell is not capped")
-}
-
-// --- §3 / AC3: the conversion, hub half --------------------------------------
-
-@(private = "file")
-seed_live_run :: proc(fx: ^Fx2, session_id := "sh_run_1", agent := "inst_a", background := false) {
-	fx.r.stored = domain.Shell_Session{
-		session_id        = session_id,
-		owner_user_id     = "owner_a",
-		bridge_id         = "brg_1",
-		agent_instance_id = agent,
-		kind              = domain.Shell_Session_Kind_Run,
-		cmd               = "sleep 60",
-		status            = domain.Shell_Session_Status_Running,
-		background        = background,
-	}
-	fx.r.has_stored = true
-	fx.r.writes = 0
-}
-
-// AC3, hub half: the conversion writes the row and asks the bridge to release the
-// blocked caller. The bridge half (the caller actually being released with the
-// session id) is asserted in the bridge suite.
-@(test)
-test_req2_background_conversion_persists_then_signals :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx)
-
-	session, ok, err := shell_session_set_background(&fx.svc, user_auth(), "sh_run_1")
-	testing.expect(t, ok, "a live foreground run can be backgrounded")
-	testing.expect_value(t, err.code, domain.Error_Code.None)
-	testing.expect(t, session.background, "the returned session is background")
-	testing.expect_value(t, fx.r.writes, 1)
-	testing.expect(t, fx.r.last.background, "and the ROW says so, so it survives a bridge restart")
-
-	// The row is written BEFORE the bridge is told, so a bridge that never gets the
-	// command still leaves a run the hub correctly calls background.
-	sync.mutex_lock(&fx.sink.mu)
-	defer sync.mutex_unlock(&fx.sink.mu)
-	testing.expect_value(t, len(fx.sink.bodies), 1)
-	testing.expect(t, strings.contains(fx.sink.bodies[0], "shell_background"), "the bridge is asked to convert")
-	testing.expect(t, strings.contains(fx.sink.bodies[0], "sh_run_1"), "naming the session")
-}
-
-// ONE-WAY. A run already background is refused, so a double-click cannot release
-// a second waiter or re-arm a notification.
-@(test)
-test_req2_background_conversion_is_one_way :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx, background = true)
-
-	_, ok, err := shell_session_set_background(&fx.svc, user_auth(), "sh_run_1")
-	testing.expect(t, !ok, "a run already in the background is not converted again")
-	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
-	testing.expect_value(t, fx.r.writes, 0)
-}
-
-// Only a RUN has a foreground form, so only a run can be backgrounded.
-@(test)
-test_req2_only_a_run_can_be_backgrounded :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx)
-	fx.r.stored.kind = domain.Shell_Session_Kind_Server
-
-	_, ok, err := shell_session_set_background(&fx.svc, user_auth(), "sh_run_1")
-	testing.expect(t, !ok, "a server has no foreground form to convert from")
-	testing.expect_value(t, err.code, domain.Error_Code.Conflict)
-}
-
-// --- §9 / AC12: a foreground run whose agent goes unreachable ----------------
-
-// AC12. The run must not stay a live untracked FOREGROUND run. It is CONVERTED,
-// not killed — see shell_session_background_runs_for_agent for why: the signals
-// that trigger this include a bridge-wide disconnect on which the agent processes
-// are usually alive, so killing would destroy in-flight work on a transient blip.
-@(test)
-test_req2_unreachable_agent_backgrounds_its_foreground_runs :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx, "sh_run_1", "inst_gone")
-	append(&fx.r.listed, fx.r.stored)
-
-	converted := shell_session_background_runs_for_agent(&fx.svc, "owner_a", "inst_gone")
-	testing.expect_value(t, converted, 1)
-	testing.expect(t, fx.r.last.background, "the stranded foreground run is now background")
-	// Converted, NOT killed: it is still running, so it stays addressable, killable,
-	// reapable and capped, and it now notifies on completion.
-	testing.expect_value(t, fx.r.last.status, domain.Shell_Session_Status_Running)
-}
-
-// A run that is ALREADY background is left alone, so the returned count means
-// "runs actually rescued" rather than counting no-ops.
-@(test)
-test_req2_unreachable_agent_skips_already_background_runs :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx, "sh_run_1", "inst_gone", background = true)
-	append(&fx.r.listed, fx.r.stored)
-
-	testing.expect_value(t, shell_session_background_runs_for_agent(&fx.svc, "owner_a", "inst_gone"), 0)
-	testing.expect_value(t, fx.r.writes, 0)
-}
-
-// Another agent's runs are untouched: the hook is scoped to the instance that
-// actually went away.
-@(test)
-test_req2_unreachable_agent_does_not_touch_other_agents_runs :: proc(t: ^testing.T) {
-	fx: Fx2
-	fx2_make(&fx)
-	defer fx2_free(&fx)
-	seed_live_run(&fx, "sh_run_1", "inst_healthy")
-	append(&fx.r.listed, fx.r.stored)
-
-	testing.expect_value(t, shell_session_background_runs_for_agent(&fx.svc, "owner_a", "inst_gone"), 0)
-	testing.expect_value(t, fx.r.writes, 0)
 }
 
 // --- Consolidated from shell_session_req16_test.odin ---
@@ -1179,8 +983,8 @@ fx24_free :: proc(fx: ^Fx24) {
 }
 
 // seed installs a LIVE session of `kind` owned by owner_a, as the thing to restart.
-// agent_instance_id is set for a run because that is how a real run row looks; the
-// gate must not depend on it, which is the point of AC2 — the user owns this row.
+// agent_instance_id is set for a legacy run row because that is how such a row
+// looks; the gate must not depend on it.
 @(private = "file")
 fx24_seed :: proc(fx: ^Fx24, kind: string) {
 	fx.r.stored = domain.Shell_Session{
@@ -1190,7 +994,7 @@ fx24_seed :: proc(fx: ^Fx24, kind: string) {
 		kind              = kind,
 		status            = domain.Shell_Session_Status_Running,
 		run_seq           = 0,
-		agent_instance_id = "inst_a" if kind == domain.Shell_Session_Kind_Run else "",
+		agent_instance_id = "inst_a" if kind == LEGACY_RUN_KIND else "",
 	}
 	fx.r.has = true
 	fx.r.writes = 0
@@ -1206,53 +1010,34 @@ agent24 :: proc(inst := "inst_a") -> contracts.Auth_Context {
 	return contracts.Auth_Context{kind = .Instance_Token, user_id = "owner_a", agent_instance_id = inst}
 }
 
-// --- AC2: a user may not restart a run, and nothing is spawned ---------------
+// --- a legacy run row is not restartable, and nothing is spawned ------------
 
-// THE DEFECT ITSELF. Note what makes it reachable: the row is owned by owner_a and
-// the caller IS owner_a, so ownership — the only check restart used to perform —
-// passes. The refusal has to come from the starter rule or not at all.
+// LEGACY_RUN_KIND is the kind the Hub wrote for agent command runs before they moved
+// to the Bridge-owned agent_run store. Such rows can still exist in a database.
+@(private = "file")
+LEGACY_RUN_KIND :: "run"
+
+// A legacy kind=run row no longer names a kind, so it fails closed for EVERY
+// caller: the row's owner (the user) and the agent that once started it. Ownership
+// passes in both cases; the refusal comes from the starter rule. A refusal that
+// still delivered shell_restart would respawn a process the API claimed to refuse.
 @(test)
-test_req24_a_user_cannot_restart_a_run :: proc(t: ^testing.T) {
-	fx: Fx24
-	fx24_make(&fx)
-	defer fx24_free(&fx)
-	fx24_seed(&fx, domain.Shell_Session_Kind_Run)
+test_req24_a_legacy_run_row_cannot_be_restarted :: proc(t: ^testing.T) {
+	for auth in ([]contracts.Auth_Context{user24(), agent24()}) {
+		fx: Fx24
+		fx24_make(&fx)
+		defer fx24_free(&fx)
+		fx24_seed(&fx, LEGACY_RUN_KIND)
 
-	_, ok, err := shell_session_restart(&fx.svc, user24(), "sh_1")
+		_, ok, err := shell_session_restart(&fx.svc, auth, "sh_1")
 
-	testing.expect(t, !ok, "a user may not restart an agent-only run")
-	testing.expect_value(t, err.code, domain.Error_Code.Forbidden)
-
-	// AC2's second half, asserted explicitly: a refusal that still delivered
-	// shell_restart to the bridge would be WORSE than the bug being fixed — the
-	// process would respawn while the API claimed it had refused.
-	testing.expect_value(t, len(fx.sink.bodies), 0)
-	// And nothing was persisted, so run_seq did not move either.
-	testing.expect_value(t, fx.r.writes, 0)
-	testing.expect_value(t, fx.r.stored.run_seq, 0)
-}
-
-// --- AC3: an agent restarting its OWN run still works -----------------------
-
-// The over-correction guard, and the reason the fix is a STARTER check rather than
-// a ban on restarting runs: re-running is the agent's call.
-@(test)
-test_req24_an_agent_may_restart_its_own_run :: proc(t: ^testing.T) {
-	fx: Fx24
-	fx24_make(&fx)
-	defer fx24_free(&fx)
-	fx24_seed(&fx, domain.Shell_Session_Kind_Run)
-
-	session, ok, err := shell_session_restart(&fx.svc, agent24(), "sh_1")
-
-	testing.expect(t, ok, "an agent may restart its own run")
-	testing.expect_value(t, err.code, domain.Error_Code.None)
-	// It really respawned: the bridge was asked, and the new run was adopted.
-	testing.expect_value(t, len(fx.sink.bodies), 1)
-	testing.expect(t, strings.contains(fx.sink.bodies[0], "\"type\":\"shell_restart\""), "the bridge was sent shell_restart")
-	testing.expect_value(t, session.run_seq, 1)
-	testing.expect_value(t, fx.r.stored.run_seq, 1)
-	testing.expect_value(t, session.pid, 4242)
+		testing.expect(t, !ok, "a legacy run row is not restartable")
+		testing.expect_value(t, err.code, domain.Error_Code.Forbidden)
+		testing.expect_value(t, len(fx.sink.bodies), 0)
+		// Nothing was persisted, so run_seq did not move either.
+		testing.expect_value(t, fx.r.writes, 0)
+		testing.expect_value(t, fx.r.stored.run_seq, 0)
+	}
 }
 
 // --- AC4: user restart of shell and server is UNAFFECTED --------------------
@@ -1374,12 +1159,11 @@ test_req25_started_event_omits_empty_chain_id :: proc(t: ^testing.T) {
 	)
 }
 
-// The event is emitted for ALL THREE KINDS, not runs only: the transcript marker is
-// runs-only because it is conversation content, but this is a cache invalidation and a
-// `shell` must reach the session list as promptly as a run reaches the thread.
+// The event is emitted for EVERY KIND: it is a cache invalidation, and every kind must
+// reach the session list as promptly as the others.
 @(test)
-test_req25_started_event_is_not_run_only :: proc(t: ^testing.T) {
-	for kind in ([]string{"run", "shell", "server"}) {
+test_req25_started_event_covers_every_kind :: proc(t: ^testing.T) {
+	for kind in ([]string{"shell", "server", "app"}) {
 		evt := _shell_session_started_event_json("sh_4", kind, "running", "")
 		defer delete(evt)
 		testing.expect(
@@ -1474,8 +1258,8 @@ test_shell_plan_create_paid_override_and_unconfigured_allowed :: proc(t: ^testin
 }
 
 @(test)
-test_shell_plan_agent_create_run_and_serve_bypass_lookup :: proc(t: ^testing.T) {
-	for kind in ([]string{domain.Shell_Session_Kind_Run, domain.Shell_Session_Kind_Server}) {
+test_shell_plan_agent_create_serve_bypasses_lookup :: proc(t: ^testing.T) {
+	for kind in ([]string{domain.Shell_Session_Kind_Server}) {
 		fx: Fx24
 		fx24_make(&fx)
 		defer fx24_free(&fx)
@@ -1521,8 +1305,8 @@ test_shell_plan_restart_downgrade_refuses_without_mutating_live_session :: proc(
 }
 
 @(test)
-test_shell_plan_agent_restart_run_and_serve_bypass_lookup :: proc(t: ^testing.T) {
-	for kind in ([]string{domain.Shell_Session_Kind_Run, domain.Shell_Session_Kind_Server}) {
+test_shell_plan_agent_restart_serve_bypasses_lookup :: proc(t: ^testing.T) {
+	for kind in ([]string{domain.Shell_Session_Kind_Server}) {
 		fx: Fx24
 		fx24_make(&fx)
 		defer fx24_free(&fx)

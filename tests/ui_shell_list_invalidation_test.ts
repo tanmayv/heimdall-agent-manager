@@ -22,7 +22,7 @@ import { makeVaultStore, installFetchCapture, installWindowShim } from './helper
 const baseline = process.env.DEDUP_BASELINE === '1';
 const TERMINAL = new Set(['exited', 'killed', 'failed']);
 const SCOPED_KINDS: Record<string, string[]> = {
-  bridge_id: ['server', 'shell'], chain_id: ['server', 'shell'], agent_instance_id: ['run'],
+  bridge_id: ['server', 'shell'], chain_id: ['server', 'shell'],
 };
 
 type Row = { session_id: string; kind: string; status: string; bridge_id: string; project_id: string; chain_id: string; agent_instance_id: string };
@@ -61,7 +61,6 @@ test('GET /shells per shell lifecycle with the standard mounted set', async () =
   const mounted = [
     { status: 'live', limit: 200 },
     { chainId: 'chain1', status: 'live' },
-    { agentInstanceId: 'inst1', limit: 50 },
   ] as const;
   const shellGets = () => net.requests.filter((r) => r.method === 'GET' && r.url.includes('/shells')).length;
 
@@ -83,7 +82,7 @@ test('GET /shells per shell lifecycle with the standard mounted set', async () =
     for (const arg of mounted) {
       const data = shellsApi.endpoints.listShells.select(arg as any)(store.getState())?.data;
       const url = '/shells?' + new URLSearchParams(Object.entries({
-        chain_id: (arg as any).chainId, agent_instance_id: (arg as any).agentInstanceId, status: (arg as any).status, limit: (arg as any).limit,
+        chain_id: (arg as any).chainId, status: (arg as any).status, limit: (arg as any).limit,
       }).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)])).toString();
       assert.deepEqual(data?.sessions?.map((s: any) => `${s.session_id}:${s.status}`),
         hubList(rows, url).map((s) => `${s.session_id}:${s.status}`), `${label}: ${JSON.stringify(arg)} is current`);
@@ -101,27 +100,17 @@ test('GET /shells per shell lifecycle with the standard mounted set', async () =
       { apply: () => { row.status = 'exited'; }, frame: { type: 'shell_session_exited', status: 'exited', exit_code: 0 } },
     ];
   }
-  const run = (id: string, agent: string): Row => ({ session_id: id, kind: 'run', status: 'starting', bridge_id: 'b1', project_id: '', chain_id: '', agent_instance_id: agent });
-
+  // Agent runs are Bridge-owned agent_run records with no Hub row or user-bus frame,
+  // so the remaining Hub sessions are servers and terminals.
   try {
-    // This conversation's agent: status bar + run list are affected; the chain list can
-    // never hold a run.
-    const own = run('sh_own', 'inst1');
-    await scenario('own-agent run, frames spaced', own, runLifecycle(own), false, { before: 9, after: 6 });
-    // Another agent's run: after the started frame the row is cached in the status bar,
-    // so the running/exited frames know its agent and skip this conversation's run list.
-    const other = run('sh_other', 'inst2');
-    await scenario('other-agent run, frames spaced', other, runLifecycle(other), false, { before: 9, after: 4 });
-    // A short run whose three frames land inside one burst window.
-    const fast = run('sh_fast', 'inst1');
-    await scenario('own-agent run, one burst', fast, runLifecycle(fast), true, { before: 6, after: 3 });
-    // A chain server: chain list + status bar, never an agent's run list.
+    // A chain server: the chain list and the unfiltered live list.
     const server: Row = { session_id: 'sh_srv', kind: 'server', status: 'starting', bridge_id: 'b1', project_id: '', chain_id: 'chain1', agent_instance_id: '' };
-    await scenario('chain server, frames spaced', server, runLifecycle(server), false, { before: 9, after: 6 });
+    await scenario('chain server, frames spaced', server, runLifecycle(server), false, { before: 6, after: 6 });
     // Unknown session (e.g. a refused start, nothing cached): every list, as before.
-    await scenario('unknown session exit', run('sh_unknown', 'inst9'), [
+    const unknown: Row = { session_id: 'sh_unknown', kind: 'shell', status: 'starting', bridge_id: 'b1', project_id: '', chain_id: '', agent_instance_id: '' };
+    await scenario('unknown session exit', unknown, [
       { apply: () => {}, frame: { type: 'shell_session_exited', status: 'failed' } },
-    ], false, { before: 3, after: 3 });
+    ], false, { before: 2, after: 2 });
   } finally {
     store.dispatch(heimdallApi.util.resetApiState());
   }

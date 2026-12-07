@@ -91,15 +91,14 @@ test_live_provider_shell_and_legacy_endpoint_write_zero_db_messages :: proc(t: ^
 	shell_impl: sqlite.Shell_Session_Repo_SQLite
 	shell_repo := sqlite.new_shell_session_repository(&shell_impl, &conn)
 	fail_start := false
-	shell := shell_service.new_shell_session_service(repo = &shell_repo, ids = &ids, clock = &clock, content = &content,
+	shell := shell_service.new_shell_session_service(repo = &shell_repo, ids = &ids, clock = &clock,
 		bridge_command_sink = project_service.Bridge_Command_Sink{ctx = &fail_start, send_runtime_command_wait = live_http_start})
 	defer shell_service.shell_session_service_free(&shell)
 	shell.live_agents = &agents
-	input := shell_service.Shell_Session_Create_Input{bridge_id = inst.bridge_id, kind = "run", cmd = "echo hi"}
+	input := shell_service.Shell_Session_Create_Input{bridge_id = inst.bridge_id, kind = "server", cmd = "echo hi", chain_id = "chain_live"}
 	row, run_ok, run_err := shell_service.shell_session_create(&shell, token_auth, input)
 	testing.expect(t, run_ok, run_err.message)
 	if run_ok {
-		_, _, _ = shell_service.shell_session_set_background(&shell, token_auth, row.session_id)
 		testing.expect(t, shell_service.shell_session_handle_exited(&shell, row.session_id, inst.bridge_id, "exited", 0, true))
 	}
 	fail_start = true

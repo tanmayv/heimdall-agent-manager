@@ -44,10 +44,10 @@ FIRST_FRAME_BUCKETS := [?]f64{0.05, 0.1, 0.25, 0.5, 1, 2, 5}
 // table (plan 3.8: DB-backed collectors are cached 60 s).
 SHELL_SESSIONS_CACHE_TTL :: 60 * time.Second
 
-// SHELL_SESSIONS_COLLECT_MAX_BRIDGES caps the per-scrape row set, mirroring the
-// reaper's REAPER_LIVE_BRIDGE_IDS_MAX intent: a runaway backstop, not pagination.
-SHELL_SESSIONS_COLLECT_MAX_BRIDGES :: 1024
-SHELL_SESSIONS_COLLECT_MAX_ROWS :: 1024
+// SHELL_SESSIONS_COLLECT_MAX_GROUPS caps the per-scrape (bridge_id, status) groups,
+// mirroring the reaper's REAPER_LIVE_BRIDGE_IDS_MAX intent: a runaway backstop, not
+// pagination.
+SHELL_SESSIONS_COLLECT_MAX_GROUPS :: 4096
 
 // The collector reads the live service through this pointer, NOT a captured ctx:
 // tests build and destroy many services per process, and a collector holding a
@@ -238,29 +238,21 @@ shell_sessions_cache_refresh_locked :: proc(c: ^Shell_Sessions_Cache, svc: ^Shel
 	c.for_svc = svc
 	c.fetched_at = time.tick_now()
 	repo := svc.repo
-	if repo == nil || repo.list_live_bridge_ids == nil || repo.list_live_by_bridge == nil do return
+	if repo == nil || repo.count_live_by_bridge_status == nil do return
 
-	ids, ids_err := iface.shell_session_list_live_bridge_ids(repo, SHELL_SESSIONS_COLLECT_MAX_BRIDGES)
-	defer {
-		for id in ids do delete(id)
-		delete(ids)
-	}
-	if ids_err.code != .None do return
-	for id in ids {
-		rows, err := iface.shell_session_list_live_by_bridge(repo, id, SHELL_SESSIONS_COLLECT_MAX_ROWS)
-		if err.code != .None {
-			domain.shell_sessions_destroy(rows)
-			continue
+	// ONE aggregate query (GROUP BY bridge_id, status), not a bridge listing followed
+	// by a full row listing per bridge. Statuses outside the fixed label set collapse
+	// into "other", so two raw groups can land in one series and are summed here.
+	groups, err := iface.shell_session_count_live_by_bridge_status(repo, SHELL_SESSIONS_COLLECT_MAX_GROUPS)
+	defer iface.shell_session_live_counts_destroy(groups)
+	if err.code != .None do return
+	for g in groups {
+		state := shell_session_state_enum(g.status)
+		found := false
+		for &sc in c.counts {
+			if sc.bridge_id == g.bridge_id && sc.state == state { sc.count += g.count; found = true; break }
 		}
-		for s in rows {
-			state := shell_session_state_enum(s.status)
-			found := false
-			for &sc in c.counts {
-				if sc.bridge_id == id && sc.state == state { sc.count += 1; found = true; break }
-			}
-			if !found do append(&c.counts, Shell_Session_Count{bridge_id = strings.clone(id, a), state = state, count = 1})
-		}
-		domain.shell_sessions_destroy(rows)
+		if !found do append(&c.counts, Shell_Session_Count{bridge_id = strings.clone(g.bridge_id, a), state = state, count = g.count})
 	}
 }
 

@@ -128,34 +128,6 @@ test_tool_stream_bridge_demand_baseline_batches_and_coalescing :: proc(t: ^testi
     testing.expect_value(t,len(snap["active"].(json.Array)),0)
     testing.expect_value(t,len(snap["completed_since_last"].(json.Array)),0)
 }
-@(test)
-test_live_bridge_shell_restart_and_late_exit :: proc(t: ^testing.T) {
-    sync.mutex_lock(&live_bridge_test_mu); defer sync.mutex_unlock(&live_bridge_test_mu)
-    bridge_tool_live_init(); defer live_bridge_cleanup()
-    id := "inst_live_shell"
-    bridge_runtime_mark_start_success(id)
-    row := Bridge_Shell_Session{session_id="sh_live_restart", agent_instance_id=id, kind=.Run, status=.Running, cmd="printf registered-command"}
-    bridge_tool_live_shell(row, true)
-    row.run_seq = 1
-    bridge_tool_live_shell(row, true, 0)
-    old := row; old.run_seq=0; old.status=.Exited; old.exit_code_set=true
-    bridge_tool_live_shell(old, false)
-    inst, _ := bridge_tool_live_instance(nil,id)
-    body := live.tool_live_snapshot(&bridge_tool_tracker, inst)
-    value, _ := json.parse_string(body,.JSON,true,context.temp_allocator); delete(body)
-    testing.expect_value(t,len(value.(json.Object)["active"].(json.Array)),1)
-    active := value.(json.Object)["active"].(json.Array)
-    if len(active)>0 do testing.expect_value(t,live.tool_live_text(active[0].(json.Object),"summary"),row.cmd)
-    row.status=.Killed; row.exit_code_set=true; row.exit_code=137
-    bridge_tool_live_shell(row,false)
-    body=live.tool_live_snapshot(&bridge_tool_tracker, inst)
-    testing.expect(t,strings.contains(body,`"active":[]`)); delete(body)
-    row.run_seq=2; row.status=.Running
-    bridge_tool_live_shell(row,true,1)
-    body=live.tool_live_snapshot(&bridge_tool_tracker, inst)
-    testing.expect(t,strings.contains(body,`"shell_run_seq":2`)); delete(body)
-}
-
 // Uses real frames but advances only the scheduling clock; no 60-second sleeps.
 @(test)
 test_tool_stream_bridge_active_freshness_deadlines :: proc(t: ^testing.T) {

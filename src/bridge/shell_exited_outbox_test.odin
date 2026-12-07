@@ -405,7 +405,7 @@ bridge_shell4_run_seq_round_trips_through_the_spec :: proc(t: ^testing.T) {
 
 	s := Bridge_Shell_Session{
 		session_id = "sh_spec_run",
-		kind       = .Run,
+		kind       = .Server,
 		cmd        = "sleep 1",
 		bridge_id  = "brg_1",
 		status     = .Running,

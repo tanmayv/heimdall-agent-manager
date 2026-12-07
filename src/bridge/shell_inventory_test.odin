@@ -23,7 +23,7 @@ _inv_session :: proc(m: ^Bridge_Shell_Session_Map, session_id: string, status: B
 	a := bridge_shell_session_map_allocator(m)
 	return Bridge_Shell_Session{
 		session_id    = strings.clone(session_id, a),
-		kind          = .Run,
+		kind          = .Server,
 		cmd           = strings.clone("sleep 600", a),
 		cwd           = strings.clone("/tmp", a),
 		bridge_id     = strings.clone("brg_inv", a),
@@ -99,14 +99,13 @@ test_inventory_entry_carries_the_adoptable_columns :: proc(t: ^testing.T) {
 
 	for needle in ([]string{
 		"\"session_id\":\"sh_1\"",
-		"\"kind\":\"run\"",
+		"\"kind\":\"server\"",
 		"\"status\":\"running\"",
 		"\"owner_user_id\":\"owner_a\"",
-		"\"agent_instance_id\":\"inst_a\"", // kind=run is AGENT scoped — its scope KEY
+		"\"agent_instance_id\":\"inst_a\"",
 		"\"pid\":4242",
 		"\"run_seq\":7",
 		"\"started_at\":\"2026-09-28T09:00:00Z\"",
-		"\"background\":false",
 	}) {
 		testing.expectf(t, strings.contains(frame, needle), "the frame must carry %s", needle)
 	}

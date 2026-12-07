@@ -411,20 +411,10 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.cards.accept":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "cards", "accept")}
 
-	// ---- shell sessions -------------------------------------------------------
-	// agent.shell.wait is LOCAL, unlike every other agent.shell.* verb, which is a
-	// REST call relayed to the hub. It has to be: it is the block that makes a
-	// FOREGROUND run foreground, and the hub transport cannot carry a call that
-	// lasts as long as the run (see shell_run_wait.odin). The bridge that owns the
-	// process is the only party that can park on it without a hub round trip or a
-	// poller.
-	case "agent.shell.wait":
-		return Bridge_Agent_Route{kind = .Local, local_op = "shell.wait"}
-
 	// ---- Bridge-owned agent runs (agent_run.odin) ------------------------------
 	// All LOCAL: a run on this bridge is started, waited on, read, listed and
-	// killed with no Hub call at all. A run id names its bridge, so a run on
-	// another bridge is refused here until the Hub relay exists (Phase 3).
+	// killed with no Hub call at all. A run id names its bridge; a run on another
+	// bridge goes through the Hub relay (agent_run_remote.odin).
 	case "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill":
 		return Bridge_Agent_Route{kind = .Local, local_op = method[len("agent."):]}
 
@@ -512,8 +502,6 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     // cards
 	     "agent.cards.create", "agent.cards.list", "agent.cards.show",
 	     "agent.cards.discard", "agent.cards.accept",
-	     // shell sessions (bridge-local block on a hub-created run)
-	     "agent.shell.wait",
 	     // Bridge-owned agent runs (bridge-local)
 	     "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill",
 	     // vault commands (bridge-local)
@@ -636,7 +624,6 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 		strings.write_string(&b, "]}")
 		return bridge_local_response_data(request_id, strings.to_string(b))
 	}
-	if op == "shell.wait" do return bridge_shell_wait_rpc(request_id, params, rec)
 	if strings.has_prefix(op, "run.") do return agent_run_rpc(request_id, op, params, rec)
 	if op == "recall" do return bridge_agent_recall_rpc(request_id, params, rec, fetch, timing)
 	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec, fetch, timing)

@@ -2,152 +2,27 @@ package main
 
 // Shared bridge-side shell-session state and output helpers.
 //
-// WHAT THIS FILE IS, now that it is not what its old name said. It used to be
-// src/bridge/shell_cmd.odin, the home of the `agent.shell_cmd.exec` /
-// `agent.shell_cmd.read` RPCs and the direct-child run path behind them.
-// REQ-SHELL-7 DELETED that surface outright — the CLI group, the two RPCs, the
-// hub's /agent-actions/shell-cmd/{report,list} routes and the whole shell_jobs
-// stack they reported into. What survived is everything the REPLACEMENT path calls,
-// which turned out to be over half the file, so the file was renamed rather than
-// deleted:
+// What lives here: the process-wide session map shared by every session kind
+// (shell, server, app), the expanded data dir, output truncation and paging
+// (bridge_shell_tail / _page), where a session's captured stdout lives
+// (bridge_shell_output_dir / _path, under REQ-SHELL-8's retention window), and the
+// bridge_shell_test_* seams used across the bridge shell suites.
 //
-//   * bridge_shell_session_map        — the one process-wide session map, shared by
-//                                      every kind (run, shell, server).
-//   * bridge_shell_run_wait_response  — the foreground block behind
-//                                      `agent.shell.wait`, i.e. `ham-ctl shell run`.
-//   * bridge_shell_data_dir           — the expanded data dir, owned by the caller.
-//   * bridge_shell_tail / _page       — output truncation and paging, called by the
-//                                      hub-driven log handler and the wait response.
-//   * bridge_shell_output_dir / _path — where a session's captured stdout lives.
-//   * bridge_shell_write_session_json — the session result shape.
-//   * the bridge_shell_test_* seams   — used across the bridge shell suites.
-//
-// WHERE A RUN IS SPAWNED NOW: bridge_hub_handle_shell_start
-// (src/bridge/hub_runtime_client.odin), through the pty-host daemon, for all three
-// kinds. `ham-ctl shell run` reaches it by creating the session on the hub
-// (POST /api/v1/bridges/{id}/shells) and then blocking on agent.shell.wait; there is
-// no bridge-local exec RPC any more.
-//
-// THE RULES THE DELETED PATH USED TO CARRY, and who carries them now:
-//   * capturing stdout = the child's stdout+stderr are redirected into
-//     <data_dir>/shell_sessions/<session_id>.out at spawn time and that file is
-//     streamed on demand. UNCHANGED — pty-host is handed the same tee path
-//     (bridge_shell_output_path), under REQ-SHELL-8's retention window. Output is
-//     never stored in the hub.
-//   * backgrounding is EXPLICIT. The caller asks with `--bg`, or converts a live run
-//     from the UI; there is no duration at which a foreground run silently becomes
-//     something else. The 15s BRIDGE_SHELL_ASYNC_THRESHOLD rule was deleted by
-//     REQ-SHELL-2 and is not coming back.
-//   * ONLY a background run notifies. That decision now lives in the HUB
-//     (REQ-SHELL-5 §1, shell_session_service.odin -> _shell_session_notify_run_finished)
-//     rather than in a bridge-side reaper, because the hub is the side that owns a
-//     session's background flag and the agent's conversation.
+// Agent one-shot runs (`ham-ctl shell run`) are NOT sessions any more: they are
+// bridge-owned agent_run records (agent_run.odin). The Hub kind=run path, its
+// agent.shell.wait block (shell_run_wait.odin) and the run-only response shape
+// were removed once agent_run took over every run.
 
 import "core:strings"
 import "core:time"
 
-// Hard cap for a run measured from spawn; exceeded -> SIGKILL the process group +
-// status failed/killed. It bounds the PROCESS, not any call waiting on it, so a
-// dropped waiter neither extends nor shortens it, and it applies equally to a
-// foreground and a background run.
-//
-// It does NOT apply to kind=server sessions. A server is long-running by
-// definition — capping it at 30 minutes would kill every dev server half an hour
-// in. That is enforced by ARMING the watchdog for kind=Run only rather than by
-// exempting servers: see bridge_shell_run_cap_start (src/bridge/shell_run_wait.odin),
-// which is where the cap moved when the direct-child reaper that used to hold it was
-// deleted, and whose arming decision is asserted directly in shell_run_wait_test.odin.
-BRIDGE_SHELL_HARD_TIMEOUT :: 30 * time.Minute
 // Output truncation: > THRESHOLD lines -> keep only the last KEEP lines.
 BRIDGE_SHELL_TAIL_THRESHOLD :: 200
 BRIDGE_SHELL_TAIL_KEEP :: 100
 
-// Package-level session map. EVERY kind registers here — run, shell and server
+// Package-level session map. EVERY kind registers here — shell, server and app
 // alike — and it is the bridge's only in-memory session state.
 bridge_shell_session_map: Bridge_Shell_Session_Map
-
-// bridge_shell_run_wait_response blocks on a live run and renders the result the
-// FOREGROUND caller gets back. Reached through the agent.shell.wait local RPC, which
-// is how `ham-ctl shell run` blocks on a hub-created run.
-//
-// Three shapes come out of it, and they are distinguishable by the caller:
-//   finished      -> the full session result with exit_code and output.
-//   backgrounded  -> {background:true, session_id}, byte-identical to what a
-//                    background start returns, because that is exactly what the
-//                    run now is.
-//   timeout       -> the wait call's own ceiling elapsed. THE RUN IS UNAFFECTED
-//                    (W2/W4): it keeps running, and the id in the response is how
-//                    the caller re-reads or kills it.
-bridge_shell_run_wait_response :: proc(request_id, session_id: string, timeout_ms := BRIDGE_SHELL_WAIT_DEFAULT_MS) -> string {
-	w := bridge_shell_wait_register(session_id)
-	// Unregistered on EVERY exit path by the waiting thread itself, which is what
-	// leaves nothing behind when a caller walks away.
-	defer bridge_shell_wait_unregister(session_id, w)
-
-	outcome, _, _, _ := bridge_shell_wait_block(w, timeout_ms)
-
-	if outcome == .Backgrounded {
-		b := strings.builder_make()
-		strings.write_string(&b, "{\"exec_id\":\"")
-		bridge_local_write_json_string(&b, session_id)
-		strings.write_string(&b, "\",\"session_id\":\"")
-		bridge_local_write_json_string(&b, session_id)
-		strings.write_string(&b, "\",\"status\":\"running\",\"background\":true,\"message\":\"Run was moved to the background; you will be notified when it finishes.\"}")
-		return bridge_local_response_data(request_id, strings.to_string(b))
-	}
-
-	if outcome == .Timed_Out {
-		b := strings.builder_make()
-		strings.write_string(&b, "{\"exec_id\":\"")
-		bridge_local_write_json_string(&b, session_id)
-		strings.write_string(&b, "\",\"session_id\":\"")
-		bridge_local_write_json_string(&b, session_id)
-		strings.write_string(&b, "\",\"status\":\"running\",\"timed_out\":true,\"message\":\"Still running; the wait timed out but the run was not affected.\"}")
-		return bridge_local_response_data(request_id, strings.to_string(b))
-	}
-
-	// Terminal. Read the final record back from the map rather than trusting the
-	// values carried on the signal, so the response reflects what was actually
-	// recorded (the reaper writes status/exit_code/timing under the map lock).
-	snap, ok := bridge_shell_session_snapshot(&bridge_shell_session_map, session_id)
-	if !ok do return bridge_local_response_error(request_id, "not_found", strings.concatenate({"no shell session with id ", session_id}))
-	defer bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, snap)
-
-	// A run that has only just reached a terminal status cannot have been reclaimed
-	// (retention needs five days), so .Available is the expected state here — but it
-	// is still read through the one three-state reader rather than open-coding
-	// "missing means empty", which is the behaviour REQ-SHELL-8 removes. A zero-byte
-	// file is .Available and reports an honest empty log.
-	output_str, out_state := bridge_shell_output_read(session_id)
-	defer if out_state == .Available do delete(output_str)
-	if out_state == .Reclaimed do return bridge_local_response_error(request_id, BRIDGE_SHELL_OUTPUT_RECLAIMED_CODE, BRIDGE_SHELL_OUTPUT_RECLAIMED_MESSAGE)
-
-	// SANITISE BEFORE MEASURING AND BEFORE TAILING (REQ-SHELL-27). This is the
-	// inline output of a FOREGROUND run — the default, and the most-read output
-	// surface there is — so it carries the same PTY escapes and CRLF endings the
-	// log path does. Read-time only; the tee file keeps the raw bytes.
-	//
-	// Before tailing, for the same reason grep is stripped before matching: the
-	// 200-line threshold and the 100-line keep must count the lines a human sees
-	// (CRLF and bare-\r redraws resolved), and a tail boundary must not be able to
-	// land in the middle of an escape sequence and emit a `[0;32m` fragment.
-	//
-	// output_size_bytes is therefore the SANITISED length. The decision, since
-	// either was defensible: that field sits in the same JSON object as the output
-	// it describes, and its only consumer is whoever reads that response — grep
-	// shows no comparison against a retention or truncation threshold anywhere, so
-	// nothing depends on it matching the file on disk. A size that did not describe
-	// the text actually delivered would be a wrong answer to the only question the
-	// field is asked. Its contract is unchanged: full output vs. a truncated tail.
-	sanitized := bridge_shell_sanitize_output(output_str)
-	defer delete(sanitized)
-	output_size := len(sanitized)
-	tail, truncated := bridge_shell_tail(sanitized, BRIDGE_SHELL_TAIL_THRESHOLD, BRIDGE_SHELL_TAIL_KEEP)
-
-	b := strings.builder_make()
-	bridge_shell_write_session_json(&b, &snap, tail, truncated, output_size, true)
-	return bridge_local_response_data(request_id, strings.to_string(b))
-}
 
 // bridge_shell_data_dir resolves the expanded data dir, defaulting as everywhere
 // else in the bridge. The returned string is always owned by the caller (unlike
@@ -214,56 +89,6 @@ bridge_shell_test_reset :: proc() {
 }
 
 // ---- helpers -------------------------------------------------------------
-
-// bridge_shell_write_session_json writes the rich exec-response object for a
-// kind=Run session. exit_code and execution_time_ms are omitted while the
-// session is still running; output/truncated are included only when
-// include_output is set.
-bridge_shell_write_session_json :: proc(b: ^strings.Builder, s: ^Bridge_Shell_Session, output_tail: string, truncated: bool, output_size: int, include_output: bool) {
-	status_str := bridge_shell_session_exec_status_str(s)
-	output_path := bridge_shell_output_path(s.session_id)
-	defer delete(output_path)
-
-	strings.write_string(b, "{\"exec_id\":\"")
-	bridge_local_write_json_string(b, s.session_id)
-	// session_id is the SAME value as exec_id, emitted under both names. `exec_id` is
-	// VESTIGIAL: it was the retired exec surface's spelling, and every shell surface
-	// that remains (create, kill, log, the wait RPC) speaks session_id. It is kept
-	// rather than dropped because REQ-SHELL-7's remit is deleting the surface, not
-	// reshaping the response REQ-SHELL-2 shipped and had reviewed — removing a field
-	// is a separate, deliberate change. Nothing in src/ctl or src/ui reads it.
-	strings.write_string(b, "\",\"session_id\":\"")
-	bridge_local_write_json_string(b, s.session_id)
-	strings.write_string(b, "\",\"status\":\"")
-	bridge_local_write_json_string(b, status_str)
-	strings.write_byte(b, '"')
-	if s.status != .Running && s.status != .Starting {
-		strings.write_string(b, ",\"exit_code\":")
-		bridge_agent_write_int(b, s.exit_code)
-		if s.finished_unix_ms > 0 {
-			strings.write_string(b, ",\"execution_time_ms\":")
-			bridge_agent_write_int(b, int(s.finished_unix_ms - s.started_unix_ms))
-		}
-	}
-	strings.write_string(b, ",\"start_time\":\"")
-	bridge_local_write_json_string(b, s.started_at)
-	strings.write_string(b, "\",\"output_size_bytes\":")
-	bridge_agent_write_int(b, output_size)
-	strings.write_string(b, ",\"raw_output_location\":\"")
-	bridge_local_write_json_string(b, output_path)
-	strings.write_byte(b, '"')
-	if include_output {
-		strings.write_string(b, ",\"output\":\"")
-		bridge_local_write_json_string(b, output_tail)
-		strings.write_string(b, "\",\"truncated\":")
-		if truncated {
-			strings.write_string(b, "true")
-		} else {
-			strings.write_string(b, "false")
-		}
-	}
-	strings.write_byte(b, '}')
-}
 
 // bridge_shell_tail returns the last `keep` lines of output when it exceeds
 // `threshold` lines (truncated=true); otherwise it returns output unchanged

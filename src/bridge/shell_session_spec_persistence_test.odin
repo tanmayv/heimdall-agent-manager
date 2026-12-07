@@ -55,7 +55,6 @@ test_shell_session_spec_roundtrip_all_fields :: proc(t: ^testing.T) {
 		started_at        = "2026-10-03T10:00:00Z",
 		finished_at       = "2026-10-03T10:05:00Z",
 		shell_id          = "sh_daemon_spec",
-		background        = true,
 		pty_host          = true,
 	}
 
@@ -90,7 +89,6 @@ test_shell_session_spec_roundtrip_all_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.started_at, orig.started_at)
 	testing.expect_value(t, s.finished_at, orig.finished_at)
 	testing.expect_value(t, s.shell_id, orig.shell_id)
-	testing.expect_value(t, s.background, orig.background)
 	testing.expect_value(t, s.pty_host, orig.pty_host)
 	testing.expect_value(t, s.pty_host_provenance_known, true)
 }
@@ -110,7 +108,6 @@ test_shell_session_spec_key_order_and_whitespace_resilience :: proc(t: ^testing.
 	scrambled_json := `
 	{
 		"pty_host" :   false  ,
-		"background" :   true  ,
 		"finished_at" : "2026-10-03T12:00:00Z" ,
 		"started_at" : "2026-10-03T11:00:00Z" ,
 		"exit_code_set" :  true ,
@@ -166,7 +163,6 @@ test_shell_session_spec_key_order_and_whitespace_resilience :: proc(t: ^testing.
 	testing.expect_value(t, s.started_at, "2026-10-03T11:00:00Z")
 	testing.expect_value(t, s.finished_at, "2026-10-03T12:00:00Z")
 	testing.expect_value(t, s.shell_id, "sh_scrambled")
-	testing.expect_value(t, s.background, true)
 	testing.expect_value(t, s.pty_host, false)
 	testing.expect_value(t, s.pty_host_provenance_known, true)
 }
@@ -183,7 +179,7 @@ test_shell_session_spec_backward_compatibility :: proc(t: ^testing.T) {
 	_ = os.make_directory_all(sdir)
 
 	// Legacy spec without run_seq or pty_host keys
-	legacy_json := `{"session_id":"sh_legacy","kind":"run","cmd":"uptime","pid":555,"status":"running"}`
+	legacy_json := `{"session_id":"sh_legacy","kind":"shell","cmd":"uptime","pid":555,"status":"running"}`
 	path := strings.concatenate({sdir, "/sh_legacy.json"})
 	defer delete(path)
 	_ = os.write_entire_file(path, transmute([]byte)legacy_json)
@@ -199,7 +195,7 @@ test_shell_session_spec_backward_compatibility :: proc(t: ^testing.T) {
 
 	s := specs[0]
 	testing.expect_value(t, s.session_id, "sh_legacy")
-	testing.expect_value(t, s.kind, Bridge_Shell_Session_Kind.Run)
+	testing.expect_value(t, s.kind, Bridge_Shell_Session_Kind.Shell)
 	testing.expect_value(t, s.cmd, "uptime")
 	testing.expect_value(t, s.pid, 555)
 	testing.expect_value(t, s.status, Bridge_Shell_Session_Status.Running)
@@ -225,7 +221,7 @@ test_shell_session_spec_zero_tracking_allocator_leaks :: proc(t: ^testing.T) {
 
 	orig := Bridge_Shell_Session{
 		session_id        = "sh_leak_check",
-		kind              = .Run,
+		kind              = .Server,
 		cmd               = "echo hello",
 		cwd               = "/tmp",
 		bridge_id         = "brg_track",
@@ -254,11 +250,11 @@ test_shell_session_spec_zero_tracking_allocator_leaks :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
-// ---- REQ-PAGER-1/2/3: non-interactive pager overrides for kind=run ----------
+// ---- REQ-PAGER-1/2/3: non-interactive pager overrides for agent runs -------
 
 @(test)
 test_shell_run_env_key_values :: proc(t: ^testing.T) {
-	env := bridge_shell_child_env(.Run)
+	env := bridge_shell_child_env(true)
 	defer {
 		for kv in env {
 			delete(kv[0])
@@ -289,7 +285,7 @@ test_shell_run_env_cleanly_freed_by_spawn_request_delete :: proc(t: ^testing.T) 
 
 	{
 		req := Pty_Host_Spawn_Request{
-			env = bridge_shell_child_env(.Run),
+			env = bridge_shell_child_env(true),
 		}
 		bridge_pty_host_spawn_request_delete(req)
 	}
@@ -303,7 +299,7 @@ test_shell_run_env_cleanly_freed_by_spawn_request_delete :: proc(t: ^testing.T) 
 
 @(test)
 test_shell_env_kind_branching :: proc(t: ^testing.T) {
-	run_env := bridge_shell_child_env(.Run)
+	run_env := bridge_shell_child_env(true)
 	testing.expect(t, run_env != nil, "Run env must not be nil")
 	testing.expect_value(t, run_env[3][0], BRIDGE_BROWSER_PROFILE_ENV)
 
@@ -312,19 +308,13 @@ test_shell_env_kind_branching :: proc(t: ^testing.T) {
 	}
 	bridge_pty_host_spawn_request_delete(req_run)
 
-	shell_env := bridge_shell_child_env(.Shell)
-	testing.expect(t, shell_env[0][0] == BRIDGE_BROWSER_PROFILE_ENV, "Shell must get profile without pager defaults")
+	shell_env := bridge_shell_child_env(false)
+	testing.expect(t, shell_env[0][0] == BRIDGE_BROWSER_PROFILE_ENV, "a session (shell/server/app) gets the profile without pager defaults")
 	req_shell := Pty_Host_Spawn_Request{
 		env = shell_env,
 	}
 	bridge_pty_host_spawn_request_delete(req_shell)
 
-	server_env := bridge_shell_child_env(.Server)
-	testing.expect(t, server_env[0][0] == BRIDGE_BROWSER_PROFILE_ENV, "Server must get profile without pager defaults")
-	req_server := Pty_Host_Spawn_Request{
-		env = server_env,
-	}
-	bridge_pty_host_spawn_request_delete(req_server)
 }
 
 // ---- REQ-SHELL-16: shell error result JSON & log formatting -----------------
@@ -399,14 +389,29 @@ test_req16_error_log_line_names_the_reason_and_both_ids :: proc(t: ^testing.T) {
 
 @(test)
 test_req16_handler_rejects_a_missing_session_id :: proc(t: ^testing.T) {
-	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","command_id":"cmd_ac1a","kind":"run","cmd":"echo hi"}`)
+	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","command_id":"cmd_ac1a","kind":"shell","cmd":"echo hi"}`)
 	testing.expect(t, true, "handler returned without a connection or a daemon")
 }
 
 @(test)
 test_req16_handler_rejects_a_missing_cmd :: proc(t: ^testing.T) {
-	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","session_id":"sh_ac1b","command_id":"cmd_ac1b","kind":"run"}`)
+	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","session_id":"sh_ac1b","command_id":"cmd_ac1b","kind":"shell"}`)
 	testing.expect(t, true, "handler returned without a connection or a daemon")
+}
+
+// The retired kind=run (agent runs are agent_run records now) and every other
+// unknown spelling is reported, never coerced into a live kind.
+@(test)
+test_shell_session_kind_from_str_refuses_retired_and_unknown_kinds :: proc(t: ^testing.T) {
+	for spelling in ([]string{"run", "agent", "command", "interactive", "", "garbage"}) {
+		_, ok := bridge_shell_session_kind_from_str(spelling)
+		testing.expectf(t, !ok, "kind %q must be refused", spelling)
+	}
+	for spelling in ([]string{"shell", "server", "app"}) {
+		k, ok := bridge_shell_session_kind_from_str(spelling)
+		testing.expectf(t, ok, "kind %q must be accepted", spelling)
+		testing.expect_value(t, bridge_shell_session_kind_str(k), spelling)
+	}
 }
 
 // ---- REQ-SHELL-1 §8: authoritative started_at clock -------------------------

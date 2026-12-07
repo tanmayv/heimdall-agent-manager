@@ -104,7 +104,7 @@ test_t9_locked_shell_start_refuses_plaintext_cmd :: proc(t: ^testing.T) {
 
 	canary := fmt.tprintf("%s/t9_pwned", f.sb.dir)
 	reply := run_shell_start(t, fmt.tprintf(
-		`{{"type":"shell_start","session_id":"sh_t9_a","command_id":"cmd_t9_a","kind":"run","cmd":"touch %s","cwd":"%s"}}`,
+		`{{"type":"shell_start","session_id":"sh_t9_a","command_id":"cmd_t9_a","kind":"shell","cmd":"touch %s","cwd":"%s"}}`,
 		canary, f.sb.dir,
 	))
 	testing.expect(t, strings.contains(reply, `"cause":"vault_locked"`), fmt.tprintf("must refuse with vault_locked, got %q", reply))
@@ -134,7 +134,7 @@ test_t9_locked_shell_start_refuses_enc_spec :: proc(t: ^testing.T) {
 
 	// A plaintext cmd rides alongside: whatever happens, it must not be what runs.
 	reply := run_shell_start(t, fmt.tprintf(
-		`{{"type":"shell_start","session_id":"sh_t9_b","command_id":"cmd_t9_b","kind":"run","cmd":"touch %s","cwd":"%s","enc_spec":"%s"}}`,
+		`{{"type":"shell_start","session_id":"sh_t9_b","command_id":"cmd_t9_b","kind":"shell","cmd":"touch %s","cwd":"%s","enc_spec":"%s"}}`,
 		canary, f.sb.dir, armored,
 	))
 	testing.expect(t, strings.contains(reply, `"cause":"vault_locked"`), fmt.tprintf("must refuse with vault_locked, got %q", reply))
@@ -157,7 +157,7 @@ test_t9_not_enrolled_shell_start_refuses_plaintext :: proc(t: ^testing.T) {
 
 	canary := fmt.tprintf("%s/t9_not_enrolled", f.sb.dir)
 	reply := run_shell_start(t, fmt.tprintf(
-		`{{"type":"shell_start","session_id":"sh_t9_c","command_id":"cmd_t9_c","kind":"run","cmd":"touch %s","cwd":"%s"}}`,
+		`{{"type":"shell_start","session_id":"sh_t9_c","command_id":"cmd_t9_c","kind":"shell","cmd":"touch %s","cwd":"%s"}}`,
 		canary, f.sb.dir,
 	))
 	testing.expect(t, strings.contains(reply, `"cause":"vault_locked"`), fmt.tprintf("must refuse with vault_locked, got %q", reply))
@@ -179,7 +179,7 @@ test_t9_unlocked_shell_start_still_requires_enc_spec :: proc(t: ^testing.T) {
 
 	canary := fmt.tprintf("%s/t9_unlocked", f.sb.dir)
 	reply := run_shell_start(t, fmt.tprintf(
-		`{{"type":"shell_start","session_id":"sh_t9_d","command_id":"cmd_t9_d","kind":"run","cmd":"touch %s","cwd":"%s"}}`,
+		`{{"type":"shell_start","session_id":"sh_t9_d","command_id":"cmd_t9_d","kind":"shell","cmd":"touch %s","cwd":"%s"}}`,
 		canary, f.sb.dir,
 	))
 	testing.expect(t, strings.contains(reply, `"cause":"invalid_vault_key"`), fmt.tprintf("must refuse with invalid_vault_key, got %q", reply))
@@ -234,7 +234,7 @@ test_t9_locked_shell_restart_is_refused :: proc(t: ^testing.T) {
 	map_heap := bridge_shell_session_map_allocator(&bridge_shell_session_map)
 	sess := Bridge_Shell_Session{
 		session_id = strings.clone("sh_t9_restart", map_heap),
-		kind       = .Run,
+		kind       = .Shell,
 		cmd        = strings.clone(fmt.tprintf("touch %s", canary), map_heap),
 		cwd        = strings.clone(f.sb.dir, map_heap),
 		bridge_id  = strings.clone(f.bridge_id, map_heap),

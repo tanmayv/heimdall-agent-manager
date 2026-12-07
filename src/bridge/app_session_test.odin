@@ -405,7 +405,7 @@ test_app_session_start_rules :: proc(t: ^testing.T) {
 	defer map_destroy(&m)
 	ref := Bridge_App_Session{app_id = "app_s", env_id = "env_s", run_id = "run_r", process = "web", commit = strings.repeat("a", 40, context.temp_allocator)}
 	add_session(&m, {session_id = "sh_r", owner_user_id = "usr_s", kind = .App, status = .Running, run_seq = 2, pid = 7, server_port = 4000, app = ref})
-	add_session(&m, {session_id = "sh_run", owner_user_id = "usr_s", kind = .Run, status = .Running})
+	add_session(&m, {session_id = "sh_run", owner_user_id = "usr_s", kind = .Server, status = .Running})
 	base := App_Start{app_id = "app_s", env_id = "env_s", project_id = "prj_s", session_id = "sh_r", owner_user_id = "usr_s", run_id = "run_r", process = "web", commit = ref.commit, run_seq = 3}
 	check :: proc(t: ^testing.T, m: ^Bridge_Shell_Session_Map, s: App_Start, want_decision: App_Start_Decision, want: string, loc := #caller_location) {
 		s := s
@@ -438,7 +438,9 @@ test_app_session_start_rules :: proc(t: ^testing.T) {
 // The other commands never start, restart or re-port an app.
 @(test)
 test_app_session_other_commands_refuse :: proc(t: ^testing.T) {
-	testing.expect_value(t, bridge_shell_session_kind_from_str("app"), Bridge_Shell_Session_Kind.App)
+	app_kind, app_ok := bridge_shell_session_kind_from_str("app")
+	testing.expect(t, app_ok)
+	testing.expect_value(t, app_kind, Bridge_Shell_Session_Kind.App)
 	sync.mutex_lock(&bridge_test_config_mutex)
 	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	no_host := pty_host_test_install_no_host()

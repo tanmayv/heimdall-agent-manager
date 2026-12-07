@@ -1,14 +1,15 @@
 package domain
 
+// Agent command runs are not shell sessions: the Bridge owns them as agent_run
+// (src/bridge/agent_run.odin), so the Hub stores no row for them. A legacy row
+// whose kind is "run" no longer parses (shell_session_kind_from_string -> false).
 Shell_Session_Kind :: enum {
-	Run,
 	Shell,
 	Server,
 	App,
 }
 
 shell_session_kind_string := [Shell_Session_Kind]string{
-	.Run    = "run",
 	.Shell  = "shell",
 	.Server = "server",
 	.App    = "app",
@@ -19,7 +20,6 @@ shell_session_kind_string := [Shell_Session_Kind]string{
 // JSON). These are the SAME values as shell_session_kind_string — that table is
 // the definition and these are named handles onto it, so a rename cannot land
 // in one and miss the other.
-Shell_Session_Kind_Run    :: "run"
 Shell_Session_Kind_Shell  :: "shell"
 Shell_Session_Kind_Server :: "server"
 Shell_Session_Kind_App    :: "app"
@@ -28,14 +28,13 @@ shell_session_kind_from_string :: proc(s: string) -> (Shell_Session_Kind, bool) 
 	for spelling, kind in shell_session_kind_string {
 		if s == spelling do return kind, true
 	}
-	return .Run, false
+	return .Shell, false
 }
 
 // --- per-kind scope rules (REQ-SHELL-1 §5) --------------------------------
 //
 // Scope governs ownership, listing and visibility, and it differs per kind:
 //
-//   run    — AGENT scoped.            Keyed by agent_instance_id.
 //   server — TASK CHAIN + BRIDGE.     Keyed by chain_id AND bridge_id.
 //   shell  — BRIDGE scoped.           Keyed by bridge_id; chain_id optional.
 //   app    — APP RUN + BRIDGE.        Keyed by app_run_id AND bridge_id.
@@ -66,8 +65,7 @@ Shell_Session_Scope_Column :: enum {
 //
 // bridge_id is deliberately absent from `forbidden` everywhere: every session
 // physically lives on a bridge and (bridge_id, session_id) is the table's
-// primary key, so bridge_id is always populated. For `run` it simply is not the
-// SCOPE key — which is why it is in neither set for that kind.
+// primary key, so bridge_id is always populated.
 //
 // A `shell` may optionally be attached to a task chain (chain_id) so it shows up
 // in that chain's workbench; it stays bridge-scoped and is never chain-reaped
@@ -79,7 +77,6 @@ Shell_Session_Scope_Rule :: struct {
 }
 
 SHELL_SESSION_SCOPE_RULES := [Shell_Session_Kind]Shell_Session_Scope_Rule{
-	.Run    = {key = {.Agent_Instance},   forbidden = {.Chain, .App_Run}},
 	.Server = {key = {.Chain, .Bridge},   forbidden = {.Agent_Instance, .App_Run}},
 	.Shell  = {key = {.Bridge},           optional = {.Chain}, forbidden = {.Agent_Instance, .App_Run}},
 	.App    = {key = {.App_Run, .Bridge}, forbidden = {.Chain, .Agent_Instance}},
@@ -115,7 +112,7 @@ shell_session_scope_column_name :: proc(col: Shell_Session_Scope_Column) -> stri
 // shell_session_kinds_scoped_by returns the kinds a list narrowed by `col` may
 // return: those whose scope key or optional set includes that column. A kind
 // that forbids the column, or does not use it at all, is excluded — which is
-// what stops a by-chain listing from handing back agent-scoped runs.
+// what stops a by-chain listing from handing back an app's processes.
 shell_session_kinds_scoped_by :: proc(col: Shell_Session_Scope_Column, out: ^[len(Shell_Session_Kind)]string) -> []string {
 	n := 0
 	for rule, kind in SHELL_SESSION_SCOPE_RULES {
@@ -150,11 +147,9 @@ shell_session_validate_scope :: proc(s: Shell_Session) -> (col: string, missing:
 //
 // WHO may start a kind, as a table rather than an if-chain, for the same reason
 // SHELL_SESSION_SCOPE_RULES is a table: there is exactly one definition and the
-// service reads it, so "run is agent-only" cannot be true at one call site and
+// service reads it, so "shell is user-only" cannot be true at one call site and
 // false at another.
 //
-//   run    — AGENT ONLY. A user can never start one (REQ-SHELL-2 §1: "enforce
-//            that at the API, not only in the UI").
 //   shell  — USER ONLY. It is an interactive terminal; an agent has no terminal
 //            to type into.
 //   server — EITHER. Explicitly "do not build an agent-only variant".
@@ -172,7 +167,6 @@ Shell_Session_Starter :: enum {
 }
 
 SHELL_SESSION_STARTER_RULES := [Shell_Session_Kind]bit_set[Shell_Session_Starter]{
-	.Run    = {.Agent},
 	.Shell  = {.User},
 	.Server = {.Agent, .User},
 	.App    = {.Hub},
@@ -197,28 +191,6 @@ shell_session_starters_string :: proc(kind: Shell_Session_Kind) -> string {
 	return "nobody"
 }
 
-// --- backgrounding (REQ-SHELL-2 §2, §3) -----------------------------------
-//
-// Only a `run` has a foreground form at all: a `shell` is a terminal with no
-// caller to block, and a `server` is long-running by definition. So only a run
-// can be backgrounded, and the flip is ONE-WAY — foreground -> background and
-// never back.
-//
-// One-way is not tidiness, it is what makes the blocked caller's release
-// unambiguous. The release happens exactly once, on the transition, and hands
-// back the session id in the same shape a --bg start would have. If background
-// could be cleared, a run could notify and then stop being notifiable, and a
-// second waiter could attach to a session whose first waiter had already been
-// released with a promise of notification.
-shell_session_run_may_background :: proc(s: Shell_Session) -> (ok: bool, reason: string) {
-	kind, known := shell_session_kind_from_string(s.kind)
-	if !known do return false, "unknown session kind"
-	if kind != .Run do return false, "only a run can be backgrounded"
-	if shell_session_is_terminal(s) do return false, "session has already terminated"
-	if s.background do return false, "session is already running in the background"
-	return true, ""
-}
-
 // --- live-session caps (REQ-SHELL-2 §11) ----------------------------------
 //
 // Nothing bounded how many sessions an agent or a chain could spawn, so a loop
@@ -231,11 +203,9 @@ shell_session_run_may_background :: proc(s: Shell_Session) -> (ok: bool, reason:
 // refusal is meant to surface.
 //
 // The scope of each cap follows the kind's own scope rule rather than being
-// chosen independently: runs are agent-scoped, so the cap is per agent instance;
-// servers are chain-scoped, so the cap is per chain; apps are run-scoped, so per app
-// run (a manifest has at most 16 processes). Only LIVE sessions count —
-// a terminal one holds nothing.
-SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT :: 32
+// chosen independently: servers are chain-scoped, so the cap is per chain; apps
+// are run-scoped, so per app run (a manifest has at most 16 processes). Only LIVE
+// sessions count — a terminal one holds nothing.
 SHELL_SESSION_MAX_LIVE_SERVERS_PER_CHAIN :: 16
 SHELL_SESSION_MAX_LIVE_APPS_PER_RUN :: 16
 
@@ -272,7 +242,7 @@ Shell_Session :: struct {
 	chain_id:            string,
 	agent_instance_id:   string,
 	app_run_id:          string, // kind=app only
-	kind:                string, // "run" | "shell" | "server" | "app" (see Shell_Session_Kind)
+	kind:                string, // "shell" | "server" | "app" (see Shell_Session_Kind)
 	label:               string,
 	cmd:                 string,
 	cwd:                 string,
@@ -282,19 +252,6 @@ Shell_Session :: struct {
 	pid:                 int,
 	server_port:         int,
 	preview_enabled:     bool,
-	// background — kind=run only, and ONE-WAY (see shell_session_run_may_background).
-	// REQ-SHELL-2 deleted the implicit 15s auto-background rule, so this is the
-	// whole of the foreground/background distinction: it is asked for at start
-	// (--bg) or flipped on a live run by the user, never inferred from elapsed
-	// time. ONLY a background run notifies on completion; a foreground run returns
-	// its result to the blocked caller inline and notifies nothing.
-	background:          bool,
-	// conversation_id — the conversation that TRIGGERED this session, not a scope
-	// column (scope is SHELL_SESSION_SCOPE_RULES alone). It is an annotation in the
-	// same sense project_id is: it says where a completion notice is delivered,
-	// which REQ-SHELL-2 §5 requires on the row because REQ-SHELL-5 scopes the
-	// marker message to the triggering conversation ONLY.
-	conversation_id:     string,
 	// kill_requested_at — REQ-SHELL-3. The durable record that a kill was ACCEPTED
 	// for this session; "" means none outstanding. It exists because a kill used to
 	// be fire-and-forget: requested while the bridge was offline, it failed and
@@ -414,7 +371,6 @@ shell_session_destroy :: proc(s: Shell_Session) {
 	delete(s.agent_instance_id)
 	delete(s.app_run_id)
 	delete(s.kind)
-	delete(s.conversation_id)
 	delete(s.kill_requested_at)
 	delete(s.label)
 	delete(s.cmd)

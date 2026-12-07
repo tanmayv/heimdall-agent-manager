@@ -200,11 +200,6 @@ bridge_runtime_results: [dynamic]Bridge_Runtime_Command_Result
 bridge_runtime_launches: [dynamic]Bridge_Runtime_Launch
 bridge_pane_capture_pending: [dynamic]Bridge_Pane_Capture_Pending
 bridge_pane_capture_outgoing: [dynamic]Bridge_Pane_Capture_Outgoing
-Bridge_Shell_Output_Outgoing :: struct {
-	command_id:  string,
-	result_json: string,
-}
-bridge_shell_output_outgoing: [dynamic]Bridge_Shell_Output_Outgoing
 
 Bridge_Shell_Exited_Outgoing :: struct {
 	event_json: string,
@@ -256,7 +251,6 @@ bridge_hub_runtime_init :: proc() {
 	bridge_runtime_launches = make([dynamic]Bridge_Runtime_Launch)
 	bridge_pane_capture_pending = make([dynamic]Bridge_Pane_Capture_Pending)
 	bridge_pane_capture_outgoing = make([dynamic]Bridge_Pane_Capture_Outgoing)
-	bridge_shell_output_outgoing = make([dynamic]Bridge_Shell_Output_Outgoing)
 	bridge_shell_exited_outgoing = make([dynamic]Bridge_Shell_Exited_Outgoing)
 	bridge_runtime_status_outgoing = make([dynamic]string)
 	bridge_tunnel_streams = make(map[string]^Bridge_Tunnel_Stream, runtime.heap_allocator())
@@ -525,9 +519,9 @@ bridge_hub_runtime_worker :: proc() {
 			// REQ-REAP-STARTUP-1: reconcile surviving agent instances on pty-host
 			// against Hub's active instance list on reconnect to reap orphaned processes.
 			thread.run(bridge_agent_instance_reconcile_now)
-			// REQ-REAP-SHELL-1: reconcile surviving shell sessions on pty-host
-			// against Hub's active shells list on reconnect to reap orphaned processes.
-			thread.run(bridge_shell_orphan_reconcile_now)
+			// Shell sessions converge with the Hub through the WS shell_inventory
+			// snapshot (shell_inventory.odin); the old HTTP orphan reconcile
+			// (GET /bridges/{id}/shells, REQ-REAP-SHELL-1) duplicated it and is gone.
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_work_delivery_connected()
@@ -866,7 +860,6 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_command_dispatch_drain(conn, connection_generation)
 		bridge_pane_capture_expire_pending()
 		bridge_pane_capture_drain_outgoing(conn)
-		bridge_shell_output_drain_outgoing(conn)
 		bridge_shell_exited_drain_outgoing(conn)
 		bridge_update_stop_drain_outgoing(conn)
 		bridge_tool_live_drain(conn)
@@ -1171,7 +1164,6 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND, bridge_hub_cmd_agent_turn_cancel},
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
 	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
-	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
 	// Cross-bridge agent runs (agent_run_remote.odin): the Hub relays these for an
 	// agent on another bridge, and pushes agent_run_wait_wake to the agent's bridge.
 	{contracts.AGENT_RUN_START_COMMAND, bridge_hub_cmd_agent_run},
@@ -1186,7 +1178,6 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
 	{"get_agent_pane", bridge_hub_handle_get_agent_pane},
 	{"wake_agent", bridge_hub_handle_wake_agent},
-	{"get_shell_output", bridge_hub_handle_get_shell_output},
 	{"agent_pty_input", bridge_hub_handle_agent_pty_input},
 	{"agent_pty_resize", bridge_hub_handle_agent_pty_resize},
 	{"shell_pty_input", bridge_hub_handle_shell_pty_input},
@@ -1197,7 +1188,6 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"tool_stream_attach", bridge_tool_live_handle_subscription},
 	{"tool_stream_detach", bridge_tool_live_handle_subscription},
 	{"shell_start", bridge_hub_handle_shell_start},
-	{"shell_background", bridge_hub_cmd_shell_background},
 	{"shell_kill", bridge_hub_cmd_shell_kill},
 	{"shell_signal", bridge_hub_cmd_shell_signal},
 	{"shell_restart", bridge_hub_handle_shell_restart},
@@ -1587,40 +1577,6 @@ bridge_hub_cmd_agent_run_exited_ack :: proc(conn: ^ws.Connection, text: string) 
 	agent_run_hub_acked(ack.run_id)
 }
 
-bridge_hub_cmd_notify_shell_run :: proc(conn: ^ws.Connection, text: string) {
-		// REQ-SHELL-5 §1 — a BACKGROUND run of this agent's has finished or been killed.
-		//
-		// Delivered over the SAME gated path as notify_title_nudge: push the notice to a
-		// live wrapper, else wake the local agent so it picks it up on boot. Never a new
-		// notifier, and never a chat message — the run's one conversation entry was
-		// written by the hub at creation.
-		//
-		// The notice leads with the SESSION ID because that is the handle the agent was
-		// given when its run was backgrounded, and it is what `shell log` takes. No
-		// output is carried or fetched here: output stays on this host and is read on
-		// demand.
-		command_id := extract_json_string(text, "command_id", "")
-		defer delete(command_id)
-		instance_id := extract_json_string(text, "agent_instance_id", "")
-		defer delete(instance_id)
-		session_id := extract_json_string(text, "session_id", "")
-		defer delete(session_id)
-		status := extract_json_string(text, "status", "exited")
-		defer delete(status)
-		exit_code := extract_json_string(text, "exit_code", "")
-		defer delete(exit_code)
-		notice := bridge_shell_run_notice(session_id, status, exit_code)
-		defer delete(notice)
-		fmt.println("bridge hub runtime command notify_shell_run", instance_id, session_id, status)
-		ok := bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = notice, key = session_id, origin = "shell_run"})
-		if !ok do fmt.println("bridge notify_shell_run pending/no-runtime", instance_id, command_id)
-		if command_id != "" {
-			res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
-			defer delete(res)
-			_ = bridge_hub_send(conn, res)
-		}
-}
-
 bridge_hub_cmd_notify_title_nudge :: proc(conn: ^ws.Connection, text: string) {
 		// Activity-gated title-nudge (REQ-4,5,6). Delivered over the SAME gated
 		// path as notify_task_nudge: push to a live wrapper, else wake the local
@@ -1753,10 +1709,6 @@ bridge_hub_cmd_task_status_changed_notify :: proc(conn: ^ws.Connection, text: st
 		}
 }
 
-
-bridge_hub_cmd_shell_background :: proc(conn: ^ws.Connection, text: string) {
-		bridge_hub_handle_shell_background(text)
-}
 
 bridge_hub_cmd_shell_kill :: proc(conn: ^ws.Connection, text: string) {
 		bridge_hub_handle_shell_kill(text)
@@ -4455,69 +4407,6 @@ bridge_pane_capture_enqueue_result :: proc(result_json, command_id: string) {
 	append(&bridge_pane_capture_outgoing, Bridge_Pane_Capture_Outgoing{command_id=strings.clone(command_id),result_json=strings.clone(result_json)})
 }
 
-bridge_shell_output_enqueue_result :: proc(result_json, command_id: string) {
-	if strings.trim_space(result_json) == "" do return
-	sync.mutex_lock(&bridge_runtime_mutex)
-	defer sync.mutex_unlock(&bridge_runtime_mutex)
-	append(&bridge_shell_output_outgoing, Bridge_Shell_Output_Outgoing{command_id=strings.clone(command_id),result_json=strings.clone(result_json)})
-}
-
-bridge_shell_output_drain_outgoing :: proc(conn: ^ws.Connection) {
-	for {
-		item: Bridge_Shell_Output_Outgoing
-		have := false
-		sync.mutex_lock(&bridge_runtime_mutex)
-		if len(bridge_shell_output_outgoing) > 0 { item = bridge_shell_output_outgoing[0]; ordered_remove(&bridge_shell_output_outgoing, 0); have = true }
-		sync.mutex_unlock(&bridge_runtime_mutex)
-		if !have do return
-		if !bridge_hub_send(conn, item.result_json) {
-			sync.mutex_lock(&bridge_runtime_mutex)
-			inject_at(&bridge_shell_output_outgoing, 0, item)
-			sync.mutex_unlock(&bridge_runtime_mutex)
-			conn.connected = false
-			return
-		}
-	}
-}
-
-bridge_hub_handle_get_shell_output :: proc(conn: ^ws.Connection, text: string) {
-	command_id := extract_json_string(text, "command_id", "")
-	exec_id := extract_json_string(text, "exec_id", "")
-	b := strings.builder_make()
-	strings.write_string(&b, "{\"type\":\"command_result\",\"command_id\":\"")
-	bridge_runtime_write_json_string(&b, command_id)
-	strings.write_byte(&b, '"')
-	if command_id == "" || exec_id == "" {
-		strings.write_string(&b, ",")
-		bridge_write_failure(&b, bridge_cause_wire_error("missing_fields", "command_id and exec_id are required"))
-		strings.write_byte(&b, '}')
-		bridge_shell_output_enqueue_result(strings.to_string(b), command_id)
-		return
-	}
-	strings.write_string(&b, ",\"exec_id\":\"")
-	bridge_runtime_write_json_string(&b, exec_id)
-	strings.write_byte(&b, '"')
-	output_str, out_state := bridge_shell_output_read(exec_id)
-	defer if out_state == .Available do delete(output_str)
-	if out_state == .Reclaimed {
-		// Explicit refusal rather than an empty log (REQ-SHELL-8 AC3). The hub maps
-		// this code to domain .Gone, which is distinct both from an offline bridge
-		// (no reply at all -> .Bridge_Offline) and from a successful empty log.
-		strings.write_string(&b, ",")
-		bridge_write_failure(&b, bridge_cause_wire_error(BRIDGE_SHELL_OUTPUT_RECLAIMED_CODE, BRIDGE_SHELL_OUTPUT_RECLAIMED_MESSAGE))
-		strings.write_byte(&b, '}')
-		bridge_shell_output_enqueue_result(strings.to_string(b), command_id)
-		return
-	}
-	tail, truncated := bridge_shell_tail(output_str, BRIDGE_SHELL_TAIL_THRESHOLD, BRIDGE_SHELL_TAIL_KEEP)
-	strings.write_string(&b, ",\"ok\":true,\"output\":\"")
-	bridge_runtime_write_json_string(&b, tail)
-	strings.write_string(&b, "\",\"truncated\":")
-	strings.write_string(&b, "true" if truncated else "false")
-	strings.write_byte(&b, '}')
-	bridge_shell_output_enqueue_result(strings.to_string(b), command_id)
-}
-
 // bridge_runtime_enqueue_status_push_locked records that instance_id's runtime
 // status changed and should be pushed to the hub immediately. MUST be called with
 // bridge_runtime_mutex held. Deduplicates so a burst of transitions on one
@@ -5192,7 +5081,6 @@ bridge_runtime_write_json_string :: proc(b: ^strings.Builder, value: string) {
 // delivered normally if the process lives long enough. bridge_shell_exited_outbox_write
 // reports the failure itself.
 bridge_shell_exited_enqueue :: proc(event_json: string) {
-	bridge_tool_live_shell_exit(event_json)
 	if strings.trim_space(event_json) == "" do return
 
 	outbox_path: string
@@ -5407,7 +5295,6 @@ Bridge_Shell_Start_Command :: struct {
 	owner_user_id:     string `json:"owner_user_id"`,
 	started_at:        string `json:"started_at"`,
 	server_port:       int    `json:"server_port"`,
-	background:        bool   `json:"background"`,
 	run_seq:           int    `json:"run_seq"`,
 }
 
@@ -5493,11 +5380,6 @@ Bridge_Shell_Logs_Command :: struct {
 	offset:     int    `json:"offset"`,
 	limit:      int    `json:"limit"`,
 	grep:       string `json:"grep"`,
-}
-
-Bridge_Shell_Background_Command :: struct {
-	type:       string `json:"type"`,
-	session_id: string `json:"session_id"`,
 }
 
 Bridge_Shell_Kill_Command :: struct {
@@ -5642,7 +5524,7 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 
 	session_id  := cmd_wire.session_id
 	command_id  := cmd_wire.command_id
-	kind_str    := cmd_wire.kind if cmd_wire.kind != "" else "run"
+	kind_str    := cmd_wire.kind
 	label       := cmd_wire.label
 	project_id  := cmd_wire.project_id
 	chain_id    := cmd_wire.chain_id
@@ -5654,9 +5536,6 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 	// caller omits it (there is no hub-side path that does).
 	hub_started_at := cmd_wire.started_at
 	server_port := cmd_wire.server_port
-	// REQ-SHELL-2: a run may be born background (--bg). Only a run uses this; a
-	// shell and a server have no foreground form to convert from.
-	background := cmd_wire.background
 	// REQ-SHELL-4: the hub-assigned run number, echoed back on every exit this
 	// session reports. Same "hub assigns, bridge stores THAT" rule as started_at
 	// above. Absent means run 0, the first run.
@@ -5667,7 +5546,14 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 		return
 	}
 
-	kind := bridge_shell_session_kind_from_str(kind_str)
+	kind, kind_ok := bridge_shell_session_kind_from_str(kind_str)
+	// Agent one-shot runs are agent_run records now (agent_run.odin); the Hub no
+	// longer creates kind=run sessions, so an unknown kind (including "run") is
+	// refused rather than coerced into something it was not asked to be.
+	if !kind_ok {
+		send_error(conn, session_id, command_id, "invalid_kind", "unknown shell session kind")
+		return
+	}
 	// Not even a sealed spec starts an app: its command comes from the grant and the checkout.
 	if kind == .App {
 		send_error(conn, session_id, command_id, "app_start_only", "an app session is started by app_start")
@@ -5852,7 +5738,7 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 	// T11-BUG-1: pty-host cannot tee into a directory that does not exist yet. The
 	// path itself comes from bridge_shell_output_path (src/bridge/shell_common.odin),
 	// which is also what the log and retention paths resolve, so the three agree.
-	spawn_env := bridge_shell_child_env(kind, decrypted_env)
+	spawn_env := bridge_shell_child_env(false, decrypted_env)
 
 	// The PTY host appends the session's output to tee_path; make sure its
 	// directory exists before the request (a fresh install's first session
@@ -5928,7 +5814,6 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 		// session_id so the daemon key stays spelled once.
 		shell_id          = strings.clone(spawn_instance, map_heap),
 		started_unix_ms   = now_ms,
-		background        = background,
 		// Spawned BY THE PTY-HOST DAEMON, so this session does appear in its roster and
 		// reconcile resolves it there. THIS IS NOW THE ONLY SPAWN PATH — REQ-SHELL-7
 		// deleted the bridge-local exec path, whose direct os.process_start child set
@@ -5939,14 +5824,6 @@ bridge_hub_handle_shell_start :: proc(conn: ^ws.Connection, text: string) {
 		pty_host_provenance_known = true,
 	}
 	bridge_shell_session_adopt(&sess)
-
-	// REQ-SHELL-2 §8: arm the 30-minute hard cap. Only a RUN is armed — a server is
-	// long-running by definition and must never be capped — see
-	// bridge_shell_run_cap_start for why the cap needs its own watchdog on this path
-	// at all (the retired reaper that used to enforce it owned a direct child it could
-	// simply wait on; a hub-path run's process belongs to the daemon, so nothing here
-	// has a child to wait for).
-	bridge_shell_run_cap_start(session_id, kind)
 
 	res_wire := Bridge_Shell_Start_Result{
 		type       = "shell_start_result",
@@ -5994,13 +5871,8 @@ bridge_shell_session_adopt :: proc(sess: ^Bridge_Shell_Session) {
 	if strings.trim_space(data_dir) == "" do data_dir = bridge_expand_home("~/.local/share/heimdall")
 	bridge_shell_session_save_spec(data_dir, sess^)
 
-	id := strings.clone(sess.session_id, context.temp_allocator)
 	// CONSUMES sess: it is zeroed here and must not be read below.
 	bridge_shell_session_register(&bridge_shell_session_map, sess)
-	if started, tracked := bridge_shell_session_snapshot(&bridge_shell_session_map, id); tracked {
-		bridge_tool_live_shell(started, true)
-		bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, started)
-	}
 
 	bridge_pty_host_events_ensure()
 }
@@ -6236,27 +6108,6 @@ bridge_shell_kill_arm :: proc(session_id: string, shell_id: string) {
 	thread.run_with_data(rawptr(ctx), bridge_shell_kill_worker)
 }
 
-// bridge_hub_handle_shell_background handles the "shell_background" command
-// (REQ-SHELL-2 §3): convert a LIVE FOREGROUND run to a background one at runtime.
-//
-// This is the transition the user drives from the UI (REQ-SHELL-6 builds the
-// control) and that the hub's agent-liveness hook drives when a run's owning
-// agent instance goes unreachable. Both arrive here as the same command, because
-// they are the same state change — there is no second "converted differently"
-// flavour of background for a consumer to have to distinguish.
-//
-// Fire-and-forget, like shell_kill and shell_signal: bridge_shell_set_background
-// persists the flag and releases the blocked caller locally, and the hub has
-// already written its own row. There is nothing for the hub to wait on.
-bridge_hub_handle_shell_background :: proc(text: string) {
-	cmd: Bridge_Shell_Background_Command
-	if err := json.unmarshal(transmute([]byte)text, &cmd, allocator = context.temp_allocator); err != nil {
-		return
-	}
-	if cmd.session_id == "" do return
-	_ = bridge_shell_set_background(cmd.session_id)
-}
-
 // bridge_hub_handle_shell_signal handles the "shell_signal" command.
 // FIRE-AND-FORGET: delivers signal to process group.
 bridge_hub_handle_shell_signal :: proc(text: string) {
@@ -6445,7 +6296,7 @@ bridge_hub_handle_shell_restart :: proc(conn: ^ws.Connection, text: string) {
 		argv             = cloned_argv,
 		has_cwd          = cwd_resolved != "",
 		cwd              = strings.clone(cwd_resolved),
-		env              = bridge_shell_child_env(sess.kind),
+		env              = bridge_shell_child_env(false),
 		rows             = PTY_HOST_DEFAULT_ROWS,
 		cols             = PTY_HOST_DEFAULT_COLS,
 		display_name     = strings.clone(sess.label),
@@ -6478,7 +6329,6 @@ bridge_hub_handle_shell_restart :: proc(conn: ^ws.Connection, text: string) {
 		data_dir := bridge_expand_home(bridge_config.data_dir)
 		if strings.trim_space(data_dir) == "" do data_dir = bridge_expand_home("~/.local/share/heimdall")
 		bridge_shell_session_save_spec(data_dir, updated)
-		bridge_tool_live_shell(updated, true, sess.run_seq)
 	}
 	send_result(conn, session_id, command_id, true, int(pid))
 }

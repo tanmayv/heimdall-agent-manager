@@ -115,7 +115,7 @@ test('REQ-FIX-ENC-1: createShell encrypts enc_spec with the CryptoKey from getAc
     assert.equal((store.getState() as any).vault.rawVaultKeyHex, undefined,
       'no hex key may exist in Redux state -- the endpoint must not need one');
 
-    const body = await captureCreateShell(store, { cmd: 'cargo test', cwd: '/workspace', kind: 'run' });
+    const body = await captureCreateShell(store, { cmd: 'cargo test', cwd: '/workspace', kind: 'server' });
     assert.ok(isVaultArmored(body.enc_spec), 'enc_spec must be armored');
     const parsed = JSON.parse(await decryptVaultText(body.enc_spec, key));
     assert.equal(parsed.cmd, 'cargo test');
@@ -133,7 +133,7 @@ test('N2: createShell refuses without an active key and sends nothing', async ()
     assert.equal(getActiveVaultKey(), null, 'precondition: locking clears the active key');
     shellFetch.reset();
     const res: any = await store.dispatch(
-      shellsApi.endpoints.createShell.initiate({ bridgeId: 'brg_test', cmd: 'ls -la', cwd: '/tmp', kind: 'run' } as any),
+      shellsApi.endpoints.createShell.initiate({ bridgeId: 'brg_test', cmd: 'ls -la', cwd: '/tmp', kind: 'server' } as any),
     );
     assert.ok(res?.error, 'createShell must fail without a key');
     assert.equal(shellFetch.requests.length, 0, 'no request may reach the hub');
@@ -149,7 +149,7 @@ test('N1: createShell refuses when the bridge has not announced a boot id', asyn
     shellFetch.reset();
     shellFetch.setNextResponse({ data: { public_key: '04ab' } });
     const res: any = await store.dispatch(
-      shellsApi.endpoints.createShell.initiate({ bridgeId: 'brg_test', cmd: 'ls', kind: 'run' } as any),
+      shellsApi.endpoints.createShell.initiate({ bridgeId: 'brg_test', cmd: 'ls', kind: 'server' } as any),
     );
     assert.ok(res?.error, 'createShell must fail without a boot id');
     assert.equal(shellFetch.requests.filter((r) => r.method === 'POST').length, 0, 'no create may reach the hub');
@@ -176,7 +176,7 @@ test('REQ-SHELL-ENC-8: two identical createShell calls produce distinct cipherte
   const store = await makeVaultStore();
   const key = await unlockVault(store, TEST_VAULT_KEY_RAW);
   try {
-    const args = { cmd: 'test', cwd: '/dir', kind: 'run' as const };
+    const args = { cmd: 'test', cwd: '/dir', kind: 'server' as const };
     const first = await captureCreateShell(store, args);
     const second = await captureCreateShell(store, args);
 

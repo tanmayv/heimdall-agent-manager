@@ -35,7 +35,7 @@ import "core:time"
 intent_session :: proc(session_id: string, status: Bridge_Shell_Session_Status, pid: int, shell_id := "") -> Bridge_Shell_Session {
 	return Bridge_Shell_Session{
 		session_id = bridge_shell_test_session_str(session_id),
-		kind       = .Run,
+		kind       = .Server,
 		cmd        = bridge_shell_test_session_str("sleep 600"),
 		status     = status,
 		pid        = pid,

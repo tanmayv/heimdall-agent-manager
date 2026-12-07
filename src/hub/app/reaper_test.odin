@@ -96,7 +96,6 @@ s14_clone :: proc(s: domain.Shell_Session) -> domain.Shell_Session {
 	out.chain_id          = strings.clone(s.chain_id)
 	out.agent_instance_id = strings.clone(s.agent_instance_id)
 	out.kind              = strings.clone(s.kind)
-	out.conversation_id   = strings.clone(s.conversation_id)
 	out.label             = strings.clone(s.label)
 	out.cmd               = strings.clone(s.cmd)
 	out.cwd               = strings.clone(s.cwd)

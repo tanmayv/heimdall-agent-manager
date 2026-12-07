@@ -14,7 +14,6 @@ import "core:time"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import contracts "odin_test:contracts"
 import agent_service "odin_test:hub/service/agent"
-import content_service "odin_test:hub/service/content"
 import domain "odin_test:hub/domain"
 import events "odin_test:hub/service/events"
 import iface "odin_test:hub/repository/iface"
@@ -58,8 +57,6 @@ Shell_Session_Service :: struct {
 	repo:                ^iface.Shell_Session_Repository,
 	bridge_command_sink: project_service.Bridge_Command_Sink,
 	events:              ^events.User_Event_Bus,
-	// Resolves the token-owned conversation binding; never writes messages.
-	content:             ^content_service.Content_Service,
 	ids:                 ^platform.ID_Generator,
 	clock:               ^platform.Clock,
 	session_owners:      map[string]string, // session_id → owner_user_id (heap strings)
@@ -81,7 +78,6 @@ new_shell_session_service :: proc(
 	event_bus:           ^events.User_Event_Bus = nil,
 	ids:                 ^platform.ID_Generator = nil,
 	clock:               ^platform.Clock = nil,
-	content:             ^content_service.Content_Service = nil,
 ) -> Shell_Session_Service {
 	heap := runtime.heap_allocator()
 	return Shell_Session_Service{
@@ -96,7 +92,6 @@ new_shell_session_service :: proc(
 		events          = event_bus,
 		ids             = ids,
 		clock           = clock,
-		content         = content,
 		session_owners  = make(map[string]string, heap),
 		session_bridges = make(map[string]string, heap),
 		kill_replay_bridges = make([dynamic]string, heap),
@@ -571,20 +566,14 @@ _vault_locked_frame_json :: proc(session_id, bridge_id: string) -> string {
 
 Shell_Session_Create_Input :: struct {
 	bridge_id:         string,
-	kind:              string, // "run" | "shell" | "server" (domain.Shell_Session_Kind)
+	kind:              string, // "shell" | "server" | "app" (domain.Shell_Session_Kind)
 	cmd:               string,
 	cwd:               string,
 	label:             string,
 	project_id:        string,
 	chain_id:          string,
 	agent_instance_id: string,
-	conversation_id:   string,
 	server_port:       int,
-	// background — kind=run only. The caller's EXPLICIT intent (ham-ctl's --bg).
-	// REQ-SHELL-2 deleted the 15s rule that used to infer this from elapsed time,
-	// so there is no path by which a foreground run becomes background without
-	// somebody asking.
-	background:        bool,
 	enc_spec:          string,
 	// session_id — optional, chosen by the caller (finding N1): the browser / ham-ctl
 	// seals it into enc_spec so the bridge can bind the spec to this one session. It
@@ -642,31 +631,18 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	if !ok do return {}, false, err
 	if input.bridge_id == "" do return {}, false, domain.domain_error(.Validation_Failed, "bridge_id is required")
 
-	// N3: an omitted kind used to default to `run`, which no user can legitimately
-	// start. validate_scope then refused with "agent_instance_id is required for
-	// kind run" — a 400 telling a plain REST caller about an agent field it never
-	// mentioned, for a kind it could never have meant.
-	//
-	// It now defaults to `shell`, the kind a person opening a session means, which
-	// is also what ham-ctl has always defaulted to (shell_cmds.odin). Chosen over
-	// requiring an explicit kind because it cannot break a caller that works today:
-	// every existing caller sends one (the UI always does, ham-ctl always does, and
-	// the run/serve verbs below always do), so nothing is silently re-pointed at a
-	// different kind. An AGENT that omits kind now gets "a shell session may only
-	// be started by a user; pass kind=run or kind=server" from the starter rule
-	// below — which names the kinds it can actually use, instead of a scope error
-	// about a column.
+	// An omitted kind defaults to `shell`, the kind a person opening a session
+	// means. Agent command runs are not shell sessions any more (the Bridge owns
+	// them as agent_run), so kind=run is refused as unknown below.
 	kind := input.kind
 	if kind == "" do kind = domain.Shell_Session_Kind_Shell
 	kind_enum, known := domain.shell_session_kind_from_string(kind)
 	if !known {
-		return {}, false, domain.domain_error(.Validation_Failed, fmt.tprintf("unknown shell session kind %q (expected run, shell or server)", kind))
+		return {}, false, domain.domain_error(.Validation_Failed, fmt.tprintf("unknown shell session kind %q (expected shell or server)", kind))
 	}
 
-	// WHO may start this kind (REQ-SHELL-2 §1). `run` is AGENT-ONLY and the
-	// description is explicit that this must be enforced at the API, not only in
-	// the UI — so it is enforced HERE, in the service, which every transport goes
-	// through. The REST handler is not the gate; it cannot be, because the same
+	// WHO may start this kind (REQ-SHELL-2 §1), enforced HERE, in the service,
+	// which every transport goes through. The REST handler is not the gate; it cannot be, because the same
 	// service backs any other caller that is added later.
 	//
 	// shell_session_restart applies this SAME rule (REQ-SHELL-24) — a restart is a
@@ -685,24 +661,6 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 		}
 	}
 
-	// An agent's run is scoped to the agent that started it, and the hub knows
-	// which agent that is from the token. Filling it from the auth context rather
-	// than the body means a run cannot be attributed to a different agent instance
-	// by asking, and an agent never has to name itself to start its own run.
-	input := input
-	if starter == .Agent && auth.agent_instance_id != "" {
-		if kind_enum == .Run do input.agent_instance_id = auth.agent_instance_id
-		// Keep the operational session bound to the token-owned conversation.
-		// This lookup is read-only; live tools never write conversation markers.
-		if kind_enum == .Run && svc.content != nil {
-			if c, conv_ok, _ := content_service.get_conversation_by_instance(svc.content, auth, auth.agent_instance_id); conv_ok {
-				input.conversation_id = c.conversation_id
-			} else {
-				// Discard an unverified body binding when no conversation exists.
-				input.conversation_id = ""
-			}
-		}
-	}
 	// A `shell` may omit cmd; the bridge falls back to $SHELL. Every other kind needs an
 	// explicit command. A client start carries cmd and cwd ONLY inside the sealed
 	// enc_spec (the hub never sees them in clear; the bridge enforces "missing cmd");
@@ -749,10 +707,6 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 		cwd               = input.cwd,
 		status            = domain.Shell_Session_Status_Starting,
 		server_port       = input.server_port,
-		conversation_id   = input.conversation_id,
-		// Only a run has a foreground form, so only a run can be born background.
-		// A shell or a server carrying this flag would be describing nothing.
-		background        = input.background && kind_enum == .Run,
 		started_at        = now,
 		created_at        = now,
 		last_activity_at  = now,
@@ -812,8 +766,8 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	// bounded how many sessions an agent or a chain could spawn, so a loop that
 	// starts one per iteration could exhaust the host's pids and output disk with
 	// no refusal anywhere. Each cap's SCOPE follows that kind's own scope rule
-	// rather than being chosen separately — runs are agent-scoped so the cap is per
-	// agent instance, servers are chain-scoped so it is per chain.
+	// rather than being chosen separately — servers are chain-scoped so the cap is
+	// per chain, apps are run-scoped so it is per app run.
 	if cap_err, over := _shell_session_check_cap(svc, string(owner), kind_enum, session); over {
 		return {}, false, cap_err
 	}
@@ -835,7 +789,7 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	// gain — clone only when you intend to OWN the value, e.g. when it must outlive the
 	// request (see the wire_id clone in lsp_session_handlers.odin).
 	cmd_id := platform.generate_id(svc.ids, "cmd_sh_start_")
-	cmd_json := _shell_start_command_json(cmd_id, session_id, kind, input.cmd, input.cwd, input.label, input.project_id, input.chain_id, input.agent_instance_id, string(owner), now, input.server_port, input.background, session.run_seq, input.enc_spec)
+	cmd_json := _shell_start_command_json(cmd_id, session_id, kind, input.cmd, input.cwd, input.label, input.project_id, input.chain_id, input.agent_instance_id, string(owner), now, input.server_port, session.run_seq, input.enc_spec)
 	defer delete(cmd_json)
 
 	reply, reply_ok, reply_err := project_service.bridge_command_send_runtime_wait(
@@ -851,13 +805,29 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	return _shell_session_apply_start_reply(svc, session, reply, reply_ok, reply_err)
 }
 
+// _shell_session_map_put stores value under key in one of the heap-owned
+// session maps (session_owners / session_bridges). An existing entry keeps its
+// heap key and has only its old value freed and replaced; inserting a fresh clone
+// over it would leak both the new key clone and the old value. This is the path
+// an app restart under the same session_id takes (shell_session_app.odin), and an
+// attach can have recorded the bridge before the start. Caller holds svc.mu.
+_shell_session_map_put :: proc(m: ^map[string]string, key, value: string) {
+	heap := runtime.heap_allocator()
+	if old, ok := m[key]; ok {
+		if old == value do return
+		delete(old, heap)
+		m[key] = strings.clone(value, heap)
+		return
+	}
+	m[strings.clone(key, heap)] = strings.clone(value, heap)
+}
+
 // _shell_session_track_started remembers a new session's owner and bridge and announces it.
 _shell_session_track_started :: proc(svc: ^Shell_Session_Service, session: domain.Shell_Session) {
 	// Track owner and bridge for handle_exited and attach-gating (heap-allocated keys + values).
-	heap := runtime.heap_allocator()
 	sync.mutex_lock(&svc.mu)
-	svc.session_owners[strings.clone(session.session_id, heap)] = strings.clone(session.owner_user_id, heap)
-	svc.session_bridges[strings.clone(session.session_id, heap)] = strings.clone(session.bridge_id, heap)
+	_shell_session_map_put(&svc.session_owners, session.session_id, session.owner_user_id)
+	_shell_session_map_put(&svc.session_bridges, session.session_id, session.bridge_id)
 	sync.mutex_unlock(&svc.mu)
 
 	// Notify the operational session lists for every kind before the bridge
@@ -1348,16 +1318,14 @@ shell_session_restart :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_
 	// a user legitimately OWNS their own agent's run row (per-kind scope is
 	// structural, not authz, and nothing may hide a user's own runs from them), so
 	// the one check that passed is the one that could never have refused. Without
-	// this gate a user-authenticated restart of an AGENT-ONLY `run` respawned it,
-	// with the UI's verb gate as the only thing standing in the way — and the start
-	// path's own comment says why that is not enough: the rule "must be enforced at
-	// the API, not only in the UI".
+	// this gate a restart could respawn a kind its caller may not start, with the
+	// UI's verb gate as the only thing standing in the way.
 	//
 	// The rule itself is NOT restated here. It is read from
 	// domain.SHELL_SESSION_STARTER_RULES through shell_session_kind_may_start, the
 	// same table and predicate shell_session_start uses, via the same
 	// _shell_session_starter_from_auth helper. One source of truth: a second
-	// hardcoded `kind == .Run` list here is precisely how the two entry points
+	// hardcoded kind list here is precisely how the two entry points
 	// would drift apart.
 	//
 	// Note the parse: start gets its enum from the caller's INPUT, but a restart
@@ -1743,34 +1711,24 @@ shell_session_handle_exited :: proc(
 	// mismatched free IS, and any context running with a non-default allocator would
 	// have made it a genuine one. Surfaced by the first test to exercise create followed
 	// by handle_exited (REQ-SHELL-5); fixed here rather than left as a trap.
+	//
+	// Both maps are keyed by session_id, so each entry is unlinked with ONE keyed
+	// delete_key (which hands back the stored heap key and value), not a linear walk
+	// over every live session under svc.mu. Capture both, unlink, then free: the key
+	// must never be used after it is freed.
 	exited_heap := runtime.heap_allocator()
 	sync.mutex_lock(&svc.mu)
 	map_key: string
 	map_val: string
 	found_entry := false
-	for k in svc.session_owners {
-		if k == session_id {
-			map_key = k
-			map_val = svc.session_owners[k]
-			delete_key(&svc.session_owners, k)
-			found_entry = true
-			break
-		}
+	if session_id in svc.session_owners {
+		map_key, map_val = delete_key(&svc.session_owners, session_id)
+		found_entry = true
 	}
-	// ORDER MATTERS, and it was wrong here. The original freed the KEY and then used
-	// that same freed string to look the VALUE up (`delete(k)` followed by
-	// `svc.session_bridges[k]`) — a use-after-free that the context allocator's
-	// free-list happened to survive, and that faults outright once the free actually
-	// releases the memory. Capture both, unlink, then free.
-	for k in svc.session_bridges {
-		if k == session_id {
-			bridge_key := k
-			bridge_val := svc.session_bridges[k]
-			delete_key(&svc.session_bridges, k)
-			delete(bridge_key, exited_heap)
-			delete(bridge_val, exited_heap)
-			break
-		}
+	if session_id in svc.session_bridges {
+		bridge_key, bridge_val := delete_key(&svc.session_bridges, session_id)
+		delete(bridge_key, exited_heap)
+		delete(bridge_val, exited_heap)
 	}
 	sync.mutex_unlock(&svc.mu)
 
@@ -1905,93 +1863,7 @@ shell_session_handle_exited :: proc(
 		evt := _shell_exited_event_json(session_id, effective_status, exit_code, exit_code_set)
 		events.publish_owned(svc.events, owner, evt)
 	}
-
-	// REQ-SHELL-5 §1 — NOTIFY THE OWNING AGENT, background runs only.
-	_shell_session_notify_run_finished(svc, session, effective_status)
 	return true
-}
-
-// _shell_session_notify_run_finished delivers a run's completion notice to the agent
-// that started it (REQ-SHELL-5 §1).
-//
-// WHY IT LIVES AT THE TAIL OF handle_exited. That is the single point at which a
-// bridge-reported terminal status is actually APPLIED to a row, which makes it the one
-// place both notifiable outcomes pass through: a run that finishes on its own and a run
-// that is killed both reach the hub as a shell_exited carrying `exited` / `killed` /
-// `failed`. One call site, both outcomes, no second path to keep in step.
-//
-// It sits BELOW the idempotency guard on purpose, not merely by position. That guard
-// returns early for an exit that has already been applied — the duplicate delivery an
-// at-least-once outbox is expected to produce — so a replayed exit cannot notify a
-// second time. "Notify exactly once" is inherited from "apply exactly once" rather than
-// being a separate promise with its own bugs.
-//
-// BACKGROUND ONLY, and this is the condition most likely to be lost in a later edit.
-// A FOREGROUND run returns its result inline to the caller that is still blocked on it
-// (REQ-SHELL-2 owns that return path) and must send NOTHING — a notification would be
-// the same answer delivered twice, once to a caller that already has it. The whole of
-// the distinction is the `background` flag: REQ-SHELL-2 deleted the implicit 15s
-// auto-background rule, so the flag is set only by an explicit --bg at start or by the
-// user converting a live run, never inferred. A converted run carries background=true by
-// the time it exits, so it notifies — which is AC3.
-//
-// This delivers a TRANSIENT NUDGE and inserts NOTHING into any conversation, matching
-// what the original design intended ("delivers a transient nudge; no chat/conversation
-// message is ever inserted", agent_action_handlers.odin). The run's one conversation
-// entry was written at create; there is no second message here and no output anywhere on
-// this path — the notice names the session and its status, and the agent reads the log
-// from the bridge on demand.
-_shell_session_notify_run_finished :: proc(svc: ^Shell_Session_Service, session: domain.Shell_Session, status: string) {
-	if svc == nil do return
-	if svc.bridge_command_sink.send_runtime_command == nil && svc.bridge_command_sink.send_runtime_command_wait == nil do return
-
-	kind, known := domain.shell_session_kind_from_string(session.kind)
-	if !known || kind != .Run do return
-	if !session.background do return
-	// The notice is addressed to an agent on a bridge. Without either id there is
-	// nobody to deliver to; a run always has both, so this is a guard, not a case.
-	if session.agent_instance_id == "" || session.bridge_id == "" do return
-
-	cmd_id := platform.generate_id(svc.ids, "cmd_sh_run_")
-	body := _shell_run_notify_command_json(cmd_id, session.session_id, session.agent_instance_id, status, session.exit_code, session.exit_code_set)
-	defer delete(body)
-
-	cmd := project_service.Runtime_Command{bridge_id = session.bridge_id, command_id = cmd_id, body_json = body}
-	// Fire-and-forget. A nudge the bridge misses is not worth failing or retrying an
-	// already-applied exit over: the row is terminal and authoritative, and the agent
-	// can always read the session. Deliberately NOT durable — this is a wake-up, not
-	// the record. The record is the row.
-	if svc.bridge_command_sink.send_runtime_command != nil {
-		_, _ = project_service.bridge_command_send_runtime(svc.bridge_command_sink, cmd)
-		return
-	}
-	_, _, _ = project_service.bridge_command_send_runtime_wait(svc.bridge_command_sink, cmd, 1000)
-}
-
-// _shell_run_notify_command_json builds the notify_shell_run runtime command.
-//
-// It carries the SESSION ID above all else (REQ-SHELL-5 §1: "the notification must
-// carry the shell session id, since that is what the agent was handed when the run was
-// backgrounded"), plus the status and exit code so the notice can be read without a
-// follow-up call. It carries NO OUTPUT — output never leaves the bridge, and this
-// command is travelling toward the bridge anyway. Caller owns the returned string.
-_shell_run_notify_command_json :: proc(cmd_id, session_id, agent_instance_id, status: string, exit_code: int, exit_code_set: bool) -> string {
-	b := strings.builder_make()
-	strings.write_string(&b, `{"type":"notify_shell_run","command_id":"`)
-	contracts.write_json_string(&b, cmd_id)
-	strings.write_string(&b, `","agent_instance_id":"`)
-	contracts.write_json_string(&b, agent_instance_id)
-	strings.write_string(&b, `","session_id":"`)
-	contracts.write_json_string(&b, session_id)
-	strings.write_string(&b, `","status":"`)
-	contracts.write_json_string(&b, status)
-	strings.write_string(&b, `"`)
-	if exit_code_set {
-		strings.write_string(&b, `,"exit_code":`)
-		strings.write_string(&b, fmt.tprintf("%d", exit_code))
-	}
-	strings.write_string(&b, `}`)
-	return strings.to_string(b)
 }
 
 // --- Tunnel stream registry (T8) ---
@@ -2221,10 +2093,6 @@ _shell_session_check_cap :: proc(svc: ^Shell_Session_Service, owner: string, kin
 	scope_col: domain.Shell_Session_Scope_Column
 	scope_label := ""
 	switch kind {
-	case .Run:
-		cap_value   = domain.SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT
-		scope_col   = .Agent_Instance
-		scope_label = "agent instance"
 	case .Server:
 		cap_value   = domain.SHELL_SESSION_MAX_LIVE_SERVERS_PER_CHAIN
 		scope_col   = .Chain
@@ -2251,116 +2119,12 @@ _shell_session_check_cap :: proc(svc: ^Shell_Session_Service, owner: string, kin
 	return domain.Domain_Error{}, false
 }
 
-// shell_session_set_background converts a LIVE FOREGROUND run to a background one
-// (REQ-SHELL-2 §3) — the transition the user drives from the UI, and the one the
-// agent-liveness hook drives when a run's owning agent goes unreachable.
-//
-// It does two things, in this order and for a reason: it writes the row FIRST so
-// the state is durable even if the bridge is momentarily unreachable, then asks
-// the bridge to release the blocked caller and start notifying. A bridge that
-// never gets the command leaves a run whose row correctly says background, which
-// reconcile and the notification path both read — whereas signalling first and
-// failing to persist would release a caller with a promise of notification the
-// hub had not recorded.
-//
-// ONE-WAY, enforced by domain.shell_session_run_may_background: a run already
-// background, or already terminal, is refused rather than re-signalled, so a
-// repeated conversion cannot release a second waiter or re-arm a notification.
-shell_session_set_background :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_Context, session_id: string) -> (domain.Shell_Session, bool, domain.Domain_Error) {
-	if svc == nil || svc.repo == nil do return {}, false, domain.domain_error(.Internal_Error, "shell session service is not configured")
-	owner, ok, err := ownership.owner_from_auth(auth)
-	if !ok do return {}, false, err
-	return _shell_session_set_background_for_owner(svc, string(owner), session_id)
-}
-
-// _shell_session_set_background_for_owner is the owner-string form, for the
-// INTERNAL liveness path where the trigger is a bridge/reaper event and there is
-// no authenticated caller to derive an owner from. The owner still scopes every
-// read and write — this bypasses authentication, never ownership, exactly as
-// shell_session_get_by_id does on the bridge-event path.
-_shell_session_set_background_for_owner :: proc(svc: ^Shell_Session_Service, owner: string, session_id: string) -> (domain.Shell_Session, bool, domain.Domain_Error) {
-	if svc == nil || svc.repo == nil do return {}, false, domain.domain_error(.Internal_Error, "shell session service is not configured")
-	if owner == "" do return {}, false, domain.domain_error(.Forbidden, "owner is required")
-	session, found, repo_err := iface.shell_session_get(svc.repo, owner, session_id)
-	if repo_err.code != .None do return {}, false, repo_err
-	if !found do return {}, false, domain.domain_error(.Not_Found, "session not found")
-
-	if may, reason := domain.shell_session_run_may_background(session); !may {
-		return session, false, domain.domain_error(.Conflict, reason)
-	}
-
-	session.background       = true
-	session.last_activity_at = platform.clock_now(svc.clock)
-	if _, up_err := iface.shell_session_upsert(svc.repo, session); up_err.code != .None do return session, false, up_err
-	_shell_session_publish_changed(svc, session, "backgrounded")
-
-	cmd_json := _shell_background_command_json(session_id)
-	defer delete(cmd_json)
-	// Fire-and-forget: a delivery failure does not undo the row. The run is already
-	// background as far as the hub is concerned, and the bridge re-reads that from
-	// the spec it saved at spawn once it reconnects.
-	_, _ = project_service.bridge_command_send_runtime(
-		svc.bridge_command_sink,
-		project_service.Runtime_Command{bridge_id = session.bridge_id, body_json = cmd_json},
-	)
-	return session, true, domain.Domain_Error{}
-}
-
-// shell_session_background_runs_for_agent is the AGENT-LIVENESS hook
-// (REQ-SHELL-2 §9): every live FOREGROUND run owned by an agent instance that has
-// gone unreachable is converted to background. Returns how many were converted.
-//
-// WHY CONVERT RATHER THAN KILL — the description offered either, and this is the
-// choice with its reasoning, because the difference is destructive.
-//
-// The hub's unreachability signals are not proof the agent's work is worthless.
-// mark_bridge_instances_unreachable fires on BRIDGE disconnect and marks EVERY
-// instance on that bridge unreachable at once; the agent processes are usually
-// alive and well, and only the hub link dropped. Killing on that signal would
-// destroy a twenty-minute build because a WebSocket blipped — and the hub could
-// not deliver the kill to a bridge it had just lost anyway.
-//
-// Converting satisfies the actual requirement, which is that a foreground run must
-// not survive as an untracked foreground run: a converted run stays tracked, stays
-// addressable by its id, stays killable, stays reapable by reconcile, stays under
-// the 30-minute process cap, and now notifies on completion instead of returning
-// to a caller that is gone. Nothing is orphaned and nothing is destroyed.
-//
-// It is also ONE rule for every liveness signal (bridge-wide disconnect, the
-// per-instance heartbeat reconcile, and the reaper's staleness sweep), so there is
-// no "which signal fired?" branch whose wrong answer throws away work.
-shell_session_background_runs_for_agent :: proc(svc: ^Shell_Session_Service, owner_user_id, agent_instance_id: string) -> int {
-	if svc == nil || svc.repo == nil || owner_user_id == "" || agent_instance_id == "" do return 0
-
-	filter := iface.Shell_Session_List_Filter{
-		agent_instance_id = agent_instance_id,
-		status            = domain.Shell_Session_Status_Group_Live,
-	}
-	// Bounded by the per-agent run cap: an agent cannot have more live runs than
-	// that, so one page is the whole set and there is no cursor to follow.
-	sessions, next_cursor, list_err := iface.shell_session_list_by_owner(svc.repo, owner_user_id, filter, "", domain.SHELL_SESSION_MAX_LIVE_RUNS_PER_AGENT)
-	if list_err.code != .None do return 0
-	defer domain.shell_sessions_destroy(sessions)
-	defer delete(next_cursor)
-
-	converted := 0
-	for session in sessions {
-		// Only a FOREGROUND run has a caller to strand; a background run is already
-		// in the state this hook would move it to, and the one-way rule in
-		// _shell_session_set_background_for_owner refuses it anyway. Skipping here
-		// keeps the returned count meaningful rather than counting no-ops.
-		if session.background do continue
-		if _, done, _ := _shell_session_set_background_for_owner(svc, owner_user_id, session.session_id); done do converted += 1
-	}
-	return converted
-}
-
 // --- bridge command JSON builders ---
 
 // started_at is the HUB-assigned timestamp (REQ-SHELL-1 §8), sent so the bridge
 // records the hub's value on its spec instead of stamping its own. One clock owns
 // every age decision on both sides.
-_shell_start_command_json :: proc(cmd_id, session_id, kind, cmd, cwd, label, project_id, chain_id, agent_instance_id, owner_user_id, started_at: string, server_port: int, background: bool, run_seq: int, enc_spec: string = "") -> string {
+_shell_start_command_json :: proc(cmd_id, session_id, kind, cmd, cwd, label, project_id, chain_id, agent_instance_id, owner_user_id, started_at: string, server_port: int, run_seq: int, enc_spec: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"shell_start\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
@@ -2386,8 +2150,6 @@ _shell_start_command_json :: proc(cmd_id, session_id, kind, cmd, cwd, label, pro
 	contracts.write_json_string(&b, started_at)
 	strings.write_string(&b, "\",\"server_port\":")
 	strings.write_int(&b, server_port)
-	strings.write_string(&b, ",\"background\":")
-	strings.write_string(&b, background ? "true" : "false")
 	// run_seq (REQ-SHELL-4) rides the start spec the same way started_at does: the hub
 	// assigns it, the bridge echoes it back on every exit it reports. A bridge that
 	// predates this key parses it as 0, which is the first run.
@@ -2399,18 +2161,6 @@ _shell_start_command_json :: proc(cmd_id, session_id, kind, cmd, cwd, label, pro
 		strings.write_string(&b, "\"")
 	}
 	strings.write_string(&b, "}")
-	return strings.to_string(b)
-}
-
-// _shell_background_command_json asks the bridge to convert a live foreground run
-// to background (REQ-SHELL-2 §3). Fire-and-forget, like kill and signal: the
-// bridge persists the flag and releases the blocked caller, and there is no reply
-// the hub needs.
-_shell_background_command_json :: proc(session_id: string) -> string {
-	b := strings.builder_make()
-	strings.write_string(&b, "{\"type\":\"shell_background\",\"session_id\":\"")
-	contracts.write_json_string(&b, session_id)
-	strings.write_string(&b, "\"}")
 	return strings.to_string(b)
 }
 
@@ -2592,7 +2342,7 @@ _json_array_raw :: proc(body, key: string, allocator := context.allocator) -> st
 }
 
 // _shell_session_publish_changed (REQ-2) announces a non-terminal row change the
-// shell list shows - running/pid, restart (run_seq), port, background - as a
+// shell list shows - running/pid, restart (run_seq), port - as a
 // resource_changed/shell_session the UI already invalidates on. Called only after
 // the write succeeded.
 _shell_session_publish_changed :: proc(svc: ^Shell_Session_Service, session: domain.Shell_Session, change: string) {
@@ -2601,7 +2351,7 @@ _shell_session_publish_changed :: proc(svc: ^Shell_Session_Service, session: dom
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "{\"status\":\"")
 	contracts.write_json_string(&b, session.status)
-	fmt.sbprintf(&b, "\",\"pid\":%d,\"port\":%d,\"run_seq\":%d,\"background\":%v,\"chain_id\":\"", session.pid, session.server_port, session.run_seq, session.background)
+	fmt.sbprintf(&b, "\",\"pid\":%d,\"port\":%d,\"run_seq\":%d,\"chain_id\":\"", session.pid, session.server_port, session.run_seq)
 	contracts.write_json_string(&b, session.chain_id)
 	strings.write_string(&b, "\"}")
 	events.publish_resource_changed(svc.events, session.owner_user_id, "shell_session", session.session_id, change, strings.to_string(b))

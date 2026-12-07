@@ -79,38 +79,6 @@ bridge_tool_live_event :: proc(rec: Bridge_Local_Agent_Token_Record, ev: contrac
         tool_name = ev.tool_name, payload = string(payload)}
     live.tool_live_extension(&bridge_tool_tracker, inst, []live.Event{e})
 }
-bridge_tool_live_shell :: proc(s: Bridge_Shell_Session, starting: bool, replaced_seq: int = -1) {
-    if bridge_tool_tracker.get_instance == nil do return
-    row := live.Shell{session_id = s.session_id, kind = "run" if s.kind == .Run else "",
-        agent_instance_id = s.agent_instance_id, run_seq = s.run_seq, command = s.cmd,
-        started_at_ms = s.started_unix_ms, finished_at_ms = s.finished_unix_ms,
-        status = bridge_shell_session_status_str(s.status), exit_code = s.exit_code, exit_code_set = s.exit_code_set}
-    if starting && replaced_seq >= 0 { row.started_at_ms = 0; row.finished_at_ms = 0 }
-    live.tool_live_shell(&bridge_tool_tracker, row, starting, replaced_seq)
-    // A very short process may exit between local registration and the start
-    // snapshot. The terminal row is an observed lifecycle fact, not inventory.
-    if starting && bridge_shell_session_status_is_terminal(s.status) do live.tool_live_shell(&bridge_tool_tracker,row,false)
-}
-bridge_tool_live_shell_exit :: proc(raw: string) {
-    if bridge_tool_tracker.get_instance == nil do return
-    id := extract_json_string(raw, "session_id", ""); defer delete(id)
-    session, ok := bridge_shell_session_snapshot(&bridge_shell_session_map, id)
-    if !ok do return
-    defer bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, session)
-    seq := extract_json_int(raw, "run_seq", 0)
-    // A late previous-run exit must not target a restarted process.
-    if seq != session.run_seq do return
-    session.exit_code = extract_json_int(raw, "exit_code", session.exit_code)
-    session.exit_code_set = true
-    status := extract_json_string(raw, "status", "exited"); defer delete(status)
-    switch status {
-    case "killed": session.status = .Killed
-    case "failed": session.status = .Failed
-    case: session.status = .Exited
-    }
-    bridge_tool_live_shell(session, false)
-}
-
 // Equality deliberately excludes revision: starting and removing a call within
 // an interval may leave only its completion, or no visible change after a reset.
 bridge_tool_live_visible :: proc(body: string, active_only := false) -> string {

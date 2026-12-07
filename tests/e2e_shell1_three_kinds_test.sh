@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REQ-SHELL-1 end-to-end: create a session of EACH of the three kinds over the
+# REQ-SHELL-1 end-to-end: create a session of each Hub kind (shell, server) over the
 # REST API, against a real hub + a real bridge, and prove the per-kind scope rules
 # are enforced server-side rather than only in the UI.
 #
@@ -8,11 +8,13 @@
 # bridge spawn -> status back on the row. A rename or a scope rule that is right
 # in the domain and wrong on the wire fails here and nowhere else.
 #
-#   1. run    — agent scoped: created WITH an agent_instance_id, rejected without
-#   2. shell  — bridge scoped: created bare, rejected when handed a chain_id
-#   3. server — chain+bridge scoped: created with a chain_id, rejected without
-#   4. the retired vocabulary (command / interactive / agent) is refused, not aliased
-#   5. a by-chain listing returns the server and NOT the agent-scoped run
+#   1. shell  — bridge scoped: created bare, rejected when handed an agent_instance_id
+#   2. server — chain+bridge scoped: created with a chain_id, rejected without
+#   3. the retired vocabulary (command / interactive / agent / run) is refused, not
+#      aliased; agent runs are Bridge-owned agent_run since Phase 5 and never become
+#      Hub sessions (covered by the src/bridge agent_run unit tests)
+#   4. a by-chain listing returns the server and NOT the shell; a by-agent listing
+#      is empty
 #
 # Stands up a THROWAWAY stack on its own ports and tears it down again. It never
 # touches a stack it did not start: every process it launches is recorded by PID
@@ -55,6 +57,9 @@ SESSION_IDS=()
 PIDS=()
 # shellcheck source=../scripts/lib/hub-oidc-dev.sh
 . "$ROOT/scripts/lib/hub-oidc-dev.sh"
+# The hub requires a NATS JetStream server (--nats-url); lr_nats_start runs a
+# private one under $WORK and lr_stop_svc stops only that one.
+. "$ROOT/scripts/local-runtime/lib.sh"
 # Browser-session auth for requests through the dev-proxy (filled after sign-in).
 AUTH=()
 pcurl() { curl "${AUTH[@]}" "$@"; }
@@ -76,6 +81,7 @@ cleanup() {
   # no other stack can share — never on the binary name alone.
   for pid in $(pgrep -f "pty-host.*$WORK" 2>/dev/null || true); do kill "$pid" 2>/dev/null || true; done
   sleep 1
+  lr_stop_svc "$WORK" nats >/dev/null 2>&1 || true
   rm -rf "$WORK"
   hub_oidc_stop_mock
 }
@@ -103,7 +109,8 @@ fi
 echo "[shell1] starting hub on 127.0.0.1:$HUB_PORT"
 hub_oidc_start_mock "$WORK" tanmay
 hub_oidc_export_env
-"$BIN/hub" --listen "127.0.0.1:$HUB_PORT" --db "$WORK/hub.db" --ui-origin "http://127.0.0.1:$PROXY_PORT" \
+NATS_URL="$(lr_nats_start "$WORK")" || { echo "[shell1] FAIL: could not start nats-server"; exit 1; }
+"$BIN/hub" --nats-url "$NATS_URL" --listen "127.0.0.1:$HUB_PORT" --db "$WORK/hub.db" --ui-origin "http://127.0.0.1:$PROXY_PORT" \
   > "$WORK/logs/hub.log" 2>&1 & PIDS+=($!)
 
 echo "[shell1] starting dev-proxy on 127.0.0.1:$PROXY_PORT (forwards the browser session; sign-in via mock OIDC)"
@@ -185,43 +192,10 @@ B_TOKEN="$(cat "$WORK/b.token")"
 echo "[shell1] bridge = $B_ID"
 
 CHAIN_ID="chain_shell1_e2e"
-
-# REQ-SHELL-2 UPDATE: `run` became AGENT-ONLY, enforced at the API. This script
-# creates a run to prove its SCOPE rules, so it now needs a real agent identity —
-# a user-authenticated create of kind=run is refused with 403 before scope is ever
-# reached, which would make every run assertion below fail for the wrong reason.
-#
-# The agent instance is created through the user API, then acted for with the
-# bridge bearer plus the instance assertion header, which is exactly how the
-# bridge relays an agent's own REST call.
-# The agent instance the run tests act as.
-#
-# SEEDED DIRECTLY INTO THE HUB DB, on purpose. Creating one through the API
-# requires a PROVIDER to be installed and enabled on the bridge (an agent instance
-# is something the hub can launch), and this suite is about shell sessions, not
-# about agent launching — making it depend on a provider binary would make it fail
-# on hosts where nothing is wrong with the code under test.
-#
-# Nothing about the AUTHORIZATION path is shortcut by this: the hub still verifies
-# the bridge bearer token, still looks the instance up, still checks the instance
-# belongs to the calling bridge, and still matches the assertion header. Only the
-# instance's creation is bypassed, and no assertion below depends on how it was
-# created.
+# No kind is agent-scoped any more: agent runs are Bridge-owned (agent_run) and
+# never become Hub shell sessions. This id is only used to prove that a shell or a
+# server handed an agent_instance_id is refused; it need not exist.
 AGENT_IID="inst_shell1_e2e"
-NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-if ! command -v sqlite3 >/dev/null 2>&1; then
-  echo "[shell1] FAIL: sqlite3 is required to seed the agent identity the run tests act as."
-  exit 1
-fi
-sqlite3 "$WORK/hub.db" "INSERT INTO agent_instances
-  (agent_instance_id, owner_user_id, agent_id, bridge_id, runtime_status, created_at, updated_at, last_seen_at)
-  VALUES ('$AGENT_IID','tanmay','agt_shell1_e2e','$B_ID','running','$NOW','$NOW','$NOW');"
-echo "[shell1] agent instance = $AGENT_IID (seeded)"
-
-agent_api()      { curl -s -X "$1" "http://127.0.0.1:$HUB_PORT$2" -H 'Content-Type: application/json' \
-                     -H "Authorization: Bearer $B_TOKEN" -H "X-Heimdall-Instance-Token: hit_$AGENT_IID" ${3:+-d "$3"}; }
-agent_api_code() { curl -s -o /dev/null -w '%{http_code}' -X "$1" "http://127.0.0.1:$HUB_PORT$2" -H 'Content-Type: application/json' \
-                     -H "Authorization: Bearer $B_TOKEN" -H "X-Heimdall-Instance-Token: hit_$AGENT_IID" ${3:+-d "$3"}; }
 
 create() { # $1 = json body -> prints session_id ("" on failure)
   api POST "/api/v1/bridges/$B_ID/shells" "$1" \
@@ -235,17 +209,8 @@ session_field() { # $1 = session_id, $2 = field
   api GET "/api/v1/shells/$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["session"][sys.argv[1]])' "$2"
 }
 
-# ---- 1. each of the three kinds is creatable, scoped per its own rule -----------
+# ---- 1. each kind is creatable, scoped per its own rule --------------------------
 echo "[shell1] creating one session of each kind"
-
-RUN_ID="$(agent_api POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"echo hello-run\",\"cwd\":\"$WORK\"}" \
-  | python3 -c 'import json,sys
-try:
-    print(json.load(sys.stdin)["data"]["session"]["session_id"])
-except Exception:
-    print("")')"
-SESSION_IDS+=("$RUN_ID")
-[ -n "$RUN_ID" ] && ok "run created over REST" || bad "run created over REST"
 
 SHELL_ID="$(create "{\"kind\":\"shell\",\"cwd\":\"$WORK\",\"label\":\"shell1-term\"}")"
 SESSION_IDS+=("$SHELL_ID")
@@ -256,7 +221,6 @@ SESSION_IDS+=("$SERVER_ID")
 [ -n "$SERVER_ID" ] && ok "server created over REST" || bad "server created over REST"
 
 # The kind round-trips through the DB as the NEW spelling, not a legacy one.
-[ -n "$RUN_ID" ]    && check "run row stores kind=run"       "run"    "$(session_field "$RUN_ID" kind)"
 [ -n "$SHELL_ID" ]  && check "shell row stores kind=shell"   "shell"  "$(session_field "$SHELL_ID" kind)"
 [ -n "$SERVER_ID" ] && check "server row stores kind=server" "server" "$(session_field "$SERVER_ID" kind)"
 
@@ -266,10 +230,6 @@ SESSION_IDS+=("$SERVER_ID")
 
 # Scope columns are populated per the kind's rule and left EMPTY where unused,
 # rather than filled with noise.
-[ -n "$RUN_ID" ] && {
-  check "run carries its agent_instance_id" "$AGENT_IID" "$(session_field "$RUN_ID" agent_instance_id)"
-  check "run leaves chain_id empty"         ""           "$(session_field "$RUN_ID" chain_id)"
-}
 [ -n "$SHELL_ID" ] && {
   check "shell leaves chain_id empty"          "" "$(session_field "$SHELL_ID" chain_id)"
   check "shell leaves agent_instance_id empty" "" "$(session_field "$SHELL_ID" agent_instance_id)"
@@ -281,13 +241,6 @@ SESSION_IDS+=("$SERVER_ID")
 
 # ---- 2. scope is enforced SERVER-SIDE, not just in the UI -----------------------
 echo "[shell1] checking the negative cases are rejected by the hub"
-# A run with no agent scope. Asserted through an agent identity WITHOUT an
-# instance assertion is not possible here (the header is what makes it an agent),
-# so this now checks the user path, where REQ-SHELL-2's starter rule refuses first
-# with 403. The scope-missing case itself is covered by the service unit test
-# test_shell_session_create_rejects_a_kind_missing_its_scope.
-check "a run started by a USER is rejected (run is agent-only)" "403" \
-  "$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"echo nope\",\"agent_instance_id\":\"$AGENT_IID\"}")"
 check "a server with no chain_id is rejected" "400" \
   "$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"server\",\"cmd\":\"sleep 1\"}")"
 check "a shell carrying an agent_instance_id is rejected" "400" \
@@ -295,24 +248,26 @@ check "a shell carrying an agent_instance_id is rejected" "400" \
 check "a server carrying an agent_instance_id is rejected" "400" \
   "$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"server\",\"cmd\":\"sleep 1\",\"chain_id\":\"$CHAIN_ID\",\"agent_instance_id\":\"$AGENT_IID\"}")"
 
-# ---- 3. the retired vocabulary is refused, not aliased --------------------------
-for retired in command interactive agent; do
+# ---- 3. retired kinds are refused, not aliased ----------------------------------
+# `run` joined this list in Phase 5: agent runs are Bridge-owned agent_run now.
+for retired in command interactive agent run; do
   check "kind=$retired is refused, not aliased" "400" \
     "$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"$retired\",\"cmd\":\"echo x\"}")"
 done
 
-# ---- 4. a by-chain listing respects per-kind scope ------------------------------
-# chain is a scope key for `server` only, so the agent-scoped run must not appear
-# under a chain-narrowed query even though both belong to this owner.
+# ---- 4. listings respect per-kind scope -----------------------------------------
+# chain is a scope key for `server` only, so the bridge-scoped shell must not
+# appear under a chain-narrowed query even though both belong to this owner.
 CHAIN_KINDS="$(api GET "/api/v1/shells?chain_id=$CHAIN_ID" | python3 -c '
 import json,sys
 print(",".join(sorted(s["kind"] for s in json.load(sys.stdin)["data"]["sessions"])))')"
 check "a by-chain listing returns servers only" "server" "$CHAIN_KINDS"
 
+# No kind is scoped by agent instance any more, so a by-agent listing is empty.
 AGENT_KINDS="$(api GET "/api/v1/shells?agent_instance_id=$AGENT_IID" | python3 -c '
 import json,sys
 print(",".join(sorted(s["kind"] for s in json.load(sys.stdin)["data"]["sessions"])))')"
-check "a by-agent listing returns runs only" "run" "$AGENT_KINDS"
+check "a by-agent listing is empty (no kind is agent-scoped)" "" "$AGENT_KINDS"
 
 echo
 echo "[shell1] ---------------------------------------------"

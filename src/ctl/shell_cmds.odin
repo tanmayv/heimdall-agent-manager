@@ -40,8 +40,6 @@ ctl_agentmode_shell :: proc(endpoint, token: string, tokens, args: []string) {
 		ctl_shell_status(endpoint, token, tokens, args)
 	case "serve":
 		ctl_shell_serve(endpoint, token, tokens, args)
-	case "background":
-		ctl_shell_background(endpoint, token, tokens, args)
 	case "kill":
 		ctl_shell_kill(endpoint, token, tokens, args)
 	case "signal":
@@ -201,8 +199,6 @@ Ctl_Shell_Create_Body :: struct {
 	project_id:        string     `json:"project_id,omitempty"`,
 	chain_id:          string     `json:"chain_id,omitempty"`,
 	agent_instance_id: string     `json:"agent_instance_id,omitempty"`,
-	conversation_id:   string     `json:"conversation_id,omitempty"`,
-	background:        Maybe(bool) `json:"background,omitempty"`,
 	session_id:        string     `json:"session_id,omitempty"`,
 	enc_spec:          string     `json:"enc_spec,omitempty"`,
 }
@@ -225,7 +221,7 @@ ctl_shell_start :: proc(endpoint, token: string, tokens, args: []string) {
 		return
 	}
 	// Defaults to `shell`, the kind a person starting a session from the CLI means.
-	// `run` is agent-scoped and needs an --agent, so it is never the default here.
+	// A one-shot command is `shell run` (an agent_run), never a session kind.
 	kind := option_value(args, "--kind", "shell")
 	// cmd and cwd go only inside the sealed enc_spec (never in clear to the hub).
 	cmd_val := option_value(args, "--cmd", "")
@@ -245,14 +241,13 @@ ctl_shell_start :: proc(endpoint, token: string, tokens, args: []string) {
 // ---- agent context resolution (serve) ----------------------------------------
 
 // Ctl_Shell_Context is the identity `serve` needs to fill a session's scope
-// columns: which bridge to create on, which chain a server belongs to, and which
-// conversation started it. (`run` needs none of it: the bridge takes the agent
+// columns: which bridge to create on and which chain a server belongs to. (`run`
+// needs none of it: the bridge takes the agent
 // instance from the agent token, and a run makes no Hub row to scope.)
 Ctl_Shell_Context :: struct {
 	bridge_id:         string,
 	agent_instance_id: string,
 	chain_id:          string,
-	conversation_id:   string,
 	project_id:        string,
 }
 
@@ -298,7 +293,6 @@ ctl_shell_context :: proc(endpoint, token: string) -> (Ctl_Shell_Context, bool) 
 		bridge_id         = strings.clone(read(node, "bridge_id")),
 		agent_instance_id = strings.clone(read(node, "agent_instance_id")),
 		chain_id          = strings.clone(read(node, "chain_id")),
-		conversation_id   = strings.clone(read(node, "conversation_id")),
 		project_id        = strings.clone(read(node, "project_id")),
 	}
 	return ctx, ctx.agent_instance_id != ""
@@ -501,10 +495,6 @@ ctl_shell_serve :: proc(endpoint, token: string, tokens, args: []string) {
 	// chain_id + bridge_id are a server's SCOPE KEY: the chain summary lists every
 	// server started for that chain, whoever started it.
 	body := Ctl_Shell_Create_Body{kind = "server", chain_id = chain_id}
-	// From context, no flag — same reasoning as `run` above (REQ-SHELL-5 AC9). A server
-	// is chain-scoped, so this is an annotation recording who started it rather than a
-	// scope column, and it is still the starting agent's own conversation.
-	body.conversation_id = ctx.conversation_id
 	body.project_id = option_value(args, "--project", ctx.project_id)
 	// agent_instance_id is deliberately NOT sent: a server is chain-scoped, and the
 	// hub refuses one that names an agent instance.
@@ -514,25 +504,6 @@ ctl_shell_serve :: proc(endpoint, token: string, tokens, args: []string) {
 	ctl_shell_attach_enc_spec(endpoint, token, bridge_id, "server", args, cmd, cwd_val, &body)
 
 	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("bridges", bridge_id, "shells"), body = httpc.json_body(body)})
-}
-
-// background — POST /api/v1/shells/{session_id}/background
-// Converts a live FOREGROUND run to a background one. One-way: a run that is
-// already background, or already finished, is refused rather than silently
-// accepted.
-ctl_shell_background :: proc(endpoint, token: string, tokens, args: []string) {
-	sid := pos(tokens, 1)
-	if sid == "" {
-		fmt.println(`{"ok":false,"message":"shell background requires <session_id>"}`)
-		return
-	}
-	// An agent run has no Hub session to flip: interrupting its foreground `shell
-	// run` already backgrounds it (the bridge notices the waiter leave).
-	if ctl_shell_is_run_id(sid) {
-		fmt.println(`{"ok":false,"message":"shell background applies to a session id; a run_... is backgrounded by interrupting its foreground shell run (it keeps running and you get a notice when it ends), or start it with --bg"}`)
-		return
-	}
-	ctl_shell_rest(endpoint, token, {method = .POST, path = ctl_api("shells", sid, "background"), body = ctl_empty_object_body()})
 }
 
 // kill — a run id: agent.run.kill (SIGTERM, then SIGKILL after a grace period),
@@ -821,8 +792,6 @@ CTL_SHELL_HELP := [?]string{
 	"  restart <session_id>                 Stop then restart a session.",
 	"        Prints: {session_id, pid, status}",
 	"  capture <session_id>                 Snapshot current terminal screen content.",
-	"  background <session_id>              Legacy: move a FOREGROUND Hub-session run",
-	"        to the background. A run_... id needs none: interrupt it instead.",
 	"",
 	"AUTH",
 	"  ham-ctl shell authenticates with your AGENT token: HEIMDALL_AGENT_TOKEN,",

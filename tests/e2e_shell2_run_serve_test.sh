@@ -1,25 +1,21 @@
 #!/usr/bin/env bash
-# REQ-SHELL-2 end-to-end: `run` and `serve` over the shared create path, with
-# EXPLICIT backgrounding, against a real hub + a real bridge.
+# REQ-SHELL-2 end-to-end: `serve` (kind=server) over the shared create path,
+# against a real hub + a real bridge, acting as a genuine agent identity (bridge
+# bearer + X-Heimdall-Instance-Token), which is how `ham-ctl shell serve` reaches
+# the hub.
 #
-# What this covers that the unit tests cannot: the whole path, and specifically the
-# AUTHORIZATION boundary. `run` is agent-only, so it is exercised with a genuine
-# agent identity (bridge bearer + X-Heimdall-Instance-Token) rather than as a user
-# — which is the only way to prove both that an agent CAN and a user CANNOT.
+# Phase 5 removed kind=run from the hub: agent runs (`ham-ctl shell run`) are
+# Bridge-owned agent_run, never hub sessions, and are covered by the src/bridge
+# agent_run unit tests. The run, --bg, background-conversion and >15s checks that
+# used to live here were deleted with it.
 #
-#   1. AC5   a USER creating kind=run is refused by the hub
-#   2. AC1   an agent's foreground run blocks, returns output inline, notifies nothing
-#   3. AC2   --bg returns immediately with a session id
-#   4. AC4   BRIDGE_SHELL_ASYNC_THRESHOLD is GONE from the tree, and a >15s
-#            foreground run still returns inline rather than being auto-backgrounded
-#   5. AC6   rows carry agent_instance_id / chain_id / conversation id / cmd / cwd / pid
-#   6. AC7   the spec file exists while live and is gone once terminal
-#   7. AC8   DELETE kills an agent-started run and an agent-started server
-#   8. AC9   output is readable on demand via /log and is NOT in the hub DB
-#   9. AC11  serve is reachable through the existing preview/tunnel path; a serve
+#   1. kind=run is refused by the hub; an omitted kind still yields a session
+#   2. AC9   the hub DB has no output column
+#   3. AC11  serve is reachable through the existing preview/tunnel path; a serve
 #            with no --port starts fine and exposes nothing
-#  10. AC13  two live sessions cannot hold one port; the port is released on exit
-#  11. AC14  over-cap creates are refused
+#   4. AC13  two live sessions cannot hold one port; the port is released on exit
+#   5. AC8   DELETE kills an agent-started server
+#   6. AC14  over-cap creates are refused
 #
 # Stands up a THROWAWAY stack on its own ports and tears it down again. It never
 # touches a stack it did not start: every process it launches is recorded by PID
@@ -36,7 +32,6 @@
 #   S2_BRIDGE_LOCAL bridge local endpoint port      (default 49932)
 #   S2_SERVE_PORT   port the test server binds       (default 8911)
 #   S2_KEEP=1       leave the stack running afterwards
-#   S2_SKIP_SLOW=1  skip the >15s foreground check (AC4's behavioural half)
 #   ODIN            odin binary (default: odin on PATH, else via nix develop)
 #
 # Requires a working odin toolchain (the repo's nix dev shell provides one),
@@ -65,6 +60,9 @@ SESSION_IDS=()
 PIDS=()
 # shellcheck source=../scripts/lib/hub-oidc-dev.sh
 . "$ROOT/scripts/lib/hub-oidc-dev.sh"
+# The hub requires a NATS JetStream server (--nats-url); lr_nats_start runs a
+# private one under $WORK and lr_stop_svc stops only that one.
+. "$ROOT/scripts/local-runtime/lib.sh"
 # Browser-session auth for requests through the dev-proxy (filled after sign-in).
 AUTH=()
 pcurl() { curl "${AUTH[@]}" "$@"; }
@@ -82,6 +80,7 @@ cleanup() {
   sleep 1
   for pid in $(pgrep -f "pty-host.*$WORK" 2>/dev/null || true); do kill "$pid" 2>/dev/null || true; done
   sleep 1
+  lr_stop_svc "$WORK" nats >/dev/null 2>&1 || true
   rm -rf "$WORK"
   hub_oidc_stop_mock
 }
@@ -108,7 +107,8 @@ fi
 echo "[shell2] starting hub on 127.0.0.1:$HUB_PORT"
 hub_oidc_start_mock "$WORK" tanmay
 hub_oidc_export_env
-"$BIN/hub" --listen "127.0.0.1:$HUB_PORT" --db "$WORK/hub.db" --ui-origin "http://127.0.0.1:$PROXY_PORT" \
+NATS_URL="$(lr_nats_start "$WORK")" || { echo "[shell2] FAIL: could not start nats-server"; exit 1; }
+"$BIN/hub" --nats-url "$NATS_URL" --listen "127.0.0.1:$HUB_PORT" --db "$WORK/hub.db" --ui-origin "http://127.0.0.1:$PROXY_PORT" \
   > "$WORK/logs/hub.log" 2>&1 & PIDS+=($!)
 
 echo "[shell2] starting dev-proxy on 127.0.0.1:$PROXY_PORT (forwards the browser session; sign-in via mock OIDC)"
@@ -186,9 +186,8 @@ B_ID="$(api GET /api/v1/bridges | python3 -c 'import json,sys; print(json.load(s
 B_TOKEN="$(cat "$WORK/b.token")"
 echo "[shell2] bridge = $B_ID"
 
-# An agent identity on THIS bridge. `run` is agent-only, so without one the
-# positive half of every run assertion below is untestable.
-# The agent instance the run tests act as.
+# An agent identity on THIS bridge: the servers below are started as an agent,
+# exactly as `ham-ctl shell serve` does.
 #
 # SEEDED DIRECTLY INTO THE HUB DB, on purpose. Creating one through the API
 # requires a PROVIDER to be installed and enabled on the bridge (an agent instance
@@ -204,7 +203,7 @@ echo "[shell2] bridge = $B_ID"
 AGENT_IID="inst_shell2_e2e"
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if ! command -v sqlite3 >/dev/null 2>&1; then
-  echo "[shell2] FAIL: sqlite3 is required to seed the agent identity the run tests act as."
+  echo "[shell2] FAIL: sqlite3 is required to seed the agent identity the serve tests act as."
   exit 1
 fi
 sqlite3 "$WORK/hub.db" "INSERT INTO agent_instances
@@ -236,95 +235,25 @@ except Exception: print("")' "$2"; }
 
 CHAIN_ID="chain_shell2_e2e"
 
-# ---- AC5: a USER cannot start a run -------------------------------------------
-echo "[shell2] AC5: a user may not start a run"
-check "AC5: a user creating kind=run is refused" "403" \
-  "$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"echo nope\",\"agent_instance_id\":\"$AGENT_IID\"}")"
+# ---- kind=run is gone from the hub ------------------------------------------
+echo "[shell2] kind=run is refused (agent runs are Bridge-owned agent_run)"
+check "an agent creating kind=run is refused" "400" \
+  "$(agent_api_code POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"echo nope\",\"cwd\":\"$WORK\"}")"
+check "the retired /background route is gone" "404" \
+  "$(api_code POST "/api/v1/shells/sh_missing/background" '{}')"
 
-# N3: an omitted kind no longer defaults to a kind the caller cannot start.
+# N3: an omitted kind defaults to a kind the caller can start.
 NOKIND_CODE="$(api_code POST "/api/v1/bridges/$B_ID/shells" "{\"cmd\":\"true\",\"cwd\":\"$WORK\"}")"
 check "N3: a user omitting kind gets a session, not a confusing 400" "200" "$NOKIND_CODE"
 
-# ---- AC1 / AC6 / AC7 / AC9: an agent's FOREGROUND run --------------------------
-echo "[shell2] AC1: an agent's foreground run"
-FG_RESP="$(agent_api POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"echo hello-foreground\",\"cwd\":\"$WORK\",\"conversation_id\":\"chat_e2e\"}")"
-FG_ID="$(printf '%s' "$FG_RESP" | sid_of)"
-SESSION_IDS+=("$FG_ID")
-[ -n "$FG_ID" ] && ok "AC5/AC1: an AGENT may start a run" || { bad "an agent could not start a run: $FG_RESP"; }
-
-if [ -n "$FG_ID" ]; then
-  # AC6: the identity columns a run must carry to be renderable at all.
-  check "AC6: run carries its agent_instance_id" "$AGENT_IID" "$(session_field "$FG_ID" agent_instance_id)"
-  check "AC6: run carries the triggering conversation" "chat_e2e" "$(session_field "$FG_ID" conversation_id)"
-  check "AC6: run carries its cmd"  "echo hello-foreground" "$(session_field "$FG_ID" cmd)"
-  check "AC6: run carries its cwd"  "$WORK"                 "$(session_field "$FG_ID" cwd)"
-  check "AC6: run leaves chain_id empty (agent scoped)" "" "$(session_field "$FG_ID" chain_id)"
-  PID_VAL="$(session_field "$FG_ID" pid)"
-  [ "${PID_VAL:-0}" -gt 0 ] 2>/dev/null && ok "AC6: run records a pid" || bad "AC6: run records a pid (got '$PID_VAL')"
-  # AC1: a foreground run is NOT background.
-  check "AC1: a foreground run is not marked background" "False" "$(session_field "$FG_ID" background | python3 -c 'import sys; print(str(sys.stdin.read().strip()=="True"))')"
-
-  # AC9: output is readable on demand, and is NOT in the hub DB.
-  LOG_BODY="$(api GET "/api/v1/shells/$FG_ID/log")"
-  contains "AC9: output is readable on demand via /log" "$LOG_BODY" "hello-foreground"
-fi
-
-# AC9, the no-DB half. Asserted against the SCHEMA: if there is nowhere to put
-# output, no future code path can start putting it there.
+# AC9: output never lives in the hub DB. Asserted against the SCHEMA: if there is
+# nowhere to put output, no future code path can start putting it there.
 if command -v sqlite3 >/dev/null 2>&1; then
   COLS="$(sqlite3 "$WORK/hub.db" 'PRAGMA table_info(shell_sessions);' | cut -d'|' -f2 | tr '\n' ' ')"
   absent "AC9: the hub DB has no output column"  "$COLS" "output"
   absent "AC9: the hub DB has no stdout column"  "$COLS" "stdout"
 else
   echo "[shell2] note: sqlite3 not on PATH; the no-DB schema check is covered by the repo unit test instead"
-fi
-
-# ---- AC2: --bg returns immediately --------------------------------------------
-echo "[shell2] AC2: a background run returns immediately"
-BG_START="$(date +%s)"
-BG_RESP="$(agent_api POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"sleep 60\",\"cwd\":\"$WORK\",\"background\":true,\"conversation_id\":\"chat_e2e\"}")"
-BG_END="$(date +%s)"
-BG_ID="$(printf '%s' "$BG_RESP" | sid_of)"
-SESSION_IDS+=("$BG_ID")
-[ -n "$BG_ID" ] && ok "AC2: --bg returns a session id" || bad "AC2: --bg returns a session id ($BG_RESP)"
-[ $((BG_END - BG_START)) -lt 10 ] && ok "AC2: --bg returned without waiting for the 60s command" \
-  || bad "AC2: --bg took $((BG_END - BG_START))s, which means it waited"
-
-# AC7: the spec exists on the bridge while the run is live.
-if [ -n "$BG_ID" ]; then
-  [ -f "$WORK/data-b/shell_sessions/$BG_ID.json" ] \
-    && ok "AC7: the spec file exists while the run is live" \
-    || bad "AC7: the spec file exists while the run is live (looked in $WORK/data-b/shell_sessions/)"
-fi
-
-# ---- AC3: conversion of a live foreground run ---------------------------------
-echo "[shell2] AC3: converting a live run to background"
-if [ -n "$BG_ID" ]; then
-  # Already background: the conversion is ONE-WAY, so this must be refused rather
-  # than silently accepted.
-  check "AC3: a run already background is refused (one-way)" "409" \
-    "$(api_code POST "/api/v1/shells/$BG_ID/background" '{}')"
-fi
-CONV_RESP="$(agent_api POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"sleep 45\",\"cwd\":\"$WORK\",\"background\":true,\"conversation_id\":\"chat_e2e\"}")"
-CONV_ID="$(printf '%s' "$CONV_RESP" | sid_of)"
-SESSION_IDS+=("$CONV_ID")
-
-# ---- AC8: DELETE kills an agent-started run -----------------------------------
-echo "[shell2] AC8: DELETE kills an agent-started run"
-if [ -n "$BG_ID" ]; then
-  check "AC8: DELETE on an agent-started run is accepted" "200" \
-    "$(api_code DELETE "/api/v1/shells/$BG_ID")"
-  for _ in $(seq 1 40); do
-    ST="$(session_field "$BG_ID" status)"
-    [ "$ST" != "running" ] && break || sleep 0.25
-  done
-  ST="$(session_field "$BG_ID" status)"
-  [ "$ST" != "running" ] && ok "AC8: the killed run reaches a terminal status (got '$ST')" \
-    || bad "AC8: the killed run is still running"
-  # AC7's second half: the spec is gone once terminal.
-  [ ! -f "$WORK/data-b/shell_sessions/$BG_ID.json" ] \
-    && ok "AC7: the spec file is gone once the run is terminal" \
-    || bad "AC7: the spec file is still present after the run ended"
 fi
 
 # ---- AC11 / AC13: serve, ports, and the preview path ---------------------------
@@ -371,9 +300,7 @@ if [ -n "$SRV_ID" ]; then
 fi
 
 # ---- AC14: caps ----------------------------------------------------------------
-# Exercised against the SERVER cap, which is the smaller of the two, so the test
-# is bounded. The run cap is the same code path with a different scope column and
-# is covered by the service unit tests.
+# Exercised against the per-chain SERVER cap, which keeps the test bounded.
 echo "[shell2] AC14: the per-chain server cap"
 CAP_CHAIN="chain_shell2_cap"
 CAP_N=0
@@ -393,32 +320,6 @@ try:
 except Exception: pass'); do
   SESSION_IDS+=("$sid")
 done
-
-# ---- AC4, behavioural half: a >15s foreground run is NOT auto-backgrounded ------
-if [ "${S2_SKIP_SLOW:-0}" = "1" ]; then
-  echo "[shell2] S2_SKIP_SLOW=1 — skipping the >15s foreground check"
-else
-  echo "[shell2] AC4: a >15s foreground run still returns inline (this takes ~18s)"
-  SLOW_START="$(date +%s)"
-  SLOW_RESP="$(agent_api POST "/api/v1/bridges/$B_ID/shells" "{\"kind\":\"run\",\"cmd\":\"sleep 18; echo slow-but-inline\",\"cwd\":\"$WORK\",\"conversation_id\":\"chat_e2e\"}")"
-  SLOW_ID="$(printf '%s' "$SLOW_RESP" | sid_of)"
-  SESSION_IDS+=("$SLOW_ID")
-  if [ -n "$SLOW_ID" ]; then
-    for _ in $(seq 1 120); do
-      [ "$(session_field "$SLOW_ID" status)" != "running" ] && break || sleep 0.5
-    done
-    SLOW_END="$(date +%s)"
-    [ $((SLOW_END - SLOW_START)) -ge 15 ] && ok "AC4: the run genuinely ran past the old 15s threshold" \
-      || bad "AC4: the slow run finished too fast to prove anything"
-    # THE POINT: it was never converted. background stays false however long it ran.
-    check "AC4: a >15s run is NOT auto-backgrounded" "false" \
-      "$(session_field "$SLOW_ID" background | tr 'A-Z' 'a-z')"
-    SLOW_LOG="$(api GET "/api/v1/shells/$SLOW_ID/log")"
-    contains "AC4: and its output is still readable inline" "$SLOW_LOG" "slow-but-inline"
-  else
-    bad "AC4: the slow run could not be created ($SLOW_RESP)"
-  fi
-fi
 
 echo
 echo "[shell2] ---------------------------------------------"

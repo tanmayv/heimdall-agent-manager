@@ -33,6 +33,7 @@ new_shell_session_repository :: proc(impl: ^Shell_Session_Repo_SQLite, conn: ^Co
 		delete_terminal_before_owners = shell_session_delete_terminal_before_owners_sqlite,
 		list_live_bridge_ids = shell_session_list_live_bridge_ids_sqlite,
 		list_live_by_kind    = shell_session_list_live_by_kind_sqlite,
+		count_live_by_bridge_status = shell_session_count_live_by_bridge_status_sqlite,
 	}
 }
 
@@ -40,9 +41,12 @@ new_shell_session_repository :: proc(impl: ^Shell_Session_Repo_SQLite, conn: ^Co
 // 0:session_id 1:owner_user_id 2:bridge_id 3:project_id 4:chain_id
 // 5:agent_instance_id 6:kind 7:label 8:cmd 9:cwd 10:status
 // 11:exit_code 12:pid 13:server_port 14:started_at 15:finished_at
-// 16:created_at 17:last_activity_at 18:background 19:conversation_id
-// 20:kill_requested_at 21:run_seq 22:app_run_id
-shell_session_select_cols :: "session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id, kind, label, cmd, cwd, status, exit_code, pid, server_port, started_at, finished_at, created_at, last_activity_at, background, conversation_id, kill_requested_at, run_seq, app_run_id"
+// 16:created_at 17:last_activity_at 18:kill_requested_at 19:run_seq 20:app_run_id
+//
+// The legacy `background` and `conversation_id` columns (migration 049, kind=run
+// only) stay in the schema with their DEFAULTs but are no longer read or written:
+// agent command runs moved to the Bridge-owned agent_run store.
+shell_session_select_cols :: "session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id, kind, label, cmd, cwd, status, exit_code, pid, server_port, started_at, finished_at, created_at, last_activity_at, kill_requested_at, run_seq, app_run_id"
 
 shell_session_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Shell_Session {
 	s: domain.Shell_Session
@@ -72,17 +76,12 @@ shell_session_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Shell_Session {
 	s.finished_at      = column_text(stmt, 15)
 	s.created_at       = column_text(stmt, 16)
 	s.last_activity_at = column_text(stmt, 17)
-	// background is INTEGER NOT NULL DEFAULT 0 (migration 049); any non-zero
-	// reading is true, so a value written by anything but this repo still reads
-	// sensibly.
-	if v, ok := strconv.parse_int(column_text_unowned(stmt, 18)); ok { s.background = v != 0 }
-	s.conversation_id  = column_text(stmt, 19)
-	s.kill_requested_at = column_text(stmt, 20)
+	s.kill_requested_at = column_text(stmt, 18)
 	// run_seq is INTEGER NOT NULL DEFAULT 0 (migration 051). A row written before
 	// 051 reads back as run 0, which is the same value a never-restarted session
 	// carries, so old rows and new ones agree without a backfill.
-	if v, ok := strconv.parse_int(column_text_unowned(stmt, 21)); ok do s.run_seq = v
-	s.app_run_id = column_text(stmt, 22)
+	if v, ok := strconv.parse_int(column_text_unowned(stmt, 19)); ok do s.run_seq = v
+	s.app_run_id = column_text(stmt, 20)
 	return s
 }
 
@@ -98,18 +97,11 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 	query := fmt.tprintf(`INSERT INTO shell_sessions (
 		session_id, owner_user_id, bridge_id, project_id, chain_id, agent_instance_id,
 		kind, label, cmd, cwd, status, exit_code, pid, server_port,
-		started_at, finished_at, created_at, last_activity_at, background, conversation_id,
+		started_at, finished_at, created_at, last_activity_at,
 		kill_requested_at, run_seq, app_run_id
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(bridge_id, session_id) DO UPDATE SET
 		status           = excluded.status,
-		-- background is ONE-WAY (domain.shell_session_run_may_background): MAX, not
-		-- assignment, so a bridge-event upsert that carries the default 0 -- every
-		-- shell_exited report does -- cannot silently clear a run the user has
-		-- already backgrounded. Same guard in spirit as the pid/server_port CASEs
-		-- above, expressed as MAX because the value is a one-way boolean.
-		background       = MAX(excluded.background, shell_sessions.background),
-		conversation_id  = CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE shell_sessions.conversation_id END,
 		exit_code        = excluded.exit_code,
 		pid              = CASE WHEN excluded.pid != 0 THEN excluded.pid ELSE shell_sessions.pid END,
 		server_port      = CASE WHEN excluded.server_port != 0 THEN excluded.server_port ELSE shell_sessions.server_port END,
@@ -140,7 +132,7 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 			WHEN excluded.kill_requested_at != '' THEN excluded.kill_requested_at
 			ELSE shell_sessions.kill_requested_at END,
 		-- run_seq (REQ-SHELL-4) is MONOTONIC, so MAX rather than assignment, for the
-		-- same reason background is MAX: only shell_session_restart advances it, and
+		-- reason it must never move backwards: only shell_session_restart advances it, and
 		-- every other writer carries whatever it last read. A bridge-event upsert that
 		-- raced a restart would otherwise roll the counter BACK to the run it knew
 		-- about, and the hub would then accept that run's stale exits as current --
@@ -149,15 +141,12 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 		-- Compare the effective merged row, not the incoming event. IS NOT is
 		-- NULL-safe for exit_code. The atomic predicate preserves concurrent MAX,
 		-- preserve-old and terminal kill-intent rules without another read.
-		WHERE (shell_sessions.status, shell_sessions.background,
-			shell_sessions.conversation_id, shell_sessions.exit_code,
+		WHERE (shell_sessions.status, shell_sessions.exit_code,
 			shell_sessions.pid, shell_sessions.server_port,
 			shell_sessions.finished_at, shell_sessions.last_activity_at,
 			shell_sessions.label, shell_sessions.cwd,
 			shell_sessions.kill_requested_at, shell_sessions.run_seq)
-		IS NOT (excluded.status, MAX(excluded.background, shell_sessions.background),
-			CASE WHEN excluded.conversation_id != '' THEN excluded.conversation_id ELSE shell_sessions.conversation_id END,
-			excluded.exit_code,
+		IS NOT (excluded.status, excluded.exit_code,
 			CASE WHEN excluded.pid != 0 THEN excluded.pid ELSE shell_sessions.pid END,
 			CASE WHEN excluded.server_port != 0 THEN excluded.server_port ELSE shell_sessions.server_port END,
 			CASE WHEN excluded.finished_at != '' THEN excluded.finished_at ELSE shell_sessions.finished_at END,
@@ -202,18 +191,16 @@ shell_session_upsert_sqlite :: proc(ctx: rawptr, session: domain.Shell_Session) 
 	bind_text(stmt, 16, session.finished_at)
 	bind_text(stmt, 17, session.created_at)
 	bind_text(stmt, 18, session.last_activity_at)
-	sqlite3_bind_int(stmt, 19, c.int(session.background ? 1 : 0))
-	bind_text(stmt, 20, session.conversation_id)
-	bind_text(stmt, 21, session.kill_requested_at)
-	sqlite3_bind_int(stmt, 22, c.int(session.run_seq))
+	bind_text(stmt, 19, session.kill_requested_at)
+	sqlite3_bind_int(stmt, 20, c.int(session.run_seq))
 	// Set once at insert: the conflict branch never moves a session to another run.
-	bind_text(stmt, 23, session.app_run_id)
+	bind_text(stmt, 21, session.app_run_id)
 	// The terminal set for the kill_requested_at CASE, bound after every value
 	// parameter so adding a status to the domain table shifts nothing above.
 	terminal := domain.SHELL_SESSION_TERMINAL_STATUSES
 	for st, i in terminal {
-		bind_text(stmt, 24 + i, st)
-		bind_text(stmt, 24 + len(terminal) + i, st)
+		bind_text(stmt, 22 + i, st)
+		bind_text(stmt, 22 + len(terminal) + i, st)
 	}
 
 	if sqlite3_step(stmt) != SQLITE_DONE {
@@ -732,6 +719,40 @@ shell_session_list_live_bridge_ids_sqlite :: proc(ctx: rawptr, limit: int) -> ([
 		// column_text (owned) rather than column_text_unowned: these ids outlive the
 		// finalize above, and the caller is documented as owning them.
 		append(&out, column_text(stmt, 0))
+	}
+	return out, domain.Domain_Error{}
+}
+
+// shell_session_count_live_by_bridge_status_sqlite backs the metrics collector: one
+// GROUP BY over the live rows instead of one listing per bridge. The live predicate is
+// built from domain.SHELL_SESSION_TERMINAL_STATUSES like every other live read here.
+shell_session_count_live_by_bridge_status_sqlite :: proc(ctx: rawptr, limit: int) -> ([dynamic]iface.Shell_Session_Live_Count, domain.Domain_Error) {
+	impl := (^Shell_Session_Repo_SQLite)(ctx)
+	out := make([dynamic]iface.Shell_Session_Live_Count)
+	if impl == nil || impl.conn == nil || impl.conn.db == nil {
+		return out, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	}
+	eff_limit := limit
+	if eff_limit <= 0 do eff_limit = 1024
+
+	terminal := domain.SHELL_SESSION_TERMINAL_STATUSES
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "SELECT bridge_id, status, COUNT(*) FROM shell_sessions WHERE bridge_id != '' AND status NOT IN (")
+	strings.write_string(&b, shell_session_terminal_placeholders())
+	strings.write_string(&b, ") GROUP BY bridge_id, status ORDER BY bridge_id ASC, status ASC LIMIT ?;")
+	query := strings.clone_to_cstring(strings.to_string(b), context.temp_allocator)
+
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, query, -1, &stmt, nil) != SQLITE_OK {
+		return out, domain.domain_error(.Internal_Error, "failed to prepare live session count")
+	}
+	defer sqlite3_finalize(stmt)
+	for st, i in terminal do bind_text(stmt, 1 + i, st)
+	sqlite3_bind_int(stmt, c.int(1 + len(terminal)), c.int(eff_limit))
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		n := 0
+		if v, ok := strconv.parse_int(column_text_unowned(stmt, 2)); ok do n = v
+		append(&out, iface.Shell_Session_Live_Count{bridge_id = column_text(stmt, 0), status = column_text(stmt, 1), count = n})
 	}
 	return out, domain.Domain_Error{}
 }

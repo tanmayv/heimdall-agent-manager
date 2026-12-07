@@ -63,7 +63,8 @@ bridge_shell_pid_alive :: proc(pid: int) -> bool {
 // exit_reported=true, so a reported session is never picked up again.
 //
 // Direct-child (pty_host=false) sessions are excluded: they are never in the daemon's
-// roster, and bridge_shell_session_reconcile_direct_child owns them.
+// roster; only a spec left by a previous bridge process can describe one, and
+// reconcile resolves it as an orphan.
 bridge_shell_session_is_sweep_candidate :: proc(sc: Bridge_Shell_Session_Scalars) -> bool {
 	if !sc.pty_host || sc.exit_reported do return false
 	switch sc.status {
@@ -95,8 +96,7 @@ bridge_shell_session_claim_exit :: proc(m: ^Bridge_Shell_Session_Map, session_id
 
 // bridge_shell_session_finalize_exit is THE exit path for a pty-host session, shared
 // by ChildExited (bridge_pty_host_apply_child_exited) and every safety-net caller in
-// this file: claim the exit, drop the crash-recovery spec, release a foreground waiter,
-// and enqueue shell_exited for the hub. exit_code_set=false is the "lost" case — the
+// this file: claim the exit, drop the crash-recovery spec, and enqueue shell_exited for the hub. exit_code_set=false is the "lost" case — the
 // process is gone and nobody observed its status — and the event then omits exit_code
 // rather than inventing one (see bridge_shell_exited_event_json).
 //
@@ -106,11 +106,6 @@ bridge_shell_session_finalize_exit :: proc(m: ^Bridge_Shell_Session_Map, session
 	if !claimed do return false
 	status_str := "killed" if final_status == .Killed else "exited"
 	bridge_shell_session_delete_spec(data_dir, session_id)
-	// REQ-SHELL-2 (W3): ONE exit event, TWO independent consumers. This releases a
-	// blocked FOREGROUND caller waiting on the session; the enqueue below is the hub
-	// notification path and must never be starved or replaced by the local waiter.
-	// The map already says terminal (claim above), which the released waiter re-reads.
-	bridge_shell_wait_signal_exit(session_id, final_status, exit_code, exit_code_set)
 	event := bridge_shell_exited_event_json(session_id, exit_code, exit_code_set, status_str, run_seq)
 	defer delete(event)
 	bridge_shell_exited_enqueue(event)

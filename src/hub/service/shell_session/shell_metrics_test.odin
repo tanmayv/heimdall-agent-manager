@@ -130,29 +130,22 @@ test_shell_metrics_input_counter_and_reason_mappers :: proc(t: ^testing.T) {
 Fake_Live_Repo :: struct {
 	bridge_id: string,
 	statuses:  []string,
+	calls:     int,
 }
 
+// fake_live_counts groups the fake's statuses the way the SQL GROUP BY does: one
+// row per distinct raw status. It counts calls so the test can assert the collector
+// issues ONE aggregate read per refresh, not one per bridge.
 @(private = "file")
-fake_live_bridge_ids :: proc(ctx: rawptr, limit: int) -> ([dynamic]string, domain.Domain_Error) {
+fake_live_counts :: proc(ctx: rawptr, limit: int) -> ([dynamic]iface.Shell_Session_Live_Count, domain.Domain_Error) {
 	f := (^Fake_Live_Repo)(ctx)
-	out := make([dynamic]string)
-	append(&out, strings.clone(f.bridge_id))
-	return out, domain.Domain_Error{}
-}
-
-@(private = "file")
-fake_live_by_bridge :: proc(ctx: rawptr, bridge_id: string, limit: int) -> ([dynamic]domain.Shell_Session, domain.Domain_Error) {
-	f := (^Fake_Live_Repo)(ctx)
-	out := make([dynamic]domain.Shell_Session)
-	if bridge_id != f.bridge_id do return out, domain.Domain_Error{}
-	for st, i in f.statuses {
-		append(&out, domain.Shell_Session{
-			session_id    = strings.clone("sh_live_"),
-			owner_user_id = strings.clone("user_m"),
-			bridge_id     = strings.clone(bridge_id),
-			status        = strings.clone(st),
-		})
-		_ = i
+	f.calls += 1
+	out := make([dynamic]iface.Shell_Session_Live_Count)
+	outer: for st in f.statuses {
+		for &g in out {
+			if g.status == st { g.count += 1; continue outer }
+		}
+		append(&out, iface.Shell_Session_Live_Count{bridge_id = strings.clone(f.bridge_id), status = strings.clone(st), count = 1})
 	}
 	return out, domain.Domain_Error{}
 }
@@ -170,11 +163,10 @@ test_shell_metrics_collector_reports_viewers_and_sessions :: proc(t: ^testing.T)
 	pair := metrics_make_pair(t)
 	defer metrics_close_pair(&pair)
 
-	fake := Fake_Live_Repo{bridge_id = "brg_metrics_collect", statuses = {"running", "running", "starting", "weird"}}
+	fake := Fake_Live_Repo{bridge_id = "brg_metrics_collect", statuses = {"running", "running", "starting", "weird", "odd"}}
 	repo := iface.Shell_Session_Repository{
-		ctx                  = rawptr(&fake),
-		list_live_bridge_ids = fake_live_bridge_ids,
-		list_live_by_bridge  = fake_live_by_bridge,
+		ctx                         = rawptr(&fake),
+		count_live_by_bridge_status = fake_live_counts,
 	}
 	svc := new_shell_session_service(repo = &repo)
 	defer shell_session_service_free(&svc)
@@ -191,7 +183,8 @@ test_shell_metrics_collector_reports_viewers_and_sessions :: proc(t: ^testing.T)
 	testing.expect(t, strings.contains(text, "heimdall_shell_viewers{bridge_id=\"brg_metrics_collect\"} 1\n"), "viewers gauge must count the attached socket per bridge")
 	testing.expect(t, strings.contains(text, "heimdall_shell_sessions{bridge_id=\"brg_metrics_collect\",state=\"running\"} 2\n"), "sessions gauge must group live rows by state")
 	testing.expect(t, strings.contains(text, "heimdall_shell_sessions{bridge_id=\"brg_metrics_collect\",state=\"starting\"} 1\n"))
-	testing.expect(t, strings.contains(text, "heimdall_shell_sessions{bridge_id=\"brg_metrics_collect\",state=\"other\"} 1\n"), "unknown states must collapse to other")
+	testing.expect(t, strings.contains(text, "heimdall_shell_sessions{bridge_id=\"brg_metrics_collect\",state=\"other\"} 2\n"), "unknown states must collapse to other, summing their groups")
+	testing.expect_value(t, fake.calls, 1)
 
 	// Detached: the collector must not touch the service any more.
 	shell_metrics_detach_service(&svc)

@@ -16,9 +16,8 @@ package agent
 //   - the overwritten fields are heap clones, not the literals or the single shared
 //     clock string that made the double-free one pointer freed once per instance.
 //
-// They go through reconcile_bridge_heartbeat itself on purpose. The AC12 service
-// tests call shell_session_background_runs_for_agent directly and never touch this
-// wiring, so they passed throughout.
+// They go through reconcile_bridge_heartbeat itself on purpose: tests that call the
+// downstream hooks directly never touch this wiring, so they passed throughout.
 
 import "core:strings"
 import "core:testing"

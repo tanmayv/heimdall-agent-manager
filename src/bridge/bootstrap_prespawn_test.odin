@@ -446,7 +446,7 @@ bridge_browser_profile_resolves_only_trusted_ancestor_alias :: proc(t: ^testing.
 @(test)
 bridge_browser_shell_desktop_env_preserves_explicit_values :: proc(t: ^testing.T) {
 	config := Bridge_Config{}
-	env := bridge_shell_child_env(.Run, {{"DISPLAY", ":99"}, {"DBUS_SESSION_BUS_ADDRESS", ""}}, &config)
+	env := bridge_shell_child_env(true, {{"DISPLAY", ":99"}, {"DBUS_SESSION_BUS_ADDRESS", ""}}, &config)
 	defer bridge_pty_host_spawn_request_delete({env = env})
 	values := [?][2]string{{"DISPLAY", ":99"}, {"DBUS_SESSION_BUS_ADDRESS", ""}}
 	for expected in values {
@@ -485,9 +485,10 @@ bridge_browser_profile_matches_in_agent_and_shell_children :: proc(t: ^testing.T
 		testing.expect_value(t, string(stdout), expected)
 	}
 
-	kinds := [?]Bridge_Shell_Session_Kind{.Run, .Shell, .Server}
-	for kind in kinds {
-		env := bridge_shell_child_env(kind, {{BRIDGE_BROWSER_PROFILE_ENV, "/unrelated"}}, &config)
+	// An agent run (no_pager) and a shell/server/app session (pager kept).
+	modes := [?]bool{true, false}
+	for no_pager in modes {
+		env := bridge_shell_child_env(no_pager, {{BRIDGE_BROWSER_PROFILE_ENV, "/unrelated"}}, &config)
 		defer bridge_pty_host_spawn_request_delete({env = env})
 		child_env := make([]string, len(env), context.temp_allocator)
 		for pair, i in env do child_env[i] = fmt.tprintf("%s=%s", pair[0], pair[1])

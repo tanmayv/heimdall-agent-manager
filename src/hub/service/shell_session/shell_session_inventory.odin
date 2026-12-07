@@ -101,7 +101,6 @@ Shell_Session_Inventory_Entry :: struct {
 	chain_id:          string `json:"chain_id"`,
 	agent_instance_id: string `json:"agent_instance_id"`,
 	app_run_id:        string `json:"app_run_id"`, // kind=app only
-	background:        bool   `json:"background"`,
 	pid:               int    `json:"pid"`,
 	server_port:       int    `json:"server_port"`,
 	run_seq:           int    `json:"run_seq"`,
@@ -511,7 +510,6 @@ _adopt_inventory_entry :: proc(
 		status            = entry.status,
 		pid               = entry.pid,
 		server_port       = entry.server_port,
-		background        = entry.background,
 		// HUB-ASSIGNED everywhere else, but there is no hub row to assign from here —
 		// the bridge's echo is the only record of which run this is, and taking it is
 		// what keeps a later exit for this run from being discarded as stale.

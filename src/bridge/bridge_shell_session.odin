@@ -4,8 +4,8 @@ package main
 //
 // Bridge_Shell_Session_Map owns the live session registry, mints session IDs,
 // persists spawn specs to disk for crash-recovery, and reconciles with the
-// daemon on reconnect. It is the backing store for EVERY kind — run, shell and
-// server — all of which are spawned through the pty-host path in
+// daemon on reconnect. It is the backing store for EVERY kind — shell, server
+// and app — all of which are spawned through the pty-host path in
 // hub_runtime_client.odin. The shared constants and output helpers live alongside it
 // in shell_common.odin.
 
@@ -26,9 +26,9 @@ import "core:time"
 // renamed Command->Run and Interactive->Shell and DELETED Agent outright; both
 // sides were changed together and neither accepts the old spellings, since there
 // is no back-compat requirement and a dual-accept parser would just keep the dead
-// vocabulary alive.
+// vocabulary alive. Run is gone too: agent one-shot runs are agent_run records
+// (agent_run.odin), never sessions.
 Bridge_Shell_Session_Kind :: enum {
-	Run,
 	Shell,
 	Server,
 	App, // started only by app_start, under the owner's grant (app_session.odin)
@@ -77,11 +77,6 @@ Bridge_Shell_Session :: struct {
 	started_at:        string, // RFC3339 UTC
 	finished_at:       string, // RFC3339 UTC; "" while running
 	shell_id:          string, // daemon shell_id (== session_id for every kind since REQ-SHELL-1)
-	// background — kind=run only, ONE-WAY, mirrors domain.Shell_Session.background.
-	// REQ-SHELL-2 deleted the implicit 15s auto-background rule, so this is set by
-	// an explicit --bg start or by a runtime conversion, never inferred from how
-	// long the run has taken. Only a background run notifies on completion.
-	background:        bool,
 	// pty_host — HOW this session was spawned, which is what reconcile must branch
 	// on. A session started through the hub path is spawned by the pty-host daemon
 	// and therefore APPEARS IN ITS ROSTER. The retired bridge-local exec path spawned
@@ -93,8 +88,8 @@ Bridge_Shell_Session :: struct {
 	// upgraded past that commit still finds direct-child specs on disk from before it,
 	// and reconcile asking the roster about a process that can never be in it is
 	// exactly the bug that killed healthy runs. It is deliberately not derived from
-	// `kind` — kind=run once arrived by both mechanisms, so kind never could answer
-	// "should the daemon roster know about this?"
+	// `kind` — a session kind never could answer "should the daemon roster know
+	// about this?"
 	pty_host:          bool,
 	// pty_host_provenance_known distinguishes "pty_host is false" from "nobody said".
 	// A spec written BEFORE REQ-SHELL-2 has no pty_host key at all, and it may
@@ -192,7 +187,7 @@ bridge_shell_session_map_allocator :: proc(m: ^Bridge_Shell_Session_Map) -> runt
 
 // Bridge_Shell_Session_Scalars is every field of Bridge_Shell_Session that is NOT
 // a string. Copying it out of the map is a plain value copy, so a caller that only
-// needs status/pid/kind/port/exit/background allocates nothing and frees nothing.
+// needs status/pid/kind/port/exit allocates nothing and frees nothing.
 Bridge_Shell_Session_Scalars :: struct {
 	kind:             Bridge_Shell_Session_Kind,
 	status:           Bridge_Shell_Session_Status,
@@ -200,7 +195,6 @@ Bridge_Shell_Session_Scalars :: struct {
 	server_port:      int,
 	exit_code:        int,
 	exit_code_set:    bool,
-	background:       bool,
 	pty_host:         bool,
 	pty_host_provenance_known: bool,
 	exit_reported:    bool,
@@ -353,7 +347,7 @@ bridge_shell_session_exists :: proc(m: ^Bridge_Shell_Session_Map, session_id: st
 
 // bridge_shell_session_scalars copies the string-free fields of a session out
 // from under the lock. This is the narrowest read and the one to reach for first:
-// status, pid, kind, server_port, exit_code and background answer most questions
+// status, pid, kind, server_port and exit_code answer most questions
 // asked of this map, and none of them needs an allocation.
 bridge_shell_session_scalars :: proc(m: ^Bridge_Shell_Session_Map, session_id: string) -> (Bridge_Shell_Session_Scalars, bool) {
 	sync.mutex_lock(&m.mu)
@@ -367,7 +361,6 @@ bridge_shell_session_scalars :: proc(m: ^Bridge_Shell_Session_Map, session_id: s
 		server_port      = s.server_port,
 		exit_code        = s.exit_code,
 		exit_code_set    = s.exit_code_set,
-		background       = s.background,
 		pty_host         = s.pty_host,
 		pty_host_provenance_known = s.pty_host_provenance_known,
 		exit_reported    = s.exit_reported,
@@ -453,8 +446,8 @@ bridge_shell_session_update_status :: proc(m: ^Bridge_Shell_Session_Map, session
 
 // bridge_shell_session_set_run_seq adopts a new hub-assigned run number for a live
 // session (REQ-SHELL-4) and returns an OWNED SNAPSHOT of the updated record so the
-// caller can re-save its spec — the same shape as bridge_shell_session_set_server_port
-// and bridge_shell_session_mark_background, and for the same reason.
+// caller can re-save its spec — the same shape as bridge_shell_session_set_server_port,
+// and for the same reason.
 //
 // THE SPEC RE-SAVE IS NOT OPTIONAL HERE. run_seq lives on the session AND in the
 // on-disk spec, and the spec is what a restarted BRIDGE reloads. Set it only in
@@ -486,24 +479,6 @@ bridge_shell_session_set_server_port :: proc(m: ^Bridge_Shell_Session_Map, sessi
 	defer sync.mutex_unlock(&m.mu)
 	if s, ok := &m.sessions[session_id]; ok {
 		s.server_port = port
-		return bridge_shell_session_clone(s^, bridge_shell_session_map_allocator(m)), true
-	}
-	return {}, false
-}
-
-// bridge_shell_session_mark_background sets background=true on a live session
-// under the map lock and returns an OWNED SNAPSHOT of the updated record so the
-// caller can re-save its spec. Same shape as bridge_shell_session_set_server_port,
-// and for the same reason: the bridge's own copy is what the local waiter and the
-// reaper read, so a flag set only on the hub row would have no effect here.
-//
-// The one-way rule (domain.shell_session_run_may_background) is checked by the
-// caller; this proc is the write.
-bridge_shell_session_mark_background :: proc(m: ^Bridge_Shell_Session_Map, session_id: string) -> (Bridge_Shell_Session, bool) {
-	sync.mutex_lock(&m.mu)
-	defer sync.mutex_unlock(&m.mu)
-	if s, ok := &m.sessions[session_id]; ok {
-		s.background = true
 		return bridge_shell_session_clone(s^, bridge_shell_session_map_allocator(m)), true
 	}
 	return {}, false
@@ -842,8 +817,8 @@ bridge_shell_session_status_is_terminal :: proc(status: Bridge_Shell_Session_Sta
 
 // The returned string is ALWAYS a fresh allocation (concatenate, never an alias of
 // data_dir), so every caller owns it and must delete it. All three used to drop it:
-// save_spec leaked one path per spec write — i.e. per start, per port change, per
-// background conversion and per exit — and load_specs one per reconnect.
+// save_spec leaked one path per spec write — i.e. per start, per port change and per
+// exit — and load_specs one per reconnect.
 bridge_shell_session_spec_dir :: proc(data_dir: string) -> string {
 	return strings.concatenate({strings.trim_right(data_dir, "/"), "/shell_sessions"})
 }
@@ -870,7 +845,6 @@ Shell_Session_Spec :: struct {
 	started_at:        string      `json:"started_at"`,
 	finished_at:       string      `json:"finished_at"`,
 	shell_id:          string      `json:"shell_id"`,
-	background:        bool        `json:"background"`,
 	pty_host:          Maybe(bool) `json:"pty_host"`,
 	app:               Maybe(Bridge_App_Session) `json:"app"`,
 }
@@ -907,7 +881,6 @@ bridge_shell_session_save_spec :: proc(data_dir: string, s: Bridge_Shell_Session
 		started_at        = s.started_at,
 		finished_at       = s.finished_at,
 		shell_id          = s.shell_id,
-		background        = s.background,
 		pty_host          = s.pty_host,
 	}
 	if s.kind == .App do spec.app = s.app
@@ -958,9 +931,21 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 			continue
 		}
 
+		kind, kind_ok := bridge_shell_session_kind_from_str(spec.kind)
+		if !kind_ok {
+			// A spec of a retired kind (kind=run, from before agent_run replaced Hub
+			// run sessions). Nothing here can run or report it any more, and reconcile
+			// would otherwise re-read it on every reconnect, so it is dropped once.
+			fmt.eprintln("bridge shell session: dropping spec of retired kind", spec.kind, info.name)
+			stale := strings.concatenate({dir, "/", info.name})
+			_ = os.remove(stale)
+			delete(stale)
+			continue
+		}
+
 		s: Bridge_Shell_Session
 		s.session_id = strings.clone(spec.session_id, allocator)
-		s.kind = bridge_shell_session_kind_from_str(spec.kind)
+		s.kind = kind
 		s.label = strings.clone(spec.label, allocator)
 		s.cmd = strings.clone(spec.cmd, allocator)
 		s.cwd = strings.clone(spec.cwd, allocator)
@@ -981,12 +966,10 @@ bridge_shell_session_load_specs :: proc(data_dir: string, allocator: runtime.All
 		s.started_at = strings.clone(spec.started_at, allocator)
 		s.finished_at = strings.clone(spec.finished_at, allocator)
 		s.shell_id = strings.clone(spec.shell_id, allocator)
-		s.background = spec.background
 		if app, has_app := spec.app.?; has_app do s.app = bridge_app_session_clone(app, allocator)
 		// A spec written before REQ-SHELL-2 has no pty_host key and loads as false,
-		// i.e. "direct child". That is the SAFE default: the false branch proves
-		// liveness with ps before acting, while defaulting to true would ask the
-		// roster about a process that may never have been in it and reap it as dead.
+		// with provenance unknown, so reconcile still asks the roster first; the
+		// kill path proves the pid is ours with ps before acting on anything.
 		if pty, ok := spec.pty_host.?; ok {
 			s.pty_host = pty
 			s.pty_host_provenance_known = true
@@ -1280,13 +1263,11 @@ bridge_shell_session_pid_is_plausible :: proc(pid: int, cmd: string, started_at:
 // reconcile simply never saw these sessions.
 //
 // REQ-SHELL-7 deleted that producer, so nothing running this code creates a
-// direct-child session any more. THE BRANCH IS STILL LIVE AND STILL TESTED: a bridge
-// upgraded past that commit reads specs written before it, and those describe direct
-// children. Deleting the producer does not delete the reader.
-//
-// So the roster question is asked ONLY of sessions that can answer it
-// (s.pty_host), and a direct child is resolved by the three-way rule in
-// bridge_shell_session_reconcile_direct_child below.
+// direct-child session any more, and one can only be a spec left on disk by a
+// previous bridge process: never in this bridge's map, so an orphan. The roster
+// question is asked ONLY of sessions that can answer it (s.pty_host, or unknown
+// provenance); a known direct child goes straight to the kill-and-report path,
+// which proves the pid is still ours before killing anything.
 //
 // Idempotency: sessions already in a terminal state (Failed/Exited/Killed) in
 // the in-memory map are skipped so re-connections don't double-process them.
@@ -1309,23 +1290,12 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 		transferred := false
 		defer if !transferred do bridge_shell_session_free_fields(s, allocator)
 
-		// A KNOWN direct child is never in the roster; resolving it there would reap
-		// a live process. It gets its own liveness rule instead.
-		//
-		// A spec of UNKNOWN provenance (pre-REQ-SHELL-2, no pty_host key) is NOT
-		// treated as a direct child: it may be a genuinely pty-host-spawned session,
-		// and a roster hit is strictly more information than ps can produce, so it
-		// falls through to the roster below and only reaches the direct-child rule if
-		// the roster does not know it. Trying the roster first costs one comparison
-		// against a list already in hand.
-		if !s.pty_host && s.pty_host_provenance_known {
-			handled, took := bridge_shell_session_reconcile_direct_child(m, s, data_dir)
-			if took do transferred = true
-			if handled do continue
-			// Not handled = not in the map = an orphan from a previous bridge life.
-			// Fall through to the kill-and-report path below, which is unchanged.
-		} else {
-			// daemon key: shell_id when set, else session_id (kind=Command parity)
+		// A KNOWN direct child (a spec from the retired bridge-local exec path) is never
+		// in the roster, so it skips the roster lookup. It cannot be in this bridge's
+		// map either — nothing has spawned one since REQ-SHELL-7 — so it is an orphan
+		// from a previous bridge life and takes the kill-and-report path below.
+		if s.pty_host || !s.pty_host_provenance_known {
+			// daemon key: shell_id when set, else session_id
 			match_id := s.shell_id if s.shell_id != "" else s.session_id
 
 			found_alive := false
@@ -1353,16 +1323,6 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 				}
 			}
 			if found_alive do continue
-
-			// Unknown provenance and the roster does not know it either: it may still
-			// be a direct child from a legacy spec, so give it the ps-based rule before
-			// falling through to the kill path. Without this, a legacy direct-child run
-			// that is alive and owned by this process would be reaped.
-			if !s.pty_host_provenance_known {
-				handled, took := bridge_shell_session_reconcile_direct_child(m, s, data_dir)
-				if took do transferred = true
-				if handled do continue
-			}
 		}
 
 		// Idempotency: skip sessions already in a terminal state. Only the status is
@@ -1393,15 +1353,10 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 		//
 		// THE ID IS CLONED FIRST (REQ-SHELL-11 review). `updated := s` SHARES every
 		// string with the spec, so once register has it, s.session_id is map-owned too —
-		// and the three reads below (delete_spec, wait_signal_exit, the event json) would
-		// be reads of memory a concurrent re-register can free. Zeroing register's
-		// argument does not help here: it zeroes `updated`, while `s` still aliases the
-		// same data.
-		//   Cloning rather than reordering, because the ORDER IS LOAD-BEARING: the map
-		// must say terminal BEFORE wait_signal_exit releases a waiter, or the released
-		// waiter re-reads the session, still sees Running, and reports a live run it was
-		// just told had ended. One small allocation on a path that already pays a `ps`
-		// popen per session.
+		// and the reads below (delete_spec, the event json) would be reads of memory a
+		// concurrent re-register can free. Zeroing register's argument does not help
+		// here: it zeroes `updated`, while `s` still aliases the same data. One small
+		// allocation on a path that already pays a `ps` popen per session.
 		sid := strings.clone(s.session_id, allocator)
 		defer delete(sid, allocator)
 
@@ -1412,11 +1367,6 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 		bridge_shell_session_register(m, &updated) // CONSUMES updated; s now aliases map memory
 		transferred = true
 		bridge_shell_session_delete_spec(data_dir, sid)
-		// Release any foreground caller parked on this session. Reachable for a
-		// pty-host session found dead within THIS bridge's life; a true cross-restart
-		// orphan has no waiter and the signal is a harmless no-op. Additive to the
-		// hub event below, never a replacement for it (W3).
-		bridge_shell_wait_signal_exit(sid, final_status, 1, true)
 		// s.run_seq, read before register consumed `updated` — the run this orphaned
 		// session belonged to, not whatever it may have been restarted into since.
 		event := bridge_shell_exited_event_json(sid, 1, true, status_str, s.run_seq)
@@ -1425,116 +1375,29 @@ bridge_shell_session_reconcile :: proc(m: ^Bridge_Shell_Session_Map, daemon_agen
 	}
 }
 
-// bridge_shell_session_reconcile_direct_child resolves ONE spec whose process is
-// a direct os.process_start child of the bridge rather than a pty-host session.
-//
-// Returns (handled, transferred): `handled` is false only for the not-in-map case,
-// which the CALLER must then resolve through its orphan kill-and-report path —
-// returning false there rather than swallowing it is what keeps a cross-restart
-// orphan from being silently dropped. `transferred` says the session was handed to
-// the map, so the caller must not free its strings.
-//
-// Three outcomes, and the middle one is why map presence alone is not enough:
-//
-//   in map, non-terminal, AND pid plausible -> genuinely alive and THIS bridge
-//       process owns it. SKIP: leave it running, leave its spec in place.
-//
-//   in map, non-terminal, NOT pid plausible -> it died and we missed the exit.
-//       Report it terminal and clear the spec, but do NOT kill: there is nothing
-//       left to kill. Trusting map presence alone here would be the real hazard —
-//       if an exit event is ever missed the entry stays non-terminal FOREVER,
-//       reconcile skips it on every pass, and the hub reports a dead run as
-//       running with the very mechanism that would have corrected it now the one
-//       suppressing it. That is a live-on-hub/dead-on-bridge divergence made
-//       permanent and self-reinforcing.
-//
-//   not in map -> an orphan from a PREVIOUS bridge life (the map is empty after a
-//       restart; the process survived because it was reparented to init). Fall
-//       through to the caller's existing kill-and-report path, unchanged.
-//
-// COST, deliberately paid: one `ps -p` popen per non-terminal direct-child run per
-// reconcile pass. Reconcile runs on hub WS reconnect, not in any hot path, and the
-// kill branch below has always paid exactly this. DO NOT "optimise" it away — the
-// popen IS the liveness proof, and replacing it with in-memory bookkeeping
-// reintroduces the permanent-divergence case above.
-bridge_shell_session_reconcile_direct_child :: proc(m: ^Bridge_Shell_Session_Map, s: Bridge_Shell_Session, data_dir: string) -> (handled: bool, transferred: bool) {
-	// A SNAPSHOT, not a borrow: the pid-plausibility check below shells out to `ps`,
-	// which is exactly the kind of blocking gap in which another thread can re-register
-	// this session and free the strings a borrowed struct would still be pointing at.
-	existing, in_map := bridge_shell_session_snapshot(m, s.session_id)
-	if !in_map do return false, false // orphan from a previous life: caller's kill path
-	defer bridge_shell_session_snapshot_destroy(m, existing)
-
-	switch existing.status {
-	case .Failed, .Exited, .Killed:
-		// Already terminal: the exit path owns the spec deletion. Idempotent, as
-		// before — repeated reconnects must not re-report a finished run.
-		return true, false
-	case .Running, .Starting:
-		// fall through
-	}
-
-	if bridge_shell_session_pid_is_plausible(existing.pid, existing.cmd, existing.started_at) {
-		return true, false // alive and ours: leave it entirely alone
-	}
-
-	// Died with the exit unobserved. Mark terminal, clear the spec, and tell the
-	// hub — the same reporting the exit path would have done, just late.
-	//
-	// THE ID IS CLONED FIRST, for the same reason as the orphan path in
-	// bridge_shell_session_reconcile: `updated := s` shares its strings with the spec,
-	// so after register every s.session_id read would be a read of map-owned memory,
-	// and the map must say terminal before wait_signal_exit releases anyone.
-	allocator := bridge_shell_session_map_allocator(m)
-	sid := strings.clone(s.session_id, allocator)
-	defer delete(sid, allocator)
-
-	updated              := s
-	updated.status        = .Failed
-	updated.exit_code_set = true
-	updated.exit_code     = 1
-	bridge_shell_session_register(m, &updated) // CONSUMES updated; s now aliases map memory
-	bridge_shell_session_delete_spec(data_dir, sid)
-	// Release any foreground caller still parked on it, or it would block until its
-	// own ceiling on a run that ended long ago (W3: additive, alongside the hub event).
-	bridge_shell_wait_signal_exit(sid, .Failed, 1, true)
-	event := bridge_shell_exited_event_json(sid, 1, true, "failed", s.run_seq)
-	bridge_shell_exited_enqueue(event)
-	delete(event)
-	return true, true
-}
-
 // ---- string helpers ------------------------------------------------------
 
 bridge_shell_session_kind_str :: proc(k: Bridge_Shell_Session_Kind) -> string {
 	switch k {
-	case .Run:    return "run"
 	case .Shell:  return "shell"
 	case .Server: return "server"
 	case .App:    return "app"
 	}
-	return "run"
+	return "shell"
 }
 
-// Every unrecognised spelling is COERCED to .Run, the kind with no scope prerequisites
-// of its own. Be precise about what that means: this is silent coercion, not rejection.
-// The retired vocabulary — "agent", "command", "interactive" — takes the same default as
-// genuine garbage would, so nothing here distinguishes a stale client from a malformed
-// frame, and nothing here reports either.
-//
-// That is acceptable only because the real gate is upstream: the hub validates kind
-// before it ever reaches the wire (domain.shell_session_validate_scope), so a retired
-// spelling cannot arrive on this path in the first place. This default exists so a
-// malformed frame does not crash the bridge, and for no other reason. It is not a
-// parsing policy, and it must not be read as one — in particular it is NOT a
-// bridge-side check on the kind vocabulary.
-bridge_shell_session_kind_from_str :: proc(s: string) -> Bridge_Shell_Session_Kind {
+// An unrecognised spelling is REPORTED (ok=false), never coerced: the retired
+// vocabulary ("run", "agent", "command", "interactive") and garbage alike. The hub
+// validates kind before it reaches the wire (domain.shell_session_validate_scope),
+// so a caller seeing ok=false is a stale client, a malformed frame, or a spec on
+// disk from before a kind was retired; each caller refuses or drops it.
+bridge_shell_session_kind_from_str :: proc(s: string) -> (Bridge_Shell_Session_Kind, bool) {
 	switch s {
-	case "shell":  return .Shell
-	case "server": return .Server
-	case "app":    return .App
+	case "shell":  return .Shell, true
+	case "server": return .Server, true
+	case "app":    return .App, true
 	}
-	return .Run
+	return .Shell, false
 }
 
 bridge_shell_session_status_str :: proc(s: Bridge_Shell_Session_Status) -> string {
@@ -1558,30 +1421,17 @@ bridge_shell_session_status_from_str :: proc(s: string) -> Bridge_Shell_Session_
 	return .Failed
 }
 
-// bridge_shell_session_exec_status_str maps the internal session status to the
-// "running" | "completed" | "failed" vocabulary the run RESPONSE exposes — the shape
-// bridge_shell_write_session_json renders for a finished run. It is a narrower
-// vocabulary than the internal status on purpose: a caller holding a result cares
-// whether the command worked, not which flavour of not-running it reached.
-bridge_shell_session_exec_status_str :: proc(s: ^Bridge_Shell_Session) -> string {
-	switch s.status {
-	case .Starting, .Running: return "running"
-	case .Exited:             return "completed"
-	case .Killed, .Failed:    return "failed"
-	}
-	return "failed"
-}
-
 // The caller owns these pairs. Browser profile overrides cannot bypass the
 // bridge's path verification, even when a session supplies a custom env map.
-bridge_shell_child_env :: proc(kind: Bridge_Shell_Session_Kind, supplied: [][2]string = nil, config: ^Bridge_Config = nil) -> [][2]string {
+// no_pager is set for one-shot agent runs (agent_run.odin), never for a session.
+bridge_shell_child_env :: proc(no_pager: bool, supplied: [][2]string = nil, config: ^Bridge_Config = nil) -> [][2]string {
 	out := make([dynamic][2]string)
 	for pair in supplied {
 		if profile_env_name_equal(pair[0], BRIDGE_BROWSER_PROFILE_ENV) do continue
 		append(&out, [2]string{strings.clone(pair[0]), strings.clone(pair[1])})
 	}
 	// REQ-PAGER-1/2/3: keep one-shot runs from blocking on interactive pagers.
-	if kind == .Run {
+	if no_pager {
 		pagers := [?]string{"PAGER", "GIT_PAGER", "SYSTEMD_PAGER"}
 		for pager in pagers {
 			found := false
