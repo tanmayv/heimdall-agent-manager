@@ -82,7 +82,7 @@ test('the last approver cannot be revoked; a device the log revoked has no revok
   assert.doesNotMatch(html(rows), new RegExp(`settings-device-revoke-btn-${b.deviceId}`));
 });
 
-test('bridges and devices are split into sections and revoked rows are hidden', async () => {
+test('bridges are split out of the device list and revoked rows are hidden', async () => {
   const { a, chain } = await account();
   const rows = await buildDeviceRows(chain, a.deviceId);
   const revoked = { ...rows.find((r) => r.kind !== 'bridge' && !r.isCurrent)!, deviceId: 'dev_revoked', status: 'revoked' as const };
@@ -92,33 +92,7 @@ test('bridges and devices are split into sections and revoked rows are hidden', 
   assert.ok(devices.length > 0 && devices.every((r) => r.kind !== 'bridge' && r.status !== 'revoked'));
   assert.equal(devices[0].deviceId, a.deviceId, 'the current device stays first');
   assert.equal(bridges.length + devices.length, rows.filter((r) => r.status !== 'revoked').length);
-  const bridgeOut = renderToStaticMarkup(React.createElement(DevicesList, { rows: [], section: 'settings-devices-bridges', emptyText: 'No bridges.' }));
-  assert.match(bridgeOut, /settings-devices-bridges-empty/);
-  assert.match(bridgeOut, /No bridges\./);
-});
-
-test('"Send key" is offered on an approved bridge without a recorded delivery failure', async () => {
-  const { a, chain } = await account();
-  const rows = await buildDeviceRows(chain, a.deviceId);
-  const br = rows.find((r) => r.bridgeId === 'brg_1')!;
-  const out = (keyFailures: Record<string, string>) =>
-    renderToStaticMarkup(React.createElement(DevicesList, { rows, keyFailures, onSendKey: () => {} }));
-  assert.match(out({}), new RegExp(`settings-device-send-key-btn-${br.deviceId}`));
-  assert.doesNotMatch(out({}), new RegExp(`settings-device-key-error-${br.deviceId}`));
-  assert.match(out({ brg_1: 'clock skew' }), new RegExp(`settings-device-key-error-${br.deviceId}`));
-  const browser = rows.find((r) => r.kind !== 'bridge')!;
-  assert.doesNotMatch(out({}), new RegExp(`settings-device-send-key-btn-${browser.deviceId}`));
-  const retired = rows.map((r) => (r.deviceId === br.deviceId ? { ...r, retiredHint: true } : r));
-  const retiredOut = renderToStaticMarkup(React.createElement(DevicesList, { rows: retired, onSendKey: () => {} }));
-  assert.doesNotMatch(retiredOut, new RegExp(`settings-device-send-key-btn-${br.deviceId}`));
-});
-
-test('a bridge that reports "unpaired" (never received keys) is flagged for revoke + re-enroll', async () => {
-  const { a, chain } = await account();
-  const rows = await buildDeviceRows(chain, a.deviceId);
-  const br = rows.find((r) => r.bridgeId === 'brg_1')!;
-  assert.doesNotMatch(html(rows), /settings-device-unpaired-hint-/);
-  const out = renderToStaticMarkup(React.createElement(DevicesList, { rows, unpairedBridgeIds: ['brg_1'] }));
-  assert.match(out, new RegExp(`settings-device-unpaired-hint-${br.deviceId}`));
-  assert.match(out, new RegExp(`settings-device-revoke-btn-${br.deviceId}`));
+  const emptyOut = renderToStaticMarkup(React.createElement(DevicesList, { rows: [], emptyText: 'No devices yet.' }));
+  assert.match(emptyOut, /settings-devices-empty/);
+  assert.match(emptyOut, /No devices yet\./);
 });

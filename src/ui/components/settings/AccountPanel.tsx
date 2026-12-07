@@ -8,6 +8,7 @@ import { apiErrorText } from '../../api/cookieFetch';
 import { redirectToCheckout, validatePortalUrl } from '../../services/paddleCheckout';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { useAuthAccounts } from '../auth/AuthUserContext';
+import TelemetrySettings from './TelemetrySettings';
 
 // Literal class names so Tailwind keeps them: warn from 80%, full at 100% (budgets Q6).
 const USAGE_TONES = {
@@ -159,6 +160,7 @@ export default function AccountPanel({ user }: { user: SettingsUser | null }) {
           })}
         </div>
       </section>}
+      <TelemetrySettings />
     </div>
   );
 }

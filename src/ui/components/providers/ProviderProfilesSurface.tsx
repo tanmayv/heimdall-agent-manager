@@ -1,5 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ProviderSettingsHeading } from '../settings/ProvidersPanel';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
 import { heimdallApi } from '../../api/heimdallApi';
@@ -402,10 +401,8 @@ export function ProfileRuntimeEditor({
   );
 }
 
-export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
-  bridge: any;
-  onHeadingChange?: (heading: ProviderSettingsHeading) => void;
-}) {
+/** A bridge's provider profiles and runtime settings, shown on that bridge's Settings page. */
+export default function ProviderProfilesSurface({ bridge }: { bridge: any }) {
   const bridgeId = String(bridge?.bridge_id || bridge?.id || '');
   const unlocked = useSelector(selectIsVaultUnlocked);
   const editable = unlocked && bridge?.status === 'online' && bridge?.vault_status === 'unlocked';
@@ -676,15 +673,6 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
     draft && (JSON.stringify(draft) !== JSON.stringify(savedDraft) || label !== savedLabel),
   );
   const editing = Boolean(draft || selected || step !== null);
-  const bridgeName = String(bridge?.label || bridge?.machine_hostname || bridgeId);
-  const title = editing ? step !== null ? 'Add provider' : label || selected : bridgeName;
-  const description = editing ? `Provider profile and runtime settings on ${bridgeName}.`
-    : 'Provider profiles and runtime settings on this bridge.';
-  const breadcrumb = editing ? bridgeName + ' / ' + (draft?.provider || selected) : 'Settings / Providers';
-  const focusKey = bridgeId + '/' + (editing ? step !== null ? 'new' : selected : 'list');
-  useLayoutEffect(() => {
-    onHeadingChange?.({ title, description, breadcrumb, focusKey });
-  }, [onHeadingChange, title, description, breadcrumb, focusKey]);
   const closeEditor = () => {
     setDraft(null);
     setLabel('');
@@ -718,11 +706,6 @@ export default function ProviderProfilesSurface({ bridge, onHeadingChange }: {
         </Button>
         )}
       </div>
-      {!editing ? <div className="flex flex-wrap items-center gap-3">
-        <StatusPill tone={bridge?.status === 'online' ? 'success' : 'neutral'}>{bridge?.status === 'online' ? 'Online' : 'Offline'}</StatusPill>
-        <StatusPill>Vault {bridge?.vault_status || 'unknown'}</StatusPill>
-        <Text role="code" tone="muted">{bridge?.machine_hostname || bridgeId}</Text>
-      </div> : null}
       {!editable ? (
         <p
           className="rounded-lg bg-neutral-soft p-3 text-sm text-muted"

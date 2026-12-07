@@ -33,8 +33,6 @@ export interface DeviceRow {
   revokeBlockedReason: string;
   /** Deny offered for pending devices. */
   canDeny: boolean;
-  /** Re-unseal offered for approved bridges. */
-  canSendKey: boolean;
 }
 
 async function rowFingerprint(d: { sign_public_key: string; ecdh_public_key?: string; fingerprint?: string }): Promise<string> {
@@ -70,7 +68,6 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
       canRevoke: !isCurrent && !lastApprover,
       revokeBlockedReason: isCurrent ? 'This device' : lastApprover ? 'Only other approver (create a recovery key first)' : '',
       canDeny: false,
-      canSendKey: d.kind === 'bridge' && Boolean(d.row.bridge_id),
     });
   }
   const other = (d: DirectoryDevice, status: DeviceRowStatus) => ({
@@ -89,7 +86,6 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
     canRevoke: false,
     revokeBlockedReason: '',
     canDeny: status === 'pending' && d.device_id !== currentDeviceId,
-    canSendKey: false,
   });
   for (const d of chain.pending) rows.push({ ...other(d, 'pending'), fingerprint: await rowFingerprint(d) });
   for (const d of chain.untrusted) rows.push({ ...other(d, 'untrusted'), fingerprint: await rowFingerprint(d) });

@@ -1,6 +1,14 @@
 # Bridges settings implementation
 
-Bridges now has an account overview and dedicated bridge management views. Settings and first-run setup use the same local detector, install, identity and operation presentation. Global Configuration contains the inline Enable telemetry control; bridge overrides remain independent and unsupported bridge defaults stay disabled.
+Settings › Bridges is the one home for a machine. The list shows one card per bridge (name, hostname, detected provider logos, one status word). A bridge page (`#/settings/bridges?bridge=<id>`; old `/settings/providers/<id>` links land here) has:
+
+- **Version:** `BridgeUpdatePanel`, the same component the setup wizard's machine step uses. Update starts in place (agents finish their turn first, extensions update too); progress shows the Review → Update → Result rail; a failure offers Retry and Cancel. "Other versions" picks a specific release, and a downgrade needs its own confirmation.
+- **Providers:** the bridge's provider profiles and runtime settings (`ProviderProfilesSurface`).
+- **Access:** Send vault key, always offered.
+- **Diagnostics** (collapsed): machine facts, catalog notes, automatic updates, the telemetry override, semantic search and recent errors.
+- Rename, and Remove bridge (desktop app only; a live bridge uninstalls itself, an offline one is revoked).
+
+The account-wide telemetry default is in Settings › Account. Settings › Devices lists only browsers and apps (recovery key first); MCP connections are in Settings › Integrations.
 
 ## Source and integration
 

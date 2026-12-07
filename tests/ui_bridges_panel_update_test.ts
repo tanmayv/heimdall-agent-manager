@@ -67,7 +67,7 @@ test('version selector sends the exact prerelease and requires renewed consent f
   const query = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement;
   const click = async (id: string) => { assert.ok(query(id), id); await act(async () => query(id).click()); };
   const choose = async (text: string) => {
-    await click('settings-bridge-modal-target-version');
+    await click('settings-bridge-update-target-bridge-online');
     const option = Array.from(dom.window.document.querySelectorAll('[role="option"]')).find((node) => node.textContent?.includes(text)) as HTMLElement;
     assert.ok(option, text);
     await act(async () => option.click());
@@ -75,35 +75,37 @@ test('version selector sends the exact prerelease and requires renewed consent f
   try {
     await act(async () => root.render(React.createElement(Provider, { store, children: React.createElement(BridgesPanel) })));
     await click('settings-bridge-card-bridge-online');
-    await click('settings-bridge-update-btn-bridge-online');
-    assert.match(query('settings-bridge-modal-current-version').textContent || '', /v0.5.67/);
-    assert.match(query('settings-bridge-modal-target-version').textContent || '', /v0.5.70.*Prerelease/);
+    assert.equal(query('settings-bridge-update-btn-bridge-online'), null, 'no newer stable release: no Update button until a version is picked');
+    assert.match(query('settings-bridge-update-bridge-online').textContent || '', /v0\.5\.67/);
+    await click('settings-bridge-update-versions-bridge-online');
+    const target = () => query('settings-bridge-update-target-bridge-online');
+    assert.match(target().textContent || '', /v0.5.70.*Prerelease/);
     assert.equal(query('settings-bridge-downgrade-confirm'), null);
-    await click('settings-bridge-update-confirm');
-    assert.deepEqual(updates[0], { target_version: 'v0.5.70', force: false, allow_downgrade: false, update_extensions: true, drain_timeout_seconds: 60 });
     await click('settings-bridge-update-btn-bridge-online');
-    await click('settings-bridge-modal-target-version');
+    assert.deepEqual(updates[0], { target_version: 'v0.5.70', force: false, allow_downgrade: false, update_extensions: true, drain_timeout_seconds: 60 });
+    await click('settings-bridge-update-versions-bridge-online');
+    await click('settings-bridge-update-target-bridge-online');
     const options = Array.from(dom.window.document.querySelectorAll('[role="option"]')) as HTMLElement[];
     assert.equal(options.length, 3);
     const unavailable = options.find((node) => node.textContent?.includes('v0.5.69'))!;
     assert.equal(unavailable.getAttribute('aria-disabled'), 'true');
     await act(async () => unavailable.click());
-    assert.match(query('settings-bridge-modal-target-version').textContent || '', /v0.5.70/);
+    assert.match(target().textContent || '', /v0.5.70/);
     const stable = options.find((node) => node.textContent?.includes('v0.5.60'))!;
     await act(async () => stable.click());
-    assert.match(query('settings-bridge-modal-target-version').textContent || '', /Latest stable.*Downgrade/);
-    assert.equal((query('settings-bridge-update-confirm') as HTMLButtonElement).disabled, true);
-    await click('settings-bridge-update-confirm');
-    assert.equal(updates.length, 1, 'no request before explicit confirmation');
+    assert.match(target().textContent || '', /Latest stable.*Downgrade/);
+    assert.equal((query('settings-bridge-update-btn-bridge-online') as HTMLButtonElement).disabled, true);
+    await click('settings-bridge-update-btn-bridge-online');
+    assert.equal(updates.length, 1, 'no request before explicit downgrade consent');
     await click('settings-bridge-downgrade-confirm');
-    assert.equal((query('settings-bridge-update-confirm') as HTMLButtonElement).disabled, false);
+    assert.equal((query('settings-bridge-update-btn-bridge-online') as HTMLButtonElement).disabled, false);
     await choose('v0.5.70');
     await choose('v0.5.60');
     assert.equal((query('settings-bridge-downgrade-confirm') as HTMLInputElement).checked, false, 'changing targets clears consent');
     await click('settings-bridge-downgrade-confirm');
-    await click('settings-bridge-update-confirm');
-    assert.deepEqual(updates[1], { target_version: 'v0.5.60', force: false, allow_downgrade: true, update_extensions: true, drain_timeout_seconds: 60 });
     await click('settings-bridge-update-btn-bridge-online');
+    assert.deepEqual(updates[1], { target_version: 'v0.5.60', force: false, allow_downgrade: true, update_extensions: true, drain_timeout_seconds: 60 });
+    await click('settings-bridge-update-versions-bridge-online');
     await choose('v0.5.60');
     assert.equal((query('settings-bridge-downgrade-confirm') as HTMLInputElement).checked, false, 'reopening clears consent');
   } finally {
@@ -287,7 +289,7 @@ test('shouldWarnActiveTasks and getActiveTaskCount detect running agent instance
 //    installed bridge offers Update (and Rename) only.
 // ---------------------------------------------------------------------------
 
-test('web BridgesPanel lists installed bridges with Update only (no This machine card, uninstall or archive)', async () => {
+test('web BridgesPanel lists installed bridges with Update and Rename only (no This machine card or removal)', async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: 'https://hub.example.test/', pretendToBeVisual: true });
   const saved = new Map<string, PropertyDescriptor | undefined>();
   for (const [key, value] of Object.entries({
@@ -334,19 +336,19 @@ test('web BridgesPanel lists installed bridges with Update only (no This machine
     assert.equal(query('settings-this-machine-card'), null, 'no This machine card on the web');
     assert.equal(doc.querySelector('[data-debug-id^="settings-bridge-wizard"]'), null);
     assert.match(query('settings-bridges-list')!.textContent || '', /Your bridges \(2\)/);
-    assert.ok(query('settings-bridges-global-telemetry'));
+    assert.equal(query('settings-bridges-global-telemetry'), null, 'the telemetry default lives in Account');
     for (const bridge of bridges) {
       const id = bridge.bridge_id;
       assert.ok(query(`settings-bridge-card-${id}`), `card for ${id}`);
       await act(async () => query(`settings-bridge-card-${id}`)!.click());
       assert.ok(query(`settings-bridge-row-${id}`), `detail for ${id}`);
-      assert.ok(query(`settings-bridge-update-btn-${id}`));
-      assert.equal((query(`settings-bridge-update-btn-${id}`) as HTMLButtonElement).disabled, id === 'bridge-offline');
+      // Only the bridge with an available release offers Update.
+      if (id === 'bridge-online') assert.equal((query(`settings-bridge-update-btn-${id}`) as HTMLButtonElement).disabled, false);
+      else assert.equal(query(`settings-bridge-update-btn-${id}`), null);
       assert.ok(query(`settings-bridge-rename-btn-${id}`));
       assert.match(query(`settings-bridge-row-${id}`)!.textContent || '', id === 'bridge-online'
         ? /Operator pin 0\.4\.31 is older than promoted release 0\.4\.32/
         : /Release lookup: cannot resolve promoted releases: HTTP 503/);
-      assert.equal(query('settings-bridges-global-telemetry'), null, 'global configuration stays on overview');
       assert.equal(doc.querySelector('[data-debug-id^="settings-bridge-uninstall-"]'), null, 'no Uninstall / Revoke on the web');
       assert.equal(doc.querySelector('[data-debug-id^="settings-bridge-archive-"]'), null);
       await act(async () => query('settings-bridges-back')!.click());
