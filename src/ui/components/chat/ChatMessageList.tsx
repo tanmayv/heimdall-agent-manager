@@ -344,6 +344,7 @@ export default function ChatMessageList({
   formatTimestamp = () => EMPTY_TIMESTAMP,
   renderMessageMeta,
   renderMessageFooter,
+  renderMessageReaction,
   getDeliveryStatus = () => EMPTY_DELIVERY,
   agentIsWorking = false,
   agentActivity,
@@ -382,6 +383,8 @@ export default function ChatMessageList({
   renderMessageMeta?: (message: ChatMessage) => ReactNode;
   /** Under a message's action row: the user's delivery line (Send now, Retry). */
   renderMessageFooter?: (message: ChatMessage) => ReactNode;
+  /** A small chip pinned to the bubble's bottom-right corner, like a reaction (e.g. recall). Return null for none. */
+  renderMessageReaction?: (message: ChatMessage) => ReactNode;
   getDeliveryStatus?: (message: ChatMessage) => ChatDeliveryStatus;
   agentIsWorking?: boolean;
   /** Replaces the default working mark at the scrollable conversation tail. */
@@ -1299,14 +1302,7 @@ export default function ChatMessageList({
               enabled: replyMotion === 'revealing',
               onSettled: () => settleReply(message.key),
             } : undefined;
-            return (
-              <div key={message.key} data-debug-id={`${debugPrefix}-message-${message.messageId}`}
-                data-chat-row-key={message.key}
-                data-chat-pin-index={pinEnabled ? index : undefined}
-                data-chat-pin-row={pinEnabled && message.key === pinKey ? 'true' : undefined}
-                className={`msg group flex min-w-0 max-w-full rounded-xl outline-none focus-visible:shadow-focus ${reduceMotion ? '' : 'transition-colors duration-500'} ${message.messageId === highlightId ? 'bg-warning-soft ring-1 ring-warning' : ''} ${message.isUser ? 'justify-end' : 'justify-start'}`}>
-                <div className={`flex min-w-0 max-w-full ${message.isUser ? 'max-w-[86%] items-end sm:max-w-[78%]' : 'w-full items-start'} flex-col text-sm`}>
-                  {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
+            const bubble = (
                   <div data-chat-body=""
                     data-voice-reply-id={!message.isUser && !interrupted && (!message.messageType || message.messageType === 'text') ? message.messageId : undefined}
                     className={`min-w-0 max-w-full overflow-hidden break-words [overflow-wrap:anywhere] ${message.isUser ? `rounded-[15px] border border-subtle bg-surface-raised px-[14px] py-[10px] text-primary transition-opacity duration-300 ${message.sending ? 'opacity-55' : ''}` : 'w-full text-primary'}`}>
@@ -1325,6 +1321,23 @@ export default function ChatMessageList({
                       onLayoutChange={relayout}
                     /> : null}
                   </div>
+            );
+            const reaction = renderMessageReaction ? renderMessageReaction(message) : null;
+            return (
+              <div key={message.key} data-debug-id={`${debugPrefix}-message-${message.messageId}`}
+                data-chat-row-key={message.key}
+                data-chat-pin-index={pinEnabled ? index : undefined}
+                data-chat-pin-row={pinEnabled && message.key === pinKey ? 'true' : undefined}
+                className={`msg group flex min-w-0 max-w-full rounded-xl outline-none focus-visible:shadow-focus ${reduceMotion ? '' : 'transition-colors duration-500'} ${message.messageId === highlightId ? 'bg-warning-soft ring-1 ring-warning' : ''} ${message.isUser ? 'justify-end' : 'justify-start'}`}>
+                <div className={`flex min-w-0 max-w-full ${message.isUser ? 'max-w-[86%] items-end sm:max-w-[78%]' : 'w-full items-start'} flex-col text-sm`}>
+                  {renderMessageTop ? renderMessageTop({ message, index, messages }) : null}
+                  {reaction ? (
+                    <div data-debug-id={`${debugPrefix}-message-reaction-${message.messageId}`}
+                      className={`relative min-w-0 max-w-full${message.isUser ? '' : ' w-full'}${hideCardChrome ? ' mb-4' : ''}`}>
+                      {bubble}
+                      <div className="absolute -bottom-3.5 right-3 z-[1]">{reaction}</div>
+                    </div>
+                  ) : bubble}
                   {options.length > 0 && !message.isUser && (
                     <div data-debug-id={`${debugPrefix}-message-options-${message.messageId}`} data-options-pending={optionsPending || undefined}
                       aria-busy={optionsPending || undefined} className="mt-2 flex flex-wrap gap-1.5">
@@ -1354,7 +1367,7 @@ export default function ChatMessageList({
                     // Phase 4: a live reply holds its action row (kept in layout) until the text
                     // settles, then fades it in, with the meta line after it.
                     <div data-debug-id={`${debugPrefix}-message-actions-${message.messageId}`} data-chat-actions="" data-reply-chrome={replyMotion || undefined}
-                      className={`mt-1 flex min-h-11 w-full items-center justify-end gap-1.5 text-[10px] text-faint sm:min-h-8${replyMotion === 'revealing' ? ' reply-chrome-held' : ''}`}>
+                      className={`mt-1 flex min-h-11 w-full items-center justify-end gap-1.5 text-[10px] text-faint sm:min-h-8${reaction ? ' pr-12' : ''}${replyMotion === 'revealing' ? ' reply-chrome-held' : ''}`}>
                       {canPlay ? (
                         <div className={`mr-auto flex items-center gap-1.5${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`}>
                           <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} inlineAction />

@@ -134,7 +134,7 @@ test('endpoint: first read is full, refreshes are incremental from the cache, a 
 test('views: list marks cited and self-found, marker hides without data, notices explain states', async () => {
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { RecallSubjectList, RecallNotices } = await import('../src/ui/components/recall/RecallList.tsx');
-  const { MessageRecallMarker, conversationRecallRefreshKey } = await import('../src/ui/components/recall/MessageRecallMarker.tsx');
+  const { MessageRecallMarker, conversationRecallRefreshKey, messageHasRecall } = await import('../src/ui/components/recall/MessageRecallMarker.tsx');
   const { taskRecallBridges, taskRecallRefreshKey } = await import('../src/ui/components/tasks/TicketRecallCard.tsx');
   const subject = model.groupRecall([row(1, 'shown', 'mem_1'), row(2, 'shown', 'mem_2', { title: '' }), row(3, 'cited', 'mem_1'), row(4, 'cited', 'task_x', { self_found: true })]).get('msg_1')!;
   const html = renderToStaticMarkup(React.createElement(RecallSubjectList, { subject, debugPrefix: 'p' }));
@@ -147,7 +147,12 @@ test('views: list marks cited and self-found, marker hides without data, notices
   assert.doesNotMatch(html, /[\u{1F300}-\u{1FAFF}]/u, 'no emoji');
 
   assert.equal(renderToStaticMarkup(React.createElement(MessageRecallMarker, { subject: undefined, data: model.EMPTY_RECALL, debugPrefix: 'p' })), '');
-  assert.match(renderToStaticMarkup(React.createElement(MessageRecallMarker, { subject, data: model.EMPTY_RECALL, debugPrefix: 'p' })), /Recall · 1 of 2 cited/);
+  const marker = renderToStaticMarkup(React.createElement(MessageRecallMarker, { subject, data: model.EMPTY_RECALL, debugPrefix: 'p' }));
+  assert.match(marker, /aria-label="Recall · 1 of 2 cited"/, 'the reaction carries the count in its accessible name');
+  assert.match(marker, /rounded-full/, 'rendered as a round reaction chip');
+  assert.doesNotMatch(marker, />Recall · /, 'no visible text label: the chip is icon-only');
+  assert.equal(messageHasRecall(undefined), false);
+  assert.equal(messageHasRecall(subject), true);
 
   const offline = renderToStaticMarkup(React.createElement(RecallNotices, { debugPrefix: 'p',
     data: { rows: [row(1, 'shown', 'mem_1', { title: '' })], cursors: {}, unavailable: { brg_a: 'bridge_offline' }, titlesAvailable: false } }));

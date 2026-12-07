@@ -61,12 +61,8 @@ function Demo() {
     </Card>
     <Text as="h1" role="title">Chat</Text>
     <ChatMessageList conversationKey="chat_fixture" messages={messages} debugPrefix="recall-demo-chat"
-      renderMessageFooter={(m) => m.isUser ? <MessageRecallMarker subject={m.messageId === 'msg_user_1' ? msg : undefined} data={cache(msgRows)} debugPrefix="recall-demo-chat" /> : null}
+      renderMessageReaction={(m) => m.isUser && m.messageId === 'msg_user_1' ? <MessageRecallMarker subject={msg} data={cache(msgRows)} debugPrefix="recall-demo-chat" /> : null}
       wrapperClassName="min-w-0" scrollClassName="space-y-4" />
-    <Text as="p" role="caption" tone="faint">Marker opened:</Text>
-    <div className="self-end w-[min(22rem,calc(100vw-2rem))] rounded-lg border border-subtle bg-surface-raised p-2 shadow-md">
-      <RecallSubjectList subject={msg} debugPrefix="recall-demo-popover" />
-    </div>
   </main>;
 }
 

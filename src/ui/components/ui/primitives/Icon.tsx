@@ -83,6 +83,7 @@ export type IconName =
   | 'lock-open'
   | 'spark'
   | 'sparkle'
+  | 'brain'
   | 'command'
   | 'rocket'
   | 'eye'
@@ -313,6 +314,14 @@ const PATHS: Record<IconName, ReactElement> = {
     <g fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinejoin="round">
       <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" />
       <path d="M18.5 15l.6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6z" />
+    </g>
+  ),
+  // Recall: prior work an agent was shown or cited (chat message reaction).
+  brain: (
+    <g fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 5a3 3 0 0 0-5.6-1.5A3 3 0 0 0 4 7.5a3.5 3.5 0 0 0-.6 6A3.5 3.5 0 0 0 7 19a3 3 0 0 0 5 1.2z" />
+      <path d="M12 5a3 3 0 0 1 5.6-1.5A3 3 0 0 1 20 7.5a3.5 3.5 0 0 1 .6 6A3.5 3.5 0 0 1 17 19a3 3 0 0 1-5 1.2z" />
+      <path d="M12 5v15.2M8 9.5a2.5 2.5 0 0 0 2 2M16 9.5a2.5 2.5 0 0 1-2 2M7.5 15a2 2 0 0 1 2-1.5M16.5 15a2 2 0 0 0-2-1.5" />
     </g>
   ),
   // ⌘ command key (replaces the raw ⌘ glyph in the command palette).
