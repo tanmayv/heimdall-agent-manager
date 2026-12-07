@@ -61,10 +61,11 @@ mcp_resource_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	patch["expected_revision"]=prow["revision"];patch["request_id"]=json.String("resource_foreign_path");patch["bridge_paths"]=json.Array{json.Object{"bridge_id"=json.String("brg_placement_foreign"),"path"=json.String("/no")}}
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"projects.update",patch).body,"not_found"))
 	unchanged:=mcp_resource_first(t,h,headers,"projects.get",json.Object{"project_id"=pid});testing.expect(t,unchanged!=nil && unchanged["revision"].(json.String)==prow["revision"].(json.String))
-	mcreate:=json.Object{"request_id"=json.String("resource_memory"),"title"=json.String("Private memory"),"body"=json.String("Private body"),"description"=json.String("Private summary"),"evidence"=json.String("Private evidence"),"type"=json.String("fact"),"project_id"=pid,"template_id"=json.String(domain.TEMPLATE_EMPTY_ID)}
+	mcreate:=json.Object{"request_id"=json.String("resource_memory"),"title"=json.String("Private memory"),"body"=json.String("Private body"),"description"=json.String("Private summary"),"evidence"=json.String("Private evidence"),"type"=json.String("fact"),"project_id"=pid,"template_id"=json.String(domain.TEMPLATE_EMPTY_ID),"agent_id"=json.String("agt_placement")}
 	memory:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"memories.create",mcreate));if memory==nil do return
 	mid:=memory["resource_id"].(json.String);testing.expect(t,memory["state"].(json.String)=="pending" && probe.notices==1 && !probe.inside_transaction)
 	m,_,_:=iface.content_get_memory(&g.repos.content,string(mid));testing.expect(t,m.status=="pending" && strings.has_prefix(m.body,"vault:v2:") && strings.has_prefix(m.evidence,"vault:v2:") && len(m.project_ids)==1 && m.expires_at!="")
+	testing.expect(t,len(m.agent_ids)==1 && m.agent_ids[0]=="agt_placement" && len(m.template_ids)==1)
 	mrow:=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=mid});if mrow==nil do return;testing.expect(t,mrow["body"].(json.String)=="Private body")
 	// A human/native approval is distinct from delegated CRUD. Updating the
 	// approved row preserves its status under explicit memory-write consent.

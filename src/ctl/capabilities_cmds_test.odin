@@ -75,6 +75,15 @@ test_ctl_memory_update_sends_only_given_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(obj["template_id"].(json.String)), "tmpl_reviewer")
 	_, legacy_ok, _ := ctl_memory_write_request("update", "mem_1", []string{"--agent-ids", "agt_a"})
 	testing.expect(t, !legacy_ok)
+	// --agent narrows the scope; changing it needs an explicit destination.
+	req, ok, _ = ctl_memory_write_request("update", "mem_1", []string{"--global", "--agent", "agt_a"})
+	testing.expect(t, ok)
+	obj = capability_body(t, req)
+	testing.expect_value(t, len(obj), 2)
+	testing.expect_value(t, string(obj["scope"].(json.String)), "global")
+	testing.expect_value(t, string(obj["agent_id"].(json.String)), "agt_a")
+	_, bare_ok, bare_msg := ctl_memory_write_request("update", "mem_1", []string{"--agent", "agt_a"})
+	testing.expect(t, !bare_ok && strings.contains(bare_msg, "--global"))
 }
 
 @(test)

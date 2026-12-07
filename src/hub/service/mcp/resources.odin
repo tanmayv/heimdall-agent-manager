@@ -63,12 +63,17 @@ resource_write_digest :: proc(a:Resource_Arguments)->string {
 		legacy := a; legacy.supersedes = ""
 		return resource_digest(struct {base, supersedes:string}{resource_write_digest(legacy), a.supersedes})
 	}
-	if a.memory_scope != "" || a.project_id != "" || a.template_id != "" {
+	if a.memory_scope != "" || a.project_id != "" || a.template_id != "" || a.agent_id != "" {
 		base := a
 		base.memory_scope = ""
 		base.project_id = ""
 		base.template_id = ""
-		return resource_digest(struct {base, scope, project_id, template_id: string}{resource_write_digest(base), a.memory_scope, a.project_id, a.template_id})
+		base.agent_id = ""
+		scoped := resource_digest(struct {base, scope, project_id, template_id: string}{resource_write_digest(base), a.memory_scope, a.project_id, a.template_id})
+		// Memory agent scope wraps the established scope digest, so writes
+		// without agent_id keep replaying against their stored digests.
+		if a.agent_id == "" do return scoped
+		return resource_digest(struct {scope_digest, agent_id: string}{scoped, a.agent_id})
 	}
 	// Keep read/filter additions outside the versioned write digest.
 	text:=struct {title,description,body,evidence,name:string}{resource_text(a.fields,"title"),resource_text(a.fields,"description"),resource_text(a.fields,"body"),resource_text(a.fields,"evidence"),resource_text(a.fields,"name")}

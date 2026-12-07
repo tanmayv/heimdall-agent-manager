@@ -66,8 +66,11 @@ test_memory_proposal_card_lifecycle :: proc(t: ^testing.T) {
 		testing.expect_value(t, it.ctx.agent_name, "soloist #21")
 		testing.expect_value(t, it.ctx.chain_title, "vault:v2:chain-title")
 		testing.expect(t, it.ctx.has_scope, "memory items carry a named scope")
-		testing.expect(t, it.ctx.legacy_scope)
+		// One agent and one role is a simplified scope, not legacy (REQ-AS-4).
+		testing.expect(t, !it.ctx.legacy_scope)
 		testing.expect_value(t, len(it.ctx.scope_projects), 0) // [] = all projects
+		testing.expect_value(t, len(it.ctx.scope_agents), 1)
+		if len(it.ctx.scope_agents) == 1 do testing.expect_value(t, it.ctx.scope_agents[0], "codex-reviewer")
 		testing.expect_value(t, len(it.ctx.scope_templates), 1)
 		if len(it.ctx.scope_templates) == 1 do testing.expect_value(t, it.ctx.scope_templates[0], "reviewer") // built-in, named in code
 		testing.expect_value(t, attention_json_field(it.card.details_json, "body"), "**Use** the CAS helper.\n\n- one\n- two")
@@ -181,4 +184,60 @@ test_memory_create_card_requires_project_or_global :: proc(t: ^testing.T) {
 	global :: `[{"op":"memory.create","label":"Create global memory","title":"fixture","body":"fixture","scope":"global"}]`
 	ok, _ = validate_card_operations(global)
 	testing.expect(t, ok)
+}
+
+// REQ-AS-3: agent_id is part of the simplified scope on every memory card op;
+// the plural list and bridge keys stay legacy.
+@(test)
+test_memory_card_ops_accept_agent_id_and_reject_plural_lists :: proc(t: ^testing.T) {
+	ok, message := validate_card_operations(`[{"op":"memory.create","label":"Create","title":"fixture","body":"fixture","scope":"global","agent_id":"agt_rev"}]`)
+	testing.expectf(t, ok, "memory.create with agent_id: %s", message)
+	ok, message = validate_card_operations(`[{"op":"memory.update","label":"Update","memory_id":"mem_1","project_id":"proj_1","template_id":"tmpl_reviewer","agent_id":"agt_rev"}]`)
+	testing.expectf(t, ok, "memory.update with agent_id: %s", message)
+	ok, message = validate_card_operations(`[{"op":"memory.rescope","label":"Move","memory_id":"mem_1","expected_updated_at":"2026-12-01T00:00:00Z","scope":"global","agent_id":"agt_rev"}]`)
+	testing.expectf(t, ok, "memory.rescope with agent_id: %s", message)
+	for key in ([]string{"agent_ids", "bridge_id", "bridge_ids"}) {
+		ops := fmt.tprintf(`[{{"op":"memory.create","label":"Create","title":"fixture","body":"fixture","scope":"global","%s":["x"]}}]`, key)
+		if key == "bridge_id" do ops = `[{"op":"memory.create","label":"Create","title":"fixture","body":"fixture","scope":"global","bridge_id":"brg_x"}]`
+		ok, message = validate_card_operations(ops)
+		testing.expectf(t, !ok && strings.contains(message, "legacy scope fields"), "%s must stay legacy: %v %s", key, ok, message)
+	}
+}
+
+@(test)
+test_memory_rescope_card_moves_legacy_memory_to_agent_scope :: proc(t: ^testing.T) {
+	h: Projector_Harness
+	ph_open(t, &h, "att_memory_rescope_agent")
+	defer ph_close(&h)
+	pm_seed_memory_fixtures(t, &h)
+	legacy := pm_propose(t, &h, "vault:v2:agent-scope-fixture")
+	seed_bridge := fmt.aprintf(`UPDATE memories SET bridge_ids = '["brg_legacy"]' WHERE memory_id = '%s'`, legacy.memory_id)
+	defer delete(seed_bridge)
+	if !testing.expect(t, sqlite.exec(&h.conn, seed_bridge)) do return
+	current, _, _ := iface.content_get_memory(h.content_svc.content, legacy.memory_id)
+	testing.expect(t, content_service.memory_scope_is_legacy(current), "a bridge keeps the memory legacy")
+	auth := ph_auth()
+
+	// An agent the owner does not have cannot be the migration target.
+	foreign_card, foreign_saved, foreign_create_err := create_card(&h.svc, auth, {
+		title="Migrate memory scope", scope=domain.CARD_SCOPE_MEMORY, provider="memory_scope_migration",
+		operations_json=fmt.tprintf(`[{{"op":"memory.rescope","label":"Move","memory_id":"%s","scope":"global","agent_id":"agt_missing","expected_updated_at":"%s"}}]`, legacy.memory_id, current.updated_at),
+	})
+	if !testing.expectf(t, foreign_saved, "%s", foreign_create_err.message) do return
+	_, foreign_ok, foreign_err := accept_card(&h.svc, auth, foreign_card.card_id)
+	testing.expect(t, !foreign_ok)
+	testing.expect_value(t, foreign_err.code, domain.Error_Code.Not_Found)
+
+	card, saved, err := create_card(&h.svc, auth, {
+		title="Migrate memory scope", scope=domain.CARD_SCOPE_MEMORY, provider="memory_scope_migration",
+		operations_json=fmt.tprintf(`[{{"op":"memory.rescope","label":"Move","memory_id":"%s","scope":"global","template_id":"tmpl_reviewer","agent_id":"agt_rev","expected_updated_at":"%s"}}]`, legacy.memory_id, current.updated_at),
+	})
+	if !testing.expectf(t, saved, "%s", err.message) do return
+	_, approved, approval_err := accept_card(&h.svc, auth, card.card_id)
+	if !testing.expectf(t, approved, "%s", approval_err.message) do return
+	current, _, _ = iface.content_get_memory(h.content_svc.content, legacy.memory_id)
+	testing.expect(t, len(current.agent_ids) == 1 && current.agent_ids[0] == "agt_rev")
+	testing.expect(t, len(current.bridge_ids) == 0 && len(current.project_ids) == 0)
+	testing.expect(t, len(current.template_ids) == 1 && current.template_ids[0] == "tmpl_reviewer")
+	testing.expect(t, !content_service.memory_scope_is_legacy(current))
 }

@@ -55,6 +55,7 @@ AGENT_WRITE_MEMORY_FIELDS :: []string {
 	"scope",
 	"project_id",
 	"template_id",
+	"agent_id",
 }
 AGENT_WRITE_AGENT_FIELDS :: []string{"name", "slug", "template_id", "instructions", "permission_mode", "memory_budget_bytes"}
 

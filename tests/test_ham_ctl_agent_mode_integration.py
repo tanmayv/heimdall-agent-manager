@@ -111,7 +111,7 @@ def verify_operator_memory_wire():
         try:
             url = f"http://127.0.0.1:{hub.server_port}"
             cmd = [str(BIN), "hub", "--hub-url", url, "--user-token", "fixture-oidc", "memories"]
-            fields = ["--global", "--template", "tmpl_reviewer", "--title", "private title",
+            fields = ["--global", "--template", "tmpl_reviewer", "--agent", "agt_reviewer", "--title", "private title",
                       "--description", "private description", "--evidence", "private evidence"]
             env = dict(os.environ, HEIMDALL_VAULT_KEYRING=fixture_vault())
             for args, stdin in [(["create", "--body", "private argv body"], ""), (["propose", "--stdin"], "private stdin body")]:
@@ -123,8 +123,10 @@ def verify_operator_memory_wire():
                 for field in ("title", "description", "body", "evidence"):
                     require(payload[field].startswith("vault:v2:") and "private " not in payload[field],
                             f"operator {field} must cross the wire sealed")
-                require(payload.get("scope") == "global" and payload.get("template_id") == "tmpl_reviewer",
-                        "scope metadata must remain clear")
+                require(payload.get("scope") == "global" and payload.get("template_id") == "tmpl_reviewer"
+                        and payload.get("agent_id") == "agt_reviewer",
+                        "scope metadata, including the optional agent, must remain clear")
+                require("agent_ids" not in payload, "--agent must send one agent_id, never agent_ids")
             for name in ("HEIMDALL_VAULT_KEYRING", "HEIMDALL_BRIDGE_ENDPOINT", "HEIMDALL_AGENT_TOKEN",
                          "HEIMDALL_AGENT_INSTANCE_ID"):
                 env.pop(name, None)
@@ -202,7 +204,8 @@ def main():
 
     help_text = run_agent(["memory", "--help"]).stdout
     proposal_help = help_text.split("  propose --type", 1)[-1].split("  create --type", 1)[0]
-    require("--project <id> | --global" in proposal_help and "--template <id>" in proposal_help,
+    require("--project <id> | --global" in proposal_help and "--template <id>" in proposal_help
+            and "--agent <agt_id>" in proposal_help,
             "rendered memory proposal help must describe the supported scope")
     require("--agent-ids" not in proposal_help and "--bridge-ids" not in proposal_help,
             "legacy targeting belongs only in list help")
@@ -210,7 +213,7 @@ def main():
             "rendered help must explain the project default")
 
     # --- H8: memory propose forwards scope flags into params ----------------
-    # Only the selected project and role cross the proposal wire.
+    # Only the selected project, role and optional agent cross the proposal wire.
     mock3 = MockEndpoint()
     t3 = threading.Thread(target=mock3.serve_once)
     t3.start()
@@ -218,7 +221,7 @@ def main():
         "--bridge-endpoint", f"tcp:127.0.0.1:{mock3.port}",
         "--agent-token", "hlat_mem", "memory", "propose",
         "--type", "habit", "--title", "Reviewer checklist", "--body", "do X",
-        "--template", "tmpl_rev", "--project", "proj_1",
+        "--template", "tmpl_rev", "--project", "proj_1", "--agent", "agt_9",
     ])
     t3.join(timeout=10)
     mock3.close()
@@ -232,6 +235,7 @@ def main():
     require(p3.get("scope") == "project" and p3.get("project_id") == "proj_1",
             "--project must select one project")
     require(p3.get("template_id") == "tmpl_rev", "--template must select one role")
+    require(p3.get("agent_id") == "agt_9", "--agent must select one agent")
     require(not {"agent_ids", "bridge_ids", "project_ids", "template_ids"}.intersection(p3),
             "legacy targeting fields must not cross the wire")
 
@@ -248,7 +252,7 @@ def main():
     mock4.close()
     req4 = json.loads(mock4.captured)
     p4 = req4["params"]
-    require(not {"scope", "project_id", "template_id"}.intersection(p4),
+    require(not {"scope", "project_id", "template_id", "agent_id"}.intersection(p4),
             "omitted scope must not broaden the audience or opt out of the server default")
     # --- cards create ------------------------------------------------------
     mock5 = MockEndpoint()

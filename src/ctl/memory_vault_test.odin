@@ -229,12 +229,21 @@ test_memory_params_project_role_and_explicit_global :: proc(t: ^testing.T) {
 	global := unseal_out(ctl_agentmode_memory_propose_params(with_kr([]string{"--type", "fact", "--title", "T", "--body", "B", "--global"})))
 	defer delete(global)
 	testing.expect(t, strings.contains(global, `"scope":"global"`) && !strings.contains(global, "project_id"), global)
+	agent := unseal_out(ctl_agentmode_memory_propose_params(with_kr([]string{"--type", "fact", "--title", "T", "--body", "B", "--global", "--template", "tmpl_1", "--agent", "agt_1"})))
+	defer delete(agent)
+	testing.expect(t, strings.contains(agent, `"scope":"global"`) && strings.contains(agent, `"template_id":"tmpl_1"`) && strings.contains(agent, `"agent_id":"agt_1"`), agent)
+	testing.expect(t, !strings.contains(agent, "agent_ids"), agent)
+	testing.expect(t, !strings.contains(global, "agent_id"), global)
 }
 
 @(test)
 test_memory_propose_rejects_legacy_and_ambiguous_scope_flags :: proc(t: ^testing.T) {
 	for args in ([][]string{
 		{"--agent-ids", "agt_a,agt_b"},
+		{"--agents", "agt_a"},
+		{"--agent", "agt_a,agt_b"},
+		{"--agent", "agt_a", "--agent", "agt_b"},
+		{"--agent", "--global"},
 		{"--bridge", "brg_a"},
 		{"--project", "proj_1,proj_2"},
 		{"--project", "proj_1", "--project", "proj_2"},
@@ -247,6 +256,13 @@ test_memory_propose_rejects_legacy_and_ambiguous_scope_flags :: proc(t: ^testing
 	scope, err := ctl_memory_scope_flags([]string{"--global", "--template", "tmpl_1"})
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, scope.scope, "global")
+	scope, err = ctl_memory_scope_flags([]string{"--project", "proj_1", "--agent", "agt_1"})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, scope.project_id, "proj_1")
+	testing.expect_value(t, scope.agent_id, "agt_1")
+	scope, err = ctl_memory_scope_flags([]string{"--global", "--agent-id", "agt_2"})
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, scope.agent_id, "agt_2")
 	scope, err = ctl_memory_scope_flags([]string{"--body", "--global"})
 	testing.expect_value(t, err, "")
 	testing.expect_value(t, scope.scope, "")

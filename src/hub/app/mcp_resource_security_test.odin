@@ -2,6 +2,7 @@
 package app
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:testing"
 import "core:strings"
 import "core:thread"
@@ -44,6 +45,15 @@ mcp_resource_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",missing_scope).body,"No current project"))
 	missing_scope["bridge_ids"] = json.Array{json.String("brg_placement_a")}
 	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",missing_scope).body,"bridge_ids is not accepted"))
+	// One agent_id narrows the scope; the plural list stays legacy, and an
+	// unknown or foreign agent is not found and saves nothing.
+	plural_agents := json.Object{"request_id"=json.String("resource_agent_plural"),"body"=json.String("Do not save"),"scope"=json.String("global"),"agent_ids"=json.Array{json.String("agt_placement")}}
+	testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",plural_agents).body,"agent_ids is not accepted"))
+	_,_,_=iface.agent_save(&g.repos.agents,{agent_id="agt_resource_foreign",owner_user_id="foreign_owner",name="Foreign",slug="resource-foreign",template_id=domain.TEMPLATE_EMPTY_ID,state=.Active})
+	for agent in ([]string{"agt_resource_missing","agt_resource_foreign"}) {
+		foreign_agent := json.Object{"request_id"=json.String(fmt.tprintf("resource_agent_%s",agent)),"body"=json.String("Do not save"),"scope"=json.String("global"),"agent_id"=json.String(agent)}
+		testing.expect(t,strings.contains(mcp_resource_heap_call(h,headers,"memories.create",foreign_agent).body,"not_found"))
+	}
 	// Same-timestamp native edits still conflict, including targeting changes.
 	saved,_,_:=iface.content_get_memory(&g.repos.content,string(memory_id));old:=saved
 	row:=mcp_resource_first(t,h,headers,"memories.get",json.Object{"memory_id"=memory_id});if row==nil do return

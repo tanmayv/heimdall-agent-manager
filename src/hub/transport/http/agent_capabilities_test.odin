@@ -613,3 +613,65 @@ test_agent_memory_uses_current_project_and_optional_role :: proc(t: ^testing.T) 
 		VALUES ('proj_scope_foreign','another-owner','Foreign','foreign','/repo','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`))
 	cap_status(t, call(&h, f, body, json.Object{"project_id"=json.String("proj_scope_foreign")}), 404)
 }
+
+// REQ-AS-1..3: agent_id is one optional narrowing field on every HTTP write
+// path; agent_ids (plural) and bridge keys stay legacy, and the agent must
+// belong to the memory owner.
+@(test)
+test_memory_http_writes_accept_one_owned_agent :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f := cap_setup(t)
+	defer cap_destroy(f)
+	_, _, _ = iface.agent_save(&f.wire.ag_repo, domain.Agent{agent_id = "agt_scope_mine", owner_user_id = f.wire.owner, name = "Mine", slug = "scope-mine", template_id = domain.TEMPLATE_EMPTY_ID, state = .Active})
+	_, _, _ = iface.agent_save(&f.wire.ag_repo, domain.Agent{agent_id = "agt_scope_foreign", owner_user_id = "another-owner", name = "Foreign", slug = "scope-foreign", template_id = domain.TEMPLATE_EMPTY_ID, state = .Active})
+
+	// User create (POST /memories): global + role + agent.
+	created := create_memory_handler(&f.ch, cap_req(f, "POST", "/api/v1/memories", `{"type":"fact","body":"agent fixture","scope":"global","template_id":"tmpl_reviewer","agent_id":"agt_scope_mine"}`, true))
+	cap_status(t, created, 201)
+	id := json_string(created.body, "memory_id")
+	m, _, _ := iface.content_get_memory(&f.content_repo, id)
+	testing.expect(t, len(m.agent_ids) == 1 && m.agent_ids[0] == "agt_scope_mine" && len(m.template_ids) == 1 && len(m.project_ids) == 0)
+	for agent in ([]string{"agt_scope_missing", "agt_scope_foreign"}) {
+		body := fmt.tprintf(`{{"type":"fact","body":"agent fixture","scope":"global","agent_id":"%s"}}`, agent)
+		cap_status(t, create_memory_handler(&f.ch, cap_req(f, "POST", "/api/v1/memories", body, true)), 404)
+	}
+	for body in ([]string{
+		`{"type":"fact","body":"agent fixture","scope":"global","agent_ids":["agt_scope_mine"]}`,
+		`{"type":"fact","body":"agent fixture","scope":"global","bridge_id":"brg_x"}`,
+		`{"type":"fact","body":"agent fixture","scope":"global","bridge_ids":["brg_x"]}`,
+		`{"type":"fact","body":"agent fixture","scope":"global","agent_id":7}`,
+	}) {
+		resp := create_memory_handler(&f.ch, cap_req(f, "POST", "/api/v1/memories", body, true))
+		cap_status(t, resp, 400)
+	}
+
+	// PATCH: an agent-scoped memory is not legacy, so a scope edit applies;
+	// omitting agent_id from a scope edit clears it.
+	path := fmt.tprintf("/api/v1/memories/%s", id)
+	cap_status(t, patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"scope":"global","agent_id":"agt_scope_foreign"}`, true)), 404)
+	cap_status(t, patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"agent_ids":["agt_scope_mine"]}`, true)), 400)
+	cap_status(t, patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"scope":"global"}`, true)), 200)
+	m, _, _ = iface.content_get_memory(&f.content_repo, id)
+	testing.expect(t, len(m.agent_ids) == 0 && len(m.template_ids) == 0, "a scope edit replaces role and agent")
+	cap_status(t, patch_memory_handler(&f.ch, cap_req(f, "PATCH", path, `{"scope":"global","agent_id":"agt_scope_mine"}`, true)), 200)
+	m, _, _ = iface.content_get_memory(&f.content_repo, id)
+	testing.expect(t, len(m.agent_ids) == 1 && m.agent_ids[0] == "agt_scope_mine")
+
+	// Approve with edits narrows too.
+	cap_status(t, memory_action_handler(&f.ch, cap_req(f, "POST", fmt.tprintf("%s/approve", path), `{"scope":"global","template_id":"tmpl_reviewer","agent_id":"agt_scope_mine"}`, true)), 200)
+	m, _, _ = iface.content_get_memory(&f.content_repo, id)
+	testing.expect(t, m.status == "active" && len(m.agent_ids) == 1 && len(m.template_ids) == 1)
+
+	// Agent action propose (ham-ctl memory propose --agent).
+	h := Agent_Action_Handlers{auth=&f.wire.auth_svc, agents=&f.wire.ag_svc, content=&f.content}
+	sealed := mq_http_seal("Sealed agent scope fixture")
+	propose := proc(h: ^Agent_Action_Handlers, f: ^Capabilities_Fixture, body, agent: string) -> Response {
+		payload, _ := json.marshal(json.Object{"params"=json.Object{"type"=json.String("fact"), "body"=json.String(body), "scope"=json.String("global"), "agent_id"=json.String(agent)}}, allocator=context.temp_allocator)
+		return agent_action_memory_propose_handler(h, cap_req(f, "POST", "/api/v1/agent-actions/memory/propose", string(payload)))
+	}
+	proposed := propose(&h, f, sealed, "agt_scope_mine")
+	cap_status(t, proposed, 201)
+	pm, found, _ := iface.content_get_memory(&f.content_repo, json_string(proposed.body, "memory_id"))
+	testing.expect(t, found && len(pm.agent_ids) == 1 && pm.agent_ids[0] == "agt_scope_mine" && pm.status == "pending")
+	cap_status(t, propose(&h, f, sealed, "agt_scope_foreign"), 404)
+}

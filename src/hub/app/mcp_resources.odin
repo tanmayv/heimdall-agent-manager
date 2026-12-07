@@ -60,18 +60,19 @@ mcp_mutate_resource :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:m
 mcp_resource_memory :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Command)->(string,string,string) {
 	a:=c.args;auth:=mcp.control_auth(view.owner);s:=g.content;s.attention=nil
 	row:domain.Memory;ok:bool;err:domain.Domain_Error
-	change_scope := c.tool == "memories.create" || mcp.resource_present(a, "scope") || mcp.resource_present(a, "project_id") || mcp.resource_present(a, "template_id")
+	change_scope := c.tool == "memories.create" || mcp.resource_present(a, "scope") || mcp.resource_present(a, "project_id") || mcp.resource_present(a, "template_id") || mcp.resource_present(a, "agent_id")
 	projects: []domain.Project_ID
 	templates: []string
+	agents: []string
 	if change_scope {
 		scope_err: domain.Domain_Error
-		projects, templates, scope_err = content.memory_scope_targets({scope=a.memory_scope, project_id=a.project_id, template_id=a.template_id})
+		projects, templates, agents, scope_err = content.memory_scope_targets({scope=a.memory_scope, project_id=a.project_id, template_id=a.template_id, agent_id=a.agent_id})
 		if scope_err.code != .None do return "", "", strings.concatenate({"invalid_arguments: ", scope_err.message}, context.temp_allocator)
 	}
 	get :: proc(fields:json.Object,key:string)->string {return mcp.resource_text(fields,key)}
 	switch c.tool {
-	case "memories.create":row,ok,err=content.create_memory(&s,auth,{title=get(c.sealed,"title"),description=get(c.sealed,"description"),body=get(c.sealed,"body"),evidence=get(c.sealed,"evidence"),status="pending",supersedes=a.supersedes,type=domain.memory_type_from_string(a.type),expires_at=a.expires_at,project_ids=projects,template_ids=templates})
-	case "memories.update":row,ok,err=content.update_memory(&s,auth,a.id,{title=get(c.sealed,"title"),description=get(c.sealed,"description"),body=get(c.sealed,"body"),evidence=get(c.sealed,"evidence"),type=domain.memory_type_from_string(a.type),expires_at=a.expires_at,project_ids=projects,template_ids=templates,has_title=mcp.resource_present(a,"title"),has_description=mcp.resource_present(a,"description"),has_body=mcp.resource_present(a,"body"),has_evidence=mcp.resource_present(a,"evidence"),has_type=mcp.resource_present(a,"type"),has_expires_at=mcp.resource_present(a,"expires_at"),has_project_ids=change_scope,has_template_ids=change_scope,simplified_scope=change_scope})
+	case "memories.create":row,ok,err=content.create_memory(&s,auth,{title=get(c.sealed,"title"),description=get(c.sealed,"description"),body=get(c.sealed,"body"),evidence=get(c.sealed,"evidence"),status="pending",supersedes=a.supersedes,type=domain.memory_type_from_string(a.type),expires_at=a.expires_at,project_ids=projects,template_ids=templates,agent_ids=agents})
+	case "memories.update":row,ok,err=content.update_memory(&s,auth,a.id,{title=get(c.sealed,"title"),description=get(c.sealed,"description"),body=get(c.sealed,"body"),evidence=get(c.sealed,"evidence"),type=domain.memory_type_from_string(a.type),expires_at=a.expires_at,project_ids=projects,template_ids=templates,agent_ids=agents,has_title=mcp.resource_present(a,"title"),has_description=mcp.resource_present(a,"description"),has_body=mcp.resource_present(a,"body"),has_evidence=mcp.resource_present(a,"evidence"),has_type=mcp.resource_present(a,"type"),has_expires_at=mcp.resource_present(a,"expires_at"),has_project_ids=change_scope,has_template_ids=change_scope,has_agent_ids=change_scope,simplified_scope=change_scope})
 	case "memories.archive":row,ok,err=content.archive_memory(&s,auth,a.id)
 	}
 	if !ok || err.code!=.None do return "","",mcp_resource_error(err)

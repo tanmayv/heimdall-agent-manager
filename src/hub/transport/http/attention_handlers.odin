@@ -264,6 +264,8 @@ write_attention_item_json :: proc(b: ^strings.Builder, item: card_service.Attent
 		write_attention_name_list(b, item.ctx.scope_projects)
 		strings.write_string(b, `,"templates":`)
 		write_attention_name_list(b, item.ctx.scope_templates)
+		strings.write_string(b, `,"agents":`)
+		write_attention_name_list(b, item.ctx.scope_agents)
 		strings.write_byte(b, '}')
 	}
 	strings.write_byte(b, '}')

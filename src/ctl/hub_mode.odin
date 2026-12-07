@@ -367,6 +367,7 @@ Ctl_Memory_Create_Body :: struct {
 	scope: string `json:"scope,omitempty"`,
 	project_id: string `json:"project_id,omitempty"`,
 	template_id: string `json:"template_id,omitempty"`,
+	agent_id: string `json:"agent_id,omitempty"`,
 }
 
 ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
@@ -388,7 +389,7 @@ ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
 	if action == "create" || action == "propose" {
 		body := option_value(args, "--body", "")
 		if has_flag(args, "--stdin") { data, err := os.read_entire_file("/dev/stdin", context.allocator); if err == nil do body = string(data) }
-		if body == "" { fmt.println("usage: ham-ctl hub memories create --body <text> [--type <type>] [--title <title>] [--description <text>] [--project <id> | --global] [--template <id>]"); return }
+		if body == "" { fmt.println("usage: ham-ctl hub memories create --body <text> [--type <type>] [--title <title>] [--description <text>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]"); return }
 		scope, msg := ctl_memory_scope_flags(args)
 		if msg != "" { fmt.println(ctl_error_json(msg)); os.exit(2) }
 		title, description, sealed_body, evidence := ctl_memory_seal_fields(args,
@@ -403,6 +404,7 @@ ctl_hub_memories :: proc(hub: Ctl_Hub, tokens, args: []string) {
 			scope        = scope.scope,
 			project_id   = scope.project_id,
 			template_id  = scope.template_id,
+			agent_id     = scope.agent_id,
 		}
 		ctl_hub_request(hub, {method = .POST, path = ctl_api("memories"), body = httpc.json_body(req)})
 		return

@@ -49,3 +49,18 @@ test_resource_device_results_bind_nested_issue_comments_and_project_paths :: pro
 	paths,_:=actual["bridge_paths"].(json.Array);forged,_:=paths[0].(json.Object);forged["path"]=json.String("/forged")
 	bad,_=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,!control_result_ok(project_data,string(bad)))
 }
+
+// A memory agent_id wraps the established scope digest: writes without one keep
+// their stored digests, and a different agent is a different write.
+@(test)
+test_resource_digest_memory_agent_scope_is_additive :: proc(t:^testing.T) {
+	a:=Resource_Arguments{request_id="r",memory_scope="global",template_id="tmpl_reviewer",fields=json.Object{"body"=json.String("Body")}}
+	defer delete(a.fields)
+	base:=a
+	base.memory_scope="";base.template_id=""
+	established:=resource_digest(struct {base, scope, project_id, template_id: string}{resource_write_digest(base), "global", "", "tmpl_reviewer"})
+	testing.expect_value(t,resource_write_digest(a),established)
+	a.agent_id="agt_a";with_agent:=resource_write_digest(a)
+	testing.expect(t,with_agent!=established)
+	a.agent_id="agt_b";testing.expect(t,resource_write_digest(a)!=with_agent)
+}

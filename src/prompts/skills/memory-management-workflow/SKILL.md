@@ -1,6 +1,6 @@
 ---
 name: memory-management-workflow
-description: Propose and read durable Heimdall memories. Pick a project or global scope, optionally restrict to a role template, and leave approval to the owner.
+description: Propose and read durable Heimdall memories. Pick a project or global scope, optionally restrict to a role template or one agent, and leave approval to the owner.
 ---
 
 # Heimdall memory management
@@ -15,9 +15,17 @@ applicable active guidance and possible duplicates. Verify the cited record with
 ## Scope
 Answer two questions:
 - **Where is it true?** Omit the scope flags for your current project, or select one with `--project <project-id>`. Use `--global` explicitly if it is true across projects for this owner. With no current project you must choose one of these flags.
-- **Who is it for?** Omit the role flag for any agent in that scope. Use `--template <template-id>` for a role shared by agents initialized from that template.
+- **Who is it for?** Pick the widest audience the lesson really applies to:
 
-New proposals cannot target a particular agent or bridge. Existing memories with those targets still match as before. In Memory settings, select a destination and request a migration card. The audience stays unchanged until the owner accepts that card.
+| Audience | Flag | Use when |
+| --- | --- | --- |
+| Any agent | none | Project rules and facts every agent in that scope needs. |
+| One role | `--template <template-id>` | A practice for every agent of a role, such as all reviewers or all workers. |
+| One agent | `--agent <agt_id>` | A lesson tied to one durable agent identity, such as a named reviewer's habit or a correction the user gave that agent. It applies to every instance of that agent. |
+
+`--template` and `--agent` can be combined, and both work with `--project` or `--global`. Each takes one id. Your own agent id is `agent_id` in `./bin/ham-ctl context`; another agent's id comes from `agents list`. Prefer role or project scope when the lesson would help other agents too.
+
+New memories cannot target a bridge or several agents, projects or roles. Existing memories with those targets still match as before. In Memory settings, select a destination and request a migration card. The audience stays unchanged until the owner accepts that card.
 
 ## Types
 - `fact`: static declarative truth or project configuration.
@@ -71,6 +79,7 @@ them or `topic unarchive` to propose restoring a topic.
 ./bin/ham-ctl memory propose --type fact --title "Build rule" --body "Run tests before committing."
 ./bin/ham-ctl memory propose --type habit --title "Reviewer checklist" --body "..." --project <project-id> --template <template-id>
 ./bin/ham-ctl memory propose --type habit --title "General practice" --body "..." --global
+./bin/ham-ctl memory propose --type habit --title "Cite file:line in findings" --body "..." --global --agent <agt_id>
 ./bin/ham-ctl memory propose --type fact --title "Updated build rule" --body "..." --supersedes mem_123 --project proj_123
 ./bin/ham-ctl topic list --project proj_123
 ./bin/ham-ctl topic show ktop_123

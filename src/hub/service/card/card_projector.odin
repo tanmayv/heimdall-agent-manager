@@ -615,6 +615,8 @@ build_memory_card :: proc(s: ^Card_Service, m: domain.Memory) -> domain.Card {
 	write_json_string_list(&details, project_ids)
 	strings.write_string(&details, `,"template_ids":`)
 	write_json_string_list(&details, m.template_ids)
+	strings.write_string(&details, `,"agent_ids":`)
+	write_json_string_list(&details, m.agent_ids)
 	strings.write_byte(&details, '}')
 
 	return domain.Card{

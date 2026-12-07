@@ -51,7 +51,7 @@ tool_not_found :: proc(tool:string)->(arguments,tools:string) {
 	case "instances.get","instances.start","instances.stop":return "agent_instance_id","instances.list"
 	case "providers.list":return "bridge_id, agent_id and provider_profile","bridges.list, agents.list and providers.list"
 	case "chains.list","agents.list","bridges.list","projects.list":return "cursor",tool
-	case "memories.create","memories.update":return "project_id or template_id","projects.list or agents.get"
+	case "memories.create","memories.update":return "project_id, template_id or agent_id","projects.list, agents.get or agents.list"
 	case "memories.get","memories.archive":return "memory_id","memories.list"
 	case "memories.list":return "agent_id, project_id, bridge_id and template_id","agents.list, projects.list, bridges.list and agents.get"
 	case "projects.create","projects.update":return "bridge_paths","bridges.list"

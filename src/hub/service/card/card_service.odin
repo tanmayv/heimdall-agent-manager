@@ -185,7 +185,7 @@ op_review_input :: proc(op_obj: json.Object) -> (taskv2.Review_Input, bool, stri
 op_field_missing :: proc(field: string) -> string { return fmt.tprintf("missing required field \"%s\"", field) }
 
 card_memory_scope_input :: proc(op: json.Object) -> contracts.Memory_Scope_Input {
-	return {scope=op_arg_string(op, "scope"), project_id=op_arg_string(op, "project_id"), template_id=op_arg_string(op, "template_id")}
+	return {scope=op_arg_string(op, "scope"), project_id=op_arg_string(op, "project_id"), template_id=op_arg_string(op, "template_id"), agent_id=op_arg_string(op, "agent_id")}
 }
 
 // validate_op_required_args holds the per-op required-field rules. Every case here
@@ -193,7 +193,8 @@ card_memory_scope_input :: proc(op: json.Object) -> contracts.Memory_Scope_Input
 // unrecognized op name is rejected so unknown ops are caught at create, not accept.
 validate_op_required_args :: proc(op_name: string, op_obj: json.Object, project_id: domain.Project_ID = "") -> (bool, string) {
 	if op_name == "memory.create" || op_name == "memory.update" || op_name == "memory.rescope" {
-		for key in ([]string{"agent_id", "bridge_id", "agent_ids", "bridge_ids", "project_ids", "template_ids"}) {
+		// agent_id is part of the simplified scope; plural lists and bridges stay legacy.
+		for key in ([]string{"bridge_id", "agent_ids", "bridge_ids", "project_ids", "template_ids"}) {
 			if op_has_arg(op_obj, key) do return false, "legacy scope fields cannot be written"
 		}
 	}
@@ -211,18 +212,18 @@ validate_op_required_args :: proc(op_name: string, op_obj: json.Object, project_
 		if op_name == "memory.update" {
 			scope := card_memory_scope_input(op_obj)
 			if scope != {} {
-				if _, _, err := content_service.memory_scope_targets(scope); err.code != .None do return false, err.message
+				if _, _, _, err := content_service.memory_scope_targets(scope); err.code != .None do return false, err.message
 			}
 		}
 	case "memory.rescope":
 		if op_arg_string(op_obj, "memory_id") == "" do return false, op_field_missing("memory_id")
 		if op_arg_string(op_obj, "expected_updated_at") == "" do return false, op_field_missing("expected_updated_at")
 		if op_arg_string(op_obj, "scope") == "" do return false, op_field_missing("scope")
-		if _, _, err := content_service.memory_scope_targets(card_memory_scope_input(op_obj)); err.code != .None do return false, err.message
+		if _, _, _, err := content_service.memory_scope_targets(card_memory_scope_input(op_obj)); err.code != .None do return false, err.message
 	case "memory.create":
 		if op_arg_string(op_obj, "title") == "" do return false, op_field_missing("title")
 		if op_arg_string(op_obj, "body") == "" do return false, op_field_missing("body")
-		if _, _, err := content_service.memory_scope_targets(card_memory_scope_input(op_obj), project_id); err.code != .None do return false, err.message
+		if _, _, _, err := content_service.memory_scope_targets(card_memory_scope_input(op_obj), project_id); err.code != .None do return false, err.message
 	case APP_LINK_CREATE_OP:
 		return app_link_op_valid(op_obj)
 	case "issue.create":
@@ -1148,7 +1149,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 				if has_uow do iface.unit_of_work_rollback(&uow)
 				return domain.Card{}, false, domain.domain_error(.Internal_Error, "content service is not configured")
 			}
-			project_ids, template_ids, scope_err := content_service.memory_scope_targets(card_memory_scope_input(op_obj), card.project_id)
+			project_ids, template_ids, agent_ids, scope_err := content_service.memory_scope_targets(card_memory_scope_input(op_obj), card.project_id)
 			if scope_err.code != .None {
 				if has_uow do iface.unit_of_work_rollback(&uow)
 				return domain.Card{}, false, scope_err
@@ -1162,6 +1163,7 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 				status      = "active",
 				project_ids = project_ids,
 				template_ids = template_ids,
+				agent_ids   = agent_ids,
 			})
 			if !cr_ok {
 				if has_uow do iface.unit_of_work_rollback(&uow)
@@ -1209,9 +1211,10 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 			change_scope := scope != {}
 			project_ids: []domain.Project_ID
 			template_ids: []string
+			agent_ids: []string
 			if change_scope {
 				scope_err: domain.Domain_Error
-				project_ids, template_ids, scope_err = content_service.memory_scope_targets(scope)
+				project_ids, template_ids, agent_ids, scope_err = content_service.memory_scope_targets(scope)
 				if scope_err.code != .None {
 					if has_uow do iface.unit_of_work_rollback(&uow)
 					return domain.Card{}, false, scope_err
@@ -1234,6 +1237,8 @@ accept_card :: proc(s: ^Card_Service, auth: contracts.Auth_Context, id: domain.C
 				has_template_ids = change_scope,
 				project_ids      = project_ids,
 				has_project_ids  = change_scope,
+				agent_ids        = agent_ids,
+				has_agent_ids    = change_scope,
 				simplified_scope = change_scope,
 			})
 			if !u_ok {

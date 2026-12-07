@@ -1104,7 +1104,7 @@ ctl_v2_memory :: proc(endpoint, token: string, tokens, args: []string) {
 		mem_type := option_value(args, "--type", "")
 		title := option_value(args, "--title", "")
 		if mem_type == "" || title == "" {
-			fmt.println("usage: ham-ctl memory propose --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--supersedes <memory_id>] [--project <id> | --global] [--template <id>]")
+			fmt.println("usage: ham-ctl memory propose --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--supersedes <memory_id>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]")
 			return
 		}
 		if _, msg := ctl_memory_scope_flags(args); msg != "" {
@@ -1482,20 +1482,24 @@ ctl_memory_scope_flags :: proc(args: []string) -> (scope: contracts.Memory_Scope
 		flag := arg
 		if eq := strings.index_byte(arg, '='); eq >= 0 do flag = arg[:eq]
 		switch flag {
-		case "--agent-id", "--agent-ids", "--agent", "--agents", "--project-id", "--project-ids", "--projects", "--bridge-id", "--bridge-ids", "--bridge", "--bridges", "--template-id", "--template-ids", "--templates":
-			return {}, "Legacy targeting cannot be written. Use --project <id> or --global, with optional --template <id>."
-		case "--project", "--template":
+		case "--agent-ids", "--agents", "--project-id", "--project-ids", "--projects", "--bridge-id", "--bridge-ids", "--bridge", "--bridges", "--template-id", "--template-ids", "--templates":
+			return {}, "Legacy targeting cannot be written. Use --project <id> or --global, with optional --template <id> and --agent <id>."
+		case "--project", "--template", "--agent", "--agent-id":
 			if flag != arg || i + 1 >= len(args) || args[i+1] == "" || strings.has_prefix(args[i+1], "--") || strings.contains(args[i+1], ",") {
-				return {}, "Use one id with --project or --template."
+				return {}, "Use one id with --project, --template or --agent."
 			}
 			i += 1
-			if flag == "--project" {
+			switch flag {
+			case "--project":
 				if scope.scope != "" do return {}, "Choose one --project or --global."
 				scope.scope = contracts.MEMORY_SCOPE_PROJECT
 				scope.project_id = args[i]
-			} else {
+			case "--template":
 				if scope.template_id != "" do return {}, "Choose at most one --template."
 				scope.template_id = args[i]
+			case:
+				if scope.agent_id != "" do return {}, "Choose at most one --agent."
+				scope.agent_id = args[i]
 			}
 		case "--global":
 			if flag != arg || scope.scope != "" do return {}, "Choose one --project or --global."
@@ -1530,6 +1534,7 @@ ctl_agentmode_memory_propose_params :: proc(args: []string) -> string {
 	if scope.scope != "" do append(&fields, json_kv("scope", scope.scope))
 	if scope.project_id != "" do append(&fields, json_kv("project_id", scope.project_id))
 	if scope.template_id != "" do append(&fields, json_kv("template_id", scope.template_id))
+	if scope.agent_id != "" do append(&fields, json_kv("agent_id", scope.agent_id))
 
 	return strings.clone(json_object_from_slice(fields[:]), allocator)
 }
@@ -2561,13 +2566,14 @@ print_help_memory :: proc() {
 	fmt.println("  content <memory-id>")
 	fmt.println("      Print the raw memory body to stdout.")
 	fmt.println("  propose --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>]")
-	fmt.println("      [--supersedes <id>] [--project <id> | --global] [--template <id>]")
-	fmt.println("  create --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--project <id> | --global] [--template <id>]")
-	fmt.println("  update <memory-id> [--type <type>] [--title <title>] [--description <text>] [--body <text>] [--evidence <text>] [--project <id> | --global] [--template <id>]")
+	fmt.println("      [--supersedes <id>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]")
+	fmt.println("  create --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]")
+	fmt.println("  update <memory-id> [--type <type>] [--title <title>] [--description <text>] [--body <text>] [--evidence <text>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]")
 	fmt.println("  archive <memory-id>")
 	fmt.println("  propose asks the user to approve; create makes an active memory at once.")
 	fmt.println("  Propose and create use your current project by default. Outside a project, choose --project <id> or --global.")
 	fmt.println("  --template <id> limits the audience to one role. Without it, the memory applies to any role in the selected scope.")
+	fmt.println("  --agent <agt_id> limits the audience to one durable agent identity (all its instances). Without it, any agent qualifies.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl memory list")
@@ -2576,6 +2582,7 @@ print_help_memory :: proc() {
 	fmt.println("  ham-ctl memory content mem_123")
 	fmt.println("  ham-ctl memory propose --type fact --title 'Test command' --body 'odin check src/hub'")
 	fmt.println("  ham-ctl memory propose --type habit --title 'Reviewer checklist' --body '...' --template tmpl_reviewer")
+	fmt.println("  ham-ctl memory propose --type habit --title 'Cite file:line in findings' --body '...' --agent agt_123")
 }
 
 print_help_cards :: proc() {
@@ -2763,14 +2770,14 @@ ctl_memory_write_request :: proc(verb, id: string, args: []string) -> (Ctl_Reque
 	}
 	if verb == "create" {
 		for flag in ([]string{"--type", "--title", "--body"}) {
-			if option_value(args, flag, "") == "" do return {}, false, "usage: ham-ctl memory create --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--project <id> | --global] [--template <id>]"
+			if option_value(args, flag, "") == "" do return {}, false, "usage: ham-ctl memory create --type <type> --title <title> --body <text> [--description <text>] [--evidence <text>] [--project <id> | --global] [--template <id>] [--agent <agt_id>]"
 		}
 	} else if id == "" {
-		return {}, false, "usage: ham-ctl memory update <memory-id> [fields] [--project <id> | --global] [--template <id>]"
+		return {}, false, "usage: ham-ctl memory update <memory-id> [fields] [--project <id> | --global] [--template <id>] [--agent <agt_id>]"
 	}
 	scope, scope_err := ctl_memory_scope_flags(args)
 	if scope_err != "" do return {}, false, scope_err
-	if verb != "create" && scope.scope == "" && scope.template_id != "" do return {}, false, "Choose --project <id> or --global when changing a memory's role."
+	if verb != "create" && scope.scope == "" && (scope.template_id != "" || scope.agent_id != "") do return {}, false, "Choose --project <id> or --global when changing a memory's role or agent."
 	fields := make(json.Object)
 	title, desc, body, ev := ctl_memory_seal_fields(args,
 		option_value(args, "--title", ""), option_value(args, "--description", ""),
@@ -2785,6 +2792,7 @@ ctl_memory_write_request :: proc(verb, id: string, args: []string) -> (Ctl_Reque
 	if scope.scope != "" do fields["scope"] = json.String(scope.scope)
 	if scope.project_id != "" do fields["project_id"] = json.String(scope.project_id)
 	if scope.template_id != "" do fields["template_id"] = json.String(scope.template_id)
+	if scope.agent_id != "" do fields["agent_id"] = json.String(scope.agent_id)
 	if verb == "create" {
 		fields["status"] = json.String("active")
 		return {method = .POST, path = ctl_api("memories"), body = httpc.json_body(fields)}, true, ""
