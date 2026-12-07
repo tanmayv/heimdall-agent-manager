@@ -957,8 +957,8 @@ test('bridge OS spellings normalize to linux, macos or windows, with a clean def
   assert.equal(normalizeBridgeOs('Haiku', 'windows'), 'windows', 'the fallback is the caller\'s');
 });
 
-test('each OS guide names install options, its config.toml paths, a forward-slash browser_binary snippet and the restart', async () => {
-  const { BRIDGE_OS_ORDER, browserSetupGuide, browserBinarySnippet } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+test('each OS guide names install options, ways to find the executable path and a path placeholder; no config.toml or restart', async () => {
+  const { BRIDGE_OS_ORDER, browserSetupGuide } = await import('../src/ui/components/browser/browserSetupGuide.ts');
   assert.deepEqual([...BRIDGE_OS_ORDER], ['linux', 'macos', 'windows']);
 
   const linux = browserSetupGuide('linux');
@@ -967,36 +967,98 @@ test('each OS guide names install options, its config.toml paths, a forward-slas
   for (const command of ['sudo apt install chromium', 'sudo dnf install chromium', 'nix profile install nixpkgs#chromium', 'npx playwright install chromium']) {
     assert.ok(linuxCommands.includes(command), command);
   }
-  assert.equal(linux.serviceConfigPath, '~/.config/heimdall/bridges/<service>/config.toml');
-  assert.equal(linux.manualConfigPath, '~/.config/heimdall/config.toml');
-  assert.equal(linux.configSnippet, '[bridge]\nbrowser_binary = "/path/to/chromium"');
+  assert.ok(linux.findPath.some((option) => /^which chromium \|\| .*which google-chrome/.test(option.command)), 'which prints the path');
+  assert.equal(linux.pathPlaceholder, '/usr/bin/chromium');
 
   const mac = browserSetupGuide('macos');
   assert.equal(mac.label, 'macOS');
   assert.ok(mac.install.some((option) => option.command === 'brew install --cask google-chrome'));
-  assert.equal(mac.serviceConfigPath, '~/.config/heimdall/bridges/<service>/config.toml');
-  assert.equal(mac.configSnippet, '[bridge]\nbrowser_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"');
+  assert.ok(mac.install.some((option) => option.command === 'brew install --cask chromium'));
+  assert.deepEqual(mac.findPath.map((option) => option.command), [
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ]);
+  assert.equal(mac.pathPlaceholder, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
 
   const windows = browserSetupGuide('windows');
   assert.equal(windows.label, 'Windows');
   assert.ok(windows.install.some((option) => option.command === 'winget install Google.Chrome'));
-  assert.equal(windows.serviceConfigPath, '%APPDATA%\\heimdall\\bridges\\<service>\\config.toml');
-  assert.equal(windows.manualConfigPath, '%APPDATA%\\heimdall\\config.toml');
-  assert.equal(windows.configSnippet, '[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"');
-  assert.ok(!windows.configSnippet.includes('\\'), 'no backslashes: they read as escapes in a TOML string');
-  assert.equal(browserBinarySnippet('C:\\Tools\\chrome.exe'), '[bridge]\nbrowser_binary = "C:/Tools/chrome.exe"');
+  assert.ok(windows.install.some((option) => option.command === 'winget install Microsoft.Edge'));
+  const windowsPaths = windows.findPath.map((option) => option.command);
+  for (const command of ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'where chrome']) {
+    assert.ok(windowsPaths.includes(command), command);
+  }
+  assert.match(windows.findPathTip, /Properties.*Target/);
+  assert.equal(windows.pathPlaceholder, 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
 
   for (const os of BRIDGE_OS_ORDER) {
     const guide = browserSetupGuide(os);
-    assert.equal(guide.restartCommand, 'ham-bridge service restart', os);
+    const text = JSON.stringify(guide);
+    assert.doesNotMatch(text, /service restart|config\.toml"|%APPDATA%/, `${os}: no manual config edit or restart step`);
     assert.ok(guide.troubleshooting.some((note) => note.includes('bridge browser:')), `${os}: points at the bridge log`);
     assert.ok(guide.troubleshooting.some((note) => note.includes('browser_cdp_port')), `${os}: covers a port conflict`);
     assert.ok(!guide.troubleshooting.some((note) => /desktop app/.test(note)), `${os}: no desktop note for a stream`);
-    assert.ok(browserSetupGuide(os, { desktop: true }).troubleshooting.some((note) => /desktop app must be running|desktop app, so it must be running/.test(note)), `${os}: desktop note`);
+    assert.ok(browserSetupGuide(os, { desktop: true }).troubleshooting.some((note) => /desktop app, so it must be running/.test(note)), `${os}: desktop note`);
   }
   // The guide is a fresh copy: callers cannot change the shared table.
   browserSetupGuide('linux').install.pop();
+  browserSetupGuide('linux').findPath.pop();
   assert.equal(browserSetupGuide('linux').install.length, linux.install.length);
+  assert.equal(browserSetupGuide('linux').findPath.length, linux.findPath.length);
+});
+
+test('a pasted path loses surrounding whitespace and the quotes Windows adds', async () => {
+  const { cleanBrowserPath } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+  assert.equal(cleanBrowserPath('  /usr/bin/chromium \n'), '/usr/bin/chromium');
+  assert.equal(cleanBrowserPath('"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"'), 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+  assert.equal(cleanBrowserPath(' " /opt/chrome " '), '/opt/chrome');
+  assert.equal(cleanBrowserPath('/opt/"odd"/chrome'), '/opt/"odd"/chrome', 'inner quotes stay');
+  assert.equal(cleanBrowserPath('   '), '');
+});
+
+test('parseBridgeBrowserConfig reads the GET/PUT reply and refuses other shapes', async () => {
+  const { parseBridgeBrowserConfig } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+  const wire = { ok: true, configured_binary: '/opt/chrome', resolved_binary: '/opt/chrome', available: true, source: 'configured', problem: '' };
+  const expected = { ok: true, error: '', configuredBinary: '/opt/chrome', resolvedBinary: '/opt/chrome', available: true, source: 'configured', problem: '' };
+  assert.deepEqual(parseBridgeBrowserConfig({ data: wire }), expected, 'the {data} envelope');
+  assert.deepEqual(parseBridgeBrowserConfig(wire), expected, 'the bare payload');
+  assert.deepEqual(
+    parseBridgeBrowserConfig({ ok: false, error: 'browser binary not found', configured_binary: '', resolved_binary: '', available: false, source: 'none', problem: 'no Chromium found' }),
+    { ok: false, error: 'browser binary not found', configuredBinary: '', resolvedBinary: '', available: false, source: 'none', problem: 'no Chromium found' },
+  );
+  assert.equal(parseBridgeBrowserConfig({ ...wire, source: 'auto' }).source, 'auto');
+  assert.equal(parseBridgeBrowserConfig({ ...wire, source: 'weird' }).source, 'none', 'an unknown source is none');
+  assert.equal(parseBridgeBrowserConfig({ configured_binary: '', resolved_binary: '/usr/bin/chromium', available: true }).ok, true, 'ok defaults to true');
+  for (const bad of [undefined, null, {}, { data: {} }, 'text', { configured_binary: '', resolved_binary: '' }, { ...wire, available: 'yes' }, { ...wire, configured_binary: 1 }]) {
+    assert.throws(() => parseBridgeBrowserConfig(bad), /did not report its browser setting/, JSON.stringify(bad));
+  }
+});
+
+test('browser setting status words, save results and error texts', async () => {
+  const { bridgeBrowserErrorText, bridgeBrowserSavedText, bridgeBrowserStatus, parseBridgeBrowserConfig } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+  const ready = parseBridgeBrowserConfig({ configured_binary: '', resolved_binary: '/usr/bin/chromium', available: true, source: 'auto', problem: '' });
+  const configured = parseBridgeBrowserConfig({ configured_binary: '/opt/chrome', resolved_binary: '/opt/chrome', available: true, source: 'configured', problem: '' });
+  const missing = parseBridgeBrowserConfig({ configured_binary: '', resolved_binary: '', available: false, source: 'none', problem: 'no Chromium found' });
+
+  assert.deepEqual(bridgeBrowserStatus({ online: false, config: ready }).word, 'Offline');
+  assert.equal(bridgeBrowserStatus({ online: false }).tone, 'neutral');
+  assert.equal(bridgeBrowserStatus({ online: true }).word, 'Loading');
+  assert.deepEqual(bridgeBrowserStatus({ online: true, loadError: 'gone' }), { word: 'Unavailable', tone: 'danger', text: 'gone' });
+  assert.deepEqual(bridgeBrowserStatus({ online: true, config: ready }).word, 'Ready');
+  assert.equal(bridgeBrowserStatus({ online: true, config: ready }).tone, 'success');
+  assert.match(bridgeBrowserStatus({ online: true, config: configured }).text, /saved path/);
+  assert.deepEqual(bridgeBrowserStatus({ online: true, config: missing }), { word: 'Not found', tone: 'warning', text: 'no Chromium found' });
+
+  assert.deepEqual(bridgeBrowserSavedText(configured), { tone: 'success', text: 'Saved. The bridge starts /opt/chrome for the next page.' });
+  assert.match(bridgeBrowserSavedText(ready).text, /finds its browser on its own and starts \/usr\/bin\/chromium/);
+  assert.deepEqual(bridgeBrowserSavedText(missing), { tone: 'warning', text: 'Saved, but the bridge has no browser to start yet. no Chromium found' });
+
+  assert.equal(bridgeBrowserErrorText({ status: 400, message: 'browser binary does not exist: /nope' }, 'x'), 'browser binary does not exist: /nope');
+  for (const status of [409, 503, 504]) {
+    assert.match(bridgeBrowserErrorText({ status, message: 'bridge_offline' }, 'x'), /may be offline, or need an update/, String(status));
+  }
+  assert.equal(bridgeBrowserErrorText({ status: 500, message: 'boom' }, 'fallback'), 'boom');
+  assert.equal(bridgeBrowserErrorText(undefined, 'fallback'), 'fallback');
 });
 
 test('the bridges list carries machine_os when the Hub sends it and leaves it undefined otherwise', async () => {
@@ -1012,11 +1074,14 @@ test('the bridges list carries machine_os when the Hub sends it and leaves it un
   });
 });
 
-test('a browser_unavailable open shows the setup card on the bridge\'s OS; other OS tabs, copy, and clearing work', async () => {
+test('a browser_unavailable open shows install and find-path tabs on the bridge\'s OS and saves the path inline; clearing works', async () => {
   await withDom(async (dom) => {
     const copied: string[] = [];
     Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text); } }, configurable: true });
     let refusal = 'browser_unavailable';
+    const puts: { path: string; body: unknown }[] = [];
+    let opens = 0;
+    let putReply: () => Response = () => json({ ok: true, configured_binary: 'C:\\Chrome\\chrome.exe', resolved_binary: 'C:\\Chrome\\chrome.exe', available: true, source: 'configured', problem: '' });
     (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
       if (url.pathname === '/api/v1/browser/bridges') {
@@ -1025,8 +1090,14 @@ test('a browser_unavailable open shows the setup card on the bridge\'s OS; other
           { bridge_id: 'brg_win', label: 'Tower', online: true, supported: true, sessions: 0, machine_os: 'Windows' },
         ]);
       }
-      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') return json({ message: refusal }, 409);
+      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') { opens++; return json({ message: refusal }, 409); }
       if (url.pathname === '/api/v1/browser/sessions') return json([]);
+      if (/^\/api\/v1\/bridges\/[^/]+\/browser$/.test(url.pathname) && init?.method === 'PUT') {
+        puts.push({ path: url.pathname, body: JSON.parse(String(init.body)) });
+        return putReply();
+      }
+      // A bridge too old for the setting: the field just starts empty.
+      if (/^\/api\/v1\/bridges\/[^/]+\/browser$/.test(url.pathname)) return json({ message: 'bridge does not support browser_config' }, 409);
       throw new Error(`unexpected fetch ${url.pathname}`);
     };
     const { createRoot } = await import('react-dom/client');
@@ -1036,6 +1107,11 @@ test('a browser_unavailable open shows the setup card on the bridge\'s OS; other
     const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
     const submit = () => React.act(async () => q('browser-picker-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
     const selectedTab = () => dom.window.document.querySelector('[data-debug-id^="browser-setup-tab-"][aria-selected="true"]')?.getAttribute('data-debug-id');
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+    const type = (input: any, value: string) => React.act(async () => {
+      setter.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
     try {
       await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
         bridgeId: 'brg_mac', onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
@@ -1048,32 +1124,66 @@ test('a browser_unavailable open shows the setup card on the bridge\'s OS; other
       assert.ok(card, 'the setup card follows the refusal');
       assert.equal(selectedTab(), 'browser-setup-tab-macos', 'preselected to the bridge\'s OS');
       assert.equal(dom.window.document.querySelectorAll('[role="tab"]').length, 3);
-      assert.match(q('browser-setup-snippet-macos').textContent, /Google Chrome\.app/);
+      assert.match(q('browser-setup-macos-steps').textContent, /Install a Chromium-based browser/);
+      assert.match(q('browser-setup-macos-steps').textContent, /Find the executable path/);
       assert.match(card.textContent, /brew install --cask google-chrome/);
-      assert.match(card.textContent, /ham-bridge service restart/);
-      assert.match(q('browser-setup-troubleshooting-macos').textContent, /browser_cdp_port/);
+      assert.equal(q('browser-setup-macos-find-0').textContent, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+      assert.doesNotMatch(q('browser-setup-macos-steps').textContent, /config\.toml|restart/i, 'no manual config.toml or restart steps');
+      assert.doesNotMatch(card.textContent, /ham-bridge service restart|browser_binary =/, 'no restart command or TOML snippet');
+      assert.match(q('browser-setup-troubleshooting').textContent, /browser_cdp_port/);
       assert.doesNotMatch(card.textContent, /desktop app/, 'a stream open has no desktop note');
       assert.doesNotMatch(card.textContent, /[^\x20-\x7E\n]/, 'no emoji or text glyphs');
       assert.ok(card.querySelector('svg'), 'icons are Icon glyphs');
+      assert.equal(q('browser-setup-settings-link').getAttribute('href'), '#/settings/bridges?bridge=brg_mac');
+      assert.equal(q('browser-setup-path-input').getAttribute('placeholder'), '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+      assert.equal(q('browser-setup-path-save').disabled, true, 'nothing to save yet');
+      assert.equal(q('browser-setup-path-auto'), null, 'no saved path to clear');
 
-      // Another OS's steps are a tab away.
+      // Another OS's steps are a tab away; commands copy.
       await React.act(async () => q('browser-setup-tab-windows').click());
       assert.equal(selectedTab(), 'browser-setup-tab-windows');
-      assert.equal(q('browser-setup-snippet-macos'), null);
-      assert.equal(q('browser-setup-snippet-windows').textContent, '[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"');
-      assert.match(card.textContent, /%APPDATA%\\heimdall\\bridges\\<service>\\config\.toml/);
-      await React.act(async () => q('browser-setup-copy').click());
+      assert.equal(q('browser-setup-macos-find-0'), null);
+      assert.equal(q('browser-setup-windows-find-0').textContent, 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+      assert.match(q('browser-setup-path-input').getAttribute('placeholder'), /chrome\.exe$/, 'the placeholder follows the tab');
+      await React.act(async () => q('browser-setup-windows-install-0-copy').click());
       await settle();
-      assert.deepEqual(copied, ['[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"']);
-      assert.equal(q('browser-setup-copy').textContent, 'Copied');
+      assert.deepEqual(copied, ['winget install Google.Chrome']);
+      assert.equal(q('browser-setup-windows-install-0-copy').getAttribute('aria-label'), 'Copied');
+
+      // A path the bridge refuses shows its reason on the field.
+      putReply = () => json({ message: 'browser binary does not exist: /nope' }, 400);
+      await type(q('browser-setup-path-input'), ' "/nope" ');
+      assert.equal(q('browser-setup-path-save').disabled, false);
+      await React.act(async () => q('browser-setup-path-save').click());
+      await settle();
+      assert.deepEqual(puts.at(-1), { path: '/api/v1/bridges/brg_mac/browser', body: { browser_binary: '/nope' } }, 'trimmed, unquoted, to this bridge');
+      assert.equal(q('browser-setup-path-error').textContent, 'browser binary does not exist: /nope');
+      assert.equal(q('browser-setup-path-input').getAttribute('aria-invalid'), 'true');
+      assert.ok(q('browser-setup-guide'), 'the card stays');
+
+      // Enter saves without submitting the picker form; success says what happens next.
+      putReply = () => json({ ok: true, configured_binary: '/opt/chrome', resolved_binary: '/opt/chrome', available: true, source: 'configured', problem: '' });
+      await type(q('browser-setup-path-input'), '/opt/chrome');
+      assert.equal(q('browser-setup-path-error'), null, 'typing clears the error');
+      const opensBefore = opens;
+      await React.act(async () => {
+        q('browser-setup-path-input').dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      await settle();
+      assert.equal(opens, opensBefore, 'Enter in the path field does not open the page');
+      assert.deepEqual(puts.at(-1)?.body, { browser_binary: '/opt/chrome' });
+      assert.equal(q('browser-setup-path-result').textContent, 'Saved. The bridge starts /opt/chrome for the next page.');
+      assert.ok(q('browser-setup-path-auto'), 'a saved path can go back to auto-detect');
+
+      // An offline or older bridge gets a clear message, not a crash.
+      putReply = () => json({ message: 'bridge_offline' }, 503);
+      await React.act(async () => q('browser-setup-path-auto').click());
+      await settle();
+      assert.deepEqual(puts.at(-1)?.body, { browser_binary: '' }, 'auto-detect clears the path');
+      assert.match(q('browser-setup-path-error').textContent, /may be offline, or need an update/);
 
       // Editing the address clears the card.
-      const input = q('browser-picker-url');
-      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
-      await React.act(async () => {
-        setter.call(input, 'example.com');
-        input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
-      });
+      await type(q('browser-picker-url'), 'example.com');
       assert.equal(q('browser-setup-guide'), null);
 
       // Switching bridges clears it too; the next refusal starts on that bridge's OS.
@@ -1085,6 +1195,7 @@ test('a browser_unavailable open shows the setup card on the bridge\'s OS; other
       await submit();
       await settle();
       assert.equal(selectedTab(), 'browser-setup-tab-windows');
+      assert.equal(q('browser-setup-settings-link').getAttribute('href'), '#/settings/bridges?bridge=brg_win');
 
       // The dismiss button hides it; any other refusal shows only its message.
       await React.act(async () => q('browser-setup-dismiss').click());
@@ -1111,6 +1222,9 @@ test('switching a desktop page to the stream on a bridge without a browser shows
       if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') {
         posts.push(JSON.parse(String(init.body)));
         return json({ message: 'browser_unavailable' }, 409);
+      }
+      if (url.pathname === `/api/v1/bridges/${LOCAL}/browser`) {
+        return json({ ok: true, configured_binary: 'C:/Old/chrome.exe', resolved_binary: '', available: false, source: 'none', problem: 'browser binary does not exist' });
       }
       return json({ session_id: SID, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: 'Example', loading: false,
         can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'desktop' });
@@ -1140,6 +1254,9 @@ test('switching a desktop page to the stream on a bridge without a browser shows
       assert.ok(q('browser-setup-guide'), 'the setup card explains how to enable the stream');
       assert.equal(q('browser-setup-tab-windows').getAttribute('aria-selected'), 'true', 'on the bridge\'s OS');
       assert.doesNotMatch(q('browser-setup-guide').textContent, /desktop app/, 'the stream needs no desktop app');
+      assert.equal(q('browser-setup-path-input').value, 'C:/Old/chrome.exe', 'the field shows the path the bridge holds');
+      assert.ok(q('browser-setup-path-auto'), 'and offers auto-detect instead');
+      assert.equal(q('browser-setup-settings-link').getAttribute('href'), `#/settings/bridges?bridge=${LOCAL}`);
 
       // Editing the address clears it.
       const input = q('browser-url');
@@ -1152,6 +1269,130 @@ test('switching a desktop page to the stream on a bridge without a browser shows
       assert.equal(q('browser-setup-guide'), null);
     } finally {
       await React.act(async () => root.unmount());
+    }
+  });
+});
+
+// ---- Settings -> Bridges: Shared browser (REQ-BRW-CFG-3) -------------------
+
+test('Settings shows the bridge browser as Ready, Not found, Offline or Unavailable and saves or clears the path', async () => {
+  await withDom(async (dom) => {
+    const requests: { method: string; path: string; body?: unknown }[] = [];
+    let getReply: () => Response = () => json({ ok: true, configured_binary: '', resolved_binary: '/usr/bin/chromium', available: true, source: 'auto', problem: '' });
+    let putReply: (body: any) => Response = (body) => json({ ok: true, configured_binary: body.browser_binary, resolved_binary: body.browser_binary || '/usr/bin/chromium',
+      available: true, source: body.browser_binary ? 'configured' : 'auto', problem: '' });
+    (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method, path: url.pathname, body });
+      if (!/^\/api\/v1\/bridges\/[^/]+\/browser$/.test(url.pathname)) throw new Error(`unexpected fetch ${url.pathname}`);
+      return method === 'PUT' ? putReply(body) : getReply();
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { default: BridgeBrowserSettings } = await import('../src/ui/components/settings/BridgeBrowserSettings.tsx');
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (suffix: string) => dom.window.document.querySelector(`[data-debug-id="settings-bridge-browser-brg_1${suffix}"]`) as any;
+    const render = async (props: Record<string, unknown>) => {
+      await React.act(async () => root.render(React.createElement(BridgeBrowserSettings, { bridgeId: 'brg_1', bridge: { machine_os: 'Linux' }, online: true, ...props })));
+      await settle();
+    };
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+    const type = (value: string) => React.act(async () => {
+      const input = q('-path-field-input');
+      setter.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+    try {
+      // Ready, auto-detected.
+      await render({});
+      assert.deepEqual(requests.at(-1), { method: 'GET', path: '/api/v1/bridges/brg_1/browser', body: undefined });
+      assert.equal(q('-pill').textContent, 'Ready');
+      assert.equal(q('').getAttribute('data-state'), 'ready');
+      assert.match(q('').textContent, /Shared browser/);
+      assert.equal(q('-path').textContent, '/usr/bin/chromium');
+      assert.equal(q('-source').textContent, 'Auto-detected');
+      assert.equal(q('-path-field-input').value, '');
+      assert.equal(q('-path-field-input').getAttribute('placeholder'), '/usr/bin/chromium');
+      assert.equal(q('-path-field-auto'), null, 'nothing saved to clear');
+      assert.equal(q('-help'), null, 'help stays folded while the browser is ready');
+      assert.equal(q('-help-toggle').textContent, 'Install and find the path (Linux)');
+      await React.act(async () => q('-help-toggle').click());
+      assert.match(q('-help').textContent, /sudo apt install chromium/);
+      assert.match(q('-help').textContent, /which chromium/);
+      await React.act(async () => q('-help-toggle').click());
+      assert.equal(q('-help'), null);
+      assert.doesNotMatch(q('').textContent, /[^\x20-\x7E\n]/, 'no emoji or text glyphs');
+
+      // Save a path: the bridge reports it as the configured browser.
+      await type('  "/opt/chrome/chrome"  ');
+      await React.act(async () => q('-path-field-save').click());
+      await settle();
+      assert.deepEqual(requests.at(-1), { method: 'PUT', path: '/api/v1/bridges/brg_1/browser', body: { browser_binary: '/opt/chrome/chrome' } });
+      assert.equal(q('-pill').textContent, 'Ready');
+      assert.equal(q('-path').textContent, '/opt/chrome/chrome');
+      assert.equal(q('-source').textContent, 'Configured');
+      assert.equal(q('-path-field-input').value, '/opt/chrome/chrome');
+      assert.match(q('-path-field-result').textContent, /^Saved\. The bridge starts \/opt\/chrome\/chrome/);
+      assert.equal(q('-path-field-save').disabled, true, 'unchanged path: nothing to save');
+
+      // A path the bridge refuses: its reason on the field, the setting unchanged.
+      putReply = () => json({ message: 'browser binary does not exist: /nope' }, 400);
+      await type('/nope');
+      await React.act(async () => q('-path-field-save').click());
+      await settle();
+      assert.equal(q('-path-field-error').textContent, 'browser binary does not exist: /nope');
+      assert.equal(q('-path').textContent, '/opt/chrome/chrome');
+
+      // Use auto-detect clears the path.
+      putReply = (body) => json({ ok: true, configured_binary: body.browser_binary, resolved_binary: '/usr/bin/chromium', available: true, source: 'auto', problem: '' });
+      await React.act(async () => q('-path-field-auto').click());
+      await settle();
+      assert.deepEqual(requests.at(-1)?.body, { browser_binary: '' });
+      assert.equal(q('-source').textContent, 'Auto-detected');
+      assert.equal(q('-path-field-input').value, '');
+      assert.equal(q('-path-field-auto'), null);
+
+      // Not found on a Windows bridge: the install and find-path help opens by itself.
+      getReply = () => json({ ok: true, configured_binary: '', resolved_binary: '', available: false, source: 'none', problem: 'No Chromium-based browser found.' });
+      await React.act(async () => root.unmount());
+      const root2 = createRoot(dom.window.document.getElementById('root')!);
+      try {
+        await React.act(async () => root2.render(React.createElement(BridgeBrowserSettings, { bridgeId: 'brg_1', bridge: { machine_os: 'Windows' }, online: true })));
+        await settle();
+        assert.equal(q('-pill').textContent, 'Not found');
+        assert.equal(q('-status').textContent, 'No Chromium-based browser found.');
+        assert.ok(q('-status').querySelector('svg'), 'warning icon');
+        assert.equal(q('-resolved'), null);
+        assert.ok(q('-help'), 'help is open');
+        assert.match(q('-help').textContent, /winget install Google\.Chrome/);
+        assert.match(q('-help').textContent, /where chrome/);
+        assert.equal(q('-path-field-input').getAttribute('placeholder'), 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe');
+        await React.act(async () => q('-help-toggle').click());
+        assert.equal(q('-help'), null, 'and folds on request');
+
+        // An older or unreachable bridge: Unavailable with a clear message and a retry.
+        getReply = () => json({ message: 'bridge does not support browser_config' }, 409);
+        await React.act(async () => root2.render(React.createElement(BridgeBrowserSettings, { bridgeId: 'brg_1', bridge: { machine_os: 'Windows' }, online: false })));
+        await settle();
+        assert.equal(q('-pill').textContent, 'Offline');
+        assert.equal(q('-path-field'), null, 'no field while offline');
+        const before = requests.length;
+        await React.act(async () => root2.render(React.createElement(BridgeBrowserSettings, { bridgeId: 'brg_1', bridge: { machine_os: 'Windows' }, online: true })));
+        await settle();
+        assert.equal(requests.length, before + 1);
+        assert.equal(q('-pill').textContent, 'Unavailable');
+        assert.match(q('-status').textContent, /may be offline, or need an update/);
+        getReply = () => json({ ok: true, configured_binary: '', resolved_binary: 'C:\\Chrome\\chrome.exe', available: true, source: 'auto', problem: '' });
+        await React.act(async () => q('-retry').click());
+        await settle();
+        assert.equal(q('-pill').textContent, 'Ready');
+      } finally {
+        await React.act(async () => root2.unmount());
+      }
+    } catch (error) {
+      await React.act(async () => root.unmount()).catch(() => undefined);
+      throw error;
     }
   });
 });

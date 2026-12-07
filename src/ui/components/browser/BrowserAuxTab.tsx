@@ -1,11 +1,12 @@
 import React, { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Badge, Button, Icon, IconButton, Panel, Spinner, Tab, Tabs, TabsList, TabsPanel, Text } from '@ui';
+import { Badge, Button, Icon, IconButton, Link, Panel, Spinner, Tab, Tabs, TabsList, TabsPanel, Text } from '@ui';
 import { useAuxTabActions, type AuxTabAction } from '../auxiliary/auxTabActions';
 import { SharedTabSecureForms } from '../chat/SecureForm';
 import { useStreamControl } from '../streams/useStreamControl.ts';
 import {
   BrowserApiError,
   closeBrowserSession,
+  getBridgeBrowserConfig,
   listBrowserBridges,
   listBrowserSessions,
   type BrowserBacking,
@@ -36,11 +37,14 @@ import {
   type Box,
 } from './browserProtocol.ts';
 import {
+  BRIDGE_OS_LABELS,
   BRIDGE_OS_ORDER,
   browserSetupGuide,
   normalizeBridgeOs,
   type BridgeOs,
 } from './browserSetupGuide.ts';
+import { BrowserPathField, BrowserSetupSteps } from './BrowserSetupSteps.tsx';
+import { buildRouteHash } from '../../utils/appLocation';
 import { useBrowserSession } from './useBrowserSession.ts';
 
 /** The refusal that means the bridge has no usable Chromium: the setup card's trigger. */
@@ -354,6 +358,7 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
       {switchSetup ? (
         <div className="max-h-[60%] shrink-0 overflow-y-auto border-b border-subtle bg-canvas p-2 sm:p-3">
           <BrowserSetupCard
+            bridgeId={session.bridgeId}
             machineOs={switchSetup.machineOs}
             desktop={switchSetup.desktop}
             onDismiss={() => { setSwitchSetup(undefined); setDesktopError(''); }}
@@ -589,46 +594,15 @@ function AgentCursor({ x, y, clicks }: { x: number; y: number; clicks: number })
   );
 }
 
-/** Copies `value` and confirms with a check for a moment. */
-function CopySnippetButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  return (
-    <Button
-      size="sm"
-      variant="secondary"
-      leading={<Icon name={copied ? 'check' : 'copy'} size="sm" />}
-      onClick={() => {
-        void navigator.clipboard?.writeText(value).then(() => setCopied(true), () => undefined);
-      }}
-      data-debug-id="browser-setup-copy"
-    >
-      {copied ? 'Copied' : label}
-    </Button>
-  );
-}
-
-function SetupCode({ children, debugId }: { children: string; debugId?: string }) {
-  return (
-    <pre
-      data-debug-id={debugId}
-      className="overflow-x-auto whitespace-pre rounded-[var(--radius-md)] border border-subtle bg-canvas px-3 py-2 font-mono text-[length:var(--text-code-sm-size)] text-primary"
-    >
-      {children}
-    </pre>
-  );
-}
-
 /**
  * How to enable the shared browser on a bridge after browser_unavailable: one
- * segmented tab per OS, starting on the bridge's own (Linux when unknown).
- * Mirrors docs/shared-browser.md, "Enabling the shared browser".
+ * segmented tab per OS (starting on the bridge's own, Linux when unknown) with
+ * the install and find-path steps, then the path field that saves it on the
+ * bridge. No config.toml edit or restart. Mirrors docs/shared-browser.md,
+ * "Enabling the shared browser".
  */
-export function BrowserSetupCard({ machineOs, desktop = false, onDismiss }: {
+export function BrowserSetupCard({ bridgeId, machineOs, desktop = false, onDismiss }: {
+  bridgeId: string;
   /** The bridge's OS as the Hub reports it; undefined when unknown. */
   machineOs?: string;
   /** The refused open asked for a desktop view. */
@@ -639,6 +613,16 @@ export function BrowserSetupCard({ machineOs, desktop = false, onDismiss }: {
   const titleId = useId();
   const bridgeOs = normalizeBridgeOs(machineOs);
   const selected = chosen ?? bridgeOs;
+  const troubleshooting = browserSetupGuide(bridgeOs, { desktop }).troubleshooting;
+  // The path the bridge holds now, so a wrong saved path shows in the field.
+  // A bridge too old to report it leaves the field empty; saving says why.
+  const [configured, setConfigured] = useState('');
+  useEffect(() => {
+    let active = true;
+    setConfigured('');
+    getBridgeBrowserConfig(bridgeId).then((config) => { if (active) setConfigured(config.configuredBinary); }, () => undefined);
+    return () => { active = false; };
+  }, [bridgeId]);
   return (
     <Panel padding="none" data-debug-id="browser-setup-guide" aria-labelledby={titleId} className="p-3 sm:p-4">
       <div className="flex items-start gap-2">
@@ -646,8 +630,8 @@ export function BrowserSetupCard({ machineOs, desktop = false, onDismiss }: {
         <div className="min-w-0 flex-1 space-y-1">
           <Text as="h4" role="title" id={titleId}>Set up the shared browser on this bridge</Text>
           <Text role="body-sm" tone="muted">
-            The bridge needs a Chromium-based browser it can start. Install one, or point the bridge at the one you
-            have, then restart the bridge and try again.
+            The bridge needs a Chromium-based browser it can start. Install one if needed, find its executable path,
+            and save it below. Then open the page again.
           </Text>
         </div>
         {onDismiss ? <IconButton icon="close" label="Hide setup steps" size="sm" onClick={onDismiss} data-debug-id="browser-setup-dismiss" /> : null}
@@ -656,53 +640,40 @@ export function BrowserSetupCard({ machineOs, desktop = false, onDismiss }: {
         <TabsList label="Bridge operating system" className="max-w-full overflow-x-auto">
           {BRIDGE_OS_ORDER.map((os) => (
             <Tab key={os} value={os} data-debug-id={`browser-setup-tab-${os}`}>
-              {browserSetupGuide(os).label}{os === bridgeOs && machineOs ? <span className="sr-only"> (this bridge)</span> : null}
+              {BRIDGE_OS_LABELS[os]}{os === bridgeOs && machineOs ? <span className="sr-only"> (this bridge)</span> : null}
             </Tab>
           ))}
         </TabsList>
-        {BRIDGE_OS_ORDER.map((os) => {
-          const guide = browserSetupGuide(os, { desktop });
-          return (
-            <TabsPanel key={os} value={os} className="space-y-3 outline-none focus-visible:shadow-focus">
-              <ol className="space-y-3" data-debug-id={`browser-setup-steps-${os}`}>
-                <li className="space-y-1.5">
-                  <Text role="label" className="block">1. Install a Chromium-based browser</Text>
-                  <ul className="space-y-1.5">
-                    {guide.install.map((option) => (
-                      <li key={option.command} className="space-y-1">
-                        <Text role="caption" tone="muted" className="block">{option.label}</Text>
-                        <SetupCode>{option.command}</SetupCode>
-                      </li>
-                    ))}
-                  </ul>
-                </li>
-                <li className="space-y-1.5">
-                  <Text role="label" className="block">2. Or point the bridge at an installed browser</Text>
-                  <Text role="body-sm" tone="muted">
-                    Add this to <Text role="code-sm" className="break-all">{guide.serviceConfigPath}</Text> for a bridge service,
-                    or <Text role="code-sm" className="break-all">{guide.manualConfigPath}</Text> for a bridge you run by hand. Change
-                    the path to where your browser is.
-                  </Text>
-                  <SetupCode debugId={`browser-setup-snippet-${os}`}>{guide.configSnippet}</SetupCode>
-                  <CopySnippetButton value={guide.configSnippet} label="Copy config" />
-                </li>
-                <li className="space-y-1.5">
-                  <Text role="label" className="block">3. Restart the bridge</Text>
-                  <SetupCode>{guide.restartCommand}</SetupCode>
-                </li>
-              </ol>
-              <div className="space-y-1.5 border-t border-subtle pt-3" data-debug-id={`browser-setup-troubleshooting-${os}`}>
-                <Text role="label" className="block">Still not available?</Text>
-                <ul className="list-disc space-y-1 pl-5">
-                  {guide.troubleshooting.map((note) => (
-                    <li key={note}><Text role="body-sm" tone="muted">{note}</Text></li>
-                  ))}
-                </ul>
-              </div>
-            </TabsPanel>
-          );
-        })}
+        {BRIDGE_OS_ORDER.map((os) => (
+          <TabsPanel key={os} value={os} className="outline-none focus-visible:shadow-focus">
+            <BrowserSetupSteps guide={browserSetupGuide(os, { desktop })} idPrefix={`browser-setup-${os}`} />
+          </TabsPanel>
+        ))}
       </Tabs>
+      <div className="mt-3 space-y-2 border-t border-subtle pt-3">
+        <Text role="label" className="block">3. Save the path on this bridge</Text>
+        <BrowserPathField
+          bridgeId={bridgeId}
+          configuredBinary={configured}
+          placeholder={browserSetupGuide(selected).pathPlaceholder}
+          debugId="browser-setup-path"
+        />
+        <Text role="body-sm" tone="muted">
+          You can also change it later in{' '}
+          <Link href={buildRouteHash('/settings/bridges', `bridge=${encodeURIComponent(bridgeId)}`)} data-debug-id="browser-setup-settings-link">
+            Bridge settings
+          </Link>
+          .
+        </Text>
+      </div>
+      <div className="mt-3 space-y-1.5 border-t border-subtle pt-3" data-debug-id="browser-setup-troubleshooting">
+        <Text role="label" className="block">Still not available?</Text>
+        <ul className="list-disc space-y-1 pl-5">
+          {troubleshooting.map((note) => (
+            <li key={note}><Text role="body-sm" tone="muted">{note}</Text></li>
+          ))}
+        </ul>
+      </div>
     </Panel>
   );
 }
@@ -889,6 +860,7 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, p
             {error ? <Text role="body-sm" tone="danger" data-debug-id="browser-picker-error">{error}</Text> : null}
             {error && errorCode === BROWSER_UNAVAILABLE ? (
               <BrowserSetupCard
+                bridgeId={bridgeId}
                 machineOs={usable.find((bridge) => bridge.bridgeId === bridgeId)?.machineOs}
                 desktop={errorDesktop}
                 onDismiss={clearError}
