@@ -110,55 +110,69 @@ first opens do not start two browsers.
 
 ### Enabling the shared browser (Linux, macOS, Windows)
 
-When opening a page, or switching a desktop view back to the stream, fails
-with `browser_unavailable` ("The shared browser is not available on this
-bridge."), the Browser tab shows these steps inline. It starts on the
-bridge's own OS (`machine_os` from `GET /api/v1/browser/bridges`; Linux when
-the Hub does not report one) and offers the other two as tabs. The steps
-come from `src/ui/components/browser/browserSetupGuide.ts`; keep the two in
-step.
+The person's whole job is to install a Chromium-based browser (if none is
+installed) and tell the bridge where it is. The path is saved live from the
+UI; nobody edits `config.toml` or restarts the bridge.
 
-1. **Install a Chromium-based browser** the bridge can find (see Binary order
-   above).
-2. **Or point the bridge at an installed browser** with `browser_binary`
-   under `[bridge]` in the bridge's `config.toml`. A bridge installed as a
-   service reads the file in its own service directory (`<service>` is its
-   name); a bridge you run by hand reads the user config.
-3. **Restart the bridge** so it rereads the file:
+Where to set it:
 
-   ```sh
-   ham-bridge service restart
-   ```
+- **Settings -> Bridges, on the bridge's page: Shared browser.** A status pill says
+  `Ready` (the bridge has a browser; the resolved path and whether it is
+  `Configured` or `Auto-detected` are shown), `Not found` (with the bridge's
+  reason), `Offline` or `Unavailable` (the bridge did not answer, or is too
+  old for this setting). The **Browser executable path** field saves the path
+  (**Save path**); **Use auto-detect** clears a saved path. A collapsible
+  **Install and find the path** section shows the steps for the bridge's OS
+  and opens by itself while the browser is `Not found`.
+- **The Browser tab's setup card.** When opening a page, or switching a
+  desktop view back to the stream, fails with `browser_unavailable` ("The
+  shared browser is not available on this bridge."), the tab shows the steps
+  inline. Segmented tabs (Linux, macOS, Windows) start on the bridge's own OS
+  (`machine_os` from `GET /api/v1/browser/bridges`; Linux when the Hub does
+  not report one), each with **Install a browser** and **Find the executable
+  path** (every command and path has a copy button). Below them the same
+  **Browser executable path** field saves the path on that bridge, so the
+  person can press Open again without leaving the tab. The card links to the
+  bridge's page in Settings.
+
+The steps come from `src/ui/components/browser/browserSetupGuide.ts`
+(shared pieces in `BrowserSetupSteps.tsx`; the Settings section is
+`src/ui/components/settings/BridgeBrowserSettings.tsx`); keep them and this
+section in step.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | Install | `sudo apt install chromium` (Debian, Ubuntu), `sudo dnf install chromium` (Fedora), `nix profile install nixpkgs#chromium` (NixOS), or `npx playwright install chromium` (to `~/.cache/ms-playwright`) | `brew install --cask google-chrome` or `brew install --cask chromium` | `winget install Google.Chrome` or `winget install Microsoft.Edge` |
-| Service config | `~/.config/heimdall/bridges/<service>/config.toml` | `~/.config/heimdall/bridges/<service>/config.toml` | `%APPDATA%\heimdall\bridges\<service>\config.toml` |
-| Manual config | `~/.config/heimdall/config.toml` | `~/.config/heimdall/config.toml` | `%APPDATA%\heimdall\config.toml` |
+| Find the path | `which chromium \|\| which chromium-browser \|\| which google-chrome`, or `ls ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome` | `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` or `/Applications/Chromium.app/Contents/MacOS/Chromium` (Finder: Show Package Contents, Contents/MacOS) | `C:\Program Files\Google\Chrome\Application\chrome.exe`, `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `where chrome`, or a shortcut's Properties -> Target |
 
-`browser_binary` examples:
+The field trims the value and drops the double quotes Windows' "Copy as path"
+and a shortcut's Target add, so a pasted path works as is.
+
+How a save works: the UI calls `PUT /api/v1/bridges/{id}/browser` with
+`{"browser_binary": "<path>"}` (`""` returns to auto-detection);
+`GET /api/v1/bridges/{id}/browser` reads the current state. The Hub relays
+`browser_config` to the bridge over its WebSocket. Both reply
+`{ok, error?, configured_binary, resolved_binary, available, source, problem}`
+with `source` one of `configured`, `auto` or `none`. The bridge checks the
+path before saving and answers HTTP 400 with its reason when it is missing or
+not usable; the field shows that reason. HTTP 409, 503 or 504 mean the bridge
+is offline or older than this setting; the UI says so instead of failing.
+An older bridge answers `browser_config` with an `unknown_command` error that
+carries no command id, so the Hub waits its full 10 s timeout and returns 504:
+on such a bridge the Save spinner runs about 10 s before that message shows.
+A save applies the next time the bridge starts the shared browser; a browser
+that is already running is left alone.
+
+Persisted backing config: the bridge stores the path as `browser_binary`
+under `[bridge]` in its `config.toml` (rewriting only that key), so it
+survives restarts. Setting it there by hand still works, and needs a bridge
+restart to take effect:
 
 ```toml
-# Linux (the path `command -v chromium` prints)
-[bridge]
-browser_binary = "/path/to/chromium"
-```
-
-```toml
-# macOS
-[bridge]
-browser_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-```
-
-```toml
-# Windows: forward slashes, which every bridge build reads correctly
+# Windows paths are written with forward slashes, which every bridge build reads
 [bridge]
 browser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 ```
-
-On Windows, write the path with forward slashes: a backslash inside a TOML
-basic string is an escape. For Edge, point `browser_binary` at
-`C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe`.
 
 If a browser is installed and the open still fails:
 
@@ -167,7 +181,7 @@ If a browser is installed and the open still fails:
   not exist, no Chromium found, or a profile directory that cannot be used.
 - "the browser port belongs to another browser profile" means another
   Chromium holds the port. Set a free port with `browser_cdp_port` under
-  `[bridge]` in the same `config.toml`, then restart the bridge.
+  `[bridge]` in the bridge's `config.toml`, then restart the bridge.
 - A desktop view page (backing `desktop`) is shown by the Heimdall desktop
   app, so the app must be running on the bridge's computer.
 
@@ -959,6 +973,12 @@ placement, retention, the picker opening desktop or stream (with fallbacks),
 a desktop tab's view placement, control frame, cursor, floating-UI hiding,
 reconnect, unmount and the switch to the stream, and the card outside the
 desktop app.
+The same file covers the browser setup: the per-OS install and find-path
+guide, `cleanBrowserPath`, `parseBridgeBrowserConfig`, the status words, the
+setup card (OS tabs, copy, inline save, a refused path, an older bridge) and
+the Settings -> Bridges **Shared browser** section (Ready, Not found, Offline,
+Unavailable, save, auto-detect, a refused path). Run it with
+`node --test tests/ui_browser_aux_tab_test.ts`.
 
 ### End to end
 

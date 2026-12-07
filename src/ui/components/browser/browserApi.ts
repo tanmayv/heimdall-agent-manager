@@ -1,7 +1,9 @@
 // Hub session API for shared-browser sessions (docs/shared-browser.md, "Hub session API").
 import { apiAbsoluteUrl } from '../../api/apiBase.ts';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl.ts';
+import { ApiError, cookieJsonFetch, cookieMutation } from '../../api/cookieFetch.ts';
 import { isBrowserSessionId } from './browserProtocol.ts';
+import { BRIDGE_BROWSER_REJECTED_STATUS, parseBridgeBrowserConfig, type BridgeBrowserConfig } from './browserSetupGuide.ts';
 
 export type BrowserBridge = {
   bridgeId: string;
@@ -136,4 +138,28 @@ export async function browserViewUrl(sessionId: string, signal?: AbortSignal): P
   const url = await authenticatedStreamUrl(`/api/v1/browser/sessions/${encodeURIComponent(sessionId)}/view`, signal);
   if (!url) throw new BrowserApiError(500, 'no browser window');
   return url;
+}
+
+// ---- Per-bridge browser setting (REQ-BRW-CFG-3/4) --------------------------
+// GET/PUT /api/v1/bridges/{id}/browser: the Hub relays browser_config to the
+// bridge over its WebSocket. A save applies on the bridge's next browser
+// launch; no config.toml edit or restart.
+
+function bridgeBrowserPath(bridgeId: string): string {
+  return `/bridges/${encodeURIComponent(bridgeId)}/browser`;
+}
+
+/** The bridge's configured and resolved browser. Throws ApiError (409/503/504 when offline or too old). */
+export async function getBridgeBrowserConfig(bridgeId: string): Promise<BridgeBrowserConfig> {
+  return parseBridgeBrowserConfig(await cookieJsonFetch(bridgeBrowserPath(bridgeId)));
+}
+
+/**
+ * Saves the browser executable path; `""` returns the bridge to
+ * auto-detection. A path the bridge refuses throws ApiError 400 with its reason.
+ */
+export async function saveBridgeBrowserConfig(bridgeId: string, browserBinary: string): Promise<BridgeBrowserConfig> {
+  const config = parseBridgeBrowserConfig(await cookieMutation(bridgeBrowserPath(bridgeId), 'PUT', { browser_binary: browserBinary }));
+  if (!config.ok) throw new ApiError(config.error || 'The bridge did not accept this path.', BRIDGE_BROWSER_REJECTED_STATUS);
+  return config;
 }

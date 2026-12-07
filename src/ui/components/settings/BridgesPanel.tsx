@@ -15,6 +15,7 @@ import BridgeOperationRail from '../bridge/BridgeOperationRail';
 import ThisMachineCard from './ThisMachineCard';
 import BridgeAutoUpdateToggle from './BridgeAutoUpdateToggle';
 import BridgeSemanticSearch from './BridgeSemanticSearch';
+import BridgeBrowserSettings from './BridgeBrowserSettings';
 import { getRouteSearch } from '../../utils/appLocation';
 import {
   useFetchTelemetryDefaultEnabledQuery,
@@ -450,6 +451,7 @@ export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (h
                       <Text role="body-sm" tone="muted">Bridge-wide defaults cannot be saved yet. Configure provider profiles and their runtime settings from Providers.</Text>
                     </section>
                     <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={id === localBridgeId} />
+                    <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
                     <BridgeRecentErrorsCard bridgeId={id} />
                   </div>
                 </div>
