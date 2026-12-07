@@ -263,6 +263,11 @@ main :: proc() {
 	}
 	bridge_runtime_init()
 	bridge_tool_live_init()
+	// Agent runs left `running` by the previous bridge process are adopted if their
+	// process survived, otherwise marked failed_bridge_restart and their agents told
+	// through the durable outbox. Before the retention sweep below, which reads the
+	// recovered records to decide liveness.
+	agent_run_recover(bridge_now_unix_ms())
 	// REQ-SHELL-8: reclaim shell output past its retention window. Bridge start is a
 	// trigger rather than a tick — this is the first of three events that already
 	// happen (start, session create, hub reconnect) and between them they age output

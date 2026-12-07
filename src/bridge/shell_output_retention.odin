@@ -163,10 +163,16 @@ bridge_shell_output_read :: proc(session_id: string) -> (content: string, state:
 bridge_shell_output_reclaim :: proc(session_id: string) -> bool {
 	path := bridge_shell_output_path(session_id)
 	defer delete(path)
-	if !os.exists(path) do return false
-
 	tomb := bridge_shell_output_tombstone_path(session_id)
 	defer delete(tomb)
+	return bridge_output_reclaim_paths(path, tomb)
+}
+
+// bridge_output_reclaim_paths is the reclaim itself, on explicit paths, so every
+// output directory with this layout (shell sessions, agent runs) shares one
+// implementation of the tombstone-then-unlink order described above.
+bridge_output_reclaim_paths :: proc(path, tomb: string) -> bool {
+	if !os.exists(path) do return false
 	if !os.exists(tomb) {
 		// Zero bytes on purpose: the tombstone's existence IS the whole message, and
 		// an empty file makes the 30-day residue bounded by run count alone.
@@ -226,7 +232,23 @@ bridge_shell_output_session_is_live :: proc(session_id: string, spec_ids: ^map[s
 bridge_shell_output_sweep :: proc(now_unix_ms: i64) -> (outputs_reclaimed: int, tombstones_removed: int) {
 	dir := bridge_shell_output_dir()
 	defer delete(dir)
+	return bridge_output_sweep_dir(dir, now_unix_ms, bridge_shell_output_dir_session_is_live)
+}
 
+// Bridge_Output_Live_Proc decides, for one id in an output directory, whether its
+// output must be kept regardless of age. `spec_ids` holds the ids that have a .json
+// next to their .out in the same listing.
+Bridge_Output_Live_Proc :: #type proc(dir, id: string, spec_ids: ^map[string]bool) -> bool
+
+bridge_shell_output_dir_session_is_live :: proc(dir, id: string, spec_ids: ^map[string]bool) -> bool {
+	return bridge_shell_output_session_is_live(id, spec_ids)
+}
+
+// bridge_output_sweep_dir is the sweep over ONE directory of <id>.out files, their
+// <id>.out.reclaimed tombstones and <id>.json records. Shell sessions and agent runs
+// (agent_run.odin) both use this layout and both run through here, with their own
+// liveness rule.
+bridge_output_sweep_dir :: proc(dir: string, now_unix_ms: i64, is_live: Bridge_Output_Live_Proc) -> (outputs_reclaimed: int, tombstones_removed: int) {
 	infos, rerr := os.read_directory_by_path(dir, -1, context.allocator)
 	if rerr != nil do return 0, 0 // nothing has ever run here
 	defer os.file_info_slice_delete(infos, context.allocator)
@@ -255,13 +277,15 @@ bridge_shell_output_sweep :: proc(now_unix_ms: i64) -> (outputs_reclaimed: int, 
 		}
 		if !strings.has_suffix(info.name, BRIDGE_SHELL_OUTPUT_SUFFIX) do continue
 
-		session_id := info.name[:len(info.name) - len(BRIDGE_SHELL_OUTPUT_SUFFIX)]
+		id := info.name[:len(info.name) - len(BRIDGE_SHELL_OUTPUT_SUFFIX)]
 		// Liveness is checked BEFORE age, and short-circuits it. Written this way on
 		// purpose: it reads as "a live session is never reclaimed, full stop", which
 		// is the rule, rather than as "old files are reclaimed, with an exception".
-		if bridge_shell_output_session_is_live(session_id, &spec_ids) do continue
+		if is_live(dir, id, &spec_ids) do continue
 		if mtime_ms >= output_cutoff do continue
-		if bridge_shell_output_reclaim(session_id) do outputs_reclaimed += 1
+		tomb := strings.concatenate({dir, "/", id, BRIDGE_SHELL_TOMBSTONE_SUFFIX})
+		defer delete(tomb)
+		if bridge_output_reclaim_paths(info.fullpath, tomb) do outputs_reclaimed += 1
 	}
 	return outputs_reclaimed, tombstones_removed
 }
@@ -285,6 +309,12 @@ bridge_shell_output_sweep_if_due :: proc() {
 	outputs, tombs := bridge_shell_output_sweep(now)
 	if outputs > 0 || tombs > 0 {
 		fmt.println("bridge shell retention: reclaimed", outputs, "output files,", tombs, "tombstones")
+	}
+	// Agent runs (agent_run.odin) ride the same debounced trigger: their output,
+	// terminal records and per-agent ledgers age out here, with no loop of their own.
+	run_outputs, run_tombs, run_records, run_ledgers := agent_run_retention_sweep(now)
+	if run_outputs + run_tombs + run_records + run_ledgers > 0 {
+		fmt.println("bridge agent_run retention: reclaimed", run_outputs, "output files,", run_tombs, "tombstones,", run_records, "records,", run_ledgers, "ledgers")
 	}
 }
 
