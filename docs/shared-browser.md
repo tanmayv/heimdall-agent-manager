@@ -157,6 +157,9 @@ with `source` one of `configured`, `auto` or `none`. The bridge checks the
 path before saving and answers HTTP 400 with its reason when it is missing or
 not usable; the field shows that reason. HTTP 409, 503 or 504 mean the bridge
 is offline or older than this setting; the UI says so instead of failing.
+An older bridge answers `browser_config` with an `unknown_command` error that
+carries no command id, so the Hub waits its full 10 s timeout and returns 504:
+on such a bridge the Save spinner runs about 10 s before that message shows.
 A save applies the next time the bridge starts the shared browser; a browser
 that is already running is left alone.
 

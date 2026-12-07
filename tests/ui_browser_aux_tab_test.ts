@@ -1396,3 +1396,33 @@ test('Settings shows the bridge browser as Ready, Not found, Offline or Unavaila
     }
   });
 });
+
+test('a saved path that arrives after the person started typing does not overwrite the field', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => { throw new Error('no fetch expected'); };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserPathField } = await import('../src/ui/components/browser/BrowserSetupSteps.tsx');
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    const render = (props: Record<string, unknown>) => React.act(async () => root.render(React.createElement(BrowserPathField, {
+      bridgeId: 'brg_1', placeholder: '/usr/bin/chromium', debugId: 'field', ...props,
+    })));
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+    try {
+      await render({ configuredBinary: '' });
+      await render({ configuredBinary: '/old/chrome' });
+      assert.equal(q('field-input').value, '/old/chrome', 'an untouched field shows the saved path');
+      await React.act(async () => {
+        setter.call(q('field-input'), '/typed/chrome');
+        q('field-input').dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      });
+      await render({ configuredBinary: '/later/chrome' });
+      assert.equal(q('field-input').value, '/typed/chrome', 'typing wins over a late prefill');
+      assert.ok(q('field-auto'), 'the saved path still offers auto-detect');
+      await render({ bridgeId: 'brg_2', configuredBinary: '/other/chrome' });
+      assert.equal(q('field-input').value, '/other/chrome', 'another bridge starts from its own path');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});

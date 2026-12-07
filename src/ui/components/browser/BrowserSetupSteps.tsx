@@ -103,7 +103,15 @@ export function BrowserPathField({ bridgeId, configuredBinary = '', placeholder,
   bridgeRef.current = bridgeId;
   const savingRef = useRef(false);
 
-  useEffect(() => { setValue(configuredBinary); setSaved(configuredBinary); }, [bridgeId, configuredBinary]);
+  // Typed but not saved yet: a late-arriving configuredBinary (the setup card
+  // reads it after rendering) must not overwrite what the person typed.
+  const dirtyRef = useRef(false);
+  const shownBridgeRef = useRef(bridgeId);
+  useEffect(() => {
+    if (shownBridgeRef.current !== bridgeId) { shownBridgeRef.current = bridgeId; dirtyRef.current = false; }
+    setSaved(configuredBinary);
+    if (!dirtyRef.current) setValue(configuredBinary);
+  }, [bridgeId, configuredBinary]);
   useEffect(() => { setError(''); setResult(undefined); }, [bridgeId]);
 
   const path = cleanBrowserPath(value);
@@ -119,6 +127,7 @@ export function BrowserPathField({ bridgeId, configuredBinary = '', placeholder,
     try {
       const config = await saveBridgeBrowserConfig(target, next);
       if (bridgeRef.current !== target) return;
+      dirtyRef.current = false;
       setValue(config.configuredBinary);
       setSaved(config.configuredBinary);
       setResult(bridgeBrowserSavedText(config));
@@ -146,7 +155,7 @@ export function BrowserPathField({ bridgeId, configuredBinary = '', placeholder,
       >
         <Input
           value={value}
-          onChange={(next) => { setValue(next); setError(''); setResult(undefined); }}
+          onChange={(next) => { dirtyRef.current = true; setValue(next); setError(''); setResult(undefined); }}
           onKeyDown={onKeyDown}
           placeholder={placeholder}
           width="full"
