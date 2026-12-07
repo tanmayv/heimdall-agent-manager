@@ -242,8 +242,10 @@ export function RuntimeSection(props: RuntimeSectionProps) {
                 data-debug-id="agent-panel-runtime-stop"
                 className={`${touch ? 'min-h-11' : ''} min-w-0`}
                 leading={<Icon name="stop" size="sm" />}
-                disabled={actionsDisabled || view.state !== 'running'}
-                loading={pendingAction === 'stop'}
+                // Never blocked by the agent's state: a stuck start, stop or switch is
+                // exactly when it is needed (the panel makes it a force stop then).
+                disabled={!props.onStop}
+                loading={pendingAction === 'stop' || pendingAction === 'force_stop'}
                 onClick={props.onStop}
               >
                 Stop

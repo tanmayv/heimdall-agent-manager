@@ -435,6 +435,13 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
       : lifecycle.stop({ agentId, instanceId: agentInstanceId }));
   }
   // Answers once the bridge proved the process gone; a restart has then been launched.
+  /** Stop is never refused for the agent's state: while it is starting, stopping or
+   *  switching (or stuck there) an ordinary stop would be, so it force stops. */
+  const stopNeedsForce = operationBlocksInput || isStarting || runtimeStopping || runtimeActionBusy;
+  function stopRuntime(onSending?: () => void) {
+    return stopNeedsForce ? forceRuntime('stop') : toggleRuntime(onSending);
+  }
+
   async function forceRuntime(action: ForceAction) {
     if (forceActionBusy || forceBridgeOffline) return;
     lastAction.current = action === 'restart' ? 'force_restart' : 'force_stop';
@@ -545,7 +552,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     fixDraftConnection, fixPending, draftFixError,
     configurationIssues, stagedConfigurationIssues,
     applyFlow, dispatchDraft, stageSelection, pendingReconfig,
-    forceActionBusy, forceBridgeOffline, toggleRuntime, restartRuntime, forceRuntime, resetRuntimeConfiguration,
+    forceActionBusy, forceBridgeOffline, toggleRuntime, stopRuntime, restartRuntime, forceRuntime, resetRuntimeConfiguration,
     applyReconfigure, togglePermissionBypass,
   };
 }

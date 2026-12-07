@@ -971,7 +971,7 @@ export function AgentChatPane({
     provider, providerProfile, model, effectiveProfile, selectionChangesConfig,
     draftApplyBlocked, configurationIssues, stagedConfigurationIssues, pendingReconfig,
     needsStart, runtimeStopping, runtimeActionBusy, forceActionBusy, forceBridgeOffline,
-    toggleRuntime: toggleRuntimeConfig, forceRuntime, resetRuntimeConfiguration,
+    toggleRuntime: toggleRuntimeConfig, stopRuntime: stopRuntimeConfig, forceRuntime, resetRuntimeConfiguration,
     togglePermissionBypass: togglePermissionBypassConfig, stageSelection,
   } = runtimeConfig;
   const { data: liveProjects } = useGetAgentsLiveQuery(undefined);
@@ -2144,6 +2144,8 @@ export function AgentChatPane({
   }
 
   const toggleRuntime = () => toggleRuntimeConfig(() => setStatusMenuOpen(false));
+  // Start when stopped; otherwise Stop, which no runtime state can disable.
+  const startOrStop = () => (needsStart ? toggleRuntime() : stopRuntimeConfig(() => setStatusMenuOpen(false)));
   const applyReconfigure = () =>
     runtimeConfig.applyReconfigure({ provider: providerOptions[0] || '', model: modelOptions[0] || '' }, () => setRuntimeMenuOpen(false));
   const togglePermissionBypass = (bypass: boolean) => togglePermissionBypassConfig(bypass, () => setRuntimeMenuOpen(false));
@@ -2189,12 +2191,9 @@ export function AgentChatPane({
           data-debug-id="conversation-runtime-modal-toggle-btn"
           disabled={
             !agentInstanceId ||
-            runtimeActionBusy ||
-            runtimeStopping ||
-            operationBlocksInput ||
-            (needsStart && runtimeStartBlocked)
+            (needsStart && (runtimeActionBusy || runtimeStopping || operationBlocksInput || runtimeStartBlocked))
           }
-          onClick={() => void toggleRuntime()}
+          onClick={() => void startOrStop()}
           className="min-h-11 rounded-xl border border-subtle px-3 text-sm text-primary disabled:opacity-40"
         >
           {needsStart ? 'Start agent' : 'Stop agent'}
@@ -2284,7 +2283,6 @@ export function AgentChatPane({
         allowsModel={writePolicy ? allowsBotDestination : undefined}
         selection={{ bridgeId: destinationBridgeId, provider, providerProfile: effectiveProfile, model }}
         requireReconfiguration
-        disabled={runtimeActionBusy || operationBlocksInput || isStarting}
         onChange={stageSelection}
       />
       <div className="mt-1.5 flex items-center gap-2 border-t border-subtle px-2 pt-2 text-[12px] text-muted">
@@ -2459,8 +2457,8 @@ export function AgentChatPane({
         <Menu.Label>Runtime: {runtimeLabel}</Menu.Label>
         <Menu.Item
           data-debug-id="conversation-runtime-status-toggle-btn"
-          disabled={!agentInstanceId || runtimeActionBusy || runtimeStopping}
-          onClick={() => void toggleRuntime()}
+          disabled={!agentInstanceId || (needsStart && (runtimeActionBusy || runtimeStopping))}
+          onClick={() => void startOrStop()}
           className={needsStart ? 'text-success' : 'text-danger'}
         >
           <Icon name={needsStart ? 'play' : 'stop'} size={15} />
@@ -2640,9 +2638,7 @@ export function AgentChatPane({
                         type="button"
                         data-debug-id="conversation-reconfigure-apply-btn"
                         disabled={
-                          runtimeActionBusy ||
-                          (operation?.phase !== 'recovery_required' &&
-                            (isStarting || runtimeStopping)) ||
+                          (operation?.phase !== 'recovery_required' && operationBlocksInput) ||
                           stagedConfigurationIssues.length > 0 ||
                           Boolean(draftApplyBlocked)
                         }
@@ -3295,9 +3291,7 @@ export function AgentChatPane({
             data-debug-id="conversation-runtime-modal-apply-btn"
             disabled={
               !pendingReconfig ||
-              runtimeActionBusy ||
-              (operation?.phase !== 'recovery_required' &&
-                (isStarting || runtimeStopping)) ||
+              (operation?.phase !== 'recovery_required' && operationBlocksInput) ||
               stagedConfigurationIssues.length > 0
             }
             onClick={() => void applyReconfigure()}

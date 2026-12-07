@@ -86,17 +86,16 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
       pendingAction={pendingAction}
       statusMessage={c.reconfigStatus}
       onStart={() => void c.toggleRuntime()}
-      onStop={() => void c.toggleRuntime()}
+      onStop={() => void c.stopRuntime()}
       onRestart={() => void c.restartRuntime()}
       onForceStop={() => void c.forceRuntime('stop')}
       onForceRestart={() => void c.forceRuntime('restart')}
     />
   );
 
-  // Every control edits the draft; nothing applies on click. A change queued after
-  // this turn locks the draft: the footer shows and Restart now sends exactly it.
-  const disabled = !c.agentInstanceId || c.runtimeActionBusy || c.operationBlocksInput || c.isStarting ||
-    operation?.phase === 'waiting_for_idle';
+  // Every control edits the draft; nothing applies on click. The pickers are never
+  // locked by the agent's state: a broken runtime is when switching matters most.
+  const disabled = !c.agentInstanceId;
   const draftBridgeLabel = c.bridgeLabelOf(c.destinationBridgeId);
   const draftProviderOption = c.draftProviderOptions.find((p) => p.id === (draftConfig.providerProfile || draftConfig.provider));
   const rowsInput = {
@@ -167,10 +166,9 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
         destinationFolder,
         blockedMessage: c.draftApplyBlocked?.message || '',
         issues: applyFlow.changes.length ? c.stagedConfigurationIssues : [],
-        busy:
-          !c.agentInstanceId ||
-          c.runtimeActionBusy ||
-          (operation?.phase !== 'recovery_required' && (c.operationBlocksInput || c.isStarting || c.runtimeStopping)),
+        // A starting or stopping runtime does not hold Apply (the Hub stops the old
+        // run first); only a switch already in flight does, and Stop ends that.
+        busy: !c.agentInstanceId || (operation?.phase !== 'recovery_required' && c.operationBlocksInput),
         now: options.now,
       })}
       touch={options.touch}

@@ -46,6 +46,7 @@ export const FOOTER_COPY = {
   stillWaiting: 'Still waiting',
   restarting: 'Restarting the agent…',
   recovery: 'The last change did not finish. Retry it, or discard your changes.',
+  editedWhileQueued: 'Cancel the queued change to apply your new edits instead.',
   conflictFallback: 'The agent’s settings changed since you opened them. Check your changes and apply again.',
 } as const;
 
@@ -220,6 +221,8 @@ export function applyFooterView(input: ApplyFooterViewInput): ApplyFooterView {
       visible: true,
       // What is actually queued (Restart now sends exactly that), not the pane's draft.
       chips: flow.queued.length ? flow.queued : changes,
+      // The pickers stay editable while a change is queued; say how newer edits apply.
+      note: flow.queued.length && changes.length && JSON.stringify(changes) !== JSON.stringify(flow.queued) ? FOOTER_COPY.editedWhileQueued : '',
       status: still ? FOOTER_COPY.stillWaiting : FOOTER_COPY.waiting,
       cancel: { disabled: input.busy },
       restartNow: still ? { disabled: input.busy || input.stopped } : null,

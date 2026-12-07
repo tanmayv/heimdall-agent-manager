@@ -402,7 +402,7 @@ test('Runtime card renders status, config, folder and running actions', async ()
   });
 });
 
-test('Runtime card: stopped shows Start only; restarting disables Restart/Stop and shows a spinner', async () => {
+test('Runtime card: stopped shows Start only; restarting disables Restart, keeps Stop, and shows a spinner', async () => {
   await withDom(1440, async ({ doc, render }) => {
     const { RuntimeSection } = await import('../src/ui/components/agentSettings/RuntimeSection.tsx');
     const stopped = runtimeProps({ view: { state: 'stopped', label: 'Stopped', tone: 'neutral', detail: 'Stopped by you' }, transport: 'acp' });
@@ -424,7 +424,7 @@ test('Runtime card: stopped shows Start only; restarting disables Restart/Stop a
     assert.equal(q(doc, 'agent-panel-runtime-status')!.textContent, 'Restarting');
     assert.ok(q(doc, 'agent-panel-runtime-status')!.querySelector('.motion-safe\\:animate-spin'), 'spinner');
     assert.equal((q(doc, 'agent-panel-runtime-restart') as HTMLButtonElement).disabled, true);
-    assert.equal((q(doc, 'agent-panel-runtime-stop') as HTMLButtonElement).disabled, true);
+    assert.equal((q(doc, 'agent-panel-runtime-stop') as HTMLButtonElement).disabled, false, 'Stop is never blocked by the runtime state');
   });
 });
 
