@@ -26,7 +26,7 @@ Groups documented elsewhere (the owner holds every verb, flag and valid value; d
 | `chat send --questions-file`, delivered answers | `heimdall-ctl-communication` "## 4. Asking questions" |
 | `voice transfer <instance-id\|name> --summary <text>`, `voice transfer --back --summary <text>` | `heimdall-ctl-communication` "## Live voice calls: transfer" |
 | `start-success` | `heimdall-ctl-communication` "## 1. Startup" |
-| `shell` run, serve, start, list, log, capture, signal, restart, set-port, kill | `shell-sessions` "## Commands", "## Other verbs" |
+| `shell` run, status, serve, start, list, log, capture, signal, restart, set-port, kill | `shell-sessions` "## Commands", "## Other verbs" |
 | `/proxy/<session_id>/` from this host | `shell-sessions` "## Calling a server session from this host" |
 | preview, `preview_url`, tunnel behaviour | `heimdall-preview-setup` "## Start and share", "## Backend behavior through the tunnel" |
 | `events next`, `ack`, `watch`, `unwatch`, `subscriptions`, `[events]` nudges | `chain-events-and-claims` "## Event inbox and migration notices", "## Subscriptions, watches and limits" |

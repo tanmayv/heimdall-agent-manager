@@ -62,7 +62,7 @@ Apps and scripts are the user's durable, remote-controllable entry points; prefe
 - A server here is temporary. If the user wants to keep it, start and stop it themselves, or open it from anywhere, offer an app (above).
 - Start a server: `./bin/ham-ctl shell serve --cmd '<command>' --cwd <path> --port <port> --bridge <bridge_id> --label "<short label>"`. Use the command and port the user gave, or the project's usual dev command; ask if you do not know them.
 - The answer has a `preview_url`. Send it to the user exactly as returned, with one line: "Open it where you are signed in to Ninjy; the first time on a new browser it asks you to sign in." Never build a preview link yourself and never send a localhost address.
-- See running servers: `./bin/ham-ctl shell list`. Stop one when the user asks: `./bin/ham-ctl shell kill <session_id>`.
+- See running servers: `./bin/ham-ctl shell list --sessions` (plain `shell list` lists your command runs). Stop one when the user asks: `./bin/ham-ctl shell kill <session_id>`.
 - Session kinds, flags and limits are in `shell-sessions`; how a preview behaves and how to fix a blank one is in `heimdall-preview-setup`.
 
 ### Run a command

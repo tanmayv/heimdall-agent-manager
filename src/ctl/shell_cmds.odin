@@ -12,21 +12,22 @@ import os_random "odin_test:lib/os_random"
 import vault "odin_test:lib/vault"
 
 // ── shell verb group ─────────────────────────────────────────────────────────
-// Subcommands managing the three session kinds on the Bridge host. All calls
-// route through the local Bridge via agent.rest.request (same auth token as
-// task/chat commands).
+// Every call goes to the local Bridge with the agent token. Two paths:
 //
-// REQ-SHELL-2 added the two verbs an AGENT reaches for, both over the SAME create
-// endpoint every other kind uses — there is no second spawn path:
+//   agent runs   run, status, log, list, kill on a run_... id: the Bridge's
+//                agent.run.* RPCs (see "agent runs" below). No Hub session row;
+//                a local run makes no Hub call at all.
+//   sessions     serve, start, set-port, show, signal, restart, capture, and
+//                log/kill/list on server and terminal sessions (sh_...): the Hub
+//                session API through agent.rest.request (kind=server carries the
+//                preview_url).
 //
 //   run    one-shot command, agent-only, FOREGROUND by default. Backgrounding is
 //          explicit (--bg); there is no duration at which it happens by itself.
 //   serve  long-running process with an OPTIONAL exposable port.
 //
 // `start` remains the general form for anyone who wants to name the kind
-// themselves. run and serve exist because they are what the agent actually means,
-// and they fill the scope columns from the agent's own context so nobody has to
-// remember which kind is keyed by what.
+// themselves.
 
 ctl_agentmode_shell :: proc(endpoint, token: string, tokens, args: []string) {
 	verb := pos(tokens, 0)
@@ -35,6 +36,8 @@ ctl_agentmode_shell :: proc(endpoint, token: string, tokens, args: []string) {
 		ctl_shell_start(endpoint, token, tokens, args)
 	case "run":
 		ctl_shell_run(endpoint, token, tokens, args)
+	case "status":
+		ctl_shell_status(endpoint, token, tokens, args)
 	case "serve":
 		ctl_shell_serve(endpoint, token, tokens, args)
 	case "background":
@@ -239,11 +242,12 @@ ctl_shell_start :: proc(endpoint, token: string, tokens, args: []string) {
 	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("bridges", bridge_id, "shells"), body = httpc.json_body(body)})
 }
 
-// ---- agent context resolution ------------------------------------------------
+// ---- agent context resolution (serve) ----------------------------------------
 
-// Ctl_Shell_Context is the identity `run` and `serve` need to fill a session's
-// scope columns: which bridge to create on, which agent instance owns a run,
-// which chain a server belongs to, and which conversation triggered either.
+// Ctl_Shell_Context is the identity `serve` needs to fill a session's scope
+// columns: which bridge to create on, which chain a server belongs to, and which
+// conversation started it. (`run` needs none of it: the bridge takes the agent
+// instance from the agent token, and a run makes no Hub row to scope.)
 Ctl_Shell_Context :: struct {
 	bridge_id:         string,
 	agent_instance_id: string,
@@ -253,15 +257,14 @@ Ctl_Shell_Context :: struct {
 }
 
 // ctl_shell_context fetches the calling agent's own context from the hub
-// (agent.context.get), so `shell run` and `shell serve` are single-flag commands
+// (agent.context.get), so `shell serve` is a single-flag command
 // rather than asking the agent to restate identity it already has.
 //
 // This is ONE extra round trip, and it buys the property that matters most here:
-// the scope columns cannot be got wrong. A run whose agent_instance_id is empty
-// cannot be rendered against the conversation that asked for it, and a server
-// with no chain_id is invisible to its own chain summary — both are silent
-// failures at the far end of the system, days later, not errors at the call.
-// Deriving them from the agent's identity makes both unrepresentable.
+// the scope columns cannot be got wrong. A server with no chain_id is invisible
+// to its own chain summary, a silent failure at the far end of the system, days
+// later, not an error at the call. Deriving it from the agent's identity makes
+// that unrepresentable.
 //
 // Every field is still overridable by an explicit flag (see the callers); this is
 // the default, not a lock.
@@ -301,114 +304,166 @@ ctl_shell_context :: proc(endpoint, token: string) -> (Ctl_Shell_Context, bool) 
 	return ctx, ctx.agent_instance_id != ""
 }
 
-// ctl_shell_session_id_from_response digs the created session's id out of a
-// create reply. Same envelope descent as above, for the same reason.
-ctl_shell_session_id_from_response :: proc(response: string) -> string {
-	parsed, jerr := json.parse(transmute([]byte)response)
-	if jerr != nil do return ""
-	defer json.destroy_value(parsed)
-	obj, is_obj := parsed.(json.Object)
-	if !is_obj do return ""
+// ---- agent runs: agent.run.* local RPCs -------------------------------------
+//
+// run, status, log, list and kill on an agent run go to the LOCAL Bridge's
+// agent.run.* RPCs (src/bridge/agent_run.odin). The Bridge decides where the run
+// lives: a run on this bridge is served entirely locally (no Hub call), and a run
+// on another bridge goes through the Hub's stateless relay
+// (src/bridge/agent_run_remote.odin). The CLI never needs to know which.
+//
+// Run ids are self-routing, run_<bridge_hex16>_<rand12>: status/log/kill take the
+// id alone, with no --bridge, because the id names the bridge that owns the run.
+// Any other id (sh_..., a server or terminal session) keeps the Hub session path,
+// so `serve`, `set-port` and scripts/dev-preview* are unaffected.
 
-	node := obj
-	for _ in 0 ..< 5 {
-		if sess, has := node["session"].(json.Object); has {
-			if v, ok := sess["session_id"].(json.String); ok do return strings.clone(string(v))
-		}
-		if v, ok := node["session_id"].(json.String); ok do return strings.clone(string(v))
-		inner, got := node["data"].(json.Object)
-		if !got do break
-		node = inner
-	}
-	return ""
+// ctl_shell_is_run_id: the id names a Bridge-owned agent run (routes to agent.run.*).
+ctl_shell_is_run_id :: proc(id: string) -> bool {
+	return strings.has_prefix(id, "run_")
 }
 
-// run — POST /api/v1/bridges/{bridge_id}/shells with kind=run
+// agent.run.start params. cmd and cwd go only to the LOCAL bridge over its socket;
+// for a cross-bridge run that bridge seals them before anything reaches the Hub.
+Ctl_Shell_Run_Start_Params :: struct {
+	cmd:        string `json:"cmd"`,
+	cwd:        string `json:"cwd,omitempty"`,
+	label:      string `json:"label,omitempty"`,
+	bridge_id:  string `json:"bridge_id,omitempty"`,
+	background: Maybe(bool) `json:"background,omitempty"`,
+}
+
+Ctl_Shell_Run_Id_Params :: struct {
+	run_id: string `json:"run_id"`,
+}
+
+// Optional numbers are Maybe: encoding/json's omitempty drops a nil Maybe or an
+// empty string, never a zero int or a false bool.
+Ctl_Shell_Run_Log_Params :: struct {
+	run_id: string     `json:"run_id"`,
+	tail:   Maybe(int) `json:"tail,omitempty"`,
+	offset: Maybe(int) `json:"offset,omitempty"`,
+	limit:  Maybe(int) `json:"limit,omitempty"`,
+	grep:   string     `json:"grep,omitempty"`,
+}
+
+Ctl_Shell_Run_List_Params :: struct {
+	limit: Maybe(int) `json:"limit,omitempty"`,
+}
+
+// ctl_shell_params marshals RPC params (temp allocator). Every params struct here is
+// plain strings, ints and bools, so encoding cannot fail.
+ctl_shell_params :: proc(value: $T) -> string {
+	data, err := json.marshal(value, allocator = context.temp_allocator)
+	if err != nil do return "{}"
+	return string(data)
+}
+
+// ctl_shell_int_flag: a non-negative integer flag, nil when absent, zero or not a number.
+ctl_shell_int_flag :: proc(args: []string, name: string) -> Maybe(int) {
+	v, ok := strconv.parse_int(ctl_shell_uint_flag(args, name, ""))
+	if !ok || v <= 0 do return nil
+	return v
+}
+
+// ctl_shell_run_start_params builds agent.run.start from the run flags; "" = the
+// command is missing.
+ctl_shell_run_start_params :: proc(args: []string) -> string {
+	cmd := option_value(args, "--cmd", "")
+	if strings.trim_space(cmd) == "" do return ""
+	return ctl_shell_params(Ctl_Shell_Run_Start_Params{
+		cmd        = cmd,
+		cwd        = option_value(args, "--cwd", ""),
+		label      = option_value(args, "--label", ""),
+		bridge_id  = strings.trim_space(option_value(args, "--bridge", "")),
+		background = true if has_flag(args, "--bg") else nil,
+	})
+}
+
+ctl_shell_run_log_params :: proc(run_id: string, args: []string) -> string {
+	return ctl_shell_params(Ctl_Shell_Run_Log_Params{
+		run_id = run_id,
+		tail   = ctl_shell_int_flag(args, "--tail"),
+		offset = ctl_shell_int_flag(args, "--offset"),
+		limit  = ctl_shell_int_flag(args, "--limit"),
+		grep   = option_value(args, "--grep", ""),
+	})
+}
+
+// ctl_shell_run_id_from_response reads the run id of an agent.run.start reply: the
+// local reply is {v,id,ok,data:{run_id,...}}; a relayed one may nest one more data.
+ctl_shell_run_id_from_response :: proc(response: string) -> string {
+	envelope: struct {
+		run_id: string,
+		data:   struct {
+			run_id: string,
+			data:   struct {
+				run_id: string,
+			},
+		},
+	}
+	if json.unmarshal_string(response, &envelope, allocator = context.temp_allocator) != nil do return ""
+	id := envelope.data.run_id
+	if id == "" do id = envelope.data.data.run_id
+	if id == "" do id = envelope.run_id
+	return id
+}
+
+// run — agent.run.start, then (foreground) agent.run.wait.
 // Flags: --cmd (required), --cwd, --label, --bg, --bridge
 //
-// FOREGROUND BY DEFAULT: the call blocks until the command finishes and prints
-// its output inline, and NO notification is sent — you are holding the answer, so
-// a message about it would be noise. There is no elapsed time at which this turns
-// into something else; the 15s auto-background rule that used to do that is gone.
+// FOREGROUND BY DEFAULT: the call blocks until the command finishes and prints its
+// output inline, and NO notification is sent: you are holding the answer. There is
+// no elapsed time at which this turns into something else.
 //
-// --bg returns immediately with the session id and notifies on completion.
+// --bg returns at once with the run id; a durable notice arrives when it finishes.
 //
-// The block is a LOCAL call to the bridge that owns the process (agent.shell.wait),
-// not a long hub request: the hub transport times out at 20s and a run may take
-// half an hour. The local endpoint has no receive timeout, so no shared client
-// path is lengthened to make this work.
+// --bridge <id> runs it on another of your bridges. Omitted (or naming this bridge)
+// the run is local and costs the Hub nothing. The agent instance is taken from the
+// agent token by the bridge, so no context lookup is needed here.
 //
-// Interrupting this command does NOT affect the run. The session is registered
-// and persisted before the wait begins, so a Ctrl-C leaves a run that is still
-// live, still tracked, still readable with `shell log` and still killable with
-// `shell kill`.
+// The wait is a LOCAL call with no receive timeout (a run may take 30 minutes). If
+// this command is interrupted, the bridge sees the waiter go and flips the run to
+// notify on exit: it keeps running and its end arrives as a notice, as for --bg.
 ctl_shell_run :: proc(endpoint, token: string, tokens, args: []string) {
-	cmd := option_value(args, "--cmd", "")
-	if strings.trim_space(cmd) == "" {
+	params := ctl_shell_run_start_params(args)
+	if params == "" {
 		fmt.println(`{"ok":false,"message":"shell run requires --cmd '<command>'"}`)
 		return
 	}
-
-	ctx, ctx_ok := ctl_shell_context(endpoint, token)
-	bridge_id := option_value(args, "--bridge", ctx.bridge_id)
-	if bridge_id == "" {
-		fmt.println(`{"ok":false,"message":"shell run could not resolve your bridge; pass --bridge <bridge_id>"}`)
-		return
-	}
-	if !ctx_ok && option_value(args, "--agent", "") == "" {
-		fmt.println(`{"ok":false,"message":"shell run could not resolve your agent instance; a run is agent-scoped and cannot be created without it"}`)
-		return
-	}
-
-	background := has_flag(args, "--bg")
-
-	body := Ctl_Shell_Create_Body{kind = "run"}
-	// cmd and cwd go only inside the sealed enc_spec (never in clear to the hub).
-	// agent_instance_id is a run's SCOPE KEY. The hub also fills it from the
-	// caller's token, so this is belt-and-braces rather than the only source —
-	// which is why an explicit --agent cannot be used to attribute a run elsewhere.
-	body.agent_instance_id = option_value(args, "--agent", ctx.agent_instance_id)
-	// The TRIGGERING conversation. A run's completion notice and its one `shell_run`
-	// marker go here and nowhere else — never to a chain-wide or user-wide feed.
-	//
-	// TAKEN FROM CONTEXT, with no flag to override it (REQ-SHELL-5 AC9). There used to
-	// be a `--conversation` here whose default was already ctx.conversation_id, so the
-	// flag could only ever replace the correct answer with a different one. The hub now
-	// resolves a run's conversation from the caller's token regardless
-	// (shell_session_create), so sending anything else was at best ignored and at worst
-	// an attempt to write into somebody else's conversation.
-	body.conversation_id = ctx.conversation_id
-	// project_id is an annotation every kind may carry, not a scope column.
-	body.project_id = option_value(args, "--project", ctx.project_id)
-	// chain_id is deliberately NOT sent: a run is agent-scoped and the hub refuses
-	// one that carries a chain rather than storing a column that describes nothing.
-	cwd_val := option_value(args, "--cwd", "")
-	body.label = option_value(args, "--label", "")
-	if background do body.background = true
-	ctl_shell_attach_enc_spec(endpoint, token, bridge_id, "run", args, cmd, cwd_val, &body)
-
-	response, ok := ctl_agent_rest_local(endpoint, token, {method = .POST, path = ctl_api("bridges", bridge_id, "shells"), body = httpc.json_body(body)})
+	response, ok := ctl_agent_local_call(endpoint, token, "agent.run.start", params)
 	if !ok {
 		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
-		return
+		os.exit(1)
 	}
-
-	// --bg: the session id IS the answer. Print the create reply and stop.
-	if background {
+	// --bg: the run id IS the answer.
+	if has_flag(args, "--bg") {
 		fmt.println(response)
 		return
 	}
-
-	session_id := ctl_shell_session_id_from_response(response)
-	if session_id == "" {
-		// The create failed, or returned a shape we do not recognise. Print it
-		// verbatim rather than replacing a real error with a wait we cannot perform.
+	run_id := ctl_shell_run_id_from_response(response)
+	if run_id == "" {
+		// The start failed, or answered a shape we do not recognise. Print it verbatim
+		// rather than replacing a real error with a wait we cannot perform.
 		fmt.println(response)
 		return
 	}
-	defer delete(session_id)
+	ctl_agent_call(endpoint, token, "agent.run.wait", ctl_shell_params(Ctl_Shell_Run_Id_Params{run_id = run_id}))
+}
 
-	ctl_agent_call(endpoint, token, "agent.shell.wait", json_object(json_kv("session_id", session_id)))
+// status — agent.run.status <run_id>: status, pid, elapsed_ms / execution_time_ms,
+// exit_code and output_size_bytes, without reading the output. A session id (not a
+// run) is answered by `shell show`.
+ctl_shell_status :: proc(endpoint, token: string, tokens, args: []string) {
+	id := pos(tokens, 1)
+	if id == "" {
+		fmt.println(`{"ok":false,"message":"shell status requires <run_id>"}`)
+		return
+	}
+	if !ctl_shell_is_run_id(id) {
+		ctl_shell_show(endpoint, token, tokens, args)
+		return
+	}
+	ctl_agent_call(endpoint, token, "agent.run.status", ctl_shell_params(Ctl_Shell_Run_Id_Params{run_id = id}))
 }
 
 // serve — POST /api/v1/bridges/{bridge_id}/shells with kind=server
@@ -471,19 +526,30 @@ ctl_shell_background :: proc(endpoint, token: string, tokens, args: []string) {
 		fmt.println(`{"ok":false,"message":"shell background requires <session_id>"}`)
 		return
 	}
+	// An agent run has no Hub session to flip: interrupting its foreground `shell
+	// run` already backgrounds it (the bridge notices the waiter leave).
+	if ctl_shell_is_run_id(sid) {
+		fmt.println(`{"ok":false,"message":"shell background applies to a session id; a run_... is backgrounded by interrupting its foreground shell run (it keeps running and you get a notice when it ends), or start it with --bg"}`)
+		return
+	}
 	ctl_shell_rest(endpoint, token, {method = .POST, path = ctl_api("shells", sid, "background"), body = ctl_empty_object_body()})
 }
 
-// kill — DELETE /api/v1/shells/{session_id}
-// Prints: {ok, outcome, message} — outcome is "delivered" (the bridge has the kill)
-// or "queued" (bridge offline; the intent is durable and applies on reconnect,
+// kill — a run id: agent.run.kill (SIGTERM, then SIGKILL after a grace period),
+// on whichever bridge owns it. A session id: DELETE /api/v1/shells/{session_id}.
+// For a session the reply's outcome is "delivered" (the bridge has the kill) or
+// "queued" (bridge offline; the intent is durable and applies on reconnect,
 // answered as HTTP 202). Both are successes, and they are deliberately
 // distinguishable: a queued kill that printed the same thing as a delivered one
 // would tell you the shell is dead while it is still running (REQ-SHELL-3).
 ctl_shell_kill :: proc(endpoint, token: string, tokens, args: []string) {
 	sid := pos(tokens, 1)
 	if sid == "" {
-		fmt.println(`{"ok":false,"message":"shell kill requires <session_id>"}`)
+		fmt.println(`{"ok":false,"message":"shell kill requires <run_id|session_id>"}`)
+		return
+	}
+	if ctl_shell_is_run_id(sid) {
+		ctl_agent_call(endpoint, token, "agent.run.kill", ctl_shell_params(Ctl_Shell_Run_Id_Params{run_id = sid}))
 		return
 	}
 	ctl_shell_rest(endpoint, token, {method = .DELETE, path = ctl_api("shells", sid)})
@@ -575,43 +641,53 @@ ctl_shell_show :: proc(endpoint, token: string, tokens, args: []string) {
 	ctl_shell_rest_with_preview(endpoint, token, {method = .GET, path = ctl_api("shells", sid)})
 }
 
-// list — GET /api/v1/shells with optional filters
-// Flags: --bridge, --project, --chain, --status, --limit, --cursor
-// With no flags: every shell the caller owns, across every bridge.
+// list — with no session filter: agent.run.list, the runs YOUR agent instance
+// started, on any bridge, newest first, read from this bridge's run ledger (it
+// works while a target bridge is offline and survives your restarts). Flags: --limit.
 //
-// All flags go to the one owner-wide route. Previously --bridge switched to
-// /api/v1/bridges/{id}/shells, which reads only `status` — so
-// `shell list --bridge X --project Y` silently ignored --project and listed the
-// whole bridge. /api/v1/shells ANDs every filter, so each flag now narrows.
-// The bridge-scoped route is untouched and keeps its other callers.
-ctl_shell_list :: proc(endpoint, token: string, tokens, args: []string) {
-	bridge_id := option_value(args, "--bridge", "")
-	project_id := option_value(args, "--project", "")
-	chain_id := option_value(args, "--chain", "")
-	// A run is AGENT scoped, so it never appears in a bridge- or chain-narrowed
-	// listing; this is the filter that names a run's own scope, and without it the
-	// CLI could not list runs at all.
-	agent_id := option_value(args, "--agent", "")
-	status := option_value(args, "--status", "")
+// With --sessions or any session filter (--bridge, --project, --chain, --status,
+// --cursor): GET /api/v1/shells, the server and terminal sessions you own (the
+// path scripts/dev-preview* use to find their server). Filters are AND-ed.
+ctl_shell_list_wants_sessions :: proc(args: []string) -> bool {
+	if has_flag(args, "--sessions") do return true
+	for name in ([?]string{"--bridge", "--project", "--chain", "--status", "--cursor"}) {
+		if option_value(args, name, "") != "" do return true
+	}
+	return false
+}
 
+ctl_shell_list :: proc(endpoint, token: string, tokens, args: []string) {
+	if !ctl_shell_list_wants_sessions(args) {
+		ctl_agent_call(endpoint, token, "agent.run.list", ctl_shell_params(Ctl_Shell_Run_List_Params{limit = ctl_shell_int_flag(args, "--limit")}))
+		return
+	}
 	query := ctl_query_make()
-	ctl_query_add(&query, "bridge_id", bridge_id)
-	ctl_query_add(&query, "project_id", project_id)
-	ctl_query_add(&query, "chain_id", chain_id)
-	ctl_query_add(&query, "agent_instance_id", agent_id)
-	ctl_query_add(&query, "status", status)
+	ctl_query_add(&query, "bridge_id", option_value(args, "--bridge", ""))
+	ctl_query_add(&query, "project_id", option_value(args, "--project", ""))
+	ctl_query_add(&query, "chain_id", option_value(args, "--chain", ""))
+	ctl_query_add(&query, "status", option_value(args, "--status", ""))
 	ctl_query_add(&query, "limit", ctl_shell_uint_flag(args, "--limit", ""))
 	ctl_query_add(&query, "cursor", option_value(args, "--cursor", ""))
 	ctl_shell_rest(endpoint, token, {method = .GET, path = ctl_api("shells"), query = query[:]})
 }
 
-// log — GET /api/v1/shells/{session_id}/log?offset=&limit=&grep=
-// Flags: --offset, --limit, --grep
-// Streams lines to stdout; response: {lines:[], truncated:bool, total_lines:int}
+// log — a run id: agent.run.log on whichever bridge owns it. --tail N (default 100)
+// reads the last N lines; --offset/--limit/--grep page from the head. Neither reads
+// the whole file into memory. Output is kept 5 days on the run's bridge.
+// A session id: GET /api/v1/shells/{session_id}/log?offset=&limit=&grep=
+// ({lines, truncated, total_lines}; no --tail).
 ctl_shell_log :: proc(endpoint, token: string, tokens, args: []string) {
 	sid := pos(tokens, 1)
 	if sid == "" {
-		fmt.println(`{"ok":false,"message":"shell log requires <session_id>"}`)
+		fmt.println(`{"ok":false,"message":"shell log requires <run_id|session_id>"}`)
+		return
+	}
+	if ctl_shell_is_run_id(sid) {
+		ctl_agent_call(endpoint, token, "agent.run.log", ctl_shell_run_log_params(sid, args))
+		return
+	}
+	if option_value(args, "--tail", "") != "" {
+		fmt.println(`{"ok":false,"message":"shell log --tail applies to a run id (run_...); page a session log with --offset/--limit"}`)
 		return
 	}
 	query := ctl_query_make()
@@ -634,145 +710,189 @@ ctl_shell_capture :: proc(endpoint, token: string, tokens, args: []string) {
 	ctl_agent_call_and_decrypt(endpoint, token, "agent.rest.request", params, args)
 }
 
+// CTL_SHELL_HELP is print_help_shell's text, one entry per line (tests read it).
+CTL_SHELL_HELP := [?]string{
+	"ham-ctl shell — run commands and manage sessions on your bridges",
+	"",
+	"THE KINDS",
+	"  run     a one-shot command with captured output. AGENT ONLY.",
+	"          FOREGROUND by default; backgrounding is explicit (--bg).",
+	"          Owned by the bridge that executes it: no Hub session row, and a run",
+	"          on your own bridge makes no Hub call at all.",
+	"  server  a long-running process with output and an OPTIONAL port (serve).",
+	"          Started by an agent or a user; a Hub session with a preview_url.",
+	"  shell   an interactive terminal. USER ONLY. No output capture.",
+	"",
+	"AGENT RUNS",
+	"  run   --cmd '<command>' [--cwd <dir>] [--label <lbl>] [--bg] [--bridge <id>]",
+	"        Run a command and WAIT for it, printing its output inline",
+	"        ({run_id, status, exit_code, output, truncated}; more than 200 lines",
+	"        -> the last 100, truncated=true). No notification is sent: you are",
+	"        holding the result already. A run is never moved to the background",
+	"        on its own, however long it takes. Capped at 30 minutes.",
+	"        --bg returns at once with {run_id, status: running}; a durable notice",
+	"        arrives when it finishes.",
+	"        --bridge <id> runs it on another of your bridges, relayed through the",
+	"        Hub (nothing stored there). Omitted, the run is on your own bridge.",
+	"        Interrupting the command does NOT stop the run: the bridge sees the",
+	"        waiter go, the run keeps going and its end arrives as a notice, as for",
+	"        --bg. Reach it with `shell status|log|kill <run_id>`.",
+	"        Without --cwd the command runs in the bridge service's directory",
+	"        (usually $HOME), not your project; a --cwd that does not exist is refused.",
+	"  status <run_id>",
+	"        {status, pid, elapsed_ms (live) or execution_time_ms, exit_code,",
+	"        output_state, output_size_bytes} without reading the output.",
+	"        Status: running | exited | killed | timed_out | failed |",
+	"        failed_bridge_restart (the bridge restarted and nobody saw the end).",
+	"  log   <run_id> [--tail N] | [--offset N] [--limit N] [--grep <pattern>]",
+	"        --tail N: the last N lines (default 100). --offset/--limit/--grep page",
+	"        from the head instead. Output is kept 5 days on the run's bridge;",
+	"        after that the answer is output_reclaimed.",
+	"  kill  <run_id>",
+	"        SIGTERM, then SIGKILL after a grace period. A finished run answers",
+	"        already_terminal.",
+	"  list  [--limit N]",
+	"        The runs YOUR agent instance started, on every bridge, newest first:",
+	"        {runs: [{run_id, target_bridge_id, cmd_preview, cwd, mode, last_status,",
+	"        exit_code}]}. Read from your own bridge's ledger, so it works while a",
+	"        target bridge is offline and after you restart. Entries are kept 5 days",
+	"        (at most 256); a remote run with no word for 45 minutes shows",
+	"        unreachable_expired.",
+	"  A run_<bridge>_<rand> id names the bridge that owns it, so status, log and",
+	"  kill never take --bridge.",
+	"",
+	"  RECOVERY (bg, interrupted, or you were restarted)",
+	"        Each finished bg or interrupted run sends ONE notice (shell_run) to you,",
+	"        written to disk first and re-sent until delivered. For a run on another",
+	"        bridge the Hub routes it durably to YOUR bridge and retries while that",
+	"        bridge is offline; if your user stopped you it is not used to start",
+	"        you, it waits. On a notice, or after a restart, recover with:",
+	"          ham-ctl shell list                # what you started and how it ended",
+	"          ham-ctl shell status <run_id>     # current state from the run's bridge",
+	"          ham-ctl shell log <run_id> --tail 100",
+	"        A target bridge that restarted mid-run reports failed_bridge_restart;",
+	"        its partial output is still readable with `shell log`.",
+	"",
+	"SESSIONS (servers and terminals; ids sh_...)",
+	"  serve --cmd '<command>' [--port <n>] [--cwd <dir>] [--label <lbl>] [--bridge <id>] [--chain <id>]",
+	"        Start a long-running process. Returns as soon as it is up.",
+	"        NOT subject to the 30-minute cap that bounds a run.",
+	"        --port is OPTIONAL: with one, the server is reachable through the",
+	"        preview/tunnel path below; without one it simply exposes nothing.",
+	"        Two live sessions cannot hold the same port on one bridge: the",
+	"        second is refused, naming the session that holds it.",
+	"        --bridge defaults to your own bridge; --chain to your chain.",
+	"  set-port <session_id> --port <n> | --clear",
+	"        Declare (or clear) the port of a session that is ALREADY running,",
+	"        for when you open a terminal and only then start a server in it.",
+	"        Takes effect immediately, on both access paths, with no restart.",
+	"        --port 0 and --clear are the same request. Refused on a session",
+	"        that has exited, and on a session you do not own.",
+	"        Prints the updated session.",
+	"  start --bridge <id> [--kind shell|server|run]   Launch a new session.",
+	"        Scope is per kind and enforced by the hub: server needs --chain,",
+	"        run needs --agent, shell needs neither.",
+	"        [--cmd <cmd>] [--cwd <dir>] [--label <lbl>]",
+	"        [--port <n>] [--project <id>] [--chain <id>]",
+	"        --port declares the port the process binds; it is what makes the",
+	"        session reachable over HTTP, whatever its kind (see REACHING A",
+	"        SERVER below). It can also be declared later with set-port.",
+	"        Prints: {session_id, status, pid}",
+	"  list  --sessions | [--bridge <id>] [--project <id>] [--chain <id>] [--status <s>]",
+	"        [--limit N] [--cursor <c>]",
+	"        --sessions, or any of these filters, lists the server and terminal",
+	"        sessions you own instead of your runs. Filters are AND-ed.",
+	"        --status accepts a concrete status or the groups live | finished.",
+	"        Prints sessions including preview_url when a port is declared.",
+	"  kill    <session_id>                 Terminate a session (DELETE).",
+	"        Reliable while the bridge is DISCONNECTED: the request is recorded",
+	"        durably and applied when the bridge next connects, if the process is",
+	"        still running. The reply says which happened:",
+	"          outcome=delivered  the bridge has it; the process is being killed now.",
+	"          outcome=queued     bridge offline; queued, applied on reconnect (HTTP 202).",
+	"        Refused on a session that has already terminated.",
+	"  log     <session_id> [--offset N] [--limit N] [--grep <pattern>]",
+	"        Session output; response: {lines, truncated, total_lines}.",
+	"  show    <session_id>                 Show one session and its Preview URL.",
+	"        (`status <session_id>` is the same.)",
+	"  signal  <session_id> --signal <int>  Send a POSIX signal to the session process.",
+	"        BEST-EFFORT, unlike kill: never queued for later; if the bridge is",
+	"        offline this fails and you decide whether to ask again.",
+	"  restart <session_id>                 Stop then restart a session.",
+	"        Prints: {session_id, pid, status}",
+	"  capture <session_id>                 Snapshot current terminal screen content.",
+	"  background <session_id>              Legacy: move a FOREGROUND Hub-session run",
+	"        to the background. A run_... id needs none: interrupt it instead.",
+	"",
+	"AUTH",
+	"  ham-ctl shell authenticates with your AGENT token: HEIMDALL_AGENT_TOKEN,",
+	"  or --agent-token if you pass it explicitly. That is the only credential",
+	"  involved: no user token and no browser session. The call goes to the local",
+	"  Bridge endpoint, which serves it or relays it to the Hub on your behalf.",
+	"",
+	"REACHING A SERVER SESSION OVER HTTP",
+	"  When the Hub has a preview origin configured, serve/start/show print its",
+	"  canonical Preview URL. Use that URL exactly; do not construct a preview path.",
+	"",
+	"  A session started with --kind server --port N is reachable from this host",
+	"  through the Bridge's local endpoint. No inbound port is opened on either",
+	"  machine and no user token or browser session is involved:",
+	"",
+	"      http://127.0.0.1:<local_endpoint_port>/proxy/<session_id>/<path>",
+	"",
+	"  The Bridge relays over the WebSocket it already holds to the Hub, the Hub",
+	"  splices it to the Bridge owning <session_id>, and that Bridge dials",
+	"  127.0.0.1:<declared port>. Method, path, query and body are forwarded.",
+	"",
+	"  The local endpoint is the same one ham-ctl itself uses: a unix socket in",
+	"  HEIMDALL_BRIDGE_ENDPOINT, with a TCP fallback (default port 49324). Find it:",
+	"      ham-ctl bridge list --scope configured    -> {local_endpoint_port: 49324}",
+	"",
+	"  The target session must be status=running with a declared port, and be",
+	"  owned by you; cross-owner targets are refused. Its kind does not matter:",
+	"  a `shell` you started a server inside is reachable too, and",
+	"  set-port is how you declare that port after the fact.",
+	"",
+	"  EXAMPLE (both transports; each line below has been run end to end)",
+	"      ham-ctl shell start --bridge brg_abc --kind server --chain chain_abc --port 8000 \\",
+	"        --cwd /srv/site --cmd 'python3 -m http.server 8000 --bind 127.0.0.1'",
+	"      # -> {session_id: sh_123, status: running, pid: ...}",
+	"      curl http://127.0.0.1:49324/proxy/sh_123/index.html",
+	"      curl --unix-socket \"${HEIMDALL_BRIDGE_ENDPOINT#unix:}\" \\",
+	"        http://localhost/proxy/sh_123/index.html",
+	"",
+	"  REFUSALS (JSON body, {error: <reason>})",
+	"      404 session_not_found     no such session, or not yours",
+	"      409 session_not_running   session exited",
+	"      409 no_server_port        no port declared (see set-port)",
+	"      403 cross_owner           target belongs to another user",
+	"      503 unavailable           bridge cannot reach the hub right now",
+	"",
+	"  Any process on this host that can reach the local endpoint can use this and",
+	"  acts with the Bridge owner's authority. Disable with --no-local-proxy or",
+	"  [bridge] local_proxy_enabled=false.",
+	"",
+	"EXAMPLES",
+	"  ham-ctl shell run --cmd 'go test ./...' --cwd ~/proj   # waits, prints output",
+	"  ham-ctl shell run --cmd 'make release' --bg            # returns a run id",
+	"  ham-ctl shell run --cmd 'nix build' --bridge brg_abc   # on another bridge",
+	"  ham-ctl shell status run_0123456789abcdef_0a1b2c3d4e5f",
+	"  ham-ctl shell log    run_0123456789abcdef_0a1b2c3d4e5f --tail 50",
+	"  ham-ctl shell log    run_0123456789abcdef_0a1b2c3d4e5f --grep error --limit 20",
+	"  ham-ctl shell kill   run_0123456789abcdef_0a1b2c3d4e5f",
+	"  ham-ctl shell list",
+	"  ham-ctl shell serve --cmd 'npm run dev' --port 5173",
+	"  ham-ctl shell list --status running                    # your live sessions",
+	"  ham-ctl shell start --bridge brg_abc --kind shell --cmd bash --label 'my shell'",
+	"  ham-ctl shell log  sh_123 --limit 50 --grep error",
+	"  ham-ctl shell capture sh_123",
+	"  ham-ctl shell signal sh_123 --signal 2",
+	"  ham-ctl shell restart sh_123",
+	"  ham-ctl shell set-port sh_123 --port 3000",
+	"  ham-ctl shell set-port sh_123 --clear",
+	"  ham-ctl shell kill sh_123",
+}
+
 print_help_shell :: proc() {
-	fmt.println("ham-ctl shell — manage PTY/shell sessions on the Bridge host")
-	fmt.println("")
-	fmt.println("THE THREE KINDS")
-	fmt.println("  run     a one-shot command with captured output. AGENT ONLY.")
-	fmt.println("          FOREGROUND by default; backgrounding is explicit (--bg).")
-	fmt.println("  shell   an interactive terminal. USER ONLY. No output capture.")
-	fmt.println("  server  a long-running process with output and an OPTIONAL port.")
-	fmt.println("          Started by an agent or a user.")
-	fmt.println("")
-	fmt.println("VERBS")
-	fmt.println("  run   --cmd '<command>' [--cwd <dir>] [--label <lbl>] [--bg]")
-	fmt.println("        Run a command and WAIT for it, printing its output inline.")
-	fmt.println("        No notification is sent — you are holding the result already.")
-	fmt.println("        It does not matter how long it takes: a run is never moved to")
-	fmt.println("        the background on its own.")
-	fmt.println("        --bg returns immediately with a session id instead, and you are")
-	fmt.println("        notified when it finishes.")
-	fmt.println("        Ctrl-C does not stop the run. It keeps going, and you can still")
-	fmt.println("        reach it with `shell log <id>` and `shell kill <id>`.")
-	fmt.println("        Bridge, agent, conversation and project are taken from your own")
-	fmt.println("        context. Bridge, agent and project can be overridden with a flag;")
-	fmt.println("        the conversation cannot — a run belongs to the one that started it.")
-	fmt.println("  serve --cmd '<command>' [--port <n>] [--cwd <dir>] [--label <lbl>]")
-	fmt.println("        Start a long-running process. Returns as soon as it is up.")
-	fmt.println("        NOT subject to the 30-minute cap that bounds a run.")
-	fmt.println("        --port is OPTIONAL: with one, the server is reachable through the")
-	fmt.println("        preview/tunnel path below; without one it simply exposes nothing.")
-	fmt.println("        Two live sessions cannot hold the same port on one bridge — the")
-	fmt.println("        second is refused, naming the session that holds it.")
-	fmt.println("  background <session_id>              Move a running FOREGROUND run to the")
-	fmt.println("        background. Releases whoever is waiting on it with the session id,")
-	fmt.println("        and notifies on completion from then on. One-way.")
-	fmt.println("  start --bridge <id> [--kind shell|server|run]   Launch a new session.")
-	fmt.println("        Scope is per kind and enforced by the hub: server needs --chain,")
-	fmt.println("        run needs --agent, shell needs neither.")
-	fmt.println("        [--cmd <cmd>] [--cwd <dir>] [--label <lbl>]")
-	fmt.println("        [--port <n>] [--project <id>] [--chain <id>]")
-	fmt.println("        --port declares the port the process binds; it is what makes the")
-	fmt.println("        session reachable over HTTP, whatever its kind (see REACHING A")
-	fmt.println("        SERVER below). It can also be declared later with set-port.")
-	fmt.println("        Prints: {session_id, status, pid}")
-	fmt.println("  kill    <session_id>                 Terminate a session (DELETE).")
-	fmt.println("        Reliable while the bridge is DISCONNECTED: the request is recorded")
-	fmt.println("        durably and applied when the bridge next connects, if the process is")
-	fmt.println("        still running. The reply says which happened, so success is never")
-	fmt.println("        ambiguous:")
-	fmt.println("          outcome=delivered  the bridge has it; the process is being killed now.")
-	fmt.println("          outcome=queued     bridge offline; queued, applied on reconnect (HTTP 202).")
-	fmt.println("        `message` is the same fact as a sentence. Refused on a session that")
-	fmt.println("        has already terminated.")
-	fmt.println("  signal  <session_id> --signal <int>  Send a POSIX signal to the session process.")
-	fmt.println("        BEST-EFFORT, unlike kill: a signal is an interactive act aimed at the")
-	fmt.println("        process as it is NOW, so it is never queued for later — if the bridge")
-	fmt.println("        is offline this fails and you decide whether to ask again.")
-	fmt.println("  restart <session_id>                 Stop then restart a session.")
-	fmt.println("        Prints: {session_id, pid, status}")
-	fmt.println("  set-port <session_id> --port <n> | --clear")
-	fmt.println("        Declare (or clear) the port of a session that is ALREADY running —")
-	fmt.println("        for when you open a terminal and only then start a server in it.")
-	fmt.println("        Takes effect immediately, on both access paths, with no restart.")
-	fmt.println("        --port 0 and --clear are the same request. Refused on a session")
-	fmt.println("        that has exited, and on a session you do not own.")
-	fmt.println("        Prints the updated session.")
-	fmt.println("  show    <session_id>                 Show one session and its Preview URL.")
-	fmt.println("  list  [--bridge <id>] [--project <id>] [--chain <id>] [--agent <id>] [--status <s>]")
-	fmt.println("        [--limit N] [--cursor <c>]")
-	fmt.println("        With NO flags: every shell you own, across every bridge, paginated.")
-	fmt.println("        Filters are AND-ed, so --bridge X --status running means both.")
-	fmt.println("        --agent <agent_instance_id> is how you list RUNS. A run is agent")
-	fmt.println("        scoped, so it is deliberately absent from bridge- and chain-narrowed")
-	fmt.println("        listings; --agent is the filter that names its scope.")
-	fmt.println("        --status accepts a concrete status or the groups live | finished.")
-	fmt.println("        Prints sessions including preview_url when a port is declared.")
-	fmt.println("  log     <session_id> [--offset N] [--limit N] [--grep <pattern>]")
-	fmt.println("        Stream log lines; response: {lines, truncated, total_lines}")
-	fmt.println("  capture <session_id>                 Snapshot current terminal screen content.")
-	fmt.println("")
-	fmt.println("AUTH")
-	fmt.println("  ham-ctl shell authenticates with your AGENT token: HEIMDALL_AGENT_TOKEN,")
-	fmt.println("  or --agent-token if you pass it explicitly. That is the only credential")
-	fmt.println("  involved — no user token and no browser session. The call goes to the local")
-	fmt.println("  Bridge endpoint, which relays it to the Hub on your behalf.")
-	fmt.println("")
-	fmt.println("REACHING A SERVER SESSION OVER HTTP")
-	fmt.println("  When the Hub has a preview origin configured, serve/start/show print its")
-	fmt.println("  canonical Preview URL. Use that URL exactly; do not construct a preview path.")
-	fmt.println("")
-	fmt.println("  A session started with --kind server --port N is reachable from this host")
-	fmt.println("  through the Bridge's local endpoint. No inbound port is opened on either")
-	fmt.println("  machine and no user token or browser session is involved:")
-	fmt.println("")
-	fmt.println("      http://127.0.0.1:<local_endpoint_port>/proxy/<session_id>/<path>")
-	fmt.println("")
-	fmt.println("  The Bridge relays over the WebSocket it already holds to the Hub, the Hub")
-	fmt.println("  splices it to the Bridge owning <session_id>, and that Bridge dials")
-	fmt.println("  127.0.0.1:<declared port>. Method, path, query and body are forwarded.")
-	fmt.println("")
-	fmt.println("  The local endpoint is the same one ham-ctl itself uses — a unix socket in")
-	fmt.println("  HEIMDALL_BRIDGE_ENDPOINT, with a TCP fallback (default port 49324). Find it:")
-	fmt.println("      ham-ctl bridge list --scope configured    -> {local_endpoint_port: 49324}")
-	fmt.println("")
-	fmt.println("  The target session must be status=running with a declared port, and be")
-	fmt.println("  owned by you; cross-owner targets are refused. Its kind does not matter —")
-	fmt.println("  a `shell` you started a server inside is reachable too, and")
-	fmt.println("  set-port is how you declare that port after the fact.")
-	fmt.println("")
-	fmt.println("  EXAMPLE (both transports; each line below has been run end to end)")
-	fmt.println("      ham-ctl shell start --bridge brg_abc --kind server --chain chain_abc --port 8000 \\")
-	fmt.println("        --cwd /srv/site --cmd 'python3 -m http.server 8000 --bind 127.0.0.1'")
-	fmt.println("      # -> {session_id: sh_123, status: running, pid: ...}")
-	fmt.println("      curl http://127.0.0.1:49324/proxy/sh_123/index.html")
-	fmt.println("      curl --unix-socket \"${HEIMDALL_BRIDGE_ENDPOINT#unix:}\" \\")
-	fmt.println("        http://localhost/proxy/sh_123/index.html")
-	fmt.println("")
-	fmt.println("  REFUSALS (JSON body, {error: <reason>})")
-	fmt.println("      404 session_not_found     no such session, or not yours")
-	fmt.println("      409 session_not_running   session exited")
-	fmt.println("      409 no_server_port        no port declared (see set-port)")
-	fmt.println("      403 cross_owner           target belongs to another user")
-	fmt.println("      503 unavailable           bridge cannot reach the hub right now")
-	fmt.println("")
-	fmt.println("  Any process on this host that can reach the local endpoint can use this and")
-	fmt.println("  acts with the Bridge owner's authority. Disable with --no-local-proxy or")
-	fmt.println("  [bridge] local_proxy_enabled=false.")
-	fmt.println("")
-	fmt.println("EXAMPLES")
-	fmt.println("  ham-ctl shell run --cmd 'go test ./...'          # waits, prints output")
-	fmt.println("  ham-ctl shell run --cmd 'make release' --bg      # returns a session id")
-	fmt.println("  ham-ctl shell serve --cmd 'npm run dev' --port 5173")
-	fmt.println("  ham-ctl shell background sh_123")
-	fmt.println("  ham-ctl shell start --bridge brg_abc --kind shell --cmd bash --label 'my shell'")
-	fmt.println("  ham-ctl shell list")
-	fmt.println("  ham-ctl shell list --bridge brg_abc --status running")
-	fmt.println("  ham-ctl shell log  sess_123 --limit 50 --grep error")
-	fmt.println("  ham-ctl shell capture sess_123")
-	fmt.println("  ham-ctl shell signal sess_123 --signal 2")
-	fmt.println("  ham-ctl shell restart sess_123")
-	fmt.println("  ham-ctl shell set-port sess_123 --port 3000")
-	fmt.println("  ham-ctl shell set-port sess_123 --clear")
-	fmt.println("  ham-ctl shell kill sess_123")
+	for line in CTL_SHELL_HELP do fmt.println(line)
 }
