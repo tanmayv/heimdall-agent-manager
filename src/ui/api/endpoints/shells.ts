@@ -460,31 +460,6 @@ export const shellsApi = heimdallApi.injectEndpoints({
       ],
     }),
 
-    // REQ-SHELL-2 §3 / REQ-SHELL-6 §3: convert a LIVE FOREGROUND run to a background
-    // one. One-way and only valid while the run is live — the hub answers 409 for a run
-    // that is already background or already terminal
-    // (shell_session_rest_handlers.odin:195-227), so the UI never needs to invent that
-    // rule locally; it only decides whether to OFFER the control.
-    backgroundShell: build.mutation<ShellSession, { sessionId: string }>({
-      queryFn: async ({ sessionId }) => {
-        try {
-          const data = await cookieMutation(
-            `/shells/${encodeURIComponent(sessionId)}/background`,
-            'POST',
-            undefined,
-          );
-          const session: ShellSession = data?.session ?? data;
-          return { data: session };
-        } catch (error: any) {
-          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
-        }
-      },
-      invalidatesTags: (_result, _err, { sessionId }) => [
-        { type: 'ShellSession' as const, id: sessionId },
-        { type: 'ShellSessions' as const, id: 'LIST' },
-      ],
-    }),
-
     restartShell: build.mutation<ShellSession, { sessionId: string }>({
       queryFn: async ({ sessionId }) => {
         try {
@@ -665,7 +640,6 @@ export const {
   useGetShellSessionQuery,
   useCreateShellMutation,
   useKillShellMutation,
-  useBackgroundShellMutation,
   useRestartShellMutation,
   useSetShellPortMutation,
   useSignalShellMutation,

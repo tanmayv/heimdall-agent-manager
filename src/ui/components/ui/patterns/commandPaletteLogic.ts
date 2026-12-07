@@ -97,7 +97,6 @@ export const DEFAULT_NAV: { label: string; icon: IconName; route: string }[] = [
   { label: 'Projects', icon: 'grid', route: '/projects' },
   { label: 'Agents', icon: 'bot', route: '/agents' },
   { label: 'Memory', icon: 'spark', route: '/memory' },
-  { label: 'Shells', icon: 'terminal', route: '/shells' },
   { label: 'Task Chains', icon: 'tasks', route: '/chains' },
   { label: 'Library', icon: 'device', route: '/library' },
   { label: 'Settings', icon: 'gear', route: '/settings/bridges' },

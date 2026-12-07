@@ -3,12 +3,12 @@
 // the repo's list semantics (shell_session_list_by_owner_sqlite: scope column equality
 // plus the SHELL_SESSION_SCOPE_RULES kind restriction, status=live as NOT terminal).
 //
-// The mounted set is the standard one a tab holds while a conversation is open:
-//   AppShell status bar          { status: 'live', limit: 200 }   (AppShell.tsx:1531;
-//                                 ShellLaunchPanel, ShellMainPane and
-//                                 RunningShellSelectorModal share this key)
-//   AuxNewTabLauncher            { chainId, status: 'live' }       (AuxNewTabLauncher.tsx:56)
-//   useConversationRuns          { agentInstanceId, limit: 50 }    (ShellRunIndicator.tsx:53)
+// The mounted set is a worst case for a tab with shell surfaces open:
+//   ShellMainPane                { status: 'live', limit: 200 }   (ShellMainPane.tsx;
+//                                 RunningShellSelectorModal shares this key when open)
+//   AuxNewTabLauncher            { chainId, status: 'live' }       (AuxNewTabLauncher.tsx)
+//   agent run list               { agentInstanceId, limit: 50 }    (no longer mounted by the
+//                                 UI; kept as a scoped-key case for the invalidation rules)
 //
 // Each scenario also checks correctness: once the frames settle every mounted list must
 // equal what the hub returns now, i.e. no list the event could change was skipped.

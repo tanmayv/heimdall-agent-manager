@@ -3,16 +3,13 @@
 #
 # Bundles shellModel.ts and ShellOutputStates.tsx with esbuild, then runs the assertions
 # under node --test. Testing the real exports rather than regexing the source is the
-# point: these predicates decide what the user SEES (is a run pinned, may a terminal
-# server appear, is a kill offered as durable), and a regex cannot evaluate them.
+# point: these predicates decide what the user SEES (does a session advertise preview,
+# is its status unknown, which output state applies), and a regex cannot evaluate them.
 #
-# NOTE ON --tsconfig, which is load-bearing: the older
-# tests/ui_shell_row_predicates_test.sh passes `--alias:@ui=...` instead, and that is
-# BROKEN at HEAD — an alias maps the bare specifier '@ui' but not subpaths, so
-# '@ui/hooks/useViewport' resolves to '<index.ts>/hooks/useViewport' and the bundle
-# fails before a single assertion runs. Handing esbuild the real tsconfig lets it read
-# the `paths` map ('@ui' AND '@ui/*') and both forms resolve. Repointing that older test
-# is REQ-SHELL-22.
+# NOTE ON --tsconfig, which is load-bearing: an `--alias:@ui=...` maps the bare specifier
+# '@ui' but not subpaths, so '@ui/hooks/useViewport' would resolve to
+# '<index.ts>/hooks/useViewport' and the bundle would fail before a single assertion runs.
+# Handing esbuild the real tsconfig lets it read the `paths` map ('@ui' AND '@ui/*').
 #
 # Usage: tests/ui_shell_req6_predicates_test.sh
 # Requires: npm install (esbuild + node come from node_modules).

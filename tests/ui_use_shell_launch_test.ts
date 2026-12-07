@@ -1,7 +1,6 @@
-// useShellLaunch (new-conversation redesign spec §3.4 shell, step 6): the launch logic
-// extracted from ShellLaunchPanel. The panel must issue the SAME createShell request as
-// before the extraction (kind=shell, project_id, cwd sealed in the spec, no cmd), and
-// the hook's optional command reaches the sealed spec only when non-blank.
+// useShellLaunch (new-conversation redesign spec §3.4 shell, step 6): the shared launch
+// logic behind ShellPicker. It issues a createShell request (kind=shell, project_id, cwd
+// sealed in the spec), and the optional command reaches the sealed spec only when non-blank.
 //
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_use_shell_launch_test.ts
 
@@ -136,43 +135,6 @@ async function openSpec(post: Record<string, any>) {
   const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
   return JSON.parse(await decryptVaultText(String(post.enc_spec)));
 }
-
-test('ShellLaunchPanel Start issues the same interactive shell request as before the extraction', async () => {
-  const { ShellLaunchPanel } = await import('../src/ui/components/chat/ShellLaunchPanel.tsx');
-  await withDom(async ({ render, doc, posts, act }) => {
-    const opened: string[] = [];
-    await render(React.createElement(ShellLaunchPanel, {
-      projects: PROJECTS,
-      bridges: BRIDGES,
-      projectId: 'project-a',
-      onProjectChange: () => {},
-      initialBridgeId: 'bridge-off',
-      isMobile: false,
-      onOpenShell: (id: string) => { opened.push(id); },
-    }));
-
-    const select = doc.querySelector('[data-debug-id="new-convo-shell-bridge-select"]') as HTMLSelectElement;
-    assert.equal(select.value, 'bridge-a', 'an offline preferred bridge falls back to the first online one');
-    assert.deepEqual([...select.options].map((o) => o.value), ['bridge-a', 'bridge-off'], 'revoked hidden, online first');
-    const cwd = doc.querySelector('[data-debug-id="new-convo-shell-cwd-input"]') as HTMLInputElement;
-    assert.equal(cwd.value, '/srv/project-a', "cwd defaults to the project's path on the bridge");
-
-    const startBtn = doc.querySelector('[data-debug-id="new-convo-shell-start-btn"]') as HTMLButtonElement;
-    assert.equal(startBtn.disabled, false);
-    await act(async () => { startBtn.click(); });
-    await until(() => opened.length > 0);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
-
-    assert.equal(posts.length, 1, 'exactly one shell start');
-    const { enc_spec, session_id, ...plain } = posts[0];
-    assert.deepEqual(plain, { kind: 'shell', project_id: 'project-a' });
-    const spec = await openSpec(posts[0]);
-    assert.equal(spec.cwd, '/srv/project-a');
-    assert.equal(spec.cmd, '', 'the panel never sends a command: the login shell');
-    assert.deepEqual([spec.bridge_id, spec.kind, spec.boot_id], ['bridge-a', 'shell', BOOT_ID]);
-    assert.deepEqual(opened, [session_id], 'the started session opens');
-  });
-});
 
 test('useShellLaunch exposes command, busy and block state and seals a typed command', async () => {
   const { useShellLaunch } = await import('../src/ui/components/shells/useShellLaunch.ts');

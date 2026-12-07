@@ -73,8 +73,8 @@ export interface ShellLaunch {
 }
 
 /**
- * Launch logic of a new interactive shell (SH-1), shared by ShellLaunchPanel and the
- * new-conversation composer: bridge choice, working directory, optional command,
+ * Launch logic of a new interactive shell (SH-1), used by the new-conversation
+ * composer's ShellPicker: bridge choice, working directory, optional command,
  * plan/vault/bridge validation and the createShell call with its busy/error state.
  */
 export function useShellLaunch({ projects, bridges, projectId, initialBridgeId, onStarted, enabled = true }: UseShellLaunchOptions): ShellLaunch {

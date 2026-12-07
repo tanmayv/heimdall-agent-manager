@@ -31,7 +31,6 @@ import { wsChainViewRefreshRequested } from '../store/chainViewSlice';
 import { wsRefreshRequested } from '../store/homeSlice';
 import { auditEndedReceived, auditStartedReceived, memoryEventReceived } from '../store/memorySlice';
 import { taskEventReceived } from '../store/taskSlice';
-import { shellSessionEventReceived } from '../store/shellSlice';
 import { agentActionReceived } from '../store/agentActivitySlice';
 import { fireNotificationForWsEvent } from '../services/notificationService';
 import { uiSoundArrivals } from '../services/uiSounds/arrivals';
@@ -656,12 +655,12 @@ function handleAgentEvent(dispatch: any, payload: any, ctx: WsCtx) {
  *
  * Two kinds of tag, because several consumers cache a session and REQ-SHELL-6 §6
  * leaves no poller to catch whichever one is missed:
- *   ShellSession:<id>        the detail view, the run indicator and the log viewer
+ *   ShellSession:<id>        the terminal and preview panes and the log viewer
  *   ShellSessions:q:<path>   each mounted `listShells` entry that may hold the session
  *
  * One run is three frames (shell_session_started, resource_changed "running",
- * shell_session_exited) and every tab mounts several list keys (status bar, aux
- * launcher, one run list per conversation shown). Invalidating `ShellSessions:LIST`
+ * shell_session_exited) and a tab may mount several list keys (aux launcher,
+ * running-shell selector, shell picker). Invalidating `ShellSessions:LIST`
  * per frame refetched every key three times per run. Instead the frame names only the
  * cached lists `shellListMayContain` cannot rule out — a run never reaches a chain or
  * bridge list, and another agent's run never reaches this agent's run list — and the
@@ -681,10 +680,6 @@ function invalidateShellSession(dispatch: any, sessionId: string, facts: ShellSe
   if (lists) tags.push(...lists);
   else tags.push({ type: 'ShellSessions', id: 'LIST' });
   queueInvalidation(dispatch, tags);
-  // ...and tick the non-RTK consumers. The Shells list page pages through
-  // `useInfiniteList` with its own fetch promise, so no tag above can reach it; see
-  // shellSlice.ts for why that page needs a separate signal rather than a poller.
-  dispatch(shellSessionEventReceived({ sessionId }));
 }
 
 // The per-entry tags of the cached lists that may hold the session; null when the
@@ -1158,10 +1153,9 @@ export function resyncAfterReconnect(dispatch: any) {
   resetQueuedInvalidations();
   resetAttentionChanges();
   dispatch(heimdallApi.util.invalidateTags([...HEIMDALL_TAG_TYPES]));
-  // Non-RTK consumers: the paged shells list and the chain view refresh on their own
-  // signals, which no tag reaches. The conversation pane re-anchors its older pages
-  // when the refetched newest page no longer overlaps them (AgentChatPane).
-  dispatch(shellSessionEventReceived({ sessionId: '' }));
+  // Non-RTK consumers: the chain view refreshes on its own signal, which no tag
+  // reaches. The conversation pane re-anchors its older pages when the refetched
+  // newest page no longer overlaps them (AgentChatPane).
   dispatch(wsChainViewRefreshRequested('user_ws_resync'));
 }
 

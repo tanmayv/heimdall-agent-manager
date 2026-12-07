@@ -88,16 +88,6 @@ test('AC3: the convergence resource_changed frame also invalidates', () => {
     `convergence must invalidate the LIST tag; got ${JSON.stringify(tags)}`);
 });
 
-test('AC3: the non-RTK consumers are ticked too, so the list page is push-driven', () => {
-  // ShellListPage pages through useInfiniteList with its own fetch promise, so NO tag
-  // can reach it. Without this tick its only remaining refresh would be window focus,
-  // which is not push — see shellSlice.ts.
-  const { dispatch, actions } = record();
-  handleUserWsEvent(dispatch, EXITED_FRAME);
-  assert.ok(actions.some((a) => a?.type === 'shells/shellSessionEventReceived'),
-    `the push tick must be dispatched; got ${JSON.stringify(actions.map((a) => a?.type))}`);
-});
-
 test('AC3 NEGATIVE: an unrelated resource_changed does not invalidate shell tags', () => {
   const { dispatch, tags } = record();
   handleUserWsEvent(dispatch, {

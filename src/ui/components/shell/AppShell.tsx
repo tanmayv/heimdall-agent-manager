@@ -51,10 +51,9 @@ import { useGetAgentsLiveQuery, type LiveProject } from '../../api/endpoints/age
 import { fetchSidebarTaskChainGroups, type ChainListItem, type ChainProjectGroup } from '../../api/endpoints/tasks';
 import { subscribeTaskChainCreation, taskChainCreationRevision } from '../../api/taskChainCreationEvents';
 import { useListBridgesQuery, type Bridge } from '../../api/endpoints/bridgeSupport';
-import { useListShellsQuery } from '../../api/endpoints/shells';
 import { StatusBar } from './statusBar/StatusBar';
 import { STATUS_BAR_MODULES } from './statusBar/modules';
-import { countRunningInstances, countShells } from './statusBar/statusBarModel';
+import { countRunningInstances } from './statusBar/statusBarModel';
 import { AttentionDeck, AttentionErrorToast } from '../attention';
 import { attentionApi, useGetAttentionSummaryQuery, type AttentionRange } from '../../api/endpoints/attention';
 import { readAttentionRange, writeAttentionRange } from '../../services/attention/attentionPrefs';
@@ -136,8 +135,6 @@ const ProjectFormPage = lazy(() => import('../projects/ProjectFormPage'));
 const ActionListPage = lazy(() => import('../actions/ActionListPage'));
 const ActionViewPage = lazy(() => import('../actions/ActionViewPage'));
 const ActionFormPage = lazy(() => import('../actions/ActionFormPage'));
-const ShellListPage = lazy(() => import('../shells/ShellListPage'));
-const ShellViewPage = lazy(() => import('../shells/ShellViewPage'));
 const AgentListPage = lazy(() => import('../agents/AgentListPage'));
 const AgentViewPage = lazy(() => import('../agents/AgentViewPage'));
 const AgentFormPage = lazy(() => import('../agents/AgentFormPage'));
@@ -227,7 +224,6 @@ const NAV_ROUTES: ShellRoute[] = [
   { path: '/agents', label: 'Agents', icon: 'bot', description: 'Agent identities and sessions', group: 'primary' },
   { path: '/memory', label: 'Memory', icon: 'spark', description: 'Durable facts, habits & skills for your agents', group: 'primary' },
   { path: '/knowledge', label: 'Knowledge', icon: 'layers', description: 'Current answers and the sources behind them', group: 'primary' },
-  { path: '/shells', label: 'Shells', icon: 'terminal', description: 'Every shell session your bridges are running', group: 'primary' },
   { path: '/issues', label: 'Issues', icon: 'alert', description: 'Reported issues across projects, agents, and bridges', group: 'primary' },
 ];
 
@@ -261,7 +257,6 @@ function isRouteActive(currentPath: string, itemPath: string): boolean {
   if (itemPath === '/actions') return currentPath === '/actions' || currentPath.startsWith('/actions/');
   if (itemPath === '/settings/bridges') return currentPath.startsWith('/settings');
   if (itemPath === '/memory') return currentPath === '/memory' || currentPath.startsWith('/memory/');
-  if (itemPath === '/shells') return currentPath === '/shells' || currentPath.startsWith('/shells/');
   return currentPath === itemPath || currentPath.startsWith(`${itemPath}/`);
 }
 
@@ -310,9 +305,6 @@ function routeTitle(path: string): string {
   if (path.startsWith('/memory/') && path.endsWith('/edit')) return 'Edit memory';
   if (path.startsWith('/memory/')) return 'Memory detail';
   if (path.startsWith('/memory')) return 'Memory';
-  // Shells are runtime: there is no new/edit route to title (REQ-UI-15).
-  if (path.startsWith('/shells/')) return 'Shell session';
-  if (path.startsWith('/shells')) return 'Shells';
   if (path.startsWith('/skills/')) return 'Skill';
   if (path.startsWith('/settings/bridges')) return 'Bridge settings';
   if (path.startsWith('/settings/appearance')) return 'Appearance settings';
@@ -345,15 +337,10 @@ function routeDescription(path: string): string {
   if (path.startsWith('/projects/')) return 'One project: its description, per-bridge paths, and the chains, agents and memory attached to it.';
   if (path.startsWith('/memory/')) return 'Full memory record with body, scope, and its status actions.';
   if (path.startsWith('/memory')) return 'Durable facts, habits and skills targeted to agents, projects, bridges, and templates. Empty scope applies to all.';
-  if (path.startsWith('/shells/')) return "One shell session: its live output, its details, and the preview when it declares a port.";
-  if (path.startsWith('/shells')) return 'Every shell session your bridges are running.';
   if (path.startsWith('/settings/devices')) return 'Browsers, bridges and recovery keys that hold your vault keys. Approve, deny and revoke devices.';
   if (path.startsWith('/settings')) return 'Settings surface for Bridges, Providers, Appearance, User tokens, Projects, and Defaults.';
   return 'Chat-first home with the routed main region ready for conversation surfaces.';
 }
-
-// Live shells fetched for the status bar's counts; a full page renders as "N+".
-const STATUS_BAR_SHELL_LIMIT = 200;
 
 const SETTINGS_NAV = [
   { path: '/settings/bridges', label: 'Bridges' },
@@ -1143,7 +1130,7 @@ function RouteOutlet({
   const lspFlagPending = isLspRoute && experimentsQuery.data === undefined && !experimentsQuery.isError;
   const isMappedRoute = useMemo(() => {
     return [
-      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/knowledge', '/shells', '/settings', '/issues',
+      '/home', '/new', '/cards', '/conversations', '/conversations/new', '/actions', '/apps', '/projects', '/chains', '/chains/new', '/agents', '/agents/new', '/library', '/memory', '/knowledge', '/settings', '/issues',
     ].some((known) => path === known || path.startsWith(`${known}/`)) ||
       path.startsWith('/c/') ||
       path === BOT_CHAT_ROUTE ||
@@ -1199,7 +1186,7 @@ function RouteOutlet({
 
   const isDesktopTwoPaneRoute =
     viewport === 'desktop' &&
-    ['/projects', '/actions', '/agents', '/shells', '/memory', '/issues'].some(
+    ['/projects', '/actions', '/agents', '/memory', '/issues'].some(
       (prefix) => path === prefix || path.startsWith(`${prefix}/`)
     ) &&
     !path.endsWith('/new') &&
@@ -1258,10 +1245,6 @@ function RouteOutlet({
         ) : isAppsRoute(path) ? (
           // Gated inside: nothing of Apps is mounted or fetched while the experiment is off.
           <AppsRoute path={path} />
-        ) : path === '/shells' ? (
-          <ShellListPage />
-        ) : path.startsWith('/shells/') ? (
-          <ShellViewPage sessionId={decodeURIComponent(path.slice('/shells/'.length))} />
         ) : path === '/projects' ? (
           <ProjectListPage />
         ) : path === '/projects/new' ? (
@@ -1583,14 +1566,9 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
     [conversationsQuery.data, botInstanceId],
   );
   const liveProjects = useMemo(() => agentsLiveQuery.data || [], [agentsLiveQuery.data]);
-  // REQ-BAR-2: status bar counts. Instances reuse the agents-live poll above; live
-  // shells are kept fresh by the user-WS shell events that invalidate this list.
-  const liveShellsQuery = useListShellsQuery({ status: 'live', limit: STATUS_BAR_SHELL_LIMIT });
+  // REQ-BAR-2: status bar counts. Instances reuse the agents-live poll above. There is
+  // deliberately no global live-shells query here: every agent shell run invalidated it.
   const runningInstanceCount = useMemo(() => countRunningInstances(liveProjects), [liveProjects]);
-  const shellCounts = useMemo(
-    () => countShells(liveShellsQuery.data?.sessions, liveShellsQuery.data?.has_more),
-    [liveShellsQuery.data],
-  );
   // Keep the former per-project palette reach, and add every loaded sidebar
   // page. Preview fetches run only initially/after creation, never on generic
   // task invalidation.
@@ -2189,7 +2167,6 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         compact={isMobile}
         data={{
           runningInstances: runningInstanceCount,
-          shells: shellCounts,
           shortcutMode,
           renderVaultToggle: renderVaultStatusButton,
           attention: {

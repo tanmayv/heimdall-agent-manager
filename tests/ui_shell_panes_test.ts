@@ -83,13 +83,9 @@ test('wiring: Workspace renders ShellMainPane for shell ids; picker has Agent|Sh
   assert.match(picker, /<LaunchHeadline\s+mode=\{paneMode\}\s+onModeChange=\{setPaneMode\}/);
   assert.match(picker, /<ShellPicker/);
   assert.match(read('src/ui/components/chat/launcher/ShellPicker.tsx'), /useShellLaunch\(\{/);
-  const panel = read('src/ui/components/chat/ShellLaunchPanel.tsx');
-  assert.match(panel, /<BridgeDirectoryPicker/);
   // Launch logic (bridge, cwd default, start) lives in the shared hook.
-  assert.match(panel, /useShellLaunch\(\{/);
   const launch = read('src/ui/components/shells/useShellLaunch.ts');
   assert.match(launch, /resolveProjectBridgeShellCwd\(project, bridgeId\)/);
-  assert.match(panel, /data-debug-id=\{`new-convo-shell-kill-\$\{s\.session_id\}`\}/);
 });
 
 test('resource chooser and explicit launcher-intent wiring is reusable', () => {

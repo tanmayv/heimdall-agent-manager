@@ -47,9 +47,9 @@ const MIN_VISIBLE_MS = 1000;
 
 // Activity controls the outcome/actions immediately. Presentation has its own
 // lifecycle so even a call completed before its first paint remains readable.
-function ToolRow({ item, active, completion, now, reduced, remove, onOpenShell }: {
+function ToolRow({ item, active, completion, now, reduced, remove }: {
   item: DisplayCall; active: boolean; completion?: LiveCompletion; now: number;
-  reduced: boolean; remove: (key: string) => void; onOpenShell: (id: string) => void;
+  reduced: boolean; remove: (key: string) => void;
 }) {
   const outer = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
@@ -142,15 +142,15 @@ function ToolRow({ item, active, completion, now, reduced, remove, onOpenShell }
       className="ml-auto max-w-[25%] shrink-0 truncate rounded bg-neutral-soft px-1.5 py-0.5 text-faint">{item.name}</span>
   </>;
   const className = 'flex w-full min-w-0 max-w-full flex-nowrap items-center whitespace-nowrap gap-2 overflow-hidden text-left text-xs';
+  // Agent runs have no UI surface (the /shells page is gone), so a live shell row is
+  // marked for its session but is not a link.
   const shell = active && call.source === 'shell' ? call.shell_session_id : '';
   return <div ref={outer} data-tool-motion={moving ? 'true' : undefined} data-tool-key={item.key}
     data-tool-phase={active ? 'active' : collapse ? 'exiting' : 'holding'}
     className="min-w-0 overflow-hidden" style={{ ...initialStyle.current,
       transition: reduced ? 'none' : 'height 200ms ease-out, opacity 120ms ease-out' }}>
     <div ref={inner} style={{ paddingTop: 6 }}>
-      {shell ? <button type="button" className={className} data-debug-id={'live-tools-shell-' + shell}
-        aria-label={'Open shell: ' + call.summary} onClick={() => { if (active) onOpenShell(shell); }}>{content}</button>
-        : <div data-debug-id="live-tools-row" className={className}>{content}</div>}
+      <div data-debug-id={shell ? 'live-tools-shell-' + shell : 'live-tools-row'} className={className}>{content}</div>
     </div>
   </div>;
 }
@@ -170,7 +170,7 @@ function TailGap({ active, reduced }: { active: boolean; reduced: boolean }) {
 }
 
 export default function LiveToolActivity(props: {
-  instanceId: string; conversationId?: string; enabled?: boolean; members?: ToolMemberLabel[]; onOpenShell: (sessionId: string) => void;
+  instanceId: string; conversationId?: string; enabled?: boolean; members?: ToolMemberLabel[];
 }) {
   const auth = useSelector((state: any) => JSON.stringify([
     state.chat?.session?.userId, state.chat?.session?.daemonUrl, state.chat?.session?.clientToken,
@@ -182,8 +182,8 @@ export default function LiveToolActivity(props: {
   return <ToolRows key={JSON.stringify([props.instanceId, idsKey, auth])} {...props} roster={roster} idsKey={idsKey} />;
 }
 
-function ToolRows({ roster, idsKey, onOpenShell, conversationId = '', enabled = true }: {
-  roster: ToolMemberLabel[]; idsKey: string; conversationId?: string; enabled?: boolean; onOpenShell: (sessionId: string) => void;
+function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
+  roster: ToolMemberLabel[]; idsKey: string; conversationId?: string; enabled?: boolean;
 }) {
   const ids: string[] = useMemo(() => JSON.parse(idsKey), [idsKey]);
   const observerKey = useId();
@@ -293,7 +293,7 @@ function ToolRows({ roster, idsKey, onOpenShell, conversationId = '', enabled = 
     {rows.map((old) => {
       const item = desired.get(old.key) || old;
       return <ToolRow key={item.key} item={item} active={desired.has(item.key)} completion={item.completion}
-        reduced={reduced} now={now} remove={remove} onOpenShell={onOpenShell} />;
+        reduced={reduced} now={now} remove={remove} />;
     })}
   </div>;
 }
