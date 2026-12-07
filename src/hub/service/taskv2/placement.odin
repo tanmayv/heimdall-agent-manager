@@ -28,7 +28,7 @@ resolve_launch_model :: proc(agent_service: ^agent.Agent_Service, bridge_id, pro
 	// Compatibility/catalog helper only. Callers with chain identity resolve
 	// shared authority first; nil bridges deliberately means no settings read.
 	s := fleet_settings.Service{agents = agent_service.agents, providers = agent_service.providers}
-	r, err := fleet_settings.resolve(&s, "", bridge_id, "", {provider, provider_profile, model})
+	r, err := fleet_settings.resolve(&s, "", bridge_id, "", {provider, provider_profile, model, "", ""})
 	if err.code != .None do return strings.clone(provider), strings.clone(model)
 	delete(r.runtime.provider_profile)
 	return r.runtime.provider, r.runtime.model

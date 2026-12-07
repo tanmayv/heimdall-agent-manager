@@ -25,7 +25,7 @@ test_shared_fleet_resolution_dispatch_pins_and_legacy_transition :: proc(t: ^tes
 	before, e := fleet.resolve(&s, "u1", "br_1", "agt_w", fleet.legacy_runtime(legacy, "br_1"))
 	testing.expect(t, e.code == .None && before.source == "legacy" && before.runtime.model == "claude-fable-5-1")
 	domain.fleet_runtime_destroy(before.runtime)
-	draft := domain.Fleet_Settings_Draft{default_runtime={"claude","claude","claude-sonnet-5-5"}, overrides={{"agt_w", {"claude","claude","claude-opus-5-5"}}}}
+	draft := domain.Fleet_Settings_Draft{default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}, overrides={{"agt_w", {"claude","claude","claude-opus-5-5", "", ""}}}}
 	settings, changed, se := fleet.save(&s, "u1", "br_1", draft)
 	if !testing.expect(t, changed && se.code == .None, se.message) do return
 	defer domain.fleet_settings_destroy(settings)
@@ -82,7 +82,7 @@ test_fleet_runtime_lease_wake_keeps_own_runtime_like_user_restart :: proc(t: ^te
 	inst := seed_instance(fx, chain, "rt_worker", "agt_w", "br_1", "stopped")
 	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
 	s := agent.fleet_service(&log.service)
-	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
 	domain.fleet_settings_destroy(snapshot)
 	before, _, _ := iface.agent_get_instance(&fx.agents, "rt_worker")
@@ -117,7 +117,7 @@ test_shared_fleet_validates_actual_profile_model_and_agent_support :: proc(t: ^t
 	chain := seed_live_chain(t, fx, "shared_validation_chain")
 	seed_fleet(fx, chain, "agt_w")
 	s := agent.fleet_service(&log.service)
-	draft := domain.Fleet_Settings_Draft{default_runtime={"claude","missing-profile","claude-opus-5-5"}}
+	draft := domain.Fleet_Settings_Draft{default_runtime={"claude","missing-profile","claude-opus-5-5", "", ""}}
 	_, _, err := fleet.save(&s, "u1", "br_1", draft)
 	testing.expect(t, err.code == .Unprocessable_Entity && strings.contains(err.details_json, "fleet_selection_unavailable"))
 	draft.default_runtime.provider_profile = "claude"; draft.default_runtime.model = "unknown-model"
@@ -162,7 +162,7 @@ test_shared_fleet_new_coordinator_and_manual_start_boundary :: proc(t: ^testing.
 	chain := seed_live_chain(t, fx, "shared_start_chain")
 	seed_fleet(fx, chain, "agt_w")
 	s := agent.fleet_service(&log.service)
-	snapshot, _, err := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	snapshot, _, err := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	if !testing.expect_value(t, err.code, domain.Error_Code.None) do return
 	domain.fleet_settings_destroy(snapshot)
 	auth := contracts.Auth_Context{kind=.Internal_User, user_id="u1"}
@@ -193,7 +193,7 @@ test_shared_fleet_excluded_claim_preserves_runtime_and_manual_claim_promotes :: 
 		inst := seed_instance(fx, chain, "shared_claimant", "agt_w", "br_1", "stopped")
 		testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, scope).code, domain.Error_Code.None)
 		s := agent.fleet_service(&log.service)
-		snapshot, _, e := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+		snapshot, _, e := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 		testing.expect_value(t, e.code, domain.Error_Code.None); domain.fleet_settings_destroy(snapshot)
 		// No fleet row: an explicit eligible claim remains the orchestration path.
 		task := publish_task(t, fx, chain, "shared_claim_task", brief=`{"goal":"g","acceptance":["a"],"assignee":"agt_w"}`)
@@ -217,14 +217,14 @@ shared_fleet_claim_policies :: proc(t: ^testing.T, log: ^Wake_Log) -> (domain.Fl
 		{profile_id="codex_work", provider="codex", enabled=true, state="ok"},
 	})
 	testing.expect_value(t, e.code, domain.Error_Code.None)
-	for r in ([]domain.Fleet_Runtime{{"claude","claude_live","claude-opus-5-5"}, {"codex","codex_work",""}}) {
+	for r in ([]domain.Fleet_Runtime{{"claude","claude_live","claude-opus-5-5", "", ""}, {"codex","codex_work","", "", ""}}) {
 		_, _ = iface.bridge_provider_status_upsert(log.service.providers, {bridge_id="br_1", provider=r.provider, profile_id=r.provider_profile, state="present"})
 		_, _ = iface.bridge_provider_setting_upsert(log.service.providers, {bridge_id="br_1", provider=r.provider, profile_id=r.provider_profile, enabled=true})
 	}
 	p, m := resolve_launch_model(&log.service, "br_1", "codex", "", "codex_work")
 	testing.expect(t, p == "codex" && m != "", "recorded Codex profile has an available catalog model")
 	delete(p)
-	return {"claude","claude_live","claude-opus-5-5"}, {"codex","codex_work",m}
+	return {"claude","claude_live","claude-opus-5-5", "", ""}, {"codex","codex_work",m, "", ""}
 }
 
 shared_fleet_expect_recorded_runtime :: proc(t: ^testing.T, fx: ^Fixture, chain: domain.Task_Chain, task: domain.Task, lease: domain.Task_Lease, inst: domain.Agent_Instance, actual: domain.Fleet_Runtime, pack_json: string = "") {
@@ -361,7 +361,7 @@ test_shared_fleet_unavailable_policy_preserves_structural_diagnosis :: proc(t: ^
 	seed_fleet(fx, chain, "agt_w", bridge_id="br_1")
 	seed_bridge(fx, "br_2"); seed_directory(fx, chain, "other_workspace", "br_2")
 	s := agent.fleet_service(&log.service)
-	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
 	domain.fleet_settings_destroy(snapshot)
 	_, _ = iface.bridge_provider_setting_upsert(log.service.providers, {bridge_id="br_1",provider="claude",enabled=false})
@@ -415,7 +415,7 @@ test_fleet_runtime_inline_legacy_instance_records_actual_runtime :: proc(t: ^tes
 	inst, _, _ = iface.agent_save_instance(&fx.agents, inst)
 	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
 	s := agent.fleet_service(&log.service)
-	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	snapshot, _, se := fleet.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
 	domain.fleet_settings_destroy(snapshot)
 	wake_log_reset(log)

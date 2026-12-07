@@ -125,7 +125,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 	// start_begin, which resolves the same agent.launch_selection. Lease
 	// history, runtime facets and the bridge command therefore agree, and a
 	// lease never rewrites the instance.
-	selection := domain.Fleet_Runtime{strings.clone(inst.provider), strings.clone(inst.provider_profile), strings.clone(inst.model)}
+	selection := domain.fleet_runtime_clone(domain.fleet_runtime_of_instance(inst))
 	launches := req.delivery != domain.LEASE_DELIVERY_INLINE && fact.state != .Alive
 	if svc.agent_service != nil && launches {
 		domain.fleet_runtime_destroy(selection)
@@ -192,6 +192,8 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		provider_profile = strings.clone(domain.profile_effective_id(provider, selection.provider_profile), context.temp_allocator),
 		provider = strings.clone(provider, context.temp_allocator),
 		model = strings.clone(model, context.temp_allocator),
+		provider_group_id = strings.clone(inst.provider_group_id, context.temp_allocator),
+		provider_group_strategy = strings.clone(inst.provider_group_strategy, context.temp_allocator),
 		granted_at = now,
 		confirmed_at = now if req.delivery == domain.LEASE_DELIVERY_INLINE else "",
 		phase = domain.LEASE_PHASE_ACTIVE,

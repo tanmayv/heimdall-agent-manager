@@ -194,6 +194,8 @@ bot_repo_scan_bot_placement_candidate :: proc(stmt: sqlite3_stmt) -> domain.Bot_
 	value.provider = column_text(stmt, 2)
 	value.model = column_text(stmt, 3)
 	value.tier, _ = domain.bot_placement_tier_from_text(column_text_unowned(stmt, 4))
+	value.provider_group_id = column_text(stmt, 5)
+	value.provider_group_strategy = column_text(stmt, 6)
 	return value
 }
 
@@ -529,7 +531,7 @@ placement_list_sqlite :: proc(ctx: rawptr, bot_id: string) -> ([]domain.Bot_Plac
 	conn := bot_repo_conn(ctx)
 	return bot_repo_list_bot_placement_candidate(
 		conn,
-		`SELECT position, bridge_id, provider, model, tier FROM bot_placement_candidates WHERE bot_id = ? ORDER BY position;`,
+		`SELECT position, bridge_id, provider, model, tier, provider_group_id, provider_group_strategy FROM bot_placement_candidates WHERE bot_id = ? ORDER BY position;`,
 		{bot_id},
 	)
 }
@@ -1113,7 +1115,7 @@ placement_replace_sqlite :: proc(
 	for row in rows {
 		_, err := bot_repo_write(
 			conn,
-			"INSERT INTO bot_placement_candidates (bot_id, position, bridge_id, provider, model, tier) VALUES (?, ?, ?, ?, ?, ?);",
+			"INSERT INTO bot_placement_candidates (bot_id, position, bridge_id, provider, model, tier, provider_group_id, provider_group_strategy) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
 			{
 				bot_id,
 				fmt.tprintf("%d", row.position),
@@ -1121,6 +1123,8 @@ placement_replace_sqlite :: proc(
 				row.provider,
 				row.model,
 				domain.bot_placement_tier_text(row.tier),
+				row.provider_group_id,
+				domain.provider_group_strategy_normalize(row.provider_group_strategy),
 			},
 		)
 		if err.code != .None do return 0, err

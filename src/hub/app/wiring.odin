@@ -850,9 +850,12 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.provider_group_repo = sqlite.new_provider_group_repository(&graph.sqlite_provider_groups, &graph.db)
 	graph.provider_groups = providergroup.new_service(&graph.provider_group_repo, &graph.placement, &graph.clock, &graph.ids)
 	graph.agents.provider_groups = &graph.provider_groups
+	graph.fleet.settings.groups = &graph.provider_groups
+	graph.actions.groups = &graph.provider_groups
+	graph.action_router.groups = &graph.provider_groups
 	// A healthy discovery of a provider profile clears its auth cooldowns (REQ-DET-5).
 	graph.providers.health = {ctx = &graph.provider_groups, healthy = provider_group_discovery_healthy}
-	graph.bots = bots_service.Bots_Service{channel_vault_directory=&graph.vault_directory_repo, channel_vault_exchange={ctx=&graph.bridge_runtime_registry, run=exchange_channel_vault}, placement=&graph.placement,ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
+	graph.bots = bots_service.Bots_Service{channel_vault_directory=&graph.vault_directory_repo, channel_vault_exchange={ctx=&graph.bridge_runtime_registry, run=exchange_channel_vault}, placement=&graph.placement, groups = &graph.provider_groups, ui_origin = config.ui_origin, repo = &graph.bot_repo, uow_factory = &graph.uow_factory, event_bus = &graph.event_bus, experiments = &graph.experiment_repo, entitlements = billing_service.entitlement_lookup(&graph.billing), agents = &graph.agents, providers = &graph.providers, bridges = &graph.repos.bridges, registry = &graph.bridge_runtime_registry, command_sink = &graph.bot_command_sink, adapter = nil, clock = &graph.clock, ids = &graph.ids, timers = config.bot_timers}
 	graph.agents.runtime_policy = {ctx=&graph.bots, check=bots_service.check_web_runtime_policy}
 	graph.bots.canonical_telegram = config.canonical_telegram
 	graph.bots.canonical_whatsapp_owner = config.canonical_whatsapp_owner
@@ -1795,7 +1798,12 @@ action_agent_find :: proc(ctx:rawptr,owner,agent_id,project_id,prefer_instance:s
  chosen:domain.Agent_Instance
  found:=false
  for inst in rows {
-  if string(inst.project_id)!=project_id || (c.provider!=placement.ANY && inst.provider!=c.provider) || (c.model!=placement.ANY && inst.model!=c.model && inst.model!=c.resolved_model) do continue
+  if string(inst.project_id)!=project_id do continue
+  // A Provider Group candidate reuses an instance of the same group, whatever
+  // entry it runs now; a plain one an instance of that provider and model.
+  if c.provider_group_id!="" {
+   if inst.provider_group_id!=c.provider_group_id do continue
+  } else if inst.provider_group_id!="" || (c.provider!=placement.ANY && inst.provider!=c.provider) || (c.model!=placement.ANY && inst.model!=c.model && inst.model!=c.resolved_model) do continue
   if !found || inst.created_at>chosen.created_at || (inst.created_at==chosen.created_at && inst.agent_instance_id>chosen.agent_instance_id) {
    chosen=inst; found=true
   }
@@ -1810,7 +1818,7 @@ action_agent_create :: proc(ctx:rawptr,owner,agent_id,project_id:string,c:placem
  graph:=(^App_Graph)(ctx)
  context.allocator=context.temp_allocator
  inst,ok,err:=agent_service.create_instance_stopped(&graph.agents,{kind=.Internal_User,user_id=owner},
-  {fleet_scope="excluded",agent_id=agent_id,project_id=domain.Project_ID(project_id),bridge_id=c.bridge_id,provider=c.provider,provider_profile=c.provider_profile,model=c.model})
+  {fleet_scope="excluded",agent_id=agent_id,project_id=domain.Project_ID(project_id),bridge_id=c.bridge_id,provider=c.provider,provider_profile=c.provider_profile,model=c.model,provider_group_id=c.provider_group_id,provider_group_strategy=c.provider_group_strategy})
  if !ok {
   if err.code==.None do err=domain.domain_error(.Internal_Error,"instance creation refused")
   return "","",err

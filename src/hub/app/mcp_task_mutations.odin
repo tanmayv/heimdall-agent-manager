@@ -110,7 +110,7 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 	if managed && input.has_runtime do return "fleet_runtime_managed"
 	if !managed {
 		if input.provider=="" || input.model=="" do return "placement_configuration_required"
-		runtime={input.provider,input.provider_profile,input.model}
+		runtime={input.provider,input.provider_profile,input.model, "", ""}
 	}
 	if !mcp_runtime_launchable(g,owner,input.agent_id,b.bridge_id,runtime) do return "provider_unavailable"
 	settings:=agent.fleet_service(g.taskchains.agent_service)
@@ -184,7 +184,7 @@ mcp_task_target :: proc(g:^App_Graph,owner:domain.User_ID,chain:domain.Task_Chai
 		provider,model:=tc.fleet_model_on_bridge(row,bridge_id)
 		profile:=tc.fleet_profile_on_bridge(row,bridge_id)
 		if !explicit || provider=="" || model=="" do return "placement_configuration_required"
-		if !mcp_runtime_launchable(g,owner,agent_id,bridge_id,{provider,profile,model}) do return "provider_unavailable"
+		if !mcp_runtime_launchable(g,owner,agent_id,bridge_id,{provider,profile,model, "", ""}) do return "provider_unavailable"
 		return ""
 	}
 	return "placement_configuration_required"

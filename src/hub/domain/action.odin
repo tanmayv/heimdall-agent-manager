@@ -35,6 +35,9 @@ Action :: struct {
 Action_Target_Rule :: struct {
 	position: int,
 	bridge_id, provider, model: string,
+	// REQ-PG-5: set, the rule places on the Provider Group's entries
+	// (provider/model are then ignored); "" keeps provider/model.
+	provider_group_id, provider_group_strategy: string,
 }
 Action_Trigger :: struct {
 	trigger_id:             string,
@@ -154,6 +157,7 @@ action_runs_destroy :: proc(rows: []Action_Run) {
 action_rules_destroy :: proc(rows: []Action_Target_Rule) {
 	for row in rows {
 		delete(row.bridge_id); delete(row.provider); delete(row.model)
+		delete(row.provider_group_id); delete(row.provider_group_strategy)
 	}
 	delete(rows)
 }

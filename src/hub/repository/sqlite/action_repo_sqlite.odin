@@ -209,6 +209,8 @@ actions_rule_read :: proc(stmt: sqlite3_stmt) -> domain.Action_Target_Rule {
 		bridge_id = string(column_text(stmt,1)),
 		provider = string(column_text(stmt,2)),
 		model = string(column_text(stmt,3)),
+		provider_group_id = string(column_text(stmt,4)),
+		provider_group_strategy = string(column_text(stmt,5)),
 	}
 }
 
@@ -328,7 +330,7 @@ actions_list :: proc(ctx: rawptr, owner: domain.User_ID) -> ([]domain.Action, do
 	return actions_action_query(ctx,ACTIONS_SQL_LIST,{string(owner)})
 }
 
-ACTIONS_SQL_RULES_LIST :: "SELECT position,bridge_id,provider,model FROM action_target_rules WHERE action_id=?1 ORDER BY position;"
+ACTIONS_SQL_RULES_LIST :: "SELECT position,bridge_id,provider,model,provider_group_id,provider_group_strategy FROM action_target_rules WHERE action_id=?1 ORDER BY position;"
 
 actions_rules_list :: proc(ctx: rawptr, id: domain.Action_ID) -> ([]domain.Action_Target_Rule, domain.Domain_Error) {
 	guard := tx_repository_enter()
@@ -443,7 +445,7 @@ actions_rules_replace :: proc(ctx: rawptr, id: domain.Action_ID, rows: []domain.
 	_, err := actions_write(ctx, "DELETE FROM action_target_rules WHERE action_id=?1;", {string(id)})
 	if err.code != .None do return err
 	for row in rows {
-		_, err = actions_write(ctx, "INSERT INTO action_target_rules(action_id,position,bridge_id,provider,model) VALUES(?1,?2,?3,?4,?5);", {string(id),fmt.tprintf("%d",row.position),row.bridge_id,row.provider,row.model})
+		_, err = actions_write(ctx, "INSERT INTO action_target_rules(action_id,position,bridge_id,provider,model,provider_group_id,provider_group_strategy) VALUES(?1,?2,?3,?4,?5,?6,?7);", {string(id),fmt.tprintf("%d",row.position),row.bridge_id,row.provider,row.model,row.provider_group_id,domain.provider_group_strategy_normalize(row.provider_group_strategy)})
 		if err.code != .None do return err
 	}
 	if !exec(conn, "RELEASE action_rules_replace;") do return domain.domain_error(.Internal_Error, "could not finish rules replace")
@@ -507,7 +509,7 @@ actions_runs_prune :: proc(ctx: rawptr, id: domain.Action_ID, keep: int, cutoff:
 }
 
 // Owner predicates are applied in SQL; child rows never cross owner boundaries.
-ACTIONS_SQL_RULES_OWNER :: "SELECT r.position,r.bridge_id,r.provider,r.model,r.action_id FROM action_target_rules r JOIN actions a ON a.action_id=r.action_id WHERE a.owner_user_id=?1 ORDER BY r.action_id,r.position;"
+ACTIONS_SQL_RULES_OWNER :: "SELECT r.position,r.bridge_id,r.provider,r.model,r.provider_group_id,r.provider_group_strategy,r.action_id FROM action_target_rules r JOIN actions a ON a.action_id=r.action_id WHERE a.owner_user_id=?1 ORDER BY r.action_id,r.position;"
 actions_rules_for_owner :: proc(ctx:rawptr,owner:string)->([]iface.Action_Rule_Row,domain.Domain_Error) {
  guard:=tx_repository_enter(); defer tx_repository_leave(guard)
  stmt,err:=actions_prepare(ctx,ACTIONS_SQL_RULES_OWNER,{owner})
@@ -518,11 +520,11 @@ actions_rules_for_owner :: proc(ctx:rawptr,owner:string)->([]iface.Action_Rule_R
   rc:=sqlite3_step(stmt)
   if rc==SQLITE_DONE do return rows[:],{}
   if rc!=SQLITE_ROW {
-   for row in rows {delete(row.action_id);delete(row.rule.bridge_id);delete(row.rule.provider);delete(row.rule.model)}
+   for row in rows {delete(row.action_id);delete(row.rule.bridge_id);delete(row.rule.provider);delete(row.rule.model);delete(row.rule.provider_group_id);delete(row.rule.provider_group_strategy)}
    delete(rows)
    return nil,domain.domain_error(.Internal_Error,"could not load action rules")
   }
-  append(&rows,iface.Action_Rule_Row{column_text(stmt,4),actions_rule_read(stmt)})
+  append(&rows,iface.Action_Rule_Row{column_text(stmt,6),actions_rule_read(stmt)})
  }
 }
 ACTIONS_SQL_TRIGGERS_OWNER :: "SELECT t.trigger_id,t.action_id,t.owner_user_id,t.kind,t.config,t.event_type,t.subject_filter,t.match_key,t.data_filter,t.enabled,t.rev,t.created_at,t.updated_at,t.delay_s,t.aggregate FROM action_triggers t JOIN actions a ON a.action_id=t.action_id WHERE a.owner_user_id=?1 ORDER BY t.action_id,t.created_at,t.trigger_id;"

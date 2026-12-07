@@ -22,7 +22,7 @@ test_shared_fleet_effective_display_and_staffing_only_write :: proc(t: ^testing.
 	as := agent.new_agent_service(&f.agents, &br, &f.clock, &f.ids)
 	as.taskchains = &f.repo
 	f.svc.agent_service = &as
-	snapshot, changed, e := iface.fleet_settings_save(&br, "owner", "fleet_bridge", {default_runtime={"shared","shared-profile","default-model"}, overrides={{"agt_worker", {"override","override-profile","override-model"}}}})
+	snapshot, changed, e := iface.fleet_settings_save(&br, "owner", "fleet_bridge", {default_runtime={"shared","shared-profile","default-model", "", ""}, overrides={{"agt_worker", {"override","override-profile","override-model", "", ""}}}})
 	if !testing.expect(t, changed && e.code == .None, e.message) do return
 	defer domain.fleet_settings_destroy(snapshot)
 	effective := effective_placement(&f.svc, f.chain, row)
@@ -116,7 +116,7 @@ test_shared_fleet_audit_runtime_does_not_block_staffing :: proc(t: ^testing.T) {
 	legacy := domain.Task_Chain_Fleet{task_chain_id=f.chain.chain_id, agent_id="agt_worker", capacity=1, idle_ttl_seconds=600, provider="claude", provider_profile="retired-profile", model="retired", bridge_id="plain", bridge_models_json=`{"managed":{"provider":"claude","model":"retired"}}`, created_at="now", updated_at="now"}
 	_, uerr := iface.taskchain_upsert_fleet(&f.repo, legacy)
 	testing.expect_value(t, uerr.code, domain.Error_Code.None)
-	_, saved, serr := iface.fleet_settings_save(&br, "owner", "managed", {default_runtime={"claude","claude","claude-opus-5-5"}})
+	_, saved, serr := iface.fleet_settings_save(&br, "owner", "managed", {default_runtime={"claude","claude","claude-opus-5-5", "", ""}})
 	if !testing.expect(t, saved && serr.code == .None) do return
 	f.svc.agent_service = &as
 	bridge := "managed"

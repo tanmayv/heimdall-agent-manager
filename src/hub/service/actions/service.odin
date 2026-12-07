@@ -12,6 +12,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
 import placement "odin_test:hub/service/placement"
+import providergroup "odin_test:hub/service/providergroup"
 
 DEFAULT_MAX_PER_OWNER :: 1000
 Schedule_Support_Port :: struct { ctx: rawptr, get: proc(ctx: rawptr) -> int }
@@ -25,13 +26,17 @@ Service :: struct {
 	factory: ^iface.Unit_Of_Work_Factory,
 	repos: ^iface.Repositories,
 	placement: ^placement.Service,
+	// groups resolves target rules that name a Provider Group (REQ-PG-5);
+	// nil refuses them.
+	groups: ^providergroup.Service,
 	experiments: ^iface.Experiment_Repository,
 	support: Schedule_Support_Port,
 	clock: ^platform.Clock,
 	ids: ^platform.ID_Generator,
 	target_kinds: []string,
 }
-Rule_Input :: struct { bridge_id, provider, model: string }
+// provider_group_id set: the rule places on the Provider Group's entries.
+Rule_Input :: struct { bridge_id, provider, model: string, provider_group_id, provider_group_strategy: string }
 Target_Input :: struct {
 	kind, agent_id, project_id, instance_id, bot_id, instance_strategy, selector: string,
 	rules: []Rule_Input,
@@ -102,7 +107,7 @@ list :: proc(s: ^Service, owner: string) -> ([]Action_View, domain.Domain_Error)
  }
  rules,rules_err:=repo.rules_for_owner(repo.ctx,owner)
  defer {
-  for row in rules {delete(row.action_id);delete(row.rule.bridge_id);delete(row.rule.provider);delete(row.rule.model)}
+  for row in rules {delete(row.action_id);delete(row.rule.bridge_id);delete(row.rule.provider);delete(row.rule.model);delete(row.rule.provider_group_id);delete(row.rule.provider_group_strategy)}
   delete(rules)
  }
  if rules_err.code!=.None do return nil,rules_err
@@ -161,7 +166,8 @@ validate_target :: proc(s: ^Service, repos: ^iface.Repositories, owner: string, 
 		_, exists := placement.selector_find(s.placement, selector)
 		if !exists do return detail_error("unknown_selector")
 		rules := make([]placement.Rule, len(target.rules))
-		for rule, i in target.rules do rules[i] = {position=i, bridge_id=rule.bridge_id, provider=rule.provider, model=rule.model}
+		for rule, i in target.rules do rules[i] = {position=i, bridge_id=rule.bridge_id, provider=rule.provider, model=rule.model, provider_group_id=strings.trim_space(rule.provider_group_id), provider_group_strategy=rule.provider_group_strategy}
+		if e := validate_group_rules(s.groups, owner, rules); e.code != .None do return e
 		if e := placement.validate_rules(s.placement, owner, rules, domain.ACTION_MAX_RULES); e.code != .None {
 			if e.code == .Validation_Failed do return detail_error(e.message)
 			if e.code == .Not_Found {
@@ -305,7 +311,7 @@ write_action :: proc(s: ^Service, owner, action_id: string, in_: Action_Input, c
 		apply_target(&v.action, target)
 		domain.action_rules_destroy(v.rules)
 		v.rules = make([]domain.Action_Target_Rule, len(target.rules))
-		for rule, i in target.rules do v.rules[i] = {position=i, bridge_id=strings.clone(rule.bridge_id), provider=strings.clone(rule.provider), model=strings.clone(rule.model)}
+		for rule, i in target.rules do v.rules[i] = {position=i, bridge_id=strings.clone(rule.bridge_id), provider=strings.clone(rule.provider), model=strings.clone(rule.model), provider_group_id=strings.clone(strings.trim_space(rule.provider_group_id)), provider_group_strategy=strings.clone(domain.provider_group_strategy_normalize(rule.provider_group_strategy))}
 	}
 	replace_string(&v.action.updated_at, platform.clock_now(s.clock))
 	// Validate all trigger replacements before writing any rows. Rollback also
@@ -540,4 +546,14 @@ filter_test :: proc(s:^Service,input:contracts.Action_Filter_Test_Request)->cont
  }
  matched,nodes:=filter_evaluate(tree,envelope,true,context.temp_allocator)
  return {valid=true,matched=matched,nodes=nodes}
+}
+
+// validate_group_rules checks the target rules that name a Provider Group: a
+// known strategy and a group of the owner (providergroup.expand_rules).
+validate_group_rules :: proc(groups: ^providergroup.Service, owner: string, rules: []placement.Rule) -> domain.Domain_Error {
+	for r in rules do if r.provider_group_id != "" && r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
+		return domain.domain_error(.Unprocessable_Entity, "unknown provider group strategy", `{"code":"provider_group_invalid_strategy"}`)
+	}
+	_, err := providergroup.expand_rules(groups, owner, rules)
+	return err
 }

@@ -6,6 +6,11 @@ Fleet_Runtime :: struct {
 	provider: string `json:"provider"`,
 	provider_profile: string `json:"provider_profile"`,
 	model: string `json:"model"`,
+	// A Provider Group (REQ-PG-5): "" keeps the plain provider/profile/model
+	// (the inline 1-entry group). With a group, provider/profile/model hold its
+	// representative entry: the first one launchable on the bridge.
+	provider_group_id: string `json:"provider_group_id,omitempty"`,
+	provider_group_strategy: string `json:"provider_group_strategy,omitempty"`,
 }
 Fleet_Agent_Override :: struct {
 	agent_id: string `json:"agent_id"`,

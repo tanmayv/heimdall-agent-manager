@@ -1,6 +1,7 @@
 package bots
 
 import placement "odin_test:hub/service/placement"
+import providergroup "odin_test:hub/service/providergroup"
 
 import "core:encoding/json"
 import "core:sync"
@@ -17,6 +18,9 @@ import channel "odin_test:hub/service/channel"
 import content "odin_test:hub/service/content"
 
 Bots_Service :: struct {
+	// groups expands placement candidates that name a Provider Group (REQ-PG-5);
+	// nil refuses them.
+	groups: ^providergroup.Service,
 	channel_vault_directory: ^iface.Vault_Directory_Repository,
 	channel_vault_exchange: Channel_Vault_Exchange,
 	canonical_telegram: bool,

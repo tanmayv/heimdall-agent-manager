@@ -41,7 +41,7 @@ actions_round_trip :: proc(t: ^testing.T, repo: iface.Action_Repository, conn: ^
 	all, list_err := repo.list(repo.ctx,"owner")
 	defer {for &v in all do domain.action_destroy(&v); delete(all)}
 	testing.expect(t,list_err.code == .None && len(all)==1)
-	testing.expect_value(t,repo.rules_replace(repo.ctx,"act_a",{{0,"*","*","*"}}).code,domain.Error_Code.None)
+	testing.expect_value(t,repo.rules_replace(repo.ctx,"act_a",{{0,"*","*","*", "", ""}}).code,domain.Error_Code.None)
 	rules, rules_err := repo.rules_list(repo.ctx,"act_a")
 	defer domain.action_rules_destroy(rules)
 	testing.expect(t,rules_err.code == .None && len(rules)==1 && rules[0].model=="*")

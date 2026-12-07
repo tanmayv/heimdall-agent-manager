@@ -51,7 +51,7 @@ test_ensure_running_keeps_live_and_starts_stopped :: proc(t: ^testing.T) { start
 // it with its own provider, profile, model and transport, not the bridge's
 // Fleet default. Only applying Fleet settings changes the instance.
 lifecycle_restart_keeps_runtime_scenario :: proc(t: ^testing.T, h: ^Start_Test) {
-	saved, did_save, save_err := iface.fleet_settings_save(&h.br, "owner", "brg", {default_runtime = {"claude", "claude", "claude-sonnet-5-5"}})
+	saved, did_save, save_err := iface.fleet_settings_save(&h.br, "owner", "brg", {default_runtime = {"claude", "claude", "claude-sonnet-5-5", "", ""}})
 	if !testing.expect(t, did_save, save_err.message) do return
 	domain.fleet_settings_destroy(saved)
 	row := start_test_row(t, h)

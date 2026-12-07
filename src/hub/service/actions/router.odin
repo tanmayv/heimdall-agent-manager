@@ -16,6 +16,7 @@ import platform "odin_test:hub/platform"
 import events "odin_test:hub/service/events"
 import delivery "odin_test:hub/service/delivery"
 import placement "odin_test:hub/service/placement"
+import providergroup "odin_test:hub/service/providergroup"
 import budget "odin_test:lib/budget"
 
 Effect :: struct {kind: string, plan: proc(r:^Router, action:domain.Action, run:domain.Action_Run, exclude:[]string) -> Plan}
@@ -80,6 +81,7 @@ Router :: struct {
  factory:^iface.Unit_Of_Work_Factory,
  experiments:^iface.Experiment_Repository,
  placement:^placement.Service,
+ groups:^providergroup.Service, // expands Provider Group target rules; nil refuses them
  agents:Agent_Port,
  pipeline:Route_Port,
  support:Schedule_Support_Port,
@@ -189,7 +191,12 @@ prompt_plan_with_rules :: proc(r:^Router,action:domain.Action,run:domain.Action_
   if !committed || err.code!=.None do return {reason="delivery_failed"}
  }
  prules:=make([]placement.Rule,len(rules),context.temp_allocator)
- for rule,i in rules do prules[i]={position=rule.position,bridge_id=rule.bridge_id,provider=rule.provider,model=rule.model}
+ for rule,i in rules do prules[i]={position=rule.position,bridge_id=rule.bridge_id,provider=rule.provider,model=rule.model,provider_group_id=rule.provider_group_id,provider_group_strategy=rule.provider_group_strategy}
+ // A Provider Group rule places on its entries; the instance it creates
+ // launches from the group (REQ-PG-5).
+ expanded,group_err:=providergroup.expand_rules(r.groups,string(owner),prules)
+ if group_err.code!=.None do return {reason="no_placement"}
+ prules=expanded
  selector:=action.placement_selector
  if selector=="" do selector="first"
  c,selected,_:=placement.select(r.placement,req,prules,selector)
@@ -206,7 +213,7 @@ prompt_plan_with_rules :: proc(r:^Router,action:domain.Action,run:domain.Action_
     _,why:=placement.bridge_eligible(r.placement,b,req)
     if found && e.code==.None && why==placement.REASON_OFFLINE {
      if !placement.bridge_has_feature(b,contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1) do return {reason="bridge_too_old"}
-     c={bridge_id=pinned,provider=rules[0].provider,model=rules[0].model,rule_position=rules[0].position}
+     c={bridge_id=pinned,provider=prules[0].provider,model=prules[0].model,rule_position=prules[0].position,provider_group_id=prules[0].provider_group_id,provider_group_strategy=prules[0].provider_group_strategy}
      id,conversation,exists:=r.agents.find(r.agents.ctx,owner,string(action.target_agent_id),string(action.target_project_id),string(action.last_spawned_instance_id),c)
      if exists do return {ok=true,bridge_id=strings.clone(pinned,context.temp_allocator),instance_id=id,conversation_id=conversation,rule_position=c.rule_position}
      return {reason="no_placement"}

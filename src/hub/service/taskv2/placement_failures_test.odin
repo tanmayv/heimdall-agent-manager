@@ -330,7 +330,7 @@ test_placement_names_stale_pinned_instance_runtime :: proc(t: ^testing.T) {
 	testing.expect_value(t, iface.fleet_scope_set(&fx.bridges, inst, "chain").code, domain.Error_Code.None)
 	// The Fleet placement is launchable and differs from the pinned runtime.
 	s := agent.fleet_service(&log.service)
-	snapshot, _, se := fleet_settings.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	snapshot, _, se := fleet_settings.save(&s, "u1", "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	if !testing.expect_value(t, se.code, domain.Error_Code.None) do return
 	domain.fleet_settings_destroy(snapshot)
 	wake_log_reset(log)

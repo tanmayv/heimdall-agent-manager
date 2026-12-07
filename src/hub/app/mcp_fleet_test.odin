@@ -165,7 +165,7 @@ mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,he
 	current,stillheld,_:=iface.taskchain_get_lease_by_holder(&g.repos.taskchains,i.agent_instance_id)
 	testing.expect(t,stillheld && current.lease_id==before.lease_id && current.attempt_no==before.attempt_no)
 	// The native service recognizes the MCP request without a second receipt or restart.
-	copy,accepted,ce:=fleet.apply(&g.fleet,mcp.control_auth(view.owner),b.bridge_id,{request_id="fleet_mcp",default_runtime={"claude","claude",model}})
+	copy,accepted,ce:=fleet.apply(&g.fleet,mcp.control_auth(view.owner),b.bridge_id,{request_id="fleet_mcp",default_runtime={"claude","claude",model, "", ""}})
 	testing.expect(t,accepted && ce.code==.None && copy.application.application_id==string(app_id) && len(sink.commands)==1)
 	domain.fleet_application_record_destroy(&copy)
 	// A live managed instance that no earlier Apply targets. Apply only touches
@@ -176,7 +176,7 @@ mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,he
 	_,_,_=iface.agent_save_instance(&g.repos.agents,{agent_instance_id="inst_fleet_guarded",owner_user_id=domain.User_ID(view.owner),agent_id=i.agent_id,bridge_id=b.bridge_id,project_id="proj_fleet",project_path="/workspace",provider=i.provider,provider_profile=i.provider_profile,model=i.model,runtime_status="running",startup_status="ready"})
 	fresh,_,_:=iface.agent_get_instance(&g.repos.agents,"inst_fleet_guarded");_=iface.fleet_scope_set(&g.repos.bridges,fresh,"chain")
 	// Cancellation after settings acceptance prevents NEW native target work.
-	cancel_args:=mcp.Fleet_Arguments{bridge_id=b.bridge_id,draft={request_id="fleet_cancel",expected_revision=1,default_runtime={"claude","claude",next_model}}}
+	cancel_args:=mcp.Fleet_Arguments{bridge_id=b.bridge_id,draft={request_id="fleet_cancel",expected_revision=1,default_runtime={"claude","claude",next_model, "", ""}}}
 	calls:=0;text,code:=mcp_fleet_call(g,raw,view,"fleet.apply",cancel_args,&calls,mcp_fleet_cancel_after_save)
 	cancelled:domain.Fleet_Application
 	json.unmarshal_string(text,&cancelled,.JSON,context.temp_allocator)
@@ -185,7 +185,7 @@ mcp_fleet_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,he
 	// Revoke while the native project preflight is waiting. Its final acceptance
 	// guard must prevent the stop; no raw credential may be persisted for recovery.
 	sink.revoke=true
-	revoke_args:=cancel_args;revoke_args.draft={request_id="fleet_revoke",expected_revision=2,default_runtime={"claude","claude",model}}
+	revoke_args:=cancel_args;revoke_args.draft={request_id="fleet_revoke",expected_revision=2,default_runtime={"claude","claude",model, "", ""}}
 	text,code=mcp_fleet_call(g,raw,view,"fleet.apply",revoke_args,nil,nil)
 	revoked:domain.Fleet_Application;json.unmarshal_string(text,&revoked,.JSON,context.temp_allocator)
 	testing.expect(t,code=="" && revoked.settings_saved && len(sink.commands)==1,"revocation in preflight refuses native acceptance")

@@ -17,11 +17,17 @@ Rule :: struct {
 	position:                   int,
 	bridge_id, provider, model: string,
 	tier:                       Tier,
+	// A rule expanded from a Provider Group (providergroup.expand_rules): the
+	// matched candidate carries the group, so the instance it creates launches
+	// from that group (REQ-PG-5).
+	provider_group_id, provider_group_strategy: string,
 }
 Candidate :: struct {
 	bridge_id, provider, provider_profile, model, resolved_model, bridge_created_at: string,
 	provider_order, model_order, rule_position:                                      int,
 	tier:                                                                            Tier,
+	// Set when the matched rule came from a Provider Group (Rule); borrowed.
+	provider_group_id, provider_group_strategy:                                      string,
 }
 Requirements :: struct {
 	owner, agent_id: string,
@@ -65,11 +71,14 @@ candidate_clone :: proc(c: Candidate, allocator: mem.Allocator) -> Candidate {
 	out.model = strings.clone(c.model, allocator)
 	out.resolved_model = strings.clone(c.resolved_model, allocator)
 	out.bridge_created_at = strings.clone(c.bridge_created_at, allocator)
+	out.provider_group_id = strings.clone(c.provider_group_id, allocator)
+	out.provider_group_strategy = strings.clone(c.provider_group_strategy, allocator)
 	return out
 }
 candidate_destroy :: proc(c: Candidate, allocator: mem.Allocator) {
 	delete(c.bridge_id, allocator); delete(c.provider, allocator); delete(c.provider_profile, allocator)
 	delete(c.model, allocator); delete(c.resolved_model, allocator); delete(c.bridge_created_at, allocator)
+	delete(c.provider_group_id, allocator); delete(c.provider_group_strategy, allocator)
 }
 candidates_destroy :: proc(rows: []Candidate, allocator: mem.Allocator) {
 	for c in rows do candidate_destroy(c, allocator)
@@ -162,7 +171,9 @@ match :: proc(rules: []Rule, all: []Candidate, allocator: mem.Allocator) -> []Ca
 		wildcard := false
 		for r in rules {
 			if rule_matches(r, c) {
-				next.tier = r.tier; next.rule_position = r.position; wildcard = r.model == ANY; allowed = true; break
+				next.tier = r.tier; next.rule_position = r.position; wildcard = r.model == ANY; allowed = true
+				next.provider_group_id, next.provider_group_strategy = r.provider_group_id, r.provider_group_strategy
+				break
 			}
 		}
 		if !allowed do continue
@@ -194,8 +205,9 @@ validate_rules :: proc(s: ^Service, owner: string, rules: []Rule, max: int) -> d
 	if len(rules) > max do return detail_error("too_many_candidates")
 	// Shape checks precede repository reads.
 	for r, i in rules {
-		if r.provider == ANY && r.model != ANY do return detail_error("model_requires_provider")
-		for prev in rules[:i] do if prev.bridge_id == r.bridge_id && prev.provider == r.provider && prev.model == r.model do return detail_error("duplicate_candidate")
+		// A Provider Group rule names its providers through the group's entries.
+		if r.provider_group_id == "" && r.provider == ANY && r.model != ANY do return detail_error("model_requires_provider")
+		for prev in rules[:i] do if prev.bridge_id == r.bridge_id && prev.provider == r.provider && prev.model == r.model && prev.provider_group_id == r.provider_group_id do return detail_error("duplicate_candidate")
 	}
 	for r in rules {
 		if r.bridge_id != ANY {
@@ -204,7 +216,7 @@ validate_rules :: proc(s: ^Service, owner: string, rules: []Rule, max: int) -> d
 			if e.code != .None do return e
 			if !found || string(b.owner_user_id) != owner do return detail_error("unknown_bridge")
 		}
-		if r.provider != ANY {
+		if r.provider != ANY && r.provider_group_id == "" {
 			p, found, e := iface.provider_catalog_get(s.providers.repo, r.provider)
 			defer domain.provider_catalog_entry_destroy(p)
 			if e.code != .None do return e

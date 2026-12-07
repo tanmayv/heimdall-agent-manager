@@ -16,6 +16,7 @@ import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import provider_service "odin_test:hub/service/provider"
 import providergroup "odin_test:hub/service/providergroup"
+import fleet_settings "odin_test:hub/service/fleet_settings"
 import ownership "odin_test:hub/service/ownership"
 import project_service "odin_test:hub/service/project"
 import events "odin_test:hub/service/events"
@@ -221,6 +222,11 @@ Create_Instance_Input :: struct {
 	chain_id: string,
 	display_name: string,
 	member_role: string,
+	// A Provider Group to launch from (REQ-PG-5; "" = provider/model inline).
+	// provider/model may be empty with a group: its representative entry is
+	// stored until the first launch selects one.
+	provider_group_id: string,
+	provider_group_strategy: string,
 }
 
 // run_fenced: send the run-scoped `cmd_task_stop_<run>_<id>` command whose Bridge
@@ -425,10 +431,16 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
  if eligible,reason:=placement.bridge_eligible(&ps,bridge,{owner=string(owner)}); !eligible do return {},0,false,agent_placement_error(&ps,bridge,reason,"bridge is offline")
 	// A new managed instance takes the Fleet default (launch_runtime.odin).
 	if input.fleet_scope == "chain" {
-		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model})
+		runtime, e := new_instance_runtime(service, owner, input.chain_id, bridge.bridge_id, agent.agent_id, {input.provider, input.provider_profile, input.model, input.provider_group_id, input.provider_group_strategy})
 		if e.code != .None do return {}, 0, false, e
 		defer domain.fleet_runtime_destroy(runtime)
 		input.provider, input.provider_profile, input.model = strings.clone(runtime.provider, context.temp_allocator), strings.clone(runtime.provider_profile, context.temp_allocator), strings.clone(runtime.model, context.temp_allocator)
+		input.provider_group_id, input.provider_group_strategy = strings.clone(runtime.provider_group_id, context.temp_allocator), strings.clone(runtime.provider_group_strategy, context.temp_allocator)
+	} else if input.provider_group_id != "" {
+		s := fleet_service(service)
+		grouped, e := fleet_settings.group_runtime_resolve(&s, owner, bridge.bridge_id, agent.agent_id, {provider_group_id = input.provider_group_id, provider_group_strategy = input.provider_group_strategy})
+		if e.code != .None do return {}, 0, false, e
+		input.provider, input.provider_profile, input.model, input.provider_group_strategy = grouped.provider, grouped.provider_profile, grouped.model, grouped.provider_group_strategy
 	}
 	resolved, resolved_ok, resolved_err := resolve_provider_model(service, auth, agent.agent_id, bridge.bridge_id, Run_Request{provider = input.provider, model = input.model,provider_profile=input.provider_profile})
 	if !resolved_ok do return domain.Agent_Instance{}, 0, false, resolved_err
@@ -454,7 +466,7 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	conversation_id := platform.generate_id(service.ids, "chat_")
 	display_name := strings.trim_space(input.display_name)
 	if display_name == "" do display_name = default_title
-	instance := domain.Agent_Instance{runtime_transport=transport,agent_instance_id = instance_id, owner_user_id = owner, agent_id = agent.agent_id, bridge_id = bridge.bridge_id, display_name = display_name, provider = resolved.provider, provider_profile=domain.profile_effective_id(resolved.provider,input.provider_profile), model = resolved.model, project_id = input.project_id, project_path = project_path, chain_id = chain_id, conversation_id = conversation_id, runtime_status = "stopped", startup_status = "stopped", activity_status = "unknown", last_applied_seq = 0, run_count = 0, created_at = now, updated_at = now}
+	instance := domain.Agent_Instance{runtime_transport=transport,agent_instance_id = instance_id, owner_user_id = owner, agent_id = agent.agent_id, bridge_id = bridge.bridge_id, display_name = display_name, provider = resolved.provider, provider_profile=domain.profile_effective_id(resolved.provider,input.provider_profile), model = resolved.model, project_id = input.project_id, project_path = project_path, chain_id = chain_id, conversation_id = conversation_id, runtime_status = "stopped", startup_status = "stopped", activity_status = "unknown", last_applied_seq = 0, run_count = 0, created_at = now, updated_at = now, provider_group_id = input.provider_group_id, provider_group_strategy = domain.provider_group_strategy_normalize(input.provider_group_strategy)}
 	saved, saved_ok, save_err := iface.agent_save_instance(service.agents, instance)
 	if !saved_ok do return domain.Agent_Instance{}, 0, false, save_err
 	scope := input.fleet_scope

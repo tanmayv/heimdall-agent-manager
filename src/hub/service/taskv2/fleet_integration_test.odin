@@ -89,7 +89,7 @@ test_fleet_preview_revalidates_changed_running_targets :: proc(t: ^testing.T) {
 	defer fleet_probe_close(&p)
 	s, sok := fleet_test_service(t, fx, log, &p)
 	if !sok do return
-	preview, pe := fleet.preview(&s, {user_id="u1"}, "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	preview, pe := fleet.preview(&s, {user_id="u1"}, "br_1", {default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	testing.expect(t, pe.code==.None && preview.affected_instances==1 && len(p.commands)==0)
 	i.runtime_status="stopped"
 	_, _, _=iface.agent_save_instance(&fx.agents, i)

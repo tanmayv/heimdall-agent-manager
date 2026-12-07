@@ -2,6 +2,7 @@ package agent
 
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import providergroup "odin_test:hub/service/providergroup"
 
 // The one decision of which runtime an agent instance launches with (G7).
 //
@@ -32,7 +33,7 @@ new_instance_runtime :: proc(service: ^Agent_Service, owner: domain.User_ID, cha
 // would. The saved profile is returned as stored ("" is the provider's
 // default account). Caller owns the result (fleet_runtime_destroy).
 launch_selection :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> (domain.Fleet_Runtime, domain.Domain_Error) {
-	own := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+	own := domain.fleet_runtime_of_instance(inst)
 	if inst.provider != "" && inst.model != "" do return domain.fleet_runtime_clone(own), {}
 	managed, scope_err := iface.fleet_scope_get(service.bridges, inst)
 	if scope_err.code != .None do return {}, scope_err
@@ -50,6 +51,16 @@ launch_selection_launchable :: proc(service: ^Agent_Service, inst: domain.Agent_
 	if err.code != .None do return selection, err
 	ps := agent_placement(service)
 	_, ok, launch_err := agent_launchable(&ps, inst.agent_id, inst.bridge_id, selection.provider, selection.model, selection.provider_profile)
-	if !ok do return selection, launch_err
-	return selection, {}
+	if ok do return selection, {}
+	// A grouped instance is not pinned to its last entry: its next launch
+	// selects again, so it stays launchable while any entry of the group is.
+	if inst.provider_group_id != "" && service.provider_groups != nil {
+		ref := instance_group_ref(inst)
+		p, profile, model, gerr := providergroup.representative(service.provider_groups, string(inst.owner_user_id), inst.agent_id, inst.bridge_id, ref, context.temp_allocator)
+		if gerr.code == .None {
+			domain.fleet_runtime_destroy(selection)
+			return domain.fleet_runtime_clone({p, profile, model, inst.provider_group_id, inst.provider_group_strategy}), {}
+		}
+	}
+	return selection, launch_err
 }

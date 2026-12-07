@@ -85,7 +85,7 @@ observe_targets :: proc(s: ^Service, owner: domain.User_ID, bridge_id: string, s
 	facts := make(Fleet_Target_Facts, context.temp_allocator)
 	for inst in instances {
 		if inst.owner_user_id != owner || inst.bridge_id != bridge_id ||
-		   domain.fleet_runtime_equal({inst.provider, inst.provider_profile, inst.model}, fleet_desired_runtime(snapshot, inst.agent_id)) { continue }
+		   domain.fleet_runtime_equal(domain.fleet_runtime_of_instance(inst), fleet_desired_runtime(snapshot, inst.agent_id)) { continue }
 		fact := agent.agent_liveness(s.agents, inst, cache_only = nested)
 		if inst.stopped_by == "" && fact.state == .Alive && fact.ready {
 			facts[agent.agent_liveness_key(inst)] = .Live
@@ -110,7 +110,7 @@ select_targets :: proc(settings: ^fleet.Service, owner: domain.User_ID, bridge_i
 		if scope_err.code != .None do return nil, scope_err
 		if !included do continue
 		desired := fleet_desired_runtime(snapshot, inst.agent_id)
-		actual := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+		actual := domain.fleet_runtime_of_instance(inst)
 		if domain.fleet_runtime_equal(actual, desired) do continue
 		append(&targets, domain.Fleet_Application_Target{agent_instance_id=inst.agent_instance_id,agent_id=inst.agent_id,configuration_revision=inst.configuration_revision,run_count=inst.run_count,launch_epoch=inst.launch_epoch,project_id=string(inst.project_id),before=actual,desired=desired,state="pending"})
 	}
@@ -131,7 +131,7 @@ select_stopped_updates :: proc(settings: ^fleet.Service, owner: domain.User_ID, 
 		if scope_err.code != .None do return nil, scope_err
 		if !included do continue
 		desired := fleet_desired_runtime(snapshot, inst.agent_id)
-		actual := domain.Fleet_Runtime{inst.provider, inst.provider_profile, inst.model}
+		actual := domain.fleet_runtime_of_instance(inst)
 		if domain.fleet_runtime_equal(actual, desired) do continue
 		if settings.agents.reconfiguration_list != nil {
 			ops, list_err := iface.instance_reconfiguration_list(settings.agents, "", inst.agent_instance_id, true)
@@ -167,6 +167,8 @@ save_stopped_updates :: proc(settings: ^fleet.Service, instances: []domain.Agent
 			}
 			// The saved row borrows next's strings; only its transport is its own.
 			if saved.runtime_transport != next.runtime_transport do delete(saved.runtime_transport)
+			// The instance follows the Provider Group the runtime names (or none).
+			if _, ge := iface.agent_set_provider_group(settings.agents, inst.agent_instance_id, u.desired.provider_group_id, u.desired.provider_group_strategy); ge.code != .None do return nil, ge
 			append(&saved_updates, u)
 			break
 		}
@@ -457,6 +459,9 @@ run_native :: proc(job: ^Native_Job) {
 	}
 	if !accepted {fail(out,domain.error_code_string(ne.code),ne.message); return}
 	defer domain.instance_reconfiguration_destroy(&op)
+	// The relaunched instance follows the Provider Group the runtime names
+	// (its first launch runs the representative entry; later starts select).
+	if job.step == .Begin do _, _ = iface.agent_set_provider_group(s.settings.agents, t.agent_instance_id, t.desired.provider_group_id, t.desired.provider_group_strategy)
 	target_apply_phase(out, op)
 }
 

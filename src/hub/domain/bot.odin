@@ -79,6 +79,9 @@ Bot_Placement_Candidate :: struct {
 	position:                   int,
 	bridge_id, provider, model: string, // each may be BOT_PLACEMENT_ANY
 	tier:                       Bot_Placement_Tier,
+	// REQ-PG-5: set, the candidate expands to the Provider Group's entries
+	// (provider/model are then ignored); "" keeps provider/model.
+	provider_group_id, provider_group_strategy: string,
 }
 
 Channel_Binding_State :: enum {
@@ -357,6 +360,8 @@ bot_placement_candidate_destroy :: proc(value: ^Bot_Placement_Candidate) {
 	if len(value.bridge_id) > 0 do delete(value.bridge_id)
 	if len(value.provider) > 0 do delete(value.provider)
 	if len(value.model) > 0 do delete(value.model)
+	if len(value.provider_group_id) > 0 do delete(value.provider_group_id)
+	if len(value.provider_group_strategy) > 0 do delete(value.provider_group_strategy)
 	value^ = {}
 }
 

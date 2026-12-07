@@ -81,7 +81,7 @@ fleet_feature_bridge :: proc(fx:^Fixture,id:string) {
 	_,_,_=iface.bridge_save_bridge(&fx.bridges,next)
 }
 fleet_test_apply :: proc(s:^fleet.Service,key:string,revision:i64=0)->(domain.Fleet_Application_Record,bool,domain.Domain_Error) {
-	return fleet.apply(s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id=key,expected_revision=revision,default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	return fleet.apply(s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id=key,expected_revision=revision,default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 }
 fleet_test_ready :: proc(t:^testing.T,fx:^Fixture,log:^Wake_Log,target:domain.Fleet_Application_Target) {
 	op,found,e:=iface.instance_reconfiguration_get(&fx.agents,"u1",target.agent_instance_id,target.operation_key)
@@ -111,9 +111,9 @@ test_fleet_apply_atomic_rollback_validation_and_idempotency :: proc(t:^testing.T
 	domain.fleet_settings_destroy(snapshot)
 	_,exists,_:=iface.fleet_application_get(&fx.bridges,"u1","br_1","rolled_back",true)
 	testing.expect(t,!exists,"rollback removes snapshot and application/targets together")
-	_,accepted,e=fleet.apply(&s,{user_id="foreign"},"br_1",{request_id="foreign",default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	_,accepted,e=fleet.apply(&s,{user_id="foreign"},"br_1",{request_id="foreign",default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	testing.expect(t,!accepted && e.code==.Not_Found)
-	_,accepted,e=fleet.apply(&s,{user_id="u1"},"br_1",{request_id="invalid",default_runtime={"claude","missing","bad"}})
+	_,accepted,e=fleet.apply(&s,{user_id="u1"},"br_1",{request_id="invalid",default_runtime={"claude","missing","bad", "", ""}})
 	testing.expect(t,!accepted && e.code==.Unprocessable_Entity && len(p.commands)==0)
 	r,accepted,e=fleet_test_apply(&s,"once")
 	if !testing.expectf(t,accepted && e.code==.None,"Fleet Apply acceptance: %v %s",e.code,e.message) do return
@@ -139,13 +139,13 @@ test_fleet_preview_validation_runtime_and_override_removal :: proc(t:^testing.T)
 	i:=seed_instance(fx,chain,"preview_worker","agt_w","br_1","running")
 	_=iface.fleet_scope_set(&fx.bridges,i,"chain")
 	p:Fleet_Probe;defer fleet_probe_close(&p);s,sok:=fleet_test_service(t,fx,log,&p);if !sok do return
-	draft:=domain.Fleet_Settings_Draft{default_runtime={"claude","","claude-opus-5-5"}}
+	draft:=domain.Fleet_Settings_Draft{default_runtime={"claude","","claude-opus-5-5", "", ""}}
 	a,e:=fleet.preview(&s,{user_id="u1"},"br_1",draft)
 	testing.expect(t,e.code==.None && a.affected_instances==0,"default-profile normalization compares actual runtime")
 	draft.default_runtime.model="claude-sonnet-5-5"
 	a,e=fleet.preview(&s,{user_id="u1"},"br_1",draft)
 	testing.expect(t,e.code==.None && a.affected_instances==1)
-	draft.overrides={{agent_id="agt_w",runtime={"claude","claude","claude-opus-5-5"}}}
+	draft.overrides={{agent_id="agt_w",runtime={"claude","claude","claude-opus-5-5", "", ""}}}
 	a,e=fleet.preview(&s,{user_id="u1"},"br_1",draft)
 	testing.expect(t,e.code==.None && a.affected_instances==0,"override preserves matching process")
 	draft.overrides=nil
@@ -185,7 +185,7 @@ test_fleet_apply_all_instances_scope_and_duplicate_recovery :: proc(t:^testing.T
 	}
 	seed_bridge(fx,"br_2");_=seed_instance(fx,chain,"different_bridge","agt_w","br_2","running")
 	p:Fleet_Probe;defer fleet_probe_close(&p);s,sok:=fleet_test_service(t,fx,log,&p);if !sok do return
-	preview, pre := fleet.preview(&s,{user_id="u1"},"br_1",{default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	preview, pre := fleet.preview(&s,{user_id="u1"},"br_1",{default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	testing.expect(t,pre.code==.None && preview.affected_instances==132 && preview.expected_revision==0, "preview includes all pages and shares Apply scope exclusions")
 	snapshot, se := iface.fleet_settings_get(&fx.bridges,"u1","br_1")
 	testing.expect(t,se.code==.None && snapshot.revision==0 && len(p.commands)==0,"preview never saves settings or sends lifecycle commands")
@@ -300,7 +300,7 @@ test_fleet_apply_updates_stopped_instances_for_their_next_start :: proc(t:^testi
 	capture:Fleet_Changed_Capture;capture.ids=make([dynamic]string,context.temp_allocator)
 	s.event_ctx=&capture
 	s.on_instance_changed=proc(ctx:rawptr,id:string){c:=(^Fleet_Changed_Capture)(ctx);append(&c.ids,strings.clone(id,context.temp_allocator))}
-	preview,pe:=fleet.preview(&s,{user_id="u1"},"br_1",{default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	preview,pe:=fleet.preview(&s,{user_id="u1"},"br_1",{default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	testing.expect(t,pe.code==.None && preview.affected_instances==1 && preview.stopped_instances==2,"preview counts the live restart and the two stopped updates")
 	r,accepted,e:=fleet_test_apply(&s,"stopped")
 	if !testing.expectf(t,accepted && e.code==.None,"Fleet Apply: %v %s",e.code,e.message) do return
@@ -348,7 +348,7 @@ test_fleet_apply_updates_stopped_instances_for_their_next_start :: proc(t:^testi
 		domain.agent_instance_destroy(&woken)
 	}
 	// Applying the same settings again changes nothing.
-	again,aok,ae:=fleet.apply(&s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id="stopped_again",expected_revision=1,default_runtime={"claude","claude","claude-sonnet-5-5"}})
+	again,aok,ae:=fleet.apply(&s,{kind=.Internal_User,user_id="u1"},"br_1",{request_id="stopped_again",expected_revision=1,default_runtime={"claude","claude","claude-sonnet-5-5", "", ""}})
 	testing.expect(t,aok && ae.code==.None && len(capture.ids)==2 && len(again.application.stopped_updates)==0,"no stopped instance differs from the applied runtime")
 	if aok do domain.fleet_application_record_destroy(&again)
 }
@@ -366,8 +366,8 @@ test_fleet_apply_override_removal_and_capability_retry :: proc(t:^testing.T) {
 	i:=seed_instance(fx,chain,"fleet_override_holder","agt_w","br_1","running")
 	_=iface.fleet_scope_set(&fx.bridges,i,"chain")
 	p:Fleet_Probe;defer fleet_probe_close(&p);s,sok:=fleet_test_service(t,fx,log,&p);if !sok do return
-	overrides:=[]domain.Fleet_Agent_Override{{agent_id="agt_w",runtime={"claude","claude","claude-opus-5-5"}}}
-	r,accepted,e:=fleet.apply(&s,{user_id="u1"},"br_1",{request_id="override",default_runtime={"claude","claude","claude-sonnet-5-5"},overrides=overrides})
+	overrides:=[]domain.Fleet_Agent_Override{{agent_id="agt_w",runtime={"claude","claude","claude-opus-5-5", "", ""}}}
+	r,accepted,e:=fleet.apply(&s,{user_id="u1"},"br_1",{request_id="override",default_runtime={"claude","claude","claude-sonnet-5-5", "", ""},overrides=overrides})
 	if !testing.expect(t,accepted && e.code==.None,e.message) do return
 	testing.expect(t,len(r.application.targets)==0 && len(p.commands)==0,"unchanged actual override needs no restart")
 	domain.fleet_application_record_destroy(&r)
@@ -557,8 +557,8 @@ test_fleet_apply_touches_only_agents_whose_desired_runtime_changed :: proc(t:^te
 		defer domain.fleet_application_record_destroy(&r)
 		return len(r.application.stopped_updates)
 	}
-	sonnet:=domain.Fleet_Runtime{"claude","claude","claude-sonnet-5-5"}
-	opus:=domain.Fleet_Runtime{"claude","claude","claude-opus-5-5"}
+	sonnet:=domain.Fleet_Runtime{"claude","claude","claude-sonnet-5-5", "", ""}
+	opus:=domain.Fleet_Runtime{"claude","claude","claude-opus-5-5", "", ""}
 	testing.expect_value(t,apply(t,&s,"first",sonnet,nil),2)
 	// The user picks another model for one stopped managed instance.
 	picked,_,_:=iface.agent_get_instance(&fx.agents,"picked_w")

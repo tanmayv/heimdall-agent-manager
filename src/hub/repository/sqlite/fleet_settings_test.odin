@@ -26,7 +26,7 @@ test_shared_fleet_snapshot_revision_owner_and_atomicity :: proc(t: ^testing.T) {
 	testing.expect(t, e.code == .None && initial.revision == 0, "migration does not establish shared authority")
 	_, denied := iface.fleet_settings_get(&br, "other", "b1")
 	testing.expect_value(t, denied.code, domain.Error_Code.Not_Found)
-	draft := domain.Fleet_Settings_Draft{default_runtime={"codex","work-profile","model-1"}, overrides={{"a1", {"claude","claude","model-2"}}}}
+	draft := domain.Fleet_Settings_Draft{default_runtime={"codex","work-profile","model-1", "", ""}, overrides={{"a1", {"claude","claude","model-2", "", ""}}}}
 	saved, changed, err := iface.fleet_settings_save(&br, "owner", "b1", draft)
 	if !testing.expect(t, changed && err.code == .None, err.message) do return
 	testing.expect_value(t, saved.revision, i64(1)); testing.expect_value(t, saved.default_runtime.provider_profile, "work-profile")
@@ -36,10 +36,10 @@ test_shared_fleet_snapshot_revision_owner_and_atomicity :: proc(t: ^testing.T) {
 	draft.expected_revision = 1
 	unchanged, no_change, noerr := iface.fleet_settings_save(&br, "owner", "b1", draft)
 	testing.expect(t, noerr.code == .None && !no_change && unchanged.revision == 1, "no-op does not advance revision")
-	bad := draft; bad.overrides = {{"foreign", {"codex","codex","x"}}}
+	bad := draft; bad.overrides = {{"foreign", {"codex","codex","x", "", ""}}}
 	_, _, invalid := iface.fleet_settings_save(&br, "owner", "b1", bad)
 	testing.expect_value(t, invalid.code, domain.Error_Code.Not_Found)
-	bad.overrides = {{"a1", {"codex","codex","x"}}, {"a1", {"codex","codex","y"}}}
+	bad.overrides = {{"a1", {"codex","codex","x", "", ""}}, {"a1", {"codex","codex","y", "", ""}}}
 	_, _, duplicate := iface.fleet_settings_save(&br, "owner", "b1", bad)
 	testing.expect_value(t, duplicate.code, domain.Error_Code.Unprocessable_Entity)
 	still, _ := iface.fleet_settings_get(&br, "owner", "b1")

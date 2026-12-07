@@ -88,7 +88,7 @@ mcp_fleet_staffing_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	if !testing.expect(t,len(claude)>1) do return
 
 	// Another owner's Fleet settings change nothing here: the row keeps its runtime.
-	_,_,ferr:=iface.fleet_settings_save(&g.repos.bridges,"foreign_owner","brg_placement_foreign",{default_runtime={"codex","codex",codex}})
+	_,_,ferr:=iface.fleet_settings_save(&g.repos.bridges,"foreign_owner","brg_placement_foreign",{default_runtime={"codex","codex",codex, "", ""}})
 	testing.expect(t,ferr.code==.None)
 	if mcp_task_test_output(t,mcp_fleet_staffing_configure(&s,"unmanaged_owner","agt_legacy","brg_placement_a","claude",claude[0]))==nil do return
 	legacy,_:=mcp_fleet_staffing_row(&s,"agt_legacy")
@@ -99,7 +99,7 @@ mcp_fleet_staffing_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	_,uerr:=iface.taskchain_upsert_fleet(&g.repos.taskchains,legacy)
 	testing.expect(t,uerr.code==.None)
 
-	_,applied,serr:=iface.fleet_settings_save(&g.repos.bridges,owner,"brg_placement_b",{default_runtime={"codex","codex",codex}})
+	_,applied,serr:=iface.fleet_settings_save(&g.repos.bridges,owner,"brg_placement_b",{default_runtime={"codex","codex",codex, "", ""}})
 	if !testing.expect(t,applied && serr.code==.None) do return
 
 	// Managed: staffing only. Any runtime field is refused by name, without effect.
@@ -169,7 +169,7 @@ mcp_fleet_staffing_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Ha
 	testing.expect_value(t,staffed,1)
 
 	// The shared policy's agent override, not the row, decides availability on B.
-	_,changed,oerr:=iface.fleet_settings_save(&g.repos.bridges,owner,"brg_placement_b",{expected_revision=1,default_runtime={"codex","codex",codex},overrides={{"agt_staff",{"codex","codex","retired-synthetic-model"}}}})
+	_,changed,oerr:=iface.fleet_settings_save(&g.repos.bridges,owner,"brg_placement_b",{expected_revision=1,default_runtime={"codex","codex",codex, "", ""},overrides={{"agt_staff",{"codex","codex","retired-synthetic-model", "", ""}}}})
 	if !testing.expectf(t,changed && oerr.code==.None,"override: %s",oerr.message) do return
 	mcp_fleet_staffing_refused(&s,mcp_fleet_staffing_create(&s,"override_task","agt_staff","brg_placement_b"),"provider_unavailable")
 	testing.expect_value(t,mcp_task_target(g,owner,MCP_FLEET_STAFFING_CHAIN,"agt_legacy","brg_placement_b"),"")

@@ -5,6 +5,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
+import providergroup "odin_test:hub/service/providergroup"
 
 bots_detail_error :: proc(code: domain.Error_Code, detail: string) -> domain.Domain_Error {
 	e := domain.domain_error(code, detail)
@@ -33,8 +34,15 @@ bots_rules :: proc(rows: []domain.Bot_Placement_Candidate) -> []placement.Rule {
 		provider  = row.provider,
 		model     = row.model,
 		tier      = placement.Tier(row.tier),
+		provider_group_id = row.provider_group_id,
+		provider_group_strategy = row.provider_group_strategy,
 	}
 	return out
+}
+// bots_placement_rules: the policy as placement rules, a Provider Group
+// candidate expanded to its entries in order (providergroup.expand_rules).
+bots_placement_rules :: proc(s: ^Bots_Service, owner: string, rows: []domain.Bot_Placement_Candidate) -> ([]placement.Rule, domain.Domain_Error) {
+	return providergroup.expand_rules(s.groups, owner, bots_rules(rows))
 }
 bots_validate_placement :: proc(
 	s: ^Bots_Service,
@@ -42,6 +50,10 @@ bots_validate_placement :: proc(
 	rows: []domain.Bot_Placement_Candidate,
 ) -> domain.Domain_Error {
 	ps := bots_placement(s)
+	for row in rows do if row.provider_group_id != "" && row.provider_group_strategy != "" && domain.provider_group_strategy_normalize(row.provider_group_strategy) == "" {
+		return bots_detail_error(.Unprocessable_Entity, "provider_group_invalid_strategy")
+	}
+	if _, e := bots_placement_rules(s, owner, rows); e.code != .None do return e
 	return placement.validate_rules(&ps, owner, bots_rules(rows), domain.BOT_MAX_PLACEMENT_CANDIDATES)
 }
 bots_expand_candidates :: proc(
@@ -59,7 +71,9 @@ bots_expand_candidates :: proc(
 	}
 	all := placement.candidates(&ps, req, context.allocator)
 	defer placement.candidates_destroy(all, context.allocator)
-	ordered := placement.match(bots_rules(policy), all, context.allocator)
+	rules, rules_err := bots_placement_rules(s, bot.owner_user_id, policy)
+	if rules_err.code != .None do return nil
+	ordered := placement.match(rules, all, context.allocator)
 	defer delete(ordered)
 	limit := s.timers.bot_max_local_candidates
 	if limit <= 0 do limit = 3
@@ -107,6 +121,8 @@ bots_select_bridge :: proc(
 	}
 	defer delete(sticky)
 	ps := bots_placement(s)
+	rules, rules_err := bots_placement_rules(s, bot.owner_user_id, policy)
+	if rules_err.code != .None do return "", false
 	c, ok, _ := placement.select(
 		&ps,
 		{
@@ -116,7 +132,7 @@ bots_select_bridge :: proc(
 			exclude = excluded[:],
 			prefer_bridge = sticky,
 		},
-		bots_rules(policy),
+		rules,
 		allocator = context.allocator,
 	)
 	if !ok do return "", false
