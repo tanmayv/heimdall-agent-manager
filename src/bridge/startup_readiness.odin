@@ -109,6 +109,7 @@ bridge_startup_begin_locked :: proc(rec: Bridge_Local_Agent_Token_Record, now: i
 		inst.start_success_seen = false
 		inst.last_start_prompt_unix_ms = 0
 		inst.stopped_intent_unix_ms = 0
+		bridge_runtime_clear_provider_fault_locked(&inst) // REQ-DET-3: one fault per run
 		inst.pty_process_alive = false
 		inst.start_deadline_unix_ms = now + BRIDGE_START_SUCCESS_TIMEOUT_MS
 		return

@@ -12,6 +12,10 @@
 //!   * `blocked_patterns[]` — when the screen contains one, the agent is blocked
 //!     (a login/quota/error prompt we can't auto-dismiss).
 //!   * on timeout with no match → Ready, unless `startup_unknown_is_blocked`.
+//!   * `fault_rules[]` (REQ-DET-3, optional) — structured auth/quota rules (see
+//!     [`crate::fault`]). A startup/both rule match blocks startup with a
+//!     classified [`ProviderFault`]; it is tried before `blocked_patterns`, which
+//!     stay as the unclassified fallback for older bridges.
 //!
 //! Precedence + timing match the Odin probe: auto-enter is checked first (with a
 //! 2s cooldown after firing + a probe-window deadline extension so dismissing a
@@ -23,6 +27,7 @@
 //! (send keys, emit an event). No timing or IO lives here, so it is exhaustively
 //! unit-tested with scripted screens + a fake clock.
 
+use crate::fault::{match_pty_fault, parse_fault_rules, FaultPhase, ProviderFault, PtyFaultRule};
 use crate::proto::NamedKey;
 
 /// Startup-detection config, mirroring the Odin `Startup_Detection_Config`.
@@ -42,6 +47,8 @@ pub struct StartupDetectionConfig {
     /// Parallel to `blocked_patterns` by index; `key=human message` entries used
     /// to produce a sanitized diagnostic (see [`safe_diagnostic`]).
     pub sanitized_reason_mapping: Vec<String>,
+    /// REQ-DET-3: provider + generic PTY fault rules, in match order.
+    pub fault_rules: Vec<PtyFaultRule>,
 }
 
 impl StartupDetectionConfig {
@@ -83,6 +90,7 @@ impl StartupDetectionConfig {
         c.startup_unknown_is_blocked =
             json_bool(blob, "startup_unknown_is_blocked").unwrap_or(false);
         c.sanitized_reason_mapping = json_string_array(blob, "sanitized_reason_mapping");
+        c.fault_rules = parse_fault_rules(blob);
         c
     }
 }
@@ -93,9 +101,11 @@ pub enum StartupOutcome {
     /// No blocked pattern matched within the probe window (or unknown allowed).
     Ready,
     /// A blocked pattern matched, or timeout with `startup_unknown_is_blocked`.
+    /// `fault` is set when a `fault_rules` entry classified the screen.
     Blocked {
         reason_code: String,
         safe_diagnostic: String,
+        fault: Option<ProviderFault>,
     },
 }
 
@@ -182,7 +192,17 @@ impl Detector {
             }
         }
 
-        // 2) blocked patterns → Blocked outcome.
+        // 2) classified fault rules → Blocked with a structured fault.
+        if let Some(fault) = match_pty_fault(&self.cfg.fault_rules, screen_text, FaultPhase::Startup) {
+            self.done = true;
+            return vec![DetectAction::Finished(StartupOutcome::Blocked {
+                reason_code: fault.reason_code.clone(),
+                safe_diagnostic: fault.kind.safe_diagnostic().to_string(),
+                fault: Some(fault),
+            })];
+        }
+
+        // 3) legacy blocked patterns → unclassified Blocked outcome.
         if let Some(idx) = first_matching_pattern(screen_text, &self.cfg.blocked_patterns) {
             self.done = true;
             let pattern = &self.cfg.blocked_patterns[idx];
@@ -193,16 +213,18 @@ impl Detector {
                     idx,
                     "Startup blocked by configured provider prompt",
                 ),
+                fault: None,
             })];
         }
 
-        // 3) timeout.
+        // 4) timeout.
         if now_ms > self.deadline_ms {
             self.done = true;
             let outcome = if self.cfg.startup_unknown_is_blocked {
                 StartupOutcome::Blocked {
                     reason_code: "no_pattern_matched".into(),
                     safe_diagnostic: "No configured startup pattern matched before timeout".into(),
+                    fault: None,
                 }
             } else {
                 StartupOutcome::Ready
@@ -611,6 +633,7 @@ mod tests {
             [DetectAction::Finished(StartupOutcome::Blocked {
                 reason_code,
                 safe_diagnostic,
+                fault: None,
             })] => {
                 assert_eq!(reason_code, "blocked_1quota_exceeded");
                 assert_eq!(safe_diagnostic, "Usage quota exceeded");
@@ -795,6 +818,70 @@ mod tests {
 
         // 4. Non-matching text returns None
         assert_eq!(first_matching_pattern("Random terminal output", &patterns), None);
+    }
+
+    // ---- REQ-DET-3: classified startup faults ----
+
+    fn fault_cfg(extra: &str) -> StartupDetectionConfig {
+        let blob = crate::fault::tests::CLAUDE_RULES_JSON.replacen("{\"enabled\":true,", &format!("{{\"enabled\":true,\"startup_probe_seconds\":10,{extra}"), 1);
+        StartupDetectionConfig::from_json(&blob)
+    }
+
+    #[test]
+    fn json_parse_keeps_legacy_fields_alongside_fault_rules() {
+        let c = fault_cfg("\"blocked_patterns\":[\"Select login method:\"],\"auto_enter_patterns\":[\"trust\"],");
+        assert!(c.enabled);
+        assert_eq!(c.startup_probe_seconds, 10);
+        assert_eq!(c.blocked_patterns, vec!["Select login method:"]);
+        assert_eq!(c.auto_enter_patterns, vec!["trust"]);
+        assert_eq!(c.fault_rules.len(), 5);
+        // A blob from an older bridge has no rules and parses as before.
+        assert!(StartupDetectionConfig::from_json("{\"enabled\":true}").fault_rules.is_empty());
+    }
+
+    #[test]
+    fn startup_auth_prompt_blocks_with_classified_fault() {
+        let mut d = cfg_detector(fault_cfg("\"blocked_patterns\":[\"Select login method:\"],"));
+        let screen = "Welcome to Claude Code\n\nSelect login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account";
+        match &d.step(screen, 100)[..] {
+            [DetectAction::Finished(StartupOutcome::Blocked { reason_code, safe_diagnostic, fault: Some(f) })] => {
+                assert_eq!(reason_code, "claude_auth_required");
+                assert_eq!(safe_diagnostic, "Provider login required");
+                assert_eq!(f.kind, crate::fault::FaultKind::AuthRequired);
+                assert_eq!(f.scope, crate::fault::FaultScope::Profile);
+                assert_eq!(f.phase, FaultPhase::Startup);
+                assert!(!safe_diagnostic.contains("Claude account"), "no screen text leaks");
+            }
+            other => panic!("expected classified Blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_generic_quota_blocks_with_cooldown() {
+        let mut d = cfg_detector(fault_cfg(""));
+        match &d.step("Error: You exceeded your current quota exceeded, please check your plan", 0)[..] {
+            [DetectAction::Finished(StartupOutcome::Blocked { fault: Some(f), .. })] => {
+                assert_eq!(f.kind, crate::fault::FaultKind::QuotaExhausted);
+                assert_eq!(f.reason_code, "quota_exhausted");
+                assert_eq!(f.retry_after_ms, 15 * 60 * 1000);
+            }
+            other => panic!("expected quota Blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn startup_auto_enter_still_precedes_fault_rules() {
+        let mut d = cfg_detector(fault_cfg("\"auto_enter_patterns\":[\"trust this folder\"],\"auto_enter_pre_keys\":[\"\"],"));
+        let acts = d.step("Do you trust this folder?\nPlease run /login", 0);
+        assert_eq!(acts, vec![DetectAction::SendKeys(vec![NamedKey::Enter])]);
+        assert!(!d.is_done());
+    }
+
+    #[test]
+    fn startup_clean_screen_reaches_ready() {
+        let mut d = cfg_detector(fault_cfg(""));
+        assert!(d.step("╭───╮\n│ > │\n╰───╯\n  ? for shortcuts", 0).is_empty());
+        assert_eq!(d.step("╭───╮\n│ > │\n╰───╯", 10_001), vec![DetectAction::Finished(StartupOutcome::Ready)]);
     }
 
     /// Build a detector armed at t=0 for tests.

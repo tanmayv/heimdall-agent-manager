@@ -25,6 +25,7 @@ pub mod debug_tui;
 pub mod debug_ui;
 pub mod detect;
 pub mod dproto;
+pub mod fault;
 pub mod host;
 pub mod pipe_host;
 pub mod ipc;

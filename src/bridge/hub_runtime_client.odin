@@ -149,6 +149,11 @@ Bridge_Runtime_Instance :: struct {
 	// agent_instance_status so the hub can act on its class. Cleared on any other status.
 	last_error:     Bridge_Error,
 	has_last_error: bool,
+	// provider_fault is the first auth/quota fault ham-pty-host classified for the
+	// current run (REQ-DET-3; kind .None = none). Latched until the next launch
+	// (bridge_startup_begin_locked) and reported as the status error's
+	// fault_kind/fault_scope. reason_code is heap-owned.
+	provider_fault: contracts.Provider_Fault,
 }
 
 Bridge_Runtime_Command_Result :: struct {
@@ -267,7 +272,10 @@ bridge_hub_runtime_init :: proc() {
 bridge_runtime_test_reset :: proc() {
 	sync.mutex_lock(&bridge_runtime_mutex)
 	defer sync.mutex_unlock(&bridge_runtime_mutex)
-    for &inst in bridge_runtime_instances do bridge_runtime_replace_acp_error(&inst, "")
+    for &inst in bridge_runtime_instances {
+		bridge_runtime_replace_acp_error(&inst, "")
+		bridge_runtime_clear_provider_fault_locked(&inst)
+	}
 	clear(&bridge_runtime_instances)
 	delete(bridge_runtime_launches)
 	bridge_runtime_launches = make([dynamic]Bridge_Runtime_Launch)
@@ -3366,10 +3374,117 @@ bridge_runtime_agent_command :: proc(command_json, agent_token, agent_instance_i
 // compact JSON blob passed via --startup-detection. Reuses the same writer that
 // serializes provider startup_detection for the provider store JSON so the shape
 // stays identical on both sides of the round-trip.
-bridge_runtime_startup_detection_arg :: proc(sd: cfg_lib.Startup_Detection_Config) -> string {
+bridge_runtime_startup_detection_arg :: proc(sd: cfg_lib.Startup_Detection_Config, provider := "") -> string {
 	b := strings.builder_make()
 	bridge_provider_write_startup_json(&b, sd)
+	// REQ-DET-3: the provider's own PTY fault rules, then the generic defaults,
+	// in the order ham-pty-host tries them. Appended as a trailing member so an
+	// older host, which ignores unknown members, keeps parsing the blob.
+	rules := bridge_runtime_pty_fault_rules(provider)
+	defer delete(rules)
+	if len(rules) > 0 {
+		_ = strings.pop_byte(&b) // the startup object's closing '}'
+		strings.write_string(&b, ",\"fault_rules\":")
+		bridge_runtime_write_pty_fault_rules_json(&b, rules)
+		strings.write_byte(&b, '}')
+	}
 	return strings.to_string(b)
+}
+
+// bridge_runtime_pty_fault_rules is the PTY rule list a launch of provider
+// sends to ham-pty-host: the provider descriptor's pty_rules first, then
+// contracts.DEFAULT_PTY_FAULT_RULES (the matching order of
+// contracts.match_pty_fault). An unknown or empty provider gets the defaults
+// only. The slice is allocated; its rules borrow static descriptor data.
+bridge_runtime_pty_fault_rules :: proc(provider: string, allocator := context.allocator) -> []contracts.Pty_Fault_Rule {
+	own: []contracts.Pty_Fault_Rule
+	if strings.trim_space(provider) != "" do own = bridge_provider_descriptor(provider).fault_rules.pty_rules
+	out := make([dynamic]contracts.Pty_Fault_Rule, 0, len(own) + len(contracts.DEFAULT_PTY_FAULT_RULES), allocator)
+	append(&out, ..own)
+	append(&out, ..contracts.DEFAULT_PTY_FAULT_RULES)
+	return out[:]
+}
+
+// Bridge_Pty_Fault_Rule_Json is one rule as ham-pty-host's fault.rs parses
+// it: kind/scope/phase by wire name and the raw patterns (the host
+// normalizes them).
+Bridge_Pty_Fault_Rule_Json :: struct {
+	kind:                string `json:"kind"`,
+	scope:               string `json:"scope"`,
+	phase:               string `json:"phase"`,
+	reason_code:         string `json:"reason_code"`,
+	default_cooldown_ms: i64    `json:"default_cooldown_ms"`,
+	patterns:            []string `json:"patterns"`,
+}
+
+// bridge_runtime_write_pty_fault_rules_json writes rules as a JSON array.
+bridge_runtime_write_pty_fault_rules_json :: proc(b: ^strings.Builder, rules: []contracts.Pty_Fault_Rule) {
+	out := make([]Bridge_Pty_Fault_Rule_Json, len(rules), context.temp_allocator)
+	for rule, i in rules {
+		out[i] = {
+			kind = contracts.provider_fault_kind_name(rule.kind),
+			scope = contracts.provider_fault_scope_name(rule.scope),
+			phase = contracts.provider_fault_phase_name(rule.phase),
+			reason_code = rule.reason_code,
+			default_cooldown_ms = rule.default_cooldown_ms,
+			patterns = rule.patterns,
+		}
+	}
+	data, err := json.marshal(out, allocator = context.temp_allocator)
+	if err != nil {
+		strings.write_string(b, "[]")
+		return
+	}
+	strings.write_string(b, string(data))
+}
+
+// bridge_runtime_record_provider_fault latches a classified provider fault on
+// the instance's current run (the first one wins: one fault per run) and pushes
+// a status frame so the Hub sees it without waiting for a status change. Returns
+// false when there is no such instance, a fault is already latched, or the
+// fault is not well formed (only a static [a-z0-9_] reason code is accepted, so
+// no provider text can reach the wire).
+bridge_runtime_record_provider_fault :: proc(instance_id: string, fault: contracts.Provider_Fault) -> bool {
+	if fault.kind == .None || !contracts.provider_fault_reason_code_valid(fault.reason_code) do return false
+	// The record outlives the event that carried it.
+	context.allocator = runtime.heap_allocator()
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	for &inst in bridge_runtime_instances {
+		if inst.agent_instance_id != instance_id do continue
+		if inst.provider_fault.kind != .None do return false
+		inst.provider_fault = fault
+		inst.provider_fault.reason_code = strings.clone(fault.reason_code)
+		inst.provider_fault.retry_after_ms = clamp(fault.retry_after_ms, 0, contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+		inst.state_seq = bridge_runtime_next_state_seq(inst.state_seq, bridge_runtime_now_ms())
+		bridge_runtime_enqueue_status_push_locked(instance_id)
+		return true
+	}
+	return false
+}
+
+// bridge_runtime_clear_provider_fault_locked drops a latched fault (a new run
+// starts clean). Caller holds bridge_runtime_mutex.
+bridge_runtime_clear_provider_fault_locked :: proc(inst: ^Bridge_Runtime_Instance) {
+	if inst.provider_fault.reason_code != "" do delete(inst.provider_fault.reason_code, runtime.heap_allocator())
+	inst.provider_fault = {}
+}
+
+// bridge_runtime_provider_fault_wire_error is the status error for a latched
+// fault: provider_unavailable (the fault_kind says which way), the rule's reason
+// code as cause, a fixed per-kind message and the retry hint. Never screen text.
+bridge_runtime_provider_fault_wire_error :: proc(fault: contracts.Provider_Fault) -> contracts.Wire_Error {
+	message: string
+	switch fault.kind {
+	case .Auth_Required:     message = "The provider needs a login on the bridge host."
+	case .Quota_Exhausted:   message = "The provider's usage quota is exhausted."
+	case .Rate_Limited:      message = "The provider is rate limiting requests."
+	case .Model_Unavailable: message = "The selected model is not available."
+	case .Transient:         message = "The provider is temporarily unavailable."
+	case .Fatal:             message = "The provider failed."
+	case .None:              message = ""
+	}
+	return contracts.wire_error_with_fault(contracts.wire_error(.Provider_Unavailable, message = message), fault)
 }
 
 bridge_runtime_find_on_path :: proc(name: string) -> string {
@@ -4043,6 +4158,13 @@ bridge_runtime_write_instance_error :: proc(b: ^strings.Builder, inst: Bridge_Ru
 			werr = contracts.wire_error_with_fault(werr, inst.acp_fault)
 		}
 		contracts.write_wire_error(b, werr)
+		return
+	}
+	// REQ-DET-3: a classified provider fault explains the run whatever its
+	// status (blocked at startup, still running at its limit, or failed on exit).
+	if inst.provider_fault.kind != .None {
+		strings.write_string(b, ",\"error\":")
+		contracts.write_wire_error(b, bridge_runtime_provider_fault_wire_error(inst.provider_fault))
 		return
 	}
 	if inst.runtime_status != "failed" || !inst.has_last_error do return

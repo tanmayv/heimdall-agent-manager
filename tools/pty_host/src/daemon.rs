@@ -28,6 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 
 use crate::detect::{screen_hash, DetectAction, Detector, StartupDetectionConfig, StartupOutcome};
+use crate::fault::{classify_exit, RuntimeFaultMatcher};
 use crate::dproto::{self, AgentInfo, CtlMsg, CtlReply, HostHeartbeatAgent, SignalRequest, SpawnRequest, SpawnMode, PipeInfo};
 use crate::host::{Host, PtyHost, SpawnConfig};
 use crate::ipc::{UnixListener, UnixStream};
@@ -543,6 +544,14 @@ impl Daemon {
         // see it interleaved with their reply (HOST-5). Watchers get it without any
         // per-instance Output flood.
         let exited_at = Arc::new(AtomicU64::new(0));
+        // The detect config (startup patterns + REQ-DET-3 fault rules) drives
+        // both the detector thread and the exit watcher's exit classification.
+        // Pipe children have no screen, so they get neither.
+        let detect_cfg = if spec.mode == SpawnMode::Pipe {
+            StartupDetectionConfig::default()
+        } else {
+            StartupDetectionConfig::from_json(spec.detect.as_deref().unwrap_or(""))
+        };
         let exit_watch = {
             let agents = Arc::clone(&self.agents);
             let watchers = Arc::clone(&self.watchers);
@@ -553,6 +562,8 @@ impl Daemon {
             let host = Arc::clone(&host);
             let instance = instance.clone();
             let timeout = spec.timeout_seconds.map(Duration::from_secs);
+            let fault_rules = detect_cfg.fault_rules.clone();
+            let probe_window_ms = detect_cfg.probe_seconds() * 1000;
             std::thread::Builder::new().spawn(move || {
                 let started = Instant::now();
                 let mut timeout_fired = false;
@@ -588,6 +599,22 @@ impl Daemon {
                 prune_tombstones(&mut agents.lock().unwrap(), TOMBSTONE_MAX, TOMBSTONE_TTL);
 
                 let code = host.lock().unwrap().exit_code().unwrap_or(-1);
+                // REQ-DET-3: a non-zero exit we did not cause (not our timeout
+                // kill) may be a CLI that quit on an auth/quota error. Classify
+                // its final screen tail and report the fault just before the
+                // exit, so the bridge attaches it to the failed status.
+                if code != 0 && !timeout_fired && !fault_rules.is_empty() {
+                    let final_screen = host.lock().unwrap().capture().map(|c| c.lines.join("\n"));
+                    let elapsed_ms = started.elapsed().as_millis() as i64;
+                    if let Some(fault) = final_screen
+                        .and_then(|text| classify_exit(&fault_rules, code, &text, elapsed_ms, probe_window_ms))
+                    {
+                        broadcast_all_sinks(
+                            &watchers,
+                            &CtlReply::FaultDetected { instance: instance.clone(), fault, exit_code: Some(code) },
+                        );
+                    }
+                }
                 broadcast_all_sinks(
                     &watchers,
                     &CtlReply::ChildExited {
@@ -615,7 +642,7 @@ impl Daemon {
         // ScreenChanged dirty signal on content change. It stops on
         // stop/child-exit and is re-plumbed on restart (build_agent runs again).
         let detector = if spec.mode == SpawnMode::Pipe { None } else {
-            let cfg = StartupDetectionConfig::from_json(spec.detect.as_deref().unwrap_or(""));
+            let cfg = detect_cfg;
             // Always run the loop (even when disabled/absent) so we still emit
             // the ScreenChanged activity signal; the Detector short-circuits
             // startup to Ready immediately when disabled.
@@ -1121,6 +1148,9 @@ fn broadcast_instance_subs(subs: &Subscribers, instance: &str, reply: &CtlReply)
 ///      signal; spinner masking is bridge-side),
 ///   3. feeds the text to the [`Detector`]; performs `SendKeys` against the
 ///      child and broadcasts `StartupReady`/`StartupBlocked` on `Finished`.
+///   4. after startup, feeds changed captures to the REQ-DET-3
+///      [`RuntimeFaultMatcher`] (plus the confirming capture of a pending
+///      match) and broadcasts one `FaultDetected` when it confirms a fault.
 /// After the detector finishes it keeps emitting the activity signal until the
 /// child exits or the agent is stopped.
 fn run_detector(
@@ -1138,6 +1168,7 @@ fn run_detector(
     // startup so a no-detect agent doesn't emit a spurious StartupReady.
     let emit_startup = cfg.enabled;
     let start = Instant::now();
+    let mut runtime_faults = RuntimeFaultMatcher::new(&cfg.fault_rules);
     let mut detector = Detector::new(cfg, 0);
     let mut last_hash: Option<u64> = None;
 
@@ -1154,7 +1185,8 @@ fn run_detector(
 
         // Activity (ScreenChanged) dirty signal on content change.
         let h = screen_hash(&text);
-        if last_hash != Some(h) {
+        let changed = last_hash != Some(h);
+        if changed {
             last_hash = Some(h);
             broadcast_all_sinks(
                 &watchers,
@@ -1185,16 +1217,34 @@ fn run_detector(
                                 StartupOutcome::Blocked {
                                     reason_code,
                                     safe_diagnostic,
-                                } => CtlReply::StartupBlocked {
-                                    instance: instance.clone(),
-                                    reason_code,
-                                    safe_diagnostic,
-                                },
+                                    fault,
+                                } => {
+                                    // One fault per run: a classified startup
+                                    // block already reported it.
+                                    if fault.is_some() {
+                                        runtime_faults.latch();
+                                    }
+                                    CtlReply::StartupBlocked {
+                                        instance: instance.clone(),
+                                        reason_code,
+                                        safe_diagnostic,
+                                        fault,
+                                    }
+                                }
                             };
                             broadcast_all_sinks(&watchers, &reply);
                         }
                     }
                 }
+            }
+        } else if runtime_faults.is_active() && (changed || runtime_faults.is_pending()) {
+            // REQ-DET-3 runtime faults ride the same throttled capture: only a
+            // changed screen, or the confirming capture of a pending match.
+            if let Some(fault) = runtime_faults.observe(&text) {
+                broadcast_all_sinks(
+                    &watchers,
+                    &CtlReply::FaultDetected { instance: instance.clone(), fault, exit_code: None },
+                );
             }
         }
 
@@ -2785,6 +2835,77 @@ mod tests {
     /// event carrying the sanitized reason. The agent argv prints the blocked
     /// text itself, so no interactive input or timing is involved.
     #[test]
+    fn detector_reports_runtime_and_exit_faults() {
+        // REQ-DET-3 over a real PTY: a runtime quota line at the bottom of the
+        // screen is reported once (debounced, latched), and a child that then
+        // exits non-zero after printing an auth error is classified on exit.
+        require_pty!();
+        let sh = match shell() {
+            Some(s) => s,
+            None => return,
+        };
+        let sock = tmp_socket("faults");
+        let mut server = DaemonServer::start(&sock).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let mut c = UnixStream::connect(&sock).unwrap();
+        dproto::write_ctl_msg(&mut c, &CtlMsg::WatchEvents).unwrap();
+
+        let detect = r#"{"enabled":true,"startup_probe_seconds":1,"capture_interval_ms":100,"fault_rules":[
+            {"kind":"quota_exhausted","scope":"profile","phase":"both","reason_code":"claude_usage_limit","default_cooldown_ms":900000,"patterns":["You've hit your weekly limit"]},
+            {"kind":"auth_required","scope":"profile","phase":"startup","reason_code":"auth_required","patterns":["no api key found"]}
+        ]}"#;
+        let spawn = |c: &mut UnixStream, id: &str, script: &str| {
+            dproto::write_ctl_msg(
+                c,
+                &CtlMsg::Spawn(SpawnRequest {
+                    instance: id.into(),
+                    argv: vec![sh.clone(), "-c".into(), script.into()],
+                    detect: Some(detect.into()),
+                    rows: 20,
+                    cols: 80,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        };
+
+        // Runtime: the limit line appears after the 1s startup window and stays.
+        spawn(&mut c, "rt", "sleep 1.6; echo \"You've hit your weekly limit\"; while :; do sleep 1; done");
+        let ev = await_reply(&mut c, |r| matches!(r, CtlReply::FaultDetected { instance, .. } if instance == "rt"), Duration::from_secs(8));
+        match ev {
+            Some(CtlReply::FaultDetected { fault, exit_code: None, .. }) => {
+                assert_eq!(fault.kind, crate::fault::FaultKind::QuotaExhausted);
+                assert_eq!(fault.phase, crate::fault::FaultPhase::Runtime);
+                assert_eq!(fault.reason_code, "claude_usage_limit");
+                assert_eq!(fault.retry_after_ms, 900_000);
+            }
+            other => panic!("expected runtime FaultDetected, got {other:?}"),
+        }
+        // Latched: no second report for the same run.
+        let again = await_reply(&mut c, |r| matches!(r, CtlReply::FaultDetected { instance, .. } if instance == "rt"), Duration::from_millis(800));
+        assert!(again.is_none(), "runtime fault must latch once per run: {again:?}");
+
+        // Early exit: an auth error then a non-zero exit, classified from the
+        // final screen and sent before ChildExited.
+        spawn(&mut c, "ex", "sleep 0.4; echo 'Error: No API key found for anthropic.'; exit 3");
+        let ev = await_reply(
+            &mut c,
+            |r| matches!(r, CtlReply::FaultDetected { instance, .. } | CtlReply::ChildExited { instance, .. } if instance == "ex"),
+            Duration::from_secs(6),
+        );
+        match ev {
+            Some(CtlReply::FaultDetected { fault, exit_code: Some(3), .. }) => {
+                assert_eq!(fault.kind, crate::fault::FaultKind::AuthRequired);
+                assert_eq!(fault.reason_code, "auth_required");
+            }
+            other => panic!("expected exit FaultDetected before ChildExited, got {other:?}"),
+        }
+        let exited = await_reply(&mut c, |r| matches!(r, CtlReply::ChildExited { instance, .. } if instance == "ex"), Duration::from_secs(3));
+        assert!(matches!(exited, Some(CtlReply::ChildExited { code: 3, .. })), "got {exited:?}");
+        server.shutdown();
+    }
+
+    #[test]
     fn detector_emits_startup_blocked_on_pattern() {
         require_pty!();
         let sh = match shell() {
@@ -3673,7 +3794,7 @@ mod tests {
         );
 
         match reply {
-            Some(CtlReply::StartupBlocked { instance, reason_code, safe_diagnostic }) => {
+            Some(CtlReply::StartupBlocked { instance, reason_code, safe_diagnostic, fault: None }) => {
                 assert_eq!(instance, "inv_block");
                 assert_eq!(reason_code, "blocked_0Please_authenticate_Provider_interactive_authentication_is_required_before_starting_Sign_in");
                 assert_eq!(safe_diagnostic, "Provider authentication required");

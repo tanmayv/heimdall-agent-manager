@@ -8,9 +8,13 @@ package main
 // bridge's existing status/activity surface (the same procs the wrapper endpoint
 // called), so the hub sees identical semantics with no wrapper in the loop:
 //
-//   ChildExited   -> bridge_pty_host_apply_child_exited   (status stopped)
+//   ChildExited   -> bridge_pty_host_apply_child_exited   (status stopped, or failed on a non-zero exit)
 //   StartupReady  -> bridge_pty_host_apply_startup_ready  (liveness, stays starting)
-//   StartupBlocked-> bridge_pty_host_apply_startup_blocked (status blocked)
+//   StartupBlocked-> bridge_pty_host_apply_startup_blocked (status blocked, plus
+//                    its classified provider fault when the host sent one)
+//   FaultDetected -> bridge_pty_host_apply_fault_detected  (REQ-DET-3: records the
+//                    run's provider fault; an exit fault precedes its ChildExited,
+//                    so the failed status that follows carries it)
 //   ScreenChanged -> capture a burst + classify -> apply_activity (pane_diff)
 //
 // ScreenChanged is a cheap dirty signal (a content hash). On it the bridge
@@ -20,6 +24,7 @@ package main
 // in the bridge, exactly as the design requires.
 
 import local_socket "odin_test:lib/local_socket"
+import contracts "odin_test:contracts"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -223,7 +228,11 @@ bridge_pty_host_dispatch_event :: proc(socket: string, reply: Pty_Host_Reply) {
 	case .Startup_Ready:
 		bridge_pty_host_apply_startup_ready(reply.instance)
 	case .Startup_Blocked:
-		bridge_pty_host_apply_startup_blocked(reply.instance, reply.reason_code, reply.message)
+		fault := reply.fault if reply.has_fault else contracts.Provider_Fault{}
+		bridge_pty_host_apply_startup_blocked(reply.instance, reply.reason_code, reply.message, fault)
+	case .Fault_Detected:
+		exit_code: Maybe(i32) = reply.code if reply.has_code else nil
+		bridge_pty_host_apply_fault_detected(reply.instance, reply.fault, exit_code)
 	case .Screen_Changed:
 		// Do NOT run the burst-capture classification inline: it blocks ~800ms+
 		// (3 captures * 400ms gaps) and would stall the single-threaded read loop,

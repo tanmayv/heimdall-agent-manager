@@ -47,6 +47,7 @@
 //! | 0xAE | StreamReady | stream attached and ready to accept input/output     |
 //! | 0xAF | StreamClosed| stream closed (child exited or teardown)             |
 //! | 0xB0 | AlreadyExited| Signal target had already exited (instance + code)  |
+//! | 0xB3 | FaultDetected| classified provider fault (runtime screen or exit)   |
 //! | 0x3B | StartupLaunch | query actual live child by immutable spawn key   |
 //! | 0xB2 | StartupLaunch | reply with matching live pid, or 0 if absent     |
 //! | 0x3A | StartupInput | launch-fenced, idempotent startup instruction       |
@@ -54,6 +55,7 @@
 
 use std::io::{self, Read, Write};
 
+use crate::fault::{FaultKind, FaultPhase, FaultScope, ProviderFault};
 use crate::proto::{NamedKey, ScreenSnapshot};
 
 /// Everything the daemon needs to (re-)spawn an agent. The daemon stores this so
@@ -377,10 +379,22 @@ pub enum CtlReply {
     StartupReady { instance: String },
     /// HOST-2: startup detection blocked (login/quota/error prompt, or unknown
     /// with startup_unknown_is_blocked). Carries the sanitized reason.
+    /// REQ-DET-3: `fault` is the classified fault when a fault rule matched; it
+    /// travels as an optional trailing block, so older decoders ignore it.
     StartupBlocked {
         instance: String,
         reason_code: String,
         safe_diagnostic: String,
+        fault: Option<ProviderFault>,
+    },
+    /// REQ-DET-3: a classified provider fault after startup: the runtime
+    /// matcher confirmed one on the screen tail (`exit_code` None), or a child
+    /// that exited non-zero left one on its final screen (`exit_code` Some; sent
+    /// just before that exit's `ChildExited`). Never carries screen text.
+    FaultDetected {
+        instance: String,
+        fault: ProviderFault,
+        exit_code: Option<i32>,
     },
     /// HOST-2: content-change (activity) dirty signal. `hash` is a cheap content
     /// hash of the rendered screen; the bridge classifies activity from the
@@ -453,6 +467,7 @@ pub const T_STREAM_READY: u8 = 0xAE;
 pub const T_STREAM_CLOSED: u8 = 0xAF;
 pub const T_ALREADY_EXITED: u8 = 0xB0;
 const T_STARTUP_INPUT_DONE: u8 = 0xB1;
+const T_FAULT_DETECTED: u8 = 0xB3;
 
 fn put_bytes(p: &mut Vec<u8>, data: &[u8]) {
     p.extend_from_slice(&(data.len() as u32).to_be_bytes()); p.extend_from_slice(data);
@@ -462,6 +477,23 @@ fn get_bytes(rest: &[u8], off: &mut usize) -> io::Result<Vec<u8>> {
     let n = get_u32(rest, off)? as usize;
     if n > MAX_PIPE_DATA || n > rest.len().saturating_sub(*off) { return Err(bad("invalid pipe data length")); }
     let data = rest[*off..*off+n].to_vec(); *off += n; Ok(data)
+}
+/// REQ-DET-3 fault block: kind, scope, phase, reason_code (names), then
+/// retry_after_ms as u64.
+fn put_fault(p: &mut Vec<u8>, f: &ProviderFault) {
+    put_str(p, f.kind.name());
+    put_str(p, f.scope.name());
+    put_str(p, f.phase.name());
+    put_str(p, &f.reason_code);
+    put_u64(p, f.retry_after_ms.max(0) as u64);
+}
+fn get_fault(rest: &[u8], off: &mut usize) -> io::Result<ProviderFault> {
+    let kind = FaultKind::parse(&get_str(rest, off)?).ok_or_else(|| bad("unknown fault kind"))?;
+    let scope = FaultScope::parse(&get_str(rest, off)?);
+    let phase = FaultPhase::parse(&get_str(rest, off)?).ok_or_else(|| bad("unknown fault phase"))?;
+    let reason_code = get_str(rest, off)?;
+    let retry_after_ms = get_u64(rest, off)?.min(i64::MAX as u64) as i64;
+    Ok(ProviderFault { kind, scope, phase, reason_code, retry_after_ms })
 }
 fn get_bool(rest: &[u8], off: &mut usize) -> io::Result<bool> {
     let b = *rest.get(*off).ok_or_else(|| bad("missing boolean"))?; *off += 1;
@@ -879,6 +911,7 @@ impl CtlReply {
             CtlReply::Error { instance, .. } => Some(instance),
             CtlReply::StartupReady { instance } => Some(instance),
             CtlReply::StartupBlocked { instance, .. } => Some(instance),
+            CtlReply::FaultDetected { instance, .. } => Some(instance),
             CtlReply::ScreenChanged { instance, .. } => Some(instance),
             CtlReply::StreamReady { instance } => Some(instance),
             CtlReply::StreamClosed { instance, .. } => Some(instance),
@@ -995,11 +1028,28 @@ impl CtlReply {
                 instance,
                 reason_code,
                 safe_diagnostic,
+                fault,
             } => {
                 p.push(T_STARTUP_BLOCKED);
                 put_str(&mut p, instance);
                 put_str(&mut p, reason_code);
                 put_str(&mut p, safe_diagnostic);
+                if let Some(f) = fault {
+                    p.push(1);
+                    put_fault(&mut p, f);
+                }
+            }
+            CtlReply::FaultDetected { instance, fault, exit_code } => {
+                p.push(T_FAULT_DETECTED);
+                put_str(&mut p, instance);
+                put_fault(&mut p, fault);
+                match exit_code {
+                    Some(code) => {
+                        p.push(1);
+                        put_i32(&mut p, *code);
+                    }
+                    None => p.push(0),
+                }
             }
             CtlReply::ScreenChanged { instance, hash } => {
                 p.push(T_SCREEN_CHANGED);
@@ -1135,11 +1185,24 @@ impl CtlReply {
                 let instance = get_str(rest, &mut off)?;
                 let reason_code = get_str(rest, &mut off)?;
                 let safe_diagnostic = get_str(rest, &mut off)?;
+                // Optional trailing fault block (absent from older daemons).
+                let fault = if off < rest.len() && get_bool(rest, &mut off)? {
+                    Some(get_fault(rest, &mut off)?)
+                } else {
+                    None
+                };
                 CtlReply::StartupBlocked {
                     instance,
                     reason_code,
                     safe_diagnostic,
+                    fault,
                 }
+            }
+            T_FAULT_DETECTED => {
+                let instance = get_str(rest, &mut off)?;
+                let fault = get_fault(rest, &mut off)?;
+                let exit_code = if get_bool(rest, &mut off)? { Some(get_i32(rest, &mut off)?) } else { None };
+                CtlReply::FaultDetected { instance, fault, exit_code }
             }
             T_SCREEN_CHANGED => {
                 let instance = get_str(rest, &mut off)?;
@@ -1499,7 +1562,23 @@ mod tests {
             instance: "a".into(),
             reason_code: "blocked_0Login_required".into(),
             safe_diagnostic: "Provider login required".into(),
+            fault: None,
         });
+        let quota = ProviderFault {
+            kind: FaultKind::QuotaExhausted,
+            scope: FaultScope::Profile,
+            phase: FaultPhase::Runtime,
+            reason_code: "claude_usage_limit".into(),
+            retry_after_ms: 900_000,
+        };
+        round_reply(CtlReply::StartupBlocked {
+            instance: "a".into(),
+            reason_code: "claude_auth_required".into(),
+            safe_diagnostic: "Provider login required".into(),
+            fault: Some(ProviderFault { kind: FaultKind::AuthRequired, phase: FaultPhase::Startup, retry_after_ms: 0, ..quota.clone() }),
+        });
+        round_reply(CtlReply::FaultDetected { instance: "a".into(), fault: quota.clone(), exit_code: None });
+        round_reply(CtlReply::FaultDetected { instance: "a".into(), fault: quota, exit_code: Some(1) });
         round_reply(CtlReply::ScreenChanged {
             instance: "a".into(),
             hash: 0xdead_beef_cafe_1234,

@@ -15,6 +15,7 @@ package main
 // PTY-host runtime flag.
 
 import local_socket "odin_test:lib/local_socket"
+import contracts "odin_test:contracts"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -53,6 +54,9 @@ PTY_HOST_T_STREAM_READY :: 0xAE
 PTY_HOST_T_STREAM_CLOSED :: 0xAF
 // REQ-PTY-1 (pty-host 52cebd54): Signal's reply when the target already exited.
 PTY_HOST_T_ALREADY_EXITED :: 0xB0
+// REQ-DET-3: a classified provider fault after startup (runtime screen tail, or
+// the final screen of a non-zero exit, sent just before that ChildExited).
+PTY_HOST_T_FAULT_DETECTED :: 0xB3
 PTY_HOST_T_WATCH_EVENTS :: 0x38
 PTY_HOST_T_SIGNAL :: 0x39 // Send POSIX signal to a shell's process group (T2/REQ-SH-CONTRACT §4)
 PTY_HOST_T_STARTUP_INPUT :: 0x3A
@@ -182,6 +186,7 @@ Pty_Host_Reply_Kind :: enum {
 	Already_Exited,
 	Startup_Input_Done,
 	Startup_Launch,
+	Fault_Detected,
 	Capabilities, Pipe_List, Pipe_Ready, Pipe_Output, Pipe_Input_Done, Pipe_Gap,
 }
 
@@ -211,6 +216,11 @@ Pty_Host_Reply :: struct {
 	agents:           []Pty_Host_Agent_Info,
 	heartbeat_agents: []Pty_Host_Heartbeat_Agent, // HostHeartbeat roster
 	has_code:         bool, // StreamClosed optional exit code
+	// REQ-DET-3: StartupBlocked's optional classified fault, or FaultDetected's
+	// fault (has_code/code then carry its exit code, if any). fault.reason_code
+	// is owned and validated as a [a-z0-9_] token; the host never sends text.
+	fault:            contracts.Provider_Fault,
+	has_fault:        bool,
 }
 
 Pty_Host_Screen :: struct {
@@ -508,6 +518,24 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 		rc, ok2 := pty_host_get_str(rest, &off); if !ok2 { delete(inst); return {}, false }
 		diag, ok3 := pty_host_get_str(rest, &off); if !ok3 { delete(inst); delete(rc); return {}, false }
 		r.instance = inst; r.reason_code = rc; r.message = diag
+		// Optional trailing fault block (older daemons send none). A malformed
+		// block drops the fault, never the event.
+		if off < len(rest) && rest[off] == 1 {
+			off += 1
+			r.fault, r.has_fault = pty_host_get_fault(rest, &off)
+		}
+	case PTY_HOST_T_FAULT_DETECTED:
+		r.kind = .Fault_Detected
+		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
+		fault, fok := pty_host_get_fault(rest, &off)
+		if !fok || off >= len(rest) { delete(inst); if fok do delete(fault.reason_code); return {}, false }
+		r.instance = inst; r.fault = fault; r.has_fault = true
+		has_exit := rest[off]; off += 1
+		if has_exit == 1 {
+			c, cok := pty_host_get_i32(rest, &off)
+			if !cok { delete(inst); delete(fault.reason_code); return {}, false }
+			r.code = c; r.has_code = true
+		}
 	case PTY_HOST_T_SCREEN_CHANGED:
 		r.kind = .Screen_Changed
 		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
@@ -555,6 +583,32 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 	return r, true
 }
 
+// pty_host_get_fault reads dproto's fault block: kind, scope, phase and
+// reason_code names, then retry_after_ms (u64). ok is false (nothing allocated)
+// for an unknown kind or phase, an invalid reason code or a short frame; an
+// unknown scope narrows to .Entry. The reason code is the only owned string.
+pty_host_get_fault :: proc(b: []byte, off: ^int) -> (fault: contracts.Provider_Fault, ok: bool) {
+	kind_s := pty_host_get_str(b, off) or_return
+	defer delete(kind_s)
+	scope_s := pty_host_get_str(b, off) or_return
+	defer delete(scope_s)
+	phase_s := pty_host_get_str(b, off) or_return
+	defer delete(phase_s)
+	reason := pty_host_get_str(b, off) or_return
+	retry, retry_ok := pty_host_get_u64(b, off)
+	kind, kind_ok := contracts.provider_fault_kind_parse(kind_s)
+	phase, phase_ok := contracts.provider_fault_phase_parse(phase_s)
+	if !retry_ok || !kind_ok || !phase_ok || !contracts.provider_fault_reason_code_valid(reason) {
+		delete(reason)
+		return {}, false
+	}
+	scope, _ := contracts.provider_fault_scope_parse(scope_s)
+	return contracts.Provider_Fault{
+		kind = kind, scope = scope, phase = phase, reason_code = reason,
+		retry_after_ms = min(i64(min(retry, u64(max(i64)))), contracts.PROVIDER_FAULT_MAX_RETRY_MS),
+	}, true
+}
+
 pty_host_get_screen :: proc(b: []byte, off: ^int) -> (Pty_Host_Screen, bool) {
 	s: Pty_Host_Screen
 	ok: bool
@@ -595,6 +649,7 @@ pty_host_reply_delete :: proc(r: Pty_Host_Reply) {
 	if r.instance != "" do delete(r.instance)
 	if r.message != "" do delete(r.message)
 	if r.reason_code != "" do delete(r.reason_code)
+	if r.fault.reason_code != "" do delete(r.fault.reason_code)
 	if r.data != nil do delete(r.data)
 	for l in r.screen.lines do delete(l)
 	if r.screen.lines != nil do delete(r.screen.lines)
@@ -700,7 +755,7 @@ PTY_HOST_REQUEST_MAX_SKIP :: 256
 // connection; a control client must skip them and keep reading for its reply.
 pty_host_reply_is_async :: proc(kind: Pty_Host_Reply_Kind) -> bool {
 	#partial switch kind {
-	case .Output, .Pipe_Output, .Child_Exited, .Screen_Changed, .Startup_Ready, .Startup_Blocked, .Host_Heartbeat:
+	case .Output, .Pipe_Output, .Child_Exited, .Screen_Changed, .Startup_Ready, .Startup_Blocked, .Fault_Detected, .Host_Heartbeat:
 		return true
 	}
 	return false
