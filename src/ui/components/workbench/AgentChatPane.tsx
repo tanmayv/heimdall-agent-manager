@@ -6,6 +6,7 @@ import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
+import { MessageRecallMarker, conversationRecallRefreshKey, useConversationRecall } from '../recall/MessageRecallMarker';
 import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
 import { formatMessageTimestamp } from '../chat/formatMessageTimestamp';
 import { ComposerAttachmentTray } from '../chat/ComposerAttachmentTray';
@@ -1426,6 +1427,8 @@ export function AgentChatPane({
     () => groupTranscriptMessages(transcriptSource),
     [transcriptSource],
   );
+  // REQ-CITE-5: recall shown/cited per user message, read after a cursor on each new agent reply.
+  const conversationRecall = useConversationRecall(conversationId, instanceBridgeId || '', conversationRecallRefreshKey(transcriptMessages));
 
   const [sendNotice, setSendNotice] = useState('');
   useEffect(() => {
@@ -1530,6 +1533,12 @@ export function AgentChatPane({
   // The delivery line under the newest waiting bubble of each group (DeliveryActions.tsx).
   const renderDeliveryFooter = (message: ChatMessage) => {
     if (!message.isUser) return null;
+    const recallMarker = <MessageRecallMarker subject={conversationRecall.subjects.get(message.messageId)} data={conversationRecall.data} debugPrefix="conversation-thread" />;
+    const delivery = renderSendNowFooter(message);
+    if (!delivery) return recallMarker;
+    return <>{delivery}{recallMarker}</>;
+  };
+  const renderSendNowFooter = (message: ChatMessage) => {
     if (message.key === queuedAnchor.batch || message.key === queuedAnchor.waiting) {
       return (
         <QueuedSendNow
