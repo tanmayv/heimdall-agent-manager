@@ -121,8 +121,8 @@ function EntryEditor({ entry, index, count, catalog, onChange, onMove, onRemove,
     ...(entry.model && !models.includes(entry.model) ? [{ value: entry.model, label: entry.model }] : []),
   ];
   return (
-    <li data-debug-id={`provider-group-editor-entry-${index}`} className="grid min-w-0 grid-cols-1 gap-2 border-b border-subtle py-3 last:border-b-0 sm:grid-cols-[2rem_minmax(0,1fr)_minmax(0,1fr)_minmax(0,9rem)_auto] sm:items-end">
-      <Text as="span" role="caption" tone="muted" className="tabular-nums sm:pb-2.5">Entry {index + 1}</Text>
+    <li data-debug-id={`provider-group-editor-entry-${index}`} className="grid min-w-0 grid-cols-1 gap-2 border-b border-subtle py-3 last:border-b-0 sm:grid-cols-[1.5rem_minmax(0,1fr)_minmax(0,1fr)_minmax(0,11rem)_auto] sm:items-end">
+      <Text as="span" role="caption" tone="muted" className="whitespace-nowrap tabular-nums sm:pb-2.5 sm:text-right"><span className="sm:sr-only">Entry </span>{index + 1}</Text>
       <FormField label="Provider">
         <Select width="full" aria-label={`Provider for entry ${index + 1}`} data-debug-id={`provider-group-editor-entry-${index}-provider`}
           value={entry.provider ? key : ''} placeholder="Choose a provider" disabled={disabled} options={providerOptions}
@@ -271,7 +271,7 @@ function GroupCard({ group, bridges, onEdit }: { group: ProviderGroup; bridges: 
             onChange={setCheckBridge} />
         </FormField>
         {checkBridge ? (
-          <ProviderGroupStatus group={group} bridgeId={checkBridge} bridgeLabel={bridge ? bridgeName(bridge) : checkBridge}
+          <ProviderGroupStatus group={group} bridgeId={checkBridge} bridgeLabel={bridge ? bridgeName(bridge) : checkBridge} showName={false}
             data-debug-id={`provider-group-${group.provider_group_id}-preview`} />
         ) : (
           <ol className="flex min-w-0 flex-col gap-0.5" aria-label={`${group.name} entries`}>

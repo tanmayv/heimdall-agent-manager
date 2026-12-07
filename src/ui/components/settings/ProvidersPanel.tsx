@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
+import { Badge, Button, Icon, Panel, Spinner, StatusPill, Text } from '@ui';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { apiErrorText } from '../../api/cookieFetch';
 import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
@@ -49,7 +49,7 @@ function ProviderBridgeCard({ bridge }: { bridge: any }) {
       </div>
       <div className="flex flex-wrap justify-between gap-2 border-t border-subtle pt-3">
         <Text role="body-sm" tone="muted">Bridge vault: {bridge.vault_status || 'unknown'}</Text>
-        <Text role="body-sm" tone="accent">View providers →</Text>
+        <Text role="body-sm" tone="accent" className="inline-flex items-center gap-1">View providers <Icon name="arrow-right" size="sm" /></Text>
       </div>
     </Panel>
   );
@@ -108,7 +108,7 @@ export function ProvidersPanel({ bridgeId: routeBridgeId = '', onHeadingChange }
   if (query.isError) return <Panel><p role="alert" className="text-danger">Could not load bridges.</p><Button variant="secondary" data-debug-id="providers-retry" onClick={() => void query.refetch()}>Try again</Button></Panel>;
   if (bridgeId) return (
     <div data-debug-id="providers-panel" className="min-w-0 space-y-4">
-      <a data-debug-id="providers-all-bridges" className="text-sm text-accent" href="#/settings/providers">← All bridges</a>
+      <a data-debug-id="providers-all-bridges" className="inline-flex items-center gap-1 text-sm text-accent" href="#/settings/providers"><Icon name="arrow-left" size="sm" />All bridges</a>
       {bridge ? <ProviderProfilesSurface key={bridgeId} bridge={bridge} onHeadingChange={setEditorHeading} /> : <Panel><Text role="body">This bridge is no longer available. Choose another bridge.</Text></Panel>}
     </div>
   );

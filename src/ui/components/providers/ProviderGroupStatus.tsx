@@ -86,6 +86,8 @@ export interface ProviderGroupStatusProps {
   providerLabel?: (provider: string) => string;
   /** Skip the per-bridge preview (no bridge, or not shown). */
   skipPreview?: boolean;
+  /** Repeat the group's name in the header (off where a card already titles it). */
+  showName?: boolean;
   touch?: boolean;
   'data-debug-id'?: string;
 }
@@ -100,7 +102,7 @@ function EntryRow({ entry, label, isActive, isNext, skip, onClear, clearing, tou
       className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--radius-sm)] px-2 py-1.5 ${isActive ? 'bg-accent-soft' : ''} ${touch ? 'min-h-11' : 'min-h-9'}`}
     >
       <Text as="span" role="caption" tone="muted" className="w-5 shrink-0 text-right tabular-nums">{entry.position + 1}</Text>
-      <Text as="span" role="body-sm" className={`min-w-0 flex-1 break-words ${skip ? 'text-muted' : 'text-primary'}`}>{label}</Text>
+      <Text as="span" role="body-sm" className={`min-w-[10rem] flex-1 break-words ${skip ? 'text-muted' : 'text-primary'}`}>{label}</Text>
       {isActive ? <Badge tone="info" data-debug-id="provider-group-active-badge">Active</Badge> : null}
       {!isActive && isNext ? <Badge tone="neutral">Next</Badge> : null}
       {skip ? <Badge tone={skipIsFailover(skip) ? 'warning' : 'neutral'}>{providerGroupSkipText(skip)}</Badge> : null}
@@ -129,9 +131,11 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
   return (
     <div className="flex min-w-0 flex-col gap-2" data-debug-id={props['data-debug-id'] || 'provider-group-status'}>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Icon name="layers" size="sm" className="shrink-0 text-muted" />
-        <Text as="span" role="body-sm" className="min-w-0 truncate text-primary">{group.name}</Text>
-        <Text as="span" role="caption" tone="muted">{providerGroupSummaryLine(group, props.strategy)}</Text>
+        {props.showName !== false ? <>
+          <Icon name="layers" size="sm" className="shrink-0 text-muted" />
+          <Text as="span" role="body-sm" className="min-w-0 truncate text-primary">{group.name}</Text>
+          <Text as="span" role="caption" tone="muted">{providerGroupSummaryLine(group, props.strategy)}</Text>
+        </> : null}
         {view.failover ? <Badge tone="warning" data-debug-id="provider-group-failover-badge">Failover</Badge> : null}
         {view.acpFallback ? <Badge tone="warning" data-debug-id="provider-group-acp-fallback-badge">PTY fallback</Badge> : null}
         {previewQuery.isFetching ? <Spinner size="sm" /> : null}
@@ -156,15 +160,15 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
         })}
       </ol>
       {view.noValidEntry ? (
-        <Text role="caption" className="text-danger" data-debug-id="provider-group-no-valid-entry">
+        <Text role="caption" tone="danger" data-debug-id="provider-group-no-valid-entry">
           No entry can launch on {where} right now.
         </Text>
       ) : null}
       {view.acpFallback && view.acpFallbackReason ? (
         <Text role="caption" tone="muted">ACP is not ready ({view.acpFallbackReason.replaceAll('_', ' ')}), so this entry runs in PTY.</Text>
       ) : null}
-      {previewQuery.isError ? <Text role="caption" className="text-danger">{apiErrorText(previewQuery.error, 'Could not check this group on the bridge.')}</Text> : null}
-      {clearState.isError ? <Text role="caption" className="text-danger">{apiErrorText(clearState.error, 'Could not clear the cooldown.')}</Text> : null}
+      {previewQuery.isError ? <Text role="caption" tone="danger">{apiErrorText(previewQuery.error, 'Could not check this group on the bridge.')}</Text> : null}
+      {clearState.isError ? <Text role="caption" tone="danger">{apiErrorText(clearState.error, 'Could not clear the cooldown.')}</Text> : null}
     </div>
   );
 }
