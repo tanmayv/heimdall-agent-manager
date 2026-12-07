@@ -186,6 +186,7 @@ batch_entry_write :: proc(entry: contracts.Topic_Batch_Entry, stamp, default_pro
 	if !ok || len(header) > contracts.TOPIC_HEADER_LIMIT do return {}, "could not seal the topic header within its size limit"
 	w.header = header
 	if len(sections) > contracts.TOPIC_SECTIONS_LIMIT do return {}, "too many topic sections"
+	if claims_duplicate(sections) do return {}, "two claims say the same thing; merge them into one claim with all of their sources"
 	w.sections = make([]string, len(sections), context.temp_allocator)
 	total := 0
 	for original, i in sections {

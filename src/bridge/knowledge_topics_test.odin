@@ -217,3 +217,81 @@ bt_knowledge_batch_posts_one_sealed_proposal :: proc(t: ^testing.T) {
 	testing.expect(t, bridge_topic_decode(reply,&result) && result.card_id == "crd_edit_batch", reply)
 	testing.expect_value(t, kt_batch_posts, 1)
 }
+
+@(test)
+bt_knowledge_duplicate_claims_are_detected_after_normalizing :: proc(t: ^testing.T) {
+	claim :: proc(text: string) -> contracts.Topic_Claim { return {text=text} }
+	testing.expect_value(t,topicvault.claim_normal("  Run   the Suite\tinside the DEVSHELL...  "),"run the suite inside the devshell")
+	testing.expect_value(t,topicvault.claim_normal("Clipped header\u2026"),"clipped header")
+	same:=[]contracts.Topic_Section{{title="A",claims={claim("Use the devshell."),claim("use  the devshell.")}}}
+	testing.expect(t,topicvault.claims_duplicate(same))
+	across:=[]contracts.Topic_Section{{title="A",claims={claim("Release steps")}},{title="B",claims={claim("Release steps...")}}}
+	testing.expect(t,topicvault.claims_duplicate(across))
+	unique:=[]contracts.Topic_Section{{title="A",claims={claim("Release steps"),claim("Rollback steps")}}}
+	testing.expect(t,!topicvault.claims_duplicate(unique))
+	// An append is checked against the claims already in the topic.
+	testing.expect(t,topicvault.claims_duplicate([]contracts.Topic_Section{{title="C",claims={claim("rollback STEPS")}}},unique))
+	testing.expect(t,!topicvault.claims_duplicate([]contracts.Topic_Section{{title="C",claims={claim("Canary steps")}}},unique))
+	testing.expect(t,!topicvault.claims_duplicate(nil))
+}
+
+// The Architecture overview shape: 13 claims that are the same clipped copy
+// of one file. The sweep marks it malformed; distinct claims are healthy.
+@(test)
+bt_knowledge_sweep_marks_repeated_claims_malformed :: proc(t: ^testing.T) {
+	header:=strings.repeat("# Architecture Heimdall has a Hub, Bridges and a web UI. ",16,context.temp_allocator)[:899]
+	claims:=make([]contracts.Topic_Claim,13,context.temp_allocator)
+	for &c in claims do c={text=header,sources={{"file","docs/architecture.md"}}}
+	broken:=contracts.Topic_View{topic_id="ktop_arch",sections={{title="Overview",claims=claims[:7]},{title="Layers",claims=claims[7:]}},
+		health={possibly_stale=true,retrieved=true}}
+	health:=topic_health_next(broken,{cited=true})
+	testing.expect(t,health.malformed && !health.possibly_stale && health.retrieved && health.cited && !health.retrieved_never_cited)
+	fine:=contracts.Topic_View{topic_id="ktop_fine",sections={{title="Overview",claims={{text="The Hub stores ciphertext"},{text="Bridges hold the vault key"}}}}}
+	testing.expect(t,!topic_health_next(fine,{}).malformed)
+}
+
+@(thread_local) kt_dup_posts: int
+
+@(test)
+bt_knowledge_writes_with_duplicate_claims_are_refused :: proc(t: ^testing.T) {
+	probe :: proc(req: httpc.Request) -> (httpc.Response,httpc.Error) {
+		kr:=kt_bridge_test_key()
+		defer vault.keyring_wipe(&kr)
+		if req.method==.POST {
+			kt_dup_posts+=1
+			return {status=200,body=transmute([]byte)strings.clone(`{"data":{"topic_id":"ktop_existing","revision":5}}`)},.None
+		}
+		header,_:=topicvault.seal_header({key="existing",title="An existing question"},&kr)
+		section,_:=topicvault.seal(contracts.Topic_Section{title="Steps",claims={{text="Promote the canary"}}},&kr)
+		sealed_key,_:=vault.seal_string("existing",&kr,context.temp_allocator)
+		row:=contracts.Topic_Sealed{topic_id="ktop_existing",revision=4,header=header,sealed_key=sealed_key,sections={section}}
+		if len(req.query)==0 {
+			encoded,_:=json.marshal(struct {data:contracts.Topic_Page}{{project_id="proj_fixture"}})
+			return {status=200,body=encoded},.None
+		}
+		encoded,_:=json.marshal(struct {data:contracts.Topic_Sealed}{row})
+		return {status=200,body=encoded},.None
+	}
+	kr:=kt_bridge_test_key()
+	defer vault.keyring_wipe(&kr)
+	kt_dup_posts=0
+	refused:=[]struct{method,input: string}{
+		{"agent.topic.create",`{"key":"dup","title":"Dup?","scope":"project","sections":[{"title":"A","claims":[{"text":"Same claim"},{"text":"same  claim..."}]}]}`},
+		{"agent.topic.edit",`{"topic_id":"ktop_existing","sections":[{"title":"A","claims":[{"text":"Same claim"}]},{"title":"B","claims":[{"text":"Same claim"}]}]}`},
+		{"agent.topic.append",`{"topic_id":"ktop_existing","sections":[{"title":"More","claims":[{"text":"promote the CANARY"}]}]}`},
+	}
+	for c in refused {
+		result:=bridge_topic_rpc_with_key("req_dup",c.method,c.input,{instance_token="fixture"},probe,&kr)
+		defer delete(result)
+		testing.expect(t,strings.contains(result,"say the same thing"),result)
+	}
+	testing.expect_value(t,kt_dup_posts,0)
+	result:=bridge_topic_rpc_with_key("req_ok","agent.topic.append",`{"topic_id":"ktop_existing","sections":[{"title":"More","claims":[{"text":"Watch the error budget"}]}]}`,{instance_token="fixture"},probe,&kr)
+	defer delete(result)
+	testing.expect(t,strings.contains(result,`"ok":true`),result)
+	testing.expect_value(t,kt_dup_posts,1)
+	// The batch path refuses the same shape before sealing anything.
+	_,failure:=topicvault.batch_write({entries={{action="create",key="dup",title="Dup?",scope="project",project_id="proj_fixture",
+		sections={{title="A",claims={{text="Same claim"},{text="Same claim"}}}}}}},"2026-12-07T00:00:00Z",&kr,nil,nil,nil)
+	testing.expect(t,strings.contains(failure,"say the same thing"),failure)
+}

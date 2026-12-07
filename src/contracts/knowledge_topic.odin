@@ -145,6 +145,8 @@ Topic_Automation_Request :: struct {
 
 Topic_Health :: struct {
 	possibly_stale, retrieved_never_cited, retrieved, cited: bool,
+	// Two or more claims share the same normalized text (REQ-KCFIX-2).
+	malformed: bool,
 }
 
 Topic_Automation_Memory :: struct {

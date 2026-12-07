@@ -202,6 +202,10 @@ bridge_topic_rpc_with_key :: proc(request_id, method, params: string, rec: Bridg
 			if !ok do return bridge_topic_bad(request_id, "Could not seal topic header")
 			w.write.header = header
 		}
+		existing := current.sections if w.write.action == "append" else nil
+		if topicvault.claims_duplicate(sections, existing) {
+			return bridge_topic_bad(request_id, "Two claims in this topic would say the same thing. Merge them into one claim with all of their sources.")
+		}
 		w.write.sections = make([]string, len(sections), context.temp_allocator)
 		for original, i in sections {
 			section := original

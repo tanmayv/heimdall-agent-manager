@@ -72,6 +72,44 @@ section_valid :: proc(section: contracts.Topic_Section) -> bool {
 	return true
 }
 
+// Claim text compared for duplicates: lower case, whitespace runs collapsed
+// and a trailing ellipsis ("..." or U+2026, as clipping leaves) removed.
+claim_normal :: proc(text: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(allocator)
+	space := false
+	for r in strings.to_lower(strings.trim_space(text), context.temp_allocator) {
+		if strings.is_space(r) {
+			space = true
+			continue
+		}
+		if space && strings.builder_len(b) > 0 do strings.write_byte(&b, ' ')
+		space = false
+		strings.write_rune(&b, r)
+	}
+	out := strings.to_string(b)
+	for {
+		trimmed := strings.trim_right_space(strings.trim_suffix(strings.trim_suffix(out, "\u2026"), "..."))
+		if trimmed == out do return out
+		out = trimmed
+	}
+}
+
+// True when two claims in sections share normalized text, or a claim in
+// sections repeats one in existing (an append onto a topic). Shared by the
+// write path, which refuses such writes, and the Bridge health sweep, which
+// marks a topic malformed.
+claims_duplicate :: proc(sections: []contracts.Topic_Section, existing: []contracts.Topic_Section = nil) -> bool {
+	seen := make(map[string]bool, context.temp_allocator)
+	for section in existing do for claim in section.claims do seen[claim_normal(claim.text)] = true
+	for section in sections do for claim in section.claims {
+		text := claim_normal(claim.text)
+		if text == "" do continue
+		if seen[text] do return true
+		seen[text] = true
+	}
+	return false
+}
+
 // Domain-separated opaque identifier. Epoch 1 is retained across rotation;
 // a reset starts a distinct vault and cannot read the former vault's slugs.
 key_tag :: proc(key, project, role: string, kr: ^vault.Vault_Keyring) -> (string, bool) {
