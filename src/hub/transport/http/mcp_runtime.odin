@@ -27,6 +27,8 @@ mcp_runtime_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argume
 			if len(s)<1 || len(s)>256 || strings.trim_space(s)!=s do return mcp_bad_field(key)
 			if key=="provider_profile" && !catalog_profile_valid(s) do return mcp_bad_field(key)
 			if key=="provider" {a.provider=s} else if key=="provider_profile" {a.provider_profile=s} else {a.model=s}
+		case "provider_group_id":if s!="" && !mcp_runtime_id(s,"pg_") do return mcp_bad_field(key);a.provider_group_id=s;a.has_provider_group=true
+		case "provider_group_strategy":if s!="round_robin" && s!="lru" && s!="mru" && s!="ordered" do return mcp_bad_field(key);a.provider_group_strategy=s
 		case "request_id":if len(s)<1 || len(s)>128 || !vault.valid_id_value(s) do return mcp_bad_field(key);a.request_id=s
 		case "expected_revision":if len(s)!=64 do return mcp_bad_field(key);for c in s do if !(c>='0' && c<='9' || c>='a' && c<='f') do return mcp_bad_field(key);a.expected_revision=s
 		case "operation_tool":if !mcp.runtime_write(s) do return mcp_bad_field(key);a.operation_tool=s
@@ -47,17 +49,22 @@ mcp_runtime_arguments :: proc(tool:string,value:json.Value)->(mcp.Control_Argume
 		if field,missing:=mcp_missing_field(obj,"agent_id","chain_id");missing do return mcp_need_field(obj,field)
 	} else if a.agent_instance_id=="" do return mcp_need_field(obj,"agent_instance_id")
 	// project_id may be empty (no project) but is never left to a default.
+	if a.provider_group_strategy!="" && a.provider_group_id=="" do return mcp_need_field(obj,"provider_group_id")
+	if tool=="instances.create" && a.has_provider_group && a.provider_group_id=="" do return mcp_bad_field("provider_group_id")
 	if tool=="instances.create" || tool=="instances.reconfigure" {
-		if field,missing:=mcp_missing_field(obj,"project_id","bridge_id","provider","provider_profile","model");missing do return mcp_need_field(obj,field)
+		// A Provider Group stands in for provider, provider_profile and model.
+		if a.provider_group_id!="" {
+			if field,missing:=mcp_missing_field(obj,"project_id","bridge_id");missing do return mcp_need_field(obj,field)
+		} else if field,missing:=mcp_missing_field(obj,"project_id","bridge_id","provider","provider_profile","model");missing do return mcp_need_field(obj,field)
 	}
 	return mcp.Control_Arguments{runtime=a},true
 }
 mcp_runtime_allowed :: proc(tool,key:string)->bool {
 	allowed:string
 	switch tool {
-	case "instances.create":allowed="|request_id|expected_revision|agent_id|chain_id|bridge_id|project_id|provider|provider_profile|model|"
+	case "instances.create":allowed="|request_id|expected_revision|agent_id|chain_id|bridge_id|project_id|provider|provider_profile|model|provider_group_id|provider_group_strategy|"
 	case "instances.start","instances.stop":allowed="|request_id|expected_revision|agent_instance_id|"
-	case "instances.reconfigure":allowed="|request_id|expected_revision|agent_instance_id|bridge_id|project_id|provider|provider_profile|model|retry_request_id|expected_operation_revision|"
+	case "instances.reconfigure":allowed="|request_id|expected_revision|agent_instance_id|bridge_id|project_id|provider|provider_profile|model|provider_group_id|provider_group_strategy|retry_request_id|expected_operation_revision|"
 	case "instances.operations":allowed="|request_id|operation_tool|agent_instance_id|"
 	}
 	return strings.contains(allowed,strings.concatenate({"|",key,"|"},context.temp_allocator))

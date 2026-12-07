@@ -25,9 +25,12 @@ mcp_create_chain :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,args:mcp.Con
 	if definition.state!=.Active do return {},"agent_archived"
 	bridge,found,berr:=iface.bridge_get_bridge(&g.repos.bridges,args.bridge_id)
 	if !found || berr.code!=.None || string(bridge.owner_user_id)!=view.owner do return {},"bridge_not_found: choose an accessible bridge_id"
+	// REQ-PG-5: a Provider Group replaces provider/model; instance
+	// preparation resolves and validates it on bridge_id.
+	if args.provider_group_strategy!="" && args.provider_group_id=="" do return {},"invalid_arguments: provider_group_strategy needs provider_group_id"
 	provider,model:=tv2.resolve_launch_model(&g.agents,args.bridge_id,args.provider,args.model,args.provider_profile)
 	defer delete(provider);defer delete(model)
-	if provider=="" || model=="" do return {},"provider_unavailable: choose an enabled provider and model on bridge_id"
+	if args.provider_group_id=="" && (provider=="" || model=="") do return {},"provider_unavailable: choose an enabled provider and model on bridge_id"
 	// Validate the optional project with the native launch rule (owned, active,
 	// path resolvable) before the chain row, coordinator or reservation exist.
 	if args.project_id!="" {
@@ -49,6 +52,7 @@ mcp_create_chain :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,args:mcp.Con
 		fleet_scope="chain",
 		agent_id=args.coordinator_agent_id,bridge_id=args.bridge_id,project_id=domain.Project_ID(args.project_id),chain_id=string(chain.chain_id),
 		provider=provider,provider_profile=args.provider_profile,model=model,
+		provider_group_id=args.provider_group_id,provider_group_strategy=args.provider_group_strategy,
 		member_role="coordinator",
 	})
 	if !prepared || perr.code!=.None do return {},mcp_task_error(perr)

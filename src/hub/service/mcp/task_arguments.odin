@@ -6,7 +6,7 @@ package mcp
 // `max_parallel` and `review_reserve` are the chain cap (REQ-SCHED-34).
 // `work_revision` and `summary` (chains.update) are omitted when empty, so the
 // digests of receipts stored before they existed still match identical retries.
-TASK_TOOL_KEYS :: [?]string{"chain_id","task_id","request_id","expected_revision","action","title","description","goal","reason","assignee_agent_id","bridge_id","provider","model","provider_profile","acceptance","reviewers","depends_on","roles","capacity","requires_user_approval","agent_id","priority","paused","max_parallel","review_reserve","work_revision","summary"}
+TASK_TOOL_KEYS :: [?]string{"chain_id","task_id","request_id","expected_revision","action","title","description","goal","reason","assignee_agent_id","bridge_id","provider","model","provider_profile","acceptance","reviewers","depends_on","roles","capacity","requires_user_approval","agent_id","priority","paused","max_parallel","review_reserve","work_revision","summary","provider_group_id","provider_group_strategy"}
 Task_Tool_Arguments :: struct {
 	chain_id,task_id,request_id,expected_revision,action,title,description,goal,reason,assignee_agent_id,bridge_id,provider,model,provider_profile,agent_id,priority:string,
 	acceptance,reviewers,depends_on,roles:[]string,
@@ -15,6 +15,10 @@ Task_Tool_Arguments :: struct {
 	present:u64,
 	work_revision:Maybe(i64) `json:"work_revision,omitempty"`,
 	summary:string `json:"summary,omitempty"`,
+	// chains.configure (REQ-PG-5): the fleet row launches from this Provider
+	// Group ("" clears it); provider/model are then not required.
+	provider_group_id:string `json:"provider_group_id,omitempty"`,
+	provider_group_strategy:string `json:"provider_group_strategy,omitempty"`,
 }
 task_argument_present :: proc(args:Task_Tool_Arguments,key:string)->bool {
 	for known,i in TASK_TOOL_KEYS do if known==key do return args.present & (u64(1)<<u64(i))!=0

@@ -64,6 +64,8 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	case "tasks.update","chains.update","memories.update","issues.update":extra=[]string{"title"}
 	case "projects.update","agents.update","artifacts.update","apps.update":extra=[]string{"name"}
 	case "chains.configure":extra=[]string{"max_parallel"}
+	// provider, provider_profile and model, unless provider_group_id stands in.
+	case "instances.create","instances.reconfigure":extra=[]string{"provider","provider_profile","model"}
 	case "artifacts.create":extra=[]string{"content","content_type"}
 	case "apps.runs":extra=[]string{"run_id"}
 	}

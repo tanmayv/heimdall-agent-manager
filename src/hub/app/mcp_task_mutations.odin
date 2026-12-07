@@ -104,16 +104,26 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 	b,bridge_exists,berr:=iface.bridge_get_bridge(&g.repos.bridges,input.bridge_id^)
 	if !bridge_exists || berr.code!=.None || b.owner_user_id!=owner do return mcp.not_found("bridge_id","bridges.list")
 	if b.status!=.Online || b.plan_disabled_at!="" || b.enrollment_pending_until!="" do return "bridge_offline"
+	settings:=agent.fleet_service(g.taskchains.agent_service)
 	runtime,managed,code:=mcp_shared_runtime(g,owner,input.agent_id,b.bridge_id)
 	if code!="" do return code
 	defer if managed do domain.fleet_runtime_destroy(runtime)
 	if managed && input.has_runtime do return "fleet_runtime_managed"
+	// REQ-PG-5: a Provider Group stands in for provider/model; its
+	// representative entry must be launchable here, and no per-bridge
+	// selection is pinned (a selection would win over the group).
+	grouped:=input.provider_group_id!=nil && input.provider_group_id^!=""
 	if !managed {
-		if input.provider=="" || input.model=="" do return "placement_configuration_required"
-		runtime={input.provider,input.provider_profile,input.model, "", ""}
+		if grouped {
+			r,e:=fleet_settings.group_runtime_resolve(&settings,owner,b.bridge_id,input.agent_id,{provider_group_id=input.provider_group_id^,provider_group_strategy=input.provider_group_strategy})
+			if e.code!=.None do return mcp_task_error(e)
+			runtime=r
+		} else {
+			if input.provider=="" || input.model=="" do return "placement_configuration_required"
+			runtime={input.provider,input.provider_profile,input.model, "", ""}
+		}
 	}
 	if !mcp_runtime_launchable(g,owner,input.agent_id,b.bridge_id,runtime) do return "provider_unavailable"
-	settings:=agent.fleet_service(g.taskchains.agent_service)
 	prior,perr:=iface.taskchain_list_fleets_by_chain(&g.repos.taskchains,chain.chain_id,owner)
 	if perr.code!=.None do return "request_failed"
 	selections:=make(map[string]domain.Fleet_Bridge_Model,context.temp_allocator)
@@ -133,7 +143,8 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 		}
 	}
 	fleet:=input
-	if !managed {selections[b.bridge_id]={provider=runtime.provider,model=runtime.model,provider_profile=runtime.provider_profile};pinned=true}
+	if !managed && !grouped {selections[b.bridge_id]={provider=runtime.provider,model=runtime.model,provider_profile=runtime.provider_profile};pinned=true}
+	if !managed && grouped && b.bridge_id in selections {delete_key(&selections,b.bridge_id);pinned=true}
 	if pinned {
 		encoded,eerr:=json.marshal(selections,allocator=context.temp_allocator)
 		if eerr!=nil do return "request_failed"
@@ -147,6 +158,7 @@ mcp_configure_fleet :: proc(g:^App_Graph,chains:^tc.Taskchain_Service,principal:
 	if shared {
 		fleet.provider="";fleet.model="";fleet.provider_profile=""
 		fleet.has_runtime=false;fleet.has_provider_profile=false
+		fleet.provider_group_id=nil;fleet.provider_group_strategy=""
 	}
 	_,err:=tc.upsert_fleet(chains,principal,fleet)
 	return mcp_task_error(err)

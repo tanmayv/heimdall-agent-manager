@@ -90,7 +90,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	case "chains.list":allowed=[]string{"cursor","limit"}
 	case "chains.get":allowed=[]string{"chain_id"};required=allowed
 	case "chains.create":
-		allowed=[]string{"title","description","coordinator_agent_id","bridge_id","project_id","provider","provider_profile","model"}
+		allowed=[]string{"title","description","coordinator_agent_id","bridge_id","project_id","provider","provider_profile","model","provider_group_id","provider_group_strategy"}
 		required=[]string{"title","coordinator_agent_id","bridge_id"}
 	case "events.wait":allowed=[]string{"chain_id","timeout_ms","catalog_cursor","limit"};required=[]string{"chain_id"}
 	case "tasks.list":allowed=[]string{"chain_id","limit","cursor","state","assignee_agent_id"};required=[]string{"chain_id"}
@@ -119,6 +119,12 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 			case "provider_profile":args.provider_profile=string(s)
 			case "model":args.model=string(s)
 			}
+		case "provider_group_id":
+			s,typed:=v.(json.String);if !typed || !mcp_runtime_id(string(s),"pg_") do return mcp_bad_field(key)
+			args.provider_group_id=string(s)
+		case "provider_group_strategy":
+			s,typed:=v.(json.String);if !typed || (s!="round_robin" && s!="lru" && s!="mru" && s!="ordered") do return mcp_bad_field(key)
+			args.provider_group_strategy=string(s)
 		case "project_id":
 			s,typed:=v.(json.String);if !typed || len(s)<=5 || len(s)>256 || !strings.has_prefix(string(s),"proj_") || !vault.valid_id_value(string(s)) do return mcp_bad_field(key)
 			args.project_id=string(s)

@@ -73,7 +73,10 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "",mcp.not_found("bridge_id","bridges.list")
 		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_runtime_registry_has_live(g.agents.bridge_runtime_registry,a.bridge_id) do return "","bridge_offline"
 		durable:=a.agent_id;if tool=="instances.reconfigure" do durable=i.agent_id
-		_,valid,validation_err:=agent.resolve_provider_model(&g.agents,principal,durable,a.bridge_id,{provider=a.provider,provider_profile=a.provider_profile,model=a.model})
+		// A Provider Group is validated where it is resolved (instance
+		// preparation / reconfiguration select an entry on the bridge).
+		valid:=true;validation_err:domain.Domain_Error
+		if a.provider_group_id=="" do _,valid,validation_err=agent.resolve_provider_model(&g.agents,principal,durable,a.bridge_id,{provider=a.provider,provider_profile=a.provider_profile,model=a.model})
 		if !valid || validation_err.code!=.None {
 			code:=mcp_task_error(validation_err)
 			if code=="invalid_arguments" do code="invalid_arguments: provider, provider_profile or model is invalid"
@@ -91,7 +94,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	if a.retry_request_id!="" {
 		prior_json,found:=sqlite.mcp_receipt_result(&g.db,view.owner,view.grant,"instances.reconfigure",a.retry_request_id);prior:MCP_Runtime_State
 		if !found || json.unmarshal_string(prior_json,&prior,.JSON,context.temp_allocator)!=nil || prior.result.agent_instance_id!=i.agent_instance_id do return "",mcp.not_found("retry_request_id","instances.operations")
-		if prior.args.bridge_id!=a.bridge_id || prior.args.project_id!=a.project_id || prior.args.provider!=a.provider || prior.args.provider_profile!=a.provider_profile || prior.args.model!=a.model do return "","idempotency_conflict"
+		if prior.args.bridge_id!=a.bridge_id || prior.args.project_id!=a.project_id || prior.args.provider!=a.provider || prior.args.provider_profile!=a.provider_profile || prior.args.model!=a.model || prior.args.provider_group_id!=a.provider_group_id || prior.args.provider_group_strategy!=a.provider_group_strategy || prior.args.has_provider_group!=a.has_provider_group do return "","idempotency_conflict"
 		state.native_key=prior.native_key
 		op,op_found,err:=iface.instance_reconfiguration_get(&g.repos.agents,view.owner,i.agent_instance_id,state.native_key)
 		if !op_found || err.code!=.None do return "",mcp.not_found("retry_request_id","instances.operations")
@@ -101,7 +104,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	}
 	prepared:=false
 	if tool=="instances.create" {
-		row,ok,err:=agent.create_instance_stopped(&g.agents,principal,{agent_id=a.agent_id,bridge_id=a.bridge_id,project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,member_role="worker",display_name=create_title},create_title)
+		row,ok,err:=agent.create_instance_stopped(&g.agents,principal,{agent_id=a.agent_id,bridge_id=a.bridge_id,project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,member_role="worker",display_name=create_title,provider_group_id=a.provider_group_id,provider_group_strategy=a.provider_group_strategy},create_title)
 		if !ok || err.code!=.None do return "",mcp_task_error(err)
 		// Persist the intended first generation before dispatch, even though the row is stopped at zero.
 		i=row;prepared=true;state.run_count=i.run_count+1;state.result.agent_instance_id=i.agent_instance_id;state.result.agent_id=i.agent_id
@@ -136,7 +139,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 		if !accepted {state.result.status="repair_required";state.result.phase="stop_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 	case "instances.reconfigure":
 		op:domain.Instance_Reconfiguration;accepted:bool;action_err:domain.Domain_Error
-		if a.retry_request_id!="" {op,accepted,action_err=agent.retry_instance_reconfiguration(&g.agents,principal,i.agent_instance_id,state.native_key,a.expected_operation_revision,&guard,mcp_runtime_native_guard)} else {op,accepted,action_err=agent.begin_instance_reconfiguration(&g.agents,principal,i.agent_instance_id,{bridge_id=a.bridge_id,project_id=a.project_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,idempotency_key=state.native_key,expected_revision=i.configuration_revision},&guard,mcp_runtime_native_guard)}
+		if a.retry_request_id!="" {op,accepted,action_err=agent.retry_instance_reconfiguration(&g.agents,principal,i.agent_instance_id,state.native_key,a.expected_operation_revision,&guard,mcp_runtime_native_guard)} else {op,accepted,action_err=agent.begin_instance_reconfiguration(&g.agents,principal,i.agent_instance_id,{bridge_id=a.bridge_id,project_id=a.project_id,provider=a.provider,provider_profile=a.provider_profile,model=a.model,idempotency_key=state.native_key,expected_revision=i.configuration_revision,provider_group_id=a.provider_group_id,provider_group_strategy=a.provider_group_strategy,has_provider_group=a.has_provider_group},&guard,mcp_runtime_native_guard)}
 		if accepted {state.result.native_operation_id=strings.clone(op.operation_id,context.temp_allocator)} else {state.result.status="repair_required";state.result.phase="move_unconfirmed";state.result.error_code=mcp_task_error(action_err)}
 		domain.instance_reconfiguration_destroy(&op)
 		if !accepted {

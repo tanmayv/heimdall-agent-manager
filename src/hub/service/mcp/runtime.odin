@@ -7,6 +7,11 @@ import auth "odin_test:hub/service/auth"
 Runtime_Arguments :: struct {
 	agent_id,agent_instance_id,bridge_id,project_id,chain_id,provider,provider_profile,model,request_id,expected_revision,operation_tool,retry_request_id:string,
 	expected_operation_revision:int,
+	// REQ-PG-5: a Provider Group replaces provider/provider_profile/model on
+	// instances.create and instances.reconfigure; has_provider_group records
+	// that provider_group_id was sent (reconfigure: "" moves off the group).
+	provider_group_id,provider_group_strategy:string,
+	has_provider_group:bool,
 }
 Runtime_Result :: struct {
 	operation_id,tool,agent_instance_id,agent_id,status,phase,error_code,revision,created_at:string,
@@ -21,6 +26,12 @@ runtime_write_digest :: proc(a:Runtime_Arguments)->string {
 	// successful retries already recorded by an older server.
 	binding:=struct {v:int,agent_id,agent_instance_id,bridge_id,project_id,chain_id,provider,provider_profile,model,request_id,expected_revision,retry_request_id:string,expected_operation_revision:int}{1,a.agent_id,a.agent_instance_id,a.bridge_id,a.project_id,a.chain_id,a.provider,a.provider_profile,a.model,a.request_id,a.expected_revision,a.retry_request_id,a.expected_operation_revision}
 	encoded,_:=json.marshal(binding,allocator=context.temp_allocator)
+	// v2 adds the Provider Group only when one was sent, so every plain call
+	// keeps its v1 digest (and receipts recorded before groups still match).
+	if a.has_provider_group {
+		grouped:=struct {v:int,binding:string,provider_group_id,provider_group_strategy:string}{2,string(encoded),a.provider_group_id,a.provider_group_strategy}
+		encoded,_=json.marshal(grouped,allocator=context.temp_allocator)
+	}
 	return auth.sha256_hex(string(encoded))
 }
 // Runtime revisions exclude heartbeat timestamps, but cover launch generations,

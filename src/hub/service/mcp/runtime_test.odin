@@ -4,6 +4,7 @@ package mcp
 import "core:testing"
 import "core:encoding/json"
 import domain "odin_test:hub/domain"
+import auth "odin_test:hub/service/auth"
 
 @(test)
 test_runtime_revisions_bind_lifecycle_and_permissions_but_not_heartbeats :: proc(t:^testing.T) {
@@ -41,4 +42,23 @@ test_runtime_device_read_cannot_forge_lifecycle_revision :: proc(t:^testing.T) {
 	valid,_:=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,control_result_ok(data,string(valid)))
 	actual["revision"]=json.String("forged_revision")
 	bad,_:=json.marshal(root,allocator=context.temp_allocator);testing.expect(t,!control_result_ok(data,string(bad)))
+}
+
+// REQ-PG-5: a Provider Group changes the digest only when one was sent, so a
+// plain call keeps the v1 digest its stored receipts were written with.
+@(test)
+test_runtime_write_digest_provider_group_is_additive :: proc(t:^testing.T) {
+	a:=Runtime_Arguments{agent_instance_id="inst_a",bridge_id="brg_a",provider="codex",provider_profile="codex",model="m",request_id="r",expected_revision="x"}
+	plain:=runtime_write_digest(a)
+	// The v1 shape, spelled out: what receipts before Provider Groups hashed.
+	v1:=struct {v:int,agent_id,agent_instance_id,bridge_id,project_id,chain_id,provider,provider_profile,model,request_id,expected_revision,retry_request_id:string,expected_operation_revision:int}{1,"","inst_a","brg_a","","","codex","codex","m","r","x","",0}
+	encoded,_:=json.marshal(v1,allocator=context.temp_allocator)
+	testing.expect_value(t,plain,auth.sha256_hex(string(encoded)))
+	grouped:=a;grouped.provider_group_id="pg_a";grouped.has_provider_group=true
+	g1:=runtime_write_digest(grouped)
+	testing.expect(t,g1!=plain)
+	grouped.provider_group_strategy="lru"
+	testing.expect(t,runtime_write_digest(grouped)!=g1)
+	cleared:=a;cleared.has_provider_group=true
+	testing.expect(t,runtime_write_digest(cleared)!=plain)
 }
