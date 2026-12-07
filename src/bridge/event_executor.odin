@@ -3,6 +3,7 @@ package main
 import "core:encoding/json"
 import "core:fmt"
 import "core:time"
+import "core:strings"
 import contracts "odin_test:contracts"
 import ws "odin_test:lib/ws"
 
@@ -26,6 +27,7 @@ bridge_event_deliver_notice :: proc(instance_id, kind, sender, a, b, line: strin
     return bridge_runtime_submit(instance_id, {kind = .Notification, text = notice, key = a, origin = sender})
 }
 bridge_event_now_proc: proc() -> i64 = bridge_runtime_now_ms
+bridge_event_shell_run_admit_proc: proc(instance_id: string, delivery: contracts.Delivery_Wire) -> bool = bridge_event_shell_run_admit
 
 bridge_event_decide :: proc(ledger: Maybe(Bridge_Ledger_Entry), local: Bridge_Event_Local, final: bool, busy_reason: string) -> (action: Bridge_Event_Action, reason: string, retry_after_ms: i64) {
     if e, has := ledger.?; has {
@@ -69,6 +71,19 @@ bridge_event_type_notice :: proc(instance_id: string, notice: contracts.Delivery
         return bridge_event_deliver_proc(instance_id, "task_nudge", "events", "", "", line)
     }
     return false
+}
+// bridge_event_shell_run_admit durably admits a relayed run's exit notice (Phase 3,
+// cross-bridge `shell run`) to the agent: its live runtime when one owns it, else its
+// inbox file, drained when the runtime is next up. The inbox id is the run id, so a
+// redelivered notice (the target bridge reports exits at least once) is a duplicate.
+bridge_event_shell_run_admit :: proc(instance_id: string, delivery: contracts.Delivery_Wire) -> bool {
+    run_id := strings.trim_space(delivery.ref)
+    if run_id == "" do return false
+    code := ""
+    if c, has := delivery.notice.exit_code.?; has do code = fmt.tprintf("%d", c)
+    text := bridge_shell_run_notice(run_id, delivery.notice.run_status, code)
+    defer delete(text)
+    return bridge_task_notice_enqueue(instance_id, {kind = .Notification, id = run_id, text = text, key = run_id, origin = "shell_run"})
 }
 bridge_event_start_answer :: proc(result: Bridge_Wake_Result, final: bool) -> (outcome, class, reason: string, retry: i64) {
     switch result.outcome {
@@ -116,7 +131,16 @@ bridge_event_deliver_handle :: proc(conn: ^ws.Connection, text: string) {
     action, why, delay := bridge_event_decide(ledger, local, frame.final, busy_reason)
     if action == .Answer_Stored { outcome, class, reason = entry.outcome, "", ""; return }
     if kind == "bot" || kind == "lease" { reason = "unknown_kind"; return }
-    if frame.delivery.notice.line != "message" && frame.delivery.notice.line != "events" do return
+    shell_run := frame.delivery.notice.line == contracts.DELIVERY_NOTICE_SHELL_RUN
+    if !shell_run && frame.delivery.notice.line != "message" && frame.delivery.notice.line != "events" do return
+    if shell_run {
+        // The notice text is admitted durably on every path, so it never needs the agent
+        // to be idle: a busy, booting or bot-busy agent reads it from its inbox. Only an
+        // absent agent is started for it, and never a quiet one (its user stopped it).
+        quiet, _ := frame.delivery.notice.quiet.?
+        if action == .Start && quiet do action = .Type_Notice
+        else if !found && (action == .Retry || action == .Fatal || action == .Answer_Started) do action = .Type_Notice
+    }
     now := bridge_event_now_proc()
     switch action {
     case .Answer_Stored:
@@ -133,8 +157,12 @@ bridge_event_deliver_handle :: proc(conn: ^ws.Connection, text: string) {
             class, reason, retry = ("fatal" if frame.final else "retry"), bridge_event_ledger_failure_reason(), (0 if frame.final else 60_000)
             return
         }
+        if shell_run && !bridge_event_shell_run_admit_proc(frame.agent_instance_id, frame.delivery) {
+            class, reason = ("fatal" if frame.final else "retry"), "notice_failed"
+            return
+        }
         if action == .Type_Notice {
-            if !bridge_event_notice_proc(frame.agent_instance_id, frame.delivery.notice) {
+            if !shell_run && !bridge_event_notice_proc(frame.agent_instance_id, frame.delivery.notice) {
                 class, reason = ("fatal" if frame.final else "retry"), "notice_failed"
                 return
             }

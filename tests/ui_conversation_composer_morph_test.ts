@@ -106,13 +106,14 @@ async function fixture(options: Options, run: (ctx: any) => Promise<void>) {
 
 test('conversation composer is the morph shell: collapsed pill keeps classic IDs; focus opens, leaving collapses, empty Escape closes', async () => {
   await fixture({}, async ({ q, expanded, focusIn, blurTo, outside, dom }) => {
+    // Empty: the send slot is the runtime control; typing makes it Send.
     const card = q('conversation-composer-card');
     assert.equal(card.hasAttribute('data-composer-morph'), true);
     assert.equal(expanded(), 'false');
     assert.ok(card.classList.contains('ui-frost-card'), 'frost rim kept');
     for (const id of ['conversation-composer-shell', 'conversation-composer-frost', 'conversation-composer-context', 'conversation-composer-bridge-chip',
       'conversation-runtime-status-chip', 'conversation-composer-status', 'conversation-composer-input', 'conversation-composer-toolbar', 'conversation-attach-btn',
-      'conversation-attach-input', 'conversation-runtime-menu-btn', 'conversation-composer-send-btn',
+      'conversation-attach-input', 'conversation-runtime-menu-btn', 'conversation-composer-runtime-btn',
       'conversation-composer-morph-context', 'conversation-composer-morph-tools', 'conversation-composer-morph-trailing', 'conversation-composer-morph-spacer']) {
       assert.ok(q(id), `${id} rendered`);
     }
@@ -138,7 +139,8 @@ test('restored whitespace-only draft holds the composer open without focus; Cmd/
   await fixture({ draft: '   ' }, async ({ q, wait, expanded }) => {
     await wait(() => (q('conversation-composer-input') as HTMLTextAreaElement).value === '   ', 'restored draft');
     assert.equal(expanded(), 'true');
-    assert.equal((q('conversation-composer-send-btn') as HTMLButtonElement).disabled, true, 'whitespace still cannot be sent');
+    assert.equal(q('conversation-composer-send-btn'), null, 'whitespace is nothing to send: the button is the runtime control');
+    assert.ok(q('conversation-composer-runtime-btn'));
   });
 });
 
@@ -196,15 +198,12 @@ test('the composer shows no needs-you pill or attention rows (the chain overview
   });
 });
 
-test('pending reconfiguration (recovery) keeps Reset/Apply visible at full size while unfocused, and the field stays editable', async () => {
-  await fixture({ recovery: true }, async ({ q, wait, expanded }) => {
-    await wait(() => Boolean(q('conversation-reconfigure-apply-btn')), 'pending actions');
-    assert.ok(q('conversation-reconfigure-reset-btn'));
-    assert.equal(q('conversation-configuration-read-only'), null, 'the composer is never read-only');
+test('a configuration change needing recovery leaves the composer alone (the settings panel owns Retry and Discard)', async () => {
+  await fixture({ recovery: true }, async ({ q, wait }) => {
+    await wait(() => Boolean(q('conversation-composer-input')), 'composer');
+    assert.equal(q('conversation-reconfigure-apply-btn'), null);
+    assert.equal(q('conversation-reconfigure-reset-btn'), null);
     assert.equal((q('conversation-composer-input') as HTMLTextAreaElement).disabled, false, 'the field stays editable');
-    assert.equal(q('conversation-composer-send-btn'), null, 'pending actions replace send');
-    assert.equal(q('conversation-composer-morph-tools'), null, 'no tools beside pending actions');
-    assert.equal(expanded(), 'true', 'pending actions hold it open');
   });
 });
 

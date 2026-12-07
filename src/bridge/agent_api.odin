@@ -550,8 +550,8 @@ bridge_agent_route_target :: proc(route: Bridge_Agent_Route) -> string {
 
 bridge_agent_params_bool :: proc(params, key: string) -> bool {
 	// accepts "key":true or "key":"true"
-	if strings.contains(params, strings.concatenate({"\"", key, "\":true"})) do return true
-	if bridge_local_extract_json_string(params, key, "") == "true" do return true
+	if strings.contains(params, strings.concatenate({"\"", key, "\":true"}, context.temp_allocator)) do return true
+	if bridge_local_extract_json_string(params, key, "", context.temp_allocator) == "true" do return true
 	return false
 }
 

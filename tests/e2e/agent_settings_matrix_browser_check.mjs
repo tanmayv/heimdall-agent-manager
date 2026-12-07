@@ -214,34 +214,6 @@ try {
     await page.close();
   }
 
-  // 3) Flag off: no gear, no panel; the old modal opens from the overflow menu and applies.
-  for (const width of [1440, 390]) {
-    const label = `${width}/flag-off`;
-    const page = await newPage(width, label);
-    const q = (id) => page.locator(`[data-debug-id="${id}"]`);
-    await page.goto(`http://127.0.0.1:${port}/tests/fixtures/agent-settings-panel.html?state=idle&flag=off`);
-    await q('conversation-thread-overflow-menu-btn').waitFor();
-    await page.waitForTimeout(300);
-    check(`${label} no gear`, (await q('conversation-agent-settings-btn').count()) === 0);
-    check(`${label} no panel`, (await q('agent-panel').count()) === 0);
-    await q('conversation-thread-overflow-menu-btn').click();
-    await q('conversation-thread-settings-action').click();
-    await q('conversation-runtime-modal').waitFor();
-    const modal = q('conversation-runtime-modal');
-    // Stage a bridge move through the modal's bridge cards.
-    await modal.getByText('dawnstar', { exact: true }).click();
-    const changed = (await modal.textContent()).includes('Restarts the agent');
-    check(`${label} modal stages a bridge move`, changed);
-    await page.waitForTimeout(200);
-    await page.screenshot({ path: path.join(evidence, `t8-${width}-flag-off-modal.png`) });
-    const apply = q('conversation-runtime-modal-apply-btn');
-    check(`${label} modal Apply enabled`, !(await apply.isDisabled()));
-    await apply.click();
-    await page.waitForFunction(() => (window.__reconfigurations || []).length === 1, null, { timeout: 5000 }).catch(() => {});
-    const posted = await page.evaluate(() => window.__reconfigurations || []);
-    check(`${label} modal Apply posts one reconfiguration`, posted.length === 1 && posted[0].bridge_id === 'brg_dawnstar' && posted[0].expected_revision === 7, JSON.stringify(posted));
-    await page.close();
-  }
 } finally {
   await browser.close();
   await server.close();

@@ -58,10 +58,11 @@ export interface AgentSettingsPanelState {
   headingRef: React.RefObject<HTMLHeadingElement | null>;
 }
 
-export function useAgentSettingsPanelState(options: { enabled?: boolean; width?: number } = {}): AgentSettingsPanelState {
-  const enabled = options.enabled !== false;
+export function useAgentSettingsPanelState(options: { width?: number; dock?: boolean } = {}): AgentSettingsPanelState {
   const viewportWidth = useViewportWidth();
-  const mode = agentSettingsPanelMode(options.width ?? viewportWidth);
+  const widthMode = agentSettingsPanelMode(options.width ?? viewportWidth);
+  // `dock: false` (a chat in the side pane): never a docked column; a drawer instead.
+  const mode = options.dock === false && widthMode === 'docked' ? 'drawer' : widthMode;
   const [docked, setDocked] = useState<boolean>(() => readAgentSettingsPanelOpen());
   const [overlay, setOverlay] = useState(false);
   const gearRef = useRef<HTMLButtonElement | null>(null);
@@ -69,7 +70,7 @@ export function useAgentSettingsPanelState(options: { enabled?: boolean; width?:
   // Set by a user action; consumed by the focus effect after the panel (un)mounts.
   const pendingFocus = useRef<'heading' | 'gear' | null>(null);
 
-  const open = enabled && (mode === 'docked' ? docked : overlay);
+  const open = mode === 'docked' ? docked : overlay;
 
   const setOpen = useCallback((next: boolean) => {
     pendingFocus.current = next ? 'heading' : 'gear';

@@ -192,8 +192,8 @@ test('top-left cluster clears the traffic lights and gate screens get a drag sur
   assert.match(authGate, /useWindowChrome\(\)/);
   assert.match(authGate, /return <>\{gateDragStrip\}\{screen\}<\/>/);
   // Focused pages need the inset so their controls clear the native window controls.
-  // secure-form link, stream viewer, setup, device add, provider enrollment, artifact.
-  assert.equal(appShellSource.match(/className="window-gate-pad fixed inset-x-0 top-0/g)?.length, 6);
+  // secure-form link, stream viewer, setup, device add, provider enrollment, artifact, plan.
+  assert.equal(appShellSource.match(/className="window-gate-pad fixed inset-x-0 top-0/g)?.length, 7);
   assert.match(appShellSource, /data-debug-id="setup-standalone-page"\s+className="window-gate-pad fixed inset-x-0 top-0 /);
   assert.match(appShellSource, /data-debug-id="artifact-standalone-page"\s+className="window-gate-pad fixed inset-x-0 top-0 /);
 });
