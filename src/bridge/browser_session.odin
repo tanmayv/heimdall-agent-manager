@@ -40,9 +40,109 @@ browser_file_exists :: proc(path: string) -> bool {
 	return err == nil && info.type == .Regular
 }
 
-// The newest <cache>/chromium-<n>/chrome-linux*/chrome, by revision number.
-// Other Playwright browsers (chromium_headless_shell-*, firefox-*) are skipped.
-browser_playwright_chrome :: proc(cache: string, allocator := context.allocator) -> string {
+// Where Chromium may live on this machine besides PATH: the OS the bridge runs
+// on and the directories the per-OS install and Playwright paths hang off.
+// Tests build one for another OS so every layout is checked on Linux.
+Browser_Platform :: struct {
+	os:                runtime.Odin_OS_Type,
+	home:              string, // $HOME (or %USERPROFILE% on Windows)
+	program_files:     string, // %ProgramFiles%
+	program_files_x86: string, // %ProgramFiles(x86)%
+	local_app_data:    string, // %LOCALAPPDATA%
+}
+
+browser_platform_current :: proc(allocator := context.allocator) -> Browser_Platform {
+	p := Browser_Platform{os = ODIN_OS, home = cfg_lib.home_dir(allocator)}
+	when ODIN_OS == .Windows {
+		p.program_files = os.get_env_alloc("ProgramFiles", allocator)
+		p.program_files_x86 = os.get_env_alloc("ProgramFiles(x86)", allocator)
+		p.local_app_data = os.get_env_alloc("LOCALAPPDATA", allocator)
+	}
+	return p
+}
+
+// Standard install locations of Chrome, Chromium, Edge and Brave, in order.
+// Linux has none: its browsers are on PATH. A base directory that is not
+// known (an unset environment variable) drops its candidates.
+browser_standard_candidates :: proc(p: Browser_Platform, allocator := context.allocator) -> []string {
+	out := make([dynamic]string, allocator)
+	add :: proc(out: ^[dynamic]string, base: string, rest: ..string) {
+		if base == "" do return
+		parts := make([dynamic]string, context.temp_allocator)
+		append(&parts, base)
+		append(&parts, ..rest)
+		joined, err := filepath.join(parts[:], out.allocator)
+		if err == nil do append(out, joined)
+	}
+	#partial switch p.os {
+	case .Darwin:
+		add(&out, "/Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome")
+		add(&out, p.home, "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome")
+		add(&out, "/Applications", "Chromium.app", "Contents", "MacOS", "Chromium")
+		add(&out, "/Applications", "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge")
+		add(&out, "/Applications", "Brave Browser.app", "Contents", "MacOS", "Brave Browser")
+	case .Windows:
+		add(&out, p.program_files, "Google", "Chrome", "Application", "chrome.exe")
+		add(&out, p.program_files_x86, "Google", "Chrome", "Application", "chrome.exe")
+		add(&out, p.local_app_data, "Google", "Chrome", "Application", "chrome.exe")
+		add(&out, p.program_files_x86, "Microsoft", "Edge", "Application", "msedge.exe")
+		add(&out, p.program_files, "Microsoft", "Edge", "Application", "msedge.exe")
+	}
+	return out[:]
+}
+
+// Playwright's browser cache for the platform: ~/.cache/ms-playwright (Linux),
+// ~/Library/Caches/ms-playwright (macOS), %LOCALAPPDATA%\ms-playwright
+// (Windows). "" when its base directory is unknown.
+browser_playwright_cache :: proc(p: Browser_Platform, allocator := context.allocator) -> string {
+	parts: []string
+	#partial switch p.os {
+	case .Linux:
+		parts = {p.home, ".cache", "ms-playwright"}
+	case .Darwin:
+		parts = {p.home, "Library", "Caches", "ms-playwright"}
+	case .Windows:
+		parts = {p.local_app_data, "ms-playwright"}
+	case:
+		return ""
+	}
+	if parts[0] == "" do return ""
+	joined, err := filepath.join(parts, allocator)
+	if err != nil do return ""
+	return joined
+}
+
+// The Chromium layout inside one Playwright chromium-<n> directory: the
+// prefix of its platform directory and the executable inside it.
+@(private = "file", rodata)
+browser_playwright_linux := [?]string{"chrome"}
+@(private = "file", rodata)
+browser_playwright_mac := [?]string{
+	"Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+	"Chromium.app/Contents/MacOS/Chromium",
+}
+@(private = "file", rodata)
+browser_playwright_win := [?]string{"chrome.exe"}
+
+@(private = "file")
+browser_playwright_layout :: proc(target: runtime.Odin_OS_Type) -> (prefix: string, executables: []string) {
+	#partial switch target {
+	case .Linux:
+		return "chrome-linux", browser_playwright_linux[:]
+	case .Darwin:
+		return "chrome-mac", browser_playwright_mac[:]
+	case .Windows:
+		return "chrome-win", browser_playwright_win[:]
+	}
+	return "", nil
+}
+
+// The newest <cache>/chromium-<n>/<platform dir>*/<executable>, by revision
+// number, in the platform's layout (browser_playwright_layout). Other
+// Playwright browsers (chromium_headless_shell-*, firefox-*) are skipped.
+browser_playwright_chrome :: proc(cache: string, target: runtime.Odin_OS_Type = ODIN_OS, allocator := context.allocator) -> string {
+	prefix, executables := browser_playwright_layout(target)
+	if prefix == "" do return ""
 	dir, err := os.open(cache)
 	if err != nil do return ""
 	infos, read_err := os.read_dir(dir, -1, context.temp_allocator)
@@ -67,21 +167,23 @@ browser_playwright_chrome :: proc(cache: string, allocator := context.allocator)
 		if entries_err != nil do continue
 		names := make([dynamic]string, context.temp_allocator)
 		for entry in entries {
-			if entry.type == .Directory && strings.has_prefix(entry.name, "chrome-linux") do append(&names, entry.name)
+			if entry.type == .Directory && strings.has_prefix(entry.name, prefix) do append(&names, entry.name)
 		}
 		slice.sort(names[:])
-		for name in names {
-			chrome := filepath.join({root, name, "chrome"}, context.temp_allocator) or_continue
+		for name in names do for executable in executables {
+			chrome := filepath.join({root, name, executable}, context.temp_allocator) or_continue
 			if browser_file_exists(chrome) do return strings.clone(chrome, allocator)
 		}
 	}
 	return ""
 }
 
-// Resolution order: [bridge].browser_binary, then PATH, then the newest
-// Playwright Chromium (Linux). A configured binary that does not exist is an
-// error rather than a reason to fall back to something else.
-browser_binary_resolve :: proc(configured, playwright_cache: string, lookup: Browser_Binary_Lookup = bridge_runtime_find_on_path,
+// Resolution order: [bridge].browser_binary, then PATH, then the platform's
+// standard install locations (browser_standard_candidates), then the newest
+// Playwright Chromium (browser_playwright_cache). A configured binary that
+// does not exist is an error rather than a reason to fall back to something
+// else.
+browser_binary_resolve :: proc(configured: string, platform: Browser_Platform, lookup: Browser_Binary_Lookup = bridge_runtime_find_on_path,
 	allocator := context.allocator) -> (binary: string, problem: string) {
 	if configured != "" {
 		expanded := bridge_expand_home(configured)
@@ -96,23 +198,13 @@ browser_binary_resolve :: proc(configured, playwright_cache: string, lookup: Bro
 			return strings.clone(found, allocator), ""
 		}
 	}
-	if playwright_cache != "" {
-		if chrome := browser_playwright_chrome(playwright_cache, allocator); chrome != "" do return chrome, ""
+	for candidate in browser_standard_candidates(platform, context.temp_allocator) {
+		if browser_file_exists(candidate) do return strings.clone(candidate, allocator), ""
 	}
-	return "", "no Chromium found: set [bridge] browser_binary, or put chromium or google-chrome on PATH"
-}
-
-browser_playwright_cache :: proc(allocator := context.allocator) -> string {
-	when ODIN_OS == .Linux {
-		home := cfg_lib.home_dir()
-		defer delete(home)
-		if home == "" do return ""
-		joined, err := filepath.join({home, ".cache", "ms-playwright"}, allocator)
-		if err != nil do return ""
-		return joined
-	} else {
-		return ""
+	if cache := browser_playwright_cache(platform, context.temp_allocator); cache != "" {
+		if chrome := browser_playwright_chrome(cache, platform.os, allocator); chrome != "" do return chrome, ""
 	}
+	return "", "no Chromium found: set [bridge] browser_binary, put chromium or google-chrome on PATH, or install Chrome, Chromium or Edge in its standard location"
 }
 
 // The documented shared-browser launch (docs/browser-profile.md).
@@ -178,8 +270,8 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != agent_port && active != browser_proxy_bound_port() {
 		if existing, state := stream_cdp_verified(active, profile); state == .Verified do return existing, .Ready, "", active
 	}
-	cache := browser_playwright_cache(context.temp_allocator)
-	binary, problem := browser_binary_resolve(configured_binary, cache, allocator = context.temp_allocator)
+	platform := browser_platform_current(context.temp_allocator)
+	binary, problem := browser_binary_resolve(configured_binary, platform, allocator = context.temp_allocator)
 	if binary == "" do return {}, .No_Binary, problem, 0
 	null_path := "NUL" when ODIN_OS == .Windows else "/dev/null"
 	null, null_err := os.open(null_path, os.O_WRONLY)
@@ -1225,7 +1317,12 @@ browser_session_worker :: proc(data: rawptr) {
 			port = browser_private_port(profile, agent_port)
 			binary = bridge_config.browser_binary
 		}
-		if profile == "" || port == 0 { reason = "browser_unavailable"; return }
+		if profile == "" || port == 0 {
+			fmt.eprintfln("bridge browser: shared browser unavailable: no browser profile directory or CDP port (data_dir=%q daemon_id=%q profile=%q port=%d); check [daemon] data_dir in config.toml",
+				bridge_config.data_dir, bridge_config.daemon_id, profile, port)
+			reason = "browser_unavailable"
+			return
+		}
 		// Serialize so two first opens do not both launch Chromium.
 		sync.mutex_lock(&browser_launch_mu)
 		ensured: Browser_Ensure
