@@ -1,6 +1,7 @@
 package http
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:strings"
@@ -243,6 +244,12 @@ _ar_exited :: proc(run_id: string, notify: bool, status := "exited", agent := "i
 }
 
 @(private = "file")
+_ar_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner, text: string) -> Agent_Run_Exited_Outcome {
+	outcome, _ := agent_run_exited_apply(h, bridge_id, owner, text)
+	return outcome
+}
+
+@(private = "file")
 _ar_notices :: proc(f: ^AR_Fixture, bridge_id: string, extra := "") -> int {
 	return _ar_count(f, fmt.tprintf(`SELECT count(*) FROM event_outbox WHERE subject='dlv.%s.%s.notice' AND envelope_json LIKE '%%"line":"shell_run"%%' AND envelope_json LIKE '%%"run_status":"exited"%%' AND envelope_json LIKE '%%"exit_code":3%%' %s;`, f.base.owner_user_id, bridge_id, extra))
 }
@@ -255,7 +262,7 @@ agent_run_exited_wakes_the_callers_bridge_and_routes_a_durable_notice :: proc(t:
 	run := _ar_run_id(f.target)
 
 	// The TARGET reports; the wake and the notice go to the agent's own bridge.
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Applied)
 	if testing.expect_value(t, len(_ar_wakes), 1) {
 		testing.expect_value(t, _ar_wakes[0].bridge_id, f.caller)
 		testing.expect(t, strings.contains(_ar_wakes[0].body, `"type":"agent_run_wait_wake"`) && strings.contains(_ar_wakes[0].body, run), _ar_wakes[0].body)
@@ -269,13 +276,13 @@ agent_run_exited_wakes_the_callers_bridge_and_routes_a_durable_notice :: proc(t:
 	// written durably (the pipeline retries it when the bridge reconnects).
 	_ar_wake_offline = true
 	run2 := fmt.tprintf("run_%s_0000000000ff", contracts.agent_run_bridge_hex(f.target, context.temp_allocator))
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, f.base.owner_user_id, _ar_exited(run2, true)), Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, f.base.owner_user_id, _ar_exited(run2, true)), Agent_Run_Exited_Outcome.Applied)
 	testing.expect_value(t, _ar_notices(&f, f.caller), 2)
 
 	// A foreground run the caller still waits on: wake only, no notice.
 	_ar_wake_offline = false
 	run3 := fmt.tprintf("run_%s_00000000aaaa", contracts.agent_run_bridge_hex(f.target, context.temp_allocator))
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run3, false)), Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run3, false)), Agent_Run_Exited_Outcome.Applied)
 	testing.expect_value(t, len(_ar_wakes), 2)
 	testing.expect_value(t, _ar_notices(&f, f.caller), 2)
 	testing.expect_value(t, _ar_count(&f, "SELECT count(*) FROM shell_sessions;"), 0)
@@ -287,7 +294,7 @@ agent_run_exited_never_starts_a_user_stopped_agent :: proc(t: ^testing.T) {
 	context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
 	f: AR_Fixture; _ar_open(t, &f, stopped_by = "user"); defer _ar_close(&f)
 	run := _ar_run_id(f.target)
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Applied)
 	testing.expect_value(t, _ar_notices(&f, f.caller, `AND envelope_json LIKE '%"quiet":true%'`), 1)
 }
 
@@ -298,15 +305,60 @@ agent_run_exited_refuses_reports_a_bridge_may_not_make :: proc(t: ^testing.T) {
 	f: AR_Fixture; _ar_open(t, &f); defer _ar_close(&f)
 	run := _ar_run_id(f.target)
 	// A run that names another bridge.
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.caller, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Invalid)
+	testing.expect_value(t, _ar_apply(&f.h, f.caller, "", _ar_exited(run, true)), Agent_Run_Exited_Outcome.Invalid)
 	// Another owner's bridge reporting for this owner's agent.
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.alien, "", _ar_exited(_ar_run_id(f.alien), true)), Agent_Run_Exited_Outcome.Invalid)
+	testing.expect_value(t, _ar_apply(&f.h, f.alien, "", _ar_exited(_ar_run_id(f.alien), true)), Agent_Run_Exited_Outcome.Invalid)
 	// Not an end state, unknown status, malformed.
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true, status = "running")), Agent_Run_Exited_Outcome.Invalid)
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true, status = "exploded")), Agent_Run_Exited_Outcome.Invalid)
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", `{"type":"agent_run_exited"`), Agent_Run_Exited_Outcome.Invalid)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run, true, status = "running")), Agent_Run_Exited_Outcome.Invalid)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run, true, status = "exploded")), Agent_Run_Exited_Outcome.Invalid)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", `{"type":"agent_run_exited"`), Agent_Run_Exited_Outcome.Invalid)
 	// An agent that no longer exists: nothing to do.
-	testing.expect_value(t, agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true, agent = "inst_gone")), Agent_Run_Exited_Outcome.Ignored)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(run, true, agent = "inst_gone")), Agent_Run_Exited_Outcome.Ignored)
 	testing.expect_value(t, len(_ar_wakes), 0)
 	testing.expect_value(t, _ar_count(&f, "SELECT count(*) FROM event_outbox;"), 0)
+}
+
+// F1: the target drops its on-disk report only on the Hub's ack, and the Hub never
+// acks a report whose notice it could not write; a re-sent report is not a second notice.
+@(test)
+agent_run_exited_is_acked_only_once_handled_and_replays_do_not_duplicate :: proc(t: ^testing.T) {
+	arena := _ar_arena(); defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+	f: AR_Fixture; _ar_open(t, &f); defer _ar_close(&f)
+	run := _ar_run_id(f.target)
+
+	// The notice cannot be written (the pipeline refuses the caller's bridge): Failed,
+	// no row, and no ack, so the target keeps the report and re-sends it.
+	testing.expect(t, sqlite.exec(&f.base.conn, fmt.tprintf(`UPDATE bridges SET capabilities_json='' WHERE bridge_id='%s';`, f.caller)))
+	outcome, run_id := agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true))
+	testing.expect_value(t, outcome, Agent_Run_Exited_Outcome.Failed)
+	testing.expect_value(t, run_id, run)
+	testing.expect_value(t, agent_run_exited_ack_frame(outcome, run_id), "")
+	testing.expect_value(t, _ar_count(&f, "SELECT count(*) FROM pipeline_deliveries;"), 0)
+
+	// The re-send after recovery is applied and acked.
+	testing.expect(t, sqlite.exec(&f.base.conn, fmt.tprintf(`UPDATE bridges SET capabilities_json='{{"features":["event_pipeline_v1"]}}' WHERE bridge_id='%s';`, f.caller)))
+	outcome, run_id = agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true))
+	testing.expect_value(t, outcome, Agent_Run_Exited_Outcome.Applied)
+	ack := agent_run_exited_ack_frame(outcome, run_id)
+	wire: contracts.Agent_Run_Exited_Ack_Wire
+	testing.expect(t, json.unmarshal_string(ack, &wire, allocator = context.temp_allocator) == nil, ack)
+	testing.expect(t, wire.type == contracts.AGENT_RUN_EXITED_ACK_COMMAND && wire.run_id == run && wire.command_id != "", ack)
+	testing.expect_value(t, _ar_notices(&f, f.caller), 1)
+
+	// Its ack was lost and the target re-sends: acked again, still one notice.
+	outcome, _ = agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true))
+	testing.expect_value(t, outcome, Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, _ar_notices(&f, f.caller), 1)
+	testing.expect_value(t, _ar_count(&f, "SELECT count(*) FROM pipeline_deliveries;"), 1)
+
+	// Final refusals are acked too (they would never be accepted); an unreadable frame cannot be.
+	outcome, run_id = agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true, status = "running"))
+	testing.expect_value(t, outcome, Agent_Run_Exited_Outcome.Invalid)
+	testing.expect(t, agent_run_exited_ack_frame(outcome, run_id) != "")
+	outcome, run_id = agent_run_exited_apply(&f.h, f.target, "", _ar_exited(run, true, agent = "inst_gone"))
+	testing.expect_value(t, outcome, Agent_Run_Exited_Outcome.Ignored)
+	testing.expect(t, agent_run_exited_ack_frame(outcome, run_id) != "")
+	outcome, run_id = agent_run_exited_apply(&f.h, f.target, "", `{"type":"agent_run_exited"`)
+	testing.expect_value(t, agent_run_exited_ack_frame(outcome, run_id), "")
 }

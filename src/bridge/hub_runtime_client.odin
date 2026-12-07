@@ -1180,6 +1180,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.AGENT_RUN_KILL_COMMAND, bridge_hub_cmd_agent_run},
 	{contracts.AGENT_RUN_BACKGROUND_COMMAND, bridge_hub_cmd_agent_run},
 	{contracts.AGENT_RUN_WAIT_WAKE_COMMAND, bridge_hub_cmd_agent_run_wait_wake},
+	{contracts.AGENT_RUN_EXITED_ACK_COMMAND, bridge_hub_cmd_agent_run_exited_ack},
 	{"notify_title_nudge", bridge_hub_cmd_notify_title_nudge},
 	{"task_status_changed_notify", bridge_hub_cmd_task_status_changed_notify},
 	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
@@ -1576,6 +1577,14 @@ bridge_hub_cmd_agent_run :: proc(conn: ^ws.Connection, text: string) {
 // ended. Fire-and-forget from the Hub; no reply.
 bridge_hub_cmd_agent_run_wait_wake :: proc(conn: ^ws.Connection, text: string) {
 	agent_run_remote_handle_wake(text)
+}
+
+// bridge_hub_cmd_agent_run_exited_ack: the Hub handled one of this bridge's relayed
+// run exit reports; only now is its envelope removed. No reply.
+bridge_hub_cmd_agent_run_exited_ack :: proc(conn: ^ws.Connection, text: string) {
+	ack: contracts.Agent_Run_Exited_Ack_Wire
+	if json.unmarshal_string(text, &ack, allocator = context.temp_allocator) != nil do return
+	agent_run_hub_acked(ack.run_id)
 }
 
 bridge_hub_cmd_notify_shell_run :: proc(conn: ^ws.Connection, text: string) {

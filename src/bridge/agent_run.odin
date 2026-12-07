@@ -219,9 +219,9 @@ Agent_Run_Backend :: struct {
 	// probe fills out[i] for run_ids[i]; false when the roster could not be read.
 	probe:  proc(run_ids: []string, out: []Agent_Run_Probe) -> bool,
 	notify: proc(agent_instance_id, run_id, notice: string) -> bool,
-	// hub_queue hands a remote run's exit envelope to the Hub WS exit queue; both
-	// strings are cloned. The queue removes outbox_path once the frame is sent.
-	hub_queue: proc(event_json, outbox_path: string),
+	// hub_queue hands a remote run's exit report to the Hub WS exit queue (cloned).
+	// The envelope stays on disk until the Hub acks it (agent_run_hub_acked).
+	hub_queue: proc(event_json: string),
 }
 
 agent_run_backend: Agent_Run_Backend = {
@@ -232,17 +232,18 @@ agent_run_backend: Agent_Run_Backend = {
 	hub_queue = agent_run_hub_queue,
 }
 
-// agent_run_hub_queue appends to the same at-least-once queue shell exits use
-// (bridge_shell_exited_drain_outgoing sends it on the Hub WS loop and only then
-// removes the envelope; a restart reloads what was not sent).
-agent_run_hub_queue :: proc(event_json, outbox_path: string) {
+// agent_run_hub_queue appends to the queue shell exits use, which sends it on the Hub
+// WS loop. No outbox path is given to that queue: a sent frame is not yet a handled
+// one, so the envelope is removed only by the Hub's agent_run_exited_ack.
+agent_run_hub_queue :: proc(event_json: string) {
 	sync.mutex_lock(&bridge_runtime_mutex)
 	defer sync.mutex_unlock(&bridge_runtime_mutex)
-	append(&bridge_shell_exited_outgoing, Bridge_Shell_Exited_Outgoing{
-		event_json  = strings.clone(event_json, _agent_run_heap()),
-		outbox_path = strings.clone(outbox_path, _agent_run_heap()),
-	})
+	append(&bridge_shell_exited_outgoing, Bridge_Shell_Exited_Outgoing{event_json = strings.clone(event_json, _agent_run_heap())})
 }
+
+// An unacked remote exit report is handed to the Hub queue again after this long
+// (the Hub could not apply it, or the socket dropped after the send).
+agent_run_hub_resend_ms: i64 = 60_000
 
 // Kill escalation grace (SIGTERM -> SIGKILL). A variable only so tests are not slow.
 agent_run_kill_grace_ms := 5000
@@ -1082,13 +1083,13 @@ agent_run_outbox_enqueue :: proc(dir: string, r: Agent_Run, now_ms: i64) {
 	sync.atomic_store(&_agent_run_outbox_pending, true)
 }
 
-// Envelope paths already handed to the Hub WS exit queue by this process. That queue
-// owns their delivery (and removes the file once sent), so the drain must not hand
-// them over again; the set is rebuilt from the directory on every drain, so a path
-// the queue has removed falls out of it. A restart starts empty and re-hands
-// whatever is still on disk, which is the at-least-once replay.
+// Envelope paths handed to the Hub WS exit queue by this process, and when. A remote
+// report stays on disk until the Hub acks it; until then it is handed over again
+// every agent_run_hub_resend_ms. The map is rebuilt from the directory on every
+// drain, so an acked (removed) envelope falls out of it. A restart starts empty and
+// re-hands whatever is still on disk, which is the at-least-once replay.
 @(private = "file")
-_agent_run_hub_handed: map[string]bool
+_agent_run_hub_handed: map[string]i64
 // Set once the Hub runtime has created its exit queue (bridge_hub_runtime_start).
 // Recovery runs before that, so until then remote envelopes stay on disk only.
 @(private = "file")
@@ -1124,7 +1125,8 @@ agent_run_outbox_drain :: proc() {
 	entries := bridge_shell_exited_outbox_load(dir, bridge_now_unix_ms())
 	defer delete(entries)
 	heap := _agent_run_heap()
-	handed := make(map[string]bool, allocator = heap)
+	now := bridge_now_unix_ms()
+	handed := make(map[string]i64, allocator = heap)
 	defer {
 		for k in _agent_run_hub_handed do delete(k, heap)
 		delete(_agent_run_hub_handed)
@@ -1145,9 +1147,15 @@ agent_run_outbox_drain :: proc() {
 				left += 1 // retried once the Hub queue exists
 				continue
 			}
-			// The Hub queue delivers it; hand it over once per process.
-			if !_agent_run_hub_handed[e.path] do agent_run_backend.hub_queue(e.event_json, e.path)
-			handed[strings.clone(e.path, heap)] = true
+			// Hand it to the Hub queue, again if the Hub has not acked it in time. It
+			// counts as left: the sweep keeps draining until the ack removes it.
+			handed_at, was_handed := _agent_run_hub_handed[e.path]
+			if !was_handed || now - handed_at >= agent_run_hub_resend_ms {
+				agent_run_backend.hub_queue(e.event_json)
+				handed_at = now
+			}
+			handed[strings.clone(e.path, heap)] = handed_at
+			left += 1
 			continue
 		}
 		agent := ev.agent_instance_id
@@ -1164,6 +1172,30 @@ agent_run_outbox_drain :: proc() {
 		}
 	}
 	if left > 0 do sync.atomic_store(&_agent_run_outbox_pending, true)
+}
+
+// agent_run_hub_acked is the Hub's agent_run_exited_ack: the report for run_id was
+// handled (or will never be accepted), so its envelope is removed. Unknown run ids
+// are ignored (an ack for a report already removed).
+agent_run_hub_acked :: proc(run_id: string) {
+	if _, valid := agent_run_id_bridge_hex(run_id); !valid do return
+	sync.mutex_lock(&_agent_run_outbox_mu)
+	defer sync.mutex_unlock(&_agent_run_outbox_mu)
+	dir := _agent_run_current_dir()
+	defer delete(dir)
+	entries := bridge_shell_exited_outbox_load(dir, bridge_now_unix_ms())
+	defer delete(entries)
+	heap := _agent_run_heap()
+	for e in entries {
+		defer bridge_shell_exited_outbox_entry_free(e)
+		if e.session_id != run_id do continue
+		bridge_shell_exited_outbox_remove(e.path)
+		for k in _agent_run_hub_handed do if k == e.path {
+			delete_key(&_agent_run_hub_handed, k)
+			delete(k, heap)
+			break
+		}
+	}
 }
 
 // agent_run_outbox_mark_pending makes the next drain look at the directory (startup).

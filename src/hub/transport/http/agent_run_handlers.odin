@@ -37,6 +37,9 @@ import project_service "odin_test:hub/service/project"
 // the run notifies on exit, routes a durable shell_run notice through the delivery
 // pipeline (HEIM_DELIVER), which retries while that bridge is offline. A user-stopped
 // agent is never started for it: the notice is marked quiet and waits in its inbox.
+// The Hub then answers agent_run_exited_ack; until it does, the target keeps the
+// report on disk and re-sends it, so a notice that could not be written (or a report
+// lost to a crash or a dropped socket) is retried rather than lost.
 
 AGENT_RUN_RELAY_START_TIMEOUT_MS   :: 30_000
 AGENT_RUN_RELAY_READ_TIMEOUT_MS    :: 15_000
@@ -68,6 +71,18 @@ agent_run_notice_route := proc(h: ^Bridge_Handlers, input: delivery.Route_Input)
 	if h.delivery == nil || h.uow_factory == nil do return "", domain.domain_error(.Internal_Error, "delivery pipeline is not configured")
 	uow, began, err := iface.unit_of_work_begin(h.uow_factory)
 	if !began do return "", err
+	// A re-sent report (its ack was lost) must not tell the agent twice while the
+	// first notice is still on its way: run ids are unique, so the ref names it.
+	repo := &uow.repos.pipeline_deliveries
+	if open, found, open_err := repo.open_by_ref(repo.ctx, input.ref); open_err.code == .None && found {
+		open := open
+		defer domain.pipeline_delivery_destroy(&open)
+		same := open.kind == input.kind && open.agent_instance_id == input.agent_instance_id
+		id := strings.clone(open.delivery_id, context.temp_allocator)
+		iface.unit_of_work_rollback(&uow)
+		if same do return id, {}
+		return "", domain.domain_error(.Conflict, "another delivery already uses this run id")
+	}
 	id, route_err := delivery.route(h.delivery, &uow, input)
 	if route_err.code != .None {
 		iface.unit_of_work_rollback(&uow)
@@ -221,15 +236,35 @@ Agent_Run_Exited_Outcome :: enum {
 	Applied, // wake pushed (when the host bridge is connected) and, if asked, notice routed
 	Ignored, // nothing to do: the agent no longer exists
 	Invalid, // malformed, or the frame names a run/agent this bridge may not speak for
-	Failed,  // the durable notice could not be written; the bridge's outbox retries
+	Failed,  // the durable notice could not be written: no ack, so the target re-sends
 }
 
 // agent_run_exited_apply handles one exit report. bridge_id is the sending socket's
 // bridge and owner its owner ("" = look it up): a bridge may only report runs whose id
-// names IT, for agents of ITS owner.
-agent_run_exited_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner, text: string) -> Agent_Run_Exited_Outcome {
+// names IT, for agents of ITS owner. run_id is the report's run id (for the ack; ""
+// when the frame could not be read).
+agent_run_exited_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner, text: string) -> (outcome: Agent_Run_Exited_Outcome, run_id: string) {
 	ev: contracts.Agent_Run_Exited_Wire
-	if json.unmarshal_string(text, &ev, allocator = context.temp_allocator) != nil do return .Invalid
+	if json.unmarshal_string(text, &ev, allocator = context.temp_allocator) != nil do return .Invalid, ""
+	run_id = ev.run_id
+	return _agent_run_exited_apply(h, bridge_id, owner, ev), run_id
+}
+
+// agent_run_exited_ack_frame is the ack for a handled report (heap; "" for none).
+// Applied, Ignored and Invalid are final answers; Failed is not acked, so the target
+// re-sends it.
+agent_run_exited_ack_frame :: proc(outcome: Agent_Run_Exited_Outcome, run_id: string) -> string {
+	if outcome == .Failed do return ""
+	if _, valid := contracts.agent_run_id_bridge_hex(run_id); !valid do return ""
+	frame, err := json.marshal(contracts.Agent_Run_Exited_Ack_Wire{
+		type = contracts.AGENT_RUN_EXITED_ACK_COMMAND, command_id = _agent_run_command_id("cmd_ara_"), run_id = run_id,
+	})
+	if err != nil do return ""
+	return string(frame)
+}
+
+@(private = "file")
+_agent_run_exited_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner: string, ev: contracts.Agent_Run_Exited_Wire) -> Agent_Run_Exited_Outcome {
 	if ev.type != contracts.AGENT_RUN_EXITED_FRAME || !contracts.agent_run_id_routes_to(ev.run_id, bridge_id) do return .Invalid
 	if !contracts.agent_run_status_known(ev.status) || ev.status == "running" do return .Invalid
 	if strings.trim_space(ev.agent_instance_id) == "" || len(ev.agent_instance_id) > 128 do return .Invalid

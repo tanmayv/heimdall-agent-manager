@@ -18,7 +18,10 @@ package main
 //   - an unreachable target releases a wait with a recoverable bridge_offline after the
 //     grace; the run is not touched;
 //   - the watchdog notifies the agent once after 2 minutes unreachable;
-//   - the target refuses other agents' runs and runs of other bridges.
+//   - the target refuses other agents' runs and runs of other bridges;
+//   - an exit report stays on disk until the Hub acks it and is re-sent until then;
+//   - a lost push still ends the wait through the status poll;
+//   - reply frames are real JSON whatever the message holds.
 
 import "base:runtime"
 import json "core:encoding/json"
@@ -103,7 +106,7 @@ ARR_RUN_BACKEND :: Agent_Run_Backend{
 		append(&_arr.notices, strings.concatenate({agent_instance_id, "|", run_id}, _arr_heap()))
 		return true
 	},
-	hub_queue = proc(event_json, outbox_path: string) {
+	hub_queue = proc(event_json: string) {
 		sync.mutex_lock(&_arr.mu)
 		defer sync.mutex_unlock(&_arr.mu)
 		append(&_arr.queued, strings.clone(event_json, _arr_heap()))
@@ -235,6 +238,7 @@ Arr_Env :: struct {
 	saved_auto:                            bool,
 	saved_poll:                            int,
 	saved_offline_grace:                   i64,
+	saved_resend:                          i64,
 }
 
 @(private = "file")
@@ -248,6 +252,7 @@ _arr_begin :: proc(name: string) -> Arr_Env {
 	env.saved_backend, env.saved_remote = agent_run_backend, agent_run_remote_backend
 	env.saved_grace, env.saved_auto = agent_run_kill_grace_ms, agent_run_sweep_autostart
 	env.saved_poll, env.saved_offline_grace = agent_run_remote_poll_ms, agent_run_remote_offline_grace_ms
+	env.saved_resend = agent_run_hub_resend_ms
 	bridge_config.data_dir, bridge_config.daemon_id = env.root, ARR_CALLER
 	agent_run_backend = ARR_RUN_BACKEND
 	agent_run_remote_backend = Agent_Run_Remote_Backend{
@@ -278,6 +283,7 @@ _arr_end :: proc(t: ^testing.T, env: ^Arr_Env) {
 	agent_run_backend, agent_run_remote_backend = env.saved_backend, env.saved_remote
 	agent_run_kill_grace_ms, agent_run_sweep_autostart = env.saved_grace, env.saved_auto
 	agent_run_remote_poll_ms, agent_run_remote_offline_grace_ms = env.saved_poll, env.saved_offline_grace
+	agent_run_hub_resend_ms = env.saved_resend
 	bridge_config.data_dir, bridge_config.daemon_id = env.saved_data_dir, env.saved_daemon
 	_ = os.remove_all(env.root)
 	delete(env.root)
@@ -550,4 +556,89 @@ agent_run_remote_target_refuses_other_agents_and_other_bridges_runs :: proc(t: ^
 	testing.expect(t, strings.contains(reply, `"code":"forbidden"`), reply)
 	delete(reply)
 	testing.expect_value(t, _arr.spawns, 1)
+}
+
+@(private = "file")
+_arr_outbox_count :: proc(env: ^Arr_Env) -> int {
+	dir := agent_run_dir(env.root)
+	defer delete(dir)
+	entries := bridge_shell_exited_outbox_load(dir, bridge_now_unix_ms())
+	defer delete(entries)
+	for e in entries do bridge_shell_exited_outbox_entry_free(e)
+	return len(entries)
+}
+
+@(test)
+agent_run_remote_exit_report_stays_until_the_hub_acks_it :: proc(t: ^testing.T) {
+	env := _arr_begin("ack")
+	defer _arr_end(t, &env)
+	id := _arr_start(t, &env, background = true)
+	_arr_finish(id, 0)
+	testing.expect_value(t, len(_arr.queued), 1)
+	// Sent is not handled: the report stays on disk.
+	testing.expect_value(t, _arr_outbox_count(&env), 1)
+	bridge_config.daemon_id = ARR_TARGET
+	agent_run_outbox_drain() // inside the resend interval: not handed again
+	testing.expect_value(t, len(_arr.queued), 1)
+	// No ack in time (the Hub could not write the notice, or the socket dropped): re-sent.
+	agent_run_hub_resend_ms = 0
+	agent_run_outbox_drain()
+	testing.expect_value(t, len(_arr.queued), 2)
+	testing.expect_value(t, _arr_outbox_count(&env), 1)
+	// The ack, through the WS handler, removes it; nothing is sent after that.
+	ack, _ := json.marshal(contracts.Agent_Run_Exited_Ack_Wire{type = contracts.AGENT_RUN_EXITED_ACK_COMMAND, command_id = "cmd_ack", run_id = id}, allocator = context.temp_allocator)
+	bridge_hub_cmd_agent_run_exited_ack(nil, string(ack))
+	testing.expect_value(t, _arr_outbox_count(&env), 0)
+	agent_run_outbox_mark_pending()
+	agent_run_outbox_drain()
+	bridge_config.daemon_id = ARR_CALLER
+	testing.expect_value(t, len(_arr.queued), 2)
+}
+
+@(test)
+agent_run_remote_wait_ends_on_the_poll_when_the_push_is_lost :: proc(t: ^testing.T) {
+	env := _arr_begin("poll")
+	defer _arr_end(t, &env)
+	agent_run_remote_poll_ms = 100
+	id := _arr_start(t, &env)
+	_arr_write_output(&env, id, 2)
+	th := thread.create_and_start(proc() {
+		time.sleep(250 * time.Millisecond)
+		// The run ends on the target, but no agent_run_wait_wake ever arrives.
+		sync.mutex_lock(&_arr.mu)
+		_arr.status_override = "exited"
+		sync.mutex_unlock(&_arr.mu)
+	})
+	a, text := _arr_rpc(t, "run.wait", fmt.tprintf(`{{"run_id":"%s","timeout_ms":30000}}`, id))
+	thread.join(th); thread.destroy(th)
+	testing.expect(t, a.ok && strings.contains(text, "out 2"), text)
+	testing.expect(t, _arr_count(fmt.tprintf("GET api/v1/bridges/%s/agent-runs/%s/status", ARR_TARGET, id)) >= 3, "polled more than once")
+}
+
+@(test)
+agent_run_remote_reply_frames_are_json :: proc(t: ^testing.T) {
+	message := "bad \"cwd\"\nsecond line \\ done"
+	reply := agent_run_reply_error("cmd \"1\"", "invalid_cwd", message)
+	defer delete(reply)
+	frame: contracts.Agent_Run_Result_Wire
+	testing.expect(t, json.unmarshal_string(reply, &frame, allocator = context.temp_allocator) == nil, reply)
+	e, has := frame.error.?
+	testing.expect(t, has && !frame.ok && frame.type == contracts.AGENT_RUN_RESULT_FRAME && frame.command_id == "cmd \"1\"", reply)
+	testing.expect(t, e.code == "validation_failed" && e.cause == "invalid_cwd" && e.message == message, reply)
+
+	ok := agent_run_reply_from_local("c2", `{"v":1,"id":"","ok":true,"data":{"run_id":"run_x","label":"a \"b\"\nc"}}`)
+	defer delete(ok)
+	frame = {}
+	testing.expect(t, json.unmarshal_string(ok, &frame, allocator = context.temp_allocator) == nil, ok)
+	obj, is_obj := frame.data.(json.Object)
+	testing.expect(t, frame.ok && is_obj && obj["label"].(json.String) == "a \"b\"\nc", ok)
+	_, has = frame.error.?
+	testing.expect(t, !has, ok)
+
+	failed := agent_run_reply_from_local("c3", `{"ok":false,"error":{"code":"output_reclaimed","message":"gone \"now\""}}`)
+	defer delete(failed)
+	frame = {}
+	testing.expect(t, json.unmarshal_string(failed, &frame, allocator = context.temp_allocator) == nil, failed)
+	e, has = frame.error.?
+	testing.expect(t, has && e.code == "gone" && e.cause == "output_reclaimed" && e.message == "gone \"now\"", failed)
 }

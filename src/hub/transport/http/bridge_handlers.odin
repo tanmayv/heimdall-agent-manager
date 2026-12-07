@@ -2913,11 +2913,18 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		// A relayed agent run ended on THIS bridge (agent_run_handlers.odin): wake the
 		// caller's bridge and, when asked, route the durable notice. No row is written
 		// for the run itself; a refusal is answered so protocol drift shows.
+		// The ack lets the target drop its on-disk report; a report that failed (the
+		// notice could not be written) is not acked, so the target re-sends it.
 		owner := connection.owner_id if connection != nil else ""
-		if outcome := agent_run_exited_apply(h, bridge_id, owner, text); outcome == .Invalid {
+		outcome, run_id := agent_run_exited_apply(h, bridge_id, owner, text)
+		if outcome == .Invalid {
 			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Validation_Failed, "invalid_agent_run_exited", "agent_run_exited could not be accepted"))
 			_ = write_ws_text_frame_locked(h, bridge_id, client, refusal)
 			delete(refusal)
+		}
+		if ack := agent_run_exited_ack_frame(outcome, run_id); ack != "" {
+			_ = write_ws_text_frame_locked(h, bridge_id, client, ack)
+			delete(ack)
 		}
 	case contracts.AGENT_WAKE_STUCK_FRAME:
 		if _, ok := bridge_apply_wake_stuck_frame(h, bridge_id, text); !ok {

@@ -1,5 +1,6 @@
 package contracts
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
@@ -25,6 +26,9 @@ AGENT_RUN_BACKGROUND_COMMAND :: "agent_run_background"
 AGENT_RUN_WAIT_WAKE_COMMAND  :: "agent_run_wait_wake"
 AGENT_RUN_RESULT_FRAME       :: "agent_run_result"
 AGENT_RUN_EXITED_FRAME       :: "agent_run_exited"
+// Hub -> target bridge: the exit report was handled (wake pushed and, when asked, the
+// notice committed) or will never be accepted. Only then may the target drop it.
+AGENT_RUN_EXITED_ACK_COMMAND :: "agent_run_exited_ack"
 
 // The enc_spec `kind` binding of a relayed start (its session_id is the run id).
 AGENT_RUN_ENC_SPEC_KIND :: "agent_run"
@@ -144,6 +148,33 @@ Agent_Run_Exited_Wire :: struct {
 	finished_unix_ms:  i64         `json:"finished_unix_ms"`,
 	notify_on_exit:    bool        `json:"notify_on_exit"`,
 	remote:            Maybe(bool) `json:"remote,omitempty"`,
+}
+
+// Agent_Run_Result_Wire is the target bridge's answer to every Agent_Run_Command
+// (AGENT_RUN_RESULT_FRAME): data on success, else error {code, cause, message}, where
+// code is an Error_Code name and cause the target's own local code.
+Agent_Run_Result_Wire :: struct {
+	type:       string                        `json:"type"`,
+	command_id: string                        `json:"command_id"`,
+	ok:         bool                          `json:"ok"`,
+	data:       json.Value                    `json:"data,omitempty"`,
+	error:      Maybe(Agent_Run_Result_Error) `json:"error,omitempty"`,
+}
+
+Agent_Run_Result_Error :: struct {
+	code:    string `json:"code"`,
+	cause:   string `json:"cause"`,
+	message: string `json:"message"`,
+}
+
+// Agent_Run_Exited_Ack_Wire is the Hub's acknowledgement of one agent_run_exited
+// report (AGENT_RUN_EXITED_ACK_COMMAND). The target bridge keeps the report on disk
+// and re-sends it until this arrives, so a report the Hub could not apply (a failed
+// notice write, a crash, a dropped socket) is never lost.
+Agent_Run_Exited_Ack_Wire :: struct {
+	type:       string `json:"type"`,
+	command_id: string `json:"command_id"`,
+	run_id:     string `json:"run_id"`,
 }
 
 // Agent_Run_Wait_Wake_Wire is the Hub -> caller bridge push for a finished relayed run.

@@ -504,6 +504,15 @@ agent_run_remote_annotate :: proc(data, flag, message: string) -> string {
 	return string(out)
 }
 
+// agent_run_remote_bare_view is the view a released wait answers with when it never
+// read the run's status (temp-allocated).
+agent_run_remote_bare_view :: proc(run_id, target: string) -> string {
+	out, _ := json.marshal(struct {
+		run_id, bridge_id: string,
+	}{run_id, target}, allocator = context.temp_allocator)
+	return string(out)
+}
+
 // agent_run_remote_wait parks a foreground caller on a run on another bridge.
 agent_run_remote_wait :: proc(request_id, run_id, target, params: string, rec: Bridge_Local_Agent_Token_Record, peer: local_socket.Socket, have_peer: bool) -> string {
 	timeout_ms := bridge_local_extract_json_int(params, "timeout_ms", BRIDGE_SHELL_WAIT_DEFAULT_MS)
@@ -527,8 +536,10 @@ agent_run_remote_wait :: proc(request_id, run_id, target, params: string, rec: B
 			last_data = r.data
 			v, _ := agent_run_remote_view(r.data)
 			if v.status != "" && v.status != "running" {
-				log_params := fmt.tprintf(`{{"tail":%d,"threshold":%d}}`, BRIDGE_SHELL_TAIL_KEEP, BRIDGE_SHELL_TAIL_THRESHOLD)
-				lr := agent_run_remote_log(rec, target, run_id, log_params)
+				log_params, _ := json.marshal(struct {
+					tail, threshold: int,
+				}{BRIDGE_SHELL_TAIL_KEEP, BRIDGE_SHELL_TAIL_THRESHOLD}, allocator = context.temp_allocator)
+				lr := agent_run_remote_log(rec, target, run_id, string(log_params))
 				if agent_run_remote_reply_ok(lr) do return bridge_local_response_data(request_id, lr.data)
 				if lr.code == BRIDGE_SHELL_OUTPUT_RECLAIMED_CODE do return agent_run_remote_error(request_id, lr)
 				return bridge_local_response_data(request_id, agent_run_remote_annotate(r.data, "", "The run finished; its output could not be read just now. Try 'shell log' again."))
@@ -553,13 +564,13 @@ agent_run_remote_wait :: proc(request_id, run_id, target, params: string, rec: B
 		for {
 			if agent_run_peer_gone(peer, have_peer) {
 				_ = agent_run_remote_background(rec, target, run_id)
-				data := last_data if last_data != "" else fmt.tprintf(`{{"run_id":"%s","bridge_id":"%s"}}`, run_id, target)
+				data := last_data if last_data != "" else agent_run_remote_bare_view(run_id, target)
 				return bridge_local_response_data(request_id, agent_run_remote_annotate(data, "disconnected", "Caller disconnected; the run continues in the background."))
 			}
 			now = agent_run_remote_backend.now_ms()
 			if now >= deadline {
 				_ = agent_run_remote_background(rec, target, run_id)
-				data := last_data if last_data != "" else fmt.tprintf(`{{"run_id":"%s","bridge_id":"%s"}}`, run_id, target)
+				data := last_data if last_data != "" else agent_run_remote_bare_view(run_id, target)
 				return bridge_local_response_data(request_id, agent_run_remote_annotate(data, "timed_out", "Still running; the wait ended but the run was not affected. You will be notified when it finishes."))
 			}
 			if now >= next_poll do break
@@ -679,17 +690,24 @@ agent_run_reply_code :: proc(local: string) -> string {
 }
 
 agent_run_reply_error :: proc(command_id, local_code, message: string) -> string {
-	b := strings.builder_make()
-	strings.write_string(&b, `{"type":"`+contracts.AGENT_RUN_RESULT_FRAME+`","command_id":"`)
-	bridge_local_write_json_string(&b, command_id)
-	strings.write_string(&b, `","ok":false,"error":{"code":"`)
-	strings.write_string(&b, agent_run_reply_code(local_code))
-	strings.write_string(&b, `","cause":"`)
-	bridge_local_write_json_string(&b, local_code)
-	strings.write_string(&b, `","message":"`)
-	bridge_local_write_json_string(&b, message)
-	strings.write_string(&b, `"}}`)
-	return strings.to_string(b)
+	return agent_run_reply_frame(contracts.Agent_Run_Result_Wire{
+		type = contracts.AGENT_RUN_RESULT_FRAME, command_id = command_id, ok = false,
+		error = contracts.Agent_Run_Result_Error{code = agent_run_reply_code(local_code), cause = local_code, message = message},
+	})
+}
+
+// agent_run_reply_frame encodes a result frame (heap, owned by the caller).
+agent_run_reply_frame :: proc(frame: contracts.Agent_Run_Result_Wire) -> string {
+	out, err := json.marshal(frame)
+	if err != nil {
+		// Only an unencodable data value gets here; answer with a fixed error.
+		fallback, _ := json.marshal(contracts.Agent_Run_Result_Wire{
+			type = contracts.AGENT_RUN_RESULT_FRAME, command_id = frame.command_id,
+			error = contracts.Agent_Run_Result_Error{code = "internal_error", cause = "internal", message = "could not encode the run's answer"},
+		})
+		return string(fallback)
+	}
+	return string(out)
 }
 
 // agent_run_reply_owned is agent_run_reply_from_local for an envelope the caller owns
@@ -713,15 +731,7 @@ agent_run_reply_from_local :: proc(command_id, local_envelope: string) -> string
 		return agent_run_reply_error(command_id, "internal", "could not read the run's answer")
 	}
 	if !envelope.ok do return agent_run_reply_error(command_id, envelope.error.code, envelope.error.message)
-	data, merr := json.marshal(envelope.data, allocator = context.temp_allocator)
-	if merr != nil do return agent_run_reply_error(command_id, "internal", "could not encode the run's answer")
-	b := strings.builder_make()
-	strings.write_string(&b, `{"type":"`+contracts.AGENT_RUN_RESULT_FRAME+`","command_id":"`)
-	bridge_local_write_json_string(&b, command_id)
-	strings.write_string(&b, `","ok":true,"data":`)
-	strings.write_string(&b, string(data))
-	strings.write_string(&b, "}")
-	return strings.to_string(b)
+	return agent_run_reply_frame(contracts.Agent_Run_Result_Wire{type = contracts.AGENT_RUN_RESULT_FRAME, command_id = command_id, ok = true, data = envelope.data})
 }
 
 // agent_run_serve_command answers one relayed agent_run_* command (the reply frame,

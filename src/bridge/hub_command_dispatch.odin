@@ -341,7 +341,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 2, retry_safe = true}, true
 	case "agent_run_kill", "agent_run_background":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 1}, true
-	case "agent_run_wait_wake":
+	case "agent_run_wait_wake", "agent_run_exited_ack":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 1, retry_safe = true}, true
 	case "app_start":
 		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
