@@ -61,8 +61,11 @@ import {
   type SendNowBatch,
 } from '../chat/acpDelivery';
 import {
+  useCancelAgentTurnMutation,
   useFetchAgentIdentityQuery,
 } from '../../api/endpoints/agents';
+import { ComposerRuntimeButton } from '../chat/ComposerRuntimeButton';
+import { composerRuntimeAction, type ComposerRuntimeKind } from '../chat/composerRuntimeAction';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
 import {
   useListBridgeProvidersQuery,
@@ -1508,7 +1511,29 @@ export function AgentChatPane({
     const timer = setTimeout(() => setFinishedSeen(finishedAt), Math.max(0, 5000 - (Date.now() - finishedAt)));
     return () => clearTimeout(timer);
   }, [operationJustFinished, finishedAt]);
+  // The composer's Interrupt (its send button while empty and the agent is working).
+  const [cancelAgentTurn] = useCancelAgentTurnMutation();
+  const [interrupt, setInterrupt] = useState<{ pending: boolean; error?: string } | null>(null);
+  useEffect(() => { if (!isWorking) setInterrupt((cur) => (cur?.pending ? null : cur)); }, [isWorking]);
+  useEffect(() => {
+    if (!interrupt?.error) return undefined;
+    const timer = setTimeout(() => setInterrupt(null), 8000);
+    return () => clearTimeout(timer);
+  }, [interrupt?.error]);
+  const interruptTurn = async () => {
+    if (!agentInstanceId) return;
+    setInterrupt({ pending: true });
+    const result: any = await cancelAgentTurn({ instanceId: agentInstanceId, reason: 'user_interrupt' });
+    if (result?.error) setInterrupt({ pending: false, error: String(result.error?.message || result.error?.data?.message || 'the bridge did not answer') });
+  };
+  const runComposerRuntimeAction = (kind: ComposerRuntimeKind) => {
+    if (kind === 'interrupt') void interruptTurn();
+    else if (kind === 'stop') void runtimeConfig.stopRuntime();
+    else if (kind === 'start') void runtimeConfig.toggleRuntime();
+    else void forceRuntime('stop');
+  };
   const runtimeLine = runtimeActivityLine({
+    interrupt,
     runtimeStatus,
     startupStatus: String(instance?.startup_status || ''),
     pending: (Object.values(runtimeConfig.lifecycle.pending)[0] as LifecycleAction | undefined) ?? null,
@@ -2402,6 +2427,17 @@ export function AgentChatPane({
         }
       />
     );
+    // Nothing to send: the send button is the agent's runtime control.
+    const composerRuntimeKind = composerRuntimeAction({
+      empty: !draft.trim() && attachments.length === 0 && quotes.length === 0 && !voiceRecordingInline,
+      agentInstanceId,
+      needsStart,
+      isStarting,
+      runtimeStopping,
+      operationBlocksInput,
+      runtimeActionBusy,
+      isWorking: isWorking || Boolean(interrupt?.pending),
+    });
     const composerActions = {
       debugPrefix: 'conversation',
       mobile: isMobile,
@@ -2415,6 +2451,12 @@ export function AgentChatPane({
       recordDisabled: voice.recorder.phase !== 'idle' || normalSendBusy || configurationInputBlocked,
       recordActive: voice.recorder.phase !== 'idle',
       sendDisabled,
+      runtimeButton: composerRuntimeKind
+        ? (className: string, morph: boolean) => (
+          <ComposerRuntimeButton kind={composerRuntimeKind} onAction={runComposerRuntimeAction} debugPrefix="conversation"
+            className={className} morph={morph} agentLabel={agentInstanceLabel} bridgeLabel={runtimeConfig.bridgeLabel} />
+        )
+        : null,
       // Terminal and Tickets live in the side pane and the chain overview, not the composer.
     };
     const runtimeLabel = needsStart

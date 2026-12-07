@@ -128,6 +128,9 @@ export type ComposerActionsProps = {
   /** A recording is in progress or being previewed: the mic button shows pressed. */
   recordActive?: boolean;
   sendDisabled: boolean;
+  /** Nothing to send: the send button becomes this runtime control instead
+   *  (`runtimeButton(className, morph)`; ComposerRuntimeButton.tsx). */
+  runtimeButton?: ((className: string, morph: boolean) => ReactNode) | null;
   pendingActions?: ReactNode;
   /** Extra buttons after upload and the mic in the toolbar's leading group. */
   extraActions?: ReactNode;
@@ -144,10 +147,10 @@ export function MessageComposerActions(props: ComposerActionsProps) {
   return props.morph ? <MorphComposerActions {...props} morph={props.morph} /> : <ClassicComposerActions {...props} />;
 }
 
-function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, extraActions }: ComposerActionsProps) {
+function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions }: ComposerActionsProps) {
   const btn = mobile ? 'h-10 w-10 rounded-full' : 'h-9 w-9 rounded-xl';
   const iconSize = mobile ? 20 : 18;
-  const send = !pendingActions ? <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button> : null;
+  const send = pendingActions ? null : runtimeButton ? runtimeButton(btn, false) : <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button>;
   return <div data-debug-id={`${p}-composer-toolbar`} className="mt-2 flex min-w-0 items-center justify-between gap-1.5">
     {!pendingActions ? <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
       {onUpload ? <button type="button" data-debug-id={`${p}-attach-btn`} disabled={uploadDisabled} aria-label="Upload attachment" onClick={onUpload} className={`grid ${btn} place-items-center text-muted hover:bg-neutral-soft disabled:opacity-40`}><Icon name="plus" size={mobile ? 22 : 19} /></button> : null}
@@ -163,7 +166,7 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
 
 /** Morph layout: same controls, debug IDs and labels as the classic toolbar. The toolbar
  *  wrapper is `display: contents` so both groups position against the shell. */
-function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, pendingActions, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
+function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
   const tool = 'grid h-11 w-11 shrink-0 place-items-center rounded-[var(--radius-md)]';
   const hidden = !morph.expanded;
   const toolCount = !pendingActions
@@ -185,7 +188,7 @@ function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, o
         {!compactModel ? <span className="min-w-0 truncate">{model || 'Choose model'}</span> : null}
         <span data-composer-morph-chevron="" aria-hidden="true"><Icon name="chevron-down" size={16} className="shrink-0" /></span>
       </button> : null}
-      {pendingActions || (<button type="submit" data-debug-id={`${p}-composer-send-btn`} data-composer-morph-send="" disabled={sendDisabled} aria-label="Send message" className="grid shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40"><Icon name="arrow-up" size={20} /></button>)}
+      {pendingActions || (runtimeButton ? runtimeButton('', true) : <button type="submit" data-debug-id={`${p}-composer-send-btn`} data-composer-morph-send="" disabled={sendDisabled} aria-label="Send message" className="grid shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40"><Icon name="arrow-up" size={20} /></button>)}
     </div>
   </div>;
 }

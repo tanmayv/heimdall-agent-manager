@@ -32,6 +32,8 @@ export interface RuntimeActivityInput {
   operation: InstanceReconfiguration | null | undefined;
   /** A change that finished within the last few seconds ("Now on …" shows briefly). */
   operationJustFinished: boolean;
+  /** The composer's Interrupt: in flight, or why it failed. */
+  interrupt?: { pending: boolean; error?: string } | null;
 }
 
 const VERB: Partial<Record<LifecycleAction, string>> = {
@@ -108,6 +110,8 @@ export function runtimeActivityLine(input: RuntimeActivityInput): RuntimeLine | 
       return { key: `fail:${failed.action}`, tone: 'warning', text: `Couldn't ${verb}${failed.result.message ? `: ${failed.result.message}` : ''}`, action: { id: 'try_again', label: 'Try again' } };
     }
   }
+  if (input.interrupt?.error) return { key: 'fail:interrupt', tone: 'warning', text: `Couldn't interrupt the turn: ${input.interrupt.error}` };
+  if (input.interrupt?.pending) return { key: 'interrupting', tone: 'progress', text: 'Interrupting…' };
   if (input.operation) {
     const line = operationLine(input.operation, input.operationJustFinished);
     if (line) return line;
