@@ -955,6 +955,10 @@ MIGRATION_349_EXTENSION_VERSION_SYNC :: #load("migrations/349_extension_version_
 MIGRATION_350_EXTENSION_VERSION_SYNC :: #load("migrations/350_extension_version_sync_0_5_136.sql", string)
 
 MIGRATION_351_EXTENSION_VERSION_SYNC :: #load("migrations/351_extension_version_sync_0_5_137.sql", string)
+// Provider Groups (REQ-PG-1..5) and ACP by default (REQ-ACP-DEF-1).
+MIGRATION_PROVIDER_GROUPS_001_CORE :: #load("migrations/provider_groups_001_core.sql", string)
+MIGRATION_PROVIDER_GROUPS_002_ATTACH :: #load("migrations/provider_groups_002_attach.sql", string)
+MIGRATION_PROVIDER_GROUPS_003_ACP_DEFAULT :: #load("migrations/provider_groups_003_acp_default.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1360,6 +1364,9 @@ migration_order :: [?]string {
 	"349_extension_version_sync_0_5_135.sql",
 	"350_extension_version_sync_0_5_136.sql",
 	"351_extension_version_sync_0_5_137.sql",
+	"provider_groups_001_core.sql",
+	"provider_groups_002_attach.sql",
+	"provider_groups_003_acp_default.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1852,6 +1859,17 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// Provider Groups 001/002 each commit atomically before their ledger row;
+		// the last object each creates proves completion. 003 is an idempotent
+		// catalog UPDATE and simply reruns.
+		if name == "provider_groups_001_core.sql" && sqlite_object_exists(conn, "idx_provider_group_usage_bridge") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		if name == "provider_groups_002_attach.sql" && table_column_exists(conn, "bot_placement_candidates", "provider_group_strategy") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		// 108 is a single ALTER; a database that already has the column needs nothing.
 		if name == "108_agent_permission_mode.sql" && table_column_exists(conn, "agents", "permission_mode") {
 			mark_migration_applied(conn, name)
@@ -2006,6 +2024,9 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "provider_groups_001_core.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_001_CORE)
+	if name == "provider_groups_002_attach.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_002_ATTACH)
+	if name == "provider_groups_003_acp_default.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_003_ACP_DEFAULT)
 	if name == "351_extension_version_sync_0_5_137.sql" do return strings.clone(MIGRATION_351_EXTENSION_VERSION_SYNC)
 	if name == "350_extension_version_sync_0_5_136.sql" do return strings.clone(MIGRATION_350_EXTENSION_VERSION_SYNC)
 	if name == "349_extension_version_sync_0_5_135.sql" do return strings.clone(MIGRATION_349_EXTENSION_VERSION_SYNC)

@@ -126,6 +126,7 @@ test_rebased_migration_numbers_after_102_are_unique :: proc(t: ^testing.T) {
 		if name == "apps_001.sql" || name == "apps_002_grants.sql" || name == "apps_003_session_run.sql" || name == "apps_004_runtime.sql" || name == "apps_005_newest_version.sql" || name == "apps_005_secrets.sql" || name == "apps_006_links.sql" || name == "apps_007_registry.sql" || name == "apps_008_delete.sql" do continue
 		// Namespaced like apps_*: branches that add migrations in parallel never collide.
 		if strings.has_prefix(name, "budgets_") do continue
+		if strings.has_prefix(name, "provider_groups_") do continue
 		if name == "webhooks_002_dedupe_header.sql" || name == "webhooks_001.sql" || name == "actions_011_prompt_expiry.sql" || name == "actions_012_trigger_aggregate.sql" || name == "events_009_incremental_inbox.sql" || name == "actions_010_agent_automation_audit.sql" || name == "actions_007_filter_tree.sql" || name == "events_008_state_heads.sql" || name == "actions_009_batch_history.sql" || name == "actions_008_target_batches.sql" || name == "events_007_entity_versions.sql" || name == "actions_006_template_vars.sql" || name == "actions_001_reset.sql" || name == "actions_002_lookup_indexes.sql" || name == "actions_003_history_performance.sql" || name == "actions_004_bot_activity.sql" || name == "actions_005_settle.sql" || name == "agents_001_start_ref.sql" || name == "native_001_oidc_identities.sql" || name == "whatsapp_001_invite_only.sql" || name == "bots_web_001_channel.sql" || name == "bots_web_002_attachments.sql" || name == "bots_web_003_action_refs.sql" || name == "coordinator_idle_001_user_activity.sql" || name == "coordinator_idle_002_stop_reason.sql" do continue
 		if strings.has_prefix(name, "events_") {
 			if !testing.expectf(t, len(name) > 10, "%s has an events sequence", name) do continue
@@ -314,7 +315,8 @@ test_release_0_5_64_upgrades_whatsapp_and_copilot :: proc(t: ^testing.T) {
 				testing.expect(t, migration_applied(&conn, "224_copilot_acp_transport.sql"))
 				testing.expect(t, migration_applied(&conn, "225_extension_version_sync_0_5_64.sql"))
 				testing.expect(t, table_column_exists(&conn, "account_entitlements", "override_whatsapp_enabled"))
-				testing.expect_value(t, rmo_text(&conn, "SELECT default_transport FROM provider_catalog WHERE provider='copilot';"), "pty")
+				// provider_groups_003 makes ACP copilot's default at the head.
+				testing.expect_value(t, rmo_text(&conn, "SELECT default_transport FROM provider_catalog WHERE provider='copilot';"), "acp")
 				testing.expect_value(t, rmo_text(&conn, "SELECT transports FROM provider_catalog WHERE provider='copilot';"), "[\"pty\",\"acp\"]")
 				testing.expect_value(t, rmo_text(&conn, "PRAGMA integrity_check;"), "ok")
 			}

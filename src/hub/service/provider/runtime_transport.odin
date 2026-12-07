@@ -20,55 +20,116 @@ runtime_transport_validate :: proc(entry: domain.Provider_Catalog_Entry, transpo
  return {}
 }
 
+// Where a resolved transport came from, highest precedence last.
+Runtime_Transport_Source :: enum u8 {
+ Catalog_Default,   // provider_catalog.default_transport
+ Profile_Setting,   // bridge_provider_settings.transport of the bridge + profile
+ Entry_Transport,   // a Provider Group entry's transport pin
+ Instance_Override, // agent_instances.runtime_transport_override
+}
+
+// The result of resolve_runtime_transport_ex. transport is a literal ("pty" or
+// "acp"), never allocated. acp_fallback is set when ACP was only the catalog
+// default, was not ready for this bridge and profile, and the catalog also lists
+// PTY, so PTY was chosen instead (REQ-ACP-DEF-4); acp_fallback_reason is the
+// readiness verdict behind it, for an auditable notice.
+Runtime_Transport_Resolution :: struct {
+ transport:           string,
+ source:              Runtime_Transport_Source,
+ acp_fallback:        bool,
+ acp_fallback_reason: contracts.ACP_Availability_Reason,
+}
+
 // resolve_runtime_transport is the Hub's one transport resolver (G6, G7): every
 // launch and reconfiguration calls it, and the provider-status view calls its
 // precedence helper runtime_transport_select with the inputs it already holds;
 // nothing else applies the precedence. The transport is chosen per provider profile.
 //
-// Precedence (highest first):
+// Precedence (highest first, REQ-ACP-DEF-2):
 //   1. instance_override: one agent instance's explicit choice ("pty" | "acp"),
 //      set through instance reconfiguration (agent_instances.runtime_transport_override);
-//   2. the profile's setting on this bridge (bridge_provider_settings.transport
+//   2. entry_transport: the selected Provider Group entry's pin ("pty" | "acp";
+//      "" when the entry has none or the launch names no group);
+//   3. the profile's setting on this bridge (bridge_provider_settings.transport
 //      of bridge_id + profile_id; "" profile_id is the provider's default profile);
-//   3. the catalog default_transport.
+//   4. the catalog default_transport.
 // Every source passes the same catalog support/recipe checks. check_ready adds
 // the ACP readiness gate for the selected profile (require_acp_ready): a launch
 // checks it immediately before freezing the result; false returns the selection
-// only, as the provider-status view shows it.
-resolve_runtime_transport :: proc(service: ^Provider_Service, bridge_id, provider, profile_id: string, instance_override: string = "", check_ready := true) -> (string, domain.Domain_Error) {
- if instance_override!="" && !contracts.runtime_transport_valid(instance_override) do return "",domain.domain_error(.Invalid_Transport,"runtime_transport must be 'pty' or 'acp'")
- entry,found,err:=iface.provider_catalog_get(service.repo,provider)
+// only, as the provider-status view shows it. An explicit ACP choice (1-3) that
+// is not ready fails closed; ACP that is only the catalog default falls back to
+// PTY when the catalog lists PTY (runtime_transport_default_falls_back).
+// The result is caller-owned (context.allocator).
+resolve_runtime_transport :: proc(service: ^Provider_Service, bridge_id, provider, profile_id: string, instance_override: string = "", check_ready := true, entry_transport: string = "") -> (string, domain.Domain_Error) {
+ resolution,err:=resolve_runtime_transport_ex(service,bridge_id,provider,profile_id,instance_override,entry_transport,check_ready)
  if err.code!=.None do return "",err
- if !found do return "",domain.domain_error(.Unprocessable_Entity,"provider is unknown or deprecated")
+ return strings.clone(resolution.transport),{}
+}
+
+// resolve_runtime_transport_ex is resolve_runtime_transport with the source of
+// the choice and any ACP-to-PTY fallback reported (see Runtime_Transport_Resolution).
+resolve_runtime_transport_ex :: proc(service: ^Provider_Service, bridge_id, provider, profile_id: string, instance_override: string = "", entry_transport: string = "", check_ready := true) -> (Runtime_Transport_Resolution, domain.Domain_Error) {
+ if instance_override!="" && !contracts.runtime_transport_valid(instance_override) do return {},domain.domain_error(.Invalid_Transport,"runtime_transport must be 'pty' or 'acp'")
+ if entry_transport!="" && !contracts.runtime_transport_valid(entry_transport) do return {},domain.domain_error(.Invalid_Transport,"provider group entry transport must be 'pty' or 'acp'")
+ entry,found,err:=iface.provider_catalog_get(service.repo,provider)
+ if err.code!=.None do return {},err
+ if !found do return {},domain.domain_error(.Unprocessable_Entity,"provider is unknown or deprecated")
  defer domain.provider_catalog_entry_destroy(entry)
  profile:=domain.profile_effective_id(provider,profile_id)
  setting:=""
- if instance_override=="" {
+ if instance_override=="" && entry_transport=="" {
   read_err: domain.Domain_Error
   setting,read_err=iface.get_provider_transport(service.repo,bridge_id,provider,profile)
-  if read_err.code!=.None do return "",read_err
+  if read_err.code!=.None do return {},read_err
  }
  defer delete(setting)
- selected,serr:=runtime_transport_select(entry,setting,instance_override)
- if serr.code!=.None do return "",serr
+ selected,source,serr:=runtime_transport_select_source(entry,setting,instance_override,entry_transport)
+ if serr.code!=.None do return {},serr
+ resolution:=Runtime_Transport_Resolution{transport=selected,source=source}
  if check_ready && selected=="acp" {
-  if ready_err:=require_acp_ready(service,bridge_id,entry,profile);ready_err.code!=.None do return "",ready_err
+  verdict,report,has_status,verr:=acp_profile_verdict(service,bridge_id,entry,profile)
+  if verr.code!=.None do return {},verr
+  if verdict.reason!=.Ready {
+   if !runtime_transport_default_falls_back(entry,source,verdict) do return {},acp_availability_error(entry.provider,verdict,report,has_status)
+   resolution.transport="pty"
+   resolution.acp_fallback=true
+   resolution.acp_fallback_reason=verdict.reason
+  }
  }
- return strings.clone(selected),{}
+ return resolution,{}
 }
 
 // runtime_transport_select is the precedence itself, for an already-loaded
-// catalog entry and profile setting: instance override, else the profile's
-// setting, else the catalog default, validated against the entry. Only
-// resolve_runtime_transport and the provider-status view (which already holds
-// both inputs) call it. The result borrows from its inputs or is a literal.
-runtime_transport_select :: proc(entry: domain.Provider_Catalog_Entry, profile_setting, instance_override: string) -> (string, domain.Domain_Error) {
- if entry.state!="active" do return "",domain.domain_error(.Unprocessable_Entity,"provider is unknown or deprecated")
- transport:=instance_override
- if transport=="" do transport=profile_setting
- if transport=="" do transport=contracts.runtime_transport_or_pty(entry.default_transport)
- if terr:=runtime_transport_validate(entry,transport);terr.code!=.None do return "",terr
- return transport,{}
+// catalog entry and profile setting: instance override, else the group entry's
+// pin, else the profile's setting, else the catalog default, validated against
+// the entry. Only resolve_runtime_transport and the provider-status view (which
+// already holds both inputs) call it. The result is a literal.
+runtime_transport_select :: proc(entry: domain.Provider_Catalog_Entry, profile_setting, instance_override: string, entry_transport: string = "") -> (string, domain.Domain_Error) {
+ transport,_,err:=runtime_transport_select_source(entry,profile_setting,instance_override,entry_transport)
+ return transport,err
+}
+
+// runtime_transport_select_source is runtime_transport_select that also names
+// the source the choice came from.
+runtime_transport_select_source :: proc(entry: domain.Provider_Catalog_Entry, profile_setting, instance_override, entry_transport: string) -> (string, Runtime_Transport_Source, domain.Domain_Error) {
+ if entry.state!="active" do return "",.Catalog_Default,domain.domain_error(.Unprocessable_Entity,"provider is unknown or deprecated")
+ transport,source:=instance_override,Runtime_Transport_Source.Instance_Override
+ if transport=="" do transport,source=entry_transport,.Entry_Transport
+ if transport=="" do transport,source=profile_setting,.Profile_Setting
+ if transport=="" do transport,source=contracts.runtime_transport_or_pty(entry.default_transport),.Catalog_Default
+ if terr:=runtime_transport_validate(entry,transport);terr.code!=.None do return "",source,terr
+ // Return literals: callers may outlive the inputs.
+ return ("acp" if transport=="acp" else "pty"),source,{}
+}
+
+// runtime_transport_default_falls_back is the REQ-ACP-DEF-4 PTY fallback rule:
+// ACP that is only the catalog default, not ready on this bridge/profile, for a
+// provider whose catalog also lists PTY, launches on PTY instead of failing.
+// An explicit ACP choice (instance override, group entry pin or the profile's
+// setting) never falls back. Pure, so the provider-status view and Provider
+// Group selection apply the same rule as launches.
+runtime_transport_default_falls_back :: proc(entry: domain.Provider_Catalog_Entry, source: Runtime_Transport_Source, verdict: contracts.ACP_Availability) -> bool {
+ return source==.Catalog_Default && verdict.reason!=.Ready && contracts.provider_supports_transport(entry.transports_json,"pty")
 }
 
 // require_acp_ready gates ACP for one profile (profile_id is effective; the
@@ -76,17 +137,26 @@ runtime_transport_select :: proc(entry: domain.Provider_Catalog_Entry, profile_s
 // online bridge to re-detect (G5, acp_redetect.odin); the settings save passes
 // false because its handler starts the tracked install/Re-check itself.
 require_acp_ready :: proc(service: ^Provider_Service, bridge_id: string, entry: domain.Provider_Catalog_Entry, profile_id: string, redetect := true) -> domain.Domain_Error {
- bridge,found,err:=iface.bridge_get_bridge(service.bridges,bridge_id)
+ verdict,report,has_status,err:=acp_profile_verdict(service,bridge_id,entry,profile_id,redetect)
  if err.code!=.None do return err
- if !found do return domain.domain_error(.Not_Found,"bridge not found")
+ return acp_availability_error(entry.provider,verdict,report,has_status)
+}
+
+// acp_profile_verdict reads the bridge and its ACP reports and classifies ACP
+// for one profile (classify_acp_profile_availability). report is the adapter
+// report the verdict came from (temp-allocated); has_status says whether the
+// bridge has a status row for it. redetect: see require_acp_ready.
+acp_profile_verdict :: proc(service: ^Provider_Service, bridge_id: string, entry: domain.Provider_Catalog_Entry, profile_id: string, redetect := true) -> (verdict: contracts.ACP_Availability, report: string, has_status: bool, err: domain.Domain_Error) {
+ bridge,found,berr:=iface.bridge_get_bridge(service.bridges,bridge_id)
+ if berr.code!=.None do return {},"",false,berr
+ if !found do return {},"",false,domain.domain_error(.Not_Found,"bridge not found")
  defer domain.bridge_destroy(&bridge)
  profile:=domain.profile_effective_id(entry.provider,profile_id)
  adapter_json,profile_json:="",""
- has_status:=false
  // Only bridges that support ACP need their adapter status read.
  if contracts.bridge_supports_acp_runtime(bridge.capabilities_json) {
   statuses,serr:=iface.bridge_provider_status_list(service.repo,bridge_id)
-  if serr.code!=.None do return serr
+  if serr.code!=.None do return {},"",false,serr
   defer domain.bridge_provider_statuses_destroy(statuses)
   for status in statuses {
    if status.provider!=entry.provider do continue
@@ -95,10 +165,10 @@ require_acp_ready :: proc(service: ^Provider_Service, bridge_id: string, entry: 
    if id==profile && profile!=entry.provider do profile_json=strings.clone(status.acp_adapter_json,context.temp_allocator)
   }
  }
- verdict,report:=classify_acp_profile_availability(entry.provider,entry.acp_recipe_json,bridge.capabilities_json,adapter_json,profile,profile_json)
- // The launch still fails now; a retry sees the bridge's fresh report.
+ verdict,report=classify_acp_profile_availability(entry.provider,entry.acp_recipe_json,bridge.capabilities_json,adapter_json,profile,profile_json)
+ // The launch still fails (or falls back) now; a retry sees the bridge's fresh report.
  if redetect do acp_gate_redetect(service.redetector,bridge,entry.provider,report,verdict,time.now())
- return acp_availability_error(entry.provider,verdict,report,has_status || report==profile_json && profile_json!="")
+ return verdict,report,has_status || report==profile_json && profile_json!="",{}
 }
 
 // classify_acp_profile_availability is the ACP verdict for launching one

@@ -428,3 +428,85 @@ test_require_acp_ready_checks_the_selected_profile :: proc(t:^testing.T) {
  verdict,_=classify_acp_profile_availability("copilot",COPILOT_TRANSPORT_TEST_RECIPE,`{"features":["acp_runtime_v1"]}`,ready,"copilot",store.work_adapter)
  testing.expect_value(t,verdict.reason,contracts.ACP_Availability_Reason.Ready)
 }
+
+// REQ-ACP-DEF-2: instance override > Provider Group entry pin > the profile's
+// setting on the bridge > catalog default, each reported as the source.
+@(test)
+test_runtime_transport_entry_pin_precedence_and_source :: proc(t: ^testing.T) {
+ store:=Transport_Test_Store{features=`{"features":["acp_runtime_v1"]}`,transports=`["pty","acp"]`,default_transport="acp",recipe=TRANSPORT_TEST_RECIPE,
+ adapter=`{"installed":true,"state":"ready","version":"0.108.0","checked_at":"2026-11-18T00:00:00Z"}`}
+ repo:=iface.Provider_Repository{ctx=&store,get=transport_test_get,get_provider_transport=transport_test_override,list_status=transport_test_status}
+ bridges:=iface.Bridge_Repository{ctx=&store,get_bridge=transport_test_bridge}
+ svc:=Provider_Service{repo=&repo,bridges=&bridges}
+ Case :: struct {override, entry, setting, want: string, source: Runtime_Transport_Source}
+ for c in ([]Case{
+  {"", "", "", "acp", .Catalog_Default},
+  {"", "", "pty", "pty", .Profile_Setting},
+  {"", "acp", "pty", "acp", .Entry_Transport},
+  {"", "pty", "acp", "pty", .Entry_Transport},
+  {"acp", "pty", "pty", "acp", .Instance_Override},
+  {"pty", "acp", "acp", "pty", .Instance_Override},
+ }) {
+  store.override=c.setting
+  r,err:=resolve_runtime_transport_ex(&svc,"bridge","claude","",c.override,c.entry)
+  testing.expectf(t,err.code==.None && r.transport==c.want && r.source==c.source && !r.acp_fallback,"%v -> %v (%v)",c,r,err.message)
+  // The string form agrees.
+  s,serr:=resolve_runtime_transport(&svc,"bridge","claude","",c.override,entry_transport=c.entry)
+  testing.expectf(t,serr.code==.None && s==c.want,"%v string form %s",c,s);delete(s)
+ }
+ store.override=""
+ _,err:=resolve_runtime_transport_ex(&svc,"bridge","claude","","","ssh")
+ testing.expect_value(t,err.code,domain.Error_Code.Invalid_Transport)
+ // A pin the catalog does not list is refused like any other source.
+ store.transports=`["pty"]`;store.default_transport="pty"
+ _,err=resolve_runtime_transport_ex(&svc,"bridge","claude","","","acp")
+ testing.expect_value(t,err.code,domain.Error_Code.Invalid_Transport)
+}
+
+// REQ-ACP-DEF-4 Pass 2: ACP that is only the catalog default and not ready on
+// the bridge launches on PTY (with the readiness reason reported); an
+// explicit ACP choice still fails closed, and an ACP-only provider has no PTY.
+@(test)
+test_runtime_transport_catalog_default_acp_falls_back_to_pty :: proc(t: ^testing.T) {
+ ready:=`{"installed":true,"state":"ready","version":"0.108.0","checked_at":"2026-11-18T00:00:00Z"}`
+ store:=Transport_Test_Store{features="{}",transports=`["pty","acp"]`,default_transport="acp",recipe=TRANSPORT_TEST_RECIPE,adapter=ready}
+ repo:=iface.Provider_Repository{ctx=&store,get=transport_test_get,get_provider_transport=transport_test_override,list_status=transport_test_status}
+ bridges:=iface.Bridge_Repository{ctx=&store,get_bridge=transport_test_bridge}
+ svc:=Provider_Service{repo=&repo,bridges=&bridges}
+ r,err:=resolve_runtime_transport_ex(&svc,"bridge","claude","")
+ testing.expect(t,err.code==.None && r.transport=="pty" && r.acp_fallback && r.acp_fallback_reason==.Unsupported_Bridge && r.source==.Catalog_Default,err.message)
+ s,serr:=resolve_runtime_transport(&svc,"bridge","claude","")
+ testing.expect(t,serr.code==.None && s=="pty");delete(s)
+ store.features=`{"features":["acp_runtime_v1"]}`
+ store.adapter=`{"state":"missing","installed":false,"checked_at":"2026-11-18T00:00:00Z"}`
+ r,err=resolve_runtime_transport_ex(&svc,"bridge","claude","")
+ testing.expect(t,err.code==.None && r.transport=="pty" && r.acp_fallback && r.acp_fallback_reason==.Adapter_Missing,err.message)
+ // Selection only (check_ready=false) never consults readiness.
+ r,err=resolve_runtime_transport_ex(&svc,"bridge","claude","",check_ready=false)
+ testing.expect(t,err.code==.None && r.transport=="acp" && !r.acp_fallback)
+ // Explicit ACP choices fail closed.
+ store.override="acp"
+ _,err=resolve_runtime_transport_ex(&svc,"bridge","claude","")
+ testing.expect_value(t,err.code,domain.Error_Code.ACP_Unavailable)
+ store.override=""
+ _,err=resolve_runtime_transport_ex(&svc,"bridge","claude","","","acp")
+ testing.expect_value(t,err.code,domain.Error_Code.ACP_Unavailable)
+ _,err=resolve_runtime_transport_ex(&svc,"bridge","claude","","acp")
+ testing.expect_value(t,err.code,domain.Error_Code.ACP_Unavailable)
+ // ACP-only providers (kiro, opencode) have nothing to fall back to.
+ store.transports=`["acp"]`
+ _,err=resolve_runtime_transport_ex(&svc,"bridge","claude","")
+ testing.expect_value(t,err.code,domain.Error_Code.ACP_Unavailable)
+ // Ready: ACP with no fallback.
+ store.transports=`["pty","acp"]`;store.adapter=ready
+ r,err=resolve_runtime_transport_ex(&svc,"bridge","claude","")
+ testing.expect(t,err.code==.None && r.transport=="acp" && !r.acp_fallback,err.message)
+ // The pure rule.
+ entry:=domain.Provider_Catalog_Entry{provider="claude",transports_json=`["pty","acp"]`}
+ not_ready:=contracts.acp_availability_for(.Adapter_Missing)
+ testing.expect(t,runtime_transport_default_falls_back(entry,.Catalog_Default,not_ready))
+ for source in ([]Runtime_Transport_Source{.Profile_Setting,.Entry_Transport,.Instance_Override}) do testing.expect(t,!runtime_transport_default_falls_back(entry,source,not_ready))
+ testing.expect(t,!runtime_transport_default_falls_back(entry,.Catalog_Default,contracts.acp_availability_for(.Ready)))
+ entry.transports_json=`["acp"]`
+ testing.expect(t,!runtime_transport_default_falls_back(entry,.Catalog_Default,not_ready))
+}

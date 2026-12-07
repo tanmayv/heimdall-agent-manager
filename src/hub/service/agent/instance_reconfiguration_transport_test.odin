@@ -108,11 +108,13 @@ transport_omitted_scenario :: proc(t: ^testing.T, h: ^Start_Test) {
 	row := transport_test_commit(t, h, op)
 	testing.expect_value(t, row.runtime_transport, "acp")
 	testing.expect_value(t, row.runtime_transport_override, "")
-	// Unpinned instances keep following the bridge-wide setting on relaunch.
+	// Unpinned instances keep following the bridge-wide setting on relaunch;
+	// with it cleared they follow the catalog default, ACP since
+	// provider_groups_003 (the adapter is ready here).
 	start_test_sql(t, h, "UPDATE bridge_provider_settings SET transport=NULL; UPDATE agent_instances SET runtime_status='stopped', startup_status='stopped', stopped_by='user';")
 	ticket, start_err := start_begin(&h.service, start_test_auth(), "inst", {reason=.User_Start, ref = "unpinned", if_live = .Relaunch})
 	testing.expect_value(t, start_err.code, domain.Error_Code.None)
-	testing.expect_value(t, ticket.instance.runtime_transport, "pty")
+	testing.expect_value(t, ticket.instance.runtime_transport, "acp")
 	start_ticket_destroy(&ticket)
 }
 

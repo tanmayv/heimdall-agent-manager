@@ -1,0 +1,171 @@
+package providergroup
+
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sync"
+import "core:time"
+import contracts "odin_test:contracts"
+import domain "odin_test:hub/domain"
+
+// Provider_Group_Health is the Hub's in-memory record of provider choices that
+// recently failed on a bridge with an auth or quota fault (REQ-DET-5), so
+// selection skips them instead of failing over straight back onto them.
+//
+// No table and no loop: cooldowns live only as long as the Hub process (a
+// restart forgets them, and the first launch re-detects the fault), expiry is
+// checked lazily against the caller's clock, and the provider discovery and
+// user-retry paths clear them explicitly (health_clear). Same pattern as the
+// Bridge_Runtime_Registry and ACP_Redetector.
+//
+// A cooldown is keyed by (bridge_id, provider[, provider_profile[, model]]) at
+// the fault's scope: Entry blocks one model of one profile, Profile every model
+// of that login, Provider every profile of the provider on that bridge.
+Provider_Group_Health :: struct {
+	mutex:     sync.Mutex,
+	cooldowns: map[string]Cooldown, // keys and reason codes owned by allocator
+	allocator: mem.Allocator,
+}
+
+Cooldown :: struct {
+	scope:       contracts.Provider_Fault_Scope,
+	kind:        contracts.Provider_Fault_Kind,
+	reason_code: string,
+	until:       time.Time,
+}
+
+// Default cooldowns when the fault carries no retry hint (Open Decision #4).
+// Auth has no natural expiry: it lasts until cleared by a healthy discovery
+// report or a user retry, with this safety probe so a fixed login is retried
+// even if neither happens.
+AUTH_COOLDOWN :: 60 * time.Minute
+QUOTA_COOLDOWN :: 15 * time.Minute
+MODEL_UNAVAILABLE_COOLDOWN :: 10 * time.Minute
+
+health_init :: proc(h: ^Provider_Group_Health, allocator := context.allocator) {
+	h.allocator = allocator
+	h.cooldowns = make(map[string]Cooldown, allocator)
+}
+
+health_destroy :: proc(h: ^Provider_Group_Health) {
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	for key, value in h.cooldowns {delete(key, h.allocator); delete(value.reason_code, h.allocator)}
+	delete(h.cooldowns)
+	h.cooldowns = nil
+}
+
+// health_key is the map key of one cooldown; profile is normalized to its
+// effective id so "" and the provider id (the default profile) agree.
+@(private)
+health_key :: proc(scope: contracts.Provider_Fault_Scope, bridge_id, provider, profile, model: string, allocator := context.temp_allocator) -> string {
+	p := domain.profile_effective_id(provider, profile)
+	switch scope {
+	case .Provider: return fmt.aprintf("P\x00%s\x00%s", bridge_id, provider, allocator = allocator)
+	case .Profile:  return fmt.aprintf("A\x00%s\x00%s\x00%s", bridge_id, provider, p, allocator = allocator)
+	case .Entry:    return fmt.aprintf("E\x00%s\x00%s\x00%s\x00%s", bridge_id, provider, p, model, allocator = allocator)
+	}
+	return ""
+}
+
+// fault_cooldown is how long a fault blocks its scope; ok is false for faults
+// that do not cool a choice down (none, transient, fatal: the existing retry
+// and hold handling owns those).
+fault_cooldown :: proc(fault: contracts.Provider_Fault) -> (time.Duration, bool) {
+	hint := time.Duration(fault.retry_after_ms) * time.Millisecond
+	#partial switch fault.kind {
+	case .Auth_Required:
+		return AUTH_COOLDOWN, true
+	case .Quota_Exhausted, .Rate_Limited:
+		return hint if fault.retry_after_ms > 0 else QUOTA_COOLDOWN, true
+	case .Model_Unavailable:
+		return hint if fault.retry_after_ms > 0 else MODEL_UNAVAILABLE_COOLDOWN, true
+	}
+	return 0, false
+}
+
+// health_record cools down the fault's scope for (bridge, provider, profile,
+// model) from now. A longer existing cooldown on the same key is kept. Returns
+// false when the fault kind does not cool down.
+health_record :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, model: string, fault: contracts.Provider_Fault, now: time.Time) -> bool {
+	if h == nil || bridge_id == "" || provider == "" do return false
+	duration, cools := fault_cooldown(fault)
+	if !cools do return false
+	until := time.time_add(now, duration)
+	key := health_key(fault.scope, bridge_id, provider, profile, model)
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	if h.cooldowns == nil do h.cooldowns = make(map[string]Cooldown, h.allocator)
+	if existing, found := h.cooldowns[key]; found {
+		if time.diff(existing.until, until) <= 0 do return true
+		delete(existing.reason_code, h.allocator)
+		h.cooldowns[key] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until}
+		return true
+	}
+	h.cooldowns[strings.clone(key, h.allocator)] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until}
+	return true
+}
+
+// health_cooling reports the cooldown that currently blocks (bridge, provider,
+// profile, model), checking the Entry, Profile and Provider scopes; expired
+// cooldowns are dropped on the way. The returned reason_code is a temp clone.
+health_cooling :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, model: string, now: time.Time) -> (Cooldown, bool) {
+	if h == nil do return {}, false
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	if h.cooldowns == nil do return {}, false
+	for scope in ([3]contracts.Provider_Fault_Scope{.Entry, .Profile, .Provider}) {
+		key := health_key(scope, bridge_id, provider, profile, model)
+		value, found := h.cooldowns[key]
+		if !found do continue
+		if time.diff(now, value.until) <= 0 {
+			stored_key, _ := delete_key(&h.cooldowns, key)
+			delete(stored_key, h.allocator); delete(value.reason_code, h.allocator)
+			continue
+		}
+		out := value
+		out.reason_code = strings.clone(value.reason_code, context.temp_allocator)
+		return out, true
+	}
+	return {}, false
+}
+
+// health_clear drops cooldowns on bridge_id: every one when provider is "",
+// else that provider's (all scopes), narrowed to one profile when profile is
+// set (its Profile and Entry cooldowns; a Provider-scope cooldown is kept,
+// since it was not about that profile). Returns how many were dropped.
+health_clear :: proc(h: ^Provider_Group_Health, bridge_id: string, provider := "", profile := "") -> int {
+	if h == nil do return 0
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	if h.cooldowns == nil do return 0
+	doomed := make([dynamic]string, context.temp_allocator)
+	for key in h.cooldowns {
+		parts := strings.split(key, "\x00", context.temp_allocator)
+		if len(parts) < 3 || parts[1] != bridge_id do continue
+		if provider != "" && parts[2] != provider do continue
+		if provider != "" && profile != "" {
+			if parts[0] == "P" || len(parts) < 4 || parts[3] != domain.profile_effective_id(provider, profile) do continue
+		}
+		append(&doomed, key)
+	}
+	for key in doomed {
+		stored_key, value := delete_key(&h.cooldowns, key)
+		delete(value.reason_code, h.allocator)
+		delete(stored_key, h.allocator)
+	}
+	return len(doomed)
+}
+
+// health_clear_entry drops the Entry-scope cooldown of one choice (a user
+// retry of exactly that entry).
+health_clear_entry :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, model: string) -> bool {
+	if h == nil do return false
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	key := health_key(.Entry, bridge_id, provider, profile, model)
+	if key not_in h.cooldowns do return false
+	stored_key, value := delete_key(&h.cooldowns, key)
+	delete(stored_key, h.allocator); delete(value.reason_code, h.allocator)
+	return true
+}
