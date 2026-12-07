@@ -18,6 +18,7 @@ import {
   resolveStreamingMode,
 } from './streamingMode';
 import { createTerminalResizeDispatcher } from './terminalResizeDispatch';
+import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from './terminalFont';
 
 const xtermObj = xtermModule as Record<string, any>;
 const Terminal = (xtermObj.Terminal || xtermObj['default']?.Terminal || xtermObj['default']) as typeof TerminalType;
@@ -420,7 +421,7 @@ export function ShellTerminalPane({
       convertEol: !isStreamingActive,
       cursorBlink: true,
       cursorStyle: 'bar',
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: 12,
       lineHeight: 1.25,
       scrollback: 5000,
@@ -539,23 +540,9 @@ export function ShellTerminalPane({
       term.focus();
     }, 150);
 
-    const resizeObserver = new ResizeObserver(() => {
-      try {
-        if (container.clientWidth > 0 && container.clientHeight > 0) {
-          fitAddon.fit();
-          term.resize(Math.max(term.cols, 40), term.rows);
-          if (!isSizedRef.current) {
-            isSizedRef.current = true;
-            setIsSized(true);
-            handleResizeRef.current(term.rows, term.cols);
-            flushPendingOutput();
-          }
-        }
-      } catch { /* ignore */ }
-    });
-    resizeObserver.observe(container);
-
-    const handleWindowResize = () => {
+    // Refit to the container without stealing focus. Later size changes reach the Bridge through
+    // term.onResize; the first successful fit also reports the size and flushes withheld output.
+    const refitToContainer = () => {
       try {
         if (container.clientWidth > 0 && container.clientHeight > 0) {
           fitAddon.fit();
@@ -569,7 +556,18 @@ export function ShellTerminalPane({
         }
       } catch { /* ignore */ }
     };
+
+    const resizeObserver = new ResizeObserver(refitToContainer);
+    resizeObserver.observe(container);
+
+    const handleWindowResize = refitToContainer;
     window.addEventListener('resize', handleWindowResize);
+
+    // The bundled terminal font arrives after the first measure; re-measure the cells and refit.
+    const cancelFontRefit = whenTerminalFontsReady(() => {
+      remeasureTerminalFont(term);
+      refitToContainer();
+    });
 
     // Initial paint on mount for polled output if available. Gated on OWNERSHIP, not on the
     // transport: a stream that has not finished connecting still owns the screen, and resetting
@@ -593,6 +591,7 @@ export function ShellTerminalPane({
         clearTimeout(keystrokeDebounceTimerRef.current);
       }
       clearTimeout(timer);
+      cancelFontRefit();
       resizeDispatcherRef.current?.cancel();
       resizeObserver.disconnect();
       dataDisposable.dispose();

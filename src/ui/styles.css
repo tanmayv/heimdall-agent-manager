@@ -1,5 +1,6 @@
 @import '@xterm/xterm/css/xterm.css';
 @import './tokens.css';
+@import './terminalFonts.css';
 
 /* Design system: page titles and section headings are set in the serif. */
 .text-display,

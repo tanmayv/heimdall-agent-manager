@@ -18,6 +18,7 @@ import { useFetchAgentInstanceQuery, useSendAgentPaneInputMutation, useSendAgent
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
 import { useAgentStream } from './useAgentStream';
 import { usePaneVaultLock } from '../shells/usePaneVaultLock';
+import { TERMINAL_FONT_FAMILY, remeasureTerminalFont, whenTerminalFontsReady } from '../shells/terminalFont';
 import VaultLockedOverlay from '../shells/VaultLockedOverlay';
 import { useTheme } from '../../store/themeSlice';
 import { usePaneVisible } from '../workbench/paneVisibility';
@@ -482,7 +483,7 @@ function PtyAgentPane({
       cursorBlink: false,
       cursorInactiveStyle: 'none',
       cursorStyle: 'bar',
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: initialFontSize,
       lineHeight: 1.25,
       scrollback: 1000,
@@ -539,6 +540,12 @@ function PtyAgentPane({
       window.addEventListener('resize', handleWindowResize);
     }
 
+    // The bundled terminal font arrives after the first measure; re-measure the cells and refit.
+    const cancelFontRefit = whenTerminalFontsReady(() => {
+      remeasureTerminalFont(term);
+      dispatchResize();
+    });
+
     // Initial write if output already present in streaming/legacy mode, or startup indicator
     if (streamBufferRef.current.length > 0) {
       hasReceivedOutputRef.current = true;
@@ -576,6 +583,7 @@ function PtyAgentPane({
         clearTimeout(keystrokeDebounceTimerRef.current);
       }
       clearTimeout(timer);
+      cancelFontRefit();
       resizeObserver.disconnect();
       dataDisposable.dispose();
       resizeDisposable.dispose();
