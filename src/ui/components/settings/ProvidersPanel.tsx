@@ -3,6 +3,7 @@ import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { apiErrorText } from '../../api/cookieFetch';
 import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
+import ProviderGroupsSection from '../providers/ProviderGroupsSection';
 import { providerSetupApi, type BridgeProviderStatus } from '../providers/providerSetupApi';
 
 const bridgeKey = (bridge: any) => String(bridge?.bridge_id || bridge?.id || '');
@@ -122,6 +123,7 @@ export function ProvidersPanel({ bridgeId: routeBridgeId = '', onHeadingChange }
         {bridges.map((b: any) => <ProviderBridgeCard key={bridgeKey(b)} bridge={b} />)}
       </div> : <Panel><Text role="body" tone="muted">Enroll a bridge before configuring providers.</Text></Panel>}
       <Text role="body-sm" tone="muted">Provider profiles belong to a bridge. Each bridge keeps its own accounts, environment and runtime configuration.</Text>
+      {bridges.length ? <ProviderGroupsSection bridges={bridges} /> : null}
     </div>
   );
 }
