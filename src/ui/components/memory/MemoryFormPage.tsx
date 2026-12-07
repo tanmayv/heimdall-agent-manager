@@ -86,9 +86,15 @@ const EMPTY_FORM: FormState = {
 /**
  * Catalog entries are Combobox options (`title`); Select reads `label`, so passing
  * them straight through rendered raw ids. `anyLabel` adds the "no narrowing" row.
+ * A stored id the loaded catalog no longer has (an archived agent, say) stays
+ * visible as "Not found" so the user can see it and choose another, instead of
+ * a blank trigger that silently resends it.
  */
-function selectOptions(entry: ScopeCatalogEntry, anyLabel?: string) {
+function selectOptions(entry: ScopeCatalogEntry, anyLabel?: string, current?: string) {
   const rows = entry.options.map((option) => ({ value: option.value, label: option.title }));
+  if (current && !entry.loading && !entry.failed && !entry.byId.has(current)) {
+    rows.push({ value: current, label: `Not found (${current})` });
+  }
   return anyLabel ? [{ value: '', label: anyLabel }, ...rows] : rows;
 }
 
@@ -516,7 +522,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
               <div>
                 <FormField label="Project">
                   <Select width="full" value={form.projectId} onChange={(id) => setScope('projectId', id)}
-                    options={selectOptions(catalog.projectIds)} placeholder="Choose a project" disabled={gated}
+                    options={selectOptions(catalog.projectIds, undefined, form.projectId)} placeholder="Choose a project" disabled={gated}
                     data-debug-id="memory-form-scope-project" />
                 </FormField>
                 <ScopeCatalogNote entry={catalog.projectIds} noun="projects" debugId="memory-form-scope-project-state" />
@@ -525,7 +531,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
             <div>
               <FormField label="Who is it for?">
                 <Select width="full" value={form.templateId} onChange={(id) => setScope('templateId', id)}
-                  options={selectOptions(catalog.templateIds, 'Any role')}
+                  options={selectOptions(catalog.templateIds, 'Any role', form.templateId)}
                   placeholder="Any role" disabled={gated} data-debug-id="memory-form-scope-role" />
               </FormField>
               <ScopeCatalogNote entry={catalog.templateIds} noun="roles" debugId="memory-form-scope-role-state" />
@@ -533,7 +539,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
             <div>
               <FormField label="Only for one agent?" hint="Optional. Narrows the memory to a single agent you own.">
                 <Select width="full" value={form.agentId} onChange={(id) => setScope('agentId', id)}
-                  options={selectOptions(catalog.agentIds, 'Any agent')}
+                  options={selectOptions(catalog.agentIds, 'Any agent', form.agentId)}
                   placeholder="Any agent" disabled={gated} data-debug-id="memory-form-scope-agent" />
               </FormField>
               <ScopeCatalogNote entry={catalog.agentIds} noun="agents" debugId="memory-form-scope-agent-state" />
