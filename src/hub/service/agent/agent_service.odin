@@ -1389,8 +1389,14 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		return {}, false, domain.domain_error(.Conflict, "superseded launch status report")
 	}
 	// Status frames are observations. Only the pty-host's generation-bound
-	// exit evidence can project a process into a terminal state.
-	if instance_runtime_is_terminal(runtime_status) {
+	// exit evidence can project a process into a terminal state, with one
+	// exception (REQ-DET-5): an ACP runtime the Bridge closed itself on a
+	// classified provider fault (acp_error_child_closed). There is no PTY exit
+	// to report; the matching launch_epoch (checked above) is the generation
+	// proof, so the fault can cool the entry down and fail over.
+	fault, is_fault := status_report_fault(error_json)
+	acp_fault_closed := is_fault && runtime_status == "stopped" && reason == "acp_error_child_closed" && inst.launch_epoch != "" && contracts.runtime_transport_capabilities(inst.runtime_transport).explicit_launch_epoch
+	if instance_runtime_is_terminal(runtime_status) && !acp_fault_closed {
 		if process_exit == nil || runtime_status == "unreachable" || process_exit.pid <= 0 || process_exit.exit_code == nil ||
 		   process_exit.run_count <= 0 || process_exit.run_count != inst.run_count || reason != "pty_child_exited" {
 			domain.agent_instance_destroy(&inst)
@@ -1473,8 +1479,14 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 	case "launching", "starting":
 		// A retry in flight keeps the failure (and its attempt count) until it succeeds.
 	case:
-		if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
-		inst.last_error_json = ""
+		// An exhausted Provider Group failover stays visible while the
+		// instance remains blocked or stopped on that run (REQ-DET-5); any
+		// other state clears it as before.
+		keep := (inst.runtime_status == "blocked" || inst.runtime_status == "stopped") && strings.contains(inst.last_error_json, `"provider_group_exhausted"`)
+		if !keep {
+			if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
+			inst.last_error_json = ""
+		}
 	}
 	switch inst.runtime_status {
 	case "running", "idle", "busy":
@@ -1509,7 +1521,9 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		fact := Lifecycle_Fact{instance_id = instance_id, terminal = instance_runtime_is_terminal(saved.runtime_status), activity = activity_status}
 		// REQ-DET-5: a classified auth/quota/rate/model fault cools the active
 		// choice down now and asks for a failover once the write committed.
-		if fault, is_fault := status_report_fault(error_json); is_fault && record_instance_fault(service, saved, fault) {
+		// A fault the Bridge re-sends with later reports of the same run is
+		// recorded once, so its cooldown is not restarted by every report.
+		if is_fault && failover_fault_first(service, instance_id, saved.run_count, fault.kind) && record_instance_fault(service, saved, fault) {
 			fact.fault = Fault_Fact{run_count = saved.run_count, kind = fault.kind, scope = fault.scope, reason = fault.reason_code, retry_ms = fault.retry_after_ms}
 		}
 		emit_fact(service, facts, fact)

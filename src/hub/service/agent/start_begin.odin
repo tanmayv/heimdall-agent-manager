@@ -103,6 +103,10 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	// Automatic self-restarts cannot revive a completed/user-stopped process.
 	// Check before ref reuse and admission (manual start lock or task transaction).
 	if req.expected_run_count != nil && inst.run_count != req.expected_run_count^ do return {}, domain.domain_error(.Conflict, "superseded restart generation", `{"code":"start_raced"}`)
+	// A provider failover never revives an instance a person stopped, even when
+	// the stop landed between the fault and this start (it does not change
+	// run_count). Checked here, under reconfiguration_mutex like stop_instance.
+	if req.reason == .Provider_Failover && inst.stopped_by != "" do return {}, domain.domain_error(.Conflict, "instance stop superseded failover", `{"code":"start_raced"}`)
 	fact, observed := req.process_fact.?
 	if !observed do fact = start_process_fact(service, inst)
 	if req.require_live && (inst.stopped_by != "" || inst.stop_reason != "" || fact.state != .Alive) do return {}, domain.domain_error(.Conflict, "instance stop superseded restart", `{"code":"start_raced"}`)

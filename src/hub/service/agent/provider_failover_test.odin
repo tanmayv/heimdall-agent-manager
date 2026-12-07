@@ -364,3 +364,122 @@ failover_adoption_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_T
 
 @(test)
 test_provider_group_adoption_fleet_and_instances :: proc(t: ^testing.T) {failover_test_run(t, failover_adoption_scenario)}
+
+// failover_test_acp_fault reports what the Bridge sends when it closes an ACP
+// runtime on a classified fault: stopped, acp_error_child_closed, the current
+// launch_epoch and no PTY exit evidence. Delivers the facts after the write.
+failover_test_acp_fault :: proc(t: ^testing.T, h: ^Start_Test, kind, scope, cause: string, retry_ms: i64 = 0) -> bool {
+	// The test bridge has no ACP feature: mark the current run as an ACP one
+	// (transport and its explicit launch epoch) as the Bridge would have it.
+	start_test_sql(t, h, "UPDATE agent_instances SET runtime_transport='acp', launch_epoch='launch_acp_' || run_count WHERE agent_instance_id='inst';")
+	row := start_test_row(t, h)
+	defer domain.agent_instance_destroy(&row)
+	err_json := fmt.tprintf(`{{"code":"provider_unavailable","class":"recoverable","cause":"%s","message":"limit","fault_kind":"%s","fault_scope":"%s","retry_after_ms":%d}}`, cause, kind, scope, retry_ms)
+	facts := make([dynamic]Lifecycle_Fact)
+	defer lifecycle_facts_destroy(&facts)
+	saved, applied, err := apply_bridge_status_report(&h.service, "brg", "inst", row.last_applied_seq + 1, "stopped", "idle", launch_epoch = row.launch_epoch, error_json = err_json, facts = &facts, reason = "acp_error_child_closed")
+	if !testing.expect(t, applied, err.message) do return false
+	domain.agent_instance_destroy(&saved)
+	notify_facts(&h.service, facts[:])
+	return true
+}
+
+// Review #1/#3: an ACP runtime closed on a quota fault fails over (no PTY exit
+// evidence needed; the lease stays), and when the group is exhausted the
+// stopped row names the exhaustion and the earliest retry. A later report of
+// the same run keeps it visible; the same fault re-sent is not re-recorded.
+failover_acp_stop_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "codex", model = f.codex[1], transport = "pty"},
+	})
+	terminal_calls := 0
+	h.service.hooks.ctx = &terminal_calls
+	h.service.hooks.on_terminal = proc(ctx: rawptr, _: string) {(^int)(ctx)^ += 1}
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	domain.agent_instance_destroy(&inst)
+	if !failover_test_acp_fault(t, h, "quota_exhausted", "entry", "codex_usage_limit", 90_000) do return
+	testing.expect_value(t, terminal_calls, 0)
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 1)
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.model, f.codex[1])
+	testing.expect_value(t, row.runtime_status, "launching")
+	domain.agent_instance_destroy(&row)
+
+	// The second entry hits its limit too: exhausted, the row stays stopped
+	// and says so (with the earliest retry), and the terminal notice runs.
+	if !failover_test_acp_fault(t, h, "quota_exhausted", "entry", "codex_usage_limit", 120_000) do return
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 1)
+	testing.expect_value(t, terminal_calls, 1)
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.runtime_status, "stopped")
+	testing.expect(t, strings.contains(row.last_error_json, `"provider_group_exhausted"`), row.last_error_json)
+	testing.expect(t, strings.contains(row.last_error_json, `"retry_after_ms":`), row.last_error_json)
+	testing.expect(t, !strings.contains(row.last_error_json, `"retry_after_ms":0`), row.last_error_json)
+	domain.agent_instance_destroy(&row)
+
+	// Review #5: the same fault on the same run is recorded once.
+	row = start_test_row(t, h)
+	testing.expect(t, !failover_fault_first(&h.service, "inst", row.run_count, .Quota_Exhausted), "already recorded for this run")
+	testing.expect(t, failover_fault_first(&h.service, "inst", row.run_count, .Auth_Required), "another kind is new")
+	testing.expect(t, failover_fault_first(&h.service, "inst", row.run_count + 1, .Auth_Required), "a new run is new")
+	domain.agent_instance_destroy(&row)
+}
+
+// Review #3 for 'blocked': an exhausted auth fault is persisted on a blocked
+// row and survives a later blocked report of the same run.
+failover_blocked_exhausted_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "pi", model = f.pi},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	domain.agent_instance_destroy(&inst)
+	failover_test_fault(t, h, "blocked", "auth_required", "provider", "codex_login_required")
+	failover_test_fault(t, h, "blocked", "auth_required", "provider", "pi_login_required")
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	testing.expect_value(t, row.runtime_status, "blocked")
+	testing.expect(t, strings.contains(row.last_error_json, `"provider_group_exhausted"`), row.last_error_json)
+	seq := row.last_applied_seq
+	epoch := strings.clone(row.launch_epoch, context.temp_allocator)
+	domain.agent_instance_destroy(&row)
+	saved, applied, aerr := apply_bridge_status_report(&h.service, "brg", "inst", seq + 1, "blocked", "idle", launch_epoch = epoch)
+	if testing.expect(t, applied, aerr.message) do domain.agent_instance_destroy(&saved)
+	row = start_test_row(t, h)
+	testing.expect(t, strings.contains(row.last_error_json, `"provider_group_exhausted"`), "still visible on the same blocked run")
+	domain.agent_instance_destroy(&row)
+}
+
+// Review #2: a Provider_Failover start refuses an instance a person stopped
+// after the fault, though run_count still matches.
+failover_user_stop_race_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "pi", model = f.pi},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	run_count := inst.run_count
+	domain.agent_instance_destroy(&inst)
+	commands := len(h.commands)
+	start_test_sql(t, h, "UPDATE agent_instances SET stopped_by='user', stop_reason='user_stop', runtime_status='stopped' WHERE agent_instance_id='inst';")
+	_, sent, serr := start_with_launch_context(&h.service, contracts.Auth_Context{kind = .Session, user_id = "owner"}, "inst", Start_Request{if_live = .Relaunch, reason = .Provider_Failover, expected_run_count = &run_count})
+	testing.expect(t, !sent, "no relaunch of a user-stopped instance")
+	testing.expect_value(t, serr.code, domain.Error_Code.Conflict)
+	testing.expect_value(t, len(h.commands), commands)
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.stopped_by, "user")
+	domain.agent_instance_destroy(&row)
+}
+
+@(test)
+test_provider_failover_acp_stop_and_exhaustion :: proc(t: ^testing.T) {failover_test_run(t, failover_acp_stop_scenario)}
+
+@(test)
+test_provider_failover_blocked_exhaustion_persists :: proc(t: ^testing.T) {failover_test_run(t, failover_blocked_exhausted_scenario)}
+
+@(test)
+test_provider_failover_refuses_user_stopped :: proc(t: ^testing.T) {failover_test_run(t, failover_user_stop_race_scenario)}

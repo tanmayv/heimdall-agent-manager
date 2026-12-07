@@ -53,6 +53,8 @@ Failover_Cycle :: struct {
 	tried:          [dynamic]contracts.Provider_Group_Entry,
 	attempts:       int,
 	exhausted_run:  int, // run_count whose exhaustion was already handled (0 = none)
+	fault_run:      int, // run_count whose fault was recorded (failover_fault_first)
+	fault_kind:     contracts.Provider_Fault_Kind,
 }
 
 Provider_Failover_Tracker :: struct {
@@ -135,6 +137,24 @@ failover_cycle_mark_exhausted :: proc(service: ^Agent_Service, instance_id: stri
 	sync.mutex_lock(&t.mutex)
 	defer sync.mutex_unlock(&t.mutex)
 	if cycle, found := &t.cycles[instance_id]; found do cycle.exhausted_run = run_count
+}
+
+// failover_fault_first reports whether this is the first report of a fault of
+// `kind` for the instance's run, and notes it.
+failover_fault_first :: proc(service: ^Agent_Service, instance_id: string, run_count: int, kind: contracts.Provider_Fault_Kind) -> bool {
+	t := &service.failover
+	a := tracker_allocator()
+	sync.mutex_lock(&t.mutex)
+	defer sync.mutex_unlock(&t.mutex)
+	if t.cycles == nil do t.cycles = make(map[string]Failover_Cycle, a)
+	cycle, found := &t.cycles[instance_id]
+	if !found {
+		t.cycles[strings.clone(instance_id, a)] = Failover_Cycle{tried = make([dynamic]contracts.Provider_Group_Entry, a), fault_run = run_count, fault_kind = kind}
+		return true
+	}
+	if cycle.fault_run == run_count && cycle.fault_kind == kind do return false
+	cycle.fault_run, cycle.fault_kind = run_count, kind
+	return true
 }
 
 // failover_cycle_forget drops an instance's cycle (the instance was deleted).
@@ -314,15 +334,7 @@ provider_failover_exhausted :: proc(service: ^Agent_Service, inst: domain.Agent_
 	details := select_err.details_json if select_err != nil else ""
 	fmt.eprintfln("agent_provider_failover component=hub instance=%q bridge=%q outcome=exhausted group=%q from=%q fault_kind=%q reason=%q failovers=%d entries=%d retry_after_ms=%d skipped=%s",
 		inst.agent_instance_id, inst.bridge_id, inst.provider_group_id, from, contracts.provider_fault_kind_name(f.kind), f.reason, attempts, len(spec.entries), retry_ms, details if details != "" else "[]")
-	if inst.runtime_status == "failed" && len(spec.entries) > 1 {
-		werr := contracts.wire_error(.Provider_Unavailable, cause = "provider_group_exhausted",
-			message = fmt.tprintf("Every provider group entry on this bridge failed or is cooling down (%d tried).", attempts + 1), retry_after_ms = retry_ms)
-		next := inst
-		next.last_error_json = instance_last_error_record(inst.last_error_json, contracts.wire_error_json(werr, context.temp_allocator))
-		defer delete(next.last_error_json)
-		saved, ok, _ := iface.agent_save_instance_guarded(service.agents, next, inst.run_count, inst.launch_epoch, inst.configuration_revision)
-		if ok && saved.runtime_transport != next.runtime_transport do delete(saved.runtime_transport)
-	}
+	if len(spec.entries) > 1 do provider_failover_record_exhaustion(service, inst, attempts, retry_ms)
 	if service.hooks.on_provider_failover != nil {
 		service.hooks.on_provider_failover(service.hooks.ctx, inst, Provider_Failover_Notice{from = from, fault_kind = f.kind, reason = f.reason, attempt = attempts, exhausted = true, retry_after_ms = retry_ms})
 	}
@@ -368,4 +380,26 @@ start_with_launch_context :: proc(service: ^Agent_Service, auth: contracts.Auth_
 	inst := ticket.instance
 	ticket.instance = {}
 	return inst, true, {}
+}
+
+// provider_failover_record_exhaustion persists the exhaustion on the row
+// (last_error: cause provider_group_exhausted, the tried count, retry_after_ms)
+// whether the run ended blocked, stopped or failed, so users and the API see
+// it. It re-reads the row and writes only last_error_json onto it, guarded by
+// the faulted run's generation: a later launch or reconfiguration wins, and a
+// same-run status update in between is not overwritten with stale values.
+@(private = "file")
+provider_failover_record_exhaustion :: proc(service: ^Agent_Service, snapshot: domain.Agent_Instance, attempts: int, retry_ms: i64) {
+	current, found, _ := iface.agent_get_instance(service.agents, snapshot.agent_instance_id)
+	if !found do return
+	defer domain.agent_instance_destroy(&current)
+	if current.run_count != snapshot.run_count || current.launch_epoch != snapshot.launch_epoch || current.stopped_by != "" do return
+	if current.runtime_status != "failed" && current.runtime_status != "blocked" && current.runtime_status != "stopped" do return
+	werr := contracts.wire_error(.Provider_Unavailable, cause = "provider_group_exhausted",
+		message = fmt.tprintf("Every provider group entry on this bridge failed or is cooling down (%d tried).", attempts + 1), retry_after_ms = retry_ms)
+	next := current
+	next.last_error_json = instance_last_error_record(current.last_error_json, contracts.wire_error_json(werr, context.temp_allocator))
+	defer delete(next.last_error_json)
+	saved, ok, _ := iface.agent_save_instance_guarded(service.agents, next, current.run_count, current.launch_epoch, current.configuration_revision)
+	if ok && saved.runtime_transport != next.runtime_transport do delete(saved.runtime_transport)
 }
