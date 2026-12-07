@@ -31,14 +31,14 @@ type Row = {
 };
 const rows = new Map<string, Row>();
 async function add(slug: string, title: string, answer: ReturnType<typeof section>[], options: {
-  project?: string; pinned?: boolean; archived?: boolean; stale?: boolean; age?: number; neverCited?: boolean;
+  project?: string; pinned?: boolean; archived?: boolean; stale?: boolean; age?: number; neverCited?: boolean; broken?: boolean;
 } = {}) {
   const topic_id = 'ktop_' + slug;
   rows.set(topic_id, {
     topic_id, project_id: options.project ?? projectId, template_id: '', archived: !!options.archived, revision: 1,
     sealed_key: await encryptVaultText(slug, key),
     header: await encryptVaultText(JSON.stringify({ title, pinned: !!options.pinned, last_updated: stamp(options.age ?? 2), last_verified: stamp(4) }), key),
-    sealed_health: await encryptVaultText(JSON.stringify({ possibly_stale: !!options.stale, retrieved_never_cited: !!options.neverCited }), key),
+    sealed_health: await encryptVaultText(JSON.stringify({ possibly_stale: !!options.stale, retrieved_never_cited: !!options.neverCited, malformed: !!options.broken }), key),
     sections: await Promise.all(answer.map((item) => encryptVaultText(JSON.stringify(item), key))),
   });
 }
@@ -69,7 +69,7 @@ const more = [
   ['verification', 'How do we check the rollback path?', 'Rehearse the rollback before the first deployment to production.'],
 ];
 await Promise.all(more.map(([slug, title, text], i) => add(slug, title, [section('Answer', claim(text, file))],
-  { age: i + 3, stale: i === 0, neverCited: i === 2 })));
+  { age: i + 3, stale: i === 0, neverCited: i === 2, broken: i === 1 })));
 await add('triage', 'How do we triage a support escalation?', [section('First response', claim('Name a support owner and link the customer case.', task))], { project: otherProject.project_id, age: 30 });
 await add('writing', 'How should we write incident updates?', [section('The short version', claim('Write what happened, who is affected, and when the next update will arrive.', decision))], { project: '', age: 29 });
 await add('legacy', 'How did we use the legacy release train?', [section('Retired workflow', claim('This is historical. The weekly release train was replaced by canary promotion.', file))], { archived: true, age: 170 });

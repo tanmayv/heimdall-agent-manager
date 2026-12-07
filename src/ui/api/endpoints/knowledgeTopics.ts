@@ -4,7 +4,7 @@ import { decryptVaultText, encryptVaultText, parseVaultEnvelope, type VaultKeyri
 export type TopicHeader = { key: string; title: string; pinned: boolean; last_updated: string; last_verified: string };
 export const claimSourceKinds = ['chat_message', 'task', 'decision', 'commit', 'file', 'memory', 'chain', 'conversation', 'agent_instance'] as const;
 export type ClaimSource = { kind: typeof claimSourceKinds[number]; id: string };
-type TopicHealth = { possibly_stale: boolean; retrieved_never_cited: boolean };
+export type TopicHealth = { possibly_stale: boolean; retrieved_never_cited: boolean; malformed: boolean };
 export type TopicClaim = { text: string; sources: ClaimSource[] };
 export type TopicSection = { title: string; claims: TopicClaim[]; last_updated: string };
 type TopicMeta = { topic_id: string; project_id: string; template_id: string; revision: number; archived?: boolean };
@@ -87,7 +87,7 @@ export async function openKnowledgeTopic(raw: SealedTopic, key: VaultKeyring): P
   const health = raw.sealed_health ? await openJson(raw.sealed_health, key).catch(() => undefined) : undefined;
   return { ...raw, header, sections, unreadableSections: opened.length - sections.length,
     health: isRecord(health) ? { possibly_stale: health.possibly_stale === true,
-      retrieved_never_cited: health.retrieved_never_cited === true } : undefined };
+      retrieved_never_cited: health.retrieved_never_cited === true, malformed: health.malformed === true } : undefined };
 
 }
 

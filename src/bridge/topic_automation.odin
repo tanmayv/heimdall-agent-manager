@@ -195,6 +195,18 @@ topic_scoped_draft :: proc(env: ^Topic_Automation, query: string, state_arg: ^Ta
 	return {title="Draft from prior work",claims=claims[:]},len(claims)>0
 }
 
+// The topic's next health from its content and this sweep's usage log.
+topic_health_next :: proc(topic: contracts.Topic_View, observed: contracts.Topic_Health) -> contracts.Topic_Health {
+	health := topic.health
+	health.retrieved |= observed.retrieved
+	health.cited |= observed.cited
+	health.retrieved_never_cited = health.retrieved && !health.cited
+	// Sources are not tracked: clear any flag left by the removed file check.
+	health.possibly_stale = false
+	health.malformed = topicvault.claims_duplicate(topic.sections)
+	return health
+}
+
 topic_automation_health :: proc(env: ^Topic_Automation, topic: contracts.Topic_View, health: contracts.Topic_Health) {
 	if topic.locked || health == topic.health do return
 	sealed, ok := topicvault.seal(health,env.kr)
@@ -484,14 +496,7 @@ topic_automation_sweep :: proc(env: ^Topic_Automation, after: ^i64) -> bool {
 	}
 	for topic in topics {
 		if !topic_automation_snapshot_ok(env) do return false
-		health := topic.health
-		observed := usage[topic.topic_id]
-		health.retrieved |= observed.retrieved
-		health.cited |= observed.cited
-		health.retrieved_never_cited = health.retrieved && !health.cited
-		// Sources are not tracked: clear any flag left by the removed file check.
-		health.possibly_stale = false
-		topic_automation_health(env,topic,health)
+		topic_automation_health(env,topic,topic_health_next(topic,usage[topic.topic_id]))
 		if !topic.locked && topic.project_id == env.project && topic.unreadable_sections == 0 && len(topic.sections) == 0 {
 			if draft, found := topic_scoped_draft(env,topic.header.title); found {
 				_ = topic_automation_publish(env,{kind=.Append,project=env.project,topic=topic,sections={draft}})

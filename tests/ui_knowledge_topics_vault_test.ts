@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { keyringFromHex } from './helpers/vaultTestKeyring.ts';
 import { installFetchCapture, installWindowShim } from './helpers/vaultEndpointHarness.ts';
 import { encryptVaultText } from '../src/ui/utils/vaultCrypto.ts';
+import { topicHealth } from '../src/ui/components/projects/knowledgeModel.ts';
 import { knowledgeKeyTag, listKnowledgeTopics, openKnowledgeTopic, setKnowledgeTopicArchived, writeKnowledgeTopic, type KnowledgeTopic } from '../src/ui/api/endpoints/knowledgeTopics.ts';
 
 const key = await keyringFromHex('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
@@ -140,13 +141,13 @@ test('Automatic diagnostics and file provenance open without treating malformed 
       claims: [{ text: 'Check the smoke-test report', sources: [{ kind: 'file', id: 'README.md' }] }],
     }), key)],
   };
-  const health = await encryptVaultText(JSON.stringify({ possibly_stale: true, retrieved_never_cited: true }), key);
+  const health = await encryptVaultText(JSON.stringify({ possibly_stale: true, retrieved_never_cited: true, malformed: true }), key);
   const opened = await openKnowledgeTopic({ ...row, sealed_health: health }, key);
-  assert.deepEqual(opened.health, { possibly_stale: true, retrieved_never_cited: true });
+  assert.deepEqual(opened.health, { possibly_stale: true, retrieved_never_cited: true, malformed: true });
   assert.deepEqual(opened.sections[0].claims[0].sources, [{ kind: 'file', id: 'README.md' }]);
-  const malformed = await encryptVaultText(JSON.stringify({ possibly_stale: 'true', retrieved_never_cited: 1 }), key);
+  const malformed = await encryptVaultText(JSON.stringify({ possibly_stale: 'true', retrieved_never_cited: 1, malformed: 'yes' }), key);
   const validAnswer = await openKnowledgeTopic({ ...row, sealed_health: malformed }, key);
-  assert.deepEqual(validAnswer.health, { possibly_stale: false, retrieved_never_cited: false });
+  assert.deepEqual(validAnswer.health, { possibly_stale: false, retrieved_never_cited: false, malformed: false });
   assert.equal(validAnswer.sections.length, 1);
 });
 
@@ -244,4 +245,16 @@ test('multiple recognizable edits keep their own citations, while ambiguous dupl
   assert.deepEqual(reconcileClaims('- Check telemetry.', repeated), {
     claims: [{ text: 'Check telemetry.', sources: [] }], unresolved: repeated,
   });
+});
+
+test('Repeated claims show a Broken badge in the warning tone', () => {
+  const base = { ...topic, topic_id: 'ktop_arch' };
+  const health = (h: Partial<NonNullable<KnowledgeTopic['health']>>) =>
+    topicHealth({ ...base, health: { possibly_stale: false, retrieved_never_cited: false, malformed: false, ...h } });
+  assert.deepEqual(health({ malformed: true }), { label: 'Broken', warning: true });
+  assert.deepEqual(health({ malformed: true, retrieved_never_cited: true }), { label: 'Broken · Never cited', warning: true });
+  assert.deepEqual(health({ possibly_stale: true }), { label: 'Stale', warning: true });
+  assert.deepEqual(health({ retrieved_never_cited: true }), { label: 'Never cited', warning: false });
+  assert.deepEqual(topicHealth({ ...base, archived: true }), { label: 'Archived', warning: false });
+  assert.deepEqual(topicHealth(base), { label: '', warning: false });
 });

@@ -10,6 +10,19 @@ export function knowledgeHref(projectId = '', topicId = '') {
 
 export const sourceKey = ({ kind, id }: ClaimSource) => JSON.stringify([kind, id]);
 
+// Status labels shown under a topic. Broken (repeated claims) and Stale need
+// attention and use the warning tone.
+export function topicHealth(topic: KnowledgeTopic): { label: string; warning: boolean } {
+  const label = [
+    topic.archived && 'Archived',
+    topic.locked && 'Locked',
+    topic.health?.malformed && 'Broken',
+    topic.health?.possibly_stale && 'Stale',
+    topic.health?.retrieved_never_cited && 'Never cited',
+  ].filter(Boolean).join(' · ');
+  return { label, warning: Boolean(topic.health?.malformed || topic.health?.possibly_stale) };
+}
+
 export function topicSources(topic: KnowledgeTopic): ClaimSource[] {
   const sources = new Map<string, ClaimSource>();
   for (const section of topic.sections) {

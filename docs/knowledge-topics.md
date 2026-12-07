@@ -212,6 +212,11 @@ or sees the plaintext query, claim, or status.
   **Possibly stale** flag (removed 2026-12-07). Successful topic reads and
   citations in committed task prose inform **Retrieved, never cited**.
   Diagnostic fields are themselves sealed and don't reset the content revision.
+- **Broken** marks a topic in which two or more claims say the same thing
+  (compared case-insensitively, with whitespace collapsed and a trailing
+  ellipsis ignored), set by the Bridge's hourly sweep. Agent creates, edits,
+  appends and batch writes that would add such a repeat are refused with a
+  request to merge the claims and keep all of their sources.
 - Creates and added sections apply directly. Replacements and removals need
   the user's decision. Refresh cards are revision-bound and keyed to the
   candidate, so a repeated sweep does not reopen a rejected proposal.

@@ -8,21 +8,12 @@ import { selectActiveVaultKey } from '../../store/vaultSlice';
 import { navigateTo } from '../../utils/appLocation';
 import { getActiveVaultKey, type VaultKeyring } from '../../utils/vaultCrypto';
 import KnowledgeEditor, { newKnowledgeTopic, topicTimestamp, type TopicProject } from './KnowledgeEditor';
-import { filterTopics, knowledgeHref, shortAnswer, sourceKey, topicSources, type KnowledgeScope } from './knowledgeModel';
+import { filterTopics, knowledgeHref, shortAnswer, sourceKey, topicHealth, topicSources, type KnowledgeScope } from './knowledgeModel';
 import { relativeTime } from './projectModel';
 import { knowledgeError, useKnowledgeTopics } from './useKnowledgeTopics';
 
 const scopes: KnowledgeScope[] = ['All', 'Project', 'Global'];
 const topicTime = (topic: KnowledgeTopic) => topic.header.last_updated ? `Updated ${relativeTime(topic.header.last_updated)}` : 'Update time unknown';
-
-function topicHealth(topic: KnowledgeTopic) {
-  return [
-    topic.archived && 'Archived',
-    topic.locked && 'Locked',
-    topic.health?.possibly_stale && 'Stale',
-    topic.health?.retrieved_never_cited && 'Never cited',
-  ].filter(Boolean).join(' · ');
-}
 
 function TopicRow({ topic, projectId, selected, ready, unavailable, disabled }: {
   topic: KnowledgeTopic;
@@ -47,7 +38,7 @@ function TopicRow({ topic, projectId, selected, ready, unavailable, disabled }: 
       </Text>
       <Text as="div" role="caption" tone="muted" className="mt-1">
         {topicTime(topic)}{count !== undefined && ` · ${count} ${count === 1 ? 'source' : 'sources'}`}
-        {health && <Text as="span" role="caption" tone={topic.health?.possibly_stale ? 'warning' : 'muted'}> · {health}</Text>}
+        {health.label && <Text as="span" role="caption" tone={health.warning ? 'warning' : 'muted'}> · {health.label}</Text>}
       </Text>
     </a>
   </li>;
@@ -314,7 +305,7 @@ function UnlockedKnowledge({ projectId, topicId = '', vaultKey }: PageProps & { 
                 {entry.project_id ? projects.find(({ id }) => id === entry.project_id)?.label || 'Project' : 'Global'} · {topicTime(entry)}
                 {entry.header.last_verified && ` · Verified ${relativeTime(entry.header.last_verified)}`}
                 {sourceCount !== undefined && ` · ${sourceCount} ${sourceCount === 1 ? 'source' : 'sources'}`}
-                {entry.header.pinned && ' · Pinned'}{topicHealth(entry) && ` · ${topicHealth(entry)}`}
+                {entry.header.pinned && ' · Pinned'}{topicHealth(entry).label && ` · ${topicHealth(entry).label}`}
               </Text>
             </header>
             {currentDetail?.error && !ready ? <Alert tone="danger">{currentDetail.error}</Alert>
