@@ -44,6 +44,8 @@ import {
   orderedEntries,
   providerGroupDraftFrom,
   providerGroupDraftProblem,
+  providerGroupClearArgs,
+  providerGroupClearNote,
   providerGroupEditHref,
   providerGroupEntryKey,
   providerGroupFromSearch,
@@ -364,7 +366,7 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
           <ol data-debug-id="provider-group-editor-entries" className="min-w-0 divide-y divide-[var(--color-border-subtle)] rounded-[var(--radius-lg)] border border-subtle bg-surface-raised">
             {draft.entries.map((entry, index) => {
               const state = states.byKey.get(providerGroupEntryKey(entry)) || {};
-              const clearArgs = { bridge_id: bridgeId, provider: entry.provider, provider_profile: entry.provider_profile || undefined, model: entry.model || undefined };
+              const clearArgs = providerGroupClearArgs(bridgeId, entry, state.skip);
               return (
                 <EntryRow key={`${index}:${entry.provider}:${entry.provider_profile}:${entry.model}`} entry={entry} index={index} count={draft.entries.length}
                   catalog={catalog.options} state={state} disabled={busy}
@@ -386,6 +388,9 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
           <Text role="caption" tone="danger" data-debug-id="provider-group-editor-no-valid-entry">No model in this group can start on this bridge right now.</Text>
         ) : null}
         {clearState.isError ? <Text role="caption" tone="danger">{apiErrorText(clearState.error, 'Could not retry this model.')}</Text> : null}
+        {clearState.isSuccess && providerGroupClearNote(clearState.data?.cleared) ? (
+          <Text role="caption" tone="muted" data-debug-id="provider-group-editor-clear-note">{providerGroupClearNote(clearState.data?.cleared)}</Text>
+        ) : null}
       </div>
 
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">

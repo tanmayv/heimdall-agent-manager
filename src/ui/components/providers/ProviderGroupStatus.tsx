@@ -20,6 +20,8 @@ import {
 import {
   activeEntryPosition,
   orderedEntries,
+  providerGroupClearArgs,
+  providerGroupClearNote,
   providerGroupEntryLabel,
   providerGroupSkipText,
   providerGroupSummaryLine,
@@ -206,13 +208,13 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
       <ol className="flex min-w-0 flex-col gap-0.5" aria-label={`${group.name} entries`}>
         {entries.map((entry) => {
           const skip = view.skipped.get(entry.position);
-          const clearing = clearState.isLoading && clearState.originalArgs?.provider === entry.provider
-            && (clearState.originalArgs?.model || '') === entry.model;
+          const clearArgs = bridgeId ? providerGroupClearArgs(bridgeId, entry, skip) : null;
+          const clearing = clearState.isLoading && JSON.stringify(clearState.originalArgs) === JSON.stringify(clearArgs);
           return (
             <EntryRow key={entry.position} entry={entry} label={label(entry)} touch={touch}
               isActive={entry.position === view.activePosition} isNext={entry.position === view.nextPosition}
               skip={skip} clearing={clearing}
-              onClear={bridgeId ? () => void clearCooldowns({ bridge_id: bridgeId, provider: entry.provider, provider_profile: entry.provider_profile || undefined, model: entry.model || undefined }) : undefined} />
+              onClear={clearArgs ? () => void clearCooldowns(clearArgs) : undefined} />
           );
         })}
       </ol>
@@ -226,6 +228,9 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
       ) : null}
       {previewQuery.isError ? <Text role="caption" tone="danger">{apiErrorText(previewQuery.error, 'Could not check this group on the bridge.')}</Text> : null}
       {clearState.isError ? <Text role="caption" tone="danger">{apiErrorText(clearState.error, 'Could not clear the cooldown.')}</Text> : null}
+      {clearState.isSuccess && providerGroupClearNote(clearState.data?.cleared) ? (
+        <Text role="caption" tone="muted" data-debug-id="provider-group-clear-note">{providerGroupClearNote(clearState.data?.cleared)}</Text>
+      ) : null}
     </div>
   );
 }

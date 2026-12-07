@@ -184,11 +184,41 @@ export function providerGroupSwitchNotice(
   const faulted = skipped.filter(skipIsFailover).filter((s) => activePosition < 0 || s.position !== activePosition);
   if (!faulted.length) return '';
   const before = faulted.filter((s) => activePosition < 0 || s.position < activePosition).sort((a, b) => b.position - a.position);
-  const skip = before[0] || faulted[0];
+  // A later model cooling down (e.g. not signed in) is not a switch away from it, unless
+  // this agent already tried it ('excluded').
+  const skip = before[0] || faulted.find((s) => s.reason === 'excluded');
+  if (!skip) return '';
   const entry = entries.find((e) => e.position === skip.position);
   if (!entry) return '';
   const word = providerGroupCauseWord(skip.cause);
   return `Switched from ${providerLabel(entry.provider)}${word ? ': ' + word : ''}`;
+}
+
+/** Faults the Hub cools down for one exact (provider, profile, model) entry; the rest are profile-wide. */
+const ENTRY_SCOPE_CAUSES = new Set(['rate_limited', 'model_unavailable']);
+
+export interface ProviderGroupClearArgs { bridge_id: string; provider: string; provider_profile?: string; model?: string }
+
+/**
+ * The cooldowns/clear body that undoes one paused entry's cooldown. The Hub cools
+ * quota and auth faults for the whole provider profile (Profile scope) and rate
+ * limits / missing models for the exact entry (Entry scope); a body with `model`
+ * clears only the Entry cooldown, so profile-wide pauses are cleared by profile.
+ */
+export function providerGroupClearArgs(
+  bridgeId: string,
+  entry: Pick<ProviderGroupEntry, 'provider' | 'provider_profile' | 'model'>,
+  skip: Pick<ProviderGroupSkip, 'cause'> | undefined,
+): ProviderGroupClearArgs {
+  const args: ProviderGroupClearArgs = { bridge_id: bridgeId, provider: entry.provider };
+  if (entry.provider_profile) args.provider_profile = entry.provider_profile;
+  if (entry.model && ENTRY_SCOPE_CAUSES.has(String(skip?.cause || ''))) args.model = entry.model;
+  return args;
+}
+
+/** The note after a Retry now that cleared nothing ('' when something was cleared). */
+export function providerGroupClearNote(cleared: number | undefined): string {
+  return cleared === 0 ? 'Nothing was paused any more; the status will refresh.' : '';
 }
 
 /** An entry is a fault cooldown (an earlier launch failed over from it). */

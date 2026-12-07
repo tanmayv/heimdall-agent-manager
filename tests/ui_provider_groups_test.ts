@@ -116,6 +116,8 @@ test('failover words: inline "Paused: quota" and the run\'s "Switched from Codex
   assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 2, reason: 'not_launchable', cause: '' }], 1, label), '', 'an uninstalled model is not a failover');
   assert.equal(choice.providerGroupSwitchNotice(g, [], 1, label), '');
   assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 1, reason: 'cooling_down', cause: 'quota_exhausted' }], 1, label), '', 'the active model itself is not "switched from"');
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 2, reason: 'cooling_down', cause: 'auth_required' }], 1, label), '', 'a later model cooling down is not a switch away from it');
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 2, reason: 'excluded', cause: 'quota_exhausted' }], 1, label), 'Switched from gemini: quota', 'a model this agent already tried counts wherever it sits');
 
   const active = { provider: 'claude', model: 'sonnet', runtime_transport: 'acp' };
   const run = statusModule.providerGroupRunState(g, { noValidEntry: false, selected: { position: 1 }, skipped: [{ position: 0, reason: 'cooling_down', cause: 'quota_exhausted' }] }, active);
@@ -350,4 +352,17 @@ test('agent pane Model section without groups is unchanged', async () => {
     assert.equal(q(doc, 'agent-panel-model-providers-heading'), null);
     assert.equal(q(doc, 'agent-panel-model-manage-groups'), null, 'no group callbacks: no Manage groups link');
   });
+});
+
+test('Retry now clears the cooldown at the scope the Hub paused it (profile for quota/auth, entry for rate/model)', () => {
+  const e = { provider: 'codex', provider_profile: '', model: 'gpt-5' };
+  assert.deepEqual(choice.providerGroupClearArgs('b1', e, { cause: 'quota_exhausted' }), { bridge_id: 'b1', provider: 'codex' });
+  assert.deepEqual(choice.providerGroupClearArgs('b1', { ...e, provider_profile: 'work' }, { cause: 'auth_required' }), { bridge_id: 'b1', provider: 'codex', provider_profile: 'work' });
+  assert.deepEqual(choice.providerGroupClearArgs('b1', e, { cause: 'rate_limited' }), { bridge_id: 'b1', provider: 'codex', model: 'gpt-5' });
+  assert.deepEqual(choice.providerGroupClearArgs('b1', e, { cause: 'model_unavailable' }), { bridge_id: 'b1', provider: 'codex', model: 'gpt-5' });
+  assert.deepEqual(choice.providerGroupClearArgs('b1', { ...e, model: '' }, { cause: 'rate_limited' }), { bridge_id: 'b1', provider: 'codex' });
+  assert.deepEqual(choice.providerGroupClearArgs('b1', e, undefined), { bridge_id: 'b1', provider: 'codex' }, 'unknown cause: clear the whole profile');
+  assert.equal(choice.providerGroupClearNote(0), 'Nothing was paused any more; the status will refresh.');
+  assert.equal(choice.providerGroupClearNote(2), '');
+  assert.equal(choice.providerGroupClearNote(undefined), '');
 });

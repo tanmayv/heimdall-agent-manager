@@ -57,6 +57,9 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     { provider: 'grok', profile_id: 'grok', display_name: 'Grok', catalog_state: 'active', models: [{ model_id: 'grok-4' }] },
   ];
   const puts: any[] = [];
+  const clears: any[] = [];
+  let skipCause = 'quota_exhausted';
+  let clearedCount = 1;
   globalThis.fetch = async (url: any, init: any = {}) => {
     const method = init.method || 'GET';
     const path = String(url);
@@ -66,8 +69,11 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     else if (path.includes('/resolve-preview')) {
       body = { provider_group_id: 'pg_fast', bridge_id: 'bridge_a', strategy: 'ordered',
         selected: { position: 0, provider: 'claude', provider_profile: '', model: 'sonnet', entry_model: 'sonnet', transport: 'acp', transport_source: 'catalog', acp_fallback: false },
-        skipped: [{ position: 1, reason: 'cooling_down', cause: 'quota_exhausted' }] };
-    } else if (path.endsWith('/provider-groups/cooldowns/clear')) body = { bridge_id: 'bridge_a', cleared: 1 };
+        skipped: [{ position: 1, reason: 'cooling_down', cause: skipCause }] };
+    } else if (path.endsWith('/provider-groups/cooldowns/clear')) {
+      clears.push(JSON.parse(init.body));
+      body = { bridge_id: 'bridge_a', cleared: clearedCount };
+    }
     else if (path.includes('/provider-groups/pg_fast') && method === 'PUT') {
       const sent = JSON.parse(init.body);
       puts.push(sent);
@@ -116,10 +122,23 @@ test('list, editor with inline cooldown + Retry now, reorder, and the empty stat
     assert.equal(q('provider-group-editor-save-bar'), null, 'nothing changed: no save bar');
     assert.ok(calls.some((c) => c.startsWith('POST') && c.includes('/provider-groups/pg_fast/resolve-preview?bridge_id=bridge_a')));
 
-    // Retry now clears that model's cooldown on the bridge.
+    // Retry now clears that model's cooldown on the bridge. Quota and sign-in pauses are
+    // profile-wide on the Hub, so the body names the provider profile and never the model
+    // (a body with `model` clears only the per-model cooldown and would leave the pause).
     await act(async () => { q('provider-group-editor-entry-1-retry')!.click(); await tick(); });
     await settle();
-    assert.ok(calls.some((c) => c.startsWith('POST') && c.endsWith('/provider-groups/cooldowns/clear')));
+    assert.deepEqual(clears, [{ bridge_id: 'bridge_a', provider: 'codex' }]);
+    assert.equal(q('provider-group-editor-clear-note'), null, 'something was cleared: no note');
+
+    skipCause = 'auth_required';
+    clearedCount = 0;
+    await act(async () => { store.dispatch(heimdallApi.util.invalidateTags(['ProviderGroupPreview'])); await tick(); });
+    await settle();
+    assert.match(q('provider-group-editor-entry-1-paused')!.textContent!, /Paused: auth/);
+    await act(async () => { q('provider-group-editor-entry-1-retry')!.click(); await tick(); });
+    await settle();
+    assert.deepEqual(clears[1], { bridge_id: 'bridge_a', provider: 'codex' });
+    assert.match(q('provider-group-editor-clear-note')!.textContent!, /Nothing was paused/);
 
     // Reorder with the handle's arrow keys, switch the Pick, then save the whole group.
     await act(async () => {
