@@ -312,7 +312,7 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	// REQ-EXT-PERM-1: user permission decision (extension_permission.odin)
 	"permission_decision",
 	// bridge lifecycle
-	"bridge_unseal", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND, "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
+	"bridge_unseal", "set_telemetry", "auto_update_config", "browser_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND, "bridge_update", "provider_discover", "provider_models_discover", "provider_extension_install",
 	"app_grant_op", "app_release", "app_prepare", "app_prepare_status", "app_start", "app_status", "app_run_input", "app_volume_delete", "app_registry",
 	// agents
 	"launch_agent", "launch_provider_test", "stop_agent", "force_reset_agent", "wake_agent",
@@ -403,4 +403,18 @@ test_bridge_dispatch_mcp_large_lane_is_mcp_only_and_one_at_a_time :: proc(t: ^te
 	testing.expect(t, !bridge_command_dispatch_is_mcp_large_result(other), "non-MCP results keep the outbox caps")
 	// The general admission budget is unchanged: a large job charged there is refused.
 	testing.expect_value(t, bridge_command_dispatch_admission_scope(.Interactive, 0, 0, 0, 0, bundle_job), "global")
+}
+
+// REQ-BRW-CFG-1: browser path edits share the serialized bridge-control lane
+// with the other per-bridge settings and have a reader-table handler.
+@(test)
+bridge_dispatch_browser_config_uses_bridge_control_lane :: proc(t: ^testing.T) {
+	spec, ok := bridge_command_spec("browser_config")
+	reference, reference_ok := bridge_command_spec("auto_update_config")
+	testing.expect(t, ok && reference_ok, "browser_config is a registered command")
+	testing.expect_value(t, spec, reference)
+	key := bridge_command_ordering_key("browser_config", `{"type":"browser_config","command_id":"c1","write":true,"browser_binary":"/x"}`)
+	defer delete(key)
+	testing.expect_value(t, key, "bridge-control")
+	testing.expect(t, bridge_hub_command_handler("browser_config") == bridge_browser_handle_config, "browser_config routes to its handler")
 }
