@@ -10,6 +10,7 @@ import DesktopUpdatesPanel from './DesktopUpdatesPanel';
 import NotificationsPanel from './NotificationsPanel';
 import { VoiceSettings } from './VoiceSettings';
 import BridgesPanel, { type BridgeSettingsHeading } from './BridgesPanel';
+import ProviderGroupsPanel, { ProviderGroupsHeaderAction } from './ProviderGroupsPanel';
 import { McpConnections } from './McpConnections';
 import ExperimentalPanel from './ExperimentalPanel';
 import DevicesPanel from './DevicesPanel';
@@ -58,6 +59,12 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Bridges',
     title: 'Bridges',
     description: 'The machines that run your agents: updates, providers and access.',
+  },
+  {
+    id: 'provider-groups',
+    label: 'Provider groups',
+    title: 'Provider groups',
+    description: '',
   },
   {
     id: 'devices',
@@ -242,6 +249,8 @@ export function SettingsModal({
         return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':
         return <BridgesPanel onHeadingChange={setBridgeHeading} />;
+      case 'provider-groups':
+        return <ProviderGroupsPanel />;
       case 'updates':
         return <DesktopUpdatesPanel />;
       case 'devices':
@@ -403,6 +412,11 @@ export function SettingsModal({
                   </>
                 )}
               </div>
+              {headingTab === 'provider-groups' ? (
+                <div className="hidden shrink-0 md:block md:ml-4">
+                  <ProviderGroupsHeaderAction />
+                </div>
+              ) : null}
               <button
                 type="button"
                 onClick={close}

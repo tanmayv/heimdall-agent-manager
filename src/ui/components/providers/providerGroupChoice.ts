@@ -17,8 +17,20 @@ import {
 } from '../../api/endpoints/providerGroups';
 
 export const PROVIDER_GROUP_VALUE_PREFIX = 'group:';
-/** Select option group heading for the groups (individual providers stay ungrouped). */
-export const PROVIDER_GROUPS_HEADING = 'Provider groups';
+/** Picker section headings: groups come first, then the individual providers. */
+export const PROVIDER_GROUPS_HEADING = 'Groups';
+export const PROVIDERS_HEADING = 'Providers';
+/** Settings › Provider groups (the "Manage groups" link in every picker). */
+export const PROVIDER_GROUPS_SETTINGS_PATH = '/settings/provider-groups';
+export const PROVIDER_GROUPS_SETTINGS_HREF = '#' + PROVIDER_GROUPS_SETTINGS_PATH;
+/** The drill-in editor of one group ('new' for a new one). */
+export function providerGroupEditHref(groupId: string): string {
+  return PROVIDER_GROUPS_SETTINGS_HREF + '?group=' + encodeURIComponent(groupId);
+}
+/** The group the Settings route opens ('' = the list, 'new' = a new group). */
+export function providerGroupFromSearch(search: string): string {
+  return new URLSearchParams(search.startsWith('?') ? search.slice(1) : search).get('group') || '';
+}
 
 export function providerGroupValue(groupId: string): string {
   return PROVIDER_GROUP_VALUE_PREFIX + groupId;
@@ -31,17 +43,20 @@ export function providerGroupIdFromValue(value: string | null | undefined): stri
 }
 
 export const PROVIDER_GROUP_STRATEGY_LABELS: Record<ProviderGroupStrategy, string> = {
-  round_robin: 'Round robin',
-  lru: 'Least recently used',
-  mru: 'Most recently used',
+  round_robin: 'Take turns',
+  lru: 'Least recent',
+  mru: 'Most recent',
   ordered: 'In order',
 };
 
+/** The order the strategies are offered in (the editor's Pick control). */
+export const PROVIDER_GROUP_STRATEGY_ORDER: readonly ProviderGroupStrategy[] = ['ordered', 'round_robin', 'lru', 'mru'];
+
 export const PROVIDER_GROUP_STRATEGY_HINTS: Record<ProviderGroupStrategy, string> = {
-  round_robin: 'Takes turns through the entries.',
-  lru: 'Picks the entry used longest ago.',
-  mru: 'Stays on the entry used last while it works.',
-  ordered: 'Always starts with the first entry; later ones are fallbacks.',
+  round_robin: 'Takes turns through the models.',
+  lru: 'Picks the model used longest ago.',
+  mru: 'Stays on the model used last while it works.',
+  ordered: 'Always starts with the first model; later ones are fallbacks.',
 };
 
 export function providerGroupStrategyLabel(strategy: string | null | undefined): string {
@@ -71,7 +86,7 @@ export function providerGroupStrategyOptions(group: ProviderGroup | undefined) {
   const own = group ? providerGroupStrategyLabel(group.strategy) : '';
   return [
     { value: '', label: own ? `Group default (${own})` : 'Group default' },
-    ...PROVIDER_GROUP_STRATEGIES.map((s) => ({ value: s, label: PROVIDER_GROUP_STRATEGY_LABELS[s] })),
+    ...PROVIDER_GROUP_STRATEGY_ORDER.map((s) => ({ value: s, label: PROVIDER_GROUP_STRATEGY_LABELS[s] })),
   ];
 }
 
@@ -95,10 +110,15 @@ export function orderedEntries(group: Pick<ProviderGroup, 'entries'> | undefined
   return [...(group?.entries || [])].sort((a, b) => a.position - b.position);
 }
 
-/** "3 entries · Round robin" */
+/** "In order · 3 models" */
 export function providerGroupSummaryLine(group: Pick<ProviderGroup, 'entries' | 'strategy'>, strategyOverride = ''): string {
   const n = group.entries?.length || 0;
-  return `${n} ${n === 1 ? 'entry' : 'entries'} · ${providerGroupStrategyLabel(strategyOverride || group.strategy)}`;
+  return `${providerGroupStrategyLabel(strategyOverride || group.strategy)} · ${n} ${n === 1 ? 'model' : 'models'}`;
+}
+
+/** The group's distinct providers in try order (the overlapping logo badges). */
+export function providerGroupProviders(group: Pick<ProviderGroup, 'entries'> | undefined): string[] {
+  return Array.from(new Set(orderedEntries(group).map((e) => e.provider).filter(Boolean)));
 }
 
 export const PROVIDER_GROUP_SKIP_LABELS: Record<string, string> = {
@@ -126,6 +146,49 @@ export function providerGroupSkipText(skip: Pick<ProviderGroupSkip, 'reason' | '
   const causeKey = String(skip.cause || '');
   const cause = SKIP_CAUSE_LABELS[causeKey] || causeKey.replaceAll('_', ' ');
   return cause && cause !== String(skip.reason || '').replaceAll('_', ' ') ? `${reason} · ${cause}` : reason;
+}
+
+/** Short fault words for the inline "Paused: quota" and "Switched from Codex: quota" notes. */
+const SKIP_CAUSE_SHORT: Record<string, string> = {
+  auth_required: 'auth',
+  quota_exhausted: 'quota',
+  rate_limited: 'rate limit',
+  model_unavailable: 'model unavailable',
+};
+
+/** "quota" / "auth" / "rate limit" for a fault cause ('' when unknown). */
+export function providerGroupCauseWord(cause: string | null | undefined): string {
+  const key = String(cause || '');
+  return SKIP_CAUSE_SHORT[key] || key.replaceAll('_', ' ');
+}
+
+/** "Paused: quota" for a cooling-down entry, '' for anything else. */
+export function providerGroupPausedText(skip: Pick<ProviderGroupSkip, 'reason' | 'cause'> | undefined): string {
+  if (!skip || skip.reason !== 'cooling_down') return '';
+  const word = providerGroupCauseWord(skip.cause);
+  return word ? `Paused: ${word}` : 'Paused';
+}
+
+/**
+ * "Switched from Codex: quota" when the instance runs on a later entry because an
+ * earlier one faulted (cooling down or already tried by this agent). Names the
+ * faulted entry closest before the active one; '' when nothing failed over.
+ */
+export function providerGroupSwitchNotice(
+  group: Pick<ProviderGroup, 'entries'> | undefined,
+  skipped: readonly Pick<ProviderGroupSkip, 'position' | 'reason' | 'cause'>[],
+  activePosition: number,
+  providerLabel: (provider: string) => string = (p) => p,
+): string {
+  const entries = orderedEntries(group);
+  const faulted = skipped.filter(skipIsFailover).filter((s) => activePosition < 0 || s.position !== activePosition);
+  if (!faulted.length) return '';
+  const before = faulted.filter((s) => activePosition < 0 || s.position < activePosition).sort((a, b) => b.position - a.position);
+  const skip = before[0] || faulted[0];
+  const entry = entries.find((e) => e.position === skip.position);
+  if (!entry) return '';
+  const word = providerGroupCauseWord(skip.cause);
+  return `Switched from ${providerLabel(entry.provider)}${word ? ': ' + word : ''}`;
 }
 
 /** An entry is a fault cooldown (an earlier launch failed over from it). */
@@ -175,6 +238,20 @@ export function moveEntry(entries: ProviderGroupEntry[], index: number, delta: n
   return renumberEntries(next);
 }
 
+/** Moves the entry at `from` to index `to` (drag and drop); the others keep their order. */
+export function moveEntryTo(entries: ProviderGroupEntry[], from: number, to: number): ProviderGroupEntry[] {
+  if (from === to || from < 0 || to < 0 || from >= entries.length || to >= entries.length) return entries;
+  const next = [...entries];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return renumberEntries(next);
+}
+
+/** Identifies an entry across reorders (provider, profile, model, connection). */
+export function providerGroupEntryKey(e: Pick<ProviderGroupEntry, 'provider' | 'provider_profile' | 'model' | 'transport'>): string {
+  return entryKey(e as ProviderGroupEntry);
+}
+
 function entryKey(e: ProviderGroupEntry): string {
   return JSON.stringify([e.provider, e.provider_profile || e.provider, e.model, e.transport]);
 }
@@ -183,10 +260,10 @@ export type ProviderGroupDraftProblem = 'name_required' | 'no_entries' | 'too_ma
 
 export const PROVIDER_GROUP_DRAFT_MESSAGES: Record<ProviderGroupDraftProblem, string> = {
   name_required: 'Give the group a name.',
-  no_entries: 'Add at least one entry.',
-  too_many_entries: `Use at most ${PROVIDER_GROUP_MAX_ENTRIES} entries.`,
-  entry_missing_provider: 'Choose a provider for every entry.',
-  entry_duplicate: 'Each entry must be a different provider, profile, model and connection.',
+  no_entries: 'Add at least one model.',
+  too_many_entries: `Use at most ${PROVIDER_GROUP_MAX_ENTRIES} models.`,
+  entry_missing_provider: 'Choose a provider for every model.',
+  entry_duplicate: 'Each model can be in the group only once.',
 };
 
 /** The first problem that would make the Hub refuse the draft (null: valid). */

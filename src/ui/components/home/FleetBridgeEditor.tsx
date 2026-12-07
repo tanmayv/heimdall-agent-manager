@@ -7,7 +7,8 @@ import { buildRouteHash, getRouteSearch } from '../../utils/appLocation';
 import type { FleetProviderCapability } from '../tasks/fleetSelection';
 import { catalogRuntime, fleetApplyInput, fleetDraftKey, groupRuntime, initialFleetDraft, validFleetDraft, type FleetExcludedCounts } from './fleetDraft';
 import { useListProviderGroupsQuery, type ProviderGroup } from '../../api/endpoints/providerGroups';
-import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { ManageGroupsLink, withProviderGroupOptions } from '../providers/ProviderGroupPicker';
 import type { FleetBridge } from './widgetData';
 
 function ProviderModel({ id, label, runtime, catalog, groups, disabled, onChange }: {
@@ -31,14 +32,11 @@ function ProviderModel({ id, label, runtime, catalog, groups, disabled, onChange
         if (nextGroup) { onChange(groupRuntime(nextGroup)); return; }
         const capability = options.find((c) => key(c) === next);
         if (capability) onChange(catalogRuntime(capability));
-      }}>
-        {!groupId && !selected && <option value={value} disabled>{profile || 'Select provider'}{profile ? ' (unavailable)' : ''}</option>}
-        {options.map((c) => <option key={key(c)} value={key(c)}>{c.label || c.profile_id || c.provider}</option>)}
-        {groups.length || groupId ? <optgroup label={PROVIDER_GROUPS_HEADING}>
-          {groups.map((g) => <option key={g.provider_group_id} value={providerGroupValue(g.provider_group_id)}>{g.name}</option>)}
-          {groupId && !providerGroupById(groups, groupId) ? <option value={value} disabled>{groupId} (unavailable)</option> : null}
-        </optgroup> : null}
-      </Select></div>
+      }} footer={<ManageGroupsLink data-debug-id={`${id}-manage-groups`} />} options={withProviderGroupOptions([
+        // Provider Groups (REQ-PG-6) are listed first, under GROUPS; the providers follow.
+        ...(!groupId && !selected ? [{ value, text: `${profile || 'Select provider'}${profile ? ' (unavailable)' : ''}`, disabled: true }] : []),
+        ...options.map((c) => ({ value: key(c), text: c.label || c.profile_id || c.provider })),
+      ], groups, groupId)} /></div>
     {groupId ? <div className="home-model-control"><Text role="caption" tone="muted" className="home-mobile-select-label">Strategy</Text>
       <Select size="sm" className="home-model-select" value={runtime.provider_group_strategy || ''} disabled={disabled} aria-label={`${label} strategy`} data-debug-id={`${id}-strategy`} onChange={(strategy) => onChange(groupRuntime(groupId, strategy))}>
         {providerGroupStrategyOptions(providerGroupById(groups, groupId)).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}

@@ -4,7 +4,8 @@ import { useGetBotPlacementQuery, useGetBotPlacementOptionsQuery, usePutBotPlace
 import { apiErrorText } from '../../api/cookieFetch';
 import { validateBotPlacement } from './botsView';
 import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
-import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { ManageGroupsLink, withProviderGroupOptions } from '../providers/ProviderGroupPicker';
 
 export default function BotPlacementEditor() {
   const placement = useGetBotPlacementQuery();
@@ -67,14 +68,11 @@ export default function BotPlacementEditor() {
             // Provider Groups sit in the same selector: a group row places on its entries.
             const groupId = providerGroupIdFromValue(value);
             update(index, groupId ? { provider: '*', model: '*', provider_group_id: groupId, provider_group_strategy: '' } : { provider: value, model: '*', provider_group_id: undefined, provider_group_strategy: undefined });
-          }}>
-          <option value="*">Any provider</option>{providers.map((p) => <option key={p.provider} value={p.provider}>{p.label}</option>)}
-          {!row.provider_group_id && row.provider !== '*' && !providers.some((p) => p.provider === row.provider) ? <option value={row.provider}>{row.provider}</option> : null}
-          {groups.length || row.provider_group_id ? <optgroup label={PROVIDER_GROUPS_HEADING}>
-            {groups.map((g) => <option key={g.provider_group_id} value={providerGroupValue(g.provider_group_id)}>{g.name}</option>)}
-            {row.provider_group_id && !providerGroupById(groups, row.provider_group_id) ? <option value={providerGroupValue(row.provider_group_id)}>{row.provider_group_id}</option> : null}
-          </optgroup> : null}
-        </Select></FormField>
+          }} footer={<ManageGroupsLink data-debug-id={`settings-bots-placement-manage-groups-${index}`} />} options={withProviderGroupOptions([
+            { value: '*', text: 'Any provider' },
+            ...providers.map((p) => ({ value: p.provider, text: p.label })),
+            ...(!row.provider_group_id && row.provider !== '*' && !providers.some((p) => p.provider === row.provider) ? [{ value: row.provider, text: row.provider }] : []),
+          ], groups, row.provider_group_id || '')} /></FormField>
         {row.provider_group_id ? (
           <FormField label="Strategy"><Select width="full" aria-label="Strategy" data-debug-id={`settings-bots-placement-strategy-${index}`} value={row.provider_group_strategy || ''} disabled={saving.isLoading}
             options={providerGroupStrategyOptions(providerGroupById(groups, row.provider_group_id))} onChange={(value) => update(index, { provider_group_strategy: value })} /></FormField>

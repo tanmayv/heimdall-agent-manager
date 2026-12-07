@@ -2,7 +2,8 @@ import React from 'react';
 import { Button, Select, Alert } from '@ui';
 import { useActionPlacementCandidatesQuery, type PlacementRule, type PlacementCandidates } from '../../api/endpoints/actions';
 import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
-import { providerGroupById, providerGroupIdFromValue, providerGroupSelectOptions, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { ManageGroupsLink, withProviderGroupOptions } from '../providers/ProviderGroupPicker';
 
 export const ANYWHERE_TEXT = 'Anywhere (the hub picks the first available machine)';
 export function bridgeOptionLabel(bridge: PlacementCandidates['bridges'][number]) {
@@ -39,12 +40,10 @@ export default function PlacementRulesEditor({ agentId, value, onChange, maxRule
       return <div key={i} className="flex flex-wrap items-center gap-2">
         <span>{i + 1}.</span>
         <Select aria-label={'Machine rule ' + (i + 1)} data-debug-id={'action-rule-bridge-' + i} value={rule.bridge_id} onChange={v => change('bridge_id', v)} options={[{ value: '*', label: 'Any machine' }, ...(query.data?.bridges || []).map(b => ({ value: b.bridge_id, label: bridgeOptionLabel(b) }))]} />
-        <Select aria-label={'Provider rule ' + (i + 1)} data-debug-id={'action-rule-provider-' + i} value={rule.provider_group_id ? providerGroupValue(rule.provider_group_id) : rule.provider} onChange={v => change('provider', v)} options={[
+        <Select aria-label={'Provider rule ' + (i + 1)} data-debug-id={'action-rule-provider-' + i} value={rule.provider_group_id ? providerGroupValue(rule.provider_group_id) : rule.provider} onChange={v => change('provider', v)} footer={<ManageGroupsLink data-debug-id={'action-rule-manage-groups-' + i} />} options={withProviderGroupOptions([
           { value: '*', label: 'Any provider' },
           ...providers.map(p => ({ value: p.provider, label: p.label })),
-          ...providerGroupSelectOptions(groups),
-          ...(rule.provider_group_id && !providerGroupById(groups, rule.provider_group_id) ? [{ value: providerGroupValue(rule.provider_group_id), label: rule.provider_group_id }] : []),
-        ]} />
+        ], groups, rule.provider_group_id || '')} />
         {rule.provider_group_id
           ? <Select aria-label={'Strategy rule ' + (i + 1)} data-debug-id={'action-rule-strategy-' + i} value={rule.provider_group_strategy || ''} onChange={v => change('provider_group_strategy', v)} options={providerGroupStrategyOptions(providerGroupById(groups, rule.provider_group_id))} />
           : <Select aria-label={'Model rule ' + (i + 1)} data-debug-id={'action-rule-model-' + i} value={rule.model} disabled={rule.provider === '*'} onChange={v => change('model', v)} options={[{ value: '*', label: 'Any model' }, ...models.map(m => ({ value: m, label: m }))]} />}

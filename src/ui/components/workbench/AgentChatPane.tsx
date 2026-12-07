@@ -138,6 +138,7 @@ import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcript
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
+import { useProviderGroupRunState } from '../providers/ProviderGroupStatus';
 
 export const COMPOSER_DRAFT_KEY = 'heimdall:composer:draft';
 
@@ -950,6 +951,14 @@ export function AgentChatPane({
     needsStart, runtimeStopping, runtimeActionBusy,
     toggleRuntime: toggleRuntimeConfig, stopRuntime: stopRuntimeConfig, forceRuntime,
   } = runtimeConfig;
+  // A group-backed run (REQ-PG-6): the model pill reads "<group> · <model>" and marks a failover.
+  const runGroup = runtimeConfig.instanceGroupId
+    ? runtimeConfig.providerGroups.find((g) => g.provider_group_id === runtimeConfig.instanceGroupId) : undefined;
+  const groupRun = useProviderGroupRunState({
+    group: runGroup, bridgeId: instanceBridgeId, agentId: runtimeConfig.agentId, strategy: runtimeConfig.instanceGroupStrategy,
+    active: { provider: instanceProvider, provider_profile: runtimeConfig.instanceProfile, model: instanceModel, runtime_transport: runtimeConfig.instanceTransport },
+    skip: !runGroup || !instanceProvider,
+  });
   const { data: liveProjects } = useGetAgentsLiveQuery(undefined);
   const agentIdentityQuery = useFetchAgentIdentityQuery({ agentId }, { skip: !agentId });
   const agentIdentity = agentIdentityQuery.data?.agent || null;
@@ -2221,6 +2230,8 @@ export function AgentChatPane({
       compactModel: isSmallComposer,
       provider: activeProvider,
       model: instanceModel,
+      groupName: runtimeConfig.instanceGroupId ? (runGroup?.name || 'Provider group') : undefined,
+      failover: groupRun.failover,
       onSettings: voiceRecordingInline ? undefined : openAgentSettings,
       onUpload: openAttachmentPicker,
       uploadDisabled: normalSendBusy || configurationInputBlocked,

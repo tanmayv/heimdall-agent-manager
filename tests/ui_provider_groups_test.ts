@@ -11,7 +11,7 @@ import { JSDOM } from 'jsdom';
 
 const choice = await import('../src/ui/components/providers/providerGroupChoice.ts');
 const { providerGroupStatusView } = await import('../src/ui/components/providers/ProviderGroupStatus.tsx');
-const { providerGroupCatalog, catalogKey } = await import('../src/ui/components/providers/ProviderGroupsSection.tsx');
+const { providerGroupCatalog, catalogKey } = await import('../src/ui/components/providers/providerGroupCatalog.ts');
 const { previewNoValidEntry } = await import('../src/ui/api/endpoints/providerGroups.ts');
 const draft = await import('../src/ui/components/agentSettings/agentSettingsDraft.ts');
 const { buildApplyRequest } = await import('../src/ui/components/agentSettings/useApplyAgentSettings.ts');
@@ -19,6 +19,9 @@ const { buildRuntimePayload } = await import('../src/ui/api/runtimePayload.ts');
 const { updateRule } = await import('../src/ui/components/actions/PlacementRulesEditor.tsx');
 const { validateBotPlacement } = await import('../src/ui/components/settings/botsView.ts');
 const fleet = await import('../src/ui/components/home/fleetDraft.ts');
+const picker = await import('../src/ui/components/providers/ProviderGroupPicker.tsx');
+const statusModule = await import('../src/ui/components/providers/ProviderGroupStatus.tsx');
+const { composerModelLabel } = await import('../src/ui/components/chat/MessageComposer.tsx');
 
 const entry = (position: number, provider: string, model = '', extra: Record<string, any> = {}) =>
   ({ position, provider, provider_profile: '', model, transport: '' as const, ...extra });
@@ -35,16 +38,37 @@ test('selector values: group ids round-trip and never collide with providers', (
   assert.equal(choice.providerGroupIdFromValue('*'), '');
   assert.equal(choice.providerGroupIdFromValue(undefined), '');
   const opts = choice.providerGroupSelectOptions([group()]);
-  assert.deepEqual(opts.map((o) => [o.value, o.label, o.group]), [['group:pg_main', 'Everyday', 'Provider groups']]);
+  assert.deepEqual(opts.map((o) => [o.value, o.label, o.group]), [['group:pg_main', 'Everyday', 'Groups']]);
+});
+
+test('Settings route: the list, a group, and a new group', () => {
+  assert.equal(choice.PROVIDER_GROUPS_SETTINGS_HREF, '#/settings/provider-groups');
+  assert.equal(choice.providerGroupEditHref('pg_1'), '#/settings/provider-groups?group=pg_1');
+  assert.equal(choice.providerGroupFromSearch('?group=pg_1'), 'pg_1');
+  assert.equal(choice.providerGroupFromSearch('group=new'), 'new');
+  assert.equal(choice.providerGroupFromSearch(''), '');
+});
+
+test('picker options: GROUPS (with badges) come first, PROVIDERS follow; no groups leaves the list as it was', () => {
+  const plain = [{ value: '*', label: 'Any provider' }, { value: 'claude', label: 'Claude Code' }];
+  assert.equal(picker.withProviderGroupOptions(plain, []), plain, 'no groups: unchanged, unheaded');
+  const opts = picker.withProviderGroupOptions(plain, [group()]);
+  assert.deepEqual(opts.map((o: any) => [o.value, o.text ?? o.label, o.group]), [
+    ['group:pg_main', 'Everyday', 'Groups'], ['*', 'Any provider', 'Providers'], ['claude', 'Claude Code', 'Providers'],
+  ]);
+  const missing = picker.providerGroupPickerOptions([group()], 'pg_gone');
+  assert.deepEqual(missing.map((o: any) => [o.value, o.disabled]), [['group:pg_main', undefined], ['group:pg_gone', true]], 'a deleted group stays visible, disabled');
+  assert.deepEqual(choice.providerGroupProviders(group()), ['claude', 'codex'], 'distinct providers in try order (the badges)');
 });
 
 test('strategy options name the group default first, then all four strategies', () => {
   const opts = choice.providerGroupStrategyOptions(group({ strategy: 'lru' }));
-  assert.deepEqual(opts.map((o) => o.value), ['', 'round_robin', 'lru', 'mru', 'ordered']);
-  assert.equal(opts[0].label, 'Group default (Least recently used)');
+  assert.deepEqual(opts.map((o) => o.value), ['', 'ordered', 'round_robin', 'lru', 'mru']);
+  assert.deepEqual(opts.slice(1).map((o) => o.label), ['In order', 'Take turns', 'Least recent', 'Most recent']);
+  assert.equal(opts[0].label, 'Group default (Least recent)');
   assert.equal(choice.providerGroupStrategyOptions(undefined)[0].label, 'Group default');
-  assert.equal(choice.providerGroupSummaryLine(group()), '3 entries · In order');
-  assert.equal(choice.providerGroupSummaryLine(group({ entries: [entry(0, 'pi')] }), 'mru'), '1 entry · Most recently used');
+  assert.equal(choice.providerGroupSummaryLine(group()), 'In order · 3 models');
+  assert.equal(choice.providerGroupSummaryLine(group({ entries: [entry(0, 'pi')] }), 'round_robin'), 'Take turns · 1 model');
 });
 
 test('entry labels show the profile, model (or provider default) and a pinned connection', () => {
@@ -65,6 +89,10 @@ test('editor draft: validation, reorder, and the request body', () => {
   const moved = choice.moveEntry([entry(0, 'a'), entry(1, 'b'), entry(2, 'c')], 2, -1);
   assert.deepEqual(moved.map((e) => [e.position, e.provider]), [[0, 'a'], [1, 'c'], [2, 'b']]);
   assert.equal(choice.moveEntry(moved, 0, -1), moved, 'moving past the top is a no-op');
+  const dragged = choice.moveEntryTo([entry(0, 'a'), entry(1, 'b'), entry(2, 'c')], 0, 2);
+  assert.deepEqual(dragged.map((e) => [e.position, e.provider]), [[0, 'b'], [1, 'c'], [2, 'a']], 'drag and drop renumbers');
+  assert.equal(choice.moveEntryTo(dragged, 1, 1), dragged);
+  assert.equal(choice.moveEntryTo(dragged, 0, 7), dragged, 'out of range is a no-op');
 
   const body = choice.providerGroupInput({ name: '  Mix ', description: ' d ', strategy: 'mru',
     entries: [entry(5, 'claude', 'opus', { provider_profile: 'claude' }), entry(9, 'claude', '', { provider_profile: 'claude-work', transport: 'pty' })] });
@@ -74,6 +102,41 @@ test('editor draft: validation, reorder, and the request body', () => {
   ] }, 'positions follow list order; the default profile is sent as ""');
   const back = choice.providerGroupDraftFrom(group({ entries: [entry(1, 'b'), entry(0, 'a')] }));
   assert.deepEqual(back.entries.map((e) => e.provider), ['a', 'b'], 'entries load in position order');
+});
+
+test('failover words: inline "Paused: quota" and the run\'s "Switched from Codex: quota"', () => {
+  assert.equal(choice.providerGroupPausedText({ reason: 'cooling_down', cause: 'quota_exhausted' }), 'Paused: quota');
+  assert.equal(choice.providerGroupPausedText({ reason: 'cooling_down', cause: 'auth_required' }), 'Paused: auth');
+  assert.equal(choice.providerGroupPausedText({ reason: 'not_launchable', cause: 'provider_not_installed' }), '');
+  assert.equal(choice.providerGroupPausedText(undefined), '');
+  const g = group({ entries: [entry(0, 'codex'), entry(1, 'claude', 'sonnet'), entry(2, 'gemini')] });
+  const label = (p: string) => ({ codex: 'Codex', claude: 'Claude Code' } as any)[p] || p;
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 0, reason: 'cooling_down', cause: 'quota_exhausted' }], 1, label), 'Switched from Codex: quota');
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 0, reason: 'excluded', cause: 'auth_required' }], 1, label), 'Switched from Codex: auth');
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 2, reason: 'not_launchable', cause: '' }], 1, label), '', 'an uninstalled model is not a failover');
+  assert.equal(choice.providerGroupSwitchNotice(g, [], 1, label), '');
+  assert.equal(choice.providerGroupSwitchNotice(g, [{ position: 1, reason: 'cooling_down', cause: 'quota_exhausted' }], 1, label), '', 'the active model itself is not "switched from"');
+
+  const active = { provider: 'claude', model: 'sonnet', runtime_transport: 'acp' };
+  const run = statusModule.providerGroupRunState(g, { noValidEntry: false, selected: { position: 1 }, skipped: [{ position: 0, reason: 'cooling_down', cause: 'quota_exhausted' }] }, active);
+  assert.equal(run.switchNotice, 'Switched from Codex: quota');
+  assert.equal(run.failover, true);
+  assert.equal(statusModule.providerGroupRunNoticeText(run), 'Switched from Codex: quota');
+  const calm = statusModule.providerGroupRunState(g, { noValidEntry: false, selected: { position: 0 }, skipped: [] }, { provider: 'codex', model: '' });
+  assert.equal(calm.failover, false);
+  assert.equal(statusModule.providerGroupRunNoticeText(calm), '');
+  assert.deepEqual(statusModule.providerGroupRunState(g, undefined, active), { view: null, switchNotice: '', failover: false }, 'no preview yet: nothing claimed');
+  const pty = statusModule.providerGroupRunState(group({ entries: [entry(0, 'claude', 'opus', { transport: 'acp' })] }), { selected: { position: 0 }, skipped: [] }, { provider: 'claude', model: 'opus', runtime_transport: 'pty' });
+  assert.equal(statusModule.providerGroupRunNoticeText(pty), 'Running in PTY: ACP is not ready');
+  assert.equal(pty.failover, true);
+});
+
+test('one-line run summary: "<group> · <model>" on the composer pill and list rows', () => {
+  assert.equal(composerModelLabel('sonnet', 'Fast coding'), 'Fast coding · sonnet');
+  assert.equal(composerModelLabel('', 'Fast coding'), 'Fast coding · default model');
+  assert.equal(composerModelLabel('sonnet'), 'sonnet', 'a plain run is unchanged');
+  assert.equal(composerModelLabel(''), 'Choose model');
+  assert.equal(statusModule.providerGroupRunLine('Cheap reviews', 'gpt-5'), 'Cheap reviews · gpt-5');
 });
 
 test('skip text and active entry matching', () => {
@@ -233,7 +296,7 @@ async function withDom(run: (ctx: { doc: Document; render: (el: React.ReactEleme
 }
 const q = (doc: Document, id: string) => doc.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
 
-test('agent pane Model section: groups listed after providers; a chosen group swaps Model for Strategy', async () => {
+test('agent pane Model section: GROUPS above PROVIDERS; a chosen group swaps Model for Strategy', async () => {
   await withDom(async ({ doc, render }) => {
     const { ModelSection } = await import('../src/ui/components/agentSettings/ModelSection.tsx');
     const events: string[] = [];
@@ -245,23 +308,33 @@ test('agent pane Model section: groups listed after providers; a chosen group sw
     };
     await render(React.createElement(ModelSection, props));
     const radios = Array.from(doc.querySelectorAll('[role="radiogroup"] [role="radio"]')) as HTMLElement[];
-    assert.deepEqual(radios.map((r) => r.getAttribute('data-radio-value')), ['claude', 'codex', 'group:pg_main']);
-    assert.equal(q(doc, 'agent-panel-model-groups-heading')?.textContent, 'Provider groups');
+    assert.deepEqual(radios.map((r) => r.getAttribute('data-radio-value')), ['group:pg_main', 'claude', 'codex']);
+    assert.equal(q(doc, 'agent-panel-model-groups-heading')?.textContent, 'Groups');
+    assert.equal(q(doc, 'agent-panel-model-providers-heading')?.textContent, 'Providers');
+    assert.equal(q(doc, 'agent-panel-model-manage-groups')?.getAttribute('href'), '#/settings/provider-groups');
     assert.ok(q(doc, 'agent-panel-model-select'), 'the plain provider keeps its Model select');
     assert.equal(q(doc, 'agent-panel-model-group-strategy'), null);
-    await act(async () => radios[2].click());
+    await act(async () => radios[0].click());
     assert.deepEqual(events, ['group:pg_main']);
 
     await render(React.createElement(ModelSection, { ...props, selectedGroupId: 'pg_main', selectedGroupStrategy: '',
       groupStatus: React.createElement('p', { 'data-debug-id': 'status-slot' }, 'entries') }));
     const after = Array.from(doc.querySelectorAll('[role="radiogroup"] [role="radio"]')) as HTMLElement[];
-    assert.deepEqual(after.map((r) => r.getAttribute('aria-checked')), ['false', 'false', 'true']);
-    assert.match(q(doc, 'agent-panel-model-provider-picker')?.textContent || '', /Everyday3 entries · In order/);
+    assert.deepEqual(after.map((r) => r.getAttribute('aria-checked')), ['true', 'false', 'false']);
+    assert.match(q(doc, 'agent-panel-model-provider-picker')?.textContent || '', /EverydayIn order · 3 models/);
     assert.equal(q(doc, 'agent-panel-model-select'), null, 'Model is replaced by Strategy');
     assert.match(q(doc, 'agent-panel-model-group-strategy')?.textContent || '', /Group default \(In order\)/);
     assert.ok(q(doc, 'status-slot'));
-    await act(async () => after[0].click());
+    await act(async () => after[1].click());
     assert.deepEqual(events, ['group:pg_main', 'provider:claude'], 'the same provider leaves the group');
+
+    // Running on the group: the card names where it runs now, and the failover note sits under it.
+    await render(React.createElement(ModelSection, { ...props, selectedGroupId: 'pg_main', selectedGroupStrategy: '',
+      groupNowOn: { provider: 'claude', model: 'sonnet' },
+      groupNotice: React.createElement('p', { 'data-debug-id': 'notice-slot' }, 'Switched from Codex: quota') }));
+    assert.equal(q(doc, 'agent-panel-model-group-name')?.textContent, 'Everyday');
+    assert.equal(q(doc, 'agent-panel-model-group-now-on')?.textContent, 'Now on Claude Code · sonnet');
+    assert.equal(q(doc, 'notice-slot')?.textContent, 'Switched from Codex: quota');
   });
 });
 
@@ -274,5 +347,7 @@ test('agent pane Model section without groups is unchanged', async () => {
     }));
     assert.equal(doc.querySelectorAll('[role="radiogroup"] [role="radio"]').length, 2);
     assert.equal(q(doc, 'agent-panel-model-groups-heading'), null);
+    assert.equal(q(doc, 'agent-panel-model-providers-heading'), null);
+    assert.equal(q(doc, 'agent-panel-model-manage-groups'), null, 'no group callbacks: no Manage groups link');
   });
 });

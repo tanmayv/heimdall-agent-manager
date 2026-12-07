@@ -7,7 +7,9 @@ import {
 } from '../../api/endpoints/tasks';
 import { useListAgentIdentitiesQuery } from '../../api/endpoints/agents';
 import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
-import { providerGroupById, providerGroupStrategyOptions } from '../providers/providerGroupChoice';
+import { Select } from '@ui';
+import { providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
+import { ManageGroupsLink, providerGroupPickerOptions } from '../providers/ProviderGroupPicker';
 import { createChainErrorMessage, createChainFormProblem } from './createChainForm';
 
 export interface CreateChainModalProps {
@@ -261,19 +263,16 @@ export const CreateChainModal: React.FC<CreateChainModalProps> = ({
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <label className="flex flex-col gap-1 text-muted">
                     <span className="font-semibold text-[11px]">Coordinator provider (Optional)</span>
-                    <select
-                      value={providerGroupId}
+                    {/* GROUPS listed under the agent's own default, with a Manage groups link (REQ-PG-6). */}
+                    <Select
+                      width="full"
+                      aria-label="Coordinator provider"
+                      value={providerGroupId ? providerGroupValue(providerGroupId) : ''}
                       data-debug-id="create-chain-provider-group"
-                      onChange={(e) => { setProviderGroupId(e.target.value); setProviderGroupStrategy(''); }}
-                      className="rounded-lg border border-subtle bg-canvas px-3 py-2 text-primary text-xs outline-none focus:border-accent"
-                    >
-                      <option value="">Agent default</option>
-                      <optgroup label="Provider groups">
-                        {providerGroups.map((g) => (
-                          <option key={g.provider_group_id} value={g.provider_group_id}>{g.name}</option>
-                        ))}
-                      </optgroup>
-                    </select>
+                      onChange={(value) => { setProviderGroupId(providerGroupIdFromValue(value)); setProviderGroupStrategy(''); }}
+                      options={[{ value: '', text: 'Agent default' }, ...providerGroupPickerOptions(providerGroups, providerGroupId)]}
+                      footer={<ManageGroupsLink data-debug-id="create-chain-manage-groups" onNavigate={onClose} />}
+                    />
                   </label>
                   {providerGroupId && (
                     <label className="flex flex-col gap-1 text-muted">

@@ -116,6 +116,10 @@ export const MessageComposerInput = forwardRef<HTMLTextAreaElement, MessageCompo
 
 export type ComposerActionsProps = {
   debugPrefix: string; mobile: boolean; compactModel?: boolean; provider: string; model: string;
+  /** The Provider Group the agent runs on (REQ-PG-6): the pill reads "<group> · <model>". */
+  groupName?: string;
+  /** The group run failed over to a later model (or ACP fell back to PTY): a warning mark follows. */
+  failover?: boolean;
   /** Opens the runtime (bridge/provider/model) picker. Omit for a composer with no
    *  runtime to choose (the bot chat): the model chip is not rendered. */
   onSettings?: () => void;
@@ -147,7 +151,20 @@ export function MessageComposerActions(props: ComposerActionsProps) {
   return props.morph ? <MorphComposerActions {...props} morph={props.morph} /> : <ClassicComposerActions {...props} />;
 }
 
-function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions }: ComposerActionsProps) {
+/** The model pill's text: "<group> · <model>" for a group-backed run, else the model. */
+export function composerModelLabel(model: string, groupName?: string): string {
+  if (!groupName) return model || 'Choose model';
+  return `${groupName} · ${model || 'default model'}`;
+}
+
+/** The pill's failover mark (an icon with its words for screen readers and the tooltip). */
+function FailoverMark({ p }: { p: string }) {
+  return <span data-debug-id={`${p}-runtime-failover`} className="inline-flex shrink-0 text-warning">
+    <Icon name="refresh" size={14} /><span className="sr-only">Switched to a fallback model</span>
+  </span>;
+}
+
+function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider, model, groupName, failover, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions }: ComposerActionsProps) {
   const btn = mobile ? 'h-10 w-10 rounded-full' : 'h-9 w-9 rounded-xl';
   const iconSize = mobile ? 20 : 18;
   const send = pendingActions ? null : runtimeButton ? runtimeButton(btn, false) : <button type="submit" data-debug-id={`${p}-composer-send-btn`} disabled={sendDisabled} aria-label="Send message" className={`grid ${btn} shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40`}><Icon name="arrow-up" size={iconSize} /></button>;
@@ -158,7 +175,7 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
       {extraActions}
     </div> : <span />}
     <div className="ml-auto flex min-w-0 items-center justify-end gap-1.5 sm:gap-2">
-      {onSettings ? <button type="button" data-debug-id={`${p}-runtime-menu-btn`} aria-haspopup="dialog" aria-label="Choose bridge, provider and model" title={model || undefined} onClick={onSettings} className={`inline-flex ${mobile ? 'h-10 rounded-full' : 'h-9 rounded-xl'} min-w-0 max-w-[180px] items-center gap-1.5 border border-subtle bg-surface-raised px-2.5 text-sm text-primary hover:bg-neutral-soft`}><ProviderIcon provider={provider} size={16} />{!compactModel ? <><span className="min-w-0 truncate font-semibold">{model || 'Choose model'}</span><Icon name="chevron-down" size={14} className="shrink-0" /></> : null}</button> : null}
+      {onSettings ? <button type="button" data-debug-id={`${p}-runtime-menu-btn`} aria-haspopup="dialog" aria-label="Choose bridge, provider and model" title={(groupName ? composerModelLabel(model, groupName) : model) || undefined} onClick={onSettings} className={`inline-flex ${mobile ? 'h-10 rounded-full' : 'h-9 rounded-xl'} min-w-0 ${groupName ? 'max-w-[240px]' : 'max-w-[180px]'} items-center gap-1.5 border border-subtle bg-surface-raised px-2.5 text-sm text-primary hover:bg-neutral-soft`}><ProviderIcon provider={provider} size={16} />{!compactModel ? <><span className="min-w-0 truncate font-semibold">{composerModelLabel(model, groupName)}</span>{failover ? <FailoverMark p={p} /> : null}<Icon name="chevron-down" size={14} className="shrink-0" /></> : failover ? <FailoverMark p={p} /> : null}</button> : null}
       {pendingActions || send}
     </div>
   </div>;
@@ -166,7 +183,7 @@ function ClassicComposerActions({ debugPrefix: p, mobile, compactModel, provider
 
 /** Morph layout: same controls, debug IDs and labels as the classic toolbar. The toolbar
  *  wrapper is `display: contents` so both groups position against the shell. */
-function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
+function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, groupName, failover, onSettings, onUpload, uploadDisabled, onRecord, recordDisabled, recordActive, sendDisabled, runtimeButton, pendingActions, extraActions, morph }: ComposerActionsProps & { morph: { expanded: boolean } }) {
   const tool = 'grid h-11 w-11 shrink-0 place-items-center rounded-[var(--radius-md)]';
   const hidden = !morph.expanded;
   const toolCount = !pendingActions
@@ -183,9 +200,10 @@ function MorphComposerActions({ debugPrefix: p, compactModel, provider, model, o
       {extraActions}
     </div> : null}
     <div data-debug-id={`${p}-composer-morph-trailing`} data-composer-morph-trailing="" className="flex min-w-0 items-center justify-end gap-2">
-      {onSettings ? <button type="button" data-debug-id={`${p}-runtime-menu-btn`} data-composer-morph-chip="" aria-haspopup="dialog" aria-label="Choose bridge, provider and model" title={model || undefined} onClick={onSettings} className="inline-flex min-w-0 items-center gap-1.5 border border-strong bg-neutral-soft text-primary hover:bg-surface-raised">
+      {onSettings ? <button type="button" data-debug-id={`${p}-runtime-menu-btn`} data-composer-morph-chip="" aria-haspopup="dialog" aria-label="Choose bridge, provider and model" title={(groupName ? composerModelLabel(model, groupName) : model) || undefined} onClick={onSettings} className="inline-flex min-w-0 items-center gap-1.5 border border-strong bg-neutral-soft text-primary hover:bg-surface-raised">
         <ProviderIcon provider={provider} size={16} />
-        {!compactModel ? <span className="min-w-0 truncate">{model || 'Choose model'}</span> : null}
+        {!compactModel ? <span className="min-w-0 truncate">{composerModelLabel(model, groupName)}</span> : null}
+        {failover ? <FailoverMark p={p} /> : null}
         <span data-composer-morph-chevron="" aria-hidden="true"><Icon name="chevron-down" size={16} className="shrink-0" /></span>
       </button> : null}
       {pendingActions || (runtimeButton ? runtimeButton('', true) : <button type="submit" data-debug-id={`${p}-composer-send-btn`} data-composer-morph-send="" disabled={sendDisabled} aria-label="Send message" className="grid shrink-0 place-items-center bg-accent text-accent-fg disabled:opacity-40"><Icon name="arrow-up" size={20} /></button>)}

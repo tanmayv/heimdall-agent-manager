@@ -8,6 +8,7 @@
  * instance on a group) and the Providers page (a group's validity on a bridge).
  */
 import { Badge, Button, Icon, Spinner, Text } from '@ui';
+import { providerDisplayName } from '../agentSettings/RuntimeSection';
 import { apiErrorText } from '../../api/cookieFetch';
 import {
   useClearProviderGroupCooldownsMutation,
@@ -22,6 +23,7 @@ import {
   providerGroupEntryLabel,
   providerGroupSkipText,
   providerGroupSummaryLine,
+  providerGroupSwitchNotice,
   skipIsFailover,
 } from './providerGroupChoice';
 
@@ -72,6 +74,61 @@ export function providerGroupStatusView(
     acpFallbackReason: selectedFallback ? String(selected?.acp_fallback_reason || '') : '',
     noValidEntry,
   };
+}
+
+export interface ProviderGroupRunArgs {
+  group: ProviderGroup | undefined;
+  bridgeId: string;
+  agentId?: string;
+  strategy?: string;
+  active?: ProviderGroupActiveRun | null;
+  /** Skip the per-bridge preview (nothing to show). */
+  skip?: boolean;
+}
+
+export interface ProviderGroupRunState {
+  view: ProviderGroupStatusView | null;
+  /** "Switched from Codex: quota" ('' when the run did not fail over). */
+  switchNotice: string;
+  /** The run is on a fallback: an earlier model faulted, or ACP fell back to PTY. */
+  failover: boolean;
+}
+
+/** The notice text for a run state: the switch first, else the PTY fallback. */
+export function providerGroupRunNoticeText(state: Pick<ProviderGroupRunState, 'switchNotice' | 'view'>): string {
+  if (state.switchNotice) return state.switchNotice;
+  if (state.view?.acpFallback) return 'Running in PTY: ACP is not ready';
+  return '';
+}
+
+/** A group-backed run's failover state on its bridge (resolve-preview for this agent). */
+export function providerGroupRunState(group: Pick<ProviderGroup, 'entries'> | undefined, preview: any, active: ProviderGroupActiveRun | null): ProviderGroupRunState {
+  if (!group || !preview) return { view: null, switchNotice: '', failover: false };
+  const view = providerGroupStatusView(group, preview, active);
+  const switchNotice = providerGroupSwitchNotice(group, [...view.skipped.values()], view.activePosition, providerDisplayName);
+  return { view, switchNotice, failover: Boolean(switchNotice) || view.acpFallback };
+}
+
+export function useProviderGroupRunState(args: ProviderGroupRunArgs): ProviderGroupRunState {
+  const groupId = args.group?.provider_group_id || '';
+  const previewQuery = usePreviewProviderGroupQuery(
+    { groupId, bridgeId: args.bridgeId, agentId: args.agentId, strategy: args.strategy || undefined },
+    { skip: args.skip || !groupId || !args.bridgeId },
+  );
+  return providerGroupRunState(args.group, args.skip ? undefined : previewQuery.data, args.active || null);
+}
+
+/** The amber note under a group-backed run's model ("Switched from Codex: quota"). */
+export function ProviderGroupRunNotice(props: ProviderGroupRunArgs & { 'data-debug-id'?: string }) {
+  const state = useProviderGroupRunState(props);
+  const text = providerGroupRunNoticeText(state);
+  if (!text) return null;
+  return (
+    <Text role="caption" className="flex items-center gap-1.5 text-warning" data-debug-id={props['data-debug-id'] || 'provider-group-run-notice'}>
+      <Icon name="refresh" size="sm" className="shrink-0" />
+      {text}
+    </Text>
+  );
 }
 
 export interface ProviderGroupStatusProps {
@@ -174,3 +231,37 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
 }
 
 export default ProviderGroupStatus;
+
+/** "Fast coding · Sonnet 4.5": the one-line summary of a group-backed run. */
+export function providerGroupRunLine(groupName: string, model: string): string {
+  return `${groupName} · ${model || 'default model'}`;
+}
+
+/**
+ * The one-line summary of a group-backed instance for lists (Live instances, Home):
+ * the group name and the model it runs on now, with a warning mark when it failed over.
+ */
+export function ProviderGroupRunSummary({ instance, groups, 'data-debug-id': debugId }: {
+  instance: { agent_id?: string; bridge_id?: string; provider?: string; provider_profile?: string; model?: string; runtime_transport?: string; provider_group_id?: string; provider_group_strategy?: string };
+  groups: ProviderGroup[] | undefined;
+  'data-debug-id'?: string;
+}) {
+  const groupId = String(instance.provider_group_id || '');
+  const group = groupId ? (groups || []).find((g) => g.provider_group_id === groupId) : undefined;
+  const state = useProviderGroupRunState({
+    group, bridgeId: String(instance.bridge_id || ''), agentId: instance.agent_id, strategy: instance.provider_group_strategy,
+    active: instance.provider ? { provider: instance.provider, provider_profile: instance.provider_profile, model: String(instance.model || ''), runtime_transport: instance.runtime_transport } : null,
+    skip: !group || !instance.provider,
+  });
+  if (!groupId) return null;
+  const notice = providerGroupRunNoticeText(state);
+  return (
+    <Badge data-debug-id={debugId} title={notice || undefined}>
+      <span className="inline-flex min-w-0 items-center gap-1">
+        <Icon name="layers" size="sm" className="shrink-0 text-muted" />
+        <span className="min-w-0 truncate">{providerGroupRunLine(group?.name || 'Provider group', String(instance.model || ''))}</span>
+        {state.failover ? <span className="inline-flex shrink-0 text-warning"><Icon name="refresh" size="sm" /><span className="sr-only">{notice}</span></span> : null}
+      </span>
+    </Badge>
+  );
+}

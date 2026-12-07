@@ -68,6 +68,8 @@ import {
 import { useListProjectsQuery } from '../../api/endpoints/projects';
 import { useListFlatTaskChainsQuery } from '../../api/endpoints/taskChains';
 import { VaultText } from '../vault/VaultText';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
+import { ProviderGroupRunSummary } from '../providers/ProviderGroupStatus';
 import {
   AGENT_TABS,
   EMPTY_LIST_URL_STATE,
@@ -319,6 +321,9 @@ export default function AgentListPage({ selectedId = '' }: { selectedId?: string
   );
 
   const searchNormalized = (urlState.q || '').trim().toLowerCase();
+  // Group-backed instances read "<group> · <model>" in their row (REQ-PG-6).
+  const hasGroupInstances = (liveInstances as any[]).some((inst: any) => inst?.provider_group_id);
+  const providerGroups = useListProviderGroupsQuery(undefined, { skip: !hasGroupInstances }).data;
   const filteredLiveInstances = React.useMemo(() => {
     if (!searchNormalized) return liveInstances;
     return liveInstances.filter((inst) => {
@@ -779,8 +784,12 @@ export default function AgentListPage({ selectedId = '' }: { selectedId?: string
 
                     <div className="mt-1.5 flex items-end justify-between gap-3">
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        {prov ? <Badge data-debug-id={`live-instance-provider-${instId}`}>{prov}</Badge> : null}
-                        {tr ? <Badge data-debug-id={`live-instance-model-${instId}`}>{tr}</Badge> : null}
+                        {inst.provider_group_id ? (
+                          <ProviderGroupRunSummary instance={inst} groups={providerGroups} data-debug-id={`live-instance-group-${instId}`} />
+                        ) : <>
+                          {prov ? <Badge data-debug-id={`live-instance-provider-${instId}`}>{prov}</Badge> : null}
+                          {tr ? <Badge data-debug-id={`live-instance-model-${instId}`}>{tr}</Badge> : null}
+                        </>}
                         {actStatus ? (
                           <StatusPill tone={actStatus.toLowerCase() === 'busy' ? 'info' : 'neutral'}>
                             {actStatus}

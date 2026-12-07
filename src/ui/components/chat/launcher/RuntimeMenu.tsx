@@ -23,8 +23,10 @@
 import React from 'react';
 import { Icon, Menu } from '@ui';
 import type { ProviderGroup } from '../../../api/endpoints/providerGroups';
-import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupStrategyOptions, providerGroupSummaryLine } from '../../providers/providerGroupChoice';
+import { PROVIDER_GROUPS_HEADING, PROVIDERS_HEADING, providerGroupById, providerGroupStrategyOptions, providerGroupSummaryLine } from '../../providers/providerGroupChoice';
 import ProviderIcon from '../../providers/ProviderIcon';
+import { ProviderGroupStack } from '../../providers/ProviderStack';
+import { openProviderGroupSettings } from '../../providers/ProviderGroupPicker';
 import type { BridgeCapability } from '../../../api/endpoints/bridgeSupport';
 import { useRuntimeProviderModels, type RuntimeSelection } from '../useRuntimeProviderModels';
 import { SentenceToken, prefersReducedMotion } from './SentenceToken';
@@ -50,16 +52,19 @@ export interface RuntimeMenuProps {
   /** Extra content under the model list (e.g. `ModelCatalogRefresh`). */
   modelFooter?: React.ReactNode;
   /**
-   * The user's Provider Groups (REQ-PG-6), listed under the providers. Picking one
+   * The user's Provider Groups (REQ-PG-6), listed above the providers. Picking one
    * swaps the model column for the group's strategy; the Hub picks the entry.
    */
   groups?: ProviderGroup[];
+  /** Show the "Manage groups" link under the providers (default on). */
+  manageGroups?: boolean;
 }
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
 
-/** The Provider Group glyph, sized like ProviderMark. */
-function GroupMark({ large = false }: { large?: boolean }) {
+/** A Provider Group's overlapping provider badges (the group glyph when it is not loaded). */
+function GroupMark({ group, large = false }: { group?: ProviderGroup; large?: boolean }) {
+  if (group?.entries?.length) return <ProviderGroupStack group={group} size={large ? 22 : 16} />;
   return (
     <span aria-hidden="true" className={cx('inline-flex flex-none items-center justify-center rounded-[var(--radius-sm)] bg-strong text-primary', large ? 'h-7 w-7' : 'h-[18px] w-[18px]')}>
       <Icon name="layers" size={large ? 16 : 12} />
@@ -95,6 +100,7 @@ export function RuntimeMenu({
   onOpenChange,
   modelFooter,
   groups = [],
+  manageGroups = true,
 }: RuntimeMenuProps) {
   const runtime = useRuntimeProviderModels(capabilities, selection, onChange);
   const { selectedId, providers, capFor, driverFor, labelFor, modelsFor, chooseProvider, chooseModel } = runtime;
@@ -124,11 +130,26 @@ export function RuntimeMenu({
       onOpenChange={onOpenChange}
       disabled={disabled}
       menuClassName="!p-0"
-      leading={groupId ? <GroupMark /> : selectedId ? <ProviderMark provider={driverFor(selectedId)} /> : undefined}
+      leading={groupId ? <GroupMark group={group} /> : selectedId ? <ProviderMark provider={driverFor(selectedId)} /> : undefined}
       renderMenu={({ isMobile }) => (
         <div data-debug-id={`${debugPrefix}-runtime-menu-columns`} className={cx('flex', isMobile ? 'flex-col' : 'flex-row')}>
           <div role="group" aria-label="Provider" className="min-w-0 flex-1 p-1">
-            <Menu.Label>Provider</Menu.Label>
+            {groups.length ? <Menu.Label>{PROVIDER_GROUPS_HEADING}</Menu.Label> : null}
+            {groups.map((g) => (
+              <Menu.RadioItem
+                key={g.provider_group_id}
+                keepOpen
+                checked={g.provider_group_id === groupId}
+                disabled={disabled}
+                leading={<GroupMark group={g} large />}
+                description={providerGroupSummaryLine(g)}
+                data-debug-id={`${debugPrefix}-provider-group-option-${g.provider_group_id}`}
+                onClick={() => chooseGroup(g.provider_group_id)}
+              >
+                {g.name}
+              </Menu.RadioItem>
+            ))}
+            <Menu.Label>{groups.length ? PROVIDERS_HEADING : 'Provider'}</Menu.Label>
             {providers.length === 0 ? (
               <p className="px-2.5 py-2 text-body-sm text-muted">No providers on {bridge}.</p>
             ) : null}
@@ -149,21 +170,18 @@ export function RuntimeMenu({
                 </Menu.RadioItem>
               );
             })}
-            {groups.length ? <Menu.Label>{PROVIDER_GROUPS_HEADING}</Menu.Label> : null}
-            {groups.map((g) => (
-              <Menu.RadioItem
-                key={g.provider_group_id}
-                keepOpen
-                checked={g.provider_group_id === groupId}
-                disabled={disabled}
-                leading={<GroupMark large />}
-                description={providerGroupSummaryLine(g)}
-                data-debug-id={`${debugPrefix}-provider-group-option-${g.provider_group_id}`}
-                onClick={() => chooseGroup(g.provider_group_id)}
-              >
-                {g.name}
-              </Menu.RadioItem>
-            ))}
+            {manageGroups ? (
+              <div className="mt-1 border-t border-subtle pt-1">
+                <Menu.Item
+                  leading={<Icon name="layers" size="sm" />}
+                  className="text-accent"
+                  data-debug-id={`${debugPrefix}-manage-groups`}
+                  onClick={openProviderGroupSettings}
+                >
+                  Manage groups
+                </Menu.Item>
+              </div>
+            ) : null}
           </div>
           <div
             // Keyed on the provider so `fadeSlide` replays on every switch (motion #8).

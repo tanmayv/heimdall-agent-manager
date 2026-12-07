@@ -9,9 +9,11 @@
  * "Checking models…" with a spinner while it runs. Edits the draft only.
  *
  * Provider Groups (REQ-PG-6): the user's groups are listed in the same picker under
- * "Provider groups". Picking one swaps the Model select for a Strategy select and
- * shows the group's entries (the Hub picks the entry at launch); picking a provider
- * again returns to the plain provider + model choice.
+ * GROUPS, above the PROVIDERS rows, with a "Manage groups" link. Picking one swaps
+ * the Model select for a Strategy select and shows the group's models (the Hub picks
+ * one at launch); picking a provider again returns to the plain provider + model
+ * choice. While the instance runs on the group, the card names the group with
+ * "Now on <Provider> · <Model>" and an amber note when it failed over.
  */
 import ProviderIcon from '../providers/ProviderIcon';
 import React, { useId } from 'react';
@@ -20,8 +22,12 @@ import { AgentPanelSection } from './AgentSettingsPanel';
 import { modelOptionLabel, providerStatusLine, type ProviderOption } from './agentSettingsDraft';
 import { radioGroupKeyDown, radioTabStop } from './radioGroup';
 import type { ProviderGroup } from '../../api/endpoints/providerGroups';
+import { ProviderBadge, ProviderGroupStack } from '../providers/ProviderStack';
+import { ManageGroupsLink } from '../providers/ProviderGroupPicker';
+import { providerDisplayName } from './RuntimeSection';
 import {
   PROVIDER_GROUPS_HEADING,
+  PROVIDERS_HEADING,
   providerGroupIdFromValue,
   providerGroupStrategyOptions,
   providerGroupSummaryLine,
@@ -56,6 +62,10 @@ export interface ModelSectionProps {
   onSelectGroupStrategy?: (strategy: string) => void;
   /** Shown under the strategy when a group is chosen (its entries and active entry). */
   groupStatus?: React.ReactNode;
+  /** The model the instance runs on now, while it runs on the chosen group. */
+  groupNowOn?: { provider: string; model: string } | null;
+  /** Under the card: the run's failover note ("Switched from Codex: quota"). */
+  groupNotice?: React.ReactNode;
 }
 
 // Row marks for the known providers (Codex and Claude Code would both read "C");
@@ -98,8 +108,8 @@ export function ModelSection(props: ModelSectionProps) {
   const groupChosen = Boolean(props.selectedGroupId);
   const selectedValue = groupChosen ? providerGroupValue(props.selectedGroupId!) : selectedProvider;
   const items = [
-    ...providers.map((p) => ({ value: p.id, disabled: disabled || !p.installed })),
     ...groups.map((g) => ({ value: providerGroupValue(g.provider_group_id), disabled })),
+    ...providers.map((p) => ({ value: p.id, disabled: disabled || !p.installed })),
   ];
   const tabStop = radioTabStop(items, selectedValue);
   const [providersOpen, setProvidersOpen] = React.useState(false);
@@ -152,14 +162,28 @@ export function ModelSection(props: ModelSectionProps) {
             className={`flex w-full items-center gap-3 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-3 text-left hover:border-strong focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-[0.45] ${touch ? 'min-h-12' : 'min-h-11'}`}
           >
             {groupChosen ? (
-              <span aria-hidden="true" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-primary">
-                <Icon name="layers" size="sm" />
-              </span>
+              props.groupNowOn ? <ProviderBadge provider={props.groupNowOn.provider} size={24} />
+                : selectedGroup?.entries?.length ? <ProviderGroupStack group={selectedGroup} size={20} />
+                : (
+                  <span aria-hidden="true" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-neutral-soft text-primary">
+                    <Icon name="layers" size="sm" />
+                  </span>
+                )
             ) : <ProviderMark option={current} size={24} />}
-            <Text as="span" role="body" className="min-w-0 flex-1 truncate text-primary">
-              {groupChosen ? selectedGroup?.name || 'Provider group' : current?.label || 'Choose a provider'}
-            </Text>
-            {selectedGroup ? <Text as="span" role="caption" tone="muted" className="shrink-0">{providerGroupSummaryLine(selectedGroup, props.selectedGroupStrategy)}</Text> : null}
+            {groupChosen ? (
+              <span className="flex min-w-0 flex-1 flex-col py-1.5">
+                <Text as="span" role="body" className="truncate text-primary" data-debug-id="agent-panel-model-group-name">{selectedGroup?.name || 'Provider group'}</Text>
+                <Text as="span" role="caption" tone="muted" className="truncate" data-debug-id="agent-panel-model-group-now-on">
+                  {props.groupNowOn
+                    ? `Now on ${providerDisplayName(props.groupNowOn.provider)} · ${props.groupNowOn.model || 'default model'}`
+                    : selectedGroup ? providerGroupSummaryLine(selectedGroup, props.selectedGroupStrategy) : ''}
+                </Text>
+              </span>
+            ) : (
+              <Text as="span" role="body" className="min-w-0 flex-1 truncate text-primary">
+                {current?.label || 'Choose a provider'}
+              </Text>
+            )}
             {!groupChosen && current?.version ? <Text as="span" role="caption" tone="muted" className="shrink-0">v{String(current.version).replace(/^v/, '')}</Text> : null}
             <Icon name={providersOpen ? 'chevron-up' : 'chevron-down'} size={14} className="shrink-0 text-faint" />
           </button>
@@ -171,6 +195,44 @@ export function ModelSection(props: ModelSectionProps) {
             onKeyDown={radioGroupKeyDown(items, selectedValue, select)}
             className={providersOpen ? 'flex flex-col' : 'hidden'}
           >
+            {groups.length ? (
+              <Text as="span" role="caption" tone="muted" className="px-3 pb-1 pt-2 uppercase tracking-wide" data-debug-id="agent-panel-model-groups-heading">{PROVIDER_GROUPS_HEADING}</Text>
+            ) : null}
+            {groups.map((group) => {
+              const value = providerGroupValue(group.provider_group_id);
+              const isChecked = group.provider_group_id === props.selectedGroupId;
+              return (
+                <div
+                  key={value}
+                  role="radio"
+                  aria-checked={isChecked}
+                  aria-disabled={disabled || undefined}
+                  tabIndex={value === tabStop ? 0 : -1}
+                  data-radio-value={value}
+                  data-debug-id={`agent-panel-model-group-${group.provider_group_id}`}
+                  onClick={() => select(value)}
+                  onKeyDown={(event) => {
+                    if (event.key === ' ' || event.key === 'Enter') {
+                      event.preventDefault();
+                      select(value);
+                    }
+                  }}
+                  className={[
+                    'flex items-center gap-2.5 rounded-[var(--radius-sm)] px-3 outline-none focus-visible:shadow-focus',
+                    touch ? 'min-h-11' : 'min-h-9',
+                    disabled ? 'cursor-not-allowed opacity-[0.45]' : 'cursor-pointer hover:bg-neutral-soft',
+                  ].join(' ')}
+                >
+                  <ProviderGroupStack group={group} size={18} />
+                  <Text as="span" role="body-sm" className="min-w-0 flex-1 truncate text-primary">{group.name}</Text>
+                  <Text as="span" role="caption" tone="muted" className="shrink-0 truncate">{providerGroupSummaryLine(group)}</Text>
+                  <span className="w-4 shrink-0">{isChecked ? <Icon name="check" size="sm" className="text-accent" /> : null}</span>
+                </div>
+              );
+            })}
+            {groups.length ? (
+              <Text as="span" role="caption" tone="muted" className="px-3 pb-1 pt-2 uppercase tracking-wide" data-debug-id="agent-panel-model-providers-heading">{PROVIDERS_HEADING}</Text>
+            ) : null}
             {providers.map((option) => {
               const isChecked = !groupChosen && option.id === selectedProvider;
               const rowDisabled = disabled || !option.installed;
@@ -203,42 +265,13 @@ export function ModelSection(props: ModelSectionProps) {
                 </div>
               );
             })}
-            {groups.length ? (
-              <Text as="span" role="caption" tone="muted" className="px-3 pb-1 pt-2" data-debug-id="agent-panel-model-groups-heading">{PROVIDER_GROUPS_HEADING}</Text>
+            {props.onSelectGroup ? (
+              <div className="mt-1 border-t border-subtle pt-1">
+                <ManageGroupsLink data-debug-id="agent-panel-model-manage-groups" className={touch ? 'min-h-11 px-3' : 'px-3'} />
+              </div>
             ) : null}
-            {groups.map((group) => {
-              const value = providerGroupValue(group.provider_group_id);
-              const isChecked = group.provider_group_id === props.selectedGroupId;
-              return (
-                <div
-                  key={value}
-                  role="radio"
-                  aria-checked={isChecked}
-                  aria-disabled={disabled || undefined}
-                  tabIndex={value === tabStop ? 0 : -1}
-                  data-radio-value={value}
-                  data-debug-id={`agent-panel-model-group-${group.provider_group_id}`}
-                  onClick={() => select(value)}
-                  onKeyDown={(event) => {
-                    if (event.key === ' ' || event.key === 'Enter') {
-                      event.preventDefault();
-                      select(value);
-                    }
-                  }}
-                  className={[
-                    'flex items-center gap-2.5 rounded-[var(--radius-sm)] px-3 outline-none focus-visible:shadow-focus',
-                    touch ? 'min-h-11' : 'min-h-9',
-                    disabled ? 'cursor-not-allowed opacity-[0.45]' : 'cursor-pointer hover:bg-neutral-soft',
-                  ].join(' ')}
-                >
-                  <span aria-hidden="true" className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-muted"><Icon name="layers" size="sm" /></span>
-                  <Text as="span" role="body-sm" className="min-w-0 flex-1 truncate text-primary">{group.name}</Text>
-                  <Text as="span" role="caption" tone="muted" className="shrink-0 truncate">{providerGroupSummaryLine(group)}</Text>
-                  <span className="w-4 shrink-0">{isChecked ? <Icon name="check" size="sm" className="text-accent" /> : null}</span>
-                </div>
-              );
-            })}
           </div>
+          {groupChosen ? props.groupNotice : null}
         </>
       )}
       {groupChosen ? (

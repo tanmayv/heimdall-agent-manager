@@ -19,6 +19,8 @@ import { useAgentRuntimeConfig } from '../agentSettings/useAgentRuntimeConfig';
 import { AGENTS_PAGE_SIZE, agentTiles, agentsSummary, type AgentTile, type AttentionRef } from './agentsWidgetModel';
 import { PixelAvatar } from '../agents/PixelAvatar';
 import ProviderIcon from '../providers/ProviderIcon';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
+import { ProviderGroupRunSummary } from '../providers/ProviderGroupStatus';
 import { HomeSelect } from './HomeSelect';
 import { WidgetHeading, WidgetState } from './WidgetShared';
 
@@ -71,6 +73,15 @@ function AgentTileButton({ tile, onOpen, animate }: { tile: AgentTile; onOpen: (
   );
 }
 
+/** "Runs as" for a group-backed agent: "<group> · <model>" with a failover mark (REQ-PG-6). */
+function TileGroupRun({ tile }: { tile: AgentTile }) {
+  const groups = useListProviderGroupsQuery().data;
+  return <ProviderGroupRunSummary groups={groups} data-debug-id="home-agents-group-run" instance={{
+    agent_id: tile.agentId, bridge_id: tile.bridgeId, provider: tile.provider, provider_profile: tile.providerProfile, model: tile.model,
+    runtime_transport: tile.transport, provider_group_id: tile.groupId, provider_group_strategy: tile.groupStrategy,
+  }} />;
+}
+
 function WorkingOn({ tile, chainId }: { tile: AgentTile; chainId: string }) {
   const summaries = useFetchTaskSummariesQuery({ chainId }, { skip: !chainId || !tile.taskId });
   if (!tile.taskId) return <Text role="body-sm" tone="muted">No ticket</Text>;
@@ -117,7 +128,7 @@ function AgentView({ tile, chainId, bridgeLabel, position, onBack, onStep, onCha
         <dt>Runs as</dt>
         <dd className="home-agent-runs-as">
           <ProviderIcon provider={tile.provider} size={16} fallback={null} />
-          <Text role="body-sm">{tile.providerLabel}</Text><Text role="code-sm" tone="muted">{tile.model || '—'}</Text>
+          {tile.groupId ? <TileGroupRun tile={tile} /> : <><Text role="body-sm">{tile.providerLabel}</Text><Text role="code-sm" tone="muted">{tile.model || '—'}</Text></>}
           <Button variant="ghost" size="sm" data-debug-id="home-agents-change" className="ml-auto" onClick={onChange}>Change</Button>
         </dd>
         <dt>Bridge</dt><dd><Text role="code-sm" tone="muted" className="truncate">{bridgeLabel}{tile.folder ? ` · ${tile.folder}` : ''}</Text></dd>
