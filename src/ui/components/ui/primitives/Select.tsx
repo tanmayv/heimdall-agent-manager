@@ -261,6 +261,11 @@ export interface SelectProps
   mobileSheet?: boolean;
   /** Surviving control to focus if a sheet's trigger was removed or made inert. */
   sheetFocusFallback?: () => HTMLElement | null;
+  /**
+   * A row under the options that is not an option (e.g. a "Manage groups" link).
+   * Clicking anything in it closes the list; the footer handles its own action.
+   */
+  footer?: React.ReactNode;
 }
 
 export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function Select(
@@ -277,6 +282,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
     name,
     mobileSheet = false,
     sheetFocusFallback,
+    footer,
     className,
     ...rest
   },
@@ -514,6 +520,12 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
     lastGroup = opt.group;
     rows.push(renderOption(index));
   });
+  const footerRow = footer ? (
+    <li key="footer" role="presentation" data-debug-id={rest['data-debug-id'] ? `${rest['data-debug-id']}-footer` : undefined}
+      className="mt-1 border-t border-subtle px-1 pt-1" onClick={() => closeList(false)}>
+      {footer}
+    </li>
+  ) : null;
 
   function renderOption(index: number) {
     const opt = options[index];
@@ -580,6 +592,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
           aria-activedescendant={open && options[activeIndex] && !options[activeIndex].disabled ? optionDomId(activeIndex) : undefined}
           onKeyDown={onKeyDown} className="px-2 pb-4 outline-none">
           {rows.length ? rows : <li role="presentation" className="px-3 py-3 text-muted">No options available</li>}
+          {footerRow}
         </ul>
       </Drawer>}
 
@@ -600,6 +613,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(function 
               className="z-popover overflow-auto rounded-[var(--radius-md)] border border-subtle bg-surface text-primary py-1 shadow-overlay"
             >
               {rows}
+              {footerRow}
             </ul>,
             document.body,
           )

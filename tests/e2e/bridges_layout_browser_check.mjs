@@ -80,20 +80,15 @@ try {
           await q('settings-bridge-row-' + id).waitFor();
           assert.equal(await page.locator('h1:visible').count(), 1);
           assert.equal(await page.evaluate(() => document.activeElement.tagName), 'H1', 'detail heading receives keyboard focus');
-          assert.equal(await page.getByLabel('Default provider', { exact: true }).isDisabled(), true);
-          assert.equal(await page.getByLabel('Default model', { exact: true }).isDisabled(), true);
-          assert.equal(await q('settings-bridge-update-btn-' + id).isDisabled(), id === 'brg_offline');
+          if (id !== 'brg_offline') assert.equal(await q('settings-bridge-update-btn-' + id).isDisabled(), false);
           await check(id + '-detail');
           if (id === 'brg_remote') {
+            // One click starts the update in place (no dialog); agents finish their turn first.
             await q('settings-bridge-update-btn-' + id).click();
-            await q('settings-bridge-update-modal').waitFor();
-            await check('remote-update-review');
-            await q('settings-bridge-update-force-option').check();
-            await q('settings-bridge-update-extensions').uncheck();
-            await q('settings-bridge-update-confirm').click();
-            await q('settings-bridge-update-modal').waitFor({ state: 'hidden' });
+            await page.waitForFunction(() => window.bridgesFixture.requests.some((r) => r.url.endsWith('/brg_remote/update')));
+            await check('remote-update-started');
             const request = await page.evaluate(() => window.bridgesFixture.requests.find((r) => r.url.endsWith('/brg_remote/update')));
-            assert.deepEqual(request.body, { target_version: '0.3.32', force: true, update_extensions: false, drain_timeout_seconds: 60 });
+            assert.deepEqual(request.body, { target_version: '0.3.32', force: false, allow_downgrade: false, update_extensions: true, drain_timeout_seconds: 60 });
             assert.deepEqual(await page.evaluate(() => window.bridgesFixture.runs), []);
           }
           await q('settings-bridges-back').click();

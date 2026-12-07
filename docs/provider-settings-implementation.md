@@ -1,5 +1,7 @@
 # Bridge-first provider settings implementation
 
+> **Superseded.** Settings › Providers no longer exists: provider profiles are the Providers section of each bridge's page in Settings › Bridges, and `/settings/providers[/<bridge>]` links open that page. See [bridges-settings-implementation.md](bridges-settings-implementation.md). The browser check described below was removed with the old page.
+
 Settings → Providers now starts with all enrolled, non-revoked bridges. Each card shows the bridge connection/vault state and its reported provider summary. Opening a bridge shows its provider profiles; opening or adding a profile replaces that list with a full-width editor and a back action. The existing sealed provider APIs, runtime fields, validation, enablement, discovery, profile tests, and extension actions remain in use.
 
 ## Source and design

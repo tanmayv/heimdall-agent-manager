@@ -12,8 +12,9 @@ import { ApplyFooter } from './ApplyFooter';
 import { BridgeSection } from './BridgeSection';
 import { ConnectionSection } from './ConnectionSection';
 import { ModelSection } from './ModelSection';
+import { ProviderGroupRunNotice, ProviderGroupStatus } from '../providers/ProviderGroupStatus';
 import { PermissionsSection } from './PermissionsSection';
-import { RuntimeSection, forceStopVisible, runtimeSectionView } from './RuntimeSection';
+import { RuntimeSection, forceStopVisible, providerDisplayName, runtimeSectionView } from './RuntimeSection';
 import { acpAvailabilityCopy } from './acpAvailabilityCopy';
 import { bridgeRowsView, lastCheckedAt } from './agentSettingsDraft';
 import { applyFooterView } from './useApplyAgentSettings';
@@ -98,6 +99,10 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
   const disabled = !c.agentInstanceId;
   const draftBridgeLabel = c.bridgeLabelOf(c.destinationBridgeId);
   const draftProviderOption = c.draftProviderOptions.find((p) => p.id === (draftConfig.providerProfile || draftConfig.provider));
+  const draftGroup = draftConfig.providerGroupId ? c.providerGroups.find((g) => g.provider_group_id === draftConfig.providerGroupId) : undefined;
+  // The instance runs on the draft's group, on the draft's bridge: show where it runs now.
+  const draftGroupRunning = Boolean(draftConfig.providerGroupId) && draftConfig.providerGroupId === c.instanceGroupId
+    && draftConfig.bridgeId === c.instanceBridgeId && Boolean(c.instanceProvider);
   const rowsInput = {
     currentBridgeId: c.instanceBridgeId,
     projectId: c.projectId,
@@ -131,6 +136,38 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
         refreshError={c.draftRefreshError}
         disabled={disabled}
         touch={options.touch}
+        groups={c.providerGroups}
+        selectedGroupId={draftConfig.providerGroupId || ''}
+        selectedGroupStrategy={draftConfig.providerGroupStrategy || ''}
+        onSelectGroup={(groupId) => c.dispatchDraft({ type: 'group', groupId })}
+        onSelectGroupStrategy={(strategy) => c.dispatchDraft({ type: 'groupStrategy', strategy })}
+        groupNowOn={draftGroupRunning ? { provider: c.instanceProvider, model: c.instanceModel } : null}
+        groupNotice={draftGroup && draftGroupRunning ? (
+          <ProviderGroupRunNotice
+            group={draftGroup}
+            bridgeId={c.instanceBridgeId}
+            agentId={c.agentId}
+            strategy={draftConfig.providerGroupStrategy || ''}
+            active={{ provider: c.instanceProvider, provider_profile: c.instanceProfile, model: c.instanceModel, runtime_transport: c.instanceTransport }}
+            data-debug-id="agent-panel-model-group-notice"
+          />
+        ) : null}
+        groupStatus={draftGroup ? (
+          <ProviderGroupStatus
+            group={draftGroup}
+            bridgeId={draftConfig.bridgeId}
+            bridgeLabel={draftBridgeLabel}
+            agentId={c.agentId}
+            strategy={draftConfig.providerGroupStrategy || ''}
+            // The active entry only while the instance runs on this group, on this bridge.
+            active={draftGroup.provider_group_id === c.instanceGroupId && draftConfig.bridgeId === c.instanceBridgeId
+              ? { provider: c.instanceProvider, provider_profile: c.instanceProfile, model: c.instanceModel, runtime_transport: c.instanceTransport }
+              : null}
+            providerLabel={providerDisplayName}
+            touch={options.touch}
+            data-debug-id="agent-panel-model-group-status"
+          />
+        ) : null}
       />
       <ConnectionSection
         selected={draftConfig.transport}

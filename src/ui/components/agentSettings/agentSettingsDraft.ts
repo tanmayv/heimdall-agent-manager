@@ -32,6 +32,14 @@ export interface AgentConfig {
   transport: RuntimeTransport;
   /** Bypass permissions (instance permission_mode yolo). */
   bypass: boolean;
+  /**
+   * Provider Group (REQ-PG-6) the instance launches from ('' or absent: the provider
+   * and model above). With a group, provider/model are its active entry and the Hub
+   * picks the entry at launch.
+   */
+  providerGroupId?: string;
+  /** Strategy override for the group ('' = the group's own). */
+  providerGroupStrategy?: string;
 }
 
 /** One provider (profile) row of the draft bridge's provider status. */
@@ -60,6 +68,9 @@ export type AgentDraftAction =
   /** `providers`: the new bridge's provider options, or null while they load. */
   | { type: 'bridge'; bridgeId: string; providers: ProviderOption[] | null }
   | { type: 'provider'; id: string; providers: ProviderOption[] }
+  /** Pick a Provider Group in the Provider selector (its strategy resets to the group's). */
+  | { type: 'group'; groupId: string }
+  | { type: 'groupStrategy'; strategy: string }
   | { type: 'model'; model: string }
   | { type: 'transport'; transport: RuntimeTransport }
   | { type: 'bypass'; bypass: boolean }
@@ -76,6 +87,8 @@ function providerKey(config: Pick<AgentConfig, 'provider' | 'providerProfile'>):
  * section can say so instead of silently clearing the choice.
  */
 export function reconcileDraftProviders(draft: AgentConfig, providers: ProviderOption[]): AgentConfig {
+  // A group picks its own entry on the destination bridge at launch.
+  if (draft.providerGroupId) return draft;
   const installed = providers.filter((p) => p.installed);
   const current = installed.find((p) => p.id === providerKey(draft));
   if (current) {
@@ -95,11 +108,19 @@ export function reduceAgentDraft(draft: AgentConfig, action: AgentDraftAction): 
       return action.providers ? reconcileDraftProviders(moved, action.providers) : moved;
     }
     case 'provider': {
-      if (action.id === providerKey(draft)) return draft;
+      // Choosing an individual provider leaves the group (same provider re-picked too).
+      if (action.id === providerKey(draft) && !draft.providerGroupId) return draft;
       const option = action.providers.find((p) => p.id === action.id);
       if (!option || !option.installed) return draft;
-      return { ...draft, provider: option.provider, providerProfile: option.id, model: option.models[0] || '' };
+      const keepModel = action.id === providerKey(draft) && (!draft.model || option.models.includes(draft.model));
+      return { ...draft, provider: option.provider, providerProfile: option.id, model: keepModel ? draft.model : option.models[0] || '', providerGroupId: '', providerGroupStrategy: '' };
     }
+    case 'group':
+      if (!action.groupId || action.groupId === draft.providerGroupId) return draft;
+      return { ...draft, providerGroupId: action.groupId, providerGroupStrategy: '' };
+    case 'groupStrategy':
+      if (!draft.providerGroupId || action.strategy === (draft.providerGroupStrategy || '')) return draft;
+      return { ...draft, providerGroupStrategy: action.strategy };
     case 'model':
       return action.model === draft.model ? draft : { ...draft, model: action.model };
     case 'transport':
@@ -115,7 +136,7 @@ export function reduceAgentDraft(draft: AgentConfig, action: AgentDraftAction): 
 
 // ---------------------------------------------------------------- diff
 
-export type DraftField = 'bridge' | 'provider' | 'model' | 'connection' | 'bypass';
+export type DraftField = 'bridge' | 'provider' | 'model' | 'connection' | 'bypass' | 'group' | 'strategy';
 
 export interface DraftChange {
   field: DraftField;
@@ -128,6 +149,8 @@ export interface DraftChange {
 export interface DraftLabels {
   bridgeLabel?: (bridgeId: string) => string;
   providerLabel?: (config: AgentConfig) => string;
+  /** A Provider Group's name. */
+  groupLabel?: (groupId: string) => string;
 }
 
 export const DRAFT_FIELD_LABELS: Record<DraftField, string> = {
@@ -136,6 +159,8 @@ export const DRAFT_FIELD_LABELS: Record<DraftField, string> = {
   model: 'Model',
   connection: 'Connection',
   bypass: 'Bypass',
+  group: 'Provider',
+  strategy: 'Strategy',
 };
 
 export function transportLabel(transport: RuntimeTransport): string {
@@ -149,8 +174,20 @@ export function draftDiff(current: AgentConfig, draft: AgentConfig, labels: Draf
   const changes: DraftChange[] = [];
   const push = (field: DraftField, from: string, to: string) => changes.push({ field, label: DRAFT_FIELD_LABELS[field], from, to });
   if (draft.bridgeId !== current.bridgeId) push('bridge', bridgeName(current.bridgeId), bridgeName(draft.bridgeId));
-  if (providerKey(draft) !== providerKey(current)) push('provider', providerName(current), providerName(draft));
-  if (draft.model !== current.model) push('model', current.model, draft.model);
+  const groupName = labels.groupLabel || ((id: string) => id);
+  const fromGroup = current.providerGroupId || '';
+  const toGroup = draft.providerGroupId || '';
+  if (fromGroup || toGroup) {
+    // A group replaces provider + model: one "Provider" change names both sides.
+    if (fromGroup !== toGroup) push('group', fromGroup ? groupName(fromGroup) : providerName(current), toGroup ? groupName(toGroup) : providerName(draft));
+    else if ((draft.providerGroupStrategy || '') !== (current.providerGroupStrategy || '')) {
+      push('strategy', current.providerGroupStrategy || 'group default', draft.providerGroupStrategy || 'group default');
+    }
+    if (!toGroup && draft.model !== current.model) push('model', current.model, draft.model);
+  } else {
+    if (providerKey(draft) !== providerKey(current)) push('provider', providerName(current), providerName(draft));
+    if (draft.model !== current.model) push('model', current.model, draft.model);
+  }
   if (draft.transport !== current.transport) push('connection', transportLabel(current.transport), transportLabel(draft.transport));
   if (draft.bypass !== current.bypass) push('bypass', current.bypass ? 'on' : 'off', draft.bypass ? 'on' : 'off');
   return changes;
@@ -176,6 +213,8 @@ export const ACP_APPLY_BLOCKED_MESSAGE = 'Fix the connection above before applyi
  */
 export function applyBlockedReason(draft: AgentConfig, providers: ProviderOption[] | null): ApplyBlockedReason | null {
   if (!runtimeTransportTraits(draft.transport).acpRuntime) return null;
+  // A group's entry is chosen at launch, which falls back to PTY when ACP is not ready.
+  if (draft.providerGroupId) return null;
   const option = (providers || []).find((p) => p.id === providerKey(draft));
   if (option?.acp?.available) return null;
   return { code: 'acp_unavailable', message: ACP_APPLY_BLOCKED_MESSAGE };

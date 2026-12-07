@@ -107,7 +107,7 @@ function StructuredAgentPane({ instance, agentInstanceId, isExpanded, runtimeSta
       className="self-start rounded-md border border-subtle px-3 py-2 text-sm text-primary disabled:opacity-50">Interrupt</button>
     {interruptError ? <p role="alert" className="text-sm text-danger">{interruptError}</p> : null}
     {instance?.bridge_id ? <a data-debug-id={`agent-acp-settings-${agentInstanceId}`} className="text-sm text-accent"
-      href={`#/settings/providers/${encodeURIComponent(instance.bridge_id)}`}>Provider runtime settings</a> : null}
+      href={`#/settings/bridges?bridge=${encodeURIComponent(instance.bridge_id)}`}>Provider runtime settings</a> : null}
   </div>;
 }
 

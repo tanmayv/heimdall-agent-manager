@@ -2,7 +2,13 @@ import type { FleetApplication, FleetApplyInput, FleetRuntime, FleetSettings } f
 import type { FleetProviderCapability } from '../tasks/fleetSelection';
 
 export function runtimeKey(runtime: FleetRuntime): string {
+  // A group runtime is the group (and strategy): its provider/model are only the representative.
+  if (runtime.provider_group_id) return JSON.stringify(['group', runtime.provider_group_id, runtime.provider_group_strategy || '']);
   return JSON.stringify([runtime.provider, runtime.provider_profile || runtime.provider, runtime.model]);
+}
+/** A Provider Group runtime (REQ-PG-6): the Hub fills the representative entry on save. */
+export function groupRuntime(groupId: string, strategy = ''): FleetRuntime {
+  return { provider: '', provider_profile: '', model: '', provider_group_id: groupId, provider_group_strategy: strategy };
 }
 export function fleetDraftKey(draft: Pick<FleetSettings, 'default_runtime' | 'overrides'>): string {
   return JSON.stringify([runtimeKey(draft.default_runtime), draft.overrides.map((o) => [o.agent_id, runtimeKey(o.runtime)]).sort((a, b) => a[0].localeCompare(b[0]))]);
@@ -14,7 +20,7 @@ export function initialFleetDraft(settings: FleetSettings, catalog: FleetProvide
   return settings.revision || settings.default_runtime.provider ? settings : { ...settings, default_runtime: catalogRuntime(catalog.find((c) => c.models.length)) };
 }
 export function validFleetDraft(draft: FleetSettings, catalog: FleetProviderCapability[]): boolean {
-  const valid = (r: FleetRuntime) => catalog.some((c) => c.provider === r.provider && (c.profile_id || c.provider) === (r.provider_profile || r.provider) && c.models.includes(r.model));
+  const valid = (r: FleetRuntime) => Boolean(r.provider_group_id) || catalog.some((c) => c.provider === r.provider && (c.profile_id || c.provider) === (r.provider_profile || r.provider) && c.models.includes(r.model));
   return valid(draft.default_runtime) && draft.overrides.every((o) => !!o.agent_id && valid(o.runtime)) && new Set(draft.overrides.map((o) => o.agent_id)).size === draft.overrides.length;
 }
 export function fleetApplyInput(draft: FleetSettings, requestId: string): FleetApplyInput {
@@ -43,7 +49,7 @@ export interface FleetExcludedCounts {
  * that revision. Otherwise the counts fall back to current settings, labelled so.
  */
 export function fleetExcludedCounts(
-  instances: { agent_instance_id: string; bridge_id: string; agent_id: string; runtime_status: string; provider: string; provider_profile?: string; model: string }[],
+  instances: { agent_instance_id: string; bridge_id: string; agent_id: string; runtime_status: string; provider: string; provider_profile?: string; model: string; provider_group_id?: string; provider_group_strategy?: string }[],
   settings: FleetSettingsSnapshot,
   application: FleetApplication,
   appliedSettings?: FleetSettingsSnapshot,
@@ -58,7 +64,7 @@ export function fleetExcludedCounts(
     seen.add(instance.agent_instance_id);
     if (instance.runtime_status !== 'running') { counts.notRunning += 1; continue; }
     const desired = basisSettings.overrides.find((override) => override.agent_id === instance.agent_id)?.runtime || basisSettings.default_runtime;
-    if (runtimeKey({ provider: instance.provider, provider_profile: instance.provider_profile || instance.provider, model: instance.model }) === runtimeKey(desired)) counts.unchanged += 1;
+    if (runtimeKey({ provider: instance.provider, provider_profile: instance.provider_profile || instance.provider, model: instance.model, provider_group_id: instance.provider_group_id, provider_group_strategy: instance.provider_group_strategy }) === runtimeKey(desired)) counts.unchanged += 1;
     else counts.other += 1;
   }
   return counts;

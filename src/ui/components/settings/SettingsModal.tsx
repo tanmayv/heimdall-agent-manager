@@ -8,9 +8,10 @@ import { withApiBase } from '../../api/apiBase';
 import AppearanceSettings from './AppearanceSettings';
 import DesktopUpdatesPanel from './DesktopUpdatesPanel';
 import NotificationsPanel from './NotificationsPanel';
-import { ProvidersPanel, type ProviderSettingsHeading } from './ProvidersPanel';
 import { VoiceSettings } from './VoiceSettings';
-import BridgesPanel from './BridgesPanel';
+import BridgesPanel, { type BridgeSettingsHeading } from './BridgesPanel';
+import ProviderGroupsPanel, { ProviderGroupsHeaderAction } from './ProviderGroupsPanel';
+import { McpConnections } from './McpConnections';
 import ExperimentalPanel from './ExperimentalPanel';
 import DevicesPanel from './DevicesPanel';
 import LspPanel from './LspPanel';
@@ -48,12 +49,6 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     description: 'Configure desktop notifications, push alerts, and sound preferences.',
   },
   {
-    id: 'models',
-    label: 'Providers',
-    title: 'Providers',
-    description: 'Manage provider profiles and runtime settings on each bridge.',
-  },
-  {
     id: 'voice',
     label: 'Voice',
     title: 'Voice',
@@ -63,13 +58,25 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     id: 'bridges',
     label: 'Bridges',
     title: 'Bridges',
-    description: 'Set up, update and uninstall the machines that run your agents.',
+    description: 'The machines that run your agents: updates, providers and access.',
+  },
+  {
+    id: 'provider-groups',
+    label: 'Provider groups',
+    title: 'Provider groups',
+    description: '',
   },
   {
     id: 'devices',
     label: 'Devices',
     title: 'Devices',
-    description: 'Browsers, bridges and recovery keys that hold your vault keys. Approve, deny and revoke devices.',
+    description: 'The browsers, phones and apps you sign in from, and your recovery key.',
+  },
+  {
+    id: 'integrations',
+    label: 'Integrations',
+    title: 'Integrations',
+    description: 'External MCP clients connected to your account.',
   },
   {
     id: 'lsp',
@@ -130,14 +137,13 @@ export function SettingsModal({
   const [mobileSection, setMobileSection] = useState<string | null>(() => initialTab ? normalizeSettingsTab(initialTab) : null);
   const [currentUser, setCurrentUser] = useState<SettingsUser | null>(() => user || null);
 
-  const [bridgeHeading, setBridgeHeading] = useState<ProviderSettingsHeading | null>(null);
-  const [providerHeading, setProviderHeading] = useState<ProviderSettingsHeading | null>(null);
+  const [bridgeHeading, setBridgeHeading] = useState<BridgeSettingsHeading | null>(null);
   const headingTab = normalizeSettingsTab(activeTab);
-  const surfaceHeading = headingTab === 'bridges' ? bridgeHeading : headingTab === 'models' ? providerHeading : null;
+  const surfaceHeading = headingTab === 'bridges' ? bridgeHeading : null;
   const surfaceHeadingRef = useRef<HTMLElement>(null);
   const previousSurfaceFocus = useRef<string | null>(null);
   useEffect(() => {
-    const focusKey = ['models', 'bridges'].includes(normalizeSettingsTab(activeTab)) && open
+    const focusKey = normalizeSettingsTab(activeTab) === 'bridges' && open
       ? surfaceHeading?.focusKey ?? null : null;
     if (focusKey !== null && previousSurfaceFocus.current !== null
       && focusKey !== previousSurfaceFocus.current) surfaceHeadingRef.current?.focus();
@@ -213,12 +219,11 @@ export function SettingsModal({
     };
   }, [activeTab, categories]);
 
-  const sharedSurfaceTab = ['models', 'bridges', 'voice'].includes(normalizeSettingsTab(activeTab));
+  const sharedSurfaceTab = ['bridges', 'voice'].includes(normalizeSettingsTab(activeTab));
   const selectCategory = (id: string) => {
     if (normalizeSettingsTab(id) !== 'voice' && dismissVoiceEditor.current?.() === false) return;
     setActiveTab(id);
     setMobileSection(id);
-    if (normalizeSettingsTab(id) === 'models') window.location.hash = '#/settings/providers';
   };
 
   if (!open) return null;
@@ -238,13 +243,14 @@ export function SettingsModal({
         );
       case 'notifications':
         return <NotificationsPanel />;
-      case 'models':
-      case 'providers':
-        return <ProvidersPanel onHeadingChange={setProviderHeading} />;
+      case 'integrations':
+        return <McpConnections />;
       case 'voice':
         return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':
         return <BridgesPanel onHeadingChange={setBridgeHeading} />;
+      case 'provider-groups':
+        return <ProviderGroupsPanel />;
       case 'updates':
         return <DesktopUpdatesPanel />;
       case 'devices':
@@ -406,6 +412,11 @@ export function SettingsModal({
                   </>
                 )}
               </div>
+              {headingTab === 'provider-groups' ? (
+                <div className="hidden shrink-0 md:block md:ml-4">
+                  <ProviderGroupsHeaderAction />
+                </div>
+              ) : null}
               <button
                 type="button"
                 onClick={close}

@@ -152,8 +152,6 @@ const LspPanel = lazy(() => import('../settings/LspPanel'));
 const LibraryPage = lazy(() => import('../LibraryPage'));
 const ArtifactViewer = lazy(() => import('../ArtifactViewer'));
 const PlanViewer = lazy(() => import('../PlanViewer'));
-const ProvidersPanel = lazy(() => import('../settings/ProvidersPanel'));
-const ProviderEditorPage = lazy(() => import('../settings/ProvidersPanel').then((m) => ({ default: m.ProviderEditorPage })));
 
 type ShellRoute = {
   path: string;
@@ -312,7 +310,6 @@ function routeTitle(path: string): string {
   if (path.startsWith('/settings/bridges')) return 'Bridge settings';
   if (path.startsWith('/settings/appearance')) return 'Appearance settings';
   if (path.startsWith('/settings/projects')) return 'Project settings';
-  if (path.startsWith('/settings/providers')) return 'Provider settings';
   if (path.startsWith('/settings/templates')) return 'Templates';
   if (path.startsWith('/settings/notifications')) return 'Notification settings';
   if (path.startsWith('/settings/devices')) return 'Devices';
@@ -340,14 +337,13 @@ function routeDescription(path: string): string {
   if (path.startsWith('/projects/')) return 'One project: its description, per-bridge paths, and the chains, agents and memory attached to it.';
   if (path.startsWith('/memory/')) return 'Full memory record with body, scope, and its status actions.';
   if (path.startsWith('/memory')) return 'Durable facts, habits and skills targeted to agents, projects, bridges, and templates. Empty scope applies to all.';
-  if (path.startsWith('/settings/devices')) return 'Browsers, bridges and recovery keys that hold your vault keys. Approve, deny and revoke devices.';
-  if (path.startsWith('/settings')) return 'Settings surface for Bridges, Providers, Appearance, User tokens, Projects, and Defaults.';
+  if (path.startsWith('/settings/devices')) return 'The browsers, phones and apps you sign in from, and your recovery key.';
+  if (path.startsWith('/settings')) return 'Settings for Bridges, Appearance, Devices, Projects, and Defaults.';
   return 'Chat-first home with the routed main region ready for conversation surfaces.';
 }
 
 const SETTINGS_NAV = [
   { path: '/settings/bridges', label: 'Bridges' },
-  { path: '/settings/providers', label: 'Providers' },
   { path: '/settings/appearance', label: 'Appearance' },
   { path: '/settings/devices', label: 'Devices' },
   { path: '/settings/projects', label: 'Projects' },
@@ -381,12 +377,7 @@ function routeBreadcrumbs(path: string, conversations: ConversationSummary[] = [
   if (path === '/agents/new') return [{ label: 'Agents', href: '/agents' }, { label: 'New Agent' }];
   if (path.startsWith('/agents/')) return [{ label: 'Agents', href: '/agents' }, { label: decodeSegment(path.slice('/agents/'.length)) }];
   if (path === '/settings') return [{ label: 'Settings' }];
-  if (path.startsWith('/settings/providers/')) {
-    const rest = path.slice('/settings/providers/'.length);
-    if (rest === 'new') return [{ label: 'Settings', href: '/settings/bridges' }, { label: 'Providers', href: '/settings/providers' }, { label: 'New Provider' }];
-    if (rest.endsWith('/edit')) return [{ label: 'Settings', href: '/settings/bridges' }, { label: 'Providers', href: '/settings/providers' }, { label: decodeSegment(rest.slice(0, -'/edit'.length)) }, { label: 'Edit' }];
-    return [{ label: 'Settings', href: '/settings/bridges' }, { label: 'Providers', href: '/settings/providers' }, { label: decodeSegment(rest) }];
-  }
+  if (path.startsWith('/settings/providers')) return [{ label: 'Settings', href: '/settings/bridges' }, { label: 'Bridges' }];
   if (path.startsWith('/settings/')) {
     const key = path.slice('/settings/'.length).split('/')[0] || 'bridges';
     const match = SETTINGS_NAV.find((item) => item.path.endsWith(`/${key}`));
@@ -1270,16 +1261,11 @@ function RouteOutlet({
           <BridgesPanel />
         ) : path === '/settings/appearance' ? (
           <AppearanceSettings />
-        ) : path === '/settings/providers' ? (
-          <ProvidersPanel />
+        ) : path.startsWith('/settings/providers') ? (
+          // Providers moved onto each bridge's page; old links open Bridges (the bridge, when named).
+          <BridgesPanel />
         ) : path === '/settings/devices' || path.startsWith('/settings/devices/') ? (
           <DevicesPanel />
-        ) : path === '/settings/providers/new' ? (
-          <ProviderEditorPage />
-        ) : path.startsWith('/settings/providers/') && path.endsWith('/edit') ? (
-          <ProviderEditorPage providerName={decodeSegment(path.slice('/settings/providers/'.length, -'/edit'.length))} />
-        ) : path.startsWith('/settings/providers/') ? (
-          <ProvidersPanel bridgeId={decodeSegment(path.slice('/settings/providers/'.length))} />
         ) : path === '/settings/projects' ? (
           <ProjectsPanel />
         ) : path === '/settings/templates' ? (

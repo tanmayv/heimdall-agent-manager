@@ -30,6 +30,7 @@ import { NoBridgeBanner, NoBridgeOnline, noBridgeOnline, noBridgeRows } from './
 import type { LauncherMode } from './launcher/ModeMenu';
 import { isDefaultConversationProject } from './launcher/ProjectMenu';
 import { RuntimeMenu } from './launcher/RuntimeMenu';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
 import type { LauncherIntent } from '../../store/workspaceLayoutSlice';
 
 type Attachment = { localId: string; id?: string; file: File; name: string; status: 'uploading' | 'uploaded' | 'error'; error?: string };
@@ -124,6 +125,8 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   const [agentId, setAgentId] = useState('');
   const [projectId, setProjectId] = useState('');
   const [runtime, setRuntime] = useState<RuntimeSelection>({ bridgeId: '', provider: '', model: '' });
+  // Provider Groups (REQ-PG-6) are listed in the provider menu next to the providers.
+  const providerGroups = useListProviderGroupsQuery().data || [];
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [error, setError] = useState('');
@@ -280,8 +283,9 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   if (hydrated && (!selectedBridge || selectedBridge.status !== 'online' || selectedBridge.runtime_connected !== true)) issues.push(bridgeIssueText('agent', bridgeClauseShown));
   if (selectedBridge?.provider_status_error) issues.push('Provider availability could not be verified on this bridge. Refresh its connection.');
   if (selectedBridge && !selectedProviders.loaded) issues.push('Checking provider availability on the selected bridge…');
-  else if (selectedBridge && (!runtime.provider || !capabilities.some(c => c.provider === runtime.provider && (c.profile_id || c.provider) === (runtime.providerProfile || runtime.provider)))) issues.push('Choose a provider available on the selected bridge.');
-  else if (selectedBridge && !capabilities.find(c => c.provider === runtime.provider && (c.profile_id || c.provider) === (runtime.providerProfile || runtime.provider))?.models.includes(runtime.model)) issues.push('Choose a model available for this provider on the selected bridge.');
+  // A Provider Group picks an available provider and model at launch (the Hub refuses it when none is).
+  else if (selectedBridge && !runtime.providerGroupId && (!runtime.provider || !capabilities.some(c => c.provider === runtime.provider && (c.profile_id || c.provider) === (runtime.providerProfile || runtime.provider)))) issues.push('Choose a provider available on the selected bridge.');
+  else if (selectedBridge && !runtime.providerGroupId && !capabilities.find(c => c.provider === runtime.provider && (c.profile_id || c.provider) === (runtime.providerProfile || runtime.provider))?.models.includes(runtime.model)) issues.push('Choose a model available for this provider on the selected bridge.');
   if (support.data?.entries?.some((row: any) => String(row.bridgeId || row.bridge_id) === runtime.bridgeId && row.enabled === false)) issues.push('This agent is disabled on the selected bridge. Choose another bridge.');
   if (!vaultUnlocked || !getActiveVaultKey()) issues.push("This device's vault keys are not installed yet.");
 
@@ -323,7 +327,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
       launchAnimation.current = composer.animate([{ transform: 'translateY(0)' }, { transform: `translateY(${distance}px)` }], { duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 420, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'forwards' });
     }
     try {
-      const selection = { projectId: projectId || undefined, bridgeId: runtime.bridgeId, provider: runtime.provider, providerProfile: runtime.providerProfile, model: runtime.model };
+      const selection = { projectId: projectId || undefined, bridgeId: runtime.bridgeId, provider: runtime.provider, providerProfile: runtime.providerProfile, model: runtime.model, providerGroupId: runtime.providerGroupId || undefined, providerGroupStrategy: runtime.providerGroupStrategy || undefined };
       const result = await launch({ agentId, ...selection, body: draft.trim() || 'Please review the attached files.', artifactIds: attachments.map(a => a.id!).filter(Boolean) }).unwrap();
       const id = result.instance?.agent_instance_id || result.conversation?.agent_instance_id;
       if (!id) throw new Error('Launch did not return an agent instance ID.');
@@ -432,6 +436,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
                 disabled={sending}
                 open={runtimeMenuOpen}
                 onOpenChange={setRuntimeMenuOpen}
+                groups={providerGroups}
                 modelFooter={runtime.bridgeId ? <ModelCatalogRefresh key={runtime.bridgeId} bridgeId={runtime.bridgeId} provider={runtime.provider} profileId={profileId} online={Boolean(selectedBridge && String(selectedBridge.status).toLowerCase() === 'online')} disabled={sending} debugPrefix="new-convo" /> : undefined}
               />}
               sendDisabled={sendDisabled}

@@ -79,12 +79,12 @@ test('readBridgeRows serves repeat reads from the shared cache and shares it wit
   }
 });
 
-test('auto-unseal re-check and key delivery read fresh; Devices panel and callers reuse the cache', async () => {
+test('auto-unseal re-check and key delivery read fresh; other callers reuse the cache', async () => {
   const hub = mockHub();
   try {
-    assert.deepEqual(await bridgesEndpoints.listUnpairedBridgeIds(), ['brg_unpaired']);
-    assert.deepEqual(await bridgesEndpoints.listUnpairedBridgeIds(), ['brg_unpaired']);
-    assert.equal(bridgeListReads(hub.reads).length, 1, 'the unpaired list is cached');
+    await readBridgeRows();
+    await readBridgeRows();
+    assert.equal(bridgeListReads(hub.reads).length, 1, 'plain reads share the cache');
 
     assert.deepEqual(await bridgesEndpoints.listOnlineLockedBridgeIds(), ['brg_locked']);
     assert.equal(bridgeListReads(hub.reads).length, 2, 'the auto-unseal re-check never trusts a cached row');

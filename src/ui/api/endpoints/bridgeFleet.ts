@@ -2,7 +2,11 @@ import { cookieJsonFetch, cookieMutation, customQueryError } from '../cookieFetc
 import { heimdallApi } from '../heimdallApi';
 
 /** Mirrors src/contracts/fleet_settings.odin. Runtime profiles are stable IDs. */
-export interface FleetRuntime { provider: string; provider_profile: string; model: string }
+/**
+ * provider_group_id (REQ-PG-6) names a Provider Group: the Hub fills provider/profile/model
+ * with the group's representative entry on this bridge, and each launch picks an entry.
+ */
+export interface FleetRuntime { provider: string; provider_profile: string; model: string; provider_group_id?: string; provider_group_strategy?: string }
 export interface FleetAgentOverride { agent_id: string; runtime: FleetRuntime }
 export interface FleetSettings { bridge_id: string; revision: number; default_runtime: FleetRuntime; overrides: FleetAgentOverride[] }
 export interface FleetApplyInput { request_id: string; expected_revision: number; default_runtime: FleetRuntime; overrides: FleetAgentOverride[] }

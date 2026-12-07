@@ -1,27 +1,21 @@
 // Settings → Devices (/settings/devices). Requirement 3 of the passwordless vault:
-// every browser, bridge and recovery device with label, kind, fingerprint,
-// approved-by and last seen; bridges in their own section, revoked rows hidden. Revoke is never offered for the current device (the hub
-// refuses it too) nor for the last approver. Revoke rotates to a new epoch, wraps
-// the keyring to the remaining devices and re-unseals the connected bridges.
+// the recovery key, then every browser and app you sign in from with label,
+// fingerprint, approved-by and last seen; revoked rows hidden. Bridges hold keys too
+// but are managed on their own page (Settings › Bridges, which also sends their key).
+// Revoke is never offered for the current device (the hub refuses it too) nor for the
+// last approver. Revoke rotates to a new epoch, wraps the keyring to the remaining
+// devices and re-unseals the connected bridges.
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
-import { Alert, Button, StatusPill } from '@ui';
+import { Alert, Button, StatusPill, Text } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
 import { buildDeviceRows, splitDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
-import {
-  cancelVaultReset,
-  denyPendingDevice,
-  fetchVerifiedChain,
-  revokeDevice,
-  sendKeyToBridge,
-} from '../../services/deviceVault';
+import { cancelVaultReset, denyPendingDevice, fetchVerifiedChain, revokeDevice } from '../../services/deviceVault';
 import { buildRouteHash } from '../../utils/appLocation';
-import { listUnpairedBridgeIds } from '../../api/endpoints/bridges';
 import { RecoveryKeySection } from './RecoveryKeySection';
-import { McpConnections } from './McpConnections';
 
-const KIND_LABEL: Record<string, string> = { browser: 'Browser', bridge: 'Bridge', recovery: 'Recovery key' };
+const KIND_LABEL: Record<string, string> = { browser: 'Browser', recovery: 'Recovery key' };
 const STATUS_TONE = { approved: 'success', pending: 'warning', revoked: 'neutral', untrusted: 'danger' } as const;
 
 function when(iso: string): string {
@@ -32,23 +26,17 @@ function when(iso: string): string {
 export interface DevicesListProps {
   rows: DeviceRow[];
   busyId?: string;
-  /** Bridge id -> error of the last failed automatic/manual key delivery, shown beside "Send key". */
-  keyFailures?: Record<string, string>;
-  /** Bridges reporting `unpaired` (never received keys, cannot any more): revoke and re-enroll. */
-  unpairedBridgeIds?: readonly string[];
   confirmRevokeId?: string;
   onRevoke?: (id: string) => void;
   onConfirmRevoke?: (id: string) => void;
   onCancelRevoke?: () => void;
   onDeny?: (id: string) => void;
-  onSendKey?: (bridgeId: string) => void;
-  /** Debug-id prefix for the list and its empty state (`<prefix>-list`, `<prefix>-empty`). */
-  section?: 'settings-devices' | 'settings-devices-bridges';
   emptyText?: string;
 }
 
 /** Presentational list. The current device never gets a revoke button. */
-export function DevicesList({ rows, busyId, keyFailures = {}, unpairedBridgeIds = [], confirmRevokeId, onRevoke, onConfirmRevoke, onCancelRevoke, onDeny, onSendKey, section = 'settings-devices', emptyText = 'No devices.' }: DevicesListProps) {
+export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirmRevoke, onCancelRevoke, onDeny, emptyText = 'No devices.' }: DevicesListProps) {
+  const section = 'settings-devices';
   if (rows.length === 0) return <p data-debug-id={`${section}-empty`} className="text-sm text-muted">{emptyText}</p>;
   return (
     <ul data-debug-id={`${section}-list`} className="divide-y divide-subtle rounded-2xl border border-subtle bg-surface">
@@ -61,24 +49,15 @@ export function DevicesList({ rows, busyId, keyFailures = {}, unpairedBridgeIds 
               <StatusPill tone={STATUS_TONE[r.status]}>{r.status === 'untrusted' ? 'unverified — never given keys' : r.status}</StatusPill>
               {r.isCurrent ? <StatusPill tone="info" data-debug-id="settings-device-current-badge">This device (the one you are using)</StatusPill> : null}
               {r.retiredHint ? <StatusPill tone="warning" data-debug-id={`settings-device-retired-hint-${r.deviceId}`}>retired — being revoked</StatusPill> : null}
-              {r.bridgeId && unpairedBridgeIds.includes(r.bridgeId) ? <StatusPill tone="danger" data-debug-id={`settings-device-unpaired-hint-${r.deviceId}`}>never received keys — revoke and re-enroll</StatusPill> : null}
             </div>
             <div className="mt-1 grid gap-x-4 text-xs text-muted sm:grid-cols-2">
               <span>Fingerprint <code className="font-mono text-primary">{r.fingerprint}</code></span>
               <span>Approved by {r.approvedByLabel || '—'}</span>
               <span>Added {when(r.addedAt)}</span>
               <span>Last seen {when(r.lastSeenAt)}</span>
-              {r.bridgeId ? <span>Bridge {r.bridgeId}</span> : null}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {r.canSendKey && onSendKey && keyFailures[r.bridgeId] ? (
-              <span data-debug-id={`settings-device-key-error-${r.deviceId}`} className="text-xs text-danger">Key delivery failed: {keyFailures[r.bridgeId]}</span>
-            ) : null}
-            {/* Always offered: an unlocked bridge holding an older epoch reports nothing, and a reload clears keyFailures. */}
-            {r.canSendKey && onSendKey && !r.retiredHint ? (
-              <Button size="sm" variant={keyFailures[r.bridgeId] ? 'primary' : 'secondary'} data-debug-id={`settings-device-send-key-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onSendKey(r.bridgeId)}>Send key</Button>
-            ) : null}
             {r.canDeny && onDeny ? (
               <>
                 <a data-debug-id={`settings-device-approve-link-${r.deviceId}`} className="text-sm font-medium text-accent hover:underline" href={buildRouteHash('/device/add', '')}>Approve with its code</a>
@@ -118,14 +97,12 @@ export default function DevicesPanel() {
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
-  const [unpaired, setUnpaired] = useState<string[]>([]);
 
   const reload = useCallback(async () => {
     try {
       const { chain } = await fetchVerifiedChain();
       setRows(await buildDeviceRows(chain, state.deviceId));
       setError('');
-      setUnpaired(await listUnpairedBridgeIds().catch(() => []));
     } catch (err) {
       setRows([]);
       setError(`The device directory does not verify: ${String((err as Error)?.message || err)}`);
@@ -149,11 +126,9 @@ export default function DevicesPanel() {
     }
   };
 
-  // Revoked rows are hidden; bridges and devices get their own sections.
+  // Revoked rows are hidden; bridges are managed on their own page.
   const sections = splitDeviceRows(rows);
-  const listActions: Omit<DevicesListProps, 'rows' | 'section' | 'emptyText'> = {
-    keyFailures: state.bridgeKeyFailures,
-    unpairedBridgeIds: unpaired,
+  const listActions: Omit<DevicesListProps, 'rows' | 'emptyText'> = {
     busyId,
     confirmRevokeId,
     onRevoke: (id) => setConfirmRevokeId(id),
@@ -165,25 +140,10 @@ export default function DevicesPanel() {
       return `Revoked. Keys rotated; ${bridges.succeeded.length} bridge(s) re-unsealed.${failed}`;
     }),
     onDeny: (id) => void act(id, async () => { await denyPendingDevice(id); return 'Denied.'; }),
-    onSendKey: (bridgeId) => {
-      // A retired identity shares the bridge id; the spinner belongs on the live row.
-      const row = sections.bridges.find((r) => r.bridgeId === bridgeId && !r.retiredHint);
-      void act(row?.deviceId ?? bridgeId, async () => {
-        const res = await sendKeyToBridge(bridgeId);
-        if (res.failed.length) throw new Error(res.failed[0].error);
-        return res.succeeded.length ? 'Key delivered to the bridge.' : 'That bridge is not chain-approved.';
-      });
-    },
   };
 
   return (
-    <div data-debug-id="settings-devices-panel" className="flex flex-col gap-4">
-      <section>
-        <h2 className="text-base font-semibold text-primary">Account fingerprint</h2>
-        <p className="text-xs text-muted">A new device shows this before it receives keys. Compare them.</p>
-        <code data-debug-id="settings-devices-account-fingerprint" className="mt-1 inline-block rounded bg-neutral-soft px-2 py-1 font-mono tracking-wider text-primary">{state.accountFingerprint || '…'}</code>
-        <p data-debug-id="settings-devices-log-head" className="mt-1 text-xs text-muted">Device log head #{state.directoryVersion} · <code className="font-mono text-primary">{state.headHash || '…'}</code></p>
-      </section>
+    <div data-debug-id="settings-devices-panel" className="flex flex-col gap-6">
       {state.reset ? (
         <div data-debug-id="settings-devices-reset-alert">
           <Alert tone="warning" title="Vault reset scheduled">
@@ -192,19 +152,26 @@ export default function DevicesPanel() {
           </Alert>
         </div>
       ) : null}
+      <RecoveryKeySection hasRecoveryKey={rows.some((r) => r.kind === 'recovery' && r.status === 'approved')} onChanged={() => void reload()} />
       <section>
         <div className="mb-2 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-primary">Devices</h2>
+          <Text as="h2" role="heading">Your devices</Text>
           <a data-debug-id="settings-devices-add-link" className="text-sm font-medium text-accent hover:underline" href={buildRouteHash('/device/add', '')}>Add a device</a>
         </div>
         <DevicesList rows={sections.devices} {...listActions} />
+        {sections.bridges.length ? <Text role="body-sm" tone="muted" className="mt-2">
+          {sections.bridges.length} {sections.bridges.length === 1 ? 'bridge also holds' : 'bridges also hold'} your keys.{' '}
+          <a data-debug-id="settings-devices-bridges-link" className="text-accent hover:underline" href={buildRouteHash('/settings/bridges', '')}>Manage bridges</a>
+        </Text> : null}
       </section>
-      <section>
-        <h2 className="mb-2 text-base font-semibold text-primary">Bridges</h2>
-        <DevicesList rows={sections.bridges} section="settings-devices-bridges" emptyText="No bridges." {...listActions} />
-      </section>
-      <RecoveryKeySection hasRecoveryKey={rows.some((r) => r.kind === 'recovery' && r.status === 'approved')} onChanged={() => void reload()} />
-      <McpConnections />
+      <details data-debug-id="settings-devices-details" className="rounded-xl border border-subtle bg-surface">
+        <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-primary">Account fingerprint</summary>
+        <div className="space-y-1 border-t border-subtle p-4">
+          <p className="text-xs text-muted">A new device shows this before it receives keys. Compare them.</p>
+          <code data-debug-id="settings-devices-account-fingerprint" className="inline-block rounded bg-neutral-soft px-2 py-1 font-mono tracking-wider text-primary">{state.accountFingerprint || '…'}</code>
+          <p data-debug-id="settings-devices-log-head" className="text-xs text-muted">Device log head #{state.directoryVersion} · <code className="font-mono text-primary">{state.headHash || '…'}</code></p>
+        </div>
+      </details>
       {notice ? <div data-debug-id="settings-devices-notice"><Alert tone="success">{notice}</Alert></div> : null}
       {error ? <div data-debug-id="settings-devices-error"><Alert tone="danger">{error}</Alert></div> : null}
     </div>

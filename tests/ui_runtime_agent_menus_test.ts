@@ -229,7 +229,7 @@ test('useRuntimeProviderModels: shared by RuntimeConfigurationOptions (re-export
   await withDom({}, async (doc) => {
     const { useRuntimeProviderModels } = await import('../src/ui/components/chat/useRuntimeProviderModels.ts');
     const source = await import('node:fs').then(fs => fs.readFileSync(new URL('../src/ui/components/chat/RuntimeConfigurationOptions.tsx', import.meta.url), 'utf8'));
-    assert.match(source, /useRuntimeProviderModels\(caps, selection, onChange\)/);
+    assert.match(source, /useRuntimeProviderModels\((?:eligibleCaps|caps), selection, onChange\)/);
     assert.match(source, /export type \{ RuntimeSelection \}/);
     let api: any;
     const log: any[] = [];

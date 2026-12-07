@@ -67,6 +67,8 @@ export interface BuildApplyRequestInput {
   /** instance.configuration_revision */
   revision: number;
   apply: ReconfigurationApply;
+  /** The instance's current Provider Group ('' = none): leaving it sends provider_group_id ''. */
+  currentGroupId?: string;
 }
 
 /** The reconfiguration body minus its idempotency key: the full destination, always. */
@@ -83,6 +85,11 @@ export function buildApplyRequest(input: BuildApplyRequestInput): Omit<ApplyInst
     permission_mode: draft.bypass ? 'yolo' : 'ask',
     expected_revision: Number(input.revision || 0),
     apply: input.apply,
+    // Provider Groups: name the group, or clear the instance's group explicitly. Absent
+    // when neither side has one, so the body stays what older hubs accept.
+    ...(draft.providerGroupId
+      ? { provider_group_id: draft.providerGroupId, ...(draft.providerGroupStrategy ? { provider_group_strategy: draft.providerGroupStrategy } : {}) }
+      : input.currentGroupId ? { provider_group_id: '' } : {}),
   };
 }
 
@@ -380,6 +387,8 @@ export function useApplyAgentSettings(input: UseApplyAgentSettingsInput): UseApp
       draft: queued ? configFromDestination(queued.destination, cur.current) : cur.draft,
       revision: cur.revision,
       apply,
+      // A queued change re-sends its own destination, which keeps the group as queued.
+      currentGroupId: queued ? undefined : cur.current.providerGroupId,
     });
     const signature = JSON.stringify(request);
     if (intent.current?.signature !== signature) intent.current = { signature, key: newKey() };

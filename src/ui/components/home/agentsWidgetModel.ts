@@ -34,6 +34,11 @@ export interface AgentTile {
   provider: string;
   providerLabel: string;
   model: string;
+  /** The Provider Group the instance runs on ('' = provider/model above). */
+  groupId: string;
+  groupStrategy: string;
+  providerProfile: string;
+  transport: string;
   bridgeId: string;
   folder: string;
   projectId: string;
@@ -98,6 +103,10 @@ export function agentTile(instance: any, refs: readonly AttentionRef[], now: num
     provider,
     providerLabel: providerDisplayName(provider),
     model: String(instance?.model || ''),
+    groupId: String(instance?.provider_group_id || ''),
+    groupStrategy: String(instance?.provider_group_strategy || ''),
+    providerProfile: String(instance?.provider_profile || ''),
+    transport: String(instance?.runtime_transport || ''),
     bridgeId: String(instance?.bridge_id || ''),
     folder: String(instance?.project_path || ''),
     projectId: String(instance?.project_id || ''),

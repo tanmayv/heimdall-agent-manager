@@ -22,9 +22,9 @@ export function validateBotPlacement(rows: BotPlacementCandidate[], options: Bot
   const triples = new Set<string>();
   for (const row of rows) {
     if (row.bridge_id !== '*' && !options.bridges.some((bridge) => bridge.bridge_id === row.bridge_id)) return 'unknown_bridge';
-    if (row.provider !== '*' && !providers.has(row.provider)) return 'unknown_provider';
+    if (!row.provider_group_id && row.provider !== '*' && !providers.has(row.provider)) return 'unknown_provider';
     if (row.model !== '*' && row.provider === '*') return 'model_requires_provider';
-    const key = JSON.stringify([row.bridge_id, row.provider, row.model]);
+    const key = JSON.stringify([row.bridge_id, row.provider, row.model, row.provider_group_id || '']);
     if (triples.has(key)) return 'duplicate_candidate';
     triples.add(key);
   }

@@ -76,6 +76,10 @@ export const HEIMDALL_TAG_TYPES = [
   'ChainTokenUsage',
   // Apps & Scripts: id is the app, or LIST for the list and app pages.
   'App',
+  // Provider Groups (REQ-PG-6): id is the group, or LIST. ProviderGroupPreview is a
+  // bridge's resolve-preview (id = '<group>@<bridge>'); cooldowns and launches move it.
+  'ProviderGroups',
+  'ProviderGroupPreview',
 ] as const;
 
 type QueryError = {

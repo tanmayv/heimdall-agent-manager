@@ -92,7 +92,7 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
         {setupFlow ? <BridgeOperationRail className="lg:border-r lg:border-subtle lg:pr-3" items={setupRail(step, phase === 'present').slice(0, 3)} label="Bridge setup" debugId="settings-local-flow-rail" /> : null}
         <div className="flex min-w-0 flex-col gap-6 [overflow-wrap:anywhere]">
         {step === 'identity' ? <IdentityStep onDone={finish} onBack={() => setStep('install')} />
-          : <MachineSteps manager={manager} showOperationFeedback={false} step={step} onStep={setStep} onConnected={() => {}} onContinue={finish} onUpdate={onUpdate} />}
+          : <MachineSteps manager={manager} step={step} onStep={setStep} onConnected={() => {}} onContinue={finish} onUpdate={onUpdate} />}
         <Button variant="ghost" size="sm" data-debug-id="settings-local-flow-close" onClick={() => setFlow(false)}>Back to Bridges</Button>
         </div>
       </div> : null}

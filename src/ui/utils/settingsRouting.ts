@@ -23,7 +23,8 @@ export function normalizeSettingsTab(tab?: string): string {
   if (!tab || tab === 'general') return DEFAULT_SETTINGS_TAB;
   // REQ-ENR-11: Workspace Settings was replaced by Bridges; old links land there.
   if (tab === 'workspace') return 'bridges';
-  if (tab === 'providers') return 'models';
+  // Providers live on each bridge's page now; old Providers links open Bridges.
+  if (tab === 'providers' || tab === 'models') return 'bridges';
   if (tab === 'labs') return 'experimental';
   if (tab === 'app-updates') return 'updates';
   if (tab === 'browser' || tab === 'shortcuts' || tab === 'feedback') return 'appearance';

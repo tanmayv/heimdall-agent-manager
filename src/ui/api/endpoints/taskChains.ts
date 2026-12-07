@@ -24,6 +24,8 @@ export type CreateTaskChainInput = {
   provider?: string;
   model?: string;
   projectId?: string;
+  providerGroupId?: string;
+  providerGroupStrategy?: string;
 };
 
 export type UpdateTaskChainInput = {
@@ -50,6 +52,9 @@ export interface TaskChainFleet {
   provider_profile?: string;
   provider?: string;
   model?: string;
+  /** The row launches from this Provider Group (REQ-PG-6); provider/model are then its representative. */
+  provider_group_id?: string;
+  provider_group_strategy?: string;
   /** REQ-SCHED-2: the row's one pause switch; no new lease of any kind, live leases continue. */
   paused?: boolean;
   /** Advisory text from a fleet PUT. */
@@ -126,6 +131,8 @@ export function normalizeFleet(f: any): TaskChainFleet {
     provider: f?.provider || '',
     provider_profile: f?.provider_profile || f?.provider || '',
     model: f?.model || '',
+    provider_group_id: String(f?.provider_group_id || ''),
+    provider_group_strategy: String(f?.provider_group_strategy || ''),
     bridge_id: bridgeId,
     bridgeId,
     paused: f?.paused === true,
@@ -191,6 +198,9 @@ export const taskChainsApi = heimdallApi.injectEndpoints({
       bridge_id?: string;
       /** Ask the hub to relaunch this row's live instances with the new provider/model. */
       restartLiveInstances?: boolean;
+      /** A Provider Group for the row ('' clears it; omitted keeps it while provider/model are unchanged). */
+      provider_group_id?: string;
+      provider_group_strategy?: string;
       bridgeModels?: Record<string, { provider: string; provider_profile?: string; model: string }>;
       bridge_models?: Record<string, { provider: string; provider_profile?: string; model: string }>;
     }>({
@@ -210,12 +220,16 @@ export const taskChainsApi = heimdallApi.injectEndpoints({
         restartLiveInstances,
         bridgeModels,
         bridge_models,
+        provider_group_id,
+        provider_group_strategy,
       }) => {
         try {
           const body: any = { capacity };
           if (provider !== undefined) body.provider = provider;
           if (model !== undefined) body.model = model;
           if (provider_profile !== undefined) body.provider_profile = provider_profile;
+          if (provider_group_id !== undefined) body.provider_group_id = provider_group_id;
+          if (provider_group_id && provider_group_strategy) body.provider_group_strategy = provider_group_strategy;
           const resolvedBridgeModels = bridgeModels ?? bridge_models;
           if (resolvedBridgeModels !== undefined) body.bridge_models = resolvedBridgeModels;
           const resolvedMinWarm = minWarm ?? min_warm;
