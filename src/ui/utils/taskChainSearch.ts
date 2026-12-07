@@ -148,8 +148,22 @@ async function relayOne(
   key: TaskChainSearchKey,
   signal: AbortSignal,
 ): Promise<TaskChainSearchResponse> {
+  return relaySealed<TaskChainSearchResponse>(bridgeId, ownerId, requestId, expiresAtMs,
+    { request_id: requestId, query, project_id: projectId, status, limit }, key, signal);
+}
+
+/** One Hub-blind round trip: the Hub forwards the sealed request and reply without reading them. */
+async function relaySealed<T extends { request_id: string; bridge_id: string }>(
+  bridgeId: string,
+  ownerId: string,
+  requestId: string,
+  expiresAtMs: number,
+  payload: Record<string, unknown>,
+  key: TaskChainSearchKey,
+  signal: AbortSignal,
+): Promise<T> {
   const envelope = await sealTaskChainSearch(
-    { request_id: requestId, query, project_id: projectId, status, limit },
+    payload,
     key,
     taskChainSearchAad(ownerId, bridgeId, requestId, 'request', expiresAtMs, key.epoch),
   );
@@ -162,9 +176,89 @@ async function relayOne(
   if (!response.ok) throw new ApiError(String(body?.error?.message || 'Search relay failed'), response.status, body?.error?.code);
   const result = body?.data ?? body;
   if (!result?.ok) throw new ApiError(String(result?.error?.message || result?.error?.cause || 'Search failed'), 409, result?.error?.cause);
-  const opened = await openTaskChainSearch<TaskChainSearchResponse>(result.envelope, key, taskChainSearchAad(ownerId, bridgeId, requestId, 'response', expiresAtMs, key.epoch));
+  const opened = await openTaskChainSearch<T>(result.envelope, key, taskChainSearchAad(ownerId, bridgeId, requestId, 'response', expiresAtMs, key.epoch));
   if (opened.request_id !== requestId || opened.bridge_id !== bridgeId) throw new ApiError('Mismatched encrypted search response', 400, 'invalid_envelope');
   return opened;
+}
+
+async function activeSearchKey(): Promise<TaskChainSearchKey> {
+  let key = getActiveTaskChainSearchKey();
+  if (!key) {
+    try {
+      key = await waitForActiveTaskChainSearchKey();
+    } catch {
+      key = null;
+    }
+  }
+  if (!key) {
+    if (!getActiveVaultKey()) throw new ApiError('Vault key unavailable', 423, 'vault_locked');
+    throw new ApiError('Task-chain search key unavailable', 423, 'search_key_unavailable');
+  }
+  return key;
+}
+
+export type RecallCitationRow = {
+  seq: number;
+  at_ms: number;
+  kind: 'shown' | 'cited';
+  self_found: boolean;
+  surface: 'message' | 'task';
+  subject_id: string;
+  conversation_id: string;
+  task_id: string;
+  item_id: string;
+  /** Empty when the bridge vault is locked or the item is no longer indexed. */
+  title: string;
+};
+
+export type RecallCitationsResponse = {
+  op: 'recall_citations';
+  request_id: string;
+  bridge_id: string;
+  titles_available: boolean;
+  rows: RecallCitationRow[];
+  /** Cursor for the next incremental read. */
+  next_after: number;
+  has_more: boolean;
+};
+
+export const RECALL_CITATIONS_MAX_LIMIT = 200;
+
+/**
+ * Recall rows (what was shown, what was cited) for one conversation or task,
+ * after `after`, from the bridge that holds them (REQ-CITE-4). Rides the
+ * task-chain search envelope, so the Hub never sees item ids or titles.
+ */
+export async function fetchRecallCitationsEncrypted(
+  bridgeId: string,
+  ownerId: string,
+  scope: { conversationId: string } | { taskId: string },
+  after = 0,
+  limit = 100,
+  signal?: AbortSignal,
+): Promise<RecallCitationsResponse> {
+  if (!bridgeId) throw new ApiError('No bridge holds this recall data', 409, 'bridge_offline');
+  if (limit < 1 || limit > RECALL_CITATIONS_MAX_LIMIT) throw new ApiError('Recall limit exceeded', 400, 'limit_exceeded');
+  const key = await activeSearchKey();
+  const requestId = crypto.randomUUID();
+  const expiresAtMs = Date.now() + DEADLINE_MS;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, DEADLINE_MS);
+  try {
+    const payload: Record<string, unknown> = {
+      op: 'recall_citations', request_id: requestId, after: Math.max(0, Math.floor(after)), limit,
+      ...('conversationId' in scope ? { conversation_id: scope.conversationId } : { task_id: scope.taskId }),
+    };
+    return await relaySealed<RecallCitationsResponse>(bridgeId, ownerId, requestId, expiresAtMs, payload, key, controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted && !signal?.aborted) throw new ApiError('Recall read timed out', 504, 'deadline_exceeded');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
 }
 
 /** Up to two online, unlocked bridges that can serve a task-chain search. */
@@ -184,19 +278,7 @@ export async function searchTaskChainsEncrypted(
   if (trimmed.length < 2) throw new ApiError('Enter at least two characters', 400, 'query_too_short');
   const limit = options.limit ?? 20;
   if (limit < 1 || limit > MAX_LIMIT) throw new ApiError('Search limit exceeded', 400, 'limit_exceeded');
-  let key = getActiveTaskChainSearchKey();
-  if (!key) {
-    try {
-      key = await waitForActiveTaskChainSearchKey();
-    } catch {
-      if (!getActiveVaultKey()) throw new ApiError('Vault key unavailable', 423, 'vault_locked');
-      throw new ApiError('Task-chain search key unavailable', 423, 'search_key_unavailable');
-    }
-  }
-  if (!key) {
-    if (!getActiveVaultKey()) throw new ApiError('Vault key unavailable', 423, 'vault_locked');
-    throw new ApiError('Task-chain search key unavailable', 423, 'search_key_unavailable');
-  }
+  const key = await activeSearchKey();
   // The shared bridge-list cache: a search must not cost a GET /bridges each time;
   // WebSocket bridge events keep status and vault_status current. Only when the
   // cached list offers no candidate is it re-read, so a stale cache cannot report

@@ -3,6 +3,7 @@ package main
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -255,4 +256,61 @@ recall_citation_scan_collects_chat_and_comment_ids :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(ids), 1)
 	testing.expect_value(t, len(topics), 1)
 	testing.expect_value(t, len(recall), 2)
+}
+
+@(test)
+recall_citations_read_response_pages_with_titles :: proc(t: ^testing.T) {
+	dir := recall_citations_test_dir("read")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/%s", dir, RECALL_CITATIONS_FILENAME)
+	store, _ := recall_citations_open(path)
+	at := i64(1_800_000_000_000)
+	rows := make([dynamic]Recall_Citation, context.temp_allocator)
+	append(&rows, ..recall_citation_shown_rows(.Message, "msg_1", "chat_c1", "", "inst_a", {TASK_A + ":1:decision:2", KTOP_A, MEM_A}, at))
+	_, _ = recall_citations_write(store, rows[:])
+	recall_citations_close(&store)
+
+	state: Task_Chain_Search_State
+	index, opened := task_chain_search_index_open()
+	testing.expect(t, opened)
+	state.index, state.ready = index, true
+	defer task_chain_search_index_close(&state.index)
+	testing.expect(t, task_chain_search_index_upsert(&state.index, {kind = "task", id = TASK_A, task_id = TASK_A, title = "Deploy the Hub"}))
+	testing.expect(t, task_chain_search_exec(&state.index, "INSERT INTO recall_topic_headers VALUES ('" + KTOP_A + "','o','','','How to deploy','','',0,'')"))
+
+	page1, code1 := recall_citations_read_response({conversation_id = "chat_c1", limit = 2}, "req_1", "brg_x", path, &state)
+	defer delete(page1)
+	testing.expect_value(t, code1, "")
+	testing.expect(t, strings.contains(page1, `"title":"Deploy the Hub"`), "composite id falls back to its task title")
+	testing.expect(t, strings.contains(page1, `"title":"How to deploy"`), "topic title from its header")
+	testing.expect(t, strings.contains(page1, `"has_more":true`))
+	testing.expect(t, strings.contains(page1, `"titles_available":true`))
+
+	page2, _ := recall_citations_read_response({conversation_id = "chat_c1", after = 2, limit = 2}, "req_2", "brg_x", path, &state)
+	defer delete(page2)
+	testing.expect(t, strings.contains(page2, MEM_A) && !strings.contains(page2, KTOP_A), "only rows after the cursor")
+	testing.expect(t, strings.contains(page2, `"next_after":3,"has_more":false`))
+
+	// Locked vault: rows still come back, titles do not.
+	state.vault_locked = true
+	locked, _ := recall_citations_read_response({conversation_id = "chat_c1", limit = 10}, "req_3", "brg_x", path, &state)
+	defer delete(locked)
+	testing.expect(t, strings.contains(locked, `"titles_available":false`) && !strings.contains(locked, "Deploy the Hub"))
+}
+
+@(test)
+recall_citations_read_response_validates_and_handles_missing_file :: proc(t: ^testing.T) {
+	state: Task_Chain_Search_State
+	_, bad_scope := recall_citations_read_response({limit = 10}, "r", "b", "/nonexistent/x.db", &state)
+	testing.expect_value(t, bad_scope, "invalid_envelope")
+	_, both := recall_citations_read_response({conversation_id = "chat_c1", task_id = "task_t1", limit = 10}, "r", "b", "/nonexistent/x.db", &state)
+	testing.expect_value(t, both, "invalid_envelope")
+	_, prose := recall_citations_read_response({task_id = "task t1", limit = 10}, "r", "b", "/nonexistent/x.db", &state)
+	testing.expect_value(t, prose, "invalid_envelope")
+	_, limit := recall_citations_read_response({task_id = "task_t1", limit = RECALL_CITATIONS_READ_MAX + 1}, "r", "b", "/nonexistent/x.db", &state)
+	testing.expect_value(t, limit, "limit_exceeded")
+	empty, code := recall_citations_read_response({task_id = "task_t1", limit = 10}, "r", "b", "/nonexistent/x.db", &state)
+	defer delete(empty)
+	testing.expect_value(t, code, "")
+	testing.expect(t, strings.contains(empty, `"rows":[],"next_after":0,"has_more":false`))
 }
