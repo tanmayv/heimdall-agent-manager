@@ -1,6 +1,6 @@
 // Settings → Devices (/settings/devices). Requirement 3 of the passwordless vault:
 // every browser, bridge and recovery device with label, kind, fingerprint,
-// approved-by and last seen. Revoke is never offered for the current device (the hub
+// approved-by and last seen; bridges in their own section, revoked rows hidden. Revoke is never offered for the current device (the hub
 // refuses it too) nor for the last approver. Revoke rotates to a new epoch, wraps
 // the keyring to the remaining devices and re-unseals the connected bridges.
 
@@ -8,7 +8,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, StatusPill } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
-import { buildDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
+import { buildDeviceRows, splitDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
 import {
   cancelVaultReset,
   denyPendingDevice,
@@ -32,7 +32,7 @@ function when(iso: string): string {
 export interface DevicesListProps {
   rows: DeviceRow[];
   busyId?: string;
-  /** Bridge id -> error of the last failed automatic/manual key delivery. "Send key" shows only then. */
+  /** Bridge id -> error of the last failed automatic/manual key delivery, shown beside "Send key". */
   keyFailures?: Record<string, string>;
   /** Bridges reporting `unpaired` (never received keys, cannot any more): revoke and re-enroll. */
   unpairedBridgeIds?: readonly string[];
@@ -42,13 +42,16 @@ export interface DevicesListProps {
   onCancelRevoke?: () => void;
   onDeny?: (id: string) => void;
   onSendKey?: (bridgeId: string) => void;
+  /** Debug-id prefix for the list and its empty state (`<prefix>-list`, `<prefix>-empty`). */
+  section?: 'settings-devices' | 'settings-devices-bridges';
+  emptyText?: string;
 }
 
 /** Presentational list. The current device never gets a revoke button. */
-export function DevicesList({ rows, busyId, keyFailures = {}, unpairedBridgeIds = [], confirmRevokeId, onRevoke, onConfirmRevoke, onCancelRevoke, onDeny, onSendKey }: DevicesListProps) {
-  if (rows.length === 0) return <p data-debug-id="settings-devices-empty" className="text-sm text-muted">No devices.</p>;
+export function DevicesList({ rows, busyId, keyFailures = {}, unpairedBridgeIds = [], confirmRevokeId, onRevoke, onConfirmRevoke, onCancelRevoke, onDeny, onSendKey, section = 'settings-devices', emptyText = 'No devices.' }: DevicesListProps) {
+  if (rows.length === 0) return <p data-debug-id={`${section}-empty`} className="text-sm text-muted">{emptyText}</p>;
   return (
-    <ul data-debug-id="settings-devices-list" className="divide-y divide-subtle rounded-2xl border border-subtle bg-surface">
+    <ul data-debug-id={`${section}-list`} className="divide-y divide-subtle rounded-2xl border border-subtle bg-surface">
       {rows.map((r) => (
         <li key={r.deviceId} data-debug-id={`settings-device-row-${r.deviceId}`} className={`flex flex-wrap items-start gap-3 p-3 ${r.isCurrent ? 'border-l-4 border-accent bg-accent-soft' : ''}`}>
           <div className="min-w-0 flex-1">
@@ -72,8 +75,9 @@ export function DevicesList({ rows, busyId, keyFailures = {}, unpairedBridgeIds 
             {r.canSendKey && onSendKey && keyFailures[r.bridgeId] ? (
               <span data-debug-id={`settings-device-key-error-${r.deviceId}`} className="text-xs text-danger">Key delivery failed: {keyFailures[r.bridgeId]}</span>
             ) : null}
-            {r.canSendKey && onSendKey && keyFailures[r.bridgeId] ? (
-              <Button size="sm" data-debug-id={`settings-device-send-key-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onSendKey(r.bridgeId)}>Send key</Button>
+            {/* Always offered: an unlocked bridge holding an older epoch reports nothing, and a reload clears keyFailures. */}
+            {r.canSendKey && onSendKey && !r.retiredHint ? (
+              <Button size="sm" variant={keyFailures[r.bridgeId] ? 'primary' : 'secondary'} data-debug-id={`settings-device-send-key-btn-${r.deviceId}`} loading={busyId === r.deviceId} onClick={() => onSendKey(r.bridgeId)}>Send key</Button>
             ) : null}
             {r.canDeny && onDeny ? (
               <>
@@ -145,6 +149,33 @@ export default function DevicesPanel() {
     }
   };
 
+  // Revoked rows are hidden; bridges and devices get their own sections.
+  const sections = splitDeviceRows(rows);
+  const listActions: Omit<DevicesListProps, 'rows' | 'section' | 'emptyText'> = {
+    keyFailures: state.bridgeKeyFailures,
+    unpairedBridgeIds: unpaired,
+    busyId,
+    confirmRevokeId,
+    onRevoke: (id) => setConfirmRevokeId(id),
+    onCancelRevoke: () => setConfirmRevokeId(''),
+    onConfirmRevoke: (id) => void act(id, async () => {
+      const { outcome, bridges } = await revokeDevice(id);
+      if (outcome.kind === 'already-revoked') return 'That device was already revoked.';
+      const failed = bridges.failed.length ? ` ${bridges.failed.length} bridge(s) could not be re-unsealed: ${bridges.failed.map((f) => `${f.bridgeId} (${f.error})`).join('; ')}` : '';
+      return `Revoked. Keys rotated; ${bridges.succeeded.length} bridge(s) re-unsealed.${failed}`;
+    }),
+    onDeny: (id) => void act(id, async () => { await denyPendingDevice(id); return 'Denied.'; }),
+    onSendKey: (bridgeId) => {
+      // A retired identity shares the bridge id; the spinner belongs on the live row.
+      const row = sections.bridges.find((r) => r.bridgeId === bridgeId && !r.retiredHint);
+      void act(row?.deviceId ?? bridgeId, async () => {
+        const res = await sendKeyToBridge(bridgeId);
+        if (res.failed.length) throw new Error(res.failed[0].error);
+        return res.succeeded.length ? 'Key delivered to the bridge.' : 'That bridge is not chain-approved.';
+      });
+    },
+  };
+
   return (
     <div data-debug-id="settings-devices-panel" className="flex flex-col gap-4">
       <section>
@@ -166,30 +197,11 @@ export default function DevicesPanel() {
           <h2 className="text-base font-semibold text-primary">Devices</h2>
           <a data-debug-id="settings-devices-add-link" className="text-sm font-medium text-accent hover:underline" href={buildRouteHash('/device/add', '')}>Add a device</a>
         </div>
-        <DevicesList
-          rows={rows}
-          keyFailures={state.bridgeKeyFailures}
-          unpairedBridgeIds={unpaired}
-          busyId={busyId}
-          confirmRevokeId={confirmRevokeId}
-          onRevoke={(id) => setConfirmRevokeId(id)}
-          onCancelRevoke={() => setConfirmRevokeId('')}
-          onConfirmRevoke={(id) => void act(id, async () => {
-            const { outcome, bridges } = await revokeDevice(id);
-            if (outcome.kind === 'already-revoked') return 'That device was already revoked.';
-            const failed = bridges.failed.length ? ` ${bridges.failed.length} bridge(s) could not be re-unsealed: ${bridges.failed.map((f) => `${f.bridgeId} (${f.error})`).join('; ')}` : '';
-            return `Revoked. Keys rotated; ${bridges.succeeded.length} bridge(s) re-unsealed.${failed}`;
-          })}
-          onDeny={(id) => void act(id, async () => { await denyPendingDevice(id); return 'Denied.'; })}
-          onSendKey={(bridgeId) => {
-            const row = rows.find((r) => r.bridgeId === bridgeId);
-            void act(row?.deviceId ?? bridgeId, async () => {
-              const res = await sendKeyToBridge(bridgeId);
-              if (res.failed.length) throw new Error(res.failed[0].error);
-              return res.succeeded.length ? 'Key delivered to the bridge.' : 'That bridge is not chain-approved.';
-            });
-          }}
-        />
+        <DevicesList rows={sections.devices} {...listActions} />
+      </section>
+      <section>
+        <h2 className="mb-2 text-base font-semibold text-primary">Bridges</h2>
+        <DevicesList rows={sections.bridges} section="settings-devices-bridges" emptyText="No bridges." {...listActions} />
       </section>
       <RecoveryKeySection hasRecoveryKey={rows.some((r) => r.kind === 'recovery' && r.status === 'approved')} onChanged={() => void reload()} />
       <McpConnections />

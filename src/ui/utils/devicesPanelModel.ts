@@ -97,3 +97,9 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
   // This device first, so it is never confused with a same-named one further down.
   return rows.sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent));
 }
+
+/** Settings → Devices sections: bridges apart from browsers/recovery keys, revoked rows hidden. */
+export function splitDeviceRows(rows: readonly DeviceRow[]): { bridges: DeviceRow[]; devices: DeviceRow[] } {
+  const live = rows.filter((r) => r.status !== 'revoked');
+  return { bridges: live.filter((r) => r.kind === 'bridge'), devices: live.filter((r) => r.kind !== 'bridge') };
+}

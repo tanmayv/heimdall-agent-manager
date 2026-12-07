@@ -13,7 +13,7 @@ import { FakeHub, newBrowser } from './helpers/vaultDirectoryFixture.ts';
 const React = (await import('react')).default;
 const { renderToStaticMarkup } = await import('react-dom/server');
 const { DevicesList } = await import('../src/ui/components/settings/DevicesPanel.tsx');
-const { buildDeviceRows } = await import('../src/ui/utils/devicesPanelModel.ts');
+const { buildDeviceRows, splitDeviceRows } = await import('../src/ui/utils/devicesPanelModel.ts');
 
 /** Root A ("Laptop") approves B ("Phone"); B approves C ("Tablet") and a bridge. */
 async function account() {
@@ -80,6 +80,37 @@ test('the last approver cannot be revoked; a device the log revoked has no revok
   const rowB = rows.find((r) => r.deviceId === b.deviceId)!;
   assert.equal(rowB.status, 'revoked');
   assert.doesNotMatch(html(rows), new RegExp(`settings-device-revoke-btn-${b.deviceId}`));
+});
+
+test('bridges and devices are split into sections and revoked rows are hidden', async () => {
+  const { a, chain } = await account();
+  const rows = await buildDeviceRows(chain, a.deviceId);
+  const revoked = { ...rows.find((r) => r.kind !== 'bridge' && !r.isCurrent)!, deviceId: 'dev_revoked', status: 'revoked' as const };
+  const revokedBridge = { ...rows.find((r) => r.kind === 'bridge')!, deviceId: 'dev_revoked_bridge', status: 'revoked' as const };
+  const { bridges, devices } = splitDeviceRows([...rows, revoked, revokedBridge]);
+  assert.ok(bridges.length > 0 && bridges.every((r) => r.kind === 'bridge' && r.status !== 'revoked'));
+  assert.ok(devices.length > 0 && devices.every((r) => r.kind !== 'bridge' && r.status !== 'revoked'));
+  assert.equal(devices[0].deviceId, a.deviceId, 'the current device stays first');
+  assert.equal(bridges.length + devices.length, rows.filter((r) => r.status !== 'revoked').length);
+  const bridgeOut = renderToStaticMarkup(React.createElement(DevicesList, { rows: [], section: 'settings-devices-bridges', emptyText: 'No bridges.' }));
+  assert.match(bridgeOut, /settings-devices-bridges-empty/);
+  assert.match(bridgeOut, /No bridges\./);
+});
+
+test('"Send key" is offered on an approved bridge without a recorded delivery failure', async () => {
+  const { a, chain } = await account();
+  const rows = await buildDeviceRows(chain, a.deviceId);
+  const br = rows.find((r) => r.bridgeId === 'brg_1')!;
+  const out = (keyFailures: Record<string, string>) =>
+    renderToStaticMarkup(React.createElement(DevicesList, { rows, keyFailures, onSendKey: () => {} }));
+  assert.match(out({}), new RegExp(`settings-device-send-key-btn-${br.deviceId}`));
+  assert.doesNotMatch(out({}), new RegExp(`settings-device-key-error-${br.deviceId}`));
+  assert.match(out({ brg_1: 'clock skew' }), new RegExp(`settings-device-key-error-${br.deviceId}`));
+  const browser = rows.find((r) => r.kind !== 'bridge')!;
+  assert.doesNotMatch(out({}), new RegExp(`settings-device-send-key-btn-${browser.deviceId}`));
+  const retired = rows.map((r) => (r.deviceId === br.deviceId ? { ...r, retiredHint: true } : r));
+  const retiredOut = renderToStaticMarkup(React.createElement(DevicesList, { rows: retired, onSendKey: () => {} }));
+  assert.doesNotMatch(retiredOut, new RegExp(`settings-device-send-key-btn-${br.deviceId}`));
 });
 
 test('a bridge that reports "unpaired" (never received keys) is flagged for revoke + re-enroll', async () => {
