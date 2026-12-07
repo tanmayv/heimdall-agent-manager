@@ -21,7 +21,9 @@
  * Props-only (capabilities are passed in) so the page owns the bridge query.
  */
 import React from 'react';
-import { Menu } from '@ui';
+import { Icon, Menu } from '@ui';
+import type { ProviderGroup } from '../../../api/endpoints/providerGroups';
+import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupStrategyOptions, providerGroupSummaryLine } from '../../providers/providerGroupChoice';
 import ProviderIcon from '../../providers/ProviderIcon';
 import type { BridgeCapability } from '../../../api/endpoints/bridgeSupport';
 import { useRuntimeProviderModels, type RuntimeSelection } from '../useRuntimeProviderModels';
@@ -47,9 +49,23 @@ export interface RuntimeMenuProps {
   onOpenChange?: (open: boolean) => void;
   /** Extra content under the model list (e.g. `ModelCatalogRefresh`). */
   modelFooter?: React.ReactNode;
+  /**
+   * The user's Provider Groups (REQ-PG-6), listed under the providers. Picking one
+   * swaps the model column for the group's strategy; the Hub picks the entry.
+   */
+  groups?: ProviderGroup[];
 }
 
 const cx = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ');
+
+/** The Provider Group glyph, sized like ProviderMark. */
+function GroupMark({ large = false }: { large?: boolean }) {
+  return (
+    <span aria-hidden="true" className={cx('inline-flex flex-none items-center justify-center rounded-[var(--radius-sm)] bg-strong text-primary', large ? 'h-7 w-7' : 'h-[18px] w-[18px]')}>
+      <Icon name="layers" size={large ? 16 : 12} />
+    </span>
+  );
+}
 
 /** The provider glyph in a small well: 18px on the chip, 28px in menu rows. */
 function ProviderMark({ provider, large = false }: { provider: string; large?: boolean }) {
@@ -78,6 +94,7 @@ export function RuntimeMenu({
   open,
   onOpenChange,
   modelFooter,
+  groups = [],
 }: RuntimeMenuProps) {
   const runtime = useRuntimeProviderModels(capabilities, selection, onChange);
   const { selectedId, providers, capFor, driverFor, labelFor, modelsFor, chooseProvider, chooseModel } = runtime;
@@ -87,11 +104,17 @@ export function RuntimeMenu({
   const models = modelsFor(selectedId);
   // The current model stays listed (disabled) when the bridge no longer offers it.
   const modelRows = Array.from(new Set([...models, selection.model].filter(Boolean)));
+  const groupId = selection.providerGroupId || '';
+  const group = providerGroupById(groups, groupId);
+  const groupName = group?.name || (groupId ? 'Provider group' : '');
+  const chooseGroup = (id: string) => {
+    if (id !== groupId) onChange({ ...selection, providerGroupId: id, providerGroupStrategy: '' });
+  };
 
   return (
     <SentenceToken
       appearance="chip"
-      value={`${selectedId}\u0000${selection.model}`}
+      value={groupId ? `group\u0000${groupId}\u0000${selection.providerGroupStrategy || ''}` : `${selectedId}\u0000${selection.model}`}
       label="Provider and model"
       debugId={`${debugPrefix}-runtime-picker`}
       menuWidth={RUNTIME_MENU_WIDTH}
@@ -101,7 +124,7 @@ export function RuntimeMenu({
       onOpenChange={onOpenChange}
       disabled={disabled}
       menuClassName="!p-0"
-      leading={selectedId ? <ProviderMark provider={driverFor(selectedId)} /> : undefined}
+      leading={groupId ? <GroupMark /> : selectedId ? <ProviderMark provider={driverFor(selectedId)} /> : undefined}
       renderMenu={({ isMobile }) => (
         <div data-debug-id={`${debugPrefix}-runtime-menu-columns`} className={cx('flex', isMobile ? 'flex-col' : 'flex-row')}>
           <div role="group" aria-label="Provider" className="min-w-0 flex-1 p-1">
@@ -115,7 +138,7 @@ export function RuntimeMenu({
                 <Menu.RadioItem
                   key={id}
                   keepOpen
-                  checked={id === selectedId}
+                  checked={!groupId && id === selectedId}
                   disabled={disabled || !installed}
                   leading={<ProviderMark provider={driverFor(id)} large />}
                   description={installed ? `Signed in on ${bridge}` : `Not installed on ${bridge}`}
@@ -126,12 +149,27 @@ export function RuntimeMenu({
                 </Menu.RadioItem>
               );
             })}
+            {groups.length ? <Menu.Label>{PROVIDER_GROUPS_HEADING}</Menu.Label> : null}
+            {groups.map((g) => (
+              <Menu.RadioItem
+                key={g.provider_group_id}
+                keepOpen
+                checked={g.provider_group_id === groupId}
+                disabled={disabled}
+                leading={<GroupMark large />}
+                description={providerGroupSummaryLine(g)}
+                data-debug-id={`${debugPrefix}-provider-group-option-${g.provider_group_id}`}
+                onClick={() => chooseGroup(g.provider_group_id)}
+              >
+                {g.name}
+              </Menu.RadioItem>
+            ))}
           </div>
           <div
             // Keyed on the provider so `fadeSlide` replays on every switch (motion #8).
-            key={selectedId || 'none'}
+            key={groupId ? 'group:' + groupId : selectedId || 'none'}
             role="group"
-            aria-label={providerLabel ? `${providerLabel} model` : 'Model'}
+            aria-label={groupId ? `${groupName} strategy` : providerLabel ? `${providerLabel} model` : 'Model'}
             data-debug-id={`${debugPrefix}-model-column`}
             className={cx(
               'min-w-0 flex-1 bg-surface p-1',
@@ -139,8 +177,25 @@ export function RuntimeMenu({
               !prefersReducedMotion() && 'animate-fade-slide',
             )}
           >
-            <Menu.Label>{providerLabel ? `${providerLabel} model` : 'Model'}</Menu.Label>
-            {modelRows.map((model) => {
+            {groupId ? (
+              <>
+                <Menu.Label>Strategy</Menu.Label>
+                {providerGroupStrategyOptions(group).map((option) => (
+                  <Menu.RadioItem
+                    key={option.value || 'default'}
+                    checked={option.value === (selection.providerGroupStrategy || '')}
+                    disabled={disabled}
+                    data-debug-id={`${debugPrefix}-group-strategy-option-${option.value || 'default'}`}
+                    onClick={() => onChange({ ...selection, providerGroupStrategy: option.value })}
+                  >
+                    {option.label}
+                  </Menu.RadioItem>
+                ))}
+                <p className="px-2.5 py-2 text-body-sm text-muted">The group picks a provider and model at launch and moves on when a sign-in or quota runs out.</p>
+              </>
+            ) : null}
+            {groupId ? null : <Menu.Label>{providerLabel ? `${providerLabel} model` : 'Model'}</Menu.Label>}
+            {(groupId ? [] : modelRows).map((model) => {
               const offered = models.includes(model);
               return (
                 <Menu.RadioItem
@@ -155,17 +210,19 @@ export function RuntimeMenu({
                 </Menu.RadioItem>
               );
             })}
-            {modelRows.length === 0 ? (
+            {!groupId && modelRows.length === 0 ? (
               <p className="px-2.5 py-2 text-body-sm text-muted">
                 {selectedId ? `No models for ${providerLabel} on ${bridge}.` : 'Choose a provider first.'}
               </p>
             ) : null}
-            {modelFooter ? <div className="px-2.5 pb-1.5 pt-1">{modelFooter}</div> : null}
+            {modelFooter && !groupId ? <div className="px-2.5 pb-1.5 pt-1">{modelFooter}</div> : null}
           </div>
         </div>
       )}
     >
-      {selectedId ? (
+      {groupId ? (
+        <span data-runtime-chip-provider="" className="truncate max-[439px]:sr-only">{groupName}</span>
+      ) : selectedId ? (
         <>
           {/* Icon-only at phone widths (below 440px), so the agent chip keeps room on the
               one-row composer toolbar; the name stays for screen readers. */}

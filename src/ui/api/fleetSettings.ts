@@ -3,6 +3,9 @@ export interface FleetRuntime {
   provider: string
   provider_profile: string
   model: string
+  /** A Provider Group (REQ-PG-6); provider/profile/model are then its representative entry. */
+  provider_group_id?: string
+  provider_group_strategy?: string
 }
 export interface FleetAgentOverride {
   agent_id: string

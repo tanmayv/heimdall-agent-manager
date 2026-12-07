@@ -12,7 +12,8 @@ export interface BotView {
   placement_revision: number;
   advanced: { conversation_id?: string; agent_instance_id: string; bridge_id: string; bridge_label: string; provider: string; model: string; runtime_status: string };
 }
-export interface BotPlacementCandidate { bridge_id: string; provider: string; model: string; tier: 'preferred' | 'allowed' }
+/** provider_group_id set: the candidate places on that Provider Group's entries (provider/model are then '*'). */
+export interface BotPlacementCandidate { bridge_id: string; provider: string; model: string; tier: 'preferred' | 'allowed'; provider_group_id?: string; provider_group_strategy?: string }
 export interface BotPlacement { placement_revision: number; candidates: BotPlacementCandidate[] }
 export interface BotPlacementOptions { bridges: { bridge_id: string; label: string; online: boolean; bot_capable: boolean; providers: { provider: string; label: string; models: string[] }[] }[] }
 export interface TelegramPairing { pairing_url: string; expires_at: string }

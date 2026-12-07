@@ -6,6 +6,8 @@ import {
   useFetchWorkflowDefinitionsQuery,
 } from '../../api/endpoints/tasks';
 import { useListAgentIdentitiesQuery } from '../../api/endpoints/agents';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
+import { providerGroupById, providerGroupStrategyOptions } from '../providers/providerGroupChoice';
 import { createChainErrorMessage, createChainFormProblem } from './createChainForm';
 
 export interface CreateChainModalProps {
@@ -28,6 +30,9 @@ export const CreateChainModal: React.FC<CreateChainModalProps> = ({
   const [description, setDescription] = useState('');
   const [projectId, setProjectId] = useState(defaultProjectId);
   const [coordinatorAgentId, setCoordinatorAgentId] = useState('');
+  // Provider Groups (REQ-PG-6): optional; '' launches the coordinator with its agent's default.
+  const [providerGroupId, setProviderGroupId] = useState('');
+  const [providerGroupStrategy, setProviderGroupStrategy] = useState('');
   const [submitError, setSubmitError] = useState('');
 
   // Workflow template state
@@ -43,6 +48,7 @@ export const CreateChainModal: React.FC<CreateChainModalProps> = ({
 
   const { data: agentsData } = useListAgentIdentitiesQuery(undefined, { skip: !isOpen });
   const agents: any[] = agentsData?.agents || [];
+  const { data: providerGroups = [] } = useListProviderGroupsQuery(undefined, { skip: !isOpen });
 
   const [createTaskChain, { isLoading: isCreatingChain }] = useCreateTaskChainMutation();
   const [runWorkflow, { isLoading: isRunningWorkflow }] = useRunWorkflowMutation();
@@ -114,6 +120,7 @@ export const CreateChainModal: React.FC<CreateChainModalProps> = ({
           kind: 'ticket',
           projectId: projectId || undefined,
           coordinatorAgentId: coordinatorAgentId || undefined,
+          ...(coordinatorAgentId && providerGroupId ? { providerGroupId, providerGroupStrategy: providerGroupStrategy || undefined } : {}),
         }).unwrap();
         const cid = res?.chain_id || res?.chain?.chain_id || res?.id;
         if (cid) onCreated?.(cid);
@@ -247,6 +254,43 @@ export const CreateChainModal: React.FC<CreateChainModalProps> = ({
                     ))}
                   </select>
                 </label>
+              )}
+
+              {/* Only for people who made Provider Groups; the coordinator otherwise uses its agent's provider and model. */}
+              {coordinatorAgentId && providerGroups.length > 0 && (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1 text-muted">
+                    <span className="font-semibold text-[11px]">Coordinator provider (Optional)</span>
+                    <select
+                      value={providerGroupId}
+                      data-debug-id="create-chain-provider-group"
+                      onChange={(e) => { setProviderGroupId(e.target.value); setProviderGroupStrategy(''); }}
+                      className="rounded-lg border border-subtle bg-canvas px-3 py-2 text-primary text-xs outline-none focus:border-accent"
+                    >
+                      <option value="">Agent default</option>
+                      <optgroup label="Provider groups">
+                        {providerGroups.map((g) => (
+                          <option key={g.provider_group_id} value={g.provider_group_id}>{g.name}</option>
+                        ))}
+                      </optgroup>
+                    </select>
+                  </label>
+                  {providerGroupId && (
+                    <label className="flex flex-col gap-1 text-muted">
+                      <span className="font-semibold text-[11px]">Strategy</span>
+                      <select
+                        value={providerGroupStrategy}
+                        data-debug-id="create-chain-provider-group-strategy"
+                        onChange={(e) => setProviderGroupStrategy(e.target.value)}
+                        className="rounded-lg border border-subtle bg-canvas px-3 py-2 text-primary text-xs outline-none focus:border-accent"
+                      >
+                        {providerGroupStrategyOptions(providerGroupById(providerGroups, providerGroupId)).map((o) => (
+                          <option key={o.value} value={o.value}>{o.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
               )}
             </>
           )}

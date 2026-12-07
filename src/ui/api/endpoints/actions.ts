@@ -2,7 +2,8 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 
 export type ActionInstanceStrategy = 'reuse' | 'fresh_per_run';
-export type PlacementRule = { bridge_id: string; provider: string; model: string };
+/** provider_group_id set: the rule places on that Provider Group's entries (provider/model are then '*'). */
+export type PlacementRule = { bridge_id: string; provider: string; model: string; provider_group_id?: string; provider_group_strategy?: string };
 export type ActionTarget =
   | { kind: 'agent'; agent_id: string; project_id?: string; instance_strategy: ActionInstanceStrategy; selector: string; rules: PlacementRule[]; last_spawned_instance_id?: string }
   | { kind: 'instance'; instance_id: string }

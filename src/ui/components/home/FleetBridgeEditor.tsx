@@ -5,32 +5,48 @@ import { usePreviewBridgeFleetQuery, type FleetApplication, type FleetApplyInput
 import { apiErrorText } from '../../api/cookieFetch';
 import { buildRouteHash, getRouteSearch } from '../../utils/appLocation';
 import type { FleetProviderCapability } from '../tasks/fleetSelection';
-import { catalogRuntime, fleetApplyInput, fleetDraftKey, initialFleetDraft, validFleetDraft, type FleetExcludedCounts } from './fleetDraft';
+import { catalogRuntime, fleetApplyInput, fleetDraftKey, groupRuntime, initialFleetDraft, validFleetDraft, type FleetExcludedCounts } from './fleetDraft';
+import { useListProviderGroupsQuery, type ProviderGroup } from '../../api/endpoints/providerGroups';
+import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
 import type { FleetBridge } from './widgetData';
 
-function ProviderModel({ id, label, runtime, catalog, disabled, onChange }: {
-  id: string; label: string; runtime: FleetRuntime; catalog: FleetProviderCapability[]; disabled: boolean; onChange: (runtime: FleetRuntime) => void;
+function ProviderModel({ id, label, runtime, catalog, groups, disabled, onChange }: {
+  id: string; label: string; runtime: FleetRuntime; catalog: FleetProviderCapability[];
+  /** The user's Provider Groups, listed in the Provider selector (REQ-PG-6). */
+  groups: ProviderGroup[];
+  disabled: boolean; onChange: (runtime: FleetRuntime) => void;
 }) {
+  const groupId = runtime.provider_group_id || '';
   const profile = runtime.provider_profile || runtime.provider;
-  const selected = catalog.find((c) => c.provider === runtime.provider && (c.profile_id || c.provider) === profile);
+  const selected = groupId ? undefined : catalog.find((c) => c.provider === runtime.provider && (c.profile_id || c.provider) === profile);
   const models = selected?.models || [];
   const options = catalog.filter((c) => c.models.length);
   const key = (c: FleetProviderCapability) => JSON.stringify([c.provider, c.profile_id || c.provider]);
-  const value = JSON.stringify([runtime.provider, profile]);
+  const value = groupId ? providerGroupValue(groupId) : JSON.stringify([runtime.provider, profile]);
   return <>
     <div className="home-provider-control"><Text role="caption" tone="muted" className="home-mobile-select-label">Provider</Text>
       <Select size="sm" value={value} disabled={disabled} aria-label={`${label} provider`} data-debug-id={`${id}-provider`} onChange={(next) => {
+        // Provider Groups are listed in the same selector (REQ-PG-6).
+        const nextGroup = providerGroupIdFromValue(next);
+        if (nextGroup) { onChange(groupRuntime(nextGroup)); return; }
         const capability = options.find((c) => key(c) === next);
         if (capability) onChange(catalogRuntime(capability));
       }}>
-        {!selected && <option value={value} disabled>{profile || 'Select provider'}{profile ? ' (unavailable)' : ''}</option>}
+        {!groupId && !selected && <option value={value} disabled>{profile || 'Select provider'}{profile ? ' (unavailable)' : ''}</option>}
         {options.map((c) => <option key={key(c)} value={key(c)}>{c.label || c.profile_id || c.provider}</option>)}
+        {groups.length || groupId ? <optgroup label={PROVIDER_GROUPS_HEADING}>
+          {groups.map((g) => <option key={g.provider_group_id} value={providerGroupValue(g.provider_group_id)}>{g.name}</option>)}
+          {groupId && !providerGroupById(groups, groupId) ? <option value={value} disabled>{groupId} (unavailable)</option> : null}
+        </optgroup> : null}
       </Select></div>
-    <div className="home-model-control"><Text role="caption" tone="muted" className="home-mobile-select-label">Model</Text>
+    {groupId ? <div className="home-model-control"><Text role="caption" tone="muted" className="home-mobile-select-label">Strategy</Text>
+      <Select size="sm" className="home-model-select" value={runtime.provider_group_strategy || ''} disabled={disabled} aria-label={`${label} strategy`} data-debug-id={`${id}-strategy`} onChange={(strategy) => onChange(groupRuntime(groupId, strategy))}>
+        {providerGroupStrategyOptions(providerGroupById(groups, groupId)).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </Select></div> : <div className="home-model-control"><Text role="caption" tone="muted" className="home-mobile-select-label">Model</Text>
       <Select size="sm" className="home-model-select" value={runtime.model} disabled={disabled || !selected} aria-label={`${label} model`} data-debug-id={`${id}-model`} onChange={(model) => onChange({ ...runtime, model })}>
         {!models.includes(runtime.model) && <option value={runtime.model} disabled>{runtime.model || 'Select model'}{runtime.model ? ' (unavailable)' : ''}</option>}
         {models.map((model) => <option key={model} value={model}>{model}</option>)}
-      </Select></div>
+      </Select></div>}
   </>;
 }
 
@@ -61,6 +77,8 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
   initiallyExpanded?: boolean; application?: FleetApplication; applicationError?: string; onRefreshApplication?: () => void;
   onRetry?: () => Promise<unknown>; onApply?: (draft: FleetSettings) => Promise<unknown>; restoredInput?: FleetApplyInput; replay?: boolean;
 }) {
+  // One subscription per bridge editor (the Provider selectors remount on expand).
+  const providerGroups = useListProviderGroupsQuery().data || [];
   const focus = new URLSearchParams(getRouteSearch());
   const focused = focus.get('widget') === 'fleet' && (!focus.get('bridge') || focus.get('bridge') === bridge.id);
   const focusAgent = focus.get('agent');
@@ -121,7 +139,7 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
           <Text as="span" role="body-sm" tone="muted">{bridge.os} · {draft.overrides.length ? `${draft.overrides.length} overrides` : 'no overrides'}</Text>
         </span>
       </Button>
-      <div className="home-fleet-defaults"><Text role="caption" tone="muted">Default</Text><ProviderModel key={String(expanded)} id={`home-fleet-default-${bridge.id}`} label={`${bridge.label} default`} runtime={draft.default_runtime} catalog={catalog} disabled={disabled} onChange={(default_runtime) => change({ ...draft, default_runtime })} /></div>
+      <div className="home-fleet-defaults"><Text role="caption" tone="muted">Default</Text><ProviderModel key={String(expanded)} id={`home-fleet-default-${bridge.id}`} label={`${bridge.label} default`} runtime={draft.default_runtime} catalog={catalog} groups={providerGroups} disabled={disabled} onChange={(default_runtime) => change({ ...draft, default_runtime })} /></div>
     </div>
     <div ref={panel} id={panelId} role="region" aria-labelledby={`${panelId}-toggle`} aria-hidden={!expanded} className="home-fleet-body" data-expanded={expanded} data-debug-id={`home-fleet-body-${bridge.id}`}>
       <div className="home-fleet-body-content">
@@ -134,7 +152,7 @@ export function FleetBridgeEditor({ bridge, settings, catalog, agents, initially
               {!agents.some((a) => a.agent_id === o.agent_id) && <option value={o.agent_id} disabled>{name(o.agent_id)} (unavailable)</option>}
               {agents.filter((a) => a.agent_id === o.agent_id || available.includes(a)).map((a) => <option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}
             </Select>
-            <ProviderModel id={`home-fleet-override-${bridge.id}-${o.agent_id}`} label={`${bridge.label} ${name(o.agent_id)} override`} runtime={o.runtime} catalog={catalog} disabled={disabled} onChange={(runtime) => change({ ...draft, overrides: draft.overrides.map((other) => other === o ? { ...o, runtime } : other) })} />
+            <ProviderModel id={`home-fleet-override-${bridge.id}-${o.agent_id}`} label={`${bridge.label} ${name(o.agent_id)} override`} runtime={o.runtime} catalog={catalog} groups={providerGroups} disabled={disabled} onChange={(runtime) => change({ ...draft, overrides: draft.overrides.map((other) => other === o ? { ...o, runtime } : other) })} />
             <IconButton icon="close" label={`Remove ${name(o.agent_id)} override on ${bridge.label}`} size="sm" disabled={disabled} data-debug-id={`home-fleet-remove-${bridge.id}-${o.agent_id}`} onClick={() => change({ ...draft, overrides: draft.overrides.filter((other) => other !== o) })} />
           </div>)}
           <Button size="sm" variant="secondary" leading={<Icon name="plus" size="sm" />} disabled={disabled || !available.length} data-debug-id={`home-fleet-add-override-${bridge.id}`} onClick={() => change({ ...draft, overrides: [...draft.overrides, { agent_id: available[0].agent_id, runtime: { ...draft.default_runtime } }] })}>Add override</Button>

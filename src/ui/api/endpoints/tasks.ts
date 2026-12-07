@@ -1000,8 +1000,11 @@ export const tasksApi = heimdallApi.injectEndpoints({
       provider?: string;
       model?: string;
       projectId?: string;
+      /** The coordinator launches from this Provider Group (REQ-PG-6). */
+      providerGroupId?: string;
+      providerGroupStrategy?: string;
     }>({
-      queryFn: async ({ title, description, kind, coordinatorAgentId, bridgeId, provider, model, projectId }, api) => {
+      queryFn: async ({ title, description, kind, coordinatorAgentId, bridgeId, provider, model, projectId, providerGroupId, providerGroupStrategy }, api) => {
         try {
           const state: any = api.getState();
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
@@ -1029,6 +1032,8 @@ export const tasksApi = heimdallApi.injectEndpoints({
           if (provider) body.provider = provider;
           if (model) body.model = model;
           if (projectId) body.project_id = projectId;
+          if (providerGroupId) body.provider_group_id = providerGroupId;
+          if (providerGroupId && providerGroupStrategy) body.provider_group_strategy = providerGroupStrategy;
           const data = await cookieMutation('/task-chains', 'POST', body);
           announceTaskChainCreated(String(data?.chain_id || data?.chainId || ''));
           return { data };

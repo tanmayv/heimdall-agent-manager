@@ -3,10 +3,13 @@ import { useRef, useState } from 'react';
 import { useGetBotPlacementQuery, useGetBotPlacementOptionsQuery, usePutBotPlacementMutation, type BotPlacementCandidate } from '../../api/endpoints/bots';
 import { apiErrorText } from '../../api/cookieFetch';
 import { validateBotPlacement } from './botsView';
+import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
+import { PROVIDER_GROUPS_HEADING, providerGroupById, providerGroupIdFromValue, providerGroupStrategyOptions, providerGroupValue } from '../providers/providerGroupChoice';
 
 export default function BotPlacementEditor() {
   const placement = useGetBotPlacementQuery();
   const options = useGetBotPlacementOptionsQuery();
+  const groups = useListProviderGroupsQuery().data || [];
   const [put, saving] = usePutBotPlacementMutation();
   // A draft keeps the revision it was edited from, even when WS/polls refresh the cache.
   const [draft, setDraft] = useState<{ revision: number; rows: BotPlacementCandidate[] } | null>(null);
@@ -59,14 +62,28 @@ export default function BotPlacementEditor() {
           <option value="*">Any machine</option>{bridges.map((b) => <option key={b.bridge_id} value={b.bridge_id}>{b.label}</option>)}
           {row.bridge_id !== '*' && !bridges.some((b) => b.bridge_id === row.bridge_id) ? <option value={row.bridge_id}>{row.bridge_id}</option> : null}
         </Select></FormField>
-        <FormField label="Provider"><Select width="full" aria-label="Provider" data-debug-id={`settings-bots-placement-provider-${index}`} value={row.provider} disabled={saving.isLoading || !options.data} onChange={(value) => update(index, { provider: value, model: '*' })}>
+        <FormField label="Provider"><Select width="full" aria-label="Provider" data-debug-id={`settings-bots-placement-provider-${index}`} value={row.provider_group_id ? providerGroupValue(row.provider_group_id) : row.provider} disabled={saving.isLoading || !options.data}
+          onChange={(value) => {
+            // Provider Groups sit in the same selector: a group row places on its entries.
+            const groupId = providerGroupIdFromValue(value);
+            update(index, groupId ? { provider: '*', model: '*', provider_group_id: groupId, provider_group_strategy: '' } : { provider: value, model: '*', provider_group_id: undefined, provider_group_strategy: undefined });
+          }}>
           <option value="*">Any provider</option>{providers.map((p) => <option key={p.provider} value={p.provider}>{p.label}</option>)}
-          {row.provider !== '*' && !providers.some((p) => p.provider === row.provider) ? <option value={row.provider}>{row.provider}</option> : null}
+          {!row.provider_group_id && row.provider !== '*' && !providers.some((p) => p.provider === row.provider) ? <option value={row.provider}>{row.provider}</option> : null}
+          {groups.length || row.provider_group_id ? <optgroup label={PROVIDER_GROUPS_HEADING}>
+            {groups.map((g) => <option key={g.provider_group_id} value={providerGroupValue(g.provider_group_id)}>{g.name}</option>)}
+            {row.provider_group_id && !providerGroupById(groups, row.provider_group_id) ? <option value={providerGroupValue(row.provider_group_id)}>{row.provider_group_id}</option> : null}
+          </optgroup> : null}
         </Select></FormField>
-        <FormField label="Model"><Select width="full" aria-label="Model" data-debug-id={`settings-bots-placement-model-${index}`} value={row.model} disabled={row.provider === '*' || saving.isLoading || !options.data} onChange={(value) => update(index, { model: value })}>
-          <option value="*">Any model</option>{models.map((model) => <option key={model} value={model}>{model}</option>)}
-          {row.model !== '*' && !models.includes(row.model) ? <option value={row.model}>{row.model}</option> : null}
-        </Select></FormField>
+        {row.provider_group_id ? (
+          <FormField label="Strategy"><Select width="full" aria-label="Strategy" data-debug-id={`settings-bots-placement-strategy-${index}`} value={row.provider_group_strategy || ''} disabled={saving.isLoading}
+            options={providerGroupStrategyOptions(providerGroupById(groups, row.provider_group_id))} onChange={(value) => update(index, { provider_group_strategy: value })} /></FormField>
+        ) : (
+          <FormField label="Model"><Select width="full" aria-label="Model" data-debug-id={`settings-bots-placement-model-${index}`} value={row.model} disabled={row.provider === '*' || saving.isLoading || !options.data} onChange={(value) => update(index, { model: value })}>
+            <option value="*">Any model</option>{models.map((model) => <option key={model} value={model}>{model}</option>)}
+            {row.model !== '*' && !models.includes(row.model) ? <option value={row.model}>{row.model}</option> : null}
+          </Select></FormField>
+        )}
         <FormField label="Tier"><Select width="full" aria-label="Tier" data-debug-id={`settings-bots-placement-tier-${index}`} value={row.tier} disabled={saving.isLoading} onChange={(value) => update(index, { tier: value as BotPlacementCandidate['tier'] })}>
           <option value="preferred">Preferred</option><option value="allowed">Allowed</option>
         </Select></FormField>

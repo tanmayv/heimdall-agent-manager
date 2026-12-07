@@ -16,7 +16,12 @@
 import { useState } from 'react';
 import type { BridgeCapability } from '../../api/endpoints/bridgeSupport';
 
-export type RuntimeSelection = { bridgeId: string; provider: string; providerProfile?: string; model: string };
+export type RuntimeSelection = {
+  bridgeId: string; provider: string; providerProfile?: string; model: string;
+  /** A Provider Group (REQ-PG-6): the Hub picks provider/model from its entries; provider/model above are kept for when the user returns to them. */
+  providerGroupId?: string;
+  providerGroupStrategy?: string;
+};
 
 export interface RuntimeProviderModels {
   /** Profile id (or provider id) of the current choice. */
@@ -56,15 +61,17 @@ export function useRuntimeProviderModels(
   const rememberCurrent = () => { if (selection.provider) setRowModels(prev => ({ ...prev, [selectedId]: selection.model })); };
   const profileFields = (id: string) => (id !== driverFor(id) || selection.providerProfile ? { providerProfile: id } : {});
 
+  // Picking an individual provider or model leaves any Provider Group.
+  const { providerGroupId: _group, providerGroupStrategy: _strategy, ...plain } = selection;
   const chooseProvider = (id: string) => {
-    if (id === selectedId) return;
+    if (id === selectedId) { if (selection.providerGroupId) onChange(plain); return; }
     rememberCurrent();
     const remembered = rowModels[id];
-    onChange({ ...selection, provider: driverFor(id), ...profileFields(id), model: remembered && modelsFor(id).includes(remembered) ? remembered : modelsFor(id)[0] || '' });
+    onChange({ ...plain, provider: driverFor(id), ...profileFields(id), model: remembered && modelsFor(id).includes(remembered) ? remembered : modelsFor(id)[0] || '' });
   };
   const chooseModel = (id: string, model: string) => {
     if (id !== selectedId) rememberCurrent();
-    onChange({ ...selection, provider: driverFor(id), ...profileFields(id), model });
+    onChange({ ...plain, provider: driverFor(id), ...profileFields(id), model });
   };
 
   return {
