@@ -29,6 +29,7 @@ import { TicketRequirementsCard } from './TicketRequirementsCard';
 import { TicketLinkedCard } from './TicketLinkedCard';
 import { TicketAttemptsCard } from './TicketAttemptsCard';
 import { TicketChangesCard } from './TicketChangesCard';
+import { TicketRecallCard } from './TicketRecallCard';
 import { TicketDetailsCard } from './TicketDetailsCard';
 import { TicketSkeleton } from './TicketCard';
 import { TicketPlacement } from './TicketPlacement';
@@ -503,6 +504,7 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
       <TicketLinkedCard task={task} tasks={ctx.tasks} keys={ctx.keys} onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
       <TicketAttemptsCard task={task} names={ctx.names} lease={lease} />
       <TicketChangesCard chainId={chainId} task={task} />
+      <TicketRecallCard key={`recall-${taskId}`} task={task} />
       <div ref={activityRef}>
         <TicketActivity
           chainId={chainId}

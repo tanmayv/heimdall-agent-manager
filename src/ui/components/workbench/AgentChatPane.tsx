@@ -6,6 +6,7 @@ import { useCallManager, voiceSentId } from '../voice/CallProvider';
 import type { VoiceInput } from '../../services/voice/CallManager';
 import { FloatingComposerDock, FloatingComposerForm, FloatingComposerCard } from '../chat/FloatingComposerDock';
 import { PlainMessageBody } from '../chat/PlainMessageBody';
+import { MessageRecallMarker, conversationRecallRefreshKey, messageHasRecall, useConversationRecall } from '../recall/MessageRecallMarker';
 import { pendingMessageDeliveryNotice } from '../../api/messageDelivery';
 import { formatMessageTimestamp } from '../chat/formatMessageTimestamp';
 import { ComposerAttachmentTray } from '../chat/ComposerAttachmentTray';
@@ -940,7 +941,7 @@ export function AgentChatPane({
           : 0,
   });
   const {
-    instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel,
+    instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel, instanceBridgeId,
     runtimeStatus, isStarting, isWorking,
     bridgeLabel,
     operationQuery, operation, operationBlocksInput,
@@ -1385,6 +1386,8 @@ export function AgentChatPane({
     () => groupTranscriptMessages(transcriptSource),
     [transcriptSource],
   );
+  // REQ-CITE-5: recall shown/cited per user message, read after a cursor on each new agent reply.
+  const conversationRecall = useConversationRecall(conversationId, instanceBridgeId || '', conversationRecallRefreshKey(transcriptMessages));
 
   const [sendNotice, setSendNotice] = useState('');
   useEffect(() => {
@@ -1508,6 +1511,13 @@ export function AgentChatPane({
     }
   };
   const queuedAnchor = useMemo(() => queuedAnchors(queuedView), [queuedView]);
+  // REQ-CITE-5: a brain "reaction" on a user message that triggered a recall hint.
+  const renderRecallReaction = (message: ChatMessage) => {
+    if (!message.isUser) return null;
+    const subject = conversationRecall.subjects.get(message.messageId);
+    if (!messageHasRecall(subject)) return null;
+    return <MessageRecallMarker subject={subject} data={conversationRecall.data} debugPrefix="conversation-thread" />;
+  };
   // The delivery line under the newest waiting bubble of each group (DeliveryActions.tsx).
   const renderDeliveryFooter = (message: ChatMessage) => {
     if (!message.isUser) return null;
@@ -2927,6 +2937,7 @@ export function AgentChatPane({
           pinOnSend={pinOnSend}
           pinOriginRef={textareaRef}
           renderMessageFooter={renderDeliveryFooter}
+          renderMessageReaction={renderRecallReaction}
           renderMessageBody={({ message, reveal }) => renderConversationMessageBody(message, reveal)}
           wrapperClassName="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden overflow-x-hidden"
           scrollClassName="chat-scrollbar h-full min-h-0 max-w-full space-y-3 overflow-y-auto overflow-x-hidden rounded-none bg-canvas px-1 py-3 sm:space-y-4 sm:rounded-[18px] sm:px-4 sm:py-4"
