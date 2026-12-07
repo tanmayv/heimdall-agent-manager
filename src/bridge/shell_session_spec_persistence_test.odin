@@ -395,7 +395,7 @@ test_req16_handler_rejects_a_missing_session_id :: proc(t: ^testing.T) {
 
 @(test)
 test_req16_handler_rejects_a_missing_cmd :: proc(t: ^testing.T) {
-	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","session_id":"sh_ac1b","command_id":"cmd_ac1b","kind":"shell"}`)
+	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","session_id":"sh_ac1b","command_id":"cmd_ac1b","kind":"server"}`)
 	testing.expect(t, true, "handler returned without a connection or a daemon")
 }
 

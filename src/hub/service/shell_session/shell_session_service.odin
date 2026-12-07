@@ -59,8 +59,11 @@ Shell_Session_Service :: struct {
 	events:              ^events.User_Event_Bus,
 	ids:                 ^platform.ID_Generator,
 	clock:               ^platform.Clock,
-	session_owners:      map[string]string, // session_id → owner_user_id (heap strings)
-	session_bridges:     map[string]string, // session_id → bridge_id (heap strings)
+	session_owners:      map[string]string, // session_id → owner_user_id (strings from session_map_allocator)
+	session_bridges:     map[string]string, // session_id → bridge_id (strings from session_map_allocator)
+	// Owns session_owners / session_bridges (backing storage, keys and values). Heap in
+	// production; a test passes a mem.Tracking_Allocator so a leaked clone is reported.
+	session_map_allocator: runtime.Allocator,
 	kill_replay_bridges: [dynamic]string, // active paced replay, protected by mu
 	kill_replay_workers: int, // detached workers still referencing this service
 	kill_replay_shutdown: bool,
@@ -78,8 +81,10 @@ new_shell_session_service :: proc(
 	event_bus:           ^events.User_Event_Bus = nil,
 	ids:                 ^platform.ID_Generator = nil,
 	clock:               ^platform.Clock = nil,
+	session_map_allocator: runtime.Allocator = {},
 ) -> Shell_Session_Service {
 	heap := runtime.heap_allocator()
+	map_alloc := session_map_allocator.procedure != nil ? session_map_allocator : heap
 	return Shell_Session_Service{
 		viewers        = make(map[string][dynamic]net.TCP_Socket, heap),
 		viewer_write_mu = make(map[string]^sync.Mutex, heap),
@@ -92,8 +97,9 @@ new_shell_session_service :: proc(
 		events          = event_bus,
 		ids             = ids,
 		clock           = clock,
-		session_owners  = make(map[string]string, heap),
-		session_bridges = make(map[string]string, heap),
+		session_owners  = make(map[string]string, map_alloc),
+		session_bridges = make(map[string]string, map_alloc),
+		session_map_allocator = map_alloc,
 		kill_replay_bridges = make([dynamic]string, heap),
 		tunnel_streams  = make(map[string]^Preview_Tunnel_Stream, heap),
 	}
@@ -126,9 +132,10 @@ shell_session_service_free :: proc(svc: ^Shell_Session_Service) {
 	delete(svc.user_viewer_counts)
 	for user_id in svc.pane_poll_budgets do delete(user_id, heap)
 	delete(svc.pane_poll_budgets)
-	for k, v in svc.session_owners { delete(k, heap); delete(v, heap) }
+	map_alloc := _shell_session_map_allocator(svc)
+	for k, v in svc.session_owners { delete(k, map_alloc); delete(v, map_alloc) }
 	delete(svc.session_owners)
-	for k, v in svc.session_bridges { delete(k, heap); delete(v, heap) }
+	for k, v in svc.session_bridges { delete(k, map_alloc); delete(v, map_alloc) }
 	delete(svc.session_bridges)
 	for bridge_id in svc.kill_replay_bridges do delete(bridge_id, heap)
 	delete(svc.kill_replay_bridges)
@@ -239,12 +246,7 @@ shell_session_attach :: proc(svc: ^Shell_Session_Service, session_id: string, so
 		if b, ok := svc.session_bridges[session_id]; ok do resolved_bridge = b
 	}
 	if resolved_bridge != "" {
-		if old_bridge, ok := svc.session_bridges[session_id]; !ok {
-			svc.session_bridges[strings.clone(session_id, heap)] = strings.clone(resolved_bridge, heap)
-		} else if old_bridge != resolved_bridge {
-			delete(old_bridge, heap)
-			svc.session_bridges[session_id] = strings.clone(resolved_bridge, heap)
-		}
+		_shell_session_map_put(svc, &svc.session_bridges, session_id, resolved_bridge)
 	}
 
 	should_attach := false
@@ -805,29 +807,36 @@ shell_session_create :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_C
 	return _shell_session_apply_start_reply(svc, session, reply, reply_ok, reply_err)
 }
 
-// _shell_session_map_put stores value under key in one of the heap-owned
-// session maps (session_owners / session_bridges). An existing entry keeps its
-// heap key and has only its old value freed and replaced; inserting a fresh clone
-// over it would leak both the new key clone and the old value. This is the path
-// an app restart under the same session_id takes (shell_session_app.odin), and an
-// attach can have recorded the bridge before the start. Caller holds svc.mu.
-_shell_session_map_put :: proc(m: ^map[string]string, key, value: string) {
-	heap := runtime.heap_allocator()
+// _shell_session_map_allocator is the allocator that owns session_owners and
+// session_bridges: the injected one, or the heap for a zero-initialized service.
+_shell_session_map_allocator :: proc(svc: ^Shell_Session_Service) -> runtime.Allocator {
+	if svc.session_map_allocator.procedure != nil do return svc.session_map_allocator
+	return runtime.heap_allocator()
+}
+
+// _shell_session_map_put stores value under key in one of the session maps
+// (session_owners / session_bridges). An existing entry keeps its stored key and
+// has only its old value freed and replaced; inserting a fresh clone over it would
+// leak both the new key clone and the old value. This is the path an app restart
+// under the same session_id takes (shell_session_app.odin), and an attach can have
+// recorded the bridge before the start. Caller holds svc.mu.
+_shell_session_map_put :: proc(svc: ^Shell_Session_Service, m: ^map[string]string, key, value: string) {
+	alloc := _shell_session_map_allocator(svc)
 	if old, ok := m[key]; ok {
 		if old == value do return
-		delete(old, heap)
-		m[key] = strings.clone(value, heap)
+		delete(old, alloc)
+		m[key] = strings.clone(value, alloc)
 		return
 	}
-	m[strings.clone(key, heap)] = strings.clone(value, heap)
+	m[strings.clone(key, alloc)] = strings.clone(value, alloc)
 }
 
 // _shell_session_track_started remembers a new session's owner and bridge and announces it.
 _shell_session_track_started :: proc(svc: ^Shell_Session_Service, session: domain.Shell_Session) {
 	// Track owner and bridge for handle_exited and attach-gating (heap-allocated keys + values).
 	sync.mutex_lock(&svc.mu)
-	_shell_session_map_put(&svc.session_owners, session.session_id, session.owner_user_id)
-	_shell_session_map_put(&svc.session_bridges, session.session_id, session.bridge_id)
+	_shell_session_map_put(svc, &svc.session_owners, session.session_id, session.owner_user_id)
+	_shell_session_map_put(svc, &svc.session_bridges, session.session_id, session.bridge_id)
 	sync.mutex_unlock(&svc.mu)
 
 	// Notify the operational session lists for every kind before the bridge
@@ -1701,8 +1710,8 @@ shell_session_handle_exited :: proc(
 	if svc == nil || svc.repo == nil || session_id == "" || bridge_id == "" do return false
 
 	// Remove the entry from session_owners and session_bridges under the lock, capturing the heap strings.
-	// ALLOCATOR: session_owners/session_bridges keys and values are allocated from the
-	// HEAP allocator in shell_session_create (`strings.clone(..., heap)`), and
+	// ALLOCATOR: session_owners/session_bridges keys and values are allocated from
+	// svc.session_map_allocator (the heap in production) by _shell_session_map_put, and
 	// shell_session_service_free releases them the same way. These frees must match.
 	//
 	// They did not: they used the implicit context.allocator. In production that
@@ -1716,7 +1725,7 @@ shell_session_handle_exited :: proc(
 	// delete_key (which hands back the stored heap key and value), not a linear walk
 	// over every live session under svc.mu. Capture both, unlink, then free: the key
 	// must never be used after it is freed.
-	exited_heap := runtime.heap_allocator()
+	exited_heap := _shell_session_map_allocator(svc)
 	sync.mutex_lock(&svc.mu)
 	map_key: string
 	map_val: string
