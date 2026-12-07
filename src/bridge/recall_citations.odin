@@ -2,6 +2,8 @@ package main
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -445,4 +447,100 @@ recall_citation_capture_cited :: proc(method, params, relay_body, instance: stri
 	for row in recall_citation_cited_rows(method, params, relay_body, instance, ids, recall_citation_now_ms()) {
 		_ = recall_citation_enqueue(row)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Read path (REQ-CITE-4, REQ-CITE-4a). Served as op "recall_citations" inside
+// the sealed task-chain search envelope, so the Hub relays it without reading
+// ids or titles. Rows come from the citations file; titles come from the
+// in-memory search index and are empty while it is locked or not loaded.
+
+RECALL_CITATIONS_READ_MAX :: 200
+
+Recall_Citations_Read_Request :: struct {
+	conversation_id, task_id: string,
+	after: i64,
+	limit: int,
+}
+
+// Title for one item: the exact indexed document, then its base id (a task for
+// task_X:1:decision:2), then the topic header for a ktop_ base.
+recall_citation_title :: proc(index: ^Task_Chain_Search_Index, item_id: string) -> string {
+	if index == nil || index.db == nil do return ""
+	base := item_id
+	if at := strings.index_byte(base, ':'); at > 0 do base = base[:at]
+	lookups := [?]cstring{
+		"SELECT title FROM task_chain_search_docs WHERE id = ?1 AND title <> '' LIMIT 1",
+		"SELECT title FROM task_chain_search_docs WHERE id = ?1 AND title <> '' LIMIT 1",
+		"SELECT title FROM recall_topic_headers WHERE topic_id = ?1 AND title <> '' LIMIT 1",
+	}
+	keys := [?]string{item_id, base, base}
+	for sql, i in lookups {
+		if i == 1 && base == item_id do continue
+		stmt: Task_Chain_Search_Stmt
+		if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do continue
+		title := ""
+		if task_chain_search_bind_text(stmt, 1, keys[i]) && sqlite3_step(stmt) == TASK_CHAIN_SEARCH_SQLITE_ROW {
+			title = strings.clone(recall_citations_column(stmt, 0), context.temp_allocator)
+		}
+		_ = sqlite3_finalize(stmt)
+		if title != "" do return title
+	}
+	return ""
+}
+
+// The plaintext response for one read, or an error code from the search
+// RPC's vocabulary. store_path empty means the bridge data dir file; a
+// missing file is simply no rows yet.
+recall_citations_read_response :: proc(req: Recall_Citations_Read_Request, request_id, bridge_id: string,
+	store_path := "", state_arg: ^Task_Chain_Search_State = nil) -> (response: string, code: string) {
+	if (req.conversation_id == "") == (req.task_id == "") ||
+	   !recall_citation_id_valid(req.conversation_id, false) || !recall_citation_id_valid(req.task_id, false) ||
+	   req.after < 0 {
+		return "", "invalid_envelope"
+	}
+	if req.limit < 1 || req.limit > RECALL_CITATIONS_READ_MAX do return "", "limit_exceeded"
+	path := store_path if store_path != "" else recall_citations_path(context.temp_allocator)
+	rows: [dynamic]Recall_Citation
+	if store_path == ":memory:" || os.exists(path) {
+		store, opened := recall_citations_open(path)
+		if !opened do return "", "search_not_ready"
+		defer recall_citations_close(&store)
+		read_ok: bool
+		rows, read_ok = recall_citations_read(store, req.conversation_id, req.task_id, req.after, req.limit, context.temp_allocator)
+		if !read_ok do return "", "search_not_ready"
+	}
+	titles := make(map[string]string, allocator = context.temp_allocator)
+	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
+	titled := false
+	if len(rows) > 0 {
+		sync.rw_mutex_shared_lock(&state.mutex)
+		if state.ready && !state.vault_locked {
+			titled = true
+			for row in rows do if row.item_id not_in titles do titles[row.item_id] = recall_citation_title(&state.index, row.item_id)
+		}
+		sync.rw_mutex_shared_unlock(&state.mutex)
+	}
+	kinds := RECALL_CITATION_KIND_NAMES
+	surfaces := RECALL_CITATION_SURFACE_NAMES
+	next := req.after
+	b := strings.builder_make()
+	strings.write_string(&b, `{"op":"recall_citations","request_id":"`); bridge_runtime_write_json_string(&b, request_id)
+	strings.write_string(&b, `","bridge_id":"`); bridge_runtime_write_json_string(&b, bridge_id)
+	strings.write_string(&b, `","titles_available":`); strings.write_string(&b, "true" if titled || len(rows) == 0 else "false")
+	strings.write_string(&b, `,"rows":[`)
+	for row, i in rows {
+		if i > 0 do strings.write_byte(&b, ',')
+		next = max(next, row.seq)
+		fmt.sbprintf(&b, `{{"seq":%d,"at_ms":%d,"kind":"%s","self_found":%s,"surface":"%s","subject_id":"`,
+			row.seq, row.at_ms, kinds[row.kind], "true" if row.self_found else "false", surfaces[row.surface])
+		bridge_runtime_write_json_string(&b, row.subject_id)
+		strings.write_string(&b, `","conversation_id":"`); bridge_runtime_write_json_string(&b, row.conversation_id)
+		strings.write_string(&b, `","task_id":"`); bridge_runtime_write_json_string(&b, row.task_id)
+		strings.write_string(&b, `","item_id":"`); bridge_runtime_write_json_string(&b, row.item_id)
+		strings.write_string(&b, `","title":"`); bridge_runtime_write_json_string(&b, titles[row.item_id])
+		strings.write_string(&b, `"}`)
+	}
+	fmt.sbprintf(&b, `],"next_after":%d,"has_more":%s}`, next, "true" if len(rows) == req.limit else "false")
+	return strings.to_string(b), ""
 }

@@ -108,6 +108,19 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 	status := bridge_provider_json_extract_string(plain, "status", ""); defer delete(status)
 	limit, limit_ok := bridge_provider_json_extract_int(plain, "limit")
 	if inner_request_id != request_id { task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return }
+	op := bridge_provider_json_extract_string(plain, "op", ""); defer delete(op)
+	if op == "recall_citations" {
+		// REQ-CITE-4: recall citation rows ride the same Hub-blind envelope.
+		conversation_id := bridge_provider_json_extract_string(plain, "conversation_id", ""); defer delete(conversation_id)
+		task_id := bridge_provider_json_extract_string(plain, "task_id", ""); defer delete(task_id)
+		after, _ := bridge_provider_json_extract_int(plain, "after")
+		response_plain, code := recall_citations_read_response({conversation_id, task_id, i64(after), limit if limit_ok else 0}, request_id, bridge_id)
+		defer delete(response_plain)
+		if code != "" { task_chain_search_send_error(conn, command_id, request_id, code); return }
+		task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
+		return
+	}
+	if op != "" { task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return }
 	if len(strings.trim_space(query)) < 2 { task_chain_search_send_error(conn, command_id, request_id, "query_too_short"); return }
 	if !limit_ok || limit < 1 || limit > TASK_CHAIN_SEARCH_RPC_MAX_LIMIT { task_chain_search_send_error(conn, command_id, request_id, "limit_exceeded"); return }
 	hits, queried, stale, revision := bridge_task_chain_search_query(query, project_id, status, limit)
@@ -131,7 +144,11 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 	}
 	strings.write_string(&b, `]}`)
 	response_plain := strings.to_string(b); defer delete(response_plain)
-	sealed, sealed_ok := task_chain_search_seal(response_plain, &kr, epoch, owner_user_id, bridge_id, request_id, "response", expires_at_ms); defer delete(sealed)
+	task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
+}
+
+task_chain_search_send_sealed :: proc(conn: ^ws.Connection, command_id, request_id, response_plain: string, kr: ^vault.Vault_Keyring, epoch: u32, owner_user_id, bridge_id: string, expires_at_ms: i64) {
+	sealed, sealed_ok := task_chain_search_seal(response_plain, kr, epoch, owner_user_id, bridge_id, request_id, "response", expires_at_ms); defer delete(sealed)
 	if !sealed_ok { task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return }
 	out := strings.builder_make()
 	strings.write_string(&out, `{"type":"task_chain_search_result","command_id":"`); bridge_runtime_write_json_string(&out, command_id)
