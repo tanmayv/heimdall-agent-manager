@@ -356,7 +356,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .Lifecycle, priority = .Interactive, key_kind = .LSP, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 4}, true
 	case "instance.probe":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 2500, cost_units = 1, retry_safe = true}, true
-	case "notify_agent_message", "notify_task_nudge", "notify_shell_run", "notify_title_nudge", "task_status_changed_notify", "capture_agent_pane", "get_agent_pane", "acp_send_now_batch", "acp_inputs_read":
+	case "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "task_status_changed_notify", "capture_agent_pane", "get_agent_pane", "acp_send_now_batch", "acp_inputs_read":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Agent, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 2}, true
 	case "provider_discover":
 		return Bridge_Command_Spec{class = .Background, priority = .Background, key_kind = .Provider_Discovery, queued = true, requires_id = true, timeout_ms = 10_000, cost_units = 16, coalescible = true, retry_safe = true}, true
@@ -393,7 +393,7 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		// Network round trips to the remote: the hub waits 120s for these
 		// (vcs_command_timeout_ms), so the bridge deadline matches it (REQ-ERR-PROTO-B).
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 120_000, cost_units = 16}, true
-	case "get_shell_output", "shell_pty_input", "shell_pty_resize", "shell_start", "shell_background", "shell_restart", "shell_set_port", "shell_list", "shell_logs", "shell_capture", "shell_get_pane":
+	case "shell_pty_input", "shell_pty_resize", "shell_start", "shell_restart", "shell_set_port", "shell_list", "shell_logs", "shell_capture", "shell_get_pane":
 		return Bridge_Command_Spec{class = .Shell, priority = .Interactive, key_kind = .Shell, queued = true, requires_id = true, timeout_ms = 30_000, cost_units = 4}, true
 	}
 	return Bridge_Command_Spec{}, false
@@ -465,7 +465,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		defer delete(repo)
 		return strings.concatenate({"vcs:", repo if repo != "" else "global"})
 	}
-	if strings.has_prefix(command_type, "shell_") || command_type == "get_shell_output" || command_type == "app_start" {
+	if strings.has_prefix(command_type, "shell_") || command_type == "app_start" {
 		id := extract_json_string(text, "session_id", "")
 		if id == "" {
 			delete(id)
@@ -487,7 +487,7 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		defer delete(id)
 		if id != "" do return strings.concatenate({"agent:", id})
 		return strings.clone("agent-control")
-	case "instance.probe", "event_deliver", "bot_deliver", "launch_agent", "launch_provider_test", "stop_agent", "agent_pty_input", "agent_pty_resize", "capture_agent_pane", "get_agent_pane", "notify_agent_message", "notify_task_nudge", "notify_shell_run", "notify_title_nudge", "acp_send_now_batch", "acp_inputs_read", contracts.AGENT_TURN_CANCEL_COMMAND, contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND:
+	case "instance.probe", "event_deliver", "bot_deliver", "launch_agent", "launch_provider_test", "stop_agent", "agent_pty_input", "agent_pty_resize", "capture_agent_pane", "get_agent_pane", "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "acp_send_now_batch", "acp_inputs_read", contracts.AGENT_TURN_CANCEL_COMMAND, contracts.AGENT_TURN_CANCEL_EXPECTED_COMMAND:
 		id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(id)
 		if id != "" do return strings.concatenate({"agent:", id})

@@ -18,7 +18,7 @@ package main
 //   - shell_cwd.odin (cwd validation), shell_output_sanitize.odin (read-time escape
 //     stripping), shell_output_retention.odin (5-day .out reclaim and tombstones,
 //     driven by the same 1h-debounced trigger), shell_exited_outbox.odin (durable
-//     at-least-once envelopes) and shell_run_wait.odin's waiter registry.
+//     at-least-once envelopes) and agent_run_waiters.odin's waiter registry.
 //   - The existing 30s shell exit sweep thread (shell_exit_sweep.odin): it also
 //     enforces the 30-minute cap, finalizes lost exits and evicts terminal runs from
 //     RAM. There is no thread per run.
@@ -58,7 +58,7 @@ AGENT_RUN_DIR_NAME :: "agent_runs"
 AGENT_RUN_LEDGER_DIR_NAME :: "ledgers"
 AGENT_RUN_SPEC_SUFFIX :: ".json"
 
-// The 30-minute hard cap, measured from spawn (same value as BRIDGE_SHELL_HARD_TIMEOUT).
+// The 30-minute hard cap, measured from spawn.
 AGENT_RUN_HARD_TIMEOUT_MS :: i64(30 * 60 * 1000)
 // Terminal runs leave RAM this long after they finish; later reads come from disk.
 AGENT_RUN_EVICT_AFTER_MS :: i64(5 * 60 * 1000)
@@ -266,7 +266,7 @@ agent_run_pty_spawn :: proc(run_id, cmd, cwd, tee_path: string) -> (pid: int, ok
 		argv         = cloned_argv,
 		has_cwd      = cwd != "",
 		cwd          = strings.clone(cwd) if cwd != "" else "",
-		env          = bridge_shell_child_env(.Run),
+		env          = bridge_shell_child_env(no_pager = true),
 		rows         = PTY_HOST_DEFAULT_ROWS,
 		cols         = PTY_HOST_DEFAULT_COLS,
 		kind         = strings.clone("run"),
@@ -304,8 +304,7 @@ agent_run_pty_probe :: proc(run_ids: []string, out: []Agent_Run_Probe) -> bool {
 	return true
 }
 
-// The same gated delivery the Hub's notify_shell_run takes: push to a live wrapper,
-// else wake the local agent.
+// Gated delivery: push to a live wrapper, else wake the local agent.
 agent_run_runtime_notify :: proc(agent_instance_id, run_id, notice: string) -> bool {
 	if strings.trim_space(agent_instance_id) == "" do return true // nobody to tell; drop
 	return bridge_runtime_notify(agent_instance_id, {kind = .Notification, id = run_id, text = notice, key = run_id, origin = "shell_run"})
@@ -630,7 +629,7 @@ agent_run_finalize :: proc(run_id: string, exit_code: int, exit_code_set: bool, 
 	if !final.remote do agent_run_ledger_record(data_dir, final, now)
 
 	// Terminal state is in the store before any waiter wakes, so a woken waiter
-	// re-reading it always sees the end (W3 in shell_run_wait.odin: additive).
+	// re-reading it always sees the end (W3 in agent_run_waiters.odin: additive).
 	bridge_shell_wait_signal_exit(run_id, .Exited, exit_code, exit_code_set)
 
 	// A remote run always reports its end to the Hub: the caller's foreground waiter
@@ -803,7 +802,7 @@ agent_run_set_notify :: proc(run_id: string) -> bool {
 // REGISTER BEFORE CHECK. The waiter is registered first and the state is read
 // second: an exit that lands before the registration is seen by the check, one that
 // lands after it signals the registered waiter. There is no window in which an exit
-// is missed (the lost-wakeup race of the old agent.shell.wait).
+// is missed (a lost wakeup).
 //
 // The block is sliced into AGENT_RUN_PEER_CHECK_MS steps so a caller that hung up is
 // noticed; the run is then switched to notify_on_exit so the agent still learns how it
@@ -836,9 +835,8 @@ agent_run_wait :: proc(run_id: string, timeout_ms: int, peer: local_socket.Socke
 		step := min(remaining_ms, AGENT_RUN_PEER_CHECK_MS)
 		outcome, _, _, _ := bridge_shell_wait_block(w, step)
 		switch outcome {
-		case .Exited:       return .Terminal
-		case .Backgrounded: return .Background
-		case .Unknown:      return .Not_Found
+		case .Exited:    return .Terminal
+		case .Unknown:   return .Not_Found
 		case .Timed_Out:
 		}
 	}
@@ -1700,7 +1698,7 @@ agent_run_response_data :: proc(request_id: string, body: $T) -> string {
 // ---- local RPCs: agent.run.{start,wait,status,log,list,kill} ------------------------
 
 // agent_run_rpc serves every agent.run.* local op. Scope: a caller sees and controls
-// only runs its own agent instance started (the same rule agent.shell.wait applies).
+// only runs its own agent instance started.
 // A run on another bridge (its id names that bridge, or start names it) goes through
 // the Hub relay (agent_run_remote.odin); the target bridge enforces the same scope.
 agent_run_rpc :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {

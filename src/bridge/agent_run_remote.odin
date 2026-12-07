@@ -578,7 +578,7 @@ agent_run_remote_wait :: proc(request_id, run_id, target, params: string, rec: B
 			step = min(step, AGENT_RUN_PEER_CHECK_MS)
 			if step < 1 do step = 1
 			outcome, _, _, _ := bridge_shell_wait_block(w, step)
-			if outcome == .Exited || outcome == .Backgrounded do break // re-read the authoritative status now
+			if outcome == .Exited do break // re-read the authoritative status now
 		}
 	}
 }

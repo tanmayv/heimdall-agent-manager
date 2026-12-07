@@ -204,4 +204,6 @@ test_shell_help_documents_runs_and_preview_path :: proc(t: ^testing.T) {
 	}) {
 		testing.expectf(t, strings.contains(text, want), "help is missing %q", want)
 	}
+	// The legacy Hub-session `shell background` verb is gone with POST /shells/{id}/background.
+	testing.expect(t, !strings.contains(text, "background <session_id>"), "help must not document the removed shell background verb")
 }

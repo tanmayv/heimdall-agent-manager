@@ -21,8 +21,10 @@ export async function remoteMcpBridge(h: any) {
   const hash = createHash('sha256').update(fs.readFileSync(h.certFile)).digest('hex');
   const binaryHash = process.env.HEIMDALL_E2E_REMOTE_TEST_BINARY === '1' ? createHash('sha256').update(fs.readFileSync(process.env.HEIMDALL_E2E_BRIDGE_BIN!)).digest('hex') : '';
   const runtimeHash = h.runtimeBundle ? createHash('sha256').update(fs.readFileSync(h.runtimeBundle)).digest('hex') : '';
-  const started = await call(['shell','start','--bridge',bridge,'--agent',h.operatorEnv.HEIMDALL_AGENT_INSTANCE_ID,'--kind','run','--label','isolated-mcp-dawnstar-acceptance','--cmd',`python3 -u -c ${quote(code)} ${quote(h.base)} ${quote(hash)} ${quote(binaryHash)} ${quote(h.remoteCallbackUrl)} ${quote(runtimeHash)}`]);
-  const session = started.session.session_id;
+  const started = await call(['shell','run','--bridge',bridge,'--bg','--label','isolated-mcp-dawnstar-acceptance','--cmd',`python3 -u -c ${quote(code)} ${quote(h.base)} ${quote(hash)} ${quote(binaryHash)} ${quote(h.remoteCallbackUrl)} ${quote(runtimeHash)}`]);
+  // Agent runs are Bridge-owned agent_run records now (kind=run Hub sessions are gone):
+  // `shell run --bridge` relays to the remote Bridge and answers with a run_ id.
+  const session = started.run_id;
   console.log('REMOTE_SESSION ' + session);
   const close = async () => { await call(['shell','kill',session]).catch(() => {}); };
   try {
@@ -33,7 +35,7 @@ export async function remoteMcpBridge(h: any) {
     await eventually(async () => { const response = await h.request('GET','/api/v1/bridges'); return (response.data.bridges ?? response.data).find((row: any) => row.bridge_id === bridgeId && row.status === 'online'); }, 'remote Bridge online');
     check(meta.hostname === 'dawnstar', 'second Bridge runs on physical Dawnstar');
     return { bridgeId, projectDir: meta.project, physicalHostname: meta.hostname, close,
-      async releaseBarrier() { await call(['shell','start','--bridge',bridge,'--agent',h.operatorEnv.HEIMDALL_AGENT_INSTANCE_ID,'--kind','run','--cmd',`python3 -c ${quote(`from pathlib import Path; Path(${JSON.stringify(meta.project + '/.controller-ready')}).write_text('ready')`)}`]); },
+      async releaseBarrier() { await call(['shell','run','--bridge',bridge,'--cmd',`python3 -c ${quote(`from pathlib import Path; Path(${JSON.stringify(meta.project + '/.controller-ready')}).write_text('ready')`)}`]); },
     };
   } catch (error) { await close(); throw error; }
 }

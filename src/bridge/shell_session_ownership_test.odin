@@ -38,7 +38,7 @@ _ownership_session :: proc(m: ^Bridge_Shell_Session_Map, session_id: string, she
 	a := bridge_shell_session_map_allocator(m)
 	return Bridge_Shell_Session{
 		session_id = strings.clone(session_id, a),
-		kind       = .Run,
+		kind       = .Server,
 		cmd        = strings.clone("sleep 600", a),
 		cwd        = strings.clone("/tmp", a),
 		bridge_id  = strings.clone("brg_own", a),
@@ -572,9 +572,6 @@ bridge_shell11_failed_reads_allocate_nothing :: proc(t: ^testing.T) {
 
 		_, port_ok := bridge_shell_session_set_server_port(&m, MISSING, 8080)
 		testing.expect(t, !port_ok, "setting a port on a missing session returns nothing to free")
-
-		_, bg_ok := bridge_shell_session_mark_background(&m, MISSING)
-		testing.expect(t, !bg_ok, "and so does backgrounding one")
 
 		// The empty-map list snapshot allocates a zero-length slice, which IS released
 		// by list_destroy — checked here rather than exempted.

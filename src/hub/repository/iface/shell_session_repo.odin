@@ -27,9 +27,9 @@ Shell_Session_List_Filter :: struct {
 	bridge_id:         string,
 	project_id:        string,
 	chain_id:          string,
-	// agent_instance_id is the scope key for kind=run (REQ-SHELL-1 §5). Without it
-	// an agent-scoped session has no filter that can name its scope, and the rule
-	// would exist in the domain with nothing able to query by it.
+	// agent_instance_id narrows only to kinds the domain scopes by agent instance
+	// (REQ-SHELL-1 §5). Since agent command runs moved to the Bridge-owned
+	// agent_run store no kind is, so this filter matches no session.
 	agent_instance_id: string,
 	status:            string,
 }
@@ -209,6 +209,29 @@ Shell_Session_List_Live_Bridge_Ids_Proc :: proc(ctx: rawptr, limit: int) -> ([dy
 // other live read here builds from.
 Shell_Session_List_Live_By_Kind_Proc :: proc(ctx: rawptr, kind: string, limit: int) -> ([dynamic]domain.Shell_Session, domain.Domain_Error)
 
+// Shell_Session_Live_Count is one (bridge_id, status) group of LIVE sessions.
+Shell_Session_Live_Count :: struct {
+	bridge_id: string, // caller owns (see shell_session_live_counts_destroy)
+	status:    string, // caller owns
+	count:     int,
+}
+
+shell_session_live_counts_destroy :: proc(counts: [dynamic]Shell_Session_Live_Count) {
+	for c in counts {
+		delete(c.bridge_id)
+		delete(c.status)
+	}
+	delete(counts)
+}
+
+// Shell_Session_Count_Live_By_Bridge_Status_Proc counts every LIVE session grouped by
+// (bridge_id, status) in ONE aggregate query, for the metrics collector. It replaces
+// a list-bridges-then-list-rows-per-bridge walk (one query per bridge plus a full row
+// decode per session) with a single GROUP BY. OWNER-UNSCOPED like
+// list_live_bridge_ids: the caller is a scrape, which acts for no user. `limit` caps
+// the number of groups returned, as a runaway backstop.
+Shell_Session_Count_Live_By_Bridge_Status_Proc :: proc(ctx: rawptr, limit: int) -> ([dynamic]Shell_Session_Live_Count, domain.Domain_Error)
+
 Shell_Session_Repository :: struct {
 	ctx:             rawptr,
 	upsert:          Shell_Session_Upsert_Proc,
@@ -229,6 +252,7 @@ Shell_Session_Repository :: struct {
 	delete_terminal_before_owners: Shell_Session_Delete_Terminal_Before_Owners_Proc,
 	list_live_bridge_ids:   Shell_Session_List_Live_Bridge_Ids_Proc,
 	list_live_by_kind:      Shell_Session_List_Live_By_Kind_Proc,
+	count_live_by_bridge_status: Shell_Session_Count_Live_By_Bridge_Status_Proc,
 }
 
 shell_session_upsert :: proc(repo: ^Shell_Session_Repository, session: domain.Shell_Session) -> (bool, domain.Domain_Error) {
@@ -294,6 +318,13 @@ shell_session_delete_terminal_before_owners :: proc(repo: ^Shell_Session_Reposit
 
 // shell_session_list_live_bridge_ids is the sweep-side read described on
 // Shell_Session_List_Live_Bridge_Ids_Proc. Caller owns the returned strings.
+// shell_session_count_live_by_bridge_status is the metrics-side aggregate described on
+// Shell_Session_Count_Live_By_Bridge_Status_Proc. Caller owns the result.
+shell_session_count_live_by_bridge_status :: proc(repo: ^Shell_Session_Repository, limit: int) -> ([dynamic]Shell_Session_Live_Count, domain.Domain_Error) {
+	if repo == nil || repo.count_live_by_bridge_status == nil do return nil, domain.domain_error(.Internal_Error, "shell session repository is not configured")
+	return repo.count_live_by_bridge_status(repo.ctx, limit)
+}
+
 shell_session_list_live_bridge_ids :: proc(repo: ^Shell_Session_Repository, limit: int) -> ([dynamic]string, domain.Domain_Error) {
 	if repo == nil || repo.list_live_bridge_ids == nil do return nil, domain.domain_error(.Internal_Error, "shell session repository is not configured")
 	return repo.list_live_bridge_ids(repo.ctx, limit)

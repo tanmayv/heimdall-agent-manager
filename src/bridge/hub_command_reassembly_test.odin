@@ -276,12 +276,12 @@ hub_command_frame_is_chunk_discriminates :: proc(t: ^testing.T) {
 	// >>> COMMANDS THAT LEGITIMATELY CARRY A "kind" FIELD MUST STILL BE DISPATCHED. <<<
 	// The shell_start shape is a REAL command on this channel, not an invented one:
 	// _shell_start_command_json (shell_session_service.odin) emits
-	// {"type":"shell_start",...,"kind":"run"|"shell"|"server",...}. The bootstrap-manifest
+	// {"type":"shell_start",...,"kind":"shell"|"server",...}. The bootstrap-manifest
 	// shape below is included as a hostile INPUT only — that payload is served over HTTP
 	// REST and never crosses this WS path, so it is not evidence of the hazard, just a
 	// convenient nested-"kind" document to test against.
 	testing.expect(t, !hub_command_frame_is_chunk(`{"type":"launch_agent","template":{"kind":"AGENTS_TEMPLATE","hash":"abc"}}`), "the agent bootstrap payload must not be taken for a chunk")
-	testing.expect(t, !hub_command_frame_is_chunk(`{"type":"shell_start","kind":"run","cmd":"ls"}`), "a shell command whose kind is run must not be taken for a chunk")
+	testing.expect(t, !hub_command_frame_is_chunk(`{"type":"shell_start","kind":"shell","cmd":"ls"}`), "a shell command whose kind is shell must not be taken for a chunk")
 	testing.expect(t, !hub_command_frame_is_chunk(`{"type":"shell_start","kind":"server","cmd":"npm run dev"}`), "kind=server must not be taken for a chunk")
 	// The adversarial case the second half of the guard exists for: a COMMAND that
 	// happens to nest a kind of "chunk" must still reach the dispatcher.
@@ -331,7 +331,6 @@ hub_command_reassembly_wire_shell_start_reversed_keys_and_whitespace :: proc(t: 
 	raw := `
 	{
 		"run_seq": 5,
-		"background": true,
 		"server_port": 8080,
 		"started_at": "2026-10-03T11:00:00Z",
 		"owner_user_id": "usr_tanmay",
@@ -341,7 +340,7 @@ hub_command_reassembly_wire_shell_start_reversed_keys_and_whitespace :: proc(t: 
 		"label": "Build Job",
 		"cwd": "/tmp/test_dir",
 		"cmd": "make build -j4",
-		"kind": "run",
+		"kind": "server",
 		"session_id": "sh_reversed_01",
 		"command_id": "cmd_rev_01",
 		"type": "shell_start"
@@ -355,7 +354,7 @@ hub_command_reassembly_wire_shell_start_reversed_keys_and_whitespace :: proc(t: 
 	testing.expect_value(t, cmd.type, "shell_start")
 	testing.expect_value(t, cmd.command_id, "cmd_rev_01")
 	testing.expect_value(t, cmd.session_id, "sh_reversed_01")
-	testing.expect_value(t, cmd.kind, "run")
+	testing.expect_value(t, cmd.kind, "server")
 	testing.expect_value(t, cmd.cmd, "make build -j4")
 	testing.expect_value(t, cmd.cwd, "/tmp/test_dir")
 	testing.expect_value(t, cmd.label, "Build Job")
@@ -365,7 +364,6 @@ hub_command_reassembly_wire_shell_start_reversed_keys_and_whitespace :: proc(t: 
 	testing.expect_value(t, cmd.owner_user_id, "usr_tanmay")
 	testing.expect_value(t, cmd.started_at, "2026-10-03T11:00:00Z")
 	testing.expect_value(t, cmd.server_port, 8080)
-	testing.expect_value(t, cmd.background, true)
 	testing.expect_value(t, cmd.run_seq, 5)
 
 	// Since unmarshaling was on context.temp_allocator, heap tracking allocator must have zero leaks

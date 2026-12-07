@@ -68,7 +68,7 @@ test_shell_sessions_migration_rewrites_every_old_kind :: proc(t: ^testing.T) {
 	k_int := shell_test_scalar(&conn, "SELECT kind FROM shell_sessions WHERE session_id='sh_int';")
 	k_srv := shell_test_scalar(&conn, "SELECT kind FROM shell_sessions WHERE session_id='sh_srv';")
 	defer delete(k_cmd); defer delete(k_int); defer delete(k_srv)
-	testing.expect_value(t, k_cmd, domain.Shell_Session_Kind_Run)
+	testing.expect_value(t, k_cmd, LEGACY_RUN_KIND)
 	testing.expect_value(t, k_int, domain.Shell_Session_Kind_Shell)
 	testing.expect_value(t, k_srv, domain.Shell_Session_Kind_Server)
 	// The agent row is dropped, and no other row was lost with it.
@@ -199,7 +199,9 @@ test_shell_session_list_respects_per_kind_scope :: proc(t: ^testing.T) {
 	impl := Shell_Session_Repo_SQLite{}
 	repo := new_shell_session_repository(&impl, &conn)
 	owner := "user_scope"
-	run := shell_test_session("sh_run", owner, "brg_1", domain.Shell_Session_Kind_Run)
+	// A legacy kind=run row (agent runs moved to the Bridge-owned agent_run store,
+	// but rows written before that remain until retention or reconcile end them).
+	run := shell_test_session("sh_run", owner, "brg_1", LEGACY_RUN_KIND)
 	run.agent_instance_id = "inst_1"
 	shell := shell_test_session("sh_shell", owner, "brg_1", domain.Shell_Session_Kind_Shell)
 	server := shell_test_session("sh_server", owner, "brg_1", domain.Shell_Session_Kind_Server)
@@ -221,19 +223,19 @@ test_shell_session_list_respects_per_kind_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(empty_chain), 0)
 	domain.shell_sessions_destroy(empty_chain)
 	delete(e_cursor)
-	// Bridge is a scope key for shell and server, but NOT for run (run is agent
-	// scoped), so a by-bridge listing returns exactly those two.
+	// Bridge is a scope key for shell and server; a legacy run row is no known kind,
+	// so a by-bridge listing returns exactly those two.
 	by_bridge, b_cursor, _ := iface.shell_session_list_by_bridge(&repo, owner, "brg_1", "", "", 50)
 	testing.expect_value(t, len(by_bridge), 2)
 	saw_run := false
-	for s in by_bridge do if s.kind == domain.Shell_Session_Kind_Run do saw_run = true
-	testing.expect(t, !saw_run, "a by-bridge listing does not return agent-scoped runs")
+	for s in by_bridge do if s.kind == LEGACY_RUN_KIND do saw_run = true
+	testing.expect(t, !saw_run, "a by-bridge listing does not return legacy runs")
 	domain.shell_sessions_destroy(by_bridge)
 	delete(b_cursor)
-	// Agent is the scope key for run alone.
+	// No kind is scoped by agent instance any more, so this filter matches nothing,
+	// not even the legacy run row that carries the id.
 	by_agent, a_cursor, _ := iface.shell_session_list_by_owner(&repo, owner, iface.Shell_Session_List_Filter{agent_instance_id = "inst_1"}, "", 50)
-	testing.expect_value(t, len(by_agent), 1)
-	if len(by_agent) == 1 do testing.expect_value(t, by_agent[0].kind, domain.Shell_Session_Kind_Run)
+	testing.expect_value(t, len(by_agent), 0)
 	domain.shell_sessions_destroy(by_agent)
 	delete(a_cursor)
 	// An unfiltered owner-wide listing is unchanged: it names no scope column, so
@@ -247,10 +249,12 @@ test_shell_session_list_respects_per_kind_scope :: proc(t: ^testing.T) {
 @(test)
 test_shell_session_scope_validation :: proc(t: ^testing.T) {
 	// Positive: each kind with exactly the columns its rule requires.
-	good_run := shell_test_session("s1", "u", "brg_1", domain.Shell_Session_Kind_Run)
-	good_run.agent_instance_id = "inst_1"
-	_, _, run_ok := domain.shell_session_validate_scope(good_run)
-	testing.expect(t, run_ok, "run with an agent_instance_id is valid")
+	// A legacy kind=run is no longer a shell session kind at all.
+	legacy_run := shell_test_session("s1", "u", "brg_1", LEGACY_RUN_KIND)
+	legacy_run.agent_instance_id = "inst_1"
+	col1, _, run_ok := domain.shell_session_validate_scope(legacy_run)
+	testing.expect(t, !run_ok, "kind=run is rejected as unknown")
+	testing.expect_value(t, col1, "kind")
 	good_shell := shell_test_session("s2", "u", "brg_1", domain.Shell_Session_Kind_Shell)
 	_, _, shell_ok := domain.shell_session_validate_scope(good_shell)
 	testing.expect(t, shell_ok, "shell with a bridge_id alone is valid")
@@ -259,10 +263,10 @@ test_shell_session_scope_validation :: proc(t: ^testing.T) {
 	_, _, server_ok := domain.shell_session_validate_scope(good_server)
 	testing.expect(t, server_ok, "server with chain + bridge is valid")
 	// Negative: a required scope column missing.
-	bad_run := shell_test_session("s4", "u", "brg_1", domain.Shell_Session_Kind_Run)
-	col, missing, ok4 := domain.shell_session_validate_scope(bad_run)
-	testing.expect(t, !ok4 && missing, "run without an agent_instance_id is rejected")
-	testing.expect_value(t, col, "agent_instance_id")
+	bad_app := shell_test_session("s4", "u", "brg_1", domain.Shell_Session_Kind_App)
+	col, missing, ok4 := domain.shell_session_validate_scope(bad_app)
+	testing.expect(t, !ok4 && missing, "app without an app_run_id is rejected")
+	testing.expect_value(t, col, "app_run_id")
 	bad_server := shell_test_session("s5", "u", "brg_1", domain.Shell_Session_Kind_Server)
 	col5, missing5, ok5 := domain.shell_session_validate_scope(bad_server)
 	testing.expect(t, !ok5 && missing5, "server without a chain_id is rejected")
@@ -418,32 +422,32 @@ test_req2_live_counts_are_per_kind_and_per_scope :: proc(t: ^testing.T) {
 	impl: Shell_Session_Repo_SQLite
 	repo := new_shell_session_repository(&impl, &conn)
 	for i in 0 ..< 3 {
-		run := req2_session(fmt.tprintf("sh_run_%d", i), "owner_a", "brg_1", domain.Shell_Session_Kind_Run)
-		run.agent_instance_id = "inst_a"
-		_, _ = iface.shell_session_upsert(&repo, run)
+		srv := req2_session(fmt.tprintf("sh_srv_%d", i), "owner_a", "brg_1", domain.Shell_Session_Kind_Server)
+		srv.chain_id = "chain_a"
+		_, _ = iface.shell_session_upsert(&repo, srv)
 	}
-	// A different agent's run must not count against inst_a's cap.
-	other := req2_session("sh_run_other", "owner_a", "brg_1", domain.Shell_Session_Kind_Run)
-	other.agent_instance_id = "inst_b"
+	// A different chain's server must not count against chain_a's cap.
+	other := req2_session("sh_srv_other", "owner_a", "brg_1", domain.Shell_Session_Kind_Server)
+	other.chain_id = "chain_b"
 	_, _ = iface.shell_session_upsert(&repo, other)
-	n, cerr := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Run, "agent_instance_id", "inst_a")
+	n, cerr := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Server, "chain_id", "chain_a")
 	testing.expect(t, cerr.code == .None, "count ok")
 	testing.expect_value(t, n, 3)
-	// Terminal sessions do not count: the cap bounds what is LIVE, so finished runs
-	// never accumulate into a permanent lockout.
-	done := req2_session("sh_run_0", "owner_a", "brg_1", domain.Shell_Session_Kind_Run)
-	done.agent_instance_id = "inst_a"
+	// Terminal sessions do not count: the cap bounds what is LIVE, so finished
+	// servers never accumulate into a permanent lockout.
+	done := req2_session("sh_srv_0", "owner_a", "brg_1", domain.Shell_Session_Kind_Server)
+	done.chain_id = "chain_a"
 	done.status = domain.Shell_Session_Status_Exited
 	done.finished_at = "2026-09-28T01:00:00Z"
 	_, _ = iface.shell_session_upsert(&repo, done)
-	n2, _ := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Run, "agent_instance_id", "inst_a")
+	n2, _ := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Server, "chain_id", "chain_a")
 	testing.expect_value(t, n2, 2)
-	// Servers are counted per chain, and a run never counts as a server.
-	srv := req2_session("sh_srv_1", "owner_a", "brg_1", domain.Shell_Session_Kind_Server)
-	srv.chain_id = "chain_1"
-	_, _ = iface.shell_session_upsert(&repo, srv)
-	sn, _ := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Server, "chain_id", "chain_1")
-	testing.expect_value(t, sn, 1)
+	// A chain-attached shell never counts as a server.
+	sh := req2_session("sh_shell_1", "owner_a", "brg_1", domain.Shell_Session_Kind_Shell)
+	sh.chain_id = "chain_a"
+	_, _ = iface.shell_session_upsert(&repo, sh)
+	sn, _ := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Server, "chain_id", "chain_a")
+	testing.expect_value(t, sn, 2)
 }
 // The scope column is a CLOSED SET taken from the domain, never free text, so the
 // concatenated identifier cannot become an injection point.
@@ -454,7 +458,7 @@ test_req2_live_count_refuses_an_unknown_scope_column :: proc(t: ^testing.T) {
 	defer close(&conn)
 	impl: Shell_Session_Repo_SQLite
 	repo := new_shell_session_repository(&impl, &conn)
-	_, err := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Run, "cmd; DROP TABLE shell_sessions", "x")
+	_, err := iface.shell_session_count_live(&repo, "owner_a", domain.Shell_Session_Kind_Server, "cmd; DROP TABLE shell_sessions", "x")
 	testing.expect(t, err.code != .None, "an unrecognised scope column is refused, not interpolated")
 	testing.expect(t, sqlite_object_exists(&conn, "shell_sessions"), "and the table is still there")
 }
@@ -491,36 +495,35 @@ test_req2_migration_049_adds_its_columns_and_is_idempotent :: proc(t: ^testing.T
 	again, _ := run_migrations(&conn)
 	testing.expect(t, again, "migrations are re-runnable")
 }
-// background round-trips, and — the part that matters — a bridge-event upsert
-// carrying the default false does NOT clear a run the user has already
-// backgrounded. That is what the MAX() in the upsert is for.
+// The metrics collector's ONE aggregate read: live rows grouped by (bridge, status),
+// terminal rows excluded, across owners.
 @(test)
-test_req2_background_is_one_way_through_the_upsert :: proc(t: ^testing.T) {
-	conn, ok := req2_db(t, "bgcol")
+test_shell_session_count_live_by_bridge_status_groups_live_rows :: proc(t: ^testing.T) {
+	conn, ok := req2_db(t, "livecount")
 	if !ok do return
 	defer close(&conn)
 	impl: Shell_Session_Repo_SQLite
 	repo := new_shell_session_repository(&impl, &conn)
-	run := req2_session("sh_bg", "owner_a", "brg_1", domain.Shell_Session_Kind_Run)
-	run.agent_instance_id = "inst_a"
-	run.conversation_id = "chat_1"
-	run.background = true
-	_, _ = iface.shell_session_upsert(&repo, run)
-	stored, found, _ := iface.shell_session_get(&repo, "owner_a", "sh_bg")
-	testing.expect(t, found, "stored")
-	testing.expect(t, stored.background, "background round-trips")
-	testing.expect_value(t, stored.conversation_id, "chat_1")
-	// A bridge exit report carries background=false by default. It must not undo the
-	// user's conversion.
-	exit_report := req2_session("sh_bg", "owner_a", "brg_1", domain.Shell_Session_Kind_Run)
-	exit_report.agent_instance_id = "inst_a"
-	exit_report.status = domain.Shell_Session_Status_Exited
-	exit_report.background = false
-	_, _ = iface.shell_session_upsert(&repo, exit_report)
-	after, _, _ := iface.shell_session_get(&repo, "owner_a", "sh_bg")
-	testing.expect(t, after.background, "a default-carrying upsert cannot clear an explicit backgrounding")
-	testing.expect_value(t, after.status, domain.Shell_Session_Status_Exited)
-	testing.expect_value(t, after.conversation_id, "chat_1")
+	seed :: proc(repo: ^iface.Shell_Session_Repository, id, owner, bridge, status: string) {
+		s := req2_session(id, owner, bridge, domain.Shell_Session_Kind_Shell)
+		s.status = status
+		_, _ = iface.shell_session_upsert(repo, s)
+	}
+	seed(&repo, "sh_a1", "owner_a", "brg_1", domain.Shell_Session_Status_Running)
+	seed(&repo, "sh_a2", "owner_b", "brg_1", domain.Shell_Session_Status_Running)
+	seed(&repo, "sh_a3", "owner_a", "brg_1", domain.Shell_Session_Status_Starting)
+	seed(&repo, "sh_b1", "owner_a", "brg_2", domain.Shell_Session_Status_Running)
+	seed(&repo, "sh_dead", "owner_a", "brg_1", domain.Shell_Session_Status_Exited)
+	groups, err := iface.shell_session_count_live_by_bridge_status(&repo, 100)
+	defer iface.shell_session_live_counts_destroy(groups)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	testing.expect_value(t, len(groups), 3)
+	if len(groups) == 3 {
+		// ORDER BY bridge_id, status.
+		testing.expect_value(t, groups[0].bridge_id, "brg_1"); testing.expect_value(t, groups[0].status, "running");  testing.expect_value(t, groups[0].count, 2)
+		testing.expect_value(t, groups[1].bridge_id, "brg_1"); testing.expect_value(t, groups[1].status, "starting"); testing.expect_value(t, groups[1].count, 1)
+		testing.expect_value(t, groups[2].bridge_id, "brg_2"); testing.expect_value(t, groups[2].status, "running");  testing.expect_value(t, groups[2].count, 1)
+	}
 }
 // --- Consolidated from shell_session_req3_repo_test.odin ---
 @(private = "file")
@@ -829,7 +832,7 @@ test_t9_live_by_kind_filters_and_orders :: proc(t: ^testing.T) {
 	_, _ = iface.shell_session_upsert(&repo, t9_row("srv_old",   domain.Shell_Session_Kind_Server, "chain_1", "",       domain.Shell_Session_Status_Running, "2026-09-27T08:00:00Z"))
 	_, _ = iface.shell_session_upsert(&repo, t9_row("srv_new",   domain.Shell_Session_Kind_Server, "chain_1", "",       domain.Shell_Session_Status_Running, "2026-09-29T11:00:00Z"))
 	// Must NOT appear: wrong kind, and terminal.
-	_, _ = iface.shell_session_upsert(&repo, t9_row("run_1",     domain.Shell_Session_Kind_Run,    "",        "inst_1", domain.Shell_Session_Status_Running, "2026-09-20T08:00:00Z"))
+	_, _ = iface.shell_session_upsert(&repo, t9_row("run_1",     LEGACY_RUN_KIND,    "",        "inst_1", domain.Shell_Session_Status_Running, "2026-09-20T08:00:00Z"))
 	_, _ = iface.shell_session_upsert(&repo, t9_row("shell_1",   domain.Shell_Session_Kind_Shell,  "",        "",       domain.Shell_Session_Status_Running, "2026-09-20T08:00:00Z"))
 	_, _ = iface.shell_session_upsert(&repo, t9_row("srv_dead",  domain.Shell_Session_Kind_Server, "chain_1", "",       domain.Shell_Session_Status_Exited,  "2026-09-20T08:00:00Z"))
 	rows, err := iface.shell_session_list_live_by_kind(&repo, domain.Shell_Session_Kind_Server, 100)
@@ -898,7 +901,7 @@ test_t9_by_chain_never_returns_runs :: proc(t: ^testing.T) {
 	_, _ = iface.shell_session_upsert(&repo, t9_row("srv_1",   domain.Shell_Session_Kind_Server, "chain_1", "",       domain.Shell_Session_Status_Running, "2026-09-29T08:00:00Z"))
 	// Mis-scoped on purpose: a real run never carries a chain_id, and the point is that
 	// even one that did could not be reached through a by-chain listing.
-	_, _ = iface.shell_session_upsert(&repo, t9_row("run_1",   domain.Shell_Session_Kind_Run,    "chain_1", "inst_1", domain.Shell_Session_Status_Running, "2026-09-29T08:00:00Z"))
+	_, _ = iface.shell_session_upsert(&repo, t9_row("run_1",   LEGACY_RUN_KIND,    "chain_1", "inst_1", domain.Shell_Session_Status_Running, "2026-09-29T08:00:00Z"))
 	_, _ = iface.shell_session_upsert(&repo, t9_row("shell_1", domain.Shell_Session_Kind_Shell,  "chain_1", "",       domain.Shell_Session_Status_Running, "2026-09-29T08:00:00Z"))
 	rows, _, err := iface.shell_session_list_by_chain(&repo, "usr_t9", "chain_1", domain.Shell_Session_Status_Group_Live, "", 100)
 	defer domain.shell_sessions_destroy(rows)
@@ -1253,7 +1256,7 @@ retention_row :: proc(session_id, status, finished_at: string) -> domain.Shell_S
 		session_id       = session_id,
 		owner_user_id    = "usr_ret",
 		bridge_id        = "brg_ret",
-		kind             = domain.Shell_Session_Kind_Run,
+		kind             = domain.Shell_Session_Kind_Server,
 		cmd              = "echo hi",
 		status           = status,
 		started_at       = "2026-01-01T00:00:00Z",
@@ -1408,3 +1411,9 @@ test_app_session_row :: proc(t: ^testing.T) {
 		delete(cursor)
 	}
 }
+
+// LEGACY_RUN_KIND is the kind string the Hub wrote for agent command runs before
+// they moved to the Bridge-owned agent_run store. Rows carrying it may still exist
+// in a database (migration 048 also produced it from kind='command'), so tests seed
+// it to prove such rows stay out of scoped listings.
+LEGACY_RUN_KIND :: "run"

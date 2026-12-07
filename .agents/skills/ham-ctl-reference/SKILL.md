@@ -371,12 +371,10 @@ runs a command, and it is the only way.
   long-running process. `--port` is OPTIONAL; a portless server is valid and simply
   exposes nothing. Two live sessions cannot hold the same port on one bridge — the second
   is refused, naming the holder.
-- `shell background <session_id>` — move a running FOREGROUND run to the background.
-  Releases whoever is waiting on it and notifies on completion from then on. One-way.
-- `shell start --bridge <id> [--kind run|shell|server] [--cmd <cmd>]
+- `shell start --bridge <id> [--kind shell|server] [--cmd <cmd>]
   [--cwd <dir>] [--label <lbl>] [--port <n>] [--project <id>] [--chain <id>]` — launch a
   session explicitly. Scope is per kind and enforced by the hub: `server` needs `--chain`,
-  `run` needs `--agent`, `shell` needs neither. Returns `{session_id, status, pid}`.
+  `shell` needs neither. Returns `{session_id, status, pid}`.
   - `--port <n>` declares the port the process binds. A declared port is what makes the
     session reachable over HTTP (see below), whatever its `--kind`. It does not have to
     be declared at start — see `shell set-port`.

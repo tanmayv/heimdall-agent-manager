@@ -5,10 +5,10 @@ import { encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { encryptShellStreamPayload } from '../../components/shells/useShellStream';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
 
-// REQ-SHELL-1 collapsed the model to three kinds: `command` became `run`,
-// `interactive` became `shell`, and `agent` was dropped (agent terminal panes were
-// never shell sessions). Hard rename — the hub rejects the old spellings.
-export type ShellSessionKind = 'run' | 'shell' | 'server';
+// Hub shell sessions are user terminals (`shell`) and dev previews (`server`).
+// Agent runs (`ham-ctl shell run`) are Bridge-owned agent_run records with no Hub
+// row, so the old `run` kind is gone; the hub rejects it.
+export type ShellSessionKind = 'shell' | 'server';
 export type ShellSessionStatus = 'starting' | 'running' | 'exited' | 'killed' | 'failed';
 
 // The outcome of an accepted kill (REQ-SHELL-3). Both values are successes: a kill is
@@ -47,14 +47,6 @@ export type ShellSession = {
   finished_at: string;
   started_at: string;
   last_activity_at: string;
-  // REQ-SHELL-2 §3: a run is foreground until it is explicitly backgrounded, and only
-  // a background run notifies on completion. The UI reads this to decide whether to
-  // offer the convert-to-background control at all.
-  background: boolean;
-  // The conversation a run was triggered from. A run appears ONLY there (the chain's
-  // CONVERSATION SCOPE decision), so the run indicator uses it to refuse to pin a
-  // session that belongs to some other thread.
-  conversation_id: string;
   // REQ-SHELL-10 §3. Both are DERIVED server-side and never stored; they QUALIFY
   // `status` and never replace it, so read them ALONGSIDE status rather than
   // branching on a status enum value that does not exist.
@@ -147,12 +139,6 @@ export type ListShellsArgs = {
   chainId?: string;
   bridgeId?: string;
   projectId?: string;
-  // kind=run is AGENT scoped, so a bridge- or chain-narrowed query correctly returns
-  // no runs at all (the repo restricts each narrowing to the kinds that KEY on that
-  // column — shell_session_kinds_scoped_by, shell_session.odin:122). This is the only
-  // way to list an agent's runs by their own scope key. Without it the "Run" filter
-  // is permanently empty in every scoped view.
-  agentInstanceId?: string;
   status?: ShellStatusFilter;
   cursor?: string;
   limit?: number;
@@ -165,7 +151,6 @@ function shellListPath(args: ListShellsArgs): string {
   if (args.chainId) qs.set('chain_id', args.chainId);
   if (args.bridgeId) qs.set('bridge_id', args.bridgeId);
   if (args.projectId) qs.set('project_id', args.projectId);
-  if (args.agentInstanceId) qs.set('agent_instance_id', args.agentInstanceId);
   if (args.status) qs.set('status', args.status);
   if (args.cursor) qs.set('cursor', args.cursor);
   if (args.limit) qs.set('limit', String(args.limit));
@@ -187,7 +172,6 @@ export function shellListTagId(args: ListShellsArgs): string {
 const SHELL_KINDS_SCOPED_BY = {
   bridge: ['server', 'shell'],
   chain: ['server', 'shell'],
-  agentInstance: ['run'],
 } as const;
 
 /**
@@ -210,7 +194,6 @@ export function shellListMayContain(args: ListShellsArgs, facts: ShellSessionFac
   return !(
     excludes(args.bridgeId, facts.bridge_id, SHELL_KINDS_SCOPED_BY.bridge)
     || excludes(args.chainId, facts.chain_id, SHELL_KINDS_SCOPED_BY.chain)
-    || excludes(args.agentInstanceId, facts.agent_instance_id, SHELL_KINDS_SCOPED_BY.agentInstance)
     || excludes(args.projectId, facts.project_id)
   );
 }
@@ -290,8 +273,6 @@ export interface FetchShellPageArgs {
   bridgeId?: string;
   projectId?: string;
   chainId?: string;
-  /** kind=run's scope key — see the note on ListShellsArgs. */
-  agentInstanceId?: string;
 }
 
 export async function fetchShellPage(args: FetchShellPageArgs = {}): Promise<ShellPage> {
@@ -301,7 +282,6 @@ export async function fetchShellPage(args: FetchShellPageArgs = {}): Promise<She
   if (args.bridgeId) params.set('bridge_id', args.bridgeId);
   if (args.projectId) params.set('project_id', args.projectId);
   if (args.chainId) params.set('chain_id', args.chainId);
-  if (args.agentInstanceId) params.set('agent_instance_id', args.agentInstanceId);
   const body = await cookieJsonFetchEnvelope(`/shells?${params.toString()}`, { signal: args.signal });
   const data = body?.data ?? body;
   const items: ShellSession[] = Array.isArray(data)

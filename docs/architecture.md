@@ -186,7 +186,7 @@ Plain types and errors, no I/O: `agent.odin`, `bridge.odin`, `taskchain.odin` (`
 | [provider](../src/hub/service/provider) | Provider catalog, bridge provider state, models (effective/discovered), provider profiles. |
 | [push](../src/hub/service/push) | Web Push enrollment, VAPID, payload encryption and send. |
 | [search](../src/hub/service/search) | Cross-entity search service over the FTS indexes. |
-| [shell_session](../src/hub/service/shell_session) | Interactive/background shell sessions: create, viewers, output fan-out, snapshots, retention, reaping. |
+| [shell_session](../src/hub/service/shell_session) | Interactive shell, preview-server and app sessions: create, viewers, output fan-out, snapshots, retention, reaping. |
 | [taskchain](../src/hub/service/taskchain) | Task chains (coordinator-owned groups of tasks): brief contract (assignee and reviewer agents), control policy, placement recovery. |
 | [taskv2](../src/hub/service/taskv2) | The Task System v2 engine: event-sourced task fold, leases, matcher/placement, review gate, merge-back, timers, workflows, wake effects. |
 | [user](../src/hub/service/user) | User records and conversation launch preferences. |
@@ -477,10 +477,12 @@ The full walkthrough, with every field and the reviewer checklist (G1-G12), is
 ### 5.6 Shell sessions and previews
 
 - **Create.** REST → `shell_session_create` ([shell_session_service.odin](../src/hub/service/shell_session/shell_session_service.odin)) checks entitlements
-  (`shell_session_require_shells`), persists the session and sends `shell_start` to the bridge. Kinds are *run* (one-shot, can block in the foreground via the
-  bridge-local wait in [shell_run_wait.odin](../src/bridge/shell_run_wait.odin)), *server* (long-running, optional port) and interactive *shell* (users only); CLI is `ham-ctl shell …` ([shell_cmds.odin](../src/ctl/shell_cmds.odin)).
+  (`shell_session_require_shells`), persists the session and sends `shell_start` to the bridge. Kinds are *server* (long-running, optional port; `ham-ctl shell serve`),
+  *app* (managed apps) and interactive *shell* (users only); the Hub refuses any other kind. One-shot agent commands (`ham-ctl shell run/status/log/list/kill`)
+  are not Hub sessions: they are Bridge-owned agent runs ([agent_run.odin](../src/bridge/agent_run.odin), cross-bridge relay in [agent_run_remote.odin](../src/bridge/agent_run_remote.odin)).
+  CLI is `ham-ctl shell …` ([shell_cmds.odin](../src/ctl/shell_cmds.odin)).
 - **Run.** `bridge_hub_handle_shell_start` ([hub_runtime_client.odin](../src/bridge/hub_runtime_client.odin)) spawns the process through `ham-pty-host`;
-  state lives in `Bridge_Shell_Session_Map` ([bridge_shell_session.odin](../src/bridge/bridge_shell_session.odin)); output retention and reconcile-after-restart are `shell_output_retention.odin` and `shell_reconcile.odin`.
+  state lives in `Bridge_Shell_Session_Map` ([bridge_shell_session.odin](../src/bridge/bridge_shell_session.odin)); output retention is `shell_output_retention.odin`, and after a restart the bridge reports its live sessions to the Hub over the WebSocket `shell_inventory` frame ([shell_inventory.odin](../src/bridge/shell_inventory.odin)).
 - **Stream.** Viewers attach over a WebSocket ([shell_stream_*](../src/hub/transport/http/shell_stream_screen_snapshot.odin)); the hub
   broadcasts PTY output and status frames (`shell_session_broadcast_output`, `…_status`, `…_stream_ready`) and serves screen snapshots from `shell_snapshot_cache.odin`.
   Binary PTY frames are never chunked (`src/lib/ws/chunk.odin`); the wire is described in [plans/pty-streaming-binary-wire.md](plans/pty-streaming-binary-wire.md) and [pane-transport.md](pane-transport.md).

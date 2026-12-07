@@ -2047,18 +2047,6 @@ bridge_ws_disconnect :: proc(
 		delete(summary)
 	}
 	for inst in cleared {
-		// REQ-SHELL-2 §9: a FOREGROUND run is bound to its agent's liveness. Its
-		// caller is blocked waiting for a result that will now never be delivered to
-		// it, so the run must not stay a foreground run — convert it to background so
-		// it remains addressable, reapable, capped and notifying, rather than a
-		// foreground run nobody is listening to.
-		//
-		// CONVERT, NOT KILL, and this call site is exactly why. This sweep fires on
-		// BRIDGE disconnect and clears EVERY instance on the bridge at once; the agent
-		// processes are usually alive and only the hub link dropped. Killing here would
-		// destroy in-flight work on a transient blip — and the kill could not be
-		// delivered anyway, to a bridge that has just gone.
-		shell_session_svc.shell_session_background_runs_for_agent(h.shell_sessions, string(inst.owner_user_id), inst.agent_instance_id)
 		publish_instance_changed(h.event_bus, inst, "status_changed")
 	}
 }

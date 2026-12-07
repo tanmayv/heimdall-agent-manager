@@ -792,7 +792,7 @@ shell_stream_check_input_policy :: proc(t: ^testing.T, read_only: bool) {
 	fake_repo := Fake_Shell_Repo{
 		session = domain.Shell_Session{
 			session_id    = "sh_input_test",
-			kind          = domain.Shell_Session_Kind_Run if read_only else domain.Shell_Session_Kind_Shell,
+			kind          = domain.Shell_Session_Kind_Server if read_only else domain.Shell_Session_Kind_Shell,
 			owner_user_id = "user_input",
 			bridge_id     = "brg_input_target",
 			status        = domain.Shell_Session_Status_Running,
