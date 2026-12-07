@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -31,6 +32,15 @@ browser_test_path_chromium :: proc(name: string) -> string {
 	return strings.clone("/usr/bin/chromium") if name == "chromium" else ""
 }
 
+// Touch root/rel, creating its parent directories.
+@(private = "file")
+browser_test_touch_at :: proc(root, rel: string) -> bool {
+	context.allocator = context.temp_allocator
+	path := fmt.tprintf("%s/%s", root, rel)
+	if bridge_make_directory_all(filepath.dir(path)) != nil do return false
+	return browser_test_touch(path)
+}
+
 @(test)
 test_browser_binary_resolution_order :: proc(t: ^testing.T) {
 	root, root_err := bridge_browser_test_root()
@@ -39,39 +49,135 @@ test_browser_binary_resolution_order :: proc(t: ^testing.T) {
 		_ = os.remove_all(root)
 		delete(root)
 	}
-	cache := fmt.tprintf("%s/ms-playwright", root)
-	dirs := [?]string{
-		"ms-playwright", "ms-playwright/chromium-1100", "ms-playwright/chromium-1100/chrome-linux",
-		"ms-playwright/chromium-1255", "ms-playwright/chromium-1255/chrome-linux64",
-		"ms-playwright/chromium-1300", // Newest revision, but no binary inside.
-		"ms-playwright/chromium_headless_shell-1400", "ms-playwright/chromium_headless_shell-1400/chrome-linux",
-		"ms-playwright/chromium-tip", "ms-playwright/chromium-tip/chrome-linux",
-	}
-	for dir in dirs do testing.expect(t, os.make_directory(fmt.tprintf("%s/%s", root, dir)) == nil, dir)
+	platform := Browser_Platform{os = .Linux, home = root}
+	cache := fmt.tprintf("%s/.cache/ms-playwright", root)
+	testing.expect_value(t, browser_playwright_cache(platform, context.temp_allocator), cache)
+	testing.expect_value(t, len(browser_standard_candidates(platform, context.temp_allocator)), 0)
+	testing.expect(t, bridge_make_directory_all(fmt.tprintf("%s/chromium-1300", cache)) == nil) // Newest revision, but no binary inside.
 	for file in ([?]string{"chromium-1100/chrome-linux/chrome", "chromium-1255/chrome-linux64/chrome",
 		"chromium_headless_shell-1400/chrome-linux/chrome", "chromium-tip/chrome-linux/chrome"}) {
-		testing.expect(t, browser_test_touch(fmt.tprintf("%s/%s", cache, file)), file)
+		testing.expect(t, browser_test_touch_at(cache, file), file)
 	}
 	configured := fmt.tprintf("%s/my-chrome", root)
 	testing.expect(t, browser_test_touch(configured))
 
-	binary, problem := browser_binary_resolve(configured, cache, browser_test_path_chromium, context.temp_allocator)
+	binary, problem := browser_binary_resolve(configured, platform, browser_test_path_chromium, context.temp_allocator)
 	testing.expect_value(t, binary, configured)
 	testing.expect_value(t, problem, "")
 
-	binary, problem = browser_binary_resolve(fmt.tprintf("%s/missing", root), cache, browser_test_path_chromium, context.temp_allocator)
+	binary, problem = browser_binary_resolve(fmt.tprintf("%s/missing", root), platform, browser_test_path_chromium, context.temp_allocator)
 	testing.expect_value(t, binary, "")
 	testing.expect(t, strings.contains(problem, "browser_binary"), "a missing configured binary is an error, not a fallback")
 
-	binary, problem = browser_binary_resolve("", cache, browser_test_path_chromium, context.temp_allocator)
+	binary, problem = browser_binary_resolve("", platform, browser_test_path_chromium, context.temp_allocator)
 	testing.expect_value(t, binary, "/usr/bin/chromium")
 
-	binary, problem = browser_binary_resolve("", cache, browser_test_no_path, context.temp_allocator)
+	binary, problem = browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
 	testing.expect_value(t, binary, fmt.tprintf("%s/chromium-1255/chrome-linux64/chrome", cache))
 
-	binary, problem = browser_binary_resolve("", fmt.tprintf("%s/none", root), browser_test_no_path, context.temp_allocator)
+	binary, problem = browser_binary_resolve("", Browser_Platform{os = .Linux, home = fmt.tprintf("%s/none", root)}, browser_test_no_path, context.temp_allocator)
 	testing.expect_value(t, binary, "")
 	testing.expect(t, strings.contains(problem, "no Chromium found"), problem)
+}
+
+// REQ-BRW-5c: on macOS the bridge finds Chrome, Chromium, Edge or Brave in
+// /Applications or ~/Applications, then Playwright's Chrome for Testing,
+// after PATH and never instead of a configured browser_binary.
+@(test)
+test_browser_binary_resolution_darwin :: proc(t: ^testing.T) {
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	platform := Browser_Platform{os = .Darwin, home = root}
+	candidates := browser_standard_candidates(platform, context.temp_allocator)
+	want := [?]string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		fmt.tprintf("%s/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", root),
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+		"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+	}
+	if testing.expect_value(t, len(candidates), len(want)) do for w, i in want do testing.expect_value(t, candidates[i], w)
+	cache := fmt.tprintf("%s/Library/Caches/ms-playwright", root)
+	testing.expect_value(t, browser_playwright_cache(platform, context.temp_allocator), cache)
+
+	binary, problem := browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, "")
+	testing.expect(t, strings.contains(problem, "no Chromium found"), problem)
+
+	// Playwright: newest revision wins; both macOS executable names are known.
+	testing.expect(t, browser_test_touch_at(cache, "chromium-1100/chrome-mac/Chromium.app/Contents/MacOS/Chromium"))
+	testing.expect(t, browser_test_touch_at(cache, "chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"))
+	testing.expect(t, browser_test_touch_at(cache, "chromium-1300/chrome-linux/chrome")) // Another OS's layout.
+	binary, _ = browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, fmt.tprintf("%s/chromium-1200/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing", cache))
+	testing.expect_value(t, browser_playwright_chrome(cache, .Darwin, context.temp_allocator), binary)
+	testing.expect_value(t, browser_playwright_chrome(cache, .Linux, context.temp_allocator), fmt.tprintf("%s/chromium-1300/chrome-linux/chrome", cache))
+
+	// A standard install beats the Playwright cache; PATH beats both.
+	testing.expect(t, browser_test_touch_at(root, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+	binary, _ = browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, candidates[1])
+	binary, _ = browser_binary_resolve("", platform, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "/usr/bin/chromium")
+
+	binary, problem = browser_binary_resolve(fmt.tprintf("%s/missing", root), platform, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "")
+	testing.expect(t, strings.contains(problem, "browser_binary"), "a missing configured binary is an error, not a fallback")
+}
+
+// REQ-BRW-5c: on Windows the bridge finds Chrome or Edge under %ProgramFiles%,
+// %ProgramFiles(x86)% and %LOCALAPPDATA%, then Playwright's chrome-win build,
+// after PATH and never instead of a configured browser_binary.
+@(test)
+test_browser_binary_resolution_windows :: proc(t: ^testing.T) {
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	defer {
+		_ = os.remove_all(root)
+		delete(root)
+	}
+	pf, pf86, local := fmt.tprintf("%s/pf", root), fmt.tprintf("%s/pf86", root), fmt.tprintf("%s/local", root)
+	platform := Browser_Platform{os = .Windows, home = root, program_files = pf, program_files_x86 = pf86, local_app_data = local}
+	candidates := browser_standard_candidates(platform, context.temp_allocator)
+	want := [?]string{
+		fmt.tprintf("%s/Google/Chrome/Application/chrome.exe", pf),
+		fmt.tprintf("%s/Google/Chrome/Application/chrome.exe", pf86),
+		fmt.tprintf("%s/Google/Chrome/Application/chrome.exe", local),
+		fmt.tprintf("%s/Microsoft/Edge/Application/msedge.exe", pf86),
+		fmt.tprintf("%s/Microsoft/Edge/Application/msedge.exe", pf),
+	}
+	if testing.expect_value(t, len(candidates), len(want)) do for w, i in want do testing.expect_value(t, candidates[i], w)
+	cache := fmt.tprintf("%s/ms-playwright", local)
+	testing.expect_value(t, browser_playwright_cache(platform, context.temp_allocator), cache)
+
+	// An unset environment variable drops its candidates and the cache.
+	only_local := browser_standard_candidates(Browser_Platform{os = .Windows, local_app_data = local}, context.temp_allocator)
+	if testing.expect_value(t, len(only_local), 1) do testing.expect_value(t, only_local[0], want[2])
+	testing.expect_value(t, browser_playwright_cache(Browser_Platform{os = .Windows, home = root}, context.temp_allocator), "")
+
+	testing.expect(t, browser_test_touch_at(cache, "chromium-1100/chrome-win/chrome.exe"))
+	testing.expect(t, browser_test_touch_at(cache, "chromium-1300/chrome-win64/chrome.exe"))
+	binary, problem := browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, fmt.tprintf("%s/chromium-1300/chrome-win64/chrome.exe", cache))
+	testing.expect_value(t, problem, "")
+
+	// Standard installs beat Playwright, in candidate order: Chrome before Edge.
+	testing.expect(t, browser_test_touch_at(pf86, "Microsoft/Edge/Application/msedge.exe"))
+	binary, _ = browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, want[3])
+	testing.expect(t, browser_test_touch_at(local, "Google/Chrome/Application/chrome.exe"))
+	binary, _ = browser_binary_resolve("", platform, browser_test_no_path, context.temp_allocator)
+	testing.expect_value(t, binary, want[2])
+	binary, _ = browser_binary_resolve("", platform, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "/usr/bin/chromium")
+
+	binary, problem = browser_binary_resolve(fmt.tprintf("%s/missing.exe", root), platform, browser_test_path_chromium, context.temp_allocator)
+	testing.expect_value(t, binary, "")
+	testing.expect(t, strings.contains(problem, "browser_binary"), "a missing configured binary is an error, not a fallback")
 }
 
 @(test)

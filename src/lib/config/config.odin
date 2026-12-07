@@ -483,12 +483,26 @@ parse_bool :: proc(value: string) -> bool {
 	return v == "true" || v == "True" || v == "1" || v == "yes"
 }
 
-parse_string :: proc(value: string) -> string {
+// A TOML-style string value. A basic string ("...") drops its quotes and
+// unescapes \\ and \" (other backslash sequences stay as written), so a
+// Windows path written as "C:\\Users\\me" (bridgesvc.default_config_toml)
+// reads back as C:\Users\me. A literal string ('...') drops its quotes and
+// keeps everything inside verbatim. Anything else is returned trimmed. The
+// result is a slice of value unless an escape had to be removed, in which case
+// it is a fresh string in allocator.
+parse_string :: proc(value: string, allocator := context.allocator) -> string {
 	v := strings.trim_space(value)
-	if len(v) >= 2 && v[0] == '"' && v[len(v) - 1] == '"' {
-		return v[1:len(v) - 1]
+	if len(v) < 2 do return v
+	if v[0] == '\'' && v[len(v) - 1] == '\'' do return v[1:len(v) - 1]
+	if v[0] != '"' || v[len(v) - 1] != '"' do return v
+	inner := v[1:len(v) - 1]
+	if strings.index_byte(inner, '\\') < 0 do return inner
+	b := strings.builder_make(0, len(inner), allocator)
+	for i := 0; i < len(inner); i += 1 {
+		if inner[i] == '\\' && i + 1 < len(inner) && (inner[i + 1] == '\\' || inner[i + 1] == '"') do i += 1
+		strings.write_byte(&b, inner[i])
 	}
-	return v
+	return strings.to_string(b)
 }
 
 parse_string_array :: proc(value: string) -> []string {
