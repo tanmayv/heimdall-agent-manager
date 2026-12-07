@@ -21,6 +21,10 @@ import jsonx "odin_test:lib/jsonx"
 // - cause: fine-grained, domain-specific reason (a Bridge_Log_Code name, an fs/vcs
 //          reason such as "path_not_found"); for display and diagnostics.
 // - message: human text, display only. Behaviour never branches on it.
+// - fault_kind / fault_scope (REQ-DET-1): a classified provider fault (auth,
+//          quota, rate limit, ...) and how far it reaches, for Provider Group
+//          failover. Sent only when fault_kind is set; the fault's reason code
+//          travels as cause and its hint as retry_after_ms.
 //
 // Only the top-level "error" object of a frame is read, so an error nested inside a
 // result payload (a batch item) never fails the whole frame.
@@ -177,6 +181,8 @@ Wire_Error :: struct {
 	message:        string,
 	retry_after_ms: i64,
 	scope:          string,
+	fault_kind:     Provider_Fault_Kind,  // .None: not a classified provider fault
+	fault_scope:    Provider_Fault_Scope, // meaningful only when fault_kind is set
 }
 
 // wire_error builds an error whose class defaults to the code's table class.
@@ -190,8 +196,21 @@ wire_error_from_bridge :: proc(cause: Bridge_Log_Code, class: Bridge_Error_Class
 	return Wire_Error{code = bridge_log_code_error_code(cause), class = class, cause = bridge_log_code_name(cause), message = message, retry_after_ms = retry_after_ms, scope = scope}
 }
 
+// wire_error_with_fault attaches a classified provider fault: its kind and
+// scope, its reason code as cause (when err has none) and its retry hint
+// (when err has none).
+wire_error_with_fault :: proc(err: Wire_Error, fault: Provider_Fault) -> Wire_Error {
+	out := err
+	out.fault_kind = fault.kind
+	out.fault_scope = fault.scope
+	if out.cause == "" do out.cause = fault.reason_code
+	if out.retry_after_ms <= 0 && fault.retry_after_ms > 0 do out.retry_after_ms = fault.retry_after_ms
+	return out
+}
+
 // Wire_Error_Json is the marshal-able wire error object (json.marshal), with the same
-// members as write_wire_error: retry_after_ms and scope only when set.
+// members as write_wire_error: retry_after_ms, scope and the fault pair only
+// when set.
 Wire_Error_Json :: struct {
 	code:           string,
 	class:          string,
@@ -199,6 +218,8 @@ Wire_Error_Json :: struct {
 	message:        string,
 	retry_after_ms: Maybe(i64) `json:"retry_after_ms,omitempty"`,
 	scope:          string     `json:"scope,omitempty"`,
+	fault_kind:     string     `json:"fault_kind,omitempty"`,
+	fault_scope:    string     `json:"fault_scope,omitempty"`,
 }
 
 // wire_error_json_value is err as a Wire_Error_Json.
@@ -211,6 +232,10 @@ wire_error_json_value :: proc(err: Wire_Error) -> Wire_Error_Json {
 		scope   = err.scope,
 	}
 	if err.retry_after_ms > 0 do out.retry_after_ms = err.retry_after_ms
+	if err.fault_kind != .None {
+		out.fault_kind = provider_fault_kind_name(err.fault_kind)
+		out.fault_scope = provider_fault_scope_name(err.fault_scope)
+	}
 	return out
 }
 
@@ -231,6 +256,13 @@ write_wire_error :: proc(b: ^strings.Builder, err: Wire_Error) {
 		write_json_string(b, err.scope)
 		strings.write_string(b, "\"")
 	}
+	if err.fault_kind != .None {
+		strings.write_string(b, ",\"fault_kind\":\"")
+		write_json_string(b, provider_fault_kind_name(err.fault_kind))
+		strings.write_string(b, "\",\"fault_scope\":\"")
+		write_json_string(b, provider_fault_scope_name(err.fault_scope))
+		strings.write_string(b, "\"")
+	}
 	strings.write_string(b, "}")
 }
 
@@ -243,7 +275,9 @@ wire_error_json :: proc(err: Wire_Error, allocator := context.allocator) -> stri
 
 // wire_error_parse reads the top-level "error" object of a frame or response body.
 // found is false when there is no error object (or it has no code); an unknown code
-// or class name decodes as Internal_Error / the code's table class. Strings are
+// or class name decodes as Internal_Error / the code's table class; an absent or
+// unknown fault_kind decodes as .None and an unknown fault_scope as .Entry (the
+// narrowest), so an older or newer peer never widens a failover. Strings are
 // allocated with `allocator`.
 wire_error_parse :: proc(body: string, allocator := context.allocator) -> (err: Wire_Error, found: bool) {
 	root, ok := jsonx.parse_body(body, context.temp_allocator)
@@ -263,6 +297,12 @@ wire_error_parse :: proc(body: string, allocator := context.allocator) -> (err: 
 	if s, is_str := obj["cause"].(json.String); is_str do err.cause = strings.clone(s, allocator)
 	if s, is_str := obj["message"].(json.String); is_str do err.message = strings.clone(s, allocator)
 	if s, is_str := obj["scope"].(json.String); is_str do err.scope = strings.clone(s, allocator)
+	if s, is_str := obj["fault_kind"].(json.String); is_str {
+		if kind, kind_ok := provider_fault_kind_parse(s); kind_ok {
+			err.fault_kind = kind
+			if sc, sc_str := obj["fault_scope"].(json.String); sc_str do err.fault_scope, _ = provider_fault_scope_parse(sc)
+		}
+	}
 	#partial switch n in obj["retry_after_ms"] {
 	case json.Integer: err.retry_after_ms = i64(n)
 	case json.Float:   err.retry_after_ms = i64(n)

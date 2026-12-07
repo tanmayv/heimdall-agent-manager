@@ -85,6 +85,11 @@ Provider_Descriptor :: struct {
 	// daemon: PTY launches append --no-daemon when `<binary> --help` lists it
 	// (provider_codex_daemon.odin probes the resolved executable).
 	pty_no_daemon:          bool,
+	// Provider-specific auth/quota detection, tried before the generic
+	// DEFAULT_PTY_FAULT_RULES / DEFAULT_ACP_FAULT_RULES (provider_fault.odin).
+	// Patterns are grounded in real CLI output (probe task_18ef08fe06d561b4,
+	// 2026-12-07) or the catalog's existing startup blocked_patterns.
+	fault_rules:            Provider_Fault_Rules,
 }
 
 // Persistent backing storage (as in acp_provider.odin): descriptors returned by
@@ -104,6 +109,34 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Claude_Control,
 		install_hint = "install Claude Code",
 		auth_guidance = "Run claude /login on the bridge host using the selected provider profile, then restart this instance.",
+		fault_rules = {
+			pty_rules = {
+				// Catalog blocked_patterns (058/086) plus the API-401 hint.
+				{kind = .Auth_Required, scope = .Profile, phase = .Both, reason_code = "claude_auth_required",
+				 patterns = {"Select login method:", "Not logged in. Run claude auth login to authenticate.", "Please run /login"}},
+				// Observed (claude 2.1.337, TUI and -p): "You've hit your weekly
+				// limit · resets 10:30pm (Asia/Kolkata)", footer "Usage limit
+				// reached · ...". The TUI stays alive, so Runtime matters.
+				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "claude_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {
+					"You've hit your weekly limit", "You've hit your session limit", "You've hit your usage limit",
+					"You've hit your limit", "Usage limit reached", "Credit balance is too low",
+				 }},
+			},
+			acp_rules = {
+				// Observed: session/prompt -> -32603 "Internal error: You've hit
+				// your weekly limit · ..." with data.errorKind = "rate_limit".
+				// The weekly/session cap is a quota, not a short throttle.
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"rate_limit"}, message_substrings = {"You've hit your", "Usage limit reached"}},
+				// -p --output-format json: api_error "usage_limit_reached" (429).
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"usage_limit_reached"}},
+			},
+		},
 	},
 	{
 		provider = "codex", display_name = "Codex",
@@ -121,6 +154,28 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		pty_no_daemon = true,
 		install_hint = "install Codex CLI",
 		auth_guidance = "Run codex login on the bridge host using the selected provider profile and its CODEX_HOME, then restart this instance.",
+		fault_rules = {
+			pty_rules = {
+				// Observed (codex-cli 0.174.0, TUI and exec): "■ You’ve hit your
+				// usage limit. Visit ... or try again at Dec 10th, 2026 1:27 PM."
+				// (U+2019, folded by normalization). The TUI stays alive.
+				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "codex_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {"You've hit your usage limit"}},
+				// The ChatGPT login screen of a logged-out CODEX_HOME.
+				{kind = .Auth_Required, scope = .Profile, phase = .Startup, reason_code = "codex_auth_required",
+				 patterns = {"Sign in with ChatGPT"}},
+			},
+			acp_rules = {
+				// Observed (app-server): an "error" notification and the failed
+				// turn/completed carry codexErrorInfo = "usageLimitExceeded".
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"usageLimitExceeded"}},
+				{kind = .Auth_Required, scope = .Profile, reason_code = "codex_auth_required",
+				 error_types = {"unauthorized"}},
+			},
+		},
 	},
 	{
 		provider = "copilot", display_name = "GitHub Copilot",
@@ -132,6 +187,14 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Copilot_Rpc,
 		install_hint = "install GitHub Copilot CLI (npm package @github/copilot)",
 		auth_guidance = "Run copilot login on the bridge host using the selected provider profile and its COPILOT_HOME, or configure the profile's sensitive COPILOT_GITHUB_TOKEN or COPILOT_PROVIDER_* environment rows, then restart this instance.",
+		// Not installed on the probe host: only the catalog's startup
+		// blocked_patterns (080) are known; quota falls to the generic rules.
+		fault_rules = {
+			pty_rules = {
+				{kind = .Auth_Required, scope = .Profile, phase = .Both, reason_code = "copilot_auth_required",
+				 patterns = {"Authorization error. Your credentials may be expired or invalid.", "Run /login to sign in"}},
+			},
+		},
 	},
 	{
 		provider = "antigravity", display_name = "Antigravity",
@@ -155,6 +218,24 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Agy_Models,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
 		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host (works over SSH; Google OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
+		// Not probed. Gemini-backed quota is per model, so RESOURCE_EXHAUSTED
+		// (the Google API status name) is entry-scoped, overriding the
+		// generic profile-wide quota rule; auth falls to the generic rules.
+		fault_rules = {
+			pty_rules = {
+				{kind = .Quota_Exhausted, scope = .Entry, phase = .Both, reason_code = "antigravity_resource_exhausted",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {"RESOURCE_EXHAUSTED"}},
+			},
+			acp_rules = {
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"RESOURCE_EXHAUSTED"}},
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 message_substrings = {"RESOURCE_EXHAUSTED"}},
+			},
+		},
 	},
 	{
 		provider = "pi", display_name = "Pi",
@@ -167,6 +248,19 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Pi_Rpc,
 		install_hint = "install @earendil-works/pi-coding-agent (npm) or via nix",
 		auth_guidance = "set provider key env (e.g. ANTHROPIC_API_KEY) or run pi's OAuth",
+		// No ACP mode. Observed (pi 1.8.0, TUI and -p): "No API key found for
+		// anthropic." + "Use /login to log into a provider ..." (auth), and
+		// "Codex error: The usage limit has been reached" (quota). The TUI
+		// stays alive in both. "OAuth refresh failed for" is from catalog 082.
+		fault_rules = {
+			pty_rules = {
+				{kind = .Auth_Required, scope = .Profile, phase = .Both, reason_code = "pi_auth_required",
+				 patterns = {"No API key found for", "Use /login to log into a provider", "OAuth refresh failed for"}},
+				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "pi_usage_limit",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {"The usage limit has been reached"}},
+			},
+		},
 	},
 	{
 		provider = "kiro", display_name = "Kiro",
@@ -180,6 +274,21 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .ACP,
 		install_hint = "install Kiro CLI (kiro-cli)",
 		auth_guidance = "Run kiro-cli login --use-device-flow on the bridge host using the selected provider profile (its KIRO_HOME and XDG_DATA_HOME), or configure the profile's sensitive KIRO_API_KEY environment row, then restart this instance.",
+		// Observed (kiro-cli 3.3.0): the TUI blocks on "You are not logged
+		// in. Login now? ❯ Yes / No" (never answer it: Enter starts a login);
+		// chat/ACP stderr "Not logged in. Set the KIRO_API_KEY environment
+		// variable or run `kiro-cli login` first."; ACP session/new -> -32000
+		// "Authentication required. Not logged in. ..." (no data).
+		fault_rules = {
+			pty_rules = {
+				{kind = .Auth_Required, scope = .Profile, phase = .Both, reason_code = "kiro_auth_required",
+				 patterns = {"You are not logged in. Login now?", "Not logged in. Set the KIRO_API_KEY"}},
+			},
+			acp_rules = {
+				{kind = .Auth_Required, scope = .Profile, reason_code = "kiro_auth_required",
+				 jsonrpc_codes = {-32000}, message_substrings = {"Authentication required", "Not logged in"}},
+			},
+		},
 	},
 	{
 		provider = "opencode", display_name = "OpenCode",
@@ -193,6 +302,9 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .ACP,
 		install_hint = "install OpenCode (opencode)",
 		auth_guidance = "Run opencode auth login on the bridge host in the selected provider profile, or configure a local backend in OpenCode, then restart this instance.",
+		// Not probed and no catalog blocked_patterns exist: no grounded
+		// provider-specific text, so the generic default rules apply.
+		fault_rules = {},
 	},
 }
 
@@ -344,5 +456,6 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 	for f in d.profile_env_fields do if f.field == "" || f.env == "" || f.label == "" do return false
 	if d.profile_shadow_home && d.config_field != .Home_Path do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
+	if !provider_fault_rules_valid(d.fault_rules) do return false
 	return true
 }

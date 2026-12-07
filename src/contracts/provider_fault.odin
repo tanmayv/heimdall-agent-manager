@@ -1,0 +1,571 @@
+package contracts
+
+import "core:encoding/json"
+import "core:strings"
+import jsonx "odin_test:lib/jsonx"
+
+// Provider faults (REQ-DET-1, REQ-DET-2): one classification of "this provider
+// choice cannot run right now" shared by the PTY host, the ACP runtime and the
+// Hub's failover. Detection is declarative: a provider's own rules
+// (Provider_Descriptor.fault_rules) are tried first, then the generic defaults
+// below, so a provider with no rules still gets baseline auth/quota detection.
+//
+// A fault never carries provider text: reason_code is a fixed rule-owned token
+// (safe as Wire_Error.cause) and retry_after_ms is a number. Raw screen text,
+// error messages and data payloads are only read, never copied out.
+//
+// PTY matching semantics (ham-pty-host's detect.rs mirrors them, T3):
+//   - a pattern is a plain substring, never a regex;
+//   - text and pattern are both normalized: ANSI escapes removed, ASCII
+//     lowercased, U+2018/U+2019 folded to '\'' (codex prints You’ve, claude
+//     You've), whitespace runs (newlines included) collapsed to one space;
+//   - a pattern also matches the normalized text with line breaks removed, so
+//     a word wrapped mid-line still matches.
+
+Provider_Fault_Kind :: enum u8 {
+	None,
+	Auth_Required,     // login or credentials missing/expired: needs the user
+	Quota_Exhausted,   // plan/usage/credit limit reached: wait for the reset
+	Rate_Limited,      // short-term throttle: retry soon
+	Model_Unavailable, // the selected model is unknown or not served
+	Transient,         // provider-side hiccup: retry the same choice
+	Fatal,             // will not succeed on retry
+}
+
+// How far a fault reaches, which decides what failover skips.
+//   Entry:    this (provider, profile, model) only (a per-model quota bucket).
+//   Profile:  every entry of this (provider, profile): one login/account.
+//   Provider: every profile of this provider on the bridge.
+Provider_Fault_Scope :: enum u8 { Entry, Profile, Provider }
+
+// When a PTY rule applies: during the startup probe, while the agent runs, or
+// both. Generic text is risky mid-session (an agent may print "rate limit"
+// while working), so loose generic patterns are Startup only.
+Provider_Fault_Phase :: enum u8 { Startup, Runtime, Both }
+
+Provider_Fault :: struct {
+	kind:           Provider_Fault_Kind,
+	scope:          Provider_Fault_Scope,
+	phase:          Provider_Fault_Phase, // where it was observed (Startup or Runtime)
+	reason_code:    string,               // the matching rule's static token
+	retry_after_ms: i64,                  // parsed hint, else the rule default, else 0
+}
+
+Pty_Fault_Rule :: struct {
+	kind:                Provider_Fault_Kind,
+	scope:               Provider_Fault_Scope,
+	phase:               Provider_Fault_Phase,
+	patterns:            []string, // any one matches (normalized substring)
+	reason_code:         string,
+	default_cooldown_ms: i64,      // retry_after_ms when the text gives none
+}
+
+// An ACP / JSON-RPC rule. Each non-empty criterion must match (AND); within a
+// criterion any value matches (OR). A rule with no criterion never matches.
+Acp_Fault_Rule :: struct {
+	kind:                Provider_Fault_Kind,
+	scope:               Provider_Fault_Scope,
+	jsonrpc_codes:       []int,
+	http_statuses:       []int,    // from error.data (status, httpStatus, statusCode, api_error_status)
+	error_types:         []string, // case-insensitive equality with the error type
+	message_substrings:  []string, // normalized substring of the error message
+	reason_code:         string,
+	default_cooldown_ms: i64,
+}
+
+Provider_Fault_Rules :: struct {
+	pty_rules: []Pty_Fault_Rule,
+	acp_rules: []Acp_Fault_Rule,
+}
+
+// One protocol error as the ACP runtime saw it. error_type and http_status may
+// be left empty/0: match_acp_fault derives them from data_json (the JSON-RPC
+// error's data member, or a notification's error object).
+Acp_Fault_Input :: struct {
+	code:        int,
+	error_type:  string,
+	http_status: int,
+	message:     string,
+	data_json:   string,
+}
+
+PROVIDER_FAULT_SECOND_MS :: i64(1000)
+PROVIDER_FAULT_MINUTE_MS :: 60 * PROVIDER_FAULT_SECOND_MS
+PROVIDER_FAULT_HOUR_MS :: 60 * PROVIDER_FAULT_MINUTE_MS
+PROVIDER_FAULT_DAY_MS :: 24 * PROVIDER_FAULT_HOUR_MS
+
+PROVIDER_FAULT_QUOTA_COOLDOWN_MS :: 15 * PROVIDER_FAULT_MINUTE_MS
+PROVIDER_FAULT_RATE_COOLDOWN_MS :: PROVIDER_FAULT_MINUTE_MS
+PROVIDER_FAULT_MODEL_COOLDOWN_MS :: 10 * PROVIDER_FAULT_MINUTE_MS
+// Upper bound for a parsed retry hint, so a garbled number cannot park an
+// entry for years.
+PROVIDER_FAULT_MAX_RETRY_MS :: 7 * PROVIDER_FAULT_DAY_MS
+
+// Generic PTY defaults, tried after a provider's own rules. All Startup only:
+// at startup the screen is the CLI's, not the agent's conversation.
+DEFAULT_PTY_FAULT_RULES := []Pty_Fault_Rule{
+	{
+		kind = .Auth_Required, scope = .Profile, phase = .Startup, reason_code = "auth_required",
+		patterns = {
+			"not logged in", "please log in", "please login", "login required", "log in to continue",
+			"authentication required", "invalid api key", "no api key found", "api key not found",
+			"unauthorized", "credentials may be expired",
+		},
+	},
+	{
+		kind = .Quota_Exhausted, scope = .Profile, phase = .Startup, reason_code = "quota_exhausted",
+		default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+		patterns = {
+			"quota exceeded", "exceeded your current quota", "insufficient_quota", "usage limit",
+			"credit balance is too low", "out of credits", "resource_exhausted",
+		},
+	},
+	{
+		kind = .Rate_Limited, scope = .Entry, phase = .Startup, reason_code = "rate_limited",
+		default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+		patterns = {"rate limit", "rate-limited", "too many requests"},
+	},
+	{
+		kind = .Model_Unavailable, scope = .Entry, phase = .Startup, reason_code = "model_unavailable",
+		default_cooldown_ms = PROVIDER_FAULT_MODEL_COOLDOWN_MS,
+		patterns = {"model_not_found", "model not found", "model is not available", "unknown model"},
+	},
+}
+
+// Generic ACP defaults, tried after a provider's own rules. Structured signals
+// (error type, HTTP status) come before message text; auth is last because
+// -32000 is ACP's auth_required code and a quota message must win over it.
+DEFAULT_ACP_FAULT_RULES := []Acp_Fault_Rule{
+	{
+		kind = .Model_Unavailable, scope = .Entry, reason_code = "model_unavailable",
+		default_cooldown_ms = PROVIDER_FAULT_MODEL_COOLDOWN_MS,
+		error_types = {"model_not_found", "model_unavailable", "acp_model_unavailable"},
+	},
+	{
+		kind = .Quota_Exhausted, scope = .Profile, reason_code = "quota_exhausted",
+		default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+		error_types = {
+			"insufficient_quota", "quota_exceeded", "usage_limit_reached", "usage_limit_exceeded",
+			"usagelimitexceeded", "resource_exhausted",
+		},
+	},
+	{
+		kind = .Rate_Limited, scope = .Entry, reason_code = "rate_limited",
+		default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+		error_types = {"rate_limit", "rate_limited", "ratelimited", "rate_limit_error", "rate_limit_exceeded", "too_many_requests"},
+	},
+	{
+		kind = .Rate_Limited, scope = .Entry, reason_code = "rate_limited",
+		default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+		http_statuses = {429},
+	},
+	{
+		kind = .Auth_Required, scope = .Profile, reason_code = "auth_required",
+		error_types = {"auth_required", "unauthorized", "unauthenticated", "authentication_error"},
+	},
+	{
+		kind = .Auth_Required, scope = .Profile, reason_code = "auth_required",
+		http_statuses = {401, 403},
+	},
+	{
+		kind = .Model_Unavailable, scope = .Entry, reason_code = "model_unavailable",
+		default_cooldown_ms = PROVIDER_FAULT_MODEL_COOLDOWN_MS,
+		message_substrings = {"model_not_found", "model not found", "model is not available", "unknown model"},
+	},
+	{
+		kind = .Quota_Exhausted, scope = .Profile, reason_code = "quota_exhausted",
+		default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+		message_substrings = {
+			"quota exceeded", "exceeded your current quota", "insufficient_quota", "usage limit",
+			"credit balance is too low", "out of credits", "resource_exhausted", "resource exhausted",
+		},
+	},
+	{
+		kind = .Rate_Limited, scope = .Entry, reason_code = "rate_limited",
+		default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+		message_substrings = {"rate limit", "too many requests"},
+	},
+	{
+		kind = .Auth_Required, scope = .Profile, reason_code = "auth_required",
+		message_substrings = {
+			"not logged in", "authentication required", "unauthorized", "invalid api key", "no api key found",
+		},
+	},
+	{
+		// ACP's standard auth_required code (acp_driver_acp.odin already treats
+		// it as acp_auth_required).
+		kind = .Auth_Required, scope = .Profile, reason_code = "auth_required",
+		jsonrpc_codes = {-32000},
+	},
+}
+
+// ---- names ------------------------------------------------------------------
+
+PROVIDER_FAULT_KIND_NAMES := [Provider_Fault_Kind]string{
+	.None              = "",
+	.Auth_Required     = "auth_required",
+	.Quota_Exhausted   = "quota_exhausted",
+	.Rate_Limited      = "rate_limited",
+	.Model_Unavailable = "model_unavailable",
+	.Transient         = "transient",
+	.Fatal             = "fatal",
+}
+
+PROVIDER_FAULT_SCOPE_NAMES := [Provider_Fault_Scope]string{
+	.Entry    = "entry",
+	.Profile  = "profile",
+	.Provider = "provider",
+}
+
+PROVIDER_FAULT_PHASE_NAMES := [Provider_Fault_Phase]string{
+	.Startup = "startup",
+	.Runtime = "runtime",
+	.Both    = "both",
+}
+
+provider_fault_kind_name :: proc(k: Provider_Fault_Kind) -> string { return PROVIDER_FAULT_KIND_NAMES[k] }
+provider_fault_scope_name :: proc(s: Provider_Fault_Scope) -> string { return PROVIDER_FAULT_SCOPE_NAMES[s] }
+provider_fault_phase_name :: proc(p: Provider_Fault_Phase) -> string { return PROVIDER_FAULT_PHASE_NAMES[p] }
+
+// provider_fault_kind_parse: ok is false for "" or an unknown name (.None).
+provider_fault_kind_parse :: proc(name: string) -> (Provider_Fault_Kind, bool) {
+	if name == "" do return .None, false
+	for n, k in PROVIDER_FAULT_KIND_NAMES do if n == name do return k, true
+	return .None, false
+}
+
+// provider_fault_scope_parse: ok is false for an unknown name (.Entry, the
+// narrowest scope, so an unknown scope never widens a cooldown).
+provider_fault_scope_parse :: proc(name: string) -> (Provider_Fault_Scope, bool) {
+	for n, s in PROVIDER_FAULT_SCOPE_NAMES do if n == name do return s, true
+	return .Entry, false
+}
+
+provider_fault_phase_parse :: proc(name: string) -> (Provider_Fault_Phase, bool) {
+	for n, p in PROVIDER_FAULT_PHASE_NAMES do if n == name do return p, true
+	return .Both, false
+}
+
+// provider_fault_reason_code_valid: a reason code is a short [a-z0-9_] token,
+// so it is safe to log and to send as Wire_Error.cause.
+provider_fault_reason_code_valid :: proc(code: string) -> bool {
+	if code == "" || len(code) > 64 do return false
+	for i in 0 ..< len(code) {
+		c := code[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') do return false
+	}
+	return true
+}
+
+// provider_fault_rules_valid checks a rule set's shape: every rule has a real
+// kind, a valid reason code, a non-negative cooldown and at least one
+// non-empty matcher (PTY: a pattern; ACP: a criterion with no empty strings).
+provider_fault_rules_valid :: proc(rules: Provider_Fault_Rules) -> bool {
+	for r in rules.pty_rules {
+		if r.kind == .None || !provider_fault_reason_code_valid(r.reason_code) || r.default_cooldown_ms < 0 do return false
+		if len(r.patterns) == 0 do return false
+		for p in r.patterns do if strings.trim_space(p) == "" do return false
+	}
+	for r in rules.acp_rules {
+		if r.kind == .None || !provider_fault_reason_code_valid(r.reason_code) || r.default_cooldown_ms < 0 do return false
+		if len(r.jsonrpc_codes) == 0 && len(r.http_statuses) == 0 && len(r.error_types) == 0 && len(r.message_substrings) == 0 do return false
+		for s in r.error_types do if strings.trim_space(s) == "" do return false
+		for s in r.message_substrings do if strings.trim_space(s) == "" do return false
+	}
+	return true
+}
+
+// ---- PTY matching -------------------------------------------------------------
+
+// match_pty_fault classifies screen text observed in `phase` (Startup or
+// Runtime; a child's early-exit tail is classified as Startup). provider_rules
+// are tried in order before DEFAULT_PTY_FAULT_RULES; the first matching rule
+// wins. ok is false when nothing matches.
+match_pty_fault :: proc(provider_rules: []Pty_Fault_Rule, screen: string, phase: Provider_Fault_Phase) -> (fault: Provider_Fault, ok: bool) {
+	if strings.trim_space(screen) == "" do return {}, false
+	text := provider_fault_normalize(screen, context.temp_allocator)
+	joined := provider_fault_normalize(screen, context.temp_allocator, join_lines = true)
+	if rule, hit := pty_rules_first_match(provider_rules, text, joined, phase); hit do return pty_rule_fault(rule, text, phase), true
+	if rule, hit := pty_rules_first_match(DEFAULT_PTY_FAULT_RULES, text, joined, phase); hit do return pty_rule_fault(rule, text, phase), true
+	return {}, false
+}
+
+// provider_match_pty_fault runs match_pty_fault with a provider's registered
+// rules (none for an unknown provider: the generic defaults still apply).
+provider_match_pty_fault :: proc(provider: string, screen: string, phase: Provider_Fault_Phase) -> (Provider_Fault, bool) {
+	d, _ := provider_descriptor(provider)
+	return match_pty_fault(d.fault_rules.pty_rules, screen, phase)
+}
+
+@(private = "file")
+pty_rule_applies :: proc(rule: Pty_Fault_Rule, phase: Provider_Fault_Phase) -> bool {
+	return phase == .Both || rule.phase == .Both || rule.phase == phase
+}
+
+@(private = "file")
+pty_rules_first_match :: proc(rules: []Pty_Fault_Rule, text, joined: string, phase: Provider_Fault_Phase) -> (Pty_Fault_Rule, bool) {
+	for rule in rules {
+		if rule.kind == .None || !pty_rule_applies(rule, phase) do continue
+		for p in rule.patterns {
+			np := provider_fault_normalize(p, context.temp_allocator)
+			if np == "" do continue
+			if strings.contains(text, np) || strings.contains(joined, np) do return rule, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Provider_Fault_Phase) -> Provider_Fault {
+	retry, has_retry := provider_fault_retry_after_from_text(normalized_text)
+	if !has_retry do retry = rule.default_cooldown_ms
+	observed := phase if phase != .Both else rule.phase
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = observed, reason_code = rule.reason_code, retry_after_ms = retry}
+}
+
+// ---- ACP matching -------------------------------------------------------------
+
+// match_acp_fault classifies one ACP / JSON-RPC error observed in `phase`
+// (session setup = Startup, a prompt turn = Runtime). provider_rules are tried
+// before DEFAULT_ACP_FAULT_RULES; the first matching rule wins. A retry hint
+// in data_json (retry_after_ms / retryAfterMs in ms, retry_after / retryAfter /
+// retryAfterSeconds in seconds) or in the message text overrides the rule's
+// default cooldown.
+match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input, phase: Provider_Fault_Phase) -> (fault: Provider_Fault, ok: bool) {
+	in_ := input
+	data := acp_fault_data_parse(input.data_json)
+	if in_.error_type == "" do in_.error_type = data.error_type
+	if in_.http_status == 0 do in_.http_status = data.http_status
+	message := provider_fault_normalize(input.message, context.temp_allocator)
+
+	rule, hit := acp_rules_first_match(provider_rules, in_, message)
+	if !hit do rule, hit = acp_rules_first_match(DEFAULT_ACP_FAULT_RULES, in_, message)
+	if !hit do return {}, false
+
+	retry := data.retry_after_ms
+	if retry <= 0 {
+		if r, has := provider_fault_retry_after_from_text(message); has do retry = r
+	}
+	if retry <= 0 do retry = rule.default_cooldown_ms
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = phase, reason_code = rule.reason_code, retry_after_ms = retry}, true
+}
+
+// provider_match_acp_fault runs match_acp_fault with a provider's registered
+// rules (none for an unknown provider: the generic defaults still apply).
+provider_match_acp_fault :: proc(provider: string, input: Acp_Fault_Input, phase: Provider_Fault_Phase) -> (Provider_Fault, bool) {
+	d, _ := provider_descriptor(provider)
+	return match_acp_fault(d.fault_rules.acp_rules, input, phase)
+}
+
+@(private = "file")
+acp_rules_first_match :: proc(rules: []Acp_Fault_Rule, input: Acp_Fault_Input, normalized_message: string) -> (Acp_Fault_Rule, bool) {
+	for rule in rules {
+		if rule.kind == .None do continue
+		if len(rule.jsonrpc_codes) == 0 && len(rule.http_statuses) == 0 && len(rule.error_types) == 0 && len(rule.message_substrings) == 0 do continue
+		if len(rule.jsonrpc_codes) > 0 && !int_in(rule.jsonrpc_codes, input.code) do continue
+		if len(rule.http_statuses) > 0 && !int_in(rule.http_statuses, input.http_status) do continue
+		if len(rule.error_types) > 0 {
+			found := false
+			for t in rule.error_types do if input.error_type != "" && strings.equal_fold(t, input.error_type) { found = true; break }
+			if !found do continue
+		}
+		if len(rule.message_substrings) > 0 {
+			found := false
+			for s in rule.message_substrings {
+				ns := provider_fault_normalize(s, context.temp_allocator)
+				if ns != "" && strings.contains(normalized_message, ns) { found = true; break }
+			}
+			if !found do continue
+		}
+		return rule, true
+	}
+	return {}, false
+}
+
+@(private = "file")
+int_in :: proc(values: []int, v: int) -> bool {
+	for x in values do if x == v do return true
+	return false
+}
+
+// What match_acp_fault reads from an error's data payload. error_type is
+// allocated with the temp allocator.
+@(private = "file")
+Acp_Fault_Data :: struct {
+	error_type:     string,
+	http_status:    int,
+	retry_after_ms: i64,
+}
+
+// acp_fault_data_parse reads the structured fields providers are seen to send:
+// claude-agent-acp data.errorKind ("rate_limit"), codex app-server
+// codexErrorInfo ("usageLimitExceeded", or an object keyed by the variant),
+// and the common type / code / status / retry-after members. It looks at the
+// top level and one nested "error" object.
+@(private = "file")
+acp_fault_data_parse :: proc(data_json: string) -> (out: Acp_Fault_Data) {
+	if strings.trim_space(data_json) == "" do return
+	root, ok := jsonx.parse_body(data_json, context.temp_allocator)
+	if !ok do return
+	obj, is_obj := root.(json.Object)
+	if !is_obj do return
+	acp_fault_data_read(obj, &out)
+	if nested, has := obj["error"].(json.Object); has do acp_fault_data_read(nested, &out)
+	return
+}
+
+@(private = "file")
+acp_fault_data_read :: proc(obj: json.Object, out: ^Acp_Fault_Data) {
+	type_keys := [?]string{"errorKind", "codexErrorInfo", "error_type", "errorType", "type", "code"}
+	status_keys := [?]string{"status", "httpStatus", "statusCode", "httpStatusCode", "api_error_status"}
+	ms_keys := [?]string{"retry_after_ms", "retryAfterMs"}
+	sec_keys := [?]string{"retry_after", "retryAfter", "retryAfterSeconds", "retry_after_seconds"}
+	for key in type_keys {
+		if out.error_type != "" do break
+		#partial switch v in obj[key] {
+		case json.String:
+			out.error_type = v
+		case json.Object:
+			// codexErrorInfo variants with a payload: {"httpConnectionFailed": {...}}
+			for k in v { out.error_type = k; break }
+		}
+	}
+	for key in status_keys {
+		if out.http_status != 0 do break
+		if n, has := json_number_i64(obj[key]); has && n >= 100 && n <= 599 do out.http_status = int(n)
+	}
+	for key in ms_keys {
+		if out.retry_after_ms > 0 do break
+		if n, has := json_number_i64(obj[key]); has && n > 0 do out.retry_after_ms = min(n, PROVIDER_FAULT_MAX_RETRY_MS)
+	}
+	for key in sec_keys {
+		if out.retry_after_ms > 0 do break
+		if n, has := json_number_i64(obj[key]); has && n > 0 {
+			out.retry_after_ms = min(n, PROVIDER_FAULT_MAX_RETRY_MS / PROVIDER_FAULT_SECOND_MS) * PROVIDER_FAULT_SECOND_MS
+		}
+	}
+}
+
+@(private = "file")
+json_number_i64 :: proc(v: json.Value) -> (i64, bool) {
+	#partial switch n in v {
+	case json.Integer: return i64(n), true
+	case json.Float:   return i64(n), true
+	}
+	return 0, false
+}
+
+// ---- text helpers -------------------------------------------------------------
+
+// provider_fault_normalize lowercases ASCII, removes ANSI escape sequences
+// (CSI and OSC), folds U+2018/U+2019 to '\'' and collapses whitespace runs to
+// one space (join_lines: line breaks are removed instead, rejoining a word the
+// terminal wrapped). The result is trimmed.
+provider_fault_normalize :: proc(text: string, allocator := context.temp_allocator, join_lines := false) -> string {
+	b := strings.builder_make(0, len(text), allocator)
+	pending_space := false
+	i := 0
+	for i < len(text) {
+		c := text[i]
+		if c == 0x1b {
+			i = ansi_escape_end(text, i)
+			continue
+		}
+		if join_lines && (c == '\n' || c == '\r') { i += 1; continue }
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			pending_space = strings.builder_len(b) > 0
+			i += 1
+			continue
+		}
+		// U+2018 / U+2019 are E2 80 98 / E2 80 99 in UTF-8.
+		out_byte := c
+		width := 1
+		if c == 0xe2 && i + 2 < len(text) && text[i + 1] == 0x80 && (text[i + 2] == 0x98 || text[i + 2] == 0x99) {
+			out_byte = '\''
+			width = 3
+		} else if c >= 'A' && c <= 'Z' {
+			out_byte = c + ('a' - 'A')
+		}
+		if pending_space { strings.write_byte(&b, ' '); pending_space = false }
+		strings.write_byte(&b, out_byte)
+		i += width
+	}
+	return strings.to_string(b)
+}
+
+// ansi_escape_end returns the index just past the escape sequence at text[i]
+// (an ESC): CSI "ESC [ ... final" and OSC "ESC ] ... BEL | ESC \"; any other
+// escape is ESC plus one byte.
+@(private = "file")
+ansi_escape_end :: proc(text: string, i: int) -> int {
+	j := i + 1
+	if j >= len(text) do return j
+	switch text[j] {
+	case '[':
+		j += 1
+		for j < len(text) {
+			c := text[j]
+			j += 1
+			if c >= 0x40 && c <= 0x7e do break
+		}
+		return j
+	case ']':
+		j += 1
+		for j < len(text) {
+			if text[j] == 0x07 do return j + 1
+			if text[j] == 0x1b && j + 1 < len(text) && text[j + 1] == '\\' do return j + 2
+			j += 1
+		}
+		return j
+	}
+	return j + 1
+}
+
+// provider_fault_retry_after_from_text finds a relative retry hint in
+// normalized text ("retry after 30s", "try again in 5 minutes", "resets in
+// 2h", "retry-after: 120"). Absolute times ("resets 10:30pm", "try again at
+// Dec 10th") are not parsed: they need the provider's clock and timezone, so
+// the rule's default cooldown applies. A bare number means seconds (the HTTP
+// Retry-After convention). Capped at PROVIDER_FAULT_MAX_RETRY_MS.
+provider_fault_retry_after_from_text :: proc(normalized: string) -> (ms: i64, ok: bool) {
+	keys := [?]string{"retry after", "retry-after:", "retry-after", "retry in", "try again in", "resets in", "reset in", "wait"}
+	for key in keys {
+		rest := normalized
+		for {
+			at := strings.index(rest, key)
+			if at < 0 do break
+			rest = rest[at + len(key):]
+			if v, has := parse_duration_prefix(rest); has do return min(v, PROVIDER_FAULT_MAX_RETRY_MS), true
+		}
+	}
+	return 0, false
+}
+
+// parse_duration_prefix reads "<spaces><digits><spaces?><unit?>" from the start
+// of s. Units: ms, s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s);
+// none = seconds.
+@(private = "file")
+parse_duration_prefix :: proc(s: string) -> (i64, bool) {
+	i := 0
+	for i < len(s) && s[i] == ' ' do i += 1
+	start := i
+	n: i64 = 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' && i - start < 9 {
+		n = n * 10 + i64(s[i] - '0')
+		i += 1
+	}
+	if i == start || n <= 0 do return 0, false
+	if i < len(s) && s[i] >= '0' && s[i] <= '9' do return 0, false // more than 9 digits
+	for i < len(s) && s[i] == ' ' do i += 1
+	u := i
+	for i < len(s) && s[i] >= 'a' && s[i] <= 'z' do i += 1
+	unit := s[u:i]
+	switch unit {
+	case "ms", "msec", "millisecond", "milliseconds":        return n, true
+	case "", "s", "sec", "secs", "second", "seconds":        return n * PROVIDER_FAULT_SECOND_MS, true
+	case "m", "min", "mins", "minute", "minutes":            return n * PROVIDER_FAULT_MINUTE_MS, true
+	case "h", "hr", "hrs", "hour", "hours":                  return n * PROVIDER_FAULT_HOUR_MS, true
+	case "d", "day", "days":                                 return n * PROVIDER_FAULT_DAY_MS, true
+	}
+	return 0, false
+}

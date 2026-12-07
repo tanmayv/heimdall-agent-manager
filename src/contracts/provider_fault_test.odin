@@ -1,0 +1,262 @@
+package contracts
+
+import "core:testing"
+
+// Real outputs captured by probe task_18ef08fe06d561b4 (2026-12-07, sanitized).
+@(private = "file") CLAUDE_QUOTA_TUI :: "  \x1b[31m⎿  You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)\x1b[0m\n⚠ Usage limit reached · limit resets 10:30pm   Continuing automatically at 10:30pm · Esc to cancel"
+@(private = "file") CODEX_QUOTA_TUI :: "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 1:27 PM."
+@(private = "file") KIRO_AUTH_TUI :: "You are not logged in. Login now?\n❯ Yes\n  No"
+@(private = "file") PI_QUOTA_TUI :: "Error: Codex error: The usage limit has been reached\nIf this looks like a pi bug, use /bug to send a report to the developers."
+@(private = "file") PI_AUTH_TUI :: "Error: No API key found for anthropic.\nUse /login to log into a provider via OAuth or API key."
+
+@(test)
+test_provider_fault_names_round_trip :: proc(t: ^testing.T) {
+	for name, k in PROVIDER_FAULT_KIND_NAMES {
+		got, ok := provider_fault_kind_parse(name)
+		if k == .None {
+			testing.expect(t, !ok)
+			continue
+		}
+		testing.expectf(t, ok && got == k, "%s -> %v", name, got)
+	}
+	for name, s in PROVIDER_FAULT_SCOPE_NAMES {
+		got, ok := provider_fault_scope_parse(name)
+		testing.expect(t, ok && got == s)
+	}
+	for name, p in PROVIDER_FAULT_PHASE_NAMES {
+		got, ok := provider_fault_phase_parse(name)
+		testing.expect(t, ok && got == p)
+	}
+	k, ok := provider_fault_kind_parse("from_the_future")
+	testing.expect(t, !ok && k == .None)
+	s, sok := provider_fault_scope_parse("galaxy")
+	testing.expect(t, !sok && s == .Entry)
+}
+
+@(test)
+test_default_and_registered_fault_rules_are_valid :: proc(t: ^testing.T) {
+	testing.expect(t, provider_fault_rules_valid({pty_rules = DEFAULT_PTY_FAULT_RULES, acp_rules = DEFAULT_ACP_FAULT_RULES}))
+	for d in provider_descriptors() {
+		testing.expectf(t, provider_fault_rules_valid(d.fault_rules), "%s fault_rules invalid", d.provider)
+	}
+	// Loose generic text must not fire mid-session.
+	for r in DEFAULT_PTY_FAULT_RULES do testing.expect_value(t, r.phase, Provider_Fault_Phase.Startup)
+
+	testing.expect(t, !provider_fault_rules_valid({pty_rules = {{kind = .Auth_Required, reason_code = "x"}}}))                      // no pattern
+	testing.expect(t, !provider_fault_rules_valid({pty_rules = {{kind = .None, reason_code = "x", patterns = {"a"}}}}))             // no kind
+	testing.expect(t, !provider_fault_rules_valid({pty_rules = {{kind = .Fatal, reason_code = "Bad Code", patterns = {"a"}}}}))     // reason code
+	testing.expect(t, !provider_fault_rules_valid({acp_rules = {{kind = .Fatal, reason_code = "x"}}}))                              // no criterion
+	testing.expect(t, !provider_fault_rules_valid({acp_rules = {{kind = .Fatal, reason_code = "x", error_types = {" "}}}}))         // blank type
+}
+
+@(test)
+test_provider_fault_normalize :: proc(t: ^testing.T) {
+	testing.expect_value(t, provider_fault_normalize("  \x1b[1;31mYou’ve\x1b[0m   HIT\n\tyour  \x1b]0;title\x07Limit  "), "you've hit your limit")
+	testing.expect_value(t, provider_fault_normalize("usa\nge limit", join_lines = true), "usage limit")
+	testing.expect_value(t, provider_fault_normalize("‘Quoted’ ⎿ ❯"), "'quoted' ⎿ ❯") // other UTF-8 is kept
+	testing.expect_value(t, provider_fault_normalize(""), "")
+}
+
+@(test)
+test_match_pty_fault_observed_provider_outputs :: proc(t: ^testing.T) {
+	Case :: struct {
+		provider, screen: string,
+		phase:            Provider_Fault_Phase,
+		kind:             Provider_Fault_Kind,
+		scope:            Provider_Fault_Scope,
+		reason:           string,
+	}
+	cases := []Case{
+		{"claude", CLAUDE_QUOTA_TUI, .Runtime, .Quota_Exhausted, .Profile, "claude_usage_limit"},
+		{"claude", "Select login method:\n 1. Claude account", .Startup, .Auth_Required, .Profile, "claude_auth_required"},
+		{"codex", CODEX_QUOTA_TUI, .Runtime, .Quota_Exhausted, .Profile, "codex_usage_limit"},
+		{"kiro", KIRO_AUTH_TUI, .Startup, .Auth_Required, .Profile, "kiro_auth_required"},
+		{"pi", PI_QUOTA_TUI, .Runtime, .Quota_Exhausted, .Profile, "pi_usage_limit"},
+		{"pi", PI_AUTH_TUI, .Runtime, .Auth_Required, .Profile, "pi_auth_required"},
+		{"copilot", "Authorization error. Your credentials may be expired or invalid.", .Startup, .Auth_Required, .Profile, "copilot_auth_required"},
+		{"antigravity", "Error 429: RESOURCE_EXHAUSTED for model gemini-3-pro", .Runtime, .Quota_Exhausted, .Entry, "antigravity_resource_exhausted"},
+	}
+	for c in cases {
+		f, ok := provider_match_pty_fault(c.provider, c.screen, c.phase)
+		testing.expectf(t, ok, "%s: no fault", c.provider)
+		testing.expectf(t, f.kind == c.kind && f.scope == c.scope && f.reason_code == c.reason, "%s: got %v", c.provider, f)
+		testing.expectf(t, f.phase == c.phase, "%s: phase %v", c.provider, f.phase)
+	}
+	// Absolute reset times are not parsed: the rule's default cooldown applies.
+	f, _ := provider_match_pty_fault("claude", CLAUDE_QUOTA_TUI, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	// Auth has no default cooldown (cleared by login, not time).
+	f, _ = provider_match_pty_fault("kiro", KIRO_AUTH_TUI, .Startup)
+	testing.expect_value(t, f.retry_after_ms, i64(0))
+}
+
+@(test)
+test_match_pty_fault_provider_rules_before_generic :: proc(t: ^testing.T) {
+	// "usage limit" is also a generic Startup quota pattern; the provider rule wins.
+	f, ok := provider_match_pty_fault("codex", CODEX_QUOTA_TUI, .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "codex_usage_limit")
+	// Without provider rules the same text falls to the generic default.
+	f, ok = match_pty_fault(nil, CODEX_QUOTA_TUI, .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "quota_exhausted")
+	testing.expect_value(t, f.scope, Provider_Fault_Scope.Profile)
+	// An unknown (catalog-only) provider gets the generic defaults too.
+	f, ok = provider_match_pty_fault("future-cli", "Error: Not logged in", .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Auth_Required)
+	testing.expect_value(t, f.reason_code, "auth_required")
+	// The first matching provider rule wins, in declaration order.
+	rules := []Pty_Fault_Rule{
+		{kind = .Rate_Limited, scope = .Entry, phase = .Both, reason_code = "first", patterns = {"slow down"}},
+		{kind = .Quota_Exhausted, scope = .Provider, phase = .Both, reason_code = "second", patterns = {"slow down"}},
+	}
+	f, ok = match_pty_fault(rules, "please SLOW   down", .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "first")
+}
+
+@(test)
+test_match_pty_fault_phases :: proc(t: ^testing.T) {
+	// Generic patterns are Startup only: an agent writing about rate limits
+	// mid-session is not a fault.
+	_, ok := match_pty_fault(nil, "I added retry handling for the rate limit and unauthorized cases.", .Runtime)
+	testing.expect(t, !ok)
+	f, hit := match_pty_fault(nil, "Error: rate limit exceeded", .Startup)
+	testing.expect(t, hit)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Rate_Limited)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_RATE_COOLDOWN_MS)
+
+	startup_only := []Pty_Fault_Rule{{kind = .Auth_Required, phase = .Startup, reason_code = "s", patterns = {"sign in"}}}
+	runtime_only := []Pty_Fault_Rule{{kind = .Auth_Required, phase = .Runtime, reason_code = "r", patterns = {"sign in"}}}
+	_, ok = match_pty_fault(startup_only, "Sign in", .Runtime)
+	testing.expect(t, !ok)
+	f, ok = match_pty_fault(runtime_only, "Sign in", .Runtime)
+	testing.expect(t, ok && f.reason_code == "r")
+	_, ok = match_pty_fault(runtime_only, "Sign in", .Startup)
+	testing.expect(t, !ok)
+	_, ok = match_pty_fault(nil, "   \n  ", .Startup)
+	testing.expect(t, !ok)
+	// A wrapped word still matches.
+	f, ok = match_pty_fault(nil, "quota exce\neded for project", .Startup)
+	testing.expect(t, ok && f.kind == .Quota_Exhausted)
+}
+
+@(test)
+test_provider_fault_retry_after_from_text :: proc(t: ^testing.T) {
+	Case :: struct { text: string, ms: i64, ok: bool }
+	cases := []Case{
+		{"rate limited. retry after 30s", 30 * PROVIDER_FAULT_SECOND_MS, true},
+		{"please try again in 5 minutes.", 5 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"limit resets in 2h", 2 * PROVIDER_FAULT_HOUR_MS, true},
+		{"retry-after: 120", 120 * PROVIDER_FAULT_SECOND_MS, true},
+		{"retry in 1500ms", 1500, true},
+		{"wait 3 days", 3 * PROVIDER_FAULT_DAY_MS, true},
+		{"try again in 400 days", PROVIDER_FAULT_MAX_RETRY_MS, true},
+		{"resets 10:30pm (asia/kolkata)", 0, false},
+		{"try again at dec 10th, 2026 1:27 pm", 0, false},
+		{"retry after 1234567890123 seconds", 0, false},
+		{"retry after soon", 0, false},
+		{"try again in 5 fortnights", 0, false},
+	}
+	for c in cases {
+		ms, ok := provider_fault_retry_after_from_text(c.text)
+		testing.expectf(t, ok == c.ok && ms == c.ms, "%q: got %d,%v", c.text, ms, ok)
+	}
+	f, _ := match_pty_fault(nil, "Too many requests. Retry after 45 seconds.", .Startup)
+	testing.expect_value(t, f.retry_after_ms, 45 * PROVIDER_FAULT_SECOND_MS)
+}
+
+@(test)
+test_match_acp_fault_observed_provider_errors :: proc(t: ^testing.T) {
+	// claude-agent-acp session/prompt error.
+	claude := Acp_Fault_Input{
+		code = -32603, message = "Internal error: You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)",
+		data_json = `{"errorKind":"rate_limit"}`,
+	}
+	f, ok := provider_match_acp_fault("claude", claude, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Quota_Exhausted)
+	testing.expect_value(t, f.scope, Provider_Fault_Scope.Profile)
+	testing.expect_value(t, f.reason_code, "claude_usage_limit")
+	testing.expect_value(t, f.phase, Provider_Fault_Phase.Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	// Generic fallback reads the same errorKind as a short rate limit.
+	f, ok = match_acp_fault(nil, claude, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Rate_Limited)
+
+	// codex app-server error notification (error object passed as data).
+	codex := Acp_Fault_Input{
+		message = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage ...",
+		data_json = `{"error":{"message":"…","codexErrorInfo":"usageLimitExceeded","additionalDetails":null},"willRetry":false}`,
+	}
+	f, ok = provider_match_acp_fault("codex", codex, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "codex_usage_limit")
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Quota_Exhausted)
+	// codexErrorInfo variant carrying a payload object.
+	f, ok = provider_match_acp_fault("codex", {data_json = `{"codexErrorInfo":{"unauthorized":{"status":401}}}`}, .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "codex_auth_required")
+
+	// kiro session/new: -32000 with no data.
+	kiro := Acp_Fault_Input{code = -32000, message = "Authentication required. Not logged in. Set the KIRO_API_KEY environment variable or run `kiro-cli login` first. Then reconnect to start the Kiro agent."}
+	f, ok = provider_match_acp_fault("kiro", kiro, .Startup)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.reason_code, "kiro_auth_required")
+	testing.expect_value(t, f.kind, Provider_Fault_Kind.Auth_Required)
+	testing.expect_value(t, f.retry_after_ms, i64(0))
+	// An unknown provider's -32000 still reads as auth via the generic rules.
+	f, ok = provider_match_acp_fault("future-cli", {code = -32000, message = "boom"}, .Startup)
+	testing.expect(t, ok && f.kind == .Auth_Required && f.reason_code == "auth_required")
+}
+
+@(test)
+test_match_acp_fault_generic_rules :: proc(t: ^testing.T) {
+	Case :: struct { input: Acp_Fault_Input, kind: Provider_Fault_Kind, ok: bool }
+	cases := []Case{
+		{{code = -32603, data_json = `{"status":429}`}, .Rate_Limited, true},
+		{{code = -32603, http_status = 401}, .Auth_Required, true},
+		{{code = -32603, error_type = "insufficient_quota"}, .Quota_Exhausted, true},
+		{{code = -32602, error_type = "MODEL_NOT_FOUND"}, .Model_Unavailable, true},
+		{{code = -32603, message = "The model `x` is not available"}, .None, false},
+		{{code = -32603, message = "Model not found: gpt-9"}, .Model_Unavailable, true},
+		// A quota message beats -32000's auth meaning.
+		{{code = -32000, message = "You exceeded your current quota"}, .Quota_Exhausted, true},
+		{{code = -32603, message = "unexpected EOF"}, .None, false},
+		{{code = -32603, data_json = "not json"}, .None, false},
+	}
+	for c in cases {
+		f, ok := match_acp_fault(nil, c.input, .Runtime)
+		testing.expectf(t, ok == c.ok && f.kind == c.kind, "%v: got %v %v", c.input, f.kind, ok)
+	}
+}
+
+@(test)
+test_match_acp_fault_retry_after :: proc(t: ^testing.T) {
+	f, ok := match_acp_fault(nil, {code = -32603, data_json = `{"errorKind":"rate_limit","retryAfter":12}`}, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.retry_after_ms, 12 * PROVIDER_FAULT_SECOND_MS)
+	f, _ = match_acp_fault(nil, {code = -32603, data_json = `{"error":{"type":"rate_limit_error","retry_after_ms":2500}}`}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, i64(2500))
+	f, _ = match_acp_fault(nil, {code = -32603, message = "Rate limit reached, try again in 20s"}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, 20 * PROVIDER_FAULT_SECOND_MS)
+	f, _ = match_acp_fault(nil, {code = -32603, error_type = "rate_limit"}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_RATE_COOLDOWN_MS)
+	f, _ = match_acp_fault(nil, {code = -32603, data_json = `{"errorKind":"rate_limit","retryAfter":999999999}`}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+}
+
+@(test)
+test_match_acp_fault_rule_criteria_are_anded :: proc(t: ^testing.T) {
+	rules := []Acp_Fault_Rule{
+		{kind = .Fatal, scope = .Provider, reason_code = "both", jsonrpc_codes = {-32001}, message_substrings = {"banned"}},
+	}
+	f, ok := match_acp_fault(rules, {code = -32001, message = "Account BANNED"}, .Startup)
+	testing.expect(t, ok && f.reason_code == "both" && f.scope == .Provider)
+	_, ok = match_acp_fault(rules, {code = -32001, message = "other"}, .Startup)
+	testing.expect(t, !ok)
+	_, ok = match_acp_fault(rules, {code = -32002, message = "banned"}, .Startup)
+	testing.expect(t, !ok)
+}

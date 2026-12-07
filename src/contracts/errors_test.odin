@@ -84,3 +84,51 @@ test_plan_limit_error_contract :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, code, Error_Code.Plan_Limit_Reached)
 }
+
+@(test)
+test_wire_error_fault_round_trip :: proc(t: ^testing.T) {
+	fault := Provider_Fault{kind = .Quota_Exhausted, scope = .Profile, phase = .Runtime, reason_code = "claude_usage_limit", retry_after_ms = 900_000}
+	w := wire_error_with_fault(wire_error(.Provider_Unavailable, message = "usage limit"), fault)
+	testing.expect_value(t, w.cause, "claude_usage_limit")
+	testing.expect_value(t, w.retry_after_ms, i64(900_000))
+	text := wire_error_json(w, context.temp_allocator)
+	testing.expect(t, strings.contains(text, `"fault_kind":"quota_exhausted","fault_scope":"profile"`))
+	got, found := wire_error_parse(strings.concatenate({`{"error":`, text, "}"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, got.fault_kind, Provider_Fault_Kind.Quota_Exhausted)
+	testing.expect_value(t, got.fault_scope, Provider_Fault_Scope.Profile)
+	testing.expect_value(t, got.cause, "claude_usage_limit")
+	testing.expect_value(t, got.retry_after_ms, i64(900_000))
+
+	// An existing cause and retry hint are kept.
+	kept := wire_error_with_fault(wire_error(.Provider_Unavailable, cause = "provider_not_logged_in", retry_after_ms = 5), fault)
+	testing.expect_value(t, kept.cause, "provider_not_logged_in")
+	testing.expect_value(t, kept.retry_after_ms, i64(5))
+}
+
+@(test)
+test_wire_error_fault_fields_are_backward_compatible :: proc(t: ^testing.T) {
+	// No fault: the object is byte-for-byte the pre-fault shape.
+	plain := wire_error(.Bridge_Busy, cause = "pty_host_unreachable", message = "m")
+	testing.expect_value(t, wire_error_json(plain, context.temp_allocator), `{"code":"bridge_busy","class":"retriable","cause":"pty_host_unreachable","message":"m"}`)
+	// An old peer's object (no fault members) parses with no fault.
+	got, found := wire_error_parse(`{"error":{"code":"provider_unavailable","class":"recoverable","cause":"provider_not_logged_in","message":"x"}}`, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, got.fault_kind, Provider_Fault_Kind.None)
+	testing.expect_value(t, got.fault_scope, Provider_Fault_Scope.Entry)
+	// A newer peer's unknown kind is ignored; an unknown scope narrows to entry.
+	got, _ = wire_error_parse(`{"error":{"code":"provider_unavailable","fault_kind":"cosmic_ray","fault_scope":"provider"}}`, context.temp_allocator)
+	testing.expect_value(t, got.fault_kind, Provider_Fault_Kind.None)
+	testing.expect_value(t, got.fault_scope, Provider_Fault_Scope.Entry)
+	got, _ = wire_error_parse(`{"error":{"code":"rate_limited","fault_kind":"rate_limited","fault_scope":"galaxy"}}`, context.temp_allocator)
+	testing.expect_value(t, got.fault_kind, Provider_Fault_Kind.Rate_Limited)
+	testing.expect_value(t, got.fault_scope, Provider_Fault_Scope.Entry)
+	// The marshal-able shape carries the same members, only when set.
+	v := wire_error_json_value(wire_error_with_fault(plain, {kind = .Auth_Required, scope = .Provider, reason_code = "auth_required"}))
+	testing.expect_value(t, v.fault_kind, "auth_required")
+	testing.expect_value(t, v.fault_scope, "provider")
+	testing.expect_value(t, v.cause, "pty_host_unreachable")
+	empty := wire_error_json_value(plain)
+	testing.expect_value(t, empty.fault_kind, "")
+	testing.expect_value(t, empty.fault_scope, "")
+}
