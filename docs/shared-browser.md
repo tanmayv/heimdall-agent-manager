@@ -108,6 +108,69 @@ and, outside a service manager that stops the bridge's whole process group,
 after the bridge stops; agents share it. Launches are serialized, so two
 first opens do not start two browsers.
 
+### Enabling the shared browser (Linux, macOS, Windows)
+
+When opening a page, or switching a desktop view back to the stream, fails
+with `browser_unavailable` ("The shared browser is not available on this
+bridge."), the Browser tab shows these steps inline. It starts on the
+bridge's own OS (`machine_os` from `GET /api/v1/browser/bridges`; Linux when
+the Hub does not report one) and offers the other two as tabs. The steps
+come from `src/ui/components/browser/browserSetupGuide.ts`; keep the two in
+step.
+
+1. **Install a Chromium-based browser** the bridge can find (see Binary order
+   above).
+2. **Or point the bridge at an installed browser** with `browser_binary`
+   under `[bridge]` in the bridge's `config.toml`. A bridge installed as a
+   service reads the file in its own service directory (`<service>` is its
+   name); a bridge you run by hand reads the user config.
+3. **Restart the bridge** so it rereads the file:
+
+   ```sh
+   ham-bridge service restart
+   ```
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Install | `sudo apt install chromium` (Debian, Ubuntu), `sudo dnf install chromium` (Fedora), `nix profile install nixpkgs#chromium` (NixOS), or `npx playwright install chromium` (to `~/.cache/ms-playwright`) | `brew install --cask google-chrome` or `brew install --cask chromium` | `winget install Google.Chrome` or `winget install Microsoft.Edge` |
+| Service config | `~/.config/heimdall/bridges/<service>/config.toml` | `~/.config/heimdall/bridges/<service>/config.toml` | `%APPDATA%\heimdall\bridges\<service>\config.toml` |
+| Manual config | `~/.config/heimdall/config.toml` | `~/.config/heimdall/config.toml` | `%APPDATA%\heimdall\config.toml` |
+
+`browser_binary` examples:
+
+```toml
+# Linux (the path `command -v chromium` prints)
+[bridge]
+browser_binary = "/path/to/chromium"
+```
+
+```toml
+# macOS
+[bridge]
+browser_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+```
+
+```toml
+# Windows: forward slashes, which every bridge build reads correctly
+[bridge]
+browser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+```
+
+On Windows, write the path with forward slashes: a backslash inside a TOML
+basic string is an escape. For Edge, point `browser_binary` at
+`C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe`.
+
+If a browser is installed and the open still fails:
+
+- Check the bridge log (its standard error) for lines starting with
+  `bridge browser:`. They name the problem: a `browser_binary` path that does
+  not exist, no Chromium found, or a profile directory that cannot be used.
+- "the browser port belongs to another browser profile" means another
+  Chromium holds the port. Set a free port with `browser_cdp_port` under
+  `[bridge]` in the same `config.toml`, then restart the bridge.
+- A desktop view page (backing `desktop`) is shown by the Heimdall desktop
+  app, so the app must be running on the bridge's computer.
+
 ## Messages
 
 All JSON messages use

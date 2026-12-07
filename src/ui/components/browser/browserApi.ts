@@ -11,6 +11,8 @@ export type BrowserBridge = {
   /** The bridge also hosts desktop-backed sessions (a desktop app webview on its machine). */
   desktop: boolean;
   sessions: number;
+  /** The bridge's OS as enrolled ("Linux", "Darwin", "Windows"); undefined from older Hubs or when unknown. */
+  machineOs?: string;
 };
 
 /** Where a session's page is rendered: the bridge's shared browser (streamed) or a desktop app webview. */
@@ -96,6 +98,7 @@ export async function listBrowserBridges(signal?: AbortSignal): Promise<BrowserB
         supported: Boolean(row.supported),
         desktop: Boolean(row.desktop),
         sessions: Number(row.sessions) || 0,
+        machineOs: typeof row.machine_os === 'string' && row.machine_os ? row.machine_os : undefined,
       }]
     : []);
 }
