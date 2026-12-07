@@ -30,6 +30,7 @@ Start_Reason :: enum u8 {
 	Context_Rollover,     // the bridge restarts an agent with a fresh context
 	Reconfiguration,      // a provider/profile/model change relaunches a live agent (instance reconfigure, Fleet Apply)
 	Event_Wake,           // the event inbox wakes an exited agent for a pending event
+	Provider_Failover,    // an auth/quota fault moves the agent to its Provider Group's next entry (REQ-DET-5)
 }
 
 START_REASON_WIRE := [Start_Reason]string {
@@ -47,6 +48,7 @@ START_REASON_WIRE := [Start_Reason]string {
 	.Context_Rollover     = "context_rollover",
 	.Reconfiguration      = "reconfiguration",
 	.Event_Wake           = "event_wake",
+	.Provider_Failover    = "provider_failover",
 }
 
 start_reason_wire :: proc(r: Start_Reason) -> string { return START_REASON_WIRE[r] }
@@ -107,6 +109,7 @@ ensure_running :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, in
 lifecycle_log_start :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, reason: Start_Reason) {
 	line := fmt.tprintf("agent lifecycle: start instance=%s reason=%s run_count=%d provider=%s profile=%s model=%s transport=%s",
 		inst.agent_instance_id, start_reason_wire(reason), inst.run_count, inst.provider, inst.provider_profile, inst.model, inst.runtime_transport)
+	if inst.provider_group_id != "" do line = fmt.tprintf("%s provider_group=%s", line, inst.provider_group_id)
 	fmt.println(line)
 	if service != nil && service.fixture_start_log != nil do service.fixture_start_log(service.fixture_start_log_ctx, line)
 }

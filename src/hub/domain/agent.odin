@@ -64,6 +64,22 @@ runtime_transport_override_normalize :: proc(transport: string) -> string {
 	return contracts.runtime_transport_canonical(transport)
 }
 
+// provider_group_strategy_normalize maps a stored strategy override to a static
+// literal: "" (the group's own strategy) or a strategy wire name.
+provider_group_strategy_normalize :: proc(name: string) -> string {
+	if strategy, ok := contracts.provider_group_strategy_parse(name); ok do return contracts.provider_group_strategy_name(strategy)
+	return ""
+}
+
+// provider_group_ref_of builds the Provider_Group_Ref a stored selection names:
+// the group (with its optional strategy override) when provider_group_id is
+// set, else the inline 1-entry choice. Strings are borrowed.
+provider_group_ref_of :: proc(provider_group_id, strategy, provider, provider_profile, model: string) -> contracts.Provider_Group_Ref {
+	ref := contracts.Provider_Group_Ref{provider_group_id = provider_group_id, provider = provider, provider_profile = provider_profile, model = model}
+	if s, ok := contracts.provider_group_strategy_parse(strategy); ok do ref.strategy = s
+	return ref
+}
+
 // effective_permission_mode is the mode a launch uses: the instance override
 // when set, else the agent's mode (yolo when neither says "ask").
 effective_permission_mode :: proc(instance_mode, agent_mode: string) -> string {
@@ -178,6 +194,14 @@ Agent_Instance :: struct {
 	// only by the reconfiguration commit trigger. Always a static literal (see
 	// runtime_transport_override_normalize), never heap-owned.
 	runtime_transport_override: string,
+	// provider_group_id names the Provider Group this instance launches from
+	// (REQ-PG-5); "" is the inline 1-entry group of provider/provider_profile/
+	// model. With a group, provider/provider_profile/model hold the entry the
+	// last launch or failover selected. Owned.
+	provider_group_id: string,
+	// provider_group_strategy overrides the group's strategy ("" = the group's
+	// own). Always a static literal (provider_group_strategy_normalize).
+	provider_group_strategy: string,
 }
 
 current_task_role_string :: proc(role: Current_Task_Role) -> string {
@@ -249,6 +273,7 @@ agent_instance_destroy :: proc(inst: ^Agent_Instance) {
 	if len(inst.extension_last_seen_at) > 0 do delete(inst.extension_last_seen_at)
 	if len(inst.token_usage_json) > 0 do delete(inst.token_usage_json)
 	if len(inst.token_usage_updated_at) > 0 do delete(inst.token_usage_updated_at)
+	if len(inst.provider_group_id) > 0 do delete(inst.provider_group_id)
 	inst^ = {}
 }
 
@@ -298,6 +323,7 @@ agent_instance_clone :: proc(inst: Agent_Instance) -> Agent_Instance {
 	out.extension_last_seen_at = strings.clone(inst.extension_last_seen_at)
 	out.token_usage_json = strings.clone(inst.token_usage_json)
 	out.token_usage_updated_at = strings.clone(inst.token_usage_updated_at)
+	out.provider_group_id = strings.clone(inst.provider_group_id)
 	out.owner_user_id = User_ID(strings.clone(string(inst.owner_user_id)))
 	out.project_id = Project_ID(strings.clone(string(inst.project_id)))
 	return out

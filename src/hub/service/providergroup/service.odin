@@ -439,3 +439,20 @@ record_use :: proc(s: ^Service, provider_group_id, bridge_id: string, entry: con
 record_fault :: proc(s: ^Service, bridge_id, provider_id, profile, model: string, fault: contracts.Provider_Fault) -> bool {
 	return health_record(&s.health, bridge_id, provider_id, profile, model, fault, service_now(s))
 }
+
+// earliest_retry_ms is how long until the first of entries stops cooling down
+// on bridge_id (0 when none is cooling): the retry hint of an exhausted
+// failover. An entry with model "" is judged by its Profile and Provider
+// cooldowns (its launched model is not known here).
+earliest_retry_ms :: proc(s: ^Service, bridge_id: string, entries: []contracts.Provider_Group_Entry) -> i64 {
+	if s == nil do return 0
+	now := service_now(s)
+	best: i64 = 0
+	for e in entries {
+		cooldown, cooling := health_cooling(&s.health, bridge_id, e.provider, e.provider_profile, e.model, now)
+		if !cooling do continue
+		ms := i64(time.duration_milliseconds(time.diff(now, cooldown.until)))
+		if ms > 0 && (best == 0 || ms < best) do best = ms
+	}
+	return best
+}
