@@ -18,7 +18,7 @@ acp_runtime_session_params :: proc(r: ^ACP_Runtime) -> string {
 acp_runtime_configure :: proc(r: ^ACP_Runtime, category, value, failure: string) {
     if category == "mode" && r.descriptor.permission_policy == .Once_Only {
         if !contracts.acp_descriptor_effective_mode_valid(r.descriptor, value) {
-            acp_runtime_error(r, failure); return
+            acp_runtime_config_error(r, failure); return
         }
         // Once-only policy is enforced by the bridge for each inbound request.
         // Provider session/reasoning modes are unrelated to tool approval.
@@ -30,10 +30,17 @@ acp_runtime_configure :: proc(r: ^ACP_Runtime, category, value, failure: string)
     if category == "model" do id, ok = acp_config_model_selection(r.d.config_json, r.descriptor, value)
     else do id, ok = acp_config_selection(r.d.config_json, r.descriptor.permission_category, value)
     defer delete(id)
-    if !ok { acp_runtime_error(r, failure); return }
+    if !ok { acp_runtime_config_error(r, failure); return }
     acp_runtime_replace(&r.d.phase, category)
     raw, _ := json.marshal(struct{sessionId, configId, value: string}{r.session, id, value}, allocator = context.temp_allocator)
     acp_runtime_request(r, "session/set_config_option", string(raw))
+}
+
+// A configuration the agent does not offer. An unavailable model is an
+// entry-scoped provider fault (failover tries another model or provider).
+acp_runtime_config_error :: proc(r: ^ACP_Runtime, failure: string) {
+    if failure == "acp_model_unavailable" { acp_runtime_error(r, failure, fault = ACP_MODEL_UNAVAILABLE_FAULT); return }
+    acp_runtime_error(r, failure)
 }
 
 // Embedded resources are optional in ACP; resource_link is baseline. Only a
@@ -111,7 +118,11 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         switch result.error.message {
         case "acp_pipe_lost", "acp_pipe_write_failed", "acp_adapter_exited", "acp_rpc_timeout", "acp_protocol_error", "acp_state_write_failed": safe_reason = result.error.message
         }
-        acp_runtime_error(r, "acp_auth_required" if result.error.code == -32000 && !local else safe_reason, auth = result.error.code == -32000 && !local)
+        if local { acp_runtime_error(r, safe_reason); return }
+        // An agent's error: auth (-32000 by default), quota, rate limit or an
+        // unavailable model becomes a classified fault; anything else stays
+        // the generic acp_rpc_failed. The provider's message never leaves.
+        acp_runtime_classified_error(r, .Rpc_Error, result.error.code, result.error.message, result.error.data_json, safe_reason)
         return
     }
     root, err := json.parse(result.result_json, parse_integers = true)
@@ -160,7 +171,7 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         if category == "model" do id, selected = acp_config_model_selection(result.result_json, r.descriptor, value, selected = true)
         else do id, selected = acp_config_selection(result.result_json, r.descriptor.permission_category, value, selected = true)
         delete(id)
-        if !selected { acp_runtime_error(r, "acp_model_unavailable" if category == "model" else "acp_permission_mode_unsupported"); return }
+        if !selected { acp_runtime_config_error(r, "acp_model_unavailable" if category == "model" else "acp_permission_mode_unsupported"); return }
         acp_runtime_replace(&r.d.config_json, result.result_json)
         if category == "model" { acp_runtime_configure(r, "mode", r.mode, "acp_permission_mode_unsupported") }
         else { acp_runtime_ready(r) }
@@ -322,9 +333,13 @@ acp_driver_acp_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
     case: return false
     }
     switch d.error {
-    case "", "acp_auth_required", "acp_pipe_lost", "acp_pipe_write_failed", "acp_adapter_exited", "acp_rpc_timeout", "acp_rpc_failed", "acp_protocol_error", "acp_state_write_failed", "acp_bootstrap_unsupported", "acp_model_unavailable", "acp_permission_mode_unsupported", "acp_chat_publish_rejected":
+    case "", "acp_auth_required", "acp_pipe_lost", "acp_pipe_write_failed", "acp_adapter_exited", "acp_rpc_timeout", "acp_rpc_failed", "acp_protocol_error", "acp_state_write_failed", "acp_bootstrap_unsupported", "acp_model_unavailable", "acp_permission_mode_unsupported", "acp_chat_publish_rejected",
+         "acp_quota_exhausted", "acp_rate_limited":
     case: return false
     }
+    // A fault only ever accompanies an error, and is sanitized (static code,
+    // bounded retry hint).
+    if !acp_fault_record_valid(d.fault) || (d.fault.kind != "" && d.error == "") do return false
     if len(d.config_json) > ACP_RPC_MAX_LINE || len(d.plan_json)>64*1024 || len(d.starter) > ACP_RPC_MAX_LINE || len(d.current_input) > 1024 || d.stream_retries < 0 || d.stream_retries > 4 do return false
     // The queue itself is the inbox's (bridge_inbox_valid); here only the
     // input in flight and the receipts of the outgoing RPC.

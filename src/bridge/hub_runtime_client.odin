@@ -121,6 +121,9 @@ BRIDGE_STOP_INTENT_TTL_MS :: 15_000
 Bridge_Runtime_Instance :: struct {
 	runtime_reason: Bridge_Runtime_Reason,
 	acp_error_code: string,
+	// The classified provider fault behind acp_error_code (REQ-DET-4); kind
+	// .None when unclassified. reason_code is heap-owned like acp_error_code.
+	acp_fault: contracts.Provider_Fault,
 	runtime_transport: string,
 	acp_session_ready: bool,
 	agent_instance_id: string,
@@ -3922,12 +3925,20 @@ bridge_runtime_instance_snapshot :: proc(instance_id: string) -> (Bridge_Runtime
     snapshot, ok := bridge_runtime_instance_snapshot_locked(instance_id)
     // Error replacement can free its old storage after this lock is released.
     snapshot.acp_error_code = strings.clone(snapshot.acp_error_code, context.temp_allocator)
+    snapshot.acp_fault.reason_code = strings.clone(snapshot.acp_fault.reason_code, context.temp_allocator)
     return snapshot, ok
 }
 
 // Caller holds bridge_runtime_mutex. This field is always heap-owned.
-bridge_runtime_replace_acp_error :: proc(inst: ^Bridge_Runtime_Instance, value: string) {
+// The fault (if any) classifies this error; clearing or replacing the error
+// replaces it too.
+bridge_runtime_replace_acp_error :: proc(inst: ^Bridge_Runtime_Instance, value: string, fault := contracts.Provider_Fault{}) {
     acp_runtime_replace(&inst.acp_error_code, value)
+    next := fault if value != "" else contracts.Provider_Fault{}
+    owned := inst.acp_fault.reason_code
+    acp_runtime_replace(&owned, next.reason_code if next.kind != .None else "")
+    inst.acp_fault = next
+    inst.acp_fault.reason_code = owned
 }
 
 // bridge_runtime_touch_liveness refreshes an ACTIVE instance's last_seen without
@@ -4024,7 +4035,14 @@ bridge_runtime_write_instance_error :: proc(b: ^strings.Builder, inst: Bridge_Ru
 		strings.write_string(b, ",\"error\":")
 		message := inst.acp_error_code
 		if message == "acp_restart_required" do message = "ACP recovery cannot verify the saved runtime identity. Restart this instance to continue."
-		contracts.write_wire_error(b, contracts.wire_error(.ACP_Unavailable, cause = inst.acp_error_code, message = message))
+		werr := contracts.wire_error(.ACP_Unavailable, cause = inst.acp_error_code, message = message)
+		if inst.acp_fault.kind != .None {
+			// A classified provider fault (REQ-DET-4): its sanitized reason
+			// code is the cause, plus fault_kind/fault_scope/retry_after_ms.
+			werr.cause = ""
+			werr = contracts.wire_error_with_fault(werr, inst.acp_fault)
+		}
+		contracts.write_wire_error(b, werr)
 		return
 	}
 	if inst.runtime_status != "failed" || !inst.has_last_error do return

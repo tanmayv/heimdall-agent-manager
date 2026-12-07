@@ -21,6 +21,9 @@ ACP_Codex_Durable :: struct {
     resume_attempts: int,
     resume_retry_after: i64,
     unarchived: bool,
+    // A classified fault from the running turn's terminal "error"
+    // notification, applied when its turn/completed reports failed.
+    turn_fault: ACP_Fault_Record,
 }
 
 ACP_CODEX_INITIALIZE :: `{"clientInfo":{"name":"heimdall","title":"Heimdall","version":"`+contracts.APP_VERSION+`"},"capabilities":{"experimentalApi":true}}`
@@ -42,6 +45,64 @@ acp_protocol_codex_driver := ACP_Protocol_Driver{
     state_save = acp_codex_state_save, state_delete = acp_codex_state_delete,
     launch_args = acp_codex_launch_args,
     usage = acp_codex_usage,
+    classify_error = acp_codex_classify_error,
+}
+
+// ---- provider faults (REQ-DET-4) ---------------------------------------------
+
+// error_type passed by account/read when the profile has no account although
+// the app-server requires OpenAI auth (it is a result, not a JSON-RPC error).
+ACP_CODEX_ACCOUNT_MISSING :: "accountMissing"
+
+// acp_codex_classify_error maps the app-server's structured TurnError
+// codexErrorInfo (codex app-server generate-json-schema, 0.174.0) to a fault:
+// a string variant ("usageLimitExceeded") or an object variant carrying the
+// upstream status ({"httpConnectionFailed":{"httpStatusCode":429}}). data_json
+// is the TurnError object (or a JSON-RPC error's data). Only fixed reason
+// codes leave this function; the message is never read. Variants not listed
+// fall to the descriptor's acp_rules and the generic defaults.
+acp_codex_classify_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, error_type, message, data_json: string) -> (fault: contracts.Provider_Fault, ok: bool) {
+    if error_type == ACP_CODEX_ACCOUNT_MISSING do return {kind = .Auth_Required, scope = .Profile, reason_code = "codex_auth_required"}, true
+    variant, status := acp_codex_error_info(data_json)
+    switch variant {
+    case "usageLimitExceeded":
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit", retry_after_ms = contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS}, true
+    case "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded":
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_spend_limit", retry_after_ms = contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS}, true
+    case "rateLimitExceeded":
+        return {kind = .Rate_Limited, scope = .Entry, reason_code = "codex_rate_limited", retry_after_ms = contracts.PROVIDER_FAULT_RATE_COOLDOWN_MS}, true
+    case "modelNotFound":
+        return {kind = .Model_Unavailable, scope = .Entry, reason_code = "codex_model_unavailable", retry_after_ms = contracts.PROVIDER_FAULT_MODEL_COOLDOWN_MS}, true
+    case "unauthorized":
+        return {kind = .Auth_Required, scope = .Profile, reason_code = "codex_auth_required"}, true
+    case "httpConnectionFailed", "responseStreamConnectionFailed", "responseTooManyFailedAttempts":
+        switch status {
+        case 429: return {kind = .Rate_Limited, scope = .Entry, reason_code = "codex_rate_limited", retry_after_ms = contracts.PROVIDER_FAULT_RATE_COOLDOWN_MS}, true
+        case 401, 403: return {kind = .Auth_Required, scope = .Profile, reason_code = "codex_auth_required"}, true
+        }
+    }
+    return {}, false
+}
+
+// The codexErrorInfo variant name of a TurnError (or of an object holding
+// one under "error") and the variant's httpStatusCode, if any.
+acp_codex_error_info :: proc(data_json: string) -> (variant: string, http_status: int) {
+    obj := acp_event_object(data_json)
+    if obj == nil do return
+    if _, has := obj["codexErrorInfo"]; !has {
+        nested, _ := obj["error"].(json.Object)
+        if nested != nil do obj = nested
+    }
+    #partial switch v in obj["codexErrorInfo"] {
+    case json.String: return string(v), 0
+    case json.Object:
+        for name, payload in v {
+            detail, _ := payload.(json.Object)
+            status, _ := acp_event_integer(detail, "httpStatusCode")
+            return name, int(status)
+        }
+    }
+    return
 }
 
 // thread/tokenUsage/updated: {threadId, turnId, tokenUsage: {total, last:
@@ -89,7 +150,7 @@ ACP_RPC_POLICY_CODEX :: ACP_RPC_Policy{
 acp_codex_durable_delete :: proc(d: ^ACP_Codex_Durable) {
     delete(d.turn_id); delete(d.start_id); delete(d.steering_turn_id); delete(d.message_id)
     for id in d.completed_turns do delete(id)
-    delete(d.completed_turns); d^ = {}
+    delete(d.completed_turns); acp_fault_record_delete(&d.turn_fault); d^ = {}
 }
 
 // The runtime journal has always stored this state as the "codex" object of
@@ -135,7 +196,8 @@ acp_codex_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
     c := cast(^ACP_Codex_Durable)d.driver_state if d.driver_state != nil else &empty
     if len(c.turn_id)>1024 || len(c.start_id)>2048 || len(c.steering_turn_id)>1024 || len(c.message_id)>1024 ||
        len(c.completed_turns)>256 || c.message_bytes<0 || c.message_bytes>contracts.ACP_ASSISTANT_MAX_BYTES ||
-       c.interrupt_deadline<0 || c.resume_retry_after<0 || c.resume_attempts<0 || c.resume_attempts>3 { return false }
+       c.interrupt_deadline<0 || c.resume_retry_after<0 || c.resume_attempts<0 || c.resume_attempts>3 ||
+       !acp_fault_record_valid(c.turn_fault) { return false }
     for id, i in c.completed_turns {
         if id=="" || len(id)>1024 do return false
         for prior in c.completed_turns[:i] do if prior==id do return false
@@ -231,6 +293,7 @@ acp_codex_prompt :: proc(r: ^ACP_Runtime,input: Bridge_Inbox_Input,bootstrap: bo
     r.d.cancelling=false; acp_codex(r).interrupt_deadline=0; acp_codex(r).interrupt_sent=false
     acp_runtime_replace(&acp_codex(r).turn_id,"")
     acp_runtime_replace(&acp_codex(r).message_id,""); acp_codex(r).message_bytes=0; acp_codex(r).message_done=false
+    acp_fault_record_delete(&acp_codex(r).turn_fault)
     acp_runtime_replace(&r.d.phase,"prompt"); acp_runtime_replace(&r.d.current_input,input.id)
     // Predict the dispatcher-owned counter so the start identity is in the
     // same checkpoint as the outgoing RPC, including before a lost receipt.
@@ -309,7 +372,8 @@ acp_codex_result :: proc(data: rawptr,result: ACP_RPC_Result) {
         switch result.error.message {
         case "acp_rpc_timeout","acp_pipe_write_failed","acp_adapter_exited","acp_protocol_error","acp_state_write_failed": reason=result.error.message
         }
-        acp_runtime_error(r,reason); return
+        if strings.has_prefix(result.error.message,"acp_") { acp_runtime_error(r,reason); return }
+        acp_runtime_classified_error(r,.Rpc_Error,result.error.code,result.error.message,result.error.data_json,reason); return
     }
     value,parse_err := json.parse(result.result_json,allocator=context.temp_allocator)
     obj,object_ok := value.(json.Object)
@@ -328,7 +392,10 @@ acp_codex_result :: proc(data: rawptr,result: ACP_RPC_Result) {
         _, object := account.(json.Object)
         _, null := account.(json.Null)
         if !typed || (present && !object && !null) { acp_runtime_error(r,"acp_protocol_error"); return }
-        if bool(required) && !object { acp_runtime_error(r,"acp_auth_required",auth=true); return }
+        if bool(required) && !object {
+            fault,_ := acp_classify_fault(r,.Rpc_Error,0,ACP_CODEX_ACCOUNT_MISSING,"","")
+            acp_runtime_error(r,"acp_auth_required",auth=true,fault=fault); return
+        }
         acp_codex_thread(r)
     case "thread/start","thread/resume":
         thread_obj,_ := obj["thread"].(json.Object)
@@ -356,9 +423,18 @@ acp_codex_finish :: proc(r: ^ACP_Runtime,turn: json.Object) {
     switch status {
     case "completed":
     case "interrupted": reason="cancelled"
-    case "failed": reason="acp_rpc_failed"; error=reason
+    case "failed":
+        reason="acp_rpc_failed"; error=reason
+        // An auth/quota/rate/model failure ends the runtime with its fault so
+        // the Hub can fail over; any other failed turn is just a failed turn.
+        if fault,faulted := acp_codex_turn_fault(r,turn); faulted {
+            // fault borrows turn_fault's reason; the error path copies it.
+            acp_runtime_fault_error(r,fault)
+            acp_fault_record_delete(&acp_codex(r).turn_fault); return
+        }
     case: return // Undecodable notifications are dropped.
     }
+    acp_fault_record_delete(&acp_codex(r).turn_fault)
     acp_permissions_cancel(r)
     if acp_runtime_events.prompt_finished!=nil do acp_runtime_events.prompt_finished(r,r.d.current_input,acp_event_json(struct{stopReason:string}{reason}),error)
     bridge_inbox_remember(r.inbox, r.d.current_input)
@@ -368,6 +444,19 @@ acp_codex_finish :: proc(r: ^ACP_Runtime,turn: json.Object) {
     r.d.cancelling=false; acp_codex(r).interrupt_deadline=0; acp_codex(r).interrupt_sent=false
     acp_runtime_turn_idle(r)
     acp_runtime_drain(r)
+}
+
+// The fault of a failed turn: the terminal "error" notification seen during
+// the turn first (the same TurnError, classified when it arrived; a bare
+// turn.error message must not outrank its codexErrorInfo), else the turn's
+// own TurnError. Transient faults do not count.
+acp_codex_turn_fault :: proc(r: ^ACP_Runtime,turn: json.Object) -> (contracts.Provider_Fault,bool) {
+    if fault,ok := acp_fault_record_get(acp_codex(r).turn_fault); ok && fault.kind!=.Transient do return fault,true
+    if turn_error,has := turn["error"].(json.Object); has {
+        fault,ok := acp_classify_fault(r,.Turn_Failed,0,"",acp_event_string(turn_error,"message"),acp_event_json(turn_error))
+        if ok && fault.kind!=.Transient do return fault,true
+    }
+    return {},false
 }
 
 acp_codex_notification :: proc(r: ^ACP_Runtime,method,params: string) {
@@ -426,9 +515,15 @@ acp_codex_notification :: proc(r: ^ACP_Runtime,method,params: string) {
         if len(params)<=64*1024 { acp_runtime_replace(&r.d.plan_json,params); acp_chat_plan(r,params) }
     case "error":
         retry,typed := obj["willRetry"].(json.Boolean)
-        if typed && bool(retry) do bridge_runtime_note_agent_activity(r.instance,"active","acp")
+        if typed && bool(retry) { bridge_runtime_note_agent_activity(r.instance,"active","acp"); return }
         // Even terminal error detail is followed by turn/completed. Do not
-        // finalize early or expose unsanitized provider error strings.
+        // finalize early or expose unsanitized provider error strings: keep
+        // only the classified fault for acp_codex_finish.
+        turn_error,_ := obj["error"].(json.Object)
+        if turn_error==nil do return
+        if fault,ok := acp_classify_fault(r,.Notification_Error,0,"",acp_event_string(turn_error,"message"),acp_event_json(turn_error)); ok {
+            acp_fault_record_set(&acp_codex(r).turn_fault,fault)
+        }
     }
 }
 

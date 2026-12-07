@@ -47,7 +47,20 @@ ACP_Protocol_Driver :: struct {
     // driver's normal completion. false: nothing was sent. nil: the protocol
     // cannot compact.
     compact: proc(r: ^ACP_Runtime) -> bool,
+    // Provider fault classification (REQ-DET-4), the first step of
+    // acp_classify_fault: maps a protocol-specific error signal (borrowed
+    // arguments) to an auth/quota/rate/model fault. reason_code must be a
+    // static [a-z0-9_] token; message and data_json are read, never copied
+    // into the fault. ok=false defers to the provider's acp_rules and then
+    // DEFAULT_ACP_FAULT_RULES. nil: the generic rules alone apply.
+    classify_error: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, error_type, message, data_json: string) -> (fault: contracts.Provider_Fault, ok: bool),
 }
+
+// Where an error signal came from. Rpc_Error: a JSON-RPC error response (or a
+// result that reports a failure, such as Codex account/read without an
+// account). Notification_Error: an error notification inside a turn.
+// Turn_Failed: a turn that ended failed. Exit: the adapter process ended.
+ACP_Error_Source :: enum { Rpc_Error, Notification_Error, Turn_Failed, Exit }
 
 // Input identity of a compaction turn: not a hub message, never reported as
 // a delivery, remembered by the inbox like any finished input.
@@ -115,6 +128,8 @@ acp_protocol_acp_driver := ACP_Protocol_Driver{
     permission_relay = acp_driver_acp_permission_relay,
     usage = acp_driver_acp_usage,
     compact = acp_driver_acp_compact,
+    // Standard ACP has no provider-specific error dialect: descriptor
+    // acp_rules and the generic defaults classify its errors.
 }
 
 acp_protocol_driver :: proc(protocol: contracts.ACP_Protocol) -> ^ACP_Protocol_Driver {

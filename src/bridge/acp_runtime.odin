@@ -26,6 +26,46 @@ ACP_Runtime_Durable :: struct {
     driver_state: rawptr `json:"-"`,
     // Delivery evidence sequence for this launch epoch (strictly increasing).
     report_seq: i64,
+    // The classified provider fault behind `error` (REQ-DET-4), if any. Kept
+    // in the journal so a restored terminal checkpoint reports it again.
+    fault: ACP_Fault_Record,
+}
+
+// A Provider_Fault as journal JSON: wire names and the rule's reason code, all
+// heap-owned (acp_runtime_replace). Empty kind: no fault.
+ACP_Fault_Record :: struct {
+    kind, scope, reason: string,
+    retry_after_ms: i64,
+}
+
+acp_fault_record_set :: proc(rec: ^ACP_Fault_Record, fault: contracts.Provider_Fault) {
+    if fault.kind == .None { acp_fault_record_delete(rec); return }
+    acp_runtime_replace(&rec.kind, contracts.provider_fault_kind_name(fault.kind))
+    acp_runtime_replace(&rec.scope, contracts.provider_fault_scope_name(fault.scope))
+    acp_runtime_replace(&rec.reason, fault.reason_code)
+    rec.retry_after_ms = fault.retry_after_ms
+}
+
+// The record as a fault; reason_code borrows rec.reason.
+acp_fault_record_get :: proc(rec: ACP_Fault_Record) -> (contracts.Provider_Fault, bool) {
+    kind, ok := contracts.provider_fault_kind_parse(rec.kind)
+    if !ok do return {}, false
+    scope, _ := contracts.provider_fault_scope_parse(rec.scope)
+    return contracts.Provider_Fault{kind = kind, scope = scope, reason_code = rec.reason, retry_after_ms = rec.retry_after_ms}, true
+}
+
+acp_fault_record_valid :: proc(rec: ACP_Fault_Record) -> bool {
+    if rec.kind == "" do return rec.scope == "" && rec.reason == "" && rec.retry_after_ms == 0
+    if _, ok := contracts.provider_fault_kind_parse(rec.kind); !ok do return false
+    if _, ok := contracts.provider_fault_scope_parse(rec.scope); !ok do return false
+    return contracts.provider_fault_reason_code_valid(rec.reason) &&
+        rec.retry_after_ms >= 0 && rec.retry_after_ms <= contracts.PROVIDER_FAULT_MAX_RETRY_MS
+}
+
+acp_fault_record_delete :: proc(rec: ^ACP_Fault_Record) {
+    context.allocator = runtime.heap_allocator()
+    delete(rec.kind); delete(rec.scope); delete(rec.reason)
+    rec^ = {}
 }
 
 // T5 attaches telemetry/chat handling here. Hooks execute only on the instance
@@ -194,11 +234,75 @@ acp_runtime_close_child :: proc(r: ^ACP_Runtime) -> bool {
     return true
 }
 
-acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false) {
+// ---- provider faults (REQ-DET-4) ---------------------------------------------
+
+// acp_classify_fault classifies one protocol error signal: (1) the driver's
+// classify_error hook, (2) the provider descriptor's fault_rules.acp_rules,
+// (3) contracts.DEFAULT_ACP_FAULT_RULES. The phase is Runtime during a prompt
+// turn and Startup during session setup. The result is sanitized: a static
+// reason code (a hook's invalid code becomes the kind's name) and a retry hint
+// within [0, PROVIDER_FAULT_MAX_RETRY_MS]. Matching allocates only on
+// context.temp_allocator, which the RPC dispatcher frees per iteration.
+acp_classify_fault :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, error_type, message, data_json: string) -> (fault: contracts.Provider_Fault, ok: bool) {
+    phase: contracts.Provider_Fault_Phase = .Runtime if r.d.phase == "prompt" else .Startup
+    driver := acp_runtime_driver(r)
+    if driver != nil && driver.classify_error != nil {
+        fault, ok = driver.classify_error(r, src, code, error_type, message, data_json)
+        ok = ok && fault.kind != .None
+    }
+    if !ok {
+        fault, ok = contracts.provider_match_acp_fault(r.provider, {code = code, error_type = error_type, message = message, data_json = data_json}, phase)
+    }
+    if !ok do return {}, false
+    fault.phase = phase
+    if !contracts.provider_fault_reason_code_valid(fault.reason_code) do fault.reason_code = contracts.provider_fault_kind_name(fault.kind)
+    fault.retry_after_ms = clamp(fault.retry_after_ms, 0, contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+    return fault, true
+}
+
+// The durable runtime error code for a fault kind. Auth keeps the existing
+// waiting_user blocker path; every other kind closes the child so the Hub can
+// fail over (Transient/Fatal keep the generic acp_rpc_failed code).
+acp_fault_error_code :: proc(kind: contracts.Provider_Fault_Kind) -> string {
+    #partial switch kind {
+    case .Auth_Required:     return "acp_auth_required"
+    case .Quota_Exhausted:   return "acp_quota_exhausted"
+    case .Rate_Limited:      return "acp_rate_limited"
+    case .Model_Unavailable: return "acp_model_unavailable"
+    }
+    return "acp_rpc_failed"
+}
+
+// acp_runtime_fault_error fails the runtime with a classified fault.
+acp_runtime_fault_error :: proc(r: ^ACP_Runtime, fault: contracts.Provider_Fault) {
+    acp_runtime_error(r, acp_fault_error_code(fault.kind), auth = fault.kind == .Auth_Required, fault = fault)
+}
+
+// acp_runtime_classified_error classifies an error signal and fails the
+// runtime with the fault, or with `fallback` (unclassified) when no rule
+// matches. Returns whether a fault was found.
+acp_runtime_classified_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, message, data_json, fallback: string) -> bool {
+    if fault, ok := acp_classify_fault(r, src, code, "", message, data_json); ok {
+        acp_runtime_fault_error(r, fault)
+        return true
+    }
+    acp_runtime_error(r, fallback)
+    return false
+}
+
+// The selected model is not served by the agent (its config options lack it):
+// an entry-scoped fault, so failover tries the next model or provider.
+ACP_MODEL_UNAVAILABLE_FAULT :: contracts.Provider_Fault{
+    kind = .Model_Unavailable, scope = .Entry, phase = .Startup, reason_code = "model_unavailable",
+    retry_after_ms = contracts.PROVIDER_FAULT_MODEL_COOLDOWN_MS,
+}
+
+acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false, fault := contracts.Provider_Fault{}) {
     if r.d.stopped || r.d.error != "" do return
     current := acp_runtime_current(r)
     acp_delivery_runtime_failed(r, reason)
     acp_runtime_replace(&r.d.error, reason)
+    acp_fault_record_set(&r.d.fault, fault)
     r.d.auth_required = auth; r.d.ready = false
     // Persist before closing the child or publishing failure. Result callbacks
     // can return without sending another RPC, so no later checkpoint is implied.
@@ -209,7 +313,7 @@ acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false) {
     }
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances {
-        if inst.agent_instance_id == r.instance { bridge_runtime_replace_acp_error(&inst, reason); inst.acp_session_ready = false }
+        if inst.agent_instance_id == r.instance { bridge_runtime_replace_acp_error(&inst, reason, fault); inst.acp_session_ready = false }
     }
     sync.mutex_unlock(&bridge_runtime_mutex)
     if auth {
@@ -437,6 +541,7 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     delete(r.saved_tools); delete(r.saved_outbox)
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
     delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
+    acp_fault_record_delete(&r.d.fault)
     bridge_inbox_input_delete(r.d.steering_input)
     for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
     acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)

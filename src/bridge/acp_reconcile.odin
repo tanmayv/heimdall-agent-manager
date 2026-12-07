@@ -427,7 +427,8 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                 if closed do bridge_runtime_set_pty_process_alive(id, false)
                 bridge_runtime_set_status(id, "stopped" if closed else "blocked", "idle", .acp_terminal_checkpoint)
                 sync.mutex_lock(&bridge_runtime_mutex)
-                for &inst in bridge_runtime_instances do if inst.agent_instance_id == id do bridge_runtime_replace_acp_error(&inst, r.d.error)
+                fault, _ := acp_fault_record_get(r.d.fault)
+                for &inst in bridge_runtime_instances do if inst.agent_instance_id == id do bridge_runtime_replace_acp_error(&inst, r.d.error, fault)
                 sync.mutex_unlock(&bridge_runtime_mutex)
                 acp_runtime_destroy(r)
             } else if built && !r.d.stopped {
