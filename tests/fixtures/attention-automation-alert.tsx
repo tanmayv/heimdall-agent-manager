@@ -23,7 +23,7 @@ const reducers: any = {
   attention: slice('attentionSlice'), cards: slice('cardsSlice'), toasts: slice('toastSlice'), notifications: slice('notificationsSlice'),
   workspaceLayout: slice('workspaceLayoutSlice'), auxPanes: slice('auxPanesSlice'), workspaceChrome: slice('workspaceChromeSlice'),
   inputPreferences: slice('inputPreferencesSlice'), searchTitle: slice('searchTitleSlice'), agentActivity: slice('agentActivitySlice'),
-  toolActivity: slice('toolActivitySlice'), deviceVault: slice('deviceVaultSlice'), shells: slice('shellSlice'), theme: slice('themeSlice'),
+  toolActivity: slice('toolActivitySlice'), deviceVault: slice('deviceVaultSlice'), theme: slice('themeSlice'),
 };
 const store = configureStore({ reducer: { ...reducers, [heimdallApi.reducerPath]: heimdallApi.reducer },
   middleware: (g) => g({ serializableCheck: false, immutableCheck: false }).concat(heimdallApi.middleware) });

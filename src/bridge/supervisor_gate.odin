@@ -12,8 +12,9 @@ package main
 //
 // The count:
 //   pty_sessions  live entries of this bridge's PTY-host roster that are agents
-//   helpers       live roster entries that are shell sessions (`sh_*`: ham-ctl shell
-//                 run/serve and user terminals, also spawned by the PTY host)
+//   helpers       live roster entries that are shell sessions or agent runs (`sh_*` and
+//                 `run_*`: ham-ctl shell run/serve and user terminals, also spawned by
+//                 the PTY host)
 //   launches      launches in preparation (admitted, not yet in the roster)
 // No PTY-host socket = no daemon = no sessions. A daemon that does not answer the list is
 // "not counted", which the engine treats as busy (fail closed).
@@ -140,7 +141,9 @@ bridge_gate_pty_roster :: proc(allocator := context.allocator) -> ([]Bridge_Gate
 		append(&out, Bridge_Gate_Session {
 			instance_id = strings.clone(a.instance_id, allocator),
 			pid = int(a.pid),
-			helper = strings.has_prefix(a.instance_id, "sh_"),
+			// ham-ctl shell runs are helpers too, under either id scheme: the shell
+			// session `sh_*` and the Bridge-owned agent run `run_*` (agent_run.odin).
+			helper = strings.has_prefix(a.instance_id, "sh_") || strings.has_prefix(a.instance_id, AGENT_RUN_ID_PREFIX),
 		})
 	}
 	return out[:], true

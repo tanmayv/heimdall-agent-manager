@@ -14,10 +14,11 @@ export function isAgentStartMessage(message: ChatMessage): boolean {
   return message.metadata?.system_type === 'agent_start' || message.metadata?.system_type === 'startup';
 }
 
-// Keep raw server pages/cursors intact. Filter only the rendered transcript,
-// including legacy synthetic groups from an older in-memory client cache.
+// Keep raw server pages/cursors intact. Filter only the rendered transcript. The Hub
+// still stores retired tool_activity/shell_run marker rows (returned with debug rows
+// included), plus legacy tool_activity_group rows from an older client cache.
 export function isLegacyToolMessage(message: { messageType?: string; message_type?: string }): boolean {
-  return ['tool_activity', 'shell_run', 'tool_activity_group', 'shell_run_group']
+  return ['tool_activity', 'shell_run', 'tool_activity_group']
     .includes(String(message.messageType || message.message_type || ''));
 }
 

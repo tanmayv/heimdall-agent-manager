@@ -106,10 +106,6 @@ export function ShellMainPane({ sessionId, isMobile, isFocused = false, openIds,
             <Icon name="refresh" size={15} />
             <span>Restart shell</span>
           </Menu.Item>
-          <Menu.Item data-debug-id="shell-main-pane-open-page" onClick={() => { window.location.hash = `#/shells/${encodeURIComponent(sessionId)}`; }}>
-            <Icon name="file" size={15} />
-            <span>Open in Shells page</span>
-          </Menu.Item>
           <Menu.Item data-debug-id="shell-main-pane-kill" danger disabled={!session || exited} onClick={() => setConfirmKill(true)}>
             <Icon name="stop" size={15} />
             <span>Kill shell…</span>

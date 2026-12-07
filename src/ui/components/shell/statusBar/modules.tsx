@@ -53,24 +53,6 @@ export const instancesModule: StatusBarModuleDef = {
   ),
 };
 
-export const shellsModule: StatusBarModuleDef = {
-  id: 'shells',
-  slot: 'right',
-  order: 20,
-  render: ({ compact, data }) => (
-    <StatusCount icon="terminal" value={formatCount(data.shells.shells, data.shells.capped)} label={plural(data.shells.shells, 'shell', 'shells')} compact={compact} />
-  ),
-};
-
-export const previewsModule: StatusBarModuleDef = {
-  id: 'previews',
-  slot: 'right',
-  order: 30,
-  render: ({ compact, data }) => (
-    <StatusCount icon="eye" value={formatCount(data.shells.previews, data.shells.capped)} label={plural(data.shells.previews, 'preview', 'previews')} compact={compact} />
-  ),
-};
-
 /**
  * Attention deck pill: one number for everything that needs the user (task reviews
  * and agent questions), no per-kind breakdown -- the deck's tabs carry that. Amber
@@ -127,7 +109,5 @@ export const STATUS_BAR_MODULES: readonly StatusBarModuleDef[] = [
   shortcutModeModule,
   vaultModule,
   instancesModule,
-  shellsModule,
-  previewsModule,
   attentionModule,
 ];

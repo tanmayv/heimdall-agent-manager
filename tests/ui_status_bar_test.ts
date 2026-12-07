@@ -7,9 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   countRunningInstances,
-  countShells,
   formatCount,
-  isPreviewSession,
 } from '../src/ui/components/shell/statusBar/statusBarModel.ts';
 import { STATUS_BAR_MODULES } from '../src/ui/components/shell/statusBar/modules.tsx';
 import { renderSlot } from '../src/ui/components/shell/statusBar/StatusBar.tsx';
@@ -31,16 +29,7 @@ test('REQ-BAR-2: running instances are live agents, de-duplicated across project
   assert.equal(countRunningInstances(undefined), 0);
 });
 
-test('REQ-BAR-2: previews are live server sessions with a port; a full page is capped', () => {
-  const sessions: any[] = [
-    { session_id: 's1', kind: 'server', server_port: 5173 },
-    { session_id: 's2', kind: 'server', server_port: 0 },
-    { session_id: 's3', kind: 'run' },
-  ];
-  assert.equal(isPreviewSession(sessions[0]), true);
-  assert.equal(isPreviewSession(sessions[1]), false);
-  assert.deepEqual(countShells(sessions), { shells: 3, previews: 1, capped: false });
-  assert.deepEqual(countShells(sessions, true), { shells: 3, previews: 1, capped: true });
+test('REQ-BAR-2: counts format plainly, or as N+ when capped', () => {
   assert.equal(formatCount(200, true), '200+');
   assert.equal(formatCount(4), '4');
 });
@@ -49,6 +38,8 @@ test('REQ-BAR-1/4: the shell is a column with the in-flow bar after the app row'
   assert.match(shellSource, /data-debug-id="app-shell"\s+className="fixed inset-x-0 top-0 app-viewport-height flex w-full max-w-full flex-col/);
   assert.match(shellSource, /data-debug-id="app-shell-row" className="relative flex min-h-0 w-full flex-1 overflow-hidden"/);
   assert.match(shellSource, /<StatusBar\s+modules=\{STATUS_BAR_MODULES\}\s+compact=\{isMobile\}/);
+  // No global live-shells query: every agent shell run used to invalidate and refetch it.
+  assert.doesNotMatch(shellSource, /useListShellsQuery/);
   // In-flow, never fixed to the layout viewport bottom (REQ-KBD-2), and it
   // publishes its height so fixed mobile action bars clear it.
   assert.doesNotMatch(barSource, /fixed bottom-0|inset-0/);
@@ -58,28 +49,27 @@ test('REQ-BAR-1/4: the shell is a column with the in-flow bar after the app row'
 
 const data = {
   runningInstances: 1,
-  shells: { shells: 5, previews: 2, capped: false },
   shortcutMode: 'normal' as const,
   renderVaultToggle: (compact: boolean) => `vault:${compact}`,
 };
 
 test('BAR-2: registry modules declare slot + order and render per compact context', () => {
   const ids = STATUS_BAR_MODULES.map((m) => m.id);
-  assert.deepEqual([...ids].sort(), ['attention', 'instances', 'previews', 'shells', 'shortcut-mode', 'vault', 'voice-call']);
+  assert.deepEqual([...ids].sort(), ['attention', 'instances', 'shortcut-mode', 'vault', 'voice-call']);
   assert.equal(new Set(ids).size, ids.length, 'module ids are unique');
   const left = renderSlot(STATUS_BAR_MODULES, 'left', { compact: false, data });
   const right = renderSlot(STATUS_BAR_MODULES, 'right', { compact: false, data });
   assert.deepEqual(left.map((e) => e.id), ['shortcut-mode'], 'attention renders nothing without data; it took the bridge count\'s slot');
-  assert.deepEqual(right.map((e) => e.id), ['instances', 'shells', 'previews', 'vault']);
+  assert.deepEqual(right.map((e) => e.id), ['instances', 'vault']);
   assert.deepEqual(renderSlot(STATUS_BAR_MODULES, 'center', { compact: false, data }), []);
   assert.deepEqual(renderSlot(STATUS_BAR_MODULES, 'center', { compact: false, data: { ...data, voiceCallActive: true } }).map(entry => entry.id), ['voice-call']);
   // Every module is told whether it is compact.
-  assert.equal(right[3].node, 'vault:false');
-  assert.equal(renderSlot(STATUS_BAR_MODULES, 'right', { compact: true, data })[3].node, 'vault:true');
-  const count = right[1].node as any;
+  assert.equal(right[1].node, 'vault:false');
+  assert.equal(renderSlot(STATUS_BAR_MODULES, 'right', { compact: true, data })[1].node, 'vault:true');
+  const count = right[0].node as any;
   assert.equal(count.props.compact, false);
-  assert.equal(count.props.value, '5');
-  assert.equal((renderSlot(STATUS_BAR_MODULES, 'right', { compact: true, data })[1].node as any).props.compact, true);
+  assert.equal(count.props.value, '1');
+  assert.equal((renderSlot(STATUS_BAR_MODULES, 'right', { compact: true, data })[0].node as any).props.compact, true);
 });
 
 test('REQ-SHORTCUT-MODE-8 / REQ-SB-1: mode module shows NOR/INS on every viewport as plain colored text', () => {

@@ -3,7 +3,6 @@ import { useRef, type ReactNode } from 'react';
 import { Icon, type IconName } from '@ui';
 import { useBottomChromeVar } from '../responsive';
 import type { ShortcutMode } from '../../../services/shortcuts/shortcutLogic';
-import type { ShellCounts } from './statusBarModel';
 
 /**
  * Global bottom status bar (REQ-BAR-1), in the spirit of a tmux status line: three
@@ -20,7 +19,6 @@ export type StatusBarSlot = 'left' | 'center' | 'right';
 /** Data the shell gathers once and hands to every module. Extend as modules need. */
 export type StatusBarData = {
   runningInstances: number;
-  shells: ShellCounts;
   shortcutMode: ShortcutMode;
   /** Derived by the bar from the app-level call provider. */
   voiceCallActive?: boolean;

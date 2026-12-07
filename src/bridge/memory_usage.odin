@@ -69,11 +69,11 @@ bridge_topic_citations :: proc(text: string, ids: ^[dynamic]string) {
 // memory ID. Apply the byte extent to the input before decrypting vault text.
 Bridge_Memory_Citation_Open :: #type proc(owned: string) -> string
 
-bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, open: Bridge_Memory_Citation_Open, extent: int = -1, trim: bool = false, topics: ^[dynamic]string = nil) {
+bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, open: Bridge_Memory_Citation_Open, extent: int = -1, trim: bool = false, topics: ^[dynamic]string = nil, recall: ^[dynamic]string = nil) {
 	if arr, array := v.(json.Array); array {
 		if extent == -1 {
 			for entry in arr {
-				if _, ok := entry.(json.String); ok do bridge_memory_scan_citation_field(entry, ids, open, topics=topics)
+				if _, ok := entry.(json.String); ok do bridge_memory_scan_citation_field(entry, ids, open, topics=topics, recall=recall)
 			}
 		}
 		return
@@ -92,39 +92,49 @@ bridge_memory_scan_citation_field :: proc(v: json.Value, ids: ^[dynamic]string, 
 	}
 	plain := open(strings.clone(text))
 	defer delete(plain)
-	bridge_memory_citations(plain, ids)
+	if ids != nil do bridge_memory_citations(plain, ids)
 	if topics != nil do bridge_topic_citations(plain, topics)
+	if recall != nil do recall_citation_tokens(plain, recall)
 }
 
 // The Hub confirms which input fields survived each committed lease variant.
 // Do not infer persistence from a 2xx, or count a nested summary which the
 // Hub overwrites in all full handoff facets.
-bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result, open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned, topics: ^[dynamic]string = nil) -> []string {
+//
+// recall, when given, also receives every recall item id the same text names
+// (REQ-CITE-3). Chat replies are scanned only for recall: they never count as
+// memory or topic usage.
+bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_Local_Relay_Result, open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned, topics: ^[dynamic]string = nil, recall: ^[dynamic]string = nil) -> []string {
 	if !relay.ok || relay.status < 200 || relay.status >= 300 do return nil
 	switch method {
 	case "agent.task.comment", "agent.lease.submit", "agent.lease.handoff", "agent.lease.switch", "agent.lease.block":
+	case "agent.chat.send": if recall == nil do return nil
 	case: return nil
 	}
 	value, err := json.parse_string(params, allocator = context.temp_allocator)
 	if err != nil do return nil
 	obj, ok := value.(json.Object)
 	if !ok do return nil
+	if method == "agent.chat.send" {
+		bridge_memory_scan_citation_field(obj["body"], nil, open, recall=recall)
+		return nil
+	}
 	ids := make([dynamic]string, context.temp_allocator)
 	if method == "agent.task.comment" {
-		bridge_memory_scan_citation_field(obj["body"], &ids, open, topics=topics)
+		bridge_memory_scan_citation_field(obj["body"], &ids, open, topics=topics, recall=recall)
 		return ids[:]
 	}
 	envelope: struct {data: struct {memory_citation_receipt: contracts.Memory_Citation_Receipt}}
 	if json.unmarshal_string(relay.body, &envelope, allocator = context.temp_allocator) != nil do return nil
 	receipt := envelope.data.memory_citation_receipt
 	if receipt.summary_bytes > 0 {
-		bridge_memory_scan_citation_field(obj["summary"], &ids, open, receipt.summary_bytes, receipt.summary_trimmed, topics)
+		bridge_memory_scan_citation_field(obj["summary"], &ids, open, receipt.summary_bytes, receipt.summary_trimmed, topics, recall=recall)
 	}
 	if receipt.details_saved {
 		if handoff, valid := obj["handoff"].(json.Object); valid {
-			bridge_memory_scan_citation_field(handoff["decisions"], &ids, open, topics=topics)
-			bridge_memory_scan_citation_field(handoff["dead_ends"], &ids, open, topics=topics)
-			bridge_memory_scan_citation_field(handoff["next_steps"], &ids, open, receipt.next_steps_bytes, topics=topics)
+			bridge_memory_scan_citation_field(handoff["decisions"], &ids, open, topics=topics, recall=recall)
+			bridge_memory_scan_citation_field(handoff["dead_ends"], &ids, open, topics=topics, recall=recall)
+			bridge_memory_scan_citation_field(handoff["next_steps"], &ids, open, receipt.next_steps_bytes, topics=topics, recall=recall)
 		}
 	}
 	return ids[:]
@@ -132,10 +142,12 @@ bridge_memory_write_citation_ids :: proc(method, params: string, relay: Bridge_L
 
 bridge_report_memory_write_citations :: proc(method, params: string, relay: Bridge_Local_Relay_Result,
 	state_arg: ^Task_Chain_Search_State = nil,
-	open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned) {
+	open: Bridge_Memory_Citation_Open = bridge_bootstrap_decrypt_owned, instance_id: string = "") {
 	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
 	topics := make([dynamic]string, context.temp_allocator)
-	ids := bridge_memory_write_citation_ids(method, params, relay, open, &topics)
+	recall := make([dynamic]string, context.temp_allocator)
+	ids := bridge_memory_write_citation_ids(method, params, relay, open, &topics, &recall if instance_id != "" else nil)
+	if len(recall) > 0 do recall_citation_capture_cited(method, params, relay.body, instance_id, recall[:])
 	if bridge_heartbeat_stats_enabled() do recall_telemetry_hints_cited(recall_telemetry_count_hint_citations(state, ids, topics[:]))
 	if len(topics) > 0 {
 		sync.rw_mutex_lock(&state.mutex)

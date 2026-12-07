@@ -399,7 +399,7 @@ function Device({ device, visible, route }: { device: keyof typeof devices; visi
           </FloatingComposerDock>
         </main>
         <StatusBar compact={Boolean(mobileScenario) || params.get('layout') === 'compact'} modules={STATUS_BAR_MODULES} data={{
-          runningInstances: 2, shells: { shells: 0, previews: 0, capped: false },
+          runningInstances: 2,
           shortcutMode: 'normal', renderVaultToggle: () => null,
         }} />
         {visible && <CallConflictDialog />}

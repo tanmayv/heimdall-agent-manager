@@ -330,7 +330,7 @@ test('status bar: attention pill takes the left slot, rings for unseen items, re
   const { attentionModule } = await import('../src/ui/components/shell/statusBar/modules.tsx');
   const { renderToStaticMarkup } = await import('react-dom/server');
   assert.equal(attentionModule.slot, 'left');
-  const base: any = { runningInstances: 0, shells: { shells: 0, previews: 0, capped: false }, shortcutMode: 'normal', renderVaultToggle: () => null };
+  const base: any = { runningInstances: 0, shortcutMode: 'normal', renderVaultToggle: () => null };
   assert.equal(attentionModule.render({ compact: false, data: base }), null);
   let opened = 0;
   const render = (attention: any, compact = false) => attentionModule.render({ compact, data: { ...base, attention } }) as any;

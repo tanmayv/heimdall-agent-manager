@@ -71,7 +71,7 @@ export function writeUserLastRoute(userId: string, routeHash: string): void {
 }
 
 /**
- * REQ-SWFIX-ROUTE-1: ids in `#/projects/<id>`, `#/agents/<id>`, `#/shells/<id>` and the
+ * REQ-SWFIX-ROUTE-1: ids in `#/projects/<id>`, `#/agents/<id>`, `#/chains/<id>` and the
  * like belong to one account and answer 403/404 for another, so a switch lands on the
  * target's own saved route or on `#/home`, never on the previous account's hash.
  */

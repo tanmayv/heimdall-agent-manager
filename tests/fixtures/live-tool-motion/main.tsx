@@ -33,7 +33,7 @@ const store = configureStore({
 const message = (n: number, own = false) => ({ key: 'm' + n, messageId: 'm' + n,
   body: 'Conversation message ' + n, isUser: own, createdUnixMs: 1, messageType: 'tool_activity', metadata: {} });
 const fixture: any = {
-  scrollWrites: [], opened: [],
+  scrollWrites: [],
   deliveryTimes: [],
   setCalls(ids: number[], status = 'completed') {
     const next = ids.map((id) => ({ ...snapshot('inst_fixture').active[0],
@@ -97,7 +97,7 @@ function App() {
     </div>
     <ChatMessageList conversationKey="fixture" debugPrefix="fixture" messages={messages as any}
       bottomInset={inset} renderMessageBody={({ message }) => <div style={{ height: 64 }}>{message.body}</div>}>
-      <LiveToolActivity instanceId="inst_fixture" onOpenShell={(id) => fixture.opened.push(id)} />
+      <LiveToolActivity instanceId="inst_fixture" />
     </ChatMessageList>
   </div>;
 }

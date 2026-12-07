@@ -350,7 +350,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
 	// Switch has already committed the handoff before this Bridge installs the
 	// next task's pack. A local checkout/materialization failure cannot undo it.
-	bridge_report_memory_write_citations(method, eff, relay)
+	bridge_report_memory_write_citations(method, eff, relay, instance_id = rec.agent_instance_id)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
 		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body); code != "" {
@@ -1005,10 +1005,14 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	}
 
 	prior_budget := 2_400 if max_bytes <= 0 else min(2_400, max_bytes - len(rendered))
-	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered, &trace)
+	shown := make([dynamic]string, context.temp_allocator)
+	doc.prior_work = prompt_recall_prior(current_recall, allowed_memory, prior_budget, delivered, &trace, &shown)
 	// Only real excerpts count: the bootstrap marker and vault-lock strip key off them.
 	if prior_bytes != nil do prior_bytes^ = len(doc.prior_work)
 	attached := doc.prior_work != ""
+	// REQ-CITE-2: re-renders of the same lease are deduplicated by the store.
+	if attached do recall_citation_capture_shown(.Task, task_id, "", task_id,
+		jsonx.extract_string(lease_obj, "holder_instance_id", "", true, context.temp_allocator), shown[:])
 	if doc.prior_work == "" do doc.prior_work = prompt_recall_not_loaded(trace.status, goal if goal != "" else title, prior_budget)
 	// One outcome per lease: disabled, unscoped or sealed briefs are not counted.
 	if recall != nil {

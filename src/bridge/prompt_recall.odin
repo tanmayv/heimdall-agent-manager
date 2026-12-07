@@ -248,7 +248,7 @@ prompt_recall_prior_eligible :: proc(hit: Task_Chain_Search_Hit, allowed_memory:
 }
 
 prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[string]bool, max_bytes: int,
-	delivered: ^[dynamic]string, trace: ^Recall_Delivery_Trace) -> string {
+	delivered: ^[dynamic]string, trace: ^Recall_Delivery_Trace, shown: ^[dynamic]string = nil) -> string {
 	if selection == nil || !selection.available do return ""
 	if max_bytes <= 0 {
 		trace.bytes = len(selection.prior)
@@ -287,6 +287,7 @@ prompt_recall_prior :: proc(selection: ^Prompt_Recall, allowed_memory: map[strin
 		strings.write_string(&b, line)
 		count += 1
 		if delivered != nil && hit.kind == "memory" do append(delivered, strings.clone(hit.id))
+		if shown != nil do append(shown, strings.clone(hit.id, context.temp_allocator))
 	}
 	trace.attached = count
 	return strings.to_string(b)

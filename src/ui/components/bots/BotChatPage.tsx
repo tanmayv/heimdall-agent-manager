@@ -20,7 +20,6 @@ import { buildConversationHash, replaceHash } from '../../utils/conversationUrl'
 
 import ChatMessageList from '../chat/ChatMessageList';
 import LiveToolActivity from '../extension/LiveToolActivity';
-import { navigateTo, shellViewHref } from '../shells/shellModel';
 import {
   MessageComposerActions, MessageComposerInput, useComposerDockInset, useComposerExpanded,
 } from '../chat/MessageComposer';
@@ -325,7 +324,6 @@ function BotChatView({ bot }: { bot: BotView }) {
             conversationId={runtimeConversation}
             instanceId={runtimeInstance}
             members={[{ instanceId: runtimeInstance, displayName: bot.display_name }]}
-            onOpenShell={sessionId => navigateTo(shellViewHref(sessionId))}
           />
         ) : null}
       </ChatMessageList>

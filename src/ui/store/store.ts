@@ -29,7 +29,6 @@ import inputPreferencesReducer, { inputPreferencesMiddleware, setupInputPreferen
 import vaultReducer from './vaultSlice';
 import deviceVaultReducer from './deviceVaultSlice';
 import searchTitleReducer from './searchTitleSlice';
-import shellReducer from './shellSlice';
 import workspaceLayoutReducer from './workspaceLayoutSlice';
 import auxPanesReducer from './auxPanesSlice';
 import workspaceChromeReducer from './workspaceChromeSlice';
@@ -53,9 +52,6 @@ const appReducer = combineReducers({
   vault: vaultReducer,
   deviceVault: deviceVaultReducer,
   searchTitle: searchTitleReducer,
-  // REQ-SHELL-6 §6: a push-only tick for the shell consumers that are not RTK
-  // Query caches, so no shell view needs a poller. See shellSlice.ts.
-  shells: shellReducer,
   // Global Workspace: Main split tree of agent chats + ONE aux dock (Jetski parity).
   workspaceLayout: workspaceLayoutReducer,
   auxPanes: auxPanesReducer,

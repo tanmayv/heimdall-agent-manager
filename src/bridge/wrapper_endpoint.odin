@@ -162,6 +162,12 @@ bridge_line_reader_pending :: proc(r: ^Bridge_Line_Reader) -> string {
 	return string(r.buf[r.start:])
 }
 
+// The connection the current thread is serving a local RPC on. A handler that parks
+// for a long time (agent.run.wait) uses it to notice that its caller hung up; every
+// other handler ignores it. Set by both client threads around each request.
+@(thread_local) bridge_local_request_peer: local_socket.Socket
+@(thread_local) bridge_local_request_peer_set: bool
+
 bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 	registered_instance := ""
 	// REQ-XM-4: see bridge_local_endpoint_client_thread — the proxy path takes
@@ -211,7 +217,9 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 			line := strings.trim_space(raw_line)
 			if line == "" do continue
 			if inst, sub_ok := bridge_local_subscribe_instance(line); sub_ok { registered_instance = inst; bridge_wrapper_push_register_unix(inst, client) }
+			bridge_local_request_peer, bridge_local_request_peer_set = client, true
 			resp := bridge_local_endpoint_handle_jsonl_line(line)
+			bridge_local_request_peer_set = false
 			defer delete(resp)
 			resp_line := strings.concatenate({resp, "\n"})
 			defer delete(resp_line)
@@ -283,7 +291,9 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 			line := strings.trim_space(raw_line)
 			if line == "" do continue
 			if inst, sub_ok := bridge_local_subscribe_instance(line); sub_ok { registered_instance = inst; bridge_wrapper_push_register_tcp(inst, client) }
+			bridge_local_request_peer, bridge_local_request_peer_set = local_socket.Socket(client), true
 			resp := bridge_local_endpoint_handle_jsonl_line(line)
+			bridge_local_request_peer_set = false
 			defer delete(resp)
 			resp_line := strings.concatenate({resp, "\n"})
 			defer delete(resp_line)
@@ -637,7 +647,7 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 			return bridge_local_response_data(request_id, data)
 		}
 		if method == "agent.chat.send" && route.path[len(route.path)-1] == "send-to-user" do bridge_hint_note_reply(rec.agent_instance_id)
-		bridge_report_memory_write_citations(method, eff_params, relay)
+		bridge_report_memory_write_citations(method, eff_params, relay, instance_id = rec.agent_instance_id)
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")

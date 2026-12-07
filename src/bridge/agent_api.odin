@@ -421,6 +421,13 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.shell.wait":
 		return Bridge_Agent_Route{kind = .Local, local_op = "shell.wait"}
 
+	// ---- Bridge-owned agent runs (agent_run.odin) ------------------------------
+	// All LOCAL: a run on this bridge is started, waited on, read, listed and
+	// killed with no Hub call at all. A run id names its bridge, so a run on
+	// another bridge is refused here until the Hub relay exists (Phase 3).
+	case "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill":
+		return Bridge_Agent_Route{kind = .Local, local_op = method[len("agent."):]}
+
 	// ---- vault commands (bridge-local vault key inspection) --------------------
 	case "agent.vault.status":
 		return Bridge_Agent_Route{kind = .Local, local_op = "vault.status"}
@@ -507,6 +514,8 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.cards.discard", "agent.cards.accept",
 	     // shell sessions (bridge-local block on a hub-created run)
 	     "agent.shell.wait",
+	     // Bridge-owned agent runs (bridge-local)
+	     "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill",
 	     // vault commands (bridge-local)
 	     "agent.vault.status", "agent.vault.get", "agent.vault.reset",
 	     // telemetry (bridge-local)
@@ -628,6 +637,7 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 		return bridge_local_response_data(request_id, strings.to_string(b))
 	}
 	if op == "shell.wait" do return bridge_shell_wait_rpc(request_id, params, rec)
+	if strings.has_prefix(op, "run.") do return agent_run_rpc(request_id, op, params, rec)
 	if op == "recall" do return bridge_agent_recall_rpc(request_id, params, rec, fetch, timing)
 	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec, fetch, timing)
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub

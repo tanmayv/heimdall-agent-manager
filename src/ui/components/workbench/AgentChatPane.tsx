@@ -112,7 +112,6 @@ import { useActionsAccess } from '../actions/useActionsAccess';
 import { TaskChainSelectorModal } from '../chains/TaskChainSelectorModal';
 import { useIsMobile } from '../shell/responsive';
 import { chromeIconButtonSizeClass } from '../shell/shellChrome';
-import { navigateTo, shellViewHref } from '../shells/shellModel';
 import LiveToolActivity from '../extension/LiveToolActivity';
 import AgentActivityBubbles from '../chat/AgentActivityBubbles';
 import AtMentionPopup, { type MentionEntity } from '../chat/AtMentionPopup';
@@ -2986,7 +2985,6 @@ export function AgentChatPane({
                 displayName: String(member.displayName || member.display_name || ''),
               })),
             ] : [{ instanceId: agentInstanceId, displayName: agentDisplayName }]}
-            onOpenShell={(sessionId) => navigateTo(shellViewHref(sessionId))}
           />
         </ChatMessageList>
         <FloatingComposerDock ref={composerDockRef} data-debug-id="conversation-thread-composer-dock">

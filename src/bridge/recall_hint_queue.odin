@@ -448,6 +448,7 @@ bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool
 		}
 		if delivered && num > 0 {
 			recall_telemetry_hint_fired()
+			recall_citation_capture_shown(.Message, row.req.message, row.req.conversation, "", row.req.instance, row.citations[:])
 			sync.mutex_lock(&state.message_recall_seen_mu)
 			recall_message_remember(state,row.req.conversation,hits[:num])
 			sync.mutex_unlock(&state.message_recall_seen_mu)
