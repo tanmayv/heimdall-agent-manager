@@ -11,6 +11,7 @@ import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import placement "odin_test:hub/service/placement"
+import fleet_settings "odin_test:hub/service/fleet_settings"
 import providergroup "odin_test:hub/service/providergroup"
 import provider_service "odin_test:hub/service/provider"
 
@@ -310,3 +311,56 @@ failover_acp_pass_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_T
 
 @(test)
 test_provider_group_launch_acp_passes :: proc(t: ^testing.T) {failover_test_run(t, failover_acp_pass_scenario)}
+
+// REQ-PG-5 adoption outside start: a Fleet runtime naming a group resolves to
+// its representative entry and compares by group; a new instance created with
+// a group stores it with that entry; a grouped instance whose saved entry is
+// no longer launchable stays launchable through the group.
+failover_adoption_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	g, gerr := providergroup.create(&f.groups, "owner", providergroup.Group_Input{name = "Adopt", entries = []contracts.Provider_Group_Entry{
+		{position = 0, provider = "copilot"}, // absent on brg
+		{position = 1, provider = "pi", model = f.pi},
+	}})
+	if !testing.expect(t, gerr.code == .None, gerr.message) do return
+	s := fleet_service(&h.service)
+	r, err := fleet_settings.group_runtime_resolve(&s, "owner", "brg", "agt", {provider_group_id = g.provider_group_id, provider_group_strategy = "lru"})
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect(t, r.provider == "pi" && r.model == f.pi && r.provider_group_id == g.provider_group_id && r.provider_group_strategy == "lru", "representative entry, normalized strategy")
+	_, err = fleet_settings.group_runtime_resolve(&s, "owner", "brg", "agt", {provider_group_id = g.provider_group_id, provider_group_strategy = "fastest"})
+	testing.expect_value(t, err.cause, "provider_group_invalid_strategy")
+	resolved, rerr := fleet_settings.resolve(&s, "owner", "brg", "agt", {provider_group_id = g.provider_group_id})
+	testing.expect(t, rerr.code == .None && resolved.runtime.provider == "pi" && resolved.runtime.provider_group_id == g.provider_group_id, "resolve keeps the group")
+	domain.fleet_runtime_destroy(resolved.runtime)
+	testing.expect(t, domain.fleet_runtime_equal({"pi", "pi", f.pi, g.provider_group_id, "lru"}, {"codex", "codex", "x", g.provider_group_id, "lru"}), "group runtimes compare by group and strategy, not entry")
+	testing.expect(t, !domain.fleet_runtime_equal({"pi", "pi", f.pi, g.provider_group_id, ""}, {"pi", "pi", f.pi, g.provider_group_id, "ordered"}), "\"\" (the group's own strategy) is not an override")
+	testing.expect(t, !domain.fleet_runtime_equal({"pi", "pi", f.pi, g.provider_group_id, ""}, {"pi", "pi", f.pi, "", ""}), "a group never equals a plain runtime")
+
+	created, ok, cerr := create_instance_stopped(&h.service, start_test_auth(), {agent_id = "agt", bridge_id = "brg", provider_group_id = g.provider_group_id, provider_group_strategy = "round_robin"})
+	if testing.expect(t, ok, cerr.message) {
+		testing.expect(t, created.provider == "pi" && created.model == f.pi, "the new instance stores the representative entry")
+		testing.expect_value(t, created.provider_group_id, g.provider_group_id)
+		testing.expect_value(t, created.provider_group_strategy, "round_robin")
+		domain.agent_instance_destroy(&created)
+	}
+
+	// "inst" runs codex; with codex gone from the bridge its saved entry is
+	// not launchable, but a group with pi keeps it launchable.
+	_, perr := iface.bridge_provider_status_upsert(&h.pr, {bridge_id = "brg", provider = "codex", state = "absent", checked_at = START_TEST_NOW})
+	testing.expect_value(t, perr.code, domain.Error_Code.None)
+	row := start_test_row(t, h)
+	selection, lerr := launch_selection_launchable(&h.service, row)
+	testing.expect(t, lerr.code != .None, "a plain instance pinned to an absent provider is not launchable")
+	domain.fleet_runtime_destroy(selection)
+	domain.agent_instance_destroy(&row)
+	set, serr := iface.agent_set_provider_group(&h.ar, "inst", g.provider_group_id, "")
+	testing.expect(t, set, serr.message)
+	row = start_test_row(t, h)
+	selection, lerr = launch_selection_launchable(&h.service, row)
+	testing.expect(t, lerr.code == .None, lerr.message)
+	testing.expect(t, selection.provider == "pi" && selection.provider_group_id == g.provider_group_id, "the group's representative stands in")
+	domain.fleet_runtime_destroy(selection)
+	domain.agent_instance_destroy(&row)
+}
+
+@(test)
+test_provider_group_adoption_fleet_and_instances :: proc(t: ^testing.T) {failover_test_run(t, failover_adoption_scenario)}

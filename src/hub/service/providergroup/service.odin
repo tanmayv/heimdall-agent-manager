@@ -73,6 +73,17 @@ detail_error :: proc(code: domain.Error_Code, cause, message: string) -> domain.
 	return e
 }
 
+// invalid_strategy_error refuses a strategy override that names no strategy.
+invalid_strategy_error :: proc() -> domain.Domain_Error {
+	return detail_error(.Unprocessable_Entity, "provider_group_invalid_strategy", "unknown provider group strategy")
+}
+
+// unavailable_error refuses a Provider Group reference where no Provider
+// Group service is wired.
+unavailable_error :: proc() -> domain.Domain_Error {
+	return detail_error(.Provider_Unavailable, "provider_group_unavailable", "provider groups are not available on this Hub")
+}
+
 // normalize_entries trims every field, stores the default profile under its
 // effective id (the provider id, as fleet settings do) so "" and "claude"
 // cannot be two entries, validates the list (contracts) and that each
@@ -495,7 +506,7 @@ expand_rules :: proc(s: ^Service, owner: string, rules: []placement.Rule, alloca
 	grouped := false
 	for r in rules do if r.provider_group_id != "" {grouped = true; break}
 	if !grouped do return rules, {}
-	if s == nil do return nil, domain.domain_error(.Provider_Unavailable, "provider groups are not available on this Hub", `{"code":"provider_group_unavailable"}`)
+	if s == nil do return nil, unavailable_error()
 	out := make([dynamic]placement.Rule, allocator)
 	for r in rules {
 		if r.provider_group_id == "" {append(&out, r); continue}

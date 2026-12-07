@@ -23,9 +23,9 @@ Service :: struct {
 group_runtime_resolve :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: string, r: domain.Fleet_Runtime) -> (domain.Fleet_Runtime, domain.Domain_Error) {
 	if r.provider_group_id == "" do return r, {}
 	if r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
-		return {}, domain.domain_error(.Unprocessable_Entity, "unknown provider group strategy", `{"code":"provider_group_invalid_strategy"}`)
+		return {}, providergroup.invalid_strategy_error()
 	}
-	if s.groups == nil do return {}, domain.domain_error(.Provider_Unavailable, "provider groups are not available on this Hub", `{"code":"provider_group_unavailable"}`)
+	if s.groups == nil do return {}, providergroup.unavailable_error()
 	ref := domain.provider_group_ref_of(r.provider_group_id, r.provider_group_strategy, "", "", "")
 	p, profile, model, err := providergroup.representative(s.groups, string(owner), agent_id, bridge_id, ref, context.temp_allocator)
 	if err.code != .None do return {}, err
@@ -44,9 +44,9 @@ group_check :: proc(s: ^Service, owner: domain.User_ID, bridge_id, agent_id: str
 		return err
 	}
 	if r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
-		return domain.domain_error(.Unprocessable_Entity, "unknown provider group strategy", `{"code":"provider_group_invalid_strategy"}`)
+		return providergroup.invalid_strategy_error()
 	}
-	if s.groups == nil do return domain.domain_error(.Provider_Unavailable, "provider groups are not available on this Hub", `{"code":"provider_group_unavailable"}`)
+	if s.groups == nil do return providergroup.unavailable_error()
 	_, err := providergroup.resolve_spec(s.groups, string(owner), domain.provider_group_ref_of(r.provider_group_id, r.provider_group_strategy, "", "", ""), context.temp_allocator)
 	return err
 }

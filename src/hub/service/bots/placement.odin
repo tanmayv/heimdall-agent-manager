@@ -51,7 +51,7 @@ bots_validate_placement :: proc(
 ) -> domain.Domain_Error {
 	ps := bots_placement(s)
 	for row in rows do if row.provider_group_id != "" && row.provider_group_strategy != "" && domain.provider_group_strategy_normalize(row.provider_group_strategy) == "" {
-		return bots_detail_error(.Unprocessable_Entity, "provider_group_invalid_strategy")
+		return providergroup.invalid_strategy_error()
 	}
 	if _, e := bots_placement_rules(s, owner, rows); e.code != .None do return e
 	return placement.validate_rules(&ps, owner, bots_rules(rows), domain.BOT_MAX_PLACEMENT_CANDIDATES)

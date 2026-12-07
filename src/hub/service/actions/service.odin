@@ -552,7 +552,7 @@ filter_test :: proc(s:^Service,input:contracts.Action_Filter_Test_Request)->cont
 // known strategy and a group of the owner (providergroup.expand_rules).
 validate_group_rules :: proc(groups: ^providergroup.Service, owner: string, rules: []placement.Rule) -> domain.Domain_Error {
 	for r in rules do if r.provider_group_id != "" && r.provider_group_strategy != "" && domain.provider_group_strategy_normalize(r.provider_group_strategy) == "" {
-		return domain.domain_error(.Unprocessable_Entity, "unknown provider group strategy", `{"code":"provider_group_invalid_strategy"}`)
+		return providergroup.invalid_strategy_error()
 	}
 	_, err := providergroup.expand_rules(groups, owner, rules)
 	return err

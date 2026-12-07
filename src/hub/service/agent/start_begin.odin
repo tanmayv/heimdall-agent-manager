@@ -11,6 +11,7 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import project_service "odin_test:hub/service/project"
+import providergroup "odin_test:hub/service/providergroup"
 import dbt "odin_test:hub/platform/dbtelemetry"
 
 START_REF_MAX_BYTES :: 128
@@ -173,7 +174,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	group_launch, grouped, group_err := launch_group_select(service, next, req.reason, req.exclude)
 	if group_err.code != .None do return {}, group_err
 	if next.provider_group_id != "" {
-		if !grouped do return {}, domain.domain_error(.Provider_Unavailable, "provider groups are not available on this Hub", `{"code":"provider_group_unavailable"}`)
+		if !grouped do return {}, providergroup.unavailable_error()
 		sel := group_launch.selection
 		next.provider, next.provider_profile, next.model = sel.entry.provider, sel.entry.provider_profile, sel.model
 		_, valid, validation_err := validate_pinned_provider_model(service, auth, next, next.provider, next.model)
