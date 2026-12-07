@@ -12,6 +12,7 @@ import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import delivery "odin_test:hub/service/delivery"
+import events "odin_test:hub/service/events"
 import project_service "odin_test:hub/service/project"
 
 // Cross-bridge agent runs: the Hub's STATELESS relay (design art_18eee3f2f229fe9b,
@@ -173,10 +174,22 @@ agent_run_start_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !domain.is_vault_armored(body.enc_spec) do return respond_error(domain.domain_error(.Validation_Failed, "enc_spec (a sealed run spec) is required"), req.request_id)
 	if len(body.label) > AGENT_RUN_LABEL_MAX do return respond_error(domain.domain_error(.Validation_Failed, "label is too long"), req.request_id)
 	if body.run_timeout_ms < 0 do return respond_error(domain.domain_error(.Validation_Failed, "run_timeout_ms must not be negative"), req.request_id)
-	return agent_run_relay(h, req, auth, bridge_id, contracts.Agent_Run_Command{
+	relayed := agent_run_relay(h, req, auth, bridge_id, contracts.Agent_Run_Command{
 		type = contracts.AGENT_RUN_START_COMMAND, run_id = body.run_id, enc_spec = body.enc_spec,
 		label = body.label, background = body.background, run_timeout_ms = body.run_timeout_ms,
 	}, AGENT_RUN_RELAY_START_TIMEOUT_MS)
+	if relayed.status == 200 {
+		// Display only: the target never reports a relayed run, so the Hub does. The
+		// sealed cmd is unknown here; the plaintext label is all the row can show.
+		summary, truncated := contracts.agent_run_event_summary(body.label)
+		agent_run_event_publish(h, auth.user_id, contracts.Agent_Run_Event_Wire{
+			type = contracts.AGENT_RUN_EVENT_FRAME, phase = contracts.AGENT_RUN_EVENT_STARTED, run_id = body.run_id,
+			agent_instance_id = auth.agent_instance_id, bridge_id = bridge_id, status = "running",
+			summary = summary, summary_truncated = truncated,
+			started_unix_ms = time.to_unix_nanoseconds(time.now()) / 1_000_000, remote = true,
+		})
+	}
+	return relayed
 }
 
 // GET /api/v1/bridges/{bridge_id}/agent-runs/{run_id}/status
@@ -287,6 +300,14 @@ _agent_run_exited_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner: string, e
 	}
 	host := inst.bridge_id // the CALLER's bridge, never the bridge the run ran on
 
+	// 0. The owner's live UI row ends (display only; a re-sent report repeats it, which
+	//    the UI absorbs).
+	agent_run_event_publish(h, owner, contracts.Agent_Run_Event_Wire{
+		type = contracts.AGENT_RUN_EVENT_FRAME, phase = contracts.AGENT_RUN_EVENT_EXITED, run_id = ev.run_id,
+		agent_instance_id = ev.agent_instance_id, bridge_id = bridge_id, status = ev.status,
+		finished_unix_ms = max(ev.finished_unix_ms, 0), exit_code = ev.exit_code, remote = true,
+	})
+
 	// 1. Wake a parked foreground wait. Fire-and-forget: the caller polls every 15s
 	//    anyway, and a host that is offline has no waiter to wake.
 	if host != "" {
@@ -317,4 +338,46 @@ _agent_run_exited_apply :: proc(h: ^Bridge_Handlers, bridge_id, owner: string, e
 		return .Failed
 	}
 	return .Applied
+}
+
+// ---- agent_run_event (display only) ---------------------------------------------------
+//
+// Best-effort lifecycle rows for the owner's LiveToolActivity (contracts.AGENT_RUN_EVENT_FRAME).
+// A bridge sends one for each LOCAL run start/exit; the Hub builds the relayed ones above.
+// Either way the event goes straight to the in-memory User_Event_Bus: no SQLite write,
+// no shell_sessions row, no outbox, no ack, nothing kept once the fan-out returns.
+
+// agent_run_event_publish fans one validated event out to the owner's user sockets.
+agent_run_event_publish :: proc(h: ^Bridge_Handlers, owner_user_id: string, ev: contracts.Agent_Run_Event_Wire) {
+	if h == nil || h.event_bus == nil || owner_user_id == "" do return
+	body, err := json.marshal(ev, allocator = context.temp_allocator)
+	if err != nil do return
+	events.publish_raw_to_user(h.event_bus, owner_user_id, string(body))
+}
+
+// agent_run_event_from_bridge handles a bridge's agent_run_event frame. bridge_id and
+// owner come from the socket ("" owner = look it up). A bridge may speak only for runs
+// whose id names it, of agents it hosts that belong to its owner, and never for a
+// relayed run (the Hub reports those). Anything else is dropped without an answer.
+// Returns whether the event was published (tests).
+agent_run_event_from_bridge :: proc(h: ^Bridge_Handlers, bridge_id, owner, text: string) -> bool {
+	ev: contracts.Agent_Run_Event_Wire
+	if json.unmarshal_string(text, &ev, allocator = context.temp_allocator) != nil do return false
+	if ev.remote || !contracts.agent_run_event_valid(ev, bridge_id) do return false
+	if ev.bridge_id != bridge_id do return false
+	owner := owner
+	if owner == "" {
+		if h.bridges == nil do return false
+		bridge, found, _ := iface.bridge_get_bridge(h.bridges.repo, bridge_id)
+		if !found do return false
+		owner = strings.clone(string(bridge.owner_user_id), context.temp_allocator)
+		domain.bridge_destroy(&bridge)
+	}
+	if h.agents == nil || h.event_bus == nil do return false
+	inst, found, _ := iface.agent_get_instance(h.agents.agents, ev.agent_instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	if string(inst.owner_user_id) != owner || inst.bridge_id != bridge_id do return false
+	agent_run_event_publish(h, owner, ev)
+	return true
 }

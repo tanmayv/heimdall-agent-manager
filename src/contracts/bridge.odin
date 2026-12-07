@@ -190,3 +190,8 @@ BRIDGE_READY_START_BEGIN :: "start_begin"
 //    "failures":3,"since_unix_ms":…,"error":{"code":…,"reason":…,"hub_status":…}}
 AGENT_WAKE_STUCK_FRAME :: "agent_wake_stuck"
 BRIDGE_READY_WAKE_STUCK_REPORT :: "wake_stuck_report"
+
+// A Bridge sends agent_run_event (contracts.AGENT_RUN_EVENT_FRAME, display only) only to
+// a Hub whose bridge_ready carried BRIDGE_READY_AGENT_RUN_EVENTS (true): an older Hub
+// refuses unknown frames out loud (REQ-ERR-PROTO-A), so it gets nothing.
+BRIDGE_READY_AGENT_RUN_EVENTS :: "agent_run_events"

@@ -3,6 +3,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { useToolActivityStream } from '../../api/useToolActivityStream';
 import { validInstanceId, toolCompletionObserverOpened, toolCompletionObserverClosed, toolCompletionsObserved,
   type LiveCall, type LiveCompletion, type ToolActivityState } from '../../store/toolActivitySlice';
+import { AGENT_RUN_STALE_MS, agentRunOutcome, type AgentRunActivityState, type AgentRunRow } from '../../store/agentRunActivitySlice';
 
 export const formatToolDuration = (ms: number) => {
   ms = Math.max(0, ms);
@@ -29,6 +30,21 @@ export type ToolMemberLabel = { instanceId: string; displayName: string };
 
 type DisplayCall = { key: string; id: string; stream: string; name: string; call: LiveCall; completion?: LiveCompletion };
 const streamKey = (epoch: string, generation: number) => JSON.stringify([epoch, generation]);
+// Agent runs (user-WS agent_run_event) are not part of any tool-stream epoch: their
+// rows stay valid whatever the tool stream's availability is.
+const AGENT_RUN_STREAM = 'agent_run';
+const runKey = (id: string, runId: string) => JSON.stringify([id, AGENT_RUN_STREAM, 'shell', runId]);
+const runCall = (run: AgentRunRow): LiveCall => ({
+  call_id: run.run_id, source: 'shell', tool_name: 'shell',
+  summary: run.summary || (run.remote ? 'Command on another bridge' : 'Command'),
+  summary_truncated: run.summary_truncated, shell_session_id: run.run_id, started_at_ms: run.started_at_ms,
+});
+const runCompletion = (run: AgentRunRow): LiveCompletion => {
+  const call = runCall(run);
+  return { call_id: call.call_id, source: call.source, tool_name: call.tool_name, summary: call.summary,
+    summary_truncated: call.summary_truncated, status: agentRunOutcome(run),
+    duration_ms: Math.max(0, run.finished_at_ms - run.started_at_ms), completed_at_ms: run.finished_at_ms };
+};
 
 function useReducedMotion() {
   const [reduced, setReduced] = useState(() => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false);
@@ -205,7 +221,11 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
     if (through !== undefined) dispatch(toolCompletionsObserved({ key: observerKey, through }));
   }, [dispatch, observerKey, through]);
   const capacity = useSelector((state: any) => Boolean(state.toolActivity?.capacityExceeded));
+  const runs = useSelector((state: any) => (state.agentRunActivity as AgentRunActivityState | undefined)?.byInstance);
   const reduced = useReducedMotion();
+  const [now, setNow] = useState(Date.now);
+  const memberName = (id: string) => live?.[id]?.snapshot?.display_name ||
+    roster.find((member) => member.instanceId === id)?.displayName || 'Agent';
   const desired = new Map<string, DisplayCall>();
   for (const id of ids) {
     const member = live?.[id], snapshot = member?.snapshot;
@@ -217,9 +237,21 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
         name: snapshot.display_name || roster.find((member) => member.instanceId === id)?.displayName || 'Agent' });
     }
   }
+  // A running agent run is a live shell row. One whose exit was lost ends itself
+  // once it is older than the bridge's hard cap allows.
+  for (const id of ids) {
+    for (const run of Object.values(runs?.[id] || {})) {
+      if (run.status !== 'running' || now - run.started_at_ms > AGENT_RUN_STALE_MS) continue;
+      const key = runKey(id, run.run_id);
+      desired.set(key, { key, id, stream: AGENT_RUN_STREAM, name: memberName(id), call: runCall(run) });
+    }
+  }
   const [retained, setRetained] = useState<DisplayCall[]>(() => [...desired.values()]);
-  const [seen, setSeen] = useState(() => new Set<string>());
+  // Runs that ended before this view mounted are history, not activity: never replay them.
+  const [seen, setSeen] = useState(() => new Set<string>(ids.flatMap((id) =>
+    Object.keys(runs?.[id] || {}).map((runId) => runKey(id, runId)))));
   const valid = (item: DisplayCall) => {
+    if (item.stream === AGENT_RUN_STREAM) return true;
     const member = live?.[item.id];
     return member?.availability === 'unavailable' || capacity || Boolean(member?.snapshot &&
       streamKey(member.snapshot.epoch, member.snapshot.generation) === item.stream);
@@ -229,10 +261,14 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
   const [previousCapacity, setPreviousCapacity] = useState(capacity);
   const [previousSubscribed, setPreviousSubscribed] = useState(subscribed);
   const [previousPending, setPreviousPending] = useState(pending);
-  if (previous !== live || previousCapacity !== capacity || previousSubscribed !== subscribed || previousPending !== pending) {
+  const [previousRuns, setPreviousRuns] = useState(runs);
+  const [previousRunCount, setPreviousRunCount] = useState(desired.size);
+  if (previous !== live || previousCapacity !== capacity || previousSubscribed !== subscribed || previousPending !== pending ||
+      previousRuns !== runs || previousRunCount !== desired.size) {
     setPrevious(live); setPreviousCapacity(capacity);
     setPreviousSubscribed(subscribed);
     setPreviousPending(pending);
+    setPreviousRuns(runs); setPreviousRunCount(desired.size);
     const observed = new Set(seen);
     const fresh: DisplayCall[] = [];
     const completions = new Map<string, LiveCompletion>();
@@ -261,6 +297,21 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
         observed.add(key);
       }
     }
+    // A run that started and ended between two renders still shows its outcome once.
+    const runCompletions = new Map<string, LiveCompletion>();
+    for (const id of ids) {
+      for (const run of Object.values(runs?.[id] || {})) {
+        const key = runKey(id, run.run_id);
+        if (run.status !== 'running') {
+          const completion = runCompletion(run);
+          runCompletions.set(key, completion);
+          if (!observed.has(key) && !desired.has(key) && !retained.some((item) => item.key === key)) {
+            fresh.push({ key, id, stream: AGENT_RUN_STREAM, name: memberName(id), call: runCall(run), completion });
+          }
+        }
+        observed.add(key);
+      }
+    }
     setSeen(observed);
     setRetained((rows) => [
       ...rows.filter(valid).map((item) => {
@@ -269,6 +320,10 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
         // terminal metadata until this exit ends without restarting its motion.
         const active = desired.get(item.key);
         if (active) return active;
+        if (item.stream === AGENT_RUN_STREAM) {
+          const ended = runCompletions.get(item.key);
+          return ended ? { ...item, completion: ended } : item;
+        }
         const completion = completions.get(item.key) || live?.[item.id]?.snapshot?.completed_since_last.find(
           (call) => call.source === item.call.source && call.call_id === item.call.call_id);
         return completion ? { ...item, completion } : item;
@@ -279,7 +334,6 @@ function ToolRows({ roster, idsKey, conversationId = '', enabled = true }: {
   }
   const remove = useMemo(() => (key: string) => setRetained((rows) => rows.filter((item) => item.key !== key)), []);
   const hasActive = desired.size > 0;
-  const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!hasActive) return;
     setNow(Date.now());

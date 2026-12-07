@@ -23,6 +23,7 @@ import { clearUiSoundTabs } from '../services/uiSounds/tabs';
 import agentActivityReducer from './agentActivitySlice';
 import agentOutputReducer from './agentOutputSlice';
 import toolActivityReducer from './toolActivitySlice';
+import agentRunActivityReducer from './agentRunActivitySlice';
 import cardsReducer from './cardsSlice';
 import themeReducer from './themeSlice';
 import inputPreferencesReducer, { inputPreferencesMiddleware, setupInputPreferencesSync } from './inputPreferencesSlice';
@@ -63,6 +64,7 @@ const appReducer = combineReducers({
   // G12: streamed agent output, UI memory only (never persisted, gone on reload).
   agentOutput: agentOutputReducer,
   toolActivity: toolActivityReducer,
+  agentRunActivity: agentRunActivityReducer,
   [heimdallApi.reducerPath]: heimdallApi.reducer,
 });
 

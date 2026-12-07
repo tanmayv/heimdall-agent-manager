@@ -3,6 +3,7 @@ package contracts
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
+import "core:unicode/utf8"
 
 // Cross-bridge agent runs (`ham-ctl shell run --bridge <other>`), Phase 3 of the
 // agent-only shell redesign (design artifact art_18eee3f2f229fe9b, §2.3 B and §2.4).
@@ -188,4 +189,70 @@ Agent_Run_Wait_Wake_Wire :: struct {
 	target_bridge_id:  string     `json:"target_bridge_id"`,
 	status:            string     `json:"status"`,
 	exit_code:         Maybe(int) `json:"exit_code,omitempty"`,
+}
+
+// ---- agent_run_event: best-effort lifecycle display (Phase 6) -----------------------
+//
+// AGENT_RUN_EVENT_FRAME tells the owner's Web UI that an agent run started or ended, so
+// LiveToolActivity can show it. It is display state only and fire-and-forget at every
+// hop: the bridge sends it on its Hub WS only while connected (dropped otherwise, no
+// ack, no outbox), and the Hub fans it out on the in-memory User_Event_Bus without
+// writing anything. It never carries output.
+//
+//   local run  -> the run's own bridge sends the frame; the Hub validates it, stamps
+//                 nothing new and republishes it to the agent's owner.
+//   relayed run (`--bridge <other>`) -> the Hub itself emits started when the relayed
+//                 start succeeds and exited when the target's agent_run_exited arrives.
+//                 The target bridge never sends agent_run_event for a relayed run: its
+//                 cmd was sealed by the caller for that bridge alone, so the Hub-built
+//                 event carries only the plaintext label, never the command.
+//
+// summary follows the tool-activity rule (docs/ephemeral-tool-activity.md): at most
+// AGENT_RUN_EVENT_SUMMARY_MAX UTF-8 bytes cut at a code-point boundary, the label when
+// there is one, otherwise the command a LOCAL run was registered with.
+AGENT_RUN_EVENT_FRAME       :: "agent_run_event"
+AGENT_RUN_EVENT_STARTED     :: "started"
+AGENT_RUN_EVENT_EXITED      :: "exited"
+AGENT_RUN_EVENT_SUMMARY_MAX :: 512
+
+Agent_Run_Event_Wire :: struct {
+	type:              string     `json:"type"`,
+	phase:             string     `json:"phase"`,
+	run_id:            string     `json:"run_id"`,
+	agent_instance_id: string     `json:"agent_instance_id"`,
+	// The bridge the run executes on (for a relayed run, not the agent's own).
+	bridge_id:         string     `json:"bridge_id"`,
+	status:            string     `json:"status"`,
+	summary:           string     `json:"summary,omitempty"`,
+	summary_truncated: bool       `json:"summary_truncated,omitempty"`,
+	started_unix_ms:   i64        `json:"started_unix_ms,omitempty"`,
+	finished_unix_ms:  i64        `json:"finished_unix_ms,omitempty"`,
+	exit_code:         Maybe(int) `json:"exit_code,omitempty"`,
+	remote:            bool       `json:"remote,omitempty"`,
+}
+
+// agent_run_event_summary bounds a display summary (a slice of text, no allocation).
+agent_run_event_summary :: proc(text: string) -> (summary: string, truncated: bool) {
+	cut := min(len(text), AGENT_RUN_EVENT_SUMMARY_MAX)
+	for cut > 0 && cut < len(text) && (text[cut] & 0xC0) == 0x80 do cut -= 1
+	return text[:cut], cut < len(text)
+}
+
+// agent_run_event_valid checks a lifecycle event against the shape the UI relies on:
+// a well-formed run id naming bridge_id, a known phase with a status that fits it, a
+// bounded agent id and a bounded UTF-8 summary.
+agent_run_event_valid :: proc(ev: Agent_Run_Event_Wire, bridge_id: string) -> bool {
+	if ev.type != AGENT_RUN_EVENT_FRAME || !agent_run_id_routes_to(ev.run_id, bridge_id) do return false
+	agent := strings.trim_space(ev.agent_instance_id)
+	if agent == "" || agent != ev.agent_instance_id || len(agent) > 128 do return false
+	switch ev.phase {
+	case AGENT_RUN_EVENT_STARTED:
+		if ev.status != "running" do return false
+	case AGENT_RUN_EVENT_EXITED:
+		if !agent_run_status_known(ev.status) || ev.status == "running" do return false
+	case:
+		return false
+	}
+	if len(ev.summary) > AGENT_RUN_EVENT_SUMMARY_MAX || !utf8.valid_string(ev.summary) do return false
+	return ev.started_unix_ms >= 0 && ev.finished_unix_ms >= 0
 }

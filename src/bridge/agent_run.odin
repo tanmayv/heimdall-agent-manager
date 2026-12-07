@@ -567,6 +567,9 @@ agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: 
 	sync.mutex_unlock(&_agent_runs_mu)
 	if persist {
 		_ = agent_run_save_spec(dir, updated)
+		// Display only (agent_run_events.odin): a run that already ended was reported
+		// by its finalize, so a late "started" would resurrect a finished row.
+		_ = agent_run_event_emit(updated, contracts.AGENT_RUN_EVENT_STARTED)
 		agent_run_free(updated)
 	}
 
@@ -627,6 +630,7 @@ agent_run_finalize :: proc(run_id: string, exit_code: int, exit_code_set: bool, 
 	defer delete(dir)
 	_ = agent_run_save_spec(dir, final)
 	if !final.remote do agent_run_ledger_record(data_dir, final, now)
+	_ = agent_run_event_emit(final, contracts.AGENT_RUN_EVENT_EXITED)
 
 	// Terminal state is in the store before any waiter wakes, so a woken waiter
 	// re-reading it always sees the end (W3 in agent_run_waiters.odin: additive).

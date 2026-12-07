@@ -8,6 +8,7 @@ import { Provider, useSelector } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { JSDOM } from 'jsdom';
 import reducer from '../src/ui/store/toolActivitySlice.ts';
+import agentRunReducer from '../src/ui/store/agentRunActivitySlice.ts';
 import LiveToolActivity, { toolNameColor, formatToolDuration } from '../src/ui/components/extension/LiveToolActivity.tsx';
 import ChatMessageList from '../src/ui/components/chat/ChatMessageList.tsx';
 import { heimdallApi } from '../src/ui/api/heimdallApi.ts';
@@ -52,7 +53,7 @@ async function withDom(run: (env: any) => Promise<void>) {
   dom.window.HTMLElement.prototype.scrollTo = () => {};
   globalThis.fetch = async () => { requests++; throw new Error('Unexpected REST request'); };
   const store = configureStore({
-    reducer: { toolActivity: reducer, chat: (s = { session: { userId: 'user1' } }, a: any) =>
+    reducer: { toolActivity: reducer, agentRunActivity: agentRunReducer, chat: (s = { session: { userId: 'user1' } }, a: any) =>
       a.type === 'test/user' ? { session: { userId: a.payload } } : s,
       vault: (s = {}) => s, [heimdallApi.reducerPath]: heimdallApi.reducer },
     middleware: (gdm) => gdm().concat(heimdallApi.middleware),
@@ -738,5 +739,74 @@ test('inactive conversation releases its entire member demand and reopens from a
     assert.equal(env.sockets[0].readyState, 3);
     await env.render(view(true));
     assert.equal(env.sockets.length, 2);
+  });
+});
+
+// Phase 6: agent runs arrive as best-effort user-WS agent_run_event frames and render as
+// ephemeral shell rows, independent of the tool stream and without any REST request.
+const RUN_A = 'run_0123456789abcdef_0123456789ab';
+const runEvent = (over: any = {}) => ({ type: 'agent_run_event', phase: 'started', run_id: RUN_A,
+  agent_instance_id: 'inst_a', bridge_id: 'brg_0123456789abcdef', status: 'running',
+  summary: 'npm run build', ...over });
+
+test('agent_run_event rows: running shell row, then its outcome, then it leaves; other agents stay out', async () => {
+  await withDom(async (env) => {
+    const { q, store, render } = env;
+    await render(React.createElement(LiveToolActivity, { conversationId: 'chat_a', instanceId: 'inst_a',
+      members: [{ instanceId: 'inst_a', displayName: 'Builder' }] }));
+    assert.equal(q('live-tool-activity'), null, 'nothing before any run');
+
+    await act(async () => {
+      handleUserWsEvent(store.dispatch, runEvent({ started_unix_ms: env.now }));
+      handleUserWsEvent(store.dispatch, runEvent({ run_id: 'run_0123456789abcdef_00000000000b', agent_instance_id: 'inst_other' }));
+    });
+    await env.advanceMotion(300);
+    await env.tick(); await env.tick();
+    const row = q('live-tools-shell-' + RUN_A)!;
+    assert.ok(row, 'a running run is a marked shell row');
+    assert.match(row.textContent!, /shell/);
+    assert.match(row.textContent!, /npm run build/);
+    assert.match(row.textContent!, /Builder/);
+    assert.match(row.querySelector('[data-debug-id="live-tools-duration"]')!.textContent!, /^[23]\.\d s$/, 'elapsed time ticks');
+    assert.equal(row.querySelector('[role="img"]')!.getAttribute('aria-label'), 'Running');
+    assert.match(row.querySelector('[role="img"]')!.className, /bg-accent/, 'status dot uses design tokens');
+    assert.equal(q('live-tool-activity')!.querySelectorAll('[data-tool-key]').length, 1, 'another agent\'s run is not shown here');
+    assert.doesNotMatch(q('live-tool-activity')!.textContent!, /\p{Extended_Pictographic}/u, 'no emoji glyphs');
+
+    await act(async () => {
+      handleUserWsEvent(store.dispatch, runEvent({ phase: 'exited', status: 'exited', exit_code: 1, finished_unix_ms: env.now }));
+    });
+    assert.equal(q('live-tools-shell-' + RUN_A), null, 'a finished run is no longer a live shell row');
+    const done = q('live-tool-activity')!.querySelector('[data-debug-id="live-tools-row"]')!;
+    assert.equal(done.querySelector('[role="img"]')!.getAttribute('aria-label'), 'Failed', 'non-zero exit reads as failed');
+    assert.match(done.querySelector('[role="img"]')!.className, /bg-red-500/);
+    await env.advanceMotion();
+    assert.equal(q('live-tool-activity'), null, 'the finished row collapses away');
+    assert.equal(env.requests, 0, 'no GET /shells or other REST refetch');
+  });
+});
+
+test('agent_run_event rows: a run that ended before mount is not replayed; a fast run still shows its outcome', async () => {
+  await withDom(async (env) => {
+    const { q, store, render } = env;
+    await act(async () => {
+      handleUserWsEvent(store.dispatch, runEvent({ started_unix_ms: env.now }));
+      handleUserWsEvent(store.dispatch, runEvent({ phase: 'exited', status: 'exited', exit_code: 0, finished_unix_ms: env.now }));
+    });
+    await render(React.createElement(LiveToolActivity, { conversationId: 'chat_a', instanceId: 'inst_a' }));
+    assert.equal(q('live-tool-activity'), null, 'history is not activity');
+
+    // Started and ended between two renders: shown once with its outcome, then gone.
+    await act(async () => {
+      store.dispatch({ type: 'noop' });
+      handleUserWsEvent(store.dispatch, runEvent({ run_id: 'run_0123456789abcdef_00000000000c', phase: 'exited',
+        status: 'exited', exit_code: 0, remote: true, summary: '', finished_unix_ms: env.now }));
+    });
+    const row = q('live-tool-activity')!.querySelector('[data-debug-id="live-tools-row"]')!;
+    assert.equal(row.querySelector('[role="img"]')!.getAttribute('aria-label'), 'Succeeded');
+    assert.match(row.textContent!, /Command on another bridge/, 'a relayed run without a label never shows a command');
+    await env.advanceMotion();
+    assert.equal(q('live-tool-activity'), null);
+    assert.equal(env.requests, 0);
   });
 });

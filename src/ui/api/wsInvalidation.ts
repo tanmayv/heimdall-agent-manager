@@ -30,6 +30,7 @@ import { GUIDE_AGENT_ID, appendMessage, chatEventReceived, patchChatMessageStatu
 import { wsChainViewRefreshRequested } from '../store/chainViewSlice';
 import { wsRefreshRequested } from '../store/homeSlice';
 import { auditEndedReceived, auditStartedReceived, memoryEventReceived } from '../store/memorySlice';
+import { agentRunEventReceived, parseAgentRunEvent } from '../store/agentRunActivitySlice';
 import { taskEventReceived } from '../store/taskSlice';
 import { agentActionReceived } from '../store/agentActivitySlice';
 import { fireNotificationForWsEvent } from '../services/notificationService';
@@ -1237,6 +1238,13 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
     case 'agent_runtime_changed':
       handleAgentEvent(dispatch, payload, ctx);
       return;
+    // Best-effort agent run start/exit (Hub agent_run_event): an ephemeral
+    // LiveToolActivity row only. No tag is invalidated and nothing is refetched.
+    case 'agent_run_event': {
+      const event = parseAgentRunEvent(payload);
+      if (event) dispatch(agentRunEventReceived(event));
+      return;
+    }
     case 'mcp_worker_available':
       void runMcpWorker();
       return;

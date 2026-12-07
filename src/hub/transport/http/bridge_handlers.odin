@@ -2914,6 +2914,10 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 			_ = write_ws_text_frame_locked(h, bridge_id, client, ack)
 			delete(ack)
 		}
+	case contracts.AGENT_RUN_EVENT_FRAME:
+		// Best-effort display of a LOCAL agent run's start/exit (agent_run_handlers.odin):
+		// straight to the owner's User_Event_Bus, no row, no ack, invalid frames dropped.
+		_ = agent_run_event_from_bridge(h, bridge_id, connection.owner_id if connection != nil else "", text)
 	case contracts.AGENT_WAKE_STUCK_FRAME:
 		if _, ok := bridge_apply_wake_stuck_frame(h, bridge_id, text); !ok {
 			refusal := bridge_protocol_error_frame(type, contracts.wire_error(.Validation_Failed, "invalid_agent_wake_stuck", "agent_wake_stuck could not be parsed"))
@@ -3610,6 +3614,8 @@ bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool,
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_START_BEGIN + "\":true")
 	// This hub accepts agent_wake_stuck (bridge_apply_wake_stuck_frame).
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_WAKE_STUCK_REPORT + "\":true")
+	// This hub accepts agent_run_event (agent_run_event_from_bridge).
+	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_AGENT_RUN_EVENTS + "\":true")
 	strings.write_string(&b, "}}")
 	return strings.to_string(b)
 }

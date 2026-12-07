@@ -672,6 +672,8 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 	sync.atomic_store(&bridge_hub_start_begin_supported, extract_json_bool(text, contracts.BRIDGE_READY_START_BEGIN, false))
 	// Absent on hubs that predate agent_wake_stuck (REQ-WAKE-4): no report is sent.
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, extract_json_bool(text, contracts.BRIDGE_READY_WAKE_STUCK_REPORT, false))
+	// Absent on hubs that predate agent_run_event (agent_run_events.odin): none is sent.
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, extract_json_bool(text, contracts.BRIDGE_READY_AGENT_RUN_EVENTS, false))
 }
 
 // Per-connection heartbeat negotiation (minimal heartbeat plan §4.4, T4). Both start
@@ -685,6 +687,7 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 // capabilities/features.
 bridge_hub_start_begin_supported: bool
 bridge_hub_wake_stuck_report_supported: bool
+bridge_hub_agent_run_events_supported: bool
 bridge_hub_heartbeat_metadata_omission: bool
 // diagnostics_frame_v1: the hub accepts the separate bridge_diagnostics frame. Our
 // heartbeat drops its diagnostic members only once that frame is actually sent
@@ -705,6 +708,7 @@ bridge_hub_reset_heartbeat_negotiation :: proc() {
 	sync.atomic_store(&bridge_hub_features_update_supported, false)
 	sync.atomic_store(&bridge_hub_start_begin_supported, false)
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, false)
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, false)
 }
 
 // Bridge_Heartbeat_Shape selects which optional member groups a heartbeat carries.
@@ -773,6 +777,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 	connection_generation := bridge_command_dispatch_begin_connection()
 	browser_connection(true)
 	defer browser_connection(false)
+	bridge_agent_run_events_connection(true)
+	defer bridge_agent_run_events_connection(false)
 	secure_form_hub_connected(secure_form_generation)
 	defer secure_form_hub_disconnected(secure_form_generation)
 	// PER-CONNECTION inbound chunk reassembly (REQ-SHELL-36). The hub splits any
@@ -861,6 +867,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_pane_capture_expire_pending()
 		bridge_pane_capture_drain_outgoing(conn)
 		bridge_shell_exited_drain_outgoing(conn)
+		bridge_agent_run_events_drain(conn)
 		bridge_update_stop_drain_outgoing(conn)
 		bridge_tool_live_drain(conn)
 		bridge_agent_notified_drain(conn)

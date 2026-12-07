@@ -21,6 +21,9 @@ package main
 //   - the exit envelope and the RPC bodies are real JSON (round-trip through
 //     core:encoding/json);
 //   - ledger: inline prune (45m remote expiry, 5d TTL, 256 cap) and mtime sweep;
+//   - lifecycle display (agent_run_events.odin): a local start/exit queues one
+//     agent_run_event frame each while the Hub link is up, nothing while it is down or
+//     for a relayed run, no output ever, and a failed send drops (never re-queues);
 //   - other agents' runs are refused; a run on another bridge is never served from
 //     this bridge's store (it goes to the Hub relay, agent_run_remote_test.odin).
 
@@ -33,7 +36,9 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
 import local_socket "odin_test:lib/local_socket"
+import ws "odin_test:lib/ws"
 
 AR_TEST_BRIDGE :: "brg_0123456789abcdef"
 AR_TEST_AGENT :: "inst_ar_test_agent"
@@ -152,6 +157,7 @@ Ar_Env :: struct {
 	saved_backend:  Agent_Run_Backend,
 	saved_grace:    int,
 	saved_auto:     bool,
+	saved_run_events: bool,
 }
 
 // _ar_begin takes the package config lock for the whole case and points the bridge
@@ -176,6 +182,10 @@ _ar_begin :: proc(name: string) -> Ar_Env {
 	agent_run_sweep_autostart = false
 	agent_run_store_reset()
 	_ar_fake_reset()
+	// Lifecycle display frames are off unless a case turns the Hub link "on".
+	bridge_agent_run_events_connection(false)
+	env.saved_run_events = sync.atomic_load(&bridge_hub_agent_run_events_supported)
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, true)
 	return env
 }
 
@@ -192,6 +202,8 @@ _ar_end :: proc(t: ^testing.T, env: ^Ar_Env) {
 	delete(env.root)
 	delete(env.dir)
 	_ar_fake_reset()
+	bridge_agent_run_events_connection(false)
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, env.saved_run_events)
 	sync.mutex_unlock(&bridge_test_config_mutex)
 }
 
@@ -873,4 +885,151 @@ agent_run_page_shows_the_start_of_an_overlong_line :: proc(t: ^testing.T) {
 	testing.expect(t, len(p.text) > 1024 && strings.has_prefix(p.text, "xxxx"), "the long line's start is shown, not nothing")
 	testing.expect(t, len(p.text) <= AGENT_RUN_LOG_PAGE_MAX_BYTES, "within the page cap")
 	testing.expect(t, p.truncated, "and the page says it was cut")
+}
+
+// ---- lifecycle display frames (agent_run_events.odin) -------------------------------
+
+@(private = "file")
+_ar_sent_frames: [dynamic]string
+
+@(private = "file")
+_ar_send_fail: bool
+
+@(private = "file")
+_ar_capture_send :: proc(conn: ^ws.Connection, text: string) -> bool {
+	append(&_ar_sent_frames, strings.clone(text, _ar_heap()))
+	return !_ar_send_fail
+}
+
+@(private = "file")
+_ar_take_sent :: proc() -> []string {
+	_ar_send_fail = false
+	if _ar_sent_frames == nil do _ar_sent_frames = make([dynamic]string, _ar_heap())
+	clear(&_ar_sent_frames)
+	bridge_agent_run_events_drain_via(nil, _ar_capture_send)
+	out := make([]string, len(_ar_sent_frames), context.temp_allocator)
+	for f, i in _ar_sent_frames {
+		out[i] = strings.clone(f, context.temp_allocator)
+		delete(f, _ar_heap())
+	}
+	clear(&_ar_sent_frames)
+	return out
+}
+
+@(test)
+agent_run_events_report_local_start_and_exit_while_connected :: proc(t: ^testing.T) {
+	env := _ar_begin("events-local")
+	defer _ar_end(t, &env)
+	bridge_agent_run_events_connection(true)
+
+	id := _ar_start(t, &env)
+	defer delete(id)
+	started := _ar_take_sent()
+	if !testing.expect_value(t, len(started), 1) do return
+	ev: contracts.Agent_Run_Event_Wire
+	testing.expect(t, json.unmarshal_string(started[0], &ev, allocator = context.temp_allocator) == nil, started[0])
+	testing.expect_value(t, ev.type, contracts.AGENT_RUN_EVENT_FRAME)
+	testing.expect_value(t, ev.phase, contracts.AGENT_RUN_EVENT_STARTED)
+	testing.expect_value(t, ev.status, "running")
+	testing.expect_value(t, ev.run_id, id)
+	testing.expect_value(t, ev.agent_instance_id, AR_TEST_AGENT)
+	testing.expect_value(t, ev.bridge_id, AR_TEST_BRIDGE)
+	testing.expect_value(t, ev.summary, "lbl") // the label wins over the command
+	testing.expect(t, ev.started_unix_ms > 0 && ev.finished_unix_ms == 0, "started carries its start time only")
+	testing.expect(t, contracts.agent_run_event_valid(ev, AR_TEST_BRIDGE), "the frame passes the Hub's check")
+
+	_ar_write_output(&env, id, 5, "secret-output")
+	agent_run_on_child_exited(id, 3)
+	exited := _ar_take_sent()
+	if !testing.expect_value(t, len(exited), 1) do return
+	ev = {}
+	testing.expect(t, json.unmarshal_string(exited[0], &ev, allocator = context.temp_allocator) == nil, exited[0])
+	testing.expect_value(t, ev.phase, contracts.AGENT_RUN_EVENT_EXITED)
+	testing.expect_value(t, ev.status, "exited")
+	code, has_code := ev.exit_code.?
+	testing.expect(t, has_code && code == 3, "the exit code is reported")
+	testing.expect(t, ev.finished_unix_ms >= ev.started_unix_ms && ev.finished_unix_ms > 0, "finished time is set")
+	testing.expect(t, !strings.contains(exited[0], "secret-output") && !strings.contains(exited[0], "output"), "no stdout is ever streamed")
+	testing.expect(t, contracts.agent_run_event_valid(ev, AR_TEST_BRIDGE), "the exit frame passes the Hub's check")
+
+	// A second terminal path (sweep, kill worker) finds the run terminal: no duplicate.
+	testing.expect(t, !agent_run_finalize(id, 0, true), "already terminal")
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+}
+
+@(test)
+agent_run_events_are_dropped_offline_and_never_sent_for_relayed_runs :: proc(t: ^testing.T) {
+	env := _ar_begin("events-offline")
+	defer _ar_end(t, &env)
+
+	// Hub link down: nothing is queued, and nothing appears once it comes back.
+	id := _ar_start(t, &env)
+	defer delete(id)
+	agent_run_on_child_exited(id, 0)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+	bridge_agent_run_events_connection(true)
+	testing.expect_value(t, len(_ar_take_sent()), 0)
+
+	// A relayed run (its command sealed for this bridge): the Hub reports it, not us.
+	// Its exit report goes to the Hub WS exit queue (durable path, not this one).
+	agent_run_backend.hub_queue = proc(event_json: string) {}
+	remote_id := agent_run_new_id(AR_TEST_BRIDGE)
+	defer delete(remote_id)
+	got, _, err := agent_run_start(AR_TEST_AGENT, "echo sealed-cmd", env.root, "", false, 0, bridge_now_unix_ms(), remote_id, remote = true)
+	if err.message != "" do delete(err.message)
+	testing.expect(t, err.code == "", err.code)
+	if got != "" do delete(got)
+	agent_run_on_child_exited(remote_id, 0)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+
+	// A Hub that did not advertise agent_run_events (older) gets nothing.
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, false)
+	id3 := _ar_start(t, &env)
+	defer delete(id3)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+	sync.atomic_store(&bridge_hub_agent_run_events_supported, true)
+
+	// A disconnect drops whatever was queued (no outbox, no replay).
+	id2 := _ar_start(t, &env)
+	defer delete(id2)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 1)
+	bridge_agent_run_events_connection(false)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+	bridge_agent_run_events_connection(true)
+	testing.expect_value(t, len(_ar_take_sent()), 0)
+}
+
+@(test)
+agent_run_events_failed_send_drops_the_batch_and_the_queue_is_bounded :: proc(t: ^testing.T) {
+	env := _ar_begin("events-drop")
+	defer _ar_end(t, &env)
+	bridge_agent_run_events_connection(true)
+
+	r := Agent_Run{run_id = "run_0123456789abcdef_0123456789ab", target_bridge_id = AR_TEST_BRIDGE,
+		agent_instance_id = AR_TEST_AGENT, cmd = "true", status = .Running, started_unix_ms = 1}
+	for _ in 0 ..< AGENT_RUN_EVENTS_QUEUE_MAX + 5 do _ = agent_run_event_emit(r, contracts.AGENT_RUN_EVENT_STARTED)
+	testing.expect_value(t, bridge_agent_run_events_queued(), AGENT_RUN_EVENTS_QUEUE_MAX)
+
+	// The first send fails: that frame and the rest are dropped, never re-queued.
+	if _ar_sent_frames == nil do _ar_sent_frames = make([dynamic]string, _ar_heap())
+	_ar_send_fail = true
+	bridge_agent_run_events_drain_via(nil, _ar_capture_send)
+	_ar_send_fail = false
+	testing.expect_value(t, len(_ar_sent_frames), 1)
+	for f in _ar_sent_frames do delete(f, _ar_heap())
+	clear(&_ar_sent_frames)
+	testing.expect_value(t, bridge_agent_run_events_queued(), 0)
+}
+
+@(test)
+agent_run_event_summary_is_bounded_at_a_code_point :: proc(t: ^testing.T) {
+	cmd := strings.repeat("é", 400, context.temp_allocator) // 800 bytes
+	r := Agent_Run{run_id = "run_0123456789abcdef_0123456789ab", target_bridge_id = AR_TEST_BRIDGE,
+		agent_instance_id = AR_TEST_AGENT, cmd = cmd, label = "  ", status = .Running, started_unix_ms = 1}
+	frame := agent_run_event_frame(r, contracts.AGENT_RUN_EVENT_STARTED, context.temp_allocator)
+	ev: contracts.Agent_Run_Event_Wire
+	testing.expect(t, json.unmarshal_string(frame, &ev, allocator = context.temp_allocator) == nil, frame)
+	testing.expect_value(t, len(ev.summary), contracts.AGENT_RUN_EVENT_SUMMARY_MAX)
+	testing.expect(t, ev.summary_truncated, "an over-long command is marked truncated")
+	testing.expect(t, contracts.agent_run_event_valid(ev, AR_TEST_BRIDGE), "a blank label falls back to the bounded command")
 }

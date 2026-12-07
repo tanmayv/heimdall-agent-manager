@@ -4,15 +4,18 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem/virtual"
+import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import bridge_service "odin_test:hub/service/bridge"
 import delivery "odin_test:hub/service/delivery"
+import events "odin_test:hub/service/events"
 import project_service "odin_test:hub/service/project"
 import user_service "odin_test:hub/service/user"
 import jsonx "odin_test:lib/jsonx"
@@ -361,4 +364,128 @@ agent_run_exited_is_acked_only_once_handled_and_replays_do_not_duplicate :: proc
 	testing.expect(t, agent_run_exited_ack_frame(outcome, run_id) != "")
 	outcome, run_id = agent_run_exited_apply(&f.h, f.target, "", `{"type":"agent_run_exited"`)
 	testing.expect_value(t, agent_run_exited_ack_frame(outcome, run_id), "")
+}
+
+// ---- agent_run_event: display-only lifecycle rows (Phase 6) ---------------------------
+
+@(private = "file")
+AR_Peer :: struct { listener, peer, socket: net.TCP_Socket }
+
+@(private = "file")
+_ar_peer_open :: proc(t: ^testing.T) -> (p: AR_Peer, ok: bool) {
+	listener, lerr := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, lerr == nil) do return
+	p.listener = listener
+	endpoint, _ := net.bound_endpoint(listener)
+	peer, derr := net.dial_tcp(endpoint)
+	if !testing.expect(t, derr == nil) do return
+	p.peer = peer
+	socket, _, aerr := net.accept_tcp(listener)
+	if !testing.expect(t, aerr == nil) do return
+	p.socket = socket
+	_ = net.set_option(peer, .Receive_Timeout, 200 * time.Millisecond)
+	return p, true
+}
+
+@(private = "file")
+_ar_peer_close :: proc(p: AR_Peer) {
+	net.close(p.socket); net.close(p.peer); net.close(p.listener)
+}
+
+// _ar_peer_read returns everything the bus wrote to this user socket so far.
+@(private = "file")
+_ar_peer_read :: proc(p: AR_Peer) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	buf: [4096]byte
+	for {
+		n, err := net.recv_tcp(p.peer, buf[:])
+		if err != nil || n <= 0 do break
+		strings.write_bytes(&b, buf[:n])
+	}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+_ar_event :: proc(run_id, bridge_id: string, phase := "started", status := "running", agent := "inst_ar", summary := "make test", extra := "") -> string {
+	return fmt.tprintf(`{{"type":"agent_run_event","phase":"%s","run_id":"%s","agent_instance_id":"%s","bridge_id":"%s","status":"%s","summary":"%s","started_unix_ms":5%s}}`, phase, run_id, agent, bridge_id, status, summary, extra)
+}
+
+@(test)
+agent_run_events_fan_out_to_the_owner_only_with_no_writes :: proc(t: ^testing.T) {
+	arena := _ar_arena(); defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena); context.temp_allocator = context.allocator
+	f: AR_Fixture; _ar_open(t, &f); defer _ar_close(&f)
+	owner_peer, ok := _ar_peer_open(t); if !ok do return
+	defer _ar_peer_close(owner_peer)
+	alien_peer, ok2 := _ar_peer_open(t); if !ok2 do return
+	defer _ar_peer_close(alien_peer)
+	bus: events.User_Event_Bus
+	defer events.user_ws_bus_destroy(&bus)
+	owner_slot := events.user_ws_add(&bus, f.base.owner_user_id, owner_peer.socket)
+	alien_slot := events.user_ws_add(&bus, "mallory", alien_peer.socket)
+	if !testing.expect(t, owner_slot >= 0 && alien_slot >= 0) do return
+	defer events.user_ws_remove(&bus, owner_slot)
+	defer events.user_ws_remove(&bus, alien_slot)
+	f.h.event_bus = &bus
+	// Warm the auth path so the write counter only sees the event paths.
+	_ = agent_run_status_handler(&f.h, _ar_req(&f, "GET", fmt.tprintf("/api/v1/bridges/%s/agent-runs/%s/status", f.target, _ar_run_id(f.target))))
+	before := _ar_count(&f, "SELECT total_changes();")
+
+	// 1. A local run on the agent's own bridge: started, then exited.
+	local := _ar_run_id(f.caller)
+	testing.expect(t, agent_run_event_from_bridge(&f.h, f.caller, "", _ar_event(local, f.caller)), "a local start is published")
+	testing.expect(t, agent_run_event_from_bridge(&f.h, f.caller, f.base.owner_user_id,
+		_ar_event(local, f.caller, phase = "exited", status = "exited", extra = `,"finished_unix_ms":9,"exit_code":0`)), "a local exit is published")
+	testing.expect_value(t, bus.stream_seqs[owner_slot], u64(2))
+
+	// 2. Frames a bridge may not send are dropped silently (no answer, no fan-out).
+	refused := []struct { bridge, text, why: string }{
+		{f.target, _ar_event(local, f.target), "a run id naming another bridge"},
+		{f.target, _ar_event(_ar_run_id(f.target), f.target), "an agent the sending bridge does not host"},
+		{f.alien, _ar_event(_ar_run_id(f.alien), f.alien), "an agent of another owner"},
+		{f.caller, _ar_event(local, f.caller, extra = `,"remote":true`), "a relayed run (the Hub reports those)"},
+		{f.caller, _ar_event(local, f.caller, status = "exited"), "a start that is not running"},
+		{f.caller, _ar_event(local, f.caller, phase = "exited"), "an exit that is still running"},
+		{f.caller, _ar_event(local, f.caller, phase = "output"), "an unknown phase"},
+		{f.caller, _ar_event(local, f.caller, summary = strings.repeat("x", contracts.AGENT_RUN_EVENT_SUMMARY_MAX + 1, context.temp_allocator)), "an unbounded summary"},
+		{f.caller, _ar_event(local, f.caller, agent = "inst_missing"), "an unknown agent"},
+		{f.caller, `{"type":"agent_run_event"`, "malformed JSON"},
+	}
+	for r in refused do testing.expectf(t, !agent_run_event_from_bridge(&f.h, r.bridge, "", r.text), "refused: %s", r.why)
+	testing.expect_value(t, bus.stream_seqs[owner_slot], u64(2))
+
+	// 3. A relayed run: the Hub emits started on a successful relay and exited on the
+	//    target's report, with the label only (the sealed cmd never appears).
+	remote := _ar_run_id(f.target)
+	base := fmt.tprintf("/api/v1/bridges/%s/agent-runs", f.target)
+	r := agent_run_start_handler(&f.h, _ar_req(&f, "POST", base, fmt.tprintf(`{{"run_id":"%s","enc_spec":"vault:v2:0123456789abcdef:e1:AQID","label":"build"}}`, remote)))
+	testing.expect_value(t, r.status, 200)
+	testing.expect_value(t, _ar_apply(&f.h, f.target, "", _ar_exited(remote, false)), Agent_Run_Exited_Outcome.Applied)
+	testing.expect_value(t, bus.stream_seqs[owner_slot], u64(4))
+	// A refused relayed start shows nothing.
+	_ar_refusal = `{"code":"conflict","cause":"stale_boot_id","message":"the bridge restarted"}`
+	r = agent_run_start_handler(&f.h, _ar_req(&f, "POST", base, fmt.tprintf(`{{"run_id":"%s","enc_spec":"vault:v2:0123456789abcdef:e1:AQID"}}`, remote)))
+	testing.expect_value(t, r.status, 409)
+	testing.expect_value(t, bus.stream_seqs[owner_slot], u64(4))
+
+	wire := _ar_peer_read(owner_peer)
+	testing.expect_value(t, strings.count(wire, `"type":"agent_run_event"`), 4)
+	testing.expect(t, strings.contains(wire, fmt.tprintf(`"run_id":"%s"`, local)) && strings.contains(wire, `"summary":"make test"`), wire)
+	testing.expect(t, strings.contains(wire, fmt.tprintf(`"phase":"started","run_id":"%s"`, remote)) && strings.contains(wire, `"summary":"build"`) && strings.contains(wire, `"remote":true`), wire)
+	testing.expect(t, strings.contains(wire, fmt.tprintf(`"phase":"exited","run_id":"%s"`, remote)) && strings.contains(wire, `"exit_code":3`), wire)
+	testing.expect(t, !strings.contains(wire, "vault:v2") && !strings.contains(wire, "enc_spec"), "the sealed spec never reaches the UI")
+
+	// Owner-scoped: the other user saw nothing. In memory only: no row was written.
+	testing.expect_value(t, bus.stream_seqs[alien_slot], u64(0))
+	testing.expect_value(t, len(_ar_peer_read(alien_peer)), 0)
+	testing.expect_value(t, _ar_count(&f, "SELECT count(*) FROM shell_sessions;"), 0)
+	testing.expect_value(t, _ar_count(&f, "SELECT total_changes();"), before)
+}
+
+// A bridge sends agent_run_event only to a Hub that advertises it in bridge_ready.
+@(test)
+agent_run_events_are_advertised_in_bridge_ready :: proc(t: ^testing.T) {
+	payload := bridge_ready_payload("brg_a", 1, false)
+	defer delete(payload)
+	testing.expect(t, strings.contains(payload, `"` + contracts.BRIDGE_READY_AGENT_RUN_EVENTS + `":true`), payload)
 }

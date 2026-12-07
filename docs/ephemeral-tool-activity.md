@@ -264,3 +264,38 @@ unavailable notification. Each instance starts/restarts with its actual baseline
 the sequence must represent current ordered states accepted by the production UI
 consumer. Missing/invalid supplied evidence fails. S3 owns real capture and full
 browser/backend integration; S2 does not manufacture an integration manifest.
+
+## Agent run rows (`agent_run_event`)
+
+`ham-ctl shell run` commands are Bridge-owned agent runs with no Hub row, so they
+reach LiveToolActivity through a separate best-effort frame instead of this
+stream (contracts `AGENT_RUN_EVENT_FRAME`, `src/contracts/agent_run_wire.odin`):
+
+- **Local run:** the run's bridge queues one `agent_run_event` on start and one on
+  exit (`src/bridge/agent_run_events.odin`) and sends it on its Hub WS only while
+  connected, and only to a Hub whose `bridge_ready` carried `agent_run_events:true`
+  (an older Hub refuses unknown frames). Offline, the frame is dropped; there is no
+  ack, outbox or retry.
+- **Relayed run (`--bridge <other>`):** the target bridge sends nothing. The Hub
+  emits `started` when the relayed start succeeds and `exited` when the target's
+  durable `agent_run_exited` report arrives (`agent_run_handlers.odin`).
+- The Hub checks a bridge frame (run id names that bridge, the agent is hosted
+  there and belongs to its owner, not a relayed run) and publishes it to the
+  owner on the in-memory User_Event_Bus. It writes no SQLite row and touches no
+  `shell_sessions` row.
+- The UI (`agentRunActivitySlice.ts`) keeps at most 16 rows per instance and
+  invalidates no RTK tag. A running row whose exit was lost ages out after 31
+  minutes (the bridge caps runs at 30).
+
+```json
+{"type":"agent_run_event","phase":"exited","run_id":"run_<hex16>_<hex12>",
+ "agent_instance_id":"inst_one","bridge_id":"brg_one","status":"exited",
+ "summary":"npm test","started_unix_ms":1792670000000,
+ "finished_unix_ms":1792670004200,"exit_code":0}
+```
+
+`summary` follows the same rule as a managed shell above: the label when there is
+one, otherwise the command a local run was registered with. It is at most 512 UTF-8
+bytes, cut at a code-point boundary. A relayed run's command was sealed by the
+caller for the target bridge, so its event carries the label only and never the
+command. No output is ever sent.
