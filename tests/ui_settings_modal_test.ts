@@ -49,7 +49,10 @@ test('AppShell routing integration ensures settings routes resolve without crash
   // REQ-ENR-11: Workspace Settings was replaced by Bridges; legacy links land on Bridges.
   assert.equal(normalizeSettingsTab('bridges'), 'bridges');
   assert.equal(normalizeSettingsTab('workspace'), 'bridges');
-  assert.equal(normalizeSettingsTab('providers'), 'models');
+  // Providers live on each bridge's page; old Providers links land on Bridges.
+  assert.equal(normalizeSettingsTab('providers'), 'bridges');
+  assert.equal(normalizeSettingsTab('models'), 'bridges');
+  assert.equal(SETTINGS_CATEGORIES.some((category) => category.label === 'Providers'), false);
   assert.equal(normalizeSettingsTab('labs'), 'experimental');
   assert.equal(normalizeSettingsTab('experimental'), 'experimental');
   assert.equal(normalizeSettingsTab('vault'), 'vault');

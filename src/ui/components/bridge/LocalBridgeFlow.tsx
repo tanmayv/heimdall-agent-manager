@@ -21,7 +21,7 @@ import { formatBridgeVersion, formatLatestVersion } from '../settings/bridgeUpda
 import BridgeProfileInventory from '../settings/BridgeProfileInventory';
 import { EMPTY_IDENTITY_CHOICE, bridgeHasUpdate, identityPlan, installRowStatus, installRows, setupProfileChoices, sunsetCandidates, sunsetFailureNote, type IdentityChoice, type SetupStep } from '../setup/setupWizardModel';
 
-import BridgeOperationFeedback from './BridgeOperationFeedback';
+import BridgeUpdatePanel, { type BridgeUpdatePhase } from './BridgeUpdatePanel';
 import { useBridgeIdentityState, useBridgeIdentityRef, finishBridgeIdentityReview } from '../../bridge/useBridgeIdentityState';
 import { useThisMachineBridge } from '../../bridge/useThisMachineBridge';
 
@@ -41,18 +41,19 @@ export function StepHeading({ eyebrow, title, children }: { eyebrow: string; tit
   );
 }
 
-export function MachineSteps({ manager, step, onStep, onConnected, onContinue, onUpdate, showOperationFeedback = true }: {
+export function MachineSteps({ manager, step, onStep, onConnected, onContinue, onUpdate }: {
   manager: DesktopBridgeManagerApi;
   step: SetupStep;
   onStep: (step: SetupStep) => void;
   onConnected: (bridgeId: string) => void;
   onContinue?: () => void;
   onUpdate?: (bridgeId: string) => void;
-  showOperationFeedback?: boolean;
 }) {
   const detection = useThisMachineBridge(manager);
   const { config, status, profiles, accountBridgeIds, bridges, session, error, setError, refresh } = detection;
   const [confirmUninstall, setConfirmUninstall] = useState(false);
+  // The update run whose result was dismissed (Cancel on a failure, or a finished update).
+  const [dismissedRun, setDismissedRun] = useState<unknown>(null);
   const [profile, setProfile] = useState('');
   const [customProfile, setCustomProfile] = useState(false);
   const profileChoices = setupProfileChoices(profiles);
@@ -136,6 +137,11 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
     const hasUpdate = bridgeHasUpdate(row, status?.version) && !updating;
     // Prefer what the local Bridge reports: the Hub row can lag (or lead) the installed binary.
     const version = (status?.version ? `v${String(status.version).replace(/^v/, '')}` : '') || formatBridgeVersion(row);
+    const updateRun = session.lastRun?.kind === 'update' ? session.lastRun : null;
+    const updatePhase: BridgeUpdatePhase = updating ? 'running'
+      : !updateRun || dismissedRun === updateRun ? 'idle'
+      : session.wizard.failedStep || session.wizard.cancelled ? 'failed'
+      : session.wizard.completed ? 'done' : 'idle';
     return (
       <>
         <StepHeading eyebrow="This machine" title="This machine is already connected">
@@ -155,20 +161,30 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
           <dl className="grid grid-cols-[8rem_minmax(0,1fr)] text-sm">
             <dt className="border-b border-subtle px-4 py-3 text-muted">Profile</dt>
             <dd data-debug-id="setup-machine-profile" className="border-b border-subtle px-4 py-3 font-mono text-primary">{bridgeProfileLabel(status?.profile)}</dd>
-            <dt className="border-b border-subtle px-4 py-3 text-muted">Version</dt>
-            <dd className="flex flex-wrap items-center gap-2 border-b border-subtle px-4 py-3">
-              <span data-debug-id="setup-machine-version" className="font-mono text-primary">{version || 'Unknown'}</span>
-              {hasUpdate
-                ? <StatusPill tone="warning" data-debug-id="setup-machine-update-available">Update available: {formatLatestVersion(row)}</StatusPill>
-                : updating ? null : <StatusPill tone="neutral">Up to date</StatusPill>}
-            </dd>
             <dt className="px-4 py-3 text-muted">Service</dt>
             <dd className="px-4 py-3 text-primary">
               <span className="font-mono text-xs text-muted">{status?.service || '—'}</span>
             </dd>
           </dl>
-          {showOperationFeedback && session.lastRun?.kind === 'update' ? <div className="border-t border-subtle p-4"><BridgeOperationFeedback manager={manager} /></div> : null}
         </section>
+
+        <BridgeUpdatePanel
+          debugId="setup-machine-update"
+          buttonDebugId="setup-machine-update-btn"
+          versionDebugId="setup-machine-version"
+          current={version}
+          target={formatLatestVersion(row)}
+          phase={updatePhase}
+          hasUpdate={hasUpdate}
+          status={session.log[session.log.length - 1] || 'Updating…'}
+          error={(session.wizard.error || '') + (session.wizard.rolledBack ? ' Changes were rolled back.' : '')}
+          updateDisabled={busy}
+          onUpdate={() => void run('update')}
+          onCancel={() => void manager.cancel()}
+          onRetry={updateRun ? () => void runDesktopBridgeOperation(manager, 'update', updateRun.target, updateRun.options).then((f) => f && setError(f)) : undefined}
+          onDismiss={() => setDismissedRun(session.lastRun)}
+          onCopyLog={session.log.length ? () => void navigator.clipboard?.writeText(session.log.join('\n')) : undefined}
+        />
 
         <BridgeProfileInventory profiles={profiles} accountBridgeIds={accountBridgeIds || []} debugId="setup-detected-profiles" />
 
@@ -195,10 +211,7 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
 
         <div className="flex flex-wrap items-center gap-2">
           {hasUpdate ? (
-            <>
-              <Button variant="primary" data-debug-id="setup-machine-update-btn" disabled={busy} onClick={() => void run('update')}>Update to {formatLatestVersion(row)}</Button>
-              <Button variant="secondary" data-debug-id="setup-machine-continue-btn" disabled={busy} onClick={() => onContinue ? onContinue() : onStep('agents')}>Continue without updating</Button>
-            </>
+            <Button variant="secondary" data-debug-id="setup-machine-continue-btn" disabled={busy} onClick={() => onContinue ? onContinue() : onStep('agents')}>Continue without updating</Button>
           ) : (
             <Button variant="primary" data-debug-id="setup-machine-continue-btn" disabled={busy} onClick={() => onContinue ? onContinue() : onStep('agents')}>Continue</Button>
           )}

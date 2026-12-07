@@ -4,16 +4,16 @@ import BridgeOperationRail from './BridgeOperationRail';
 import type { DesktopBridgeManagerApi } from '../../bridge/desktopBridge';
 import { desktopBridgeSession, runDesktopBridgeOperation, subscribeDesktopBridgeSession } from '../../bridge/desktopBridgeSession';
 
-/** Shared local operation presentation. Never used for remote Hub updates. */
+/** Local re-enroll / uninstall feedback for this machine. Updates show in BridgeUpdatePanel. */
 export default function BridgeOperationFeedback({ manager }: { manager: DesktopBridgeManagerApi }) {
   const session = useSyncExternalStore(subscribeDesktopBridgeSession, desktopBridgeSession);
   const [error, setError] = useState('');
   const run = session.lastRun;
-  if (!run || run.kind === 'setup') return null;
+  if (!run || run.kind === 'setup' || run.kind === 'update') return null;
   const busy = Boolean(session.operation);
   const failed = Boolean(session.wizard.failedStep || session.wizard.cancelled);
   if (!busy && !failed && !session.wizard.completed) return null;
-  const name = run.kind === 'update' ? 'Update' : run.kind === 'reenroll' ? 'Re-enrollment' : 'Uninstall';
+  const name = run.kind === 'reenroll' ? 'Re-enrollment' : 'Uninstall';
   return <section data-debug-id="settings-bridge-wizard-result" className="mt-4 min-w-0 space-y-3">
     <BridgeOperationRail label={name} debugId="local-bridge-operation-rail" items={[
       { id: 'review', label: 'Review', state: 'done' },

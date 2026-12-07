@@ -185,23 +185,15 @@ test('ProviderSetupSurface offers Uninstall for a registered extension, behind a
   } finally { await h.close(); }
 });
 
-test('bridge update modal defaults extension updates on, sends explicit consent, and honors opt-out', async () => {
+test('a bridge update always updates its extensions too, and starts without a confirmation dialog', async () => {
   const h = await surfaceHarness();
   try {
     await h.render(true);
     await h.click('settings-bridge-card-bridge-1');
     await h.click('settings-bridge-update-btn-bridge-1');
-    const checkbox = () => h.query('settings-bridge-update-extensions') as HTMLInputElement;
-    assert.equal(checkbox().checked, true);
-    await h.click('settings-bridge-update-confirm');
-    const updates = () => h.requests.filter((r) => r.path.endsWith('/update') && r.method === 'POST');
-    assert.equal(updates()[0].body.update_extensions, true);
-    await h.click('settings-bridge-update-btn-bridge-1');
-    await h.click('settings-bridge-update-extensions');
-    assert.equal(checkbox().checked, false);
-    await h.click('settings-bridge-update-confirm');
-    assert.equal(updates()[1].body.update_extensions, false);
-    await h.click('settings-bridge-update-btn-bridge-1');
-    assert.equal(checkbox().checked, true, 'a new update starts with the approved default');
+    const updates = h.requests.filter((r) => r.path.endsWith('/update') && r.method === 'POST');
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].body.update_extensions, true);
+    assert.equal(updates[0].body.force, false, 'agents finish their turn first');
   } finally { await h.close(); }
 });

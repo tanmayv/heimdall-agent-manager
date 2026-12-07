@@ -7,622 +7,277 @@ import {
   useRenameBridgeMutation,
   useRevokeBridgeMutation,
   useUninstallBridgeMutation,
-  useUpdateBridgeMutation,
   useUpdateBridgeTelemetryMutation,
 } from '../../api/endpoints/bridgeSupport';
+import { useFetchTelemetryDefaultEnabledQuery } from '../../api/endpoints/settings';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
-import BridgeOperationRail from '../bridge/BridgeOperationRail';
+import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
+import { Alert, Button, FormField, Icon, Input, PageShell, Select, StatusPill, Text } from '@ui';
+import type { Tone } from '@ui';
+import ProviderIcon from '../providers/ProviderIcon';
+import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
 import ThisMachineCard from './ThisMachineCard';
 import BridgeAutoUpdateToggle from './BridgeAutoUpdateToggle';
 import BridgeSemanticSearch from './BridgeSemanticSearch';
 import BridgeBrowserSettings from './BridgeBrowserSettings';
-import { getRouteSearch } from '../../utils/appLocation';
-import {
-  useFetchTelemetryDefaultEnabledQuery,
-  useSaveTelemetryDefaultEnabledMutation,
-} from '../../api/endpoints/settings';
-import { Button, FormField, Icon, Input, PageShell, Badge, Select, StatusPill, StatusDot, Text, Modal, ModalBody, ModalFooter, Spinner, Toggle } from '@ui';
-import type { Tone } from '@ui';
-import {
-  bridgeReady as checkBridgeReady,
-} from './bridgeEnrollment';
-import {
-  formatBridgeVersion,
-  formatLatestVersion,
-  isBridgeUpdating,
-  bridgeUpdateStatusLabel,
-  getActiveTaskCount,
-  isUpdateUnavailableForTarget,
-  updateAvailabilityLabel,
-  bridgeUpdateChoices,
-  bridgeUpdateChoiceLabel,
-} from './bridgeUpdate';
 import BridgeRecentErrorsCard from './BridgeRecentErrorsCard';
 import PendingEnrollmentsCard from './PendingEnrollmentsCard';
+import BridgeUpdateSection from './BridgeUpdateSection';
+import BridgeVaultKeyButton from './BridgeVaultKeyButton';
+import { bridgeReady } from './bridgeEnrollment';
+import { formatBridgeVersion, formatLatestVersion, getActiveTaskCount, isBridgeUpdating } from './bridgeUpdate';
 
-// UI-11 / REQ-ENR-8..11: Settings → Bridges, the one place bridges are set up
-// and managed (F29). Desktop app: a "This machine" card (setup wizard, or
-// Update / Re-enroll / Uninstall) and the other bridges with Update and
-// Uninstall (a live bridge uninstalls itself via bridge_uninstall; an offline
-// one can only be revoked). Web app: the installed bridges with Update only.
+const idOf = (bridge: Bridge) => String(bridge?.bridge_id || bridge?.bridgeId || bridge?.id || '');
+const nameOf = (bridge: Bridge) => bridge.label || bridge.machine_hostname || bridge.hostname || idOf(bridge) || 'Bridge';
+const hostOf = (bridge: Bridge) => bridge.machine_hostname || bridge.hostname || idOf(bridge);
+
+function bridgeOnline(bridge: Bridge): boolean {
+  const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
+  return bridge.runtime_connected === true || status === 'online' || status === 'connected';
+}
+
+/** One status word per bridge, used on the list and the bridge page alike. */
+function bridgeStatus(bridge: Bridge): { tone: Tone; label: string } {
+  if (bridge.plan_disabled_at) return { tone: 'warning', label: 'Over plan limit' };
+  if (isBridgeUpdating(bridge)) return { tone: 'info', label: 'Updating' };
+  if (bridge.update_status === 'failed') return { tone: 'danger', label: 'Update failed' };
+  if (!bridgeOnline(bridge)) return { tone: 'neutral', label: 'Offline' };
+  if (bridge.update_available && bridge.update_artifact_available !== false) return { tone: 'warning', label: 'Update ready' };
+  return { tone: 'success', label: 'Online' };
+}
+
+/** `?bridge=<id>` opens a bridge; old `/settings/providers/<id>` links land on the same page. */
+function bridgeFromLocation(): string {
+  const path = getRoutePathname();
+  if (path.startsWith('/settings/providers/')) {
+    const segment = path.slice('/settings/providers/'.length).split('/')[0];
+    if (segment && segment !== 'new') { try { return decodeURIComponent(segment); } catch { return segment; } }
+  }
+  return new URLSearchParams(getRouteSearch()).get('bridge') || '';
+}
+
+function ProviderLogos({ bridge }: { bridge: Bridge }) {
+  const { capabilities } = useBridgeProviderStatus(bridge);
+  const providers = Array.from(new Set(capabilities.map((c) => c.provider)));
+  return providers.length ? <span className="flex items-center gap-1.5">
+    {providers.map((p) => <ProviderIcon key={p} provider={p} size={18} />)}
+  </span> : null;
+}
+
+// Settings › Bridges: every machine that runs your agents, once. The list opens one
+// page per bridge with its version and update, its provider profiles, vault key
+// delivery, diagnostics, and rename / remove. The desktop app adds a "This machine"
+// card; only it can uninstall (a live bridge uninstalls itself, an offline one is revoked).
 export interface BridgeSettingsHeading { title: string; description: string; breadcrumb: string; focusKey: string }
-export default function BridgesPanel({ onHeadingChange }: { onHeadingChange?: (heading: BridgeSettingsHeading) => void } = {}) {
+export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingChange }: {
+  bridgeId?: string;
+  onHeadingChange?: (heading: BridgeSettingsHeading) => void;
+} = {}) {
   const desktop = useMemo(() => desktopCapabilities(), []);
   const manager = desktop.bridgeManager;
-  // `?bridge=<id>` opens that bridge's page (the Fleet widget links here).
-  const [selectedId, setSelectedId] = useState(() => new URLSearchParams(getRouteSearch()).get('bridge') || '');
+  const [selectedId, setSelectedId] = useState(() => routeBridgeId || bridgeFromLocation());
+  useEffect(() => {
+    const changed = () => setSelectedId(bridgeFromLocation());
+    window.addEventListener('hashchange', changed);
+    return () => window.removeEventListener('hashchange', changed);
+  }, []);
   const [localBridgeId, setLocalBridgeId] = useState('');
-  const [uninstallBridge] = useUninstallBridgeMutation();
-  const [uninstallConfirmId, setUninstallConfirmId] = useState('');
   const entitlements = useEntitlements();
   const bridgesQuery = useListBridgesQuery(undefined);
   const [renameBridge] = useRenameBridgeMutation();
-  const [updateBridgeTelemetry] = useUpdateBridgeTelemetryMutation();
+  const [uninstallBridge] = useUninstallBridgeMutation();
   const [revokeBridge] = useRevokeBridgeMutation();
-  const [updateBridge] = useUpdateBridgeMutation();
-  const globalTelemetryQuery = useFetchTelemetryDefaultEnabledQuery();
-  const globalTelemetryData = globalTelemetryQuery.data;
-  const [saveGlobalTelemetry, globalTelemetrySave] = useSaveTelemetryDefaultEnabledMutation();
-
-  const [renamingId, setRenamingId] = useState('');
+  const [updateBridgeTelemetry] = useUpdateBridgeTelemetryMutation();
+  const globalTelemetry = useFetchTelemetryDefaultEnabledQuery().data?.enabled === true;
+  const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const [actionError, setActionError] = useState('');
 
-  // Update modal state
-  const [updateModalBridge, setUpdateModalBridge] = useState<Bridge | null>(null);
-  const [updateForce, setUpdateForce] = useState(false);
-  const [updateExtensions, setUpdateExtensions] = useState(true);
-  const [updateDrainTimeout, setUpdateDrainTimeout] = useState(60);
-  const [updateBusy, setUpdateBusy] = useState(false);
-  const [updateError, setUpdateError] = useState('');
-  const [updateVersion, setUpdateVersion] = useState('');
-  const [downgradeConfirmed, setDowngradeConfirmed] = useState(false);
-  const updateChoices = bridgeUpdateChoices(updateModalBridge);
-  const updateChoice = updateChoices.find((choice) => choice.version === updateVersion);
-
-  function openUpdate(bridge: Bridge) {
-    setUpdateModalBridge(bridge);
-    setUpdateVersion(bridgeUpdateChoices(bridge).find((choice) => choice.artifact_available)?.version || '');
-    setDowngradeConfirmed(false);
-    setUpdateForce(false);
-    setUpdateExtensions(true);
-    setUpdateDrainTimeout(60);
-    setUpdateError('');
-  }
-
   const refetchBridges = useCallback(() => { void bridgesQuery.refetch(); }, [bridgesQuery.refetch]);
-
   const bridges: Bridge[] = (bridgesQuery.data?.bridges || [])
     .filter((b: Bridge) => String(b?.status || b?.runtime_status || '').toLowerCase() !== 'revoked');
-  const selectedBridge = bridges.find((b) => String(b.bridge_id || b.bridgeId || b.id || '') === selectedId);
-  const nameOf = (b: Bridge) => b.label || b.machine_hostname || b.hostname || String(b.bridge_id || b.id || 'Bridge');
+  const selected = bridges.find((b) => idOf(b) === selectedId);
 
-  function bridgeOnline(bridge: Bridge): boolean {
-    const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-    return bridge.runtime_connected === true || status === 'online' || status === 'connected';
-  }
-
-  async function handleUninstall(bridge: Bridge, bridgeId: string) {
+  const open = (id: string) => {
+    setSelectedId(id);
+    setRenaming(false);
+    setConfirmRemove(false);
     setActionError('');
-    try {
-      // An offline bridge cannot run its own uninstall: revoke it instead.
-      if (bridgeOnline(bridge)) await uninstallBridge({ bridgeId, purge: true }).unwrap();
-      else await revokeBridge({ bridgeId }).unwrap();
-      setUninstallConfirmId('');
-    } catch (err: any) {
-      setActionError(String(err?.error || err?.message || 'Uninstall failed'));
-    }
-  }
+    window.location.hash = buildRouteHash('/settings/bridges', id ? `bridge=${encodeURIComponent(id)}` : '');
+  };
 
-  function statusTone(bridge: Bridge): Tone {
-    if (bridge.plan_disabled_at) return 'warning';
-    const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-    if (status === 'revoked') return 'danger';
-    if (status === 'online' || status === 'connected') return 'success';
-    return 'neutral';
-  }
-
-  function statusLabel(bridge: Bridge): string {
-    if (bridge.plan_disabled_at) return 'Disabled — over plan limit';
-    const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-    return status || 'offline';
-  }
-
-  // REQ-BRG-1: An enrolled, online bridge is ready regardless of whether provider capabilities are loaded yet.
-  function bridgeReady(bridge: Bridge): boolean {
-    return checkBridgeReady(bridge);
-  }
-
-  async function handleSaveRename(bridgeId: string) {
+  async function saveRename(id: string) {
     const label = renameValue.trim();
     if (!label) return;
     try {
-      await renameBridge({ bridgeId, label }).unwrap();
-      setRenamingId('');
+      await renameBridge({ bridgeId: id, label }).unwrap();
+      setRenaming(false);
     } catch (err: any) {
       setActionError(String(err?.message || 'Rename failed'));
     }
   }
 
-  async function handleToggleGlobalTelemetry(enabled: boolean) {
-    if (!enabled && !window.confirm('Turn off telemetry and delete stored metrics for bridges that inherit the global setting?')) return;
+  async function remove(bridge: Bridge, id: string) {
     setActionError('');
     try {
-      await saveGlobalTelemetry({ enabled, confirmDelete: !enabled }).unwrap();
+      // An offline bridge cannot run its own uninstall: revoke it instead.
+      if (bridgeOnline(bridge)) await uninstallBridge({ bridgeId: id, purge: true }).unwrap();
+      else await revokeBridge({ bridgeId: id }).unwrap();
+      open('');
     } catch (err: any) {
-      setActionError(String(err?.message || 'Failed to update global telemetry setting'));
+      setActionError(String(err?.error || err?.message || 'Could not remove the bridge'));
     }
   }
 
-  async function handleUpdateBridgeTelemetry(bridgeId: string, telemetry: 'inherit' | 'enabled' | 'disabled') {
-    const willBeOff = telemetry === 'disabled' || (telemetry === 'inherit' && globalTelemetryData?.enabled !== true);
+  async function setTelemetry(id: string, telemetry: 'inherit' | 'enabled' | 'disabled') {
+    const willBeOff = telemetry === 'disabled' || (telemetry === 'inherit' && !globalTelemetry);
     if (willBeOff && !window.confirm('Turn off telemetry and delete stored metrics for this bridge?')) return;
     try {
-      await updateBridgeTelemetry({ bridgeId, telemetry_enabled: telemetry }).unwrap();
+      await updateBridgeTelemetry({ bridgeId: id, telemetry_enabled: telemetry }).unwrap();
     } catch (err: any) {
       setActionError(String(err?.message || 'Failed to update bridge telemetry preference'));
     }
   }
 
-  async function handleConfirmUpdate() {
-    if (!updateModalBridge || !updateChoice?.artifact_available || (updateChoice.downgrade && !downgradeConfirmed)) return;
-    const bridgeId = String(updateModalBridge.bridge_id || updateModalBridge.bridgeId || updateModalBridge.id || '');
-    setUpdateBusy(true);
-    setUpdateError('');
-    try {
-      await updateBridge({
-        bridgeId,
-        targetVersion: updateChoice.version,
-        allowDowngrade: updateChoice.downgrade && downgradeConfirmed,
-        force: updateForce,
-        updateExtensions,
-        drainTimeoutSeconds: updateDrainTimeout,
-      }).unwrap();
-      setUpdateModalBridge(null);
-    } catch (err: any) {
-      setUpdateError(String(err?.data?.error?.message || err?.error || err?.message || 'Failed to trigger bridge update'));
-    } finally {
-      setUpdateBusy(false);
-    }
-  }
-
-  const title = selectedBridge ? nameOf(selectedBridge) : 'Bridges';
-  const description = selectedBridge ? 'Updates, provider availability, semantic search and connection settings for this bridge.'
-    : 'Manage the machines that run your agents. Open a bridge for updates, provider availability and connection settings.';
+  const title = selected ? nameOf(selected) : selectedId || 'Bridges';
+  const description = selected ? 'Version, providers and access for this bridge.'
+    : selectedId ? 'This bridge is no longer available.'
+    : 'The machines that run your agents.';
   useLayoutEffect(() => { onHeadingChange?.({ title, description, breadcrumb: selectedId ? 'Settings / Bridges' : '', focusKey: selectedId || 'overview' }); },
     [onHeadingChange, title, description, selectedId]);
-  const content = (
-      <div data-debug-id="settings-bridges-panel" className="min-w-0">
-      {selectedId ? <Button variant="ghost" size="sm" data-debug-id="settings-bridges-back" onClick={() => { setSelectedId(''); setRenamingId(''); setUninstallConfirmId(''); }}>Back to Bridges</Button> : null}
-      <div className={selectedId && selectedId !== localBridgeId ? 'hidden' : ''}>
-      {manager ? <ThisMachineCard manager={manager} onBridgeId={setLocalBridgeId} onSetupComplete={refetchBridges} onUpdate={(id) => {
-        const bridge = bridges.find((item) => String(item.bridge_id || item.id || '') === id);
-        if (bridge && bridgeOnline(bridge) && !isBridgeUpdating(bridge)) openUpdate(bridge);
-        else setActionError('The bridge must be online and idle to select an update.');
-      }} /> : null}
-      </div>
-      {desktop.legacyBridgeManager ? (
-        <div data-debug-id="settings-bridges-desktop-outdated" className="mt-3 rounded-xl border border-warning/30 bg-warning-soft px-3 py-2 text-sm text-warning">
-          This desktop app is too old to set up or manage this machine's Bridge from here. Update the desktop app to the latest version, or run ham-bridge on this machine.
-        </div>
-      ) : null}
-      {bridgesQuery.isError ? <div data-debug-id="settings-bridges-load-error" className="mt-3 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-sm text-danger">Unable to load bridges. Check that you are signed in and the Hub is reachable.</div> : null}
-      {actionError ? <div data-debug-id="settings-bridges-error" className="mt-3 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-sm text-danger">{actionError}</div> : null}
 
-      {/* Approved bridges whose vault key has not been delivered yet (REQ-EA-6) */}
-      {!selectedId ? <PendingEnrollmentsCard /> : null}
-
-      {/* Bridge list */}
+  // Stays mounted while a bridge page is open, so its own flow keeps its state.
+  const thisMachine = manager ? <div className={selectedId && selectedId !== localBridgeId ? 'hidden' : ''}>
+    <ThisMachineCard manager={manager} onBridgeId={setLocalBridgeId} onSetupComplete={refetchBridges} onUpdate={open} />
+  </div> : null;
+  const list = (
+    <>
+      {desktop.legacyBridgeManager ? <div data-debug-id="settings-bridges-desktop-outdated" className="mt-3">
+        <Alert tone="warning">This desktop app is too old to set up or manage this machine's bridge. Update the desktop app, or run ham-bridge on this machine.</Alert>
+      </div> : null}
+      <PendingEnrollmentsCard />
       <div data-debug-id="settings-bridges-list" className="mt-6">
-        {!selectedId ? <>
-        <Text as="div" role="overline" tone="muted" className="mb-2">{'Your bridges'} ({bridges.length})</Text>
-        <p data-debug-id="settings-bridges-usage" className="mb-2 text-xs text-muted">{bridges.filter((b) => !b.plan_disabled_at).length} of {entitlements.max_bridges < 0 ? 'unlimited' : entitlements.max_bridges} bridges enabled</p>
-        </> : null}
-        {bridgesQuery.isFetching && bridges.length === 0 ? <div className="text-sm text-muted">Loading bridges…</div> : null}
-        {bridges.length === 0 && !bridgesQuery.isFetching ? (
-          <div data-debug-id="settings-bridges-empty" className="rounded-xl border border-dashed border-subtle bg-surface-raised/30 p-4 text-center text-sm text-muted">No active bridges.</div>
-        ) : (
-          <div className={!selectedId ? "grid grid-cols-1 gap-3" : "space-y-4"}>
-            {!selectedId ? bridges.map((bridge) => {
-              const id = String(bridge.bridge_id || bridge.bridgeId || bridge.id || '');
-              const online = bridgeOnline(bridge);
-              return <button key={id} type="button" data-debug-id={`settings-bridge-card-${id}`} onClick={() => setSelectedId(id)}
-                className="min-w-0 space-y-4 rounded-xl border border-subtle bg-surface p-4 text-left transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 break-words"><Text as="h2" role="heading">{nameOf(bridge)}</Text><Text role="code" tone="muted" className="break-all">{bridge.machine_hostname || bridge.hostname || id}</Text></div>
-                  <StatusPill tone={statusTone(bridge)}>{statusLabel(bridge)}</StatusPill>
-                </div>
-                <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm text-muted">
-                  <span>{bridge.machine_os || bridge.os || 'Unknown OS'} · {bridge.machine_arch || bridge.arch || 'Unknown architecture'}</span>
-                  <span>{getActiveTaskCount(bridge)} active agents</span><span className="font-mono">{formatBridgeVersion(bridge) || 'Unknown version'}</span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {localBridgeId === id ? <Badge data-debug-id="settings-bridge-local-badge">This machine</Badge> : null}
-                  {isBridgeUpdating(bridge) ? <StatusPill tone="info">{bridgeUpdateStatusLabel(bridge)}</StatusPill>
-                    : bridge.update_available ? <Badge>{updateAvailabilityLabel(bridge)}</Badge> : null}
-                  <Badge>Vault: {online ? '' : 'last reported: '}{bridge.vault_status || 'unknown'}</Badge>
-                </div>
-                <div className="flex flex-wrap justify-between gap-2 border-t border-subtle pt-3 text-xs text-muted">
-                  <span>{online ? 'Connected' : 'Last reported state'}{bridge.last_seen_at ? ` · Last seen ${new Date(bridge.last_seen_at).toLocaleString()}` : ''}</span>
-                  <span className="font-medium text-accent">Manage bridge</span>
-                </div>
+        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+          <Text as="div" role="overline" tone="muted">Your bridges ({bridges.length})</Text>
+          <Text as="span" role="caption" tone="muted" data-debug-id="settings-bridges-usage">
+            {bridges.filter((b) => !b.plan_disabled_at).length} of {entitlements.max_bridges < 0 ? 'unlimited' : entitlements.max_bridges} enabled
+          </Text>
+        </div>
+        {bridgesQuery.isFetching && bridges.length === 0 ? <Text role="body-sm" tone="muted">Loading bridges…</Text>
+          : bridges.length === 0 ? <div data-debug-id="settings-bridges-empty" className="rounded-xl border border-dashed border-subtle p-4 text-center text-sm text-muted">No bridges yet.</div>
+          : <div className="grid grid-cols-1 gap-2">
+            {bridges.map((bridge) => {
+              const id = idOf(bridge);
+              const status = bridgeStatus(bridge);
+              return <button key={id} type="button" data-debug-id={`settings-bridge-card-${id}`} onClick={() => open(id)}
+                className="flex min-w-0 items-center gap-3 rounded-xl border border-subtle bg-surface px-4 py-3 text-left transition-colors hover:bg-surface-raised focus-visible:outline-none focus-visible:shadow-focus">
+                <span className="min-w-0 flex-1">
+                  <Text as="span" role="title" className="block truncate">{nameOf(bridge)}{localBridgeId === id ? <Text as="span" role="caption" tone="muted"> · this machine</Text> : null}</Text>
+                  <Text as="span" role="code-sm" tone="muted" className="block truncate">{hostOf(bridge)}</Text>
+                </span>
+                <ProviderLogos bridge={bridge} />
+                <StatusPill tone={status.tone}>{status.label}</StatusPill>
+                <Icon name="chevron-right" size="sm" className="text-muted" />
               </button>;
-            }) : null}
-            {bridges.filter((bridge) => String(bridge.bridge_id || bridge.bridgeId || bridge.id || '') === selectedId).map((bridge: Bridge) => {
-              const id = String(bridge?.bridge_id || bridge?.bridgeId || bridge?.id || '');
-              const isRenaming = renamingId === id;
-              const isUninstalling = uninstallConfirmId === id;
-              const online = bridgeOnline(bridge);
-              const isReady = bridgeReady(bridge);
-              const status = statusLabel(bridge);
-              const isUpdating = isBridgeUpdating(bridge);
-              const hasVersion = Boolean(bridge?.version || bridge?.commit_sha);
-              const versionLabel = formatBridgeVersion(bridge);
-              const latestLabel = formatLatestVersion(bridge);
-              const updateUnavailable = isUpdateUnavailableForTarget(bridge);
-
-              return (
-                <div key={id} data-debug-id={`settings-bridge-row-${id}`} className="min-w-0 rounded-xl border border-subtle bg-surface p-4">
-                  <div className="flex min-w-0 flex-col gap-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                        <StatusDot data-debug-id={`settings-bridge-status-${id}`} tone={statusTone(bridge)} label={statusLabel(bridge)} />
-                        {isRenaming ? (
-                          <Input data-debug-id={`settings-bridge-rename-input-${id}`} value={renameValue} onChange={setRenameValue} size="sm" className="min-w-0 flex-1" autoFocus />
-                        ) : (
-                          <span className="truncate text-sm font-medium text-primary">{bridge?.label || bridge?.machine_hostname || bridge?.hostname || id}</span>
-                        )}
-                        <span data-debug-id={`settings-bridge-ready-${id}`} className={`rounded-full border px-2 py-0.5 text-[10px] whitespace-nowrap ${isReady ? 'border-success/30 bg-success-soft text-success' : status === 'revoked' ? 'border-danger/30 bg-danger-soft text-danger' : 'border-warning/30 bg-warning-soft text-warning'}`}>{isReady ? 'ready' : status}</span>
-
-                        {bridge.plan_disabled_at ? (
-                          <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="text-xs font-medium text-accent underline">Upgrade</a>
-                        ) : null}
-
-                        {/* Monospace version badge: e.g. v0.1.0 (a57c83d9) */}
-                        {hasVersion ? (
-                          <span
-                            data-debug-id={`settings-bridge-version-${id}`}
-                            className="inline-flex items-center rounded-full border border-subtle bg-surface-raised/60 px-2 py-0.5 font-mono text-[10px] text-primary whitespace-nowrap"
-                            title={bridge?.build_timestamp ? `Built: ${bridge.build_timestamp}` : undefined}
-                          >
-                            {versionLabel}
-                          </span>
-                        ) : null}
-
-                        {/* Prominent Update Available badge; muted when the release has no bundle for this target (REQ-T13-4) */}
-                        {updateUnavailable ? (
-                          <span
-                            data-debug-id={`settings-bridge-update-unavailable-${id}`}
-                            className="inline-flex items-center gap-1 rounded-full border border-subtle bg-surface-raised/40 px-2 py-0.5 text-[10px] text-muted whitespace-nowrap"
-                            title={`The latest release (${latestLabel}) ships no bundle for ${bridge?.target || 'this target'}; this bridge stays on its current version.`}
-                          >
-                            <span>{updateAvailabilityLabel(bridge)}</span>
-                          </span>
-                        ) : bridge?.update_available ? (
-                          <span
-                            data-debug-id={`settings-bridge-update-available-${id}`}
-                            className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent whitespace-nowrap"
-                          >
-                            <Icon name="sparkle" size="sm" />
-                            <span>Update available: {latestLabel}</span>
-                          </span>
-                        ) : null}
-
-                        {bridge?.latest_version && bridge?.latest_source ? (
-                          <Text as="span" role="caption" tone="muted">Catalog: {latestLabel} ({bridge.latest_source})</Text>
-                        ) : null}
-                        <BridgeAutoUpdateToggle bridgeId={id} online={online} />
-                        {bridge?.update_warning ? (
-                          <span role="status"><Text as="span" role="caption" tone="warning">{bridge.update_warning}</Text></span>
-                        ) : null}
-                        {bridge?.update_fallback_reason ? (
-                          <Text as="span" role="caption" tone="muted">Release lookup: {bridge.update_fallback_reason}</Text>
-                        ) : null}
-
-                        {/* Real-time progress state if update is in progress (downloading, validating, restarting) */}
-                        {isUpdating ? (
-                          <span
-                            data-debug-id={`settings-bridge-update-progress-${id}`}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent animate-pulse whitespace-nowrap"
-                          >
-                            <Spinner size="sm" />
-                            <span>{bridgeUpdateStatusLabel(bridge)}{typeof bridge.update_progress === 'number' && bridge.update_progress > 0 ? ` (${bridge.update_progress}%)` : ''}</span>
-                          </span>
-                        ) : bridge?.update_status === 'failed' ? (
-                          <span
-                            data-debug-id={`settings-bridge-update-failed-${id}`}
-                            className="inline-flex items-center gap-1 rounded-full border border-danger/40 bg-danger-soft px-2 py-0.5 text-[10px] text-danger whitespace-nowrap"
-                            title={bridge?.update_error || 'Update failed'}
-                          >
-                            <Icon name="alert" size="sm" />
-                            <span>Update failed{bridge?.update_error ? `: ${bridge.update_error}` : ''}</span>
-                          </span>
-                        ) : null}
-
-                        <BridgeNoProvidersBadge bridge={bridge} id={id} /><a data-debug-id={`settings-bridge-profiles-${id}`} className="text-xs text-accent underline" href={`#/settings/providers/${encodeURIComponent(id)}`}>Provider profiles</a>
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-caption text-muted">
-                        <span>status: <span data-debug-id={`settings-bridge-status-label-${id}`} className="text-primary">{statusLabel(bridge)}</span></span>
-                        <span>host: <span className="text-primary">{bridge?.machine_hostname || bridge?.hostname || '—'}</span></span>
-                        <span>os: <span className="text-primary">{bridge?.machine_os || bridge?.os || '—'}</span></span>
-                        <span>arch: <span className="text-primary">{bridge?.machine_arch || bridge?.arch || '—'}</span></span>
-                        <span>target: <span data-debug-id={`settings-bridge-target-${id}`} className="font-mono text-primary">{bridge?.target || '—'}</span></span>
-                        <span>instances: <span className="text-primary">{bridge?.active_instance_count ?? bridge?.instance_count ?? bridge?.instances?.length ?? 0}</span></span>
-                        <span>last seen: <span className="text-primary">{bridge?.last_seen_at ? new Date(bridge.last_seen_at).toLocaleString() : '—'}</span></span>
-                      </div>
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="text-muted font-medium">Telemetry:</span>
-                        <div
-                          data-debug-id={`settings-bridge-telemetry-toggle-${id}`}
-                          className="inline-flex max-w-full flex-wrap gap-1 rounded-lg border border-subtle bg-surface p-0.5"
-                          role="group"
-                          aria-label={`Bridge ${id} Telemetry`}
-                        >
-                          <button
-                            type="button"
-                            data-debug-id={`settings-bridge-telemetry-inherit-${id}`}
-                            className={`rounded px-2 py-0.5 text-xs transition-colors ${
-                              (bridge?.telemetry_enabled || 'inherit') === 'inherit'
-                                ? 'bg-surface-raised text-primary font-medium shadow-sm'
-                                : 'text-muted hover:text-primary'
-                            }`}
-                            onClick={() => void handleUpdateBridgeTelemetry(id, 'inherit')}
-                          >
-                            Inherit global ({globalTelemetryData?.enabled ? 'On' : 'Off'})
-                          </button>
-                          <button
-                            type="button"
-                            data-debug-id={`settings-bridge-telemetry-enabled-${id}`}
-                            className={`rounded px-2 py-0.5 text-xs transition-colors ${
-                              bridge?.telemetry_enabled === 'enabled'
-                                ? 'bg-success text-success-contrast font-medium shadow-sm'
-                                : 'text-muted hover:text-primary'
-                            }`}
-                            onClick={() => void handleUpdateBridgeTelemetry(id, 'enabled')}
-                          >
-                            Enabled
-                          </button>
-                          <button
-                            type="button"
-                            data-debug-id={`settings-bridge-telemetry-disabled-${id}`}
-                            className={`rounded px-2 py-0.5 text-xs transition-colors ${
-                              bridge?.telemetry_enabled === 'disabled'
-                                ? 'bg-danger text-danger-contrast font-medium shadow-sm'
-                                : 'text-muted hover:text-primary'
-                            }`}
-                            onClick={() => void handleUpdateBridgeTelemetry(id, 'disabled')}
-                          >
-                            Disabled
-                          </button>
-                        </div>
-                        <span className="text-muted">
-                          Effective: {bridge?.telemetry_enabled === 'enabled' || (bridge?.telemetry_enabled !== 'disabled' && globalTelemetryData?.enabled) ? 'On' : 'Off'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
-                      {isRenaming ? (
-                        <>
-                          <Button variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} onClick={() => void handleSaveRename(id)}>Save</Button>
-                          <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-rename-cancel-${id}`} onClick={() => setRenamingId('')}>Cancel</Button>
-                        </>
-                      ) : isUninstalling ? (
-                        <>
-                          <Button variant="danger" size="sm" data-debug-id={`settings-bridge-uninstall-confirm-${id}`} onClick={() => void handleUninstall(bridge, id)}>
-                            {online ? 'Uninstall and wipe secrets' : 'Revoke offline bridge'}
-                          </Button>
-                          <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-uninstall-cancel-${id}`} onClick={() => setUninstallConfirmId('')}>Cancel</Button>
-                        </>
-                      ) : (
-                        <>
-                          {id !== localBridgeId ? <Button
-                            variant={bridge?.update_available && !updateUnavailable ? 'primary' : 'secondary'}
-                            size="sm"
-                            data-debug-id={`settings-bridge-update-btn-${id}`}
-                            title={updateUnavailable ? updateAvailabilityLabel(bridge) : undefined}
-                            disabled={!isReady || isUpdating}
-                            onClick={() => {
-                              openUpdate(bridge);
-                            }}
-                          >
-                            Update
-                          </Button> : null}
-                          <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-rename-btn-${id}`} onClick={() => { setRenamingId(id); setRenameValue(bridge?.label || ''); }}>Rename</Button>
-                          {manager && id !== localBridgeId ? (
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              data-debug-id={`settings-bridge-uninstall-btn-${id}`}
-                              title={online ? 'Uninstall the bridge on that machine and wipe its secrets' : 'The bridge is offline: revoke it on the Hub'}
-                              onClick={() => setUninstallConfirmId(id)}
-                            >
-                              {online ? 'Uninstall' : 'Revoke'}
-                            </Button>
-                          ) : null}
-                        </>
-                      )}
-                    </div>
-                    <section className="space-y-3 border-t border-subtle pt-4" aria-label="Bridge defaults">
-                      <Text as="h2" role="heading">Configuration</Text>
-                      <div className="grid gap-4 sm:grid-cols-2">
-                        <FormField label="Default provider"><Select value="" onChange={() => {}} disabled aria-label="Default provider"><option value="">Not configured</option></Select></FormField>
-                        <FormField label="Default model"><Select value="" onChange={() => {}} disabled aria-label="Default model"><option value="">Not configured</option></Select></FormField>
-                      </div>
-                      <Text role="body-sm" tone="muted">Bridge-wide defaults cannot be saved yet. Configure provider profiles and their runtime settings from Providers.</Text>
-                    </section>
-                    <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={id === localBridgeId} />
-                    <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
-                    <BridgeRecentErrorsCard bridgeId={id} />
-                  </div>
-                </div>
-              );
             })}
+          </div>}
+      </div>
+    </>
+  );
+
+  const detail = (bridge: Bridge) => {
+    const id = idOf(bridge);
+    const status = bridgeStatus(bridge);
+    const online = bridgeOnline(bridge);
+    const local = id === localBridgeId;
+    const telemetry = (bridge.telemetry_enabled || 'inherit') as 'inherit' | 'enabled' | 'disabled';
+    const facts = [
+      [bridge.machine_os || bridge.os, bridge.machine_arch || bridge.arch].filter(Boolean).join(' · '),
+      bridge.target ? `target ${bridge.target}` : '',
+      `${getActiveTaskCount(bridge)} active agents`,
+      bridge.last_seen_at ? `last seen ${new Date(bridge.last_seen_at).toLocaleString()}` : '',
+    ].filter(Boolean);
+    return (
+      <div key={id} data-debug-id={`settings-bridge-row-${id}`} className="min-w-0 space-y-8">
+        <header className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {renaming ? <>
+              <Input data-debug-id={`settings-bridge-rename-input-${id}`} value={renameValue} onChange={setRenameValue} size="sm" className="min-w-0 flex-1" autoFocus aria-label="Bridge name" />
+              <Button variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} onClick={() => void saveRename(id)}>Save</Button>
+              <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-rename-cancel-${id}`} onClick={() => setRenaming(false)}>Cancel</Button>
+            </> : <>
+              <Text as="h2" role="heading" className="min-w-0 truncate">{nameOf(bridge)}</Text>
+              <StatusPill data-debug-id={`settings-bridge-status-${id}`} tone={status.tone}>{status.label}</StatusPill>
+            </>}
+          </div>
+          <Text role="code-sm" tone="muted">{hostOf(bridge)}</Text>
+          {bridge.plan_disabled_at ? <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="text-sm text-accent underline">Upgrade your plan to enable it</a> : null}
+        </header>
+
+        <BridgeUpdateSection key={id} bridge={bridge} id={id} ready={bridgeReady(bridge)} />
+
+        <section className="space-y-3" aria-labelledby={`bridge-providers-${id}`}>
+          <Text as="h2" role="heading" id={`bridge-providers-${id}`}>Providers</Text>
+          <ProviderProfilesSurface key={id} bridge={bridge} />
+        </section>
+
+        <section className="space-y-3" aria-labelledby={`bridge-access-${id}`}>
+          <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
+          <BridgeVaultKeyButton bridgeId={id} />
+        </section>
+
+        <details data-debug-id={`settings-bridge-diagnostics-${id}`} className="group rounded-xl border border-subtle bg-surface">
+          <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-primary">Diagnostics</summary>
+          <div className="space-y-4 border-t border-subtle p-4">
+            <Text role="body-sm" tone="muted">{facts.join(' · ')}</Text>
+            {bridge.latest_version && bridge.latest_source ? <Text role="caption" tone="muted">Catalog: {formatLatestVersion(bridge)} ({bridge.latest_source})</Text> : null}
+            {bridge.update_warning ? <Text role="caption" tone="warning">{bridge.update_warning}</Text> : null}
+            {bridge.update_fallback_reason ? <Text role="caption" tone="muted">Release lookup: {bridge.update_fallback_reason}</Text> : null}
+            <BridgeAutoUpdateToggle bridgeId={id} online={online} />
+            <FormField label="Telemetry">
+              <Select aria-label="Telemetry" data-debug-id={`settings-bridge-telemetry-${id}`} value={telemetry} onChange={(value) => void setTelemetry(id, value as typeof telemetry)}>
+                <option value="inherit">Same as account ({globalTelemetry ? 'on' : 'off'})</option>
+                <option value="enabled">On</option>
+                <option value="disabled">Off</option>
+              </Select>
+            </FormField>
+            <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={local} />
+            <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
+            <BridgeRecentErrorsCard bridgeId={id} />
+            <Text role="caption" tone="muted">Bridge {id} · {formatBridgeVersion(bridge) || 'unknown version'}</Text>
+          </div>
+        </details>
+
+        {confirmRemove ? (
+          <Alert tone="danger" title={online ? `Uninstall ${nameOf(bridge)}?` : `Revoke ${nameOf(bridge)}?`}>
+            {online ? 'The bridge uninstalls itself and wipes its secrets on that machine.' : 'The bridge is offline, so it is revoked on the Hub instead.'}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button variant="danger" size="sm" data-debug-id={`settings-bridge-uninstall-confirm-${id}`} onClick={() => void remove(bridge, id)}>{online ? 'Uninstall' : 'Revoke'}</Button>
+              <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-uninstall-cancel-${id}`} onClick={() => setConfirmRemove(false)}>Cancel</Button>
+            </div>
+          </Alert>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-rename-btn-${id}`} onClick={() => { setRenaming(true); setRenameValue(bridge.label || ''); }}>Rename</Button>
+            {manager && !local ? <Button variant="danger" size="sm" data-debug-id={`settings-bridge-uninstall-btn-${id}`} onClick={() => setConfirmRemove(true)}>Remove bridge</Button> : null}
           </div>
         )}
       </div>
+    );
+  };
 
-
-      {!selectedId ? <section id="global-configuration" data-debug-id="settings-bridges-global-telemetry" className="mt-6 space-y-4 rounded-xl border border-subtle bg-surface p-4" aria-labelledby="global-configuration-title">
-        <Text as="h2" role="heading" id="global-configuration-title">Global Configuration</Text>
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <label htmlFor="settings-global-telemetry" className="text-sm font-medium text-primary">Enable telemetry</label>
-            <p id="settings-global-telemetry-help" className="mt-1 text-xs text-muted">Applies to bridges using the global default. Individual bridge overrides remain in effect.</p>
-            <p className="mt-2 text-xs text-muted">What is collected when telemetry is on:</p>
-            <ul className="list-disc pl-4 text-xs text-muted">
-              <li>CPU, memory and disk usage</li>
-              <li>Recall and search counts and timings, without query text</li>
-              <li>Bridge diagnostic logs</li>
-            </ul>
-          </div>
-          <Toggle id="settings-global-telemetry" aria-label="Enable telemetry" aria-describedby="settings-global-telemetry-help" data-debug-id="settings-global-telemetry-toggle"
-            disabled={!globalTelemetryData || globalTelemetryQuery.isError || globalTelemetrySave.isLoading}
-            checked={globalTelemetryData?.enabled ?? false} onChange={(checked) => void handleToggleGlobalTelemetry(checked)} />
-        </div>
-        {globalTelemetryQuery.isError ? <p role="alert" className="text-sm text-danger">Unable to load global telemetry settings.</p> : null}
-      </section> : null}
-
-      {/* Update Bridge Modal */}
-      {updateModalBridge ? (
-        <Modal
-          open
-          onOpenChange={(next) => { if (!next && !updateBusy) setUpdateModalBridge(null); }}
-          title={`Update: ${updateModalBridge?.label || updateModalBridge?.machine_hostname || updateModalBridge?.hostname || updateModalBridge?.bridge_id || 'Bridge'}`}
-          size="md"
-          data-debug-id="settings-bridge-update-modal"
-        >
-          <ModalBody className="space-y-4">
-            <BridgeOperationRail label="Bridge update" debugId="settings-remote-update-rail" items={[
-              { id: 'review', label: 'Review', state: updateBusy ? 'done' : 'current' },
-              { id: 'update', label: 'Update', state: updateBusy ? 'current' : 'todo' },
-              { id: 'result', label: 'Result', state: 'todo' },
-            ]} />
-            <div className="flex flex-col gap-2 rounded-xl border border-subtle bg-surface-raised/40 p-3 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-muted">Current Version:</span>
-                <span className="font-mono text-primary" data-debug-id="settings-bridge-modal-current-version">
-                  {updateModalBridge.version ? `v${updateModalBridge.version}` : 'unknown'}
-                  {updateModalBridge.commit_sha ? ` (${updateModalBridge.commit_sha.slice(0, 8)})` : ''}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-muted">Target Version:</span>
-                <Select aria-label="Target version" data-debug-id="settings-bridge-modal-target-version"
-                  value={updateVersion} disabled={updateBusy || updateChoices.length === 0}
-                  onChange={(value) => { setUpdateVersion(value); setDowngradeConfirmed(false); setUpdateError(''); }}>
-                  {!updateVersion ? <option value="" disabled>No available release</option> : null}
-                  {updateChoices.map((choice) => <option key={choice.version} value={choice.version} disabled={!choice.artifact_available}>
-                    {bridgeUpdateChoiceLabel(choice)}
-                  </option>)}
-                </Select>
-              </div>
-            </div>
-
-            {updateChoice?.downgrade ? <label className="flex items-start gap-2 text-sm text-warning">
-              <input type="checkbox" data-debug-id="settings-bridge-downgrade-confirm" checked={downgradeConfirmed}
-                disabled={updateBusy} onChange={(event) => setDowngradeConfirmed(event.target.checked)} />
-              <span>I confirm downgrading from v{updateModalBridge.version?.replace(/^v/, '')} to v{updateChoice.version.replace(/^v/, '')}.</span>
-            </label> : null}
-
-            {(updateModalBridge.active_instance_count ?? updateModalBridge.instance_count ?? 0) > 0 ? (
-              <div data-debug-id="settings-bridge-update-warning" className="rounded-xl border border-warning/30 bg-warning-soft p-3 text-xs text-warning">
-                <div className="flex items-center gap-1.5 font-semibold text-warning">
-                  <Icon name="alert" size="sm" />
-                  <span>Active Agent Tasks Running</span>
-                </div>
-                <p className="mt-1 text-primary">
-                  {(updateModalBridge.active_instance_count ?? updateModalBridge.instance_count ?? 0)} agent task{((updateModalBridge.active_instance_count ?? updateModalBridge.instance_count ?? 0) === 1 ? ' is' : 's are')} currently running on this machine. Updating now will wait up to {updateDrainTimeout}s for tasks to complete, or force an immediate restart.
-                </p>
-                <div className="mt-3 space-y-2 text-primary">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="update_strategy"
-                      checked={!updateForce}
-                      onChange={() => setUpdateForce(false)}
-                      data-debug-id="settings-bridge-update-drain-option"
-                      className="text-accent"
-                    />
-                    <span>Wait for tasks to complete (graceful drain, 60s timeout)</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="update_strategy"
-                      checked={updateForce}
-                      onChange={() => setUpdateForce(true)}
-                      data-debug-id="settings-bridge-update-force-option"
-                      className="text-accent"
-                    />
-                    <span>Force immediate update (terminate active tasks now)</span>
-                  </label>
-                </div>
-              </div>
-            ) : (
-              <div className="text-xs text-muted">
-                This will stage the selected release on the bridge, verify its cryptographic checksum and binary compatibility, and restart with automated health-checked rollback.
-              </div>
-            )}
-
-            <label className="flex items-start gap-2 text-sm text-primary">
-              <input
-                type="checkbox"
-                data-debug-id="settings-bridge-update-extensions"
-                checked={updateExtensions}
-                disabled={updateBusy}
-                onChange={(event) => setUpdateExtensions(event.target.checked)}
-              />
-              <span>
-                Also update extensions
-                <span className="block text-xs text-muted">Update installed, enabled provider extensions after the bridge reconnects.</span>
-              </span>
-            </label>
-
-            {updateError ? (
-              <div data-debug-id="settings-bridge-update-error" className="rounded-xl border border-danger/30 bg-danger-soft p-2.5 text-xs text-danger">
-                {updateError}
-              </div>
-            ) : null}
-          </ModalBody>
-          <ModalFooter>
-            <Button
-              variant="secondary"
-              data-debug-id="settings-bridge-update-cancel"
-              onClick={() => setUpdateModalBridge(null)}
-              disabled={updateBusy}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              loading={updateBusy}
-              data-debug-id="settings-bridge-update-confirm"
-              disabled={!updateChoice?.artifact_available || (updateChoice.downgrade && !downgradeConfirmed)}
-              onClick={() => void handleConfirmUpdate()}
-            >
-              {updateChoice?.downgrade ? 'Downgrade' : updateForce ? 'Force' : 'Update'}
-            </Button>
-          </ModalFooter>
-        </Modal>
-      ) : null}
-
-      </div>
+  const content = (
+    <div data-debug-id="settings-bridges-panel" className="min-w-0">
+      {selectedId ? <Button variant="ghost" size="sm" data-debug-id="settings-bridges-back" onClick={() => open('')}><Icon name="chevron-left" size="sm" /> Bridges</Button> : null}
+      {bridgesQuery.isError ? <div data-debug-id="settings-bridges-load-error" className="mt-3"><Alert tone="danger">Unable to load bridges. Check that you are signed in and the Hub is reachable.</Alert></div> : null}
+      {actionError ? <div data-debug-id="settings-bridges-error" className="mt-3"><Alert tone="danger">{actionError}</Alert></div> : null}
+      {thisMachine}
+      {selectedId ? <div className="mt-4">
+        {selected ? detail(selected) : bridgesQuery.isFetching ? <Text role="body-sm" tone="muted">Loading bridge…</Text>
+          : <Text role="body" tone="muted">This bridge is no longer available. Choose another bridge.</Text>}
+      </div> : list}
+    </div>
   );
   return onHeadingChange ? content : <PageShell title={title} description={description}>{content}</PageShell>;
-}
-
-// Provider status is per bridge (GET /bridges/{id}/provider-status), fetched for the
-// rows this panel shows. The badge reads the cached provider status for each bridge.
-function BridgeNoProvidersBadge({ bridge, id }: { bridge: Bridge; id: string }) {
-  const { capabilities, loaded } = useBridgeProviderStatus(bridge);
-  if (!loaded || capabilities.length > 0) return null;
-  return (
-    <a
-      href={`#/settings/providers/${encodeURIComponent(id)}`}
-      data-debug-id={`settings-bridge-no-providers-${id}`}
-      className="inline-flex items-center gap-1 rounded-full border border-subtle bg-surface-raised/40 px-2 py-0.5 text-[10px] text-muted hover:border-accent hover:text-accent transition-colors whitespace-nowrap"
-    >
-      no providers configured
-    </a>
-  );
 }
