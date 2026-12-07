@@ -17,11 +17,19 @@ DELIVERY_CLASS_RETRY :: "retry"
 DELIVERY_CLASS_FATAL :: "fatal"
 DELIVERY_NOTICE_MESSAGE :: "message" // type the chat-message notice
 DELIVERY_NOTICE_EVENTS :: "events" // type the [events] line
+// A cross-bridge agent run finished (docs: agent_run_wire.odin). The delivery's ref is
+// the run id; run_status/exit_code say how it ended and quiet forbids waking a stopped
+// agent (it was stopped by its user): the notice then waits in its inbox.
+DELIVERY_NOTICE_SHELL_RUN :: "shell_run"
 
 // src/contracts/delivery_wire.odin — plain structs with json tags, in the style of bot_wire.odin
 Delivery_Notice_Wire :: struct {
-	line:  string `json:"line"`, // DELIVERY_NOTICE_MESSAGE | DELIVERY_NOTICE_EVENTS | ""
+	line:  string `json:"line"`, // DELIVERY_NOTICE_MESSAGE | DELIVERY_NOTICE_EVENTS | DELIVERY_NOTICE_SHELL_RUN | ""
 	count: int `json:"count"`,
+	// DELIVERY_NOTICE_SHELL_RUN only; omitted otherwise so other notices are unchanged.
+	run_status: string     `json:"run_status,omitempty"`,
+	exit_code:  Maybe(int) `json:"exit_code,omitempty"`,
+	quiet:      Maybe(bool) `json:"quiet,omitempty"`,
 }
 Delivery_Wire :: struct {
 	delivery_id:       string `json:"delivery_id"`,

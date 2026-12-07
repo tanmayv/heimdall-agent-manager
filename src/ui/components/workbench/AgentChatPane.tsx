@@ -61,13 +61,12 @@ import {
   type SendNowBatch,
 } from '../chat/acpDelivery';
 import {
+  useCancelAgentTurnMutation,
   useFetchAgentIdentityQuery,
 } from '../../api/endpoints/agents';
+import { ComposerRuntimeButton } from '../chat/ComposerRuntimeButton';
+import { composerRuntimeAction, type ComposerRuntimeKind } from '../chat/composerRuntimeAction';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
-import {
-  useListBridgeProvidersQuery,
-  type BridgeCapability,
-} from '../../api/endpoints/bridgeSupport';
 import {
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,
@@ -122,16 +121,11 @@ import { RuntimeActivityLine } from '../chat/RuntimeActivityLine';
 import { runtimeActivityLine, type RuntimeLineAction } from '../chat/runtimeActivityModel';
 import type { LifecycleAction } from '../../hooks/useAgentLifecycle';
 import { MessageComposerInput, MessageComposerActions, MessageComposerStatus, useComposerDockInset, useComposerExpanded } from '../chat/MessageComposer';
-import RuntimeConfigurationOptions from '../chat/RuntimeConfigurationOptions';
 import { AgentSettingsPanel } from '../agentSettings/AgentSettingsPanel';
-import { forceStopVisible } from '../agentSettings/RuntimeSection';
-import { FORCE_OFFLINE_NOTE, ForceStopDialog, type ForceAction } from '../agentSettings/ForceStopDialog';
 import { runtimeTransportTraits } from '../../api/runtimeTransport';
 import { useAgentSettingsPanelState } from '../agentSettings/useAgentSettingsPanelState';
 import { useAgentRuntimeConfig } from '../agentSettings/useAgentRuntimeConfig';
 import { agentRuntimeSections, usePanelNow } from '../agentSettings/AgentRuntimeSections';
-import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
-import { AGENT_SETTINGS_PANEL_EXPERIMENT_KEY, resolveExperimentFlag } from '../settings/experimentFlags';
 import { usePaneDeferredRefresh, usePaneMarkRead, usePanePollPolicy, usePaneVisible, visiblePollInterval } from './paneVisibility';
 import {
   CONVERSATION_MESSAGES_READ_EVENT,
@@ -139,7 +133,6 @@ import {
   reconcileOlderPages,
   type ConversationMessagesRead,
 } from '../../api/conversationMessageEvents';
-import { permissionToggleState } from './permissionToggleModel';
 import { groupTranscriptMessages, isAgentStartMessage } from '../chat/transcriptGrouping';
 import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
@@ -256,7 +249,6 @@ type Message = {
   sending?: boolean;
 };
 
-const modelOrder = ['cheap', 'normal', 'smart'];
 
 function errMsg(err: any, fallback: string): string {
   if (!err) return fallback;
@@ -270,9 +262,6 @@ const EMPTY_DELIVERY: ChatDeliveryStatus = { glyph: '', label: '', tone: '' };
 /** Composer width below which the model pill shows only the provider icon. */
 const COMPACT_MODEL_PILL_WIDTH = 300;
 
-function bridgeId(bridge: any): string {
-  return String(bridge?.bridge_id || bridge?.bridgeId || bridge?.id || '');
-}
 function msgId(m: Message, i: number): string {
   return String(m.message_id || m.messageId || m.id || `idx-${i}`);
 }
@@ -541,10 +530,6 @@ function parseMessageMetadata(message: Message): any {
   }
 }
 
-function capModels(cap: BridgeCapability | undefined): string[] {
-  if (!cap) return [];
-  return Array.isArray(cap.models) ? cap.models.filter(Boolean) : [];
-}
 
 function coerceUnixMs(value: any): number {
   const parsed = Number(value ?? 0);
@@ -927,21 +912,13 @@ export function AgentChatPane({
     }
   };
 
-  const [runtimeMenuOpen, setRuntimeMenuOpen] = useState(false);
-  // Agent settings: the docked panel (agent_settings_panel experiment, default on) or,
-  // with the experiment off or not loaded yet, the previous modal.
-  const experimentsQuery = useFetchExperimentsQuery();
-  const settingsPanelEnabled =
-    !isAuxSubagent &&
-    resolveExperimentFlag(experimentsQuery.data?.flags, AGENT_SETTINGS_PANEL_EXPERIMENT_KEY) === 'enabled';
-  const settingsPanel = useAgentSettingsPanelState({ enabled: settingsPanelEnabled });
-  const openAgentSettings = () => {
-    if (settingsPanelEnabled) settingsPanel.setOpen(true);
-    else setRuntimeMenuOpen(true);
-  };
+  // Agent settings: the panel beside the conversation. A chat in the side pane has no
+  // room to dock one, so there it slides over as a drawer (a page on phones).
+  const settingsPanel = useAgentSettingsPanelState({ dock: !isAuxSubagent });
+  const openAgentSettings = () => settingsPanel.setOpen(true);
   const panelNow = usePanelNow(settingsPanel.open);
-  // Either settings surface is open: provider status is fetched live only then.
-  const settingsOpen = runtimeMenuOpen || settingsPanel.open;
+  // Provider status is fetched live only while the panel is open.
+  const settingsOpen = settingsPanel.open;
   // The instance, its bridges, the reconfiguration operation, the staged draft and the
   // runtime actions (agentSettings/useAgentRuntimeConfig.ts), shared with the Home Agents widget.
   const runtimeConfig = useAgentRuntimeConfig({
@@ -963,15 +940,14 @@ export function AgentChatPane({
           : 0,
   });
   const {
-    instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel, instanceBridgeId,
-    runtimeStatus, isStarting, isWorking, reconfigStatus,
-    bridges, bridgeLabel, caps,
-    destinationBridgeId, operationQuery, operation, operationBlocksInput,
-    provider, providerProfile, model, effectiveProfile, selectionChangesConfig,
-    draftApplyBlocked, configurationIssues, stagedConfigurationIssues, pendingReconfig,
-    needsStart, runtimeStopping, runtimeActionBusy, forceActionBusy, forceBridgeOffline,
-    toggleRuntime: toggleRuntimeConfig, stopRuntime: stopRuntimeConfig, forceRuntime, resetRuntimeConfiguration,
-    togglePermissionBypass: togglePermissionBypassConfig, stageSelection,
+    instanceQuery, instance, projectId, projectQuery, instanceProvider, instanceModel,
+    runtimeStatus, isStarting, isWorking,
+    bridgeLabel,
+    operationQuery, operation, operationBlocksInput,
+    provider, selectionChangesConfig,
+    configurationIssues,
+    needsStart, runtimeStopping, runtimeActionBusy,
+    toggleRuntime: toggleRuntimeConfig, stopRuntime: stopRuntimeConfig, forceRuntime,
   } = runtimeConfig;
   const { data: liveProjects } = useGetAgentsLiveQuery(undefined);
   const agentIdentityQuery = useFetchAgentIdentityQuery({ agentId }, { skip: !agentId });
@@ -1115,8 +1091,6 @@ export function AgentChatPane({
   const [localMessages, setLocalMessages] = useState<Message[]>([]);
   useEffect(() => { setLocalMessages(current => current.filter(item => !(item as any).hasQuoteContext)); }, [quoteEpoch, quoteVaultKey]);
 
-  const [forceAction, setForceAction] = useState<ForceAction>('stop');
-  const [forceConfirmOpen, setForceConfirmOpen] = useState(false);
   const [isSmallComposer, setIsSmallComposer] = useState(false);
 
   const mentionEntities = useMemo<MentionEntity[]>(() => {
@@ -1302,21 +1276,6 @@ export function AgentChatPane({
     reconfigurations: operationQuery.error,
   });
 
-  const providerOptions = useMemo(() => {
-    const list = caps.map((c) => c.provider).filter(Boolean);
-    if (instanceProvider && !list.includes(instanceProvider)) list.push(instanceProvider);
-    return Array.from(new Set(list)).sort();
-  }, [caps, instanceProvider]);
-  const modelOptions = useMemo(() => {
-    const selectedProvider = provider || instanceProvider || providerOptions[0] || '';
-    const cap = caps.find((c) => c.provider === selectedProvider && (c.profile_id || c.provider) === (providerProfile || instance?.provider_profile || selectedProvider));
-    const t = capModels(cap);
-    const ordered = modelOrder
-      .filter((x) => t.includes(x))
-      .concat(t.filter((x) => !modelOrder.includes(x)));
-    if (instanceModel && !ordered.includes(instanceModel)) ordered.unshift(instanceModel);
-    return ordered;
-  }, [caps, provider, providerProfile, providerOptions, instanceProvider, instanceModel, instance?.provider_profile]);
 
   // REQ-PIN-3: rows that slide out of a refetched newest page are carried here, during
   // render, so the list never sees a temporarily shrunken array (an effect would commit
@@ -1507,7 +1466,29 @@ export function AgentChatPane({
     const timer = setTimeout(() => setFinishedSeen(finishedAt), Math.max(0, 5000 - (Date.now() - finishedAt)));
     return () => clearTimeout(timer);
   }, [operationJustFinished, finishedAt]);
+  // The composer's Interrupt (its send button while empty and the agent is working).
+  const [cancelAgentTurn] = useCancelAgentTurnMutation();
+  const [interrupt, setInterrupt] = useState<{ pending: boolean; error?: string } | null>(null);
+  useEffect(() => { if (!isWorking) setInterrupt((cur) => (cur?.pending ? null : cur)); }, [isWorking]);
+  useEffect(() => {
+    if (!interrupt?.error) return undefined;
+    const timer = setTimeout(() => setInterrupt(null), 8000);
+    return () => clearTimeout(timer);
+  }, [interrupt?.error]);
+  const interruptTurn = async () => {
+    if (!agentInstanceId) return;
+    setInterrupt({ pending: true });
+    const result: any = await cancelAgentTurn({ instanceId: agentInstanceId, reason: 'user_interrupt' });
+    if (result?.error) setInterrupt({ pending: false, error: String(result.error?.message || result.error?.data?.message || 'the bridge did not answer') });
+  };
+  const runComposerRuntimeAction = (kind: ComposerRuntimeKind) => {
+    if (kind === 'interrupt') void interruptTurn();
+    else if (kind === 'stop') void runtimeConfig.stopRuntime();
+    else if (kind === 'start') void runtimeConfig.toggleRuntime();
+    else void forceRuntime('stop');
+  };
   const runtimeLine = runtimeActivityLine({
+    interrupt,
     runtimeStatus,
     startupStatus: String(instance?.startup_status || ''),
     pending: (Object.values(runtimeConfig.lifecycle.pending)[0] as LifecycleAction | undefined) ?? null,
@@ -1566,20 +1547,6 @@ export function AgentChatPane({
       (member.role === 'coordinator' || member.isCoordinator === true))
   );
 
-  // Composer "Bypass permissions" toggle: the catalog descriptor for the
-  // instance's provider comes from the bridge provider-status (only fetched
-  // while the settings panel is open).
-  const instanceProvidersQuery = useListBridgeProvidersQuery(
-    { bridgeId: instanceBridgeId },
-    { skip: !instanceBridgeId || !settingsOpen },
-  );
-  const instanceCatalogExtension = useMemo(
-    () =>
-      (instanceProvidersQuery.data?.providers || []).find(
-        (entry: any) => entry?.provider === instanceProvider && (entry?.profile_id || entry?.provider) === (instance?.provider_profile || instanceProvider),
-      )?.extension ?? null,
-    [instanceProvidersQuery.data, instanceProvider, instance?.provider_profile],
-  );
   const hasUploadingAttachments = attachments.some((item) => item.status === 'uploading');
   const hasFailedAttachments = attachments.some((item) => item.status === 'error');
   const uploadedAttachments = attachments.filter(
@@ -2145,9 +2112,6 @@ export function AgentChatPane({
   const toggleRuntime = () => toggleRuntimeConfig(() => setStatusMenuOpen(false));
   // Start when stopped; otherwise Stop, which no runtime state can disable.
   const startOrStop = () => (needsStart ? toggleRuntime() : stopRuntimeConfig(() => setStatusMenuOpen(false)));
-  const applyReconfigure = () =>
-    runtimeConfig.applyReconfigure({ provider: providerOptions[0] || '', model: modelOptions[0] || '' }, () => setRuntimeMenuOpen(false));
-  const togglePermissionBypass = (bypass: boolean) => togglePermissionBypassConfig(bypass, () => setRuntimeMenuOpen(false));
   // Morphing composer: a 56px pill that grows into the full card while focused or while
   // anything below holds it open (MessageComposer.tsx useComposerExpanded).
   const composerExpansion = useComposerExpanded({
@@ -2155,173 +2119,9 @@ export function AgentChatPane({
     draft,
     hasAttachments: attachments.length > 0,
     hasQuotes: quotes.length > 0,
-    menuOpen: statusMenuOpen || runtimeMenuOpen || mentionQuery !== null,
+    menuOpen: statusMenuOpen || mentionQuery !== null,
     uploadActive: filePickerOpen || hasUploadingAttachments || voice.active,
-    // The open settings panel owns Apply (one primary action per decision).
-    // With the panel enabled its footer owns Apply (one primary action per decision).
-    pendingActions: pendingReconfig && !settingsPanelEnabled,
   });
-  const permissionToggle = permissionToggleState({
-    catalogExtension: instanceCatalogExtension,
-    instance,
-    busy:
-      runtimeActionBusy || operationBlocksInput || isStarting || runtimeStopping || !agentInstanceId,
-    pendingChanges: pendingReconfig,
-  });
-  const runtimeStatusCard = (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-subtle p-3">
-      <span className="inline-flex items-center gap-2 text-sm text-primary">
-        <StatusDot
-          size="sm"
-          tone={runtimeStatusToTone(runtimeStatus)}
-          label={needsStart ? 'Stopped' : 'Running'}
-        />
-        {needsStart
-          ? 'Stopped'
-          : runtimeStopping
-          ? 'Stopping…'
-          : isStarting
-          ? 'Starting…'
-          : 'Running'}
-      </span>
-      <div className="flex gap-2">
-        <button
-          type="button"
-          data-debug-id="conversation-runtime-modal-toggle-btn"
-          disabled={
-            !agentInstanceId ||
-            (needsStart && (runtimeActionBusy || runtimeStopping || operationBlocksInput || runtimeStartBlocked))
-          }
-          onClick={() => void startOrStop()}
-          className="min-h-11 rounded-xl border border-subtle px-3 text-sm text-primary disabled:opacity-40"
-        >
-          {needsStart ? 'Start agent' : 'Stop agent'}
-        </button>
-        <button
-          type="button"
-          data-debug-id="conversation-runtime-force-stop-btn"
-          hidden={!forceStopVisible(runtimeStatus, operationBlocksInput)}
-          disabled={forceActionBusy || forceBridgeOffline}
-          onClick={() => { setForceAction('stop'); setForceConfirmOpen(true); }}
-          className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
-        >
-          Force stop
-        </button>
-        <button
-          type="button"
-          data-debug-id="conversation-runtime-force-restart-btn"
-          disabled={forceActionBusy || forceBridgeOffline}
-          onClick={() => { setForceAction('restart'); setForceConfirmOpen(true); }}
-          className="min-h-11 rounded-xl border border-danger/30 px-3 text-sm text-danger disabled:opacity-40"
-        >
-          Force restart
-        </button>
-      </div>
-      {forceBridgeOffline ? <p className="w-full text-xs text-muted">{FORCE_OFFLINE_NOTE}</p> : null}
-      <ForceStopDialog
-        open={forceConfirmOpen}
-        onOpenChange={setForceConfirmOpen}
-        onConfirm={() => void forceRuntime(forceAction)}
-        action={forceAction}
-        agentLabel={agentInstanceLabel}
-      />
-    </div>
-  );
-  // Bypass, project and bridge/provider/model pickers: the old modal's body, also the
-  // panel's interim configuration slot until T6 lands sections 2-5.
-  const runtimeConfigControls = (
-    <>
-      {permissionToggle.visible ? (
-        <div
-          data-debug-id="conversation-permission-toggle"
-          className="mb-4 rounded-xl border border-subtle p-3"
-        >
-          <label className="flex min-h-11 items-center justify-between gap-3 text-sm text-primary">
-            <span>
-              <span className="block font-medium">Bypass permissions</span>
-              <span className="block text-xs text-muted">
-                {permissionToggle.bypass
-                  ? 'The agent runs tools without asking.'
-                  : 'The agent asks before running tools; approve them here.'}{' '}
-                Applies to this running agent and restarts it. The agent&apos;s
-                default is set in its settings.
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              role="switch"
-              data-debug-id="conversation-permission-toggle-input"
-              aria-checked={permissionToggle.bypass}
-              checked={permissionToggle.bypass}
-              disabled={permissionToggle.disabled}
-              onChange={(e) => void togglePermissionBypass(e.target.checked)}
-              className="h-5 w-5 shrink-0 accent-accent disabled:opacity-40"
-            />
-          </label>
-          {permissionToggle.hint ? (
-            <p
-              data-debug-id="conversation-permission-toggle-hint"
-              className="mt-1 text-xs text-muted"
-            >
-              {permissionToggle.hint}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-      <div className="mb-4 rounded-xl bg-neutral-soft px-3 py-2 text-xs text-muted">
-        Project:{' '}
-        {projectId ? (
-          <VaultText value={projectName} fallback="Project" />
-        ) : (
-          'No project'
-        )}
-      </div>
-      <RuntimeConfigurationOptions
-        debugPrefix="conversation"
-        bridges={writePolicy ? bridges.filter(b => allowsBotDestination(bridgeId(b))) : bridges}
-        allowsModel={writePolicy ? allowsBotDestination : undefined}
-        selection={{ bridgeId: destinationBridgeId, provider, providerProfile: effectiveProfile, model }}
-        requireReconfiguration
-        onChange={stageSelection}
-      />
-      <div className="mt-1.5 flex items-center gap-2 border-t border-subtle px-2 pt-2 text-[12px] text-muted">
-        <Icon
-          name="alert"
-          size={14}
-          className={pendingReconfig ? 'text-warning' : 'text-faint'}
-        />
-        <span>
-          <span
-            className={`font-semibold ${
-              pendingReconfig ? 'text-warning' : 'text-muted'
-            }`}
-          >
-            Restarts the agent
-          </span>{' '}
-          — choose Apply to confirm.
-        </span>
-      </div>
-      {pendingReconfig && stagedConfigurationIssues.length ? (
-        <ul
-          data-debug-id="conversation-destination-validation"
-          className="mt-2 list-disc space-y-1 pl-5 text-xs text-danger"
-        >
-          {stagedConfigurationIssues.map((issue) => (
-            <li key={issue}>{issue}</li>
-          ))}
-        </ul>
-      ) : null}
-      {/* In the panel the Runtime card shows this message. */}
-      {reconfigStatus && !settingsPanel.open ? (
-        <div
-          data-debug-id="conversation-reconfigure-status"
-          className="px-2 pt-1 text-caption text-muted"
-        >
-          {reconfigStatus}
-        </div>
-      ) : null}
-    </>
-  );
   // The panel's content (agentSettings/AgentRuntimeSections.tsx), shared with the Home Agents widget.
   const panelParts = settingsPanel.open ? agentRuntimeSections(runtimeConfig, {
     agentLabel: agentInstanceLabel,
@@ -2330,13 +2130,6 @@ export function AgentChatPane({
     allowsBridge: writePolicy ? (id) => allowsBotDestination(id) : undefined,
     startBlocked: runtimeStartBlocked,
   }) : null;
-  const runtimeControls = (
-    <div data-debug-id="conversation-runtime-controls" className="text-left">
-      {runtimeStatusCard}
-      {runtimeConfigControls}
-    </div>
-  );
-
   function renderComposer() {
     const activeProvider = instanceProvider || provider;
     const composerInput = (
@@ -2401,6 +2194,17 @@ export function AgentChatPane({
         }
       />
     );
+    // Nothing to send: the send button is the agent's runtime control.
+    const composerRuntimeKind = composerRuntimeAction({
+      empty: !draft.trim() && attachments.length === 0 && quotes.length === 0 && !voiceRecordingInline,
+      agentInstanceId,
+      needsStart,
+      isStarting,
+      runtimeStopping,
+      operationBlocksInput,
+      runtimeActionBusy,
+      isWorking: isWorking || Boolean(interrupt?.pending),
+    });
     const composerActions = {
       debugPrefix: 'conversation',
       mobile: isMobile,
@@ -2414,6 +2218,12 @@ export function AgentChatPane({
       recordDisabled: voice.recorder.phase !== 'idle' || normalSendBusy || configurationInputBlocked,
       recordActive: voice.recorder.phase !== 'idle',
       sendDisabled,
+      runtimeButton: composerRuntimeKind
+        ? (className: string, morph: boolean) => (
+          <ComposerRuntimeButton kind={composerRuntimeKind} onAction={runComposerRuntimeAction} debugPrefix="conversation"
+            className={className} morph={morph} agentLabel={agentInstanceLabel} bridgeLabel={runtimeConfig.bridgeLabel} />
+        )
+        : null,
       // Terminal and Tickets live in the side pane and the chain overview, not the composer.
     };
     const runtimeLabel = needsStart
@@ -2551,22 +2361,6 @@ export function AgentChatPane({
                   </button>
                 </div>
               ) : null}
-              {pendingReconfig && !settingsPanelEnabled && stagedConfigurationIssues.length > 0 ? (
-                <div
-                  data-debug-id="conversation-apply-blocked-reasons"
-                  role="status"
-                  className="mt-4 rounded-xl border border-subtle px-3 py-2 text-xs text-muted"
-                >
-                  <div className="font-medium text-primary">
-                    Changes cannot be applied yet
-                  </div>
-                  <ul className="mt-1 list-disc pl-4">
-                    {stagedConfigurationIssues.map((issue) => (
-                      <li key={issue}>{issue}</li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
             </>}
             // Reference context row: bridge · project, runtime status (start/stop menu) at the end.
             context={
@@ -2619,34 +2413,6 @@ export function AgentChatPane({
                 pendingActions={
                   voiceRecordingInline ? (
                     <VoiceRecordingControls recorder={voice.recorder} debugPrefix="conversation" isMobile={isMobile} onDone={voice.finish} />
-                  ) :
-                  // With the settings panel enabled its staged-changes footer owns
-                  // Discard/Apply for the draft, so the composer shows none.
-                  pendingReconfig && !settingsPanelEnabled ? (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        data-debug-id="conversation-reconfigure-reset-btn"
-                        disabled={runtimeActionBusy || operationBlocksInput}
-                        onClick={resetRuntimeConfiguration}
-                        className="rounded-xl border border-subtle px-4 py-2 text-sm text-primary disabled:opacity-40"
-                      >
-                        Reset
-                      </button>
-                      <button
-                        type="button"
-                        data-debug-id="conversation-reconfigure-apply-btn"
-                        disabled={
-                          (operation?.phase !== 'recovery_required' && operationBlocksInput) ||
-                          stagedConfigurationIssues.length > 0 ||
-                          Boolean(draftApplyBlocked)
-                        }
-                        onClick={() => void applyReconfigure()}
-                        className="rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-fg disabled:opacity-40"
-                      >
-                        Apply
-                      </button>
-                    </div>
                   ) : undefined
                 }
                 morph={composerExpansion}
@@ -3265,40 +3031,6 @@ export function AgentChatPane({
       >
         {panelParts?.sections}
       </AgentSettingsPanel>
-
-      <Modal
-        open={runtimeMenuOpen}
-        onOpenChange={setRuntimeMenuOpen}
-        title="Agent settings"
-        size="lg"
-        data-debug-id="conversation-runtime-modal"
-      >
-        <Modal.Body>{runtimeControls}</Modal.Body>
-        <Modal.Footer>
-          <button
-            type="button"
-            data-debug-id="conversation-runtime-modal-reset-btn"
-            disabled={!pendingReconfig || runtimeActionBusy || operationBlocksInput}
-            onClick={resetRuntimeConfiguration}
-            className="min-h-11 rounded-xl border border-subtle px-4 py-2 text-sm text-primary disabled:opacity-40"
-          >
-            Reset
-          </button>
-          <button
-            type="button"
-            data-debug-id="conversation-runtime-modal-apply-btn"
-            disabled={
-              !pendingReconfig ||
-              (operation?.phase !== 'recovery_required' && operationBlocksInput) ||
-              stagedConfigurationIssues.length > 0
-            }
-            onClick={() => void applyReconfigure()}
-            className="min-h-11 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-accent-fg disabled:opacity-40"
-          >
-            Apply
-          </button>
-        </Modal.Footer>
-      </Modal>
 
       <Modal
         open={chainAgentSwitcherOpen}

@@ -24,17 +24,20 @@ package main
 //     RAM. There is no thread per run.
 //
 // RUN IDS ARE SELF-ROUTING: run_<target_bridge_hex16>_<rand12>. The owning bridge is
-// readable from the id alone, so status/log/kill never need a lookup service.
-// Phase 2 serves only runs whose target is this bridge; a run id naming another
-// bridge is answered with `cross_bridge_unavailable` until the Hub relay (Phase 3).
+// readable from the id alone, so status/log/kill never need a lookup service. A run
+// id naming another bridge is served through the Hub's stateless relay
+// (agent_run_remote.odin).
 //
-// EXIT NOTIFICATION. A run with notify_on_exit (born background, or a foreground
-// whose waiter left while it was live, or one recovered after a bridge restart)
-// writes an `agent_run_exited` envelope into a durable outbox rooted at
-// <data_dir>/agent_runs (the shell_exited_outbox code, its own directory) and the
-// outbox is drained LOCALLY into the agent's notice path. It is deliberately NOT put
-// on the Hub WS queue: the Hub refuses frame types it does not know, and the
-// agent_run_exited handler arrives with Phase 3, which can drain this same directory.
+// EXIT NOTIFICATION. A run's end is written as an `agent_run_exited` envelope into a
+// durable outbox rooted at <data_dir>/agent_runs (the shell_exited_outbox code, its
+// own directory) when somebody must hear about it:
+//   - a LOCAL run with notify_on_exit (born background, a foreground whose waiter
+//     left while it was live, or one recovered after a bridge restart): drained
+//     locally into the agent's notice path;
+//   - a REMOTE run (started through the Hub relay by an agent on another bridge),
+//     always: handed to the Hub WS exit queue, which removes the envelope only once
+//     the frame is sent. The Hub wakes the caller's waiter and, for notify_on_exit,
+//     routes a durable notice to the agent's own bridge.
 
 import "base:runtime"
 import "core:crypto"
@@ -47,9 +50,10 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
 import local_socket "odin_test:lib/local_socket"
 
-AGENT_RUN_ID_PREFIX :: "run_"
+AGENT_RUN_ID_PREFIX :: contracts.AGENT_RUN_ID_PREFIX
 AGENT_RUN_DIR_NAME :: "agent_runs"
 AGENT_RUN_LEDGER_DIR_NAME :: "ledgers"
 AGENT_RUN_SPEC_SUFFIX :: ".json"
@@ -133,6 +137,9 @@ Agent_Run :: struct {
 	notify_on_exit:    bool,
 	kill_requested:    bool,
 	timeout_requested: bool,
+	// remote: started through the Hub relay by an agent hosted on another bridge. Its
+	// end is reported to the Hub (never to a local agent), whatever notify_on_exit says.
+	remote:            bool,
 }
 
 // Agent_Run_Spec is the on-disk shape of <run_id>.json. It is kept after the run ends
@@ -155,6 +162,7 @@ Agent_Run_Spec :: struct {
 	notify_on_exit:    bool,
 	kill_requested:    bool,
 	timeout_requested: bool,
+	remote:            bool,
 }
 
 agent_run_is_terminal :: proc(s: Agent_Run_Status) -> bool {
@@ -211,14 +219,31 @@ Agent_Run_Backend :: struct {
 	// probe fills out[i] for run_ids[i]; false when the roster could not be read.
 	probe:  proc(run_ids: []string, out: []Agent_Run_Probe) -> bool,
 	notify: proc(agent_instance_id, run_id, notice: string) -> bool,
+	// hub_queue hands a remote run's exit report to the Hub WS exit queue (cloned).
+	// The envelope stays on disk until the Hub acks it (agent_run_hub_acked).
+	hub_queue: proc(event_json: string),
 }
 
 agent_run_backend: Agent_Run_Backend = {
-	spawn  = agent_run_pty_spawn,
-	signal = agent_run_pty_signal,
-	probe  = agent_run_pty_probe,
-	notify = agent_run_runtime_notify,
+	spawn     = agent_run_pty_spawn,
+	signal    = agent_run_pty_signal,
+	probe     = agent_run_pty_probe,
+	notify    = agent_run_runtime_notify,
+	hub_queue = agent_run_hub_queue,
 }
+
+// agent_run_hub_queue appends to the queue shell exits use, which sends it on the Hub
+// WS loop. No outbox path is given to that queue: a sent frame is not yet a handled
+// one, so the envelope is removed only by the Hub's agent_run_exited_ack.
+agent_run_hub_queue :: proc(event_json: string) {
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	append(&bridge_shell_exited_outgoing, Bridge_Shell_Exited_Outgoing{event_json = strings.clone(event_json, _agent_run_heap())})
+}
+
+// An unacked remote exit report is handed to the Hub queue again after this long
+// (the Hub could not apply it, or the socket dropped after the send).
+agent_run_hub_resend_ms: i64 = 60_000
 
 // Kill escalation grace (SIGTERM -> SIGKILL). A variable only so tests are not slow.
 agent_run_kill_grace_ms := 5000
@@ -288,41 +313,10 @@ agent_run_runtime_notify :: proc(agent_instance_id, run_id, notice: string) -> b
 
 // ---- ids and paths ---------------------------------------------------------
 
-@(private = "file")
-_agent_run_is_hex :: proc(s: string) -> bool {
-	for i in 0 ..< len(s) {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) do return false
-	}
-	return true
-}
-
-// agent_run_bridge_hex returns the 16-hex routing key of a bridge id. Real bridge ids
-// are brg_<hex16> and map to their own hex; anything else (test ids) maps to a stable
-// FNV-1a hash so ids stay well-formed. Allocated in `allocator`.
-agent_run_bridge_hex :: proc(bridge_id: string, allocator := context.allocator) -> string {
-	id := strings.trim_space(bridge_id)
-	hex := strings.trim_prefix(id, "brg_")
-	if len(hex) == 16 && _agent_run_is_hex(hex) do return strings.clone(hex, allocator)
-	h: u64 = 0xcbf29ce484222325
-	for i in 0 ..< len(id) {
-		h ~= u64(id[i])
-		h *= 0x100000001b3
-	}
-	return fmt.aprintf("%016x", h, allocator = allocator)
-}
-
-// agent_run_id_bridge_hex validates a run id and returns the bridge hex it routes to
-// (a slice of run_id). ok=false for anything that is not run_<hex16>_<hex12>, which
-// also guarantees a run id is safe to put in a path.
-agent_run_id_bridge_hex :: proc(run_id: string) -> (hex: string, ok: bool) {
-	if len(run_id) != len(AGENT_RUN_ID_PREFIX) + 16 + 1 + 12 do return "", false
-	if !strings.has_prefix(run_id, AGENT_RUN_ID_PREFIX) do return "", false
-	rest := run_id[len(AGENT_RUN_ID_PREFIX):]
-	if rest[16] != '_' do return "", false
-	if !_agent_run_is_hex(rest[:16]) || !_agent_run_is_hex(rest[17:]) do return "", false
-	return rest[:16], true
-}
+// agent_run_bridge_hex / agent_run_id_bridge_hex: the self-routing id rules, shared
+// with the Hub (contracts/agent_run_wire.odin).
+agent_run_bridge_hex :: contracts.agent_run_bridge_hex
+agent_run_id_bridge_hex :: contracts.agent_run_id_bridge_hex
 
 // agent_run_id_is_local: the run id routes to this bridge.
 agent_run_id_is_local :: proc(run_id: string) -> bool {
@@ -436,6 +430,7 @@ agent_run_save_spec :: proc(dir: string, r: Agent_Run) -> bool {
 		status = agent_run_status_str(r.status), exit_code = r.exit_code, exit_code_set = r.exit_code_set,
 		started_unix_ms = r.started_unix_ms, finished_unix_ms = r.finished_unix_ms, deadline_unix_ms = r.deadline_unix_ms,
 		notify_on_exit = r.notify_on_exit, kill_requested = r.kill_requested, timeout_requested = r.timeout_requested,
+		remote = r.remote,
 	}
 	// Never the temp allocator: this runs on the pty-host events thread (ChildExited)
 	// and the sweep thread, which live for the whole daemon.
@@ -482,6 +477,7 @@ agent_run_load_spec :: proc(path: string) -> (Agent_Run, bool) {
 		status = agent_run_status_from_str(spec.status), exit_code = spec.exit_code, exit_code_set = spec.exit_code_set,
 		started_unix_ms = spec.started_unix_ms, finished_unix_ms = spec.finished_unix_ms, deadline_unix_ms = spec.deadline_unix_ms,
 		notify_on_exit = spec.notify_on_exit, kill_requested = spec.kill_requested, timeout_requested = spec.timeout_requested,
+		remote = spec.remote,
 	}
 	return agent_run_clone(r, context.allocator), true
 }
@@ -493,12 +489,25 @@ Agent_Run_Start_Error :: struct {
 	message: string, // owned by the caller when non-empty
 }
 
-// agent_run_start spawns a LOCAL run and returns its id (caller owns it). The record
-// is inserted and persisted BEFORE the spawn, so a ChildExited for a command that
-// finishes instantly always finds its run, and a crash mid-spawn leaves a spec that
-// restart recovery resolves.
-agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: bool, timeout_ms: i64, now_ms: i64) -> (run_id: string, pid: int, err: Agent_Run_Start_Error) {
+// agent_run_start spawns a run on THIS bridge and returns its id (caller owns it). The
+// record is inserted and persisted BEFORE the spawn, so a ChildExited for a command
+// that finishes instantly always finds its run, and a crash mid-spawn leaves a spec
+// that restart recovery resolves.
+//
+// A relayed start (remote) passes the run id the caller bridge chose and sealed into
+// its enc_spec; it must route to this bridge and must not exist yet. A local start
+// passes "" and gets a fresh id.
+agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: bool, timeout_ms: i64, now_ms: i64, chosen_run_id := "", remote := false) -> (run_id: string, pid: int, err: Agent_Run_Start_Error) {
 	if strings.trim_space(cmd) == "" do return "", 0, {code = "bad_request", message = strings.clone("agent run requires a command (cmd)")}
+	if chosen_run_id != "" {
+		if !contracts.agent_run_id_routes_to(chosen_run_id, bridge_config.daemon_id) {
+			return "", 0, {code = "bad_request", message = strings.clone("run id does not name this bridge")}
+		}
+		if existing, found := agent_run_lookup(chosen_run_id); found {
+			agent_run_free(existing)
+			return "", 0, {code = "conflict", message = strings.clone("run id is already in use")}
+		}
+	}
 
 	cwd_resolved, verdict := bridge_shell_cwd_resolve(cwd)
 	defer delete(cwd_resolved)
@@ -513,13 +522,13 @@ agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: 
 	limit := AGENT_RUN_HARD_TIMEOUT_MS
 	if timeout_ms > 0 && timeout_ms < limit do limit = timeout_ms
 
-	id := agent_run_new_id(bridge_config.daemon_id)
+	id := strings.clone(chosen_run_id) if chosen_run_id != "" else agent_run_new_id(bridge_config.daemon_id)
 	started_at := bridge_format_rfc3339_utc_ms(now_ms) // temp-allocated; cloned by the store
 	r := Agent_Run{
 		run_id = id, target_bridge_id = bridge_config.daemon_id, agent_instance_id = agent_instance_id,
 		cmd = cmd, cwd = cwd_resolved, label = label, started_at = started_at,
 		status = .Running, started_unix_ms = now_ms, deadline_unix_ms = now_ms + limit,
-		notify_on_exit = background,
+		notify_on_exit = background, remote = remote,
 	}
 
 	sync.mutex_lock(&_agent_runs_mu)
@@ -563,9 +572,13 @@ agent_run_start :: proc(agent_instance_id, cmd, cwd, label: string, background: 
 	}
 
 	r.pid = spawned_pid
-	data_dir := bridge_shell_data_dir()
-	defer delete(data_dir)
-	agent_run_ledger_record(data_dir, r, now_ms)
+	// The ledger belongs to the CALLER's bridge: a relayed run is recorded there by
+	// agent_run_remote_start, never here (the agent does not live on this bridge).
+	if !remote {
+		data_dir := bridge_shell_data_dir()
+		defer delete(data_dir)
+		agent_run_ledger_record(data_dir, r, now_ms)
+	}
 
 	// The 30s sweep enforces the cap and catches lost exits; it may not be running on
 	// a bridge whose Hub link never came up. Retention is a create-time trigger.
@@ -614,13 +627,15 @@ agent_run_finalize :: proc(run_id: string, exit_code: int, exit_code_set: bool, 
 	dir := agent_run_dir(data_dir)
 	defer delete(dir)
 	_ = agent_run_save_spec(dir, final)
-	agent_run_ledger_record(data_dir, final, now)
+	if !final.remote do agent_run_ledger_record(data_dir, final, now)
 
 	// Terminal state is in the store before any waiter wakes, so a woken waiter
 	// re-reading it always sees the end (W3 in shell_run_wait.odin: additive).
 	bridge_shell_wait_signal_exit(run_id, .Exited, exit_code, exit_code_set)
 
-	if final.notify_on_exit {
+	// A remote run always reports its end to the Hub: the caller's foreground waiter
+	// is woken by it even when nobody asked for a notice.
+	if final.notify_on_exit || final.remote {
 		agent_run_outbox_enqueue(dir, final, now)
 		agent_run_outbox_drain()
 	}
@@ -775,9 +790,11 @@ agent_run_set_notify :: proc(run_id: string) -> bool {
 	dir := _agent_run_current_dir()
 	defer delete(dir)
 	_ = agent_run_save_spec(dir, updated)
-	data_dir := bridge_shell_data_dir()
-	defer delete(data_dir)
-	agent_run_ledger_record(data_dir, updated, bridge_now_unix_ms())
+	if !updated.remote {
+		data_dir := bridge_shell_data_dir()
+		defer delete(data_dir)
+		agent_run_ledger_record(data_dir, updated, bridge_now_unix_ms())
+	}
 	return true
 }
 
@@ -1030,28 +1047,22 @@ _agent_run_outbox_pending: bool // atomic: the outbox may hold undelivered envel
 @(private = "file")
 _agent_run_outbox_mu: sync.Mutex
 
-// Agent_Run_Exited_Event is the durable exit envelope. Phase 3 drains the same
-// directory and parses it, so it is a struct round-tripped through core:encoding/json.
-// session_id repeats run_id because the shared outbox files envelopes by session id.
-Agent_Run_Exited_Event :: struct {
-	type:              string,
-	run_id:            string,
-	session_id:        string,
-	bridge_id:         string,
-	agent_instance_id: string,
-	status:            string,
-	exit_code:         Maybe(int) `json:"exit_code,omitempty"`,
-	finished_unix_ms:  i64,
-}
+// Agent_Run_Exited_Event is the durable exit envelope, and for a remote run also the
+// frame the Hub receives, so it is the shared wire struct round-tripped through
+// core:encoding/json. session_id repeats run_id because the shared outbox files
+// envelopes by session id.
+Agent_Run_Exited_Event :: contracts.Agent_Run_Exited_Wire
 
-AGENT_RUN_EXITED_EVENT_TYPE :: "agent_run_exited"
+AGENT_RUN_EXITED_EVENT_TYPE :: contracts.AGENT_RUN_EXITED_FRAME
 
 // agent_run_exited_event_json marshals the envelope; "" when it cannot.
 agent_run_exited_event_json :: proc(r: Agent_Run, allocator := context.allocator) -> string {
 	ev := Agent_Run_Exited_Event{
 		type = AGENT_RUN_EXITED_EVENT_TYPE, run_id = r.run_id, session_id = r.run_id, bridge_id = r.target_bridge_id,
 		agent_instance_id = r.agent_instance_id, status = agent_run_status_str(r.status), finished_unix_ms = r.finished_unix_ms,
+		notify_on_exit = r.notify_on_exit,
 	}
+	if r.remote do ev.remote = true
 	if r.exit_code_set do ev.exit_code = r.exit_code
 	payload, err := json.marshal(ev, allocator = allocator)
 	if err != nil do return ""
@@ -1072,8 +1083,29 @@ agent_run_outbox_enqueue :: proc(dir: string, r: Agent_Run, now_ms: i64) {
 	sync.atomic_store(&_agent_run_outbox_pending, true)
 }
 
-// agent_run_outbox_drain delivers every queued notice to its agent and removes the
-// envelopes that were accepted. Single-flight; cheap when nothing is pending.
+// Envelope paths handed to the Hub WS exit queue by this process, and when. A remote
+// report stays on disk until the Hub acks it; until then it is handed over again
+// every agent_run_hub_resend_ms. The map is rebuilt from the directory on every
+// drain, so an acked (removed) envelope falls out of it. A restart starts empty and
+// re-hands whatever is still on disk, which is the at-least-once replay.
+@(private = "file")
+_agent_run_hub_handed: map[string]i64
+// Set once the Hub runtime has created its exit queue (bridge_hub_runtime_start).
+// Recovery runs before that, so until then remote envelopes stay on disk only.
+@(private = "file")
+_agent_run_hub_ready: bool // atomic
+
+// agent_run_hub_queue_ready is called by bridge_hub_runtime_start right after it has
+// built and restored the exit queue: remote envelopes on disk are handed over now.
+agent_run_hub_queue_ready :: proc() {
+	sync.atomic_store(&_agent_run_hub_ready, true)
+	agent_run_outbox_mark_pending()
+	agent_run_outbox_drain()
+}
+
+// agent_run_outbox_drain delivers every queued notice and removes the envelopes that
+// were accepted: a local run's goes to its agent, a remote run's to the Hub WS exit
+// queue. Single-flight; cheap when nothing is pending.
 agent_run_outbox_drain :: proc() {
 	if !sync.atomic_load(&_agent_run_outbox_pending) do return
 	if !sync.mutex_try_lock(&_agent_run_outbox_mu) do return
@@ -1092,6 +1124,14 @@ agent_run_outbox_drain :: proc() {
 	defer delete(dir)
 	entries := bridge_shell_exited_outbox_load(dir, bridge_now_unix_ms())
 	defer delete(entries)
+	heap := _agent_run_heap()
+	now := bridge_now_unix_ms()
+	handed := make(map[string]i64, allocator = heap)
+	defer {
+		for k in _agent_run_hub_handed do delete(k, heap)
+		delete(_agent_run_hub_handed)
+		_agent_run_hub_handed = handed
+	}
 	left := 0
 	for e in entries {
 		defer bridge_shell_exited_outbox_entry_free(e)
@@ -1100,6 +1140,22 @@ agent_run_outbox_drain :: proc() {
 			// Undecodable: it can never name its agent, so retrying it forever helps nobody.
 			fmt.eprintln("bridge agent_run: dropping an unreadable exit notice:", e.path)
 			bridge_shell_exited_outbox_remove(e.path)
+			continue
+		}
+		if remote, _ := ev.remote.?; remote {
+			if !sync.atomic_load(&_agent_run_hub_ready) {
+				left += 1 // retried once the Hub queue exists
+				continue
+			}
+			// Hand it to the Hub queue, again if the Hub has not acked it in time. It
+			// counts as left: the sweep keeps draining until the ack removes it.
+			handed_at, was_handed := _agent_run_hub_handed[e.path]
+			if !was_handed || now - handed_at >= agent_run_hub_resend_ms {
+				agent_run_backend.hub_queue(e.event_json)
+				handed_at = now
+			}
+			handed[strings.clone(e.path, heap)] = handed_at
+			left += 1
 			continue
 		}
 		agent := ev.agent_instance_id
@@ -1118,6 +1174,30 @@ agent_run_outbox_drain :: proc() {
 	if left > 0 do sync.atomic_store(&_agent_run_outbox_pending, true)
 }
 
+// agent_run_hub_acked is the Hub's agent_run_exited_ack: the report for run_id was
+// handled (or will never be accepted), so its envelope is removed. Unknown run ids
+// are ignored (an ack for a report already removed).
+agent_run_hub_acked :: proc(run_id: string) {
+	if _, valid := agent_run_id_bridge_hex(run_id); !valid do return
+	sync.mutex_lock(&_agent_run_outbox_mu)
+	defer sync.mutex_unlock(&_agent_run_outbox_mu)
+	dir := _agent_run_current_dir()
+	defer delete(dir)
+	entries := bridge_shell_exited_outbox_load(dir, bridge_now_unix_ms())
+	defer delete(entries)
+	heap := _agent_run_heap()
+	for e in entries {
+		defer bridge_shell_exited_outbox_entry_free(e)
+		if e.session_id != run_id do continue
+		bridge_shell_exited_outbox_remove(e.path)
+		for k in _agent_run_hub_handed do if k == e.path {
+			delete_key(&_agent_run_hub_handed, k)
+			delete(k, heap)
+			break
+		}
+	}
+}
+
 // agent_run_outbox_mark_pending makes the next drain look at the directory (startup).
 agent_run_outbox_mark_pending :: proc() {
 	sync.atomic_store(&_agent_run_outbox_pending, true)
@@ -1132,7 +1212,9 @@ agent_run_outbox_mark_pending :: proc() {
 //   3. finalizes runs whose ChildExited was lost: the roster says exited, or a roster
 //      that was read does not list the run at all (see Agent_Run_Backend: the roster
 //      is the only liveness authority; an unreadable roster defers to the next tick);
-//   4. retries undelivered exit notices.
+//   4. retries undelivered exit notices;
+//   5. probes this bridge's agents' live REMOTE runs (agent_run_remote_watchdog),
+//      which is a no-op when there are none.
 // Cheap when idle: no live run means no daemon RPC. Its scratch memory is the
 // caller's temp allocator; the sweep thread frees it after every tick.
 agent_run_sweep_now :: proc(now_ms: i64) {
@@ -1180,6 +1262,7 @@ agent_run_sweep_now :: proc(now_ms: i64) {
 		}
 	}
 	agent_run_outbox_drain()
+	agent_run_remote_watchdog(now_ms)
 }
 
 // ---- restart recovery ---------------------------------------------------------------
@@ -1229,6 +1312,12 @@ agent_run_recover :: proc(now_ms: i64) {
 	}
 
 	agent_run_outbox_mark_pending()
+	// Remote runs this bridge's agents started elsewhere: the watchdog's working set.
+	{
+		data_dir := bridge_shell_data_dir()
+		defer delete(data_dir)
+		agent_run_remote_recover(data_dir, now_ms)
+	}
 	if len(recovered) > 0 {
 		ids := make([]string, len(recovered))
 		defer delete(ids)
@@ -1261,7 +1350,7 @@ agent_run_recover :: proc(now_ms: i64) {
 	}
 	agent_run_outbox_drain()
 	// Live adoptions need the sweep (cap + lost exits); pending notices need retries.
-	if agent_run_sweep_autostart && (len(recovered) > 0 || sync.atomic_load(&_agent_run_outbox_pending)) {
+	if agent_run_sweep_autostart && (len(recovered) > 0 || sync.atomic_load(&_agent_run_outbox_pending) || agent_run_remote_live_count() > 0) {
 		bridge_shell_session_sweep_ensure_started()
 	}
 }
@@ -1444,6 +1533,51 @@ agent_run_ledger_upsert :: proc(data_dir, agent_instance_id: string, entry: Agen
 	_ = agent_run_write_atomic(path, payload)
 }
 
+// agent_run_ledger_set_status patches the status of a run already in the agent's
+// ledger (a remote run's end, observed by the caller bridge). Unknown runs, and a
+// terminal entry asked to go back to "running", are left alone. Returns whether it
+// wrote. The whole read-modify-write is under the ledger lock.
+agent_run_ledger_set_status :: proc(data_dir, agent_instance_id, run_id, status: string, exit_code: int, has_exit_code: bool, now_ms: i64) -> bool {
+	if strings.trim_space(agent_instance_id) == "" do return false
+	arena: vm.Arena
+	if vm.arena_init_growing(&arena) != nil do return false
+	defer vm.arena_destroy(&arena)
+	alloc := vm.arena_allocator(&arena)
+
+	sync.mutex_lock(&_agent_run_ledger_mu)
+	defer sync.mutex_unlock(&_agent_run_ledger_mu)
+	path := agent_run_ledger_path(data_dir, agent_instance_id, alloc)
+	ledger := agent_run_ledger_load(path, alloc)
+	changed := false
+	for &e in ledger.entries {
+		if e.run_id != run_id do continue
+		if agent_run_ledger_status_terminal(e.last_status) && !agent_run_ledger_status_terminal(status) do break
+		if e.last_status == status && e.has_exit_code == has_exit_code && e.exit_code == exit_code do break
+		e.last_status = status
+		e.exit_code = exit_code
+		e.has_exit_code = has_exit_code
+		e.updated_at_ms = now_ms
+		changed = true
+		break
+	}
+	if !changed do return false
+	ledger.agent_instance_id = agent_instance_id
+	agent_run_ledger_prune(&ledger.entries, now_ms, bridge_config.daemon_id)
+	payload, merr := json.marshal(ledger, allocator = alloc)
+	if merr != nil do return false
+	return agent_run_write_atomic(path, payload)
+}
+
+// agent_run_ledger_find returns one entry of the agent's ledger (cloned into allocator).
+agent_run_ledger_find :: proc(data_dir, agent_instance_id, run_id: string, allocator: runtime.Allocator) -> (Agent_Run_Ledger_Entry, bool) {
+	sync.mutex_lock(&_agent_run_ledger_mu)
+	defer sync.mutex_unlock(&_agent_run_ledger_mu)
+	path := agent_run_ledger_path(data_dir, agent_instance_id, allocator)
+	ledger := agent_run_ledger_load(path, allocator)
+	for e in ledger.entries do if e.run_id == run_id do return e, true
+	return {}, false
+}
+
 // agent_run_ledger_record is the upsert the run lifecycle calls.
 agent_run_ledger_record :: proc(data_dir: string, r: Agent_Run, now_ms: i64) {
 	preview := r.cmd
@@ -1565,11 +1699,10 @@ agent_run_response_data :: proc(request_id: string, body: $T) -> string {
 
 // ---- local RPCs: agent.run.{start,wait,status,log,list,kill} ------------------------
 
-AGENT_RUN_CROSS_BRIDGE_CODE :: "cross_bridge_unavailable"
-AGENT_RUN_CROSS_BRIDGE_MESSAGE :: "that run lives on another bridge; cross-bridge agent runs are not available on this bridge yet"
-
 // agent_run_rpc serves every agent.run.* local op. Scope: a caller sees and controls
 // only runs its own agent instance started (the same rule agent.shell.wait applies).
+// A run on another bridge (its id names that bridge, or start names it) goes through
+// the Hub relay (agent_run_remote.odin); the target bridge enforces the same scope.
 agent_run_rpc :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
 	switch op {
 	case "run.start":  return agent_run_rpc_start(request_id, params, rec)
@@ -1584,7 +1717,7 @@ agent_run_rpc :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_To
 	if _, valid := agent_run_id_bridge_hex(run_id); !valid {
 		return bridge_local_response_error(request_id, "not_found", strings.concatenate({"no agent run with id ", run_id}, context.temp_allocator))
 	}
-	if !agent_run_id_is_local(run_id) do return bridge_local_response_error(request_id, AGENT_RUN_CROSS_BRIDGE_CODE, AGENT_RUN_CROSS_BRIDGE_MESSAGE)
+	if !agent_run_id_is_local(run_id) do return agent_run_remote_rpc(request_id, op, run_id, params, rec)
 
 	r, found := agent_run_lookup(run_id)
 	if !found do return bridge_local_response_error(request_id, "not_found", strings.concatenate({"no agent run with id ", run_id}, context.temp_allocator))
@@ -1603,9 +1736,7 @@ agent_run_rpc :: proc(request_id, op, params: string, rec: Bridge_Local_Agent_To
 
 agent_run_rpc_start :: proc(request_id, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
 	target := strings.trim_space(bridge_local_extract_json_string(params, "bridge_id", "", context.temp_allocator))
-	if target != "" && target != bridge_config.daemon_id {
-		return bridge_local_response_error(request_id, AGENT_RUN_CROSS_BRIDGE_CODE, AGENT_RUN_CROSS_BRIDGE_MESSAGE)
-	}
+	if target != "" && target != bridge_config.daemon_id do return agent_run_remote_rpc_start(request_id, params, rec, target)
 	cmd := bridge_local_extract_json_string(params, "cmd", "", context.temp_allocator)
 	cwd := bridge_local_extract_json_string(params, "cwd", "", context.temp_allocator)
 	label := bridge_local_extract_json_string(params, "label", "", context.temp_allocator)
@@ -1712,6 +1843,10 @@ agent_run_rpc_log :: proc(request_id, run_id, params: string) -> string {
 	limit := bridge_local_extract_json_int(params, "limit", 0)
 	grep := bridge_local_extract_json_string(params, "grep", "", context.temp_allocator)
 	tail := bridge_local_extract_json_int(params, "tail", 0)
+	// threshold (optional, >= tail): show everything up to this many lines and only
+	// cut to `tail` beyond it, the foreground-run contract (200 -> last 100). A remote
+	// foreground wait reads its run's output through this op.
+	threshold := bridge_local_extract_json_int(params, "threshold", 0)
 
 	dir := _agent_run_current_dir()
 	defer delete(dir)
@@ -1720,7 +1855,8 @@ agent_run_rpc_log :: proc(request_id, run_id, params: string) -> string {
 		log = agent_run_read_page(dir, run_id, offset, limit, grep)
 	} else {
 		if tail <= 0 do tail = BRIDGE_SHELL_TAIL_KEEP
-		log = agent_run_read_tail(dir, run_id, tail, tail)
+		if threshold < tail do threshold = tail
+		log = agent_run_read_tail(dir, run_id, threshold, tail)
 	}
 	defer delete(log.text)
 	if log.state == .Reclaimed do return bridge_local_response_error(request_id, BRIDGE_SHELL_OUTPUT_RECLAIMED_CODE, BRIDGE_SHELL_OUTPUT_RECLAIMED_MESSAGE)

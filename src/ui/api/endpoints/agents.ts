@@ -545,6 +545,17 @@ export const agentsApi = heimdallApi.injectEndpoints({
       ],
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
+    /** Interrupt the agent's current turn; the runtime keeps running. */
+    cancelAgentTurn: build.mutation<any, { instanceId: string; reason: string }>({
+      queryFn: async ({ instanceId, reason }) => {
+        try {
+          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(instanceId)}/turn/cancel`, 'POST', { reason });
+          return { data };
+        } catch (error: any) {
+          return { error: customQueryError(error) as any };
+        }
+      },
+    }),
     stopAgentInstance: build.mutation<any, { agentId: string; instanceId: string; chainId?: string }>({
       queryFn: async ({ instanceId }) => {
         try {
@@ -850,6 +861,7 @@ export const {
   useFetchAgentInstanceQuery,
   useCreateAgentInstanceMutation,
   useStopAgentInstanceMutation,
+  useCancelAgentTurnMutation,
   useForceResetAgentInstanceMutation,
   useRestartAgentInstanceMutation,
   useStartAgentInstanceMutation,

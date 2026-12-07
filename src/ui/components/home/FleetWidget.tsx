@@ -42,8 +42,10 @@ function LiveFleetBridge({ bridge, initiallyExpanded }: { bridge: FleetBridge; i
   // Optional bounded client view; failures must not hide the durable application.
   const instances = useListAgentInstancesQuery({ bridgeId: bridge.id, limit: 200 }, { skip: !application });
   if (!settings.data || !providers.data || !identities.data) {
-    const failed = settings.isError || providers.isError || identities.isError;
-    return <div className="home-fleet-result"><Text role="body-sm">{bridge.label}</Text><WidgetState status={failed ? 'error' : 'loading'} name={`Fleet ${bridge.label}`} message={failed ? 'Could not load settings, provider catalog or agent identities' : undefined} onRetry={() => { void settings.refetch(); void providers.refetch(); void identities.refetch(); }} /></div>;
+    // A bridge whose settings, catalog or identities fail to load (usually offline) is
+    // left out of the list rather than shown as an error box.
+    if (settings.isError || providers.isError || identities.isError) return null;
+    return <div className="home-fleet-result"><Text role="body-sm">{bridge.label}</Text><WidgetState status="loading" name={`Fleet ${bridge.label}`} /></div>;
   }
   const agents = (identities.data.agents || []).filter((a: any) => !a.archived_at && (!a.state || String(a.state).toLowerCase() === 'active')).map((a: any) => ({ agent_id: String(a.agent_id || a.id), name: String(a.name || a.display_name || a.agent_id) }));
   return <FleetBridgeEditor bridge={bridge} settings={settings.data} catalog={normalizeBridgeCapabilities(providers.data)} agents={agents} initiallyExpanded={initiallyExpanded}

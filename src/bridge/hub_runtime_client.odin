@@ -1172,6 +1172,15 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"notify_agent_message", bridge_hub_cmd_notify_agent_message},
 	{"notify_task_nudge", bridge_hub_cmd_notify_task_nudge},
 	{"notify_shell_run", bridge_hub_cmd_notify_shell_run},
+	// Cross-bridge agent runs (agent_run_remote.odin): the Hub relays these for an
+	// agent on another bridge, and pushes agent_run_wait_wake to the agent's bridge.
+	{contracts.AGENT_RUN_START_COMMAND, bridge_hub_cmd_agent_run},
+	{contracts.AGENT_RUN_STATUS_COMMAND, bridge_hub_cmd_agent_run},
+	{contracts.AGENT_RUN_LOG_COMMAND, bridge_hub_cmd_agent_run},
+	{contracts.AGENT_RUN_KILL_COMMAND, bridge_hub_cmd_agent_run},
+	{contracts.AGENT_RUN_BACKGROUND_COMMAND, bridge_hub_cmd_agent_run},
+	{contracts.AGENT_RUN_WAIT_WAKE_COMMAND, bridge_hub_cmd_agent_run_wait_wake},
+	{contracts.AGENT_RUN_EXITED_ACK_COMMAND, bridge_hub_cmd_agent_run_exited_ack},
 	{"notify_title_nudge", bridge_hub_cmd_notify_title_nudge},
 	{"task_status_changed_notify", bridge_hub_cmd_task_status_changed_notify},
 	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
@@ -1552,6 +1561,30 @@ bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
+}
+
+// bridge_hub_cmd_agent_run answers a relayed agent_run_start / _status / _log / _kill /
+// _background. The work and every check are in agent_run_serve_command; this only
+// puts the reply frame on the socket.
+bridge_hub_cmd_agent_run :: proc(conn: ^ws.Connection, text: string) {
+	reply := agent_run_serve_command(text)
+	if reply == "" do return
+	defer delete(reply)
+	_ = bridge_hub_send(conn, reply)
+}
+
+// bridge_hub_cmd_agent_run_wait_wake: a relayed run of one of this bridge's agents
+// ended. Fire-and-forget from the Hub; no reply.
+bridge_hub_cmd_agent_run_wait_wake :: proc(conn: ^ws.Connection, text: string) {
+	agent_run_remote_handle_wake(text)
+}
+
+// bridge_hub_cmd_agent_run_exited_ack: the Hub handled one of this bridge's relayed
+// run exit reports; only now is its envelope removed. No reply.
+bridge_hub_cmd_agent_run_exited_ack :: proc(conn: ^ws.Connection, text: string) {
+	ack: contracts.Agent_Run_Exited_Ack_Wire
+	if json.unmarshal_string(text, &ack, allocator = context.temp_allocator) != nil do return
+	agent_run_hub_acked(ack.run_id)
 }
 
 bridge_hub_cmd_notify_shell_run :: proc(conn: ^ws.Connection, text: string) {
@@ -6792,6 +6825,8 @@ bridge_hub_runtime_start :: proc() {
 	// forever. Must follow init (it appends to the queue init makes) and precede the
 	// worker that drains it.
 	bridge_shell_exited_outbox_restore()
+	// Remote agent runs' exits (agent_run.odin) join the same queue from here on.
+	agent_run_hub_queue_ready()
 	// F5: stopped-agent reports a bridge update queued before the restart.
 	bridge_update_stop_outbox_restore()
 	credential_snapshot_5593, _ := bridge_credential_peek()

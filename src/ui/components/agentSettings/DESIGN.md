@@ -29,8 +29,8 @@ The gear `IconButton` in the conversation header (`aria-label="Agent settings"`,
 settings/bridge chips open it. Focus moves to the panel heading on open and back to the
 gear on close.
 
-The panel is gated by the `agent_settings_panel` experiment (default on). With it off,
-or before the flags load, the old modal opens instead and behaves exactly as before.
+The panel is the only Agent settings surface (the old modal is gone). A chat in the side
+pane has no room to dock it, so there it opens as the drawer (the page on phones).
 
 ## Visual system
 

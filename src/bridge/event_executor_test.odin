@@ -81,6 +81,25 @@ bridge_event_test_frame :: proc(final := false, kind := "prompt", line := "messa
     bytes, _ := json.marshal(f, allocator = context.temp_allocator)
     return string(bytes)
 }
+bridge_event_test_admits: int
+bridge_event_test_admit_ok: bool
+bridge_event_test_shell_run_admit :: proc(id: string, d: contracts.Delivery_Wire) -> bool {
+    bridge_event_test_admits += 1
+    testing.expect_value(bridge_event_test_t, id, "inst_t17")
+    testing.expect_value(bridge_event_test_t, d.ref, "run_0123456789abcdef_00000000abcd")
+    testing.expect_value(bridge_event_test_t, d.notice.run_status, "exited")
+    code, has := d.notice.exit_code.?
+    testing.expect(bridge_event_test_t, has && code == 3)
+    return bridge_event_test_admit_ok
+}
+bridge_event_test_shell_run_frame :: proc(delivery_id: string, quiet: bool) -> string {
+    f := contracts.Event_Deliver_Wire{type = "event_deliver", command_id = fmt.tprintf("%s:1", delivery_id), agent_instance_id = "inst_t17", attempt = 1,
+        delivery = {delivery_id = delivery_id, agent_instance_id = "inst_t17", kind = "notice", cause = "event", ref = "run_0123456789abcdef_00000000abcd",
+            notice = {line = contracts.DELIVERY_NOTICE_SHELL_RUN, run_status = "exited", exit_code = 3}}}
+    if quiet do f.delivery.notice.quiet = true
+    bytes, _ := json.marshal(f, allocator = context.temp_allocator)
+    return string(bytes)
+}
 bridge_event_test_expect :: proc(t: ^testing.T, status, outcome, class: string, reason := "", retry: i64 = -1) {
     a := bridge_event_test_answer
     testing.expect_value(t, extract_json_string(a, "type", "", context.temp_allocator), "command_result")
@@ -286,6 +305,38 @@ bridge_event_test_scenario :: proc(t: ^testing.T) {
         testing.expect(t, !strings.contains(bridge_event_test_answer, "\"retry_after_ms\""))
         _, had := bridge_event_ledger_get("dlv_t17")
         testing.expect(t, !had && bridge_event_test_notices == 0)
+    case "shell_run":
+        // A relayed run's exit notice (Phase 3): the text is admitted durably first on
+        // every path; only an absent, non-quiet agent is started for it.
+        admit := bridge_event_shell_run_admit_proc
+        bridge_event_shell_run_admit_proc = bridge_event_test_shell_run_admit
+        defer bridge_event_shell_run_admit_proc = admit
+        bridge_event_test_admits, bridge_event_test_admit_ok = 0, true
+        // Absent and not quiet: admitted, then started.
+        bridge_event_test_has = false
+        bridge_event_deliver_handle(nil, bridge_event_test_shell_run_frame("dlv_t17", false))
+        bridge_event_test_expect(t, "succeeded", "started", "")
+        testing.expect(t, bridge_event_test_admits == 1 && bridge_event_test_starts == 1)
+        // Redelivered: the stored answer, no second effect.
+        bridge_event_deliver_handle(nil, bridge_event_test_shell_run_frame("dlv_t17", false))
+        bridge_event_test_expect(t, "succeeded", "started", "")
+        testing.expect(t, bridge_event_test_admits == 1 && bridge_event_test_starts == 1)
+        // Absent but quiet (its user stopped it): admitted to the inbox, never started.
+        bridge_event_deliver_handle(nil, bridge_event_test_shell_run_frame("dlv_t17_quiet", true))
+        bridge_event_test_expect(t, "succeeded", "notified", "")
+        testing.expect(t, bridge_event_test_admits == 2 && bridge_event_test_starts == 1)
+        // Busy, not final: no retry loop, the inbox holds it until the agent is idle.
+        bridge_event_test_has = true
+        bridge_event_test_snap.activity_status = "active"
+        bridge_event_deliver_handle(nil, bridge_event_test_shell_run_frame("dlv_t17_busy", false))
+        bridge_event_test_expect(t, "succeeded", "notified", "")
+        testing.expect(t, bridge_event_test_admits == 3 && bridge_event_test_starts == 1 && bridge_event_test_notices == 0)
+        // Not admitted: the Hub retries.
+        bridge_event_test_admit_ok = false
+        bridge_event_deliver_handle(nil, bridge_event_test_shell_run_frame("dlv_t17_full", false))
+        bridge_event_test_expect(t, "failed", "", "retry", "notice_failed")
+        _, kept := bridge_event_ledger_get("dlv_t17_full")
+        testing.expect(t, !kept, "a refused admission leaves no receipt")
     case "absent", "restart_absent":
         bridge_event_test_has = false
         if name == "restart_absent" {
@@ -401,6 +452,9 @@ test_event_restart_in_progress_start_absent :: proc(t: ^testing.T) { bridge_even
 
 @(test)
 test_event_restart_in_progress_type :: proc(t: ^testing.T) { bridge_event_test_run(t, "restart_type") }
+
+@(test)
+test_event_shell_run_notice_is_admitted_and_starts_only_an_absent_unquiet_agent :: proc(t: ^testing.T) { bridge_event_test_run(t, "shell_run") }
 
 @(test)
 test_event_unknown_kind_and_invalid_frame :: proc(t: ^testing.T) { bridge_event_test_run(t, "unknown") }
@@ -630,12 +684,12 @@ bridge_event_test_deliver :: proc(instance_id, kind, sender, a, b, line: string)
     if kind == "message" {
         testing.expect_value(bridge_event_test_t, sender, "user")
         testing.expect_value(bridge_event_test_t, line, "")
-        return bridge_event_test_notice(instance_id, {"message", 0})
+        return bridge_event_test_notice(instance_id, {line = "message", count = 0})
     }
     testing.expect_value(bridge_event_test_t, kind, "task_nudge")
     testing.expect_value(bridge_event_test_t, sender, "events")
     testing.expect_value(bridge_event_test_t, line, "[events] 3 new event(s) — run ham-ctl events next")
-    return bridge_event_test_notice(instance_id, {"events", 3})
+    return bridge_event_test_notice(instance_id, {line = "events", count = 3})
 }
 
 @(test)

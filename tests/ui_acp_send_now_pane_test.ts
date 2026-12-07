@@ -154,7 +154,8 @@ async function fixture(hub: Hub, run: (ctx: any) => Promise<void>) {
     else if (path.endsWith('/provider-status') || path.endsWith('/providers/discover')) data = { providers: [
       { provider: 'claude', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'opus', state: 'active' }],
         ...(hub.acpAvailability ? { acp_availability: hub.acpAvailability } : {}) },
-      ...(hub.configuration ? [{ provider: 'codex', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'smart', state: 'active' }] }] : []),
+      ...(hub.configuration ? [{ provider: 'codex', enabled: true, state: 'present', catalog_state: 'active', models: [{ model_id: 'smart', state: 'active' }],
+        ...(hub.acpAvailability ? { acp_availability: hub.acpAvailability } : {}) }] : []),
     ] };
     else if (path.endsWith('/bridges')) data = [{ bridge_id: 'b', status: 'online', runtime_connected: true, reconfiguration_supported: Boolean(hub.configuration) }];
     else if (path.endsWith('/agents/live') || path.endsWith('/tasks')) data = [];
@@ -190,23 +191,24 @@ async function fixture(hub: Hub, run: (ctx: any) => Promise<void>) {
 async function stageConfiguration({ q, wait }: any) {
   await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'runtime settings available');
   await act(async () => q('conversation-runtime-menu-btn')!.click());
-  await wait(() => Boolean(q('conversation-provider-option-codex')) && !q('conversation-provider-option-codex')!.disabled, 'provider choices loaded');
-  await act(async () => q('conversation-provider-option-codex')!.click());
-  await wait(() => Boolean(q('conversation-runtime-modal-apply-btn')) && !q('conversation-runtime-modal-apply-btn')!.disabled, 'staged change can apply');
+  await wait(() => Boolean(q('agent-panel-model-provider-codex')) && q('agent-panel-model-provider-codex')!.getAttribute('aria-disabled') !== 'true', 'provider choices loaded');
+  await act(async () => q('agent-panel-model-provider-codex')!.click());
+  await wait(() => Boolean(q('agent-panel-apply-btn')) && !(q('agent-panel-apply-btn') as HTMLButtonElement).disabled, 'staged change can apply');
 }
 
 test('AgentChatPane Apply starts a new intent after an accepted operation fails before commit', async () => {
-  const hub: Hub = { transport: 'acp', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] } };
+  const hub: Hub = { transport: 'acp', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
+    acpAvailability: { available: true, reason: 'ready', fix: null } };
   await fixture(hub, async (env) => {
     const { q, wait, store } = env;
     await stageConfiguration(env);
-    await act(async () => q('conversation-runtime-modal-apply-btn')!.click());
+    await act(async () => q('agent-panel-apply-btn')!.click());
     await wait(() => hub.posts.length === 1 && hub.configuration!.operations.length === 1, 'first operation accepted');
     const operation = hub.configuration!.operations[0];
     hub.configuration!.operations = [{ ...operation, phase: 'failed', revision: 2, failure_code: 'preflight_failed', failure_message: 'Preflight failed' }];
     await act(async () => { store.dispatch(heimdallApi.util.invalidateTags([{ type: 'InstanceReconfigurations', id: 'worker' }])); });
-    await wait(() => Boolean(q('conversation-reconfigure-apply-btn')) && !q('conversation-reconfigure-apply-btn')!.disabled, 'pre-commit failure permits applying again');
-    await act(async () => q('conversation-reconfigure-apply-btn')!.click());
+    await wait(() => Boolean(q('agent-panel-apply-btn')) && !(q('agent-panel-apply-btn') as HTMLButtonElement).disabled, 'pre-commit failure permits applying again');
+    await act(async () => q('agent-panel-apply-btn')!.click());
     await wait(() => hub.posts.length === 2, 'second attempt posted');
     const [first, second] = hub.posts.map(post => post.body);
     assert.equal(first.expected_revision, 7);
@@ -285,7 +287,6 @@ test('Fresh bot pane: a stopped runtime starts from the standard chat controls',
 test('Fresh bot pane: the shared model picker excludes providers outside owner placement', async () => {
   const hub: Hub = { transport: 'pty', posts: [], messages: [], sendNowReply: { status: 200, body: {} },
     freshBot: { enabled: true, generation: 1 }, configuration: { operations: [] },
-    experiments: [{ key: 'agent_settings_panel', enabled: true }],
     placement: [{ bridge_id: 'b', provider: 'claude', model: 'opus', tier: 'allowed' }] };
   await fixture(hub, async ({ q, wait }) => {
     await wait(() => Boolean(q('conversation-runtime-menu-btn')));
@@ -327,15 +328,15 @@ for (const [failure, reuse] of [['network', true], [503, true], [409, false]] as
   test(`AgentChatPane Apply ${failure} failure ${reuse ? 'retains uncertain' : 'retires rejected'} intent key`, async () => {
     const hub: Hub = { transport: 'acp', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [],
       response: failure === 'network' ? 'network' : { status: failure, body: { error: { code: 'conflict', message: 'Configuration request failed' } } },
-    } };
+    }, acpAvailability: { available: true, reason: 'ready', fix: null } };
     await fixture(hub, async (env) => {
       const { q, wait } = env;
       await stageConfiguration(env);
-      await act(async () => q('conversation-runtime-modal-apply-btn')!.click());
-      await wait(() => hub.posts.length === 1 && Boolean(q('conversation-reconfigure-apply-btn')) && !q('conversation-reconfigure-apply-btn')!.disabled, 'failed request can be explicitly retried');
+      await act(async () => q('agent-panel-apply-btn')!.click());
+      await wait(() => hub.posts.length === 1 && Boolean(q('agent-panel-apply-btn')) && !(q('agent-panel-apply-btn') as HTMLButtonElement).disabled, 'failed request can be explicitly retried');
       assert.equal(hub.posts.length, 1, 'no automatic retry');
       hub.configuration!.response = undefined;
-      await act(async () => q('conversation-reconfigure-apply-btn')!.click());
+      await act(async () => q('agent-panel-apply-btn')!.click());
       await wait(() => hub.posts.length === 2, 'user retry posted');
       const [first, second] = hub.posts.map(post => post.body);
       assert.equal(first.expected_revision, 7);
@@ -539,12 +540,10 @@ test('ACP pane: a failed batch says so and Retry reuses its request_id for the m
   });
 });
 
-// Agent settings panel (agent_settings_panel experiment): the gear and the composer
-// settings chip open the panel (a drawer at jsdom's 1024px) instead of the modal, the
-// Runtime card shows this instance, and the staged-changes footer applies the draft.
-test('Agent settings panel: flag on opens the panel from the composer chip; flag off keeps the modal', async () => {
-  const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
-    experiments: [{ key: 'agent_settings_panel', enabled: true }] };
+// Agent settings panel: the composer settings chip opens the panel (a drawer at jsdom's
+// 1024px), the Runtime card shows this instance, and the staged-changes footer applies the draft.
+test('Agent settings panel: the composer chip opens the panel; its footer applies the draft', async () => {
+  const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] } };
   await fixture(hub, async ({ q, wait, dom }) => {
     await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
     // The header keeps call, overview and side-pane toggles; Agent settings lives in the ⋮ menu and the composer chip.
@@ -552,7 +551,6 @@ test('Agent settings panel: flag on opens the panel from the composer chip; flag
     await act(async () => q('conversation-runtime-menu-btn')!.click());
     await wait(() => Boolean(q('agent-panel-runtime')), 'panel with runtime section');
     assert.equal(q('agent-panel')!.getAttribute('data-mode'), 'drawer');
-    assert.equal(q('conversation-runtime-modal'), null, 'no modal');
     assert.equal(q('agent-panel-runtime-status')!.textContent, 'Running');
     assert.equal(q('agent-panel-runtime-provider')!.textContent, 'Claude Code');
     assert.equal(q('agent-panel-runtime-model')!.textContent, 'opus');
@@ -562,7 +560,6 @@ test('Agent settings panel: flag on opens the panel from the composer chip; flag
 
     await act(async () => q('conversation-runtime-menu-btn')!.click());
     await wait(() => Boolean(q('agent-panel')), 'composer chip opens the panel');
-    assert.equal(q('conversation-runtime-modal'), null);
     // T6: the Model section's provider radiogroup edits the draft (nothing applies on click).
     await wait(() => q('agent-panel-model-provider-codex')?.getAttribute('aria-disabled') !== 'true' && Boolean(q('agent-panel-model-provider-codex')), 'Model section loaded');
     await act(async () => q('agent-panel-model-provider-codex')!.click());
@@ -576,20 +573,10 @@ test('Agent settings panel: flag on opens the panel from the composer chip; flag
     assert.ok(q('agent-panel'), 'the panel stays open to watch the restart');
   });
 
-  const off: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} },
-    experiments: [{ key: 'agent_settings_panel', enabled: false }] };
-  await fixture(off, async ({ q, wait }) => {
-    await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
-    assert.equal(q('conversation-agent-settings-btn'), null, 'no gear with the flag off');
-    await act(async () => q('conversation-runtime-menu-btn')!.click());
-    await wait(() => Boolean(q('conversation-runtime-modal')), 'old modal opens');
-    assert.equal(q('agent-panel'), null);
-  });
 });
 
 test('Agent settings panel draft: connection and bypass stage, ACP gate blocks Apply, Apply sends the full destination', async () => {
   const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
-    experiments: [{ key: 'agent_settings_panel', enabled: true }],
     acpAvailability: { available: false, reason: 'adapter_missing', fix: 'install_adapter' } };
   await fixture(hub, async ({ q, wait }) => {
     await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
@@ -608,7 +595,6 @@ test('Agent settings panel draft: connection and bypass stage, ACP gate blocks A
     assert.ok(q('agent-panel-connection-fix-install_adapter'), 'Install adapter action from fix');
     assert.equal(q('agent-panel-apply-blocked')!.textContent, 'Fix the connection above before applying.');
     assert.equal((q('agent-panel-apply-btn') as HTMLButtonElement).disabled, true);
-    assert.equal(q('conversation-reconfigure-apply-btn'), null, 'the open panel owns Apply: no second Apply in the composer');
 
     await act(async () => q('agent-panel-connection-pty')!.click());
     assert.equal(q('agent-panel-connection-acp-alert'), null);
@@ -626,8 +612,7 @@ test('Agent settings panel draft: connection and bypass stage, ACP gate blocks A
     assert.ok('project_id' in hub.posts[0].body, 'project_id is always resent');
   });
 
-  const ready: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
-    experiments: [{ key: 'agent_settings_panel', enabled: true }], acpAvailability: { available: true, reason: 'ready', fix: null } };
+  const ready: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] }, acpAvailability: { available: true, reason: 'ready', fix: null } };
   await fixture(ready, async ({ q, wait }) => {
     await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
     await act(async () => q('conversation-runtime-menu-btn')!.click());
@@ -653,8 +638,7 @@ test('Agent settings panel: each ACP fix calls its existing endpoint on the draf
       path: '/bridges/b/providers/discover', body: { stage: 'providers' } },
   ];
   for (const c of cases) {
-    const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] },
-      experiments: [{ key: 'agent_settings_panel', enabled: true }], acpAvailability: c.availability, bridgePosts: [] };
+    const hub: Hub = { transport: 'pty', messages: [], posts: [], sendNowReply: { status: 202, body: {} }, configuration: { operations: [] }, acpAvailability: c.availability, bridgePosts: [] };
     await fixture(hub, async ({ q, wait }) => {
       await wait(() => Boolean(q('conversation-runtime-menu-btn')), 'composer rendered');
       await act(async () => q('conversation-runtime-menu-btn')!.click());
