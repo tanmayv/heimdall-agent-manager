@@ -12,6 +12,7 @@ import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import auth_service "odin_test:hub/service/auth"
+import bridge_service "odin_test:hub/service/bridge"
 import bridge_runtime "odin_test:hub/service/bridge_runtime"
 import project "odin_test:hub/service/project"
 import users "odin_test:hub/service/user"
@@ -525,4 +526,57 @@ test_browser_session_api_desktop_backing :: proc(t: ^testing.T) {
 	// The desktop app quitting ends the session for its viewers.
 	from_bridge(&h, gen, contracts.Browser_Session_Ended{sid, "source_error"})
 	testing.expect(t, strings.contains(expect_text(t, viewer.peer, `"type":"browser_viewer_ended"`), `"reason":"source_error"`))
+}
+
+// The bridge picker learns each bridge's OS (as enrolled, ODIN_OS spelling) so
+// a browser_unavailable refusal can show that OS's setup steps first. A bridge
+// that never reported one is served an empty machine_os, never omitted.
+@(test)
+test_browser_bridges_report_machine_os :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	conn, opened, _ := sqlite.open(":memory:")
+	if !testing.expect(t, opened) do return
+	defer sqlite.close(&conn)
+	migrated, _ := sqlite.run_migrations(&conn)
+	if !testing.expect(t, migrated) do return
+	user_impl: sqlite.User_Repo_SQLite
+	session_impl: sqlite.Session_Repo_SQLite
+	bridge_impl: sqlite.Bridge_Repo_SQLite
+	user_repo := sqlite.new_user_repository(&user_impl, &conn)
+	session_repo := sqlite.new_session_repository(&session_impl, &conn)
+	bridge_repo := sqlite.new_bridge_repository(&bridge_impl, &conn)
+	clock := platform.Clock{now = proc(_: rawptr) -> string { return "2026-12-07T10:00:00Z" }}
+	ids := http_test_id_generator()
+	user_svc := users.new_user_service_basic(&user_repo, &clock, nil)
+	_, saved, _ := iface.user_save(&user_repo, domain.User{user_id = "alice", name = "alice", status = .Active})
+	if !testing.expect(t, saved) do return
+	auth := auth_service.Auth_Service{users = &user_svc, clock = &clock, sessions = &session_repo,
+		web = {enabled = true, ui_origin = UI_ORIGIN}}
+	alice, a_ok := auth_service.mint_session(&auth, "alice", ensure_user = false)
+	if !testing.expect(t, a_ok) do return
+	features := `{"features":["browser_session_v1"]}`
+	for row in ([]domain.Bridge{
+		{bridge_id = "brg_mac", owner_user_id = "alice", label = "studio", machine_hostname = "studio", machine_os = "Darwin", capabilities_json = features, status = .Offline, created_at = "2026-12-07T10:00:00Z", updated_at = "2026-12-07T10:00:00Z"},
+		{bridge_id = "brg_old", owner_user_id = "alice", machine_hostname = "old-box", capabilities_json = features, status = .Offline, created_at = "2026-12-07T09:00:00Z", updated_at = "2026-12-07T09:00:00Z"},
+	}) {
+		_, ok, _ := iface.bridge_save_bridge(&bridge_repo, row)
+		if !testing.expect(t, ok, row.bridge_id) do return
+	}
+	bridges := bridge_service.new_bridge_service(&bridge_repo, &clock, &ids)
+	router := new_router()
+	defer router_free(&router)
+	tickets := new_user_ws_ticket_store()
+	defer user_ws_ticket_store_free(&tickets)
+	tickets.auth = &auth
+	registry: project.Bridge_Runtime_Registry
+	defer project.bridge_runtime_registry_destroy(&registry)
+	h := Bridge_Handlers{auth = &auth, bridges = &bridges, bridge_runtime_registry = &registry}
+	defer browser_frames_destroy(&h)
+	router_add_browser_sessions(&router, &h, &tickets)
+
+	resp := router_dispatch(&router, secure_form_test_request("GET", BROWSER_API_PATH + "/bridges", "", "", alice, ""))
+	testing.expect_value(t, resp.status, 200)
+	testing.expect(t, strings.contains(resp.body, `"bridge_id":"brg_mac","label":"studio","machine_os":"Darwin"`), resp.body)
+	testing.expect(t, strings.contains(resp.body, `"bridge_id":"brg_old","label":"old-box","machine_os":""`), resp.body)
+	testing.expect(t, strings.contains(resp.body, `"supported":true`), resp.body)
 }

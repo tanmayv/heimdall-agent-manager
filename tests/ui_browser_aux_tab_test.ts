@@ -945,3 +945,213 @@ test('a stream tab on the web shows no backing switch', async () => {
     }
   });
 });
+
+// ---- Shared browser setup (browser_unavailable) ----------------------------
+
+test('bridge OS spellings normalize to linux, macos or windows, with a clean default', async () => {
+  const { normalizeBridgeOs } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+  for (const value of ['Linux', 'linux', ' LINUX ']) assert.equal(normalizeBridgeOs(value), 'linux', value);
+  for (const value of ['Darwin', 'darwin', 'mac', 'macOS', 'OSX']) assert.equal(normalizeBridgeOs(value), 'macos', value);
+  for (const value of ['Windows', 'windows', 'win', 'win32']) assert.equal(normalizeBridgeOs(value), 'windows', value);
+  for (const value of [undefined, null, '', 'FreeBSD', 42]) assert.equal(normalizeBridgeOs(value), 'linux', String(value));
+  assert.equal(normalizeBridgeOs('Haiku', 'windows'), 'windows', 'the fallback is the caller\'s');
+});
+
+test('each OS guide names install options, its config.toml paths, a forward-slash browser_binary snippet and the restart', async () => {
+  const { BRIDGE_OS_ORDER, browserSetupGuide, browserBinarySnippet } = await import('../src/ui/components/browser/browserSetupGuide.ts');
+  assert.deepEqual([...BRIDGE_OS_ORDER], ['linux', 'macos', 'windows']);
+
+  const linux = browserSetupGuide('linux');
+  assert.equal(linux.label, 'Linux');
+  const linuxCommands = linux.install.map((option) => option.command);
+  for (const command of ['sudo apt install chromium', 'sudo dnf install chromium', 'nix profile install nixpkgs#chromium', 'npx playwright install chromium']) {
+    assert.ok(linuxCommands.includes(command), command);
+  }
+  assert.equal(linux.serviceConfigPath, '~/.config/heimdall/bridges/<service>/config.toml');
+  assert.equal(linux.manualConfigPath, '~/.config/heimdall/config.toml');
+  assert.equal(linux.configSnippet, '[bridge]\nbrowser_binary = "/path/to/chromium"');
+
+  const mac = browserSetupGuide('macos');
+  assert.equal(mac.label, 'macOS');
+  assert.ok(mac.install.some((option) => option.command === 'brew install --cask google-chrome'));
+  assert.equal(mac.serviceConfigPath, '~/.config/heimdall/bridges/<service>/config.toml');
+  assert.equal(mac.configSnippet, '[bridge]\nbrowser_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"');
+
+  const windows = browserSetupGuide('windows');
+  assert.equal(windows.label, 'Windows');
+  assert.ok(windows.install.some((option) => option.command === 'winget install Google.Chrome'));
+  assert.equal(windows.serviceConfigPath, '%APPDATA%\\heimdall\\bridges\\<service>\\config.toml');
+  assert.equal(windows.manualConfigPath, '%APPDATA%\\heimdall\\config.toml');
+  assert.equal(windows.configSnippet, '[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"');
+  assert.ok(!windows.configSnippet.includes('\\'), 'no backslashes: they read as escapes in a TOML string');
+  assert.equal(browserBinarySnippet('C:\\Tools\\chrome.exe'), '[bridge]\nbrowser_binary = "C:/Tools/chrome.exe"');
+
+  for (const os of BRIDGE_OS_ORDER) {
+    const guide = browserSetupGuide(os);
+    assert.equal(guide.restartCommand, 'ham-bridge service restart', os);
+    assert.ok(guide.troubleshooting.some((note) => note.includes('bridge browser:')), `${os}: points at the bridge log`);
+    assert.ok(guide.troubleshooting.some((note) => note.includes('browser_cdp_port')), `${os}: covers a port conflict`);
+    assert.ok(!guide.troubleshooting.some((note) => /desktop app/.test(note)), `${os}: no desktop note for a stream`);
+    assert.ok(browserSetupGuide(os, { desktop: true }).troubleshooting.some((note) => /desktop app must be running|desktop app, so it must be running/.test(note)), `${os}: desktop note`);
+  }
+  // The guide is a fresh copy: callers cannot change the shared table.
+  browserSetupGuide('linux').install.pop();
+  assert.equal(browserSetupGuide('linux').install.length, linux.install.length);
+});
+
+test('the bridges list carries machine_os when the Hub sends it and leaves it undefined otherwise', async () => {
+  await withDom(async () => {
+    (globalThis as any).fetch = async () => json([
+      { bridge_id: 'brg_mac', label: 'Studio', online: true, supported: true, sessions: 0, machine_os: 'Darwin' },
+      { bridge_id: 'brg_blank', label: 'Blank', online: true, supported: true, sessions: 0, machine_os: '' },
+      { bridge_id: 'brg_old', label: 'Old Hub', online: true, supported: true, sessions: 0 },
+    ]);
+    const { listBrowserBridges } = await import('../src/ui/components/browser/browserApi.ts');
+    const rows = await listBrowserBridges();
+    assert.deepEqual(rows.map((row) => [row.bridgeId, row.machineOs]), [['brg_mac', 'Darwin'], ['brg_blank', undefined], ['brg_old', undefined]]);
+  });
+});
+
+test('a browser_unavailable open shows the setup card on the bridge\'s OS; other OS tabs, copy, and clearing work', async () => {
+  await withDom(async (dom) => {
+    const copied: string[] = [];
+    Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text); } }, configurable: true });
+    let refusal = 'browser_unavailable';
+    (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/browser/bridges') {
+        return json([
+          { bridge_id: 'brg_mac', label: 'Studio', online: true, supported: true, sessions: 0, machine_os: 'Darwin' },
+          { bridge_id: 'brg_win', label: 'Tower', online: true, supported: true, sessions: 0, machine_os: 'Windows' },
+        ]);
+      }
+      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') return json({ message: refusal }, 409);
+      if (url.pathname === '/api/v1/browser/sessions') return json([]);
+      throw new Error(`unexpected fetch ${url.pathname}`);
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    const submit = () => React.act(async () => q('browser-picker-form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+    const selectedTab = () => dom.window.document.querySelector('[data-debug-id^="browser-setup-tab-"][aria-selected="true"]')?.getAttribute('data-debug-id');
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        bridgeId: 'brg_mac', onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      await submit();
+      await settle();
+      assert.equal(q('browser-picker-error').textContent, 'The shared browser is not available on this bridge.');
+      const card = q('browser-setup-guide');
+      assert.ok(card, 'the setup card follows the refusal');
+      assert.equal(selectedTab(), 'browser-setup-tab-macos', 'preselected to the bridge\'s OS');
+      assert.equal(dom.window.document.querySelectorAll('[role="tab"]').length, 3);
+      assert.match(q('browser-setup-snippet-macos').textContent, /Google Chrome\.app/);
+      assert.match(card.textContent, /brew install --cask google-chrome/);
+      assert.match(card.textContent, /ham-bridge service restart/);
+      assert.match(q('browser-setup-troubleshooting-macos').textContent, /browser_cdp_port/);
+      assert.doesNotMatch(card.textContent, /desktop app/, 'a stream open has no desktop note');
+      assert.doesNotMatch(card.textContent, /[^\x20-\x7E\n]/, 'no emoji or text glyphs');
+      assert.ok(card.querySelector('svg'), 'icons are Icon glyphs');
+
+      // Another OS's steps are a tab away.
+      await React.act(async () => q('browser-setup-tab-windows').click());
+      assert.equal(selectedTab(), 'browser-setup-tab-windows');
+      assert.equal(q('browser-setup-snippet-macos'), null);
+      assert.equal(q('browser-setup-snippet-windows').textContent, '[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"');
+      assert.match(card.textContent, /%APPDATA%\\heimdall\\bridges\\<service>\\config\.toml/);
+      await React.act(async () => q('browser-setup-copy').click());
+      await settle();
+      assert.deepEqual(copied, ['[bridge]\nbrowser_binary = "C:/Program Files/Google/Chrome/Application/chrome.exe"']);
+      assert.equal(q('browser-setup-copy').textContent, 'Copied');
+
+      // Editing the address clears the card.
+      const input = q('browser-picker-url');
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+      await React.act(async () => {
+        setter.call(input, 'example.com');
+        input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      });
+      assert.equal(q('browser-setup-guide'), null);
+
+      // Switching bridges clears it too; the next refusal starts on that bridge's OS.
+      await submit();
+      await settle();
+      assert.ok(q('browser-setup-guide'));
+      await React.act(async () => q('browser-picker-bridge-brg_win').querySelector('input').click());
+      assert.equal(q('browser-setup-guide'), null, 'cleared when the bridge changes');
+      await submit();
+      await settle();
+      assert.equal(selectedTab(), 'browser-setup-tab-windows');
+
+      // The dismiss button hides it; any other refusal shows only its message.
+      await React.act(async () => q('browser-setup-dismiss').click());
+      assert.equal(q('browser-setup-guide'), null);
+      refusal = 'bridge_offline';
+      await submit();
+      await settle();
+      assert.ok(q('browser-picker-error'));
+      assert.equal(q('browser-setup-guide'), null, 'only browser_unavailable shows setup steps');
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
+test('switching a desktop page to the stream on a bridge without a browser shows the setup card for its OS', async () => {
+  await withDom(async (dom) => {
+    const posts: unknown[] = [];
+    (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/browser/bridges') {
+        return json([{ bridge_id: LOCAL, label: 'Laptop', online: true, supported: true, desktop: true, sessions: 1, machine_os: 'Windows' }]);
+      }
+      if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)));
+        return json({ message: 'browser_unavailable' }, 409);
+      }
+      return json({ session_id: SID, bridge_id: LOCAL, instance: '', url: 'https://example.com/', title: 'Example', loading: false,
+        can_go_back: false, can_go_forward: false, control: 'none', viewers: 0, backing: 'desktop' });
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const bound: unknown[][] = [];
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: (...args: unknown[]) => bound.push(args), onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: LOCAL, instance: '', backing: 'desktop' }));
+      });
+      await settle();
+      await React.act(async () => q('browser-show-as-stream').click());
+      await settle();
+      assert.deepEqual(posts, [{ bridge_id: LOCAL, url: 'https://example.com/' }]);
+      assert.equal(bound.length, 0, 'the tab keeps its session');
+      assert.equal(q('browser-notice').textContent, 'The shared browser is not available on this bridge.');
+      assert.ok(q('browser-setup-guide'), 'the setup card explains how to enable the stream');
+      assert.equal(q('browser-setup-tab-windows').getAttribute('aria-selected'), 'true', 'on the bridge\'s OS');
+      assert.doesNotMatch(q('browser-setup-guide').textContent, /desktop app/, 'the stream needs no desktop app');
+
+      // Editing the address clears it.
+      const input = q('browser-url');
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!;
+      await React.act(async () => {
+        input.focus();
+        setter.call(input, 'example.org');
+        input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+      });
+      assert.equal(q('browser-setup-guide'), null);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});

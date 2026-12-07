@@ -126,6 +126,7 @@ browser_wait :: proc(h: ^Bridge_Handlers, command_id: string) -> browser.Command
 
 Browser_Bridge_View :: struct {
 	bridge_id, label: string,
+	machine_os: string, // as the bridge enrolled it (ODIN_OS: "Linux", "Darwin", "Windows"); "" when unknown
 	online: bool,    // connected now
 	supported: bool, // the bridge advertises browser sessions
 	desktop: bool,   // and desktop-backed sessions (backing "desktop")
@@ -144,7 +145,7 @@ browser_bridges_handler :: proc(ctx: rawptr, req: Request) -> Response {
 			if b.revoked_at != "" || b.status == .Revoked do continue
 			label := b.label if b.label != "" else b.machine_hostname
 			append(&items, Browser_Bridge_View{
-				bridge_id = b.bridge_id, label = label,
+				bridge_id = b.bridge_id, label = label, machine_os = b.machine_os,
 				online = browser_bridge_generation(h, auth.user_id, b.bridge_id) != 0,
 				supported = placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1),
 				desktop = placement.bridge_has_feature(b, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1),
