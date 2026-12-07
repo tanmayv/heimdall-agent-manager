@@ -6,6 +6,7 @@ import { filterBotConversations } from '../settings/botsView';
 import { BOTS_EXPERIMENT_KEY, resolveExperimentFlag } from '../settings/experimentFlags';
 import AccountSwitcher from './AccountSwitcher';
 import { launcherIntentFromSearch, resolveShellRoute } from './shellRouting';
+import { PRIMARY_NAV_EXPANDED_KEY, splitPrimaryNav } from './primaryNav';
 import { SidebarTaskChains } from './SidebarTaskChains';
 import { mergePaletteChainGroups } from './paletteChainGroups';
 import { BOT_CHAT_ROUTE, SidebarBot } from './SidebarBot';
@@ -219,6 +220,7 @@ const NAV_ROUTES: ShellRoute[] = [
   // '+ New' opens the conversation/shell composer. Conversations and
   // Task Chains are no longer sidebar destinations (their routes still work).
   { path: '/new', label: 'New', icon: 'plus', description: 'Start a new conversation', group: 'primary' },
+  { path: '/home', label: 'Overview', icon: 'home', description: 'Activity, task chains, agents and fleet at a glance', group: 'primary' },
   { path: '/actions', label: 'Actions', icon: 'clock', description: 'Scheduled and on-demand prompts sent to your agents', group: 'primary' },
   { path: '/apps', label: 'Apps', icon: 'rocket', description: 'Apps and scripts that run on your machines', group: 'primary' },
   { path: '/projects', label: 'Projects', icon: 'grid', description: 'Projects, their agents, memory and bridge paths', group: 'primary' },
@@ -278,7 +280,7 @@ function parseChainRoute(path: string): { chainId: string; taskId?: string } {
 }
 
 function routeTitle(path: string): string {
-  if (path === '/home' || path.startsWith('/home') || path === '/cards' || path.startsWith('/cards')) return 'Home';
+  if (path === '/home' || path.startsWith('/home') || path === '/cards' || path.startsWith('/cards')) return 'Overview';
   if (path === BOT_CHAT_ROUTE) return 'Bot';
   if (path === '/new' || path === '/conversations/new') return 'New conversation';
   if (path.startsWith('/conversations/')) return 'Conversation';
@@ -362,7 +364,7 @@ function decodeSegment(value: string): string {
 }
 
 function routeBreadcrumbs(path: string, conversations: ConversationSummary[] = []): BreadcrumbCrumb[] {
-  if (path === '/home' || path.startsWith('/home') || path === '/cards' || path.startsWith('/cards')) return [{ label: 'Home' }];
+  if (path === '/home' || path.startsWith('/home') || path === '/cards' || path.startsWith('/cards')) return [{ label: 'Overview' }];
   if (path === BOT_CHAT_ROUTE) return [{ label: 'Bot' }];
   if (path === '/new' || path === '/conversations/new') return [{ label: 'Conversations', href: '/conversations' }, { label: 'New Conversation' }];
   if (path.startsWith('/conversations/')) {
@@ -1866,6 +1868,15 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
   const actionsAccess = useActionsAccess();
   const appsAccess = useAppsAccess();
   const primary = filterAppsNavEntries(filterActionsNavEntries(NAV_ROUTES.filter((item) => item.group === 'primary'), actionsAccess), appsAccess);
+  const [primaryNavExpanded, setPrimaryNavExpanded] = useState<boolean>(() => {
+    try { return localStorage.getItem(PRIMARY_NAV_EXPANDED_KEY) === 'true'; } catch (_err) { return false; }
+  });
+  const togglePrimaryNav = () => setPrimaryNavExpanded((prev) => {
+    const next = !prev;
+    try { localStorage.setItem(PRIMARY_NAV_EXPANDED_KEY, String(next)); } catch (_err) {}
+    return next;
+  });
+  const primaryNav = splitPrimaryNav(primary, primaryNavExpanded, (item) => isRouteActive(path, item.path));
   const conversationTree = useMemo(() => buildProjectConversationTree(conversations, liveProjects), [conversations, liveProjects]);
   const isEffectiveCollapsed = isMobile ? !drawerOpen : collapsed;
   const isWorkspaceRoute = isAgentConversationRoute(path);
@@ -2101,7 +2112,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
             <kbd className="rounded border border-subtle bg-surface px-1.5 py-0.5 text-[10px] font-medium text-faint">⌘K</kbd>
           </button>
           <nav data-debug-id="shell-primary-nav" className="mt-2 space-y-0.5" aria-label="Primary destinations">
-            {primary.map((item) => (
+            {primaryNav.visible.map((item) => (
               <NavItem
                 key={item.path}
                 item={item}
@@ -2110,6 +2121,18 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
                 onClick={isMobile ? () => setDrawerOpen(false) : undefined}
               />
             ))}
+            {primaryNav.hiddenCount > 0 && (
+              <button
+                type="button"
+                data-debug-id="shell-primary-nav-toggle"
+                aria-expanded={primaryNavExpanded}
+                onClick={togglePrimaryNav}
+                className="flex min-h-11 w-full items-center gap-3 rounded-xl px-2.5 py-2 text-[13px] font-medium text-muted transition hover:bg-neutral-soft hover:text-primary"
+              >
+                <span aria-hidden="true" className="grid h-5 w-5 shrink-0 place-items-center"><Icon name={primaryNavExpanded ? 'chevron-up' : 'chevron-down'} size={17} /></span>
+                <span className="min-w-0 flex-1 truncate text-left">{primaryNavExpanded ? 'Show less' : `Show ${primaryNav.hiddenCount} more`}</span>
+              </button>
+            )}
           </nav>
           <SidebarBot currentPath={path} onNavigate={isMobile ? () => setDrawerOpen(false) : undefined} />
           <SidebarTaskChains

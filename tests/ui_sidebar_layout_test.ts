@@ -20,6 +20,7 @@ import {
   topChromeHeight,
   topLeftClusterWidth,
 } from '../src/ui/components/shell/shellChrome.ts';
+import { PRIMARY_NAV_VISIBLE_COUNT, splitPrimaryNav } from '../src/ui/components/shell/primaryNav.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const source = fs.readFileSync(path.join(REPO_ROOT, 'src/ui/components/shell/AppShell.tsx'), 'utf8');
@@ -29,11 +30,24 @@ const navBlock = source.slice(source.indexOf('const NAV_ROUTES'), source.indexOf
 test('primary nav: "+ New" replaces Home; Conversations and Task Chains are gone', () => {
   assert.match(navBlock, /path: '\/new', label: 'New', icon: 'plus'/);
   assert.doesNotMatch(navBlock, /label: 'Home'/);
+  // The dashboard is reachable from the sidebar as "Overview", right after "+ New".
+  assert.match(navBlock, /label: 'New'[^\n]*\n\s*\{ path: '\/home', label: 'Overview', icon: 'home'/);
   assert.doesNotMatch(navBlock, /path: '\/conversations'/);
   assert.doesNotMatch(navBlock, /path: '\/chains'/);
   // Routes still resolve when deep-linked.
   assert.match(source, /'\/conversations', '\/conversations\/new'/);
   assert.match(source, /'\/chains', '\/chains\/new'/);
+});
+
+test('primary nav shows the top entries and a toggle for the rest, keeping the active one visible', () => {
+  const items = ['/new', '/home', '/actions', '/apps', '/projects', '/agents', '/memory'];
+  assert.equal(PRIMARY_NAV_VISIBLE_COUNT, 4);
+  const none = () => false;
+  assert.deepEqual(splitPrimaryNav(items, false, none), { visible: items.slice(0, 4), hiddenCount: 3 });
+  assert.deepEqual(splitPrimaryNav(items, true, none), { visible: items, hiddenCount: 3 });
+  assert.deepEqual(splitPrimaryNav(items, false, (item) => item === '/agents'), { visible: [...items.slice(0, 4), '/agents'], hiddenCount: 2 });
+  assert.deepEqual(splitPrimaryNav(items.slice(0, 4), false, none), { visible: items.slice(0, 4), hiddenCount: 0 });
+  assert.match(source, /primaryNav\.hiddenCount > 0 && \(\s*<button[^>]*data-debug-id="shell-primary-nav-toggle"\s+aria-expanded=\{primaryNavExpanded\}/);
 });
 
 test('sidebar chains share the navigation scroller; legacy chain tree and pinned rail stay removed', () => {

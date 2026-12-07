@@ -19,11 +19,11 @@ export interface HomePageProps {
   /** The new-chat workspace pane keeps its embedded composer. */
   pane?: { onOpenAgent: (agentInstanceId: string) => void; launchIntent?: LauncherIntent };
 }
-export function HomeHeader({ editing, onEdit, addWidget, busy, today = new Date() }: {
-  editing: boolean; onEdit: () => void; addWidget?: ReactNode; busy?: boolean; today?: Date;
+export function HomeHeader({ editing, onEdit, addWidget, busy }: {
+  editing: boolean; onEdit: () => void; addWidget?: ReactNode; busy?: boolean;
 }) {
   return <header className="home-header">
-    <div><Text role="overline" tone="muted">{today.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' })}</Text><Text as="h1" role="display">Here’s where the fleet stands</Text></div>
+    <Text as="h1" role="display" data-debug-id="home-title">Overview</Text>
     <div className="home-header-actions">
       <div className="home-edit-actions">
         {editing && addWidget}

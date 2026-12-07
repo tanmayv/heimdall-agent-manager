@@ -122,6 +122,8 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     assert.equal(get('home-recall-grafana').getAttribute('rel'), 'noopener noreferrer');
     assert.ok(get('home-recall-sparkline'));
     assert.match(get('home-recall-bridge').textContent!, /riverwood/);
+    assert.equal(get('home-title').textContent, 'Overview');
+    assert.doesNotMatch(doc.querySelector('.home-header')!.textContent!, /fleet stands|day|Mon|Tue|Wed|Thu|Fri|Sat|Sun/);
     assert.equal(get('home-new-shell').getAttribute('href'), '#/new?intent=shell');
     assert.equal(get('home-new-conversation').getAttribute('href'), '#/new?intent=agent');
     await click('home-layout-edit'); assert.equal(edits, 1);
