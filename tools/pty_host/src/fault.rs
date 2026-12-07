@@ -234,17 +234,28 @@ fn parse_rule(v: &Value) -> Option<PtyFaultRule> {
 
 /// `match_pty_fault`: classify `screen` observed in `phase` (`Startup` or
 /// `Runtime`). The first rule (in order) with a matching pattern wins.
+///
+/// At startup the whole screen belongs to the CLI, so a pattern may sit
+/// anywhere (plain substring, as in the Odin matcher). At runtime the screen
+/// also holds the agent's own replies, which may quote these exact strings, so
+/// a pattern must be anchored to a CLI-owned line: see [`anchored_lines`].
 pub fn match_pty_fault(rules: &[PtyFaultRule], screen: &str, phase: FaultPhase) -> Option<ProviderFault> {
     if rules.is_empty() || screen.trim().is_empty() {
         return None;
     }
     let text = normalize(screen, false);
     let joined = normalize(screen, true);
+    let anchored = if phase == FaultPhase::Runtime { anchored_lines(screen) } else { Vec::new() };
     for rule in rules {
         if !rule.applies(phase) {
             continue;
         }
-        if rule.patterns.iter().any(|p| text.contains(p.as_str()) || joined.contains(p.as_str())) {
+        let hit = if phase == FaultPhase::Runtime {
+            rule.patterns.iter().any(|p| anchored.iter().any(|line| line.starts_with(p.as_str())))
+        } else {
+            rule.patterns.iter().any(|p| text.contains(p.as_str()) || joined.contains(p.as_str()))
+        };
+        if hit {
             let retry = retry_after_from_text(&text).unwrap_or(rule.default_cooldown_ms);
             let observed = if phase == FaultPhase::Both { rule.phase } else { phase };
             return Some(ProviderFault {
@@ -257,6 +268,68 @@ pub fn match_pty_fault(rules: &[PtyFaultRule], screen: &str, phase: FaultPhase) 
         }
     }
     None
+}
+
+/// Leading glyphs CLIs draw before their own status/error lines: claude's
+/// tool-result elbow `⎿`, codex's error square `■`, box-drawing borders and
+/// common warning marks. Stripped before the start-of-line anchor.
+fn is_cli_chrome(c: char) -> bool {
+    matches!(c, '⎿' | '■' | '▪' | '│' | '┃' | '║' | '>' | '!' | '✗' | '✘' | '×' | '⚠' | '❯' | '›' | '*' | '-')
+        || ('\u{2500}'..='\u{257f}').contains(&c) // box drawing
+        || c.is_whitespace()
+}
+
+/// Lines that start an agent's own output (claude `●`/`⏺`, codex `•`).
+/// Never a CLI fault line, whatever they quote.
+fn is_agent_output_marker(c: char) -> bool {
+    matches!(c, '●' | '⏺' | '•')
+}
+
+/// Runtime anchor candidates: for each line of `screen` that is not agent
+/// output, the normalized line after its leading chrome glyphs and an optional
+/// short `<label> error:` / `warning:` prefix (pi prints `Codex error: The
+/// usage limit has been reached`). Each candidate also comes joined with the
+/// next line (with and without a space), so a pattern the terminal wrapped
+/// still matches, but only from the start of a CLI-owned line.
+pub fn anchored_lines(screen: &str) -> Vec<String> {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
+    let mut out = Vec::new();
+    for (i, raw) in lines.iter().enumerate() {
+        let clean = crate::detect::strip_ansi(raw);
+        let body = clean.trim_start_matches(|c: char| c.is_whitespace());
+        if body.starts_with(is_agent_output_marker) {
+            continue;
+        }
+        let body = body.trim_start_matches(is_cli_chrome);
+        if body.is_empty() {
+            continue;
+        }
+        let line = strip_error_label(&normalize(body, false)).to_string();
+        if let Some(next) = lines.get(i + 1) {
+            let next = normalize(&crate::detect::strip_ansi(next), false);
+            out.push(format!("{line} {next}"));
+            out.push(format!("{line}{next}"));
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Drop a leading `error:` / `warning:` label of at most 24 bytes, optionally
+/// preceded by a short tool name (`codex error: `). Any other label (`claude
+/// printed: ...`) stays, so the anchor does not match after it.
+fn strip_error_label(line: &str) -> &str {
+    let Some(colon) = line.find(':') else { return line };
+    if colon > 24 {
+        return line;
+    }
+    let label = &line[..colon];
+    let word_ok = label.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b' ' || c == b'_' || c == b'-');
+    if word_ok && (label.ends_with("error") || label.ends_with("warning")) {
+        line[colon + 1..].trim_start()
+    } else {
+        line
+    }
 }
 
 /// The last `max_lines` non-blank lines of `screen`, in order. Runtime and
@@ -364,7 +437,10 @@ pub const RUNTIME_DEBOUNCE_CAPTURES: u32 = 2;
 /// False-positive guards, since agents on this repo routinely print these very
 /// strings while working:
 ///   * only `runtime`/`both` rules apply (the generic defaults are startup-only);
-///   * only the screen tail ([`RUNTIME_TAIL_LINES`]) is read;
+///   * only the screen tail ([`RUNTIME_TAIL_LINES`]) is read, and a pattern
+///     must start a CLI-owned line there ([`anchored_lines`]): lines starting
+///     with an agent-output marker are skipped and text quoted mid-line never
+///     counts;
 ///   * the same rule must match on [`RUNTIME_DEBOUNCE_CAPTURES`] consecutive
 ///     captures (text streaming past the tail never reports);
 ///   * it latches after the first report: at most one fault per run.
@@ -621,6 +697,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn runtime_ignores_a_quoted_limit_in_the_last_reply() {
+        // Review finding 1: an idle agent whose last reply (inside the tail,
+        // stable across captures) quotes the CLI's limit line.
+        let mut m = RuntimeFaultMatcher::new(&claude_rules());
+        let screen = "● Probe done. Claude printed: You've hit your weekly limit · resets 10:30pm\n\n\
+                      ╭───╮\n│ > │\n╰───╯\n  ? for shortcuts\n";
+        for _ in 0..5 {
+            assert!(m.observe(screen).is_none());
+        }
+        // A wrapped agent paragraph continuing on an indented line that quotes
+        // mid-sentence does not count either.
+        let wrapped = "● The CLI said that\n  the user had seen \"Please run /login\" earlier\n╭───╮\n│ > │\n╰───╯";
+        for _ in 0..3 {
+            assert!(m.observe(wrapped).is_none());
+        }
+        assert!(m.is_active());
+    }
+
+    #[test]
+    fn runtime_anchor_accepts_cli_lines_with_chrome_labels_and_wraps() {
+        let rules = parse_fault_rules(
+            r#"{"fault_rules":[
+            {"kind":"quota_exhausted","scope":"profile","phase":"both","reason_code":"pi_usage_limit","patterns":["The usage limit has been reached"]},
+            {"kind":"quota_exhausted","scope":"profile","phase":"both","reason_code":"claude_usage_limit","patterns":["You've hit your weekly limit","Usage limit reached"]}]}"#,
+        );
+        let rt = |s: &str| match_pty_fault(&rules, s, FaultPhase::Runtime).map(|f| f.reason_code);
+        assert_eq!(rt("Codex error: The usage limit has been reached"), Some("pi_usage_limit".into()));
+        assert_eq!(rt("  ⎿  You've hit your weekly limit · resets 5pm"), Some("claude_usage_limit".into()));
+        assert_eq!(rt("Usage limit reached · resets 5pm · /upgrade"), Some("claude_usage_limit".into()));
+        assert_eq!(rt("  ⎿  You've hit your weekly\n  limit · resets 5pm"), Some("claude_usage_limit".into()), "wrapped CLI line");
+        assert_eq!(rt("● Claude printed: You've hit your weekly limit"), None);
+        assert_eq!(rt("  it said You've hit your weekly limit"), None, "mid-line quote");
+        assert_eq!(rt("note: The usage limit has been reached"), None, "only error/warning labels are stripped");
+        // Startup keeps plain substring matching (the screen is the CLI's).
+        assert!(match_pty_fault(&rules, "it said You've hit your weekly limit", FaultPhase::Startup).is_some());
+    }
+
+    #[test]
     fn runtime_ignores_generic_startup_only_text() {
         // "rate limit" / "unauthorized" in the agent's own output at the bottom
         // of the screen: only startup-phase generic rules know these words.
@@ -673,7 +787,9 @@ pub(crate) mod tests {
         assert!(classify_exit(&[], 1, "You've hit your weekly limit", 1_000, 15_000).is_none());
         // A late crash only uses runtime/both rules: generic words do not count.
         assert!(classify_exit(&rules, 1, "error: rate limit", 10 * MINUTE_MS, 15_000).is_none());
-        // ...but the provider's own both-phase rule still does.
+        // A late exit uses the runtime anchor: a quoted line does not count...
+        assert!(classify_exit(&rules, 1, "● It said: Usage limit reached", 10 * MINUTE_MS, 15_000).is_none());
+        // ...but the provider's own both-phase rule on a CLI line still does.
         let late = classify_exit(&rules, 1, "Usage limit reached · resets 5pm", 10 * MINUTE_MS, 15_000).unwrap();
         assert_eq!(late.phase, FaultPhase::Runtime);
     }

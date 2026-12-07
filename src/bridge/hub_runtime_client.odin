@@ -269,7 +269,10 @@ bridge_hub_runtime_init :: proc() {
 bridge_runtime_test_reset :: proc() {
 	sync.mutex_lock(&bridge_runtime_mutex)
 	defer sync.mutex_unlock(&bridge_runtime_mutex)
-    for &inst in bridge_runtime_instances do bridge_runtime_replace_acp_error(&inst, "")
+    for &inst in bridge_runtime_instances {
+		bridge_runtime_replace_acp_error(&inst, "")
+		bridge_runtime_clear_provider_fault_locked(&inst)
+	}
 	clear(&bridge_runtime_instances)
 	delete(bridge_runtime_launches)
 	bridge_runtime_launches = make([dynamic]Bridge_Runtime_Launch)
@@ -3399,26 +3402,37 @@ bridge_runtime_pty_fault_rules :: proc(provider: string, allocator := context.al
 	return out[:]
 }
 
-// bridge_runtime_write_pty_fault_rules_json writes rules as the JSON array
-// ham-pty-host's fault.rs parses: kind/scope/phase by wire name, reason_code,
-// default_cooldown_ms and the raw patterns (the host normalizes them).
+// Bridge_Pty_Fault_Rule_Json is one rule as ham-pty-host's fault.rs parses
+// it: kind/scope/phase by wire name and the raw patterns (the host
+// normalizes them).
+Bridge_Pty_Fault_Rule_Json :: struct {
+	kind:                string `json:"kind"`,
+	scope:               string `json:"scope"`,
+	phase:               string `json:"phase"`,
+	reason_code:         string `json:"reason_code"`,
+	default_cooldown_ms: i64    `json:"default_cooldown_ms"`,
+	patterns:            []string `json:"patterns"`,
+}
+
+// bridge_runtime_write_pty_fault_rules_json writes rules as a JSON array.
 bridge_runtime_write_pty_fault_rules_json :: proc(b: ^strings.Builder, rules: []contracts.Pty_Fault_Rule) {
-	strings.write_byte(b, '[')
+	out := make([]Bridge_Pty_Fault_Rule_Json, len(rules), context.temp_allocator)
 	for rule, i in rules {
-		if i > 0 do strings.write_byte(b, ',')
-		strings.write_string(b, "{\"kind\":\"")
-		strings.write_string(b, contracts.provider_fault_kind_name(rule.kind))
-		strings.write_string(b, "\",\"scope\":\"")
-		strings.write_string(b, contracts.provider_fault_scope_name(rule.scope))
-		strings.write_string(b, "\",\"phase\":\"")
-		strings.write_string(b, contracts.provider_fault_phase_name(rule.phase))
-		strings.write_string(b, "\",\"reason_code\":\"")
-		json_write_string(b, rule.reason_code)
-		strings.write_string(b, fmt.tprintf("\",\"default_cooldown_ms\":%d,\"patterns\":", rule.default_cooldown_ms))
-		bridge_provider_write_string_array_json(b, rule.patterns)
-		strings.write_byte(b, '}')
+		out[i] = {
+			kind = contracts.provider_fault_kind_name(rule.kind),
+			scope = contracts.provider_fault_scope_name(rule.scope),
+			phase = contracts.provider_fault_phase_name(rule.phase),
+			reason_code = rule.reason_code,
+			default_cooldown_ms = rule.default_cooldown_ms,
+			patterns = rule.patterns,
+		}
 	}
-	strings.write_byte(b, ']')
+	data, err := json.marshal(out, allocator = context.temp_allocator)
+	if err != nil {
+		strings.write_string(b, "[]")
+		return
+	}
+	strings.write_string(b, string(data))
 }
 
 // bridge_runtime_record_provider_fault latches a classified provider fault on
