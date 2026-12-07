@@ -1244,6 +1244,12 @@ test('a chat question, a memory and an action card show their own Markdown; perm
     assert.equal(h.q('[data-debug-id$="-body"] strong').textContent, 'CAS');
     assert.match(h.q('article').textContent, /Project Platform · Role Reviewer/);
   }, { unlocked: true, routes: { '/memories/mem_secret_one': { memory_id: 'mem_secret_one', title: 't', body: '## Rule\n\nUse **CAS** writes.' } } });
+  const narrowed = memoryItem('two');
+  narrowed.context.scope = { legacy: false, projects: [], templates: [], agents: ['Night reviewer'] };
+  await withDeck([narrowed], async (h) => {
+    await settle(h);
+    assert.match(h.q('article').textContent, /Global · Any role · Agent Night reviewer/);
+  }, { unlocked: true, routes: { '/memories/mem_secret_two': { memory_id: 'mem_secret_two', title: 't', body: 'Use CAS writes.' } } });
   const proposal = { card_id: 'crd_approval', kind: 'approval', type: 'approve', headline: 'Archive chains', gist: ['Review it.'], operation_labels: [], action_refs: {}, context: {}, reason: 'approval' };
   await withDeck([proposal], async (h) => {
     await settle(h);

@@ -28,6 +28,7 @@ import {
   ScopeCatalogNote,
   targetingFromRecord,
   useMemoryScopeCatalog,
+  type ScopeCatalogEntry,
 } from '@ui';
 import { useSelector } from 'react-redux';
 import { cardErrorText, useCreateCardMutation } from '../../api/endpoints/cards';
@@ -67,6 +68,7 @@ interface FormState {
   scope: '' | 'project' | 'global';
   projectId: string;
   templateId: string;
+  agentId: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -78,7 +80,17 @@ const EMPTY_FORM: FormState = {
   scope: '',
   projectId: '',
   templateId: '',
+  agentId: '',
 };
+
+/**
+ * Catalog entries are Combobox options (`title`); Select reads `label`, so passing
+ * them straight through rendered raw ids. `anyLabel` adds the "no narrowing" row.
+ */
+function selectOptions(entry: ScopeCatalogEntry, anyLabel?: string) {
+  const rows = entry.options.map((option) => ({ value: option.value, label: option.title }));
+  return anyLabel ? [{ value: '', label: anyLabel }, ...rows] : rows;
+}
 
 /* ------------------------------------------------------------------ *
  * The unsaved-changes guard (REQ-UI-21)
@@ -233,6 +245,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
           scope: legacy ? (targeting.projectIds.length === 1 ? 'project' : '') : (targeting.projectIds.length === 1 ? 'project' : 'global'),
           projectId: targeting.projectIds.length === 1 ? targeting.projectIds[0] : '',
           templateId: targeting.templateIds.length === 1 ? targeting.templateIds[0] : '',
+          agentId: targeting.agentIds.length === 1 ? targeting.agentIds[0] : '',
         });
         setDirty(false);
         setScopeDirty(false);
@@ -297,6 +310,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
         scope: form.scope,
         projectId: form.scope === 'project' ? form.projectId : undefined,
         templateId: form.templateId || undefined,
+        agentId: form.agentId || undefined,
       } : {}),
     };
     try {
@@ -340,7 +354,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
     return form.scope === 'global' || (form.scope === 'project' && Boolean(form.projectId));
   }
 
-  function setScope<K extends 'scope' | 'projectId' | 'templateId'>(key: K, value: FormState[K]) {
+  function setScope<K extends 'scope' | 'projectId' | 'templateId' | 'agentId'>(key: K, value: FormState[K]) {
     setForm((prev) => ({ ...prev, [key]: value }));
     setScopeDirty(true);
     if (!legacy) setDirty(true);
@@ -354,6 +368,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
     const projectId = form.scope === 'project' ? form.projectId : undefined;
     const place = projectId ? `project ${projectId}` : 'all projects';
     const role = form.templateId ? `role ${form.templateId}` : 'any role';
+    const agent = form.agentId ? `, agent ${form.agentId} only` : '';
     try {
       await createCard({
         title: 'Migrate legacy memory ' + memoryId,
@@ -363,12 +378,13 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
         source_refs: [memoryId],
         operations: [{
           op: 'memory.rescope',
-          label: `Apply this memory to ${place} for ${role}`,
+          label: `Apply this memory to ${place} for ${role}${agent}`,
           memory_id: memoryId,
           expected_updated_at: updatedAt,
           scope: form.scope,
           project_id: projectId,
           template_id: form.templateId || undefined,
+          agent_id: form.agentId || undefined,
         }],
       }).unwrap();
       setMigrationRequested(true);
@@ -500,7 +516,7 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
               <div>
                 <FormField label="Project">
                   <Select width="full" value={form.projectId} onChange={(id) => setScope('projectId', id)}
-                    options={catalog.projectIds.options} placeholder="Choose a project" disabled={gated}
+                    options={selectOptions(catalog.projectIds)} placeholder="Choose a project" disabled={gated}
                     data-debug-id="memory-form-scope-project" />
                 </FormField>
                 <ScopeCatalogNote entry={catalog.projectIds} noun="projects" debugId="memory-form-scope-project-state" />
@@ -509,10 +525,18 @@ export default function MemoryFormPage({ memoryId }: { memoryId?: string }) {
             <div>
               <FormField label="Who is it for?">
                 <Select width="full" value={form.templateId} onChange={(id) => setScope('templateId', id)}
-                  options={[{ value: '', label: 'Any role' }, ...catalog.templateIds.options]}
+                  options={selectOptions(catalog.templateIds, 'Any role')}
                   placeholder="Any role" disabled={gated} data-debug-id="memory-form-scope-role" />
               </FormField>
               <ScopeCatalogNote entry={catalog.templateIds} noun="roles" debugId="memory-form-scope-role-state" />
+            </div>
+            <div>
+              <FormField label="Only for one agent?" hint="Optional. Narrows the memory to a single agent you own.">
+                <Select width="full" value={form.agentId} onChange={(id) => setScope('agentId', id)}
+                  options={selectOptions(catalog.agentIds, 'Any agent')}
+                  placeholder="Any agent" disabled={gated} data-debug-id="memory-form-scope-agent" />
+              </FormField>
+              <ScopeCatalogNote entry={catalog.agentIds} noun="agents" debugId="memory-form-scope-agent-state" />
             </div>
           </div>
 

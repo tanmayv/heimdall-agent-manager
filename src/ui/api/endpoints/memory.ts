@@ -6,11 +6,14 @@ import { parseVaultEnvelope } from "../../utils/vaultCrypto";
 import { encryptMemoryFields, decryptMemoryRecord } from "../../utils/vaultMemories";
 export { type Memory, isMemoryExpired } from "../../components/memory/memoryModel";
 
-// New and edited audiences use a singleton project and optional role.
+// New and edited audiences use a singleton project, an optional role and an
+// optional single agent. The hub stores agentId as agent_ids=[agentId]; a scope
+// edit that omits it clears the agent narrowing, exactly like templateId.
 export type MemoryScopeInput = {
   scope?: "project" | "global";
   projectId?: string;
   templateId?: string;
+  agentId?: string;
 };
 
 export type MemoryListFilter = {
@@ -169,8 +172,8 @@ export type ApproveMemoryInput = {
   type?: string;
 } & MemoryScopeInput;
 
-function buildScopeBody({ scope, projectId, templateId }: MemoryScopeInput) {
-  return { scope, project_id: projectId, template_id: templateId };
+function buildScopeBody({ scope, projectId, templateId, agentId }: MemoryScopeInput) {
+  return { scope, project_id: projectId, template_id: templateId, agent_id: agentId };
 }
 
 // The low-level transformer also serves legacy readers and may leave fields
@@ -291,10 +294,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
     createMemory: build.mutation<any, CreateMemoryInput>({
       queryFn: async (payload, api) => {
         try {
-          const { scope, projectId, templateId, ...rest } = payload;
+          const { scope, projectId, templateId, agentId, ...rest } = payload;
           const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation("/memories", "POST", {
-            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId, agentId }),
           });
           return { data };
         } catch (error: any) {
@@ -306,10 +309,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
     proposeMemory: build.mutation<any, CreateMemoryInput>({
       queryFn: async (payload, api) => {
         try {
-          const { scope, projectId, templateId, ...rest } = payload;
+          const { scope, projectId, templateId, agentId, ...rest } = payload;
           const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation("/memories", "POST", {
-            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId, agentId }),
           });
           return { data };
         } catch (error: any) {
@@ -321,10 +324,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
     updateMemory: build.mutation<any, UpdateMemoryInput>({
       queryFn: async ({ memoryId, ...payload }, api) => {
         try {
-          const { scope, projectId, templateId, ...rest } = payload;
+          const { scope, projectId, templateId, agentId, ...rest } = payload;
           const sealed = await sealMemoryWrite(rest, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}`, "PATCH", {
-            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId, agentId }),
           });
           return { data };
         } catch (error: any) {
@@ -344,10 +347,10 @@ export const memoryApi = heimdallApi.injectEndpoints({
             const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/reject`, "POST", { reason: arg.reason });
             return { data };
           }
-          const { memoryId: _m, proposalId: _p, decision: _d, scope, projectId, templateId, ...edits } = arg;
+          const { memoryId: _m, proposalId: _p, decision: _d, scope, projectId, templateId, agentId, ...edits } = arg;
           const sealed = await sealMemoryWrite(edits, Boolean((api.getState() as any)?.vault?.isUnlocked));
           const data = await cookieMutation(`/memories/${encodeURIComponent(memoryId)}/approve`, "POST", {
-            ...sealed, ...buildScopeBody({ scope, projectId, templateId }),
+            ...sealed, ...buildScopeBody({ scope, projectId, templateId, agentId }),
           });
           return { data };
         } catch (error: any) {
