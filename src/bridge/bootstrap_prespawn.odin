@@ -10,9 +10,9 @@ package main
 //      in src/wrapper/bootstrap.odin): no stale file (an old CLAUDE.md, a removed
 //      skill, a superseded ham-ctl shim) can ever survive a relaunch, regardless
 //      of why the previous run ended.
-//   2. MATERIALIZES the bootstrap by reusing the existing assembly path
-//      bridge_bootstrap_fetch_and_materialize (AGENTS.md, skills, the rendered
-//      ham-ctl shim, and heimdall-bootstrap-manifest.json).
+//   2. MATERIALIZES the bootstrap through bridge_bootstrap_materialize_run_dir
+//      (AGENTS.md, skills, the rendered ham-ctl shim, and
+//      heimdall-bootstrap-manifest.json), rendered from compiled scaffolding.
 //   3. BUILDS the HEIMDALL_* environment map the agent process inherits, so the
 //      in-run-dir ham-ctl shim and the agent both resolve the bridge endpoint,
 //      their agent token, the instance id, and the ctl binary.
@@ -24,36 +24,6 @@ import "core:os"
 import "core:fmt"
 import "core:strings"
 import agent_runtime "odin_test:lib/agent_runtime"
-
-// Bridge_Prespawn_Result carries the materialized run_dir plus the environment
-// the agent process must inherit. env is a slice of "KEY=VALUE" entries (the
-// shape ham-pty-host's spawn --env consumes); the caller owns the slice and each
-// string.
-Bridge_Prespawn_Result :: struct {
-	run_dir: string,
-	env:     []string,
-}
-
-// bridge_prespawn_materialize clean-slates run_dir then materializes the bootstrap
-// for instance_id, returning the run_dir + HEIMDALL_* env on success. It reuses
-// bridge_bootstrap_fetch_and_materialize for assembly; a false return means the
-// hub fetch/assembly failed (the run_dir has already been reset to empty and is
-// safe to retry). The caller owns result.run_dir and result.env.
-bridge_prespawn_materialize :: proc(hub_url, bridge_token, instance_id, run_dir, bridge_endpoint, agent_token, provider: string) -> (Bridge_Prespawn_Result, bool) {
-	clean := strings.trim_right(run_dir, "/")
-	if strings.trim_space(clean) == "" do return Bridge_Prespawn_Result{}, false
-
-	// Nuke then recreate — guarantees a clean slate on every (re)launch.
-	bridge_prespawn_clean_slate(clean)
-
-	if !bridge_bootstrap_fetch_and_materialize(hub_url, bridge_token, instance_id, clean, bridge_endpoint, agent_token, provider) {
-		return Bridge_Prespawn_Result{}, false
-	}
-	return Bridge_Prespawn_Result{
-		run_dir = strings.clone(clean),
-		env = bridge_prespawn_env(clean, bridge_endpoint, agent_token, instance_id),
-	}, true
-}
 
 // bridge_prespawn_clean_slate removes the entire run_dir tree then recreates it
 // empty. Split out so tests can exercise the clean-slate guarantee without a hub.
@@ -177,11 +147,4 @@ bridge_prespawn_env :: proc(run_dir, bridge_endpoint, agent_token, instance_id: 
 // env map and the materializer agree on the path.
 bridge_prespawn_ctl_bin_path :: proc(run_dir: string) -> string {
 	return strings.concatenate({strings.trim_right(run_dir, "/"), "/", agent_runtime.CTL_SHIM_PATH})
-}
-
-// bridge_prespawn_result_delete frees an owned Bridge_Prespawn_Result.
-bridge_prespawn_result_delete :: proc(r: Bridge_Prespawn_Result) {
-	if r.run_dir != "" do delete(r.run_dir)
-	for e in r.env do delete(e)
-	if r.env != nil do delete(r.env)
 }

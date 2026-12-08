@@ -68,7 +68,13 @@ bridge_bootstrap_render_skill :: proc(name, payload: string) -> (string, string,
 		}
 		return strings.clone(blob.name), content, true
 	}
-	// Static skills and pre-structural hub responses are literal Markdown.
+	// Literal Markdown comes from pre-structural Hubs. Built-in skills never reach
+	// here (the bridge writes its compiled copies, F11); anything else is user
+	// content that was not sealed, so with a vault it is refused.
+	if bridge_vault_configured() {
+		fmt.eprintln("bridge bootstrap skill:", bridge_pty_notice_text(name, PTY_NOTICE_NAME_MAX, context.temp_allocator), "refused: literal Markdown skill is not vault-sealed")
+		return "", "", false
+	}
 	plain_name, name_ok := bridge_bootstrap_skill_legacy(name)
 	content, content_ok := bridge_bootstrap_skill_legacy(payload)
 	if !name_ok || !content_ok {

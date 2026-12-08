@@ -1,75 +1,34 @@
 package domain
 
-// Built-in template bodies, compiled in from src/templates/*.md. These are the
-// single source of truth for built-in template content: the template API and the
-// bootstrap AGENTS.md both resolve built-in IDs here, so stale rows seeded into
-// the templates table by older migrations (032) never shadow an edited .md file.
-TEMPLATE_MD_COORDINATOR :: #load("../../templates/coordinator.md", string)
-TEMPLATE_MD_WORKER :: #load("../../templates/worker.md", string)
-TEMPLATE_MD_REVIEWER :: #load("../../templates/reviewer.md", string)
-TEMPLATE_MD_SOLOIST :: #load("../../templates/soloist.md", string)
-TEMPLATE_BOT_OPERATIONS :: #load("../../templates/bot_operations.md", string)
-TEMPLATE_MD_BOT :: #load("../../templates/bot.md", string) + "\n" + TEMPLATE_BOT_OPERATIONS
-TEMPLATE_MD_BOT_WEB :: #load("../../templates/bot_web.md", string) + "\n" + TEMPLATE_BOT_OPERATIONS
-TEMPLATE_MD_EMPTY :: #load("../../templates/empty.md", string)
+import contracts "odin_test:contracts"
+
+// Built-in template bodies are compiled into contracts (src/templates/*.md via
+// contracts.agent_scaffold_builtin_template), the single source of truth for
+// built-in template content: the template API and the bootstrap AGENTS.md both
+// resolve built-in IDs there, so stale rows seeded into the templates table by
+// older migrations (032) never shadow an edited .md file, and the bridge renders
+// the same persona/instructions from its own copy (F11).
+TEMPLATE_MD_COORDINATOR :: contracts.AGENT_TEMPLATE_MD_COORDINATOR
+TEMPLATE_MD_WORKER :: contracts.AGENT_TEMPLATE_MD_WORKER
+TEMPLATE_MD_REVIEWER :: contracts.AGENT_TEMPLATE_MD_REVIEWER
+TEMPLATE_MD_SOLOIST :: contracts.AGENT_TEMPLATE_MD_SOLOIST
+TEMPLATE_BOT_OPERATIONS :: contracts.AGENT_TEMPLATE_MD_BOT_OPERATIONS
+TEMPLATE_MD_BOT :: contracts.AGENT_TEMPLATE_MD_BOT
+TEMPLATE_MD_BOT_WEB :: contracts.AGENT_TEMPLATE_MD_BOT_WEB
+TEMPLATE_MD_EMPTY :: contracts.AGENT_TEMPLATE_MD_EMPTY
 
 // builtin_template returns the built-in template for id, or ok = false when id is
-// not a compiled-in template (curator is reserved but has no compiled body).
+// not a compiled-in template. tmpl_curator is compiled too; its migration-035 row
+// stays in the templates table and must equal the compiled copy (drift test).
 builtin_template :: proc(id: string) -> (Template, bool) {
-	switch id {
-	case TEMPLATE_COORDINATOR_ID:
-		return Template{
-			template_id = TEMPLATE_COORDINATOR_ID,
-			is_system = true,
-			name = "coordinator",
-			description = "AI-native coordinator template for planning, delegation, and orchestration",
-			persona = "You are an expert technical coordinator and orchestrator. You plan, delegate to specialized worker agents, track progress, enforce review gates, and synthesize outcomes.",
-			instructions = TEMPLATE_MD_COORDINATOR,
-		}, true
-	case TEMPLATE_WORKER_ID:
-		return Template{
-			template_id = TEMPLATE_WORKER_ID,
-			is_system = true,
-			name = "worker",
-			description = "AI-native worker template for focused implementation and task execution",
-			persona = "You are a meticulous senior software engineer. You implement assigned tasks with clean, well-tested code following repository conventions and report step-by-step progress.",
-			instructions = TEMPLATE_MD_WORKER,
-		}, true
-	case TEMPLATE_REVIEWER_ID:
-		return Template{
-			template_id = TEMPLATE_REVIEWER_ID,
-			is_system = true,
-			name = "reviewer",
-			description = "AI-native reviewer template for independent verification and quality gatekeeping",
-			persona = "You are a rigorous code reviewer and quality gatekeeper. You independently inspect diffs, verify acceptance criteria and test evidence, and enforce architectural integrity.",
-			instructions = TEMPLATE_MD_REVIEWER,
-		}, true
-	case TEMPLATE_SOLOIST_ID:
-		return Template{
-			template_id = TEMPLATE_SOLOIST_ID,
-			is_system = true,
-			name = "soloist",
-			description = "AI-native single-agent template: plans, implements, and verifies its own task-tracked work",
-			persona = "You are a senior software engineer who owns work end to end. You plan with the user, implement and verify the work yourself, and track every step in tasks.",
-			instructions = TEMPLATE_MD_SOLOIST,
-		}, true
-	case TEMPLATE_BOT_ID, TEMPLATE_BOT_WEB_ID:
-		return Template{
-			template_id = id,
-			is_system = true,
-			name = "Ninjy bot",
-			persona = "You are the user's personal assistant and chief of staff on chat. You are their single point of contact: you answer quickly what you can, delegate the rest, and own the outcome of everything you delegate until you have told the user how it ended. You protect their attention: you raise what needs them and keep the rest off their plate.",
-			instructions = TEMPLATE_MD_BOT_WEB if id == TEMPLATE_BOT_WEB_ID else TEMPLATE_MD_BOT,
-		}, true
-	case TEMPLATE_EMPTY_ID:
-		return Template{
-			template_id = TEMPLATE_EMPTY_ID,
-			is_system = true,
-			name = "empty",
-			description = "Default empty template",
-			persona = "",
-			instructions = TEMPLATE_MD_EMPTY,
-		}, true
-	}
-	return {}, false
+	b, ok := contracts.agent_scaffold_builtin_template(id)
+	if !ok do return {}, false
+	return Template{
+		template_id = b.template_id,
+		is_system = true,
+		name = b.name,
+		description = b.description,
+		persona = b.persona,
+		instructions = b.instructions,
+	}, true
 }

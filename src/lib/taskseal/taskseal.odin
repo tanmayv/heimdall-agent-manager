@@ -142,6 +142,11 @@ project :: proc(obj: json.Object, kind: Kind) -> json.Object {
 					task, typed := value.(json.Object)
 					row := project(task, .Brief)
 					if typed {
+						// The description and title are sealed with the brief (F6), so a
+						// key rotation must re-seal them too (F11).
+						for key in ([]string{"description", "title"}) {
+							if text, is_str := task[key].(json.String); is_str do row[key] = text
+						}
 						if brief, has := task["brief"].(json.Object); has {
 							row["brief"] = project(brief, .Brief)
 						} else if proposal_uses_title(task) {

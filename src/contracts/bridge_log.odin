@@ -89,6 +89,10 @@ Bridge_Log_Code :: enum u8 {
 	// outside the current bin dir). stage = the decision (retired, or why it was
 	// kept), reason = why it is stale, agents = how many agents it still hosts.
 	pty_host_stale,
+	// agents (appended, F11): the Hub's copy of agent scaffolding (AGENTS.md
+	// template or a built-in skill, stage says which) differs from this bridge's
+	// compiled copy. The bridge used its own copy.
+	agent_scaffold_drift,
 }
 
 BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
@@ -129,6 +133,7 @@ BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
 	.internal                   = "internal",
 	.acp_runtime_unavailable    = "acp_runtime_unavailable",
 	.pty_host_stale             = "pty_host_stale",
+	.agent_scaffold_drift       = "agent_scaffold_drift",
 }
 
 // Field keys. Int-valued keys carry a JSON integer; symbol-valued keys carry a
@@ -200,6 +205,8 @@ Bridge_Log_Sym :: enum u8 {
 	liveness_unconfirmed,
 	// hub refusal (appended): start-begin refused with bridge_busy (no process answer)
 	bridge_busy,
+	// agent scaffolding drift (appended): which compiled copy the Hub's differed from
+	agents_template, skill,
 }
 
 BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
@@ -281,6 +288,8 @@ BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
 	.opencode         = "opencode",
 	.liveness_unconfirmed = "liveness_unconfirmed",
 	.bridge_busy      = "bridge_busy",
+	.agents_template  = "agents_template",
+	.skill            = "skill",
 }
 
 // Name -> enum lookups (linear over small tables; only the hub's validator and
@@ -410,6 +419,7 @@ BRIDGE_LOG_CODE_DEFAULT_CLASS :: [Bridge_Log_Code]Bridge_Error_Class{
 	.internal                   = .fatal,       // a bug: report, never loop on it
 	.acp_runtime_unavailable    = .retriable,   // re-probed on daemon restart, scan and backoff
 	.pty_host_stale             = .retriable,   // replaced once its agents drain
+	.agent_scaffold_drift       = .recoverable, // run the same release on Hub and bridge
 }
 
 bridge_error_class_name :: proc(class: Bridge_Error_Class) -> string {

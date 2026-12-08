@@ -9,7 +9,7 @@ import iface "odin_test:hub/repository/iface"
 
 // Skill_Doc is the compiled-in skill data (slug + SKILL.md contents) injected by
 // the app composition root. The repository layer must not import the service that
-// owns STATIC_SKILLS, so the root maps them into this repo-local shape and passes
+// owns contracts.AGENT_SCAFFOLD_SKILLS, so the root maps them into this repo-local shape and passes
 // them in. Skills are global (owner-independent), so no owner column is involved.
 Skill_Doc :: struct {
 	slug: string,
@@ -504,7 +504,7 @@ fts_emit_term :: proc(b: ^strings.Builder, q: string, start, end: int, wrote: ^b
 	wrote^ = true
 }
 
-// run_skill_search scans the compiled-in STATIC_SKILLS (slug + SKILL.md contents).
+// run_skill_search scans the compiled-in contracts.AGENT_SCAFFOLD_SKILLS (slug + SKILL.md contents).
 // Skills are GLOBAL: no owner filter and typed parent filters do NOT apply (a
 // skill has no task/chain/project/conversation containment), so they are matched
 // by q only. matched_field is "name" (slug) or "content"; the hit routes to the

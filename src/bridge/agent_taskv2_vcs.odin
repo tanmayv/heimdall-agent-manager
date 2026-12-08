@@ -22,6 +22,7 @@ package main
 //      repo, included so a repo-initialised run dir still works).
 
 import "core:fmt"
+import contracts "odin_test:contracts"
 import "core:mem"
 import "core:encoding/json"
 import domain "odin_test:hub/domain"
@@ -543,7 +544,6 @@ Bridge_Task_Md_Doc :: struct {
 	drop_handoff_summary:                                                         bool,
 	handoff_decisions, handoff_dead_ends, handoff_next_steps:                     []string,
 	findings_lines:                                                               []string,
-	rules:                                                                        []string,
 }
 
 bridge_taskv2_description_trailer :: proc(task_id: string) -> string {
@@ -681,14 +681,12 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 
 	fmt.sbprintf(&b, "\n## Why You Were Chosen\n`%s`\n", d.why)
 
+	// F11: the rules card is this bridge's compiled copy; the pack's
+	// protocol.rules (Hub text) is never rendered.
 	strings.write_string(&b, "\n## Protocol Rules\n")
-	if len(d.rules) > 0 {
-		for r in d.rules {
-			strings.write_string(&b, r)
-			strings.write_byte(&b, '\n')
-		}
-	} else {
-		strings.write_string(&b, "1. Inspect your durable claim with `ham-ctl lease next`. Active permits work; waiting retains this task and your claim. After submit or block, stay with this task while waiting; do not pull unrelated work.\n2. Choose and run checks appropriate to the change; report the commands and their outcomes in `ham-ctl lease submit --summary \"...\"` when done.\n3. `ham-ctl lease heartbeat` reports progress and acknowledges requirements revisions; no periodic renewal is required. The coordinator can use `lease <task-id> --instance <id>` and `lease transfer` to change ownership explicitly.\n")
+	for r in contracts.TASKV2_PROTOCOL_RULES {
+		strings.write_string(&b, r)
+		strings.write_byte(&b, '\n')
 	}
 	// Keep optional recall as a suffix so bootstrap can strip it on vault lock.
 	strings.write_string(&b, d.prior_work)
@@ -720,7 +718,6 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	}
 	where_obj, _ := jsonx.extract_raw_object(pack_json, "where_you_are", true, context.temp_allocator)
 	prev_obj, _ := jsonx.extract_raw_object(pack_json, "previous_attempt", true, context.temp_allocator)
-	proto_obj, _ := jsonx.extract_raw_object(pack_json, "protocol", true, context.temp_allocator)
 
 	lease_id := jsonx.extract_string(pack_json, "lease_id", jsonx.extract_string(lease_obj, "lease_id", "", true, context.temp_allocator), true, context.temp_allocator)
 	task_id := jsonx.extract_string(pack_json, "task_id", jsonx.extract_string(task_obj, "task_id", "", true, context.temp_allocator), true, context.temp_allocator)
@@ -965,9 +962,6 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		}
 	}
 
-	// Protocol Rules
-	rules := jsonx.extract_string_array(proto_obj, "rules", true, context.temp_allocator)
-
 	// When the brief has no goal, the goal line already shows the description;
 	// don't repeat it under its own heading.
 	if goal == description do description = ""
@@ -993,7 +987,6 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		handoff_summary = handoff_summary,
 		handoff_decisions = handoff_decisions[:], handoff_dead_ends = handoff_dead_ends[:], handoff_next_steps = handoff_next_steps[:],
 		findings_lines = findings_lines[:],
-		rules = rules[:],
 	}
 
 	rendered := bridge_taskv2_build_task_md(&doc)

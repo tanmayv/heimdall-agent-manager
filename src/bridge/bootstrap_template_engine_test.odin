@@ -419,13 +419,15 @@ bt_file_set_decrypts_vault_tokens :: proc(t: ^testing.T) {
 		switch f.kind {
 		case "AGENTS_MD":
 			seen_agents = true
-			testing.expect(t, strings.contains(f.content, "Project: My Project"), "template variable must be decrypted")
+			// F11: the compiled template renders {project_name} as "- Name: ...".
+			testing.expect(t, strings.contains(f.content, "- Name: My Project"), "template variable must be decrypted")
 		case "MEMORY_MD":
 			seen_mem = true
 			testing.expect(t, strings.contains(f.content, "### Memory Title\nType: fact\n\nMemory body"), "memory title/body must be decrypted")
 		case "SKILL":
+			// Built-in skills come from the compiled copies (F11); check the Hub's one.
+			if !strings.contains(f.relative_path, "/Secret-Skill/SKILL.md") do continue
 			seen_skill = true
-			testing.expect(t, strings.contains(f.relative_path, "/Secret-Skill/SKILL.md"), f.relative_path)
 			testing.expect_value(t, f.content, "# Skill body\n")
 		}
 	}

@@ -205,24 +205,6 @@ test_dynamic_skill_explicit_legacy_and_invalid :: proc(t: ^testing.T) {
 	body := "---\nname: authored\ndescription: |\n  An authored: description\n---\n\n# body\n"
 	blob := contracts.Dynamic_Skill_Blob{format = contracts.DYNAMIC_SKILL_FORMAT, memory_id = "mem_123", name = "mem-123", body = body}
 	raw, _ := json.marshal(blob, allocator = context.temp_allocator)
-	// Exercise the actual legacy response writer and default-skill fallback.
-	run_dir := fmt.tprintf("/tmp/ham-skillfix-legacy-%d", os.get_pid())
-	os.remove_all(run_dir)
-	defer os.remove_all(run_dir)
-	legacy_response, _ := json.marshal(struct{skills: []struct{name, content: string}}{
-		skills = {{name = "mem-123", content = string(raw)}},
-	}, allocator = context.temp_allocator)
-	paths := bridge_bootstrap_write_skills(run_dir, "codex", string(legacy_response))
-	testing.expect_value(t, len(paths), 1)
-	if len(paths) == 1 {
-		file, read_err := os.read_entire_file(fmt.tprintf("%s/%s", run_dir, paths[0]), context.temp_allocator)
-		testing.expect(t, read_err == nil)
-		testing.expect_value(t, string(file), body)
-	}
-	fallback, _ := json.marshal(struct{default_skill_name, default_skill_content: string}{"mem-123", string(raw)}, allocator = context.temp_allocator)
-	fallback_paths := bridge_bootstrap_write_skills(run_dir, "codex", string(fallback))
-	testing.expect_value(t, len(fallback_paths), 1)
-	if len(paths) == 1 && len(fallback_paths) == 1 do testing.expect_value(t, paths[0], fallback_paths[0])
 	name, rendered, ok := bridge_bootstrap_render_skill("mem-123", string(raw))
 	defer delete(name); defer delete(rendered)
 	testing.expect(t, ok)

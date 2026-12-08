@@ -34,8 +34,8 @@ ham-bridge vault reseal-task-prose --config /path/to/bridge.toml --apply
 The command defaults to dry run. It prints only the numbers of scanned rows,
 eligible rows, changed rows and conflicts. It reads owner-scoped pages of
 legacy prose, encrypts on the Bridge and submits only sealed replacements.
-It covers task briefs, handoff facets, stored proposal briefs and the scoped
-copies in task audit events. Re-sealing a handoff also refreshes its chain's
+It covers task briefs, handoff facets, stored proposal briefs, titles and
+descriptions, and the scoped copies in task audit events. Re-sealing a handoff also refreshes its chain's
 stored mechanical summary in the same transaction, preserving curated notes.
 Generated workflow and attention briefs are
 not rewritten, nor are native recovery briefs. It does not change task state, requirement revisions or
@@ -49,15 +49,32 @@ or manage database retention.
 
 ## What agents read
 
+The agent's scaffolding is compiled into the Bridge, not taken from the Hub: the
+AGENTS.md/CLAUDE.md template, the built-in role templates (persona and
+instructions), the built-in skills and the TASK.md Protocol Rules. The Bridge
+renders them from its own copies and fills in only per-agent values (project,
+memories, persona and instructions, task fields). A Hub that serves different
+scaffolding changes nothing the agent reads; the Bridge logs the difference.
+
 On a Bridge that belongs to a vault account, sealed content is what reaches the
 agent. Fields that only the account seals are withheld when they arrive
-unsealed: handoff prose, memory entries, memory skills and chat message bodies.
-The agent sees a fixed note in their place. Prose the Hub may legitimately
-write itself, or that older clients saved unsealed, is shown inside a fixed
-"unverified" block. This applies to task descriptions, brief goals and
-acceptance items, the chain summary, template persona and instructions, agent
-instructions and project details. Titles and other short values are shown as
-one plain line.
+unsealed: handoff prose, memory entries, memory skills, skills sent as plain
+Markdown, the persona and instructions of a user's own template, and chat
+message bodies. The agent sees a fixed note in their place. Prose the Hub may
+legitimately write itself, or that older clients saved unsealed, is shown inside
+a fixed "unverified" block. This applies to task descriptions, brief goals and
+acceptance items, the chain summary, agent instructions and project details.
+Titles and other short values are shown as one plain line.
+
+The same rules apply to what an agent reads through `ham-ctl`: `task show`,
+`task list`, `task comments` and `task fetch`, and bot `channel read` and
+`channel history`. Comments and inbound channel messages are shown in the
+unverified block, since the Hub legitimately stores them as plain text.
+Plan bodies are shown in the unverified block too, and review findings,
+questions and their options in the inline form. Handoff fields (summaries,
+decisions, dead ends and next steps) are withheld when unsealed. A field the
+Bridge does not recognise is shown as one line, so a newly added Hub field
+cannot start a new instruction line.
 
 The browser seals task titles and descriptions, agent instructions and template
 persona and instructions on save. While the vault is locked it refuses the save
