@@ -61,8 +61,11 @@ test_stopped_coordinator_wakes_once_for_live_approvals_without_consuming_verdict
 	env := make([dynamic]string, context.temp_allocator)
 	for entry in parent_env do if !strings.has_prefix(entry, CHILD_ENV + "=") do append(&env, entry)
 	append(&env, CHILD_ENV + "=1")
+	// Not os.args[0]: `odin test` (since dev-2026-09) passes a bare file name.
+	exe, exe_err := os.get_executable_path(context.temp_allocator)
+	if !testing.expect(t, exe_err == nil) do return
 	state, stdout, stderr, err := os.process_exec(
-		{command = {os.args[0], TEST_ARG}, env = env[:]}, context.temp_allocator)
+		{command = {exe, TEST_ARG}, env = env[:]}, context.temp_allocator)
 	testing.expectf(t, err == nil && state.exited && state.exit_code == 0,
 		"isolated approval fixture: %v (exit %d)\n%s\n%s", err, state.exit_code, stdout, stderr)
 }

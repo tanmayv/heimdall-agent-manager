@@ -23,6 +23,14 @@ on:
       - 'nix/nats-windows-pin.json'
       - 'nix/ham-embedding.nix'
       - 'tools/bridge_embedding/**'
+      - 'tools/pty_host/**'
+      - 'scripts/unix/**'
+      - 'scripts/ci/build-unix-binaries.sh'
+      - 'scripts/ci/install-nats-server.sh'
+      - 'scripts/ci/install-odin.sh'
+      - 'scripts/unix/darwin-clang.sh'
+      - 'ci/pins.json'
+      - 'nix/libcurl-pin.json'
       - '.github/workflows/bridge-lifecycle-e2e.yml'
   pull_request:
     paths:
@@ -39,6 +47,14 @@ on:
       - 'nix/nats-windows-pin.json'
       - 'nix/ham-embedding.nix'
       - 'tools/bridge_embedding/**'
+      - 'tools/pty_host/**'
+      - 'scripts/unix/**'
+      - 'scripts/ci/build-unix-binaries.sh'
+      - 'scripts/ci/install-nats-server.sh'
+      - 'scripts/ci/install-odin.sh'
+      - 'scripts/unix/darwin-clang.sh'
+      - 'ci/pins.json'
+      - 'nix/libcurl-pin.json'
       - '.github/workflows/bridge-lifecycle-e2e.yml'
   workflow_dispatch:
 permissions:
@@ -66,10 +82,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
+      - name: Cache the static libraries
+        uses: actions/cache@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: native-libs
+          key: native-libs-${{ runner.os == 'Linux' && format('linux-{0}', runner.arch == 'ARM64' && 'arm64' || 'amd64') || format('{0}-host-{1}', runner.os, runner.arch) }}-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -117,16 +134,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nats="$(nix build --inputs-from . nixpkgs#nats-server --print-out-paths --no-link)"
-          echo "HEIMDALL_E2E_NATS_BIN=$nats/bin/nats-server" >> "$GITHUB_ENV"
-          hub="$(nix build .#ham-hub --print-out-paths --no-link)"
-          bridge="$(nix build .#release-ham-bridge --print-out-paths --no-link)"
-          pty="$(nix build .#release-ham-pty-host --print-out-paths --no-link)"
-          embedding="$(nix build .#ham-embedding --print-out-paths --no-link)"
+          scripts/ci/install-nats-server.sh
+          # Static musl builds (Alpine) on Linux, as released; native on macOS.
+          bin="$RUNNER_TEMP/lifecycle-bin"
+          scripts/ci/build-unix-binaries.sh "$bin" ham-hub ham-bridge ham-pty-host ham-embedding
           bundle="$RUNNER_TEMP/lifecycle-bundle"
           mkdir -p "$bundle"
-          cp "$bridge/bin/ham-bridge" "$pty/bin/ham-pty-host" "$embedding"/bin/ham-embedding* "$bundle/"
-          echo "HEIMDALL_E2E_HUB_BIN=$hub/bin/ham-hub" >> "$GITHUB_ENV"
+          cp "$bin/ham-bridge" "$bin/ham-pty-host" "$bin"/ham-embedding* "$bundle/"
+          echo "HEIMDALL_E2E_HUB_BIN=$bin/ham-hub" >> "$GITHUB_ENV"
           echo "HEIMDALL_E2E_BRIDGE_BIN=$bundle/ham-bridge" >> "$GITHUB_ENV"
       - name: NATS fixture lifecycle
         run: node --test tests/e2e/nats_server_test.mjs

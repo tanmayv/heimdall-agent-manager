@@ -1,7 +1,8 @@
 name: Release scripts
 
 # Unit tests for the release pipeline's scripts: the signed manifest tool and
-# the immutable publish / promotion checks. These scripts run only inside the
+# the immutable publish / promotion checks; and the gate that keeps Nix out of
+# every workflow. These scripts run only inside the
 # release and promotion jobs, which are Linux (ubuntu-24.04) jobs, so Linux is
 # the only OS they need to be tested on.
 
@@ -16,7 +17,8 @@ on:
       - 'scripts/release/gh-retry.sh'
       - 'scripts/release/minisign/**'
       - 'tests/test_release_publish.py'
-      - '.github/workflows/release-scripts.yml'
+      - 'scripts/ci/check-no-nix-in-workflows.sh'
+      - '.github/workflows/**'
   pull_request:
     paths:
       - 'scripts/release/release-manifest.py'
@@ -27,7 +29,8 @@ on:
       - 'scripts/release/gh-retry.sh'
       - 'scripts/release/minisign/**'
       - 'tests/test_release_publish.py'
-      - '.github/workflows/release-scripts.yml'
+      - 'scripts/ci/check-no-nix-in-workflows.sh'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
@@ -45,7 +48,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq minisign shellcheck
       - name: shellcheck
-        run: shellcheck -x scripts/release/publish-release.sh scripts/release/publish-targets.sh scripts/release/check-promotion.sh scripts/release/gh-retry.sh
+        run: shellcheck -x scripts/release/publish-release.sh scripts/release/publish-targets.sh scripts/release/check-promotion.sh scripts/release/gh-retry.sh scripts/ci/check-no-nix-in-workflows.sh
+      # CI never uses Nix (the flake is for local development and deploys).
+      - name: No workflow uses Nix
+        run: |
+          scripts/ci/check-no-nix-in-workflows.sh --self-test
+          scripts/ci/check-no-nix-in-workflows.sh
       - name: Signed manifest tests
         run: python3 -I scripts/release/test_release_manifest.py -v
       - name: Publish and promotion tests

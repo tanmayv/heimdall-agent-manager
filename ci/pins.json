@@ -1,24 +1,64 @@
 {
-  "_comment": "Toolchain pins for the Nix-free CI jobs. The Odin tag must equal pkgs.odin's version at flake.lock's nixpkgs rev (scripts/ci/check-pins.sh), so CI tests with the compiler the flake builds releases with.",
+  "_comment": "Toolchain and library pins for the Nix-free CI jobs. Each version must equal the flake's (nixpkgs at flake.lock's rev): Odin = pkgs.odin, sqlite = pkgs.sqlite, rust = pkgs.rustc, nats_server = pkgs.nats-server, llama_cpp = nix/ham-embedding.nix's llamaSource. libcurl/zlib are pinned in nix/libcurl-pin.json and OpenSSL/nats.c in nix/nats-windows-pin.json, shared with the flake and the Windows builds. scripts/ci/check-pins.sh enforces all of it.",
   "odin": {
-    "tag": "dev-2026-07a",
+    "tag": "dev-2026-09",
+    "nix_src_hash": "sha256-wJm7J1DU9XxUGrh4AKqHtDJEzxSSVKqOVKWEhckl94Q=",
     "assets": {
       "linux-amd64": {
-        "file": "odin-linux-amd64-dev-2026-07a.tar.gz",
-        "sha256": "32a7678abc66f1af7353abb5b0b5da47d94b7e663f6d250df29bc9117e864c10"
+        "file": "odin-linux-amd64-dev-2026-09.tar.gz",
+        "sha256": "167c3e1d7056419dad2e04bb3bd98715b7ff286d4c125f3c5a5ee337c6254283"
       },
       "linux-arm64": {
-        "file": "odin-linux-arm64-dev-2026-07a.tar.gz",
-        "sha256": "5a1bf73c1b2bf8ed1838110f1cc5938049f3c5df733f725c53cbd532d8c6eaa6"
+        "file": "odin-linux-arm64-dev-2026-09.tar.gz",
+        "sha256": "c150c6f2d13668f3a1c4116ef96ea85c1ba1c9ededfd76081cd3c7d4ba92aa91"
       },
       "darwin-amd64": {
-        "file": "odin-macos-amd64-dev-2026-07a.tar.gz",
-        "sha256": "44e7e1e01a04d03584baca3aef4029efd579fbbe5f28ba5ae1106dd51a74e633"
+        "file": "odin-macos-amd64-dev-2026-09.tar.gz",
+        "sha256": "c1f6d6320218ec7e511093a87bdd599b72a8417a9d2a00de2c9691103562165b"
       },
       "darwin-arm64": {
-        "file": "odin-macos-arm64-dev-2026-07a.tar.gz",
-        "sha256": "40e9f5970bdce1938769a792ebda7ac39d3d10bfe703a721ac5b578bc8dd3458"
+        "file": "odin-macos-arm64-dev-2026-09.tar.gz",
+        "sha256": "3e6cbc1f247d8d14fe02c3151272d0a5b8d6d77acb7219f5b62914e4d95d97f7"
       }
     }
+  },
+  "sqlite": {
+    "version": "3.53.3",
+    "url": "https://sqlite.org/2026/sqlite-autoconf-3530300.tar.gz",
+    "sha256": "c917d7db16648ec95f714974ace5e5dcf46b7dc70e26600a0a102a3141125db0"
+  },
+  "rust": {
+    "version": "1.98.1"
+  },
+  "nats_server": {
+    "version": "2.14.7",
+    "assets": {
+      "linux-amd64": {
+        "file": "nats-server-v2.14.7-linux-amd64.tar.gz",
+        "sha256": "e5c20b1cb2c0566b54c544312e91e011f9e130c5c80f16a14f4cf28ef30b8be2"
+      },
+      "linux-arm64": {
+        "file": "nats-server-v2.14.7-linux-arm64.tar.gz",
+        "sha256": "50e0258a1b7290f3fe2e4f17506b74a90ffb1dd77867ae3a402eb0c9e2b0d40f"
+      },
+      "darwin-amd64": {
+        "file": "nats-server-v2.14.7-darwin-amd64.tar.gz",
+        "sha256": "c35bd7c1b84ee0b2de25f7aa0a9f1bb4834640ac8a93698a6b79f9d1de3cf5ff"
+      },
+      "darwin-arm64": {
+        "file": "nats-server-v2.14.7-darwin-arm64.tar.gz",
+        "sha256": "9fc225cddebc67438345ad988c5d6bfc6daad16a7609bcceaafa88bcab9b9001"
+      }
+    }
+  },
+  "llama_cpp": {
+    "tag": "b6620",
+    "rev": "b887d2f3413ac231e3cb5925260c39902af4a70c"
+  },
+  "ca_bundle": {
+    "_comment": "Mozilla's root store (curl.se extract) embedded in Linux binaries as the last-resort trust store (src/lib/httpc/ca.odin); the flake embeds nixpkgs cacert.",
+    "file": "cacert-2026-12-03.pem",
+    "url": "https://curl.se/ca/cacert-2026-12-03.pem",
+    "sha256": "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
   }
 }

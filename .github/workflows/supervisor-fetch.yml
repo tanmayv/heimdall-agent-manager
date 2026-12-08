@@ -74,8 +74,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # Same pin as release-local-binaries.yml (windows job). The Linux/macOS
-      # jobs use the flake's Odin via ci/pins.json, currently a different tag.
+      # Must equal ci/pins.json's Odin tag (scripts/ci/check-pins.sh).
       ODIN_TAG: dev-2026-09
       ODIN_ZIP_SHA256: 8ed8abd95b82e0af1eb7e86cb75f380fd8bde104947721817b35929f5fc19388
     steps:
