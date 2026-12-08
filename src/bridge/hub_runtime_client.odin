@@ -1929,7 +1929,7 @@ bridge_update_via_ham_bridge :: proc(target_version: string, allow_downgrade: bo
 		return "", fmt.tprintf("this bridge is not a ham-bridge profile install, so it cannot apply updates; reinstall it once with %s", BRIDGE_REINSTALL_HINT)
 	}
 	if !bridge_update_version_allowed(contracts.APP_VERSION, target_version, allow_downgrade) {
-		return "", fmt.tprintf("downgrade from %s to %s requires explicit confirmation (%s)", contracts.APP_VERSION, target_version, BRIDGE_REINSTALL_HINT)
+		return "", fmt.tprintf("downgrade from %s to %s requires your device's seal", contracts.APP_VERSION, target_version)
 	}
 	return name, ""
 }
@@ -1992,6 +1992,7 @@ bridge_hub_handle_uninstall_command :: proc(conn: ^ws.Connection, text: string) 
 bridge_hub_handle_update_command :: proc(conn: ^ws.Connection, text: string) {
 	fmt.println("bridge hub runtime command bridge_update")
 	command_id := extract_json_string(text, "command_id", "")
+	defer delete(command_id)
 	if cached, ok := bridge_runtime_cached_command(command_id); ok {
 		if conn != nil do _ = bridge_hub_send(conn, cached)
 		return
@@ -2006,10 +2007,15 @@ bridge_hub_handle_update_command :: proc(conn: ^ws.Connection, text: string) {
 	target_version := extract_json_string(text, "target_version", "")
 	download_url := extract_json_string(text, "download_url", "")
 	sha256 := extract_json_string(text, "sha256", "")
+	defer { delete(target_version); delete(download_url); delete(sha256) }
 	force := bridge_local_extract_json_bool(text, "force", false)
 	drain_timeout := extract_json_int(text, "drain_timeout_seconds", 60)
 
-	ok, detail := bridge_runtime_apply_update(conn, command_id, target_version, download_url, sha256, force, drain_timeout, extract_json_bool(text, "allow_downgrade", false))
+	// The frame's allow_downgrade is ignored: only the user's seal permits an older
+	// release, and then only the version it names.
+	version, allow_downgrade, refusal := bridge_update_authorize_from_frame(text, contracts.APP_VERSION, target_version)
+	ok, detail := false, refusal
+	if refusal == "" do ok, detail = bridge_runtime_apply_update(conn, command_id, version, download_url, sha256, force, drain_timeout, allow_downgrade)
 	if !ok {
 		fmt.println("bridge update failed:", detail)
 		fail_progress := bridge_update_progress_json(command_id, bridge_config.daemon_id, "failed", 0, detail)
@@ -2128,6 +2134,39 @@ bridge_update_pid_is_pty_host :: proc(pid: int) -> bool {
 bridge_update_staged_version_matches :: proc(output, expected: string) -> bool {
 	fields := strings.fields(output, context.temp_allocator)
 	return len(fields) >= 2 && contracts.release_version_clean(fields[1]) == contracts.release_version_clean(expected)
+}
+
+// BRIDGE_UPDATE_DOWNGRADE_KIND is the sealed_op kind that lets a bridge_update install
+// an older release than the running one. A Hub must not be able to roll a bridge back
+// to a genuinely signed but older release (undoing later security fixes), so the
+// downgrade and its exact version come from the user's device, bound to this bridge
+// and boot. Upgrades and reinstalls of the running version stay unsealed: F3's
+// signed-release check (release_verify.odin) is what guards them.
+BRIDGE_UPDATE_DOWNGRADE_KIND :: "bridge_update_downgrade"
+
+// bridge_update_authorize_from_frame opens the frame's seal (only when target_version
+// is older than current) against this bridge's live keyring.
+bridge_update_authorize_from_frame :: proc(text, current, target_version: string) -> (version: string, allow_downgrade: bool, refusal: string) {
+	if contracts.release_version_compare(target_version, current) >= 0 do return target_version, false, ""
+	params, _, why := bridge_sealed_op_from_frame(text, BRIDGE_UPDATE_DOWNGRADE_KIND, bridge_config.daemon_id)
+	return bridge_update_authorize(params, why, current, target_version)
+}
+
+// bridge_update_authorize decides which version a bridge_update may install.
+// An upgrade (or the running version) needs no seal. A downgrade needs opened seal
+// params naming target_version (v prefix and build metadata immaterial); the
+// returned version is the sealed one. why is the seal's refusal, if any.
+bridge_update_authorize :: proc(params: json.Object, why, current, target_version: string) -> (version: string, allow_downgrade: bool, refusal: string) {
+	if contracts.release_version_compare(target_version, current) >= 0 do return target_version, false, ""
+	sealed_version, has_version := sealed_text(params, "target_version")
+	if params == nil || !has_version || strings.trim_space(sealed_version) == "" {
+		reason := why if why != "" else SEALED_MALFORMED
+		return "", false, fmt.tprintf("downgrade from %s to %s refused: %s", current, target_version, reason)
+	}
+	if contracts.release_version_clean(sealed_version) != contracts.release_version_clean(target_version) {
+		return "", false, fmt.tprintf("downgrade from %s to %s refused: unauthorized: your device sealed a downgrade to %s", current, target_version, sealed_version)
+	}
+	return sealed_version, true, ""
 }
 
 bridge_update_version_allowed :: proc(current, target: string, allow_downgrade: bool) -> bool {

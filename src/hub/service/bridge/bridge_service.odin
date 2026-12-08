@@ -1011,7 +1011,9 @@ send_lsp_stop :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, br
 	return true, domain.Domain_Error{}
 }
 
-bridge_update_command_json :: proc(cmd_id, target_version, download_url, sha256: string, force: bool, drain_timeout_seconds: int, allow_downgrade: bool = false) -> string {
+// sealed_op (a downgrade only) is the user's device seal of kind bridge_update_downgrade
+// naming target_version; the bridge refuses an older release without it.
+bridge_update_command_json :: proc(cmd_id, target_version, download_url, sha256: string, force: bool, drain_timeout_seconds: int, allow_downgrade: bool = false, sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"bridge_update\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
@@ -1027,6 +1029,13 @@ bridge_update_command_json :: proc(cmd_id, target_version, download_url, sha256:
 	strings.write_string(&b, "true" if allow_downgrade else "false")
 	strings.write_string(&b, ",\"drain_timeout_seconds\":")
 	strings.write_string(&b, fmt.tprintf("%d", drain_timeout_seconds))
+	if sealed_op != "" {
+		strings.write_string(&b, ",\"")
+		strings.write_string(&b, contracts.SEALED_OP_FIELD)
+		strings.write_string(&b, "\":\"")
+		contracts.write_json_string(&b, sealed_op)
+		strings.write_string(&b, "\"")
+	}
 	strings.write_string(&b, "}")
 	return strings.to_string(b)
 }
@@ -1041,6 +1050,7 @@ send_bridge_update :: proc(
 	sink_override: project_service.Bridge_Command_Sink = {},
 	update_extensions: bool = false,
 	allow_downgrade: bool = false,
+	sealed_op: string = "",
 ) -> (
 	string,
 	bool,
@@ -1067,8 +1077,10 @@ send_bridge_update :: proc(
 
 	info, selected := resolve_bridge_selected_update(service.catalog, bridge, target_version)
 	if !selected do return "", false, domain.domain_error(.Validation_Failed, "update catalog changed; refresh bridge update information and retry")
-	if contracts.release_version_compare(info.latest_version, bridge.version) < 0 && !allow_downgrade {
-		return "", false, domain.domain_error(.Validation_Failed, "downgrade requires explicit confirmation (allow_downgrade=true)")
+	if contracts.release_version_compare(info.latest_version, bridge.version) < 0 {
+		if !allow_downgrade do return "", false, domain.domain_error(.Validation_Failed, "downgrade requires explicit confirmation (allow_downgrade=true)")
+		// The bridge opens and checks the seal; the Hub only refuses an obvious miss early.
+		if sealed_op == "" || !contracts.sealed_op_relayable(sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "downgrade must be sealed by your unlocked device (sealed_op)")
 	}
 	if !info.artifact_available {
 		return "", false, domain.domain_error(
@@ -1130,6 +1142,7 @@ send_bridge_update :: proc(
 		force,
 		drain_timeout_seconds,
 		allow_downgrade,
+		sealed_op,
 	)
 	defer delete(cmd_json)
 

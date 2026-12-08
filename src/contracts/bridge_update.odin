@@ -5,7 +5,8 @@ import "core:strings"
 // GET /bridges[].update_choices. Versions are exact release tags; only newer
 // prereleases and the latest stable release are offered. Missing bundles stay
 // visible but disabled. POST /bridges/{id}/update requires allow_downgrade=true
-// for an older target, independently of the force/drain policy.
+// and the device's sealed_op (kind bridge_update_downgrade) for an older target,
+// independently of the force/drain policy.
 Bridge_Update_Choice :: struct {
 	version: string,
 	prerelease: bool,

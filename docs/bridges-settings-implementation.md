@@ -2,7 +2,7 @@
 
 Settings › Bridges is the one home for a machine. The list shows one card per bridge (name, hostname, detected provider logos, one status word). A bridge page (`#/settings/bridges?bridge=<id>`; old `/settings/providers/<id>` links land here) has:
 
-- **Version:** `BridgeUpdatePanel`, the same component the setup wizard's machine step uses. Update starts in place (agents finish their turn first, extensions update too); progress shows the Review → Update → Result rail; a failure offers Retry and Cancel. "Other versions" picks a specific release, and a downgrade needs its own confirmation.
+- **Version:** `BridgeUpdatePanel`, the same component the setup wizard's machine step uses. Update starts in place (agents finish their turn first, extensions update too); progress shows the Review → Update → Result rail; a failure offers Retry and Cancel. "Other versions" picks a specific release, and a downgrade needs its own confirmation and is sealed on this device (the bridge installs only the sealed version).
 - **Providers:** the bridge's provider profiles and runtime settings (`ProviderProfilesSurface`).
 - **Access:** Send vault key, always offered.
 - **Diagnostics** (collapsed): machine facts, catalog notes, automatic updates, the telemetry override, semantic search and recent errors.

@@ -170,7 +170,12 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 	case "launch_agent", "start_agent", "launch_provider_test", "wake_agent":
 		return .Exempt, "residual risk: Hub chooses which agent runs and its permission mode; program and argv are pinned (F4)"
 	case "bridge_update":
-		return .Exempt, "signed release required (F3); residual risk: Hub-chosen downgrade to an older signed release"
+		// Upgrades only; an older release needs the bridge_update_downgrade seal below.
+		return .Exempt, "F3: signed release required; residual risk: the Hub chooses when to upgrade"
+	case BRIDGE_UPDATE_DOWNGRADE_KIND:
+		// Not a frame type: the seal kind a bridge_update to an older release must carry
+		// (bridge_update_authorize in hub_runtime_client.odin).
+		return .Sealed, "sealed_op: downgrade to the sealed version"
 	case "work_delivery_git", "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
 	case "set_telemetry":

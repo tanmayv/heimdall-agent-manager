@@ -3414,6 +3414,11 @@ bridge_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if !valid do return respond_error(domain.domain_error(.Validation_Failed, "allow_downgrade must be a JSON boolean"), req.request_id)
 		allow_downgrade = value
 	}
+	// A downgrade carries the user's device seal; the Hub relays it unread.
+	sealed_op := jsonx.extract_string(req.body, contracts.SEALED_OP_FIELD, top_level_only = true, allocator = context.temp_allocator)
+	if sealed_op != "" && !contracts.sealed_op_relayable(sealed_op) {
+		return respond_error(domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token"), req.request_id)
+	}
 	force := json_bool_value(req.body, "force")
 	drain_timeout := json_int(req.body, "drain_timeout_seconds", 60)
 	target_version_raw := json_string(req.body, "target_version")
@@ -3444,6 +3449,7 @@ bridge_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		drain_timeout,
 		update_extensions = update_extensions,
 		allow_downgrade = allow_downgrade,
+		sealed_op = sealed_op,
 	)
 	if !send_ok {
 		if send_err.code == .Bridge_Offline || send_err.code == .Unprocessable_Entity {

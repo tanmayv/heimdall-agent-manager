@@ -532,6 +532,12 @@ export const bridgeSupportApi = heimdallApi.injectEndpoints({
           if (targetVersion !== undefined) body.target_version = targetVersion;
           if (force !== undefined) body.force = force;
           if (allowDowngrade !== undefined) body.allow_downgrade = allowDowngrade;
+          // The bridge installs an older release only from this device's seal, and only
+          // the version sealed here (a Hub cannot roll it back on its own).
+          if (allowDowngrade) {
+            if (!targetVersion) throw new Error('Pick the version to downgrade to.');
+            body.sealed_op = await sealBridgeOp(bridgeId, 'bridge_update_downgrade', bridgeId, { target_version: targetVersion });
+          }
           if (updateExtensions !== undefined) body.update_extensions = updateExtensions;
           if (drainTimeoutSeconds !== undefined) body.drain_timeout_seconds = drainTimeoutSeconds;
           const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/update`, 'POST', body);

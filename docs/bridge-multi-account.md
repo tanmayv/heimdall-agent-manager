@@ -142,7 +142,11 @@ paginated release lists. A failed refresh keeps the last complete list. Before
 metadata is loaded, the manifest/operator target remains the fallback.
 
 The request carries the exact selected `target_version`; older targets require
-`allow_downgrade: true`, independently of force/drain settings. The Hub resolves
+`allow_downgrade: true`, independently of force/drain settings, and a `sealed_op`
+of kind `bridge_update_downgrade` that the user's unlocked device seals for this
+bridge with `params.target_version`. The Hub relays the seal; the bridge refuses
+an older release without a valid seal for exactly that version, before anything
+is downloaded or staged. Upgrades need no seal. The Hub resolves
 that release's SHA-256 digest before dispatch. The bridge verifies the downloaded
 bundle and checks its reported version before stopping agents, then uses the
 existing `ham-bridge update --bundle` transaction and health-checked rollback.

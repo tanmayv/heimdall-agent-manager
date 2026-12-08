@@ -205,6 +205,7 @@ test_hub_command_authority_covers_every_command :: proc(t: ^testing.T) {
 		"lsp_start", "fs_delete", "fs_move", "fs_create_file", "fs_make_dir", "fs_write_file", "fs_batch_write",
 		"vcs_commit", "vcs_revert", "vcs_stage", "vcs_unstage", "vcs_save_file", "vcs_push", "vcs_pull", "vcs_upload", "vcs_sync",
 		"shell_set_port", "browser_config", "bridge_uninstall", "permission_decision",
+		BRIDGE_UPDATE_DOWNGRADE_KIND, // R1: a bridge_update to an older release
 	}) {
 		authority, _ := bridge_command_authority(required)
 		testing.expectf(t, authority == .Sealed, "%q must be sealed", required)
@@ -495,4 +496,97 @@ test_sealed_op_every_sealed_command_refuses_an_unsealed_frame :: proc(t: ^testin
 		testing.expectf(t, strings.contains(reply, "must be sealed"), "%s: an unsealed frame must be refused for the missing seal, got %q", command, reply)
 	}
 	testing.expect(t, !os.exists(fmt.tprintf("/tmp/%s", missing)), "no unsealed command touched the file system")
+}
+
+// ---- bridge_update downgrade (R1) -----------------------------------------
+
+@(private = "file")
+sealed_read_all :: proc(fd: posix.FD) -> string {
+	out := strings.builder_make(context.temp_allocator)
+	buf: [8192]byte
+	for {
+		pfd := posix.pollfd{fd = fd, events = {.IN}}
+		if posix.poll(&pfd, 1, 0) <= 0 do break
+		n := posix.read(fd, &buf[0], len(buf))
+		if n <= 0 do break
+		strings.write_string(&out, string(buf[:n]))
+	}
+	return strings.to_string(out)
+}
+
+@(private = "file")
+sealed_downgrade_frame :: proc(target: string, sealed := "", command_id := "c_dg") -> string {
+	seal := fmt.tprintf(`,"sealed_op":%q`, sealed) if sealed != "" else ""
+	return fmt.tprintf(`{{"type":"bridge_update","command_id":%q,"target_version":%q,"download_url":"https://example.invalid/b.tar.gz","sha256":"%s","force":true,"allow_downgrade":true,"drain_timeout_seconds":0%s}}`, command_id, target, strings.repeat("a", 64, context.temp_allocator), seal)
+}
+
+// A Hub cannot roll a bridge back to an older signed release: the downgrade and its
+// version come from the user's seal. Upgrades need none.
+@(test)
+test_sealed_op_bridge_update_downgrade_needs_a_seal_for_that_version :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	CURRENT :: "0.5.150"
+
+	// Unsealed, even with the frame's allow_downgrade=true: refused.
+	version, allowed, refusal := bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.140"), CURRENT, "v0.5.140")
+	testing.expectf(t, !allowed && version == "" && strings.contains(refusal, "must be sealed"), "an unsealed downgrade is refused, got %v %q %q", allowed, version, refusal)
+
+	// Sealed by the device to exactly this version: allowed, and the version is the sealed one.
+	sealed := sealed_test_seal(sealed_test_doc(BRIDGE_UPDATE_DOWNGRADE_KIND, SEALED_TEST_BRIDGE, `{"target_version":"0.5.140"}`))
+	version, allowed, refusal = bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.140", sealed), CURRENT, "v0.5.140")
+	testing.expectf(t, allowed && refusal == "" && version == "0.5.140", "a sealed downgrade installs the sealed version, got %v %q %q", allowed, version, refusal)
+
+	// The Hub swaps the version behind a valid seal: refused.
+	sealed = sealed_test_seal(sealed_test_doc(BRIDGE_UPDATE_DOWNGRADE_KIND, SEALED_TEST_BRIDGE, `{"target_version":"0.5.140"}`))
+	version, allowed, refusal = bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.100", sealed), CURRENT, "v0.5.100")
+	testing.expectf(t, !allowed && strings.contains(refusal, "sealed a downgrade to 0.5.140"), "a version swapped behind the seal is refused, got %v %q", allowed, refusal)
+
+	// A seal without a version, for another operation, or for another bridge: refused.
+	for doc in ([]string{
+		sealed_test_doc(BRIDGE_UPDATE_DOWNGRADE_KIND, SEALED_TEST_BRIDGE, `{}`),
+		sealed_test_doc("bridge_uninstall", SEALED_TEST_BRIDGE, `{"target_version":"0.5.140"}`),
+		sealed_test_doc(BRIDGE_UPDATE_DOWNGRADE_KIND, SEALED_TEST_BRIDGE, `{"target_version":"0.5.140"}`, bridge_id = "brg_other"),
+	}) {
+		version, allowed, refusal = bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.140", sealed_test_seal(doc)), CURRENT, "v0.5.140")
+		testing.expectf(t, !allowed && refusal != "", "a mismatched seal is refused, got %v %q for %s", allowed, refusal, doc)
+	}
+	// A replayed seal (same nonce) is refused.
+	once := sealed_test_seal(sealed_test_doc(BRIDGE_UPDATE_DOWNGRADE_KIND, SEALED_TEST_BRIDGE, `{"target_version":"0.5.140"}`))
+	_, allowed, _ = bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.140", once), CURRENT, "v0.5.140")
+	testing.expect(t, allowed, "first use of a seal is accepted")
+	_, allowed, refusal = bridge_update_authorize_from_frame(sealed_downgrade_frame("v0.5.140", once), CURRENT, "v0.5.140")
+	testing.expectf(t, !allowed && refusal != "", "a replayed seal is refused, got %q", refusal)
+
+	// Upgrades and a reinstall of the running version need no seal (F3 checks them).
+	for target in ([]string{"v0.5.151", "0.5.150", "v0.6.0"}) {
+		version, allowed, refusal = bridge_update_authorize_from_frame(sealed_downgrade_frame(target), CURRENT, target)
+		testing.expectf(t, refusal == "" && !allowed && version == target, "upgrade to %s is unaffected, got %v %q %q", target, allowed, version, refusal)
+	}
+}
+
+// Through the real handler: an unsealed downgrade fails before anything is staged.
+@(test)
+test_sealed_op_bridge_update_unsealed_downgrade_stages_nothing :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	data_dir := fmt.tprintf("/tmp/ham_sealed_dg_%s", sealed_test_nonce()[:8])
+	defer os.remove_all(data_dir)
+	prev_data := bridge_config.data_dir
+	bridge_config.data_dir = data_dir
+	defer bridge_config.data_dir = prev_data
+
+	conn, read_fd, ok := sealed_fake_ws()
+	testing.expect(t, ok, "fake ws connection created")
+	if !ok do return
+	defer posix.close(read_fd)
+	defer posix.close(posix.FD(conn.socket))
+	bridge_hub_handle_update_command(&conn, sealed_downgrade_frame("v0.0.1", command_id = fmt.tprintf("cmd_dg_%s", sealed_test_nonce()[:8])))
+	reply := sealed_read_all(read_fd)
+	testing.expectf(t, strings.contains(reply, `"failed"`) && strings.contains(reply, "must be sealed"), "an unsealed downgrade fails for the missing seal, got %q", reply)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/updates", data_dir)), "nothing is staged")
 }

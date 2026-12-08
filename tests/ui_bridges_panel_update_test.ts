@@ -54,8 +54,10 @@ test('version selector sends the exact prerelease and requires renewed consent f
     version: '0.5.67', latest_version: '0.5.60', update_choices: choices };
   const previousFetch = globalThis.fetch;
   const updates: any[] = [];
+  const key: any = await keyringFromHex('00112233445566778899aabbccddeeff'.repeat(2));
   globalThis.fetch = (async (input: any, init: any = {}) => {
     const path = new URL(String(input), 'https://hub.example.test').pathname;
+    if (path.endsWith('/public-key')) return Response.json({ data: { unseal_boot_id: '0a1b2c3d4e5f60718293a4b5c6d7e8f9' } });
     if (path.endsWith('/update') && init.method === 'POST') {
       updates.push(JSON.parse(init.body));
       return Response.json({ data: { status: 'dispatched' } });
@@ -108,12 +110,30 @@ test('version selector sends the exact prerelease and requires renewed consent f
     await choose('v0.5.60');
     assert.equal((query('settings-bridge-downgrade-confirm') as HTMLInputElement).checked, false, 'changing targets clears consent');
     await click('settings-bridge-downgrade-confirm');
+    // A locked device cannot seal the downgrade: nothing is sent.
     await click('settings-bridge-update-btn-bridge-online');
-    assert.deepEqual(updates[1], { target_version: 'v0.5.60', force: false, allow_downgrade: true, update_extensions: true, drain_timeout_seconds: 60 });
+    assert.equal(updates.length, 1, 'a locked device sends no unsealed downgrade');
+    assert.match(query('settings-bridge-update-bridge-online').textContent || '', /Unlock this device/);
+    setActiveVaultKey(key);
+    await click('settings-bridge-update-bridge-online-dismiss');
+    await click('settings-bridge-update-btn-bridge-online');
+    // Sealing is asynchronous (WebCrypto): wait for the request.
+    for (let i = 0; i < 100 && updates.length < 2; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
+    const { sealed_op, ...downgrade } = updates[1];
+    assert.deepEqual(downgrade, { target_version: 'v0.5.60', force: false, allow_downgrade: true, update_extensions: true, drain_timeout_seconds: 60 });
+    // The bridge installs only the version sealed here, for this bridge.
+    const doc = JSON.parse(await decryptVaultCommand(sealed_op, key));
+    assert.equal(doc.kind, 'bridge_update_downgrade');
+    assert.equal(doc.bridge_id, 'bridge-online');
+    assert.equal(doc.session_id, 'bridge-online');
+    assert.deepEqual(doc.params, { target_version: 'v0.5.60' });
     await click('settings-bridge-update-versions-bridge-online');
     await choose('v0.5.60');
     assert.equal((query('settings-bridge-downgrade-confirm') as HTMLInputElement).checked, false, 'reopening clears consent');
   } finally {
+    setActiveVaultKey(null);
     await act(async () => root.unmount());
     store.dispatch(heimdallApi.util.resetApiState());
     globalThis.fetch = previousFetch;

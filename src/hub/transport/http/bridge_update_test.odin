@@ -56,6 +56,9 @@ test_bridge_update_choices_wire_passthrough_and_explicit_downgrade :: proc(t: ^t
         `{"target_version":"v0.5.60","allow_downgrade":"true"}`,
         `{"target_version":"v0.5.60","allow_downgrade":null}`,
         `{"target_version":"v0.5.59","allow_downgrade":true}`,
+        // R1: a downgrade must carry the user's device seal; the bridge checks it.
+        `{"target_version":"v0.5.60","allow_downgrade":true}`,
+        `{"target_version":"v0.5.60","allow_downgrade":true,"sealed_op":"not a token"}`,
     }) {
         req.body = body
         resp := bridge_update_handler(&f.bh, req)
@@ -66,6 +69,7 @@ test_bridge_update_choices_wire_passthrough_and_explicit_downgrade :: proc(t: ^t
     resp := bridge_update_handler(&f.bh, req)
     testing.expect_value(t, resp.status, 202)
     testing.expect(t, f.sink_rec.sent)
+    testing.expect(t, !strings.contains(f.sink_rec.last_cmd.body_json, `"sealed_op"`), "an upgrade needs no seal")
     testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"target_version":"v0.5.70"`))
     testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, "/v0.5.70/heimdall-local-linux-amd64-v0.5.70.tar.gz"))
     testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`))
@@ -73,11 +77,12 @@ test_bridge_update_choices_wire_passthrough_and_explicit_downgrade :: proc(t: ^t
     delete(f.sink_rec.last_cmd.command_id)
     delete(f.sink_rec.last_cmd.body_json)
     f.sink_rec = {}
-    req.body = `{"target_version":"v0.5.60","allow_downgrade":true}`
+    req.body = `{"target_version":"v0.5.60","allow_downgrade":true,"sealed_op":"vault:v2:00aa:e1:c2VhbGVk"}`
     resp = bridge_update_handler(&f.bh, req)
     testing.expect_value(t, resp.status, 202)
     testing.expect(t, f.sink_rec.sent)
     testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"allow_downgrade":true`))
+    testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"sealed_op":"vault:v2:00aa:e1:c2VhbGVk"`), "the seal is relayed unchanged")
     testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, "/v0.5.60/heimdall-local-linux-amd64-v0.5.60.tar.gz"))
 }
 
