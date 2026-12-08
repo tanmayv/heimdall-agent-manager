@@ -141,7 +141,9 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
   }
 
   const title = selected ? nameOf(selected) : selectedId || 'Bridges';
-  const description = selected ? 'Version, providers and access for this bridge.'
+  // The page header names the bridge once; the line under it is its status (and its
+  // hostname when that differs from the name).
+  const description = selected ? [bridgeStatus(selected).label, hostOf(selected) !== nameOf(selected) ? hostOf(selected) : ''].filter(Boolean).join(' · ')
     : selectedId ? 'This bridge is no longer available.'
     : 'The machines that run your agents.';
   useLayoutEffect(() => { onHeadingChange?.({ title, description, breadcrumb: selectedId ? 'Settings / Bridges' : '', focusKey: selectedId || 'overview' }); },
@@ -188,7 +190,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
 
   const detail = (bridge: Bridge) => {
     const id = idOf(bridge);
-    const status = bridgeStatus(bridge);
     const online = bridgeOnline(bridge);
     const local = id === localBridgeId;
     const telemetry = (bridge.telemetry_enabled || 'inherit') as 'inherit' | 'enabled' | 'disabled';
@@ -200,27 +201,11 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
     ].filter(Boolean);
     return (
       <div key={id} data-debug-id={`settings-bridge-row-${id}`} className="min-w-0 space-y-8">
-        <header className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            {renaming ? <>
-              <Input data-debug-id={`settings-bridge-rename-input-${id}`} value={renameValue} onChange={setRenameValue} size="sm" className="min-w-0 flex-1" autoFocus aria-label="Bridge name" />
-              <Button variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} onClick={() => void saveRename(id)}>Save</Button>
-              <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-rename-cancel-${id}`} onClick={() => setRenaming(false)}>Cancel</Button>
-            </> : <>
-              <Text as="h2" role="heading" className="min-w-0 truncate">{nameOf(bridge)}</Text>
-              <StatusPill data-debug-id={`settings-bridge-status-${id}`} tone={status.tone}>{status.label}</StatusPill>
-            </>}
-          </div>
-          <Text role="code-sm" tone="muted">{hostOf(bridge)}</Text>
-          {bridge.plan_disabled_at ? <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="text-sm text-accent underline">Upgrade your plan to enable it</a> : null}
-        </header>
+        {bridge.plan_disabled_at ? <Alert tone="warning">This bridge is over your plan's limit. <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="underline">Upgrade your plan to enable it</a></Alert> : null}
 
         <BridgeUpdateSection key={id} bridge={bridge} id={id} ready={bridgeReady(bridge)} />
 
-        <section className="space-y-3" aria-labelledby={`bridge-providers-${id}`}>
-          <Text as="h2" role="heading" id={`bridge-providers-${id}`}>Providers</Text>
-          <ProviderProfilesSurface key={id} bridge={bridge} />
-        </section>
+        <ProviderProfilesSurface key={id} bridge={bridge} />
 
         <section className="space-y-3" aria-labelledby={`bridge-access-${id}`}>
           <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
@@ -257,6 +242,12 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
               <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-uninstall-cancel-${id}`} onClick={() => setConfirmRemove(false)}>Cancel</Button>
             </div>
           </Alert>
+        ) : renaming ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Input data-debug-id={`settings-bridge-rename-input-${id}`} value={renameValue} onChange={setRenameValue} size="sm" className="min-w-0 max-w-xs flex-1" autoFocus aria-label="Bridge name" />
+            <Button variant="primary" size="sm" data-debug-id={`settings-bridge-rename-save-${id}`} onClick={() => void saveRename(id)}>Save</Button>
+            <Button variant="ghost" size="sm" data-debug-id={`settings-bridge-rename-cancel-${id}`} onClick={() => setRenaming(false)}>Cancel</Button>
+          </div>
         ) : (
           <div className="flex flex-wrap gap-2">
             <Button variant="secondary" size="sm" data-debug-id={`settings-bridge-rename-btn-${id}`} onClick={() => { setRenaming(true); setRenameValue(bridge.label || ''); }}>Rename</Button>

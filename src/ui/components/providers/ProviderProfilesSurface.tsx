@@ -1,13 +1,15 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Badge, Button, Panel, Spinner, StatusPill, Text } from '@ui';
+import { Alert, Button, Icon, IconButton, Panel, Spinner, Text, Toggle } from '@ui';
 import { heimdallApi } from '../../api/heimdallApi';
 import { apiErrorText, cookieMutation } from '../../api/cookieFetch';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { encryptVaultText } from '../../utils/vaultCrypto';
 import { providerSetupApi, type BridgeProviderStatus, type ProviderSetupResponse } from './providerSetupApi';
 import { GENERIC_PROFILE_FIELDS, type ProfileConfigDir, type ProfileFields } from '../../api/endpoints/bridgeSupport';
-import ProviderRuntimeControl from './ProviderRuntimeControl';
+import ProviderRuntimeControl, { ProfileRuntimeSelect } from './ProviderRuntimeControl';
+import ProviderIcon from './ProviderIcon';
+import { offersAcpRuntime } from '../../api/runtimeTransport';
 import {
   configDirectoryMode,
   generateConfigDirectory,
@@ -51,6 +53,7 @@ export function ProfileRuntimeEditor({
   onChange,
   disabled = false,
   onValidationChange,
+  advancedExtra,
 }: {
   profile: ProviderProfile;
   /** Hub-declared config directory for profile.provider (row.profile_config_dir); null hides it. */
@@ -63,6 +66,8 @@ export function ProfileRuntimeEditor({
   onChange: (p: ProviderProfile) => void;
   disabled?: boolean;
   onValidationChange?: (error: string) => void;
+  /** More rows for the Advanced section (the profile page adds identity and context windows). */
+  advancedExtra?: ReactNode;
 }) {
   const profileFields = declaredFields || GENERIC_PROFILE_FIELDS;
   const olderHub = declaredFields === null;
@@ -77,10 +82,11 @@ export function ProfileRuntimeEditor({
     // A secret field is the profile's one bridge-stored secret, api_key
     // (profile_config_env_field on the bridge).
     secret = false,
+    placeholder = '',
   ) => (
-    <label className="block space-y-1">
-      <span className="text-sm font-medium">{label}</span>
+    <SettingRow label={label} help={help} htmlFor={'profile-config-' + key}>
       <input
+        id={'profile-config-' + key}
         className={runtimeFieldClass}
         data-debug-id={'profile-config-' + key}
         type={secret ? 'password' : 'text'}
@@ -90,7 +96,7 @@ export function ProfileRuntimeEditor({
         placeholder={
           secret && profile.config.api_key_redacted
             ? 'Stored secret, enter a new value to replace'
-            : undefined
+            : placeholder || undefined
         }
         onChange={(e) => {
           if (secret)
@@ -105,12 +111,12 @@ export function ProfileRuntimeEditor({
           else config(key, e.target.value);
         }}
       />
-      <span className="block text-xs text-muted">{help}</span>
       {secret && profile.config.api_key_redacted ? (
-        <button
-          type="button"
+        <Button
+          size="sm"
+          variant="ghost"
           disabled={disabled}
-          className="text-xs text-danger"
+          className="text-danger"
           data-debug-id="profile-api-key-clear"
           onClick={() =>
             onChange({
@@ -120,9 +126,9 @@ export function ProfileRuntimeEditor({
           }
         >
           Clear stored secret
-        </button>
+        </Button>
       ) : null}
-    </label>
+    </SettingRow>
   );
   const [directoryMode, setDirectoryMode] = useState(() =>
     configDirectoryMode(profile.config.config_dir),
@@ -162,242 +168,176 @@ export function ProfileRuntimeEditor({
       ...profile,
       environment: profile.environment.map((e, i) => (i === index ? { ...e, ...patch } : e)),
     });
+  const advancedRows = [
+    configDir?.field === 'home_path' ? row('home_path', 'Home directory', setsEnv('Leave blank to inherit.')) : null,
+    profileFields.shadow_home ? row('shadow_home_path', 'Shadow home', 'Optional private overlay with its own sign-in and state.') : null,
+  ];
   return (
-    <fieldset disabled={disabled} className="min-w-0 space-y-6">
-      <section className="space-y-3">
-        <Text as="h2" role="heading">Runtime</Text>
-        {row('binary_path', 'Binary', 'Optional executable name or absolute path on this bridge.')}
-        {ownsConfigDir ? (
-          <div className="space-y-2">
-            <label className="block space-y-1">
-              <span className="text-sm font-medium">Config directory</span>
-              <select
-                className={runtimeFieldClass}
-                data-debug-id="profile-config-dir-mode"
-                value={directoryMode}
-                onChange={(e) => changeDirectoryMode(e.target.value as ConfigDirectoryMode)}
-              >
-                <option data-debug-id="profile-config-dir-mode-inherit" value="inherit">
-                  Inherit
-                </option>
-                <option data-debug-id="profile-config-dir-mode-random" value="random">
-                  Random
-                </option>
-                <option data-debug-id="profile-config-dir-mode-custom" value="custom">
-                  Custom
-                </option>
-              </select>
-            </label>
-            {directoryMode !== 'inherit' ? (
-              <label className="block space-y-1">
-                <span className="text-xs text-muted">
-                  {directoryMode === 'random'
-                    ? 'Directory on bridge'
-                    : 'Custom directory on bridge'}
-                </span>
-                <input
-                  className={runtimeFieldClass}
-                  data-debug-id="profile-config-config_dir"
-                  autoComplete="off"
-                  readOnly={directoryMode === 'random'}
-                  value={profile.config.config_dir || ''}
-                  required={directoryMode === 'custom'}
-                  aria-invalid={Boolean(directoryError)}
-                  onChange={(e) => config('config_dir', e.target.value)}
-                />
-              </label>
-            ) : null}
-            <p className="text-xs text-muted">
-              {directoryMode === 'inherit'
-                ? 'Use the bridge’s default login and settings for this provider.'
-                : directoryMode === 'random'
-                  ? 'A new private directory is created on save. Sign in once for this profile. The directory stays the same when reopened.'
-                  : setsEnv('Use an absolute path or ~ for the bridge home.')}
-            </p>
-            {directoryError ? (
-              <p role="alert" className="text-xs text-danger">
-                {directoryError}
-              </p>
-            ) : null}
-          </div>
-        ) : null}
-        {configDir?.field === 'home_path'
-          ? row('home_path', 'Home directory', setsEnv('Leave blank to inherit.'))
-          : null}
-        {olderHub ? (
-          <p role="note" className="text-xs text-muted" data-debug-id="profile-fields-older-hub">
-            This Hub is older than the app; some provider-specific fields are unavailable.
-          </p>
-        ) : null}
-        {profileFields.shadow_home
-          ? row(
-              'shadow_home_path',
-              'Shadow home',
-              'Optional private overlay with its own authentication and state.',
-            )
-          : null}
-        {profileFields.auth_methods.length ? (
-          <label className="block text-sm">
-            Authentication
-            <select
+    <fieldset disabled={disabled} className="min-w-0 contents">
+      {ownsConfigDir ? (
+        <SettingRow label="Sign-in" htmlFor="profile-config-dir-mode" help={directoryMode === 'inherit'
+          ? 'Uses the bridge’s own login and settings for this provider.'
+          : directoryMode === 'random'
+            ? 'A private folder is created on save. Sign in once for this profile.'
+            : setsEnv('Use an absolute path, or ~ for the bridge home.')}>
+          <select
+            id="profile-config-dir-mode"
+            className={fieldClass}
+            data-debug-id="profile-config-dir-mode"
+            value={directoryMode}
+            onChange={(e) => changeDirectoryMode(e.target.value as ConfigDirectoryMode)}
+          >
+            <option data-debug-id="profile-config-dir-mode-inherit" value="inherit">Shared with the bridge</option>
+            <option data-debug-id="profile-config-dir-mode-random" value="random">Separate</option>
+            <option data-debug-id="profile-config-dir-mode-custom" value="custom">Custom folder</option>
+          </select>
+          {directoryMode !== 'inherit' ? (
+            <input
+              aria-label={directoryMode === 'random' ? 'Folder on the bridge' : 'Custom folder on the bridge'}
               className={runtimeFieldClass}
-              data-debug-id="profile-auth-method"
-              value={profile.config.auth_method || ''}
-              onChange={(e) => config('auth_method', e.target.value)}
-            >
-              <option value="">Default</option>
-              {profileFields.auth_methods.map((m) => (
-                <option key={m}>{m}</option>
+              data-debug-id="profile-config-config_dir"
+              autoComplete="off"
+              readOnly={directoryMode === 'random'}
+              value={profile.config.config_dir || ''}
+              required={directoryMode === 'custom'}
+              aria-invalid={Boolean(directoryError)}
+              onChange={(e) => config('config_dir', e.target.value)}
+            />
+          ) : null}
+          {directoryError ? <p role="alert" className="text-xs text-danger">{directoryError}</p> : null}
+        </SettingRow>
+      ) : null}
+      {profileFields.auth_methods.length ? (
+        <SettingRow label="Authentication" htmlFor="profile-auth-method">
+          <select
+            id="profile-auth-method"
+            className={fieldClass}
+            data-debug-id="profile-auth-method"
+            value={profile.config.auth_method || ''}
+            onChange={(e) => config('auth_method', e.target.value)}
+          >
+            <option value="">Default</option>
+            {profileFields.auth_methods.map((m) => (
+              <option key={m}>{m}</option>
+            ))}
+          </select>
+        </SettingRow>
+      ) : null}
+      {profileFields.env_fields.map((f) => (
+        <Fragment key={f.field}>
+          {row(f.field as keyof ProviderProfile['config'], f.label, f.help, f.secret)}
+        </Fragment>
+      ))}
+      {row('binary_path', 'Executable', 'Optional. A command name or absolute path on this bridge.', false, 'Detected automatically')}
+      {olderHub ? (
+        <p role="note" className="border-t border-subtle px-4 py-3 text-xs text-muted" data-debug-id="profile-fields-older-hub">
+          This Hub is older than the app; some provider-specific fields are unavailable.
+        </p>
+      ) : null}
+      <details data-debug-id="profile-advanced" className="group border-t border-subtle">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm font-medium text-primary">
+          <Icon name="chevron-right" size="sm" className="text-muted transition-transform group-open:rotate-90" />
+          Advanced
+        </summary>
+        <div>
+          {advancedRows}
+          {profileFields.launch_args ? (
+            <SettingRow label="Launch arguments" help="One literal argument per row. No shell expansion; up to 32 arguments.">
+              {args.map((arg, i) => (
+                <div className="flex gap-2" key={i}>
+                  <input
+                    aria-label={'Argument ' + (i + 1)}
+                    data-debug-id={'profile-arg-' + i}
+                    className={runtimeFieldClass}
+                    value={arg}
+                    onChange={(e) => changeArgs(args.map((a, j) => (j === i ? e.target.value : a)))}
+                  />
+                  <IconButton icon="close" size="sm" label={'Remove argument ' + (i + 1)}
+                    data-debug-id={'profile-arg-remove-' + i}
+                    onClick={() => changeArgs(args.filter((_, j) => j !== i))} />
+                </div>
               ))}
-            </select>
-          </label>
-        ) : null}
-        {profileFields.env_fields.map((f) => (
-          <Fragment key={f.field}>
-            {row(f.field as keyof ProviderProfile['config'], f.label, f.help, f.secret)}
-          </Fragment>
-        ))}
-        {profileFields.launch_args ? (
-          <section className="space-y-2">
-            <h4 className="text-sm font-medium">Launch arguments</h4>
-            <p className="text-xs text-muted">
-              One literal argument per row. No shell expansion; up to 32 arguments.
-            </p>
-            {args.map((arg, i) => (
-              <div className="flex gap-2" key={i}>
-                <input
-                  aria-label={'Argument ' + (i + 1)}
-                  data-debug-id={'profile-arg-' + i}
-                  className={runtimeFieldClass}
-                  value={arg}
-                  onChange={(e) => changeArgs(args.map((a, j) => (j === i ? e.target.value : a)))}
-                />
-                <button
-                  type="button"
-                  data-debug-id={'profile-arg-remove-' + i}
-                  aria-label={'Remove argument ' + (i + 1)}
-                  onClick={() => changeArgs(args.filter((_, j) => j !== i))}
-                >
-                  Remove
-                </button>
+              <Button size="sm" variant="ghost" data-debug-id="profile-arg-add" disabled={args.length >= 32}
+                onClick={() => changeArgs([...args, ''])}>Add argument</Button>
+            </SettingRow>
+          ) : null}
+          <SettingRow label="Environment" help="Stored on this bridge only, never sent to the Hub. An empty replacement keeps a stored secret; Clear erases it.">
+            {profile.environment.map((entry, i) => (
+              <div key={i} className="space-y-2 rounded-lg border border-subtle p-2" data-debug-id={'profile-env-row-' + i}>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    aria-label={'Variable name ' + (i + 1)}
+                    className={runtimeFieldClass}
+                    data-debug-id={'profile-env-name-' + i}
+                    placeholder="NAME"
+                    value={entry.name}
+                    disabled={disabled || Boolean(entry.value_redacted)}
+                    onChange={(e) => env(i, { name: e.target.value })}
+                  />
+                  <input
+                    aria-label={'Variable value ' + (i + 1)}
+                    type={entry.sensitive ? 'password' : 'text'}
+                    autoComplete="off"
+                    className={runtimeFieldClass}
+                    data-debug-id={'profile-env-value-' + i}
+                    placeholder={entry.value_redacted ? 'Stored secret, enter a new value to replace' : 'Value'}
+                    value={entry.value}
+                    onChange={(e) => env(i, { value: e.target.value })}
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label className="flex items-center gap-1 text-muted">
+                    <input
+                      type="checkbox"
+                      data-debug-id={'profile-env-sensitive-' + i}
+                      checked={entry.sensitive}
+                      disabled={disabled || Boolean(entry.value_redacted && !entry.value)}
+                      onChange={(e) => env(i, { sensitive: e.target.checked, value_redacted: false })}
+                    />
+                    Secret
+                  </label>
+                  <span className="flex-1" />
+                  {entry.value_redacted ? (
+                    <Button size="sm" variant="ghost" className="text-danger" data-debug-id={'profile-env-clear-' + i}
+                      onClick={() => env(i, { value: '', value_redacted: false, keep: false })}>Clear stored secret</Button>
+                  ) : null}
+                  <Button size="sm" variant="ghost" data-debug-id={'profile-env-remove-' + i}
+                    onClick={() => onChange({ ...profile, environment: profile.environment.filter((_, j) => j !== i) })}>Remove</Button>
+                </div>
               </div>
             ))}
-            <button
-              type="button"
-              data-debug-id="profile-arg-add"
-              disabled={args.length >= 32}
-              className="text-sm text-accent"
-              onClick={() => changeArgs([...args, ''])}
-            >
-              Add argument
-            </button>
-          </section>
-        ) : null}
-      </section>
-      <section className="space-y-3">
-        <Text as="h2" role="heading">Environment</Text>
-        {profile.environment.map((entry, i) => (
-          <div
-            key={i}
-            className="space-y-2 rounded-lg border border-subtle p-3"
-            data-debug-id={'profile-env-row-' + i}
-          >
-            <div className="grid gap-2 sm:grid-cols-2">
-              <input
-                aria-label={'Variable name ' + (i + 1)}
+            <Button size="sm" variant="ghost" data-debug-id="profile-env-add"
+              onClick={() => onChange({ ...profile, environment: [...profile.environment, { name: '', value: '', sensitive: true }] })}>Add variable</Button>
+          </SettingRow>
+          {profileFields.custom_models ? (
+            <SettingRow label="Custom models" htmlFor="profile-custom-models" help="One model ID per line, in addition to discovered models.">
+              <textarea
+                id="profile-custom-models"
                 className={runtimeFieldClass}
-                data-debug-id={'profile-env-name-' + i}
-                value={entry.name}
-                disabled={disabled || Boolean(entry.value_redacted)}
-                onChange={(e) => env(i, { name: e.target.value })}
+                rows={3}
+                data-debug-id="profile-custom-models"
+                value={(profile.config.custom_models || []).join('\n')}
+                onChange={(e) => config('custom_models', e.target.value.split('\n'))}
               />
-              <input
-                aria-label={'Variable value ' + (i + 1)}
-                type={entry.sensitive ? 'password' : 'text'}
-                autoComplete="off"
-                className={runtimeFieldClass}
-                data-debug-id={'profile-env-value-' + i}
-                placeholder={
-                  entry.value_redacted ? 'Stored secret, enter a new value to replace' : 'Value'
-                }
-                value={entry.value}
-                onChange={(e) => env(i, { value: e.target.value })}
-              />
-            </div>
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              <label className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  data-debug-id={'profile-env-sensitive-' + i}
-                  checked={entry.sensitive}
-                  disabled={disabled || Boolean(entry.value_redacted && !entry.value)}
-                  onChange={(e) => env(i, { sensitive: e.target.checked, value_redacted: false })}
-                />
-                Sensitive
-              </label>
-              {entry.value_redacted ? (
-                <button
-                  type="button"
-                  className="text-danger"
-                  data-debug-id={'profile-env-clear-' + i}
-                  onClick={() => env(i, { value: '', value_redacted: false, keep: false })}
-                >
-                  Clear stored secret
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="text-danger"
-                data-debug-id={'profile-env-remove-' + i}
-                onClick={() =>
-                  onChange({
-                    ...profile,
-                    environment: profile.environment.filter((_, j) => j !== i),
-                  })
-                }
-              >
-                Remove variable
-              </button>
-            </div>
-          </div>
-        ))}
-        <button
-          type="button"
-          className="text-sm text-accent"
-          data-debug-id="profile-env-add"
-          onClick={() =>
-            onChange({
-              ...profile,
-              environment: [...profile.environment, { name: '', value: '', sensitive: true }],
-            })
-          }
-        >
-          Add variable
-        </button>
-        <p className="text-xs text-muted">
-          Stored on this bridge only; never sent to or kept by the hub. Empty replacement keeps a
-          stored secret; use Clear to erase it.
-        </p>
-      </section>
-      {profileFields.custom_models ? (
-        <section className="space-y-2">
-          <Text as="h2" role="heading">Models</Text>
-          <label className="block text-sm">
-            Custom model IDs
-            <textarea
-              className={runtimeFieldClass}
-              rows={3}
-              data-debug-id="profile-custom-models"
-              value={(profile.config.custom_models || []).join('\n')}
-              onChange={(e) => config('custom_models', e.target.value.split('\n'))}
-            />
-            <span className="text-xs text-muted">
-              One model ID per line, in addition to discovered models.
-            </span>
-          </label>
-        </section>
-      ) : null}
+            </SettingRow>
+          ) : null}
+          {advancedExtra}
+        </div>
+      </details>
     </fieldset>
+  );
+}
+
+/** A label-left settings row, the layout every card on the bridge pages uses. */
+export function SettingRow({ label, help, htmlFor, children }: { label: string; help?: string; htmlFor?: string; children: ReactNode }) {
+  return (
+    <div className="grid min-w-0 gap-1.5 border-t border-subtle px-4 py-3 sm:grid-cols-[9rem_minmax(0,1fr)] sm:items-start sm:gap-4">
+      {htmlFor ? <label htmlFor={htmlFor} className="pt-1.5 text-sm text-muted">{label}</label> : <span className="pt-1.5 text-sm text-muted">{label}</span>}
+      <div className="min-w-0 space-y-2">
+        {children}
+        {help ? <p className="text-xs text-muted">{help}</p> : null}
+      </div>
+    </div>
   );
 }
 
@@ -681,431 +621,294 @@ export default function ProviderProfilesSurface({ bridge }: { bridge: any }) {
     setConfirmDelete(false);
     setRuntimeError('');
   };
+  const humanState = (state: string) => (state === 'missing' ? 'Not found' : state.charAt(0).toUpperCase() + state.slice(1).replaceAll('_', ' '));
+  // A row's one-word problem, if any: off, or a state other than present.
+  const rowHint = (p: ProfileMetadata, s: BridgeProviderStatus | undefined) => {
+    const ev = providerEnabledView(p.enabled, s?.enabled);
+    if (!ev.enabled) return { text: p.enabled ? 'Off on this bridge' : 'Off', tone: 'muted' as const };
+    const state = p.state && p.state !== 'ok' ? p.state : s?.state && s.state !== 'present' ? s.state : '';
+    return state ? { text: humanState(state), tone: 'warning' as const } : null;
+  };
+  const lead = (p: ProfileMetadata) => {
+    const s = statuses.find((row) => (row.profile_id || row.provider) === p.profile_id);
+    const hint = rowHint(p, s);
+    return (
+      <button
+        type="button"
+        data-debug-id={'profile-select-' + p.profile_id}
+        disabled={!editable || busy}
+        onClick={() => void edit(p)}
+        className="group flex w-full min-w-0 items-center gap-2 rounded text-left focus-visible:outline-none focus-visible:shadow-focus disabled:cursor-not-allowed"
+      >
+        <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: p.accent || 'var(--color-text-muted)' }} />
+        <Text as="span" role="body" className="min-w-0 truncate group-enabled:group-hover:underline">{labels[p.profile_id] || p.profile_id}</Text>
+        {hint ? <Text as="span" role="caption" tone={hint.tone}>{hint.text}</Text> : null}
+        <Icon name="chevron-right" size="sm" className="ml-auto text-muted" />
+      </button>
+    );
+  };
+  const providerName = (driver: string) => statuses.find((s) => s.provider === driver)?.display_name || driver;
+  const runtimeRow = draft && step === null
+    ? statuses.find((s) => s.provider === draft.provider && (s.profile_id || s.provider) === draft.profile_id) : undefined;
+  const enabled = draft ? providerEnabledView(draft.enabled, currentStatus?.enabled) : null;
+  const statusWord = !draft ? '' : !draft.enabled ? 'Disabled'
+    : currentStatus?.enabled === false ? 'Off on this bridge'
+    : currentStatus?.state === 'present' ? 'Ready' : currentStatus?.state ? humanState(currentStatus.state) : 'Not checked';
+  const statusTone = statusWord === 'Ready' ? 'bg-success' : statusWord === 'Disabled' || statusWord === 'Not checked' ? 'bg-strong' : 'bg-warning';
+  async function checkAgain() {
+    await discover('providers');
+    await discover('models');
+  }
+  const lockedNote = !editable ? (
+    <p className="rounded-lg bg-neutral-soft p-3 text-sm text-muted" data-debug-id="profile-locked">
+      Connect and unseal this bridge, and unlock this device, to edit profiles.
+    </p>
+  ) : null;
+  const errorNote = error ? <Alert tone="danger">{error}</Alert> : null;
   return (
-    <div data-debug-id="provider-profiles" className="min-w-0 w-full space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        {editing ? <Button variant="secondary" data-debug-id="profile-back-to-list" disabled={busy} onClick={closeEditor}>← Back to providers</Button> : (
-        <Button
-          data-debug-id="profile-add"
-          disabled={!editable || busy || !drivers.length}
-          onClick={() => {
-            const p = newProfile(
-              drivers[0],
-              profiles.map((p) => p.profile_id),
-            );
-            setDraft(p);
-            setLabel('');
-            setSelected('');
-            setStep(0);
-            setError('');
-            setRuntimeError('');
-            setConfirmDelete(false);
-          }}
-        >
-          Add provider
-        </Button>
-        )}
-      </div>
-      {!editable ? (
-        <p
-          className="rounded-lg bg-neutral-soft p-3 text-sm text-muted"
-          data-debug-id="profile-locked"
-        >
-          Connect and unseal this bridge, and unlock this device, to edit profiles.
-        </p>
-      ) : null}
-      {error ? (
-        <p role="alert" className="rounded-lg border border-danger/30 p-3 text-sm text-danger">
-          {error}
-        </p>
-      ) : null}
-      {!loaded ? <Spinner size="sm" /> : null}
-      {providerSetup ? <div className="min-w-0 space-y-3" data-debug-id="providers-runtime-settings">
-        {(editing && draft ? drivers.filter((driver) => driver === draft.provider) : editing ? [] : drivers).map((driver) => {
-          // The provider-wide adapter block comes from the default-profile row only.
-          const defaultRow = statuses.find((s) => s.provider === driver && (s.profile_id || s.provider) === driver);
-          // One runtime selector per profile (G6); while editing, just the edited profile's.
-          const rows = statuses.filter((s) => s.provider === driver
-            && (!editing || !draft || (s.profile_id || s.provider) === draft.profile_id));
-          const status = defaultRow || rows[0];
-          return status ? <section key={driver} className="min-w-0 space-y-2">
-            <Text as="h2" role="heading">{status.display_name}</Text>
-            <ProviderRuntimeControl setup={providerSetup} status={status} profiles={rows} providerWide={Boolean(defaultRow)}
-              disabledReason={!editable ? 'Connect and unseal this bridge, and unlock this device, to change its runtime.' : busy ? 'Finish the profile operation first.' : ''}
-              onChange={runtimeChanged} />
-          </section> : null;
-        })}
-      </div> : null}
-      <div className="min-w-0">
-        {!editing ? <div className="space-y-4" data-debug-id="profiles-list">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <Text as="h2" role="heading">Provider profiles</Text>
-            <Button variant="secondary" size="sm" data-debug-id="profiles-refresh" disabled={!editable || busy} onClick={() => void discover('providers')}>Scan providers</Button>
-          </div>
-          <Panel padding="none" className="overflow-hidden">
-          {drivers.flatMap((driver) => profiles.filter((p) => p.provider === driver))
-                .map((p) => {
-                  const s = statuses.find((s) => (s.profile_id || s.provider) === p.profile_id);
-                  return (
-                    <button
-                      key={p.profile_id}
-                      type="button"
-                      data-debug-id={'profile-select-' + p.profile_id}
-                      disabled={!editable || busy}
-                      onClick={() => void edit(p)}
-                      className={
-                        'flex w-full flex-wrap items-center gap-3 border-b border-subtle p-4 text-left last:border-b-0 hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus disabled:cursor-not-allowed disabled:opacity-50'
-                      }
-                    >
-                      <span className="flex min-w-0 flex-1 items-center gap-3">
-                        <span
-                          className="h-2 w-2 rounded-full"
-                          style={{ backgroundColor: p.accent || 'var(--color-text-muted)' }}
-                        />
-                        <span className="min-w-0 break-words">
-                        <Text as="span" role="title" className="block">{labels[p.profile_id] || p.profile_id}</Text>
-                        <span className="block text-xs text-muted">
-                        {(() => { const ev = providerEnabledView(p.enabled, s?.enabled); return ev.label + (ev.reason ? ' (' + ev.reason + ')' : ''); })()} ·{' '}
-                        {p.state && p.state !== 'ok' ? p.state : s?.state || 'Not checked'}
-                        {s?.version_text ? ' · ' + s.version_text : ''}
-                        </span>
-                        <ProviderBinaryPath provider={p.profile_id} status={s} hasOverride={!!p.has_binary} />
-                        </span>
-                      </span>
-                      {p.profile_id === p.provider ? <Badge>Default</Badge> : <Text role="code" tone="muted" className="break-all">{p.profile_id}</Text>}
-                      <span className="text-sm text-accent">Edit →</span>
-                    </button>
-                  );
-                })}
-          {loaded && !profiles.length ? <Text role="body" tone="muted" className="p-4">No provider profiles reported. Scan providers when this bridge is connected and unlocked.</Text> : null}
-          </Panel>
-          <Text role="body-sm" tone="muted">Edit a default provider to change its overrides, or add a profile for a separate account. Default providers can be reset; additional profiles can be deleted.</Text>
-        </div> : null}
-        {editing ? <div className="min-w-0">
-          {draft ? (
-            <div
-              className="min-w-0 space-y-6 rounded-[var(--radius-lg)] border border-subtle bg-surface-raised p-4 sm:p-6"
-              data-debug-id="profile-editor"
-            >
-              {step !== null ? (
-                <nav aria-label="Add provider progress" data-debug-id="profile-wizard-step">
-                  <ol className="grid grid-cols-3 gap-2">
-                    {['Provider', 'Identity', 'Config'].map((name, index) => (
-                      <li key={name} aria-current={index === step ? 'step' : undefined}
-                        className={'flex min-w-0 flex-col gap-2 rounded-lg p-3 text-sm sm:flex-row sm:items-center ' +
-                          (index === step ? 'bg-neutral-soft text-primary' : 'text-muted')}>
-                        <span aria-hidden="true" className={'flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-medium ' +
-                          (index < step ? 'border-success text-success' : index === step ? 'border-accent text-accent' : 'border-subtle')}>{index + 1}</span>
-                        <span className="min-w-0">
-                          <span className="block font-medium">{name}</span>
-                          <span className="block text-xs text-muted">{index < step ? 'Completed' : index === step ? 'Current step' : 'Upcoming'}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ol>
-                </nav>
+    <div data-debug-id="provider-profiles" className="min-w-0 w-full space-y-3">
+      {!editing ? <>
+        <div className="flex flex-wrap items-center gap-2">
+          <Text as="h2" role="heading" className="mr-auto">Providers</Text>
+          <Button variant="ghost" size="sm" data-debug-id="profiles-refresh" disabled={!editable || busy} onClick={() => void discover('providers')}>Scan</Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            data-debug-id="profile-add"
+            disabled={!editable || busy || !drivers.length}
+            onClick={() => {
+              setDraft(newProfile(drivers[0], profiles.map((p) => p.profile_id)));
+              setLabel('');
+              setSelected('');
+              setStep(0);
+              setError('');
+              setRuntimeError('');
+              setConfirmDelete(false);
+            }}
+          >
+            Add provider
+          </Button>
+        </div>
+        {lockedNote}
+        {errorNote}
+        {!loaded ? <Spinner size="sm" /> : null}
+        <Panel padding="none" className="overflow-hidden" data-debug-id="profiles-list">
+          <div className="divide-y divide-subtle">
+            {drivers.map((driver) => {
+              const metas = profiles.filter((p) => p.provider === driver);
+              const rows = statuses.filter((s) => s.provider === driver);
+              // The provider-wide adapter block comes from the default-profile row only.
+              const defaultRow = rows.find((s) => (s.profile_id || s.provider) === driver);
+              const metaFor = (row: BridgeProviderStatus) => metas.find((p) => p.profile_id === (row.profile_id || row.provider));
+              const orphans = metas.filter((p) => !rows.some((row) => (row.profile_id || row.provider) === p.profile_id));
+              const orphanRows = orphans.map((p) => <div key={p.profile_id} className="border-t border-subtle px-4 py-2.5">{lead(p)}</div>);
+              return providerSetup && rows.length ? (
+                <ProviderRuntimeControl key={driver} setup={providerSetup} status={defaultRow || rows[0]} profiles={rows} providerWide={Boolean(defaultRow)}
+                  disabledReason={!editable ? 'Connect and unseal this bridge, and unlock this device, to change its runtime.' : busy ? 'Finish the profile operation first.' : ''}
+                  onChange={runtimeChanged}
+                  renderLead={(row) => { const p = metaFor(row); return p ? lead(p) : <Text as="span" role="body">{row.label || row.profile_id || row.display_name}</Text>; }}
+                  extraRows={orphanRows} />
               ) : (
-                <Text as="h2" role="heading">Identity</Text>
-              )}
-              {step !== 0 ? (
-                <Panel className="flex flex-wrap items-center justify-between gap-4" data-debug-id="profile-enablement">
-                  <div className="min-w-0">
-                    <Text role="title">Profile availability</Text>
-                    <Text role="body-sm" tone="muted">Configure whether this profile allows new launches. Save profile to apply changes.</Text>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Text role="caption" tone="muted" data-debug-id="profile-runtime-availability">Runtime availability: {currentStatus ? currentStatus.enabled ? 'Enabled' : 'Disabled' : 'Not reported'}</Text>
-                    {(() => {
-                      // Same effective state as the list row, from the saved profile flag.
-                      const ev = providerEnabledView(draft.enabled, currentStatus?.enabled);
-                      return (
-                        <>
-                          <StatusPill tone={ev.enabled ? 'success' : 'neutral'}>{ev.label}</StatusPill>
-                          {ev.reason ? <Text role="caption" tone="muted" data-debug-id="profile-enabled-reason">{ev.reason}</Text> : null}
-                          {ev.fix === 'enable_on_bridge' && savedDraft?.enabled === draft.enabled ? (
-                            <Button variant="secondary" data-debug-id="profile-enable-on-bridge" disabled={busy || !editable}
-                              onClick={() => void enableOnBridge()}>{ev.fixLabel}</Button>
-                          ) : null}
-                        </>
-                      );
-                    })()}
-                    {step !== null || savedDraft?.enabled !== draft.enabled
-                      ? <Text role="caption" tone="muted">Pending save</Text> : null}
-                    <Button variant="secondary" data-debug-id="profile-enabled" aria-pressed={draft.enabled}
-                      disabled={busy || !editable} onClick={() => setDraft({ ...draft, enabled: !draft.enabled })}>
-                      {draft.enabled ? 'Disable profile' : 'Enable profile'}
-                    </Button>
-                  </div>
-                </Panel>
-              ) : null}
-              {step === 0 ? (
-                <label className="block text-sm">
-                  Provider
-                  <select
-                    className={fieldClass}
-                    data-debug-id="profile-driver"
-                    value={draft.provider}
-                    onChange={(e) => {
-                      setDraft(
-                        newProfile(
-                          e.target.value,
-                          profiles.map((p) => p.profile_id),
-                        ),
-                      );
-                      setLabel('');
-                    }}
-                  >
-                    {drivers.map((d) => (
-                      <option key={d}>{d}</option>
-                    ))}
-                  </select>
-                </label>
-              ) : null}
-              {step === 1 || step === null ? (
-                <div className="space-y-3">
-                  <label className="block text-sm">
-                    Label
-                    <input
-                      className={fieldClass}
-                      data-debug-id="profile-label"
-                      value={label}
-                      maxLength={256}
-                      disabled={busy}
-                      onChange={(e) => setLabel(e.target.value)}
-                    />
-                  </label>
-                  <label className="block text-sm">
-                    Profile ID
-                    <input
-                      className={runtimeFieldClass}
-                      data-debug-id="profile-id"
-                      value={draft.profile_id}
-                      disabled={step === null || busy}
-                      onChange={(e) => setDraft({ ...draft, profile_id: e.target.value })}
-                    />
-                    <span className="text-xs text-muted">
-                      The profile ID is visible to the hub; the label is encrypted.
-                    </span>
-                  </label>
-                  <label className="flex flex-wrap items-center gap-3 text-sm">
-                    <span>Accent</span>
-                    <input
-                      type="color"
-                      className="h-10 w-16 shrink-0 cursor-pointer rounded-lg border border-subtle bg-surface-raised p-1 focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-50"
-                      data-debug-id="profile-accent"
-                      disabled={busy}
-                      value={draft.accent || defaultAccent}
-                      onChange={(e) => setDraft({ ...draft, accent: e.target.value })}
-                    />
-                  </label>
+                <div key={driver}>
+                  <div className="flex items-center gap-3 px-4 py-3"><ProviderIcon provider={driver} size={20} /><Text role="title">{providerName(driver)}</Text></div>
+                  {metas.map((p) => <div key={p.profile_id} className="border-t border-subtle px-4 py-2.5">{lead(p)}</div>)}
                 </div>
-              ) : null}
-              {step === 2 || step === null ? (
-                <>
-                  <ProfileRuntimeEditor
-                    key={draft.profile_id}
-                    profile={draft}
-                    configDir={draftConfigDir}
-                    profileFields={draftProfileFields}
-                    onChange={setDraft}
-                    onValidationChange={setRuntimeError}
-                    disabled={busy}
-                  />
-                  {step === null ? (
-                    <section className="space-y-2">
-                      <Text as="h2" role="heading">Status and setup</Text>
-                      <p className="text-sm text-muted">
-                        {currentStatus?.state || 'Not checked'} ·{' '}
-                        {currentStatus?.version_text || 'No version reported'}
-                      </p>
-                      <ProviderBinaryPath provider={draft.profile_id} status={currentStatus} overridePath={draft.config.binary_path || ''} />
-                      <p className="text-xs text-muted">
-                        Sign in with the provider CLI using this profile’s runtime directory. Then
-                        scan again.
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          data-debug-id="profile-discover"
-                          disabled={busy || !draft.enabled}
-                          onClick={() => void discover('providers')}
-                        >
-                          Check provider
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          data-debug-id="profile-model-refresh"
-                          disabled={busy || !draft.enabled}
-                          onClick={() => void discover('models')}
-                        >
-                          Refresh models
-                        </Button>
-                      </div>
-                      <div className="space-y-2 border-t border-subtle pt-3">
-                        <label className="block space-y-1 text-sm">
-                          <span>Test model</span>
-                          <select
-                            className={fieldClass}
-                            data-debug-id="profile-test-model"
-                            disabled={busy || !testModels.length}
-                            value={testModel?.model_id || ''}
-                            onChange={(e) => setTestModelId(e.target.value)}
-                          >
-                            {!testModels.length ? (
-                              <option value="">Check provider or refresh models first</option>
-                            ) : null}
-                            {testModels.map((m) => (
-                              <option key={m.model_id} value={m.model_id}>
-                                {m.label || m.model_id}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          data-debug-id="profile-test"
-                          disabled={
-                            busy ||
-                            draftChanged ||
-                            !draft.enabled ||
-                            !currentStatus?.enabled ||
-                            currentStatus.state !== 'present' ||
-                            !testModel
-                          }
-                          onClick={() => {
-                            if (!testModel || draftChanged) return;
-                            setTestTarget({
-                              provider: draft.provider,
-                              profileId: draft.profile_id,
-                              providerLabel: label,
-                              modelId: testModel.model_id,
-                              modelLabel: testModel.label || testModel.model_id,
-                              binaryPath: '',
-                            });
-                          }}
-                        >
-                          Test profile
-                        </Button>
-                        <p className="text-xs text-muted">
-                          {draftChanged
-                            ? 'Save your changes before testing this profile.'
-                            : 'Run the saved profile in a live terminal. You can sign in or configure it there when your plan allows terminal input.'}
-                        </p>
-                      </div>
-                      <ProviderExtensionInstallAction
-                        layout="editor"
-                        bridgeId={bridgeId}
-                        provider={draft.provider}
-                        profileId={draft.profile_id}
-                        extension={currentStatus?.extension || null}
-                        online={editable}
-                        disabled={busy}
-                        onComplete={refresh}
-                        onRetryDiscovery={() => discover('providers')}
-                      />
-                      <div className="border-t border-subtle pt-3" data-debug-id="profile-context-windows">
-                        <BridgeContextWindows bridgeId={bridgeId} online={bridge?.status === 'online'} provider={draft.provider} />
-                      </div>
-                    </section>
-                  ) : null}
-                </>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-2 border-t border-subtle pt-3">
-                {step !== null ? (
-                  <Button
-                    variant="secondary"
-                    data-debug-id="profile-back"
-                    disabled={busy || step === 0}
-                    onClick={() => setStep(step - 1)}
-                  >
-                    Back
-                  </Button>
-                ) : null}
-                {step !== null && step < 2 ? (
-                  <Button
-                    data-debug-id="profile-next"
-                    disabled={busy}
-                    onClick={() => {
-                      const err =
-                        step === 1
-                          ? profileIdentityError(
-                              draft.profile_id,
-                              label,
-                              draft.accent,
-                              profiles.map((p) => p.profile_id),
-                              drivers,
-                            )
-                          : '';
-                      setError(err);
-                      if (!err) setStep(step + 1);
-                    }}
-                  >
-                    Next
-                  </Button>
-                ) : (
-                  <Button
-                    data-debug-id="profile-save"
-                    disabled={busy || !editable}
-                    onClick={() => void save()}
-                  >
-                    {busy ? 'Saving…' : 'Save profile'}
-                  </Button>
-                )}
-                <Button
-                  variant="secondary"
-                  data-debug-id="profile-cancel"
-                  disabled={busy}
-                  onClick={closeEditor}
-                >
-                  Cancel
-                </Button>
-                {step === null ? (
-                  <Button
-                    variant="secondary"
-                    data-debug-id="profile-delete-reset"
-                    disabled={busy}
-                    onClick={() => setConfirmDelete(true)}
-                  >
-                    {draft.profile_id === draft.provider ? 'Reset overrides' : 'Delete profile'}
-                  </Button>
-                ) : null}
-              </div>
-              {confirmDelete ? (
-                <div className="space-y-2 text-sm">
-                  <p>
-                    {draft.profile_id === draft.provider
-                      ? 'Clear runtime, environment and label overrides? Enablement is kept.'
-                      : 'Delete this profile and its stored secrets? Runtime directories are kept.'}
-                  </p>
-                  <Button
-                    variant="danger"
-                    data-debug-id="profile-delete-confirm"
-                    disabled={busy}
-                    onClick={() => void removeOrReset()}
-                  >
-                    Confirm
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    data-debug-id="profile-delete-cancel"
-                    disabled={busy}
-                    onClick={() => setConfirmDelete(false)}
-                  >
-                    Keep profile
-                  </Button>
-                </div>
-              ) : null}
+              );
+            })}
+          </div>
+          {loaded && !profiles.length ? <Text role="body" tone="muted" className="p-4">No providers reported yet. Scan when this bridge is connected and unlocked.</Text> : null}
+        </Panel>
+      </> : null}
+      {editing ? <div className="min-w-0 space-y-5" data-debug-id="profile-editor">
+        <Button variant="ghost" size="sm" data-debug-id="profile-back-to-list" disabled={busy} onClick={closeEditor}>
+          <Icon name="chevron-left" size="sm" /> Providers
+        </Button>
+        {lockedNote}
+        {draft ? <>
+          {step !== null ? (
+            <div className="space-y-4">
+              <Text as="h2" role="heading">Add a provider</Text>
+              <nav aria-label="Add provider progress" data-debug-id="profile-wizard-step">
+                <ol className="flex items-center gap-3 text-sm">
+                  {['Provider', 'Details'].map((name, index) => (
+                    <li key={name} aria-current={index === step ? 'step' : undefined} className={'flex items-center gap-2 ' + (index === step ? 'text-primary' : 'text-muted')}>
+                      <span aria-hidden="true" className={'flex h-6 w-6 items-center justify-center rounded-full border text-xs font-medium ' +
+                        (index < step ? 'border-success text-success' : index === step ? 'border-accent text-accent' : 'border-subtle')}>{index < step ? <Icon name="check" size="sm" /> : index + 1}</span>
+                      {name}
+                    </li>
+                  ))}
+                </ol>
+              </nav>
             </div>
           ) : (
-            <p className="p-4 text-sm text-muted">
-              {busy ? 'Loading profile…' : 'Choose a profile to edit its runtime and environment.'}
-            </p>
+            <div className="flex flex-wrap items-start gap-3">
+              <ProviderIcon provider={draft.provider} size={28} className="mt-1" />
+              <div className="min-w-0 flex-1">
+                <Text as="h2" role="heading" className="truncate">{savedLabel || label || draft.profile_id}</Text>
+                <Text role="code-sm" tone="muted">{draft.profile_id} · {providerName(draft.provider)}</Text>
+              </div>
+              <div className="flex flex-col items-end gap-1" data-debug-id="profile-enablement">
+                <label className="flex items-center gap-2 text-sm text-primary">
+                  {draft.enabled ? 'Enabled' : 'Disabled'}
+                  <Toggle data-debug-id="profile-enabled" aria-label="Enabled" checked={draft.enabled}
+                    disabled={busy || !editable} onChange={(value) => setDraft({ ...draft, enabled: value })} />
+                </label>
+                {savedDraft?.enabled !== draft.enabled ? <Text role="caption" tone="muted">Unsaved</Text> : null}
+                {enabled?.fix === 'enable_on_bridge' ? <>
+                  <Text role="caption" tone="warning" data-debug-id="profile-enabled-reason">{enabled.reason}</Text>
+                  {savedDraft?.enabled === draft.enabled ? (
+                    <Button size="sm" variant="secondary" data-debug-id="profile-enable-on-bridge" disabled={busy || !editable}
+                      onClick={() => void enableOnBridge()}>{enabled.fixLabel}</Button>
+                  ) : null}
+                </> : null}
+              </div>
+            </div>
           )}
-        </div> : null}
-      </div>
+          {errorNote}
+          {step === 0 ? (
+            <div role="radiogroup" aria-label="Provider" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {drivers.map((d) => (
+                <button key={d} type="button" role="radio" aria-checked={draft.provider === d} data-debug-id={'profile-driver-' + d}
+                  onClick={() => { setDraft(newProfile(d, profiles.map((p) => p.profile_id))); setLabel(''); }}
+                  className={'flex items-center gap-3 rounded-xl border px-4 py-3 text-left transition-colors focus-visible:outline-none focus-visible:shadow-focus ' +
+                    (draft.provider === d ? 'border-accent bg-surface-raised' : 'border-subtle bg-surface hover:bg-surface-raised')}>
+                  <ProviderIcon provider={d} size={20} />
+                  <Text as="span" role="title">{providerName(d)}</Text>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {step === null ? (
+            <Panel padding="none" className="overflow-hidden" data-debug-id="profile-status">
+              <div className="flex flex-wrap items-start gap-3 px-4 py-3">
+                <span aria-hidden="true" className={'mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ' + statusTone} />
+                <div className="min-w-0 flex-1">
+                  <Text role="title">{statusWord}</Text>
+                  <Text role="body-sm" tone="muted">{currentStatus?.version_text || 'No version reported'}</Text>
+                  <ProviderBinaryPath provider={draft.profile_id} status={currentStatus} overridePath={draft.config.binary_path || ''} />
+                </div>
+                <Button size="sm" variant="ghost" data-debug-id="profile-discover" disabled={busy || !draft.enabled} onClick={() => void checkAgain()}>Check again</Button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 border-t border-subtle px-4 py-3">
+                <select
+                  aria-label="Model to test"
+                  className="min-h-9 rounded-md border border-subtle bg-surface px-2 text-sm text-primary disabled:opacity-50"
+                  data-debug-id="profile-test-model"
+                  disabled={busy || !testModels.length}
+                  value={testModel?.model_id || ''}
+                  onChange={(e) => setTestModelId(e.target.value)}
+                >
+                  {!testModels.length ? <option value="">No models yet: check again</option> : null}
+                  {testModels.map((m) => <option key={m.model_id} value={m.model_id}>{m.label || m.model_id}</option>)}
+                </select>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-debug-id="profile-test"
+                  disabled={busy || draftChanged || !draft.enabled || !currentStatus?.enabled || currentStatus.state !== 'present' || !testModel}
+                  onClick={() => {
+                    if (!testModel || draftChanged) return;
+                    setTestTarget({
+                      provider: draft.provider,
+                      profileId: draft.profile_id,
+                      providerLabel: label,
+                      modelId: testModel.model_id,
+                      modelLabel: testModel.label || testModel.model_id,
+                      binaryPath: '',
+                    });
+                  }}
+                >
+                  Test in terminal
+                </Button>
+                <Text role="caption" tone="muted">{draftChanged ? 'Save your changes before testing.' : 'Opens a live terminal, where you can also sign in.'}</Text>
+              </div>
+              <ProviderExtensionInstallAction
+                layout="editor"
+                bridgeId={bridgeId}
+                provider={draft.provider}
+                profileId={draft.profile_id}
+                extension={currentStatus?.extension || null}
+                online={editable}
+                disabled={busy}
+                onComplete={refresh}
+                onRetryDiscovery={() => discover('providers')}
+              />
+            </Panel>
+          ) : null}
+          {step !== 0 ? (
+            <Panel padding="none" className="overflow-hidden [&>:first-child]:border-t-0" data-debug-id="profile-settings">
+              <SettingRow label="Name" htmlFor="profile-label">
+                <input id="profile-label" className={fieldClass} data-debug-id="profile-label" value={label} maxLength={256} disabled={busy}
+                  placeholder={step !== null ? 'For example: Work account' : undefined} onChange={(e) => setLabel(e.target.value)} />
+              </SettingRow>
+              {runtimeRow && providerSetup && offersAcpRuntime(runtimeRow.transports) ? (
+                <SettingRow label="Runtime">
+                  <ProfileRuntimeSelect setup={providerSetup} row={runtimeRow} onChange={runtimeChanged}
+                    disabledReason={!editable ? 'Connect and unseal this bridge, and unlock this device, to change its runtime.' : busy ? 'Finish the profile operation first.' : ''} />
+                </SettingRow>
+              ) : null}
+              <ProfileRuntimeEditor
+                key={draft.profile_id}
+                profile={draft}
+                configDir={draftConfigDir}
+                profileFields={draftProfileFields}
+                onChange={setDraft}
+                onValidationChange={setRuntimeError}
+                disabled={busy}
+                advancedExtra={<>
+                  <SettingRow label="Profile ID" htmlFor="profile-id" help="Visible to the Hub; the name is encrypted.">
+                    <input id="profile-id" className={runtimeFieldClass} data-debug-id="profile-id" value={draft.profile_id}
+                      disabled={step === null || busy} onChange={(e) => setDraft({ ...draft, profile_id: e.target.value })} />
+                  </SettingRow>
+                  <SettingRow label="Colour" htmlFor="profile-accent">
+                    <input id="profile-accent" type="color" data-debug-id="profile-accent" disabled={busy}
+                      className="h-9 w-14 cursor-pointer rounded-md border border-subtle bg-surface p-1 focus-visible:outline-none focus-visible:shadow-focus disabled:opacity-50"
+                      value={draft.accent || defaultAccent} onChange={(e) => setDraft({ ...draft, accent: e.target.value })} />
+                  </SettingRow>
+                  {step === null ? (
+                    <SettingRow label="Context windows">
+                      <div data-debug-id="profile-context-windows"><BridgeContextWindows bridgeId={bridgeId} online={bridge?.status === 'online'} provider={draft.provider} /></div>
+                    </SettingRow>
+                  ) : null}
+                </>}
+              />
+            </Panel>
+          ) : null}
+          {confirmDelete ? (
+            <Alert tone="danger" title={draft.profile_id === draft.provider ? 'Reset this provider to its defaults?' : 'Delete this profile?'}>
+              {draft.profile_id === draft.provider
+                ? 'Clears runtime, environment and name overrides. Enablement is kept.'
+                : 'Deletes the profile and its stored secrets. Its folders on the bridge are kept.'}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button size="sm" variant="danger" data-debug-id="profile-delete-confirm" disabled={busy} onClick={() => void removeOrReset()}>
+                  {draft.profile_id === draft.provider ? 'Reset' : 'Delete'}
+                </Button>
+                <Button size="sm" variant="ghost" data-debug-id="profile-delete-cancel" disabled={busy} onClick={() => setConfirmDelete(false)}>Keep profile</Button>
+              </div>
+            </Alert>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {step === null ? (
+              <Button variant="ghost" size="sm" className="text-danger" data-debug-id="profile-delete-reset" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                {draft.profile_id === draft.provider ? 'Reset to defaults' : 'Delete profile'}
+              </Button>
+            ) : step > 0 ? (
+              <Button variant="ghost" data-debug-id="profile-back" disabled={busy} onClick={() => setStep(step - 1)}>Back</Button>
+            ) : null}
+            <span className="flex-1" />
+            <Button variant="ghost" data-debug-id="profile-cancel" disabled={busy} onClick={closeEditor}>Cancel</Button>
+            {step === 0 ? (
+              <Button variant="primary" data-debug-id="profile-next" disabled={busy} onClick={() => setStep(1)}>Next</Button>
+            ) : (
+              <Button variant="primary" data-debug-id="profile-save" disabled={busy || !editable || (step === null && !draftChanged)} onClick={() => void save()}>
+                {busy ? 'Saving…' : step !== null ? 'Add provider' : 'Save'}
+              </Button>
+            )}
+          </div>
+        </> : (
+          <p className="text-sm text-muted">{busy ? 'Loading profile…' : 'Choose a profile to edit it.'}</p>
+        )}
+      </div> : null}
       {testTarget ? (
         <ProviderTestRunModal
           target={testTarget}
