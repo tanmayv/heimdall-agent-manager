@@ -30,8 +30,8 @@ USAGE_CURSOR_CHUNK :: 256 * 1024
 // Longest line that is buffered and parsed. Claude assistant entries (where
 // usage lives) stay far below it; huge lines are tool results.
 USAGE_CURSOR_LINE_MAX :: 4 * 1024 * 1024
-// Most bytes one advance reads (must exceed LINE_MAX so a line that starts in
-// one advance always completes in the next).
+// Most bytes one advance reads (never less than LINE_MAX + one chunk, so a
+// line that starts in one advance always completes in the next).
 USAGE_CURSOR_READ_MAX :: 16 * 1024 * 1024
 // Transcripts tracked per instance (main + finishing ones + subagents).
 USAGE_TRANSCRIPT_CURSORS_MAX :: 16
@@ -89,6 +89,8 @@ Usage_Cursor_Result :: struct {
 }
 
 usage_cursor_result_destroy :: proc(r: ^Usage_Cursor_Result) {
+	// Sample strings come from the allocator the advance ran with.
+	context.allocator = r.samples.allocator
 	contracts.usage_samples_clear(&r.samples)
 	delete(r.samples)
 	r^ = {}
@@ -101,7 +103,8 @@ usage_cursor_marker_in :: proc(f: contracts.Usage_Transcript_Format, s: string) 
 
 // usage_transcript_advance reads what was appended to pos.path since
 // pos.offset and parses it with the provider's format, updating pos in place.
-// read_max bounds the bytes read. Runs without any bridge lock (file I/O).
+// read_max bounds the bytes read (raised to LINE_MAX + one chunk). Runs
+// without any bridge lock (file I/O).
 usage_transcript_advance :: proc(pos: ^Usage_Transcript_Pos, read_max: i64 = USAGE_CURSOR_READ_MAX, allocator := context.allocator) -> (r: Usage_Cursor_Result) {
 	context.allocator = allocator
 	r.samples = make([dynamic]contracts.Usage_Sample)
@@ -139,7 +142,9 @@ usage_transcript_advance :: proc(pos: ^Usage_Transcript_Pos, read_max: i64 = USA
 		contracts.usage_parse_state_destroy(&st)
 	}
 
-	end := min(size, pos.offset + max(read_max, 1))
+	// A line is only committed once whole, so the budget must fit the longest
+	// buffered line or the cursor would re-read it forever.
+	end := min(size, pos.offset + max(read_max, USAGE_CURSOR_LINE_MAX + USAGE_CURSOR_CHUNK))
 	r.more = end < size
 	chunk := make([]u8, USAGE_CURSOR_CHUNK)
 	defer delete(chunk)

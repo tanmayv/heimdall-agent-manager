@@ -22,6 +22,42 @@ are bounded to one per instance per 10 seconds, or sooner when context moves by
 5 percentage points of the window, and only when the snapshot changed.
 `ham-ctl extension status` shows the same object locally.
 
+### Consumption from the transcript cursor
+
+For runtimes whose context comes from their extension (Claude, Codex), the
+bridge reads the transcript itself, incrementally
+(`src/bridge/usage_transcript_cursor.odin`). On an event carrying
+`transcript_path` it reads the bytes appended since a stored offset, whole
+lines only, at most 16 MiB per event. It skips lines over 4 MiB without
+buffering them and starts again from 0 when the file shrank or was replaced.
+The file is read outside `bridge_ext_mutex`, and a per-instance in-flight flag
+keeps it to one pass at a time. The line parsers are shared with the hook's
+64 KiB tail fallback: `src/contracts/usage_claude.odin` produces Request
+samples keyed `message.id:requestId`, and `usage_codex.odin` produces
+Cumulative samples per thread. The samples feed the instance's run ledger
+(`usage_ledger.odin`), which counts every request once.
+
+The snapshot then carries `consumption` (`input`, `cache_read`, `cache_write`,
+`output`, `reasoning`, `requests`, `cost_usd_micros`, `cost_source`,
+`priced_all`, `epoch`). `output_tokens_total` equals `consumption.output`, for
+hubs that predate the field.
+
+The ledger and the cursor offsets are saved to
+`<bridge data>/usage/<instance>.json`.
+
+- **Kept:** `/clear`, a new session, compaction, a rollover restart and a
+  bridge restart all keep the ledger.
+- **Ended:** only a hub restart (`capture_final` with `reset_live`) moves it
+  into `token_usage_final` and starts a new epoch.
+- **Context:** context still comes from the newest main-chain sample. The
+  hook's own `usage` block counts only when the bridge cannot open the
+  transcript.
+- **Subagents:** `subagent.stop` adds a cursor for `agent_transcript_path`.
+  It counts toward consumption, never toward context.
+- **Resumed session:** the history already in the file is primed (marked as
+  seen) and not counted. A Codex resume appends to the same rollout, and its
+  `total_token_usage` continues from the earlier totals.
+
 Hub traffic budget (T14). A status frame sent for any other reason carries a
 pending change and counts as its push, so no usage-only frame follows it. The
 hub writes the snapshot only when it differs from the stored one; an unchanged

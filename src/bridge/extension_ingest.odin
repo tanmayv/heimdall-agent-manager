@@ -159,11 +159,6 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		defer if has_activity do bridge_runtime_note_agent_activity(instance_id, activity, bridge_ext_activity_source(ev.provider))
 		defer if main_agent do bridge_rollover_on_ext_event(instance_id, has_activity && activity == "idle", now)
 
-		// Consumption and context from the bridge's own transcript cursor
-		// (file I/O, outside bridge_ext_mutex).
-		cursor_changed, cursor_model_changed: bool
-		if ext_owns_context do cursor_changed, cursor_model_changed = bridge_ext_usage_transcript_step(instance_id, ev, main_agent, resume, now)
-
 		sync.mutex_lock(&bridge_ext_mutex)
 		s := bridge_ext_state_locked(instance_id)
 		if s == nil {
@@ -192,9 +187,15 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 			if s.token_usage.transcript_ok do folded.has_usage = false
 			token_changed, model_changed = bridge_ext_token_fold_locked(s, instance_id, folded, now)
 		}
-		token_changed ||= cursor_changed
-		model_changed ||= cursor_model_changed
 		sync.mutex_unlock(&bridge_ext_mutex)
+		// Consumption and context from the bridge's own transcript cursor
+		// (file I/O, outside bridge_ext_mutex). After the fold, so a session
+		// start's reset never wipes the context the cursor just read.
+		if ext_owns_context {
+			cursor_changed, cursor_model_changed := bridge_ext_usage_transcript_step(instance_id, ev, main_agent, resume, now)
+			token_changed ||= cursor_changed
+			model_changed ||= cursor_model_changed
+		}
 		if model_changed do bridge_ext_observed_window_refresh(instance_id)
 		// Only the throttled snapshot goes upstream (agent_instance_status.token_usage).
 		if token_changed do bridge_ext_token_enqueue_due(now, instance_id)

@@ -403,7 +403,8 @@ bridge_ext_token_mark_pushed :: proc(u: ^Bridge_Ext_Token_Usage, now: i64) {
 // warn_pct and rollover_pct (shipped config thresholds) are always present;
 // reported_window and window_mismatch appear once the provider reported a
 // window. usage_supported is written once a hello was seen. run_count > 0 is written as the run the counters belong to.
-// consumption (the run's ledger) is written once the instance has one;
+// consumption (the run's ledger) is written once the bridge read the
+// transcript or the ledger counted anything;
 // output_tokens_total then equals consumption.output, for hubs that predate
 // consumption.
 bridge_ext_token_usage_write_json :: proc(b: ^strings.Builder, u: Bridge_Ext_Token_Usage, run_count := 0) {
@@ -424,7 +425,8 @@ bridge_ext_token_usage_write_json :: proc(b: ^strings.Builder, u: Bridge_Ext_Tok
 	if u.reported_window > 0 do strings.write_string(b, fmt.tprintf(",\"reported_window\":%d,\"window_mismatch\":%v", u.reported_window, u.window_mismatch))
 	if pct := bridge_ext_token_usage_context_pct(u); pct >= 0 do strings.write_string(b, fmt.tprintf(",\"context_pct\":%d", pct))
 	if total, has := bridge_ext_token_usage_output_total(u); has do strings.write_string(b, fmt.tprintf(",\"output_tokens_total\":%d", total))
-	if u.ledger_ready do bridge_ext_token_usage_write_consumption(b, u.ledger)
+	// Zeros only when they are real: the transcript was read, or something counted.
+	if u.ledger_ready && (u.transcript_ok || usage_ledger_has_usage(u.ledger)) do bridge_ext_token_usage_write_consumption(b, u.ledger)
 	if u.has_usage_cap do strings.write_string(b, fmt.tprintf(",\"usage_supported\":%v", u.usage_supported))
 	if run_count > 0 do strings.write_string(b, fmt.tprintf(",\"run_count\":%d", run_count))
 	strings.write_string(b, fmt.tprintf(",\"compactions\":%d,\"updated_at_ms\":%d}}", u.compactions, u.updated_at_ms))
