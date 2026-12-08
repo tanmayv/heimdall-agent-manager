@@ -70,11 +70,6 @@ export function personTabPlace(state: unknown, stored: AuxPanesState | null, ses
 
 type LinkState = 'opening' | 'missing' | 'no-workspace' | 'error';
 
-/**
- * #/streams/<id>: resolves a shared-tab link and moves on to a conversation
- * with the Browser tab open in its side panel. Shown only while that happens, or
- * when the link no longer leads anywhere.
- */
 const LINK_COPY: Record<Exclude<LinkState, 'opening'>, { title: string; detail: string }> = {
   missing: {
     title: 'This shared tab is no longer open',
@@ -87,6 +82,11 @@ const LINK_COPY: Record<Exclude<LinkState, 'opening'>, { title: string; detail: 
   error: { title: 'Could not open the shared tab', detail: 'Check your connection and try again.' },
 };
 
+/**
+ * #/streams/<id>: resolves a shared-tab link and moves on to a conversation
+ * with the Browser tab open in its side panel. Shown only while that happens, or
+ * when the link no longer leads anywhere.
+ */
 export default function SharedTabLinkPage({ sessionId }: { sessionId: string }) {
   const dispatch = useDispatch();
   const store = useStore();

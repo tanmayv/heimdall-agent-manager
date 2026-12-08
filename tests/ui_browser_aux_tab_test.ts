@@ -263,6 +263,7 @@ test('Copy link copies the tab\'s #/streams link from an icon-only button with b
       const button = q('browser-copy-link');
       assert.ok(button, 'the toolbar has Copy link');
       assert.ok(button.closest('[data-debug-id="browser-toolbar"]'));
+      assert.equal(button.getAttribute('type'), 'button', 'beside the address, it never submits it');
       assert.equal(button.getAttribute('aria-label'), 'Copy link');
       assert.equal(button.getAttribute('title'), 'Copy link', 'the tooltip names it');
       assert.equal(button.textContent, '', 'icon only, no text label');

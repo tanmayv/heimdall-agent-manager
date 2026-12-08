@@ -391,8 +391,8 @@ be open at once, each bound to its own session.
   or close.
 - **Toolbar:** back, forward, reload (spins while the page loads), the address
   bar (Enter navigates; a bare host gets `https://`; other schemes are refused
-  before they reach the Hub), a Copy link icon button and Take control /
-  Release. The tab title follows the page title.
+  before they reach the Hub) with a Copy link icon button beside it, and
+  Take control / Release. The tab title follows the page title.
 - **Copy link** copies `<origin>/#/streams/<session_id>` for any bound
   session, a person's or an agent's, stream or desktop; its icon and tooltip
   read Copied for two seconds. Paste it to an agent to hand over that exact tab.

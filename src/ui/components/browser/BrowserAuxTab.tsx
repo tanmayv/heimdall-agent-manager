@@ -291,7 +291,7 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
           onClick={() => session.history('forward')} data-debug-id="browser-forward" />
         <IconButton icon="refresh" label={busy ? 'Loading, reload' : 'Reload'} size={iconSize} disabled={!live}
           loading={busy} onClick={() => session.history('reload')} data-debug-id="browser-reload" />
-        <form onSubmit={submitAddress} className="order-last flex min-w-0 basis-full items-center sm:order-none sm:basis-0 sm:flex-1">
+        <form onSubmit={submitAddress} className="order-last flex min-w-0 basis-full items-center gap-1 sm:order-none sm:basis-0 sm:flex-1">
           <label className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-2 focus-within:border-accent focus-within:shadow-focus">
             <span className="sr-only">Web address</span>
             <Icon name={busy ? 'clock' : 'search'} size="sm" className="shrink-0 text-muted" />
@@ -319,8 +319,9 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
               className="min-w-0 flex-1 bg-transparent py-1.5 font-mono text-[length:var(--text-code-sm-size)] text-primary outline-none placeholder:font-sans placeholder:text-muted"
             />
           </label>
+          {/* Beside the address it names; on a phone the address row has the room. */}
+          <CopyTabLinkButton sessionId={sessionId} size={iconSize} />
         </form>
-        <CopyTabLinkButton sessionId={sessionId} size={iconSize} />
         {canSwitch ? (
           <IconButton
             icon={desktop ? 'globe' : 'device'}
@@ -485,6 +486,35 @@ const cancelFrame = (handle: number) => {
 };
 
 /**
+ * Copies this tab's link (<origin>/#/streams/<id>), for a person to hand the
+ * exact tab to an agent or open it on another device. Icon-only; the icon and
+ * tooltip read "Copied" for a moment after a copy.
+ */
+function CopyTabLinkButton({ sessionId, size }: { sessionId: string; size: 'sm' | 'md' }) {
+  // The time of the last copy: a second copy restarts the 2 s feedback.
+  const [copiedAt, setCopiedAt] = useState(0);
+  const copied = copiedAt > 0;
+  useEffect(() => {
+    if (!copiedAt) return;
+    const timer = setTimeout(() => setCopiedAt(0), 2000);
+    return () => clearTimeout(timer);
+  }, [copiedAt]);
+  return (
+    <IconButton
+      type="button"
+      icon={copied ? 'check' : 'link'}
+      label={copied ? 'Copied' : 'Copy link'}
+      size={size}
+      data-debug-id="browser-copy-link"
+      onClick={() => {
+        void navigator.clipboard?.writeText(browserTabLink(sessionId, window.location.origin))
+          .then(() => setCopiedAt(Date.now()), () => undefined);
+      }}
+    />
+  );
+}
+
+/**
  * The page area of a desktop-backed session shown in this window: the desktop
  * app's native view is created (once per session) and kept over this element
  * each frame (pane resizes and moves, tab switches, window zoom). It hides
@@ -493,32 +523,6 @@ const cancelFrame = (handle: number) => {
  * only once no tab shows the session (retainDesktopBrowserViews). The control
  * state frames it, and the agent cursor is drawn over it by the app.
  */
-/**
- * Copies this tab's link (<origin>/#/streams/<id>), for a person to hand the
- * exact tab to an agent or open it on another device. Icon-only; the icon and
- * tooltip read "Copied" for a moment after a copy.
- */
-function CopyTabLinkButton({ sessionId, size }: { sessionId: string; size: 'sm' | 'md' }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  return (
-    <IconButton
-      icon={copied ? 'check' : 'link'}
-      label={copied ? 'Copied' : 'Copy link'}
-      size={size}
-      data-debug-id="browser-copy-link"
-      onClick={() => {
-        void navigator.clipboard?.writeText(browserTabLink(sessionId, window.location.origin))
-          .then(() => setCopied(true), () => undefined);
-      }}
-    />
-  );
-}
-
 function DesktopBrowserViewport({ host, sessionId, bridgeId, url, live, pageVisible, viewer, cursor, control, onError }: {
   host: DesktopBrowserHost;
   sessionId: string;
