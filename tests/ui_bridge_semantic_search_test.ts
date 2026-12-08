@@ -13,6 +13,7 @@ import {
   formatMegabytes,
   parseEmbeddingReply,
   semanticPlatformUnsupported,
+  semanticRequirements,
   semanticState,
   semanticStatus,
   semanticSwitchBody,
@@ -78,6 +79,29 @@ test('On is the small tier; idle-only is suggested from the host type; platforms
   assert.equal(semanticPlatformUnsupported({ machine_os: 'darwin', target: 'darwin-arm64' }), '');
 });
 
+test('requirements say what the user must do before turning semantic search on', () => {
+  const met = (reqs: ReturnType<typeof semanticRequirements>) => Object.fromEntries(reqs.map((r) => [r.id, r.met]));
+  const off = semanticRequirements({ online: true, platformReason: '', reply: reply({ config: OFF, status: 'disabled', state: 'off' }) });
+  assert.deepEqual(off.map((r) => r.id), ['online', 'platform', 'worker', 'vault', 'download']);
+  assert.deepEqual(met(off), { online: true, platform: true, worker: undefined, vault: undefined, download: undefined });
+  assert.match(off.find((r) => r.id === 'download')!.text, /bge-small-en-v1\.5 model \(25 MB\) once/);
+  const offline = semanticRequirements({ online: false, platformReason: '' });
+  assert.equal(met(offline).online, false);
+  assert.match(offline[0].text, /start ham-bridge/);
+  const windows = semanticRequirements({ online: true, platformReason: 'not on Windows' });
+  assert.equal(met(windows).platform, false);
+  const noWorker = semanticRequirements({ online: true, platformReason: '', reply: reply({ state: 'unsupported', status: 'unsupported', last_error: 'No worker.' }) });
+  assert.equal(met(noWorker).worker, false);
+  assert.match(noWorker.find((r) => r.id === 'worker')!.text, /Update this bridge/);
+  const locked = semanticRequirements({ online: true, platformReason: '', reply: reply({ state: 'building', status: 'locked', worker: 'bundle', download_bytes: SMALL.bytes, download_total: SMALL.bytes }) });
+  assert.deepEqual(met(locked), { online: true, platform: true, worker: true, vault: false, download: true });
+  assert.match(locked.find((r) => r.id === 'vault')!.text, /Unlock this bridge's vault/);
+  const badPin = semanticRequirements({ online: true, platformReason: '', reply: reply({ state: 'error', download_bytes: SMALL.bytes, download_total: SMALL.bytes }) });
+  assert.equal(met(badPin).download, undefined, 'a failed download is not shown as done');
+  const ready = semanticRequirements({ online: true, platformReason: '', reply: reply({ state: 'ready', status: 'ready', worker: 'bundle', download_bytes: SMALL.bytes, download_total: SMALL.bytes }) });
+  assert.ok(ready.every((r) => r.met === true));
+});
+
 type Req = { path: string; method: string; body: any };
 
 async function render(props: Record<string, unknown>, respond: (req: Req) => EmbeddingReply | Response) {
@@ -120,6 +144,9 @@ test('turning On saves the small tier with the suggested idle-only and shows pro
     assert.equal(toggle.getAttribute('role'), 'switch');
     assert.equal(toggle.getAttribute('aria-checked'), 'false');
     assert.match(view.q('-status').textContent!, /Off\. Search uses keywords only\./);
+    assert.match(view.q('-requirements').textContent!, /Before you turn it on/);
+    assert.equal(view.q('-requirement-online').dataset.met, 'true');
+    assert.match(view.q('-next-step').textContent!, /Turn on the switch to start/);
     await click(toggle);
     const put = view.requests.find((r) => r.method === 'PUT')!;
     assert.deepEqual(put.body, { tier: 'small', model: '', idle_only: true }, 'macOS suggests idle-only');
@@ -132,6 +159,7 @@ test('turning On saves the small tier with the suggested idle-only and shows pro
     assert.match(view.q('-status').textContent!, /^Ready\. /);
     assert.equal(view.container.querySelector('[role="progressbar"]'), null, 'no progress once Ready');
     assert.equal(view.q('').dataset.state, 'ready');
+    assert.equal(view.q('-requirements'), null, 'requirements hide once it works');
     const settled = view.requests.length;
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
     assert.equal(view.requests.length, settled, 'polling stops at Ready');
@@ -166,10 +194,14 @@ test('unsupported bridges show the switch disabled with the reason', async () =>
     assert.equal((windows.q('-toggle') as HTMLButtonElement).disabled, true);
     assert.match(windows.q('-status').textContent!, /not available on Windows bridges/);
     assert.match(windows.q('-pill').textContent!, /Unavailable/);
+    assert.equal(windows.q('-requirement-platform').dataset.met, 'false');
+    assert.match(windows.q('-next-step').textContent!, /Fix the items marked above/);
   } finally { windows.close(); }
   const reported = await render({}, () => reply({ state: 'unsupported', status: 'unsupported', last_error: 'No ham-embedding worker that reports protocol 1 was found.' }));
   try {
     assert.match(reported.q('-status').textContent!, /No ham-embedding worker/);
+    assert.match(reported.q('-requirements').textContent!, /What this bridge needs/);
+    assert.equal(reported.q('-requirement-worker').dataset.met, 'false');
     assert.equal((reported.q('-toggle') as HTMLButtonElement).disabled, false, 'a CLI-enabled unsupported bridge can still be turned Off');
   } finally { reported.close(); }
 });

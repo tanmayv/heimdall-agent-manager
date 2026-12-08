@@ -207,6 +207,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
 
         <ProviderProfilesSurface key={id} bridge={bridge} />
 
+        <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={local} />
+
         <section className="space-y-3" aria-labelledby={`bridge-access-${id}`}>
           <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
           <BridgeVaultKeyButton bridgeId={id} />
@@ -227,7 +229,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
                 <option value="disabled">Off</option>
               </Select>
             </FormField>
-            <BridgeSemanticSearch bridgeId={id} bridge={bridge} online={online} thisMachine={local} />
             <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
             <BridgeRecentErrorsCard bridgeId={id} />
             <Text role="caption" tone="muted">Bridge {id} · {formatBridgeVersion(bridge) || 'unknown version'}</Text>

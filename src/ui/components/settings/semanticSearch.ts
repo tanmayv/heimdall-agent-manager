@@ -137,3 +137,42 @@ export function selectedModel(reply: EmbeddingReply): EmbeddingModel | undefined
 export function semanticStillWorking(state: SemanticState): boolean {
   return state === 'downloading' || state === 'building';
 }
+
+/** One thing the bridge needs before semantic search can run. */
+export interface SemanticRequirement {
+  id: 'online' | 'platform' | 'worker' | 'vault' | 'download';
+  /** true: in place; false: the user must act; undefined: not known yet (shown as information). */
+  met?: boolean;
+  text: string;
+}
+
+/**
+ * What turning semantic search on needs, in words the user can act on. Facts
+ * the page cannot know until the switch is on (the worker, the vault) stay
+ * informational until the bridge reports them.
+ */
+export function semanticRequirements({ online, platformReason, reply }: {
+  online: boolean; platformReason: string; reply?: EmbeddingReply;
+}): SemanticRequirement[] {
+  const on = semanticEnabled(reply?.config);
+  const state = reply ? semanticState(reply) : undefined;
+  const small = reply?.models.find((m) => m.tier === SEMANTIC_ON_TIER);
+  const workerMissing = on && state === 'unsupported' && !platformReason;
+  return [
+    online
+      ? { id: 'online', met: true, text: 'This bridge is connected.' }
+      : { id: 'online', met: false, text: 'Connect this bridge: start ham-bridge on its machine.' },
+    platformReason
+      ? { id: 'platform', met: false, text: 'Needs a Linux or macOS bridge. Windows, Termux and Android bridges are not supported yet.' }
+      : { id: 'platform', met: true, text: 'Runs on Linux and macOS bridges.' },
+    workerMissing
+      ? { id: 'worker', met: false, text: 'Update this bridge. Its release must include the ham-embedding worker next to ham-bridge.' }
+      : { id: 'worker', met: on && !!reply?.worker ? true : undefined, text: 'Uses the ham-embedding worker that ships with ham-bridge.' },
+    reply?.status === 'locked'
+      ? { id: 'vault', met: false, text: 'Unlock this bridge\'s vault. Vectors are stored encrypted and wait until it is unlocked.' }
+      : { id: 'vault', met: on && state === 'ready' ? true : undefined, text: 'Needs this bridge\'s vault unlocked, because vectors are stored encrypted.' },
+    // Building or Ready means the weights passed their pin; an error may be a bad download.
+    { id: 'download', met: on && (state === 'building' || state === 'ready') && (reply?.download_bytes ?? 0) > 0 && reply?.download_bytes === reply?.download_total ? true : undefined,
+      text: `Downloads ${small ? `the ${small.id} model (${formatMegabytes(small.bytes)})` : 'a small model'} once, the first time you turn it on.` },
+  ];
+}

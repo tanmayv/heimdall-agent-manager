@@ -8,6 +8,7 @@ import {
   selectedModel,
   semanticEnabled,
   semanticPlatformUnsupported,
+  semanticRequirements,
   semanticStatus,
   semanticStillWorking,
   semanticSwitchBody,
@@ -87,10 +88,14 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
     : platformReason && !on ? { tone: 'warning' as const, text: platformReason }
     : loadError && !reply ? { tone: 'danger' as const, text: loadError }
     : status || { tone: 'neutral' as const, text: 'Loading…' };
+  const requirements = semanticRequirements({ online, platformReason, reply });
+  const blocked = requirements.some((r) => r.met === false);
+  // Show what the bridge needs until it is on and working; keep it while something blocks it.
+  const showRequirements = !on || blocked || status?.state === 'error';
   const stateWord = !online ? 'Offline' : !reply ? (loadError ? 'Unavailable' : 'Loading') : platformReason && !on ? 'Unavailable'
     : ({ off: 'Off', downloading: 'Downloading', building: 'Building', ready: 'Ready', unsupported: 'Unavailable', error: 'Failed' } as const)[status!.state];
 
-  return <section className="space-y-3 border-t border-subtle pt-4" aria-labelledby={`${ids}-title`} data-debug-id={debug} data-state={!online ? 'offline' : status?.state || 'loading'}>
+  return <section className="space-y-3" aria-labelledby={`${ids}-title`} data-debug-id={debug} data-state={!online ? 'offline' : status?.state || 'loading'}>
     <div className="flex items-start justify-between gap-4">
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
@@ -116,6 +121,20 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
       {online && status && semanticStillWorking(status.state) && !saving
         ? <ProgressBar size="sm" label={status.text} value={status.progress} tone="accent" /> : null}
     </div>
+    {showRequirements ? <div className="space-y-2 rounded-xl border border-subtle bg-surface p-4" data-debug-id={`${debug}-requirements`}>
+      <Text as="h3" role="label" tone="muted">{on ? 'What this bridge needs' : 'Before you turn it on'}</Text>
+      <ul className="space-y-1.5">
+        {requirements.map((r) => <li key={r.id} data-debug-id={`${debug}-requirement-${r.id}`} data-met={r.met === undefined ? 'unknown' : String(r.met)}>
+          <Text as="span" role="body-sm" tone={r.met === false ? 'warning' : 'muted'} className="flex items-start gap-2">
+            <Icon name={r.met === true ? 'check' : r.met === false ? 'alert' : 'info'} size="sm" className="mt-0.5 shrink-0" />
+            <span className="min-w-0">{r.met === true ? <span className="sr-only">Done: </span> : r.met === false ? <span className="sr-only">Action needed: </span> : null}{r.text}</span>
+          </Text>
+        </li>)}
+      </ul>
+      {!on ? <Text as="p" role="body-sm" data-debug-id={`${debug}-next-step`}>
+        {blocked ? 'Fix the items marked above, then turn on the switch.' : 'Turn on the switch to start. Progress shows here, and search keeps using keywords until it is ready.'}
+      </Text> : null}
+    </div> : null}
     {saveError ? <Text as="p" role="body-sm" tone="danger" data-debug-id={`${debug}-error`}><span role="alert">{saveError}</span></Text> : null}
     {online && (reply || loadError) ? <div className="flex flex-wrap items-center gap-2">
       {reply ? <Button size="sm" variant="ghost" aria-expanded={detailsOpen} aria-controls={`${ids}-details`} data-debug-id={`${debug}-details-toggle`}
