@@ -239,6 +239,105 @@ acp_driver_acp_usage_cost_and_prompt_samples :: proc(t: ^testing.T) {
     testing.expect(t, len(got) == 1 && got[0].kind == .Occupancy && !ag.usage_cost_reported)
 }
 
+// Without an explicitly selected model, Claude's usage is priced as the model
+// claude-agent-acp names in usage_update _meta["_claude/model"]: the cost
+// sample and later prompt samples carry it. A priced selected model wins; an
+// unpriced selection (a catalog alias such as "sonnet") yields to the
+// reported model; a missing, empty or non-string _meta model changes nothing;
+// a provider without a usage_meta_model_key ignores the key.
+@(test)
+acp_driver_acp_usage_model_from_meta :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    saved_dir, scratch := usage_test_scratch_begin("acp-meta-unit"); defer usage_test_scratch_end(saved_dir, scratch)
+    update :: proc(meta: string) -> string {
+        return strings.concatenate({`{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":10,"size":200000,"cost":{"amount":0.1,"currency":"USD"}`, meta, `}}`}, context.temp_allocator)
+    }
+    prompt := acp_event_object(`{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5}}`)
+    out := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+
+    // No selection: the _meta model prices the cost and the prompt samples.
+    r := ACP_Runtime{session = "s", provider = "claude"}
+    defer delete(r.usage_model)
+    r.d.current_input = "msg_1"
+    got := usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
+    if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-sonnet-5-5")
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("1"), prompt, &out)
+    if testing.expect_value(t, len(out), 1) do testing.expect_value(t, out[0].model, "claude-sonnet-5-5")
+    _, priced := pricing_cost(r.provider, out[0].model if len(out) == 1 else "", {input_uncached = 10, output = 5})
+    testing.expect(t, priced, "the reported model is priced")
+    // A later update without a usable model keeps the one already reported;
+    // a new one replaces it.
+    for meta in ([]string{``, `,"_meta":null`, `,"_meta":{}`, `,"_meta":{"_claude/model":""}`, `,"_meta":{"_claude/model":"  "}`, `,"_meta":{"_claude/model":5}`}) {
+        got = usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(meta))
+        testing.expectf(t, len(got) == 2 && got[1].model == "claude-sonnet-5-5", "%s keeps the reported model", meta)
+    }
+    got = usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-opus-5-5"}`))
+    if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-opus-5-5")
+
+    // An explicitly selected, priced model is not overridden by the reported one.
+    acp_runtime_replace(&r.model, "claude-haiku-4-5"); defer delete(r.model)
+    _, priced = pricing_lookup(r.provider, r.model)
+    testing.expect(t, priced, "the selected model is priced")
+    got = usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
+    if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-haiku-4-5")
+    clear(&out)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("2"), prompt, &out)
+    if testing.expect_value(t, len(out), 1) do testing.expect_value(t, out[0].model, "claude-haiku-4-5")
+    // An unpriced selection (an alias) is priced as the reported model, and
+    // stays as it was while none is reported.
+    acp_runtime_replace(&r.model, "sonnet")
+    got = usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(``))
+    if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-sonnet-5-5")
+    alias := ACP_Runtime{session = "s", provider = "claude", model = "sonnet"}
+    got = usage_test_samples(&alias, acp_driver_acp_usage, "session/update", update(``))
+    if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "sonnet")
+
+    // Without any _meta model the samples stay unpriced, as before.
+    bare := ACP_Runtime{session = "s", provider = "claude"}
+    defer delete(bare.usage_model)
+    for meta in ([]string{``, `,"_meta":{}`, `,"_meta":{"_claude/model":""}`, `,"_meta":{"other":"claude-sonnet-5-5"}`}) {
+        got = usage_test_samples(&bare, acp_driver_acp_usage, "session/update", update(meta))
+        testing.expectf(t, len(got) == 2 && got[1].model == "" && bare.usage_model == "", "%s leaves the model unknown", meta)
+    }
+    clear(&out)
+    acp_driver_acp_prompt_usage(&bare, ACP_RPC_ID("3"), prompt, &out)
+    if testing.expect_value(t, len(out), 1) do testing.expect_value(t, out[0].model, "")
+
+    // A provider without a usage_meta_model_key ignores Claude's key.
+    generic := ACP_Runtime{session = "s", provider = "opencode"}
+    defer delete(generic.usage_model)
+    got = usage_test_samples(&generic, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
+    testing.expect(t, len(got) == 2 && got[1].model == "" && generic.usage_model == "")
+}
+
+// Through the runtime: a Claude session whose selection is an unpriced alias
+// (the harness selects "sonnet") gets a non-zero estimate from the _meta
+// model, while its reported cost still wins.
+@(test)
+acp_usage_meta_model_prices_estimate :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    old := bridge_local_token_records; bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, allocator = runtime.heap_allocator())
+    defer { delete(bridge_local_token_records); bridge_local_token_records = old }
+    saved_dir, scratch := usage_test_scratch_begin("acp-meta-model"); defer usage_test_scratch_end(saved_dir, scratch)
+    instance := "inst_acp_usage_meta_model"
+    f: T4_Runtime_Test; usage_test_open(&f, instance); defer usage_test_close(&f, instance)
+    sync.mutex_lock(&bridge_runtime_mutex)
+    for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance do inst.runtime_transport = acp_agent_runtime.transport
+    sync.mutex_unlock(&bridge_runtime_mutex)
+    defer bridge_rollover_forget(instance)
+    _, priced := pricing_lookup(f.r.provider, f.r.model)
+    testing.expect(t, !priced, "the selection is an unpriced alias")
+    codex_test_frame(t, &f, 1, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000,"cost":{"amount":0.42,"currency":"USD"},"_meta":{"_claude/model":"claude-sonnet-5-5"}}}}`)
+    f.r.initialized = true; f.r.d.ready = true; acp_runtime_replace(&f.r.d.phase, "ready")
+    testing.expect(t, t4_runtime_call(&f, "compact"))
+    t4_runtime_reply(t, &f, 0, `{"stopReason":"end_turn","usage":{"totalTokens":5100,"inputTokens":2500,"outputTokens":500,"cachedReadTokens":2000,"cachedWriteTokens":100}}`, 2)
+    l := usage_test_ledger(instance)
+    testing.expect_value(t, l.requests, i64(1))
+    testing.expect(t, l.cost_estimate_micros > 0, "the prompt is priced as the reported model")
+    testing.expect_value(t, l.cost_micros, i64(420000))
+    testing.expect_value(t, l.source, Usage_Cost_Source.Reported)
+}
+
 // The instance's usage ledger (T3's Bridge_Ext_Token_Usage.ledger), copied
 // out without its maps.
 Usage_Test_Ledger :: struct {

@@ -104,8 +104,9 @@ ACP_Runtime :: struct {
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
     // Usage (acp_runtime_usage_emit). usage_model: the concrete model the
-    // protocol named for this session (Codex thread/start|resume `model`),
-    // "" = unknown; it prices consumption. usage_cost_reported: the session
+    // protocol named for this session (Codex thread/start|resume `model`,
+    // generic ACP usage_update _meta[usage_meta_model_key]), "" = unknown;
+    // it prices consumption. usage_cost_reported: the session
     // reported its own USD cost, so its per-prompt usage is no longer
     // estimated on top (a reported cost wins, REQ-USE-6).
     // usage_resume_pending: this session was resumed (thread/resume or

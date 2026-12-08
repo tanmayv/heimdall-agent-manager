@@ -160,8 +160,9 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
             session, _ := obj["sessionId"].(json.String)
             if session == "" { acp_runtime_error(r, "acp_protocol_error"); return }
             acp_runtime_replace(&r.session, string(session))
-            // A new session has not reported a cost yet.
+            // A new session has not reported a cost or its model yet.
             r.usage_cost_reported = false; r.usage_resume_pending = false
+            acp_runtime_replace(&r.usage_model, "")
         }
         r.d.replay_only = false
         acp_runtime_replace(&r.d.config_json, result.result_json)
@@ -382,12 +383,16 @@ acp_driver_acp_permission_relay :: proc(method, params, blocker, provider: strin
 // context becomes an Occupancy sample. A USD cost becomes a Cumulative cost
 // sample for the session stream with no tokens, so the ledger counts the
 // growth of the reported cost (REQ-USE-6); other currencies are ignored.
+// The model the descriptor's usage_meta_model_key names in the update's
+// _meta (Claude: "_claude/model") is remembered for the session; it prices
+// this and later samples (acp_driver_acp_usage_model).
 acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string, out: ^[dynamic]contracts.Usage_Sample) {
     if method != "session/update" do return
     obj := acp_event_object(params)
     if acp_event_string(obj, "sessionId") != r.session do return
     update, _ := obj["update"].(json.Object)
     if acp_event_string(update, "sessionUpdate") != "usage_update" do return
+    acp_driver_acp_usage_meta_model(r, update)
     used, used_ok := acp_event_integer(update, "used")
     if !used_ok || used < 0 do return
     occupancy := contracts.Usage_Sample{kind = .Occupancy, stream = r.session, context_tokens = used, has_context = true}
@@ -461,8 +466,29 @@ acp_driver_acp_counts_consumption :: proc(r: ^ACP_Runtime) -> bool {
     return !d.usage_context_only
 }
 
-// The model that prices generic ACP usage: the selected model, else "".
+// The model that prices generic ACP usage. An explicitly selected model the
+// pricing table knows wins (the agent was told to run it). A selection the
+// table does not price is a catalog alias (claude-agent-acp offers "default",
+// "sonnet", "opus", ...), so the concrete model the agent reported in
+// usage_update _meta prices it instead; without a reported model the
+// selection stays as before. No selection: the reported model, else ""
+// (unpriced).
 acp_driver_acp_usage_model :: proc(r: ^ACP_Runtime) -> string {
-    return r.model if acp_runtime_model_selected(r) else ""
+    if !acp_runtime_model_selected(r) do return r.usage_model
+    if r.usage_model == "" do return r.model
+    if _, priced := pricing_lookup(r.provider, r.model); priced do return r.model
+    return r.usage_model
+}
+
+// Remembers the model a usage_update's _meta names under the descriptor's
+// usage_meta_model_key. A missing, empty, non-string or oversized value
+// keeps the model already known.
+acp_driver_acp_usage_meta_model :: proc(r: ^ACP_Runtime, update: json.Object) {
+    d, _ := contracts.provider_descriptor(r.provider)
+    if d.usage_meta_model_key == "" do return
+    meta, _ := update["_meta"].(json.Object)
+    model := strings.trim_space(acp_event_string(meta, d.usage_meta_model_key))
+    if model == "" || len(model) > 256 do return
+    acp_runtime_replace(&r.usage_model, model)
 }
 ACP_USAGE_SOURCE :: "acp_usage_update"
