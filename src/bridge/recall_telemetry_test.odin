@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:log"
 import "core:slice"
@@ -315,4 +316,83 @@ test_recall_telemetry_task_outcome_counts_a_lease_once :: proc(t: ^testing.T) {
 	testing.expect(t, recall_telemetry_task_first("lease_t5_once"))
 	testing.expect(t, !recall_telemetry_task_first("lease_t5_once"), "a TASK.md refresh in the same lease is not a new task")
 	testing.expect(t, recall_telemetry_task_first("lease_t5_other"))
+}
+
+// REQ-HUNS-1: a message whose lookup found relevant hits but delivered no hint
+// lands in exactly one bucket; misses without hits stay uncounted.
+@(test)
+test_recall_telemetry_found_but_not_sent_buckets :: proc(t: ^testing.T) {
+	Case :: struct { result: Recall_Hint_Result, found: bool, duplicate, none, fenced, late: u64 }
+	cases := []Case{
+		{.Already_Sent, true, 1, 0, 0, 0},
+		{.Duplicate, true, 1, 0, 0, 0},
+		{.Duplicate, false, 0, 0, 0, 0},
+		{.No_Relevant_Hit, true, 0, 1, 0, 0},
+		{.Too_Short, false, 0, 1, 0, 0},
+		{.Vault_Locked, true, 0, 0, 1, 0},
+		{.Not_Ready, true, 0, 0, 1, 0},
+		{.Vault_Locked, false, 0, 0, 0, 0},
+		{.Not_Ready, false, 0, 0, 0, 0},
+		{.Expired, true, 0, 0, 0, 1},
+		{.Replied, true, 0, 0, 0, 1},
+		{.Missing_Message, true, 0, 0, 0, 1},
+		{.Expired, false, 0, 0, 0, 0},
+		{.Replied, false, 0, 0, 0, 0},
+		// Counted once, when the refused notice resolves as dropped.
+		{.Queue_Failed, true, 0, 0, 0, 0},
+		{.Deadline, false, 0, 0, 0, 0},
+		{.Query_Error, false, 0, 0, 0, 0},
+		{.Sent, true, 0, 0, 0, 0},
+	}
+	for c in cases {
+		counters: Recall_Telemetry_Counters
+		recall_telemetry_hint_outcome_into(&counters, true, c.result, c.found)
+		got := recall_telemetry_drain_counters(&counters)
+		testing.expectf(t, got.hint_duplicate == c.duplicate && got.hint_none == c.none &&
+			got.hint_unsent[.Fenced] == c.fenced && got.hint_unsent[.Late] == c.late && got.hint_unsent[.Failed] == 0,
+			"%v found=%v: duplicate %d none %d fenced %d late %d", c.result, c.found,
+			got.hint_duplicate, got.hint_none, got.hint_unsent[.Fenced], got.hint_unsent[.Late])
+	}
+	off: Recall_Telemetry_Counters
+	recall_telemetry_hint_outcome_into(&off, false, .Vault_Locked, true)
+	testing.expect_value(t, recall_telemetry_drain_counters(&off), Recall_Telemetry_Snapshot{})
+
+	// The new counters reach the window as valid registry rows.
+	c: Recall_Telemetry_Counters
+	sync.atomic_add(&c.hint_unsent[.Fenced], 2)
+	sync.atomic_add(&c.hint_unsent[.Late], 1)
+	sync.atomic_add(&c.hint_unsent[.Failed], 3)
+	w := Bridge_Telemetry_Window{start = contracts.BRIDGE_TELEMETRY_WINDOW_MS * 100}
+	bridge_telemetry_add_recall(&w, recall_telemetry_drain_counters(&c))
+	rows := recall_telemetry_test_rows(t, &w)
+	testing.expect_value(t, len(rows), 3)
+	testing.expect_value(t, rows["recall.hint_unsent_fenced_count"].count, 2)
+	testing.expect_value(t, rows["recall.hint_unsent_late_count"].count, 1)
+	testing.expect_value(t, rows["recall.hint_unsent_failed_count"].count, 3)
+}
+
+// A reserved notice that the runtime drops counts once as failed; a delivered
+// one or a repeated resolution does not.
+@(test)
+test_recall_telemetry_dropped_notice_counts_once :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	context.allocator = runtime.heap_allocator()
+	previous := hint_route_test_begin(); defer hint_route_test_end(previous)
+	was := bridge_heartbeat_stats_enabled()
+	defer bridge_heartbeat_stats_set_enabled(was)
+	bridge_heartbeat_stats_set_enabled(true)
+	instance :: "inst_hint_unsent_failed"
+	room :: "chat_hint_unsent_failed"
+	defer hint_route_test_forget(room)
+	failed := proc() -> u64 { return sync.atomic_load(&bridge_recall_telemetry.hint_unsent[.Failed]) }
+
+	before := failed()
+	dropped := hint_route_test_reserve(t, instance, room, "msg_dropped", "ktop_18ee000000000051:section:1")
+	bridge_hint_notice_resolved(instance, dropped, false)
+	bridge_hint_notice_resolved(instance, dropped, false)
+	testing.expect_value(t, failed() - before, 1)
+
+	delivered := hint_route_test_reserve(t, instance, room, "msg_delivered", "ktop_18ee000000000052:section:1")
+	bridge_hint_notice_resolved(instance, delivered, true)
+	testing.expect_value(t, failed() - before, 1)
 }

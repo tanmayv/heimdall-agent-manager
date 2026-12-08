@@ -425,7 +425,7 @@
         "type": "prometheus",
         "uid": "heimdall-prometheus"
       },
-      "description": "Per user message: fired = new hint delivered; duplicate = relevant hits all shown before in that conversation; none = too short or nothing relevant. cited: distinct hint-shown memories or topics an agent later cited.",
+      "description": "Per user message: fired = new hint delivered; duplicate = relevant hits all shown before in that conversation; none = too short or nothing relevant; unsent_fenced / unsent_late / unsent_failed = relevant hits found but not sent (vault or index fenced it; answered or too old by then; notice refused or dropped). cited: distinct hint-shown memories or topics an agent later cited.",
       "fieldConfig": {
         "defaults": {
           "custom": {

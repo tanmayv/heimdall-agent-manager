@@ -67,10 +67,18 @@ export function RecallSparkline({ series, windowMs, label }: { series: RecallPoi
   </svg>;
 }
 
-interface DailySegment { key: string; label: string; tone: string; pick: (day: RecallDay) => number }
+interface DailyPart { label: string; pick: (day: RecallDay) => number }
+interface DailySegment { key: string; label: string; tone: string; pick: (day: RecallDay) => number; parts?: DailyPart[] }
+const NOT_SENT_PARTS: DailyPart[] = [
+  { label: 'fenced', pick: (day) => day.messages.fenced },
+  { label: 'too late', pick: (day) => day.messages.late },
+  { label: 'delivery failed', pick: (day) => day.messages.failed },
+];
 const MESSAGE_SEGMENTS: DailySegment[] = [
   { key: 'fresh', label: 'New hint', tone: 'success', pick: (day) => day.messages.fresh },
   { key: 'sent', label: 'Already sent', tone: 'info', pick: (day) => day.messages.sent },
+  { key: 'unsent', label: 'Found but not sent', tone: 'warning', parts: NOT_SENT_PARTS,
+    pick: (day) => NOT_SENT_PARTS.reduce((sum, part) => sum + part.pick(day), 0) },
   { key: 'none', label: 'No hint', tone: 'text-faint', pick: (day) => day.messages.none },
 ];
 const TASK_SEGMENTS: DailySegment[] = [
@@ -86,13 +94,17 @@ export function RecallDailyBars({ id, title, unit, days, segments }: { id: strin
   const totals = days.map((day) => segments.reduce((sum, segment) => sum + segment.pick(day), 0));
   const top = Math.max(...totals, 0);
   const describe = (day: RecallDay, total: number) => `${dayLabel(day.day)}: ${total.toLocaleString('en-GB')} ${unit}${total ? ` (${segments.map((segment) => `${segment.pick(day).toLocaleString('en-GB')} ${segment.label.toLowerCase()}`).join(', ')})` : ''}`;
+  /** Why a segment's items happened, e.g. "Found but not sent: 1 fenced, 2 too late". Empty when none did. */
+  const reasons = (day: RecallDay) => segments.filter((segment) => segment.parts && segment.pick(day) > 0)
+    .map((segment) => `${segment.label}: ${segment.parts!.filter((part) => part.pick(day) > 0).map((part) => `${part.pick(day).toLocaleString('en-GB')} ${part.label}`).join(', ')}`).join('. ');
+  const full = (day: RecallDay, total: number) => [describe(day, total), reasons(day)].filter(Boolean).join('. ');
   const shown = hovered ?? days.length - 1;
   const width = 280, height = 72, gap = 6, bar = (width - gap * (days.length - 1)) / Math.max(days.length, 1);
   return <div className="home-recall-daily" data-debug-id={`home-recall-${id}`}>
     <Text role="label">{title}</Text>
     {top === 0 ? <Text role="caption" tone="muted" data-debug-id={`home-recall-${id}-empty`}>No {unit} in the last {RECALL_DAYS} days</Text> : <>
       <svg className="home-recall-bars" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img"
-        aria-label={`${title}, last ${RECALL_DAYS} days: ${days.map((day, i) => describe(day, totals[i])).join('; ')}.`} onMouseLeave={() => setHovered(null)}>
+        aria-label={`${title}, last ${RECALL_DAYS} days: ${days.map((day, i) => full(day, totals[i])).join('; ')}.`} onMouseLeave={() => setHovered(null)}>
         {days.map((day, i) => {
           let y = height;
           return <g key={day.day} onMouseEnter={() => setHovered(i)} data-debug-id={`home-recall-${id}-day`}>
@@ -104,11 +116,12 @@ export function RecallDailyBars({ id, title, unit, days, segments }: { id: strin
               y -= h;
               return <rect key={segment.key} x={i * (bar + gap)} y={y} width={bar} height={h} style={{ fill: `var(--color-${segment.tone})` }} />;
             })}
-            <title>{describe(day, totals[i])}</title>
+            <title>{full(day, totals[i])}</title>
           </g>;
         })}
       </svg>
       <Text role="caption" tone="muted" aria-live="polite" data-debug-id={`home-recall-${id}-detail`}>{days[shown] ? describe(days[shown], totals[shown]) : ''}</Text>
+      {days[shown] && reasons(days[shown]) && <Text role="caption" tone="muted" data-debug-id={`home-recall-${id}-reasons`}>{reasons(days[shown])}</Text>}
     </>}
     <Legend items={segments.map(({ label, tone }) => ({ label, tone }))} />
   </div>;

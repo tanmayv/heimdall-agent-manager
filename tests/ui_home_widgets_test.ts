@@ -115,7 +115,7 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     assert.doesNotMatch(recall.textContent!, /Semantic share/);
     assert.equal(get('home-recall-messages').querySelectorAll('[data-debug-id="home-recall-messages-day"]').length, 7);
     assert.equal(get('home-recall-tasks').querySelectorAll('[data-debug-id="home-recall-tasks-day"]').length, 7);
-    assert.match(get('home-recall-messages').textContent!, /New hint.*Already sent.*No hint/s);
+    assert.match(get('home-recall-messages').textContent!, /New hint.*Already sent.*Found but not sent.*No hint/s);
     assert.match(get('home-recall-tasks').textContent!, /Prior work attached.*Nothing relevant.*Not loaded/s);
     assert.match(recall.textContent!, /Updated \d+ min ago, 30-minute windows/);
     assert.equal(get('home-recall-grafana').getAttribute('href'), 'https://grafana.example.net/d/heimdall-recall?var-bridge=mock-bridge-0');
@@ -209,13 +209,16 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: noGrafana }, now }));
     assert.equal(get('home-recall-grafana'), null, 'no Grafana link unless configured');
     // Hover totals: the latest day by default, then the hovered day.
-    assert.match(get('home-recall-messages-detail').textContent!, /^Sun 6 Dec: 27 messages \(12 new hint, 3 already sent, 12 no hint\)$/);
+    assert.match(get('home-recall-messages-detail').textContent!, /^Sun 6 Dec: 30 messages \(12 new hint, 3 already sent, 3 found but not sent, 12 no hint\)$/);
+    // Found but not sent is split by reason under the bars; the tasks chart has no reasons line.
+    assert.equal(get('home-recall-messages-reasons').textContent, 'Found but not sent: 1 fenced, 1 too late, 1 delivery failed');
+    assert.equal(get('home-recall-tasks-reasons'), null);
     const firstDay = get('home-recall-tasks').querySelector('[data-debug-id="home-recall-tasks-day"]')!;
     await act(async () => { firstDay.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
     assert.match(get('home-recall-tasks-detail').textContent!, /^Mon 30 Nov: /);
     // A week with no outcomes shows a zero state, not empty bars.
     const quiet = recallFromWire(recallFixture('live', now), labels);
-    for (const day of quiet.bridges[0].days) { day.messages = { fresh: 0, sent: 0, none: 0 }; day.tasks = { attached: 0, empty: 0, unavailable: 0 }; }
+    for (const day of quiet.bridges[0].days) { day.messages = { fresh: 0, sent: 0, none: 0, fenced: 0, late: 0, failed: 0 }; day.tasks = { attached: 0, empty: 0, unavailable: 0 }; }
     await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: quiet }, now }));
     assert.match(get('home-recall-messages-empty').textContent!, /No messages in the last 7 days/);
     assert.match(get('home-recall-tasks-empty').textContent!, /No task leases in the last 7 days/);
@@ -288,9 +291,9 @@ test('Recall wire adapter keeps the latest window, gaps and opted-out bridges', 
   assert.deepEqual(live.days.map((day) => new Date(day.day).toISOString().slice(0, 10)),
     ['2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06']);
   // 30 Nov is a full day of 48 windows; 6 Dec ends with the 08:30 window (18 windows).
-  assert.deepEqual(live.days[0].messages, { fresh: 36, sent: 8, none: 32 });
+  assert.deepEqual(live.days[0].messages, { fresh: 36, sent: 8, none: 32, fenced: 2, late: 3, failed: 1 });
   assert.deepEqual(live.days[0].tasks, { attached: 10, empty: 7, unavailable: 0 });
-  assert.deepEqual(live.days[6].messages, { fresh: 12, sent: 3, none: 12 });
+  assert.deepEqual(live.days[6].messages, { fresh: 12, sent: 3, none: 12, fenced: 1, late: 1, failed: 1 });
   assert.equal(live.days[6].tasks.attached, 16);
   assert.ok(live.days[6].tasks.attached > live.days[0].tasks.attached, 'tasks ramp up across the week');
   assert.equal(live.series[20].p95, null, 'a window without queries has no latency');

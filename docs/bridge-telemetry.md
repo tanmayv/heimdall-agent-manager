@@ -63,8 +63,11 @@ content or identifiers.
 | `recall.semantic_count` | those queries that used the vector arm (share = semantic / query) |
 | `recall.hint_fired_count` | message-time hints delivered to an agent |
 | `recall.hint_cited_count` | distinct memory or topic IDs cited in an agent write that a delivered hint had shown |
-| `recall.hint_duplicate_count` | user messages with relevant hits that were all shown before (or queued) in that conversation, so no new hint |
-| `recall.hint_none_count` | user messages with no hint: too short to look up, or no relevant hit. Operational misses (expired, replied, vault locked, deadline, busy) are not counted |
+| `recall.hint_duplicate_count` | user messages with relevant hits that were all shown before (or queued, including a hint that lost the race to one) in that conversation, so no new hint |
+| `recall.hint_none_count` | user messages with no hint: too short to look up, or no relevant hit. Operational misses before any hit was found (expired in the queue, vault locked, deadline, busy) are not counted |
+| `recall.hint_unsent_fenced_count` | user messages whose lookup found relevant hits, but the vault locked or the index was busy or rebuilt before the hint could be sent |
+| `recall.hint_unsent_late_count` | user messages whose lookup found relevant hits, but by then the agent had answered, the message changed, or it was older than 30 seconds |
+| `recall.hint_unsent_failed_count` | reserved hints that never reached the agent: the runtime refused the notice or dropped it before dispatch |
 | `recall.task_attached_count`, `recall.task_empty_count`, `recall.task_unavailable_count` | TASK.md prior work per lease (first render only): items attached, nothing relevant, or the visible not-loaded line. Disabled or unscoped briefs are not counted |
 | `recall.index_docs`, `recall.index_vectors` | row counts sampled with the resource sampler (skipped while the index is busy or locked) |
 | `recall.worker_rss_bytes` | RSS of `ham-embedding` processes from the same `ps` run |

@@ -42,10 +42,21 @@ RECALL_TELEMETRY_TASK_METRICS :: [Recall_Task_Outcome]string {
 	.Unavailable = "recall.task_unavailable_count",
 }
 
+// Why a message whose lookup found relevant hits delivered no hint, beyond
+// "already sent" (hint_duplicate). See recall_telemetry_hint_outcome_into.
+Recall_Hint_Unsent :: enum u8 {Fenced, Late, Failed}
+
+RECALL_TELEMETRY_UNSENT_METRICS :: [Recall_Hint_Unsent]string {
+	.Fenced = "recall.hint_unsent_fenced_count",
+	.Late = "recall.hint_unsent_late_count",
+	.Failed = "recall.hint_unsent_failed_count",
+}
+
 Recall_Telemetry_Counters :: struct {
 	latency: [Recall_Telemetry_Op]Recall_Telemetry_Latency,
 	semantic, hint_fired, hint_cited: u64,
 	hint_duplicate, hint_none: u64,
+	hint_unsent: [Recall_Hint_Unsent]u64,
 	task: [Recall_Task_Outcome]u64,
 }
 
@@ -57,6 +68,7 @@ Recall_Telemetry_Snapshot :: struct {
 	},
 	semantic, hint_fired, hint_cited: u64,
 	hint_duplicate, hint_none: u64,
+	hint_unsent: [Recall_Hint_Unsent]u64,
 	task: [Recall_Task_Outcome]u64,
 }
 
@@ -137,18 +149,33 @@ recall_telemetry_hint_fired :: proc() {
 }
 
 // Message outcomes that did not deliver a hint. A delivered hint is counted
-// on delivery (recall_telemetry_hint_fired); operational misses (expired,
-// replied, vault locked, deadline, busy) are not message outcomes.
-recall_telemetry_hint_outcome :: proc(result: Recall_Hint_Result) {
-	recall_telemetry_hint_outcome_into(&bridge_recall_telemetry, bridge_heartbeat_stats_enabled(), result)
+// on delivery (recall_telemetry_hint_fired). found says the lookup returned
+// relevant hits: only then is an operational miss a found-but-not-sent
+// outcome (fenced, late). Misses before or without hits (deadline, busy
+// admission, expired in the queue) are not counted. A refused or dropped
+// notice is counted once, when it resolves (recall_telemetry_hint_dropped),
+// so Queue_Failed is not counted here.
+recall_telemetry_hint_outcome :: proc(result: Recall_Hint_Result, found := false) {
+	recall_telemetry_hint_outcome_into(&bridge_recall_telemetry, bridge_heartbeat_stats_enabled(), result, found)
 }
 
-recall_telemetry_hint_outcome_into :: proc "contextless" (c: ^Recall_Telemetry_Counters, enabled: bool, result: Recall_Hint_Result) {
+recall_telemetry_hint_outcome_into :: proc "contextless" (c: ^Recall_Telemetry_Counters, enabled: bool, result: Recall_Hint_Result, found := false) {
 	if !enabled do return
 	#partial switch result {
 	case .Already_Sent: sync.atomic_add_explicit(&c.hint_duplicate, 1, .Relaxed)
 	case .No_Relevant_Hit, .Too_Short: sync.atomic_add_explicit(&c.hint_none, 1, .Relaxed)
+	// Lost the reservation race to a notice citing the same items: the
+	// same cause as already sent.
+	case .Duplicate: if found do sync.atomic_add_explicit(&c.hint_duplicate, 1, .Relaxed)
+	case .Vault_Locked, .Not_Ready: if found do sync.atomic_add_explicit(&c.hint_unsent[.Fenced], 1, .Relaxed)
+	case .Expired, .Replied, .Missing_Message: if found do sync.atomic_add_explicit(&c.hint_unsent[.Late], 1, .Relaxed)
 	}
+}
+
+// A reserved notice that never reached the agent: the runtime refused it or
+// dropped it before dispatch.
+recall_telemetry_hint_dropped :: proc() {
+	if bridge_heartbeat_stats_enabled() do sync.atomic_add_explicit(&bridge_recall_telemetry.hint_unsent[.Failed], 1, .Relaxed)
 }
 
 // TASK.md is re-rendered on every refresh of a lease; only the first render of
@@ -227,6 +254,7 @@ recall_telemetry_drain_counters :: proc "contextless" (c: ^Recall_Telemetry_Coun
 	out.hint_cited = sync.atomic_exchange_explicit(&c.hint_cited, 0, .Relaxed)
 	out.hint_duplicate = sync.atomic_exchange_explicit(&c.hint_duplicate, 0, .Relaxed)
 	out.hint_none = sync.atomic_exchange_explicit(&c.hint_none, 0, .Relaxed)
+	for &n, reason in c.hint_unsent do out.hint_unsent[reason] = sync.atomic_exchange_explicit(&n, 0, .Relaxed)
 	for &n, outcome in c.task do out.task[outcome] = sync.atomic_exchange_explicit(&n, 0, .Relaxed)
 	return
 }
@@ -273,6 +301,8 @@ bridge_telemetry_add_recall :: proc(w: ^Bridge_Telemetry_Window, snapshot: Recal
 	recall_telemetry_add_count(w, "recall.hint_cited_count", snapshot.hint_cited)
 	recall_telemetry_add_count(w, "recall.hint_duplicate_count", snapshot.hint_duplicate)
 	recall_telemetry_add_count(w, "recall.hint_none_count", snapshot.hint_none)
+	unsent_metrics := RECALL_TELEMETRY_UNSENT_METRICS
+	for n, reason in snapshot.hint_unsent do recall_telemetry_add_count(w, unsent_metrics[reason], n)
 	task_metrics := RECALL_TELEMETRY_TASK_METRICS
 	for n, outcome in snapshot.task do recall_telemetry_add_count(w, task_metrics[outcome], n)
 }
