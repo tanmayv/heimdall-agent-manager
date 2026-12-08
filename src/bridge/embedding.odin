@@ -342,6 +342,7 @@ bridge_embedding_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	if cmd.write {
 		ok = bridge_embedding_write_config(dir, bridge_recall_cache_dir(bridge_config.daemon_id), cmd.config)
 	}
+	if cmd.build_now do bridge_embedding_request_build_now(&bridge_task_chain_search_state)
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	models := contracts.BRIDGE_EMBEDDING_MODELS
 	reply := contracts.Bridge_Embedding_Result{

@@ -62,6 +62,9 @@ Bridge_Embedding_Command :: struct {
 	type, command_id: string,
 	write: bool,
 	config: Bridge_Embedding_Config,
+	// Build now: the pending vector pass runs even while agents are busy
+	// (idle_only). One-shot; it ends when the pass completes.
+	build_now: bool,
 }
 
 Bridge_Embedding_Result :: struct {

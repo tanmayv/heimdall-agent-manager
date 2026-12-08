@@ -285,3 +285,28 @@ test('a save answered after the page moved to another bridge is ignored, and Det
     assert.match(q('brg-2', '-status').textContent!, /^Off\./, 'the late brg-1 reply is not shown for brg-2');
   } finally { act(() => root.unmount()); globalThis.fetch = previousFetch; }
 });
+
+test('waiting for agents shows its reason and Build now asks the bridge to build', async () => {
+  const IDLE_ON = { ...ON, idle_only: true };
+  const waiting = semanticStatus(reply({ config: IDLE_ON, state: 'waiting', status: 'busy', vectors_built: 10, vectors_total: 40 }));
+  assert.equal(waiting.text, 'Waiting for agents to finish. 10 / 40 vectors built. Vectors build when no agent is running, or after 24 hours.');
+  assert.equal(waiting.progress, 25);
+  assert.equal(semanticState({ config: IDLE_ON, status: 'busy', models: MODELS }), 'building', 'an older bridge without state still reads as building');
+
+  let current: EmbeddingReply = reply({ config: IDLE_ON, state: 'waiting', status: 'busy', vectors_total: 40,
+    download_bytes: SMALL.bytes, download_total: SMALL.bytes });
+  const view = await render({}, (req) => {
+    if (req.method === 'POST') current = reply({ config: IDLE_ON, state: 'building', vectors_built: 12, vectors_total: 40 });
+    return current;
+  });
+  try {
+    assert.equal(view.q('').dataset.state, 'waiting');
+    assert.match(view.q('-pill').textContent!, /Waiting/);
+    assert.match(view.q('-status').textContent!, /^Waiting for agents to finish\./);
+    await click(view.q('-build-now'));
+    const post = view.requests.find((r) => r.method === 'POST')!;
+    assert.equal(post.path, '/api/v1/bridges/brg-1/fleet/embedding/build');
+    assert.equal(view.q('-status').textContent, 'Building vectors 12 / 40');
+    assert.equal(view.q('-build-now'), null, 'Build now hides once vectors are building');
+  } finally { view.close(); }
+});

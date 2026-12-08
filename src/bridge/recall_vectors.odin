@@ -191,7 +191,10 @@ bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: 
 	snapshot := agent_search_snapshot(state)
 	got_batch := recall_index_next_batch(&state.index, &batch, recall_model_batch_rows(model))
 	recall_index_set_vector_pending(&state.index, !got_batch || batch.count > 0)
-	if !state.index.vector_pending do state.index.vector_ready = true
+	if !state.index.vector_pending {
+		state.index.vector_ready = true
+		bridge_embedding_build_now_done()
+	}
 	sync.rw_mutex_unlock(&state.mutex)
 	if !got_batch || batch.count == 0 do return .Stop
 	result, status := recall_resolve_embedding_batch(&batch, model, bridge_recall_cache_dir(bridge_config.daemon_id), &kr, backend, weights)
@@ -236,7 +239,7 @@ bridge_recall_embed_allowed :: proc(cfg: contracts.Bridge_Embedding_Config) -> b
 	sync.rw_mutex_shared_lock(&state.mutex)
 	since := state.index.vector_pending_since
 	sync.rw_mutex_shared_unlock(&state.mutex)
-	return bridge_embedding_may_build(cfg, since)
+	return bridge_embedding_may_build(cfg, since, override = sync.atomic_load(&bridge_embedding_build_now))
 }
 
 // One worker tick's gate. The public weights are provisioned first, whatever

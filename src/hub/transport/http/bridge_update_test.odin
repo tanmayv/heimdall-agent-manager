@@ -976,3 +976,17 @@ test_bridge_fleet_embedding_rejects_cross_owner_and_invalid_selection :: proc(t:
 	req.body = `{"tier":"large","model":"bge-small-en-v1.5","idle_only":true}`
 	testing.expect_value(t, bridge_embedding_config_handler(rawptr(&f.bh), req).status, 400)
 }
+
+// REQ-SEM-3: POST …/fleet/embedding/build relays a read-only Build now command.
+@(test)
+test_bridge_embedding_command_for_methods :: proc(t: ^testing.T) {
+	get, get_ok := bridge_embedding_command_for("GET", "")
+	testing.expect(t, get_ok && !get.write && !get.build_now)
+	build, build_ok := bridge_embedding_command_for("POST", "")
+	testing.expect(t, build_ok && build.build_now && !build.write, "Build now never writes the selection")
+	testing.expect_value(t, build.type, contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND)
+	put, put_ok := bridge_embedding_command_for("PUT", `{"tier":"small","model":"bge-small-en-v1.5","idle_only":true}`)
+	testing.expect(t, put_ok && put.write && !put.build_now && put.config.idle_only)
+	_, bad_ok := bridge_embedding_command_for("PUT", `{"tier":"huge"}`)
+	testing.expect(t, !bad_ok)
+}
