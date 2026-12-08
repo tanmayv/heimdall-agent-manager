@@ -11,8 +11,8 @@ package main
 //   - parses whole lines only: a partial last line stays unread until its
 //     newline arrives, so the stored offset is always a line start;
 //   - a line longer than USAGE_CURSOR_LINE_MAX is skipped without buffering
-//     (a 5 MB tool result); if it carried a usage marker it is logged, since
-//     its usage is lost;
+//     (a 5 MB tool result); if it was a usage entry (usage marker plus the
+//     format's entry marker) it is logged, since its usage is lost;
 //   - restarts from 0 when the file shrank or was replaced (new inode);
 //   - only lines holding one of the format's markers are JSON-parsed.
 //
@@ -55,6 +55,7 @@ Usage_Transcript_Pos :: struct {
 	// Inside an over-long line (offset is mid-line).
 	skipping:    bool `json:"skipping"`,
 	skip_marker: bool `json:"skip_marker"`,
+	skip_entry:  bool `json:"skip_entry"`,
 	// Parser state (contracts.Usage_Parse_State), persisted with the offset.
 	meta_stream: string `json:"meta_stream"`,
 	has_meta:    bool `json:"has_meta"`,
@@ -101,6 +102,21 @@ usage_cursor_marker_in :: proc(f: contracts.Usage_Transcript_Format, s: string) 
 	return contracts.usage_line_has_marker(f, s)
 }
 
+// usage_cursor_skip_scan looks for the usage and entry markers in the next
+// piece of a line being skipped. overlap keeps the last bytes of the previous
+// piece so a marker split between two reads is still seen.
+@(private = "file")
+usage_cursor_skip_scan :: proc(f: contracts.Usage_Transcript_Format, pos: ^Usage_Transcript_Pos, overlap: ^[dynamic]u8, piece: []u8) {
+	if pos.skip_marker && pos.skip_entry do return
+	append(overlap, ..piece)
+	buf := overlap^
+	if !pos.skip_marker do pos.skip_marker = contracts.usage_line_has_marker(f, string(buf[:]))
+	if !pos.skip_entry do pos.skip_entry = contracts.usage_line_has_entry_marker(f, string(buf[:]))
+	keep := min(len(buf), 32)
+	copy(buf[:keep], buf[len(buf) - keep:])
+	resize(overlap, keep)
+}
+
 // usage_transcript_advance reads what was appended to pos.path since
 // pos.offset and parses it with the provider's format, updating pos in place.
 // read_max bounds the bytes read (raised to LINE_MAX + one chunk). Runs
@@ -123,7 +139,7 @@ usage_transcript_advance :: proc(pos: ^Usage_Transcript_Pos, read_max: i64 = USA
 	replaced := pos.inode != 0 && inode != 0 && inode != pos.inode
 	if replaced || size < pos.offset {
 		// A new or truncated file: everything in it is new content.
-		pos.offset, pos.skipping, pos.skip_marker = 0, false, false
+		pos.offset, pos.skipping, pos.skip_marker, pos.skip_entry = 0, false, false, false
 		pos.has_meta = false
 		delete(pos.meta_stream); pos.meta_stream = ""
 		delete(pos.model); pos.model = ""
@@ -166,21 +182,11 @@ usage_transcript_advance :: proc(pos: ^Usage_Transcript_Pos, read_max: i64 = USA
 			nl := strings.index_byte(string(data), '\n')
 			piece := data if nl < 0 else data[:nl]
 			if pos.skipping {
-				if !pos.skip_marker {
-					append(&overlap, ..piece)
-					pos.skip_marker = usage_cursor_marker_in(format, string(overlap[:]))
-					keep := min(len(overlap), 32)
-					copy(overlap[:keep], overlap[len(overlap) - keep:])
-					resize(&overlap, keep)
-				}
+				usage_cursor_skip_scan(format, pos, &overlap, piece)
 			} else {
 				if len(line) + len(piece) > USAGE_CURSOR_LINE_MAX {
-					append(&overlap, ..line[:])
-					append(&overlap, ..piece)
-					pos.skip_marker = usage_cursor_marker_in(format, string(overlap[:]))
-					keep := min(len(overlap), 32)
-					copy(overlap[:keep], overlap[len(overlap) - keep:])
-					resize(&overlap, keep)
+					usage_cursor_skip_scan(format, pos, &overlap, line[:])
+					usage_cursor_skip_scan(format, pos, &overlap, piece)
 					clear(&line)
 					pos.skipping = true
 				} else {
@@ -196,8 +202,8 @@ usage_transcript_advance :: proc(pos: ^Usage_Transcript_Pos, read_max: i64 = USA
 			// A whole line ends at read_at + nl.
 			line_end := read_at + i64(nl) + 1
 			if pos.skipping {
-				if pos.skip_marker do r.lost_usage_line = true
-				pos.skipping, pos.skip_marker = false, false
+				if pos.skip_marker && pos.skip_entry do r.lost_usage_line = true
+				pos.skipping, pos.skip_marker, pos.skip_entry = false, false, false
 				clear(&overlap)
 			} else if usage_cursor_marker_in(format, string(line[:])) {
 				before := len(r.samples)

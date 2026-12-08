@@ -219,3 +219,22 @@ test_rename :: proc(line, from, to: string) -> string {
 	out, _ := strings.replace_all(line, from, to, context.temp_allocator)
 	return out
 }
+
+@(test)
+test_usage_cursor_overlong_task_result_is_not_lost_usage :: proc(t: ^testing.T) {
+	dir := cursor_dir("task-result")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/t.jsonl", dir)
+	lines := fixture_lines()
+	// A Task tool result: a user entry whose toolUseResult carries its own usage.
+	big := strings.concatenate({`{"type":"user","message":{"content":"`, strings.repeat("q", USAGE_CURSOR_LINE_MAX + 10, context.temp_allocator),
+		`"},"toolUseResult":{"usage":{"input_tokens":1,"output_tokens":2}}}`, "\n", lines[6], "\n"}, context.temp_allocator)
+	cursor_write(path, big)
+	pos := cursor_pos(path, "claude")
+	defer usage_transcript_pos_destroy(&pos)
+	r := usage_transcript_advance(&pos)
+	defer usage_cursor_result_destroy(&r)
+	testing.expect(t, !r.more)
+	testing.expect(t, !r.lost_usage_line, "a user entry's usage is not the agent's")
+	testing.expect_value(t, cursor_keys(r), "msg_B:req_B")
+}

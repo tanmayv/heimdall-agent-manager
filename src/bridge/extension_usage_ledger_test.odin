@@ -322,3 +322,66 @@ test_ext_usage_samples_observe_for_acp :: proc(t: ^testing.T) {
 	bridge_ext_usage_samples_observe(id, "codex", samples[1:], now + 1)
 	testing.expect_value(t, ult_view(id).totals, contracts.Usage_Channels{input_uncached = 50, output = 4})
 }
+
+@(test)
+test_ext_usage_codex_new_run_counts_only_growth :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch, dir := ult_scratch("codex-new-run")
+	defer usage_test_scratch_end(saved, scratch)
+	id := "inst_test_usage_codex_new_run"
+	defer ult_forget(id)
+	path := fmt.tprintf("%s/rollout.jsonl", dir)
+	ult_write(path, ULT_CODEX_HISTORY)
+	now := bridge_runtime_now_ms()
+	ult_ingest(t, id, ult_event("codex", "session", "thread-resume-1", path, `,"payload":{"phase":"start","source":"startup"}`), now)
+	testing.expect_value(t, ult_view(id).totals.cache_read, i64(400000))
+
+	// A hub restart starts a new run; the thread's next running total counts
+	// only its growth, never the whole thread again.
+	testing.expect(t, bridge_ext_token_capture_final(id, 1, reset_live = true, now = now + 1))
+	testing.expect_value(t, ult_view(id).totals, contracts.Usage_Channels{})
+	ult_append(path, ULT_CODEX_AFTER)
+	ult_ingest(t, id, ult_event("codex", "activity", "thread-resume-1", path, `,"payload":{"state":"idle"}`), now + 2)
+	v := ult_view(id)
+	testing.expect_value(t, v.totals, contracts.Usage_Channels{input_uncached = 8000, cache_read = 20000, output = 641, reasoning = 41})
+	testing.expect_value(t, v.requests, i64(1))
+}
+
+@(test)
+test_ext_usage_event_during_running_pass_is_not_lost :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch, dir := ult_scratch("inflight")
+	defer usage_test_scratch_end(saved, scratch)
+	id := "inst_test_usage_inflight"
+	defer ult_forget(id)
+	main_path := fmt.tprintf("%s/main.jsonl", dir)
+	sub_path := fmt.tprintf("%s/agent-a2.jsonl", dir)
+	lines := strings.split_lines(ULT_CLAUDE, context.temp_allocator)
+	ult_write(main_path, strings.concatenate({lines[6], "\n"}, context.temp_allocator))
+	ult_write(sub_path, strings.concatenate({test_rename(lines[1], "msg_A", "msg_Y"), "\n"}, context.temp_allocator))
+	now := bridge_runtime_now_ms()
+	ult_ingest(t, id, ult_event("claude", "tool.end", "s1", main_path, `,"tool":{"name":"Read"}`), now)
+
+	set_inflight :: proc(id: string, on: bool) -> (rerun: bool) {
+		sync.mutex_lock(&bridge_ext_mutex)
+		defer sync.mutex_unlock(&bridge_ext_mutex)
+		for &s in bridge_ext_states do if s.agent_instance_id == id {
+			rerun = s.usage_rerun
+			s.usage_inflight = on
+		}
+		return
+	}
+	// Another connection's pass is running: this subagent.stop must still be
+	// registered and ask for one more read.
+	set_inflight(id, true)
+	ult_ingest(t, id, ult_event("claude", "subagent.stop", "s1", main_path,
+		`,"agent":{"id":"a2","type":"general-purpose"},"payload":{"agent_transcript_path":"`, sub_path, `"}`), now + 1)
+	testing.expect_value(t, ult_view(id).cursors, 2)
+	testing.expect(t, set_inflight(id, false), "the running pass is asked to read again")
+
+	ult_ingest(t, id, ult_event("claude", "tool.end", "s1", main_path, `,"tool":{"name":"Read"}`), now + 2)
+	v := ult_view(id)
+	testing.expect_value(t, v.requests, i64(2))
+	testing.expect_value(t, v.totals.input_uncached, i64(30)) // msg_B 20 + msg_Y 10
+	testing.expect_value(t, v.cursors, 1)
+}

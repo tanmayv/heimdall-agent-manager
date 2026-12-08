@@ -36,9 +36,12 @@ Bridge_Ext_Instance_State :: struct {
 	// only logged when the provider hello advertised the usage capability).
 	usage_dark_logged_session: string,
 	// A transcript cursor pass (extension_usage_ledger.odin) is running for
-	// this instance outside bridge_ext_mutex; a concurrent event skips its
-	// own pass (the running one, or the next event, reads the new bytes).
+	// this instance outside bridge_ext_mutex; a concurrent event registers
+	// its transcripts and sets usage_rerun instead of reading itself.
 	usage_inflight:    bool,
+	// An event arrived while a pass was running; the pass reads once more
+	// before clearing usage_inflight.
+	usage_rerun:       bool,
 }
 
 Bridge_Ext_Ingest_Result :: struct {

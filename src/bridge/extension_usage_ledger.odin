@@ -9,7 +9,7 @@ package main
 //   - ACP runtimes' protocol usage (bridge_ext_usage_samples_observe).
 // File I/O (transcript reads, ledger load and save) never happens under
 // bridge_ext_mutex: a per-instance usage_inflight flag keeps one cursor pass
-// per instance at a time, and ledger_seq keeps an older serialization from
+// per instance at a time, and a bridge-wide sequence keeps an older serialization from
 // overwriting a newer one.
 
 import "core:strings"
@@ -17,8 +17,12 @@ import "core:sync"
 import contracts "odin_test:contracts"
 
 bridge_usage_persist_mutex: sync.Mutex
-// instance id -> newest ledger_seq written (heap allocated keys).
+// instance id -> newest serialization sequence written (heap allocated keys).
 bridge_usage_persist_seq: map[string]u64
+// Bridge-wide serialization sequence, taken under bridge_ext_mutex, so the
+// order of sequence numbers is the order of ledger states even when an
+// instance's state is recreated (a test's simulated restart).
+bridge_usage_marshal_seq: u64
 
 // bridge_ext_usage_persist writes a ledger serialization unless a newer one
 // was already written. bytes come from usage_ledger_marshal; call it after
@@ -36,14 +40,15 @@ bridge_ext_usage_persist :: proc(instance_id: string, bytes: []byte, seq: u64) {
 	}
 }
 
-// bridge_ext_usage_marshal_locked serializes s's ledger (temp allocator).
-// Caller holds bridge_ext_mutex.
+// bridge_ext_usage_marshal_locked serializes s's ledger (temp allocator) with
+// the next bridge-wide sequence number. Caller holds bridge_ext_mutex.
 @(private = "file")
 bridge_ext_usage_marshal_locked :: proc(u: ^Bridge_Ext_Token_Usage) -> (bytes: []byte, seq: u64) {
 	if !u.ledger_ready do return nil, 0
 	b, ok := usage_ledger_marshal(&u.ledger, context.temp_allocator)
 	if !ok do return nil, 0
-	return b, u.ledger_seq
+	bridge_usage_marshal_seq += 1
+	return b, bridge_usage_marshal_seq
 }
 
 // bridge_ext_usage_ledger_load installs the persisted ledger of instance_id
@@ -127,11 +132,22 @@ bridge_usage_cursor_register :: proc(l: ^Usage_Ledger, ev: contracts.Ext_Event, 
 	}
 }
 
-// bridge_ext_usage_transcript_step advances instance_id's transcript cursors
-// for one ingested event and folds what they found into the ledger and the
-// context. Called outside bridge_ext_mutex; only for a runtime whose context
-// comes from its extension. resume: the event's batch starts a resumed
+// Passes one step may run back to back when events keep asking for a rerun;
+// past it the flag stays set and the next event's step continues.
+BRIDGE_USAGE_STEP_MAX_PASSES :: 4
+
+// bridge_ext_usage_transcript_step registers the transcripts ev names and
+// advances instance_id's cursors, folding what they found into the ledger and
+// the context. Called outside bridge_ext_mutex; only for a runtime whose
+// context comes from its extension. resume: the event's batch starts a resumed
 // session. model_changed: the caller re-resolves the window.
+//
+// Ingest runs a thread per connection, so two events of one instance can
+// arrive together. Registration always happens under the lock; only the
+// file reads are single-flight (usage_inflight). An event that finds a pass
+// running sets usage_rerun and returns, and the running pass reads again
+// before it releases the flag, so a parallel subagent.stop or the turn's
+// final Stop is never left unread.
 bridge_ext_usage_transcript_step :: proc(instance_id: string, ev: contracts.Ext_Event, main_agent, resume: bool, now: i64) -> (token_changed, model_changed: bool) {
 	context.allocator = bridge_ext_heap()
 	format, has_format := contracts.usage_transcript_format_for(ev.provider)
@@ -142,20 +158,48 @@ bridge_ext_usage_transcript_step :: proc(instance_id: string, ev: contracts.Ext_
 
 	bridge_ext_usage_ledger_load(instance_id)
 
+	{
+		sync.mutex_lock(&bridge_ext_mutex)
+		defer sync.mutex_unlock(&bridge_ext_mutex)
+		s := bridge_ext_state_get_locked(instance_id)
+		if s == nil do return
+		u := &s.token_usage
+		bridge_ext_token_usage_ledger_ensure(u)
+		bridge_usage_cursor_register(&u.ledger, ev, main_agent, resume)
+		u.ledger_seq += 1
+		if s.usage_inflight {
+			s.usage_rerun = true
+			return
+		}
+		s.usage_inflight = true
+	}
+	for pass := 1; ; pass += 1 {
+		changed, mchanged, rerun := bridge_ext_usage_transcript_pass(instance_id, format, ev.provider, now, pass >= BRIDGE_USAGE_STEP_MAX_PASSES)
+		token_changed ||= changed
+		model_changed ||= mchanged
+		if !rerun do break
+	}
+	return
+}
+
+// bridge_ext_usage_transcript_pass reads every cursor of instance_id once
+// (the caller holds usage_inflight) and applies the result. rerun: another
+// event asked for a pass meanwhile; the caller runs again. last: release
+// usage_inflight even if a rerun is pending (the next event continues).
+@(private = "file")
+bridge_ext_usage_transcript_pass :: proc(instance_id: string, format: contracts.Usage_Transcript_Format, provider: string, now: i64, last: bool) -> (token_changed, model_changed, rerun: bool) {
 	// Take the work out of the lock.
 	jobs := make([dynamic]Bridge_Usage_Cursor_Job, context.temp_allocator)
 	{
 		sync.mutex_lock(&bridge_ext_mutex)
 		defer sync.mutex_unlock(&bridge_ext_mutex)
 		s := bridge_ext_state_get_locked(instance_id)
-		if s == nil || s.usage_inflight do return
-		u := &s.token_usage
-		bridge_ext_token_usage_ledger_ensure(u)
-		bridge_usage_cursor_register(&u.ledger, ev, main_agent, resume)
-		for c in u.ledger.cursors {
+		if s == nil do return
+		s.usage_rerun = false
+		bridge_ext_token_usage_ledger_ensure(&s.token_usage)
+		for c in s.token_usage.ledger.cursors {
 			append(&jobs, Bridge_Usage_Cursor_Job{pos = usage_transcript_pos_clone(c, context.temp_allocator)})
 		}
-		s.usage_inflight = true
 	}
 
 	for &j in jobs do j.result = usage_transcript_advance(&j.pos, USAGE_CURSOR_READ_MAX, context.temp_allocator)
@@ -167,7 +211,8 @@ bridge_ext_usage_transcript_step :: proc(instance_id: string, ev: contracts.Ext_
 		defer sync.mutex_unlock(&bridge_ext_mutex)
 		s := bridge_ext_state_get_locked(instance_id)
 		if s == nil do return
-		s.usage_inflight = false
+		rerun = s.usage_rerun && !last
+		if !rerun do s.usage_inflight = false
 		u := &s.token_usage
 		bridge_ext_token_usage_ledger_ensure(u)
 		l := &u.ledger
@@ -178,17 +223,17 @@ bridge_ext_usage_transcript_step :: proc(instance_id: string, ev: contracts.Ext_
 			r := &j.result
 			if r.lost_usage_line do usage_cursor_lost_line_log(instance_id, j.pos.path)
 			bridge_ext_token_usage_prime_samples(u, r.samples[:r.primed])
-			if bridge_ext_token_usage_apply_samples(u, ev.provider, r.samples[r.primed:], now) do token_changed = true
-			current_main := !j.pos.sidechain && !j.pos.retired
-			if current_main {
+			if bridge_ext_token_usage_apply_samples(u, provider, r.samples[r.primed:], now) do token_changed = true
+			i := bridge_usage_cursor_find(l, j.pos.path, j.pos.sidechain)
+			if i < 0 do continue // dropped meanwhile (the list bound)
+			// Retired may have been set meanwhile by a newer transcript.
+			retired := l.cursors[i].retired
+			if !j.pos.sidechain && !retired {
 				main_seen = true
 				main_opened = r.opened
 				// Occupancy: the newest main-chain sample (history included).
 				for smp in r.samples do if smp.has_context && !smp.sidechain { ctx_sample = smp; has_ctx = true }
 			}
-			i := bridge_usage_cursor_find(l, j.pos.path, j.pos.sidechain)
-			if i < 0 do continue // dropped meanwhile (a new run, a bound)
-			retired := l.cursors[i].retired
 			if retired && (!r.opened || !r.more) {
 				usage_transcript_pos_destroy(&l.cursors[i], l.allocator)
 				ordered_remove(&l.cursors, i)
@@ -197,15 +242,13 @@ bridge_ext_usage_transcript_step :: proc(instance_id: string, ev: contracts.Ext_
 			}
 			if r.opened {
 				fresh := usage_transcript_pos_clone(j.pos, l.allocator)
-				fresh.retired = retired // a newer transcript may have retired it meanwhile
+				fresh.retired = retired
 				usage_transcript_pos_destroy(&l.cursors[i], l.allocator)
 				l.cursors[i] = fresh
 				u.ledger_seq += 1
 			}
 		}
-		if main_seen && main_opened != u.transcript_ok {
-			u.transcript_ok = main_opened
-		}
+		if main_seen do u.transcript_ok = main_opened
 		if has_ctx {
 			observed := strings.trim_space(ctx_sample.model)
 			model_changed = observed != "" && observed != u.observed_model

@@ -71,8 +71,8 @@ Bridge_Ext_Token_Usage :: struct {
 	// survives /clear, a new session and a rollover restart; only a hub
 	// stop/restart (bridge_ext_token_capture_final with reset_live) moves it
 	// into the final and starts a new run. ledger_ready = initialised (or
-	// loaded from <data>/usage/<id>.json); ledger_seq counts changes so the
-	// newest serialization wins the file.
+	// loaded from <data>/usage/<id>.json); ledger_seq counts ledger changes
+	// (file order is kept by a bridge-wide sequence, extension_usage_ledger.odin).
 	ledger:              Usage_Ledger,
 	ledger_ready:        bool,
 	ledger_seq:          u64,

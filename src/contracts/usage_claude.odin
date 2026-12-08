@@ -21,6 +21,8 @@ import "core:strings"
 
 USAGE_SOURCE_CLAUDE :: "claude_transcript"
 USAGE_CLAUDE_MARKERS := [?]string{`"usage"`}
+// Usage lives only on assistant entries (root "type":"assistant").
+USAGE_CLAUDE_ENTRY_MARKERS := [?]string{`"type":"assistant"`}
 
 usage_claude_parse_line :: proc(st: ^Usage_Parse_State, line: string, out: ^[dynamic]Usage_Sample) -> (ok: bool) {
 	if !strings.contains(line, `"usage"`) do return true
