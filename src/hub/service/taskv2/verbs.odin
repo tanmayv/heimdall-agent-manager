@@ -96,6 +96,15 @@ lease_next :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Lease_Nex
 					return {}, false, perr
 				}
 				if appended do evs = nil
+				// The runtime projection clears current_task_id when the holder
+				// stops (bridge restart, relaunch) but the durable claim survives.
+				// Re-assert it here, or agent.context.get reports no current task
+				// and task-bound actions (secure forms, stream share) refuse it.
+				// The caller's instance is already loaded; only a stale pointer pays a write.
+				role := domain.Current_Task_Role.Review if fresh.kind == domain.LEASE_KIND_REVIEW else .Work
+				if inst.current_task_id != string(fresh.task_id) || inst.current_task_role != role {
+					set_instance_pointer(svc, &u, inst.agent_instance_id, string(fresh.task_id), role)
+				}
 			}
 			if record_attempt_started(svc, task, fresh, input.vcs_base, evs) do evs = nil
 			res = Lease_Next_Result{status = "current", lease = fresh, task = task}

@@ -335,3 +335,35 @@ test_durable_ownership_retained_until_merge_success :: proc(t: ^testing.T) {
 	testing.expect(t, inst.current_task_id == "", "successful merge clears current task")
 	testing.expect(t, wake_log_has_stop(log, "inst_w1"), "final successful merge stops non-solo owner")
 }
+
+// A bridge restart projects the holder to stopped/unreachable, which clears
+// current_task_id, while the durable active claim survives. The relaunched
+// agent's `lease next` must restore the pointer: agent.context.get derives
+// current_task from it, and secure forms refuse a caller with none (code 20).
+@(test)
+test_lease_next_current_restores_cleared_task_pointer :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "durable_pointer")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_durable_pointer")
+	seed_fleet(fx, chain, "agt_w")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	task := publish_task(t, fx, chain, "task_durable_pointer")
+	confirm_holder(fx, "inst_w1")
+	before, held := lease_of(fx, "inst_w1")
+	if !testing.expect(t, held && before.phase == "active", "worker holds an active claim") do return
+	inst, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
+	inst.current_task_id, inst.current_task_role = "", .None
+	_, _, _ = iface.agent_save_instance(&fx.agents, inst)
+
+	peeked, peek_ok, _ := lease_next(&fx.svc, inst_auth("inst_w1"), Lease_Next_Input{peek = true})
+	testing.expect(t, peek_ok && peeked.status == "current", "peek still reports the claim")
+	unchanged, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
+	testing.expect(t, unchanged.current_task_id == "", "peek does not write the pointer")
+
+	next, next_ok, next_err := lease_next(&fx.svc, inst_auth("inst_w1"), Lease_Next_Input{})
+	testing.expect(t, next_ok && next.status == "current" && next.lease.lease_id == before.lease_id, fmt.tprintf("claim survives: %s", next_err.message))
+	after, _, _ := iface.agent_get_instance(&fx.agents, "inst_w1")
+	testing.expect_value(t, after.current_task_id, string(task.task_id))
+	testing.expect_value(t, after.current_task_role, domain.Current_Task_Role.Work)
+}
