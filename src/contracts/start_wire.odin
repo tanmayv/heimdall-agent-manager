@@ -11,6 +11,9 @@ START_DELIVER_NUDGE :: "nudge"
 // POST /agent-instances/:id/restart. Manual restart may omit the fence (-1).
 // Context rollover sends its original launch generation; a fenced restart
 // requires that generation to remain live and have no committed stop intent.
+// preferred_entry (REQ-AGYQ-9): a person's one-shot pick of a Provider Group
+// entry to restart on (strings borrowed from the caller).
 Restart_Instance_Input :: struct {
 	expected_run_count: int,
+	preferred_entry:    Maybe(Provider_Group_Entry),
 }

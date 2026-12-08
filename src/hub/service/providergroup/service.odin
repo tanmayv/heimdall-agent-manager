@@ -217,12 +217,15 @@ spec_destroy :: proc(spec: contracts.Provider_Group_Spec, allocator := context.a
 
 // What to select for. exclude lists entries already tried in this launch or
 // failover cycle (matched as the same choice); instance_override is the
-// instance's own transport override, which outranks an entry's pin.
+// instance's own transport override, which outranks an entry's pin. preferred
+// is a person's explicit pick (REQ-AGYQ-9), matched by position and
+// provider/profile/model against the resolved spec.
 Select_Request :: struct {
 	owner, agent_id, bridge_id: string,
 	ref:                        contracts.Provider_Group_Ref,
 	exclude:                    []contracts.Provider_Group_Entry,
 	instance_override:          string,
+	preferred:                  Maybe(contracts.Provider_Group_Entry),
 }
 
 // Why an entry was not chosen, for the audit trail and error details.
@@ -291,6 +294,14 @@ Pass_Candidate :: struct {
 //     the bridge is asked to re-detect its adapter (resolver side effect);
 //   - Pass 2, only when Pass 1 is empty, keeps those default-ACP entries on
 //     PTY (never an entry pinned or set to ACP explicitly).
+// A preferred entry (a person's pick, REQ-AGYQ-9) must be in the spec (same
+// position, provider, profile and model) or the request is refused
+// (Conflict, cause provider_group_entry_mismatch: the group changed under the
+// caller). It is judged like any entry except that no cooldown skips it; when
+// kept it is chosen over the strategy and its own Entry-scope cooldown is
+// cleared. Profile- and Provider-scope cooldowns are shared with other entries
+// and stay. A preferred entry that cannot launch here falls back to the
+// strategy over the rest.
 // The group's strategy then picks among the kept entries. With none left the
 // result is Provider_Unavailable (cause provider_group_no_valid_entry) whose
 // details list every entry's skip reason and, when an entry is cooling down,
@@ -302,6 +313,11 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 	if err := bridge_check(s, req.owner, req.bridge_id); err.code != .None do return {}, err
 	spec, serr := resolve_spec(s, req.owner, req.ref, context.temp_allocator)
 	if serr.code != .None do return {}, serr
+	preferred_index := -1
+	if pick, picked := req.preferred.?; picked {
+		preferred_index = preferred_entry_index(spec, pick)
+		if preferred_index < 0 do return {}, preferred_mismatch_error(pick)
+	}
 	now := service_now(s)
 	skipped := make([dynamic]Entry_Skip, context.temp_allocator)
 	pass1 := make([dynamic]Pass_Candidate, context.temp_allocator)
@@ -322,7 +338,8 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 		model = strings.clone(resolved.model, context.temp_allocator)
 		delete(resolved.provider); delete(resolved.model)
 		// Cooldowns are keyed by the model actually launched (Selection.model).
-		if cooldown, cooling := health_cooling(&s.health, req.bridge_id, e.provider, e.provider_profile, model, now); cooling {
+		// A person's pick is tried past its cooldown (REQ-AGYQ-9).
+		if cooldown, cooling := health_cooling(&s.health, req.bridge_id, e.provider, e.provider_profile, model, now); cooling && i != preferred_index {
 			append(&skipped, Entry_Skip{e.position, .Cooling_Down, cooldown.reason_code})
 			ms := i64(time.duration_milliseconds(time.diff(now, cooldown.until)))
 			if ms > 0 && (earliest_ms == 0 || ms < earliest_ms) do earliest_ms = ms
@@ -340,6 +357,16 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 	}
 	kept := pass1[:] if len(pass1) > 0 else pass2[:]
 	if len(kept) == 0 do return {}, no_valid_entry_error(spec, skipped[:], earliest_ms)
+	// The pick wins over the strategy (on its PTY fallback too, when that is
+	// how it can run); only its own Entry cooldown goes.
+	if preferred_index >= 0 {
+		for c in ([2][]Pass_Candidate{pass1[:], pass2[:]}) do for candidate in c {
+			if candidate.index != preferred_index do continue
+			e := spec.entries[candidate.index]
+			health_clear_entry(&s.health, req.bridge_id, e.provider, e.provider_profile, candidate.model)
+			return selection_of(spec, candidate, skipped[:], allocator), {}
+		}
+	}
 	usage := Usage_Context{entries = spec.entries}
 	rows: [dynamic]domain.Provider_Group_Usage
 	defer domain.provider_group_usages_destroy(rows)
@@ -363,7 +390,11 @@ finish_selection :: proc(s: ^Service, req: Select_Request, spec: contracts.Provi
 	selector := strategy_selector(spec.strategy, usage)
 	index, ok := selector.pick(selector.ctx, candidates, placement.Requirements{owner = req.owner, agent_id = req.agent_id, only_bridge = req.bridge_id})
 	if !ok || index < 0 || index >= len(kept) do return {}, no_valid_entry_error(spec, skipped)
-	chosen := kept[index]
+	return selection_of(spec, kept[index], skipped, allocator), {}
+}
+
+@(private)
+selection_of :: proc(spec: contracts.Provider_Group_Spec, chosen: Pass_Candidate, skipped: []Entry_Skip, allocator := context.allocator) -> Selection {
 	out_skipped := make([]Entry_Skip, len(skipped), allocator)
 	copy(out_skipped, skipped)
 	return Selection {
@@ -376,7 +407,29 @@ finish_selection :: proc(s: ^Service, req: Select_Request, spec: contracts.Provi
 		acp_fallback = chosen.resolution.acp_fallback,
 		acp_fallback_reason = chosen.resolution.acp_fallback_reason,
 		skipped = out_skipped,
-	}, {}
+	}
+}
+
+// preferred_entry_index is the spec index of a person's pick: the entry at the
+// same position naming the same provider, profile (by effective id) and model;
+// -1 when there is none (an unknown position or an edited group).
+@(private)
+preferred_entry_index :: proc(spec: contracts.Provider_Group_Spec, pick: contracts.Provider_Group_Entry) -> int {
+	for e, i in spec.entries {
+		if e.position != pick.position do continue
+		same := e.provider == pick.provider && e.model == pick.model &&
+			domain.profile_effective_id(e.provider, e.provider_profile) == domain.profile_effective_id(pick.provider, pick.provider_profile)
+		return i if same else -1
+	}
+	return -1
+}
+
+@(private)
+preferred_mismatch_error :: proc(pick: contracts.Provider_Group_Entry) -> domain.Domain_Error {
+	e := domain.domain_error(.Conflict, "the picked entry is not in this provider group (it may have changed)",
+		fmt.tprintf(`{{"code":"provider_group_entry_mismatch","position":%d}}`, pick.position))
+	e.cause = "provider_group_entry_mismatch"
+	return e
 }
 
 // entry_same_choice: the same (provider, profile, model, transport), with the

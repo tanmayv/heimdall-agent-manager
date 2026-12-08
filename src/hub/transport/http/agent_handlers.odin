@@ -1,6 +1,7 @@
 package http
 
 import "core:fmt"
+import "core:encoding/json"
 import "core:strings"
 import "core:sync"
 import contracts "odin_test:contracts"
@@ -374,7 +375,9 @@ restart_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return auth_resp
 	reason, known := agent_service.restart_reason_parse(json_string(req.body, "reason"))
 	if !known do return respond_error(domain.domain_error(.Validation_Failed, "unknown restart reason"), req.request_id)
-	inst, restarted, err := agent_service.restart_instance(h.agents, auth_ctx, path_part(req.path, 4), reason, {expected_run_count=json_int(req.body, "expected_run_count", -1)})
+	preferred, perr := preferred_entry_from_body(req.body)
+	if perr.code != .None do return respond_error(perr, req.request_id)
+	inst, restarted, err := agent_service.restart_instance(h.agents, auth_ctx, path_part(req.path, 4), reason, {expected_run_count=json_int(req.body, "expected_run_count", -1), preferred_entry=preferred})
 	if !restarted do return respond_error(err, req.request_id)
 	publish_instance_changed(h.event_bus, inst, "status_changed")
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
@@ -386,11 +389,40 @@ start_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Handlers)(ctx)
 	auth_ctx, ok, auth_resp := require_auth_any(h.auth, req)
 	if !ok do return auth_resp
-	inst, started, err := agent_service.start_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), .User_Start)
+	preferred, perr := preferred_entry_from_body(req.body)
+	if perr.code != .None do return respond_error(perr, req.request_id)
+	inst, started, err := agent_service.start_instance_confirmed(h.agents, auth_ctx, path_part(req.path, 4), .User_Start, preferred_entry = preferred)
 	if !started do return respond_error(err, req.request_id)
 	publish_instance_changed(h.event_bus, inst, "status_changed")
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
+}
+
+// preferred_entry_from_body reads a Start/Restart body's optional
+// "preferred_entry" {position, provider, provider_profile, model}: a person's
+// one-shot pick of a Provider Group entry (REQ-AGYQ-9). Absent or null is no
+// pick; a malformed one is refused here. Whether it is in the instance's group
+// is the selection's check. Strings are temp.
+preferred_entry_from_body :: proc(body: string) -> (Maybe(contracts.Provider_Group_Entry), domain.Domain_Error) {
+	if strings.trim_space(body) == "" do return nil, {}
+	root, parse_err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
+	if parse_err != nil do return nil, {}
+	object, is_object := root.(json.Object)
+	if !is_object do return nil, {}
+	raw, present := object["preferred_entry"]
+	if !present do return nil, {}
+	if _, is_null := raw.(json.Null); is_null do return nil, {}
+	invalid :: proc() -> domain.Domain_Error {
+		return domain.domain_error(.Validation_Failed, "preferred_entry needs a position (0 or more) and a provider")
+	}
+	pick, is_pick := raw.(json.Object)
+	if !is_pick do return nil, invalid()
+	position, has_position := pick["position"].(json.Integer)
+	provider, _ := pick["provider"].(json.String)
+	if !has_position || position < 0 || strings.trim_space(provider) == "" do return nil, invalid()
+	profile, _ := pick["provider_profile"].(json.String)
+	model, _ := pick["model"].(json.String)
+	return contracts.Provider_Group_Entry{position = int(position), provider = provider, provider_profile = profile, model = model}, {}
 }
 
 agent_input_from_body :: proc(body: string) -> agent_service.Create_Agent_Input {
