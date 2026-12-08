@@ -164,6 +164,15 @@ test('status view: active and next entries, failover and PTY fallback badges', (
   const pty = providerGroupStatusView(g, { noValidEntry: false, selected: { position: 0, acp_fallback: false }, skipped: [] }, { provider: 'claude', model: 'opus', runtime_transport: 'pty' });
   assert.equal(pty.acpFallback, true, 'an ACP-pinned entry running in PTY is a fallback');
   assert.equal(pty.failover, false);
+  const upperPty = providerGroupStatusView(g, { noValidEntry: false, selected: { position: 0, acp_fallback: false }, skipped: [] }, { provider: 'claude', model: 'opus', runtime_transport: 'PTY' });
+  assert.equal(upperPty.acpFallback, true, 'the run transport is matched case-insensitively');
+  for (const runtime_transport of ['acp', '', 'ssh', undefined]) {
+    const view = providerGroupStatusView(g, { noValidEntry: false, selected: { position: 0, acp_fallback: false }, skipped: [] }, { provider: 'claude', model: 'opus', runtime_transport });
+    assert.equal(view.acpFallback, false, `run transport ${String(runtime_transport)} is not a PTY fallback`);
+  }
+  const ptyPinned = group({ entries: [entry(0, 'claude', 'opus', { transport: 'pty' })] });
+  const pinned = providerGroupStatusView(ptyPinned, { noValidEntry: false, selected: { position: 0, acp_fallback: false }, skipped: [] }, { provider: 'claude', model: 'opus', runtime_transport: 'pty' });
+  assert.equal(pinned.acpFallback, false, 'a PTY-pinned entry running in PTY is not a fallback');
 
   const next = providerGroupStatusView(g, { noValidEntry: false, selected: { position: 0, acp_fallback: true, acp_fallback_reason: 'adapter_missing' }, skipped: [] }, null);
   assert.equal(next.acpFallback, true);

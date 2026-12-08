@@ -429,7 +429,7 @@ list_bridge_providers :: proc(service: ^Provider_Service, bridge_id: string) -> 
   // PTY fallback (REQ-ACP-DEF-4) is mirrored here, when the bridge is known,
   // so the view shows the transport a launch would get.
   effective,source,terr:=runtime_transport_select_source(entry,v.transport,"","")
-  if terr.code==.None && effective=="acp" && has_bridge {
+  if terr.code==.None && contracts.runtime_transport_capabilities(effective).requires_recipe && has_bridge {
    // Bridge support is checked before any report is read.
    verdict,_:=classify_acp_profile_availability(entry.provider,entry.acp_recipe_json,bridge.capabilities_json,v.acp_adapter_json,p.profile_id,v.profile_acp_adapter_json)
    if runtime_transport_default_falls_back(entry,source,verdict) do effective="pty"

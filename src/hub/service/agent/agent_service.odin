@@ -2887,7 +2887,8 @@ freeze_runtime_transport :: proc(service: ^Agent_Service, inst: ^domain.Agent_In
 runtime_transport_keep_frozen :: proc(resolution: provider_service.Runtime_Transport_Resolution, keep_frozen: string) -> string {
  frozen:=contracts.runtime_transport_canonical(keep_frozen)
  if resolution.source!=.Catalog_Default || frozen=="" do return resolution.transport
- if frozen=="pty" do return "pty"
+ // A frozen transport that needs no recipe/adapter (PTY) can always run again.
+ if !contracts.runtime_transport_capabilities(frozen).requires_recipe do return frozen
  return resolution.transport
 }
 

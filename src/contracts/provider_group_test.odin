@@ -21,6 +21,12 @@ test_provider_group_strategy_names_round_trip :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_provider_group_transport_valid_accepts_default_and_known_transports :: proc(t: ^testing.T) {
+	for ok in ([]string{"", "pty", "acp"}) do testing.expectf(t, provider_group_transport_valid(ok), "%q is a valid entry transport", ok)
+	for bad in ([]string{"PTY", "ACP", " pty", "acp ", "ssh", "codex_app_server"}) do testing.expectf(t, !provider_group_transport_valid(bad), "%q must be rejected", bad)
+}
+
+@(test)
 test_provider_group_entries_validate :: proc(t: ^testing.T) {
 	ok_entries := []Provider_Group_Entry{
 		{position = 0, provider = "claude", provider_profile = "secondary", model = "opus"},

@@ -961,6 +961,8 @@ MIGRATION_PROVIDER_GROUPS_002_ATTACH :: #load("migrations/provider_groups_002_at
 MIGRATION_PROVIDER_GROUPS_003_ACP_DEFAULT :: #load("migrations/provider_groups_003_acp_default.sql", string)
 MIGRATION_PROVIDER_GROUPS_004_RECONFIGURE_GROUP :: #load("migrations/provider_groups_004_reconfigure_group.sql", string)
 
+MIGRATION_352_EXTENSION_VERSION_SYNC :: #load("migrations/352_extension_version_sync_0_5_138.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1369,6 +1371,7 @@ migration_order :: [?]string {
 	"provider_groups_002_attach.sql",
 	"provider_groups_003_acp_default.sql",
 	"provider_groups_004_reconfigure_group.sql",
+	"352_extension_version_sync_0_5_138.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2026,6 +2029,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "352_extension_version_sync_0_5_138.sql" do return strings.clone(MIGRATION_352_EXTENSION_VERSION_SYNC)
 	if name == "provider_groups_001_core.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_001_CORE)
 	if name == "provider_groups_002_attach.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_002_ATTACH)
 	if name == "provider_groups_003_acp_default.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_003_ACP_DEFAULT)
