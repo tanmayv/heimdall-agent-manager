@@ -16,6 +16,8 @@ on:
       # T15: the "launcher is not the service entry point yet" guard.
       - 'src/lib/bridgesvc/**'
       - '.github/workflows/supervisor-unit.yml'
+      - 'ci/pins.json'
+      - 'scripts/ci/install-odin.sh'
   pull_request:
     paths:
       - 'src/supervisor/**'
@@ -25,6 +27,8 @@ on:
       - 'src/lib/local_socket/**'
       - 'src/lib/bridgesvc/**'
       - '.github/workflows/supervisor-unit.yml'
+      - 'ci/pins.json'
+      - 'scripts/ci/install-odin.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,26 +51,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - name: odin test (flake-pinned Odin)
+      - name: Install Odin (pinned in ci/pins.json, SHA-256 verified)
+        run: scripts/ci/install-odin.sh
+      - name: odin test (pinned Odin)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.cache/heimdall-tests"
           # src/supervisor/service installs test releases whose binaries are the fetch
           # preflight helper (HEIMDALL_FETCH_FAKEVER, as in supervisor-fetch.yml).
-          nix develop -c odin build src/supervisor/fetch/testdata/fakever -vet -strict-style -out:"$HOME/.cache/heimdall-tests/fakever"
+          odin build src/supervisor/fetch/testdata/fakever -vet -strict-style -out:"$HOME/.cache/heimdall-tests/fakever"
           export HEIMDALL_FETCH_FAKEVER="$HOME/.cache/heimdall-tests/fakever"
           for pkg in $PACKAGES; do
             name="$(basename "$pkg")"
-            nix develop -c odin test "$pkg" -collection:odin_test=src -vet \
+            odin test "$pkg" -collection:odin_test=src -vet \
               -out:"$HOME/.cache/heimdall-tests/supervisor-$name"
           done
           # T15: launcher + supervisor ship dormant; every rendered service still runs ham-bridge.
-          nix develop -c odin test src/lib/bridgesvc -collection:odin_test=src \
+          odin test src/lib/bridgesvc -collection:odin_test=src \
             -define:ODIN_TEST_NAMES=bridgesvc.test_service_entry_point_is_still_ham_bridge \
             -out:"$HOME/.cache/heimdall-tests/bridgesvc-entry-point"
 
@@ -75,7 +77,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
-      # Same pin as release-local-binaries.yml (windows job) and flake.nix.
+      # Same pin as release-local-binaries.yml (windows job). The Linux/macOS
+      # jobs use the flake's Odin via ci/pins.json, currently a different tag.
       ODIN_TAG: dev-2026-09
       ODIN_ZIP_SHA256: 8ed8abd95b82e0af1eb7e86cb75f380fd8bde104947721817b35929f5fc19388
     steps:

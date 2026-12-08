@@ -1,0 +1,24 @@
+{
+  "_comment": "Toolchain pins for the Nix-free CI jobs. The Odin tag must equal pkgs.odin's version at flake.lock's nixpkgs rev (scripts/ci/check-pins.sh), so CI tests with the compiler the flake builds releases with.",
+  "odin": {
+    "tag": "dev-2026-07a",
+    "assets": {
+      "linux-amd64": {
+        "file": "odin-linux-amd64-dev-2026-07a.tar.gz",
+        "sha256": "32a7678abc66f1af7353abb5b0b5da47d94b7e663f6d250df29bc9117e864c10"
+      },
+      "linux-arm64": {
+        "file": "odin-linux-arm64-dev-2026-07a.tar.gz",
+        "sha256": "5a1bf73c1b2bf8ed1838110f1cc5938049f3c5df733f725c53cbd532d8c6eaa6"
+      },
+      "darwin-amd64": {
+        "file": "odin-macos-amd64-dev-2026-07a.tar.gz",
+        "sha256": "44e7e1e01a04d03584baca3aef4029efd579fbbe5f28ba5ae1106dd51a74e633"
+      },
+      "darwin-arm64": {
+        "file": "odin-macos-arm64-dev-2026-07a.tar.gz",
+        "sha256": "40e9f5970bdce1938769a792ebda7ac39d3d10bfe703a721ac5b578bc8dd3458"
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+name: CI toolchain pins
+# The Nix-free Linux/macOS jobs install Odin from ci/pins.json. It must match
+# the Odin the flake builds releases with (pkgs.odin at flake.lock's nixpkgs
+# rev); scripts/ci/check-pins.sh fails when they drift.
+on:
+  push:
+    branches: [main, 'heimdall/**', 'ci/**']
+    paths:
+      - 'ci/pins.json'
+      - 'flake.lock'
+      - 'flake.nix'
+      - 'scripts/ci/**'
+      - '.github/workflows/ci-pins.yml'
+  pull_request:
+    paths:
+      - 'ci/pins.json'
+      - 'flake.lock'
+      - 'flake.nix'
+      - 'scripts/ci/**'
+      - '.github/workflows/ci-pins.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Pins match the flake
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck scripts/ci/check-pins.sh scripts/ci/install-odin.sh
+      - name: Self-test
+        run: scripts/ci/check-pins.sh --self-test
+      - name: Odin pin matches the flake
+        run: scripts/ci/check-pins.sh
