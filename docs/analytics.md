@@ -1,5 +1,8 @@
 # Product analytics (PostHog)
 
+> What is collected, the defaults and the switches, for both product analytics and bridge
+> telemetry, are summarised in [`telemetry.md`](telemetry.md). This page has the operational detail.
+
 Ninjy sends a small set of funnel events to PostHog Cloud (US) so we can see where new users
 drop off between the landing page and their first running agent. It covers two clients that
 share one PostHog project:
@@ -99,7 +102,7 @@ All app events carry two super-properties:
 | `bridge_connected` | the cached `listBridges` rows first contain an online bridge (`runtime_connected` or status `online`/`connected`), whether from a fetch or a WebSocket patch | `bridge_count`, `online_count` | once per user |
 | `provider_configured` | a `listBridgeProviders` answer first contains a provider that is enabled, present and active | `provider` (type slug, e.g. `claude`), `provider_count` | once per user |
 | `first_chain_created` | a `createTaskChain` mutation succeeds, or the user WebSocket reports a chain `created` (e.g. made by an agent for the user) | `chain_kind` (only from the mutation) | once per user |
-| `first_agent_started` | the Hub accepts an agent launch: `createLaunchConversation`, `launchAgentInstance`, `startAgentInstance`, `startAgent` or `createAgentInstanceInChain` succeeds | `via` (endpoint name), `provider` (type slug, when given) | once per user |
+| `first_agent_started` | the Hub accepts an agent launch: `createLaunchConversation`, `createAgentInstance` or `startAgentInstance` succeeds | `via` (endpoint name), `provider` (type slug, when given) | once per user |
 
 The milestones are read in a Redux middleware ([`milestones.ts`](../src/ui/analytics/milestones.ts))
 from Hub answers rather than button clicks, so an event means the thing happened.
@@ -208,4 +211,5 @@ repository.
    [`analytics.ts`](../src/ui/analytics/analytics.ts).
 2. Fire it from a Hub answer (the milestone middleware or the API layer), not a click handler,
    with `analytics.track` (every time) or `analytics.trackOnce` (once per user).
-3. Extend [`tests/ui_analytics_test.ts`](../tests/ui_analytics_test.ts) and this document.
+3. Extend [`tests/ui_analytics_test.ts`](../tests/ui_analytics_test.ts), this document and
+   [`telemetry.md`](telemetry.md).

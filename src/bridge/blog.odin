@@ -18,9 +18,10 @@ package main
 // since the last flush, or an `error` entry arrived and 1 s passed (debounce).
 // A frame carries at most 10 entries; the loop sends one frame per iteration.
 //
-// Opt-out: shipping follows the same switch as the heartbeat stats
+// Opt-out: queueing and shipping follow the account's Bridge telemetry switch
 // (bridge_heartbeat_stats_enabled: bridge_ready.heartbeat_stats / set_telemetry).
-// Buffering and stderr are unaffected by the switch.
+// While it is off blog() queues nothing and pending entries are discarded; the
+// stderr line is always printed. docs/telemetry.md.
 
 import "core:fmt"
 import "core:strconv"

@@ -1,5 +1,8 @@
 # Bridge telemetry
 
+> What is collected, the defaults and the switches are summarised in
+> [`telemetry.md`](telemetry.md). This page has the wire contract and producers.
+
 Telemetry is off by default, including for existing accounts. It is one
 switch per account, shown as **Settings → Telemetry → Bridge telemetry**
 (`GET`/`PUT /api/v1/me/telemetry-default`), that applies to
@@ -36,7 +39,9 @@ uses Hub-observed connection transitions and does not require consent.
   A window entry contains `{ window_start_ms, row }`, where `row` contains
   `metric`, `count`, `sum`, `min`, `max`, and histogram `buckets` when
   applicable. Filter with `bridge_id` and/or `days` (1–7, default 1).
-  A bridge with telemetry off has no windows.
+  A bridge with telemetry off has no windows. `telemetry_enabled` is the
+  account switch as it applies to that bridge (always false once revoked),
+  not a per-bridge setting.
 - `GET /api/v1/me/widgets/token-usage` returns
   `{ window_ms, bridges: [{ bridge_id, telemetry_enabled, windows: [{ window_start_ms, rows: [{ metric, provider, sum, count }] }] }] }`
   for the caller's own unrevoked bridges. `rows` hold the `usage.*` rollups

@@ -871,18 +871,18 @@ curl -s http://127.0.0.1:9464/metrics | head
   counters) carry `bridge_id` at most; the owner appears only on
   `heimdall_bridge_info`, which disappears when the bridge disconnects. Join:
   `heimdall_shell_sessions * on(bridge_id) group_left(owner) heimdall_bridge_info`.
-- **Bridge host resources** (`heimdall_bridge_process_resident_bytes`,
-  `..._cpu_seconds_total`, `heimdall_bridge_host_memory_bytes`,
-  `heimdall_bridge_host_load1`, `heimdall_bridge_disk_free_bytes`,
-  `heimdall_instance_resident_bytes{provider}`, `heimdall_instance_cpu_seconds_total{provider}`)
-  ride on the bridge's existing 45 s heartbeat as a `stats` object — one `ps -A`
-  per heartbeat on the bridge host, no inbound connection. The hub size-caps,
-  clamps and rate-limits (5 s) what it accepts and maps providers onto its
-  catalog (`claude|codex|copilot|antigravity|gemini|other`).
-  **The account's Bridge telemetry switch governs both** the local Telegraf
-  exporter and these heartbeat stats. It is off by default; the hub sends it
-  in `bridge_ready` and on `set_telemetry`.
-  Bridges older than this release simply send no `stats`.
+- **Bridge host resources** arrive only in the 30-minute `bridge_telemetry_v1`
+  rollups (the heartbeat carries none) and are exported as
+  `heimdall_bridge_telemetry_*` (latest window per bridge, see
+  [`tools/telemetry/hub/README.md`](tools/telemetry/hub/README.md)). The older
+  per-heartbeat gauges (`heimdall_bridge_process_resident_bytes`,
+  `heimdall_bridge_host_load1`, `heimdall_instance_resident_bytes{provider}`, …)
+  are only fed by bridges from before the rollups.
+  **The account's Bridge telemetry switch** (Settings → Telemetry, one switch for
+  every bridge of the account, off by default) governs the rollups, the error
+  events in 1.9, the diagnostics frame and the bridge's local Telegraf exporter.
+  The hub sends it in `bridge_ready` and on `set_telemetry`. What each of them
+  contains: [`docs/telemetry.md`](docs/telemetry.md).
 
 **Full stack on the NixOS hub host** (Prometheus 15 d / 8 GB, node_exporter,
 blackbox probe of your public URL, Grafana behind Authentik OIDC for the
@@ -924,9 +924,11 @@ output — so there is nothing to scrub; the hub renders the human sentence from
 `code` + fields. The bridge keeps a 256-entry ring, dedups identical events into
 a `count`, and flushes ≤ 10 entries / ≤ 4 KiB per frame after each
 `bridge_ready` (so the reason for the *previous* disconnect arrives on
-reconnect). Shipping follows the same switch as the heartbeat stats
-(the account's Bridge telemetry switch, off by default, gates it on both ends;
-the local stderr line is always printed).
+reconnect). The account's Bridge telemetry switch (off by default) gates it
+on both ends: while it is off the bridge queues and sends no events and the hub
+drops any it receives; the local stderr line is always printed. Turning the
+switch off does not delete events already stored; they expire after 7 days or
+can be deleted with the `DELETE` below.
 
 On the hub, every event is:
 
