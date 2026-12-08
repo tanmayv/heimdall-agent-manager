@@ -10,6 +10,9 @@ on:
       - 'flake.lock'
       - 'flake.nix'
       - 'scripts/ci/**'
+      - 'scripts/unix/**'
+      - 'nix/nats-windows-pin.json'
+      - '.github/workflows/*.yml'
       - '.github/workflows/ci-pins.yml'
   pull_request:
     paths:
@@ -17,6 +20,9 @@ on:
       - 'flake.lock'
       - 'flake.nix'
       - 'scripts/ci/**'
+      - 'scripts/unix/**'
+      - 'nix/nats-windows-pin.json'
+      - '.github/workflows/*.yml'
       - '.github/workflows/ci-pins.yml'
   workflow_dispatch:
 permissions:
@@ -31,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck scripts/ci/check-pins.sh scripts/ci/install-odin.sh
+        run: shellcheck scripts/ci/check-pins.sh scripts/ci/install-odin.sh scripts/unix/build-native-libs.sh
       - name: Self-test
         run: scripts/ci/check-pins.sh --self-test
       - name: Odin pin matches the flake

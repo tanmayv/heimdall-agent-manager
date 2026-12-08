@@ -342,13 +342,39 @@
             else
               pkgs.odin;
           fArgs = baseOdin.override.__functionArgs or {};
+          llvmOdin =
+            if fArgs ? llvmPackages then
+              baseOdin.override { llvmPackages = pkgs.llvmPackages_21; }
+            else if fArgs ? llvmPackages_18 then
+              baseOdin.override { llvmPackages_18 = pkgs.llvmPackages_21; }
+            else
+              baseOdin;
+          # One Odin everywhere: the tag pinned in ci/pins.json, which the
+          # Nix-free CI jobs and the Windows builds also use
+          # (scripts/ci/check-pins.sh). nixpkgs' recipe and patches, newer source.
+          odinPin = (nixpkgs.lib.importJSON ./ci/pins.json).odin;
         in
-        if fArgs ? llvmPackages then
-          baseOdin.override { llvmPackages = pkgs.llvmPackages_21; }
-        else if fArgs ? llvmPackages_18 then
-          baseOdin.override { llvmPackages_18 = pkgs.llvmPackages_21; }
-        else
-          baseOdin;
+        llvmOdin.overrideAttrs (old: {
+          version = odinPin.tag;
+          # system-raylib.patch no longer applies to the newer vendor/raylib, and
+          # Heimdall links no raylib; the vendored copies are removed in postPatch.
+          patches = builtins.filter
+            (p: !(nixpkgs.lib.hasSuffix "system-raylib.patch" (toString p)))
+            (old.patches or [ ]);
+          # The recipe prebuilds vendor:cgltf/stb/miniaudio C sources with their
+          # Makefiles; dev-2026-09 dropped the cgltf one. Heimdall imports no
+          # vendor: package, so build each only where a Makefile still exists.
+          installPhase = builtins.replaceStrings
+            (map (v: "make -C \"$out/share/vendor/${v}/src/\"") [ "cgltf" "stb" "miniaudio" ])
+            (map (v: "if [ -f \"$out/share/vendor/${v}/src/Makefile\" ]; then make -C \"$out/share/vendor/${v}/src/\"; fi") [ "cgltf" "stb" "miniaudio" ])
+            old.installPhase;
+          src = pkgs.fetchFromGitHub {
+            owner = "odin-lang";
+            repo = "Odin";
+            tag = odinPin.tag;
+            hash = odinPin.nix_src_hash;
+          };
+        });
 
       homeManagerModule = import ./nix/home-manager.nix { inherit self; };
     in

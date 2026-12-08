@@ -1,0 +1,114 @@
+name: Native libraries
+# Build the pinned static libraries (scripts/unix/build-native-libs.sh) without
+# Nix on every Linux/macOS release platform, then link ham-ctl, ham-hub and
+# ham-bridge against them and run each. Linux builds inside Alpine (musl), as
+# the release binaries are fully static musl ELFs; `docker run` instead of a job
+# container because JavaScript actions cannot run in Alpine on arm64 runners.
+on:
+  push:
+    branches: [main, 'heimdall/**', 'ci/**']
+    paths:
+      - 'scripts/unix/**'
+      - 'scripts/ci/**'
+      - 'ci/pins.json'
+      - 'nix/libcurl-pin.json'
+      - 'nix/nats-windows-pin.json'
+      - 'nix/patches/**'
+      - 'src/lib/httpc/**'
+      - 'src/lib/nats/**'
+      - '.github/workflows/native-libs.yml'
+  pull_request:
+    paths:
+      - 'scripts/unix/**'
+      - 'scripts/ci/**'
+      - 'ci/pins.json'
+      - 'nix/libcurl-pin.json'
+      - 'nix/nats-windows-pin.json'
+      - 'nix/patches/**'
+      - 'src/lib/httpc/**'
+      - 'src/lib/nats/**'
+      - '.github/workflows/native-libs.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-libs-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  ALPINE_IMAGE: alpine:3.22
+jobs:
+  linux:
+    name: linux-${{ matrix.arch }} (Alpine musl)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache the static libraries
+        uses: actions/cache@v4
+        with:
+          path: native-libs
+          key: native-libs-linux-${{ matrix.arch }}-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
+      - name: Build static libraries and link the Odin binaries (Alpine)
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w "$ALPINE_IMAGE" sh -euc '
+            apk add -q bash build-base clang cmake curl file linux-headers patch perl python3
+            bash scripts/unix/build-native-libs.sh native-libs
+            export PATH="$(bash scripts/ci/install-odin.sh /tmp/odin | tail -n 1):$PATH"
+            curl_version=$(python3 -I -c "import json; print(json.load(open(\"nix/libcurl-pin.json\"))[\"curl\"][\"version\"])")
+            for spec in ctl:ham-ctl hub:ham-hub bridge:ham-bridge; do
+              src=${spec%%:*}; bin=${spec#*:}
+              odin build "src/$src" -collection:odin_test=src \
+                -define:HAM_CURL_VERSION="$curl_version" -define:HAM_CURL_STATIC=true -define:HAM_LIBC_MUSL=true \
+                -out:"/tmp/$bin" -extra-linker-flags:"-static -no-pie -L/w/native-libs/lib"
+              file "/tmp/$bin" | tee /dev/stderr | grep -q "statically linked"
+            done
+            /tmp/ham-ctl --version
+            /tmp/ham-bridge --version
+            # ham-hub reports its linked nats.c, then exits for want of a NATS URL.
+            /tmp/ham-hub --version 2>&1 | tee /dev/stderr | grep -q "nats.c $(python3 -I -c "import json; print(json.load(open(\"nix/nats-windows-pin.json\"))[\"nats\"][\"version\"])")"
+          '
+
+  macos:
+    name: darwin-arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache the static libraries
+        uses: actions/cache@v4
+        with:
+          path: native-libs
+          key: native-libs-darwin-arm64-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
+      - name: Build static libraries
+        run: scripts/unix/build-native-libs.sh native-libs
+      - name: Install Odin (pinned in ci/pins.json, SHA-256 verified)
+        run: scripts/ci/install-odin.sh
+      - name: Link the Odin binaries against them
+        run: |
+          set -euo pipefail
+          curl_version=$(python3 -I -c 'import json; print(json.load(open("nix/libcurl-pin.json"))["curl"]["version"])')
+          for spec in ctl:ham-ctl bridge:ham-bridge; do
+            src=${spec%%:*}; bin=${spec#*:}
+            odin build "src/$src" -collection:odin_test=src \
+              -define:HAM_CURL_VERSION="$curl_version" -define:HAM_CURL_STATIC=true \
+              -out:"$RUNNER_TEMP/$bin" -extra-linker-flags:"-L$PWD/native-libs/lib"
+            # Only system libraries may be loaded at run time.
+            otool -L "$RUNNER_TEMP/$bin"
+            if otool -L "$RUNNER_TEMP/$bin" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+              echo "$bin links a non-system dylib" >&2; exit 1
+            fi
+          done
+          "$RUNNER_TEMP/ham-ctl" --version
+          "$RUNNER_TEMP/ham-bridge" --version
