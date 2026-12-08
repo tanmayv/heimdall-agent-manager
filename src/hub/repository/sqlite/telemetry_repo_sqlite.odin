@@ -9,6 +9,7 @@ telemetry_create_store :: proc(conn: ^Conn) -> iface.Telemetry_Store {
 	return {
 		ctx = conn, get_default = telemetry_read_default, set_default = telemetry_write_default, ingest = telemetry_ingest,
 		activity = telemetry_read_activity, uptime = telemetry_read_uptime, recall = telemetry_read_recall,
+		usage = telemetry_read_usage,
 	}
 }
 
@@ -178,31 +179,46 @@ telemetry_read_uptime :: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i6
 
 @(private = "file")
 telemetry_read_recall :: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64) -> ([]iface.Telemetry_Rollup, bool) {
+	return telemetry_read_rollups(ctx, owner, bridge_id, from_ms, "recall.%")
+}
+
+@(private = "file")
+telemetry_read_usage :: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64) -> ([]iface.Telemetry_Rollup, bool) {
+	return telemetry_read_rollups(ctx, owner, bridge_id, from_ms, "usage.%")
+}
+
+// telemetry_read_rollups returns a consenting, unrevoked bridge's rollups
+// whose metric matches the LIKE pattern, oldest window first.
+@(private = "file")
+telemetry_read_rollups :: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64, metric_like: string) -> ([]iface.Telemetry_Rollup, bool) {
 	conn := (^Conn)(ctx)
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	stmt: sqlite3_stmt
 	query :: `
-	  SELECT r.window_start_ms,r.metric,r.count,r.sum,r.min,r.max,r.buckets
+	  SELECT r.window_start_ms,r.metric,r.provider,r.count,r.sum,r.min,r.max,r.buckets
 	  FROM metric_rollup r JOIN bridges b USING(owner_user_id,bridge_id)
 	  LEFT JOIN telemetry_account_default d USING(owner_user_id)
-	  WHERE r.owner_user_id=?1 AND r.bridge_id=?2 AND r.window_start_ms>=?3 AND r.metric LIKE 'recall.%'
+	  WHERE r.owner_user_id=?1 AND r.bridge_id=?2 AND r.window_start_ms>=?3 AND r.metric LIKE ?4
 	   AND b.status<>'revoked' AND (b.telemetry_enabled='enabled' OR (b.telemetry_enabled IN ('','inherit') AND d.enabled=1))
-	  ORDER BY r.window_start_ms,r.metric`
+	  ORDER BY r.window_start_ms,r.metric,r.provider`
 	if sqlite3_prepare_v2(conn.db, query, -1, &stmt, nil) != SQLITE_OK do return nil, false
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, owner)
 	bind_text(stmt, 2, bridge_id)
 	sqlite3_bind_int64(stmt, 3, from_ms)
+	bind_text(stmt, 4, metric_like)
 	out := make([dynamic]iface.Telemetry_Rollup, context.temp_allocator)
 	for {
 		switch sqlite3_step(stmt) {
 		case SQLITE_ROW:
 			row := contracts.Telemetry_Row{
-				metric = strings.clone(column_text_unowned(stmt, 1), context.temp_allocator), count = sqlite3_column_int64(stmt, 2),
-				sum = sqlite3_column_double(stmt, 3), min = sqlite3_column_double(stmt, 4), max = sqlite3_column_double(stmt, 5),
+				metric = strings.clone(column_text_unowned(stmt, 1), context.temp_allocator),
+				provider = strings.clone(column_text_unowned(stmt, 2), context.temp_allocator),
+				count = sqlite3_column_int64(stmt, 3),
+				sum = sqlite3_column_double(stmt, 4), min = sqlite3_column_double(stmt, 5), max = sqlite3_column_double(stmt, 6),
 			}
-			if json.unmarshal_string(column_text_unowned(stmt, 6), &row.buckets, allocator = context.temp_allocator) != nil do return nil, false
+			if json.unmarshal_string(column_text_unowned(stmt, 7), &row.buckets, allocator = context.temp_allocator) != nil do return nil, false
 			append(&out, iface.Telemetry_Rollup{sqlite3_column_int64(stmt, 0), row})
 		case SQLITE_DONE: return out[:], true
 		case: return nil, false

@@ -93,6 +93,7 @@ Usage_Ledger_Delta :: struct {
 	channels:    contracts.Usage_Channels,
 	cost_micros: i64,
 	counted:     bool, // the sample added tokens or cost
+	unpriced:    bool, // tokens with neither a rate nor a reported cost
 }
 
 @(private = "file")
@@ -369,7 +370,10 @@ usage_ledger_apply :: proc(l: ^Usage_Ledger, provider: string, s: contracts.Usag
 			l.cost_estimate_micros += estimate
 			l.estimated_any = l.estimated_any || !has_reported
 		}
-		if !priced && !has_reported do l.priced_all = false
+		if !priced && !has_reported {
+			l.priced_all = false
+			d.unpriced = true
+		}
 	}
 
 	if has_reported {

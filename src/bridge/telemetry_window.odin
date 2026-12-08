@@ -45,6 +45,7 @@ bridge_telemetry_discard :: proc() {
 	s.pending = {}
 	s.last_sample_ns = 0
 	recall_telemetry_discard()
+	usage_telemetry_discard()
 }
 
 bridge_telemetry_add :: proc(w: ^Bridge_Telemetry_Window, metric: string, value: f64, provider := "") {
@@ -82,17 +83,21 @@ bridge_telemetry_add_resources :: proc(w: ^Bridge_Telemetry_Window, stats: Heart
 
 // Advance only while holding the state lock. Never fill gaps with synthetic
 // samples, nor carry a sample across a wall-clock boundary.
-bridge_telemetry_advance :: proc(s: ^Bridge_Telemetry_State, now_ms: i64, recall: ^Recall_Telemetry_Counters = nil) {
+bridge_telemetry_advance :: proc(s: ^Bridge_Telemetry_State, now_ms: i64, recall: ^Recall_Telemetry_Counters = nil, usage: ^Usage_Telemetry_Counters = nil) {
 	start := contracts.telemetry_window_start(now_ms)
 	if s.pending.length != 0 && !contracts.telemetry_batch_window_valid(s.pending.start, now_ms) {
 		s.pending = {}
 	}
 	if start == s.window.start do return
-	// Recall counters accumulate between boundaries; they belong to the window
-	// that is closing now. Before the first window they are dropped.
+	// Recall and usage counters accumulate between boundaries; they belong to
+	// the window that is closing now. Before the first window they are dropped.
 	if recall != nil {
 		snapshot := recall_telemetry_drain_counters(recall)
 		if s.window.start != 0 do bridge_telemetry_add_recall(&s.window, snapshot)
+	}
+	if usage != nil {
+		snapshot := usage_telemetry_drain_counters(usage)
+		if s.window.start != 0 do bridge_telemetry_add_usage(&s.window, snapshot)
 	}
 	if s.window.length != 0 && contracts.telemetry_batch_window_valid(s.window.start, now_ms) {
 		s.pending = s.window
@@ -131,7 +136,7 @@ bridge_telemetry_tick :: proc(conn: ^ws.Connection, now_ns: i64) {
 		thread.create_and_start(bridge_telemetry_worker, runtime.default_context())
 	})
 	sync.mutex_lock(&s.mutex)
-	bridge_telemetry_advance(s, now_ns / 1_000_000, &bridge_recall_telemetry)
+	bridge_telemetry_advance(s, now_ns / 1_000_000, &bridge_recall_telemetry, &bridge_usage_telemetry)
 	if bridge_hub_heartbeat_due(&s.last_sample_ns, now_ns, i64(BRIDGE_TELEMETRY_SAMPLE_INTERVAL)) {
 		s.requested = true
 		sync.cond_signal(&s.ready)

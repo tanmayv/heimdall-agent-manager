@@ -1162,6 +1162,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/activity", rawptr(&graph.bridge_handlers), http.telemetry_activity_widget_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/uptime", rawptr(&graph.bridge_handlers), http.telemetry_uptime_widget_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/recall", rawptr(&graph.bridge_handlers), http.telemetry_recall_widget_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/me/widgets/token-usage", rawptr(&graph.bridge_handlers), http.telemetry_token_usage_widget_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/me/conversation-launch", rawptr(&graph.user_handlers), http.patch_conversation_launch_preferences_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/agents/*/favorite", rawptr(&graph.user_handlers), http.set_agent_favorite_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agents", rawptr(&graph.agent_handlers), http.list_agents_handler)
