@@ -1,1056 +1,796 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Ninjy — One developer. A fleet of agents.</title>
-  <meta name="description" content="Ninjy coordinates AI coding agents across every machine you own — delegated, reviewed, remembered, and encrypted end to end. Invites open soon.">
-  <meta property="og:title" content="Ninjy — One developer. A fleet of agents.">
-  <meta property="og:description" content="Coordinate AI coding agents across every machine you own. Invites open soon.">
-  <link rel="icon" href="favicon.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <style>
-    :root {
-      /* Warm, soft dark palette — a single desaturated accent. */
-      --bg: #0e0d0b;
-      --bg-raise: #14120f;
-      --bg-frame: #181612;
-      --line: rgba(236, 231, 223, 0.07);
-      --line-strong: rgba(236, 231, 223, 0.14);
-      --text: #ece7df;
-      --text-muted: #9c958b;
-      --text-faint: #5f5a53;
-      --accent: #d2a965;
-      --accent-soft: rgba(210, 169, 101, 0.12);
-      --accent-line: rgba(210, 169, 101, 0.35);
-      --ok: #8fbf9f;
-      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-      --ease: cubic-bezier(.22, .61, .36, 1);
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scroll-behavior: smooth; }
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--font-sans);
-      font-size: 16px;
-      line-height: 1.6;
-      -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
-    }
-    a { color: inherit; text-decoration: none; }
-    img { max-width: 100%; display: block; }
-
-    /* ---------- background canvas ---------- */
-    #bg {
-      position: fixed; inset: 0; z-index: 0;
-      width: 100%; height: 100%;
-      pointer-events: none;
-    }
-    .vignette {
-      position: fixed; inset: 0; z-index: 0; pointer-events: none;
-      background: radial-gradient(ellipse 80% 60% at 50% 0%, transparent 40%, var(--bg) 100%);
-    }
-    main { position: relative; z-index: 1; }
-
-    /* ---------- shared ---------- */
-    .wrap { width: min(1320px, calc(100% - 48px)); margin: 0 auto; }
-    .eyebrow {
-      font-family: var(--font-mono); font-size: 12px; letter-spacing: .12em;
-      text-transform: uppercase; color: var(--accent);
-    }
-    .reveal { opacity: 0; transform: translateY(14px); transition: opacity .9s var(--ease), transform .9s var(--ease); }
-    .reveal.in { opacity: 1; transform: none; }
-
-    /* ---------- nav ---------- */
-    .nav {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 28px 0;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 500; letter-spacing: .01em; }
-    .brand svg { width: 22px; height: 22px; }
-    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 13px; }
-    .nav-links a { color: var(--text-muted); transition: color .3s; }
-    .nav-links a:hover { color: var(--text); }
-    .nav-mail { font-family: var(--font-mono); }
-    @media (max-width: 560px) { .nav-mail { display: none; } }
-
-    /* ---------- hero ---------- */
-    .hero {
-      min-height: calc(100vh - 90px);
-      display: flex; flex-direction: column; justify-content: center; align-items: center;
-      text-align: center; padding: 48px 0 96px;
-    }
-    .hero h1 {
-      font-size: clamp(34px, 6vw, 64px);
-      font-weight: 500; line-height: 1.08; letter-spacing: -0.025em;
-      max-width: 16ch;
-    }
-    .hero h1 em { font-style: normal; color: var(--text-muted); }
-    .hero p.lede {
-      margin-top: 22px; max-width: 46ch;
-      font-size: clamp(16px, 2vw, 19px); color: var(--text-muted);
-    }
-
-    .countdown {
-      margin-top: 56px;
-      display: inline-grid; grid-auto-flow: column; gap: clamp(14px, 3vw, 32px);
-      align-items: start;
-    }
-    .unit { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-    .unit .n {
-      font-family: var(--font-mono); font-weight: 400;
-      font-size: clamp(40px, 8vw, 72px); line-height: 1; letter-spacing: -0.02em;
-      font-variant-numeric: tabular-nums;
-      min-width: 2ch; text-align: center;
-    }
-    .unit .l { font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--text-faint); }
-    .sep { font-family: var(--font-mono); font-size: clamp(40px, 8vw, 72px); line-height: 1; color: var(--text-faint); padding-top: 0; }
-    .sep::after { content: ':'; animation: blink 2s steps(1) infinite; }
-    @keyframes blink { 50% { opacity: .25; } }
-
-    .when { margin-top: 18px; font-family: var(--font-mono); font-size: 13px; color: var(--text-faint); }
-    .when b { color: var(--text-muted); font-weight: 500; }
-
-    .cta { margin-top: 40px; display: flex; flex-direction: column; align-items: center; gap: 14px; }
-    .btn {
-      display: inline-flex; align-items: center; gap: 10px;
-      padding: 14px 26px; border-radius: 999px;
-      border: 1px solid var(--accent-line); background: var(--accent-soft);
-      color: var(--text); font-size: 15px; font-weight: 500;
-      transition: background .3s, border-color .3s, transform .3s var(--ease), opacity .3s;
-    }
-    .btn:hover { background: rgba(210,169,101,.18); border-color: var(--accent); transform: translateY(-1px); }
-    .btn .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
-    .btn[aria-disabled="true"] {
-      opacity: .55; cursor: not-allowed; pointer-events: none;
-      border-color: var(--line-strong); background: transparent;
-    }
-    .btn[aria-disabled="true"] .dot { background: var(--text-faint); }
-    .open .btn .dot { background: var(--ok); box-shadow: 0 0 0 0 rgba(143,191,159,.5); animation: pulse 2.4s infinite; }
-    @keyframes pulse { 70% { box-shadow: 0 0 0 8px rgba(143,191,159,0); } 100% { box-shadow: 0 0 0 0 rgba(143,191,159,0); } }
-    .cta .hint { font-size: 13px; color: var(--text-faint); }
-    .cta .hint a { color: var(--text-muted); border-bottom: 1px solid var(--line-strong); }
-    .cta .hint a:hover { color: var(--text); }
-
-    .open .countdown { display: none; }
-    .open .when { display: none; }
-    .live-badge { display: none; margin-top: 48px; font-family: var(--font-mono); font-size: 14px; color: var(--ok); letter-spacing: .08em; }
-    .open .live-badge { display: block; }
-
-    /* ---------- principles ---------- */
-    .principles {
-      display: grid; grid-template-columns: repeat(4, 1fr);
-      border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-      margin-bottom: 40px;
-    }
-    .pr { padding: 26px 22px 28px 0; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; color: var(--text-muted); }
-    .pr + .pr { padding-left: 22px; border-left: 1px solid var(--line); }
-    .pr .k { font-family: var(--font-mono); font-size: 11px; color: var(--accent); letter-spacing: .1em; margin-bottom: 4px; }
-    .pr b { font-weight: 500; color: var(--text); }
-    @media (max-width: 900px) {
-      .principles { grid-template-columns: 1fr 1fr; }
-      .pr:nth-child(3) { border-left: 0; padding-left: 0; }
-      .pr:nth-child(n+3) { border-top: 1px solid var(--line); }
-    }
-    @media (max-width: 480px) {
-      .principles { grid-template-columns: 1fr; }
-      .pr + .pr { border-left: 0; padding-left: 0; border-top: 1px solid var(--line); }
-    }
-
-    /* ---------- features ---------- */
-    .features { padding: 40px 0 80px; display: flex; flex-direction: column; gap: clamp(80px, 12vw, 140px); }
-    .feature {
-      display: grid; grid-template-columns: minmax(300px, 0.85fr) minmax(520px, 1.55fr);
-      gap: clamp(32px, 5vw, 64px); align-items: center;
-    }
-    .feature.flip {
-      grid-template-columns: minmax(520px, 1.55fr) minmax(300px, 0.85fr);
-    }
-    .feature.flip .copy { order: 2; }
-    .feature.flip .shot { order: 1; }
-    .feature .copy h2 { font-size: clamp(24px, 3vw, 32px); font-weight: 500; letter-spacing: -0.02em; line-height: 1.2; margin-top: 12px; }
-    .feature .copy p { margin-top: 14px; color: var(--text-muted); max-width: 40ch; }
-
-    /* ---------- feature detail: lead line + scannable capability list ---------- */
-    .feature .copy p.lead {
-      margin-top: 14px; color: var(--text); max-width: 42ch;
-      font-size: 15px; line-height: 1.55;
-    }
-    .feature .copy .caps {
-      list-style: none; margin: 16px 0 0; padding: 0;
-      max-width: 46ch; display: grid; gap: 9px;
-    }
-    .feature .copy .caps li {
-      position: relative; padding-left: 18px;
-      color: var(--text-muted); font-size: 14px; line-height: 1.5;
-    }
-    .feature .copy .caps li::before {
-      content: ""; position: absolute; left: 0; top: .62em;
-      width: 5px; height: 5px; border-radius: 1px;
-      background: var(--accent-line);
-    }
-    .feature .copy .caps li b { color: var(--text); font-weight: 500; }
-    .feature .explainer { margin-top: 28px; }
-    .feature .explainer svg { width: 100%; max-width: 390px; height: auto; display: block; overflow: visible; }
-
-    .frame {
-      position: relative; border-radius: 14px; overflow: hidden;
-      background: var(--bg-frame); border: 1px solid var(--line);
-      box-shadow: 0 30px 80px -30px rgba(0,0,0,.8), 0 0 0 1px rgba(0,0,0,.4) inset;
-      aspect-ratio: 16 / 11.2;
-    }
-    .frame::before {
-      content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none;
-      background: linear-gradient(180deg, rgba(255,255,255,.04), transparent 30%);
-    }
-    .frame .chrome {
-      position: absolute; top: 0; left: 0; right: 0; height: 30px; z-index: 3;
-      display: flex; align-items: center; gap: 6px; padding: 0 12px;
-      background: linear-gradient(180deg, rgba(255,255,255,.03), transparent);
-      border-bottom: 1px solid var(--line);
-    }
-    .frame .chrome i { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); display: block; }
-    .frame img {
-      position: absolute; inset: 30px 0 0 0; width: 100%; height: calc(100% - 30px);
-      object-fit: cover; object-position: top left;
-      opacity: 0; transition: opacity 0.8s ease-in-out; pointer-events: none;
-    }
-    .frame img.active { opacity: 1; pointer-events: auto; }
-    .ph {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); text-align: center; padding: 8px;
-      background:
-        linear-gradient(var(--line) 1px, transparent 1px) 0 0 / 100% 24px,
-        linear-gradient(90deg, var(--line) 1px, transparent 1px) 0 0 / 24px 100%;
-    }
-    .frame .ph { inset: 30px 0 0 0; }
-    .loaded .ph { display: none; }
-
-    /* desktop + phone pair */
-    .shot { position: relative; padding: 0 0 64px 0; }
-    .phone {
-      position: absolute; right: -24px; bottom: -20px; z-index: 4;
-      width: 32%; min-width: 150px; max-width: 240px; aspect-ratio: 9 / 19.5;
-      border-radius: 26px; overflow: hidden;
-      background: var(--bg-frame); border: 1px solid var(--line-strong);
-      box-shadow: 0 32px 80px -16px rgba(0,0,0,.95), 0 0 0 3px var(--bg);
-    }
-    .phone::before {
-      content: ''; position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 3;
-      width: 36%; height: 7px; border-radius: 4px; background: var(--bg);
-    }
-    .phone img {
-      position: absolute; inset: 0; width: 100%; height: 100%;
-      object-fit: cover; object-position: top;
-      opacity: 0; transition: opacity 0.8s ease-in-out; pointer-events: none;
-    }
-    .phone img.active { opacity: 1; pointer-events: auto; }
-    .phone .ph { font-size: 10px; padding: 4px; word-break: break-all; }
-    @media (max-width: 1040px) {
-      .feature, .feature.flip { grid-template-columns: 1fr; gap: 40px; }
-      .feature.flip .copy { order: 1; }
-      .feature.flip .shot { order: 2; }
-      .shot { max-width: 860px; margin: 0 auto; width: 100%; padding-bottom: 50px; }
-      .phone { width: 30%; max-width: 200px; right: -10px; bottom: -12px; }
-    }
-    @media (max-width: 640px) {
-      .shot { padding-bottom: 40px; }
-      .phone { width: 38%; min-width: 130px; max-width: 175px; right: 0; bottom: -8px; }
-    }
-
-    /* slide indicator dots */
-    .slide-dots {
-      position: absolute; bottom: 8px; right: 12px; z-index: 5;
-      display: flex; gap: 5px; align-items: center;
-      background: rgba(10,12,16,0.7); padding: 3px 6px; border-radius: 10px;
-      backdrop-filter: blur(4px); border: 1px solid rgba(255,255,255,0.08);
-    }
-    .phone .slide-dots {
-      bottom: 6px; right: auto; left: 50%; transform: translateX(-50%);
-      padding: 2px 4px; gap: 3px;
-    }
-    .slide-dot {
-      width: 5px; height: 5px; border-radius: 50%;
-      background: rgba(255,255,255,0.3); transition: all 0.3s ease;
-      cursor: pointer;
-    }
-    .slide-dot.active {
-      background: var(--accent); transform: scale(1.25);
-    }
-
-    /* Only containers the script actually bound a click handler to look clickable.
-       `can-advance` is added in the same `urls.length > 1` branch that binds the
-       handler, so the cursor can never advertise an advance that will not happen. */
-    .frame.can-advance, .phone.can-advance { cursor: pointer; }
-
-    /* ---------- explainer svg animation ---------- */
-    .explainer .stroke { stroke: var(--line-strong); fill: none; stroke-width: 1.2; }
-    .explainer .node { fill: var(--bg-raise); stroke: var(--line-strong); stroke-width: 1.2; }
-    .explainer .label { font-family: var(--font-mono); font-size: 9px; fill: var(--text-faint); letter-spacing: .06em; }
-    .explainer .label.hi { fill: var(--text-muted); }
-    .explainer .label.prov { fill: var(--accent); font-weight: 500; font-size: 8.5px; }
-    .explainer .label.mach { fill: var(--text-faint); font-size: 7.5px; }
-    .explainer .pkt { fill: var(--accent); }
-    .explainer .hub { stroke: var(--accent-line); fill: var(--accent-soft); }
-    .explainer .ok { fill: var(--ok); }
-    .explainer .flow {
-      stroke: var(--accent); stroke-width: 1.6; fill: none; stroke-linecap: round;
-      stroke-dasharray: 1 3 2 3 4 110; /* a short comet with a faint tail */
-      filter: drop-shadow(0 0 3px rgba(210,169,101,.55));
-      animation: flow 3.6s cubic-bezier(.4,0,.6,1) infinite;
-    }
-    .explainer .flow.d1 { animation-delay: -1.2s; }
-    .explainer .flow.d2 { animation-delay: -2.4s; }
-    @keyframes flow { to { stroke-dashoffset: -123; } }
-    .explainer .breathe { animation: breathe 4s ease-in-out infinite; }
-    @keyframes breathe { 50% { stroke: var(--accent); fill: rgba(210,169,101,.2); } }
-    /* worker lifecycle: appear, run, disappear — staggered so one is always alive */
-    .explainer .worker { animation: life 7.2s var(--ease) infinite; transform-origin: 186px 85px; }
-    .explainer .worker.w1 { animation-delay: -2.4s; }
-    .explainer .worker.w2 { animation-delay: -4.8s; }
-    @keyframes life {
-      0%        { opacity: 0; transform: translateX(-6px); }
-      8%, 78%   { opacity: 1; transform: none; }
-      88%, 100% { opacity: 0; transform: translateX(6px); }
-    }
-    .explainer .dotlife { animation: dotlife 1.2s ease-in-out infinite; }
-    @keyframes dotlife { 50% { opacity: .2; } }
-    .explainer .lgtm { animation: lgtm 7.2s var(--ease) infinite; transform-origin: 314px 31px; }
-    @keyframes lgtm { 0%, 60% { opacity: 0; transform: translateY(4px) scale(.92); } 68%, 92% { opacity: 1; transform: none; } 100% { opacity: 0; } }
-
-    /* frames: gentle float + pointer tilt on desktop */
-    .phone { animation: float 7s ease-in-out infinite; }
-    @keyframes float { 50% { transform: translateY(-6px); } }
-    @media (pointer: fine) {
-      .shot { perspective: 1200px; }
-      .frame { transition: transform .5s var(--ease); transform: rotateX(var(--rx, 0)) rotateY(var(--ry, 0)); will-change: transform; }
-    }
-    /* digit change */
-    .unit .n { transition: opacity .18s, transform .18s var(--ease); }
-    .unit .n.flip { opacity: .35; transform: translateY(-4px); }
-
-    .flow-demo {
-      margin-top: 28px; max-width: 360px;
-      font-family: var(--font-mono); font-size: 12px; line-height: 1.7;
-    }
-    .flow-demo .node {
-      border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raise);
-      padding: 9px 13px;
-    }
-    .flow-demo .node.active { border-color: var(--accent-line); }
-    .flow-demo .nhead { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
-    .flow-demo .nname { color: var(--text-muted); }
-    .flow-demo .ntag { font-size: 10px; color: var(--text-faint); white-space: nowrap; }
-    .flow-demo .nval {
-      color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      min-height: 1.7em;
-    }
-    .flow-demo .nval.cipher { color: var(--accent); }
-    .flow-demo .nval.pending { color: var(--text-faint); }
-    .flow-demo .hop {
-      display: flex; align-items: center; gap: 8px;
-      padding: 3px 0 3px 13px; color: var(--text-faint); font-size: 10px;
-    }
-    .flow-demo .harrow { color: var(--line-strong); }
-    .flow-demo .hop.lit .harrow { color: var(--accent); }
-    .flow-demo .acts { color: var(--ok); opacity: 0; transition: opacity .4s; }
-    .flow-demo .acts.on { opacity: 1; }
-    .flow-demo .flow-foot {
-      margin-top: 12px; padding-left: 13px;
-      font-size: 10px; color: var(--text-faint);
-    }
-
-    /* ---------- footer ---------- */
-    footer {
-      border-top: 1px solid var(--line); padding: 36px 0 48px;
-      display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;
-      font-size: 13px; color: var(--text-faint);
-    }
-    .foot-links { display: flex; gap: 22px; }
-    footer a { color: var(--text-muted); font-family: var(--font-mono); }
-    footer a:hover { color: var(--text); }
-
-    /* ---------- responsive ---------- */
-    @media (max-width: 760px) {
-      .feature, .feature.flip { grid-template-columns: 1fr; }
-      .feature.flip .copy { order: 0; }
-      .feature .copy p { max-width: none; }
-      .feature .copy p.lead, .feature .copy .caps { max-width: none; }
-      .hero { min-height: auto; padding: 56px 0 72px; }
-      .unit .l { font-size: 10px; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .reveal { opacity: 1; transform: none; transition: none; }
-      .explainer .flow, .explainer .lgtm, .explainer .worker, .explainer .dotlife, .explainer .breathe,
-      .phone, .sep::after, .open .btn .dot { animation: none; }
-      .explainer .lgtm, .explainer .worker { opacity: 1; }
-      .frame { transform: none !important; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ninjy: one team of agents across your machines</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Ninjy design system: neutral greys, one gold accent, serif to read, sans to operate, mono for machine text.
+   The picture fills the top 70% of the screen; the words sit in the bottom 30% and move with the scroll. */
+:root{color-scheme:dark;--bg-000:#0f0f0f;--bg-100:#191919;--bg-200:#1f1f1f;--bg-300:#252525;--bg-400:#303030;--bg-500:#3b3b3b;--border:var(--bg-400);
+  --ink:#efefef;--ink-muted:#9c9c9c;--ink-subtle:#8a8a8a;--accent:#e8ba5a;--on-accent:#121212;--brand-teal:#36c6b7;
+  --success:#9dcd6a;--info:#7cceff;--warning:#f28c4f;--danger:#ef8a80;
+  --serif:"Source Serif 4",Georgia,serif;--sans:"IBM Plex Sans",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace;
+  --bg:var(--bg-000);--amber:var(--accent)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 var(--sans);overflow-x:clip}
+#scene{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:0}
+.vig{position:fixed;inset:0;pointer-events:none;z-index:1;background:radial-gradient(ellipse at 60% 50%,transparent 45%,rgba(0,0,0,.65))}
+h1,h2{font-family:var(--serif);font-weight:400;color:var(--ink);line-height:1.08;letter-spacing:-.015em;margin:0 0 14px;text-wrap:balance}
+p{margin:0 0 14px;max-width:34em}
+a{color:var(--amber)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+</style>
 </head>
 <body>
-  <canvas id="bg" aria-hidden="true"></canvas>
-  <div class="vignette" aria-hidden="true"></div>
+<canvas id="scene" aria-hidden="true"></canvas>
+<div class="vig"></div>
 
-  <main>
-    <div class="wrap">
-      <nav class="nav">
-        <a class="brand" href="#">
-          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <circle cx="12" cy="12" r="9.5" stroke="var(--accent)" stroke-width="1.2"/>
-            <circle cx="12" cy="12" r="3" fill="var(--accent)"/>
-            <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" stroke="var(--accent)" stroke-width="1.2" stroke-linecap="round" opacity=".6"/>
-          </svg>
-          ninjy
-        </a>
-        <div class="nav-links">
-          <a href="https://github.com/tanmayv/heimdall-agent-manager" target="_blank" rel="noopener">GitHub</a>
-          <a id="discord-nav" href="#" target="_blank" rel="noopener">Discord</a>
-          <a class="nav-mail" href="mailto:hello@brolabs.ai">hello@brolabs.ai</a>
-        </div>
-      </nav>
+<style>
+.nav{position:fixed;top:0;left:0;right:0;z-index:5;display:flex;align-items:center;gap:16px;padding:16px max(5vw,16px);background:linear-gradient(var(--bg),rgba(15,15,15,0))}
+.brand{font:600 17px var(--sans);color:var(--ink);text-decoration:none;display:flex;align-items:center;gap:10px;margin-right:auto}
+.brand .mark{width:24px;height:24px;display:block}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:0 16px;border:0;background:var(--accent);color:var(--on-accent);font:600 14px var(--sans);cursor:pointer;text-decoration:none;border-radius:8px}
+.btn:hover{filter:brightness(1.08)}
+.btn:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.nav .btn{min-height:32px;padding:0 12px;font-size:13px}
+/* Over the static sections the header turns solid with a hairline, so nothing shows through it. */
+.nav{transition:background-color .2s,border-color .2s;border-bottom:1px solid transparent}
+.nav.solid{background:var(--bg-000);border-bottom-color:var(--border)}
+</style>
+<nav class="nav" aria-label="Main">
+  <a class="brand" href="#top"><svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><circle cx="15" cy="16" r="9" fill="none" stroke="#efefef" stroke-width="5"/><circle cx="25" cy="24" r="9" fill="none" stroke="#e8ba5a" stroke-width="5"/><path d="M19.8 23.6a9 9 0 0 0 4.2-7.2" fill="none" stroke="#efefef" stroke-width="5"/></svg>Ninjy</a>
+  <a class="btn" href="#invite">Request invite</a>
+</nav>
 
-      <section class="hero" id="hero">
-        <div class="eyebrow reveal">Private beta · invite only</div>
-        <h1 class="reveal" style="margin-top:20px">One developer.<br>A fleet of agents.</h1>
-        <p class="lede reveal">Bring your own LLM. Agents run on your machines, reachable from anywhere — coordinated, reviewed, remembered.</p>
+<style>
+main{position:relative;z-index:2}
+/* The picture owns the top 70% of the screen; the words live in the bottom 30%. */
+.fade{position:fixed;left:0;right:0;bottom:0;height:36svh;z-index:1;pointer-events:none;background:linear-gradient(rgba(15,15,15,0),rgba(15,15,15,.88) 38%,var(--bg))}
+.frame{position:relative;height:160svh}
+/* Each frame's words are pinned and moved by the script: they rise in, hold under the picture, then rise out. */
+.copy{position:fixed;left:50%;top:0;transform:translate(-50%,100vh);width:min(760px,calc(100vw - 32px));z-index:3;will-change:transform,opacity}
+.copy{text-align:center}
+.copy p{margin-left:auto;margin-right:auto}
+.copy h1,.copy h2{font-size:clamp(32px,3.6vw,52px);margin-bottom:12px}
+.lead{font-size:clamp(16px,1.3vw,18px);line-height:1.55;color:var(--ink-muted);margin-bottom:0}
+.invite{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:14px auto 0;max-width:460px}
+.invite input{flex:1 1 220px;min-height:40px;padding:0 12px;background:var(--bg-400);border:1px solid var(--border);color:var(--ink);font:16px var(--sans);border-radius:8px}
+.invite input::placeholder{color:var(--ink-subtle)}
+.invite input:focus-visible{outline:0;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.note{font-size:13px;color:var(--ink-subtle);margin:8px 0 0}
+.vh{position:absolute;left:-9999px}
+.tags{position:fixed;inset:0;z-index:2;pointer-events:none}
+.tag{position:absolute;left:0;top:0;will-change:transform;font:12px/16px var(--mono);white-space:nowrap;padding:2px 8px;background:var(--bg-200);border:1px solid var(--border);border-radius:6px;color:var(--ink);transition:opacity .25s}
+/* Glow: three soft, shape-shifting lights along the bottom edge that follow the parts of each picture and brighten
+   during each transition, over a faint horizon band. Drawn by the script on a small canvas scaled up, so no CSS blur
+   is re-rasterised every frame. */
+.glow{position:fixed;inset:0;width:100%;height:100%;z-index:2;pointer-events:none;mix-blend-mode:screen;opacity:.6}
+@media(max-width:767px){.tag{font-size:10px}}
+/* Audit log rows on the monument frame: a status word, then what happened. */
+.tag.log{font:13px/18px var(--sans);color:var(--ink-muted);padding:4px 10px}
+.tag.log b{font-weight:600;margin-right:8px}
+@media(max-width:767px){.tag.log{font-size:12px}}
+</style>
+<div class="fade" aria-hidden="true"></div>
+<canvas class="glow" id="glow" aria-hidden="true"></canvas>
+<div class="tags" id="tags" aria-hidden="true"></div>
+<main id="top">
+<section class="frame" data-f="0">
+  <div class="copy">
+    <h1>Your machines. Your subscriptions. Separate bubbles.</h1>
+    <p class="lead">Claude Code, Codex and Antigravity already run on your devices, on plans you pay for. None of them knows what the others learned.</p>
+    <form class="invite" data-form>
+      <label class="vh" for="email0">Email</label>
+      <input id="email0" type="email" required placeholder="you@domain.dev" autocomplete="email">
+      <button class="btn" type="submit">Request invite</button>
+    </form>
+    <p class="note" data-msg>We'll email your sign-up link.</p>
+  </div>
+</section>
+<section class="frame" data-f="1">
+  <div class="copy">
+    <h2>Ninjy makes them one team.</h2>
+    <p class="lead">One fleet across every machine and subscription, reachable from any device.</p>
+  </div>
+</section>
+<section class="frame" data-f="2">
+  <div class="copy">
+    <h2>Say it once.</h2>
+    <p class="lead">Every correction becomes a memory shared by all your agents, on every one of your devices.</p>
+  </div>
+</section>
+<section class="frame" data-f="3">
+  <div class="copy">
+    <h2>Many agents. One monument.</h2>
+    <p class="lead">Every piece reviewed by another agent. Every step on record.</p>
+  </div>
+</section>
+<section class="frame" data-f="4" id="invite">
+  <div class="copy">
+    <h2>Invite-only for now.</h2>
+    <p class="lead">For solo developers today. Teams and self-hosting next.</p>
+    <form class="invite" data-form>
+      <label class="vh" for="email1">Email</label>
+      <input id="email1" type="email" required placeholder="you@domain.dev" autocomplete="email">
+      <button class="btn" type="submit">Request invite</button>
+    </form>
+    <p class="note" data-msg>We'll email your sign-up link.</p>
+  </div>
+</section>
+</main>
+<style>
+/* Fit check: a plain, static section after the scroll story. It sits above the fixed picture on a solid ground. */
+.fit{position:relative;z-index:4;background:var(--bg-000);border-top:1px solid var(--border);padding:72px max(5vw,16px) 80px}
+.fit-in{max-width:960px;margin:0 auto}
+.fit h2{font-size:clamp(30px,3.2vw,44px);margin:0 0 8px}
+.fit .sub{color:var(--ink-muted);margin:0 0 32px;font-size:17px}
+.fit ul{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+@media(max-width:767px){.fit ul{grid-template-columns:1fr}}
+.fit li{background:var(--bg-200);border:1px solid var(--border);border-radius:12px;padding:20px}
+.fit h3{font:600 15px/22px var(--sans);color:var(--ink);margin:0 0 6px}
+.fit li p{font-size:14px;line-height:20px;color:var(--ink-muted);margin:0}
+.fit .not{margin:28px 0 0;font-size:14px;color:var(--ink-muted);max-width:none}
+.fit .not strong{color:var(--ink);font-weight:600}
+.fit .btn{margin-top:28px}
+</style>
+<section class="fit" aria-labelledby="fit-h">
+  <div class="fit-in">
+    <h2 id="fit-h">Is Ninjy right for you?</h2>
+    <p class="sub">Probably, if a few of these sound like your week.</p>
+    <ul>
+      <li><h3>Your agents run on more than one machine</h3><p>A laptop, a desktop, a box in the cloud. You want them to work as one fleet instead of separate setups.</p></li>
+      <li><h3>You switch providers often</h3><p>You move between Claude Code, Codex and others as limits, prices and models change, and don't want to start over each time.</p></li>
+      <li><h3>You want to see what your agents know</h3><p>You can read the context each agent works from, and it improves as you correct them. A fix made on one machine reaches agents on all the others, so you stop repeating yourself.</p></li>
+      <li><h3>You want to reach them from anywhere</h3><p>Your agents keep running on your own hardware. You check in, approve or interrupt from your phone or another computer.</p></li>
+    </ul>
+    <p class="not"><strong>Not a fit yet</strong> if you use one agent on one machine and that's enough, or if you need team accounts today. Teams and self-hosting are coming.</p>
+    <a class="btn" href="#invite">Request invite</a>
+  </div>
+</section>
+<style>.foot{position:relative;z-index:3;display:flex;flex-wrap:wrap;gap:12px 28px;align-items:center;padding:22px max(5vw,16px) 28px;border-top:1px solid var(--border);background:var(--bg);font-size:14px;color:var(--ink-muted)}.foot .brand{margin-right:auto}</style>
+<footer class="foot">
+  <a class="brand" href="#top"><svg class="mark" viewBox="0 0 40 40" aria-hidden="true"><circle cx="15" cy="16" r="9" fill="none" stroke="#efefef" stroke-width="5"/><circle cx="25" cy="24" r="9" fill="none" stroke="#e8ba5a" stroke-width="5"/><path d="M19.8 23.6a9 9 0 0 0 4.2-7.2" fill="none" stroke="#efefef" stroke-width="5"/></svg>Ninjy</a>
+  <span>Contact: <a href="mailto:hello@brolabs.ai">hello@brolabs.ai</a></span>
+  <span>© 2026 Ninjy</span>
+</footer>
 
-        <div class="countdown reveal" id="countdown" role="timer" aria-live="off">
-          <div class="unit"><span class="n" id="d">00</span><span class="l">days</span></div>
-          <div class="sep"></div>
-          <div class="unit"><span class="n" id="h">00</span><span class="l">hours</span></div>
-          <div class="sep"></div>
-          <div class="unit"><span class="n" id="m">00</span><span class="l">min</span></div>
-          <div class="sep"></div>
-          <div class="unit"><span class="n" id="s">00</span><span class="l">sec</span></div>
-        </div>
-        <div class="when reveal">Invites open <b id="when-text"></b></div>
-        <div class="live-badge">● invites are open</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+{
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let isPhone = innerWidth < 768;
+const phone = () => isPhone;
+addEventListener('resize', () => { isPhone = innerWidth < 768; });
 
-        <div class="cta reveal">
-          <a class="btn" id="invite-btn" aria-disabled="true" href="#">
-            <span class="dot"></span>
-            <span id="invite-label">Request an invite</span>
-          </a>
-          <div class="hint" id="invite-hint">Opens when the timer ends.</div>
-        </div>
-      </section>
+for (const f of document.querySelectorAll('[data-form]')) {
+  f.addEventListener('submit', e => {
+    e.preventDefault();
+    f.parentElement.querySelector('[data-msg]').textContent = 'Prototype: requests are not sent from this page yet.';
+  });
+}
 
-      <section class="principles reveal" aria-label="Principles">
-        <div class="pr"><span class="k">01</span><b>Bring your own LLM</b><span>Claude Code, Cursor, or your own harness. Mix providers per agent.</span></div>
-        <div class="pr"><span class="k">02</span><b>Runs on your machines</b><span>Agents, shells and files live on hardware you own.</span></div>
-        <div class="pr"><span class="k">03</span><b>Reachable from anywhere</b><span>Steer the fleet from a phone or another laptop. No SSH, no VPN.</span></div>
-        <div class="pr"><span class="k">04</span><b>Nothing shared</b><span>No login handed over, no API key leaves your device.</span></div>
-      </section>
+if (!window.THREE) { document.getElementById('scene').style.background = 'radial-gradient(circle at 50% 40%,#2a2418,#0f0f0f 60%)'; }
+else {
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+renderer.setClearColor(0x0f0f0f, 1);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+camera.position.set(0, 0, 14);
 
-      <section class="features" id="features">
+const N = phone() ? 3000 : 7200;
+let seed = 7;
+const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+const gauss = () => (rnd() + rnd() + rnd()) / 1.5 - 1;
+const hex = h => [parseInt(h.slice(1, 3), 16) / 255, parseInt(h.slice(3, 5), 16) / 255, parseInt(h.slice(5, 7), 16) / 255];
+const TAU = Math.PI * 2;
+const seg = (x, a, b) => Math.min(1, Math.max(0, (x - a) / (b - a)));
+const ease = t => t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t + 2, 3) / 2;
 
-        <!-- 1. Multi-device fleet -->
-        <article class="feature reveal">
-          <div class="copy">
-            <div class="eyebrow">Fleet</div>
-            <h2>Every machine, one board.</h2>
-            <p class="lead">Any model, on any machine — and every agent stays fully interactive.</p>
-            <ul class="caps">
-              <li><b>Pick the model per agent</b>, not per workspace. Claude Code, Codex and Qoder run side by side in the same chain.</li>
-              <li><b>Step into any worker mid-task.</b> Open its terminal, type, steer it, hand it back — it keeps going.</li>
-              <li><b>Agents talk to each other across machines.</b> A Claude agent on your laptop can message a Codex agent on the homelab and wait on its answer.</li>
-              <li><b>Every device dials out</b> to one hub, so the whole fleet lands on a single board — no SSH, no VPN, no open ports.</li>
-            </ul>
-            <div class="explainer" aria-hidden="true">
-              <svg viewBox="0 0 360 150">
-                <!-- devices -->
-                <g>
-                  <rect class="node" x="12" y="14" width="78" height="32" rx="7"/>
-                  <text class="label" x="51" y="34" text-anchor="middle">laptop</text>
-                  <rect class="node" x="12" y="59" width="78" height="32" rx="7"/>
-                  <text class="label" x="51" y="79" text-anchor="middle">desktop</text>
-                  <rect class="node" x="12" y="104" width="78" height="32" rx="7"/>
-                  <text class="label" x="51" y="124" text-anchor="middle">homelab</text>
-                </g>
-                <!-- links -->
-                <path class="stroke" d="M90 30 C 170 30, 190 75, 262 75"/>
-                <path class="stroke" d="M90 75 L 262 75"/>
-                <path class="stroke" d="M90 120 C 170 120, 190 75, 262 75"/>
-                <path class="flow"    d="M90 30 C 170 30, 190 75, 262 75"/>
-                <path class="flow d1" d="M90 75 L 262 75"/>
-                <path class="flow d2" d="M90 120 C 170 120, 190 75, 262 75"/>
-                <!-- hub -->
-                <circle class="node hub" cx="296" cy="75" r="30"/>
-                <text class="label hi" x="296" y="78" text-anchor="middle">hub</text>
-                <text class="label" x="176" y="66" text-anchor="middle">outbound only</text>
-              </svg>
-            </div>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/fleet-terminals-desktop.png?v=3, assets/fleet-agents-desktop.png?v=3, assets/fleet-chat-desktop.png?v=3, assets/fleet-instructions-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">fleet-terminals-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/fleet-phone.png?v=3, assets/fleet-runtime-phone.png?v=3">
-              <div class="ph">fleet-phone.png</div>
-            </div>
-          </div>
-        </article>
+// Three machines; three provider subscriptions on them.
+const MACHINE_CSS = ['#e8ba5a', '#36c6b7', '#9dcd6a'];
+const PROV_CSS = ['#ff8a4c', '#ece7dc', '#4f8bff', '#c9ccd6'];
+const MACHINE = MACHINE_CSS.map(hex), PROV = PROV_CSS.map(hex);
+const ROLE = ['#36c6b7', '#e8ba5a', '#7cceff'].map(hex);
+const AMBER = hex('#e8ba5a'), HOT = hex('#fff6e0'), RED = hex('#ef8a80'), INK = hex('#efefef'), GOLD = hex('#e8ba5a'), WALL = hex('#9c9c9c'), DUST = hex('#6b6b6b');
 
-        <!-- 2. Zero-knowledge vault -->
-        <article class="feature flip reveal">
-          <div class="copy">
-            <div class="eyebrow">Vault</div>
-            <h2>Encrypted before it leaves the device.</h2>
-            <p class="lead">Everything is encrypted with your key before it leaves your machine. The key stays with you.</p>
-            <ul class="caps">
-              <li><b>Messages, tasks, memories and artifacts</b> are sealed on your device before they sync.</li>
-              <li><b>Remote shells are encrypted too</b> — the commands you type and the stream back. The bridge will not start a shell without your key.</li>
-              <li><b>File reads and writes are encrypted</b> on the machine that holds them, before they ever cross the wire.</li>
-              <li><b>Your key is never shared to the hub.</b> The hub only ever holds ciphertext it cannot read — not us, not anyone who walks off with the database.</li>
-            </ul>
-            <div class="flow-demo" aria-hidden="true">
-              <div class="node" id="fn-a">
-                <div class="nhead"><span class="nname">▸ your laptop</span><span class="ntag">plain</span></div>
-                <div class="nval" id="fv-a">"ship the auth fix"</div>
-              </div>
-              <div class="hop" id="fh-1"><span class="harrow">▼</span><span>encrypt · aes-gcm</span></div>
-              <div class="node" id="fn-b">
-                <div class="nhead"><span class="nname">▸ hub</span><span class="ntag">ciphertext</span></div>
-                <div class="nval cipher" id="fv-b"></div>
-              </div>
-              <div class="hop" id="fh-2"><span class="harrow">▼</span><span>forward · hub holds no key</span></div>
-              <div class="node" id="fn-c">
-                <div class="nhead"><span class="nname">▸ dawnstar · agent</span><span class="ntag">decrypted <span class="acts" id="fv-acts">→ acts</span></span></div>
-                <div class="nval pending" id="fv-c"></div>
-              </div>
-              <div class="flow-foot">vault key and API keys never leave your machines</div>
-            </div>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/vault-encrypted-desktop.png?v=3, assets/vault-decrypted-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">vault-encrypted-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/vault-phone.png?v=3, assets/vault-chat-phone.png?v=3">
-              <div class="ph">vault-phone.png</div>
-            </div>
-          </div>
-        </article>
+// Provider marks, sampled from the logos as point clouds (x, y in -1..1).
+const LOGO = {"claude":[-0.158,0.394,-0.012,-0.714,0.088,0.722,-0.21,0.042,0.344,-0.298,0.535,0.033,-0.153,0.4,-0.234,-0.013,-0.668,-0.408,0.488,-0.117,0.215,-0.487,-0.005,-0.301,0.482,-0.422,-0.208,-0.45,0.11,0.57,-0.651,0.564,0.223,-0.227,-0.139,0.285,-0.003,-0.091,0.463,-0.105,-0.081,-0.715,0.657,-0.134,0.394,-0.563,-0.002,-0.087,0.134,0.435,-0.587,0.344,0.249,-0.548,-0.182,0.212,-0.176,0.538,0.628,0.113,-0.152,-0.15,0.057,-0.112,-0.58,0.319,-0.261,0.273,-0.598,-0.029,0.816,0.122,0.352,-0.253,0.198,0.268,-0.259,-0.568,0.268,-0.012,-0.329,-0.242,-0.091,-0.798,0.044,-0.175,-0.118,0.288,-0.515,0.284,0.633,0.111,0.063,0.16,0.079,0.74,-0.122,0.197,-0.305,-0.281,-0.08,-0.116,-0.058,-0.97,0.093,0.292,0.403,0.18,-0.208,-0.527,0.272,0.159,0.31,-0.074,0.031,0.009,0.167,0.391,0.074,-0.194,-0.056,0.25,-0.747,0.41,0.488,0.506,0.482,0.427,-0.559,0.414,-0.029,-0.906,-0.304,-0.519,0.311,0.22,-0.303,-0.458,0.062,0.099,-0.143,0.336,0.339,0.307,-0.013,-0.727,-0.905,0.028,0.133,-0.002,0.521,-0.746,0.185,0.054,-0.076,-0.01,-0.069,-0.636,0.819,-0.109,0.076,0.38,0.892,-0.255,-0.372,-0.624,-0.309,0.911,-0.556,0.004,0.354,-0.013,0.36,-0.703,-0.457,0.367,-0.604,-0.467,-0.673,0.455,0.694,0.597,-0.408,-0.732,0.03,-0.729,0.369,-0.569,0.378,0.377,0.623,0.101,-0.698,-0.48,0.603,0.585,-0.704,0.023,0.731,0.673,0.162,0.528,0.565,-0.19,-0.22,0.348,0.468,0.59,-0.551,-0.309,0.578,0.493,0.315,-0.195,-0.025,-0.449,-0.264,0.759,0.791,-0.274,0.359,0.107,-0.511,-0.031,-0.601,-0.452,-0.342,-0.612,0.365,-0.66,0.575,0.595,0.376,-0.469,-0.916,-0.026,0.303,-0.327,-0.58,-0.465,0.604,0.553,-0.417,-0.018,0.323,-0.615,-0.141,0.218,-0.025,-0.528,0.362,-0.262,0.196,-0.445,-0.123,-0.066,0.666,0.625,-0.261,-0.049,-0.014,-0.063,-0.288,0.488,0.903,-0.266,0.757,0.174,-0.375,-0.053,0.132,0.008,-0.283,-0.526,-0.429,-0.257,0.369,-0.739,0.494,-0.188,0.071,0.516,0.496,-0.716,0.089,-0.109,-0.494,0.343,0.353,-0.004,-0.329,-0.258,0.009,-0.226,-0.007,-0.55,-0.371,-0.636,-0.056,0.032,-0.058,-0.08,0.552,-0.397,-0.354,-0.267,-0.836,0.038,-0.228,-0.201,-0.407,-0.309,-0.609,-0.419,0.758,0.043,-0.353,-0.197,0.011,-0.913,0.313,-0.637,0.425,0.477,0.241,0.82,0.679,-0.571,0.079,0.66,-0.29,0.651,-0.305,0.819,0.208,-0.229,0.248,0.236,-0.479,0.436,0.087,0.02,0.688,0.6,0.011,0.083,0.494,-0.689,-0.355,-0.273,-0.651,-0.373,0.933,-0.223,0.051,0.345,-0.213,0.221,0.42,0.608,-0.398,0.738,-0.011,-0.071,0.079,-0.32,0.005,-0.638,0.155,0.62,0.27,0.235,0.968,0.105,0.525,0.054,0.267,-0.277,-0.645,-0.367,0.524,0.142,-0.005,0.153,-0.46,0.031,-0.595,-0.394,0.434,-0.814,-0.608,-0.397,-0.391,0.608,-0.12,-0.243,0.046,-0.318,0.213,-0.072,0.301,-0.47,0.126,-0.14,0.545,0.469,-0.778,0.489,0.167,-0.414,0.341,0.068,-0.084,0.149,-0.278,0.269,0.737,-0.248,-0.043,-0.222,-0.132,-0.315,0.033,-0.367,-0.082,-0.014,0.329,-0.41,0.181,0.008,0.671,0.611,0.302,-0.643,-0.243,0.666,0.134,0.186,-0.429,0.008,0.338,0.252,0.795,-0.258,0.31,-0.128,0.702,0.689,-0.165,-0.455,-0.802,0.451,0.117,0.024,-0.311,0.117,0.605,0.523,0.581,0.719,-0.028,-0.194,0.486,0.056,0.123,0.49,0.087,0.362,0.288,-0.02,-0.428,0.966,0.071,0.171,-0.165,0.465,0.555,-0.104,0.232,0.854,0.897,0.078,-0.506,0.87,-0.514,0.831,0.558,0.126,-0.473,-0.692,0.726,0.655,-0.193,0.232,0.531,0.586,0.474,0.305,0.099,0.043,-0.431,0.021,-0.28,-0.475,0.272,0.26,0.219,0.666,-0.484,0.842,-0.608,0.007,0.55,-0.2,0.427,-0.663,-0.259,-0.452,0.759,-0.205,-0.188,-0.14,0.017,-0.826,-0.369,0.603,-0.283,-0.032,0.14,0.496,0.984,0.15,-0.074,-0.74,0.71,0.079,0.313,0.029,-0.881,-0.001,0.039,-0.289,-0.321,0.793,-0.328,0.871,-0.042,-0.254,-0.545,0.39,-0.257,0.747,0.706,0.063,0.454,-0.19,0.664,0.707,-0.351,-0.714,-0.239,0.611,-0.22,0.439,-0.719,0.534,-0.427,0.916,0.468,0.442,0.797,0.103,-0.097,0.256,-0.701,0.472,-0.343,0.801,-0.413,0.866,-0.438,-0.807,0.042,0.044,-0.439,-0.242,-0.097,-0.378,0.345,0.126,0.459,0.611,-0.031,0.072,-0.839,-0.034,0.297,-0.185,-0.036,0.023,0.355,-0.246,-0.301,-0.196,-0.219,0.369,-0.391,0.226,0.267,0.374,-0.094,-0.762,-0.392,-0.604,0.044,-0.766,0.859,0.174,0.037,-0.836,0.5,0.12,0.082,0.822,0.577,0.485,-0.2,0.538,0.51,-0.179,-0.22,0.443,0.053,0.213,0.278,-0.41,0.326,0.292,0.443,0.446,-0.451,-0.271,-0.589,-0.457,-0.721,0.515,-0.208,0.035,0.075,0.187,-0.344,0.842,0.195,-0.459,0.451,-0.756,0.139,0.575,0.192,0.882,-0.498,0.446,0.919,0.195,-0.487,-0.049,0.107,0.908,-0.673,-0.513,0.575,0.654,0.205,-0.226,0.379,0.359,-0.349,0.813,-0.082,-0.704,-0.029,-0.866,-0.214,-0.428,0.35,0.227,0.161,0.508,0.195,0.737,0.787,0.044,0.255,-0.563,0.369,0.11,0.458,0.301,0.545,-0.502,0.937,0.202,-0.43,0.36,-0.796,0.529,0.128,0.812,-0.696,-0.498,-0.482,0.331,-0.12,-0.043,0.551,-0.419,0.691,0.635,0.093,0.827,-0.086,-0.934,0.361,0.273,-0.025,0.151,-0.421,0.767,0.444,-0.81,0.353,-0.048,-0.108,0.37,0.112,0.017,0.556,0.69,0.693,-0.172,-0.021,-0.48,-0.097,-0.944,-0.696,0.026,-0.512,-0.059,-0.034,-0.903,0.287,-0.279,-0.093,-0.229,0.372,0.139,-0.692,0.492,-0.292,0.575,-0.09,-0.938,0.151,-0.406,-0.511,0.856,0.067,0.548,-0.423,-0.787,-0.256,0.468,0.105,0.554,0.36,0.194,0.451,0.629,-0.438,0.874,0.29,-0.548,-0.661,0.046,0.565,0.541,-0.639,0.453,-0.217,-0.355,-0.011,-0.972,0.227,0.263,-0.263,0.761,-0.197,-0.149,-0.436,0.906,0.598,0.125,0.441,-0.014,-0.877,0.046,0.596,0.549,0.038,0.056,-0.359,0.255,0.417,-0.394,0.25,-0.567,-0.33,0.293,0.293,0.008,-0.499,-0.321,0.52,0.347,-0.504,-0.023,0.495,-0.155,0.92,-0.15,-0.081,-0.047,-0.456,0.739,0.166,0.438,0.382,0.432,-0.234,0.596,0.279,-0.284,-0.254,0.166,-0.096,0.165,0.586,0.63,-0.106,0.424,-0.431,0.997,-0.495,0.253,0.103,0.847,0.46,-0.024,-0.192,-0.309,0.454,0.075,-0.081,0.001,0.202,0.036,-0.456,-0.052,0.738,-0.125,0.213,-0.435,0.628,-0.502,0.188,0.558,-0.057,0.083,-0.179,0.293,0.441,-0.345,0.552,0.074,-0.336,0.254,0.095,0.029,0.693,0.654,0.512,0.107,0.202,0.252,-0.336,0.663,0.005,-0.673,-0.041,-0.089,0.203,-0.484,-0.877,-0.034,-0.047,0.055,0.39,0.453,0.599,-0.111,0.374,-0.155,0.05,-0.565,-0.339,-0.336,-0.108,-0.306,-0.797,0.461,0.165,0.48,-0.669,0.593,0.373,-0.521,0.112,0.815,-0.011,-0.615,0.217,0.749,0.162,0.418,0.367,0.349,-0.326,-0.325,0.709,0.077,-0.65,0.027,-0.209,-0.225,0.979,-0.241,-0.721,-0.034,0.148,0.289,-0.208,-0.422,-0.294,0.891,-0.435,-0.663,0.858,0.143,0.897,0.21,-0.391,-0.373,-0.096,0.223,-0.266,0.251,-0.315,-0.543,0.552,0.538,-0.718,0.016,0.177,-0.174,-0.166,-0.377,0.432,-0.107,-0.084,-0.035,-0.016,-0.738,-0.33,0.919,-0.189,-0.382,0.242,-0.069,-0.213,0.473,-0.697,0.615,0.531,-0.707,0.022,0.134,-0.424,-0.048,-0.243,0.753,0.168,0.514,-0.314,0.635,0.06,0.146,-0.245,0.131,-0.416,-0.248,-0.376,0.6,0.927,0.172,-0.067,-0.959,-0.616,-0.411,-0.099,0.418,0.069,0.204,-0.378,0.64,0.499,0.679,-0.315,0.602,-0.171,0.513,-0.311,-0.002,0.366,0.075,0.938,-0.249,0.403,0.09,-0.181,-0.109,0.247,0.838,0.305,0.439,-0.488,-0.323,0.074,-0.315,0.606,-0.167,0.434,-0.727,0.291,0.426,-0.013,0.026,-0.806,0.597,-0.011,-0.134,-0.223,0.666,0.679,0.562,0.858,-0.165,-0.108,0.054,0.881,0.074,-0.492,0.969,0.654,0.113,-0.333,-0.012,-0.306,0.179,0.633,0.146,0.023,-0.778,-0.706,0.413,-0.375,0.946,0.846,0.111,0.287,-0.086,-0.255,0.384,-0.444,0.856,0.747,0.061,0.176,-0.376,0.446,-0.658,0.541,0.094,0.185,0.492,0.474,0.636,0.486,-0.789,0.167,0.583,-0.119,0.41,-0.748,0.59,0.564,-0.449,0.292,0.113,0.879,-0.157,0.661,-0.58,-0.062,0.212,-0.882,0.034,0.277,-0.448,-0.299,0.663,0.548,0.61,0.523,0.679,0.421,-0.352,0.061,-0.173,-0.168,0.284,0.209,0.945,-0.041,0.01,0.142,-0.288,0.47,0.085,-0.521,0.844,0.398,-0.176,0.117,0.364,-0.368,0.349,0.687,0.034,-0.065,-0.129,0.558,-0.105,0.84,0.153,0.613,0.493,0.864,0.09,0.329,0.22,0.908,0.18,0.301,0.181,-0.828,-0.019,0.542,0.465,-0.001,0.113,-0.516,-0.387,-0.666,0.005,-0.766,0.454,-0.408,-0.062,-0.64,0.461,0.024,-0.957,0.605,0.563,0.443,0.603,-0.086,-0.824,0.115,0.578,-0.135,0.547,0.042,-0.165,-0.947,0.073,-0.08,-0.047,0.234,0.263,0.524,0.595,-0.29,-0.635,-0.025,-0.592,0.0,-0.669,0.443,-0.397,-0.318,-0.058,-0.355,-0.193,-0.07,-0.773,0.88,-0.104,-0.581,0.448,-0.453,0.425,0.024,-0.055,0.312,0.37,0.028,0.345,-0.833,-0.022,0.283,0.273,0.246,0.101,0.14,0.21,-0.175,0.394,0.473,-0.089,0.328,0.258,-0.005,0.24,-0.032,-0.14,0.214,0.234,0.773,0.076,0.287,-0.384,-0.713,-0.419,-0.124,0.028,-0.508,0.458,-0.373,0.18,-0.042,-0.774,0.304,0.018,0.712,0.705,-0.482,-0.027,0.421,0.495,0.211,0.266,0.006,-0.517,0.226,0.907,-0.266,0.155,-0.947,0.004,0.05,-0.437,0.552,0.085,-0.251,0.682,0.719,-0.218,-0.025,0.322,0.504,-0.443,0.091,0.812,-0.431,-0.313,-0.226,-0.346,-0.147,0.254,-0.303,0.467,-0.411,0.899,-0.192,0.579,0.063,-0.011,-0.213,0.561,-0.513,0.283,-0.484,0.397,0.052,0.232,0.397,-0.01,-0.3,0.3,0.433,-0.401,0.457,0.481,0.369,-0.123,0.163,0.001,0.682,0.641,0.454,-0.329,0.164,-0.196,-0.61,-0.493,0.118,0.014,-0.714,-0.405,0.538,-0.415,-0.397,-0.256,-0.943,0.072,0.388,-0.546,0.12,-0.059,0.361,0.492,-0.214,0.392,0.067,0.308,-0.781,-0.008,-0.169,0.075,-0.388,-0.703,0.333,0.302,0.209,-0.067,-0.128,-0.009,0.063,0.453,-0.261,-0.032,-0.708,0.489,0.614,0.654,0.494,-0.488,0.103,-0.173,-0.205,-0.043,-0.289,0.552,-0.257,0.199,-0.099,-0.1,0.953,-0.219,0.389,-0.726,0.576,-0.192,-0.511,-0.723,0.08,0.586,-0.266,-0.443,0.747,0.136,-0.193,0.37,-0.382,0.792,0.153,0.482,0.716,-0.606,-0.579,0.398,-0.627,-0.002,-0.053,0.151,-0.165,-0.15,0.246,-0.332,0.323,0.027,0.379,-0.595,0.395,-0.625,0.834,0.077,-0.767,-0.496,0.768,0.156,-0.697,0.444,0.391,-0.593,-0.187,-0.491,-0.694,-0.523,0.842,0.159,0.079,0.533,-0.392,0.312,0.542,-0.13,-0.692,0.461,0.074,0.132,-0.517,-0.305,0.425,-0.588,-0.176,-0.194,0.332,-0.347,-0.558,-0.821,-0.081,0.113,-0.011,-0.432,0.002,-0.79,-0.278,0.585,-0.478,-0.705,-0.81,0.034,-0.585,0.353,-0.012,-0.559,0.196,0.029,0.105,0.914,0.684,-0.588,0.744,-0.628,0.522,0.116,-0.349,-0.66,-0.613,0.047,-0.164,0.366,-0.173,0.345,0.113,-0.114,0.537,-0.181,0.13,-0.168,0.668,0.771,-0.431,0.974,0.527,-0.2,0.515,0.51,0.141,0.136,-0.467,-0.662,0.903,0.156,-0.507,0.419,0.52,0.72,-0.714,-0.506,0.392,0.483,0.415,-0.624,-0.3,0.552,0.077,0.326,-0.001,-0.624,-0.69,-0.489,0.951,-0.182,0.148,0.858,0.487,0.395,0.574,-0.515,0.059,0.261,0.251,0.097,0.524,0.081,0.439,0.591,-0.273,-0.168,0.074,0.41,-0.35,-0.018,-0.694,-0.449,0.94,0.121,0.569,-0.502,0.131,-0.345,-0.603,0.033,-0.616,0.391,-0.076,-0.688,0.113,-0.264,0.352,-0.685,0.892,-0.113,-0.235,0.188,-0.175,0.355,0.843,-0.249,0.382,-0.173,0.079,0.101,-0.687,0.365,-0.411,0.195,0.441,0.257,-0.153,-0.35,-0.105,0.361,-0.022,0.018,0.851,0.148,-0.297,-0.598,-0.124,-0.361,0.485,0.422,-0.799,0.045,0.386,0.305,0.584,0.552,0.336,-0.209,0.545,0.503,-0.398,-0.337,-0.021,0.131,0.11,0.286,0.186,-0.425,-0.007,-0.489,-0.396,-0.615,0.631,0.152,-0.566,0.043,0.703,0.059,0.284,-0.58,0.404,-0.106,0.103,-0.284,0.35,-0.602,0.303,-0.42,-0.326,-0.636,-0.581,0.031,-0.209,-0.454,-0.02,-0.418,0.156,0.161,-0.371,0.621,0.679,-0.241,0.897,-0.233,0.477,-0.695,0.595,-0.163,0.144,0.18,0.273,-0.11,-0.406,0.964,-0.387,-0.662,-0.336,0.933,0.419,-0.1,0.05,0.129,0.329,0.284,-0.331,-0.055,-0.777,0.533,0.639,0.721,0.563,-0.559,-0.128,0.266,-0.039,0.113,0.615,0.611,-0.425,0.38,-0.26,-0.499,-0.732,-0.488,-0.361,-0.665,0.825,0.074,0.232,0.199,-0.334,0.574,-0.706,0.045,-0.191,0.133,0.155,0.703,0.509,0.371,-0.667,0.497,0.205,-0.503,0.874,-0.27,-0.328,0.212,0.431,-0.752,0.302,-0.544,-0.659,0.375,-0.45,0.771,0.333,0.172,0.204,-0.407,-0.368,-0.67,-0.293,-0.282,0.385,0.357,0.012,-0.071,0.191,-0.256,0.143,0.625,-0.74,0.011,0.498,0.545,-0.19,-0.148,-0.013,0.283,0.65,-0.129,0.198,0.54,0.716,-0.119,0.06,0.272,-0.165,-0.286,0.412,-0.546,0.186,-0.073,0.118,0.563,-0.217,0.358,-0.405,0.31,0.498,-0.664,-0.428,0.661,0.159,-0.308,0.388,0.061,-0.132,0.093,-0.653,0.385,0.303,-0.051],"codex":[0.081,0.269,-0.222,0.915,0.694,0.575,-0.509,0.728,-0.456,-0.826,0.473,0.302,-0.038,-0.671,-0.843,0.36,0.797,-0.561,-0.715,-0.705,-0.13,0.896,-0.429,-0.812,-0.437,0.7,0.892,-0.183,0.577,-0.537,-0.111,0.268,0.018,0.669,0.588,-0.208,-0.896,0.185,-0.304,0.335,-0.593,0.496,-0.869,-0.449,-0.292,0.895,-0.611,0.213,-0.402,-0.079,0.932,-0.001,0.583,0.801,-0.079,0.658,0.283,0.146,0.724,0.214,-0.141,0.265,-0.576,0.356,0.481,-0.217,0.287,0.161,-0.135,0.622,0.231,0.059,0.015,0.566,0.541,-0.662,0.309,0.415,0.842,-0.286,0.499,-0.414,0.463,-0.667,-0.347,-0.817,0.099,0.401,-0.153,0.207,0.806,0.233,-0.228,0.014,0.121,0.668,-0.3,-0.77,-0.796,-0.575,-0.045,-0.25,0.319,0.491,0.544,0.706,0.492,-0.217,0.254,-0.916,-0.033,1.002,-0.803,-0.502,0.747,-0.457,-0.597,0.121,-0.899,0.384,0.362,-0.79,0.801,0.366,-0.078,-0.922,-0.195,0.187,-0.817,-0.263,-0.81,-0.03,-0.46,0.813,-0.552,0.726,-0.09,0.899,0.528,-0.049,0.184,-0.891,0.244,-0.896,-0.749,-0.644,-0.535,0.143,-0.067,-0.638,0.573,0.288,-0.026,-0.355,0.356,0.744,0.231,-0.025,-0.399,-0.732,-0.289,0.153,0.019,-0.641,0.73,0.546,-0.609,0.28,-0.143,0.617,-0.31,-0.475,0.231,0.703,0.122,0.373,-0.268,0.42,0.534,0.704,0.206,-0.992,-0.515,-0.412,-0.432,0.786,0.18,-0.583,0.611,-0.55,0.223,-0.995,0.203,-0.482,0.955,-0.106,0.524,-0.05,-0.85,-0.018,-0.37,0.825,0.778,0.63,0.874,0.417,0.531,0.013,0.941,-0.187,0.547,-0.541,-0.554,0.264,-0.754,-0.315,0.161,0.912,0.753,0.652,0.508,-0.014,-0.806,-0.534,-0.032,0.662,0.196,-0.514,0.967,-0.318,-0.688,-0.305,-0.265,0.946,-0.853,-0.161,-0.154,-0.205,0.906,-0.367,0.863,0.402,0.299,-0.323,0.437,0.745,0.394,0.11,0.534,-0.068,0.486,-0.814,-0.209,-0.835,0.587,-0.593,0.713,0.631,0.298,0.076,0.353,-0.811,-0.948,0.243,0.296,0.394,0.116,-0.557,-0.667,-0.66,-0.744,-0.192,-0.651,0.516,-0.457,-0.752,-0.244,0.102,-0.457,-0.351,-0.218,-0.1,-0.867,-0.229,0.267,-0.445,0.823,0.25,-0.457,0.698,-0.311,-0.824,-0.443,-0.361,-0.716,0.575,0.221,0.213,0.077,0.904,0.786,-0.416,0.534,-0.254,-0.548,0.721,-0.88,0.06,0.382,0.355,-0.583,0.331,0.426,0.757,-0.821,-0.565,-0.248,0.302,-0.319,-0.469,-0.926,0.219,-0.96,-0.012,0.335,0.413,0.611,-0.592,0.831,-0.409,0.3,-0.024,0.027,0.9,0.502,-0.093,-0.491,0.467,-0.151,0.236,0.436,0.447,-0.303,-0.059,0.33,0.838,0.181,-0.201,-0.363,-0.468,0.65,0.295,0.252,-0.898,0.811,0.448,0.194,-0.471,0.565,-0.157,-0.428,-0.39,0.271,0.484,0.56,0.325,-0.414,-0.329,0.266,0.426,0.778,0.172,-0.59,0.392,-0.532,0.016,-0.813,-0.153,0.178,-0.992,-0.566,-0.698,-0.471,-0.724,-0.151,0.182,-0.656,-0.245,-0.464,-0.83,0.637,-0.63,0.406,0.351,0.199,0.159,0.088,0.907,0.546,-0.703,-0.12,-0.192,-0.539,-0.809,-0.271,0.26,0.558,0.031,0.035,-0.681,0.908,-0.186,-0.637,-0.755,0.251,0.838,-0.157,0.167,0.805,0.464,0.351,-0.868,0.593,0.732,-0.182,0.194,-0.542,0.523,0.624,-0.554,-0.57,0.012,0.451,0.761,-0.153,-0.866,-0.742,-0.468,0.191,-0.145,-0.914,0.187,-0.2,0.438,0.781,0.479,-0.753,-0.102,0.481,0.342,0.235,-0.545,0.302,-0.126,-0.122,0.512,0.487,0.831,0.3,-0.312,-0.57,0.261,0.586,-0.397,-0.724,-0.169,-0.058,-0.838,-0.135,0.217,-0.286,0.898,0.267,-0.336,-0.104,-0.727,-0.451,-0.821,0.238,-0.165,-0.138,-0.662,0.413,-0.824,-0.327,0.939,0.876,0.131,0.615,0.293,-0.534,-0.024,-0.171,0.554,-0.074,-0.868,-0.621,0.622,-0.161,-0.416,0.266,-0.936,0.62,0.652,-0.213,0.172,-0.424,0.887,-0.229,0.295,0.093,0.963,0.247,-0.304,-0.739,-0.579,-0.579,0.289,0.502,0.806,-0.089,-0.688,-0.399,0.802,0.445,0.308,-0.749,-0.263,-0.523,-0.801,0.436,-0.836,-0.805,-0.264,-0.04,-0.609,-0.078,-0.305,-0.867,-0.007,-0.28,0.46,0.677,0.248,0.948,0.012,0.634,0.768,0.507,-0.564,0.017,0.295,-0.566,0.588,0.789,0.205,0.861,-0.299,-0.603,0.288,-0.345,0.792,0.09,-0.541,0.503,-0.524,0.57,-0.332,0.55,-0.533,-0.966,0.15,0.018,-0.894,0.518,-0.346,-0.541,0.119,-0.579,0.596,-0.343,0.875,-0.531,0.368,-0.604,0.64,-0.842,-0.004,0.678,0.745,0.351,0.437,-0.167,-0.831,0.147,0.719,0.508,0.369,-0.645,-0.323,0.702,0.699,-0.612,0.483,0.609,-0.063,-0.761,-0.45,0.516,0.733,-0.168,0.182,-0.553,0.222,0.65,0.209,-0.088,-0.216,-0.061,0.674,-0.152,0.274,0.435,0.364,0.522,-0.221,-0.369,-0.47,-0.214,-0.412,-0.573,0.595,-0.19,0.879,-0.799,0.415,0.304,0.407,-0.362,-0.824,0.147,0.711,-0.048,0.628,-0.882,0.239,-0.628,-0.283,0.125,-0.896,0.799,0.424,0.863,-0.326,-0.868,-0.08,-0.729,-0.475,-0.105,-0.264,0.806,0.548,0.612,-0.448,-0.195,-0.223,0.8,-0.543,-0.542,0.36,0.211,-0.864,0.13,0.428,0.008,0.857,-0.45,-0.346,0.626,-0.55,-0.554,-0.027,0.324,0.462,0.607,0.236,-0.654,-0.7,0.792,0.215,-0.652,-0.259,0.861,-0.072,-0.083,-0.868,0.732,0.512,-0.296,-0.747,-0.919,0.102,-0.762,0.421,-0.553,0.279,0.49,0.282,-0.301,-0.108,-0.066,0.913,0.097,0.294,-0.393,-0.345,0.305,-0.926,-0.869,-0.437,-0.006,0.606,-0.871,0.287,0.728,0.568,-0.894,0.393,-0.025,0.997,0.129,0.848,-0.119,-0.692,-0.157,0.584,-0.255,0.024,0.708,-0.578,0.739,0.636,-0.571,-0.778,0.746,0.557,0.266,0.177,-0.237,0.08,0.086,-0.572,0.299,0.494,0.479,-0.783,-0.665,-0.706,-0.894,0.426,-0.114,-0.898,0.701,0.583,0.923,0.027,0.115,-0.207,0.632,0.2,0.459,-0.724,-0.093,0.515,-0.636,-0.627,-0.193,-0.787,-0.861,-0.051,0.519,-0.715,0.44,0.74,-0.011,0.869,-0.201,0.497,0.326,0.741,0.263,-0.335,-0.844,-0.199,-0.354,0.823,-0.496,0.468,0.159,0.219,0.527,0.006,-0.265,0.19,-0.484,0.089,-0.612,0.583,0.341,0.076,-0.229,0.958,0.109,0.361,-0.193,-0.221,0.196,0.211,0.229,-0.925,-0.496,-0.06,0.249,-0.107,-0.105,1.001,0.551,0.785,-0.149,-0.165,-0.664,0.618,-0.914,-0.094,-0.149,-0.769,0.458,0.763,0.031,0.892,0.754,0.489,0.365,0.113,0.161,-0.47,-0.212,0.87,0.339,-0.912,-0.497,0.761,-0.871,-0.427,-0.772,0.558,-0.39,0.785,0.243,0.161,-0.421,-0.4,-0.232,-0.702,-0.258,0.958,0.235,-0.468,-0.542,0.571,-0.434,-0.024,0.25,0.773,0.141,-0.96,0.251,0.086,-0.261,-0.105,-0.364,-0.127,0.637,0.653,-0.3,0.424,-0.862,-0.357,-0.911,0.355,0.108,0.686,0.176,-0.486,-0.39,-0.361,-0.365,-0.851,-0.606,0.492,0.023,-0.582,-0.577,0.601,-0.577,0.206,0.008,0.313,-0.272,0.147,-0.258,-0.504,0.336,0.734,-0.457,-0.065,0.025,0.306,0.547,-0.418,-0.305,0.095,0.749,0.154,-0.481,0.492,-0.161,0.225,-0.273,0.066,-0.103,-0.627,-0.061,-0.655,-0.215,0.201,0.52,-0.443,-0.992,0.169,-0.125,-0.904,-0.507,0.341,-0.233,-0.729,0.914,-0.081,0.482,-0.48,-0.694,-0.194,-0.848,0.353,0.887,-0.273,-0.594,0.044,0.762,-0.556,0.46,0.761,-0.863,0.01,-0.83,-0.237,-0.936,-0.01,-0.222,-0.791,0.133,0.207,0.122,0.722,0.239,-0.399,-0.466,-0.386,0.796,-0.54,-0.41,0.717,0.056,0.847,-0.582,0.259,0.262,-0.037,-0.21,-0.73,-0.534,0.376,-0.786,-0.154,0.506,-0.091,-0.562,0.517,-0.405,0.872,-0.695,0.551,-0.022,0.589,0.453,-0.823,0.505,-0.764,0.282,0.719,-0.481,0.111,0.903,-0.239,0.498,-0.283,0.135,0.413,0.285,-0.185,0.268,-0.25,-0.73,-0.134,-0.951,0.237,0.82,0.465,-0.262,-0.417,-0.557,0.683,-0.952,-0.016,0.421,0.333,0.016,-0.324,0.25,0.16,-0.614,0.417,0.573,-0.283,-0.085,-0.716,-0.053,0.307,-0.887,-0.03,0.591,0.34,-0.267,0.085,0.272,0.08,0.123,0.672,0.133,-0.883,0.61,-0.277,-0.761,0.451,-0.304,0.099,0.493,-0.123,0.384,0.768,-0.007,-0.697,0.969,-0.068,0.131,-0.2,-0.072,0.885,0.213,-0.441,0.164,-0.189,0.375,0.726,-0.213,0.474,-0.099,-0.699,0.003,-0.619,0.805,0.446,0.565,-0.716,0.264,-0.948,-0.211,0.914,-0.811,0.346,0.668,0.692,0.849,0.137,0.319,0.496,-0.455,-0.005,0.762,-0.497,0.806,0.214,-0.262,0.397,-0.936,0.19,-0.127,0.63,-0.744,-0.184,-0.23,-0.148,0.815,0.513,0.282,0.164,-0.07,-0.344,-0.042,-0.361,-0.102,-0.925,0.771,-0.513,0.859,0.365,0.72,-0.598,-0.183,0.538,-0.99,0.122,0.821,0.399,0.013,0.948,-0.65,-0.599,0.558,-0.687,0.203,0.685,0.156,0.664,0.23,-0.877,0.271,-0.176,-0.122,-0.818,0.333,0.084,-0.025,0.945,-0.267,-0.743,-0.049,0.299,-0.091,-0.276,0.15,0.372,-0.385,-0.059,0.576,-0.167,-0.033,0.274,-0.197,0.862,-0.821,-0.243,0.794,0.202,-0.743,-0.629,-0.244,-0.111,0.587,-0.386,-0.057,0.565,-0.221,-0.076,0.663,0.749,-0.691,-0.252,-0.958,0.204,-0.859,-0.306,-0.798,-0.284,0.613,-0.304,-0.798,0.389,0.797,0.488,-0.059,-0.321,0.234,-0.476,-0.218,-0.034,0.456,-0.769,-0.778,0.571,0.899,-0.22,0.428,0.333,-0.084,-0.92,-0.624,-0.347,-0.247,-0.762,0.066,-0.911,-0.32,-0.463,0.033,-0.654,-0.088,0.902,-0.737,-0.646,0.144,0.405,0.255,0.816,0.729,0.527,-0.854,0.016,0.585,-0.415,0.408,0.041,0.887,-0.139,0.896,0.036,-0.189,0.568,-0.198,-0.448,0.588,0.715,0.3,-0.371,-0.013,-0.272,-0.506,0.317,-0.185,-0.408,0.268,0.188,0.725,0.568,0.074,0.864,0.248,0.748,-0.513,0.447,0.388,-0.919,-0.52,-0.276,0.143,0.66,-0.617,-0.271,-0.513,0.026,0.875,-0.34,-0.821,-0.262,0.295,-0.459,-0.846,-0.331,0.067,0.703,0.567,-0.044,-0.016,0.344,0.492,-0.359,-0.905,0.321,-0.51,0.462,-0.522,0.409,-0.975,0.239,-0.858,0.417,-0.153,-0.909,0.666,-0.55,-0.401,0.826,-0.203,-0.735,0.579,-0.581,-0.136,0.27,0.909,-0.249,-0.712,0.523,0.542,-0.072,-0.682,-0.285,-0.442,0.746,-0.225,0.066,-0.557,0.007,0.293,-0.338,0.228,-0.296,-0.298,0.28,0.497,-0.662,0.01,-0.926,-0.504,0.578,0.067,0.357,0.613,-0.137,0.02,0.327,-0.575,0.336,0.261,-0.554,0.11,-0.974,-0.947,0.298,-0.302,0.942,-0.49,0.744,0.326,-0.826,0.53,-0.065,-0.107,0.267,-0.561,0.294,0.223,-0.065,-0.084,-0.743,-0.41,-0.014,-0.895,0.347,0.719,0.697,-0.232,0.215,0.81,0.488,-0.493,-0.345,0.087,-0.518,-0.279,0.096,-0.737,-0.151,-0.588,0.583,0.092,0.845,0.591,-0.387,-0.753,0.482,0.615,0.35,0.288,0.445,0.248,-0.944,0.942,-0.196,-0.548,0.38,-0.239,-0.134,0.141,0.916,-0.775,-0.46,0.284,0.088,-0.08,-0.314,0.394,0.734,0.17,0.683,0.201,0.783,-0.165,0.938,-0.565,-0.287,0.05,0.368,0.051,-0.314,-0.815,-0.227,0.105,0.406,0.365,0.418,-0.294,0.086,-0.639,-0.739,-0.351,-0.123,-0.068,0.652,0.953,-0.244,-0.875,0.037,0.704,0.632,-0.793,0.518,-0.249,-0.008,0.783,0.577,-0.547,-0.29,-0.028,0.606,-0.055,-0.264,0.817,0.457,-0.676,-0.663,0.712,-0.521,0.162,-0.987,-0.41,-0.743,0.129,0.664,0.84,-0.366,0.29,0.141,0.048,0.89,-0.41,-0.033,-0.601,-0.362,0.128,0.632,0.686,0.641,0.581,-0.242,0.757,0.633,0.223,-0.87,0.098,-0.223,0.388,0.083,0.53,-0.673,0.488,-0.059,0.771,-0.411,-0.112,-0.96,0.385,0.375,-0.096,-0.314,-0.486,0.809,0.206,0.206,-0.566,0.627,0.08,-0.925,-0.189,-0.71,-0.82,-0.51,0.098,0.214,0.781,0.597,-0.971,0.254,-0.54,0.133,0.167,-0.175,-0.623,-0.766,0.112,0.199,0.779,0.341,-0.347,-0.74,-0.798,-0.182,-0.567,-0.301,-0.757,-0.34,0.538,-0.328,0.738,0.631,-0.899,0.01,-0.218,0.86,-0.965,0.304,0.179,0.228,0.776,-0.418,-0.515,-0.706,-0.818,-0.199,-0.69,0.566,-0.035,-0.593,0.658,0.227,-0.269,0.951,-0.818,0.38,0.177,0.82,0.312,0.741,-0.781,0.414,0.3,0.128,-0.664,-0.72,-0.245,0.253,0.854,-0.27,0.496,-0.403,-0.216,0.94,-0.466,-0.061,0.058,0.662,-0.487,0.463,-0.871,-0.42,0.906,-0.306,0.306,-0.257,0.483,0.73,0.92,-0.247,-0.593,0.623,0.21,0.169,0.352,0.131,-0.789,-0.529,-0.503,0.052,0.73,-0.454,0.041,0.86,-0.538,0.166,-0.532,0.538,-0.155,0.565,-0.114,-0.919,-0.522,-0.266,0.492,-0.791,-0.08,0.999,0.288,0.131,0.091,0.893,-0.243,0.51,-0.013,-0.333,-0.52,-0.816,-0.092,0.647,0.792,0.496,-0.314,-0.096,0.473,-0.765,-0.268,0.091,-0.085,0.281,-0.291,0.357,0.217,0.0,-0.28,0.183,-0.749,-0.67,0.502,0.349,0.162,-0.963,0.175,0.422,-0.29,0.105,-0.848,-0.143,-0.55,0.352,-0.577,0.052,-0.256,-0.455,0.091,-0.932,-0.1,0.241,0.919,-0.352,0.433,-0.817,-0.775,0.469,-0.03,0.687,0.429,0.048,-0.74,0.439,-0.469,0.815,0.067,0.237,-0.825,-0.479,0.511,0.281,0.061,0.891,-0.878,0.29,0.593,-0.253,0.163,0.919,-0.292,0.05,0.67,0.308,0.809,-0.371,0.815,0.496,-0.362,0.872,-0.735,-0.578,-0.266,0.961,0.25,-0.134,0.787,0.37,0.818,0.291,0.787,-0.502,-0.015,-0.898,-0.881,0.199,-0.791,-0.231,0.154,-0.481,0.1,0.962,0.451,0.342,-0.533,0.104,0.407,0.105,-0.426,0.816,0.237,0.064,-0.505,0.182,-0.971,0.255,-0.678,0.623,-0.449,-0.076,-0.576,0.261,-0.495,0.166,0.172,-0.523,-0.242,0.43,0.21,-0.469,-0.128,0.972,0.035,-0.97,0.656,0.284,0.287,-0.368,0.103,0.292,0.788,0.193],"agy":[-0.591,-0.205,-0.866,-0.714,0.207,0.5,0.095,0.751,-0.264,-0.094,-0.706,-0.704,0.046,0.161,0.169,0.502,-0.146,0.408,-0.102,0.209,-0.347,0.529,-0.512,0.006,0.373,-0.182,0.472,0.276,0.815,-0.731,0.872,-0.817,0.007,0.314,0.768,-0.555,-0.605,-0.642,0.29,-0.091,0.25,0.289,0.644,-0.413,-0.672,-0.465,-0.178,0.734,0.012,0.252,0.2,0.218,-0.592,-0.19,-0.7,-0.791,0.171,0.698,0.164,0.474,-0.567,-0.262,0.122,0.464,0.165,0.566,0.05,0.141,-0.327,0.484,-0.198,0.093,-0.118,0.838,-0.35,-0.142,-0.776,-0.551,0.007,0.344,-0.944,-0.822,0.355,0.667,-0.3,0.591,0.329,-0.224,-0.667,-0.549,-0.247,0.295,-0.399,0.421,-0.765,-0.593,-0.066,0.227,-0.043,0.04,-0.079,0.903,0.248,0.698,-0.576,-0.355,0.241,0.087,-0.251,0.314,-0.269,0.446,0.055,0.333,-0.815,-0.828,0.181,0.272,0.535,-0.271,-0.296,0.184,0.449,-0.423,0.488,0.118,0.574,-0.314,-0.415,0.334,0.141,0.869,-0.363,0.239,-0.299,0.227,-0.975,-0.842,-0.193,0.085,-0.05,0.024,-0.611,-0.191,0.316,0.424,0.089,-0.014,-0.636,-0.522,-0.177,0.298,0.266,0.179,0.276,-0.029,0.251,0.619,-0.124,0.331,0.352,0.029,-0.386,-0.268,0.742,-0.587,-0.475,0.162,0.189,0.861,-0.032,0.346,0.229,-0.09,0.47,0.087,0.045,0.71,-0.226,0.037,0.089,0.236,0.155,0.131,-0.28,0.064,0.129,0.756,-0.339,0.324,0.864,-0.679,0.134,0.507,-0.141,0.595,0.339,0.062,-0.407,-0.017,0.014,0.723,0.407,0.039,-0.403,0.555,0.063,0.549,-0.051,0.042,-0.003,0.756,0.163,0.332,0.461,-0.171,0.408,-0.134,-0.314,0.42,-0.301,0.024,-0.316,-0.167,0.561,-0.071,-0.364,0.484,0.725,-0.724,0.568,-0.074,0.559,-0.261,-0.021,0.809,-0.245,0.19,0.037,0.231,0.02,0.502,-0.559,-0.219,-0.104,0.793,0.464,-0.209,-0.095,0.13,0.049,0.405,0.504,-0.511,0.545,-0.033,-0.24,0.521,0.216,0.746,-0.359,0.411,-0.344,-0.221,-0.834,-0.861,-0.107,0.35,-0.012,-0.034,0.079,0.328,-0.493,-0.497,0.079,0.893,-0.605,-0.632,0.485,0.165,0.288,0.573,0.67,-0.292,0.752,-0.826,-0.343,-0.037,0.528,-0.014,0.125,0.048,-0.778,-0.561,0.704,-0.617,-0.299,0.347,0.694,-0.399,-0.347,-0.028,-0.249,0.75,0.251,0.622,-0.0,0.248,0.717,-0.416,0.011,0.251,0.376,0.432,0.156,0.482,0.199,0.562,0.01,0.925,0.581,-0.179,-0.109,0.246,-0.888,-0.752,-0.244,0.016,-0.765,-0.718,-0.411,-0.12,0.879,-0.827,-0.752,-0.684,0.583,-0.475,0.156,0.312,-0.157,0.134,-0.221,0.652,-0.605,-0.682,-0.243,-0.029,-0.683,-0.747,-0.217,-0.025,0.723,-0.758,0.085,0.447,0.049,0.842,-0.694,-0.543,0.308,0.55,-0.719,-0.788,-0.126,0.2,-0.224,0.023,-0.163,0.037,0.18,0.177,-0.486,-0.354,-0.725,-0.614,-0.645,-0.397,-0.32,0.668,0.073,0.053,0.549,-0.34,0.569,-0.594,0.252,0.306,0.564,-0.189,0.651,-0.483,0.277,0.411,0.838,-0.77,0.243,0.29,-0.426,0.141,-0.031,0.715,0.64,-0.555,-0.241,-0.134,0.734,-0.473,-0.433,0.404,0.217,0.051,0.509,0.236,-0.119,0.774,0.42,-0.115,0.489,-0.434,-0.467,-0.024,-0.422,-0.277,0.322,0.426,0.452,0.058,-0.33,0.586,0.025,0.371,-0.179,-0.104,0.258,0.33,0.443,0.239,-0.19,0.351,0.101,0.875,0.791,-0.609,-0.181,0.646,-0.083,0.714,0.839,-0.705,0.549,0.111,0.057,-0.022,-0.145,0.198,0.79,-0.708,0.435,-0.122,0.286,0.065,-0.511,0.173,0.054,0.807,-0.205,0.335,0.137,0.626,-0.351,-0.174,-0.42,-0.297,0.498,0.221,0.097,0.002,-0.106,0.845,-0.344,0.5,-0.172,0.819,-0.722,-0.447,0.495,0.124,0.585,-0.046,-0.39,0.48,-0.009,0.129,-0.188,0.33,0.439,0.335,-0.15,0.292,-0.27,0.721,-0.119,0.061,-0.331,0.197,-0.437,0.261,-0.548,-0.297,-0.5,-0.188,0.841,-0.762,0.069,0.899,0.125,0.518,-0.473,-0.3,0.247,0.211,0.023,0.235,-0.188,0.654,-0.115,0.105,-0.401,-0.364,-0.421,0.051,-0.186,0.054,-0.095,0.04,0.489,-0.092,0.499,0.048,0.646,-0.324,-0.436,0.116,-0.01,0.404,-0.507,-0.232,-0.422,-0.358,-0.813,-0.848,-0.943,-0.773,0.16,0.131,0.167,0.781,-0.471,-0.062,0.029,0.081,0.253,0.437,-0.895,-0.718,0.028,0.092,0.34,0.566,0.583,-0.016,-0.516,0.156,-0.208,0.341,-0.399,0.405,0.544,-0.462,-0.018,0.387,0.355,-0.166,-0.169,0.105,-0.694,-0.654,-0.457,0.295,0.384,0.3,-0.542,-0.172,0.762,-0.539,0.342,-0.016,-0.423,-0.266,0.387,0.24,0.133,0.066,0.243,0.106,0.298,0.579,-0.262,-0.121,0.332,-0.019,-0.736,-0.573,-0.056,0.067,0.192,0.643,0.23,-0.036,-0.543,-0.231,-0.599,-0.615,0.618,-0.278,0.458,-0.112,-0.047,0.649,0.303,0.135,0.151,0.297,0.022,0.026,-0.169,0.203,-0.336,-0.158,0.583,-0.276,-0.359,0.19,0.359,-0.242,-0.018,0.097,0.153,0.278,-0.061,0.771,0.801,-0.857,0.353,0.573,-0.072,0.306,-0.656,-0.52,0.421,-0.034,0.039,0.263,-0.225,-0.073,-0.151,0.11,-0.205,0.76,0.484,0.13,0.135,-0.053,-0.466,0.089,0.173,0.621,0.248,0.488,-0.104,0.868,-0.34,0.544,0.348,0.421,0.896,-0.711,-0.164,0.181,-0.274,0.5,-0.773,-0.539,-0.035,0.014,-0.249,0.03,0.524,-0.55,-0.293,-0.157,0.073,0.444,-0.231,0.218,0.129,0.87,0.68,-0.472,-0.362,0.107,0.007,-0.028,-0.387,0.159,0.292,0.075,-0.237,0.769,-0.334,0.189,-0.929,-0.776,-0.104,0.737,0.484,-0.495,-0.635,-0.371,-0.439,-0.125,-0.222,0.45,0.081,0.256,-0.522,0.053,-0.366,-0.18,0.333,-0.21,-0.296,0.251,0.119,0.635,-0.031,0.201,0.34,0.145,-0.623,-0.617,0.437,0.28,-0.7,-0.544,-0.671,-0.467,-0.03,0.587,0.602,-0.302,0.699,-0.579,0.67,-0.651,0.172,-0.075,-0.337,0.142,0.682,-0.756,-0.454,-0.326,-0.047,0.894,0.482,0.085,-0.789,-0.707,0.46,0.068,-0.42,-0.183,-0.859,-0.772,0.06,0.014,0.258,0.695,0.136,0.375,-0.409,0.226,0.518,0.076,0.315,0.166,-0.809,-0.663,-0.313,-0.094,-0.225,0.831,-0.299,0.285,0.388,0.393,0.462,0.148,-0.326,0.432,0.301,0.275,0.083,0.545,0.427,-0.375,-0.48,-0.507,0.458,0.184,0.299,0.526,0.322,0.65,-0.747,-0.655,-0.157,0.827,-0.668,-0.751,0.486,-0.187,-0.291,0.259,0.587,-0.48,0.215,-0.018,-0.15,0.458,0.844,-0.876,-0.314,0.514,0.016,0.788,0.116,0.704,0.405,0.094,0.309,0.403,0.178,0.277,0.152,0.554,0.075,0.275,-0.108,0.356,-0.734,-0.671,-0.036,0.035,-0.511,0.124,-0.35,0.117,-0.506,-0.085,-0.122,0.576,-0.466,-0.161,0.33,-0.018,-0.111,0.412,-0.219,0.101,-0.546,-0.224,0.202,0.283,-0.037,0.03,0.146,0.862,0.832,-0.757,0.381,0.597,0.23,0.321,-0.477,0.258,-0.244,-0.105,-0.38,-0.045,-0.421,-0.056,-0.047,0.805,-0.489,-0.166,0.292,-0.055,0.592,-0.448,-0.713,-0.765,-0.184,-0.045,0.041,0.366,-0.631,-0.219,0.171,0.318,0.541,-0.188,-0.163,0.632,-0.712,-0.533,0.823,-0.82,-0.475,0.195,0.547,-0.334,0.039,0.276,-0.624,-0.499,0.346,-0.051,0.008,0.816,0.293,0.034,0.189,0.174,0.373,0.3,-0.585,-0.073,-0.042,0.344,-0.129,-0.089,-0.578,-0.343,-0.42,0.113,0.005,0.49,0.041,0.857,0.293,0.594,0.435,-0.309,-0.501,-0.471,-0.257,0.752,-0.304,0.57,0.538,-0.066,0.222,0.597,-0.222,0.364,-0.518,-0.338,0.23,0.5,-0.169,0.446,0.524,-0.037,-0.234,0.137,-0.385,0.323,-0.304,0.139,-0.03,0.04,0.281,0.582,0.603,-0.099,0.188,0.785,0.38,0.106,0.5,0.244,-0.177,-0.043,0.87,-0.685,-0.325,0.365,0.168,0.176,0.068,0.717,-0.252,-0.042,-0.003,0.526,-0.533,-0.143,0.322,0.286,0.49,0.012,-0.447,-0.023,-0.537,-0.108,-0.26,0.496,-0.38,0.13,-0.179,0.627,-0.301,0.374,-0.756,-0.69,0.909,-0.725,0.308,0.244,0.549,-0.52,-0.834,-0.824,0.236,0.534,-0.544,-0.192,-0.012,0.451,0.015,0.611,-0.426,0.416,0.022,-0.006,-0.196,0.296,0.025,0.156,0.282,-0.044,0.241,0.143,-0.942,-0.912,0.817,-0.783,0.952,-0.775,-0.37,0.383,0.004,0.799,0.618,-0.235,0.433,0.335,-0.108,0.72,0.201,0.08,0.331,0.267,-0.802,-0.724,-0.087,0.08,0.004,0.231,0.196,0.126,-0.584,-0.403,-0.598,-0.536,-0.102,0.112,-0.172,0.106,0.138,0.061,0.172,-0.046,-0.042,0.133,-0.238,0.769,0.213,0.249,-0.194,0.301,0.034,0.477,0.237,0.762,0.273,0.407,0.004,-0.027,-0.214,0.218,0.187,0.097,-0.276,0.623,0.552,-0.148,0.287,-0.112,-0.207,0.356,-0.013,0.222,0.26,0.513,0.365,-0.021,-0.398,-0.026,0.358,0.239,-0.86,-0.671,0.34,0.166,-0.879,-0.811,0.408,0.094,-0.231,0.164,0.461,-0.331,-0.138,0.523,-0.047,0.911,0.403,0.048,-0.58,-0.607,0.266,0.746,0.166,0.536,0.547,-0.541,-0.452,0.026,0.073,0.47,0.281,0.441,-0.85,-0.767,-0.285,0.753,0.282,0.019,0.277,0.005,-0.176,0.214,-0.392,0.004,0.018,0.448,-0.129,0.432,-0.641,-0.239,0.221,-0.104,0.401,0.43,-0.173,0.385,-0.869,-0.85,0.509,0.078,0.381,0.617,-0.289,0.178,-0.674,-0.641,-0.69,-0.358,-0.173,-0.001,0.448,-0.073,0.716,-0.715,-0.198,0.231,0.017,0.479,0.377,0.154,-0.359,-0.279,0.084,0.836,0.154,-0.071,-0.317,0.374,0.239,0.504,0.255,0.173,-0.835,-0.672,0.394,-0.055,0.078,0.102,-0.186,-0.0,0.243,0.327,-0.504,0.265,0.066,0.905,0.775,-0.611,0.547,-0.089,0.786,-0.805,-0.847,-0.739,-0.99,-0.89,0.281,0.508,0.399,0.234,-0.737,-0.724,-0.049,0.218,-0.468,-0.001,-0.294,0.49,0.075,0.114,-0.396,-0.15,-0.478,0.224,0.026,0.382,-0.531,-0.195,0.439,0.036,-0.3,0.719,0.268,0.728,-0.74,-0.696,0.752,-0.678,-0.305,0.459,-0.168,0.237,0.531,0.155,0.614,-0.459,0.687,-0.412,0.187,0.728,-0.172,0.003,-0.812,-0.864,-0.178,0.34,-0.798,-0.641,-0.061,0.645,0.393,0.583,0.73,-0.81,-0.281,0.717,0.146,0.74,-0.421,-0.001,0.467,-0.116,-0.652,-0.674,-0.608,-0.215,-0.1,0.227,0.46,0.241,0.503,-0.478,-0.181,0.085,-0.701,-0.705,0.561,-0.479,0.357,-0.088,0.097,0.57,0.093,0.156,0.397,0.428,-0.512,-0.119,0.339,0.015,0.351,0.529,0.54,-0.418,-0.092,-0.071,-0.791,-0.744,-0.3,-0.199,-0.136,0.774,-0.709,-0.416,-0.003,0.607,0.776,-0.59,-0.383,0.173,0.253,0.472,-0.725,-0.801,-0.095,0.155,0.176,0.653,0.016,0.737,0.011,0.682,-0.76,-0.574,-0.222,0.593,0.207,0.295,-0.248,0.386,-0.308,-0.041,0.288,0.427,0.418,0.173,-0.308,0.519,0.209,0.441,0.405,-0.244,0.347,-0.004,-0.147,-0.016,0.292,-0.161,0.564,-0.396,-0.26,0.466,-0.7,-0.636,-0.136,0.532,-0.527,-0.316,-0.324,0.609,-0.546,0.001,-0.033,0.177,-0.333,0.198,0.606,-0.552,-0.684,-0.457,0.868,-0.714,-0.696,-0.513,-0.585,-0.444,0.351,0.582,-0.416,0.197,-0.213,0.213,-0.32,-0.153,-0.329,0.118,-0.687,-0.769,0.069,0.61,-0.252,0.507,-0.061,0.68,0.304,0.53,0.078,0.366,-0.605,-0.252,-0.034,0.36,0.878,-0.816,0.687,-0.338,-0.395,-0.061,0.788,-0.689,0.363,0.573,-0.188,0.802,0.495,-0.07,-0.206,0.515,-0.367,0.205,-0.171,0.319,-0.281,0.173,0.033,0.777,0.052,0.827,0.453,-0.112,-0.155,0.288,0.7,-0.787,0.013,0.051,0.066,0.433,-0.583,-0.142,0.061,0.583,0.783,-0.683,0.419,-0.393,0.26,0.737,0.668,-0.356,-0.522,-0.231,0.219,0.672,-0.11,0.192,-0.532,-0.36,-0.029,0.731,0.414,0.034,-0.607,-0.136,0.11,0.763,-0.226,-0.052,0.424,0.448,0.165,0.26,-0.659,-0.392,0.046,0.096,0.295,-0.175,-0.492,-0.349,0.006,0.291,0.179,0.695,-0.148,0.78,0.504,-0.355,-0.486,0.339,0.057,0.819,-0.363,0.203,0.547,0.078,-0.019,0.284,-0.344,-0.116,-0.546,-0.324,0.378,0.205,0.21,0.645,0.133,0.19,0.549,-0.294,0.0,0.591,0.319,0.098,0.563,-0.516,0.307,0.707,0.481,-0.476,0.258,-0.042,0.419,0.221,0.091,0.415,-0.228,0.441,-0.541,-0.2,0.228,0.434,-0.381,0.138,-0.594,-0.289,-0.158,0.824,-0.494,-0.104,0.671,-0.474,0.078,0.27,-0.336,0.003,-0.364,0.542,-0.149,0.025,0.496,-0.099,0.259,0.677,-0.484,0.22,-0.156,0.862,-0.658,-0.363,0.414,-0.18,-0.062,0.152,0.478,-0.314,0.801,-0.858,-0.119,0.86,0.144,0.742,0.412,0.321,0.044,0.473,0.182,0.564,-0.583,-0.371,-0.103,0.31,-0.407,-0.339,-0.131,0.045,-0.246,0.805,0.39,-0.189,-0.028,0.019,-0.36,-0.276,0.039,0.176,0.1,0.748,0.233,0.289,-0.31,0.247,0.561,-0.237,-0.265,0.548,0.514,-0.451,-0.371,0.101,-0.408,0.289,0.345,0.595,0.243,0.203,0.316,0.027,0.043,0.105,-0.214,-0.106,-0.764,-0.603,-0.179,0.069,0.389,-0.298,-0.122,0.589,0.432,0.144,-0.074,0.368,0.694,-0.456,0.504,-0.309,0.336,0.598,0.362,0.128,-0.017,0.673,-0.493,-0.348,-0.82,-0.697,-0.179,0.466,-0.743,-0.661,-0.434,0.448,0.325,0.466,-0.325,0.226,0.139,0.035,-0.178,-0.061,0.079,0.206,-0.246,0.293,-0.502,0.092,0.064,0.66,0.447,0.217,-0.64,-0.511,-0.327,0.108,0.462,-0.269,0.813,-0.85,-0.395,0.454,0.277,0.762,-0.065,0.851,-0.048,0.399,0.205,0.083,0.208,-0.112,-0.208,0.393,0.518,-0.255,0.332,0.478,-0.216,0.07,-0.907,-0.795,0.442,0.369,0.608,-0.169,0.753,-0.53,-0.822,-0.712,0.018,0.181,-0.388,0.526,0.274,0.44,-0.705,-0.675,0.497,-0.364,0.442,0.301,0.819,-0.841,-0.691,-0.357,0.082,0.186,0.308,0.738,0.295,0.464,-0.398,0.263,-0.361,0.406],"agyCol":"29d28fb67e6438f38f38ea7759a38d8b639c48fb6938f38f48c38f38f38f77b48f28eca348d58d29d38fe6497828e878b6638e7b738eea238f28e58c28ff548b538f28f49b6b728e38d38ff92e5428e48e4aa6a858c38f67c48f39c38f87c48f5b8f534aa39b28f38e38f29db6738f28f39c67d48fd5549b58e38f38f4aaf5348c38f77dd7438e48d48e39ee644a938fa779a658e39dc8468e9b598738fd8367b48f48f6b839e38f68e7b638f68e48fe8339d48d88829eda348f38e68a38f68e7b7e546b838f38f49b38f58c38ff6338f97bd5559f38f38e68e38f28e38f4a948f38ecb3d5538d48f38dc57978c6600058f39d28f38e28f38e38f28f38f67c38eab538f38f38f38f38f889e7328fd5538f39d38f38f48e28f28f28eac438f48f38f87b58f38fa6838f77b4abc8438f38f48f7b748fa69da348f38f39d38fb6778d9b558b38f87a96a49bf6338faa5c9438f97c38f39d38f48f48e5b9e7349bc7538f38fa6938fe927b6da229e87c78e7c638f49bb6839cbb438f39b5b928e28e38ff63a7738f67d48eaa538e38f39c38f38f58f78d48f3ab58b38e38f38f28f48ee6439d38fa6828f38fe5578e4a949a6b738f58b48f38e38f5b8a6929d48f48f38f97a38f48ed5538f48f28f38fd6538f28e38f48f58fb9558d67c38f39d38f48f3ab38f38f58cd9338fe5549c28f58f48d38f38ecb387c38f3abc65b67e928b6b6738f39d7b728e38f38e38f38f78939cf6348f39c38f3ab58ecb339c28fca438f28e38e6a848d3ab38f38f3abc7538e67d28fa6928f28e99648f38f38f38f39c38f38ff8277c28f78d38f28f38fe5477a4aa87c67d28f38fdb24aac5787c6b887ba7738f38f97bd56e5428fda238f48f4ab38f38f6a938f7b6d83d6467da6867cb7648d49b28f38f4aa39c39d8a638e48f59a38e29e67c38ff5338fe4477b5b838f39e39ee9338e48f38f38f38f58b29d67b58f9a528e38f4a948f48d28f48fe8348f48e9693ac49c38f28e39b788e73d5538f38fcb38b568ed654aa28fb675a968e39d5b939d38fd5568ee5368da6938f38f5a948ed7438f88839d87a68e39d39d7b739c9a55a928f38f77b38f28fc6629e689a867b738f39b38e48f58e38f38f38f6b8e8358fb68ca448f87b28f38f38e48e28f28f38e38e38f38f38ecb367c39b789f54a6838f39d48f9b558f38f49a38ec6648f39e87b00077d28f67d39d38f7a7f8268e38ff54b7738f39c889b6728fcc348f48f39d39d78959929d38fc5649a38f87cf4439c38f28d38f58f38f39c78977c38fe6338f5a9b6758d28e48f38f38f87a5b7f6338f68e38f28f28fc6697a28f38e39c7b738f38f5b958b29e68ebc3e5428f38f6b739d97b38f48fe6438f38f49b28fa95f5438fbc4e6439d58f38f29d38da6a38f38e38f38f48fa7638ec5639d58fd5538f38f28f38fda329ea8638f4abb6738f38ed65d84c8528e8b667c5a938eb6887b7b6a7848f48f38f38f48f6a828f7a728f9c53ab38e39b38f28e38f28e28fe544aa39d38f39d38fb767b7b95d5568b29d48b38f48f39e38fe54db258e7a74ab49b39ce73e7358f39c38f38f78a29da7638f38ff5448f28ee5438e28fc8468e39de6438fd5658d28e38f38f28f48de64da338f000e734ab87c48d38f28f87bd6448e48fa8658e38ff5438f38f97a78a5a829ea6839c28eda239d38f48d39e8c638f58fe545b9ea228e48f38e38f38fea2e64b68789c6628e49c28f38fdc348f38f38f38ed6477b4ab48f8b638f39c5b9e5467d48e38f38f28e38e38f9a677c49b48f48fe5467db8528f28f6a828f8c6c563ab38f38f48e49b4abc7597a28f39d48f38f7b6f53e9259b48f38f4aa48fc5638e28fc5758f48f28f38e8c6b6728f38fb6838f18e48ef44b674a96b8","grok":[0.626,-0.27,0.652,-0.41,0.03,-0.744,-0.017,-0.568,0.182,-0.703,-0.322,-0.666,0.758,-0.163,0.204,0.154,-0.579,-0.558,0.121,0.638,0.225,0.581,0.84,0.777,0.164,0.546,-0.309,0.5,-0.41,0.488,0.608,0.505,-0.548,0.326,-0.958,-0.91,0.689,0.326,0.683,-0.21,0.38,0.311,-0.628,-0.425,0.62,-0.434,0.093,0.705,-0.608,0.16,0.643,0.226,0.647,0.081,0.253,0.508,0.126,-0.61,0.591,0.245,-0.657,0.056,-0.02,-0.588,-0.587,0.115,-0.649,0.261,0.029,0.559,0.658,-0.102,-0.448,0.317,0.152,0.563,-0.542,0.022,0.633,-0.221,0.684,0.436,-0.545,0.409,-0.247,0.654,-0.189,-0.596,-0.093,0.578,0.299,0.577,-0.311,0.601,0.301,0.656,0.706,0.079,-0.219,0.54,0.727,0.015,0.528,0.37,-0.279,0.56,0.619,-0.075,0.706,-0.006,-0.629,0.001,0.337,-0.658,-0.653,-0.59,0.565,-0.358,-0.615,-0.133,-0.722,0.011,-0.634,-0.465,-0.492,-0.333,-0.687,0.037,-0.415,-0.374,-0.621,-0.015,0.708,0.256,-0.255,-0.624,0.597,0.539,-0.493,0.227,0.668,-0.067,0.537,0.233,-0.498,-0.415,-0.7,0.138,0.655,-0.18,-0.457,0.319,-0.508,-0.307,-0.279,0.507,0.494,-0.333,-0.079,0.531,-0.652,0.043,-0.049,-0.692,0.299,0.529,0.572,0.146,-0.586,-0.248,0.525,-0.46,0.296,0.16,0.16,-0.662,-0.663,0.211,0.691,0.326,0.526,0.267,0.7,0.25,-0.074,-0.606,0.631,0.052,0.77,-0.138,0.338,0.579,0.256,-0.693,0.732,0.287,-0.305,0.565,-0.645,-0.145,-0.408,0.452,-0.535,-0.449,0.012,-0.727,-0.526,-0.512,0.57,0.143,0.562,0.316,0.773,0.035,0.588,0.098,-0.056,0.575,0.765,-0.073,-0.686,0.037,0.547,0.38,-0.497,0.347,-0.627,0.034,0.24,-0.675,0.379,-0.544,-0.584,-0.445,0.756,-0.068,0.673,-0.392,0.027,0.682,-0.472,-0.405,0.735,-0.101,-0.091,-0.6,-0.554,-0.447,-0.357,-0.654,0.239,0.182,-0.174,-0.706,-0.064,0.647,0.528,-0.566,-0.118,-0.572,0.09,0.545,-0.592,-0.008,0.688,0.127,0.36,0.645,-0.231,0.621,-0.004,0.699,0.696,0.643,0.099,0.668,-0.533,-0.257,0.52,-0.455,-0.483,-0.439,0.642,-0.245,0.146,0.646,-0.029,0.599,0.406,0.358,0.473,-0.513,0.041,0.733,0.551,-0.221,0.621,-0.34,-0.47,-0.425,0.512,-0.389,-0.052,-0.122,0.272,0.651,0.418,-0.531,-0.004,-0.599,0.457,-0.499,-0.122,0.712,-0.575,-0.372,-0.528,-0.023,0.375,-0.674,-0.144,0.603,-0.48,-0.481,-0.681,0.119,0.357,0.592,-0.702,0.005,0.523,-0.279,0.424,0.342,-0.571,0.25,0.394,-0.475,0.321,-0.597,0.573,0.232,0.637,-0.16,0.285,0.652,-0.273,0.496,0.069,0.025,-0.534,0.121,-0.532,-0.265,0.675,0.065,-0.054,0.549,-0.236,-0.664,-0.41,0.401,0.385,-0.527,0.657,0.026,-0.568,-0.537,-0.641,-0.408,-0.346,-0.642,-0.464,-0.37,0.601,0.432,-0.517,0.495,0.68,-0.342,0.479,-0.44,0.731,0.054,0.512,-0.465,-0.084,0.532,0.666,-0.322,0.51,0.378,-0.654,-0.571,0.14,0.685,0.748,-0.049,-0.537,-0.465,0.757,0.008,-0.475,-0.395,-0.675,0.175,-0.288,-0.626,-0.231,0.658,-0.476,0.507,0.335,0.169,0.046,-0.751,-0.0,-0.094,-0.149,0.634,0.145,0.716,-0.66,0.129,0.576,-0.274,0.259,-0.539,0.395,-0.617,0.352,0.575,0.292,-0.561,0.28,0.58,-0.391,0.418,-0.621,-0.171,0.086,0.005,0.547,0.499,0.329,-0.682,0.462,0.303,0.991,0.944,0.258,-0.543,0.196,0.566,-0.117,0.708,0.543,0.379,-0.608,-0.137,-0.213,0.54,-0.535,0.29,0.305,-0.548,0.34,0.591,0.331,0.24,-0.548,-0.249,-0.02,0.584,0.127,0.725,-0.319,0.547,-0.665,-0.075,0.293,0.565,0.496,-0.583,0.169,0.091,0.286,0.115,-0.565,-0.37,-0.709,0.005,0.153,-0.606,-0.471,0.487,-0.623,-0.174,0.501,0.245,0.492,0.365,0.681,-0.042,-0.431,0.423,0.148,-0.607,-0.164,-0.644,-0.487,0.247,0.145,0.01,0.724,0.177,0.06,-0.706,-0.585,-0.541,-0.731,-0.658,-0.294,0.504,-0.578,-0.036,-0.031,-0.604,0.266,0.699,0.079,-0.015,0.348,0.171,-0.631,-0.179,0.669,-0.368,-0.694,0.139,-0.544,-0.39,0.4,0.35,-0.643,0.236,0.38,-0.46,0.073,0.719,0.137,0.641,0.553,0.325,-0.378,-0.633,-0.602,-0.14,0.017,-0.698,-0.178,-0.577,0.891,0.825,0.464,-0.531,-0.057,-0.72,0.401,0.287,0.738,-0.12,0.575,0.415,-0.549,0.313,0.312,0.635,0.616,-0.291,0.57,-0.343,0.119,-0.622,-0.694,0.157,0.036,-0.067,0.281,0.139,-0.487,0.279,0.27,0.594,0.68,-0.138,-0.597,-0.213,-0.582,0.279,0.614,0.019,0.276,0.636,0.545,-0.323,0.25,-0.695,0.733,0.038,0.543,-0.373,-0.31,0.555,-0.533,-0.168,-0.675,-0.609,0.29,-0.696,0.58,-0.279,0.433,0.23,0.605,0.492,-0.21,-0.694,0.686,0.625,-0.617,0.054,-0.576,-0.214,0.858,0.811,0.488,-0.514,0.618,-0.466,0.271,-0.599,0.56,-0.501,-0.141,0.567,-0.549,-0.422,0.27,0.601,0.433,-0.638,-0.381,0.464,0.459,-0.362,-0.216,0.611,-0.189,0.529,-0.897,-0.846,-0.374,0.581,-0.257,-0.558,-0.196,0.704,0.564,0.202,0.598,0.467,0.085,0.728,-0.495,0.357,0.627,0.049,0.547,0.184,-0.095,-0.657,0.535,-0.321,0.603,0.472,0.75,0.149,-0.696,0.113,0.404,-0.608,0.029,0.563,-0.143,-0.63,-0.491,0.47,0.66,0.574,0.519,-0.366,-0.644,-0.543,-0.586,0.2,0.275,0.564,-0.238,-0.621,0.187,0.07,0.117,-0.738,0.061,0.721,-0.41,0.38,-0.511,0.273,0.641,-0.049,-0.043,-0.127,0.709,-0.314,-0.118,-0.716,0.1,-0.666,-0.493,0.389,0.264,0.195,-0.487,-0.438,-0.354,0.479,0.626,-0.243,0.304,-0.592,0.306,0.193,0.593,-0.128,-0.492,-0.345,0.737,-0.152,-0.647,-0.214,-0.615,0.32,-0.548,-0.397,0.363,-0.502,0.224,0.612,-0.606,-0.117,0.714,0.074,0.688,-0.146,0.751,0.679,0.35,0.261,-0.645,0.262,0.417,-0.571,-0.341,0.408,0.258,0.187,0.653,-0.432,-0.674,0.1,0.751,-0.203,0.501,-0.505,0.658,0.072,-0.687,-0.004,0.08,0.701,0.589,-0.468,-0.612,-0.175,0.656,0.599,-0.663,-0.203,-0.585,0.063,-0.621,-0.094,0.639,-0.314,0.251,0.163,-0.574,0.324,-0.611,0.285,-0.699,0.051,-0.442,0.386,-0.531,0.069,0.776,0.633,0.612,-0.045,0.372,0.574,0.715,-0.014,0.291,-0.72,0.649,-0.14,0.056,-0.703,-0.436,0.538,0.161,-0.628,-0.19,0.508,0.315,-0.688,0.436,-0.449,0.431,0.597,-0.235,0.61,-0.221,-0.637,0.071,-0.566,-0.606,-0.306,0.665,0.612,-0.234,0.612,-0.633,0.264,0.187,0.652,-0.132,0.675,0.06,-0.698,0.654,0.065,0.235,0.698,-0.624,-0.337,-0.875,-0.822,0.696,0.204,0.129,0.597,-0.521,-0.343,0.603,0.108,-0.658,0.074,0.564,0.482,0.665,0.577,-0.147,-0.739,-0.446,-0.45,0.169,0.66,0.37,0.313,-0.709,-0.166,0.196,0.547,0.66,0.045,0.198,0.613,0.433,-0.421,-0.586,0.092,0.738,0.544,-0.44,0.395,-0.319,0.545,0.688,0.333,-0.572,0.238,0.642,-0.125,0.661,0.271,0.364,-0.635,-0.013,-0.738,0.142,0.657,-0.656,0.135,0.412,-0.562,0.416,-0.537,0.608,0.015,0.419,-0.643,-0.675,-0.617,0.613,0.266,0.409,0.282,-0.241,-0.589,-0.548,-0.339,0.129,-0.561,0.54,0.452,-0.045,0.591,0.059,0.541,-0.091,-0.62,-0.517,0.141,0.482,0.371,-0.347,0.434,0.035,-0.02,-0.456,0.458,-0.638,-0.218,-0.643,-0.576,-0.386,0.395,0.718,0.131,-0.224,-0.554,0.216,-0.689,0.714,0.038,0.552,-0.558,0.737,-0.272,-0.615,-0.235,-0.213,-0.261,0.679,0.098,-0.056,0.645,0.013,-0.077,-0.409,0.466,0.155,0.654,0.282,0.188,0.071,0.593,-0.432,0.466,-0.129,0.564,0.628,0.076,0.651,-0.404,-0.136,-0.549,0.706,0.135,-0.576,-0.354,0.256,-0.616,-0.492,0.512,-0.621,-0.464,-0.248,0.51,0.32,0.553,0.633,-0.235,0.522,-0.279,0.152,0.559,0.564,-0.513,-0.171,-0.621,-0.012,-0.748,-0.553,0.224,-0.612,-0.23,0.58,0.387,-0.146,-0.74,0.598,0.151,0.57,0.104,-0.639,0.023,-0.061,0.638,0.354,0.627,0.658,0.617,-0.365,0.532,0.482,-0.568,-0.64,-0.573,0.223,0.625,0.634,-0.389,0.695,-0.034,0.521,0.322,0.595,0.082,-0.678,-0.045,-0.172,0.619,0.643,0.213,0.332,0.255,0.416,0.261,0.211,0.608,0.288,-0.652,0.65,0.077,-0.525,-0.21,0.512,0.384,0.029,-0.063,0.041,-0.64,0.699,0.15,0.317,0.164,0.298,0.647,-0.472,0.316,0.581,-0.197,0.136,0.57,0.074,0.599,-0.104,0.668,-0.574,-0.282,-0.504,0.441,0.656,0.551,0.633,-0.03,-0.572,0.05,0.61,0.532,-0.227,-0.642,0.281,-0.684,0.641,0.263,0.687,0.189,0.565,0.385,-0.572,-0.484,0.22,0.529,-0.813,-0.791,-0.419,0.507,0.721,-0.247,-0.515,0.204,0.643,-0.349,0.063,-0.671,0.187,-0.704,0.358,0.61,-0.467,0.548,-0.173,0.508,0.039,-0.065,-0.593,0.278,0.685,0.073,-0.163,-0.548,0.708,0.307,-0.509,-0.301,0.584,-0.509,0.591,0.251,-0.259,0.541,-0.574,0.182,0.739,0.007,0.169,0.045,0.618,-0.486,-0.547,-0.13,-0.037,0.613,-0.482,0.394,0.302,-0.511,0.286,0.221,0.816,0.752,-0.532,-0.206,0.314,0.243,-0.121,-0.65,0.68,0.082,-0.613,-0.191,-0.667,-0.144,-0.321,0.49,-0.305,0.467,0.618,0.492,0.694,-0.234,-0.61,-0.494,-0.583,0.1,0.765,0.632,-0.627,-0.592,0.36,-0.513,-0.701,-0.055,-0.046,0.72,0.487,-0.342,-0.397,-0.633,-0.469,-0.319,0.699,-0.105,-0.101,0.604,-0.047,-0.725,-0.251,0.686,0.512,0.362,-0.336,0.628,-0.243,0.597,-0.515,0.445,0.315,0.207,-0.672,0.022,0.601,0.16,-0.674,0.033,-0.572,0.175,0.744,-0.018,-0.643,-0.018,-0.631,-0.261,-0.417,0.544,0.459,-0.449,0.705,-0.146,-0.124,0.647,-0.633,0.14,-0.492,-0.476,0.104,0.025,-0.706,-0.149,-0.621,-0.455,-0.372,0.622,0.765,0.05,-0.128,-0.652,0.442,-0.426,-0.396,0.593,-0.33,0.644,-0.318,0.522,-0.604,0.272,0.693,-0.366,0.596,0.263,0.677,0.001,0.277,-0.691,-0.519,-0.195,0.779,0.676,-0.535,0.404,-0.27,-0.605,0.031,0.642,0.752,0.036,0.709,0.477,-0.045,0.59,0.492,0.346,0.497,0.241,0.277,0.606,-0.403,0.588,-0.125,0.67,0.439,0.607,0.748,0.565,0.429,0.3,0.586,0.118,0.872,0.817,-0.549,-0.064,-0.668,-0.604,0.605,-0.136,0.162,-0.714,-0.598,-0.122,0.232,0.107,0.759,0.078,0.099,0.036,-0.3,0.633,0.239,0.605,0.688,-0.025,-0.621,-0.381,0.627,-0.05,0.082,0.693,-0.712,0.144,-0.611,0.264,-0.178,-0.713,0.293,-0.642,-0.487,0.379,0.622,-0.175,-0.679,0.11,0.152,0.663,0.726,0.127,0.631,0.563,0.36,0.65,-0.48,0.455,0.179,-0.705,-0.317,-0.663,-0.003,-0.658,-0.683,0.044,-0.599,0.288,-0.51,-0.24,0.37,0.637,-0.532,0.215,-0.193,0.677,-0.202,-0.577,0.742,-0.042,0.189,0.132,-0.646,-0.218,0.077,-0.734,-0.374,0.609,0.24,0.123,0.617,0.038,-0.497,0.507,0.745,-0.142,0.522,0.453,-0.554,0.36,0.33,0.28,0.038,-0.76,0.456,0.281,0.614,0.241,-0.019,0.562,0.662,0.016,0.723,0.507,-0.059,-0.584,-0.254,-0.711,0.42,-0.45,-0.553,-0.537,0.6,-0.404,-0.241,-0.559,-0.402,-0.378,0.546,-0.405,0.469,-0.431,0.467,-0.535,-0.59,-0.322,0.655,0.495,0.327,0.573,0.654,-0.26,0.517,-0.462,0.699,0.354,-0.604,-0.138,-0.597,-0.576,-0.597,-0.183,-0.588,-0.328,0.742,0.579,0.776,0.048,-0.605,-0.346,0.629,-0.064,-0.375,0.506,0.107,0.592,0.068,0.646,0.37,-0.604,-0.206,0.662,0.231,-0.547,0.272,0.103,0.883,0.841,0.628,0.482,0.737,0.45,0.08,-0.018,0.538,0.447,-0.532,0.221,0.767,-0.006,-0.732,-0.659,-0.559,-0.399,0.582,0.146,0.474,-0.403,0.191,0.135,0.6,0.247,0.74,0.128,-0.527,-0.086,-0.081,0.702,-0.65,-0.077,-0.566,0.281,-0.289,0.628,-0.131,0.586,0.492,-0.373,-0.51,0.51,0.251,0.108,0.513,0.426,-0.274,0.511,0.456,-0.389,-0.642,0.145,-0.434,0.464,0.261,0.585,-0.266,0.498,0.362,-0.632,-0.375,0.397,0.206,0.078,0.385,0.297,0.328,0.676,0.663,-0.303,-0.132,0.611,0.284,-0.696,-0.76,-0.698,0.026,0.699,-0.044,0.597,-0.299,0.508,-0.515,0.227,0.681,-0.197,-0.876,-0.834,-0.605,-0.491,-0.15,0.716,-0.617,-0.208,-0.024,0.71,-0.273,-0.698,-0.251,-0.67,-0.363,0.601,-0.508,0.494,-0.478,-0.352,0.634,0.118,-0.601,-0.598,-0.482,-0.392,0.47,0.4,0.189,-0.713,-0.597,-0.059,0.445,0.231,-0.718,-0.642,0.092,-0.76,0.6,0.441,0.646,0.396,0.558,-0.311,0.739,0.126,0.665,0.266,-0.121,-0.185,0.383,-0.498,-0.468,-0.41,-0.274,0.582,-0.593,0.064,-0.638,-0.562,0.574,0.315,0.159,-0.619,-0.356,0.405,0.281,0.639,0.43,0.223,-0.373,0.604,0.708,0.396,0.559,0.513,0.039,0.637,0.502,-0.33,-0.67,-0.177,0.751,0.135,-0.77,-0.725,0.706,-0.286,0.561,-0.174,0.034,-0.019,0.692,0.067,-0.577,0.196,0.702,0.261,0.567,-0.362,0.672,-0.343,0.365,-0.654,-0.072,-0.133,-0.167,0.693,0.685,0.507,-0.281,0.645,-0.422,0.43,-0.075,0.732,0.728,0.162,-0.65,-0.266,-0.592,-0.138,0.73,-0.285,0.749,0.569,0.6,0.135,-0.329,0.431,0.718,-0.061,0.35,-0.507,0.941,0.871,-0.461,0.482,-0.652,-0.277,-0.209,-0.696,0.589,-0.3,-0.132,0.555,0.169,0.073,0.326,0.648,-0.286,0.467,0.193,0.1,-0.534,0.241,0.722,0.568,0.18,0.651,0.653,0.607,-0.102,-0.659,0.207,-0.552,-0.65,0.036,0.312,0.179,0.512,0.417,-0.204,-0.592,-0.017,-0.638,0.184,-0.688,0.146,0.086,-0.531,0.052,-0.66,-0.23,0.528,0.414,-0.421,0.472,-0.56,-0.175,0.721,0.5,-0.539,0.283]};
+const logoPt = (k, j) => { const a = [LOGO.claude, LOGO.codex, LOGO.agy, LOGO.grok][k], n = a.length / 2, q = (j % n) * 2; return [a[q], a[q + 1]]; };
+const agyColour = j => { const c = LOGO.agyCol, q = (j % (c.length / 3)) * 3; return [parseInt(c[q], 16) / 15, parseInt(c[q + 1], 16) / 15, parseInt(c[q + 2], 16) / 15]; };
+const provColour = (k, j) => k === 2 ? agyColour(j) : PROV[k];
 
-        <!-- 3. Task chain -->
-        <article class="feature reveal">
-          <div class="copy">
-            <div class="eyebrow">Chain</div>
-            <h2>Delegated. Built. Peer-reviewed.</h2>
-            <p class="lead">Every task carries a named assignee and a named reviewer — and nothing lands on one agent&rsquo;s word.</p>
-            <ul class="caps">
-              <li><b>A coordinator splits the work into a chain</b>, assigns each task, and wires up the dependencies between them.</li>
-              <li><b>Nothing completes until a reviewer votes LGTM</b>, with evidence attached to the task.</li>
-              <li><b>Each task boots a fresh agent</b>, so context rot never carries from one task into the next.</li>
-              <li><b>Fleet management fans the chain out</b> across machines, so independent tasks run in parallel instead of queueing.</li>
-            </ul>
-            <div class="explainer" aria-hidden="true">
-              <svg viewBox="0 0 390 170">
-                <circle class="node hub breathe" cx="40" cy="85" r="24"/>
-                <text class="label hi" x="40" y="82" text-anchor="middle">coord</text>
-                <text class="label mach" x="40" y="94" text-anchor="middle">laptop</text>
-                <!-- workers: boot → work → exit (heterogeneous providers & machines) -->
-                <g class="worker w0">
-                  <rect class="node" x="120" y="16" width="132" height="36" rx="7"/>
-                  <circle class="pkt dotlife" cx="130" cy="27" r="2.5"/>
-                  <text class="label prov" x="188" y="31" text-anchor="middle">Claude Code</text>
-                  <text class="label mach" x="188" y="44" text-anchor="middle">dawnstar (linux)</text>
-                </g>
-                <g class="worker w1">
-                  <rect class="node" x="120" y="67" width="132" height="36" rx="7"/>
-                  <circle class="pkt dotlife" cx="130" cy="78" r="2.5"/>
-                  <text class="label prov" x="188" y="82" text-anchor="middle">Codex</text>
-                  <text class="label mach" x="188" y="95" text-anchor="middle">macbook-pro</text>
-                </g>
-                <g class="worker w2">
-                  <rect class="node" x="120" y="118" width="132" height="36" rx="7"/>
-                  <circle class="pkt dotlife" cx="130" cy="129" r="2.5"/>
-                  <text class="label prov" x="188" y="133" text-anchor="middle">Qoder</text>
-                  <text class="label mach" x="188" y="146" text-anchor="middle">cloud-vps</text>
-                </g>
-                <text class="label mach" x="186" y="166" text-anchor="middle">any provider · any machine</text>
-                <!-- reviewer -->
-                <circle class="node" cx="334" cy="85" r="24"/>
-                <text class="label hi" x="334" y="82" text-anchor="middle">peer</text>
-                <text class="label mach" x="334" y="94" text-anchor="middle">review</text>
-                <text class="label mach" x="334" y="128" text-anchor="middle">agent · or you</text>
-                <!-- links -->
-                <path class="stroke" d="M64 85 C 92 85, 96 34, 120 34"/>
-                <path class="stroke" d="M64 85 L 120 85"/>
-                <path class="stroke" d="M64 85 C 92 85, 96 136, 120 136"/>
-                <path class="stroke" d="M252 34 C 278 34, 282 85, 310 85"/>
-                <path class="stroke" d="M252 85 L 310 85"/>
-                <path class="stroke" d="M252 136 C 278 136, 282 85, 310 85"/>
-                <path class="flow"    d="M64 85 C 92 85, 96 34, 120 34 L 252 34 C 278 34, 282 85, 310 85"/>
-                <path class="flow d1" d="M64 85 L 310 85"/>
-                <path class="flow d2" d="M64 85 C 92 85, 96 136, 120 136 L 252 136 C 278 136, 282 85, 310 85"/>
-                <!-- vote badge -->
-                <g class="lgtm">
-                  <rect x="312" y="24" width="44" height="18" rx="9" fill="rgba(143,191,159,.14)" stroke="rgba(143,191,159,.5)" stroke-width="1"/>
-                  <text class="label" x="334" y="36" text-anchor="middle" style="fill:var(--ok)">LGTM</text>
-                </g>
-              </svg>
-            </div>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/chain-tasks-desktop.png?v=3, assets/chain-vcs-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">chain-tasks-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/chain-phone.png?v=3, assets/chain-action-phone.png?v=3">
-              <div class="ph">chain-phone.png</div>
-            </div>
-          </div>
-        </article>
+const u1 = new Float32Array(N), u2 = new Float32Array(N);
+for (let i = 0; i < N; i++) { u1[i] = rnd(); u2[i] = rnd(); }
+// Between frames the dots rearrange themselves into the next picture, each on its own slight curve and its own beat.
+const ex = new Float32Array(N * 3), delay = new Float32Array(N);
+for (let i = 0; i < N; i++) { const z = rnd() * 2 - 1, a = rnd() * TAU, r = Math.sqrt(1 - z * z), d = 0.3 + rnd() * 0.6; ex[i*3] = r * Math.cos(a) * d * 1.4; ex[i*3+1] = r * Math.sin(a) * d; ex[i*3+2] = z * d; delay[i] = rnd(); }
 
-        <!-- 4. Persistent memory -->
-        <article class="feature flip reveal">
-          <div class="copy">
-            <div class="eyebrow">Memory</div>
-            <h2>Fresh context, nothing forgotten.</h2>
-            <p class="lead">Agents propose what they learned. You decide what sticks.</p>
-            <ul class="caps">
-              <li><b>Every task starts from a clean window</b> — then scoped memory is injected at boot.</li>
-              <li><b>Agents propose memories from their own work</b>: facts, habits, skills and expertise, each with the evidence behind it.</li>
-              <li><b>You approve or reject every one.</b> Nothing is remembered just because an agent felt strongly about it.</li>
-              <li><b>Scope decides reach</b> — one agent, one project, one machine, or the whole fleet.</li>
-              <li><b>Learning crosses providers.</b> A memory a Claude agent proposed on your laptop is injected into a Codex agent on another machine.</li>
-            </ul>
-            <div class="explainer" aria-hidden="true">
-              <svg viewBox="0 0 360 150">
-                <rect class="node" x="12" y="52" width="86" height="46" rx="9"/>
-                <text class="label hi" x="55" y="71" text-anchor="middle">agent</text>
-                <text class="label" x="55" y="86" text-anchor="middle">task #1</text>
-                <rect class="node hub" x="137" y="40" width="86" height="70" rx="9"/>
-                <text class="label hi" x="180" y="64" text-anchor="middle">memory</text>
-                <text class="label" x="180" y="80" text-anchor="middle">facts · skills</text>
-                <text class="label" x="180" y="94" text-anchor="middle">episodes</text>
-                <rect class="node" x="262" y="52" width="86" height="46" rx="9"/>
-                <text class="label hi" x="305" y="71" text-anchor="middle">agent</text>
-                <text class="label" x="305" y="86" text-anchor="middle">task #2</text>
-                <path class="stroke" d="M98 65 L 137 65"/>
-                <path class="stroke" d="M223 85 L 262 85"/>
-                <path class="flow" d="M98 65 L 137 65"/>
-                <path class="flow d1" d="M223 85 L 262 85"/>
-                <text class="label" x="117" y="56" text-anchor="middle">propose</text>
-                <text class="label" x="242" y="104" text-anchor="middle">inject</text>
-              </svg>
-            </div>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/memory-desktop.png?v=3, assets/fleet-agents-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">memory-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/memory-phone.png?v=3, assets/fleet-projects-phone.png?v=3">
-              <div class="ph">memory-phone.png</div>
-            </div>
-          </div>
-        </article>
+// ---------- layouts ----------
+// Each: positions, shade(i, t, local) -> [rgb, brightness], an optional move(i, t, local) for points that travel,
+// and how the camera sees it: yaw(t) (turning around the vertical) and pitch (looking down).
+const L = {};
+const layout = (name, fn, shade, opts = {}) => {
+  seed = 11 + name.length * 977 + name.charCodeAt(0) * 31;
+  const a = new Float32Array(N * 3); let sx = 0;
+  for (let i = 0; i < N; i++) { const p = fn(i); a[i*3] = p[0]; a[i*3+1] = p[1]; a[i*3+2] = p[2] || 0; sx += p[0]; }
+  L[name] = { pos: a, shade, centre: opts.centre ?? sx / N, yaw: opts.yaw || (t => 0.28 * Math.sin(t * 0.22)), pitch: opts.pitch || 0, move: opts.move || null, scale: opts.scale || 1, dy: opts.dy || 0 };
+};
+const sphereShell = (cx, cy, cz, r) => { const z = rnd() * 2 - 1, a = rnd() * TAU, s = Math.sqrt(1 - z * z); return [cx + r * s * Math.cos(a), cy + r * s * Math.sin(a), cz + r * z]; };
+const ball = (cx, cy, cz, r) => { const p = sphereShell(0, 0, 0, r * Math.cbrt(rnd())); return [cx + p[0], cy + p[1], cz + p[2]]; };
+const bez = (a, c, b, t) => [0, 1, 2].map(k => (1 - t) * (1 - t) * a[k] + 2 * (1 - t) * t * c[k] + t * t * b[k]);
+const spin = s => t => reduce ? 0.5 : t * s;
 
+// 1 and 7. The Ninjy mark: two linked rings.
+const RING_R = 2.0, TUBE = 0.36, ringAngle = new Float32Array(N);
+const ringPt = (i, scale, dx = 0) => {
+  const a = rnd() * TAU, b = rnd() * TAU, tube = TUBE * Math.sqrt(rnd());
+  ringAngle[i] = a;
+  const rr = RING_R + tube * Math.cos(b), x = rr * Math.cos(a), y = rr * Math.sin(a), z = tube * Math.sin(b);
+  if (i % 2 === 0) return [(x - RING_R / 2) * scale + dx, (y + 0.35) * scale, z * scale];
+  const tl = 50 * Math.PI / 180, yy = y * Math.cos(tl) - z * Math.sin(tl), zz = y * Math.sin(tl) + z * Math.cos(tl);
+  return [(x + RING_R / 2) * scale + dx, (yy - 0.35) * scale, zz * scale];
+};
+const rock = t => reduce ? 0.35 : 0.55 * Math.sin(t * 0.45);
+layout('logo', i => ringPt(i, 1.12, 1.4), (i, t) => [i % 2 === 0 ? INK : GOLD, (i % 2 === 0 ? 0.55 : 0.7) + 0.15 * Math.sin(t * 0.9 + i * 0.002)], { centre: 1.4, yaw: rock });
 
-        <!-- 5. Live preview -->
-        <article class="feature reveal">
-          <div class="copy">
-            <div class="eyebrow">Live preview</div>
-            <h2>Preview it without publishing it.</h2>
-            <p class="lead">Run the app on your own machine. Reach it from anywhere. Expose it to no one.</p>
-            <ul class="caps">
-              <li><b>Start a dev server on any machine</b> in the fleet and open it from your phone, as it runs.</li>
-              <li><b>Nothing is published to the internet.</b> The bridge dials out — no inbound port, no tunnel service, no public URL.</li>
-              <li><b>Reachable only by you</b>, scoped to your account and your fleet.</li>
-            </ul>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/preview-wip-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">preview-wip-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/preview-wip-phone.png?v=3">
-              <div class="ph">preview-wip-phone.png</div>
-            </div>
-          </div>
-        </article>
+const role = i => i % 10, pk = i => i % 3;
+// 0. Three subscriptions on your own machines, each its own sealed bubble with its own app.
+// Claude Code's bubble pulses gently; the others sit apart.
+// Roles by i % 10: 0-5 and 8 provider mark (provider i % 3), 6-7 bubble shell, 9 drifting dust.
+const SILO = [[-1.2, 0.9, 0], [4.0, 1.1, -1.2], [1.4, -1.6, 1.0]], SHELL_R = 1.7;
+const r20 = i => i % 20;
+const siloBase = i => {
+  const r = role(i), k = pk(i), [cx, cy, cz] = SILO[k];
+  if (r <= 5 || r === 8) { const [x, y] = logoPt(k, Math.floor(i / 3)); return [cx + x * 1.25, cy + y * 1.25, cz + (u2[i] - 0.5) * 0.3]; }
+  if (r <= 7) return sphereShell(cx, cy, cz, SHELL_R);
+  return [(u1[i] - 0.5) * 16, (u2[i] - 0.5) * 9, -3 - u1[i] * 4];
+};
+const siloShade = (i, t) => {
+  const r = role(i), k = pk(i);
+  if (r <= 5 || r === 8) {
+    const heard = k === 0 ? 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t * 2.4)) : 0.45;
+    return [provColour(k, Math.floor(i / 3)), heard];
+  }
+  if (r <= 7) return [k === 0 ? HOT : WALL, 0.28 + (k === 0 ? 0.2 * (0.5 + 0.5 * Math.sin(t * 2.4)) : 0)];
+  return [DUST, 0.18];
+};
+layout('silos', siloBase, siloShade, { centre: 1.4 });
 
-        <!-- 6. Work alongside -->
-        <article class="feature flip reveal">
-          <div class="copy">
-            <div class="eyebrow">Work alongside</div>
-            <h2>Your files and your shell, from anywhere.</h2>
-            <p class="lead">The machines you work on at your desk, reachable from a browser or a phone — edit a file yourself, or drop into a real terminal and use the editor you already know.</p>
-            <ul class="caps">
-              <li><b>Edit files in the browser</b> — a file browser, tabs, and Vim keybindings if you want them, saving straight to the machine the project lives on.</li>
-              <li><b>Or open a real shell</b> on any machine in the fleet — an interactive terminal, so vim, emacs or helix run exactly as they do when you are sitting in front of it.</li>
-              <li><b>A session is yours alone.</b> Attaching to a terminal or sending it input is refused unless you own it — the hub checks the owner on both, every time.</li>
-              <li><b>Edits stay inside the project.</b> Every write is resolved against the project root and refused if it lands outside it.</li>
-            </ul>
-          </div>
-          <div class="shot">
-            <div class="frame" data-src="assets/alongside-shell-desktop.png?v=3">
-              <div class="chrome"><i></i><i></i><i></i></div>
-              <div class="ph">alongside-shell-desktop.png</div>
-            </div>
-            <div class="phone" data-src="assets/shell-phone.png?v=3">
-              <div class="ph">shell-phone.png</div>
-            </div>
-          </div>
-        </article>
+// 1. Ninjy links them: each machine becomes a ring made of its agents' provider marks, with the machine
+// as a sphere at its centre. The two rings interlock into the Ninjy mark.
+// Roles by i % 20: 0-11 provider marks around the ring, 12-13 the machine sphere, 14-19 the swarm that makes the ring.
+// Ring = i % 2.
+const LR = 2.3, SLOTS = 6, RING_PROV = [[0, 2, 0, 2, 0, 2], [1, 0, 3, 1, 0, 3]];
+const ringFrame = (ring, x, y, z) => {
+  // Ring 0 faces you; ring 1 is tilted 50° through ring 0's centre, as in the mark.
+  if (ring === 0) return [x - LR / 2, y + 0.35, z];
+  const tl = 50 * Math.PI / 180;
+  return [x + LR / 2, y * Math.cos(tl) - z * Math.sin(tl) - 0.35, y * Math.sin(tl) + z * Math.cos(tl)];
+};
+const slotOf = i => Math.floor(i / 20) % SLOTS;
+// The swarm: a thick, loose doughnut of dots streaming round the ring at their own speeds, each tumbling round
+// the tube, and the whole ring breathing out of round so it never reads as a drawn circle.
+const SW_TUBE = 0.62, swB = new Float32Array(N), swR = new Float32Array(N), swV = new Float32Array(N);
+{ let q = 4242; const rr = () => (q = q * 16807 % 2147483647) / 2147483647;
+  for (let i = 0; i < N; i++) { swB[i] = rr() * TAU; swR[i] = SW_TUBE * Math.pow(rr(), 0.7); swV[i] = 0.12 + rr() * 0.22; } }
+const swarmAt = (i, t) => {
+  const ring = i % 2, a = u1[i] * TAU + (ring ? -1 : 1) * t * swV[i], b = swB[i] + t * (0.6 + swV[i]);
+  const wob = 0.16 * Math.sin(a * 3 + t * 0.6 + ring * 2) + 0.09 * Math.sin(a * 5 - t * 0.9), rho = swR[i] * (0.85 + 0.3 * Math.sin(a * 2 + t * 0.8));
+  const rr = LR + wob + rho * Math.cos(b);
+  return ringFrame(ring, rr * Math.cos(a), rr * Math.sin(a), rho * Math.sin(b) + 0.1 * Math.sin(a * 4 + t));
+};
+layout('linked', i => {
+  const r = r20(i), ring = i % 2;
+  if (r <= 11) {
+    const slot = slotOf(i), a = (slot + 0.5) / SLOTS * TAU, prov = RING_PROV[ring][slot];
+    const [lx, ly] = logoPt(prov, Math.floor(i / (20 * SLOTS)) * 20 + r);
+    const s = 0.72, cx = LR * Math.cos(a), cy = LR * Math.sin(a);
+    const x = cx + (-Math.sin(a)) * lx * s + Math.cos(a) * ly * s, y = cy + Math.cos(a) * lx * s + Math.sin(a) * ly * s;
+    return ringFrame(ring, x, y, (u2[i] - 0.5) * 0.12);
+  }
+  if (r <= 13) { const c = ringFrame(ring, 0, 0, 0); return ball(c[0], c[1], c[2], 0.5); }
+  return swarmAt(i, 0);
+}, (i, t) => {
+  const r = r20(i), ring = i % 2;
+  if (r <= 11) { const slot = slotOf(i), prov = RING_PROV[ring][slot]; return [provColour(prov, Math.floor(i / (20 * SLOTS)) * 20 + r), 0.95]; }
+  if (r <= 13) return [MACHINE[ring === 0 ? 0 : (i % 4 < 2 ? 1 : 2)], 0.95];
+  // Swarm: denser and brighter at the tube's core, a soft surge of light travelling round with the flow.
+  const a = u1[i] * TAU + (ring ? -1 : 1) * t * swV[i], surge = Math.pow(0.5 + 0.5 * Math.cos(a - (ring ? -1 : 1) * t * 0.5), 6);
+  const core = 1 - swR[i] / SW_TUBE;
+  return [ring === 0 ? INK : GOLD, (0.26 + 0.36 * core + 0.45 * surge) * (0.8 + 0.2 * Math.sin(t * 2 + i))];
+}, { centre: 0, yaw: rock, scale: 1.05, dy: -0.55, move: (i, t) => r20(i) >= 14 && !reduce ? swarmAt(i, t) : null });
 
-      </section>
+// 2. Say it once: agents on a turning globe, linked by arcs; one memory lights them in turn.
+const GN = 12, GR = 2.5, GNODES = [];
+for (let k = 0; k < GN; k++) { const z = 1 - 2 * (k + 0.5) / GN, a = k * 2.399963, s = Math.sqrt(1 - z * z); GNODES.push([GR * s * Math.cos(a), GR * z, GR * s * Math.sin(a)]); }
+const GEDGES = [];
+GNODES.forEach((a, k) => { const near = GNODES.map((b, j) => [j, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])]).filter(([j]) => j !== k).sort((x, y) => x[1] - y[1]).slice(0, 3); for (const [j] of near) if (!GEDGES.some(([p, q]) => (p === j && q === k) || (p === k && q === j))) GEDGES.push([k, j]); });
+const gdist = GNODES.map(() => 99); gdist[0] = 0;
+for (let r = 0; r < GN; r++) for (const [a, b] of GEDGES) { gdist[b] = Math.min(gdist[b], gdist[a] + 1); gdist[a] = Math.min(gdist[a], gdist[b] + 1); }
+const slerpArc = (a, b, t) => { const v = [0, 1, 2].map(k => a[k] * (1 - t) + b[k] * t), n = Math.hypot(...v), lift = GR * (1 + 0.16 * Math.sin(Math.PI * t)); return v.map(c => c / n * lift); };
+const gEdgeOf = i => Math.floor(i / 10) % GEDGES.length, gNodeOf = i => Math.floor(i / 10) % GN;
+layout('globe', i => {
+  const r = role(i);
+  if (r <= 3) { if (u2[i] < 0.5) { const lat = (Math.floor(u1[i] * 7) - 3) * 0.38, a = rnd() * TAU; return [GR * Math.cos(lat) * Math.cos(a), GR * Math.sin(lat), GR * Math.cos(lat) * Math.sin(a)]; } const lon = Math.floor(u1[i] * 8) / 8 * Math.PI, b = rnd() * TAU; return [GR * Math.cos(b) * Math.cos(lon), GR * Math.sin(b), GR * Math.cos(b) * Math.sin(lon)]; }
+  if (r <= 6) { const [x, y, z] = GNODES[gNodeOf(i)]; return ball(x * 1.02, y * 1.02, z * 1.02, 0.2); }
+  const [a, b] = GEDGES[gEdgeOf(i)]; return slerpArc(GNODES[a], GNODES[b], u1[i]);
+}, (i, t) => {
+  const r = role(i), pulse = (t * 0.9) % 6;
+  if (r <= 3) return [DUST, 0.16];
+  if (r <= 6) { const n = gNodeOf(i), hit = pulse >= gdist[n]; return [n === 0 ? HOT : PROV[n % 3], hit ? 1 : 0.3]; }
+  const [a, b] = GEDGES[gEdgeOf(i)], d = Math.min(gdist[a], gdist[b]) + u1[i];
+  return [d <= pulse ? HOT : WALL, d <= pulse ? 0.6 : 0.1];
+}, { centre: 0, yaw: spin(0.18), pitch: 0.25, scale: 1.1 });
 
-      <footer>
-        <span>© <span id="yr"></span> Brolabs. Ninjy is in private beta.</span>
-        <span class="foot-links">
-          <a href="https://github.com/tanmayv/heimdall-agent-manager" target="_blank" rel="noopener">GitHub</a>
-          <a id="discord-foot" href="#" target="_blank" rel="noopener">Discord</a>
-          <a href="mailto:hello@brolabs.ai">hello@brolabs.ai</a>
-        </span>
-      </footer>
-    </div>
-  </main>
+// 3. Many agents, one monument: four agents, each a different provider, build a braided arch from a blueprint.
+// Each builds one section; a different provider reviews it with a scanning hoop right behind the build front.
+// One block fails review, crumbles and is rebuilt. Then all four lower the keystone and the arch turns gold.
+// Roles by i % 20: 0-9 arch blocks, 10 blueprint, 11 plinth, 12-17 agents, 18 review hoops, 19 each agent's machine ring.
+const AW = 2.9, AH = 3.9, ABASE = -2.6, ACAT = 1.6;
+const archP = s => [-AW + 2 * AW * s, ABASE + AH * (Math.cosh(ACAT) - Math.cosh(ACAT * (2 * s - 1))) / (Math.cosh(ACAT) - 1), 0];
+const archFrame = s => { const a = archP(Math.max(0, s - 0.002)), b = archP(Math.min(1, s + 0.002)), tx = b[0] - a[0], ty = b[1] - a[1], l = Math.hypot(tx, ty); return { p: archP(s), t: [tx / l, ty / l], n: [-ty / l, tx / l] }; };
+// The braid: two strands twist round the arch's centre line, thinning toward the crown.
+const strandAt = (s, j) => { const F = archFrame(s), th = s * TAU * 1.6 + j * Math.PI, rad = 0.5 * (1 - 0.3 * Math.sin(Math.PI * s)); return [F.p[0] + F.n[0] * Math.cos(th) * rad, F.p[1] + F.n[1] * Math.cos(th) * rad, Math.sin(th) * rad]; };
+// Sections: 0 left base (Claude Code), 1 left crown (Codex), 2 right base (Antigravity), 3 right crown (Grok).
+// Builder = section = provider index. Reviewer is always a different provider.
+const REVIEWER = [3, 2, 1, 0], NBS = 26, NBLK = 58, KEY = 52;
+const blk = [];
+for (let j = 0; j < 2; j++) for (let m = 0; m < NBS; m++) {
+  const s0 = (m + 0.5) / NBS, d = Math.min(s0, 1 - s0), sec = (s0 < 0.5 ? 0 : 2) + (d >= 0.25 ? 1 : 0), bt = 0.06 + d * 1.08 + j * 0.008;
+  blk.push({ s: s0, j, d, sec, bt, rt: bt + 0.06, ang: Math.atan2(archFrame(s0).t[1], archFrame(s0).t[0]) });
+}
+const FAIL = blk.reduce((best, b, k) => b.sec === 1 && b.j === 0 && Math.abs(b.d - 0.4) < Math.abs(blk[best].d - 0.4) ? k : best, 0);
+const blockOf = i => { const b = (Math.floor(i / 20) * 10 + r20(i)) % NBLK; return b >= KEY ? KEY : b; };
+// Each agent's schedule: [start, end, kind, section]. Build fronts and review fronts climb the arch.
+const SCHED = [
+  [[0.06, 0.33, 'build', 0], [0.39, 0.66, 'review', 3]],
+  [[0.12, 0.39, 'review', 2], [0.39, 0.6, 'build', 1], [0.6, 0.67, 'fix', 1]],
+  [[0.06, 0.33, 'build', 2], [0.39, 0.66, 'review', 1]],
+  [[0.12, 0.39, 'review', 0], [0.39, 0.6, 'build', 3]],
+];
+const AHOME = [[-3.4, -1.2, 1.0], [-3.1, 1.4, -0.8], [3.4, -1.2, 1.0], [3.1, 1.4, -0.8]].map(([x, y, z]) => [x * (phone() ? 0.8 : 1), y, z]);
+const AMACH = [0, 1, 0, 2]; // Claude Code and Antigravity on the laptop, Codex on the desktop, Grok on the cloud VM
+const secS = (sec, d) => sec < 2 ? d : 1 - d;
+const frontD = (sec, local, lag) => { const lo = sec % 2 ? 0.25 : 0, hi = lo + 0.25; return Math.min(hi, Math.max(lo, (local - 0.06 - lag) / 1.08)); };
+const KEYC = (() => { const p = archP(0.5); return [p[0], p[1], 0]; })();
+const taskPos = (a, task, local) => {
+  const [, , kind, sec] = task, d = kind === 'fix' ? blk[FAIL].d : frontD(sec, local, kind === 'review' ? 0.06 : 0), F = archFrame(secS(sec, d));
+  // Builders hover outside the arch, on their own side; reviewers float inside it, beneath the section they check.
+  const side = sec < 2 ? -1 : 1, rev = kind === 'review';
+  return rev ? [F.p[0] - F.n[0] * 1.25, F.p[1] - F.n[1] * 1.25, -0.6] : [F.p[0] + F.n[0] * 1.0 + side * 0.55, F.p[1] + F.n[1] * 1.0 + 0.1, 0.8];
+};
+const orbitPos = (a, t) => { const ang = t * 0.6 + a * Math.PI / 2; return [KEYC[0] + 1.9 * Math.cos(ang), KEYC[1] + 0.5 + 0.35 * Math.sin(ang * 2), 1.9 * Math.sin(ang)]; };
+const gatherPos = a => { const ang = a * Math.PI / 2 + Math.PI / 4; return [KEYC[0] + 0.95 * Math.cos(ang), KEYC[1] + 1.6, 0.95 * Math.sin(ang)]; };
+const lerp3 = (A, B, e) => [A[0] + (B[0] - A[0]) * e, A[1] + (B[1] - A[1]) * e, A[2] + (B[2] - A[2]) * e];
+let agMemo = { key: -1, pos: [] };
+const agentAt = (a, local, t) => {
+  const key = local * 1e4 + t;
+  if (agMemo.key !== key) { agMemo = { key, pos: [0, 1, 2, 3].map(k => agentCalc(k, local, t)) }; }
+  return agMemo.pos[a];
+};
+function agentCalc(a, local, t) {
+  const S = SCHED[a], bob = [0, 0.08 * Math.sin(t * 2 + a * 1.7), 0];
+  if (local >= 0.74) return lerp3(gatherPos(a), orbitPos(a, t), ease(seg(local, 0.74, 0.82)));
+  if (local >= 0.67) return lerp3(S[S.length - 1] ? taskPos(a, S[S.length - 1], 0.67) : AHOME[a], gatherPos(a), ease(seg(local, 0.67, 0.7)));
+  let prev = AHOME[a];
+  for (let k = 0; k < S.length; k++) {
+    const T = S[k];
+    if (local < T[0]) { const e = ease(seg(local, T[0] - 0.05, T[0])); return lerp3(prev, taskPos(a, T, T[0]), e).map((v, q) => v + bob[q]); }
+    if (local <= T[1]) return taskPos(a, T, local).map((v, q) => v + bob[q]);
+    prev = taskPos(a, T, T[1]);
+  }
+  return prev.map((v, q) => v + bob[q]);
+}
+const cubePt = sz => { const f = Math.floor(rnd() * 6), u = (rnd() - 0.5) * sz, v = (rnd() - 0.5) * sz, h = sz / 2 * (f % 2 ? 1 : -1); return f < 2 ? [h, u, v] : f < 4 ? [u, h, v] : [u, v, h]; };
+const blkLocal = new Float32Array(N * 3);
+const blkSlot = b => b === KEY ? KEYC : strandAt(blk[b].s, blk[b].j);
+// A block's life: hidden with its builder, flies to its slot, sits in the builder's colour until reviewed, then gold.
+// The failed block flashes red, crumbles, and is rebuilt and re-reviewed.
+const blockState = (b, local) => {
+  if (b === KEY) return { show: seg(local, 0.665, 0.68), fly: seg(local, 0.68, 0.72), gold: seg(local, 0.72, 0.74), red: 0, fall: 0 };
+  const B = blk[b], fail = b === FAIL;
+  if (!fail) return { show: seg(local, B.bt - 0.045, B.bt - 0.035), fly: seg(local, B.bt - 0.04, B.bt), gold: seg(local, B.rt, B.rt + 0.01), red: 0, fall: 0 };
+  const red = local >= B.rt && local < B.rt + 0.04 ? 1 : 0, fall = seg(local, B.rt + 0.03, B.rt + 0.08);
+  const rebuilt = local >= 0.62;
+  return rebuilt ? { show: seg(local, 0.62, 0.625), fly: seg(local, 0.62, 0.66), gold: seg(local, 0.685, 0.695), red: 0, fall: 0, rebuild: true }
+    : { show: seg(local, B.bt - 0.045, B.bt - 0.035) * (1 - seg(fall, 0.7, 1)), fly: seg(local, B.bt - 0.04, B.bt), gold: 0, red, fall };
+};
+const builderOf = b => b === KEY ? -1 : blk[b].sec;
+const hoopSec = i => Math.floor(i / 20) % 4, agentOf4 = i => Math.floor(i / 20) % 4;
+layout('monument', i => {
+  const r = r20(i);
+  if (r <= 9) { const b = blockOf(i), sz = b === KEY ? 0.66 : 0.34 * (1 - 0.2 * Math.sin(Math.PI * blk[b].s)), c = cubePt(sz), ang = b === KEY ? 0 : blk[b].ang, ca = Math.cos(ang), sa = Math.sin(ang);
+    const lx = c[0] * ca - c[1] * sa, ly = c[0] * sa + c[1] * ca; blkLocal[i*3] = lx; blkLocal[i*3+1] = ly; blkLocal[i*3+2] = c[2]; const S = blkSlot(b); return [S[0] + lx, S[1] + ly, S[2] + c[2]]; }
+  if (r === 10) { if (u2[i] < 0.12) { const c = cubePt(0.62); return [KEYC[0] + c[0], KEYC[1] + c[1], c[2]]; } return strandAt(u1[i], i % 2); }
+  if (r === 11) { const a = u1[i] * TAU, rr = Math.sqrt(u2[i]) * (u2[i] > 0.75 ? 1 : 0.92); return [3.6 * rr * Math.cos(a), ABASE - 0.25 + gauss() * 0.03, 1.3 * rr * Math.sin(a)]; }
+  if (r <= 17) { const a = agentOf4(i), H = AHOME[a], [x, y] = logoPt(a, Math.floor(i / 80) * 6 + r - 12); return [H[0] + x * 0.45, H[1] + y * 0.45, H[2]]; }
+  if (r === 18) return KEYC;
+  const a = agentOf4(i), H = AHOME[a], ang = u1[i] * TAU; return [H[0] + 0.5 * Math.cos(ang), H[1] - 0.05 + 0.1 * Math.sin(ang), H[2] + 0.22 * Math.sin(ang)];
+}, (i, t, local) => {
+  const r = r20(i);
+  if (r <= 9) {
+    const b = blockOf(i), st = blockState(b, local);
+    if (st.show <= 0) return [GOLD, 0];
+    if (b === KEY) return [st.gold > 0 ? GOLD : HOT, (0.7 + 0.3 * st.gold) * st.show + 0.3 * st.gold * (0.5 + 0.5 * Math.sin(t * 4))];
+    const sec = builderOf(b), base = provColour(sec, i), done = seg(local, 0.74, 0.76), wave = done * 0.25 * Math.sin(blk[b].s * 12 - t * 3);
+    if (st.red) return [RED, 1];
+    const c = [0, 1, 2].map(k => base[k] + (GOLD[k] - base[k]) * st.gold);
+    return [c, ((st.fly < 1 ? 0.95 : 0.7 + 0.2 * st.gold) + wave) * st.show * (1 - st.fall)];
+  }
+  if (r === 10) { const s0 = u1[i], d = Math.min(s0, 1 - s0), bt = u2[i] < 0.12 ? 0.7 : 0.06 + d * 1.08; return [WALL, 0.3 * (1 - seg(local, bt, bt + 0.03)) * (0.7 + 0.3 * Math.sin(t * 3 + s0 * 20))]; }
+  if (r === 11) return [DUST, 0.22];
+  if (r <= 17) { const a = agentOf4(i), busy = SCHED[a].some(T => local >= T[0] && local <= T[1]) || local > 0.66; return [provColour(a, Math.floor(i / 80) * 6 + r - 12), busy ? 0.95 : 0.55]; }
+  if (r === 18) { const sec = hoopSec(i), rv = REVIEWER[sec], T = SCHED[rv].find(T => T[2] === 'review' && T[3] === sec); const on = T && local >= T[0] && local <= T[1] ? Math.min(1, seg(local, T[0], T[0] + 0.02) * (1 - seg(local, T[1] - 0.02, T[1]))) : 0; return [provColour(rv, i), 0.85 * on]; }
+  return [MACHINE[AMACH[agentOf4(i)]], 0.35];
+}, { centre: 0, yaw: t => reduce ? 0.35 : 0.45 * Math.sin(t * 0.18), pitch: 0.12, scale: phone() ? 1.5 : 1.0, dy: phone() ? -2.0 : -0.35, move: (i, t, local) => {
+  const r = r20(i);
+  if (r <= 9) {
+    const b = blockOf(i), st = blockState(b, local), S = blkSlot(b), q = i * 3;
+    let p = [S[0] + blkLocal[q], S[1] + blkLocal[q+1], S[2] + blkLocal[q+2]];
+    if (b === KEY) { const from = [KEYC[0], KEYC[1] + 1.6, 0], e = ease(st.fly); return [from[0] + (p[0] - from[0]) * e, from[1] + (p[1] - from[1]) * e, p[2]]; }
+    if (st.fall > 0) { const e = st.fall; return [p[0] + (u1[i] - 0.5) * 1.5 * e, p[1] - 3.2 * e * e - u2[i] * 0.6 * e, p[2] + (u2[i] - 0.5) * 1.2 * e]; }
+    if (st.fly < 1) { const A = agentAt(builderOf(b), local, t), e = ease(st.fly), lift = Math.sin(Math.PI * e) * 0.8; return [A[0] + (p[0] - A[0]) * e + blkLocal[q] * (1 - e), A[1] + (p[1] - A[1]) * e + lift, A[2] + (p[2] - A[2]) * e]; }
+    return p;
+  }
+  if (r >= 12 && r <= 17) { const a = agentOf4(i), A = agentAt(a, local, t), H = AHOME[a], q = i * 3, P = L.monument.pos; return [A[0] + P[q] - H[0], A[1] + P[q+1] - H[1], A[2] + P[q+2] - H[2]]; }
+  if (r === 19) { const a = agentOf4(i), A = agentAt(a, local, t), H = AHOME[a], q = i * 3, P = L.monument.pos, spin = t * 0.8, x = P[q] - H[0], z = P[q+2] - H[2]; return [A[0] + x * Math.cos(spin) - z * Math.sin(spin), A[1] + P[q+1] - H[1] - 0.45, A[2] + x * Math.sin(spin) + z * Math.cos(spin)]; }
+  if (r === 18) {
+    // The review hoop: a ring round the arch that climbs just behind the build front.
+    const sec = hoopSec(i), F = archFrame(secS(sec, frontD(sec, local, 0.06))), ang = u1[i] * TAU, rad = 0.78 + 0.04 * Math.sin(ang * 6 + t * 4);
+    return [F.p[0] + F.n[0] * Math.cos(ang) * rad, F.p[1] + F.n[1] * Math.cos(ang) * rad, Math.sin(ang) * rad];
+  }
+  return null;
+} });
+// The audit log: one line per section as it passes (or fails) review.
+const LOG = [
+  [0.41, 'Approved', 'base · cross-reviewed by Grok and Codex', '#9dcd6a'],
+  [0.585, 'Changes requested', 'crown · 1 block off-plan, then fixed', '#f28c4f'],
+  [0.75, 'Done', 'keystone · goal met', '#e8ba5a'],
+];
 
-  <script>
-    /* ===================== config ===================== */
-    const INVITE_OPENS_AT = '2026-10-11T09:00:00+05:30'; // Sat 11 Oct 2026, 09:00 IST
-    const INVITE_EMAIL = 'hello@brolabs.ai';
-    const DISCORD_URL = 'https://discord.gg/srxgzN499';
-    const MAIL_SUBJECT = 'Ninjy invite request';
-    const MAIL_BODY = [
-      'Hi,',
-      '',
-      "I'd like an invite to Ninjy.",
-      '',
-      "What I'm looking for / building:",
-      '',
-      '',
-      'Machines I would run agents on (laptop / desktop / server):',
-      '',
-      '',
-      'Agent harness I use (Claude Code / Cursor / other):',
-      '',
-    ].join('\n');
+// ---------- frames ----------
+const POSE = [
+  () => ['silos', 'silos', 0],
+  () => ['linked', 'linked', 0],
+  () => ['globe', 'globe', 0],
+  () => ['monument', 'monument', 0],
+  () => ['logo', 'logo', 0],
+];
 
-    /* ===================== countdown ===================== */
-    const target = new Date(INVITE_OPENS_AT).getTime();
-    const $ = id => document.getElementById(id);
-    const pad = n => String(n).padStart(2, '0');
-    const btn = $('invite-btn');
+// Labels: [text, x, y, z, colour, from, to] in layout coordinates.
+const LABELS = [
+  [],
+  [],
+  [['you: use pnpm', GNODES[0][0], GNODES[0][1] + 0.5, GNODES[0][2], '#efefef', 0, 1]],
+  [...LOG.map(([from, word, text, color], k) => [text, 0, k, 0, color, from, phone() ? (LOG[k + 1] ? LOG[k + 1][0] : 1) : 1, 'log', word])],
+  [],
+];
 
-    $('when-text').textContent = new Date(target).toLocaleString(undefined, {
-      weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
-    });
-    $('yr').textContent = new Date().getFullYear();
-    $('discord-nav').href = $('discord-foot').href = DISCORD_URL;
+// ---------- scene ----------
+const disc = (() => { const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d'); const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.5, 'rgba(255,255,255,1)'); gr.addColorStop(0.72, 'rgba(255,255,255,.3)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
+const pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+const pts = new THREE.Points(geo, new THREE.PointsMaterial({ size: phone() ? 0.125 : 0.085, map: disc, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+scene.add(pts);
+const SPARKS = 4, spPos = new Float32Array(SPARKS * 3), spCol = new Float32Array(SPARKS * 3);
+const spGeo = new THREE.BufferGeometry();
+spGeo.setAttribute('position', new THREE.BufferAttribute(spPos, 3));
+spGeo.setAttribute('color', new THREE.BufferAttribute(spCol, 3));
+const spark = new THREE.Points(spGeo, new THREE.PointsMaterial({ size: 0.36, map: disc, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+scene.add(spark);
 
-    const mailHref = `mailto:${INVITE_EMAIL}?subject=${encodeURIComponent(MAIL_SUBJECT)}&body=${encodeURIComponent(MAIL_BODY)}`;
+const frames = [...document.querySelectorAll('.frame')], copies = frames.map(f => f.querySelector('.copy'));
+// Scroll choreography, in screen heights: each frame holds (its text in place, its beats playing), then a
+// transition moves its text up and out while the next text rises in. The dots rearrange into the next picture
+// as the old text rises, settling as the new text lands.
+const HOLD = [0.8, 0.7, 0.7, 2.2, 0.6], TRANS = 0.9, TEXT_AT = 0.69;
+// On phones the first frame's copy (with the invite form) sits higher so picture and headline both fit above the fold.
+const textAt = i => phone() && i === 0 ? 0.5 : TEXT_AT;
+function sizeFrames() { frames.forEach((e, i) => { e.style.height = ((HOLD[i] + (i < frames.length - 1 ? TRANS : 1)) * innerHeight) + 'px'; }); }
+sizeFrames(); addEventListener('resize', sizeFrames);
+function where() {
+  const sv = scrollY / innerHeight; let start = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const holdEnd = start + HOLD[i];
+    if (sv < holdEnd || i === frames.length - 1) return { f: i, local: seg(sv, start, holdEnd), blend: 0 };
+    if (sv < holdEnd + TRANS) return { f: i, local: 1, blend: (sv - holdEnd) / TRANS };
+    start = holdEnd + TRANS;
+  }
+  return { f: 0, local: 0, blend: 0 };
+}
+// Text positions: the current frame's text rises from TEXT_AT to the top as blend goes 0 → 1; the next rises from the bottom to TEXT_AT.
+// How far the static content after the story (the fit check, then the footer) has scrolled into view, in px.
+const tail = document.querySelector('.fit'), nav = document.querySelector('.nav');
+let tailTop = 0;
+const measureTail = () => { tailTop = tail.getBoundingClientRect().top + scrollY; };
+measureTail(); addEventListener('resize', measureTail); addEventListener('load', measureTail);
+const tailIn = () => Math.max(0, scrollY + innerHeight - tailTop);
+// Only touch a style when its value changes.
+const setStyle = (el, key, val) => { if (el['_' + key] !== val) { el['_' + key] = val; el.style[key] = val; } };
+function placeCopies(f, blend) {
+  const footIn = tailIn();
+  nav.classList.toggle('solid', footIn > 0);
+  copies.forEach((c, i) => {
+    let y = 1.05, o = 0;
+    if (i === f) { y = textAt(f) * (1 - blend); o = seg(y, 0.2, 0.45); }
+    else if (i === f + 1) { y = 1.0 - blend * (1 - textAt(i)); o = seg(blend, 0.35, 0.9); }
+    // Past the story, the last copy slides up and fades before it can reach the header.
+    if (i === f) o *= 1 - seg(footIn, 0, innerHeight * 0.35);
+    setStyle(c, 'transform', 'translate3d(-50%,' + (y * innerHeight - (i === f ? footIn : 0)).toFixed(1) + 'px,0)');
+    setStyle(c, 'opacity', o.toFixed(3));
+    setStyle(c, 'pointerEvents', o > 0.5 ? 'auto' : 'none');
+    if (c._hidden !== (o < 0.5)) { c._hidden = o < 0.5; c.setAttribute('aria-hidden', String(c._hidden)); }
+  });
+}
 
-    function openInvites() {
-      document.body.classList.add('open');
-      btn.removeAttribute('aria-disabled');
-      btn.href = mailHref;
-      $('invite-hint').innerHTML = `Opens your mail client. Or write to <a href="${mailHref}">${INVITE_EMAIL}</a> with what you're looking for.`;
+const tagsEl = document.getElementById('tags'), tagPool = [];
+const tag = (k) => { while (tagPool.length <= k) { const s = document.createElement('span'); s.className = 'tag'; tagsEl.appendChild(s); tagPool.push(s); } return tagPool[k]; };
+
+function resize() {
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.position.z = phone() ? 20 : 14;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+let mx = 0, my = 0, navSafe = 0;
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const measureNav = () => { navSafe = document.querySelector('.nav').getBoundingClientRect().bottom + 18; };
+addEventListener('resize', measureNav); measureNav();
+addEventListener('pointermove', e => { mx = e.clientX / innerWidth - 0.5; my = e.clientY / innerHeight - 0.5; });
+
+// Turn the layout (yaw around its centre, then pitch), then centre it in the top 70% of the screen.
+const out = [0, 0, 0];
+function xform(Lk, x, y, z, t) {
+  if (Lk.xt !== t || Lk.xp !== isPhone) {
+    const a = Lk.yaw(t); Lk.xt = t; Lk.xp = isPhone; Lk.ca = Math.cos(a); Lk.sa = Math.sin(a);
+    Lk.cp = Math.cos(Lk.pitch); Lk.sp = Math.sin(Lk.pitch); Lk.ks = (isPhone ? 0.6 : 0.92) * Lk.scale; Lk.lift = isPhone ? 2.9 : 1.75;
+  }
+  const ca = Lk.ca, sa = Lk.sa, ks = Lk.ks;
+  let dx = x - Lk.centre, z1 = -dx * sa + z * ca; dx = dx * ca + z * sa;
+  if (Lk.pitch) { const y1 = y * Lk.cp - z1 * Lk.sp; z1 = y * Lk.sp + z1 * Lk.cp; y = y1; }
+  out[0] = dx * ks; out[1] = (y + Lk.dy) * ks + Lk.lift; out[2] = z1 * ks;
+  return out;
+}
+
+const v = new THREE.Vector3();
+// Glow colours per frame (three lights).
+const GLOW = [
+  ['#e8ba5a', '#36c6b7', '#9dcd6a'],
+  ['#efefef', '#e8ba5a', '#36c6b7'],
+  ['#ff8a4c', '#efefef', '#7cceff'],
+  ['#ff8a4c', '#e8ba5a', '#7cceff'],
+  ['#efefef', '#e8ba5a', '#36c6b7'],
+].map(c => c.map(hex));
+const glowEl = document.getElementById('glow'), gx = glowEl.getContext('2d');
+// The glow canvas has one pixel per GDS css px (more on wide screens) and is scaled up by the browser; the lights are
+// blurred in that small space, so the picture matches a CSS blur without re-rasterising a blur filter every frame.
+let GDS = 6;
+const canvas2d = (w, h, read) => { const c = document.createElement('canvas'); c.width = Math.max(1, w); c.height = Math.max(1, h); return [c, c.getContext('2d', read ? { willReadFrequently: true } : undefined)]; };
+// Gaussian blur of an alpha channel: three box passes each way.
+let blurTmp = new Float32Array(0);
+function blurAlpha(a, w, h, sigma) {
+  const r = Math.max(1, Math.round(Math.sqrt(sigma * sigma + 0.25) - 0.5)), inv = 1 / (2 * r + 1);
+  if (blurTmp.length < a.length) blurTmp = new Float32Array(a.length);
+  const b = blurTmp;
+  for (let pass = 0; pass < 3; pass++) {
+    for (let y = 0; y < h; y++) { const o = y * w; let acc = 0;
+      for (let x = -r; x <= r; x++) acc += a[o + Math.min(w - 1, Math.max(0, x))];
+      for (let x = 0; x < w; x++) { b[o + x] = acc * inv; acc += a[o + Math.min(w - 1, x + r + 1)] - a[o + Math.max(0, x - r)]; } }
+    for (let x = 0; x < w; x++) { let acc = 0;
+      for (let y = -r; y <= r; y++) acc += b[Math.min(h - 1, Math.max(0, y)) * w + x];
+      for (let y = 0; y < h; y++) { a[y * w + x] = acc * inv; acc += b[Math.min(h - 1, y + r + 1) * w + x] - b[Math.max(0, y - r) * w + x]; } }
+  }
+}
+// A rounded box with elliptical corners (CSS border-radius as fractions: tl tr br bl / tl tr br bl), blurred by sigma css px,
+// as a white mask with padding round it. Returns [canvas, pad in sprite px].
+function blurredBox(sp, w, h, R, sigma) {
+  const pad = Math.ceil(3 * sigma / GDS), bw = w / GDS, bh = h / GDS, W = Math.ceil(bw) + 2 * pad, H = Math.ceil(bh) + 2 * pad;
+  if (sp.c.width !== W || sp.c.height !== H) { sp.c.width = W; sp.c.height = H; sp.m.width = W; sp.m.height = H; sp.a = new Float32Array(W * H); sp.img = sp.mx.createImageData(W, H); }
+  const g = sp.x, rx = R.slice(0, 4).map(v => v * bw), ry = R.slice(4).map(v => v * bh), x0 = pad, y0 = pad;
+  g.clearRect(0, 0, W, H); g.fillStyle = '#fff'; g.beginPath();
+  g.moveTo(x0 + rx[0], y0);
+  g.lineTo(x0 + bw - rx[1], y0); g.ellipse(x0 + bw - rx[1], y0 + ry[1], rx[1], ry[1], 0, -Math.PI / 2, 0);
+  g.lineTo(x0 + bw, y0 + bh - ry[2]); g.ellipse(x0 + bw - rx[2], y0 + bh - ry[2], rx[2], ry[2], 0, 0, Math.PI / 2);
+  g.lineTo(x0 + rx[3], y0 + bh); g.ellipse(x0 + rx[3], y0 + bh - ry[3], rx[3], ry[3], 0, Math.PI / 2, Math.PI);
+  g.lineTo(x0, y0 + ry[0]); g.ellipse(x0 + rx[0], y0 + ry[0], rx[0], ry[0], 0, Math.PI, Math.PI * 1.5);
+  g.fill();
+  const src = g.getImageData(0, 0, W, H).data, a = sp.a, d = sp.img.data;
+  for (let i = 0; i < a.length; i++) a[i] = src[i * 4 + 3];
+  blurAlpha(a, W, H, sigma / GDS);
+  for (let i = 0; i < a.length; i++) { d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = 255; d[i * 4 + 3] = a[i]; }
+  sp.mx.putImageData(sp.img, 0, 0);
+  return pad;
+}
+const newSprite = () => { const [c, x] = canvas2d(1, 1, true), [m, mx] = canvas2d(1, 1, true), [tc, tx] = canvas2d(1, 1); return { c, x, m, mx, tc, tx, a: null, img: null, key: '' }; };
+// Colour a mask: the tint canvas holds the mask filled with one colour (or a horizontal gradient for the band).
+function tint(sp, fill) { const { m, tc, tx } = sp; if (tc.width !== m.width || tc.height !== m.height) { tc.width = m.width; tc.height = m.height; }
+  tx.globalCompositeOperation = 'copy'; tx.drawImage(m, 0, 0); tx.globalCompositeOperation = 'source-in'; tx.fillStyle = fill(tx, m.width); tx.fillRect(0, 0, m.width, m.height); return tc; }
+// The lights' own motion, as the CSS used to animate it: shape (border-radius and scale) and sway (offset and tilt),
+// ease-in-out between keyframes, alternating, with each light on its own durations and offsets.
+const easeIO = x => { const B = (a, b, s) => 3 * a * s * (1 - s) * (1 - s) + 3 * b * s * s * (1 - s) + s * s * s; let s = x;
+  for (let i = 0; i < 6; i++) { const d = 3 * 0.42 * (1 - s) * (1 - s) + 6 * 0.16 * s * (1 - s) + 3 * 0.42 * s * s; s = Math.min(1, Math.max(0, s - (B(0.42, 0.58, s) - x) / d)); } return B(0, 1, s); };
+const keyframes = (at, vals, t, dur, delay) => {
+  let p = (t - delay) / dur, i = Math.floor(p), f = p - i; if (i % 2) f = 1 - f;
+  let k = 0; while (k < at.length - 2 && f > at[k + 1]) k++;
+  const e = easeIO((f - at[k]) / (at[k + 1] - at[k])); return vals[k].map((v, j) => v + (vals[k + 1][j] - v) * e);
+};
+const MORPH_AT = [0, 0.33, 0.66, 1], MORPH = [
+  [42, 58, 63, 37, 41, 44, 56, 59, 1, 1], [70, 30, 30, 70, 60, 65, 35, 40, 1.18, 0.8], [30, 70, 60, 40, 30, 45, 55, 70, 0.85, 1.3], [60, 40, 25, 75, 70, 30, 70, 30, 1.1, 1.1]];
+const SWAY_AT = [0, 0.5, 1], SWAY = [[0, 0, -6], [5, -7, 4], [-5, -2, -2]];
+const LIGHT_T = [[7, 9, 0, 0], [9, 11, -4, -9], [8, 13, -8, -20]]; // morph and sway durations, then their start offsets (s)
+const lights = [newSprite(), newSprite(), newSprite()], band = newSprite();
+const glowState = { spot: [], order: [0, 1, 2], gs: 46, colours: ['', '', ''], gi: 0.6 };
+function sizeGlow() { GDS = innerWidth > 1000 ? 8 : 6; lights.forEach(l => { l.c.width = 1; }); glowEl.width = Math.ceil(innerWidth / GDS); glowEl.height = Math.ceil(innerHeight / GDS); band.key = ''; }
+sizeGlow(); addEventListener('resize', sizeGlow);
+function drawGlow(t) {
+  const W = innerWidth, H = innerHeight, S = glowState;
+  setStyle(glowEl, 'opacity', S.gi.toFixed(3));
+  gx.setTransform(1, 0, 0, 1, 0, 0); gx.clearRect(0, 0, glowEl.width, glowEl.height);
+  if (S.gi <= 0.002) return;
+  // The horizon band: a wide box with a rounded top, below the bottom edge, blurred, in the three colours.
+  const bw = W * 1.1, bh = H * 0.34;
+  if (band.key !== W + 'x' + H) { band.key = W + 'x' + H; band.pad = blurredBox(band, bw, bh, [0.5, 0.5, 0, 0, 0.5, 0.5, 0, 0], 60); }
+  const bandC = tint(band, (x, w) => { const g = x.createLinearGradient(band.pad, 0, w - band.pad, 0); g.addColorStop(0, S.colours[0]); g.addColorStop(0.5, S.colours[1]); g.addColorStop(1, S.colours[2]); return g; });
+  gx.globalAlpha = 0.6; gx.setTransform(1 / GDS, 0, 0, 1 / GDS, 0, 0);
+  gx.drawImage(bandC, -W * 0.05 - band.pad * GDS, H * 0.78 - band.pad * GDS, bandC.width * GDS, bandC.height * GDS);
+  gx.globalAlpha = 1;
+  // The three lights, each 62vw by gs vmin, turning and stretching about a point 80% of the way down.
+  const lw = W * 0.62, lh = S.gs / 100 * Math.min(W, H);
+  for (let k = 0; k < 3; k++) {
+    const j = S.order.indexOf(k), sp = S.spot[j]; if (!sp) continue;
+    const [md, sd, mo, so] = LIGHT_T[k], m = keyframes(MORPH_AT, MORPH, t, md, mo), sw = keyframes(SWAY_AT, SWAY, t, sd, so), L = lights[k];
+    L.pad = blurredBox(L, lw, lh, m.slice(0, 8).map(v => v / 100), 46);
+    const c = tint(L, () => S.colours[k]);
+    gx.setTransform(1 / GDS, 0, 0, 1 / GDS, 0, 0);
+    gx.translate(sp[0] + sw[0] / 100 * W, sp[1] + lh * 0.3 + sw[1] / 100 * H);
+    gx.rotate(sw[2] * Math.PI / 180);
+    gx.scale(m[8] * sp[2], m[9] * Math.max(0.6, sp[3]));
+    gx.translate(-lw / 2, -lh * 0.8);
+    gx.drawImage(c, -L.pad * GDS, -L.pad * GDS, c.width * GDS, c.height * GDS);
+  }
+}
+// Where the three lights sit in each frame, in that frame's layout coordinates, and how big they are.
+const mid3 = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+const GLOW_AT = [
+  { at: [SILO[0], SILO[2], SILO[1]], size: 46 },
+  { at: [ringFrame(0, 0, 0, 0), mid3(ringFrame(0, 0, 0, 0), ringFrame(1, 0, 0, 0)), ringFrame(1, 0, 0, 0)], size: 42 },
+  { at: [[-1.6, 1.0, 0], [0, 0, 0], [1.6, -1.0, 0]], size: 40 },
+  { at: [archP(0.1), KEYC, archP(0.9)], size: 36 },
+  { at: [[(-RING_R / 2) * 1.12 + 1.4 - 1.6, 0.35 * 1.12 + 0.8, 0], [1.4, -1.6, 0], [(RING_R / 2) * 1.12 + 1.4 + 1.6, -0.35 * 1.12 + 0.6, 0]], size: 34 },
+];
+const glowScreen = (f, key, k, t) => { const [x, y, z] = GLOW_AT[f].at[k], q = xform(L[key], x, y, z, t); v.set(q[0], q[1], q[2]).applyEuler(pts.rotation).add(pts.position).project(camera); return [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * innerHeight]; };
+const GS = { t: 0, y: 0, v: 0, s: 0 }; // spring that follows the rising copy
+function setGlow(f, g, blend, local, t, keyF, keyG) {
+  const e = ease(blend);
+  const gs = GLOW_AT[f].size + (GLOW_AT[g].size - GLOW_AT[f].size) * e, px = gs / 100 * Math.min(innerWidth, innerHeight);
+  glowState.gs = gs;
+  // The lights stay along the bottom edge and never sit under the picture: each slides sideways to line up with
+  // its part of the picture (left, middle, right), spread out so they never stack.
+  const P = [0, 1, 2].map(k => { const A = glowScreen(f, keyF, k, t), B = glowScreen(g, keyG, k, t); return [A[0] + (B[0] - A[0]) * e, A[1] + (B[1] - A[1]) * e]; });
+  const order = [0, 1, 2].sort((a, b) => P[a][0] - P[b][0]), W = innerWidth, y = innerHeight + px * 0.42;
+  // Anchored at the left edge, centre and right edge so the band always covers the corners; each drifts a little toward its part of the picture.
+  const drift = (base, x) => (base + Math.max(-0.08, Math.min(0.08, x / W - base))) * W;
+  const xs = [drift(0.1, P[order[0]][0]), drift(0.5, P[order[1]][0]), drift(0.9, P[order[2]][0])];
+  // The lights react to the copy rising out of them: as the next text lifts off, the centre light plumes up after it
+  // and the side lights lean in; a spring driven by the text's speed adds a stretch while it moves and a little
+  // wobble when it lands.
+  const H = innerHeight, textY = (1 - blend * (1 - textAt(g))) * H, plume = reduce ? 0 : Math.sin(Math.PI * Math.min(1, blend * 1.15));
+  const now = performance.now(), dt = Math.min(0.05, (now - GS.t) / 1000 || 0.016); GS.t = now;
+  const speed = reduce ? 0 : Math.max(-1.2, Math.min(1.2, (GS.y - textY) / H / dt)); GS.y = textY;
+  GS.v += (speed - GS.s) * 140 * dt - GS.v * 9 * dt; GS.s += GS.v * dt;
+  const kick = Math.max(-0.25, Math.min(0.25, GS.s * 0.35));
+  const spot = xs.map((x, j) => j === 1
+    ? [x + (W / 2 - x) * plume * 0.6, y - plume * (y - textY) * 0.22 - kick * H * 0.064, 1 - plume * 0.2 - Math.abs(kick) * 0.08, 1 + plume * 0.4 + kick * 0.8]
+    : [x + (W / 2 - x) * plume * 0.18, y - plume * H * 0.08 - kick * H * 0.04, 1 + Math.abs(kick) * 0.12, 1 + plume * 0.28 + kick * 0.4]);
+  glowState.spot = spot; glowState.order = order;
+  const burst = reduce ? 0 : Math.sin(Math.PI * blend);
+  for (let k = 0; k < 3; k++) {
+    const a = GLOW[f][k], b = GLOW[g][k], c = [0, 1, 2].map(j => Math.round((a[j] + (b[j] - a[j]) * blend) * 255));
+    glowState.colours[k] = `rgba(${c[0]},${c[1]},${c[2]},${(0.4 + 0.24 * burst).toFixed(3)})`;
+  }
+  // The glow fades away as the page moves past the story.
+  const gi = (0.62 + 0.38 * burst) * (1 - Math.min(1, tailIn() / innerHeight));
+  glowState.gi = gi;
+  drawGlow(t);
+}
+
+const t0 = performance.now(), wts = new Float32Array(4);
+function frame() {
+  const t = reduce ? 4 : (performance.now() - t0) / 1000;
+  const { f, local, blend } = where();
+  // Once the page past the story covers the screen, nothing behind it needs drawing.
+  if (tailIn() >= innerHeight) { placeCopies(f, blend); setStyle(glowEl, 'opacity', '0'); if (!reduce) requestAnimationFrame(frame); return; }
+  const g = Math.min(f + 1, POSE.length - 1);
+  const [a1, b1, w1] = POSE[f](local), [a2, b2, w2] = POSE[g](0);
+  const keys = [a1, b1, a2, b2];
+  for (let i = 0; i < N; i++) {
+    const p = i * 3; let x = 0, y = 0, z = 0, r = 0, gg = 0, b = 0;
+    // Each dot leaves on its own beat: out in the first half, back into the next drawing in the second.
+    const bi = reduce ? (blend > 0.5 ? 1 : 0) : seg(blend, delay[i] * 0.3, 0.7 + delay[i] * 0.3);
+    const swap = ease(bi), drift = reduce ? 0 : Math.sin(Math.PI * swap);
+    wts[0] = (1 - w1) * (1 - swap); wts[1] = w1 * (1 - swap); wts[2] = (1 - w2) * swap; wts[3] = w2 * swap;
+    for (let k = 0; k < 4; k++) {
+      const w = wts[k]; if (w < 1e-4) continue;
+      const Lk = L[keys[k]];
+      const mv = Lk.move && Lk.move(i, t, k < 2 ? local : 0);
+      const q = mv ? xform(Lk, mv[0], mv[1], mv[2], t) : xform(Lk, Lk.pos[p], Lk.pos[p+1], Lk.pos[p+2], t);
+      x += q[0] * w; y += q[1] * w; z += q[2] * w;
+      const [c, kk] = Lk.shade(i, t, k < 2 ? local : 0), kb = Math.min(1, kk * 1.25);
+      r += c[0] * kb * w; gg += c[1] * kb * w; b += c[2] * kb * w;
     }
+    // On the way, each dot curves gently off the straight line, so the picture flows into the next one.
+    if (drift > 0) { x += ex[p] * drift; y += ex[p+1] * drift; z += ex[p+2] * drift; }
+    // A gentle hover, like drones holding formation.
+    if (!reduce) y += Math.sin(t * 1.3 + u1[i] * 40) * 0.012;
+    pos[p] = x; pos[p+1] = y; pos[p+2] = z;
+    col[p] = r; col[p+1] = gg; col[p+2] = b;
+  }
+  geo.attributes.position.needsUpdate = true;
+  geo.attributes.color.needsUpdate = true;
 
-    function setNum(id, v) {
-      const el = $(id);
-      if (el.textContent === v) return;
-      el.classList.add('flip');
-      setTimeout(() => { el.textContent = v; el.classList.remove('flip'); }, 120);
+  // Sparks: your correction, agents crossing machines, tickets, a request from the phone.
+  const loop = reduce ? 0.4 : (t * 0.3) % 1, S = [];
+  if (f === 1) for (let k = 0; k < 2; k++) { const a = (loop + k * 0.5) * TAU; S.push([...ringFrame(k, LR * Math.cos(a), LR * Math.sin(a), 0), k === 0 ? INK : GOLD, 'linked']); }
+  for (let k = 0; k < SPARKS; k++) {
+    const s = S[k];
+    if (!s) { spCol[k*3] = spCol[k*3+1] = spCol[k*3+2] = 0; continue; }
+    const q = xform(L[s[4]], s[0], s[1], s[2], t), fade = 1 - blend;
+    spPos[k*3] = q[0]; spPos[k*3+1] = q[1]; spPos[k*3+2] = q[2] + 0.2;
+    spCol[k*3] = s[3][0] * fade; spCol[k*3+1] = s[3][1] * fade; spCol[k*3+2] = s[3][2] * fade;
+  }
+  spGeo.attributes.position.needsUpdate = true; spGeo.attributes.color.needsUpdate = true;
+
+  // Depth: the pointer tilts the scene a little and, on the first frame, scrolling eases the camera in.
+  if (!reduce) {
+    pts.rotation.y += (mx * 0.2 - pts.rotation.y) * 0.05;
+    pts.rotation.x += (my * 0.12 - pts.rotation.x) * 0.05;
+    pts.position.z += ((f === 0 ? local * 0.9 * (1 - blend) : 0) - pts.position.z) * 0.1;
+  }
+  spark.position.copy(pts.position);
+  spark.rotation.copy(pts.rotation);
+
+  let used = 0;
+  for (const [text, lx, ly, lz, color, from, to, kind, extra] of LABELS[f]) {
+    const el = tag(used++), on = local >= from && local <= to;
+    if (kind === 'log') {
+      // An audit row: the status word in its colour, then what happened.
+      if (el.dataset.key !== text) { el.dataset.key = text; el.innerHTML = '<b style="color:' + color + '">' + esc(extra) + '</b>' + esc(text); }
+    } else if (el.textContent !== text || el.dataset.key) { el.dataset.key = ''; el.textContent = text; }
+    setStyle(el, 'color', kind === 'log' ? '' : color); setStyle(el, 'borderColor', kind === 'log' ? '' : color + '55');
+    setStyle(el, 'opacity', on ? Math.max(0, 1 - blend * 2).toFixed(3) : '0');
+    if (el._log !== (kind === 'log')) { el._log = kind === 'log'; el.classList.toggle('log', el._log); }
+    let x, y;
+    if (kind === 'log') { x = phone() ? 0.5 * innerWidth : innerWidth - Math.max(innerWidth * 0.05, 16); y = Math.max(navSafe, (phone() ? 0.1 : 0.24) * innerHeight + (phone() ? 0 : ly) * 28); }
+    else {
+      const q = xform(L[a1], lx, ly, lz, t);
+      v.set(q[0], q[1], q[2]).applyEuler(pts.rotation).add(pts.position).project(camera);
+      // Keep clear of the header and its invite button.
+      x = (v.x + 1) / 2 * innerWidth; y = Math.max(navSafe, (1 - v.y) / 2 * innerHeight);
     }
+    setStyle(el, 'transform', 'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0) translate(' + (kind === 'log' && !phone() ? '-100%' : '-50%') + ',-50%)');
+  }
+  for (let k = used; k < tagPool.length; k++) setStyle(tagPool[k], 'opacity', '0');
 
-    function tick() {
-      const diff = target - Date.now();
-      if (diff <= 0) { openInvites(); return; }
-      const s = Math.floor(diff / 1000);
-      setNum('d', pad(Math.floor(s / 86400)));
-      setNum('h', pad(Math.floor(s / 3600) % 24));
-      setNum('m', pad(Math.floor(s / 60) % 60));
-      setNum('s', pad(s % 60));
-      // Aim 20 ms PAST the next decrement of `s`, never exactly AT it. `diff % 1000`
-      // is the time until `s` changes; a tick landing on that instant still reads
-      // the pre-decrement value, so setNum() no-ops and the digit holds for 2 s and
-      // then skips one. The old epoch-aligned delay aimed exactly at that knife edge.
-      // Deriving the delay from diff also keeps this correct for an INVITE_OPENS_AT
-      // that is not a whole second, which the old form only ever was by accident.
-      setTimeout(tick, (diff % 1000) + 20);
-    }
-    tick();
+  placeCopies(f, blend);
+  setGlow(f, g, blend, local, t, a1, a2);
+  renderer.render(scene, camera);
+  if (!reduce) requestAnimationFrame(frame);
+}
+frame();
+if (reduce) addEventListener('scroll', () => requestAnimationFrame(frame), { passive: true });
+}
+}
 
-    /* ===================== screenshots with overtime transitions ===================== */
-    document.querySelectorAll('[data-src]').forEach((container, containerIdx) => {
-      const raw = container.dataset.src || '';
-      const urls = raw.split(',').map(s => s.trim()).filter(Boolean);
-      if (!urls.length) return;
-
-      const imgs = [];
-      let currentIdx = 0;
-      let timer = null;
-
-      let dotsContainer = null;
-      const dots = [];
-      if (urls.length > 1) {
-        dotsContainer = document.createElement('div');
-        dotsContainer.className = 'slide-dots';
-        urls.forEach((_, i) => {
-          const dot = document.createElement('span');
-          dot.className = 'slide-dot' + (i === 0 ? ' active' : '');
-          dot.addEventListener('click', (e) => {
-            e.stopPropagation();
-            goTo(i);
-            resetTimer();
-          });
-          dotsContainer.appendChild(dot);
-          dots.push(dot);
-        });
-      }
-
-      function goTo(nextIdx) {
-        if (nextIdx === currentIdx || !imgs[nextIdx]) return;
-        imgs[currentIdx].classList.remove('active');
-        imgs[nextIdx].classList.add('active');
-        if (dots[currentIdx]) dots[currentIdx].classList.remove('active');
-        if (dots[nextIdx]) dots[nextIdx].classList.add('active');
-        currentIdx = nextIdx;
-      }
-
-      function step() {
-        const nextIdx = (currentIdx + 1) % urls.length;
-        goTo(nextIdx);
-      }
-
-      function resetTimer() {
-        if (timer) clearInterval(timer);
-        if (urls.length > 1 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-          timer = setInterval(step, 4000);
-        }
-      }
-
-      // Click/tap advances one image, mirroring what the dots above already do.
-      // Bound on `container` itself, so the dots' own e.stopPropagation() keeps a
-      // dot click from also advancing here. Only multi-image containers bind at
-      // all: single-image ones are inert by construction rather than by an early
-      // return, and they never get the `can-advance` cursor.
-      if (urls.length > 1) {
-        container.classList.add('can-advance');
-        container.addEventListener('click', () => {
-          step();
-          resetTimer();
-        });
-      }
-
-      let firstLoaded = false;
-      function markLoaded() {
-        if (!firstLoaded) {
-          firstLoaded = true;
-          container.classList.add('loaded');
-          if (dotsContainer) container.appendChild(dotsContainer);
-          const initialOffset = (containerIdx * 700) % 2100;
-          setTimeout(resetTimer, initialOffset);
-        }
-      }
-
-      urls.forEach((url, i) => {
-        const img = new Image();
-        img.alt = '';
-        if (i === 0) img.classList.add('active');
-        img.onload = () => { if (i === 0) markLoaded(); };
-        img.onerror = () => { if (i === 0) markLoaded(); };
-        img.src = url;
-        if (img.complete && img.naturalWidth > 0 && i === 0) {
-          markLoaded();
-        }
-        container.appendChild(img);
-        imgs.push(img);
-      });
-      setTimeout(markLoaded, 800);
-    });
-
-    /* ===================== reveal on scroll ===================== */
-    const io = new IntersectionObserver(es => es.forEach(e => {
-      if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
-    }), { threshold: 0.12 });
-    document.querySelectorAll('.feature').forEach(f => {
-      f.querySelector('.shot').classList.add('reveal');
-      f.querySelector('.shot').style.transitionDelay = '160ms';
-    });
-    document.querySelectorAll('.reveal').forEach((el, i) => {
-      if (el.closest('.hero')) el.style.transitionDelay = i * 90 + 'ms';
-      io.observe(el);
-    });
-
-    /* ===================== vault flow: typed → sealed → relayed → decrypted on the far machine ===================== */
-    (() => {
-      const vb = $('fv-b'), vc = $('fv-c'), acts = $('fv-acts');
-      const nb = $('fn-b'), nc = $('fn-c'), h1 = $('fh-1'), h2 = $('fh-2');
-      const MSG = '"ship the auth fix"';
-      const hex = '0123456789abcdef';
-      const LEN = 26, PREFIX = 'vault:v1:';
-      const rnd = () => hex[Math.random() * 16 | 0];
-      let out = Array.from({ length: LEN }, rnd);
-
-      const settled = () => {
-        vb.textContent = PREFIX + out.join('');
-        vc.textContent = MSG; vc.classList.remove('pending');
-        acts.classList.add('on'); h1.classList.add('lit'); h2.classList.add('lit');
-        nb.classList.add('active'); nc.classList.add('active');
-      };
-      if (matchMedia('(prefers-reduced-motion: reduce)').matches) { settled(); return; }
-
-      const reset = () => {
-        vb.textContent = '·'.repeat(LEN);
-        vc.textContent = '·'.repeat(MSG.length); vc.classList.add('pending');
-        acts.classList.remove('on');
-        h1.classList.remove('lit'); h2.classList.remove('lit');
-        nb.classList.remove('active'); nc.classList.remove('active');
-      };
-      reset();
-
-      let phase = 'seal', head = 0;
-      setInterval(() => {
-        if (phase === 'seal') {
-          // wavefront: a few chars ahead of head churn, everything behind it is settled
-          h1.classList.add('lit'); nb.classList.add('active');
-          for (let k = head; k < Math.min(LEN, head + 4); k++) out[k] = rnd();
-          vb.textContent = PREFIX + out.slice(0, head + 4).join('') + '·'.repeat(Math.max(0, LEN - head - 4));
-          head++;
-          if (head > LEN) { phase = 'relay'; head = 0; setTimeout(() => { phase = 'open'; }, 620); }
-        } else if (phase === 'open') {
-          // the far machine decrypts: plaintext resolves left to right
-          h2.classList.add('lit'); nc.classList.add('active');
-          vc.classList.remove('pending');
-          vc.textContent = MSG.slice(0, head) + '·'.repeat(Math.max(0, MSG.length - head));
-          head++;
-          if (head > MSG.length) {
-            phase = 'hold'; acts.classList.add('on');
-            setTimeout(() => { reset(); head = 0; phase = 'seal'; }, 3200);
-          }
-        }
-      }, 55);
-    })();
-
-    /* ===================== frames: tilt toward the pointer (desktop only) ===================== */
-    if (matchMedia('(pointer: fine)').matches && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      document.querySelectorAll('.shot').forEach(shot => {
-        const frame = shot.querySelector('.frame');
-        shot.addEventListener('pointermove', e => {
-          const r = shot.getBoundingClientRect();
-          const x = (e.clientX - r.left) / r.width - .5, y = (e.clientY - r.top) / r.height - .5;
-          frame.style.setProperty('--ry', (x * 5).toFixed(2) + 'deg');
-          frame.style.setProperty('--rx', (-y * 5).toFixed(2) + 'deg');
-        });
-        shot.addEventListener('pointerleave', () => { frame.style.removeProperty('--rx'); frame.style.removeProperty('--ry'); });
-      });
-    }
-
-    /* ===================== background: constellation + sentinel sweep ===================== */
-    (() => {
-      const canvas = $('bg');
-      const ctx = canvas.getContext('2d');
-      const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-      const fine = matchMedia('(pointer: fine)').matches;
-
-      let W, H, dpr, nodes = [];
-      const pointer = { x: 0.5, y: 0.35, tx: 0.5, ty: 0.35, active: false };
-
-      function resize() {
-        dpr = Math.min(devicePixelRatio || 1, 2);
-        W = innerWidth; H = innerHeight;
-        canvas.width = W * dpr; canvas.height = H * dpr;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        const count = Math.round(Math.min(90, Math.max(36, (W * H) / 22000)));
-        nodes = Array.from({ length: count }, () => ({
-          x: Math.random() * W, y: Math.random() * H,
-          vx: (Math.random() - .5) * .12, vy: (Math.random() - .5) * .12,
-          r: .8 + Math.random() * 1.2,
-        }));
-      }
-      resize();
-      addEventListener('resize', resize);
-
-      if (fine) {
-        addEventListener('pointermove', e => {
-          pointer.tx = e.clientX / W; pointer.ty = e.clientY / H; pointer.active = true;
-        }, { passive: true });
-        addEventListener('pointerleave', () => { pointer.active = false; });
-      }
-
-      let t = 0;
-      function frame() {
-        t += 1 / 60;
-        // pointer: ease toward cursor on desktop; slow Lissajous drift otherwise
-        if (!pointer.active) {
-          pointer.tx = 0.5 + Math.sin(t * 0.11) * 0.25;
-          pointer.ty = 0.35 + Math.cos(t * 0.07) * 0.18;
-        }
-        pointer.x += (pointer.tx - pointer.x) * 0.04;
-        pointer.y += (pointer.ty - pointer.y) * 0.04;
-        const px = pointer.x * W, py = pointer.y * H;
-
-        ctx.clearRect(0, 0, W, H);
-
-        // --- sentinel sweep: one slow beam from above the hero, angle nudged by pointer x
-        const ox = W * 0.5, oy = -H * 0.25;
-        const base = Math.PI / 2 + (pointer.x - 0.5) * 0.9;
-        const sweep = base + Math.sin(t * 0.18) * 0.55;
-        const g = ctx.createConicGradient(sweep - 0.18, ox, oy);
-        g.addColorStop(0, 'rgba(210,169,101,0)');
-        g.addColorStop(0.5, 'rgba(210,169,101,0.045)');
-        g.addColorStop(1, 'rgba(210,169,101,0)');
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(ox, oy);
-        ctx.arc(ox, oy, Math.hypot(W, H) * 1.3, sweep - 0.18, sweep + 0.18);
-        ctx.closePath();
-        ctx.fillStyle = g;
-        ctx.fill();
-        ctx.restore();
-
-        // --- constellation
-        const LINK = Math.min(150, W * 0.14);
-        const PULL = Math.min(260, W * 0.25);
-        for (const n of nodes) {
-          n.x += n.vx; n.y += n.vy;
-          // gentle lean toward the pointer
-          const dx = px - n.x, dy = py - n.y, d = Math.hypot(dx, dy);
-          if (d < PULL && d > 1) { const f = (1 - d / PULL) * 0.006; n.x += dx * f; n.y += dy * f; }
-          if (n.x < -20) n.x = W + 20; else if (n.x > W + 20) n.x = -20;
-          if (n.y < -20) n.y = H + 20; else if (n.y > H + 20) n.y = -20;
-        }
-        ctx.lineWidth = 1;
-        for (let i = 0; i < nodes.length; i++) {
-          const a = nodes[i];
-          for (let j = i + 1; j < nodes.length; j++) {
-            const b = nodes[j];
-            const dx = a.x - b.x, dy = a.y - b.y;
-            if (Math.abs(dx) > LINK || Math.abs(dy) > LINK) continue;
-            const d = Math.hypot(dx, dy);
-            if (d > LINK) continue;
-            const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-            const near = 1 - Math.min(1, Math.hypot(px - mx, py - my) / PULL);
-            const alpha = (1 - d / LINK) * (0.05 + near * 0.12);
-            ctx.strokeStyle = `rgba(236,231,223,${alpha.toFixed(3)})`;
-            ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-          }
-        }
-        for (const n of nodes) {
-          const near = 1 - Math.min(1, Math.hypot(px - n.x, py - n.y) / PULL);
-          ctx.fillStyle = near > 0.4 ? `rgba(210,169,101,${(0.25 + near * 0.5).toFixed(3)})` : 'rgba(236,231,223,0.28)';
-          ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill();
-        }
-
-        if (!reduced) requestAnimationFrame(frame);
-      }
-      frame();
-    })();
-
-  </script>
-
+</script>
 </body>
 </html>
