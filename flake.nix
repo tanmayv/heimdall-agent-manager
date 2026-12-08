@@ -769,7 +769,18 @@
         let
           pkks = pkgsFor system;
           odin = mkOdin pkks;
-          ols = pkks.ols.override { inherit odin; };
+          # nixpkgs' ols (dev-2026-06) no longer compiles with the pinned Odin
+          # (dev-2026-09: AST and os.Error changes). ols dev-2026-10 builds with
+          # it; dev-2026-08 does not (ast.Inline_Asm_Expr).
+          ols = (pkks.ols.override { inherit odin; }).overrideAttrs (_: rec {
+            version = "dev-2026-10";
+            src = pkks.fetchFromGitHub {
+              owner = "DanielGavin";
+              repo = "ols";
+              tag = version;
+              hash = "sha256-tVg9g5aN4ovUElpDzTSLpTQUq3OEiYUaq3YO98ex8wA=";
+            };
+          });
           hamCurl = (hamCurlFor pkks).native.curl;
           hamNats = hamNatsFor pkks;
         in
