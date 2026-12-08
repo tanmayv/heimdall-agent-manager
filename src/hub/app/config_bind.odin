@@ -97,13 +97,12 @@ Hub_Config :: struct {
 	// Empty is deliberately invalid for bridge enrollment: the bridge refuses to
 	// guess a UI hostname from the Hub API hostname.
 	ui_origin: string,
-	// Browser-isolated origin used exclusively for shell previews. Empty keeps
-	// the legacy same-origin preview path as the canonical URL.
+	// Browser-isolated origin used exclusively for shell previews. Empty disables
+	// previews unless preview_legacy_path opts into the same-origin route.
 	preview_origin: string,
-	// Keep /api/v1/preview/** open even though preview_origin is set. Default false:
-	// configuring a dedicated origin closes the same-origin route, because a previewed
-	// app served from the Hub origin can call every Hub API as the viewer. Ignored when
-	// preview_origin is empty (the legacy route is then the only transport).
+	// Open the same-origin /api/v1/preview/** route. Default false, with or without
+	// preview_origin: a previewed app served from the Hub origin can call every Hub API
+	// as the viewer, so it is an explicit, warned opt-in (local dev stacks, old links).
 	preview_legacy_path: bool,
 	// Hosts of apps, https://*-app.<domain>; "" gives apps no addresses. main fills app_hosts from it.
 	app_origin: string,
@@ -410,8 +409,11 @@ app_origin_notice :: proc(hosts: domain.App_Hosts) -> string {
 // preview_legacy_path_notice is the startup line describing how previews are isolated,
 // so an operator can see from the log whether previewed apps share the Hub origin.
 preview_legacy_path_notice :: proc(preview_origin: string, legacy_path: bool) -> string {
+	if preview_origin == "" && !legacy_path {
+		return "--preview-origin is not set: previews are disabled (SELF_HOSTING.md 1.6a); --preview-legacy-path true serves them from the Hub origin instead, which is unsafe"
+	}
 	if preview_origin == "" {
-		return "WARNING: --preview-origin is not set; previews are served from the Hub origin (/api/v1/preview/) and a previewed app can use the Hub API as its viewer"
+		return "WARNING: --preview-legacy-path true serves previews from the Hub origin (/api/v1/preview/); a previewed app can use the Hub API as its viewer. Set --preview-origin instead"
 	}
 	if legacy_path {
 		return "WARNING: --preview-legacy-path true keeps the same-origin /api/v1/preview/ route open next to --preview-origin; previewed apps reached through it can use the Hub API as their viewer"

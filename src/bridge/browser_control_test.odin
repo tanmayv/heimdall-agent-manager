@@ -337,6 +337,13 @@ test_browser_proxy_frames_and_http :: proc(t: ^testing.T) {
 	testing.expect_value(t, browser_proxy_rewrite_request("GET /json HTTP/1.1\r\n\r\n").status, 403)
 	testing.expect_value(t, browser_proxy_rewrite_request("GET /json HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n").status, 400)
 	testing.expect_value(t, browser_proxy_rewrite_request("BREW /pot\r\n\r\n").status, 400)
+	// Origin: CDP clients send none; a web page always does and is refused, on HTTP
+	// and on the WebSocket handshake, unless it is the proxy's own origin.
+	testing.expect_value(t, browser_proxy_rewrite_request("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nOrigin: https://evil.example\r\n\r\n").status, 403)
+	testing.expect_value(t, browser_proxy_rewrite_request("GET /devtools/browser/x HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nOrigin: http://localhost:3000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k\r\n\r\n").status, 403)
+	testing.expect_value(t, browser_proxy_rewrite_request("PUT /desktop/json/new?https://x HTTP/1.1\r\nHost: localhost:4100\r\nOrigin: null\r\n\r\n").status, 403)
+	testing.expect_value(t, browser_proxy_rewrite_request("GET /json HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nOrigin: http://127.0.0.1:4100\r\nOrigin: https://evil.example\r\n\r\n").status, 403)
+	testing.expect_value(t, browser_proxy_rewrite_request("GET /json HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nOrigin: http://127.0.0.1:4100\r\n\r\n").status, 0)
 
 	// Chunked replies (the desktop relay) are decoded before the body is rewritten.
 	decoded, done, valid := browser_proxy_dechunk(transmute([]byte)string("5\r\nhello\r\n7;x=y\r\n, world\r\n0\r\nTrailer: t\r\n\r\n"))

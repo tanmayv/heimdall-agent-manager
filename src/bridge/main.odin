@@ -743,6 +743,14 @@ handle_bridge_client :: proc(client: net.TCP_Socket) {
 		return
 	}
 	if method == "GET" && route == "/api/v1/telemetry/agents-count" {
+		// Same rule as on the local endpoint: a loopback Host and a local agent token
+		// (or the scraper's token), or the bridge's own loopback credential.
+		if !bridge_loopback_authorized(request) {
+			if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(request), extra = bridge_telemetry_scrape_token_get()); refusal.status != 0 {
+				write_response(client, refusal.status, bridge_proxy_status_text(refusal.status), fmt.tprintf(`{{"ok":false,"message":"%s"}}`, refusal.message))
+				return
+			}
+		}
 		body := bridge_telemetry_agents_count_json()
 		defer delete(body)
 		write_response(client, 200, "OK", body)

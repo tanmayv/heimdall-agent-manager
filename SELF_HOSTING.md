@@ -518,17 +518,20 @@ transactional SQLite outbox buffers events. `/health` reports, for example:
 Restore NATS connectivity and the relay drains the backlog in order. Monitor the
 event health and backlog; restarting the hub is not required for recovery.
 
-### 1.6a Preview origin (recommended when previews are enabled)
+### 1.6a Preview origin (required for previews)
 
 Shell-session previews (`ham-ctl shell serve --port N`) run code from your projects in the
-browser. Served from the hub's own origin, that code has your full hub privileges. Serve previews
-from a **separate origin** instead:
+browser. Served from the hub's own origin, that code has your full hub privileges, so the hub
+serves previews only from a **separate origin**:
 
 ```bash
 ham-hub ... \
   --ui-origin      https://hub.example.com \
-  --preview-origin https://hub-preview.example.com   # empty = previews stay on the hub origin
+  --preview-origin https://hub-preview.example.com   # empty = previews are disabled
 ```
+
+Without `--preview-origin` previews are off: sessions report an empty `preview_url`, the preview
+sidebar says so, and `/api/v1/preview/` answers 404.
 
 The hub then returns every preview link as `preview_url = <preview-origin>/p/<session-id>/`, and
 **any request for that host is answered only by the preview relay**. Hub APIs, UI and assets are
@@ -551,10 +554,11 @@ SPA fallback would swallow `/p/…`. As defense in depth, proxy only `/p/` and r
    is what stops previewed code from acting through your browser session. Keep `--ui-origin` set
    correctly.
 
-**Legacy same-origin route.** Once `--preview-origin` is set, the old `/api/v1/preview/<session-id>/`
-route on the hub origin answers **404** (code served from it could call every hub API as the viewer).
-`--preview-legacy-path true` reopens it for old links; the hub then logs a `WARNING:` line at startup,
-as it does when `--preview-origin` is unset. Prefer migrating links to `preview_url` over the opt-in.
+**Legacy same-origin route.** The old `/api/v1/preview/<session-id>/` route on the hub origin
+answers **404** by default, with or without `--preview-origin` (code served from it could call every
+hub API as the viewer). `--preview-legacy-path true` reopens it, for old links or a local dev hub
+without a preview host (`scripts/dev-stack.sh` does this); the hub then logs a `WARNING:` line at
+startup. Do not use the opt-in on a shared hub.
 
 **What reaches the previewed app.** On both routes the hub strips its own cookies
 (`__Host-heimdall_*`) and any `authentik_*` cookies. Only the preview origin additionally forwards
