@@ -599,7 +599,10 @@ acp_chat_queue_input :: proc(chat:^ACP_Chat,id,text:string,save_streamed_reply:b
 }
 
 acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {
-    body,opened:=bridge_vault_decrypt_field(acp_event_string(row,"body"),kr,context.temp_allocator)
+    raw_body:=acp_event_string(row,"body")
+    // F6: with a vault, a body that is not sealed never becomes agent input.
+    if strings.trim_space(raw_body)!="" && !bridge_sealed_whole(raw_body) && bridge_vault_configured() do raw_body=SEALED_REFUSED_MARKER
+    body,opened:=bridge_vault_decrypt_field(raw_body,kr,context.temp_allocator)
     if !opened do return "",false
     defer crypto.zero_explicit(raw_data(body),len(body))
     metadata:=row["metadata"]

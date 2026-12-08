@@ -646,6 +646,8 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 		if method == "agent.channel.read" do bridge_bot_note_read(rec.agent_instance_id, relay.body, bridge_runtime_now_ms())
 		if method == "agent.channel.send" do bridge_bot_note_reply(rec.agent_instance_id, bridge_runtime_now_ms())
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
+		// F6: an agent reads only sealed message bodies when the account has a vault.
+		if method == "agent.chat.read" do return bridge_local_response_data(request_id, bridge_chat_read_refuse_unsealed(relay.body))
 		return bridge_local_response_data(request_id, relay.body)
 	}
 	if route.kind == .Raw {

@@ -29,6 +29,8 @@ bridge_task_prose_sealed :: proc(method: string, params: json.Value) -> bool {
 		tasks, present := obj["tasks"]
 		return !present || taskseal.proposal(tasks, nil)
 	case "agent.task.create", "agent.task.update":
+		// F6: a description becomes agent instructions; it is never sent in plain text.
+		if desc, typed := obj["description"].(json.String); typed && strings.trim_space(string(desc)) != "" && !taskseal.is_sealed(strings.trim_space(string(desc))) do return false
 		if brief, present := obj["brief"]; present {
 			fields, typed := brief.(json.Object)
 			if !typed do return false

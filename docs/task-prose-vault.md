@@ -46,3 +46,23 @@ as a conflict and exits nonzero. Rerun after the writer finishes. Previously
 sealed values are preserved, so normal repeat runs report no eligible rows.
 The tool works on logical records. It does not rewrite historical backups
 or manage database retention.
+
+## What agents read
+
+On a Bridge that belongs to a vault account, sealed content is what reaches the
+agent. Fields that only the account seals are withheld when they arrive
+unsealed: handoff prose, memory entries, memory skills and chat message bodies.
+The agent sees a fixed note in their place. Prose the Hub may legitimately
+write itself, or that older clients saved unsealed, is shown inside a fixed
+"unverified" block. This applies to task descriptions, brief goals and
+acceptance items, the chain summary, template persona and instructions, agent
+instructions and project details. Titles and other short values are shown as
+one plain line.
+
+The browser seals task titles and descriptions, agent instructions and template
+persona and instructions on save. While the vault is locked it refuses the save
+instead of sending plain text. Re-saving an older item, or running the re-seal
+command above for task prose, moves it out of the unverified block.
+
+An account without a vault keeps working with plain text throughout. That is a
+lower-assurance mode: the Bridge has nothing sealed to compare against.

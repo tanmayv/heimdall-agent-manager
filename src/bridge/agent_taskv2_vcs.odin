@@ -400,15 +400,15 @@ bridge_taskv2_parse_dependencies :: proc(pack_json: string) -> []Bridge_Task_Md_
 	defer bridge_bootstrap_free_object_slice(objs)
 	dec_list :: proc(obj, key: string) -> []string {
 		raw := jsonx.extract_string_array(obj, key, true, context.temp_allocator)
-		for &v in raw do v = bridge_taskv2_decrypt_field(v, context.temp_allocator)
+		for &v in raw do v = bridge_taskv2_open_refused(v)
 		return raw[:]
 	}
 	for obj in objs {
 		d := Bridge_Task_Md_Dependency{
 			task_id        = jsonx.extract_string(obj, "task_id", "", true, context.temp_allocator),
-			title          = bridge_taskv2_decrypt_field(jsonx.extract_string(obj, "title", "", true, context.temp_allocator), context.temp_allocator),
+			title          = bridge_taskv2_open_title(jsonx.extract_string(obj, "title", "", true, context.temp_allocator)),
 			state          = jsonx.extract_string(obj, "state", "", true, context.temp_allocator),
-			summary        = bridge_taskv2_decrypt_field(jsonx.extract_string(obj, "summary", "", true, context.temp_allocator), context.temp_allocator),
+			summary        = bridge_taskv2_open_refused(jsonx.extract_string(obj, "summary", "", true, context.temp_allocator)),
 			decisions      = dec_list(obj, "decisions"),
 			dead_ends      = dec_list(obj, "dead_ends"),
 			next_steps     = dec_list(obj, "next_steps"),
@@ -416,7 +416,7 @@ bridge_taskv2_parse_dependencies :: proc(pack_json: string) -> []Bridge_Task_Md_
 			head           = jsonx.extract_string(obj, "head", "", true, context.temp_allocator),
 		}
 		d.output_omitted, _ = jsonx.extract_bool_literal(obj, "output_omitted", true)
-		if o, ok := jsonx.extract_raw_object(obj, "output", true, context.temp_allocator); ok do d.output = bridge_taskv2_decrypt_field(o, context.temp_allocator)
+		if o, ok := jsonx.extract_raw_object(obj, "output", true, context.temp_allocator); ok do d.output = bridge_taskv2_open_fenced(o)
 		append(&out, d)
 	}
 	return out[:]
@@ -457,6 +457,24 @@ bridge_taskv2_write_dependencies :: proc(b: ^strings.Builder, deps: []Bridge_Tas
 	}
 }
 
+// F6: TASK.md fields the account owner seals. Handoff prose is only ever written
+// by sealing clients, so plain text there is refused; prose the Hub may write
+// itself (workflow, recovery and attention tasks, answers, reasons) is fenced.
+bridge_taskv2_open_refused :: proc(s: string) -> string {
+	return bridge_sealed_open(s, .Refuse, allocator = context.temp_allocator)
+}
+
+bridge_taskv2_open_fenced :: proc(s: string, inline := true) -> string {
+	return bridge_sealed_open(s, .Fence, inline, context.temp_allocator)
+}
+
+// Titles are never refused: a sealed title must open, a plain one is folded to
+// one short line so it cannot carry instructions across lines.
+BRIDGE_TASK_MD_TITLE_MAX :: 200
+bridge_taskv2_open_title :: proc(s: string) -> string {
+	return bridge_pty_notice_text(bridge_taskv2_decrypt_field(s, context.temp_allocator), BRIDGE_TASK_MD_TITLE_MAX, context.temp_allocator)
+}
+
 bridge_taskv2_decrypt_field :: proc(s: string, allocator := context.temp_allocator) -> string {
 	if !bridge_has_vault_token(s) do return strings.clone(s, allocator)
 	return bridge_decrypt_embedded_vault_tokens(s, allocator = allocator, locked_marker = VAULT_LOCKED_MARKER)
@@ -464,6 +482,8 @@ bridge_taskv2_decrypt_field :: proc(s: string, allocator := context.temp_allocat
 
 Bridge_Task_Md_Prose :: struct {
 	title, description, goal: string,
+	// The raw field was one sealed token (F6); unsealed prose is fenced in TASK.md.
+	description_sealed, goal_sealed: bool,
 }
 
 // TASK.md and prompt recall share these opened fields. Optional recall must
@@ -476,7 +496,12 @@ bridge_taskv2_open_prose :: proc(task_obj, brief_obj: string,
 		description = open(jsonx.extract_string(task_obj, "description", "", true, ta), ta),
 		goal = open(jsonx.extract_string(brief_obj, "goal", "", true, ta), ta),
 	}
-	if strings.trim_space(prose.goal) == "" do prose.goal = prose.description
+	prose.description_sealed = bridge_sealed_whole(jsonx.extract_string(task_obj, "description", "", true, ta))
+	prose.goal_sealed = bridge_sealed_whole(jsonx.extract_string(brief_obj, "goal", "", true, ta))
+	if strings.trim_space(prose.goal) == "" {
+		prose.goal = prose.description
+		prose.goal_sealed = prose.description_sealed
+	}
 	return prose
 }
 
@@ -503,6 +528,8 @@ Bridge_Task_Md_Doc :: struct {
 	acceptance:                                                                   []string,
 	description:                                                                  string,
 	description_truncated:                                                        bool,
+	// F6: render goal/description inside the unverified-Hub-text fence.
+	goal_fenced, description_fenced:                                              bool,
 	chain_summary, prior_work:                                                    string,
 	inputs:                                                                       []Bridge_Task_Md_Input,
 	deps:                                                                         []Bridge_Task_Md_Dependency,
@@ -553,7 +580,9 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		strings.write_string(&b, "In the Workdir, merge the directory's current branch into yours (`git merge <that branch>`), resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary.\n")
 	}
 	strings.write_string(&b, "\n## Brief\n")
-	if d.goal != "" {
+	if d.goal != "" && d.goal_fenced {
+		fmt.sbprintf(&b, "**Goal**:\n%s\n", bridge_sealed_fence(d.goal, allocator = context.temp_allocator))
+	} else if d.goal != "" {
 		fmt.sbprintf(&b, "**Goal**: %s\n", d.goal)
 	}
 	if len(d.acceptance) > 0 {
@@ -567,8 +596,10 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 
 	if strings.trim_space(d.description) != "" {
 		strings.write_string(&b, "\n## Description\n")
-		strings.write_string(&b, d.description)
-		if !strings.has_suffix(d.description, "\n") do strings.write_byte(&b, '\n')
+		// Fenced after any size cut, so the closing marker always survives.
+		desc := bridge_sealed_fence(d.description, allocator = context.temp_allocator) if d.description_fenced else d.description
+		strings.write_string(&b, desc)
+		if !strings.has_suffix(desc, "\n") do strings.write_byte(&b, '\n')
 		if d.description_truncated do strings.write_string(&b, bridge_taskv2_description_trailer(d.task_id))
 	}
 
@@ -623,19 +654,19 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		if len(d.handoff_decisions) > 0 {
 			strings.write_string(&b, "- **Decisions**:\n")
 			for dec in d.handoff_decisions {
-				fmt.sbprintf(&b, "  - %s\n", bridge_taskv2_decrypt_field(dec, context.temp_allocator))
+				fmt.sbprintf(&b, "  - %s\n", dec)
 			}
 		}
 		if len(d.handoff_dead_ends) > 0 {
 			strings.write_string(&b, "- **Dead Ends (DO NOT REPEAT)**:\n")
 			for de in d.handoff_dead_ends {
-				fmt.sbprintf(&b, "  - %s\n", bridge_taskv2_decrypt_field(de, context.temp_allocator))
+				fmt.sbprintf(&b, "  - %s\n", de)
 			}
 		}
 		if len(d.handoff_next_steps) > 0 {
 			strings.write_string(&b, "- **Next Steps**:\n")
 			for ns in d.handoff_next_steps {
-				fmt.sbprintf(&b, "  - %s\n", bridge_taskv2_decrypt_field(ns, context.temp_allocator))
+				fmt.sbprintf(&b, "  - %s\n", ns)
 			}
 		}
 	}
@@ -696,7 +727,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	lease_kind := jsonx.extract_string(lease_obj, "kind", "work", true, context.temp_allocator)
 	// The heading names the lease kind; there are no review roles (REQ-SCHED-6).
 	kind_label := "reviewer" if lease_kind == "review" else "worker"
-	review_focus := bridge_taskv2_decrypt_field(jsonx.extract_string(lease_obj, "review_focus", "", true, context.temp_allocator), context.temp_allocator) if lease_kind == "review" else ""
+	review_focus := bridge_taskv2_open_fenced(jsonx.extract_string(lease_obj, "review_focus", "", true, context.temp_allocator)) if lease_kind == "review" else ""
 	attempt_no := jsonx.extract_int(pack_json, "attempt_no", jsonx.extract_int(lease_obj, "attempt_no", 1, true), true)
 	max_attempts := jsonx.extract_int(pack_json, "max_attempts", jsonx.extract_int(lease_obj, "max_attempts", 3, true), true)
 	review_rounds := jsonx.extract_int(pack_json, "review_rounds", jsonx.extract_int(lease_obj, "review_rounds", 0, true), true)
@@ -719,7 +750,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	gate_feedback := ""
 	answer_section := ""
 	if gf, has_gf := jsonx.extract_raw_object(pack_json, "gate_feedback", true, context.temp_allocator); has_gf {
-		summary := bridge_taskv2_decrypt_field(jsonx.extract_string(gf, "summary", "", true, context.temp_allocator), context.temp_allocator)
+		summary := bridge_taskv2_open_fenced(jsonx.extract_string(gf, "summary", "", true, context.temp_allocator))
 		findings_raw, _ := jsonx.extract_raw_array(gf, "findings", true, context.temp_allocator)
 		round := jsonx.extract_int(gf, "round", 1, true)
 		gb := strings.builder_make(context.temp_allocator)
@@ -733,8 +764,8 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	// A block this attempt resumes from was answered: shown before the gate
 	// feedback, in the same "notices" slot of the document.
 	if ans, has_ans := jsonx.extract_raw_object(pack_json, "answer", true, context.temp_allocator); has_ans {
-		q := bridge_taskv2_decrypt_field(jsonx.extract_string(ans, "question", "", true, context.temp_allocator), context.temp_allocator)
-		note := bridge_taskv2_decrypt_field(jsonx.extract_string(ans, "note", "", true, context.temp_allocator), context.temp_allocator)
+		q := bridge_taskv2_open_fenced(jsonx.extract_string(ans, "question", "", true, context.temp_allocator))
+		note := bridge_taskv2_open_fenced(jsonx.extract_string(ans, "note", "", true, context.temp_allocator))
 		by := jsonx.extract_string(ans, "by", "", true, context.temp_allocator)
 		ab := strings.builder_make(context.temp_allocator)
 		strings.write_string(&ab, "\n## Your Block Was Answered\n")
@@ -752,7 +783,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	// The coordinator or owner put this task on hold while it is leased: check
 	// in a safe state and hand off; the hub parks the task until it is released.
 	if cp, has_cp := jsonx.extract_raw_object(pack_json, "checkpoint", true, context.temp_allocator); has_cp {
-		reason := bridge_taskv2_decrypt_field(jsonx.extract_string(cp, "reason", "", true, context.temp_allocator), context.temp_allocator)
+		reason := bridge_taskv2_open_fenced(jsonx.extract_string(cp, "reason", "", true, context.temp_allocator))
 		cb := strings.builder_make(context.temp_allocator)
 		strings.write_string(&cb, "\n## Checkpoint Requested\n")
 		strings.write_string(&cb, "This task was put on hold. Reach a safe stopping point, commit your work, then run `ham-ctl lease handoff --summary … --next-steps …`. The task stays parked until it is released; your lease is not revoked meanwhile. Holding a review lease? Do not post a verdict: run `ham-ctl lease handoff --summary <review progress>`; your review is re-dispatched after the release.\n")
@@ -787,7 +818,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 			}
 		}
 		if change, has_change := jsonx.extract_raw_object(requirements, "latest_change", true, context.temp_allocator); has_change {
-			reason := bridge_taskv2_decrypt_field(jsonx.extract_string(change, "reason", "", true, context.temp_allocator), context.temp_allocator)
+			reason := bridge_taskv2_open_fenced(jsonx.extract_string(change, "reason", "", true, context.temp_allocator))
 			if reason != "" do fmt.sbprintf(&rb, "**Change reason**: %s\n", reason)
 			before, _ := jsonx.extract_raw_object(change, "before", true, context.temp_allocator)
 			after, _ := jsonx.extract_raw_object(change, "after", true, context.temp_allocator)
@@ -809,10 +840,13 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 
 	prose := opened^ if opened != nil else bridge_taskv2_open_prose(task_obj, brief_obj)
 	title, description, goal := prose.title, prose.description, prose.goal
+	title = bridge_pty_notice_text(title, BRIDGE_TASK_MD_TITLE_MAX, context.temp_allocator)
+	goal_fenced := strings.trim_space(goal) != "" && !prose.goal_sealed && bridge_vault_configured()
+	description_fenced := strings.trim_space(description) != "" && !prose.description_sealed && bridge_vault_configured()
 	acc_raw := jsonx.extract_string_array(brief_obj, "acceptance", true, context.temp_allocator)
 	acceptance := make([dynamic]string, context.temp_allocator)
 	for a in acc_raw {
-		append(&acceptance, bridge_taskv2_decrypt_field(a, context.temp_allocator))
+		append(&acceptance, bridge_taskv2_open_fenced(a))
 	}
 
 	raw_chain_summary := jsonx.extract_string(chain_obj, "summary", jsonx.extract_string(pack_json, "chain_summary", "", true, context.temp_allocator), true, context.temp_allocator)
@@ -821,6 +855,10 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		kr, ready := bridge_read_vault_keyring()
 		defer vault.keyring_wipe(&kr)
 		chain_summary = taskseal.open_chain_summary(raw_chain_summary, &kr if ready else nil, VAULT_LOCKED_MARKER, context.temp_allocator)
+	}
+	// The chain summary is Hub-composed (task lists, titles) around sealed lines.
+	if strings.trim_space(chain_summary) != "" && bridge_vault_configured() {
+		chain_summary = bridge_sealed_fence(chain_summary, allocator = context.temp_allocator)
 	}
 
 	// Resolved inputs
@@ -840,7 +878,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 			append(&inputs, Bridge_Task_Md_Input{
 				ref      = ref,
 				resolved = resolved,
-				body     = bridge_taskv2_decrypt_field(data_raw, context.temp_allocator),
+				body     = bridge_taskv2_open_fenced(data_raw, inline = false),
 			})
 		}
 	}
@@ -859,7 +897,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
                 ref = fmt.tprintf("%s:%s generation %d", kind, id, generation),
                 fetch = jsonx.extract_string(object, "fetch", "", true, context.temp_allocator),
                 resolved = true, dropped = !has_manifest,
-                body = bridge_taskv2_decrypt_field(manifest, context.temp_allocator),
+                body = bridge_taskv2_open_fenced(manifest, inline = false),
             })
         }
     }
@@ -885,10 +923,10 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	has_prev := strings.has_prefix(strings.trim_space(prev_obj), "{")
 	prev_attempt_no := jsonx.extract_int(prev_obj, "attempt_no", attempt_no - 1, true)
 	prev_outcome := jsonx.extract_string(prev_obj, "outcome", "", true, context.temp_allocator)
-	prev_note := bridge_taskv2_decrypt_field(jsonx.extract_string(prev_obj, "last_heartbeat_note", jsonx.extract_string(prev_obj, "note", "", true, context.temp_allocator), true, context.temp_allocator), context.temp_allocator)
+	prev_note := bridge_taskv2_open_fenced(jsonx.extract_string(prev_obj, "last_heartbeat_note", jsonx.extract_string(prev_obj, "note", "", true, context.temp_allocator), true, context.temp_allocator))
 
 	handoff_obj, _ := jsonx.extract_raw_object(prev_obj, "handoff", true, context.temp_allocator)
-	handoff_summary := bridge_taskv2_decrypt_field(jsonx.extract_string(handoff_obj, "summary", "", true, context.temp_allocator), context.temp_allocator)
+	handoff_summary := bridge_taskv2_open_refused(jsonx.extract_string(handoff_obj, "summary", "", true, context.temp_allocator))
 	handoff_decisions := jsonx.extract_string_array(handoff_obj, "decisions", true, context.temp_allocator)
 	handoff_dead_ends := jsonx.extract_string_array(handoff_obj, "dead_ends", true, context.temp_allocator)
 	handoff_next_steps := jsonx.extract_string_array(handoff_obj, "next_steps", true, context.temp_allocator)
@@ -903,9 +941,9 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		}
 	}
 
-	for &item in handoff_decisions do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
-	for &item in handoff_dead_ends do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
-	for &item in handoff_next_steps do item = bridge_taskv2_decrypt_field(item, context.temp_allocator)
+	for &item in handoff_decisions do item = bridge_taskv2_open_refused(item)
+	for &item in handoff_dead_ends do item = bridge_taskv2_open_refused(item)
+	for &item in handoff_next_steps do item = bridge_taskv2_open_refused(item)
 
 	// Open Findings (never dropped)
 	findings_lines := make([dynamic]string, context.temp_allocator)
@@ -913,10 +951,10 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		f_objs := bridge_provider_json_top_level_objects(findings_arr)
 		defer bridge_bootstrap_free_object_slice(f_objs)
 		for f_obj in f_objs {
-			f_path := bridge_taskv2_decrypt_field(jsonx.extract_string(f_obj, "path", "", true, context.temp_allocator), context.temp_allocator)
+			f_path := bridge_taskv2_open_title(jsonx.extract_string(f_obj, "path", "", true, context.temp_allocator))
 			f_line := jsonx.extract_int(f_obj, "line", 0, true)
-			f_sev := jsonx.extract_string(f_obj, "severity", "major", true, context.temp_allocator)
-			f_txt := bridge_taskv2_decrypt_field(jsonx.extract_string(f_obj, "text", jsonx.extract_string(f_obj, "message", "", true, context.temp_allocator), true, context.temp_allocator), context.temp_allocator)
+			f_sev := bridge_pty_notice_text(jsonx.extract_string(f_obj, "severity", "major", true, context.temp_allocator), PTY_NOTICE_NAME_MAX, context.temp_allocator)
+			f_txt := bridge_taskv2_open_fenced(jsonx.extract_string(f_obj, "text", jsonx.extract_string(f_obj, "message", "", true, context.temp_allocator), true, context.temp_allocator))
 			if f_path != "" && f_line > 0 {
 				append(&findings_lines, fmt.tprintf("- [%s] `%s:%d` — %s", f_sev, f_path, f_line, f_txt))
 			} else if f_path != "" {
@@ -946,7 +984,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		why = why, workdir = workdir, branch = branch, merge_conflict = merge_conflict, gate_feedback = gate_feedback,
 		attempt_no = attempt_no, max_attempts = max_attempts, review_rounds = review_rounds,
 		goal = goal, review_focus = review_focus, acceptance = acceptance[:],
-		description = description,
+		description = description, goal_fenced = goal_fenced, description_fenced = description_fenced,
 		chain_summary = prompt_recall_dead_summary(current_recall, chain_summary),
 		inputs = inputs[:],
 		deps = deps[:],

@@ -59,12 +59,17 @@ test_bridge_taskv2_render_task_md_description_decrypted :: proc(t: ^testing.T) {
 	extra = strings.concatenate({extra, `,"chain_summary":"## Completed\n- [x] task_a: [[vault-first-line]]`, overview_token,
 		`\n## Dead Ends\n- [task_a#1] [[vault-first-line]]`, dead_end_token, `"`}, context.temp_allocator)
 
+	bridge_sealed_vault_override = true
+	defer bridge_sealed_vault_override = nil
 	pack := desc_pack(token, goal, extra)
 	pack = strings.replace_all(pack, `"chain":{"summary":"CHAIN_SUMMARY_TEXT"}`, `"chain":{}`, context.temp_allocator) or_else pack
 	md := bridge_taskv2_render_task_md(pack, 32_000)
 	defer delete(md)
 	testing.expect(t, strings.contains(md, "\n## Description\nSECRET_DESCRIPTION_PLAINTEXT\n"), md)
-	for snippet in ([]string{"OPENED_GOAL","OPENED_DECISION","OPENED_DEAD_END","legacy summary","KEEP_ACCEPTANCE_TWO","- [x] task_a: MECHANICAL_EXCERPT","- [task_a#1] MECHANICAL_DEAD_END"}) {
+	// F6: with a vault, an unsealed handoff summary is withheld, unsealed
+	// acceptance is fenced, and the Hub-composed chain summary is fenced.
+	testing.expect(t, !strings.contains(md, "legacy summary") && strings.contains(md, "- **Handoff Summary**: " + SEALED_REFUSED_MARKER), md)
+	for snippet in ([]string{"OPENED_GOAL","OPENED_DECISION","OPENED_DEAD_END","KEEP_ACCEPTANCE_TWO","- [x] task_a: MECHANICAL_EXCERPT","- [task_a#1] MECHANICAL_DEAD_END", SEALED_FENCE_OPEN}) {
 		testing.expectf(t, strings.contains(md, snippet), "missing %s", snippet)
 	}
 	testing.expect(t, !strings.contains(md, "MUST_NOT_EXPAND") && !strings.contains(md, "[[vault-first-line]]"))

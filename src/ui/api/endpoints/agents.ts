@@ -4,6 +4,7 @@ import * as daemonApi from '../daemonApi';
 import { applyAgentRuntimeEvent, loadKnownAgents, mapAgent, mergeKnownAndLiveAgents, storeKnownAgents, upsertKnownAgentRecord } from '../agentCatalog';
 import { apiErrorText, cookieMutation, cookieJsonFetch, cookieJsonFetchEnvelope, customQueryError } from '../cookieFetch';
 import { announcePaneVaultLocked } from '../../utils/vaultLockedError';
+import { openAgentProse, sealForSaveFromState } from '../../utils/vaultSaveSeal';
 import { heimdallApi, withSessionQuery } from '../heimdallApi';
 import { readBridgeRows } from './bridgeSupport';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
@@ -203,7 +204,8 @@ export const agentsApi = heimdallApi.injectEndpoints({
       queryFn: async () => {
         try {
           const data = await cookieJsonFetch('/templates');
-          return { data: { templates: data || [] } };
+          const templates = await Promise.all((Array.isArray(data) ? data : []).map(openAgentProse));
+          return { data: { templates } };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
@@ -212,9 +214,11 @@ export const agentsApi = heimdallApi.injectEndpoints({
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     createAgentTemplate: build.mutation<any, { name: string; description?: string; persona?: string; instructions?: string; memory_budget_bytes?: number }>({
-      queryFn: async (payload) => {
+      queryFn: async (payload, api) => {
         try {
-          const data = await cookieMutation('/templates', 'POST', payload);
+          // F6: persona and instructions become agent instructions: sealed with the vault.
+          const sealed = await sealForSaveFromState(api.getState(), { persona: payload.persona, instructions: payload.instructions });
+          const data = await cookieMutation('/templates', 'POST', { ...payload, ...sealed });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -224,9 +228,10 @@ export const agentsApi = heimdallApi.injectEndpoints({
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     updateAgentTemplate: build.mutation<any, { templateId: string; name?: string; description?: string; persona?: string; instructions?: string; memory_budget_bytes?: number }>({
-      queryFn: async ({ templateId, ...payload }) => {
+      queryFn: async ({ templateId, ...payload }, api) => {
         try {
-          const data = await cookieMutation(`/templates/${encodeURIComponent(templateId)}`, 'PATCH', payload);
+          const sealed = await sealForSaveFromState(api.getState(), { persona: payload.persona, instructions: payload.instructions });
+          const data = await cookieMutation(`/templates/${encodeURIComponent(templateId)}`, 'PATCH', { ...payload, ...sealed });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -252,7 +257,7 @@ export const agentsApi = heimdallApi.injectEndpoints({
         if (!agentId) return { data: { agent: null } };
         try {
           const data = await cookieJsonFetch(`/agents/${encodeURIComponent(agentId)}`);
-          return { data: { agent: data || null } };
+          return { data: { agent: data ? await openAgentProse(data) : null } };
         } catch (error: any) {
           return { error: customQueryError(error) as any };
         }
@@ -265,8 +270,10 @@ export const agentsApi = heimdallApi.injectEndpoints({
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     updateAgentIdentity: build.mutation<any, { agentId: string; name?: string; slug?: string; templateId?: string; instructions?: string; permissionMode?: AgentPermissionMode; memoryBudgetBytes?: number }>({
-      queryFn: async ({ agentId, name, slug, templateId, instructions, permissionMode, memoryBudgetBytes }) => {
+      queryFn: async ({ agentId, name, slug, templateId, instructions, permissionMode, memoryBudgetBytes }, api) => {
         try {
+          // F6: agent instructions are sealed with the vault before they leave the browser.
+          ({ instructions } = await sealForSaveFromState(api.getState(), { instructions }));
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
           const payload: any = {};
           if (name !== undefined) payload.name = name;
@@ -450,8 +457,10 @@ export const agentsApi = heimdallApi.injectEndpoints({
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     createAgent: build.mutation<any, { name: string; slug?: string; templateId?: string; instructions?: string; favorite?: boolean; permissionMode?: AgentPermissionMode; memoryBudgetBytes?: number }>({
-      queryFn: async (arg) => {
+      queryFn: async (arg, api) => {
         try {
+          const { instructions: sealedInstructions } = await sealForSaveFromState(api.getState(), { instructions: arg.instructions });
+          arg = { ...arg, instructions: sealedInstructions };
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
           const payload: any = {
             name: arg.name,
@@ -981,7 +990,7 @@ export async function fetchAgentPage(
   const rawItems = Array.isArray(data) ? data : data?.items || data?.agents || [];
   const page = body?.page ?? {};
   return {
-    items: rawItems.map(normalizeAgent),
+    items: (await Promise.all(rawItems.map(openAgentProse))).map(normalizeAgent),
     next_cursor: String(page?.next_cursor || ''),
     has_more: Boolean(page?.has_more),
   };
