@@ -271,3 +271,24 @@ test_usage_ledger_persist_round_trip_keeps_epoch_and_dedup :: proc(t: ^testing.T
 	usage_ledger_remove("inst_abc")
 	testing.expect(t, !os.exists(path))
 }
+
+@(test)
+test_usage_ledger_new_run_keeps_baselines_and_dedup :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("new-run")
+	defer usage_test_scratch_end(saved, scratch)
+	l: Usage_Ledger
+	usage_ledger_init(&l); defer usage_ledger_destroy(&l)
+	_ = usage_ledger_apply(&l, "codex", cum("thread", {input_uncached = 100, output = 10}))
+	_ = usage_ledger_apply(&l, "claude", req("m1:r1", {input_uncached = 5, output = 1}))
+	epoch := strings.clone(l.epoch, context.temp_allocator)
+	usage_ledger_reset_run(&l)
+	testing.expect(t, l.epoch != epoch)
+	testing.expect_value(t, l.totals, contracts.Usage_Channels{})
+	testing.expect_value(t, l.requests, i64(0))
+	testing.expect_value(t, l.cost_micros, i64(0))
+	// The thread's next total adds its growth; a repeated block adds nothing.
+	testing.expect_value(t, usage_ledger_apply(&l, "codex", cum("thread", {input_uncached = 130, output = 12})).channels, contracts.Usage_Channels{input_uncached = 30, output = 2})
+	testing.expect(t, !usage_ledger_apply(&l, "claude", req("m1:r1", {input_uncached = 5, output = 1})).counted)
+	testing.expect_value(t, l.requests, i64(1))
+}

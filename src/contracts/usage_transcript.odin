@@ -47,12 +47,17 @@ Usage_Transcript_Format :: struct {
 	// A line is parsed only if it contains one of these byte strings; any
 	// other line is skipped without JSON parsing.
 	markers:  []string,
+	// A line too long to parse is reported as lost usage only if it holds a
+	// marker AND one of these (the entry kind that carries usage); empty =
+	// the marker alone. Keeps Claude's huge Task tool results, whose
+	// toolUseResult has its own "usage", from being reported.
+	entry_markers: []string,
 	parse:    Usage_Line_Parser,
 }
 
 @(private = "file")
 USAGE_TRANSCRIPT_FORMATS := [?]Usage_Transcript_Format{
-	{provider = "claude", source = USAGE_SOURCE_CLAUDE, markers = USAGE_CLAUDE_MARKERS[:], parse = usage_claude_parse_line},
+	{provider = "claude", source = USAGE_SOURCE_CLAUDE, markers = USAGE_CLAUDE_MARKERS[:], entry_markers = USAGE_CLAUDE_ENTRY_MARKERS[:], parse = usage_claude_parse_line},
 	{provider = "codex", source = USAGE_SOURCE_CODEX, markers = USAGE_CODEX_MARKERS[:], parse = usage_codex_parse_line},
 }
 
@@ -64,6 +69,14 @@ usage_transcript_format_for :: proc(provider: string) -> (Usage_Transcript_Forma
 		if strings.equal_fold(f.provider, p) do return f, true
 	}
 	return {}, false
+}
+
+// usage_line_has_entry_marker reports whether line holds one of the format's
+// entry markers (true when the format has none).
+usage_line_has_entry_marker :: proc(f: Usage_Transcript_Format, line: string) -> bool {
+	if len(f.entry_markers) == 0 do return true
+	for m in f.entry_markers do if strings.contains(line, m) do return true
+	return false
 }
 
 // usage_line_has_marker reports whether line contains one of the format's markers.

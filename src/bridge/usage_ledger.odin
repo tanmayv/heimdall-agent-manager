@@ -131,17 +131,20 @@ usage_ledger_destroy :: proc(l: ^Usage_Ledger) {
 	l^ = {}
 }
 
-// usage_ledger_reset_run drops the run's totals, dedup and baselines and
-// starts a new run (new epoch). Transcript cursors are kept: lines already
-// read belong to the finished run and must not be counted again.
+// usage_ledger_reset_run starts a new run (new epoch): totals, request count
+// and cost go to zero. What was already counted stays known (Request dedup
+// keys, Cumulative token and cost baselines, pending resumes, transcript
+// cursors), so the new run counts only what happens from now on: a Codex
+// thread's next running total adds its growth, not the whole thread, and a
+// repeated content block of an already counted message adds nothing.
 usage_ledger_reset_run :: proc(l: ^Usage_Ledger) {
-	alloc := l.allocator
-	cursors := l.cursors
-	l.cursors = {}
-	usage_ledger_destroy(l)
-	usage_ledger_init(l, alloc)
-	delete(l.cursors)
-	l.cursors = cursors
+	delete(l.epoch, l.allocator)
+	l.epoch = usage_ledger_new_epoch(l.allocator)
+	l.totals = {}
+	l.requests = 0
+	l.cost_micros, l.cost_estimate_micros, l.cost_reported_micros = 0, 0, 0
+	l.estimated_any, l.reported_any = false, false
+	l.priced_all = true
 }
 
 // usage_ledger_clone deep-copies src (allocator for every owned string/map).

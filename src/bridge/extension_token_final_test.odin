@@ -2,7 +2,9 @@ package main
 
 import "core:encoding/json"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import contracts "odin_test:contracts"
 
 // Final token usage of a finished run (T3r): captured at a hub stop or restart,
 // tagged with the run's launch generation, and carried on agent_instance_status
@@ -96,4 +98,28 @@ test_ext_token_final_absent_without_signals :: proc(t: ^testing.T) {
 	_, has_live := root["token_usage"]
 	_, has_final := root["token_usage_final"]
 	testing.expect(t, !has_live && !has_final)
+}
+
+@(test)
+test_ext_token_final_carries_consumption_and_restart_starts_new_run :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("final-consumption")
+	defer usage_test_scratch_end(saved, scratch)
+	id := "inst_test_ext_token_final_consumption"
+	now := bridge_runtime_now_ms()
+	fin_ingest(t, id, fin_event("sess-c", "10", "5000"), now)
+	bridge_ext_usage_samples_observe(id, "claude", []contracts.Usage_Sample{{kind = .Request, key = "m1:r1", channels = {input_uncached = 7, output = 3}, model = "claude-opus-4-7"}}, now + 1)
+
+	// A stop freezes the consumption; the live ledger keeps counting the run.
+	testing.expect(t, bridge_ext_token_capture_final(id, 2))
+	root := fin_fields(t, id, 2)
+	testing.expect_value(t, root["token_usage_final"].(json.Object)["consumption"].(json.Object)["input"].(json.Integer), 7)
+	testing.expect_value(t, root["token_usage"].(json.Object)["consumption"].(json.Object)["input"].(json.Integer), 7)
+
+	// A restart moves it into the final and the live run starts empty.
+	testing.expect(t, bridge_ext_token_capture_final(id, 2, reset_live = true, now = now + 2))
+	root = fin_fields(t, id, 3)
+	testing.expect_value(t, root["token_usage_final"].(json.Object)["consumption"].(json.Object)["output"].(json.Integer), 3)
+	_, live_has := root["token_usage"].(json.Object)["consumption"]
+	testing.expect(t, !live_has, "a new run reports no consumption until it counts")
 }
