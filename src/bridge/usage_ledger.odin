@@ -81,6 +81,10 @@ Usage_Ledger :: struct {
 	baselines:            map[string]contracts.Usage_Channels,
 	cost_baselines:       map[string]i64,
 	resume_pending:       map[string]bool,
+	// Transcript read positions (usage_transcript_cursor.odin). Persisted with
+	// the totals so a bridge restart neither loses nor recounts a line; they
+	// describe files, not the run, so usage_ledger_reset_run keeps them.
+	cursors:              [dynamic]Usage_Transcript_Pos,
 	allocator:            runtime.Allocator,
 }
 
@@ -107,6 +111,7 @@ usage_ledger_init :: proc(l: ^Usage_Ledger, allocator := context.allocator) {
 	l.baselines = make(map[string]contracts.Usage_Channels, allocator)
 	l.cost_baselines = make(map[string]i64, allocator)
 	l.resume_pending = make(map[string]bool, allocator)
+	l.cursors = make([dynamic]Usage_Transcript_Pos, allocator)
 	l.epoch = usage_ledger_new_epoch(allocator)
 }
 
@@ -121,14 +126,63 @@ usage_ledger_destroy :: proc(l: ^Usage_Ledger) {
 	delete(l.cost_baselines)
 	for k in l.resume_pending do delete(k, alloc)
 	delete(l.resume_pending)
+	for &c in l.cursors do usage_transcript_pos_destroy(&c, alloc)
+	delete(l.cursors)
 	l^ = {}
 }
 
-// usage_ledger_reset_run drops everything and starts a new run (new epoch).
+// usage_ledger_reset_run drops the run's totals, dedup and baselines and
+// starts a new run (new epoch). Transcript cursors are kept: lines already
+// read belong to the finished run and must not be counted again.
 usage_ledger_reset_run :: proc(l: ^Usage_Ledger) {
 	alloc := l.allocator
+	cursors := l.cursors
+	l.cursors = {}
 	usage_ledger_destroy(l)
 	usage_ledger_init(l, alloc)
+	delete(l.cursors)
+	l.cursors = cursors
+}
+
+// usage_ledger_clone deep-copies src (allocator for every owned string/map).
+usage_ledger_clone :: proc(src: Usage_Ledger, allocator := context.allocator) -> (out: Usage_Ledger) {
+	usage_ledger_init(&out, allocator)
+	delete(out.epoch, allocator)
+	out.epoch = strings.clone(src.epoch, allocator)
+	out.totals, out.requests = src.totals, src.requests
+	out.cost_micros, out.cost_estimate_micros, out.cost_reported_micros = src.cost_micros, src.cost_estimate_micros, src.cost_reported_micros
+	out.estimated_any, out.reported_any, out.priced_all = src.estimated_any, src.reported_any, src.priced_all
+	out.tick = src.tick
+	for k, v in src.seen do out.seen[strings.clone(k, allocator)] = v
+	for k, v in src.baselines do out.baselines[strings.clone(k, allocator)] = v
+	for k, v in src.cost_baselines do out.cost_baselines[strings.clone(k, allocator)] = v
+	for k in src.resume_pending do out.resume_pending[strings.clone(k, allocator)] = true
+	for c in src.cursors do append(&out.cursors, usage_transcript_pos_clone(c, allocator))
+	return
+}
+
+// usage_ledger_prime records s as already counted without adding anything:
+// a Request key is marked seen (per-channel max), a Cumulative stream's token
+// and cost baselines move to the sample. Used for transcript history that a
+// resumed session replays (usage_transcript_cursor.odin).
+usage_ledger_prime :: proc(l: ^Usage_Ledger, s: contracts.Usage_Sample) {
+	switch s.kind {
+	case .Occupancy:
+	case .Request:
+		if s.key == "" do return
+		entry, _ := seen_touch(l, s.key)
+		entry.channels = channels_max(entry.channels, channels_clamp(s.channels))
+		if s.cost_kind == .Delta do entry.cost_micros = max(entry.cost_micros, s.cost_micros)
+	case .Cumulative:
+		_ = stream_take_resume(l, s.stream)
+		set_baseline(l, s.stream, channels_clamp(s.channels))
+		if s.cost_kind == .Cumulative do set_cost_baseline(l, s.stream, max(s.cost_micros, 0))
+	}
+}
+
+// usage_ledger_has_usage reports whether the ledger counted anything this run.
+usage_ledger_has_usage :: proc(l: Usage_Ledger) -> bool {
+	return l.requests > 0 || !contracts.usage_channels_is_zero(l.totals) || l.cost_micros > 0
 }
 
 // usage_ledger_mark_resume flags stream as resumed: its first sample after
@@ -363,6 +417,7 @@ Usage_Ledger_File :: struct {
 	baselines:            []Usage_Ledger_File_Baseline `json:"baselines"`,
 	cost_baselines:       []Usage_Ledger_File_Cost_Baseline `json:"cost_baselines"`,
 	resume_pending:       []string `json:"resume_pending"`,
+	cursors:              []Usage_Transcript_Pos `json:"cursors"`,
 }
 
 // usage_ledger_instance_id_valid keeps the id a single safe path component.
@@ -388,8 +443,21 @@ usage_ledger_path :: proc(instance_id: string, allocator := context.allocator) -
 
 // usage_ledger_save writes the ledger atomically (owner-only directory).
 usage_ledger_save :: proc(l: ^Usage_Ledger, instance_id: string) -> bool {
+	bytes, ok := usage_ledger_marshal(l, context.temp_allocator)
+	return ok && usage_ledger_write(instance_id, bytes)
+}
+
+// usage_ledger_write stores bytes from usage_ledger_marshal for instance_id.
+// Split from the marshal so a caller can serialize under its lock and do the
+// file I/O after releasing it.
+usage_ledger_write :: proc(instance_id: string, bytes: []byte) -> bool {
 	path := usage_ledger_path(instance_id, context.temp_allocator)
 	if path == "" do return false
+	return bridge_retry_atomic_write(path, bytes)
+}
+
+// usage_ledger_marshal serializes the ledger file (allocator owns the bytes).
+usage_ledger_marshal :: proc(l: ^Usage_Ledger, allocator := context.allocator) -> (bytes: []byte, ok: bool) {
 	f := Usage_Ledger_File{
 		version = USAGE_LEDGER_FILE_VERSION,
 		epoch = l.epoch,
@@ -418,9 +486,10 @@ usage_ledger_save :: proc(l: ^Usage_Ledger, instance_id: string) -> bool {
 	pending := make([dynamic]string, 0, len(l.resume_pending), context.temp_allocator)
 	for k in l.resume_pending do append(&pending, k)
 	f.resume_pending = pending[:]
-	bytes, err := json.marshal(f, {}, context.temp_allocator)
-	if err != nil do return false
-	return bridge_retry_atomic_write(path, bytes)
+	f.cursors = l.cursors[:]
+	out, err := json.marshal(f, {}, allocator)
+	if err != nil do return nil, false
+	return out, true
 }
 
 // usage_ledger_load replaces l with the persisted ledger for instance_id
@@ -459,6 +528,10 @@ usage_ledger_load :: proc(l: ^Usage_Ledger, instance_id: string, allocator := co
 	for b in f.baselines do if !(b.stream in fresh.baselines) do fresh.baselines[strings.clone(b.stream, allocator)] = b.channels
 	for b in f.cost_baselines do if !(b.stream in fresh.cost_baselines) do fresh.cost_baselines[strings.clone(b.stream, allocator)] = b.cost_micros
 	for s in f.resume_pending do if !(s in fresh.resume_pending) do fresh.resume_pending[strings.clone(s, allocator)] = true
+	for c in f.cursors {
+		if c.path == "" || len(fresh.cursors) >= USAGE_TRANSCRIPT_CURSORS_MAX do continue
+		append(&fresh.cursors, usage_transcript_pos_clone(c, allocator))
+	}
 	usage_ledger_destroy(l)
 	l^ = fresh
 	return true
