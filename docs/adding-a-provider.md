@@ -168,6 +168,8 @@ rules in the right-hand column.
 | `keeps_bootstrap_read` | "The harness is not known to load its bootstrap file (CLAUDE.md / AGENTS.md) by itself, so the startup prompt keeps an explicit read step" | set it unless you have verified that the CLI loads the file |
 | `extension`, `extension_dir`, `extension_marketplace` | Extension kind, variant directory under the bundle, marketplace name | kind `None` if and only if no dir; no marketplace without a kind |
 | `model_probe` | How the bridge discovers models (`Provider_Model_Probe`) | must agree with the ACP recipe (test `provider_model_probe_agrees_with_acp_recipe`) |
+| `turn_outcome` | How the bridge double-checks an ACP turn that ended normally (`Provider_Turn_Outcome`: `Antigravity_Session_Log`, `Copilot_Session_Events`), so a provider that reports an upstream failure as chat text still fails the runtime with a classified fault | |
+| `usage_context_only` | ACP usage reports context occupancy only; prompt and cost usage is not counted as consumption (Antigravity, whose cached reads fall outside `inputTokens`) | |
 | `install_hint`, `auth_guidance` | User-facing guidance. Heimdall never runs it (G2). No version number: `provider_min_version` is appended where the hint is shown | non-empty |
 | `pty_delivery` | PTY key data over the defaults | `pty_delivery_spec_valid` |
 | `pty_no_daemon` | PTY launches append `--no-daemon` when `<binary> --help` lists it, so closing the PTY ends the CLI instead of detaching from a shared daemon (Codex) | |

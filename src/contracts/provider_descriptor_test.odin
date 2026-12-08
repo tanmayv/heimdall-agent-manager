@@ -202,6 +202,15 @@ provider_keeps_bootstrap_read_trait :: proc(t: ^testing.T) {
 	testing.expect(t, !provider_descriptor_or_generic("custom").keeps_bootstrap_read)
 }
 
+// Only Antigravity reports ACP usage as context only.
+@(test)
+provider_usage_context_only_trait :: proc(t: ^testing.T) {
+	for d in provider_descriptors() {
+		testing.expectf(t, d.usage_context_only == (d.provider == "antigravity"), "%s usage_context_only %v", d.provider, d.usage_context_only)
+	}
+	testing.expect(t, !provider_descriptor_or_generic("custom").usage_context_only)
+}
+
 // The registry's ACP model probe and the ACP recipe's opt-in never disagree:
 // a provider probes models over ACP exactly when its ACP recipe is an ACP
 // session (system CLI or adapter) that opts in to metadata-only discovery.

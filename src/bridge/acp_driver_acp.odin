@@ -444,10 +444,12 @@ acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: jso
     append(out, sample)
 }
 
-// Antigravity keeps reporting context only (no consumption samples): its
-// usage counts inputs differently (cached reads outside inputTokens).
+// A provider whose descriptor sets usage_context_only (Antigravity) keeps
+// reporting context only (no consumption samples): its usage counts inputs
+// differently (cached reads outside inputTokens).
 acp_driver_acp_counts_consumption :: proc(r: ^ACP_Runtime) -> bool {
-    return r.provider != "antigravity"
+    d, _ := contracts.provider_descriptor(r.provider)
+    return !d.usage_context_only
 }
 
 // The model that prices generic ACP usage: the selected model, else "".

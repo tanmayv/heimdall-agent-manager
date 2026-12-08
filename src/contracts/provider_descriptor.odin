@@ -106,6 +106,10 @@ Provider_Descriptor :: struct {
 	extension_marketplace:  string,
 	model_probe:            Provider_Model_Probe,
 	turn_outcome:           Provider_Turn_Outcome,
+	// ACP usage reports context occupancy only: its prompt and cost usage
+	// is not counted as consumption (Antigravity counts cached reads outside
+	// inputTokens, so its numbers do not fit the generic ACP mapping).
+	usage_context_only:     bool,
 	install_hint:           string,
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
@@ -321,6 +325,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		extension = .Antigravity_Plugin, extension_dir = "antigravity",
 		model_probe = .Agy_Models,
 		turn_outcome = .Antigravity_Session_Log,
+		usage_context_only = true,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
 		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host using the selected provider profile and its GEMINI_HOME (works over SSH; Google OAuth token at <GEMINI_HOME>/antigravity-cli/antigravity-oauth-token, ~/.gemini for the default profile), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
 		// Observed (agy 1.5.25, 2026-12-08): an exhausted Google account ends
