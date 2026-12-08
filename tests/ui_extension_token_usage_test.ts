@@ -38,7 +38,12 @@ test('normalizes the snapshot and totals; rejects absent or malformed data', () 
   assert.equal(model.normalizeTokenUsage({ tool_calls: 0, est_tokens_total: 0, context_window: 200000, compactions: 0 })!.contextPct, null);
   // Percentage derived when the bridge omitted it.
   assert.equal(model.normalizeTokenUsage({ tool_calls: 1, est_tokens_total: 1, context_tokens: 500000, context_window: 1000000 })!.contextPct, 50);
-  assert.deepEqual(model.normalizeTokenTotals(TOTALS), { totalContextTokens: 310000, totalEstToolTokens: 9100, totalOutputTokens: 1500, runsCounted: 2 });
+  // An older hub/bridge sends no consumption: every counted run is legacy.
+  assert.deepEqual(model.normalizeTokenTotals(TOTALS), {
+    totalContextTokens: 310000, totalEstToolTokens: 9100, totalOutputTokens: 1500, runsCounted: 2,
+    consumed: null, costUsd: null, costSource: 'none', consumptionRuns: 0, legacyRuns: 2,
+  });
+  assert.equal(model.normalizeTokenUsage(SNAPSHOT)!.consumption, null);
   for (const raw of [undefined, null, {}, { runs_counted: 0 }]) assert.equal(model.normalizeTokenTotals(raw), null);
 });
 
@@ -103,6 +108,7 @@ test('Runtime card meter shows % of window and its source; totals list every sum
   assert.match(totals, /data-debug-id="live-instance-total-tool">9.1K</);
   assert.match(totals, /data-debug-id="live-instance-total-output">1.5K</);
   assert.match(totals, /data-debug-id="live-instance-total-runs">2</);
+  assert.match(totals, /data-debug-id="live-instance-total-basis" data-consumption-basis="legacy"/);
 
   assert.equal(view.ContextMeter({ instance: {} }), null);
   assert.equal(view.TokenTotalsSummary({ instance: {} }), null);
@@ -116,6 +122,8 @@ test('instance list rows and the Runtime card render the token pieces', () => {
   const detail = read('../src/ui/components/agents/AgentDetail.tsx');
   assert.match(detail, /<ContextMeter instance=\{inst\} \/>/);
   assert.match(detail, /<TokenTotalsSummary instance=\{inst\} \/>/);
+  // The live run's consumption is its own row, separate from the context meter.
+  assert.match(detail, /<DetailRow label="This Run">\s*<RunConsumptionSummary instance=\{inst\} \/>/);
   const ws = read('../src/ui/api/wsInvalidation.ts');
   assert.match(ws, /change === 'token_usage_changed'/);
 });
@@ -192,4 +200,71 @@ test('estimate renders even when the provider has no usage capability (Antigravi
   assert.doesNotMatch(meter, /unavailable/);
   // Without any figure it is still unsupported.
   assert.equal(model.contextBadge({ token_usage: { ...est, context_source: undefined, estimated_context_tokens: undefined, context_pct: undefined } })!.state, 'unsupported');
+});
+
+// Consumption (token usage accuracy chain, T6 / REQ-USE-7): the live run's
+// consumption and the lifetime consumed totals are shown apart from context %.
+const CONSUMPTION = { input: 4000, cache_read: 250000, cache_write: 30000, output: 6000, reasoning: 1500, requests: 14, cost_usd_micros: 412345, cost_source: 'estimate', priced_all: true, epoch: 'e1' };
+
+test('live run consumption: normalized apart from context, with cost provenance', async () => {
+  const u = model.normalizeTokenUsage({ ...SNAPSHOT, consumption: CONSUMPTION })!;
+  assert.deepEqual(u.consumption, { input: 4000, cacheRead: 250000, cacheWrite: 30000, output: 6000, reasoning: 1500, total: 290000, requests: 14, costUsd: 0.412345, costSource: 'estimate', pricedAll: true });
+  // Context stays the context figure (not consumption).
+  assert.deepEqual([u.contextTokens, u.contextPct], [130000, 65]);
+  // Malformed consumption is ignored; the snapshot still parses.
+  assert.equal(model.normalizeTokenUsage({ ...SNAPSHOT, consumption: { cache_read: 1 } })!.consumption, null);
+  assert.equal(model.normalizeTokenUsage({ ...SNAPSHOT, consumption: 'x' })!.consumption, null);
+  // No cost source: no cost; absent priced_all follows the source (hub rule).
+  const free = model.normalizeTokenUsage({ ...SNAPSHOT, consumption: { input: 1, output: 1, cost_usd_micros: 5 } })!.consumption!;
+  assert.deepEqual([free.costUsd, free.costSource, free.pricedAll], [null, 'none', false]);
+
+  const html = await render(view.RunConsumptionSummary({ instance: { token_usage: { ...SNAPSHOT, consumption: CONSUMPTION } } }));
+  assert.match(html, /data-debug-id="live-instance-run-consumed"[^>]*>290K</);
+  assert.match(html, /tokens consumed this run · 14 requests/);
+  assert.match(html, /data-debug-id="live-instance-run-cache-read"[^>]*>250K</);
+  assert.match(html, /data-debug-id="live-instance-run-cache-write"[^>]*>30K</);
+  assert.match(html, /data-debug-id="live-instance-run-output"[^>]*>6K</);
+  assert.match(html, /data-debug-id="live-instance-run-cost" data-cost-source="estimate" title="Estimated cost from the pricing table"[^>]*>~\$0\.41</);
+  const reported = await render(view.RunConsumptionSummary({ instance: { token_usage: { ...SNAPSHOT, consumption: { ...CONSUMPTION, cost_source: 'reported', priced_all: false } } } }));
+  assert.match(reported, /data-cost-source="reported" data-cost-complete="false" title="Cost reported by the provider; at least this much[^"]*"[^>]*>\$0\.41</);
+  // Older bridge: nothing rendered; the context meter is unchanged by consumption.
+  assert.equal(view.RunConsumptionSummary({ instance: { token_usage: SNAPSHOT } }), null);
+  assert.equal(view.RunConsumptionSummary({ instance: {} }), null);
+  const meter = await render(view.ContextMeter({ instance: { token_usage: { ...SNAPSHOT, consumption: CONSUMPTION } } }));
+  assert.match(meter, /65% · 130K \/ 200K tokens/);
+  assert.doesNotMatch(meter, /consumed|\$/);
+});
+
+test('lifetime totals: consumed breakdown + cost, Partial badge when some runs are legacy', async () => {
+  const totals = { ...TOTALS, runs_counted: 3, consumed: { input: 9000, cache_read: 500000, cache_write: 40000, output: 7000, reasoning: 0 }, cost_usd: 2.5, cost_source: 'mixed', consumption_runs: 2 };
+  const t = model.normalizeTokenTotals(totals)!;
+  assert.deepEqual([t.consumed!.total, t.costUsd, t.costSource, t.consumptionRuns, t.legacyRuns], [556000, 2.5, 'mixed', 2, 1]);
+  const html = await render(view.TokenTotalsSummary({ instance: { token_totals: totals } }));
+  assert.match(html, /data-debug-id="live-instance-token-totals" data-consumption="true"/);
+  assert.match(html, /data-debug-id="live-instance-total-consumed"[^>]*>556K</);
+  assert.match(html, /consumed · 3 runs counted/);
+  assert.match(html, /data-debug-id="live-instance-total-consumed-cache-read"[^>]*>500K</);
+  assert.match(html, /data-debug-id="live-instance-total-cost" data-cost-source="mixed"[^>]*>~\$2\.50</);
+  assert.match(html, /title="1 of 3 runs were counted before consumption tracking[^"]*" data-debug-id="live-instance-total-basis" data-consumption-basis="partial"><svg/);
+  // Every run reported consumption: no badge.
+  const full = await render(view.TokenTotalsSummary({ instance: { token_totals: { ...totals, consumption_runs: 3 } } }));
+  assert.doesNotMatch(full, /data-consumption-basis/);
+  // consumption_runs above runs_counted is clamped; a bad cost is dropped.
+  const odd = model.normalizeTokenTotals({ ...totals, consumption_runs: 9, cost_usd: -4 })!;
+  assert.deepEqual([odd.consumptionRuns, odd.legacyRuns, odd.costUsd], [3, 0, null]);
+});
+
+test('cost and badge helpers', () => {
+  assert.equal(model.formatUsd(0), '$0.00');
+  assert.equal(model.formatUsd(0.0042), '$0.0042');
+  assert.equal(model.formatUsd(1.234), '$1.23');
+  assert.equal(model.formatUsd(12345.6), '$12,346');
+  assert.equal(model.costLabel(null, 'estimate'), null);
+  assert.equal(model.costLabel(1, 'none'), null);
+  assert.equal(model.costLabel(1, 'estimate')!.text, '~$1.00');
+  assert.equal(model.costLabel(1, 'mixed')!.text, '~$1.00');
+  assert.equal(model.costLabel(1, 'reported')!.text, '$1.00');
+  assert.deepEqual([model.consumptionBasis(2, 0), model.consumptionBasis(2, 1), model.consumptionBasis(0, 1), model.consumptionBasis(0, 0)], ['full', 'partial', 'legacy', 'full']);
+  assert.equal(model.consumptionBadge(1, 0), null);
+  assert.equal(model.consumptionBadge(0, 2)!.label, 'Legacy');
 });

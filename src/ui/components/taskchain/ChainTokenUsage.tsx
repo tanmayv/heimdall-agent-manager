@@ -5,7 +5,8 @@ import React from 'react';
 import { ProgressBar, StatusPill, Text } from '@ui';
 import { useGetTaskChainTokenUsageQuery } from '../../api/endpoints/taskChains';
 import { retainChainTokenUsageView } from '../../api/chainTokenUsageRefresh';
-import { CONTEXT_ESTIMATE_TEXT, CONTEXT_WAITING_TEXT, contextUnavailableText, formatTokens } from '../extension/tokenUsageModel';
+import { CONTEXT_ESTIMATE_TEXT, CONTEXT_WAITING_TEXT, consumedBreakdown, contextUnavailableText, costLabel, formatTokens } from '../extension/tokenUsageModel';
+import { ConsumedBreakdownList, ConsumptionBasisBadge, CostText } from '../extension/TokenUsage';
 import {
   normalizeChainTokenUsage,
   shareOfTotal,
@@ -19,12 +20,33 @@ import {
 const PILL_TONE = { neutral: 'neutral', warning: 'warning', danger: 'danger' } as const;
 const METER_TONE = { neutral: 'accent', warning: 'warning', danger: 'danger' } as const;
 
-function figuresTitle(f: ChainTokenFigures): string {
-  return [
-    `${f.totalTokens.toLocaleString()} tokens = context ${f.contextTokens.toLocaleString()} (sum of runs) + output ${f.outputTokens.toLocaleString()}`,
-    `~${f.estToolTokens.toLocaleString()} est. tool tokens`,
-    `${f.runs} run${f.runs === 1 ? '' : 's'}`,
-  ].join(' · ');
+/** Tooltip: what the total is made of, its cost provenance and the run counts. */
+export function figuresTitle(f: ChainTokenFigures): string {
+  const parts: string[] = [];
+  if (f.consumed) {
+    const legacy = Math.max(f.totalTokens - f.consumed.total, 0);
+    parts.push(`${f.totalTokens.toLocaleString()} tokens consumed = ${consumedBreakdown(f.consumed)}${f.legacyRuns ? ` + legacy ${formatTokens(legacy)} (context + output of ${f.legacyRuns} older run${f.legacyRuns === 1 ? '' : 's'})` : ''}`);
+  } else {
+    parts.push(`${f.totalTokens.toLocaleString()} tokens = context ${f.contextTokens.toLocaleString()} (sum of runs) + output ${f.outputTokens.toLocaleString()} (legacy figure, not consumption)`);
+  }
+  const cost = costLabel(f.costUsd, f.costSource, f.pricedAll);
+  if (cost) parts.push(`${cost.text}: ${cost.title}`);
+  parts.push(`~${f.estToolTokens.toLocaleString()} est. tool tokens`, `${f.runs} run${f.runs === 1 ? '' : 's'}`);
+  return parts.join(' · ');
+}
+
+/** The consumed total, with its cost (when known) underneath. */
+function ConsumedCell({ figures, hasData, debugId, strong = false }: { figures: ChainTokenFigures; hasData: boolean; debugId: string; strong?: boolean }) {
+  return (
+    <span className="flex min-w-16 flex-col items-end text-right" title={hasData ? figuresTitle(figures) : 'No token data reported'}>
+      <span data-debug-id={debugId} className={`text-body-sm tabular-nums text-primary ${strong ? 'font-semibold' : ''}`}>
+        {hasData ? formatTokens(figures.totalTokens) : '—'}
+      </span>
+      {hasData ? (
+        <CostText usd={figures.costUsd} source={figures.costSource} pricedAll={figures.pricedAll} debugId={`${debugId}-cost`} className="text-caption tabular-nums text-faint" />
+      ) : null}
+    </span>
+  );
 }
 
 function ContextCell({ context, debugId, unsupported = false, waiting = false, provider }: { context: ChainTokenContext | null; debugId: string; unsupported?: boolean; waiting?: boolean; provider?: string }) {
@@ -63,9 +85,7 @@ function InstanceRow({ inst }: { inst: ChainTokenInstance }) {
         <span className="text-faint">{` · ${inst.runtimeStatus || 'unknown'}`}{inst.runCount ? ` · run ${inst.runCount}` : ''}</span>
       </span>
       <ContextCell context={inst.context} debugId={`chain-token-usage-instance-context-${inst.instanceId}`} unsupported={inst.live && inst.usageSupported === false} waiting={inst.live && inst.usageSupported === true} provider={inst.provider} />
-      <span className="w-16 text-right tabular-nums text-primary" title={inst.hasData ? figuresTitle(inst.lifetime) : 'No token data reported'}>
-        {inst.hasData ? formatTokens(inst.lifetime.totalTokens) : '—'}
-      </span>
+      <ConsumedCell figures={inst.lifetime} hasData={inst.hasData} debugId={`chain-token-usage-instance-total-${inst.instanceId}`} />
     </li>
   );
 }
@@ -78,7 +98,12 @@ function AgentRow({ agent, total }: { agent: ChainTokenAgent; total: ChainTokenF
       <details>
         <summary className="grid cursor-pointer list-none grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2">
           <span className="min-w-0">
-            <span className="block truncate text-body-sm font-medium text-primary" title={agent.agentId}>{agent.name}</span>
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-body-sm font-medium text-primary" title={agent.agentId}>{agent.name}</span>
+              {agent.hasData ? (
+                <ConsumptionBasisBadge consumptionRuns={agent.lifetime.consumptionRuns} legacyRuns={agent.lifetime.legacyRuns} debugId={`chain-token-usage-agent-basis-${agent.agentId}`} />
+              ) : null}
+            </span>
             <span className="block text-caption text-faint">
               {`${instances} instance${instances === 1 ? '' : 's'}`}
               {agent.liveInstances ? ` · ${agent.liveInstances} live` : ''}
@@ -86,13 +111,7 @@ function AgentRow({ agent, total }: { agent: ChainTokenAgent; total: ChainTokenF
             </span>
           </span>
           <ContextCell context={agent.context} debugId={`chain-token-usage-agent-context-${agent.agentId}`} unsupported={agent.contextCapability === 'unsupported'} waiting={agent.contextCapability === 'waiting'} provider={agent.unsupportedProviders.join(', ')} />
-          <span
-            data-debug-id={`chain-token-usage-agent-total-${agent.agentId}`}
-            className="w-16 text-right text-body-sm tabular-nums text-primary"
-            title={agent.hasData ? figuresTitle(agent.lifetime) : 'No token data reported'}
-          >
-            {agent.hasData ? formatTokens(agent.lifetime.totalTokens) : '—'}
-          </span>
+          <ConsumedCell figures={agent.lifetime} hasData={agent.hasData} debugId={`chain-token-usage-agent-total-${agent.agentId}`} />
         </summary>
         <ul className="mb-2 ml-3 border-l border-subtle pl-3">
           {agent.instances.map((inst) => <InstanceRow key={inst.instanceId} inst={inst} />)}
@@ -117,28 +136,39 @@ export function ChainTokenUsageView({ usage }: { usage: ChainTokenUsage | null }
       <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-3 pb-1 text-caption uppercase text-faint">
         <span>Agent</span>
         <span>Context now</span>
-        <span className="w-16 text-right">Lifetime</span>
+        <span className="min-w-16 text-right">Consumed</span>
       </div>
       <ul className="flex flex-col">
         {usage.agents.map((agent) => <AgentRow key={agent.agentId || agent.name} agent={agent} total={t} />)}
       </ul>
-      <div
-        data-debug-id="chain-token-usage-total"
-        className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 border-t border-subtle pt-2"
-        title={figuresTitle(t)}
-      >
-        <span className="text-body-sm font-medium text-primary">
-          Chain total
-          <span className="ml-2 text-caption font-normal text-faint">
-            {`context ${formatTokens(t.contextTokens)} + output ${formatTokens(t.outputTokens)} · ~${formatTokens(t.estToolTokens)} tool · ${t.runs} run${t.runs === 1 ? '' : 's'}`}
+      <div data-debug-id="chain-token-usage-total" className="mt-1 flex flex-col gap-1 border-t border-subtle pt-2">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-body-sm font-medium text-primary">Chain total</span>
+            <ConsumptionBasisBadge consumptionRuns={t.consumptionRuns} legacyRuns={t.legacyRuns} debugId="chain-token-usage-total-basis" />
+            <span className="text-caption text-faint">
+              {`~${formatTokens(t.estToolTokens)} tool · ${t.runs} run${t.runs === 1 ? '' : 's'}`}
+            </span>
           </span>
-        </span>
-        <span data-debug-id="chain-token-usage-total-value" className="w-16 text-right text-body-sm font-semibold tabular-nums text-primary">
-          {formatTokens(t.totalTokens)}
-        </span>
+          <ConsumedCell figures={t} hasData debugId="chain-token-usage-total-value" strong />
+        </div>
+        {t.consumed ? (
+          <>
+            <ConsumedBreakdownList consumed={t.consumed} debugIdPrefix="chain-token-usage-total" />
+            {t.legacyRuns > 0 ? (
+              <span data-debug-id="chain-token-usage-total-legacy-remainder" className="text-caption text-faint">
+                {`+ ${formatTokens(Math.max(t.totalTokens - t.consumed.total, 0))} legacy (context + output of ${t.legacyRuns} older run${t.legacyRuns === 1 ? '' : 's'}, no cost)`}
+              </span>
+            ) : null}
+          </>
+        ) : (
+          <span data-debug-id="chain-token-usage-total-legacy" className="text-caption text-faint">
+            {`context ${formatTokens(t.contextTokens)} (sum of runs) + output ${formatTokens(t.outputTokens)}`}
+          </span>
+        )}
       </div>
       <Text as="p" role="caption" tone="faint" className="mt-1">
-        {`Lifetime = context (sum of runs) + output, including the current run. Context now: highest of the agent's live instances; warn ${usage.warnPct}%, rollover ${usage.rolloverPct}%.`}
+        {`Consumed = uncached input + cache read + cache write + output, each token once, including the current run; it is not context. ~$ is an estimate from the pricing table; $ without ~ was reported by the provider. Context now: highest of the agent's live instances; warn ${usage.warnPct}%, rollover ${usage.rolloverPct}%.`}
       </Text>
     </div>
   );

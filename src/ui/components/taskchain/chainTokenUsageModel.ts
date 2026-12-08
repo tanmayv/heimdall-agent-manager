@@ -8,16 +8,45 @@
 //    instances: [{agent_instance_id, display_name, runtime_status, live, has_data,
 //    snapshot_counted, lifetime: Figures, counted?: Figures, run_count?,
 //    context_pct?, context_tokens?, context_window?, window_source?}]}]}
-//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs}
-// total_tokens is context (sum of each run's context) + output, computed by the hub.
-import { contextTone, resolveThresholds, type ContextTone, type Thresholds } from '../extension/tokenUsageModel';
+//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs,
+//              consumed?: {input, cache_read, cache_write, output, reasoning},
+//              cost_usd?, cost_source?, priced_all?, partial?, consumption_runs?, legacy_runs?}
+// total_tokens is consumption (token usage accuracy chain, REQ-USE-3/7): uncached
+// input + cache read + cache write + output of every run that reported it, plus
+// the legacy context + output of runs that did not (then partial=true).
+// An older hub sends no `consumed`: total_tokens is then context (sum of each
+// run's context) + output, so every run counts as legacy.
+import {
+  contextTone,
+  normalizeConsumed,
+  normalizeCostSource,
+  normalizeUsd,
+  resolveThresholds,
+  type ConsumedTokens,
+  type ContextTone,
+  type CostSource,
+  type Thresholds,
+} from '../extension/tokenUsageModel';
 
 export interface ChainTokenFigures {
+  /** Consumption (plus the legacy figure of runs without it); context + output from an older hub. */
   totalTokens: number;
+  /** Sum of each run's last context size: NOT consumption. */
   contextTokens: number;
   estToolTokens: number;
   outputTokens: number;
   runs: number;
+  /** Consumption of the consumptionRuns runs that reported it; null from an older hub. */
+  consumed: ConsumedTokens | null;
+  /** USD over the consumption runs; null when no cost is known. */
+  costUsd: number | null;
+  costSource: CostSource;
+  /** false = some consumed tokens had no price: costUsd is a lower bound. */
+  pricedAll: boolean;
+  /** Some runs only contribute their legacy context + output figure. */
+  partial: boolean;
+  consumptionRuns: number;
+  legacyRuns: number;
 }
 
 export interface ChainTokenContext {
@@ -77,7 +106,10 @@ export interface ChainTokenUsage {
   agents: ChainTokenAgent[];
 }
 
-const ZERO: ChainTokenFigures = { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0 };
+const ZERO: ChainTokenFigures = {
+  totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0,
+  consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: false, consumptionRuns: 0, legacyRuns: 0,
+};
 
 function count(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
@@ -91,12 +123,29 @@ export function normalizeFigures(raw: unknown): ChainTokenFigures {
   if (!isObject(raw)) return { ...ZERO };
   const contextTokens = count(raw.context_tokens) ?? 0;
   const outputTokens = count(raw.output_tokens) ?? 0;
-  return {
+  const runs = count(raw.runs) ?? 0;
+  const base = {
     totalTokens: count(raw.total_tokens) ?? contextTokens + outputTokens,
     contextTokens,
     estToolTokens: count(raw.est_tool_tokens) ?? 0,
     outputTokens,
-    runs: count(raw.runs) ?? 0,
+    runs,
+  };
+  const consumed = normalizeConsumed(raw.consumed);
+  // Older hub (no consumed): the figure is the old context + output, every run is legacy.
+  if (!consumed) return { ...ZERO, ...base, partial: runs > 0, legacyRuns: runs };
+  const consumptionRuns = count(raw.consumption_runs) ?? 0;
+  const legacyRuns = count(raw.legacy_runs) ?? Math.max(runs - consumptionRuns, 0);
+  const costSource = normalizeCostSource(raw.cost_source);
+  return {
+    ...base,
+    consumed,
+    costUsd: costSource === 'none' ? null : normalizeUsd(raw.cost_usd),
+    costSource,
+    pricedAll: typeof raw.priced_all === 'boolean' ? raw.priced_all : true,
+    partial: typeof raw.partial === 'boolean' ? raw.partial : legacyRuns > 0,
+    consumptionRuns,
+    legacyRuns,
   };
 }
 

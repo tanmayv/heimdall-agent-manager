@@ -5,9 +5,20 @@
 //   token_usage  {tool_calls, est_tokens_total, context_tokens?, context_source?,
 //                 estimated_context_tokens? (context_source "estimate": tool-traffic estimate), context_window?,
 //                 window_source?, warn_pct?, rollover_pct?, context_pct?, output_tokens_total?, compactions,
-//                 run_count?, usage_supported?, updated_at_ms}  (latest bridge snapshot)
+//                 run_count?, usage_supported?, updated_at_ms,
+//                 consumption? {input, cache_read, cache_write, output, reasoning, requests,
+//                               cost_usd_micros, cost_source?, priced_all, epoch?}}  (latest bridge snapshot)
 //   token_totals {total_context_tokens, total_est_tool_tokens, total_output_tokens,
-//                 runs_counted, last_run_counted}  (added at each hub stop/restart)
+//                 runs_counted, last_run_counted,
+//                 consumed? {input, cache_read, cache_write, output, reasoning}, cost_usd?,
+//                 cost_source?, consumption_runs?}  (added at each hub stop/restart)
+//
+// Consumption (token usage accuracy chain, REQ-USE-3/6/7) is what a run really
+// used: uncached input + cache read + cache write + output, each token once
+// (reasoning is a subset of output). It is a different number from context
+// occupancy (context %), which is only the size of the latest prompt. Older
+// bridges and hubs send no consumption; their figures are "legacy" (context +
+// output) and are labelled as such, never mixed in silently.
 
 /** FALLBACK thresholds only: the bridge's shipped config is authoritative and sends warn_pct/rollover_pct on the snapshot. */
 const CONTEXT_WARN_PCT = 40;
@@ -48,6 +59,33 @@ export interface TokenUsageSnapshot {
   runCount: number | null;
   /** Provider emits usage.context_tokens (hello "usage" capability); null = not reported (Pi, older bridge). */
   usageSupported: boolean | null;
+  /** This run's consumption; null when the bridge sent none (older bridge). Never mixed into context. */
+  consumption: RunConsumption | null;
+}
+
+/** Consumed tokens per channel; total = input + cacheRead + cacheWrite + output (reasoning is inside output). */
+export interface ConsumedTokens {
+  /** Uncached input. */
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  /** Subset of output. */
+  reasoning: number;
+  total: number;
+}
+
+/** Where a cost came from: none = no cost; estimate = pricing table; reported = the provider; mixed = both. */
+export type CostSource = 'none' | 'estimate' | 'reported' | 'mixed';
+
+/** The live run's consumption, from token_usage.consumption (newer bridges). */
+export interface RunConsumption extends ConsumedTokens {
+  requests: number;
+  /** USD; null when no cost is known (cost_source none). */
+  costUsd: number | null;
+  costSource: CostSource;
+  /** false = some tokens had no price, so costUsd is a lower bound. */
+  pricedAll: boolean;
 }
 
 export interface TokenTotals {
@@ -55,6 +93,13 @@ export interface TokenTotals {
   totalEstToolTokens: number;
   totalOutputTokens: number;
   runsCounted: number;
+  /** Consumption summed over the consumptionRuns runs that reported it; null when none did (legacy only). */
+  consumed: ConsumedTokens | null;
+  costUsd: number | null;
+  costSource: CostSource;
+  consumptionRuns: number;
+  /** Counted runs without consumption (older bridge, or counted before the hub stored it). */
+  legacyRuns: number;
 }
 
 function count(value: unknown): number | null {
@@ -63,6 +108,113 @@ function count(value: unknown): number | null {
 
 function isObject(raw: unknown): raw is Record<string, unknown> {
   return !!raw && typeof raw === 'object' && !Array.isArray(raw);
+}
+
+/** A consumed-channels object {input, cache_read, cache_write, output, reasoning}; null when absent or input/output are missing. */
+export function normalizeConsumed(raw: unknown): ConsumedTokens | null {
+  if (!isObject(raw)) return null;
+  const input = count(raw.input);
+  const output = count(raw.output);
+  if (input === null || output === null) return null;
+  const cacheRead = count(raw.cache_read) ?? 0;
+  const cacheWrite = count(raw.cache_write) ?? 0;
+  return { input, cacheRead, cacheWrite, output, reasoning: Math.min(count(raw.reasoning) ?? 0, output), total: input + cacheRead + cacheWrite + output };
+}
+
+export function normalizeCostSource(raw: unknown): CostSource {
+  return raw === 'estimate' || raw === 'reported' || raw === 'mixed' ? raw : 'none';
+}
+
+/** A non-negative USD amount, or null. */
+export function normalizeUsd(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : null;
+}
+
+function normalizeRunConsumption(raw: unknown): RunConsumption | null {
+  const consumed = normalizeConsumed(raw);
+  if (!consumed || !isObject(raw)) return null;
+  const costSource = normalizeCostSource(raw.cost_source);
+  const micros = count(raw.cost_usd_micros);
+  return {
+    ...consumed,
+    requests: count(raw.requests) ?? 0,
+    costUsd: costSource === 'none' || micros === null ? null : micros / 1_000_000,
+    costSource,
+    // Absent priced_all: priced only when a cost source was reported (the hub's rule).
+    pricedAll: typeof raw.priced_all === 'boolean' ? raw.priced_all : costSource !== 'none',
+  };
+}
+
+/** Compact USD: $0.0042, $1.23, $1,234. */
+export function formatUsd(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1000) return `$${usd.toFixed(2)}`;
+  return `$${Math.round(usd).toLocaleString('en-US')}`;
+}
+
+export interface CostLabel {
+  /** Short text: "~$1.23" for an estimate (or mixed), "$1.23" when the provider reported all of it. */
+  text: string;
+  /** Plain-language provenance for a tooltip. */
+  title: string;
+  /** false when some tokens had no price: the figure is a lower bound. */
+  complete: boolean;
+}
+
+/** The cost label, or null when no cost is known. Estimated (and mixed) costs always carry "~". */
+export function costLabel(usd: number | null, source: CostSource, pricedAll = true): CostLabel | null {
+  if (usd === null || source === 'none') return null;
+  const provenance = source === 'reported'
+    ? 'Cost reported by the provider'
+    : source === 'mixed'
+      ? 'Cost partly reported by the provider, partly estimated from the pricing table'
+      : 'Estimated cost from the pricing table';
+  return {
+    text: `${source === 'reported' ? '' : '~'}${formatUsd(usd)}`,
+    title: pricedAll ? provenance : `${provenance}; at least this much, since some tokens had no price`,
+    complete: pricedAll,
+  };
+}
+
+/**
+ * How trustworthy a consumption figure is:
+ *   full    = every run reported real consumption;
+ *   partial = some runs only have the legacy figure (context + output);
+ *   legacy  = no run reported consumption (older bridge or hub).
+ */
+export type ConsumptionBasis = 'full' | 'partial' | 'legacy';
+
+export function consumptionBasis(consumptionRuns: number, legacyRuns: number): ConsumptionBasis {
+  if (legacyRuns <= 0) return 'full';
+  return consumptionRuns > 0 ? 'partial' : 'legacy';
+}
+
+export interface ConsumptionBadgeModel {
+  basis: 'partial' | 'legacy';
+  label: string;
+  title: string;
+}
+
+/** The partial/legacy badge, or null when every run reported consumption. */
+export function consumptionBadge(consumptionRuns: number, legacyRuns: number): ConsumptionBadgeModel | null {
+  const basis = consumptionBasis(consumptionRuns, legacyRuns);
+  if (basis === 'full') return null;
+  const runs = `${legacyRuns} run${legacyRuns === 1 ? '' : 's'}`;
+  if (basis === 'legacy') {
+    return { basis, label: 'Legacy', title: `${runs} counted before consumption tracking (older bridge or hub): the figure is context + output, not real consumption, and has no cost` };
+  }
+  return { basis, label: 'Partial', title: `${legacyRuns} of ${consumptionRuns + legacyRuns} runs were counted before consumption tracking: they add their old context + output figure instead, with no cost` };
+}
+
+/** One-line breakdown of consumed tokens, for tooltips and captions. */
+export function consumedBreakdown(c: ConsumedTokens): string {
+  return [
+    `input ${formatTokens(c.input)}`,
+    `cache read ${formatTokens(c.cacheRead)}`,
+    `cache write ${formatTokens(c.cacheWrite)}`,
+    `output ${formatTokens(c.output)}${c.reasoning ? ` (reasoning ${formatTokens(c.reasoning)})` : ''}`,
+  ].join(' · ');
 }
 
 export function normalizeTokenUsage(raw: unknown): TokenUsageSnapshot | null {
@@ -96,6 +248,7 @@ export function normalizeTokenUsage(raw: unknown): TokenUsageSnapshot | null {
     compactions: count(raw.compactions) ?? 0,
     runCount: count(raw.run_count),
     usageSupported: typeof raw.usage_supported === 'boolean' ? raw.usage_supported : null,
+    consumption: normalizeRunConsumption(raw.consumption),
   };
 }
 
@@ -103,11 +256,20 @@ export function normalizeTokenTotals(raw: unknown): TokenTotals | null {
   if (!isObject(raw)) return null;
   const runs = count(raw.runs_counted);
   if (!runs) return null;
+  // consumed is sent only once a counted run carried consumption (newer hub and bridge).
+  const consumed = normalizeConsumed(raw.consumed);
+  const consumptionRuns = consumed ? Math.min(count(raw.consumption_runs) ?? runs, runs) : 0;
+  const costSource = consumed ? normalizeCostSource(raw.cost_source) : 'none';
   return {
     totalContextTokens: count(raw.total_context_tokens) ?? 0,
     totalEstToolTokens: count(raw.total_est_tool_tokens) ?? 0,
     totalOutputTokens: count(raw.total_output_tokens) ?? 0,
     runsCounted: runs,
+    consumed,
+    costUsd: costSource === 'none' ? null : normalizeUsd(raw.cost_usd),
+    costSource,
+    consumptionRuns,
+    legacyRuns: runs - consumptionRuns,
   };
 }
 
