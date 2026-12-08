@@ -378,14 +378,16 @@ test('mounted wizard validates identity, environment never reveals stored secret
     assert.ok(q('profiles-list'), 'bridge opens on its provider list');
     await click('profile-add');
     assert.equal(q('profiles-list'), null, 'editor has no adjacent provider switcher');
-    assert.equal(q('profile-wizard-step').querySelector('[aria-current="step"]')?.textContent, '1ProviderCurrent step');
-    assert.equal(q('profile-wizard-step').querySelectorAll('li').length, 3);
+    // Two steps: pick the provider, then its details (identity is checked on Add).
+    assert.equal(q('profile-wizard-step').querySelector('[aria-current="step"]')?.textContent, '1Provider');
+    assert.equal(q('profile-wizard-step').querySelectorAll('li').length, 2);
+    assert.equal(q('profile-driver-claude').getAttribute('aria-checked'), 'true');
     await click('profile-next');
     assert.match(q('profile-id').value, /^claude_[a-z2-7]{4}$/);
-    await click('profile-next');
+    await click('profile-save');
     assert.match(dom.window.document.body.textContent || '', /Enter a label/);
+    assert.equal(savedProfile, undefined);
     await change('profile-label', 'Work account');
-    await click('profile-next');
     assert.ok(q('profile-env-add'));
     assert.equal(q('profile-config-dir-mode').value, 'inherit');
     await change('profile-config-dir-mode', 'custom');
@@ -399,13 +401,10 @@ test('mounted wizard validates identity, environment never reveals stored secret
     await click('profile-env-add');
     await change('profile-env-name-0', 'WORK_TOKEN');
     await change('profile-env-value-0', 'secret-after-save');
-    assert.equal(q('profile-enabled').textContent, 'Disable profile');
-    await click('profile-enabled');
-    assert.equal(q('profile-enabled').textContent, 'Enable profile');
     await click('profile-save');
     await act(tick);
     assert.ok(savedProfile, 'wizard saved through the real sealed API');
-    assert.equal(savedProfile.enabled, false, 'prominent enablement action persists through the sealed save');
+    assert.equal(savedProfile.enabled, true, 'a new profile starts enabled');
     assert.equal(savedProfile.config.config_dir, wizardRandomPath.replace(/^~/, '/bridge/home'));
     assert.equal(
       q('profile-config-dir-mode').value,
@@ -422,14 +421,22 @@ test('mounted wizard validates identity, environment never reveals stored secret
     assert.match(q('profile-env-value-0').placeholder, /Stored secret/);
     assert.ok(!dom.window.document.body.innerHTML.includes('secret-after-save'));
     assert.equal(q('profiles-list'), null, 'saved editor remains full width');
+    // The saved profile opens on its own page; its enable switch persists through the sealed save.
+    assert.equal(q('profile-enabled').getAttribute('aria-checked'), 'true');
+    await click('profile-enabled');
+    assert.equal(q('profile-enabled').getAttribute('aria-checked'), 'false');
+    await click('profile-save');
+    await act(tick);
+    assert.equal(savedProfile.enabled, false, 'the enable switch persists through the sealed save');
     // Reopen with configured=false/runtime=true. Runtime must never seed the draft.
     await click('profile-back-to-list');
     await click('profile-select-' + savedProfile.profile_id);
     const assertEnablement = (configured: boolean, runtime: boolean, pending: boolean) => {
-      assert.equal(q('profile-enabled').getAttribute('aria-pressed'), String(configured));
-      assert.equal(q('profile-enabled').textContent, configured ? 'Disable profile' : 'Enable profile');
-      assert.equal(q('profile-enablement').textContent.includes('Pending save'), pending);
-      assert.equal(q('profile-runtime-availability').textContent, 'Runtime availability: ' + (runtime ? 'Enabled' : 'Disabled'));
+      assert.equal(q('profile-enabled').getAttribute('aria-checked'), String(configured));
+      assert.equal(q('profile-enablement').textContent.includes(configured ? 'Enabled' : 'Disabled'), true);
+      assert.equal(q('profile-enablement').textContent.includes('Unsaved'), pending);
+      // Only a profile that is on but off on this bridge says so (with its one fix).
+      assert.equal(Boolean(q('profile-enabled-reason')), configured && !runtime);
     };
     assertEnablement(false, true, false);
     await click('profile-enabled');
@@ -465,9 +472,11 @@ test('mounted wizard validates identity, environment never reveals stored secret
     await click('profile-select-' + savedProfile.profile_id);
     discoveryRequests.length = 0;
     await click('profile-discover');
+    await act(tick);
     assert.deepEqual(discoveryRequests, [
       { stage: 'providers', providers: ['claude'], profile_id: savedProfile.profile_id },
-    ]);
+      { stage: 'models', providers: ['claude'], profile_id: savedProfile.profile_id },
+    ], 'Check again re-detects the provider, then its models');
     await change('profile-config-dir-mode', 'custom');
     await change('profile-config-config_dir', '/private/custom');
     await click('profile-save');

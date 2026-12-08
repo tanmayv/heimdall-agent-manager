@@ -210,7 +210,7 @@ test('a relaunch summary patches the instance transport from the frozen launch, 
   } finally { resetQueuedInvalidations(); store.dispatch(heimdallApi.util.resetApiState()); globalThis.fetch = previous; }
 });
 
-test('Runtime control saves ACP, resets null, and explains provider/host restrictions', async () => {
+test('Runtime control saves ACP, picking the default resets to null, and explains provider/host restrictions', async () => {
   const h = await browser();
   const saved = providerSetupApi.setTransport;
   const saves: any[] = [];
@@ -227,7 +227,8 @@ test('Runtime control saves ACP, resets null, and explains provider/host restric
     const select = h.doc.querySelector('select')!;
     await act(async () => { select.value = 'acp'; select.dispatchEvent(new h.dom.window.Event('change', { bubbles: true })); await tick(); });
     assert.equal(h.doc.querySelector('select')!.value, 'acp');
-    await h.click('providers-runtime-reset-claude');
+    // Picking the catalog default (marked "(default)") clears the override.
+    await act(async () => { const select = h.doc.querySelector('select')!; select.value = 'pty'; select.dispatchEvent(new h.dom.window.Event('change', { bubbles: true })); await tick(); });
     assert.deepEqual(saves, [{ provider: 'claude', transport: 'acp', profileId: 'claude' }, { provider: 'claude', transport: null, profileId: 'claude' }]);
     await h.render(React.createElement(ProviderRuntimeControl, { setup: setup(), status: row({ transports: ['pty'] }), onChange() {} }));
     assert.equal(h.doc.querySelector('select')!.disabled, true);
@@ -309,7 +310,7 @@ test('provider settings renders one Runtime selector per profile with its resolv
     assert.equal(h.doc.querySelectorAll('[data-debug-id^="providers-runtime-select-"]').length, 3);
     assert.equal(h.doc.querySelectorAll('[data-debug-id="providers-acp-check-claude"]').length, 1, 'the adapter block is provider-wide');
     assert.equal(h.doc.querySelectorAll('[data-debug-id^="profile-select-"]').length, 3);
-    assert.match(h.doc.body.textContent || '', /Chosen per Claude profile/);
+    assert.match(h.doc.querySelector('select')!.title, /Connect and unseal/);
     assert.equal(h.doc.querySelector('select')!.disabled, true);
   } finally {
     await act(async () => { store.dispatch(heimdallApi.util.resetApiState()); await tick(); });
@@ -344,7 +345,7 @@ test('a profile selector saves that profile only and uses that profile\'s ACP ve
     assert.equal((select('claude').querySelector('option[value="acp"]') as HTMLOptionElement).disabled, false);
     assert.equal((select('claude-home').querySelector('option[value="acp"]') as HTMLOptionElement).disabled, true);
     assert.ok(h.doc.querySelector('[data-debug-id="providers-runtime-profile-acp-claude-home"]'));
-    await h.click('providers-runtime-reset-claude-work');
+    await act(async () => { select('claude-work').value = 'pty'; select('claude-work').dispatchEvent(new h.dom.window.Event('change', { bubbles: true })); await tick(); });
     assert.deepEqual(saves[1], { provider: 'claude', transport: null, profileId: 'work' });
     // Without the default-profile row there is no provider-wide adapter block to show.
     await h.render(React.createElement(ProviderRuntimeControl, { setup: setup(), status: rows(null)[1], profiles: rows(null).slice(1), providerWide: false, onChange() {} }));
@@ -523,7 +524,7 @@ test('Antigravity offers ACP beside its default PTY as a detect-only system CLI'
   } finally { await h.cleanup(); }
 });
 
-test('Codex app-server is an opt-in system runtime with PTY reset and Re-check', async () => {
+test('Codex app-server is an opt-in system runtime; picking PTY (default) resets; Re-check', async () => {
   const runtime = normalizeProviderRuntime({ transports: ['pty', 'acp'], default_transport: 'pty', effective_transport: 'pty', acp_adapter: {
     ...adapter, provider: 'codex', profile: 'codex', runtime_kind: 'system', protocol: 'codex_app_server', version: '0.162.0', node_version: null,
     state: 'error', error: 'ACP initialize probe is required for the selected profile; use Re-check',
@@ -572,7 +573,7 @@ test('Codex app-server is an opt-in system runtime with PTY reset and Re-check',
     });
     status = { ...status, transport: 'acp', effective_transport: 'acp' };
     await h.render(React.createElement(ProviderRuntimeControl, { setup: setup({ providers: [status] }), status, onChange() {} }));
-    await act(async () => { (h.doc.querySelector('[data-debug-id="providers-runtime-reset-codex"]') as HTMLElement).click(); await tick(); });
+    await act(async () => { const select = h.doc.querySelector('select')!; select.value = 'pty'; select.dispatchEvent(new h.dom.window.Event('change', { bubbles: true })); await tick(); });
     assert.deepEqual(calls.slice(1), [['transport', 'codex', 'acp'], ['transport', 'codex', null]]);
   } finally {
     providerSetupApi.installAdapter = oldInstall; providerSetupApi.setTransport = oldSet; providerSetupApi.get = oldGet;

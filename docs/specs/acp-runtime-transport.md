@@ -619,7 +619,7 @@ Instance API/state adds `runtime_transport` from the frozen launch snapshot. Add
 
 The ACP placeholder offers Interrupt (`agent-acp-interrupt-<instance>`); Esc/Ctrl+C while the pane is focused uses the existing pane-input request with Ctrl+C, dispatched by the Bridge to the ACP driver. Stop/restart remain in the existing instance controls. Authentication blockers disable interrupt and show only the bridge-host login instruction.
 
-Required MVP debug IDs: `providers-runtime-select-<provider>`, `providers-runtime-reset-<provider>`, `providers-acp-install-<provider>`, `providers-acp-status-<provider>`, `agent-acp-runtime-placeholder-<instance>`. Check status uses `providers-acp-check-<provider>`. The login-workflow IDs `agent-acp-login-open-<instance>`, `agent-acp-login-retry-<instance>`, `agent-acp-login-cancel-<instance>` are deferred. Preserve keyboard labels, disabled reasons and mobile layout.
+Required MVP debug IDs: `providers-runtime-select-<provider>` (choosing the catalog default resets the override; the separate reset button was removed), `providers-acp-install-<provider>`, `providers-acp-status-<provider>`, `agent-acp-runtime-placeholder-<instance>`. Check status uses `providers-acp-check-<provider>`. The login-workflow IDs `agent-acp-login-open-<instance>`, `agent-acp-login-retry-<instance>`, `agent-acp-login-cancel-<instance>` are deferred. Preserve keyboard labels, disabled reasons and mobile layout.
 
 > **Superseded by G12:** there is no ACP bootstrap rewrite. Every transport gets the same bootstrap, including the rule to reply with `./bin/ham-ctl chat send`; ACP prompts also name the `chat send` target.
 
