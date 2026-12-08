@@ -103,7 +103,9 @@ cmd_publish() {
       *) die "unknown publish argument: $1" ;;
     esac
   done
-  [ -n "$tag" ] && [ -n "$commit" ] && [ -f "$notes" ] || die "publish needs --tag, --commit and an existing --notes-file"
+  if [ -z "$tag" ] || [ -z "$commit" ] || [ ! -f "$notes" ]; then
+    die "publish needs --tag, --commit and an existing --notes-file"
+  fi
   [[ "$commit" =~ ^[0-9a-f]{7,64}$ ]] || [ -n "$dry_run" ] || die "--commit must be a hex commit sha, not '$commit'"
   local t kind repo token rc=0
   for t in "${targets[@]}"; do
