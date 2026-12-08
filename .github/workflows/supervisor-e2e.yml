@@ -98,7 +98,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 75
     env:
-      # Same pin as release-local-binaries.yml (windows job) and flake.nix.
+      # Equals ci/pins.json odin.tag (scripts/ci/check-pins.sh).
       ODIN_TAG: dev-2026-09
       ODIN_ZIP_SHA256: 8ed8abd95b82e0af1eb7e86cb75f380fd8bde104947721817b35929f5fc19388
     steps:
