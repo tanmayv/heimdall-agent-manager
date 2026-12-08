@@ -322,8 +322,11 @@ function fakeElectron() {
         let ua = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Ninjy/0.5.124 Chrome/152.0.7977.169 Electron/44.10.0 Safari/537.36';
         const ses: any = {
           name, requestFilter: null, permissionRequest: null, permissionCheck: null,
-          getUserAgent: () => ua, setUserAgent: (value: string) => { ua = value; },
-          webRequest: { onBeforeRequest: (fn: any) => { ses.requestFilter = fn; } },
+          userAgentSet: false, getUserAgent: () => ua, setUserAgent: (value: string) => { ua = value; ses.userAgentSet = true; },
+          webRequest: {
+            onBeforeRequest: (fn: any) => { ses.requestFilter = fn; },
+            onBeforeSendHeaders: (_filter: any, fn: any) => { ses.sendHeaders = fn; },
+          },
           setPermissionRequestHandler: (fn: any) => { ses.permissionRequest = fn; },
           setPermissionCheckHandler: (fn: any) => { ses.permissionCheck = fn; },
           handlers: {} as Record<string, Function>,
@@ -373,6 +376,21 @@ function fakeElectron() {
     setVisible(visible: boolean) { this.visible = visible; }
     setBackgroundColor(color: string) { this.background = color; }
   }
+  // A window.open popup as Electron hands it to did-create-window.
+  const popups: any[] = [];
+  const popup = () => {
+    const win: any = new EventEmitter();
+    const wc: any = new EventEmitter();
+    wc.loaded = [] as string[];
+    wc.loadURL = async (url: string) => { wc.loaded.push(url); };
+    wc.setWindowOpenHandler = (fn: any) => { wc.openHandler = fn; };
+    win.webContents = wc;
+    win.destroyed = false;
+    win.isDestroyed = () => win.destroyed;
+    win.destroy = () => { if (win.destroyed) return; win.destroyed = true; win.emit('closed'); };
+    popups.push(win);
+    return win;
+  };
   const uiContents: any = new EventEmitter();
   uiContents.zoom = 1;
   uiContents.getZoomFactor = () => uiContents.zoom;
@@ -386,7 +404,7 @@ function fakeElectron() {
     addChildView: (view: any) => { win.children = win.children.filter((v: any) => v !== view); win.children.push(view); },
     removeChildView: (view: any) => { win.children = win.children.filter((v: any) => v !== view); },
   };
-  return { session, WebContentsView, win, partitions, createdViews, gate };
+  return { session, WebContentsView, win, partitions, createdViews, gate, popup, popups };
 }
 
 function installViews(electron = fakeElectron(), extra: Record<string, any> = {}) {
@@ -422,10 +440,11 @@ test('browser views: isolated partition, sandboxed, no preload or node', async (
     assert.equal(electron.win.children.length, 1);
     assert.equal(view.visible, false, 'hidden until the renderer positions it');
 
-    // The partition drops the Electron/app tokens, refuses file: and every permission.
+    // The partition refuses file: and every permission.
     const ses = electron.partitions.get('persist:heimdall-browser');
-    assert.doesNotMatch(ses.getUserAgent(), /Electron|Ninjy/);
-    assert.match(ses.getUserAgent(), /Chrome\/152/);
+    // The user agent is Electron's native one, untouched: sign-in pages accept
+    // it, and a rewritten one is refused.
+    assert.equal(ses.getUserAgent(), 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Ninjy/0.5.124 Chrome/152.0.7977.169 Electron/44.10.0 Safari/537.36');
     const decide = (url: string) => { let out: any; ses.requestFilter({ url }, (r: any) => { out = r; }); return out.cancel; };
     assert.equal(decide('https://example.test/a.js'), false);
     assert.equal(decide('wss://example.test/socket'), false);
@@ -438,9 +457,10 @@ test('browser views: isolated partition, sandboxed, no preload or node', async (
     ses.handlers['will-download']({ preventDefault: () => { prevented = true; } }, { cancel: () => { cancelled = true; } });
     assert.ok(prevented && cancelled, 'page-started downloads are cancelled, no save dialog');
 
-    // Popups never open windows; allowed URLs load in the same tab.
-    same(view.webContents.openHandler({ url: 'https://example.test/popup' }), { action: 'deny' });
-    same(view.webContents.openHandler({ url: 'file:///etc/passwd' }), { action: 'deny' });
+    // Target links load in the same tab; other schemes do nothing (popups:
+    // see the popup tests).
+    same(view.webContents.openHandler({ url: 'https://example.test/popup', disposition: 'foreground-tab' }), { action: 'deny' });
+    same(view.webContents.openHandler({ url: 'file:///etc/passwd', disposition: 'new-window' }), { action: 'deny' });
     same(view.webContents.loaded, ['https://example.test/', 'https://example.test/popup']);
 
     // The relay sees exactly this view.
@@ -584,6 +604,129 @@ test('browser views: destroy while create is pending leaves no view and no targe
     same(reopened.bounds, { x: 1, y: 2, width: 30, height: 40 });
     assert.equal(reopened.visible, true);
     assert.equal(views.relay.targets.size, 1);
+  } finally { await views.dispose(); }
+});
+
+const viewsModule = loadCts('browserViews', { './browserRelay.cjs': relayModule });
+
+test('browser views: no request header rewriting, and the relay reports the partition\'s native user agent', async () => {
+  const { electron, handlers, views } = installViews();
+  try {
+    assert.equal((await handlers.get('heimdall-browser-view:create')!('bs_ua', 'https://example.test/')).ok, true);
+    const ses = electron.partitions.get('persist:heimdall-browser');
+    assert.equal(ses.userAgentSet, false, 'the partition keeps its own user agent');
+    assert.equal(ses.sendHeaders, undefined, 'no onBeforeSendHeaders hook');
+    const ua = ses.getUserAgent();
+    assert.match(ua, /Chrome\/152\.0\.7977\.169 Electron\/44\.10\.0/);
+    const { endpoint } = await handlers.get('heimdall-browser-view:relay')!();
+    const url = new URL(endpoint);
+    const version = JSON.parse((await rawRequest(Number(url.port), `${url.pathname}json/version`)).body);
+    assert.equal(version['User-Agent'], ua);
+    const client = await cdpClient(`ws://127.0.0.1:${url.port}${url.pathname}devtools/browser/${views.relay.browserId}`);
+    try { assert.equal((await client.send('Browser.getVersion')).result.userAgent, ua); } finally { await client.close(); }
+  } finally { await views.dispose(); }
+});
+
+test('browser views: popup decisions for every disposition', () => {
+  const { windowOpenDecision, popupWindowOptions, MAX_POPUPS_PER_VIEW } = viewsModule;
+  assert.equal(MAX_POPUPS_PER_VIEW, 2);
+  const url = 'https://accounts.example.test/o/oauth2/auth';
+  assert.equal(windowOpenDecision({ url, disposition: 'new-window' }, 0), 'popup');
+  assert.equal(windowOpenDecision({ url: 'http://127.0.0.1:3000/cb', disposition: 'new-window' }, 1), 'popup');
+  assert.equal(windowOpenDecision({ url, disposition: 'new-window' }, 2), 'deny', 'over the cap');
+  assert.equal(windowOpenDecision({ url, disposition: 'foreground-tab' }, 0), 'navigate');
+  assert.equal(windowOpenDecision({ url, disposition: 'background-tab' }, 0), 'navigate');
+  assert.equal(windowOpenDecision({ url, disposition: 'foreground-tab', postBody: { data: [] } }, 0), 'navigate');
+  assert.equal(windowOpenDecision({ url, disposition: 'other' }, 0), 'navigate');
+  assert.equal(windowOpenDecision({ url, disposition: 'default' }, 2), 'navigate', 'in place is not a popup');
+  for (const bad of ['file:///etc/passwd', 'about:blank', 'javascript:alert(1)', 'chrome://gpu', 'data:text/html,x', '']) {
+    for (const disposition of ['new-window', 'foreground-tab', 'background-tab', 'other']) {
+      assert.equal(windowOpenDecision({ url: bad, disposition }, 0), 'deny', `${disposition} ${bad}`);
+    }
+  }
+  const parent = { id: 'main' };
+  const options = popupWindowOptions(parent);
+  assert.equal(options.parent, parent);
+  same(options.webPreferences, {
+    partition: 'persist:heimdall-browser', sandbox: true, contextIsolation: true, nodeIntegration: false,
+    nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false, webviewTag: false,
+  });
+  assert.equal('preload' in options.webPreferences, false);
+  assert.equal('noopener' in options, false);
+});
+
+test('browser views: sign-in popups are real windows, capped per view, closed with it and hidden from the relay', async () => {
+  const { electron, handlers, views } = installViews();
+  try {
+    assert.equal((await handlers.get('heimdall-browser-view:create')!('bs_pop', 'https://example.test/')).ok, true);
+    const wc = electron.createdViews[0].webContents;
+    const open = (opener: any, url: string, disposition = 'new-window') => plain(opener.openHandler({ url, disposition, frameName: '', features: '' }));
+    const allowed = open(wc, 'https://accounts.example.test/signin');
+    assert.equal(allowed.action, 'allow');
+    same(allowed.overrideBrowserWindowOptions.webPreferences.partition, 'persist:heimdall-browser');
+    assert.equal(allowed.overrideBrowserWindowOptions.webPreferences.sandbox, true);
+    same(wc.loaded, ['https://example.test/'], 'the tab stays on its page');
+    const first = electron.popup();
+    wc.emit('did-create-window', first, { url: 'https://accounts.example.test/signin' });
+    assert.equal(views.views.get('bs_pop').popups.size, 1);
+
+    // The popup has the same policy and shares the view's cap: one nested
+    // popup fits, a third is refused anywhere in the tree.
+    assert.equal(typeof first.webContents.openHandler, 'function');
+    let prevented = false;
+    first.webContents.emit('will-attach-webview', { preventDefault: () => { prevented = true; } });
+    assert.ok(prevented, 'no <webview> in a popup');
+    assert.equal(open(first.webContents, 'https://accounts.example.test/nested').action, 'allow');
+    same(open(wc, 'https://example.test/third'), { action: 'deny' }, 'a reserved slot counts before the window exists');
+    const nested = electron.popup();
+    first.webContents.emit('did-create-window', nested, {});
+    assert.equal(views.views.get('bs_pop').popups.size, 2);
+    same(open(wc, 'https://example.test/third'), { action: 'deny' });
+    same(open(nested.webContents, 'https://example.test/third'), { action: 'deny' });
+    // In a popup, a target link loads in the popup and other schemes do nothing.
+    same(open(first.webContents, 'https://accounts.example.test/next', 'foreground-tab'), { action: 'deny' });
+    same(first.webContents.loaded, ['https://accounts.example.test/next']);
+    same(open(first.webContents, 'file:///etc/passwd'), { action: 'deny' });
+    same(first.webContents.loaded, ['https://accounts.example.test/next']);
+
+    // A popup that closes itself frees its slot.
+    nested.destroy();
+    assert.equal(views.views.get('bs_pop').popups.size, 1);
+    assert.equal(open(wc, 'https://example.test/again').action, 'allow');
+    const again = electron.popup();
+    wc.emit('did-create-window', again, {});
+
+    // The relay still sees one page for the tab.
+    same([...views.relay.targets.keys()], ['REAL1']);
+    const { endpoint } = await handlers.get('heimdall-browser-view:relay')!();
+    const url = new URL(endpoint);
+    const list = JSON.parse((await rawRequest(Number(url.port), `${url.pathname}json/list`)).body);
+    same(list.map((t: any) => t.id), ['REAL1']);
+    const client = await cdpClient(`ws://127.0.0.1:${url.port}${url.pathname}devtools/browser/${views.relay.browserId}`);
+    try { same((await client.send('Target.getTargets')).result.targetInfos.map((t: any) => t.targetId), ['REAL1']); } finally { await client.close(); }
+
+    // Destroying the tab closes its popups; a popup created after that is closed at once.
+    same(await handlers.get('heimdall-browser-view:destroy')!('bs_pop'), { ok: true });
+    assert.equal(first.isDestroyed(), true);
+    assert.equal(again.isDestroyed(), true);
+    const late = electron.popup();
+    wc.emit('did-create-window', late, {});
+    assert.equal(late.isDestroyed(), true);
+    same(open(wc, 'https://example.test/after'), { action: 'deny' });
+  } finally { await views.dispose(); }
+});
+
+test('browser views: a reload of the app window closes every popup', async () => {
+  const { electron, handlers, views } = installViews();
+  try {
+    assert.equal((await handlers.get('heimdall-browser-view:create')!('bs_a', 'https://example.test/')).ok, true);
+    const wc = electron.createdViews[0].webContents;
+    assert.equal(wc.openHandler({ url: 'https://example.test/p', disposition: 'new-window' }).action, 'allow');
+    const popup = electron.popup();
+    wc.emit('did-create-window', popup, {});
+    electron.win.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false, url: 'https://ui.test/' });
+    assert.equal(popup.isDestroyed(), true);
+    assert.equal(views.views.size, 0);
   } finally { await views.dispose(); }
 });
 
