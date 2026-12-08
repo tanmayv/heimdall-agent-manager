@@ -11,8 +11,9 @@ import TaskChainsWidget from '../../../src/ui/components/home/TaskChainsWidget';
 import UptimeWidget from '../../../src/ui/components/home/UptimeWidget';
 import FleetWidget from '../../../src/ui/components/home/FleetWidget';
 import RecallWidget from '../../../src/ui/components/home/RecallWidget';
+import TokenUsageWidget from '../../../src/ui/components/home/TokenUsageWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
-import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, type RecallFixtureState } from './homeWidgetFixtures';
+import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, tokenUsageFixture, type RecallFixtureState, type TokenUsageFixtureState } from './homeWidgetFixtures';
 import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
 import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
 import { createLocalHomeLayoutAdapter, HomeLayoutConflict } from '../../../src/ui/components/home/homeLayout';
@@ -24,7 +25,7 @@ const params = new URLSearchParams(location.search);
 // contacting a Hub or restarting a live instance.
 const fixtureFleet = fleetFromWire(fleetFixture());
 const fleetState = params.get('fleet-state') || 'normal';
-// /me/widgets/* state for the Activity, Uptime and Recall widgets: live | opted-out | empty | waiting | error.
+// /me/widgets/* state for the Activity, Uptime, Recall and Token usage widgets: live | opted-out | empty | waiting | error.
 const widgetState = params.get('widget-state') || 'live';
 /** Pinned clock so "Updated ..." reads the same in every capture. */
 const RECALL_NOW = Date.UTC(2026, 11, 6, 9, 12);
@@ -76,6 +77,8 @@ window.fetch = async (input, init) => {
   }
   else if (path === '/api/v1/me/widgets/uptime') data = widgetState === 'empty' ? { tz: 'UTC', window_days: 30, fleet: { connected: 0, total: 0, uptime_pct: 0 }, bridges: [] } : uptimeFixture();
   else if (path === '/api/v1/me/widgets/recall') data = recallFixture((widgetState === 'error' ? 'live' : widgetState) as RecallFixtureState, RECALL_NOW);
+  // Token usage has no separate waiting state: telemetry on without usage rows is its quiet fixture.
+  else if (path === '/api/v1/me/widgets/token-usage') data = tokenUsageFixture((widgetState === 'waiting' ? 'quiet' : widgetState) as TokenUsageFixtureState, RECALL_NOW);
   else if (path === '/api/v1/bridges') data = fleetFixture().bridges;
   else if (path === '/api/v1/agents') data = [...new Map(fixtureFleet.flatMap((b) => b.availableAgents || []).map((a) => [a.agent_id, { ...a, state: 'active' }])).values()];
   else if (path.endsWith('/provider-status')) data = { providers: [
@@ -127,6 +130,7 @@ function WidgetMatrix() {
       <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><ActivityWidget /></div>
       <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><UptimeWidget /></div>
       <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><RecallWidget now={RECALL_NOW} /></div>
+      <div className="home-widget-slot" style={{ gridColumn: 'span 2' }}><TokenUsageWidget now={RECALL_NOW} /></div>
     </div>
   </div>;
 }
@@ -140,6 +144,7 @@ function renderFixture(user: string | null = fixtureUser) {
       uptime: <UptimeWidget resource={{ status: 'ready', data: { connected: 0, total: 0, uptimePercent: 0, bridges: [] } }} />,
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
+      token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
     }} /> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}

@@ -1,4 +1,4 @@
-import { localDate, summarizeActivity, fleetFromWire, type ActivityData, type ActivityMetric, type ActivityDay, type UptimeData, type FleetBridge, type WidgetLoader, type ActivityWire, type UptimeWire, type FleetWire, type HomeChainPage, type HomeChainDetail, type RecallWire, type RecallRowWire } from '../../../src/ui/components/home/widgetData';
+import { localDate, summarizeActivity, fleetFromWire, type ActivityData, type ActivityMetric, type ActivityDay, type UptimeData, type FleetBridge, type WidgetLoader, type ActivityWire, type UptimeWire, type FleetWire, type HomeChainPage, type HomeChainDetail, type RecallWire, type RecallRowWire, type TokenUsageWire, type TokenUsageRowWire } from '../../../src/ui/components/home/widgetData';
 
 /** Test-only fixtures: production widgets read /api/v1/me/widgets/* (src/ui/api/endpoints/home.ts). */
 /** Deterministic local-day fixture. */
@@ -178,5 +178,40 @@ export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC
       bridge_id, telemetry_enabled: enabled,
       windows: !enabled || state === 'waiting' ? [] : Array.from({ length: WINDOWS }, (_, w) => rows(w).map((row) => ({ window_start_ms: lastStart - (WINDOWS - 1 - w) * windowMs, row }))).flat(),
     })),
+  };
+}
+
+export type TokenUsageFixtureState = 'live' | 'opted-out' | 'quiet' | 'empty';
+/**
+ * /me/widgets/token-usage: mock-bridge-0 runs Claude and Codex (one Codex window unpriced),
+ * mock-bridge-1 runs Claude, mock-bridge-2 has telemetry off. Windows hold only non-zero usage rows.
+ */
+export function tokenUsageFixture(state: TokenUsageFixtureState = 'live', now = Date.UTC(2026, 11, 6, 9, 12)): TokenUsageWire {
+  const windowMs = 30 * 60 * 1000;
+  const lastStart = now - now % windowMs - windowMs;
+  const row = (metric: string, provider: string, sum: number, count = 1): TokenUsageRowWire => ({ metric, provider, sum, count });
+  const usage = (provider: string, scale: number, unpriced = 0): TokenUsageRowWire[] => [
+    row('usage.input_tokens', provider, 1_000 * scale),
+    row('usage.cache_read_tokens', provider, 20_000 * scale),
+    row('usage.cache_write_tokens', provider, 2_000 * scale),
+    row('usage.output_tokens', provider, 500 * scale),
+    row('usage.reasoning_tokens', provider, 100 * scale),
+    row('usage.cost_usd_micros', provider, 25_000 * scale),
+    ...(unpriced ? [row('usage.unpriced_count', provider, unpriced, unpriced)] : []),
+  ];
+  const live = state === 'live';
+  return {
+    window_ms: windowMs,
+    bridges: state === 'empty' ? [] : [
+      { bridge_id: 'mock-bridge-0', telemetry_enabled: state !== 'opted-out', windows: !live ? [] : [
+        { window_start_ms: lastStart - 6 * windowMs, rows: [...usage('claude', 2), ...usage('codex', 1)] },
+        { window_start_ms: lastStart - 2 * windowMs, rows: usage('codex', 1, 2) },
+        { window_start_ms: lastStart, rows: usage('claude', 1) },
+      ] },
+      { bridge_id: 'mock-bridge-1', telemetry_enabled: state !== 'opted-out', windows: !live ? [] : [
+        { window_start_ms: lastStart - windowMs, rows: usage('claude', 3) },
+      ] },
+      { bridge_id: 'mock-bridge-2', telemetry_enabled: false, windows: [] },
+    ],
   };
 }

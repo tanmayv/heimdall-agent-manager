@@ -8,7 +8,7 @@ import "core:testing"
 test_home_layout_defaults_and_canonical_reads :: proc(t: ^testing.T) {
 	layout := home_layout_default()
 	testing.expect_value(t, layout.version, i64(0))
-	testing.expect_value(t, len(layout.widgets), 6)
+	testing.expect_value(t, len(layout.widgets), 7)
 	testing.expect_value(t, layout.widgets[0].id, "activity")
 	testing.expect_value(t, layout.widgets[0].width, 2)
 	testing.expect_value(t, layout.widgets[1].id, "chains")
@@ -26,7 +26,7 @@ test_home_layout_defaults_and_canonical_reads :: proc(t: ^testing.T) {
 	err: Domain_Error
 	layout, err = home_layout_parse(`{"version":7,"widgets":[{"id":"retired"},{"id":"fleet","width":1,"hidden":true,"options":{"mobile_order":0,"custom":{"list":[true,"text",4]}}},{"id":"uptime","width":9,"hidden":"true"},{"id":"fleet","width":2,"hidden":false}]}`, false)
 	if !testing.expect_value(t, err.code, Error_Code.None) do return
-	testing.expect_value(t, len(layout.widgets), 6)
+	testing.expect_value(t, len(layout.widgets), 7)
 	testing.expect_value(t, layout.widgets[0].id, "fleet")
 	testing.expect(t, layout.widgets[0].width == 1 && layout.widgets[0].hidden)
 	order, valid := home_layout_integer(layout.widgets[0].options["mobile_order"])
@@ -70,7 +70,7 @@ test_home_layout_write_schema_rejects_invalid_fields :: proc(t: ^testing.T) {
 	}
 	valid, err := home_layout_parse(`{"version":0,"widgets":[{"id":"uptime","width":2,"hidden":true,"options":{"mobile_order":9007199254740991}}]}`, true)
 	testing.expect_value(t, err.code, Error_Code.None)
-	testing.expect_value(t, len(valid.widgets), 6)
+	testing.expect_value(t, len(valid.widgets), 7)
 	testing.expect_value(t, valid.widgets[0].id, "uptime")
 }
 

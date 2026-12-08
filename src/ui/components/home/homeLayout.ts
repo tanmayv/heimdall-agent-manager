@@ -6,6 +6,7 @@ export const HOME_WIDGETS = [
   { id: 'agents', name: 'Agents', description: 'Running agents, their context window and provider', width: 1 },
   { id: 'fleet', name: 'Fleet', description: 'Default and per-agent provider and model', width: 2 },
   { id: 'recall', name: 'Recall health', description: 'Recall latency, semantic share and index size per bridge (opt-in telemetry)', width: 2 },
+  { id: 'token_usage', name: 'Token usage by provider', description: 'Tokens and cost per provider for one or all bridges (opt-in telemetry)', width: 2 },
 ] as const;
 export type HomeWidgetId = typeof HOME_WIDGETS[number]['id'];
 export interface HomeWidgetLayout {
@@ -54,7 +55,7 @@ export function setWidgetHidden(layout: HomeLayout, id: HomeWidgetId, hidden: bo
   return { ...layout, widgets: layout.widgets.map((item) => item.id === id ? { ...item, hidden } : item) };
 }
 /** Move into a target slot while retaining hidden widgets and their previous positions. */
-const MOBILE_ORDER: Record<HomeWidgetId, number> = { uptime: 0, agents: 1, chains: 2, fleet: 3, recall: 4, activity: 5 };
+const MOBILE_ORDER: Record<HomeWidgetId, number> = { uptime: 0, agents: 1, chains: 2, fleet: 3, recall: 4, token_usage: 5, activity: 6 };
 /** Mobile ranks live in options so the desktop array order and width stay unchanged. */
 function mobileRank(widget: HomeWidgetLayout) {
   const rank = widget.options?.mobile_order;

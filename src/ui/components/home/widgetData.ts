@@ -1,4 +1,5 @@
 import type { ChainListItem } from '../../api/endpoints/tasks';
+import { formatUsd } from '../extension/tokenUsageModel';
 
 export type WidgetResource<T> =
   | { status: 'loading' }
@@ -273,5 +274,123 @@ export function recallFromWire(data: RecallWire, labels: Record<string, string> 
         series, days,
       };
     }),
+  };
+}
+
+/* Token usage by provider (opt-in bridge telemetry usage.* counters; docs/bridge-telemetry.md). */
+export interface TokenUsageRowWire { metric: string; provider: string; sum: number; count: number }
+export interface TokenUsageWire {
+  window_ms: number;
+  bridges: { bridge_id: string; telemetry_enabled: boolean; windows: { window_start_ms: number; rows: TokenUsageRowWire[] | null }[] | null }[];
+}
+export type TokenUsageDays = 1 | 7 | 30;
+export const TOKEN_USAGE_RANGES: { days: TokenUsageDays; label: string; span: string }[] = [
+  { days: 1, label: '24 h', span: 'the last 24 hours' },
+  { days: 7, label: '7 d', span: 'the last 7 days' },
+  { days: 30, label: '30 d', span: 'the last 30 days' },
+];
+/** Select value for the summed view of every bridge that reports telemetry. */
+export const TOKEN_USAGE_ALL_BRIDGES = 'all';
+export interface TokenUsageCounts {
+  /** Uncached input. */
+  input: number; cacheRead: number; cacheWrite: number;
+  /** Output, reasoning included. */
+  output: number;
+  /** Subset of output. */
+  reasoning: number;
+  /** input + cacheRead + cacheWrite + output (reasoning is inside output), as in tokenUsageModel. */
+  total: number;
+  /** Provider-reported cost where there is one, else the bridge's pricing-table estimate. */
+  costUsd: number;
+  /** Deltas with tokens but no price: the cost is a lower bound when > 0. */
+  unpriced: number;
+}
+export interface TokenUsageWindow { start: number; rows: TokenUsageRowWire[] }
+export interface TokenUsageBridge { id: string; label: string; enabled: boolean; windows: TokenUsageWindow[] }
+export interface TokenUsageData { windowMs: number; days: TokenUsageDays; bridges: TokenUsageBridge[] }
+export interface TokenUsageProvider extends TokenUsageCounts { provider: string }
+export interface TokenUsagePoint { start: number; tokens: number }
+export type TokenUsageView =
+  | { state: 'off'; bridgeId: string | null }
+  | { state: 'empty' }
+  | { state: 'ready'; providers: TokenUsageProvider[]; totals: TokenUsageCounts; series: TokenUsagePoint[]; bucketMs: number };
+
+const TOKEN_USAGE_FIELDS: Record<string, keyof Omit<TokenUsageCounts, 'total'>> = {
+  'usage.input_tokens': 'input',
+  'usage.cache_read_tokens': 'cacheRead',
+  'usage.cache_write_tokens': 'cacheWrite',
+  'usage.output_tokens': 'output',
+  'usage.reasoning_tokens': 'reasoning',
+  'usage.cost_usd_micros': 'costUsd',
+  'usage.unpriced_count': 'unpriced',
+};
+const TOKEN_CHANNELS = new Set(['usage.input_tokens', 'usage.cache_read_tokens', 'usage.cache_write_tokens', 'usage.output_tokens']);
+const emptyCounts = (): TokenUsageCounts => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0, costUsd: 0, unpriced: 0 });
+const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
+export function tokenUsageFromWire(data: TokenUsageWire, days: TokenUsageDays, labels: Record<string, string> = {}): TokenUsageData {
+  return {
+    windowMs: data.window_ms, days,
+    bridges: (data.bridges || []).map((bridge) => ({
+      id: bridge.bridge_id, label: labels[bridge.bridge_id] || bridge.bridge_id, enabled: bridge.telemetry_enabled,
+      windows: (bridge.windows || []).map((window) => ({ start: window.window_start_ms, rows: window.rows || [] }))
+        .sort((a, b) => a.start - b.start),
+    })),
+  };
+}
+/** Sparkline grain per range: 30-minute windows for 24 h, 4 hours for 7 d, one UTC day for 30 d. */
+export function tokenUsageBucketMs(days: TokenUsageDays, windowMs: number): number {
+  return days === 1 ? windowMs : days === 7 ? 4 * 60 * 60 * 1000 : DAY_MS;
+}
+/** Per-provider sums (largest first), totals and a zero-filled token series over the range ending at `now`. */
+export function tokenUsageView(data: TokenUsageData, bridgeId: string, now: number): TokenUsageView {
+  const all = bridgeId === TOKEN_USAGE_ALL_BRIDGES;
+  const picked = all ? data.bridges : data.bridges.filter((bridge) => bridge.id === bridgeId);
+  const reporting = picked.filter((bridge) => bridge.enabled);
+  if (!reporting.length) return { state: 'off', bridgeId: all || !picked[0] ? null : picked[0].id };
+  const bucketMs = tokenUsageBucketMs(data.days, data.windowMs);
+  const end = now - now % bucketMs + bucketMs;
+  const count = Math.round(data.days * DAY_MS / bucketMs);
+  const first = end - count * bucketMs;
+  const series: TokenUsagePoint[] = Array.from({ length: count }, (_, i) => ({ start: first + i * bucketMs, tokens: 0 }));
+  const providers = new Map<string, TokenUsageProvider>();
+  for (const bridge of reporting) for (const window of bridge.windows) for (const row of window.rows) {
+    const field = TOKEN_USAGE_FIELDS[row.metric];
+    if (!field || !row.provider) continue;
+    const value = finite(field === 'unpriced' ? row.count : row.sum);
+    if (!value) continue;
+    const entry = providers.get(row.provider) || { provider: row.provider, ...emptyCounts() };
+    entry[field] += field === 'costUsd' ? value / 1_000_000 : value;
+    providers.set(row.provider, entry);
+    if (TOKEN_CHANNELS.has(row.metric)) {
+      // A window just before the first aligned bucket still belongs to the range.
+      const point = series[Math.max(0, Math.floor((window.start - first) / bucketMs))];
+      if (point) point.tokens += value;
+    }
+  }
+  const rows = [...providers.values()]
+    .map((entry) => ({ ...entry, total: entry.input + entry.cacheRead + entry.cacheWrite + entry.output }))
+    .filter((entry) => entry.total > 0 || entry.costUsd > 0 || entry.unpriced > 0)
+    .sort((a, b) => b.total - a.total || b.costUsd - a.costUsd || a.provider.localeCompare(b.provider));
+  if (!rows.length) return { state: 'empty' };
+  const totals = rows.reduce((sum, entry) => {
+    for (const key of Object.keys(sum) as (keyof TokenUsageCounts)[]) sum[key] += entry[key];
+    return sum;
+  }, emptyCounts());
+  return { state: 'ready', providers: rows, totals, series, bucketMs };
+}
+export interface TokenUsageCost {
+  text: string;
+  /** true when some usage had no price, so the figure is an estimate (a lower bound). */
+  estimate: boolean;
+  title: string;
+}
+export function tokenUsageCost(counts: Pick<TokenUsageCounts, 'costUsd' | 'unpriced'>): TokenUsageCost {
+  const source = 'Reported by the provider where available, otherwise estimated from the pricing table';
+  if (counts.unpriced <= 0) return { text: formatUsd(counts.costUsd), estimate: false, title: source };
+  const requests = `${counts.unpriced.toLocaleString('en-GB')} request${counts.unpriced === 1 ? '' : 's'}`;
+  return {
+    text: counts.costUsd > 0 ? `~${formatUsd(counts.costUsd)}` : 'Unpriced', estimate: true,
+    title: `Estimate: ${requests} had no price, so the cost is at least this much. ${source}.`,
   };
 }
