@@ -535,3 +535,69 @@ test_claude_billing_and_account_hold_are_profile_quota :: proc(t: ^testing.T) {
 		testing.expectf(t, !generic || g.reason_code != c.reason, "%s: generic %v", c.kind, g)
 	}
 }
+
+// Copilot CLI 1.0.91's own messages for its CAPI quota and rate-limit codes
+// (prebuilds/linux-x64/runtime.node, dawnstar 2026-12-08), as its TUI and
+// `copilot -p` print them, and the codes its session.error events carry.
+@(private = "file")
+COPILOT_CREDITS_MONTH :: "You've run out of your included AI credits for the month. Manage budget: https://github.com/settings/copilot/features"
+@(private = "file")
+COPILOT_CREDITS :: "You've run out of your AI credits. Manage budget: https://github.com/settings/copilot/features"
+@(private = "file")
+COPILOT_ADDITIONAL :: "You've reached your additional usage limit for your plan. Go to https://github.com/settings/copilot/features for more details."
+@(private = "file")
+COPILOT_SESSION_CAP :: "You've reached the spending limit for this session. Start a new session to continue."
+@(private = "file")
+COPILOT_WEEKLY :: "You've reached your weekly rate limit. Learn More (https://docs.github.com/copilot/concepts/rate-limits)."
+
+@(test)
+test_copilot_quota_and_rate_limit_rules :: proc(t: ^testing.T) {
+	Pty_Case :: struct { screen: string, kind: Provider_Fault_Kind, scope: Provider_Fault_Scope, reason: string, retry: i64 }
+	pty_cases := []Pty_Case{
+		{fmt.tprintf("\n ✗ %s\n", COPILOT_CREDITS_MONTH), .Quota_Exhausted, .Profile, "copilot_quota_exhausted", PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{COPILOT_CREDITS, .Quota_Exhausted, .Profile, "copilot_quota_exhausted", PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		// Wrapped by the terminal mid-phrase, with the U+2019 apostrophe.
+		{"You’ve reached your additional usage\nlimit for your plan. Go to https://github.com/settings", .Quota_Exhausted, .Profile, "copilot_quota_exhausted", PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{COPILOT_WEEKLY, .Rate_Limited, .Profile, "copilot_rate_limited", PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{"You've hit your rate limit. Please wait for your limit to reset", .Rate_Limited, .Profile, "copilot_rate_limited", PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		{"You've hit the rate limit for this model. Please switch models or wait for your limit to reset", .Rate_Limited, .Entry, "copilot_rate_limited", PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		{"You've hit your session rate limit.", .Rate_Limited, .Entry, "copilot_rate_limited", PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		// The TUI's auto-mode dialog (app.js) waits for a keypress.
+		{"Switch to auto mode?\nYou've been rate limited on the current model. Would you like to switch to auto mode to continue?", .Rate_Limited, .Entry, "copilot_rate_limited", PROVIDER_FAULT_RATE_COOLDOWN_MS},
+	}
+	for c in pty_cases {
+		f, ok := provider_match_pty_fault("copilot", c.screen, .Runtime)
+		testing.expectf(t, ok && f.kind == c.kind && f.scope == c.scope && f.reason_code == c.reason && f.retry_after_ms == c.retry, "%q: got %v", c.screen, f)
+	}
+	// The per-session spending cap is cleared by a new session, and an agent
+	// talking about rate limits mid-session is not a fault.
+	for screen in ([]string{COPILOT_SESSION_CAP, "I'll add a rate limit to the API handler and retry on 429 Too Many Requests."}) {
+		f, ok := provider_match_pty_fault("copilot", screen, .Runtime)
+		testing.expectf(t, !ok, "%q: got %v", screen, f)
+	}
+
+	// The session.error inputs the bridge's events reader builds: error_type
+	// is the errorCode, else the errorType category; status from statusCode.
+	Acp_Case :: struct { input: Acp_Fault_Input, kind: Provider_Fault_Kind, scope: Provider_Fault_Scope, retry: i64 }
+	acp_cases := []Acp_Case{
+		{{error_type = "quota_exceeded", http_status = 402, message = COPILOT_CREDITS_MONTH, data_json = `{"status":402}`}, .Quota_Exhausted, .Profile, PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{{error_type = "additional_spend_limit_reached", message = COPILOT_ADDITIONAL}, .Quota_Exhausted, .Profile, PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{{error_type = "quota", message = "quota without a code"}, .Quota_Exhausted, .Profile, PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{{error_type = "user_weekly_rate_limited", http_status = 429, message = COPILOT_WEEKLY, data_json = `{"status":429}`}, .Rate_Limited, .Profile, PROVIDER_FAULT_QUOTA_COOLDOWN_MS},
+		{{error_type = "user_global_rate_limited", http_status = 429, data_json = `{"status":429}`}, .Rate_Limited, .Profile, PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		{{error_type = "user_model_rate_limited", http_status = 429, data_json = `{"status":429}`}, .Rate_Limited, .Entry, PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		{{error_type = "integration_rate_limited"}, .Rate_Limited, .Entry, PROVIDER_FAULT_RATE_COOLDOWN_MS},
+		// Observed: a retried 429 with no CAPI code (errorType only).
+		{{error_type = "rate_limit", http_status = 429, data_json = `{"status":429}`,
+		  message = "Failed to get response from the AI model; retried 5 times (total retry wait time: 5.59 seconds) Last error: 429 fake rate_limited message"},
+		 .Rate_Limited, .Entry, PROVIDER_FAULT_RATE_COOLDOWN_MS},
+	}
+	for c in acp_cases {
+		f, ok := provider_match_acp_fault("copilot", c.input, .Runtime)
+		want := "copilot_quota_exhausted" if c.kind == .Quota_Exhausted else "copilot_rate_limited"
+		testing.expectf(t, ok && f.kind == c.kind && f.scope == c.scope && f.reason_code == want && f.retry_after_ms == c.retry, "%s: got %v", c.input.error_type, f)
+	}
+	// The session cap is not filed as a fault at all.
+	f, ok := provider_match_acp_fault("copilot", {error_type = "session_quota_exceeded", http_status = 402, message = COPILOT_SESSION_CAP, data_json = `{"status":402}`}, .Runtime)
+	testing.expectf(t, !ok, "session cap: got %v", f)
+}

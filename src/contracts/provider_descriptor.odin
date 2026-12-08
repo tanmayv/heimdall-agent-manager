@@ -30,8 +30,10 @@ Provider_Model_Probe :: enum u8 { None, Claude_Control, Codex_App_Server, Pi_Rpc
 // (acp_turn_outcome.odin). Antigravity reports an upstream API failure (quota,
 // rate limit, account verification) as a chat message and stopReason end_turn;
 // its own session log ends that turn with an error step, which the bridge
-// reads to fail the runtime with a classified provider fault.
-Provider_Turn_Outcome :: enum u8 { None, Antigravity_Session_Log }
+// reads to fail the runtime with a classified provider fault. Copilot CLI does
+// the same ("Error: ..." chunk, end_turn) and records a session.error event in
+// <COPILOT_HOME>/session-state/<sessionId>/events.jsonl.
+Provider_Turn_Outcome :: enum u8 { None, Antigravity_Session_Log, Copilot_Session_Events }
 
 // Which Heimdall extension mechanism a provider supports (None: not installable).
 Provider_Extension_Kind :: enum u8 { None, Claude_Plugin, Codex_Plugin, Antigravity_Plugin }
@@ -225,12 +227,62 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Copilot_Rpc,
 		install_hint = "install GitHub Copilot CLI (npm package @github/copilot)",
 		auth_guidance = "Run copilot login on the bridge host using the selected provider profile and its COPILOT_HOME, or configure the profile's sensitive COPILOT_GITHUB_TOKEN or COPILOT_PROVIDER_* environment rows, then restart this instance.",
-		// Not installed on the probe host: only the catalog's startup
-		// blocked_patterns (080) are known; quota falls to the generic rules.
+		// Observed (copilot 1.0.91 on dawnstar, 2026-12-08, loopback model
+		// endpoint): a failed model call ends the ACP turn with end_turn and an
+		// "Error: <message>" chunk; the session's events.jsonl records
+		// session.error {errorType, errorCode, message, statusCode}, which the
+		// bridge's reader (turn_outcome) turns into error_type = errorCode,
+		// else errorType. Codes and messages are the runtime's own
+		// (prebuilds/linux-x64/runtime.node and
+		// schemas/session-events.schema.json): quota codes quota_exceeded,
+		// additional_spend_limit_reached (session_quota_exceeded is a
+		// per-session spending cap a new session clears, so it is not a
+		// profile fault); rate-limit codes user_weekly_rate_limited,
+		// user_global_rate_limited, user_model_rate_limited,
+		// integration_rate_limited, rate_limited. AI credits and the weekly
+		// and global limits belong to the GitHub account (Profile); a
+		// per-model or generic throttle cools only the entry.
+		turn_outcome = .Copilot_Session_Events,
 		fault_rules = {
 			pty_rules = {
 				{kind = .Auth_Required, scope = .Profile, phase = .Both, reason_code = "copilot_auth_required",
 				 patterns = {"Authorization error. Your credentials may be expired or invalid.", "Run /login to sign in"}},
+				// The runtime's own messages for the quota and rate-limit codes
+				// (and the TUI's auto-mode prompt for an eligible rate limit),
+				// specific enough not to match an agent that mentions a limit.
+				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "copilot_quota_exhausted",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {
+					"You've run out of your included AI credits", "You've run out of your AI credits",
+					"You've reached your additional usage limit for your plan",
+				 }},
+				{kind = .Rate_Limited, scope = .Profile, phase = .Both, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 patterns = {"You've reached your weekly rate limit"}},
+				{kind = .Rate_Limited, scope = .Profile, phase = .Both, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 patterns = {"You've hit your rate limit"}},
+				{kind = .Rate_Limited, scope = .Entry, phase = .Both, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 patterns = {
+					"You've hit the rate limit for this model", "You've hit your session rate limit",
+					"You've been rate limited on the current model",
+				 }},
+			},
+			acp_rules = {
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "copilot_quota_exhausted",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"quota_exceeded", "additional_spend_limit_reached", "quota"}},
+				// A weekly limit lasts for days: wait like a quota, not a throttle.
+				{kind = .Rate_Limited, scope = .Profile, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"user_weekly_rate_limited"}},
+				{kind = .Rate_Limited, scope = .Profile, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 error_types = {"user_global_rate_limited"}},
+				{kind = .Rate_Limited, scope = .Entry, reason_code = "copilot_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 error_types = {"user_model_rate_limited", "integration_rate_limited", "rate_limited", "rate_limit"}},
 			},
 		},
 	},

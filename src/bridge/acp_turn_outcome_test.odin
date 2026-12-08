@@ -171,7 +171,7 @@ agy_test_db :: proc(dir, session: string) -> string {
 }
 
 @(private = "file")
-agy_test_check :: proc(home, session, stop: string, between: proc(t: ^testing.T, path: string), t: ^testing.T, path: string) -> (contracts.Acp_Fault_Input, bool, ACP_Agy_Log_Status, ACP_Agy_Log_Status) {
+agy_test_check :: proc(home, session, stop: string, between: proc(t: ^testing.T, path: string), t: ^testing.T, path: string) -> (contracts.Acp_Fault_Input, bool, ACP_Turn_Log_Status, ACP_Turn_Log_Status) {
 	b, begin_status := acp_agy_log_begin(home, session)
 	defer acp_agy_log_baseline_delete(&b)
 	if between != nil do between(t, path)
@@ -255,9 +255,9 @@ acp_agy_log_missing_or_invalid_falls_back_to_stop_reason :: proc(t: ^testing.T) 
 	}
 	// A home that does not exist, and no home.
 	_, status = acp_agy_log_begin(strings.concatenate({h.home, "/nope"}, context.temp_allocator), AGY_TEST_SESSION)
-	testing.expect_value(t, status, ACP_Agy_Log_Status.Absent)
+	testing.expect_value(t, status, ACP_Turn_Log_Status.Absent)
 	_, status = acp_agy_log_begin("", AGY_TEST_SESSION)
-	testing.expect_value(t, status, ACP_Agy_Log_Status.Absent)
+	testing.expect_value(t, status, ACP_Turn_Log_Status.Absent)
 	// A corrupt db is unreadable: typed-only, and the turn is not failed.
 	path := agy_test_db(agy_test_conversations(h), AGY_TEST_SESSION)
 	testing.expect(t, os.write_entire_file(path, "this is not a sqlite database at all, just bytes........") == nil)
@@ -289,7 +289,7 @@ acp_agy_log_rejects_links_and_replaced_files :: proc(t: ^testing.T) {
 	testing.expect(t, os.symlink(strings.concatenate({elsewhere.home, "/antigravity-cli"}, context.temp_allocator), alt) == nil)
 	os.remove_all(strings.concatenate({h.home, "/antigravity-cli"}, context.temp_allocator))
 	_, status := acp_agy_log_begin(h.home, AGY_TEST_SESSION)
-	testing.expect_value(t, status, ACP_Agy_Log_Status.Rejected)
+	testing.expect_value(t, status, ACP_Turn_Log_Status.Rejected)
 	os.remove(alt)
 
 	// The db replaced during the turn (another file under the same name).
@@ -350,7 +350,7 @@ agy_runtime_turn :: proc(t: ^testing.T, instance, home, session, stop: string, s
 	t4_runtime_open(f, instance, "/unused", "antigravity")
 	acp_runtime_replace(&f.r.session, session); acp_runtime_replace(&f.r.d.phase, "ready")
 	f.r.d.ready = true
-	// The home this instance's launch env resolves to (acp_agy_runtime_home).
+	// The home this instance's launch env resolves to (acp_turn_outcome_runtime_home).
 	f.r.turn_outcome.home_resolved = true; acp_runtime_replace(&f.r.turn_outcome.home, home)
 	acp_driver_acp_prompt(f.r, {id = "input-agy", text = "hello"})
 	if !acp_test_wait(t, &f.f, .Writes, 1) do return
