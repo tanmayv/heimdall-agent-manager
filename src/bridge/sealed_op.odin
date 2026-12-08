@@ -173,7 +173,12 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		return .Exempt, "F3: release signature verification"
 	case "work_delivery_git", "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
-	case "shell_restart", "context_window_op", "set_telemetry", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
+	case "set_telemetry":
+		// Turning telemetry off needs nothing; turning it on follows the account
+		// switch, relayed at every connect, so a per-boot seal cannot carry it.
+		// Metrics go only to the user's own Hub. Deferred by decision (F9).
+		return .Exempt, "residual risk: account telemetry switch"
+	case "shell_restart", "context_window_op", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
 	     "provider_discover", "provider_models_discover", "app_release", "app_registry", "app_prepare_status", "force_reset_agent", "stop_agent",
 	     "shell_kill", "shell_signal", "agent_run_kill", "agent_run_background", "lsp_stop", "lsp_send",
 	     "speech_transcribe", "speech_synthesize", "voice_test", "event_deliver", "bot_deliver",
