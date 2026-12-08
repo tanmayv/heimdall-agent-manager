@@ -100,6 +100,7 @@ test_match_pty_fault_observed_provider_outputs :: proc(t: ^testing.T) {
 	// Absolute reset times are not parsed: the rule's default cooldown applies.
 	f, _ := provider_match_pty_fault("claude", CLAUDE_QUOTA_TUI, .Runtime)
 	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	testing.expect(t, !f.reset_known, "a rule default is not a stated reset")
 	// Auth has no default cooldown (cleared by login, not time).
 	f, _ = provider_match_pty_fault("kiro", KIRO_AUTH_TUI, .Startup)
 	testing.expect_value(t, f.retry_after_ms, i64(0))
@@ -345,9 +346,14 @@ test_antigravity_acp_rules :: proc(t: ^testing.T) {
 	// The real string's reset ("Resets in 123h22m46s") becomes the cooldown.
 	f, _ := provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP}, .Runtime)
 	testing.expect_value(t, f.retry_after_ms, 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS)
+	testing.expect(t, f.reset_known, "Resets in is the provider's stated reset")
 	// A structured hint wins over the text.
 	f, _ = provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP, data_json = `{"retry_after_ms":5000}`}, .Runtime)
 	testing.expect_value(t, f.retry_after_ms, i64(5000))
+	testing.expect(t, f.reset_known)
+	// No reset in the text: the rule default, not a stated reset.
+	f, _ = provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = "Individual quota reached."}, .Runtime)
+	testing.expect(t, f.kind == .Quota_Exhausted && f.retry_after_ms == PROVIDER_FAULT_QUOTA_COOLDOWN_MS && !f.reset_known, "default-duration quota")
 }
 
 @(test)
@@ -401,7 +407,7 @@ test_match_acp_fault_reset_time :: proc(t: ^testing.T) {
 	}
 	for d in data {
 		f, ok := match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
-		testing.expectf(t, ok && near(f.retry_after_ms, hour), "%s: got %d", d, f.retry_after_ms)
+		testing.expectf(t, ok && near(f.retry_after_ms, hour) && f.reset_known, "%s: got %d", d, f.retry_after_ms)
 	}
 	// Capped at the 7-day maximum.
 	far := fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) + 30 * 86400)
@@ -411,13 +417,14 @@ test_match_acp_fault_reset_time :: proc(t: ^testing.T) {
 	both := fmt.tprintf(`{{"errorKind":"rate_limit","retryAfter":12,"resetsAt":%d}}`, in_hour)
 	f, _ = match_acp_fault(nil, {code = -32603, data_json = both}, .Runtime)
 	testing.expect_value(t, f.retry_after_ms, 12 * PROVIDER_FAULT_SECOND_MS)
+	testing.expect(t, f.reset_known, "retry-after is a stated reset")
 	for d in ([]string{
 		fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) - 60),
 		`{"errorKind":"rate_limit","resetsAt":"next tuesday"}`,
 		`{"errorKind":"rate_limit","resetsAt":-5}`,
 	}) {
 		f, _ = match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
-		testing.expectf(t, f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS, "%s: got %d", d, f.retry_after_ms)
+		testing.expectf(t, f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS && !f.reset_known, "%s: got %d", d, f.retry_after_ms)
 	}
 }
 

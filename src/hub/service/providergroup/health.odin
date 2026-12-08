@@ -33,6 +33,9 @@ Cooldown :: struct {
 	kind:        contracts.Provider_Fault_Kind,
 	reason_code: string,
 	until:       time.Time,
+	// until is the provider's stated reset (Provider_Fault.reset_known), not
+	// a default duration; a user retry keeps such a quota cooldown.
+	reset_known: bool,
 }
 
 // Default cooldowns when the fault carries no retry hint (Open Decision #4).
@@ -71,18 +74,20 @@ health_key :: proc(scope: contracts.Provider_Fault_Scope, bridge_id, provider, p
 
 // fault_cooldown is how long a fault blocks its scope; ok is false for faults
 // that do not cool a choice down (none, transient, fatal: the existing retry
-// and hold handling owns those).
-fault_cooldown :: proc(fault: contracts.Provider_Fault) -> (time.Duration, bool) {
+// and hold handling owns those). reset_known is true when the duration is the
+// fault's provider-stated hint (never for auth, which ignores hints).
+fault_cooldown :: proc(fault: contracts.Provider_Fault) -> (duration: time.Duration, ok: bool, reset_known: bool) {
 	hint := time.Duration(fault.retry_after_ms) * time.Millisecond
+	known := fault.reset_known && fault.retry_after_ms > 0
 	#partial switch fault.kind {
 	case .Auth_Required:
-		return AUTH_COOLDOWN, true
+		return AUTH_COOLDOWN, true, false
 	case .Quota_Exhausted, .Rate_Limited:
-		return hint if fault.retry_after_ms > 0 else QUOTA_COOLDOWN, true
+		return hint if fault.retry_after_ms > 0 else QUOTA_COOLDOWN, true, known
 	case .Model_Unavailable:
-		return hint if fault.retry_after_ms > 0 else MODEL_UNAVAILABLE_COOLDOWN, true
+		return hint if fault.retry_after_ms > 0 else MODEL_UNAVAILABLE_COOLDOWN, true, known
 	}
-	return 0, false
+	return 0, false, false
 }
 
 // health_record cools down the fault's scope for (bridge, provider, profile,
@@ -90,7 +95,7 @@ fault_cooldown :: proc(fault: contracts.Provider_Fault) -> (time.Duration, bool)
 // false when the fault kind does not cool down.
 health_record :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, model: string, fault: contracts.Provider_Fault, now: time.Time) -> bool {
 	if h == nil || bridge_id == "" || provider == "" do return false
-	duration, cools := fault_cooldown(fault)
+	duration, cools, known := fault_cooldown(fault)
 	if !cools do return false
 	until := time.time_add(now, duration)
 	key := health_key(fault.scope, bridge_id, provider, profile, model)
@@ -100,10 +105,10 @@ health_record :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, m
 	if existing, found := h.cooldowns[key]; found {
 		if time.diff(existing.until, until) <= 0 do return true
 		delete(existing.reason_code, h.allocator)
-		h.cooldowns[key] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until}
+		h.cooldowns[key] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until, reset_known = known}
 		return true
 	}
-	h.cooldowns[strings.clone(key, h.allocator)] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until}
+	h.cooldowns[strings.clone(key, h.allocator)] = Cooldown{scope = fault.scope, kind = fault.kind, reason_code = strings.clone(fault.reason_code, h.allocator), until = until, reset_known = known}
 	return true
 }
 
@@ -134,8 +139,13 @@ health_cooling :: proc(h: ^Provider_Group_Health, bridge_id, provider, profile, 
 // health_clear drops cooldowns on bridge_id: every one when provider is "",
 // else that provider's (all scopes), narrowed to one profile when profile is
 // set (its Profile and Entry cooldowns; a Provider-scope cooldown is kept,
-// since it was not about that profile). Returns how many were dropped.
-health_clear :: proc(h: ^Provider_Group_Health, bridge_id: string, provider := "", profile := "") -> int {
+// since it was not about that profile). With keep_known_quota_until set (a
+// user Start/Restart passes now, REQ-AGYQ-8), a Quota_Exhausted cooldown with
+// a provider-stated reset still in the future at that time is kept too; auth,
+// model, rate-limit and default-duration quota cooldowns go as before. The
+// manual clear (clear_cooldowns) leaves it unset and drops everything matched.
+// Returns how many were dropped.
+health_clear :: proc(h: ^Provider_Group_Health, bridge_id: string, provider := "", profile := "", keep_known_quota_until := time.Time{}) -> int {
 	if h == nil do return 0
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
@@ -148,6 +158,7 @@ health_clear :: proc(h: ^Provider_Group_Health, bridge_id: string, provider := "
 		if provider != "" && profile != "" {
 			if parts[0] == "P" || len(parts) < 4 || parts[3] != domain.profile_effective_id(provider, profile) do continue
 		}
+		if cooldown_keeps_on_user_retry(h.cooldowns[key], keep_known_quota_until) do continue
 		append(&doomed, key)
 	}
 	for key in doomed {
@@ -156,6 +167,15 @@ health_clear :: proc(h: ^Provider_Group_Health, bridge_id: string, provider := "
 		delete(stored_key, h.allocator)
 	}
 	return len(doomed)
+}
+
+// cooldown_keeps_on_user_retry: a quota cooldown whose reset the provider
+// stated outlives a user retry at `at` until that reset (a zero `at` keeps
+// nothing).
+@(private)
+cooldown_keeps_on_user_retry :: proc(c: Cooldown, at: time.Time) -> bool {
+	if at == {} do return false
+	return c.kind == .Quota_Exhausted && c.reset_known && time.diff(at, c.until) > 0
 }
 
 // health_clear_entry drops the Entry-scope cooldown of one choice (a user

@@ -24,7 +24,8 @@ import jsonx "odin_test:lib/jsonx"
 // - fault_kind / fault_scope (REQ-DET-1): a classified provider fault (auth,
 //          quota, rate limit, ...) and how far it reaches, for Provider Group
 //          failover. Sent only when fault_kind is set; the fault's reason code
-//          travels as cause and its hint as retry_after_ms.
+//          travels as cause and its hint as retry_after_ms; reset_known
+//          (sent only when true) says that hint is the provider's stated reset.
 //
 // Only the top-level "error" object of a frame is read, so an error nested inside a
 // result payload (a batch item) never fails the whole frame.
@@ -183,6 +184,7 @@ Wire_Error :: struct {
 	scope:          string,
 	fault_kind:     Provider_Fault_Kind,  // .None: not a classified provider fault
 	fault_scope:    Provider_Fault_Scope, // meaningful only when fault_kind is set
+	reset_known:    bool,                 // retry_after_ms is the provider's stated reset (Provider_Fault.reset_known)
 }
 
 // wire_error builds an error whose class defaults to the code's table class.
@@ -197,14 +199,17 @@ wire_error_from_bridge :: proc(cause: Bridge_Log_Code, class: Bridge_Error_Class
 }
 
 // wire_error_with_fault attaches a classified provider fault: its kind and
-// scope, its reason code as cause (when err has none) and its retry hint
-// (when err has none).
+// scope, its reason code as cause (when err has none) and its retry hint with
+// reset_known (when err has no hint of its own).
 wire_error_with_fault :: proc(err: Wire_Error, fault: Provider_Fault) -> Wire_Error {
 	out := err
 	out.fault_kind = fault.kind
 	out.fault_scope = fault.scope
 	if out.cause == "" do out.cause = fault.reason_code
-	if out.retry_after_ms <= 0 && fault.retry_after_ms > 0 do out.retry_after_ms = fault.retry_after_ms
+	if out.retry_after_ms <= 0 && fault.retry_after_ms > 0 {
+		out.retry_after_ms = fault.retry_after_ms
+		out.reset_known = fault.reset_known
+	}
 	return out
 }
 
@@ -220,6 +225,7 @@ Wire_Error_Json :: struct {
 	scope:          string     `json:"scope,omitempty"`,
 	fault_kind:     string     `json:"fault_kind,omitempty"`,
 	fault_scope:    string     `json:"fault_scope,omitempty"`,
+	reset_known:    bool       `json:"reset_known,omitempty"`,
 }
 
 // wire_error_json_value is err as a Wire_Error_Json.
@@ -235,6 +241,7 @@ wire_error_json_value :: proc(err: Wire_Error) -> Wire_Error_Json {
 	if err.fault_kind != .None {
 		out.fault_kind = provider_fault_kind_name(err.fault_kind)
 		out.fault_scope = provider_fault_scope_name(err.fault_scope)
+		out.reset_known = err.reset_known && err.retry_after_ms > 0
 	}
 	return out
 }
@@ -262,6 +269,7 @@ write_wire_error :: proc(b: ^strings.Builder, err: Wire_Error) {
 		strings.write_string(b, "\",\"fault_scope\":\"")
 		write_json_string(b, provider_fault_scope_name(err.fault_scope))
 		strings.write_string(b, "\"")
+		if err.reset_known && err.retry_after_ms > 0 do strings.write_string(b, ",\"reset_known\":true")
 	}
 	strings.write_string(b, "}")
 }
@@ -306,6 +314,11 @@ wire_error_parse :: proc(body: string, allocator := context.allocator) -> (err: 
 	#partial switch n in obj["retry_after_ms"] {
 	case json.Integer: err.retry_after_ms = i64(n)
 	case json.Float:   err.retry_after_ms = i64(n)
+	}
+	// Only a fault's positive hint can be a stated reset; anything else (an
+	// older peer, a stray flag) reads as the default-duration case.
+	if known, is_bool := obj["reset_known"].(json.Boolean); is_bool {
+		err.reset_known = bool(known) && err.fault_kind != .None && err.retry_after_ms > 0
 	}
 	return err, true
 }

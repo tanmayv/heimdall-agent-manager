@@ -36,6 +36,8 @@ ACP_Runtime_Durable :: struct {
 ACP_Fault_Record :: struct {
     kind, scope, reason: string,
     retry_after_ms: i64,
+    // Provider_Fault.reset_known; absent in journals written before it (false).
+    reset_known: bool,
 }
 
 acp_fault_record_set :: proc(rec: ^ACP_Fault_Record, fault: contracts.Provider_Fault) {
@@ -44,6 +46,7 @@ acp_fault_record_set :: proc(rec: ^ACP_Fault_Record, fault: contracts.Provider_F
     acp_runtime_replace(&rec.scope, contracts.provider_fault_scope_name(fault.scope))
     acp_runtime_replace(&rec.reason, fault.reason_code)
     rec.retry_after_ms = fault.retry_after_ms
+    rec.reset_known = fault.reset_known && fault.retry_after_ms > 0
 }
 
 // The record as a fault; reason_code borrows rec.reason.
@@ -51,11 +54,12 @@ acp_fault_record_get :: proc(rec: ACP_Fault_Record) -> (contracts.Provider_Fault
     kind, ok := contracts.provider_fault_kind_parse(rec.kind)
     if !ok do return {}, false
     scope, _ := contracts.provider_fault_scope_parse(rec.scope)
-    return contracts.Provider_Fault{kind = kind, scope = scope, reason_code = rec.reason, retry_after_ms = rec.retry_after_ms}, true
+    return contracts.Provider_Fault{kind = kind, scope = scope, reason_code = rec.reason, retry_after_ms = rec.retry_after_ms, reset_known = rec.reset_known}, true
 }
 
 acp_fault_record_valid :: proc(rec: ACP_Fault_Record) -> bool {
-    if rec.kind == "" do return rec.scope == "" && rec.reason == "" && rec.retry_after_ms == 0
+    if rec.kind == "" do return rec.scope == "" && rec.reason == "" && rec.retry_after_ms == 0 && !rec.reset_known
+    if rec.reset_known && rec.retry_after_ms <= 0 do return false
     if _, ok := contracts.provider_fault_kind_parse(rec.kind); !ok do return false
     if _, ok := contracts.provider_fault_scope_parse(rec.scope); !ok do return false
     return contracts.provider_fault_reason_code_valid(rec.reason) &&
@@ -272,6 +276,7 @@ acp_classify_fault :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, er
     fault.phase = phase
     if !contracts.provider_fault_reason_code_valid(fault.reason_code) do fault.reason_code = contracts.provider_fault_kind_name(fault.kind)
     fault.retry_after_ms = clamp(fault.retry_after_ms, 0, contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+    fault.reset_known = fault.reset_known && fault.retry_after_ms > 0
     return fault, true
 }
 

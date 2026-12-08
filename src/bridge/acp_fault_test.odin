@@ -141,7 +141,19 @@ acp_fault_record_journal_round_trip_and_validation :: proc(t: ^testing.T) {
     back: ACP_Fault_Record
     testing.expect(t, json.unmarshal_string(raw, &back, allocator = context.temp_allocator) == nil)
     fault, ok := acp_fault_record_get(back)
-    testing.expect(t, ok && fault.kind == .Rate_Limited && fault.scope == .Entry && fault.reason_code == "rate_limited" && fault.retry_after_ms == 1000)
+    testing.expect(t, ok && fault.kind == .Rate_Limited && fault.scope == .Entry && fault.reason_code == "rate_limited" && fault.retry_after_ms == 1000 && !fault.reset_known)
+    // REQ-AGYQ-8: reset_known survives the journal; a journal written before
+    // it (no member) reads as a default duration.
+    known: ACP_Fault_Record
+    acp_fault_record_set(&known, {kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted", retry_after_ms = 7200_000, reset_known = true})
+    defer acp_fault_record_delete(&known)
+    known_back: ACP_Fault_Record
+    testing.expect(t, json.unmarshal_string(acp_event_json(known), &known_back, allocator = context.temp_allocator) == nil)
+    fault, ok = acp_fault_record_get(known_back)
+    testing.expect(t, ok && fault.reset_known && fault.retry_after_ms == 7200_000)
+    old: ACP_Fault_Record
+    testing.expect(t, json.unmarshal_string(`{"kind":"quota_exhausted","scope":"entry","reason":"antigravity_quota_exhausted","retry_after_ms":7200000}`, &old, allocator = context.temp_allocator) == nil)
+    testing.expect(t, !old.reset_known)
 
     d.fault = back
     testing.expect(t, !acp_driver_acp_durable_valid(&d), "a fault never stands without its error")
@@ -153,6 +165,9 @@ acp_fault_record_journal_round_trip_and_validation :: proc(t: ^testing.T) {
     testing.expect(t, !acp_driver_acp_durable_valid(&d))
     d.fault.kind = "rate_limited"; d.fault.retry_after_ms = -1
     testing.expect(t, !acp_driver_acp_durable_valid(&d))
+    d.fault.retry_after_ms = 0; d.fault.reset_known = true
+    testing.expect(t, !acp_driver_acp_durable_valid(&d), "a stated reset needs a hint")
+    d.fault.reset_known = false
     d.fault = {}; d.error = "acp_quota_exhausted"
     testing.expect(t, acp_driver_acp_durable_valid(&d))
 }
@@ -381,17 +396,21 @@ acp_fault_codex_quota_cooldown_uses_snapshot_then_message :: proc(t: ^testing.T)
     fault, ok := acp_classify_fault(&r, .Notification_Error, 0, "", "", far)
     testing.expect(t, ok && fault.reason_code == "codex_usage_limit")
     testing.expect_value(t, fault.retry_after_ms, contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+    testing.expect(t, fault.reset_known, "try again at is Codex's stated reset")
     fault, ok = acp_classify_fault(&r, .Notification_Error, 0, "", "m", `{"message":"m","codexErrorInfo":"usageLimitExceeded"}`)
     testing.expect_value(t, fault.retry_after_ms, contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+    testing.expect(t, !fault.reset_known, "the fixed default is not a stated reset")
     // An exhausted window from account/rateLimits/updated wins over both.
     reset := time.to_unix_seconds(time.time_add(time.now(), 3 * time.Hour))
     acp_codex_rate_limits_update(&acp_codex(&r).rate_limits, acp_event_object(fmt.tprintf(`{{"rateLimits":{{"primary":{{"usedPercent":100,"resetsAt":%d}}}}}}`, reset)))
     fault, ok = acp_classify_fault(&r, .Notification_Error, 0, "", "", far)
     testing.expect(t, ok)
     testing.expectf(t, fault.retry_after_ms > 3 * contracts.PROVIDER_FAULT_HOUR_MS - 60_000 && fault.retry_after_ms <= 3 * contracts.PROVIDER_FAULT_HOUR_MS, "got %d", fault.retry_after_ms)
+    testing.expect(t, fault.reset_known)
     // A rate limit (429) keeps its short fixed cooldown.
     fault, ok = acp_classify_fault(&r, .Notification_Error, 0, "", "m", `{"message":"m","codexErrorInfo":"rateLimitExceeded"}`)
     testing.expect_value(t, fault.retry_after_ms, contracts.PROVIDER_FAULT_RATE_COOLDOWN_MS)
+    testing.expect(t, !fault.reset_known)
 }
 
 @(test)
@@ -406,6 +425,7 @@ acp_fault_codex_late_rate_limit_update_sets_quota_cooldown :: proc(t: ^testing.T
     // The terminal error first (no reset known yet: the fixed default)...
     codex_test_frame(t, &f, 2, `{"method":"error","params":{"threadId":"s","turnId":"t","willRetry":false,"error":{"message":"You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage","codexErrorInfo":"usageLimitExceeded","additionalDetails":null}}}`)
     testing.expect_value(t, acp_codex(f.r).turn_fault.retry_after_ms, contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+    testing.expect(t, !acp_codex(f.r).turn_fault.reset_known)
     // ...then the account-wide rate-limit update (no threadId), then the
     // failed turn: the cooldown runs until the exhausted window resets.
     reset := time.to_unix_seconds(time.time_add(time.now(), 2 * time.Hour))
@@ -416,4 +436,5 @@ acp_fault_codex_late_rate_limit_update_sets_quota_cooldown :: proc(t: ^testing.T
     werr, found := contracts.wire_error_parse(fault_test_status("inst_t2_codex"), context.temp_allocator)
     testing.expect(t, found && werr.fault_kind == .Quota_Exhausted && werr.cause == "codex_usage_limit")
     testing.expectf(t, werr.retry_after_ms > 2 * contracts.PROVIDER_FAULT_HOUR_MS - 60_000 && werr.retry_after_ms <= 2 * contracts.PROVIDER_FAULT_HOUR_MS, "got %d", werr.retry_after_ms)
+    testing.expect(t, werr.reset_known, "the late window reset reaches the Hub as a stated reset")
 }

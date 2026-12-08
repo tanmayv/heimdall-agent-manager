@@ -133,6 +133,54 @@ test_provider_group_health_cooldowns :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h.cooldowns), 0)
 }
 
+// REQ-AGYQ-8: a user retry (health_clear with keep_known_quota_until) keeps a
+// quota cooldown whose reset the provider stated until that reset; auth,
+// model, rate-limit and default-duration quota cooldowns still go, and the
+// manual clear (no keep time) drops everything.
+@(test)
+test_provider_group_health_user_retry_keeps_known_quota_reset :: proc(t: ^testing.T) {
+	h: Provider_Group_Health
+	health_init(&h)
+	defer health_destroy(&h)
+	t0 := time.unix(1_800_000_000, 0)
+	two_hours :: i64(2 * 3600 * 1000)
+	known_quota := contracts.Provider_Fault{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted", retry_after_ms = two_hours, reset_known = true}
+	record_all :: proc(t: ^testing.T, h: ^Provider_Group_Health, known_quota: contracts.Provider_Fault, t0: time.Time) {
+		testing.expect(t, health_record(h, "b", "agy", "a", "m", known_quota, t0))
+		testing.expect(t, health_record(h, "b", "agy", "b", "m", contracts.Provider_Fault{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted"}, t0))
+		testing.expect(t, health_record(h, "b", "agy", "c", "m", contracts.Provider_Fault{kind = .Auth_Required, scope = .Profile, reason_code = "auth", retry_after_ms = 5000, reset_known = true}, t0))
+		testing.expect(t, health_record(h, "b", "agy", "d", "m", contracts.Provider_Fault{kind = .Rate_Limited, scope = .Entry, reason_code = "rate", retry_after_ms = two_hours, reset_known = true}, t0))
+		testing.expect(t, health_record(h, "b", "agy", "e", "m", contracts.Provider_Fault{kind = .Model_Unavailable, scope = .Entry, reason_code = "model", retry_after_ms = two_hours, reset_known = true}, t0))
+	}
+	record_all(t, &h, known_quota, t0)
+	c, cooling := health_cooling(&h, "b", "agy", "a", "m", t0)
+	testing.expect(t, cooling && c.reset_known, "the stated reset is stored")
+	c, _ = health_cooling(&h, "b", "agy", "b", "m", t0)
+	testing.expect(t, !c.reset_known, "a default-duration quota is not")
+	c, _ = health_cooling(&h, "b", "agy", "c", "m", t0)
+	testing.expect(t, !c.reset_known, "auth never keeps a hint")
+
+	// A user retry an hour in: only the known-reset quota stays.
+	at := time.time_add(t0, time.Hour)
+	for p in ([]string{"a", "b", "c", "d", "e"}) do health_clear(&h, "b", "agy", p, keep_known_quota_until = at)
+	_, cooling = health_cooling(&h, "b", "agy", "a", "m", at)
+	testing.expect(t, cooling, "known-reset quota kept")
+	for p in ([]string{"b", "c", "d", "e"}) {
+		_, cooling = health_cooling(&h, "b", "agy", p, "m", at)
+		testing.expectf(t, !cooling, "%s cleared by the user retry", p)
+	}
+	testing.expect_value(t, len(h.cooldowns), 1)
+	// After the stated reset a user retry clears it too.
+	testing.expect_value(t, health_clear(&h, "b", "agy", "a", keep_known_quota_until = time.time_add(t0, 2 * time.Hour)), 1)
+	testing.expect_value(t, len(h.cooldowns), 0)
+	// The manual clear (no keep time) drops every cooldown it matches.
+	record_all(t, &h, known_quota, t0)
+	testing.expect_value(t, health_clear(&h, "b", "agy"), 5)
+	// A provider-wide user retry keeps it the same way.
+	testing.expect(t, health_record(&h, "b", "agy", "a", "m", known_quota, t0))
+	testing.expect_value(t, health_clear(&h, "b", keep_known_quota_until = t0), 0)
+}
+
 // ---- service against a migrated database -----------------------------------
 
 PGT_OWNER :: "alice"
@@ -395,6 +443,9 @@ test_provider_group_select_round_robin_and_cooldowns :: proc(t: ^testing.T) {
 	_, serr := pgt_select(&f, ref)
 	testing.expect(t, serr.code == .Provider_Unavailable && serr.cause == "provider_group_no_valid_entry")
 	testing.expect(t, strings.contains(serr.details_json, `"position":0,"reason":"cooling_down"`) && strings.contains(serr.details_json, `"position":1,"reason":"not_launchable"`) && strings.contains(serr.details_json, `"position":2,"reason":"cooling_down"`), serr.details_json)
+	// REQ-AGYQ-8: the earliest cooldown end (pi's minute, before claude's
+	// hour of auth) rides along as retry_after_ms.
+	testing.expect(t, strings.contains(serr.details_json, `],"retry_after_ms":60000}`), serr.details_json)
 	// The quota cooldown expires; clearing the bridge's claude cooldowns
 	// (a healthy discovery report) brings claude back.
 	pgt_now_value = time.time_add(pgt_now_value, 2 * time.Minute)

@@ -293,7 +293,9 @@ Pass_Candidate :: struct {
 //     PTY (never an entry pinned or set to ACP explicitly).
 // The group's strategy then picks among the kept entries. With none left the
 // result is Provider_Unavailable (cause provider_group_no_valid_entry) whose
-// details list every entry's skip reason. The Selection belongs to allocator.
+// details list every entry's skip reason and, when an entry is cooling down,
+// retry_after_ms: the earliest cooldown end (the HTTP Retry-After). The
+// Selection belongs to allocator.
 // Selection does not record usage: the launch that uses it calls record_use.
 select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context.allocator) -> (Selection, domain.Domain_Error) {
 	if s == nil || s.placement == nil || s.placement.providers == nil do return {}, domain.domain_error(.Internal_Error, "provider group service is not configured")
@@ -304,6 +306,7 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 	skipped := make([dynamic]Entry_Skip, context.temp_allocator)
 	pass1 := make([dynamic]Pass_Candidate, context.temp_allocator)
 	pass2 := make([dynamic]Pass_Candidate, context.temp_allocator)
+	earliest_ms: i64 = 0 // the soonest a cooling entry is retried
 	for e, i in spec.entries {
 		excluded := false
 		for x in req.exclude do if entry_same_choice(x, e) do excluded = true
@@ -320,7 +323,10 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 		delete(resolved.provider); delete(resolved.model)
 		// Cooldowns are keyed by the model actually launched (Selection.model).
 		if cooldown, cooling := health_cooling(&s.health, req.bridge_id, e.provider, e.provider_profile, model, now); cooling {
-			append(&skipped, Entry_Skip{e.position, .Cooling_Down, cooldown.reason_code}); continue
+			append(&skipped, Entry_Skip{e.position, .Cooling_Down, cooldown.reason_code})
+			ms := i64(time.duration_milliseconds(time.diff(now, cooldown.until)))
+			if ms > 0 && (earliest_ms == 0 || ms < earliest_ms) do earliest_ms = ms
+			continue
 		}
 		resolution, terr := provider.resolve_runtime_transport_ex(s.placement.providers, req.bridge_id, e.provider, e.provider_profile, req.instance_override, e.transport)
 		if terr.code != .None {append(&skipped, Entry_Skip{e.position, .Transport_Unavailable, skip_cause(terr)}); continue}
@@ -333,7 +339,7 @@ select_for_bridge :: proc(s: ^Service, req: Select_Request, allocator := context
 		append(&pass1, candidate)
 	}
 	kept := pass1[:] if len(pass1) > 0 else pass2[:]
-	if len(kept) == 0 do return {}, no_valid_entry_error(spec, skipped[:])
+	if len(kept) == 0 do return {}, no_valid_entry_error(spec, skipped[:], earliest_ms)
 	usage := Usage_Context{entries = spec.entries}
 	rows: [dynamic]domain.Provider_Group_Usage
 	defer domain.provider_group_usages_destroy(rows)
@@ -386,14 +392,16 @@ skip_cause :: proc(err: domain.Domain_Error) -> string {
 }
 
 @(private)
-no_valid_entry_error :: proc(spec: contracts.Provider_Group_Spec, skipped: []Entry_Skip) -> domain.Domain_Error {
+no_valid_entry_error :: proc(spec: contracts.Provider_Group_Spec, skipped: []Entry_Skip, retry_after_ms: i64 = 0) -> domain.Domain_Error {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"code":"provider_group_no_valid_entry","skipped":[`)
 	for skip, i in skipped {
 		if i > 0 do strings.write_byte(&b, ',')
 		fmt.sbprintf(&b, `{{"position":%d,"reason":"%s","cause":"%s"}}`, skip.position, SKIP_REASON_NAMES[skip.reason], json_safe(skip.cause))
 	}
-	strings.write_string(&b, "]}")
+	strings.write_string(&b, "]")
+	if retry_after_ms > 0 do fmt.sbprintf(&b, `,"retry_after_ms":%d`, retry_after_ms)
+	strings.write_string(&b, "}")
 	e := domain.domain_error(.Provider_Unavailable, "no provider group entry can launch on this bridge", strings.to_string(b))
 	e.cause = "provider_group_no_valid_entry"
 	return e

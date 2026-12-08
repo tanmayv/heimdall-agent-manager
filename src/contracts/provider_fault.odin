@@ -57,6 +57,11 @@ Provider_Fault :: struct {
 	phase:          Provider_Fault_Phase, // where it was observed (Startup or Runtime)
 	reason_code:    string,               // the matching rule's static token
 	retry_after_ms: i64,                  // parsed hint, else the rule default, else 0
+	// reset_known: retry_after_ms is the provider's own statement (a parsed
+	// "resets in"/"retry after" text, a resetsAt/retry_after data member, a
+	// Codex rate-limit reset), not a rule default. A user Start/Restart keeps
+	// such a quota cooldown until it ends (REQ-AGYQ-8).
+	reset_known:    bool,
 }
 
 Pty_Fault_Rule :: struct {
@@ -327,9 +332,10 @@ pty_rules_first_match :: proc(rules: []Pty_Fault_Rule, text, joined: string, pha
 pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Provider_Fault_Phase) -> Provider_Fault {
 	retry, has_retry := provider_fault_retry_after_from_text(normalized_text)
 	if !has_retry do retry, has_retry = provider_fault_retry_at_local(normalized_text)
+	known := has_retry && retry > 0
 	if !has_retry do retry = rule.default_cooldown_ms
 	observed := phase if phase != .Both else rule.phase
-	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = observed, reason_code = rule.reason_code, retry_after_ms = retry}
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = observed, reason_code = rule.reason_code, retry_after_ms = retry, reset_known = known}
 }
 
 // ---- ACP matching -------------------------------------------------------------
@@ -340,7 +346,8 @@ pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Pro
 // in data_json (retry_after_ms / retryAfterMs in ms, retry_after / retryAfter /
 // retryAfterSeconds in seconds, else a future reset time: rateLimit.resetsAt,
 // resetsAt, resets_at or reset_at) or in the message text (relative, else
-// "try again at <local time>") overrides the rule's default cooldown.
+// "try again at <local time>") overrides the rule's default cooldown and sets
+// reset_known.
 match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input, phase: Provider_Fault_Phase) -> (fault: Provider_Fault, ok: bool) {
 	in_ := input
 	data := acp_fault_data_parse(input.data_json)
@@ -359,8 +366,9 @@ match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input
 	if retry <= 0 {
 		if r, has := provider_fault_retry_at_local(message); has do retry = r
 	}
+	known := retry > 0
 	if retry <= 0 do retry = rule.default_cooldown_ms
-	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = phase, reason_code = rule.reason_code, retry_after_ms = retry}, true
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = phase, reason_code = rule.reason_code, retry_after_ms = retry, reset_known = known}, true
 }
 
 // provider_match_acp_fault runs match_acp_fault with a provider's registered

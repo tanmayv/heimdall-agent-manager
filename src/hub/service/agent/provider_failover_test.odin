@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
+import jsonx "odin_test:lib/jsonx"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
 import placement "odin_test:hub/service/placement"
@@ -96,10 +97,10 @@ failover_test_group :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test, st
 // failover_test_fault applies a status report carrying a classified fault for
 // the instance's current run and delivers its facts as the Bridge handler does
 // (after the write).
-failover_test_fault :: proc(t: ^testing.T, h: ^Start_Test, status, kind, scope, cause: string, retry_ms: i64 = 0) {
+failover_test_fault :: proc(t: ^testing.T, h: ^Start_Test, status, kind, scope, cause: string, retry_ms: i64 = 0, reset_known := false) {
 	row := start_test_row(t, h)
 	defer domain.agent_instance_destroy(&row)
-	err_json := fmt.tprintf(`{{"code":"provider_unavailable","class":"recoverable","cause":"%s","message":"limit","fault_kind":"%s","fault_scope":"%s","retry_after_ms":%d}}`, cause, kind, scope, retry_ms)
+	err_json := fmt.tprintf(`{{"code":"provider_unavailable","class":"recoverable","cause":"%s","message":"limit","fault_kind":"%s","fault_scope":"%s","retry_after_ms":%d%s}}`, cause, kind, scope, retry_ms, `,"reset_known":true` if reset_known else "")
 	facts := make([dynamic]Lifecycle_Fact)
 	defer lifecycle_facts_destroy(&facts)
 	saved, applied, err := apply_bridge_status_report(&h.service, "brg", "inst", row.last_applied_seq + 1, status, "idle", launch_epoch = row.launch_epoch, error_json = err_json, facts = &facts)
@@ -332,10 +333,88 @@ test_runtime_transport_keep_frozen :: proc(t: ^testing.T) {
 }
 
 // Only classified auth/quota/rate/model faults fail over.
+// The cooldown clock of the REQ-AGYQ-8 scenario: real time plus an offset the
+// scenario advances (thread-local: tests run in parallel).
+@(thread_local, private = "file")
+failover_test_clock_offset: time.Duration
+
+@(private = "file")
+failover_test_clock :: proc() -> time.Time {return time.time_add(time.now(), failover_test_clock_offset)}
+
+// REQ-AGYQ-8: a user Restart keeps a quota cooldown whose reset the provider
+// stated and that has not ended, so the instance starts on the next entry;
+// a default-duration quota and an auth fault are still retried at once. With
+// every entry cooling down, the restart is refused with the earliest reset;
+// once the stated reset has passed, the entry is retried.
+failover_restart_keeps_known_reset_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_clock_offset = 0
+	f.groups.now = failover_test_clock
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "codex", model = f.codex[1], transport = "pty"},
+		{position = 2, provider = "pi", model = f.pi},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.model, f.codex[0])
+	domain.agent_instance_destroy(&inst)
+
+	// Entry 0: a stated reset two hours out. Entry 1: a quota with no stated
+	// reset (the default duration). pi: an auth fault. Exhausted.
+	two_hours :: i64(2 * 3600 * 1000)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit", two_hours, reset_known = true)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit")
+	failover_test_fault(t, h, "blocked", "auth_required", "profile", "pi_auth")
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	testing.expect_value(t, row.runtime_status, "blocked")
+	domain.agent_instance_destroy(&row)
+	c, cooling := providergroup.health_cooling(&f.groups.health, "brg", "codex", "codex", f.codex[0], failover_test_clock())
+	testing.expect(t, cooling && c.reset_known, "entry 0 holds the stated reset")
+
+	// The restart skips entry 0 and retries entry 1 (default-duration quota).
+	inst, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.provider, "codex")
+	testing.expect_value(t, inst.model, f.codex[1])
+	domain.agent_instance_destroy(&inst)
+	_, cooling = providergroup.health_cooling(&f.groups.health, "brg", "codex", "codex", f.codex[0], failover_test_clock())
+	testing.expect(t, cooling, "the stated reset survives the restart")
+	_, cooling = providergroup.health_cooling(&f.groups.health, "brg", "pi", "", f.pi, failover_test_clock())
+	testing.expect(t, !cooling, "the auth cooldown is cleared: a fixed login is retried")
+
+	// Entry 1 and pi now state resets too (one and three hours): every entry
+	// is cooling, so the restart is refused with the earliest reset (entry 1).
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit", two_hours / 2, reset_known = true)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "pi_quota", 3 * two_hours / 2, reset_known = true)
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	commands := len(h.commands)
+	domain.agent_instance_destroy(&row)
+	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart)
+	testing.expect(t, !ok, "nothing silently runs on an exhausted provider")
+	testing.expect_value(t, err.cause, "provider_group_no_valid_entry")
+	retry := jsonx.extract_int(err.details_json, "retry_after_ms", 0)
+	testing.expectf(t, retry > int(two_hours / 2) - 60_000 && retry <= int(two_hours / 2), "earliest reset reported: %s", err.details_json)
+	testing.expect_value(t, len(h.commands), commands)
+
+	// Past entry 0's stated reset (and entry 1's) a restart retries entry 0.
+	failover_test_clock_offset = 2 * time.Hour + time.Second
+	inst, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.model, f.codex[0])
+	domain.agent_instance_destroy(&inst)
+}
+
+@(test)
+test_provider_failover_restart_keeps_known_quota_reset :: proc(t: ^testing.T) {failover_test_run(t, failover_restart_keeps_known_reset_scenario)}
+
 @(test)
 test_status_report_fault :: proc(t: ^testing.T) {
 	fault, ok := status_report_fault(`{"code":"provider_unavailable","cause":"claude_usage_limit","fault_kind":"quota_exhausted","fault_scope":"profile","retry_after_ms":5000}`)
-	testing.expect(t, ok && fault.kind == .Quota_Exhausted && fault.scope == .Profile && fault.reason_code == "claude_usage_limit" && fault.retry_after_ms == 5000)
+	testing.expect(t, ok && fault.kind == .Quota_Exhausted && fault.scope == .Profile && fault.reason_code == "claude_usage_limit" && fault.retry_after_ms == 5000 && !fault.reset_known)
+	fault, ok = status_report_fault(`{"code":"provider_unavailable","cause":"antigravity_quota_exhausted","fault_kind":"quota_exhausted","fault_scope":"entry","retry_after_ms":5000,"reset_known":true}`)
+	testing.expect(t, ok && fault.reset_known && fault.retry_after_ms == 5000, "reset_known reaches the Hub's fault")
 	fault, ok = status_report_fault(`{"code":"provider_unavailable","cause":"Bad Text!","fault_kind":"auth_required"}`)
 	testing.expect(t, ok && fault.kind == .Auth_Required && fault.scope == .Entry && fault.reason_code == "auth_required", "unknown scope is the narrowest; an invalid cause is replaced")
 	for body in ([]string{"", `{"code":"internal_error"}`, `{"code":"provider_unavailable","fault_kind":"transient"}`, `{"code":"provider_unavailable","fault_kind":"fatal"}`}) {

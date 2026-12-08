@@ -1,5 +1,6 @@
 package contracts
 
+import "core:encoding/json"
 import "core:strings"
 import "core:testing"
 
@@ -99,11 +100,41 @@ test_wire_error_fault_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, got.fault_scope, Provider_Fault_Scope.Profile)
 	testing.expect_value(t, got.cause, "claude_usage_limit")
 	testing.expect_value(t, got.retry_after_ms, i64(900_000))
+	testing.expect(t, !got.reset_known && !strings.contains(text, "reset_known"), "a default-duration hint sends no reset_known")
 
 	// An existing cause and retry hint are kept.
 	kept := wire_error_with_fault(wire_error(.Provider_Unavailable, cause = "provider_not_logged_in", retry_after_ms = 5), fault)
 	testing.expect_value(t, kept.cause, "provider_not_logged_in")
 	testing.expect_value(t, kept.retry_after_ms, i64(5))
+}
+
+// REQ-AGYQ-8: a provider-stated reset round-trips as reset_known, in both
+// the writer and the marshal-able shape; it is dropped when the hint is not
+// the fault's own or there is no positive hint.
+@(test)
+test_wire_error_reset_known_round_trip :: proc(t: ^testing.T) {
+	fault := Provider_Fault{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted", retry_after_ms = 444_166_000, reset_known = true}
+	w := wire_error_with_fault(wire_error(.Provider_Unavailable, message = "quota"), fault)
+	testing.expect(t, w.reset_known)
+	text := wire_error_json(w, context.temp_allocator)
+	testing.expect(t, strings.contains(text, `"fault_scope":"entry","reset_known":true}`), text)
+	got, found := wire_error_parse(strings.concatenate({`{"error":`, text, "}"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, found && got.reset_known && got.retry_after_ms == 444_166_000 && got.fault_kind == .Quota_Exhausted)
+	marshaled, merr := json.marshal(wire_error_json_value(w), allocator = context.temp_allocator)
+	testing.expect(t, merr == nil && strings.contains(string(marshaled), `"reset_known":true`), string(marshaled))
+	got, _ = wire_error_parse(strings.concatenate({`{"error":`, string(marshaled), "}"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, got.reset_known)
+
+	// The error's own hint wins and is not the provider's reset.
+	own := wire_error_with_fault(wire_error(.Provider_Unavailable, retry_after_ms = 5), fault)
+	testing.expect(t, !own.reset_known && own.retry_after_ms == 5)
+	// A flag without a fault or without a positive hint is ignored.
+	got, _ = wire_error_parse(`{"error":{"code":"provider_unavailable","retry_after_ms":5000,"reset_known":true}}`, context.temp_allocator)
+	testing.expect(t, !got.reset_known, "no fault_kind")
+	got, _ = wire_error_parse(`{"error":{"code":"provider_unavailable","fault_kind":"quota_exhausted","fault_scope":"entry","reset_known":true}}`, context.temp_allocator)
+	testing.expect(t, !got.reset_known, "no retry_after_ms")
+	got, _ = wire_error_parse(`{"error":{"code":"provider_unavailable","fault_kind":"quota_exhausted","fault_scope":"entry","retry_after_ms":5000,"reset_known":false}}`, context.temp_allocator)
+	testing.expect(t, !got.reset_known)
 }
 
 @(test)

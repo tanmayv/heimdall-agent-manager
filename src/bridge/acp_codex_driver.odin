@@ -84,9 +84,11 @@ acp_codex_classify_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: i
     variant, status := acp_codex_error_info(data_json)
     switch variant {
     case "usageLimitExceeded":
-        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit", retry_after_ms = acp_codex_quota_retry_ms(r, message, data_json, false)}, true
+        retry, known := acp_codex_quota_retry_ms(r, message, data_json, false)
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit", retry_after_ms = retry, reset_known = known}, true
     case "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded":
-        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_spend_limit", retry_after_ms = acp_codex_quota_retry_ms(r, message, data_json, true)}, true
+        retry, known := acp_codex_quota_retry_ms(r, message, data_json, true)
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_spend_limit", retry_after_ms = retry, reset_known = known}, true
     case "rateLimitExceeded":
         return {kind = .Rate_Limited, scope = .Entry, reason_code = "codex_rate_limited", retry_after_ms = contracts.PROVIDER_FAULT_RATE_COOLDOWN_MS}, true
     case "modelNotFound":
@@ -108,10 +110,10 @@ acp_codex_classify_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: i
 // spend-control limit's reset when it is used up), the TurnError message's
 // "try again at <local time>" (TurnError carries no structured reset in
 // 0.174.0), else PROVIDER_FAULT_QUOTA_COOLDOWN_MS. Only a future time counts;
-// capped at PROVIDER_FAULT_MAX_RETRY_MS.
-acp_codex_quota_retry_ms :: proc(r: ^ACP_Runtime, message, data_json: string, spend: bool) -> i64 {
+// capped at PROVIDER_FAULT_MAX_RETRY_MS. known is false only for the default.
+acp_codex_quota_retry_ms :: proc(r: ^ACP_Runtime, message, data_json: string, spend: bool) -> (ms: i64, known: bool) {
     if r != nil && r.d.driver_state != nil {
-        if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits, time.now(), spend); ms > 0 do return ms
+        if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits, time.now(), spend); ms > 0 do return ms, true
     }
     text := message
     if text == "" {
@@ -120,8 +122,8 @@ acp_codex_quota_retry_ms :: proc(r: ^ACP_Runtime, message, data_json: string, sp
         if nested, has := obj["error"].(json.Object); has do obj = nested
         text = acp_event_string(obj, "message")
     }
-    if ms, ok := contracts.provider_fault_retry_at_local(contracts.provider_fault_normalize(text, context.temp_allocator)); ok do return ms
-    return contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS
+    if ms, ok := contracts.provider_fault_retry_at_local(contracts.provider_fault_normalize(text, context.temp_allocator)); ok && ms > 0 do return ms, true
+    return contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS, false
 }
 
 // acp_codex_rate_limit_retry_ms is the time from now until the latest reset
@@ -563,7 +565,7 @@ acp_codex_finish :: proc(r: ^ACP_Runtime,turn: json.Object) {
 acp_codex_turn_fault :: proc(r: ^ACP_Runtime,turn: json.Object) -> (contracts.Provider_Fault,bool) {
     if fault,ok := acp_fault_record_get(acp_codex(r).turn_fault); ok && fault.kind!=.Transient {
         if fault.kind==.Quota_Exhausted && (fault.reason_code=="codex_usage_limit" || fault.reason_code=="codex_spend_limit") {
-            if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits,time.now(),fault.reason_code=="codex_spend_limit"); ms>0 do fault.retry_after_ms=ms
+            if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits,time.now(),fault.reason_code=="codex_spend_limit"); ms>0 { fault.retry_after_ms=ms; fault.reset_known=true }
         }
         return fault,true
     }
