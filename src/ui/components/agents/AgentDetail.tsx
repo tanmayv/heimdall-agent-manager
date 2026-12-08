@@ -56,7 +56,7 @@ import { agentFailureSummary, agentStopReasonLabel } from '../../utils/agentStat
 import { AgentFailureNotice } from './AgentFailureNotice';
 import { ForceStopDialog, type ForceAction } from '../agentSettings/ForceStopDialog';
 import { forceStopVisible } from '../agentSettings/RuntimeSection';
-import { ContextMeter, TokenTotalsSummary } from '../extension/TokenUsage';
+import { ContextMeter, RunConsumptionSummary, TokenTotalsSummary } from '../extension/TokenUsage';
 import { normalizeTokenTotals, normalizeTokenUsage } from '../extension/tokenUsageModel';
 import {
   VERB_LABEL,
@@ -703,6 +703,12 @@ export function LiveInstanceDetailPane({
         {normalizeTokenUsage(inst?.token_usage) ? (
           <DetailRow label="Context">
             <ContextMeter instance={inst} />
+          </DetailRow>
+        ) : null}
+
+        {normalizeTokenUsage(inst?.token_usage)?.consumption ? (
+          <DetailRow label="This Run">
+            <RunConsumptionSummary instance={inst} />
           </DetailRow>
         ) : null}
 

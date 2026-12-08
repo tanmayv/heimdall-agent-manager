@@ -288,8 +288,15 @@ test('artifact references render as inline links that open the artifact page her
   const html = md(`artifact://${id}`);
   assert.doesNotMatch(html, /rounded-full|target="_blank"|<button/);
   assert.match(html, /data-debug-id="artifact-link-art_18ecc1223626f74d"/);
-  // Not artifacts: code, other paths, snake_case words, other sites' links.
-  assert.deepEqual(links(`\`${id}\` art_history https://example.com/art/${id}x`), []);
+  // Code keeps the ID as written, with a link to the artifact right after it.
+  for (const ref of [id, `artifact://${id}`, `https://app.ninjy.dev/#/library/artifacts/${id}`]) {
+    const code = md(`\`${ref}\``);
+    assert.match(code, new RegExp(`<code[^>]*>${ref.replace(/[/.]/g, '\\$&')}</code> <a href="#/library/artifacts/${id}"[^>]*data-debug-id="artifact-link-${id}-code"`));
+    assert.match(code, /data-artifact-placeholder="true">Open<\/span><\/a>/);
+  }
+  assert.doesNotMatch(md(`\`cat ${id}\``), /<a /);
+  // Not artifacts: other paths, snake_case words, other sites' links.
+  assert.deepEqual(links(`art_history https://example.com/art/${id}x`), []);
   assert.deepEqual(links('https://example.com/library/artifacts'), []);
   assert.match(md('https://example.com/x'), /target="_blank"/);
 });

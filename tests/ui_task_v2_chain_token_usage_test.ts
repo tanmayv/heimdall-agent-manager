@@ -47,7 +47,11 @@ test('normalizes the payload (and its {data} envelope); per-agent and per-instan
   const u = model.normalizeChainTokenUsage(PAYLOAD)!;
   assert.ok(u.hasData);
   assert.equal(u.agents.length, 2);
-  assert.deepEqual(u.total, { totalTokens: 534920, contextTokens: 530000, estToolTokens: 7840, outputTokens: 4920, runs: 5 });
+  // PAYLOAD is an older hub's (no `consumed`): context + output, every run legacy.
+  assert.deepEqual(u.total, {
+    totalTokens: 534920, contextTokens: 530000, estToolTokens: 7840, outputTokens: 4920, runs: 5,
+    consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: true, consumptionRuns: 0, legacyRuns: 5,
+  });
   const w = u.agents[0];
   assert.equal(w.name, 'Worker');
   assert.equal(w.context!.pct, 85);
@@ -73,8 +77,9 @@ test('missing / malformed data yields the empty state, never a crash', async () 
     assert.match(html, /No token usage reported yet/);
   }
   // Partial figures default to 0, total derived from context + output.
-  assert.deepEqual(model.normalizeFigures({ context_tokens: 10, output_tokens: 5 }), { totalTokens: 15, contextTokens: 10, estToolTokens: 0, outputTokens: 5, runs: 0 });
-  assert.deepEqual(model.normalizeFigures({ context_tokens: -3, runs: 'x' }), { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0 });
+  const none = { consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: false, consumptionRuns: 0, legacyRuns: 0 };
+  assert.deepEqual(model.normalizeFigures({ context_tokens: 10, output_tokens: 5 }), { totalTokens: 15, contextTokens: 10, estToolTokens: 0, outputTokens: 5, runs: 0, ...none });
+  assert.deepEqual(model.normalizeFigures({ context_tokens: -3, runs: 'x' }), { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0, ...none });
 });
 
 test('renders per-agent rows (lifetime + context %), instance rows and the chain total', async () => {
@@ -197,3 +202,120 @@ test('chain panel mounts token usage only while its section is open (closed = no
   assert.match(section, /retainChainTokenUsageView\(chainId\)[\s\S]{0,200}if \(view\.stale && !fetchingRef\.current\) refetch\(\)[\s\S]{0,60}return view\.release/);
 });
 
+
+// Consumption (token usage accuracy chain, T6 / REQ-USE-7): the hub's Figures
+// carry consumed{...}, cost_usd, cost_source, priced_all, partial,
+// consumption_runs and legacy_runs. total_tokens is consumption plus the legacy
+// context + output of runs without it.
+const cfig = (c: { input: number; cache_read: number; cache_write: number; output: number; reasoning?: number }, o: {
+  cost?: number; source?: string; priced?: boolean; runs?: number; consumptionRuns?: number; legacyRuns?: number; legacyTokens?: number;
+} = {}) => {
+  const runs = o.runs ?? 1;
+  const legacyRuns = o.legacyRuns ?? 0;
+  return {
+    total_tokens: c.input + c.cache_read + c.cache_write + c.output + (o.legacyTokens ?? 0),
+    context_tokens: 90000, est_tool_tokens: 400, output_tokens: c.output, runs,
+    consumed: { reasoning: 0, ...c },
+    cost_usd: o.cost ?? 0, cost_source: o.source ?? 'none', priced_all: o.priced ?? true,
+    partial: legacyRuns > 0, consumption_runs: o.consumptionRuns ?? runs - legacyRuns, legacy_runs: legacyRuns,
+  };
+};
+
+function consumptionPayload() {
+  const worker = cfig({ input: 12000, cache_read: 800000, cache_write: 60000, output: 9000, reasoning: 2000 }, { cost: 1.234567, source: 'estimate', runs: 3, legacyRuns: 1, legacyTokens: 50000 });
+  const coord = cfig({ input: 1000, cache_read: 20000, cache_write: 4000, output: 500 }, { cost: 0.5, source: 'reported', runs: 1 });
+  const old = { total_tokens: 30000, context_tokens: 28000, est_tool_tokens: 10, output_tokens: 2000, runs: 2, consumed: { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }, cost_usd: 0, cost_source: 'none', priced_all: true, partial: true, consumption_runs: 0, legacy_runs: 2 };
+  const total = cfig({ input: 13000, cache_read: 820000, cache_write: 64000, output: 9500, reasoning: 2000 }, { cost: 1.734567, source: 'mixed', priced: false, runs: 6, legacyRuns: 3, legacyTokens: 80000 });
+  const inst = (id: string, lifetime: any) => ({ agent_instance_id: id, display_name: id, runtime_status: 'stopped', live: false, has_data: true, snapshot_counted: true, lifetime });
+  return {
+    chain_id: 'chain_c', has_data: true, warn_pct: 40, rollover_pct: 70, total,
+    agents: [
+      { agent_id: 'agt_w', agent_name: 'Worker', has_data: true, live_instances: 0, lifetime: worker, instances: [inst('i_w', worker)] },
+      { agent_id: 'agt_c', agent_name: 'Coord', has_data: true, live_instances: 0, lifetime: coord, instances: [inst('i_c', coord)] },
+      { agent_id: 'agt_o', agent_name: 'Old', has_data: true, live_instances: 0, lifetime: old, instances: [inst('i_o', old)] },
+    ],
+  };
+}
+
+test('consumption figures: consumed channels, cost and its source, partial/legacy run counts', () => {
+  const u = model.normalizeChainTokenUsage(consumptionPayload())!;
+  const w = u.agents[0].lifetime;
+  assert.deepEqual(w.consumed, { input: 12000, cacheRead: 800000, cacheWrite: 60000, output: 9000, reasoning: 2000, total: 881000 });
+  assert.equal(w.totalTokens, 931000, 'total = consumption + legacy context/output of the older run');
+  assert.equal(w.costUsd, 1.234567);
+  assert.equal(w.costSource, 'estimate');
+  assert.equal(w.partial, true);
+  assert.deepEqual([w.consumptionRuns, w.legacyRuns], [2, 1]);
+  const c = u.agents[1].lifetime;
+  assert.deepEqual([c.costSource, c.partial, c.legacyRuns], ['reported', false, 0]);
+  // A hub that stored no consumption for any run: consumed is zeros, no cost, legacy.
+  const o = u.agents[2].lifetime;
+  assert.deepEqual([o.costUsd, o.costSource, o.consumptionRuns, o.legacyRuns, o.totalTokens], [null, 'none', 0, 2, 30000]);
+  assert.equal(u.total.pricedAll, false);
+  assert.equal(u.total.costSource, 'mixed');
+  // Context-now figures are untouched by consumption.
+  assert.equal(w.contextTokens, 90000);
+});
+
+test('consumption fields degrade gracefully when missing or malformed', () => {
+  const base = cfig({ input: 10, cache_read: 20, cache_write: 30, output: 40, reasoning: 99 }, { cost: 0.01, source: 'estimate' });
+  // reasoning is a subset of output: clamped.
+  assert.equal(model.normalizeFigures(base).consumed!.reasoning, 40);
+  for (const bad of [-1, 'x', null, Number.NaN]) {
+    assert.equal(model.normalizeFigures({ ...base, cost_usd: bad }).costUsd, null, String(bad));
+  }
+  const unknownSource = model.normalizeFigures({ ...base, cost_source: 'guess' });
+  assert.deepEqual([unknownSource.costSource, unknownSource.costUsd], ['none', null]);
+  // consumed without its required input/output = an older hub: legacy fallback.
+  const broken = model.normalizeFigures({ ...base, consumed: { cache_read: 5 } });
+  assert.deepEqual([broken.consumed, broken.totalTokens, broken.legacyRuns, broken.partial], [null, 100, 1, true]);
+  // Absent run counts are derived; absent partial follows legacy_runs.
+  const derived = model.normalizeFigures({ total_tokens: 5, runs: 3, consumed: { input: 1, output: 4 }, consumption_runs: 2 });
+  assert.deepEqual([derived.legacyRuns, derived.partial, derived.pricedAll, derived.consumed!.cacheRead], [1, true, true, 0]);
+});
+
+test('renders consumed totals with the cache breakdown, ~$ estimate vs provider $, and partial/legacy badges', async () => {
+  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(consumptionPayload()) }));
+  assert.match(html, /<span class="min-w-16 text-right">Consumed<\/span>/);
+  // Chain total and its breakdown.
+  assert.match(html, /data-debug-id="chain-token-usage-total-value"[^>]*>986K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-breakdown"/);
+  assert.match(html, /data-debug-id="chain-token-usage-total-input"[^>]*>13K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-cache-read"[^>]*>820K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-cache-write"[^>]*>64K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-output"[^>]*>9.5K</);
+  assert.doesNotMatch(html, /chain-token-usage-total-legacy"/);
+  // The breakdown plus the legacy remainder add up to the total (906.5K + 80K = 986.5K).
+  assert.match(html, /data-debug-id="chain-token-usage-total-legacy-remainder"[^>]*>\+ 80K legacy \(context \+ output of 3 older runs, no cost\)</);
+  // Mixed cost with unpriced tokens: "~", a lower-bound marker and its provenance.
+  assert.match(html, /data-debug-id="chain-token-usage-total-value-cost" data-cost-source="mixed" data-cost-complete="false" title="Cost partly reported by the provider, partly estimated from the pricing table; at least this much[^"]*"[^>]*>~\$1\.73</);
+  // Estimate vs provider-reported per agent.
+  assert.match(html, /data-debug-id="chain-token-usage-agent-total-agt_w-cost" data-cost-source="estimate" title="Estimated cost from the pricing table"[^>]*>~\$1\.23</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-total-agt_c-cost" data-cost-source="reported" title="Cost reported by the provider"[^>]*>\$0\.50</);
+  assert.doesNotMatch(html, /chain-token-usage-agent-total-agt_o-cost/, 'no cost without a cost source');
+  // Partial / legacy badges carry an Icon (svg), never a text glyph or emoji.
+  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="partial"[^>]*><svg[^>]*>[\s\S]*?<\/svg>Partial</);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-basis-agt_w" data-consumption-basis="partial"/);
+  assert.match(html, /data-debug-id="chain-token-usage-agent-basis-agt_o" data-consumption-basis="legacy"[^>]*>[\s\S]*?Legacy</);
+  assert.doesNotMatch(html, /chain-token-usage-agent-basis-agt_c/, 'no badge when every run reported consumption');
+  assert.match(html, /Consumed = uncached input \+ cache read \+ cache write \+ output/);
+  // Tooltip explains the legacy remainder.
+  assert.match(view.figuresTitle(model.normalizeChainTokenUsage(consumptionPayload())!.agents[0].lifetime), /931,000 tokens consumed = input 12K · cache read 800K · cache write 60K · output 9K \(reasoning 2K\) \+ legacy 50K \(context \+ output of 1 older run\) · ~\$1\.23: Estimated cost/);
+});
+
+test('an older hub (no consumed) shows the legacy context + output figure with a Legacy badge', async () => {
+  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(PAYLOAD) }));
+  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
+  assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 530K \(sum of runs\) \+ output 4\.9K</);
+  assert.doesNotMatch(html, /chain-token-usage-total-breakdown|data-cost-source/);
+  assert.match(view.figuresTitle(model.normalizeChainTokenUsage(PAYLOAD)!.total), /legacy figure, not consumption/);
+});
+
+test('a new hub whose runs are all legacy (consumption_runs 0) shows the legacy line, not an all-zero breakdown', async () => {
+  const old = { total_tokens: 30000, context_tokens: 28000, est_tool_tokens: 10, output_tokens: 2000, runs: 2, consumed: { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }, cost_usd: 0, cost_source: 'none', priced_all: true, partial: true, consumption_runs: 0, legacy_runs: 2 };
+  const payload = { has_data: true, total: old, agents: [{ agent_id: 'a', agent_name: 'a', has_data: true, live_instances: 0, lifetime: old, instances: [] }] };
+  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(payload) }));
+  assert.doesNotMatch(html, /chain-token-usage-total-breakdown|legacy-remainder/);
+  assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 28K \(sum of runs\) \+ output 2K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
+});
