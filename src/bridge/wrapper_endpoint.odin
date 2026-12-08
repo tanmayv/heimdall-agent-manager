@@ -199,13 +199,13 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_unix, rawptr(&ctx))
 					if !head_ok do return
 					defer delete(head, runtime.heap_allocator())
-					resp := bridge_telemetry_local_response(head, processes)
+					resp := bridge_telemetry_local_response(head, processes, caller = &caller)
 					defer delete(resp)
 					_ = local_socket.send(client, transmute([]byte)resp)
 					return
 				}
 				if bridge_config.local_proxy_enabled && bridge_proxy_looks_like_http(first_line_str) {
-					bridge_local_proxy_serve_unix(client, bridge_line_reader_pending(&reader))
+					bridge_local_proxy_serve_unix(client, bridge_line_reader_pending(&reader), &caller)
 					proxy_owned = true
 					return
 				}
@@ -275,13 +275,13 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_tcp, rawptr(&ctx))
 					if !head_ok do return
 					defer delete(head, runtime.heap_allocator())
-					resp := bridge_telemetry_local_response(head, processes)
+					resp := bridge_telemetry_local_response(head, processes, caller = &caller)
 					defer delete(resp)
 					_, _ = net.send_tcp(client, transmute([]byte)resp)
 					return
 				}
 				if bridge_config.local_proxy_enabled && bridge_proxy_looks_like_http(first_line_str) {
-					bridge_local_proxy_serve_tcp(client, bridge_line_reader_pending(&reader))
+					bridge_local_proxy_serve_tcp(client, bridge_line_reader_pending(&reader), &caller)
 					proxy_owned = true
 					return
 				}

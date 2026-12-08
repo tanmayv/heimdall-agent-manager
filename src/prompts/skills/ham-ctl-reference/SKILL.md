@@ -5,7 +5,7 @@ description: Authoritative reference for exact ham-ctl syntax, for every agent �
 
 # ham-ctl command reference
 
-`ham-ctl` is the agent control CLI for Heimdall, called through the managed wrapper in your run directory (on Linux/macOS the local Bridge identifies you from your process; elsewhere your agent token is already configured):
+`ham-ctl` is the agent control CLI for Heimdall, called through the managed wrapper in your run directory (no token needed):
 
 ```
 ./bin/ham-ctl <group> <verb> [<positional-id>] [--flags]
@@ -358,7 +358,7 @@ Provider plugins call these from their hook processes; agents rarely run them by
   `{"events":[…]}`) and prints the Bridge reply.
 - `extension status` — `agent.extension.status` for this instance: provider, version,
   capabilities, event counters, activity status and source.
-- Without `HEIMDALL_BRIDGE_ENDPOINT` (or, where the Bridge cannot identify the process, `HEIMDALL_AGENT_TOKEN`), `hook` and `event` exit 0 with no
+- Without agent credentials (`HEIMDALL_BRIDGE_ENDPOINT`), `hook` and `event` exit 0 with no
   output, so a provider is never blocked.
 
 ## context — instance snapshot

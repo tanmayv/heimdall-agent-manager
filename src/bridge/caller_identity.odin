@@ -17,8 +17,10 @@ package main
 //      instance's current local record, so a superseded launch's tree is refused.
 //   4. the first identity resolved on a connection is bound to it; a later request
 //      on the same connection that resolves to another instance is refused.
-//   5. a miss refreshes the registry once from the PTY host's live children
-//      (throttled) and retries; otherwise the call is refused (fail closed).
+//   5. a miss refreshes the registry once from the PTY host's live children and
+//      retries; otherwise the call is refused (fail closed). Refreshes are
+//      serialised: a caller that misses while one is in flight waits for it and
+//      re-matches; only NEW PTY host queries are throttled.
 //
 // The registry is in memory only: anchors are recorded at spawn
 // (bridge_agent_remember_process, PTY and ACP) and rebuilt after a bridge restart
@@ -34,7 +36,6 @@ package main
 // is issued and the previous one invalidated on every launch.
 
 import "base:runtime"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -90,6 +91,10 @@ CALLER_REFRESH_MIN_INTERVAL_NS :: i64(250 * time.Millisecond)
 // The registry outlives any one request, so it lives on the heap allocator.
 caller_registry_mutex: sync.Mutex
 caller_registry: [dynamic]Caller_Anchor
+// caller_refresh_mutex serialises refreshes; caller_refresh_generation counts the
+// completed ones, so a caller that waited can tell one finished meanwhile.
+caller_refresh_mutex: sync.Mutex
+caller_refresh_generation: u64
 caller_registry_last_refresh_ns: i64
 
 // Seams for tests: the OS process reader and the restart-recovery anchor source.
@@ -139,8 +144,14 @@ caller_identity_authenticate_with :: proc(conn: ^Caller_Conn, token: string, by_
 	// pid holding an inherited descriptor is someone else.
 	now, alive := caller_process_reader(conn.peer.pid)
 	if !alive || now.start != conn.peer.start do return {}, .None, false
+	seen := sync.atomic_load(&caller_refresh_generation)
 	rec, found := caller_registry_match(now)
-	if !found && caller_registry_refresh() do rec, found = caller_registry_match(now)
+	if !found {
+		// Always re-match after the refresh returns: it may have been another
+		// caller's (in flight when we missed), which anchored us too.
+		caller_registry_refresh(seen)
+		rec, found = caller_registry_match(now)
+	}
 	if !found do return {}, .None, false
 	if conn.bound_instance == "" {
 		conn.bound_instance = strings.clone(rec.agent_instance_id)
@@ -246,22 +257,30 @@ caller_registry_match :: proc(peer: Caller_Process) -> (Bridge_Local_Agent_Token
 }
 
 // caller_registry_refresh rebuilds anchors from the anchor source (bridge restart,
-// PTY host restart of a child). Throttled, so an unidentified caller cannot make
-// every request a round of PTY host queries. Returns whether an anchor was added.
-caller_registry_refresh :: proc() -> bool {
+// PTY host restart of a child). seen is the refresh generation the caller observed
+// before its miss. Refreshes are serialised: when one completed while this caller
+// waited for the lock, it returns at once (the caller re-matches against its
+// result). New PTY host queries start at most once per
+// CALLER_REFRESH_MIN_INTERVAL_NS, so an unidentified caller cannot make every
+// request a round of them. Returns whether it queried the source.
+caller_registry_refresh :: proc(seen: u64) -> bool {
+	sync.mutex_lock(&caller_refresh_mutex)
+	defer sync.mutex_unlock(&caller_refresh_mutex)
+	if sync.atomic_load(&caller_refresh_generation) != seen do return false
 	now := time.to_unix_nanoseconds(time.now())
 	last := sync.atomic_load(&caller_registry_last_refresh_ns)
 	if last != 0 && now - last < CALLER_REFRESH_MIN_INTERVAL_NS do return false
-	if _, swapped := sync.atomic_compare_exchange_strong(&caller_registry_last_refresh_ns, last, now); !swapped do return false
-	if caller_anchor_source == nil do return false
-	sightings, listed := caller_anchor_source(context.temp_allocator)
-	if !listed do return false
-	added := false
+	source := caller_anchor_source
+	if source == nil do return false
+	sightings, listed := source(context.temp_allocator)
+	sync.atomic_store(&caller_registry_last_refresh_ns, time.to_unix_nanoseconds(time.now()))
+	defer sync.atomic_add(&caller_refresh_generation, 1)
+	if !listed do return true
 	for s in sightings {
 		if _, current := bridge_agent_token_current(s.instance_id, s.token_hash); !current do continue
-		if caller_registry_put(s.instance_id, s.token_hash, s.pid) do added = true
+		_ = caller_registry_put(s.instance_id, s.token_hash, s.pid)
 	}
-	return added
+	return true
 }
 
 // caller_anchor_source_pty_host lists the PTY host's live children and keeps those
@@ -284,34 +303,4 @@ caller_anchor_source_pty_host :: proc(allocator := context.allocator) -> ([]Call
 		append(&out, Caller_Anchor_Sighting{instance_id = strings.clone(agent.instance_id, allocator), token_hash = hash, pid = pid})
 	}
 	return out[:], true
-}
-
-// ---- Linux /proc/<pid>/stat --------------------------------------------------------
-
-// caller_process_parse_stat reads ppid (field 4) and starttime (field 22) from a
-// /proc/<pid>/stat line. comm (field 2) may contain spaces and parentheses, so the
-// fields are taken after the LAST ')'. Zombies and dead tasks are not alive.
-caller_process_parse_stat :: proc(pid: i32, text: string) -> (Caller_Process, bool) {
-	close := strings.last_index_byte(text, ')')
-	if close < 0 do return {}, false
-	rest := text[close + 1:]
-	out := Caller_Process{pid = pid}
-	i := 0
-	for field in strings.fields_iterator(&rest) {
-		switch i {
-		case 0:
-			if len(field) != 1 || field[0] == 'Z' || field[0] == 'X' || field[0] == 'x' do return {}, false
-		case 1:
-			ppid, ok := strconv.parse_i64(field)
-			if !ok || ppid < 0 || ppid > i64(max(i32)) do return {}, false
-			out.ppid = i32(ppid)
-		case 19:
-			start, ok := strconv.parse_i64(field)
-			if !ok || start < 0 do return {}, false
-			out.start = start
-			return out, true
-		}
-		i += 1
-	}
-	return {}, false
 }

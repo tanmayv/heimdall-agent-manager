@@ -318,7 +318,10 @@ bridge_bootstrap_render_ham_ctl_cmd_shim :: proc(bridge_endpoint, agent_token, i
 	b := strings.builder_make()
 	strings.write_string(&b, "@echo off\r\n")
 	strings.write_string(&b, "set \"HEIMDALL_BRIDGE_ENDPOINT="); strings.write_string(&b, esc(bridge_endpoint)); strings.write_string(&b, "\"\r\n")
-	strings.write_string(&b, "set \"HEIMDALL_AGENT_TOKEN="); strings.write_string(&b, esc(agent_token)); strings.write_string(&b, "\"\r\n")
+	// Defence in depth: no token where the bridge identifies the process.
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "set \"HEIMDALL_AGENT_TOKEN="); strings.write_string(&b, esc(exported)); strings.write_string(&b, "\"\r\n")
+	}
 	strings.write_string(&b, "set \"HEIMDALL_AGENT_INSTANCE_ID="); strings.write_string(&b, esc(instance_id)); strings.write_string(&b, "\"\r\n")
 	strings.write_string(&b, "\""); strings.write_string(&b, esc(ctl)); strings.write_string(&b, "\" %*\r\n")
 	return strings.to_string(b), true

@@ -161,9 +161,17 @@ PREVIEW_URL="$(printf '%s' "$START_RESPONSE" | json 'print(d.get("data",{}).get(
 [[ -n "$PREVIEW_URL" ]] || die "shell start returned no preview_url for $SID"
 printf '%s\n' "$PREVIEW_URL" > "$URL_STATE"
 
-BASE="http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID"
-# The Bridge's local /proxy/ needs this agent's token (stripped before relaying).
-PROXY_AUTH=(-H "X-Heimdall-Agent-Token: ${HEIMDALL_AGENT_TOKEN:?run from a Heimdall agent: HEIMDALL_AGENT_TOKEN is required}")
+# The Bridge's local /proxy/. On a unix: endpoint outside Windows the Bridge
+# identifies this agent from its process (no token is issued there); otherwise it
+# needs this agent's token in X-Heimdall-Agent-Token (stripped before relaying).
+case "${HEIMDALL_BRIDGE_ENDPOINT:-}:$(uname -s)" in
+  unix:*:MINGW*|unix:*:MSYS*|unix:*:CYGWIN*|tcp:*|:*)
+    BASE="http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID"
+    PROXY_AUTH=(-H "X-Heimdall-Agent-Token: ${HEIMDALL_AGENT_TOKEN:?run from a Heimdall agent: HEIMDALL_AGENT_TOKEN is required}") ;;
+  unix:*)
+    BASE="http://localhost/proxy/$SID"
+    PROXY_AUTH=(--unix-socket "${HEIMDALL_BRIDGE_ENDPOINT#unix:}") ;;
+esac
 
 # The session needs a moment to bind before the bridge can dial it. Until then the
 # local endpoint answers 409, which is a success as far as curl's exit status is

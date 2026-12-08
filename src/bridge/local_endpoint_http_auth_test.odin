@@ -11,6 +11,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import agent_runtime "odin_test:lib/agent_runtime"
 
 @(private = "file")
 http_auth_test_token_ok :: proc(token: string) -> bool { return token == "hat_good" }
@@ -18,7 +19,8 @@ http_auth_test_token_ok :: proc(token: string) -> bool { return token == "hat_go
 @(test)
 bridge_local_http_auth_refusal_requires_loopback_host_and_token :: proc(t: ^testing.T) {
 	check :: proc(head: string, extra := "") -> int {
-		return bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), http_auth_test_token_ok, extra).status
+		// Token mode (platforms without process identity).
+		return bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), http_auth_test_token_ok, extra, by_process = false).status
 	}
 	ok := "GET /proxy/sh_1/ HTTP/1.1\r\nHost: 127.0.0.1:49324\r\nX-Heimdall-Agent-Token: hat_good\r\n\r\n"
 	testing.expect_value(t, check(ok), 0)
@@ -104,7 +106,15 @@ bridge_local_endpoint_refuses_unauthenticated_http :: proc(t: ^testing.T) {
 	rebound := http_auth_exchange(t, "GET /proxy/sh_1/ HTTP/1.1\r\nHost: rebind.evil.example:49324\r\nX-Heimdall-Agent-Token: hat_any\r\n\r\n")
 	testing.expectf(t, strings.has_prefix(rebound, "HTTP/1.1 403") && strings.contains(rebound, "forbidden_host"), "rebound host: %q", rebound)
 	tokenless := http_auth_exchange(t, "GET /proxy/sh_1/ HTTP/1.1\r\nHost: 127.0.0.1:49324\r\n\r\n")
-	testing.expectf(t, strings.has_prefix(tokenless, "HTTP/1.1 401") && strings.contains(tokenless, "missing_agent_token"), "no token: %q", tokenless)
+	// Under process identity (Linux/macOS) TCP has no caller process: refused as unidentified.
+	testing.expectf(t, strings.has_prefix(tokenless, "HTTP/1.1 401") && strings.contains(tokenless, "unidentified_caller" if agent_runtime.CALLER_IDENTIFIED_BY_PROCESS else "missing_agent_token"), "no token: %q", tokenless)
+	when agent_runtime.CALLER_IDENTIFIED_BY_PROCESS {
+		// A live token over TCP is no identity there either.
+		hash := caller_test_record("inst_http_auth_tcp", "hlat_http_auth_tcp")
+		defer caller_test_forget("inst_http_auth_tcp", hash)
+		with_token := http_auth_exchange(t, "GET /proxy/sh_1/ HTTP/1.1\r\nHost: 127.0.0.1:49324\r\nX-Heimdall-Agent-Token: hlat_http_auth_tcp\r\n\r\n")
+		testing.expectf(t, strings.has_prefix(with_token, "HTTP/1.1 401"), "token over TCP: %q", with_token)
+	}
 
 	// Telemetry: no token, no metrics; the scraper's own token is accepted.
 	for path in ([]string{"/api/v1/telemetry/processes", "/api/v1/telemetry/agents-count"}) {

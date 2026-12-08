@@ -1,10 +1,13 @@
 package main
 
 import "base:runtime"
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import agent_runtime "odin_test:lib/agent_runtime"
 import local_socket "odin_test:lib/local_socket"
 
@@ -123,23 +126,12 @@ caller_test_agent :: proc(t: ^testing.T, instance_id, token: string) -> Caller_T
 }
 
 @(test)
-test_caller_identity_parse_proc_stat :: proc(t: ^testing.T) {
-	// comm may hold spaces and ')' — fields come after the LAST ')'.
-	line := "4242 (a) b (c)) S 77 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10"
-	p, ok := caller_process_parse_stat(4242, line)
-	testing.expect(t, ok)
-	testing.expect_value(t, p.pid, i32(4242))
-	testing.expect_value(t, p.ppid, i32(77))
-	testing.expect_value(t, p.start, i64(987654))
-	_, zombie := caller_process_parse_stat(4242, "4242 (sh) Z 77 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0")
-	testing.expect(t, !zombie, "a zombie is not a live caller")
-	_, short := caller_process_parse_stat(4242, "4242 (sh) S 77")
-	testing.expect(t, !short, "a truncated stat line is refused")
-}
-
-@(test)
 test_caller_identity_in_tree_caller_resolves :: proc(t: ^testing.T) {
 	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex) // tests that can miss share the global anchor source
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	a := caller_test_agent(t, "inst_caller_tree_a", "hlat_caller_tree_a")
 	defer caller_test_forget(a.instance_id, a.hash)
 
@@ -165,6 +157,10 @@ test_caller_identity_in_tree_caller_resolves :: proc(t: ^testing.T) {
 @(test)
 test_caller_identity_outside_tree_refused_even_with_token :: proc(t: ^testing.T) {
 	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex) // tests that can miss share the global anchor source
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	a := caller_test_agent(t, "inst_caller_out_a", "hlat_caller_out_a")
 	b := caller_test_agent(t, "inst_caller_out_b", "hlat_caller_out_b")
 	defer caller_test_forget(a.instance_id, a.hash)
@@ -197,6 +193,10 @@ test_caller_identity_outside_tree_refused_even_with_token :: proc(t: ^testing.T)
 @(test)
 test_caller_identity_pid_reuse_is_refused :: proc(t: ^testing.T) {
 	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex) // tests that can miss share the global anchor source
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	a := caller_test_agent(t, "inst_caller_reuse_a", "hlat_caller_reuse_a")
 	defer caller_test_forget(a.instance_id, a.hash)
 
@@ -228,6 +228,10 @@ test_caller_identity_pid_reuse_is_refused :: proc(t: ^testing.T) {
 @(test)
 test_caller_identity_connection_is_bound :: proc(t: ^testing.T) {
 	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex) // tests that can miss share the global anchor source
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	a := caller_test_agent(t, "inst_caller_bind_a", "hlat_caller_bind_a")
 	b := caller_test_agent(t, "inst_caller_bind_b", "hlat_caller_bind_b")
 	defer caller_test_forget(a.instance_id, a.hash)
@@ -248,6 +252,10 @@ test_caller_identity_connection_is_bound :: proc(t: ^testing.T) {
 @(test)
 test_caller_identity_agent_restart_refuses_old_tree :: proc(t: ^testing.T) {
 	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex) // tests that can miss share the global anchor source
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	old := caller_test_agent(t, "inst_caller_restart", "hlat_caller_restart_run1")
 	// Restart: the old launch's record is invalidated, a new launch is recorded
 	// and its root anchored at spawn (bridge_agent_remember_process).
@@ -288,6 +296,8 @@ test_caller_identity_bridge_restart_rebuilds_from_pty_host_list :: proc(t: ^test
 	caller_test_install()
 	sync.mutex_lock(&caller_test_source_mutex)
 	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 
 	// Agents launched before the restart: their trees are alive under the PTY
 	// host, their records are on disk, but the in-memory registry is empty.
@@ -328,7 +338,7 @@ test_caller_identity_bridge_restart_rebuilds_from_pty_host_list :: proc(t: ^test
 	stranger := caller_test_spawn(1)
 	s_conn := caller_test_conn(stranger)
 	defer caller_conn_destroy(&s_conn)
-	testing.expect(t, !caller_registry_refresh(), "refresh is throttled")
+	testing.expect(t, !caller_registry_refresh(sync.atomic_load(&caller_refresh_generation)), "a new PTY host query is throttled")
 	_, _, s_ok := caller_identity_authenticate_with(&s_conn, "", true)
 	testing.expect(t, !s_ok)
 }
@@ -336,6 +346,8 @@ test_caller_identity_bridge_restart_rebuilds_from_pty_host_list :: proc(t: ^test
 @(test)
 test_caller_identity_token_mode_without_process_identity :: proc(t: ^testing.T) {
 	// The Windows behaviour (by_process=false): the per-launch token is the credential.
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	hash := caller_test_record("inst_caller_token_mode", "hlat_caller_token_mode")
 	defer caller_test_forget("inst_caller_token_mode", hash)
 	tcp := caller_conn_accept(.TCP, 0, false)
@@ -374,6 +386,10 @@ test_caller_identity_real_socket_and_proc_chain :: proc(t: ^testing.T) {
 	// The real OS path, no fakes: the peer of a socketpair is this process
 	// (SO_PEERCRED / LOCAL_PEERPID), and its parent chain is read from the OS.
 	when !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS do return
+	sync.mutex_lock(&caller_test_source_mutex) // the proxy test anchors this process
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
 	a, b, paired := local_socket.pair()
 	if !testing.expect(t, paired) do return
 	defer { local_socket.close(a); local_socket.close(b) }
@@ -392,4 +408,161 @@ test_caller_identity_real_socket_and_proc_chain :: proc(t: ^testing.T) {
 	defer caller_conn_destroy(&conn)
 	rec, method, ok := caller_identity_authenticate(&conn, "")
 	testing.expect(t, ok && method == .Process_Tree && rec.agent_instance_id == "inst_caller_real_proc", "a real descendant of the launch root is identified")
+}
+
+// ---- concurrent misses after a bridge restart --------------------------------------
+
+caller_test_release: sync.Sema
+caller_test_source_entered: i32
+caller_test_source_calls: i32
+
+// caller_test_blocking_source is the faked PTY host list, held open until the test
+// has a second caller queued behind it.
+caller_test_blocking_source :: proc(allocator := context.allocator) -> ([]Caller_Anchor_Sighting, bool) {
+	sync.atomic_add(&caller_test_source_calls, 1)
+	sync.atomic_store(&caller_test_source_entered, 1)
+	sync.sema_wait(&caller_test_release)
+	return caller_test_fake_source(allocator)
+}
+
+Caller_Test_Auth_Job :: struct {
+	peer:     Caller_Process,
+	ok:       bool,
+	instance: string,
+}
+
+caller_test_auth_worker :: proc(job: ^Caller_Test_Auth_Job) {
+	conn := caller_test_conn(job.peer)
+	defer caller_conn_destroy(&conn) // same thread, same allocator as the binding
+	rec, _, ok := caller_identity_authenticate_with(&conn, "", true)
+	job.ok = ok
+	job.instance = rec.agent_instance_id // borrowed from the token store, as the endpoint does
+}
+
+@(test)
+test_caller_identity_concurrent_misses_share_one_refresh :: proc(t: ^testing.T) {
+	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex)
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex) // token-store tests re-initialise the records
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+
+	a_hash := caller_test_record("inst_caller_burst_a", "hlat_caller_burst_a")
+	b_hash := caller_test_record("inst_caller_burst_b", "hlat_caller_burst_b")
+	defer caller_test_forget("inst_caller_burst_a", a_hash)
+	defer caller_test_forget("inst_caller_burst_b", b_hash)
+	a_root, b_root := caller_test_spawn(1), caller_test_spawn(1)
+	a_job := Caller_Test_Auth_Job{peer = caller_test_spawn(a_root.pid)}
+	b_job := Caller_Test_Auth_Job{peer = caller_test_spawn(b_root.pid)}
+	caller_test_sightings = make([dynamic]Caller_Anchor_Sighting, runtime.heap_allocator())
+	append(&caller_test_sightings,
+		Caller_Anchor_Sighting{instance_id = "inst_caller_burst_a", token_hash = a_hash, pid = a_root.pid},
+		Caller_Anchor_Sighting{instance_id = "inst_caller_burst_b", token_hash = b_hash, pid = b_root.pid})
+	defer { delete(caller_test_sightings); caller_test_sightings = nil }
+	saved := caller_anchor_source
+	caller_anchor_source = caller_test_blocking_source
+	defer caller_anchor_source = saved
+	sync.atomic_store(&caller_test_source_calls, 0)
+	sync.atomic_store(&caller_test_source_entered, 0)
+	sync.atomic_store(&caller_registry_last_refresh_ns, 0)
+
+	// A misses and starts the (slow) PTY host query.
+	a_thread := thread.create_and_start_with_poly_data(&a_job, caller_test_auth_worker)
+	for sync.atomic_load(&caller_test_source_entered) == 0 do time.sleep(time.Millisecond)
+	// B misses while A's refresh is in flight.
+	b_thread := thread.create_and_start_with_poly_data(&b_job, caller_test_auth_worker)
+	time.sleep(100 * time.Millisecond)
+	sync.sema_post(&caller_test_release)
+	thread.join(a_thread); thread.destroy(a_thread)
+	thread.join(b_thread); thread.destroy(b_thread)
+
+	testing.expect(t, a_job.ok && a_job.instance == "inst_caller_burst_a", "the refreshing caller resolves")
+	testing.expect(t, b_job.ok && b_job.instance == "inst_caller_burst_b", "a caller that missed during the refresh waits for it and resolves")
+	testing.expect_value(t, sync.atomic_load(&caller_test_source_calls), i32(1))
+}
+
+// ---- ACP recovery shim rewrite ------------------------------------------------------
+
+@(test)
+test_caller_identity_acp_rewrite_leaves_no_token_in_run_dir :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	prev, had := os.lookup_env("HEIMDALL_HAM_CTL_BIN", context.allocator)
+	defer { if had do _ = os.set_env("HEIMDALL_HAM_CTL_BIN", prev); else do os.unset_env("HEIMDALL_HAM_CTL_BIN") }
+	_ = os.set_env("HEIMDALL_HAM_CTL_BIN", "/bin/sh")
+
+	secret :: "hlat_caller_rewrite_secret"
+	dir := fmt.tprintf("%s/heimdall-f10-rewrite-%d", os.temp_directory(context.allocator) or_else "/tmp", os.get_pid())
+	defer os.remove_all(dir)
+	testing.expect(t, bridge_make_directory_all(fmt.tprintf("%s/bin", dir)) == nil)
+	// A previous build left a cmd twin holding a token.
+	_ = os.write_entire_file(fmt.tprintf("%s/bin/ham-ctl.cmd", dir), "set \"HEIMDALL_AGENT_TOKEN=" + secret + "\"\r\n")
+
+	testing.expect(t, acp_runtime_rewrite_shims(dir, "unix:/tmp/caller.sock", secret, "inst_caller_rewrite"))
+	entries, err := os.read_all_directory_by_path(fmt.tprintf("%s/bin", dir), context.allocator)
+	testing.expect(t, err == nil && len(entries) > 0)
+	leaked := false
+	for e in entries {
+		data, read_err := os.read_entire_file(e.fullpath, context.allocator)
+		if read_err == nil && strings.contains(string(data), secret) do leaked = true
+	}
+	testing.expect_value(t, leaked, !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS)
+	when agent_runtime.CALLER_IDENTIFIED_BY_PROCESS {
+		testing.expect(t, !os.exists(fmt.tprintf("%s/bin/ham-ctl.cmd", dir)), "the stale cmd twin is removed")
+	}
+}
+
+// ---- /proxy/ over the real unix endpoint ------------------------------------------------
+
+// caller_test_unix_exchange runs one raw request through the real unix-socket client
+// thread. The peer of the bridge side is this test process.
+caller_test_unix_exchange :: proc(t: ^testing.T, request: string) -> string {
+	client, server, paired := local_socket.pair()
+	if !testing.expect(t, paired) do return ""
+	worker := thread.create_and_start_with_poly_data(server, bridge_local_endpoint_unix_client_thread)
+	sent := 0
+	for sent < len(request) {
+		n := local_socket.send(client, transmute([]byte)request[sent:])
+		if n <= 0 do break
+		sent += n
+	}
+	_ = local_socket.shutdown(client, .Write)
+	b := strings.builder_make(context.temp_allocator)
+	buf: [4096]u8
+	for {
+		n := local_socket.recv(client, buf[:])
+		if n <= 0 do break
+		strings.write_bytes(&b, buf[:n])
+	}
+	local_socket.close(client)
+	thread.join(worker)
+	thread.destroy(worker)
+	return strings.to_string(b)
+}
+
+@(test)
+test_caller_identity_unix_proxy_needs_no_token_but_an_anchor :: proc(t: ^testing.T) {
+	when !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS do return
+	caller_test_install()
+	// Anchors THIS process; serialised with the other real-process test.
+	sync.mutex_lock(&caller_test_source_mutex)
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved := bridge_config.local_proxy_enabled
+	bridge_config.local_proxy_enabled = true
+	defer bridge_config.local_proxy_enabled = saved
+
+	// Chunked bodies are refused (411) after authentication and before anything
+	// reaches the Hub: 411 means "identified", 401 means "refused as a caller".
+	request :: "POST /proxy/sh_caller/x HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+	refused := caller_test_unix_exchange(t, request)
+	testing.expectf(t, strings.has_prefix(refused, "HTTP/1.1 401") && strings.contains(refused, "unidentified_caller"), "unanchored caller: %q", refused)
+
+	hash := caller_test_record("inst_caller_proxy", "hlat_caller_proxy")
+	defer caller_test_forget("inst_caller_proxy", hash)
+	testing.expect(t, caller_registry_put("inst_caller_proxy", hash, i32(os.get_pid())))
+	passed := caller_test_unix_exchange(t, request)
+	testing.expectf(t, strings.has_prefix(passed, "HTTP/1.1 411"), "anchored caller without a token: %q", passed)
 }

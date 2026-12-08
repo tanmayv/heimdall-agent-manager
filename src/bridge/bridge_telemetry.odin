@@ -237,10 +237,11 @@ bridge_telemetry_scrape_token_get :: proc() -> string {
 
 // bridge_telemetry_local_response answers a telemetry request on the local endpoint
 // once its whole head is in hand: the metrics for an authenticated loopback caller
-// (agent token or the scraper's token in X-Heimdall-Agent-Token), else a 401/403.
-bridge_telemetry_local_response :: proc(head: string, processes: bool, allocator := context.allocator) -> string {
+// (a live agent, see bridge_local_http_auth_refusal, or the scraper's token in
+// X-Heimdall-Agent-Token), else a 401/403.
+bridge_telemetry_local_response :: proc(head: string, processes: bool, allocator := context.allocator, caller: ^Caller_Conn = nil) -> string {
 	auth := bridge_local_http_auth_read(head)
-	if refusal := bridge_local_http_auth_refusal(auth, extra = bridge_telemetry_scrape_token_get()); refusal.status != 0 {
+	if refusal := bridge_local_http_auth_refusal(auth, extra = bridge_telemetry_scrape_token_get(), caller = caller); refusal.status != 0 {
 		return bridge_proxy_error_response(refusal.status, refusal.message, allocator)
 	}
 	if processes do return bridge_telemetry_processes_http_response(allocator)

@@ -189,14 +189,21 @@ acp_runtime_rewrite_shims :: proc(run_dir, endpoint, token, instance: string) ->
     sh, ok := bridge_bootstrap_render_ham_ctl_shim(endpoint, token, instance)
     if !ok do return false
     defer delete(sh)
-    cmd, cmd_ok := bridge_bootstrap_render_ham_ctl_cmd_shim(endpoint, token, instance)
-    if !cmd_ok do return false
-    defer delete(cmd)
     path := bridge_prespawn_ctl_bin_path(run_dir); defer delete(path)
     if !bridge_retry_atomic_write(path, transmute([]byte)sh) do return false
     bridge_os_make_owner_executable(path)
     cmd_path := strings.concatenate({path, ".cmd"}); defer delete(cmd_path)
-    return bridge_retry_atomic_write(cmd_path, transmute([]byte)cmd)
+    // The cmd.exe twin exists only on Windows, like the launch-time writers. Elsewhere
+    // remove one an older build left behind: it held a plaintext token.
+    when ODIN_OS == .Windows {
+        cmd, cmd_ok := bridge_bootstrap_render_ham_ctl_cmd_shim(endpoint, token, instance)
+        if !cmd_ok do return false
+        defer delete(cmd)
+        return bridge_retry_atomic_write(cmd_path, transmute([]byte)cmd)
+    } else {
+        bridge_os_remove_file(cmd_path)
+        return true
+    }
 }
 
 acp_runtime_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
