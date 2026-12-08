@@ -13,6 +13,7 @@ package main
 // through: that account has no sealed content to compare against, a documented
 // lower-assurance mode.
 
+import "core:encoding/json"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -148,4 +149,48 @@ bridge_sealed_fence_escape :: proc(text: string, inline: bool) -> string {
 		strings.write_byte(&b, c)
 	}
 	return strings.to_string(b)
+}
+
+// ---- chat bodies ----------------------------------------------------------------
+
+// bridge_chat_read_refuse_unsealed rewrites an agent.chat.read reply: with a
+// vault, every message body that is not one sealed token is replaced by the
+// fixed marker (and flagged body_refused), so neither ham-ctl nor an ACP turn
+// ever shows an agent plain text the Hub put in a conversation. A reply that is
+// not JSON is returned unchanged (nothing in it can be shown as a message).
+// Result is temp-allocated.
+bridge_chat_read_refuse_unsealed :: proc(reply: string) -> string {
+	if !bridge_vault_configured() do return reply
+	parsed, err := json.parse_string(reply, parse_integers = true, allocator = context.temp_allocator)
+	if err != .None do return reply
+	changed := false
+	refuse_in :: proc(holder: json.Value, changed: ^bool) {
+		obj, is_obj := holder.(json.Object)
+		if !is_obj do return
+		messages, has := obj["messages"].(json.Array)
+		if !has do return
+		for &m in messages {
+			msg, ok := m.(json.Object)
+			if !ok do continue
+			body, is_str := msg["body"].(json.String)
+			if !is_str || strings.trim_space(string(body)) == "" || bridge_sealed_whole(string(body)) do continue
+			msg["body"] = json.String(SEALED_REFUSED_MARKER)
+			msg["body_refused"] = json.Boolean(true)
+			changed^ = true
+		}
+	}
+	// The relay body is {"data": {...}} (sometimes nested once more); walk both.
+	refuse_in(parsed, &changed)
+	if top, ok := parsed.(json.Object); ok {
+		if data, has := top["data"]; has {
+			refuse_in(data, &changed)
+			if inner, ok2 := data.(json.Object); ok2 {
+				if nested, has2 := inner["data"]; has2 do refuse_in(nested, &changed)
+			}
+		}
+	}
+	if !changed do return reply
+	out, merr := json.marshal(parsed, allocator = context.temp_allocator)
+	if merr != nil do return strings.clone(`{"data":{"messages":[]}}`, context.temp_allocator)
+	return string(out)
 }
