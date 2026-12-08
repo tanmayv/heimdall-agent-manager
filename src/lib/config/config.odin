@@ -66,6 +66,9 @@ Bridge_Config :: struct {
 	// [bridge].lsp_allowed_commands: exact language-server command lines ("cmd args",
 	// TOML string array) lsp_start may run besides the built-in table.
 	lsp_allowed_commands: []string,
+	// [bridge].agent_env_deny: further environment variable names (TOML string
+	// array) removed from agent launches, besides the bridge's own secrets.
+	agent_env_deny: []string,
 	// Default byte chunk size for paginated fs_read_file reads (default: 16_000).
 	// Configurable per bridge via [bridge].fs_read_page_bytes or --fs-read-page-bytes.
 	fs_read_page_bytes: int,
@@ -436,6 +439,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		cfg.fs_extra_roots = parse_string_array(value)
 	case "lsp_allowed_commands":
 		cfg.lsp_allowed_commands = parse_string_array(value)
+	case "agent_env_deny":
+		cfg.agent_env_deny = parse_string_array(value)
 	case "fs_read_page_bytes":
 		if n, ok := strconv.parse_int(value); ok do cfg.fs_read_page_bytes = int(n)
 	case "pty_host_runtime":

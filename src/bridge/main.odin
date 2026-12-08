@@ -53,6 +53,7 @@ Bridge_Config :: struct {
 	fs_root: string,
 	fs_extra_roots: []string, // [bridge].fs_extra_roots; see bridge_fs_init
 	lsp_allowed_commands: []string, // [bridge].lsp_allowed_commands; see bridge_lsp_command_allowed
+	agent_env_deny: []string, // [bridge].agent_env_deny; see agent_env.odin
 	fs_read_page_bytes: i64,
 	// BR-2: when true the bridge drives agents through ham-pty-host instead of
 	// tmux. Default false (tmux path) until DEL-1 flips it. Also overridable at
@@ -639,6 +640,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		cfg.fs_root = loaded.config.bridge.fs_root
 		cfg.fs_extra_roots = loaded.config.bridge.fs_extra_roots
 		cfg.lsp_allowed_commands = loaded.config.bridge.lsp_allowed_commands
+		cfg.agent_env_deny = loaded.config.bridge.agent_env_deny
 		if loaded.config.bridge.fs_read_page_bytes > 0 {
 			cfg.fs_read_page_bytes = i64(loaded.config.bridge.fs_read_page_bytes)
 		}

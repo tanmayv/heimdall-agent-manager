@@ -62,6 +62,11 @@ template_id = "guide"
 # Language servers lsp_start may run besides the built-in ones, as exact command
 # lines (cmd then args). Needed for a server given by path or with other args.
 # lsp_allowed_commands = ["/opt/ls/bin/my-ls --stdio"]
+# Agents inherit your environment, but never this bridge's own secrets (its
+# HEIMDALL_/HAM_ tokens, keys and vault material). Further variable names to keep
+# out of agent launches (user shells are not affected); a provider profile that
+# sets one explicitly still passes it.
+# agent_env_deny = ["AWS_SECRET_ACCESS_KEY", "GH_TOKEN"]
 # Per-request chunk size in bytes for paginated file reads in the UI. Default 131072
 # (128 KiB) matches the socat TLS backend (HAM_TLS_BACKEND=socat, the default). The
 # legacy s_client fallback clamps the effective page down to 8000 internally (its

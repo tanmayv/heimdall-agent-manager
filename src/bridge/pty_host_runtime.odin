@@ -467,6 +467,10 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	copy(spawn_env[:], env_pairs)
 	delete(env_pairs)
 	append(&spawn_env, [2]string{strings.clone("HEIMDALL_STARTUP_KEY"), bridge_local_hash_token(agent_token)})
+	// The agent never inherits this bridge's own secrets or [bridge].agent_env_deny.
+	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_config.agent_env_deny)
+	append(&spawn_env, ..removals)
+	delete(removals)
 	req := Pty_Host_Spawn_Request{
 		instance         = strings.clone(instance_id),
 		argv             = cloned_argv,
