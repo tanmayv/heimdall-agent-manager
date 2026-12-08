@@ -176,6 +176,32 @@ test_claude_usage_from_intact_small_transcript :: proc(t: ^testing.T) {
 	testing.expect(t, !u.has_context_window)
 }
 
+// REQ-USE-2: the reader reports the concrete model of the same main-chain
+// entry it took the context from (not the sidechain haiku or <synthetic>), and
+// the event carries it as usage.model for the bridge's window resolution.
+@(test)
+test_claude_usage_reports_concrete_model :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	u, ok := claude_usage_from_tail(without_first_line(CLAUDE_TAIL), true)
+	testing.expect(t, ok)
+	testing.expect_value(t, u.model, "claude-opus-5-5")
+
+	eb: Ext_Event_Builder
+	eb.b = strings.builder_make()
+	ext_event_usage(&eb, u, true)
+	testing.expect(t, strings.contains(strings.to_string(eb.b), `,"model":"claude-opus-5-5","source":"claude_transcript"}`), strings.to_string(eb.b))
+
+	// No model on the entry: the field is omitted, not written empty.
+	u2, ok2 := claude_usage_from_tail(`{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":5,"output_tokens":1}}}`, true)
+	testing.expect(t, ok2)
+	testing.expect_value(t, u2.model, "")
+	eb2: Ext_Event_Builder
+	eb2.b = strings.builder_make()
+	ext_event_usage(&eb2, u2, true)
+	testing.expect(t, !strings.contains(strings.to_string(eb2.b), `"model"`))
+}
+
 @(test)
 test_claude_usage_partial_window_omits_output_total :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
@@ -218,6 +244,30 @@ test_codex_usage_from_tail_uses_last_token_count_with_info :: proc(t: ^testing.T
 	testing.expect_value(t, u.source, USAGE_SOURCE_CODEX)
 	_, ok = codex_usage_from_tail(#load("testdata/transcripts/codex_no_usage.jsonl", string))
 	testing.expect(t, !ok, "info:null token_count events carry no usage")
+}
+
+// Codex: the model is the newest turn_context before the token_count used
+// (rollout shape: {"type":"turn_context","payload":{"model":…}}); none in the
+// window leaves it empty.
+@(test)
+test_codex_usage_reports_turn_context_model :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	u, ok := codex_usage_from_tail(CODEX_TAIL)
+	testing.expect(t, ok)
+	testing.expect_value(t, u.model, "")
+	tail := strings.join({
+		`{"type":"turn_context","payload":{"cwd":"/w","model":"gpt-6.1-terra"}}`,
+		`{"type":"turn_context","payload":{"cwd":"/w","model":"gpt-6.2-sol"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":1000},"model_context_window":475000}}}`,
+		`{"type":"turn_context","payload":{"cwd":"/w","model":"gpt-later"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":null}}`,
+	}, "\n")
+	u, ok = codex_usage_from_tail(tail)
+	testing.expect(t, ok)
+	testing.expect_value(t, u.context_tokens, i64(1000))
+	// The newest turn_context before the last token_count with info.
+	testing.expect_value(t, u.model, "gpt-6.2-sol")
 }
 
 // The app-server reader (bridge acp_codex_usage, acp_usage_test.odin) gets the

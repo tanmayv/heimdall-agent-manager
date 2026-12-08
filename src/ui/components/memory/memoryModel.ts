@@ -360,8 +360,13 @@ export function memoryEditHref(memoryId: string): string {
   return buildRouteHash(`${MEMORY_LIST_PATH}/${encodeURIComponent(memoryId)}/edit`, '');
 }
 
+/**
+ * Mirrors the hub's `memory_scope_is_legacy` (REQ-AS-4): at most one project, one
+ * role and one agent, and no bridge, is the simplified scope and edits in place.
+ * Anything wider can only change through an approved migration card.
+ */
 export function hasLegacyMemoryScope(targeting: { agentIds: string[]; bridgeIds: string[]; projectIds: string[]; templateIds: string[] }): boolean {
-  return targeting.agentIds.length > 0 || targeting.bridgeIds.length > 0
+  return targeting.agentIds.length > 1 || targeting.bridgeIds.length > 0
     || targeting.projectIds.length > 1 || targeting.templateIds.length > 1;
 }
 

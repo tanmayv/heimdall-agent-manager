@@ -279,11 +279,21 @@ function Card({
   );
 }
 
+/** Simplified-scope row labels: where, which role, and the optional single agent. */
+const SIMPLE_SCOPE_LABEL: Partial<Record<ScopeDimKey, { label: string; allLabel: string }>> = {
+  projectIds: { label: 'Where', allLabel: 'Global' },
+  templateIds: { label: 'For whom', allLabel: 'Any role' },
+  agentIds: { label: 'Agent', allLabel: 'Any agent' },
+};
+
 /** Current audience, with legacy dimensions retained only as read-only detail. */
 function ScopeRows({ record, catalog }: { record: any; catalog: ScopeCatalog }) {
   const targeting = targetingFromRecord(record);
   const legacy = hasLegacyMemoryScope(targeting);
-  const dims = legacy ? SCOPE_DIMS : SCOPE_DIMS.filter(({ key }) => key === 'projectIds' || key === 'templateIds');
+  // The agent row appears only when it narrows the audience: "Any agent" under
+  // "Any role" would restate the same thing twice.
+  const simple: ScopeDimKey[] = targeting.agentIds.length > 0 ? ['projectIds', 'templateIds', 'agentIds'] : ['projectIds', 'templateIds'];
+  const dims = legacy ? SCOPE_DIMS : simple.map((key) => SCOPE_DIMS.find((dim) => dim.key === key)!);
 
   return (
     <dl className="flex flex-col gap-2">
@@ -304,13 +314,13 @@ function ScopeRows({ record, catalog }: { record: any; catalog: ScopeCatalog }) 
         return (
           <div key={dim.key} data-debug-id={`memory-view-linked-${dim.debug}`} className="flex flex-wrap items-center gap-2">
             <dt className="w-24 shrink-0">
-              <Text as="span" role="label" tone="muted">{legacy ? dim.label : dim.key === 'projectIds' ? 'Where' : 'For whom'}</Text>
+              <Text as="span" role="label" tone="muted">{legacy ? dim.label : SIMPLE_SCOPE_LABEL[dim.key]?.label}</Text>
             </dt>
             <dd className="m-0 flex min-w-0 flex-wrap items-center gap-2">
               {ids.length === 0 ? (
                 // "Applies to everything" is the one thing about a memory a user can
                 // misread destructively, so an empty dimension states itself.
-                <Text as="span" role="body-sm" tone="muted">{legacy ? dim.allLabel : dim.key === 'projectIds' ? 'Global' : 'Any role'}</Text>
+                <Text as="span" role="body-sm" tone="muted">{legacy ? dim.allLabel : SIMPLE_SCOPE_LABEL[dim.key]?.allLabel}</Text>
               ) : (
                 ids.map((id) => {
                   const name = catalog[dim.key].byId.get(id);
