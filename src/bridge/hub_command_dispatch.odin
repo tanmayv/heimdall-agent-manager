@@ -681,6 +681,19 @@ bridge_command_dispatch :: proc(conn: ^ws.Connection, text: string, generation: 
 		return true
 	}
 
+	// "Update now" while an update waits for agents: end that wait and answer here.
+	// Queued, this command would wait behind the running update's ordering key.
+	if command_type == "bridge_update" && bridge_local_extract_json_bool(text, "force", false) && bridge_update_force_running_drain() {
+		result := bridge_command_result_json(command_id, "succeeded", "forced the running update")
+		if bridge_command_dispatch_prune_claim_locked() {
+			append(&bridge_dispatch_claims, Bridge_Dispatch_Claim{command_id = strings.clone(command_id, runtime.default_allocator()), state = .Completed, result_json = strings.clone(result, runtime.default_allocator())})
+		}
+		sync.mutex_unlock(&bridge_dispatch_mu)
+		defer delete(result)
+		_ = bridge_hub_send(conn, result)
+		return true
+	}
+
 	scope := bridge_command_dispatch_admission_scope(class, bridge_command_dispatch_total_locked(), bridge_command_dispatch_queue_len_locked(class), bridge_dispatch_owned_bytes, bridge_dispatch_outbox_bytes, 0 if mcp_large || voice_large else owned_bytes, spec.priority == .Recovery, bridge_dispatch_queued_cost, spec.cost_units)
 	if scope == "" && mcp_large && !bridge_command_dispatch_mcp_large_admit(bridge_dispatch_mcp_large_bytes, owned_bytes) do scope = "mcp_large"
 	if scope == "" && voice_large && bridge_dispatch_voice_large_bytes != 0 do scope = "voice_large"

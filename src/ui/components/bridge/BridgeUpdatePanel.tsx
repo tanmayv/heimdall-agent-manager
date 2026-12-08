@@ -9,14 +9,16 @@ export type BridgeUpdatePhase = 'idle' | 'running' | 'done' | 'failed';
  * and every bridge page in Settings (Hub-driven update) render this. Callers adapt
  * their own state into a phase; this component never talks to a bridge.
  *
- * idle: version row (+ "Update available" or "Up to date") and the Update button.
- * running: Review → Update → Result rail, one status line, optional Cancel.
+ * idle: version row (+ "Update available" or "Up to date") and the Update button,
+ *   plus "Update now" when the caller offers a forced update (onForce).
+ * running: Review → Update → Result rail, one status line, optional Cancel and
+ *   "Update now" (onForce, e.g. while the update waits for busy agents).
  * done / failed: an alert; a failure offers Retry and Cancel (dismiss).
  */
 export default function BridgeUpdatePanel({
   debugId, buttonDebugId = debugId + '-btn', versionDebugId = debugId + '-version',
   current, target = '', phase, hasUpdate, upToDate = !hasUpdate, status = '', error = '', note,
-  updateDisabled = false, updateTitle, versions, onUpdate, onCancel, onRetry, onDismiss, onCopyLog,
+  updateDisabled = false, updateTitle, versions, onUpdate, onForce, onCancel, onRetry, onDismiss, onCopyLog,
 }: {
   debugId: string;
   buttonDebugId?: string;
@@ -31,13 +33,15 @@ export default function BridgeUpdatePanel({
   upToDate?: boolean;
   status?: string;
   error?: string;
-  /** One line under the Update button, e.g. busy agents. */
+  /** One line under the Update button (or the running status), e.g. busy agents. */
   note?: ReactNode;
   updateDisabled?: boolean;
   updateTitle?: string;
   /** Optional version chooser shown beside the Update button. */
   versions?: ReactNode;
   onUpdate?: () => void;
+  /** "Update now": update without waiting for busy agents. Omit to hide the button. */
+  onForce?: () => void;
   onCancel?: () => void;
   onRetry?: () => void;
   onDismiss?: () => void;
@@ -62,7 +66,11 @@ export default function BridgeUpdatePanel({
               { id: 'result', label: 'Result', state: 'todo' },
             ]} />
             <p role="status" className="flex items-center gap-2 text-sm text-muted"><Spinner size="sm" />{status || 'Updating…'}</p>
-            {onCancel ? <Button size="sm" variant="ghost" data-debug-id={debugId + '-cancel'} onClick={onCancel}>Cancel</Button> : null}
+            {onForce || onCancel ? <div className="flex flex-wrap items-center gap-2">
+              {onForce ? <Button size="sm" variant="secondary" data-debug-id={debugId + '-force'} onClick={onForce}>Update now</Button> : null}
+              {onCancel ? <Button size="sm" variant="ghost" data-debug-id={debugId + '-cancel'} onClick={onCancel}>Cancel</Button> : null}
+            </div> : null}
+            {note ? <Text role="body-sm" tone="muted">{note}</Text> : null}
           </> : phase === 'done' ? (
             <Alert tone="success">Update completed</Alert>
           ) : phase === 'failed' ? <>
@@ -77,6 +85,8 @@ export default function BridgeUpdatePanel({
             <div className="flex flex-wrap items-center gap-2">
               {hasUpdate && onUpdate ? <Button variant="primary" size="sm" data-debug-id={buttonDebugId} disabled={updateDisabled}
                 title={updateTitle} onClick={onUpdate}>Update to {target}</Button> : null}
+              {hasUpdate && onForce ? <Button variant="secondary" size="sm" data-debug-id={debugId + '-force'} disabled={updateDisabled}
+                title={updateTitle} onClick={onForce}>Update now</Button> : null}
               <span className="flex-1" />
               {versions}
             </div>

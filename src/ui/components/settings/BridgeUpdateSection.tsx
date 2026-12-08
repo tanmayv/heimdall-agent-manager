@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Button, Select } from '@ui';
-import { type Bridge, useUpdateBridgeMutation } from '../../api/endpoints/bridgeSupport';
+import { type Bridge, useListBridgesQuery, useUpdateBridgeMutation } from '../../api/endpoints/bridgeSupport';
 import BridgeUpdatePanel, { type BridgeUpdatePhase } from '../bridge/BridgeUpdatePanel';
 import {
   bridgeUpdateChoiceLabel,
@@ -15,11 +15,16 @@ import {
 
 const vLabel = (version: string) => (version ? 'v' + version.replace(/^v/, '') : '');
 
+/** Bridge list refresh while an update runs: the bridge reports progress to the Hub, not to this page. */
+export const BRIDGE_UPDATE_POLL_MS = 2000;
+
 /**
  * Hub-driven bridge update on a bridge's Settings page, in the same panel the setup
- * wizard uses for this machine. Agents always finish their turn first (60s drain),
- * extensions update with the bridge; "Other versions" picks a specific release, and
- * a downgrade needs its own confirmation.
+ * wizard uses for this machine. Update lets agents finish their turn first (60s drain);
+ * "Update now" (force) stops them mid-turn, before starting or while the drain waits.
+ * Extensions update with the bridge; "Other versions" picks a specific release, and
+ * a downgrade needs its own confirmation. While an update runs the bridge list polls
+ * so progress and "Update completed" show without reopening the page.
  */
 export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bridge; id: string; ready: boolean }) {
   const [updateBridge] = useUpdateBridgeMutation();
@@ -31,6 +36,7 @@ export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bri
   const [busy, setBusy] = useState(false);
   const [sendError, setSendError] = useState('');
   const [started, setStarted] = useState('');
+  const [startedDowngrade, setStartedDowngrade] = useState(false);
   const [dismissed, setDismissed] = useState('');
 
   const choice = choices.find((c) => c.version === (target || defaultTarget));
@@ -43,19 +49,28 @@ export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bri
     : failure ? 'failed'
     : started && installed === started.replace(/^v/, '') ? 'done' : 'idle';
   const hasUpdate = Boolean(choice && (picking || (bridge.update_available && !unavailable)));
+  // Poll until the update ends: done (installed == started), failed, or no longer running.
+  const watching = busy || updating || Boolean(started && phase !== 'done' && phase !== 'failed');
+  useListBridgesQuery(undefined, { pollingInterval: BRIDGE_UPDATE_POLL_MS, skip: !watching });
 
-  async function send(version: string) {
+  /**
+   * resume: the update already started (Retry, or Update now while it drains) reuses
+   * its downgrade consent. force: skip the drain; agents are stopped mid-turn.
+   */
+  async function send(version: string, { force = false, resume = false } = {}) {
     const picked = choices.find((c) => c.version === version);
-    if (!picked?.artifact_available || (picked.downgrade && !downgradeConfirmed)) return;
+    const allowDowngrade = resume ? startedDowngrade : Boolean(picked?.downgrade && downgradeConfirmed);
+    if (!picked?.artifact_available || (picked.downgrade && !allowDowngrade)) return;
     setBusy(true);
     setSendError('');
     setDismissed(hubFailure);
     try {
       await updateBridge({
-        bridgeId: id, targetVersion: picked.version, allowDowngrade: Boolean(picked.downgrade && downgradeConfirmed),
-        force: false, updateExtensions: true, drainTimeoutSeconds: 60,
+        bridgeId: id, targetVersion: picked.version, allowDowngrade,
+        force, updateExtensions: true, drainTimeoutSeconds: force ? 0 : 60,
       }).unwrap();
       setStarted(picked.version);
+      setStartedDowngrade(allowDowngrade);
       setPicking(false);
       setDowngradeConfirmed(false);
     } catch (err: any) {
@@ -66,6 +81,9 @@ export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bri
   }
 
   const agents = getActiveTaskCount(bridge);
+  const agentsLine = `${agents} agent${agents === 1 ? ' is' : 's are'} working.`;
+  // The bridge is waiting for busy agents ("draining"): Update now ends the wait.
+  const draining = !busy && bridge.update_status === 'draining';
   const progress = typeof bridge.update_progress === 'number' && bridge.update_progress > 0 ? ` (${bridge.update_progress}%)` : '';
   const versions = choices.length > 1 || picking ? (
     picking ? (
@@ -94,14 +112,19 @@ export default function BridgeUpdateSection({ bridge, id, ready }: { bridge: Bri
       upToDate={!hasUpdate && !unavailable && Boolean(bridge.latest_version)}
       status={updating ? bridgeUpdateStatusLabel(bridge) + progress : 'Starting the update…'}
       error={failure}
-      note={unavailable && !picking ? updateAvailabilityLabel(bridge)
-        : agents > 0 ? `${agents} agent${agents === 1 ? ' is' : 's are'} working. They finish their turn first.` : undefined}
+      note={phase === 'running' ? (draining ? 'Update now stops the agents mid-turn.' : undefined)
+        : unavailable && !picking ? updateAvailabilityLabel(bridge)
+        : agents > 0 ? `${agentsLine} Update lets them finish their turn; Update now stops them mid-turn.` : undefined}
       updateDisabled={!ready || !choice?.artifact_available || Boolean(choice?.downgrade && !downgradeConfirmed)}
       updateTitle={!ready ? 'The bridge must be online to update.' : undefined}
       versions={versions}
       onUpdate={() => void send(choice?.version || '')}
-      onRetry={() => void send(started || choice?.version || '')}
-      onDismiss={() => { setSendError(''); setDismissed(hubFailure); setStarted(''); }}
+      // While draining the bridge only ends the running update's wait; an update started
+      // elsewhere (page reopened) has no `started` here, so the default target stands in.
+      onForce={phase === 'running' ? (draining ? () => void send(started || choice?.version || '', { force: true, resume: Boolean(started) }) : undefined)
+        : agents > 0 ? () => void send(choice?.version || '', { force: true }) : undefined}
+      onRetry={() => void send(started || choice?.version || '', { resume: Boolean(started) })}
+      onDismiss={() => { setSendError(''); setDismissed(hubFailure); setStarted(''); setStartedDowngrade(false); }}
     />
   );
 }
