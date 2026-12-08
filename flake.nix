@@ -23,7 +23,7 @@
           import nixpkgs { inherit system; };
 
       # Keep appVersion in sync with src/contracts/protocol.odin APP_VERSION.
-      appVersion = "0.5.143";
+      appVersion = "0.5.144";
       npmDepsHash = "sha256-LYQwi/MLe1ZBS+Q+xDR5YGHB3WJEFgv9vAGx3rXlv1o=";
 
       # Every Odin binary that links src/lib/httpc links the ONE libcurl pinned
