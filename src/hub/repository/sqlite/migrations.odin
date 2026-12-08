@@ -965,6 +965,8 @@ MIGRATION_352_EXTENSION_VERSION_SYNC :: #load("migrations/352_extension_version_
 // Token consumption and cost totals (token usage accuracy chain, REQ-USE-3/7).
 MIGRATION_353_AGENT_TOKEN_CONSUMPTION :: #load("migrations/353_agent_token_consumption.sql", string)
 
+MIGRATION_354_EXTENSION_VERSION_SYNC :: #load("migrations/354_extension_version_sync_0_5_139.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1375,6 +1377,7 @@ migration_order :: [?]string {
 	"provider_groups_004_reconfigure_group.sql",
 	"352_extension_version_sync_0_5_138.sql",
 	"353_agent_token_consumption.sql",
+	"354_extension_version_sync_0_5_139.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2032,6 +2035,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "354_extension_version_sync_0_5_139.sql" do return strings.clone(MIGRATION_354_EXTENSION_VERSION_SYNC)
 	if name == "353_agent_token_consumption.sql" do return strings.clone(MIGRATION_353_AGENT_TOKEN_CONSUMPTION)
 	if name == "352_extension_version_sync_0_5_138.sql" do return strings.clone(MIGRATION_352_EXTENSION_VERSION_SYNC)
 	if name == "provider_groups_001_core.sql" do return strings.clone(MIGRATION_PROVIDER_GROUPS_001_CORE)
