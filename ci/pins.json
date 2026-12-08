@@ -1,5 +1,5 @@
 {
-  "_comment": "Toolchain pins for the Nix-free CI jobs. The Odin tag must equal pkgs.odin's version at flake.lock's nixpkgs rev (scripts/ci/check-pins.sh), so CI tests with the compiler the flake builds releases with.",
+  "_comment": "Toolchain and library pins for the Nix-free CI jobs. Each version must equal the flake's (nixpkgs at flake.lock's rev): Odin = pkgs.odin, sqlite = pkgs.sqlite. libcurl/zlib are pinned in nix/libcurl-pin.json and OpenSSL/nats.c in nix/nats-windows-pin.json, shared with the flake and the Windows builds. scripts/ci/check-pins.sh enforces all of it.",
   "odin": {
     "tag": "dev-2026-07a",
     "assets": {
@@ -20,5 +20,10 @@
         "sha256": "40e9f5970bdce1938769a792ebda7ac39d3d10bfe703a721ac5b578bc8dd3458"
       }
     }
+  },
+  "sqlite": {
+    "version": "3.53.3",
+    "url": "https://sqlite.org/2026/sqlite-autoconf-3530300.tar.gz",
+    "sha256": "c917d7db16648ec95f714974ace5e5dcf46b7dc70e26600a0a102a3141125db0"
   }
 }
