@@ -273,3 +273,23 @@ test('gist lines lose IDs in the text only: a link keeps its address', async () 
   assert.match(line('[why](https://host/commit/abc1234f)'), /href="https:\/\/host\/commit\/abc1234f"[^>]*>why</);
   assert.doesNotMatch(line('see task_secret_x at abc1234f').replace(/<[^>]+>/g, ''), /task_secret_x|abc1234f/);
 });
+
+test('artifact references render as inline links that open the artifact page here', () => {
+  const id = 'art_18ecc1223626f74d';
+  const links = (src: string) => [...md(src).matchAll(/<a href="#\/library\/artifacts\/(art_[0-9a-f]+)" data-artifact-id="\1"[^>]*>[\s\S]*?<span data-artifact-label="true">([^<]*)<\/span><\/a>/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(links(`see artifact://${id}`), [[id, id]]);
+  assert.deepEqual(links(`see [The plan](artifact://${id})`), [[id, 'The plan']]);
+  assert.deepEqual(links(`open https://app.ninjy.dev/#/library/artifacts/${id}.`), [[id, id]]);
+  assert.deepEqual(links(`open https://app.ninjy.dev/library/artifacts/${id}`), [[id, id]]);
+  assert.deepEqual(links(`[clip](https://app.ninjy.dev/#/library/artifacts/${id})`), [[id, 'clip']]);
+  assert.deepEqual(links(`[clip](#/library/artifacts/${id})`), [[id, 'clip']]);
+  assert.deepEqual(links(`saved as ${id}, done`), [[id, id]]);
+  // No pill, and no new window or tab.
+  const html = md(`artifact://${id}`);
+  assert.doesNotMatch(html, /rounded-full|target="_blank"|<button/);
+  assert.match(html, /data-debug-id="artifact-link-art_18ecc1223626f74d"/);
+  // Not artifacts: code, other paths, snake_case words, other sites' links.
+  assert.deepEqual(links(`\`${id}\` art_history https://example.com/art/${id}x`), []);
+  assert.deepEqual(links('https://example.com/library/artifacts'), []);
+  assert.match(md('https://example.com/x'), /target="_blank"/);
+});

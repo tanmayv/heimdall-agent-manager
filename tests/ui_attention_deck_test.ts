@@ -1329,8 +1329,9 @@ test('hostile Markdown beside Approve adds no control, script or link of its own
     await settle(h);
     const body = h.q('[data-debug-id$="-body"]');
     assert.equal(body.querySelector('script, img, [onerror], [onclick], form, input'), null);
-    assert.deepEqual([...body.querySelectorAll('a')].map((a: any) => a.getAttribute('href')), ['#/chains/chain_18ec90bc75e276ac']);
-    assert.deepEqual([...body.querySelectorAll('button')].map((b: any) => b.textContent), ['Artifact', 'Copy']);
+    assert.deepEqual([...body.querySelectorAll('a')].map((a: any) => a.getAttribute('href')), ['#/chains/chain_18ec90bc75e276ac', '#/library/artifacts/art_18ecc1223626f74d']);
+    assert.equal(body.querySelector('a[data-artifact-id]').textContent, 'Artifact');
+    assert.deepEqual([...body.querySelectorAll('button')].map((b: any) => b.textContent), ['Copy']);
     assert.equal(body.querySelector('a').textContent, 'Chain');
     assert.equal(body.querySelector('pre').textContent, 'run [id] task_list');
     assert.doesNotMatch(body.textContent, /18ec|c9d6c229/);

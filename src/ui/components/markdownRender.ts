@@ -2,11 +2,22 @@
  * Pure markdown -> HTML renderer used by MarkdownBody (no React / DOM), so its
  * parsing rules can be executed directly by tests.
  */
+import { artifactGlyphSvg } from './artifactLinkGlyph';
+
 export const ARTIFACT_ID_PATTERN = 'art_[0-9A-Za-z][0-9A-Za-z_]*';
 const ARTIFACT_URI_PATTERN = `artifact://(${ARTIFACT_ID_PATTERN})`;
 const ARTIFACT_TOKEN_RE = new RegExp(`(^|[^"'>])(${ARTIFACT_URI_PATTERN})`, 'g');
 const ARTIFACT_MARKDOWN_LINK_RE = new RegExp(`\\[([^\\]\\n]+)\\]\\((${ARTIFACT_URI_PATTERN})\\)`, 'g');
 const ARTIFACT_URI_ONLY_RE = new RegExp(`^artifact://(${ARTIFACT_ID_PATTERN})$`);
+// The app's own artifact page, on any host and with or without hash routing:
+// `https://host/#/library/artifacts/art_x`, `https://host/library/artifacts/art_x`, `#/library/artifacts/art_x`.
+const ARTIFACT_PAGE_URL_RE = new RegExp(`^(?:https?://[^\\s/]+(?:/[^\\s#]*)?)?(?:#)?/library/artifacts/(${ARTIFACT_ID_PATTERN})/?(?:[?#][^\\s]*)?$`);
+// A bare artifact ID as the Hub issues it (`art_` and hex), so snake_case words like `art_history` stay text.
+const BARE_ARTIFACT_ID_RE = /(^|[^\w/:#-])(art_[0-9a-f]{12,32})(?![\w-])/g;
+
+export function artifactIdFromPageUrl(url: string): string {
+  return String(url || '').match(ARTIFACT_PAGE_URL_RE)?.[1] || '';
+}
 
 export const RESOURCE_ID_PREFIXES = ['agt_', 'iss_', 'inst_', 'mem_', 'proj_', 'chain_', 'act_', 'sh_'] as const;
 export type ResourceIdPrefix = typeof RESOURCE_ID_PREFIXES[number];
@@ -90,10 +101,15 @@ export function normalizeMarkdownSource(source: string): string {
   return text.includes('\n') ? text : text.replace(/\\n/g, '\n');
 }
 
-function createArtifactButtonHtml(artifactId: string, initialLabelHtml = ''): string {
-  const safeArtifactId = escapeHtml(artifactId);
-  const initialText = initialLabelHtml || safeArtifactId;
-  return `<button type="button" data-artifact-id="${safeArtifactId}" data-artifact-link="true" data-debug-id="artifact-link-chip-${safeArtifactId}" title="Open artifact" class="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-info-soft px-2.5 py-0.5 text-xs font-medium text-accent hover:bg-neutral-soft"><span aria-hidden="true" class="inline-flex"><svg viewBox=\"0 0 24 24\" width=\"12\" height=\"12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z\"></path><path d=\"M14 3v5h5\"></path></svg></span><span data-artifact-label="true">${initialText}</span></button>`;
+/**
+ * An artifact reference as an inline link: a glyph for its kind, then its name (the ID
+ * until MarkdownBody loads the name). It opens the artifact page in this window or app.
+ */
+function createArtifactLinkHtml(artifactId: string, initialLabelHtml = ''): string {
+  const id = escapeHtml(artifactId);
+  return `<a href="#/library/artifacts/${id}" data-artifact-id="${id}" data-artifact-link="true" data-debug-id="artifact-link-${id}" title="Open artifact" class="artifact-link ${LINK_CLASS}">`
+    + `<span data-artifact-glyph="true" aria-hidden="true" class="mr-1 inline-block align-[-2px]">${artifactGlyphSvg('file')}</span>`
+    + `<span data-artifact-label="true">${initialLabelHtml || id}</span></a>`;
 }
 
 // Inline placeholders: `\u0000<n>\u0000` stands for already-rendered HTML (code
@@ -146,17 +162,24 @@ function renderInline(text: string): string {
 
   // 2. Artifact links/tokens, markdown links, then bare URLs — all stashed whole so
   //    `_` / `*` inside a URL can never become emphasis.
-  s = s.replace(ARTIFACT_MARKDOWN_LINK_RE, (_m, label, _link, artifactId) => keep(createArtifactButtonHtml(artifactId, renderEmphasis(label))));
-  s = s.replace(ARTIFACT_TOKEN_RE, (_m, prefix, _link, artifactId) => `${prefix}${keep(createArtifactButtonHtml(artifactId))}`);
+  //    A link or URL to the app's own artifact page is an artifact link too, so it opens here.
+  s = s.replace(ARTIFACT_MARKDOWN_LINK_RE, (_m, label, _link, artifactId) => keep(createArtifactLinkHtml(artifactId, renderEmphasis(label))));
+  s = s.replace(ARTIFACT_TOKEN_RE, (_m, prefix, _link, artifactId) => `${prefix}${keep(createArtifactLinkHtml(artifactId))}`);
   s = s.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|#|\/(?![\/\\]))(?:[^\s()]|\([^\s()]*\))+)\)/g, (_m, label: string, url: string) => {
+    const artifactId = artifactIdFromPageUrl(url);
+    if (artifactId) return keep(createArtifactLinkHtml(artifactId, renderEmphasis(label)));
     const targetRel = /^https?:\/\//i.test(url) ? ' target="_blank" rel="noreferrer"' : '';
     return keep(`<a href="${url}"${targetRel} class="${LINK_CLASS}">${renderEmphasis(label)}</a>`);
   });
   s = s.replace(/(^|[^\w/])(https?:\/\/[^\s\u0000]+)/g, (_m, prefix: string, raw: string) => {
     const { url, tail } = splitUrlTail(raw);
     if (!/^https?:\/\/[^/]/.test(url)) return `${prefix}${raw}`;
+    const artifactId = artifactIdFromPageUrl(url);
+    if (artifactId) return `${prefix}${keep(createArtifactLinkHtml(artifactId))}${tail}`;
     return `${prefix}${keep(`<a href="${url}" target="_blank" rel="noreferrer" class="${LINK_CLASS}">${url}</a>`)}${tail}`;
   });
+
+  s = s.replace(BARE_ARTIFACT_ID_RE, (_m, prefix: string, artifactId: string) => `${prefix}${keep(createArtifactLinkHtml(artifactId))}`);
 
   // 3. Quotations. Only an OPENING ‘ (U+2018) starts a curly quote and the closing ’
   //    must not run into a letter, so typographic apostrophes (I’m, I’ll, workers’)

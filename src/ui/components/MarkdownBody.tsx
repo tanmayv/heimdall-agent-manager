@@ -5,11 +5,15 @@ import { highlightCode, getActiveShikiTheme } from '../utils/codeHighlight';
 import { DiagramSyntaxError, diagramImageUrl, diagrams } from './diagramFrame';
 import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown } from './markdownRender';
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
+import { artifactGlyphKind, artifactGlyphSvg } from './artifactLinkGlyph';
+import { openArtifactPage } from '../utils/artifactPage';
+import { containsVaultArmored, decryptEmbeddedVaultTokens, maskVaultArmored } from '../utils/vaultContent';
 
 export {
   ARTIFACT_ID_PATTERN,
   RESOURCE_ID_PREFIXES,
   RESOURCE_TYPE_CONFIG,
+  artifactIdFromPageUrl,
   artifactIdFromUri,
   autolinkResourceIds,
   escapeHtml,
@@ -111,21 +115,32 @@ export default function MarkdownBody({ source, className, compact, variant, copy
   const session = useSelector((state: any) => state.chat?.session || {});
   const clientToken = session?.clientToken || '';
 
-  // Resolve artifact names from metadata and swap them into the rendered chips.
-  // Uses textContent (auto-escaped) so no untrusted HTML is injected, and keeps
-  // an ID fallback when metadata is unavailable or not yet loaded (UIART-5).
+  // Resolve artifact names from metadata and swap them into the rendered links, with
+  // the glyph for the artifact's kind. Uses textContent (auto-escaped) so no untrusted
+  // HTML is injected; a sealed name is decrypted, or keeps the ID fallback when this
+  // device cannot read it, as does a link whose metadata is unavailable (UIART-5).
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return undefined;
     const chips = Array.from(root.querySelectorAll('[data-artifact-id]')) as HTMLElement[];
     if (chips.length === 0) return undefined;
     let cancelled = false;
-    const applyName = (artifactId: string, name: string) => {
-      if (cancelled || !name) return;
+    const applyMeta = async (artifactId: string, artifact: any) => {
+      const raw = String(artifact?.name || '');
+      let name = raw;
+      if (containsVaultArmored(raw)) {
+        name = await decryptEmbeddedVaultTokens(raw).catch(() => '');
+        if (containsVaultArmored(name) || name === maskVaultArmored(raw)) name = '';
+      }
+      if (cancelled) return;
+      const glyph = artifactGlyphSvg(artifactGlyphKind(artifact));
       const nodes = Array.from(root.querySelectorAll(`[data-artifact-id="${artifactId}"]`)) as HTMLElement[];
       nodes.forEach((node) => {
+        const icon = node.querySelector('[data-artifact-glyph="true"]') as HTMLElement | null;
+        if (icon && artifact) icon.innerHTML = glyph;
         const label = node.querySelector('[data-artifact-label="true"]') as HTMLElement | null;
-        if (label) label.textContent = name;
+        // A link written with its own words keeps them; an ID reads as the artifact's name.
+        if (label && name && label.textContent === artifactId) label.textContent = name;
       });
     };
     chips.forEach((chip) => {
@@ -134,7 +149,7 @@ export default function MarkdownBody({ source, className, compact, variant, copy
       if (!clientToken) return; // leave ID fallback in place
       const request = dispatch(artifactsApi.endpoints.fetchArtifactMeta.initiate({ artifactId }, { subscribe: false }));
       request.unwrap()
-        .then((data: any) => applyName(artifactId, String(data?.artifact?.name || '')))
+        .then((data: any) => applyMeta(artifactId, data?.artifact))
         .catch(() => undefined)
         .finally(() => { request.unsubscribe?.(); });
     });
@@ -201,11 +216,12 @@ export default function MarkdownBody({ source, className, compact, variant, copy
     if (!root) return undefined;
     const onClick = async (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
-      const artifactButton = target?.closest?.('[data-artifact-id]') as HTMLButtonElement | null;
-      if (artifactButton) {
+      // An artifact link opens in this window (browser tab or desktop app), never a new one.
+      const artifactLink = target?.closest?.('[data-artifact-id]') as HTMLElement | null;
+      if (artifactLink) {
         event.preventDefault();
-        const artifactId = String(artifactButton.getAttribute('data-artifact-id') || '');
-        if (artifactId && onArtifactClick) onArtifactClick(artifactId);
+        const artifactId = String(artifactLink.getAttribute('data-artifact-id') || '');
+        if (artifactId) (onArtifactClick ?? openArtifactPage)(artifactId);
         return;
       }
       const button = target?.closest?.('[data-markdown-copy-code="true"],[data-markdown-copy-table="true"],[data-markdown-copy-all="true"]') as HTMLButtonElement | null;
