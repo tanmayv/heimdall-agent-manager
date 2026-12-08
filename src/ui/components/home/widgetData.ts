@@ -157,8 +157,12 @@ export interface RecallWindowStats {
 export interface RecallDay {
   /** UTC midnight, ms. */
   day: number;
-  /** User messages: a new hint, relevant but already shown in that chat, or no hint (too short or nothing relevant). */
-  messages: { fresh: number; sent: number; none: number };
+  /**
+   * User messages: a new hint, relevant but already shown in that chat, no hint (too short or nothing relevant),
+   * or relevant hits found but not sent: fenced (vault locked or index busy), late (answered or too old by then)
+   * or failed (the notice was refused or dropped before reaching the agent).
+   */
+  messages: { fresh: number; sent: number; none: number; fenced: number; late: number; failed: number };
   /** Task leases: prior work attached, nothing relevant, or not loaded (timeout, busy, warming up). */
   tasks: { attached: number; empty: number; unavailable: number };
 }
@@ -241,7 +245,7 @@ export function recallFromWire(data: RecallWire, labels: Record<string, string> 
       const lastDay = last === undefined ? 0 : last - last % DAY_MS;
       const days: RecallDay[] = last === undefined ? [] : Array.from({ length: RECALL_DAYS }, (_, i) => ({
         day: lastDay - (RECALL_DAYS - 1 - i) * DAY_MS,
-        messages: { fresh: 0, sent: 0, none: 0 }, tasks: { attached: 0, empty: 0, unavailable: 0 },
+        messages: { fresh: 0, sent: 0, none: 0, fenced: 0, late: 0, failed: 0 }, tasks: { attached: 0, empty: 0, unavailable: 0 },
       }));
       for (const start of starts) {
         const day = days[RECALL_DAYS - 1 - (lastDay - (start - start % DAY_MS)) / DAY_MS];
@@ -250,6 +254,9 @@ export function recallFromWire(data: RecallWire, labels: Record<string, string> 
         day.messages.fresh += count(rows, 'recall.hint_fired_count');
         day.messages.sent += count(rows, 'recall.hint_duplicate_count');
         day.messages.none += count(rows, 'recall.hint_none_count');
+        day.messages.fenced += count(rows, 'recall.hint_unsent_fenced_count');
+        day.messages.late += count(rows, 'recall.hint_unsent_late_count');
+        day.messages.failed += count(rows, 'recall.hint_unsent_failed_count');
         day.tasks.attached += count(rows, 'recall.task_attached_count');
         day.tasks.empty += count(rows, 'recall.task_empty_count');
         day.tasks.unavailable += count(rows, 'recall.task_unavailable_count');

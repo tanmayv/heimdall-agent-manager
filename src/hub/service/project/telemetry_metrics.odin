@@ -34,7 +34,7 @@ fleet_metrics_init_telemetry :: proc(reg: ^metrics.Registry, m: ^Fleet_Metrics) 
 	m.recall_latency_p50 = metrics.new_gauge(reg, "heimdall_bridge_recall_latency_p50_milliseconds", "Median query latency in the latest telemetry window, interpolated from the bridge histogram. Absent when the window had no queries of that kind.", {"bridge_id", "kind"}, TELEMETRY_LATENCY_DECIMALS)
 	m.recall_latency_p95 = metrics.new_gauge(reg, "heimdall_bridge_recall_latency_p95_milliseconds", "95th percentile query latency in the latest telemetry window, interpolated from the bridge histogram. Absent when the window had no queries of that kind.", {"bridge_id", "kind"}, TELEMETRY_LATENCY_DECIMALS)
 	m.recall_semantic_queries = metrics.new_gauge(reg, "heimdall_bridge_recall_semantic_queries", "Queries in the latest telemetry window that used the vector (semantic) arm.", {"bridge_id"})
-	m.recall_hints = metrics.new_gauge(reg, "heimdall_bridge_recall_hints", "User-message hint outcomes in the latest telemetry window: delivered (kind=fired), relevant but already shown in that conversation (kind=duplicate), no hint because too short or nothing relevant (kind=none); and hint-shown memories or topics later cited (kind=cited).", {"bridge_id", "kind"})
+	m.recall_hints = metrics.new_gauge(reg, "heimdall_bridge_recall_hints", "User-message hint outcomes in the latest telemetry window: delivered (kind=fired), relevant but already shown in that conversation (kind=duplicate), no hint because too short or nothing relevant (kind=none); relevant hits found but not sent because the vault or index fenced the query (kind=unsent_fenced), the message was answered or too old by then (kind=unsent_late), or the notice was refused or dropped before reaching the agent (kind=unsent_failed); and hint-shown memories or topics later cited (kind=cited).", {"bridge_id", "kind"})
 	m.recall_task_prompts = metrics.new_gauge(reg, "heimdall_bridge_recall_task_prompts", "Task leases whose TASK.md prior work in the latest telemetry window had items (kind=attached), nothing relevant (kind=empty) or the not-loaded line (kind=unavailable).", {"bridge_id", "kind"})
 	m.recall_index_entries = metrics.new_gauge(reg, "heimdall_bridge_recall_index_entries", "Mean recall index size (kind=docs|vectors) over the latest telemetry window.", {"bridge_id", "kind"})
 	m.recall_worker_state = metrics.new_gauge(reg, "heimdall_bridge_recall_worker_state", "Lowest (kind=min) and highest (kind=max) embedding worker state seen in the latest telemetry window: 0 off, 1 warming, 2 ready, 3 unavailable. Never average it.", {"bridge_id", "kind"})
@@ -88,7 +88,7 @@ fleet_metrics_apply_telemetry :: proc(bridge_id: string, window_start_ms: i64, r
 	metrics.gauge_set(metrics.with(m.telemetry_window_start, bridge_id), window_start_ms / 1000)
 	// A received window with no events of a kind is a real zero, not missing data.
 	for kind in ([]string{"recall", "search"}) do metrics.gauge_set(metrics.with(m.recall_queries, bridge_id, kind), 0)
-	for kind in ([]string{"fired", "duplicate", "none", "cited"}) do metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, kind), 0)
+	for kind in ([]string{"fired", "duplicate", "none", "unsent_fenced", "unsent_late", "unsent_failed", "cited"}) do metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, kind), 0)
 	for kind in ([]string{"attached", "empty", "unavailable"}) do metrics.gauge_set(metrics.with(m.recall_task_prompts, bridge_id, kind), 0)
 	metrics.gauge_set(metrics.with(m.recall_semantic_queries, bridge_id), 0)
 	for row in rows {
@@ -132,6 +132,12 @@ fleet_metrics_apply_telemetry :: proc(bridge_id: string, window_start_ms: i64, r
 			metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, "duplicate"), row.count)
 		case "recall.hint_none_count":
 			metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, "none"), row.count)
+		case "recall.hint_unsent_fenced_count":
+			metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, "unsent_fenced"), row.count)
+		case "recall.hint_unsent_late_count":
+			metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, "unsent_late"), row.count)
+		case "recall.hint_unsent_failed_count":
+			metrics.gauge_set(metrics.with(m.recall_hints, bridge_id, "unsent_failed"), row.count)
 		case "recall.task_attached_count":
 			metrics.gauge_set(metrics.with(m.recall_task_prompts, bridge_id, "attached"), row.count)
 		case "recall.task_empty_count":

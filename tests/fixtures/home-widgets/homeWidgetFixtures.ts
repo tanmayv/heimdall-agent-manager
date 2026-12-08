@@ -157,6 +157,10 @@ export function recallFixture(state: RecallFixtureState = 'live', now = Date.UTC
     const counter = (metric: string, count: number) => { if (count) out.push({ metric, count, sum: count, min: 1, max: 1 }); };
     counter('recall.hint_duplicate_count', i % 6 === 0 ? 1 : 0);
     counter('recall.hint_none_count', i % 3 === 0 ? 2 : 0);
+    // Found but not sent: rare, so most days show one or two reasons.
+    counter('recall.hint_unsent_fenced_count', i % 24 === 7 ? 1 : 0);
+    counter('recall.hint_unsent_late_count', i % 16 === 3 ? 1 : 0);
+    counter('recall.hint_unsent_failed_count', w % 97 === 41 ? 1 : 0);
     // Tasks ramp up across the week so the bars differ by day.
     counter('recall.task_attached_count', i % 5 === 0 ? 1 + Math.floor(w / 96) : 0);
     counter('recall.task_empty_count', i % 7 === 0 ? 1 : 0);

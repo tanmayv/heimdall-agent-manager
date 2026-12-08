@@ -17,7 +17,7 @@ const sizes = [{ width: 1280, height: 860 }, { width: 390, height: 844 }];
 const states = ['live', 'opted-out', 'empty', 'waiting', 'error'];
 // What each state must show; a capture that does not match fails the run.
 const expect = {
-  live: { recall: /Ready.*Recall p50 \/ p95.*Hints cited.*Index.*Worker memory.*Messages.*New hint.*Tasks.*Prior work attached/s, grafana: true, uptime: /Connected/, activity: /tasks completed|Tasks completed/i },
+  live: { recall: /Ready.*Recall p50 \/ p95.*Hints cited.*Index.*Worker memory.*Messages.*New hint.*Found but not sent.*Tasks.*Prior work attached/s, grafana: true, uptime: /Connected/, activity: /tasks completed|Tasks completed/i },
   'opted-out': { recall: /Telemetry is off for this bridge/, grafana: false, uptime: /Connected/, activity: /tasks completed|Tasks completed/i },
   empty: { recall: /No bridges yet/, grafana: false, uptime: /No bridges yet/, activity: /./ },
   waiting: { recall: /Waiting for the first 30-minute window/, grafana: false, uptime: /Connected/, activity: /./ },

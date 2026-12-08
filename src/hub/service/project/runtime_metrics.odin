@@ -65,7 +65,7 @@ Fleet_Metrics :: struct {
 	recall_latency_p50:       ^metrics.Family, // {bridge_id, kind=recall|search}
 	recall_latency_p95:       ^metrics.Family, // {bridge_id, kind=recall|search}
 	recall_semantic_queries:  ^metrics.Family, // {bridge_id}
-	recall_hints:             ^metrics.Family, // {bridge_id, kind=fired|duplicate|none|cited}
+	recall_hints:             ^metrics.Family, // {bridge_id, kind=fired|duplicate|none|unsent_fenced|unsent_late|unsent_failed|cited}
 	recall_task_prompts:      ^metrics.Family, // {bridge_id, kind=attached|empty|unavailable}
 	recall_index_entries:     ^metrics.Family, // {bridge_id, kind=docs|vectors}
 	recall_worker_state:      ^metrics.Family, // {bridge_id, kind=min|max}

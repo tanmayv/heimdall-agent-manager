@@ -227,8 +227,11 @@ bridge_hint_fetch :: proc(req: Recall_Hint_Request, rec: Bridge_Local_Agent_Toke
 	return bridge_hint_find_message(data, req)
 }
 
+// hits_found reports whether the lookup returned relevant hits, so a later miss
+// counts as found but not sent (recall_telemetry_hint_outcome).
 bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration, trace: ^Recall_Delivery_Trace,
-	fetch: proc(Recall_Hint_Request, Bridge_Local_Agent_Token_Record) -> (json.Object, Recall_Hint_Result) = bridge_hint_fetch) -> Recall_Hint_Result {
+	fetch: proc(Recall_Hint_Request, Bridge_Local_Agent_Token_Record) -> (json.Object, Recall_Hint_Result) = bridge_hint_fetch,
+	hits_found: ^bool = nil) -> Recall_Hint_Result {
 	q := &bridge_hint_queue
 	if bridge_hint_expired(req, time.now(), time.tick_now()) do return .Expired
 	if !bridge_hint_ticket(q, req.serial) do return .Replied
@@ -278,6 +281,7 @@ bridge_hint_process :: proc(req: Recall_Hint_Request, query_time: ^time.Duration
 	case: return .Not_Ready
 	}
 	if len(hits) == 0 do return .No_Relevant_Hit
+	if hits_found != nil do hits_found^ = true
 	// A reply could have arrived during inference. No payload leaves the
 	// bridge, and a failed freshness check suppresses the advisory hint.
 	if _, result := fetch(source, rec); result != .Sent do return result
@@ -336,8 +340,9 @@ bridge_hint_worker :: proc() {
 		queued := time.tick_since(req.queued)
 		query_time: time.Duration
 		trace: Recall_Delivery_Trace
-		result := bridge_hint_process(req, &query_time, &trace)
-		recall_telemetry_hint_outcome(result)
+		found: bool
+		result := bridge_hint_process(req, &query_time, &trace, hits_found = &found)
+		recall_telemetry_hint_outcome(result, found)
 		bridge_hint_log(req, queued, query_time, trace.candidates, result)
 		bridge_hint_finish(q, req.serial)
 		free_all(context.temp_allocator)
@@ -446,6 +451,7 @@ bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool
 			hits[num].id = id
 			num += 1
 		}
+		if !delivered && num > 0 do recall_telemetry_hint_dropped()
 		if delivered && num > 0 {
 			recall_telemetry_hint_fired()
 			recall_citation_capture_shown(.Message, row.req.message, row.req.conversation, "", row.req.instance, row.citations[:])
