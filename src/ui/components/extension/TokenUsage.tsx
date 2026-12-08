@@ -49,7 +49,7 @@ export function CostText({ usd, source, pricedAll = true, debugId, className = '
   );
 }
 
-/** Consumed channels as a definition list (2 columns on phones, 4 from sm). */
+/** Consumed channels as a definition list (a 2-column grid on phones, one wrapping row of label/value pairs from sm). */
 export function ConsumedBreakdownList({ consumed, debugIdPrefix }: { consumed: ConsumedTokens; debugIdPrefix: string }) {
   const rows: Array<[string, string, number, string?]> = [
     ['input', 'Input', consumed.input, 'Uncached input'],
@@ -58,9 +58,9 @@ export function ConsumedBreakdownList({ consumed, debugIdPrefix }: { consumed: C
     ['output', 'Output', consumed.output, consumed.reasoning ? `Includes ${consumed.reasoning.toLocaleString()} reasoning tokens` : undefined],
   ];
   return (
-    <dl data-debug-id={`${debugIdPrefix}-breakdown`} className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-caption sm:grid-cols-4">
+    <dl data-debug-id={`${debugIdPrefix}-breakdown`} className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-caption sm:flex sm:flex-wrap sm:gap-x-5">
       {rows.map(([key, label, value, title]) => (
-        <div key={key} className="flex min-w-0 items-baseline justify-between gap-2" title={title}>
+        <div key={key} className="flex min-w-0 items-baseline justify-between gap-2 sm:justify-start" title={title}>
           <dt className="truncate text-faint">{label}</dt>
           <dd data-debug-id={`${debugIdPrefix}-${key}`} className="tabular-nums text-muted">{formatTokens(value)}</dd>
         </div>
@@ -174,7 +174,7 @@ export function TokenTotalsSummary({ instance }: { instance: any }) {
             </span>
             <ConsumptionBasisBadge consumptionRuns={totals.consumptionRuns} legacyRuns={totals.legacyRuns} debugId="live-instance-total-basis" />
           </span>
-          <CostText usd={totals.costUsd} source={totals.costSource} debugId="live-instance-total-cost" />
+          <CostText usd={totals.costUsd} source={totals.costSource} pricedAll={totals.pricedAll} debugId="live-instance-total-cost" />
         </div>
         <ConsumedBreakdownList consumed={c} debugIdPrefix="live-instance-total-consumed" />
       </div>

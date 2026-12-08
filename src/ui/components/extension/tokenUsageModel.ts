@@ -97,6 +97,8 @@ export interface TokenTotals {
   consumed: ConsumedTokens | null;
   costUsd: number | null;
   costSource: CostSource;
+  /** false = some tokens had no price (lower bound). The hub does not send priced_all on token_totals yet: true until it does. */
+  pricedAll: boolean;
   consumptionRuns: number;
   /** Counted runs without consumption (older bridge, or counted before the hub stored it). */
   legacyRuns: number;
@@ -268,6 +270,7 @@ export function normalizeTokenTotals(raw: unknown): TokenTotals | null {
     consumed,
     costUsd: costSource === 'none' ? null : normalizeUsd(raw.cost_usd),
     costSource,
+    pricedAll: typeof raw.priced_all === 'boolean' ? raw.priced_all : true,
     consumptionRuns,
     legacyRuns: runs - consumptionRuns,
   };

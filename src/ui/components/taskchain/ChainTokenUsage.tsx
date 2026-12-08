@@ -152,7 +152,8 @@ export function ChainTokenUsageView({ usage }: { usage: ChainTokenUsage | null }
           </span>
           <ConsumedCell figures={t} hasData debugId="chain-token-usage-total-value" strong />
         </div>
-        {t.consumed ? (
+        {/* consumptionRuns 0 = no run reported consumption: an all-zero breakdown would only mislead. */}
+        {t.consumed && t.consumptionRuns > 0 ? (
           <>
             <ConsumedBreakdownList consumed={t.consumed} debugIdPrefix="chain-token-usage-total" />
             {t.legacyRuns > 0 ? (

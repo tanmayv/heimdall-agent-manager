@@ -41,7 +41,7 @@ test('normalizes the snapshot and totals; rejects absent or malformed data', () 
   // An older hub/bridge sends no consumption: every counted run is legacy.
   assert.deepEqual(model.normalizeTokenTotals(TOTALS), {
     totalContextTokens: 310000, totalEstToolTokens: 9100, totalOutputTokens: 1500, runsCounted: 2,
-    consumed: null, costUsd: null, costSource: 'none', consumptionRuns: 0, legacyRuns: 2,
+    consumed: null, costUsd: null, costSource: 'none', pricedAll: true, consumptionRuns: 0, legacyRuns: 2,
   });
   assert.equal(model.normalizeTokenUsage(SNAPSHOT)!.consumption, null);
   for (const raw of [undefined, null, {}, { runs_counted: 0 }]) assert.equal(model.normalizeTokenTotals(raw), null);
@@ -252,6 +252,9 @@ test('lifetime totals: consumed breakdown + cost, Partial badge when some runs a
   // consumption_runs above runs_counted is clamped; a bad cost is dropped.
   const odd = model.normalizeTokenTotals({ ...totals, consumption_runs: 9, cost_usd: -4 })!;
   assert.deepEqual([odd.consumptionRuns, odd.legacyRuns, odd.costUsd], [3, 0, null]);
+  // priced_all on token_totals (once the hub sends it) marks the lifetime cost a lower bound.
+  const unpriced = await render(view.TokenTotalsSummary({ instance: { token_totals: { ...totals, priced_all: false } } }));
+  assert.match(unpriced, /data-debug-id="live-instance-total-cost" data-cost-source="mixed" data-cost-complete="false"/);
 });
 
 test('cost and badge helpers', () => {

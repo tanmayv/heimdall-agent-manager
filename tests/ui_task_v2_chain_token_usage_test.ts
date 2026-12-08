@@ -310,3 +310,12 @@ test('an older hub (no consumed) shows the legacy context + output figure with a
   assert.doesNotMatch(html, /chain-token-usage-total-breakdown|data-cost-source/);
   assert.match(view.figuresTitle(model.normalizeChainTokenUsage(PAYLOAD)!.total), /legacy figure, not consumption/);
 });
+
+test('a new hub whose runs are all legacy (consumption_runs 0) shows the legacy line, not an all-zero breakdown', async () => {
+  const old = { total_tokens: 30000, context_tokens: 28000, est_tool_tokens: 10, output_tokens: 2000, runs: 2, consumed: { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }, cost_usd: 0, cost_source: 'none', priced_all: true, partial: true, consumption_runs: 0, legacy_runs: 2 };
+  const payload = { has_data: true, total: old, agents: [{ agent_id: 'a', agent_name: 'a', has_data: true, live_instances: 0, lifetime: old, instances: [] }] };
+  const html = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(payload) }));
+  assert.doesNotMatch(html, /chain-token-usage-total-breakdown|legacy-remainder/);
+  assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 28K \(sum of runs\) \+ output 2K</);
+  assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
+});
