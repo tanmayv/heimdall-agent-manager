@@ -341,21 +341,25 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
       assert.ok(q('browser-agent-click'), 'click pulse');
       assert.ok(cursor.querySelector('svg'), 'cursor is an Icon glyph');
 
-      // Without control, pointer input goes nowhere.
+      // The control indicator is icon-only and says who has control.
       const viewport = q('browser-viewport');
-      await React.act(async () => pointer(dom, viewport, 'pointerdown', 100, 50));
-      assert.equal(socket.sentOf('browser_viewer_input').length, 0);
-
-      // Take control: the request goes out, input waits for the Hub's confirmation.
       const toggle = q('browser-control-toggle');
-      assert.equal(toggle.textContent, 'Take control');
+      assert.equal(toggle.textContent, '', 'icon only');
+      assert.ok(toggle.querySelector('svg'));
+      assert.equal(toggle.getAttribute('aria-label'), 'Agent has control. Take control');
+      assert.equal(toggle.getAttribute('title'), 'Agent has control. Take control');
+      assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+
+      // Take control by hand: the request goes out, input waits for the Hub's confirmation.
       await React.act(async () => toggle.click());
       assert.deepEqual(socket.sentOf('browser_viewer_control').map((m) => m.payload.action), ['take']);
       await React.act(async () => pointer(dom, viewport, 'pointerdown', 100, 50));
       assert.equal(socket.sentOf('browser_viewer_input').length, 0, 'no input before control is confirmed');
+      assert.equal(socket.sentOf('browser_viewer_control').length, 1, 'a click on the page right after sends no second take');
 
       await React.act(async () => socket.receive(hub('browser_viewer_control_state', { control: 'you' })));
-      assert.equal(q('browser-control-toggle').textContent, 'Release');
+      assert.equal(q('browser-control-toggle').getAttribute('aria-label'), 'You have control. Release');
+      assert.equal(q('browser-control-toggle').getAttribute('aria-pressed'), 'true');
       assert.equal(q('browser-control-state').textContent, 'You have control');
       await React.act(async () => {
         pointer(dom, viewport, 'pointerdown', 100, 50);
@@ -405,6 +409,152 @@ test('a bound Browser tab shows the page live, follows its title and forwards in
       assert.match(q('browser-state-ended').textContent, /tab was closed/);
       assert.ok(q('browser-open-another'));
       assert.deepEqual(requests.filter((r) => r.startsWith('DELETE')), []);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
+test('control follows focus: focusing the page takes it, focus leaving the tab releases it after a pause, without flapping', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => json({ session_id: SID, bridge_id: 'brg_1', instance: 'inst_agent', url: 'https://example.com/', title: 'Example',
+      loading: false, can_go_back: false, can_go_forward: false, control: 'agent', viewers: 0 });
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const { FOCUS_RELEASE_MS } = await import('../src/ui/components/browser/useFocusControl.ts');
+    const inApp = await appProvider();
+    const doc = dom.window.document;
+    const outside = doc.createElement('button');
+    outside.textContent = 'Elsewhere in the app';
+    doc.body.appendChild(outside);
+    const root = createRoot(doc.getElementById('root')!);
+    const q = (id: string) => doc.querySelector(`[data-debug-id="${id}"]`) as any;
+    const keyboard = () => doc.querySelector('[aria-label="Shared browser keyboard input"]') as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      const actions = () => socket.sentOf('browser_viewer_control').map((m) => m.payload.action);
+      const hubControl = (control: string) => React.act(async () => socket.receive(hub('browser_viewer_control_state', { control })));
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: 'inst_agent' }));
+        socket.receive(hub('browser_viewer_control_state', { control: 'agent' }));
+        socket.receive(piece(1n, 0, 1, 'jpeg'));
+      });
+      await settle();
+      const viewport = q('browser-viewport');
+      assert.equal(viewport.tabIndex, 0, 'the page area is focusable');
+
+      // Hover never takes.
+      await React.act(async () => pointer(dom, viewport, 'pointermove', 50, 50));
+      await pause(FOCUS_RELEASE_MS + 50);
+      assert.deepEqual(actions(), []);
+
+      // Focusing the page takes control, even from the agent; once the Hub
+      // confirms, the keyboard field holds the focus.
+      await React.act(async () => viewport.focus());
+      assert.deepEqual(actions(), ['take']);
+      await hubControl('you');
+      assert.equal(doc.activeElement, keyboard(), 'keys go to the page');
+
+      // The tab's own toolbar and URL bar keep control.
+      await React.act(async () => q('browser-url').focus());
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take'], 'no release for the URL bar');
+      await React.act(async () => keyboard().focus());
+      await React.act(async () => q('browser-back').focus());
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take'], 'no release for a toolbar button');
+
+      // A quick trip elsewhere and back does not flap.
+      await React.act(async () => keyboard().focus());
+      await React.act(async () => outside.focus());
+      await pause(FOCUS_RELEASE_MS / 3);
+      await React.act(async () => keyboard().focus());
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take'], 'refocused within the pause');
+
+      // Focus leaving the tab releases once, after the pause.
+      await React.act(async () => outside.focus());
+      await pause(FOCUS_RELEASE_MS / 3);
+      assert.deepEqual(actions(), ['take'], 'not before the pause');
+      await pause(FOCUS_RELEASE_MS);
+      assert.deepEqual(actions(), ['take', 'release']);
+      await hubControl('unclaimed');
+
+      // The app window losing focus releases too.
+      await React.act(async () => viewport.focus());
+      assert.deepEqual(actions(), ['take', 'release', 'take']);
+      await hubControl('you');
+      const hasFocus = doc.hasFocus;
+      doc.hasFocus = () => false;
+      await React.act(async () => { dom.window.dispatchEvent(new dom.window.Event('blur')); });
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take', 'release', 'take', 'release'], 'window blur releases');
+      doc.hasFocus = hasFocus;
+      await hubControl('unclaimed');
+
+      // A manual Release while the page is focused stays released until the next focus.
+      await React.act(async () => outside.focus());
+      await React.act(async () => viewport.focus());
+      await hubControl('you');
+      assert.equal(doc.activeElement, keyboard());
+      assert.deepEqual(actions().slice(4), ['take']);
+      await React.act(async () => q('browser-control-toggle').click());
+      assert.deepEqual(actions().slice(4), ['take', 'release']);
+      await hubControl('unclaimed');
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions().slice(4), ['take', 'release'], 'no take back while focus stays on the indicator');
+      await React.act(async () => viewport.focus());
+      assert.deepEqual(actions().slice(4), ['take', 'release', 'take'], 'the next focus takes again');
+      await hubControl('you');
+
+      // Closing the tab while holding control releases it before the socket closes.
+      await React.act(async () => root.unmount());
+      assert.deepEqual(actions().slice(4), ['take', 'release', 'take', 'release']);
+      assert.equal(socket.readyState, 3);
+    } finally {
+      outside.remove();
+      try { await React.act(async () => root.unmount()); } catch { /* already unmounted */ }
+    }
+  });
+});
+
+test('a touch on the page takes control without opening the on-screen keyboard', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example',
+      loading: false, can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const doc = dom.window.document;
+    const root = createRoot(doc.getElementById('root')!);
+    const q = (id: string) => doc.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {}, isMobile: true,
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v1', bridge_id: 'brg_1', instance: '' }));
+        socket.receive(piece(1n, 0, 1, 'jpeg'));
+      });
+      await settle();
+      const viewport = q('browser-viewport');
+      await React.act(async () => {
+        const event = new dom.window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 5, clientY: 5, button: 0, buttons: 1 });
+        Object.assign(event, { pointerId: 2, isPrimary: true, pointerType: 'touch' });
+        viewport.dispatchEvent(event);
+        viewport.focus();
+      });
+      assert.deepEqual(socket.sentOf('browser_viewer_control').map((m) => m.payload.action), ['take'], 'one take for the tap');
+      await React.act(async () => socket.receive(hub('browser_viewer_control_state', { control: 'you' })));
+      assert.notEqual(doc.activeElement?.getAttribute('aria-label'), 'Shared browser keyboard input', 'the keyboard stays closed until a tap on a field');
     } finally {
       await React.act(async () => root.unmount());
     }
@@ -865,7 +1015,7 @@ test('a desktop-backed tab places the native view over its page area, follows co
       assert.ok(cursor.color && cursor.labelColor, 'token colors travel with the cursor');
       await React.act(async () => socket.receive(hub('browser_viewer_control_state', { control: 'you' })));
       assert.match(q('browser-desktop-view').className, /border-accent/);
-      assert.equal(q('browser-control-toggle').textContent, 'Release');
+      assert.equal(q('browser-control-toggle').getAttribute('aria-label'), 'You have control. Release');
 
       // A menu opening over the page area hides the view until it closes.
       const menu = dom.window.document.createElement('div');
@@ -913,6 +1063,103 @@ test('a desktop-backed tab places the native view over its page area, follows co
       assert.deepEqual(calls.filter((c) => c[0] === 'destroy'), [['destroy', SID]]);
     } finally {
       proto.getBoundingClientRect = originalRect;
+      try { await React.act(async () => root.unmount()); } catch { /* already unmounted */ }
+    }
+  });
+});
+
+test('a desktop-backed tab takes control when its native view gains focus and releases when focus leaves the tab', async () => {
+  await withDom(async (dom) => {
+    const host = await import('../src/ui/components/browser/desktopBrowserHost.ts');
+    const { FOCUS_RELEASE_MS } = await import('../src/ui/components/browser/useFocusControl.ts');
+    host.resetLocalBrowserBridges();
+    host.retainDesktopBrowserViews(new Set(), null, async () => {});
+    let focusListener: ((event: { sessionId: string; focused: boolean }) => void) | undefined;
+    let unsubscribed = 0;
+    const { api } = fakeDesktopHost({
+      onFocus: (callback: any) => { focusListener = callback; return () => { unsubscribed++; focusListener = undefined; }; },
+    });
+    dom.window.odinApi = { browserViews: api };
+    (globalThis as any).fetch = async (input: string) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/browser/bridges') return bridgesReply();
+      return json({ session_id: SID, bridge_id: LOCAL, instance: 'inst_agent', url: 'https://example.com/', title: 'Example', loading: false,
+        can_go_back: false, can_go_forward: false, control: 'agent', viewers: 0, backing: 'desktop' });
+    };
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const inApp = await appProvider();
+    const doc = dom.window.document;
+    const outside = doc.createElement('button');
+    doc.body.appendChild(outside);
+    const root = createRoot(doc.getElementById('root')!);
+    const q = (id: string) => doc.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const socket = FakeSocket.instances.at(-1)!;
+      const actions = () => socket.sentOf('browser_viewer_control').map((m) => m.payload.action);
+      const hubControl = (control: string) => React.act(async () => socket.receive(hub('browser_viewer_control_state', { control })));
+      await React.act(async () => {
+        socket.open();
+        socket.receive(hub('browser_viewer_hello', { session_id: SID, viewer: 'v_hub_9', bridge_id: LOCAL, instance: 'inst_agent', backing: 'desktop' }));
+        socket.receive(hub('browser_viewer_control_state', { control: 'agent' }));
+      });
+      await settle();
+      assert.ok(focusListener, 'the tab listens for its native view\'s focus');
+      assert.equal(q('browser-viewport').tabIndex, -1, 'the page is the native view, not the DOM area');
+      const native = (sessionId: string, focused: boolean) => React.act(async () => focusListener!({ sessionId, focused }));
+
+      // Another session's view says nothing about this tab.
+      await native(SID2, true);
+      assert.deepEqual(actions(), []);
+
+      // Focusing the view takes control from the agent.
+      await native(SID, true);
+      assert.deepEqual(actions(), ['take']);
+      await hubControl('you');
+      assert.equal(q('browser-control-toggle').getAttribute('aria-pressed'), 'true');
+
+      // Clicking the tab's own URL bar blurs the view but keeps control.
+      await native(SID, false);
+      await React.act(async () => q('browser-url').focus());
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take']);
+      await native(SID, true);
+      assert.deepEqual(actions(), ['take'], 'no second take while holding');
+
+      // The app window blurring while the view has focus is the view's own focus, not a leave.
+      const hasFocus = doc.hasFocus;
+      doc.hasFocus = () => false;
+      await React.act(async () => { dom.window.dispatchEvent(new dom.window.Event('blur')); });
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take']);
+
+      // The view losing focus to nothing in the tab (the window lost focus) releases after the pause.
+      await native(SID, false);
+      await pause(FOCUS_RELEASE_MS / 3);
+      assert.deepEqual(actions(), ['take']);
+      await pause(FOCUS_RELEASE_MS);
+      assert.deepEqual(actions(), ['take', 'release']);
+      doc.hasFocus = hasFocus;
+      await hubControl('unclaimed');
+
+      // Focus moving to elsewhere in the app releases too.
+      await native(SID, true);
+      await hubControl('you');
+      await native(SID, false);
+      await React.act(async () => outside.focus());
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take', 'release', 'take', 'release']);
+      await hubControl('unclaimed');
+
+      // Unmounting unsubscribes.
+      await React.act(async () => root.unmount());
+      assert.equal(unsubscribed, 1);
+    } finally {
+      outside.remove();
       try { await React.act(async () => root.unmount()); } catch { /* already unmounted */ }
     }
   });

@@ -174,6 +174,11 @@ export function browserControlLabel(control: BrowserControl | undefined): string
   }
 }
 
+/** The control indicator's tooltip and accessible name: who has control, and what a click does. */
+export function browserControlIndicatorLabel(control: BrowserControl | undefined): string {
+  return `${browserControlLabel(control)}. ${control === 'you' ? 'Release' : 'Take control'}`;
+}
+
 const RESULT_MESSAGES: Record<string, string> = {
   invalid: 'That address cannot be opened.',
   navigation_failed: 'The page could not be loaded.',

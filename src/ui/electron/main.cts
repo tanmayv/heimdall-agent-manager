@@ -346,6 +346,14 @@ function bridgeHandler(channel: string, handler: (...args: any[]) => any) {
   });
 }
 
+// Main -> renderer messages that only the main window's own document on the
+// trusted UI origin may receive (the same check bridgeHandler makes for calls).
+function notifyTrustedUi(channel: string, payload: any) {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  if (!trustedIpcSender(mainWindow.webContents.getURL(), true, trustedUiOrigins())) return;
+  mainWindow.webContents.send(channel, payload);
+}
+
 // inAppApproval: the window opens its own /device/add for the pairing code
 // (REQ-ENR-INAPP-1), so the approval page is not also opened in the browser;
 // the window is brought forward instead.
@@ -450,6 +458,7 @@ const browserBridgeLink = createBridgeLink({
 browserViews = installBrowserViews({
   WebContentsView, session, getWindow: () => mainWindow, handle: bridgeHandler,
   chromeVersion: process.versions.chrome, bridges: browserBridgeLink,
+  notify: notifyTrustedUi,
 });
 
 // Build an application menu whose FIRST submenu is titled with the app name.

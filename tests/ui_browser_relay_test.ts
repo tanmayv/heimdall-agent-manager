@@ -738,11 +738,18 @@ test('main process registers browser views through the origin-checked bridgeHand
   for (const name of ['browserViews', 'browserRelay']) assert.doesNotMatch(read(`src/ui/electron/${name}.cts`), /remote-debugging-(port|pipe)['"]/);
   // The preload only forwards to the fixed channels.
   const preload = read('src/ui/electron/preload.cts');
-  const channels = [...preload.matchAll(/'(heimdall-browser-view:[a-z-]+)'/g)].map((m) => m[1]).sort();
+  const channels = [...preload.matchAll(/ipcRenderer\.invoke\('(heimdall-browser-view:[a-z-]+)'/g)].map((m) => m[1]).sort();
   same(channels, [
     'heimdall-browser-view:attach', 'heimdall-browser-view:connect-bridge', 'heimdall-browser-view:create', 'heimdall-browser-view:destroy',
     'heimdall-browser-view:local-bridges', 'heimdall-browser-view:relay', 'heimdall-browser-view:set-bounds', 'heimdall-browser-view:update',
   ]);
+  // The one main -> renderer channel is focus, listened to (never invoked),
+  // and main sends it only to the main window's trusted document.
+  const pushed = [...preload.matchAll(/ipcRenderer\.(?:on|removeListener)\('(heimdall-browser-view:[a-z-]+)'/g)].map((m) => m[1]);
+  same([...new Set(pushed)], ['heimdall-browser-view:focus']);
+  assert.equal([...preload.matchAll(/'heimdall-browser-view:[a-z-]+'/g)].length, channels.length + pushed.length, 'no other channel use');
+  assert.match(main, /installBrowserViews\(\{[\s\S]*?notify: notifyTrustedUi,[\s\S]*?\}\)/);
+  assert.match(main, /function notifyTrustedUi\([\s\S]*?trustedIpcSender\(mainWindow\.webContents\.getURL\(\), true, trustedUiOrigins\(\)\)[\s\S]*?mainWindow\.webContents\.send\(channel, payload\)/);
   // The bridge link gets its control files from installed profiles, and the
   // views get the link: the tokens never reach the renderer.
   assert.match(main, /createBridgeLink\(\{[\s\S]*?bridgeManager\.listProfiles\(\)[\s\S]*?\}\)/);
@@ -965,6 +972,67 @@ test('browser views: a person\'s native input takes control; hovering and the ag
     clock += 1000;
     a.webContents.emit('input-event', {}, { type: 'mouseDown' });
     assert.equal(inputs().length, 4, 'a person\'s click later is');
+  } finally {
+    await views.dispose();
+  }
+});
+
+test('browser views: focus and blur of a view and its sign-in popups are forwarded to the app, never around agent input', async () => {
+  let clock = 1_000;
+  const notes: any[] = [];
+  const { electron, handlers, views } = installViews(fakeElectron(), {
+    bridges: fakeBridges(), now: () => clock, notify: (channel: string, payload: any) => notes.push([channel, payload]),
+  });
+  try {
+    assert.equal(viewsModule.BROWSER_VIEW_FOCUS_CHANNEL, 'heimdall-browser-view:focus');
+    assert.ok(![...handlers.keys()].includes('heimdall-browser-view:focus'), 'a push channel, not a renderer-callable handler');
+    await handlers.get('heimdall-browser-view:attach')!('bs_f', 'brg_local', 'https://f.test/');
+    await handlers.get('heimdall-browser-view:attach')!('bs_g', 'brg_local', 'https://g.test/');
+    const [f, g] = electron.createdViews;
+
+    f.webContents.emit('focus');
+    f.webContents.emit('blur');
+    g.webContents.emit('focus');
+    same(notes, [
+      ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }],
+      ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: false }],
+      ['heimdall-browser-view:focus', { sessionId: 'bs_g', focused: true }],
+    ], 'each view reports its own session');
+
+    // A focus right around the agent's own Input.* commands is not a person's; a blur still is reported.
+    clock += 1000;
+    await views.relay.targets.get('REAL1').send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 1 });
+    f.webContents.emit('focus');
+    f.webContents.emit('blur');
+    same(notes.slice(3), [['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: false }]]);
+    clock += 1000;
+    f.webContents.emit('focus');
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
+
+    // A sign-in popup is part of its tab's page.
+    assert.equal(f.webContents.openHandler({ url: 'https://accounts.f.test/signin', disposition: 'new-window' }).action, 'allow');
+    const popup = electron.popup();
+    f.webContents.emit('did-create-window', popup, {});
+    popup.webContents.emit('focus');
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
+
+    // A closed tab reports nothing more.
+    const count = notes.length;
+    handlers.get('heimdall-browser-view:destroy')!('bs_f');
+    f.webContents.emit('focus');
+    popup.webContents.emit('blur');
+    assert.equal(notes.length, count);
+  } finally {
+    await views.dispose();
+  }
+});
+
+test('browser views: without a notifier focus is not reported and nothing throws', async () => {
+  const { electron, handlers, views } = installViews(fakeElectron(), { bridges: fakeBridges() });
+  try {
+    await handlers.get('heimdall-browser-view:attach')!('bs_h', 'brg_local', 'https://h.test/');
+    electron.createdViews[0].webContents.emit('focus');
+    electron.createdViews[0].webContents.emit('blur');
   } finally {
     await views.dispose();
   }

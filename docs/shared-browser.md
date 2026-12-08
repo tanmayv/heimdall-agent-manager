@@ -392,7 +392,22 @@ be open at once, each bound to its own session.
 - **Toolbar:** back, forward, reload (spins while the page loads), the address
   bar (Enter navigates; a bare host gets `https://`; other schemes are refused
   before they reach the Hub) with a Copy link icon button beside it, and
-  Take control / Release. The tab title follows the page title.
+  the control indicator. The tab title follows the page title.
+- **Control indicator:** an icon button at the end of the toolbar. It is
+  pressed (accent) while you have control and shows the bot glyph while the
+  agent has it; its tooltip and accessible name say who has control and what
+  a click does ("Agent has control. Take control", "You have control.
+  Release"). Clicking it takes or releases by hand.
+- **Control follows focus** (`useFocusControl.ts`): focusing the page area
+  (clicking, tapping or tabbing into it) sends a take, the same as the
+  indicator, so it preempts the agent as any person's take does. Hovering
+  never takes. When focus leaves the tab (another pane, another app tab, the
+  window losing focus), the tab releases control if it holds it, after
+  300 ms, unless focus has come back by then; focus moving to the tab's own
+  toolbar or address bar keeps control. Closing or switching away from the
+  tab releases at once. A Release by hand (the indicator or Esc) stays in
+  effect until the page is focused again. A tap takes control without
+  opening the on-screen keyboard.
 - **Copy link** copies `<origin>/#/streams/<session_id>` for any bound
   session, a person's or an agent's, stream or desktop; its icon and tooltip
   read Copied for two seconds. Paste it to an agent to hand over that exact tab.
@@ -401,8 +416,9 @@ be open at once, each bound to its own session.
   its size in device pixels after `browser_viewer_hello` and on resize, and
   `visible: false` while the window is hidden.
 - **Input** (pointer, wheel, keys, text, IME) is sent only after the Hub
-  reports `you`; Esc or Release gives control back. Input is paced below the
-  Hub's 120 messages per second.
+  reports `you`; the click that takes control is not sent to the page. Esc
+  or Release gives control back. Input is paced below the Hub's 120 messages
+  per second.
 - **Agent cursor:** `browser_cursor` draws a pointer glyph labelled Agent at the
   reported position, with a pulse on each click; it hides after 5 seconds
   without updates.
@@ -472,6 +488,10 @@ One controller at a time (`browser_control_apply`):
     holder keeps control);
   - every change is reported with `browser_control_state`, including after a
     reconnect.
+
+In the Browser tab control follows focus: focusing the page takes, focus
+leaving the tab releases (see "Browser tab in the side panel"). Both are
+ordinary `take` and `release` requests, so the rules above still decide.
 
 The bridge dispatches viewer input only from the viewer that holds control
 (`browser_input_allowed`). Each viewer sees control as `you`,
@@ -759,7 +779,11 @@ the Browser tab are in "Desktop webview Browser tabs" below.
   registered with the relay: agents see one page per tab.
 - **IPC.** The channels (`heimdall-browser-view:create|set-bounds|destroy|relay|local-bridges|connect-bridge|attach|update`)
   are registered through `bridgeHandler`, so only the main window's own
-  document on the trusted UI origin can call them.
+  document on the trusted UI origin can call them. The one main-to-renderer
+  channel, `heimdall-browser-view:focus` (`{ sessionId, focused }`, read by
+  the preload's `browserViews.onFocus`), is sent by `notifyTrustedUi` in
+  `main.cts` only while the main window shows a document on the trusted UI
+  origin.
 - **Relay.** The main process attaches `webContents.debugger` to each view and
   serves those debuggers, and nothing else, on `127.0.0.1` with an OS-chosen
   port and a random per-launch token: `relay()` returns
@@ -904,8 +928,15 @@ phones, older desktop apps and bridges on other computers keep the stream.
   (`retainDesktopBrowserViews`, driven by `selectOpenBrowserSessionKey` in
   the dock). A desktop session cannot outlive its view, so closing its tab
   ends it, unlike a streamed one.
-- **Control and cursor.** The toolbar, URL bar, history and Take control /
-  Release work as for streams (over the viewer socket). A border around the
+- **Control and cursor.** The toolbar, URL bar, history and the control
+  indicator work as for streams (over the viewer socket). The app page cannot
+  see focus inside a native view, so the main process forwards the view's
+  `webContents` `focus` and `blur` (and those of its sign-in popups, which
+  count as the page) on `heimdall-browser-view:focus`; the tab applies them
+  as for a stream: focus takes, blur releases after 300 ms unless focus is
+  back in the view or in the tab's toolbar. The app window losing focus to
+  the view itself does not release. A focus within 400 ms of the agent's own
+  `Input.*` commands is not reported. A border around the
   view shows who holds control (accent: you, info: the agent). The tab passes
   its Hub viewer id to the view (`update({viewer})`); a person's own input in
   the view (`mouseDown`, `mouseWheel`, `keyDown`, `rawKeyDown`, `char`,
@@ -1033,12 +1064,16 @@ with nested popups, popups closing with their view and never reaching the
 relay; and the desktop-session parts: control-file
 parsing and trust, the bridge link (register, bind, input, unregister, a
 JSONL round trip over a real socket), attach and refused binds, native input
-takes versus hovering and agent input, separate sessions, and the cursor
-overlay. `tests/ui_browser_aux_tab_test.ts` covers backing selection,
+takes versus hovering and agent input, separate sessions, focus and blur
+forwarding (views, popups, agent input, closed tabs, no notifier), and the
+cursor overlay. `tests/ui_browser_aux_tab_test.ts` covers backing selection,
 placement, retention, the picker opening desktop or stream (with fallbacks),
 a desktop tab's view placement, control frame, cursor, floating-UI hiding,
-reconnect, unmount and the switch to the stream, and the card outside the
-desktop app.
+reconnect, unmount and the switch to the stream, the card outside the
+desktop app, and control following focus for stream and desktop tabs (take
+on focus or tap, no take on hover, the 300 ms release, no release for the
+toolbar or a quick refocus, window blur, a manual Release holding until the
+next focus, release on unmount, the icon-only indicator).
 The same file covers the browser setup: the per-OS install and find-path
 guide, `cleanBrowserPath`, `parseBridgeBrowserConfig`, the status words, the
 setup card (OS tabs, copy, inline save, a refused path, an older bridge) and

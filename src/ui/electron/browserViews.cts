@@ -12,7 +12,9 @@
 //   renderer is never attached, so it is not listed or attachable over CDP, and
 //   the app never opens an app-wide debugging port.
 // - Every IPC handler goes through the caller's origin-checked registrar (the
-//   main window's own document on the trusted UI origin).
+//   main window's own document on the trusted UI origin). Focus changes go
+//   back the other way only through the caller's notify, which sends to that
+//   same document only.
 
 const crypto = require('crypto');
 const { BrowserRelay, relayNavigationAllowed } = require('./browserRelay.cjs');
@@ -40,6 +42,9 @@ const BROWSER_VIEW_CHANNELS = {
   attach: 'heimdall-browser-view:attach',
   update: 'heimdall-browser-view:update',
 };
+// Main -> renderer: a view (or one of its popups) gained or lost focus, as
+// { sessionId, focused }. Browser tab control follows it.
+const BROWSER_VIEW_FOCUS_CHANNEL = 'heimdall-browser-view:focus';
 
 // Native input that counts as a person taking control. Hovering (mouseMove,
 // mouseEnter/Leave) does not; key-up and mouse-up follow a down that already
@@ -174,6 +179,9 @@ interface BrowserViewDeps {
   // Bridges on this machine (browserBridgeLink.cts); without it, views are
   // never bound to a bridge session.
   bridges?: any;
+  // Sends a main -> renderer message to the main window's trusted document
+  // (main.cts checks its origin); without it, focus is not reported.
+  notify?: (channel: string, payload: any) => void;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -318,6 +326,7 @@ function installBrowserViews(deps: BrowserViewDeps) {
     // A person's own input in the page takes control on the bridge.
     wc.on('input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
     wc.on('before-input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
+    forwardFocus(entry, wc);
     applyBounds(entry);
     win.contentView.addChildView(view);
     try {
@@ -383,6 +392,8 @@ function installBrowserViews(deps: BrowserViewDeps) {
     entry.popups.add(popup);
     popup.on('closed', () => entry.popups.delete(popup));
     guardWindowOpens(entry, popup.webContents);
+    // A sign-in popup is part of the page: focusing it keeps or takes control.
+    forwardFocus(entry, popup.webContents);
   }
 
   function closePopup(popup: any) {
@@ -407,6 +418,19 @@ function installBrowserViews(deps: BrowserViewDeps) {
     if (at - entry.agentInputAt < AGENT_INPUT_QUIET_MS || at - entry.takeAt < TAKE_REPORT_MS) return;
     entry.takeAt = at;
     void Promise.resolve(deps.bridges.input(entry.bridgeId, entry.sessionId, entry.viewer)).catch(() => undefined);
+  }
+
+  // The renderer cannot see focus inside a native view, so the view's (and
+  // its popups') focus and blur are reported to it. A focus right around the
+  // agent's own Input.* commands is not a person's.
+  function forwardFocus(entry: any, wc: any) {
+    const report = (focused: boolean) => {
+      if (entry.destroyed || !deps.notify) return;
+      if (focused && now() - entry.agentInputAt < AGENT_INPUT_QUIET_MS) return;
+      try { deps.notify(BROWSER_VIEW_FOCUS_CHANNEL, { sessionId: entry.sessionId, focused }); } catch { /* window gone */ }
+    };
+    wc.on('focus', () => report(true));
+    wc.on('blur', () => report(false));
   }
 
   // The agent cursor is a small transparent view stacked above the page view
@@ -588,5 +612,5 @@ function installBrowserViews(deps: BrowserViewDeps) {
 
 module.exports = {
   installBrowserViews, browserViewWebPreferences, viewBounds, requestAllowed, viewUpdate, windowOpenDecision, popupWindowOptions,
-  BROWSER_VIEW_PARTITION, BROWSER_VIEW_CHANNELS, MAX_BROWSER_VIEWS, MAX_POPUPS_PER_VIEW,
+  BROWSER_VIEW_PARTITION, BROWSER_VIEW_CHANNELS, BROWSER_VIEW_FOCUS_CHANNEL, MAX_BROWSER_VIEWS, MAX_POPUPS_PER_VIEW,
 };
