@@ -55,6 +55,14 @@ test_ctxwin_shipped_config_parses_every_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.default_window, i64(BRIDGE_EXT_TOKEN_DEFAULT_WINDOW))
 	testing.expect_value(t, c.warn_pct, 40)
 	testing.expect_value(t, c.rollover_pct, 70)
+	// Exactly the bare-alias row is flagged, so it never shadows a concrete id.
+	aliases := 0
+	for e in c.entries do if e.alias {
+		aliases += 1
+		testing.expect_value(t, e.provider, "claude")
+		testing.expect_value(t, e.model_regex, "(default|opus|sonnet|haiku|fable)")
+	}
+	testing.expect_value(t, aliases, 1)
 }
 
 @(test)
@@ -606,4 +614,139 @@ test_ctxwin_usage_dark_log_gated_on_usage_supported :: proc(t: ^testing.T) {
 	testing.expect_value(t, logged(id_c), "s1")
 	feed(rec_c, ev("s2"), now + 2) // new session: logs again
 	testing.expect_value(t, logged(id_c), "s2")
+}
+
+// REQ-USE-2: the concrete model observed in usage (Claude message.model)
+// resolves the window of an alias launch. Order: override on [resolved,
+// configured, observed] > non-alias entries on the same candidates > alias
+// entries > default.
+@(test)
+test_ctxwin_observed_model_resolution_order :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := ctxwin_scratch_begin("observed")
+	defer ctxwin_scratch_end(saved, scratch)
+
+	// The alias no longer forces 200K once the 1M model was seen.
+	r := bridge_context_window_resolve("claude", "opus", "", "claude-opus-4-7")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{1_000_000, .Config})
+	r = bridge_context_window_resolve("claude", "default", "", "claude-fable-5-2")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{1_000_000, .Config})
+	// A 200K concrete model observed under an alias stays 200K (non-alias row).
+	r = bridge_context_window_resolve("claude", "sonnet", "", "claude-sonnet-4-6")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{200_000, .Config})
+	// The configured variant beats the observed id: opus[1m] runs 4-6 at 1M.
+	r = bridge_context_window_resolve("claude", "opus[1m]", "", "claude-opus-4-6")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{1_000_000, .Config})
+	// Nothing observed, or an unknown id: the alias row still applies (small).
+	r = bridge_context_window_resolve("claude", "opus", "", "")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{200_000, .Config})
+	r = bridge_context_window_resolve("claude", "opus", "", "some-new-model")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{200_000, .Config})
+	// Unknown everything: the default.
+	r = bridge_context_window_resolve("claude", "plain", "", "also-unknown")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{200_000, .Default})
+	// resolved_model (discovery) is tried before the observed id.
+	r = bridge_context_window_resolve("claude", "opus", "claude-opus-4-6", "claude-opus-4-7")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{200_000, .Config})
+
+	// A user override always wins, keyed by the configured or the observed id.
+	testing.expect_value(t, bridge_context_window_set("claude", "opus", 300_000), Bridge_Context_Window_Error.None)
+	r = bridge_context_window_resolve("claude", "opus", "", "claude-opus-4-7")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{300_000, .Override})
+	testing.expect_value(t, bridge_context_window_set("claude", "claude-sonnet-4-6", 500_000), Bridge_Context_Window_Error.None)
+	r = bridge_context_window_resolve("claude", "sonnet", "", "claude-sonnet-4-6")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{500_000, .Override})
+	// The configured id's override is tried before the observed id's.
+	testing.expect_value(t, bridge_context_window_set("claude", "sonnet", 400_000), Bridge_Context_Window_Error.None)
+	r = bridge_context_window_resolve("claude", "sonnet", "", "claude-sonnet-4-6")
+	testing.expect_value(t, r, Bridge_Context_Window_Resolution{400_000, .Override})
+}
+
+// A custom config: an alias row listed first does not shadow a concrete row
+// that matches a later candidate, and still applies when nothing else matches.
+@(test)
+test_ctxwin_custom_config_alias_flag :: proc(t: ^testing.T) {
+	c: Bridge_Context_Window_Config
+	doc := `{"entries":[
+		{"provider":"x","model_regex":"big","context_window":200000,"alias":true},
+		{"provider":"x","model_regex":"x-big-.*","context_window":900000}]}`
+	testing.expect(t, bridge_context_window_parse_config(doc, &c))
+	defer bridge_context_window_config_destroy(&c)
+	testing.expect_value(t, len(c.entries), 2)
+	testing.expect(t, c.entries[0].alias)
+	testing.expect(t, !c.entries[1].alias)
+}
+
+// The live path: an `opus` launch starts at the alias's 200K; the first usage
+// naming claude-opus-4-7 re-resolves it to 1M and the pct follows; the
+// settings list shows the observed model; an override still wins and a later
+// model change does not displace it; /clear keeps the observed model.
+@(test)
+test_ctxwin_observed_model_reresolves_instance_window :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := ctxwin_scratch_begin("observedinst")
+	defer ctxwin_scratch_end(saved, scratch)
+
+	id := "inst_test_ctxwin_observed"
+	defer ctxwin_forget_launch(id)
+	bridge_runtime_mark_start_success(id)
+	bridge_ext_note_launch(id, "claude", "opus", "")
+	window, source, _ := bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(200_000))
+	testing.expect_value(t, source, Bridge_Context_Window_Source.Config)
+
+	now := bridge_runtime_now_ms()
+	ingest :: proc(id, session, model: string, ctx: int, now: i64) {
+		model_field := fmt.tprintf(`,"model":"%s"`, model) if model != "" else ""
+		raw := fmt.tprintf(`{{"schema":"ham.ext.v1","provider":"claude","ext_version":"0.1.0","event":"tool.end","ts":"2026-11-02T06:00:00Z","session_id":"%s","tool":{{"name":"Read"}},"usage":{{"context_tokens":%d%s,"source":"claude_transcript"}}}}`, session, ctx, model_field)
+		res := bridge_ext_ingest(Bridge_Local_Agent_Token_Record{agent_instance_id = id, instance_token = "tok_test", role = .Agent}, raw, now)
+		bridge_ext_ingest_result_destroy(&res)
+	}
+	ingest(id, "s-obs", "", 300_000, now) // no model yet: alias window, 150%
+	_, _, pct := bridge_ext_context_window_for(id)
+	testing.expect_value(t, pct, i64(150))
+
+	ingest(id, "s-obs", "claude-opus-4-7", 300_000, now + 1)
+	window, source, pct = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(1_000_000))
+	testing.expect_value(t, source, Bridge_Context_Window_Source.Config)
+	testing.expect_value(t, pct, i64(30))
+	snap, ok := bridge_ext_usage_snapshot(id)
+	testing.expect(t, ok)
+	testing.expect_value(t, snap.model, "claude-opus-4-7")
+	testing.expect_value(t, snap.context_window, i64(1_000_000))
+
+	b := strings.builder_make(context.temp_allocator)
+	bridge_context_window_state_json(&b)
+	testing.expect(t, strings.contains(strings.to_string(b), `{"provider":"claude","model":"opus","observed_model":"claude-opus-4-7","context_window":1000000,"source":"config"}`), strings.to_string(b))
+
+	// A new session (/clear) keeps the observed model and its window.
+	ingest(id, "s-obs-2", "", 10_000, now + 2)
+	window, _, pct = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(1_000_000))
+	testing.expect_value(t, pct, i64(1))
+
+	// Override wins over the observed model, before and after a model change.
+	testing.expect_value(t, bridge_context_window_set("claude", "opus", 300_000), Bridge_Context_Window_Error.None)
+	window, source, _ = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(300_000))
+	testing.expect_value(t, source, Bridge_Context_Window_Source.Override)
+	ingest(id, "s-obs-2", "claude-opus-4-6", 10_000, now + 3)
+	window, source, _ = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(300_000))
+	testing.expect_value(t, source, Bridge_Context_Window_Source.Override)
+	testing.expect_value(t, bridge_context_window_clear("claude", "opus"), Bridge_Context_Window_Error.None)
+	// Cleared: the newest observed model (4-6, 200K) resolves.
+	window, source, _ = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(200_000))
+	testing.expect_value(t, source, Bridge_Context_Window_Source.Config)
+
+	// Relaunch with the same model keeps it; a different model forgets it.
+	ingest(id, "s-obs-2", "claude-opus-4-7", 10_000, now + 4)
+	bridge_ext_note_launch(id, "claude", "opus", "")
+	window, _, _ = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(1_000_000))
+	bridge_ext_note_launch(id, "claude", "sonnet", "")
+	window, _, _ = bridge_ext_context_window_for(id)
+	testing.expect_value(t, window, i64(200_000))
 }
