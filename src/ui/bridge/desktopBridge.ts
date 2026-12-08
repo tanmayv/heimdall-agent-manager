@@ -135,7 +135,15 @@ export interface DesktopBrowserViewsApi {
   connectBridge?(bridgeId: string): Promise<{ ok: boolean; code?: string; error?: string }>;
   attach?(sessionId: string, bridgeId: string, url?: string): Promise<{ ok: boolean; targetId?: string; code?: string; error?: string }>;
   update?(sessionId: string, update: { viewer?: string; cursor?: DesktopBrowserCursor | null }): Promise<{ ok: boolean; error?: string }>;
+  /**
+   * A view (or one of its sign-in popups) gained or lost focus; absent in
+   * older apps. Returns the unsubscribe.
+   */
+  onFocus?(callback: (event: DesktopBrowserFocusEvent) => void): () => void;
 }
+
+/** A desktop view's focus change, by shared-browser session id. */
+export interface DesktopBrowserFocusEvent { sessionId: string; focused: boolean }
 
 /** The agent cursor drawn over a desktop view: page fractions, click count and token colors. */
 export interface DesktopBrowserCursor { x: number; y: number; clicks: number; color: string; labelColor: string }

@@ -65,6 +65,16 @@ contextBridge.exposeInMainWorld('odinApi', {
     connectBridge: (bridgeId: string) => ipcRenderer.invoke('heimdall-browser-view:connect-bridge', bridgeId),
     attach: (sessionId: string, bridgeId: string, url?: string) => ipcRenderer.invoke('heimdall-browser-view:attach', sessionId, bridgeId, url || ''),
     update: (sessionId: string, update: { viewer?: string; cursor?: any }) => ipcRenderer.invoke('heimdall-browser-view:update', sessionId, update),
+    // A view (or its sign-in popup) gained or lost focus: control follows it.
+    onFocus: (callback: (event: { sessionId: string; focused: boolean }) => void) => {
+      const listener = (_event: any, payload: any) => {
+        if (typeof payload?.sessionId === 'string' && typeof payload?.focused === 'boolean') {
+          callback({ sessionId: payload.sessionId, focused: payload.focused });
+        }
+      };
+      ipcRenderer.on('heimdall-browser-view:focus', listener);
+      return () => ipcRenderer.removeListener('heimdall-browser-view:focus', listener);
+    },
   },
   pickDirectory: () => ipcRenderer.invoke('odin-api:pick-directory'),
   daemonUrl: process.env.HEIMDALL_DAEMON_URL || '',

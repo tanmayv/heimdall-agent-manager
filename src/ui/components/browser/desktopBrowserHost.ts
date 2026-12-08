@@ -3,7 +3,7 @@
 // placed over the tab, instead of streamed frames. Everything here is a no-op
 // on the web UI, on phones and in apps without the desktop-session API: those
 // keep the stream (docs/shared-browser.md, "Desktop webview Browser tabs").
-import { desktopCapabilities, type DesktopBrowserCursor, type DesktopBrowserViewBounds } from '../../bridge/desktopBridge.ts';
+import { desktopCapabilities, type DesktopBrowserCursor, type DesktopBrowserFocusEvent, type DesktopBrowserViewBounds } from '../../bridge/desktopBridge.ts';
 import { closeBrowserSession, openBrowserSession, type BrowserBacking, type BrowserSession } from './browserApi.ts';
 
 /** The desktop-session part of the app's browser-view API, present only when complete. */
@@ -14,6 +14,8 @@ export interface DesktopBrowserHost {
   setBounds(sessionId: string, bounds: DesktopBrowserViewBounds, visible?: boolean): Promise<{ ok: boolean; error?: string }>;
   update(sessionId: string, update: { viewer?: string; cursor?: DesktopBrowserCursor | null }): Promise<{ ok: boolean; error?: string }>;
   destroy(sessionId: string): Promise<{ ok: boolean; error?: string }>;
+  /** The native view's focus and blur (control follows focus); absent in older apps. */
+  onFocus?(callback: (event: DesktopBrowserFocusEvent) => void): () => void;
 }
 
 const HOST_METHODS = ['localBridges', 'connectBridge', 'attach', 'setBounds', 'update', 'destroy'] as const;

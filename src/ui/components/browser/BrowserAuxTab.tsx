@@ -28,6 +28,7 @@ import {
 } from './desktopBrowserHost.ts';
 import {
   BROWSER_INPUT_LIMITS,
+  browserControlIndicatorLabel,
   browserControlLabel,
   browserEndedMessage,
   browserErrorMessage,
@@ -47,6 +48,7 @@ import {
 import { BrowserPathField, BrowserSetupSteps } from './BrowserSetupSteps.tsx';
 import { buildRouteHash } from '../../utils/appLocation';
 import { useBrowserSession } from './useBrowserSession.ts';
+import { useFocusControl } from './useFocusControl.ts';
 
 /** The refusal that means the bridge has no usable Chromium: the setup card's trigger. */
 const BROWSER_UNAVAILABLE = 'browser_unavailable';
@@ -155,6 +157,29 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
   const [addressError, setAddressError] = useState('');
   const takeFocus = useRef<boolean | undefined>(undefined);
   const wasActive = useRef(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const live = status === 'live';
+  // Control follows focus: focusing the page takes it, focus leaving the tab
+  // (or the window, or the tab closing) gives it back after a short pause.
+  const focusControl = useFocusControl({
+    root: rootRef,
+    sessionId,
+    live,
+    youControl,
+    control: session.control,
+    take: (keyboard) => {
+      takeFocus.current = keyboard;
+      session.takeControl();
+    },
+    // Stops local input (key-ups first) and sends the release here, not from
+    // the control.active effect, which does not run when the tab unmounts.
+    release: () => {
+      wasActive.current = false;
+      if (control.active) control.disable();
+      session.releaseControl();
+    },
+    nativeHost: hostsHere ? host : null,
+  });
   // Each time the viewer is live again, recheck the agent's pending secure forms.
   const [formRefresh, setFormRefresh] = useState(0);
   useEffect(() => {
@@ -274,16 +299,19 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
     // A mouse click or keyboard press gets the hidden keyboard field focused;
     // a touch does not, so the on-screen keyboard stays closed until a tap.
     takeFocus.current = event.detail === 0 || (event.nativeEvent as PointerEvent).pointerType === 'mouse';
+    focusControl.noteTake();
     session.takeControl();
   };
 
   const drawn = box && frameSize ? containSize(box, frameSize) : undefined;
-  const live = status === 'live';
   const iconSize = isMobile ? 'md' : 'sm';
   const busy = Boolean(tab?.loading);
 
+  // The root has tabIndex -1: a click on a part of the tab that is not itself
+  // focusable (toolbar gaps, the status row, the frame around a desktop view)
+  // focuses the tab rather than the document body, so control is kept.
   return (
-    <div data-debug-id="browser-aux-tab" className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas text-primary">
+    <div ref={rootRef} tabIndex={-1} data-debug-id="browser-aux-tab" className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas text-primary outline-none" onBlur={focusControl.onRootBlur}>
       <div data-debug-id="browser-toolbar" className="flex flex-wrap items-center gap-1 border-b border-subtle bg-surface px-2 py-1.5">
         <IconButton icon="arrow-left" label="Back" size={iconSize} disabled={!live || !tab?.canGoBack}
           onClick={() => session.history('back')} data-debug-id="browser-back" />
@@ -332,19 +360,20 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
             data-debug-id="browser-backing-toggle"
           />
         ) : null}
-        <Button
+        {/* Who has control, as an icon; clicking it still takes or releases by hand. */}
+        <IconButton
           ref={control.toggle}
-          size="sm"
-          variant={youControl ? 'secondary' : 'primary'}
+          icon={session.control === 'agent' ? 'bot' : 'pointer'}
+          pressed={youControl}
+          label={browserControlIndicatorLabel(session.control)}
+          size={iconSize}
           disabled={!live}
-          leading={<Icon name={youControl ? 'stop-outline' : 'pointer'} size="sm" />}
           onClick={toggleControl}
           onKeyDown={(event) => { if (event.key === 'Escape' && control.active) control.disable(true); }}
           data-debug-id="browser-control-toggle"
+          data-control={session.control || 'none'}
           className="ml-auto"
-        >
-          {youControl ? 'Release' : 'Take control'}
-        </Button>
+        />
       </div>
       <div className="flex min-h-7 items-center gap-2 border-b border-subtle px-3 py-1" data-debug-id="browser-status-row">
         <Text role="caption" tone="muted" data-debug-id="browser-control-state" aria-live="polite">
@@ -402,8 +431,16 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
           ref={areaRef}
           data-debug-id="browser-viewport"
           data-mobile-swipe-ignore={control.active ? 'true' : undefined}
-          className={`absolute inset-0 grid place-items-center overflow-hidden ${control.active ? 'touch-none cursor-default' : ''}`}
-          onPointerDown={(event) => { if (control.active) control.onPointer(event, 'down'); }}
+          // Focusable so that clicking or tabbing into the page takes control.
+          tabIndex={live && !desktop && !control.active ? 0 : -1}
+          role={desktop ? undefined : 'group'}
+          aria-label={desktop ? undefined : 'Shared browser page'}
+          className={`absolute inset-0 grid place-items-center overflow-hidden outline-none ${control.active ? 'touch-none cursor-default' : ''}`}
+          onFocus={desktop ? undefined : focusControl.onPageFocus}
+          onPointerDown={(event) => {
+            if (control.active) control.onPointer(event, 'down');
+            else if (!desktop) focusControl.onPagePointerDown(event);
+          }}
           onPointerMove={(event) => { if (control.active) control.onPointer(event, 'move'); }}
           onPointerUp={(event) => { if (control.active) control.onPointer(event, 'up'); }}
           onPointerCancel={(event) => { if (control.active) control.release(event); }}
