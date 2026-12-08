@@ -29,14 +29,14 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	inst.run_count = 2
 	_, saved, save_err := iface.agent_save_instance(&f.ag_repo, inst)
 	testing.expectf(t, saved, "run_count saved (%s)", save_err.message)
-	added, _ := iface.agent_add_token_totals(&f.ag_repo, f.instance_id, f.bridge_pin, 1, 100000, 2000, 500)
+	added, _ := iface.agent_add_token_totals(&f.ag_repo, f.instance_id, f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 100000, est_tool_tokens = 2000, output_tokens = 500})
 	testing.expect(t, added)
 	_, _ = iface.agent_update_token_usage(&f.ag_repo, f.instance_id, f.bridge_pin,
 		`{"tool_calls":2,"est_tokens_total":300,"context_tokens":150000,"context_window":200000,"window_source":"config","output_tokens_total":50,"run_count":2,"compactions":0,"updated_at_ms":1}`, "2026-11-02T10:00:00Z")
 	// Second instance of another agent on the chain, stopped, counted only.
 	_, ok2, err2 := iface.agent_save_instance(&f.ag_repo, domain.Agent_Instance{agent_instance_id = "inst_wire_rev", owner_user_id = f.owner, agent_id = "agt_wire_rev", bridge_id = f.bridge_pin, chain_id = string(f.chain_id), runtime_status = "stopped", startup_status = "ready", run_count = 1, created_at = "2026-09-25T11:00:00Z", updated_at = "2026-09-25T11:00:00Z"})
 	testing.expectf(t, ok2, "second instance saved (%s)", err2.message)
-	added, _ = iface.agent_add_token_totals(&f.ag_repo, "inst_wire_rev", f.bridge_pin, 1, 10000, 100, 20)
+	added, _ = iface.agent_add_token_totals(&f.ag_repo, "inst_wire_rev", f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 10000, est_tool_tokens = 100, output_tokens = 20})
 	testing.expect(t, added)
 
 	resp = task_chain_token_usage_handler(&f.th, wire_cookie_request(f, "GET", path, ""))
@@ -50,6 +50,13 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, total["output_tokens"].(json.Integer), 570)
 	testing.expect_value(t, total["total_tokens"].(json.Integer), 260570)
 	testing.expect_value(t, total["runs"].(json.Integer), 3)
+	// Old-bridge data only (no consumption): legacy figures, partial, no cost.
+	testing.expect_value(t, total["partial"].(json.Boolean), true)
+	testing.expect_value(t, total["legacy_runs"].(json.Integer), 3)
+	testing.expect_value(t, total["consumption_runs"].(json.Integer), 0)
+	testing.expect_value(t, total["cost_source"].(json.String), "none")
+	testing.expect_value(t, total["cost_usd"].(json.Float), 0)
+	testing.expect_value(t, total["consumed"].(json.Object)["cache_read"].(json.Integer), 0)
 	agents := data["agents"].(json.Array)
 	testing.expect_value(t, len(agents), 2)
 	w := agents[0].(json.Object)
@@ -69,6 +76,46 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	// Unknown chain -> error, never another owner's data.
 	missing := task_chain_token_usage_handler(&f.th, wire_cookie_request(f, "GET", "/api/v1/task-chains/chain_nope/token-usage", ""))
 	testing.expect(t, missing.status >= 400, "unknown chain is rejected")
+}
+
+// Consumption (REQ-USE-3/7): a new bridge's snapshot carries consumption, which
+// becomes total_tokens with its breakdown and cost; mixed with a legacy counted
+// run the figures stay partial.
+@(test)
+test_task_chain_token_usage_handler_consumption :: proc(t: ^testing.T) {
+	f := wire_setup(t, "token_usage_cons")
+	defer wire_teardown(f)
+	path := fmt.tprintf("/api/v1/task-chains/%s/token-usage", f.chain_id)
+	inst, _, _ := iface.agent_get_instance(&f.ag_repo, f.instance_id)
+	inst.run_count = 2
+	_, saved, save_err := iface.agent_save_instance(&f.ag_repo, inst)
+	testing.expectf(t, saved, "run_count saved (%s)", save_err.message)
+	// Run 1 from an old bridge (legacy 1000 + 10), run 2 live with consumption.
+	added, _ := iface.agent_add_token_totals(&f.ag_repo, f.instance_id, f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 1000, output_tokens = 10})
+	testing.expect(t, added)
+	_, _ = iface.agent_update_token_usage(&f.ag_repo, f.instance_id, f.bridge_pin,
+		`{"tool_calls":1,"est_tokens_total":1,"context_tokens":60000,"context_window":200000,"output_tokens_total":200,"run_count":2,"consumption":{"input":500,"cache_read":70000,"cache_write":9000,"output":200,"reasoning":80,"requests":5,"cost_usd_micros":1234567,"cost_source":"reported","priced_all":true},"compactions":0,"updated_at_ms":1}`, "2026-11-02T10:00:00Z")
+	resp := task_chain_token_usage_handler(&f.th, wire_cookie_request(f, "GET", path, ""))
+	testing.expect_value(t, resp.status, 200)
+	testing.expect(t, strings.contains(resp.body, `"cost_usd":1.234567`), "cost is exact decimal USD")
+	data := token_usage_data(t, resp.body)
+	total := data["total"].(json.Object)
+	testing.expect_value(t, total["total_tokens"].(json.Integer), 500 + 70000 + 9000 + 200 + 1010)
+	consumed := total["consumed"].(json.Object)
+	testing.expect_value(t, consumed["input"].(json.Integer), 500)
+	testing.expect_value(t, consumed["cache_read"].(json.Integer), 70000)
+	testing.expect_value(t, consumed["cache_write"].(json.Integer), 9000)
+	testing.expect_value(t, consumed["output"].(json.Integer), 200)
+	testing.expect_value(t, consumed["reasoning"].(json.Integer), 80)
+	testing.expect_value(t, total["cost_source"].(json.String), "reported")
+	testing.expect_value(t, total["priced_all"].(json.Boolean), true)
+	testing.expect_value(t, total["partial"].(json.Boolean), true)
+	testing.expect_value(t, total["consumption_runs"].(json.Integer), 1)
+	testing.expect_value(t, total["legacy_runs"].(json.Integer), 1)
+	// context/output keep their old meaning.
+	testing.expect_value(t, total["context_tokens"].(json.Integer), 61000)
+	agent := data["agents"].(json.Array)[0].(json.Object)
+	testing.expect_value(t, agent["lifetime"].(json.Object)["total_tokens"].(json.Integer), 80710)
 }
 
 // Estimate-only live snapshot: the chain payload carries context_source,

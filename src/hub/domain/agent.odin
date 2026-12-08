@@ -170,7 +170,7 @@ Agent_Instance :: struct {
 	extension_version: string,
 	extension_capabilities: string,
 	extension_last_seen_at: string,
-	// Token usage (T3r, migration 189). token_usage_json is the latest
+	// Token usage (T3r, migration 197). token_usage_json is the latest
 	// canonical bridge snapshot (agent_token_usage.odin), "" when none.
 	// has_token_totals is false while the token_total_* columns are NULL (no
 	// run counted yet); token_totals_last_run is the newest run_count added.
@@ -182,6 +182,20 @@ Agent_Instance :: struct {
 	token_total_output_tokens: i64,
 	token_runs_counted: int,
 	token_totals_last_run: int,
+	// Consumption totals (token usage accuracy chain, migration 353): sums over
+	// counted runs that carried consumption (token_consumption_runs of them).
+	// token_cost_reported holds AGENT_TOKEN_COST_* bits OR-ed over those runs;
+	// token_total_legacy_tokens is context + output of counted runs WITHOUT
+	// consumption (older bridges, or runs counted before migration 353).
+	token_total_input_uncached: i64,
+	token_total_cache_read: i64,
+	token_total_cache_write: i64,
+	token_total_consumed_output: i64,
+	token_total_reasoning: i64,
+	token_total_cost_usd_micros: i64,
+	token_cost_reported: int,
+	token_consumption_runs: int,
+	token_total_legacy_tokens: i64,
 	// permission_mode is this instance's override of the agent's mode: "" inherits
 	// (agents.permission_mode), "yolo" / "ask" override. agent_permission_mode is
 	// the owning agent's mode, read alongside the row. Both are always static
