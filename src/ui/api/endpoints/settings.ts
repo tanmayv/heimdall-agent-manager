@@ -74,6 +74,8 @@ export const settingsApi = heimdallApi.injectEndpoints({
       invalidatesTags: [
         { type: 'Preferences' as const, id: 'ALL' },
         { type: 'Preferences' as const, id: TELEMETRY_DEFAULT_ENABLED_PREFERENCE_KEY },
+        // Home widgets report each bridge's effective telemetry state.
+        { type: 'Bridges' as const, id: 'LIST' },
       ],
     }),
     fetchAgentDefaults: build.query<any, { scope?: string } | void>({

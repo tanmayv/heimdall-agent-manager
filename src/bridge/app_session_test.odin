@@ -456,7 +456,13 @@ test_app_session_other_commands_refuse :: proc(t: ^testing.T) {
 	bridge_hub_handle_shell_start(nil, `{"type":"shell_start","session_id":"sh_app_new","command_id":"c1","kind":"app","cmd":"true"}`)
 	testing.expect(t, !bridge_shell_session_exists(&bridge_shell_session_map, "sh_app_new"))
 	bridge_hub_handle_shell_restart(nil, `{"type":"shell_restart","session_id":"sh_app_other","command_id":"c2","run_seq":9}`)
-	bridge_hub_handle_shell_set_port(nil, `{"type":"shell_set_port","session_id":"sh_app_other","command_id":"c3","server_port":22}`)
+	{
+		// Sealed, so the refusal below is the app rule and not the missing seal.
+		f := sealed_test_open()
+		defer sealed_test_close(&f)
+		sealed := sealed_test_seal(sealed_test_doc("shell_set_port", "sh_app_other", `{"server_port":22}`))
+		bridge_hub_handle_shell_set_port(nil, fmt.tprintf(`{{"type":"shell_set_port","session_id":"sh_app_other","command_id":"c3","sealed_op":%q}}`, sealed))
+	}
 	s, _ := bridge_shell_session_scalars(&bridge_shell_session_map, "sh_app_other")
 	testing.expect(t, s.server_port == 4000 && s.status == .Running)
 	// The wire the Hub sends: flat members.

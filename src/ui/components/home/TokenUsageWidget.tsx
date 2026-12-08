@@ -4,7 +4,7 @@ import { useGetHomeTokenUsageQuery } from '../../api/endpoints/home';
 import { providerDisplayName } from '../agentSettings/RuntimeSection';
 import { formatTokens } from '../extension/tokenUsageModel';
 import { HomeSelect } from './HomeSelect';
-import { recallSettingsHref } from './RecallWidget';
+import { TELEMETRY_SETTINGS_HREF } from './RecallWidget';
 import {
   TOKEN_USAGE_ALL_BRIDGES, TOKEN_USAGE_RANGES, tokenUsageCost, tokenUsageView,
   type TokenUsageCounts, type TokenUsageData, type TokenUsageDays, type TokenUsagePoint, type WidgetResource,
@@ -59,7 +59,7 @@ export function TokenUsageBody({ data, bridgeId, now }: { data: TokenUsageData; 
     return <div className="home-widget-state" data-debug-id="home-token-usage-opted-out">
       <Text role="title">{bridge ? 'Telemetry is off for this bridge' : 'Telemetry is off for every bridge'}</Text>
       <Text role="body-sm" tone="muted">Token usage needs opt-in telemetry: counts, timings and sizes only, sent once every 30 minutes. No prompts or model text leave the bridge.</Text>
-      <Link href={bridge ? recallSettingsHref(bridge.id) : '#/settings/bridges'} data-debug-id="home-token-usage-settings-link">{bridge ? `Open bridge settings for ${bridge.label}` : 'Open bridge settings'}</Link>
+      <Link href={TELEMETRY_SETTINGS_HREF} data-debug-id="home-token-usage-settings-link">Open telemetry settings</Link>
     </div>;
   }
   if (view.state === 'empty') return <div className="home-widget-state" data-debug-id="home-token-usage-empty">

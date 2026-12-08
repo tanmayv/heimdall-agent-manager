@@ -380,3 +380,26 @@ test_app_delete_requires_bridge_that_verifies_target :: proc(t: ^testing.T) {
 	testing.expect(t, app_purge_log(&f.svc, target, "sh_1").code == .None)
 	testing.expect(t, strings.contains(f.body, `"type":"app_purge_log"`) && strings.contains(f.body, `"session_id":"sh_1"`), f.body)
 }
+
+// F1: the Hub relays the caller's seal for set_port to the bridge, which takes the
+// port from it; a malformed seal is refused before anything is sent.
+@(test)
+test_set_port_relays_the_sealed_op :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	f: Fixture
+	make_fixture(&f)
+	defer shell_session_service_free(&f.svc)
+	f.repo.set_server_port = proc(ctx: rawptr, owner, id: string, port: int) -> (bool, domain.Domain_Error) { return true, {} }
+	f.reply = `{"ok":true}`
+	f.row = {session_id = "sh_1", owner_user_id = "usr_1", bridge_id = "brg_1", kind = "server", status = "running"}
+	auth := contracts.Auth_Context{kind = .Session, user_id = "usr_1"}
+
+	_, ok, err := shell_session_set_port(&f.svc, auth, "sh_1", 8080, "vault:v2:seal")
+	testing.expect(t, ok, err.message)
+	testing.expect(t, strings.contains(f.body, `"server_port":8080,"sealed_op":"vault:v2:seal"`), f.body)
+
+	sent := f.sent
+	_, ok, err = shell_session_set_port(&f.svc, auth, "sh_1", 8080, `bad"seal`)
+	testing.expect(t, !ok && err.code == .Validation_Failed)
+	testing.expect_value(t, f.sent, sent)
+}

@@ -4,6 +4,7 @@ import "base:runtime"
 import json "core:encoding/json"
 import "core:strings"
 import "core:testing"
+import vault "odin_test:lib/vault"
 
 // Phase 4 of the agent-only shell redesign: run/status/log/list/kill on an agent run
 // go to the local Bridge's agent.run.* RPCs; session ids keep the Hub session path.
@@ -206,4 +207,19 @@ test_shell_help_documents_runs_and_preview_path :: proc(t: ^testing.T) {
 	}
 	// The legacy Hub-session `shell background` verb is gone with POST /shells/{id}/background.
 	testing.expect(t, !strings.contains(text, "background <session_id>"), "help must not document the removed shell background verb")
+}
+
+// F1: set-port seals its port; the bridge id comes from the shell show answer.
+@(test)
+test_shell_set_port_seal_doc_and_bridge_lookup :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	testing.expect_value(t, ctl_shell_bridge_id_from_response(`{"data":{"data":{"ok":true,"session":{"bridge_id":"brg_a"}}}}`), "brg_a")
+	testing.expect_value(t, ctl_shell_bridge_id_from_response(`{"data":{"ok":true,"session":{"bridge_id":"brg_b"}}}`), "brg_b")
+	testing.expect_value(t, ctl_shell_bridge_id_from_response(`{"ok":false}`), "")
+
+	doc := Ctl_Set_Port_Seal{bridge_id = "brg_a", session_id = "sh_1", kind = "shell_set_port", boot_id = "b", nonce = "n", timestamp = 7}
+	doc.params.server_port = 8080
+	text, ok := vault.wire_encode(doc, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, text, `{"bridge_id":"brg_a","session_id":"sh_1","kind":"shell_set_port","boot_id":"b","nonce":"n","timestamp":7,"params":{"server_port":8080}}`)
 }

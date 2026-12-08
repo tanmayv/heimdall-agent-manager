@@ -131,14 +131,16 @@ test_ext_permission_decision_frame_validation :: proc(t: ^testing.T) {
 	testing.expect(t, bridge_permission_register(Bridge_Permission_Pending{request_id = strings.clone("perm_f1"), agent_instance_id = strings.clone(id)}))
 	// Unknown decisions, other instances and unknown ids never resolve a waiter.
 	testing.expect(t, !bridge_ext_permission_handle_decision_frame(`{"type":"permission_decision","agent_instance_id":"inst_extperm_frame","request_id":"perm_f1","decision":"none"}`))
-	testing.expect(t, !bridge_ext_permission_handle_decision_frame(`{"type":"permission_decision","agent_instance_id":"inst_other","request_id":"perm_f1","decision":"allow"}`))
-	testing.expect(t, !bridge_ext_permission_handle_decision_frame(`{"type":"permission_decision","agent_instance_id":"inst_extperm_frame","request_id":"perm_nope","decision":"allow"}`))
+	testing.expect(t, !bridge_ext_permission_decide("inst_other", "perm_f1", "allow", ""))
+	testing.expect(t, !bridge_ext_permission_decide("inst_extperm_frame", "perm_nope", "allow", ""))
+	// An unsealed allow never resolves a waiter (sealed_op_test.odin covers the sealed one).
+	testing.expect(t, !bridge_ext_permission_handle_decision_frame(`{"type":"permission_decision","agent_instance_id":"inst_extperm_frame","request_id":"perm_f1","decision":"allow"}`))
 	testing.expect(t, bridge_ext_permission_handle_decision_frame(`{"type":"permission_decision","agent_instance_id":"inst_extperm_frame","request_id":"perm_f1","decision":"DENY"}`))
 	decision, _, timed_out := bridge_permission_wait_ex(id, "perm_f1", 1000, "none", nil)
 	testing.expect_value(t, decision, "deny")
 	testing.expect(t, !timed_out)
 	spec, known := bridge_command_spec("permission_decision")
-	testing.expect(t, known && !spec.queued, "permission_decision is an inline control frame")
+	testing.expect(t, known && spec.queued, "permission_decision is queued: opening its seal reads the keyring")
 }
 
 @(test)

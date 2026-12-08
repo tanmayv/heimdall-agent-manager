@@ -596,12 +596,13 @@ test_bridge_uninstall_owner_only_online_and_audited :: proc(t: ^testing.T) {
 	testing.expect_value(t, resp.status, 401)
 
 	// Owner, online: the frame goes to that bridge.
-	resp = bridge_uninstall_handler(rawptr(&f.bh), Request{method = "POST", path = path, body = `{"purge":true}`, request_id = "req_uninst_owner", remote_addr = "127.0.0.1:4444", headers = f.user_headers})
+	resp = bridge_uninstall_handler(rawptr(&f.bh), Request{method = "POST", path = path, body = `{"purge":true,"sealed_op":"vault:v2:uninstall"}`, request_id = "req_uninst_owner", remote_addr = "127.0.0.1:4444", headers = f.user_headers})
 	testing.expectf(t, resp.status == 202, "owner: expected 202, got %d (%s)", resp.status, resp.body)
 	testing.expect(t, f.sink_rec.sent, "frame sent")
 	testing.expect_value(t, f.sink_rec.last_cmd.bridge_id, f.bridge_id)
 	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"type":"bridge_uninstall"`), "bridge_uninstall frame")
 	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"mode":"purge"`), "purge mode")
+	testing.expect(t, strings.contains(f.sink_rec.last_cmd.body_json, `"sealed_op":"vault:v2:uninstall"`), "the user's seal is relayed")
 	testing.expect(t, strings.contains(resp.body, f.sink_rec.last_cmd.command_id), "response carries the command id")
 
 	testing.expect_value(t, len(g_uninstall_audit), 3)

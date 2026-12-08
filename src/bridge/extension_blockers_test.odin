@@ -86,8 +86,8 @@ ext_blk_take_one :: proc(t: ^testing.T, instance_id: string) -> (frame: Bridge_B
 }
 
 ext_blk_decide :: proc(instance_id, blocker_id, decision: string) -> bool {
-	frame := strings.concatenate({`{"type":"permission_decision","command_id":"cmd_1","agent_instance_id":"`, instance_id, `","request_id":"`, blocker_id, `","decision":"`, decision, `","message":"from test"}`}, context.temp_allocator)
-	return bridge_ext_permission_handle_decision_frame(frame)
+	// The relay logic past the seal check (sealed_op_test.odin covers the seal).
+	return bridge_ext_permission_decide(instance_id, blocker_id, decision, "from test")
 }
 
 @(test)

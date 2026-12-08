@@ -21,6 +21,7 @@ import type { WireError } from '../wireError';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { sealFsWriteContent } from '../../utils/vaultCrypto';
+import { sealBridgeOp } from '../sealedOp';
 
 // ---- Contract types (mirror the LOCKED contract exactly) --------------------
 
@@ -237,6 +238,17 @@ async function sealFsWrite(content: string, bridgeId: string, root: string, path
   return sealFsWriteContent(content, bridgeId, root, path, activeKey);
 }
 
+/**
+ * Seal one fs mutation for `bridgeId` (src/bridge/sealed_op.odin): bound to the
+ * command type and the canonical root the bridge reports for `scope`, carrying the
+ * paths the bridge will act on. The bridge refuses an unsealed mutation and reads
+ * the paths only from the seal.
+ */
+export async function sealFsOp(scope: FsScope, bridgeId: string, kind: string, params: Record<string, unknown>, root?: string): Promise<string> {
+  if (!bridgeId) throw new Error('No bridge selected for this change');
+  return sealBridgeOp(bridgeId, kind, root ?? (await resolveFsWriteRoot(scope, bridgeId)), params);
+}
+
 export const projectFsApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
     // List a single directory (project-root-relative `path`, '' => project root).
@@ -313,7 +325,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', path }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`, 'POST', { path });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_create_file', { path });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`, 'POST', { path, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -329,7 +342,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', path }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/dir${bp ? `?${bp}` : ''}`, 'POST', { path });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_make_dir', { path });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/dir${bp ? `?${bp}` : ''}`, 'POST', { path, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -345,7 +359,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', from, to }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/move${bp ? `?${bp}` : ''}`, 'POST', { from, to });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_move', { from, to });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/move${bp ? `?${bp}` : ''}`, 'POST', { from, to, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -364,6 +379,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           const qs = new URLSearchParams({ path });
           if (recursive) qs.set('recursive', 'true');
           if (bridgeId && !agentInstanceId) qs.set('bridge_id', bridgeId);
+          // DELETE carries no body: the seal travels as a query parameter.
+          qs.set('sealed_op', await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_delete', { path, recursive }));
           const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}?${qs.toString()}`, 'DELETE');
           return { data: data as FsMutationResult };
         } catch (error: any) {
@@ -384,10 +401,11 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           // (finding N4); without a key or a bridge id nothing is sent.
           const root = await resolveFsWriteRoot({ projectId, chainId, directoryId, agentInstanceId }, bridgeId);
           const outgoingContent = await sealFsWrite(content, bridgeId, root, path);
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_write_file', { path }, root);
           const data = await cookieMutation(
             `${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`,
             'PUT',
-            { path, content: outgoingContent, encoding },
+            { path, content: outgoingContent, encoding, sealed_op },
           );
           return { data: data as FsWriteResult };
         } catch (error: any) {
@@ -409,10 +427,11 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           const outgoingFiles = await Promise.all(
             (files || []).map(async (file) => ({ ...file, content: await sealFsWrite(file.content, bridgeId, root, file.path) })),
           );
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_batch_write', { paths: (files || []).map((f) => f.path) }, root);
           const data = await cookieMutation(
             `${base({ projectId, chainId, directoryId, agentInstanceId })}/files${bp ? `?${bp}` : ''}`,
             'PUT',
-            { files: outgoingFiles },
+            { files: outgoingFiles, sealed_op },
           );
           return { data: data as FsBatchWriteResult };
         } catch (error: any) {

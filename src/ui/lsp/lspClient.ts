@@ -4,7 +4,7 @@
 // src/hub/transport/http/lsp_session_handlers.odin, and JSON-RPC inside it.
 //
 // ENVELOPE (verified against that file, not assumed):
-//   browser -> hub : {"type":"start","bridge_id","language","file_path"}
+//   browser -> hub : {"type":"start","bridge_id","language","file_path","root_path","sealed_op"}
 //                    {"type":"send","message":"<raw JSON-RPC text>"}
 //                    {"type":"stop"} / {"type":"ping"}
 //   hub -> browser : {"type":"ready"}                       (sent on upgrade)
@@ -16,7 +16,9 @@
 // THE BROWSER NEVER SENDS cmd OR args. The Hub resolves the command from the
 // operator's stored config; a browser-supplied command would be arbitrary code
 // execution on the bridge host. That is the security boundary of this feature —
-// do not add a cmd field here, however convenient it looks.
+// do not add a cmd field here, however convenient it looks. The sealed_op carries
+// the server the Hub resolves, sealed on this device so the bridge can check it
+// (lspSeal.ts); the bridge reads cmd from the seal, never from the frame.
 //
 // FRAMING IS NOT OURS. The LSP base protocol's "Content-Length: N\r\n\r\n"
 // header is added and stripped by the BRIDGE (src/bridge/lsp_session.odin:706
@@ -25,6 +27,7 @@
 // would see them twice.
 
 import { authenticatedStreamUrl } from '../api/userStreamUrl';
+import { sealLspStart } from './lspSeal';
 import {
   isJsonRpcNotification,
   isJsonRpcResponse,
@@ -161,15 +164,8 @@ export class LspClient {
     }
     switch (String(frame?.type || '')) {
       case 'ready':
-        this.sendEnvelope({
-          type: 'start',
-          bridge_id: this.opts.bridgeId,
-          language: this.opts.language,
-          file_path: this.opts.filePath,
-          root_path: this.opts.rootPath,
-        });
         this.setStatus('starting');
-        this.startPing();
+        void this.sendStart();
         break;
       case 'lsp_started':
         if (frame.ok) {
@@ -191,6 +187,28 @@ export class LspClient {
         // "pong" and anything a future Hub adds: ignored, not an error.
         break;
     }
+  }
+
+  // The bridge starts only a server sealed on this device (see lspSeal.ts), so the
+  // seal is made here, right before "start", while it is fresh.
+  private async sendStart() {
+    let sealed_op: string;
+    try {
+      sealed_op = await sealLspStart(this.opts);
+    } catch (err) {
+      this.setStatus('error', err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (this.disposed) return;
+    this.sendEnvelope({
+      type: 'start',
+      bridge_id: this.opts.bridgeId,
+      language: this.opts.language,
+      file_path: this.opts.filePath,
+      root_path: this.opts.rootPath,
+      sealed_op,
+    });
+    this.startPing();
   }
 
   private handleRpc(text: string) {

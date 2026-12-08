@@ -170,7 +170,7 @@ test_bridge_browser_config_authorization_and_validation :: proc(t: ^testing.T) {
 	testing.expect_value(t, expect_status(t, f, req), 401)
 
 	req.headers = f.user_headers
-	for body in ([]string{`{"browser_binary":5}`, `{"browser_binary":null}`, `{}`, `["/usr/bin/chromium"]`, `{"browser_binary":`, ``}) {
+	for body in ([]string{`{"browser_binary":5}`, `{"browser_binary":null}`, `{}`, `["/usr/bin/chromium"]`, `{"browser_binary":`, ``, `{"browser_binary":"/x","sealed_op":5}`, `{"browser_binary":"/x","sealed_op":"has space"}`}) {
 		req.body = body
 		status := expect_status(t, f, req)
 		testing.expectf(t, status == 400, "body %q: expected 400, got %d", body, status)
@@ -206,11 +206,12 @@ test_bridge_browser_config_relays_live_bridge :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(response.body, `"source":"auto"`))
 
 	saved := `{{"type":"browser_config_result","command_id":"%s","ok":true,"error":"","configured_binary":"C:\\Program Files\\Chrome\\chrome.exe","resolved_binary":"C:\\Program Files\\Chrome\\chrome.exe","available":true,"source":"configured","problem":""}}`
-	put := Request{method = "PUT", path = path, body = `{"browser_binary":"C:\\Program Files\\Chrome\\chrome.exe"}`, request_id = "browser-put", remote_addr = "127.0.0.1:4444", headers = f.user_headers}
+	put := Request{method = "PUT", path = path, body = `{"browser_binary":"C:\\Program Files\\Chrome\\chrome.exe","sealed_op":"vault:v2:seal"}`, request_id = "browser-put", remote_addr = "127.0.0.1:4444", headers = f.user_headers}
 	response2, peer2 := browser_config_roundtrip(t, f, put, saved)
 	defer delete(response2.body)
 	testing.expect_value(t, response2.status, 200)
 	testing.expect(t, strings.contains(peer2.command, `"write":true`))
+	testing.expect_value(t, json_string(peer2.command, "sealed_op", context.temp_allocator), "vault:v2:seal")
 	testing.expect_value(t, json_string(peer2.command, "browser_binary", context.temp_allocator), `C:\Program Files\Chrome\chrome.exe`)
 	testing.expect(t, strings.contains(response2.body, `"source":"configured"`))
 

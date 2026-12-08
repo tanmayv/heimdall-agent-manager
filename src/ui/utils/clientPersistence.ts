@@ -82,7 +82,7 @@ export function resolveSwitchedUserRoute(nextUserId: string, currentHash: string
 }
 
 /** Settings tabs that hold no per-account ids (bridges, devices and the like do). */
-const NEUTRAL_SETTINGS_TABS = new Set(['', 'general', 'account', 'appearance', 'notifications', 'updates', 'experimental']);
+const NEUTRAL_SETTINGS_TABS = new Set(['', 'general', 'account', 'appearance', 'notifications', 'telemetry', 'updates', 'experimental']);
 
 /** `#/home` and neutral settings tabs are safe to keep across a switch. */
 export function isAccountNeutralRoute(hash: string): boolean {

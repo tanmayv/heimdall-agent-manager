@@ -1953,8 +1953,20 @@ bridge_hub_handle_uninstall_command :: proc(conn: ^ws.Connection, text: string) 
 		if conn != nil do _ = bridge_hub_send(conn, cached)
 		return
 	}
-	mode := extract_json_string(text, "mode", "purge")
-	defer delete(mode)
+	// Uninstalling wipes this bridge's service, binaries and secrets: it needs the
+	// user's seal (kind bridge_uninstall, session = this bridge), and the mode comes
+	// from the seal only.
+	params, cause, why := bridge_sealed_op_from_frame(text, "bridge_uninstall", bridge_config.daemon_id)
+	mode, has_mode := sealed_text(params, "mode")
+	if params == nil || !has_mode || (mode != "purge" && mode != "keep_data") {
+		if why == "" do cause, why = "invalid_vault_key", SEALED_MALFORMED
+		fmt.println("bridge uninstall refused:", why)
+		refused := bridge_command_failed_json(command_id, bridge_cause_wire_error(cause, why))
+		defer delete(refused)
+		if command_id != "" do bridge_runtime_cache_command(command_id, refused)
+		if conn != nil && command_id != "" do _ = bridge_hub_send(conn, refused)
+		return
+	}
 	fmt.println("bridge hub runtime command bridge_uninstall mode", mode)
 	name, registered := bridge_enroll_service_for(bridge_service_host(), os.args)
 	ok, detail := false, "this bridge does not run as a registered service; uninstall it on the machine: ham-bridge uninstall"
@@ -2946,6 +2958,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// Failure reporting and lifecycle cleanup must run before this free.
 	defer delete(instance_id)
 	if strings.trim_space(instance_id) == "" do return false, "missing agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
+	// The id names the run dir that is wiped below; refuse anything but one plain name.
+	if !bridge_runtime_instance_id_safe(instance_id) do return false, "invalid agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
@@ -3137,6 +3151,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 
 bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) -> (ok: bool, detail: string, err: Bridge_Error) {
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
+	if !bridge_runtime_instance_id_safe(instance_id) {
+		delete(instance_id)
+		return false, "invalid provider test request", bridge_error(.agent_launch_failed, .unsupported)
+	}
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	defer delete(instance_id)
@@ -3555,7 +3573,12 @@ bridge_runtime_find_on_path :: proc(name: string) -> string {
 bridge_runtime_default_run_dir :: proc(instance_id: string) -> string {
 	base := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
 	if base == "" do base = bridge_scratch_local_default(context.temp_allocator)
-	return strings.concatenate({base, "/instances/", bridge_runtime_safe_part(instance_id)})
+	part := bridge_runtime_safe_part(instance_id)
+	defer delete(part)
+	// Launch paths refuse such ids (bridge_runtime_instance_id_safe); never let
+	// '', '.' or '..' resolve to the instances base or its parent.
+	if part == "" || part == "." || part == ".." do return strings.concatenate({base, "/instances/_invalid_"})
+	return strings.concatenate({base, "/instances/", part})
 }
 
 bridge_runtime_safe_part :: proc(value: string) -> string {
@@ -6311,6 +6334,24 @@ bridge_hub_handle_shell_signal :: proc(text: string) {
 	_ = bridge_pty_host_signal(&Pty_Host_Client{socket = socket}, shell_id, u8(signal))
 }
 
+// bridge_port_is_bridge_owned reports whether port is one the bridge itself listens
+// on or controls: its HTTP port, the local endpoint (which also carries the local
+// proxy), the CDP proxy agents use and the shared browser's private debug port. A
+// shell session may never declare one of these, and tunnel_open never dials one.
+bridge_port_is_bridge_owned :: proc(port: int) -> bool {
+	if port <= 0 || port > 65535 do return false
+	p := u16(port)
+	if bridge_config.port != 0 && p == bridge_config.port do return true
+	if bridge_config.local_endpoint_port != 0 && p == bridge_config.local_endpoint_port do return true
+	if bound := browser_proxy_bound_port(); bound != 0 && p == bound do return true
+	if bridge_config.browser_cdp_port != 0 && p == bridge_config.browser_cdp_port do return true
+	profile := bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
+	defer delete(profile)
+	agent_port := stream_profile_port(profile, bridge_config.browser_cdp_port)
+	if agent_port != 0 && (p == agent_port || p == browser_private_port(profile, agent_port)) do return true
+	return false
+}
+
 // bridge_hub_handle_shell_set_port handles the "shell_set_port" command (XM-9).
 // REQUEST/REPLY: declares (or clears, with server_port 0) the port of a session
 // that is already running.
@@ -6322,7 +6363,9 @@ bridge_hub_handle_shell_signal :: proc(text: string) {
 // the port also survives a bridge restart, exactly as a start-time port does.
 //
 // Ownership is NOT re-checked here: the hub settles it before sending, the same
-// division of labour tunnel_open uses.
+// division of labour tunnel_open uses. The port itself comes only from a seal made
+// by the user's unlocked device (kind shell_set_port, bound to the session), never
+// from the cleartext frame, and a port the bridge itself listens on is refused.
 bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 	cmd: Bridge_Shell_Set_Port_Command
 	if err := json.unmarshal(transmute([]byte)text, &cmd, allocator = context.temp_allocator); err != nil {
@@ -6330,7 +6373,6 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 	}
 	session_id := cmd.session_id
 	command_id := cmd.command_id
-	port       := cmd.server_port
 
 	send_result :: proc(conn: ^ws.Connection, session_id, command_id: string, ok: bool, reason: string) {
 		res := Bridge_Shell_Set_Port_Result{
@@ -6347,6 +6389,22 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 
 	if session_id == "" {
 		send_result(conn, session_id, command_id, false, "session_not_found")
+		return
+	}
+
+	params, _, seal_err := bridge_sealed_op_from_frame(text, "shell_set_port", session_id)
+	if seal_err != "" {
+		send_result(conn, session_id, command_id, false, seal_err)
+		return
+	}
+	sealed_port, has_port := sealed_int(params, "server_port")
+	if !has_port || sealed_port < 0 || sealed_port > 65535 {
+		send_result(conn, session_id, command_id, false, SEALED_MALFORMED)
+		return
+	}
+	port := int(sealed_port)
+	if port != 0 && bridge_port_is_bridge_owned(port) {
+		send_result(conn, session_id, command_id, false, "bridge_owned_port")
 		return
 	}
 
@@ -7028,6 +7086,14 @@ bridge_hub_handle_tunnel_open :: proc(conn: ^ws.Connection, text: string) {
 			reason = "no_server_port"
 		}
 		_send_tunnel_close(conn, stream_id, reason)
+		delete(stream_id)
+		delete(session_id)
+		return
+	}
+
+	// Security: never tunnel to a port the bridge itself owns, whoever declared it.
+	if bridge_port_is_bridge_owned(session.server_port) {
+		_send_tunnel_close(conn, stream_id, "bridge_owned_port")
 		delete(stream_id)
 		delete(session_id)
 		return

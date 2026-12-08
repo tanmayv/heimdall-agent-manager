@@ -310,3 +310,12 @@ test_worktree_path_whitelist_accept_and_reject :: proc(t: ^testing.T) {
 	testing.expect(t, err.message == "worktree_path_not_in_workspaces", "HT-WT-2: machine code")
 	testing.expect(t, strings.contains(err.details_json, "\"path\":\"/home/u/wt/rogue\""), "HT-WT-2: offending path echoed")
 }
+
+// A vcs write relays the user's device seal verbatim (F1); reads carry none.
+@(test)
+test_project_vcs_command_json_relays_sealed_op :: proc(t: ^testing.T) {
+	out := project_vcs_command_json(Project_Vcs_Command{command_type = "vcs_commit", message = "m", send_message = true, sealed_op = "vault:v2:commit"}, "cmd_pvcs_s", "/home/u/repo")
+	testing.expect(t, strings.contains(out, `"sealed_op":"vault:v2:commit"`), out)
+	read := project_vcs_command_json(Project_Vcs_Command{command_type = "vcs_status"}, "cmd_pvcs_r", "/home/u/repo")
+	testing.expect(t, !strings.contains(read, "sealed_op"), read)
+}

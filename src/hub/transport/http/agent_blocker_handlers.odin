@@ -31,7 +31,8 @@ agent_instance_blocker_resolve_handler :: proc(ctx: rawptr, req: Request) -> Res
 	if instance_id == "" || blocker_id == "" do return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id)
 	decision := jsonx.extract_string(req.body, "decision", top_level_only = true)
 	message := jsonx.extract_string(req.body, "message", top_level_only = true)
-	body, resolved, err := agent_service.resolve_instance_blocker(h.agents, auth_ctx, instance_id, blocker_id, decision, message)
+	sealed_op := jsonx.extract_string(req.body, "sealed_op", top_level_only = true)
+	body, resolved, err := agent_service.resolve_instance_blocker(h.agents, auth_ctx, instance_id, blocker_id, decision, message, sealed_op)
 	if !resolved do return respond_error(err, req.request_id)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }

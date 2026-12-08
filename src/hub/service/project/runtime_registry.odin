@@ -101,9 +101,10 @@ Bridge_Runtime_Connection :: struct {
 	// Last accepted heartbeat `stats` object (tick ns); enforces the 5 s cap.
 	last_stats_tick_ns: i64,
 	// bridge_log relay (plan §4.1).
-	//   telemetry_enabled: cached owner switch (atomic; written at hello and by
-	//                      PATCH); false only for "disabled" -> bridge_log
-	//                      frames are dropped on the hub.
+	//   telemetry_enabled: cached owner account switch (atomic; written at hello
+	//                      and by PUT /me/telemetry-default). Starts false, so
+	//                      until hello reads the switch every bridge_log,
+	//                      diagnostics and telemetry frame is dropped on the hub.
 	//   log_tokens / log_tokens_tick_ns: per-connection token bucket, touched
 	//                      only by this connection's reader thread
 	//                      (burst BRIDGE_LOG_BUCKET_BURST, refill
@@ -409,7 +410,7 @@ bridge_runtime_registry_accept_live :: proc(r: ^Bridge_Runtime_Registry, bridge_
 	heap := runtime.default_allocator()
 	c := new(Bridge_Runtime_Connection, heap)
 	r.next_generation += 1 // process-wide epoch; never resets when an ID is removed
-	c^ = Bridge_Runtime_Connection{bridge_id = strings.clone(bridge_id, heap), owner_id = strings.clone(owner, heap), generation = r.next_generation, references = 1, path_validation_adapter_registered = adapter, path_validation_url = strings.clone(url, heap), instances = make(map[string]Runtime_Instance_State, heap), telemetry_enabled = true}
+	c^ = Bridge_Runtime_Connection{bridge_id = strings.clone(bridge_id, heap), owner_id = strings.clone(owner, heap), generation = r.next_generation, references = 1, path_validation_adapter_registered = adapter, path_validation_url = strings.clone(url, heap), instances = make(map[string]Runtime_Instance_State, heap)}
 	c.tx_bytes = metrics.with(fleet_metrics.bridge_ws_bytes, bridge_id, "tx")
 	c.rx_bytes = metrics.with(fleet_metrics.bridge_ws_bytes, bridge_id, "rx")
 	if r.connections == nil do r.connections = make(map[string]^Bridge_Runtime_Connection, heap)
@@ -583,8 +584,8 @@ bridge_runtime_registry_set_task_chain_search_status :: proc(r: ^Bridge_Runtime_
 }
 
 // bridge_runtime_registry_set_telemetry_enabled caches the owner's telemetry
-// switch on the live connection (hello and PATCH); the bridge_log ingest reads
-// it to enforce opt-out on the hub side.
+// switch on the live connection (hello and the account toggle); the bridge_log,
+// diagnostics and telemetry ingest read it to enforce opt-out on the hub side.
 bridge_runtime_registry_set_telemetry_enabled :: proc(r: ^Bridge_Runtime_Registry, id: string, enabled: bool) {
 	c := bridge_runtime_connection_acquire(r, id)
 	if c == nil do return

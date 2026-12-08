@@ -1,10 +1,13 @@
 # Bridge telemetry
 
-Telemetry is off by default, including for existing accounts. A bridge's
-`inherit` setting follows its account setting. An explicit bridge override
-takes precedence. The old browser-local default is not imported as consent.
-Settings → Bridges shows the effective setting and asks for confirmation
-before switching off and deleting stored metrics.
+Telemetry is off by default, including for existing accounts. It is one
+switch per account, shown as **Settings → Telemetry → Bridge telemetry**
+(`GET`/`PUT /api/v1/me/telemetry-default`), that applies to
+every bridge of that account; there is no per-bridge override. The Hub sends
+the switch in `bridge_ready` and pushes `set_telemetry` to every connected
+bridge when it changes. Switching off requires `confirm_delete` and deletes
+the account's stored metrics. The old browser-local default is not imported
+as consent.
 
 The resource sampler runs off the liveness loop. A consenting bridge sends
 at most one `bridge_telemetry_v1` frame for each completed 30-minute UTC

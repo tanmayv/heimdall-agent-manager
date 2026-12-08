@@ -41,6 +41,7 @@ import {
 import { useIsMobile, useViewport } from './responsive';
 import { AuthAccountsProvider, AuthUserProvider, type AuthUserIdentity, type AuthState } from '../auth/AuthUserContext';
 import { useAuthSessionState } from '../auth/useAuthSessionState';
+import { useAnalyticsConsent } from '../../analytics/useAnalyticsConsent';
 import { isAgentWorking } from './agentWorking';
 import { heimdallApi } from '../../api/heimdallApi';
 import { withApiBase } from '../../api/apiBase';
@@ -954,6 +955,12 @@ function clearPriorUserClientState(dispatch: any, nextUserId: string) {
   dispatch(clearUserClientState({ userId: nextUserId }));
 }
 
+/** REQ-TEL: PostHog runs only while this signed-in user (and, on desktop, this install) opted in. */
+function AnalyticsConsentGate({ userId }: { userId: string }) {
+  useAnalyticsConsent(userId);
+  return null;
+}
+
 function AuthGate() {
   const dispatch = useDispatch<any>();
   useEffect(() => { installApiAuthObserver(); }, []);
@@ -976,6 +983,7 @@ function AuthGate() {
     screen = (
       <AuthAccountsProvider value={accountSession}>
         <AuthUserProvider value={auth.user}>
+          <AnalyticsConsentGate userId={authUserId(auth.user)} />
           <DeviceVaultGate>
             <CallProvider key={authUserId(auth.user) || 'authenticated'} userId={authUserId(auth.user)}>
               <AuthenticatedShell user={auth.user || {}} />

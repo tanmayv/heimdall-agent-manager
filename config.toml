@@ -56,6 +56,12 @@ template_id = "guide"
 # directory picker for per-bridge project paths). All browse/stat/mkdir operations
 # are confined to this root. Defaults to $HOME. ~-expanded + symlink-resolved.
 # fs_root = "~"
+# Further directories (absolute or ~) the file manager may use as a project root
+# besides fs_root and agent run directories. A project root anywhere else is refused.
+# fs_extra_roots = ["/srv/projects", "/mnt/work"]
+# Language servers lsp_start may run besides the built-in ones, as exact command
+# lines (cmd then args). Needed for a server given by path or with other args.
+# lsp_allowed_commands = ["/opt/ls/bin/my-ls --stdio"]
 # Per-request chunk size in bytes for paginated file reads in the UI. Default 131072
 # (128 KiB) matches the socat TLS backend (HAM_TLS_BACKEND=socat, the default). The
 # legacy s_client fallback clamps the effective page down to 8000 internally (its
