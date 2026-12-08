@@ -118,13 +118,21 @@ unpack curl.tar.gz curl
 while IFS= read -r p; do
 	[[ -n $p ]] && patch -d "$work/curl" -p1 --forward --quiet < "$root/nix/$p"
 done < <(pin "$lcp" '"\n".join(d["curl"].get("patches", []))')
+# Name our OpenSSL explicitly: a runner's Homebrew/system OpenSSL must never
+# supply the headers or libraries (macOS images ship openssl@3).
+ossl_args=(
+	-DOPENSSL_ROOT_DIR="$out" -DOPENSSL_USE_STATIC_LIBS=ON
+	-DOPENSSL_INCLUDE_DIR="$out/include"
+	-DOPENSSL_SSL_LIBRARY="$out/lib/libssl.a" -DOPENSSL_CRYPTO_LIBRARY="$out/lib/libcrypto.a"
+	-DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local"
+)
 curl_args=(
 	-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$out" -DCMAKE_INSTALL_LIBDIR=lib
 	-DCMAKE_PREFIX_PATH="$out" -DCMAKE_FIND_ROOT_PATH="$out"
 	-DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF
 	-DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF
 	-DCURL_USE_PKGCONFIG=OFF
-	-DCURL_ENABLE_SSL=ON -DCURL_USE_OPENSSL=ON -DOPENSSL_ROOT_DIR="$out" -DOPENSSL_USE_STATIC_LIBS=ON
+	-DCURL_ENABLE_SSL=ON -DCURL_USE_OPENSSL=ON "${ossl_args[@]}"
 	-DCURL_ZLIB=ON -DZLIB_INCLUDE_DIR="$out/include" -DZLIB_LIBRARY="$out/lib/libz.a"
 	-DUSE_NGHTTP2=OFF -DUSE_NGTCP2=OFF -DUSE_QUICHE=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF
 	-DCURL_USE_LIBSSH2=OFF -DCURL_USE_LIBSSH=OFF -DCURL_USE_GSSAPI=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF
@@ -148,6 +156,10 @@ fi
 cmake -S "$work/curl" -B "$work/curl-build" "${curl_args[@]}" >/dev/null
 cmake --build "$work/curl-build" --parallel "$jobs" >/dev/null
 cmake --install "$work/curl-build" >/dev/null
+for v in OPENSSL_INCLUDE_DIR OPENSSL_CRYPTO_LIBRARY OPENSSL_SSL_LIBRARY; do
+	val=$(sed -nE "s/^$v:[A-Z]+=(.*)/\\1/p" "$work/curl-build/CMakeCache.txt")
+	[[ $val == "$out"/* ]] || { echo "build-native-libs: curl used $v=$val, not $out" >&2; exit 1; }
+done
 echo "build-native-libs: libcurl $cv"
 
 # --- sqlite (amalgamation, nixpkgs' pkgs.sqlite compile options) -----------
@@ -176,7 +188,7 @@ unpack nats.tar.gz nats
 patch -d "$work/nats" -p1 --fuzz=0 --forward --quiet < "$root/nix/patches/nats-encode-time-utc-leading-zeros.patch"
 cmake -S "$work/nats" -B "$work/nats-build" -DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_INSTALL_PREFIX="$out" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_PREFIX_PATH="$out" \
-	-DOPENSSL_ROOT_DIR="$out" -DOPENSSL_USE_STATIC_LIBS=ON \
+	"${ossl_args[@]}" \
 	-DNATS_BUILD_WITH_TLS=ON -DNATS_BUILD_TLS_FORCE_HOST_VERIFY=ON -DNATS_BUILD_USE_SODIUM=OFF \
 	-DNATS_BUILD_STREAMING=OFF -DNATS_BUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF \
 	-DNATS_BUILD_LIB_SHARED=OFF -DNATS_BUILD_LIB_STATIC=ON >/dev/null
@@ -197,6 +209,20 @@ grep -aqF "$cv" "$out/lib/libcurl.a" || { echo "build-native-libs: libcurl.a lac
 grep -aqF "OpenSSL $ov" "$out/lib/libcrypto.a" || { echo "build-native-libs: libcrypto.a lacks OpenSSL $ov" >&2; exit 1; }
 grep -aqF "$sv" "$out/lib/libsqlite3.a" || { echo "build-native-libs: libsqlite3.a lacks sqlite $sv" >&2; exit 1; }
 grep -qF "\"$cv\"" "$out/include/curl/curlver.h" || { echo "build-native-libs: curlver.h is not $cv" >&2; exit 1; }
+# Every OpenSSL symbol libcurl.a and libnats_static.a need is defined by our
+# libssl.a/libcrypto.a (a libcurl configured against other OpenSSL headers
+# fails here, not at the first link).
+defined=$(mktemp)
+nm -g "$out/lib/libssl.a" "$out/lib/libcrypto.a" 2>/dev/null | awk '$2 ~ /^[TDBRSC]$/ { print $3 }' | sort -u > "$defined"
+missing=$(nm -g "$out/lib/libcurl.a" "$out/lib/libnats_static.a" 2>/dev/null |
+	awk '$1 == "U" { print $2 }' | grep -E '^_?(SSL|ENGINE|EVP|X509|PEM|BIO|ERR|RAND|CRYPTO|OPENSSL|OSSL)_' |
+	sort -u | comm -23 - "$defined")
+rm -f "$defined"
+if [[ -n $missing ]]; then
+	echo "build-native-libs: OpenSSL symbols needed but not in our libssl/libcrypto:" >&2
+	echo "$missing" >&2
+	exit 1
+fi
 # No HTTP/2 and no CA locations compiled in (nix/libcurl.nix's feature set).
 if grep -aq 'nghttp2' "$out/lib/libcurl.a"; then echo "build-native-libs: libcurl.a references nghttp2" >&2; exit 1; fi
 printf '%s\n' "$stamp" > "$out/.pins-sha256"
