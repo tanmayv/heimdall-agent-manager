@@ -1,4 +1,4 @@
-// Visual evidence for the telemetry-backed Home widgets (Activity, Uptime, Recall health):
+// Visual evidence for the telemetry-backed Home widgets (Activity, Uptime, Recall health, Token usage):
 // every /me/widgets/* state at desktop and phone widths, through the production endpoints
 // and adapters against the fixture fetch boundary in main.tsx. No Hub is contacted.
 //
@@ -17,11 +17,11 @@ const sizes = [{ width: 1280, height: 860 }, { width: 390, height: 844 }];
 const states = ['live', 'opted-out', 'empty', 'waiting', 'error'];
 // What each state must show; a capture that does not match fails the run.
 const expect = {
-  live: { recall: /Ready.*Recall p50 \/ p95.*Hints cited.*Index.*Worker memory.*Messages.*New hint.*Found but not sent.*Tasks.*Prior work attached/s, grafana: true, uptime: /Connected/, activity: /tasks completed|Tasks completed/i },
-  'opted-out': { recall: /Telemetry is off for this bridge/, grafana: false, uptime: /Connected/, activity: /tasks completed|Tasks completed/i },
-  empty: { recall: /No bridges yet/, grafana: false, uptime: /No bridges yet/, activity: /./ },
-  waiting: { recall: /Waiting for the first 30-minute window/, grafana: false, uptime: /Connected/, activity: /./ },
-  error: { recall: /Unable to load recall health/, grafana: false, uptime: /Unable to load|Controlled widget failure/, activity: /Unable to load|Controlled widget failure/ },
+  live: { recall: /Ready.*Recall p50 \/ p95.*Hints cited.*Index.*Worker memory.*Messages.*New hint.*Found but not sent.*Tasks.*Prior work attached/s, grafana: true, uptime: /Connected/, activity: /tasks completed|Tasks completed/i, 'token-usage': /All bridges.*24 h.*Claude Code.*Codex.*Estimate.*Total/s },
+  'opted-out': { recall: /Telemetry is off for this bridge/, grafana: false, uptime: /Connected/, activity: /tasks completed|Tasks completed/i, 'token-usage': /Telemetry is off for every bridge/ },
+  empty: { recall: /No bridges yet/, grafana: false, uptime: /No bridges yet/, activity: /./, 'token-usage': /No bridges yet/ },
+  waiting: { recall: /Waiting for the first 30-minute window/, grafana: false, uptime: /Connected/, activity: /./, 'token-usage': /No token usage yet in the last 24 hours/ },
+  error: { recall: /Unable to load recall health/, grafana: false, uptime: /Unable to load|Controlled widget failure/, activity: /Unable to load|Controlled widget failure/, 'token-usage': /Unable to load|Controlled widget failure/ },
 };
 await fs.mkdir(output, { recursive: true });
 const children = [], errors = [], reports = [];
@@ -64,13 +64,13 @@ try {
       await call('Page.navigate', { url: `${origin}/tests/fixtures/home-widgets/index.html?matrix&show-activity&widget-state=${state}` });
       let text;
       for (let i = 0; i < 100; i++) {
-        text = await evaluate(`(() => { const m = document.querySelector('[data-debug-id="home-widget-matrix"]'); return m && !m.querySelector('[aria-busy="true"]') ? Object.fromEntries(['activity','uptime','recall'].map((id) => [id, document.querySelector('[data-debug-id="home-widget-' + id + '"]')?.textContent || ''])) : null; })()`);
+        text = await evaluate(`(() => { const m = document.querySelector('[data-debug-id="home-widget-matrix"]'); return m && !m.querySelector('[aria-busy="true"]') ? Object.fromEntries(['activity','uptime','recall','token-usage'].map((id) => [id, document.querySelector('[data-debug-id="home-widget-' + id + '"]')?.textContent || ''])) : null; })()`);
         if (text) break; await wait(100);
       }
       assert.ok(text, `${state}@${width}: widgets did not settle`);
       await evaluate('document.fonts.ready'); await wait(200);
       const grafana = await evaluate(`document.querySelector('[data-debug-id="home-recall-grafana"]')?.getAttribute('href') || ''`);
-      for (const id of ['activity', 'uptime', 'recall']) assert.match(text[id], expect[state][id], `${state}@${width}: ${id}`);
+      for (const id of ['activity', 'uptime', 'recall', 'token-usage']) assert.match(text[id], expect[state][id], `${state}@${width}: ${id}`);
       assert.equal(Boolean(grafana), expect[state].grafana, `${state}@${width}: Grafana link`);
       const overflow = await evaluate('document.documentElement.scrollWidth - window.innerWidth');
       assert.ok(overflow <= 0, `${state}@${width}: horizontal overflow ${overflow}px`);

@@ -42,7 +42,7 @@ test_home_layout_service_fences_before_storage :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.writes, 0)
 	layout: domain.Home_Layout
 	layout, err = get_home_layout(&service, auth, "owner")
-	testing.expect(t, err.code == .None && layout.version == 0 && len(layout.widgets) == 5)
+	testing.expect(t, err.code == .None && layout.version == 0 && len(layout.widgets) == len(domain.HOME_LAYOUT_WIDGET_IDS))
 	testing.expect_value(t, probe.reads, 1)
 	testing.expect_value(t, probe.writes, 0)
 	_, err = put_home_layout(&service, auth, "owner", 1, `{"version":0,"widgets":[]}`)

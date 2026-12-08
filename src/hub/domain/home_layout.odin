@@ -6,8 +6,8 @@ import "core:encoding/json"
 HOME_LAYOUT_MAX_BYTES :: 32 * 1024
 HOME_LAYOUT_MAX_OPTIONS_BYTES :: 8 * 1024
 HOME_LAYOUT_MAX_VERSION :: 9_007_199_254_740_991 // JavaScript Number.MAX_SAFE_INTEGER
-HOME_LAYOUT_WIDGET_IDS :: [6]string{"activity", "chains", "uptime", "agents", "fleet", "recall"}
-HOME_LAYOUT_WIDGET_WIDTHS :: [6]int{2, 1, 1, 1, 2, 2}
+HOME_LAYOUT_WIDGET_IDS :: [7]string{"activity", "chains", "uptime", "agents", "fleet", "recall", "token_usage"}
+HOME_LAYOUT_WIDGET_WIDTHS :: [7]int{2, 1, 1, 1, 2, 2, 2}
 
 Home_Widget_Layout :: struct {
 	id: string,

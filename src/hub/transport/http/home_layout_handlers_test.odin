@@ -55,7 +55,7 @@ test_home_layout_http_persistence_conflicts_and_validation :: proc(t: ^testing.T
 	wire: struct { data: domain.Home_Layout }
 	testing.expect(t, json.unmarshal_string(put.body, &wire, .JSON, context.temp_allocator) == nil)
 	testing.expect_value(t, wire.data.version, i64(1))
-	testing.expect_value(t, len(wire.data.widgets), 6)
+	testing.expect_value(t, len(wire.data.widgets), 7)
 	testing.expect(t, wire.data.widgets[0].id == "fleet" && wire.data.widgets[0].hidden && wire.data.widgets[0].width == 1)
 	testing.expect(t, wire.data.widgets[1].id == "uptime" && wire.data.widgets[1].width == 2)
 	testing.expect_value(t, wire.data.widgets[2].id, "activity")

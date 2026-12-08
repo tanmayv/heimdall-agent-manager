@@ -2,14 +2,14 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, customQueryError } from '../cookieFetch';
 import { bridgeIdOf, bridgeIsOnline, bridgeLabel } from '../../utils/bridgeLaunchOptions';
 import {
-  activityFromWire, recallFromWire, uptimeFromWire, RECALL_DAYS,
-  type ActivityData, type ActivityMetric, type FleetBridge, type RecallData, type UptimeData,
+  activityFromWire, recallFromWire, tokenUsageFromWire, uptimeFromWire, RECALL_DAYS,
+  type ActivityData, type ActivityMetric, type FleetBridge, type RecallData, type TokenUsageData, type TokenUsageDays, type UptimeData,
 } from '../../components/home/widgetData';
 
 /**
  * Home widgets read the Hub's /me/widgets/* family (docs/bridge-telemetry.md).
  * Activity and Uptime come from Hub-owned records; Recall comes from opt-in
- * bridge telemetry in 30-minute windows. Fixtures live only in tests.
+ * bridge telemetry in 30-minute windows, and so does Token usage. Fixtures live only in tests.
  */
 export const homeApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
@@ -44,6 +44,21 @@ export const homeApi = heimdallApi.injectEndpoints({
       // Telemetry preferences live on the bridge rows; toggling them refreshes this widget.
       providesTags: [{ type: 'Bridges', id: 'LIST' }],
     }),
+    getHomeTokenUsage: build.query<TokenUsageData, TokenUsageDays>({
+      // One read covers every bridge; the widget filters to the selected one client-side.
+      queryFn: async (days) => {
+        try {
+          const [usage, bridges] = await Promise.all([
+            cookieJsonFetch(`/me/widgets/token-usage?days=${days}`),
+            cookieJsonFetch('/bridges').catch(() => []),
+          ]);
+          const rows = Array.isArray(bridges) ? bridges : bridges?.bridges || [];
+          const labels = Object.fromEntries(rows.map((b: any) => [bridgeIdOf(b), bridgeLabel(b)]));
+          return { data: tokenUsageFromWire(usage, days, labels) };
+        } catch (error) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: [{ type: 'Bridges', id: 'LIST' }],
+    }),
     getHomeFleet: build.query<FleetBridge[], void>({
       // Settings, catalog and identity failures remain local to each bridge row.
       queryFn: async () => {
@@ -62,5 +77,5 @@ export const homeApi = heimdallApi.injectEndpoints({
   }),
 });
 export const {
-  useGetHomeActivityQuery, useGetHomeUptimeQuery, useGetHomeRecallQuery, useGetHomeFleetQuery,
+  useGetHomeActivityQuery, useGetHomeUptimeQuery, useGetHomeRecallQuery, useGetHomeTokenUsageQuery, useGetHomeFleetQuery,
 } = homeApi;
