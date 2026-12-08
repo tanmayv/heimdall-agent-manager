@@ -10,6 +10,7 @@
 import { Badge, Button, Icon, Spinner, Text } from '@ui';
 import { providerDisplayName } from '../agentSettings/RuntimeSection';
 import { apiErrorText } from '../../api/cookieFetch';
+import { isRuntimeTransport, runtimeTransportTraits } from '../../api/runtimeTransport';
 import {
   useClearProviderGroupCooldownsMutation,
   usePreviewProviderGroupQuery,
@@ -64,8 +65,9 @@ export function providerGroupStatusView(
   const selected = !noValidEntry && preview?.selected ? preview.selected : null;
   const nextPosition = selected ? Number(selected.position) : -1;
   const activeEntry = orderedEntries(group).find((e) => e.position === activePosition);
-  const activeWantsAcp = activeEntry?.transport === 'acp';
-  const activeOnPty = String(active?.runtime_transport || '').toLowerCase() === 'pty';
+  const activeWantsAcp = runtimeTransportTraits(activeEntry?.transport).acpRuntime;
+  const activeTransport = String(active?.runtime_transport || '').toLowerCase();
+  const activeOnPty = isRuntimeTransport(activeTransport) && !runtimeTransportTraits(activeTransport).acpRuntime;
   const selectedFallback = Boolean(selected?.acp_fallback) && (activePosition < 0 || nextPosition === activePosition);
   return {
     activePosition,

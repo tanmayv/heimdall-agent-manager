@@ -113,9 +113,10 @@ provider_group_invalid_name :: proc(v: Provider_Group_Invalid) -> string {
 	return PROVIDER_GROUP_INVALID_NAMES[v]
 }
 
-// provider_group_transport_valid accepts "" (default), "pty" and "acp".
+// provider_group_transport_valid accepts "" (the entry follows the normal
+// precedence) and any known runtime transport (runtime_transport_valid).
 provider_group_transport_valid :: proc(transport: string) -> bool {
-	return transport == "" || transport == "pty" || transport == "acp"
+	return transport == "" || runtime_transport_valid(transport)
 }
 
 // provider_group_id_valid checks the pg_<id> shape: the prefix and a non-empty
