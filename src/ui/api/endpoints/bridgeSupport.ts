@@ -150,10 +150,11 @@ export function normalizeAcpAvailability(raw: any): AcpAvailability | null {
  * config field holds the directory and the environment variable it sets.
  * null = the provider has no profile config directory (or the Hub predates it).
  */
-export interface ProfileConfigDir { field: 'config_dir' | 'home_path'; env: string }
+/** generated: a non-default profile that leaves the field blank gets a private directory. */
+export interface ProfileConfigDir { field: 'config_dir' | 'home_path'; env: string; generated?: boolean }
 export function normalizeProfileConfigDir(raw: any): ProfileConfigDir | null {
   if (!raw || typeof raw !== 'object' || (raw.field !== 'config_dir' && raw.field !== 'home_path')) return null;
-  return { field: raw.field, env: typeof raw.env === 'string' ? raw.env : '' };
+  return { field: raw.field, env: typeof raw.env === 'string' ? raw.env : '', ...(raw.generated === true ? { generated: true } : {}) };
 }
 
 /**

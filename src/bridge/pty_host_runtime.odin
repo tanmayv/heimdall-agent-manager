@@ -418,6 +418,16 @@ bridge_pty_host_build_spawn :: proc(instance_id, run_dir, provider, model, agent
 		plan := profile_env_plan(pp)
 		layered := make([dynamic]string, context.temp_allocator)
 		for kv in plan.set do append(&layered, strings.concatenate({kv[0], "=", kv[1]}, context.temp_allocator))
+		// A fallback (e.g. SSH_CONNECTION for a private sign-in) fills only what
+		// neither this env nor the bridge's own environment sets.
+		if len(plan.fallback) > 0 {
+			base, _ := os.environ(context.temp_allocator)
+			for kv in plan.fallback {
+				if profile_env_value(env, kv[0]) == "" && profile_env_value(base, kv[0]) == "" {
+					append(&layered, strings.concatenate({kv[0], "=", kv[1]}, context.temp_allocator))
+				}
+			}
+		}
 		append(&layered, ..env)
 		full_env = layered[:]
 	} else {
