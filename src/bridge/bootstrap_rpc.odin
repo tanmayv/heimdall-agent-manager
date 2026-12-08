@@ -38,14 +38,7 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 	sync.mutex_lock(&bridge_bootstrap_fileset_mutex)
 	defer sync.mutex_unlock(&bridge_bootstrap_fileset_mutex)
 	if bridge_bootstrap_filesets == nil do bridge_bootstrap_filesets = make(map[string]Bridge_Bootstrap_Fileset_Entry)
-	// Free any prior set for this instance.
-	if existing, ok := bridge_bootstrap_filesets[instance_id]; ok {
-		for f in existing.files { delete(f.file_id); delete(f.relative_path); recall_feed_destroy_plain(f.content) }
-		delete(existing.files)
-		delete(existing.instance_id)
-		delete(existing.provider)
-		delete_key(&bridge_bootstrap_filesets, instance_id)
-	}
+	bridge_bootstrap_fileset_store_drop_locked(instance_id) // free any prior set
 	cloned := make([dynamic]Bridge_Bootstrap_File)
 	for f in files {
 		content := bridge_bootstrap_topic_visible(f)
@@ -61,6 +54,18 @@ bridge_bootstrap_fileset_store_put :: proc(instance_id, provider: string, files:
 		})
 	}
 	bridge_bootstrap_filesets[strings.clone(instance_id)] = Bridge_Bootstrap_Fileset_Entry{instance_id = strings.clone(instance_id), provider = strings.clone(provider), files = cloned}
+}
+
+// bridge_bootstrap_fileset_store_drop_locked frees an instance's stored set,
+// including its cloned map key. Caller holds bridge_bootstrap_fileset_mutex.
+bridge_bootstrap_fileset_store_drop_locked :: proc(instance_id: string) {
+	if instance_id not_in bridge_bootstrap_filesets do return
+	key, existing := delete_key(&bridge_bootstrap_filesets, instance_id)
+	for f in existing.files { delete(f.file_id); delete(f.relative_path); recall_feed_destroy_plain(f.content) }
+	delete(existing.files)
+	delete(existing.instance_id)
+	delete(existing.provider)
+	delete(key)
 }
 
 bridge_bootstrap_topic_visible_locked :: proc(file: Bridge_Bootstrap_File, state: ^Task_Chain_Search_State) -> string {
@@ -151,19 +156,7 @@ bridge_bootstrap_fileset_store_write_run_dir :: proc(instance_id, run_dir: strin
 	entry, ok := bridge_bootstrap_filesets[instance_id]
 	if !ok do return false
 	for f in entry.files {
-		rel := strings.trim_left(f.relative_path, "/")
-		if strings.trim_space(rel) == "" do continue
-		full := strings.concatenate({clean, "/", rel})
-		if slash := strings.last_index_byte(full, '/'); slash > 0 {
-			parent := full[:slash]
-			_ = bridge_make_directory_all(parent)
-		}
-		write_err := bridge_bootstrap_write_file(full, f)
-		if f.mode == 0o755 && write_err == nil {
-			bridge_os_make_owner_executable(full)
-		}
-		delete(full)
-		if write_err != nil do return false
+		if !bridge_bootstrap_place_file(clean, f) do return false
 	}
 	return true
 }

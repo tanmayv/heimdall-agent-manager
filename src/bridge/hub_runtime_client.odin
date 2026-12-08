@@ -2946,6 +2946,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// Failure reporting and lifecycle cleanup must run before this free.
 	defer delete(instance_id)
 	if strings.trim_space(instance_id) == "" do return false, "missing agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
+	// The id names the run dir that is wiped below; refuse anything but one plain name.
+	if !bridge_runtime_instance_id_safe(instance_id) do return false, "invalid agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
@@ -3137,6 +3139,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 
 bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) -> (ok: bool, detail: string, err: Bridge_Error) {
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
+	if !bridge_runtime_instance_id_safe(instance_id) {
+		delete(instance_id)
+		return false, "invalid provider test request", bridge_error(.agent_launch_failed, .unsupported)
+	}
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	defer delete(instance_id)
@@ -3555,7 +3561,12 @@ bridge_runtime_find_on_path :: proc(name: string) -> string {
 bridge_runtime_default_run_dir :: proc(instance_id: string) -> string {
 	base := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
 	if base == "" do base = bridge_scratch_local_default(context.temp_allocator)
-	return strings.concatenate({base, "/instances/", bridge_runtime_safe_part(instance_id)})
+	part := bridge_runtime_safe_part(instance_id)
+	defer delete(part)
+	// Launch paths refuse such ids (bridge_runtime_instance_id_safe); never let
+	// '', '.' or '..' resolve to the instances base or its parent.
+	if part == "" || part == "." || part == ".." do return strings.concatenate({base, "/instances/_invalid_"})
+	return strings.concatenate({base, "/instances/", part})
 }
 
 bridge_runtime_safe_part :: proc(value: string) -> string {
