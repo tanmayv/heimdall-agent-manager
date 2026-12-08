@@ -596,10 +596,93 @@ ctl_shell_set_port :: proc(endpoint, token: string, tokens, args: []string) {
 	}
 
 	Port_Body :: struct {
-		server_port: u64 `json:"server_port"`,
+		server_port: u64    `json:"server_port"`,
+		sealed_op:   string `json:"sealed_op"`,
 	}
 	port_value, _ := strconv.parse_u64(port)
-	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("shells", sid, "port"), body = httpc.json_body(Port_Body{server_port = port_value})})
+	// The bridge takes the port only from a seal made with this bridge's vault key,
+	// bound to the session's bridge and boot, exactly as `shell serve` seals its spec.
+	bridge_id := option_value(args, "--bridge", "")
+	if bridge_id == "" {
+		shown, shown_ok := ctl_agent_rest_local(endpoint, token, {method = .GET, path = ctl_api("shells", sid)})
+		if shown_ok {
+			bridge_id = ctl_shell_bridge_id_from_response(shown)
+			delete(shown)
+		}
+	}
+	if bridge_id == "" {
+		fmt.println(`{"ok":false,"message":"shell set-port could not resolve the session's bridge; pass --bridge <bridge_id>"}`)
+		return
+	}
+	sealed := ctl_shell_seal_set_port(endpoint, token, bridge_id, sid, port_value, args)
+	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("shells", sid, "port"), body = httpc.json_body(Port_Body{server_port = port_value, sealed_op = sealed})})
+}
+
+// Ctl_Set_Port_Seal is the sealed shell_set_port document the bridge opens
+// (bridge_sealed_op_open): exactly these seven members.
+Ctl_Set_Port_Seal :: struct {
+	bridge_id:  string,
+	session_id: string,
+	kind:       string,
+	boot_id:    string,
+	nonce:      string,
+	timestamp:  i64,
+	params:     struct {
+		server_port: u64,
+	},
+}
+
+// ctl_shell_seal_set_port seals {server_port} for session_id on bridge_id, or exits.
+ctl_shell_seal_set_port :: proc(endpoint, token, bridge_id, session_id: string, port: u64, args: []string) -> string {
+	keyring := ctl_vault_keyring_for_write(args)
+	boot_id := ctl_shell_bridge_boot_id(endpoint, token, bridge_id, args)
+	if !ctl_shell_boot_id_valid(boot_id) {
+		fmt.println(`{"ok":false,"message":"the bridge has not announced a boot id; refusing to seal set-port"}`)
+		os.exit(1)
+	}
+	random_bytes: [16]byte
+	if !os_random.fill(random_bytes[:]) {
+		fmt.println(`{"ok":false,"message":"system randomness unavailable; refusing to seal set-port"}`)
+		os.exit(1)
+	}
+	doc := Ctl_Set_Port_Seal{
+		bridge_id = bridge_id, session_id = session_id, kind = "shell_set_port", boot_id = boot_id,
+		nonce = vault.hex_encode_lower(random_bytes[:], context.temp_allocator),
+		timestamp = time.to_unix_nanoseconds(time.now()) / 1_000_000,
+	}
+	doc.params.server_port = port
+	doc_json, ok := vault.wire_encode(doc, context.temp_allocator)
+	if !ok {
+		fmt.println(`{"ok":false,"message":"could not encode the set-port seal"}`)
+		os.exit(1)
+	}
+	return ctl_seal_or_exit(doc_json, keyring)
+}
+
+// ctl_shell_bridge_id_from_response reads session.bridge_id from a shell show
+// answer, through one or two envelope levels. Temp.
+ctl_shell_bridge_id_from_response :: proc(response: string) -> string {
+	Session :: struct {
+		session: struct {
+			bridge_id: string,
+		},
+	}
+	envelope: struct {
+		session: struct {
+			bridge_id: string,
+		},
+		data: struct {
+			session: struct {
+				bridge_id: string,
+			},
+			data: Session,
+		},
+	}
+	if !vault.wire_decode(response, &envelope) do return ""
+	id := envelope.data.data.session.bridge_id
+	if id == "" do id = envelope.data.session.bridge_id
+	if id == "" do id = envelope.session.bridge_id
+	return strings.clone(id, context.temp_allocator)
 }
 
 // show — GET /api/v1/shells/{session_id}
@@ -753,7 +836,7 @@ CTL_SHELL_HELP := [?]string{
 	"        Two live sessions cannot hold the same port on one bridge: the",
 	"        second is refused, naming the session that holds it.",
 	"        --bridge defaults to your own bridge; --chain to your chain.",
-	"  set-port <session_id> --port <n> | --clear",
+	"  set-port <session_id> --port <n> | --clear [--bridge <bridge_id>]",
 	"        Declare (or clear) the port of a session that is ALREADY running,",
 	"        for when you open a terminal and only then start a server in it.",
 	"        Takes effect immediately, on both access paths, with no restart.",

@@ -4,7 +4,7 @@ import { announcePaneVaultLocked } from '../../utils/vaultLockedError';
 import { encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { encryptShellStreamPayload } from '../../components/shells/useShellStream';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
-import { fetchBridgeBootId, randomHex } from '../sealedOp';
+import { fetchBridgeBootId, randomHex, sealBridgeOp } from '../sealedOp';
 
 // Hub shell sessions are user terminals (`shell`) and dev previews (`server`).
 // Agent runs (`ham-ctl shell run`) are Bridge-owned agent_run records with no Hub
@@ -454,13 +454,20 @@ export const shellsApi = heimdallApi.injectEndpoints({
     // XM-9: declare (or clear, with server_port 0) the port of a session that is
     // already running. Invalidates the same tags restartShell does, because the
     // reachability of the row changes with it and both views read server_port.
-    setShellPort: build.mutation<ShellSession, { sessionId: string; server_port: number }>({
-      queryFn: async ({ sessionId, server_port }) => {
+    // The bridge takes the port only from a seal made on this device (F1).
+    setShellPort: build.mutation<ShellSession, { sessionId: string; server_port: number; bridgeId?: string }>({
+      queryFn: async ({ sessionId, server_port, bridgeId }) => {
         try {
+          let bridge = bridgeId || '';
+          if (!bridge) {
+            const shown: any = await cookieJsonFetch(`/shells/${encodeURIComponent(sessionId)}`);
+            bridge = String((shown?.session ?? shown)?.bridge_id || '');
+          }
+          const sealed_op = await sealBridgeOp(bridge, 'shell_set_port', sessionId, { server_port });
           const data = await cookieMutation(
             `/shells/${encodeURIComponent(sessionId)}/port`,
             'POST',
-            { server_port },
+            { server_port, sealed_op },
           );
           const session: ShellSession = data?.session ?? data;
           return { data: session };

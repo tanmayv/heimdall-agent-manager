@@ -420,7 +420,7 @@ shell_session_set_port_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		return respond_error(domain.domain_error(.Validation_Failed, "server_port is required (1-65535, or 0 to clear)"), req.request_id)
 	}
 
-	session, ok2, err := shell_session_svc.shell_session_set_port(h.shell_sessions, auth_ctx, session_id, server_port)
+	session, ok2, err := shell_session_svc.shell_session_set_port(h.shell_sessions, auth_ctx, session_id, server_port, request_sealed_op(req))
 	if !ok2 do return respond_error(err, req.request_id)
 
 	b := strings.builder_make()

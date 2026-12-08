@@ -63,6 +63,9 @@ Bridge_Config :: struct {
 	// [bridge].fs_extra_roots: further directories (TOML string array) the bridge's
 	// file manager may use as a project root besides fs_root and agent run dirs.
 	fs_extra_roots: []string,
+	// [bridge].lsp_allowed_commands: language-server executables (basenames, TOML
+	// string array) lsp_start may run besides the built-in allowlist.
+	lsp_allowed_commands: []string,
 	// Default byte chunk size for paginated fs_read_file reads (default: 16_000).
 	// Configurable per bridge via [bridge].fs_read_page_bytes or --fs-read-page-bytes.
 	fs_read_page_bytes: int,
@@ -431,6 +434,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		cfg.fs_root = parse_string(value)
 	case "fs_extra_roots":
 		cfg.fs_extra_roots = parse_string_array(value)
+	case "lsp_allowed_commands":
+		cfg.lsp_allowed_commands = parse_string_array(value)
 	case "fs_read_page_bytes":
 		if n, ok := strconv.parse_int(value); ok do cfg.fs_read_page_bytes = int(n)
 	case "pty_host_runtime":

@@ -69,7 +69,8 @@ bridge_fs_extra_roots: [dynamic]string
 
 bridge_fs_set_extra_roots :: proc(extra_roots: []string) {
 	for r in bridge_fs_extra_roots do delete(r)
-	clear(&bridge_fs_extra_roots)
+	delete(bridge_fs_extra_roots)
+	bridge_fs_extra_roots = nil
 	for raw in extra_roots {
 		trimmed := strings.trim_space(raw)
 		if trimmed == "" do continue

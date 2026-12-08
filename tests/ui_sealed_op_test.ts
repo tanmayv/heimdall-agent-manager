@@ -9,6 +9,7 @@ const { sealPermissionDecision } = await import('../src/ui/api/endpoints/extensi
 const { saveBridgeBrowserConfig } = await import('../src/ui/components/browser/browserApi.ts');
 const { setActiveVaultKey, decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
 const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
+const { sealLspStart, lspWorkingDir } = await import('../src/ui/lsp/lspSeal.ts');
 
 const BOOT = '0a1b2c3d4e5f60718293a4b5c6d7e8f9';
 
@@ -110,5 +111,48 @@ test('git panel writes are sealed for the repo root with the values they act on'
       assert.equal(doc.session_id, root);
       assert.deepEqual(doc.params, params);
     }
+  });
+});
+
+test('lsp start seals the server the Hub resolves, bound to the bridge', async () => {
+  await unlocked(async (key) => {
+    const calls = serve({
+      'GET /bridges/brg_1/public-key': { unseal_boot_id: BOOT },
+      'GET /bridges/brg_1/lsp-servers/resolve?language=go&path=%2Fw%2Fp%2Fmain.go': {
+        config: { cmd: 'gopls', args: 'serve', root_markers: 'go.mod', dir_prefix: '' },
+      },
+    });
+    const sealed = await sealLspStart({ bridgeId: 'brg_1', language: 'go', filePath: '/w/p/main.go', rootPath: '/w/p' });
+    const doc = JSON.parse(await decryptVaultText(sealed, key));
+    assert.equal(doc.kind, 'lsp_start');
+    assert.equal(doc.bridge_id, 'brg_1');
+    assert.equal(doc.session_id, 'brg_1');
+    assert.deepEqual(doc.params, { cmd: 'gopls', args: 'serve', cwd: '/w/p', file_path: '/w/p/main.go', root_markers: 'go.mod' });
+    assert.ok(calls.some((c) => c.path.startsWith('/bridges/brg_1/lsp-servers/resolve')));
+  });
+  await assert.rejects(sealLspStart({ bridgeId: 'brg_1', language: 'go', filePath: '/w/x.go', rootPath: '' }, async () => ({ cmd: 'gopls', args: '', root_markers: '', dir_prefix: '' })), /Unlock this device/);
+  assert.equal(lspWorkingDir({ dir_prefix: '/srv' }, '/w/a.go', '/w'), '/srv');
+  assert.equal(lspWorkingDir({ dir_prefix: '' }, '/w/a.go', ''), '/w');
+});
+
+test('setting a shell port seals the port for that session', async () => {
+  await unlocked(async (key) => {
+    const { shellsApi } = await import('../src/ui/api/endpoints/shells.ts');
+    const calls = serve({
+      'GET /bridges/brg_1/public-key': { unseal_boot_id: BOOT },
+      'GET /shells/sh_1': { session: { session_id: 'sh_1', bridge_id: 'brg_1' } },
+      'POST /shells/sh_1/port': { session: { session_id: 'sh_1', server_port: 8080 } },
+    });
+    const { configureStore } = await import('@reduxjs/toolkit');
+    const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+    const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer }, middleware: (g) => g().concat(heimdallApi.middleware) });
+    const out: any = await store.dispatch(shellsApi.endpoints.setShellPort.initiate({ sessionId: 'sh_1', server_port: 8080 }));
+    assert.ok(!out.error, JSON.stringify(out.error));
+    const post = calls.find((c) => c.method === 'POST')!;
+    assert.equal(post.body.server_port, 8080);
+    const doc = JSON.parse(await decryptVaultText(post.body.sealed_op, key));
+    assert.equal(doc.kind, 'shell_set_port');
+    assert.equal(doc.session_id, 'sh_1');
+    assert.deepEqual(doc.params, { server_port: 8080 });
   });
 });

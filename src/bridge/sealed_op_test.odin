@@ -221,10 +221,18 @@ sealed_fs_root :: proc(t: ^testing.T, tag: string) -> string {
 	if strings.trim_space(base) == "" do base = "/tmp"
 	base = strings.trim_right(base, "/")
 	if resolved, err := os.get_absolute_path(base, context.temp_allocator); err == nil do base = resolved
-	bridge_fs_root = strings.clone(base)
+	// A process-wide pin shared with other tests, so it outlives this test on purpose.
+	if bridge_fs_root != base do bridge_fs_root = strings.clone(base, runtime.heap_allocator())
 	root := fmt.tprintf("%s/ham_sealed_fs_%s_%s", base, tag, sealed_test_nonce()[:8])
 	testing.expect(t, os.make_directory_all(root) == nil, "made test root")
-	real := bridge_fs_canonicalize_existing(root)
+	return sealed_canon(root)
+}
+
+// sealed_canon is bridge_fs_canonicalize_existing in the temp allocator.
+@(private = "file")
+sealed_canon :: proc(path: string) -> string {
+	real := bridge_fs_canonicalize_existing(path)
+	defer delete(real)
 	return strings.clone(real, context.temp_allocator)
 }
 
@@ -312,7 +320,7 @@ test_sealed_op_fs_roots_outside_the_allowed_roots_are_refused :: proc(t: ^testin
 	outside := fmt.tprintf("%s/.cache/heimdall-tests/sealed_outside_%s", home, sealed_test_nonce()[:8])
 	testing.expect(t, os.make_directory_all(outside) == nil, "made outside dir")
 	defer os.remove_all(outside)
-	outside_real := strings.clone(bridge_fs_canonicalize_existing(outside), context.temp_allocator)
+	outside_real := sealed_canon(outside)
 
 	_, allowed := bridge_fs_effective_root(outside)
 	testing.expect(t, !allowed, "a directory outside every allowed root is not a root")
@@ -361,7 +369,7 @@ test_sealed_op_vcs_mutations_need_a_seal_and_use_its_values :: proc(t: ^testing.
 	vcs_save_test_pin_tmp_root()
 	repo := vcs_test_make_marker_repo("sealed-op", ".git")
 	defer vcs_test_rm(repo)
-	root := strings.clone(bridge_fs_canonicalize_existing(repo), context.temp_allocator)
+	root := sealed_canon(repo)
 
 	// Unsealed: every write is refused before git runs.
 	for type in ([]string{"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "vcs_save_file"}) {
@@ -385,3 +393,69 @@ test_sealed_op_vcs_mutations_need_a_seal_and_use_its_values :: proc(t: ^testing.
 	reply = sealed_vcs_run(t, "vcs_upload", fmt.tprintf(`{{"type":"vcs_upload","command_id":"%s","root":"/etc","sealed_op":%q}}`, sealed_test_nonce(), sealed_test_seal(sealed_test_doc("vcs_upload", "/etc", `{}`))))
 	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "outside the allowed root"), "a repo outside the allowed roots is refused, got %q", reply)
 }
+
+// F1: shell_set_port takes its port only from a seal bound to the session, and a
+// port the bridge itself listens on is refused at set_port and at tunnel_open.
+@(test)
+test_sealed_op_shell_set_port_needs_a_seal_and_refuses_bridge_ports :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+
+	data_dir := fmt.tprintf("/tmp/ham-sealed-port-%d", os.get_pid())
+	_ = os.make_directory(data_dir)
+	defer vcs_test_rm(data_dir)
+	prev_data_dir, prev_local_port := bridge_config.data_dir, bridge_config.local_endpoint_port
+	bridge_config.data_dir = data_dir
+	bridge_config.local_endpoint_port = 45917
+	defer { bridge_config.data_dir = prev_data_dir; bridge_config.local_endpoint_port = prev_local_port }
+
+	SID :: "sh_sealed_port"
+	{
+		rec := bridge_shell_session_clone(Bridge_Shell_Session{session_id = SID, shell_id = SID, kind = .Server, status = .Running, server_port = 3000}, bridge_shell_session_map_allocator(&bridge_shell_session_map))
+		bridge_shell_session_register(&bridge_shell_session_map, &rec)
+	}
+	defer {
+		heap := bridge_shell_session_map_allocator(&bridge_shell_session_map)
+		sync.mutex_lock(&bridge_shell_session_map.mu)
+		_, gone := delete_key(&bridge_shell_session_map.sessions, SID)
+		sync.mutex_unlock(&bridge_shell_session_map.mu)
+		bridge_shell_session_free_fields(gone, heap)
+	}
+	port_of :: proc() -> int {
+		s, _ := bridge_shell_session_scalars(&bridge_shell_session_map, SID)
+		return s.server_port
+	}
+
+	reply := sealed_run_handler(t, bridge_hub_handle_shell_set_port, `{"type":"shell_set_port","session_id":"sh_sealed_port","command_id":"p1","server_port":22}`)
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "must be sealed"), "an unsealed set_port is refused, got %q", reply)
+	testing.expect_value(t, port_of(), 3000)
+
+	other := sealed_test_seal(sealed_test_doc("shell_set_port", "sh_other", `{"server_port":8080}`))
+	reply = sealed_run_handler(t, bridge_hub_handle_shell_set_port, fmt.tprintf(`{{"type":"shell_set_port","session_id":%q,"command_id":"p2","server_port":8080,"sealed_op":%q}}`, SID, other))
+	testing.expectf(t, strings.contains(reply, `"ok":false`), "a seal for another session is refused, got %q", reply)
+	testing.expect_value(t, port_of(), 3000)
+
+	owned := sealed_test_seal(sealed_test_doc("shell_set_port", SID, `{"server_port":45917}`))
+	reply = sealed_run_handler(t, bridge_hub_handle_shell_set_port, fmt.tprintf(`{{"type":"shell_set_port","session_id":%q,"command_id":"p3","server_port":45917,"sealed_op":%q}}`, SID, owned))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "bridge_owned_port"), "a bridge-owned port is refused even sealed, got %q", reply)
+	testing.expect_value(t, port_of(), 3000)
+
+	good := sealed_test_seal(sealed_test_doc("shell_set_port", SID, `{"server_port":8080}`))
+	reply = sealed_run_handler(t, bridge_hub_handle_shell_set_port, fmt.tprintf(`{{"type":"shell_set_port","session_id":%q,"command_id":"p4","server_port":22,"sealed_op":%q}}`, SID, good))
+	testing.expectf(t, strings.contains(reply, `"ok":true`), "a sealed set_port succeeds, got %q", reply)
+	testing.expect_value(t, port_of(), 8080) // from the seal, not the cleartext 22
+
+	// A session record already holding a bridge-owned port (declared at start) is
+	// never dialled.
+	if updated, ok := bridge_shell_session_set_server_port(&bridge_shell_session_map, SID, 45917); ok {
+		bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, updated)
+	}
+	reply = sealed_run_handler(t, bridge_hub_handle_tunnel_open, fmt.tprintf(`{{"type":"tunnel_open","stream_id":"st_sealed","session_id":%q}}`, SID))
+	testing.expectf(t, strings.contains(reply, "bridge_owned_port"), "tunnel_open refuses a bridge-owned port, got %q", reply)
+
+	testing.expect(t, bridge_port_is_bridge_owned(45917))
+	testing.expect(t, !bridge_port_is_bridge_owned(0))
+}
+

@@ -682,23 +682,48 @@ bridge_lsp_find_root_dir :: proc(file_path, cwd, root_markers: string, allocator
 
 // ---- lsp_start: spawn server process ----------------------------------------
 
+// Built-in language-server executables lsp_start may run. [bridge].lsp_allowed_commands
+// adds more; anything else is refused even when sealed.
+BRIDGE_LSP_BUILTIN_COMMANDS :: [?]string{
+	"typescript-language-server", "vtsls", "deno", "gopls", "rust-analyzer",
+	"pyright-langserver", "basedpyright-langserver", "pylsp", "jedi-language-server",
+	"ruff", "clangd", "ccls", "ols", "zls", "lua-language-server", "bash-language-server",
+	"yaml-language-server", "vscode-json-language-server", "vscode-css-language-server",
+	"vscode-html-language-server", "vscode-eslint-language-server", "jdtls",
+	"kotlin-language-server", "solargraph", "ruby-lsp", "intelephense", "elixir-ls",
+	"haskell-language-server-wrapper", "ocamllsp", "metals", "sourcekit-lsp",
+	"csharp-ls", "omnisharp", "dart", "taplo", "marksman", "nil", "nixd",
+	"terraform-ls", "svelteserver", "vue-language-server", "tailwindcss-language-server",
+	"dockerfile-language-server-nodejs", "docker-langserver", "texlab", "julia",
+}
+
+// bridge_lsp_command_allowed reports whether cmd's basename is a known language
+// server: built in, or listed in [bridge].lsp_allowed_commands.
+bridge_lsp_command_allowed :: proc(cmd: string, extra: []string) -> bool {
+	trimmed := strings.trim_space(cmd)
+	if trimmed == "" do return false
+	base := filepath.base(trimmed)
+	if base == "" || base == "." || base == "/" do return false
+	builtin := BRIDGE_LSP_BUILTIN_COMMANDS
+	for name in builtin do if base == name do return true
+	for name in extra do if strings.trim_space(name) != "" && base == filepath.base(strings.trim_space(name)) do return true
+	return false
+}
+
+// lsp_start spawns a process, so it runs only what the user's unlocked device
+// sealed (kind lsp_start, bound to this bridge): cmd, args, cwd, file_path and
+// root_markers come from the seal, never from the cleartext frame. The sealed
+// cmd must also be an allowlisted language server.
 bridge_lsp_handle_start :: proc(conn: ^ws.Connection, text: string) {
 	command_id   := extract_json_string(text, "command_id",    "")
 	session_id   := extract_json_string(text, "session_id",    "")
 	language     := extract_json_string(text, "language",      "")
-	cmd_str      := extract_json_string(text, "cmd",           "")
-	args_str     := extract_json_string(text, "args",          "")
-	cwd          := extract_json_string(text, "cwd",           "")
 	owner_uid    := extract_json_string(text, "owner_user_id", "")
-	root_markers := extract_json_string(text, "root_markers",  "")
-	file_path    := extract_json_string(text, "file_path",     "")
 	// extract_json_string returns a heap string per call (json_unescape,
 	// main.odin:732). This loop is NOT arena-covered, so every one is freed
 	// here; the session keeps its own lsp_heap clones.
 	defer {
-		delete(command_id);   delete(session_id); delete(language)
-		delete(cmd_str);      delete(args_str);   delete(cwd)
-		delete(owner_uid);    delete(root_markers); delete(file_path)
+		delete(command_id); delete(session_id); delete(language); delete(owner_uid)
 	}
 
 	send_result :: proc(conn: ^ws.Connection, session_id, command_id: string, ok: bool, err_msg: string, root_path: string = "") {
@@ -728,8 +753,22 @@ bridge_lsp_handle_start :: proc(conn: ^ws.Connection, text: string) {
 		send_result(conn, session_id, command_id, false, "missing session_id")
 		return
 	}
+	params, _, seal_err := bridge_sealed_op_from_frame(text, "lsp_start", bridge_config.daemon_id)
+	if seal_err != "" {
+		send_result(conn, session_id, command_id, false, seal_err)
+		return
+	}
+	cmd_str, _      := sealed_text(params, "cmd")
+	args_str, _     := sealed_text(params, "args")
+	cwd, _          := sealed_text(params, "cwd")
+	root_markers, _ := sealed_text(params, "root_markers")
+	file_path, _    := sealed_text(params, "file_path")
 	if strings.trim_space(cmd_str) == "" {
 		send_result(conn, session_id, command_id, false, "missing cmd")
+		return
+	}
+	if !bridge_lsp_command_allowed(cmd_str, bridge_config.lsp_allowed_commands) {
+		send_result(conn, session_id, command_id, false, "language server is not on the allowlist")
 		return
 	}
 	// Registering over a live id would orphan that process and leak its clones.

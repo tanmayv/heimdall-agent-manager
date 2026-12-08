@@ -338,11 +338,7 @@ test_lsp_dying_server_reports_error :: proc(t: ^testing.T) {
 	defer { os.remove(script); delete(script) }
 
 	session_id := "lsp_test_dying"
-	start := fmt.tprintf(
-		`{{"type":"lsp_start","session_id":"%s","cmd":"/bin/sh","args":"%s"}}`,
-		session_id, script,
-	)
-	bridge_lsp_handle_start(nil, start)
+	lsp_test_sealed_start(session_id, script)
 
 	frame, got := await_lsp_error(session_id)
 	if !testing.expect(t, got, "dying: no lsp_error frame arrived before the deadline") do return
@@ -390,11 +386,7 @@ test_lsp_garbage_stdout_live_child_does_not_hang :: proc(t: ^testing.T) {
 	defer { os.remove(script); delete(script) }
 
 	session_id := "lsp_test_garbage"
-	start := fmt.tprintf(
-		`{{"type":"lsp_start","session_id":"%s","cmd":"/bin/sh","args":"%s"}}`,
-		session_id, script,
-	)
-	bridge_lsp_handle_start(nil, start)
+	lsp_test_sealed_start(session_id, script)
 
 	frame, got := await_lsp_error(session_id)
 	testing.expect(t, got,
@@ -437,11 +429,7 @@ test_lsp_stop_all_terminates_and_frees :: proc(t: ^testing.T) {
 	defer { os.remove(script); delete(script) }
 
 	session_id := "lsp_test_stopall"
-	start := fmt.tprintf(
-		`{{"type":"lsp_start","session_id":"%s","cmd":"/bin/sh","args":"%s"}}`,
-		session_id, script,
-	)
-	bridge_lsp_handle_start(nil, start)
+	lsp_test_sealed_start(session_id, script)
 
 	_, present := bridge_lsp_session_status(session_id)
 	if !testing.expect(t, present, "stop_all: session must be registered before teardown") do return
@@ -457,6 +445,96 @@ test_lsp_stop_all_terminates_and_frees :: proc(t: ^testing.T) {
 	// other spawn tests run concurrently on it — deleting everything here stole
 	// their frames and made their assertions fail intermittently.
 	drain_frames_for(session_id)
+}
+
+// lsp_test_sealed_start starts "/bin/sh <script>" the way the browser does: sealed by
+// the vault key and bound to this bridge, with "sh" on the bridge-local allowlist.
+lsp_test_sealed_start :: proc(session_id, script: string, cmd := "/bin/sh") {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	prev := bridge_config.lsp_allowed_commands
+	allowed := []string{"sh"}
+	bridge_config.lsp_allowed_commands = allowed
+	defer bridge_config.lsp_allowed_commands = prev
+	params := fmt.tprintf(`{{"cmd":%q,"args":%q,"cwd":"","root_markers":"","file_path":""}}`, cmd, script)
+	sealed := sealed_test_seal(sealed_test_doc("lsp_start", SEALED_TEST_BRIDGE, params))
+	bridge_lsp_handle_start(nil, fmt.tprintf(`{{"type":"lsp_start","session_id":%q,"sealed_op":%q}}`, session_id, sealed))
+}
+
+@(test)
+test_lsp_command_allowlist :: proc(t: ^testing.T) {
+	testing.expect(t, bridge_lsp_command_allowed("gopls", nil))
+	testing.expect(t, bridge_lsp_command_allowed("/usr/local/bin/rust-analyzer", nil))
+	testing.expect(t, !bridge_lsp_command_allowed("/bin/sh", nil), "a shell is not a language server")
+	testing.expect(t, !bridge_lsp_command_allowed("", nil))
+	testing.expect(t, !bridge_lsp_command_allowed("/usr/bin/gopls-evil", nil))
+	testing.expect(t, bridge_lsp_command_allowed("/opt/ls/my-ls", []string{"my-ls"}), "the bridge-local allowlist extends the built-in one")
+}
+
+// F1: lsp_start spawns a process, so it needs a seal from the user's device, takes
+// cmd/args from that seal only, and runs only an allowlisted server.
+@(test)
+test_lsp_start_needs_a_seal_and_an_allowlisted_command :: proc(t: ^testing.T) {
+	sync.mutex_lock(&lsp_spawn_test_mu)
+	defer sync.mutex_unlock(&lsp_spawn_test_mu)
+	defer free_all(context.temp_allocator)
+	bridge_lsp_init_once()
+
+	script, wrote := write_test_script("sealcheck", "exec sleep 600\n")
+	if !testing.expect(t, wrote, "sealcheck: could not write test script") do return
+	defer { os.remove(script); delete(script) }
+
+	{
+		// Unsealed, with a cleartext cmd: refused even though "sh" is allowlisted.
+		sync.mutex_lock(&bridge_test_config_mutex)
+		f := sealed_test_open()
+		prev := bridge_config.lsp_allowed_commands
+		allowed := []string{"sh"}
+		bridge_config.lsp_allowed_commands = allowed
+		bridge_lsp_handle_start(nil, fmt.tprintf(`{{"type":"lsp_start","session_id":"lsp_test_unsealed","cmd":"/bin/sh","args":%q}}`, script))
+		bridge_config.lsp_allowed_commands = prev
+		sealed_test_close(&f)
+		sync.mutex_unlock(&bridge_test_config_mutex)
+		testing.expect(t, !bridge_lsp_session_exists("lsp_test_unsealed"), "an unsealed lsp_start must not spawn")
+	}
+	{
+		// Sealed, but the sealed cmd is not a language server.
+		sync.mutex_lock(&bridge_test_config_mutex)
+		f := sealed_test_open()
+		params := fmt.tprintf(`{{"cmd":"/bin/sh","args":%q,"cwd":"","root_markers":"","file_path":""}}`, script)
+		sealed := sealed_test_seal(sealed_test_doc("lsp_start", SEALED_TEST_BRIDGE, params))
+		bridge_lsp_handle_start(nil, fmt.tprintf(`{{"type":"lsp_start","session_id":"lsp_test_not_allowed","cmd":"gopls","sealed_op":%q}}`, sealed))
+		sealed_test_close(&f)
+		sync.mutex_unlock(&bridge_test_config_mutex)
+		testing.expect(t, !bridge_lsp_session_exists("lsp_test_not_allowed"), "a sealed cmd off the allowlist must not spawn, whatever the cleartext says")
+	}
+	{
+		// Sealed for another bridge.
+		sync.mutex_lock(&bridge_test_config_mutex)
+		f := sealed_test_open()
+		allowed := []string{"sh"}
+		prev := bridge_config.lsp_allowed_commands
+		bridge_config.lsp_allowed_commands = allowed
+		params := fmt.tprintf(`{{"cmd":"/bin/sh","args":%q,"cwd":"","root_markers":"","file_path":""}}`, script)
+		sealed := sealed_test_seal(sealed_test_doc("lsp_start", "brg_other", params, bridge_id = "brg_other"))
+		bridge_lsp_handle_start(nil, fmt.tprintf(`{{"type":"lsp_start","session_id":"lsp_test_other_bridge","sealed_op":%q}}`, sealed))
+		bridge_config.lsp_allowed_commands = prev
+		sealed_test_close(&f)
+		sync.mutex_unlock(&bridge_test_config_mutex)
+		testing.expect(t, !bridge_lsp_session_exists("lsp_test_other_bridge"), "a seal for another bridge must not spawn")
+	}
+
+	// Sealed and allowlisted: runs.
+	lsp_test_sealed_start("lsp_test_sealed_ok", script)
+	ok := bridge_lsp_session_exists("lsp_test_sealed_ok")
+	testing.expect(t, ok, "a sealed allowlisted lsp_start spawns")
+	if ok {
+		bridge_lsp_handle_stop(nil, `{"session_id":"lsp_test_sealed_ok"}`)
+		testing.expect(t, await_session_removed("lsp_test_sealed_ok"))
+	}
+	drain_frames_for("lsp_test_sealed_ok")
 }
 
 // --- root marker detection (REQ-LSP-ROOT-MARKERS-1) --------------------------
