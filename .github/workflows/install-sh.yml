@@ -13,6 +13,10 @@ on:
       - 'src/bridge/enroll_*.odin'
       - 'src/bridge/uninstall_cmd.odin'
       - 'src/lib/bridgesvc/**'
+      - 'scripts/unix/**'
+      - 'scripts/ci/build-unix-binaries.sh'
+      - 'scripts/ci/install-nats-server.sh'
+      - 'ci/pins.json'
       - '.github/workflows/install-sh.yml'
   pull_request:
     paths:
@@ -27,6 +31,10 @@ on:
       - 'src/bridge/enroll_*.odin'
       - 'src/bridge/uninstall_cmd.odin'
       - 'src/lib/bridgesvc/**'
+      - 'scripts/unix/**'
+      - 'scripts/ci/build-unix-binaries.sh'
+      - 'scripts/ci/install-nats-server.sh'
+      - 'ci/pins.json'
       - '.github/workflows/install-sh.yml'
   workflow_dispatch:
 permissions:
@@ -75,10 +83,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
+      - name: Cache the static libraries
+        uses: actions/cache@v4
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          path: native-libs
+          key: native-libs-${{ runner.os == 'Linux' && format('linux-{0}', runner.arch == 'ARM64' && 'arm64' || 'amd64') || format('{0}-host-{1}', runner.os, runner.arch) }}-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -120,16 +129,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nats="$(nix build --inputs-from . nixpkgs#nats-server --print-out-paths --no-link)"
-          hub="$(nix build .#ham-hub --print-out-paths --no-link)"
-          bridge="$(nix build .#release-ham-bridge --print-out-paths --no-link)"
-          pty="$(nix build .#release-ham-pty-host --print-out-paths --no-link)"
+          scripts/ci/install-nats-server.sh
+          # Static musl builds (Alpine) on Linux, as released; native on macOS.
           bin="$RUNNER_TEMP/installer-bin"
-          mkdir -p "$bin"
-          cp "$bridge/bin/ham-bridge" "$pty/bin/ham-pty-host" "$bin/"
+          scripts/ci/build-unix-binaries.sh "$bin" ham-hub ham-bridge ham-pty-host
           {
-            echo "HEIMDALL_E2E_NATS_BIN=$nats/bin/nats-server"
-            echo "HEIMDALL_E2E_HUB_BIN=$hub/bin/ham-hub"
+            echo "HEIMDALL_E2E_HUB_BIN=$bin/ham-hub"
             echo "HEIMDALL_E2E_BRIDGE_BIN=$bin/ham-bridge"
           } >> "$GITHUB_ENV"
       - name: Installer scenarios (hermetic tests + real install.sh)

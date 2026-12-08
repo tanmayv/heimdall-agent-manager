@@ -7,7 +7,10 @@
 #   - OpenSSL and nats.c in nix/nats-windows-pin.json, and sqlite in
 #     ci/pins.json, equal what the flake links (nixpkgs at flake.lock's rev:
 #     pkgs.openssl, pkgs.libnats-c, pkgs.sqlite). libcurl and zlib need no
-#     check: the flake itself reads nix/libcurl-pin.json.
+#     check: the flake itself reads nix/libcurl-pin.json;
+#   - the e2e/release tools in ci/pins.json: rust (pkgs.rustc, tools/pty_host),
+#     nats_server (pkgs.nats-server) and llama_cpp (nix/ham-embedding.nix's
+#     llamaSource rev).
 #
 #   scripts/ci/check-pins.sh               check this checkout (needs network)
 #   scripts/ci/check-pins.sh --self-test   check the comparison logic offline
@@ -101,5 +104,14 @@ compare nats.c "$(pin "$root/nix/nats-windows-pin.json" 'd["nats"]["version"]')"
 	"$(get by-name/li/libnats-c/package.nix | nix_version)" "nixpkgs libnats-c"
 compare sqlite "$(pin "$root/ci/pins.json" 'd["sqlite"]["version"]')" \
 	"$(get development/libraries/sqlite/default.nix | nix_version)" "nixpkgs sqlite"
+
+# --- Tools: Rust, nats-server, llama.cpp ------------------------------------
+rust_attr=$(sed -nE 's/^  rust = rust_([0-9_]+);.*/\1/p' "$t/all.nix" | head -n 1)
+compare Rust "$(pin "$root/ci/pins.json" 'd["rust"]["version"]')" \
+	"$(get "development/compilers/rust/$rust_attr.nix" | sed -nE 's/^[[:space:]]*rustcVersion = "([^"]+)";.*/\1/p' | head -n 1)" "nixpkgs rust_$rust_attr"
+compare nats-server "$(pin "$root/ci/pins.json" 'd["nats_server"]["version"]')" \
+	"$(get by-name/na/nats-server/package.nix | nix_version)" "nixpkgs nats-server"
+compare llama.cpp "$(pin "$root/ci/pins.json" 'd["llama_cpp"]["rev"]')" \
+	"$(sed -nE 's/^[[:space:]]*rev = "([0-9a-f]{40})";.*/\1/p' "$root/nix/ham-embedding.nix" | head -n 1)" "nix/ham-embedding.nix"
 
 exit "$failed"

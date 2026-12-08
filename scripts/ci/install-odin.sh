@@ -6,8 +6,8 @@
 #   scripts/ci/install-odin.sh [install-dir]
 #
 # install-dir defaults to $RUNNER_TEMP/odin (or ~/.cache/heimdall-ci/odin).
-# Under GitHub Actions the directory is appended to $GITHUB_PATH; otherwise
-# the script prints it so a caller can put it on PATH.
+# The directory is printed last, so a caller can put it on PATH; under GitHub
+# Actions it is also appended to $GITHUB_PATH.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -61,6 +61,5 @@ fi
 "$dest/odin" version
 if [[ -n "${GITHUB_PATH:-}" ]]; then
 	echo "$dest" >> "$GITHUB_PATH"
-else
-	echo "$dest"
 fi
+echo "$dest"

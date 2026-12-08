@@ -12,6 +12,7 @@ on:
       - 'scripts/ci/**'
       - 'scripts/unix/**'
       - 'nix/nats-windows-pin.json'
+      - 'nix/ham-embedding.nix'
       - '.github/workflows/*.yml'
       - '.github/workflows/ci-pins.yml'
   pull_request:
@@ -22,6 +23,7 @@ on:
       - 'scripts/ci/**'
       - 'scripts/unix/**'
       - 'nix/nats-windows-pin.json'
+      - 'nix/ham-embedding.nix'
       - '.github/workflows/*.yml'
       - '.github/workflows/ci-pins.yml'
   workflow_dispatch:
@@ -37,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - name: shellcheck
-        run: shellcheck scripts/ci/check-pins.sh scripts/ci/install-odin.sh scripts/unix/build-native-libs.sh
+        run: shellcheck scripts/ci/*.sh scripts/unix/*.sh scripts/supervisor/e2e.sh
       - name: Self-test
         run: scripts/ci/check-pins.sh --self-test
       - name: Odin pin matches the flake
