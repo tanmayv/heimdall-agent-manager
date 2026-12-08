@@ -1,7 +1,8 @@
 # Bridge telemetry
 
 Telemetry is off by default, including for existing accounts. It is one
-switch per account (`GET`/`PUT /api/v1/me/telemetry-default`) that applies to
+switch per account, shown as **Settings → Telemetry → Bridge telemetry**
+(`GET`/`PUT /api/v1/me/telemetry-default`), that applies to
 every bridge of that account; there is no per-bridge override. The Hub sends
 the switch in `bridge_ready` and pushes `set_telemetry` to every connected
 bridge when it changes. Switching off requires `confirm_delete` and deletes

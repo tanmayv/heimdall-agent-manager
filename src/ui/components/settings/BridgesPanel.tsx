@@ -7,12 +7,10 @@ import {
   useRenameBridgeMutation,
   useRevokeBridgeMutation,
   useUninstallBridgeMutation,
-  useUpdateBridgeTelemetryMutation,
 } from '../../api/endpoints/bridgeSupport';
-import { useFetchTelemetryDefaultEnabledQuery } from '../../api/endpoints/settings';
 import { desktopCapabilities } from '../../bridge/desktopBridge';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
-import { Alert, Button, FormField, Icon, Input, PageShell, Select, StatusPill, Text } from '@ui';
+import { Alert, Button, Icon, Input, PageShell, StatusPill, Text } from '@ui';
 import type { Tone } from '@ui';
 import ProviderIcon from '../providers/ProviderIcon';
 import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
@@ -87,8 +85,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
   const [renameBridge] = useRenameBridgeMutation();
   const [uninstallBridge] = useUninstallBridgeMutation();
   const [revokeBridge] = useRevokeBridgeMutation();
-  const [updateBridgeTelemetry] = useUpdateBridgeTelemetryMutation();
-  const globalTelemetry = useFetchTelemetryDefaultEnabledQuery().data?.enabled === true;
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -127,16 +123,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
       open('');
     } catch (err: any) {
       setActionError(String(err?.error || err?.message || 'Could not remove the bridge'));
-    }
-  }
-
-  async function setTelemetry(id: string, telemetry: 'inherit' | 'enabled' | 'disabled') {
-    const willBeOff = telemetry === 'disabled' || (telemetry === 'inherit' && !globalTelemetry);
-    if (willBeOff && !window.confirm('Turn off telemetry and delete stored metrics for this bridge?')) return;
-    try {
-      await updateBridgeTelemetry({ bridgeId: id, telemetry_enabled: telemetry }).unwrap();
-    } catch (err: any) {
-      setActionError(String(err?.message || 'Failed to update bridge telemetry preference'));
     }
   }
 
@@ -192,7 +178,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
     const id = idOf(bridge);
     const online = bridgeOnline(bridge);
     const local = id === localBridgeId;
-    const telemetry = (bridge.telemetry_enabled || 'inherit') as 'inherit' | 'enabled' | 'disabled';
     const facts = [
       [bridge.machine_os || bridge.os, bridge.machine_arch || bridge.arch].filter(Boolean).join(' · '),
       bridge.target ? `target ${bridge.target}` : '',
@@ -222,13 +207,6 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
             {bridge.update_warning ? <Text role="caption" tone="warning">{bridge.update_warning}</Text> : null}
             {bridge.update_fallback_reason ? <Text role="caption" tone="muted">Release lookup: {bridge.update_fallback_reason}</Text> : null}
             <BridgeAutoUpdateToggle bridgeId={id} online={online} />
-            <FormField label="Telemetry">
-              <Select aria-label="Telemetry" data-debug-id={`settings-bridge-telemetry-${id}`} value={telemetry} onChange={(value) => void setTelemetry(id, value as typeof telemetry)}>
-                <option value="inherit">Same as account ({globalTelemetry ? 'on' : 'off'})</option>
-                <option value="enabled">On</option>
-                <option value="disabled">Off</option>
-              </Select>
-            </FormField>
             <BridgeBrowserSettings bridgeId={id} bridge={bridge} online={online} />
             <BridgeRecentErrorsCard bridgeId={id} />
             <Text role="caption" tone="muted">Bridge {id} · {formatBridgeVersion(bridge) || 'unknown version'}</Text>

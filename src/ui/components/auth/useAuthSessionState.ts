@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { AuthAccounts, AuthState, AuthUserIdentity } from './AuthUserContext';
 import { addAccountHref, fetchAuthSessions, postLogoutAccount, postSwitchAccount, type AuthSessionAccount, type LogoutAccountOptions } from '../../auth/oidcSession';
 import { apiUrl } from '../../api/cookieFetch';
-import { analytics } from '../../analytics/analytics';
+import { stopAnalytics } from '../../analytics/analytics';
 import { bootDeviceVault, stopDeviceVault } from '../../services/deviceVault';
 import { setMcpWorkerEnabled } from '../../services/mcpWorker';
 import { setExpectedUserId } from '../../utils/expectedUser';
@@ -92,13 +92,13 @@ export function useAuthSessionState({ dispatch, bootstrapAuth, clearPriorUserCli
     const id = userId(next.user);
     if (id && previousId && id !== previousId) {
       clearPriorUserClientState(dispatch, id);
-      analytics.reset();
+      // The next user must have opted in themselves; useAnalyticsConsent restarts if so.
+      stopAnalytics();
       window.location.hash = resolveSwitchedUserRoute(id, window.location.hash);
     }
     if (id) {
       writeLastSeenUserId(id);
       lastSeenUserRef.current = id;
-      analytics.identify(id);
       boot(id);
     }
     setAuth(next);
@@ -246,7 +246,7 @@ export function useAuthSessionState({ dispatch, bootstrapAuth, clearPriorUserCli
         stopDeviceVault(dispatch);
         removeAppOwnedClientStorage();
         clearPriorUserClientState(dispatch, '');
-        analytics.reset();
+        stopAnalytics();
         setAccounts([]);
         setAuth({ status: 'unauthenticated', user: null, error: '' });
         window.location.assign(result.logoutUrl || '/');

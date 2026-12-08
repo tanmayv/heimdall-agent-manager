@@ -7,7 +7,39 @@ share one PostHog project:
 | Client | Code | Gated by |
 | --- | --- | --- |
 | Marketing site (`www.ninjy.ai`, `homelab/sites/heimdall/` in `nix-homelab-config`) | `posthog-js` snippet + shared `assets/analytics.js` | the key constant in that file (empty = off) |
-| App: web (`web.ninjy.ai`) and Electron desktop | [`src/ui/analytics/`](../src/ui/analytics) | the runtime config `/posthog-config.json` (no key = off) |
+| App: web (`web.ninjy.ai`) and Electron desktop | [`src/ui/analytics/`](../src/ui/analytics) | the user's opt-in (below), then the runtime config `/posthog-config.json` (no key = off) |
+
+## Opt-in (app)
+
+Product analytics in the app is **off by default** and only runs after the signed-in user turns
+it on in **Settings → Telemetry → Product analytics**. That page is the only place to change it
+(it also holds the account's bridge telemetry switch, see
+[`bridge-telemetry.md`](bridge-telemetry.md)).
+
+| Where the choice lives | Meaning |
+| --- | --- |
+| Per user, on the Hub | the user's `product_analytics` flag in the per-user flag store (`PUT /api/v1/me/experiments/product_analytics`, `{"enabled": true\|false}`; absent = off). It is not shown on the Experimental page. |
+| Per install, desktop only | the local flag `ninjy-analytics.consent.install` in that install's storage. The desktop app sends only when **both** the user flag and this flag are on. Switching on in the desktop app sets both; switching off clears both. |
+
+So opting in on the web never makes a desktop install send, and a desktop install connected to a
+self-hosted Hub sends nothing unless the user opted in on that install.
+
+**Until consent is on** (before sign-in, while the flag is loading, if it fails to load, or when
+it is off) the app does nothing for analytics: no request for `/posthog-config.json`, no
+`posthog-js` download, no request to `/ingest` or any PostHog host, and no PostHog key in
+`localStorage`, `sessionStorage` or cookies. The gate is
+[`useAnalyticsConsent`](../src/ui/analytics/useAnalyticsConsent.ts), mounted by the `AuthGate`
+in `AppShell.tsx` for a signed-in user; consent rules are in
+[`consent.ts`](../src/ui/analytics/consent.ts).
+
+**Turning it off** (or signing out, or switching to another account) calls `Analytics.stop()`:
+posthog-js `reset()` and `opt_out_capturing()` (with `opt_out_persistence_by_default`, which
+disables and wipes its persistence), drops queued calls, and then removes every `ph_*` /
+`__ph_*` / `*_posthog` key from local and session storage and expires `ph_*` cookies. The app
+also clears such keys whenever consent is off, which removes ids left by versions that started
+PostHog at boot. Turning it back on in the same page re-enables the loaded client with
+`opt_in_capturing` (no `$opt_in` event) and a new anonymous id. The local once-per-user
+milestone flags (`ninjy-analytics.once.*`) are kept so milestones are not sent twice.
 
 There is no autocapture, no session recording, no surveys/heatmaps, and no automatic
 pageviews in the app. Every event is listed below; nothing else is sent.
@@ -58,8 +90,8 @@ All app events carry two super-properties:
 
 | Event | Fired when (source of truth) | Properties | Frequency |
 | --- | --- | --- | --- |
-| `app_opened` | the app boots (`src/ui/main.tsx`) | none | once per browser session |
-| `app_login` | `/api/v1/me` answers authenticated and the user is identified (`AuthGate` in `AppShell.tsx`) | none | once per user |
+| `app_opened` | analytics starts after opt-in for a signed-in user (`useAnalyticsConsent`) | none | once per browser session |
+| `app_login` | the opted-in user is identified (`useAnalyticsConsent`, mounted by `AuthGate` in `AppShell.tsx`) | none | once per user |
 | `bridge_connected` | the cached `listBridges` rows first contain an online bridge (`runtime_connected` or status `online`/`connected`), whether from a fetch or a WebSocket patch | `bridge_count`, `online_count` | once per user |
 | `provider_configured` | a `listBridgeProviders` answer first contains a provider that is enabled, present and active | `provider` (type slug, e.g. `claude`), `provider_count` | once per user |
 | `first_chain_created` | a `createTaskChain` mutation succeeds, or the user WebSocket reports a chain `created` (e.g. made by an agent for the user) | `chain_kind` (only from the mutation) | once per user |
@@ -78,12 +110,12 @@ change them.
 
 ## Identity
 
-- After sign-in the app calls `identify(<hub user id>)` with **no person properties**: no
-  email, name or display name.
-- `reset()` runs on sign-out, before identifying a different user on an in-page account switch,
-  and when the signed-in user differs from the last user seen on this device (a switch across
-  page loads, alongside `clearPriorUserClientState`).
-- Events before sign-in (`app_opened`) are anonymous and merge into the person on identify.
+- Once the signed-in user has opted in, the app calls `identify(<hub user id>)` with **no person
+  properties**: no email, name or display name.
+- Sign-out, an account switch and opting out all call `stop()` (see Opt-in), which resets the
+  identity and clears the stored ids; the next user is identified only if they opted in
+  themselves, so two people never merge.
+- Nothing is sent before sign-in.
 
 ## Privacy rules
 
@@ -98,8 +130,8 @@ change them.
   experiments; `disable_external_dependency_loading` stops posthog-js from fetching remote
   scripts.
 - `person_profiles: 'identified_only'`: no person profiles for anonymous visitors.
-- Self-hosted and dev builds have no key, so posthog-js is not in their bundle and nothing is
-  sent (see below).
+- Nothing runs without the user's opt-in (see Opt-in). Even with opt-in, a keyless deployment
+  (self-hosted web UI, dev) never loads posthog-js and sends nothing (see below).
 
 ## Configuration (app)
 
@@ -130,8 +162,8 @@ repository.
   missing/empty key means analytics stays off. Nothing is thrown, shown or logged by the app
   (the browser still lists the failed request in devtools). `posthog-js` is never imported and
   no request goes to the ingest host.
-- **Startup:** `main.tsx` calls `analytics.start()`, which reads the config and then imports the
-  lazy `posthog-js` chunk only when a key is present. `identify`/`reset`/`track` calls made while
+- **Startup:** nothing at boot. After opt-in, `useAnalyticsConsent` calls `analytics.start()`,
+  which reads the config and then imports the lazy `posthog-js` chunk only when a key is present. `identify`/`reset`/`track` calls made while
   the config is loading are replayed in order once a key is found, and dropped when none is.
 - **Source of the key (hosted):** the sops secret
   `secrets/trusted/ai/posthog.yaml` → `posthog_project_key` in `nix-homelab-config`. The
@@ -143,7 +175,7 @@ repository.
   To rotate the key, update the sops secret and redeploy; no app rebuild is needed.
 - **Self-hosting:** serve your own `/posthog-config.json` at the UI origin to enable analytics,
   or serve nothing to keep it off. Electron reads the hosted config even when it points at a
-  self-hosted UI.
+  self-hosted UI, but only after the user opted in on that install.
 
 ### Build-time variables (dev override)
 
@@ -156,7 +188,7 @@ repository.
 `ui_host` is always `https://us.posthog.com`.
 
 - **Bundle:** `posthog-js` is always built as a separate lazy chunk. It is downloaded and run only
-  after a key is resolved; calls made before it loads are queued in order. If it fails to load
+  after opt-in and a resolved key; calls made before it loads are queued in order. If it fails to load
   (ad blocker, offline), events are dropped.
 - **Ingest proxy:** `/ingest` on `web.ninjy.ai` reverse-proxies to PostHog
   (`us.i.posthog.com`, and `us-assets.i.posthog.com` for `/ingest/static`), so events are
