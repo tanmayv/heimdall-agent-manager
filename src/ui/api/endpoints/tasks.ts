@@ -9,6 +9,7 @@ import { decryptChainRecord, decryptChainList, decryptChainMembers } from '../..
 import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../utils/vaultTasks';
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
+import { sealForSaveFromState } from '../../utils/vaultSaveSeal';
 import { deliveryDetailsPath, deliveryPagePath, type DeliveryDetails, type DeliveryDetailsRequest, type TicketActionInput, type TicketActionResult, type ChainDelivery, type DeliveryOverview, type DeliveryRollup, type TaskDelivery } from '../workDelivery';
 import { taskCancelBody } from '../taskCancel';
 import type { TaskBriefWire, TaskLeaseWire, TaskListSummaryWire, TaskWire } from '../taskWire';
@@ -1101,16 +1102,11 @@ export const tasksApi = heimdallApi.injectEndpoints({
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
           const activeKey = getActiveVaultKey();
 
-          let encTitle = title;
-          let encDesc = description;
-          if (isUnlocked && activeKey) {
-            if (encTitle !== undefined && !isVaultArmored(encTitle)) {
-              encTitle = await encryptVaultText(encTitle, activeKey);
-            }
-            if (encDesc !== undefined && !isVaultArmored(encDesc)) {
-              encDesc = await encryptVaultText(encDesc, activeKey);
-            }
-          }
+          // F6: title and description become agent instructions; never sent in plain
+          // text while this account's vault is locked.
+          const sealed = await sealForSaveFromState(state, { title, description });
+          const encTitle = sealed.title;
+          const encDesc = sealed.description;
 
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
           const body: any = {};
@@ -1480,16 +1476,10 @@ export const tasksApi = heimdallApi.injectEndpoints({
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
           const activeKey = getActiveVaultKey();
 
-          let encTitle = title;
-          let encDesc = description || '';
-          if (isUnlocked && activeKey) {
-            if (encTitle && !isVaultArmored(encTitle)) {
-              encTitle = await encryptVaultText(encTitle, activeKey);
-            }
-            if (encDesc && !isVaultArmored(encDesc)) {
-              encDesc = await encryptVaultText(encDesc, activeKey);
-            }
-          }
+          // F6: refuse a plain-text create while this account's vault is locked.
+          const sealed = await sealForSaveFromState(state, { title, description: description || '' });
+          const encTitle = sealed.title ?? title;
+          const encDesc = sealed.description ?? '';
 
           // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
           // REQ-TB-5: bridge_id is only sent when a concrete bridge is chosen —
