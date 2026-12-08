@@ -154,7 +154,7 @@ test('Token usage widget DOM: providers, totals, estimate, sparkline, selectors 
     const supplied = (state: Parameters<typeof tokenUsageFixture>[0]) => ({ status: 'ready' as const, data: tokenUsageFromWire(tokenUsageFixture(state, NOW), 1, labels) });
     await render(React.createElement(TokenUsageWidget, { resource: supplied('opted-out'), now: NOW }));
     assert.match(get('home-widget-token-usage').textContent!, /Telemetry is off for every bridge/);
-    assert.equal(get('home-token-usage-settings-link').getAttribute('href'), '#/settings/bridges');
+    assert.equal(get('home-token-usage-settings-link').getAttribute('href'), '#/settings/telemetry');
     await render(React.createElement(TokenUsageWidget, { resource: supplied('quiet'), now: NOW }));
     assert.match(get('home-token-usage-empty').textContent!, /No token usage yet in the last 24 hours/);
     await render(React.createElement(TokenUsageWidget, { resource: supplied('empty'), now: NOW }));

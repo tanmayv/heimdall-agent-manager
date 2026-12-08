@@ -1,6 +1,11 @@
 // Product analytics (PostHog) for the Ninjy app — web (web.ninjy.ai) and Electron.
 // Taxonomy, privacy rules and env vars: docs/analytics.md.
 //
+// REQ-TEL: analytics is opt-in. Nothing here runs until analyticsConsent.ts (mounted after
+// sign-in) sees the user's consent (and, on desktop, this install's) and calls start(); until
+// then posthog-config.json is not fetched, posthog-js is not loaded and nothing is stored.
+// Opting out calls stop(): opt_out_capturing, reset, and every PostHog key is cleared.
+//
 // REQ-PH-3: everything here is a no-op unless a PostHog key is found at runtime. The key
 // comes from /posthog-config.json (runtimeConfig.ts), which the hosted deployment renders
 // from sops; VITE_POSTHOG_KEY is only a dev override. Without a key (self-hosted, dev, a
@@ -14,6 +19,7 @@
 
 import { desktopCapabilities } from '../bridge/desktopBridge';
 import { loadRuntimeConfig, type PosthogRuntimeConfig } from './runtimeConfig';
+import { clearPosthogStorage } from './consent';
 
 export type AnalyticsPlatform = 'web' | 'electron';
 
@@ -35,6 +41,8 @@ export interface AnalyticsClient {
   capture(event: string, props?: Record<string, unknown>, options?: Record<string, unknown>): unknown;
   identify(distinctId: string): void;
   reset(): void;
+  opt_out_capturing?(): void;
+  opt_in_capturing?(options?: Record<string, unknown>): void;
 }
 
 export interface AnalyticsConfig {
@@ -136,6 +144,11 @@ export function posthogInitOptions(config: AnalyticsConfig): Record<string, unkn
     // Only the bundled library runs: no remote scripts pulled through the proxy.
     disable_external_dependency_loading: true,
     person_profiles: 'identified_only',
+    // Opted out until Analytics.init opts in, so a cleared consent record (stop() removes
+    // every PostHog key) never reads as consent; opting out also disables and wipes
+    // posthog-js persistence (device id, distinct id).
+    opt_out_capturing_by_default: true,
+    opt_out_persistence_by_default: true,
     before_send: redactCapturedUrls,
   };
 }
@@ -195,6 +208,10 @@ export class Analytics {
   private local: StorageLike | null = null;
   private session: StorageLike | null = null;
   private now: () => Date = () => new Date();
+  // Bumped by stop(): a start or client load begun before it must not switch analytics back on.
+  private generation = 0;
+  // The client already initialised in this page (restarts after stop() only opt back in).
+  private initialisedClient: AnalyticsClient | null = null;
 
   /** True once started with a key, and while the runtime config is still loading. */
   get enabled(): boolean { return this.config !== null || this.starting; }
@@ -212,8 +229,10 @@ export class Analytics {
     const { loadConfig = (p: AnalyticsPlatform) => loadRuntimeConfig({ platform: p }), ...rest } = options;
     let runtime: PosthogRuntimeConfig | null = null;
     if (!resolveAnalyticsConfig(options.env, platform)) {
+      const generation = this.generation;
       this.starting = true;
       try { runtime = await loadConfig(platform); } catch { runtime = null; }
+      if (generation !== this.generation) return false; // stopped while the config loaded
       this.starting = false;
     }
     const replay = this.deferred;
@@ -239,8 +258,13 @@ export class Analytics {
     this.local = options.localStorage !== undefined ? options.localStorage : defaultStorage('localStorage');
     this.session = options.sessionStorage !== undefined ? options.sessionStorage : defaultStorage('sessionStorage');
     if (options.now) this.now = options.now;
+    const generation = this.generation;
     void options.loadClient().then((client) => {
-      client.init(config.key, posthogInitOptions(config));
+      if (generation !== this.generation) return;
+      // posthog-js is a page singleton: init once, then opt in (also after a stop()).
+      if (this.initialisedClient !== client) client.init(config.key, posthogInitOptions(config));
+      client.opt_in_capturing?.({ captureEventName: false });
+      this.initialisedClient = client;
       client.register({ platform: config.platform, app_version: config.appVersion });
       this.client = client;
       const queued = this.pending;
@@ -248,7 +272,7 @@ export class Analytics {
       for (const call of queued) call(client);
     }).catch(() => {
       // Blocked or failed to load (ad blocker, offline): analytics is best-effort.
-      this.pending = [];
+      if (generation === this.generation) this.pending = [];
     });
     // REQ-PH-3: no router, so one `app_opened` per browser session instead of pageviews.
     if (!readFlag(this.session, SESSION_OPENED_KEY)) {
@@ -313,6 +337,35 @@ export class Analytics {
     this.userId = '';
     this.withClient((client) => { client.reset(); });
   }
+
+  /**
+   * Opt-out (REQ-TEL): stops capture, drops the identity and in-flight work, and clears every
+   * stored PostHog id. Safe to call when analytics never started. `clearStorage` removes the
+   * PostHog keys/cookies (consent.ts clearPosthogStorage in the app).
+   */
+  stop(clearStorage?: () => void): void {
+    this.generation += 1;
+    const client = this.client;
+    this.config = null;
+    this.client = null;
+    this.starting = false;
+    this.pending = [];
+    this.deferred = [];
+    this.userId = '';
+    this.sent.clear();
+    if (client) {
+      // reset() first (it re-mints ids while persistence is on), then opt out, which with
+      // opt_out_persistence_by_default disables and wipes persistence.
+      try { client.reset(); } catch { /* best effort */ }
+      try { client.opt_out_capturing?.(); } catch { /* best effort */ }
+    }
+    try { clearStorage?.(); } catch { /* best effort */ }
+  }
 }
 
 export const analytics = new Analytics();
+
+/** Opt-out: stop capture, drop the identity and clear every stored PostHog id. */
+export function stopAnalytics(target: Analytics = analytics): void {
+  target.stop(() => clearPosthogStorage());
+}

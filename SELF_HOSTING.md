@@ -875,9 +875,9 @@ curl -s http://127.0.0.1:9464/metrics | head
   per heartbeat on the bridge host, no inbound connection. The hub size-caps,
   clamps and rate-limits (5 s) what it accepts and maps providers onto its
   catalog (`claude|codex|copilot|antigravity|gemini|other`).
-  **`telemetry_enabled` now governs both** the local Telegraf exporter and
-  these heartbeat stats: `disabled` turns them off (the hub says so in
-  `bridge_ready` and on `set_telemetry`), `inherit`/`enabled` keep them on.
+  **The account's Bridge telemetry switch governs both** the local Telegraf
+  exporter and these heartbeat stats. It is off by default; the hub sends it
+  in `bridge_ready` and on `set_telemetry`.
   Bridges older than this release simply send no `stats`.
 
 **Full stack on the NixOS hub host** (Prometheus 15 d / 8 GB, node_exporter,
@@ -921,8 +921,8 @@ output — so there is nothing to scrub; the hub renders the human sentence from
 a `count`, and flushes ≤ 10 entries / ≤ 4 KiB per frame after each
 `bridge_ready` (so the reason for the *previous* disconnect arrives on
 reconnect). Shipping follows the same switch as the heartbeat stats
-(`telemetry_enabled = disabled` turns it off on both ends; the local stderr line
-is always printed).
+(the account's Bridge telemetry switch, off by default, gates it on both ends;
+the local stderr line is always printed).
 
 On the hub, every event is:
 

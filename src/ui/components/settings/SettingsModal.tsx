@@ -19,6 +19,7 @@ import TemplatesPanel from './TemplatesPanel';
 import BotsPanel from './BotsPanel';
 import { BOTS_EXPERIMENT_KEY, resolveExperimentFlag } from './experimentFlags';
 import AccountPanel from './AccountPanel';
+import TelemetryPanel from './TelemetryPanel';
 import { normalizeSettingsTab } from '../../utils/settingsRouting';
 
 export interface SettingsCategory {
@@ -47,6 +48,12 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Notifications',
     title: 'Notifications',
     description: 'Configure desktop notifications, push alerts, and sound preferences.',
+  },
+  {
+    id: 'telemetry',
+    label: 'Telemetry',
+    title: 'Telemetry',
+    description: 'What usage data leaves your devices and bridges. Both are off until you turn them on.',
   },
   {
     id: 'voice',
@@ -243,6 +250,8 @@ export function SettingsModal({
         );
       case 'notifications':
         return <NotificationsPanel />;
+      case 'telemetry':
+        return <TelemetryPanel />;
       case 'integrations':
         return <McpConnections />;
       case 'voice':

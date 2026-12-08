@@ -22,9 +22,9 @@ import project_service "odin_test:hub/service/project"
 import user_service "odin_test:hub/service/user"
 import metrics "odin_test:lib/metrics"
 
-// REQ-TEL-1: write_bridge_json serializes telemetry_enabled
+// Bridge telemetry is one account switch: the bridge JSON carries no override.
 @(test)
-test_write_bridge_json_telemetry_fields :: proc(t: ^testing.T) {
+test_write_bridge_json_has_no_telemetry_override :: proc(t: ^testing.T) {
 	bridge := domain.Bridge{
 		bridge_id = "brg_telemetry_test",
 		label = "Worker Alpha",
@@ -35,27 +35,13 @@ test_write_bridge_json_telemetry_fields :: proc(t: ^testing.T) {
 		status = .Online,
 		capabilities_json = "{}",
 	}
-
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
-
 	write_bridge_json(&b, bridge, nil)
 	out := strings.to_string(b)
-	testing.expect(t, strings.contains(out, "\"telemetry_enabled\":\"inherit\""), "default telemetry_enabled is inherit")
-
-	bridge.telemetry_enabled = "enabled"
-	b2 := strings.builder_make()
-	defer strings.builder_destroy(&b2)
-	write_bridge_json(&b2, bridge, nil)
-	out2 := strings.to_string(b2)
-	testing.expect(t, strings.contains(out2, "\"telemetry_enabled\":\"enabled\""), "telemetry_enabled is enabled")
-
-	bridge.telemetry_enabled = "disabled"
-	b3 := strings.builder_make()
-	defer strings.builder_destroy(&b3)
-	write_bridge_json(&b3, bridge, nil)
-	out3 := strings.to_string(b3)
-	testing.expect(t, strings.contains(out3, "\"telemetry_enabled\":\"disabled\""), "telemetry_enabled is disabled")
+	testing.expect(t, !strings.contains(out, "telemetry_enabled"), out)
+	_, parse_err := json.parse_string(out, allocator = context.temp_allocator)
+	testing.expect(t, parse_err == nil, "bridge JSON stays valid without the field")
 }
 
 @(private = "file")
@@ -258,89 +244,34 @@ teardown_telemetry_test_fixture :: proc(f: ^telemetry_handler_fixture) {
 	free(f)
 }
 
-// REQ-TEL-1: PATCH /api/v1/bridges/{id} updates telemetry_enabled and persists in repo
+// PATCH /api/v1/bridges/{id} no longer accepts a per-bridge telemetry override.
 @(test)
-test_patch_bridge_telemetry :: proc(t: ^testing.T) {
+test_patch_bridge_rejects_telemetry_override :: proc(t: ^testing.T) {
 	f := setup_telemetry_test_fixture(t, "patch_tel")
 	defer teardown_telemetry_test_fixture(f)
-
-	// Verify initial value from repository is "inherit"
-	initial_bridge, get_ok, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
-	testing.expect(t, get_ok, "bridge found in repo")
-	testing.expect_value(t, initial_bridge.telemetry_enabled, "inherit")
-
-	// 1. PATCH to "enabled"
-	req_enabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"enabled"}`,
-		request_id = "req_patch_tel_1",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
+	patch := proc(f: ^telemetry_handler_fixture, body: string) -> Response {
+		return rename_bridge_handler(rawptr(&f.bh), Request{
+			method = "PATCH", path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id), body = body,
+			request_id = "req_patch_tel", remote_addr = "127.0.0.1:4444", headers = f.user_headers,
+		})
 	}
-	resp_enabled := rename_bridge_handler(rawptr(&f.bh), req_enabled)
-	testing.expect_value(t, resp_enabled.status, 200)
-	testing.expect(t, strings.contains(resp_enabled.body, "\"telemetry_enabled\":\"enabled\""), "response has enabled")
-
+	for body in ([]string{`{"telemetry_enabled":"enabled"}`, `{"telemetry_enabled":"inherit"}`, `{"label":"x","telemetry_enabled":"disabled"}`}) {
+		resp := patch(f, body)
+		testing.expectf(t, resp.status == 400 && strings.contains(resp.body, "/api/v1/me/telemetry-default"), "%s -> %d %s", body, resp.status, resp.body)
+	}
 	persisted, p_ok, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
-	testing.expect(t, p_ok, "persisted bridge retrieved")
-	testing.expect_value(t, persisted.telemetry_enabled, "enabled")
+	testing.expect(t, p_ok && persisted.label != "x", "a rejected PATCH changes nothing")
+	testing.expect_value(t, patch(f, `{}`).status, 400)
+	renamed := patch(f, `{"label":"Renamed"}`)
+	testing.expect(t, renamed.status == 200 && strings.contains(renamed.body, `"label":"Renamed"`) && !strings.contains(renamed.body, "telemetry_enabled"), renamed.body)
+}
 
-	// 2. PATCH to "disabled"
-	req_disabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"disabled"}`,
-		request_id = "req_patch_tel_2",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_disabled := rename_bridge_handler(rawptr(&f.bh), req_disabled)
-	testing.expect_value(t, resp_disabled.status, 200)
-	testing.expect(t, strings.contains(resp_disabled.body, "\"telemetry_enabled\":\"disabled\""), "response has disabled")
-
-	persisted2, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
-	testing.expect_value(t, persisted2.telemetry_enabled, "disabled")
-
-	// 3. PATCH back to "inherit"
-	req_inherit := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"inherit"}`,
-		request_id = "req_patch_tel_3",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_inherit := rename_bridge_handler(rawptr(&f.bh), req_inherit)
-	testing.expect_value(t, resp_inherit.status, 200)
-	testing.expect(t, strings.contains(resp_inherit.body, "\"telemetry_enabled\":\"inherit\""), "response has inherit")
-
-	persisted3, _, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
-	testing.expect_value(t, persisted3.telemetry_enabled, "inherit")
-
-	// 4. Invalid telemetry_enabled value rejected
-	req_bad := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"random_value"}`,
-		request_id = "req_patch_tel_bad",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_bad := rename_bridge_handler(rawptr(&f.bh), req_bad)
-	testing.expect_value(t, resp_bad.status, 400)
-
-	// 5. Empty PATCH body rejected
-	req_empty := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{}`,
-		request_id = "req_patch_tel_empty",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_empty := rename_bridge_handler(rawptr(&f.bh), req_empty)
-	testing.expect_value(t, resp_empty.status, 400)
+@(private = "file")
+put_telemetry_default :: proc(f: ^telemetry_handler_fixture, body: string) -> Response {
+	return bridge_telemetry_default_handler(&f.bh, Request{
+		method = "PUT", path = "/api/v1/me/telemetry-default", body = body,
+		request_id = "req_tel_default", remote_addr = "127.0.0.1:4444", headers = f.user_headers,
+	})
 }
 
 @(private = "file")
@@ -508,79 +439,82 @@ run_bridge_ws_thread :: proc(data: rawptr) {
 	bridge_ws_upgrade_handler(rawptr(runner.h), runner.req, runner.sock)
 }
 
-// REQ-TEL-HUB-2: PATCH /api/v1/bridges/{id} with telemetry_enabled dispatches set_telemetry frame to online bridge
+// The account switch is pushed as set_telemetry to every live bridge of the
+// owner, never to another owner's bridge; off purges stored metrics.
 @(test)
-test_patch_bridge_telemetry_dispatches_runtime_command :: proc(t: ^testing.T) {
-	f := setup_telemetry_test_fixture(t, "patch_tel_dispatch")
+test_account_telemetry_toggle_dispatches_to_every_live_bridge :: proc(t: ^testing.T) {
+	f := setup_telemetry_test_fixture(t, "tel_toggle_dispatch")
 	defer teardown_telemetry_test_fixture(f)
-
-	pair, ok := make_telemetry_sock_pair(t)
-	testing.expect(t, ok, "sock pair created")
-	defer close_telemetry_sock_pair(&pair)
-
-	project_service.bridge_runtime_registry_mark_live(&f.registry, f.bridge_id, false, "")
-	project_service.bridge_runtime_registry_set_command_socket(&f.registry, f.bridge_id, pair.hub)
-
-	// 1. PATCH to "enabled"
-	req_enabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"enabled"}`,
-		request_id = "req_patch_dispatch_1",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
+	second, second_ok, _ := bridge_service.enroll_bridge_from_device_grant(&f.br_svc, bridge_service.Device_Enroll_Input{
+		owner_user_id = f.owner_user_id, bridge_public_key = "04ccdd",
+		bridge_key_fingerprint = "eeee ffff 0000 1111", machine_hostname = "second-box",
+	})
+	testing.expect(t, second_ok, "second bridge enrolled")
+	stranger, stranger_ok, _ := bridge_service.enroll_bridge_from_device_grant(&f.br_svc, bridge_service.Device_Enroll_Input{
+		owner_user_id = "usr_someone_else", bridge_public_key = "04eeff",
+		bridge_key_fingerprint = "2222 3333 4444 5555", machine_hostname = "foreign-box",
+	})
+	testing.expect(t, stranger_ok, "foreign bridge enrolled")
+	ids := [3]string{f.bridge_id, second.bridge.bridge_id, stranger.bridge.bridge_id}
+	pairs: [3]Telemetry_Sock_Pair
+	for id, i in ids {
+		ok: bool
+		pairs[i], ok = make_telemetry_sock_pair(t)
+		if !testing.expect(t, ok, "sock pair created") do return
+		project_service.bridge_runtime_registry_mark_live(&f.registry, id, false, "")
+		project_service.bridge_runtime_registry_set_command_socket(&f.registry, id, pairs[i].hub)
 	}
-	resp_enabled := rename_bridge_handler(rawptr(&f.bh), req_enabled)
-	testing.expect_value(t, resp_enabled.status, 200)
-
-	frame1, f1_ok := read_server_ws_frame(pair.client)
-	testing.expect(t, f1_ok, "received frame on client socket")
-	testing.expect(t, strings.contains(frame1, `"type":"set_telemetry"`), "frame type is set_telemetry")
-	testing.expect(t, strings.contains(frame1, `"enabled":true`), "enabled is true")
-	testing.expect(t, strings.contains(frame1, `"command_id":"cmd_tel_`), "command_id has prefix cmd_tel_")
-	delete(frame1)
-
-	// 2. PATCH to "disabled"
-	req_disabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"disabled"}`,
-		request_id = "req_patch_dispatch_2",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
+	defer for &pair in pairs do close_telemetry_sock_pair(&pair)
+	cached := proc(f: ^telemetry_handler_fixture, id: string) -> bool {
+		c := project_service.bridge_runtime_connection_acquire(&f.registry, id)
+		if c == nil do return false
+		defer project_service.bridge_runtime_connection_release(&f.registry, c)
+		return sync.atomic_load(&c.telemetry_enabled)
 	}
-	resp_disabled := rename_bridge_handler(rawptr(&f.bh), req_disabled)
-	testing.expect_value(t, resp_disabled.status, 200)
+	// A fresh connection is off before any switch is read.
+	for id in ids do testing.expectf(t, !cached(f, id), "%s starts off", id)
 
-	frame2, f2_ok := read_server_ws_frame(pair.client)
-	testing.expect(t, f2_ok, "received frame on client socket")
-	testing.expect(t, strings.contains(frame2, `"type":"set_telemetry"`), "frame type is set_telemetry")
-	testing.expect(t, strings.contains(frame2, `"enabled":false`), "enabled is false")
-	testing.expect(t, strings.contains(frame2, `"command_id":"cmd_tel_`), "command_id has prefix cmd_tel_")
-	delete(frame2)
+	resp := put_telemetry_default(f, `{"enabled":true}`)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"enabled":true`), resp.body)
+	for i in 0 ..< 2 {
+		frame, ok := read_server_ws_frame(pairs[i].client)
+		testing.expectf(t, ok && strings.contains(frame, `"type":"set_telemetry"`) && strings.contains(frame, `"enabled":true`) && strings.contains(frame, `"command_id":"cmd_tel_`), "bridge %d on: %s", i, frame)
+		delete(frame)
+		testing.expect(t, cached(f, ids[i]), "owner bridge cached on")
+	}
+	_, foreign_frame := read_server_ws_frame(pairs[2].client, 100 * time.Millisecond)
+	testing.expect(t, !foreign_frame && !cached(f, ids[2]), "another owner's bridge is untouched")
+
+	// Store one window while on, then confirm it is purged by turning off.
+	rows :: `[{"metric":"recall.query_count","count":1,"sum":1,"min":1,"max":1}]`
+	testing.expect(t, f.bh.telemetry.ingest(f.bh.telemetry.ctx, f.bridge_id, 0, rows), "on: window stored")
+	stored, _ := f.bh.telemetry.recall(f.bh.telemetry.ctx, f.owner_user_id, f.bridge_id, 0)
+	testing.expect_value(t, len(stored), 1)
+
+	testing.expect(t, put_telemetry_default(f, `{"enabled":false}`).status >= 400, "off needs confirm_delete")
+	resp = put_telemetry_default(f, `{"enabled":false,"confirm_delete":true}`)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"enabled":false`), resp.body)
+	for i in 0 ..< 2 {
+		frame, ok := read_server_ws_frame(pairs[i].client)
+		testing.expectf(t, ok && strings.contains(frame, `"type":"set_telemetry"`) && strings.contains(frame, `"enabled":false`), "bridge %d off: %s", i, frame)
+		delete(frame)
+		testing.expect(t, !cached(f, ids[i]), "owner bridge cached off")
+	}
+	testing.expect(t, !f.bh.telemetry.ingest(f.bh.telemetry.ctx, f.bridge_id, contracts.BRIDGE_TELEMETRY_WINDOW_MS, rows), "off: nothing stored")
+	testing.expect_value(t, put_telemetry_default(f, `{"enabled":true}`).status, 200)
+	purged, _ := f.bh.telemetry.recall(f.bh.telemetry.ctx, f.owner_user_id, f.bridge_id, 0)
+	testing.expect_value(t, len(purged), 0)
 }
 
-// REQ-TEL-HUB-2: PATCH /api/v1/bridges/{id} when bridge is offline does not dispatch frame
+// Toggling with no live bridge only persists the switch.
 @(test)
-test_patch_bridge_telemetry_offline_does_not_dispatch :: proc(t: ^testing.T) {
-	f := setup_telemetry_test_fixture(t, "patch_tel_offline")
+test_account_telemetry_toggle_offline_does_not_dispatch :: proc(t: ^testing.T) {
+	f := setup_telemetry_test_fixture(t, "tel_toggle_offline")
 	defer teardown_telemetry_test_fixture(f)
-
-	// Bridge is NOT live in registry
-	req_enabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"enabled"}`,
-		request_id = "req_patch_offline_1",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp := rename_bridge_handler(rawptr(&f.bh), req_enabled)
-	testing.expect_value(t, resp.status, 200)
-
-	persisted, p_ok, _ := iface.bridge_get_bridge(&f.br_repo, f.bridge_id)
-	testing.expect(t, p_ok, "persisted bridge retrieved")
-	testing.expect_value(t, persisted.telemetry_enabled, "enabled")
+	testing.expect_value(t, put_telemetry_default(f, `{"enabled":true}`).status, 200)
+	enabled, ok := f.bh.telemetry.get_default(f.bh.telemetry.ctx, f.owner_user_id)
+	testing.expect(t, ok && enabled, "switch persisted")
+	testing.expect(t, !project_service.bridge_runtime_registry_has_live(&f.registry, f.bridge_id))
 }
 
 // REQ-TEL-HUB-1: Bridge WebSocket connect dispatches initial set_telemetry frame when enabled
@@ -589,17 +523,8 @@ test_bridge_connect_dispatches_initial_telemetry_when_enabled :: proc(t: ^testin
 	f := setup_telemetry_test_fixture(t, "ws_connect_tel_enabled")
 	defer teardown_telemetry_test_fixture(f)
 
-	// Configure bridge with telemetry_enabled = "enabled" in repo
-	req_enabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"enabled"}`,
-		request_id = "req_setup_tel",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_setup := rename_bridge_handler(rawptr(&f.bh), req_enabled)
-	testing.expect_value(t, resp_setup.status, 200)
+	// The owner's account switch is on.
+	testing.expect_value(t, put_telemetry_default(f, `{"enabled":true}`).status, 200)
 
 	pair, ok := make_telemetry_sock_pair(t)
 	testing.expect(t, ok, "sock pair created")
@@ -648,6 +573,7 @@ test_bridge_connect_dispatches_initial_telemetry_when_enabled :: proc(t: ^testin
 	frame1, f1_ok := ws_frame_stream_next(&stream)
 	testing.expect(t, f1_ok, "received first frame (bridge_ready)")
 	testing.expect(t, strings.contains(frame1, `"type":"bridge_ready"`), "frame 1 is bridge_ready")
+	testing.expect(t, strings.contains(frame1, `"heartbeat_stats":true`), frame1)
 	delete(frame1)
 
 	frame2, f2_ok := ws_frame_stream_next(&stream)
@@ -658,23 +584,13 @@ test_bridge_connect_dispatches_initial_telemetry_when_enabled :: proc(t: ^testin
 	delete(frame2)
 }
 
-// REQ-TEL-HUB-1: Bridge WebSocket connect does not dispatch set_telemetry when disabled
+// REQ-TEL-HUB-1: with no account row (default off) connect sends no set_telemetry
 @(test)
 test_bridge_connect_does_not_dispatch_telemetry_when_disabled :: proc(t: ^testing.T) {
 	f := setup_telemetry_test_fixture(t, "ws_connect_tel_disabled")
 	defer teardown_telemetry_test_fixture(f)
 
-	// Configure bridge with telemetry_enabled = "disabled" in repo
-	req_disabled := Request{
-		method = "PATCH",
-		path = fmt.tprintf("/api/v1/bridges/%s", f.bridge_id),
-		body = `{"telemetry_enabled":"disabled"}`,
-		request_id = "req_setup_tel_dis",
-		remote_addr = "127.0.0.1:4444",
-		headers = f.user_headers,
-	}
-	resp_setup := rename_bridge_handler(rawptr(&f.bh), req_disabled)
-	testing.expect_value(t, resp_setup.status, 200)
+	// No account row: telemetry is off by default.
 
 	pair, ok := make_telemetry_sock_pair(t)
 	testing.expect(t, ok, "sock pair created")
@@ -723,6 +639,7 @@ test_bridge_connect_does_not_dispatch_telemetry_when_disabled :: proc(t: ^testin
 	frame1, f1_ok := ws_frame_stream_next(&stream)
 	testing.expect(t, f1_ok, "received first frame (bridge_ready)")
 	testing.expect(t, strings.contains(frame1, `"type":"bridge_ready"`), "frame 1 is bridge_ready")
+	testing.expect(t, strings.contains(frame1, `"heartbeat_stats":false`), frame1)
 	delete(frame1)
 
 	// No set_telemetry frame should be sent

@@ -198,9 +198,9 @@ telemetry_read_rollups :: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i
 	query :: `
 	  SELECT r.window_start_ms,r.metric,r.provider,r.count,r.sum,r.min,r.max,r.buckets
 	  FROM metric_rollup r JOIN bridges b USING(owner_user_id,bridge_id)
-	  LEFT JOIN telemetry_account_default d USING(owner_user_id)
+	  JOIN telemetry_account_default d USING(owner_user_id)
 	  WHERE r.owner_user_id=?1 AND r.bridge_id=?2 AND r.window_start_ms>=?3 AND r.metric LIKE ?4
-	   AND b.status<>'revoked' AND (b.telemetry_enabled='enabled' OR (b.telemetry_enabled IN ('','inherit') AND d.enabled=1))
+	   AND b.status<>'revoked' AND d.enabled=1
 	  ORDER BY r.window_start_ms,r.metric,r.provider`
 	if sqlite3_prepare_v2(conn.db, query, -1, &stmt, nil) != SQLITE_OK do return nil, false
 	defer sqlite3_finalize(stmt)
