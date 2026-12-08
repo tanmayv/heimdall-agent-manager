@@ -218,6 +218,14 @@ owner_json :: proc(t: ^testing.T) -> string {
 	}
 }
 
+// test_exe is this test binary's path. Not os.args[0]: `odin test` (since
+// dev-2026-09) starts the binary with its bare file name as argv[0].
+test_exe :: proc() -> string {
+	p, err := os.get_executable_path(context.temp_allocator)
+	assert(err == nil, "get_executable_path")
+	return p
+}
+
 // add_tree creates a valid release tree whose supervisor follows `script` (one
 // behaviour per start; the last line repeats).
 add_tree :: proc(t: ^testing.T, f: ^Fixture, version: string, script: ..string) -> string {
@@ -230,7 +238,7 @@ add_tree :: proc(t: ^testing.T, f: ^Fixture, version: string, script: ..string) 
 	testing.expect(t, os.write_entire_file(join_alloc(dir, "release.json"), release) == nil)
 	testing.expect(t, mkdir_all(join_alloc(dir, TREE_BIN_DIR)))
 	exe := join_alloc(dir, TREE_BIN_DIR, SUPERVISOR_EXE)
-	testing.expect(t, os.copy_file(exe, os.args[0]) == nil, "copy test binary")
+	testing.expect(t, os.copy_file(exe, test_exe()) == nil, "copy test binary")
 	when ODIN_OS != .Windows do os.change_mode(exe, os.perm_number(0o755))
 	testing.expect(t, os.write_entire_file(join_alloc(dir, "fake.txt"), strings.join(script, "\n", context.temp_allocator)) == nil)
 	testing.expect(t, os.write_entire_file(join_alloc(dir, ".complete"), "") == nil)
@@ -254,7 +262,7 @@ launch :: proc(t: ^testing.T, f: ^Fixture) -> Launch {
 	append(&full, TEST_ROLE_ENV + "=launcher")
 	logf, lerr := os.create(join_alloc(f.base, "launcher.log"))
 	testing.expect(t, lerr == nil)
-	p, err := os.process_start({command = {os.args[0], "--instance-root", f.data, "--state-root", f.state}, env = full[:], stderr = logf, stdout = logf})
+	p, err := os.process_start({command = {test_exe(), "--instance-root", f.data, "--state-root", f.state}, env = full[:], stderr = logf, stdout = logf})
 	testing.expectf(t, err == nil, "process_start: %v", err)
 	return {process = p, log = logf}
 }
@@ -468,7 +476,7 @@ test_supervisor_executable_missing_falls_back :: proc(t: ^testing.T) {
 	// A root-level supervisor (the pre-T10b flat layout) must not be started:
 	// only releases/<T>/bin/ is a supervisor path (spec §3, §7.1).
 	root_exe := join_alloc(f.data, "releases", B, SUPERVISOR_EXE)
-	testing.expect(t, os.copy_file(root_exe, os.args[0]) == nil, "copy root-level binary")
+	testing.expect(t, os.copy_file(root_exe, test_exe()) == nil, "copy root-level binary")
 	when ODIN_OS != .Windows do os.change_mode(root_exe, os.perm_number(0o755))
 	set_pointer(t, &f, POINTER_CURRENT, B)
 	set_pointer(t, &f, POINTER_PREVIOUS, A)

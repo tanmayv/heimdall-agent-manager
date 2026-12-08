@@ -95,6 +95,8 @@ jobs:
         run: scripts/unix/build-native-libs.sh native-libs
       - name: Install Odin (pinned in ci/pins.json, SHA-256 verified)
         run: scripts/ci/install-odin.sh
+      - name: Keep Homebrew's OpenSSL off the link path
+        run: scripts/ci/unshadow-native-libs.sh
       - name: Link the Odin binaries against them
         run: |
           set -euo pipefail

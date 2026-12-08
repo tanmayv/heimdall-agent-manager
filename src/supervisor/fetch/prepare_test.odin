@@ -38,12 +38,15 @@ fake_get :: proc(user: rawptr, url: string, sink: Sink) -> int {
 	for a in g.assets {
 		if a.url != url do continue
 		if a.status != 200 do return a.status
-		// Deliver in 4 KiB chunks so an aborting sink stops early.
+		// Deliver in 4 KiB chunks so an aborting sink stops early. Only the
+		// bundle counts toward served: the manifest and signature fetched in
+		// the same prepare_release are not bundle bytes.
+		is_bundle := strings.has_suffix(url, BUNDLE_ASSET)
 		rest := a.body
 		for len(rest) > 0 {
 			n := min(len(rest), 4096)
 			if !sink.write(sink.user, rest[:n]) do return 0
-			g.served += i64(n)
+			if is_bundle do g.served += i64(n)
 			rest = rest[n:]
 		}
 		return 200
