@@ -11,11 +11,12 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
+import agent_runtime "odin_test:lib/agent_runtime"
 
 T4_Recovery_Fixture :: struct {
     rpc: T4_Runtime_Test,
     t: ^testing.T,
-    instance, cwd, token, daemon_generation, provider: string,
+    instance, cwd, token, key, daemon_generation, provider: string,
     old_closed: bool,
     lists, closes, spawns, interrupted: int,
 }
@@ -48,8 +49,12 @@ t4_recovery_spawn :: proc(_: string, req: Pty_Host_Spawn_Request) -> (Pty_Host_R
     }
     for pair in req.env {
         if pair[0] == "HEIMDALL_AGENT_TOKEN" do f.token = strings.clone(pair[1], runtime.heap_allocator())
+        if pair[0] == "HEIMDALL_STARTUP_KEY" do f.key = strings.clone(pair[1], runtime.heap_allocator())
     }
-    testing.expect(f.t, f.token != "")
+    // The launch key always fences the child; the token reaches it only where the
+    // bridge cannot identify the calling process (caller_identity.odin).
+    testing.expect(f.t, f.key != "")
+    testing.expect_value(f.t, f.token != "", !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS)
     return {kind = .Spawned, instance = strings.clone(req.instance), generation = strings.clone("new-generation"), pid = 123}, true
 }
 t4_recovery_finished :: proc(_: ^ACP_Runtime, input_id, _: string, error: string) {
@@ -158,7 +163,7 @@ c2_test_reconcile_provider_recovery :: proc(t: ^testing.T, provider: string) {
             delete(launch.agent_instance_id); delete(launch.run_dir); delete(launch.launch_epoch)
             delete(launch.acp_session_id); delete(launch.pipe_generation)
         }
-        delete(f.token); acp_test_delete(&f.rpc.f)
+        delete(f.token, runtime.heap_allocator()); delete(f.key, runtime.heap_allocator()); acp_test_delete(&f.rpc.f)
     }
     intents := make(map[string]ACP_Hub_Intent, allocator = context.temp_allocator)
     intents[f.instance] = {status = "running", epoch = "recovery_epoch", transport = "acp", run_count = 9, provider = provider, profile = provider}
@@ -169,10 +174,14 @@ c2_test_reconcile_provider_recovery :: proc(t: ^testing.T, provider: string) {
     if !testing.expect(t, f.rpc.r != nil) do return
     testing.expect(t, f.rpc.r.d.token_reissued && f.rpc.r.generation == "new-generation")
     _, old_valid := bridge_agent_token_verify(old_token)
-    rec, new_valid := bridge_agent_token_verify(f.token)
+    rec, new_valid := bridge_agent_token_current(f.instance, f.key)
     testing.expect(t, !old_valid && new_valid && rec.run_count == 9 && rec.instance_token == "assertion~recovery_epoch")
     shim, read_err := os.read_entire_file(strings.concatenate({f.cwd, "/bin/ham-ctl"}, context.temp_allocator), context.temp_allocator)
-    testing.expect(t, read_err == nil && strings.contains(string(shim), f.token))
+    when agent_runtime.CALLER_IDENTIFIED_BY_PROCESS {
+        testing.expect(t, read_err == nil && !strings.contains(string(shim), "HEIMDALL_AGENT_TOKEN"), "the rewritten shim carries no token")
+    } else {
+        testing.expect(t, read_err == nil && strings.contains(string(shim), f.token))
+    }
     testing.expect(t, len(f.rpc.r.inbox.completed_inputs) == 1 && f.rpc.r.inbox.completed_inputs[0] == "interrupted-input")
     t4_runtime_reply(t, &f.rpc, 0, `{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"embeddedContext":true}}}`, 1)
     testing.expect(t, f.rpc.r.d.replay_only)

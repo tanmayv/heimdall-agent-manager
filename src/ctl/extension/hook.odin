@@ -152,7 +152,8 @@ relay_permission :: proc(env: Hook_Env, send: Send_Proc, timeout_ms: int, adapte
 }
 
 env_ready :: proc(env: Hook_Env) -> bool {
-	return strings.trim_space(env.endpoint) != "" && strings.trim_space(env.token) != ""
+	// No token on Linux/macOS unix endpoints: the bridge identifies the process.
+	return agent_runtime.agent_credentials_ready(env.endpoint, env.token)
 }
 
 // permission_timeout_clamp is the one relay-timeout rule: unset (<= 0) means

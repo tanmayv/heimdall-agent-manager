@@ -19,16 +19,19 @@ package main
 // names are deliberately NOT shared with the tunnel_* family: the two directions
 // have different lifecycles and overloading the names makes both harder to debug.
 //
-// AUTH: a caller must present a live local agent token in X-Heimdall-Agent-Token
-// (the HEIMDALL_AGENT_TOKEN every launched agent has) and a loopback Host header, so
+// AUTH: a caller must be a live local agent and send a loopback Host header, so
 // neither an arbitrary local process nor a web page reaching the port through DNS
 // rebinding acts with this bridge's owner's authority (bridge_local_http_auth_refusal).
-// The token header is stripped before the request is relayed. Which target sessions a
+// On Linux/macOS the agent is identified from the calling process on the unix socket
+// (caller_identity.odin; TCP is refused there); elsewhere it presents its per-launch
+// token in X-Heimdall-Agent-Token. The token header is stripped before the request is
+// relayed. Which target sessions a
 // caller may reach is still decided hub-side in bridge_proxy_authorise_target.
 // The feature is ENABLED BY DEFAULT (user decision) and disabled by
 // --no-local-proxy / [bridge] local_proxy_enabled=false.
 
 import contracts "odin_test:contracts"
+import agent_runtime "odin_test:lib/agent_runtime"
 import "core:crypto"
 import local_socket "odin_test:lib/local_socket"
 import "base:runtime"
@@ -124,17 +127,23 @@ bridge_local_agent_token_valid :: proc(token: string) -> bool {
 // bridge_local_http_auth_refusal decides whether a local HTTP caller may go on
 // (status 0). The Host check comes first and needs no secret: a browser page that
 // reached the loopback port through a rebound DNS name always sends its own name.
-// `verify` is injectable for tests; extra lets a surface accept one more secret (the
-// telemetry scraper's token).
-bridge_local_http_auth_refusal :: proc(auth: Bridge_Local_Http_Auth, verify: proc(string) -> bool = bridge_local_agent_token_valid, extra := "") -> Bridge_Proxy_Body_Refusal {
+// extra lets a surface accept one more secret (the telemetry scraper's token, which
+// is not an agent). Otherwise the caller must be a live agent: identified from its
+// process on caller's connection where the OS allows it (by_process), else by its
+// per-launch token in the header. `verify` and `by_process` are injectable for tests.
+bridge_local_http_auth_refusal :: proc(auth: Bridge_Local_Http_Auth, verify: proc(string) -> bool = bridge_local_agent_token_valid, extra := "", caller: ^Caller_Conn = nil, by_process := agent_runtime.CALLER_IDENTIFIED_BY_PROCESS) -> Bridge_Proxy_Body_Refusal {
 	if auth.host_count != 1 || !bridge_loopback_host_allowed(auth.host) {
 		return {403, "forbidden_host"}
 	}
+	if extra != "" && auth.token_count == 1 && crypto.compare_constant_time(transmute([]byte)auth.token, transmute([]byte)extra) == 1 {
+		return {}
+	}
+	if by_process {
+		if _, _, ok := caller_identity_authenticate_with(caller, "", true); !ok do return {401, "unidentified_caller"}
+		return {}
+	}
 	if auth.token_count != 1 || auth.token == "" {
 		return {401, "missing_agent_token"}
-	}
-	if extra != "" && crypto.compare_constant_time(transmute([]byte)auth.token, transmute([]byte)extra) == 1 {
-		return {}
 	}
 	if !verify(auth.token) do return {401, "invalid_agent_token"}
 	return {}
@@ -733,7 +742,7 @@ bridge_proxy_recv_unix :: proc(ctx: rawptr, buf: []byte) -> int {
 	return n
 }
 
-bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string) {
+bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string, caller: ^Caller_Conn = nil) {
 	heap := runtime.heap_allocator()
 	ctx := Bridge_Proxy_Tcp_Ctx{sock = client}
 	head, head_ok := bridge_proxy_read_head(head_in, bridge_proxy_recv_tcp, rawptr(&ctx))
@@ -743,7 +752,7 @@ bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string) {
 		net.close(client)
 		return
 	}
-	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head)); refusal.status != 0 {
+	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), caller = caller); refusal.status != 0 {
 		bridge_proxy_refuse_body(.TCP, client, local_socket.INVALID_SOCKET, bridge_proxy_recv_tcp, rawptr(&ctx), refusal.status, refusal.message)
 		net.close(client)
 		return
@@ -779,7 +788,7 @@ bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string) {
 	bridge_proxy_finish_local(proxy_id)
 }
 
-bridge_local_proxy_serve_unix :: proc(client: local_socket.Socket, head_in: string) {
+bridge_local_proxy_serve_unix :: proc(client: local_socket.Socket, head_in: string, caller: ^Caller_Conn = nil) {
 	heap := runtime.heap_allocator()
 	ctx := Bridge_Proxy_Unix_Ctx{fd = client}
 	head, head_ok := bridge_proxy_read_head(head_in, bridge_proxy_recv_unix, rawptr(&ctx))
@@ -789,7 +798,7 @@ bridge_local_proxy_serve_unix :: proc(client: local_socket.Socket, head_in: stri
 		local_socket.close(client)
 		return
 	}
-	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head)); refusal.status != 0 {
+	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), caller = caller); refusal.status != 0 {
 		bridge_proxy_refuse_body(.Unix, net.TCP_Socket(0), client, bridge_proxy_recv_unix, rawptr(&ctx), refusal.status, refusal.message)
 		local_socket.close(client)
 		return

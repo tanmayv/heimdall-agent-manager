@@ -127,7 +127,8 @@ startup_profile_reaches_pty_argv_and_launch_fence :: proc(t: ^testing.T) {
 	defer bridge_pty_host_untrack_instance_provider("startup_profile_spawn")
 	prompt := req.argv[len(req.argv) - 1]
 	// The seeded "Then read AGENTS.md" sentence is replaced by the lease/TASK.md instruction.
-	testing.expect(t, strings.contains(prompt, "lease next") && !strings.contains(prompt, "AGENTS.md") && strings.contains(prompt, "HEIMDALL_AGENT_TOKEN"), "startup/runtime text reaches PTY spawn")
+	testing.expect(t, strings.contains(prompt, "lease next") && !strings.contains(prompt, "AGENTS.md") && strings.contains(prompt, "HEIMDALL_AGENT_INSTANCE_ID"), "startup/runtime text reaches PTY spawn")
+	testing.expect_value(t, strings.contains(prompt, "agent-secret"), !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS)
 	testing.expect(t, !strings.contains(prompt, "start-success"), "expected extension omits startup instruction in actual argv")
 	key := bridge_local_hash_token("agent-secret")
 	saw_key, saw_original_env := false, false

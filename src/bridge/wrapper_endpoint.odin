@@ -171,6 +171,10 @@ bridge_line_reader_pending :: proc(r: ^Bridge_Line_Reader) -> string {
 
 bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 	registered_instance := ""
+	// Caller identity is taken from the connecting process (caller_identity.odin).
+	peer_pid, has_peer := local_socket.peer_pid(client)
+	caller := caller_conn_accept(.Unix, peer_pid, has_peer)
+	defer caller_conn_destroy(&caller)
 	// REQ-XM-4: see bridge_local_endpoint_client_thread — the proxy path takes
 	// ownership of the socket and closes it itself.
 	proxy_owned := false
@@ -195,13 +199,13 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_unix, rawptr(&ctx))
 					if !head_ok do return
 					defer delete(head, runtime.heap_allocator())
-					resp := bridge_telemetry_local_response(head, processes)
+					resp := bridge_telemetry_local_response(head, processes, caller = &caller)
 					defer delete(resp)
 					_ = local_socket.send(client, transmute([]byte)resp)
 					return
 				}
 				if bridge_config.local_proxy_enabled && bridge_proxy_looks_like_http(first_line_str) {
-					bridge_local_proxy_serve_unix(client, bridge_line_reader_pending(&reader))
+					bridge_local_proxy_serve_unix(client, bridge_line_reader_pending(&reader), &caller)
 					proxy_owned = true
 					return
 				}
@@ -213,9 +217,9 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 			if !line_ok do break
 			line := strings.trim_space(raw_line)
 			if line == "" do continue
-			if inst, sub_ok := bridge_local_subscribe_instance(line); sub_ok { registered_instance = inst; bridge_wrapper_push_register_unix(inst, client) }
+			if inst, sub_ok := bridge_local_subscribe_instance(line, &caller); sub_ok { registered_instance = inst; bridge_wrapper_push_register_unix(inst, client) }
 			bridge_local_request_peer, bridge_local_request_peer_set = client, true
-			resp := bridge_local_endpoint_handle_jsonl_line(line)
+			resp := bridge_local_endpoint_handle_jsonl_line(line, &caller)
 			bridge_local_request_peer_set = false
 			defer delete(resp)
 			resp_line := strings.concatenate({resp, "\n"})
@@ -239,6 +243,10 @@ bridge_local_endpoint_accept_loop :: proc(listener: net.TCP_Socket) {
 
 bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 	registered_instance := ""
+	// Loopback TCP has no peer process: agent calls here need a per-launch token,
+	// which only platforms without process identity hand out (caller_identity.odin).
+	caller := caller_conn_accept(.TCP, 0, false)
+	defer caller_conn_destroy(&caller)
 	// REQ-XM-4: once the proxy path takes the socket it owns its lifetime (the
 	// response streams back asynchronously via proxy_data), so this thread must
 	// NOT close it on the way out.
@@ -267,13 +275,13 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_tcp, rawptr(&ctx))
 					if !head_ok do return
 					defer delete(head, runtime.heap_allocator())
-					resp := bridge_telemetry_local_response(head, processes)
+					resp := bridge_telemetry_local_response(head, processes, caller = &caller)
 					defer delete(resp)
 					_, _ = net.send_tcp(client, transmute([]byte)resp)
 					return
 				}
 				if bridge_config.local_proxy_enabled && bridge_proxy_looks_like_http(first_line_str) {
-					bridge_local_proxy_serve_tcp(client, bridge_line_reader_pending(&reader))
+					bridge_local_proxy_serve_tcp(client, bridge_line_reader_pending(&reader), &caller)
 					proxy_owned = true
 					return
 				}
@@ -285,9 +293,9 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 			if !line_ok do break
 			line := strings.trim_space(raw_line)
 			if line == "" do continue
-			if inst, sub_ok := bridge_local_subscribe_instance(line); sub_ok { registered_instance = inst; bridge_wrapper_push_register_tcp(inst, client) }
+			if inst, sub_ok := bridge_local_subscribe_instance(line, &caller); sub_ok { registered_instance = inst; bridge_wrapper_push_register_tcp(inst, client) }
 			bridge_local_request_peer, bridge_local_request_peer_set = local_socket.Socket(client), true
-			resp := bridge_local_endpoint_handle_jsonl_line(line)
+			resp := bridge_local_endpoint_handle_jsonl_line(line, &caller)
 			bridge_local_request_peer_set = false
 			defer delete(resp)
 			resp_line := strings.concatenate({resp, "\n"})
@@ -301,7 +309,9 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 	}
 }
 
-bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
+// caller is the connection's identity state; nil (tests of the control-token
+// paths) identifies no agent.
+bridge_local_endpoint_handle_jsonl_line :: proc(line: string, caller: ^Caller_Conn = nil) -> string {
 	started := time.tick_now()
 	// The four request fields are owned here and freed on return: every handler answers
 	// synchronously and builds its response in a fresh buffer. (They used to leak on every
@@ -321,8 +331,8 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
 	if strings.has_prefix(method, "supervisor.") do return bridge_supervisor_control_handle(request_id, method, token)
 	// The desktop app's browser relay: its own control token (browser_desktop.odin).
 	if strings.has_prefix(method, "desktop.") do return bridge_desktop_control_handle(request_id, method, token, params)
-	rec, ok := bridge_agent_token_verify(token)
-	if !ok do return bridge_local_response_error(request_id, "unauthenticated", "local agent token is invalid or rotated")
+	rec, _, ok := caller_identity_authenticate(caller, token)
+	if !ok do return bridge_local_response_error(request_id, "unauthenticated", "caller is not a current Heimdall agent (not in a live agent's process tree, or the local agent token is invalid or rotated)")
 	if !bridge_local_method_allowed(method, rec.role) do return bridge_local_response_error(request_id, "forbidden", "method is not allowed for this local token role")
 	if strings.has_prefix(method, "wrapper.") do return bridge_local_handle_wrapper_method(request_id, method, params, rec)
 	if strings.has_prefix(method, "agent.") {
@@ -346,14 +356,15 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string) -> string {
 
 bridge_local_spoofable_params :: proc(params: string) -> bool {
 	// Identity/credential fields a local caller must never set: the bridge injects
-	// the caller's REAL identity from its verified token, and every agent-action
-	// handler derives the acting instance from that token (inst.agent_instance_id),
+	// the caller's REAL identity (caller_identity.odin: its process, or its verified
+	// token), and every agent-action handler derives the acting instance from it
+	// (inst.agent_instance_id),
 	// never from the request body. So these keys in the payload are spoof attempts.
 	//
 	// NOTE: "agent_instance_id" is intentionally NOT blocked. It is required inside
 	// task targeting fields (legacy assignee_ref / reviewer_refs objects) to point at OTHER agents,
 	// and the hub never treats a body-level agent_instance_id as the acting
-	// identity (that always comes from the token). The genuine spoofing vector is
+	// identity (that always comes from caller identity). The genuine spoofing vector is
 	// "sender_agent_instance_id"/"owner_user_id"/credentials, which stay blocked.
 	blocked := [?]string{"owner_user_id", "sender_agent_instance_id", "hub_url", "Authorization", "authorization", "hub_token", "bridge_token", "token", "access_token"}
 	for key in blocked {
@@ -363,13 +374,13 @@ bridge_local_spoofable_params :: proc(params: string) -> bool {
 	return false
 }
 
-bridge_local_subscribe_instance :: proc(line: string) -> (string, bool) {
+bridge_local_subscribe_instance :: proc(line: string, caller: ^Caller_Conn = nil) -> (string, bool) {
 	if bridge_local_extract_json_string(line, "method", "") != "wrapper.notifications.subscribe" do return "", false
 	if bridge_local_extract_json_int(line, "v", 0) != 1 do return "", false
 	params := bridge_local_extract_json_object(line, "params")
 	if bridge_local_spoofable_params(params) do return "", false
 	token := bridge_local_extract_json_string(line, "token", "")
-	rec, ok := bridge_agent_token_verify(token)
+	rec, _, ok := caller_identity_authenticate(caller, token)
 	if !ok || rec.role != .Wrapper do return "", false
 	return rec.agent_instance_id, rec.agent_instance_id != ""
 }

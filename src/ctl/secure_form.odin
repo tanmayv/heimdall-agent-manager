@@ -201,7 +201,7 @@ ctl_secure_form_owner_link_line :: proc(reply: Secure_Form_CLI_Reply, expected: 
 @(private)
 ctl_secure_form :: proc(endpoint, token, verb: string, args: []string) {
 	opts, schema_path, parsed := ctl_secure_form_args(verb, args[1:])
-	if !parsed || token == "" do os.exit(int(contracts.Secure_Form_Exit.Unauthorized))
+	if !parsed || (token == "" && !ctl_agent_ready(endpoint, token)) do os.exit(int(contracts.Secure_Form_Exit.Unauthorized))
 	if endpoint == "" do os.exit(int(contracts.Secure_Form_Exit.Not_Delivered))
 	method := "agent.secure_form.retry"
 	if verb == "run" {

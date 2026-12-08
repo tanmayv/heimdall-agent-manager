@@ -59,7 +59,7 @@ ctl_extension_command :: proc(cmd: []string, args: []string) {
 		if sent do fmt.println(strings.trim_space(response))
 	case "status":
 		if !ext.env_ready(env) {
-			fmt.println(`{"ok":false,"message":"extension status requires HEIMDALL_BRIDGE_ENDPOINT and HEIMDALL_AGENT_TOKEN (or --bridge-endpoint/--agent-token)"}`)
+			fmt.println(`{"ok":false,"message":"extension status requires ` + CTL_AGENT_CREDENTIALS_HINT + `"}`)
 			os.exit(1)
 		}
 		ctl_agent_call(env.endpoint, env.token, "agent.extension.status", "{}")
@@ -177,7 +177,7 @@ print_help_extension :: proc() {
 	fmt.println("                     CLI (e.g. agy plugin install). Providers: antigravity, claude, codex.")
 	fmt.println("                     Options: --path <dir> to override extension location.")
 	fmt.println("")
-	fmt.println("Outside a Heimdall-launched agent (no HEIMDALL_BRIDGE_ENDPOINT / HEIMDALL_AGENT_TOKEN)")
+	fmt.println("Outside a Heimdall-launched agent (no HEIMDALL_BRIDGE_ENDPOINT, or no agent credentials)")
 	fmt.println("`hook` and `event` exit 0 with no output, so a provider is never blocked.")
 	fmt.println("HEIMDALL_EXT_PERMISSION_TIMEOUT_MS lowers the permission wait (default/max 300000).")
 	fmt.println("")

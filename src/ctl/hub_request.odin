@@ -247,11 +247,11 @@ ctl_agent_rest_local :: proc(endpoint, token: string, req: Ctl_Request) -> (stri
 // ---- either transport -----------------------------------------------------------
 
 CTL_USER_TRANSPORT_REQUIRED :: `{"ok":false,"message":"user transport requires --hub-url and --user-token (or HAM_HUB_URL/HEIMDALL_HUB_URL and HAM_HUB_USER_TOKEN/HEIMDALL_USER_TOKEN)"}`
-CTL_AGENT_TRANSPORT_REQUIRED :: `{"ok":false,"message":"agent transport requires HEIMDALL_BRIDGE_ENDPOINT and HEIMDALL_AGENT_TOKEN (or --bridge-endpoint/--agent-token)"}`
+CTL_AGENT_TRANSPORT_REQUIRED :: `{"ok":false,"message":"agent transport requires ` + CTL_AGENT_CREDENTIALS_HINT + `"}`
 
 // ctl_transport_fetch sends req over the resolved transport and returns the
 // response text; on failure the text is the error envelope to print (or "").
-ctl_transport_fetch :: proc(transport: Ctl_Transport, req: Ctl_Request, user_missing := `{"ok":false,"message":"user transport requires --hub-url and --user-token"}`, agent_missing := `{"ok":false,"message":"agent transport requires HEIMDALL_BRIDGE_ENDPOINT and HEIMDALL_AGENT_TOKEN"}`) -> (string, bool) {
+ctl_transport_fetch :: proc(transport: Ctl_Transport, req: Ctl_Request, user_missing := `{"ok":false,"message":"user transport requires --hub-url and --user-token"}`, agent_missing := CTL_AGENT_TRANSPORT_REQUIRED) -> (string, bool) {
 	switch transport.kind {
 	case .User:
 		if transport.user_base_url == "" || transport.user_token == "" do return user_missing, false
@@ -259,7 +259,7 @@ ctl_transport_fetch :: proc(transport: Ctl_Transport, req: Ctl_Request, user_mis
 		if !ok do return CTL_HUB_REQUEST_FAILED, false
 		return body, true
 	case .Agent:
-		if transport.agent_endpoint == "" || transport.agent_token == "" do return agent_missing, false
+		if !ctl_agent_ready(transport.agent_endpoint, transport.agent_token) do return agent_missing, false
 		params, pok := ctl_agent_rest_params(req)
 		if !pok do return CTL_INVALID_HUB_REQUEST, false
 		return ctl_agent_local_call(transport.agent_endpoint, transport.agent_token, "agent.rest.request", params)
@@ -277,7 +277,7 @@ ctl_tasks_request :: proc(transport: Ctl_Transport, req: Ctl_Request) {
 		}
 		ctl_hub_request(transport.hub, req)
 	case .Agent:
-		if transport.agent_endpoint == "" || transport.agent_token == "" {
+		if !ctl_agent_ready(transport.agent_endpoint, transport.agent_token) {
 			fmt.println(CTL_AGENT_TRANSPORT_REQUIRED)
 			return
 		}

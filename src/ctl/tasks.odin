@@ -133,8 +133,8 @@ resolve_ctl_transport :: proc(args: []string) -> (Ctl_Transport, bool) {
 	}
 
 	if as_override == "agent" {
-		if ag_endpoint == "" || ag_tok == "" {
-			fmt.println(`{"ok":false,"message":"--as agent requires HEIMDALL_BRIDGE_ENDPOINT and HEIMDALL_AGENT_TOKEN (or --bridge-endpoint and --agent-token)"}`)
+		if !ctl_agent_ready(ag_endpoint, ag_tok) {
+			fmt.println(`{"ok":false,"message":"--as agent requires ` + CTL_AGENT_CREDENTIALS_HINT + `"}`)
 			return Ctl_Transport{}, false
 		}
 		return Ctl_Transport{kind = .Agent, agent_endpoint = ag_endpoint, agent_token = ag_tok}, true
@@ -144,7 +144,7 @@ resolve_ctl_transport :: proc(args: []string) -> (Ctl_Transport, bool) {
 		return ctl_user_transport(hub_url, user_tok), true
 	}
 
-	if ag_endpoint != "" && ag_tok != "" {
+	if ctl_agent_ready(ag_endpoint, ag_tok) {
 		return Ctl_Transport{kind = .Agent, agent_endpoint = ag_endpoint, agent_token = ag_tok}, true
 	}
 
