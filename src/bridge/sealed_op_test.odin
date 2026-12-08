@@ -197,7 +197,7 @@ test_hub_command_authority_covers_every_command :: proc(t: ^testing.T) {
 		authority, reason := bridge_command_authority(command_type)
 		testing.expectf(t, authority != .Unknown, "hub command %q has no authority class in bridge_command_authority", command_type)
 		if bridge_command_may_spawn_process(command_type) {
-			testing.expectf(t, authority == .Sealed || authority == .Exempt || reason == READ_ONLY_GIT, "%q may spawn a process but is classed read-only", command_type)
+			testing.expectf(t, authority == .Sealed || authority == .Pinned || authority == .Exempt || reason == READ_ONLY_GIT, "%q may spawn a process but is classed read-only", command_type)
 		}
 		if authority == .Exempt do testing.expectf(t, strings.has_prefix(reason, "F") || strings.contains(reason, "residual risk"), "exempt %q must name its owner, got %q", command_type, reason)
 	}
@@ -208,6 +208,11 @@ test_hub_command_authority_covers_every_command :: proc(t: ^testing.T) {
 	}) {
 		authority, _ := bridge_command_authority(required)
 		testing.expectf(t, authority == .Sealed, "%q must be sealed", required)
+	}
+	// F9: install and connector commands are no longer exempt.
+	for required in ([]string{"auto_update_config", "mcp_transform", "provider_extension_install", "install_acp_adapter"}) {
+		authority, _ := bridge_command_authority(required)
+		testing.expectf(t, authority == .Sealed || authority == .Pinned, "%q must be sealed or pinned, got %v", required, authority)
 	}
 }
 
