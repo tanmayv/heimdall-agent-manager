@@ -338,13 +338,22 @@ test_secure_form_fake_hub_wire_and_local_owner_fence :: proc(t: ^testing.T) {
 		bytes, _ := json.marshal(envelope, allocator = context.temp_allocator)
 		return string(bytes)
 	}
-	other := bridge_local_endpoint_handle_jsonl_line(poll_json(token_other, id, w.token))
+	// Each caller is identified by its connection: a process in its own agent's
+	// tree on process-identity platforms, its token elsewhere (caller_identity.odin).
+	caller_test_install()
+	own_root, other_root := caller_test_spawn(1), caller_test_spawn(1)
+	testing.expect(t, caller_registry_put(w.waiter.binding.instance, own_hash, own_root.pid))
+	testing.expect(t, caller_registry_put("inst_other", other_hash, other_root.pid))
+	defer { caller_registry_drop(w.waiter.binding.instance); caller_registry_drop("inst_other") }
+	own_conn, other_conn := caller_test_conn(caller_test_spawn(own_root.pid)), caller_test_conn(caller_test_spawn(other_root.pid))
+	defer { caller_conn_destroy(&own_conn); caller_conn_destroy(&other_conn) }
+	other := bridge_local_endpoint_handle_jsonl_line(poll_json(token_other, id, w.token), &other_conn)
 	defer delete(other)
 	testing.expectf(t, strings.contains(other, "\"code\":20") && !strings.contains(other, w.token), "unexpected synthetic wrapper response %s", other)
-	own := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token))
+	own := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token), &own_conn)
 	defer delete(own)
 	testing.expectf(t, bridge_local_extract_json_int(own, "code", -1) == 21, "unexpected synthetic wrapper response %s", own)
-	spoof := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token, true))
+	spoof := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token, true), &own_conn)
 	defer delete(spoof)
 	testing.expect(t, strings.contains(spoof, "\"code\":20"))
 
@@ -368,7 +377,7 @@ test_secure_form_fake_hub_wire_and_local_owner_fence :: proc(t: ^testing.T) {
 	})
 	testing.expect(t, deliver(peer, &conn, late))
 	testing.expect(t, !w.waiter.registered && w.worker == nil && w.raw_submission == "" && !w.waiter.consumed)
-	response := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token))
+	response := bridge_local_endpoint_handle_jsonl_line(poll_json(token_ok, id, w.token), &own_conn)
 	defer delete(response)
 	testing.expectf(t, bridge_local_extract_json_int(response, "code", -1) == 24, "unexpected synthetic wrapper response %s", response)
 }

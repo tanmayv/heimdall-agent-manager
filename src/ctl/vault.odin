@@ -129,8 +129,8 @@ ctl_vault_bridge_send :: proc(method, params_json: string) -> (string, bool) {
 	if g_ctl_vault_transport != nil do return g_ctl_vault_transport(method, params_json)
 	endpoint, has_endpoint := os.lookup_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
 	if !has_endpoint || strings.trim_space(endpoint) == "" do return "", false
-	token, has_token := os.lookup_env("HEIMDALL_AGENT_TOKEN", context.temp_allocator)
-	if !has_token || strings.trim_space(token) == "" do return "", false
+	token, _ := os.lookup_env("HEIMDALL_AGENT_TOKEN", context.temp_allocator)
+	if !ctl_agent_ready(endpoint, token) do return "", false
 	return ctl_agent_local_send(endpoint, ctl_agent_jsonl_request(token, method, params_json))
 }
 
@@ -373,8 +373,8 @@ ctl_vault_env_override :: proc() -> (present: bool, valid: bool) {
 // {"available":true,"status":<agent.vault.status data>} (temp-allocated).
 ctl_vault_status_bridge :: proc() -> Ctl_Vault_Status_Bridge {
 	endpoint, has_endpoint := os.lookup_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
-	token, has_token := os.lookup_env("HEIMDALL_AGENT_TOKEN", context.temp_allocator)
-	if !has_endpoint || strings.trim_space(endpoint) == "" || !has_token || strings.trim_space(token) == "" {
+	token, _ := os.lookup_env("HEIMDALL_AGENT_TOKEN", context.temp_allocator)
+	if !has_endpoint || !ctl_agent_ready(endpoint, token) {
 		return {}
 	}
 

@@ -10,6 +10,7 @@ import "core:slice"
 import "core:strings"
 import "core:testing"
 import contracts "odin_test:contracts"
+import agent_runtime "odin_test:lib/agent_runtime"
 
 TS :: "2026-10-22T07:00:00.000Z"
 
@@ -438,11 +439,14 @@ test_hook_run_without_env_is_silent_noop :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	defer free_all(context.temp_allocator)
 	fake_reset(`{"ok":true,"data":{"decision":"allow"}}`, true)
-	for env in ([]Hook_Env{{}, {endpoint = "unix:/x"}, {token = "hlat_x"}, {endpoint = "  ", token = "hlat_x"}}) {
+	// A tokenless TCP endpoint carries no identity; a tokenless unix endpoint is a
+	// complete env where the bridge identifies the calling process (Linux/macOS).
+	for env in ([]Hook_Env{{}, {endpoint = "tcp:127.0.0.1:1"}, {token = "hlat_x"}, {endpoint = "  ", token = "hlat_x"}}) {
 		out := hook_run("claude", #load("testdata/claude/permission_request.json", string), env, fake_send)
 		testing.expect_value(t, out, "")
 	}
 	testing.expect_value(t, fake_calls, 0)
+	testing.expect_value(t, env_ready({endpoint = "unix:/x"}), agent_runtime.CALLER_IDENTIFIED_BY_PROCESS)
 }
 
 @(test)

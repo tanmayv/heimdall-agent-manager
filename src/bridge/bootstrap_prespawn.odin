@@ -124,7 +124,9 @@ bridge_browser_registration_valid :: proc(id: string) -> bool {
 // bridge_prespawn_env builds the HEIMDALL_* environment the agent process (and the
 // in-run-dir ham-ctl shim) inherit, as "KEY=VALUE" entries:
 //   HEIMDALL_BRIDGE_ENDPOINT   — local bridge socket the ctl shim dials
-//   HEIMDALL_AGENT_TOKEN       — this instance's agent token
+//   HEIMDALL_AGENT_TOKEN       — this launch's agent token where the bridge cannot
+//                                identify the calling process (Windows); empty on
+//                                Linux/macOS (see caller_identity.odin)
 //   HEIMDALL_AGENT_INSTANCE_ID — the agent instance id
 //   HEIMDALL_BROWSER_CDP_PORT — fixed loopback port of the bridge CDP proxy to the shared browser
 //   HEIMDALL_BROWSER_PROFILE_DIR — verified profile path, empty if unavailable
@@ -145,7 +147,9 @@ bridge_prespawn_env :: proc(run_dir, bridge_endpoint, agent_token, instance_id: 
 	defer delete(ctl_bin)
 	out := make([dynamic]string)
 	append(&out, strings.concatenate({"HEIMDALL_BRIDGE_ENDPOINT=", bridge_endpoint}))
-	append(&out, strings.concatenate({"HEIMDALL_AGENT_TOKEN=", agent_token}))
+	// Always set, empty where the bridge identifies the process: an inherited or
+	// profile-supplied value must never reach the agent as if it were its own.
+	append(&out, strings.concatenate({"HEIMDALL_AGENT_TOKEN=", caller_identity_exported_token(agent_token)}))
 	append(&out, strings.concatenate({"HEIMDALL_AGENT_INSTANCE_ID=", instance_id}))
 	append(&out, strings.concatenate({"HEIMDALL_CTL_BIN=", ctl_bin}))
 	settings := config if config != nil else &bridge_config

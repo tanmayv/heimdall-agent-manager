@@ -317,7 +317,11 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
    Bridge-initiated notice, pipeline and bot wakes first POST to
    `/api/v1/bridge/agent-instances/<id>/start-begin` with a stable reference,
    then pass the returned launch object to the same launcher. The launcher issues
-   an agent token, ensures the local endpoint, and clean-slates the run dir.
+   a per-launch local record (agent token), ensures the local endpoint, and clean-slates the run dir.
+   On Linux and macOS the token never leaves the bridge: callers of the local endpoint are
+   identified from the calling process (unix-socket peer pid walked up its parent chain to the
+   launch root recorded at spawn; [caller_identity.odin](../src/bridge/caller_identity.odin)).
+   Windows still hands the agent its per-launch token.
 3. Bootstrap files come from the hub: `bridge_bootstrap_fetch_and_materialize` ([bootstrap_service.odin](../src/bridge/bootstrap_service.odin))
    and `bridge_prespawn_materialize` ([bootstrap_prespawn.odin](../src/bridge/bootstrap_prespawn.odin)) fetch the manifest
    (hub handlers `bridge_instance_bootstrap_handler` / `bridge_agent_manifest_handler`, which honour `If-None-Match`)

@@ -105,7 +105,8 @@ c2_acp_copilot_profile_env_and_system_argv :: proc(t: ^testing.T) {
         // Descriptor revision 2 forces nothing: the profile's own value applies.
         if pair[0] == "COPILOT_AUTO_UPDATE" { saw_auto_update = true; testing.expect_value(t, pair[1], "true") }
         if pair[0] == "COPILOT_HOME" do testing.expect_value(t, pair[1], profile_join(st.dir, "work-home"))
-        if pair[0] == "HEIMDALL_AGENT_TOKEN" do testing.expect_value(t, pair[1], "synthetic-agent-token")
+        // The bridge's value (empty under process identity) masks the profile's.
+        if pair[0] == "HEIMDALL_AGENT_TOKEN" do testing.expect_value(t, pair[1], caller_identity_exported_token("synthetic-agent-token"))
     }
     testing.expect(t, saw_auto_update, "the profile COPILOT_AUTO_UPDATE reaches the child")
 }

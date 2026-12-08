@@ -239,7 +239,7 @@ bridge_bootstrap_json_string :: proc(b: ^strings.Builder, value: string) {
 }
 
 // bridge_bootstrap_render_ham_ctl_shim renders the ham-ctl shim script content in
-// memory (BRG-3): the bridge holds the tokens/endpoint + resolved ctl-binary path,
+// memory (BRG-3): the bridge holds the endpoint (+ token where one is exported) and resolved ctl-binary path,
 // so it renders the shim and the wrapper merely places it (chmod +x). Returns
 // ("", false) when ham-ctl cannot be resolved.
 bridge_bootstrap_render_ham_ctl_shim :: proc(bridge_endpoint, agent_token, instance_id: string) -> (string, bool) {
@@ -248,7 +248,10 @@ bridge_bootstrap_render_ham_ctl_shim :: proc(bridge_endpoint, agent_token, insta
 	b := strings.builder_make()
 	strings.write_string(&b, "#!/bin/sh\n")
 	strings.write_string(&b, "export HEIMDALL_BRIDGE_ENDPOINT="); bridge_bootstrap_shell_quote(&b, bridge_endpoint); strings.write_byte(&b, '\n')
-	strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, agent_token); strings.write_byte(&b, '\n')
+	// Linux/macOS: no token; the bridge identifies the calling process (caller_identity.odin).
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, exported); strings.write_byte(&b, '\n')
+	}
 	strings.write_string(&b, "export HEIMDALL_AGENT_INSTANCE_ID="); bridge_bootstrap_shell_quote(&b, instance_id); strings.write_byte(&b, '\n')
 	strings.write_string(&b, "exec "); bridge_bootstrap_shell_quote(&b, ctl); strings.write_string(&b, " \"$@\"\n")
 	return strings.to_string(b), true
@@ -267,7 +270,10 @@ bridge_bootstrap_write_ham_ctl_wrapper :: proc(run_dir, bridge_endpoint, agent_t
 	b := strings.builder_make()
 	strings.write_string(&b, "#!/bin/sh\n")
 	strings.write_string(&b, "export HEIMDALL_BRIDGE_ENDPOINT="); bridge_bootstrap_shell_quote(&b, bridge_endpoint); strings.write_byte(&b, '\n')
-	strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, agent_token); strings.write_byte(&b, '\n')
+	// Linux/macOS: no token; the bridge identifies the calling process (caller_identity.odin).
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, exported); strings.write_byte(&b, '\n')
+	}
 	strings.write_string(&b, "export HEIMDALL_AGENT_INSTANCE_ID="); bridge_bootstrap_shell_quote(&b, instance_id); strings.write_byte(&b, '\n')
 	strings.write_string(&b, "exec "); bridge_bootstrap_shell_quote(&b, ctl); strings.write_string(&b, " \"$@\"\n")
 	if os.write_entire_file(wrapper_path, strings.to_string(b)) != nil do return false

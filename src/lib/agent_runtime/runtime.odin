@@ -88,6 +88,11 @@ render_starter_prompt_for_agent :: proc(profile: Agent_Profile, daemon_url, agen
 		// A Hub older than this bridge still renders the pre-bin/ shim path.
 		out, _ = strings.replace_all(out, "First, run: ./.heimdall/bin/ham-ctl agent start-success. ", "")
 	}
+	if agent_token == "" {
+		// No token to pass: drop the flag with its placeholder, not just the value.
+		out, _ = strings.replace_all(out, "--token {token} ", "")
+		out, _ = strings.replace_all(out, "--token {agent_token} ", "")
+	}
 	out, _ = strings.replace_all(out, "{token}", agent_token)
 	out, _ = strings.replace_all(out, "{agent_token}", agent_token)
 	out, _ = strings.replace_all(out, "{instance}", agent_instance_id)
@@ -98,7 +103,12 @@ render_starter_prompt_for_agent :: proc(profile: Agent_Profile, daemon_url, agen
 	out, _ = strings.replace_all(out, "ham-ctl --token ", CTL_SHIM_INVOCATION + " --token ")
 	out, _ = strings.replace_all(out, "ham-ctl start-success", CTL_SHIM_INVOCATION + " agent start-success")
 	out = apply_startup_instruction(out, profile.keep_bootstrap_read)
-	out = strings.concatenate({out, "\n\nHeimdall runtime: use `" + CTL_SHIM_INVOCATION + "` for CLI actions. Your agent token is `", agent_token, "` and your agent instance id is `", agent_instance_id, "`; they are also available in HEIMDALL_AGENT_TOKEN and HEIMDALL_AGENT_INSTANCE_ID."})
+	if agent_token == "" {
+		// Process identity (CALLER_IDENTIFIED_BY_PROCESS): there is no token to name.
+		out = strings.concatenate({out, "\n\nHeimdall runtime: use `" + CTL_SHIM_INVOCATION + "` for CLI actions. Your agent instance id is `", agent_instance_id, "`; it is also available in HEIMDALL_AGENT_INSTANCE_ID."})
+	} else {
+		out = strings.concatenate({out, "\n\nHeimdall runtime: use `" + CTL_SHIM_INVOCATION + "` for CLI actions. Your agent token is `", agent_token, "` and your agent instance id is `", agent_instance_id, "`; they are also available in HEIMDALL_AGENT_TOKEN and HEIMDALL_AGENT_INSTANCE_ID."})
+	}
 	if suffix := strings.trim_space(profile.starter_prompt_suffix); suffix != "" {
 		out = strings.concatenate({out, "\n\n", suffix})
 	}
