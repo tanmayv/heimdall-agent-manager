@@ -18,9 +18,9 @@ example `"kiro"`):
 
 | Piece | Owns | Where |
 | --- | --- | --- |
-| Provider registry, `Provider_Descriptor` | Identity and traits: display name, aliases, telemetry symbol, default binary, `--version` format, config dir, profile fields, bootstrap-read trait, extension kind, model probe, install/auth hints, PTY key data, launch traits (`pty_no_daemon`) | [`src/contracts/provider_descriptor.odin`](../src/contracts/provider_descriptor.odin) (compiled) |
+| Provider registry, `Provider_Descriptor` | Identity and traits: display name, aliases, telemetry symbol, default binary, `--version` format, config dir, profile fields, bootstrap-read trait, extension kind, model probe, install/auth hints, PTY key data, launch traits (`pty_no_daemon`), PTY launch recipe (`launch`: args, model flag, prompt delivery, starter prompt, bootstrap file, skill dir, extension detect argv) | [`src/contracts/provider_descriptor.odin`](../src/contracts/provider_descriptor.odin) (compiled) |
 | ACP recipe, `ACP_Provider_Descriptor` | ACP / app-server runtime: launch kind `System` or `Adapter`, protocol `ACP` or `Codex_App_Server`, package pin or minimum CLI version, argv/env, bootstrap file, permission binding | [`src/contracts/acp_provider.odin`](../src/contracts/acp_provider.odin) (compiled) |
-| Hub catalog row | PTY launch recipe (binary, args, prompt delivery, starter prompt, detection), models, `transports`, `default_transport`, `acp_recipe`, extension descriptor, icon | SQLite `provider_catalog`, `provider_models`, `provider_icons` ([`src/hub/repository/sqlite/migrations/`](../src/hub/repository/sqlite/migrations)) |
+| Hub catalog row | A copy of the binary and PTY launch recipe (must equal the registry), detection tuning, models, `transports`, `default_transport`, `acp_recipe`, extension descriptor, icon | SQLite `provider_catalog`, `provider_models`, `provider_icons` ([`src/hub/repository/sqlite/migrations/`](../src/hub/repository/sqlite/migrations)) |
 | Context windows | Model id to window size, plus the 200K default | [`src/bridge/context_windows.json`](../src/bridge/context_windows.json), resolved by `bridge_context_window_resolve` ([`context_window.odin`](../src/bridge/context_window.odin)) |
 | Transport capabilities | What Send now needs per transport (`Runtime_Send_Now`: `Notice` for PTY, `Members` for ACP) | [`src/contracts/runtime_transport.odin`](../src/contracts/runtime_transport.odin) |
 | PTY delivery key data | Interrupt/submit keys, second submit, paste mode, sanitize, `can_steer`, delays | [`src/contracts/pty_delivery.odin`](../src/contracts/pty_delivery.odin) |
@@ -247,13 +247,19 @@ profile can choose an auth method whose credentials come from the environment, l
 with it before opening a session, only if the agent advertises it. Browser sign-in methods are never
 requested; they rely on cached CLI credentials.
 
-### 3.3 PTY kinds: the catalog recipe and key data
+### 3.3 PTY kinds: the launch recipe and key data
 
-The PTY launch recipe lives in the catalog row (section 3.6): `binary`, `base_args`, `yolo_args`,
-`ask_args` (appended instead of `yolo_args` in ask mode; `'[]'` means the CLI prompts by default),
-`model_flag`, `prompt_args`, `prompt_delivery` (`flag-injection`), `starter_prompt`, `bootstrap_file`,
-`skill_dir`, and the `startup_detection` / `activity_detection` JSON (blocked and auto-enter patterns, pane
-sampling). Pi's migration
+The PTY launch recipe is compiled into the registry entry's `launch` field
+(`Provider_Launch_Recipe`): `base_args`, `yolo_args`, `ask_args` (appended instead of `yolo_args` in ask
+mode; empty means the CLI prompts by default), `model_flag`, `prompt_args`, `prompt_delivery`
+(`flag-injection`), `starter_prompt`, `bootstrap_file`, `skill_dir` and `extension_detect_argv`. Bridges
+launch only from it. The catalog row (section 3.6) carries the same fields and `binary`, and they must
+equal the registry exactly: a bridge refuses a catalog whose registered rows differ and keeps its previous
+one (`test_migrated_catalog_matches_compiled_launch_recipes` checks the migrations). Changing a recipe
+therefore needs a bridge release plus a matching migration. A provider missing from the registry runs
+only a binary the user set in a provider profile, with the generic recipe and the profile's launch args.
+The catalog alone owns the `startup_detection` / `activity_detection` JSON (blocked and auto-enter
+patterns, pane sampling). Pi's migration
 [`082_pi_provider.sql`](../src/hub/repository/sqlite/migrations/082_pi_provider.sql) is a PTY-only example.
 
 Set `pty_delivery` in the registry only where the CLI differs from the default. The default is Esc to

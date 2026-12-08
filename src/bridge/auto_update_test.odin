@@ -169,7 +169,7 @@ test_auto_update_resolve_github_fallback :: proc(t: ^testing.T) {
 		if url != BRIDGE_RELEASE_LATEST_URL do return "", false, "HTTP 404"
 		target, _ := bridge_release_target()
 		bundle := bridge_release_bundle_name(target, "v999.0.0")
-		doc := strings.concatenate({`{"tag_name":"v999.0.0","draft":false,"prerelease":false,"assets":[{"name":"SHA256SUMS"},{"name":"`, bundle, `"}]}`}, context.temp_allocator)
+		doc := strings.concatenate({`{"tag_name":"v999.0.0","draft":false,"prerelease":false,"assets":[{"name":"heimdall-release-manifest.json"},{"name":"heimdall-release-manifest.json.minisig"},{"name":"`, bundle, `"}]}`}, context.temp_allocator)
 		return doc, true, ""
 	})
 	defer delete(version)
@@ -618,17 +618,17 @@ test_auto_update_tick_quiet_preferred_over_force :: proc(t: ^testing.T) {
 // ---- T16c: the hub catalog's bare version must reach the GitHub release tag ----
 
 auto_test_release_urls: [dynamic]string
+auto_test_manifest, auto_test_signature: string
 
 auto_test_release_get :: proc(url: string) -> (string, bool, string) {
 	append(&auto_test_release_urls, strings.clone(url, context.temp_allocator))
 	target, _ := bridge_release_target()
 	bundle := bridge_release_bundle_name(target, "v999.0.0")
-	if strings.has_suffix(url, "/SHA256SUMS") {
-		return strings.concatenate({strings.repeat("0", 64, context.temp_allocator), "  ", bundle, "\n"}, context.temp_allocator), true, ""
-	}
+	if strings.has_suffix(url, "/" + BRIDGE_RELEASE_MANIFEST) do return auto_test_manifest, true, ""
+	if strings.has_suffix(url, "/" + BRIDGE_RELEASE_MANIFEST_SIG) do return auto_test_signature, true, ""
 	// GitHub knows only the v-prefixed tag: /releases/tags/999.0.0 is a 404.
 	if url != "https://api.github.com/repos/" + BRIDGE_RELEASE_REPO + "/releases/tags/v999.0.0" do return "", false, "HTTP 404"
-	return strings.concatenate({`{"tag_name":"v999.0.0","draft":false,"prerelease":false,"assets":[{"name":"SHA256SUMS"},{"name":"`, bundle, `"}]}`}, context.temp_allocator), true, ""
+	return strings.concatenate({`{"tag_name":"v999.0.0","draft":false,"prerelease":false,"assets":[{"name":"heimdall-release-manifest.json"},{"name":"heimdall-release-manifest.json.minisig"},{"name":"`, bundle, `"}]}`}, context.temp_allocator), true, ""
 }
 
 auto_test_release_download :: proc(req: httpc.Request, dest: string) -> (int, httpc.Error) {
@@ -665,17 +665,20 @@ test_auto_update_hub_bare_version_reaches_release_tag :: proc(t: ^testing.T) {
 	// and for a bare one (an older bridge's timer, or a user typing 999.0.0).
 	work := fmt.tprintf("%s/work", dir)
 	_ = bridge_make_directory_all(work)
+	key := rel_test_key(0x50)
+	auto_test_manifest, auto_test_signature = rel_test_release(&key, "v999.0.0", target, transmute([]byte)string("genuine"))
 	for want in ([]string{"v999.0.0", "999.0.0"}) {
 		auto_test_release_urls = make([dynamic]string, context.temp_allocator)
-		_, tag, err := bridge_release_fetch(want, target, work, auto_test_release_get, auto_test_release_download)
+		_, tag, err := bridge_release_fetch(want, target, work, auto_test_release_get, auto_test_release_download, key.pins)
 		testing.expectf(t, tag == "v999.0.0", "%s: tag %q", want, tag)
 		testing.expectf(t, strings.contains(err, "SHA-256 mismatch"), "%s: the fake bundle must reach verification, got %q", want, err)
 		BASE :: "https://github.com/" + BRIDGE_RELEASE_REPO + "/releases/download/v999.0.0/"
-		testing.expectf(t, len(auto_test_release_urls) == 3, "%s: %v", want, auto_test_release_urls[:])
-		if len(auto_test_release_urls) == 3 {
+		testing.expectf(t, len(auto_test_release_urls) == 4, "%s: %v", want, auto_test_release_urls[:])
+		if len(auto_test_release_urls) == 4 {
 			testing.expect_value(t, auto_test_release_urls[0], "https://api.github.com/repos/" + BRIDGE_RELEASE_REPO + "/releases/tags/v999.0.0")
-			testing.expect_value(t, auto_test_release_urls[1], BASE + "SHA256SUMS")
-			testing.expect_value(t, auto_test_release_urls[2], strings.concatenate({BASE, bridge_release_bundle_name(target, "v999.0.0")}, context.temp_allocator))
+			testing.expect_value(t, auto_test_release_urls[1], BASE + BRIDGE_RELEASE_MANIFEST)
+			testing.expect_value(t, auto_test_release_urls[2], BASE + BRIDGE_RELEASE_MANIFEST_SIG)
+			testing.expect_value(t, auto_test_release_urls[3], strings.concatenate({BASE, bridge_release_bundle_name(target, "v999.0.0")}, context.temp_allocator))
 		}
 	}
 	testing.expect_value(t, bridge_release_tag_for("0.5.81"), "v0.5.81")

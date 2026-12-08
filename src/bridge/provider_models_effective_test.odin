@@ -39,8 +39,9 @@ test_bridge_effective_models_and_launch_argv :: proc(t: ^testing.T) {
 	profile:=bridge_agent_runtime_profile(bridge_provider_profile_from_catalog(snap.providers[0]))
 	argv:=agent_runtime.build_agent_command(profile,"new-launch-id","","tok","inst",agent_runtime.PERMISSION_MODE_ASK)
 	defer delete(argv)
-	testing.expect_value(t,len(argv),2)
-	if len(argv)==2 do testing.expect_value(t,argv[1],"new-launch-id")
+	// -m <model> <starter prompt>: the compiled Codex recipe has no ask args.
+	testing.expect_value(t,len(argv),3)
+	if len(argv)==3 { testing.expect_value(t,argv[0],"-m"); testing.expect_value(t,argv[1],"new-launch-id") }
 	sync.mutex_lock(&bridge_models_mu)
 	for m in bridge_models_cache[0].models {delete(m.model_id);delete(m.label);delete(m.resolved_model)}
 	delete(bridge_models_cache[0].models);bridge_models_cache[0].models=nil

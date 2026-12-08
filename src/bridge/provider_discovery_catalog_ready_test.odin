@@ -163,7 +163,7 @@ test_catalog_applies_in_memory_when_the_restart_cache_cannot_be_written :: proc(
 	bridge_config.data_dir = dir
 	defer bridge_config.data_dir = old_dir
 
-	catalog_json := `{"providers":[{"provider":"claude","display_name":"Claude Code","binary":"claude","state":"active","models":[{"model_id":"m1","label":"M1","state":"active"}]}]}`
+	catalog_json := catalog_test_pinned_catalog_json("claude", "Claude Code")
 	digest: [32]byte
 	hash.hash_string_to_buffer(.SHA256, catalog_json, digest[:])
 	hex_digest := hex.encode(digest[:])

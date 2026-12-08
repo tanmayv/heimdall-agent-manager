@@ -61,6 +61,16 @@ names the same key id and the tag in the trusted comment; it has not expired;
 and each checked bundle has exactly the listed size and SHA-256. Installers and
 the update engine must apply the same rules (T3b, T12).
 
+The bridge applies these rules before it unpacks or runs any update
+(`src/bridge/release_verify.odin`, reusing `src/supervisor/fetch`): both the
+Hub's `bridge_update` command and `ham-bridge update --version` fetch the
+manifest and its `.minisig` next to the bundle, and refuse the update unless
+the signature verifies with a pinned key, the manifest names the requested tag
+and this target's bundle, and the bundle's size and SHA-256 match. The Hub's
+download URL and digest are hints only (the digest must still agree), and only
+http(s) or Hub API locations are fetched. A release without a manifest
+(v0.5.74 and earlier) cannot be installed this way.
+
 ## Where the keys live (user decision Q6)
 
 Two key pairs exist; both secret keys live **only** in GitHub, as secrets of
