@@ -26,7 +26,10 @@ SEALED_OP_MAX :: contracts.SEALED_OP_MAX_BYTES
 
 // bridge_sealed_op_open authenticates one sealed operation. On success params is the
 // sealed `params` object (temp allocator); otherwise cause and message say why.
-bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Keyring, bridge_id, boot_id: string, now_ms: i64) -> (params: json.Object, cause, message: string) {
+//
+// same_target, when set, decides whether the sealed target names `target` (a directory
+// sealed under another spelling of the same real path); otherwise they must be equal.
+bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Keyring, bridge_id, boot_id: string, now_ms: i64, same_target: proc(sealed_target, target: string) -> bool = nil) -> (params: json.Object, cause, message: string) {
 	if sealed == "" do return nil, "invalid_vault_key", "unauthorized: this request must be sealed by your unlocked device"
 	if kr == nil do return nil, "vault_locked", "unauthorized: vault locked"
 	if len(sealed) > SEALED_OP_MAX || !vault.is_armored(sealed) do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
@@ -59,6 +62,7 @@ bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Key
 	params, is_object = doc["params"].(json.Object)
 	if !(ok1 && ok2 && ok3 && ok4 && ok5 && has_ts && is_object) do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
 
+	if same_target != nil && spec.session_id != "" && spec.session_id != target && same_target(spec.session_id, target) do spec.session_id = target
 	if bind_err := bridge_enc_spec_check_binding(spec, bridge_id, target, kind, boot_id); bind_err != "" do return nil, "invalid_vault_key", bind_err
 	if fresh_err := bridge_enc_spec_check_fresh(i64(timestamp), nonce, now_ms); fresh_err != "" do return nil, "invalid_vault_key", fresh_err
 	return params, "", ""
@@ -66,12 +70,20 @@ bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Key
 
 // bridge_sealed_op_from_frame opens the frame's sealed_op against this bridge's live
 // keyring, id and boot id.
-bridge_sealed_op_from_frame :: proc(text, kind, target: string) -> (params: json.Object, cause, message: string) {
+bridge_sealed_op_from_frame :: proc(text, kind, target: string, same_target: proc(sealed_target, target: string) -> bool = nil) -> (params: json.Object, cause, message: string) {
 	sealed := extract_json_string(text, SEALED_OP_FIELD, "", context.temp_allocator)
 	if sealed == "" do return bridge_sealed_op_open("", kind, target, nil, "", "", 0)
 	status, kr := bridge_vault_status_and_key()
 	defer vault.keyring_wipe(&kr)
-	return bridge_sealed_op_open(sealed, kind, target, &kr if status == .Unlocked else nil, bridge_config.daemon_id, bridge_unseal_boot_id(), bridge_now_unix_ms())
+	return bridge_sealed_op_open(sealed, kind, target, &kr if status == .Unlocked else nil, bridge_config.daemon_id, bridge_unseal_boot_id(), bridge_now_unix_ms(), same_target)
+}
+
+// bridge_sealed_same_dir: a sealed directory names the canonical `target` when its
+// real path (symlinks resolved, as bridge_fs_effective_root does) is that target.
+bridge_sealed_same_dir :: proc(sealed_target, target: string) -> bool {
+	canonical := bridge_fs_canonicalize_existing(sealed_target)
+	defer delete(canonical)
+	return canonical != "" && canonical == target
 }
 
 sealed_text :: proc(params: json.Object, name: string) -> (string, bool) {

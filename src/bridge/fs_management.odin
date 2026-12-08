@@ -1685,7 +1685,7 @@ bridge_fs_open_mutation :: proc(text, kind, root_override: string) -> (params: j
 	root, ok := bridge_fs_effective_root(root_override)
 	if !ok do return nil, "path_outside_root", "Project root is outside the allowed root"
 	defer if raw_data(root) != raw_data(bridge_fs_root) do delete(root)
-	params, code, message = bridge_sealed_op_from_frame(text, kind, root)
+	params, code, message = bridge_sealed_op_from_frame(text, kind, root, bridge_sealed_same_dir)
 	return
 }
 

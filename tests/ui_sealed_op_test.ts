@@ -1,6 +1,6 @@
 // Sealed bridge operations (F1): the UI seals what the bridge will act on.
 // RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_sealed_op_test.ts
-import './helpers/vaultEndpointHarness.ts';
+import { makeVaultStore } from './helpers/vaultEndpointHarness.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -81,5 +81,34 @@ test('saving the browser path sends the seal of that path', async () => {
     assert.equal(doc.kind, 'browser_config');
     assert.equal(doc.session_id, 'brg_1');
     assert.deepEqual(doc.params, { browser_binary: '/usr/bin/chromium' });
+  });
+});
+
+test('git panel writes are sealed for the repo root with the values they act on', async () => {
+  const { projectVcsApi } = await import('../src/ui/api/endpoints/projectVcs.ts');
+  const e = (projectVcsApi as any).endpoints;
+  const store = await makeVaultStore();
+  await unlocked(async (key) => {
+    const calls = serve({
+      'GET /bridges/brg_1/public-key': { unseal_boot_id: BOOT },
+      'GET /projects/p1/fs?limit=1&bridge_id=brg_1': { ok: true, root: '/home/u/p1' },
+      'POST /projects/p1/vcs/stage?bridge_id=brg_1': { ok: true },
+      'POST /projects/p1/vcs/commit?bridge_id=brg_1&worktree_path=%2Fhome%2Fu%2Fwt': { ok: true },
+      'POST /projects/p1/vcs/sync?bridge_id=brg_1': { ok: true },
+    });
+    const cases: Array<[any, string, string, string, Record<string, unknown>]> = [
+      [e.stageVcsFile.initiate({ projectId: 'p1', bridgeId: 'brg_1', file: 'a.ts' }), '/vcs/stage', 'vcs_stage', '/home/u/p1', { path: 'a.ts' }],
+      [e.commitVcs.initiate({ projectId: 'p1', bridgeId: 'brg_1', message: 'fix', worktree_path: '/home/u/wt' }), '/vcs/commit', 'vcs_commit', '/home/u/wt', { message: 'fix', amend: false }],
+      [e.syncVcs.initiate({ projectId: 'p1', bridgeId: 'brg_1' }), '/vcs/sync', 'vcs_sync', '/home/u/p1', {}],
+    ];
+    for (const [thunk, path, kind, root, params] of cases) {
+      const res = await store.dispatch(thunk);
+      assert.ok(!res?.error, `${kind} errored: ${JSON.stringify(res?.error)}`);
+      const post = calls.filter((c) => c.method === 'POST' && c.path.includes(path)).at(-1)!;
+      const doc = JSON.parse(await decryptVaultText(post.body.sealed_op, key));
+      assert.equal(doc.kind, kind);
+      assert.equal(doc.session_id, root);
+      assert.deepEqual(doc.params, params);
+    }
   });
 });

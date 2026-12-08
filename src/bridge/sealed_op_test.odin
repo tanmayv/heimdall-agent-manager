@@ -338,3 +338,50 @@ test_sealed_op_fs_roots_outside_the_allowed_roots_are_refused :: proc(t: ^testin
 	bridge_fs_set_extra_roots({"/"})
 	testing.expect_value(t, len(bridge_fs_extra_roots), 0)
 }
+
+// ---- vcs mutations --------------------------------------------------------
+
+@(private = "file")
+sealed_vcs_run :: proc(t: ^testing.T, type, frame: string) -> string {
+	conn, read_fd, ok := sealed_fake_ws()
+	testing.expect(t, ok, "fake ws connection created")
+	if !ok do return ""
+	defer posix.close(read_fd)
+	defer posix.close(posix.FD(conn.socket))
+	testing.expect(t, bridge_vcs_handle_command(&conn, type, frame), "vcs command handled")
+	return sealed_read_reply(read_fd)
+}
+
+@(test)
+test_sealed_op_vcs_mutations_need_a_seal_and_use_its_values :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	vcs_save_test_pin_tmp_root()
+	repo := vcs_test_make_marker_repo("sealed-op", ".git")
+	defer vcs_test_rm(repo)
+	root := strings.clone(bridge_fs_canonicalize_existing(repo), context.temp_allocator)
+
+	// Unsealed: every write is refused before git runs.
+	for type in ([]string{"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "vcs_save_file"}) {
+		reply := sealed_vcs_run(t, type, fmt.tprintf(`{{"type":%q,"command_id":"%s","root":%q,"path":"a.txt","message":"m","content":"x"}}`, type, sealed_test_nonce(), repo))
+		testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "must be sealed"), "%s unsealed must be refused, got %q", type, reply)
+	}
+
+	// Sealed save: the seal names hello.txt, the cleartext names other.txt.
+	content := test_fs_write_seal("hello world", TEST_ENC_VAULT_KEY, repo, "hello.txt")
+	seal := sealed_test_seal(sealed_test_doc("vcs_save_file", repo, `{"path":"hello.txt"}`))
+	reply := sealed_vcs_run(t, "vcs_save_file", fmt.tprintf(`{{"type":"vcs_save_file","command_id":"%s","root":%q,"path":"other.txt","content":%q,"sealed_op":%q}}`, sealed_test_nonce(), repo, content, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":true`), "a sealed save succeeds, got %q", reply)
+	testing.expect(t, os.exists(fmt.tprintf("%s/hello.txt", root)) && !os.exists(fmt.tprintf("%s/other.txt", root)), "the sealed path was written, the cleartext one was not")
+
+	// A commit seal for another repository is refused.
+	seal = sealed_test_seal(sealed_test_doc("vcs_commit", "/tmp", `{"message":"m","amend":false}`))
+	reply = sealed_vcs_run(t, "vcs_commit", fmt.tprintf(`{{"type":"vcs_commit","command_id":"%s","root":%q,"message":"m","sealed_op":%q}}`, sealed_test_nonce(), repo, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "different session"), "a seal for another repo is refused, got %q", reply)
+
+	// A repository outside the allowed roots is refused, sealed or not.
+	reply = sealed_vcs_run(t, "vcs_upload", fmt.tprintf(`{{"type":"vcs_upload","command_id":"%s","root":"/etc","sealed_op":%q}}`, sealed_test_nonce(), sealed_test_seal(sealed_test_doc("vcs_upload", "/etc", `{}`))))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "outside the allowed root"), "a repo outside the allowed roots is refused, got %q", reply)
+}

@@ -1194,6 +1194,7 @@ Project_Vcs_Command :: struct {
 	send_content:  bool, // whether to include content in JSON body
 	send_list_files: bool, // whether to include list_files in JSON body
 	send_message:  bool, // whether to include message in JSON body
+	sealed_op:     string, // the user's device seal of a write (contracts.SEALED_OP_FIELD), relayed as-is
 	send_amend:    bool, // whether to include amend in JSON body
 }
 
@@ -1213,6 +1214,9 @@ project_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_Co
 	// validated against the bridge's vcs_workspaces whitelist (path-traversal guard).
 	root_path, root_ok, root_err := project_vcs_effective_root(h, req, bridge.bridge_id, target.root_path)
 	if !root_ok do return "", false, root_err
+	cmd := cmd
+	cmd.sealed_op = request_sealed_op(req)
+	if !contracts.sealed_op_relayable(cmd.sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	return project_vcs_send(h, bridge.bridge_id, cmd, root_path)
 }
 
@@ -1325,6 +1329,9 @@ project_vcs_command_json :: proc(cmd: Project_Vcs_Command, command_id, root_path
 	}
 	if cmd.send_limit {
 		strings.write_string(&b, ",\"limit\":"); strings.write_int(&b, cmd.limit)
+	}
+	if cmd.sealed_op != "" {
+		strings.write_string(&b, ",\"sealed_op\":\""); write_handler_json_string(&b, cmd.sealed_op); strings.write_string(&b, "\"")
 	}
 	if cmd.send_content {
 		strings.write_string(&b, ",\"content\":\""); write_handler_json_string(&b, cmd.content); strings.write_string(&b, "\"")
