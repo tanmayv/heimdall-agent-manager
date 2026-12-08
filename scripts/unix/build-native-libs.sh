@@ -158,7 +158,9 @@ cmake --build "$work/curl-build" --parallel "$jobs" >/dev/null
 cmake --install "$work/curl-build" >/dev/null
 for v in OPENSSL_INCLUDE_DIR OPENSSL_CRYPTO_LIBRARY OPENSSL_SSL_LIBRARY; do
 	val=$(sed -nE "s/^$v:[A-Z]+=(.*)/\\1/p" "$work/curl-build/CMakeCache.txt")
-	[[ $val == "$out"/* ]] || { echo "build-native-libs: curl used $v=$val, not $out" >&2; exit 1; }
+	# Compare real paths: CMake may report /tmp for macOS's /private/tmp.
+	real=$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$val")
+	[[ $real == "$out"/* ]] || { echo "build-native-libs: curl used $v=$val, not $out" >&2; exit 1; }
 done
 echo "build-native-libs: libcurl $cv"
 
