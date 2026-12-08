@@ -21,6 +21,13 @@ bridge_bootstrap_render_skill :: proc(name, payload: string) -> (string, string,
 			fmt.eprintln("bridge bootstrap skill:", blob.memory_id, "invalid memory skill identity")
 			return "", "", false
 		}
+		// F6: a memory skill is user content, sealed by its author. With a vault,
+		// any unsealed field means it did not come from the account: skip it.
+		if bridge_vault_configured() && !(bridge_bootstrap_memory_field_sealed(blob.title) &&
+		   bridge_bootstrap_memory_field_sealed(blob.description) && bridge_bootstrap_memory_field_sealed(blob.body)) {
+			fmt.eprintln("bridge bootstrap skill:", blob.memory_id, "refused: memory skill is not vault-sealed")
+			return "", "", false
+		}
 		title, title_ok := bridge_bootstrap_skill_field(blob.title)
 		decrypted_description, description_ok := bridge_bootstrap_skill_field(blob.description)
 		body, body_ok := bridge_bootstrap_skill_field(blob.body, unescape_plain = true)

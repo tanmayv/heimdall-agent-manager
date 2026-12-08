@@ -22,11 +22,29 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered:
 	recall: ^Prompt_Recall = nil, allowed_memory: ^map[string]bool = nil) -> (string, bool) {
 	h := bridge_provider_json_extract_string(file_obj, "entries_hash", "")
 	defer delete(h)
-	if h == "" do return bridge_bootstrap_decrypt_owned(owned_blob), true
+	if h == "" {
+		// Legacy whole-file MEMORY.md: Hub-composed markdown, so with a vault it is
+		// shown only inside the unverified-Hub-text fence (F6).
+		if strings.trim_space(owned_blob) != "" && bridge_vault_configured() {
+			fenced := bridge_sealed_open(owned_blob, .Fence)
+			delete(owned_blob)
+			return fenced, true
+		}
+		return bridge_bootstrap_decrypt_owned(owned_blob), true
+	}
 	defer delete(owned_blob)
 	blob: contracts.Bootstrap_Memory_Blob
 	if json.unmarshal_string(owned_blob, &blob, allocator = context.temp_allocator) != nil do return "", false
+	vault_configured := bridge_vault_configured()
 	for &entry in blob.entries {
+		// F6: memories are always sealed by their author (UI, ctl, bridge). With a
+		// vault, an entry with an unsealed title or body did not come from the
+		// account and is withheld whole.
+		if vault_configured && !(bridge_bootstrap_memory_field_sealed(entry.title) && bridge_bootstrap_memory_field_sealed(entry.body)) {
+			entry.title = strings.clone(BOOTSTRAP_MEMORY_WITHHELD_TITLE)
+			entry.body = strings.clone(SEALED_REFUSED_MARKER)
+			continue
+		}
 		entry.title = bridge_bootstrap_decrypt_owned(strings.clone(entry.title))
 		entry.body = bridge_bootstrap_decrypt_owned(strings.clone(entry.body))
 	}
@@ -42,6 +60,13 @@ bridge_bootstrap_memory_content :: proc(file_obj, owned_blob: string, delivered:
 		}
 	}
 	return bridge_bootstrap_render_memory(blob, delivered, recall), true
+}
+
+BOOTSTRAP_MEMORY_WITHHELD_TITLE :: "Withheld memory"
+
+// An empty field carries nothing; anything else must be one sealed token.
+bridge_bootstrap_memory_field_sealed :: proc(s: string) -> bool {
+	return strings.trim_space(s) == "" || bridge_sealed_whole(s)
 }
 
 bridge_bootstrap_memory_budget :: proc(agent, template: int) -> int {
@@ -80,7 +105,7 @@ bridge_bootstrap_render_memory :: proc(blob: contracts.Bootstrap_Memory_Blob, de
 			append(&omitted, e)
 			continue
 		}
-		if delivered != nil && e.title != VAULT_LOCKED_MARKER && e.body != VAULT_LOCKED_MARKER && e.title != vault.FAILED_MARKER && e.body != vault.FAILED_MARKER do append(delivered, strings.clone(e.id))
+		if delivered != nil && e.body != SEALED_REFUSED_MARKER && e.title != VAULT_LOCKED_MARKER && e.body != VAULT_LOCKED_MARKER && e.title != vault.FAILED_MARKER && e.body != vault.FAILED_MARKER do append(delivered, strings.clone(e.id))
 		fmt.sbprintf(&b, "\n\n### %s\nType: %s\n\n%s", e.title, type_name, e.body)
 	}
 	if len(omitted) > 0 {
