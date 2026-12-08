@@ -492,15 +492,17 @@ jobs:
           # in verify-storeless.
           python3 tests/test_macos_signature_verify.py
           scripts/release/verify-macos-signatures.sh "$work/bin"
-          # Only the OS's own libraries and frameworks may be loaded, and no
-          # rpath may point anywhere.
+          # Only the OS's own libraries and frameworks may be loaded (so no
+          # @rpath dylib either), and an rpath may only be relative to the
+          # binary (Odin adds @loader_path), never a build-machine directory.
           for f in "$work"/bin/*; do
             if otool -L "$f" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
               echo "FAIL: $f links a dylib outside /usr/lib and /System/Library" >&2
               exit 1
             fi
-            if otool -l "$f" | grep -q LC_RPATH; then
-              echo "FAIL: $f has an rpath" >&2
+            if otool -l "$f" | awk '$1 == "cmd" { rp = ($2 == "LC_RPATH") } rp && $1 == "path" { print $2 }' |
+              grep -vE '^@(loader|executable)_path(/|$)'; then
+              echo "FAIL: $f has an rpath outside the bundle" >&2
               exit 1
             fi
           done
