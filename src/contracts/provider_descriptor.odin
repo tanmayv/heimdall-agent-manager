@@ -143,6 +143,16 @@ provider_descriptor_table := [?]Provider_Descriptor{
 				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_usage_limit",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
 				 error_types = {"usage_limit_reached"}},
+				// claude-agent-acp 0.108.0 data.errorKind values its own
+				// providerFailureCategory (session-failure-extension.js:392)
+				// files as quota_exhausted: the account cannot run turns until
+				// billing is fixed or the hold is lifted, so fail over.
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_billing_error",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"billing_error"}},
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_account_on_hold",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"account_on_hold"}},
 			},
 		},
 	},
@@ -166,7 +176,8 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			pty_rules = {
 				// Observed (codex-cli 0.174.0, TUI and exec): "■ You’ve hit your
 				// usage limit. Visit ... or try again at Dec 10th, 2026 1:27 PM."
-				// (U+2019, folded by normalization). The TUI stays alive.
+				// (U+2019, folded by normalization). The TUI stays alive. The
+				// cooldown runs until that local time when it is printed.
 				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "codex_usage_limit",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
 				 patterns = {"You've hit your usage limit"}},

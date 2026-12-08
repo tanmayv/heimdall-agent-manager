@@ -3,6 +3,7 @@ package contracts
 import "core:fmt"
 import "core:testing"
 import "core:time"
+import "core:time/datetime"
 
 // Real outputs captured by probe task_18ef08fe06d561b4 (2026-12-07, sanitized).
 @(private = "file") CLAUDE_QUOTA_TUI :: "  \x1b[31m⎿  You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)\x1b[0m\n⚠ Usage limit reached · limit resets 10:30pm   Continuing automatically at 10:30pm · Esc to cancel"
@@ -425,4 +426,105 @@ iso :: proc(t: time.Time) -> string {
 	y, mon, d := time.date(t)
 	h, m, s := time.clock(t)
 	return fmt.tprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mon), d, h, m, s)
+}
+
+// A fixed-offset zone built in memory (no host zoneinfo): one record per
+// offset change; the last record's far-future time keeps lookups off the
+// (empty) POSIX rule.
+@(private = "file")
+test_zone_records_ist := [?]datetime.TZ_Record{{time = -(1 << 40), utc_offset = 19800}, {time = 1 << 40, utc_offset = 19800}}
+
+@(test)
+test_provider_fault_retry_at_from_text :: proc(t: ^testing.T) {
+	ist := datetime.TZ_Region{name = "Test/IST", records = test_zone_records_ist[:]}
+	now, _ := time.datetime_to_time(2026, 12, 8, 5, 57, 0) // 11:27 IST
+	// Observed codex-cli 0.174.0 text: Dec 10 13:27 IST = Dec 10 07:57Z, 50h on.
+	observed := provider_fault_normalize(CODEX_QUOTA_TUI)
+	ms, ok := provider_fault_retry_at_from_text(observed, now, &ist)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 50 * PROVIDER_FAULT_HOUR_MS)
+	// The same wall time read in UTC is 5h30m later: the zone matters.
+	ms, ok = provider_fault_retry_at_from_text(observed, now, nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 55 * PROVIDER_FAULT_HOUR_MS + 30 * PROVIDER_FAULT_MINUTE_MS)
+
+	Case :: struct { text: string, ms: i64, ok: bool }
+	cases := []Case{
+		// Codex prints only the time for a reset later the same local day.
+		{"or try again at 1:27 pm.", 2 * PROVIDER_FAULT_HOUR_MS, true},
+		{"try again at 12:30 pm", PROVIDER_FAULT_HOUR_MS + 3 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"try again at 13:27", 2 * PROVIDER_FAULT_HOUR_MS, true},
+		{"try again at december 9, 2026 12:00 am", 12 * PROVIDER_FAULT_HOUR_MS + 33 * PROVIDER_FAULT_MINUTE_MS, true},
+		// Far future clamps to the 7-day cap.
+		{"try again at dec 10th, 2099 1:27 pm", PROVIDER_FAULT_MAX_RETRY_MS, true},
+		// Past times and malformed text give no hint.
+		{"try again at 11:00 am", 0, false},
+		{"try again at 12:05 am", 0, false},
+		{"try again at dec 1st, 2026 1:27 pm", 0, false},
+		{"try again at feb 30th, 2027 1:00 pm", 0, false},
+		{"try again at 13:27 pm", 0, false},
+		{"try again at 9:75 pm", 0, false},
+		{"try again at dec 10th, 2026", 0, false},
+		{"try again at dec 10th, 26 1:27 pm", 0, false},
+		{"try again later", 0, false},
+		{"resets 10:30pm (asia/kolkata)", 0, false},
+	}
+	for c in cases {
+		got, has := provider_fault_retry_at_from_text(c.text, now, &ist)
+		testing.expectf(t, has == c.ok && got == c.ms, "%q: got %d,%v want %d,%v", c.text, got, has, c.ms, c.ok)
+	}
+}
+
+@(test)
+test_provider_fault_retry_at_honours_dst_change :: proc(t: ^testing.T) {
+	// UTC-5, then UTC-4 from 2026-03-08 07:00Z (a US spring-forward).
+	switch_at, _ := time.datetime_to_time(2026, 3, 8, 7, 0, 0)
+	records := []datetime.TZ_Record{
+		{time = -(1 << 40), utc_offset = -18000},
+		{time = time.to_unix_seconds(switch_at), utc_offset = -14400, dst = true},
+		{time = 1 << 40, utc_offset = -14400, dst = true},
+	}
+	zone := datetime.TZ_Region{name = "Test/Eastern", records = records}
+	now, _ := time.datetime_to_time(2026, 3, 7, 12, 0, 0)
+	// Mar 9 09:00 at UTC-4 = 13:00Z: 49h, not the 50h a fixed -5h gives.
+	ms, ok := provider_fault_retry_at_from_text("try again at mar 9th, 2026 9:00 am", now, &zone)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 49 * PROVIDER_FAULT_HOUR_MS)
+}
+
+@(test)
+test_codex_quota_cooldown_runs_until_stated_reset :: proc(t: ^testing.T) {
+	// Through the real rule path and host zone: results that hold in any zone.
+	far := "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2099 1:27 PM."
+	past := "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2020 1:27 PM."
+	f, ok := provider_match_pty_fault("codex", far, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+	f, ok = provider_match_pty_fault("codex", past, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	// A relative hint still wins over an absolute one.
+	f, ok = provider_match_pty_fault("codex", "You've hit your usage limit. Try again in 5 minutes or try again at Dec 10th, 2099 1:27 PM.", .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.retry_after_ms, 5 * PROVIDER_FAULT_MINUTE_MS)
+	// The ACP message path reads the same text.
+	f, ok = provider_match_acp_fault("codex", {message = far, data_json = `{"codexErrorInfo":"usageLimitExceeded"}`}, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+}
+
+@(test)
+test_claude_billing_and_account_hold_are_profile_quota :: proc(t: ^testing.T) {
+	// claude-agent-acp 0.108.0 fails session/prompt with data.errorKind.
+	Case :: struct { kind: string, reason: string }
+	for c in ([]Case{{"billing_error", "claude_billing_error"}, {"account_on_hold", "claude_account_on_hold"}}) {
+		data := fmt.tprintf(`{{"errorKind":"%s"}}`, c.kind)
+		f, ok := provider_match_acp_fault("claude", {code = -32603, message = "Internal error: Your credit balance is too low", data_json = data}, .Runtime)
+		testing.expectf(t, ok && f.kind == .Quota_Exhausted && f.scope == .Profile, "%s: got %v", c.kind, f)
+		testing.expect_value(t, f.reason_code, c.reason)
+		testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+		// Without the descriptor's rules the generic defaults do not file it as quota.
+		g, generic := match_acp_fault(nil, {code = -32603, message = "Internal error", data_json = data}, .Runtime)
+		testing.expectf(t, !generic || g.reason_code != c.reason, "%s: generic %v", c.kind, g)
+	}
 }

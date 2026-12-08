@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import contracts "odin_test:contracts"
 
 // Wire shapes follow `codex app-server generate-json-schema` (0.162.0).
@@ -24,6 +25,22 @@ ACP_Codex_Durable :: struct {
     // A classified fault from the running turn's terminal "error"
     // notification, applied when its turn/completed reports failed.
     turn_fault: ACP_Fault_Record,
+    // The account's latest rate-limit windows (account/rateLimits/updated),
+    // merged as the sparse updates arrive. A quota fault cools down until
+    // the exhausted window resets instead of a fixed time.
+    rate_limits: ACP_Codex_Rate_Limits,
+}
+
+// A RateLimitWindow (primary/secondary) or an individual spend-control limit:
+// used percent and reset time (epoch seconds; 0 = not stated).
+ACP_Codex_Rate_Window :: struct {
+    known: bool,
+    used_percent: i64,
+    resets_at: i64,
+}
+
+ACP_Codex_Rate_Limits :: struct {
+    primary, secondary, individual: ACP_Codex_Rate_Window,
 }
 
 ACP_CODEX_INITIALIZE :: `{"clientInfo":{"name":"heimdall","title":"Heimdall","version":"`+contracts.APP_VERSION+`"},"capabilities":{"experimentalApi":true}}`
@@ -59,16 +76,17 @@ ACP_CODEX_ACCOUNT_MISSING :: "accountMissing"
 // a string variant ("usageLimitExceeded") or an object variant carrying the
 // upstream status ({"httpConnectionFailed":{"httpStatusCode":429}}). data_json
 // is the TurnError object (or a JSON-RPC error's data). Only fixed reason
-// codes leave this function; the message is never read. Variants not listed
-// fall to the descriptor's acp_rules and the generic defaults.
+// codes leave this function; the message is read only for its retry time.
+// Variants not listed fall to the descriptor's acp_rules and the generic
+// defaults. A quota fault cools down until acp_codex_quota_retry_ms says.
 acp_codex_classify_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, error_type, message, data_json: string) -> (fault: contracts.Provider_Fault, ok: bool) {
     if error_type == ACP_CODEX_ACCOUNT_MISSING do return {kind = .Auth_Required, scope = .Profile, reason_code = "codex_auth_required"}, true
     variant, status := acp_codex_error_info(data_json)
     switch variant {
     case "usageLimitExceeded":
-        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit", retry_after_ms = contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS}, true
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_usage_limit", retry_after_ms = acp_codex_quota_retry_ms(r, message, data_json, false)}, true
     case "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded":
-        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_spend_limit", retry_after_ms = contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS}, true
+        return {kind = .Quota_Exhausted, scope = .Profile, reason_code = "codex_spend_limit", retry_after_ms = acp_codex_quota_retry_ms(r, message, data_json, true)}, true
     case "rateLimitExceeded":
         return {kind = .Rate_Limited, scope = .Entry, reason_code = "codex_rate_limited", retry_after_ms = contracts.PROVIDER_FAULT_RATE_COOLDOWN_MS}, true
     case "modelNotFound":
@@ -82,6 +100,67 @@ acp_codex_classify_error :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: i
         }
     }
     return {}, false
+}
+
+// acp_codex_quota_retry_ms is how long a Codex quota fault cools down, the
+// first of: the latest reset among the exhausted rate-limit windows of the
+// last account/rateLimits/updated (for a spend limit, the individual
+// spend-control limit's reset when it is used up), the TurnError message's
+// "try again at <local time>" (TurnError carries no structured reset in
+// 0.174.0), else PROVIDER_FAULT_QUOTA_COOLDOWN_MS. Only a future time counts;
+// capped at PROVIDER_FAULT_MAX_RETRY_MS.
+acp_codex_quota_retry_ms :: proc(r: ^ACP_Runtime, message, data_json: string, spend: bool) -> i64 {
+    if r != nil && r.d.driver_state != nil {
+        if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits, time.now(), spend); ms > 0 do return ms
+    }
+    text := message
+    if text == "" {
+        // A notification's params hold the TurnError under "error".
+        obj := acp_event_object(data_json)
+        if nested, has := obj["error"].(json.Object); has do obj = nested
+        text = acp_event_string(obj, "message")
+    }
+    if ms, ok := contracts.provider_fault_retry_at_local(contracts.provider_fault_normalize(text, context.temp_allocator)); ok do return ms
+    return contracts.PROVIDER_FAULT_QUOTA_COOLDOWN_MS
+}
+
+// acp_codex_rate_limit_retry_ms is the time from now until the latest reset
+// among the exhausted windows (used_percent >= 100); with spend, the
+// individual spend-control limit counts when its remaining percent is 0
+// (stored as used 100). 0 when none is exhausted with a future reset.
+acp_codex_rate_limit_retry_ms :: proc(limits: ACP_Codex_Rate_Limits, now: time.Time, spend: bool) -> i64 {
+    latest: i64 = 0
+    windows := [?]ACP_Codex_Rate_Window{limits.primary, limits.secondary}
+    for w in windows do if w.known && w.used_percent >= 100 do latest = max(latest, w.resets_at)
+    if spend && limits.individual.known && limits.individual.used_percent >= 100 do latest = max(latest, limits.individual.resets_at)
+    if latest <= 0 do return 0
+    ms := time.duration_milliseconds(time.diff(now, time.unix(latest, 0)))
+    if ms < 1 do return 0
+    return min(i64(ms), contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+}
+
+// acp_codex_rate_limits_update merges an account/rateLimits/updated
+// notification ({rateLimits: RateLimitSnapshot}): a window present in the
+// update replaces the stored one; an absent or null window keeps the last
+// observed value (the schema's sparse-update rule).
+acp_codex_rate_limits_update :: proc(limits: ^ACP_Codex_Rate_Limits, params: json.Object) {
+    snapshot, ok := params["rateLimits"].(json.Object)
+    if !ok do return
+    window :: proc(v: json.Value, out: ^ACP_Codex_Rate_Window) {
+        w, is_obj := v.(json.Object)
+        if !is_obj do return
+        used, has_used := acp_event_integer(w, "usedPercent")
+        if !has_used do return
+        resets, _ := acp_event_integer(w, "resetsAt")
+        out^ = {known = true, used_percent = i64(used), resets_at = i64(resets)}
+    }
+    window(snapshot["primary"], &limits.primary)
+    window(snapshot["secondary"], &limits.secondary)
+    if individual, is_obj := snapshot["individualLimit"].(json.Object); is_obj {
+        remaining, has_remaining := acp_event_integer(individual, "remainingPercent")
+        resets, _ := acp_event_integer(individual, "resetsAt")
+        if has_remaining do limits.individual = {known = true, used_percent = 100 - i64(remaining), resets_at = i64(resets)}
+    }
 }
 
 // The codexErrorInfo variant name of a TurnError (or of an object holding
@@ -479,9 +558,15 @@ acp_codex_finish :: proc(r: ^ACP_Runtime,turn: json.Object) {
 // The fault of a failed turn: the terminal "error" notification seen during
 // the turn first (the same TurnError, classified when it arrived; a bare
 // turn.error message must not outrank its codexErrorInfo), else the turn's
-// own TurnError. Transient faults do not count.
+// own TurnError. Transient faults do not count. A quota fault classified
+// from the notification takes a rate-limit reset that arrived after it.
 acp_codex_turn_fault :: proc(r: ^ACP_Runtime,turn: json.Object) -> (contracts.Provider_Fault,bool) {
-    if fault,ok := acp_fault_record_get(acp_codex(r).turn_fault); ok && fault.kind!=.Transient do return fault,true
+    if fault,ok := acp_fault_record_get(acp_codex(r).turn_fault); ok && fault.kind!=.Transient {
+        if fault.kind==.Quota_Exhausted && (fault.reason_code=="codex_usage_limit" || fault.reason_code=="codex_spend_limit") {
+            if ms := acp_codex_rate_limit_retry_ms(acp_codex(r).rate_limits,time.now(),fault.reason_code=="codex_spend_limit"); ms>0 do fault.retry_after_ms=ms
+        }
+        return fault,true
+    }
     if turn_error,has := turn["error"].(json.Object); has {
         fault,ok := acp_classify_fault(r,.Turn_Failed,0,"",acp_event_string(turn_error,"message"),acp_event_json(turn_error))
         if ok && fault.kind!=.Transient do return fault,true
@@ -491,6 +576,11 @@ acp_codex_turn_fault :: proc(r: ^ACP_Runtime,turn: json.Object) -> (contracts.Pr
 
 acp_codex_notification :: proc(r: ^ACP_Runtime,method,params: string) {
     obj := acp_event_object(params)
+    // Account-wide and thread-less: kept for the reset time of a later quota fault.
+    if method=="account/rateLimits/updated" {
+        if obj!=nil && !r.d.replay_only do acp_codex_rate_limits_update(&acp_codex(r).rate_limits,obj)
+        return
+    }
     if obj==nil || r.d.replay_only || acp_event_string(obj,"threadId")!=r.session || r.d.phase!="prompt" do return
     if method=="turn/started" || method=="turn/completed" {
         turn,_ := obj["turn"].(json.Object)
