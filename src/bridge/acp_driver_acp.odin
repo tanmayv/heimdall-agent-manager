@@ -160,6 +160,8 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
             session, _ := obj["sessionId"].(json.String)
             if session == "" { acp_runtime_error(r, "acp_protocol_error"); return }
             acp_runtime_replace(&r.session, string(session))
+            // A new session has not reported a cost yet.
+            r.usage_cost_reported = false; r.usage_resume_pending = false
         }
         r.d.replay_only = false
         acp_runtime_replace(&r.d.config_json, result.result_json)
@@ -184,6 +186,9 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         case: acp_runtime_error(r, "acp_protocol_error"); return
         }
         acp_permissions_cancel(r)
+        usage := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+        acp_driver_acp_prompt_usage(r, result.id, obj, &usage)
+        acp_runtime_usage_emit(r, usage[:])
         // A provider that reports an upstream failure as a normal turn end
         // (Antigravity's quota error with end_turn) fails the runtime with the
         // classified fault, like a failed session/prompt, so the Hub fails over.
@@ -204,6 +209,7 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
 acp_driver_acp_open_session :: proc(r: ^ACP_Runtime) {
     if r.recovering {
         r.d.replay_only = true; acp_runtime_replace(&r.d.phase, "load")
+        acp_runtime_usage_resume(r)
         raw, _ := json.marshal(struct{sessionId, cwd: string, mcpServers: []string}{r.session, r.run_dir, {}}, allocator = context.temp_allocator)
         acp_runtime_request(r, "session/load", string(raw))
     } else {
@@ -372,8 +378,11 @@ acp_driver_acp_permission_relay :: proc(method, params, blocker, provider: strin
 
 // ACP `session/update` with sessionUpdate "usage_update" (UsageUpdate in the
 // ACP schema: used = tokens currently in context, size = context window,
-// optional cumulative cost, which the token snapshot does not carry).
-acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string) -> (usage: contracts.Ext_Usage, ok: bool) {
+// optional cost {amount, currency}, the session's cumulative cost). The
+// context becomes an Occupancy sample. A USD cost becomes a Cumulative cost
+// sample for the session stream with no tokens, so the ledger counts the
+// growth of the reported cost (REQ-USE-6); other currencies are ignored.
+acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string, out: ^[dynamic]contracts.Usage_Sample) {
     if method != "session/update" do return
     obj := acp_event_object(params)
     if acp_event_string(obj, "sessionId") != r.session do return
@@ -381,10 +390,68 @@ acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string) -> (usage:
     if acp_event_string(update, "sessionUpdate") != "usage_update" do return
     used, used_ok := acp_event_integer(update, "used")
     if !used_ok || used < 0 do return
-    usage = {context_tokens = used, source = ACP_USAGE_SOURCE}
-    if size, size_ok := acp_event_integer(update, "size"); size_ok && size > 0 {
-        usage.context_window, usage.has_context_window = size, true
+    occupancy := contracts.Usage_Sample{kind = .Occupancy, stream = r.session, context_tokens = used, has_context = true}
+    if size, size_ok := acp_event_integer(update, "size"); size_ok && size > 0 do occupancy.context_window = size
+    append(out, occupancy)
+    cost, _ := update["cost"].(json.Object)
+    if micros, ok := acp_usd_micros(cost); ok && acp_driver_acp_counts_consumption(r) {
+        // From now on this session's prompt usage is not estimated on top.
+        r.usage_cost_reported = true
+        append(out, contracts.Usage_Sample{kind = .Cumulative, stream = r.session, model = acp_driver_acp_usage_model(r),
+            cost_micros = micros, cost_kind = .Cumulative})
     }
-    return usage, true
+}
+
+// ACP Cost {amount: number, currency: string} as USD micros; ok=false for
+// another currency, a missing, negative or absurd amount.
+acp_usd_micros :: proc(cost: json.Object) -> (micros: i64, ok: bool) {
+    if cost == nil || !strings.equal_fold(strings.trim_space(acp_event_string(cost, "currency")), "USD") do return
+    amount: f64
+    #partial switch v in cost["amount"] {
+    case json.Integer: amount = f64(v)
+    case json.Float:   amount = f64(v)
+    case: return
+    }
+    // amount == amount rejects NaN; a million dollars bounds a session.
+    if !(amount == amount) || amount < 0 || amount > 1e6 do return
+    return i64(amount * 1e6 + 0.5), true
+}
+
+// PromptResponse.usage (ACP schema Usage: totalTokens, inputTokens,
+// outputTokens, thoughtTokens?, cachedReadTokens?, cachedWriteTokens?) is
+// the prompt's own usage, so it becomes a Request sample keyed by the
+// session, the input and the prompt's request id (unique across reconnects,
+// which restart request ids). inputTokens includes the cache reads and
+// writes; thoughts are part of the output. Once the session reported its own
+// cost the sample carries a zero reported cost delta, so the estimate is not
+// added to the reported cost.
+acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: json.Object, out: ^[dynamic]contracts.Usage_Sample) {
+    if !acp_driver_acp_counts_consumption(r) || r.session == "" do return
+    usage, _ := result["usage"].(json.Object)
+    if usage == nil do return
+    input, input_ok := acp_event_integer(usage, "inputTokens")
+    output, output_ok := acp_event_integer(usage, "outputTokens")
+    if !input_ok || !output_ok || input < 0 || output < 0 do return
+    read, _ := acp_event_integer(usage, "cachedReadTokens")
+    write, _ := acp_event_integer(usage, "cachedWriteTokens")
+    thought, _ := acp_event_integer(usage, "thoughtTokens")
+    read = clamp(read, 0, input)
+    write = clamp(write, 0, input - read)
+    sample := contracts.Usage_Sample{kind = .Request, model = acp_driver_acp_usage_model(r),
+        key = strings.concatenate({r.session, ":", r.d.current_input, ":", string(id)}, context.temp_allocator),
+        channels = {input_uncached = input - read - write, cache_read = read, cache_write = write, output = output, reasoning = clamp(thought, 0, output)}}
+    if r.usage_cost_reported do sample.cost_kind = .Delta
+    append(out, sample)
+}
+
+// Antigravity keeps reporting context only (no consumption samples): its
+// usage counts inputs differently (cached reads outside inputTokens).
+acp_driver_acp_counts_consumption :: proc(r: ^ACP_Runtime) -> bool {
+    return r.provider != "antigravity"
+}
+
+// The model that prices generic ACP usage: the selected model, else "".
+acp_driver_acp_usage_model :: proc(r: ^ACP_Runtime) -> string {
+    return r.model if acp_runtime_model_selected(r) else ""
 }
 ACP_USAGE_SOURCE :: "acp_usage_update"

@@ -53,6 +53,10 @@ Bridge_Ext_Token_Usage :: struct {
 	// reported_window differs from the config/default resolution by > 10%.
 	// Never set while an override is in force.
 	window_mismatch:     bool,
+	// owned; concrete model id from the latest usage block that named one
+	// (usage.model, e.g. claude-opus-4-7 for an `opus` launch); "" = never
+	// reported. A change re-resolves the window (extension_ingest.odin).
+	observed_model:      string,
 	has_output_total:    bool,
 	output_tokens_total: i64,
 	compactions:         i64,
@@ -62,6 +66,21 @@ Bridge_Ext_Token_Usage :: struct {
 	// Neither is set for a provider without an extension (Pi): flag omitted.
 	has_usage_cap:       bool,
 	usage_supported:     bool,
+	// Consumption for the run (usage_ledger.odin): every request's input,
+	// cache, output and cost counted once. Unlike the counters above it
+	// survives /clear, a new session and a rollover restart; only a hub
+	// stop/restart (bridge_ext_token_capture_final with reset_live) moves it
+	// into the final and starts a new run. ledger_ready = initialised (or
+	// loaded from <data>/usage/<id>.json); ledger_seq counts ledger changes
+	// (file order is kept by a bridge-wide sequence, extension_usage_ledger.odin).
+	ledger:              Usage_Ledger,
+	ledger_ready:        bool,
+	ledger_seq:          u64,
+	// Context comes from the bridge's own transcript cursor
+	// (usage_transcript_cursor.odin); the hook's usage block is then ignored.
+	// False when the bridge could not open the transcript (the hook's block
+	// is the fallback).
+	transcript_ok:       bool,
 
 	// Upstream throttle state (not part of the snapshot).
 	dirty:               bool, // changed since the last push
@@ -78,16 +97,24 @@ bridge_ext_token_usage_reset :: proc(u: ^Bridge_Ext_Token_Usage, session_id: str
 	delete(u.session_id); delete(u.context_source)
 	dirty, has_pushed, last_at, last_ctx := u.dirty, u.has_pushed, u.last_push_at_ms, u.last_push_context
 	window, source, resolved, resolved_src, reported, mismatch := u.context_window, u.window_source, u.resolved_window, u.resolved_source, u.reported_window, u.window_mismatch
+	// The observed model is part of the window state: it keeps resolving the
+	// same window after /clear, like the window fields above.
+	observed := u.observed_model
 	has_cap, supported := u.has_usage_cap, u.usage_supported
+	// Consumption is per run, not per session (REQ-USE-3).
+	ledger, ledger_ready, ledger_seq, transcript_ok := u.ledger, u.ledger_ready, u.ledger_seq, u.transcript_ok
 	u^ = {}
+	u.ledger, u.ledger_ready, u.ledger_seq, u.transcript_ok = ledger, ledger_ready, ledger_seq, transcript_ok
 	u.session_id = new_id
 	u.dirty, u.has_pushed, u.last_push_at_ms, u.last_push_context = dirty, has_pushed, last_at, last_ctx
 	u.context_window, u.window_source, u.resolved_window, u.resolved_source, u.reported_window, u.window_mismatch = window, source, resolved, resolved_src, reported, mismatch
+	u.observed_model = observed
 	u.has_usage_cap, u.usage_supported = has_cap, supported
 }
 
 bridge_ext_token_usage_destroy :: proc(u: ^Bridge_Ext_Token_Usage) {
-	delete(u.session_id); delete(u.context_source)
+	delete(u.session_id); delete(u.context_source); delete(u.observed_model)
+	if u.ledger_ready do usage_ledger_destroy(&u.ledger)
 	u^ = {}
 }
 
@@ -122,22 +149,8 @@ bridge_ext_token_usage_apply :: proc(u: ^Bridge_Ext_Token_Usage, ev: contracts.E
 		changed = true
 	}
 	if ev.has_usage {
-		ctx := max(ev.usage.context_tokens, 0)
-		// est_tokens_total is a running sum of tool traffic and is kept across
-		// compactions; only the provider's context figure drops.
-		if u.has_context && u.context_tokens > 0 && ctx * 100 <= u.context_tokens * (100 - BRIDGE_EXT_COMPACTION_DROP_PCT) {
-			u.compactions += 1
-		}
-		u.has_context = true
-		u.context_tokens = ctx
-		if ev.usage.source != u.context_source {
-			delete(u.context_source)
-			u.context_source = strings.clone(ev.usage.source)
-		}
-		if ev.usage.has_context_window && ev.usage.context_window > 0 && ev.usage.context_window <= BRIDGE_CONTEXT_WINDOW_MAX {
-			u.reported_window = ev.usage.context_window
-			bridge_ext_token_usage_window_recompute(u)
-		}
+		window := ev.usage.context_window if ev.usage.has_context_window else 0
+		bridge_ext_token_usage_observe_context(u, ev.usage.context_tokens, ev.usage.source, window, ev.usage.model)
 		if ev.usage.has_output_tokens_total {
 			u.has_output_total = true
 			u.output_tokens_total = max(ev.usage.output_tokens_total, 0)
@@ -149,6 +162,87 @@ bridge_ext_token_usage_apply :: proc(u: ^Bridge_Ext_Token_Usage, ev: contracts.E
 		u.dirty = true
 	}
 	return
+}
+
+// bridge_ext_token_usage_observe_context records a provider context report
+// (from the hook's usage block or the bridge's transcript cursor): the
+// occupancy, its source, a reported window (0 = none) and the concrete model.
+// A drop of BRIDGE_EXT_COMPACTION_DROP_PCT or more counts as a compaction.
+// The caller re-resolves the window when the model changed (it may not take
+// the window-config lock here).
+bridge_ext_token_usage_observe_context :: proc(u: ^Bridge_Ext_Token_Usage, context_tokens: i64, source: string, window: i64, model: string) {
+	ctx := max(context_tokens, 0)
+	// est_tokens_total is a running sum of tool traffic and is kept across
+	// compactions; only the provider's context figure drops.
+	if u.has_context && u.context_tokens > 0 && ctx * 100 <= u.context_tokens * (100 - BRIDGE_EXT_COMPACTION_DROP_PCT) {
+		u.compactions += 1
+	}
+	u.has_context = true
+	u.context_tokens = ctx
+	if source != u.context_source {
+		delete(u.context_source)
+		u.context_source = strings.clone(source)
+	}
+	if window > 0 && window <= BRIDGE_CONTEXT_WINDOW_MAX {
+		u.reported_window = window
+		bridge_ext_token_usage_window_recompute(u)
+	}
+	bridge_ext_token_usage_observe_model(u, model)
+}
+
+// bridge_ext_token_usage_ledger_ensure initialises an empty ledger (new run)
+// when none is loaded. Allocates with context.allocator.
+bridge_ext_token_usage_ledger_ensure :: proc(u: ^Bridge_Ext_Token_Usage) {
+	if u.ledger_ready do return
+	usage_ledger_init(&u.ledger)
+	u.ledger_ready = true
+}
+
+// bridge_ext_token_usage_apply_samples counts provider usage samples into the
+// run's ledger (dedup, cumulative deltas, cost: usage_ledger_apply) and marks
+// the snapshot dirty when anything was counted. Context is not touched here.
+// Caller holds bridge_ext_mutex; sample strings may be borrowed.
+bridge_ext_token_usage_apply_samples :: proc(u: ^Bridge_Ext_Token_Usage, provider: string, samples: []contracts.Usage_Sample, now: i64) -> (changed: bool) {
+	if len(samples) == 0 do return false
+	bridge_ext_token_usage_ledger_ensure(u)
+	for s in samples {
+		d := usage_ledger_apply(&u.ledger, provider, s)
+		if d.counted do changed = true
+	}
+	// The ledger may also have moved baselines or dedup state; persist it.
+	u.ledger_seq += 1
+	if changed {
+		u.updated_at_ms = now
+		u.dirty = true
+	}
+	return
+}
+
+// bridge_ext_token_usage_prime_samples records samples as already counted
+// (history a resumed session replays). Caller holds bridge_ext_mutex.
+bridge_ext_token_usage_prime_samples :: proc(u: ^Bridge_Ext_Token_Usage, samples: []contracts.Usage_Sample) {
+	if len(samples) == 0 do return
+	bridge_ext_token_usage_ledger_ensure(u)
+	for s in samples do usage_ledger_prime(&u.ledger, s)
+	u.ledger_seq += 1
+}
+
+// bridge_ext_token_usage_output_total is output_tokens_total as sent
+// upstream: the ledger's output once it counted anything, else the hook's
+// transcript-tail figure (has=false when neither exists).
+bridge_ext_token_usage_output_total :: proc(u: Bridge_Ext_Token_Usage) -> (total: i64, has: bool) {
+	if u.ledger_ready && usage_ledger_has_usage(u.ledger) do return u.ledger.totals.output, true
+	return u.output_tokens_total, u.has_output_total
+}
+
+// bridge_ext_token_usage_observe_model records a usage block's concrete model
+// id and reports whether it changed. "" (not reported) keeps the last one.
+bridge_ext_token_usage_observe_model :: proc(u: ^Bridge_Ext_Token_Usage, model: string) -> bool {
+	model := strings.trim_space(model)
+	if model == "" || model == u.observed_model do return false
+	delete(u.observed_model)
+	u.observed_model = strings.clone(model)
+	return true
 }
 
 bridge_ext_token_usage_window :: proc(u: Bridge_Ext_Token_Usage) -> i64 {
@@ -290,6 +384,8 @@ bridge_ext_token_usage_clone :: proc(u: Bridge_Ext_Token_Usage) -> Bridge_Ext_To
 	out := u
 	out.session_id = strings.clone(u.session_id)
 	out.context_source = strings.clone(u.context_source)
+	out.observed_model = strings.clone(u.observed_model)
+	if u.ledger_ready do out.ledger = usage_ledger_clone(u.ledger)
 	out.dirty, out.has_pushed, out.last_push_at_ms, out.last_push_context = false, false, 0, 0
 	return out
 }
@@ -307,6 +403,10 @@ bridge_ext_token_mark_pushed :: proc(u: ^Bridge_Ext_Token_Usage, now: i64) {
 // warn_pct and rollover_pct (shipped config thresholds) are always present;
 // reported_window and window_mismatch appear once the provider reported a
 // window. usage_supported is written once a hello was seen. run_count > 0 is written as the run the counters belong to.
+// consumption (the run's ledger) is written once the bridge read the
+// transcript or the ledger counted anything;
+// output_tokens_total then equals consumption.output, for hubs that predate
+// consumption.
 bridge_ext_token_usage_write_json :: proc(b: ^strings.Builder, u: Bridge_Ext_Token_Usage, run_count := 0) {
 	strings.write_string(b, fmt.tprintf("{{\"tool_calls\":%d,\"est_tokens_total\":%d", u.tool_calls, u.est_tokens_total))
 	if u.has_context {
@@ -324,8 +424,25 @@ bridge_ext_token_usage_write_json :: proc(b: ^strings.Builder, u: Bridge_Ext_Tok
 	strings.write_string(b, fmt.tprintf(",\"warn_pct\":%d,\"rollover_pct\":%d", warn_pct, rollover_pct))
 	if u.reported_window > 0 do strings.write_string(b, fmt.tprintf(",\"reported_window\":%d,\"window_mismatch\":%v", u.reported_window, u.window_mismatch))
 	if pct := bridge_ext_token_usage_context_pct(u); pct >= 0 do strings.write_string(b, fmt.tprintf(",\"context_pct\":%d", pct))
-	if u.has_output_total do strings.write_string(b, fmt.tprintf(",\"output_tokens_total\":%d", u.output_tokens_total))
+	if total, has := bridge_ext_token_usage_output_total(u); has do strings.write_string(b, fmt.tprintf(",\"output_tokens_total\":%d", total))
+	// Zeros only when they are real: the transcript was read, or something counted.
+	if u.ledger_ready && (u.transcript_ok || usage_ledger_has_usage(u.ledger)) do bridge_ext_token_usage_write_consumption(b, u.ledger)
 	if u.has_usage_cap do strings.write_string(b, fmt.tprintf(",\"usage_supported\":%v", u.usage_supported))
 	if run_count > 0 do strings.write_string(b, fmt.tprintf(",\"run_count\":%d", run_count))
 	strings.write_string(b, fmt.tprintf(",\"compactions\":%d,\"updated_at_ms\":%d}}", u.compactions, u.updated_at_ms))
+}
+
+// bridge_ext_token_usage_write_consumption writes `,"consumption":{…}`: the
+// run's consumption channels (input = uncached input; reasoning is part of
+// output), counted requests, the effective cost in USD micros with its
+// source (estimate|reported|mixed, "" when nothing was priced), whether every
+// counted token had a price, and the run epoch.
+bridge_ext_token_usage_write_consumption :: proc(b: ^strings.Builder, ledger: Usage_Ledger) {
+	l := ledger
+	c := l.totals
+	strings.write_string(b, fmt.tprintf(`,"consumption":{{"input":%d,"cache_read":%d,"cache_write":%d,"output":%d,"reasoning":%d,"requests":%d,"cost_usd_micros":%d,"cost_source":"%s","priced_all":%v,"epoch":"`,
+		c.input_uncached, c.cache_read, c.cache_write, c.output, c.reasoning, l.requests, l.cost_micros,
+		usage_cost_source_name(usage_ledger_cost_source(&l)), l.priced_all))
+	bridge_local_write_json_string(b, l.epoch)
+	strings.write_string(b, `"}`)
 }

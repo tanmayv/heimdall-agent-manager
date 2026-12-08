@@ -35,6 +35,13 @@ Bridge_Ext_Instance_State :: struct {
 	// session_id whose usage_unavailable was already logged (once per session;
 	// only logged when the provider hello advertised the usage capability).
 	usage_dark_logged_session: string,
+	// A transcript cursor pass (extension_usage_ledger.odin) is running for
+	// this instance outside bridge_ext_mutex; a concurrent event registers
+	// its transcripts and sets usage_rerun instead of reading itself.
+	usage_inflight:    bool,
+	// An event arrived while a pass was running; the pass reads once more
+	// before clearing usage_inflight.
+	usage_rerun:       bool,
 }
 
 Bridge_Ext_Ingest_Result :: struct {
@@ -51,6 +58,11 @@ bridge_ext_states: [dynamic]Bridge_Ext_Instance_State
 // so every proc that allocates into it pins the heap allocator.
 @(private = "file")
 bridge_ext_allocator :: proc() -> runtime.Allocator {
+	return bridge_ext_heap()
+}
+
+// bridge_ext_heap is the allocator of everything kept in bridge_ext_states.
+bridge_ext_heap :: proc() -> runtime.Allocator {
 	return runtime.heap_allocator()
 }
 
@@ -70,6 +82,13 @@ bridge_ext_state_locked :: proc(instance_id: string) -> ^Bridge_Ext_Instance_Sta
 	if len(bridge_ext_states) >= BRIDGE_EXT_MAX_INSTANCES do return nil
 	append(&bridge_ext_states, Bridge_Ext_Instance_State{agent_instance_id = strings.clone(instance_id)})
 	return &bridge_ext_states[len(bridge_ext_states) - 1]
+}
+
+// bridge_ext_state_get_locked returns instance_id's state, creating it (nil
+// past BRIDGE_EXT_MAX_INSTANCES). Caller holds bridge_ext_mutex and sets
+// context.allocator to bridge_ext_heap().
+bridge_ext_state_get_locked :: proc(instance_id: string) -> ^Bridge_Ext_Instance_State {
+	return bridge_ext_state_locked(instance_id)
 }
 
 // bridge_ext_raw_tool_input returns the event's tool.input object as JSON (temp
@@ -101,6 +120,17 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 	// whose context comes from its extension (an ACP child that loads the
 	// user's plugin still runs hooks; its protocol owns usage and context).
 	ext_owns_context := bridge_runtime_context_accepts(instance_id, .Extension)
+	// A resumed session replays its transcript: a cursor first created in this
+	// batch primes that history instead of counting it (the hook sends the
+	// hello and the session start of one SessionStart together).
+	resume := false
+	for raw in raws {
+		if !strings.contains(raw, `"resume"`) do continue
+		if ev, perr := contracts.ext_parse_event(raw); perr == .None {
+			if ev.kind == .Session && ev.session_phase == "start" && ev.session_source == "resume" do resume = true
+			contracts.ext_event_destroy(&ev)
+		}
+	}
 	for raw, i in raws {
 		ev, perr := contracts.ext_parse_event(raw)
 		if perr != .None {
@@ -152,8 +182,24 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		}
 		s.last_event_at_ms = now
 		s.events_accepted += 1
-		token_changed := ext_owns_context && bridge_ext_token_fold_locked(s, instance_id, ev, now)
+		token_changed, model_changed: bool
+		if ext_owns_context {
+			// The hook's usage block (a 64 KiB tail read) is only the fallback
+			// for a transcript the bridge cannot open.
+			folded := ev
+			if s.token_usage.transcript_ok do folded.has_usage = false
+			token_changed, model_changed = bridge_ext_token_fold_locked(s, instance_id, folded, now)
+		}
 		sync.mutex_unlock(&bridge_ext_mutex)
+		// Consumption and context from the bridge's own transcript cursor
+		// (file I/O, outside bridge_ext_mutex). After the fold, so a session
+		// start's reset never wipes the context the cursor just read.
+		if ext_owns_context {
+			cursor_changed, cursor_model_changed := bridge_ext_usage_transcript_step(instance_id, ev, main_agent, resume, now)
+			token_changed ||= cursor_changed
+			model_changed ||= cursor_model_changed
+		}
+		if model_changed do bridge_ext_observed_window_refresh(instance_id)
 		// Only the throttled snapshot goes upstream (agent_instance_status.token_usage).
 		if token_changed do bridge_ext_token_enqueue_due(now, instance_id)
 		res.accepted += 1
@@ -162,16 +208,20 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 }
 
 // bridge_ext_token_fold_locked folds one event into the instance's token
-// accumulator. Caller holds bridge_ext_mutex.
+// accumulator. Caller holds bridge_ext_mutex. model_changed: the usage named a
+// new concrete model; the caller re-resolves the window after unlocking
+// (bridge_ext_observed_window_refresh).
 @(private = "file")
-bridge_ext_token_fold_locked :: proc(s: ^Bridge_Ext_Instance_State, instance_id: string, ev: contracts.Ext_Event, now: i64) -> bool {
-	token_changed := bridge_ext_token_usage_apply(&s.token_usage, ev, now)
+bridge_ext_token_fold_locked :: proc(s: ^Bridge_Ext_Instance_State, instance_id: string, ev: contracts.Ext_Event, now: i64) -> (token_changed, model_changed: bool) {
+	observed := strings.trim_space(ev.usage.model)
+	model_changed = ev.has_usage && observed != "" && observed != s.token_usage.observed_model
+	token_changed = bridge_ext_token_usage_apply(&s.token_usage, ev, now)
 	if ev.usage_unavailable && s.token_usage.usage_supported && ev.session_id != "" && s.usage_dark_logged_session != ev.session_id {
 		delete(s.usage_dark_logged_session)
 		s.usage_dark_logged_session = strings.clone(ev.session_id)
 		fmt.eprintfln("extension: %s transcript usage unavailable for instance %s session %s; context usage will not be reported (logged once per session)", ev.provider, instance_id, ev.session_id)
 	}
-	return token_changed
+	return
 }
 
 // bridge_ext_usage_observe feeds a provider usage report that did not arrive
@@ -189,14 +239,16 @@ bridge_ext_usage_observe :: proc(instance_id: string, ev: contracts.Ext_Event, n
 	sync.mutex_lock(&bridge_ext_mutex)
 	s := bridge_ext_state_locked(instance_id)
 	if s == nil { sync.mutex_unlock(&bridge_ext_mutex); return }
-	token_changed := bridge_ext_token_fold_locked(s, instance_id, ev, now)
+	token_changed, model_changed := bridge_ext_token_fold_locked(s, instance_id, ev, now)
 	sync.mutex_unlock(&bridge_ext_mutex)
+	if model_changed do bridge_ext_observed_window_refresh(instance_id)
 	if token_changed do bridge_ext_token_enqueue_due(now, instance_id)
 }
 
 // bridge_ext_usage_snapshot is the runtime interface's usage read: the
 // instance's accumulated usage from extension events and ACP protocol usage
-// alike (one accumulator, G7). source is temp-allocated.
+// alike (one accumulator, G7), with the run's consumption channels from the
+// usage ledger once it counted anything. source is temp-allocated.
 bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_Usage, ok: bool) {
 	sync.mutex_lock(&bridge_ext_mutex)
 	defer sync.mutex_unlock(&bridge_ext_mutex)
@@ -207,7 +259,9 @@ bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_
 		window := bridge_ext_token_usage_window(u)
 		return contracts.Ext_Usage{context_tokens = u.context_tokens, output_tokens_total = u.output_tokens_total,
 			has_output_tokens_total = u.has_output_total, context_window = window, has_context_window = window > 0,
-			source = strings.clone(u.context_source, context.temp_allocator)}, true
+			model = strings.clone(u.observed_model, context.temp_allocator),
+			source = strings.clone(u.context_source, context.temp_allocator),
+			consumption = u.ledger.totals, has_consumption = u.ledger_ready && usage_ledger_has_usage(u.ledger)}, true
 	}
 	return {}, false
 }
@@ -297,6 +351,8 @@ bridge_ext_handle_rpc :: proc(request_id, method, params: string, rec: Bridge_Lo
 
 Bridge_Ext_Context_Window_Instance :: struct {
 	agent_instance_id, provider, model, provider_profile, resolved_model: string,
+	// Concrete model id last seen in the instance's usage ("" = none yet).
+	observed_model: string,
 	// Provider-reported window and mismatch flag (0 / false when never reported
 	// or when an override is in force).
 	reported_window: i64,
@@ -315,6 +371,8 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 	context.allocator = bridge_ext_allocator()
 	if strings.trim_space(instance_id) == "" || run_count <= 0 do return false
 	captured := false
+	ledger_bytes: []byte
+	ledger_seq: u64
 	sync.mutex_lock(&bridge_ext_mutex)
 	for &s in bridge_ext_states {
 		if s.agent_instance_id != instance_id do continue
@@ -327,6 +385,9 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 			captured = true
 		}
 		if reset_live {
+			// The final keeps the finished run's consumption (cloned above);
+			// the live ledger starts a new run (new epoch, cursors kept).
+			ledger_bytes, ledger_seq = bridge_ext_usage_ledger_new_run_locked(&s.token_usage)
 			bridge_ext_token_usage_reset(&s.token_usage, "")
 			s.token_usage.updated_at_ms = now if now > 0 else max(s.token_final.updated_at_ms, 1)
 			s.token_usage.dirty = true
@@ -334,6 +395,7 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 		break
 	}
 	sync.mutex_unlock(&bridge_ext_mutex)
+	bridge_ext_usage_persist(instance_id, ledger_bytes, ledger_seq)
 	if captured {
 		sync.mutex_lock(&bridge_runtime_mutex)
 		bridge_runtime_enqueue_status_push_locked(instance_id)
@@ -343,16 +405,31 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 }
 
 // bridge_ext_note_launch records an instance's provider/model/profile at launch
-// and resolves its context window. Resolution runs before bridge_ext_mutex is
-// taken: it reads the discovery cache and the window config under their own locks.
+// and resolves its context window. Resolution runs outside bridge_ext_mutex:
+// it reads the discovery cache and the window config under their own locks.
+// The model observed in an earlier run's usage still counts when the launch
+// keeps the same provider and model; a different launch model forgets it.
 bridge_ext_note_launch :: proc(instance_id, provider, model, provider_profile: string) {
 	context.allocator = bridge_ext_allocator()
 	if strings.trim_space(instance_id) == "" do return
+	observed: string
+	{
+		sync.mutex_lock(&bridge_ext_mutex)
+		for st in bridge_ext_states {
+			if st.agent_instance_id != instance_id do continue
+			if st.launch_provider == provider && st.model == model do observed = strings.clone(st.token_usage.observed_model, context.temp_allocator)
+			break
+		}
+		sync.mutex_unlock(&bridge_ext_mutex)
+	}
 	resolved := bridge_context_window_resolved_model(provider, model, provider_profile)
-	r := bridge_context_window_resolve(provider, model, resolved)
+	r := bridge_context_window_resolve(provider, model, resolved, observed)
 	sync.mutex_lock(&bridge_ext_mutex)
 	s := bridge_ext_state_locked(instance_id)
 	if s != nil {
+		if observed == "" {
+			delete(s.token_usage.observed_model); s.token_usage.observed_model = ""
+		}
 		delete(s.usage_dark_logged_session); s.usage_dark_logged_session = ""
 		delete(s.launch_provider); delete(s.model); delete(s.provider_profile); delete(s.resolved_model)
 		s.launch_provider = strings.clone(provider)
@@ -378,6 +455,7 @@ bridge_ext_context_window_instances :: proc() -> [dynamic]Bridge_Ext_Context_Win
 			strings.clone(s.model, context.temp_allocator),
 			strings.clone(s.provider_profile, context.temp_allocator),
 			strings.clone(s.resolved_model, context.temp_allocator),
+			strings.clone(s.token_usage.observed_model, context.temp_allocator),
 			s.token_usage.reported_window,
 			s.token_usage.window_mismatch,
 		})
@@ -392,17 +470,53 @@ bridge_ext_context_windows_refresh :: proc() {
 	insts := bridge_ext_context_window_instances()
 	if len(insts) == 0 do return
 	resolutions := make([]Bridge_Context_Window_Resolution, len(insts), context.temp_allocator)
-	for inst, i in insts do resolutions[i] = bridge_context_window_resolve(inst.provider, inst.model, inst.resolved_model)
+	for inst, i in insts do resolutions[i] = bridge_context_window_resolve(inst.provider, inst.model, inst.resolved_model, inst.observed_model)
 	sync.mutex_lock(&bridge_ext_mutex)
 	for inst, i in insts {
 		for &s in bridge_ext_states {
 			if s.agent_instance_id != inst.agent_instance_id do continue
-			_ = bridge_ext_token_usage_set_window(&s.token_usage, resolutions[i])
+			// A newer observed model is re-resolved by its own refresh.
+			if s.token_usage.observed_model == inst.observed_model do _ = bridge_ext_token_usage_set_window(&s.token_usage, resolutions[i])
 			break
 		}
 	}
 	sync.mutex_unlock(&bridge_ext_mutex)
 	_ = bridge_ext_token_enqueue_due(bridge_runtime_now_ms())
+}
+
+// bridge_ext_observed_window_refresh re-resolves one launched instance's window
+// after its usage named a new concrete model. Overrides still win (the resolve
+// order), and a provider-reported window still replaces the table result
+// (bridge_ext_token_usage_window_recompute), so the context % follows. An
+// instance without a launch record keeps the default. The caller enqueues the
+// push (the snapshot is dirty when the window changed).
+bridge_ext_observed_window_refresh :: proc(instance_id: string) {
+	context.allocator = bridge_ext_allocator()
+	provider, model, resolved, observed: string
+	{
+		sync.mutex_lock(&bridge_ext_mutex)
+		for s in bridge_ext_states {
+			if s.agent_instance_id != instance_id do continue
+			provider = strings.clone(s.launch_provider, context.temp_allocator)
+			model = strings.clone(s.model, context.temp_allocator)
+			resolved = strings.clone(s.resolved_model, context.temp_allocator)
+			observed = strings.clone(s.token_usage.observed_model, context.temp_allocator)
+			break
+		}
+		sync.mutex_unlock(&bridge_ext_mutex)
+	}
+	if provider == "" || observed == "" do return
+	r := bridge_context_window_resolve(provider, model, resolved, observed)
+	sync.mutex_lock(&bridge_ext_mutex)
+	defer sync.mutex_unlock(&bridge_ext_mutex)
+	for &s in bridge_ext_states {
+		if s.agent_instance_id != instance_id do continue
+		// Skip when a newer model or launch raced in; that path resolves itself.
+		if s.token_usage.observed_model == observed && s.model == model && s.launch_provider == provider {
+			_ = bridge_ext_token_usage_set_window(&s.token_usage, r)
+		}
+		return
+	}
 }
 
 // bridge_ext_context_window_for reports an instance's resolved window, its

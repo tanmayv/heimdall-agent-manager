@@ -104,3 +104,53 @@ test_agent_token_usage_accepts_epoch_millisecond_timestamp :: proc(t: ^testing.T
 	_, ok = agent_token_usage_from_json(`{"tool_calls":1,"est_tokens_total":1,"compactions":0,"updated_at_ms":1000000000000000000}`)
 	testing.expect(t, !ok, "absurd timestamp rejected")
 }
+
+// The optional consumption object (REQ-USE-3/7) is validated and re-emitted
+// canonically; an invalid one is dropped without losing the snapshot.
+@(test)
+test_agent_token_usage_consumption_round_trip :: proc(t: ^testing.T) {
+	u, ok := agent_token_usage_from_json(`{"tool_calls":1,"est_tokens_total":2,"run_count":3,"consumption":{"epoch":"a1b2c3d4e5f60718","priced_all":false,"cost_source":"mixed","cost_usd_micros":4200,"requests":7,"reasoning":30,"output":300,"cache_write":40,"cache_read":5000,"input":60,"extra":1},"compactions":0,"updated_at_ms":9}`)
+	testing.expect(t, ok)
+	testing.expect(t, u.has_consumption)
+	testing.expect_value(t, agent_token_consumption_total(u.consumption), i64(5400))
+	testing.expect_value(t, agent_token_usage_json(u, context.temp_allocator), `{"tool_calls":1,"est_tokens_total":2,"run_count":3,"consumption":{"input":60,"cache_read":5000,"cache_write":40,"output":300,"reasoning":30,"requests":7,"cost_usd_micros":4200,"cost_source":"mixed","priced_all":false,"epoch":"a1b2c3d4e5f60718"},"compactions":0,"updated_at_ms":9}`)
+	testing.expect_value(t, agent_token_cost_flags(u.consumption), AGENT_TOKEN_COST_ESTIMATE | AGENT_TOKEN_COST_REPORTED | AGENT_TOKEN_COST_UNPRICED)
+	// Canonical output parses back to the same value.
+	again, again_ok := agent_token_usage_from_json(agent_token_usage_json(u, context.temp_allocator))
+	testing.expect(t, again_ok)
+	testing.expect_value(t, again, u)
+
+	// Minimal object: optional members default; unknown cost source and bad epoch dropped;
+	// reasoning is clamped to output (it is a subset).
+	u, ok = agent_token_usage_from_json(`{"tool_calls":1,"est_tokens_total":2,"consumption":{"input":1,"output":2,"reasoning":9,"cost_source":"guess","epoch":"bad epoch!"},"compactions":0,"updated_at_ms":9}`)
+	testing.expect(t, ok && u.has_consumption)
+	testing.expect_value(t, agent_token_usage_json(u, context.temp_allocator), `{"tool_calls":1,"est_tokens_total":2,"consumption":{"input":1,"cache_read":0,"cache_write":0,"output":2,"reasoning":2,"requests":0,"cost_usd_micros":0,"priced_all":false},"compactions":0,"updated_at_ms":9}`)
+
+	// Invalid consumption: the snapshot survives, consumption is dropped.
+	for bad in ([]string{`{"output":1}`, `{"input":-1,"output":1}`, `{"input":1,"output":"2"}`, `{"input":1,"output":1,"cache_read":1.5}`, `{"input":10000000000000,"output":1}`, `[]`}) {
+		raw := fmt.tprintf(`{{"tool_calls":1,"est_tokens_total":2,"context_tokens":5,"consumption":%s,"compactions":0,"updated_at_ms":9}}`, bad)
+		v, v_ok := agent_token_usage_from_json(raw)
+		testing.expectf(t, v_ok, "snapshot kept for %s", bad)
+		testing.expectf(t, !v.has_consumption, "consumption dropped for %s", bad)
+		testing.expect(t, v.has_context)
+		testing.expect(t, !strings.contains(agent_token_usage_json(v, context.temp_allocator), "consumption"))
+	}
+}
+
+@(test)
+test_agent_token_cost_helpers :: proc(t: ^testing.T) {
+	testing.expect_value(t, agent_token_cost_usd_string(0), "0.000000")
+	testing.expect_value(t, agent_token_cost_usd_string(1_234_567), "1.234567")
+	testing.expect_value(t, agent_token_cost_usd_string(-5), "0.000000")
+	testing.expect_value(t, agent_token_cost_source_from_flags(0), "none")
+	testing.expect_value(t, agent_token_cost_source_from_flags(AGENT_TOKEN_COST_ESTIMATE), "estimate")
+	testing.expect_value(t, agent_token_cost_source_from_flags(AGENT_TOKEN_COST_REPORTED | AGENT_TOKEN_COST_UNPRICED), "reported")
+	testing.expect_value(t, agent_token_cost_source_from_flags(AGENT_TOKEN_COST_ESTIMATE | AGENT_TOKEN_COST_REPORTED), "mixed")
+	// Nothing consumed: no "unpriced" bit even when priced_all is false.
+	testing.expect_value(t, agent_token_cost_flags(Agent_Token_Consumption{}), 0)
+
+	inst := Agent_Instance{has_token_totals = true, token_total_context_tokens = 9, token_runs_counted = 2, token_totals_last_run = 2,
+		token_total_input_uncached = 1, token_total_cache_read = 2, token_total_cache_write = 3, token_total_consumed_output = 4, token_total_reasoning = 1,
+		token_total_cost_usd_micros = 1_500_000, token_cost_reported = AGENT_TOKEN_COST_REPORTED, token_consumption_runs = 1}
+	testing.expect_value(t, agent_token_totals_json(inst, context.temp_allocator), `{"total_context_tokens":9,"total_est_tool_tokens":0,"total_output_tokens":0,"runs_counted":2,"last_run_counted":2,"consumed":{"input":1,"cache_read":2,"cache_write":3,"output":4,"reasoning":1},"cost_usd":1.500000,"cost_source":"reported","consumption_runs":1}`)
+}

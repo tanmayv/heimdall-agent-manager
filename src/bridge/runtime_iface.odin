@@ -89,6 +89,8 @@ Agent_Runtime :: struct {
 	// nil: nothing to stop.
 	stop:         proc(instance: string),
 	can_steer:    proc(instance: string) -> bool,
+	// Context occupancy plus the run's consumption channels
+	// (Ext_Usage.consumption, has_consumption).
 	usage:        proc(instance: string) -> (contracts.Ext_Usage, bool),
 	// Why: the hub reports inputs the user has read; their queued notices must
 	// not be delivered afterwards (acp_inputs_read).

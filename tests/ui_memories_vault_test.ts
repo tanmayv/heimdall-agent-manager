@@ -164,7 +164,7 @@ test('memory mutations seal all prose or refuse before fetch, but metadata-only 
   const previousFetch = globalThis.fetch;
   const capture = installFetchCapture();
   const text = { title: 'private title', description: 'private description', body: 'private body', evidence: 'private evidence' };
-  const audience = { scope: 'project', projectId: 'proj_test', templateId: 'tmpl_reviewer' } as const;
+  const audience = { scope: 'project', projectId: 'proj_test', templateId: 'tmpl_reviewer', agentId: 'agt_reviewer' } as const;
   const scoped = { ...text, ...audience };
   const writes = [
     () => store.dispatch(memoryApi.endpoints.createMemory.initiate(scoped)),
@@ -190,6 +190,8 @@ test('memory mutations seal all prose or refuse before fetch, but metadata-only 
       assert.equal(body.scope, 'project');
       assert.equal(body.project_id, 'proj_test');
       assert.equal(body.template_id, 'tmpl_reviewer');
+      assert.equal(body.agent_id, 'agt_reviewer');
+      assert.equal(body.agent_ids, undefined, 'the plural legacy key never crosses the wire');
     }
     const sealedBody = capture.requests[0].body.body;
 
