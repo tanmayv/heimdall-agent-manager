@@ -177,6 +177,7 @@ function MemoryAudience({ scope }: { scope: NonNullable<AttentionItem['context']
       {scope.projects[0] ? <>Project <CardName value={scope.projects[0]} fallback="selected project" /></> : 'Global'}
       {' · '}
       {scope.templates[0] ? <>Role <CardName value={scope.templates[0]} fallback="selected role" /></> : 'Any role'}
+      {scope.agents?.[0] ? <>{' · '}Agent <CardName value={scope.agents[0]} fallback="selected agent" /></> : null}
     </p>
   );
 }
