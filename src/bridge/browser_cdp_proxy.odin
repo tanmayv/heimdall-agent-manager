@@ -57,6 +57,13 @@ browser_proxy_connections: int
 
 browser_proxy_bound_port :: proc() -> u16 { return sync.atomic_load(&browser_proxy_port_bound) }
 
+// Agent CDP WebSockets relayed to the shared browser right now (desktop relay
+// links excluded). browser_ensure keeps a browser they use open
+// (browser_shared_users).
+browser_proxy_agent_link_count: int
+
+browser_proxy_agent_links :: proc() -> int { return sync.atomic_load(&browser_proxy_agent_link_count) }
+
 Browser_Proxy_Server :: struct {
 	socket: net.TCP_Socket,
 	port: u16,
@@ -823,6 +830,9 @@ browser_proxy_websocket :: proc(client, up: net.TCP_Socket, page_target: string,
 		_ = browser_proxy_send_all(client, link.up_reader.buf[:])
 		return
 	}
+	counted := !desktop
+	if counted do sync.atomic_add(&browser_proxy_agent_link_count, 1)
+	defer if counted do sync.atomic_sub(&browser_proxy_agent_link_count, 1)
 	// Frames may pause for any time now; only sends keep their deadline.
 	_ = net.set_option(client, .Receive_Timeout, time.Duration(0))
 	_ = net.set_option(up, .Receive_Timeout, time.Duration(0))

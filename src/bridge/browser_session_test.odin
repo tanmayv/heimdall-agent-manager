@@ -280,6 +280,49 @@ test_browser_identity_real_chromium :: proc(t: ^testing.T) {
 	}
 }
 
+// Headless Chromium says HeadlessChrome in its user agent; headed never does.
+@(test)
+test_browser_mode_from_user_agent :: proc(t: ^testing.T) {
+	testing.expect_value(t, browser_mode_from_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36"), Browser_Mode.Headless)
+	testing.expect_value(t, browser_mode_from_user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"), Browser_Mode.Headed)
+	testing.expect_value(t, browser_mode_from_user_agent(""), Browser_Mode.Unknown)
+}
+
+// Sessions in this profile's browser count as users; ended, desktop, not yet
+// attached and other-profile sessions do not. Agent CDP links always count.
+@(test)
+test_browser_shared_users :: proc(t: ^testing.T) {
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	Case :: struct {cdp_port: u16, profile: string, ended, desktop: bool}
+	cases := [?]Case{{4100, "/p", false, false}, {4100, "/p", true, false}, {0, "/p", false, false}, {4100, "/other", false, false}, {0, "", false, true}}
+	fakes: [len(cases)]Browser_Session
+	slots := make([dynamic]int, context.temp_allocator)
+	sync.mutex_lock(&browser_mu)
+	for i in 0 ..< len(browser_sessions) {
+		if browser_sessions[i] != nil do continue
+		if len(slots) == len(cases) do break
+		c := cases[len(slots)]
+		fakes[len(slots)] = {cdp_port = c.cdp_port, cdp_profile = c.profile, ended = c.ended, desktop = c.desktop}
+		browser_sessions[i] = &fakes[len(slots)]
+		append(&slots, i)
+	}
+	sync.mutex_unlock(&browser_mu)
+	defer {
+		sync.mutex_lock(&browser_mu)
+		for i in slots do browser_sessions[i] = nil
+		sync.mutex_unlock(&browser_mu)
+	}
+	if !testing.expect_value(t, len(slots), len(cases)) do return
+	sessions, links := browser_shared_users("/p")
+	testing.expect_value(t, sessions, 1)
+	testing.expect_value(t, links, 0)
+	sync.atomic_add(&browser_proxy_agent_link_count, 2)
+	_, links = browser_shared_users("/p")
+	sync.atomic_sub(&browser_proxy_agent_link_count, 2)
+	testing.expect_value(t, links, 2)
+}
+
 @(test)
 test_browser_report_sanitizes_url_and_title :: proc(t: ^testing.T) {
 	testing.expect_value(t, browser_report_url("https://example.com/a?b"), "https://example.com/a?b")
@@ -533,6 +576,70 @@ browser_test_enqueue :: proc(s: ^Browser_Session, command_id, action, url: strin
 	sync.mutex_lock(&browser_mu)
 	append(&s.commands, Browser_Command{strings.clone(command_id, runtime.heap_allocator()), action, strings.clone(url, runtime.heap_allocator())})
 	sync.mutex_unlock(&browser_mu)
+}
+
+// [bridge] browser_headless is honored for a browser that is already running
+// (REQ-BH-1..3): browser_ensure reuses one in the configured mode, keeps one
+// in the other mode while a shared session or an agent CDP connection uses it,
+// and otherwise closes it and relaunches it in the configured mode. The
+// headed half needs a display (DISPLAY or WAYLAND_DISPLAY) and opens a window.
+@(test)
+test_browser_ensure_relaunches_in_configured_mode_real_chromium :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
+	if binary == "" do return
+	sync.mutex_lock(&browser_test_registry_mu) // One real browser at a time.
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	profile := fmt.tprintf("%s/profile", root)
+	port := browser_private_port(profile, 0)
+	defer {
+		if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+			_ = browser_close_verified(&conn, port, profile)
+		}
+		for _ in 0 ..< 50 { // A closing Chromium may still write to its profile.
+			if os.remove_all(root) == nil && !os.exists(root) do break
+			time.sleep(100 * time.Millisecond)
+		}
+	}
+	ensure_mode :: proc(t: ^testing.T, profile, binary: string, port: u16, headless: bool) -> Browser_Mode {
+		conn, ensured, problem, used := browser_ensure(profile, port, binary, headless = headless)
+		if !testing.expectf(t, ensured == .Ready, "ensure (headless=%v): %v %s", headless, ensured, problem) do return .Unknown
+		defer httpc.websocket_close(&conn)
+		testing.expect_value(t, used, port)
+		return browser_mode(&conn)
+	}
+
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, true), Browser_Mode.Headless)
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, true), Browser_Mode.Headless) // Same mode: reused.
+
+	// In use by a shared session: kept in its mode.
+	fake := Browser_Session{cdp_port = port, cdp_profile = profile}
+	slot := -1
+	sync.mutex_lock(&browser_mu)
+	for i in 0 ..< len(browser_sessions) {
+		if browser_sessions[i] != nil do continue
+		browser_sessions[i], slot = &fake, i
+		break
+	}
+	sync.mutex_unlock(&browser_mu)
+	if !testing.expect(t, slot >= 0, "a free session slot") do return
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, false), Browser_Mode.Headless)
+	sync.mutex_lock(&browser_mu)
+	browser_sessions[slot] = nil
+	sync.mutex_unlock(&browser_mu)
+
+	// In use by an agent's CDP connection through the proxy: kept too.
+	sync.atomic_add(&browser_proxy_agent_link_count, 1)
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, false), Browser_Mode.Headless)
+	sync.atomic_sub(&browser_proxy_agent_link_count, 1)
+
+	if os.get_env("DISPLAY", context.temp_allocator) == "" && os.get_env("WAYLAND_DISPLAY", context.temp_allocator) == "" do return
+	// Unused: relaunched headed, then headless again.
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, false), Browser_Mode.Headed)
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, false), Browser_Mode.Headed)
+	testing.expect_value(t, ensure_mode(t, profile, binary, port, true), Browser_Mode.Headless)
 }
 
 @(test)

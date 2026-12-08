@@ -21,17 +21,19 @@ resulting path is checked before use.
 - Launch headless by default, including when sharing a tab, so the shared
   browser does not depend on desktop focus or a graphical session. A step
   that requires direct desktop interaction needs a working display and the
-  owner's coordination. Do not replace an already-running shared browser to
-  switch modes.
+  owner's coordination. Agents do not replace an already-running shared
+  browser to switch modes; the bridge does that itself (below).
 - `[bridge] browser_headless = false` in the bridge's `config.toml` makes the
   bridge launch the shared browser with a window (no `--headless=new`); the
   default is `true`. Some sign-in pages, Google's among them, refuse a
   headless browser, whose user agent says `HeadlessChrome`. Headed needs a
-  display in the bridge's environment (`DISPLAY` or `WAYLAND_DISPLAY`). The
-  setting applies only to a launch: a browser that is already running is
-  reused in whatever mode it has. Restart the bridge after changing it, and
-  close the shared browser yourself (owner action) to relaunch it in the new
-  mode.
+  display in the bridge's environment (`DISPLAY` or `WAYLAND_DISPLAY`).
+  Restart the bridge after changing it. A shared browser that is already
+  running in the other mode is closed and relaunched in the configured mode
+  when the next shared session or agent connection needs it, unless a shared
+  session or an agent CDP connection is still using it: then it is reused
+  and the bridge log says the mode changes once they end. Pages open in it
+  are lost on that relaunch; the profile (cookies, sign-ins) is kept.
 - The bridge never launches with `--enable-automation` (which sets
   `navigator.webdriver` and shows the automation infobar) and never overrides
   the user agent or client hints; the browser reports what it is. CDP control

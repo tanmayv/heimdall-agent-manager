@@ -95,7 +95,7 @@ Stream_Identity :: enum {Absent, Foreign, Verified}
 Stream_CDP_Message :: struct {
 	id: int,
 	method, sessionId: string,
-	result: struct { arguments: []string, commandLine, sessionId: string, targetInfos: []struct {targetId, title, type: string} },
+	result: struct { arguments: []string, commandLine, sessionId, userAgent: string, targetInfos: []struct {targetId, title, type: string} },
 	params: json.Object,
 	error: struct {code: int},
 }

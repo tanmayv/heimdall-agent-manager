@@ -99,10 +99,18 @@ nothing more).
 `false` the browser opens a window, and its user agent says `Chrome/<major>`
 rather than `HeadlessChrome/<major>`. That needs a display in the bridge's
 environment. New tabs still get a 1280x800 content area
-(`Browser.setContentsSize`). The setting is read when the bridge starts and
-applies only to a launch: a shared browser that is already running is reused
-whatever its mode. To switch, the owner closes the shared browser; the next
-session or agent connection launches it in the configured mode.
+(`Browser.setContentsSize`). The setting is read when the bridge starts.
+A verified shared browser already running in the configured mode is reused
+as it is. One in the other mode (launched before the setting changed) is
+detected from its user agent (`Browser.getVersion`: `HeadlessChrome` means
+headless; the command line is withheld without `--enable-automation`). When
+nothing uses it, the next session open or agent connection closes it with
+`Browser.close`, waits for its port and profile lock to be released, and
+relaunches it in the configured mode, logging why. While a shared session is
+attached to it or an agent holds a CDP WebSocket through the proxy, it is
+kept and reused, and the bridge logs once that the mode changes after they
+end; one-shot agent HTTP requests (`/json/*`) do not count as use. See
+`browser_ensure` and `browser_settle_mode` in `src/bridge/browser_session.odin`.
 
 ```toml
 [bridge]

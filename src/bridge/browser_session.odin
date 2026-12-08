@@ -261,12 +261,17 @@ browser_private_port :: proc(profile: string, agent_port: u16) -> u16 {
 // so the proxy can bind the port, and the browser is relaunched on the private
 // port. A browser of this profile on any other port (DevToolsActivePort) is
 // used where it is. Returns the port in use; the caller closes the connection.
-// headless ([bridge].browser_headless) applies only to a launch: a running
-// browser of this profile is reused whatever its mode.
+//
+// headless ([bridge].browser_headless) is the mode to run in. A running
+// browser of this profile in that mode is reused as it is. One in the other
+// mode (launched before the setting changed) is closed and relaunched in the
+// configured mode, unless a shared session or an agent CDP connection is using
+// it (browser_settle_mode): then it is reused, and the mode changes the next
+// time the browser launches.
 browser_ensure :: proc(profile: string, port: u16, configured_binary: string, agent_port: u16 = 0, headless := true) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
 	conn, identity := stream_cdp_verified(port, profile)
 	switch identity {
-	case .Verified: return conn, .Ready, "", port
+	case .Verified: if !browser_settle_mode(&conn, port, profile, headless) do return conn, .Ready, "", port
 	case .Foreign: return {}, .Foreign, "the browser port belongs to another browser profile; check browser_cdp_port", 0
 	case .Absent:
 	}
@@ -278,7 +283,9 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 		}
 	}
 	if active := stream_cdp_profile_port(profile); active != 0 && active != port && active != agent_port && active != browser_proxy_bound_port() {
-		if existing, state := stream_cdp_verified(active, profile); state == .Verified do return existing, .Ready, "", active
+		if existing, state := stream_cdp_verified(active, profile); state == .Verified {
+			if !browser_settle_mode(&existing, active, profile, headless) do return existing, .Ready, "", active
+		}
 	}
 	platform := browser_platform_current(context.temp_allocator)
 	binary, problem := browser_binary_resolve(configured_binary, platform, allocator = context.temp_allocator)
@@ -289,7 +296,8 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 	defer os.close(null)
 	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port, headless), stdout = null, stderr = null})
 	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary", 0
-	fmt.eprintln("bridge browser: launched the shared browser")
+	fmt.eprintfln("bridge browser: launched the shared browser (%s)", browser_mode_name(headless))
+	sync.atomic_store(&browser_mode_reuse_logged, false)
 	held := new(os.Process, runtime.heap_allocator())
 	held^ = process
 	if reaper := thread.create_and_start_with_data(held, browser_reap, self_cleanup = true); reaper == nil {
@@ -310,6 +318,74 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 	return {}, .Launch_Failed, "the browser did not open its debugging port", 0
 }
 
+Browser_Mode :: enum {Unknown, Headless, Headed}
+
+@(private = "file")
+browser_mode_name :: proc(headless: bool) -> string { return "headless" if headless else "headed" }
+
+// Headless Chromium (--headless=new, and the headless shell) names itself
+// HeadlessChrome in its user agent; a headed browser never does. The shared
+// browser withholds its command line (no --enable-automation), so the user
+// agent is how the bridge tells the modes apart.
+browser_mode_from_user_agent :: proc(user_agent: string) -> Browser_Mode {
+	if user_agent == "" do return .Unknown
+	return .Headless if strings.contains(user_agent, "HeadlessChrome/") else .Headed
+}
+
+// The mode of a verified browser, from Browser.getVersion on its connection.
+browser_mode :: proc(conn: ^httpc.WebSocket) -> Browser_Mode {
+	if !stream_cdp_send(conn, `{"id":3,"method":"Browser.getVersion"}`) do return .Unknown
+	reply, ok := stream_cdp_wait(conn, 3)
+	if !ok do return .Unknown
+	return browser_mode_from_user_agent(reply.result.userAgent)
+}
+
+// Users of this profile's shared browser that closing it would cut off:
+// shared sessions attached to it (cdp_port is set once the worker holds a
+// verified connection, under browser_launch_mu) and agent CDP WebSockets
+// relayed by the proxy. An agent's HTTP requests (/json/*) are one-shot and
+// do not count; an idle Playwright connection does, since closing the browser
+// would drop the agent's open pages.
+browser_shared_users :: proc(profile: string) -> (sessions, agent_links: int) {
+	sync.mutex_lock(&browser_mu)
+	for s in browser_sessions {
+		if s != nil && !s.desktop && !s.ended && s.cdp_port != 0 && s.cdp_profile == profile do sessions += 1
+	}
+	sync.mutex_unlock(&browser_mu)
+	return sessions, browser_proxy_agent_links()
+}
+
+// Whether the in-use log line was printed since the last launch, so a busy
+// proxy does not repeat it for every agent request.
+@(private = "file")
+browser_mode_reuse_logged: bool
+
+// Keeps a verified browser whose mode matches headless (returns false, conn
+// still open), or one that is in use, logging why. Otherwise closes it and
+// returns true: the caller launches in the configured mode. Should the close
+// not take, the browser is reused through a fresh connection in conn.
+@(private = "file")
+browser_settle_mode :: proc(conn: ^httpc.WebSocket, port: u16, profile: string, headless: bool) -> (relaunch: bool) {
+	want := Browser_Mode.Headless if headless else .Headed
+	mode := browser_mode(conn)
+	if mode == .Unknown || mode == want do return false
+	running, configured := browser_mode_name(mode == .Headless), browser_mode_name(headless)
+	sessions, links := browser_shared_users(profile)
+	if sessions > 0 || links > 0 {
+		if !sync.atomic_exchange(&browser_mode_reuse_logged, true) {
+			fmt.eprintfln("bridge browser: the shared browser runs %s but [bridge] browser_headless asks for %s; keeping it while it is in use (shared sessions: %d, agent CDP connections: %d); it relaunches %s once they end", running, configured, sessions, links, configured)
+		}
+		return false
+	}
+	fmt.eprintfln("bridge browser: the shared browser runs %s but [bridge] browser_headless asks for %s; closing it to relaunch it %s", running, configured, configured)
+	if browser_close_verified(conn, port, profile) do return true
+	again, state := stream_cdp_verified(port, profile)
+	if state != .Verified do return true
+	fmt.eprintfln("bridge browser: the %s shared browser did not close; reusing it", running)
+	conn^ = again
+	return false
+}
+
 // Closes this profile's browser listening on the agent port, if any, and
 // waits for the port to be released. A foreign browser there is left alone
 // (the proxy cannot bind and logs it; it never carries shared sessions).
@@ -318,15 +394,34 @@ browser_close_on_agent_port :: proc(profile: string, agent_port: u16) -> bool {
 	conn, identity := stream_cdp_verified(agent_port, profile)
 	if identity != .Verified do return true
 	fmt.eprintfln("bridge browser: the shared browser listens on the agent port %d, which agents would reach without the CDP proxy; closing it to relaunch it behind the proxy", agent_port)
-	_ = stream_cdp_command(&conn, 1, "", "Browser.close", struct {}{})
-	httpc.websocket_close(&conn)
+	return browser_close_verified(&conn, agent_port, profile)
+}
+
+// Closes a verified browser over CDP (Browser.close; conn is closed too) and
+// waits until its port is released. Then it waits briefly for the profile's
+// SingletonLock to go, so a launch right after starts a new browser instead of
+// handing off to the exiting one. Returns false when the browser stays.
+browser_close_verified :: proc(conn: ^httpc.WebSocket, port: u16, profile: string) -> bool {
+	_ = stream_cdp_command(conn, 1, "", "Browser.close", struct {}{})
+	httpc.websocket_close(conn)
+	conn^ = {}
 	start := time.tick_now()
-	for time.tick_since(start) < 10 * time.Second {
+	for {
+		if time.tick_since(start) >= 10 * time.Second do return false
 		time.sleep(100 * time.Millisecond)
-		_, again := stream_cdp_verified(agent_port, profile)
-		if again != .Verified do return true
+		again, state := stream_cdp_verified(port, profile)
+		if state != .Verified do break
+		httpc.websocket_close(&again)
 	}
-	return false
+	when ODIN_OS != .Windows {
+		lock, lock_err := filepath.join({profile, "SingletonLock"}, context.temp_allocator)
+		released := time.tick_now()
+		for lock_err == nil && time.tick_since(released) < 5 * time.Second {
+			if _, err := os.lstat(lock, context.temp_allocator); err != nil do break
+			time.sleep(50 * time.Millisecond)
+		}
+	}
+	return true
 }
 
 // ---- Tab state from CDP --------------------------------------------------
@@ -1339,6 +1434,13 @@ browser_session_worker :: proc(data: rawptr) {
 		problem: string
 		used_port: u16
 		conn, ensured, problem, used_port = browser_ensure(profile, port, binary, agent_port, !bridge_config.browser_headed)
+		if ensured == .Ready {
+			// Recorded before the next ensure can run, so that one counts
+			// this session as a user of the browser (browser_shared_users).
+			sync.mutex_lock(&browser_mu)
+			s.cdp_port, s.cdp_profile = used_port, browser_clone(profile)
+			sync.mutex_unlock(&browser_mu)
+		}
 		sync.mutex_unlock(&browser_launch_mu)
 		if ensured != .Ready {
 			fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)
@@ -1347,15 +1449,10 @@ browser_session_worker :: proc(data: rawptr) {
 		}
 		port = used_port
 	}
+	// Desktop sessions are reached through the relay instead
+	// (browser_session_cdp); cdp_port stays 0 for them.
 	connected = true
 	w.conn = &conn
-	if !s.desktop {
-		// Desktop sessions are reached through the relay instead
-		// (browser_session_cdp); cdp_port stays 0 for them.
-		sync.mutex_lock(&browser_mu)
-		s.cdp_port, s.cdp_profile = port, browser_clone(profile)
-		sync.mutex_unlock(&browser_mu)
-	}
 	defer browser_worker_release_target(&w, profile, port) // Runs before the close above.
 	buf := make([dynamic]byte)
 	defer delete(buf)
