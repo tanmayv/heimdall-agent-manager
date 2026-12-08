@@ -1,6 +1,9 @@
 package contracts
 
+import "core:fmt"
 import "core:testing"
+import "core:time"
+import "core:time/datetime"
 
 // Real outputs captured by probe task_18ef08fe06d561b4 (2026-12-07, sanitized).
 @(private = "file") CLAUDE_QUOTA_TUI :: "  \x1b[31m⎿  You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)\x1b[0m\n⚠ Usage limit reached · limit resets 10:30pm   Continuing automatically at 10:30pm · Esc to cancel"
@@ -8,6 +11,14 @@ import "core:testing"
 @(private = "file") KIRO_AUTH_TUI :: "You are not logged in. Login now?\n❯ Yes\n  No"
 @(private = "file") PI_QUOTA_TUI :: "Error: Codex error: The usage limit has been reached\nIf this looks like a pi bug, use /bug to send a report to the developers."
 @(private = "file") PI_AUTH_TUI :: "Error: No API key found for anthropic.\nUse /login to log into a provider via OAuth or API key."
+// agy 1.5.25 (riverwood, 2026-12-08): the ACP chat line and the session log's
+// error-step text for an exhausted Google account.
+@(private = "file") AGY_QUOTA_CHAT :: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 123h22m46s.\n"
+@(private = "file") AGY_QUOTA_STEP :: "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 123h22m46s.\u001aHTTP 429 Too Many Requests\n\n{\n  \"error\": {\n    \"code\": 429,\n    \"details\": [{\"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\", \"reason\": \"QUOTA_EXHAUSTED\"}],\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n}"
+// t3code AntigravityTurnOutcome.test.ts samples (agy 1.4.5 and 1.5).
+@(private = "file") AGY_T3_QUOTA :: "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]"
+@(private = "file") AGY_T3_RATE :: "Error 429, Message: Resource has been exhausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:cloudcode-pa.googleapis.com reason:RATE_LIMIT_EXCEEDED] map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s]]"
+@(private = "file") AGY_T3_STATUS_QUOTA :: "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s."
 
 @(test)
 test_provider_fault_names_round_trip :: proc(t: ^testing.T) {
@@ -74,7 +85,11 @@ test_match_pty_fault_observed_provider_outputs :: proc(t: ^testing.T) {
 		{"pi", PI_QUOTA_TUI, .Runtime, .Quota_Exhausted, .Profile, "pi_usage_limit"},
 		{"pi", PI_AUTH_TUI, .Runtime, .Auth_Required, .Profile, "pi_auth_required"},
 		{"copilot", "Authorization error. Your credentials may be expired or invalid.", .Startup, .Auth_Required, .Profile, "copilot_auth_required"},
-		{"antigravity", "Error 429: RESOURCE_EXHAUSTED for model gemini-3-pro", .Runtime, .Quota_Exhausted, .Entry, "antigravity_resource_exhausted"},
+		{"antigravity", AGY_QUOTA_CHAT, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_QUOTA_STEP, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_T3_QUOTA, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_T3_RATE, .Runtime, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+		{"antigravity", AGY_T3_STATUS_QUOTA, .Startup, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
 	}
 	for c in cases {
 		f, ok := provider_match_pty_fault(c.provider, c.screen, c.phase)
@@ -85,6 +100,7 @@ test_match_pty_fault_observed_provider_outputs :: proc(t: ^testing.T) {
 	// Absolute reset times are not parsed: the rule's default cooldown applies.
 	f, _ := provider_match_pty_fault("claude", CLAUDE_QUOTA_TUI, .Runtime)
 	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	testing.expect(t, !f.reset_known, "a rule default is not a stated reset")
 	// Auth has no default cooldown (cleared by login, not time).
 	f, _ = provider_match_pty_fault("kiro", KIRO_AUTH_TUI, .Startup)
 	testing.expect_value(t, f.retry_after_ms, i64(0))
@@ -290,4 +306,232 @@ test_match_acp_fault_envelope_type_does_not_shadow_error :: proc(t: ^testing.T) 
 	// An envelope alone classifies nothing.
 	_, ok = match_acp_fault(nil, {code = -32603, data_json = `{"type":"error"}`}, .Runtime)
 	testing.expect(t, !ok)
+}
+
+// Antigravity at runtime: only its own error renderings match, never an agent's
+// prose about rate limits or quotas; the reset hint is the compound duration.
+@(test)
+test_antigravity_pty_rules_runtime :: proc(t: ^testing.T) {
+	f, ok := provider_match_pty_fault("antigravity", AGY_QUOTA_CHAT, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.retry_after_ms, 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS)
+	f, ok = provider_match_pty_fault("antigravity", AGY_T3_RATE, .Runtime)
+	testing.expect(t, ok && f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS, "a rate limit without a reset keeps the default")
+	prose := []string{
+		"I hit a rate limit earlier, so I will retry after the build finishes.",
+		"The API returns 429 Too Many Requests when the quota is exceeded; handle RESOURCE_EXHAUSTED in the client.",
+	}
+	for text in prose {
+		_, hit := provider_match_pty_fault("antigravity", text, .Runtime)
+		testing.expectf(t, !hit, "agent prose matched: %q", text)
+	}
+}
+
+@(test)
+test_antigravity_acp_rules :: proc(t: ^testing.T) {
+	Case :: struct { input: Acp_Fault_Input, kind: Provider_Fault_Kind, scope: Provider_Fault_Scope, reason: string }
+	cases := []Case{
+		// What the bridge's session-log reader builds (acp_turn_outcome_antigravity.odin).
+		{{error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP, data_json = `{"status":429}`}, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{{error_type = "RESOURCE_EXHAUSTED", message = "Resource has been exhausted (e.g. check quota).", data_json = `{"status":429}`}, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+		{{error_type = "VALIDATION_REQUIRED", message = "Verify your account to continue.", data_json = `{"status":403}`}, .Auth_Required, .Profile, "antigravity_verification_required"},
+		// A JSON-RPC error carrying the same text.
+		{{code = -32603, message = AGY_T3_STATUS_QUOTA}, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{{code = -32603, message = "RESOURCE_EXHAUSTED: try later"}, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+	}
+	for c in cases {
+		f, ok := provider_match_acp_fault("antigravity", c.input, .Runtime)
+		testing.expectf(t, ok && f.kind == c.kind && f.scope == c.scope && f.reason_code == c.reason, "%v: got %v %v", c.input.error_type, f, ok)
+	}
+	// The real string's reset ("Resets in 123h22m46s") becomes the cooldown.
+	f, _ := provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS)
+	testing.expect(t, f.reset_known, "Resets in is the provider's stated reset")
+	// A structured hint wins over the text.
+	f, _ = provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP, data_json = `{"retry_after_ms":5000}`}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, i64(5000))
+	testing.expect(t, f.reset_known)
+	// No reset in the text: the rule default, not a stated reset.
+	f, _ = provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = "Individual quota reached."}, .Runtime)
+	testing.expect(t, f.kind == .Quota_Exhausted && f.retry_after_ms == PROVIDER_FAULT_QUOTA_COOLDOWN_MS && !f.reset_known, "default-duration quota")
+}
+
+@(test)
+test_provider_fault_compound_durations :: proc(t: ^testing.T) {
+	Case :: struct { text: string, ms: i64, ok: bool }
+	cases := []Case{
+		{"resets in 123h22m46s.", 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS, true},
+		{"resets in 4m42s.", 4 * PROVIDER_FAULT_MINUTE_MS + 42 * PROVIDER_FAULT_SECOND_MS, true},
+		{"retry after 1m30s", 90 * PROVIDER_FAULT_SECOND_MS, true},
+		{"retry after 1.5s", 1500, true},
+		{"retry in 2h500ms", 2 * PROVIDER_FAULT_HOUR_MS + 500, true},
+		// A long unit word is still the old single-number form.
+		{"try again in 5min", 5 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"try again in 5 minutes", 5 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"resets in 9999h", PROVIDER_FAULT_MAX_RETRY_MS, true},
+	}
+	for c in cases {
+		ms, ok := provider_fault_retry_after_from_text(c.text)
+		testing.expectf(t, ok == c.ok && ms == c.ms, "%q: got %d,%v", c.text, ms, ok)
+	}
+	Go :: struct { text: string, ms: i64, consumed: int, ok: bool }
+	gos := []Go{
+		{"122h59m9.317305536s", 122 * PROVIDER_FAULT_HOUR_MS + 59 * PROVIDER_FAULT_MINUTE_MS + 9317, 19, true},
+		{"442749.317305536s\"", 442749317, 17, true},
+		{"42s]", 42 * PROVIDER_FAULT_SECOND_MS, 3, true},
+		{"1500\u00b5s", 1, 7, true},
+		{"5 minutes", 0, 0, false},
+		{"h5", 0, 0, false},
+	}
+	for c in gos {
+		ms, n, ok := provider_fault_go_duration(c.text)
+		testing.expectf(t, ok == c.ok && ms == c.ms && n == c.consumed, "%q: got %d,%d,%v", c.text, ms, n, ok)
+	}
+}
+
+// A provider-stated reset time (claude-agent-acp data.rateLimit.resetsAt,
+// resetsAt / resets_at / reset_at) sets the cooldown when no retry-after is
+// given; a past or garbled time keeps the rule default.
+@(test)
+test_match_acp_fault_reset_time :: proc(t: ^testing.T) {
+	now := time.now()
+	in_hour := time.time_to_unix(now) + 3600
+	near :: proc(got, want: i64) -> bool { return got <= want && got > want - 5 * PROVIDER_FAULT_SECOND_MS }
+	hour := PROVIDER_FAULT_HOUR_MS
+	data := []string{
+		fmt.tprintf(`{{"errorKind":"rate_limit","rateLimit":{{"resetsAt":%d}}}}`, in_hour),
+		fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, in_hour),
+		fmt.tprintf(`{{"error":{{"type":"rate_limit_error","resets_at":%d}}}}`, in_hour),
+		fmt.tprintf(`{{"errorKind":"rate_limit","reset_at":"%s"}}`, iso(time.time_add(now, time.Hour))),
+		fmt.tprintf(`{{"errorKind":"rate_limit","rateLimit":{{"resetsAt":%d}}}}`, in_hour * 1000),
+	}
+	for d in data {
+		f, ok := match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
+		testing.expectf(t, ok && near(f.retry_after_ms, hour) && f.reset_known, "%s: got %d", d, f.retry_after_ms)
+	}
+	// Capped at the 7-day maximum.
+	far := fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) + 30 * 86400)
+	f, _ := match_acp_fault(nil, {code = -32603, data_json = far}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+	// A retry-after member wins over a reset time.
+	both := fmt.tprintf(`{{"errorKind":"rate_limit","retryAfter":12,"resetsAt":%d}}`, in_hour)
+	f, _ = match_acp_fault(nil, {code = -32603, data_json = both}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, 12 * PROVIDER_FAULT_SECOND_MS)
+	testing.expect(t, f.reset_known, "retry-after is a stated reset")
+	for d in ([]string{
+		fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) - 60),
+		`{"errorKind":"rate_limit","resetsAt":"next tuesday"}`,
+		`{"errorKind":"rate_limit","resetsAt":-5}`,
+	}) {
+		f, _ = match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
+		testing.expectf(t, f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS && !f.reset_known, "%s: got %d", d, f.retry_after_ms)
+	}
+}
+
+@(private = "file")
+iso :: proc(t: time.Time) -> string {
+	y, mon, d := time.date(t)
+	h, m, s := time.clock(t)
+	return fmt.tprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mon), d, h, m, s)
+}
+
+// A fixed-offset zone built in memory (no host zoneinfo): one record per
+// offset change; the last record's far-future time keeps lookups off the
+// (empty) POSIX rule.
+@(private = "file")
+test_zone_records_ist := [?]datetime.TZ_Record{{time = -(1 << 40), utc_offset = 19800}, {time = 1 << 40, utc_offset = 19800}}
+
+@(test)
+test_provider_fault_retry_at_from_text :: proc(t: ^testing.T) {
+	ist := datetime.TZ_Region{name = "Test/IST", records = test_zone_records_ist[:]}
+	now, _ := time.datetime_to_time(2026, 12, 8, 5, 57, 0) // 11:27 IST
+	// Observed codex-cli 0.174.0 text: Dec 10 13:27 IST = Dec 10 07:57Z, 50h on.
+	observed := provider_fault_normalize(CODEX_QUOTA_TUI)
+	ms, ok := provider_fault_retry_at_from_text(observed, now, &ist)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 50 * PROVIDER_FAULT_HOUR_MS)
+	// The same wall time read in UTC is 5h30m later: the zone matters.
+	ms, ok = provider_fault_retry_at_from_text(observed, now, nil)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 55 * PROVIDER_FAULT_HOUR_MS + 30 * PROVIDER_FAULT_MINUTE_MS)
+
+	Case :: struct { text: string, ms: i64, ok: bool }
+	cases := []Case{
+		// Codex prints only the time for a reset later the same local day.
+		{"or try again at 1:27 pm.", 2 * PROVIDER_FAULT_HOUR_MS, true},
+		{"try again at 12:30 pm", PROVIDER_FAULT_HOUR_MS + 3 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"try again at 13:27", 2 * PROVIDER_FAULT_HOUR_MS, true},
+		{"try again at december 9, 2026 12:00 am", 12 * PROVIDER_FAULT_HOUR_MS + 33 * PROVIDER_FAULT_MINUTE_MS, true},
+		// Far future clamps to the 7-day cap.
+		{"try again at dec 10th, 2099 1:27 pm", PROVIDER_FAULT_MAX_RETRY_MS, true},
+		// Past times and malformed text give no hint.
+		{"try again at 11:00 am", 0, false},
+		{"try again at 12:05 am", 0, false},
+		{"try again at dec 1st, 2026 1:27 pm", 0, false},
+		{"try again at feb 30th, 2027 1:00 pm", 0, false},
+		{"try again at 13:27 pm", 0, false},
+		{"try again at 9:75 pm", 0, false},
+		{"try again at dec 10th, 2026", 0, false},
+		{"try again at dec 10th, 26 1:27 pm", 0, false},
+		{"try again later", 0, false},
+		{"resets 10:30pm (asia/kolkata)", 0, false},
+	}
+	for c in cases {
+		got, has := provider_fault_retry_at_from_text(c.text, now, &ist)
+		testing.expectf(t, has == c.ok && got == c.ms, "%q: got %d,%v want %d,%v", c.text, got, has, c.ms, c.ok)
+	}
+}
+
+@(test)
+test_provider_fault_retry_at_honours_dst_change :: proc(t: ^testing.T) {
+	// UTC-5, then UTC-4 from 2026-03-08 07:00Z (a US spring-forward).
+	switch_at, _ := time.datetime_to_time(2026, 3, 8, 7, 0, 0)
+	records := []datetime.TZ_Record{
+		{time = -(1 << 40), utc_offset = -18000},
+		{time = time.to_unix_seconds(switch_at), utc_offset = -14400, dst = true},
+		{time = 1 << 40, utc_offset = -14400, dst = true},
+	}
+	zone := datetime.TZ_Region{name = "Test/Eastern", records = records}
+	now, _ := time.datetime_to_time(2026, 3, 7, 12, 0, 0)
+	// Mar 9 09:00 at UTC-4 = 13:00Z: 49h, not the 50h a fixed -5h gives.
+	ms, ok := provider_fault_retry_at_from_text("try again at mar 9th, 2026 9:00 am", now, &zone)
+	testing.expect(t, ok)
+	testing.expect_value(t, ms, 49 * PROVIDER_FAULT_HOUR_MS)
+}
+
+@(test)
+test_codex_quota_cooldown_runs_until_stated_reset :: proc(t: ^testing.T) {
+	// Through the real rule path and host zone: results that hold in any zone.
+	far := "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2099 1:27 PM."
+	past := "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2020 1:27 PM."
+	f, ok := provider_match_pty_fault("codex", far, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+	f, ok = provider_match_pty_fault("codex", past, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+	// A relative hint still wins over an absolute one.
+	f, ok = provider_match_pty_fault("codex", "You've hit your usage limit. Try again in 5 minutes or try again at Dec 10th, 2099 1:27 PM.", .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.retry_after_ms, 5 * PROVIDER_FAULT_MINUTE_MS)
+	// The ACP message path reads the same text.
+	f, ok = provider_match_acp_fault("codex", {message = far, data_json = `{"codexErrorInfo":"usageLimitExceeded"}`}, .Runtime)
+	testing.expect(t, ok && f.reason_code == "codex_usage_limit")
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+}
+
+@(test)
+test_claude_billing_and_account_hold_are_profile_quota :: proc(t: ^testing.T) {
+	// claude-agent-acp 0.108.0 fails session/prompt with data.errorKind.
+	Case :: struct { kind: string, reason: string }
+	for c in ([]Case{{"billing_error", "claude_billing_error"}, {"account_on_hold", "claude_account_on_hold"}}) {
+		data := fmt.tprintf(`{{"errorKind":"%s"}}`, c.kind)
+		f, ok := provider_match_acp_fault("claude", {code = -32603, message = "Internal error: Your credit balance is too low", data_json = data}, .Runtime)
+		testing.expectf(t, ok && f.kind == .Quota_Exhausted && f.scope == .Profile, "%s: got %v", c.kind, f)
+		testing.expect_value(t, f.reason_code, c.reason)
+		testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_QUOTA_COOLDOWN_MS)
+		// Without the descriptor's rules the generic defaults do not file it as quota.
+		g, generic := match_acp_fault(nil, {code = -32603, message = "Internal error", data_json = data}, .Runtime)
+		testing.expectf(t, !generic || g.reason_code != c.reason, "%s: generic %v", c.kind, g)
+	}
 }

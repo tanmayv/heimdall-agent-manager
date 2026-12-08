@@ -2,6 +2,9 @@ package contracts
 
 import "core:encoding/json"
 import "core:strings"
+import "core:time"
+import "core:time/datetime"
+import "core:time/timezone"
 import jsonx "odin_test:lib/jsonx"
 
 // Provider faults (REQ-DET-1, REQ-DET-2): one classification of "this provider
@@ -54,6 +57,11 @@ Provider_Fault :: struct {
 	phase:          Provider_Fault_Phase, // where it was observed (Startup or Runtime)
 	reason_code:    string,               // the matching rule's static token
 	retry_after_ms: i64,                  // parsed hint, else the rule default, else 0
+	// reset_known: retry_after_ms is the provider's own statement (a parsed
+	// "resets in"/"retry after" text, a resetsAt/retry_after data member, a
+	// Codex rate-limit reset), not a rule default. A user Start/Restart keeps
+	// such a quota cooldown until it ends (REQ-AGYQ-8).
+	reset_known:    bool,
 }
 
 Pty_Fault_Rule :: struct {
@@ -323,9 +331,11 @@ pty_rules_first_match :: proc(rules: []Pty_Fault_Rule, text, joined: string, pha
 @(private = "file")
 pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Provider_Fault_Phase) -> Provider_Fault {
 	retry, has_retry := provider_fault_retry_after_from_text(normalized_text)
+	if !has_retry do retry, has_retry = provider_fault_retry_at_local(normalized_text)
+	known := has_retry && retry > 0
 	if !has_retry do retry = rule.default_cooldown_ms
 	observed := phase if phase != .Both else rule.phase
-	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = observed, reason_code = rule.reason_code, retry_after_ms = retry}
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = observed, reason_code = rule.reason_code, retry_after_ms = retry, reset_known = known}
 }
 
 // ---- ACP matching -------------------------------------------------------------
@@ -334,8 +344,10 @@ pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Pro
 // (session setup = Startup, a prompt turn = Runtime). provider_rules are tried
 // before DEFAULT_ACP_FAULT_RULES; the first matching rule wins. A retry hint
 // in data_json (retry_after_ms / retryAfterMs in ms, retry_after / retryAfter /
-// retryAfterSeconds in seconds) or in the message text overrides the rule's
-// default cooldown.
+// retryAfterSeconds in seconds, else a future reset time: rateLimit.resetsAt,
+// resetsAt, resets_at or reset_at) or in the message text (relative, else
+// "try again at <local time>") overrides the rule's default cooldown and sets
+// reset_known.
 match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input, phase: Provider_Fault_Phase) -> (fault: Provider_Fault, ok: bool) {
 	in_ := input
 	data := acp_fault_data_parse(input.data_json)
@@ -351,8 +363,12 @@ match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input
 	if retry <= 0 {
 		if r, has := provider_fault_retry_after_from_text(message); has do retry = r
 	}
+	if retry <= 0 {
+		if r, has := provider_fault_retry_at_local(message); has do retry = r
+	}
+	known := retry > 0
 	if retry <= 0 do retry = rule.default_cooldown_ms
-	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = phase, reason_code = rule.reason_code, retry_after_ms = retry}, true
+	return Provider_Fault{kind = rule.kind, scope = rule.scope, phase = phase, reason_code = rule.reason_code, retry_after_ms = retry, reset_known = known}, true
 }
 
 // provider_match_acp_fault runs match_acp_fault with a provider's registered
@@ -407,7 +423,10 @@ Acp_Fault_Data :: struct {
 // codexErrorInfo ("usageLimitExceeded", or an object keyed by the variant),
 // claude -p json api_error ("usage_limit_reached") / api_error_type, and the
 // common type / code / status / retry-after members. It looks at the top level
-// and one nested "error" object.
+// and one nested "error" object. Without a retry-after member, a provider-stated
+// reset time sets the hint: claude-agent-acp data.rateLimit.resetsAt, or
+// resetsAt / resets_at / reset_at at the top level or one object down (epoch
+// seconds or an RFC 3339 time; only a future time counts).
 //
 // error_type is picked in two passes so an envelope discriminator never
 // shadows the real error: first the specific keys, nested "error" object
@@ -433,7 +452,69 @@ acp_fault_data_parse :: proc(data_json: string) -> (out: Acp_Fault_Data) {
 
 	acp_fault_data_read_numbers(top, &out)
 	if has_nested do acp_fault_data_read_numbers(nested, &out)
+	if out.retry_after_ms <= 0 do out.retry_after_ms = acp_fault_data_reset_ms(top, time.now())
 	return
+}
+
+// The keys a provider states its reset time under, epoch seconds or RFC 3339.
+@(private = "file")
+ACP_FAULT_RESET_KEYS := [?]string{"resetsAt", "resets_at", "reset_at"}
+
+// acp_fault_data_reset_ms is the time from now until a reset time stated in
+// obj, its "rateLimit" / "rate_limit" object or any other object one level
+// down; 0 when none is stated or it is not in the future. Capped at
+// PROVIDER_FAULT_MAX_RETRY_MS.
+@(private = "file")
+acp_fault_data_reset_ms :: proc(obj: json.Object, now: time.Time) -> i64 {
+	if ms := acp_fault_reset_in(obj, now); ms > 0 do return ms
+	for key in ([]string{"rateLimit", "rate_limit"}) {
+		if sub, ok := obj[key].(json.Object); ok {
+			if ms := acp_fault_reset_in(sub, now); ms > 0 do return ms
+		}
+	}
+	for _, v in obj {
+		if sub, ok := v.(json.Object); ok {
+			if ms := acp_fault_reset_in(sub, now); ms > 0 do return ms
+		}
+	}
+	return 0
+}
+
+@(private = "file")
+acp_fault_reset_in :: proc(obj: json.Object, now: time.Time) -> i64 {
+	for key in ACP_FAULT_RESET_KEYS {
+		if at, ok := provider_fault_reset_time(obj[key]); ok {
+			ms := time.duration_milliseconds(time.diff(now, at))
+			if ms >= 1 do return min(i64(ms), PROVIDER_FAULT_MAX_RETRY_MS)
+		}
+	}
+	return 0
+}
+
+// provider_fault_reset_time reads a reset time: epoch seconds (a number; a
+// value above 1e11 is taken as epoch milliseconds) or an RFC 3339 string.
+provider_fault_reset_time :: proc(v: json.Value) -> (time.Time, bool) {
+	#partial switch x in v {
+	case json.Integer:
+		if x <= 0 do return {}, false
+		if x > 100_000_000_000 do return time.unix(0, i64(x) * i64(time.Millisecond)), true
+		return time.unix(i64(x), 0), true
+	case json.Float:
+		if x <= 0 do return {}, false
+		if x > 1e11 do return time.unix(0, i64(x * f64(time.Millisecond))), true
+		return time.unix(0, i64(x * f64(time.Second))), true
+	case json.String:
+		return provider_fault_rfc3339(string(x))
+	}
+	return {}, false
+}
+
+// provider_fault_rfc3339 parses a whole RFC 3339 / ISO 8601 UTC-offset time.
+provider_fault_rfc3339 :: proc(s: string) -> (time.Time, bool) {
+	if s == "" do return {}, false
+	t, consumed := time.rfc3339_to_time_utc(s)
+	if consumed != len(s) do return {}, false
+	return t, true
 }
 
 // acp_fault_data_type is the first usable string under keys (a codexErrorInfo
@@ -551,10 +632,11 @@ ansi_escape_end :: proc(text: string, i: int) -> int {
 
 // provider_fault_retry_after_from_text finds a relative retry hint in
 // normalized text ("retry after 30s", "try again in 5 minutes", "resets in
-// 2h", "retry-after: 120"). Absolute times ("resets 10:30pm", "try again at
-// Dec 10th") are not parsed: they need the provider's clock and timezone, so
-// the rule's default cooldown applies. A bare number means seconds (the HTTP
-// Retry-After convention). Capped at PROVIDER_FAULT_MAX_RETRY_MS.
+// 2h", "retry-after: 120"). Absolute times are read separately by
+// provider_fault_retry_at_from_text ("try again at ..."); other absolute forms
+// ("resets 10:30pm (Asia/Kolkata)") are not parsed, so the rule's default
+// cooldown applies. A bare number means seconds (the HTTP Retry-After
+// convention). Capped at PROVIDER_FAULT_MAX_RETRY_MS.
 provider_fault_retry_after_from_text :: proc(normalized: string) -> (ms: i64, ok: bool) {
 	keys := [?]string{"retry after", "retry-after:", "retry-after", "retry in", "try again in", "resets in", "reset in", "wait"}
 	for key in keys {
@@ -571,11 +653,16 @@ provider_fault_retry_after_from_text :: proc(normalized: string) -> (ms: i64, ok
 
 // parse_duration_prefix reads "<spaces><digits><spaces?><unit?>" from the start
 // of s. Units: ms, s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s);
-// none = seconds.
+// none = seconds. A compound Go duration ("123h22m46s", "4m42s", "1.5s", as
+// Antigravity prints "Resets in 123h22m46s") is summed.
 @(private = "file")
 parse_duration_prefix :: proc(s: string) -> (i64, bool) {
 	i := 0
 	for i < len(s) && s[i] == ' ' do i += 1
+	// A Go duration ends at a non-letter (so "5min" is not "5m" + "in").
+	if ms, n, ok := provider_fault_go_duration(s[i:]); ok && ms > 0 {
+		if end := i + n; end >= len(s) || !(s[end] >= 'a' && s[end] <= 'z') do return ms, true
+	}
 	start := i
 	n: i64 = 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' && i - start < 9 {
@@ -596,4 +683,203 @@ parse_duration_prefix :: proc(s: string) -> (i64, bool) {
 	case "d", "day", "days":                                 return n * PROVIDER_FAULT_DAY_MS, true
 	}
 	return 0, false
+}
+
+// provider_fault_go_duration reads a Go time.Duration string ("123h22m46s",
+// "9.317305536s", "500ms") from the start of s: one or more <number><unit>
+// parts with no spaces, units h, m, s, ms, us/µs/μs, ns. ms is the summed
+// length in milliseconds (fractions truncated), capped at
+// PROVIDER_FAULT_MAX_RETRY_MS; consumed is the number of bytes read. ok is
+// false when s does not start with such a part.
+provider_fault_go_duration :: proc(s: string) -> (ms: i64, consumed: int, ok: bool) {
+	total: f64 = 0
+	i := 0
+	for {
+		j := i
+		digits_start := j
+		whole: f64 = 0
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' && j - digits_start < 12 {
+			whole = whole * 10 + f64(s[j] - '0')
+			j += 1
+		}
+		if j == digits_start || (j < len(s) && s[j] >= '0' && s[j] <= '9') do break
+		if j + 1 < len(s) && s[j] == '.' && s[j + 1] >= '0' && s[j + 1] <= '9' {
+			j += 1
+			scale: f64 = 0.1
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				whole += f64(s[j] - '0') * scale
+				scale /= 10
+				j += 1
+			}
+		}
+		unit_ms: f64
+		switch {
+		case strings.has_prefix(s[j:], "ms"):        unit_ms = 1; j += 2
+		case strings.has_prefix(s[j:], "ns"):        unit_ms = 1e-6; j += 2
+		case strings.has_prefix(s[j:], "us"):        unit_ms = 1e-3; j += 2
+		case strings.has_prefix(s[j:], "\u00b5s"):   unit_ms = 1e-3; j += 3 // µ (U+00B5)
+		case strings.has_prefix(s[j:], "\u03bcs"):   unit_ms = 1e-3; j += 3 // μ (U+03BC)
+		case strings.has_prefix(s[j:], "h"):         unit_ms = f64(PROVIDER_FAULT_HOUR_MS); j += 1
+		case strings.has_prefix(s[j:], "m"):         unit_ms = f64(PROVIDER_FAULT_MINUTE_MS); j += 1
+		case strings.has_prefix(s[j:], "s"):         unit_ms = f64(PROVIDER_FAULT_SECOND_MS); j += 1
+		case:                                        unit_ms = 0
+		}
+		if unit_ms == 0 do break
+		total += whole * unit_ms
+		i = j
+		ok = true
+	}
+	if !ok do return 0, 0, false
+	return i64(min(total, f64(PROVIDER_FAULT_MAX_RETRY_MS))), i, true
+}
+
+// ---- absolute retry times ---------------------------------------------------------
+
+// provider_fault_retry_at_local is provider_fault_retry_at_from_text at the
+// current time in the bridge host's time zone, where a CLI that prints a
+// local reset time (Codex) runs. ok is false when the text states none, the
+// zone cannot be loaded, or the time is not in the future.
+provider_fault_retry_at_local :: proc(normalized: string) -> (ms: i64, ok: bool) {
+	if !strings.contains(normalized, PROVIDER_FAULT_RETRY_AT_KEY) do return 0, false
+	context.allocator = context.temp_allocator
+	tz, loaded := timezone.region_load("local") // nil (UTC) when the host zone is UTC
+	if !loaded do return 0, false
+	return provider_fault_retry_at_from_text(normalized, time.now(), tz)
+}
+
+PROVIDER_FAULT_RETRY_AT_KEY :: "try again at"
+
+// provider_fault_retry_at_from_text reads the absolute retry time that Codex
+// prints in normalized text, "try again at dec 10th, 2026 1:27 pm" (another
+// day) or "try again at 1:27 pm" (today), as wall-clock time in tz (nil =
+// UTC), and returns the time from now until it. A 24-hour "13:27" is accepted
+// too. ok is false when no such time is stated or it is not in the future.
+// Capped at PROVIDER_FAULT_MAX_RETRY_MS.
+provider_fault_retry_at_from_text :: proc(normalized: string, now: time.Time, tz: ^datetime.TZ_Region) -> (ms: i64, ok: bool) {
+	rest := normalized
+	for {
+		at := strings.index(rest, PROVIDER_FAULT_RETRY_AT_KEY)
+		if at < 0 do return 0, false
+		rest = rest[at + len(PROVIDER_FAULT_RETRY_AT_KEY):]
+		wall, parsed := retry_at_parse(rest)
+		if !parsed do continue
+		if !wall.has_date {
+			today, today_ok := timezone.datetime_to_tz(time_to_datetime_or_zero(now), tz)
+			if !today_ok do continue
+			wall.year, wall.month, wall.day = int(today.year), int(today.month), int(today.day)
+		}
+		target, converted := retry_at_to_utc(wall, tz)
+		if !converted do continue
+		diff := time.duration_milliseconds(time.diff(now, target))
+		if diff < 1 do return 0, false
+		return min(i64(diff), PROVIDER_FAULT_MAX_RETRY_MS), true
+	}
+}
+
+// A wall-clock time as printed; the date is absent for a same-day time.
+@(private = "file")
+Retry_At_Wall :: struct {
+	has_date:                             bool,
+	year, month, day, hour, minute: int,
+}
+
+@(private = "file")
+RETRY_AT_MONTHS := [12]string{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+
+// retry_at_parse reads "[<month> <day>[st|nd|rd|th][,] <yyyy> ]<h>:<mm>[ am|pm]"
+// from the start of s (leading spaces skipped). The month is its English
+// name or 3-letter abbreviation.
+@(private = "file")
+retry_at_parse :: proc(s: string) -> (out: Retry_At_Wall, ok: bool) {
+	i := skip_spaces(s, 0)
+	if i + 3 <= len(s) {
+		for name, m in RETRY_AT_MONTHS do if s[i:i + 3] == name {
+			j := i + 3
+			for j < len(s) && s[j] >= 'a' && s[j] <= 'z' do j += 1
+			j = skip_spaces(s, j)
+			day, n := read_digits(s[j:], 2)
+			if n == 0 do return {}, false
+			j += n
+			for suffix in ([]string{"st", "nd", "rd", "th"}) do if strings.has_prefix(s[j:], suffix) { j += 2; break }
+			if j < len(s) && s[j] == ',' do j += 1
+			j = skip_spaces(s, j)
+			year, yn := read_digits(s[j:], 4)
+			if yn != 4 do return {}, false
+			out.has_date, out.year, out.month, out.day = true, year, m + 1, day
+			i = skip_spaces(s, j + yn)
+			break
+		}
+	}
+	hour, hn := read_digits(s[i:], 2)
+	if hn == 0 || i + hn >= len(s) || s[i + hn] != ':' do return {}, false
+	i += hn + 1
+	minute, mn := read_digits(s[i:], 2)
+	if mn != 2 || minute > 59 do return {}, false
+	i = skip_spaces(s, i + mn)
+	switch {
+	case strings.has_prefix(s[i:], "am") || strings.has_prefix(s[i:], "pm"):
+		if hour < 1 || hour > 12 do return {}, false
+		if i + 2 < len(s) && s[i + 2] >= 'a' && s[i + 2] <= 'z' do return {}, false
+		hour %= 12
+		if s[i] == 'p' do hour += 12
+	case hour > 23:
+		return {}, false
+	}
+	out.hour, out.minute = hour, minute
+	return out, true
+}
+
+@(private = "file")
+skip_spaces :: proc(s: string, i: int) -> int {
+	j := i
+	for j < len(s) && s[j] == ' ' do j += 1
+	return j
+}
+
+// read_digits reads up to max_digits leading ASCII digits; n is how many.
+@(private = "file")
+read_digits :: proc(s: string, max_digits: int) -> (value, n: int) {
+	for n < len(s) && n < max_digits && s[n] >= '0' && s[n] <= '9' {
+		value = value * 10 + int(s[n] - '0')
+		n += 1
+	}
+	if n < len(s) && s[n] >= '0' && s[n] <= '9' do return 0, 0 // too many digits
+	return
+}
+
+// retry_at_to_utc is the instant a wall-clock time in tz names. The zone's
+// offset is looked up at the wall time read as UTC, then once more at the
+// adjusted instant, so a DST change between the two is honoured.
+@(private = "file")
+retry_at_to_utc :: proc(w: Retry_At_Wall, tz: ^datetime.TZ_Region) -> (time.Time, bool) {
+	dt := datetime.DateTime{
+		date = {year = i64(w.year), month = i8(w.month), day = i8(w.day)},
+		time = {hour = i8(w.hour), minute = i8(w.minute)},
+	}
+	wall, ok := time.datetime_to_time(dt)
+	if !ok do return {}, false
+	wall_s := time.to_unix_seconds(wall)
+	off, off_ok := tz_offset_seconds(tz, wall)
+	if !off_ok do return {}, false
+	t := time.unix(wall_s - off, 0)
+	if off2, ok2 := tz_offset_seconds(tz, t); ok2 && off2 != off do t = time.unix(wall_s - off2, 0)
+	return t, true
+}
+
+// tz_offset_seconds is tz's UTC offset at instant t (0 for nil = UTC).
+@(private = "file")
+tz_offset_seconds :: proc(tz: ^datetime.TZ_Region, t: time.Time) -> (i64, bool) {
+	if tz == nil do return 0, true
+	local, ok := timezone.datetime_to_tz(time_to_datetime_or_zero(t), tz)
+	if !ok do return 0, false
+	local.tz = nil
+	lt, lt_ok := time.datetime_to_time(local)
+	if !lt_ok do return 0, false
+	return time.to_unix_seconds(lt) - time.to_unix_seconds(t), true
+}
+
+@(private = "file")
+time_to_datetime_or_zero :: proc(t: time.Time) -> datetime.DateTime {
+	dt, _ := time.time_to_datetime(t)
+	return dt
 }

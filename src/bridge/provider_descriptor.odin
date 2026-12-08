@@ -1,6 +1,8 @@
 package main
 
+import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:time"
 import contracts "odin_test:contracts"
@@ -109,8 +111,32 @@ bridge_provider_config_dir :: proc(d: contracts.Provider_Descriptor, pp: ^Provid
 	env_dir := strings.trim_space(profile_env_value(env, d.config_dir_env)) if d.config_dir_env != "" else ""
 	if strings.has_prefix(env_dir, "~/") && home != "" do env_dir = strings.concatenate({home, env_dir[1:]}, context.temp_allocator)
 	profile_dir := ""
-	if pp != nil do profile_dir = profile_config_field_dir(d, &pp.config)
+	if pp != nil do profile_dir = profile_config_dir(d, pp)
 	return contracts.provider_config_dir_resolve(d, profile_dir, env_dir, home)
+}
+
+// profile_config_dir is the config directory a profile's launch sets: its
+// config field, else the generated private home (descriptor
+// private_home.generated) of a saved non-default profile that sets none,
+// neither by the field nor by an environment row for the CLI's config env var.
+// The home is ~/.heimdall-<provider>-<profile id>-<created_at ms>: a profile
+// deleted and created again under the same id never reuses the earlier one's
+// sign-in. "" keeps the CLI on the bridge's own directory; the default profile
+// always does.
+profile_config_dir :: proc(d: contracts.Provider_Descriptor, p: ^Provider_Profile) -> string {
+	if dir := profile_config_field_dir(d, &p.config); dir != "" do return dir
+	if !d.private_home.generated || d.config_dir_env == "" do return ""
+	if p.profile_id == p.provider || !profile_id_valid(p.profile_id) || p.created_at <= 0 do return ""
+	for e in p.environment do if profile_env_name_equal(e.name, d.config_dir_env) do return ""
+	name := fmt.tprintf(".heimdall-%s-%s-%d", d.provider, p.profile_id, p.created_at)
+	when ODIN_TEST {
+		// Tests never touch the real HOME: no base, no generated home.
+		if g_profile_test_home_base == "" do return ""
+		return profile_join(g_profile_test_home_base, name)
+	}
+	dir := profile_normalize_path(strings.concatenate({"~/", name}, context.temp_allocator))
+	// No bridge home to put it under: stay on the CLI's own directory.
+	return dir if filepath.is_abs(dir) else ""
 }
 
 // profile_config_field_dir is the config directory a profile sets through the

@@ -8,6 +8,9 @@ import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 
 const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+const { initialDeviceVaultState } = await import('../src/ui/store/deviceVaultSlice.ts');
+// REQ-RKB-3 gates bridge setup and re-enroll on a recovery key; these flows assume one exists.
+const withRecoveryKey = (state = { ...initialDeviceVaultState, hasRecoveryKey: true }) => state;
 const { useThisMachineBridge } = await import('../src/ui/bridge/useThisMachineBridge.ts');
 const identity = await import('../src/ui/bridge/useBridgeIdentityState.ts');
 const session = await import('../src/ui/bridge/desktopBridgeSession.ts');
@@ -37,7 +40,7 @@ async function ui(run: (h: any) => Promise<void>, failAccount = false) {
   const previousFetch = globalThis.fetch;
   globalThis.fetch = (async () => failAccount ? Response.json({ error: { message: 'Hub unavailable' } }, { status: 503 })
     : Response.json({ data: { bridges: [{ bridge_id: 'brg_owned' }] } })) as typeof fetch;
-  const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer },
+  const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, deviceVault: withRecoveryKey },
     middleware: (g) => g().concat(heimdallApi.middleware), enhancers: (g) => g({ autoBatch: false }) });
   const root = createRoot(dom.window.document.getElementById('root')!);
   const render = async (element: React.ReactNode) => {

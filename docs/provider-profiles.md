@@ -32,7 +32,8 @@ gets the generic profile: launch arguments and custom models.
 | --- | --- | --- |
 | Binary | always | Executable name resolved on the bridge PATH, or executable path on that bridge. |
 | Config directory | `config_field = Config_Dir` (Claude, Copilot, Kiro) | Sets the CLI's env var, e.g. `CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `KIRO_HOME` (plus derived vars such as Kiro's `XDG_DATA_HOME`). |
-| Home directory | `config_field = Home_Path` (Codex) | Shared/runtime home for `CODEX_HOME`; this is not operating-system HOME. |
+| Home directory | `config_field = Home_Path` (Codex, Antigravity) | Shared/runtime home for `CODEX_HOME` or `GEMINI_HOME`; this is not operating-system HOME. |
+| Private home | `private_home` (Antigravity) | A non-default profile that sets no home (field or `GEMINI_HOME` row) gets `~/.heimdall-antigravity-<profile id>-<created_at ms>` (a profile deleted and created again under the same id starts fresh), so it has its own Google sign-in, conversations and hooks. An existing non-default profile moves to this empty home when the bridge updates: sign it in again and install the Heimdall extension for it, or it launches without hooks. Global skills, rules (`AGENTS.md`, `GEMINI.md`) and `config/mcp_config.json` / `config/skills.json` are linked from the bridge's `~/.gemini`; credentials never are. Its launches also set `AGY_ACP_FORCE_FILE_STORAGE=1` and, for the default or `oauth-personal` sign-in, `SSH_CONNECTION` when unset, because agy otherwise keeps every profile's Google sign-in in one OS keyring entry. Run `agy acp --login` with the env the sign-in blocker shows. The default profile keeps `~/.gemini` and an unchanged environment. |
 | Shadow home | `profile_shadow_home` (Codex) | Optional overlay with private authentication/local state and shared allowed runtime entries. |
 | Authentication | `profile_auth_methods` (Antigravity) | One of the descriptor's auth methods. |
 | Provider fields | `profile_env_fields` (Antigravity: API key, Google Cloud project and location) | Each is exported to the CLI as its env var; a `secret` field (the API key) is stored as a bridge secret. |
@@ -122,7 +123,7 @@ State is under `$HEIMDALL_LOCAL_STATE_ROOT` (normally `~/.local/state/heimdall-l
 
 Initial seeding copies allowlisted provider auth, onboarding/trust and Git files. It filters code-running configuration, including hooks, plugins, MCP servers and status-line commands. It does not copy history, installed bridge credentials or extension installations. The checksum manifest is `home/.heimdall-home-manifest.json`.
 
-Inherited `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CONFIG_DIR` and `HEIMDALL_HOME` are cleared; HOME/XDG point inside the instance. Authentication environment variables may still pass through. Copied OAuth tokens can expire or rotate; sign in normally and run `reseed-auth` as needed. A separate profile runtime directory receives no automatic auth seeding.
+Inherited `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME` (the Antigravity home agy reads), `GEMINI_CONFIG_DIR` and `HEIMDALL_HOME` are cleared; HOME/XDG point inside the instance. Authentication environment variables may still pass through. Copied OAuth tokens can expire or rotate; sign in normally and run `reseed-auth` as needed. A separate profile runtime directory receives no automatic auth seeding.
 
 The bridge’s extension assets are synced from the checkout’s `extensions/` into its own `data/extensions` at start, so preview installs test the extension under development.
 

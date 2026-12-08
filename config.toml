@@ -61,6 +61,11 @@ template_id = "guide"
 # legacy s_client fallback clamps the effective page down to 8000 internally (its
 # ~16 KB multi-read TLS teardown ceiling), so this value is only fully used on socat.
 # fs_read_page_bytes = 131072
+# Token cost estimates use a bundled LiteLLM price snapshot. When true, the bridge
+# also refreshes LiteLLM's price file at most every 24 h into
+# <daemon.data_dir>/bridge/model_pricing_cache.json. Prices you set in
+# <daemon.data_dir>/bridge/model_pricing_overrides.json (same format) always win.
+# model_pricing_refresh_enabled = false
 # Agents stuck in "starting" past this many seconds are marked startup_failed.
 # startup_stale_after_seconds = 120
 # Artifact uploads are limited to 10 MiB by default.

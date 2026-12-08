@@ -169,7 +169,13 @@ export function ProfileRuntimeEditor({
       environment: profile.environment.map((e, i) => (i === index ? { ...e, ...patch } : e)),
     });
   const advancedRows = [
-    configDir?.field === 'home_path' ? row('home_path', 'Home directory', setsEnv('Leave blank to inherit.')) : null,
+    configDir?.field === 'home_path'
+      ? row('home_path', 'Home directory', setsEnv(
+          configDir.generated && profile.profile_id !== profile.provider
+            ? 'Leave blank for a private folder with its own sign-in.'
+            : 'Leave blank to inherit.',
+        ))
+      : null,
     profileFields.shadow_home ? row('shadow_home_path', 'Shadow home', 'Optional private overlay with its own sign-in and state.') : null,
   ];
   return (

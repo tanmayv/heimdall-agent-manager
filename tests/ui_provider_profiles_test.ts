@@ -605,6 +605,13 @@ test('mounted wizard validates identity, environment never reveals stored secret
     assert.equal(q('profile-config-dir-mode'), null);
     assert.ok(q('profile-config-home_path'));
     assert.match(dom.window.document.body.textContent || '', /Sets CODEX_HOME\. Leave blank to inherit\./);
+    // Antigravity: a blank home on a non-default profile means a private folder.
+    await renderEditor('antigravity', { field: 'home_path', env: 'GEMINI_HOME', generated: true });
+    assert.ok(q('profile-config-home_path'));
+    assert.match(
+      dom.window.document.body.textContent || '',
+      /Sets GEMINI_HOME\. Leave blank for a private folder with its own sign-in\./,
+    );
     await renderEditor('claude', null);
     assert.equal(q('profile-config-dir-mode'), null, 'older Hub (no profile_config_dir) hides the field');
     assert.equal(q('profile-config-home_path'), null);
@@ -802,6 +809,11 @@ test('provider status rows keep open provider ids and normalize profile_config_d
   assert.equal(normalizeProfileConfigDir({ field: 'shadow_home_path', env: 'X' }), null);
   assert.equal(normalizeProfileConfigDir('config_dir'), null);
   assert.deepEqual(normalizeProfileConfigDir({ field: 'config_dir' }), { field: 'config_dir', env: '' });
+  assert.deepEqual(
+    normalizeProfileConfigDir({ field: 'home_path', env: 'GEMINI_HOME', generated: true }),
+    { field: 'home_path', env: 'GEMINI_HOME', generated: true },
+  );
+  assert.deepEqual(normalizeProfileConfigDir({ field: 'home_path', env: 'GEMINI_HOME', generated: 'yes' }), { field: 'home_path', env: 'GEMINI_HOME' });
 });
 
 test('provider status rows normalize profile_fields and acp_protocol', async () => {

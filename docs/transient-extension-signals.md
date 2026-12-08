@@ -22,6 +22,42 @@ are bounded to one per instance per 10 seconds, or sooner when context moves by
 5 percentage points of the window, and only when the snapshot changed.
 `ham-ctl extension status` shows the same object locally.
 
+### Consumption from the transcript cursor
+
+For runtimes whose context comes from their extension (Claude, Codex), the
+bridge reads the transcript itself, incrementally
+(`src/bridge/usage_transcript_cursor.odin`). On an event carrying
+`transcript_path` it reads the bytes appended since a stored offset, whole
+lines only, at most 16 MiB per event. It skips lines over 4 MiB without
+buffering them and starts again from 0 when the file shrank or was replaced.
+The file is read outside `bridge_ext_mutex`, and a per-instance in-flight flag
+keeps it to one pass at a time. The line parsers are shared with the hook's
+64 KiB tail fallback: `src/contracts/usage_claude.odin` produces Request
+samples keyed `message.id:requestId`, and `usage_codex.odin` produces
+Cumulative samples per thread. The samples feed the instance's run ledger
+(`usage_ledger.odin`), which counts every request once.
+
+The snapshot then carries `consumption` (`input`, `cache_read`, `cache_write`,
+`output`, `reasoning`, `requests`, `cost_usd_micros`, `cost_source`,
+`priced_all`, `epoch`). `output_tokens_total` equals `consumption.output`, for
+hubs that predate the field.
+
+The ledger and the cursor offsets are saved to
+`<bridge data>/usage/<instance>.json`.
+
+- **Kept:** `/clear`, a new session, compaction, a rollover restart and a
+  bridge restart all keep the ledger.
+- **Ended:** only a hub restart (`capture_final` with `reset_live`) moves it
+  into `token_usage_final` and starts a new epoch.
+- **Context:** context still comes from the newest main-chain sample. The
+  hook's own `usage` block counts only when the bridge cannot open the
+  transcript.
+- **Subagents:** `subagent.stop` adds a cursor for `agent_transcript_path`.
+  It counts toward consumption, never toward context.
+- **Resumed session:** the history already in the file is primed (marked as
+  seen) and not counted. A Codex resume appends to the same rollout, and its
+  `total_token_usage` continues from the earlier totals.
+
 Hub traffic budget (T14). A status frame sent for any other reason carries a
 pending change and counts as its push, so no usage-only frame follows it. The
 hub writes the snapshot only when it differs from the stored one; an unchanged
@@ -110,19 +146,27 @@ snapshot thresholds, not the first/historical pair`.
 Each snapshot also carries `context_window`, `window_source`
 (`override`|`reported`|`config`|`default`) and, once a context size is known,
 `context_pct` (whole percent, floor). The bridge resolves it at launch
-(`src/bridge/context_window.odin`) from, in order:
+(`src/bridge/context_window.odin`), and again whenever a usage block names a
+new concrete model (`usage.model`: Claude `message.model`, Codex
+`turn_context.model`). Model ids are tried as candidates in the order
+`resolved_model` (from model discovery), the configured model (which may be an
+alias such as `default`), then the observed model; resolution takes, in order:
 
 1. a user override persisted on the bridge in
    `<data_dir>/bridge/context_window_overrides.json`, keyed by provider + model
-   (exact id, the configured model or its `resolved_model`); values below
-   100000 are rejected;
+   (exact id of any candidate); values below 100000 are rejected;
 2. the read-only config shipped in the binary
    (`src/bridge/context_windows.json`): ordered `{provider, model_regex,
-   context_window}` entries, first match wins, the regex anchored to the whole
-   id, tried against the `resolved_model` from model discovery first and then
-   the configured model (which may be an alias such as `default`); it also
-   ships `warn_pct` 40 and `rollover_pct` 70;
+   context_window, alias?}` entries, the regex anchored to the whole id. The
+   first non-alias entry matching a candidate wins; entries marked
+   `"alias": true` (bare aliases) are tried only after that, so an `opus`
+   launch whose usage shows `claude-opus-4-7` gets 1M, while `opus[1m]` keeps
+   its own 1M row even when it runs `claude-opus-4-6`. It also ships
+   `warn_pct` 40 and `rollover_pct` 70;
 3. the 200000 default.
+
+The observed model survives `/clear` and a relaunch with the same provider and
+model; a relaunch with a different model forgets it.
 
 A window the provider reports itself (`usage.context_window`, Codex
 `model_context_window`) is layered on top: with no override it replaces the
@@ -133,7 +177,7 @@ by more than 10% (exactly 10% is not a mismatch; never set under an override).
 The Runtime card shows a "reported"
 badge plus an amber note.
 
-The shipped map (first match wins, trying `resolved_model` before the configured model; `src/bridge/context_window_test.odin`
+The shipped map (non-alias rows first, candidates `resolved_model`, configured, observed; `src/bridge/context_window_test.odin`
 resolves every id below):
 
 | Provider | `model_regex` | Window | Why | Source / confidence |
@@ -141,7 +185,7 @@ resolves every id below):
 | claude | `.*\[1m\].*` | 1000000 | explicit 1M variant | Anthropic docs |
 | claude | `.*haiku-4-5.*` | 200000 | no 1M variant | Anthropic docs |
 | claude | `.*(opus\|sonnet)-4-6.*` | 200000 | Claude Code needs `[1m]` for 1M on these | Claude Code model-config docs |
-| claude | `(default\|opus\|sonnet\|haiku\|fable)` | 200000 | unresolved alias: could be on a 200K plan, so resolve small; a known `resolved_model` is matched first and gets its own row | unverified alias target; conservative |
+| claude | `(default\|opus\|sonnet\|haiku\|fable)` | 200000 | `"alias": true`. Unresolved alias: could be on a 200K plan, so resolve small; a known `resolved_model` or observed `message.model` matches its own row first | unverified alias target; conservative |
 | claude | `claude-(opus\|sonnet\|haiku\|fable)-(5\|4-7\|4-8).*` | 1000000 | Claude 5.x and Opus 4.7+ run at a native 1M in Claude Code | Anthropic docs |
 | codex | `gpt-6\.1-(sol\|terra).*` | 475000 | Codex `model_context_window`, 95% of 500K (observed on this host) | Codex rollout on this host |
 | codex | `gpt-.*` | 258400 | 95% of Codex's default 272K; conservative for the rest | openai/codex issue 53336; conservative |
@@ -223,7 +267,9 @@ The hub drives overrides with the `context_window_op` frame
 `{command_id, op: list|set|clear, provider?, model?, context_window?}`. The
 bridge answers `context_window_op_result {command_id, op, ok, error?,
 default_window, min_window, max_window, warn_pct, rollover_pct, entries,
-overrides, windows:[{provider, model, resolved_model?, context_window, source}]}`
+overrides, windows:[{provider, model, resolved_model?, observed_model?, context_window, source}]}`
+(`entries` carry `alias: true` on alias rows; `observed_model` is the concrete
+model a running instance of that pair reported, which refines the row's window)
 for every op, so a caller re-renders from any reply. `windows` lists discovered
 models, launched instances, overrides and the pair named in the request. A set
 or clear re-resolves running instances; the new window goes up with their next

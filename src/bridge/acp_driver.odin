@@ -38,10 +38,15 @@ ACP_Protocol_Driver :: struct {
     state_delete: proc(state: rawptr),
     // Appends protocol-specific flags (temp-allocated) to a launch or probe argv.
     launch_args: proc(argv: ^[dynamic]string),
-    // Converts a protocol notification (borrowed) into a usage snapshot for
-    // this runtime's session; ok=false when it carries none. usage.source is
-    // a constant. Called for every notification before `notification`.
-    usage: proc(r: ^ACP_Runtime, method, params: string) -> (usage: contracts.Ext_Usage, ok: bool),
+    // Converts a protocol notification (borrowed) into Usage_Samples
+    // (src/contracts/usage.odin) for this runtime's session, appended to out;
+    // nothing when it carries no usage. Sample strings are temp-allocated or
+    // borrowed from r. Called for every notification before `notification`;
+    // acp_runtime_usage_emit routes context to the token snapshot and
+    // consumption/cost to the instance's usage ledger.
+    usage: proc(r: ^ACP_Runtime, method, params: string, out: ^[dynamic]contracts.Usage_Sample),
+    // Constant Ext_Usage.source of the context this driver reports.
+    usage_source: string,
     // Starts a native context compaction as a turn of its own on an idle
     // session (phase "ready"); the turn ends like any other, through the
     // driver's normal completion. false: nothing was sent. nil: the protocol
@@ -126,7 +131,7 @@ acp_protocol_acp_driver := ACP_Protocol_Driver{
     permissions_cancel = acp_permissions_cancel,
     permission_result = acp_driver_acp_permission_result,
     permission_relay = acp_driver_acp_permission_relay,
-    usage = acp_driver_acp_usage,
+    usage = acp_driver_acp_usage, usage_source = ACP_USAGE_SOURCE,
     compact = acp_driver_acp_compact,
     // Standard ACP has no provider-specific error dialect: descriptor
     // acp_rules and the generic defaults classify its errors.

@@ -14,8 +14,21 @@ package http
 //                           has_data, snapshot_counted, lifetime: Figures,
 //                           counted?: Figures, run_count?, context_pct?,
 //                           context_tokens?, context_window?, window_source?}]}]}
-//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs}
-//   total_tokens = context_tokens (sum of each run's context) + output_tokens.
+//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs,
+//              consumed: {input, cache_read, cache_write, output, reasoning},
+//              cost_usd, cost_source, priced_all, partial, consumption_runs,
+//              legacy_runs}
+//   total_tokens = consumption (token usage accuracy chain, REQ-USE-3/7):
+//     consumed.input (uncached) + cache_read + cache_write + output, each token
+//     once; reasoning is a subset of output. Runs whose bridge reported no
+//     consumption (older bridges, or runs counted before migration 353) add
+//     their old context + output instead, and set partial=true.
+//   context_tokens / output_tokens keep their old meaning (sum of each run's
+//     last context size / output) and are NOT consumption.
+//   cost_usd: decimal USD (6 places) summed over runs with consumption;
+//     cost_source: none | estimate | reported | mixed; priced_all=false when
+//     some consumed tokens had neither a rate nor a provider-reported cost
+//     (cost_usd is then a lower bound).
 
 import "core:fmt"
 import "core:strings"
@@ -53,8 +66,13 @@ task_chain_token_usage_handler :: proc(ctx: rawptr, req: Request) -> Response {
 }
 
 write_chain_token_figures_json :: proc(b: ^strings.Builder, f: domain.Chain_Token_Figures) {
-	strings.write_string(b, fmt.tprintf("{{\"total_tokens\":%d,\"context_tokens\":%d,\"est_tool_tokens\":%d,\"output_tokens\":%d,\"runs\":%d}}",
+	strings.write_string(b, fmt.tprintf("{{\"total_tokens\":%d,\"context_tokens\":%d,\"est_tool_tokens\":%d,\"output_tokens\":%d,\"runs\":%d",
 		domain.chain_token_figures_total(f), f.context_tokens, f.est_tool_tokens, f.output_tokens, f.runs))
+	strings.write_string(b, fmt.tprintf(",\"consumed\":{{\"input\":%d,\"cache_read\":%d,\"cache_write\":%d,\"output\":%d,\"reasoning\":%d}}",
+		f.consumed_input, f.consumed_cache_read, f.consumed_cache_write, f.consumed_output, f.consumed_reasoning))
+	strings.write_string(b, fmt.tprintf(",\"cost_usd\":%s,\"cost_source\":\"%s\",\"priced_all\":%v,\"partial\":%v,\"consumption_runs\":%d,\"legacy_runs\":%d}}",
+		domain.agent_token_cost_usd_string(f.cost_usd_micros), domain.agent_token_cost_source_from_flags(f.cost_flags),
+		f.cost_flags & domain.AGENT_TOKEN_COST_UNPRICED == 0, domain.chain_token_figures_partial(f), f.consumption_runs, f.legacy_runs))
 }
 
 @(private = "file")

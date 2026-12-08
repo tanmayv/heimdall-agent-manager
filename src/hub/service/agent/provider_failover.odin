@@ -183,7 +183,9 @@ instance_group_ref :: proc(inst: domain.Agent_Instance) -> contracts.Provider_Gr
 
 // Start reasons that are a person asking for this instance to run again: they
 // clear the cooldowns of the instance's choices on its bridge first ("user
-// retry", REQ-DET-5), so a fixed login or a reset quota is tried at once.
+// retry", REQ-DET-5), so a fixed login or a reset quota is tried at once. A
+// quota cooldown whose reset the provider stated and that has not ended is
+// kept (REQ-AGYQ-8): retrying it would only fail the next turn again.
 @(private = "file")
 start_reason_is_user_retry :: proc(reason: Start_Reason) -> bool {
 	return reason == .User_Start || reason == .User_Restart
@@ -233,13 +235,15 @@ launch_group_selected :: proc(service: ^Agent_Service, inst: domain.Agent_Instan
 }
 
 // provider_group_clear_ref_cooldowns drops the Profile and Entry cooldowns of
-// every choice ref names on bridge_id (a user retry).
+// every choice ref names on bridge_id (a user retry), except unexpired quota
+// cooldowns with a provider-stated reset (REQ-AGYQ-8).
 provider_group_clear_ref_cooldowns :: proc(service: ^Agent_Service, owner, bridge_id: string, ref: contracts.Provider_Group_Ref) {
 	groups := service.provider_groups
 	if groups == nil do return
 	spec, err := providergroup.resolve_spec(groups, owner, ref, context.temp_allocator)
 	if err.code != .None do return
-	for e in spec.entries do providergroup.health_clear(&groups.health, bridge_id, e.provider, e.provider_profile)
+	now := providergroup.service_now(groups)
+	for e in spec.entries do providergroup.health_clear(&groups.health, bridge_id, e.provider, e.provider_profile, keep_known_quota_until = now)
 }
 
 // Fault_Fact is the failover request a status report's Lifecycle_Fact carries.
@@ -258,7 +262,8 @@ status_report_fault :: proc(error_json: string) -> (contracts.Provider_Fault, bo
 	werr, found := contracts.wire_error_parse(strings.concatenate({"{\"error\":", error_json, "}"}, context.temp_allocator), context.temp_allocator)
 	if !found || !provider_fault_fails_over(werr.fault_kind) do return {}, false
 	reason := werr.cause if contracts.provider_fault_reason_code_valid(werr.cause) else contracts.provider_fault_kind_name(werr.fault_kind)
-	return contracts.Provider_Fault{kind = werr.fault_kind, scope = werr.fault_scope, reason_code = reason, retry_after_ms = max(werr.retry_after_ms, 0)}, true
+	retry := max(werr.retry_after_ms, 0)
+	return contracts.Provider_Fault{kind = werr.fault_kind, scope = werr.fault_scope, reason_code = reason, retry_after_ms = retry, reset_known = werr.reset_known && retry > 0}, true
 }
 
 // record_instance_fault cools down the instance's active choice on its bridge

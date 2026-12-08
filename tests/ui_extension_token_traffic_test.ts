@@ -61,7 +61,11 @@ test('chain token refresh: viewed only, leading + one trailing per window, stale
 });
 
 const SNAP_1 = { tool_calls: 2, est_tokens_total: 40, context_tokens: 90000, context_window: 200000, window_source: 'config', context_pct: 45, compactions: 0, updated_at_ms: 9 };
-const SNAP_2 = { ...SNAP_1, tool_calls: 3, context_tokens: 100000, context_pct: 50, updated_at_ms: 19 };
+// SNAP_2 comes from a newer bridge: it also carries the run's consumption (T6).
+const SNAP_2 = {
+  ...SNAP_1, tool_calls: 3, context_tokens: 100000, context_pct: 50, updated_at_ms: 19,
+  consumption: { input: 3000, cache_read: 180000, cache_write: 20000, output: 4000, reasoning: 0, requests: 6, cost_usd_micros: 250000, cost_source: 'estimate', priced_all: true },
+};
 
 function tokenEvent(change: string, usage: any, at: string, extra: Record<string, unknown> = {}) {
   return {
@@ -69,7 +73,10 @@ function tokenEvent(change: string, usage: any, at: string, extra: Record<string
     summary: {
       runtime_status: 'running', activity_status: 'busy', chain_id: 'chain_1', updated_at: '2026-11-02T10:00:00Z',
       token_usage: usage, token_usage_updated_at: at,
-      token_totals: { total_context_tokens: 1000, total_est_tool_tokens: 10, total_output_tokens: 5, runs_counted: 1, last_run_counted: 1 },
+      token_totals: {
+        total_context_tokens: 1000, total_est_tool_tokens: 10, total_output_tokens: 5, runs_counted: 1, last_run_counted: 1,
+        consumed: { input: 100, cache_read: 900, cache_write: 50, output: 5, reasoning: 0 }, cost_usd: 0.01, cost_source: 'reported', consumption_runs: 1,
+      },
       ...extra,
     },
   };
@@ -110,6 +117,8 @@ test('token events patch instance caches and coalesce the chain usage refetch', 
     const listRow = () => agentsApi.endpoints.listAgentInstances.select({ limit: 200 })(store.getState()).data?.instances?.[0];
     assert.equal(instance().token_usage.context_tokens, 90000, 'instance patched from the event');
     assert.equal(instance().token_totals.runs_counted, 1);
+    assert.equal(instance().token_totals.consumed.cache_read, 900, 'consumed totals ride on the event patch');
+    assert.equal(instance().token_usage.consumption, undefined, 'older-bridge snapshot has no consumption');
     assert.equal(listRow().token_usage.context_pct, 45, 'list row patched from the event');
     assert.deepEqual(hits.filter((p) => p.includes('/agent-instances')), [], 'no instance or list refetch');
     assert.equal(hits.filter((p) => p.endsWith('/token-usage')).length, 1, 'first change refreshes the viewed chain');
@@ -121,6 +130,8 @@ test('token events patch instance caches and coalesce the chain usage refetch', 
     }
     await settle();
     assert.equal(instance().token_usage.context_tokens, 100000);
+    assert.equal(instance().token_usage.consumption.cache_read, 180000, 'live run consumption patched from the event');
+    assert.equal(listRow().token_usage.consumption.cost_usd_micros, 250000);
     assert.equal(hits.filter((p) => p.endsWith('/token-usage')).length, 1, 'burst folded into the trailing refresh');
     assert.deepEqual(hits.filter((p) => p.includes('/agent-instances')), []);
 

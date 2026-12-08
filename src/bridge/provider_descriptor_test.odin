@@ -72,8 +72,8 @@ test_provider_config_dir_resolver_precedence :: proc(t: ^testing.T) {
 	cp := Provider_Profile{provider = "copilot", config = {config_dir = "/profile/copilot"}}
 	testing.expect_value(t, bridge_provider_config_dir(copilot, &cp, []string{"HOME=/h"}), "/profile/copilot")
 	testing.expect_value(t, bridge_provider_config_dir(copilot, nil, []string{"HOME=/h", "COPILOT_HOME=/env/copilot"}), "/env/copilot")
-	// Antigravity plugin config lives under GEMINI_CONFIG_DIR, else ~/.gemini.
-	paths := bridge_extension_plugin_config_paths([]string{"HOME=/h", "GEMINI_CONFIG_DIR=/g"}, "heimdall", false)
+	// Antigravity plugin config lives under GEMINI_HOME, else ~/.gemini.
+	paths := bridge_extension_plugin_config_paths([]string{"HOME=/h", "GEMINI_HOME=/g"}, "heimdall", false)
 	testing.expect(t, len(paths) == 2 && paths[0] == "/g/config.json" && paths[1] == "/g/config/config.json")
 	paths = bridge_extension_plugin_config_paths([]string{"HOME=/h"}, "heimdall", true)
 	testing.expect(t, len(paths) == 2 && paths[0] == "/h/.gemini/plugins/heimdall/plugin.json")
@@ -84,6 +84,7 @@ test_profile_env_fields_and_secrets_come_from_descriptor :: proc(t: ^testing.T) 
 	agy := Provider_Profile{profile_id = "agy_work", provider = "antigravity",
 		config = {api_key = "k", gcp_project = "proj", gcp_location = "loc", auth_method = "agent-platform"}}
 	plan := profile_env_plan(&agy)
+	// Unsaved (created_at 0): no generated home, only the descriptor's fields.
 	want := [][2]string{{"GEMINI_API_KEY", "k"}, {"GOOGLE_CLOUD_PROJECT", "proj"}, {"GOOGLE_CLOUD_LOCATION", "loc"}}
 	testing.expect_value(t, len(plan.set), len(want))
 	for pair, i in want do if i < len(plan.set) do testing.expect(t, plan.set[i] == pair)

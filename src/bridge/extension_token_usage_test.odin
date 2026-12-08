@@ -445,3 +445,32 @@ test_ext_tokens_estimate_resets_on_compaction_and_session :: proc(t: ^testing.T)
 	_, _, ok := bridge_ext_token_usage_effective_context(u)
 	testing.expect(t, !ok, "session start clears the estimate")
 }
+
+@(test)
+test_ext_tokens_reset_keeps_run_ledger :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("reset-ledger")
+	defer usage_test_scratch_end(saved, scratch)
+	u: Bridge_Ext_Token_Usage
+	defer bridge_ext_token_usage_destroy(&u)
+	samples := []contracts.Usage_Sample{{kind = .Request, key = "m1:r1", channels = {input_uncached = 10, cache_read = 90, output = 5}, model = "claude-opus-4-7"}}
+	testing.expect(t, bridge_ext_token_usage_apply_samples(&u, "claude", samples, 1000))
+	epoch := strings.clone(u.ledger.epoch, context.temp_allocator)
+	// /clear (session start) and a new session id reset the counters, not consumption.
+	testing.expect(t, tok_apply(t, &u, tok_event("session", "s2", `,"payload":{"phase":"start","source":"clear"}`), 2000))
+	testing.expect(t, tok_apply(t, &u, tok_event("tool.end", "s3", tok_metrics("10")), 3000))
+	testing.expect_value(t, u.ledger.totals, contracts.Usage_Channels{input_uncached = 10, cache_read = 90, output = 5})
+	testing.expect_value(t, u.ledger.epoch, epoch)
+	// The same request again (a repeated content block) adds nothing.
+	testing.expect(t, !bridge_ext_token_usage_apply_samples(&u, "claude", samples, 4000))
+	b := strings.builder_make(context.temp_allocator)
+	bridge_ext_token_usage_write_json(&b, u)
+	v, err := json.parse_string(strings.to_string(b), json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	root := v.(json.Object)
+	testing.expect_value(t, root["output_tokens_total"].(json.Integer), 5)
+	c := root["consumption"].(json.Object)
+	testing.expect_value(t, c["input"].(json.Integer), 10)
+	testing.expect_value(t, c["cache_read"].(json.Integer), 90)
+	testing.expect_value(t, c["requests"].(json.Integer), 1)
+}

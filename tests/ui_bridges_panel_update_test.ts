@@ -25,6 +25,9 @@ import {
 
 // Dynamic imports run after the harness registers its Vite-style module resolver.
 const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+const { initialDeviceVaultState } = await import('../src/ui/store/deviceVaultSlice.ts');
+// REQ-RKB-3 gates bridge setup and re-enroll on a recovery key; these flows assume one exists.
+const withRecoveryKey = (state = { ...initialDeviceVaultState, hasRecoveryKey: true }) => state;
 const { default: BridgesPanel } = await import('../src/ui/components/settings/BridgesPanel.tsx');
 const { default: BridgeAutoUpdateToggle } = await import('../src/ui/components/settings/BridgeAutoUpdateToggle.tsx');
 
@@ -376,7 +379,7 @@ test('ThisMachineCard retries a failed Re-enroll as Re-enroll and labels the fai
   const { default: ThisMachineCard } = await import('../src/ui/components/settings/ThisMachineCard.tsx');
   const previousFetch = globalThis.fetch;
   globalThis.fetch = (async () => Response.json({ data: { bridges: [{ bridge_id: 'brg_this' }] } })) as typeof fetch;
-  const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer },
+  const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer, deviceVault: withRecoveryKey },
     middleware: (defaults) => defaults().concat(heimdallApi.middleware), enhancers: (defaults) => defaults({ autoBatch: false }) });
   const renderCard = (props: any) => React.createElement(Provider, { store, children: React.createElement(ThisMachineCard, props) });
 

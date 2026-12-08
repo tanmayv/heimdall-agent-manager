@@ -26,11 +26,36 @@ Provider_Version_Format :: enum u8 {
 // How the bridge discovers a provider's models (provider_model_discovery.odin).
 Provider_Model_Probe :: enum u8 { None, Claude_Control, Codex_App_Server, Pi_Rpc, Copilot_Rpc, Agy_Models, ACP }
 
+// How the bridge double-checks an ACP prompt turn that ended normally
+// (acp_turn_outcome.odin). Antigravity reports an upstream API failure (quota,
+// rate limit, account verification) as a chat message and stopReason end_turn;
+// its own session log ends that turn with an error step, which the bridge
+// reads to fail the runtime with a classified provider fault.
+Provider_Turn_Outcome :: enum u8 { None, Antigravity_Session_Log }
+
 // Which Heimdall extension mechanism a provider supports (None: not installable).
 Provider_Extension_Kind :: enum u8 { None, Claude_Plugin, Codex_Plugin, Antigravity_Plugin }
 
 // Which provider-profile field holds the provider's config directory.
 Provider_Config_Field :: enum u8 { None, Config_Dir, Home_Path }
+
+// A private config home for profiles other than the provider's default one
+// (Antigravity; t3code antigravityAuthSupport.ts). Without it every profile
+// shares the bridge user's config directory, and so one sign-in and one quota.
+// A profile that sets no directory (field or env row) gets the generated
+// ~/.heimdall-<provider>-<profile id>; the default profile keeps the bridge's.
+Provider_Private_Home :: struct {
+	generated:     bool,
+	// Paths relative to the config directory linked from the bridge's own one
+	// (global skills, rules and MCP servers), never credentials.
+	shared:        []string,
+	// Set in the env of a launch that uses a private home.
+	env:           [][2]string,
+	// Set only when the bridge environment has no value, for profiles signing
+	// in with one of sign_in_auth_methods ("" is the CLI's default sign-in).
+	sign_in_env:          [][2]string,
+	sign_in_auth_methods: []string,
+}
 
 // A provider-specific profile config field exported to the CLI as `env`.
 // label and help are the UI's field name and hint (sent with the Hub's
@@ -70,6 +95,7 @@ Provider_Descriptor :: struct {
 	// Profiles may set a shadow home: a private overlay of the Home_Path config
 	// dir with its own authentication and state (Codex, t3code CodexHomeLayout).
 	profile_shadow_home:    bool,
+	private_home:           Provider_Private_Home,
 	// The harness is not known to load its bootstrap file (CLAUDE.md /
 	// AGENTS.md) by itself, so the startup prompt keeps an explicit read step.
 	keeps_bootstrap_read:   bool,
@@ -77,6 +103,7 @@ Provider_Descriptor :: struct {
 	extension_dir:          string, // variant directory under the extensions bundle
 	extension_marketplace:  string,
 	model_probe:            Provider_Model_Probe,
+	turn_outcome:           Provider_Turn_Outcome,
 	install_hint:           string,
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
@@ -135,6 +162,16 @@ provider_descriptor_table := [?]Provider_Descriptor{
 				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_usage_limit",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
 				 error_types = {"usage_limit_reached"}},
+				// claude-agent-acp 0.108.0 data.errorKind values its own
+				// providerFailureCategory (session-failure-extension.js:392)
+				// files as quota_exhausted: the account cannot run turns until
+				// billing is fixed or the hold is lifted, so fail over.
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_billing_error",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"billing_error"}},
+				{kind = .Quota_Exhausted, scope = .Profile, reason_code = "claude_account_on_hold",
+				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 error_types = {"account_on_hold"}},
 			},
 		},
 	},
@@ -158,7 +195,8 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			pty_rules = {
 				// Observed (codex-cli 0.174.0, TUI and exec): "■ You’ve hit your
 				// usage limit. Visit ... or try again at Dec 10th, 2026 1:27 PM."
-				// (U+2019, folded by normalization). The TUI stays alive.
+				// (U+2019, folded by normalization). The TUI stays alive. The
+				// cooldown runs until that local time when it is printed.
 				{kind = .Quota_Exhausted, scope = .Profile, phase = .Both, reason_code = "codex_usage_limit",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
 				 patterns = {"You've hit your usage limit"}},
@@ -203,8 +241,22 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		// `agy --version` prints only the version ("1.2.16\n", verified on
 		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
 		version_format = .Bare,
-		// No profile field sets it; extension detection reads it.
-		config_dir_env = "GEMINI_CONFIG_DIR", config_dir_default = ".gemini",
+		// A profile's home_path sets GEMINI_HOME (agy 1.5.25 reads it, not
+		// GEMINI_CONFIG_DIR); extension detection and the session-log reader
+		// read it from the launch env.
+		config_field = .Home_Path, config_dir_env = "GEMINI_HOME", config_dir_default = ".gemini",
+		// Each non-default profile gets its own sign-in, conversations and
+		// hooks (REQ-AGYQ-6). agy keeps Google sign-ins in one OS keyring entry
+		// for every GEMINI_HOME unless it believes it runs over SSH, so a
+		// Google sign-in also gets file token storage and SSH_CONNECTION
+		// (t3code antigravityAuthSupport.ts antigravityEnvironment).
+		private_home = {
+			generated = true,
+			shared = {"config/skills", "antigravity-cli/skills", "AGENTS.md", "GEMINI.md", "config/skills.json", "config/mcp_config.json"},
+			env = {{"AGY_ACP_FORCE_FILE_STORAGE", "1"}},
+			sign_in_env = {{"SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0"}},
+			sign_in_auth_methods = {"", "oauth-personal"},
+		},
 		config_file = "hooks.json",
 		// Its loading of AGENTS.md could not be confirmed.
 		keeps_bootstrap_read = true,
@@ -216,24 +268,49 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		profile_auth_methods = {"oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"},
 		extension = .Antigravity_Plugin, extension_dir = "antigravity",
 		model_probe = .Agy_Models,
+		turn_outcome = .Antigravity_Session_Log,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
-		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host (works over SSH; Google OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
-		// Not probed. Gemini-backed quota is per model, so RESOURCE_EXHAUSTED
-		// (the Google API status name) is entry-scoped, overriding the
-		// generic profile-wide quota rule; auth falls to the generic rules.
+		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host using the selected provider profile and its GEMINI_HOME (works over SSH; Google OAuth token at <GEMINI_HOME>/antigravity-cli/antigravity-oauth-token, ~/.gemini for the default profile), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
+		// Observed (agy 1.5.25, 2026-12-08): an exhausted Google account ends
+		// the turn with end_turn, the chat line "Individual quota reached ...
+		// Resets in 123h22m46s." and an error step whose text is
+		// "RESOURCE_EXHAUSTED (code 429): Individual quota reached ..." with
+		// ErrorInfo reason QUOTA_EXHAUSTED. The bridge's session-log reader
+		// (turn_outcome) turns that step into error_type QUOTA_EXHAUSTED,
+		// RESOURCE_EXHAUSTED (a plain 429 throttle) or VALIDATION_REQUIRED (403
+		// account verification), matched here. Gemini-backed quota is per model,
+		// so quota and rate faults are entry-scoped (failover tries another agy
+		// model before another provider).
 		fault_rules = {
 			pty_rules = {
-				{kind = .Quota_Exhausted, scope = .Entry, phase = .Both, reason_code = "antigravity_resource_exhausted",
+				// Specific to agy's own error rendering, so an agent that merely
+				// mentions a rate limit does not match mid-session.
+				{kind = .Quota_Exhausted, scope = .Entry, phase = .Both, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
-				 patterns = {"RESOURCE_EXHAUSTED"}},
+				 patterns = {"QUOTA_EXHAUSTED", "Individual quota reached"}},
+				{kind = .Rate_Limited, scope = .Entry, phase = .Both, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 patterns = {"RESOURCE_EXHAUSTED (code 429)", "Error 429, Message:"}},
 			},
 			acp_rules = {
-				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
-				 error_types = {"RESOURCE_EXHAUSTED"}},
-				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				 error_types = {"QUOTA_EXHAUSTED"}},
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 message_substrings = {"QUOTA_EXHAUSTED", "Individual quota reached"}},
+				{kind = .Rate_Limited, scope = .Entry, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 error_types = {"RESOURCE_EXHAUSTED"}, http_statuses = {429}},
+				// An RPC error naming RESOURCE_EXHAUSTED without a status stays
+				// entry-scoped instead of the generic profile-wide quota rule.
+				{kind = .Rate_Limited, scope = .Entry, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
 				 message_substrings = {"RESOURCE_EXHAUSTED"}},
+				// 403 PERMISSION_DENIED with ErrorInfo VALIDATION_REQUIRED: the
+				// Google account must be verified in a browser.
+				{kind = .Auth_Required, scope = .Profile, reason_code = "antigravity_verification_required",
+				 error_types = {"VALIDATION_REQUIRED"}},
 			},
 		},
 	},
@@ -455,6 +532,12 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 	if !binary_listed do return false
 	for f in d.profile_env_fields do if f.field == "" || f.env == "" || f.label == "" do return false
 	if d.profile_shadow_home && d.config_field != .Home_Path do return false
+	ph := d.private_home
+	if (ph.generated || len(ph.shared) > 0 || len(ph.env) > 0 || len(ph.sign_in_env) > 0) && d.config_field == .None do return false
+	for rel in ph.shared do if rel == "" || strings.has_prefix(rel, "/") || strings.contains(rel, "..") do return false
+	for pair in ph.env do if pair[0] == "" do return false
+	for pair in ph.sign_in_env do if pair[0] == "" do return false
+	if (len(ph.sign_in_env) > 0) != (len(ph.sign_in_auth_methods) > 0) do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
 	if !provider_fault_rules_valid(d.fault_rules) do return false
 	return true

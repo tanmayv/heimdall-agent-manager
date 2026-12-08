@@ -138,6 +138,12 @@ bridge_os_exe_base :: proc(command: string) -> string {
 	return strings.trim_suffix(exe, ".exe")
 }
 
+// bridge_os_file_dev_ino: not implemented on Windows (nor is realpath), so
+// identity-checked readers such as the Antigravity session log stay typed-only.
+bridge_os_file_dev_ino :: proc(path: string) -> (dev, ino: u64, ok: bool) {
+	return 0, 0, false
+}
+
 // bridge_os_realpath: not implemented on Windows; stale PTY host detection then
 // relies on the Capabilities probe alone (pty_host_stale.odin).
 bridge_os_realpath :: proc(path: string, allocator := context.allocator) -> (string, bool) {

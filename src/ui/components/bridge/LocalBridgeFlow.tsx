@@ -14,6 +14,7 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { deviceVaultUserId } from '../../services/deviceVault';
 import { BridgeReconnectWait, lookUpPairing } from '../devices/DeviceApprovalPage';
 import { approveBridgeEnrollment } from '../devices/bridgeApproval';
+import { RECOVERY_KEY_REQUIRED_MESSAGE, RecoveryKeyRequiredAlert, isRecoveryKeyRequiredError, useHasRecoveryKey } from '../devices/RecoveryKeyRequired';
 import { cancelSetupEnrollment } from '../setup/setupEnrollment';
 import { reusableBridgesOf, reusableBridgeStatusText, REUSE_WARNING } from '../devices/bridgeReuseChoice';
 import UpgradePrompt from '../billing/UpgradePrompt';
@@ -27,6 +28,7 @@ import { useThisMachineBridge } from '../../bridge/useThisMachineBridge';
 
 const statusTone: Record<string, Tone> = { success: 'success', warning: 'warning', danger: 'danger', muted: 'neutral' };
 function errText(err: unknown): string {
+  if (isRecoveryKeyRequiredError(err)) return RECOVERY_KEY_REQUIRED_MESSAGE;
   const e = err as any;
   return String(e?.data?.error || e?.error || e?.message || err);
 }
@@ -51,6 +53,7 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
 }) {
   const detection = useThisMachineBridge(manager);
   const { config, status, profiles, accountBridgeIds, bridges, session, error, setError, refresh } = detection;
+  const hasRecoveryKey = useHasRecoveryKey();
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   // The update run whose result was dismissed (Cancel on a failure, or a finished update).
   const [dismissedRun, setDismissedRun] = useState<unknown>(null);
@@ -79,6 +82,7 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
     if (!config || (detection.phase !== 'present' && detection.phase !== 'absent')) return;
     setError('');
     if (kind === 'setup') {
+      if (!hasRecoveryKey) return;
       if (profileError) { setError(profileError); return; }
       const plan = desktopSetupPlan(null, config.hubUrl, profile);
       const failure = await runDesktopBridgeOperation(manager, 'setup', plan.target, plan.options);
@@ -274,8 +278,9 @@ export function MachineSteps({ manager, step, onStep, onConnected, onContinue, o
               {otherAccounts === 1 ? 'Another Ninjy account has a bridge' : `${otherAccounts} other Ninjy accounts have bridges`} on this machine. Setup installs a separate bridge for your account; theirs keeps running untouched.
             </p>
           ) : null}
+          {hasRecoveryKey ? null : <RecoveryKeyRequiredAlert debugId="setup-install-recovery-key-required" />}
           <div className="flex flex-wrap items-center gap-3">
-            <Button variant="primary" size="lg" data-debug-id="setup-install-btn" leading={<Icon name="download" size="sm" />} disabled={!config || detection.phase !== 'absent' || Boolean(session.operation) || Boolean(profileError) || (customProfile && !profile)} onClick={() => void run('setup')}>Install and enroll</Button>
+            <Button variant="primary" size="lg" data-debug-id="setup-install-btn" leading={<Icon name="download" size="sm" />} disabled={!hasRecoveryKey || !config || detection.phase !== 'absent' || Boolean(session.operation) || Boolean(profileError) || (customProfile && !profile)} onClick={() => void run('setup')}>Install and enroll</Button>
             <span className="text-xs text-faint">About a minute. You'll see every step as it runs.</span>
           </div>
         </>
@@ -438,9 +443,10 @@ export function IdentityStep({ onDone, onBack }: { onDone: (bridgeId: string, no
 
   const plan = identityPlan(choice, reusable, candidates, atCapacity);
   const busy = phase.kind === 'working' || phase.kind === 'reconnecting';
+  const hasRecoveryKey = useHasRecoveryKey();
 
   const approve = useCallback(async () => {
-    if (!review || !info || !plan.ok) return;
+    if (!review || !info || !plan.ok || !hasRecoveryKey) return;
     const label = newLabel.trim() || review.label;
     const sunset = plan.sunset;
     // The sunset is not a separate step: the hub retires that bridge in the same
@@ -479,7 +485,7 @@ export function IdentityStep({ onDone, onBack }: { onDone: (bridgeId: string, no
       }
       setPhase({ kind: 'failed', message: prefix + errText(err) });
     }
-  }, [review, info, plan, newLabel, refetchBridges]);
+  }, [review, info, plan, newLabel, refetchBridges, hasRecoveryKey]);
 
   const deny = useCallback(async () => {
     setCancelling(true);
@@ -645,13 +651,14 @@ export function IdentityStep({ onDone, onBack }: { onDone: (bridgeId: string, no
             </dl>
           </details>
 
+          {hasRecoveryKey ? null : <RecoveryKeyRequiredAlert debugId="setup-identity-recovery-key-required" />}
           {phase.kind === 'working' ? <p data-debug-id="setup-identity-progress" className="flex items-center gap-2 text-sm text-muted"><Spinner size="sm" /> {phase.message}</p> : null}
           {phase.kind === 'failed' ? <div data-debug-id="setup-identity-error"><Alert tone="danger">{phase.message}</Alert></div> : null}
           {cancelError ? <div data-debug-id="setup-identity-cancel-error" role="alert"><Alert tone="danger">{cancelError}</Alert></div> : null}
           {atCapacity && !reusable.length && !candidates.length ? <UpgradePrompt details={{ limit: 'max_bridges' }} debugId="setup-identity-plan-cap" /> : null}
 
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" data-debug-id="setup-identity-approve-btn" loading={phase.kind === 'working'} disabled={!plan.ok || busy || cancelling || Boolean(pendingAttempt.current)} onClick={() => void approve()}>{plan.action}</Button>
+            <Button variant="primary" data-debug-id="setup-identity-approve-btn" loading={phase.kind === 'working'} disabled={!hasRecoveryKey || !plan.ok || busy || cancelling || Boolean(pendingAttempt.current)} onClick={() => void approve()}>{plan.action}</Button>
             <Button variant="ghost" data-debug-id="setup-identity-deny-btn" disabled={cancelling || (busy && !waitingBridgeId)} onClick={() => void deny()}>{cancelling ? 'Cancelling…' : phase.kind === 'failed' && pendingAttempt.current ? 'Retry setup' : 'Cancel setup'}</Button>
           </div>
         </>

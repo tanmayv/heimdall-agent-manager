@@ -340,7 +340,7 @@ test_provider_extension_antigravity_empty_probe_exit_status :: proc(t: ^testing.
 }
 
 // Antigravity imports detection reads plugin state under the config dir the
-// given env resolves: GEMINI_CONFIG_DIR when set (HOME/.gemini is then never
+// given env resolves: GEMINI_HOME when set (HOME/.gemini is then never
 // consulted), else HOME/.gemini.
 @(test)
 test_antigravity_detection_env_with_and_without_gemini_config_dir :: proc(t: ^testing.T) {
@@ -366,11 +366,11 @@ test_antigravity_detection_env_with_and_without_gemini_config_dir :: proc(t: ^te
 	state, version := bridge_provider_extension_evaluate(ext, imports, true, context.temp_allocator, []string{fmt.tprintf("HOME=%s", home)})
 	testing.expect_value(t, state, "present")
 	testing.expect_value(t, version, "1.0.0")
-	state, version = bridge_provider_extension_evaluate(ext, imports, true, context.temp_allocator, []string{fmt.tprintf("HOME=%s", home), fmt.tprintf("GEMINI_CONFIG_DIR=%s", cfg)})
+	state, version = bridge_provider_extension_evaluate(ext, imports, true, context.temp_allocator, []string{fmt.tprintf("HOME=%s", home), fmt.tprintf("GEMINI_HOME=%s", cfg)})
 	testing.expect_value(t, state, "disabled")
 	testing.expect_value(t, version, "2.0.0")
-	// GEMINI_CONFIG_DIR set but empty of plugin files: no HOME fallback.
+	// GEMINI_HOME set but empty of plugin files: no HOME fallback.
 	empty := fmt.tprintf("%s/empty-cfg", root)
-	state, version = bridge_provider_extension_evaluate(ext, imports, true, context.temp_allocator, []string{fmt.tprintf("HOME=%s", home), fmt.tprintf("GEMINI_CONFIG_DIR=%s", empty)})
+	state, version = bridge_provider_extension_evaluate(ext, imports, true, context.temp_allocator, []string{fmt.tprintf("HOME=%s", home), fmt.tprintf("GEMINI_HOME=%s", empty)})
 	testing.expectf(t, version == "", "no HOME fallback: got (%s, %q)", state, version)
 }

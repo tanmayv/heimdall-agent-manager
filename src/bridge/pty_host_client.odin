@@ -587,6 +587,8 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 // reason_code names, then retry_after_ms (u64). ok is false (nothing allocated)
 // for an unknown kind or phase, an invalid reason code or a short frame; an
 // unknown scope narrows to .Entry. The reason code is the only owned string.
+// dproto carries no reset_known, so a PTY fault's hint is treated as a default
+// duration (a user Start/Restart retries it, as before REQ-AGYQ-8).
 pty_host_get_fault :: proc(b: []byte, off: ^int) -> (fault: contracts.Provider_Fault, ok: bool) {
 	kind_s := pty_host_get_str(b, off) or_return
 	defer delete(kind_s)

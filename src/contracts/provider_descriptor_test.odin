@@ -113,10 +113,12 @@ provider_config_dir_precedence :: proc(t: ^testing.T) {
 	codex, _ := provider_descriptor("codex")
 	testing.expect(t, codex.config_field == .Home_Path && codex.config_dir_env == "CODEX_HOME")
 	testing.expect_value(t, provider_config_dir_resolve(codex, "", "", "/home/u"), "/home/u/.codex")
-	// Antigravity profiles have no config field: only GEMINI_CONFIG_DIR or ~/.gemini.
+	// Antigravity profiles set GEMINI_HOME through home_path (REQ-AGYQ-6).
 	agy, _ := provider_descriptor("antigravity")
-	testing.expect_value(t, provider_config_dir_resolve(agy, "/ignored", "", "/home/u"), "/home/u/.gemini")
+	testing.expect(t, agy.config_field == .Home_Path && agy.config_dir_env == "GEMINI_HOME" && agy.private_home.generated)
+	testing.expect_value(t, provider_config_dir_resolve(agy, "/p/agy", "/g", "/home/u"), "/p/agy")
 	testing.expect_value(t, provider_config_dir_resolve(agy, "", "/g", "/home/u"), "/g")
+	testing.expect_value(t, provider_config_dir_resolve(agy, "", "", "/home/u"), "/home/u/.gemini")
 	kiro, _ := provider_descriptor("kiro")
 	testing.expect(t, kiro.config_field == .Config_Dir && kiro.config_dir_env == "KIRO_HOME" &&
 		len(kiro.config_dir_derived_env) == 1 && kiro.config_dir_derived_env[0] == [2]string{"XDG_DATA_HOME", "data"})

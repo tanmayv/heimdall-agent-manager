@@ -36,6 +36,8 @@ ACP_Runtime_Durable :: struct {
 ACP_Fault_Record :: struct {
     kind, scope, reason: string,
     retry_after_ms: i64,
+    // Provider_Fault.reset_known; absent in journals written before it (false).
+    reset_known: bool,
 }
 
 acp_fault_record_set :: proc(rec: ^ACP_Fault_Record, fault: contracts.Provider_Fault) {
@@ -44,6 +46,7 @@ acp_fault_record_set :: proc(rec: ^ACP_Fault_Record, fault: contracts.Provider_F
     acp_runtime_replace(&rec.scope, contracts.provider_fault_scope_name(fault.scope))
     acp_runtime_replace(&rec.reason, fault.reason_code)
     rec.retry_after_ms = fault.retry_after_ms
+    rec.reset_known = fault.reset_known && fault.retry_after_ms > 0
 }
 
 // The record as a fault; reason_code borrows rec.reason.
@@ -51,11 +54,12 @@ acp_fault_record_get :: proc(rec: ACP_Fault_Record) -> (contracts.Provider_Fault
     kind, ok := contracts.provider_fault_kind_parse(rec.kind)
     if !ok do return {}, false
     scope, _ := contracts.provider_fault_scope_parse(rec.scope)
-    return contracts.Provider_Fault{kind = kind, scope = scope, reason_code = rec.reason, retry_after_ms = rec.retry_after_ms}, true
+    return contracts.Provider_Fault{kind = kind, scope = scope, reason_code = rec.reason, retry_after_ms = rec.retry_after_ms, reset_known = rec.reset_known}, true
 }
 
 acp_fault_record_valid :: proc(rec: ACP_Fault_Record) -> bool {
-    if rec.kind == "" do return rec.scope == "" && rec.reason == "" && rec.retry_after_ms == 0
+    if rec.kind == "" do return rec.scope == "" && rec.reason == "" && rec.retry_after_ms == 0 && !rec.reset_known
+    if rec.reset_known && rec.retry_after_ms <= 0 do return false
     if _, ok := contracts.provider_fault_kind_parse(rec.kind); !ok do return false
     if _, ok := contracts.provider_fault_scope_parse(rec.scope); !ok do return false
     return contracts.provider_fault_reason_code_valid(rec.reason) &&
@@ -99,6 +103,21 @@ ACP_Runtime :: struct {
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
+    // Usage (acp_runtime_usage_emit). usage_model: the concrete model the
+    // protocol named for this session (Codex thread/start|resume `model`),
+    // "" = unknown; it prices consumption. usage_cost_reported: the session
+    // reported its own USD cost, so its per-prompt usage is no longer
+    // estimated on top (a reported cost wins, REQ-USE-6).
+    // usage_resume_pending: this session was resumed (thread/resume or
+    // session/load) and its stream is marked in the ledger only with its
+    // first consumption sample, so a runtime that never reports consumption
+    // never gets a ledger. All three are per process: a bridge restart
+    // forgets them (the first prompt after a restart can then be estimated
+    // until the session reports cost again).
+    usage_model: string,
+    usage_cost_reported, usage_resume_pending: bool,
+    // Per-turn post-turn fault check (acp_turn_outcome.odin); in memory only.
+    turn_outcome: ACP_Turn_Outcome,
 }
 
 // The ownership mutex quiesces external producers before closing a client.
@@ -257,6 +276,7 @@ acp_classify_fault :: proc(r: ^ACP_Runtime, src: ACP_Error_Source, code: int, er
     fault.phase = phase
     if !contracts.provider_fault_reason_code_valid(fault.reason_code) do fault.reason_code = contracts.provider_fault_kind_name(fault.kind)
     fault.retry_after_ms = clamp(fault.retry_after_ms, 0, contracts.PROVIDER_FAULT_MAX_RETRY_MS)
+    fault.reset_known = fault.reset_known && fault.retry_after_ms > 0
     return fault, true
 }
 
@@ -335,6 +355,14 @@ acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false, fault 
 }
 
 acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
+    // A profile with a private home signs in there, not in the bridge's own one.
+    sign_in := ""
+    // The stored record is enough (names and paths only), so no runtime prepare.
+    if records, perr := profile_list(); perr == .None {
+        for &rec in records do if rec.profile_id == r.profile && rec.provider == r.provider {
+            if env := profile_sign_in_env(&rec); env != "" do sign_in = strings.concatenate({" Sign this profile in with ", env, " set."}, context.temp_allocator)
+        }
+    }
     context.allocator = runtime.heap_allocator()
     hash := bridge_local_hash_token(r.epoch); defer delete(hash)
     id := strings.concatenate({"acpauth_", strings.trim_prefix(hash, "sha1:")})
@@ -343,7 +371,7 @@ acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
     for p in bridge_permission_pending { if p.agent_instance_id == r.instance && p.request_id == id { delete(id); return } }
     append(&bridge_permission_pending, Bridge_Permission_Pending{
         request_id = id, agent_instance_id = strings.clone(r.instance), provider = strings.clone(r.provider),
-        kind = "startup", summary = strings.concatenate({"ACP authentication required for profile ", r.profile, ". ", bridge_provider_traits(r.provider).auth_guidance}),
+        kind = "startup", summary = strings.concatenate({"ACP authentication required for profile ", r.profile, ". ", bridge_provider_traits(r.provider).auth_guidance, sign_in}),
         input = `{"reason":"acp_auth_required","actions":[]}`, created_unix_ms = bridge_runtime_now_ms(), generation = 1,
     })
     bridge_blockers_touch_locked(r.instance)
@@ -374,10 +402,52 @@ acp_runtime_notification :: proc(data: rawptr, method, params: string) {
 // usage path for PTY and ACP runtimes). Replayed history is not current usage.
 acp_runtime_usage :: proc(r: ^ACP_Runtime, driver: ^ACP_Protocol_Driver, method, params: string) {
     if driver.usage == nil || r.d.replay_only || r.session == "" do return
-    usage, ok := driver.usage(r, method, params)
-    if !ok do return
-    ev := contracts.Ext_Event{kind = .Notification, provider = r.provider, session_id = r.session, has_usage = true, usage = usage}
-    bridge_ext_usage_observe(r.instance, ev, bridge_runtime_now_ms())
+    samples := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    driver.usage(r, method, params, &samples)
+    acp_runtime_usage_emit(r, samples[:])
+}
+
+// acp_runtime_usage_emit routes a driver's Usage_Samples (borrowed): a
+// sample's context (has_context, never a sidechain's) goes to the token
+// snapshot and the context policy as before (bridge_ext_usage_observe), and
+// every non-Occupancy sample, or one carrying a reported cost, goes to the
+// instance's usage ledger (bridge_ext_usage_samples_observe), which counts
+// consumption and cost. Like context, consumption counts only for a runtime
+// whose usage comes from its protocol.
+acp_runtime_usage_emit :: proc(r: ^ACP_Runtime, samples: []contracts.Usage_Sample) {
+    if len(samples) == 0 || r.d.replay_only || r.session == "" do return
+    now := bridge_runtime_now_ms()
+    source := acp_runtime_driver(r).usage_source
+    consumption := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    for s in samples {
+        if s.kind != .Occupancy || s.cost_kind != .None do append(&consumption, s)
+        if !s.has_context || s.sidechain do continue
+        usage := contracts.Ext_Usage{context_tokens = s.context_tokens, source = source}
+        if s.context_window > 0 do usage.context_window, usage.has_context_window = s.context_window, true
+        // A running total's output is the thread's cumulative output, which
+        // old hubs still read as output_tokens_total.
+        if s.kind == .Cumulative do usage.output_tokens_total, usage.has_output_tokens_total = s.channels.output, true
+        ev := contracts.Ext_Event{kind = .Notification, provider = r.provider, session_id = r.session, has_usage = true, usage = usage}
+        bridge_ext_usage_observe(r.instance, ev, now)
+    }
+    if len(consumption) == 0 || !bridge_runtime_context_accepts(r.instance, .Protocol) do return
+    if r.usage_resume_pending {
+        r.usage_resume_pending = false
+        bridge_ext_usage_mark_resume(r.instance, r.session)
+    }
+    bridge_ext_usage_samples_observe(r.instance, r.provider, consumption[:], now)
+}
+
+// acp_runtime_usage_resume notes, before a thread/resume or session/load,
+// that this session's usage stream is resumed. acp_runtime_usage_emit marks
+// it in the ledger with the session's first consumption sample, which then
+// only sets the baseline, so history the agent already reported is not
+// counted twice. A stream the ledger already follows (an in-process
+// reconnect, or a ledger reloaded after a bridge restart) is unaffected.
+// Marking is deferred so a resume alone never creates a ledger: a runtime
+// without consumption keeps omitting it.
+acp_runtime_usage_resume :: proc(r: ^ACP_Runtime) {
+    r.usage_resume_pending = r.session != ""
 }
 
 acp_runtime_inbound :: proc(data: rawptr, id, method, params: string) -> bool {
@@ -538,10 +608,11 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     acp_provider_binding_delete(&r.binding)
     delete(r.instance); delete(r.epoch); delete(r.generation); delete(r.run_dir); delete(r.state_path)
     delete(r.provider); delete(r.profile); delete(r.etag); delete(r.model); delete(r.mode); delete(r.session)
-    delete(r.saved_tools); delete(r.saved_outbox)
+    delete(r.saved_tools); delete(r.saved_outbox); delete(r.usage_model)
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
     delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
     acp_fault_record_delete(&r.d.fault)
+    acp_turn_outcome_destroy(&r.turn_outcome)
     bridge_inbox_input_delete(r.d.steering_input)
     for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
     acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)

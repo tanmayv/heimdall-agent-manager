@@ -216,6 +216,9 @@ profile_catalog_has :: proc(provider: string) -> bool {
 // Test seams (only read under ODIN_TEST; declared always so `odin check` of the
 // test files type-checks).
 g_profile_test_catalog: []string
+// Where generated private homes go under ODIN_TEST (profile_config_dir);
+// empty means none is generated, so no test writes to the real HOME.
+g_profile_test_home_base: string
 
 // profile_validate_metadata checks id namespace and metadata (amendment 1 §2).
 profile_validate_metadata :: proc(p: ^Provider_Profile) -> Profile_Error {
@@ -358,8 +361,10 @@ profile_prepare_dirs :: proc(c: ^Provider_Profile_Config) -> Profile_Error {
 }
 
 Profile_Env_Plan :: struct {
-	set:   [dynamic][2]string,
-	unset: [dynamic]string,
+	set:      [dynamic][2]string,
+	unset:    [dynamic]string,
+	// Applied only where the base environment has no (or an empty) value.
+	fallback: [dynamic][2]string,
 }
 
 profile_env_set :: proc(plan: ^Profile_Env_Plan, name, value: string) {
@@ -380,8 +385,9 @@ profile_env_plan :: proc(
 	allocator := context.temp_allocator,
 ) -> Profile_Env_Plan {
 	plan := Profile_Env_Plan {
-		set   = make([dynamic][2]string, allocator),
-		unset = make([dynamic]string, allocator),
+		set      = make([dynamic][2]string, allocator),
+		unset    = make([dynamic]string, allocator),
+		fallback = make([dynamic][2]string, allocator),
 	}
 	for e in p.environment do profile_env_set(&plan, e.name, e.value)
 	c := &p.config
@@ -389,10 +395,22 @@ profile_env_plan :: proc(
 	// The profile's config directory goes to the CLI's env var, with any
 	// derived variables (Kiro keeps settings under KIRO_HOME but its credential
 	// store, kiro-cli/data.sqlite3, under XDG_DATA_HOME, so both move together).
-	if dir := profile_config_field_dir(d, c); dir != "" && d.config_dir_env != "" {
+	if dir := profile_config_dir(d, p); dir != "" && d.config_dir_env != "" {
 		profile_env_set(&plan, d.config_dir_env, dir)
 		for derived in d.config_dir_derived_env {
 			profile_env_set(&plan, derived[0], strings.concatenate({dir, "/", derived[1]}, allocator))
+		}
+	}
+	// A private home also keeps its sign-in out of the shared OS keyring
+	// (descriptor private_home); an explicit environment row still wins.
+	if profile_private_home(d, p) != "" {
+		explicit :: proc(p: ^Provider_Profile, name: string) -> bool {
+			for e in p.environment do if profile_env_name_equal(e.name, name) do return true
+			return false
+		}
+		for pair in d.private_home.env do if !explicit(p, pair[0]) do profile_env_set(&plan, pair[0], pair[1])
+		if slice.contains(d.private_home.sign_in_auth_methods, c.auth_method) {
+			for pair in d.private_home.sign_in_env do if !explicit(p, pair[0]) do append(&plan.fallback, pair)
 		}
 	}
 	for f in d.profile_env_fields {
@@ -411,15 +429,24 @@ profile_apply_env_plan :: proc(
 	allocator := context.temp_allocator,
 ) -> []string {
 	out := make([dynamic]string, allocator)
+	// A fallback fills a name the base leaves unset or empty (and set does not name).
+	fills := make([dynamic][2]string, context.temp_allocator)
+	for kv in plan.fallback {
+		named := false
+		for s in plan.set do if profile_env_name_equal(s[0], kv[0]) do named = true
+		if !named && profile_env_value(base, kv[0]) == "" do append(&fills, kv)
+	}
 	for entry in base {
 		eq := strings.index_byte(entry, '=')
 		name := entry[:eq] if eq >= 0 else entry
 		skip := false
 		for u in plan.unset do if profile_env_name_equal(u, name) do skip = true
 		for kv in plan.set do if profile_env_name_equal(kv[0], name) do skip = true
+		for kv in fills do if profile_env_name_equal(kv[0], name) do skip = true
 		if !skip do append(&out, entry)
 	}
 	for kv in plan.set do append(&out, strings.concatenate({kv[0], "=", kv[1]}, allocator))
+	for kv in fills do append(&out, strings.concatenate({kv[0], "=", kv[1]}, allocator))
 	return out[:]
 }
 
