@@ -51,6 +51,9 @@ Bridge_Config :: struct {
 	// tmux. Default false (tmux path) until DEL-1 flips it. Also overridable at
 	// runtime via HEIMDALL_BRIDGE_PTY_HOST for A/B testing.
 	pty_host_runtime: bool,
+	// [bridge].model_pricing_refresh_enabled (default off): model_pricing.odin
+	// refreshes LiteLLM prices at most every 24 h.
+	model_pricing_refresh_enabled: bool,
 }
 
 bridge_config: Bridge_Config
@@ -628,6 +631,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
 		cfg.browser_binary = loaded.config.bridge.browser_binary
 		cfg.video_encoder = loaded.config.bridge.video_encoder
+		cfg.model_pricing_refresh_enabled = loaded.config.bridge.model_pricing_refresh_enabled
 		// REQ-XM-4: only an explicitly present [bridge].local_proxy_enabled key
 		// overrides the enabled-by-default. --no-local-proxy is applied after the
 		// config load below, so the CLI flag still wins over the file.

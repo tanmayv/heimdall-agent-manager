@@ -22,7 +22,9 @@ cum :: proc(stream: string, c: contracts.Usage_Channels, model := "gpt-6.1-sol")
 	return {kind = .Cumulative, stream = stream, channels = c, model = model}
 }
 
-// usage_test_scratch_begin isolates the bridge data dir. Callers hold bridge_test_config_mutex.
+// usage_test_scratch_begin isolates the bridge data dir (pricing overrides and
+// cache, ledger files). Every test that prices holds bridge_test_config_mutex,
+// since model_pricing_refresh_enabled and the pricing tables are global.
 usage_test_scratch_begin :: proc(tag: string) -> (saved, scratch: string) {
 	saved = bridge_config.data_dir
 	scratch = fmt.aprintf("%s/.cache/heimdall-tests/usage-%s-%d", os.get_env("HOME", context.temp_allocator), tag, os.get_pid())
@@ -52,6 +54,9 @@ test_usage_channels_from_openai_and_sum :: proc(t: ^testing.T) {
 
 @(test)
 test_usage_ledger_request_dedup_counts_growth_once :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("dedup")
+	defer usage_test_scratch_end(saved, scratch)
 	l: Usage_Ledger
 	usage_ledger_init(&l); defer usage_ledger_destroy(&l)
 	// Claude repeats a message's usage per content block; output grows.
@@ -73,6 +78,9 @@ test_usage_ledger_request_dedup_counts_growth_once :: proc(t: ^testing.T) {
 
 @(test)
 test_usage_ledger_seen_is_bounded_lru :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("lru")
+	defer usage_test_scratch_end(saved, scratch)
 	l: Usage_Ledger
 	usage_ledger_init(&l); defer usage_ledger_destroy(&l)
 	for i in 0 ..< USAGE_LEDGER_SEEN_LIMIT do usage_ledger_apply(&l, "claude", req(fmt.tprintf("k%d", i), {output = 1}))
@@ -91,6 +99,9 @@ test_usage_ledger_seen_is_bounded_lru :: proc(t: ^testing.T) {
 
 @(test)
 test_usage_ledger_cumulative_baseline_and_last_fallback :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("cum")
+	defer usage_test_scratch_end(saved, scratch)
 	l: Usage_Ledger
 	usage_ledger_init(&l); defer usage_ledger_destroy(&l)
 	// A new stream's first total counts in full.
@@ -122,6 +133,9 @@ test_usage_ledger_cumulative_baseline_and_last_fallback :: proc(t: ^testing.T) {
 
 @(test)
 test_usage_ledger_resume_baseline_adds_nothing :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+	saved, scratch := usage_test_scratch_begin("resume")
+	defer usage_test_scratch_end(saved, scratch)
 	l: Usage_Ledger
 	usage_ledger_init(&l); defer usage_ledger_destroy(&l)
 	usage_ledger_mark_resume(&l, "thread")
