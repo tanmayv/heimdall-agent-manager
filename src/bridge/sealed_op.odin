@@ -145,7 +145,7 @@ SEALED_OP_COMMANDS :: [?]string{
 }
 
 // bridge_command_authority classifies every Hub command type. A new command must be
-// added here (hub_command_authority_test.odin fails otherwise); a command that spawns,
+// added here (test_hub_command_authority_covers_every_command in sealed_op_test.odin fails otherwise); a command that spawns,
 // writes, deletes or approves must be Sealed, or Exempt with a reason and an owner.
 bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Command_Authority, reason: string) {
 	for c in SEALED_OP_COMMANDS do if c == command_type do return .Sealed, "sealed_op"
@@ -168,9 +168,9 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		// The compiled ACP package at its compiled version (acp_adapter_install).
 		return .Pinned, "compiled ACP adapter package"
 	case "launch_agent", "start_agent", "launch_provider_test", "wake_agent":
-		return .Exempt, "F4: agent launch spec is chosen by the Hub"
+		return .Exempt, "residual risk: Hub chooses which agent runs and its permission mode; program and argv are pinned (F4)"
 	case "bridge_update":
-		return .Exempt, "F3: release signature verification"
+		return .Exempt, "signed release required (F3); residual risk: Hub-chosen downgrade to an older signed release"
 	case "work_delivery_git", "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
 	case "set_telemetry":
@@ -184,9 +184,9 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 	     "speech_transcribe", "speech_synthesize", "voice_test", "event_deliver", "bot_deliver",
 	     "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "task_status_changed_notify",
 	     "acp_send_now_batch", "agent_turn_cancel", "agent_turn_cancel_expected":
-		return .Exempt, "F9: follow-up hardening"
+		return .Exempt, "residual risk: Hub-driven lifecycle, discovery, notices or traffic to an already sealed process; no program or path chosen by the Hub"
 	case "tunnel_open":
-		return .Exempt, "F7: preview proxy isolation; bridge-owned ports are refused (F1)"
+		return .Exempt, "residual risk: reaches the sealed session port; bridge-owned ports are refused"
 	case "bridge_heartbeat_ack", "agent_instance_status_ack", "connection_replaced", "protocol_error",
 	     "provider_catalog", "provider_catalog_version", "bridge_enrollment_result", "bot_delivery_report_ack",
 	     "instance.probe", "get_agent_pane", "capture_agent_pane", "acp_inputs_read",

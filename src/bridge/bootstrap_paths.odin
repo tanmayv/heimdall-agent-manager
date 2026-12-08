@@ -14,6 +14,14 @@ bridge_bootstrap_relative_path_safe :: proc(rel: string) -> bool {
 	return !strings.has_suffix(rel, "/") && bridge_app_relative_path_valid(rel)
 }
 
+// bridge_bootstrap_memory_path_allowed: the Hub names the memory file, but the
+// only name it ever sends is MEMORY.md (agent_service.odin). Any other name, even
+// a safe one inside the run dir, could overwrite a provider config file or the
+// ctl shim the agent runs, so it is refused.
+bridge_bootstrap_memory_path_allowed :: proc(rel: string) -> bool {
+	return rel == "MEMORY.md"
+}
+
 // bridge_bootstrap_run_dir_target returns run_dir/rel when rel passes the name
 // check and no part of it below run_dir is a symlink. The caller owns `full`.
 bridge_bootstrap_run_dir_target :: proc(run_dir, rel: string) -> (full: string, ok: bool) {

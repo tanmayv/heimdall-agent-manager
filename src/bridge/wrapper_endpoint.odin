@@ -590,10 +590,15 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 	}
 	if method == "agent.permission.reply" {
 		// Local resolution path: a wrapper/UI at the TTY answers an outstanding
-		// permission request for this instance. Resolves any waiting request.request.
+		// permission request for this instance. The caller is identified as the agent
+		// itself, so it may only refuse or withdraw: an allow (or ask) comes from the
+		// user's device (sealed permission_decision), never from the agent it gates.
 		req_id := bridge_local_extract_json_string(params, "request_id", "")
 		decision := bridge_local_extract_json_string(params, "decision", "deny")
 		reason := bridge_local_extract_json_string(params, "reason", "")
+		if !bridge_permission_local_reply_allowed(decision) {
+			return bridge_local_response_error(request_id, "forbidden", "an agent cannot approve its own permission request")
+		}
 		resolved := bridge_permission_resolve(rec.agent_instance_id, req_id, decision, reason)
 		b := strings.builder_make()
 		strings.write_string(&b, "{\"accepted\":"); strings.write_string(&b, "true" if resolved else "false")

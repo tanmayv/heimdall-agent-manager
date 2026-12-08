@@ -1929,7 +1929,9 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		limit := cmd.max_results if cmd.max_results > 0 else (cmd.limit if cmd.limit > 0 else 100)
 		result := bridge_fs_grep(cmd.query, cmd.case_sensitive, limit, cmd.root, deadline_ns)
 		defer bridge_fs_grep_result_delete(&result)
-		out := bridge_fs_grep_result_json(cmd.command_id, result)
+		// Sealed whole (F8 pattern): the matching paths, and whether a Hub-chosen
+		// query matched at all, are as private as the lines (already sealed).
+		out := bridge_seal_reply(bridge_fs_grep_result_json(cmd.command_id, result, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)

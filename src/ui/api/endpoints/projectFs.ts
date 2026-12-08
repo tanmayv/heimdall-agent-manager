@@ -485,7 +485,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (caseSensitive) qs.set('case_sensitive', 'true');
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/search${suffix}`)) as any;
+          const data = (await openSealedReply(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/search${suffix}`))) as any;
           const rawMatches = Array.isArray(data?.matches) ? data.matches : [];
           const state: any = api?.getState?.();
           const activeKey = getActiveVaultKey();
@@ -514,7 +514,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (caseSensitive) qs.set('case_sensitive', 'true');
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`/agent-instances/${encodeURIComponent(agentInstanceId)}/fs/search${suffix}`)) as any;
+          const data = (await openSealedReply(await cookieJsonFetch(`/agent-instances/${encodeURIComponent(agentInstanceId)}/fs/search${suffix}`))) as any;
           const rawMatches = Array.isArray(data?.matches) ? data.matches : [];
           const state: any = api?.getState?.();
           const activeKey = getActiveVaultKey();
@@ -655,7 +655,13 @@ export async function orchestrateMultiScopeSearch(
       qs.set('limit', String(limitPerScope));
 
       const endpoint = `${base(scope.scopeArgs)}/search?${qs.toString()}`;
-      const data = (await cookieJsonFetch(endpoint)) as FsSearchResult;
+      // fs_grep replies arrive as one sealed envelope, and each matched line keeps
+      // its own seal inside it (src/bridge/fs_management.odin).
+      const data = (await openSealedReply(await cookieJsonFetch(endpoint))) as FsSearchResult;
+      const activeKey = getActiveVaultKey();
+      if (data?.ok && Array.isArray(data.matches) && activeKey) {
+        data.matches = await decryptSearchMatches(data.matches, activeKey);
+      }
 
       if (!data || !data.ok) {
         if (data?.error?.message) {

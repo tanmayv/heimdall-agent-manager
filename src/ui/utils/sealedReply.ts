@@ -1,5 +1,5 @@
 // Sealed bridge replies (src/bridge/sealed_reply.odin). A bridge sends directory
-// listings, file stats, quick-open matches and repository reads (changed files,
+// listings, file stats, quick-open and text-search matches and repository reads (changed files,
 // diffs, history) as one vault envelope the Hub relays but cannot read:
 //
 //   { type, command_id, ok, error, sealed: 'vault:v2:...' }

@@ -872,7 +872,7 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					delete(rel_path)
 					rel_path = strings.clone("MEMORY.md")
 				}
-				if !bridge_bootstrap_relative_path_safe(rel_path) {
+				if !bridge_bootstrap_memory_path_allowed(rel_path) {
 					delete(kind)
 					delete(rel_path)
 					bridge_bootstrap_free_file_set(files)
@@ -1337,7 +1337,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 				delete(rel_path)
 				rel_path = strings.clone("MEMORY.md")
 			}
-			if !bridge_bootstrap_relative_path_safe(rel_path) {
+			if !bridge_bootstrap_memory_path_allowed(rel_path) {
 				delete(kind)
 				delete(rel_path)
 				return false

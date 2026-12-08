@@ -15,7 +15,7 @@ const KEY = await keyringFromHex(KEY_HEX);
 
 const cap = installFetchCapture();
 installWindowShim();
-const { projectFsApi, resolveFsWriteRoot } = await import('../src/ui/api/endpoints/projectFs.ts');
+const { projectFsApi, resolveFsWriteRoot, orchestrateMultiScopeSearch } = await import('../src/ui/api/endpoints/projectFs.ts');
 const { projectVcsApi } = await import('../src/ui/api/endpoints/projectVcs.ts');
 const { bridgeFsApi } = await import('../src/ui/api/endpoints/bridgeFs.ts');
 const q = { subscribe: false, forceRefetch: true };
@@ -48,7 +48,7 @@ test('openSealedReply refuses without a key, with the wrong key, or for another 
   await assert.rejects(openSealedReply({ ...envelope, sealed: 'plain' }, KEY), /not sealed/);
 });
 
-test('file browser, quick open, write root and bridge listing open sealed replies', async () => {
+test('file browser, quick open, text search, write root and bridge listing open sealed replies', async () => {
   const store = await makeVaultStore();
   await unlockVault(store, KEY_HEX);
 
@@ -62,6 +62,21 @@ test('file browser, quick open, write root and bridge listing open sealed replie
   cap.setNextResponse(await sealedEnvelope({ type: 'fs_find_files_result', ok: true, root: '/home/me/app', files: [{ path: 'docs/private-plan.md' }] }));
   const found = await store.dispatch(projectFsApi.endpoints.quickOpenProjectFiles.initiate({ projectId: 'proj_1', query: 'plan' }, q));
   assert.equal(found.data.files[0].path, 'docs/private-plan.md');
+
+  // Text search: the envelope hides which files matched; each matched line keeps its own seal.
+  const line = await encryptVaultText('the private plan', KEY);
+  cap.setNextResponse(await sealedEnvelope({ type: 'fs_grep_result', ok: true, root: '/home/me/app', matches: [{ path: 'docs/private-plan.md', line_number: 3, line }] }));
+  const searched = await store.dispatch(projectFsApi.endpoints.searchProjectFiles.initiate({ projectId: 'proj_1', query: 'plan' }, q));
+  assert.equal(searched.data.matches[0].path, 'docs/private-plan.md');
+  assert.equal(searched.data.matches[0].line, 'the private plan');
+
+  // Search in Files drawer: same envelope through the multi-scope orchestrator.
+  cap.setNextResponse(await sealedEnvelope({ type: 'fs_grep_result', ok: true, root: '/home/me/app', matches: [{ path: 'docs/private-plan.md', line_number: 3, column: 5, line }] }));
+  const drawer = await orchestrateMultiScopeSearch({ query: 'plan', scopes: [{ id: 'primary', label: 'Project', kind: 'primary', scopeArgs: { projectId: 'proj_1' } }] });
+  assert.deepEqual(drawer.errors, []);
+  assert.equal(drawer.totalMatches, 1, 'the sealed match is found');
+  assert.equal(drawer.matches[0].path, 'docs/private-plan.md');
+  assert.equal(drawer.matches[0].line, 'the private plan', 'the matched line is opened for display');
 
   cap.setNextResponse(await sealedEnvelope({ ...LISTING, root: '/home/me' }));
   const bridgeList = await store.dispatch(bridgeFsApi.endpoints.listBridgeDir.initiate({ bridgeId: 'brg_1' }, q));
