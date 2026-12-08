@@ -456,8 +456,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
 	// agent service (keeps the repository below the service layer).
-	graph.search_skills = make([]sqlite.Skill_Doc, len(agent_service.STATIC_SKILLS))
-	for skill, i in agent_service.STATIC_SKILLS {
+	graph.search_skills = make([]sqlite.Skill_Doc, len(contracts.AGENT_SCAFFOLD_SKILLS))
+	for skill, i in contracts.AGENT_SCAFFOLD_SKILLS {
 		graph.search_skills[i] = sqlite.Skill_Doc{slug = skill.slug, content = skill.content}
 	}
 	graph.repos.search = sqlite.new_search_repository(&graph.sqlite_search, &graph.db, graph.search_skills)

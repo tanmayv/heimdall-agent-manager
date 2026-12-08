@@ -59,14 +59,18 @@ their events ([extension_ingest.odin](../src/bridge/extension_ingest.odin),
 
 ### Shipped prompts and skills
 
-[src/prompts](../src/prompts) holds the text the hub injects into every agent run:
+[src/prompts](../src/prompts) holds the scaffolding every agent run receives:
 `bootstrap_agents.md` and `bootstrap_profile_guidance.md` (the generated `AGENTS.md`/`CLAUDE.md` an
 agent sees), `skills/<name>/` (the canonical skills: `ham-ctl-reference`, `worker-task-management`,
 `coordinator-task-management`, `heimdall-ctl-communication`, `memory-management-workflow`,
 `search-command`, `heimdall-preview-setup`, `artifact-authoring`) and `workflows/*.json`
-(built-in workflow definitions). At hub build time `tools/gen_static_skills` compiles the skills into
-[static_skills_gen.odin](../src/hub/service/agent/static_skills_gen.odin) (flake.nix runs
-`odin run tools/gen_static_skills -collection:odin_test=src -- src/prompts/skills src/hub/service/agent/static_skills_gen.odin`).
+(built-in workflow definitions). At hub and bridge build time `tools/gen_static_skills` compiles the skills into
+[agent_scaffold_skills_gen.odin](../src/contracts/agent_scaffold_skills_gen.odin) (flake.nix runs
+`odin run tools/gen_static_skills -collection:odin_test=src -- src/prompts/skills src/contracts/agent_scaffold_skills_gen.odin`).
+The AGENTS.md templates, built-in role templates (`src/templates`), skills and TASK.md Protocol Rules are
+compiled into both binaries through [agent_scaffold.odin](../src/contracts/agent_scaffold.odin): the bridge
+renders an agent's scaffolding from its own copies and ignores the Hub's, so a Hub cannot rewrite agent
+instructions (F11). A Hub test keeps the Hub's manifest and task packs equal to these copies.
 
 ### Who talks to whom
 

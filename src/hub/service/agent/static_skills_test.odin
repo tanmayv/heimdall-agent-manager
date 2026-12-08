@@ -2,6 +2,7 @@ package agent
 
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import "odin_test:hub/bootcache"
 import "odin_test:hub/domain"
 import "odin_test:hub/repository/iface"
@@ -9,7 +10,7 @@ import "odin_test:hub/repository/iface"
 @(test)
 test_static_skills_ham_ctl_reference_content :: proc(t: ^testing.T) {
 	found := false
-	for skill in STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill.slug == "ham-ctl-reference" {
 			found = true
 			testing.expect(t, strings.contains(skill.content, "task-chain create --title"), "ham-ctl-reference must document task-chain create")
@@ -17,7 +18,7 @@ test_static_skills_ham_ctl_reference_content :: proc(t: ^testing.T) {
 			testing.expect(t, !strings.contains(skill.content, "Pub/Sub subscription mechanism"), "ham-ctl-reference must not document removed Pub/Sub subscriptions")
 		}
 	}
-	testing.expect(t, found, "STATIC_SKILLS must contain ham-ctl-reference")
+	testing.expect(t, found, "AGENT_SCAFFOLD_SKILLS must contain ham-ctl-reference")
 }
 
 // REQ-ASK: guard what agents actually receive, not just the source docs.
@@ -51,7 +52,7 @@ test_prompts_distinguish_user_asks_from_audit_evidence :: proc(t: ^testing.T) {
 @(test)
 test_static_skills_heimdall_preview_setup_content :: proc(t: ^testing.T) {
 	found := false
-	for skill in STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill.slug == "heimdall-preview-setup" {
 			found = true
 			testing.expect(t, strings.contains(skill.content, "shell serve"), "heimdall-preview-setup must document shell serve")
@@ -65,13 +66,13 @@ test_static_skills_heimdall_preview_setup_content :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(skill.content, "description:") && strings.contains(skill.content, "presenting the hub-returned `preview_url` verbatim"), "heimdall-preview-setup description must mention preview_url")
 		}
 	}
-	testing.expect(t, found, "STATIC_SKILLS must contain heimdall-preview-setup")
+	testing.expect(t, found, "AGENT_SCAFFOLD_SKILLS must contain heimdall-preview-setup")
 }
 
 @(test)
 test_static_skills_artifact_authoring_content :: proc(t: ^testing.T) {
 	found := false
-	for skill in STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill.slug == "artifact-authoring" {
 			found = true
 			testing.expect(t, strings.has_prefix(skill.content, "---\nname: artifact-authoring\ndescription: "), "artifact-authoring must start with name/description frontmatter")
@@ -81,7 +82,7 @@ test_static_skills_artifact_authoring_content :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(skill.content, "artifact://"), "artifact-authoring must document artifact:// delivery links")
 		}
 	}
-	testing.expect(t, found, "STATIC_SKILLS must contain artifact-authoring")
+	testing.expect(t, found, "AGENT_SCAFFOLD_SKILLS must contain artifact-authoring")
 }
 
 @(test)
@@ -96,7 +97,7 @@ test_ninjy_skills_include_channel_and_operation_recipes :: proc(t: ^testing.T) {
 	}
 	for slug, index in slugs {
 		found := false
-		for skill in STATIC_SKILLS {
+		for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 			if skill.slug != slug do continue
 			found = true
 			frontmatter := strings.concatenate({"---\nname: ", slug, "\ndescription: Use as the Ninjy bot"})
@@ -233,7 +234,7 @@ SKILL_OWNED_TOPICS := []Skill_Owned_Topic{
 
 // Counts the skills whose content has `heading` as a whole line.
 count_skills_with_heading :: proc(heading: string) -> (count: int, first: string) {
-	for skill in STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill_has_heading_line(skill.content, heading) {
 			if count == 0 do first = skill.slug
 			count += 1
@@ -255,7 +256,7 @@ skill_has_heading_line :: proc(content, heading: string) -> bool {
 }
 
 find_static_skill :: proc(slug: string) -> (content: string, ok: bool) {
-	for skill in STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill.slug == slug do return skill.content, true
 	}
 	return "", false
@@ -269,7 +270,7 @@ test_static_skills_contains_all_shipped_skills :: proc(t: ^testing.T) {
 		"ninjy-automations", "ninjy-bot-operations", "ninjy-chain-hygiene", "ninjy-chain-routing", "ninjy-channel-communication",
 		"search-command", "shell-sessions", "worker-task-management",
 	}
-	testing.expect_value(t, len(STATIC_SKILLS), len(want))
+	testing.expect_value(t, len(contracts.AGENT_SCAFFOLD_SKILLS), len(want))
 	for slug in want {
 		content, ok := find_static_skill(slug)
 		testing.expect(t, ok, slug)
@@ -375,7 +376,7 @@ test_prompts_do_not_teach_roles_or_solo_mode :: proc(t: ^testing.T) {
 	banned := []string{"review role", "review_role", "review-role", "fleet role", "--roles", "solo mode", "solo_" + "self_review", "paused_roles"}
 	Prompt :: struct { name, content: string }
 	prompts := make([dynamic]Prompt, context.temp_allocator)
-	for skill in STATIC_SKILLS do append(&prompts, Prompt{skill.slug, skill.content})
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS do append(&prompts, Prompt{skill.slug, skill.content})
 	append(&prompts,
 		Prompt{"templates/coordinator.md", domain.TEMPLATE_MD_COORDINATOR},
 		Prompt{"templates/worker.md", domain.TEMPLATE_MD_WORKER},

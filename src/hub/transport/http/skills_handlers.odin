@@ -1,11 +1,11 @@
 package http
 
 import "core:strings"
-import agent "odin_test:hub/service/agent"
+import contracts "odin_test:contracts"
 import auth_service "odin_test:hub/service/auth"
 import domain "odin_test:hub/domain"
 
-// Skills_Handlers serves the compiled-in skill documents (STATIC_SKILLS). Skills
+// Skills_Handlers serves the compiled-in skill documents (contracts.AGENT_SCAFFOLD_SKILLS). Skills
 // are GLOBAL / owner-independent, but a valid token is still required (any
 // authenticated caller may read them). Used by the SEARCH-5 /skills/<slug> viewer.
 Skills_Handlers :: struct {
@@ -31,7 +31,7 @@ skill_detail_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // skill_content_by_slug is the pure lookup over the compiled-in skill set.
 skill_content_by_slug :: proc(slug: string) -> (string, bool) {
-	for skill in agent.STATIC_SKILLS {
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
 		if skill.slug == slug do return skill.content, true
 	}
 	return "", false

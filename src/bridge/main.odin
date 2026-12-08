@@ -265,14 +265,11 @@ main :: proc() {
 		defer delete(credential_snapshot_146)
 		// The protocol-2 fetch stages a wrapper fileset. This one-shot
 		// process must place it before exit because no wrapper will read it.
+		// F11: no fallback to a Hub-assembled AGENTS.md; the bridge renders it.
 		assembled := bridge_bootstrap_fetch_manifest_and_materialize(bridge_config.daemon_url, credential_snapshot_146, instance_id, run_dir, bridge_endpoint, agent_token, provider, &bootstrap_global_cache)
 		if !assembled || !bridge_bootstrap_fileset_store_write_run_dir(instance_id, run_dir) {
-			credential_snapshot_147 := bridge_credential_snapshot()
-			defer delete(credential_snapshot_147)
-			if !bridge_bootstrap_fetch_and_materialize(bridge_config.daemon_url, credential_snapshot_147, instance_id, run_dir, bridge_endpoint, agent_token, provider) {
-				fmt.eprintln("bootstrap fetch/materialization failed")
-				os.exit(1)
-			}
+			fmt.eprintln("bootstrap fetch/materialization failed")
+			os.exit(1)
 		}
 		fmt.println("bootstrap materialized", run_dir)
 		return

@@ -648,6 +648,8 @@ bridge_local_handle_agent_method :: proc(request_id, method, params: string, rec
 		if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 		// F6: an agent reads only sealed message bodies when the account has a vault.
 		if method == "agent.chat.read" do return bridge_local_response_data(request_id, bridge_chat_read_refuse_unsealed(relay.body))
+		// F11: task prose and bot channel messages follow the same per-field policy.
+		if bridge_agent_read_policy_applies(method) do return bridge_local_response_data(request_id, bridge_agent_read_apply_policy(relay.body))
 		return bridge_local_response_data(request_id, relay.body)
 	}
 	if route.kind == .Raw {

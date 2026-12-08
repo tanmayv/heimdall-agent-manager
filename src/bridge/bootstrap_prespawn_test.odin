@@ -10,8 +10,8 @@ import "core:testing"
 import "core:sys/posix"
 
 // BR-1 unit tests: the bridge-side clean-slate + HEIMDALL_* env map that runs
-// pre-spawn. The hub-backed assembly (bridge_bootstrap_fetch_and_materialize) is
-// covered through the launch path; here we lock in the clean-slate guarantee and
+// pre-spawn. The assembly (bridge_bootstrap_materialize_run_dir) is covered
+// through the launch path; here we lock in the clean-slate guarantee and
 // the env shape, which are the parts that carry the WRP-1 semantics forward.
 
 // bridge_prespawn_test_tmp returns a unique tmp run_dir path for a test.

@@ -301,21 +301,13 @@ replace_top_level_member_raw :: proc(obj_json, target_key, new_raw_val: string) 
 	return json_end(&o)
 }
 
-@(private = "file")
+// protocol_rules_json serializes the compiled Protocol Rules card
+// (contracts.TASKV2_PROTOCOL_RULES). F11: current bridges render their own copy
+// and ignore this field; it stays for older bridges.
 protocol_rules_json :: proc() -> string {
-	return `[
-"1. Read TASK.md first; it is your authoritative task claim context. When it names a Workdir, cd there and do ALL work and commits in it (your own branch); the hub merges it when the task is done.",
-"2. Inspect your current claim with ham-ctl lease next. Claims are durable and do not expire; active permits work, waiting retains your task and role while review or dependencies are pending.",
-"3. Use ham-ctl lease heartbeat --note \"<progress>\" to report meaningful progress or explicitly acknowledge a requirements revision. It does not renew ownership; no periodic heartbeat is required.",
-"4. Choose and run checks appropriate to the change; report the commands and their outcomes in your submit summary",
-"5. Submit completed work on a clean working tree: ham-ctl lease submit --summary \"<what exists now>\" --decision \"<choice and why>\" --dead-end \"<what did not work>\" (repeat --decision/--dead-end per item). Submission retains a waiting claim while review is pending. Stay with this task; do not pull unrelated work while waiting.",
-"6. Hand off unfinished work for a fresh context window: ham-ctl lease handoff --summary \"<summary>\" --next-steps \"<steps>\" [--decision ...] [--dead-end ...]",
-"7. Workers who need a decision use ham-ctl lease block --waiting-on coordinator --reason \"<question>\". Only the coordinator or work without one blocks on user, with --headline, --gist and --option (or --free-text for an open-ended answer). For external dependencies name the system. Reviewers route questions to the coordinator in task comments.",
-"8. Reviewers post verdicts with: ham-ctl review post --verdict approve|request_changes [--findings-file <json>]",
-"9. Fetch omitted or referenced context on demand: ham-ctl task fetch <task_id> <ref>",
-"10. On 409 lease_lost, stop immediately: ownership changed explicitly. A coordinator can assign ready work with lease <task-id> --instance <id>, move ownership with lease transfer, or cancel obsolete work with task cancel. Replacement work waits for the previous running holder to stop.",
-"11. Share what you learned: every decision others might re-open and every dead end goes in --decision/--dead-end, not only in the summary text; tasks that wait for yours and later attempts receive them."
-]`
+	b := strings.builder_make(context.temp_allocator)
+	write_json_string_array(&b, contracts.TASKV2_PROTOCOL_RULES[:])
+	return strings.to_string(b)
 }
 
 // resolve_brief_inputs_json resolves each ref in `brief.inputs` into a JSON array:

@@ -208,3 +208,109 @@ bridge_chat_read_refuse_unsealed :: proc(reply: string) -> string {
 	if merr != nil do return strings.clone(`{"data":{"messages":[]}}`, context.temp_allocator)
 	return string(out)
 }
+
+// ---- agent reads of task prose and bot channels (F11) ---------------------------
+
+// Read_Field_Policy is how a string field of a relayed read is shown to an agent
+// when the account has a vault. A whole sealed value is always kept (ham-ctl
+// opens it); empty values and non-strings are kept.
+Read_Field_Policy :: enum {
+	Keep,
+	Line,   // folded to one plain line (titles, names)
+	Inline, // short prose inside the one-line unverified-Hub-text fence
+	Block,  // long prose inside the block fence
+	Refuse, // replaced by SEALED_REFUSED_MARKER (only sealing clients write it)
+}
+
+// bridge_agent_read_policy_applies names the relayed reads whose replies carry
+// task prose or channel messages into an agent's context.
+bridge_agent_read_policy_applies :: proc(method: string) -> bool {
+	switch method {
+	case "agent.task.show", "agent.task.list", "agent.task.comments", "agent.task.fetch",
+	     "agent.channel.read", "agent.channel.history":
+		return true
+	}
+	return false
+}
+
+// bridge_read_field_policy is F6's per-field policy by JSON key. Handoff fields
+// are written only by ham-ctl, which seals them: plain text there is refused.
+// Prose the Hub or legacy clients legitimately write in plain text (briefs,
+// descriptions, comments, inbound channel messages, Hub-rendered history) is
+// fenced. A key without a policy inherits its parent's (review_focus maps).
+bridge_read_field_policy :: proc(key: string, in_handoff: bool) -> Read_Field_Policy {
+	switch key {
+	case "decisions", "dead_ends", "next_steps":
+		return .Refuse
+	case "summary":
+		return .Refuse if in_handoff else .Block
+	case "title", "sender", "author_display_name":
+		return .Line
+	case "description", "body", "history", "output":
+		return .Block
+	case "goal", "acceptance", "review_focus", "reason", "answer", "note", "detail", "text",
+	     "headline", "gist", "question", "last_comment_preview", "focus":
+		return .Inline
+	}
+	return .Keep
+}
+
+READ_LINE_MAX :: 200
+
+// bridge_agent_read_apply_policy rewrites a relayed read reply with the per-field
+// policy. Without a vault the reply is unchanged (documented lower assurance).
+// A reply that is not JSON is returned unchanged. Result is temp-allocated.
+bridge_agent_read_apply_policy :: proc(reply: string) -> string {
+	if !bridge_vault_configured() do return reply
+	parsed, err := json.parse_string(reply, parse_integers = true, allocator = context.temp_allocator)
+	if err != .None do return reply
+	changed := false
+	parsed = bridge_read_policy_walk(parsed, .Keep, false, &changed)
+	if !changed do return reply
+	out, merr := json.marshal(parsed, allocator = context.temp_allocator)
+	if merr != nil do return strings.clone(`{"data":{}}`, context.temp_allocator)
+	return string(out)
+}
+
+@(private="file")
+bridge_read_policy_walk :: proc(value: json.Value, policy: Read_Field_Policy, in_handoff: bool, changed: ^bool) -> json.Value {
+	#partial switch v in value {
+	case json.Object:
+		// A handoff object, or a fetched facet whose kind is handoff.
+		obj := v
+		kind, _ := obj["kind"].(json.String)
+		facet_handoff := string(kind) == "handoff"
+		keys := make([dynamic]string, 0, len(obj), context.temp_allocator)
+		for key in obj do append(&keys, key)
+		for key in keys {
+			child_handoff := in_handoff || key == "handoff" || (facet_handoff && key == "body")
+			p := bridge_read_field_policy(key, child_handoff)
+			if p == .Keep do p = policy
+			obj[key] = bridge_read_policy_walk(obj[key], p, child_handoff, changed)
+		}
+		return obj
+	case json.Array:
+		arr := v
+		for item, i in arr do arr[i] = bridge_read_policy_walk(item, policy, in_handoff, changed)
+		return arr
+	case json.String:
+		text := string(v)
+		if policy == .Keep || strings.trim_space(text) == "" || bridge_sealed_whole(text) do return value
+		out: string
+		switch policy {
+		case .Keep:
+			return value
+		case .Line:
+			out = bridge_pty_notice_text(text, READ_LINE_MAX, context.temp_allocator)
+		case .Inline:
+			out = bridge_sealed_fence(text, inline = true, allocator = context.temp_allocator)
+		case .Block:
+			out = bridge_sealed_fence(text, allocator = context.temp_allocator)
+		case .Refuse:
+			out = SEALED_REFUSED_MARKER
+		}
+		if out != text do changed^ = true
+		return json.String(out)
+	}
+	return value
+}
