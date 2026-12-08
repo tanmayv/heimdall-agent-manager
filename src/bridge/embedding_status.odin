@@ -50,8 +50,9 @@ bridge_embedding_download_end :: proc(progress: ^Bridge_Embedding_Progress = nil
 	p.stage = ""
 }
 
-// downloading is true while a fetch runs; bytes is how much of the staging
-// file has arrived so far.
+// downloading is true while a fetch runs; bytes is how much has arrived so
+// far. httpc streams into "<stage>.part" and renames it to the stage file
+// once complete, before the digest check.
 bridge_embedding_download_progress :: proc(progress: ^Bridge_Embedding_Progress = nil) -> (bytes: i64, downloading: bool, last_error: string) {
 	p := progress if progress != nil else &bridge_embedding_progress
 	sync.mutex_lock(&p.mu)
@@ -59,7 +60,10 @@ bridge_embedding_download_progress :: proc(progress: ^Bridge_Embedding_Progress 
 	last_error = p.last_error
 	if p.stage == "" do return
 	downloading = true
-	if info, err := os.stat(p.stage, context.temp_allocator); err == nil do bytes = info.size
+	part := strings.concatenate({p.stage, ".part"}, context.temp_allocator)
+	for path in ([2]string{part, p.stage}) {
+		if info, err := os.stat(path, context.temp_allocator); err == nil do bytes = max(bytes, info.size)
+	}
 	return
 }
 
@@ -70,9 +74,10 @@ Bridge_Embedding_Status_Facts :: struct {
 	weights_ready: bool,
 	last_error: string,
 	vectors_ready: bool,
+	waiting: bool, // idle_only holds vector building back while agents run
 }
 
-// off, unsupported, downloading, building, ready or error.
+// off, unsupported, downloading, waiting, building, ready or error.
 bridge_embedding_state :: proc(f: Bridge_Embedding_Status_Facts) -> string {
 	if !f.configured do return "off"
 	if f.unsupported != "" do return "unsupported"
@@ -80,6 +85,7 @@ bridge_embedding_state :: proc(f: Bridge_Embedding_Status_Facts) -> string {
 	if f.last_error != "" do return "error"
 	if !f.weights_ready do return "downloading" // queued for the next use
 	if f.vectors_ready do return "ready"
+	if f.waiting do return "waiting"
 	return "building"
 }
 
@@ -107,6 +113,9 @@ bridge_embedding_fill_status :: proc(reply: ^contracts.Bridge_Embedding_Result, 
 	cfg: contracts.Bridge_Embedding_Config, model: contracts.Bridge_Embedding_Model) {
 	reply.status = bridge_embedding_status(dir, cfg)
 	facts := Bridge_Embedding_Status_Facts{configured = cfg.tier != "none" && model.id != ""}
+	// Legacy "busy" is also a running batch holding the runtime; only the
+	// idle rule itself means waiting.
+	facts.waiting = reply.status == "busy" && cfg.idle_only && !bridge_recall_embed_allowed(cfg)
 	if !facts.configured {
 		reply.state = bridge_embedding_state(facts)
 		return

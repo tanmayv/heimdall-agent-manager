@@ -72,7 +72,9 @@ Bridge_Embedding_Result :: struct {
 	status: string,
 	fingerprint: string,
 	models: []Bridge_Embedding_Model,
-	// off | downloading | building | ready | unsupported | error
+	// off | downloading | waiting | building | ready | unsupported | error.
+	// waiting: idle_only holds vector building while agents run (older UIs
+	// fall back to the legacy status word, "busy").
 	state: string,
 	// Why the state is unsupported or error; empty otherwise.
 	last_error: string,

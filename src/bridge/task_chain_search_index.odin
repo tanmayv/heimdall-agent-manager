@@ -6,6 +6,7 @@ import "core:crypto"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 // Task-chain search plaintext is deliberately confined to this in-memory SQLite
 // database. The Hub remains a ciphertext source and relay; closing this handle on
@@ -113,6 +114,15 @@ Task_Chain_Search_Index :: struct {
 	vector_revision: i64,
 	vector_pending: bool,
 	vector_ready: bool, // has completed a full pass for the current fingerprint
+	// When vector_pending last turned true; zero while nothing is pending.
+	// Drives the 24 h idle_only override (embedding_idle.odin).
+	vector_pending_since: time.Time,
+}
+
+recall_index_set_vector_pending :: proc(index: ^Task_Chain_Search_Index, pending: bool) {
+	if pending && !index.vector_pending do index.vector_pending_since = time.now()
+	if !pending do index.vector_pending_since = {}
+	index.vector_pending = pending
 }
 
 Task_Chain_Search_State :: struct {
@@ -563,7 +573,7 @@ bridge_task_chain_search_rebuild :: proc(documents: []Task_Chain_Search_Document
 	committed = task_chain_search_exec(index, "COMMIT;")
 	if !committed do return false
 	index.indexed_revision = revision
-	if index.vector_fingerprint != "" do index.vector_pending = true
+	if index.vector_fingerprint != "" do recall_index_set_vector_pending(index, true)
 	state.ready = true
 	state.stale = false
 	return true
@@ -639,7 +649,7 @@ bridge_task_chain_search_apply_changes :: proc(documents: []Task_Chain_Search_Do
 		return false
 	}
 	index.indexed_revision = revision
-	if index.vector_fingerprint != "" && (len(documents) > 0 || len(deleted_chain_ids) > 0) do index.vector_pending = true
+	if index.vector_fingerprint != "" && (len(documents) > 0 || len(deleted_chain_ids) > 0) do recall_index_set_vector_pending(index, true)
 	bridge_task_chain_search_state.stale = false
 	return true
 }
@@ -668,7 +678,7 @@ bridge_task_chain_search_apply_ordered_changes :: proc(changes: []Task_Chain_Sea
 		return false
 	}
 	index.indexed_revision = revision
-	if index.vector_fingerprint != "" && len(changes) > 0 do index.vector_pending = true
+	if index.vector_fingerprint != "" && len(changes) > 0 do recall_index_set_vector_pending(index, true)
 	bridge_task_chain_search_state.stale = false
 	return true
 }

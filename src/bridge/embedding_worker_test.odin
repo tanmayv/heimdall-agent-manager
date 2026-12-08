@@ -221,6 +221,9 @@ embedding_status_state_transitions :: proc(t: ^testing.T) {
 		{{configured = true, weights_ready = true}, "building"},
 		{{configured = true, weights_ready = true, last_error = BRIDGE_EMBEDDING_BATCH_FAILED}, "error"},
 		{{configured = true, weights_ready = true, vectors_ready = true}, "ready"},
+		{{configured = true, weights_ready = true, waiting = true}, "waiting"},
+		{{configured = true, waiting = true}, "downloading"}, // the download never waits for idle
+		{{configured = true, weights_ready = true, vectors_ready = true, waiting = true}, "ready"},
 	}
 	for c in cases do testing.expect_value(t, bridge_embedding_state(c.facts), c.want)
 
@@ -236,6 +239,11 @@ embedding_status_state_transitions :: proc(t: ^testing.T) {
 	testing.expect(t, os.write_entire_file_from_string(stage, "12345") == nil)
 	bytes, downloading, _ = bridge_embedding_download_progress(&progress)
 	testing.expect(t, downloading && bytes == 5)
+	// REQ-SEM-5: httpc streams into "<stage>.part" until the body completes.
+	testing.expect(t, os.write_entire_file_from_string(bridge_app_join(stage, ".part"), "1234567") == nil)
+	bytes, _, _ = bridge_embedding_download_progress(&progress)
+	testing.expect_value(t, bytes, i64(7))
+	os.remove(bridge_app_join(stage, ".part"))
 	bridge_embedding_note_error(BRIDGE_EMBEDDING_DOWNLOAD_FAILED, &progress)
 	bridge_embedding_download_end(&progress)
 	bytes, downloading, last_error = bridge_embedding_download_progress(&progress)
