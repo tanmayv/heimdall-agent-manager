@@ -159,6 +159,7 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		// (context_rollover.odin) saw the event: a Stop that starts a rollover
 		// must already be withheld as active, never reported idle.
 		main_agent := ev.agent_id == "" && (ev.agent_type == "" || ev.agent_type == "main")
+		if main_agent && recall_message_session_cleared(ev) do recall_message_forget(&bridge_task_chain_search_state, "", instance_id)
 		defer if has_activity do bridge_runtime_note_agent_activity(instance_id, activity, bridge_ext_activity_source(ev.provider))
 		defer if main_agent do bridge_rollover_on_ext_event(instance_id, has_activity && activity == "idle", now)
 

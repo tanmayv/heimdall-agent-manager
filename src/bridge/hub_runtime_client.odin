@@ -3100,6 +3100,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// A staged failure surfaces the stage + HTTP status instead of a generic string.
 	descriptor := bridge_bootstrap_descriptor_from_launch(command_json)
 	if strings.trim_space(descriptor.provider) == "" do descriptor.provider = provider
+	// Every launch that reaches this point starts the provider with an empty
+	// context; resumed sessions (ACP retry/reattach, confirmed duplicates)
+	// returned above. Hints shown to the previous session may be shown again.
+	recall_message_forget(&bridge_task_chain_search_state, descriptor.conversation_id, instance_id)
 	// DEL-1: pty-host is the only agent-launch runtime. The bridge clean-slates the
 	// run_dir and WRITES the assembled file set directly (wrapper-free), then spawns
 	// the agent under the ham-pty-host daemon.

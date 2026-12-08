@@ -26,6 +26,7 @@ Recall_Hint_Entry :: struct {
 	phase: enum { Pending, Running, Finished },
 	replied, deliverable, dispatching, topic_usage_pending: bool,
 	vault_generation: i64,
+	reset_epoch: u64, // message_recall_resets.epoch when reserved
 	citations: [RECALL_MESSAGE_ITEMS]string,
 }
 Recall_Hint_Queue :: struct {
@@ -428,6 +429,7 @@ bridge_hint_reserve :: proc(q: ^Recall_Hint_Queue, serial: u64, hits: []Task_Cha
 			row.citations[i] = strings.clone(hit.id,runtime.default_allocator())
 		}
 		row.vault_generation = generation
+		row.reset_epoch = state.message_recall_resets.epoch
 		row.deliverable = true
 		return true
 	}
@@ -455,8 +457,12 @@ bridge_hint_notice_resolved :: proc(instance, notice_id: string, delivered: bool
 		if delivered && num > 0 {
 			recall_telemetry_hint_fired()
 			recall_citation_capture_shown(.Message, row.req.message, row.req.conversation, "", row.req.instance, row.citations[:])
+			// A fresh session reset this conversation after the notice was
+			// reserved: the hint went to (or was meant for) the old context.
 			sync.mutex_lock(&state.message_recall_seen_mu)
-			recall_message_remember(state,row.req.conversation,hits[:num])
+			if !recall_message_reset_since(state, row.req.conversation, row.reset_epoch) {
+				recall_message_remember(state, row.req.conversation, hits[:num], row.req.instance)
+			}
 			sync.mutex_unlock(&state.message_recall_seen_mu)
 		}
 		for &id in row.citations {
