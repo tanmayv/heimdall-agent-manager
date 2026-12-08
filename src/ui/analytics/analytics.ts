@@ -62,7 +62,6 @@ export interface AnalyticsEnv {
 interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
-  removeItem?(key: string): void;
 }
 
 export const WEB_DEFAULT_HOST = '/ingest';
@@ -145,7 +144,10 @@ export function posthogInitOptions(config: AnalyticsConfig): Record<string, unkn
     // Only the bundled library runs: no remote scripts pulled through the proxy.
     disable_external_dependency_loading: true,
     person_profiles: 'identified_only',
-    // Opting out also disables and wipes posthog-js persistence (device id, distinct id).
+    // Opted out until Analytics.init opts in, so a cleared consent record (stop() removes
+    // every PostHog key) never reads as consent; opting out also disables and wipes
+    // posthog-js persistence (device id, distinct id).
+    opt_out_capturing_by_default: true,
     opt_out_persistence_by_default: true,
     before_send: redactCapturedUrls,
   };
@@ -208,7 +210,7 @@ export class Analytics {
   private now: () => Date = () => new Date();
   // Bumped by stop(): a start or client load begun before it must not switch analytics back on.
   private generation = 0;
-  // posthog-js is a page singleton: after stop() a restart opts the same client back in.
+  // The client already initialised in this page (restarts after stop() only opt back in).
   private initialisedClient: AnalyticsClient | null = null;
 
   /** True once started with a key, and while the runtime config is still loading. */
@@ -259,8 +261,9 @@ export class Analytics {
     const generation = this.generation;
     void options.loadClient().then((client) => {
       if (generation !== this.generation) return;
-      if (this.initialisedClient === client) client.opt_in_capturing?.({ captureEventName: false });
-      else client.init(config.key, posthogInitOptions(config));
+      // posthog-js is a page singleton: init once, then opt in (also after a stop()).
+      if (this.initialisedClient !== client) client.init(config.key, posthogInitOptions(config));
+      client.opt_in_capturing?.({ captureEventName: false });
       this.initialisedClient = client;
       client.register({ platform: config.platform, app_version: config.appVersion });
       this.client = client;
@@ -356,7 +359,6 @@ export class Analytics {
       try { client.reset(); } catch { /* best effort */ }
       try { client.opt_out_capturing?.(); } catch { /* best effort */ }
     }
-    try { this.session?.removeItem?.(SESSION_OPENED_KEY); } catch { /* storage unavailable */ }
     try { clearStorage?.(); } catch { /* best effort */ }
   }
 }

@@ -8,6 +8,7 @@ import {
 } from '../../api/endpoints/settings';
 import { useAuthUser } from '../auth/AuthUserContext';
 import { PRODUCT_ANALYTICS_FLAG_KEY } from '../../analytics/consent';
+import type { AnalyticsPlatform } from '../../analytics/analytics';
 import { setInstallConsent, useAnalyticsConsentState } from '../../analytics/useAnalyticsConsent';
 
 // REQ-TEL: Settings → Telemetry is the only place telemetry is managed. Both switches are off
@@ -50,10 +51,10 @@ function TelemetryRow({ id, label, help, checked, disabled, error, loadError, on
   );
 }
 
-function ProductAnalyticsRow() {
+function ProductAnalyticsRow({ platform: forced }: { platform?: AnalyticsPlatform }) {
   const userId = String(useAuthUser()?.user_id || '').trim();
   const experiments = useFetchExperimentsQuery(undefined, { skip: !userId });
-  const { userFlag, installFlag, platform } = useAnalyticsConsentState(userId);
+  const { userFlag, installFlag, platform } = useAnalyticsConsentState(userId, forced);
   const [setExperiment, saving] = useSetExperimentMutation();
   const [error, setError] = useState('');
   const desktop = platform === 'electron';
@@ -62,10 +63,10 @@ function ProductAnalyticsRow() {
   async function toggle(enabled: boolean) {
     setError('');
     // Off takes effect on this install at once, before the Hub answers.
-    if (!enabled && desktop) setInstallConsent(false);
+    if (!enabled && desktop) setInstallConsent(userId, false);
     try {
       await setExperiment({ key: PRODUCT_ANALYTICS_FLAG_KEY, enabled }).unwrap();
-      if (enabled && desktop) setInstallConsent(true);
+      if (enabled && desktop) setInstallConsent(userId, true);
     } catch (err: any) {
       setError(errorText(err, 'Failed to update product analytics'));
     }
@@ -101,10 +102,10 @@ function BridgeTelemetryRow() {
 }
 
 /** Settings → Telemetry: product analytics and bridge telemetry, both off by default. */
-export default function TelemetryPanel() {
+export default function TelemetryPanel({ platform }: { platform?: AnalyticsPlatform } = {}) {
   return (
     <section data-debug-id="settings-telemetry" className="divide-y divide-subtle rounded-xl border border-subtle bg-surface">
-      <ProductAnalyticsRow />
+      <ProductAnalyticsRow platform={platform} />
       <BridgeTelemetryRow />
     </section>
   );

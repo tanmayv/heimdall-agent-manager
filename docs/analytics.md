@@ -19,10 +19,12 @@ it on in **Settings → Telemetry → Product analytics**. That page is the only
 | Where the choice lives | Meaning |
 | --- | --- |
 | Per user, on the Hub | the user's `product_analytics` flag in the per-user flag store (`PUT /api/v1/me/experiments/product_analytics`, `{"enabled": true\|false}`; absent = off). It is not shown on the Experimental page. |
-| Per install, desktop only | the local flag `ninjy-analytics.consent.install` in that install's storage. The desktop app sends only when **both** the user flag and this flag are on. Switching on in the desktop app sets both; switching off clears both. |
+| Per install and per user, desktop only | the local flag `ninjy-analytics.consent.install.<user id>` in that install's storage. The desktop app sends only when **both** the user's Hub flag and this user's install flag are on. Switching on in the desktop app sets both; switching off clears both. Whenever the desktop app sees the user's Hub flag loaded and off, it also clears this user's install flag. |
 
-So opting in on the web never makes a desktop install send, and a desktop install connected to a
-self-hosted Hub sends nothing unless the user opted in on that install.
+So opting in on the web never makes a desktop install send: not for a user who opted in on the
+web only, not for a second user of an install another user opted in on, and not after the user
+switched it off on the web and on again there. A desktop install connected to a self-hosted Hub
+sends nothing unless the user opted in on that install.
 
 **Until consent is on** (before sign-in, while the flag is loading, if it fails to load, or when
 it is off) the app does nothing for analytics: no request for `/posthog-config.json`, no
@@ -37,8 +39,10 @@ posthog-js `reset()` and `opt_out_capturing()` (with `opt_out_persistence_by_def
 disables and wipes its persistence), drops queued calls, and then removes every `ph_*` /
 `__ph_*` / `*_posthog` key from local and session storage and expires `ph_*` cookies. The app
 also clears such keys whenever consent is off, which removes ids left by versions that started
-PostHog at boot. Turning it back on in the same page re-enables the loaded client with
-`opt_in_capturing` (no `$opt_in` event) and a new anonymous id. The local once-per-user
+PostHog at boot. posthog-js is initialised with `opt_out_capturing_by_default`, so a missing consent record
+reads as opted out; the app opts in explicitly with `opt_in_capturing` (no `$opt_in` event) after
+`init`, and again when it is turned back on in the same page (with a new anonymous id). The
+once-per-session `app_opened` flag is kept, so a restart does not send it twice. The local once-per-user
 milestone flags (`ninjy-analytics.once.*`) are kept so milestones are not sent twice.
 
 There is no autocapture, no session recording, no surveys/heatmaps, and no automatic

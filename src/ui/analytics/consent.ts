@@ -3,9 +3,12 @@
 //
 // - Per user: a Hub flag in the per-user flag store (`/api/v1/me/experiments/product_analytics`;
 //   absent = off). It is not one of the Experimental panel's flags.
-// - Desktop, per install: Electron also needs this install's own local flag, so opting in on
-//   the web (or on another machine) never makes a desktop install send, and a desktop app
-//   connected to a self-hosted Hub sends nothing until opted in on that install.
+// - Desktop, per install and per user: Electron also needs this install's own local flag for
+//   the signed-in user, so opting in on the web (or on another machine, or as another user of
+//   this install) never makes a desktop install send, and a desktop app connected to a
+//   self-hosted Hub sends nothing until that user opted in on that install. The gate clears
+//   the flag whenever it sees the user's Hub flag loaded and off, so turning analytics off on
+//   the web and on again later does not resume this install either.
 //
 // Until the user flag has loaded (and before sign-in) consent is off: nothing is fetched,
 // initialised or stored.
@@ -14,9 +17,13 @@ import type { ExperimentFlag } from '../api/endpoints/settings';
 import type { AnalyticsPlatform } from './analytics';
 
 export const PRODUCT_ANALYTICS_FLAG_KEY = 'product_analytics';
-// Deliberately NOT an app-owned prefix (utils/clientPersistence.ts): the install's choice
-// survives sign-out and account switches.
-export const INSTALL_CONSENT_KEY = 'ninjy-analytics.consent.install';
+// Deliberately NOT an app-owned prefix (utils/clientPersistence.ts): each user's choice for
+// this install survives sign-out and account switches.
+export const INSTALL_CONSENT_PREFIX = 'ninjy-analytics.consent.install.';
+
+export function installConsentKey(userId: string): string {
+  return `${INSTALL_CONSENT_PREFIX}${userId}`;
+}
 
 interface StorageLike {
   getItem(key: string): string | null;
@@ -31,14 +38,16 @@ export function userAnalyticsFlag(flags: readonly ExperimentFlag[] | undefined):
   return matches.length === 1 && matches[0].enabled === true;
 }
 
-export function readInstallConsent(storage: StorageLike | null | undefined): boolean {
-  try { return storage?.getItem(INSTALL_CONSENT_KEY) === '1'; } catch { return false; }
+export function readInstallConsent(storage: StorageLike | null | undefined, userId: string): boolean {
+  if (!userId) return false;
+  try { return storage?.getItem(installConsentKey(userId)) === '1'; } catch { return false; }
 }
 
-export function writeInstallConsent(storage: StorageLike | null | undefined, enabled: boolean): void {
+export function writeInstallConsent(storage: StorageLike | null | undefined, userId: string, enabled: boolean): void {
+  if (!userId) return;
   try {
-    if (enabled) storage?.setItem(INSTALL_CONSENT_KEY, '1');
-    else storage?.removeItem(INSTALL_CONSENT_KEY);
+    if (enabled) storage?.setItem(installConsentKey(userId), '1');
+    else storage?.removeItem(installConsentKey(userId));
   } catch { /* storage unavailable: the install stays opted out */ }
 }
 
@@ -49,7 +58,10 @@ export function analyticsConsented(input: { userId: string; userFlag: boolean; p
 }
 
 // posthog-js stores its device/distinct ids and consent under `ph_…` / `__ph_…` keys and
-// `ph_…` cookies (persistence `localStorage+cookie`, the default).
+// `ph_…` cookies (persistence `localStorage+cookie`, the default). Removing the consent key
+// (`__ph_opt_in_out_<token>`) cannot resume capture: the client is initialised with
+// `opt_out_capturing_by_default` (analytics.ts posthogInitOptions), so a missing consent
+// record reads as opted out, and only Analytics.init opts it in.
 function isPosthogKey(key: string): boolean {
   return key.startsWith('ph_') || key.startsWith('__ph_') || key.includes('_posthog');
 }
