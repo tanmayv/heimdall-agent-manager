@@ -106,3 +106,21 @@ test_recall_embed_admit_provisions_before_idle_gate :: proc(t: ^testing.T) {
 	testing.expect(t, !bridge_recall_embed_admit("/nonexistent", cfg, {}, provision, pending, free), "no model selected")
 	testing.expect_value(t, provisioned, 3)
 }
+
+// REQ-SEM-3: Build now arms only a pending pass and lets it run while busy.
+@(test)
+test_embedding_build_now_arms_pending_pass :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	defer bridge_embedding_build_now_done()
+	state: Task_Chain_Search_State
+	testing.expect(t, !bridge_embedding_request_build_now(&state), "nothing pending: not armed")
+	testing.expect(t, !sync.atomic_load(&bridge_embedding_build_now))
+	recall_index_set_vector_pending(&state.index, true)
+	testing.expect(t, bridge_embedding_request_build_now(&state))
+	busy :: proc() -> bool { return false }
+	cfg := contracts.Bridge_Embedding_Config{tier = "small", idle_only = true}
+	testing.expect(t, bridge_embedding_may_build(cfg, time.now(), override = sync.atomic_load(&bridge_embedding_build_now), idle = busy))
+	bridge_embedding_build_now_done()
+	testing.expect(t, !bridge_embedding_may_build(cfg, time.now(), override = sync.atomic_load(&bridge_embedding_build_now), idle = busy))
+}

@@ -1470,6 +1470,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridge/update-catalog", rawptr(&graph.bridge_handlers), http.bridge_auto_update_catalog_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/fleet/embedding", rawptr(&graph.bridge_handlers), http.bridge_embedding_config_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bridges/*/fleet/embedding", rawptr(&graph.bridge_handlers), http.bridge_embedding_config_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/fleet/embedding/build", rawptr(&graph.bridge_handlers), http.bridge_embedding_config_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/auto-update", rawptr(&graph.bridge_handlers), http.bridge_auto_update_config_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/bridges/*/auto-update", rawptr(&graph.bridge_handlers), http.bridge_auto_update_config_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/*/browser", rawptr(&graph.bridge_handlers), http.bridge_browser_config_handler)

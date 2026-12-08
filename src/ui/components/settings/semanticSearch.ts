@@ -5,7 +5,7 @@
 
 export type EmbeddingSelection = { tier: string; model: string; idle_only: boolean };
 export type EmbeddingModel = { id: string; tier: string; dims: number; bytes: number };
-export type SemanticState = 'off' | 'downloading' | 'building' | 'ready' | 'unsupported' | 'error';
+export type SemanticState = 'off' | 'downloading' | 'waiting' | 'building' | 'ready' | 'unsupported' | 'error';
 export type SemanticTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 
 export interface EmbeddingReply {
@@ -39,7 +39,7 @@ export function semanticEnabled(config: EmbeddingSelection | undefined): boolean
   return !!config && config.tier !== '' && config.tier !== 'none';
 }
 
-const STATES: SemanticState[] = ['off', 'downloading', 'building', 'ready', 'unsupported', 'error'];
+const STATES: SemanticState[] = ['off', 'downloading', 'waiting', 'building', 'ready', 'unsupported', 'error'];
 
 /** EMB-4 state, or the closest state for a bridge that only sends the legacy word. */
 export function semanticState(reply: EmbeddingReply): SemanticState {
@@ -81,6 +81,14 @@ export function semanticStatus(reply: EmbeddingReply): SemanticStatus {
       const bytes = reply.download_bytes || 0;
       return { state, tone: 'info', text: total > 0 ? `Downloading model ${formatMegabytes(bytes)} / ${formatMegabytes(total)}` : 'Downloading model',
         progress: pct(bytes, total) };
+    }
+    case 'waiting': {
+      // Idle-only holds the vector pass while agents run (the download never waits).
+      const total = reply.vectors_total || 0;
+      const built = reply.vectors_built || 0;
+      const counts = total > 0 ? ` ${count(built)} / ${count(total)} vectors built.` : '';
+      return { state, tone: 'info', text: `Waiting for agents to finish.${counts} Vectors build when no agent is running, or after 24 hours.`,
+        progress: pct(built, total) };
     }
     case 'building': {
       const total = reply.vectors_total || 0;
@@ -135,7 +143,7 @@ export function selectedModel(reply: EmbeddingReply): EmbeddingModel | undefined
 
 /** Keep polling while the bridge is still working toward Ready. */
 export function semanticStillWorking(state: SemanticState): boolean {
-  return state === 'downloading' || state === 'building';
+  return state === 'downloading' || state === 'waiting' || state === 'building';
 }
 
 /** One thing the bridge needs before semantic search can run. */

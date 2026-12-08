@@ -63,21 +63,24 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
     return () => clearTimeout(timer);
   }, [online, status?.state, reads, saving, pollMs]);
 
-  async function save(body: ReturnType<typeof semanticSwitchBody>) {
+  // PUT saves the selection; POST …/build asks a waiting bridge to build now.
+  async function send(method: 'PUT' | 'POST', url: string, body: unknown, failure: string) {
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setSaveError('');
     try {
-      const saved = parseEmbeddingReply(await cookieMutation(path, 'PUT', body));
+      const saved = parseEmbeddingReply(await cookieMutation(url, method, body));
       if (pathRef.current === path) { setReply(saved); setReads((n) => n + 1); }
     } catch (err) {
-      if (pathRef.current === path) setSaveError(apiErrorText(err, 'Could not save the semantic search setting'));
+      if (pathRef.current === path) setSaveError(apiErrorText(err, failure));
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
   }
+  const save = (body: ReturnType<typeof semanticSwitchBody>) => send('PUT', path, body, 'Could not save the semantic search setting');
+  const buildNow = () => send('POST', `${path}/build`, {}, 'Could not start building vectors');
 
   const on = semanticEnabled(reply?.config);
   // An unsupported platform can still be turned Off if the CLI turned it on.
@@ -93,7 +96,7 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
   // Show what the bridge needs until it is on and working; keep it while something blocks it.
   const showRequirements = !on || blocked || status?.state === 'error';
   const stateWord = !online ? 'Offline' : !reply ? (loadError ? 'Unavailable' : 'Loading') : platformReason && !on ? 'Unavailable'
-    : ({ off: 'Off', downloading: 'Downloading', building: 'Building', ready: 'Ready', unsupported: 'Unavailable', error: 'Failed' } as const)[status!.state];
+    : ({ off: 'Off', downloading: 'Downloading', waiting: 'Waiting', building: 'Building', ready: 'Ready', unsupported: 'Unavailable', error: 'Failed' } as const)[status!.state];
 
   return <section className="space-y-3" aria-labelledby={`${ids}-title`} data-debug-id={debug} data-state={!online ? 'offline' : status?.state || 'loading'}>
     <div className="flex items-start justify-between gap-4">
@@ -139,6 +142,8 @@ export default function BridgeSemanticSearch({ bridgeId, bridge, online, thisMac
     {online && (reply || loadError) ? <div className="flex flex-wrap items-center gap-2">
       {reply ? <Button size="sm" variant="ghost" aria-expanded={detailsOpen} aria-controls={`${ids}-details`} data-debug-id={`${debug}-details-toggle`}
         leading={<Icon name={detailsOpen ? 'chevron-down' : 'chevron-right'} size="sm" />} onClick={() => setDetailsOpen((open) => !open)}>Details</Button> : null}
+      {status?.state === 'waiting' ? <Button size="sm" variant="secondary" data-debug-id={`${debug}-build-now`} disabled={saving}
+        onClick={() => void buildNow()}>Build now</Button> : null}
       {loadError || status?.state === 'error' ? <Button size="sm" variant="ghost" data-debug-id={`${debug}-retry`} disabled={saving}
         onClick={() => setRefresh((n) => n + 1)}>Check again</Button> : null}
     </div> : null}

@@ -16,6 +16,21 @@ BRIDGE_EMBEDDING_STALE_OVERRIDE :: 24 * time.Hour
 
 Bridge_Embedding_Roster :: proc(allocator := context.allocator) -> ([]Bridge_Gate_Session, bool)
 
+// Build now (Settings): the pending vector pass runs even while agents are
+// busy. Cleared when a pass finds nothing left to embed (recall_vectors.odin).
+bridge_embedding_build_now: bool // atomic
+
+// Only a pending pass is armed, so a stray press cannot leave the override
+// waiting for the next change.
+bridge_embedding_request_build_now :: proc(state: ^Task_Chain_Search_State) -> bool {
+	sync.rw_mutex_shared_lock(&state.mutex)
+	pending := state.index.vector_pending
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	if pending do sync.atomic_store(&bridge_embedding_build_now, true)
+	return pending
+}
+bridge_embedding_build_now_done :: proc() { sync.atomic_store(&bridge_embedding_build_now, false) }
+
 // Set while the last idle check passed. The recall-hint path reads it instead
 // of listing the PTY host from its tight budget. The embedding worker refreshes
 // it every 3 s tick (recall_vectors.odin), so the window outlasts one tick.
