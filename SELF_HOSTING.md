@@ -1579,7 +1579,8 @@ Every update, hub-initiated or local, runs the **new** release's `ham-bridge upd
 There is no separate update script: setup's transaction is the update.
 
 - **From the hub** (Settings → Bridges → Update). The bridge downloads the release
-  bundle for its target, checks its SHA-256, extracts it into `DATA_DIR/updates/stage`,
+  bundle for its target and the release's signed manifest, verifies them (see
+  *Signed releases* below), extracts the bundle into `DATA_DIR/updates/stage`,
   checks that the staged `ham-bridge --version` runs, stops its PTY host (and the agents
   it hosts), then runs the staged `ham-bridge update --bundle <stage> --service <name>
   --detach`. The PTY host is found through its socket's peer process, and only a
@@ -1605,8 +1606,29 @@ There is no separate update script: setup's transaction is the update.
   ```
 
   `--version` resolves the GitHub release, downloads the bundle for this OS/arch and
-  verifies it against the release's `SHA256SUMS`. An unknown or unverifiable release is
-  refused, and nothing changes.
+  verifies it against the release's signed manifest (see *Signed releases* below). An
+  unknown or unverifiable release is refused, and nothing changes.
+- **Signed releases.** Both update paths install a bundle only when the release's
+  `heimdall-release-manifest.json` and its `heimdall-release-manifest.json.minisig`
+  verify with a release key built into the bridge
+  ([docs/release-signing.md](docs/release-signing.md)). The manifest must name the
+  requested release, and the bundle must be the file it lists for this target
+  (`heimdall-local-<target>-<tag>`, the exact size and SHA-256). The download URL and
+  digest the Hub sends are hints only: the bridge fetches the manifest and its
+  signature from the **same directory** as the bundle URL, and the Hub's digest must
+  equal the signed one. The bridge fetches only `http(s)` URLs and Hub `/api/` paths,
+  and refuses local paths, `file://` URLs and an update without a digest. Releases
+  v0.5.74 and older have no manifest, so they cannot be installed through the Hub or
+  `--version`; use the installer for those.
+- **Mirrors and the offline fallback.** A mirror used through
+  `HEIMDALL_UPDATE_MANIFEST_PATH` (`tarball_url`) or an operator override must serve,
+  next to each bundle, that release's `heimdall-release-manifest.json` and
+  `heimdall-release-manifest.json.minisig` exactly as published (do not edit or
+  re-sign them), and must keep the bundle's published file name. A mirror that serves
+  only the bundle fails with "cannot download the signed release manifest", and
+  nothing changes on the bridge. `sha256` in the fallback manifest is the bundle's
+  digest (as listed in the release's `SHA256SUMS` and signed manifest); a value that
+  differs from the signed digest is refused.
 - **What the update does.** The new binary runs `setup` for the profile: it stages the
   binaries, keeps `bin.bak`, re-renders the service (systemd user unit, LaunchAgent,
   Scheduled Task or Termux runit), refreshes provider extensions, restarts the service,
@@ -1774,8 +1796,10 @@ cannot restart.
 - **Hub catalog.** The Hub selects a promoted release with a verified `termux-arm64`
   bundle. For the offline fallback manifest at `HEIMDALL_UPDATE_MANIFEST_PATH`, add
   a `termux-arm64` entry under `targets` that
-  points to `heimdall-local-termux-arm64-<tag>.tar.gz` and gives its `SHA256SUMS`
-  digest:
+  points to `heimdall-local-termux-arm64-<tag>.tar.gz` and gives its SHA-256 digest.
+  Host the release's signed manifest and `.minisig` next to it (see
+  [2.11](#211-bridge-self-update), *Mirrors and the offline fallback*); the release's
+  signed manifest must list a `termux-arm64` bundle, or the bridge refuses it:
 
   ```json
   {"version": "0.3.30", "targets": {
@@ -1799,7 +1823,7 @@ cannot restart.
   `sv down` / `sv up "$PREFIX/var/service/<service>"` and never calls `systemctl`.
   On a failed health check it rolls back and runs `sv up` again.
 - **`ham-bridge update --version`.** Resolves the `termux-arm64` asset of the release
-  and refuses a release that has none, or whose `SHA256SUMS` does not list it.
+  and refuses a release that has none, or whose signed manifest does not list it.
 
 ## Provider accounts and local isolation
 

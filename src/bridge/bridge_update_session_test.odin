@@ -103,7 +103,7 @@ test_bridge_update_refuses_non_profile_install_with_reinstall_hint :: proc(t: ^t
 	testing.expect_value(t, service, "")
 	testing.expect(t, strings.contains(refusal, BRIDGE_REINSTALL_HINT), refusal)
 	testing.expect(t, strings.contains(refusal, "-fsSL " + BRIDGE_INSTALLER_HOST + " | bash"), refusal)
-	ok, detail := bridge_runtime_apply_update(nil, "cmd_1", "999.0.0", "https://example.invalid/bundle.tar.gz", "", true, 0)
+	ok, detail := bridge_runtime_apply_update(nil, "cmd_1", "999.0.0", "https://example.invalid/bundle.tar.gz", strings.repeat("a", 64, context.temp_allocator), true, 0)
 	testing.expect(t, !ok)
 	testing.expect_value(t, detail, refusal)
 }
