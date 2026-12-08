@@ -166,6 +166,7 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
     sessionId,
     live,
     youControl,
+    control: session.control,
     take: (keyboard) => {
       takeFocus.current = keyboard;
       session.takeControl();
@@ -306,8 +307,11 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
   const iconSize = isMobile ? 'md' : 'sm';
   const busy = Boolean(tab?.loading);
 
+  // The root has tabIndex -1: a click on a part of the tab that is not itself
+  // focusable (toolbar gaps, the status row, the frame around a desktop view)
+  // focuses the tab rather than the document body, so control is kept.
   return (
-    <div ref={rootRef} data-debug-id="browser-aux-tab" className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas text-primary" onBlur={focusControl.onRootBlur}>
+    <div ref={rootRef} tabIndex={-1} data-debug-id="browser-aux-tab" className="flex h-full min-h-0 w-full min-w-0 flex-col bg-canvas text-primary outline-none" onBlur={focusControl.onRootBlur}>
       <div data-debug-id="browser-toolbar" className="flex flex-wrap items-center gap-1 border-b border-subtle bg-surface px-2 py-1.5">
         <IconButton icon="arrow-left" label="Back" size={iconSize} disabled={!live || !tab?.canGoBack}
           onClick={() => session.history('back')} data-debug-id="browser-back" />

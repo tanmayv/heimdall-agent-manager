@@ -16,6 +16,8 @@ export interface FocusControlOptions {
   live: boolean;
   /** The Hub reports that this viewer holds control. */
   youControl: boolean;
+  /** Who the Hub says holds control; any change lets a later focus take again. */
+  control?: string;
   /** Sends a take; `keyboard` is true unless a touch caused it (no on-screen keyboard then). */
   take: (keyboard: boolean) => void;
   /** Gives control back. Called only while this viewer holds it. */
@@ -41,7 +43,9 @@ export function useFocusControl(options: FocusControlOptions) {
   const sent = useRef<'take' | 'release' | undefined>(undefined);
   const touch = useRef(false);
 
-  useEffect(() => { sent.current = undefined; }, [options.youControl]);
+  // A take that never came back as `you` (the socket reconnected, the Hub
+  // reported someone else) must not swallow the next focus.
+  useEffect(() => { sent.current = undefined; }, [options.youControl, options.live, options.control]);
 
   const cancelRelease = () => {
     clearTimeout(timer.current);

@@ -237,6 +237,16 @@ async function appProvider() {
   return (child: React.ReactElement) => React.createElement(Provider, { store }, child);
 }
 
+// A mouse click on a part of the page that is not focusable itself, with the
+// browser's focus fixup (jsdom has none): the nearest focusable ancestor gets
+// the focus, or, without one, the focus falls back to the body.
+function clickUnfocusable(dom: any, node: Element) {
+  pointer(dom, node, 'pointerdown', 1, 1);
+  const target = node.closest('[tabindex]') as HTMLElement | null;
+  if (target) target.focus();
+  else (dom.window.document.activeElement as HTMLElement | null)?.blur();
+}
+
 function pointer(dom: any, node: Element, type: string, x: number, y: number) {
   const event = new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, buttons: type === 'pointerup' ? 0 : 1 });
   Object.assign(event, { pointerId: 1, isPrimary: true, pointerType: 'mouse' });
@@ -469,6 +479,16 @@ test('control follows focus: focusing the page takes it, focus leaving the tab r
       await pause(FOCUS_RELEASE_MS + 100);
       assert.deepEqual(actions(), ['take'], 'no release for a toolbar button');
 
+      // A click on a part of the tab that is not focusable itself (the status
+      // row, a toolbar gap) focuses the tab root, not the body: control is kept.
+      const tabRoot = q('browser-aux-tab');
+      assert.equal(tabRoot.tabIndex, -1, 'the tab root takes the focus of clicks on its non-focusable parts');
+      await React.act(async () => keyboard().focus());
+      await React.act(async () => clickUnfocusable(dom, q('browser-status-row')));
+      assert.equal(doc.activeElement, tabRoot);
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take'], 'no release for a click on the status row');
+
       // A quick trip elsewhere and back does not flap.
       await React.act(async () => keyboard().focus());
       await React.act(async () => outside.focus());
@@ -512,9 +532,20 @@ test('control follows focus: focusing the page takes it, focus leaving the tab r
       assert.deepEqual(actions().slice(4), ['take', 'release', 'take'], 'the next focus takes again');
       await hubControl('you');
 
+      // A take the Hub answers with someone else's control does not swallow the next focus.
+      await React.act(async () => q('browser-control-toggle').click());
+      await hubControl('unclaimed');
+      await React.act(async () => q('browser-url').focus());
+      await React.act(async () => viewport.focus());
+      assert.deepEqual(actions().slice(4), ['take', 'release', 'take', 'release', 'take']);
+      await hubControl('another-viewer');
+      await React.act(async () => pointer(dom, viewport, 'pointerdown', 10, 10));
+      assert.deepEqual(actions().slice(4), ['take', 'release', 'take', 'release', 'take', 'take'], 'a click on the page asks again');
+      await hubControl('you');
+
       // Closing the tab while holding control releases it before the socket closes.
       await React.act(async () => root.unmount());
-      assert.deepEqual(actions().slice(4), ['take', 'release', 'take', 'release']);
+      assert.deepEqual(actions().slice(4), ['take', 'release', 'take', 'release', 'take', 'take', 'release']);
       assert.equal(socket.readyState, 3);
     } finally {
       outside.remove();
@@ -1129,6 +1160,16 @@ test('a desktop-backed tab takes control when its native view gains focus and re
       assert.deepEqual(actions(), ['take']);
       await native(SID, true);
       assert.deepEqual(actions(), ['take'], 'no second take while holding');
+
+      // A click on the frame around the view or the status row focuses the
+      // tab root (not the body): the view's blur does not release.
+      assert.equal(q('browser-aux-tab').tabIndex, -1);
+      await native(SID, false);
+      await React.act(async () => clickUnfocusable(dom, q('browser-status-row')));
+      assert.equal(doc.activeElement, q('browser-aux-tab'));
+      await pause(FOCUS_RELEASE_MS + 100);
+      assert.deepEqual(actions(), ['take'], 'no release for a click on the status row');
+      await native(SID, true);
 
       // The app window blurring while the view has focus is the view's own focus, not a leave.
       const hasFocus = doc.hasFocus;

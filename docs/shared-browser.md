@@ -404,7 +404,11 @@ be open at once, each bound to its own session.
   never takes. When focus leaves the tab (another pane, another app tab, the
   window losing focus), the tab releases control if it holds it, after
   300 ms, unless focus has come back by then; focus moving to the tab's own
-  toolbar or address bar keeps control. Closing or switching away from the
+  toolbar or address bar keeps control, and so does a click anywhere else in
+  the tab (the status row, a toolbar gap, the frame around a desktop view):
+  the tab root has `tabIndex=-1`, so such a click focuses the tab, not the
+  document body. A take the Hub does not grant (it reports someone else, or
+  the viewer socket reconnects) does not swallow the next focus. Closing or switching away from the
   tab releases at once. A Release by hand (the indicator or Esc) stays in
   effect until the page is focused again. A tap takes control without
   opening the on-screen keyboard.
@@ -935,18 +939,21 @@ phones, older desktop apps and bridges on other computers keep the stream.
   count as the page) on `heimdall-browser-view:focus`; the tab applies them
   as for a stream: focus takes, blur releases after 300 ms unless focus is
   back in the view or in the tab's toolbar. The app window losing focus to
-  the view itself does not release. A focus within 400 ms of the agent's own
-  `Input.*` commands is not reported. A border around the
+  the view itself does not release. A focus that is not a person's is held
+  back until the person's first input in that page: one within 400 ms of the
+  agent's own `Input.*` commands, and the first focus of a popup opened while
+  the agent's input was the latest (the popup opens focused). A border around the
   view shows who holds control (accent: you, info: the agent). The tab passes
   its Hub viewer id to the view (`update({viewer})`); a person's own input in
   the view (`mouseDown`, `mouseWheel`, `keyDown`, `rawKeyDown`, `char`,
   touch and gesture starts; not hovering) is reported as
   `desktop.browser.input` with that viewer, at most once per 400 ms, so it
-  takes control exactly like Take control. The agent's own CDP `Input.*`
+  takes control exactly like the control indicator; input in a sign-in popup counts
+  as input in its view. The agent's own CDP `Input.*`
   commands also fire Electron input events; input within 400 ms of one is not
   reported. So while the agent sends input continuously (typing faster than
-  one command per 400 ms), a click in the view does not take control; Take
-  control in the toolbar always does. The agent cursor cannot be drawn by the app page over a native
+  one command per 400 ms), a click in the view does not take control; the
+  toolbar's control indicator always takes. The agent cursor cannot be drawn by the app page over a native
   view, so `update({cursor})` positions a small transparent overlay view (its
   own partition, sandboxed, no preload, a static page with the pointer glyph
   and token colors) above the page view; it hides with the view and when the
@@ -1065,15 +1072,17 @@ relay; and the desktop-session parts: control-file
 parsing and trust, the bridge link (register, bind, input, unregister, a
 JSONL round trip over a real socket), attach and refused binds, native input
 takes versus hovering and agent input, separate sessions, focus and blur
-forwarding (views, popups, agent input, closed tabs, no notifier), and the
+forwarding (views, popups, agent input, a held-back focus reported at the
+person's first input, agent-opened popups, closed tabs, no notifier), and the
 cursor overlay. `tests/ui_browser_aux_tab_test.ts` covers backing selection,
 placement, retention, the picker opening desktop or stream (with fallbacks),
 a desktop tab's view placement, control frame, cursor, floating-UI hiding,
 reconnect, unmount and the switch to the stream, the card outside the
 desktop app, and control following focus for stream and desktop tabs (take
 on focus or tap, no take on hover, the 300 ms release, no release for the
-toolbar or a quick refocus, window blur, a manual Release holding until the
-next focus, release on unmount, the icon-only indicator).
+toolbar, a click on the status row or a quick refocus, window blur, a manual
+Release holding until the next focus, a take the Hub did not grant, release
+on unmount, the icon-only indicator).
 The same file covers the browser setup: the per-OS install and find-path
 guide, `cleanBrowserPath`, `parseBridgeBrowserConfig`, the status words, the
 setup card (OS tabs, copy, inline save, a refused path, an older bridge) and

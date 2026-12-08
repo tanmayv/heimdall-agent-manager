@@ -980,8 +980,9 @@ test('browser views: a person\'s native input takes control; hovering and the ag
 test('browser views: focus and blur of a view and its sign-in popups are forwarded to the app, never around agent input', async () => {
   let clock = 1_000;
   const notes: any[] = [];
+  const bridges = fakeBridges();
   const { electron, handlers, views } = installViews(fakeElectron(), {
-    bridges: fakeBridges(), now: () => clock, notify: (channel: string, payload: any) => notes.push([channel, payload]),
+    bridges, now: () => clock, notify: (channel: string, payload: any) => notes.push([channel, payload]),
   });
   try {
     assert.equal(viewsModule.BROWSER_VIEW_FOCUS_CHANNEL, 'heimdall-browser-view:focus');
@@ -1009,12 +1010,45 @@ test('browser views: focus and blur of a view and its sign-in popups are forward
     f.webContents.emit('focus');
     same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
 
-    // A sign-in popup is part of its tab's page.
+    // A held-back focus is reported at the person's first input in the page.
+    f.webContents.emit('blur');
+    await views.relay.targets.get('REAL1').send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 1 });
+    f.webContents.emit('focus');
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: false }]);
+    clock += 1000;
+    f.webContents.emit('input-event', {}, { type: 'mouseMove' });
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: false }], 'hover is not a person taking the page');
+    f.webContents.emit('input-event', {}, { type: 'mouseDown' });
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
+
+    // A sign-in popup the person's click opened is part of its tab's page.
     assert.equal(f.webContents.openHandler({ url: 'https://accounts.f.test/signin', disposition: 'new-window' }).action, 'allow');
     const popup = electron.popup();
     f.webContents.emit('did-create-window', popup, {});
+    f.webContents.emit('blur');
     popup.webContents.emit('focus');
     same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
+
+    // A popup the agent's click opened is shown focused, but that focus is not
+    // a person's: it neither takes nor is reported until the person's own input
+    // in the popup, which takes control like input in the page.
+    popup.webContents.emit('blur');
+    clock += 1000;
+    await views.relay.targets.get('REAL1').send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 1, y: 1 });
+    clock += 1000;
+    assert.equal(f.webContents.openHandler({ url: 'https://accounts.f.test/signin', disposition: 'new-window' }).action, 'allow');
+    const agents = electron.popup();
+    f.webContents.emit('did-create-window', agents, {});
+    const takes = () => bridges.calls.filter((c: any[]) => c[0] === 'input' && c[2] === 'bs_f').length;
+    const before = { notes: notes.length, takes: takes() };
+    agents.webContents.emit('focus');
+    assert.equal(notes.length, before.notes, 'the agent-opened popup\'s first focus is not reported');
+    agents.webContents.emit('input-event', {}, { type: 'mouseDown' });
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }]);
+    assert.equal(takes(), before.takes + 1, 'a person\'s input in the popup takes control');
+    agents.webContents.emit('blur');
+    agents.webContents.emit('focus');
+    same(notes.at(-1), ['heimdall-browser-view:focus', { sessionId: 'bs_f', focused: true }], 'later focuses are the person\'s');
 
     // A closed tab reports nothing more.
     const count = notes.length;

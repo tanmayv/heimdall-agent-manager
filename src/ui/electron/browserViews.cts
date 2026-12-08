@@ -293,7 +293,7 @@ function installBrowserViews(deps: BrowserViewDeps) {
     const entry: any = {
       sessionId, view: null, targetId: crypto.randomBytes(16).toString('hex').toUpperCase(),
       pending: true, destroyed: false, resetting: false, bounds: null, visible: false,
-      bridgeId: '', viewer: '', cursor: null, overlay: null, shownClicks: 0, agentInputAt: 0, takeAt: 0,
+      bridgeId: '', viewer: '', cursor: null, overlay: null, shownClicks: 0, agentInputAt: 0, takeAt: 0, personInputAt: 0,
       popups: new Set<any>(), popupReservations: [] as any[],
     };
     views.set(sessionId, entry);
@@ -323,9 +323,8 @@ function installBrowserViews(deps: BrowserViewDeps) {
     wc.on('did-navigate', changed);
     wc.on('did-navigate-in-page', changed);
     wc.on('render-process-gone', () => { if (!entry.destroyed) log(`browser view ${entry.sessionId}: page process gone`); });
-    // A person's own input in the page takes control on the bridge.
-    wc.on('input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
-    wc.on('before-input-event', (_event: any, input: any) => nativeInput(entry, input?.type));
+    // A person's own input in the page takes control on the bridge; focus
+    // and blur go to the app.
     forwardFocus(entry, wc);
     applyBounds(entry);
     win.contentView.addChildView(view);
@@ -392,8 +391,10 @@ function installBrowserViews(deps: BrowserViewDeps) {
     entry.popups.add(popup);
     popup.on('closed', () => entry.popups.delete(popup));
     guardWindowOpens(entry, popup.webContents);
-    // A sign-in popup is part of the page: focusing it keeps or takes control.
-    forwardFocus(entry, popup.webContents);
+    // A sign-in popup is part of the page: a person's input in it, or focusing
+    // it, keeps or takes control. It opens focused; when the agent's click
+    // opened it, that first focus is not a person's.
+    forwardFocus(entry, popup.webContents, entry.agentInputAt >= entry.personInputAt);
   }
 
   function closePopup(popup: any) {
@@ -412,25 +413,51 @@ function installBrowserViews(deps: BrowserViewDeps) {
     return Boolean(entry.bounds) && entry.visible && entry.bounds.width > 0 && entry.bounds.height > 0;
   }
 
-  function nativeInput(entry: any, type: unknown) {
-    if (entry.destroyed || !entry.bridgeId || !deps.bridges || typeof type !== 'string' || !TAKE_INPUT_TYPES.has(type)) return;
+  // Whether native input is a person's: a key or button press (not hover)
+  // that is not the echo of the agent's own Input.* commands.
+  function personInput(entry: any, type: unknown): boolean {
+    if (entry.destroyed || typeof type !== 'string' || !TAKE_INPUT_TYPES.has(type)) return false;
     const at = now();
-    if (at - entry.agentInputAt < AGENT_INPUT_QUIET_MS || at - entry.takeAt < TAKE_REPORT_MS) return;
+    if (at - entry.agentInputAt < AGENT_INPUT_QUIET_MS) return false;
+    entry.personInputAt = at;
+    return true;
+  }
+
+  // A person's own input takes control on the bridge.
+  function nativeInput(entry: any) {
+    if (!entry.bridgeId || !deps.bridges) return;
+    const at = now();
+    if (at - entry.takeAt < TAKE_REPORT_MS) return;
     entry.takeAt = at;
     void Promise.resolve(deps.bridges.input(entry.bridgeId, entry.sessionId, entry.viewer)).catch(() => undefined);
   }
 
   // The renderer cannot see focus inside a native view, so the view's (and
-  // its popups') focus and blur are reported to it. A focus right around the
-  // agent's own Input.* commands is not a person's.
-  function forwardFocus(entry: any, wc: any) {
+  // its popups') focus and blur are reported to it. A focus that is not a
+  // person's (right around the agent's own Input.* commands, or the first
+  // focus of a popup the agent's click opened) is held back until the
+  // person's first input in that page.
+  function forwardFocus(entry: any, wc: any, agentOpened = false) {
+    let unreported = false;
+    let first = true;
     const report = (focused: boolean) => {
       if (entry.destroyed || !deps.notify) return;
-      if (focused && now() - entry.agentInputAt < AGENT_INPUT_QUIET_MS) return;
       try { deps.notify(BROWSER_VIEW_FOCUS_CHANNEL, { sessionId: entry.sessionId, focused }); } catch { /* window gone */ }
     };
-    wc.on('focus', () => report(true));
-    wc.on('blur', () => report(false));
+    const input = (_event: any, event: any) => {
+      if (!personInput(entry, event?.type)) return;
+      nativeInput(entry);
+      if (unreported) { unreported = false; report(true); }
+    };
+    wc.on('input-event', input);
+    wc.on('before-input-event', input);
+    wc.on('focus', () => {
+      const agents = (first && agentOpened) || now() - entry.agentInputAt < AGENT_INPUT_QUIET_MS;
+      first = false;
+      unreported = agents;
+      if (!agents) report(true);
+    });
+    wc.on('blur', () => { unreported = false; report(false); });
   }
 
   // The agent cursor is a small transparent view stacked above the page view
