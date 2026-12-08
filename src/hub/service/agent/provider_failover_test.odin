@@ -409,6 +409,95 @@ failover_restart_keeps_known_reset_scenario :: proc(t: ^testing.T, h: ^Start_Tes
 @(test)
 test_provider_failover_restart_keeps_known_quota_reset :: proc(t: ^testing.T) {failover_test_run(t, failover_restart_keeps_known_reset_scenario)}
 
+// REQ-AGYQ-9: a person picks a group entry to restart on. The pick is one-shot
+// (a later plain restart follows the strategy again), wins over a stated-reset
+// quota cooldown of its own entry only (other entries keep theirs), and a
+// fault on it fails over as usual. A pick that is not in the group, or that
+// names a different choice at that position, is refused before any launch; so
+// is a pick on a restart a person did not ask for.
+failover_preferred_entry_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_clock_offset = 0
+	f.groups.now = failover_test_clock
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "codex", model = f.codex[1], transport = "pty"},
+		{position = 2, provider = "pi", model = f.pi},
+	})
+	pick :: proc(position: int, provider, model: string) -> contracts.Restart_Instance_Input {
+		return {expected_run_count = -1, preferred_entry = contracts.Provider_Group_Entry{position = position, provider = provider, model = model}}
+	}
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.model, f.codex[0])
+	domain.agent_instance_destroy(&inst)
+
+	// A pick over the ordered first entry, then a plain restart: back to entry 0.
+	inst, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(2, "pi", f.pi))
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.provider, "pi")
+	domain.agent_instance_destroy(&inst)
+	inst, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.model, f.codex[0])
+	domain.agent_instance_destroy(&inst)
+
+	// Entries 0 and 1 hit quotas with stated resets two hours out: the
+	// instance fails over to pi.
+	two_hours :: i64(2 * 3600 * 1000)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit", two_hours, reset_known = true)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit", two_hours, reset_known = true)
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	domain.agent_instance_destroy(&row)
+
+	// Picking entry 1 runs it past its own cooldown and clears only that one.
+	inst, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(1, "codex", f.codex[1]))
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.provider, "codex")
+	testing.expect_value(t, inst.model, f.codex[1])
+	domain.agent_instance_destroy(&inst)
+	_, cooling := providergroup.health_cooling(&f.groups.health, "brg", "codex", "codex", f.codex[1], failover_test_clock())
+	testing.expect(t, !cooling, "the picked entry's cooldown is cleared")
+	c0, cooling0 := providergroup.health_cooling(&f.groups.health, "brg", "codex", "codex", f.codex[0], failover_test_clock())
+	testing.expect(t, cooling0 && c0.reset_known, "entry 0 keeps its stated reset")
+
+	// The picked entry faults again: failover skips entry 0 (cooling) to pi.
+	failovers := failover_test_has_start(f, "provider_failover")
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "codex_usage_limit", two_hours, reset_known = true)
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), failovers + 1)
+	domain.agent_instance_destroy(&row)
+
+	// Refusals: nothing is launched for any of them, and no cooldown is
+	// cleared (entry 1 now holds a default-duration quota a plain user retry
+	// would drop).
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "pi_quota")
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	domain.agent_instance_destroy(&row)
+	commands := len(h.commands)
+	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(7, "codex", f.codex[0]))
+	testing.expect(t, !ok && err.code == .Conflict, "an unknown position is refused")
+	testing.expect_value(t, err.cause, "provider_group_entry_mismatch")
+	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(0, "codex", f.codex[1]))
+	testing.expect(t, !ok && err.cause == "provider_group_entry_mismatch", "a different model at that position is refused")
+	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(2, "codex", f.pi))
+	testing.expect(t, !ok && err.cause == "provider_group_entry_mismatch", "a different provider at that position is refused")
+	rollover := pick(0, "codex", f.codex[0])
+	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .Context_Rollover, rollover)
+	testing.expect(t, !ok && err.code == .Validation_Failed, "only a person's restart may pick")
+	testing.expect_value(t, len(h.commands), commands)
+	_, cooling = providergroup.health_cooling(&f.groups.health, "brg", "pi", "", f.pi, failover_test_clock())
+	testing.expect(t, cooling, "a refused pick clears nothing")
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	domain.agent_instance_destroy(&row)
+}
+
+@(test)
+test_provider_failover_preferred_entry_pick :: proc(t: ^testing.T) {failover_test_run(t, failover_preferred_entry_scenario)}
+
 @(test)
 test_status_report_fault :: proc(t: ^testing.T) {
 	fault, ok := status_report_fault(`{"code":"provider_unavailable","cause":"claude_usage_limit","fault_kind":"quota_exhausted","fault_scope":"profile","retry_after_ms":5000}`)

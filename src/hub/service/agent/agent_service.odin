@@ -1071,7 +1071,7 @@ stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Co
 // instance's own runtime. Self-restarts (context rollover) name the generation
 // they replace and require it to be live.
 restart_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, input: contracts.Restart_Instance_Input = {expected_run_count=-1}) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
- req := Start_Request{if_live=.Relaunch, reason=reason, require_live=input.expected_run_count >= 0 || auth.kind == .Instance_Token && auth.agent_instance_id == instance_id}
+ req := Start_Request{if_live=.Relaunch, reason=reason, require_live=input.expected_run_count >= 0 || auth.kind == .Instance_Token && auth.agent_instance_id == instance_id, preferred_entry=input.preferred_entry}
  expected_run_count := input.expected_run_count
  if expected_run_count >= 0 do req.expected_run_count = &expected_run_count
  inst, _, ok, err := start(service, auth, instance_id, req)

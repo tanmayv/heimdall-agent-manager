@@ -5,6 +5,9 @@
 // Security model:
 // - Views live in their own persistent partition, sandboxed, with no preload,
 //   no Node integration and no <webview>; they cannot reach the app's IPC.
+// - A page's window.open(url, name, features) gets a real child window in the
+//   same partition and sandbox (sign-in popups need window.opener), capped per
+//   view and closed with it; popups are never registered with the relay.
 // - Only these views' debuggers are registered with the relay. The Heimdall UI
 //   renderer is never attached, so it is not listed or attachable over CDP, and
 //   the app never opens an app-wide debugging port.
@@ -17,6 +20,11 @@ const { BrowserRelay, relayNavigationAllowed } = require('./browserRelay.cjs');
 const BROWSER_VIEW_PARTITION = 'persist:heimdall-browser';
 // Matches the bridge's per-bridge limit on shared-browser sessions.
 const MAX_BROWSER_VIEWS = 8;
+// Live popup windows per view, nested popups included.
+const MAX_POPUPS_PER_VIEW = 2;
+// A popup the handler allowed holds its slot until its window exists (or, if
+// the page never shows it, until this long has passed).
+const POPUP_RESERVATION_MS = 10000;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 // Schemes a view may request; everything else (file:, chrome:, devtools:, ...)
 // is cancelled in the partition's request filter.
@@ -76,10 +84,37 @@ function viewBounds(raw: any, zoomFactor = 1) {
   return { x: clamp(x), y: clamp(y), width: clamp(width), height: clamp(height) };
 }
 
-// The partition's user agent without the Electron and app tokens, so sites
-// treat the tab as the Chromium it is.
-function browserUserAgent(userAgent: string): string {
-  return String(userAgent || '').replace(/\s(?:Electron|Ninjy|heimdall)\/\S+/gi, '');
+function httpUrl(url: unknown): boolean {
+  try { const { protocol } = new URL(String(url)); return protocol === 'http:' || protocol === 'https:'; } catch { return false; }
+}
+
+// What a view (or one of its popups) does with window.open / a target link:
+// 'popup' opens a real child window, 'navigate' loads the URL in place,
+// 'deny' does nothing. Only http(s) is ever opened or loaded.
+function windowOpenDecision(details: any, livePopups: number): 'popup' | 'navigate' | 'deny' {
+  if (!httpUrl(details?.url)) return 'deny';
+  if (details?.disposition === 'new-window') return livePopups < MAX_POPUPS_PER_VIEW ? 'popup' : 'deny';
+  // foreground-tab / background-tab (a target link) and anything else: no tabs
+  // inside a tab, so the page follows the link itself.
+  return 'navigate';
+}
+
+// A popup is as locked down as its view: same partition, sandboxed, no preload,
+// no Node and no <webview>. Its opener is kept, so a sign-in popup can report
+// back to the page that opened it.
+function popupWindowOptions(parent: any) {
+  return {
+    parent,
+    webPreferences: {
+      partition: BROWSER_VIEW_PARTITION,
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      nodeIntegrationInWorker: false,
+      webviewTag: false,
+    },
+  };
 }
 
 // The agent cursor overlay page: the pointer glyph of the app's icon set and
@@ -155,7 +190,6 @@ function installBrowserViews(deps: BrowserViewDeps) {
   function browserSession() {
     if (partition) return partition;
     partition = deps.session.fromPartition(BROWSER_VIEW_PARTITION);
-    partition.setUserAgent(browserUserAgent(partition.getUserAgent()));
     partition.webRequest.onBeforeRequest((details: any, callback: (response: any) => void) => {
       callback({ cancel: !requestAllowed(details.url) });
     });
@@ -252,6 +286,7 @@ function installBrowserViews(deps: BrowserViewDeps) {
       sessionId, view: null, targetId: crypto.randomBytes(16).toString('hex').toUpperCase(),
       pending: true, destroyed: false, resetting: false, bounds: null, visible: false,
       bridgeId: '', viewer: '', cursor: null, overlay: null, shownClicks: 0, agentInputAt: 0, takeAt: 0,
+      popups: new Set<any>(), popupReservations: [] as any[],
     };
     views.set(sessionId, entry);
     entry.ready = open(entry, win, target as string).then((result: any) => {
@@ -274,12 +309,7 @@ function installBrowserViews(deps: BrowserViewDeps) {
     const view = new deps.WebContentsView({ webPreferences: browserViewWebPreferences() });
     entry.view = view;
     const wc = view.webContents;
-    // Popups open in the same tab (when the scheme is allowed); no new windows.
-    wc.setWindowOpenHandler(({ url: popupUrl }: { url: string }) => {
-      if (relayNavigationAllowed(popupUrl)) void wc.loadURL(popupUrl).catch(() => undefined);
-      return { action: 'deny' };
-    });
-    wc.on('will-attach-webview', (event: any) => event.preventDefault());
+    guardWindowOpens(entry, wc);
     const changed = () => { if (!entry.destroyed) relay?.targetInfoChanged(entry.targetId); };
     wc.on('page-title-updated', changed);
     wc.on('did-navigate', changed);
@@ -312,6 +342,51 @@ function installBrowserViews(deps: BrowserViewDeps) {
     entry.registered = true;
     void wc.loadURL(target).catch(() => undefined);
     return { ok: true, sessionId: entry.sessionId, targetId: entry.targetId };
+  }
+
+  // window.open policy for a view and, recursively, for its popups, which all
+  // share the view's popup cap. Popups are tracked on the entry only: the
+  // relay never sees them, so agents still get one page per tab.
+  function guardWindowOpens(entry: any, wc: any) {
+    wc.setWindowOpenHandler((details: any) => {
+      const decision = entry.destroyed ? 'deny' : windowOpenDecision(details, livePopups(entry));
+      if (decision === 'navigate') void wc.loadURL(details.url).catch(() => undefined);
+      if (decision !== 'popup') return { action: 'deny' };
+      reservePopup(entry);
+      return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(boundWindow || deps.getWindow()) };
+    });
+    wc.on('did-create-window', (popup: any) => trackPopup(entry, popup));
+    wc.on('will-attach-webview', (event: any) => event.preventDefault());
+  }
+
+  function livePopups(entry: any): number {
+    return entry.popups.size + entry.popupReservations.length;
+  }
+
+  function reservePopup(entry: any) {
+    const reservation: any = {};
+    reservation.timer = setTimeout(() => releaseReservation(entry, reservation), POPUP_RESERVATION_MS);
+    reservation.timer.unref?.();
+    entry.popupReservations.push(reservation);
+  }
+
+  function releaseReservation(entry: any, reservation?: any) {
+    const index = reservation ? entry.popupReservations.indexOf(reservation) : 0;
+    if (index < 0 || index >= entry.popupReservations.length) return;
+    clearTimeout(entry.popupReservations[index].timer);
+    entry.popupReservations.splice(index, 1);
+  }
+
+  function trackPopup(entry: any, popup: any) {
+    releaseReservation(entry);
+    if (entry.destroyed || entry.torndown) { closePopup(popup); return; }
+    entry.popups.add(popup);
+    popup.on('closed', () => entry.popups.delete(popup));
+    guardWindowOpens(entry, popup.webContents);
+  }
+
+  function closePopup(popup: any) {
+    try { if (!popup.isDestroyed()) popup.destroy(); } catch { /* already gone */ }
   }
 
   // Bounds given while the view is still being created apply once it exists.
@@ -415,6 +490,10 @@ function installBrowserViews(deps: BrowserViewDeps) {
     const view = entry.view;
     if (!view || entry.torndown) return;
     entry.torndown = true;
+    while (entry.popupReservations.length) releaseReservation(entry);
+    const popups = [...entry.popups];
+    entry.popups.clear();
+    for (const popup of popups) closePopup(popup);
     const overlay = entry.overlay;
     entry.overlay = null;
     if (overlay) {
@@ -508,6 +587,6 @@ function installBrowserViews(deps: BrowserViewDeps) {
 }
 
 module.exports = {
-  installBrowserViews, browserViewWebPreferences, viewBounds, browserUserAgent, requestAllowed, viewUpdate,
-  BROWSER_VIEW_PARTITION, BROWSER_VIEW_CHANNELS, MAX_BROWSER_VIEWS,
+  installBrowserViews, browserViewWebPreferences, viewBounds, requestAllowed, viewUpdate, windowOpenDecision, popupWindowOptions,
+  BROWSER_VIEW_PARTITION, BROWSER_VIEW_CHANNELS, MAX_BROWSER_VIEWS, MAX_POPUPS_PER_VIEW,
 };

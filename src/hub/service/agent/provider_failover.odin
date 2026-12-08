@@ -199,17 +199,28 @@ Group_Launch :: struct {
 
 // launch_group_select runs Provider Group selection for the instance about to
 // start (next carries the requested provider/profile/model for an inline
-// group). Returns ok=false without error when the service has no Provider
-// Group wiring (tests and legacy embedders keep the plain launch path).
-launch_group_select :: proc(service: ^Agent_Service, next: domain.Agent_Instance, reason: Start_Reason, exclude: []contracts.Provider_Group_Entry) -> (launch: Group_Launch, ok: bool, err: domain.Domain_Error) {
+// group). preferred is a person's one-shot entry pick (REQ-AGYQ-9): only a
+// user Start/Restart may carry one; selection tries it first, past its own
+// cooldown, and refuses one that is not in the group. Returns ok=false without
+// error when the service has no Provider Group wiring (tests and legacy
+// embedders keep the plain launch path).
+launch_group_select :: proc(service: ^Agent_Service, next: domain.Agent_Instance, reason: Start_Reason, exclude: []contracts.Provider_Group_Entry, preferred: Maybe(contracts.Provider_Group_Entry) = nil) -> (launch: Group_Launch, ok: bool, err: domain.Domain_Error) {
+	if _, picked := preferred.?; picked && !start_reason_is_user_retry(reason) {
+		return {}, false, domain.domain_error(.Validation_Failed, "only a user start or restart can pick a provider group entry")
+	}
 	groups := service.provider_groups
 	if groups == nil do return {}, false, {}
 	owner := string(next.owner_user_id)
 	ref := instance_group_ref(next)
+	// A refused pick has no side effects: check it before the retry clear.
+	if pick, picked := preferred.?; picked {
+		if perr := providergroup.preferred_entry_check(groups, owner, ref, pick); perr.code != .None do return {}, true, perr
+	}
 	if start_reason_is_user_retry(reason) do provider_group_clear_ref_cooldowns(service, owner, next.bridge_id, ref)
 	req := providergroup.Select_Request {
 		owner = owner, agent_id = next.agent_id, bridge_id = next.bridge_id, ref = ref, exclude = exclude,
 		instance_override = domain.runtime_transport_override_normalize(next.runtime_transport_override),
+		preferred = preferred,
 	}
 	selection, serr := providergroup.select_for_bridge(groups, req)
 	if serr.code != .None do return {}, true, serr

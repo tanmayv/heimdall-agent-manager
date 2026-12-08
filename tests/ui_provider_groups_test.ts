@@ -375,3 +375,84 @@ test('Retry now clears the cooldown at the scope the Hub paused it (profile for 
   assert.equal(choice.providerGroupClearNote(2), '');
   assert.equal(choice.providerGroupClearNote(undefined), '');
 });
+
+// REQ-AGYQ-9: "Use this" on a group entry restarts the instance on it once.
+test('Use this: offered on entries that are not active and could launch', () => {
+  assert.equal(statusModule.providerGroupEntryPickable(true), false, 'never on the active entry');
+  assert.equal(statusModule.providerGroupEntryPickable(false), true);
+  assert.equal(statusModule.providerGroupEntryPickable(false, { position: 1, reason: 'cooling_down', cause: 'quota_exhausted' }), true, 'a pick overrides its cooldown');
+  assert.equal(statusModule.providerGroupEntryPickable(false, { position: 1, reason: 'acp_not_ready', cause: '' }), true);
+  for (const reason of ['not_launchable', 'no_model', 'transport_unavailable']) {
+    assert.equal(statusModule.providerGroupEntryPickable(false, { position: 1, reason, cause: '' }), false, `${reason}: nothing to run`);
+  }
+});
+
+test('restart body: empty without a pick, the entry (position, provider, profile, model) with one', async () => {
+  const { restartAgentInstanceBody } = await import('../src/ui/api/endpoints/agents.ts');
+  assert.deepEqual(restartAgentInstanceBody({ instanceId: 'inst' }), {});
+  assert.deepEqual(restartAgentInstanceBody({ instanceId: 'inst', preferredEntry: entry(2, 'claude', '', { provider_profile: 'claude-work', transport: 'acp' }) }),
+    { preferred_entry: { position: 2, provider: 'claude', provider_profile: 'claude-work', model: '' } });
+});
+
+test('Use this: rows render the action, confirm while a turn runs, and the restart carries the entry', async () => {
+  await withDom(async ({ doc, render }) => {
+    const { Provider } = await import('react-redux');
+    const { configureStore } = await import('@reduxjs/toolkit');
+    const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+    const agentsApi = await import('../src/ui/api/endpoints/agents.ts');
+    const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer },
+      enhancers: (g: any) => g({ autoBatch: false }),
+      middleware: (g: any) => g({ serializableCheck: false, immutableCheck: false }).concat(heimdallApi.middleware) });
+    const posts: { path: string; body: any }[] = [];
+    const previousFetch = globalThis.fetch;
+    const respond = (status: number, body: any) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify(body), json: async () => body, clone() { return respond(status, body); } }) as any;
+    globalThis.fetch = (async (input: any, init: any = {}) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (String(init.method || 'GET') === 'POST') {
+        posts.push({ path, body: init.body ? JSON.parse(init.body) : {} });
+        return respond(202, { data: { agent_instance_id: 'inst', runtime_status: 'launching' } });
+      }
+      return respond(200, { data: [] });
+    }) as any;
+    try {
+      const picks: any[] = [];
+      // The panel's handler: the real restart mutation with the picked entry.
+      const onUseEntry = (e: any) => { picks.push(e); void store.dispatch(agentsApi.agentsApi.endpoints.restartAgentInstance.initiate({ instanceId: 'inst', preferredEntry: e }) as any); };
+      const props = { group: group(), bridgeId: 'brg', skipPreview: true, touch: true, onUseEntry,
+        active: { provider: 'claude', provider_profile: '', model: 'opus', runtime_transport: 'acp' } };
+      const mount = (extra: Record<string, any> = {}) => render(React.createElement(Provider, { store, children: React.createElement(statusModule.ProviderGroupStatus, { ...props, ...extra }) }));
+
+      await mount();
+      assert.equal(q(doc, 'provider-group-entry-0-use'), null, 'the active entry has no Use this');
+      const use1 = q(doc, 'provider-group-entry-1-use');
+      assert.ok(use1 && q(doc, 'provider-group-entry-2-use'), 'every other entry offers it');
+      assert.equal(use1!.textContent, 'Use this');
+      assert.ok(use1!.querySelector('svg'), 'with an Icon glyph');
+      assert.match(use1!.className, /min-h-11/, 'touch sizing');
+      await act(async () => use1!.click());
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      assert.deepEqual(picks.map((p) => p.position), [1], 'no turn running: restarts at once');
+      assert.deepEqual(posts, [{ path: '/api/v1/agent-instances/inst/restart', body: { preferred_entry: { position: 1, provider: 'codex', provider_profile: '', model: '' } } }]);
+
+      // A turn is running: ask first; Cancel sends nothing, Restart sends the pick.
+      await mount({ confirmUseEntry: true });
+      await act(async () => q(doc, 'provider-group-entry-2-use')!.click());
+      assert.ok(q(doc, 'provider-group-use-confirm'), 'the confirmation opens');
+      assert.match(doc.body.textContent || '', /A turn is running/);
+      await act(async () => q(doc, 'provider-group-use-cancel')!.click());
+      assert.equal(picks.length, 1, 'cancel sends nothing');
+      await act(async () => q(doc, 'provider-group-entry-2-use')!.click());
+      await act(async () => q(doc, 'provider-group-use-confirm-button')!.click());
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      assert.deepEqual(picks.map((p) => p.position), [1, 2]);
+      assert.deepEqual(posts[1]?.body, { preferred_entry: { position: 2, provider: 'claude', provider_profile: 'claude-work', model: '' } });
+
+      // Without a handler (the Providers page) there is no action.
+      await render(React.createElement(Provider, { store, children: React.createElement(statusModule.ProviderGroupStatus, { ...props, onUseEntry: undefined }) }));
+      assert.equal(q(doc, 'provider-group-entry-1-use'), null);
+    } finally {
+      globalThis.fetch = previousFetch;
+    }
+  });
+});

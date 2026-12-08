@@ -694,8 +694,24 @@ the Browser tab are in "Desktop webview Browser tabs" below.
   count toward the limit of 8 views. A reload or new document in the app
   window closes them all. URLs must be http(s) or `about:blank`; the partition
   cancels `file:`, `chrome:` and other schemes, grants no permissions, cancels
-  page-started downloads (no save dialog), and its user agent drops the
-  Electron and app tokens. Popups load in the same view.
+  page-started downloads (no save dialog). These partition rules cover a
+  view's popups too.
+- **User agent.** The partition keeps Electron's native user agent and
+  sends no extra request headers. Sign-in pages such as Google's accept it;
+  they refused a tab that rewrote it (Electron and app tokens removed, version
+  reduced) even with `Sec-CH-UA*` client hints added. The relay's
+  `json/version` and `Browser.getVersion` report the partition's user agent.
+- **Popups.** `window.open` (disposition `new-window`) of an http(s) URL opens
+  a real child window of the app window, in the same partition, sandboxed,
+  with context isolation, no preload, no Node integration and no `<webview>`.
+  `window.opener` is kept, so popup sign-in (OAuth) can report back to the
+  page. A view has at most 2 live popups, nested ones included; further opens
+  are refused. A popup that closes itself frees its slot, and a view's popups
+  close with it (tab closed, app window closed or reloaded). Popups follow the
+  same rules for their own opens. Target links (`foreground-tab`,
+  `background-tab`) and other http(s) opens load in the same view or popup;
+  other schemes (including `about:blank`) are refused. Popups are never
+  registered with the relay: agents see one page per tab.
 - **IPC.** The channels (`heimdall-browser-view:create|set-bounds|destroy|relay|local-bridges|connect-bridge|attach|update`)
   are registered through `bridgeHandler`, so only the main window's own
   document on the trusted UI origin can call them.
@@ -964,7 +980,10 @@ Desktop webview relay: `tests/ui_browser_relay_test.ts` (node, fake targets and
 a fake Electron): loopback bind, token, Origin and Host checks, Target
 synthesis and filtering, the UI target never listed or attachable, child
 sessions, fragmented and large WebSocket messages, view preferences,
-validation, bounds and teardown; and the desktop-session parts: control-file
+validation, bounds and teardown, the native user agent with no header
+rewriting, every popup disposition, the popup cap
+with nested popups, popups closing with their view and never reaching the
+relay; and the desktop-session parts: control-file
 parsing and trust, the bridge link (register, bind, input, unregister, a
 JSONL round trip over a real socket), attach and refused binds, native input
 takes versus hovering and agent input, separate sessions, and the cursor

@@ -32,9 +32,13 @@ Start_Request :: struct {
 	guard_factory: ^iface.Unit_Of_Work_Factory,
 	// An explicit current-settings confirmation keeps the effective mode for
 	// this launch without rewriting the instance's configured override.
-	confirmed_transport: string,	// exclude: Provider Group entries a failover already tried in this cycle
+	confirmed_transport: string,
+	// exclude: Provider Group entries a failover already tried in this cycle
 	// (Start_Reason.Provider_Failover; provider_failover.odin).
 	exclude: []contracts.Provider_Group_Entry,
+	// preferred_entry: a person's one-shot pick of a group entry to launch on
+	// (REQ-AGYQ-9; user Start/Restart only). Never saved on the instance.
+	preferred_entry: Maybe(contracts.Provider_Group_Entry),
 }
 
 Start_Ticket :: struct {
@@ -175,7 +179,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	// valid, not cooling down, by the group's strategy. An inline group's one
 	// entry is the saved selection itself (kept as saved, alias included); a
 	// named group's chosen entry becomes the active provider/profile/model.
-	group_launch, grouped, group_err := launch_group_select(service, next, req.reason, req.exclude)
+	group_launch, grouped, group_err := launch_group_select(service, next, req.reason, req.exclude, req.preferred_entry)
 	if group_err.code != .None do return {}, group_err
 	if next.provider_group_id != "" {
 		if !grouped do return {}, providergroup.unavailable_error()
@@ -342,9 +346,9 @@ start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id
 // Manual start is a relaunch when a child already exists. The Bridge holds
 // its per-instance lock across closing the old child and spawning the new
 // one. Release the Hub lifecycle lock before waiting: start-success needs it.
-start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil, relaunch := true) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+start_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, reason: Start_Reason, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil, relaunch := true, preferred_entry: Maybe(contracts.Provider_Group_Entry) = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
-	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch if relaunch else .Refuse, reason = reason, guard = guard, guard_ctx = guard_ctx})
+	ticket, begin_err := start_begin(service, auth, instance_id, {if_live = .Relaunch if relaunch else .Refuse, reason = reason, guard = guard, guard_ctx = guard_ctx, preferred_entry = preferred_entry})
 	dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if begin_err.code != .None do return {}, false, begin_err
 	defer start_ticket_destroy(&ticket)
