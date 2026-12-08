@@ -8,8 +8,8 @@
  * No CSRF token is involved; the session rides on the authentik_session cookie, which is why
  * this page must be served from the same origin as Authentik.
  *
- * Uses qrMatrix (qr.js), flowRedirectTarget (flow-resume.js) and the source-button and
- * prompt-field helpers (flow-sources.js); index.html inlines each of those ahead of this file.
+ * Uses qrMatrix (qr.js), the redirect and landing helpers (flow-resume.js) and the source-button
+ * and prompt-field helpers (flow-sources.js); index.html inlines each of those ahead of this file.
  */
 
 // ---- Element helpers ---------------------------------------------------------
@@ -39,8 +39,10 @@ const SLUG = params.get('flow') || document.body.dataset.flow || 'default-authen
 // needs verbatim — it carries `?next=` for forward-auth and `?itoken=` for invites.
 const passthrough = new URLSearchParams(location.search);
 passthrough.delete('flow');
+// The executor also gets the landing `next` when there is none (flow-resume.js
+// `executorQuery`), so a sign-in no app started ends on the Ninjy home page.
 const EXECUTOR = `api/v3/flows/executor/${encodeURIComponent(SLUG)}/`
-  + `?query=${encodeURIComponent(passthrough.toString())}`;
+  + `?query=${encodeURIComponent(executorQuery(location.search))}`;
 
 /**
  * The stock Authentik UI for this flow — the escape hatch if we cannot render something.
@@ -48,7 +50,8 @@ const EXECUTOR = `api/v3/flows/executor/${encodeURIComponent(SLUG)}/`
  * `stock=1` is load-bearing: without it nginx redirects /if/flow/<slug>/ straight back here,
  * so the "use the standard page" link would bounce to this page instead of escaping to
  * Authentik. Our own `flow` marker is dropped too — left in, it would be re-prepended on
- * every bounce and the query string would grow a `flow=` per click.
+ * every bounce and the query string would grow a `flow=` per click. The landing `next` is NOT
+ * added: the stock page keeps Authentik's own ending (/if/user/ without a `next`).
  */
 const STOCK_URL = (() => {
   const q = new URLSearchParams(passthrough);
@@ -487,6 +490,9 @@ function render(challenge, view) {
 }
 
 (async function start() {
+  // The end of a sign-in no app started (LANDING_NEXT): leave for the Ninjy home page
+  // without touching the flow.
+  if (isLandingVisit(location.search)) { location.replace(LANDING_URL); return; }
   try {
     render(await getChallenge());
   } catch (err) {

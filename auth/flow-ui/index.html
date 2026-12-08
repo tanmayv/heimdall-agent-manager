@@ -532,17 +532,33 @@ function qrMatrix(text) {
   <script>
 // ---- Flow redirect decision (see flow-resume.js; tested by flow-resume.test.mjs) ----
 /*
- * Decides where the page goes when the flow ends on `xak-flow-redirect`.
+ * Decides where the page goes when the flow ends on `xak-flow-redirect`, and which `next` the
+ * page hands Authentik.
  *
- * Why: when user B signs in over user A's Authentik session (the add-account path), Django's
- * login() flushes the session, so the flow's saved `next` is lost and the flow ends on the
- * root redirect, which lands the user on Authentik's own /if/user/. We still have the original
+ * Why (add-account): when user B signs in over user A's Authentik session, Django's login()
+ * flushes the session, so the flow's saved `next` is lost and the flow ends on the root
+ * redirect, which lands the user on Authentik's own /if/user/. We still have the original
  * query in our own URL, so resume the OIDC authorize request from there — without
  * `prompt=login`, which would demand a second login.
+ *
+ * Why (landing): a sign-in that no app started (no `next`) must end on the Ninjy home page,
+ * not on /if/user/. Authentik picks that final page itself, from the `next` it saved in the
+ * session when the page first called the executor, and it does so in flows this page never
+ * sees: a GitHub/Google sign-in ends in the stock /if/flow/default-source-authentication/,
+ * whose default is "authentik_core:if-user" (core/sources/flow_manager.py `_prepare_flow`);
+ * a password login ends on "authentik_core:root-redirect" -> /if/user/. So when the page has
+ * no `next`, it gives Authentik LANDING_NEXT, a path on this origin that bounces to
+ * LANDING_URL. It must be relative: the executor refuses an absolute `next` at the end of a
+ * flow ("Invalid next URL").
  *
  * Pure so it is node-testable (flow-resume.test.mjs) and so the open-redirect rules live in
  * one place.
  */
+
+/** Where a sign-in no app started ends. A constant: never derived from any input. */
+const LANDING_URL = 'https://www.ninjy.ai/';
+/** The `next` this page gives Authentik when it has none. Loading it bounces to LANDING_URL. */
+const LANDING_NEXT = '/heimdall-login/?landing=1';
 
 const AUTHORIZE_PREFIX = '/application/o/authorize/';
 
@@ -567,6 +583,31 @@ function resumeAuthorizeUrl(next, origin) {
   return u.pathname + u.search;
 }
 
+function isLandingRedirect(to, origin) {
+  if (typeof to !== 'string' || /[\\\u0000-\u001f\u007f]/.test(to)) return false;
+  let u;
+  try { u = new URL(to, origin); } catch { return false; }
+  return u.origin === origin && u.pathname === '/heimdall-login/' && u.searchParams.has('landing');
+}
+
+/**
+ * The query string for the flow executor: the page's own query minus its `flow` marker, which
+ * Authentik needs verbatim (`next` for forward-auth and OIDC, `itoken` for invites), plus
+ * LANDING_NEXT when there is no `next`.
+ * @param {string} search  location.search of the login page
+ */
+function executorQuery(search) {
+  const q = new URLSearchParams(search);
+  q.delete('flow');
+  if (!q.get('next')) q.set('next', LANDING_NEXT);
+  return q.toString();
+}
+
+/** True when this page load is the LANDING_NEXT bounce rather than a sign-in. */
+function isLandingVisit(search) {
+  return new URLSearchParams(search).has('landing');
+}
+
 /**
  * @param {string|undefined} to        challenge.to from xak-flow-redirect
  * @param {string} search              location.search of the login page
@@ -574,10 +615,15 @@ function resumeAuthorizeUrl(next, origin) {
  * @returns {string} URL to navigate to
  */
 function flowRedirectTarget(to, search, origin) {
+  if (isLandingRedirect(to, origin)) return LANDING_URL;
   const fallback = to || '/';
   if (!isRootRedirect(to, origin)) return fallback;
-  const resumed = resumeAuthorizeUrl(new URLSearchParams(search).get('next'), origin);
-  return resumed || fallback;
+  const next = new URLSearchParams(search).get('next');
+  const resumed = resumeAuthorizeUrl(next, origin);
+  if (resumed) return resumed;
+  // An app's own `next` (e.g. /if/admin/, /if/user/) is honoured as before; only a sign-in
+  // no app started trades the root redirect for the landing page.
+  return next ? fallback : LANDING_URL;
 }
 
   </script>
@@ -675,8 +721,8 @@ function initialChoice(field) {
  * No CSRF token is involved; the session rides on the authentik_session cookie, which is why
  * this page must be served from the same origin as Authentik.
  *
- * Uses qrMatrix (qr.js), flowRedirectTarget (flow-resume.js) and the source-button and
- * prompt-field helpers (flow-sources.js); index.html inlines each of those ahead of this file.
+ * Uses qrMatrix (qr.js), the redirect and landing helpers (flow-resume.js) and the source-button
+ * and prompt-field helpers (flow-sources.js); index.html inlines each of those ahead of this file.
  */
 
 // ---- Element helpers ---------------------------------------------------------
@@ -706,8 +752,10 @@ const SLUG = params.get('flow') || document.body.dataset.flow || 'default-authen
 // needs verbatim — it carries `?next=` for forward-auth and `?itoken=` for invites.
 const passthrough = new URLSearchParams(location.search);
 passthrough.delete('flow');
+// The executor also gets the landing `next` when there is none (flow-resume.js
+// `executorQuery`), so a sign-in no app started ends on the Ninjy home page.
 const EXECUTOR = `api/v3/flows/executor/${encodeURIComponent(SLUG)}/`
-  + `?query=${encodeURIComponent(passthrough.toString())}`;
+  + `?query=${encodeURIComponent(executorQuery(location.search))}`;
 
 /**
  * The stock Authentik UI for this flow — the escape hatch if we cannot render something.
@@ -715,7 +763,8 @@ const EXECUTOR = `api/v3/flows/executor/${encodeURIComponent(SLUG)}/`
  * `stock=1` is load-bearing: without it nginx redirects /if/flow/<slug>/ straight back here,
  * so the "use the standard page" link would bounce to this page instead of escaping to
  * Authentik. Our own `flow` marker is dropped too — left in, it would be re-prepended on
- * every bounce and the query string would grow a `flow=` per click.
+ * every bounce and the query string would grow a `flow=` per click. The landing `next` is NOT
+ * added: the stock page keeps Authentik's own ending (/if/user/ without a `next`).
  */
 const STOCK_URL = (() => {
   const q = new URLSearchParams(passthrough);
@@ -1154,6 +1203,9 @@ function render(challenge, view) {
 }
 
 (async function start() {
+  // The end of a sign-in no app started (LANDING_NEXT): leave for the Ninjy home page
+  // without touching the flow.
+  if (isLandingVisit(location.search)) { location.replace(LANDING_URL); return; }
   try {
     render(await getChallenge());
   } catch (err) {

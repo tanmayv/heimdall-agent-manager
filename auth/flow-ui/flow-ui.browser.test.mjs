@@ -6,7 +6,8 @@
  *
  * Run: node --test flow-ui.browser.test.mjs
  * Needs a Chromium on PATH (chromium, chromium-browser, google-chrome) or in $CHROMIUM; the
- * tests are skipped without one. No network: every host except 127.0.0.1 is unresolvable.
+ * tests are skipped without one. No network: every host except 127.0.0.1 is unresolvable, and
+ * requests to the landing page (https://www.ninjy.ai/) are answered by CDP Fetch interception.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,6 +23,8 @@ const skip = CHROME ? false : 'no Chromium found (set $CHROMIUM)';
 
 const PAGE = readFileSync(new URL('./index.html', import.meta.url));
 const INVITE = 'brolabs-invite-enrollment';
+const LANDING = 'https://www.ninjy.ai/';
+const LANDING_QUERY = `next=${encodeURIComponent('/heimdall-login/?landing=1')}`;
 const LOGIN = 'default-authentication-flow';
 
 // ---- Challenge fixtures (shapes from authentik/stages/*/stage.py at 2025.12.4) ---------------
@@ -125,6 +128,15 @@ test.before(async () => {
   await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
+    if (msg.method === 'Fetch.requestPaused') {
+      // The landing page lives on another origin: answer it here, marked like the mock pages.
+      log.push({ method: msg.params.request.method, path: msg.params.request.url, search: '', query: null, body: null });
+      const html = `<title>landed</title><p id="landed">${msg.params.request.url}</p>`;
+      send('Fetch.fulfillRequest', { requestId: msg.params.requestId, responseCode: 200,
+        responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+        body: Buffer.from(html).toString('base64') }, msg.sessionId);
+      return;
+    }
     const p = msg.id && pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
@@ -134,6 +146,7 @@ test.before(async () => {
   ({ sessionId: session } = await send('Target.attachToTarget', { targetId, flatten: true }, null));
   await send('Page.enable');
   await send('Runtime.enable');
+  await send('Fetch.enable', { patterns: [{ urlPattern: `${LANDING}*` }] });
 });
 
 test.after(async () => {
@@ -176,6 +189,43 @@ test('login: password path unchanged (identification -> password -> redirect)', 
     { component: 'ak-stage-password', password: 's3cret' },
   ]);
   assert.ok(executorCalls().every((e) => e.path === `/heimdall-login/api/v3/flows/executor/${LOGIN}/`));
+  // No app `next` on the page: Authentik is given the landing next instead.
+  assert.ok(executorCalls().every((e) => e.query === LANDING_QUERY), JSON.stringify(executorCalls().map((e) => e.query)));
+});
+
+test('login: an app next reaches the executor verbatim, no landing next added', { skip }, async () => {
+  script = () => identification(SOURCES);
+  await open('?next=%2Fapplication%2Fo%2Fauthorize%2F%3Fclient_id%3Dabc');
+  assert.deepEqual(executorCalls().map((e) => e.query), ['next=%2Fapplication%2Fo%2Fauthorize%2F%3Fclient_id%3Dabc']);
+});
+
+test('login without next: the flow ending on the landing next goes to the Ninjy home page', { skip }, async () => {
+  script = (_slug, method) => (method === 'GET' ? identification(SOURCES) : redirect('/heimdall-login/?landing=1'));
+  await open('');
+  await evaluate(`document.querySelector('#uid').value = 'alice'; document.querySelector('#card form').requestSubmit()`);
+  await landedOn(LANDING);
+});
+
+test('login without next: a root redirect (session lost its next) also lands on the Ninjy home page', { skip }, async () => {
+  script = (_slug, method) => (method === 'GET' ? identification(SOURCES) : redirect('/if/user/'));
+  await open('');
+  await evaluate(`document.querySelector('#uid').value = 'alice'; document.querySelector('#card form').requestSubmit()`);
+  await landedOn(LANDING);
+});
+
+test('login with an app next of /if/admin/: the root redirect is still followed', { skip }, async () => {
+  script = (_slug, method) => (method === 'GET' ? identification(SOURCES) : redirect('/if/admin/'));
+  await open('?next=%2Fif%2Fadmin%2F');
+  await evaluate(`document.querySelector('#uid').value = 'alice'; document.querySelector('#card form').requestSubmit()`);
+  await landedOn('/if/admin/');
+});
+
+test('landing bounce: /heimdall-login/?landing=1 (where a GitHub/Google sign-in ends) goes home without calling the executor', { skip }, async () => {
+  script = () => identification(SOURCES);
+  log.length = 0;
+  await send('Page.navigate', { url: `${origin}/heimdall-login/?landing=1` });
+  await landedOn(LANDING);
+  assert.deepEqual(executorCalls(), []);
 });
 
 test('login: sources the page cannot drive get a stock-page link, never a button', { skip }, async () => {
@@ -210,7 +260,8 @@ test('invite: choosing GitHub follows the redirect stage to the provider; itoken
   assert.deepEqual(calls[1].body, { component: 'ak-stage-prompt', brolabs_signup_method: 'github' });
   for (const e of calls) {
     assert.equal(e.path, `/heimdall-login/api/v3/flows/executor/${INVITE}/`);
-    assert.equal(e.query, 'itoken=tok123');
+    // itoken verbatim; the landing next rides along so the provider round trip ends at home.
+    assert.equal(e.query, `itoken=tok123&${LANDING_QUERY}`);
   }
 });
 
