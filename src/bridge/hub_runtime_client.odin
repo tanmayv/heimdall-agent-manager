@@ -2184,8 +2184,10 @@ bridge_runtime_apply_update :: proc(
 	drain_timeout_seconds: int,
 	allow_downgrade: bool = false,
 ) -> (bool, string) {
-	if strings.trim_space(download_url) == "" {
-		return false, "missing download_url"
+	// The Hub's location and digest are hints, but a local path, a file:// URL
+	// or a missing digest is refused before anything is drained or fetched.
+	if refusal := bridge_update_source_refusal(download_url, sha256); refusal != "" {
+		return false, refusal
 	}
 	// `ham-bridge update` is chosen by the version being installed; the Hub always
 	// resolves one, so an empty value is refused before any download.
@@ -2213,7 +2215,6 @@ bridge_runtime_apply_update :: proc(
 	if strings.trim_space(data_dir) == "" {
 		data_dir = bridge_os_default_data_dir()
 	}
-	updates_dir := fmt.tprintf("%s/updates", data_dir)
 	stage_dir := fmt.tprintf("%s/updates/stage", data_dir)
 	_ = os.remove_all(stage_dir)
 	if bridge_make_directory_all(stage_dir) != nil {
@@ -2221,115 +2222,12 @@ bridge_runtime_apply_update :: proc(
 		return false, fmt.tprintf("cannot create staging directory %s", stage_dir)
 	}
 
-	// 3. Download the release artifact. Each milestone is persisted by the Hub
-	// before the next destructive phase begins, so the UI can show live progress.
-	_ = bridge_update_send_progress(conn, command_id, "downloading", 20, "Downloading update tarball...")
-
-	tarball_path := fmt.tprintf("%s/bundle.tar.gz", stage_dir)
-
-	// Stream tarball from download_url (absolute, or hub-relative: see bridge_update_download).
-
-	if strings.has_prefix(download_url, "file://") || (os.exists(download_url) && !strings.has_prefix(download_url, "http://") && !strings.has_prefix(download_url, "https://")) {
-		local_src := download_url
-		if strings.has_prefix(local_src, "file://") {
-			local_src = local_src[7:]
-		}
-		if !bridge_update_copy_file(local_src, tarball_path) {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_download_failed, blog_sym(.stage, .download), blog_sym(.reason, .transport))
-			return false, fmt.tprintf("failed to copy local bundle from %s", local_src)
-		}
-	} else {
-		dl_ok, dl_error := bridge_update_download(download_url, tarball_path)
-		if !dl_ok {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_download_failed, blog_sym(.stage, .download))
-			return false, dl_error
-		}
-	}
-	_ = bridge_update_send_progress(conn, command_id, "downloaded", 40, "Update tarball downloaded.")
-
-	// 4. Verify SHA-256 hash before extraction
-	_ = bridge_update_send_progress(conn, command_id, "verifying", 45, "Verifying update tarball checksum...")
-	tarball_bytes, rerr := os.read_entire_file(tarball_path, context.allocator)
-	if rerr != nil {
+	// 3-6. Download, verify the signed release manifest, extract and preflight.
+	target, _ := bridge_release_target()
+	bridge_binary, staged, stage_detail := bridge_update_stage(conn, command_id, target, target_version, download_url, sha256, stage_dir)
+	if !staged {
 		_ = os.remove_all(stage_dir)
-		blog_error(.update_download_failed, blog_sym(.stage, .verify))
-		return false, "failed to read downloaded tarball"
-	}
-	defer delete(tarball_bytes)
-
-	digest: [32]byte
-	hash.hash_bytes_to_buffer(.SHA256, tarball_bytes, digest[:])
-	hex_bytes := hex.encode(digest[:])
-	defer delete(hex_bytes)
-	actual_sha256 := strings.to_lower(string(hex_bytes), context.allocator)
-	defer delete(actual_sha256)
-
-	if strings.trim_space(sha256) != "" {
-		expected_sha256 := strings.trim_space(sha256)
-		if strings.has_prefix(expected_sha256, "sha256:") {
-			expected_sha256 = expected_sha256[7:]
-		}
-		if !strings.equal_fold(expected_sha256, actual_sha256) {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_apply_failed, blog_sym(.stage, .verify))
-			return false, fmt.tprintf("SHA-256 mismatch for bundle (expected %s, got %s)", expected_sha256, actual_sha256)
-		}
-	}
-	_ = bridge_update_send_progress(conn, command_id, "verified", 55, "Update tarball checksum verified.")
-
-	// 5. Extract tarball.
-	_ = bridge_update_send_progress(conn, command_id, "extracting", 60, "Extracting update tarball...")
-	tar_argv := []string{"tar", "-xzf", tarball_path, "-C", stage_dir}
-	tar_out, tar_err, tar_ok, _ := bridge_process_run_capture(tar_argv, 30 * time.Second)
-	defer { delete(tar_out); delete(tar_err) }
-	if !tar_ok {
-		_ = os.remove_all(stage_dir)
-		blog_error(.update_apply_failed, blog_sym(.stage, .extract))
-		return false, "tarball extraction failed"
-	}
-
-	// 6. In-situ preflight check: locate ham-bridge and run `./stage/bin/ham-bridge --version`
-	_ = bridge_update_send_progress(conn, command_id, "preflight", 70, "Validating staged bridge binaries...")
-	stage_bin_dir := fmt.tprintf("%s/bin", stage_dir)
-	bridge_binary := fmt.tprintf("%s/ham-bridge%s", stage_bin_dir, BRIDGE_EXE_SUFFIX)
-	if !os.exists(bridge_binary) {
-		candidates := []string{
-			fmt.tprintf("%s/extract/bin/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-			fmt.tprintf("%s/heimdall-cloudtop/bin/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-			fmt.tprintf("%s/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-		}
-		found := false
-		for c in candidates {
-			if os.exists(c) {
-				_ = bridge_make_directory_all(stage_bin_dir)
-				if bridge_update_copy_file(c, bridge_binary) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_apply_failed, blog_sym(.stage, .preflight), blog_sym(.reason, .missing_binary))
-			return false, "ham-bridge executable not found in staged bundle"
-		}
-	}
-
-	_ = os.chmod(bridge_binary, os.Permissions{.Read_User, .Write_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
-	pf_argv := []string{bridge_binary, "--version"}
-	pf_out, pf_err, pf_ok, _ := bridge_process_run_capture(pf_argv, 5 * time.Second)
-	defer { delete(pf_out); delete(pf_err) }
-	if !pf_ok {
-		_ = os.remove_all(stage_dir)
-		blog_error(.update_apply_failed, blog_sym(.stage, .preflight), blog_sym(.reason, .not_executable))
-		return false, fmt.tprintf("preflight execution check failed (%s --version)", bridge_binary)
-	}
-
-	if !bridge_update_staged_version_matches(pf_out, target_version) {
-		_ = os.remove_all(stage_dir)
-		return false, fmt.tprintf("staged bridge version does not match requested %s", target_version)
+		return false, stage_detail
 	}
 	_ = bridge_update_send_progress(conn, command_id, "staged", 78, "Update bundle staged and validated.")
 
