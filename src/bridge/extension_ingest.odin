@@ -257,7 +257,7 @@ bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_
 			has_output_tokens_total = u.has_output_total, context_window = window, has_context_window = window > 0,
 			model = strings.clone(u.observed_model, context.temp_allocator),
 			source = strings.clone(u.context_source, context.temp_allocator),
-			consumption = u.ledger.totals, has_consumption = u.ledger_ready}, true
+			consumption = u.ledger.totals, has_consumption = u.ledger_ready && usage_ledger_has_usage(u.ledger)}, true
 	}
 	return {}, false
 }

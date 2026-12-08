@@ -104,8 +104,14 @@ ACP_Runtime :: struct {
     // "" = unknown; it prices consumption. usage_cost_reported: the session
     // reported its own USD cost, so its per-prompt usage is no longer
     // estimated on top (a reported cost wins, REQ-USE-6).
+    // usage_resume_pending: this session was resumed (thread/resume or
+    // session/load) and its stream is marked in the ledger only with its
+    // first consumption sample, so a runtime that never reports consumption
+    // never gets a ledger. All three are per process: a bridge restart
+    // forgets them (the first prompt after a restart can then be estimated
+    // until the session reports cost again).
     usage_model: string,
-    usage_cost_reported: bool,
+    usage_cost_reported, usage_resume_pending: bool,
 }
 
 // The ownership mutex quiesces external producers before closing a client.
@@ -410,17 +416,23 @@ acp_runtime_usage_emit :: proc(r: ^ACP_Runtime, samples: []contracts.Usage_Sampl
         bridge_ext_usage_observe(r.instance, ev, now)
     }
     if len(consumption) == 0 || !bridge_runtime_context_accepts(r.instance, .Protocol) do return
+    if r.usage_resume_pending {
+        r.usage_resume_pending = false
+        bridge_ext_usage_mark_resume(r.instance, r.session)
+    }
     bridge_ext_usage_samples_observe(r.instance, r.provider, consumption[:], now)
 }
 
-// acp_runtime_usage_resume marks this session's usage stream as resumed
-// before a thread/resume or session/load: the first running total after it
-// only sets the ledger's baseline, so history the agent already reported is
-// not counted twice. A stream the ledger already follows (an in-process
+// acp_runtime_usage_resume notes, before a thread/resume or session/load,
+// that this session's usage stream is resumed. acp_runtime_usage_emit marks
+// it in the ledger with the session's first consumption sample, which then
+// only sets the baseline, so history the agent already reported is not
+// counted twice. A stream the ledger already follows (an in-process
 // reconnect, or a ledger reloaded after a bridge restart) is unaffected.
+// Marking is deferred so a resume alone never creates a ledger: a runtime
+// without consumption keeps omitting it.
 acp_runtime_usage_resume :: proc(r: ^ACP_Runtime) {
-    if r.session == "" do return
-    bridge_ext_usage_mark_resume(r.instance, r.session)
+    r.usage_resume_pending = r.session != ""
 }
 
 acp_runtime_inbound :: proc(data: rawptr, id, method, params: string) -> bool {

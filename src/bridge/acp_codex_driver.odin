@@ -428,7 +428,10 @@ acp_codex_result :: proc(data: rawptr,result: ACP_RPC_Result) {
         id := acp_event_string(thread_obj,"id")
         if id=="" || len(id)>1024 || (r.recovering && id!=r.session) { acp_runtime_error(r,"acp_protocol_error"); return }
         acp_runtime_replace(&r.session,id)
-        if model := acp_event_string(obj,"model");model!="" && len(model)<=256 do acp_runtime_replace(&r.usage_model,model)
+        // The model this thread runs on; a thread that names none is unpriced
+        // rather than priced as an earlier thread's model.
+        model := acp_event_string(obj,"model")
+        acp_runtime_replace(&r.usage_model,model if len(model)<=256 else "")
         acp_codex(r).resume_attempts=0
         acp_codex_ready(r)
     case "thread/unarchive": acp_codex_thread(r)

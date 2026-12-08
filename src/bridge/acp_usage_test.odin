@@ -25,8 +25,8 @@ usage_test_snapshot :: proc(instance: string) -> (s: Usage_Test_Snapshot) {
     return
 }
 
-usage_test_open :: proc(f: ^T4_Runtime_Test, instance: string) {
-    t4_runtime_open(f, instance, "/unused/bootstrap")
+usage_test_open :: proc(f: ^T4_Runtime_Test, instance: string, provider: string = "claude") {
+    t4_runtime_open(f, instance, "/unused/bootstrap", provider)
     acp_rpc_close(f.r.client); acp_test_delete(&f.f); f.f = {}
     sync.atomic_store(&f.f.clock, 1000000)
     f.r.client, _ = acp_rpc_open({data = &f.f, instance = f.r.instance, launch_epoch = f.r.epoch,
@@ -352,6 +352,62 @@ acp_usage_reported_cost_counts_deltas_and_wins :: proc(t: ^testing.T) {
     testing.expect_value(t, l.cost_micros, i64(500000))
     testing.expect(t, l.cost_estimate_micros > 0, "the prompt was priced, but its estimate does not count")
     testing.expect_value(t, l.source, Usage_Cost_Source.Reported)
+}
+
+usage_test_load :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> bool {
+    f := cast(^T4_Runtime_Test)data
+    f.r.recovering = true
+    acp_driver_acp_open_session(f.r)
+    return true
+}
+
+// Review finding: a session/load alone must not create a usage ledger. An
+// agent that reports no consumption (Antigravity, or one without cost or
+// prompt usage) keeps omitting consumption after a recovery; one that
+// reports cost has its first cost after the load taken as the baseline.
+@(test)
+acp_usage_resume_without_consumption_creates_no_ledger :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    old := bridge_local_token_records; bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, allocator = runtime.heap_allocator())
+    defer { delete(bridge_local_token_records); bridge_local_token_records = old }
+    saved_dir, scratch := usage_test_scratch_begin("acp-load"); defer usage_test_scratch_end(saved_dir, scratch)
+    Case :: struct { instance, provider, update: string, consumption: bool }
+    for c in ([]Case{
+        {"inst_acp_usage_load_agy", "antigravity", `{"sessionUpdate":"usage_update","used":5000,"size":200000,"cost":{"amount":0.3,"currency":"USD"}}`, false},
+        {"inst_acp_usage_load_plain", "claude", `{"sessionUpdate":"usage_update","used":5000,"size":200000}`, false},
+        {"inst_acp_usage_load_cost", "claude", `{"sessionUpdate":"usage_update","used":5000,"size":200000,"cost":{"amount":0.3,"currency":"USD"}}`, true},
+    }) {
+        f: T4_Runtime_Test; usage_test_open(&f, c.instance, c.provider)
+        sync.mutex_lock(&bridge_runtime_mutex)
+        for &inst in bridge_runtime_instances do if inst.agent_instance_id == c.instance do inst.runtime_transport = acp_agent_runtime.transport
+        sync.mutex_unlock(&bridge_runtime_mutex)
+        cmd := ACP_RPC_Command{kind = .Runtime, runtime_work = usage_test_load, runtime_data = &f}
+        acp_rpc_call(f.r.client, &cmd)
+        testing.expectf(t, f.r.d.replay_only && f.r.d.phase == "load" && f.r.usage_resume_pending, "%s: session/load sent", c.provider)
+        // History replayed by the load is dropped; then the live session reports.
+        codex_test_frame(t, &f, 1, strings.concatenate({`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":`, c.update, `}}`}, context.temp_allocator))
+        cmd = {kind = .Runtime, a = "off", runtime_work = usage_test_replay, runtime_data = &f}
+        acp_rpc_call(f.r.client, &cmd)
+        codex_test_frame(t, &f, 2, strings.concatenate({`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":`, c.update, `}}`}, context.temp_allocator))
+        u, ok := bridge_ext_usage_snapshot(c.instance)
+        testing.expectf(t, ok && u.context_tokens == 5000, "%s: context still reported", c.provider)
+        status := bridge_ext_status_json(c.instance)
+        sync.mutex_lock(&bridge_ext_mutex)
+        ready := false
+        for e in bridge_ext_states do if e.agent_instance_id == c.instance do ready = e.token_usage.ledger_ready
+        sync.mutex_unlock(&bridge_ext_mutex)
+        if c.consumption {
+            // The first cost after the load is the session's earlier cost: baseline only.
+            l := usage_test_ledger(c.instance)
+            testing.expect(t, ready && l.cost_micros == 0 && !f.r.usage_resume_pending)
+            codex_test_frame(t, &f, 3, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":6000,"cost":{"amount":0.35,"currency":"USD"}}}}`)
+            testing.expect_value(t, usage_test_ledger(c.instance).cost_micros, i64(50000))
+        } else {
+            testing.expectf(t, !ready && !u.has_consumption && !strings.contains(status, `"consumption"`), "%s: no ledger, consumption omitted: %s", c.provider, status)
+        }
+        delete(status)
+        usage_test_close(&f, c.instance)
+    }
 }
 
 // R7: Claude ACP compacts natively with a /compact prompt turn

@@ -158,6 +158,8 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
             session, _ := obj["sessionId"].(json.String)
             if session == "" { acp_runtime_error(r, "acp_protocol_error"); return }
             acp_runtime_replace(&r.session, string(session))
+            // A new session has not reported a cost yet.
+            r.usage_cost_reported = false; r.usage_resume_pending = false
         }
         r.d.replay_only = false
         acp_runtime_replace(&r.d.config_json, result.result_json)
