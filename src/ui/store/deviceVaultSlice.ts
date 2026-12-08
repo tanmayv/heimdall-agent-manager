@@ -62,6 +62,11 @@ export interface DeviceVaultState {
   reset: DeviceVaultReset | null;
   /** Pending devices of the account (for the approval toast / attention entry). */
   pendingDevices: PendingDeviceSummary[];
+  /**
+   * The verified directory holds at least one approved recovery key. Bridges cannot be
+   * added without one (the hub refuses with `recovery_key_required`). False until known.
+   */
+  hasRecoveryKey: boolean;
   /** Machine reason for `error` (e.g. 'chain_invalid', 'vault_missing', 'hub_unreachable'). */
   errorCode: string;
   errorMessage: string;
@@ -93,6 +98,7 @@ export const initialDeviceVaultState: DeviceVaultState = {
   staleHead: false,
   reset: null,
   pendingDevices: [],
+  hasRecoveryKey: false,
   errorCode: '',
   errorMessage: '',
   busy: false,
@@ -126,7 +132,7 @@ export const deviceVaultSlice = createSlice({
       state.deviceId = action.payload.deviceId;
       state.fingerprint = action.payload.fingerprint;
     },
-    deviceVaultDirectoryVerified(state, action: PayloadAction<{ accountFingerprint: string; currentEpoch: number; directoryVersion: number; headHash: string; staleHead: boolean; reset: DeviceVaultReset | null; pendingDevices: PendingDeviceSummary[] }>) {
+    deviceVaultDirectoryVerified(state, action: PayloadAction<{ accountFingerprint: string; currentEpoch: number; directoryVersion: number; headHash: string; staleHead: boolean; reset: DeviceVaultReset | null; pendingDevices: PendingDeviceSummary[]; hasRecoveryKey: boolean }>) {
       Object.assign(state, action.payload);
     },
     deviceVaultBusy(state, action: PayloadAction<boolean>) {

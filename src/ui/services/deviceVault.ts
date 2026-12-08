@@ -226,6 +226,7 @@ async function publishChain(c: Ctx, chain: VerifiedChain, dir: VaultDirectory): 
     staleHead: freshness.stale,
     reset: resetFrom(dir),
     pendingDevices: pendingFrom(chain),
+    hasRecoveryKey: trustedRecoveryKeys(chain).length > 0,
   }));
   // Hub retirement hints for trusted bridges: an approved device with its keyring
   // installed signs their real revoke (rate-limited, see scheduleHintRevocation).

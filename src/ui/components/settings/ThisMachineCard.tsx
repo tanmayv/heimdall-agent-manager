@@ -9,6 +9,7 @@ import { useThisMachineBridge } from '../../bridge/useThisMachineBridge';
 import BridgeOperationFeedback from '../bridge/BridgeOperationFeedback';
 import BridgeProfileInventory from './BridgeProfileInventory';
 import { IdentityStep, MachineSteps } from '../bridge/LocalBridgeFlow';
+import { RECOVERY_KEY_REQUIRED_MESSAGE, RecoveryKeyRequiredAlert, useHasRecoveryKey } from '../devices/RecoveryKeyRequired';
 import { setupRail } from '../setup/setupWizardModel';
 import BridgeOperationRail from '../bridge/BridgeOperationRail';
 import type { SetupStep } from '../setup/setupWizardModel';
@@ -30,6 +31,10 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
   const [hubDraft, setHubDraft] = useState('');
   const [error, setError] = useState('');
   const busy = Boolean(session.operation || status?.busy);
+  // REQ-RKB-3: no new bridge and no re-enroll (both need a bridge approval) until the
+  // account has a recovery key; the warning says why and links to where it is created.
+  const hasRecoveryKey = useHasRecoveryKey();
+  const showRecoveryKeyWarning = !hasRecoveryKey && (phase === 'absent' || (phase === 'present' && Boolean(status?.needs_reenrollment)));
   // Closing the presentation must not strand the app-lifetime operation/review.
   const resumableSetup = session.operation === 'setup' || hasBridgeIdentityReview()
     || (session.lastRun?.kind === 'setup' && Boolean(session.wizard.failedStep || session.wizard.cancelled));
@@ -43,6 +48,7 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
   const finish = () => { setFlow(false); setStep('detect'); onSetupComplete?.(); void refresh(); };
   const run = async (kind: 'update' | 'reenroll' | 'uninstall') => {
     if (phase !== 'present' || !config || !status || busy) return;
+    if (kind === 'reenroll' && !hasRecoveryKey) return;
     setError('');
     const matchedRow = detection.bridges.find((b: any) => String(b.bridge_id || b.id || '') === bridgeId);
     const failure = await runDesktopBridgeOperation(manager, kind,
@@ -75,10 +81,10 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:h-auto [&>button]:min-h-8">
           <Button variant="ghost" size="sm" data-debug-id="settings-this-machine-open-setup-btn" disabled={busy || (phase !== 'present' && phase !== 'absent')} onClick={() => { window.location.hash = buildRouteHash('/setup', ''); }}>Open setup wizard</Button>
           {!flow && resumableSetup ? <Button variant="primary" data-debug-id="settings-this-machine-resume-btn" onClick={() => setFlow(true)}>Resume setup</Button> : null}
-          {phase === 'absent' && !flow && !resumableSetup ? <Button variant="primary" data-debug-id="settings-this-machine-setup-btn" disabled={busy} onClick={() => { if (phase === 'absent' && !busy) window.location.hash = buildRouteHash('/setup', ''); }}>Install bridge on this machine</Button> : null}
+          {phase === 'absent' && !flow && !resumableSetup ? <Button variant="primary" data-debug-id="settings-this-machine-setup-btn" disabled={busy || !hasRecoveryKey} onClick={() => { if (phase === 'absent' && !busy && hasRecoveryKey) window.location.hash = buildRouteHash('/setup', ''); }}>Install bridge on this machine</Button> : null}
           {phase === 'present' ? <>
             <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-update-btn" disabled={busy} onClick={() => onUpdate ? onUpdate(bridgeId) : void run('update')}>Update</Button>
-            <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-reenroll-btn" disabled={busy} onClick={() => setConfirm('reenroll')}>Re-enroll</Button>
+            <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-reenroll-btn" disabled={busy || !hasRecoveryKey} title={hasRecoveryKey ? undefined : RECOVERY_KEY_REQUIRED_MESSAGE} onClick={() => setConfirm('reenroll')}>Re-enroll</Button>
             <Button variant="danger" size="sm" data-debug-id="settings-this-machine-uninstall-btn" disabled={busy} onClick={() => setConfirm('uninstall')}>Uninstall</Button>
             <Button variant="secondary" size="sm" data-debug-id="settings-this-machine-manage-btn" onClick={() => { setFlow(true); setStep('detect'); }}>Manage</Button>
           </> : null}
@@ -86,6 +92,7 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
           {phase === 'absent' && !busy && !flow ? <Button variant="ghost" size="sm" data-debug-id="settings-this-machine-hub-edit" onClick={() => { setHubDraft(config?.hubUrl || ''); setEditingHub(true); }}>Change Hub</Button> : null}
         </div>
       </div>
+      {showRecoveryKeyWarning ? <div className="mt-3"><RecoveryKeyRequiredAlert debugId="settings-this-machine-recovery-key-required" /></div> : null}
       {detection.error || error ? <div className="mt-3" data-debug-id="settings-this-machine-error"><Alert tone="danger">{error || detection.error}</Alert></div> : null}
       <BridgeOperationFeedback manager={manager} />
       {flow ? <div data-debug-id="settings-local-bridge-flow" className={"mt-6 grid min-w-0 gap-6 border-t border-subtle pt-6 " + (setupFlow ? "lg:grid-cols-[9rem_minmax(0,1fr)]" : "")}>
@@ -116,7 +123,7 @@ export default function ThisMachineCard({ manager, onBridgeId, onSetupComplete, 
         </ModalBody>
         <ModalFooter>
           <Button variant="secondary" data-debug-id="settings-this-machine-confirm-cancel" onClick={() => setConfirm('')}>Cancel</Button>
-          <Button variant={confirm === 'uninstall' ? 'danger' : 'primary'} data-debug-id="settings-this-machine-confirm-ok" onClick={() => { const kind = confirm; setConfirm(''); void run(kind); }}>{confirm === 'uninstall' ? 'Uninstall' : 'Re-enroll'}</Button>
+          <Button variant={confirm === 'uninstall' ? 'danger' : 'primary'} data-debug-id="settings-this-machine-confirm-ok" disabled={confirm === 'reenroll' && !hasRecoveryKey} onClick={() => { const kind = confirm; setConfirm(''); void run(kind); }}>{confirm === 'uninstall' ? 'Uninstall' : 'Re-enroll'}</Button>
         </ModalFooter>
       </Modal> : null}
     </section>

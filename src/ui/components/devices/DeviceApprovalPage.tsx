@@ -42,6 +42,7 @@ import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import ProviderSetupSurface from '../providers/ProviderSetupSurface';
 import { bridgeReconnectReady, reconnectSecondsLeft, reconnectStage, startReconnectWait } from '../providers/providerSummaryModel';
 import { approveBridgeEnrollment } from './bridgeApproval';
+import { RECOVERY_KEY_REQUIRED_MESSAGE, RecoveryKeyRequiredAlert, bridgeAddBlocked, isRecoveryKeyRequiredError, useHasRecoveryKey } from './RecoveryKeyRequired';
 // Re-exported: the cancellable wait lives in bridgeApproval.ts with the rest of the sequence.
 export { waitForEnrollingBridge } from './bridgeApproval';
 import {
@@ -96,8 +97,9 @@ type Phase =
   | { kind: 'done'; message: string }
   | { kind: 'failed'; message: string };
 
-function errText(err: unknown): string {
+export function errText(err: unknown): string {
   if (isPlanLimitError(err)) return planLimitMessage(planLimitDetails(err));
+  if (isRecoveryKeyRequiredError(err)) return RECOVERY_KEY_REQUIRED_MESSAGE;
   if (err instanceof ApiError && err.status === 409) return `The directory changed while approving (${err.message}). Type the code again.`;
   if (err instanceof ApiError && err.status === 404) return NO_MATCH_MESSAGE;
   return String((err as Error)?.message || err);
@@ -243,6 +245,8 @@ export default function DeviceApprovalPage() {
   const codeLocked = phase.kind === 'loading' || phase.kind === 'review' || phase.kind === 'working' || phase.kind === 'reconnecting' || phase.kind === 'providers';
   const [label, setLabel] = useState('');
   const [bridgeChoice, setBridgeChoice] = useState<BridgeChoice>({ mode: 'new', targetBridgeId: '' });
+  const hasRecoveryKey = useHasRecoveryKey();
+  const needsRecoveryKey = phase.kind === 'review' && bridgeAddBlocked(hasRecoveryKey, Boolean(phase.browser));
 
   useEffect(() => {
     if (phase.kind !== 'review' || phase.browser) return;
@@ -288,7 +292,7 @@ export default function DeviceApprovalPage() {
   }, [lookUp]);
 
   const approve = useCallback(async () => {
-    if (phase.kind !== 'review') return;
+    if (phase.kind !== 'review' || needsRecoveryKey) return;
     const identity = currentDeviceIdentity();
     const signed = deviceSignerContext();
     if (!identity || !signed) {
@@ -335,7 +339,7 @@ export default function DeviceApprovalPage() {
       if (isPlanLimitError(err)) setPlanError(planLimitDetails(err));
       setPhase({ kind: 'failed', message: errText(err) });
     }
-  }, [phase, label, effectiveBridgeChoice]);
+  }, [phase, label, effectiveBridgeChoice, needsRecoveryKey]);
 
   const cancelEnrollment = async () => {
     const wait = enrollmentWait.current;
@@ -435,8 +439,9 @@ export default function DeviceApprovalPage() {
             <label className="mb-1 block text-xs font-medium text-muted" htmlFor="device-approval-label">Name it (signed into the approval)</label>
             <Input id="device-approval-label" data-debug-id="device-approval-label-input" value={label} onChange={setLabel} className="mb-3" />
           </>) : null}
+          {needsRecoveryKey ? <div className="mb-3"><RecoveryKeyRequiredAlert debugId="device-approval-recovery-key-required" /></div> : null}
           <div className="flex flex-wrap gap-2">
-            <Button data-debug-id="device-approval-approve-btn" variant="primary" disabled={!phase.browser && atCapacity && !effectiveBridgeChoice.targetBridgeId} onClick={() => void approve()}>Approve</Button>
+            <Button data-debug-id="device-approval-approve-btn" variant="primary" disabled={needsRecoveryKey || (!phase.browser && atCapacity && !effectiveBridgeChoice.targetBridgeId)} onClick={() => void approve()}>Approve</Button>
             <Button data-debug-id="device-approval-deny-btn" variant="danger" onClick={() => void deny()}>Deny</Button>
           </div>
         </div>
