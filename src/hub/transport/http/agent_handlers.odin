@@ -3,6 +3,7 @@ package http
 import "core:fmt"
 import "core:encoding/json"
 import "core:strings"
+import "core:unicode/utf8"
 import "core:sync"
 import contracts "odin_test:contracts"
 import dbt "odin_test:hub/platform/dbtelemetry"
@@ -400,28 +401,40 @@ start_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // preferred_entry_from_body reads a Start/Restart body's optional
 // "preferred_entry" {position, provider, provider_profile, model}: a person's
-// one-shot pick of a Provider Group entry (REQ-AGYQ-9). Absent or null is no
-// pick; a malformed one is refused here. Whether it is in the instance's group
-// is the selection's check. Strings are temp.
+// one-shot pick of a Provider Group entry (REQ-AGYQ-9). An empty body, no key,
+// or null is no pick. A body that mentions preferred_entry must be exactly one
+// valid JSON object (UTF-8, nothing after it): otherwise it is refused rather
+// than silently restarting by the strategy. A pick string holding NUL is
+// refused. Whether it is in the instance's group is the selection's check.
+// Strings are temp.
 preferred_entry_from_body :: proc(body: string) -> (Maybe(contracts.Provider_Group_Entry), domain.Domain_Error) {
+	invalid :: proc() -> domain.Domain_Error {
+		return domain.domain_error(.Validation_Failed, "preferred_entry needs a position (0 or more) and a provider, in one JSON object")
+	}
 	if strings.trim_space(body) == "" do return nil, {}
-	root, parse_err := json.parse_string(body, parse_integers = true, allocator = context.temp_allocator)
-	if parse_err != nil do return nil, {}
+	// Other fields of these bodies are read leniently; only a pick is strict.
+	if !strings.contains(body, "preferred_entry") do return nil, {}
+	// A raw NUL is never valid JSON, and the tokenizer reads it as the end.
+	if !utf8.valid_string(body) || strings.index_byte(body, 0) >= 0 do return nil, invalid()
+	// Core's convenience parsers accept trailing bytes: parse exactly one value
+	// and require EOF after it. parse_value's error paths free through
+	// context.allocator, not the parser's.
+	context.allocator = context.temp_allocator
+	parser := json.make_parser_from_string(body, .JSON, true, context.temp_allocator)
+	root, parse_err := json.parse_value(&parser)
 	object, is_object := root.(json.Object)
-	if !is_object do return nil, {}
+	if parse_err != nil || !is_object || parser.curr_token.kind != .EOF do return nil, invalid()
 	raw, present := object["preferred_entry"]
 	if !present do return nil, {}
 	if _, is_null := raw.(json.Null); is_null do return nil, {}
-	invalid :: proc() -> domain.Domain_Error {
-		return domain.domain_error(.Validation_Failed, "preferred_entry needs a position (0 or more) and a provider")
-	}
 	pick, is_pick := raw.(json.Object)
 	if !is_pick do return nil, invalid()
 	position, has_position := pick["position"].(json.Integer)
 	provider, _ := pick["provider"].(json.String)
-	if !has_position || position < 0 || strings.trim_space(provider) == "" do return nil, invalid()
 	profile, _ := pick["provider_profile"].(json.String)
 	model, _ := pick["model"].(json.String)
+	if !has_position || position < 0 || strings.trim_space(provider) == "" do return nil, invalid()
+	for v in ([]string{provider, profile, model}) do if strings.contains_rune(v, 0) do return nil, invalid()
 	return contracts.Provider_Group_Entry{position = int(position), provider = provider, provider_profile = profile, model = model}, {}
 }
 

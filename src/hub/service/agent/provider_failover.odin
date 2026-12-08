@@ -212,6 +212,10 @@ launch_group_select :: proc(service: ^Agent_Service, next: domain.Agent_Instance
 	if groups == nil do return {}, false, {}
 	owner := string(next.owner_user_id)
 	ref := instance_group_ref(next)
+	// A refused pick has no side effects: check it before the retry clear.
+	if pick, picked := preferred.?; picked {
+		if perr := providergroup.preferred_entry_check(groups, owner, ref, pick); perr.code != .None do return {}, true, perr
+	}
 	if start_reason_is_user_retry(reason) do provider_group_clear_ref_cooldowns(service, owner, next.bridge_id, ref)
 	req := providergroup.Select_Request {
 		owner = owner, agent_id = next.agent_id, bridge_id = next.bridge_id, ref = ref, exclude = exclude,

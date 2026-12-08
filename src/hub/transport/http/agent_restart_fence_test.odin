@@ -49,7 +49,8 @@ test_restart_handler_preferred_entry_body :: proc(t: ^testing.T) {
 	context.allocator=virtual.arena_allocator(&arena)
 	context.temp_allocator=context.allocator
 
-	for body in ([]string{"", `{}`, `{"preferred_entry":null}`, `not json`}) {
+	// Bodies without a pick keep the handlers' lenient reading (other fields).
+	for body in ([]string{"", `{}`, `{"preferred_entry":null}`, `not json`, `{"reason":"user_restart"} trailing`}) {
 		pick, err := preferred_entry_from_body(body)
 		_, picked := pick.?
 		testing.expectf(t, !picked && err.code == .None, "%q is no pick", body)
@@ -58,7 +59,11 @@ test_restart_handler_preferred_entry_body :: proc(t: ^testing.T) {
 	entry, picked := pick.?
 	testing.expect(t, picked && err.code == .None, err.message)
 	testing.expect(t, entry.position == 2 && entry.provider == "codex" && entry.provider_profile == "codex-work" && entry.model == "gpt-6", "position, provider, profile and model are read")
-	for body in ([]string{`{"preferred_entry":{"provider":"codex"}}`, `{"preferred_entry":{"position":-1,"provider":"codex"}}`, `{"preferred_entry":{"position":1.5,"provider":"codex"}}`, `{"preferred_entry":{"position":0,"provider":" "}}`, `{"preferred_entry":"codex"}`}) {
+	for body in ([]string{`{"preferred_entry":{"provider":"codex"}}`, `{"preferred_entry":{"position":-1,"provider":"codex"}}`, `{"preferred_entry":{"position":1.5,"provider":"codex"}}`, `{"preferred_entry":{"position":0,"provider":" "}}`, `{"preferred_entry":"codex"}`,
+		`{"preferred_entry":{"position":1,"provider":"codex"}}garbage`, `{"preferred_entry":{"position":1,"provider":"codex"}} {}`,
+		`{"preferred_entry":{"position":1,"provider":"codex"}`, `{"preferred_entry":{"position":1,"provider":"co\u0000dex"}}`,
+		`{"preferred_entry":{"position":1,"provider":"codex","model":"m\u0000"}}`, "{\"preferred_entry\":{\"position\":1,\"provider\":\"codex\"}}\x00",
+		"{\"preferred_entry\":{\"position\":1,\"provider\":\"\xff\"}}", `[{"preferred_entry":{"position":1,"provider":"codex"}}]`}) {
 		_, perr := preferred_entry_from_body(body)
 		testing.expectf(t, perr.code == .Validation_Failed, "%s is refused", body)
 	}
@@ -79,8 +84,10 @@ test_restart_handler_preferred_entry_body :: proc(t: ^testing.T) {
 	agents := agent_service.new_agent_service(&repo,nil,nil,nil)
 	h := Agent_Handlers{auth=&auth,agents=&agents}
 	for handler in ([]proc(rawptr, Request) -> Response{restart_agent_instance_handler, start_agent_instance_handler}) {
-		response := handler(&h,{method="POST",path="/api/v1/agent-instances/inst/restart",headers=headers,body=`{"preferred_entry":{"position":-3,"provider":"codex"}}`,request_id="agyq9_pick"})
-		testing.expect_value(t,response.status,400)
-		testing.expect(t,strings.contains(response.body,"preferred_entry"),response.body)
+		for body in ([]string{`{"preferred_entry":{"position":-3,"provider":"codex"}}`, `{"preferred_entry":{"position":1,"provider":"codex"}`}) {
+			response := handler(&h,{method="POST",path="/api/v1/agent-instances/inst/restart",headers=headers,body=body,request_id="agyq9_pick"})
+			testing.expectf(t,response.status == 400,"%s -> %d %s",body,response.status,response.body)
+			testing.expect(t,strings.contains(response.body,"preferred_entry"),response.body)
+		}
 	}
 }

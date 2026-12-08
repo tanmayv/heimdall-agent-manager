@@ -469,7 +469,13 @@ failover_preferred_entry_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Fai
 	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), failovers + 1)
 	domain.agent_instance_destroy(&row)
 
-	// Refusals: nothing is launched for any of them.
+	// Refusals: nothing is launched for any of them, and no cooldown is
+	// cleared (entry 1 now holds a default-duration quota a plain user retry
+	// would drop).
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "pi_quota")
+	row = start_test_row(t, h)
+	testing.expect_value(t, row.provider, "pi")
+	domain.agent_instance_destroy(&row)
 	commands := len(h.commands)
 	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .User_Restart, pick(7, "codex", f.codex[0]))
 	testing.expect(t, !ok && err.code == .Conflict, "an unknown position is refused")
@@ -482,6 +488,8 @@ failover_preferred_entry_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Fai
 	_, ok, err = restart_instance(&h.service, start_test_auth(), "inst", .Context_Rollover, rollover)
 	testing.expect(t, !ok && err.code == .Validation_Failed, "only a person's restart may pick")
 	testing.expect_value(t, len(h.commands), commands)
+	_, cooling = providergroup.health_cooling(&f.groups.health, "brg", "pi", "", f.pi, failover_test_clock())
+	testing.expect(t, cooling, "a refused pick clears nothing")
 	row = start_test_row(t, h)
 	testing.expect_value(t, row.provider, "pi")
 	domain.agent_instance_destroy(&row)

@@ -424,6 +424,16 @@ preferred_entry_index :: proc(spec: contracts.Provider_Group_Spec, pick: contrac
 	return -1
 }
 
+// preferred_entry_check refuses a pick that is not in ref's group (the same
+// refusal select_for_bridge gives), so a caller can check before any side
+// effect such as a user retry's cooldown clear.
+preferred_entry_check :: proc(s: ^Service, owner: string, ref: contracts.Provider_Group_Ref, pick: contracts.Provider_Group_Entry) -> domain.Domain_Error {
+	spec, err := resolve_spec(s, owner, ref, context.temp_allocator)
+	if err.code != .None do return err
+	if preferred_entry_index(spec, pick) < 0 do return preferred_mismatch_error(pick)
+	return {}
+}
+
 @(private)
 preferred_mismatch_error :: proc(pick: contracts.Provider_Group_Entry) -> domain.Domain_Error {
 	e := domain.domain_error(.Conflict, "the picked entry is not in this provider group (it may have changed)",
