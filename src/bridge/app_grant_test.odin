@@ -39,7 +39,7 @@ fields :: proc(kind := APP_GRANT_OP_PUT, nonce := "") -> map[string]json.Value {
 @(private = "file")
 seal :: proc(t: ^testing.T, kr: ^vault.Vault_Keyring, m: map[string]json.Value) -> string {
 	bytes, err := json.marshal(m, allocator = context.temp_allocator)
-	token, ok := vault.seal(bytes, kr, context.temp_allocator)
+	token, ok := vault.seal_command(bytes, kr, context.temp_allocator)
 	testing.expect(t, err == nil && ok)
 	return token
 }

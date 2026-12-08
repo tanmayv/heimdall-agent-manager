@@ -424,6 +424,27 @@ export async function encryptVaultText(plaintext: string, keyring?: VaultKeyring
   }
 }
 
+/** AAD of a command token: "heimdall-vault-v2-cmd|<vault_id>|e<epoch>" (src/lib/vault/command.odin). */
+export function vaultCommandAad(vaultId: string, epoch: number): Uint8Array {
+  return new TextEncoder().encode(`heimdall-vault-v2-cmd|${vaultId}|e${epoch}`);
+}
+
+/**
+ * Seal a spec a bridge will EXECUTE (shell start, app grant/run/volume order,
+ * provider profile op, voice secret, sealed op) under the command label and the
+ * keyring's current epoch. It never opens as content, and content never opens as
+ * a command, so nothing sealed for display can be replayed as a command.
+ */
+export async function encryptVaultCommand(plaintext: string, keyring?: VaultKeyring | null): Promise<string> {
+  const kr = requireKeyring(keyring);
+  const bytes = new TextEncoder().encode(plaintext);
+  try {
+    return await sealVaultEnvelope(bytes, currentKey(kr), kr.vaultId, kr.currentEpoch, undefined, vaultCommandAad(kr.vaultId, kr.currentEpoch));
+  } finally {
+    bytes.fill(0);
+  }
+}
+
 /**
  * Byte form of encryptVaultText for binary content (html-bundle ZIPs): seals the bytes
  * exactly, without text encoding, so decryptVaultBytes returns them byte-identical.
@@ -495,7 +516,7 @@ export async function openFsWriteContent(token: string, bridgeId: string, root: 
 }
 
 /** Open a decoded payload for (`vaultId`, `epoch`) under `key`; throws when it does not authenticate. */
-export async function openVaultPayload(payload: Uint8Array, key: CryptoKey, vaultId: string, epoch: number): Promise<Uint8Array> {
+export async function openVaultPayload(payload: Uint8Array, key: CryptoKey, vaultId: string, epoch: number, aad?: Uint8Array): Promise<Uint8Array> {
   const nonce = payload.subarray(0, AES_GCM_NONCE_BYTES);
   const tag = payload.subarray(AES_GCM_NONCE_BYTES, MIN_ARMOR_PAYLOAD_BYTES);
   const ciphertext = payload.subarray(MIN_ARMOR_PAYLOAD_BYTES);
@@ -504,7 +525,7 @@ export async function openVaultPayload(payload: Uint8Array, key: CryptoKey, vaul
   combined.set(tag, ciphertext.length);
   try {
     return new Uint8Array(await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: nonce as unknown as BufferSource, additionalData: vaultEnvelopeAad(vaultId, epoch) as unknown as BufferSource, tagLength: 128 },
+      { name: 'AES-GCM', iv: nonce as unknown as BufferSource, additionalData: (aad ?? vaultEnvelopeAad(vaultId, epoch)) as unknown as BufferSource, tagLength: 128 },
       key,
       combined as unknown as BufferSource,
     ));
@@ -532,6 +553,29 @@ export async function decryptVaultText(armored: string, keyring?: VaultKeyring |
       } finally {
         opened.bytes.fill(0);
       }
+  }
+}
+
+/**
+ * Open a COMMAND token (encryptVaultCommand; vault.open_command on the bridge).
+ * Throws unless it opens under the command label with a held epoch: a content
+ * token never opens here. Used by tests and tools that inspect sealed commands.
+ */
+export async function decryptVaultCommand(armored: string, keyring?: VaultKeyring | null): Promise<string> {
+  const { vaultId, epoch, payload } = parseVaultEnvelope(armored);
+  try {
+    const kr = requireKeyring(keyring);
+    if (vaultId !== kr.vaultId) throw new Error('command sealed in another vault');
+    const key = keyFor(kr, epoch);
+    if (!key) throw new Error('command sealed under an epoch this keyring does not hold');
+    const bytes = await openVaultPayload(payload, key, vaultId, epoch, vaultCommandAad(vaultId, epoch));
+    try {
+      return new TextDecoder().decode(bytes);
+    } finally {
+      bytes.fill(0);
+    }
+  } finally {
+    payload.fill(0);
   }
 }
 

@@ -1,5 +1,5 @@
 import { ApiError, cookieJsonFetch, cookieMutation } from '../../api/cookieFetch';
-import { decryptVaultText, encryptVaultText, getActiveVaultKey } from '../../utils/vaultCrypto';
+import { decryptVaultText, encryptVaultCommand, getActiveVaultKey } from '../../utils/vaultCrypto';
 
 export type ProfileEnv = {
   name: string;
@@ -191,7 +191,7 @@ export const providerProfilesApi = {
       );
       if (getActiveVaultKey() !== keyring)
         throw new Error('The device keyring changed. Reopen the profile.');
-      const sealed = await encryptVaultText(JSON.stringify(envelope), keyring);
+      const sealed = await encryptVaultCommand(JSON.stringify(envelope), keyring);
       const base =
         '/bridges/' +
         encodeURIComponent(bridgeId) +

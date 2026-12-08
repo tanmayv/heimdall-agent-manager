@@ -209,7 +209,7 @@ test_shell_help_documents_runs_and_preview_path :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(text, "background <session_id>"), "help must not document the removed shell background verb")
 }
 
-// F1: set-port seals its port; the bridge id comes from the shell show answer.
+// set-port: the bridge id comes from the shell show answer; the agent's bridge seals the port.
 @(test)
 test_shell_set_port_seal_doc_and_bridge_lookup :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -217,9 +217,8 @@ test_shell_set_port_seal_doc_and_bridge_lookup :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctl_shell_bridge_id_from_response(`{"data":{"ok":true,"session":{"bridge_id":"brg_b"}}}`), "brg_b")
 	testing.expect_value(t, ctl_shell_bridge_id_from_response(`{"ok":false}`), "")
 
-	doc := Ctl_Set_Port_Seal{bridge_id = "brg_a", session_id = "sh_1", kind = "shell_set_port", boot_id = "b", nonce = "n", timestamp = 7}
-	doc.params.server_port = 8080
-	text, ok := vault.wire_encode(doc, context.temp_allocator)
+	// ham-ctl sends only the request; its bridge builds and seals the op.
+	text, ok := vault.wire_encode(Ctl_Shell_Set_Port_Params{bridge_id = "brg_a", session_id = "sh_1", server_port = 8080}, context.temp_allocator)
 	testing.expect(t, ok)
-	testing.expect_value(t, text, `{"bridge_id":"brg_a","session_id":"sh_1","kind":"shell_set_port","boot_id":"b","nonce":"n","timestamp":7,"params":{"server_port":8080}}`)
+	testing.expect_value(t, text, `{"bridge_id":"brg_a","session_id":"sh_1","server_port":8080}`)
 }

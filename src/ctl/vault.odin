@@ -231,6 +231,32 @@ ctl_vault_oracle_call :: proc(op, params: string, allocator: mem.Allocator) -> (
 	return string(out), true
 }
 
+Ctl_App_Seal_Params :: struct {
+	document: string,
+}
+
+// ctl_vault_bridge_app_seal asks the agent's bridge to seal one app document
+// (agent.app.seal) under the command label. The bridge seals only exact app
+// documents and sets an order's nonce and timestamp itself.
+ctl_vault_bridge_app_seal :: proc(document: string, allocator := context.allocator) -> (sealed: string, problem: string) {
+	params, ok := vault.wire_encode(Ctl_App_Seal_Params{document = document}, context.temp_allocator)
+	if !ok do return "", "the app document could not be encoded"
+	defer crypto.zero_explicit(raw_data(params), len(params))
+	response, sent := ctl_vault_bridge_send("agent.app.seal", params)
+	if !sent do return "", "the bridge could not be reached to seal this app change"
+	defer ctl_vault_wipe_response(response)
+	reply: Ctl_Vault_Reply(struct {
+		sealed: string,
+	})
+	if !vault.wire_decode(response, &reply) do return "", "the bridge reply could not be read"
+	if !reply.ok {
+		if reply.error.code == "vault_locked" do return "", "the bridge vault is locked; this app change cannot be sealed"
+		return "", "the bridge refused to seal this app change"
+	}
+	if !is_vault_armored(reply.data.sealed) do return "", "the bridge reply could not be read"
+	return strings.clone(reply.data.sealed, allocator), ""
+}
+
 // Ctl_Vault_Status_Metadata is the public keyring metadata in agent.vault.status.
 Ctl_Vault_Status_Metadata :: struct {
 	user_id:       string,

@@ -175,3 +175,38 @@ test_agent_shell_start_validates_before_sealing :: proc(t: ^testing.T) {
 		testing.expectf(t, oracle_test_error_code(response) == "bad_request", "%s: %s", params, response)
 	}
 }
+
+@(test)
+test_agent_vault_seals_never_open_as_commands :: proc(t: ^testing.T) {
+	oracle_test_setup(t)
+	defer vault.keyring_wipe(&oracle_test_kr)
+	spec := `{"cmd":"id","cwd":"/","timestamp":1,"nonce":"00112233445566778899aabbccddeeff","bridge_id":"brg_x","session_id":"sh_x","kind":"shell","boot_id":"00ff"}`
+	data_b64, _ := base64.encode(transmute([]byte)spec, allocator = context.temp_allocator)
+	sealed := bridge_agent_vault_rpc("r1", "vault.seal", strings.concatenate({`{"data_b64":"`, data_b64, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
+	defer delete(sealed)
+	token, _ := oracle_test_data(t, sealed)["token"].(json.String)
+	_, opened := bridge_open_current_epoch_token(string(token), &oracle_test_kr, context.temp_allocator)
+	testing.expect(t, !opened, "an agent-sealed token is refused by every command opener")
+
+	// And an agent cannot read a command the user sealed.
+	cmd, _ := vault.seal_command_string(spec, &oracle_test_kr, context.temp_allocator)
+	refused := bridge_agent_vault_rpc("r2", "vault.open", strings.concatenate({`{"token":"`, cmd, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
+	defer delete(refused)
+	testing.expect_value(t, oracle_test_error_code(refused), "auth_failed")
+	plain, ok := bridge_open_current_epoch_token(cmd, &oracle_test_kr, context.temp_allocator)
+	testing.expect(t, ok && plain == spec)
+}
+
+@(test)
+test_agent_shell_set_port_op_matches_sealed_op_shape :: proc(t: ^testing.T) {
+	op := Agent_Shell_Set_Port_Op{bridge_id = "brg_a", session_id = "sh_1", kind = "shell_set_port", boot_id = "b", nonce = "n", timestamp = 7}
+	op.params.server_port = 8080
+	text, ok := vault.wire_encode(op, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, text, `{"bridge_id":"brg_a","session_id":"sh_1","kind":"shell_set_port","boot_id":"b","nonce":"n","timestamp":7,"params":{"server_port":8080}}`)
+	for params in ([]string{`{"session_id":"sh_1","server_port":0}`, `{"session_id":"../x","server_port":80}`, `{"bridge_id":"a/b","session_id":"sh_1","server_port":80}`}) {
+		response := bridge_agent_shell_set_port_rpc("r1", params, oracle_test_rec())
+		defer delete(response)
+		testing.expectf(t, oracle_test_error_code(response) == "bad_request", "%s: %s", params, response)
+	}
+}

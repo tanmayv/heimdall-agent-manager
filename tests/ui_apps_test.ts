@@ -13,7 +13,7 @@ const { resolveAppsAccess, filterAppsNavEntries } = await import(`${A}appsExperi
 const { APPS_EXPERIMENT_KEY, EXPERIMENTAL_FLAGS } = await import('../src/ui/components/settings/experimentFlags.ts');
 const { takeAppLink, onAppLinkReveal } = await import('../src/ui/services/appLinkReveal.ts');
 const client = await import(`${A}appsClient.ts`);
-const { setActiveVaultKey, decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
+const { setActiveVaultKey, decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
 const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
 
 const BOOT = '00112233445566778899aabbccddeeff';
@@ -124,7 +124,7 @@ test('secrets and files reach the Hub only sealed, and the plain inputs never ho
     assert.deepEqual(JSON.parse(calls[0].body.inputs), { title: "it's", token: { secret: true }, photo: [{ name: 'a.png', size: big.size }], empty: [{ name: 'b', size: 0 }] });
     assert.ok(!JSON.stringify(calls).includes('hunter2'));
     const sent = calls.filter((c) => c.path.endsWith('/inputs'));
-    const opened = await Promise.all(sent.map(async (c) => JSON.parse(await decryptVaultText(c.body.sealed, key))));
+    const opened = await Promise.all(sent.map(async (c) => JSON.parse(await decryptVaultCommand(c.body.sealed, key))));
     assert.equal(opened.length, 4);
     for (const d of opened) {
       // The bridge accepts exactly these members (ctl_app_send_inputs).
@@ -156,7 +156,9 @@ test('grants, secrets and volume deletions seal exactly what the bridge accepts'
       'GET /bridges/brg/public-key': { unseal_boot_id: BOOT }, 'POST /apps/app_1/envs/prod/grants': { grants: [] }, 'POST /apps/app_1/envs/prod/grants/revoke': { grants: [] },
       'PUT /apps/app_1/envs/dev/secrets/API_KEY': {}, 'POST /apps/app_1/envs/prod/volumes/appvol_1/delete': {},
     });
-    const open = async () => JSON.parse(await decryptVaultText(calls.at(-1)!.body.sealed, key));
+    const open = async () => JSON.parse(await decryptVaultCommand(calls.at(-1)!.body.sealed, key));
+    // A stored secret value is content, not an order.
+    const openStored = async () => JSON.parse(await decryptVaultCommand(calls.at(-1)!.body.sealed, key));
     await client.approveGrant(app(), 'prod', { bridgeId: 'brg', path: '/src/photos', release: { kind: 'branch', ref: 'main' } });
     const grant = await open();
     assert.deepEqual(Object.keys(grant).sort(), ['app_id', 'boot_id', 'bridge_id', 'kind', 'manifest_path', 'nonce', 'project_id', 'project_path', 'ref', 'ref_kind', 'session_id', 'timestamp']);
@@ -164,7 +166,7 @@ test('grants, secrets and volume deletions seal exactly what the bridge accepts'
     await client.revokeGrant(app(), 'prod', 'brg');
     assert.deepEqual(Object.keys(await open()).sort(), ['app_id', 'boot_id', 'bridge_id', 'kind', 'nonce', 'session_id', 'timestamp']);
     await client.putSecret(app(), 'dev', 'API_KEY', 'hunter2');
-    assert.deepEqual(await open(), { type: 'app_secret', app_id: 'app_1', env_id: 'appenv_d', name: 'API_KEY', value: 'hunter2' });
+    assert.deepEqual(await openStored(), { type: 'app_secret', app_id: 'app_1', env_id: 'appenv_d', name: 'API_KEY', value: 'hunter2' });
     assert.deepEqual(Object.keys(calls.at(-1)!.body), ['sealed']);
     await client.deleteVolume(app(), 'prod', { volume_id: 'appvol_1', env_id: 'appenv_p', name: 'db', bridge_id: 'brg' } as any, 'db');
     const order = await open();

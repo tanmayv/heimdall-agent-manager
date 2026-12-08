@@ -185,9 +185,9 @@ test_v2_command_epoch_floor_enc_spec_and_search :: proc(t: ^testing.T) {
 	defer vault.keyring_wipe(&kr)
 
 	// enc_spec: only the current epoch opens, even though epoch 1 is still held.
-	old := test_vault_seal(`{"cmd":"true"}`, TEST_VAULT_KEY_HEX, 1)
+	old := test_vault_seal_command(`{"cmd":"true"}`, TEST_VAULT_KEY_HEX, 1)
 	defer delete(old)
-	cur := test_vault_seal(`{"cmd":"true"}`, V2_KEY_2, 2)
+	cur := test_vault_seal_command(`{"cmd":"true"}`, V2_KEY_2, 2)
 	defer delete(cur)
 	_, old_ok := bridge_open_current_epoch_token(old, &kr)
 	testing.expect(t, !old_ok, "enc_spec under a non-current epoch is rejected")
@@ -197,7 +197,11 @@ test_v2_command_epoch_floor_enc_spec_and_search :: proc(t: ^testing.T) {
 	_, plain_ok := bridge_open_current_epoch_token(`{"cmd":"true"}`, &kr)
 	testing.expect(t, !plain_ok, "a plaintext enc_spec is never accepted")
 	// Content fields still read history.
-	hist, hist_ok := bridge_vault_decrypt_field(old, &kr)
+	_, cmd_as_content := bridge_vault_decrypt_field(old, &kr)
+	testing.expect(t, !cmd_as_content, "a command token never opens as content")
+	old_content := test_vault_seal(`{"cmd":"true"}`, TEST_VAULT_KEY_HEX, 1)
+	defer delete(old_content)
+	hist, hist_ok := bridge_vault_decrypt_field(old_content, &kr)
 	defer if hist_ok do delete(hist)
 	testing.expect(t, hist_ok, "content under an older held epoch still decrypts")
 

@@ -584,7 +584,7 @@ test_app_run_inputs :: proc(t: ^testing.T) {
 		p := part
 		p.nonce = nonce if nonce != "" else fmt.tprintf("app-run-input-nonce-%d-%d", os.get_pid(), count)
 		bytes, _ := json.marshal(p, allocator = context.temp_allocator)
-		token, sealed := vault.seal(bytes, kr, context.temp_allocator)
+		token, sealed := vault.seal_command(bytes, kr, context.temp_allocator)
 		testing.expect(t, sealed)
 		code := app_run_input(&f.gate, f.target, run, token, kr, "00112233445566778899aabbccddeeff", 1_900_000_000_000)
 		testing.expect_value(t, code, want, loc)
@@ -742,10 +742,21 @@ test_keyring :: proc(t: ^testing.T, epoch: u32, fill: byte = 1, id: byte = 9) ->
 	return kr
 }
 
+// seal_order seals an order the bridge executes (command label).
+@(private = "file")
+seal_order :: proc(t: ^testing.T, kr: ^vault.Vault_Keyring, document: $T) -> string {
+	bytes, _ := json.marshal(document, allocator = context.temp_allocator)
+	token, ok := vault.seal_command(bytes, kr, context.temp_allocator)
+	testing.expect(t, ok)
+	return token
+}
+
+// seal seals a stored app secret or reference, under the command label as the
+// user's device and the agent's bridge do (agent_app_seal.odin).
 @(private = "file")
 seal :: proc(t: ^testing.T, kr: ^vault.Vault_Keyring, document: $T) -> string {
 	bytes, _ := json.marshal(document, allocator = context.temp_allocator)
-	token, ok := vault.seal(bytes, kr, context.temp_allocator)
+	token, ok := vault.seal_command(bytes, kr, context.temp_allocator)
 	testing.expect(t, ok)
 	return token
 }
@@ -928,7 +939,7 @@ test_app_volume_delete :: proc(t: ^testing.T) {
 		count += 1
 		o := order
 		o.nonce = fmt.tprintf("app-volume-delete-nonce-%d-%d", os.get_pid(), count)
-		token := seal(t, kr, o)
+		token := seal_order(t, kr, o)
 		code := app_volume_delete(&f.gate, m, "env_s", token, kr, "00112233445566778899aabbccddeeff", 1_900_000_000_000)
 		testing.expect_value(t, code, want, loc)
 		return token
@@ -956,7 +967,7 @@ test_app_volume_delete :: proc(t: ^testing.T) {
 	// An app deletion order for db must not authorize marking a different volume deleted.
 	mismatched := order
 	mismatched.nonce = "app-delete-mismatched-volume"
-	testing.expect_value(t, app_volume_delete(&f.gate, &m, "env_s", seal(t, &kr, mismatched), &kr, boot, now, "app_s", "keep"), "grant_wrong_target")
+	testing.expect_value(t, app_volume_delete(&f.gate, &m, "env_s", seal_order(t, &kr, mismatched), &kr, boot, now, "app_s", "keep"), "grant_wrong_target")
 	testing.expect(t, os.exists(path) && os.exists(keep))
 
 	// Not while a process uses it, or a start of the environment is under way.

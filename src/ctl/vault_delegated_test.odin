@@ -56,6 +56,15 @@ fake_bridge :: proc(method, params_json: string) -> (string, bool) {
 		}
 		encoded, _ := base64.encode(transmute([]byte)plain, allocator = context.temp_allocator)
 		return fake_reply(strings.concatenate({`{"data_b64":"`, encoded, `"}`}, context.temp_allocator))
+	case "agent.app.seal":
+		// The real bridge checks the document's shape (agent_app_seal.odin); this fake
+		// refuses one marker document so the refusal path is covered.
+		p: Ctl_App_Seal_Params
+		if json.unmarshal_string(params_json, &p, allocator = context.temp_allocator) != nil do return fake_error("bad_request")
+		if strings.contains(p.document, "shell_start") do return fake_error("refused")
+		token, ok := vault.seal_command_string(p.document, &fake_bridge_kr, context.temp_allocator)
+		if !ok do return fake_error("vault_locked")
+		return fake_reply(strings.concatenate({`{"sealed":"`, token, `"}`}, context.temp_allocator))
 	case "agent.vault.call":
 		p: Ctl_Vault_Call_Params
 		if json.unmarshal_string(params_json, &p, allocator = context.temp_allocator) != nil do return fake_error("bad_request")
@@ -165,4 +174,20 @@ test_ctl_delegated_keyring_refuses_incomplete_status :: proc(t: ^testing.T) {
 		vault.keyring_wipe(&kr)
 		testing.expectf(t, !ok, "must reject: %s", r)
 	}
+}
+
+@(test)
+test_ctl_delegated_app_documents_are_sealed_by_the_bridge :: proc(t: ^testing.T) {
+	fake_bridge_open(t)
+	defer fake_bridge_close()
+	document := `{"type":"app_secret","app_id":"app_1","env_id":"appenv_p","name":"API_KEY","value":"v"}`
+	sealed, problem := ctl_vault_bridge_app_seal(document, context.temp_allocator)
+	if !testing.expect_value(t, problem, "") do return
+	plain, res := vault.open_command(sealed, &fake_bridge_kr, 0, context.temp_allocator)
+	testing.expect(t, res == .Ok && plain == document, "the bridge seals the app document under the command label")
+	_, as_content := vault.open(sealed, &fake_bridge_kr, context.temp_allocator)
+	testing.expect_value(t, as_content, vault.Open_Result.Auth_Failed)
+	_, refused := ctl_vault_bridge_app_seal(`{"kind":"shell_start"}`, context.temp_allocator)
+	testing.expect_value(t, refused, "the bridge refused to seal this app change")
+	testing.expect(t, fake_bridge_methods[len(fake_bridge_methods) - 1] == "agent.app.seal")
 }

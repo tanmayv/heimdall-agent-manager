@@ -132,8 +132,8 @@ async function withDom(run: (ctx: {
 }
 
 async function openSpec(post: Record<string, any>) {
-  const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
-  return JSON.parse(await decryptVaultText(String(post.enc_spec)));
+  const { decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
+  return JSON.parse(await decryptVaultCommand(String(post.enc_spec)));
 }
 
 test('useShellLaunch exposes command, busy and block state and seals a typed command', async () => {

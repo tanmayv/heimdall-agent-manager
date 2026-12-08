@@ -21,6 +21,7 @@ import {
   isVaultArmored,
   encryptVaultText,
   decryptVaultText,
+  decryptVaultCommand,
   getActiveVaultKey,
   VAULT_ARMOR_PREFIX,
 } from '../src/ui/utils/vaultContent.ts';
@@ -173,7 +174,7 @@ test('writeProjectFile: seals content for the target bridge and exact path', asy
   await assert.rejects(openFsWriteContent(wire.body.content, 'brg_test', '/srv/proj_test', 'secrets/other.env', TEST_KEY_HEX), 'bound to the path');
   await assert.rejects(openFsWriteContent(wire.body.content, 'brg_other', '/srv/proj_test', 'secrets/prod.env', TEST_KEY_HEX), 'bound to the bridge');
   await assert.rejects(decryptVaultText(wire.body.content, TEST_KEY_HEX), 'not a content envelope');
-  const op = JSON.parse(await decryptVaultText(wire.body.sealed_op, TEST_KEY_HEX));
+  const op = JSON.parse(await decryptVaultCommand(wire.body.sealed_op, TEST_KEY_HEX));
   assert.equal(op.kind, 'fs_write_file');
   assert.equal(op.session_id, '/srv/proj_test', 'the op seal is bound to the canonical root');
   assert.equal(op.bridge_id, 'brg_test');
@@ -218,7 +219,7 @@ test('batchWriteProjectFiles: seals every file for its own path', async () => {
     assert.equal(sent.path, files[i].path);
     assert.equal(await openFsWriteContent(sent.content, 'brg_test', '/srv/proj_test', files[i].path, TEST_KEY_HEX), files[i].content);
   }
-  const op = JSON.parse(await decryptVaultText(wire.body.sealed_op, TEST_KEY_HEX));
+  const op = JSON.parse(await decryptVaultCommand(wire.body.sealed_op, TEST_KEY_HEX));
   assert.equal(op.kind, 'fs_batch_write');
   assert.deepEqual(op.params, { paths: files.map((f) => f.path) });
   await lockVaultFully(store);
@@ -242,7 +243,7 @@ test('create, mkdir, move and delete carry a seal of their paths', async () => {
     assert.ok(!res?.error, `${kind} errored: ${JSON.stringify(res?.error)}`);
     const wire = cap.find((r) => r.method === method);
     const sealed = method === 'DELETE' ? new URL(wire.url, 'http://x').searchParams.get('sealed_op') : wire.body.sealed_op;
-    const op = JSON.parse(await decryptVaultText(String(sealed), TEST_KEY_HEX));
+    const op = JSON.parse(await decryptVaultCommand(String(sealed), TEST_KEY_HEX));
     assert.equal(op.kind, kind);
     assert.equal(op.session_id, '/srv/proj_test');
     assert.deepEqual(op.params, params);

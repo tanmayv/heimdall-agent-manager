@@ -53,7 +53,7 @@ sealed_test_doc :: proc(kind, target, params_json: string, bridge_id := SEALED_T
 }
 
 sealed_test_seal :: proc(doc: string, key := TEST_ENC_VAULT_KEY) -> string {
-	return test_vault_seal(doc, key, 1, context.temp_allocator)
+	return test_vault_seal_command(doc, key, 1, context.temp_allocator)
 }
 
 sealed_test_open_direct :: proc(sealed, kind, target: string) -> (ok: bool, message: string) {

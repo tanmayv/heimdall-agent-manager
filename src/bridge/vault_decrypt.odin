@@ -43,27 +43,25 @@ bridge_vault_decrypt_field :: proc(s: string, kr: ^vault.Vault_Keyring, allocato
 	return bridge_decrypt_vault_token(s, kr, allocator)
 }
 
-// bridge_open_current_epoch_token is the command epoch floor (enc_spec): the token
-// must be sealed under kr's CURRENT epoch. Anything else, including an older epoch
-// the keyring still holds, is rejected before decryption.
+// bridge_open_current_epoch_token opens a COMMAND token (vault.open_command): the
+// command label, and the command epoch floor (the token must be sealed under kr's
+// CURRENT epoch; an older epoch the keyring still holds is rejected). A content
+// token, which is all the agent vault service can produce, never opens here.
 bridge_open_current_epoch_token :: proc(token: string, kr: ^vault.Vault_Keyring, allocator := context.allocator) -> (plaintext: string, ok: bool) {
 	if kr == nil do return "", false
-	vault_id, epoch, payload, res := vault.envelope_parse(token, context.temp_allocator)
-	if res != .Ok do return "", false
-	crypto.zero_explicit(raw_data(payload), len(payload))
-	if vault_id != kr.vault_id || epoch != kr.current_epoch do return "", false
-	return bridge_decrypt_vault_token(token, kr, allocator)
+	plain, res := vault.open_command(token, kr, kr.current_epoch, allocator)
+	return plain, res == .Ok
 }
 
 // bridge_seal_command_token seals a command spec THIS bridge authorizes (an agent's
-// own-bridge session start, or a relayed agent run): the counterpart of
-// bridge_open_current_epoch_token. Agents never call it directly; the agent vault
-// service (agent_vault_oracle.odin) only produces content seals.
+// session start, or a relayed agent run) under the command label: the counterpart
+// of bridge_open_current_epoch_token. Agents never call it directly; the agent
+// vault service (agent_vault_oracle.odin) only produces content seals.
 bridge_seal_command_token :: proc(plaintext: string, allocator := context.allocator) -> (token: string, ok: bool) {
 	kr, have := bridge_read_vault_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !have do return "", false
-	return vault.seal_string(plaintext, &kr, allocator)
+	return vault.seal_command_string(plaintext, &kr, allocator)
 }
 
 // bridge_encrypt_vault_text seals under kr's current epoch with a fresh CSPRNG

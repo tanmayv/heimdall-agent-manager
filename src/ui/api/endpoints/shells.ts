@@ -1,7 +1,7 @@
 import { heimdallApi } from '../heimdallApi';
 import { ApiError, cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryError } from '../cookieFetch';
 import { announcePaneVaultLocked } from '../../utils/vaultLockedError';
-import { encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
+import { encryptVaultCommand, getActiveVaultKey } from '../../utils/vaultContent';
 import { encryptShellStreamPayload } from '../../components/shells/useShellStream';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
 import { fetchBridgeBootId, randomHex, sealBridgeOp } from '../sealedOp';
@@ -385,7 +385,7 @@ export const shellsApi = heimdallApi.injectEndpoints({
             kind,
             boot_id: bootId,
           };
-          const enc_spec = await encryptVaultText(JSON.stringify(spec), activeKey);
+          const enc_spec = await encryptVaultCommand(JSON.stringify(spec), activeKey);
           // cmd and cwd travel ONLY inside the sealed spec: the bridge reads them from
           // there and the hub never needs (or stores) them in clear.
           const { cmd: _cmd, cwd: _cwd, ...clearFields } = body;

@@ -15,9 +15,9 @@ const {
   decodeProfileArgs,
   environmentForSave,
 } = await import('../src/ui/components/providers/providerProfiles.ts');
-const { decryptVaultText, encryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
+const { decryptVaultText, decryptVaultCommand, encryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
 const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
-const { sealVaultEnvelope } = await import('../src/ui/utils/vaultCrypto.ts');
+const { sealVaultEnvelope, vaultCommandAad } = await import('../src/ui/utils/vaultCrypto.ts');
 const { importRawKeyHex } = await import('./helpers/vaultTestKeyring.ts');
 const {
   fleetApplyRequests,
@@ -100,6 +100,7 @@ test('UI encoder shares the bridge golden vector exactly', async () => {
       'c8f193e678e762f9',
       1,
       Uint8Array.from({ length: 12 }, (_, i) => i),
+      vaultCommandAad('c8f193e678e762f9', 1),
     ),
     expected,
   );
@@ -117,7 +118,7 @@ test('real profile API seals every operation and authenticates response nonce; s
     const body = JSON.parse(init.body);
     assert.deepEqual(Object.keys(body), ['sealed']);
     assert.ok(!init.body.includes('/private/account') && !init.body.includes('replacement'));
-    const opened = JSON.parse(await decryptVaultText(body.sealed));
+    const opened = JSON.parse(await decryptVaultCommand(body.sealed));
     calls.push({ method: init.method, url: String(url), opened });
     assert.equal(opened.bridge_id, 'bridge_test');
     assert.equal(opened.boot_id, 'boot_test');
@@ -315,7 +316,7 @@ test('mounted wizard validates identity, environment never reveals stored secret
     if (String(url).endsWith('/providers/discover')) discoveryRequests.push(JSON.parse(init.body));
     if (String(url).endsWith('/public-key')) return response({ unseal_boot_id: 'boot_mounted' });
     if (init.body && String(url).includes('/provider-profiles/')) {
-      const wire = JSON.parse(await decryptVaultText(JSON.parse(init.body).sealed));
+      const wire = JSON.parse(await decryptVaultCommand(JSON.parse(init.body).sealed));
       if (wire.op === 'upsert') {
         assert.ok(!init.body.includes('secret-after-save'));
         savedProfile = { ...wire.body, profile_id: wire.profile_id };

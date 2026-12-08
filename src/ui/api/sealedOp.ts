@@ -6,7 +6,7 @@
  * seal only (src/bridge/sealed_op.odin), so the Hub relays it but cannot change it.
  */
 import { cookieJsonFetch } from './cookieFetch';
-import { encryptVaultText, getActiveVaultKey } from '../utils/vaultContent';
+import { encryptVaultCommand, getActiveVaultKey } from '../utils/vaultContent';
 
 export function randomHex(bytes: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -37,5 +37,5 @@ export async function sealBridgeOp(bridgeId: string, kind: string, target: strin
   const bootId = await fetchBridgeBootId(bridgeId);
   if (getActiveVaultKey() !== key) throw new Error('The device keyring changed. Try again.');
   const doc = { bridge_id: bridgeId, session_id: target, kind, boot_id: bootId, nonce: randomHex(16), timestamp: now(), params };
-  return encryptVaultText(JSON.stringify(doc), key);
+  return encryptVaultCommand(JSON.stringify(doc), key);
 }

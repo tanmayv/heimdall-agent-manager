@@ -546,7 +546,7 @@ PROFILE_OP_KEY2 :: "222222222222222222222222222222222222222222222222222222222222
 @(private = "file")
 profile_op_seal :: proc(kr: ^vault.Vault_Keyring, op: Provider_Profile_Op_Wire) -> string {
 	data, _ := json.marshal(op, allocator = context.temp_allocator)
-	tok, _ := vault.seal_string(string(data), kr, context.temp_allocator)
+	tok, _ := vault.seal_command_string(string(data), kr, context.temp_allocator)
 	return tok
 }
 
@@ -825,7 +825,7 @@ test_profile_op_golden_vector :: proc(t: ^testing.T) {
 	key, _ := vault.keyring_key_for_epoch(&kr, 1)
 	nonce: [vault.NONCE_BYTES]byte
 	_ = vault.hex_decode_into(nonce[:], PROFILE_GOLDEN_NONCE)
-	tok, ok := vault.seal_with_nonce(
+	tok, ok := vault.seal_command_with_nonce(
 		transmute([]byte)string(PROFILE_GOLDEN_PLAIN),
 		key,
 		kr.vault_id,
@@ -857,7 +857,7 @@ test_profile_op_golden_vector :: proc(t: ^testing.T) {
 	testing.expect_value(t, op.nonce, "golden-nonce-000001")
 }
 
-PROFILE_GOLDEN_TOKEN :: "vault:v2:c8f193e678e762f9:e1:AAECAwQFBgcICQoLgk1tS2fB7s7XqvMlNCD8hmjB2WNZmReBZMu27bCN2wS5028OfBk3cMCEnUXfIw9PAtYs6yc2EKZUozSZ6yd3gEWqWgTL6XiCF49+9U1uUjeiRQnwZp0F0JL/UYahpN6Y0m22UlMtJ0EN/Ghjz0Y0kNrFSUyPAnZeyvaiVdkgxt87D1Yh5RfckkfaqwRvD/dqEN0wByqHvsOUFVZmi69T9YT6dMTwdSYWvjUBvTeTEkAj7Nsea6fUNS6qs7v184USuARlHw9vdy6apVKmo/jZe1iHfONyLu2FK1SMZlaiEi9IEtbh8EU2tkOyWMZ/DWjPJBg2y7FaDfRTgaoFzP6/0ECPnjout6KEVyRerL8O+XrWDqR1aE2LIDUvCqUXnB2PSfHqJc5dZqPlnUhw3RaVIbeiSOjEgDTcEiTuDV16XG1QjkfowOKaa4KWum61i/Olz1ADoS985PJUGVLCIUNjIYwYhB5qgrY1/sWIi/EkQ81ImD0LWVaRGwu6mxdCspCoQAkTtboe7UVsC4Y1B+EeLGdOP8bdTWnBHe+sfvwV3Vm55WX2yYJSvco8jmkwf6EhDq19UIp81XfWniTW8yYuvP3cJW/LFZFYPSmlp8IiEIOo+zyGlbr/fodGBHrSXPNPuxWPXssCNxCC3i2mv0lOWyxTHziPApGUH8yGA/JHXD4fFYeBr4r7sESs1xheXqnMd4jSbBhCGWx5fm3fCI2HZVFPi2FlrsiCeb8SqtVeEeSFjIrXQuqMHN2YGxed08yZcPMBC9/DCuC4XMCQKsA7lo1SBbws7zsLxA=="
+PROFILE_GOLDEN_TOKEN :: "vault:v2:c8f193e678e762f9:e1:AAECAwQFBgcICQoL7hOu3U21HMA+wg7iiZdQdGjB2WNZmReBZMu27bCN2wS5028OfBk3cMCEnUXfIw9PAtYs6yc2EKZUozSZ6yd3gEWqWgTL6XiCF49+9U1uUjeiRQnwZp0F0JL/UYahpN6Y0m22UlMtJ0EN/Ghjz0Y0kNrFSUyPAnZeyvaiVdkgxt87D1Yh5RfckkfaqwRvD/dqEN0wByqHvsOUFVZmi69T9YT6dMTwdSYWvjUBvTeTEkAj7Nsea6fUNS6qs7v184USuARlHw9vdy6apVKmo/jZe1iHfONyLu2FK1SMZlaiEi9IEtbh8EU2tkOyWMZ/DWjPJBg2y7FaDfRTgaoFzP6/0ECPnjout6KEVyRerL8O+XrWDqR1aE2LIDUvCqUXnB2PSfHqJc5dZqPlnUhw3RaVIbeiSOjEgDTcEiTuDV16XG1QjkfowOKaa4KWum61i/Olz1ADoS985PJUGVLCIUNjIYwYhB5qgrY1/sWIi/EkQ81ImD0LWVaRGwu6mxdCspCoQAkTtboe7UVsC4Y1B+EeLGdOP8bdTWnBHe+sfvwV3Vm55WX2yYJSvco8jmkwf6EhDq19UIp81XfWniTW8yYuvP3cJW/LFZFYPSmlp8IiEIOo+zyGlbr/fodGBHrSXPNPuxWPXssCNxCC3i2mv0lOWyxTHziPApGUH8yGA/JHXD4fFYeBr4r7sESs1xheXqnMd4jSbBhCGWx5fm3fCI2HZVFPi2FlrsiCeb8SqtVeEeSFjIrXQuqMHN2YGxed08yZcPMBC9/DCuC4XMCQKsA7lo1SBbws7zsLxA=="
 
 // Exercise the actual Spawn assembler with an explicit binary and a model that
 // exists only on this profile; never start a provider process.

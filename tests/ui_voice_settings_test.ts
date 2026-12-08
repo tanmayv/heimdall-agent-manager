@@ -26,7 +26,7 @@ const { default: vault } = await import('../src/ui/store/vaultSlice.ts');
 const { useVoiceCallProfile } = await import('../src/ui/api/endpoints/voiceCall.ts');
 const { VoiceSettings } = await import('../src/ui/components/settings/VoiceSettings.tsx');
 const { setExpectedUserId } = await import('../src/ui/utils/expectedUser.ts');
-const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
+const { decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
 const sample = new Uint8Array(readFileSync(new URL('../src/ui/components/settings/voice/voice-test-sample.ogg', import.meta.url)));
 
 function CallProfileProbe() {
@@ -142,7 +142,7 @@ uiTest('bind draft app credentials to the resolved app run without saving', asyn
   await act(async () => ui.whenRequest('POST', '/api/v1/voice/discovery'));
   const draft = ui.expectSave('POST', '/voice/discovery');
   assert.equal(ui.requests.some(r => r.path === '/api/v1/voice/providers' && r.method === 'POST'), false);
-  const operation = JSON.parse(await decryptVaultText(draft.sealed, ui.keyring));
+  const operation = JSON.parse(await decryptVaultCommand(draft.sealed, ui.keyring));
   const binding = 'apprun_fixture\n3\n' + draft.config_json;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(binding));
   assert.equal(operation.version, Buffer.from(digest).toString('hex'));
@@ -215,7 +215,7 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   const draft = ui.expectSave('POST', '/voice/discovery');
   assert.ok(!JSON.stringify(draft).includes(key) && !JSON.stringify(draft).includes(secret));
   assert.equal(ui.requests.filter(r => r.path === '/api/v1/voice/providers' && r.method === 'POST').length, 0);
-  const probe = JSON.parse(await decryptVaultText(draft.sealed, ui.keyring));
+  const probe = JSON.parse(await decryptVaultCommand(draft.sealed, ui.keyring));
   assert.equal(probe.provider_id, 'voice_discovery');
   assert.equal(probe.bridge_id, voiceFixtureBridge);
   assert.equal(probe.boot_id, voiceFixtureBoot);
@@ -232,7 +232,7 @@ uiTest('create and edit a custom URL with ciphertext-only credentials, preservin
   const sealed = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
   assert.deepEqual(Object.keys(sealed).sort(), ['bridge_id', 'connection_revision', 'sealed', 'version']);
   assert.match(sealed.sealed, /^vault:v2:/);
-  const operation = JSON.parse(await decryptVaultText(sealed.sealed, ui.keyring));
+  const operation = JSON.parse(await decryptVaultCommand(sealed.sealed, ui.keyring));
   assert.equal(operation.provider_id, 'vp_added_1');
   assert.equal(operation.bridge_id, voiceFixtureBridge);
   assert.equal(operation.boot_id, voiceFixtureBoot);
@@ -298,7 +298,7 @@ uiTest('credential retry reuses the saved provider ID and unmarking a secret dis
   const writes = ui.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/secrets')).map(request => JSON.parse(request.body));
   assert.equal(writes.length, 2);
   assert.notEqual(writes[0].version, writes[1].version);
-  assert.deepEqual(JSON.parse(await decryptVaultText(writes[1].sealed, ui.keyring)).body.secret_headers,
+  assert.deepEqual(JSON.parse(await decryptVaultCommand(writes[1].sealed, ui.keyring)).body.secret_headers,
     [{ name: 'X-Internal', value: 'sealed-on-retry' }]);
   assert.ok(ui.requests.every(request => !request.body.includes('discard-me') && !request.body.includes('sealed-on-retry')));
 });
@@ -458,7 +458,7 @@ uiTest('configure ElevenLabs Scribe with a batch model and a sealed key', async 
   assert.equal(saved.model, 'scribe_v2');
   assert.equal(saved.auth_name, 'xi-api-key');
   const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.equal(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body.api_key, key);
   assert.ok(ui.requests.every(request => !request.body.includes(key)));
 });
 
@@ -485,7 +485,7 @@ uiTest('configure ElevenLabs with sealed key and the selected voice for speech t
   assert.equal(saved.voice, 'fixture-voice-id');
   assert.equal(saved.auth_name, 'xi-api-key');
   const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.equal(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body.api_key, key);
   assert.ok(ui.requests.every(request => !request.body.includes(key)));
 });
 
@@ -519,7 +519,7 @@ uiTest('save ElevenLabs credentials with no model or voice ID and return to the 
   assert.equal(saved.model, '');
   assert.equal(saved.voice, '');
   const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-  assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+  assert.equal(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body.api_key, key);
   assert.match(ui.content('voice-provider-row-vp_added_1'), /ElevenLabs defaults/);
   assert.match(ui.content('voice-provider-save-status'), /Provider saved/);
   assert.equal(document.activeElement, ui.control('voice-provider-save-status'));
@@ -555,7 +555,7 @@ for (const change of [
     assert.equal(saved.auth_name, change.authName);
     assert.equal(saved.model, change.to === 'elevenlabs-realtime-stt' ? 'scribe_v2_realtime' : '');
     const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.equal(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body.api_key, key);
     assert.ok(ui.requests.every(request => !request.body.includes(key)));
   });
 }
@@ -599,7 +599,7 @@ for (const replacing of [false, true]) {
       { name: 'X-Speech-Token', value: '', secret: true }, { name: 'X-Region', value: 'fixture-region', secret: false },
     ]);
     const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-    assert.deepEqual(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body, {
+    assert.deepEqual(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body, {
       api_key: 'fixture-new-scribe-key', secret_headers: [{ name: 'X-Speech-Token', value: nextHeader }],
     });
     assert.ok(ui.requests.every(request => !request.body.includes(priorHeader) && !request.body.includes(nextHeader)));
@@ -642,7 +642,7 @@ for (const live of [
     assert.equal(saved.auth_name, live.authName);
     assert.equal(saved.model, live.model);
     const binding = ui.expectSave('PUT', '/voice/providers/vp_added_1/secrets');
-    assert.equal(JSON.parse(await decryptVaultText(binding.sealed, ui.keyring)).body.api_key, key);
+    assert.equal(JSON.parse(await decryptVaultCommand(binding.sealed, ui.keyring)).body.api_key, key);
     assert.ok(ui.requests.every(request => !request.body.includes(key)));
 
     // The DOM fixture has no audio decoder. Keep the conversion and actual

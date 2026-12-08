@@ -554,10 +554,6 @@ ctl_shell_set_port :: proc(endpoint, token: string, tokens, args: []string) {
 		port = raw
 	}
 
-	Port_Body :: struct {
-		server_port: u64    `json:"server_port"`,
-		sealed_op:   string `json:"sealed_op"`,
-	}
 	port_value, _ := strconv.parse_u64(port)
 	// The bridge takes the port only from a seal made with this bridge's vault key,
 	// bound to the session's bridge and boot, exactly as `shell serve` seals its spec.
@@ -573,49 +569,29 @@ ctl_shell_set_port :: proc(endpoint, token: string, tokens, args: []string) {
 		fmt.println(`{"ok":false,"message":"shell set-port could not resolve the session's bridge; pass --bridge <bridge_id>"}`)
 		return
 	}
-	sealed := ctl_shell_seal_set_port(endpoint, token, bridge_id, sid, port_value, args)
-	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("shells", sid, "port"), body = httpc.json_body(Port_Body{server_port = port_value, sealed_op = sealed})})
+	// The agent's own bridge seals the op for the session's bridge; ham-ctl never seals it.
+	params, encoded := vault.wire_encode(Ctl_Shell_Set_Port_Params{bridge_id = bridge_id, session_id = sid, server_port = port_value}, context.temp_allocator)
+	if !encoded {
+		fmt.println(`{"ok":false,"message":"could not encode set-port"}`)
+		return
+	}
+	response, reachable := ctl_agent_local_call(endpoint, token, "agent.shell.set_port", params)
+	if !reachable {
+		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
+		return
+	}
+	defer delete(response)
+	fmt.println(response)
+	preview_url := ctl_shell_preview_url_from_response(response)
+	defer if preview_url != "" do delete(preview_url)
+	if preview_url != "" do fmt.println("Preview:", preview_url)
 }
 
-// Ctl_Set_Port_Seal is the sealed shell_set_port document the bridge opens
-// (bridge_sealed_op_open): exactly these seven members.
-Ctl_Set_Port_Seal :: struct {
-	bridge_id:  string,
-	session_id: string,
-	kind:       string,
-	boot_id:    string,
-	nonce:      string,
-	timestamp:  i64,
-	params:     struct {
-		server_port: u64,
-	},
-}
-
-// ctl_shell_seal_set_port seals {server_port} for session_id on bridge_id, or exits.
-ctl_shell_seal_set_port :: proc(endpoint, token, bridge_id, session_id: string, port: u64, args: []string) -> string {
-	keyring := ctl_vault_keyring_for_write(args)
-	boot_id := ctl_shell_bridge_boot_id(endpoint, token, bridge_id, args)
-	if !ctl_shell_boot_id_valid(boot_id) {
-		fmt.println(`{"ok":false,"message":"the bridge has not announced a boot id; refusing to seal set-port"}`)
-		os.exit(1)
-	}
-	random_bytes: [16]byte
-	if !os_random.fill(random_bytes[:]) {
-		fmt.println(`{"ok":false,"message":"system randomness unavailable; refusing to seal set-port"}`)
-		os.exit(1)
-	}
-	doc := Ctl_Set_Port_Seal{
-		bridge_id = bridge_id, session_id = session_id, kind = "shell_set_port", boot_id = boot_id,
-		nonce = vault.hex_encode_lower(random_bytes[:], context.temp_allocator),
-		timestamp = time.to_unix_nanoseconds(time.now()) / 1_000_000,
-	}
-	doc.params.server_port = port
-	doc_json, ok := vault.wire_encode(doc, context.temp_allocator)
-	if !ok {
-		fmt.println(`{"ok":false,"message":"could not encode the set-port seal"}`)
-		os.exit(1)
-	}
-	return ctl_seal_or_exit(doc_json, keyring)
+// Ctl_Shell_Set_Port_Params is agent.shell.set_port (agent_shell_local.odin).
+Ctl_Shell_Set_Port_Params :: struct {
+	bridge_id:   string,
+	session_id:  string,
+	server_port: u64,
 }
 
 // ctl_shell_bridge_id_from_response reads session.bridge_id from a shell show

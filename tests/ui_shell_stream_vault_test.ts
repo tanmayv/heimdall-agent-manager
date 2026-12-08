@@ -21,7 +21,8 @@ import { decryptShellStreamPayload } from '../src/ui/components/shells/useShellS
 import { setPtyBridgeBootId } from '../src/ui/components/shells/ptyWire.ts';
 
 const TEST_BRIDGE_BOOT_ID = '00112233445566778899aabbccddeeff';
-import { decryptVaultText, isVaultArmored } from '../src/ui/utils/vaultContent.ts';
+import { isVaultArmored } from '../src/ui/utils/vaultContent.ts';
+import { decryptVaultCommand } from '../src/ui/utils/vaultCrypto.ts';
 import { getActiveVaultKey } from '../src/ui/utils/vaultCrypto.ts';
 
 const TEST_VAULT_KEY_RAW = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -84,7 +85,7 @@ test('REQ-SHELL-ENC-8: createShell puts an armored enc_spec with cmd, cwd, times
     assert.notEqual(body.enc_spec, cmd, 'enc_spec must be ciphertext, not the bare command');
     assert.ok(!body.enc_spec.includes(cmd), 'the enc_spec ciphertext must not embed the plaintext command');
 
-    const parsedSpec = JSON.parse(await decryptVaultText(body.enc_spec, key));
+    const parsedSpec = JSON.parse(await decryptVaultCommand(body.enc_spec, key));
     assert.equal(parsedSpec.cmd, cmd, 'decrypted spec cmd must match input cmd');
     assert.equal(parsedSpec.cwd, cwd, 'decrypted spec cwd must match input cwd');
     assert.ok(typeof parsedSpec.timestamp === 'number', 'timestamp must be a number');
@@ -117,7 +118,7 @@ test('REQ-FIX-ENC-1: createShell encrypts enc_spec with the CryptoKey from getAc
 
     const body = await captureCreateShell(store, { cmd: 'cargo test', cwd: '/workspace', kind: 'server' });
     assert.ok(isVaultArmored(body.enc_spec), 'enc_spec must be armored');
-    const parsed = JSON.parse(await decryptVaultText(body.enc_spec, key));
+    const parsed = JSON.parse(await decryptVaultCommand(body.enc_spec, key));
     assert.equal(parsed.cmd, 'cargo test');
     assert.equal(parsed.cwd, '/workspace');
   } finally {
@@ -164,7 +165,7 @@ test('REQ-SHELL-ENC-8: createShell defaults omitted cmd and cwd to empty strings
   try {
     const body = await captureCreateShell(store, { kind: 'shell' });
     assert.ok(body.enc_spec, 'enc_spec must be present');
-    const parsedSpec = JSON.parse(await decryptVaultText(body.enc_spec, key));
+    const parsedSpec = JSON.parse(await decryptVaultCommand(body.enc_spec, key));
     assert.strictEqual(parsedSpec.cmd, '', 'omitted cmd must default to empty string');
     assert.strictEqual(parsedSpec.cwd, '', 'omitted cwd must default to empty string');
   } finally {
@@ -181,8 +182,8 @@ test('REQ-SHELL-ENC-8: two identical createShell calls produce distinct cipherte
     const second = await captureCreateShell(store, args);
 
     assert.notEqual(first.enc_spec, second.enc_spec, 'identical input must not yield identical ciphertext');
-    const p1 = JSON.parse(await decryptVaultText(first.enc_spec, key));
-    const p2 = JSON.parse(await decryptVaultText(second.enc_spec, key));
+    const p1 = JSON.parse(await decryptVaultCommand(first.enc_spec, key));
+    const p2 = JSON.parse(await decryptVaultCommand(second.enc_spec, key));
     assert.notEqual(p1.nonce, p2.nonce, 'each spec must carry a fresh nonce');
   } finally {
     await clearActiveKey();

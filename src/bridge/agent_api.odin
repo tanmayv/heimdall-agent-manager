@@ -427,6 +427,11 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	// ---- own-bridge sessions (agent_shell_local.odin): the bridge seals, never the agent
 	case "agent.shell.start":
 		return Bridge_Agent_Route{kind = .Local, local_op = "shell.start"}
+	case "agent.shell.set_port":
+		return Bridge_Agent_Route{kind = .Local, local_op = "shell.set_port"}
+	// ---- app documents (agent_app_seal.odin): app orders and secrets only
+	case "agent.app.seal":
+		return Bridge_Agent_Route{kind = .Local, local_op = "app.seal"}
 
 	// ---- telemetry -------------------------------------------------------------
 	case "agent.telemetry.agents_count":
@@ -509,7 +514,9 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     // vault commands (bridge-local)
 	     "agent.vault.status", "agent.vault.seal", "agent.vault.open", "agent.vault.call",
 	     // own-bridge session start (bridge-local)
-	     "agent.shell.start",
+	     "agent.shell.start", "agent.shell.set_port",
+	     // app document sealing (bridge-local)
+	     "agent.app.seal",
 	     // telemetry (bridge-local)
 	     "agent.telemetry.agents_count":
 		return true
@@ -654,6 +661,8 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 	}
 	if op == "vault.seal" || op == "vault.open" || op == "vault.call" do return bridge_agent_vault_rpc(request_id, op, params, rec)
 	if op == "shell.start" do return bridge_agent_shell_start_rpc(request_id, params, rec)
+	if op == "shell.set_port" do return bridge_agent_shell_set_port_rpc(request_id, params, rec)
+	if op == "app.seal" do return bridge_agent_app_seal_rpc(request_id, params)
 	if op == "telemetry.agents_count" {
 		json := bridge_telemetry_agents_count_json()
 		defer delete(json)

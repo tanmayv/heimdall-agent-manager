@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 const { sealBridgeOp } = await import('../src/ui/api/sealedOp.ts');
 const { sealPermissionDecision } = await import('../src/ui/api/endpoints/extension.ts');
 const { saveBridgeBrowserConfig } = await import('../src/ui/components/browser/browserApi.ts');
-const { setActiveVaultKey, decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
+const { setActiveVaultKey, decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
 const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
 const { sealLspStart, lspWorkingDir } = await import('../src/ui/lsp/lspSeal.ts');
 
@@ -37,7 +37,7 @@ test('a sealed op is bound to the bridge, boot, kind and target, and carries its
   await unlocked(async (key) => {
     serve({ 'GET /bridges/brg_1/public-key': { unseal_boot_id: BOOT } });
     const sealed = await sealBridgeOp('brg_1', 'fs_delete', '/home/u/p', { path: 'a.txt', recursive: false }, () => 1_900_000_000_000);
-    const doc = JSON.parse(await decryptVaultText(sealed, key));
+    const doc = JSON.parse(await decryptVaultCommand(sealed, key));
     assert.deepEqual(Object.keys(doc).sort(), ['boot_id', 'bridge_id', 'kind', 'nonce', 'params', 'session_id', 'timestamp']);
     assert.equal(doc.bridge_id, 'brg_1');
     assert.equal(doc.boot_id, BOOT);
@@ -61,7 +61,7 @@ test('sealing refuses a locked device and an offline bridge', async () => {
 test('a permission decision is sealed for the agent instance bridge', async () => {
   await unlocked(async (key) => {
     serve({ 'GET /agent-instances/inst_1': { agent_instance_id: 'inst_1', bridge_id: 'brg_9' }, 'GET /bridges/brg_9/public-key': { unseal_boot_id: BOOT } });
-    const doc = JSON.parse(await decryptVaultText(await sealPermissionDecision('inst_1', 'blk_1', 'allow', 'ok'), key));
+    const doc = JSON.parse(await decryptVaultCommand(await sealPermissionDecision('inst_1', 'blk_1', 'allow', 'ok'), key));
     assert.equal(doc.bridge_id, 'brg_9');
     assert.equal(doc.kind, 'permission_decision');
     assert.equal(doc.session_id, 'blk_1');
@@ -78,7 +78,7 @@ test('saving the browser path sends the seal of that path', async () => {
     await saveBridgeBrowserConfig('brg_1', '/usr/bin/chromium');
     const put = calls.find((c) => c.method === 'PUT')!;
     assert.equal(put.body.browser_binary, '/usr/bin/chromium');
-    const doc = JSON.parse(await decryptVaultText(put.body.sealed_op, key));
+    const doc = JSON.parse(await decryptVaultCommand(put.body.sealed_op, key));
     assert.equal(doc.kind, 'browser_config');
     assert.equal(doc.session_id, 'brg_1');
     assert.deepEqual(doc.params, { browser_binary: '/usr/bin/chromium' });
@@ -106,7 +106,7 @@ test('git panel writes are sealed for the repo root with the values they act on'
       const res = await store.dispatch(thunk);
       assert.ok(!res?.error, `${kind} errored: ${JSON.stringify(res?.error)}`);
       const post = calls.filter((c) => c.method === 'POST' && c.path.includes(path)).at(-1)!;
-      const doc = JSON.parse(await decryptVaultText(post.body.sealed_op, key));
+      const doc = JSON.parse(await decryptVaultCommand(post.body.sealed_op, key));
       assert.equal(doc.kind, kind);
       assert.equal(doc.session_id, root);
       assert.deepEqual(doc.params, params);
@@ -123,7 +123,7 @@ test('lsp start seals the server the Hub resolves, bound to the bridge', async (
       },
     });
     const sealed = await sealLspStart({ bridgeId: 'brg_1', language: 'go', filePath: '/w/p/main.go', rootPath: '/w/p' });
-    const doc = JSON.parse(await decryptVaultText(sealed, key));
+    const doc = JSON.parse(await decryptVaultCommand(sealed, key));
     assert.equal(doc.kind, 'lsp_start');
     assert.equal(doc.bridge_id, 'brg_1');
     assert.equal(doc.session_id, 'brg_1');
@@ -150,7 +150,7 @@ test('setting a shell port seals the port for that session', async () => {
     assert.ok(!out.error, JSON.stringify(out.error));
     const post = calls.find((c) => c.method === 'POST')!;
     assert.equal(post.body.server_port, 8080);
-    const doc = JSON.parse(await decryptVaultText(post.body.sealed_op, key));
+    const doc = JSON.parse(await decryptVaultCommand(post.body.sealed_op, key));
     assert.equal(doc.kind, 'shell_set_port');
     assert.equal(doc.session_id, 'sh_1');
     assert.deepEqual(doc.params, { server_port: 8080 });

@@ -9,17 +9,18 @@
 import { cookieJsonFetch, cookieMutation } from '../../api/cookieFetch';
 import { appPath, envPath, type App, type AppEnvName, type AppGrant, type AppLink, type AppRelease, type AppRun, type AppVolume } from '../../api/endpoints/apps';
 import { fetchBridgeBootId, randomHex } from '../../api/endpoints/shells';
-import { bytesToBase64, containsVaultArmored, decryptEmbeddedVaultTokens, encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
+import { bytesToBase64, containsVaultArmored, decryptEmbeddedVaultTokens, encryptVaultCommand, getActiveVaultKey } from '../../utils/vaultContent';
 import type { InputDef, InputValues, PickedFile } from './inputTypes';
 
 export const FILE_PART_BYTES = 256 * 1024; // a bridge command holds 1 MiB, sealed and encoded
 
 const enc = encodeURIComponent;
 
+/** Seals an app document (grant, run input, volume delete, stored secret) as a command. */
 async function seal(document: object): Promise<string> {
   const key = getActiveVaultKey();
   if (!key) throw new Error('Unlock this device first. This is sealed here, so the Hub cannot read it.');
-  return encryptVaultText(JSON.stringify(document), key);
+  return encryptVaultCommand(JSON.stringify(document), key);
 }
 
 /** What makes a sealed document usable once, now, by one bridge process. */
