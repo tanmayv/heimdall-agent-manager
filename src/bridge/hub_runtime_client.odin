@@ -2130,6 +2130,41 @@ bridge_update_handoff_argv :: proc(current_exe, staged, current_version, target_
 	return args[:]
 }
 
+// A forced bridge_update that arrives while another update waits for agents
+// ends that wait (the "Update now" button while draining). Both flags are
+// atomics: the drain runs on a dispatch worker, the forced command is
+// answered on the hub loop thread before it would queue behind the running
+// update's ordering key.
+bridge_update_draining: bool
+bridge_update_force_requested: bool
+
+bridge_runtime_launch_count :: proc() -> int {
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	return len(bridge_runtime_launches)
+}
+
+// bridge_update_wait_for_agents waits until no agent runs, the timeout passes or
+// a forced update ends the wait (bridge_update_force_running_drain).
+bridge_update_wait_for_agents :: proc(drain_timeout_seconds: int, active_count: proc() -> int, poll := 250 * time.Millisecond) {
+	sync.atomic_store(&bridge_update_force_requested, false)
+	sync.atomic_store(&bridge_update_draining, true)
+	defer sync.atomic_store(&bridge_update_draining, false)
+	deadline := time.to_unix_nanoseconds(time.now()) + i64(drain_timeout_seconds) * 1_000_000_000
+	for time.to_unix_nanoseconds(time.now()) < deadline {
+		if active_count() == 0 || sync.atomic_load(&bridge_update_force_requested) do return
+		time.sleep(poll)
+	}
+}
+
+// bridge_update_force_running_drain ends a running update's wait for agents.
+// false when no update is draining: the forced command then runs normally.
+bridge_update_force_running_drain :: proc() -> bool {
+	if !sync.atomic_load(&bridge_update_draining) do return false
+	sync.atomic_store(&bridge_update_force_requested, true)
+	return true
+}
+
 bridge_runtime_apply_update :: proc(
 	conn: ^ws.Connection,
 	command_id, target_version, download_url, sha256: string,
@@ -2157,14 +2192,7 @@ bridge_runtime_apply_update :: proc(
 	// 1. Drain active tasks if not forced
 	if !force && drain_timeout_seconds > 0 {
 		_ = bridge_update_send_progress(conn, command_id, "draining", 5, "Waiting for active agent tasks to finish...")
-		deadline := time.to_unix_nanoseconds(time.now()) + i64(drain_timeout_seconds) * 1_000_000_000
-		for time.to_unix_nanoseconds(time.now()) < deadline {
-			sync.mutex_lock(&bridge_runtime_mutex)
-			count := len(bridge_runtime_launches)
-			sync.mutex_unlock(&bridge_runtime_mutex)
-			if count == 0 do break
-			time.sleep(1000 * time.Millisecond)
-		}
+		bridge_update_wait_for_agents(drain_timeout_seconds, bridge_runtime_launch_count)
 	}
 	_ = bridge_update_send_progress(conn, command_id, "preparing", 10, "Preparing update staging directory...")
 

@@ -203,9 +203,9 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
       <div key={id} data-debug-id={`settings-bridge-row-${id}`} className="min-w-0 space-y-8">
         {bridge.plan_disabled_at ? <Alert tone="warning">This bridge is over your plan's limit. <a href="#/settings/account" data-debug-id={`settings-bridge-plan-upgrade-${id}`} className="underline">Upgrade your plan to enable it</a></Alert> : null}
 
-        <BridgeUpdateSection key={id} bridge={bridge} id={id} ready={bridgeReady(bridge)} />
+        <BridgeUpdateSection bridge={bridge} id={id} ready={bridgeReady(bridge)} />
 
-        <ProviderProfilesSurface key={id} bridge={bridge} />
+        <ProviderProfilesSurface bridge={bridge} />
 
         <section className="space-y-3" aria-labelledby={`bridge-access-${id}`}>
           <Text as="h2" role="heading" id={`bridge-access-${id}`}>Access</Text>
