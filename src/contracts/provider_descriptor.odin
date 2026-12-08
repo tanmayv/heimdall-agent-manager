@@ -110,6 +110,12 @@ Provider_Descriptor :: struct {
 	// is not counted as consumption (Antigravity counts cached reads outside
 	// inputTokens, so its numbers do not fit the generic ACP mapping).
 	usage_context_only:     bool,
+	// ACP PromptResponse usage reports inputTokens WITHOUT the cache reads
+	// and writes (Anthropic semantics: claude-agent-acp 0.108.0
+	// session-usage.js tallyTotal sums all four counters), so
+	// cachedReadTokens/cachedWriteTokens are added to it, not carved out of
+	// it. Unset: the ACP schema reading, inputTokens includes the cache.
+	usage_input_excludes_cache: bool,
 	install_hint:           string,
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
@@ -140,6 +146,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Claude_Plugin, extension_dir = "claude-code", extension_marketplace = "heimdall",
 		model_probe = .Claude_Control,
+		usage_input_excludes_cache = true,
 		install_hint = "install Claude Code",
 		auth_guidance = "Run claude /login on the bridge host using the selected provider profile, then restart this instance.",
 		fault_rules = {

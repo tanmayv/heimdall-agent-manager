@@ -198,7 +198,9 @@ acp_driver_acp_usage_cost_and_prompt_samples :: proc(t: ^testing.T) {
     if !testing.expect_value(t, len(out), 1) do return
     testing.expect_value(t, out[0].kind, contracts.Usage_Sample_Kind.Request)
     testing.expect_value(t, out[0].key, "s:msg_1:7")
-    testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 400, cache_read = 2000, cache_write = 100, output = 500, reasoning = 40})
+    // Claude's inputTokens excludes the cache (usage_input_excludes_cache):
+    // the cache counters are kept whole, on top of the uncached input.
+    testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 2500, cache_read = 2000, cache_write = 100, output = 500, reasoning = 40})
     // The session reports its own cost: a zero reported delta keeps the estimate out.
     testing.expect(t, out[0].cost_kind == .Delta && out[0].cost_micros == 0)
     // Without a reported cost the prompt is estimated; a response without usage adds nothing.
@@ -207,6 +209,27 @@ acp_driver_acp_usage_cost_and_prompt_samples :: proc(t: ^testing.T) {
     acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("8"), usage, &out)
     acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("9"), acp_event_object(`{"stopReason":"end_turn"}`), &out)
     testing.expect(t, len(out) == 1 && out[0].cost_kind == .None)
+    // A provider with the ACP schema reading (inputTokens includes the cache)
+    // carves the cache out of the input, clamped to it.
+    generic := ACP_Runtime{session = "s", provider = "opencode"}
+    generic.d.current_input = "msg_1"
+    clear(&out)
+    acp_driver_acp_prompt_usage(&generic, ACP_RPC_ID("2"), usage, &out)
+    if testing.expect_value(t, len(out), 1) {
+        testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 400, cache_read = 2000, cache_write = 100, output = 500, reasoning = 40})
+    }
+    clear(&out)
+    acp_driver_acp_prompt_usage(&generic, ACP_RPC_ID("3"), acp_event_object(`{"usage":{"inputTokens":100,"outputTokens":5,"cachedReadTokens":80,"cachedWriteTokens":50}}`), &out)
+    if testing.expect_value(t, len(out), 1) {
+        testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 0, cache_read = 80, cache_write = 20, output = 5})
+    }
+    // Claude with cache counters larger than inputTokens (a ~190K-context
+    // turn: 3 uncached, 189K read, 1.2K written) keeps every cache token.
+    clear(&out)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("10"), acp_event_object(`{"usage":{"inputTokens":3,"outputTokens":900,"cachedReadTokens":189000,"cachedWriteTokens":1200}}`), &out)
+    if testing.expect_value(t, len(out), 1) {
+        testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 3, cache_read = 189000, cache_write = 1200, output = 900})
+    }
     // Antigravity stays context-only: no cost, no prompt samples.
     ag := ACP_Runtime{session = "s", provider = "antigravity"}
     clear(&out)
@@ -345,9 +368,10 @@ acp_usage_reported_cost_counts_deltas_and_wins :: proc(t: ^testing.T) {
     // of the effective cost because the session reports cost.
     f.r.initialized = true; f.r.d.ready = true; acp_runtime_replace(&f.r.d.phase, "ready")
     testing.expect(t, t4_runtime_call(&f, "compact"))
-    t4_runtime_reply(t, &f, 0, `{"stopReason":"end_turn","usage":{"totalTokens":3000,"inputTokens":2500,"outputTokens":500,"cachedReadTokens":2000,"cachedWriteTokens":100}}`, 5)
+    t4_runtime_reply(t, &f, 0, `{"stopReason":"end_turn","usage":{"totalTokens":5100,"inputTokens":2500,"outputTokens":500,"cachedReadTokens":2000,"cachedWriteTokens":100}}`, 5)
     l = usage_test_ledger(instance)
-    testing.expect_value(t, l.totals, contracts.Usage_Channels{input_uncached = 400, cache_read = 2000, cache_write = 100, output = 500})
+    // Claude's inputTokens excludes the cache (usage_input_excludes_cache).
+    testing.expect_value(t, l.totals, contracts.Usage_Channels{input_uncached = 2500, cache_read = 2000, cache_write = 100, output = 500})
     testing.expect_value(t, l.requests, i64(1))
     testing.expect_value(t, l.cost_micros, i64(500000))
     testing.expect(t, l.cost_estimate_micros > 0, "the prompt was priced, but its estimate does not count")

@@ -422,7 +422,9 @@ acp_usd_micros :: proc(cost: json.Object) -> (micros: i64, ok: bool) {
 // the prompt's own usage, so it becomes a Request sample keyed by the
 // session, the input and the prompt's request id (unique across reconnects,
 // which restart request ids). inputTokens includes the cache reads and
-// writes; thoughts are part of the output. Once the session reported its own
+// writes unless the descriptor sets usage_input_excludes_cache (Claude: then
+// inputTokens is the uncached input and the cache counters stand on their
+// own); thoughts are part of the output. Once the session reported its own
 // cost the sample carries a zero reported cost delta, so the estimate is not
 // added to the reported cost.
 acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: json.Object, out: ^[dynamic]contracts.Usage_Sample) {
@@ -435,11 +437,18 @@ acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: jso
     read, _ := acp_event_integer(usage, "cachedReadTokens")
     write, _ := acp_event_integer(usage, "cachedWriteTokens")
     thought, _ := acp_event_integer(usage, "thoughtTokens")
-    read = clamp(read, 0, input)
-    write = clamp(write, 0, input - read)
+    uncached: i64
+    if d, _ := contracts.provider_descriptor(r.provider); d.usage_input_excludes_cache {
+        read, write = max(read, 0), max(write, 0)
+        uncached = input
+    } else {
+        read = clamp(read, 0, input)
+        write = clamp(write, 0, input - read)
+        uncached = input - read - write
+    }
     sample := contracts.Usage_Sample{kind = .Request, model = acp_driver_acp_usage_model(r),
         key = strings.concatenate({r.session, ":", r.d.current_input, ":", string(id)}, context.temp_allocator),
-        channels = {input_uncached = input - read - write, cache_read = read, cache_write = write, output = output, reasoning = clamp(thought, 0, output)}}
+        channels = {input_uncached = uncached, cache_read = read, cache_write = write, output = output, reasoning = clamp(thought, 0, output)}}
     if r.usage_cost_reported do sample.cost_kind = .Delta
     append(out, sample)
 }

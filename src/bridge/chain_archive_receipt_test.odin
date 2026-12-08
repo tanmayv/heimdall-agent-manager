@@ -1,6 +1,8 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:sync"
 import "core:testing"
 import vault "odin_test:lib/vault"
@@ -58,4 +60,58 @@ test_archive_report_agent_route_is_read_only :: proc(t: ^testing.T) {
 	testing.expect(t,route.kind==.Raw && !route.send_body)
 	testing.expect_value(t,route.path[len(route.path)-1],"archive-readiness")
 	testing.expect_value(t,len(route.query),2)
+}
+
+// The incremental change feed reads the digest receipt id from the
+// description ciphertext after decrypting it: the ciphertext must still be
+// alive then (a use-after-free here crashed the bridge mid-turn on 2026-12-08).
+@(test)
+test_chain_search_parse_changes_keeps_digest_receipt_id :: proc(t: ^testing.T) {
+	kr := test_keyring_two_epochs(TEST_VAULT_KEY_HEX,TEST_ENC_VAULT_KEY)
+	defer vault.keyring_wipe(&kr)
+	sealed := test_vault_seal("tungsten change receipt",TEST_ENC_VAULT_KEY,2)
+	defer delete(sealed)
+	// Freed memory is zeroed, so a read after free sees no "vault:" prefix
+	// (and no receipt id) instead of the stale bytes.
+	poison := Test_Poison_Allocator{backing = context.allocator}
+	poison.sizes.allocator = runtime.heap_allocator()
+	defer delete(poison.sizes)
+	context.allocator = test_poison_allocator(&poison)
+	body := fmt.tprintf(`{{"data":{{"next_revision":3,"documents":[{{"revision":3,"operation":"upsert",
+	"chain_id":"chain_digest_change","status":"completed","digest_completion_id":91,"description":"%s"}},
+	{{"revision":3,"operation":"delete","chain_id":"chain_digest_gone"}}]}}}}`,sealed)
+	changes, next, has_more, parsed := bridge_task_chain_search_parse_changes(body,&kr)
+	defer bridge_task_chain_search_changes_destroy(changes)
+	if !testing.expect(t,parsed && len(changes)==2 && next==3 && !has_more) do return
+	testing.expect_value(t,changes[0].document.description,"tungsten change receipt")
+	testing.expect_value(t,changes[0].document.digest_completion_id,i64(91))
+	testing.expect_value(t,changes[1].operation,"delete")
+}
+
+// Test_Poison_Allocator zeroes every block it frees, so a use after free
+// reads zeros deterministically.
+Test_Poison_Allocator :: struct {
+	backing: runtime.Allocator,
+	sizes:   map[rawptr]int,
+}
+
+test_poison_allocator :: proc(p: ^Test_Poison_Allocator) -> runtime.Allocator {
+	return {procedure = test_poison_allocator_proc, data = p}
+}
+
+test_poison_allocator_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int,
+                                   old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	p := cast(^Test_Poison_Allocator)data
+	if (mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed) && old_memory != nil {
+		if n, known := p.sizes[old_memory]; known && mode == .Free do mem.zero(old_memory, n)
+		delete_key(&p.sizes, old_memory)
+	}
+	result, err := p.backing.procedure(p.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if err == nil && raw_data(result) != nil do p.sizes[raw_data(result)] = len(result)
+	case .Free_All:
+		clear(&p.sizes)
+	}
+	return result, err
 }

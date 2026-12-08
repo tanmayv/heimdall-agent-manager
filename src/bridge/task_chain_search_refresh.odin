@@ -120,7 +120,9 @@ bridge_task_chain_search_parse_changes :: proc(body: string, kr: ^vault.Vault_Ke
 			description_ciphertext := bridge_provider_json_extract_string(object, "description", "")
 			title, title_ok := bridge_vault_decrypt_field(title_ciphertext, kr)
 			description, description_ok := bridge_vault_decrypt_field(description_ciphertext, kr)
-			delete(title_ciphertext); delete(description_ciphertext)
+			// The ciphertexts live until the end of the iteration:
+			// bridge_chain_digest_receipt_id reads description_ciphertext below.
+			defer { delete(title_ciphertext); delete(description_ciphertext) }
 			if !title_ok || !description_ok {
 				delete(title); delete(description); delete(operation); delete(chain_id)
 				return bridge_task_chain_search_change_parse_failure(&out)
