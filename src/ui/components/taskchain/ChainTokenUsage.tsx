@@ -31,7 +31,19 @@ export function figuresTitle(f: ChainTokenFigures): string {
   }
   const cost = costLabel(f.costUsd, f.costSource, f.pricedAll);
   if (cost) parts.push(`${cost.text}: ${cost.title}`);
+  if (f.toolCalls !== null) parts.push(toolCallsLabel(f.toolCalls));
   parts.push(`~${f.estToolTokens.toLocaleString()} est. tool tokens`, `${f.runs} run${f.runs === 1 ? '' : 's'}`);
+  return parts.join(' · ');
+}
+
+function toolCallsLabel(calls: number): string {
+  return `${calls.toLocaleString()} tool call${calls === 1 ? '' : 's'}`;
+}
+
+/** Chain total activity line: tool calls (when the hub sends them), tool-traffic estimate, runs. */
+export function totalActivityText(f: ChainTokenFigures): string {
+  const parts = f.toolCalls !== null ? [toolCallsLabel(f.toolCalls)] : [];
+  parts.push(`~${formatTokens(f.estToolTokens)} tool tokens`, `${f.runs} run${f.runs === 1 ? '' : 's'}`);
   return parts.join(' · ');
 }
 
@@ -107,7 +119,7 @@ function AgentRow({ agent, total }: { agent: ChainTokenAgent; total: ChainTokenF
             <span className="block text-caption text-faint">
               {`${instances} instance${instances === 1 ? '' : 's'}`}
               {agent.liveInstances ? ` · ${agent.liveInstances} live` : ''}
-              {agent.hasData ? ` · ${agent.lifetime.runs} run${agent.lifetime.runs === 1 ? '' : 's'} · ${share}% of chain` : ' · no data yet'}
+              {agent.hasData ? ` · ${agent.lifetime.runs} run${agent.lifetime.runs === 1 ? '' : 's'}${agent.lifetime.toolCalls !== null ? ` · ${toolCallsLabel(agent.lifetime.toolCalls)}` : ''} · ${share}% of chain` : ' · no data yet'}
             </span>
           </span>
           <ContextCell context={agent.context} debugId={`chain-token-usage-agent-context-${agent.agentId}`} unsupported={agent.contextCapability === 'unsupported'} waiting={agent.contextCapability === 'waiting'} provider={agent.unsupportedProviders.join(', ')} />
@@ -146,8 +158,12 @@ export function ChainTokenUsageView({ usage }: { usage: ChainTokenUsage | null }
           <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span className="text-body-sm font-medium text-primary">Chain total</span>
             <ConsumptionBasisBadge consumptionRuns={t.consumptionRuns} legacyRuns={t.legacyRuns} debugId="chain-token-usage-total-basis" />
-            <span className="text-caption text-faint">
-              {`~${formatTokens(t.estToolTokens)} tool · ${t.runs} run${t.runs === 1 ? '' : 's'}`}
+            <span
+              data-debug-id="chain-token-usage-total-activity"
+              title="Tool calls and their estimated input + output tokens, over every run on this chain"
+              className="text-caption tabular-nums text-faint"
+            >
+              {totalActivityText(t)}
             </span>
           </span>
           <ConsumedCell figures={t} hasData debugId="chain-token-usage-total-value" strong />

@@ -196,6 +196,9 @@ Agent_Instance :: struct {
 	token_cost_reported: int,
 	token_consumption_runs: int,
 	token_total_legacy_tokens: i64,
+	// token_total_tool_calls sums counted runs' tool_calls (migration 357;
+	// runs counted before it add 0).
+	token_total_tool_calls: i64,
 	// permission_mode is this instance's override of the agent's mode: "" inherits
 	// (agents.permission_mode), "yolo" / "ask" override. agent_permission_mode is
 	// the owning agent's mode, read alongside the row. Both are always static

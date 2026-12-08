@@ -26,6 +26,9 @@ Chain_Token_Figures :: struct {
 	context_tokens:  i64, // sum over runs of each run's (last) context size
 	est_tool_tokens: i64,
 	output_tokens:   i64,
+	// Tool calls of every run (counted runs' totals + the uncounted snapshot,
+	// never both for the same run, like the other figures).
+	tool_calls:      i64,
 	runs:            int, // counted runs + the uncounted latest run, if any
 	// Consumption of the runs that reported it (consumption_runs of them).
 	consumed_input:       i64, // uncached input
@@ -63,6 +66,7 @@ chain_token_figures_add :: proc(dst: ^Chain_Token_Figures, src: Chain_Token_Figu
 	dst.context_tokens += src.context_tokens
 	dst.est_tool_tokens += src.est_tool_tokens
 	dst.output_tokens += src.output_tokens
+	dst.tool_calls += src.tool_calls
 	dst.runs += src.runs
 	dst.consumed_input += src.consumed_input
 	dst.consumed_cache_read += src.consumed_cache_read
@@ -78,7 +82,7 @@ chain_token_figures_add :: proc(dst: ^Chain_Token_Figures, src: Chain_Token_Figu
 
 // chain_token_figures_from_run is one run's figures (a live or uncounted run).
 chain_token_figures_from_run :: proc(r: Agent_Token_Run_Totals) -> Chain_Token_Figures {
-	f := Chain_Token_Figures{context_tokens = r.context_tokens, est_tool_tokens = r.est_tool_tokens, output_tokens = r.output_tokens, runs = 1}
+	f := Chain_Token_Figures{context_tokens = r.context_tokens, est_tool_tokens = r.est_tool_tokens, output_tokens = r.output_tokens, tool_calls = r.tool_calls, runs = 1}
 	if r.has_consumption {
 		c := r.consumption
 		f.consumed_input, f.consumed_cache_read, f.consumed_cache_write = c.input, c.cache_read, c.cache_write
@@ -174,6 +178,7 @@ chain_token_instance_from :: proc(inst: Agent_Instance) -> Chain_Token_Instance 
 			context_tokens = inst.token_total_context_tokens,
 			est_tool_tokens = inst.token_total_est_tool_tokens,
 			output_tokens = inst.token_total_output_tokens,
+			tool_calls = inst.token_total_tool_calls,
 			runs = inst.token_runs_counted,
 			consumed_input = inst.token_total_input_uncached,
 			consumed_cache_read = inst.token_total_cache_read,

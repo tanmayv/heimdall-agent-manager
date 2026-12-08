@@ -49,7 +49,7 @@ test('normalizes the payload (and its {data} envelope); per-agent and per-instan
   assert.equal(u.agents.length, 2);
   // PAYLOAD is an older hub's (no `consumed`): context + output, every run legacy.
   assert.deepEqual(u.total, {
-    totalTokens: 534920, contextTokens: 530000, estToolTokens: 7840, outputTokens: 4920, runs: 5,
+    totalTokens: 534920, contextTokens: 530000, estToolTokens: 7840, outputTokens: 4920, toolCalls: null, runs: 5,
     consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: true, consumptionRuns: 0, legacyRuns: 5,
   });
   const w = u.agents[0];
@@ -78,8 +78,8 @@ test('missing / malformed data yields the empty state, never a crash', async () 
   }
   // Partial figures default to 0, total derived from context + output.
   const none = { consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: false, consumptionRuns: 0, legacyRuns: 0 };
-  assert.deepEqual(model.normalizeFigures({ context_tokens: 10, output_tokens: 5 }), { totalTokens: 15, contextTokens: 10, estToolTokens: 0, outputTokens: 5, runs: 0, ...none });
-  assert.deepEqual(model.normalizeFigures({ context_tokens: -3, runs: 'x' }), { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0, ...none });
+  assert.deepEqual(model.normalizeFigures({ context_tokens: 10, output_tokens: 5 }), { totalTokens: 15, contextTokens: 10, estToolTokens: 0, outputTokens: 5, toolCalls: null, runs: 0, ...none });
+  assert.deepEqual(model.normalizeFigures({ context_tokens: -3, runs: 'x', tool_calls: -1 }), { totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, toolCalls: null, runs: 0, ...none });
 });
 
 test('renders per-agent rows (lifetime + context %), instance rows and the chain total', async () => {
@@ -318,4 +318,27 @@ test('a new hub whose runs are all legacy (consumption_runs 0) shows the legacy 
   assert.doesNotMatch(html, /chain-token-usage-total-breakdown|legacy-remainder/);
   assert.match(html, /data-debug-id="chain-token-usage-total-legacy"[^>]*>context 28K \(sum of runs\) \+ output 2K</);
   assert.match(html, /data-debug-id="chain-token-usage-total-basis" data-consumption-basis="legacy"/);
+});
+
+test('tool calls: chain total activity line, agent caption and tooltip; absent from an older hub', async () => {
+  const withCalls = (f: Record<string, unknown>, calls: number) => ({ ...f, tool_calls: calls });
+  const payload = {
+    ...PAYLOAD,
+    total: withCalls(PAYLOAD.total, 1234),
+    agents: PAYLOAD.agents.map((a, i) => ({ ...a, lifetime: withCalls(a.lifetime, i === 0 ? 1233 : 1) })),
+  };
+  const u = model.normalizeChainTokenUsage(payload)!;
+  assert.equal(u.total.toolCalls, 1234);
+  assert.equal(u.agents[1].lifetime.toolCalls, 1);
+  assert.equal(model.normalizeFigures({ tool_calls: 0 }).toolCalls, 0);
+  const html = await render(view.ChainTokenUsageView({ usage: u }));
+  assert.match(html, /data-debug-id="chain-token-usage-total-activity"[^>]*>1,234 tool calls · ~7\.8K tool tokens · 5 runs</);
+  assert.match(html, /4 runs · 1,233 tool calls · 96% of chain/);
+  assert.match(html, /1 run · 1 tool call · 4% of chain/);
+  assert.match(view.figuresTitle(u.total), / · 1,234 tool calls · ~7,840 est\. tool tokens · 5 runs$/);
+  // An older hub sends no tool_calls: no count is invented.
+  const old = await render(view.ChainTokenUsageView({ usage: model.normalizeChainTokenUsage(PAYLOAD) }));
+  assert.match(old, /data-debug-id="chain-token-usage-total-activity"[^>]*>~7\.8K tool tokens · 5 runs</);
+  assert.doesNotMatch(old, /tool call/);
+  assert.doesNotMatch(view.figuresTitle(model.normalizeChainTokenUsage(PAYLOAD)!.total), /tool call/);
 });

@@ -67,10 +67,10 @@ test_token_totals_added_once_per_run :: proc(t: ^testing.T) {
 	defer close(&conn)
 	if !ok do return
 
-	added, err := iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 120_000, est_tool_tokens = 3_000, output_tokens = 800})
+	added, err := iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 120_000, est_tool_tokens = 3_000, output_tokens = 800, tool_calls = 42})
 	testing.expect(t, added, err.message)
 	// The bridge repeats the final on later frames / a stop retry: no double count.
-	added, _ = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 120_000, est_tool_tokens = 3_000, output_tokens = 800})
+	added, _ = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 120_000, est_tool_tokens = 3_000, output_tokens = 800, tool_calls = 42})
 	testing.expect(t, !added, "a retried final for a counted run is a no-op")
 	added, _ = iface.agent_add_token_totals(&repo, "inst_tok", "brg_other", 2, domain.Agent_Token_Run_Totals{context_tokens = 1, est_tool_tokens = 1, output_tokens = 1})
 	testing.expect(t, !added, "another bridge cannot add totals")
@@ -85,19 +85,21 @@ test_token_totals_added_once_per_run :: proc(t: ^testing.T) {
 	testing.expect_value(t, inst.token_totals_last_run, 1)
 	domain.agent_instance_destroy(&inst)
 
-	added, err = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 2, domain.Agent_Token_Run_Totals{context_tokens = 30_000, est_tool_tokens = 500, output_tokens = 200})
+	added, err = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 2, domain.Agent_Token_Run_Totals{context_tokens = 30_000, est_tool_tokens = 500, output_tokens = 200, tool_calls = 8})
 	testing.expect(t, added, err.message)
-	added, _ = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 999, est_tool_tokens = 999, output_tokens = 999})
+	added, _ = iface.agent_add_token_totals(&repo, "inst_tok", "brg_tok", 1, domain.Agent_Token_Run_Totals{context_tokens = 999, est_tool_tokens = 999, output_tokens = 999, tool_calls = 999})
 	testing.expect(t, !added, "an older run arriving late is a no-op")
 
 	inst = tok_repo_get(t, &repo)
 	testing.expect_value(t, inst.token_total_context_tokens, 150_000)
 	testing.expect_value(t, inst.token_total_est_tool_tokens, 3_500)
 	testing.expect_value(t, inst.token_total_output_tokens, 1_000)
+	testing.expect_value(t, inst.token_total_tool_calls, i64(50))
 	testing.expect_value(t, inst.token_runs_counted, 2)
 	testing.expect_value(t, inst.token_totals_last_run, 2)
+	testing.expect_value(t, domain.chain_token_instance_from(inst).counted.tool_calls, i64(50))
 	totals := domain.agent_token_totals_json(inst, context.temp_allocator)
-	testing.expect_value(t, totals, `{"total_context_tokens":150000,"total_est_tool_tokens":3500,"total_output_tokens":1000,"runs_counted":2,"last_run_counted":2}`)
+	testing.expect_value(t, totals, `{"total_context_tokens":150000,"total_est_tool_tokens":3500,"total_output_tokens":1000,"total_tool_calls":50,"runs_counted":2,"last_run_counted":2}`)
 	domain.agent_instance_destroy(&inst)
 }
 

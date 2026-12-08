@@ -2333,7 +2333,7 @@ print_help_task_chain :: proc() {
 	fmt.println("  fleet <list|set|pause|resume>       Manage same-owner fleet capacities, placement, and dispatch pause.")
 	fmt.println("  token-usage [<chain-id>]            Per-agent (and per-instance) + chain total token usage, JSON:")
 	fmt.println("                                      total_tokens = consumption; consumed{input,cache_read,cache_write,")
-	fmt.println("                                      output,reasoning}, cost_usd, cost_source, partial (legacy runs).")
+	fmt.println("                                      output,reasoning}, cost_usd, cost_source, partial (legacy runs), tool_calls.")
 	fmt.println("")
 	fmt.println("MIXED-WORK GRAPH (every chain is mixed_work: tickets and workflow runs share one graph)")
 	fmt.println("  Refs are typed: task:<task-id> (an ordinary ticket) or workflow_run:<run-id> (a whole run;")

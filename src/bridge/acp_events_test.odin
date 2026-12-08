@@ -234,6 +234,54 @@ test_acp_edit_diff_allocator_ownership :: proc(t: ^testing.T) {
     }
 }
 
+// ACP tool.end carries contract metrics sized from the pre-clip rawInput and
+// rawOutput (content only when no rawOutput came), so the shared token counter
+// grows est_tokens_total for every ACP provider, not only hook extensions.
+@(test)
+t5_acp_tool_end_carries_byte_metrics :: proc(t:^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex);defer sync.mutex_unlock(&bridge_test_config_mutex)
+    previous_records:=bridge_local_token_records
+    bridge_local_token_records=make([dynamic]Bridge_Local_Agent_Token_Record,allocator=runtime.heap_allocator())
+    defer { delete(bridge_local_token_records);bridge_local_token_records=previous_records }
+    previous:=acp_events_ingest;acp_events_ingest=t5_ingest;defer {acp_events_ingest=previous;t5_reset_events()}
+    f:T4_Runtime_Test;t5_fixture_open(&f);defer {f.r.d.stopped=true;acp_runtime_destroy(f.r);acp_test_delete(&f.f);bridge_runtime_set_status("inst_t5_events","stopped","idle")}
+    // rawInput {"command":"pwd"} is 17 bytes; rawOutput {"ok":true} is 11 and wins over content.
+    t5_update(&f,t,1,`{"sessionUpdate":"tool_call","toolCallId":"a","name":"Bash","status":"pending","rawInput":{"command":"pwd"}}`)
+    t5_update(&f,t,2,`{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"ok":true},"content":[{"type":"content","content":{"type":"text","text":"ok"}}]}`)
+    // No rawOutput: the content rendering is the response. The output exceeds
+    // the 64 KiB cache clip but is still sized in full.
+    big:=strings.repeat("x",70000,context.temp_allocator)
+    t5_update(&f,t,3,`{"sessionUpdate":"tool_call","toolCallId":"b","name":"Read","status":"in_progress","rawInput":{}}`)
+    t5_update(&f,t,4,fmt.tprintf(`{{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","content":"%s"}}`,big))
+    // A call the turn ends without a terminal update still reports its input.
+    t5_update(&f,t,5,`{"sessionUpdate":"tool_call","toolCallId":"c","name":"Bash","status":"in_progress","rawInput":{"command":"sleep"}}`)
+    t5_fixture_command(&f,"finish")
+    ends:=make([dynamic]contracts.Ext_Event,allocator=context.temp_allocator)
+    defer for &ev in ends do contracts.ext_event_destroy(&ev)
+    for raw in t5_events {
+        if !strings.contains(raw,`"event":"tool.end"`) do continue
+        ev,err:=contracts.ext_parse_event(raw)
+        testing.expect_value(t,err,contracts.Ext_Error.None)
+        append(&ends,ev)
+    }
+    testing.expect_value(t,len(ends),3)
+    if len(ends)!=3 do return
+    testing.expect(t,ends[0].has_metrics)
+    testing.expect_value(t,ends[0].metrics.input_bytes,i64(17))
+    testing.expect_value(t,ends[0].metrics.response_bytes,i64(11))
+    testing.expect_value(t,ends[0].metrics.est_tokens,i64(7))
+    testing.expect_value(t,ends[1].metrics.input_bytes,i64(2))
+    testing.expect_value(t,ends[1].metrics.response_bytes,i64(70002))
+    testing.expect_value(t,ends[2].tool_use_id,"c")
+    testing.expect_value(t,ends[2].metrics.input_bytes,i64(19))
+    testing.expect_value(t,ends[2].metrics.response_bytes,i64(0))
+    // The shared counter turns them into tool traffic.
+    u:Bridge_Ext_Token_Usage;defer bridge_ext_token_usage_destroy(&u)
+    for ev in ends do bridge_ext_token_usage_apply(&u,ev,1000)
+    testing.expect_value(t,u.tool_calls,i64(3))
+    testing.expect_value(t,u.est_tokens_total,i64(7+17501+5))
+}
+
 @(test)
 t5_acp_permission_cancelled_and_turn_continues :: proc(t:^testing.T) {
     sync.mutex_lock(&bridge_test_config_mutex);defer sync.mutex_unlock(&bridge_test_config_mutex)

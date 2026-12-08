@@ -14,7 +14,7 @@ package http
 //                           has_data, snapshot_counted, lifetime: Figures,
 //                           counted?: Figures, run_count?, context_pct?,
 //                           context_tokens?, context_window?, window_source?}]}]}
-//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs,
+//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, tool_calls, runs,
 //              consumed: {input, cache_read, cache_write, output, reasoning},
 //              cost_usd, cost_source, priced_all, partial, consumption_runs,
 //              legacy_runs}
@@ -23,6 +23,7 @@ package http
 //     once; reasoning is a subset of output. Runs whose bridge reported no
 //     consumption (older bridges, or runs counted before migration 353) add
 //     their old context + output instead, and set partial=true.
+//   tool_calls: tool calls (tool.end events) summed over runs, each run once.
 //   context_tokens / output_tokens keep their old meaning (sum of each run's
 //     last context size / output) and are NOT consumption.
 //   cost_usd: decimal USD (6 places) summed over runs with consumption;
@@ -66,8 +67,8 @@ task_chain_token_usage_handler :: proc(ctx: rawptr, req: Request) -> Response {
 }
 
 write_chain_token_figures_json :: proc(b: ^strings.Builder, f: domain.Chain_Token_Figures) {
-	strings.write_string(b, fmt.tprintf("{{\"total_tokens\":%d,\"context_tokens\":%d,\"est_tool_tokens\":%d,\"output_tokens\":%d,\"runs\":%d",
-		domain.chain_token_figures_total(f), f.context_tokens, f.est_tool_tokens, f.output_tokens, f.runs))
+	strings.write_string(b, fmt.tprintf("{{\"total_tokens\":%d,\"context_tokens\":%d,\"est_tool_tokens\":%d,\"output_tokens\":%d,\"tool_calls\":%d,\"runs\":%d",
+		domain.chain_token_figures_total(f), f.context_tokens, f.est_tool_tokens, f.output_tokens, f.tool_calls, f.runs))
 	strings.write_string(b, fmt.tprintf(",\"consumed\":{{\"input\":%d,\"cache_read\":%d,\"cache_write\":%d,\"output\":%d,\"reasoning\":%d}}",
 		f.consumed_input, f.consumed_cache_read, f.consumed_cache_write, f.consumed_output, f.consumed_reasoning))
 	strings.write_string(b, fmt.tprintf(",\"cost_usd\":%s,\"cost_source\":\"%s\",\"priced_all\":%v,\"partial\":%v,\"consumption_runs\":%d,\"legacy_runs\":%d}}",

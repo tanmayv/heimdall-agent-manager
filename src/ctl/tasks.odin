@@ -193,7 +193,7 @@ print_task_chains_help :: proc(action: string) {
 	fmt.println("  fleet <list|set>                        manage chain fleet capacities")
 	fmt.println("  token-usage [<chain-id>]                per-agent + chain total token usage (JSON): total_tokens = consumption,")
 	fmt.println("                                          consumed{input,cache_read,cache_write,output,reasoning}, cost_usd,")
-	fmt.println("                                          cost_source, partial (some runs only have legacy context+output)")
+	fmt.println("                                          cost_source, partial (some runs only have legacy context+output), tool_calls")
     fmt.println("  graph [<chain-id>]                     read dependencies (with ids), scope and current work_revision")
     fmt.println("  depend [<chain-id>] --item task:ID|workflow_run:ID --on task:ID|workflow_run:ID")
     fmt.println("  remove-dependency [<chain-id>] --dependency ID --reason TEXT")

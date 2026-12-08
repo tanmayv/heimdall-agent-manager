@@ -12,6 +12,10 @@ ACP_Tool_State :: struct {
     id, name, kind, title, input, output, status, content: string,
     started, ended, payload_truncated: bool,
     diffs: [dynamic]string,
+    // Pre-clip JSON sizes of the latest rawInput, rawOutput and content. They
+    // survive the 64 KiB cache clip and telemetry pressure, so tool.end can
+    // size the native call (contract metrics) like the hook extensions do.
+    input_bytes, output_bytes, content_bytes: i64,
 }
 
 ACP_TOOLS_ACTIVE_MAX :: 512
@@ -56,6 +60,18 @@ acp_tool_clear :: proc(field:^string) {
     acp_runtime_replace(field,"")
 }
 
+// Tool traffic for tool.end metrics. rawOutput is the native result; content
+// is the adapter's rendering of the same result, so it only counts when no
+// rawOutput was sent (never both, which would double the estimate).
+acp_tool_metrics :: proc(tool:^ACP_Tool_State) -> json.Object {
+    metrics:=make(json.Object,allocator=context.temp_allocator)
+    response:=tool.output_bytes if tool.output_bytes>0 else tool.content_bytes
+    metrics["input_bytes"]=json.Integer(tool.input_bytes)
+    metrics["response_bytes"]=json.Integer(response)
+    metrics["est_tokens"]=json.Integer(contracts.ext_est_tokens(tool.input_bytes,response))
+    return metrics
+}
+
 acp_tools_largest_open :: proc(cache:^ACP_Tool_Cache,stage:int) -> ^ACP_Tool_State {
     largest:^ACP_Tool_State;size:=0
     for _,tool in cache.entries {
@@ -82,7 +98,7 @@ acp_tools_close :: proc(r:^ACP_Runtime,tool:^ACP_Tool_State,reason:string) {
         payload:=make(json.Object,allocator=context.temp_allocator)
         payload["outcome"]=json.String("failure");payload["status"]=json.String("error");payload["stop_reason"]=json.String(reason)
         if tool.payload_truncated do payload["telemetry_truncated"]=json.Boolean(true)
-        acp_events_emit(r,"tool.end",payload,native)
+        acp_events_emit(r,"tool.end",payload,native,acp_tool_metrics(tool))
     }
     tool.ended=true;r.tools.active-=1
     for field in ([]^string{&tool.name,&tool.kind,&tool.title,&tool.input,&tool.output,&tool.status,&tool.content}) do acp_tool_clear(field)
@@ -197,7 +213,7 @@ acp_events_timestamp :: proc(now:time.Time) -> string {
     return stamp if ok else ""
 }
 
-acp_events_emit :: proc(r: ^ACP_Runtime,event: string,payload: json.Object,tool: json.Object=nil) {
+acp_events_emit :: proc(r: ^ACP_Runtime,event: string,payload: json.Object,tool: json.Object=nil,metrics: json.Object=nil) {
     if r.d.replay_only do return
     obj:=make(json.Object,allocator=context.temp_allocator)
     obj["schema"]=json.String(contracts.EXT_SCHEMA_V1); obj["provider"]=json.String(r.provider)
@@ -206,6 +222,7 @@ acp_events_emit :: proc(r: ^ACP_Runtime,event: string,payload: json.Object,tool:
     obj["ts"]=json.String(stamp)
     obj["session_id"]=json.String(r.session); obj["payload"]=payload
     if tool!=nil do obj["tool"]=tool
+    if metrics!=nil do obj["metrics"]=metrics
     raw:=acp_event_json(obj)
     if len(raw)>contracts.EXT_EVENT_MAX_BYTES do return
     result:=acp_events_ingest(r.rec,raw,bridge_runtime_now_ms())
@@ -339,6 +356,12 @@ acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
     for key in ([]string{"rawInput","rawOutput","content"}) {
         if value,present:=update[key];present {
             raw:=acp_event_json(value)
+            // Sized before the clip: the agent saw the whole payload.
+            switch key {
+            case "rawInput": tool.input_bytes=i64(len(raw))
+            case "rawOutput": tool.output_bytes=i64(len(raw))
+            case "content": tool.content_bytes=i64(len(raw))
+            }
             if len(raw)>64*1024 do continue
             switch key {
             case "rawInput": if _,object:=value.(json.Object);object do acp_runtime_replace(&tool.input,raw)
@@ -365,7 +388,7 @@ acp_events_tool :: proc(r: ^ACP_Runtime,update: json.Object) {
         if tool.payload_truncated do payload["telemetry_truncated"]=json.Boolean(true)
         if tool.output!="" { value,_:=json.parse(tool.output,allocator=context.temp_allocator); payload["rawOutput"]=value }
         if tool.content!="" { value,_:=json.parse(tool.content,allocator=context.temp_allocator); payload["content"]=value }
-        acp_events_emit(r,"tool.end",payload,native)
+        acp_events_emit(r,"tool.end",payload,native,acp_tool_metrics(tool))
     }
     if content,present:=update["content"];present {
         entries,_:=content.(json.Array)

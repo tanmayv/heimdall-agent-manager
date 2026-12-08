@@ -288,16 +288,19 @@ Agent_Token_Run_Totals :: struct {
 	context_tokens:  i64,
 	est_tool_tokens: i64,
 	output_tokens:   i64,
+	tool_calls:      i64, // tool.end events of the run
 	has_consumption: bool,
 	consumption:     Agent_Token_Consumption,
 }
 
 // agent_token_run_totals_from: the run's last context size, tool estimate,
-// output and (newer bridges) consumption, from a final or promoted snapshot.
+// tool-call count, output and (newer bridges) consumption, from a final or
+// promoted snapshot.
 agent_token_run_totals_from :: proc(u: Agent_Token_Usage) -> Agent_Token_Run_Totals {
 	return Agent_Token_Run_Totals{
 		context_tokens = u.context_tokens if u.has_context else 0,
 		est_tool_tokens = u.est_tokens_total,
+		tool_calls = u.tool_calls,
 		output_tokens = u.output_tokens_total if u.has_output_total else 0,
 		has_consumption = u.has_consumption,
 		consumption = u.consumption,
@@ -315,8 +318,8 @@ agent_token_run_legacy_tokens :: proc(r: Agent_Token_Run_Totals) -> i64 {
 agent_token_totals_json :: proc(inst: Agent_Instance, allocator := context.allocator) -> string {
 	if !inst.has_token_totals do return ""
 	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, fmt.tprintf("{{\"total_context_tokens\":%d,\"total_est_tool_tokens\":%d,\"total_output_tokens\":%d,\"runs_counted\":%d,\"last_run_counted\":%d",
-		inst.token_total_context_tokens, inst.token_total_est_tool_tokens, inst.token_total_output_tokens, inst.token_runs_counted, inst.token_totals_last_run))
+	strings.write_string(&b, fmt.tprintf("{{\"total_context_tokens\":%d,\"total_est_tool_tokens\":%d,\"total_output_tokens\":%d,\"total_tool_calls\":%d,\"runs_counted\":%d,\"last_run_counted\":%d",
+		inst.token_total_context_tokens, inst.token_total_est_tool_tokens, inst.token_total_output_tokens, inst.token_total_tool_calls, inst.token_runs_counted, inst.token_totals_last_run))
 	// Consumption totals only once a run with consumption was counted.
 	if inst.token_consumption_runs > 0 {
 		strings.write_string(&b, fmt.tprintf(",\"consumed\":{{\"input\":%d,\"cache_read\":%d,\"cache_write\":%d,\"output\":%d,\"reasoning\":%d}},\"cost_usd\":%s,\"cost_source\":\"%s\",\"consumption_runs\":%d",

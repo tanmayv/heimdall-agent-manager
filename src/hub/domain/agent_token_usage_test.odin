@@ -152,5 +152,5 @@ test_agent_token_cost_helpers :: proc(t: ^testing.T) {
 	inst := Agent_Instance{has_token_totals = true, token_total_context_tokens = 9, token_runs_counted = 2, token_totals_last_run = 2,
 		token_total_input_uncached = 1, token_total_cache_read = 2, token_total_cache_write = 3, token_total_consumed_output = 4, token_total_reasoning = 1,
 		token_total_cost_usd_micros = 1_500_000, token_cost_reported = AGENT_TOKEN_COST_REPORTED, token_consumption_runs = 1}
-	testing.expect_value(t, agent_token_totals_json(inst, context.temp_allocator), `{"total_context_tokens":9,"total_est_tool_tokens":0,"total_output_tokens":0,"runs_counted":2,"last_run_counted":2,"consumed":{"input":1,"cache_read":2,"cache_write":3,"output":4,"reasoning":1},"cost_usd":1.500000,"cost_source":"reported","consumption_runs":1}`)
+	testing.expect_value(t, agent_token_totals_json(inst, context.temp_allocator), `{"total_context_tokens":9,"total_est_tool_tokens":0,"total_output_tokens":0,"total_tool_calls":0,"runs_counted":2,"last_run_counted":2,"consumed":{"input":1,"cache_read":2,"cache_write":3,"output":4,"reasoning":1},"cost_usd":1.500000,"cost_source":"reported","consumption_runs":1}`)
 }

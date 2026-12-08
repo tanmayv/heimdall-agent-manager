@@ -192,7 +192,7 @@ export function describeTaskEvent(ev: TaskEventWire, names: TaskNames): Describe
       return known(`Approved${attempt(p)}`);
     case 'owner_git_action': {
       const action = s(p.action) === 'merge' ? 'merge with parent' : s(p.action);
-      return known(`${who} requested ${action}${s(p.branch) ? ` for ${s(p.branch)}` : ''}${s(p.target) ? ` → ${s(p.target)}` : ''}`);
+      return known(`${who} requested ${action}${s(p.branch) ? ` for ${s(p.branch)}` : ''}${s(p.target) ? ` into ${s(p.target)}` : ''}`);
     }
     case 'cancelled':
       return known(`${who} cancelled the task${s(p.reason) ? `: ${s(p.reason)}` : ''}`);

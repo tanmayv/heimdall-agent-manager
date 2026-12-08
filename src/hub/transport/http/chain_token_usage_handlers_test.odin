@@ -29,14 +29,14 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	inst.run_count = 2
 	_, saved, save_err := iface.agent_save_instance(&f.ag_repo, inst)
 	testing.expectf(t, saved, "run_count saved (%s)", save_err.message)
-	added, _ := iface.agent_add_token_totals(&f.ag_repo, f.instance_id, f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 100000, est_tool_tokens = 2000, output_tokens = 500})
+	added, _ := iface.agent_add_token_totals(&f.ag_repo, f.instance_id, f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 100000, est_tool_tokens = 2000, output_tokens = 500, tool_calls = 30})
 	testing.expect(t, added)
 	_, _ = iface.agent_update_token_usage(&f.ag_repo, f.instance_id, f.bridge_pin,
 		`{"tool_calls":2,"est_tokens_total":300,"context_tokens":150000,"context_window":200000,"window_source":"config","output_tokens_total":50,"run_count":2,"compactions":0,"updated_at_ms":1}`, "2026-11-02T10:00:00Z")
 	// Second instance of another agent on the chain, stopped, counted only.
 	_, ok2, err2 := iface.agent_save_instance(&f.ag_repo, domain.Agent_Instance{agent_instance_id = "inst_wire_rev", owner_user_id = f.owner, agent_id = "agt_wire_rev", bridge_id = f.bridge_pin, chain_id = string(f.chain_id), runtime_status = "stopped", startup_status = "ready", run_count = 1, created_at = "2026-09-25T11:00:00Z", updated_at = "2026-09-25T11:00:00Z"})
 	testing.expectf(t, ok2, "second instance saved (%s)", err2.message)
-	added, _ = iface.agent_add_token_totals(&f.ag_repo, "inst_wire_rev", f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 10000, est_tool_tokens = 100, output_tokens = 20})
+	added, _ = iface.agent_add_token_totals(&f.ag_repo, "inst_wire_rev", f.bridge_pin, 1, domain.Agent_Token_Run_Totals{context_tokens = 10000, est_tool_tokens = 100, output_tokens = 20, tool_calls = 5})
 	testing.expect(t, added)
 
 	resp = task_chain_token_usage_handler(&f.th, wire_cookie_request(f, "GET", path, ""))
@@ -50,6 +50,8 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, total["output_tokens"].(json.Integer), 570)
 	testing.expect_value(t, total["total_tokens"].(json.Integer), 260570)
 	testing.expect_value(t, total["runs"].(json.Integer), 3)
+	// 30 counted + 2 live (agt_wire_tb2) + 5 counted (agt_wire_rev).
+	testing.expect_value(t, total["tool_calls"].(json.Integer), 37)
 	// Old-bridge data only (no consumption): legacy figures, partial, no cost.
 	testing.expect_value(t, total["partial"].(json.Boolean), true)
 	testing.expect_value(t, total["legacy_runs"].(json.Integer), 3)
@@ -64,6 +66,7 @@ test_task_chain_token_usage_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, w["agent_name"].(json.String), "Wire Worker")
 	testing.expect_value(t, w["context"].(json.Object)["pct"].(json.Integer), 75)
 	testing.expect_value(t, w["lifetime"].(json.Object)["est_tool_tokens"].(json.Integer), 2300)
+	testing.expect_value(t, w["lifetime"].(json.Object)["tool_calls"].(json.Integer), 32)
 	wi := w["instances"].(json.Array)[0].(json.Object)
 	testing.expect_value(t, wi["context_pct"].(json.Integer), 75)
 	testing.expect_value(t, wi["window_source"].(json.String), "config")

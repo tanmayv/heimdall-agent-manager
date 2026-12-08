@@ -8,7 +8,7 @@
 //    instances: [{agent_instance_id, display_name, runtime_status, live, has_data,
 //    snapshot_counted, lifetime: Figures, counted?: Figures, run_count?,
 //    context_pct?, context_tokens?, context_window?, window_source?}]}]}
-//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, runs,
+//   Figures = {total_tokens, context_tokens, est_tool_tokens, output_tokens, tool_calls?, runs,
 //              consumed?: {input, cache_read, cache_write, output, reasoning},
 //              cost_usd?, cost_source?, priced_all?, partial?, consumption_runs?, legacy_runs?}
 // total_tokens is consumption (token usage accuracy chain, REQ-USE-3/7): uncached
@@ -35,6 +35,8 @@ export interface ChainTokenFigures {
   contextTokens: number;
   estToolTokens: number;
   outputTokens: number;
+  /** Tool calls over every run (each run once); null from a hub that does not send them. */
+  toolCalls: number | null;
   runs: number;
   /** Consumption of the consumptionRuns runs that reported it; null from an older hub. */
   consumed: ConsumedTokens | null;
@@ -107,7 +109,7 @@ export interface ChainTokenUsage {
 }
 
 const ZERO: ChainTokenFigures = {
-  totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, runs: 0,
+  totalTokens: 0, contextTokens: 0, estToolTokens: 0, outputTokens: 0, toolCalls: null, runs: 0,
   consumed: null, costUsd: null, costSource: 'none', pricedAll: true, partial: false, consumptionRuns: 0, legacyRuns: 0,
 };
 
@@ -129,6 +131,7 @@ export function normalizeFigures(raw: unknown): ChainTokenFigures {
     contextTokens,
     estToolTokens: count(raw.est_tool_tokens) ?? 0,
     outputTokens,
+    toolCalls: count(raw.tool_calls),
     runs,
   };
   const consumed = normalizeConsumed(raw.consumed);

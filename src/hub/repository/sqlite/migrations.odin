@@ -970,6 +970,8 @@ MIGRATION_354_EXTENSION_VERSION_SYNC :: #load("migrations/354_extension_version_
 MIGRATION_355_EXTENSION_VERSION_SYNC :: #load("migrations/355_extension_version_sync_0_5_140.sql", string)
 
 MIGRATION_356_EXTENSION_VERSION_SYNC :: #load("migrations/356_extension_version_sync_0_5_141.sql", string)
+// Per-instance tool-call totals (token usage accuracy chain).
+MIGRATION_357_AGENT_TOKEN_TOOL_CALLS :: #load("migrations/357_agent_token_tool_calls.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1384,6 +1386,7 @@ migration_order :: [?]string {
 	"354_extension_version_sync_0_5_139.sql",
 	"355_extension_version_sync_0_5_140.sql",
 	"356_extension_version_sync_0_5_141.sql",
+	"357_agent_token_tool_calls.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2041,6 +2044,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "357_agent_token_tool_calls.sql" do return strings.clone(MIGRATION_357_AGENT_TOKEN_TOOL_CALLS)
 	if name == "356_extension_version_sync_0_5_141.sql" do return strings.clone(MIGRATION_356_EXTENSION_VERSION_SYNC)
 	if name == "355_extension_version_sync_0_5_140.sql" do return strings.clone(MIGRATION_355_EXTENSION_VERSION_SYNC)
 	if name == "354_extension_version_sync_0_5_139.sql" do return strings.clone(MIGRATION_354_EXTENSION_VERSION_SYNC)
