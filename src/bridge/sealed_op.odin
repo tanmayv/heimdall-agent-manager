@@ -140,7 +140,7 @@ SEALED_OP_COMMANDS :: [?]string{
 	"permission_decision", "browser_config", "bridge_uninstall",
 	"fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete",
 	"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
-	"lsp_start", "shell_set_port",
+	"lsp_start", "shell_set_port", "auto_update_config",
 }
 
 // bridge_command_authority classifies every Hub command type. A new command must be
@@ -161,7 +161,7 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		return .Exempt, "F3: release signature verification"
 	case "work_delivery_git", "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
-	case "shell_restart", "context_window_op", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
+	case "shell_restart", "context_window_op", "set_telemetry", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
 	     "provider_extension_install", "install_acp_adapter", "provider_discover", "provider_models_discover",
 	     "mcp_transform", "app_release", "app_registry", "app_prepare_status", "force_reset_agent", "stop_agent",
 	     "shell_kill", "shell_signal", "agent_run_kill", "agent_run_background", "lsp_stop", "lsp_send",

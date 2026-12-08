@@ -30,6 +30,8 @@ const { initialDeviceVaultState } = await import('../src/ui/store/deviceVaultSli
 const withRecoveryKey = (state = { ...initialDeviceVaultState, hasRecoveryKey: true }) => state;
 const { default: BridgesPanel } = await import('../src/ui/components/settings/BridgesPanel.tsx');
 const { default: BridgeAutoUpdateToggle } = await import('../src/ui/components/settings/BridgeAutoUpdateToggle.tsx');
+const { setActiveVaultKey, decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
+const { keyringFromHex } = await import('./helpers/vaultTestKeyring.ts');
 
 test('version selector sends the exact prerelease and requires renewed consent for a stable downgrade', async () => {
   const store = configureStore({ reducer: { [heimdallApi.reducerPath]: heimdallApi.reducer },
@@ -140,7 +142,9 @@ test('automatic updates read and persist only the selected bridge, preserving er
   const previousFetch = globalThis.fetch;
   const requests: Array<{ path: string; method: string; body: any }> = [];
   let rejectSave = false;
+  const key: any = await keyringFromHex('00112233445566778899aabbccddeeff'.repeat(2));
   globalThis.fetch = (async (input: any, init: any = {}) => {
+    if (String(input).endsWith('/public-key')) return Response.json({ data: { unseal_boot_id: '0a1b2c3d4e5f60718293a4b5c6d7e8f9' } });
     requests.push({ path: String(input), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
     if (rejectSave && init.method === 'PUT') return Response.json({ error: { message: 'Cannot save config' } }, { status: 500 });
     return Response.json({ data: { enabled: init.body ? JSON.parse(init.body).enabled : true } });
@@ -150,11 +154,31 @@ test('automatic updates read and persist only the selected bridge, preserving er
   try {
     await act(async () => { root.render(React.createElement(BridgeAutoUpdateToggle, { bridgeId: 'account-a', online: true })); });
     assert.equal(toggle().getAttribute('aria-checked'), 'true');
+    // Locked device: nothing is sent, the user is told to unlock.
     await act(async () => { toggle().click(); });
+    assert.equal(toggle().getAttribute('aria-checked'), 'true');
+    assert.equal(requests.length, 1, 'a locked device sends no unsealed change');
+    assert.match(dom.window.document.querySelector('[role="alert"]')!.textContent || '', /Unlock this device/);
+    setActiveVaultKey(key);
+    await act(async () => { toggle().click(); });
+    // Sealing is asynchronous (WebCrypto): wait for the save to settle.
+    for (let i = 0; i < 100 && toggle().getAttribute('aria-checked') !== 'false'; i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
     assert.equal(toggle().getAttribute('aria-checked'), 'false');
-    assert.deepEqual(requests[1], { path: '/api/v1/bridges/account-a/auto-update', method: 'PUT', body: { enabled: false } });
+    const { sealed_op, ...rest } = requests[1].body;
+    assert.deepEqual({ ...requests[1], body: rest }, { path: '/api/v1/bridges/account-a/auto-update', method: 'PUT', body: { enabled: false } });
+    // The bridge applies the value from this seal, bound to this bridge and kind.
+    const doc = JSON.parse(await decryptVaultCommand(sealed_op, key));
+    assert.equal(doc.kind, 'auto_update_config');
+    assert.equal(doc.bridge_id, 'account-a');
+    assert.equal(doc.session_id, 'account-a');
+    assert.deepEqual(doc.params, { enabled: false });
     rejectSave = true;
     await act(async () => { toggle().click(); });
+    for (let i = 0; i < 100 && !/Cannot save config/.test(dom.window.document.querySelector('[role="alert"]')?.textContent || ''); i++) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+    }
     assert.equal(toggle().getAttribute('aria-checked'), 'false', 'failed save preserves the confirmed value');
     assert.match(dom.window.document.querySelector('[role="alert"]')!.textContent || '', /Cannot save config/);
     const count = requests.length;
@@ -163,6 +187,7 @@ test('automatic updates read and persist only the selected bridge, preserving er
     assert.equal(requests.length, count, 'offline bridge receives no request');
     assert.ok(requests.every((request) => request.path.includes('/account-a/')), 'no other account is changed');
   } finally {
+    setActiveVaultKey(null);
     await act(async () => root.unmount());
     globalThis.fetch = previousFetch;
     dom.window.close();

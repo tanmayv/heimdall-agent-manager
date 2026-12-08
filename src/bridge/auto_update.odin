@@ -603,19 +603,43 @@ bridge_auto_update_config_text :: proc(text: string, enabled: bool) -> string {
 	return strings.to_string(b)
 }
 
-bridge_auto_update_handle_config :: proc(conn: ^ws.Connection, text: string) {
-	id := extract_json_string(text, "command_id", "")
-	defer delete(id)
-	path := cfg_lib.expand_home(cfg_lib.config_path_from_args(os.args))
-	ok := true
+// Auto_Update_Config_Result is the auto_update_config_result frame.
+Auto_Update_Config_Result :: struct {
+	type, command_id: string,
+	ok, enabled:      bool,
+	error:            string `json:"error,omitempty"`,
+}
+
+// bridge_auto_update_config_apply answers one auto_update_config frame against the
+// config file at path. Reading is open; turning updates on or off needs the user's
+// seal (kind auto_update_config, target = this bridge), and the value comes from
+// the seal only, so the Hub cannot change what this bridge installs on its own.
+bridge_auto_update_config_apply :: proc(path, text: string) -> Auto_Update_Config_Result {
+	result := Auto_Update_Config_Result{type = "auto_update_config_result", ok = true}
 	if extract_json_bool(text, "write", false) {
-		bytes, err := os.read_entire_file(path, context.temp_allocator)
-		ok = err == nil
-		if ok {
-			updated := bridge_auto_update_config_text(string(bytes), extract_json_bool(text, "enabled", true))
-			ok = bridge_retry_atomic_write(path, transmute([]byte)updated)
+		params, _, why := bridge_sealed_op_from_frame(text, "auto_update_config", bridge_config.daemon_id)
+		enabled, has_enabled := sealed_bool(params, "enabled")
+		if params == nil || !has_enabled {
+			result.ok, result.error = false, why if why != "" else SEALED_MALFORMED
+		} else {
+			bytes, err := os.read_entire_file(path, context.temp_allocator)
+			result.ok = err == nil
+			if result.ok {
+				updated := bridge_auto_update_config_text(string(bytes), enabled)
+				result.ok = bridge_retry_atomic_write(path, transmute([]byte)updated)
+			}
 		}
 	}
-	data, _ := json.marshal(struct {type, command_id: string, ok, enabled: bool}{"auto_update_config_result", id, ok, bridge_auto_update_enabled(path)}, allocator = context.temp_allocator)
+	result.enabled = bridge_auto_update_enabled(path)
+	return result
+}
+
+bridge_auto_update_handle_config :: proc(conn: ^ws.Connection, text: string) {
+	path := cfg_lib.expand_home(cfg_lib.config_path_from_args(os.args))
+	result := bridge_auto_update_config_apply(path, text)
+	id := extract_json_string(text, "command_id", "")
+	defer delete(id)
+	result.command_id = id
+	data, _ := json.marshal(result, allocator = context.temp_allocator)
 	_ = bridge_hub_send(conn, string(data))
 }
