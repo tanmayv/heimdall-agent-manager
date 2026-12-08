@@ -306,10 +306,14 @@ start() {
   trap 'rc=$?; if [ "$rc" -ne 0 ]; then stop; fi' EXIT
 
   echo "[dev-stack] starting hub on $HUB_ADDR"
+  # A local dev hub has no separate preview origin, so it opts into the same-origin
+  # preview route (closed by default; SELF_HOSTING.md 1.6a). Never copy this to a
+  # shared or production hub.
   HEIMDALL_NATS_CREDS_FILE= HEIMDALL_NATS_CA_FILE= nohup ./result-hub/bin/ham-hub \
     --nats-url "$nats_url" --listen "$HUB_ADDR" --db "$HUB_DB" \
     --migrations-dir "$MIGRATIONS" \
     --ui-origin "$UI_ORIGIN" \
+    --preview-legacy-path true \
     >"$RUN_DIR/hub.log" 2>&1 &
   echo $! > "$(_pidfile hub)"
   disown $!

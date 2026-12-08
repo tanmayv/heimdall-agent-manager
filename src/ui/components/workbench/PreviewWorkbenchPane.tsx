@@ -4,7 +4,6 @@ import {
   useRestartShellMutation,
   type ShellSession,
 } from '../../api/endpoints/shells';
-import { buildPreviewUrl } from '../../store/auxTabId';
 import { useAuxTabActions } from '../auxiliary/auxTabActions';
 import { ShellLogViewer } from '../shells/ShellLogViewer';
 import { restartFailureText } from '../shells/shellModel';
@@ -15,6 +14,19 @@ export function normalizePreviewSubpath(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === '/') return '/';
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+/**
+ * The URL the preview iframe loads: the Hub's `preview_url` (its isolated preview
+ * origin, or the same-origin route only where the operator opted into it) plus the
+ * chosen subpath. Never built from the session id here: an empty `preview_url` means
+ * the Hub serves no previews, and the pane must not fall back to the Hub origin.
+ */
+export function previewFrameUrl(previewUrl: string | undefined, subpath: string): string {
+  const base = (previewUrl || '').trim();
+  if (!base) return '';
+  const normalized = normalizePreviewSubpath(subpath);
+  return normalized === '/' ? base : `${base.replace(/\/$/, '')}${normalized}`;
 }
 
 function getPreviewFailureCopy(
@@ -84,12 +96,9 @@ export function PreviewWorkbenchPane({
     setRestartError('');
   }, [sessionId, liveStatus]);
 
-  const baseUrl = buildPreviewUrl(sessionId);
-  const normalizedSubpath = normalizePreviewSubpath(subpath);
-  const fullPreviewUrl =
-    normalizedSubpath === '/'
-      ? baseUrl
-      : `${baseUrl.replace(/\/$/, '')}${normalizedSubpath}`;
+  const fullPreviewUrl = previewFrameUrl(liveSession?.preview_url, subpath);
+  // The session has loaded and the Hub handed out no link: previews are off on this Hub.
+  const previewUnavailable = liveSession !== undefined && !fullPreviewUrl;
 
   const isStatusUnknown =
     liveSession !== undefined &&
@@ -120,9 +129,9 @@ export function PreviewWorkbenchPane({
   }, []);
 
   const handleCopyUrl = useCallback(async () => {
+    if (!fullPreviewUrl) return;
     try {
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      await navigator.clipboard?.writeText(`${origin}${fullPreviewUrl}`);
+      await navigator.clipboard?.writeText(new URL(fullPreviewUrl, window.location.href).href);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -153,7 +162,7 @@ export function PreviewWorkbenchPane({
       label: 'Open in browser',
       icon: 'arrow-up',
       onSelect: () => {
-        if (typeof window !== 'undefined') window.open(fullPreviewUrl, '_blank', 'noopener,noreferrer');
+        if (typeof window !== 'undefined' && fullPreviewUrl) window.open(fullPreviewUrl, '_blank', 'noopener,noreferrer');
       },
     },
     { id: 'preview-go-to-path', label: 'Go to path…', icon: 'search', onSelect: () => setPathFormOpen(true) },
@@ -232,13 +241,24 @@ export function PreviewWorkbenchPane({
           data-debug-id="workbench-preview-iframe-wrapper"
           className={subView === 'output' ? 'hidden' : 'relative flex flex-1 min-h-0 w-full flex-col'}
         >
-          <iframe
-            key={`${sessionId}:${iframeKey}`}
-            src={fullPreviewUrl}
-            title={`Live preview for ${effectiveLabel}`}
-            data-debug-id="workbench-preview-iframe"
-            className="h-full w-full flex-1 border-0 bg-white"
-          />
+          {fullPreviewUrl ? (
+            <iframe
+              key={`${sessionId}:${iframeKey}`}
+              src={fullPreviewUrl}
+              title={`Live preview for ${effectiveLabel}`}
+              data-debug-id="workbench-preview-iframe"
+              className="h-full w-full flex-1 border-0 bg-white"
+            />
+          ) : (
+            <div
+              data-debug-id="workbench-preview-unavailable"
+              className="flex flex-1 items-center justify-center p-4 text-center text-xs text-muted"
+            >
+              {previewUnavailable
+                ? 'Previews are not available on this Hub. Its operator needs to set a preview origin.'
+                : 'Loading preview…'}
+            </div>
+          )}
         </div>
 
         {subView === 'output' ? (

@@ -162,12 +162,14 @@ PREVIEW_URL="$(printf '%s' "$START_RESPONSE" | json 'print(d.get("data",{}).get(
 printf '%s\n' "$PREVIEW_URL" > "$URL_STATE"
 
 BASE="http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID"
+# The Bridge's local /proxy/ needs this agent's token (stripped before relaying).
+PROXY_AUTH=(-H "X-Heimdall-Agent-Token: ${HEIMDALL_AGENT_TOKEN:?run from a Heimdall agent: HEIMDALL_AGENT_TOKEN is required}")
 
 # The session needs a moment to bind before the bridge can dial it. Until then the
 # local endpoint answers 409, which is a success as far as curl's exit status is
 # concerned — so poll on the status code, not on curl succeeding.
 for _ in $(seq 1 40); do
-  [[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")" == "200" ]] && break
+  [[ "$(curl -s "${PROXY_AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/")" == "200" ]] && break
   sleep 0.5
 done
 
@@ -176,7 +178,7 @@ done
 log "verifying through $BASE"
 fail=0
 check() { # name expected url
-  local got; got="$(curl -s -o /dev/null -w '%{http_code}' "$3" || echo 000)"
+  local got; got="$(curl -s "${PROXY_AUTH[@]}" -o /dev/null -w '%{http_code}' "$3" || echo 000)"
   if [[ "$got" == "$2" ]]; then printf '  ok   %-28s %s\n' "$1" "$got"
   else printf '  FAIL %-28s got %s want %s\n' "$1" "$got" "$2"; fail=1; fi
 }
@@ -191,7 +193,7 @@ check "/api/v1/me" 200 "$BASE/api/v1/me"
 # bridge forwards `/proxy/<sid>` and `/proxy/<sid>/` as the same `GET /`, and the hash
 # never reaches a server — so preview-server.mjs injects a guard that corrects both in
 # the browser. Assert it is present in what the relay actually serves.
-if curl -s "$BASE" | grep -q 'data-heimdall-preview-guard'; then
+if curl -s "${PROXY_AUTH[@]}" "$BASE" | grep -q 'data-heimdall-preview-guard'; then
   printf '  ok   %-28s guard present\n' "entry URL self-corrects"
 else
   printf '  FAIL %-28s no URL guard in index.html\n' "entry URL self-corrects"; fail=1

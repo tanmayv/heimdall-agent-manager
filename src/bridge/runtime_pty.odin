@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import "core:unicode/utf8"
 import contracts "odin_test:contracts"
 
 // PTY implementation of the turn-based runtime interface (runtime_iface.odin).
@@ -117,7 +118,9 @@ pty_runtime_plan :: proc(mode: Runtime_Mode) -> []Pty_Delivery_Step {
 // sanitized (no ESC, CR/LF folded to spaces) and/or wrapped as a bracketed
 // paste. Caller owns the result.
 pty_runtime_body :: proc(text: string, d: contracts.Pty_Delivery) -> string {
-	plain := bridge_decrypt_embedded_vault_tokens(text)
+	opened := bridge_decrypt_embedded_vault_tokens(text)
+	plain := pty_runtime_strip_controls(opened)
+	delete(opened)
 	if d.paste_mode == .Bracketed {
 		defer delete(plain)
 		return bridge_pty_host_paste_wrap(plain)
@@ -135,6 +138,19 @@ pty_runtime_body :: proc(text: string, d: contracts.Pty_Delivery) -> string {
 		case:
 			strings.write_byte(&b, c)
 		}
+	}
+	return strings.to_string(b)
+}
+
+// pty_runtime_strip_controls drops every control character a terminal would act
+// on (C0 other than tab/CR/LF, DEL, C1 including the one-rune CSI, and invalid
+// UTF-8) from typed text, whatever the delivery mode. Line breaks are left to
+// the mode below. Caller owns the result.
+pty_runtime_strip_controls :: proc(text: string) -> string {
+	b := strings.builder_make(0, len(text))
+	for r in text {
+		control := r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == utf8.RUNE_ERROR
+		if !control || r == '\t' || r == '\r' || r == '\n' do strings.write_rune(&b, r)
 	}
 	return strings.to_string(b)
 }

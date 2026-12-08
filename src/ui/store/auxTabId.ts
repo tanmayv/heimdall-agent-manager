@@ -434,9 +434,3 @@ export function resolveLegacyPanelToAuxContent(
       return null;
   }
 }
-
-/** Same-origin proxy URL for a preview session. */
-export function buildPreviewUrl(sessionId: string, currentPath = ''): string {
-  const normalized = String(currentPath || '').replace(/^\/+/, '');
-  return `/api/v1/preview/${encodeURIComponent(sessionId)}/${normalized}`;
-}

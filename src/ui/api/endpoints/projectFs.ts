@@ -22,6 +22,7 @@ import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { sealFsWriteContent } from '../../utils/vaultCrypto';
 import { sealBridgeOp } from '../sealedOp';
+import { openSealedReply } from '../../utils/sealedReply';
 
 // ---- Contract types (mirror the LOCKED contract exactly) --------------------
 
@@ -219,7 +220,7 @@ type FsScope = { projectId?: string; chainId?: string; directoryId?: string; age
 export async function resolveFsWriteRoot(scope: FsScope, bridgeId: string): Promise<string> {
   const qs = new URLSearchParams({ limit: '1' });
   if (bridgeId && !scope.agentInstanceId) qs.set('bridge_id', bridgeId);
-  const data = (await cookieJsonFetch(`${base(scope)}?${qs.toString()}`)) as Partial<FsListResult>;
+  const data = await openSealedReply<Partial<FsListResult>>(await cookieJsonFetch(`${base(scope)}?${qs.toString()}`));
   const root = typeof data?.root === 'string' ? data.root : '';
   if (!root) throw new Error('The bridge did not report the project root; the file was not sent');
   return root;
@@ -271,8 +272,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (cursor) qs.set('cursor', cursor);
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}${suffix}`);
-          return { data: data as FsListResult };
+          const data = await openSealedReply<FsListResult>(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}${suffix}`));
+          return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
@@ -461,7 +462,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (query) qs.set('query', query);
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/quick-open${suffix}`)) as any;
+          const data = await openSealedReply(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/quick-open${suffix}`));
           const files = Array.isArray(data?.files) ? data.files : Array.isArray(data?.matches) ? data.matches : [];
           return { data: { ...data, files } as FsQuickOpenResult };
         } catch (error: any) {

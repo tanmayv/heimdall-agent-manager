@@ -1,5 +1,8 @@
 package main
 
+import "base:runtime"
+import "core:crypto"
+import "core:encoding/hex"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -69,7 +72,10 @@ bridge_telemetry_hydrate_template :: proc(template_text, bridge_id, hostname, po
 	s4, _ := strings.replace_all(s3, "${TELEMETRY_PORT}", port, allocator)
 	delete(s3, allocator)
 
-	return s4
+	s5, _ := strings.replace_all(s4, "${HEIMDALL_TELEMETRY_TOKEN}", bridge_telemetry_scrape_token_get(), allocator)
+	delete(s4, allocator)
+
+	return s5
 }
 
 bridge_telemetry_conf_path :: proc(bridge_id: string, allocator := context.allocator) -> string {
@@ -115,7 +121,10 @@ bridge_telemetry_start :: proc() -> bool {
 	hydrated := bridge_telemetry_hydrate_template(tpl, bridge_id, hostname, port, context.temp_allocator)
 	conf_file := bridge_telemetry_conf_path(bridge_id, context.temp_allocator)
 
-	write_err := os.write_entire_file(conf_file, transmute([]byte)hydrated)
+	// Owner-only: the config carries the scrape token. Removed first so an older,
+	// world-readable file is not reused with its mode.
+	_ = os.remove(conf_file)
+	write_err := os.write_entire_file(conf_file, transmute([]byte)hydrated, os.Permissions{.Read_User, .Write_User})
 	if write_err != nil {
 		fmt.eprintln("bridge telemetry: failed to write config file:", conf_file, write_err)
 		blog_error(.telemetry_collector_failed, blog_sym(.stage, .config))
@@ -208,6 +217,34 @@ bridge_telemetry_stop :: proc() -> bool {
 	bridge_telemetry_process = {}
 	fmt.println("bridge telemetry: supervisor stopped telegraf")
 	return true
+}
+
+// The Telegraf this bridge supervises scrapes /api/v1/telemetry/processes on the local
+// endpoint. It is not an agent, so it gets its own per-process token, written only into
+// its owner-only config (bridge_telemetry_start); agents may scrape with their own token.
+bridge_telemetry_scrape_token: string
+bridge_telemetry_scrape_token_once: sync.Once
+
+bridge_telemetry_scrape_token_get :: proc() -> string {
+	sync.once_do(&bridge_telemetry_scrape_token_once, proc() {
+		raw: [32]byte
+		crypto.rand_bytes(raw[:])
+		// Process lifetime: never freed.
+		bridge_telemetry_scrape_token = string(hex.encode(raw[:], runtime.heap_allocator()))
+	})
+	return bridge_telemetry_scrape_token
+}
+
+// bridge_telemetry_local_response answers a telemetry request on the local endpoint
+// once its whole head is in hand: the metrics for an authenticated loopback caller
+// (agent token or the scraper's token in X-Heimdall-Agent-Token), else a 401/403.
+bridge_telemetry_local_response :: proc(head: string, processes: bool, allocator := context.allocator) -> string {
+	auth := bridge_local_http_auth_read(head)
+	if refusal := bridge_local_http_auth_refusal(auth, extra = bridge_telemetry_scrape_token_get()); refusal.status != 0 {
+		return bridge_proxy_error_response(refusal.status, refusal.message, allocator)
+	}
+	if processes do return bridge_telemetry_processes_http_response(allocator)
+	return bridge_telemetry_agents_count_http_response(allocator)
 }
 
 bridge_telemetry_looks_like_agents_count :: proc(line: string) -> bool {

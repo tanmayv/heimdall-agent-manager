@@ -106,7 +106,10 @@ test_preview_origin_dispatch_precedes_all_hub_routing :: proc(t: ^testing.T) {
 
 @(test)
 test_preview_origin_legacy_gate_and_owner_check :: proc(t: ^testing.T) {
-	testing.expect(t, preview_legacy_path_allowed("", false))
+	// Fail closed: without the explicit opt-in the Hub-origin route is shut, with or
+	// without a dedicated preview origin.
+	testing.expect(t, !preview_legacy_path_allowed("", false))
+	testing.expect(t, preview_legacy_path_allowed("", true))
 	testing.expect(t, preview_legacy_path_allowed("https://preview.example", true))
 	testing.expect(t, !preview_legacy_path_allowed("https://preview.example", false))
 }
@@ -379,6 +382,55 @@ test_preview_legacy_route_fails_closed_with_dedicated_origin :: proc(t: ^testing
 	testing.expect(t, strings.has_prefix(reopened, "HTTP/1.1 404"))
 	testing.expect_value(t, repo_state.get_calls, 1)
 	testing.expect_value(t, tunnel_open_count, 0)
+}
+
+// With no preview origin configured (the default), agent-served code never runs on the
+// Hub origin: the signed-in owner's own running session is a 404 on the same-origin
+// route, decided before the session lookup or any tunnel_open, and no preview link is
+// handed out. So a previewed page cannot read Hub cookies, call Hub APIs as the viewer
+// or reach the vault keys the UI keeps on the Hub origin.
+@(test)
+test_preview_legacy_route_closed_without_preview_origin :: proc(t: ^testing.T) {
+	repo_state := Preview_Owner_Repo_State{foreign_session = domain.Shell_Session{
+		session_id = "sh_owned", owner_user_id = "owner", bridge_id = "brg_1",
+		status = domain.Shell_Session_Status_Running, server_port = 3000,
+	}}
+	shell_repo := iface.Shell_Session_Repository{ctx = rawptr(&repo_state), get = preview_owner_repo_get}
+	user_repo := iface.User_Repository{get_by_id = preview_owner_user_get}
+	clock := platform.real_clock()
+	ids := http_test_id_generator()
+	users := user_service.new_user_service_basic(&user_repo, &clock, &ids)
+	auth := auth_service.new_auth_service(auth_service.Auth_Config{}, &users)
+	defer auth_service.oidc_free(&auth)
+	tunnel_open_count := 0
+	h := Shell_Session_Stream_Handlers{
+		auth = &auth,
+		shell_repo = &shell_repo,
+		bridge_command_sink = project_service.Bridge_Command_Sink{
+			ctx = rawptr(&tunnel_open_count),
+			send_runtime_command = preview_owner_sink_send,
+		},
+		ui_origin = "https://hub.example",
+	}
+	for path in ([]string{"/api/v1/preview/sh_owned/", "/api/v1/preview/sh_owned/index.html", "/api/v1/preview/sh_owned/api/v1/me"}) {
+		closed := preview_relay_response(t, &h, shell_session_preview_proxy_handler, path)
+		testing.expect(t, strings.has_prefix(closed, "HTTP/1.1 404"), path)
+		delete(closed)
+	}
+	testing.expect_value(t, repo_state.get_calls, 0)
+	testing.expect_value(t, tunnel_open_count, 0)
+
+	url := shell_session_preview_url(repo_state.foreign_session, "", "https://hub.example")
+	defer delete(url)
+	testing.expect_value(t, url, "")
+
+	// The explicit, warned opt-in is the only way back to the same-origin route: it
+	// reaches the owner-scoped lookup (a foreign session here, so nothing is relayed).
+	h.preview_legacy_path = true
+	repo_state.foreign_session.owner_user_id = "someone-else"
+	opened := preview_relay_response(t, &h, shell_session_preview_proxy_handler, "/api/v1/preview/sh_owned/")
+	defer delete(opened)
+	testing.expect_value(t, repo_state.get_calls, 1)
 }
 
 // --- Preview-origin sign-in (phase 3): __Host-heimdall_preview via a handoff ticket ---

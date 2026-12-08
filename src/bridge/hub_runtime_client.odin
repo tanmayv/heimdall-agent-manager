@@ -1540,7 +1540,7 @@ bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(task_id)
 		fmt.println("bridge hub runtime command notify_task_nudge", instance_id, command_id)
 		// Queue task nudges before routing to ACP or the PTY daemon.
-		// MEM-6: prefer the hub's human_message (verbatim) when present.
+		// MEM-6: prefer the hub's human_message (as one plain line) when present.
 		target_role := extract_json_string(text, "target_role", "participant")
 		defer delete(target_role)
 		human_message := extract_json_string(text, "human_message", "")
@@ -1606,7 +1606,7 @@ bridge_hub_cmd_notify_title_nudge :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(instance_id)
 		message := extract_json_string(text, "message", "Please set a short, human-meaningful title for this task chain: ham-ctl task-chain set-title \"<title>\"")
 		defer delete(message)
-		notice := strings.concatenate({"Nudge: ", message})
+		notice := strings.concatenate({"Nudge: ", bridge_pty_notice_text(message, PTY_NOTICE_LINE_MAX, context.temp_allocator)})
 		defer delete(notice)
 		// No runtime accepts it here: wake the local agent so it picks up the nudge on boot.
 		ok := bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = notice, key = "title", origin = "title_nudge"})
@@ -1629,7 +1629,7 @@ bridge_hub_cmd_task_status_changed_notify :: proc(conn: ^ws.Connection, text: st
 		defer delete(actor_agent_instance_id)
 		mutation_id := extract_json_string(text, "mutation_id", "")
 		defer delete(mutation_id)
-		// MEM-6: human_message (verbatim) preferred over the legacy generated notice.
+		// MEM-6: human_message (as one plain line) preferred over the legacy generated notice.
 		human_message := extract_json_string(text, "human_message", "")
 		defer delete(human_message)
 

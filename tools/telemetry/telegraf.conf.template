@@ -14,6 +14,8 @@
 [[inputs.http]]
   urls = ["http://127.0.0.1:${LOCAL_ENDPOINT_PORT:-49324}/api/v1/telemetry/processes"]
   data_format = "prometheus"
+  [inputs.http.headers]
+    X-Heimdall-Agent-Token = "${HEIMDALL_TELEMETRY_TOKEN}"
 
 [[inputs.cpu]]
   percpu = false

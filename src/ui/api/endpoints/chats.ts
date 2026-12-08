@@ -825,6 +825,9 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
       queryFn: withSessionQuery(async ({ agentInstanceId, body, interrupt, artifactIds }, { session, state }) => {
         const isUnlocked = Boolean(state?.vault?.isUnlocked);
         const activeKey = getActiveVaultKey();
+        // F6: never fall back to a plain-text body while this account's vault is expected.
+        const blocked = vaultSendBlockFromState(state, activeKey, getExpectedUserId());
+        if (blocked) return { error: customQueryError(blocked) as any };
         let encBody = body;
         if (isUnlocked && activeKey && encBody && !isVaultArmored(encBody)) {
           encBody = await encryptVaultText(encBody, activeKey);

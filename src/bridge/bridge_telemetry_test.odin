@@ -13,7 +13,8 @@ test_bridge_telemetry_hydration :: proc(t: ^testing.T) {
   bridge_host = "${HOSTNAME}"
 [[outputs.prometheus_client]]
   listen = "127.0.0.1:${TELEMETRY_PORT:-9273}"
-  port = "${TELEMETRY_PORT}"`
+  port = "${TELEMETRY_PORT}"
+  X-Heimdall-Agent-Token = "${HEIMDALL_TELEMETRY_TOKEN}"`
 
 	hydrated := bridge_telemetry_hydrate_template(tpl, "brg_abc123", "test-host.local", "9555", context.allocator)
 	defer delete(hydrated)
@@ -23,6 +24,12 @@ test_bridge_telemetry_hydration :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(hydrated, `listen = "127.0.0.1:9555"`), "default port token hydrated")
 	testing.expect(t, strings.contains(hydrated, `port = "9555"`), "plain port token hydrated")
 	testing.expect(t, !strings.contains(hydrated, "${"), "no unhydrated variables remaining")
+	token := bridge_telemetry_scrape_token_get()
+	testing.expect_value(t, len(token), 64)
+	testing.expect(t, strings.contains(hydrated, strings.concatenate({`X-Heimdall-Agent-Token = "`, token, `"`}, context.temp_allocator)), "scrape token hydrated")
+	// The shipped template sends it on the processes scrape.
+	shipped := bridge_telemetry_hydrate_template(TELEGRAF_CONF_EMBEDDED, "brg_abc123", "h", "9555", context.temp_allocator)
+	testing.expect(t, strings.contains(shipped, token), "embedded template carries the scrape token")
 }
 
 @(test)
