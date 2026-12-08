@@ -17,7 +17,7 @@ on:
       - 'scripts/supervisor/**'
       - 'scripts/unix/build-native-libs.sh'
       - 'scripts/ci/install-odin.sh'
-      - 'scripts/ci/unshadow-native-libs.sh'
+      - 'scripts/unix/darwin-clang.sh'
       - 'ci/pins.json'
       - 'nix/libcurl-pin.json'
       - 'nix/nats-windows-pin.json'
@@ -31,7 +31,7 @@ on:
       - 'scripts/supervisor/**'
       - 'scripts/unix/build-native-libs.sh'
       - 'scripts/ci/install-odin.sh'
-      - 'scripts/ci/unshadow-native-libs.sh'
+      - 'scripts/unix/darwin-clang.sh'
       - 'ci/pins.json'
       - 'nix/libcurl-pin.json'
       - 'nix/nats-windows-pin.json'
@@ -64,9 +64,6 @@ jobs:
           key: native-libs-${{ runner.os }}-host-${{ runner.arch }}-${{ hashFiles('scripts/unix/build-native-libs.sh', 'ci/pins.json', 'nix/libcurl-pin.json', 'nix/nats-windows-pin.json', 'nix/patches/**', 'src/lib/nats/adapter.c') }}
       - name: Build the pinned static libraries
         run: scripts/unix/build-native-libs.sh native-libs
-      - name: Keep Homebrew's OpenSSL off the link path (macOS)
-        if: runner.os == 'macOS'
-        run: scripts/ci/unshadow-native-libs.sh
       - name: Install Odin (pinned in ci/pins.json, SHA-256 verified)
         run: scripts/ci/install-odin.sh
       # T15 two OS users on one hub: a second local account the test drives with

@@ -44,7 +44,7 @@ if [[ $os == Linux ]]; then
 	fi
 elif [[ $os == Darwin ]]; then
 	# Odin's Darwin link line searches Homebrew's lib dirs before ours.
-	"$root/scripts/ci/unshadow-native-libs.sh"
+	export ODIN_CLANG_PATH="$root/scripts/unix/darwin-clang.sh"
 else
 	echo "build-binaries: unsupported OS $os" >&2
 	exit 1

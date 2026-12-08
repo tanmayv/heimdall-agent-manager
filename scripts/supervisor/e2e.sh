@@ -18,6 +18,8 @@ curl=()
 if [ -n "${HAM_NATIVE_LIBS:-}" ]; then
   libs=$(cd -- "$HAM_NATIVE_LIBS" && pwd -P)
   curl=(-define:HAM_CURL_STATIC=true -extra-linker-flags:"-L$libs/lib")
+  # Keep Homebrew's lib dirs (and its OpenSSL) off Odin's macOS link line.
+  if [ "$(uname -s)" = Darwin ]; then export ODIN_CLANG_PATH="$root/scripts/unix/darwin-clang.sh"; fi
 fi
 odin build src/launcher "${common[@]}" -out:"$out/ham-launcher"
 odin build src/supervisor "${common[@]}" -define:HAM_CURL_VERSION="$curl_version" \
