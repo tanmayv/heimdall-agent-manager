@@ -71,11 +71,10 @@ pty_host() {
 	want=$(pin "$root/ci/pins.json" 'd["rust"]["version"]')
 	have=$(rustc --version | cut -d' ' -f2)
 	[[ $have == "$want" ]] || { echo "build-binaries: rustc $have, pinned $want" >&2; exit 1; }
-	if [[ $os == Linux ]]; then
-		# The musl host target, linked static-PIE with no loader (as
-		# flake.nix mkReleasePtyHost's +crt-static cross build).
-		export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
-	fi
+	# On Linux the host target is *-linux-musl, which links static (crt-static)
+	# by default: the same static binary as flake.nix mkReleasePtyHost's
+	# +crt-static cross build. (RUSTFLAGS=+crt-static would also hit the host
+	# proc-macros, which musl cannot build as dylibs.)
 	CARGO_TARGET_DIR="$work/cargo" cargo build --release --locked \
 		--manifest-path "$root/tools/pty_host/Cargo.toml"
 	install -m 755 "$work/cargo/release/ham-pty-host" "$out/ham-pty-host"
