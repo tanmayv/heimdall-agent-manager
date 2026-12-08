@@ -682,32 +682,98 @@ bridge_lsp_find_root_dir :: proc(file_path, cwd, root_markers: string, allocator
 
 // ---- lsp_start: spawn server process ----------------------------------------
 
-// Built-in language-server executables lsp_start may run. [bridge].lsp_allowed_commands
-// adds more; anything else is refused even when sealed.
-BRIDGE_LSP_BUILTIN_COMMANDS :: [?]string{
-	"typescript-language-server", "vtsls", "deno", "gopls", "rust-analyzer",
-	"pyright-langserver", "basedpyright-langserver", "pylsp", "jedi-language-server",
-	"ruff", "clangd", "ccls", "ols", "zls", "lua-language-server", "bash-language-server",
-	"yaml-language-server", "vscode-json-language-server", "vscode-css-language-server",
-	"vscode-html-language-server", "vscode-eslint-language-server", "jdtls",
-	"kotlin-language-server", "solargraph", "ruby-lsp", "intelephense", "elixir-ls",
-	"haskell-language-server-wrapper", "ocamllsp", "metals", "sourcekit-lsp",
-	"csharp-ls", "omnisharp", "dart", "taplo", "marksman", "nil", "nixd",
-	"terraform-ls", "svelteserver", "vue-language-server", "tailwindcss-language-server",
-	"dockerfile-language-server-nodejs", "docker-langserver", "texlab", "julia",
+// Built-in language servers lsp_start may run: a bare executable name (found on the
+// bridge's PATH) and the exact argument strings it may take. Args are pinned because
+// several of these executables also run arbitrary code in another mode (deno eval,
+// dart run, ruff check --fix ...). Anything else, including any cmd given as a path,
+// must be listed as an exact command line in [bridge].lsp_allowed_commands.
+Bridge_Lsp_Builtin :: struct {
+	cmd:  string,
+	args: []string,
 }
 
-// bridge_lsp_command_allowed reports whether cmd's basename is a known language
-// server: built in, or listed in [bridge].lsp_allowed_commands.
-bridge_lsp_command_allowed :: proc(cmd: string, extra: []string) -> bool {
-	trimmed := strings.trim_space(cmd)
-	if trimmed == "" do return false
-	base := filepath.base(trimmed)
-	if base == "" || base == "." || base == "/" do return false
-	builtin := BRIDGE_LSP_BUILTIN_COMMANDS
-	for name in builtin do if base == name do return true
-	for name in extra do if strings.trim_space(name) != "" && base == filepath.base(strings.trim_space(name)) do return true
+BRIDGE_LSP_BUILTIN_COMMANDS := [?]Bridge_Lsp_Builtin{
+	{"typescript-language-server", {"--stdio"}},
+	{"vtsls", {"--stdio"}},
+	{"deno", {"lsp"}},
+	{"gopls", {"", "serve"}},
+	{"rust-analyzer", {""}},
+	{"pyright-langserver", {"--stdio"}},
+	{"basedpyright-langserver", {"--stdio"}},
+	{"pylsp", {""}},
+	{"jedi-language-server", {""}},
+	{"ruff", {"server"}},
+	{"clangd", {"", "--background-index"}},
+	{"ccls", {""}},
+	{"ols", {""}},
+	{"zls", {""}},
+	{"lua-language-server", {""}},
+	{"bash-language-server", {"start"}},
+	{"yaml-language-server", {"--stdio"}},
+	{"vscode-json-language-server", {"--stdio"}},
+	{"vscode-css-language-server", {"--stdio"}},
+	{"vscode-html-language-server", {"--stdio"}},
+	{"vscode-eslint-language-server", {"--stdio"}},
+	{"jdtls", {""}},
+	{"kotlin-language-server", {""}},
+	{"solargraph", {"stdio"}},
+	{"ruby-lsp", {""}},
+	{"intelephense", {"--stdio"}},
+	{"haskell-language-server-wrapper", {"--lsp"}},
+	{"ocamllsp", {""}},
+	{"metals", {""}},
+	{"sourcekit-lsp", {""}},
+	{"csharp-ls", {""}},
+	{"dart", {"language-server"}},
+	{"taplo", {"lsp stdio"}},
+	{"marksman", {"", "server"}},
+	{"nil", {""}},
+	{"nixd", {""}},
+	{"terraform-ls", {"serve"}},
+	{"svelteserver", {"--stdio"}},
+	{"vue-language-server", {"--stdio"}},
+	{"tailwindcss-language-server", {"--stdio"}},
+	{"docker-langserver", {"--stdio"}},
+	{"texlab", {""}},
+}
+
+// bridge_lsp_normalize_args joins the space-separated args with single spaces (the
+// way lsp_start splits them into argv). Temp.
+bridge_lsp_normalize_args :: proc(args: string) -> string {
+	fields := strings.fields(args, context.temp_allocator)
+	return strings.join(fields, " ", context.temp_allocator)
+}
+
+// bridge_lsp_command_allowed reports whether exactly `cmd args` may run: a built-in
+// server with one of its pinned arg strings, or a command line listed verbatim in
+// [bridge].lsp_allowed_commands (`extra`).
+bridge_lsp_command_allowed :: proc(cmd, args: string, extra: []string) -> bool {
+	c := strings.trim_space(cmd)
+	if c == "" do return false
+	a := bridge_lsp_normalize_args(args)
+	for line in extra {
+		fields := strings.fields(line, context.temp_allocator)
+		if len(fields) == 0 do continue
+		if fields[0] == c && strings.join(fields[1:], " ", context.temp_allocator) == a do return true
+	}
+	if strings.contains_any(c, "/\\") do return false // a path must be configured on the bridge
+	for b in BRIDGE_LSP_BUILTIN_COMMANDS {
+		if b.cmd != c do continue
+		for pinned in b.args do if pinned == a do return true
+	}
 	return false
+}
+
+// bridge_lsp_path_allowed reports whether path (made absolute and symlink-resolved)
+// is inside an allowed fs root: fs_root, the agent run-dir base or fs_extra_roots.
+bridge_lsp_path_allowed :: proc(path: string) -> bool {
+	p := strings.trim_space(path)
+	if p == "" || !filepath.is_abs(p) do return false
+	canonical := bridge_fs_canonicalize_existing(p)
+	defer delete(canonical)
+	if canonical == "" do return false
+	if bridge_fs_root != "" && bridge_fs_path_under(canonical, bridge_fs_root) do return true
+	return bridge_fs_root_allowed(canonical)
 }
 
 // lsp_start spawns a process, so it runs only what the user's unlocked device
@@ -758,17 +824,27 @@ bridge_lsp_handle_start :: proc(conn: ^ws.Connection, text: string) {
 		send_result(conn, session_id, command_id, false, seal_err)
 		return
 	}
-	cmd_str, _      := sealed_text(params, "cmd")
-	args_str, _     := sealed_text(params, "args")
-	cwd, _          := sealed_text(params, "cwd")
-	root_markers, _ := sealed_text(params, "root_markers")
-	file_path, _    := sealed_text(params, "file_path")
+	cmd_str, has_cmd       := sealed_text(params, "cmd")
+	args_str, has_args     := sealed_text(params, "args")
+	cwd, has_cwd           := sealed_text(params, "cwd")
+	root_markers, has_mark := sealed_text(params, "root_markers")
+	file_path, has_file    := sealed_text(params, "file_path")
+	if !(has_cmd && has_args && has_cwd && has_mark && has_file) {
+		send_result(conn, session_id, command_id, false, SEALED_MALFORMED)
+		return
+	}
 	if strings.trim_space(cmd_str) == "" {
 		send_result(conn, session_id, command_id, false, "missing cmd")
 		return
 	}
-	if !bridge_lsp_command_allowed(cmd_str, bridge_config.lsp_allowed_commands) {
-		send_result(conn, session_id, command_id, false, "language server is not on the allowlist")
+	if !bridge_lsp_command_allowed(cmd_str, args_str, bridge_config.lsp_allowed_commands) {
+		send_result(conn, session_id, command_id, false, "this language server command is not allowed on the bridge (add the exact command line to [bridge].lsp_allowed_commands)")
+		return
+	}
+	// The server runs in cwd and reads the project around file_path: both must be
+	// inside the bridge's allowed fs roots.
+	if !bridge_lsp_path_allowed(cwd) || (strings.trim_space(file_path) != "" && !bridge_lsp_path_allowed(file_path)) {
+		send_result(conn, session_id, command_id, false, "path_outside_root: the language server's directory is outside the allowed roots")
 		return
 	}
 	// Registering over a live id would orphan that process and leak its clones.
@@ -811,9 +887,14 @@ bridge_lsp_handle_start :: proc(conn: ^ws.Connection, text: string) {
 		return
 	}
 
-	// Detect project root directory if root markers are configured.
+	// Detect project root directory if root markers are configured. A marker found
+	// above the allowed roots is ignored: the server stays in cwd.
 	detected_root := bridge_lsp_find_root_dir(file_path, cwd, root_markers)
 	defer delete(detected_root)
+	if detected_root != "" && !bridge_lsp_path_allowed(detected_root) {
+		delete(detected_root)
+		detected_root = ""
+	}
 
 	// Spawn the language server. The child gets stdin_r as stdin and stdout_w as stdout.
 	working_dir := cwd

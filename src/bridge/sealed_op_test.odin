@@ -459,3 +459,35 @@ test_sealed_op_shell_set_port_needs_a_seal_and_refuses_bridge_ports :: proc(t: ^
 	testing.expect(t, !bridge_port_is_bridge_owned(0))
 }
 
+
+// Every sealed_op command, sent unsealed through the real Hub command dispatcher, is
+// refused for the missing seal: a command classified Sealed without a check fails here.
+@(test)
+test_sealed_op_every_sealed_command_refuses_an_unsealed_frame :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	bridge_fs_set_extra_roots({"/tmp"})
+	defer bridge_fs_set_extra_roots(nil)
+
+	missing := fmt.tprintf("ham_sealed_absent_%s", sealed_test_nonce()[:8])
+	for command in SEALED_OP_COMMANDS {
+		frame := fmt.tprintf(
+			`{{"type":%q,"command_id":"c_%s","session_id":"sh_sealed_absent","request_id":"blk_sealed_absent","agent_instance_id":"inst_x","decision":"allow","root":"/tmp","path":%q,"from":%q,"to":"%s_b","recursive":true,"files":[{{"path":%q,"content":"x"}}],"write":true,"browser_binary":"/bin/sh","mode":"keep_data","purge":false,"server_port":4321,"language":"go","cmd":"gopls","args":"","cwd":"/tmp","message":"m"}}`,
+			command, command, missing, missing, missing, missing)
+		if command == "permission_decision" {
+			testing.expectf(t, !bridge_ext_permission_handle_decision_frame(frame), "%s: an unsealed allow is refused", command)
+			continue
+		}
+		if command == "lsp_start" {
+			// Replies go to the session's queue, not the socket: the session must not exist.
+			bridge_hub_handle_command(nil, frame)
+			testing.expectf(t, !bridge_lsp_session_exists("sh_sealed_absent"), "%s: unsealed start spawned", command)
+			continue
+		}
+		reply := sealed_run_handler(t, bridge_hub_handle_command, frame)
+		testing.expectf(t, strings.contains(reply, "must be sealed"), "%s: an unsealed frame must be refused for the missing seal, got %q", command, reply)
+	}
+	testing.expect(t, !os.exists(fmt.tprintf("/tmp/%s", missing)), "no unsealed command touched the file system")
+}

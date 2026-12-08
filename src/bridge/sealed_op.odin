@@ -32,7 +32,7 @@ SEALED_OP_MAX :: contracts.SEALED_OP_MAX_BYTES
 bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Keyring, bridge_id, boot_id: string, now_ms: i64, same_target: proc(sealed_target, target: string) -> bool = nil) -> (params: json.Object, cause, message: string) {
 	if sealed == "" do return nil, "invalid_vault_key", "unauthorized: this request must be sealed by your unlocked device"
 	if kr == nil do return nil, "vault_locked", "unauthorized: vault locked"
-	if len(sealed) > SEALED_OP_MAX || !vault.is_armored(sealed) do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
+	if len(sealed) > SEALED_OP_MAX || !vault.is_armored(sealed) do return nil, "invalid_vault_key", SEALED_MALFORMED
 	if _, epoch, _, res := vault.envelope_header(sealed); res == .Ok && epoch < kr.current_epoch {
 		return nil, "invalid_vault_key", "unauthorized: sealed with an old vault key; reload and retry"
 	}
@@ -40,12 +40,12 @@ bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Key
 	if !opened do return nil, "invalid_vault_key", "unauthorized: invalid vault seal"
 	defer crypto.zero_explicit(raw_data(text), len(text))
 
-	if strings.index_byte(text, 0) >= 0 do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
+	if strings.index_byte(text, 0) >= 0 do return nil, "invalid_vault_key", SEALED_MALFORMED
 	parser := json.make_parser(transmute([]byte)text, .JSON, true, context.temp_allocator)
 	value, parse_err := json.parse_value(&parser)
-	if parse_err != nil || parser.curr_token.kind != .EOF do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
+	if parse_err != nil || parser.curr_token.kind != .EOF do return nil, "invalid_vault_key", SEALED_MALFORMED
 	doc, is_object := value.(json.Object)
-	if !is_object || len(doc) != 7 do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
+	if !is_object || len(doc) != 7 do return nil, "invalid_vault_key", SEALED_MALFORMED
 	text_of :: proc(o: json.Object, name: string) -> (string, bool) {
 		s, ok := o[name].(json.String)
 		return string(s), ok
@@ -60,7 +60,7 @@ bridge_sealed_op_open :: proc(sealed, kind, target: string, kr: ^vault.Vault_Key
 	nonce, ok5 = text_of(doc, "nonce")
 	timestamp, has_ts := doc["timestamp"].(json.Integer)
 	params, is_object = doc["params"].(json.Object)
-	if !(ok1 && ok2 && ok3 && ok4 && ok5 && has_ts && is_object) do return nil, "invalid_vault_key", "unauthorized: malformed sealed request"
+	if !(ok1 && ok2 && ok3 && ok4 && ok5 && has_ts && is_object) do return nil, "invalid_vault_key", SEALED_MALFORMED
 
 	if same_target != nil && spec.session_id != "" && spec.session_id != target && same_target(spec.session_id, target) do spec.session_id = target
 	if bind_err := bridge_enc_spec_check_binding(spec, bridge_id, target, kind, boot_id); bind_err != "" do return nil, "invalid_vault_key", bind_err
@@ -84,6 +84,16 @@ bridge_sealed_same_dir :: proc(sealed_target, target: string) -> bool {
 	canonical := bridge_fs_canonicalize_existing(sealed_target)
 	defer delete(canonical)
 	return canonical != "" && canonical == target
+}
+
+// SEALED_MALFORMED is the refusal for a seal that opens but lacks a required parameter.
+SEALED_MALFORMED :: "unauthorized: malformed sealed request"
+
+// bridge_sealed_has reports whether every named parameter is present in the seal.
+bridge_sealed_has :: proc(params: json.Object, names: ..string) -> bool {
+	if params == nil do return false
+	for name in names do if name not_in params do return false
+	return true
 }
 
 sealed_text :: proc(params: json.Object, name: string) -> (string, bool) {
@@ -124,17 +134,22 @@ Bridge_Command_Authority :: enum {
 	Exempt,    // spawns or writes without a device seal today; the reason names its owner
 }
 
+// SEALED_OP_COMMANDS need a sealed_op (this file); sealed_op_test.odin sends each one
+// unsealed through the real dispatcher and expects a refusal.
+SEALED_OP_COMMANDS :: [?]string{
+	"permission_decision", "browser_config", "bridge_uninstall",
+	"fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete",
+	"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
+	"lsp_start", "shell_set_port",
+}
+
 // bridge_command_authority classifies every Hub command type. A new command must be
 // added here (hub_command_authority_test.odin fails otherwise); a command that spawns,
 // writes, deletes or approves must be Sealed, or Exempt with a reason and an owner.
 bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Command_Authority, reason: string) {
+	for c in SEALED_OP_COMMANDS do if c == command_type do return .Sealed, "sealed_op"
 	switch command_type {
 	// F1: sealed_op (this file).
-	case "permission_decision", "browser_config", "bridge_uninstall",
-	     "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete",
-	     "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
-	     "lsp_start", "shell_set_port":
-		return .Sealed, "sealed_op"
 	// Earlier seals: shell enc_spec, sealed PTY input, app grants and inputs, provider
 	// profiles, voice secrets, relayed agent runs, the unseal key exchange.
 	case "shell_start", "shell_pty_input", "agent_pty_input", "app_grant_op", "app_prepare", "app_start", "app_run_input",

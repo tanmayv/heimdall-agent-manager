@@ -216,6 +216,10 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 	if request_id == "" do return false
 	instance_id, decision, message: string
 	if params, _, why := bridge_sealed_op_from_frame(text, "permission_decision", request_id); params != nil {
+		if !bridge_sealed_has(params, "agent_instance_id", "decision") {
+			fmt.eprintfln("bridge permission_decision refused: %s", SEALED_MALFORMED)
+			return false
+		}
 		instance_id, _ = sealed_text(params, "agent_instance_id")
 		decision, _ = sealed_text(params, "decision")
 		message, _ = sealed_text(params, "message")

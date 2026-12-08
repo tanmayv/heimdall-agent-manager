@@ -1959,7 +1959,7 @@ bridge_hub_handle_uninstall_command :: proc(conn: ^ws.Connection, text: string) 
 	params, cause, why := bridge_sealed_op_from_frame(text, "bridge_uninstall", bridge_config.daemon_id)
 	mode, has_mode := sealed_text(params, "mode")
 	if params == nil || !has_mode || (mode != "purge" && mode != "keep_data") {
-		if why == "" do cause, why = "invalid_vault_key", "unauthorized: malformed sealed request"
+		if why == "" do cause, why = "invalid_vault_key", SEALED_MALFORMED
 		fmt.println("bridge uninstall refused:", why)
 		refused := bridge_command_failed_json(command_id, bridge_cause_wire_error(cause, why))
 		defer delete(refused)
@@ -6388,7 +6388,7 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 	}
 	sealed_port, has_port := sealed_int(params, "server_port")
 	if !has_port || sealed_port < 0 || sealed_port > 65535 {
-		send_result(conn, session_id, command_id, false, "unauthorized: malformed sealed request")
+		send_result(conn, session_id, command_id, false, SEALED_MALFORMED)
 		return
 	}
 	port := int(sealed_port)

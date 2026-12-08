@@ -63,6 +63,9 @@ bridge_fs_init :: proc(configured_root: string, read_page_bytes: i64 = BRIDGE_FS
 	bridge_fs_set_extra_roots(extra_roots)
 }
 
+// The refusal for a project root outside fs_root, run dirs and fs_extra_roots.
+BRIDGE_FS_ROOT_REFUSED :: "Project root is outside the allowed roots (add it to [bridge].fs_extra_roots in the bridge config)"
+
 // [bridge].fs_extra_roots, canonicalized (realpath of the existing prefix) like
 // bridge_fs_root so /home and /var/home spellings compare equal.
 bridge_fs_extra_roots: [dynamic]string
@@ -803,7 +806,7 @@ bridge_fs_list_dir :: proc(requested: string, include_hidden: bool = true, curso
 	}
 	root, root_ok := bridge_fs_resolve_command_root(sandbox_root, root_prevalidated)
 	if !root_ok {
-		return Bridge_Fs_List_Result{ok = false, root = bridge_fs_root, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_List_Result{ok = false, root = bridge_fs_root, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -919,7 +922,7 @@ bridge_fs_test_vault_hook: proc() -> (Vault_Status, vault.Vault_Keyring)
 bridge_fs_read_file :: proc(requested: string, sandbox_root: string = "", offset: i64 = 0, limit: i64 = 0, root_prevalidated := false) -> Bridge_Fs_Read_File_Result {
 	root, root_ok := bridge_fs_resolve_command_root(sandbox_root, root_prevalidated)
 	if !root_ok {
-		return Bridge_Fs_Read_File_Result{ok = false, path = requested, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Read_File_Result{ok = false, path = requested, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1019,7 +1022,7 @@ bridge_fs_read_file :: proc(requested: string, sandbox_root: string = "", offset
 bridge_fs_create_file :: proc(requested: string, sandbox_root: string = "") -> Bridge_Fs_Create_File_Result {
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Create_File_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Create_File_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1048,7 +1051,7 @@ bridge_fs_create_file :: proc(requested: string, sandbox_root: string = "") -> B
 bridge_fs_write_file :: proc(requested: string, content: string, sandbox_root: string = "") -> Bridge_Fs_Write_File_Result {
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Write_File_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Write_File_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1149,7 +1152,7 @@ bridge_fs_batch_write :: proc(files: [dynamic]Bridge_Fs_Write_Item, sandbox_root
 			saved = make([]Bridge_Fs_Saved_Item, 0),
 			errors = make([]Bridge_Fs_Error_Item, 0),
 			error_code = "path_outside_root",
-			message = "Project root is outside the allowed root",
+			message = BRIDGE_FS_ROOT_REFUSED,
 		}
 	}
 
@@ -1195,7 +1198,7 @@ bridge_fs_batch_write :: proc(files: [dynamic]Bridge_Fs_Write_Item, sandbox_root
 bridge_fs_move :: proc(from_req, to_req: string, sandbox_root: string = "") -> Bridge_Fs_Move_Result {
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Move_Result{ok = false, from = from_req, to = to_req, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Move_Result{ok = false, from = from_req, to = to_req, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	from_canonical, from_within := bridge_fs_resolve_within(from_req, root)
 	if !from_within {
@@ -1256,7 +1259,7 @@ bridge_fs_delete :: proc(requested: string, recursive: bool, sandbox_root: strin
 	}
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Delete_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Delete_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1303,7 +1306,7 @@ bridge_fs_delete :: proc(requested: string, recursive: bool, sandbox_root: strin
 bridge_fs_stat :: proc(requested: string, sandbox_root: string = "") -> Bridge_Fs_Stat_Result {
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Stat_Result{ok = true, path = requested, exists = false, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Stat_Result{ok = true, path = requested, exists = false, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1318,7 +1321,7 @@ bridge_fs_stat :: proc(requested: string, sandbox_root: string = "") -> Bridge_F
 bridge_fs_make_dir :: proc(requested: string, sandbox_root: string = "") -> Bridge_Fs_Mkdir_Result {
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Mkdir_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Mkdir_Result{ok = false, path = requested, within_root = false, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within(requested, root)
 	if !within {
@@ -1393,7 +1396,7 @@ bridge_fs_find_files :: proc(query: string, limit: int, sandbox_root: string = "
 	}
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Find_Files_Result{ok = false, root = sandbox_root, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Find_Files_Result{ok = false, root = sandbox_root, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within("", root)
 	if !within {
@@ -1496,7 +1499,7 @@ bridge_fs_grep :: proc(query: string, case_sensitive: bool, max_results: int, sa
 	}
 	root, root_ok := bridge_fs_effective_root(sandbox_root)
 	if !root_ok {
-		return Bridge_Fs_Grep_Result{ok = false, root = sandbox_root, error_code = "path_outside_root", message = "Project root is outside the allowed root"}
+		return Bridge_Fs_Grep_Result{ok = false, root = sandbox_root, error_code = "path_outside_root", message = BRIDGE_FS_ROOT_REFUSED}
 	}
 	canonical, within := bridge_fs_resolve_within("", root)
 	if !within {
@@ -1682,11 +1685,12 @@ bridge_fs_grep :: proc(query: string, case_sensitive: bool, max_results: int, sa
 // allowed root (bridge_fs_effective_root), and sealed_op must be for this bridge, this
 // command type and that canonical root, the `root` fs results report. The caller reads
 // every path from the returned params, never from the cleartext frame.
-bridge_fs_open_mutation :: proc(text, kind, root_override: string) -> (params: json.Object, code, message: string) {
+bridge_fs_open_mutation :: proc(text, kind, root_override: string, required: ..string) -> (params: json.Object, code, message: string) {
 	root, ok := bridge_fs_effective_root(root_override)
-	if !ok do return nil, "path_outside_root", "Project root is outside the allowed root"
+	if !ok do return nil, "path_outside_root", BRIDGE_FS_ROOT_REFUSED
 	defer if raw_data(root) != raw_data(bridge_fs_root) do delete(root)
 	params, code, message = bridge_sealed_op_from_frame(text, kind, root, bridge_sealed_same_dir)
+	if params != nil && !bridge_sealed_has(params, ..required) do return nil, "invalid_vault_key", SEALED_MALFORMED
 	return
 }
 
@@ -1730,7 +1734,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		result: Bridge_Fs_Mkdir_Result
-		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root); params == nil {
+		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "path"); params == nil {
 			result = Bridge_Fs_Mkdir_Result{ok = false, path = cmd.path, error_code = code, message = why}
 		} else {
 			path, _ := sealed_text(params, "path")
@@ -1804,7 +1808,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		result: Bridge_Fs_Create_File_Result
-		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root); params == nil {
+		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "path"); params == nil {
 			result = Bridge_Fs_Create_File_Result{ok = false, path = cmd.path, error_code = code, message = why}
 		} else {
 			path, _ := sealed_text(params, "path")
@@ -1824,7 +1828,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		// The content is sealed to (bridge, root, path) on its own; the op seal adds
 		// freshness, so an old content token cannot be replayed onto the file.
 		result: Bridge_Fs_Write_File_Result
-		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root); params == nil {
+		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "path"); params == nil {
 			result = Bridge_Fs_Write_File_Result{ok = false, path = cmd.path, error_code = code, message = why}
 		} else {
 			path, _ := sealed_text(params, "path")
@@ -1843,7 +1847,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		// The sealed paths must be exactly the files' paths, in order.
 		result: Bridge_Fs_Batch_Write_Result
-		params, code, why := bridge_fs_open_mutation(text, type, cmd.root)
+		params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "paths")
 		paths, has_paths := sealed_texts(params, "paths")
 		same := params != nil && has_paths && len(paths) == len(cmd.files)
 		if same {
@@ -1871,7 +1875,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		result: Bridge_Fs_Move_Result
-		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root); params == nil {
+		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "from", "to"); params == nil {
 			result = Bridge_Fs_Move_Result{ok = false, from = cmd.from, to = cmd.to, error_code = code, message = why}
 		} else {
 			from, _ := sealed_text(params, "from")
@@ -1890,7 +1894,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		result: Bridge_Fs_Delete_Result
-		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root); params == nil {
+		if params, code, why := bridge_fs_open_mutation(text, type, cmd.root, "path"); params == nil {
 			result = Bridge_Fs_Delete_Result{ok = false, path = cmd.path, error_code = code, message = why}
 		} else {
 			path, _ := sealed_text(params, "path")

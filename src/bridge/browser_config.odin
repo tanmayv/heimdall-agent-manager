@@ -146,7 +146,7 @@ bridge_browser_handle_config :: proc(conn: ^ws.Connection, text: string) {
 		params, _, why := bridge_sealed_op_from_frame(text, "browser_config", bridge_config.daemon_id)
 		value, has_value := sealed_text(params, "browser_binary")
 		if params == nil || !has_value {
-			if why == "" do why = "unauthorized: malformed sealed request"
+			if why == "" do why = SEALED_MALFORMED
 			refused := Browser_Config_Result{type = "browser_config_result", command_id = id, ok = false, error = why}
 			data, _ := json.marshal(refused, allocator = context.temp_allocator)
 			_ = bridge_hub_send(conn, string(data))

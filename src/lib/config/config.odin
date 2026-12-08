@@ -63,8 +63,8 @@ Bridge_Config :: struct {
 	// [bridge].fs_extra_roots: further directories (TOML string array) the bridge's
 	// file manager may use as a project root besides fs_root and agent run dirs.
 	fs_extra_roots: []string,
-	// [bridge].lsp_allowed_commands: language-server executables (basenames, TOML
-	// string array) lsp_start may run besides the built-in allowlist.
+	// [bridge].lsp_allowed_commands: exact language-server command lines ("cmd args",
+	// TOML string array) lsp_start may run besides the built-in table.
 	lsp_allowed_commands: []string,
 	// Default byte chunk size for paginated fs_read_file reads (default: 16_000).
 	// Configurable per bridge via [bridge].fs_read_page_bytes or --fs-read-page-bytes.

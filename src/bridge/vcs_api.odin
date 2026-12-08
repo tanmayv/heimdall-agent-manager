@@ -419,13 +419,15 @@ vcs_to_wire_workspaces :: proc(workspaces: []VCS_Workspace) -> []Bridge_Vcs_Work
 // command type and that root. It returns the text the write runs on: type, command id
 // and root from the frame, every other parameter (`fields`) from the seal only; the
 // cleartext `content` of a save is kept, as it is sealed to (bridge, root, path) itself.
-bridge_vcs_open_mutation :: proc(text, kind: string, fields: []string, keep_content := false) -> (trusted: string, code, message: string) {
+// fields are copied from the seal when present; required must all be present.
+bridge_vcs_open_mutation :: proc(text, kind: string, fields: []string, keep_content := false, required: []string = nil) -> (trusted: string, code, message: string) {
 	root := extract_json_string(text, "root", "", context.temp_allocator)
 	canonical, allowed := bridge_fs_effective_root(vcs_request_path(root) if root != "" else "")
 	if root == "" || !allowed do return "", "path_outside_root", "Repository root is outside the allowed root"
 	defer if raw_data(canonical) != raw_data(bridge_fs_root) do delete(canonical)
 	params, cause, why := bridge_sealed_op_from_frame(text, kind, canonical, bridge_sealed_same_dir)
 	if params == nil do return "", cause, why
+	if !bridge_sealed_has(params, ..required) do return "", "invalid_vault_key", SEALED_MALFORMED
 	doc := make(json.Object, allocator = context.temp_allocator)
 	doc["type"] = json.String(kind)
 	doc["command_id"] = json.String(extract_json_string(text, "command_id", "", context.temp_allocator))
@@ -433,7 +435,7 @@ bridge_vcs_open_mutation :: proc(text, kind: string, fields: []string, keep_cont
 	for name in fields do if value, present := params[name]; present do doc[name] = value
 	if keep_content do doc["content"] = json.String(extract_json_string(text, "content", "", context.temp_allocator))
 	data, err := json.marshal(doc, allocator = context.temp_allocator)
-	if err != nil do return "", "invalid_payload", "unauthorized: malformed sealed request"
+	if err != nil do return "", "invalid_payload", SEALED_MALFORMED
 	return string(data), "", ""
 }
 
@@ -502,7 +504,7 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {
 			return false
 		}
-		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"})
+		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"}, required = {"path"})
 		out := bridge_vcs_stage_json(cmd.command_id, trusted) if code == "" else bridge_vcs_refused_json(cmd.command_id, "vcs_stage_result", code, why)
 		defer delete(out)
 		_ = bridge_hub_send(conn, out)
@@ -512,7 +514,7 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {
 			return false
 		}
-		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"})
+		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"}, required = {"path"})
 		out := bridge_vcs_unstage_json(cmd.command_id, trusted) if code == "" else bridge_vcs_refused_json(cmd.command_id, "vcs_unstage_result", code, why)
 		defer delete(out)
 		_ = bridge_hub_send(conn, out)
@@ -522,7 +524,7 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {
 			return false
 		}
-		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"})
+		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"}, required = {"path"})
 		out := bridge_vcs_revert_json(cmd.command_id, trusted) if code == "" else bridge_vcs_refused_json(cmd.command_id, "vcs_revert_result", code, why)
 		defer delete(out)
 		_ = bridge_hub_send(conn, out)
@@ -532,7 +534,7 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {
 			return false
 		}
-		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"}, keep_content = true)
+		trusted, code, why := bridge_vcs_open_mutation(text, type, {"path"}, keep_content = true, required = {"path"})
 		out := bridge_vcs_save_json(cmd.command_id, trusted) if code == "" else bridge_vcs_refused_json(cmd.command_id, "vcs_save_file_result", code, why)
 		defer delete(out)
 		_ = bridge_hub_send(conn, out)
@@ -542,7 +544,7 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {
 			return false
 		}
-		trusted, code, why := bridge_vcs_open_mutation(text, type, {"message", "amend"})
+		trusted, code, why := bridge_vcs_open_mutation(text, type, {"message", "amend"}, required = {"message"})
 		out := bridge_vcs_commit_json(cmd.command_id, trusted) if code == "" else bridge_vcs_refused_json(cmd.command_id, "vcs_commit_result", code, why)
 		defer delete(out)
 		_ = bridge_hub_send(conn, out)
