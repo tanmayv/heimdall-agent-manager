@@ -13,7 +13,7 @@ package extension
 //     cache_read_input_tokens, cache_creation_input_tokens, output_tokens}.
 //     context_tokens = input + cache_read + cache_creation of the LAST main-chain
 //     assistant usage. output_tokens_total is reported only when the whole file
-//     fits in the window (then the sum is exact, deduplicated per message.id);
+//     fits in the window (then the sum is exact, deduplicated per message.id:requestId);
 //     a partial window cannot yield a session total. model = message.model of
 //     that same entry (the concrete id, e.g. claude-opus-4-7, even when the
 //     agent was launched with an alias such as `opus`).
@@ -24,6 +24,10 @@ package extension
 //     output_tokens_total = total_token_usage.output_tokens, context_window =
 //     model_context_window, model = turn_context.model of the newest
 //     turn_context line in the window before that token_count, when present.
+//
+// Line parsing is shared with the bridge's incremental cursor
+// (src/contracts/usage_claude.odin, usage_codex.odin); only the tail window
+// and the reduction to one usage block live here.
 //
 // Transcript_Usage.model is allocated in context.temp_allocator (the hook
 // process is short-lived and writes it straight into the event).
@@ -75,7 +79,7 @@ transcript_tail :: proc(path: string, limit := TRANSCRIPT_TAIL_MAX) -> (data: []
 	return out, offset == 0, true
 }
 
-USAGE_SOURCE_CLAUDE :: "claude_transcript"
+USAGE_SOURCE_CLAUDE :: contracts.USAGE_SOURCE_CLAUDE
 
 // claude_usage_reader is the Claude entry of the usage-source table
 // (usage_source.odin): it takes the hook's transcript_path itself.
@@ -91,98 +95,65 @@ claude_transcript_usage :: proc(path: string) -> (u: Transcript_Usage, ok: bool)
 	return claude_usage_from_tail(string(data), from_start)
 }
 
-// claude_usage_from_tail parses a tail window (whole lines). from_start says
-// the window begins at the start of the file.
+// claude_usage_from_tail parses a tail window (whole lines) with the shared
+// line parser (contracts.usage_claude_parse_line). from_start says the window
+// begins at the start of the file.
 claude_usage_from_tail :: proc(tail: string, from_start: bool) -> (u: Transcript_Usage, ok: bool) {
 	lines := strings.split_lines(tail)
 	defer delete(lines)
+	last := len(lines) - 1
+	for last >= 0 && strings.trim_space(lines[last]) == "" do last -= 1
 
-	// Context: newest main-chain assistant usage, scanning backwards.
-	for i := len(lines) - 1; i >= 0 && !ok; i -= 1 {
-		if !strings.contains(lines[i], `"usage"`) do continue
-		value, perr := json.parse_string(lines[i], json.DEFAULT_SPECIFICATION, true)
-		if perr != .None do continue // e.g. a line still being written
-		if usage, _, is := claude_assistant_usage(value); is {
-			u.context_tokens = claude_usage_int(usage, "input_tokens") +
-				claude_usage_int(usage, "cache_read_input_tokens") +
-				claude_usage_int(usage, "cache_creation_input_tokens")
-			model := strings.trim_space(json_get_string(json_get_object(value.(json.Object), "message"), "model"))
-			if model != "" do u.model = strings.clone(model, context.temp_allocator)
-			ok = true
+	st: contracts.Usage_Parse_State
+	defer contracts.usage_parse_state_destroy(&st)
+	samples := make([dynamic]contracts.Usage_Sample)
+	defer {
+		contracts.usage_samples_clear(&samples)
+		delete(samples)
+	}
+	// Output total: deduplicated per request key (max wins), exact only when
+	// the window is the whole file and every usage line parsed (the final
+	// line may still be being written).
+	per_key := make(map[string]i64)
+	defer {
+		for k in per_key do delete(k)
+		delete(per_key)
+	}
+	anonymous: i64
+	total_ok := from_start
+	for line, idx in lines {
+		if !contracts.usage_claude_parse_line(&st, line, &samples) {
+			if idx < last do total_ok = false
+			continue
 		}
-		json.destroy_value(value)
+		for s in samples {
+			if s.has_context {
+				u.context_tokens = s.context_tokens
+				u.model = strings.clone(s.model, context.temp_allocator) if s.model != "" else ""
+				ok = true
+			}
+			if s.sidechain do continue
+			if s.key == "" {
+				anonymous += s.channels.output
+			} else if prev, seen := per_key[s.key]; seen {
+				per_key[s.key] = max(prev, s.channels.output)
+			} else {
+				per_key[strings.clone(s.key)] = s.channels.output
+			}
+		}
+		contracts.usage_samples_clear(&samples)
 	}
 	if !ok do return {}, false
 	u.source = USAGE_SOURCE_CLAUDE
-	if from_start {
-		u.output_tokens_total, u.has_output_tokens_total = claude_output_total(lines)
+	if total_ok {
+		total := anonymous
+		for _, v in per_key do total += v
+		u.output_tokens_total, u.has_output_tokens_total = total, true
 	}
 	return u, true
 }
 
-// claude_output_total sums output_tokens over every main-chain assistant
-// message in lines. Claude writes one entry per content block, each repeating
-// the message's usage, so entries are deduplicated by message.id (max wins).
-// Any unparseable usage line makes the sum unreliable → ok=false.
-@(private = "file")
-claude_output_total :: proc(lines: []string) -> (total: i64, ok: bool) {
-	per_message := make(map[string]i64)
-	defer {
-		for k in per_message do delete(k)
-		delete(per_message)
-	}
-	anonymous: i64
-	last := len(lines) - 1
-	for last >= 0 && strings.trim_space(lines[last]) == "" do last -= 1
-	for line, idx in lines {
-		if !strings.contains(line, `"usage"`) do continue
-		value, perr := json.parse_string(line, json.DEFAULT_SPECIFICATION, true)
-		if perr != .None {
-			// Only the final line may legitimately be incomplete.
-			if idx >= last do continue
-			return 0, false
-		}
-		defer json.destroy_value(value)
-		usage, msg_id, is := claude_assistant_usage(value)
-		if !is do continue
-		out := claude_usage_int(usage, "output_tokens")
-		if msg_id == "" {
-			anonymous += out
-			continue
-		}
-		if prev, seen := per_message[msg_id]; seen {
-			per_message[msg_id] = max(prev, out)
-		} else {
-			per_message[strings.clone(msg_id)] = out
-		}
-	}
-	total = anonymous
-	for _, v in per_message do total += v
-	return total, true
-}
-
-// claude_assistant_usage returns message.usage of a main-chain assistant entry
-// with real (non-synthetic) usage.
-@(private = "file")
-claude_assistant_usage :: proc(value: json.Value) -> (usage: json.Object, msg_id: string, ok: bool) {
-	root, is_obj := value.(json.Object)
-	if !is_obj || json_get_string(root, "type") != "assistant" do return nil, "", false
-	if json_get_bool(root, "isSidechain") do return nil, "", false
-	msg := json_get_object(root, "message")
-	if json_get_string(msg, "model") == "<synthetic>" do return nil, "", false
-	usage = json_get_object(msg, "usage")
-	if usage == nil do return nil, "", false
-	if _, has := json_get_int(usage, "input_tokens"); !has do return nil, "", false
-	return usage, json_get_string(msg, "id"), true
-}
-
-@(private = "file")
-claude_usage_int :: proc(obj: json.Object, key: string) -> i64 {
-	n, _ := json_get_int(obj, key)
-	return i64(max(n, 0))
-}
-
-USAGE_SOURCE_CODEX :: "codex_rollout"
+USAGE_SOURCE_CODEX :: contracts.USAGE_SOURCE_CODEX
 
 // codex_usage_reader is the Codex entry of the usage-source table.
 codex_usage_reader :: proc(root: json.Object) -> (Transcript_Usage, bool) {
@@ -197,67 +168,34 @@ codex_transcript_usage :: proc(path: string) -> (u: Transcript_Usage, ok: bool) 
 	return codex_usage_from_tail(string(data))
 }
 
+// codex_usage_from_tail reports the newest token_count with info in the
+// window, parsed by the shared line parser (contracts.usage_codex_parse_line).
 codex_usage_from_tail :: proc(tail: string) -> (u: Transcript_Usage, ok: bool) {
 	lines := strings.split_lines(tail)
 	defer delete(lines)
-	for i := len(lines) - 1; i >= 0; i -= 1 {
-		if !strings.contains(lines[i], `"token_count"`) do continue
-		value, perr := json.parse_string(lines[i], json.DEFAULT_SPECIFICATION, true)
-		if perr != .None do continue
-		u, ok = codex_token_count(value)
-		json.destroy_value(value)
-		if ok {
-			u.model = codex_turn_model(lines[:i])
-			return u, true
+	st: contracts.Usage_Parse_State
+	defer contracts.usage_parse_state_destroy(&st)
+	samples := make([dynamic]contracts.Usage_Sample)
+	defer {
+		contracts.usage_samples_clear(&samples)
+		delete(samples)
+	}
+	for line in lines {
+		_ = contracts.usage_codex_parse_line(&st, line, &samples)
+		for s in samples {
+			if !s.has_context do continue
+			u = {}
+			u.context_tokens = s.context_tokens
+			if s.kind == .Cumulative {
+				u.output_tokens_total, u.has_output_tokens_total = s.channels.output, true
+			}
+			if s.context_window > 0 do u.context_window, u.has_context_window = s.context_window, true
+			if s.model != "" do u.model = strings.clone(s.model, context.temp_allocator)
+			ok = true
 		}
+		contracts.usage_samples_clear(&samples)
 	}
-	return {}, false
-}
-
-// codex_turn_model returns payload.model of the newest turn_context line in
-// lines ("" when none is in the window). temp allocator.
-@(private = "file")
-codex_turn_model :: proc(lines: []string) -> string {
-	for i := len(lines) - 1; i >= 0; i -= 1 {
-		if !strings.contains(lines[i], `"turn_context"`) do continue
-		value, perr := json.parse_string(lines[i], json.DEFAULT_SPECIFICATION, true)
-		if perr != .None do continue
-		defer json.destroy_value(value)
-		root, is_obj := value.(json.Object)
-		if !is_obj || json_get_string(root, "type") != "turn_context" do continue
-		model := strings.trim_space(json_get_string(json_get_object(root, "payload"), "model"))
-		if model == "" do continue
-		return strings.clone(model, context.temp_allocator)
-	}
-	return ""
-}
-
-@(private = "file")
-codex_token_count :: proc(value: json.Value) -> (u: Transcript_Usage, ok: bool) {
-	root, is_obj := value.(json.Object)
-	if !is_obj do return {}, false
-	payload := json_get_object(root, "payload")
-	if json_get_string(payload, "type") != "token_count" do return {}, false
-	info := json_get_object(payload, "info") // null before the first model reply
-	last := json_get_object(info, "last_token_usage")
-	if last == nil do return {}, false
-	ctx, has_total := json_get_int(last, "total_tokens")
-	if !has_total {
-		in_t, has_in := json_get_int(last, "input_tokens")
-		if !has_in do return {}, false
-		out_t, _ := json_get_int(last, "output_tokens")
-		ctx = in_t + out_t
-	}
-	reasoning, _ := json_get_int(last, "reasoning_output_tokens")
-	u.context_tokens = contracts.codex_context_tokens(i64(ctx), i64(reasoning))
-	if out, has := json_get_int(json_get_object(info, "total_token_usage"), "output_tokens"); has && out >= 0 {
-		u.output_tokens_total = i64(out)
-		u.has_output_tokens_total = true
-	}
-	if win, has := json_get_int(info, "model_context_window"); has && win > 0 {
-		u.context_window = i64(win)
-		u.has_context_window = true
-	}
+	if !ok do return {}, false
 	u.source = USAGE_SOURCE_CODEX
 	return u, true
 }
