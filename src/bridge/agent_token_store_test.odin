@@ -184,3 +184,39 @@ bridge_token_invalidate_instance_reaps_all_roles :: proc(t: ^testing.T) {
 	_, nw_ok := bridge_agent_token_verify(new_wrapper.plaintext_token)
 	testing.expect(t, nw_ok, "the newly issued token verifies")
 }
+
+// The store holds each agent's Hub instance token in the clear, so other local
+// users must not read it: it is written owner-only, and a store an older bridge
+// left world-readable becomes owner-only on the next save.
+@(test)
+bridge_token_store_file_is_owner_only :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows do return
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	data_dir := fmt.aprintf("/tmp/ham-token-store-perm-%d", os.get_pid())
+	saved_dir := bridge_config.local_endpoint_run_dir
+	saved_data := bridge_config.data_dir
+	defer {
+		bridge_config.local_endpoint_run_dir = saved_dir
+		bridge_config.data_dir = saved_data
+		os.remove_all(data_dir)
+		delete(data_dir)
+	}
+	bridge_config.data_dir = data_dir
+	bridge_config.local_endpoint_run_dir = "/tmp/bridgePERM"
+	bridge_agent_token_store_init()
+	path := bridge_agent_token_store_path()
+	defer delete(path)
+	clear(&bridge_local_token_records)
+	if slash := strings.last_index_byte(path, '/'); slash > 0 do _ = bridge_make_directory_all(path[:slash])
+	testing.expect(t, os.write_entire_file(path, transmute([]byte)string("")) == nil, "seeded an old store")
+	testing.expect(t, os.chmod(path, {.Read_User, .Write_User, .Read_Group, .Read_Other}) == nil, "old store is 0644")
+
+	issued := bridge_agent_token_issue("inst_perm", "hit_inst_perm", .Agent)
+	info, err := os.stat(path, context.temp_allocator)
+	testing.expectf(t, err == nil && info.mode == {.Read_User, .Write_User}, "store is owner-only after a save: %v", info.mode)
+	body, rerr := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, rerr == nil && strings.contains(string(body), "hit_inst_perm"), "the saved store still holds the record")
+	_, ok := bridge_agent_token_verify(issued.plaintext_token)
+	testing.expect(t, ok, "the issued token verifies")
+}

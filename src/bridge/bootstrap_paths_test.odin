@@ -137,6 +137,14 @@ test_bootstrap_materialize_refuses_hostile_memory_path :: proc(t: ^testing.T) {
 		testing.expectf(t, !res.ok, "manifest MEMORY path %q refused", rel)
 		testing.expect(t, !bootstrap_paths_test_exists(fmt.tprintf("%s/x", root)), "nothing written beside the run dir")
 	}
+	// Names inside the run dir are refused too: the memory file must not replace a
+	// provider config file or the ctl shim the agent runs.
+	for rel in ([]string{"bin/ham-ctl", ".claude/settings.json", ".codex/config.toml", "AGENTS.md", "memory.md"}) {
+		manifest := fmt.tprintf(`{{"protocol":2,"version":"v1","agent_id":"agt_1","files":[{{"kind":"AGENTS_MD","relative_path":"AGENTS.md","assembly":[]}},{{"kind":"MEMORY_MD","relative_path":"%s","hash":"%s"}}],"template":{{"kind":"AGENTS_TEMPLATE","hash":"%s"}},"variables":[]}}`, rel, mem_hash, tpl_hash)
+		res := bridge_bootstrap_materialize_run_dir(manifest, d, run_dir, "unix:/tmp/test.sock", "tok", "codex", &cache)
+		testing.expectf(t, !res.ok, "manifest MEMORY path %q inside the run dir refused", rel)
+	}
+	testing.expect(t, !bootstrap_paths_test_exists(fmt.tprintf("%s/.claude/settings.json", run_dir)), "no provider config written")
 	// Control: the same manifest with the normal name still materializes.
 	manifest := fmt.tprintf(`{{"protocol":2,"version":"v1","agent_id":"agt_1","files":[{{"kind":"AGENTS_MD","relative_path":"AGENTS.md","assembly":[]}},{{"kind":"MEMORY_MD","relative_path":"MEMORY.md","hash":"%s"}}],"template":{{"kind":"AGENTS_TEMPLATE","hash":"%s"}},"variables":[]}}`, mem_hash, tpl_hash)
 	res := bridge_bootstrap_materialize_run_dir(manifest, d, run_dir, "unix:/tmp/test.sock", "tok", "codex", &cache)

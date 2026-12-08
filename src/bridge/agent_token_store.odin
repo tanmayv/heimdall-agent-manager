@@ -319,16 +319,14 @@ bridge_agent_token_store_save_locked :: proc() {
 	}
 	// S2: atomic write — write to a temp file then rename over the target, so a
 	// crash mid-write can never truncate/corrupt the store (readers see either the
-	// old or the new complete file, never a partial one).
-	tmp := strings.concatenate({path, ".tmp"})
-	defer delete(tmp)
-	content := strings.to_string(b)
-	if os.write_entire_file(tmp, transmute([]byte)content) != nil do return
-	if os.rename(tmp, path) != nil {
-		// Fallback: best-effort direct write if rename is unavailable.
-		_ = os.write_entire_file(path, transmute([]byte)content)
-		_ = os.remove(tmp)
-	}
+	// old or the new complete file, never a partial one). The store holds each
+	// agent's Hub instance token, so the file is owner-only (0600) from creation,
+	// and a store left 0644 by an older bridge is replaced by a 0600 one.
+	// bridge_supervisor_write_private creates the temp file 0600 (exclusive), fsyncs
+	// it and renames it over the store; on any failure it removes the temp file and
+	// leaves the store untouched. There is deliberately no direct-write fallback: a
+	// failed temp write (disk full) must never truncate the live store.
+	_ = bridge_supervisor_write_private(path, transmute([]byte)strings.to_string(b))
 }
 
 bridge_agent_token_role_from_string :: proc(value: string) -> Bridge_Local_Token_Role {

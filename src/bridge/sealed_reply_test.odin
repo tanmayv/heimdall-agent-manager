@@ -113,6 +113,12 @@ test_sealed_reply_fs_listings_leave_sealed :: proc(t: ^testing.T) {
 	opened = sreply_open(t, find, "fs_find_files_result", hidden)
 	testing.expectf(t, strings.contains(opened, SREPLY_NAME), "find opens to the matches: %s", opened)
 
+	// Text search: which files hold a Hub-chosen string is as private as the lines.
+	grep := sreply_run(t, "fs_grep", fmt.tprintf(`{{"type":"fs_grep","command_id":"%s","root":%q,"query":"private-body"}}`, sreply_id(), root))
+	opened = sreply_open(t, grep, "fs_grep_result", {SREPLY_NAME, SREPLY_BODY, canon})
+	testing.expectf(t, strings.contains(opened, SREPLY_NAME) && strings.contains(opened, `"line_number":1`), "grep opens to the match: %s", opened)
+	testing.expectf(t, !strings.contains(opened, SREPLY_BODY), "the matched line stays sealed inside: %s", opened)
+
 	// Locked vault: fail closed, with the reason and nothing else.
 	bridge_fs_test_vault_hook = sreply_locked_vault
 	locked := sreply_run(t, "fs_list_dir", fmt.tprintf(`{{"type":"fs_list_dir","command_id":"%s","root":%q,"path":""}}`, sreply_id(), root))

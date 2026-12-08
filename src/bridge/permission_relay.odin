@@ -16,9 +16,10 @@ package main
 // adapter (the tool_call handler in Pi) until a permission_reply arrives on the
 // wrapper notifications channel, or the request times out (fail-safe: deny).
 //
-// The reply is delivered locally via agent.permission.reply (so a local UI /
-// wrapper can answer) and can also be injected by the hub through the wrapper
-// push channel. Either path resolves the same pending entry by request_id.
+// An allow comes only from the user's device (the Hub relays a sealed
+// permission_decision). The local agent.permission.reply path is called by the
+// agent's own processes, so it may only deny or withdraw. Either path resolves
+// the same pending entry by request_id.
 
 import "base:runtime"
 import "core:strings"
@@ -68,6 +69,13 @@ bridge_permission_normalize_decision :: proc(value: string) -> string {
 	case "none", "cancel", "cancelled", "expired": return "none"
 	case: return "deny"
 	}
+}
+
+// bridge_permission_local_reply_allowed: the local agent.permission.reply path may
+// only deny or withdraw ("none"); approving needs the user's sealed decision.
+bridge_permission_local_reply_allowed :: proc(decision: string) -> bool {
+	d := bridge_permission_normalize_decision(decision)
+	return d == "deny" || d == "none"
 }
 
 bridge_permission_clamp_timeout :: proc(value_ms: int) -> int {
