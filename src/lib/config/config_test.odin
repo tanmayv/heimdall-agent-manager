@@ -31,6 +31,25 @@ test_parse_string_quoting :: proc(t: ^testing.T) {
 	for c in cases do testing.expectf(t, parse_string(c.raw) == c.want, "parse_string(%s) = %q, want %q", c.raw, parse_string(c.raw), c.want)
 }
 
+// [bridge] browser_headless is headless unless explicitly false; only a
+// present key overrides the bridge default (true).
+@(test)
+test_parse_config_browser_headless :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	cfg := default_config()
+	parse_config("[bridge]\nbrowser_binary = \"/usr/bin/chromium\"\n", &cfg)
+	testing.expect(t, !cfg.bridge.browser_headless_configured, "absent key: the default applies")
+
+	cfg = default_config()
+	parse_config("[bridge]\nbrowser_headless = false\n", &cfg)
+	testing.expect(t, cfg.bridge.browser_headless_configured)
+	testing.expect(t, !cfg.bridge.browser_headless, "false launches headed")
+
+	cfg = default_config()
+	parse_config("[bridge]\nbrowser_headless = true\n", &cfg)
+	testing.expect(t, cfg.bridge.browser_headless_configured && cfg.bridge.browser_headless)
+}
+
 @(test)
 test_parse_config_windows_paths :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator

@@ -112,7 +112,7 @@ browser_proxy_shared_upstream :: proc() -> (u16, bool) {
 	agent_port := stream_profile_port(profile, bridge_config.browser_cdp_port)
 	if agent_port == 0 do return 0, false
 	sync.mutex_lock(&browser_launch_mu)
-	conn, ensured, problem, port := browser_ensure(profile, browser_private_port(profile, agent_port), bridge_browser_binary_get(context.temp_allocator), agent_port)
+	conn, ensured, problem, port := browser_ensure(profile, browser_private_port(profile, agent_port), bridge_browser_binary_get(context.temp_allocator), agent_port, !bridge_config.browser_headed)
 	sync.mutex_unlock(&browser_launch_mu)
 	if ensured != .Ready {
 		fmt.eprintfln("bridge browser: CDP proxy: shared browser unavailable: %s", problem)

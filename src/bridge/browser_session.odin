@@ -207,10 +207,18 @@ browser_binary_resolve :: proc(configured: string, platform: Browser_Platform, l
 	return "", "no Chromium found: set [bridge] browser_binary, put chromium or google-chrome on PATH, or install Chrome, Chromium or Edge in its standard location"
 }
 
-// The documented shared-browser launch (docs/browser-profile.md).
-browser_launch_args :: proc(binary, profile: string, port: u16, allocator := context.temp_allocator) -> []string {
+// The documented shared-browser launch (docs/browser-profile.md). No
+// --enable-automation: it sets navigator.webdriver and shows the automation
+// infobar, and sign-in pages such as Google's refuse such a browser. CDP
+// control needs only the debugging port. Headed (headless = false) leaves out
+// --headless=new, whose user agent says HeadlessChrome; tabs still get their
+// 1280x800 content size from browser_worker_size_contents. Nothing overrides
+// the user agent or client hints: the browser reports what it is.
+browser_launch_args :: proc(binary, profile: string, port: u16, headless := true, allocator := context.temp_allocator) -> []string {
 	args := make([dynamic]string, allocator)
-	append(&args, binary, "--headless=new", "--enable-automation", "--no-first-run", "--no-default-browser-check",
+	append(&args, binary)
+	if headless do append(&args, "--headless=new")
+	append(&args, "--no-first-run", "--no-default-browser-check",
 		"--remote-debugging-address=127.0.0.1",
 		fmt.aprintf("--remote-debugging-port=%d", port, allocator = allocator),
 		strings.concatenate({"--user-data-dir=", profile}, allocator),
@@ -253,7 +261,9 @@ browser_private_port :: proc(profile: string, agent_port: u16) -> u16 {
 // so the proxy can bind the port, and the browser is relaunched on the private
 // port. A browser of this profile on any other port (DevToolsActivePort) is
 // used where it is. Returns the port in use; the caller closes the connection.
-browser_ensure :: proc(profile: string, port: u16, configured_binary: string, agent_port: u16 = 0) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
+// headless ([bridge].browser_headless) applies only to a launch: a running
+// browser of this profile is reused whatever its mode.
+browser_ensure :: proc(profile: string, port: u16, configured_binary: string, agent_port: u16 = 0, headless := true) -> (httpc.WebSocket, Browser_Ensure, string, u16) {
 	conn, identity := stream_cdp_verified(port, profile)
 	switch identity {
 	case .Verified: return conn, .Ready, "", port
@@ -277,7 +287,7 @@ browser_ensure :: proc(profile: string, port: u16, configured_binary: string, ag
 	null, null_err := os.open(null_path, os.O_WRONLY)
 	if null_err != nil do return {}, .Launch_Failed, "could not open the null device", 0
 	defer os.close(null)
-	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port), stdout = null, stderr = null})
+	process, start_err := os.process_start({command = browser_launch_args(binary, profile, port, headless), stdout = null, stderr = null})
 	if start_err != nil do return {}, .Launch_Failed, "could not start the browser binary", 0
 	fmt.eprintln("bridge browser: launched the shared browser")
 	held := new(os.Process, runtime.heap_allocator())
@@ -1328,7 +1338,7 @@ browser_session_worker :: proc(data: rawptr) {
 		ensured: Browser_Ensure
 		problem: string
 		used_port: u16
-		conn, ensured, problem, used_port = browser_ensure(profile, port, binary, agent_port)
+		conn, ensured, problem, used_port = browser_ensure(profile, port, binary, agent_port, !bridge_config.browser_headed)
 		sync.mutex_unlock(&browser_launch_mu)
 		if ensured != .Ready {
 			fmt.eprintfln("bridge browser: shared browser unavailable: %s", problem)

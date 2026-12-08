@@ -182,15 +182,102 @@ test_browser_binary_resolution_windows :: proc(t: ^testing.T) {
 
 @(test)
 test_browser_launch_args :: proc(t: ^testing.T) {
-	args := browser_launch_args("/opt/chrome", "/data/profile", 23456)
-	want := [?]string{"/opt/chrome", "--headless=new", "--enable-automation", "--remote-debugging-address=127.0.0.1",
-		"--remote-debugging-port=23456", "--user-data-dir=/data/profile", "about:blank"}
-	for w in want {
-		found := false
-		for a in args do if a == w do found = true
-		testing.expect(t, found, w)
+	has :: proc(args: []string, want: string) -> bool {
+		for a in args do if a == want do return true
+		return false
 	}
-	testing.expect_value(t, args[0], "/opt/chrome")
+	// Exact and in order: any new flag here is a reviewed change (no
+	// --enable-automation, no user-agent or client-hint override).
+	args := browser_launch_args("/opt/chrome", "/data/profile", 23456)
+	want := [?]string{"/opt/chrome", "--headless=new", "--no-first-run", "--no-default-browser-check",
+		"--remote-debugging-address=127.0.0.1", "--remote-debugging-port=23456", "--user-data-dir=/data/profile", "about:blank"}
+	if testing.expect_value(t, len(args), len(want)) {
+		for w, i in want do testing.expect_value(t, args[i], w)
+	}
+	for a in args {
+		testing.expect(t, !strings.has_prefix(a, "--enable-automation"), "the shared browser must not announce automation (navigator.webdriver)")
+		testing.expect(t, !strings.has_prefix(a, "--user-agent"), "the shared browser keeps its own user agent")
+	}
+
+	// Headed ([bridge] browser_headless = false): the same launch without --headless=new.
+	headed := browser_launch_args("/opt/chrome", "/data/profile", 23456, headless = false)
+	testing.expect_value(t, len(headed), len(want) - 1)
+	testing.expect(t, !has(headed, "--headless=new"), "a headed launch has no --headless flag")
+	for w in want[2:] do testing.expect(t, has(headed, w), w)
+	testing.expect_value(t, headed[0], "/opt/chrome")
+	testing.expect_value(t, headed[len(headed) - 1], "about:blank")
+}
+
+// [bridge] browser_headless defaults to true (no key, or no [bridge] table);
+// only an explicit false launches headed.
+@(test)
+test_browser_headless_config_defaults_on :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	parent, perr := os.temp_directory(context.temp_allocator)
+	if !testing.expect(t, perr == nil) do return
+	dir, derr := os.make_directory_temp(parent, "ham-browser-headless-*", context.temp_allocator)
+	if !testing.expect(t, derr == nil) do return
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/config.toml", dir)
+	token_path := fmt.tprintf("%s/token", dir)
+	if !testing.expect(t, os.write_entire_file_from_string(token_path, "fixture-token") == nil) do return
+	args := []string{"ham-bridge", "--config", path, "--data-dir", dir, "--bridge-token-file", token_path}
+	testing.expect(t, !Bridge_Config{}.browser_headed, "the zero value launches headless")
+	Case :: struct {text: string, headless: bool}
+	for c in ([?]Case{{"", true}, {"[bridge]\n", true}, {"[bridge]\nbrowser_headless = false\n", false}, {"[bridge]\nbrowser_headless = true\n", true}}) {
+		if !testing.expect(t, os.write_entire_file(path, transmute([]byte)c.text) == nil) do return
+		testing.expectf(t, !bridge_config_from_args(args).browser_headed == c.headless, "%q: want headless=%v", c.text, c.headless)
+	}
+}
+
+// The bridge verifies its own browser launched with and without
+// --enable-automation: getBrowserCommandLine with the flag, the
+// SystemInfo.getInfo command line without it. A different profile is foreign
+// either way.
+@(test)
+test_browser_identity_real_chromium :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	binary := os.get_env("HEIMDALL_TEST_CHROMIUM", context.temp_allocator)
+	if binary == "" do return
+	root, root_err := bridge_browser_test_root()
+	if !testing.expect(t, root_err == nil) do return
+	defer for _ in 0 ..< 50 { // A closing Chromium may still write to its profile.
+		if os.remove_all(root) == nil && !os.exists(root) do break
+		time.sleep(100 * time.Millisecond)
+	}
+	null, null_err := os.open("/dev/null", os.O_WRONLY)
+	if !testing.expect(t, null_err == nil) do return
+	defer os.close(null)
+	for automation in ([?]bool{true, false}) {
+		profile := fmt.tprintf("%s/profile-%v", root, automation)
+		port := browser_private_port(profile, 0)
+		args := make([dynamic]string, context.temp_allocator)
+		append(&args, ..browser_launch_args(binary, profile, port))
+		if automation do inject_at(&args, 1, "--enable-automation")
+		process, start_err := os.process_start({command = args[:], stdout = null, stderr = null})
+		if !testing.expect(t, start_err == nil) do return
+		verified := false
+		start := time.tick_now()
+		for time.tick_since(start) < 15 * time.Second && !verified {
+			if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+				httpc.websocket_close(&conn)
+				verified = true
+			} else {
+				time.sleep(100 * time.Millisecond)
+			}
+		}
+		testing.expectf(t, verified, "the bridge verifies its browser (--enable-automation: %v)", automation)
+		_, other := stream_cdp_verified(port, fmt.tprintf("%s-other", profile))
+		testing.expectf(t, other == .Foreign, "a profile-prefix is foreign (--enable-automation: %v): %v", automation, other)
+		if conn, identity := stream_cdp_verified(port, profile); identity == .Verified {
+			_ = stream_cdp_command(&conn, 99, "", "Browser.close", struct {}{})
+			httpc.websocket_close(&conn)
+		}
+		if state, wait_err := os.process_wait(process, 5 * time.Second); wait_err != nil || !state.exited {
+			_ = os.process_kill(process)
+			_, _ = os.process_wait(process)
+		}
+	}
 }
 
 @(test)

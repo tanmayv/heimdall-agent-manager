@@ -95,7 +95,7 @@ Stream_Identity :: enum {Absent, Foreign, Verified}
 Stream_CDP_Message :: struct {
 	id: int,
 	method, sessionId: string,
-	result: struct { arguments: []string, sessionId: string, targetInfos: []struct {targetId, title, type: string} },
+	result: struct { arguments: []string, commandLine, sessionId: string, targetInfos: []struct {targetId, title, type: string} },
 	params: json.Object,
 	error: struct {code: int},
 }
@@ -115,6 +115,85 @@ stream_cdp_identity_matches :: proc(args: []string, profile: string) -> bool {
 		found = true
 	}
 	return found
+}
+
+// The identity of a browser from its SystemInfo.getInfo commandLine: one
+// string that Chromium serializes from its parsed switches, so a switch appears
+// once, as --user-data-dir=<value>. Exactly one such token must name exactly
+// the profile.
+//
+// Windows (windows = true) quotes a value with spaces (--user-data-dir="C:\a b",
+// or the whole argument), so the line is split with CommandLineToArgvW rules
+// and the argv check applies. POSIX does not quote: a value runs from the
+// switch to the next space or the end, so the profile must be followed by a
+// space or the end of the line (<profile>-other fails), and only a switch at a
+// token start counts. The boundary cannot tell <profile> from a longer
+// "<profile> <more>" value; telling them apart needs a process on this
+// loopback port that runs as this user, and such a process can already use
+// the profile itself.
+stream_cdp_identity_matches_line :: proc(line, profile: string, windows := ODIN_OS == .Windows) -> bool {
+	if profile == "" do return false
+	if windows do return stream_cdp_identity_matches(stream_cdp_windows_argv(line), profile)
+	SWITCH :: "--user-data-dir"
+	found := false
+	for i := 0; i < len(line); i += 1 {
+		if (i > 0 && line[i - 1] != ' ') || !strings.has_prefix(line[i:], SWITCH) do continue
+		rest := line[i + len(SWITCH):]
+		// "--user-data-dir-x=..." is another switch; "--user-data-dir <v>" never
+		// appears in Chromium's serialization and is refused.
+		if len(rest) > 0 && rest[0] != '=' && rest[0] != ' ' do continue
+		if found || !strings.has_prefix(rest, "=") do return false
+		value := rest[1:]
+		if !strings.has_prefix(value, profile) || (len(value) > len(profile) && value[len(profile)] != ' ') do return false
+		found = true
+	}
+	return found
+}
+
+// Splits a Windows command line as CommandLineToArgvW does: whitespace
+// separates arguments outside quotes; 2n backslashes before a quote are n
+// backslashes and the quote toggles quoting; 2n+1 are n backslashes and a
+// literal quote; other backslashes are literal. Temp-allocated.
+stream_cdp_windows_argv :: proc(line: string) -> []string {
+	args := make([dynamic]string, context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	in_arg, quoted := false, false
+	for i := 0; i < len(line); {
+		ch := line[i]
+		switch {
+		case (ch == ' ' || ch == '\t') && !quoted:
+			if in_arg {append(&args, strings.clone(strings.to_string(b), context.temp_allocator)); strings.builder_reset(&b); in_arg = false}
+			i += 1
+		case ch == '\\':
+			n := 0
+			for i < len(line) && line[i] == '\\' {n += 1; i += 1}
+			in_arg = true
+			if i < len(line) && line[i] == '"' {
+				for _ in 0 ..< n / 2 do strings.write_byte(&b, '\\')
+				if n % 2 == 1 {strings.write_byte(&b, '"'); i += 1}
+			} else {
+				for _ in 0 ..< n do strings.write_byte(&b, '\\')
+			}
+		case ch == '"':
+			quoted = !quoted; in_arg = true; i += 1
+		case:
+			strings.write_byte(&b, ch); in_arg = true; i += 1
+		}
+	}
+	if in_arg do append(&args, strings.clone(strings.to_string(b), context.temp_allocator))
+	return args[:]
+}
+
+Stream_Argv_Identity :: enum {Mismatch, Match, Refused}
+
+// The verdict from the Browser.getBrowserCommandLine reply. Chromium answers
+// it only with --enable-automation; a CDP error reply (Refused) sends the
+// caller to the SystemInfo.getInfo fallback. A returned argv decides: a
+// mismatch is never retried another way. No reply at all is a mismatch.
+stream_cdp_argv_identity :: proc(reply: Stream_CDP_Message, ok: bool, id: int, profile: string) -> Stream_Argv_Identity {
+	if ok do return .Match if stream_cdp_identity_matches(reply.result.arguments, profile) else .Mismatch
+	if reply.id == id && reply.error.code != 0 do return .Refused
+	return .Mismatch
 }
 
 stream_cdp_send :: proc(conn: ^httpc.WebSocket, raw: string) -> bool {
@@ -170,7 +249,16 @@ stream_cdp_verified :: proc(port: u16, profile: string) -> (httpc.WebSocket, Str
 	defer if !verified do httpc.websocket_close(&conn)
 	if !stream_cdp_send(&conn, `{"id":1,"method":"Browser.getBrowserCommandLine"}`) do return {}, .Foreign
 	reply, ok := stream_cdp_wait(&conn, 1)
-	if !ok || !stream_cdp_identity_matches(reply.result.arguments, profile) do return {}, .Foreign
+	switch stream_cdp_argv_identity(reply, ok, 1, profile) {
+	case .Match:
+	case .Mismatch: return {}, .Foreign
+	case .Refused:
+		// The shared browser runs without --enable-automation
+		// (browser_launch_args), so Chromium withholds the argv.
+		if !stream_cdp_send(&conn, `{"id":2,"method":"SystemInfo.getInfo"}`) do return {}, .Foreign
+		info, info_ok := stream_cdp_wait(&conn, 2)
+		if !info_ok || !stream_cdp_identity_matches_line(info.result.commandLine, profile) do return {}, .Foreign
+	}
 	verified = true
 	return conn, .Verified
 }

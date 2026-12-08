@@ -84,6 +84,11 @@ Bridge_Config :: struct {
 	// nothing listens on the profile port. Empty means search PATH, then the
 	// newest Playwright Chromium under ~/.cache/ms-playwright.
 	browser_binary: string,
+	// [bridge].browser_headless: false launches the shared browser with a
+	// window (no --headless=new). Absent means headless, hence the
+	// _configured flag (as local_proxy_enabled).
+	browser_headless_configured: bool,
+	browser_headless: bool,
 	// ffmpeg for shared-browser recordings (`ham-ctl browser record`). Empty
 	// means ffmpeg on PATH.
 	video_encoder: string,
@@ -426,6 +431,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		if port, ok := strconv.parse_int(value); ok && port > 0 && port <= 65535 do cfg.browser_cdp_port = u16(port)
 	case "browser_binary":
 		cfg.browser_binary = parse_string(value)
+	case "browser_headless":
+		cfg.browser_headless = parse_bool(value); cfg.browser_headless_configured = true
 	case "video_encoder":
 		cfg.video_encoder = parse_string(value)
 	case "local_proxy_enabled":
