@@ -1710,7 +1710,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		limit := cmd.limit if cmd.limit > 0 else BRIDGE_FS_DEFAULT_LIMIT
 		result := bridge_fs_list_dir(cmd.path, include_hidden, cmd.cursor, limit, cmd.root, deadline_ns = deadline_ns)
 		defer bridge_fs_list_result_delete(&result)
-		out := bridge_fs_list_result_json(cmd.command_id, result)
+		out := bridge_seal_reply(bridge_fs_list_result_json(cmd.command_id, result, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -1722,7 +1722,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
 		result := bridge_fs_stat(cmd.path, cmd.root)
-		out := bridge_fs_stat_result_json(cmd.command_id, result)
+		out := bridge_seal_reply(bridge_fs_stat_result_json(cmd.command_id, result, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -1776,7 +1776,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 			result = bridge_fs_list_dir(cmd.path, include_hidden, cmd.cursor, limit, root, true, deadline_ns)
 		}
 		defer bridge_fs_list_result_delete(&result)
-		out := bridge_fs_list_result_json(cmd.command_id, result)
+		out := bridge_seal_reply(bridge_fs_list_result_json(cmd.command_id, result, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -1915,7 +1915,7 @@ bridge_fs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bo
 		limit := cmd.limit if cmd.limit > 0 else 100
 		result := bridge_fs_find_files(cmd.query, limit, cmd.root, deadline_ns)
 		defer bridge_fs_find_files_result_delete(&result)
-		out := bridge_fs_find_files_result_json(cmd.command_id, result)
+		out := bridge_seal_reply(bridge_fs_find_files_result_json(cmd.command_id, result, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)

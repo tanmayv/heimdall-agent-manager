@@ -26,6 +26,7 @@ import "core:fmt"
 import "core:strings"
 import json "core:encoding/json"
 import ws "odin_test:lib/ws"
+import vault "odin_test:lib/vault"
 
 VCS_FILES_DEFAULT_LIMIT :: 100
 VCS_FILES_MAX_LIMIT :: 500
@@ -460,7 +461,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_capabilities_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_capabilities_result", text)
+		if !refused do out = bridge_vcs_capabilities_json(cmd.command_id, text)
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -471,7 +473,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_status_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_status_result", text)
+		if !refused do out = bridge_vcs_status_json(cmd.command_id, text)
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -482,7 +485,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_files_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_files_result", text)
+		if !refused do out = bridge_seal_reply(bridge_vcs_files_json(cmd.command_id, text, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -493,7 +497,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_diff_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_diff_result", text)
+		if !refused do out = bridge_seal_reply(bridge_vcs_diff_json(cmd.command_id, text, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -576,7 +581,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_log_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_log_result", text)
+		if !refused do out = bridge_seal_reply(bridge_vcs_log_json(cmd.command_id, text, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -587,7 +593,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_commit_diff_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_commit_diff_result", text)
+		if !refused do out = bridge_seal_reply(bridge_vcs_commit_diff_json(cmd.command_id, text, context.temp_allocator))
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -598,7 +605,8 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_workspaces_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_workspaces_result", text)
+		if !refused do out = bridge_vcs_workspaces_json(cmd.command_id, text)
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
@@ -609,13 +617,30 @@ bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> b
 			return false
 		}
 		if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-		out := bridge_vcs_show_file_json(cmd.command_id, text)
+		out, refused := bridge_vcs_root_refusal(cmd.command_id, "vcs_show_file_result", text)
+		if !refused do out = bridge_vcs_show_file_json(cmd.command_id, text)
 		defer delete(out)
 		bridge_runtime_cache_command(cmd.command_id, out)
 		_ = bridge_hub_send(conn, out)
 		return true
 	}
 	return false
+}
+
+// bridge_vcs_root_refusal refuses a vcs read whose root is not an allowed root
+// (bridge_fs_effective_root, as bridge_vcs_open_mutation does for writes): a
+// repository anywhere else on the machine is never read. When refused, out is the
+// refusal reply (caller owns it).
+bridge_vcs_root_refusal :: proc(command_id, result_type, text: string, allocator := context.allocator) -> (out: string, refused: bool) {
+	root := strings.trim_space(extract_json_string(text, "root", "", context.temp_allocator))
+	if root != "" {
+		canonical, allowed := bridge_fs_effective_root(vcs_request_path(root))
+		if allowed {
+			if raw_data(canonical) != raw_data(bridge_fs_root) do delete(canonical)
+			return "", false
+		}
+	}
+	return bridge_vcs_refused_json(command_id, result_type, "path_outside_root", "Repository root is outside the allowed root", allocator), true
 }
 
 // vcs_request_path extracts and home-expands the "root" param.
@@ -1521,6 +1546,28 @@ bridge_vcs_show_file_json :: proc(command_id, text: string, allocator := context
 		}
 		return bridge_wire_json(wire, allocator)
 	}
+	// The content leaves sealed, like fs_read_file: the Hub (task fetch) relays the
+	// token and only the user's device or the agent's own bridge opens it. A locked
+	// vault or a failed seal fails closed.
+	status, kr := bridge_fs_vault_snapshot()
+	defer vault.keyring_wipe(&kr)
+	sealed, sealed_ok := "", false
+	if status == .Unlocked do sealed, sealed_ok = bridge_encrypt_vault_text(content, &kr, context.temp_allocator)
+	if !sealed_ok {
+		cause, message := "encryption_failed", "Could not encrypt file content"
+		if status != .Unlocked do cause, message = "vault_locked", "Bridge vault is locked. Unseal required."
+		wire := Bridge_Vcs_Show_File_Result_Wire{
+			type       = "vcs_show_file_result",
+			command_id = cid,
+			ok         = false,
+			provider   = provider.name(),
+			rev        = rev,
+			path       = file,
+			content    = "",
+			error      = bridge_result_error(cause, message),
+		}
+		return bridge_wire_json(wire, allocator)
+	}
 	wire := Bridge_Vcs_Show_File_Result_Wire{
 		type       = "vcs_show_file_result",
 		command_id = cid,
@@ -1528,7 +1575,7 @@ bridge_vcs_show_file_json :: proc(command_id, text: string, allocator := context
 		provider   = provider.name(),
 		rev        = rev,
 		path       = file,
-		content    = content,
+		content    = sealed,
 		error      = bridge_result_error("", ""),
 	}
 	return bridge_wire_json(wire, allocator)

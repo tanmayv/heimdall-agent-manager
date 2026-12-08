@@ -7,6 +7,7 @@ import { cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryEr
 import { isVaultArmored, encryptVaultText, decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { decryptChainRecord, decryptChainList, decryptChainMembers } from '../../utils/vaultChains';
 import { decryptTaskRecord, decryptTaskList, decryptTaskComments } from '../../utils/vaultTasks';
+import { openSealedReply } from '../../utils/sealedReply';
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
 import { sealForSaveFromState } from '../../utils/vaultSaveSeal';
@@ -1733,7 +1734,7 @@ export const tasksApi = heimdallApi.injectEndpoints({
           if (listFiles) params.set('list_files', 'true');
           if (cursor) params.set('cursor', cursor);
           if (limit) params.set('limit', String(limit));
-          const data = await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}/directories/${encodeURIComponent(directoryId)}/vcs/commit-diff?${params.toString()}`);
+          const data = await openSealedReply(await cookieJsonFetch(`/task-chains/${encodeURIComponent(chainId)}/directories/${encodeURIComponent(directoryId)}/vcs/commit-diff?${params.toString()}`));
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

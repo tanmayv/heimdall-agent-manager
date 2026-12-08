@@ -15,6 +15,7 @@ import { overrideApprovalPageOpener } from '../../bridge/desktopBridgeSession';
 
 import { useCreateProjectMutation, useListProjectsQuery, useSetProjectBridgePathMutation } from '../../api/endpoints/projects';
 import { cookieJsonFetch } from '../../api/cookieFetch';
+import { openSealedReply } from '../../utils/sealedReply';
 
 import { buildRouteHash } from '../../utils/appLocation';
 import { deviceVaultUserId } from '../../services/deviceVault';
@@ -140,8 +141,8 @@ function AgentsStep({ bridgeId, note, onNext }: { bridgeId: string; note: string
 }
 
 const bridgeSessionFs = (bridgeId: string): SessionFs => ({
-  list: (path) => cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs?path=${encodeURIComponent(path)}`),
-  stat: (path) => cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs/stat?path=${encodeURIComponent(path)}`),
+  list: async (path) => openSealedReply(await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs?path=${encodeURIComponent(path)}`)),
+  stat: async (path) => openSealedReply(await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs/stat?path=${encodeURIComponent(path)}`)),
 });
 
 export function ProjectsStep({ bridgeId, onDone }: { bridgeId: string; onDone: () => void }) {
