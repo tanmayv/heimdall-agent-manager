@@ -1,6 +1,7 @@
 package main
 
 import local_socket "odin_test:lib/local_socket"
+import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:net"
@@ -189,18 +190,14 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 		if first_line {
 			if first, first_ok := bridge_line_reader_peek(&reader); first_ok {
 				first_line_str := strings.trim_space(first)
-				if bridge_telemetry_looks_like_agents_count(first_line_str) {
-					resp := bridge_telemetry_agents_count_http_response()
+				if processes := bridge_telemetry_looks_like_processes(first_line_str); processes || bridge_telemetry_looks_like_agents_count(first_line_str) {
+					ctx := Bridge_Proxy_Unix_Ctx{fd = client}
+					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_unix, rawptr(&ctx))
+					if !head_ok do return
+					defer delete(head, runtime.heap_allocator())
+					resp := bridge_telemetry_local_response(head, processes)
 					defer delete(resp)
-					bytes := transmute([]byte)resp
-					_ = local_socket.send(client, bytes)
-					return
-				}
-				if bridge_telemetry_looks_like_processes(first_line_str) {
-					resp := bridge_telemetry_processes_http_response()
-					defer delete(resp)
-					bytes := transmute([]byte)resp
-					_ = local_socket.send(client, bytes)
+					_ = local_socket.send(client, transmute([]byte)resp)
 					return
 				}
 				if bridge_config.local_proxy_enabled && bridge_proxy_looks_like_http(first_line_str) {
@@ -265,14 +262,12 @@ bridge_local_endpoint_client_thread :: proc(client: net.TCP_Socket) {
 		if first_line {
 			if first, first_ok := bridge_line_reader_peek(&reader); first_ok {
 				first_line_str := strings.trim_space(first)
-				if bridge_telemetry_looks_like_agents_count(first_line_str) {
-					resp := bridge_telemetry_agents_count_http_response()
-					defer delete(resp)
-					_, _ = net.send_tcp(client, transmute([]byte)resp)
-					return
-				}
-				if bridge_telemetry_looks_like_processes(first_line_str) {
-					resp := bridge_telemetry_processes_http_response()
+				if processes := bridge_telemetry_looks_like_processes(first_line_str); processes || bridge_telemetry_looks_like_agents_count(first_line_str) {
+					ctx := Bridge_Proxy_Tcp_Ctx{sock = client}
+					head, head_ok := bridge_proxy_read_head(bridge_line_reader_pending(&reader), bridge_proxy_recv_tcp, rawptr(&ctx))
+					if !head_ok do return
+					defer delete(head, runtime.heap_allocator())
+					resp := bridge_telemetry_local_response(head, processes)
 					defer delete(resp)
 					_, _ = net.send_tcp(client, transmute([]byte)resp)
 					return

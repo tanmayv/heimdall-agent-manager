@@ -717,6 +717,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		shell_sessions = &graph.shell_session_service,
 		preview_origin = config.preview_origin,
 		ui_origin      = config.ui_origin,
+		preview_legacy_path = config.preview_legacy_path,
 		// REQ-SHELL-10 work item 3: read-only, to derive the bridge-offline session
 		// state the serializer reports.
 		bridge_runtime_registry = &graph.bridge_runtime_registry,

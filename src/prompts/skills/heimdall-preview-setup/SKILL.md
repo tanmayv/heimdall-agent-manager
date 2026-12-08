@@ -22,7 +22,9 @@ A preview lives as long as its session. If the user wants to keep it running, st
 
 The URL has one of two forms; both keep a session path prefix, so every rule below applies to both:
 - **Preview origin configured:** `<preview_origin>/p/<sid>/`. Isolated from the Hub origin and protected by its own sign-in: the Hub mints a host-only `__Host-heimdall_preview` cookie for the user's Hub session (an unauthenticated navigation bounces through the Hub and back). If the iframe asks for authentication, tell the user to click **Sign in / open in new tab** once.
-- **Legacy mode:** `<ui_origin>/api/v1/preview/<sid>/`. Shares the Hub origin, so JavaScript runs with the user's Hub-origin privileges: preview only trusted code.
+- **Legacy mode** (only when the Hub operator opted in with `--preview-legacy-path true`, e.g. a local dev Hub): `<ui_origin>/api/v1/preview/<sid>/`. Shares the Hub origin, so JavaScript runs with the user's Hub-origin privileges: preview only trusted code.
+
+An empty `preview_url` means this Hub serves no previews (no preview origin configured); tell the user rather than building a URL.
 
 ## Frontend checklist
 - Emit document-relative assets: Vite `base: './'`, Create React App `"homepage": "."`, Angular `<base href="./">`. Next.js `basePath` is build-time and holds the session-specific prefix, so prefer a proxy/BFF or a setup that accepts the runtime prefix.
@@ -52,7 +54,7 @@ Start two port-declared sessions owned by the same Heimdall user: `sidA` (backen
    // page served at <hub>/api/v1/preview/<FE_SESSION>/
    const api = (p) => new URL(`../${BACKEND_SESSION}/${p}`, location.href).toString();
    ```
-2. **Frontend server/BFF/SSR to backend:** on machine B call `http://127.0.0.1:<bridge-B-local_endpoint_port>/proxy/<sidA>/api/...` (find the port with `ham-ctl bridge list --scope configured`); browser code calls a document-relative path such as `api/...`. The same relative form resolves under `/proxy/<session_id>/`, so you can verify a browser flow server-side with `curl` before anyone opens it.
+2. **Frontend server/BFF/SSR to backend:** on machine B call `http://127.0.0.1:<bridge-B-local_endpoint_port>/proxy/<sidA>/api/...` with header `X-Heimdall-Agent-Token: $HEIMDALL_AGENT_TOKEN` (find the port with `ham-ctl bridge list --scope configured`; pass the token to the server process yourself, never to browser code); browser code calls a document-relative path such as `api/...`. The same relative form resolves under `/proxy/<session_id>/`, so you can verify a browser flow server-side with `curl` before anyone opens it.
 
 Both sessions must have the same owner. `POST` crosses the tunnel with method and body intact and non-2xx statuses propagate unchanged. Cookies from either app are path-scoped to its own session prefix. Keep the relative-base, production-build and SSE-heartbeat rules above. On the first phone visit the user may need **Sign in / open in new tab** once.
 

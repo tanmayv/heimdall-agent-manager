@@ -75,7 +75,7 @@ ham-ctl shell log <run_id> --tail 100    # its output
 A `run` has no UI surface: the user does not see it, so report what matters from its output yourself. A server or terminal session shows two surfaces, both live: **stdout** (any session, no port needed; the user sees it in the session pane, you read the same stream with `shell log`) and, for a session with a declared port, a **preview** in the browser, tunnelled so no inbound port is opened. To hand the user a web UI, follow `heimdall-preview-setup`.
 
 ## Calling a server session from this host
-A `server` session with a declared port is reachable through the Bridge's local endpoint, with no inbound port, no user token and no browser session:
+A `server` session with a declared port is reachable through the Bridge's local endpoint, with no inbound port, no user token and no browser session. Send your agent token in the `X-Heimdall-Agent-Token` header (the Bridge strips it before relaying) and a loopback `Host` (curl does this for `127.0.0.1` and `--unix-socket`):
 ```
 http://127.0.0.1:<local_endpoint_port>/proxy/<session_id>/<path>
 ```
@@ -84,14 +84,16 @@ The Bridge relays over its Hub WebSocket to the Bridge that owns the session, wh
 ```bash
 ham-ctl shell start --bridge brg_abc --kind server --port 8000 \
   --cwd /srv/site --cmd 'python3 -m http.server 8000 --bind 127.0.0.1'   # -> {"session_id":"sh_123",...}
-curl http://127.0.0.1:49324/proxy/sh_123/index.html                      # over TCP
-ham-ctl shell set-port sh_456 --port 3000 && curl http://127.0.0.1:49324/proxy/sh_456/   # port declared later
-curl --unix-socket "${HEIMDALL_BRIDGE_ENDPOINT#unix:}" http://localhost/proxy/sh_123/index.html   # unix socket
+curl -H "X-Heimdall-Agent-Token: $HEIMDALL_AGENT_TOKEN" http://127.0.0.1:49324/proxy/sh_123/index.html   # over TCP
+ham-ctl shell set-port sh_456 --port 3000 && curl -H "X-Heimdall-Agent-Token: $HEIMDALL_AGENT_TOKEN" http://127.0.0.1:49324/proxy/sh_456/   # port declared later
+curl --unix-socket "${HEIMDALL_BRIDGE_ENDPOINT#unix:}" -H "X-Heimdall-Agent-Token: $HEIMDALL_AGENT_TOKEN" http://localhost/proxy/sh_123/index.html   # unix socket
 ```
 The target must be `status=running`, have a declared port and be owned by you; any session kind qualifies. Request bodies up to **64 MiB** (67,108,864 bytes) are streamed with bounded memory and must carry `Content-Length`; responses have no size limit. Throughput is far below a direct connection (tens of MB take tens of seconds), so compress large payloads. Refusals are JSON `{"error":"<reason>"}`:
 
 | status | reason | meaning |
 | --- | --- | --- |
+| 401 | `missing_agent_token` / `invalid_agent_token` | no `X-Heimdall-Agent-Token`, or not a live agent token on this Bridge |
+| 403 | `forbidden_host` | `Host` is not `127.0.0.1`, `localhost` or `[::1]` (a browser page cannot use this path) |
 | 404 | `session_not_found` | no such session, or it is not yours |
 | 409 | `session_not_running` | session has exited |
 | 409 | `no_server_port` | no port declared: use `shell set-port` |
@@ -101,4 +103,4 @@ The target must be `status=running`, have a declared port and be owned by you; a
 | 411 | `request_body_chunked` | chunked request body (also refused before anything reaches the Hub); send `Content-Length` instead |
 | 504 | `upload_stalled` | the Bridge lost its Hub connection mid-upload (nothing drained for 30 s) |
 
-Any process on this host that can reach the local endpoint can use this path and acts with the Bridge owner's authority; it is disabled by `--no-local-proxy` or `[bridge] local_proxy_enabled=false`.
+A caller with a live agent token acts with the Bridge owner's authority; the path is disabled by `--no-local-proxy` or `[bridge] local_proxy_enabled=false`.
