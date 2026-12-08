@@ -1,7 +1,6 @@
 package contracts
 
 import "core:math"
-import "core:strings"
 
 BRIDGE_TELEMETRY_FRAME :: "bridge_telemetry_v1"
 BRIDGE_TELEMETRY_WINDOW_MS :: i64(30 * 60 * 1000)
@@ -17,8 +16,12 @@ BRIDGE_TELEMETRY_EARLY_SKEW_MS :: i64(60 * 1000)
 // uses it to turn a window's cumulative CPU-seconds range into cores.
 BRIDGE_TELEMETRY_SAMPLE_INTERVAL_MS :: i64(45 * 1000)
 BRIDGE_TELEMETRY_RETENTION_MS :: i64(90 * 24 * 60 * 60 * 1000)
-BRIDGE_TELEMETRY_MAX_BYTES :: 16 * 1024
-BRIDGE_TELEMETRY_MAX_ROWS :: 64
+// Sized for every bridge row at once: resources (instance gauges for every
+// catalog provider plus "other"), recall, and every usage.* counter for every
+// provider (test_usage_telemetry_full_window_fits_caps). A Hub with smaller
+// caps rejects a larger window, so deploy the Hub first.
+BRIDGE_TELEMETRY_MAX_BYTES :: 32 * 1024
+BRIDGE_TELEMETRY_MAX_ROWS :: 128
 BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS :: 8
 // Inclusive upper bounds in milliseconds; bucket 7 is the overflow bucket.
 RECALL_TELEMETRY_LATENCY_BOUNDS_MS :: [BRIDGE_TELEMETRY_HISTOGRAM_BUCKETS-1]f64{1, 5, 20, 50, 100, 250, 1000}
@@ -30,46 +33,59 @@ Telemetry_Metric :: struct {
 	kind: Telemetry_Kind,
 	source: Telemetry_Source,
 	opt_in: bool,
+	// The row carries a provider label from the bounded catalog
+	// (provider_telemetry_name); every other row carries none.
+	per_provider: bool,
 }
 
 TELEMETRY_METRICS :: [?]Telemetry_Metric {
-	{"resource.rss_bytes", .Gauge, .Bridge, true},
-	{"resource.pty_host_rss_bytes", .Gauge, .Bridge, true},
-	{"resource.cpu_seconds", .Gauge, .Bridge, true},
-	{"resource.host_mem_total_bytes", .Gauge, .Bridge, true},
-	{"resource.host_mem_avail_bytes", .Gauge, .Bridge, true},
-	{"resource.load1", .Gauge, .Bridge, true},
-	{"resource.disk_free_bytes", .Gauge, .Bridge, true},
-	{"resource.instance_rss_bytes", .Gauge, .Bridge, true},
-	{"resource.instance_cpu_seconds", .Gauge, .Bridge, true},
-	{"recall.query_count", .Counter, .Bridge, true},
-	{"recall.semantic_count", .Counter, .Bridge, true},
-	{"recall.hint_fired_count", .Counter, .Bridge, true},
-	{"recall.hint_cited_count", .Counter, .Bridge, true},
-	{"recall.hint_duplicate_count", .Counter, .Bridge, true},
-	{"recall.hint_none_count", .Counter, .Bridge, true},
-	{"recall.hint_unsent_fenced_count", .Counter, .Bridge, true},
-	{"recall.hint_unsent_late_count", .Counter, .Bridge, true},
-	{"recall.hint_unsent_failed_count", .Counter, .Bridge, true},
-	{"recall.task_attached_count", .Counter, .Bridge, true},
-	{"recall.task_empty_count", .Counter, .Bridge, true},
-	{"recall.task_unavailable_count", .Counter, .Bridge, true},
-	{"recall.latency_ms", .Histogram, .Bridge, true},
-	{"recall.search_latency_ms", .Histogram, .Bridge, true},
-	{"recall.index_docs", .Gauge, .Bridge, true},
-	{"recall.index_vectors", .Gauge, .Bridge, true},
-	{"recall.worker_rss_bytes", .Gauge, .Bridge, true},
-	{"recall.worker_state", .Gauge, .Bridge, true}, // 0=off, 1=warming, 2=ready, 3=unavailable
-	{"activity.tasks_completed", .Counter, .Hub, false},
-	{"activity.active_chains", .Gauge, .Hub, false},
-	{"activity.agent_instances", .Gauge, .Hub, false},
-	{"activity.bridges_connected", .Gauge, .Hub, false},
-	{"uptime.transition", .Counter, .Hub, false},
+	{"resource.rss_bytes", .Gauge, .Bridge, true, false},
+	{"resource.pty_host_rss_bytes", .Gauge, .Bridge, true, false},
+	{"resource.cpu_seconds", .Gauge, .Bridge, true, false},
+	{"resource.host_mem_total_bytes", .Gauge, .Bridge, true, false},
+	{"resource.host_mem_avail_bytes", .Gauge, .Bridge, true, false},
+	{"resource.load1", .Gauge, .Bridge, true, false},
+	{"resource.disk_free_bytes", .Gauge, .Bridge, true, false},
+	{"resource.instance_rss_bytes", .Gauge, .Bridge, true, true},
+	{"resource.instance_cpu_seconds", .Gauge, .Bridge, true, true},
+	{"recall.query_count", .Counter, .Bridge, true, false},
+	{"recall.semantic_count", .Counter, .Bridge, true, false},
+	{"recall.hint_fired_count", .Counter, .Bridge, true, false},
+	{"recall.hint_cited_count", .Counter, .Bridge, true, false},
+	{"recall.hint_duplicate_count", .Counter, .Bridge, true, false},
+	{"recall.hint_none_count", .Counter, .Bridge, true, false},
+	{"recall.hint_unsent_fenced_count", .Counter, .Bridge, true, false},
+	{"recall.hint_unsent_late_count", .Counter, .Bridge, true, false},
+	{"recall.hint_unsent_failed_count", .Counter, .Bridge, true, false},
+	{"recall.task_attached_count", .Counter, .Bridge, true, false},
+	{"recall.task_empty_count", .Counter, .Bridge, true, false},
+	{"recall.task_unavailable_count", .Counter, .Bridge, true, false},
+	{"recall.latency_ms", .Histogram, .Bridge, true, false},
+	{"recall.search_latency_ms", .Histogram, .Bridge, true, false},
+	{"recall.index_docs", .Gauge, .Bridge, true, false},
+	{"recall.index_vectors", .Gauge, .Bridge, true, false},
+	{"recall.worker_rss_bytes", .Gauge, .Bridge, true, false},
+	{"recall.worker_state", .Gauge, .Bridge, true, false}, // 0=off, 1=warming, 2=ready, 3=unavailable
+	// Token consumption per provider from Usage_Ledger deltas
+	// (src/bridge/usage_telemetry.odin). Token and cost rows are one sample
+	// per counted delta; unpriced_count is n samples of value 1.
+	{"usage.input_tokens", .Counter, .Bridge, true, true},
+	{"usage.cache_read_tokens", .Counter, .Bridge, true, true},
+	{"usage.cache_write_tokens", .Counter, .Bridge, true, true},
+	{"usage.output_tokens", .Counter, .Bridge, true, true},
+	{"usage.reasoning_tokens", .Counter, .Bridge, true, true},
+	{"usage.cost_usd_micros", .Counter, .Bridge, true, true},
+	{"usage.unpriced_count", .Counter, .Bridge, true, true},
+	{"activity.tasks_completed", .Counter, .Hub, false, false},
+	{"activity.active_chains", .Gauge, .Hub, false, false},
+	{"activity.agent_instances", .Gauge, .Hub, false, false},
+	{"activity.bridges_connected", .Gauge, .Hub, false, false},
+	{"uptime.transition", .Counter, .Hub, false, false},
 }
 
 Telemetry_Row :: struct {
 	metric: string,
-	// Only the two instance gauges accept a provider, from the bounded catalog.
+	// Only per_provider metrics accept a provider, from the bounded catalog.
 	provider: string `json:"provider,omitempty"`,
 	count: i64,
 	sum, min, max: f64,
@@ -110,8 +126,7 @@ telemetry_metric :: proc(name: string) -> (Telemetry_Metric, bool) {
 telemetry_bridge_row_valid :: proc(row: Telemetry_Row) -> bool {
 	metric, known := telemetry_metric(row.metric)
 	if !known || metric.source != .Bridge || !metric.opt_in do return false
-	has_provider := strings.has_prefix(metric.name, "resource.instance_")
-	if has_provider {
+	if metric.per_provider {
 		if row.provider == "" || provider_telemetry_name(row.provider) != row.provider do return false
 	} else if row.provider != "" do return false
 	if row.count < 1 || row.count > 1_000_000 do return false

@@ -11,6 +11,8 @@ Telemetry_Store :: struct {
 	activity: proc(ctx: rawptr, owner, metric: string, from_s, to_s: i64) -> ([]i64, bool),
 	uptime: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64) -> ([]Telemetry_Uptime_Transition, bool),
 	recall: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64) -> ([]Telemetry_Rollup, bool),
+	// usage.* rows (per provider) of a consenting bridge.
+	usage: proc(ctx: rawptr, owner, bridge_id: string, from_ms: i64) -> ([]Telemetry_Rollup, bool),
 }
 
 Telemetry_Uptime_Transition :: struct { at_ms: i64, online: bool }

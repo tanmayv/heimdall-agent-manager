@@ -7,6 +7,9 @@
  *   then GET again for the next challenge. Terminal challenge is xak-flow-redirect.
  * No CSRF token is involved; the session rides on the authentik_session cookie, which is why
  * this page must be served from the same origin as Authentik.
+ *
+ * Uses qrMatrix (qr.js), flowRedirectTarget (flow-resume.js) and the source-button and
+ * prompt-field helpers (flow-sources.js); index.html inlines each of those ahead of this file.
  */
 
 // ---- Element helpers ---------------------------------------------------------
@@ -131,8 +134,8 @@ function otherErrors(challenge, handledKeys) {
   return el('p', { cls: 'error', text: rest.map((k) => all[k].map((e) => e.string).join(' ')).join(' ') });
 }
 
-function submitButton(label) {
-  return el('button', { cls: 'primary', type: 'submit', text: label });
+function submitButton(label, debugId) {
+  return el('button', { cls: 'primary', type: 'submit', text: label, ...(debugId && { 'data-debug-id': debugId }) });
 }
 
 function busy(form, on) {
@@ -240,6 +243,9 @@ const STAGES = {
   // Generic: one renderer for every prompt stage, driven by the fields array.
   'ak-stage-prompt': (c) => {
     const fields = [...(c.fields || [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    // A field type we cannot draw would otherwise be submitted wrong or not at all.
+    const unknown = unrenderableFieldTypes(fields);
+    if (unknown.length) return stockFallback(c, `unhandled prompt field type ${unknown.join(', ')}`);
     const inputs = new Map();
     const nodes = [];
     for (const f of fields) {
@@ -248,7 +254,34 @@ const STAGES = {
         if (f.placeholder) nodes.push(el('p', { cls: 'hint', text: f.placeholder }));
         continue;
       }
-      if (f.type === 'checkbox') {
+      if (f.type === 'hidden') {
+        inputs.set(f.field_key, () => f.initial_value || '');
+        continue;
+      }
+      if (f.type === 'radio-button-group') {
+        // e.g. the invite flow's "How do you want to sign in?" (password / GitHub / Google).
+        let picked = initialChoice(f);
+        const options = promptChoices(f).map((ch, i) => {
+          const id = `f-${f.field_key}-${i}`;
+          const radio = el('input', { type: 'radio', id, name: f.field_key, value: ch.value,
+            checked: ch.value === picked, onchange: () => { picked = ch.value; } });
+          const mark = BRANDS.includes(ch.value) ? brandMark(ch.value) : null;
+          return el('label', { cls: 'check choice', for: id, 'data-debug-id': `flow-choice-${f.field_key}-${ch.value}` },
+            [radio, mark, el('span', { text: ch.label })]);
+        });
+        inputs.set(f.field_key, () => picked);
+        nodes.push(el('h2', { cls: 'step-title', style: nodes.length ? '' : 'margin-top:0', text: f.label }));
+        if (f.sub_text) nodes.push(el('p', { cls: 'hint', text: f.sub_text }));
+        nodes.push(el('div', { cls: 'choices', role: 'radiogroup' }, options));
+      } else if (f.type === 'dropdown') {
+        const select = el('select', { cls: 'field', id: `f-${f.field_key}` },
+          promptChoices(f).map((ch) => el('option', { value: ch.value, text: ch.label })));
+        select.value = initialChoice(f);
+        inputs.set(f.field_key, () => select.value);
+        nodes.push(el('label', { for: `f-${f.field_key}`, style: nodes.length ? 'margin-top:16px' : '', text: f.label }));
+        if (f.sub_text) nodes.push(el('p', { cls: 'hint', text: f.sub_text }));
+        nodes.push(select);
+      } else if (f.type === 'checkbox') {
         const box = el('input', { type: 'checkbox', id: `f-${f.field_key}` });
         inputs.set(f.field_key, () => box.checked);
         nodes.push(el('label', { cls: 'check', for: `f-${f.field_key}` }, [box, el('span', { text: f.label })]));
@@ -256,7 +289,8 @@ const STAGES = {
         const type = { password: 'password', email: 'email', number: 'number' }[f.type] || 'text';
         const auto = { password: 'new-password', email: 'email', username: 'username' }[f.type] || 'on';
         const input = el('input', { cls: 'field', id: `f-${f.field_key}`, type, autocomplete: auto,
-          placeholder: f.placeholder || '', value: f.initial_value || '', autofocus: nodes.length === 0 });
+          placeholder: f.placeholder || '', value: f.initial_value || '', autofocus: nodes.length === 0,
+          readOnly: f.type === 'text_read_only' });
         inputs.set(f.field_key, () => input.value);
         nodes.push(el('label', { for: `f-${f.field_key}`, style: nodes.length ? 'margin-top:16px' : '', text: f.label }));
         if (f.sub_text) nodes.push(el('p', { cls: 'hint', text: f.sub_text }));
@@ -310,6 +344,24 @@ const STAGES = {
     return [flowHead(c, 'Create your Heimdall account.'), onSubmit(form, () => ({ component: c.component }))];
   },
 
+  // "Stay signed in?" — answered here rather than handed to the stock UI. Declining still
+  // submits (remember_me: false), which is what lets the flow finish.
+  'ak-stage-user-login': (c) => {
+    let remember = true;
+    const no = el('button', { cls: 'ghost-link', type: 'submit', text: 'Not now', 'data-debug-id': 'flow-login-stay-signed-in-decline' });
+    no.addEventListener('click', () => { remember = false; });
+    const form = el('form', { novalidate: true }, [
+      el('h2', { cls: 'step-title', style: 'margin-top:0', text: 'Stay signed in?' }),
+      el('p', { cls: 'hint', text: 'Choose yes to skip signing in again on this device.' }),
+      submitButton('Stay signed in', 'flow-login-stay-signed-in-accept'),
+      el('p', { cls: 'hint center' }, [no]),
+      otherErrors(c, []),
+    ]);
+    form.querySelector('.primary').addEventListener('click', () => { remember = true; });
+    return [flowHead(c, 'Command your agent fleet'),
+      onSubmit(form, () => ({ component: c.component, remember_me: remember }))];
+  },
+
   'ak-stage-access-denied': (c) => [
     flowHead(c),
     el('h2', { cls: 'step-title', style: 'margin-top:0', text: 'Access denied' }),
@@ -318,17 +370,32 @@ const STAGES = {
   ],
 };
 
+/**
+ * One button per entry in challenge.sources (GitHub, Google). A click does what the stock
+ * UI does with a source's xak-flow-redirect challenge: navigate to its `to`, which starts
+ * the OAuth round trip. Only same-origin targets are followed (flow-sources.js); a source
+ * we cannot drive gets a link to the stock page, which renders every source type.
+ */
 function ssoBlock(c) {
-  // `sources` is empty on this instance, so there is nothing to drive yet. The buttons are
-  // shown disabled deliberately rather than hidden; they light up when a source is configured.
-  const sources = c.sources || [];
-  const btn = (name, mark) => el('button', {
-    type: 'button', disabled: !sources.length,
-    title: sources.length ? `Continue with ${name}` : `${name} sign-in is coming soon`,
-  }, [mark, document.createTextNode(name)]);
+  const { buttons, unsupported } = sourceButtons(c.sources, location.origin);
+  if (!buttons.length && !unsupported) {
+    // No source is configured: keep the placeholders, disabled, so the layout is stable.
+    const btn = (name, mark) => el('button', { type: 'button', disabled: true,
+      title: `${name} sign-in is coming soon` }, [mark, document.createTextNode(name)]);
+    return el('div', { id: 'sso-block' }, [
+      el('div', { cls: 'sso' }, [btn('Google', brandMark('google')), btn('GitHub', brandMark('github'))]),
+      el('p', { cls: 'soon', text: 'SSO coming soon' }),
+      el('div', { cls: 'divider', text: 'or' }),
+    ]);
+  }
+  const btns = buttons.map((b) => el('button', {
+    type: 'button', title: `Continue with ${b.name}`, 'data-debug-id': `flow-login-source-${b.brand || 'other'}`,
+    onclick: () => { location.assign(b.href); },
+  }, [b.brand ? brandMark(b.brand) : null, document.createTextNode(b.name)]));
   return el('div', { id: 'sso-block' }, [
-    el('div', { cls: 'sso' }, [btn('Google', brandMark('google')), btn('GitHub', brandMark('github'))]),
-    sources.length ? null : el('p', { cls: 'soon', text: 'SSO coming soon' }),
+    btns.length ? el('div', { cls: 'sso', style: btns.length === 1 ? 'grid-template-columns:1fr' : '' }, btns) : null,
+    unsupported ? el('p', { cls: 'hint center', style: 'margin-top:10px' },
+      [el('a', { href: STOCK_URL, text: 'More sign-in options' })]) : null,
     el('div', { cls: 'divider', text: 'or' }),
   ]);
 }
@@ -384,27 +451,38 @@ function qrNode(configUrl) {
 }
 
 // ---- Dispatch ----------------------------------------------------------------
+/**
+ * REQ-L3-6: never dead-end on something we cannot draw (an unknown stage, an unknown prompt
+ * field type, a renderer fault). Hand the user to the stock UI for the SAME flow and query
+ * (`itoken`, `next` intact), which can render every stage Authentik ships.
+ */
+function stockFallback(challenge, why) {
+  console.warn('flow-ui: falling back to the standard page:', why, challenge);
+  return [
+    flowHead(challenge),
+    el('h2', { cls: 'step-title', style: 'margin-top:0', text: 'One more step' }),
+    el('p', { cls: 'hint', text: 'This step needs the standard sign-in page.' }),
+    el('p', { cls: 'hint center' }, [el('a', { href: STOCK_URL, text: 'Continue there', 'data-debug-id': 'flow-stock-fallback' })]),
+  ];
+}
+
 function render(challenge, view) {
   if (challenge.component === 'xak-flow-redirect') {
-    location.href = challenge.to || '/';
+    // The end of the flow, and also mid-flow redirect stages such as the invite flow's
+    // "continue with GitHub/Google" step, whose `to` starts the OAuth round trip.
+    location.href = flowRedirectTarget(challenge.to, location.search, location.origin);
     return;
   }
   const renderer = STAGES[challenge.component];
+  let nodes;
+  try {
+    nodes = renderer ? renderer(challenge, view) : stockFallback(challenge, `unhandled flow stage ${challenge.component}`);
+  } catch (err) {
+    nodes = stockFallback(challenge, `renderer failed for ${challenge.component}: ${err && err.message}`);
+  }
   const host = card();
   host.replaceChildren();
-  if (!renderer) {
-    // REQ-L3-6: never dead-end on a stage we do not know. Hand the user to the stock UI,
-    // which can render every stage Authentik ships.
-    host.append(
-      flowHead(challenge),
-      el('h2', { cls: 'step-title', style: 'margin-top:0', text: 'One more step' }),
-      el('p', { cls: 'hint', text: 'This step needs the standard sign-in page.' }),
-      el('p', { cls: 'hint center' }, [el('a', { href: STOCK_URL, text: 'Continue there' })]),
-    );
-    console.warn('unhandled flow stage', challenge.component, challenge);
-    return;
-  }
-  for (const node of [].concat(renderer(challenge, view))) if (node) host.append(node);
+  for (const node of [].concat(nodes)) if (node) host.append(node);
   host.querySelector('[autofocus]')?.focus();
 }
 

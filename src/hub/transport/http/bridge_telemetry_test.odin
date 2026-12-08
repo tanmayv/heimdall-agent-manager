@@ -1,5 +1,6 @@
 package http
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -727,4 +728,112 @@ test_bridge_connect_does_not_dispatch_telemetry_when_disabled :: proc(t: ^testin
 	// No set_telemetry frame should be sent
 	_, f2_ok := ws_frame_stream_next(&stream, timeout = 100 * time.Millisecond)
 	testing.expect(t, !f2_ok, "no set_telemetry frame dispatched when disabled")
+}
+
+// REQ-TUW-1: usage.* rows carry a catalog provider; other rows carry none.
+@(test)
+test_token_usage_rows_need_a_catalog_provider :: proc(t: ^testing.T) {
+	row := contracts.Telemetry_Row{metric = "usage.output_tokens", provider = "other", count = 2, sum = 30, min = 10, max = 20}
+	testing.expect(t, contracts.telemetry_bridge_row_valid(row))
+	for d in contracts.provider_descriptors() {
+		row.provider = d.provider
+		testing.expectf(t, contracts.telemetry_bridge_row_valid(row), "catalog provider %s", d.provider)
+		for alias in d.aliases {
+			row.provider = alias
+			testing.expectf(t, !contracts.telemetry_bridge_row_valid(row), "alias %s must be sent as its canonical id", alias)
+		}
+	}
+	row.provider = ""
+	testing.expect(t, !contracts.telemetry_bridge_row_valid(row), "usage row without a provider")
+	row.provider = "not-a-provider"
+	testing.expect(t, !contracts.telemetry_bridge_row_valid(row), "free-form provider label")
+	gauge := contracts.Telemetry_Row{metric = "resource.rss_bytes", provider = "other", count = 1, sum = 1, min = 1, max = 1}
+	testing.expect(t, !contracts.telemetry_bridge_row_valid(gauge), "a bridge-wide gauge carries no provider")
+	for name in ([?]string{"usage.input_tokens", "usage.cache_read_tokens", "usage.cache_write_tokens", "usage.output_tokens", "usage.reasoning_tokens", "usage.cost_usd_micros", "usage.unpriced_count"}) {
+		metric, known := contracts.telemetry_metric(name)
+		testing.expectf(t, known && metric.per_provider && metric.kind == .Counter && metric.source == .Bridge && metric.opt_in, "registry entry %s", name)
+	}
+}
+
+// REQ-TUW-3: GET /api/v1/me/widgets/token-usage.
+@(test)
+test_token_usage_widget_endpoint :: proc(t: ^testing.T) {
+	project_service.fleet_metrics_init(metrics.init_global())
+	f := setup_telemetry_test_fixture(t, "token_usage_widget")
+	defer teardown_telemetry_test_fixture(f)
+	provider := contracts.provider_descriptors()[0].provider
+	start := contracts.telemetry_window_start(time.to_unix_nanoseconds(time.now()) / 1_000_000) - contracts.BRIDGE_TELEMETRY_WINDOW_MS
+	completed_at := start + contracts.BRIDGE_TELEMETRY_WINDOW_MS
+	text := fmt.tprintf(`{{"type":"bridge_telemetry_v1","window_start_ms":%d,"rows":[`+
+		`{{"metric":"usage.input_tokens","provider":"%s","count":2,"sum":1500,"min":500,"max":1000}},`+
+		`{{"metric":"usage.cost_usd_micros","provider":"%s","count":2,"sum":4200,"min":200,"max":4000}},`+
+		`{{"metric":"usage.output_tokens","provider":"other","count":1,"sum":7,"min":7,"max":7}},`+
+		`{{"metric":"usage.unpriced_count","provider":"other","count":1,"sum":1,"min":1,"max":1}},`+
+		`{{"metric":"recall.query_count","count":2,"sum":2,"min":1,"max":1}}]}}`, start, provider, provider)
+
+	req := Request{method = "GET", headers = f.user_headers, remote_addr = "127.0.0.1:4444"}
+	resp := telemetry_token_usage_widget_handler(&f.bh, req)
+	testing.expect_value(t, resp.status, 200)
+	testing.expect(t, strings.contains(resp.body, `"window_ms":1800000`) && strings.contains(resp.body, `"telemetry_enabled":false`), resp.body)
+	for days in ([?]string{"0", "2", "8", "31", "x"}) {
+		req.query = fmt.tprintf("days=%s", days)
+		resp = telemetry_token_usage_widget_handler(&f.bh, req)
+		testing.expectf(t, resp.status == 400, "days=%s: %d", days, resp.status)
+	}
+	req.query = "bridge_id=brg_nope"
+	resp = telemetry_token_usage_widget_handler(&f.bh, req)
+	testing.expect_value(t, resp.status, 404)
+
+	conn: project_service.Bridge_Runtime_Connection
+	conn.telemetry_enabled = true
+	store := f.bh.telemetry
+	testing.expect(t, store.set_default(store.ctx, f.owner_user_id, true))
+	testing.expect(t, bridge_telemetry_receive(&f.bh, &conn, f.bridge_id, text, completed_at), "usage rows are stored")
+	other_owner, other_ok := store.usage(store.ctx, "someone-else", f.bridge_id, 0)
+	testing.expect(t, other_ok && len(other_owner) == 0, "another owner sees no rows")
+
+	Wire :: struct {
+		window_ms: i64,
+		bridges: []struct {
+			bridge_id: string,
+			telemetry_enabled: bool,
+			windows: []struct {
+				window_start_ms: i64,
+				rows: []struct { metric, provider: string, sum: f64, count: i64 },
+			},
+		},
+	}
+	Envelope :: struct { data: Wire }
+	for days in ([?]string{"1", "7", "30"}) {
+		req.query = fmt.tprintf("days=%s&bridge_id=%s", days, f.bridge_id)
+		resp = telemetry_token_usage_widget_handler(&f.bh, req)
+		testing.expectf(t, resp.status == 200, "days=%s: %s", days, resp.body)
+		testing.expect(t, !strings.contains(resp.body, `"min"`) && !strings.contains(resp.body, "recall."), "only usage rows with metric, provider, sum and count")
+		env: Envelope
+		if !testing.expect(t, json.unmarshal_string(resp.body, &env, allocator = context.temp_allocator) == nil, resp.body) do return
+		if !testing.expect_value(t, len(env.data.bridges), 1) do return
+		b := env.data.bridges[0]
+		testing.expect(t, b.bridge_id == f.bridge_id && b.telemetry_enabled)
+		if !testing.expect_value(t, len(b.windows), 1) do return
+		testing.expect_value(t, b.windows[0].window_start_ms, start)
+		rows := b.windows[0].rows
+		if !testing.expect_value(t, len(rows), 4) do return
+		found := false
+		for r in rows do if r.metric == "usage.input_tokens" && r.provider == provider {
+			found = true
+			testing.expect_value(t, r.sum, 1500)
+			testing.expect_value(t, r.count, 2)
+		}
+		testing.expect(t, found, resp.body)
+	}
+
+	// Opting out lists the bridge without windows (and purges the rollups).
+	req.method, req.body = "PUT", `{"enabled":false,"confirm_delete":true}`
+	resp = bridge_telemetry_default_handler(&f.bh, req)
+	testing.expect_value(t, resp.status, 200)
+	req.method, req.body, req.query = "GET", "", "days=30"
+	resp = telemetry_token_usage_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"telemetry_enabled":false`) && !strings.contains(resp.body, "usage."), resp.body)
+	purged, purged_ok := store.usage(store.ctx, f.owner_user_id, f.bridge_id, 0)
+	testing.expect(t, purged_ok && len(purged) == 0)
 }

@@ -51,6 +51,26 @@ Telemetry_Recall_Widget :: struct {
 	bridges: []Telemetry_Recall_Bridge,
 }
 
+Telemetry_Usage_Row :: struct {
+	metric: string,
+	provider: string,
+	sum: f64,
+	count: i64,
+}
+Telemetry_Usage_Window :: struct {
+	window_start_ms: i64,
+	rows: []Telemetry_Usage_Row,
+}
+Telemetry_Usage_Bridge :: struct {
+	bridge_id: string,
+	telemetry_enabled: bool,
+	windows: []Telemetry_Usage_Window,
+}
+Telemetry_Usage_Widget :: struct {
+	window_ms: i64,
+	bridges: []Telemetry_Usage_Bridge,
+}
+
 // Must match "uid" in tools/telemetry/hub/grafana/dashboards/recall.json.
 TELEMETRY_RECALL_DASHBOARD_UID :: "heimdall-recall"
 
@@ -234,6 +254,58 @@ telemetry_recall_widget_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if requested != "" && len(rows) == 0 do return respond_error(domain.domain_error(.Not_Found, "bridge not found"), req.request_id)
 	dashboard := fmt.tprintf("%s/d/%s", h.grafana_url, TELEMETRY_RECALL_DASHBOARD_UID) if h.grafana_url != "" else ""
 	return respond_success_typed(Telemetry_Recall_Widget{contracts.BRIDGE_TELEMETRY_WINDOW_MS, dashboard, rows[:]}, req.request_id, auth_ctx_server_time(req))
+}
+
+// telemetry_token_usage_widget_handler serves the Home token usage widget:
+// per-provider usage.* rollups of the caller's own bridges, grouped by
+// window. days is 1, 7 or 30 (default 1); bridge_id narrows to one bridge.
+// A bridge with telemetry off is listed with no windows.
+telemetry_token_usage_widget_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth, ok, auth_resp := require_auth(h.auth, req)
+	if !ok do return auth_resp
+	if h.telemetry.usage == nil do return telemetry_widget_unavailable(req)
+	days, valid_days := telemetry_widget_day_count(req, 1, 30)
+	if !valid_days || (days != 1 && days != 7 && days != 30) {
+		return respond_error(domain.domain_error(.Validation_Failed, "days must be 1, 7 or 30"), req.request_id)
+	}
+	bridges, err := bridge_service.list_bridges(h.bridges, auth)
+	if err.code != .None do return respond_error(err, req.request_id)
+	defer {
+		for &bridge in bridges do domain.bridge_destroy(&bridge)
+		delete(bridges)
+	}
+	from := time.to_unix_nanoseconds(time.now()) / 1_000_000 - i64(days) * TELEMETRY_DAY_MS
+	requested := query_value(req.query, "bridge_id")
+	out := make([dynamic]Telemetry_Usage_Bridge, 0, len(bridges), context.temp_allocator)
+	for bridge in bridges {
+		if bridge.status == .Revoked || (requested != "" && requested != bridge.bridge_id) do continue
+		entry := Telemetry_Usage_Bridge{bridge_id = bridge.bridge_id, telemetry_enabled = bridge_telemetry_effective(h, bridge)}
+		if entry.telemetry_enabled {
+			rollups, ready := h.telemetry.usage(h.telemetry.ctx, auth.user_id, bridge.bridge_id, from)
+			if !ready do return telemetry_widget_unavailable(req)
+			entry.windows = telemetry_usage_windows(rollups)
+		}
+		append(&out, entry)
+	}
+	if requested != "" && len(out) == 0 do return respond_error(domain.domain_error(.Not_Found, "bridge not found"), req.request_id)
+	return respond_success_typed(Telemetry_Usage_Widget{contracts.BRIDGE_TELEMETRY_WINDOW_MS, out[:]}, req.request_id, auth_ctx_server_time(req))
+}
+
+// telemetry_usage_windows groups rollups (ordered by window) into one entry
+// per window.
+telemetry_usage_windows :: proc(rollups: []iface.Telemetry_Rollup) -> []Telemetry_Usage_Window {
+	windows := make([dynamic]Telemetry_Usage_Window, 0, context.temp_allocator)
+	rows := make([dynamic]Telemetry_Usage_Row, 0, len(rollups), context.temp_allocator)
+	start := 0
+	for r, i in rollups {
+		append(&rows, Telemetry_Usage_Row{r.row.metric, r.row.provider, r.row.sum, r.row.count})
+		if i + 1 == len(rollups) || rollups[i + 1].window_start_ms != r.window_start_ms {
+			append(&windows, Telemetry_Usage_Window{r.window_start_ms, rows[start:]})
+			start = len(rows)
+		}
+	}
+	return windows[:]
 }
 
 @(private = "file")

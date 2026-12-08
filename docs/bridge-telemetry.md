@@ -34,6 +34,14 @@ uses Hub-observed connection transitions and does not require consent.
   `metric`, `count`, `sum`, `min`, `max`, and histogram `buckets` when
   applicable. Filter with `bridge_id` and/or `days` (1–7, default 1).
   A bridge with telemetry off has no windows.
+- `GET /api/v1/me/widgets/token-usage` returns
+  `{ window_ms, bridges: [{ bridge_id, telemetry_enabled, windows: [{ window_start_ms, rows: [{ metric, provider, sum, count }] }] }] }`
+  for the caller's own unrevoked bridges. `rows` hold the `usage.*` rollups
+  of that window (see *Usage producers*), one per metric and provider, and
+  `windows` are oldest first. `days` is 1, 7 or 30 (default 1; anything else
+  is a 400). `bridge_id` narrows the list to one bridge (404 when it is not
+  the caller's). A bridge with telemetry off is listed with no windows.
+  Retention is the same 90 days as every rollup.
 
 The registry is in `src/contracts/bridge_telemetry.odin`. Recall latency
 histograms use non-cumulative buckets with inclusive upper bounds of
@@ -80,6 +88,43 @@ rows are clamped to stay valid. The query hook costs one bucket increment,
 one sum add and one vDSO clock read (`recall_telemetry_tick_now`);
 `main.test_recall_telemetry_overhead_microbenchmark` checks p95 < 1 us.
 
+## Usage producers (bridge)
+
+`src/bridge/usage_telemetry.odin` holds fixed per-provider counters, one slot
+per catalog provider plus `other`. The only producer is
+`bridge_ext_token_usage_apply_samples`. It records each
+`Usage_Ledger_Delta` the ledger returns, so whatever the ledger does not count
+adds nothing: a repeated content block, a primed (replayed) transcript, or a
+resumed thread's baseline. Nothing is recorded while telemetry is off. Only
+integers leave the bridge: no prompt, model text, model id or instance id.
+`provider` is the catalog id from `contracts.provider_telemetry_name`
+(aliases fold into it; anything else is `other`). The Hub rejects any other
+label.
+
+| Metric | Source (per provider) |
+|---|---|
+| `usage.input_tokens` | uncached input tokens of each counted delta |
+| `usage.cache_read_tokens` | cache-read tokens |
+| `usage.cache_write_tokens` | cache-write tokens (all TTL tiers) |
+| `usage.output_tokens` | output tokens (reasoning included) |
+| `usage.reasoning_tokens` | reasoning tokens, a subset of output |
+| `usage.cost_usd_micros` | cost of the delta in USD micros: the provider-reported cost when there is one, else the estimate from `src/bridge/model_pricing.json` |
+| `usage.unpriced_count` | deltas with tokens but neither a price nor a reported cost (`count` samples of value 1); a non-zero value means the cost is a lower bound |
+
+A token or cost row is one sample per delta with a positive value: `sum` is
+the total, `count` the number of deltas, and `min`/`max` the smallest and
+largest delta. A provider with no usage in a window sends no rows, and a zero
+metric sends no row. The window drains the counters at its boundary, like the
+recall counters. A row with more than 1,000,000 deltas keeps its exact `sum`
+and widens `min`/`max`.
+
+A full window holds every resource row (instance gauges for every provider),
+every recall row and every usage row for every provider: 97 rows, inside the
+caps of 128 rows and 32 KiB (`main.test_usage_telemetry_full_window_fits_caps`).
+The caps were 64 rows and 16 KiB before the usage metrics.
+
 Deploy the Hub before bridges that send new metric names: a Hub that does not
 know a name rejects the whole window (`contracts.telemetry_bridge_row_valid`).
 Hubs built after RECALL-T5 skip unknown names instead and keep the rest.
+A Hub older than the usage metrics also has the smaller caps and rejects a
+window above 64 rows or 16 KiB, so upgrade it before its bridges.

@@ -207,6 +207,9 @@ bridge_ext_token_usage_apply_samples :: proc(u: ^Bridge_Ext_Token_Usage, provide
 	bridge_ext_token_usage_ledger_ensure(u)
 	for s in samples {
 		d := usage_ledger_apply(&u.ledger, provider, s)
+		// Only what the ledger counted (never a primed, replayed or
+		// resumed baseline) reaches the telemetry window.
+		usage_telemetry_record(provider, d)
 		if d.counted do changed = true
 	}
 	// The ledger may also have moved baselines or dedup state; persist it.

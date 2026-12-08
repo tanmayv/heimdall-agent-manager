@@ -499,6 +499,10 @@ provider_for_program :: proc(program: string) -> (Provider_Descriptor, bool) {
 	return {}, false
 }
 
+// PROVIDER_TELEMETRY_LABEL_COUNT bounds the labels provider_telemetry_name
+// returns: every catalog provider plus "other".
+PROVIDER_TELEMETRY_LABEL_COUNT :: len(provider_descriptor_table) + 1
+
 // provider_telemetry_name is the bounded provider label for metrics: the
 // canonical id of a registered provider (aliases included), else "other".
 provider_telemetry_name :: proc(name: string) -> string {
