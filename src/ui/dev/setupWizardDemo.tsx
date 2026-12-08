@@ -27,7 +27,7 @@ import { accountBillingApi } from '../api/endpoints/accountBilling';
 import '../api/endpoints/bridgeSupport';
 import '../api/endpoints/projects';
 import vaultReducer, { keyringInstalled } from '../store/vaultSlice';
-import deviceVaultReducer, { deviceVaultIdentityKnown } from '../store/deviceVaultSlice';
+import deviceVaultReducer, { deviceVaultDirectoryVerified, deviceVaultIdentityKnown } from '../store/deviceVaultSlice';
 import themeReducer, { applyThemeToDocument } from '../store/themeSlice';
 import { setActiveVaultKey } from '../utils/vaultCrypto';
 import { derivePairKeys, generatePairCode, generatePairSalt, pairBridgePayload, pairKeyMac } from '../utils/vaultPairing';
@@ -71,6 +71,9 @@ const SCENARIOS: Scenario[] = [
 
 const params = new URLSearchParams(location.search);
 const scenario = SCENARIOS.find((s) => s.id === params.get('scenario')) || SCENARIOS[0];
+// REQ-RKB-3: bridge setup waits for a recovery key. The demo has one unless
+// `?recovery=none`, which shows the recovery-key warning and the disabled steps.
+const hasRecoveryKey = params.get('recovery') !== 'none';
 
 // ---------------------------------------------------------------------------
 // Fixture hub data
@@ -371,6 +374,7 @@ async function main() {
   setActiveVaultKey(key);
   store.dispatch(keyringInstalled({ currentEpoch: 1 }));
   store.dispatch(deviceVaultIdentityKnown({ userId: USER, deviceId: '', fingerprint: '' }));
+  store.dispatch(deviceVaultDirectoryVerified({ accountFingerprint: '', currentEpoch: 1, directoryVersion: 1, headHash: '', staleHead: false, reset: null, pendingDevices: [], hasRecoveryKey }));
   await store.dispatch(accountBillingApi.endpoints.getAccountBilling.initiate(USER) as any);
   createRoot(document.getElementById('root')!).render(<Provider store={store}><Demo /></Provider>);
 }
