@@ -243,7 +243,8 @@ bridge_ext_usage_observe :: proc(instance_id: string, ev: contracts.Ext_Event, n
 
 // bridge_ext_usage_snapshot is the runtime interface's usage read: the
 // instance's accumulated usage from extension events and ACP protocol usage
-// alike (one accumulator, G7). source is temp-allocated.
+// alike (one accumulator, G7), with the run's consumption channels from the
+// usage ledger once it counted anything. source is temp-allocated.
 bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_Usage, ok: bool) {
 	sync.mutex_lock(&bridge_ext_mutex)
 	defer sync.mutex_unlock(&bridge_ext_mutex)
@@ -255,7 +256,8 @@ bridge_ext_usage_snapshot :: proc(instance_id: string) -> (usage: contracts.Ext_
 		return contracts.Ext_Usage{context_tokens = u.context_tokens, output_tokens_total = u.output_tokens_total,
 			has_output_tokens_total = u.has_output_total, context_window = window, has_context_window = window > 0,
 			model = strings.clone(u.observed_model, context.temp_allocator),
-			source = strings.clone(u.context_source, context.temp_allocator)}, true
+			source = strings.clone(u.context_source, context.temp_allocator),
+			consumption = u.ledger.totals, has_consumption = u.ledger_ready}, true
 	}
 	return {}, false
 }

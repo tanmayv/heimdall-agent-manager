@@ -146,6 +146,11 @@ Ext_Usage :: struct {
 	// alias such as `opus` (context_window.odin).
 	model:                   string, // owned
 	source:                  string, // owned
+	// Run consumption from the instance's usage ledger (every token once;
+	// see Usage_Channels). Only the bridge's runtime usage read fills these;
+	// they are never parsed from or written to a ham.ext.v1 event.
+	consumption:             Usage_Channels,
+	has_consumption:         bool,
 }
 
 // codex_context_tokens is Codex's own "tokens in context window" for one

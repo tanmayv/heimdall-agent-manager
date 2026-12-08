@@ -99,6 +99,13 @@ ACP_Runtime :: struct {
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
+    // Usage (acp_runtime_usage_emit). usage_model: the concrete model the
+    // protocol named for this session (Codex thread/start|resume `model`),
+    // "" = unknown; it prices consumption. usage_cost_reported: the session
+    // reported its own USD cost, so its per-prompt usage is no longer
+    // estimated on top (a reported cost wins, REQ-USE-6).
+    usage_model: string,
+    usage_cost_reported: bool,
 }
 
 // The ownership mutex quiesces external producers before closing a client.
@@ -374,10 +381,46 @@ acp_runtime_notification :: proc(data: rawptr, method, params: string) {
 // usage path for PTY and ACP runtimes). Replayed history is not current usage.
 acp_runtime_usage :: proc(r: ^ACP_Runtime, driver: ^ACP_Protocol_Driver, method, params: string) {
     if driver.usage == nil || r.d.replay_only || r.session == "" do return
-    usage, ok := driver.usage(r, method, params)
-    if !ok do return
-    ev := contracts.Ext_Event{kind = .Notification, provider = r.provider, session_id = r.session, has_usage = true, usage = usage}
-    bridge_ext_usage_observe(r.instance, ev, bridge_runtime_now_ms())
+    samples := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    driver.usage(r, method, params, &samples)
+    acp_runtime_usage_emit(r, samples[:])
+}
+
+// acp_runtime_usage_emit routes a driver's Usage_Samples (borrowed): a
+// sample's context (has_context, never a sidechain's) goes to the token
+// snapshot and the context policy as before (bridge_ext_usage_observe), and
+// every non-Occupancy sample, or one carrying a reported cost, goes to the
+// instance's usage ledger (bridge_ext_usage_samples_observe), which counts
+// consumption and cost. Like context, consumption counts only for a runtime
+// whose usage comes from its protocol.
+acp_runtime_usage_emit :: proc(r: ^ACP_Runtime, samples: []contracts.Usage_Sample) {
+    if len(samples) == 0 || r.d.replay_only || r.session == "" do return
+    now := bridge_runtime_now_ms()
+    source := acp_runtime_driver(r).usage_source
+    consumption := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    for s in samples {
+        if s.kind != .Occupancy || s.cost_kind != .None do append(&consumption, s)
+        if !s.has_context || s.sidechain do continue
+        usage := contracts.Ext_Usage{context_tokens = s.context_tokens, source = source}
+        if s.context_window > 0 do usage.context_window, usage.has_context_window = s.context_window, true
+        // A running total's output is the thread's cumulative output, which
+        // old hubs still read as output_tokens_total.
+        if s.kind == .Cumulative do usage.output_tokens_total, usage.has_output_tokens_total = s.channels.output, true
+        ev := contracts.Ext_Event{kind = .Notification, provider = r.provider, session_id = r.session, has_usage = true, usage = usage}
+        bridge_ext_usage_observe(r.instance, ev, now)
+    }
+    if len(consumption) == 0 || !bridge_runtime_context_accepts(r.instance, .Protocol) do return
+    bridge_ext_usage_samples_observe(r.instance, r.provider, consumption[:], now)
+}
+
+// acp_runtime_usage_resume marks this session's usage stream as resumed
+// before a thread/resume or session/load: the first running total after it
+// only sets the ledger's baseline, so history the agent already reported is
+// not counted twice. A stream the ledger already follows (an in-process
+// reconnect, or a ledger reloaded after a bridge restart) is unaffected.
+acp_runtime_usage_resume :: proc(r: ^ACP_Runtime) {
+    if r.session == "" do return
+    bridge_ext_usage_mark_resume(r.instance, r.session)
 }
 
 acp_runtime_inbound :: proc(data: rawptr, id, method, params: string) -> bool {
@@ -538,7 +581,7 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     acp_provider_binding_delete(&r.binding)
     delete(r.instance); delete(r.epoch); delete(r.generation); delete(r.run_dir); delete(r.state_path)
     delete(r.provider); delete(r.profile); delete(r.etag); delete(r.model); delete(r.mode); delete(r.session)
-    delete(r.saved_tools); delete(r.saved_outbox)
+    delete(r.saved_tools); delete(r.saved_outbox); delete(r.usage_model)
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
     delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
     acp_fault_record_delete(&r.d.fault)

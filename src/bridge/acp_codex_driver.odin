@@ -44,7 +44,7 @@ acp_protocol_codex_driver := ACP_Protocol_Driver{
     state_key = ACP_CODEX_STATE_KEY, state_load = acp_codex_state_load,
     state_save = acp_codex_state_save, state_delete = acp_codex_state_delete,
     launch_args = acp_codex_launch_args,
-    usage = acp_codex_usage,
+    usage = acp_codex_usage, usage_source = ACP_CODEX_USAGE_SOURCE,
     classify_error = acp_codex_classify_error,
 }
 
@@ -106,12 +106,18 @@ acp_codex_error_info :: proc(data_json: string) -> (variant: string, http_status
 }
 
 // thread/tokenUsage/updated: {threadId, turnId, tokenUsage: {total, last:
-// TokenUsageBreakdown, modelContextWindow: int|null}}. The context size is the
-// last request's totalTokens minus its reasoningOutputTokens, the same formula
-// as the PTY rollout reader (contracts.codex_context_tokens);
-// output_tokens_total is the thread's cumulative output.
+// TokenUsageBreakdown, modelContextWindow: int|null}}, where a breakdown is
+// {totalTokens, inputTokens, cachedInputTokens, outputTokens,
+// reasoningOutputTokens} and inputTokens includes the cached reads. One
+// Cumulative sample per update (REQ-USE-5): stream = the thread, channels =
+// the thread's running total, last = the newest request (the ledger counts
+// total - baseline per thread and falls back to last when a counter goes
+// backwards). The context size is the last request's totalTokens minus its
+// reasoningOutputTokens, the same formula as the PTY rollout reader
+// (contracts.codex_context_tokens). Without a usable total the update still
+// reports context, as an Occupancy sample.
 ACP_CODEX_USAGE_SOURCE :: "codex_token_usage"
-acp_codex_usage :: proc(r: ^ACP_Runtime,method,params: string) -> (usage: contracts.Ext_Usage,ok: bool) {
+acp_codex_usage :: proc(r: ^ACP_Runtime,method,params: string,out: ^[dynamic]contracts.Usage_Sample) {
     if method!="thread/tokenUsage/updated" do return
     obj := acp_event_object(params)
     if acp_event_string(obj,"threadId")!=r.session do return
@@ -121,14 +127,33 @@ acp_codex_usage :: proc(r: ^ACP_Runtime,method,params: string) -> (usage: contra
     last_total,total_ok := acp_event_integer(last,"totalTokens")
     if !total_ok || last_total<0 do return
     reasoning,_ := acp_event_integer(last,"reasoningOutputTokens")
-    usage = {context_tokens=contracts.codex_context_tokens(last_total,reasoning),source=ACP_CODEX_USAGE_SOURCE}
-    if output,output_ok := acp_event_integer(total,"outputTokens");output_ok && output>=0 {
-        usage.output_tokens_total,usage.has_output_tokens_total = output,true
+    sample := contracts.Usage_Sample{kind=.Occupancy,stream=r.session,model=acp_codex_usage_model(r),
+        context_tokens=contracts.codex_context_tokens(last_total,reasoning),has_context=true}
+    if window,window_ok := acp_event_integer(token_usage,"modelContextWindow");window_ok && window>0 do sample.context_window = window
+    if channels,ok := acp_codex_usage_channels(total);ok {
+        sample.kind,sample.channels = .Cumulative,channels
+        sample.last,sample.has_last = acp_codex_usage_channels(last)
     }
-    if window,window_ok := acp_event_integer(token_usage,"modelContextWindow");window_ok && window>0 {
-        usage.context_window,usage.has_context_window = window,true
-    }
-    return usage,true
+    append(out,sample)
+}
+
+// A TokenUsageBreakdown as disjoint channels; ok=false without a
+// non-negative inputTokens and outputTokens (the other counters default to 0).
+acp_codex_usage_channels :: proc(b: json.Object) -> (channels: contracts.Usage_Channels,ok: bool) {
+    input,input_ok := acp_event_integer(b,"inputTokens")
+    output,output_ok := acp_event_integer(b,"outputTokens")
+    if !input_ok || !output_ok || input<0 || output<0 do return
+    cached,_ := acp_event_integer(b,"cachedInputTokens")
+    reasoning,_ := acp_event_integer(b,"reasoningOutputTokens")
+    return contracts.usage_channels_from_openai(input,max(cached,0),output,min(max(reasoning,0),output)),true
+}
+
+// The model that prices Codex usage: the concrete model thread/start or
+// thread/resume answered with, else the selected model, else "" (unpriced).
+acp_codex_usage_model :: proc(r: ^ACP_Runtime) -> string {
+    if r.usage_model!="" do return r.usage_model
+    if acp_runtime_model_selected(r) do return r.model
+    return ""
 }
 
 // Override only this child. Profile/global config files and other plugins
@@ -273,6 +298,7 @@ acp_codex_thread :: proc(r: ^ACP_Runtime) -> bool {
         if r.session=="" { acp_runtime_error(r,"acp_pipe_lost"); return false }
         method = "thread/resume"; params["threadId"] = json.String(r.session)
         r.d.replay_only = true
+        acp_runtime_usage_resume(r)
     }
     acp_runtime_replace(&r.d.phase,"resume" if r.recovering else "thread")
     return acp_runtime_request(r,method,acp_event_json(params))
@@ -402,6 +428,7 @@ acp_codex_result :: proc(data: rawptr,result: ACP_RPC_Result) {
         id := acp_event_string(thread_obj,"id")
         if id=="" || len(id)>1024 || (r.recovering && id!=r.session) { acp_runtime_error(r,"acp_protocol_error"); return }
         acp_runtime_replace(&r.session,id)
+        if model := acp_event_string(obj,"model");model!="" && len(model)<=256 do acp_runtime_replace(&r.usage_model,model)
         acp_codex(r).resume_attempts=0
         acp_codex_ready(r)
     case "thread/unarchive": acp_codex_thread(r)

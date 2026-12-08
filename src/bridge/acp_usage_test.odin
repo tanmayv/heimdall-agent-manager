@@ -120,6 +120,12 @@ acp_codex_token_usage_reaches_token_accumulator :: proc(t: ^testing.T) {
     testing.expect_value(t, s.reported_window, i64(258400))
 }
 
+usage_test_samples :: proc(r: ^ACP_Runtime, usage: proc(r: ^ACP_Runtime, method, params: string, out: ^[dynamic]contracts.Usage_Sample), method, params: string) -> []contracts.Usage_Sample {
+    out := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    usage(r, method, params, &out)
+    return out[:]
+}
+
 @(test)
 acp_driver_usage_rejects_malformed_reports :: proc(t: ^testing.T) {
     r := ACP_Runtime{session = "s"}
@@ -130,18 +136,222 @@ acp_driver_usage_rejects_malformed_reports :: proc(t: ^testing.T) {
         `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":10.5,"size":200000}}`,
         `{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","used":10}}`,
     }) {
-        _, ok := acp_driver_acp_usage(&r, "session/update", params)
-        testing.expectf(t, !ok, "%s rejected", params)
+        testing.expectf(t, len(usage_test_samples(&r, acp_driver_acp_usage, "session/update", params)) == 0, "%s rejected", params)
     }
-    _, ok := acp_driver_acp_usage(&r, "session/other", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":1}}`)
-    testing.expect(t, !ok)
+    testing.expect(t, len(usage_test_samples(&r, acp_driver_acp_usage, "session/other", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":1}}`)) == 0)
     // A missing or zero size reports context without a window.
-    u, sized := acp_driver_acp_usage(&r, "session/update", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":12,"size":0}}`)
-    testing.expect(t, sized && u.context_tokens == 12 && !u.has_context_window)
-    _, ok = acp_codex_usage(&r, "thread/tokenUsage/updated", `{"threadId":"s","tokenUsage":{"total":{"outputTokens":3},"last":{}}}`)
-    testing.expect(t, !ok)
-    u, ok = acp_codex_usage(&r, "thread/tokenUsage/updated", `{"threadId":"s","tokenUsage":{"total":{},"last":{"totalTokens":5}}}`)
-    testing.expect(t, ok && u.context_tokens == 5 && !u.has_output_tokens_total && !u.has_context_window)
+    got := usage_test_samples(&r, acp_driver_acp_usage, "session/update", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":12,"size":0}}`)
+    testing.expect(t, len(got) == 1 && got[0].kind == .Occupancy && got[0].has_context && got[0].context_tokens == 12 && got[0].context_window == 0)
+    testing.expect(t, len(usage_test_samples(&r, acp_codex_usage, "thread/tokenUsage/updated", `{"threadId":"s","tokenUsage":{"total":{"outputTokens":3},"last":{}}}`)) == 0)
+    // Without a usable total the update still reports context, as occupancy.
+    got = usage_test_samples(&r, acp_codex_usage, "thread/tokenUsage/updated", `{"threadId":"s","tokenUsage":{"total":{},"last":{"totalTokens":5}}}`)
+    testing.expect(t, len(got) == 1 && got[0].kind == .Occupancy && got[0].context_tokens == 5 && got[0].context_window == 0)
+}
+
+// REQ-USE-5: a Codex thread/tokenUsage/updated is one Cumulative sample per
+// thread; channels from total (inputTokens includes the cached reads), last
+// from last, the window from modelContextWindow, the price from the model
+// thread/start answered with.
+@(test)
+acp_codex_usage_emits_cumulative_sample :: proc(t: ^testing.T) {
+    r := ACP_Runtime{session = "s", usage_model = "gpt-5.1-codex"}
+    got := usage_test_samples(&r, acp_codex_usage, "thread/tokenUsage/updated", `{"threadId":"s","turnId":"t1","tokenUsage":{`+
+        `"total":{"totalTokens":90000,"inputTokens":80000,"cachedInputTokens":40000,"outputTokens":10000,"reasoningOutputTokens":2000},`+
+        `"last":{"totalTokens":31000,"inputTokens":29000,"cachedInputTokens":20000,"outputTokens":2000,"reasoningOutputTokens":500},"modelContextWindow":258400}}`)
+    if !testing.expect_value(t, len(got), 1) do return
+    s := got[0]
+    testing.expect_value(t, s.kind, contracts.Usage_Sample_Kind.Cumulative)
+    testing.expect_value(t, s.stream, "s")
+    testing.expect_value(t, s.model, "gpt-5.1-codex")
+    testing.expect_value(t, s.channels, contracts.Usage_Channels{input_uncached = 40000, cache_read = 40000, output = 10000, reasoning = 2000})
+    testing.expect(t, s.has_last)
+    testing.expect_value(t, s.last, contracts.Usage_Channels{input_uncached = 9000, cache_read = 20000, output = 2000, reasoning = 500})
+    testing.expect(t, s.has_context && s.context_tokens == 30500 && s.context_window == 258400)
+    testing.expect_value(t, s.cost_kind, contracts.Usage_Cost_Kind.None)
+    // Another thread is ignored.
+    testing.expect(t, len(usage_test_samples(&r, acp_codex_usage, "thread/tokenUsage/updated", `{"threadId":"x","tokenUsage":{"total":{"inputTokens":1,"outputTokens":1},"last":{"totalTokens":1}}}`)) == 0)
+}
+
+// REQ-USE-6: usage_update's USD cost becomes a Cumulative cost sample next to
+// the occupancy; other currencies and bad amounts are ignored. PromptResponse
+// usage becomes a Request sample keyed by session, input and request id.
+@(test)
+acp_driver_acp_usage_cost_and_prompt_samples :: proc(t: ^testing.T) {
+    r := ACP_Runtime{session = "s", provider = "claude"}
+    r.d.current_input = "msg_1"
+    got := usage_test_samples(&r, acp_driver_acp_usage, "session/update", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000,"cost":{"amount":0.42,"currency":"usd"}}}`)
+    if !testing.expect_value(t, len(got), 2) do return
+    testing.expect(t, got[0].kind == .Occupancy && got[0].context_tokens == 53000 && got[0].context_window == 200000 && got[0].cost_kind == .None)
+    testing.expect(t, got[1].kind == .Cumulative && !got[1].has_context && got[1].stream == "s" && contracts.usage_channels_is_zero(got[1].channels))
+    testing.expect_value(t, got[1].cost_kind, contracts.Usage_Cost_Kind.Cumulative)
+    testing.expect_value(t, got[1].cost_micros, i64(420000))
+    testing.expect(t, r.usage_cost_reported)
+    for cost in ([]string{`{"amount":1,"currency":"EUR"}`, `{"amount":-1,"currency":"USD"}`, `{"amount":"1","currency":"USD"}`, `{"currency":"USD"}`, `null`}) {
+        r2 := ACP_Runtime{session = "s", provider = "claude"}
+        got = usage_test_samples(&r2, acp_driver_acp_usage, "session/update", strings.concatenate({`{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":1,"cost":`, cost, `}}`}, context.temp_allocator))
+        testing.expectf(t, len(got) == 1 && got[0].kind == .Occupancy && !r2.usage_cost_reported, "%s ignored", cost)
+    }
+
+    out := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    usage := acp_event_object(`{"stopReason":"end_turn","usage":{"totalTokens":3000,"inputTokens":2500,"outputTokens":500,"thoughtTokens":40,"cachedReadTokens":2000,"cachedWriteTokens":100}}`)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("7"), usage, &out)
+    if !testing.expect_value(t, len(out), 1) do return
+    testing.expect_value(t, out[0].kind, contracts.Usage_Sample_Kind.Request)
+    testing.expect_value(t, out[0].key, "s:msg_1:7")
+    testing.expect_value(t, out[0].channels, contracts.Usage_Channels{input_uncached = 400, cache_read = 2000, cache_write = 100, output = 500, reasoning = 40})
+    // The session reports its own cost: a zero reported delta keeps the estimate out.
+    testing.expect(t, out[0].cost_kind == .Delta && out[0].cost_micros == 0)
+    // Without a reported cost the prompt is estimated; a response without usage adds nothing.
+    clear(&out)
+    r.usage_cost_reported = false
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("8"), usage, &out)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("9"), acp_event_object(`{"stopReason":"end_turn"}`), &out)
+    testing.expect(t, len(out) == 1 && out[0].cost_kind == .None)
+    // Antigravity stays context-only: no cost, no prompt samples.
+    ag := ACP_Runtime{session = "s", provider = "antigravity"}
+    clear(&out)
+    acp_driver_acp_prompt_usage(&ag, ACP_RPC_ID("1"), usage, &out)
+    testing.expect_value(t, len(out), 0)
+    got = usage_test_samples(&ag, acp_driver_acp_usage, "session/update", `{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":5,"cost":{"amount":0.1,"currency":"USD"}}}`)
+    testing.expect(t, len(got) == 1 && got[0].kind == .Occupancy && !ag.usage_cost_reported)
+}
+
+// The instance's usage ledger (T3's Bridge_Ext_Token_Usage.ledger), copied
+// out without its maps.
+Usage_Test_Ledger :: struct {
+    totals: contracts.Usage_Channels,
+    requests, cost_micros, cost_reported_micros, cost_estimate_micros: i64,
+    source: Usage_Cost_Source,
+}
+usage_test_ledger :: proc(instance: string) -> (l: Usage_Test_Ledger) {
+    sync.mutex_lock(&bridge_ext_mutex); defer sync.mutex_unlock(&bridge_ext_mutex)
+    for &e in bridge_ext_states {
+        if e.agent_instance_id != instance do continue
+        u := &e.token_usage.ledger
+        return {u.totals, u.requests, u.cost_micros, u.cost_reported_micros, u.cost_estimate_micros, usage_ledger_cost_source(u)}
+    }
+    return
+}
+// codex_test_open on an instance of the caller's own.
+usage_test_codex_open :: proc(f: ^T4_Runtime_Test, instance: string) {
+    t4_runtime_open(f, instance, "/unused/bootstrap")
+    acp_rpc_close(f.r.client); acp_test_delete(&f.f); f.f = {}
+    f.r.descriptor.protocol = .Codex_App_Server
+    f.r.descriptor.permission_policy = .Once_Only
+    f.r.descriptor.permission_category = ""
+    f.r.driver = &acp_protocol_codex_driver
+    acp_runtime_replace(&f.r.mode, "ask")
+    codex_test_connect(f)
+}
+usage_test_codex_update :: proc(t: ^testing.T, f: ^T4_Runtime_Test, seq: u64, thread, total, last: string) {
+    codex_test_frame(t, f, seq, strings.concatenate({`{"method":"thread/tokenUsage/updated","params":{"threadId":"`, thread,
+        `","turnId":"t","tokenUsage":{"total":`, total, `,"last":`, last, `,"modelContextWindow":258400}}}`}, context.temp_allocator))
+}
+
+// REQ-USE-5 through the runtime: thread totals count as total - baseline; a
+// counter that goes backwards counts `last`; after thread/resume
+// (acp_runtime_usage_resume) the first total only sets the baseline.
+@(test)
+acp_codex_usage_counts_thread_deltas_resume_and_backwards :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    old := bridge_local_token_records; bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, allocator = runtime.heap_allocator())
+    defer { delete(bridge_local_token_records); bridge_local_token_records = old }
+    saved_dir, scratch := usage_test_scratch_begin("acp-codex"); defer usage_test_scratch_end(saved_dir, scratch)
+    // Its own instance: the ledger is per instance and outlives a test.
+    instance := "inst_acp_usage_codex"
+    f: T4_Runtime_Test; usage_test_codex_open(&f, instance)
+    defer { usage_test_close(&f, instance); bridge_permission_test_reset(instance) }
+    codex_test_active(&f)
+    acp_runtime_replace(&f.r.session, "t4-usage-thread-a")
+    before := usage_test_ledger(f.r.instance)
+    delta :: proc(a, b: Usage_Test_Ledger) -> contracts.Usage_Channels {
+        x, y := a.totals, b.totals
+        return {y.input_uncached - x.input_uncached, y.cache_read - x.cache_read, y.cache_write - x.cache_write,
+            y.cache_write_1h - x.cache_write_1h, y.output - x.output, y.reasoning - x.reasoning}
+    }
+
+    usage_test_codex_update(t, &f, 1, "t4-usage-thread-a",
+        `{"totalTokens":11000,"inputTokens":10000,"cachedInputTokens":4000,"outputTokens":1000,"reasoningOutputTokens":200}`,
+        `{"totalTokens":11000,"inputTokens":10000,"cachedInputTokens":4000,"outputTokens":1000,"reasoningOutputTokens":200}`)
+    testing.expect_value(t, delta(before, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{input_uncached = 6000, cache_read = 4000, output = 1000, reasoning = 200})
+    // The next total counts only its growth.
+    usage_test_codex_update(t, &f, 2, "t4-usage-thread-a",
+        `{"totalTokens":23000,"inputTokens":21000,"cachedInputTokens":12000,"outputTokens":2000,"reasoningOutputTokens":300}`,
+        `{"totalTokens":12000,"inputTokens":11000,"cachedInputTokens":8000,"outputTokens":1000,"reasoningOutputTokens":100}`)
+    testing.expect_value(t, delta(before, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{input_uncached = 9000, cache_read = 12000, output = 2000, reasoning = 300})
+    // A total that went backwards (the counter restarted) counts the newest request alone.
+    usage_test_codex_update(t, &f, 3, "t4-usage-thread-a",
+        `{"totalTokens":5000,"inputTokens":4500,"cachedInputTokens":1000,"outputTokens":500,"reasoningOutputTokens":0}`,
+        `{"totalTokens":5000,"inputTokens":4500,"cachedInputTokens":1000,"outputTokens":500,"reasoningOutputTokens":0}`)
+    testing.expect_value(t, delta(before, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{input_uncached = 12500, cache_read = 13000, output = 2500, reasoning = 300})
+    // Replayed history is never counted.
+    cmd := ACP_RPC_Command{kind = .Runtime, a = "on", runtime_work = usage_test_replay, runtime_data = &f}
+    acp_rpc_call(f.r.client, &cmd)
+    usage_test_codex_update(t, &f, 4, "t4-usage-thread-a", `{"inputTokens":90000,"outputTokens":9000}`, `{"totalTokens":1,"inputTokens":1,"outputTokens":0}`)
+    cmd = {kind = .Runtime, a = "off", runtime_work = usage_test_replay, runtime_data = &f}
+    acp_rpc_call(f.r.client, &cmd)
+    mid := usage_test_ledger(f.r.instance)
+    testing.expect_value(t, delta(before, mid), contracts.Usage_Channels{input_uncached = 12500, cache_read = 13000, output = 2500, reasoning = 300})
+
+    // A resumed thread the ledger never followed: its first total (the
+    // thread's earlier usage) only sets the baseline; then deltas count.
+    acp_runtime_replace(&f.r.session, "t4-usage-thread-b")
+    acp_runtime_usage_resume(f.r)
+    usage_test_codex_update(t, &f, 5, "t4-usage-thread-b",
+        `{"totalTokens":500000,"inputTokens":480000,"cachedInputTokens":300000,"outputTokens":20000,"reasoningOutputTokens":5000}`,
+        `{"totalTokens":40000,"inputTokens":39000,"cachedInputTokens":30000,"outputTokens":1000,"reasoningOutputTokens":0}`)
+    testing.expect_value(t, delta(mid, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{})
+    usage_test_codex_update(t, &f, 6, "t4-usage-thread-b",
+        `{"totalTokens":541000,"inputTokens":520000,"cachedInputTokens":330000,"outputTokens":21000,"reasoningOutputTokens":5000}`,
+        `{"totalTokens":41000,"inputTokens":40000,"cachedInputTokens":30000,"outputTokens":1000,"reasoningOutputTokens":0}`)
+    testing.expect_value(t, delta(mid, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{input_uncached = 10000, cache_read = 30000, output = 1000})
+    // Resuming a thread the ledger already follows (an in-process reconnect)
+    // keeps counting deltas against the known baseline.
+    acp_runtime_usage_resume(f.r)
+    usage_test_codex_update(t, &f, 7, "t4-usage-thread-b",
+        `{"totalTokens":543000,"inputTokens":521000,"cachedInputTokens":330000,"outputTokens":22000,"reasoningOutputTokens":5000}`,
+        `{"totalTokens":2000,"inputTokens":1000,"cachedInputTokens":0,"outputTokens":1000,"reasoningOutputTokens":0}`)
+    testing.expect_value(t, delta(mid, usage_test_ledger(f.r.instance)), contracts.Usage_Channels{input_uncached = 11000, cache_read = 30000, output = 2000})
+    // The runtime usage read carries the consumption next to the context.
+    u, ok := bridge_ext_usage_snapshot(f.r.instance)
+    testing.expect(t, ok && u.has_consumption && u.consumption == usage_test_ledger(f.r.instance).totals && u.context_tokens == 2000)
+}
+
+// REQ-USE-6 through the runtime: usage_update's cumulative USD cost counts by
+// its growth and wins over the estimate of the prompt usage that follows; a
+// repeated cost adds nothing.
+@(test)
+acp_usage_reported_cost_counts_deltas_and_wins :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    old := bridge_local_token_records; bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, allocator = runtime.heap_allocator())
+    defer { delete(bridge_local_token_records); bridge_local_token_records = old }
+    saved_dir, scratch := usage_test_scratch_begin("acp-cost"); defer usage_test_scratch_end(saved_dir, scratch)
+    instance := "inst_acp_usage_cost"
+    f: T4_Runtime_Test; usage_test_open(&f, instance); defer usage_test_close(&f, instance)
+    sync.mutex_lock(&bridge_runtime_mutex)
+    for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance do inst.runtime_transport = acp_agent_runtime.transport
+    sync.mutex_unlock(&bridge_runtime_mutex)
+    defer bridge_rollover_forget(instance)
+    acp_runtime_replace(&f.r.model, "claude-sonnet-4-5") // a priced model, so an estimate would show
+    codex_test_frame(t, &f, 1, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000,"cost":{"amount":0.42,"currency":"USD"}}}}`)
+    l := usage_test_ledger(instance)
+    testing.expect(t, l.cost_micros == 420000 && l.cost_reported_micros == 420000 && l.source == .Reported && l.requests == 0)
+    testing.expect(t, contracts.usage_channels_is_zero(l.totals), "a cost carries no tokens")
+    codex_test_frame(t, &f, 2, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":54000,"size":200000,"cost":{"amount":0.5,"currency":"USD"}}}}`)
+    codex_test_frame(t, &f, 3, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":54000,"size":200000,"cost":{"amount":0.5,"currency":"USD"}}}}`)
+    codex_test_frame(t, &f, 4, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":54000,"size":200000,"cost":{"amount":9,"currency":"EUR"}}}}`)
+    testing.expect_value(t, usage_test_ledger(instance).cost_micros, i64(500000))
+    // The prompt's own usage counts its tokens once; its estimate stays out
+    // of the effective cost because the session reports cost.
+    f.r.initialized = true; f.r.d.ready = true; acp_runtime_replace(&f.r.d.phase, "ready")
+    testing.expect(t, t4_runtime_call(&f, "compact"))
+    t4_runtime_reply(t, &f, 0, `{"stopReason":"end_turn","usage":{"totalTokens":3000,"inputTokens":2500,"outputTokens":500,"cachedReadTokens":2000,"cachedWriteTokens":100}}`, 5)
+    l = usage_test_ledger(instance)
+    testing.expect_value(t, l.totals, contracts.Usage_Channels{input_uncached = 400, cache_read = 2000, cache_write = 100, output = 500})
+    testing.expect_value(t, l.requests, i64(1))
+    testing.expect_value(t, l.cost_micros, i64(500000))
+    testing.expect(t, l.cost_estimate_micros > 0, "the prompt was priced, but its estimate does not count")
+    testing.expect_value(t, l.source, Usage_Cost_Source.Reported)
 }
 
 // R7: Claude ACP compacts natively with a /compact prompt turn
