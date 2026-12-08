@@ -20,8 +20,9 @@ package main
 //
 // Opt-out: queueing and shipping follow the account's Bridge telemetry switch
 // (bridge_heartbeat_stats_enabled: on only when bridge_ready carries both
-// bridge_telemetry_v1 and heartbeat_stats, or set_telemetry turns it on). While it is off blog() queues nothing and pending entries are discarded; the
-// stderr line is always printed. docs/telemetry.md.
+// bridge_telemetry_v1 and heartbeat_stats, or set_telemetry turns it on).
+// While it is off blog() queues nothing and pending entries are discarded;
+// the stderr line is always printed. docs/telemetry.md.
 
 import "core:fmt"
 import "core:strconv"
