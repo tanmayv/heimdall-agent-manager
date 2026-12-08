@@ -203,20 +203,19 @@ test_unchanged_heartbeat_metadata_publishes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.bus.event_seq, settled + 1)
 }
 
-// Label, token rotation, telemetry and enrollment edits that land between a runtime
+// Label, token rotation and enrollment edits that land between a runtime
 // write's read and its write survive it. Each of these was reverted by the full-row save.
 @(test)
 test_runtime_writes_preserve_concurrent_bridge_edits :: proc(t: ^testing.T) {
 	f := live_fixture_open(t)
 	defer live_fixture_close(f)
 
-	EDIT :: "label = 'renamed-by-user', label_is_user_customized = '1', bridge_token_hash = 'rotated-hash', telemetry_enabled = 'disabled', enrollment_pending_until = ''"
+	EDIT :: "label = 'renamed-by-user', label_is_user_customized = '1', bridge_token_hash = 'rotated-hash', enrollment_pending_until = ''"
 	check :: proc(t: ^testing.T, f: ^Live_Fixture, step: string) {
 		row := live_row(t, f)
 		defer domain.bridge_destroy(&row)
 		testing.expectf(t, row.label == "renamed-by-user" && row.label_is_user_customized, "%s: label kept, got %q", step, row.label)
 		testing.expectf(t, row.bridge_token_hash == "rotated-hash", "%s: rotated token hash kept, got %q", step, row.bridge_token_hash)
-		testing.expectf(t, row.telemetry_enabled == "disabled", "%s: telemetry toggle kept, got %q", step, row.telemetry_enabled)
 	}
 
 	live_race(f, EDIT)
@@ -224,8 +223,8 @@ test_runtime_writes_preserve_concurrent_bridge_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.code, domain.Error_Code.None)
 	check(t, f, "liveness")
 
-	// Vault flip racing token rotation + telemetry toggle: both survive, flip lands.
-	live_race(f, "bridge_token_hash = 'rotated-again', telemetry_enabled = 'enabled'")
+	// Vault flip racing token rotation: the rotation survives, the flip lands.
+	live_race(f, "bridge_token_hash = 'rotated-again'")
 	vrow, vchanged, _ := bridge_service.update_vault_status(&f.br_svc, f.bridge_id, "locked")
 	domain.bridge_destroy(&vrow)
 	testing.expect(t, vchanged, "vault flip applied")
@@ -234,7 +233,6 @@ test_runtime_writes_preserve_concurrent_bridge_edits :: proc(t: ^testing.T) {
 		defer domain.bridge_destroy(&row)
 		testing.expect_value(t, row.vault_status, "locked")
 		testing.expect_value(t, row.bridge_token_hash, "rotated-again")
-		testing.expect_value(t, row.telemetry_enabled, "enabled")
 		testing.expect_value(t, row.label, "renamed-by-user")
 	}
 

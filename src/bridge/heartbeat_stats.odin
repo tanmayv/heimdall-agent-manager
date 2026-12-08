@@ -13,7 +13,7 @@ import contracts "odin_test:contracts"
 //   {"rss":N,"pty_host_rss":N,"cpu_s":F,"host_mem_total":N,"host_mem_avail":N,
 //    "load1":F,"disk_free":N,"instances":[{"provider":"claude","rss":N,"cpu_s":F}]}
 //
-// Governed by the hub's telemetry_enabled switch: bridge_ready carries
+// Governed by the owner's account-wide Bridge telemetry switch: bridge_ready carries
 // heartbeat_stats:false for a bridge whose owner opted out, and set_telemetry
 // toggles it at runtime. Before permission is negotiated the default is off.
 

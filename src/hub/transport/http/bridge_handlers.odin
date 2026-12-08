@@ -194,20 +194,20 @@ rename_bridge_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth_ctx, ok, auth_resp := require_auth(h.auth, req)
 	if !ok do return auth_resp
 	bridge_id := suffix_after(req.path, "/api/v1/bridges/")
-	has_label := json_key_present(req.body, "label")
-	has_telemetry := json_key_present(req.body, "telemetry_enabled")
-	if !has_label && !has_telemetry {
+	// Bridge telemetry is one per-account switch (PUT /api/v1/me/telemetry-default);
+	// reject the removed per-bridge override rather than silently ignore it.
+	if json_key_present(req.body, "telemetry_enabled") {
+		return respond_error(domain.domain_error(.Validation_Failed, "telemetry_enabled is no longer a bridge setting; use PUT /api/v1/me/telemetry-default"), req.request_id)
+	}
+	if !json_key_present(req.body, "label") {
 		return respond_error(domain.domain_error(.Validation_Failed, "no supported fields to update"), req.request_id)
 	}
-	label := json_string(req.body, "label") if has_label else ""
-	defer if has_label do delete(label)
-	telemetry_enabled := json_string(req.body, "telemetry_enabled") if has_telemetry else ""
-	defer if has_telemetry do delete(telemetry_enabled)
+	label := json_string(req.body, "label")
+	defer delete(label)
 
-	bridge, patch_ok, err := bridge_service.patch_bridge(h.bridges, auth_ctx, bridge_id, label, has_label, telemetry_enabled, has_telemetry)
+	bridge, patch_ok, err := bridge_service.rename_bridge(h.bridges, auth_ctx, bridge_id, label)
 	if !patch_ok do return respond_error(err, req.request_id)
 	publish_bridge_changed(h.event_bus, bridge, "updated")
-	if has_telemetry do bridge_telemetry_apply_preference(h, bridge.bridge_id, bridge_telemetry_effective(h, bridge))
 	b := strings.builder_make()
 	write_bridge_json(&b, bridge, h.agents, h.bridges.catalog)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
@@ -3531,7 +3531,6 @@ write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent
 	strings.write_string(b, "\",\"update_warning\":\""); write_handler_json_string(b, update_info.warning)
 	strings.write_string(b, "\",\"update_fallback_reason\":\""); write_handler_json_string(b, update_info.fallback_reason)
 	strings.write_string(b, "\",\"latest_commit_sha\":\""); write_handler_json_string(b, update_info.latest_commit_sha)
-	strings.write_string(b, "\",\"telemetry_enabled\":\""); write_handler_json_string(b, br.telemetry_enabled if br.telemetry_enabled != "" else "inherit")
 	// REQ-BVS-2: emitted VERBATIM, with no default substitution. A bridge that has
 	// never reported yields "", and the key is always present, so the UI can tell
 	// "not reported" apart from a real state instead of being told "unlocked".

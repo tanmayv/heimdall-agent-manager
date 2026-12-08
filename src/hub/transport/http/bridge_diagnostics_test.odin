@@ -425,13 +425,21 @@ test_diagnostics_ws_arm_and_ready_flag :: proc(t: ^testing.T) {
 	_, gen, ok := project_service.bridge_runtime_registry_accept_live(&reg, bid, false, "", "usr_diag")
 	testing.expect(t, ok, "admitted")
 	h := Bridge_Handlers{bridge_runtime_registry = &reg}
+	// The reader thread passes its live connection; the diagnostics arm gates on it.
+	conn := project_service.bridge_runtime_connection_acquire(&reg, bid, gen)
+	if !testing.expect(t, conn != nil, "live connection") do return
+	defer project_service.bridge_runtime_connection_release(&reg, conn)
 	testing.expect(t, !project_service.bridge_diagnostics_owns_generation(bid, gen), "legacy heartbeat diagnostics still ingested before any snapshot")
+	// A connection starts with telemetry off until hello reads the owner's switch.
+	testing.expect(t, bridge_ws_process_frame(&h, bid, gen, net.TCP_Socket(0), nil, strings.clone(diag_full("pe_ws", 1)), conn), "frame handled, connection kept")
+	testing.expect(t, !project_service.bridge_diagnostics_owns_generation(bid, gen), "diagnostics dropped before the switch is read")
+	project_service.bridge_runtime_registry_set_telemetry_enabled(&reg, bid, true)
 	frame := strings.clone(diag_full("pe_ws", 1))
-	testing.expect(t, bridge_ws_process_frame(&h, bid, gen, net.TCP_Socket(0), nil, frame), "frame handled, connection kept")
+	testing.expect(t, bridge_ws_process_frame(&h, bid, gen, net.TCP_Socket(0), nil, frame, conn), "frame handled, connection kept")
 	testing.expect_value(t, metrics.counter_value(metrics.with(m.bridge_dispatch, bid, "accepted")), u64(120))
 	testing.expect(t, project_service.bridge_diagnostics_owns_generation(bid, gen), "snapshot now owns this generation's series")
 	// A rejected frame is counted, never fatal.
-	testing.expect(t, bridge_ws_process_frame(&h, bid, gen, net.TCP_Socket(0), nil, strings.clone(`{"type":"bridge_diagnostics","schema":1}`)), "malformed frame does not close")
+	testing.expect(t, bridge_ws_process_frame(&h, bid, gen, net.TCP_Socket(0), nil, strings.clone(`{"type":"bridge_diagnostics","schema":1}`), conn), "malformed frame does not close")
 
 	runtime_ready := bridge_ready_payload(bid, gen, false, "etag", true, BRIDGE_HUB_HEARTBEAT_METADATA_OMISSION, BRIDGE_HUB_DIAGNOSTICS_FRAME_V1)
 	defer delete(runtime_ready)

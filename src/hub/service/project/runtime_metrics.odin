@@ -523,7 +523,7 @@ bridge_diagnostics_forget :: proc(bridge_id: string) {
 //   - same epoch, sample_seq <= last -> Stale (duplicate/reordered), nothing applied;
 //   - same epoch, a cumulative counter lower than last applied -> that family is
 //     rejected (counted), the others apply.
-// stats_enabled=false (owner telemetry "disabled") clears every stats series and
+// stats_enabled=false (owner telemetry switch off) clears every stats series and
 // ignores any stats the frame carries; reliability families apply regardless.
 bridge_diagnostics_commit :: proc(r: ^Bridge_Runtime_Registry, bridge_id: string, generation: int, snap: ^Bridge_Diagnostics_Snapshot, stats_enabled: bool, now_unix_s: i64 = 0) -> Bridge_Diagnostics_Commit_Result {
 	m := &fleet_metrics

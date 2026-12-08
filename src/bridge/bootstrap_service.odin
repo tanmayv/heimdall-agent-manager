@@ -198,7 +198,14 @@ bridge_bootstrap_skill_relative_path :: proc(provider, skill_name: string) -> st
 	if skill_dir == "" do return ""
 	name := bridge_bootstrap_safe_path_part(skill_name)
 	if name == "" do name = "heimdall-ctl-communication"
-	return strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name, "/SKILL.md"})
+	path := strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name, "/SKILL.md"})
+	// skill_dir comes from the provider catalog; a path that leaves the run dir is dropped.
+	if !bridge_bootstrap_relative_path_safe(path) {
+		fmt.eprintfln("bootstrap: refusing unsafe skill path for provider %q", provider)
+		delete(path)
+		return ""
+	}
+	return path
 }
 
 bridge_bootstrap_safe_path_part :: proc(value: string) -> string {
@@ -214,13 +221,8 @@ bridge_bootstrap_safe_path_part :: proc(value: string) -> string {
 }
 
 bridge_bootstrap_write_skill_file :: proc(run_dir, relative_path, content: string) -> bool {
-	if strings.trim_space(relative_path) == "" || strings.trim_space(content) == "" do return false
-	if strings.has_prefix(relative_path, "/") || strings.contains(relative_path, "..") do return false
-	full_path := strings.concatenate({strings.trim_right(run_dir, "/"), "/", relative_path})
-	if slash := strings.last_index_byte(full_path, '/'); slash > 0 {
-		_ = bridge_make_directory_all(full_path[:slash])
-	}
-	return os.write_entire_file(full_path, content) == nil
+	if strings.trim_space(content) == "" do return false
+	return bridge_bootstrap_place_file(run_dir, Bridge_Bootstrap_File{relative_path = relative_path, content = content, mode = 0o644})
 }
 
 bridge_bootstrap_json_string :: proc(b: ^strings.Builder, value: string) {
@@ -928,6 +930,12 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					delete(rel_path)
 					rel_path = strings.clone("MEMORY.md")
 				}
+				if !bridge_bootstrap_relative_path_safe(rel_path) {
+					delete(kind)
+					delete(rel_path)
+					bridge_bootstrap_free_file_set(files)
+					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "unsafe memory file path"}
+				}
 				h := bridge_bootstrap_memory_hash(f_obj)
 				content, found := bootstrap_cache_get(cache, h)
 				delete(h)
@@ -1085,23 +1093,11 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 	bridge_prespawn_clean_slate(clean)
 
 	for f in files {
-		rel := strings.trim_left(f.relative_path, "/")
-		if strings.trim_space(rel) == "" do continue
-		full := strings.concatenate({clean, "/", rel})
-		defer delete(full)
-		// Ensure parent dirs (skills live under nested dirs; ctl shim under agent_runtime.CTL_SHIM_DIR).
-		if slash := strings.last_index_byte(full, '/'); slash > 0 {
-			parent := full[:slash]
-			_ = bridge_make_directory_all(parent)
-		}
-		if bridge_bootstrap_write_file(full, f) != nil {
-			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", rel})}
+		// Refuses paths that leave run_dir; creates parent dirs, chmods the ctl shim.
+		if !bridge_bootstrap_place_file(clean, f) {
+			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", f.relative_path})}
 		}
 		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
-		// Executable bit for the ham-ctl shim (mode 0755): owner rwx.
-		if f.mode == 0o755 {
-			bridge_os_make_owner_executable(full)
-		}
 	}
 	if credential != "" {
 		delivered := make([dynamic]string, context.temp_allocator)
@@ -1380,6 +1376,11 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 			if strings.trim_space(rel_path) == "" {
 				delete(rel_path)
 				rel_path = strings.clone("MEMORY.md")
+			}
+			if !bridge_bootstrap_relative_path_safe(rel_path) {
+				delete(kind)
+				delete(rel_path)
+				return false
 			}
 			h := bridge_bootstrap_memory_hash(f_obj)
 			content := ""

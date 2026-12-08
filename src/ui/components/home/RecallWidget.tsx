@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Link, StatusPill, Text, type Tone } from '@ui';
 import { useGetHomeRecallQuery } from '../../api/endpoints/home';
-import { buildRouteHash } from '../../utils/appLocation';
 import { HomeSelect } from './HomeSelect';
 import { RECALL_DAYS, type RecallBridge, type RecallData, type RecallDay, type RecallPoint, type RecallStatus, type WidgetResource } from './widgetData';
 import { Legend, WidgetHeading, WidgetStat, WidgetState } from './WidgetShared';
@@ -33,9 +32,8 @@ export function updatedLabel(updatedAt: number, now: number): string {
   const hours = Math.floor(minutes / 60);
   return hours < 24 ? `Updated ${hours} h ago` : `Updated ${Math.floor(hours / 24)} d ago`;
 }
-export function recallSettingsHref(bridgeId: string): string {
-  return buildRouteHash('/settings/bridges', `bridge=${encodeURIComponent(bridgeId)}`);
-}
+/** Bridge telemetry is one account switch on Settings → Telemetry. */
+export const TELEMETRY_SETTINGS_HREF = '#/settings/telemetry';
 
 /** p95 (and p50) per window, oldest left. Windows without queries leave a gap. */
 export function RecallSparkline({ series, windowMs, label }: { series: RecallPoint[]; windowMs: number; label: string }) {
@@ -131,7 +129,7 @@ function RecallBody({ bridge, windowMs, now }: { bridge: RecallBridge; windowMs:
   if (!bridge.enabled) return <div className="home-widget-state" data-debug-id="home-recall-opted-out">
     <Text role="title">Telemetry is off for this bridge</Text>
     <Text role="body-sm" tone="muted">Recall health needs opt-in telemetry: counts, timings and sizes only, sent once every 30 minutes. No queries or memory text leave the bridge.</Text>
-    <Link href={recallSettingsHref(bridge.id)} data-debug-id="home-recall-settings-link">Open bridge settings for {bridge.label}</Link>
+    <Link href={TELEMETRY_SETTINGS_HREF} data-debug-id="home-recall-settings-link">Open telemetry settings</Link>
   </div>;
   const latest = bridge.latest;
   if (!latest || bridge.updatedAt === null) return <div className="home-widget-state" data-debug-id="home-recall-waiting">
