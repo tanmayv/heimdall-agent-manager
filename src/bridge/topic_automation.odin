@@ -409,7 +409,7 @@ topic_automation_embed :: proc(env: ^Topic_Automation, inputs: []string, vectors
 	if len(inputs) == 0 || len(inputs) != len(vectors) do return
 	dir := bridge_embedding_dir()
 	cfg,model,_ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
-	if model.id == "" || model.dims <= 0 || cfg.idle_only && !bridge_auto_update_quiet() do return
+	if model.id == "" || model.dims <= 0 || cfg.idle_only && !bridge_embedding_agents_idle() do return
 	if !sync.mutex_try_lock(&bridge_embedding_mu) do return
 	defer sync.mutex_unlock(&bridge_embedding_mu)
 	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)

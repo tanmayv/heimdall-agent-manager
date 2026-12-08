@@ -231,7 +231,7 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 	if admission.epoch == 0 do return "", false
 	dir := bridge_embedding_dir()
 	cfg, m, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
-	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_auto_update_quiet()) do return "", false
+	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_embedding_agents_idle()) do return "", false
 	backend := bridge_embedding_backend_path(dir)
 	if backend == "" do return "", false
 	// A live worker already owns a hash-verified, sealed snapshot of these
@@ -253,7 +253,7 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 		info, err := os.stat(weights, context.temp_allocator)
 		if err != nil || info.type != .Regular || info.size != m.bytes do return "", false
 	}
-	if cfg.idle_only && !bridge_auto_update_quiet() do return "", false
+	if cfg.idle_only && !bridge_embedding_agents_idle() do return "", false
 	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	if cfg != bridge_embedding_config(dir) do return "", false
@@ -296,7 +296,7 @@ bridge_embedding_status :: proc(dir: string, cfg: contracts.Bridge_Embedding_Con
 	if cfg.tier == "none" do return "disabled"
 	if bridge_embedding_backend_path(dir) == "" do return "unsupported"
 	if bridge_vault_status() != .Unlocked do return "locked"
-	if cfg.idle_only && !bridge_auto_update_quiet() do return "busy"
+	if !bridge_recall_embed_allowed(cfg) do return "busy"
 	if !sync.mutex_try_lock(&bridge_embedding_mu) do return "busy"
 	defer sync.mutex_unlock(&bridge_embedding_mu)
 	return bridge_embedding_cached_status(&bridge_embedding_runtime, dir, cfg.model)
@@ -385,13 +385,15 @@ bridge_hint_query_vector :: proc(state: ^Task_Chain_Search_State, query: string,
 }
 
 // Never query the PTY host or wait for a launch/refresh from the hint budget.
-// A missing or stale quiet sample leaves the optional semantic arm cold.
+// A missing or stale idle sample (embedding_idle.odin) leaves the optional
+// semantic arm cold.
 bridge_hint_idle_embedding_ready :: proc(deadline: time.Tick) -> bool {
+	if recall_delivery_deadline_passed(deadline) || !bridge_embedding_idle_recent() do return false
 	mu := &bridge_auto_update_mutex
-	if recall_delivery_deadline_passed(deadline) || !sync.mutex_try_lock(mu) do return false
-	defer sync.mutex_unlock(mu)
-	until := bridge_auto_update_quiet_until
-	if until._nsec == 0 || recall_delivery_deadline_passed(until) || bridge_auto_update_launches > 0 do return false
+	if !sync.mutex_try_lock(mu) do return false
+	preparing := bridge_auto_update_launches
+	sync.mutex_unlock(mu)
+	if preparing > 0 do return false
 	if !sync.mutex_try_lock(&bridge_runtime_mutex) do return false
 	defer sync.mutex_unlock(&bridge_runtime_mutex)
 	if len(bridge_runtime_launches) != 0 do return false

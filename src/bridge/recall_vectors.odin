@@ -125,7 +125,8 @@ recall_index_set_model :: proc(index: ^Task_Chain_Search_Index, fingerprint: str
 	if !task_chain_search_exec(index, "DELETE FROM recall_vectors") do return false
 	index.vector_fingerprint = fingerprint
 	index.vector_revision += 1
-	index.vector_pending = fingerprint != ""
+	index.vector_pending = false
+	recall_index_set_vector_pending(index, fingerprint != "")
 	index.vector_ready = false
 	return true
 }
@@ -189,7 +190,7 @@ bridge_recall_embed_step :: proc(cfg: contracts.Bridge_Embedding_Config, model: 
 	}
 	snapshot := agent_search_snapshot(state)
 	got_batch := recall_index_next_batch(&state.index, &batch, recall_model_batch_rows(model))
-	state.index.vector_pending = !got_batch || batch.count > 0
+	recall_index_set_vector_pending(&state.index, !got_batch || batch.count > 0)
 	if !state.index.vector_pending do state.index.vector_ready = true
 	sync.rw_mutex_unlock(&state.mutex)
 	if !got_batch || batch.count == 0 do return .Stop
@@ -214,9 +215,10 @@ bridge_recall_embedding_worker :: proc() {
 	}
 }
 
-// Downloads and verifies the selected model's public weights once per process
-// when no vector batch will. Never waits: a running query or batch owns the
-// runtime, and an earlier failure keeps its one-minute retry delay (prepare).
+// Downloads and verifies the selected model's public weights once per process.
+// Never waits: a running query or batch owns the runtime, and an earlier
+// failure keeps its one-minute retry delay (prepare). idle_only never gates
+// this: the weights are a small public file, only vector building waits.
 bridge_embedding_provision_idle :: proc(rt: ^Bridge_Embedding_Runtime, mu: ^sync.Mutex, dir: string,
 	model: contracts.Bridge_Embedding_Model, prepare := bridge_embedding_prepare) -> (attempted: bool) {
 	if model.id == "" || sync.atomic_load(&bridge_embedding_vault_gate.foreground) != 0 || !sync.mutex_try_lock(mu) do return false
@@ -226,31 +228,55 @@ bridge_embedding_provision_idle :: proc(rt: ^Bridge_Embedding_Runtime, mu: ^sync
 	return true
 }
 
+// The pending pass may run now: idle_only off, no agent running, vectors
+// pending for 24 h, or Build now (embedding_idle.odin).
+bridge_recall_embed_allowed :: proc(cfg: contracts.Bridge_Embedding_Config) -> bool {
+	if !cfg.idle_only do return true
+	state := &bridge_task_chain_search_state
+	sync.rw_mutex_shared_lock(&state.mutex)
+	since := state.index.vector_pending_since
+	sync.rw_mutex_shared_unlock(&state.mutex)
+	return bridge_embedding_may_build(cfg, since)
+}
+
+// One worker tick's gate. The public weights are provisioned first, whatever
+// idle_only says: Settings must never show a download that is only waiting
+// for agents to finish. Only the vector pass waits (allowed).
+bridge_recall_embed_admit :: proc(dir: string, cfg: contracts.Bridge_Embedding_Config, model: contracts.Bridge_Embedding_Model,
+	provision: proc(string, contracts.Bridge_Embedding_Model),
+	admitted: proc(contracts.Bridge_Embedding_Model) -> bool,
+	allowed: proc(contracts.Bridge_Embedding_Config) -> bool) -> bool {
+	if model.id == "" do return false
+	provision(dir, model)
+	return admitted(model) && allowed(cfg)
+}
+
 bridge_recall_embed_run :: proc() {
 	dir := bridge_embedding_dir()
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
 	cfg.tier, cfg.model = model.tier, model.id
-	state := &bridge_task_chain_search_state
-	sync.rw_mutex_lock(&state.mutex)
-	open := !state.vault_locked && state.index.db != nil
-	admitted := open && recall_index_set_model(&state.index, model.sha256) && state.index.vector_pending
-	sync.rw_mutex_unlock(&state.mutex)
-	if model.id == "" || (cfg.idle_only && !bridge_auto_update_quiet()) do return
-	if open && !admitted {
-		// Nothing to embed (an empty or fully cached index) never asks for a
-		// worker, so the weights would wait for the first query and Settings
-		// would show Downloading until then. Provision them now.
-		_ = bridge_embedding_provision_idle(&bridge_embedding_runtime, &bridge_embedding_mu, bridge_embedding_dir(), model)
+	admitted :: proc(model: contracts.Bridge_Embedding_Model) -> bool {
+		state := &bridge_task_chain_search_state
+		sync.rw_mutex_lock(&state.mutex)
+		defer sync.rw_mutex_unlock(&state.mutex)
+		return !state.vault_locked && state.index.db != nil &&
+			recall_index_set_model(&state.index, model.sha256) && state.index.vector_pending
+	}
+	provision :: proc(dir: string, model: contracts.Bridge_Embedding_Model) {
+		_ = bridge_embedding_provision_idle(&bridge_embedding_runtime, &bridge_embedding_mu, dir, model)
+	}
+	if !bridge_recall_embed_admit(dir, cfg, model, provision, admitted, bridge_recall_embed_allowed) {
+		// Keep the recall-hint idle sample fresh while no pass needs it.
+		if cfg.idle_only && model.id != "" do _ = bridge_embedding_agents_idle()
 		return
 	}
-	if !admitted do return
 
 	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
 	if admission.epoch == 0 do return
 	weights, backend: string
 	defer delete(weights)
 	defer delete(backend)
-	for !sync.atomic_load(&bridge_hub_traffic_stopped) && (!cfg.idle_only || bridge_auto_update_quiet()) {
+	for !sync.atomic_load(&bridge_hub_traffic_stopped) && bridge_recall_embed_allowed(cfg) {
 		outcome := bridge_recall_embed_step(cfg, model, backend, weights, admission)
 		mem.free_all(context.temp_allocator)
 		switch outcome {

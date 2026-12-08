@@ -172,7 +172,7 @@ recall_feed_apply_page :: proc(index: ^Task_Chain_Search_Index, page: contracts.
 	committed = task_chain_search_exec(index, "COMMIT;")
 	if !committed do return false
 	index.recall_revision = page.next_revision
-	if index.vector_fingerprint != "" do index.vector_pending = true
+	if index.vector_fingerprint != "" do recall_index_set_vector_pending(index, true)
 	index.recall_ready = true
 	return true
 }

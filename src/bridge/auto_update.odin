@@ -196,6 +196,26 @@ bridge_auto_update_launch_leave :: proc() {
 	sync.mutex_unlock(&bridge_auto_update_mutex)
 }
 
+// Recorded agent launches that are still live. A record whose instance is
+// already stopped/failed is a dead agent's leftover (T16d) and is skipped.
+// The ids are borrowed from the launch registry: use them before it changes.
+bridge_runtime_live_launch_ids :: proc(allocator := context.temp_allocator) -> []string {
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	live_ids := make([dynamic]string, allocator)
+	for launch in bridge_runtime_launches {
+		dead := false
+		for inst in bridge_runtime_instances {
+			if inst.agent_instance_id == launch.agent_instance_id {
+				dead = inst.runtime_status == "stopped" || inst.runtime_status == "failed"
+				break
+			}
+		}
+		if !dead do append(&live_ids, launch.agent_instance_id)
+	}
+	return live_ids[:]
+}
+
 bridge_auto_update_quiet :: proc(reserve := false) -> bool {
 	return bridge_auto_update_quiet_with_host(reserve)
 }
@@ -221,21 +241,7 @@ bridge_auto_update_quiet_with_host :: proc(
 		bridge_auto_update_busy = .Launch_Preparing
 		return false
 	}
-	// A record whose instance is already stopped/failed is a dead agent's leftover
-	// (T16d): it must not hold the window. Anything else blocks, named in the log.
-	sync.mutex_lock(&bridge_runtime_mutex)
-	live_ids := make([dynamic]string, context.temp_allocator)
-	for launch in bridge_runtime_launches {
-		dead := false
-		for inst in bridge_runtime_instances {
-			if inst.agent_instance_id == launch.agent_instance_id {
-				dead = inst.runtime_status == "stopped" || inst.runtime_status == "failed"
-				break
-			}
-		}
-		if !dead do append(&live_ids, launch.agent_instance_id)
-	}
-	sync.mutex_unlock(&bridge_runtime_mutex)
+	live_ids := bridge_runtime_live_launch_ids(context.temp_allocator)
 	if len(live_ids) != 0 {
 		bridge_auto_update_busy, bridge_auto_update_busy_count = .Recorded_Launches, len(live_ids)
 		bridge_auto_update_busy_ids = strings.clone(strings.join(live_ids[:], ", ", context.temp_allocator), runtime.heap_allocator())
