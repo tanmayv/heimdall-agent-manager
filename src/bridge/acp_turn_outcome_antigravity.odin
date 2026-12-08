@@ -3,7 +3,6 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
-import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:time"
@@ -36,7 +35,6 @@ AGY_STEP_PLANNER_RESPONSE :: 15
 AGY_STEP_ERROR_MESSAGE :: 17
 // The harness error text leads the payload; a Go stack trace may follow it.
 AGY_MAX_ERROR_PAYLOAD :: 16_384
-AGY_SESSION_ID_MAX :: 128
 
 @(private = "file")
 AGY_SQLITE_OPEN_READONLY :: 0x00000001
@@ -46,13 +44,6 @@ AGY_SQLITE_NULL :: 5
 // Searched in order: agy 1.5.25's own layout first, then t3code's.
 @(private = "file")
 AGY_CONVERSATION_TOPS := [?]string{"antigravity-cli", "antigravity-acp"}
-
-ACP_Agy_Log_Status :: enum u8 {
-	Ok,
-	Absent,     // no log for this session (not an error)
-	Rejected,   // a link, a wrong type or a replaced file: never read
-	Unreadable, // SQLite failed
-}
 
 // Baseline taken before a prompt. root == "": no session log; the stop reason
 // alone decides. Strings are heap-owned (acp_agy_log_baseline_delete).
@@ -84,29 +75,17 @@ acp_agy_turn_begin :: proc(r: ^ACP_Runtime) {
 	t := &r.turn_outcome
 	if !t.home_resolved {
 		t.home_resolved = true
-		acp_runtime_replace(&t.home, acp_agy_runtime_home(r))
+		acp_runtime_replace(&t.home, acp_turn_outcome_runtime_home(r))
 	}
-	status: ACP_Agy_Log_Status
+	status: ACP_Turn_Log_Status
 	t.agy, status = acp_agy_log_begin(t.home, r.session)
-	acp_agy_warn(r, status)
+	acp_turn_log_warn(r, status, .sqlite)
 }
 
 acp_agy_turn_check :: proc(r: ^ACP_Runtime, stop_reason: string) -> (contracts.Acp_Fault_Input, bool) {
 	step, status := acp_agy_log_check(r.turn_outcome.agy)
-	acp_agy_warn(r, status)
+	acp_turn_log_warn(r, status, .sqlite)
 	return acp_agy_turn_fault_input(stop_reason, step, time.now())
-}
-
-// The Antigravity home the instance's agy child uses: its profile's child
-// environment (profile env rows over the bridge env) plus the ACP recipe's
-// fixed pairs, resolved like every other config dir. "" when the profile
-// cannot be read (typed-only).
-acp_agy_runtime_home :: proc(r: ^ACP_Runtime) -> string {
-	pp, perr := profile_lookup(r.provider, r.profile)
-	if perr != .None do return ""
-	env, ok := profile_child_env(&pp)
-	if !ok do return ""
-	return acp_agy_home(&pp, acp_descriptor_child_env(env, r.descriptor, ""))
 }
 
 // acp_agy_home resolves the Antigravity home from a launch environment:
@@ -116,60 +95,23 @@ acp_agy_home :: proc(pp: ^Provider_Profile, env: []string) -> string {
 	return bridge_provider_config_dir(d, pp, env)
 }
 
-// One warning per runtime for a log that exists but cannot be used.
-@(private = "file")
-acp_agy_warn :: proc(r: ^ACP_Runtime, status: ACP_Agy_Log_Status) {
-	if status != .Rejected && status != .Unreadable do return
-	if r.turn_outcome.warned do return
-	r.turn_outcome.warned = true
-	blog_warn(.internal, blog_provider(r.provider), blog_sym(.stage, .sqlite), blog_sym(.reason, .denied if status == .Rejected else .unknown))
-}
-
 // ---- paths --------------------------------------------------------------------
-
-acp_agy_session_id_valid :: proc(id: string) -> bool {
-	if id == "" || len(id) > AGY_SESSION_ID_MAX do return false
-	for i in 0 ..< len(id) {
-		ch := id[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') do return false
-	}
-	return true
-}
-
-// acp_agy_managed_path proves root/segments is at its literal path: every
-// component exists with the expected type (the last a regular file when
-// `file`, else directories) and none is a symlink, and realpath(path) == path.
-// Absent: a component does not exist. path is temp-allocated.
-acp_agy_managed_path :: proc(root: string, segments: []string, file: bool) -> (path: string, status: ACP_Agy_Log_Status) {
-	path = root
-	for seg, i in segments {
-		path = profile_join(path, seg)
-		fi, err := os.lstat(path, context.temp_allocator)
-		if err == .Not_Exist do return path, .Absent
-		if err != nil || fi.type == .Symlink do return path, .Rejected
-		want: os.File_Type = .Regular if file && i == len(segments) - 1 else .Directory
-		if fi.type != want do return path, .Rejected
-	}
-	real, ok := bridge_os_realpath(path, context.temp_allocator)
-	if !ok || real != path do return path, .Rejected
-	return path, .Ok
-}
 
 // acp_agy_log_begin finds this session's log under home and reads its
 // baseline. A log in agy's own layout wins; with no db yet, the first existing
 // conversations directory is kept (the prompt may create the file).
-acp_agy_log_begin :: proc(home, session: string) -> (b: ACP_Agy_Log_Baseline, status: ACP_Agy_Log_Status) {
+acp_agy_log_begin :: proc(home, session: string) -> (b: ACP_Agy_Log_Baseline, status: ACP_Turn_Log_Status) {
 	b.start_idx = -1
-	if home == "" || !acp_agy_session_id_valid(session) do return b, .Absent
+	if home == "" || !acp_turn_log_session_id_valid(session) do return b, .Absent
 	root, rooted := bridge_os_realpath(home, context.temp_allocator)
 	if !rooted do return b, .Absent
 	db_name := strings.concatenate({session, ".db"}, context.temp_allocator)
 	empty_top := ""
 	for top in AGY_CONVERSATION_TOPS {
-		_, dir_status := acp_agy_managed_path(root, {top, "conversations"}, false)
+		_, dir_status := acp_turn_log_managed_path(root, {top, "conversations"}, false)
 		if dir_status == .Absent do continue
 		if dir_status != .Ok do return b, dir_status
-		path, file_status := acp_agy_managed_path(root, {top, "conversations", db_name}, true)
+		path, file_status := acp_turn_log_managed_path(root, {top, "conversations", db_name}, true)
 		switch file_status {
 		case .Absent:
 			if empty_top == "" do empty_top = top
@@ -199,9 +141,9 @@ acp_agy_baseline_set :: proc(b: ^ACP_Agy_Log_Baseline, root, top, db_name: strin
 
 // acp_agy_log_check reads the last step after the baseline, from the same
 // unlinked file (or one the turn created).
-acp_agy_log_check :: proc(b: ACP_Agy_Log_Baseline) -> (step: ACP_Agy_Step, status: ACP_Agy_Log_Status) {
+acp_agy_log_check :: proc(b: ACP_Agy_Log_Baseline) -> (step: ACP_Agy_Step, status: ACP_Turn_Log_Status) {
 	if b.root == "" do return {}, .Absent
-	path, st := acp_agy_managed_path(b.root, {b.top, "conversations", b.db_name}, true)
+	path, st := acp_turn_log_managed_path(b.root, {b.top, "conversations", b.db_name}, true)
 	if st != .Ok do return {}, st
 	if b.has_identity {
 		dev, ino, identified := bridge_os_file_dev_ino(path)
