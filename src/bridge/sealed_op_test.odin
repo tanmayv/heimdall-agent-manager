@@ -210,3 +210,131 @@ test_hub_command_authority_covers_every_command :: proc(t: ^testing.T) {
 		testing.expectf(t, authority == .Sealed, "%q must be sealed", required)
 	}
 }
+
+// ---- fs mutations ---------------------------------------------------------
+
+// sealed_fs_root makes a fresh directory under the shared fs test base (the same
+// global bridge_fs_root value fs_management_test.odin pins) and returns its real path.
+@(private = "file")
+sealed_fs_root :: proc(t: ^testing.T, tag: string) -> string {
+	base := os.get_env_alloc("TMPDIR", context.temp_allocator)
+	if strings.trim_space(base) == "" do base = "/tmp"
+	base = strings.trim_right(base, "/")
+	if resolved, err := os.get_absolute_path(base, context.temp_allocator); err == nil do base = resolved
+	bridge_fs_root = strings.clone(base)
+	root := fmt.tprintf("%s/ham_sealed_fs_%s_%s", base, tag, sealed_test_nonce()[:8])
+	testing.expect(t, os.make_directory_all(root) == nil, "made test root")
+	real := bridge_fs_canonicalize_existing(root)
+	return strings.clone(real, context.temp_allocator)
+}
+
+@(private = "file")
+sealed_fs_run :: proc(t: ^testing.T, type, frame: string) -> string {
+	conn, read_fd, ok := sealed_fake_ws()
+	testing.expect(t, ok, "fake ws connection created")
+	if !ok do return ""
+	defer posix.close(read_fd)
+	defer posix.close(posix.FD(conn.socket))
+	testing.expect(t, bridge_fs_handle_command(&conn, type, frame), "fs command handled")
+	return sealed_read_reply(read_fd)
+}
+
+@(private = "file")
+sealed_fs_touch :: proc(t: ^testing.T, path: string) {
+	testing.expect(t, os.write_entire_file_from_string(path, "x") == nil, "seeded file")
+}
+
+@(test)
+test_sealed_op_fs_mutations_need_a_seal_and_use_its_paths :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	root := sealed_fs_root(t, "mut")
+	defer os.remove_all(root)
+	sealed_fs_touch(t, fmt.tprintf("%s/a.txt", root))
+	sealed_fs_touch(t, fmt.tprintf("%s/victim.txt", root))
+
+	// Unsealed: every mutation is refused and nothing changes.
+	unsealed := []struct{ type, frame: string }{
+		{"fs_delete", fmt.tprintf(`{{"type":"fs_delete","command_id":"%s","root":%q,"path":"victim.txt"}}`, sealed_test_nonce(), root)},
+		{"fs_make_dir", fmt.tprintf(`{{"type":"fs_make_dir","command_id":"%s","root":%q,"path":"newdir"}}`, sealed_test_nonce(), root)},
+		{"fs_create_file", fmt.tprintf(`{{"type":"fs_create_file","command_id":"%s","root":%q,"path":"new.txt"}}`, sealed_test_nonce(), root)},
+		{"fs_move", fmt.tprintf(`{{"type":"fs_move","command_id":"%s","root":%q,"from":"victim.txt","to":"moved.txt"}}`, sealed_test_nonce(), root)},
+		{"fs_write_file", fmt.tprintf(`{{"type":"fs_write_file","command_id":"%s","root":%q,"path":"victim.txt","content":"y"}}`, sealed_test_nonce(), root)},
+		{"fs_batch_write", fmt.tprintf(`{{"type":"fs_batch_write","command_id":"%s","root":%q,"files":[{{"path":"victim.txt","content":"y"}}]}}`, sealed_test_nonce(), root)},
+	}
+	for c in unsealed {
+		reply := sealed_fs_run(t, c.type, c.frame)
+		testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "must be sealed"), "%s unsealed must be refused, got %q", c.type, reply)
+	}
+	testing.expect(t, os.exists(fmt.tprintf("%s/victim.txt", root)), "nothing was deleted or moved")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/newdir", root)) && !os.exists(fmt.tprintf("%s/new.txt", root)), "nothing was created")
+
+	// Sealed: the cleartext path names the victim, the seal names a.txt; a.txt goes.
+	seal := sealed_test_seal(sealed_test_doc("fs_delete", root, `{"path":"a.txt","recursive":false}`))
+	reply := sealed_fs_run(t, "fs_delete", fmt.tprintf(`{{"type":"fs_delete","command_id":"%s","root":%q,"path":"victim.txt","sealed_op":%q}}`, sealed_test_nonce(), root, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":true`), "sealed delete succeeds, got %q", reply)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/a.txt", root)), "the sealed path was deleted")
+	testing.expect(t, os.exists(fmt.tprintf("%s/victim.txt", root)), "the cleartext path was not")
+
+	seal = sealed_test_seal(sealed_test_doc("fs_make_dir", root, `{"path":"newdir"}`))
+	reply = sealed_fs_run(t, "fs_make_dir", fmt.tprintf(`{{"type":"fs_make_dir","command_id":"%s","root":%q,"path":"x","sealed_op":%q}}`, sealed_test_nonce(), root, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":true`) && os.is_dir(fmt.tprintf("%s/newdir", root)), "sealed mkdir succeeds, got %q", reply)
+
+	seal = sealed_test_seal(sealed_test_doc("fs_move", root, `{"from":"victim.txt","to":"moved.txt"}`))
+	reply = sealed_fs_run(t, "fs_move", fmt.tprintf(`{{"type":"fs_move","command_id":"%s","root":%q,"from":"a","to":"b","sealed_op":%q}}`, sealed_test_nonce(), root, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":true`) && os.exists(fmt.tprintf("%s/moved.txt", root)), "sealed move succeeds, got %q", reply)
+
+	// A seal for another root (the Hub swapping the project) is refused.
+	other := sealed_fs_root(t, "other")
+	defer os.remove_all(other)
+	seal = sealed_test_seal(sealed_test_doc("fs_create_file", other, `{"path":"new.txt"}`))
+	reply = sealed_fs_run(t, "fs_create_file", fmt.tprintf(`{{"type":"fs_create_file","command_id":"%s","root":%q,"path":"new.txt","sealed_op":%q}}`, sealed_test_nonce(), root, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "different session"), "a seal for another root is refused, got %q", reply)
+
+	// Batch: the files must be exactly the sealed paths.
+	seal = sealed_test_seal(sealed_test_doc("fs_batch_write", root, `{"paths":["moved.txt"]}`))
+	reply = sealed_fs_run(t, "fs_batch_write", fmt.tprintf(`{{"type":"fs_batch_write","command_id":"%s","root":%q,"files":[{{"path":"victim2.txt","content":"y"}}],"sealed_op":%q}}`, sealed_test_nonce(), root, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "not the ones sealed"), "batch with other paths is refused, got %q", reply)
+}
+
+@(test)
+test_sealed_op_fs_roots_outside_the_allowed_roots_are_refused :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	f := sealed_test_open()
+	defer sealed_test_close(&f)
+	_ = sealed_fs_root(t, "base")
+
+	// A real directory outside fs_root, the run dirs and the extra roots.
+	home := os.get_env_alloc("HOME", context.temp_allocator)
+	outside := fmt.tprintf("%s/.cache/heimdall-tests/sealed_outside_%s", home, sealed_test_nonce()[:8])
+	testing.expect(t, os.make_directory_all(outside) == nil, "made outside dir")
+	defer os.remove_all(outside)
+	outside_real := strings.clone(bridge_fs_canonicalize_existing(outside), context.temp_allocator)
+
+	_, allowed := bridge_fs_effective_root(outside)
+	testing.expect(t, !allowed, "a directory outside every allowed root is not a root")
+	seal := sealed_test_seal(sealed_test_doc("fs_make_dir", outside_real, `{"path":"pwn"}`))
+	reply := sealed_fs_run(t, "fs_make_dir", fmt.tprintf(`{{"type":"fs_make_dir","command_id":"%s","root":%q,"path":"pwn","sealed_op":%q}}`, sealed_test_nonce(), outside, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":false`) && strings.contains(reply, "outside the allowed root"), "even sealed, got %q", reply)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/pwn", outside)), "nothing was created outside")
+
+	// Listed as an extra root, through a symlinked spelling, it is allowed.
+	link := fmt.tprintf("%s/ham_sealed_link_%s", bridge_fs_root, sealed_test_nonce()[:8])
+	testing.expect(t, posix.symlink(strings.clone_to_cstring(outside_real, context.temp_allocator), strings.clone_to_cstring(link, context.temp_allocator)) == .OK, "made symlink")
+	defer os.remove(link)
+	bridge_fs_set_extra_roots({link})
+	defer bridge_fs_set_extra_roots(nil)
+	resolved, ok := bridge_fs_effective_root(outside)
+	testing.expectf(t, ok && resolved == outside_real, "an extra root is allowed under its real path, got %q %v", resolved, ok)
+	if ok && raw_data(resolved) != raw_data(bridge_fs_root) do delete(resolved)
+	seal = sealed_test_seal(sealed_test_doc("fs_make_dir", outside_real, `{"path":"ok"}`))
+	reply = sealed_fs_run(t, "fs_make_dir", fmt.tprintf(`{{"type":"fs_make_dir","command_id":"%s","root":%q,"path":"ok","sealed_op":%q}}`, sealed_test_nonce(), outside, seal))
+	testing.expectf(t, strings.contains(reply, `"ok":true`), "sealed mkdir in an extra root succeeds, got %q", reply)
+
+	// "/" is never an extra root.
+	bridge_fs_set_extra_roots({"/"})
+	testing.expect_value(t, len(bridge_fs_extra_roots), 0)
+}

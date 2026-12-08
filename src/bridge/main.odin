@@ -51,6 +51,7 @@ Bridge_Config :: struct {
 	browser_headed: bool,
 	video_encoder: string, // [bridge].video_encoder (ffmpeg); see browser_record.odin.
 	fs_root: string,
+	fs_extra_roots: []string, // [bridge].fs_extra_roots; see bridge_fs_init
 	fs_read_page_bytes: i64,
 	// BR-2: when true the bridge drives agents through ham-pty-host instead of
 	// tmux. Default false (tmux path) until DEL-1 flips it. Also overridable at
@@ -241,7 +242,7 @@ main :: proc() {
 	// Multi-bridge isolation: bind vault state to the configured hub and refuse a hub
 	// mismatch or a second instance on the same config/scope.
 	if !bridge_bind_runtime_hub(bridge_config, cfg_lib.config_path_from_args(os.args)) do os.exit(1)
-	bridge_fs_init(bridge_config.fs_root, bridge_config.fs_read_page_bytes)
+	bridge_fs_init(bridge_config.fs_root, bridge_config.fs_read_page_bytes, bridge_config.fs_extra_roots)
 	vcs_init()
 	bridge_provider_store_init()
 	bridge_provider_catalog_init()
@@ -629,6 +630,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		// Task System v2: the bridge no longer polls the hub for actionable tasks,
 		// so the [bridge]/[daemon] nudge_* keys are parsed but ignored here.
 		cfg.fs_root = loaded.config.bridge.fs_root
+		cfg.fs_extra_roots = loaded.config.bridge.fs_extra_roots
 		if loaded.config.bridge.fs_read_page_bytes > 0 {
 			cfg.fs_read_page_bytes = i64(loaded.config.bridge.fs_read_page_bytes)
 		}

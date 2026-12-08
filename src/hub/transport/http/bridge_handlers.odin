@@ -314,7 +314,9 @@ bridge_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, bridge_id, command_ty
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
 	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	command_id := fmt.tprintf("cmd_fs_%d", time.to_unix_nanoseconds(time.now()))
-	cmd_body := bridge_fs_command_json(command_type, command_id, path, offset, read_limit)
+	sealed_op := request_sealed_op(req)
+	if !contracts.sealed_op_relayable(sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
+	cmd_body := bridge_fs_command_json(command_type, command_id, path, offset, read_limit, sealed_op)
 	reply, reply_ok, reply_err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = cmd_body}, fs_command_timeout_ms(command_type))
 	if !reply_ok do return "", false, reply_err
 	// The bridge fs_* result IS the payload we return verbatim (already a flat JSON
@@ -324,7 +326,7 @@ bridge_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, bridge_id, command_ty
 
 // offset/read_limit are the fs_read_file byte-range page (0 = omitted, so the
 // bridge starts at byte 0 and uses its default page size); other commands pass 0.
-bridge_fs_command_json :: proc(command_type, command_id, path: string, offset := 0, read_limit := 0) -> string {
+bridge_fs_command_json :: proc(command_type, command_id, path: string, offset := 0, read_limit := 0, sealed_op := "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\""); write_handler_json_string(&b, command_type)
 	strings.write_string(&b, "\",\"command_id\":\""); write_handler_json_string(&b, command_id)
@@ -335,6 +337,9 @@ bridge_fs_command_json :: proc(command_type, command_id, path: string, offset :=
 	}
 	if read_limit > 0 {
 		strings.write_string(&b, ",\"limit\":"); strings.write_int(&b, read_limit)
+	}
+	if sealed_op != "" {
+		strings.write_string(&b, ",\"sealed_op\":\""); write_handler_json_string(&b, sealed_op); strings.write_string(&b, "\"")
 	}
 	strings.write_string(&b, "}")
 	return strings.to_string(b)
@@ -800,6 +805,15 @@ Project_Fs_Command :: struct {
 	send_query: bool,
 	case_sensitive: bool,
 	send_case_sensitive: bool,
+	// The user's device seal of a mutation (contracts.SEALED_OP_FIELD), relayed as-is.
+	sealed_op: string,
+}
+
+// request_sealed_op reads the client's sealed_op: the top-level JSON body member,
+// else the query parameter (DELETE requests carry no body).
+request_sealed_op :: proc(req: Request) -> string {
+	if sealed := jsonx.extract_string(req.body, contracts.SEALED_OP_FIELD, top_level_only = true); sealed != "" do return sealed
+	return query_value(req.query, contracts.SEALED_OP_FIELD)
 }
 
 project_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Fs_Command) -> (string, bool, domain.Domain_Error) {
@@ -815,6 +829,9 @@ project_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Fs_Comm
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
 	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	command_id := fmt.tprintf("cmd_pfs_%d", time.to_unix_nanoseconds(time.now()))
+	cmd := cmd
+	cmd.sealed_op = request_sealed_op(req)
+	if !contracts.sealed_op_relayable(cmd.sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	cmd_body := project_fs_command_json(cmd, command_id, target.root_path)
 	reply, reply_ok, reply_err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = cmd_body}, fs_command_timeout_ms(cmd.command_type))
 	if !reply_ok do return "", false, reply_err
@@ -862,6 +879,9 @@ project_fs_command_json :: proc(cmd: Project_Fs_Command, command_id, root_path: 
 	}
 	if cmd.send_case_sensitive {
 		strings.write_string(&b, ",\"case_sensitive\":"); strings.write_string(&b, "true" if cmd.case_sensitive else "false")
+	}
+	if cmd.sealed_op != "" {
+		strings.write_string(&b, ",\"sealed_op\":\""); write_handler_json_string(&b, cmd.sealed_op); strings.write_string(&b, "\"")
 	}
 	strings.write_string(&b, "}")
 	return strings.to_string(b)
@@ -1009,6 +1029,9 @@ directory_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Fs_Co
 	}
 
 	command_id := fmt.tprintf("cmd_cdfs_%d", time.to_unix_nanoseconds(time.now()))
+	cmd := cmd
+	cmd.sealed_op = request_sealed_op(req)
+	if !contracts.sealed_op_relayable(cmd.sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	cmd_body := project_fs_command_json(cmd, command_id, dir.path)
 	reply, reply_ok, reply_err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = cmd_body}, fs_command_timeout_ms(cmd.command_type))
 	if !reply_ok do return "", false, reply_err
