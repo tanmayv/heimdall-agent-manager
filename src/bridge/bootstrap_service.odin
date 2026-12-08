@@ -732,20 +732,23 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 				if h != "" { if body, ok2 := bootstrap_cache_get(cache, h); ok2 { val = body; has_val = true } }
 				delete(h)
 			}
-			add_var(&names, &values, n, val if has_val else "")
+			opened := bridge_bootstrap_template_variable(n, val if has_val else "")
+			add_var(&names, &values, n, opened)
+			delete(opened)
 			delete(n); if has_val do delete(val)
 		}
 	}
-	decrypted_chain_title := bridge_decrypt_embedded_vault_tokens(d.chain_title)
-	defer delete(decrypted_chain_title)
+	decrypted_chain_title := bridge_bootstrap_header_value(d.chain_title)
 	// Bridge-local header values (the agent-keyed manifest is instance-free, so the
-	// hub does not carry these; BT-1 §2/§5).
-	add_var(&names, &values, "agent_name", d.agent_name)
-	add_var(&names, &values, "instance_id", d.instance_id)
+	// hub does not carry these; BT-1 §2/§5). Each is one plain line (F6).
+	add_var(&names, &values, "agent_name", bridge_bootstrap_header_value(d.agent_name))
+	add_var(&names, &values, "instance_id", bridge_bootstrap_header_value(d.instance_id))
 	add_var(&names, &values, "chain_title", decrypted_chain_title)
-	add_var(&names, &values, "chain_id", d.chain_id)
-	add_var(&names, &values, "coordinator_id", d.coordinator_id)
-	coord_dn := d.coordinator_display_name if strings.trim_space(d.coordinator_display_name) != "" else d.coordinator_id
+	add_var(&names, &values, "chain_id", bridge_bootstrap_header_value(d.chain_id))
+	add_var(&names, &values, "coordinator_id", bridge_bootstrap_header_value(d.coordinator_id))
+	coord_name := bridge_bootstrap_header_value(d.coordinator_display_name)
+	coord_id := bridge_bootstrap_header_value(d.coordinator_id)
+	coord_dn := coord_name if coord_name != "" else coord_id
 	add_var(&names, &values, "coordinator_display_name", coord_dn)
 
 	// Role flags from the descriptor role. Exactly one is true for a chain member;
@@ -763,11 +766,11 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 	coord_line_owned := false
 	if is_coordinator {
 		coordinator_line = "\nCoordinator: you (coordinator)"
-	} else if d.coordinator_id != "" {
-		if strings.trim_space(d.coordinator_display_name) != "" && strings.trim_space(d.coordinator_display_name) != d.coordinator_id {
-			coordinator_line = strings.concatenate({"\nCoordinator: ", d.coordinator_display_name, " (", d.coordinator_id, ")"})
+	} else if coord_id != "" {
+		if coord_name != "" && coord_name != coord_id {
+			coordinator_line = strings.concatenate({"\nCoordinator: ", coord_name, " (", coord_id, ")"})
 		} else {
-			coordinator_line = strings.concatenate({"\nCoordinator: ", d.coordinator_id})
+			coordinator_line = strings.concatenate({"\nCoordinator: ", coord_id})
 		}
 		coord_line_owned = true
 	}
@@ -782,6 +785,31 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 	strings.write_string(&b, substituted)
 	delete(substituted)
 	return strings.to_string(b), true
+}
+
+// F6: AGENTS.md variables. Prose the user writes (persona, instructions,
+// project description and name) is sealed by the UI; with a vault, plain text
+// there is legacy or Hub-written (built-in templates) and is fenced. Short
+// identifying values are folded to one plain line. Caller owns the result.
+BOOTSTRAP_HEADER_VALUE_MAX :: 200
+bridge_bootstrap_template_variable :: proc(name, value: string) -> string {
+	switch name {
+	case "template_persona", "template_instructions", "agent_instructions", "project_description":
+		return bridge_sealed_open(value, .Fence)
+	case "project_name":
+		return bridge_sealed_open(value, .Fence, inline = true)
+	case "project_path", "project_repo", "project_vcs":
+		return strings.clone(bridge_bootstrap_header_value(value))
+	}
+	// Unknown variables keep today's behaviour; the final AGENTS.md pass opens tokens.
+	return strings.clone(value)
+}
+
+// bridge_bootstrap_header_value opens a (possibly sealed) short value and folds it
+// to one plain line. Result is temp-allocated.
+bridge_bootstrap_header_value :: proc(value: string) -> string {
+	opened := bridge_decrypt_embedded_vault_tokens(value, context.temp_allocator, VAULT_LOCKED_MARKER)
+	return bridge_pty_notice_text(opened, BOOTSTRAP_HEADER_VALUE_MAX, context.temp_allocator)
 }
 
 // bridge_bootstrap_eval_role_sections drops or keeps each {{#flag}}..{{/flag}}
