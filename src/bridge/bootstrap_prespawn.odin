@@ -135,8 +135,8 @@ bridge_browser_registration_valid :: proc(id: string) -> bool {
 // running agent's env held the OLD value — and because ctl checks
 // $HEIMDALL_VAULT_KEYRING before asking the bridge, that stale value WON over the
 // correct key and decryption failed silently for the rest of the instance's
-// life. ctl now resolves the key at invocation time from this bridge via
-// agent.vault.get (the bridge holds a per-bridge key in the keyring/Keychain),
+// life. ctl now delegates every key operation to this bridge at invocation time
+// (agent.vault.seal/open/call; the bridge holds the keyring in the keyring/Keychain),
 // so it is always live; $HEIMDALL_VAULT_KEYRING remains only as an explicit override.
 //
 // The caller owns the returned slice and each string.

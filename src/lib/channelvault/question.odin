@@ -16,6 +16,7 @@ QUESTION_PROOF_PURPOSE :: "heimdall-bot-author-question-v1"
 // This author-side operation never accepts a Hub request.
 sign_authored_question :: proc(scope: Reply_Scope, body: string, group: contracts.Multi_Question_Group, kr: ^vault.Vault_Keyring, allocator := context.allocator) -> (string,bool) {
 	if !reply_scope_valid(scope) || kr==nil || !vault.keyring_validate(kr) || vault.keyring_user_id(kr)!=scope.owner_user_id do return "",false
+	if vault.keyring_is_delegated(kr) do return sign_authored_question_delegated(scope,body,group,kr,allocator)
 	vid, epoch, _, parsed := vault.envelope_header(body)
 	if parsed!=.Ok || vid!=kr.vault_id do return "",false
 	key, have := vault.keyring_key_for_epoch(kr,epoch)

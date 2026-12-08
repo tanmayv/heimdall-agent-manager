@@ -2,7 +2,9 @@ package main
 
 import "core:crypto"
 import "core:encoding/json"
+import "core:encoding/base64"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import jsonx "odin_test:lib/jsonx"
@@ -13,11 +15,9 @@ import vault "odin_test:lib/vault"
 // of its own: it uses $HEIMDALL_VAULT_KEYRING when set, otherwise
 // the keyring the local bridge holds.
 //
-// TRUST NOTE: agent.vault.get hands every local agent process the bridge's WHOLE
-// keyring — every epoch it holds, not just the current one. That is the same trust
-// level as before (agents on an unsealed bridge could always read the vault key), now
-// including history: such an agent can read old-epoch content. A revoked device's
-// residual access is bounded by the epoch rotation done on revoke, not by this call.
+// TRUST NOTE: the bridge never hands key material to a local agent. ham-ctl's
+// bridge keyring is DELEGATED: it carries public metadata only, and the bridge
+// performs each seal/open/derivation (see ctl_vault_keyring_from_bridge).
 
 print_vault_help :: proc() {
 	fmt.println("ham-ctl vault — inspect the zero-knowledge vault keyring source")
@@ -60,7 +60,7 @@ ctl_keyring_from_b64 :: proc(b64: string, want_epoch: u32 = 0) -> (kr: vault.Vau
 // ctl_read_vault_keyring resolves the vault keyring from, in order:
 //   1. $HEIMDALL_VAULT_KEYRING (a single-bridge dev override; a bridge never passes
 //      it to the agents it spawns)
-//   2. the local bridge, via agent.vault.get (agent mode only)
+//   2. the local bridge, as a delegated keyring (agent mode only; no key bytes)
 // (Test builds also accept --vault-keyring <base64 HKR2> first; see below.)
 //
 // Source 1 is EXPLICIT: if it is present but invalid it is rejected and
@@ -100,50 +100,170 @@ ctl_read_vault_keyring :: proc(args: []string = nil, allocator := context.alloca
 	return &g_ctl_keyring, true
 }
 
-// ctl_vault_keyring_from_bridge asks the local bridge for the keyring it holds. Any
-// failure (no endpoint, unreachable socket, error envelope, malformed value) is "no
-// keyring". It uses ctl_agent_local_call, which neither prints nor exits.
-ctl_vault_keyring_from_bridge :: proc() -> (kr: vault.Vault_Keyring, ok: bool) {
+// ── Delegated keyring (the local bridge holds the keys) ──────────────────────
+// ham-ctl never receives key material from the bridge. It builds a delegated
+// keyring (vault.keyring_from_oracle) from the public metadata in
+// agent.vault.status, and every key operation goes to the bridge: agent.vault.seal,
+// agent.vault.open and agent.vault.call (agent_vault_oracle.odin on the bridge).
+
+// Ctl_Vault_Transport sends one agent.vault.* request and returns the raw response.
+// Tests replace it; production uses the agent's local bridge endpoint.
+Ctl_Vault_Transport :: #type proc(method, params_json: string) -> (response: string, ok: bool)
+
+@(private = "file", thread_local)
+g_ctl_vault_transport: Ctl_Vault_Transport
+
+@(private = "file", thread_local)
+g_ctl_vault_oracle: vault.Keyring_Oracle
+
+// ctl_vault_set_transport installs a transport (tests); nil restores the default.
+ctl_vault_set_transport :: proc(transport: Ctl_Vault_Transport) {
+	g_ctl_vault_transport = transport
+}
+
+// ctl_vault_bridge_send is the default transport: one request on the agent's local
+// bridge endpoint, never retried (a vault op has no Hub leg to wait for) and never
+// printed, because responses may carry plaintext.
+@(private = "file")
+ctl_vault_bridge_send :: proc(method, params_json: string) -> (string, bool) {
+	if g_ctl_vault_transport != nil do return g_ctl_vault_transport(method, params_json)
 	endpoint, has_endpoint := os.lookup_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
-	if !has_endpoint || strings.trim_space(endpoint) == "" do return {}, false
+	if !has_endpoint || strings.trim_space(endpoint) == "" do return "", false
 	token, has_token := os.lookup_env("HEIMDALL_AGENT_TOKEN", context.temp_allocator)
-	if !has_token || strings.trim_space(token) == "" do return {}, false
-
-	response, call_ok := ctl_agent_local_call(endpoint, token, "agent.vault.get", "{}")
-	if !call_ok do return {}, false
-	defer {
-		crypto.zero_explicit(raw_data(response), len(response))
-		delete(response)
-	}
-	return ctl_vault_keyring_from_response(response)
+	if !has_token || strings.trim_space(token) == "" do return "", false
+	return ctl_agent_local_send(endpoint, ctl_agent_jsonl_request(token, method, params_json))
 }
 
-// ctl_vault_keyring_from_response validates an agent.vault.get response:
-// {"keyring_b64":"<base64 HKR2>","current_epoch":N}. The keyring must decode
-// strictly, parse, and its current epoch must equal current_epoch.
-// Ctl_Vault_Get_Data is the agent.vault.get answer (bare or under "data").
-Ctl_Vault_Get_Data :: struct {
-	keyring_b64:   string,
-	current_epoch: Maybe(i64),
+// Ctl_Vault_Reply is a local bridge reply: data on success, error.code otherwise.
+@(private = "file")
+Ctl_Vault_Reply :: struct($T: typeid) {
+	ok:    bool,
+	data:  T,
+	error: struct {
+		code: string,
+	},
 }
 
-ctl_vault_keyring_from_response :: proc(response: string) -> (kr: vault.Vault_Keyring, ok: bool) {
-	envelope: struct {
-		data: Maybe(Ctl_Vault_Get_Data),
+@(private = "file")
+ctl_vault_wipe_response :: proc(response: string) {
+	if len(response) > 0 do crypto.zero_explicit(raw_data(response), len(response))
+	delete(response)
+}
+
+@(private = "file")
+ctl_vault_oracle_seal :: proc(plaintext: []byte, allocator: mem.Allocator) -> (string, bool) {
+	encoded, enc_err := base64.encode(plaintext, allocator = context.temp_allocator)
+	if enc_err != nil do return "", false
+	defer crypto.zero_explicit(raw_data(encoded), len(encoded))
+	params, ok := vault.wire_encode(Ctl_Vault_Seal_Params{data_b64 = encoded}, context.temp_allocator)
+	if !ok do return "", false
+	defer crypto.zero_explicit(raw_data(params), len(params))
+	response, sent := ctl_vault_bridge_send("agent.vault.seal", params)
+	if !sent do return "", false
+	defer ctl_vault_wipe_response(response)
+	reply: Ctl_Vault_Reply(struct {
+		token: string,
+	})
+	if !vault.wire_decode(response, &reply) || !reply.ok || !is_vault_armored(reply.data.token) do return "", false
+	return strings.clone(reply.data.token, allocator), true
+}
+
+Ctl_Vault_Seal_Params :: struct {
+	data_b64: string,
+}
+
+Ctl_Vault_Open_Params :: struct {
+	token: string,
+}
+
+Ctl_Vault_Call_Params :: struct {
+	op:     string,
+	params: string,
+}
+
+// ctl_vault_open_result maps the bridge's open error code back to an Open_Result.
+ctl_vault_open_result :: proc(code: string) -> vault.Open_Result {
+	switch code {
+	case "not_armored":   return .Not_Armored
+	case "malformed":     return .Malformed
+	case "other_vault":   return .Other_Vault
+	case "unknown_epoch": return .Unknown_Epoch
+	case "vault_locked":  return .No_Keyring
 	}
-	got: Ctl_Vault_Get_Data
-	if vault.wire_decode(response, &envelope) {
-		if d, has := envelope.data.?; has do got = d
+	return .Auth_Failed
+}
+
+@(private = "file")
+ctl_vault_oracle_open :: proc(token: string, allocator: mem.Allocator) -> (string, vault.Open_Result) {
+	params, ok := vault.wire_encode(Ctl_Vault_Open_Params{token = token}, context.temp_allocator)
+	if !ok do return "", .Auth_Failed
+	response, sent := ctl_vault_bridge_send("agent.vault.open", params)
+	if !sent do return "", .No_Keyring
+	defer ctl_vault_wipe_response(response)
+	reply: Ctl_Vault_Reply(struct {
+		data_b64: string,
+	})
+	if !vault.wire_decode(response, &reply) do return "", .Auth_Failed
+	defer if len(reply.data.data_b64) > 0 do crypto.zero_explicit(raw_data(reply.data.data_b64), len(reply.data.data_b64))
+	if !reply.ok do return "", ctl_vault_open_result(reply.error.code)
+	plain, dec_err := base64.decode(reply.data.data_b64, allocator = allocator)
+	if dec_err != nil do return "", .Auth_Failed
+	return string(plain), .Ok
+}
+
+@(private = "file")
+ctl_vault_oracle_call :: proc(op, params: string, allocator: mem.Allocator) -> (string, bool) {
+	body, ok := vault.wire_encode(Ctl_Vault_Call_Params{op = op, params = params}, context.temp_allocator)
+	if !ok do return "", false
+	defer crypto.zero_explicit(raw_data(body), len(body))
+	response, sent := ctl_vault_bridge_send("agent.vault.call", body)
+	if !sent do return "", false
+	defer ctl_vault_wipe_response(response)
+	root, parsed := jsonx.parse_body(response, context.temp_allocator)
+	if !parsed do return "", false
+	obj, is_obj := root.(json.Object)
+	if !is_obj do return "", false
+	ok_val, _ := obj["ok"].(json.Boolean)
+	data, has_data := obj["data"].(json.Object)
+	if !bool(ok_val) || !has_data do return "", false
+	out, merr := json.marshal(data, allocator = allocator)
+	if merr != nil do return "", false
+	return string(out), true
+}
+
+// Ctl_Vault_Status_Metadata is the public keyring metadata in agent.vault.status.
+Ctl_Vault_Status_Metadata :: struct {
+	user_id:       string,
+	vault_id:      string,
+	current_epoch: i64,
+}
+
+// ctl_vault_keyring_from_status builds the delegated keyring from an
+// agent.vault.status response. It refuses a status without complete metadata (a
+// locked or unenrolled bridge) and never reads a key field.
+ctl_vault_keyring_from_status :: proc(response: string) -> (kr: vault.Vault_Keyring, ok: bool) {
+	reply: Ctl_Vault_Reply(Ctl_Vault_Status_Metadata)
+	if !vault.wire_decode(response, &reply) || !reply.ok do return {}, false
+	m := reply.data
+	if m.current_epoch < 1 || m.current_epoch > i64(vault.MAX_EPOCH) || !vault.valid_id_value(m.user_id) do return {}, false
+	vid, vid_ok := vault.vault_id_from_hex(m.vault_id)
+	if !vid_ok do return {}, false
+	g_ctl_vault_oracle = vault.Keyring_Oracle{
+		seal = ctl_vault_oracle_seal,
+		open = ctl_vault_oracle_open,
+		call = ctl_vault_oracle_call,
 	}
-	if got.keyring_b64 == "" {
-		flat: Ctl_Vault_Get_Data
-		if vault.wire_decode(response, &flat) do got = flat
-	}
-	b64 := got.keyring_b64
-	defer crypto.zero_explicit(raw_data(b64), len(b64))
-	epoch, epoch_ok := got.current_epoch.?
-	if b64 == "" || !epoch_ok || epoch < 1 || epoch > i64(vault.MAX_EPOCH) do return {}, false
-	return ctl_keyring_from_b64(b64, u32(epoch))
+	return vault.keyring_from_oracle(m.user_id, vid, u32(m.current_epoch), &g_ctl_vault_oracle)
+}
+
+// ctl_vault_keyring_from_bridge asks the local bridge for its keyring METADATA and
+// returns a delegated keyring. Any failure (no endpoint, unreachable socket, locked
+// bridge, malformed status) is "no keyring". It neither prints nor exits.
+ctl_vault_keyring_from_bridge :: proc() -> (kr: vault.Vault_Keyring, ok: bool) {
+	response, sent := ctl_vault_bridge_send("agent.vault.status", "{}")
+	if !sent do return {}, false
+	defer delete(response)
+	return ctl_vault_keyring_from_status(response)
 }
 
 // Ctl_Message is a {"ok":false,"message":...} line.

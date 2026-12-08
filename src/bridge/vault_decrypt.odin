@@ -55,6 +55,17 @@ bridge_open_current_epoch_token :: proc(token: string, kr: ^vault.Vault_Keyring,
 	return bridge_decrypt_vault_token(token, kr, allocator)
 }
 
+// bridge_seal_command_token seals a command spec THIS bridge authorizes (an agent's
+// own-bridge session start, or a relayed agent run): the counterpart of
+// bridge_open_current_epoch_token. Agents never call it directly; the agent vault
+// service (agent_vault_oracle.odin) only produces content seals.
+bridge_seal_command_token :: proc(plaintext: string, allocator := context.allocator) -> (token: string, ok: bool) {
+	kr, have := bridge_read_vault_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !have do return "", false
+	return vault.seal_string(plaintext, &kr, allocator)
+}
+
 // bridge_encrypt_vault_text seals under kr's current epoch with a fresh CSPRNG
 // nonce; a randomness failure returns ok=false and nothing is produced.
 bridge_encrypt_vault_text :: proc(plaintext: string, kr: ^vault.Vault_Keyring, allocator := context.allocator) -> (armored: string, ok: bool) {
@@ -87,8 +98,8 @@ bridge_vault_lock :: proc(purge_cache: proc(dir: string) -> bool = nil) -> bool 
 
 // Purges the keyring like a lock and deletes the identity key, so a human must
 // approve a new enrollment before this bridge is trusted with a keyring again
-// (purge-on-revoke). Bridge-local only (agent vault.reset op); the hub never
-// triggers it. Under Termux it also deletes this bridge's Android Keystore key.
+// (purge-on-revoke). Bridge-local only (`ham-bridge vault reset`, run by the user);
+// no agent or Hub path triggers it. Under Termux it also deletes this bridge's Android Keystore key.
 bridge_vault_reset :: proc(purge_cache := bridge_vault_purge_dir) -> bool {
 	cache_purged := bridge_vault_lock(purge_cache)
 	// An I/O failure must not prevent revoking the bridge's keys.

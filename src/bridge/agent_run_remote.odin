@@ -80,10 +80,7 @@ agent_run_remote_backend := Agent_Run_Remote_Backend{
 }
 
 agent_run_remote_seal :: proc(plaintext: string) -> (string, bool) {
-	kr, ok := bridge_read_vault_keyring()
-	if !ok do return "", false
-	defer vault.keyring_wipe(&kr)
-	return vault.seal_string(plaintext, &kr, context.temp_allocator)
+	return bridge_seal_command_token(plaintext, context.temp_allocator)
 }
 
 agent_run_remote_open_spec :: proc(enc_spec: string) -> (plaintext: string, code: string) {

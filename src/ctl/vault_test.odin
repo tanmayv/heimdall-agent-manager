@@ -49,8 +49,8 @@ Ctl_Vault_Test_Sandbox :: struct {
 	prev_key:  string,
 	had_key:   bool,
 
-	// REQ-VAULT-2 added a key source: the local bridge, via agent.vault.get,
-	// gated on these two variables. That makes them part of the ambient vault state
+	// REQ-VAULT-2 added a key source: the local bridge (now a delegated keyring
+	// backed by agent.vault.*), gated on these two variables. That makes them part of the ambient vault state
 	// this sandbox exists to neutralise. Without them, a suite run from inside an
 	// agent's own shell — where both ARE set — reaches the live bridge, receives a
 	// real key, and encrypts where the test expects the no-key fallback. Nine

@@ -5,10 +5,8 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:time"
 import httpc "odin_test:lib/httpc"
 import jsonx "odin_test:lib/jsonx"
-import os_random "odin_test:lib/os_random"
 import vault "odin_test:lib/vault"
 
 // ── shell verb group ─────────────────────────────────────────────────────────
@@ -98,19 +96,6 @@ ctl_shell_rest_with_preview :: proc(endpoint, token: string, req: Ctl_Request) {
 	if preview_url != "" do fmt.println("Preview:", preview_url)
 }
 
-// ctl_shell_bridge_boot_id returns the target bridge's current unseal boot id, read
-// from the hub (GET /api/v1/bridges/<id>/public-key). An enc_spec is bound to it, so
-// an unknown boot id aborts. Test builds take --bridge-boot-id instead of the network.
-ctl_shell_bridge_boot_id :: proc(endpoint, token, bridge_id: string, args: []string) -> string {
-	when ODIN_TEST {
-		if has_flag(args, "--bridge-boot-id") do return option_value(args, "--bridge-boot-id", "")
-	}
-	response, ok := ctl_agent_rest_local(endpoint, token, {method = .GET, path = ctl_api("bridges", bridge_id, "public-key")})
-	if !ok do return ""
-	defer delete(response)
-	return ctl_boot_id_from_response(response)
-}
-
 // ctl_boot_id_from_response reads the boot id of a public-key answer, "" when it has none. Temp.
 ctl_boot_id_from_response :: proc(response: string) -> string {
 	// The local reply wraps the hub's answer: {"data":{"data":{...,"unseal_boot_id"}}}.
@@ -132,19 +117,6 @@ ctl_boot_id_from_response :: proc(response: string) -> string {
 	return strings.clone(boot, context.temp_allocator)
 }
 
-// Ctl_Shell_Enc_Spec is the sealed shell start spec (the bridge decodes it into
-// Bridge_Shell_Enc_Spec_Wire): cmd/cwd bound to bridge, session, kind and boot id.
-Ctl_Shell_Enc_Spec :: struct {
-	cmd:        string,
-	cwd:        string,
-	timestamp:  i64,
-	nonce:      string,
-	bridge_id:  string,
-	session_id: string,
-	kind:       string,
-	boot_id:    string,
-}
-
 ctl_shell_boot_id_valid :: proc(boot_id: string) -> bool {
 	if boot_id == "" || len(boot_id) > 64 do return false
 	for c in transmute([]u8)boot_id {
@@ -157,50 +129,38 @@ ctl_shell_boot_id_valid :: proc(boot_id: string) -> bool {
 	return true
 }
 
-// ctl_shell_attach_enc_spec appends a client-chosen session_id and the enc_spec that
-// authorizes exactly that start: the sealed spec binds cmd/cwd to the bridge id, the
-// session id, the kind and the bridge's current boot id (finding N1). There is no
-// plaintext shell start: without a keyring, randomness or the boot id this exits.
-ctl_shell_attach_enc_spec :: proc(endpoint, token, bridge_id, kind: string, args: []string, cmd_str, cwd_str: string, body: ^Ctl_Shell_Create_Body) {
-	keyring := ctl_vault_keyring_for_write(args)
-	boot_id := ctl_shell_bridge_boot_id(endpoint, token, bridge_id, args)
-	if !ctl_shell_boot_id_valid(boot_id) {
-		fmt.println(`{"ok":false,"message":"the bridge has not announced a boot id; refusing to build enc_spec"}`)
-		os.exit(1)
-	}
-	random_bytes: [32]byte
-	if !os_random.fill(random_bytes[:]) {
-		fmt.println(`{"ok":false,"message":"system randomness unavailable; refusing to build enc_spec"}`)
-		os.exit(1)
-	}
-	nonce_hex := vault.hex_encode_lower(random_bytes[:16], context.temp_allocator)
-	session_id := strings.concatenate({"sh_", vault.hex_encode_lower(random_bytes[16:], context.temp_allocator)}, context.temp_allocator)
-	now_ms := time.to_unix_nanoseconds(time.now()) / 1_000_000
-	spec_json, spec_ok := vault.wire_encode(Ctl_Shell_Enc_Spec{
-		cmd = cmd_str, cwd = cwd_str, timestamp = now_ms, nonce = nonce_hex,
-		bridge_id = bridge_id, session_id = session_id, kind = kind, boot_id = boot_id,
-	}, context.temp_allocator)
-	if !spec_ok {
-		fmt.println(`{"ok":false,"message":"could not encode enc_spec"}`)
-		os.exit(1)
-	}
-	body.session_id = session_id
-	// The bridge rejects enc_spec under any epoch but its current one (command
-	// epoch floor); ctl_seal_or_exit always seals under the current epoch.
-	body.enc_spec = ctl_seal_or_exit(spec_json, keyring)
-}
-
-// Ctl_Shell_Create_Body: POST /api/v1/bridges/<bridge>/shells for every kind.
-// cmd and cwd never appear here: they travel only inside the sealed enc_spec.
-Ctl_Shell_Create_Body :: struct {
+// Ctl_Shell_Start_Params is agent.shell.start: the agent's own bridge builds, seals
+// and submits the start spec for the target bridge (agent_shell_local.odin). cmd and cwd go only to the
+// local bridge, never in clear to the hub; ham-ctl never seals a command.
+Ctl_Shell_Start_Params :: struct {
+	bridge_id:         string     `json:"bridge_id,omitempty"`,
 	kind:              string     `json:"kind"`,
+	cmd:               string     `json:"cmd,omitempty"`,
+	cwd:               string     `json:"cwd,omitempty"`,
 	label:             string     `json:"label,omitempty"`,
 	server_port:       Maybe(u64) `json:"server_port,omitempty"`,
 	project_id:        string     `json:"project_id,omitempty"`,
 	chain_id:          string     `json:"chain_id,omitempty"`,
 	agent_instance_id: string     `json:"agent_instance_id,omitempty"`,
-	session_id:        string     `json:"session_id,omitempty"`,
-	enc_spec:          string     `json:"enc_spec,omitempty"`,
+}
+
+// ctl_shell_start_local sends agent.shell.start and prints the reply (and preview URL).
+ctl_shell_start_local :: proc(endpoint, token: string, params: Ctl_Shell_Start_Params) {
+	body, ok := vault.wire_encode(params, context.temp_allocator)
+	if !ok {
+		fmt.println(`{"ok":false,"message":"could not encode shell start"}`)
+		return
+	}
+	response, reachable := ctl_agent_local_call(endpoint, token, "agent.shell.start", body)
+	if !reachable {
+		fmt.println(`{"ok":false,"message":"local Bridge endpoint is not reachable"}`)
+		return
+	}
+	defer delete(response)
+	fmt.println(response)
+	preview_url := ctl_shell_preview_url_from_response(response)
+	defer if preview_url != "" do delete(preview_url)
+	if preview_url != "" do fmt.println("Preview:", preview_url)
 }
 
 // ctl_shell_port_value converts a ctl_shell_uint_flag result ("" = absent).
@@ -222,20 +182,18 @@ ctl_shell_start :: proc(endpoint, token: string, tokens, args: []string) {
 	}
 	// Defaults to `shell`, the kind a person starting a session from the CLI means.
 	// A one-shot command is `shell run` (an agent_run), never a session kind.
-	kind := option_value(args, "--kind", "shell")
-	// cmd and cwd go only inside the sealed enc_spec (never in clear to the hub).
-	cmd_val := option_value(args, "--cmd", "")
-	cwd_val := option_value(args, "--cwd", "")
-	body := Ctl_Shell_Create_Body{
-		kind              = kind,
+	// The agent's own bridge builds and seals the spec for the target bridge.
+	ctl_shell_start_local(endpoint, token, Ctl_Shell_Start_Params{
+		bridge_id         = bridge_id,
+		kind              = option_value(args, "--kind", "shell"),
+		cmd               = option_value(args, "--cmd", ""),
+		cwd               = option_value(args, "--cwd", ""),
 		label             = option_value(args, "--label", ""),
 		server_port       = ctl_shell_port_value(ctl_shell_uint_flag(args, "--port", "")),
 		project_id        = option_value(args, "--project", ""),
 		chain_id          = option_value(args, "--chain", ""),
 		agent_instance_id = option_value(args, "--agent", ""),
-	}
-	ctl_shell_attach_enc_spec(endpoint, token, bridge_id, kind, args, cmd_val, cwd_val, &body)
-	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("bridges", bridge_id, "shells"), body = httpc.json_body(body)})
+	})
 }
 
 // ---- agent context resolution (serve) ----------------------------------------
@@ -491,19 +449,20 @@ ctl_shell_serve :: proc(endpoint, token: string, tokens, args: []string) {
 		return
 	}
 
-	// cmd and cwd go only inside the sealed enc_spec (never in clear to the hub).
 	// chain_id + bridge_id are a server's SCOPE KEY: the chain summary lists every
-	// server started for that chain, whoever started it.
-	body := Ctl_Shell_Create_Body{kind = "server", chain_id = chain_id}
-	body.project_id = option_value(args, "--project", ctx.project_id)
-	// agent_instance_id is deliberately NOT sent: a server is chain-scoped, and the
-	// hub refuses one that names an agent instance.
-	cwd_val := option_value(args, "--cwd", "")
-	body.label = option_value(args, "--label", "")
-	body.server_port = ctl_shell_port_value(ctl_shell_uint_flag(args, "--port", ""))
-	ctl_shell_attach_enc_spec(endpoint, token, bridge_id, "server", args, cmd, cwd_val, &body)
-
-	ctl_shell_rest_with_preview(endpoint, token, {method = .POST, path = ctl_api("bridges", bridge_id, "shells"), body = httpc.json_body(body)})
+	// server started for that chain, whoever started it. agent_instance_id is
+	// deliberately NOT sent: a server is chain-scoped, and the hub refuses one that
+	// names an agent instance. The agent's own bridge seals the spec.
+	ctl_shell_start_local(endpoint, token, Ctl_Shell_Start_Params{
+		bridge_id   = bridge_id,
+		kind        = "server",
+		cmd         = cmd,
+		cwd         = option_value(args, "--cwd", ""),
+		label       = option_value(args, "--label", ""),
+		server_port = ctl_shell_port_value(ctl_shell_uint_flag(args, "--port", "")),
+		project_id  = option_value(args, "--project", ctx.project_id),
+		chain_id    = chain_id,
+	})
 }
 
 // kill — a run id: agent.run.kill (SIGTERM, then SIGKILL after a grace period),

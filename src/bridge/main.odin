@@ -118,6 +118,11 @@ main :: proc() {
 		if !bridge_vault_prune_command(os.args) do os.exit(1)
 		return
 	}
+	// Vault reset is the user's, on this machine: no agent or Hub path reaches it.
+	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "reset" {
+		if !bridge_vault_reset_command(os.args) do os.exit(1)
+		return
+	}
 	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "reseal-task-prose" {
 		if !bridge_reseal_task_prose(os.args) do os.exit(1)
 		return
@@ -332,6 +337,7 @@ print_usage :: proc() {
 	fmt.println("list:    ham-bridge list [--json]   (every bridge profile of this OS user)")
 	fmt.println("vault:  ham-bridge vault prune [--config PATH [--bridge-token-file PATH] [--remove]] [--remove-scope BRIDGE_ID --hub URL]   (list / prune vault state of bridges whose hub rejects them; never silent)")
 	fmt.println("        ham-bridge vault reseal-task-prose --config PATH [--apply]   (dry-run by default)")
+	fmt.println("        ham-bridge vault reset --config PATH --yes   (delete this bridge's vault keyring and identity key; re-approval needed)")
 	fmt.println("probe:  ham-bridge --probe-hub https://hub.example.com   (GET /api/v1/health through the bridge's own TLS transport; exit 0/1)")
 	fmt.println("TLS: https:// Hub URLs use HTTPS and wss:// with certificate/hostname validation; http:// tunnel URLs use ws://.")
 	fmt.println("bootstrap fetch: ham-bridge --bootstrap-fetch --daemon-url URL --bridge-token TOKEN|--bridge-token-file PATH --instance-id INST --run-dir DIR")

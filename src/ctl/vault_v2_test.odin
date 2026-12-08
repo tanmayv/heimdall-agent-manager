@@ -3,7 +3,6 @@ package main
 import "core:encoding/base64"
 import "core:strings"
 import "core:testing"
-import jsonx "odin_test:lib/jsonx"
 import vault "odin_test:lib/vault"
 
 // ── Test shims ────────────────────────────────────────────────────────────────
@@ -48,30 +47,6 @@ two_epoch_keyring :: proc() -> (vault.Vault_Keyring, string) {
 	bytes, _ := vault.keyring_serialize(&raw, context.temp_allocator)
 	b64, _ := base64.encode(bytes, allocator = context.temp_allocator)
 	return raw, b64
-}
-
-@(test)
-test_ctl_keyring_response_parsing :: proc(t: ^testing.T) {
-	kr, b64 := two_epoch_keyring()
-	defer vault.keyring_wipe(&kr)
-	good := strings.concatenate({`{"ok":true,"data":{"keyring_b64":"`, b64, `","current_epoch":2}}`}, context.temp_allocator)
-	parsed, ok := ctl_vault_keyring_from_response(good)
-	testing.expect(t, ok, "valid agent.vault.get response parses")
-	testing.expect(t, vault.keyring_equal(&parsed, &kr))
-	vault.keyring_wipe(&parsed)
-
-	bad := []string{
-		`{"ok":false,"error":"not_found"}`,
-		strings.concatenate({`{"data":{"keyring_b64":"`, b64, `"}}`}, context.temp_allocator),                     // no epoch
-		strings.concatenate({`{"data":{"keyring_b64":"`, b64, `","current_epoch":1}}`}, context.temp_allocator),  // epoch mismatch
-		strings.concatenate({`{"data":{"keyring_b64":"`, b64[:len(b64) - 4], `","current_epoch":2}}`}, context.temp_allocator), // truncated
-		`{"data":{"keyring_b64":"!!!!","current_epoch":2}}`,                                                      // bad base64
-		`{"data":{"key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","key_length":64}}`, // v1 shape
-	}
-	for r in bad {
-		_, bok := ctl_vault_keyring_from_response(r)
-		testing.expectf(t, !bok, "must reject: %s", r)
-	}
 }
 
 @(test)
@@ -167,24 +142,13 @@ unseal_out :: proc(s: string) -> string {
 }
 
 @(test)
-test_ctl_shell_enc_spec_is_bound_to_bridge_session_kind_boot :: proc(t: ^testing.T) {
-	create := Ctl_Shell_Create_Body{kind = "server"}
-	args := with_kr([]string{"--bridge-boot-id", "00112233aabbccdd"})
-	ctl_shell_attach_enc_spec("", "", "brg_n1", "server", args, "npm start", "/w", &create)
-	body := ctl_json_text(create)
-	defer delete(body)
-	testing.expect(t, !strings.contains(body, "npm start") && !strings.contains(body, `"/w"`), "cmd/cwd only inside the sealed enc_spec")
-	session_id := jsonx.extract_string(body, "session_id", "", true, context.temp_allocator)
-	testing.expect(t, len(session_id) == 35 && strings.has_prefix(session_id, "sh_"), session_id)
-	kr := tkr(CTL_TEST_WRITE_KEY)
-	defer vault.keyring_wipe(kr)
-	spec, res := ctl_vault_open(jsonx.extract_string(body, "enc_spec", "", true, context.temp_allocator), kr, context.temp_allocator)
-	testing.expect(t, res == .Ok, "enc_spec opens under the current epoch")
-	testing.expect(t, strings.contains(spec, `"bridge_id":"brg_n1"`), spec)
-	testing.expect(t, strings.contains(spec, `"kind":"server"`), spec)
-	testing.expect(t, strings.contains(spec, `"boot_id":"00112233aabbccdd"`), spec)
-	testing.expect(t, strings.contains(spec, session_id), spec)
-	testing.expect(t, strings.contains(spec, `"cmd":"npm start"`), spec)
+test_ctl_shell_start_params_carry_no_seal :: proc(t: ^testing.T) {
+	// ham-ctl never seals a session spec: cmd/cwd go to the agent's own bridge
+	// (agent.shell.start), which binds and seals them itself.
+	body, ok := vault.wire_encode(Ctl_Shell_Start_Params{kind = "server", cmd = "npm start", cwd = "/w", chain_id = "chain_1"}, context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect(t, !strings.contains(body, "enc_spec") && !strings.contains(body, "vault:v2:"), body)
+	testing.expect(t, strings.contains(body, `"cmd":"npm start"`) && !strings.contains(body, `"bridge_id"`), body)
 }
 
 @(test)
