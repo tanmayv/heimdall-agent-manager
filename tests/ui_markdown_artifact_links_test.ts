@@ -38,11 +38,13 @@ test('artifact links show names and kinds, keep written labels, and open in this
   const link = (id: string) => dom.window.document.querySelector(`[data-debug-id="artifact-link-${id}"]`) as HTMLAnchorElement;
   try {
     await act(async () => root.render(React.createElement(Provider, { store, children:
-      React.createElement(MarkdownBody, { source: `Saved ${CLIP} and [the plan](artifact://${PLAN}).`, copyAll: false }) })));
+      React.createElement(MarkdownBody, { source: `Saved ${CLIP} and [the plan](artifact://${PLAN}), also \`${PLAN}\`.`, copyAll: false }) })));
     for (let i = 0; i < 100 && link(CLIP)?.textContent !== 'launch.mp4'; i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     assert.equal(link(CLIP).textContent, 'launch.mp4', 'a sealed name is decrypted');
     assert.match(link(CLIP).querySelector('[data-artifact-glyph]')!.innerHTML, /M7 4v16/, 'a video reads as film');
     assert.equal(link(PLAN).textContent, 'the plan', 'a label the writer chose stays');
+    assert.equal(link(PLAN + '-code').textContent, 'plan.md', 'the link beside a code ID reads as the name');
+    assert.equal(dom.window.document.querySelector('code')!.textContent, PLAN, 'the code keeps the ID');
     assert.equal(link(CLIP).getAttribute('target'), null);
 
     const click = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });

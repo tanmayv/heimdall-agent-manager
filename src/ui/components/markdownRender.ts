@@ -105,11 +105,22 @@ export function normalizeMarkdownSource(source: string): string {
  * An artifact reference as an inline link: a glyph for its kind, then its name (the ID
  * until MarkdownBody loads the name). It opens the artifact page in this window or app.
  */
-function createArtifactLinkHtml(artifactId: string, initialLabelHtml = ''): string {
+function createArtifactLinkHtml(artifactId: string, initialLabelHtml = '', placeholder = false): string {
   const id = escapeHtml(artifactId);
-  return `<a href="#/library/artifacts/${id}" data-artifact-id="${id}" data-artifact-link="true" data-debug-id="artifact-link-${id}" title="Open artifact" class="artifact-link ${LINK_CLASS}">`
-    + `<span data-artifact-glyph="true" aria-hidden="true" class="mr-1 inline-block align-[-2px]">${artifactGlyphSvg('file')}</span>`
-    + `<span data-artifact-label="true">${initialLabelHtml || id}</span></a>`;
+  const label = placeholder ? `<span data-artifact-label="true" data-artifact-placeholder="true">Open</span>` : `<span data-artifact-label="true">${initialLabelHtml || id}</span>`;
+  return `<a href="#/library/artifacts/${id}" data-artifact-id="${id}" data-artifact-link="true" data-debug-id="artifact-link-${id}${placeholder ? '-code' : ''}" title="Open artifact" class="artifact-link ${LINK_CLASS}">`
+    + `<span data-artifact-glyph="true" aria-hidden="true" class="mr-1 inline-block align-[-2px]">${artifactGlyphSvg('file')}</span>${label}</a>`;
+}
+
+/**
+ * A code span that is exactly an artifact reference stays code (the ID shows as written)
+ * and gets a link right after it, reading "Open" until the artifact's name loads.
+ */
+function codeArtifactLink(code: string): string {
+  const ref = code.trim();
+  const artifactId = artifactIdFromUri(ref) || artifactIdFromPageUrl(ref) || (/^art_[0-9a-f]{12,32}$/.test(ref) ? ref : '');
+  if (!artifactId) return '';
+  return ' ' + createArtifactLinkHtml(artifactId, '', true);
 }
 
 // Inline placeholders: `\u0000<n>\u0000` stands for already-rendered HTML (code
@@ -156,7 +167,7 @@ function renderInline(text: string): string {
   let s = text.replace(INLINE_TOKEN_RE, (_m, escapedChar: string | undefined, code: string | undefined) => (
     escapedChar !== undefined
       ? keep(escapeHtml(escapedChar))
-      : keep(`<code class="font-mono text-[0.85em] font-medium text-accent">${escapeHtml(code || '')}</code>`)
+      : keep(`<code class="font-mono text-[0.85em] font-medium text-accent">${escapeHtml(code || '')}</code>${codeArtifactLink(code || '')}`)
   ));
   s = escapeHtml(s);
 

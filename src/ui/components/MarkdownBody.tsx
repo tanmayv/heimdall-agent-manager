@@ -140,7 +140,10 @@ export default function MarkdownBody({ source, className, compact, variant, copy
         if (icon && artifact) icon.innerHTML = glyph;
         const label = node.querySelector('[data-artifact-label="true"]') as HTMLElement | null;
         // A link written with its own words keeps them; an ID reads as the artifact's name.
-        if (label && name && label.textContent === artifactId) label.textContent = name;
+        if (label && name && (label.textContent === artifactId || label.hasAttribute('data-artifact-placeholder'))) {
+          label.textContent = name;
+          label.removeAttribute('data-artifact-placeholder');
+        }
       });
     };
     chips.forEach((chip) => {
