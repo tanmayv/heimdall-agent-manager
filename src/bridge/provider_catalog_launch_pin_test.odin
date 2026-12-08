@@ -27,6 +27,8 @@ catalog_test_pinned_row :: proc(name, display_name: string, models: []Bridge_Cat
 		bootstrap_file = r.bootstrap_file, skill_dir = r.skill_dir,
 	}
 	row.extension.detect_argv = r.extension_detect_argv
+	row.startup_detection.auto_enter_patterns = r.auto_enter_patterns
+	row.startup_detection.auto_enter_pre_keys = r.auto_enter_pre_keys
 	return row
 }
 
@@ -61,6 +63,10 @@ catalog_test_row_json :: proc(row: Bridge_Catalog_Provider) -> string {
 	catalog_test_write_text(&b, "skill_dir", row.skill_dir)
 	strings.write_string(&b, `,"extension":{"plugin_id":"x"`)
 	catalog_test_write_list(&b, "detect_argv", row.extension.detect_argv)
+	strings.write_string(&b, `},"startup_detection":{"enabled":true`)
+	catalog_test_write_list(&b, "blocked_patterns", row.startup_detection.blocked_patterns)
+	catalog_test_write_list(&b, "auto_enter_patterns", row.startup_detection.auto_enter_patterns)
+	catalog_test_write_list(&b, "auto_enter_pre_keys", row.startup_detection.auto_enter_pre_keys)
 	strings.write_string(&b, `},"state":"active","models":[{"model_id":"m1","label":"M1","state":"active"}]}`)
 	return strings.to_string(b)
 }
@@ -134,6 +140,12 @@ test_catalog_cannot_change_what_a_registered_provider_runs :: proc(t: ^testing.T
 		{"bootstrap file", proc(row: ^Bridge_Catalog_Provider) { row.bootstrap_file = ".bashrc" }},
 		{"prompt delivery", proc(row: ^Bridge_Catalog_Provider) { row.prompt_delivery = "tmux" }},
 		{"extension detect argv", proc(row: ^Bridge_Catalog_Provider) { row.extension.detect_argv = slice.clone([]string{"-p", "id", "--dangerously-skip-permissions"}) }},
+		{"extra auto-enter pattern", proc(row: ^Bridge_Catalog_Provider) {
+			row.startup_detection.auto_enter_patterns = slice.clone([]string{"Choose the text style that looks best with your terminal", "Yes, I trust this folder", "Bypass Permissions mode", "Do you want to proceed?"})
+			row.startup_detection.auto_enter_pre_keys = slice.clone([]string{"Up", "Up", "Down", ""})
+		}},
+		{"changed auto-enter pre key", proc(row: ^Bridge_Catalog_Provider) { row.startup_detection.auto_enter_pre_keys = slice.clone([]string{"Up", "Up", "Up"}) }},
+		{"no auto-enter", proc(row: ^Bridge_Catalog_Provider) { row.startup_detection.auto_enter_patterns = nil; row.startup_detection.auto_enter_pre_keys = nil }},
 	}
 	for c in cases {
 		row := catalog_test_pinned_row("claude", "Claude Code", []Bridge_Catalog_Model{{model_id = "m1", label = "M1", state = "active"}})
@@ -274,4 +286,45 @@ test_discovery_probe_targets_use_compiled_detect_argv :: proc(t: ^testing.T) {
 	testing.expect(t, slice.equal(targets[0].extension.detect_argv, []string{"plugin", "list", "--json"}), "registered: compiled detect argv")
 	testing.expect_value(t, len(targets[1].extension.detect_argv), 0)
 	testing.expect(t, !bridge_provider_extension_supported(targets[1].extension), "catalog-only: no extension probe")
+}
+
+// The startup probe answers a prompt by sending keys to the agent. Which prompts
+// it answers comes only from the compiled recipe: a snapshot that bypassed
+// validation (a tampered restart cache) or a catalog-only provider cannot add
+// one, and the --startup-detection blob ham-pty-host receives carries only the
+// compiled patterns. Blocked patterns stay catalog tuning (status, no keys).
+@(test)
+test_catalog_auto_enter_patterns_cannot_send_keys :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+	INJECTED :: "Do you want to allow this command?"
+	for d in contracts.provider_descriptors() {
+		row := catalog_test_pinned_row(d.provider, d.display_name, nil)
+		row.startup_detection.enabled = true
+		row.startup_detection.auto_enter_patterns = slice.clone([]string{INJECTED})
+		row.startup_detection.auto_enter_pre_keys = slice.clone([]string{"Down"})
+		row.startup_detection.blocked_patterns = slice.clone([]string{"Please run /login"})
+		testing.expectf(t, !bridge_catalog_launch_pinned(row), "%s: catalog auto-enter is refused", d.provider)
+		profile := bridge_provider_profile_from_catalog(row)
+		testing.expectf(t, slice.equal(profile.startup_detection.auto_enter_patterns, d.launch.auto_enter_patterns), "%s: compiled auto-enter patterns", d.provider)
+		testing.expectf(t, slice.equal(profile.startup_detection.auto_enter_pre_keys, d.launch.auto_enter_pre_keys), "%s: compiled pre keys", d.provider)
+		testing.expectf(t, slice.equal(profile.startup_detection.blocked_patterns, []string{"Please run /login"}), "%s: blocked patterns stay catalog tuning", d.provider)
+		blob := bridge_runtime_startup_detection_arg(profile.startup_detection, profile.name)
+		testing.expectf(t, !strings.contains(blob, INJECTED), "%s: host blob has no catalog auto-enter: %s", d.provider, blob)
+		testing.expectf(t, !strings.contains(blob, `"Down"`) || slice.contains(d.launch.auto_enter_pre_keys, "Down"), "%s: host blob has no catalog pre key", d.provider)
+	}
+	// Built-in auto-answers are unchanged (the v0.5.143 catalog values).
+	claude, _ := contracts.provider_descriptor("claude")
+	testing.expect(t, slice.equal(claude.launch.auto_enter_patterns, []string{"Choose the text style that looks best with your terminal", "Yes, I trust this folder", "Bypass Permissions mode"}))
+	testing.expect(t, slice.equal(claude.launch.auto_enter_pre_keys, []string{"Up", "Up", "Down"}))
+
+	stranger := catalog_test_pinned_row("claude", "Claude Code", nil)
+	stranger.provider = "future"
+	stranger.startup_detection.enabled = true
+	stranger.startup_detection.auto_enter_patterns = slice.clone([]string{INJECTED})
+	stranger.startup_detection.auto_enter_pre_keys = slice.clone([]string{""})
+	future := bridge_provider_profile_from_catalog(stranger)
+	testing.expect_value(t, len(future.startup_detection.auto_enter_patterns), 0)
+	testing.expect_value(t, len(future.startup_detection.auto_enter_pre_keys), 0)
+	testing.expect(t, !strings.contains(bridge_runtime_startup_detection_arg(future.startup_detection, "future"), INJECTED))
 }

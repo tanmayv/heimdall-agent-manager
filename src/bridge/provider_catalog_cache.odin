@@ -93,6 +93,8 @@ bridge_catalog_launch_recipe :: proc(provider: Bridge_Catalog_Provider) -> contr
 		prompt_delivery = provider.prompt_delivery, starter_prompt = provider.starter_prompt,
 		bootstrap_file = provider.bootstrap_file, skill_dir = provider.skill_dir,
 		extension_detect_argv = provider.extension.detect_argv,
+		auto_enter_patterns = provider.startup_detection.auto_enter_patterns,
+		auto_enter_pre_keys = provider.startup_detection.auto_enter_pre_keys,
 	}
 }
 
@@ -357,14 +359,20 @@ bridge_provider_catalog_profile :: proc(name: string) -> (Bridge_Provider_Profil
 
 // Projects one catalog entry onto the launch profile. Everything that decides
 // what runs (args, starter prompt, bootstrap file, skill dir, extension detect
-// argv) comes from the compiled recipe, never from the catalog; an unregistered
-// provider gets the generic recipe. The catalog supplies the extension metadata
-// and detection tuning. The result aliases the entry's strings and the static
-// registry, so it lives as long as the snapshot that owns the entry.
+// argv, auto-answered startup prompts) comes from the compiled recipe, never
+// from the catalog; an unregistered provider gets the generic recipe (no
+// auto-answers). The catalog supplies the extension metadata and detection
+// tuning (probe timing, blocked patterns: status only, never keystrokes). The
+// result aliases the entry's strings and the static registry, so it lives as
+// long as the snapshot that owns the entry.
 bridge_provider_profile_from_catalog :: proc(provider: Bridge_Catalog_Provider) -> Bridge_Provider_Profile {
 	recipe, _ := contracts.provider_launch_recipe(provider.provider)
 	extension := provider.extension
 	extension.detect_argv = recipe.extension_detect_argv
+	// Only the compiled recipe decides which startup prompts the bridge answers.
+	startup := provider.startup_detection
+	startup.auto_enter_patterns = recipe.auto_enter_patterns
+	startup.auto_enter_pre_keys = recipe.auto_enter_pre_keys
 	return Bridge_Provider_Profile{
 		name = provider.provider,
 		base_args = recipe.base_args,
@@ -377,7 +385,7 @@ bridge_provider_profile_from_catalog :: proc(provider: Bridge_Catalog_Provider) 
 		skill_dir = recipe.skill_dir,
 		bootstrap_file_name = recipe.bootstrap_file,
 		model_flag = recipe.model_flag,
-		startup_detection = provider.startup_detection,
+		startup_detection = startup,
 		activity_detection = provider.activity_detection,
 	}
 }
