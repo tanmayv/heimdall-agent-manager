@@ -160,8 +160,9 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
             session, _ := obj["sessionId"].(json.String)
             if session == "" { acp_runtime_error(r, "acp_protocol_error"); return }
             acp_runtime_replace(&r.session, string(session))
-            // A new session has not reported a cost yet.
+            // A new session has not reported a cost or its model yet.
             r.usage_cost_reported = false; r.usage_resume_pending = false
+            acp_runtime_replace(&r.usage_model, "")
         }
         r.d.replay_only = false
         acp_runtime_replace(&r.d.config_json, result.result_json)
@@ -382,12 +383,16 @@ acp_driver_acp_permission_relay :: proc(method, params, blocker, provider: strin
 // context becomes an Occupancy sample. A USD cost becomes a Cumulative cost
 // sample for the session stream with no tokens, so the ledger counts the
 // growth of the reported cost (REQ-USE-6); other currencies are ignored.
+// The model the descriptor's usage_meta_model_key names in the update's
+// _meta (Claude: "_claude/model") is remembered for the session; it prices
+// this and later samples (acp_driver_acp_usage_model).
 acp_driver_acp_usage :: proc(r: ^ACP_Runtime, method, params: string, out: ^[dynamic]contracts.Usage_Sample) {
     if method != "session/update" do return
     obj := acp_event_object(params)
     if acp_event_string(obj, "sessionId") != r.session do return
     update, _ := obj["update"].(json.Object)
     if acp_event_string(update, "sessionUpdate") != "usage_update" do return
+    acp_driver_acp_usage_meta_model(r, update)
     used, used_ok := acp_event_integer(update, "used")
     if !used_ok || used < 0 do return
     occupancy := contracts.Usage_Sample{kind = .Occupancy, stream = r.session, context_tokens = used, has_context = true}
@@ -451,6 +456,76 @@ acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: jso
         channels = {input_uncached = uncached, cache_read = read, cache_write = write, output = output, reasoning = clamp(thought, 0, output)}}
     if r.usage_cost_reported do sample.cost_kind = .Delta
     append(out, sample)
+    acp_driver_acp_side_usage(r, result, sample, out)
+}
+
+// The turn's usage beyond its main loop: subagents, compaction and side
+// calls such as title generation, which PromptResponse.usage leaves out but
+// the reported cost includes. A descriptor with usage_quota_model_usage reads
+// `_meta.quota.model_usage` ([{model, token_count: {inputTokens,
+// cachedInputTokens (reads), cachedWriteTokens, outputTokens}}], the turn's
+// spend per model, main loop included). The main loop's own counts come off
+// the row of its model (acp_driver_acp_main_quota_row), so they are not
+// counted twice; every row's remainder becomes a sidechain Request sample
+// priced as that row's model and keyed by the prompt's key plus the model.
+// Sidechain samples count as consumption, never as context, and follow the
+// main sample's cost kind, so a reported cost stays as reported. Missing or
+// malformed rows, or rows none of which holds the main loop, add nothing.
+// The rows have no 1-hour cache-write split, so cache_write_1h stays 0.
+acp_driver_acp_side_usage :: proc(r: ^ACP_Runtime, result: json.Object, main: contracts.Usage_Sample, out: ^[dynamic]contracts.Usage_Sample) {
+    if d, _ := contracts.provider_descriptor(r.provider); !d.usage_quota_model_usage do return
+    meta, _ := result["_meta"].(json.Object)
+    quota, _ := meta["quota"].(json.Object)
+    rows, _ := quota["model_usage"].(json.Array)
+    if len(rows) == 0 do return
+    models := make([dynamic]string, context.temp_allocator)
+    counts := make([dynamic]contracts.Usage_Channels, context.temp_allocator)
+    for row in rows {
+        obj, _ := row.(json.Object)
+        model := strings.trim_space(acp_event_string(obj, "model"))
+        count, _ := obj["token_count"].(json.Object)
+        input, input_ok := acp_event_integer(count, "inputTokens")
+        output, output_ok := acp_event_integer(count, "outputTokens")
+        if model == "" || len(model) > 256 || !input_ok || !output_ok do continue
+        read, _ := acp_event_integer(count, "cachedInputTokens")
+        write, _ := acp_event_integer(count, "cachedWriteTokens")
+        append(&models, model)
+        append(&counts, contracts.Usage_Channels{input_uncached = max(input, 0), cache_read = max(read, 0), cache_write = max(write, 0), output = max(output, 0)})
+    }
+    m := acp_driver_acp_main_quota_row(models[:], counts[:], main.model, main.channels)
+    if m < 0 do return
+    for model, i in models {
+        side := counts[i]
+        if i == m {
+            c := main.channels
+            side = {input_uncached = max(side.input_uncached - c.input_uncached, 0), cache_read = max(side.cache_read - c.cache_read, 0),
+                cache_write = max(side.cache_write - c.cache_write, 0), output = max(side.output - c.output, 0)}
+        }
+        if contracts.usage_channels_is_zero(side) do continue
+        append(out, contracts.Usage_Sample{kind = .Request, model = model, sidechain = true, channels = side, cost_kind = main.cost_kind,
+            key = strings.concatenate({main.key, ":side:", model}, context.temp_allocator)})
+    }
+}
+
+// Which model_usage row holds the main loop: the row named as the main
+// sample's model (case and a bracketed variant such as "[1m]" ignored), else
+// the largest row that covers the main loop in every channel; -1 when no row
+// does, so nothing is counted twice.
+acp_driver_acp_main_quota_row :: proc(models: []string, counts: []contracts.Usage_Channels, model: string, main: contracts.Usage_Channels) -> int {
+    base :: proc(name: string) -> string {
+        name := name
+        if i := strings.index_byte(name, '['); i >= 0 do name = name[:i]
+        return strings.trim_space(name)
+    }
+    if want := base(model); want != "" {
+        for name, i in models do if strings.equal_fold(base(name), want) do return i
+    }
+    best, best_total := -1, i64(-1)
+    for c, i in counts {
+        covers := c.input_uncached >= main.input_uncached && c.cache_read >= main.cache_read && c.cache_write >= main.cache_write && c.output >= main.output
+        if total := contracts.usage_channels_sum(c); covers && total > best_total do best, best_total = i, total
+    }
+    return best
 }
 
 // A provider whose descriptor sets usage_context_only (Antigravity) keeps
@@ -461,8 +536,29 @@ acp_driver_acp_counts_consumption :: proc(r: ^ACP_Runtime) -> bool {
     return !d.usage_context_only
 }
 
-// The model that prices generic ACP usage: the selected model, else "".
+// The model that prices generic ACP usage. An explicitly selected model the
+// pricing table knows wins (the agent was told to run it). A selection the
+// table does not price is a catalog alias (claude-agent-acp offers "default",
+// "sonnet", "opus", ...), so the concrete model the agent reported in
+// usage_update _meta prices it instead; without a reported model the
+// selection stays as before. No selection: the reported model, else ""
+// (unpriced).
 acp_driver_acp_usage_model :: proc(r: ^ACP_Runtime) -> string {
-    return r.model if acp_runtime_model_selected(r) else ""
+    if !acp_runtime_model_selected(r) do return r.usage_model
+    if r.usage_model == "" do return r.model
+    if _, priced := pricing_lookup(r.provider, r.model); priced do return r.model
+    return r.usage_model
+}
+
+// Remembers the model a usage_update's _meta names under the descriptor's
+// usage_meta_model_key. A missing, empty, non-string or oversized value
+// keeps the model already known.
+acp_driver_acp_usage_meta_model :: proc(r: ^ACP_Runtime, update: json.Object) {
+    d, _ := contracts.provider_descriptor(r.provider)
+    if d.usage_meta_model_key == "" do return
+    meta, _ := update["_meta"].(json.Object)
+    model := strings.trim_space(acp_event_string(meta, d.usage_meta_model_key))
+    if model == "" || len(model) > 256 do return
+    acp_runtime_replace(&r.usage_model, model)
 }
 ACP_USAGE_SOURCE :: "acp_usage_update"
