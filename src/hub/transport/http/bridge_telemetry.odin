@@ -11,13 +11,13 @@ import bridge_service "odin_test:hub/service/bridge"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import project_service "odin_test:hub/service/project"
 
+// bridge_telemetry_effective reports whether a bridge may collect and send
+// telemetry: only while its owner's account switch is on (no row = off) and the
+// bridge is not revoked. There is no per-bridge override.
 bridge_telemetry_effective :: proc(h: ^Bridge_Handlers, bridge: domain.Bridge) -> bool {
-	account_default := false
-	if h.telemetry.get_default != nil && (bridge.telemetry_enabled == "" || bridge.telemetry_enabled == "inherit") {
-		value, ok := h.telemetry.get_default(h.telemetry.ctx, string(bridge.owner_user_id))
-		account_default = ok && value
-	}
-	return bridge.status != .Revoked && bridge_service.telemetry_effective(bridge.telemetry_enabled, account_default)
+	if bridge.status == .Revoked || h.telemetry.get_default == nil do return false
+	value, ok := h.telemetry.get_default(h.telemetry.ctx, string(bridge.owner_user_id))
+	return ok && value
 }
 
 bridge_telemetry_apply_preference :: proc(h: ^Bridge_Handlers, bridge_id: string, enabled: bool) {
@@ -119,7 +119,7 @@ bridge_telemetry_default_handler :: proc(ctx: rawptr, req: Request) -> Response 
 			return respond_error(domain.domain_error(.Validation_Failed, "enabled must be a boolean"), req.request_id)
 		}
 		if !body.enabled && !body.confirm_delete {
-			return respond_error(domain.domain_error(.Validation_Failed, "confirm deletion of telemetry for bridges using the account default"), req.request_id)
+			return respond_error(domain.domain_error(.Validation_Failed, "confirm deletion of stored bridge telemetry"), req.request_id)
 		}
 		bridges, list_err := bridge_service.list_bridges(h.bridges, auth)
 		if list_err.code != .None do return respond_error(list_err, req.request_id)
@@ -131,10 +131,10 @@ bridge_telemetry_default_handler :: proc(ctx: rawptr, req: Request) -> Response 
 			return respond_error(domain.domain_error(.Internal_Error, "could not save telemetry settings"), req.request_id)
 		}
 		current = body.enabled
+		// Push the switch to every bridge of this owner (live ones get
+		// set_telemetry now; the rest read it from bridge_ready at hello).
 		for bridge in bridges {
-			if bridge.status != .Revoked && (bridge.telemetry_enabled == "" || bridge.telemetry_enabled == "inherit") {
-				bridge_telemetry_apply_preference(h, bridge.bridge_id, current)
-			}
+			if bridge.status != .Revoked do bridge_telemetry_apply_preference(h, bridge.bridge_id, current)
 		}
 	}
 	return respond_success_typed(Telemetry_Default_Body{enabled = current}, req.request_id, auth_ctx_server_time(req))

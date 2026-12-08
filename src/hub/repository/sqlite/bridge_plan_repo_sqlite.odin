@@ -256,7 +256,7 @@ bridge_reconcile_plan_on :: proc(conn: ^Conn, owner: domain.User_ID, max_bridges
 	defer if !committed do _ = exec(conn, "ROLLBACK;")
 	// Read pending rows too; they reserve slots during approval.
 	stmt: sqlite3_stmt
-	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, telemetry_enabled, vault_status, enrollment_pending_until, plan_disabled_at FROM bridges WHERE owner_user_id = ? AND status != 'revoked' AND revoked_at = '';"
+	query := "SELECT bridge_id, owner_user_id, label, label_is_user_customized, machine_hostname, machine_os, machine_arch, capabilities_json, hub_url, status, bridge_token_hash, created_at, updated_at, last_seen_at, revoked_at, version, commit_sha, build_timestamp, update_status, update_message, update_progress, update_error, vault_status, enrollment_pending_until, plan_disabled_at FROM bridges WHERE owner_user_id = ? AND status != 'revoked' AND revoked_at = '';"
 	if sqlite3_prepare_v2(conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return domain.domain_error(.Internal_Error, "failed to prepare bridge reconciliation")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner))
