@@ -18,8 +18,9 @@
 #
 # Needs: odin (Odin components), cargo for the pinned Rust (ham-pty-host),
 # cmake, c++ and git (ham-embedding), python3.
-# Optional environment: HAM_APP_VERSION, HAM_CA_BUNDLE (Linux: a PEM bundle
-# path embedded as the last-resort trust store, as the flake does).
+# Optional environment: HAM_APP_VERSION. Linux Odin binaries embed the
+# Mozilla CA bundle pinned in ci/pins.json (ca_bundle) as their last-resort
+# trust store, as the flake embeds nixpkgs' cacert.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -49,13 +50,27 @@ else
 	exit 1
 fi
 
+# ca_bundle: the pinned Mozilla CA bundle (SHA-256 verified), fetched once.
+ca_bundle() {
+	local f="$work/cacert.pem" sha got
+	if [[ ! -s $f ]]; then
+		sha=$(pin "$root/ci/pins.json" 'd["ca_bundle"]["sha256"]')
+		curl -fsSL --retry 3 --retry-all-errors -o "$f" "$(pin "$root/ci/pins.json" 'd["ca_bundle"]["url"]')"
+		got=$(sha256sum "$f" | cut -d' ' -f1)
+		[[ $got == "$sha" ]] || { echo "build-binaries: CA bundle SHA-256 $got, pinned $sha" >&2; exit 1; }
+	fi
+	echo "$f"
+}
+
 odin_component() {
 	local name=$1 src=$2 defs flags
 	defs=(-define:HAM_CURL_VERSION="$(pin "$root/nix/libcurl-pin.json" 'd["curl"]["version"]')" -define:HAM_CURL_STATIC=true)
 	[[ -n ${HAM_APP_VERSION:-} ]] && defs+=(-define:HAM_APP_VERSION="$HAM_APP_VERSION")
 	if [[ $os == Linux ]]; then
 		defs+=(-define:HAM_LIBC_MUSL=true)
-		[[ -n ${HAM_CA_BUNDLE:-} ]] && defs+=(-define:HAM_CA_BUNDLE="$HAM_CA_BUNDLE")
+		local cab
+		cab=$(ca_bundle)
+		defs+=(-define:HAM_CA_BUNDLE="$cab")
 		# -z stack-size: musl's default thread stack is 128 KiB (flake.nix
 		# mkStaticLinuxOdin explains why 8 MiB is recorded in PT_GNU_STACK).
 		flags="-static -no-pie -Wl,-z,stack-size=8388608 -L$libs/lib"
