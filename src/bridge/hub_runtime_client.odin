@@ -1953,8 +1953,20 @@ bridge_hub_handle_uninstall_command :: proc(conn: ^ws.Connection, text: string) 
 		if conn != nil do _ = bridge_hub_send(conn, cached)
 		return
 	}
-	mode := extract_json_string(text, "mode", "purge")
-	defer delete(mode)
+	// Uninstalling wipes this bridge's service, binaries and secrets: it needs the
+	// user's seal (kind bridge_uninstall, session = this bridge), and the mode comes
+	// from the seal only.
+	params, cause, why := bridge_sealed_op_from_frame(text, "bridge_uninstall", bridge_config.daemon_id)
+	mode, has_mode := sealed_text(params, "mode")
+	if params == nil || !has_mode || (mode != "purge" && mode != "keep_data") {
+		if why == "" do cause, why = "invalid_vault_key", "unauthorized: malformed sealed request"
+		fmt.println("bridge uninstall refused:", why)
+		refused := bridge_command_failed_json(command_id, bridge_cause_wire_error(cause, why))
+		defer delete(refused)
+		if command_id != "" do bridge_runtime_cache_command(command_id, refused)
+		if conn != nil && command_id != "" do _ = bridge_hub_send(conn, refused)
+		return
+	}
 	fmt.println("bridge hub runtime command bridge_uninstall mode", mode)
 	name, registered := bridge_enroll_service_for(bridge_service_host(), os.args)
 	ok, detail := false, "this bridge does not run as a registered service; uninstall it on the machine: ham-bridge uninstall"

@@ -3314,7 +3314,8 @@ bridge_uninstall_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		purge = value
 	}
 	live := project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge_id)
-	cmd_id, sent, err := bridge_service.send_bridge_uninstall(h.bridges, auth_ctx, bridge_id, purge, live)
+	sealed_op := jsonx.extract_string(req.body, "sealed_op", top_level_only = true)
+	cmd_id, sent, err := bridge_service.send_bridge_uninstall(h.bridges, auth_ctx, bridge_id, purge, live, sealed_op = sealed_op)
 	if !sent {
 		outcome := "failed"
 		#partial switch err.code {

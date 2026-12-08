@@ -4,6 +4,7 @@ import { normalizeProviderRuntime, type ProviderRuntimeFields } from '../../comp
 import { isAcpProtocol, type AcpProtocol } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
 import { heimdallApi, heimdallApiDispatch, withSessionQuery } from '../heimdallApi';
+import { sealBridgeOp } from '../sealedOp';
 import { profileLabel } from '../../components/providers/providerProfiles';
 import { useMemo } from 'react';
 import { ApiError, cookieJsonFetch, cookieMutation, customQueryError } from '../cookieFetch';
@@ -525,7 +526,11 @@ export const bridgeSupportApi = heimdallApi.injectEndpoints({
     uninstallBridge: build.mutation<any, { bridgeId: string; purge?: boolean }>({
       queryFn: async ({ bridgeId, purge }) => {
         try {
-          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/uninstall`, 'POST', { purge: purge !== false });
+          // Sealed on this device: the bridge refuses an uninstall it cannot open, and
+          // reads the mode from the seal.
+          const keep = purge !== false;
+          const sealed_op = await sealBridgeOp(bridgeId, 'bridge_uninstall', bridgeId, { mode: keep ? 'purge' : 'keep_data' });
+          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/uninstall`, 'POST', { purge: keep, sealed_op });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

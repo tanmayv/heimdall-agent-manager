@@ -127,8 +127,7 @@ codex_live_connection :: proc(data: rawptr) {
 		response = fmt.aprintf(`{{"ok":true,"data":{{"extension":%s,"blockers":%s,"events":%s}}}}`,bridge_ext_status_json(id),string(blockers),strings.to_string(events))
 	case "fixture.decide":
 		p, _ := root["params"].(json.Object)
-		frame := fmt.aprintf(`{{"type":"permission_decision","command_id":"fixture","agent_instance_id":"%s","request_id":"%s","decision":"%s","message":"synthetic fixture decision"}}`,id,codex_live_text(p,"blocker_id"),codex_live_text(p,"decision"))
-		decided := bridge_ext_permission_handle_decision_frame(frame)
+		decided := bridge_ext_permission_decide(id,codex_live_text(p,"blocker_id"),codex_live_text(p,"decision"),"synthetic fixture decision")
 		response = fmt.aprintf(`{{"ok":%t}}`,decided)
 	case:
 		response = `{"ok":false,"error":{"code":"bad_request"}}`

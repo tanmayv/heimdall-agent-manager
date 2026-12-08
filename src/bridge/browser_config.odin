@@ -137,11 +137,27 @@ bridge_expand_home_temp :: proc(path: string) -> string {
 
 bridge_browser_handle_config :: proc(conn: ^ws.Connection, text: string) {
 	id := extract_json_string(text, "command_id", "", context.temp_allocator)
-	requested := extract_json_string(text, "browser_binary", "", context.temp_allocator)
+	write := extract_json_bool(text, "write", false)
+	// Reading the state is open; saving a path the shared browser will run needs the
+	// user's seal (kind browser_config, session = this bridge), and the path comes
+	// from the seal only.
+	requested := ""
+	if write {
+		params, _, why := bridge_sealed_op_from_frame(text, "browser_config", bridge_config.daemon_id)
+		value, has_value := sealed_text(params, "browser_binary")
+		if params == nil || !has_value {
+			if why == "" do why = "unauthorized: malformed sealed request"
+			refused := Browser_Config_Result{type = "browser_config_result", command_id = id, ok = false, error = why}
+			data, _ := json.marshal(refused, allocator = context.temp_allocator)
+			_ = bridge_hub_send(conn, string(data))
+			return
+		}
+		requested = value
+	}
 	raw_path := cfg_lib.config_path_from_args(os.args)
 	path := cfg_lib.expand_home(raw_path)
 	defer if raw_data(path) != raw_data(raw_path) do delete(path) // expand_home returns other paths as-is.
-	result := bridge_browser_config_apply(path, extract_json_bool(text, "write", false), requested)
+	result := bridge_browser_config_apply(path, write, requested)
 	result.command_id = id
 	data, _ := json.marshal(result, allocator = context.temp_allocator)
 	_ = bridge_hub_send(conn, string(data))

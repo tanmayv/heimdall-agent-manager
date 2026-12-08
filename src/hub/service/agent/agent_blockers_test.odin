@@ -201,14 +201,16 @@ test_agent_blockers_resolve_authz_and_push :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(store.commands), 0)
 
 	// The owner's decision becomes one permission_decision frame for the bridge.
-	body, ok2, err2 := resolve_instance_blocker(&svc, blk_user(), "inst_me", "blk_aaa", "Allow", "go ahead")
+	_, ok, err = resolve_instance_blocker(&svc, blk_user(), "inst_me", "blk_aaa", "allow", "", "not a \"token\"")
+	testing.expect_value(t, err.code, domain.Error_Code.Validation_Failed)
+	body, ok2, err2 := resolve_instance_blocker(&svc, blk_user(), "inst_me", "blk_aaa", "Allow", "go ahead", "vault:v2:sealed")
 	testing.expect(t, ok2, err2.message)
 	testing.expect(t, strings.contains(body, `"resolved":true`), body)
 	testing.expect_value(t, len(store.commands), 1)
 	if len(store.commands) == 1 {
 		cmd := store.commands[0]
 		testing.expect_value(t, cmd.bridge_id, "brg_1")
-		for want in ([]string{`"type":"permission_decision"`, `"agent_instance_id":"inst_me"`, `"request_id":"blk_aaa"`, `"decision":"allow"`, `"message":"go ahead"`}) {
+		for want in ([]string{`"type":"permission_decision"`, `"agent_instance_id":"inst_me"`, `"request_id":"blk_aaa"`, `"decision":"allow"`, `"message":"go ahead"`, `"sealed_op":"vault:v2:sealed"`}) {
 			testing.expectf(t, strings.contains(cmd.body_json, want), "missing %s in %s", want, cmd.body_json)
 		}
 	}

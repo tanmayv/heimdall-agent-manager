@@ -341,7 +341,9 @@ list_instance_blockers :: proc(service: ^Agent_Service, auth: contracts.Auth_Con
 // resolve_instance_blocker sends a USER's allow/deny for a permission blocker to
 // the bridge as the existing permission_decision frame (request_id = blocker_id).
 // The blocker leaves the list when the bridge's next snapshot arrives.
-resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id, blocker_id, decision, message: string) -> (string, bool, domain.Domain_Error) {
+// sealed_op is the user's device seal of the decision (contracts.SEALED_OP_FIELD); the
+// bridge refuses an allow without one and reads the decision from it.
+resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id, blocker_id, decision, message: string, sealed_op: string = "") -> (string, bool, domain.Domain_Error) {
 	if service == nil || service.agents == nil do return "", false, domain.domain_error(.Internal_Error, "agent service is not configured")
 	// An agent can never approve its own prompt.
 	if auth.kind == .Instance_Token || auth.kind == .Bridge_Token || auth.kind == .Enrollment_Token || auth.kind == .None {
@@ -350,6 +352,7 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	d := strings.to_lower(strings.trim_space(decision), context.temp_allocator)
 	if d != "allow" && d != "deny" do return "", false, domain.domain_error(.Validation_Failed, "decision must be allow or deny")
 	if len(message) > AGENT_BLOCKER_MESSAGE_MAX do return "", false, domain.domain_error(.Validation_Failed, "message is too long")
+	if !contracts.sealed_op_relayable(sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	inst, got, err := get_instance(service, auth, instance_id)
 	if !got do return "", false, err
 	if owner_ok, owner_err := ownership.require_owner(auth, inst.owner_user_id); !owner_ok do return "", false, owner_err
@@ -369,7 +372,7 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if kind != AGENT_BLOCKER_KIND_PERMISSION do return "", false, domain.domain_error(.Conflict, "this blocker can only be answered in the terminal")
 
 	command_id := platform.generate_id(service.ids, "cmd_")
-	body := permission_decision_frame_json(command_id, instance_id, blocker_id, d, message)
+	body := permission_decision_frame_json(command_id, instance_id, blocker_id, d, message, sealed_op)
 	sent, _ := project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, command_id = command_id, body_json = body})
 	if !sent do return "", false, domain.domain_error(.Conflict, "the agent's bridge is offline")
 	b := strings.builder_make()
@@ -382,13 +385,16 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 
 // permission_decision_frame_json is the hub → bridge frame that releases a
 // blocked agent.extension.permission waiter.
-permission_decision_frame_json :: proc(command_id, instance_id, blocker_id, decision, message: string) -> string {
+permission_decision_frame_json :: proc(command_id, instance_id, blocker_id, decision, message: string, sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"permission_decision\",\"protocol_version\":1,\"command_id\":\""); contracts.write_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"agent_instance_id\":\""); contracts.write_json_string(&b, instance_id)
 	strings.write_string(&b, "\",\"request_id\":\""); contracts.write_json_string(&b, blocker_id)
 	strings.write_string(&b, "\",\"decision\":\""); contracts.write_json_string(&b, decision)
 	strings.write_string(&b, "\",\"message\":\""); contracts.write_json_string(&b, message)
+	if sealed_op != "" {
+		strings.write_string(&b, "\",\"sealed_op\":\""); contracts.write_json_string(&b, sealed_op)
+	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b)
 }

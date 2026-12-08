@@ -1233,12 +1233,16 @@ log_bridge_uninstall :: proc(outcome, bridge_id, user_id, command_id, request_id
 	)
 }
 
-bridge_uninstall_command_json :: proc(cmd_id: string, purge: bool) -> string {
+bridge_uninstall_command_json :: proc(cmd_id: string, purge: bool, sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"bridge_uninstall\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
 	strings.write_string(&b, "\",\"mode\":\"")
 	strings.write_string(&b, "purge" if purge else "keep_data")
+	if sealed_op != "" {
+		strings.write_string(&b, "\",\"sealed_op\":\"")
+		contracts.write_json_string(&b, sealed_op)
+	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b)
 }
@@ -1257,6 +1261,7 @@ send_bridge_uninstall :: proc(
 	purge: bool = true,
 	live: bool = true,
 	sink_override: project_service.Bridge_Command_Sink = {},
+	sealed_op: string = "",
 ) -> (
 	string,
 	bool,
@@ -1267,6 +1272,9 @@ send_bridge_uninstall :: proc(
 	}
 	if !contracts.is_user_auth(auth) {
 		return "", false, domain.domain_error(.Forbidden, "user authentication required to uninstall a bridge")
+	}
+	if !contracts.sealed_op_relayable(sealed_op) {
+		return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	}
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return "", false, err
@@ -1285,7 +1293,7 @@ send_bridge_uninstall :: proc(
 	}
 	// generate_id is temp-allocated; the caller owns (and deletes) the result.
 	cmd_id := strings.clone(platform.generate_id(service.ids, "cmd_uninst_") if service.ids != nil else "cmd_uninst_default")
-	cmd_json := bridge_uninstall_command_json(cmd_id, purge)
+	cmd_json := bridge_uninstall_command_json(cmd_id, purge, sealed_op)
 	defer delete(cmd_json)
 	sent, send_err := project_service.bridge_command_send_runtime(
 		sink,
