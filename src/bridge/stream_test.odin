@@ -37,6 +37,60 @@ test_stream_profile_identity_and_port :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_cdp_identity_matches({"chromium", "--remote-debugging-port=9222"}, profile))
 }
 
+// Without --enable-automation the identity comes from SystemInfo.getInfo's
+// one-string command line; the exact-profile rules still hold.
+@(test)
+test_stream_profile_identity_from_command_line :: proc(t: ^testing.T) {
+	profile := "/fixture/bridge-one"
+	line :: proc(parts: ..string) -> string { return strings.join(parts, " ", context.temp_allocator) }
+	// POSIX: unquoted, as Chromium serializes it.
+	testing.expect(t, stream_cdp_identity_matches_line(line("/opt/chrome --headless=new --user-data-dir=/fixture/bridge-one --noerrdialogs about:blank"), profile, false))
+	testing.expect(t, stream_cdp_identity_matches_line(line("/opt/chrome --no-first-run --user-data-dir=/fixture/bridge-one"), profile, false), "at the end of the line")
+	testing.expect(t, stream_cdp_identity_matches_line("chrome --user-data-dir=/fixture/a b/profile --x", "/fixture/a b/profile", false), "a profile with spaces")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=/fixture/bridge-one-other --x", profile, false), "prefix of another profile")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=/fixture/bridge-onex", profile, false), "prefix at the end")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=/other/fixture/bridge-one", profile, false), "suffix of another profile")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=/fixture/bridge-one --user-data-dir=/fixture/bridge-two", profile, false), "two profiles")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=/fixture/bridge-one --user-data-dir=/fixture/bridge-one", profile, false), "two identical flags")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir /fixture/bridge-one", profile, false), "the separate-value form is not Chromium's serialization")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --remote-debugging-port=9222", profile, false), "no profile")
+	testing.expect(t, !stream_cdp_identity_matches_line("", profile, false))
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --user-data-dir=", "", false), "an empty profile never matches")
+	testing.expect(t, !stream_cdp_identity_matches_line("chrome --x=a--user-data-dir=/fixture/bridge-one", profile, false), "only a switch at a token start counts")
+	testing.expect(t, stream_cdp_identity_matches_line("chrome --user-data-dir-extra=/y --user-data-dir=/fixture/bridge-one", profile, false), "a longer switch name is another switch")
+
+	// Windows: values with spaces are quoted (CommandLineToArgvW rules).
+	win := `C:\Users\me\AppData\Local\heimdall\browser\one two`
+	testing.expect(t, stream_cdp_identity_matches_line(`"C:\Program Files\Google\Chrome\Application\chrome.exe" --headless=new --user-data-dir="C:\Users\me\AppData\Local\heimdall\browser\one two" about:blank`, win, true), "quoted value")
+	testing.expect(t, stream_cdp_identity_matches_line(`chrome.exe "--user-data-dir=C:\Users\me\AppData\Local\heimdall\browser\one two" --x`, win, true), "quoted argument")
+	testing.expect(t, stream_cdp_identity_matches_line(`chrome.exe --user-data-dir=C:\data\one --x`, `C:\data\one`, true), "unquoted value, literal backslashes")
+	testing.expect(t, !stream_cdp_identity_matches_line(`chrome.exe --user-data-dir="C:\Users\me\AppData\Local\heimdall\browser\one two-other"`, win, true), "quoted prefix of another profile")
+	testing.expect(t, !stream_cdp_identity_matches_line(`chrome.exe --user-data-dir=C:\Users\me\AppData\Local\heimdall\browser\one two`, win, true), "an unquoted value ends at the space")
+	testing.expect(t, !stream_cdp_identity_matches_line(`chrome.exe --user-data-dir="C:\data\one" --user-data-dir="C:\data\two"`, `C:\data\one`, true), "two profiles")
+	argv := stream_cdp_windows_argv(`a "b c" d\\"e f" g\"h \\\"i`)
+	want := [?]string{"a", "b c", `d\e f`, `g"h`, `\"i`}
+	if testing.expect_value(t, len(argv), len(want)) do for w, i in want do testing.expect_value(t, argv[i], w)
+}
+
+// getBrowserCommandLine keeps deciding whenever the browser answers it; only
+// an error reply (no --enable-automation) falls back to SystemInfo.getInfo.
+@(test)
+test_stream_profile_identity_argv_verdict :: proc(t: ^testing.T) {
+	profile := "/fixture/bridge-one"
+	reply: Stream_CDP_Message
+	reply.id = 1
+	reply.result.arguments = {"chromium", "--enable-automation", "--user-data-dir=/fixture/bridge-one"}
+	testing.expect_value(t, stream_cdp_argv_identity(reply, true, 1, profile), Stream_Argv_Identity.Match)
+	reply.result.arguments = {"chromium", "--enable-automation", "--user-data-dir=/fixture/bridge-two"}
+	testing.expect_value(t, stream_cdp_argv_identity(reply, true, 1, profile), Stream_Argv_Identity.Mismatch)
+	refused: Stream_CDP_Message
+	refused.id, refused.error.code = 1, -32000
+	testing.expect_value(t, stream_cdp_argv_identity(refused, false, 1, profile), Stream_Argv_Identity.Refused)
+	testing.expect_value(t, stream_cdp_argv_identity({}, false, 1, profile), Stream_Argv_Identity.Mismatch) // No reply.
+	refused.id = 7
+	testing.expect_value(t, stream_cdp_argv_identity(refused, false, 1, profile), Stream_Argv_Identity.Mismatch) // Not our request.
+}
+
 // ---- `ham-ctl stream share` over browser sessions --------------------------
 
 @(private = "file")

@@ -23,6 +23,19 @@ resulting path is checked before use.
   that requires direct desktop interaction needs a working display and the
   owner's coordination. Do not replace an already-running shared browser to
   switch modes.
+- `[bridge] browser_headless = false` in the bridge's `config.toml` makes the
+  bridge launch the shared browser with a window (no `--headless=new`); the
+  default is `true`. Some sign-in pages, Google's among them, refuse a
+  headless browser, whose user agent says `HeadlessChrome`. Headed needs a
+  display in the bridge's environment (`DISPLAY` or `WAYLAND_DISPLAY`). The
+  setting applies only to a launch: a browser that is already running is
+  reused in whatever mode it has. Restart the bridge after changing it, and
+  close the shared browser yourself (owner action) to relaunch it in the new
+  mode.
+- The bridge never launches with `--enable-automation` (which sets
+  `navigator.webdriver` and shows the automation infobar) and never overrides
+  the user agent or client hints; the browser reports what it is. CDP control
+  needs only the debugging port.
 - On Linux, the bridge forwards nonempty desktop and session-bus variables.
   Explicit shell session values take precedence, including an explicit empty
   value. Absent or empty bridge values leave the launch environment alone.
@@ -54,8 +67,16 @@ when the next shared browser session opens; reconnect on the same port. See
 1. Probe `http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT/json/version`. On the
    browser WebSocket at the same address and port, call
    `Browser.getBrowserCommandLine`. Require exactly one `--user-data-dir`
-   argument matching `HEIMDALL_BROWSER_PROFILE_DIR`. If the listener exists
-   but cannot be verified, stop without attaching or launching.
+   argument matching `HEIMDALL_BROWSER_PROFILE_DIR`. Chromium answers that
+   call only for a browser started with `--enable-automation`, which the
+   shared browser is not; on its error, call `SystemInfo.getInfo` and check
+   its `commandLine` string. That string must also have exactly one
+   `--user-data-dir`, and its value must be exactly the profile, followed by
+   a space or the end of the string (on Windows, possibly quoted). A prefix
+   match such as `<profile>-other` is not a match. A browser whose
+   `getBrowserCommandLine` returns a different profile is foreign; do not
+   retry it the other way. If the listener exists but cannot be verified,
+   stop without attaching or launching.
 2. If nothing answers, the bridge is not serving the proxy: report
    **browser unavailable**. Do not launch a browser on that port (the bridge
    would close it) or on any other. If the browser cannot start because the

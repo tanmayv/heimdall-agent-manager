@@ -155,6 +155,16 @@ class SecureFormNativeTest(unittest.TestCase):
 
 class SecureFormBrowserTest(unittest.TestCase):
     def test_skill_script_submits_only_to_verified_origin_and_keeps_profile(self):
+        # The bridge's shared browser runs without --enable-automation, so the
+        # script verifies the profile from SystemInfo.getInfo's command line.
+        self.check_skill_script(automation=False)
+
+    def test_skill_script_verifies_profile_with_automation_flag(self):
+        # A browser started with --enable-automation answers
+        # Browser.getBrowserCommandLine, which the script prefers.
+        self.check_skill_script(automation=True)
+
+    def check_skill_script(self, automation):
         chrome = os.environ["HEIMDALL_TEST_CHROMIUM"]
         password = secrets.token_hex(24)
         payload = json.dumps({"version": 1, "values": {"password": password}}).encode()
@@ -175,7 +185,8 @@ class SecureFormBrowserTest(unittest.TestCase):
             with (root / "browser.log").open("wb") as browser_log, subprocess.Popen(
                 [chrome, "--headless", "--no-sandbox", "--disable-background-networking",
                  "--no-first-run", "--no-default-browser-check", "--disable-component-update",
-                 "--enable-automation", "--remote-debugging-address=127.0.0.1",
+                 *(["--enable-automation"] if automation else []),
+                 "--remote-debugging-address=127.0.0.1",
                  "--remote-debugging-port=0", f"--user-data-dir={profile}", "about:blank"],
                 env=env, stdout=browser_log, stderr=browser_log,
             ) as child:
@@ -220,6 +231,8 @@ class SecureFormBrowserTest(unittest.TestCase):
                     wait_for_navigation(target, origin + "/login")
                     fill(target, 1, HEIMDALL_BROWSER_PROFILE_DIR=str(root / "wrong-profile"))
                     self.assertTrue(trusted.empty(), "wrong browser profile received a submission")
+                    fill(target, 1, HEIMDALL_BROWSER_PROFILE_DIR=str(profile)[:-1])
+                    self.assertTrue(trusted.empty(), "a profile prefix received a submission")
 
                     fill(target, 0)
                     self.assertEqual(trusted.get(timeout=5), ("submitted", True))

@@ -66,10 +66,14 @@ itself listens on a private port you do not use.
 1. Require `HEIMDALL_BROWSER_PROFILE_DIR` and `HEIMDALL_BROWSER_CDP_PORT`.
    Probe `http://127.0.0.1:$HEIMDALL_BROWSER_CDP_PORT/json/version`.
    Connect to the browser socket on that same loopback port and call
-   `Browser.getBrowserCommandLine`. Require exactly one
-   `--user-data-dir` equal to the bridge-provided path. Do not attach if the
-   listener responds but identity is missing or wrong. Do not log its command
-   line or switch to a different port or profile.
+   `Browser.getBrowserCommandLine`. The shared browser runs without
+   `--enable-automation`, so Chromium refuses that call with an error; then
+   call `SystemInfo.getInfo` and read its `commandLine` string instead.
+   Require exactly one `--user-data-dir` equal to the bridge-provided path.
+   In the string, the path must be followed by a space or the end; on
+   Windows, it may also be quoted. Never accept a prefix match. Do not
+   attach if the listener responds but identity is missing or wrong. Do not
+   log its command line or switch to a different port or profile.
 2. If nothing answers on the port, the bridge is not serving the proxy:
    report **browser unavailable**. Do not launch your own browser on that
    port or any other; the bridge closes a browser it finds on its proxy port.
@@ -239,9 +243,19 @@ try {
     socket.addEventListener('open', resolve, { once: true });
     socket.addEventListener('error', reject, { once: true });
   });
-  const { arguments: argv } = await cdp('Browser.getBrowserCommandLine');
-  const profiles = argv.filter(arg => /^--user-data-dir(?:=|$)/.test(arg));
-  if (profiles.length !== 1 || profiles[0] !== `--user-data-dir=${profile}`) throw Error();
+  let argv = null;
+  try {
+    ({ arguments: argv } = await cdp('Browser.getBrowserCommandLine'));
+  } catch {} // Refused without --enable-automation; use the command-line string.
+  if (argv) {
+    const profiles = argv.filter(arg => /^--user-data-dir(?:=|$)/.test(arg));
+    if (profiles.length !== 1 || profiles[0] !== `--user-data-dir=${profile}`) throw Error();
+  } else {
+    const line = ` ${(await cdp('SystemInfo.getInfo')).commandLine ?? ''} `;
+    const flags = line.match(/[ "]--user-data-dir(?=[= ])/g) ?? [];
+    const forms = [`--user-data-dir=${profile} `, `--user-data-dir="${profile}" `, `"--user-data-dir=${profile}" `];
+    if (flags.length !== 1 || !forms.some(form => line.includes(` ${form}`))) throw Error();
+  }
   const { sessionId } = await cdp('Target.attachToTarget', { targetId: TARGET_ID, flatten: true });
   await cdp('Runtime.enable', {}, sessionId);
   const { frameTree } = await cdp('Page.getFrameTree', {}, sessionId);

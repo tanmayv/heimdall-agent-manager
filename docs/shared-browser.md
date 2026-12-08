@@ -1,6 +1,7 @@
 # Shared browser sessions
 
-A **browser session** is one tab in the bridge's shared headless Chromium (the
+A **browser session** is one tab in the bridge's shared Chromium (headless
+unless `[bridge] browser_headless = false`; the
 browser on the bridge profile, see [browser-profile.md](browser-profile.md)).
 The bridge owns the tab and drives it over CDP. People watch and use it from
 the Heimdall UI. Agents read it at any time and take control when nobody else
@@ -74,12 +75,39 @@ that is a convention, not isolation (see the limits there).
 
 On the first `browser_open` (or the first agent connection to the proxy), the
 bridge connects to the private port. If something listens there, it
-attaches only after `Browser.getBrowserCommandLine` shows exactly the bridge
+attaches only after the browser's command line shows exactly the bridge
 profile as `--user-data-dir`; a listener for any other profile is refused
-(`browser_unavailable`). If nothing listens, it launches Chromium with the
-documented flags (`--headless=new`, loopback debugging address, the private
-port and the profile directory) and waits up to 15 seconds for the verified
-endpoint.
+(`browser_unavailable`). The command line comes from
+`Browser.getBrowserCommandLine` when the browser answers it (only browsers
+started with `--enable-automation` do, such as one launched by an older
+bridge) and otherwise from `SystemInfo.getInfo`'s `commandLine` string, where
+the profile must be followed by a space or the end (Windows may quote it);
+see `stream_cdp_verified` in `src/bridge/stream_source_cdp.odin`. If nothing
+listens, it launches Chromium with the documented flags (`--headless=new`
+unless headed, `--no-first-run`, `--no-default-browser-check`, loopback
+debugging address, the private port and the profile directory) and waits up
+to 15 seconds for the verified endpoint.
+
+The launch has no `--enable-automation`: that flag sets `navigator.webdriver`
+to `true` and shows the automation infobar, and sign-in pages such as
+Google's refuse such a browser. Nothing overrides the user agent or client
+hints. Agents, viewers and the bridge drive the browser over the debugging
+port alone (the CDP proxy, screencast frames, input and control gating need
+nothing more).
+
+`[bridge] browser_headless` (default `true`) chooses the launch mode. With
+`false` the browser opens a window, and its user agent says `Chrome/<major>`
+rather than `HeadlessChrome/<major>`. That needs a display in the bridge's
+environment. New tabs still get a 1280x800 content area
+(`Browser.setContentsSize`). The setting is read when the bridge starts and
+applies only to a launch: a shared browser that is already running is reused
+whatever its mode. To switch, the owner closes the shared browser; the next
+session or agent connection launches it in the configured mode.
+
+```toml
+[bridge]
+browser_headless = false
+```
 
 Shared sessions never run in a browser listening on the agent port, which
 agents would reach without the proxy's control checks. If a verified browser

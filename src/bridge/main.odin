@@ -44,6 +44,11 @@ Bridge_Config :: struct {
 	recall_prompt_context_enabled, recall_message_context_enabled: bool,
 	browser_cdp_port: u16,
 	browser_binary: string, // [bridge].browser_binary at startup; launches read the live bridge_browser_binary_get (browser_config.odin).
+	// [bridge].browser_headless = false: launch the shared browser with a
+	// window (browser_launch_args). Inverted so the zero value, which tests and
+	// any config-less path see, stays headless. A running browser is reused
+	// whatever its mode.
+	browser_headed: bool,
 	video_encoder: string, // [bridge].video_encoder (ffmpeg); see browser_record.odin.
 	fs_root: string,
 	fs_read_page_bytes: i64,
@@ -630,6 +635,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		cfg.pty_host_runtime = loaded.config.bridge.pty_host_runtime
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
 		cfg.browser_binary = loaded.config.bridge.browser_binary
+		cfg.browser_headed = loaded.config.bridge.browser_headless_configured && !loaded.config.bridge.browser_headless
 		cfg.video_encoder = loaded.config.bridge.video_encoder
 		cfg.model_pricing_refresh_enabled = loaded.config.bridge.model_pricing_refresh_enabled
 		// REQ-XM-4: only an explicitly present [bridge].local_proxy_enabled key
