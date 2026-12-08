@@ -11,10 +11,14 @@ on:
     paths:
       - 'src/launcher/**'
       - '.github/workflows/launcher.yml'
+      - 'ci/pins.json'
+      - 'scripts/ci/install-odin.sh'
   pull_request:
     paths:
       - 'src/launcher/**'
       - '.github/workflows/launcher.yml'
+      - 'ci/pins.json'
+      - 'scripts/ci/install-odin.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,19 +38,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-      - name: Build ham-launcher (flake-pinned Odin)
+      - name: Install Odin (pinned in ci/pins.json, SHA-256 verified)
+        run: scripts/ci/install-odin.sh
+      - name: Build ham-launcher (pinned Odin)
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.cache/heimdall-tests"
-          nix develop -c odin version
-          nix develop -c odin build src/launcher -collection:odin_test=src -vet -strict-style -out:"$HOME/.cache/heimdall-tests/ham-launcher"
+          odin version
+          odin build src/launcher -collection:odin_test=src -vet -strict-style -out:"$HOME/.cache/heimdall-tests/ham-launcher"
           "$HOME/.cache/heimdall-tests/ham-launcher" --version
       - name: Test src/launcher/core
-        run: nix develop -c odin test src/launcher/core -collection:odin_test=src -vet -strict-style -out:"$HOME/.cache/heimdall-tests/launcher-core-test"
+        run: odin test src/launcher/core -collection:odin_test=src -vet -strict-style -out:"$HOME/.cache/heimdall-tests/launcher-core-test"
 
   windows:
     name: launcher (windows-2022)
