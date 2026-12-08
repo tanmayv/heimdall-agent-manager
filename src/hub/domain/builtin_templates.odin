@@ -18,7 +18,8 @@ TEMPLATE_MD_BOT_WEB :: contracts.AGENT_TEMPLATE_MD_BOT_WEB
 TEMPLATE_MD_EMPTY :: contracts.AGENT_TEMPLATE_MD_EMPTY
 
 // builtin_template returns the built-in template for id, or ok = false when id is
-// not a compiled-in template (curator is reserved but has no compiled body).
+// not a compiled-in template. tmpl_curator is compiled too; its migration-035 row
+// stays in the templates table and must equal the compiled copy (drift test).
 builtin_template :: proc(id: string) -> (Template, bool) {
 	b, ok := contracts.agent_scaffold_builtin_template(id)
 	if !ok do return {}, false

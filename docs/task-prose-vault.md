@@ -70,6 +70,11 @@ The same rules apply to what an agent reads through `ham-ctl`: `task show`,
 `task list`, `task comments` and `task fetch`, and bot `channel read` and
 `channel history`. Comments and inbound channel messages are shown in the
 unverified block, since the Hub legitimately stores them as plain text.
+Plan bodies are shown in the unverified block too, and review findings,
+questions and their options in the inline form. Handoff fields (summaries,
+decisions, dead ends and next steps) are withheld when unsealed. A field the
+Bridge does not recognise is shown as one line, so a newly added Hub field
+cannot start a new instruction line.
 
 The browser seals task titles and descriptions, agent instructions and template
 persona and instructions on save. While the vault is locked it refuses the save

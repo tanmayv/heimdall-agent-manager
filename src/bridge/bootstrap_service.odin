@@ -677,8 +677,7 @@ bridge_bootstrap_render_template :: proc(template_body, template_id, manifest_js
 
 // F6/F11: AGENTS.md variables. A built-in template's persona and instructions
 // come from this bridge's compiled copy, whatever the Hub sends. A user's custom
-// template is sealed by the UI, so with a vault its plain text is refused; the
-// reserved curator template has no compiled body yet and stays fenced. Agent
+// template is sealed by the UI, so with a vault its plain text is refused. Agent
 // instructions and project fields are sealed by the UI; with a vault, plain text
 // there is legacy and is fenced. Short identifying values are folded to one
 // plain line. Caller owns the result.
@@ -687,7 +686,6 @@ bridge_bootstrap_template_variable :: proc(name, value: string, template_id := "
 	switch name {
 	case "template_persona", "template_instructions":
 		// Built-in templates never reach here: render_template uses the compiled copy.
-		if template_id == contracts.AGENT_TEMPLATE_CURATOR_ID do return bridge_sealed_open(value, .Fence)
 		return bridge_sealed_open(value, .Refuse)
 	case "agent_instructions", "project_description":
 		return bridge_sealed_open(value, .Fence)
@@ -1411,4 +1409,6 @@ bridge_bootstrap_scaffold_drift :: proc(kind, name, hub_hash, compiled: string) 
 	want := contracts.agent_scaffold_hash(compiled, context.temp_allocator)
 	if hub_hash == want do return
 	fmt.eprintfln("bridge bootstrap: Hub %s %q differs from this bridge's compiled copy; using the bridge copy", kind, bridge_pty_notice_text(name, PTY_NOTICE_NAME_MAX, context.temp_allocator))
+	// Owner-visible too: the structured bridge log reaches the Hub's per-bridge ring.
+	blog_warn(.agent_scaffold_drift, blog_sym(.stage, .skill if kind == "skill" else .agents_template))
 }

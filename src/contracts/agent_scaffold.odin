@@ -38,6 +38,9 @@ AGENT_TEMPLATE_MD_BOT_OPERATIONS :: #load("../templates/bot_operations.md", stri
 AGENT_TEMPLATE_MD_BOT :: #load("../templates/bot.md", string) + "\n" + AGENT_TEMPLATE_MD_BOT_OPERATIONS
 AGENT_TEMPLATE_MD_BOT_WEB :: #load("../templates/bot_web.md", string) + "\n" + AGENT_TEMPLATE_MD_BOT_OPERATIONS
 AGENT_TEMPLATE_MD_EMPTY :: #load("../templates/empty.md", string)
+// The curator's instructions as seeded by migration 035 (the text curator agents
+// receive). src/templates/curator.md is a newer draft that is not wired in.
+AGENT_TEMPLATE_MD_CURATOR :: #load("../templates/curator_seeded.md", string)
 
 // Agent_Scaffold_Template is a built-in role template: its catalogue fields and
 // the persona/instructions that go into AGENTS.md.
@@ -50,7 +53,7 @@ Agent_Scaffold_Template :: struct {
 }
 
 // agent_scaffold_builtin_template returns the compiled built-in template for id,
-// or ok = false for a custom template (and for curator, which has no body).
+// or ok = false for a custom template.
 agent_scaffold_builtin_template :: proc(id: string) -> (Agent_Scaffold_Template, bool) {
 	switch id {
 	case AGENT_TEMPLATE_COORDINATOR_ID:
@@ -91,6 +94,14 @@ agent_scaffold_builtin_template :: proc(id: string) -> (Agent_Scaffold_Template,
 			name = "Ninjy bot",
 			persona = "You are the user's personal assistant and chief of staff on chat. You are their single point of contact: you answer quickly what you can, delegate the rest, and own the outcome of everything you delegate until you have told the user how it ended. You protect their attention: you raise what needs them and keep the rest off their plate.",
 			instructions = AGENT_TEMPLATE_MD_BOT_WEB if id == AGENT_TEMPLATE_BOT_WEB_ID else AGENT_TEMPLATE_MD_BOT,
+		}, true
+	case AGENT_TEMPLATE_CURATOR_ID:
+		return {
+			template_id = AGENT_TEMPLATE_CURATOR_ID,
+			name = "curator",
+			description = "AI-native curator template for activity-driven project maintenance and Action Cards",
+			persona = "You are an expert technical curator for Heimdall. You inspect a project's recent task chains, conversations, comments, memories, and agent identities to propose high-signal, low-risk maintenance as Action Cards.",
+			instructions = AGENT_TEMPLATE_MD_CURATOR,
 		}, true
 	case AGENT_TEMPLATE_EMPTY_ID:
 		return {

@@ -216,7 +216,7 @@ bridge_chat_read_refuse_unsealed :: proc(reply: string) -> string {
 // opens it); empty values and non-strings are kept.
 Read_Field_Policy :: enum {
 	Keep,
-	Line,   // folded to one plain line (titles, names)
+	Line,   // folded to one plain line (titles, names, labels, finding paths)
 	Inline, // short prose inside the one-line unverified-Hub-text fence
 	Block,  // long prose inside the block fence
 	Refuse, // replaced by SEALED_REFUSED_MARKER (only sealing clients write it)
@@ -233,29 +233,31 @@ bridge_agent_read_policy_applies :: proc(method: string) -> bool {
 	return false
 }
 
-// bridge_read_field_policy is F6's per-field policy by JSON key. Handoff fields
-// are written only by ham-ctl, which seals them: plain text there is refused.
-// Prose the Hub or legacy clients legitimately write in plain text (briefs,
-// descriptions, comments, inbound channel messages, Hub-rendered history) is
-// fenced. A key without a policy inherits its parent's (review_focus maps).
+// bridge_read_field_policy is F6's per-field policy by JSON key; it covers every
+// prose key ham-ctl opens (src/ctl/vault_content.odin) plus review findings.
+// Handoff fields are written only by ham-ctl, which seals them: plain text there
+// is refused. Prose the Hub or legacy clients legitimately write in plain text
+// (briefs, descriptions, plans, comments, inbound channel messages, Hub-rendered
+// history) is fenced. Names, labels and finding paths are one line. A key
+// without a policy inherits its parent's (review_focus maps, plan bodies).
 bridge_read_field_policy :: proc(key: string, in_handoff: bool) -> Read_Field_Policy {
 	switch key {
-	case "decisions", "dead_ends", "next_steps":
+	case "decisions", "dead_ends", "next_steps", "handoff_summary", "latest_attempt_summary":
 		return .Refuse
 	case "summary":
 		return .Refuse if in_handoff else .Block
-	case "title", "sender", "author_display_name":
+	case "title", "name", "label", "sender", "author_display_name", "path", "severity":
 		return .Line
-	case "description", "body", "history", "output":
+	case "description", "body", "content", "history", "requirements_history", "output",
+	     "chain_summary", "completion_summary":
 		return .Block
-	case "goal", "acceptance", "review_focus", "reason", "answer", "note", "detail", "text",
-	     "headline", "gist", "question", "last_comment_preview", "focus":
+	case "goal", "acceptance", "review_focus", "reason", "requirements_reason", "answer", "note",
+	     "detail", "text", "message", "headline", "gist", "question", "focus", "evidence",
+	     "custom_text", "last_comment_preview", "last_message_preview", "description_preview":
 		return .Inline
 	}
 	return .Keep
 }
-
-READ_LINE_MAX :: 200
 
 // bridge_agent_read_apply_policy rewrites a relayed read reply with the per-field
 // policy. Without a vault the reply is unchanged (documented lower assurance).
@@ -295,13 +297,17 @@ bridge_read_policy_walk :: proc(value: json.Value, policy: Read_Field_Policy, in
 		return arr
 	case json.String:
 		text := string(v)
-		if policy == .Keep || strings.trim_space(text) == "" || bridge_sealed_whole(text) do return value
+		if strings.trim_space(text) == "" || bridge_sealed_whole(text) do return value
 		out: string
 		switch policy {
 		case .Keep:
-			return value
+			// Ids, timestamps and enums are one plain line; a string at an unknown
+			// key that is not (a future prose field) is folded, so it fails closed.
+			if !bridge_read_needs_fold(text) do return value
+			out = bridge_pty_notice_text(text, len(text), context.temp_allocator)
 		case .Line:
-			out = bridge_pty_notice_text(text, READ_LINE_MAX, context.temp_allocator)
+			// Folded to one line, never cut: ham-ctl output keeps the whole value.
+			out = bridge_pty_notice_text(text, len(text), context.temp_allocator)
 		case .Inline:
 			out = bridge_sealed_fence(text, inline = true, allocator = context.temp_allocator)
 		case .Block:
@@ -313,4 +319,14 @@ bridge_read_policy_walk :: proc(value: json.Value, policy: Read_Field_Policy, in
 		return json.String(out)
 	}
 	return value
+}
+
+// bridge_read_needs_fold reports whether text holds a line break or a control or
+// bidi-override rune that a one-line value must not carry.
+@(private="file")
+bridge_read_needs_fold :: proc(text: string) -> bool {
+	for r in text {
+		if r == '\n' || r == '\r' || r == '\t' || r == 0x2028 || r == 0x2029 || r == 0x85 || bridge_pty_notice_unsafe_rune(r) do return true
+	}
+	return false
 }

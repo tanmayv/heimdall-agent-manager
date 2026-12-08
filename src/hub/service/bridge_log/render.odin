@@ -33,6 +33,7 @@ render_title :: proc(code: string) -> string {
 	case .pty_host_spawn_failed:      return "Could not start the PTY host daemon"
 	case .pty_host_unreachable:       return "The PTY host daemon is not answering"
 	case .pty_host_exited:            return "The PTY host daemon exited"
+	case .agent_scaffold_drift:       return "The Hub sent agent instructions that differ from this bridge's built-in copy; the bridge used its own. Run the same release on the Hub and the bridge, or check the Hub for tampering"
 	case .pty_host_stale:             return "A stale PTY host daemon from an earlier install is running; it is replaced once it hosts no agents"
 	case .acp_runtime_unavailable:    return "The PTY host cannot host ACP runtimes yet; ACP stays unavailable until a re-probe succeeds"
 	case .agent_launch_failed:        return "Agent launch failed"
