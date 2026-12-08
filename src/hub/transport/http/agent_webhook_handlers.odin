@@ -49,22 +49,25 @@ agent_webhook_handler :: proc(ctx:rawptr,req:Request)->Response {
   ingress.headers=[]contracts.HTTP_Header{
    {name="Content-Type",value="application/json"},
    {name="Authorization",value=strings.concatenate({"Bearer ",params.webhook_secret},context.temp_allocator)},
+   // The owner's test send is signed here; the bearer secret is still required.
+   {name=webhooks.SIGNATURE_HEADER,value=webhooks.sign(row.signing_secret,string(body)) if row.signing_secret!="" else ""},
   }
   return event_webhook_receive(wh,ingress,inst.agent_instance_id,owner)
  }
  input:=webhooks.Input{name=params.name,dedupe_header=params.dedupe_header}
  operation:=verb
  if verb=="enable" || verb=="disable" {operation="update";input.enabled=verb=="enable"}
- row,token,e:=webhooks.mutate(wh.service,owner,params.id,operation,input)
+ row,token,e,signing_secret:=webhooks.mutate(wh.service,owner,params.id,operation,input)
  defer domain.event_webhook_destroy(&row)
  defer delete(token)
+ defer delete(signing_secret)
  if e.code!=.None do return action_error(e,req.request_id)
  if verb=="delete" do return action_response(req,struct{deleted:bool}{true})
  if token!="" {
   status:=201 if verb=="create" else 200
   bearer_url:=strings.concatenate({strings.trim_right(h.public_app_origin,"/"),"/api/v1/hooks/",row.webhook_id},context.temp_allocator)
   secret_url:=strings.concatenate({bearer_url,"/",token},context.temp_allocator)
-  result:=action_response(req,struct{webhook:domain.Event_Webhook,token,bearer_url,secret_url:string}{row,token,bearer_url,secret_url},status)
+  result:=action_response(req,struct{webhook:domain.Event_Webhook,token,bearer_url,secret_url:string,signing_secret:string `json:"signing_secret,omitempty"`}{row,token,bearer_url,secret_url,signing_secret},status)
   result.sensitive=true
   return result
  }

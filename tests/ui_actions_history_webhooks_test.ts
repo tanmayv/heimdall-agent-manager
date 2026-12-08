@@ -16,7 +16,10 @@ test('webhook creation shows credentials once, dismisses and rotates with confir
   const row = { webhook_id: 'wh_one', name: 'CI', dedupe_header: 'Idempotency-Key', enabled: true, last_received_at: '' };
   globalThis.fetch = (async (url: any, init: any = {}) => {
     const method = init.method || 'GET'; calls.push({ url: String(url), method, body: init.body && JSON.parse(init.body) });
-    const data = method === 'GET' ? [] : method === 'PATCH' ? { ...row, ...JSON.parse(init.body) } : { webhook: row, token: String(url).endsWith('/rotate') ? 'rotated-secret' : 'once-secret' };
+    const patch = init.body ? JSON.parse(init.body) : {};
+    const data = method === 'GET' ? [] : method === 'PATCH'
+      ? ('signing' in patch ? (patch.signing ? { webhook: { ...row, signing_required: true }, signing_secret: 'whsig_once' } : { ...row, signing_required: false }) : { ...row, ...patch })
+      : { webhook: row, token: String(url).endsWith('/rotate') ? 'rotated-secret' : 'once-secret' };
     return new Response(JSON.stringify({ data }), { headers: { 'content-type': 'application/json' } });
   }) as any;
   let root: any;
@@ -64,6 +67,19 @@ test('webhook creation shows credentials once, dismisses and rotates with confir
     await React.act(async () => byId('webhook-dedupe-save-wh_one').closest('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
     assert.deepEqual(calls.find(c => c.method === 'PATCH')?.body, { dedupe_header: 'X-GitHub-Delivery' });
     assert.equal((byId('webhook-dedupe-header-wh_one') as HTMLInputElement).value, 'X-GitHub-Delivery');
+    // Optional body signing: the signing secret is shown once, without a new token.
+    await click('webhook-signing-wh_one');
+    assert.deepEqual(calls.filter(c => c.method === 'PATCH').at(-1)?.body, { signing: true });
+    assert.equal((byId('webhook-signing-secret') as HTMLInputElement).value, 'whsig_once');
+    assert.equal(byId('webhook-token'), null, 'turning signing on issues no new token');
+    assert.match(doc.body.textContent!, /X-Heimdall-Signature-256: sha256=/);
+    await click('webhook-secret-dismiss');
+    assert.equal(byId('webhook-signing-secret'), null);
+    assert.match(doc.body.textContent!, /Signed requests only/);
+    assert.equal(byId('webhook-signing-wh_one').textContent, 'Stop requiring signatures');
+    await click('webhook-signing-wh_one');
+    assert.deepEqual(calls.filter(c => c.method === 'PATCH').at(-1)?.body, { signing: false });
+    assert.equal(byId('webhook-signing-wh_one').textContent, 'Require signed requests');
     dom.window.confirm = () => false;
     await click('webhook-rotate-wh_one');
     assert.equal(calls.filter(c => c.url.endsWith('/rotate')).length, 0);
