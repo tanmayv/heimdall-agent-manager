@@ -124,6 +124,7 @@ Task_Chain_Search_State :: struct {
 	vault_locked: bool,
 	message_recall_seen_mu: sync.Mutex,
 	message_recall_seen: map[string]^Recall_Message_IDs, // conversation → rendered citation IDs
+	message_recall_resets: Recall_Message_Resets, // fresh-session resets; under message_recall_seen_mu
 }
 
 bridge_task_chain_search_state: Task_Chain_Search_State
@@ -577,10 +578,12 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 	// An unlocked keyring refresh invalidates the index, not the history of
 	// hints already shown. Only a vault lock ends that history.
 	seen: map[string]^Recall_Message_IDs
+	resets: Recall_Message_Resets
 	if locked {
 		sync.mutex_lock(&state.message_recall_seen_mu)
 		seen = state.message_recall_seen
 		state.message_recall_seen = nil
+		resets = recall_message_resets_detach(&state.message_recall_resets)
 		sync.mutex_unlock(&state.message_recall_seen_mu)
 	}
 	state.ready = false
@@ -588,6 +591,7 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 	sync.rw_mutex_unlock(&state.mutex)
 	task_chain_search_index_close(&old)
 	recall_message_seen_destroy(seen)
+	recall_message_resets_destroy(&resets)
 }
 
 bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {

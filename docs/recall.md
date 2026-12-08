@@ -112,6 +112,14 @@ quote metadata stays with the original chat message and does not seed a hint.
 The Bridge reserves citations while a hint is pending and remembers them
 only at dispatch. It releases the reservation for a dropped hint and clears
 this history and pending hints on vault lock. Notice queues carry only sealed hint text.
+An item cited once is not hinted again in the same conversation while the
+agent keeps its context. When the agent starts a fresh session, the Bridge
+forgets that conversation's history, so a relevant item can be hinted once
+more. A fresh session is any launch from the Hub (start, restart, reconfigure,
+context rollover) or a provider clearing its context in place (Claude
+`/clear`). A resumed session (ACP session load, Codex thread resume, a
+reattached runtime) or a compaction keeps the history. A hint confirmed only
+after the reset is not remembered.
 The optional recall debug output records a request number, queue and query
 time, candidate count and numeric outcome. Set
 `recall_message_context_enabled = false` under `[bridge]` to disable

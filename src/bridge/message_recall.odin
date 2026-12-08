@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import contracts "odin_test:contracts"
 
 
 RECALL_MESSAGE_BUDGET :: time.Second
@@ -45,7 +46,9 @@ recall_message_seen_destroy :: proc(seen: map[string]^Recall_Message_IDs) {
 
 // Caller holds the seen-set mutex. Only persistent identifiers are retained, not
 // queries, excerpts or scores. Vault transitions detach and destroy the map.
-recall_message_remember :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit) {
+// instance, when known, is the agent the hint was delivered to, so an in-process
+// fresh session (an extension session start with source clear) can find it.
+recall_message_remember :: proc(state: ^Task_Chain_Search_State, conversation: string, hits: []Task_Chain_Search_Hit, instance := "") {
 	a := runtime.default_allocator()
 	if state.message_recall_seen == nil {
 		state.message_recall_seen = make(map[string]^Recall_Message_IDs, a)
@@ -57,6 +60,86 @@ recall_message_remember :: proc(state: ^Task_Chain_Search_State, conversation: s
 		state.message_recall_seen[strings.clone(conversation, a)] = ids
 	}
 	for hit in hits do if hit.id not_in ids^ do ids^[strings.clone(hit.id, a)] = {}
+	if instance == "" do return
+	r := &state.message_recall_resets
+	if r.conversation == nil do r.conversation = make(map[string]string, a)
+	if previous, found := r.conversation[instance]; found {
+		if previous == conversation do return
+		delete(previous, a)
+		r.conversation[instance] = strings.clone(conversation, a)
+	} else {
+		r.conversation[strings.clone(instance, a)] = strings.clone(conversation, a)
+	}
+}
+
+// Fresh-session resets of the sent-hint record (REQ-HRST). An agent that starts
+// with an empty context no longer has the hints shown to its conversation, so
+// the record is dropped and a relevant item can be cited again. A resumed or
+// compacted session keeps its context and its record.
+//
+// epoch counts resets. A notice reserved before a reset of its conversation
+// carries the older epoch; its late delivery confirmation must not put the
+// previous session's IDs back (recall_message_reset_since).
+Recall_Message_Resets :: struct {
+	epoch: u64,
+	at: map[string]u64, // conversation → epoch of its latest reset
+	conversation: map[string]string, // instance → conversation whose hints it was shown
+}
+
+// Caller holds the seen-set mutex.
+recall_message_resets_detach :: proc(r: ^Recall_Message_Resets) -> (out: Recall_Message_Resets) {
+	out = r^
+	r.at, r.conversation = nil, nil
+	return
+}
+
+recall_message_resets_destroy :: proc(r: ^Recall_Message_Resets) {
+	a := runtime.default_allocator()
+	for conversation in r.at do delete(conversation, a)
+	delete(r.at)
+	for instance, conversation in r.conversation { delete(instance, a); delete(conversation, a) }
+	delete(r.conversation)
+	r.at, r.conversation = nil, nil
+}
+
+// Caller holds the seen-set mutex. True when the conversation was reset after
+// a notice reserved at epoch.
+recall_message_reset_since :: proc(state: ^Task_Chain_Search_State, conversation: string, epoch: u64) -> bool {
+	at, found := state.message_recall_resets.at[conversation]
+	return found && at > epoch
+}
+
+// A provider that clears its context inside the running process (Claude /clear)
+// reports a session start with source clear. startup is a launch (already
+// reset on the launch path); resume and compact keep the context.
+recall_message_session_cleared :: proc(ev: contracts.Ext_Event) -> bool {
+	return ev.kind == .Session && ev.session_phase == "start" && ev.session_source == "clear"
+}
+
+// Drops one conversation's sent-hint record. With no conversation, the one the
+// instance was last shown hints in is used. Takes only the seen-set mutex: no
+// index lock, model, SQLite or transport, so it is safe on the launch path.
+recall_message_forget :: proc(state: ^Task_Chain_Search_State, conversation: string, instance := "") {
+	a := runtime.default_allocator()
+	sync.mutex_lock(&state.message_recall_seen_mu)
+	defer sync.mutex_unlock(&state.message_recall_seen_mu)
+	r := &state.message_recall_resets
+	target := conversation
+	if target == "" do target = r.conversation[instance]
+	if target == "" do return
+	r.epoch += 1
+	if r.at == nil do r.at = make(map[string]u64, a)
+	if _, found := r.at[target]; found {
+		r.at[target] = r.epoch
+	} else {
+		r.at[strings.clone(target, a)] = r.epoch
+	}
+	if key, ids := delete_key(&state.message_recall_seen, target); ids != nil {
+		for id in ids^ do delete(id, a)
+		delete(ids^)
+		free(ids, a)
+		delete(key, a)
+	}
 }
 
 recall_audience_from_json :: proc(object: json.Object) -> Recall_Audience {

@@ -118,7 +118,22 @@ test_pty_launch_newer_generation_replaces_live_child :: proc(t: ^testing.T) {
 	defer pty_host_test_restore_socket(pty_host_test_swap)
 
 	launch :: proc(id: string, run_count: int, epoch: string) -> string {
-		return fmt.aprintf(`{{"agent_instance_id":"%s","run_count":%d,"launch_epoch":"%s","instance_token":"hit_%s~%s","effective_transport":"pty","provider":"future","model":"model"}}`, id, run_count, epoch, id, epoch)
+		return fmt.aprintf(`{{"agent_instance_id":"%s","run_count":%d,"launch_epoch":"%s","instance_token":"hit_%s~%s","effective_transport":"pty","provider":"future","model":"model","conversation_id":"chat_pty_supersede_case"}}`, id, run_count, epoch, id, epoch)
+	}
+	// Hints shown to the running session (REQ-HRST): a duplicate or refused
+	// launch keeps them; a fresh launch forgets them.
+	room :: "chat_pty_supersede_case"
+	citation :: "ktop_18ee000000000789:section:1"
+	recall_state := &bridge_task_chain_search_state
+	sync.mutex_lock(&recall_state.message_recall_seen_mu)
+	recall_message_remember(recall_state, room, {{id = citation}}, id)
+	sync.mutex_unlock(&recall_state.message_recall_seen_mu)
+	defer {
+		hint_route_test_forget(room)
+		sync.mutex_lock(&recall_state.message_recall_seen_mu)
+		resets := recall_message_resets_detach(&recall_state.message_recall_resets)
+		sync.mutex_unlock(&recall_state.message_recall_seen_mu)
+		recall_message_resets_destroy(&resets)
 	}
 	// (b) Same generation, same assertion: a duplicate of the live launch.
 	same := launch(id, 7, "launch_a")
@@ -132,6 +147,7 @@ test_pty_launch_newer_generation_replaces_live_child :: proc(t: ^testing.T) {
 	ok, detail, _ = bridge_runtime_launch_agent("other", other)
 	testing.expect(t, !ok && strings.contains(detail, "refusing duplicate launch"), detail)
 	testing.expect_value(t, host.closes, 0)
+	testing.expect(t, hint_route_test_seen(room, citation), "a duplicate or refused launch keeps the sent-hint record")
 	// (a) Strictly newer generation with a fresh epoch: the older child is closed
 	// and the launch proceeds (here to a deterministic bootstrap failure).
 	newer := launch(id, 8, "launch_b")
@@ -141,4 +157,5 @@ test_pty_launch_newer_generation_replaces_live_child :: proc(t: ^testing.T) {
 	testing.expect_value(t, host.closes, 1)
 	testing.expect_value(t, host.spawns, 0)
 	testing.expect_value(t, bridge_agent_instance_run_count(id), 8)
+	testing.expect(t, !hint_route_test_seen(room, citation), "a fresh launch forgets the hints its predecessor was shown")
 }
