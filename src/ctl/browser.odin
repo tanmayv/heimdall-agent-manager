@@ -32,6 +32,7 @@ ctl_browser_usage :: proc() {
 	fmt.println("ham-ctl browser scroll <id> --dy <px> [--dx <px>] [--ref e123 | --x --y]")
 	fmt.println("ham-ctl browser record start <id> [--max-seconds N]               record the tab (default 120 s, at most 600)")
 	fmt.println("ham-ctl browser record stop <id> [--out f.mp4] [--artifact [--name n]]  stop and save the MP4")
+	fmt.println("<id> is a session id or a Browser tab link (https://.../#/streams/<id>, as Copy link gives it).")
 	fmt.println("Coordinates are CSS pixels in the tab's viewport. Input and navigation exit 3 while a person has control: wait, then retry.")
 }
 
@@ -56,6 +57,23 @@ CTL_BROWSER_VALUE_FLAGS :: [?]string{"--ref", "--text", "--x", "--y", "--dx", "-
 	"--bridge-endpoint", "--agent-token", "--task", "--chain", "--description"}
 @(private = "file")
 CTL_BROWSER_BOOL_FLAGS :: [?]string{"--json", "--full-page", "--artifact", "--submit", "--clear", "--agent-mode"}
+
+CTL_BROWSER_LINK_MARKER :: "#/streams/"
+
+// The session id in a command's <id> argument: the bare id, or a Browser tab
+// link as the Copy link button and `ham-ctl browser open` give it
+// (<any origin>/#/streams/<id>, or just #/streams/<id>). ok is false unless
+// the id is 32 lowercase hex characters.
+ctl_browser_session_arg :: proc(arg: string) -> (id: string, ok: bool) {
+	id = strings.trim_space(arg)
+	if at := strings.index(id, CTL_BROWSER_LINK_MARKER); at >= 0 {
+		id = id[at + len(CTL_BROWSER_LINK_MARKER):]
+		// A link may carry a trailing slash or a query after the id.
+		if end := strings.index_any(id, "/?&#"); end >= 0 do id = id[:end]
+	}
+	if !contracts.browser_session_id_valid(id) do return "", false
+	return id, true
+}
 
 // Parses argv (the whole command line). err is a usage problem.
 ctl_browser_parse :: proc(argv: []string) -> (req: Ctl_Browser_Request, err: string) {
@@ -121,8 +139,9 @@ ctl_browser_parse :: proc(argv: []string) -> (req: Ctl_Browser_Request, err: str
 	}
 	if err != "" do return {}, err
 	if req.verb != "tabs" && req.verb != "open" {
-		p.session_id = args[0]
-		if !contracts.browser_session_id_valid(p.session_id) do return {}, "a session id is 32 lowercase hex characters (see `ham-ctl browser tabs`)"
+		id, id_ok := ctl_browser_session_arg(args[0])
+		if !id_ok do return {}, "give a session id (32 lowercase hex characters) or a Browser tab link ending in #/streams/<id> (see `ham-ctl browser tabs`)"
+		p.session_id = id
 	}
 	p.ref, p.text, p.format = values["--ref"], values["--text"], values["--format"]
 	p.full_page, p.submit, p.clear = flags["--full-page"], flags["--submit"], flags["--clear"]
@@ -218,6 +237,12 @@ ctl_browser_exec :: proc(endpoint, token: string, argv: []string) -> (result: Ct
 		if req.json_out do result.stdout = strings.concatenate({raw, "\n"}, context.temp_allocator)
 		message := reply.error.message if reply.error.message != "" else "the Bridge refused the command"
 		result.stderr = fmt.tprintf("ham-ctl browser %s: %s (%s)\n", ctl_browser_verb_label(req.verb), message, reply.error.code)
+		if reply.error.code == "not_found" && req.params.session_id != "" {
+			// A well-formed id this Bridge does not know: links work across
+			// bridges, sessions do not.
+			result.stderr = fmt.tprintf("%sham-ctl browser: tab %s is not on this bridge: it may be open on another bridge (machine), or it was closed\n",
+				result.stderr, req.params.session_id)
+		}
 		result.exit_code = CTL_BROWSER_EXIT_HUMAN_CONTROL if reply.error.code == "human_control" else 1
 		return
 	}

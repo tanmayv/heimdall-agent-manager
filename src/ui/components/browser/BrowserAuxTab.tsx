@@ -31,6 +31,7 @@ import {
   browserControlLabel,
   browserEndedMessage,
   browserErrorMessage,
+  browserTabLink,
   browserTabTitle,
   containSize,
   normalizeBrowserUrl,
@@ -319,6 +320,7 @@ function BrowserSessionView({ sessionId, isMobile = false, preferStream = false,
             />
           </label>
         </form>
+        <CopyTabLinkButton sessionId={sessionId} size={iconSize} />
         {canSwitch ? (
           <IconButton
             icon={desktop ? 'globe' : 'device'}
@@ -491,6 +493,32 @@ const cancelFrame = (handle: number) => {
  * only once no tab shows the session (retainDesktopBrowserViews). The control
  * state frames it, and the agent cursor is drawn over it by the app.
  */
+/**
+ * Copies this tab's link (<origin>/#/streams/<id>), for a person to hand the
+ * exact tab to an agent or open it on another device. Icon-only; the icon and
+ * tooltip read "Copied" for a moment after a copy.
+ */
+function CopyTabLinkButton({ sessionId, size }: { sessionId: string; size: 'sm' | 'md' }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <IconButton
+      icon={copied ? 'check' : 'link'}
+      label={copied ? 'Copied' : 'Copy link'}
+      size={size}
+      data-debug-id="browser-copy-link"
+      onClick={() => {
+        void navigator.clipboard?.writeText(browserTabLink(sessionId, window.location.origin))
+          .then(() => setCopied(true), () => undefined);
+      }}
+    />
+  );
+}
+
 function DesktopBrowserViewport({ host, sessionId, bridgeId, url, live, pageVisible, viewer, cursor, control, onError }: {
   host: DesktopBrowserHost;
   sessionId: string;

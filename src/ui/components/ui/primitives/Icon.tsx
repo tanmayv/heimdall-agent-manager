@@ -65,6 +65,7 @@ export type IconName =
   | 'folder-open'
   | 'file'
   | 'copy'
+  | 'link'
   | 'download'
   | 'clock'
   | 'calendar'
@@ -211,6 +212,13 @@ const PATHS: Record<IconName, ReactElement> = {
     <g fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
       <rect x="9" y="9" width="11" height="11" rx="2" />
       <path d="M5 15V6a2 2 0 0 1 2-2h8" />
+    </g>
+  ),
+  // A chain link: "copy a link to this". Same weight as `copy`, which it sits beside.
+  link: (
+    <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
     </g>
   ),
   download: (

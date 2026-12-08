@@ -82,6 +82,44 @@ test_browser_argv_parses_commands :: proc(t: ^testing.T) {
 	}
 }
 
+// Every <id> argument also takes a Browser tab link (any origin, or just the
+// #/streams/<id> part), as the Copy link button gives it.
+@(test)
+test_browser_session_arg_accepts_links :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	good := []string{
+		BROWSER_TEST_ID,
+		"https://heimdall.example/#/streams/" + BROWSER_TEST_ID,
+		"http://127.0.0.1:5173/app/#/streams/" + BROWSER_TEST_ID + "/",
+		"https://heimdall.example/#/streams/" + BROWSER_TEST_ID + "?from=chat",
+		"#/streams/" + BROWSER_TEST_ID,
+		"  #/streams/" + BROWSER_TEST_ID + "\n",
+	}
+	for arg in good {
+		id, ok := ctl_browser_session_arg(arg)
+		testing.expectf(t, ok && id == BROWSER_TEST_ID, "%q gives %q", arg, id)
+	}
+	bad := []string{
+		"",
+		"https://heimdall.example/#/streams/",
+		"https://heimdall.example/#/streams/not-a-session",
+		"https://heimdall.example/#/streams/0123456789ABCDEF0123456789ABCDEF",
+		"https://heimdall.example/#/streams/" + BROWSER_TEST_ID + "00",
+		"https://heimdall.example/#/agents/" + BROWSER_TEST_ID,
+		"streams/" + BROWSER_TEST_ID,
+	}
+	for arg in bad {
+		_, ok := ctl_browser_session_arg(arg)
+		testing.expectf(t, !ok, "%q is refused", arg)
+	}
+	req, err := ctl_browser_parse({"ham-ctl", "browser", "snapshot", "https://heimdall.example/#/streams/" + BROWSER_TEST_ID})
+	testing.expect(t, err == "" && req.params.session_id == BROWSER_TEST_ID, err)
+	req, err = ctl_browser_parse({"ham-ctl", "browser", "record", "start", "#/streams/" + BROWSER_TEST_ID})
+	testing.expect(t, err == "" && req.verb == "record_start" && req.params.session_id == BROWSER_TEST_ID, err)
+	req, err = ctl_browser_parse({"ham-ctl", "browser", "navigate", "https://h.example/#/streams/" + BROWSER_TEST_ID, "https://example.com/"})
+	testing.expect(t, err == "" && req.params.session_id == BROWSER_TEST_ID && req.params.url == "https://example.com/", err)
+}
+
 @(private = "file")
 browser_test_line :: proc(data: string) -> string {
 	return strings.concatenate({`{"v":1,"id":"ham-ctl-agent","ok":true,"data":`, data, "}\n"})
@@ -130,8 +168,11 @@ test_browser_exec_against_bridge :: proc(t: ^testing.T) {
 	testing.expect(t, result.stdout == "" && strings.contains(result.stderr, "(human has control, wait) (human_control)"), result.stderr)
 
 	failed := `{"v":1,"id":"ham-ctl-agent","ok":false,"error":{"code":"not_found","message":"no such browser session"}}` + "\n"
-	result, _ = browser_test_exec(t, failed, "ham-ctl", "browser", "reload", BROWSER_TEST_ID)
+	result, _ = browser_test_exec(t, failed, "ham-ctl", "browser", "reload", "https://ui.example/#/streams/" + BROWSER_TEST_ID)
 	testing.expect_value(t, result.exit_code, 1)
+	// An id this Bridge does not know may be a tab on another bridge, or closed.
+	testing.expect(t, strings.contains(result.stderr, "(not_found)\n") && strings.contains(result.stderr, "on another bridge") &&
+		strings.contains(result.stderr, "closed"), result.stderr)
 
 	result = ctl_browser_exec("tcp:127.0.0.1:1", "tok", {"ham-ctl", "browser", "click", BROWSER_TEST_ID})
 	testing.expect_value(t, result.exit_code, 2)

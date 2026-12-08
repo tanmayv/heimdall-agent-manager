@@ -46,6 +46,15 @@ export function isBrowserSessionId(id: unknown): id is string {
   return typeof id === 'string' && SESSION_ID.test(id);
 }
 
+/**
+ * The link to a Browser tab, as its Copy link button gives it: it opens the
+ * tab for its owner (SharedTabLink.tsx), and every `ham-ctl browser` command
+ * takes it in place of the session id.
+ */
+export function browserTabLink(sessionId: string, origin: string): string {
+  return `${origin.replace(/\/+$/, '')}/#/streams/${sessionId}`;
+}
+
 function envelope(type: string, payload: Record<string, unknown>) {
   return JSON.stringify({ type, protocol_version: BROWSER_PROTOCOL_VERSION, payload });
 }

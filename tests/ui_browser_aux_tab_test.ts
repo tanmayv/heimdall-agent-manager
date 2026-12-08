@@ -243,6 +243,42 @@ function pointer(dom: any, node: Element, type: string, x: number, y: number) {
   node.dispatchEvent(event);
 }
 
+test('Copy link copies the tab\'s #/streams link from an icon-only button with brief Copied feedback', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => json({ session_id: SID, bridge_id: 'brg_1', instance: '', url: 'https://example.com/', title: 'Example',
+      loading: false, can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 });
+    const copied: string[] = [];
+    Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async (text: string) => { copied.push(text); } }, configurable: true });
+    const { createRoot } = await import('react-dom/client');
+    const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+    const { browserTabLink } = await import('../src/ui/components/browser/browserProtocol.ts');
+    const inApp = await appProvider();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+    try {
+      await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+        sessionId: SID, onBindSession: () => {}, onReset: () => {}, onTitle: () => {},
+      }))));
+      await settle();
+      const button = q('browser-copy-link');
+      assert.ok(button, 'the toolbar has Copy link');
+      assert.ok(button.closest('[data-debug-id="browser-toolbar"]'));
+      assert.equal(button.getAttribute('aria-label'), 'Copy link');
+      assert.equal(button.getAttribute('title'), 'Copy link', 'the tooltip names it');
+      assert.equal(button.textContent, '', 'icon only, no text label');
+      assert.ok(button.querySelector('svg'));
+      await React.act(async () => button.click());
+      await settle();
+      assert.deepEqual(copied, [`http://localhost/#/streams/${SID}`]);
+      assert.equal(q('browser-copy-link').getAttribute('aria-label'), 'Copied');
+      assert.equal(q('browser-copy-link').getAttribute('title'), 'Copied');
+      assert.equal(browserTabLink(SID, 'https://h.example/'), `https://h.example/#/streams/${SID}`);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
 test('a bound Browser tab shows the page live, follows its title and forwards input only while it holds control', async () => {
   await withDom(async (dom) => {
     const requests: string[] = [];

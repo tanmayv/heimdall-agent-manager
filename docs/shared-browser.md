@@ -391,8 +391,11 @@ be open at once, each bound to its own session.
   or close.
 - **Toolbar:** back, forward, reload (spins while the page loads), the address
   bar (Enter navigates; a bare host gets `https://`; other schemes are refused
-  before they reach the Hub) and Take control / Release. The tab title follows
-  the page title.
+  before they reach the Hub), a Copy link icon button and Take control /
+  Release. The tab title follows the page title.
+- **Copy link** copies `<origin>/#/streams/<session_id>` for any bound
+  session, a person's or an agent's, stream or desktop; its icon and tooltip
+  read Copied for two seconds. Paste it to an agent to hand over that exact tab.
 - **Page:** frames are decoded with `createImageBitmap`, drawn on a canvas
   letterboxed into the panel and acknowledged after drawing. The viewer sends
   its size in device pixels after `browser_viewer_hello` and on resize, and
@@ -408,8 +411,14 @@ be open at once, each bound to its own session.
   refreshed on reconnect and on form changes), so the owner can answer them
   while watching.
 - **Shared-tab links:** `#/streams/<session_id>` (printed by
-  `ham-ctl stream share`) opens the agent's conversation with this tab
-  (`src/ui/components/browser/SharedTabLink.tsx`).
+  `ham-ctl stream share` and `ham-ctl browser open`, or copied with Copy link)
+  is resolved by `src/ui/components/browser/SharedTabLink.tsx`. An agent's
+  session opens the agent's conversation with this tab. A person's own session
+  opens in a Browser tab of the current workspace's side panel (the focused
+  conversation); in a window with no conversation open it opens in the
+  conversation whose stored side panel already holds that tab, and otherwise
+  asks the person to open a conversation first. An ended or foreign session
+  reads "no longer open" either way, so a link reveals nothing.
 - Only the active aux tab is mounted, so switching away closes that tab's
   viewer socket (the session keeps running) and switching back reconnects.
   Closing the tab leaves the session open; the tab's menu has **Close browser
@@ -568,6 +577,14 @@ instance must be running (in the run that holds the token).
 | `type <id> --text t [--ref r \| --x --y] [--clear] [--submit]` | `agent.browser.type` | clicks the target, then `Input.insertText`; `--clear` is select all (Control+A, Meta+A on macOS) and Backspace, `--submit` is Enter |
 | `press <id> <key>` | `agent.browser.press` | one key with optional `Alt+`, `Control+`, `Meta+`, `Shift+` |
 | `scroll <id> --dy px [--dx px] [--ref r \| --x --y]` | `agent.browser.scroll` | a wheel event at the target or the viewport centre |
+
+**Tab links.** Every `<id>` also accepts a Browser tab link: the full link from
+Copy link or `browser open` (any origin, such as
+`https://heimdall.example/#/streams/<id>`) or just `#/streams/<id>`. ham-ctl
+extracts the session ID and checks it is 32 lowercase hex characters before
+calling the bridge. A well-formed ID that the bridge does not know
+(`not_found`) adds a hint: the tab may be open on another bridge (sessions live
+on the bridge of the machine that opened them), or it was closed.
 
 **Visibility.** An agent sees the live sessions of the bridge's enrolled owner
 that a person opened (empty `instance`) and its own (opened with `browser
@@ -939,7 +956,8 @@ $HOME/.cache/heimdall-tests/bridge -tests:main.test_browser_hub_receive_routes_a
 
 Shared agent tabs: `main.test_stream_share_adopts_tab_as_browser_session`
 (bridge), `http.test_browser_session_secure_forms_follow_the_sharing_agent`
-(Hub) and `tests/ui_shared_tab_link_test.ts` (link page).
+(Hub) and `tests/ui_shared_tab_link_test.ts` (link page: agent and person
+sessions, ended or foreign links). Copy link: `tests/ui_browser_aux_tab_test.ts`.
 
 `main.test_browser_session_real_chromium` runs only with
 `HEIMDALL_TEST_CHROMIUM=/path/to/chrome`. It launches a private browser on a
@@ -977,7 +995,8 @@ the refusals while a person holds control, an agent-opened session, that a
 failed attach leaves no open connection, and that screenshots (viewport and
 full page) taken while a viewer watches keep every screencast frame at the
 tab's shape and settle on one still. On the
-ctl side, `main.test_browser_argv_parses_commands`,
+ctl side, `main.test_browser_session_arg_accepts_links`,
+`main.test_browser_argv_parses_commands`,
 `main.test_browser_exec_against_bridge`,
 `main.test_browser_screenshot_writes_png` and
 `main.test_browser_record_writes_mp4` run against a fake bridge endpoint.

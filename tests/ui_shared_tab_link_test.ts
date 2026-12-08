@@ -1,5 +1,6 @@
-// Shared-tab links (`ham-ctl stream share`): #/streams/<session_id> opens the
-// sharing agent's conversation with the session in a Browser tab. Also the
+// Shared-tab links (#/streams/<session_id>): an agent's session opens the
+// agent's conversation with the session in a Browser tab; a person's own
+// session opens in the current workspace's side panel. Also the
 // frame assembler and input pacing the Browser tab uses.
 import './helpers/vaultEndpointHarness.ts';
 import assert from 'node:assert/strict';
@@ -64,7 +65,7 @@ test('shell routing preserves shared-tab deep links', () => {
   assert.equal(resolveShellRoute('/streams/' + id, ''), '/streams/' + id);
 });
 
-test('a shared tab leads to the sharing agent; a person\'s own session leads nowhere', async () => {
+test('a shared tab leads to the sharing agent; a person\'s own session leads to the given side panel', async () => {
   const { sharedTabTarget } = await import('../src/ui/components/browser/SharedTabLink.tsx');
   const session = { sessionId: id, bridgeId: 'brg_1', instance: 'inst_a', url: 'https://docs.test/a', title: '',
     loading: false, canGoBack: false, canGoForward: false, control: 'none', viewers: 0 };
@@ -74,7 +75,32 @@ test('a shared tab leads to the sharing agent; a person\'s own session leads now
     content: { type: 'browser', sessionId: id, bridgeId: 'brg_1' },
     title: 'docs.test',
   });
+  // A person's own session opens in the given side panel, or nowhere.
   assert.equal(sharedTabTarget({ ...session, instance: '' }), undefined);
+  const place = { hash: '#/conversations/inst_b', treeId: { kind: 'agent' as const, agentInstanceId: 'inst_b' } };
+  assert.deepEqual(sharedTabTarget({ ...session, instance: '' }, place), {
+    ...place, content: { type: 'browser', sessionId: id, bridgeId: 'brg_1' }, title: 'docs.test',
+  });
+  assert.equal(sharedTabTarget(session, place)?.hash, '#/conversations/inst_a', 'an agent session ignores the place');
+});
+
+test('a person\'s session opens in the current workspace, else where its tab is stored, else nowhere', async () => {
+  const { configureStore } = await import('@reduxjs/toolkit');
+  const { default: auxPanes } = await import('../src/ui/store/auxPanesSlice.ts');
+  const { default: workspaceLayout, setLayoutFromUrl } = await import('../src/ui/store/workspaceLayoutSlice.ts');
+  const { personTabPlace } = await import('../src/ui/components/browser/SharedTabLink.tsx');
+  const store = configureStore({ reducer: { auxPanes, workspaceLayout } });
+  const stored = { isOpen: false, agentPanes: {
+    inst_files: { tabs: [{ id: 'files', content: { type: 'files' } }] },
+    'chain:ch_1': { tabs: [{ id: `browser__${id}`, content: { type: 'browser', sessionId: id, bridgeId: 'brg_1' } }] },
+  } } as any;
+  assert.equal(personTabPlace(store.getState(), null, id), undefined, 'no workspace, nothing stored');
+  assert.deepEqual(personTabPlace(store.getState(), stored, id), { treeId: { kind: 'chain', chainId: 'ch_1' }, hash: '#/conversations/chain:ch_1' });
+  assert.equal(personTabPlace(store.getState(), stored, 'f'.repeat(32)), undefined, 'only a strip holding this tab');
+  store.dispatch(setLayoutFromUrl({ ids: ['inst_b', 'inst_c'], focusedId: 'inst_c' }));
+  assert.deepEqual(personTabPlace(store.getState(), stored, id), {
+    treeId: { kind: 'agent', agentInstanceId: 'inst_c' }, hash: '#/conversations/inst_b+inst_c?focused=inst_c',
+  }, 'the open workspace wins and keeps its split');
 });
 
 // ---- The link page ------------------------------------------------------------
@@ -106,13 +132,16 @@ const json = (data: unknown, status = 200) => new Response(JSON.stringify(status
 
 const settle = () => React.act(async () => { for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve)); });
 
-async function renderLink(dom: any, sessionId: string) {
+async function renderLink(dom: any, sessionId: string, workspaceIds: string[] = []) {
   const { createRoot } = await import('react-dom/client');
   const { Provider } = await import('react-redux');
   const { configureStore } = await import('@reduxjs/toolkit');
   const { default: auxPanes } = await import('../src/ui/store/auxPanesSlice.ts');
+  const { default: workspaceLayout, setLayoutFromUrl } = await import('../src/ui/store/workspaceLayoutSlice.ts');
   const { default: SharedTabLinkPage } = await import('../src/ui/components/browser/SharedTabLink.tsx');
-  const store = configureStore({ reducer: { auxPanes } });
+  const store = configureStore({ reducer: { auxPanes, workspaceLayout } });
+  // The workspace the person had open before following the link.
+  if (workspaceIds.length > 0) store.dispatch(setLayoutFromUrl({ ids: workspaceIds }));
   const root = createRoot(dom.window.document.getElementById('root')!);
   await React.act(async () => root.render(React.createElement(Provider, { store }, React.createElement(SharedTabLinkPage, { sessionId }))));
   await settle();
@@ -156,6 +185,43 @@ test('a share link opens the agent conversation with the session in a Browser ta
   });
 });
 
+const personSession = { session_id: id, bridge_id: 'brg_1', instance: '', url: 'https://docs.test/', title: 'Docs',
+  loading: false, can_go_back: false, can_go_forward: false, control: 'none', viewers: 1 };
+
+test('a link to a person\'s own tab opens it in the current workspace\'s side panel', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => json(personSession);
+    const { selectAuxPane } = await import('../src/ui/store/auxPanesSlice.ts');
+    const { AUX_PANES_STORAGE_KEY } = await import('../src/ui/utils/clientPersistence.ts');
+    const { store, root } = await renderLink(dom, id, ['inst_b']);
+    try {
+      assert.equal(dom.window.location.hash, '#/conversations/inst_b');
+      const pane = selectAuxPane(store.getState(), { kind: 'agent', agentInstanceId: 'inst_b' });
+      assert.equal(pane?.activeTabId, `browser__${id}`);
+      assert.deepEqual(pane?.tabs.find((tab: any) => tab.id === `browser__${id}`)?.content, { type: 'browser', sessionId: id, bridgeId: 'brg_1' });
+      const stored = JSON.parse(dom.window.localStorage.getItem(AUX_PANES_STORAGE_KEY)!);
+      assert.equal(stored.agentPanes.inst_b.activeTabId, `browser__${id}`);
+    } finally {
+      await React.act(async () => root.unmount());
+    }
+  });
+});
+
+test('a link to a person\'s tab with no conversation open asks for one', async () => {
+  await withDom(async (dom) => {
+    (globalThis as any).fetch = async () => json(personSession);
+    const view = await renderLink(dom, id);
+    try {
+      assert.equal(dom.window.location.hash, '#/streams/' + id, 'stays on the link');
+      assert.match(view.q('shared-tab-link').textContent, /Open a conversation first/);
+      assert.doesNotMatch(view.q('shared-tab-link').textContent, /no longer open/);
+      assert.ok(view.q('shared-tab-home'));
+    } finally {
+      await React.act(async () => view.root.unmount());
+    }
+  });
+});
+
 test('a link to an ended, foreign or malformed session explains itself and offers Home', async () => {
   await withDom(async (dom) => {
     let calls = 0;
@@ -178,6 +244,19 @@ test('a link to an ended, foreign or malformed session explains itself and offer
       assert.equal(calls, 1, 'a malformed ID is not looked up');
     } finally {
       await React.act(async () => view.root.unmount());
+    }
+    // Ended or foreign reads the same with a workspace open, so a link to a
+    // person's tab reveals nothing either.
+    for (const status of [404, 403]) {
+      (globalThis as any).fetch = async () => json({ code: status === 404 ? 'not_found' : 'forbidden', message: 'x' }, status);
+      dom.window.location.hash = '#/streams/' + id;
+      view = await renderLink(dom, id, ['inst_b']);
+      try {
+        assert.match(view.q('shared-tab-link').textContent, /no longer open/, `HTTP ${status}`);
+        assert.equal(dom.window.location.hash, '#/streams/' + id);
+      } finally {
+        await React.act(async () => view.root.unmount());
+      }
     }
   });
 });
