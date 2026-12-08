@@ -761,7 +761,8 @@ bridge_pty_host_task_nudge_notice :: proc(task_id, target_role: string, task_tit
 	if tid == "" do tid = "unknown"
 	role := bridge_pty_notice_text(target_role, PTY_NOTICE_NAME_MAX, ta)
 	if role == "" do role = "participant"
-	title := bridge_pty_notice_text(task_title, PTY_NOTICE_TITLE_MAX, ta)
+	// A sealed title is opened first, so its plaintext is folded too.
+	title := bridge_pty_notice_text(bridge_decrypt_embedded_vault_tokens(task_title, ta), PTY_NOTICE_TITLE_MAX, ta)
 	if title != "" {
 		return strings.concatenate({"Nudge: you have been nudged on \"", title, "\" (", tid, ") (", role, "). Run '" + agent_runtime.CTL_SHIM_INVOCATION + " task list' and complete your assignment."})
 	}
@@ -820,7 +821,8 @@ bridge_pty_host_deliver_task_nudge :: proc(socket, instance, task_id, target_rol
 // Caller owns the returned string.
 bridge_pty_host_task_nudge_line :: proc(task_id, target_role, human_message: string, task_title: string = "") -> string {
 	// The Hub's human_message is typed into the terminal: one plain line, capped.
-	if line := bridge_pty_notice_text(human_message, PTY_NOTICE_LINE_MAX); line != "" do return line
+	opened := bridge_decrypt_embedded_vault_tokens(human_message, context.temp_allocator)
+	if line := bridge_pty_notice_text(opened, PTY_NOTICE_LINE_MAX); line != "" do return line
 	else do delete(line)
 	return bridge_pty_host_task_nudge_notice(task_id, target_role, task_title)
 }
