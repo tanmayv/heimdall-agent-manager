@@ -77,7 +77,12 @@ startup_activation_is_catalog_driven :: proc(t: ^testing.T) {
 	err := json.unmarshal_string(`{"provider":"future-provider","base_args":["--load","/repo/extensions/native"],"starter_prompt":"First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.","extension":{"load_args":["--load"],"load_path_suffix":"extensions/native"}}`, &provider)
 	testing.expect(t, err == nil)
 	profile := bridge_provider_profile_from_catalog(provider)
-	testing.expect(t, bridge_provider_extension_expected(profile, "absent"), "explicit catalog loader predicts extension")
+	// Launch args never come from the catalog: only a compiled recipe (or the
+	// user's sealed profile args) can carry the loader.
+	testing.expect_value(t, len(profile.base_args), 0)
+	testing.expect(t, !bridge_provider_extension_expected(profile, "absent"), "catalog base_args do not reach the launch")
+	profile.base_args = []string{"--load", "/repo/extensions/native"}
+	testing.expect(t, bridge_provider_extension_expected(profile, "absent"), "explicit loader in the launch args predicts extension")
 	profile.base_args = nil
 	testing.expect(t, bridge_provider_extension_expected(profile, "present"), "discovered present extension predicts startup")
 	for state in ([]string{"", "unknown", "absent", "disabled", "outdated", "error", "unsupported"}) {

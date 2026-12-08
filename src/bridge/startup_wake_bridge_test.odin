@@ -285,7 +285,7 @@ startup_wake_preserved_old_child_after_bootstrap_failure_is_replaced_on_retry ::
 	pty_host_test_swap := pty_host_test_install_socket(path)
 	defer pty_host_test_restore_socket(pty_host_test_swap)
 
-	command := bridge_wake_launch_command_json("retry", id, "task", "worker", "future", "model", "agent", "name", "chain", "title", "coordinator", "", "", run_count = 5)
+	command := bridge_wake_launch_command_json("retry", id, "task", "worker", "pi", "model", "agent", "name", "chain", "title", "coordinator", "", "", run_count = 5)
 	ok, detail, _ := bridge_runtime_launch_agent("retry", command)
 	testing.expect(t, !ok && strings.contains(detail, "bootstrap failed"), "failure occurs after generation N token persistence")
 	testing.expect_value(t, bridge_agent_instance_run_count(id), 5)
@@ -318,16 +318,17 @@ startup_wake_preserved_old_child_after_bootstrap_failure_is_replaced_on_retry ::
 		h.served = true
 	})
 	defer thread.destroy(http_worker)
-	// Supply a provider-neutral catalog/path with an executable test command.
+	// Supply a registered PTY provider whose discovered path is an executable
+	// test command (a catalog-only provider would need a sealed profile binary).
 	models := []Bridge_Catalog_Model{{model_id = "model", label = "model", state = "active"}}
-	providers := []Bridge_Catalog_Provider{{provider = "future", display_name = "future", binary = "/bin/sh", model_flag = "--model", state = "active", models = models}}
+	providers := []Bridge_Catalog_Provider{{provider = "pi", display_name = "Pi", binary = "pi", state = "active", models = models}}
 	snapshot := Bridge_Provider_Catalog_Snapshot{providers = providers}
 	prev_catalog, prev_loaded := bridge_provider_catalog_snapshot, bridge_provider_catalog_loaded
 	bridge_provider_catalog_snapshot, bridge_provider_catalog_loaded = &snapshot, true
 	defer { bridge_provider_catalog_snapshot, bridge_provider_catalog_loaded = prev_catalog, prev_loaded }
 	prev_paths, prev_paths_loaded := bridge_provider_paths, bridge_provider_paths_loaded
 	bridge_provider_paths = make([dynamic]Bridge_Provider_Path)
-	append(&bridge_provider_paths, Bridge_Provider_Path{provider = "future", state = "present", resolved_path = "/bin/sh"})
+	append(&bridge_provider_paths, Bridge_Provider_Path{provider = "pi", state = "present", resolved_path = "/bin/sh"})
 	bridge_provider_paths_loaded = true
 	defer { bridge_provider_paths, bridge_provider_paths_loaded = prev_paths, prev_paths_loaded }
 	old_cache := bootstrap_global_cache

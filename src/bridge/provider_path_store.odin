@@ -160,7 +160,8 @@ bridge_provider_probe_targets :: proc(filter: []string) -> [dynamic]Bridge_Provi
 		if selected {
 			append(&targets, Bridge_Provider_Probe_Target{
 				provider = strings.clone(provider.provider),
-				extension = provider.extension,
+				// The detect argv is the compiled one, never the catalog's.
+				extension = bridge_provider_profile_from_catalog(provider).extension,
 			})
 		}
 	}
@@ -466,6 +467,9 @@ bridge_provider_discover_not_ready_frames :: proc(request_id: string, now: time.
 }
 
 bridge_provider_resolve_path :: proc(provider: string) -> (string, bool) {
+	// Without a profile only a registered provider has a binary: a catalog-only
+	// one runs solely from a binary the user sealed into its profile.
+	if !bridge_provider_launch_allowed(provider, nil) do return "", false
 	bridge_provider_paths_init()
 	sync.rw_mutex_shared_lock(&bridge_provider_paths_mutex)
 	for item in bridge_provider_paths {
