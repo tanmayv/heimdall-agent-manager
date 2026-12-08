@@ -569,20 +569,36 @@ test_profile_model_report_custom_view_keeps_observed_provenance :: proc(t:^testi
 
 // REQ-AGYQ-6 part 2: a non-default Antigravity profile signs in under its own
 // GEMINI_HOME, so failing over to it reaches another account.
-agyq_profile :: proc(id: string, auth := "", home := "") -> Provider_Profile {
-	return Provider_Profile{profile_id = id, provider = "antigravity", enabled = true, config = Provider_Profile_Config{auth_method = auth, home_path = home}}
+agyq_profile :: proc(id: string, auth := "", home := "", created: i64 = 1700000000123) -> Provider_Profile {
+	return Provider_Profile{profile_id = id, provider = "antigravity", enabled = true, created_at = created, config = Provider_Profile_Config{auth_method = auth, home_path = home}}
+}
+
+// agyq_home_base points generated homes at a private temp dir (never HOME).
+agyq_home_base :: proc(t: ^testing.T, tag: string) -> string {
+	sync.mutex_lock(&g_profile_test_mu)
+	dir := fmt.tprintf("/tmp/ham-agyq-%s-%d-%d", tag, os.get_pid(), time.time_to_unix_nano(time.now()))
+	testing.expect(t, os.make_directory(dir, {.Read_User, .Write_User, .Execute_User}) == nil)
+	g_profile_test_home_base = dir
+	return dir
+}
+
+agyq_home_base_done :: proc(dir: string) {
+	g_profile_test_home_base = ""
+	_ = os.remove_all(dir)
+	sync.mutex_unlock(&g_profile_test_mu)
 }
 
 @(test)
 test_antigravity_profiles_launch_with_distinct_gemini_homes :: proc(t: ^testing.T) {
+	base_dir := agyq_home_base(t, "env"); defer agyq_home_base_done(base_dir)
 	base := []string{"HOME=/bridge/home", "PATH=/bin"}
 	a, b := agyq_profile("agy-a"), agyq_profile("agy-b", "oauth-personal")
 	env_a := profile_apply_env_plan(base, profile_env_plan(&a))
 	env_b := profile_apply_env_plan(base, profile_env_plan(&b))
 	home_a, home_b := profile_env_value(env_a, "GEMINI_HOME"), profile_env_value(env_b, "GEMINI_HOME")
-	testing.expect_value(t, home_a, profile_normalize_path("~/.heimdall-antigravity-agy-a"))
-	testing.expect_value(t, home_b, profile_normalize_path("~/.heimdall-antigravity-agy-b"))
-	testing.expect(t, home_a != home_b && filepath.is_abs(home_a))
+	testing.expect_value(t, home_a, profile_join(base_dir, ".heimdall-antigravity-agy-a-1700000000123"))
+	testing.expect_value(t, home_b, profile_join(base_dir, ".heimdall-antigravity-agy-b-1700000000123"))
+	testing.expect(t, home_a != home_b)
 	// A Google sign-in goes to the profile's token file, not the shared keyring entry.
 	for env in ([][]string{env_a, env_b}) {
 		testing.expect_value(t, profile_env_value(env, "AGY_ACP_FORCE_FILE_STORAGE"), "1")
@@ -598,7 +614,7 @@ test_antigravity_profiles_launch_with_distinct_gemini_homes :: proc(t: ^testing.
 	// An API-key profile is isolated too but needs no SSH hint.
 	k := agyq_profile("agy-key", "gemini-api-key")
 	env_k := profile_apply_env_plan(base, profile_env_plan(&k))
-	testing.expect_value(t, profile_env_value(env_k, "GEMINI_HOME"), profile_normalize_path("~/.heimdall-antigravity-agy-key"))
+	testing.expect_value(t, profile_env_value(env_k, "GEMINI_HOME"), profile_join(base_dir, ".heimdall-antigravity-agy-key-1700000000123"))
 	testing.expect_value(t, profile_env_value(env_k, "SSH_CONNECTION"), "")
 	// An explicit home_path wins over the generated one; so does a GEMINI_HOME row.
 	c := agyq_profile("agy-c", home = "/srv/agy-c")
@@ -612,8 +628,41 @@ test_antigravity_profiles_launch_with_distinct_gemini_homes :: proc(t: ^testing.
 	testing.expect(t, strings.contains(hint, "AGY_ACP_FORCE_FILE_STORAGE=1") && strings.contains(hint, "SSH_CONNECTION='127.0.0.1 0 127.0.0.1 0'"), hint)
 }
 
+// Review finding 2: a profile deleted and created again under the same id
+// must not reuse the earlier profile's sign-in.
+@(test)
+test_antigravity_recreated_profile_id_gets_a_fresh_home :: proc(t: ^testing.T) {
+	base_dir := agyq_home_base(t, "recreate"); defer agyq_home_base_done(base_dir)
+	d := bridge_provider_traits("antigravity")
+	old, recreated := agyq_profile("agy-work", created = 1700000000001), agyq_profile("agy-work", created = 1700000999999)
+	old_home := profile_config_dir(d, &old)
+	testing.expect_value(t, profile_prepare_private_home(&old), Profile_Error.None)
+	p1c_put(t, profile_join(old_home, "antigravity-cli/antigravity-oauth-token"), "account-a")
+	new_home := profile_config_dir(d, &recreated)
+	testing.expect(t, new_home != "" && new_home != old_home)
+	testing.expect_value(t, profile_prepare_private_home(&recreated), Profile_Error.None)
+	testing.expect(t, !os.exists(profile_join(new_home, "antigravity-cli/antigravity-oauth-token")))
+	// The same saved profile keeps its home across launches.
+	again := old
+	testing.expect_value(t, profile_config_dir(d, &again), old_home)
+}
+
+// Review finding 1: no bridge test may create a generated home under the real
+// HOME. Without the test base, a saved non-default profile generates none.
+@(test)
+test_antigravity_generated_home_never_touches_real_home_in_tests :: proc(t: ^testing.T) {
+	sync.mutex_lock(&g_profile_test_mu); defer sync.mutex_unlock(&g_profile_test_mu)
+	testing.expect_value(t, g_profile_test_home_base, "")
+	p := agyq_profile("ag_work")
+	testing.expect_value(t, profile_config_dir(bridge_provider_traits("antigravity"), &p), "")
+	testing.expect_value(t, profile_private_home(bridge_provider_traits("antigravity"), &p), "")
+	testing.expect_value(t, profile_prepare_runtime(&p), Profile_Error.None)
+	testing.expect(t, !os.exists(profile_normalize_path("~/.heimdall-antigravity-ag_work-1700000000123")))
+}
+
 @(test)
 test_antigravity_default_profile_env_is_unchanged :: proc(t: ^testing.T) {
+	base_dir := agyq_home_base(t, "default"); defer agyq_home_base_done(base_dir)
 	base := []string{"HOME=/bridge/home", "PATH=/bin", "GOOGLE_CLOUD_PROJECT=x"}
 	for auth in ([]string{"", "oauth-personal"}) {
 		d := agyq_profile("antigravity", auth)
@@ -624,7 +673,7 @@ test_antigravity_default_profile_env_is_unchanged :: proc(t: ^testing.T) {
 		testing.expect_value(t, profile_sign_in_env(&d), "")
 	}
 	// Other providers never get a generated home.
-	cl := Provider_Profile{profile_id = "work", provider = "claude"}
+	cl := Provider_Profile{profile_id = "work", provider = "claude", created_at = 1}
 	testing.expect_value(t, profile_env_value(profile_apply_env_plan(base, profile_env_plan(&cl)), "CLAUDE_CONFIG_DIR"), "")
 }
 
@@ -679,6 +728,18 @@ test_antigravity_private_home_links_shared_config_not_credentials :: proc(t: ^te
 	testing.expect_value(t, profile_private_home_populate(home, shared, entries), Profile_Error.None)
 	_, lerr := os.lstat(profile_join(home, "AGENTS.md"), context.temp_allocator)
 	testing.expect(t, lerr == .Not_Exist)
+	// Review: a folder inside a user-set home that links elsewhere (here into
+	// the shared dir) is never followed; the shared dir stays untouched.
+	linked := profile_join(dir, "profiles/agy-linked")
+	testing.expect(t, os.make_directory(linked, {.Read_User, .Write_User, .Execute_User}) == nil)
+	outside := profile_join(dir, "outside-config")
+	testing.expect(t, os.make_directory(outside, {.Read_User, .Write_User, .Execute_User}) == nil)
+	testing.expect(t, os.make_directory(profile_join(outside, "skills"), {.Read_User, .Write_User, .Execute_User}) == nil)
+	testing.expect(t, os.symlink(outside, profile_join(linked, "config")) == nil)
+	testing.expect_value(t, profile_private_home_populate(linked, shared, entries), Profile_Error.None)
+	sinfo, sierr := os.lstat(profile_join(outside, "skills"), context.temp_allocator)
+	testing.expect(t, sierr == nil && sinfo.type == .Directory, "the empty folder behind the link is kept")
+	testing.expect(t, !os.exists(profile_join(outside, "mcp_config.json")))
 	// A profile pointed at the bridge's own directory is not a private home.
 	q := agyq_profile("agy-q", home = profile_normalize_path(bridge_provider_config_dir(bridge_provider_traits("antigravity"), nil, nil)))
 	testing.expect_value(t, profile_private_home(bridge_provider_traits("antigravity"), &q), "")

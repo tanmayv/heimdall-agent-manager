@@ -610,7 +610,7 @@ test('mounted wizard validates identity, environment never reveals stored secret
     assert.ok(q('profile-config-home_path'));
     assert.match(
       dom.window.document.body.textContent || '',
-      /Sets GEMINI_HOME\. Leave blank for a private folder, ~\/\.heimdall-antigravity-antigravity_x, with its own sign-in\./,
+      /Sets GEMINI_HOME\. Leave blank for a private folder with its own sign-in\./,
     );
     await renderEditor('claude', null);
     assert.equal(q('profile-config-dir-mode'), null, 'older Hub (no profile_config_dir) hides the field');

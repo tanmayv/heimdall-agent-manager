@@ -153,7 +153,7 @@ profile_private_home_populate :: proc(home, shared: string, entries: []string) -
 		if os.make_directory(home, {.Read_User, .Write_User, .Execute_User}) != nil && !os.is_dir(home) do return .Path_Invalid
 	}
 	if shared == "" do return .None
-	for rel in entries do profile_private_home_link(profile_join(shared, rel), profile_join(home, rel))
+	for rel in entries do profile_private_home_link(profile_join(shared, rel), profile_join(home, rel), home)
 	return .None
 }
 
@@ -161,8 +161,17 @@ profile_private_home_populate :: proc(home, shared: string, entries: []string) -
 // stale link (the CLI creates these folders itself, and fails on a dangling
 // link). An empty placeholder the CLI made on a launch without the link is
 // replaced; a non-empty file or folder the profile owns is kept.
-profile_private_home_link :: proc(target, link: string) -> bool {
+profile_private_home_link :: proc(target, link, home: string) -> bool {
 	context.allocator = context.temp_allocator
+	// Only ever inside home: a folder on the way that is a symlink (e.g. a
+	// user's config -> ~/.gemini/config) must not redirect the change.
+	inside :: proc(path, home: string) -> bool {
+		real_home := bridge_fs_canonicalize_existing(home)
+		real := bridge_fs_canonicalize_existing(path)
+		return profile_env_name_equal(real, real_home) || strings.has_prefix(real, strings.concatenate({real_home, "/"})) ||
+			(ODIN_OS == .Windows && strings.has_prefix(real, strings.concatenate({real_home, "\\"})))
+	}
+	if !inside(filepath.dir(link), home) do return false
 	info, err := os.lstat(link, context.temp_allocator)
 	exists := err == nil
 	if err != nil && err != .Not_Exist do return false
@@ -189,6 +198,9 @@ profile_private_home_link :: proc(target, link: string) -> bool {
 		}
 	}
 	if err := bridge_make_directory_all(filepath.dir(link)); err != nil && !os.is_dir(filepath.dir(link)) do return false
+	if !inside(filepath.dir(link), home) do return false
+	// Windows: a file symlink needs elevation or Developer Mode; a failed link
+	// leaves that entry unshared (t3code copies config files there instead).
 	return os.symlink(target, link) == nil
 }
 

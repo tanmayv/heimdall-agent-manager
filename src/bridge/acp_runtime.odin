@@ -352,8 +352,11 @@ acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false, fault 
 acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
     // A profile with a private home signs in there, not in the bridge's own one.
     sign_in := ""
-    if pp, perr := profile_lookup(r.provider, r.profile); perr == .None {
-        if env := profile_sign_in_env(&pp); env != "" do sign_in = strings.concatenate({" Sign this profile in with ", env, " set."}, context.temp_allocator)
+    // The stored record is enough (names and paths only), so no runtime prepare.
+    if records, perr := profile_list(); perr == .None {
+        for &rec in records do if rec.profile_id == r.profile && rec.provider == r.provider {
+            if env := profile_sign_in_env(&rec); env != "" do sign_in = strings.concatenate({" Sign this profile in with ", env, " set."}, context.temp_allocator)
+        }
     }
     context.allocator = runtime.heap_allocator()
     hash := bridge_local_hash_token(r.epoch); defer delete(hash)

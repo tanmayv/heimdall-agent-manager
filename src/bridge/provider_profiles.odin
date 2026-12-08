@@ -216,6 +216,9 @@ profile_catalog_has :: proc(provider: string) -> bool {
 // Test seams (only read under ODIN_TEST; declared always so `odin check` of the
 // test files type-checks).
 g_profile_test_catalog: []string
+// Where generated private homes go under ODIN_TEST (profile_config_dir);
+// empty means none is generated, so no test writes to the real HOME.
+g_profile_test_home_base: string
 
 // profile_validate_metadata checks id namespace and metadata (amendment 1 §2).
 profile_validate_metadata :: proc(p: ^Provider_Profile) -> Profile_Error {

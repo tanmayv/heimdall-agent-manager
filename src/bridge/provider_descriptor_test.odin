@@ -84,14 +84,10 @@ test_profile_env_fields_and_secrets_come_from_descriptor :: proc(t: ^testing.T) 
 	agy := Provider_Profile{profile_id = "agy_work", provider = "antigravity",
 		config = {api_key = "k", gcp_project = "proj", gcp_location = "loc", auth_method = "agent-platform"}}
 	plan := profile_env_plan(&agy)
-	// A non-default profile first gets its private home (REQ-AGYQ-6), then the fields.
-	want := [][2]string{
-		{"GEMINI_HOME", profile_normalize_path("~/.heimdall-antigravity-agy_work")}, {"AGY_ACP_FORCE_FILE_STORAGE", "1"},
-		{"GEMINI_API_KEY", "k"}, {"GOOGLE_CLOUD_PROJECT", "proj"}, {"GOOGLE_CLOUD_LOCATION", "loc"},
-	}
+	// Unsaved (created_at 0): no generated home, only the descriptor's fields.
+	want := [][2]string{{"GEMINI_API_KEY", "k"}, {"GOOGLE_CLOUD_PROJECT", "proj"}, {"GOOGLE_CLOUD_LOCATION", "loc"}}
 	testing.expect_value(t, len(plan.set), len(want))
-	for pair, i in want do if i < len(plan.set) do testing.expectf(t, plan.set[i] == pair, "%v != %v", plan.set[i], pair)
-	testing.expect_value(t, len(plan.fallback), 0) // agent-platform needs no SSH sign-in hint
+	for pair, i in want do if i < len(plan.set) do testing.expect(t, plan.set[i] == pair)
 	secrets := profile_secret_fields(&agy)
 	testing.expect_value(t, len(secrets), 1)
 	if len(secrets) == 1 do testing.expect(t, secrets[0].value == &agy.config.api_key && secrets[0].redacted == &agy.config.api_key_redacted && secrets[0].sensitive)

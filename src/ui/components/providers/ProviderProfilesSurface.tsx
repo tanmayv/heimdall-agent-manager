@@ -172,7 +172,7 @@ export function ProfileRuntimeEditor({
     configDir?.field === 'home_path'
       ? row('home_path', 'Home directory', setsEnv(
           configDir.generated && profile.profile_id !== profile.provider
-            ? `Leave blank for a private folder, ~/.heimdall-${profile.provider}-${profile.profile_id}, with its own sign-in.`
+            ? 'Leave blank for a private folder with its own sign-in.'
             : 'Leave blank to inherit.',
         ))
       : null,
