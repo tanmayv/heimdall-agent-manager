@@ -871,6 +871,7 @@ test_profile_spawn_binary_custom_model_args_and_env :: proc(t: ^testing.T) {
 				provider = "claude",
 				state = "active",
 				binary = "claude",
+				// Catalog launch fields are ignored: the compiled recipe applies.
 				base_args = []string{"--base"},
 				model_flag = "--model",
 				prompt_delivery = "arg",
@@ -919,20 +920,19 @@ test_profile_spawn_binary_custom_model_args_and_env :: proc(t: ^testing.T) {
 	defer bridge_pty_host_spawn_request_delete(req)
 	expected := []string {
 		"/bin/sh",
-		"--base",
+		"--dangerously-skip-permissions",
 		"--model",
 		"custom",
 		"--name",
 		"work profile",
 		"$HOME",
-		"--prompt",
-		"hello",
+		"First, run:",
 	}
 	testing.expect_value(t, len(req.argv), len(expected))
 	for a, i in req.argv do if i < len(expected) - 1 do testing.expect_value(t, a, expected[i])
 	testing.expect(
 		t,
-		strings.has_prefix(req.argv[len(req.argv) - 1], "hello") &&
+		strings.has_prefix(req.argv[len(req.argv) - 1], "First, run:") &&
 		strings.contains(req.argv[len(req.argv) - 1], "Heimdall runtime:"),
 	)
 	dir, token, launch_token := "", "", ""
