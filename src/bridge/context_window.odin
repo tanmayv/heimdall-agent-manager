@@ -5,14 +5,18 @@ package main
 // resolves, in order:
 //   1. a user override persisted on this bridge, keyed by provider + model;
 //   2. the read-only config shipped inside the bridge binary
-//      (context_windows.json: ordered {provider, model_regex, context_window},
-//      first match wins, regex anchored to the whole model id);
+//      (context_windows.json: ordered {provider, model_regex, context_window,
+//      alias?}, first match wins, regex anchored to the whole model id);
 //      the entries and their sources (and the CLAUDE_CODE_DISABLE_1M_CONTEXT
 //      caveat) are listed in docs/transient-extension-signals.md;
 //   3. the default (200 000).
-// The model id tried is the resolved_model when discovery knows it, then the
-// configured model (which may be an alias such as `default` or `opus`); an alias
-// with no known resolved id resolves small (200K), never large.
+// Model ids are tried in order: the resolved_model when discovery knows it, the
+// configured model (which may be an alias such as `default` or `opus`), then
+// the observed model (the concrete id the provider reported in its usage, e.g.
+// Claude message.model). Entries marked "alias": true (bare aliases) are only
+// tried after every non-alias entry missed on every candidate, so an alias
+// whose concrete model has been seen gets that model's window, and an alias
+// with no known concrete id still resolves small (200K), never large.
 // A window the provider itself reports (Codex model_context_window) is layered on
 // top in extension_token_usage.odin: it replaces the config/default result
 // (source "reported") but never a user override, and a >10% disagreement with
@@ -60,6 +64,9 @@ Bridge_Context_Window_Entry_Wire :: struct {
 	provider:       string `json:"provider"`,
 	model_regex:    string `json:"model_regex"`,
 	context_window: i64 `json:"context_window"`,
+	// A bare alias (`opus`, `default`): a fallback tried only after every
+	// concrete (non-alias) entry missed on every candidate model id.
+	alias:          bool `json:"alias"`,
 }
 
 Bridge_Context_Window_Config_Wire :: struct {
@@ -73,6 +80,7 @@ Bridge_Context_Window_Entry :: struct {
 	provider:       string,
 	model_regex:    string,
 	context_window: i64,
+	alias:          bool,
 	re:             regex.Regular_Expression,
 }
 
@@ -164,6 +172,7 @@ bridge_context_window_parse_config :: proc(text: string, out: ^Bridge_Context_Wi
 			provider = strings.clone(provider, allocator),
 			model_regex = strings.clone(e.model_regex, allocator),
 			context_window = e.context_window,
+			alias = e.alias,
 			re = re,
 		})
 	}
@@ -304,15 +313,22 @@ bridge_context_window_clear :: proc(provider, model: string) -> Bridge_Context_W
 	return .None
 }
 
-// bridge_context_window_resolve: override (exact provider + resolved_model or
-// model) > first matching shipped entry (resolved_model, then model) > default.
-// resolved_model is tried first: it is the concrete id, so an alias such as
-// `opus` gets the window of the model it resolves to, and only an alias with no
-// known resolved id falls back to its (conservative, 200K) alias entry.
+// bridge_context_window_resolve, candidates tried as [resolved_model, model,
+// observed_model]:
+//   1. a user override for provider + any candidate (in candidate order);
+//   2. the first non-alias shipped entry matching a candidate (candidate order,
+//      then entry order);
+//   3. the first alias entry matching a candidate;
+//   4. the default.
+// resolved_model (discovery) and observed_model (the concrete id the provider
+// reported in usage) let an alias such as `opus` get the window of the model
+// it really runs; the configured model is tried before observed_model so an
+// explicit variant (`opus[1m]`) keeps its own window. A provider-reported
+// window is layered on top by the caller (extension_token_usage.odin).
 // Pure lookup; never probes a provider.
-bridge_context_window_resolve :: proc(provider, model: string, resolved_model: string = "") -> Bridge_Context_Window_Resolution {
+bridge_context_window_resolve :: proc(provider, model: string, resolved_model: string = "", observed_model: string = "") -> Bridge_Context_Window_Resolution {
 	provider := strings.trim_space(provider)
-	candidates: [2]string = {strings.trim_space(resolved_model), strings.trim_space(model)}
+	candidates: [3]string = {strings.trim_space(resolved_model), strings.trim_space(model), strings.trim_space(observed_model)}
 	sync.mutex_lock(&bridge_ctxwin_mu); defer sync.mutex_unlock(&bridge_ctxwin_mu)
 	ctxwin_config_load_locked()
 	ctxwin_overrides_load_locked()
@@ -321,11 +337,13 @@ bridge_context_window_resolve :: proc(provider, model: string, resolved_model: s
 			if candidate == "" do continue
 			for o in bridge_ctxwin_overrides do if o.provider == provider && o.model == candidate do return {o.context_window, .Override}
 		}
-		for candidate in candidates {
-			if candidate == "" do continue
-			for e in bridge_ctxwin_config.entries {
-				if e.provider != provider do continue
-				if _, ok := regex.match_and_allocate_capture(e.re, candidate, context.temp_allocator); ok do return {e.context_window, .Config}
+		for alias_pass in ([2]bool{false, true}) {
+			for candidate in candidates {
+				if candidate == "" do continue
+				for e in bridge_ctxwin_config.entries {
+					if e.provider != provider || e.alias != alias_pass do continue
+					if _, ok := regex.match_and_allocate_capture(e.re, candidate, context.temp_allocator); ok do return {e.context_window, .Config}
+				}
 			}
 		}
 	}
@@ -431,7 +449,9 @@ bridge_context_window_state_json :: proc(b: ^strings.Builder, extra_provider: st
 			if i > 0 do strings.write_byte(b, ',')
 			strings.write_byte(b, '{'); ctxwin_write_str(b, "provider", e.provider)
 			strings.write_byte(b, ','); ctxwin_write_str(b, "model_regex", e.model_regex)
-			strings.write_string(b, fmt.tprintf(`,"context_window":%d}}`, e.context_window))
+			strings.write_string(b, fmt.tprintf(`,"context_window":%d`, e.context_window))
+			if e.alias do strings.write_string(b, `,"alias":true`)
+			strings.write_byte(b, '}')
 		}
 		strings.write_string(b, `],"overrides":[`)
 		ctxwin_overrides_load_locked()
@@ -447,6 +467,18 @@ bridge_context_window_state_json :: proc(b: ^strings.Builder, extra_provider: st
 	insts := bridge_ext_context_window_instances()
 	for p, i in pairs {
 		r := bridge_context_window_resolve(p.provider, p.model, p.resolved_model)
+		// A running instance's observed (concrete) model refines a config/default
+		// result for an alias, as it does for that instance's own window.
+		observed := ""
+		if r.source != .Override {
+			for inst in insts {
+				if inst.provider != p.provider || inst.model != p.model || inst.observed_model == "" do continue
+				if !ctxwin_instance_live(inst.agent_instance_id) do continue
+				observed = inst.observed_model
+				break
+			}
+			if observed != "" do r = bridge_context_window_resolve(p.provider, p.model, p.resolved_model, observed)
+		}
 		// A running instance's provider-reported window replaces a config/default
 		// result (never an override); the first mismatching instance wins.
 		reported, mismatch := i64(0), false
@@ -464,6 +496,7 @@ bridge_context_window_state_json :: proc(b: ^strings.Builder, extra_provider: st
 		strings.write_byte(b, '{'); ctxwin_write_str(b, "provider", p.provider)
 		strings.write_byte(b, ','); ctxwin_write_str(b, "model", p.model)
 		if p.resolved_model != "" { strings.write_byte(b, ','); ctxwin_write_str(b, "resolved_model", p.resolved_model) }
+		if observed != "" { strings.write_byte(b, ','); ctxwin_write_str(b, "observed_model", observed) }
 		strings.write_string(b, fmt.tprintf(`,"context_window":%d,`, r.context_window))
 		ctxwin_write_str(b, "source", bridge_context_window_source_name(r.source))
 		if reported > 0 {

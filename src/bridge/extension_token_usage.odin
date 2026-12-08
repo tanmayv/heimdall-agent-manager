@@ -53,6 +53,10 @@ Bridge_Ext_Token_Usage :: struct {
 	// reported_window differs from the config/default resolution by > 10%.
 	// Never set while an override is in force.
 	window_mismatch:     bool,
+	// owned; concrete model id from the latest usage block that named one
+	// (usage.model, e.g. claude-opus-4-7 for an `opus` launch); "" = never
+	// reported. A change re-resolves the window (extension_ingest.odin).
+	observed_model:      string,
 	has_output_total:    bool,
 	output_tokens_total: i64,
 	compactions:         i64,
@@ -78,16 +82,20 @@ bridge_ext_token_usage_reset :: proc(u: ^Bridge_Ext_Token_Usage, session_id: str
 	delete(u.session_id); delete(u.context_source)
 	dirty, has_pushed, last_at, last_ctx := u.dirty, u.has_pushed, u.last_push_at_ms, u.last_push_context
 	window, source, resolved, resolved_src, reported, mismatch := u.context_window, u.window_source, u.resolved_window, u.resolved_source, u.reported_window, u.window_mismatch
+	// The observed model is part of the window state: it keeps resolving the
+	// same window after /clear, like the window fields above.
+	observed := u.observed_model
 	has_cap, supported := u.has_usage_cap, u.usage_supported
 	u^ = {}
 	u.session_id = new_id
 	u.dirty, u.has_pushed, u.last_push_at_ms, u.last_push_context = dirty, has_pushed, last_at, last_ctx
 	u.context_window, u.window_source, u.resolved_window, u.resolved_source, u.reported_window, u.window_mismatch = window, source, resolved, resolved_src, reported, mismatch
+	u.observed_model = observed
 	u.has_usage_cap, u.usage_supported = has_cap, supported
 }
 
 bridge_ext_token_usage_destroy :: proc(u: ^Bridge_Ext_Token_Usage) {
-	delete(u.session_id); delete(u.context_source)
+	delete(u.session_id); delete(u.context_source); delete(u.observed_model)
 	u^ = {}
 }
 
@@ -142,6 +150,9 @@ bridge_ext_token_usage_apply :: proc(u: ^Bridge_Ext_Token_Usage, ev: contracts.E
 			u.has_output_total = true
 			u.output_tokens_total = max(ev.usage.output_tokens_total, 0)
 		}
+		// The caller re-resolves the window when this changes (it may not take
+		// the window-config lock here).
+		bridge_ext_token_usage_observe_model(u, ev.usage.model)
 		changed = true
 	}
 	if changed {
@@ -149,6 +160,16 @@ bridge_ext_token_usage_apply :: proc(u: ^Bridge_Ext_Token_Usage, ev: contracts.E
 		u.dirty = true
 	}
 	return
+}
+
+// bridge_ext_token_usage_observe_model records a usage block's concrete model
+// id and reports whether it changed. "" (not reported) keeps the last one.
+bridge_ext_token_usage_observe_model :: proc(u: ^Bridge_Ext_Token_Usage, model: string) -> bool {
+	model := strings.trim_space(model)
+	if model == "" || model == u.observed_model do return false
+	delete(u.observed_model)
+	u.observed_model = strings.clone(model)
+	return true
 }
 
 bridge_ext_token_usage_window :: proc(u: Bridge_Ext_Token_Usage) -> i64 {
@@ -290,6 +311,7 @@ bridge_ext_token_usage_clone :: proc(u: Bridge_Ext_Token_Usage) -> Bridge_Ext_To
 	out := u
 	out.session_id = strings.clone(u.session_id)
 	out.context_source = strings.clone(u.context_source)
+	out.observed_model = strings.clone(u.observed_model)
 	out.dirty, out.has_pushed, out.last_push_at_ms, out.last_push_context = false, false, 0, 0
 	return out
 }

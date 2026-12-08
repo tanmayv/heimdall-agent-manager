@@ -7,7 +7,7 @@ package contracts
 //   {schema:"ham.ext.v1", provider, ext_version, event, ts, session_id,
 //    transcript_path?, agent:{id?,type?}, tool?:{name,use_id?,input?,response?},
 //    metrics?:{input_bytes,response_bytes,est_tokens},
-//    usage?:{context_tokens,output_tokens_total?,context_window?,source},
+//    usage?:{context_tokens,output_tokens_total?,context_window?,model?,source},
 //    usage_unavailable?:true,   (reader exists for provider but yielded nothing)
 //    payload}
 //
@@ -137,6 +137,11 @@ Ext_Usage :: struct {
 	has_output_tokens_total: bool,
 	context_window:          i64,
 	has_context_window:      bool,
+	// Concrete model id the provider reported for this usage (Claude
+	// message.model, Codex turn_context.model); "" = not reported. The bridge
+	// resolves the context window from it when the configured model is an
+	// alias such as `opus` (context_window.odin).
+	model:                   string, // owned
 	source:                  string, // owned
 }
 
@@ -195,7 +200,7 @@ ext_event_destroy :: proc(ev: ^Ext_Event) {
 	delete(ev.provider); delete(ev.ext_version); delete(ev.ts); delete(ev.session_id)
 	delete(ev.transcript_path); delete(ev.agent_id); delete(ev.agent_type); delete(ev.tool_name)
 	delete(ev.tool_use_id); delete(ev.file_path); delete(ev.activity_state); delete(ev.notification_type)
-	delete(ev.session_phase); delete(ev.session_source); delete(ev.usage.source)
+	delete(ev.session_phase); delete(ev.session_source); delete(ev.usage.source); delete(ev.usage.model)
 	delete(ev.compaction_phase); delete(ev.compaction_trigger)
 	for c in ev.capabilities do delete(c)
 	delete(ev.capabilities)
@@ -306,6 +311,7 @@ ext_parse_event :: proc(raw: string) -> (ev: Ext_Event, err: Ext_Error) {
 			ev.usage.output_tokens_total, ev.usage.has_output_tokens_total = ext_obj_int(u, "output_tokens_total")
 			ev.usage.context_window, ev.usage.has_context_window = ext_obj_int(u, "context_window")
 			ev.usage.source = ext_obj_string(u, "source")
+			ev.usage.model = ext_obj_string(u, "model")
 		}
 	}
 

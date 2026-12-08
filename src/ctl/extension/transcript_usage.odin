@@ -14,13 +14,19 @@ package extension
 //     context_tokens = input + cache_read + cache_creation of the LAST main-chain
 //     assistant usage. output_tokens_total is reported only when the whole file
 //     fits in the window (then the sum is exact, deduplicated per message.id);
-//     a partial window cannot yield a session total.
+//     a partial window cannot yield a session total. model = message.model of
+//     that same entry (the concrete id, e.g. claude-opus-4-7, even when the
+//     agent was launched with an alias such as `opus`).
 //   Codex: rollout event_msg {payload:{type:"token_count", info:{
 //     total_token_usage, last_token_usage, model_context_window}}}. From the last
 //     token_count with non-null info: context_tokens = last total_tokens minus
 //     reasoning_output_tokens (Codex's own "tokens in context window"),
 //     output_tokens_total = total_token_usage.output_tokens, context_window =
-//     model_context_window.
+//     model_context_window, model = turn_context.model of the newest
+//     turn_context line in the window before that token_count, when present.
+//
+// Transcript_Usage.model is allocated in context.temp_allocator (the hook
+// process is short-lived and writes it straight into the event).
 
 import json "core:encoding/json"
 import "core:os"
@@ -100,6 +106,8 @@ claude_usage_from_tail :: proc(tail: string, from_start: bool) -> (u: Transcript
 			u.context_tokens = claude_usage_int(usage, "input_tokens") +
 				claude_usage_int(usage, "cache_read_input_tokens") +
 				claude_usage_int(usage, "cache_creation_input_tokens")
+			model := strings.trim_space(json_get_string(json_get_object(value.(json.Object), "message"), "model"))
+			if model != "" do u.model = strings.clone(model, context.temp_allocator)
 			ok = true
 		}
 		json.destroy_value(value)
@@ -198,9 +206,30 @@ codex_usage_from_tail :: proc(tail: string) -> (u: Transcript_Usage, ok: bool) {
 		if perr != .None do continue
 		u, ok = codex_token_count(value)
 		json.destroy_value(value)
-		if ok do return u, true
+		if ok {
+			u.model = codex_turn_model(lines[:i])
+			return u, true
+		}
 	}
 	return {}, false
+}
+
+// codex_turn_model returns payload.model of the newest turn_context line in
+// lines ("" when none is in the window). temp allocator.
+@(private = "file")
+codex_turn_model :: proc(lines: []string) -> string {
+	for i := len(lines) - 1; i >= 0; i -= 1 {
+		if !strings.contains(lines[i], `"turn_context"`) do continue
+		value, perr := json.parse_string(lines[i], json.DEFAULT_SPECIFICATION, true)
+		if perr != .None do continue
+		defer json.destroy_value(value)
+		root, is_obj := value.(json.Object)
+		if !is_obj || json_get_string(root, "type") != "turn_context" do continue
+		model := strings.trim_space(json_get_string(json_get_object(root, "payload"), "model"))
+		if model == "" do continue
+		return strings.clone(model, context.temp_allocator)
+	}
+	return ""
 }
 
 @(private = "file")
@@ -248,6 +277,10 @@ ext_event_usage :: proc(eb: ^Ext_Event_Builder, u: Transcript_Usage, ok: bool) {
 	if u.has_context_window {
 		strings.write_string(b, `,"context_window":`)
 		strings.write_string(b, int_text(buf[:], int(u.context_window)))
+	}
+	if u.model != "" {
+		strings.write_string(b, `,"model":`)
+		json_write_string(b, u.model)
 	}
 	strings.write_string(b, `,"source":`)
 	json_write_string(b, u.source)
