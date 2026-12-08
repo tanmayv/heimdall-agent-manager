@@ -7,7 +7,8 @@
  * selection a launch runs, without launching). Shared by the agent runtime pane (an
  * instance on a group) and the Providers page (a group's validity on a bridge).
  */
-import { Badge, Button, Icon, Spinner, Text } from '@ui';
+import { useState } from 'react';
+import { Badge, Button, Icon, Modal, Spinner, Text } from '@ui';
 import { providerDisplayName } from '../agentSettings/RuntimeSection';
 import { apiErrorText } from '../../api/cookieFetch';
 import { isRuntimeTransport, runtimeTransportTraits } from '../../api/runtimeTransport';
@@ -150,12 +151,35 @@ export interface ProviderGroupStatusProps {
   /** Repeat the group's name in the header (off where a card already titles it). */
   showName?: boolean;
   touch?: boolean;
+  /**
+   * Restart the instance on this entry once (REQ-AGYQ-9): shown as "Use this" on
+   * every entry that is not active and can launch. Absent: no action (Providers page).
+   */
+  onUseEntry?: (entry: ProviderGroupEntry) => void;
+  /** A runtime action is in flight: "Use this" is disabled. */
+  useEntryDisabled?: boolean;
+  /** Position whose "Use this" restart is in flight (-1: none). */
+  useEntryPending?: number;
+  /** A turn is running: "Use this" asks first, since the restart stops it. */
+  confirmUseEntry?: boolean;
   'data-debug-id'?: string;
 }
 
-function EntryRow({ entry, label, isActive, isNext, skip, onClear, clearing, touch }: {
+/** Skip reasons a pick can override: a cooldown (the pick's point), ACP not ready (it runs in PTY). */
+const PICKABLE_SKIPS = new Set(['cooling_down', 'acp_not_ready', 'excluded']);
+
+/** "Use this" is offered on an entry that is not the active one and could launch on this bridge. */
+export function providerGroupEntryPickable(isActive: boolean, skip?: ProviderGroupSkip): boolean {
+  return !isActive && (!skip || PICKABLE_SKIPS.has(skip.reason));
+}
+
+export const USE_ENTRY_TURN_NOTE = 'A turn is running. Restarting on this entry stops it now.';
+
+export function EntryRow({ entry, label, isActive, isNext, skip, onClear, clearing, touch, onUse, using = false, useDisabled = false }: {
   entry: ProviderGroupEntry; label: string; isActive: boolean; isNext: boolean;
   skip?: ProviderGroupSkip; onClear?: () => void; clearing: boolean; touch: boolean;
+  /** Restart on this entry (shown only when the entry is pickable). */
+  onUse?: () => void; using?: boolean; useDisabled?: boolean;
 }) {
   return (
     <li
@@ -174,6 +198,14 @@ function EntryRow({ entry, label, isActive, isNext, skip, onClear, clearing, tou
           Retry now
         </Button>
       ) : null}
+      {onUse && providerGroupEntryPickable(isActive, skip) ? (
+        <Button variant="ghost" size="sm" loading={using} disabled={useDisabled && !using} onClick={onUse}
+          data-debug-id={`provider-group-entry-${entry.position}-use`} className={touch ? 'min-h-11' : ''}
+          aria-label={`Use ${label}`}
+          leading={using ? undefined : <Icon name="play" size="sm" />}>
+          Use this
+        </Button>
+      ) : null}
     </li>
   );
 }
@@ -185,6 +217,14 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
     { skip: props.skipPreview || !bridgeId },
   );
   const [clearCooldowns, clearState] = useClearProviderGroupCooldownsMutation();
+  // The entry a "Use this" is waiting to confirm (a turn is running).
+  const [confirming, setConfirming] = useState<ProviderGroupEntry | null>(null);
+  const onUseEntry = props.onUseEntry;
+  const pickEntry = (entry: ProviderGroupEntry) => {
+    if (!onUseEntry) return;
+    if (props.confirmUseEntry) setConfirming(entry);
+    else onUseEntry(entry);
+  };
   const view = providerGroupStatusView(group, previewQuery.data, active);
   const entries = orderedEntries(group);
   const label = (e: ProviderGroupEntry) => providerGroupEntryLabel(e, props.providerLabel);
@@ -216,7 +256,9 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
             <EntryRow key={entry.position} entry={entry} label={label(entry)} touch={touch}
               isActive={entry.position === view.activePosition} isNext={entry.position === view.nextPosition}
               skip={skip} clearing={clearing}
-              onClear={clearArgs ? () => void clearCooldowns(clearArgs) : undefined} />
+              onClear={clearArgs ? () => void clearCooldowns(clearArgs) : undefined}
+              onUse={onUseEntry ? () => pickEntry(entry) : undefined}
+              using={props.useEntryPending === entry.position} useDisabled={props.useEntryDisabled} />
           );
         })}
       </ol>
@@ -230,6 +272,36 @@ export function ProviderGroupStatus(props: ProviderGroupStatusProps) {
       ) : null}
       {previewQuery.isError ? <Text role="caption" tone="danger">{apiErrorText(previewQuery.error, 'Could not check this group on the bridge.')}</Text> : null}
       {clearState.isError ? <Text role="caption" tone="danger">{apiErrorText(clearState.error, 'Could not clear the cooldown.')}</Text> : null}
+      {onUseEntry ? (
+        <Modal
+          open={confirming !== null}
+          onOpenChange={(open) => { if (!open) setConfirming(null); }}
+          title={confirming ? `Restart on ${label(confirming)}?` : 'Restart on this entry?'}
+          size="sm"
+          data-debug-id="provider-group-use-confirm"
+        >
+          <Modal.Body>
+            <Text role="body-sm" tone="muted">{USE_ENTRY_TURN_NOTE}</Text>
+          </Modal.Body>
+          <Modal.Footer>
+            <Button variant="ghost" data-debug-id="provider-group-use-cancel" className={touch ? 'min-h-11' : ''} onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              data-debug-id="provider-group-use-confirm-button"
+              className={touch ? 'min-h-11' : ''}
+              onClick={() => {
+                const entry = confirming;
+                setConfirming(null);
+                if (entry) onUseEntry(entry);
+              }}
+            >
+              Restart
+            </Button>
+          </Modal.Footer>
+        </Modal>
+      ) : null}
       {clearState.isSuccess && providerGroupClearNote(clearState.data?.cleared) ? (
         <Text role="caption" tone="muted" data-debug-id="provider-group-clear-note">{providerGroupClearNote(clearState.data?.cleared)}</Text>
       ) : null}

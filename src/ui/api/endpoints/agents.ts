@@ -8,6 +8,7 @@ import { heimdallApi, withSessionQuery } from '../heimdallApi';
 import { readBridgeRows } from './bridgeSupport';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
 import type { RuntimeTransport } from '../../components/providers/providerRuntime';
+import type { ProviderGroupEntry } from './providerGroups';
 
 // Refresh affected projections after acceptance or uncertain delivery. Capture
 // placement before the request; HTTP acceptance does not supply runtime readiness.
@@ -129,6 +130,21 @@ const IDENTITY_MAX_PAGES = 40;
  * answers 409 with details.code=already_running; other 409s (e.g. start_raced)
  * are real failures, so the HTTP status alone is not enough.
  */
+export interface RestartAgentInstanceArgs {
+  agentId?: string;
+  instanceId: string;
+  chainId?: string;
+  /** Restart on this Provider Group entry once (REQ-AGYQ-9); the Hub checks it is in the group. */
+  preferredEntry?: Pick<ProviderGroupEntry, 'position' | 'provider' | 'provider_profile' | 'model'>;
+}
+
+/** The restart request body: empty, or the one-shot entry pick. */
+export function restartAgentInstanceBody(args: RestartAgentInstanceArgs): Record<string, unknown> {
+  const e = args.preferredEntry;
+  if (!e) return {};
+  return { preferred_entry: { position: e.position, provider: e.provider, provider_profile: e.provider_profile || '', model: e.model || '' } };
+}
+
 export function isAlreadyRunningError(err: any): boolean {
   if (!err) return false;
   return (err.details?.code || err.data?.error?.details?.code) === 'already_running';
@@ -584,10 +600,10 @@ export const agentsApi = heimdallApi.injectEndpoints({
       onQueryStarted: refreshLifecycleCaches,
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    restartAgentInstance: build.mutation<any, { agentId?: string; instanceId: string; chainId?: string }>({
-      queryFn: async ({ instanceId }) => {
+    restartAgentInstance: build.mutation<any, RestartAgentInstanceArgs>({
+      queryFn: async (args) => {
         try {
-          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(instanceId)}/restart`, 'POST', {});
+          const data = await cookieMutation(`/agent-instances/${encodeURIComponent(args.instanceId)}/restart`, 'POST', restartAgentInstanceBody(args));
           return { data };
         } catch (error: any) {
           return { error: customQueryError(error) as any };

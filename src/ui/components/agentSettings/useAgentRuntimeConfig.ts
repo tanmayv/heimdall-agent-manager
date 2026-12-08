@@ -30,7 +30,7 @@ import {
   type AcpAvailabilityFix,
 } from '../../api/endpoints/bridgeSupport';
 import { useFetchProjectQuery } from '../../api/endpoints/projects';
-import { useListProviderGroupsQuery } from '../../api/endpoints/providerGroups';
+import { useListProviderGroupsQuery, type ProviderGroupEntry } from '../../api/endpoints/providerGroups';
 import { runtimeTransportOr } from '../../api/runtimeTransport';
 import { lifecycleResult, useAgentLifecycle, type LifecycleAction, type LifecycleResult } from '../../hooks/useAgentLifecycle';
 import { conversationConfigurationIssues } from '../../utils/conversationConfigurationValidity';
@@ -453,6 +453,8 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   }
 
   // ---- Runtime actions.
+  // The Provider Group entry the last "Use this" restart names (its row shows the spinner).
+  const [pickedEntryPosition, setPickedEntryPosition] = useState(-1);
   const forceActionBusy = !agentInstanceId || lifecycle.isPending('force_stop') || lifecycle.isPending('force_restart') ||
     lifecycle.isPending('reconfigure') || lifecycle.isPending('retry');
   const forceBridgeOffline = instanceBridge?.runtime_connected !== true;
@@ -483,10 +485,21 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   async function restartRuntime() {
     if (!agentId || !agentInstanceId || runtimeActionBusy || needsStart) return;
     lastAction.current = 'restart';
+    setPickedEntryPosition(-1);
     setReconfigStatus('Restarting…');
     const result = await lifecycle.restart({ agentId, instanceId: agentInstanceId });
     if (result.status === 'accepted') setReconfigStatus('');
   }
+  /** Restart on one Provider Group entry, once (REQ-AGYQ-9). A stopped instance starts on it. */
+  async function restartOnEntry(entry: ProviderGroupEntry) {
+    if (!agentId || !agentInstanceId || runtimeActionBusy || runtimeStopping) return;
+    lastAction.current = 'restart';
+    setPickedEntryPosition(entry.position);
+    setReconfigStatus('Restarting…');
+    const result = await lifecycle.restart({ agentId, instanceId: agentInstanceId, preferredEntry: entry });
+    if (result.status === 'accepted') setReconfigStatus('');
+  }
+  const pickingEntryPosition = lifecycle.isPending('restart') ? pickedEntryPosition : -1;
   function resetRuntimeConfiguration() {
     clearDraft();
     setProvider(instanceProvider);
@@ -584,7 +597,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
     fixDraftConnection, fixPending, draftFixError,
     configurationIssues, stagedConfigurationIssues,
     applyFlow, dispatchDraft, stageSelection, pendingReconfig,
-    forceActionBusy, forceBridgeOffline, toggleRuntime, stopRuntime, restartRuntime, forceRuntime, resetRuntimeConfiguration,
+    forceActionBusy, forceBridgeOffline, toggleRuntime, stopRuntime, restartRuntime, restartOnEntry, pickingEntryPosition, forceRuntime, resetRuntimeConfiguration,
     applyReconfigure, togglePermissionBypass,
   };
 }

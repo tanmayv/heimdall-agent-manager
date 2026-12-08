@@ -103,6 +103,7 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
   // The instance runs on the draft's group, on the draft's bridge: show where it runs now.
   const draftGroupRunning = Boolean(draftConfig.providerGroupId) && draftConfig.providerGroupId === c.instanceGroupId
     && draftConfig.bridgeId === c.instanceBridgeId && Boolean(c.instanceProvider);
+  const groupPickAllowed = draftGroupRunning && Boolean(c.agentInstanceId);
   const rowsInput = {
     currentBridgeId: c.instanceBridgeId,
     projectId: c.projectId,
@@ -165,6 +166,12 @@ export function agentRuntimeSections(config: AgentRuntimeConfig, options: AgentR
               : null}
             providerLabel={providerDisplayName}
             touch={options.touch}
+            // "Use this" restarts the instance on an entry once, only where it runs:
+            // this group on its own bridge, with no unapplied group/bridge change.
+            onUseEntry={groupPickAllowed ? (entry) => void c.restartOnEntry(entry) : undefined}
+            useEntryDisabled={c.runtimeActionBusy || c.runtimeStopping}
+            useEntryPending={c.pickingEntryPosition}
+            confirmUseEntry={c.isWorking}
             data-debug-id="agent-panel-model-group-status"
           />
         ) : null}
