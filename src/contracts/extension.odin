@@ -101,6 +101,9 @@ Ext_Event :: struct {
 	ts:                 string,
 	session_id:         string,
 	transcript_path:    string,
+	// subagent.stop only (payload.agent_transcript_path): the subagent's own
+	// transcript, read by the bridge for consumption (never context).
+	agent_transcript_path: string,
 	agent_id:           string,
 	agent_type:         string,
 	tool_name:          string,
@@ -198,7 +201,7 @@ ext_error_message :: proc(e: Ext_Error) -> string {
 
 ext_event_destroy :: proc(ev: ^Ext_Event) {
 	delete(ev.provider); delete(ev.ext_version); delete(ev.ts); delete(ev.session_id)
-	delete(ev.transcript_path); delete(ev.agent_id); delete(ev.agent_type); delete(ev.tool_name)
+	delete(ev.transcript_path); delete(ev.agent_transcript_path); delete(ev.agent_id); delete(ev.agent_type); delete(ev.tool_name)
 	delete(ev.tool_use_id); delete(ev.file_path); delete(ev.activity_state); delete(ev.notification_type)
 	delete(ev.session_phase); delete(ev.session_source); delete(ev.usage.source); delete(ev.usage.model)
 	delete(ev.compaction_phase); delete(ev.compaction_trigger)
@@ -316,6 +319,8 @@ ext_parse_event :: proc(raw: string) -> (ev: Ext_Event, err: Ext_Error) {
 	}
 
 	if v, is := root["usage_unavailable"].(json.Boolean); is do ev.usage_unavailable = bool(v)
+
+	if kind == .Subagent_Stop do ev.agent_transcript_path = ext_obj_string(payload, "agent_transcript_path")
 
 	#partial switch kind {
 	case .Session:

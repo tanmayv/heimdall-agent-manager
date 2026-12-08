@@ -35,6 +35,10 @@ Bridge_Ext_Instance_State :: struct {
 	// session_id whose usage_unavailable was already logged (once per session;
 	// only logged when the provider hello advertised the usage capability).
 	usage_dark_logged_session: string,
+	// A transcript cursor pass (extension_usage_ledger.odin) is running for
+	// this instance outside bridge_ext_mutex; a concurrent event skips its
+	// own pass (the running one, or the next event, reads the new bytes).
+	usage_inflight:    bool,
 }
 
 Bridge_Ext_Ingest_Result :: struct {
@@ -51,6 +55,11 @@ bridge_ext_states: [dynamic]Bridge_Ext_Instance_State
 // so every proc that allocates into it pins the heap allocator.
 @(private = "file")
 bridge_ext_allocator :: proc() -> runtime.Allocator {
+	return bridge_ext_heap()
+}
+
+// bridge_ext_heap is the allocator of everything kept in bridge_ext_states.
+bridge_ext_heap :: proc() -> runtime.Allocator {
 	return runtime.heap_allocator()
 }
 
@@ -70,6 +79,13 @@ bridge_ext_state_locked :: proc(instance_id: string) -> ^Bridge_Ext_Instance_Sta
 	if len(bridge_ext_states) >= BRIDGE_EXT_MAX_INSTANCES do return nil
 	append(&bridge_ext_states, Bridge_Ext_Instance_State{agent_instance_id = strings.clone(instance_id)})
 	return &bridge_ext_states[len(bridge_ext_states) - 1]
+}
+
+// bridge_ext_state_get_locked returns instance_id's state, creating it (nil
+// past BRIDGE_EXT_MAX_INSTANCES). Caller holds bridge_ext_mutex and sets
+// context.allocator to bridge_ext_heap().
+bridge_ext_state_get_locked :: proc(instance_id: string) -> ^Bridge_Ext_Instance_State {
+	return bridge_ext_state_locked(instance_id)
 }
 
 // bridge_ext_raw_tool_input returns the event's tool.input object as JSON (temp
@@ -101,6 +117,17 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 	// whose context comes from its extension (an ACP child that loads the
 	// user's plugin still runs hooks; its protocol owns usage and context).
 	ext_owns_context := bridge_runtime_context_accepts(instance_id, .Extension)
+	// A resumed session replays its transcript: a cursor first created in this
+	// batch primes that history instead of counting it (the hook sends the
+	// hello and the session start of one SessionStart together).
+	resume := false
+	for raw in raws {
+		if !strings.contains(raw, `"resume"`) do continue
+		if ev, perr := contracts.ext_parse_event(raw); perr == .None {
+			if ev.kind == .Session && ev.session_phase == "start" && ev.session_source == "resume" do resume = true
+			contracts.ext_event_destroy(&ev)
+		}
+	}
 	for raw, i in raws {
 		ev, perr := contracts.ext_parse_event(raw)
 		if perr != .None {
@@ -132,6 +159,11 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		defer if has_activity do bridge_runtime_note_agent_activity(instance_id, activity, bridge_ext_activity_source(ev.provider))
 		defer if main_agent do bridge_rollover_on_ext_event(instance_id, has_activity && activity == "idle", now)
 
+		// Consumption and context from the bridge's own transcript cursor
+		// (file I/O, outside bridge_ext_mutex).
+		cursor_changed, cursor_model_changed: bool
+		if ext_owns_context do cursor_changed, cursor_model_changed = bridge_ext_usage_transcript_step(instance_id, ev, main_agent, resume, now)
+
 		sync.mutex_lock(&bridge_ext_mutex)
 		s := bridge_ext_state_locked(instance_id)
 		if s == nil {
@@ -153,7 +185,15 @@ bridge_ext_ingest :: proc(rec: Bridge_Local_Agent_Token_Record, params: string, 
 		s.last_event_at_ms = now
 		s.events_accepted += 1
 		token_changed, model_changed: bool
-		if ext_owns_context do token_changed, model_changed = bridge_ext_token_fold_locked(s, instance_id, ev, now)
+		if ext_owns_context {
+			// The hook's usage block (a 64 KiB tail read) is only the fallback
+			// for a transcript the bridge cannot open.
+			folded := ev
+			if s.token_usage.transcript_ok do folded.has_usage = false
+			token_changed, model_changed = bridge_ext_token_fold_locked(s, instance_id, folded, now)
+		}
+		token_changed ||= cursor_changed
+		model_changed ||= cursor_model_changed
 		sync.mutex_unlock(&bridge_ext_mutex)
 		if model_changed do bridge_ext_observed_window_refresh(instance_id)
 		// Only the throttled snapshot goes upstream (agent_instance_status.token_usage).
@@ -325,6 +365,8 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 	context.allocator = bridge_ext_allocator()
 	if strings.trim_space(instance_id) == "" || run_count <= 0 do return false
 	captured := false
+	ledger_bytes: []byte
+	ledger_seq: u64
 	sync.mutex_lock(&bridge_ext_mutex)
 	for &s in bridge_ext_states {
 		if s.agent_instance_id != instance_id do continue
@@ -337,6 +379,9 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 			captured = true
 		}
 		if reset_live {
+			// The final keeps the finished run's consumption (cloned above);
+			// the live ledger starts a new run (new epoch, cursors kept).
+			ledger_bytes, ledger_seq = bridge_ext_usage_ledger_new_run_locked(&s.token_usage)
 			bridge_ext_token_usage_reset(&s.token_usage, "")
 			s.token_usage.updated_at_ms = now if now > 0 else max(s.token_final.updated_at_ms, 1)
 			s.token_usage.dirty = true
@@ -344,6 +389,7 @@ bridge_ext_token_capture_final :: proc(instance_id: string, run_count: int, rese
 		break
 	}
 	sync.mutex_unlock(&bridge_ext_mutex)
+	bridge_ext_usage_persist(instance_id, ledger_bytes, ledger_seq)
 	if captured {
 		sync.mutex_lock(&bridge_runtime_mutex)
 		bridge_runtime_enqueue_status_push_locked(instance_id)
