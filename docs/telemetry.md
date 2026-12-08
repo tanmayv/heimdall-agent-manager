@@ -79,10 +79,9 @@ heatmap, dead-click, exception or web-experiment capture (`posthogInitOptions`).
 "Once per user" is a local flag `ninjy-analytics.once.<user id>.<event>` (`Analytics.trackOnce`).
 Such an event also sets the person property `<event>_at` (ISO timestamp) with `$set_once`.
 
-**Other requests to PostHog.** `advanced_disable_flags` is not set, so posthog-js also loads
-its remote config (`/array/<project key>/config`) and feature flags (`/flags/?v=2`, which
-carries the distinct id, so after `identify` your Hub user id). posthog-js routes both through
-the configured ingest host. The app uses neither.
+**No other requests to PostHog.** `advanced_disable_flags` is set, so posthog-js loads
+neither its remote config (`/array/<project key>/config`) nor feature flags (`/flags/`); the
+only requests are event batches to `<ingest host>/e/`. The app uses neither feature.
 
 ### Properties on every event
 
@@ -91,17 +90,21 @@ the configured ingest host. The app uses neither.
 | `platform` | `web` or `electron` | `detectPlatform` (desktop preload present) |
 | `app_version` | `VITE_APP_VERSION`, else `package.json` `version` | [`vite.config.js`](../vite.config.js) |
 | distinct id | your Hub user id, set by `identify`. The app sets no email, name or display name. | `Analytics.identify` |
-| posthog-js page and device properties | library version, browser, OS, device type, screen and viewport size, language, timezone, `$current_url`, `$host`, `$pathname`, `$referrer`, `$referring_domain`, `$search_engine` and `ph_keyword` (search referrers) | posthog-js 1.444 defaults |
-| posthog-js campaign properties | `save_campaign_params` is left on, so UTM and click-id query parameters of the page URL are sent when present: `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term`, `gclid`, `gclsrc`, `gbraid`, `wbraid`, `dclid`, `gad_source`, `fbclid`, `msclkid`, `twclid`, `li_fat_id`, `igshid`, `ttclid`, `rdt_cid`, `epik`, `qclid`, `sccid`, `irclid`, `_kx`, `mc_cid` and similar | posthog-js defaults |
-| posthog-js session properties | `$session_entry_url`, `$session_entry_referrer`, `$session_entry_referring_domain`, `$session_entry_pathname`, `$session_entry_utm_*` and the other `$session_entry_*` forms of the above | posthog-js `SessionPropsManager` |
-| posthog-js person properties | set once per person with `$set_once`: `$initial_current_url`, `$initial_referrer`, `$initial_referring_domain`, `$initial_host`, `$initial_pathname`, `$initial_utm_*`, `$initial_gclid` / `$initial_fbclid` / … and `$initial_search_engine`, plus the app's `<event>_at` | posthog-js defaults, `Analytics.trackOnce` |
+| posthog-js page and device properties | library version, browser, OS, device type, screen and viewport size, language, timezone, `$current_url`, `$host` and `$pathname` | posthog-js 1.444 defaults |
+| posthog-js session properties | `$session_entry_url`, `$session_entry_host` and `$session_entry_pathname` | posthog-js `SessionPropsManager` |
+| person properties | the app's `<event>_at`, set once per person with `$set_once`; posthog-js adds `$current_url`, `$host` and `$pathname` to `$identify` the same way | `Analytics.trackOnce`, posthog-js |
 
-**URL redaction.** A `before_send` hook (`redactCapturedUrls`) removes the query and hash
-from `$current_url`, `$initial_current_url`, `$session_entry_url`, `$referrer` and
-`$initial_referrer` (origin and path only), because the app routes in the hash and some routes
-carry secrets. **Other URL properties are sent as posthog-js builds them**; in particular
-`$session_entry_referrer` keeps the referrer's query string. Campaign properties come from the
-page URL's query, which the app's own routes (in the hash) do not use.
+**Not sent.** `save_campaign_params` and `save_referrer` are off, so posthog-js records no
+campaign or ad click-id parameters (`utm_*`, `gclid`, `fbclid`, `msclkid` and the like), no
+referrer (`$referrer`, `$referring_domain`, `$search_engine`, `ph_keyword`) and no stored
+initial or entry versions of them (`$initial_*`, `$session_entry_referrer`,
+`$session_entry_utm_*`, …). As a second guard, the `before_send` hook (`redactCapturedUrls`)
+deletes any campaign, click-id or referrer property, in any of those forms, and every
+`$initial_*` property, should posthog-js add one anyway (`isDroppedProperty`).
+
+**URL redaction.** The same hook removes the query and hash from `$current_url` and
+`$session_entry_url` (origin and path only), because the app routes in the hash and some
+routes carry secrets.
 
 `sanitizeProps` drops every event property that is not a number, a boolean or a string of at
 most 64 characters, and type slugs must match `^[a-z0-9][a-z0-9_.-]{0,31}$`. No message,

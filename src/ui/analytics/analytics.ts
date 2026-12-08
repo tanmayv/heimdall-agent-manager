@@ -104,7 +104,7 @@ export function detectPlatform(isDesktop: () => boolean = () => desktopCapabilit
 
 // URL properties posthog-js adds by itself. The app routes in the hash and some routes
 // carry secrets in their query (e.g. `#/device/add?code=…`), so only origin + path leave.
-const URL_PROPERTIES = ['$current_url', '$initial_current_url', '$session_entry_url', '$referrer', '$initial_referrer'];
+const URL_PROPERTIES = ['$current_url', '$session_entry_url'];
 
 export function stripUrlQueryAndHash(value: unknown): unknown {
   if (typeof value !== 'string' || !/^[a-z][a-z0-9+.-]*:/i.test(value)) return value;
@@ -116,11 +116,37 @@ export function stripUrlQueryAndHash(value: unknown): unknown {
   }
 }
 
-/** posthog-js `before_send`: redacts the automatic URL properties of every event. */
+// Campaign and ad click-id query parameters posthog-js records (its CAMPAIGN_PARAMS, 1.444).
+// `utm_*` is matched by prefix, so only the non-utm names are listed.
+const CAMPAIGN_PROPERTIES = new Set([
+  'gad_source', 'mc_cid', 'gclid', 'gclsrc', 'dclid', 'gbraid', 'wbraid', 'fbclid', 'msclkid',
+  'twclid', 'li_fat_id', 'igshid', 'ttclid', 'rdt_cid', 'epik', 'qclid', 'sccid', 'oppref',
+  'bfcid', 'irclid', '_kx', '$fbc', '$fbp',
+]);
+const REFERRER_PROPERTIES = new Set(['$referrer', '$referring_domain', '$search_engine', 'ph_keyword']);
+
+/**
+ * True for a property the app never sends: any `$initial_*` person property, and every
+ * campaign, click-id and referrer property, also in its `$session_entry_*` form. The init
+ * options already stop posthog-js from recording these; this is defence in depth.
+ */
+export function isDroppedProperty(name: string): boolean {
+  if (name.startsWith('$initial_')) return true;
+  const base = name.startsWith('$session_entry_') ? `$${name.slice('$session_entry_'.length)}` : name;
+  const bare = base.replace(/^\$/, '');
+  return bare.startsWith('utm_') || CAMPAIGN_PROPERTIES.has(base) || CAMPAIGN_PROPERTIES.has(bare)
+    || REFERRER_PROPERTIES.has(base) || REFERRER_PROPERTIES.has(bare);
+}
+
+/**
+ * posthog-js `before_send`: drops campaign, click-id, referrer and `$initial_*` properties,
+ * and redacts the remaining automatic URL properties of every event.
+ */
 export function redactCapturedUrls<T extends Record<string, any> | null>(capture: T): T {
   if (!capture) return capture;
   for (const bag of [capture.properties, capture.$set, capture.$set_once]) {
     if (!bag || typeof bag !== 'object') continue;
+    for (const name of Object.keys(bag)) if (isDroppedProperty(name)) delete bag[name];
     for (const name of URL_PROPERTIES) if (name in bag) bag[name] = stripUrlQueryAndHash(bag[name]);
   }
   return capture;
@@ -143,6 +169,12 @@ export function posthogInitOptions(config: AnalyticsConfig): Record<string, unkn
     rageclick: false,
     // Only the bundled library runs: no remote scripts pulled through the proxy.
     disable_external_dependency_loading: true,
+    // No /flags request and no remote config (/array/<key>/config): the app uses neither,
+    // and /flags would carry the distinct id (the Hub user id after identify).
+    advanced_disable_flags: true,
+    // No utm_* / ad click-id properties and no stored entry or initial referrer.
+    save_campaign_params: false,
+    save_referrer: false,
     person_profiles: 'identified_only',
     // Opted out until Analytics.init opts in, so a cleared consent record (stop() removes
     // every PostHog key) never reads as consent; opting out also disables and wipes

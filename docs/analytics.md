@@ -130,9 +130,15 @@ change them.
   task, chain, vault, file, prompt or terminal content, titles, names, emails or free text.
 - [`sanitizeProps`](../src/ui/analytics/analytics.ts) drops anything that is not a number, a
   boolean or a string of at most 64 characters, and the event props are typed per event.
-- posthog-js adds `$current_url`, `$referrer` and their `$initial_*` forms by itself. A
-  `before_send` hook strips their query and hash, because the app routes in the hash and some
-  routes carry secrets (for example `#/device/add?code=…`). Only origin and path are sent.
+- posthog-js adds `$current_url` and `$session_entry_url` by itself. A `before_send` hook
+  strips their query and hash, because the app routes in the hash and some routes carry
+  secrets (for example `#/device/add?code=…`). Only origin and path are sent.
+- No campaign, click-id or referrer data: `save_campaign_params: false` and
+  `save_referrer: false`, so no `utm_*`, `gclid`/`fbclid`/…, `$referrer`,
+  `$referring_domain` or their `$initial_*` / `$session_entry_*` forms. The `before_send`
+  hook also deletes any such property and every `$initial_*` property (`isDroppedProperty`).
+- No feature flags or remote config: `advanced_disable_flags` stops the `/flags/` and
+  `/array/<key>/config` requests, so posthog-js only posts events to `/e/`.
 - No autocapture, session recording, surveys, heatmaps, dead clicks, exception capture or web
   experiments; `disable_external_dependency_loading` stops posthog-js from fetching remote
   scripts.
