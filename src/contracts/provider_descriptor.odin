@@ -122,6 +122,14 @@ Provider_Descriptor :: struct {
 	// when no model is selected or the selection is an unpriced alias
 	// (acp_driver_acp_usage_model). Unset: no such key.
 	usage_meta_model_key:   string,
+	// ACP PromptResponse `_meta.quota.model_usage` lists, per model, what the
+	// whole turn spent: the main loop plus subagents, compaction and side
+	// calls such as title generation (claude-agent-acp 0.108.0
+	// session-usage.js quotaMeta, v2/outcome.js ResultUsage), while
+	// `usage` / `_meta.quota.token_count` cover the main loop only. The rows'
+	// excess over the main loop counts as sidechain consumption
+	// (acp_driver_acp_side_usage). Unset: no such rows are read.
+	usage_quota_model_usage: bool,
 	install_hint:           string,
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
@@ -154,6 +162,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Claude_Control,
 		usage_input_excludes_cache = true,
 		usage_meta_model_key = "_claude/model",
+		usage_quota_model_usage = true,
 		install_hint = "install Claude Code",
 		auth_guidance = "Run claude /login on the bridge host using the selected provider profile, then restart this instance.",
 		fault_rules = {

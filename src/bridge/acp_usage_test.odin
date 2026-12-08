@@ -1,6 +1,7 @@
 package main
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -257,7 +258,7 @@ acp_driver_acp_usage_model_from_meta :: proc(t: ^testing.T) {
 
     // No selection: the _meta model prices the cost and the prompt samples.
     r := ACP_Runtime{session = "s", provider = "claude"}
-    defer delete(r.usage_model)
+    defer delete(r.usage_model, runtime.heap_allocator())
     r.d.current_input = "msg_1"
     got := usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
     if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-sonnet-5-5")
@@ -275,7 +276,7 @@ acp_driver_acp_usage_model_from_meta :: proc(t: ^testing.T) {
     if testing.expect_value(t, len(got), 2) do testing.expect_value(t, got[1].model, "claude-opus-5-5")
 
     // An explicitly selected, priced model is not overridden by the reported one.
-    acp_runtime_replace(&r.model, "claude-haiku-4-5"); defer delete(r.model)
+    acp_runtime_replace(&r.model, "claude-haiku-4-5"); defer delete(r.model, runtime.heap_allocator())
     _, priced = pricing_lookup(r.provider, r.model)
     testing.expect(t, priced, "the selected model is priced")
     got = usage_test_samples(&r, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
@@ -294,7 +295,7 @@ acp_driver_acp_usage_model_from_meta :: proc(t: ^testing.T) {
 
     // Without any _meta model the samples stay unpriced, as before.
     bare := ACP_Runtime{session = "s", provider = "claude"}
-    defer delete(bare.usage_model)
+    defer delete(bare.usage_model, runtime.heap_allocator())
     for meta in ([]string{``, `,"_meta":{}`, `,"_meta":{"_claude/model":""}`, `,"_meta":{"other":"claude-sonnet-5-5"}`}) {
         got = usage_test_samples(&bare, acp_driver_acp_usage, "session/update", update(meta))
         testing.expectf(t, len(got) == 2 && got[1].model == "" && bare.usage_model == "", "%s leaves the model unknown", meta)
@@ -305,7 +306,7 @@ acp_driver_acp_usage_model_from_meta :: proc(t: ^testing.T) {
 
     // A provider without a usage_meta_model_key ignores Claude's key.
     generic := ACP_Runtime{session = "s", provider = "opencode"}
-    defer delete(generic.usage_model)
+    defer delete(generic.usage_model, runtime.heap_allocator())
     got = usage_test_samples(&generic, acp_driver_acp_usage, "session/update", update(`,"_meta":{"_claude/model":"claude-sonnet-5-5"}`))
     testing.expect(t, len(got) == 2 && got[1].model == "" && generic.usage_model == "")
 }
@@ -336,6 +337,115 @@ acp_usage_meta_model_prices_estimate :: proc(t: ^testing.T) {
     testing.expect(t, l.cost_estimate_micros > 0, "the prompt is priced as the reported model")
     testing.expect_value(t, l.cost_micros, i64(420000))
     testing.expect_value(t, l.source, Usage_Cost_Source.Reported)
+}
+
+// A Claude PromptResponse whose usage (main loop: 10 uncached, 1000 read,
+// 100 written, 5 out) sits inside _meta.quota.model_usage, the turn's spend
+// per model including subagents and side calls.
+ACP_SIDE_USAGE_PROMPT :: `{"stopReason":"end_turn","usage":{"totalTokens":1115,"inputTokens":10,"outputTokens":5,"cachedReadTokens":1000,"cachedWriteTokens":100},` +
+    `"_meta":{"quota":{"token_count":{"totalTokens":1115,"inputTokens":10,"cachedInputTokens":1000,"cachedWriteTokens":100,"outputTokens":5,"reasoningOutputTokens":0},` +
+    `"model_usage":[{"model":"claude-opus-5-5[1m]","token_count":{"totalTokens":3395,"inputTokens":30,"cachedInputTokens":3000,"cachedWriteTokens":300,"outputTokens":65,"reasoningOutputTokens":0}},` +
+    `{"model":"claude-haiku-4-5","token_count":{"totalTokens":220,"inputTokens":200,"cachedInputTokens":0,"cachedWriteTokens":0,"outputTokens":20,"reasoningOutputTokens":0}}]}}}`
+
+// Subagent and side-call usage (_meta.quota.model_usage beyond the main
+// loop) becomes sidechain Request samples: the main model's row minus the
+// main loop, every other row whole, priced as the row's model; a reported
+// cost keeps them at a zero cost delta. Rows that only hold the main loop,
+// missing or malformed rows, and rows none of which holds the main loop add
+// nothing; a provider without usage_quota_model_usage ignores them.
+@(test)
+acp_driver_acp_side_usage_counts_quota_excess :: proc(t: ^testing.T) {
+    r := ACP_Runtime{session = "s", provider = "claude", usage_model = "claude-opus-5-5", usage_cost_reported = true}
+    r.d.current_input = "msg_1"
+    out := make([dynamic]contracts.Usage_Sample, context.temp_allocator)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("7"), acp_event_object(ACP_SIDE_USAGE_PROMPT), &out)
+    if !testing.expect_value(t, len(out), 3) do return
+    main_loop := contracts.Usage_Channels{input_uncached = 10, cache_read = 1000, cache_write = 100, output = 5}
+    testing.expect(t, out[0].key == "s:msg_1:7" && !out[0].sidechain && out[0].model == "claude-opus-5-5")
+    testing.expect_value(t, out[0].channels, main_loop)
+    testing.expect(t, out[1].kind == .Request && out[1].sidechain && !out[1].has_context && out[1].model == "claude-opus-5-5[1m]")
+    testing.expect_value(t, out[1].key, "s:msg_1:7:side:claude-opus-5-5[1m]")
+    testing.expect_value(t, out[1].channels, contracts.Usage_Channels{input_uncached = 20, cache_read = 2000, cache_write = 200, output = 60})
+    testing.expect(t, out[2].sidechain && out[2].model == "claude-haiku-4-5" && out[2].key == "s:msg_1:7:side:claude-haiku-4-5")
+    testing.expect_value(t, out[2].channels, contracts.Usage_Channels{input_uncached = 200, output = 20})
+    for s in out[1:] do testing.expect(t, s.cost_kind == .Delta && s.cost_micros == 0, "a reported cost stays as reported")
+    // Main loop + side calls = every model_usage row once.
+    total: contracts.Usage_Channels
+    for s in out do total = contracts.usage_channels_add(total, s.channels)
+    testing.expect_value(t, total, contracts.Usage_Channels{input_uncached = 230, cache_read = 3000, cache_write = 300, output = 85})
+    // Without a reported cost the side calls are estimated like the main loop.
+    r.usage_cost_reported = false
+    clear(&out)
+    acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("8"), acp_event_object(ACP_SIDE_USAGE_PROMPT), &out)
+    if testing.expect_value(t, len(out), 3) do for s in out do testing.expect_value(t, s.cost_kind, contracts.Usage_Cost_Kind.None)
+
+    // An alias model with no matching row: the largest row covering the
+    // main loop holds it.
+    alias := ACP_Runtime{session = "s", provider = "claude", model = "opus"}
+    alias.d.current_input = "msg_1"
+    clear(&out)
+    acp_driver_acp_prompt_usage(&alias, ACP_RPC_ID("9"), acp_event_object(ACP_SIDE_USAGE_PROMPT), &out)
+    if testing.expect_value(t, len(out), 3) {
+        testing.expect_value(t, out[1].channels, contracts.Usage_Channels{input_uncached = 20, cache_read = 2000, cache_write = 200, output = 60})
+        testing.expect_value(t, out[2].channels, contracts.Usage_Channels{input_uncached = 200, output = 20})
+    }
+
+    prompt :: proc(rows: string) -> json.Object {
+        return acp_event_object(strings.concatenate({`{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5,"cachedReadTokens":1000,"cachedWriteTokens":100}`, rows, `}`}, context.temp_allocator))
+    }
+    for rows in ([]string{
+        // Only the main loop ran (also a resumed session's first turn).
+        `,"_meta":{"quota":{"model_usage":[{"model":"claude-opus-5-5","token_count":{"inputTokens":10,"cachedInputTokens":1000,"cachedWriteTokens":100,"outputTokens":5}}]}}`,
+        // Missing or malformed sources.
+        ``, `,"_meta":null`, `,"_meta":{}`, `,"_meta":{"quota":{}}`, `,"_meta":{"quota":{"model_usage":[]}}`, `,"_meta":{"quota":{"model_usage":{"a":1}}}`,
+        `,"_meta":{"quota":{"model_usage":[{"model":"claude-haiku-4-5"},{"token_count":{"inputTokens":5,"outputTokens":5}},{"model":"","token_count":{"inputTokens":5,"outputTokens":5}}]}}`,
+        // No row holds the main loop: nothing is counted rather than counted twice.
+        `,"_meta":{"quota":{"model_usage":[{"model":"claude-haiku-4-5","token_count":{"inputTokens":200,"cachedInputTokens":0,"cachedWriteTokens":0,"outputTokens":20}}]}}`,
+    }) {
+        clear(&out)
+        acp_driver_acp_prompt_usage(&r, ACP_RPC_ID("10"), prompt(rows), &out)
+        testing.expectf(t, len(out) == 1 && !out[0].sidechain && out[0].channels == main_loop, "%s adds no side usage", rows)
+    }
+    // A provider without usage_quota_model_usage ignores the rows.
+    generic := ACP_Runtime{session = "s", provider = "opencode"}
+    generic.d.current_input = "msg_1"
+    clear(&out)
+    acp_driver_acp_prompt_usage(&generic, ACP_RPC_ID("11"), acp_event_object(ACP_SIDE_USAGE_PROMPT), &out)
+    testing.expect(t, len(out) == 1 && !out[0].sidechain)
+}
+
+// Through the runtime: side-call tokens add to the ledger's consumed totals
+// and its estimate, while the context gauge keeps the usage_update's `used`
+// and the effective cost stays the reported one.
+@(test)
+acp_usage_side_calls_count_in_consumption_not_context :: proc(t: ^testing.T) {
+    sync.mutex_lock(&bridge_test_config_mutex); defer sync.mutex_unlock(&bridge_test_config_mutex)
+    old := bridge_local_token_records; bridge_local_token_records = make([dynamic]Bridge_Local_Agent_Token_Record, allocator = runtime.heap_allocator())
+    defer { delete(bridge_local_token_records); bridge_local_token_records = old }
+    saved_dir, scratch := usage_test_scratch_begin("acp-side-usage"); defer usage_test_scratch_end(saved_dir, scratch)
+    instance := "inst_acp_usage_side_calls"
+    f: T4_Runtime_Test; usage_test_open(&f, instance); defer usage_test_close(&f, instance)
+    sync.mutex_lock(&bridge_runtime_mutex)
+    for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance do inst.runtime_transport = acp_agent_runtime.transport
+    sync.mutex_unlock(&bridge_runtime_mutex)
+    defer bridge_rollover_forget(instance)
+    codex_test_frame(t, &f, 1, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":53000,"size":200000,"cost":{"amount":0.42,"currency":"USD"},"_meta":{"_claude/model":"claude-opus-5-5"}}}}`)
+    f.r.initialized = true; f.r.d.ready = true; acp_runtime_replace(&f.r.d.phase, "ready")
+    testing.expect(t, t4_runtime_call(&f, "compact"))
+    t4_runtime_reply(t, &f, 0, ACP_SIDE_USAGE_PROMPT, 2)
+    l := usage_test_ledger(instance)
+    testing.expect_value(t, l.totals, contracts.Usage_Channels{input_uncached = 230, cache_read = 3000, cache_write = 300, output = 85})
+    main_cost, main_priced := pricing_cost("claude", "claude-opus-5-5", {input_uncached = 10, cache_read = 1000, cache_write = 100, output = 5})
+    opus_cost, _ := pricing_cost("claude", "claude-opus-5-5[1m]", {input_uncached = 20, cache_read = 2000, cache_write = 200, output = 60})
+    haiku_cost, haiku_priced := pricing_cost("claude", "claude-haiku-4-5", {input_uncached = 200, output = 20})
+    testing.expect(t, main_priced && haiku_priced)
+    testing.expect_value(t, l.cost_estimate_micros, main_cost + opus_cost + haiku_cost)
+    testing.expect(t, l.cost_estimate_micros > main_cost, "side calls are priced into the estimate")
+    testing.expect_value(t, l.cost_micros, i64(420000))
+    testing.expect_value(t, l.cost_reported_micros, i64(420000))
+    testing.expect_value(t, l.source, Usage_Cost_Source.Reported)
+    s := usage_test_snapshot(instance)
+    testing.expect(t, s.has_context && s.context_tokens == 53000, "side calls do not move the context gauge")
 }
 
 // The instance's usage ledger (T3's Bridge_Ext_Token_Usage.ledger), copied

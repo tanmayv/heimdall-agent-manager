@@ -456,6 +456,76 @@ acp_driver_acp_prompt_usage :: proc(r: ^ACP_Runtime, id: ACP_RPC_ID, result: jso
         channels = {input_uncached = uncached, cache_read = read, cache_write = write, output = output, reasoning = clamp(thought, 0, output)}}
     if r.usage_cost_reported do sample.cost_kind = .Delta
     append(out, sample)
+    acp_driver_acp_side_usage(r, result, sample, out)
+}
+
+// The turn's usage beyond its main loop: subagents, compaction and side
+// calls such as title generation, which PromptResponse.usage leaves out but
+// the reported cost includes. A descriptor with usage_quota_model_usage reads
+// `_meta.quota.model_usage` ([{model, token_count: {inputTokens,
+// cachedInputTokens (reads), cachedWriteTokens, outputTokens}}], the turn's
+// spend per model, main loop included). The main loop's own counts come off
+// the row of its model (acp_driver_acp_main_quota_row), so they are not
+// counted twice; every row's remainder becomes a sidechain Request sample
+// priced as that row's model and keyed by the prompt's key plus the model.
+// Sidechain samples count as consumption, never as context, and follow the
+// main sample's cost kind, so a reported cost stays as reported. Missing or
+// malformed rows, or rows none of which holds the main loop, add nothing.
+// The rows have no 1-hour cache-write split, so cache_write_1h stays 0.
+acp_driver_acp_side_usage :: proc(r: ^ACP_Runtime, result: json.Object, main: contracts.Usage_Sample, out: ^[dynamic]contracts.Usage_Sample) {
+    if d, _ := contracts.provider_descriptor(r.provider); !d.usage_quota_model_usage do return
+    meta, _ := result["_meta"].(json.Object)
+    quota, _ := meta["quota"].(json.Object)
+    rows, _ := quota["model_usage"].(json.Array)
+    if len(rows) == 0 do return
+    models := make([dynamic]string, context.temp_allocator)
+    counts := make([dynamic]contracts.Usage_Channels, context.temp_allocator)
+    for row in rows {
+        obj, _ := row.(json.Object)
+        model := strings.trim_space(acp_event_string(obj, "model"))
+        count, _ := obj["token_count"].(json.Object)
+        input, input_ok := acp_event_integer(count, "inputTokens")
+        output, output_ok := acp_event_integer(count, "outputTokens")
+        if model == "" || len(model) > 256 || !input_ok || !output_ok do continue
+        read, _ := acp_event_integer(count, "cachedInputTokens")
+        write, _ := acp_event_integer(count, "cachedWriteTokens")
+        append(&models, model)
+        append(&counts, contracts.Usage_Channels{input_uncached = max(input, 0), cache_read = max(read, 0), cache_write = max(write, 0), output = max(output, 0)})
+    }
+    m := acp_driver_acp_main_quota_row(models[:], counts[:], main.model, main.channels)
+    if m < 0 do return
+    for model, i in models {
+        side := counts[i]
+        if i == m {
+            c := main.channels
+            side = {input_uncached = max(side.input_uncached - c.input_uncached, 0), cache_read = max(side.cache_read - c.cache_read, 0),
+                cache_write = max(side.cache_write - c.cache_write, 0), output = max(side.output - c.output, 0)}
+        }
+        if contracts.usage_channels_is_zero(side) do continue
+        append(out, contracts.Usage_Sample{kind = .Request, model = model, sidechain = true, channels = side, cost_kind = main.cost_kind,
+            key = strings.concatenate({main.key, ":side:", model}, context.temp_allocator)})
+    }
+}
+
+// Which model_usage row holds the main loop: the row named as the main
+// sample's model (case and a bracketed variant such as "[1m]" ignored), else
+// the largest row that covers the main loop in every channel; -1 when no row
+// does, so nothing is counted twice.
+acp_driver_acp_main_quota_row :: proc(models: []string, counts: []contracts.Usage_Channels, model: string, main: contracts.Usage_Channels) -> int {
+    base :: proc(name: string) -> string {
+        name := name
+        if i := strings.index_byte(name, '['); i >= 0 do name = name[:i]
+        return strings.trim_space(name)
+    }
+    if want := base(model); want != "" {
+        for name, i in models do if strings.equal_fold(base(name), want) do return i
+    }
+    best, best_total := -1, i64(-1)
+    for c, i in counts {
+        covers := c.input_uncached >= main.input_uncached && c.cache_read >= main.cache_read && c.cache_write >= main.cache_write && c.output >= main.output
+        if total := contracts.usage_channels_sum(c); covers && total > best_total do best, best_total = i, total
+    }
+    return best
 }
 
 // A provider whose descriptor sets usage_context_only (Antigravity) keeps
