@@ -45,27 +45,44 @@ local storage, session storage or cookies.
 PostHog. posthog-js is started with `opt_out_capturing_by_default`, so a cleared consent record
 reads as opted out.
 
-Even with the switch on, a deployment that serves no PostHog key (self-hosted UI, dev) sends
-nothing ([`runtimeConfig.ts`](../src/ui/analytics/runtimeConfig.ts)).
+**Where events go.** The **web app** reads `/posthog-config.json` from its own origin, so a web
+UI that serves no PostHog key (self-hosted, dev) sends nothing even with the switch on. The
+**desktop app** always reads `https://web.ninjy.ai/posthog-config.json` and sends to
+`https://web.ninjy.ai/ingest`, whichever Hub it is connected to: a desktop user of a
+self-hosted Hub who turns the switch on (on that install) sends to Ninjy's PostHog
+([`runtimeConfig.ts`](../src/ui/analytics/runtimeConfig.ts) `ELECTRON_RUNTIME_CONFIG_URL`,
+[`analytics.ts`](../src/ui/analytics/analytics.ts) `ELECTRON_DEFAULT_HOST`).
+
+**Kept when off.** The app's own flags are not PostHog ids and stay in place: the
+once-per-user markers `ninjy-analytics.once.<user id>.<event>`, the desktop install flags
+`ninjy-analytics.consent.install.<user id>`, and the per-tab `ninjy-analytics.opened` marker
+in session storage.
 
 ### Events
 
-Defined in `AnalyticsEventProps` ([`analytics.ts`](../src/ui/analytics/analytics.ts)); fired from
-Hub answers in [`milestones.ts`](../src/ui/analytics/milestones.ts) unless noted. There are no
-other events: no autocapture, no pageviews, no session recording, no surveys, heatmaps,
-exception capture or web experiments (`posthogInitOptions`).
+The app's own events are defined in `AnalyticsEventProps`
+([`analytics.ts`](../src/ui/analytics/analytics.ts)) and fired from Hub answers in
+[`milestones.ts`](../src/ui/analytics/milestones.ts) unless noted. posthog-js adds one event of
+its own, `$identify`. There is no autocapture, pageview, page-leave, session recording, survey,
+heatmap, dead-click, exception or web-experiment capture (`posthogInitOptions`).
 
 | Event | Sent when | Properties | How often |
 | --- | --- | --- | --- |
-| `app_opened` | analytics starts for an opted-in user (`Analytics.init`) | none | once per browser session |
+| `app_opened` | analytics starts for an opted-in user (`Analytics.init`) | none | once per tab session (session-storage marker `ninjy-analytics.opened`, kept by `stop`) |
 | `app_login` | the opted-in user is identified (`Analytics.identify`) | none | once per user |
 | `bridge_connected` | the cached `listBridges` rows first contain an online bridge | `bridge_count`, `online_count` | once per user |
 | `provider_configured` | a `listBridgeProviders` answer first contains a launchable provider | `provider` (type slug, e.g. `claude`, else `other`), `provider_count` | once per user |
 | `first_chain_created` | a `createTaskChain` mutation succeeds, or the user WebSocket reports a chain `created` ([`wsInvalidation.ts`](../src/ui/api/wsInvalidation.ts)) | `chain_kind` (type slug, from the mutation only) | once per user |
 | `first_agent_started` | `createLaunchConversation`, `createAgentInstance` or `startAgentInstance` succeeds | `via` (that endpoint name), `provider` (type slug, when the request names one) | once per user |
+| `$identify` (posthog-js) | `identify(<Hub user id>)` replaces the anonymous id (`Analytics.identify`) | `distinct_id`, `$anon_distinct_id` | when the identity changes |
 
 "Once per user" is a local flag `ninjy-analytics.once.<user id>.<event>` (`Analytics.trackOnce`).
 Such an event also sets the person property `<event>_at` (ISO timestamp) with `$set_once`.
+
+**Other requests to PostHog.** `advanced_disable_flags` is not set, so posthog-js also loads
+its remote config (`/array/<project key>/config`) and feature flags (`/flags/?v=2`, which
+carries the distinct id, so after `identify` your Hub user id). posthog-js routes both through
+the configured ingest host. The app uses neither.
 
 ### Properties on every event
 
@@ -73,8 +90,18 @@ Such an event also sets the person property `<event>_at` (ISO timestamp) with `$
 | --- | --- | --- |
 | `platform` | `web` or `electron` | `detectPlatform` (desktop preload present) |
 | `app_version` | `VITE_APP_VERSION`, else `package.json` `version` | [`vite.config.js`](../vite.config.js) |
-| distinct id | your Hub user id, set by `identify`; no email, name or other person properties | `Analytics.identify` |
-| posthog-js defaults | library, browser and device fields, and `$current_url`, `$referrer` and their `$initial_*` / `$session_entry_url` forms with **query and hash removed** (origin and path only) | `redactCapturedUrls` |
+| distinct id | your Hub user id, set by `identify`. The app sets no email, name or display name. | `Analytics.identify` |
+| posthog-js page and device properties | library version, browser, OS, device type, screen and viewport size, language, timezone, `$current_url`, `$host`, `$pathname`, `$referrer`, `$referring_domain`, `$search_engine` and `ph_keyword` (search referrers) | posthog-js 1.444 defaults |
+| posthog-js campaign properties | `save_campaign_params` is left on, so UTM and click-id query parameters of the page URL are sent when present: `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term`, `gclid`, `gclsrc`, `gbraid`, `wbraid`, `dclid`, `gad_source`, `fbclid`, `msclkid`, `twclid`, `li_fat_id`, `igshid`, `ttclid`, `rdt_cid`, `epik`, `qclid`, `sccid`, `irclid`, `_kx`, `mc_cid` and similar | posthog-js defaults |
+| posthog-js session properties | `$session_entry_url`, `$session_entry_referrer`, `$session_entry_referring_domain`, `$session_entry_pathname`, `$session_entry_utm_*` and the other `$session_entry_*` forms of the above | posthog-js `SessionPropsManager` |
+| posthog-js person properties | set once per person with `$set_once`: `$initial_current_url`, `$initial_referrer`, `$initial_referring_domain`, `$initial_host`, `$initial_pathname`, `$initial_utm_*`, `$initial_gclid` / `$initial_fbclid` / … and `$initial_search_engine`, plus the app's `<event>_at` | posthog-js defaults, `Analytics.trackOnce` |
+
+**URL redaction.** A `before_send` hook (`redactCapturedUrls`) removes the query and hash
+from `$current_url`, `$initial_current_url`, `$session_entry_url`, `$referrer` and
+`$initial_referrer` (origin and path only), because the app routes in the hash and some routes
+carry secrets. **Other URL properties are sent as posthog-js builds them**; in particular
+`$session_entry_referrer` keeps the referrer's query string. Campaign properties come from the
+page URL's query, which the app's own routes (in the hash) do not use.
 
 `sanitizeProps` drops every event property that is not a number, a boolean or a string of at
 most 64 characters, and type slugs must match `^[a-z0-9][a-z0-9_.-]{0,31}$`. No message,
@@ -96,8 +123,9 @@ Implementation and wire contract: [`bridge-telemetry.md`](bridge-telemetry.md).
 | Stored as | the `telemetry_account_default` row of your account; no row = off ([`331_bridge_telemetry_rollup.sql`](../src/hub/repository/sqlite/migrations/331_bridge_telemetry_rollup.sql), [`360_bridge_telemetry_global.sql`](../src/hub/repository/sqlite/migrations/360_bridge_telemetry_global.sql)) |
 | API | `GET` / `PUT /api/v1/me/telemetry-default` with `{"enabled": true}` or `{"enabled": false, "confirm_delete": true}` ([`bridge_telemetry.odin`](../src/hub/transport/http/bridge_telemetry.odin) `bridge_telemetry_default_handler`) |
 | Applies to | every bridge of the account. `PATCH /api/v1/bridges/{id}` refuses a `telemetry_enabled` key. |
-| Delivered to bridges | in `bridge_ready` at every connect, and as a `set_telemetry` command to every connected bridge when it changes |
-| Bridge default | off until the Hub says otherwise, at every start and every connect ([`hub_runtime_client.odin`](../src/bridge/hub_runtime_client.odin) `bridge_hub_apply_ready_settings`, [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin)) |
+| Delivered to bridges | at every connect in `bridge_ready`, followed (when the switch is on) by a `set_telemetry` command ([`bridge_handlers.odin`](../src/hub/transport/http/bridge_handlers.odin)); and a `set_telemetry` to every connected, unrevoked bridge of the account on every `PUT`, whether or not the value changed |
+| Bridge default | off at every start ([`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin)). At every connect the bridge re-reads the switch from `bridge_ready`: it is on only when `bridge_ready` carries both `bridge_telemetry_v1` and `heartbeat_stats: true` (`bridge_hub_apply_ready_settings` in [`hub_runtime_client.odin`](../src/bridge/hub_runtime_client.odin)). Between a disconnect and the next `bridge_ready` it keeps the previous value, so counters and the error ring keep filling while it was on; that data still goes only to your Hub, which checks the switch again for the new connection. |
+| Telegraf | started only by `set_telemetry` with `enabled: true` (`bridge_hub_cmd_set_telemetry`), stopped by `set_telemetry` off or a `bridge_ready` that turns the switch off |
 | Hub default | a new connection accepts no telemetry, error or diagnostics frame until it has read the switch |
 
 **While it is off** the bridge records nothing into its counters, sends none of the frames
@@ -124,11 +152,11 @@ non-cumulative `buckets`. Built in [`telemetry_window.odin`](../src/bridge/telem
 
 | Metric | Meaning | Producer |
 | --- | --- | --- |
-| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin), one `ps -A` every 45 s |
+| `resource.rss_bytes` | bridge process memory | [`heartbeat_stats.odin`](../src/bridge/heartbeat_stats.odin): one process snapshot every 45 s (`ps -A`; a Toolhelp snapshot on Windows) |
 | `resource.pty_host_rss_bytes` | PTY host process memory | same |
 | `resource.cpu_seconds` | bridge CPU time | same |
-| `resource.host_mem_total_bytes`, `resource.host_mem_avail_bytes` | host memory total and available | same |
-| `resource.load1` | host 1-minute load average | same |
+| `resource.host_mem_total_bytes`, `resource.host_mem_avail_bytes` | host memory total and available (Linux only, from `/proc/meminfo`) | same |
+| `resource.load1` | host 1-minute load average (Linux only, from `/proc/loadavg`) | same |
 | `resource.disk_free_bytes` | free space on the bridge's scratch volume | same |
 | `resource.instance_rss_bytes`, `resource.instance_cpu_seconds` (per provider) | memory and CPU of agent processes, summed per provider | same |
 | `recall.latency_ms`, `recall.search_latency_ms` | histograms of recall and search latency | [`recall_telemetry.odin`](../src/bridge/recall_telemetry.odin) |
@@ -159,6 +187,7 @@ symbolic values are fixed enums.
 | `code` | `BRIDGE_LOG_CODE_NAMES`, e.g. `hub_connect_failed`, `provider_missing`, `agent_exited_early`, `update_apply_failed` |
 | `fields` keys | `stage`, `reason`, `provider`, `command_kind`, `hub_status`, `exit_code`, `errno`, `attempt`, `port`, `duration_ms`, `agents` |
 | `fields` values | an integer, or a symbol from `BRIDGE_LOG_SYM_NAMES` (e.g. `dns`, `tls`, `download`, `verify`) |
+| frame `seq_from`, `seq_to` | the range of entry sequence numbers in the frame |
 | frame `dropped` | how many events the bridge's 256-entry ring dropped |
 
 Events are queued only while the switch is on; the bridge always prints its own stderr line.
@@ -168,17 +197,19 @@ them in **Settings → Bridges → Recent errors**.
 
 ### 3. Reliability diagnostics (`bridge_diagnostics`)
 
-Integer counters about the bridge's own command queue and retries, sent every heartbeat
-interval ([`bridge_diagnostics.odin`](../src/bridge/bridge_diagnostics.odin); older Hubs get the
-same members inside the heartbeat, also only while the switch is on).
+Integer counters and enum names about the bridge's own command queue and retries, sent every
+heartbeat interval, only while the switch is on
+([`bridge_diagnostics.odin`](../src/bridge/bridge_diagnostics.odin)). A Hub that does not
+advertise `diagnostics_frame_v1` gets the older, larger form of the same families inside the
+heartbeat instead, also only while the switch is on (`bridge_hub_heartbeat_shape`).
 
-| Family | Fields |
-| --- | --- |
-| envelope | `schema`, `process_epoch` (random per bridge process), `sample_seq`, `collected_at_ms` |
-| `command_dispatch` | `queued`, `active_workers`, `owned_bytes`, `outbox_bytes`, `queued_cost`, `accepted`, `rejected`, `completed`, `deadline_expired`, `stale_completions`, `response_backpressure`, `queue_high_water`, `max_queue_wait_ms`, `max_execution_ms`, `max_loop_delay_ms` ([`hub_command_dispatch.odin`](../src/bridge/hub_command_dispatch.odin)) |
-| `dependency_breakers` | `tracked`, `open`, `opened`, `rejected` ([`dependency_breaker.odin`](../src/bridge/dependency_breaker.odin)) |
-| `http_retries` | `retry`, `recovered`, `gave_up`, `deferred` ([`retry_policy.odin`](../src/bridge/retry_policy.odin)) |
-| `operation_recovery` | rows of `operation`, `state`, `code`, `class` names and a `receipts` count ([`retry_journal.odin`](../src/bridge/retry_journal.odin)) |
+| Family | `bridge_diagnostics` frame | Heartbeat form (older Hubs) |
+| --- | --- | --- |
+| envelope | `schema`, `process_epoch` (random per bridge process), `sample_seq`, `collected_at_ms` | none |
+| `command_dispatch` ([`hub_command_dispatch.odin`](../src/bridge/hub_command_dispatch.odin)) | `accepted`, `rejected`, `completed`, `deadline_expired` | `queued`, `active_workers`, `owned_bytes`, `outbox_bytes`, `queued_cost`, `accepted`, `rejected`, `completed`, `deadline_expired`, `stale_completions`, `response_backpressure`, `queue_high_water`, `max_queue_wait_ms`, `max_execution_ms`, `max_loop_delay_ms` |
+| `dependency_breakers` ([`dependency_breaker.odin`](../src/bridge/dependency_breaker.odin)) | `open`, `opened` | `tracked`, `open`, `opened`, `rejected` |
+| `http_retries` ([`retry_policy.odin`](../src/bridge/retry_policy.odin)) | `retry`, `recovered`, `gave_up`, `deferred` | the same |
+| `operation_recovery` ([`retry_journal.odin`](../src/bridge/retry_journal.odin)) | `rows` of `operation`, `state`, `code`, `class` and `receipts` | `journal_failed`, `capacity_exhausted`, `capacity`, and `rows` of `operation`, `state`, `code`, `class`, `receipts`, `attempts`, `remaining` |
 
 The Hub keeps only the latest snapshot in memory for its `/metrics` listener; it is not
 written to the database.
@@ -190,7 +221,7 @@ While the switch is on, a bridge that can find Telegraf (`TELEGRAF_BIN`, `telegr
 ([`bridge_telemetry.odin`](../src/bridge/bridge_telemetry.odin),
 [`telegraf.conf.template`](../tools/telemetry/telegraf.conf.template)). It reads the bridge's
 per-process figures and host CPU and memory every 10 s and serves them on
-`127.0.0.1:9273` only. **It sends nothing anywhere**; a Prometheus you run yourself may scrape
+`127.0.0.1:9273` only (`TELEMETRY_PORT` changes the port, not the address). **It sends nothing anywhere**; a Prometheus you run yourself may scrape
 it. Its config file (mode 0600) holds the bridge id, your hostname and a scrape token.
 
 ## Connection data (not telemetry)
@@ -200,11 +231,16 @@ switches above, is not used for analytics, and goes only to your own Hub:
 
 - **`bridge_hello`** at every connect ([`hub_runtime_client.odin`](../src/bridge/hub_runtime_client.odin)
   `Bridge_Hello_Wire`): bridge `version`, `commit_sha`, `built_at`, `target` (OS and
-  architecture), machine `hostname` (shown as the bridge's name unless you rename it), public
-  keys, supported features, and the ids of agents still running.
-- **`bridge_heartbeat`** every 45 s by default (`bridge_heartbeat_frame_json`): vault lock state, search
-  index readiness, and the status of each running agent instance. It carries no resource
-  figures.
+  architecture), machine `hostname` (shown as the bridge's name unless you rename it), protocol
+  version, public keys and identity/unseal metadata, supported features, and the ids of agents
+  still running.
+- **`bridge_heartbeat`** every 45 s by default (`bridge_hub_heartbeat_json`): vault lock state
+  and search-index state (`task_chain_search_ready`, `_stale`, `_revision`), plus
+  capabilities and features when the Hub has not negotiated their omission. It carries no
+  resource figures and no per-instance status.
+- **Post-connect heartbeat**: the one heartbeat sent right after each `bridge_ready`
+  (`bridge_hub_send_connect_heartbeat`) also carries the status of each agent instance.
+- **`agent_instance_status`**: sent when an agent instance's status changes.
 - **Uptime**: the Hub records when each bridge connects and disconnects
   (`bridge_uptime_transition`) for the uptime widget; this needs no consent because the Hub
   observes it itself.
