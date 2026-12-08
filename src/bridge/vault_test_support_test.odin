@@ -110,6 +110,17 @@ test_vault_seal :: proc(plaintext: string, key_hex: string, epoch: u32 = 1, allo
 	return tok
 }
 
+// test_vault_seal_command seals a spec a bridge executes (vault.seal_command's label).
+test_vault_seal_command :: proc(plaintext: string, key_hex: string, epoch: u32 = 1, allocator := context.allocator) -> string {
+	key: [32]byte
+	defer crypto.zero_explicit(&key, size_of(key))
+	_ = vault.hex_decode_into(key[:], key_hex)
+	nonce: [vault.NONCE_BYTES]byte
+	crypto.rand_bytes(nonce[:])
+	tok, _ := vault.seal_command_with_nonce(transmute([]byte)plaintext, key[:], test_vault_id(), epoch, nonce[:], allocator)
+	return tok
+}
+
 // test_store_keyring persists a one-epoch keyring for bridge_id (keystore + memory).
 test_store_keyring :: proc(bridge_id: string, key_hex: string, epoch: u32 = 1) -> bool {
 	kr := test_keyring_from_hex(key_hex, epoch)

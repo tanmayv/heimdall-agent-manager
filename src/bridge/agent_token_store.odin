@@ -79,6 +79,34 @@ bridge_agent_token_verify :: proc(plaintext: string) -> (Bridge_Local_Agent_Toke
 	return {}, false
 }
 
+// bridge_agent_token_current returns the valid agent record of one launch
+// (instance + launch key), as bridge_agent_token_verify does for a plaintext.
+bridge_agent_token_current :: proc(agent_instance_id, token_hash: string) -> (Bridge_Local_Agent_Token_Record, bool) {
+	if bridge_local_token_records == nil do bridge_agent_token_store_init()
+	if agent_instance_id == "" || token_hash == "" do return {}, false
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for rec in bridge_local_token_records {
+		if rec.token_hash == token_hash && rec.agent_instance_id == agent_instance_id && rec.role == .Agent && rec.invalidated_at_unix_ms == 0 {
+			return rec, true
+		}
+	}
+	return {}, false
+}
+
+// bridge_agent_token_current_hash is the launch key of the instance's newest valid
+// agent record, "" when it has none.
+bridge_agent_token_current_hash :: proc(agent_instance_id: string, allocator := context.allocator) -> string {
+	if bridge_local_token_records == nil do bridge_agent_token_store_init()
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
+		rec := bridge_local_token_records[i]
+		if rec.agent_instance_id == agent_instance_id && rec.role == .Agent && rec.invalidated_at_unix_ms == 0 do return strings.clone(rec.token_hash, allocator)
+	}
+	return ""
+}
+
 bridge_agent_token_rotate :: proc(plaintext: string) -> (Bridge_Local_Token_Issue_Result, bool) {
 	rec, ok := bridge_agent_token_verify(plaintext)
 	if !ok do return {}, false
@@ -140,6 +168,8 @@ bridge_agent_token_invalidate_instance :: proc(agent_instance_id: string, bot_id
 		}
 	}
 	if changed || count > 0 do bridge_agent_token_store_save_locked()
+	// The superseded launch's process tree no longer identifies this instance.
+	caller_registry_drop(target)
 	return count
 }
 
@@ -289,16 +319,14 @@ bridge_agent_token_store_save_locked :: proc() {
 	}
 	// S2: atomic write — write to a temp file then rename over the target, so a
 	// crash mid-write can never truncate/corrupt the store (readers see either the
-	// old or the new complete file, never a partial one).
-	tmp := strings.concatenate({path, ".tmp"})
-	defer delete(tmp)
-	content := strings.to_string(b)
-	if os.write_entire_file(tmp, transmute([]byte)content) != nil do return
-	if os.rename(tmp, path) != nil {
-		// Fallback: best-effort direct write if rename is unavailable.
-		_ = os.write_entire_file(path, transmute([]byte)content)
-		_ = os.remove(tmp)
-	}
+	// old or the new complete file, never a partial one). The store holds each
+	// agent's Hub instance token, so the file is owner-only (0600) from creation,
+	// and a store left 0644 by an older bridge is replaced by a 0600 one.
+	// bridge_supervisor_write_private creates the temp file 0600 (exclusive), fsyncs
+	// it and renames it over the store; on any failure it removes the temp file and
+	// leaves the store untouched. There is deliberately no direct-write fallback: a
+	// failed temp write (disk full) must never truncate the live store.
+	_ = bridge_supervisor_write_private(path, transmute([]byte)strings.to_string(b))
 }
 
 bridge_agent_token_role_from_string :: proc(value: string) -> Bridge_Local_Token_Role {
@@ -435,15 +463,18 @@ bridge_agent_instance_launch_epoch :: proc(instance_id: string) -> string {
 
 // Record OS identity only for the token that the owning daemon associated
 // with the spawn. Keep it after token invalidation for reconnect/orphan checks.
+// The same launch root also anchors caller identity (caller_identity.odin).
 bridge_agent_remember_process :: proc(id, token_hash: string, pid: i32) {
 	sighting := bridge_agent_process_os_read(pid)
-	if sighting.state != .Alive do return
 	sync.mutex_lock(&bridge_local_token_mutex)
 	defer sync.mutex_unlock(&bridge_local_token_mutex)
 	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
 		rec := &bridge_local_token_records[i]
 		if rec.agent_instance_id != id || rec.role != .Agent do continue
 		if rec.token_hash != token_hash || rec.invalidated_at_unix_ms != 0 do return
+		// Lock order: token store, then caller registry (never the reverse).
+		_ = caller_registry_put(id, token_hash, pid)
+		if sighting.state != .Alive do return
 		if rec.process_identity != sighting.identity {
 			rec.process_identity = sighting.identity
 			bridge_agent_token_store_save_locked()

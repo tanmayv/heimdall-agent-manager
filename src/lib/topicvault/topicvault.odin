@@ -113,6 +113,8 @@ claims_duplicate :: proc(sections: []contracts.Topic_Section, existing: []contra
 // Domain-separated opaque identifier. Epoch 1 is retained across rotation;
 // a reset starts a distinct vault and cannot read the former vault's slugs.
 key_tag :: proc(key, project, role: string, kr: ^vault.Vault_Keyring) -> (string, bool) {
+	if !contracts.topic_key_valid(key) do return "", false
+	if vault.keyring_is_delegated(kr) do return key_tag_delegated(key, project, role, kr)
 	epoch, ok := vault.keyring_key_for_epoch(kr, 1)
 	if !ok || !contracts.topic_key_valid(key) do return "", false
 	salt: [32]byte
@@ -147,4 +149,25 @@ archive_write :: proc(action: string, input: contracts.Topic_Input, kr: ^vault.V
 		w.write.sealed_reason = sealed
 	}
 	return w, ""
+}
+
+// Delegated (oracle) form of key_tag: a keyring without keys asks its key holder,
+// which runs key_tag itself and returns only the tag.
+Oracle_Key_Tag_Params :: struct {
+	key, project, role: string,
+}
+
+Oracle_Key_Tag_Result :: struct {
+	tag: string,
+}
+
+@(private)
+key_tag_delegated :: proc(key, project, role: string, kr: ^vault.Vault_Keyring) -> (string, bool) {
+	params, err := json.marshal(Oracle_Key_Tag_Params{key, project, role}, allocator = context.temp_allocator)
+	if err != nil do return "", false
+	raw, called := kr.oracle.call(vault.ORACLE_OP_TOPIC_KEY_TAG, string(params), context.temp_allocator)
+	if !called do return "", false
+	out: Oracle_Key_Tag_Result
+	if json.unmarshal_string(raw, &out, allocator = context.temp_allocator) != nil || len(out.tag) != 64 || !vault.is_lower_hex(out.tag) do return "", false
+	return out.tag, true
 }

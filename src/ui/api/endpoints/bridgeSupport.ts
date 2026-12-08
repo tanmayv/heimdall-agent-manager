@@ -4,6 +4,7 @@ import { normalizeProviderRuntime, type ProviderRuntimeFields } from '../../comp
 import { isAcpProtocol, type AcpProtocol } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
 import { heimdallApi, heimdallApiDispatch, withSessionQuery } from '../heimdallApi';
+import { sealBridgeOp } from '../sealedOp';
 import { profileLabel } from '../../components/providers/providerProfiles';
 import { useMemo } from 'react';
 import { ApiError, cookieJsonFetch, cookieMutation, customQueryError } from '../cookieFetch';
@@ -67,7 +68,6 @@ export interface Bridge {
   revoked_at?: string;
   /** Hub-owned plan suspension; existing agents are retained. */
   plan_disabled_at?: string;
-  telemetry_enabled?: 'inherit' | 'enabled' | 'disabled' | string;
   public_key?: string;
   bridge_public_key?: string;
   /**
@@ -455,24 +455,12 @@ export const bridgeSupportApi = heimdallApi.injectEndpoints({
       }),
       providesTags: (_result, _error, { bridgeId }) => [{ type: 'Bridges' as const, id: bridgeId }],
     }),
-    renameBridge: build.mutation<any, { bridgeId: string; label?: string; telemetry_enabled?: string }>({
-      queryFn: async ({ bridgeId, label, telemetry_enabled }) => {
+    // Bridge telemetry is one account switch (Settings → Telemetry, /me/telemetry-default);
+    // the Hub rejects a per-bridge telemetry_enabled here.
+    renameBridge: build.mutation<any, { bridgeId: string; label: string }>({
+      queryFn: async ({ bridgeId, label }) => {
         try {
-          const body: Record<string, any> = {};
-          if (label !== undefined) body.label = label;
-          if (telemetry_enabled !== undefined) body.telemetry_enabled = telemetry_enabled;
-          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}`, 'PATCH', body);
-          return { data };
-        } catch (error: any) {
-          return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
-        }
-      },
-      invalidatesTags: (_result, _error, { bridgeId }) => [{ type: 'Bridges' as const, id: 'LIST' }, { type: 'Bridges' as const, id: bridgeId }],
-    }),
-    updateBridgeTelemetry: build.mutation<any, { bridgeId: string; telemetry_enabled: 'inherit' | 'enabled' | 'disabled' | string }>({
-      queryFn: async ({ bridgeId, telemetry_enabled }) => {
-        try {
-          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}`, 'PATCH', { telemetry_enabled });
+          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}`, 'PATCH', { label });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -525,7 +513,11 @@ export const bridgeSupportApi = heimdallApi.injectEndpoints({
     uninstallBridge: build.mutation<any, { bridgeId: string; purge?: boolean }>({
       queryFn: async ({ bridgeId, purge }) => {
         try {
-          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/uninstall`, 'POST', { purge: purge !== false });
+          // Sealed on this device: the bridge refuses an uninstall it cannot open, and
+          // reads the mode from the seal.
+          const keep = purge !== false;
+          const sealed_op = await sealBridgeOp(bridgeId, 'bridge_uninstall', bridgeId, { mode: keep ? 'purge' : 'keep_data' });
+          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/uninstall`, 'POST', { purge: keep, sealed_op });
           return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -667,7 +659,6 @@ export const {
   useListBridgesQuery,
   useListBridgesWithPendingQuery,
   useRenameBridgeMutation,
-  useUpdateBridgeTelemetryMutation,
   useRevokeBridgeMutation,
   useListBridgeEventsQuery,
   usePurgeBridgeEventsMutation,

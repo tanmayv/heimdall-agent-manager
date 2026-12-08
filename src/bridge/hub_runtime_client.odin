@@ -1540,7 +1540,7 @@ bridge_hub_cmd_notify_task_nudge :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(task_id)
 		fmt.println("bridge hub runtime command notify_task_nudge", instance_id, command_id)
 		// Queue task nudges before routing to ACP or the PTY daemon.
-		// MEM-6: prefer the hub's human_message (verbatim) when present.
+		// MEM-6: prefer the hub's human_message (as one plain line) when present.
 		target_role := extract_json_string(text, "target_role", "participant")
 		defer delete(target_role)
 		human_message := extract_json_string(text, "human_message", "")
@@ -1606,7 +1606,7 @@ bridge_hub_cmd_notify_title_nudge :: proc(conn: ^ws.Connection, text: string) {
 		defer delete(instance_id)
 		message := extract_json_string(text, "message", "Please set a short, human-meaningful title for this task chain: ham-ctl task-chain set-title \"<title>\"")
 		defer delete(message)
-		notice := strings.concatenate({"Nudge: ", message})
+		notice := strings.concatenate({"Nudge: ", bridge_pty_notice_text(message, PTY_NOTICE_LINE_MAX, context.temp_allocator)})
 		defer delete(notice)
 		// No runtime accepts it here: wake the local agent so it picks up the nudge on boot.
 		ok := bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = notice, key = "title", origin = "title_nudge"})
@@ -1629,7 +1629,7 @@ bridge_hub_cmd_task_status_changed_notify :: proc(conn: ^ws.Connection, text: st
 		defer delete(actor_agent_instance_id)
 		mutation_id := extract_json_string(text, "mutation_id", "")
 		defer delete(mutation_id)
-		// MEM-6: human_message (verbatim) preferred over the legacy generated notice.
+		// MEM-6: human_message (as one plain line) preferred over the legacy generated notice.
 		human_message := extract_json_string(text, "human_message", "")
 		defer delete(human_message)
 
@@ -1953,8 +1953,20 @@ bridge_hub_handle_uninstall_command :: proc(conn: ^ws.Connection, text: string) 
 		if conn != nil do _ = bridge_hub_send(conn, cached)
 		return
 	}
-	mode := extract_json_string(text, "mode", "purge")
-	defer delete(mode)
+	// Uninstalling wipes this bridge's service, binaries and secrets: it needs the
+	// user's seal (kind bridge_uninstall, session = this bridge), and the mode comes
+	// from the seal only.
+	params, cause, why := bridge_sealed_op_from_frame(text, "bridge_uninstall", bridge_config.daemon_id)
+	mode, has_mode := sealed_text(params, "mode")
+	if params == nil || !has_mode || (mode != "purge" && mode != "keep_data") {
+		if why == "" do cause, why = "invalid_vault_key", SEALED_MALFORMED
+		fmt.println("bridge uninstall refused:", why)
+		refused := bridge_command_failed_json(command_id, bridge_cause_wire_error(cause, why))
+		defer delete(refused)
+		if command_id != "" do bridge_runtime_cache_command(command_id, refused)
+		if conn != nil && command_id != "" do _ = bridge_hub_send(conn, refused)
+		return
+	}
 	fmt.println("bridge hub runtime command bridge_uninstall mode", mode)
 	name, registered := bridge_enroll_service_for(bridge_service_host(), os.args)
 	ok, detail := false, "this bridge does not run as a registered service; uninstall it on the machine: ham-bridge uninstall"
@@ -2172,8 +2184,10 @@ bridge_runtime_apply_update :: proc(
 	drain_timeout_seconds: int,
 	allow_downgrade: bool = false,
 ) -> (bool, string) {
-	if strings.trim_space(download_url) == "" {
-		return false, "missing download_url"
+	// The Hub's location and digest are hints, but a local path, a file:// URL
+	// or a missing digest is refused before anything is drained or fetched.
+	if refusal := bridge_update_source_refusal(download_url, sha256); refusal != "" {
+		return false, refusal
 	}
 	// `ham-bridge update` is chosen by the version being installed; the Hub always
 	// resolves one, so an empty value is refused before any download.
@@ -2201,7 +2215,6 @@ bridge_runtime_apply_update :: proc(
 	if strings.trim_space(data_dir) == "" {
 		data_dir = bridge_os_default_data_dir()
 	}
-	updates_dir := fmt.tprintf("%s/updates", data_dir)
 	stage_dir := fmt.tprintf("%s/updates/stage", data_dir)
 	_ = os.remove_all(stage_dir)
 	if bridge_make_directory_all(stage_dir) != nil {
@@ -2209,115 +2222,12 @@ bridge_runtime_apply_update :: proc(
 		return false, fmt.tprintf("cannot create staging directory %s", stage_dir)
 	}
 
-	// 3. Download the release artifact. Each milestone is persisted by the Hub
-	// before the next destructive phase begins, so the UI can show live progress.
-	_ = bridge_update_send_progress(conn, command_id, "downloading", 20, "Downloading update tarball...")
-
-	tarball_path := fmt.tprintf("%s/bundle.tar.gz", stage_dir)
-
-	// Stream tarball from download_url (absolute, or hub-relative: see bridge_update_download).
-
-	if strings.has_prefix(download_url, "file://") || (os.exists(download_url) && !strings.has_prefix(download_url, "http://") && !strings.has_prefix(download_url, "https://")) {
-		local_src := download_url
-		if strings.has_prefix(local_src, "file://") {
-			local_src = local_src[7:]
-		}
-		if !bridge_update_copy_file(local_src, tarball_path) {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_download_failed, blog_sym(.stage, .download), blog_sym(.reason, .transport))
-			return false, fmt.tprintf("failed to copy local bundle from %s", local_src)
-		}
-	} else {
-		dl_ok, dl_error := bridge_update_download(download_url, tarball_path)
-		if !dl_ok {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_download_failed, blog_sym(.stage, .download))
-			return false, dl_error
-		}
-	}
-	_ = bridge_update_send_progress(conn, command_id, "downloaded", 40, "Update tarball downloaded.")
-
-	// 4. Verify SHA-256 hash before extraction
-	_ = bridge_update_send_progress(conn, command_id, "verifying", 45, "Verifying update tarball checksum...")
-	tarball_bytes, rerr := os.read_entire_file(tarball_path, context.allocator)
-	if rerr != nil {
+	// 3-6. Download, verify the signed release manifest, extract and preflight.
+	target, _ := bridge_release_target()
+	bridge_binary, staged, stage_detail := bridge_update_stage(conn, command_id, target, target_version, download_url, sha256, stage_dir)
+	if !staged {
 		_ = os.remove_all(stage_dir)
-		blog_error(.update_download_failed, blog_sym(.stage, .verify))
-		return false, "failed to read downloaded tarball"
-	}
-	defer delete(tarball_bytes)
-
-	digest: [32]byte
-	hash.hash_bytes_to_buffer(.SHA256, tarball_bytes, digest[:])
-	hex_bytes := hex.encode(digest[:])
-	defer delete(hex_bytes)
-	actual_sha256 := strings.to_lower(string(hex_bytes), context.allocator)
-	defer delete(actual_sha256)
-
-	if strings.trim_space(sha256) != "" {
-		expected_sha256 := strings.trim_space(sha256)
-		if strings.has_prefix(expected_sha256, "sha256:") {
-			expected_sha256 = expected_sha256[7:]
-		}
-		if !strings.equal_fold(expected_sha256, actual_sha256) {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_apply_failed, blog_sym(.stage, .verify))
-			return false, fmt.tprintf("SHA-256 mismatch for bundle (expected %s, got %s)", expected_sha256, actual_sha256)
-		}
-	}
-	_ = bridge_update_send_progress(conn, command_id, "verified", 55, "Update tarball checksum verified.")
-
-	// 5. Extract tarball.
-	_ = bridge_update_send_progress(conn, command_id, "extracting", 60, "Extracting update tarball...")
-	tar_argv := []string{"tar", "-xzf", tarball_path, "-C", stage_dir}
-	tar_out, tar_err, tar_ok, _ := bridge_process_run_capture(tar_argv, 30 * time.Second)
-	defer { delete(tar_out); delete(tar_err) }
-	if !tar_ok {
-		_ = os.remove_all(stage_dir)
-		blog_error(.update_apply_failed, blog_sym(.stage, .extract))
-		return false, "tarball extraction failed"
-	}
-
-	// 6. In-situ preflight check: locate ham-bridge and run `./stage/bin/ham-bridge --version`
-	_ = bridge_update_send_progress(conn, command_id, "preflight", 70, "Validating staged bridge binaries...")
-	stage_bin_dir := fmt.tprintf("%s/bin", stage_dir)
-	bridge_binary := fmt.tprintf("%s/ham-bridge%s", stage_bin_dir, BRIDGE_EXE_SUFFIX)
-	if !os.exists(bridge_binary) {
-		candidates := []string{
-			fmt.tprintf("%s/extract/bin/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-			fmt.tprintf("%s/heimdall-cloudtop/bin/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-			fmt.tprintf("%s/ham-bridge%s", stage_dir, BRIDGE_EXE_SUFFIX),
-		}
-		found := false
-		for c in candidates {
-			if os.exists(c) {
-				_ = bridge_make_directory_all(stage_bin_dir)
-				if bridge_update_copy_file(c, bridge_binary) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
-			_ = os.remove_all(stage_dir)
-			blog_error(.update_apply_failed, blog_sym(.stage, .preflight), blog_sym(.reason, .missing_binary))
-			return false, "ham-bridge executable not found in staged bundle"
-		}
-	}
-
-	_ = os.chmod(bridge_binary, os.Permissions{.Read_User, .Write_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
-	pf_argv := []string{bridge_binary, "--version"}
-	pf_out, pf_err, pf_ok, _ := bridge_process_run_capture(pf_argv, 5 * time.Second)
-	defer { delete(pf_out); delete(pf_err) }
-	if !pf_ok {
-		_ = os.remove_all(stage_dir)
-		blog_error(.update_apply_failed, blog_sym(.stage, .preflight), blog_sym(.reason, .not_executable))
-		return false, fmt.tprintf("preflight execution check failed (%s --version)", bridge_binary)
-	}
-
-	if !bridge_update_staged_version_matches(pf_out, target_version) {
-		_ = os.remove_all(stage_dir)
-		return false, fmt.tprintf("staged bridge version does not match requested %s", target_version)
+		return false, stage_detail
 	}
 	_ = bridge_update_send_progress(conn, command_id, "staged", 78, "Update bundle staged and validated.")
 
@@ -2946,6 +2856,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// Failure reporting and lifecycle cleanup must run before this free.
 	defer delete(instance_id)
 	if strings.trim_space(instance_id) == "" do return false, "missing agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
+	// The id names the run dir that is wiped below; refuse anything but one plain name.
+	if !bridge_runtime_instance_id_safe(instance_id) do return false, "invalid agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")
@@ -3137,6 +3049,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 
 bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) -> (ok: bool, detail: string, err: Bridge_Error) {
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
+	if !bridge_runtime_instance_id_safe(instance_id) {
+		delete(instance_id)
+		return false, "invalid provider test request", bridge_error(.agent_launch_failed, .unsupported)
+	}
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	defer delete(instance_id)
@@ -3555,7 +3471,12 @@ bridge_runtime_find_on_path :: proc(name: string) -> string {
 bridge_runtime_default_run_dir :: proc(instance_id: string) -> string {
 	base := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
 	if base == "" do base = bridge_scratch_local_default(context.temp_allocator)
-	return strings.concatenate({base, "/instances/", bridge_runtime_safe_part(instance_id)})
+	part := bridge_runtime_safe_part(instance_id)
+	defer delete(part)
+	// Launch paths refuse such ids (bridge_runtime_instance_id_safe); never let
+	// '', '.' or '..' resolve to the instances base or its parent.
+	if part == "" || part == "." || part == ".." do return strings.concatenate({base, "/instances/_invalid_"})
+	return strings.concatenate({base, "/instances/", part})
 }
 
 bridge_runtime_safe_part :: proc(value: string) -> string {
@@ -6311,6 +6232,24 @@ bridge_hub_handle_shell_signal :: proc(text: string) {
 	_ = bridge_pty_host_signal(&Pty_Host_Client{socket = socket}, shell_id, u8(signal))
 }
 
+// bridge_port_is_bridge_owned reports whether port is one the bridge itself listens
+// on or controls: its HTTP port, the local endpoint (which also carries the local
+// proxy), the CDP proxy agents use and the shared browser's private debug port. A
+// shell session may never declare one of these, and tunnel_open never dials one.
+bridge_port_is_bridge_owned :: proc(port: int) -> bool {
+	if port <= 0 || port > 65535 do return false
+	p := u16(port)
+	if bridge_config.port != 0 && p == bridge_config.port do return true
+	if bridge_config.local_endpoint_port != 0 && p == bridge_config.local_endpoint_port do return true
+	if bound := browser_proxy_bound_port(); bound != 0 && p == bound do return true
+	if bridge_config.browser_cdp_port != 0 && p == bridge_config.browser_cdp_port do return true
+	profile := bridge_browser_profile_dir(bridge_config.data_dir, bridge_config.daemon_id)
+	defer delete(profile)
+	agent_port := stream_profile_port(profile, bridge_config.browser_cdp_port)
+	if agent_port != 0 && (p == agent_port || p == browser_private_port(profile, agent_port)) do return true
+	return false
+}
+
 // bridge_hub_handle_shell_set_port handles the "shell_set_port" command (XM-9).
 // REQUEST/REPLY: declares (or clears, with server_port 0) the port of a session
 // that is already running.
@@ -6322,7 +6261,9 @@ bridge_hub_handle_shell_signal :: proc(text: string) {
 // the port also survives a bridge restart, exactly as a start-time port does.
 //
 // Ownership is NOT re-checked here: the hub settles it before sending, the same
-// division of labour tunnel_open uses.
+// division of labour tunnel_open uses. The port itself comes only from a seal made
+// by the user's unlocked device (kind shell_set_port, bound to the session), never
+// from the cleartext frame, and a port the bridge itself listens on is refused.
 bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 	cmd: Bridge_Shell_Set_Port_Command
 	if err := json.unmarshal(transmute([]byte)text, &cmd, allocator = context.temp_allocator); err != nil {
@@ -6330,7 +6271,6 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 	}
 	session_id := cmd.session_id
 	command_id := cmd.command_id
-	port       := cmd.server_port
 
 	send_result :: proc(conn: ^ws.Connection, session_id, command_id: string, ok: bool, reason: string) {
 		res := Bridge_Shell_Set_Port_Result{
@@ -6347,6 +6287,22 @@ bridge_hub_handle_shell_set_port :: proc(conn: ^ws.Connection, text: string) {
 
 	if session_id == "" {
 		send_result(conn, session_id, command_id, false, "session_not_found")
+		return
+	}
+
+	params, _, seal_err := bridge_sealed_op_from_frame(text, "shell_set_port", session_id)
+	if seal_err != "" {
+		send_result(conn, session_id, command_id, false, seal_err)
+		return
+	}
+	sealed_port, has_port := sealed_int(params, "server_port")
+	if !has_port || sealed_port < 0 || sealed_port > 65535 {
+		send_result(conn, session_id, command_id, false, SEALED_MALFORMED)
+		return
+	}
+	port := int(sealed_port)
+	if port != 0 && bridge_port_is_bridge_owned(port) {
+		send_result(conn, session_id, command_id, false, "bridge_owned_port")
 		return
 	}
 
@@ -7028,6 +6984,14 @@ bridge_hub_handle_tunnel_open :: proc(conn: ^ws.Connection, text: string) {
 			reason = "no_server_port"
 		}
 		_send_tunnel_close(conn, stream_id, reason)
+		delete(stream_id)
+		delete(session_id)
+		return
+	}
+
+	// Security: never tunnel to a port the bridge itself owns, whoever declared it.
+	if bridge_port_is_bridge_owned(session.server_port) {
+		_send_tunnel_close(conn, stream_id, "bridge_owned_port")
 		delete(stream_id)
 		delete(session_id)
 		return

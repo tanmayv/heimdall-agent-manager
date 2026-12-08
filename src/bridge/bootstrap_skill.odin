@@ -21,6 +21,13 @@ bridge_bootstrap_render_skill :: proc(name, payload: string) -> (string, string,
 			fmt.eprintln("bridge bootstrap skill:", blob.memory_id, "invalid memory skill identity")
 			return "", "", false
 		}
+		// F6: a memory skill is user content, sealed by its author. With a vault,
+		// any unsealed field means it did not come from the account: skip it.
+		if bridge_vault_configured() && !(bridge_bootstrap_memory_field_sealed(blob.title) &&
+		   bridge_bootstrap_memory_field_sealed(blob.description) && bridge_bootstrap_memory_field_sealed(blob.body)) {
+			fmt.eprintln("bridge bootstrap skill:", blob.memory_id, "refused: memory skill is not vault-sealed")
+			return "", "", false
+		}
 		title, title_ok := bridge_bootstrap_skill_field(blob.title)
 		decrypted_description, description_ok := bridge_bootstrap_skill_field(blob.description)
 		body, body_ok := bridge_bootstrap_skill_field(blob.body, unescape_plain = true)
@@ -61,7 +68,13 @@ bridge_bootstrap_render_skill :: proc(name, payload: string) -> (string, string,
 		}
 		return strings.clone(blob.name), content, true
 	}
-	// Static skills and pre-structural hub responses are literal Markdown.
+	// Literal Markdown comes from pre-structural Hubs. Built-in skills never reach
+	// here (the bridge writes its compiled copies, F11); anything else is user
+	// content that was not sealed, so with a vault it is refused.
+	if bridge_vault_configured() {
+		fmt.eprintln("bridge bootstrap skill:", bridge_pty_notice_text(name, PTY_NOTICE_NAME_MAX, context.temp_allocator), "refused: literal Markdown skill is not vault-sealed")
+		return "", "", false
+	}
 	plain_name, name_ok := bridge_bootstrap_skill_legacy(name)
 	content, content_ok := bridge_bootstrap_skill_legacy(payload)
 	if !name_ok || !content_ok {

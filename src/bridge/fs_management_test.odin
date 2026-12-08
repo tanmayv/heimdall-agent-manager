@@ -432,14 +432,24 @@ fs_project_root_override_rejects_root_outside_bridge :: proc(t: ^testing.T) {
 	root := fs_test_make_root(t, "proj_ext_root") // pins the global base
 	defer fs_test_cleanup(root)
 
-	// Valid external directories on the host (e.g. /etc or a directory outside bridge root)
-	// are now accepted as valid project / task-chain roots.
-	can_etc, ok_etc := bridge_fs_effective_root("/etc")
-	testing.expect(t, ok_etc, "effective root for /etc ok")
-	testing.expect_value(t, can_etc, "/etc")
+	// A directory outside fs_root, the agent run dirs and [bridge].fs_extra_roots is
+	// not a project root, however real it is.
+	_, ok_outside := bridge_fs_effective_root("/etc")
+	testing.expect(t, !ok_outside, "a directory outside every allowed root is refused")
+	res_outside := bridge_fs_list_dir("", true, "", 200, "/etc")
+	testing.expect(t, !res_outside.ok, "listing outside the allowed roots is refused")
+	testing.expect_value(t, res_outside.error_code, "path_outside_root")
 
+	// Listed in fs_extra_roots, it is accepted.
+	sync.mutex_lock(&bridge_test_config_mutex)
+	bridge_fs_set_extra_roots({"/etc"})
+	can_etc, ok_etc := bridge_fs_effective_root("/etc")
 	res_valid := bridge_fs_list_dir("", true, "", 200, "/etc")
-	testing.expect(t, res_valid.ok, "valid external directory accepted")
+	bridge_fs_set_extra_roots(nil)
+	sync.mutex_unlock(&bridge_test_config_mutex)
+	testing.expect(t, ok_etc, "effective root for an extra root ok")
+	testing.expect_value(t, can_etc, "/etc")
+	testing.expect(t, res_valid.ok, "an extra root is listed")
 
 	// Non-existent directory overrides must be rejected.
 	_, ok_bad := bridge_fs_effective_root("/nonexistent_ham_fs_test_dir_12345")

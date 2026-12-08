@@ -749,11 +749,14 @@ lsp_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_So
 			language  := json_string(text, "language")
 			file_path := json_string(text, "file_path")
 			root_path := json_string(text, "root_path")
+			// The browser's vault seal over the server it resolved; relayed opaquely.
+			sealed_op := json_string(text, contracts.SEALED_OP_FIELD)
 			defer {
 				delete(bridge_id)
 				delete(language)
 				delete(file_path)
 				delete(root_path)
+				delete(sealed_op)
 			}
 			if strings.trim_space(bridge_id) == "" || strings.trim_space(language) == "" {
 				frame := lsp_error_frame(session_id, "start requires bridge_id and language")
@@ -779,6 +782,7 @@ lsp_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_So
 				language, cfg.cmd, cfg.args, cwd, auth_ctx.user_id,
 				cfg.root_markers, file_path,
 				h.bridge_command_sink,
+				sealed_op,
 			)
 			if !sent {
 				frame := lsp_error_frame(session_id, send_err.message)

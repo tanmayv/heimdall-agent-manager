@@ -287,8 +287,8 @@ test('mode switch resizes/fades the retained surface, keeps the draft and launch
     assert.equal(posts.length, 1);
     assert.ok(posts[0].url.includes('/bridges/b_dawn/shells'), 'clicked bridge wins over remembered riverwood');
     assert.equal(posts[0].body.project_id, 'p_ham');
-    const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
-    const spec = JSON.parse(await decryptVaultText(String(posts[0].body.enc_spec)));
+    const { decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
+    const spec = JSON.parse(await decryptVaultCommand(String(posts[0].body.enc_spec)));
     assert.equal(spec.bridge_id, 'b_dawn');
     assert.equal(spec.cmd, '', 'interactive shell');
     assert.equal(spec.cwd, '', 'unmapped bridge starts at its home, not riverwood project path');

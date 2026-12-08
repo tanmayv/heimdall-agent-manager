@@ -62,6 +62,7 @@ Groups:
 
 - [auth-oidc.md](auth-oidc.md): OIDC-only user authentication (session cookie for web, bearer token for native apps).
 - [account-billing.md](account-billing.md): subscriptions, entitlements and Paddle integration, with configuration variables.
+- [telemetry.md](telemetry.md): what Heimdall collects (product analytics and bridge telemetry), the Settings → Telemetry switches and their defaults (off).
 - [analytics.md](analytics.md): PostHog funnel events for the marketing site and the app.
 
 ### MCP

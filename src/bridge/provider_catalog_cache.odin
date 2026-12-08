@@ -70,9 +70,10 @@ bridge_provider_catalog_path :: proc() -> string {
 }
 
 // bridge_provider_catalog_name_supported accepts any well-formed provider slug
-// (lowercase letters, digits, and inner dashes, at most 32 bytes). The Hub's
-// catalog is the source of truth for which providers exist, so adding one needs
-// no Bridge release. Bridges up to v0.3.39 hard-coded exactly four names and
+// (lowercase letters, digits, and inner dashes, at most 32 bytes). A slug the
+// compiled registry does not know is listed, but it launches only with a binary
+// the user sealed into a provider profile (bridge_provider_launch_allowed).
+// Bridges up to v0.3.39 hard-coded exactly four names and
 // reject a catalog that adds a provider, keeping their cached copy instead.
 bridge_provider_catalog_name_supported :: proc(name: string) -> bool {
 	if len(name) == 0 || len(name) > 32 do return false
@@ -83,11 +84,38 @@ bridge_provider_catalog_name_supported :: proc(name: string) -> bool {
 	return true
 }
 
+// bridge_catalog_launch_recipe is the launch recipe a catalog row carries. The
+// bridge never launches from it; it only compares it with the compiled one.
+bridge_catalog_launch_recipe :: proc(provider: Bridge_Catalog_Provider) -> contracts.Provider_Launch_Recipe {
+	return contracts.Provider_Launch_Recipe{
+		base_args = provider.base_args, yolo_args = provider.yolo_args, ask_args = provider.ask_args,
+		prompt_args = provider.prompt_args, model_flag = provider.model_flag,
+		prompt_delivery = provider.prompt_delivery, starter_prompt = provider.starter_prompt,
+		bootstrap_file = provider.bootstrap_file, skill_dir = provider.skill_dir,
+		extension_detect_argv = provider.extension.detect_argv,
+		auto_enter_patterns = provider.startup_detection.auto_enter_patterns,
+		auto_enter_pre_keys = provider.startup_detection.auto_enter_pre_keys,
+	}
+}
+
+// bridge_catalog_launch_pinned: a row for a registered provider must name the
+// compiled binary and carry exactly the compiled launch recipe, as its ACP
+// recipe must (bridge_catalog_transport_shape_valid). The Hub cannot choose
+// what a bridge runs; a catalog that tries is refused whole and the bridge
+// keeps its previous one. Unregistered rows are not compared: their binary and
+// recipe are never used (bridge_provider_profile_from_catalog).
+bridge_catalog_launch_pinned :: proc(provider: Bridge_Catalog_Provider) -> bool {
+	d, registered := contracts.provider_descriptor(provider.provider)
+	if !registered do return true
+	return provider.binary == d.binary && contracts.provider_launch_recipe_matches(d.launch, bridge_catalog_launch_recipe(provider))
+}
+
 bridge_provider_catalog_valid :: proc(catalog: Bridge_Provider_Catalog_Wire) -> bool {
 	if len(catalog.providers) == 0 do return false
 	for provider, i in catalog.providers {
 		if !bridge_catalog_transport_valid(provider) do return false
 		if !bridge_provider_catalog_name_supported(provider.provider) do return false
+		if !bridge_catalog_launch_pinned(provider) do return false
 		if strings.trim_space(provider.display_name) == "" || strings.trim_space(provider.binary) == "" do return false
 		if provider.state != "active" && provider.state != "deprecated" do return false
 		if len(provider.models) == 0 do return false
@@ -105,6 +133,9 @@ bridge_provider_catalog_valid :: proc(catalog: Bridge_Provider_Catalog_Wire) -> 
 	return true
 }
 
+// The etag is a version tag for change detection and the restart cache, not an
+// integrity check: whoever sends the body also sends its hash. Trust comes from
+// bridge_catalog_launch_pinned and the compiled registry, never from the etag.
 bridge_provider_catalog_build_snapshot :: proc(etag, catalog_json: string) -> (^Bridge_Provider_Catalog_Snapshot, bool) {
 	if !strings.has_prefix(etag, "sha256:") || !bootstrap_cache_verify_hash(catalog_json, etag) do return nil, false
 	if !bridge_catalog_transport_shape_valid(catalog_json) do return nil,false
@@ -326,38 +357,46 @@ bridge_provider_catalog_profile :: proc(name: string) -> (Bridge_Provider_Profil
 	return {}, false
 }
 
-// The catalog's executable name for an active provider; the string is cloned.
-bridge_provider_catalog_binary :: proc(name: string, allocator := context.temp_allocator) -> (string, bool) {
-	if strings.trim_space(name) == "" do return "", false
-	bridge_provider_catalog_init()
-	sync.rw_mutex_shared_lock(&bridge_provider_catalog_mutex)
-	defer sync.rw_mutex_shared_unlock(&bridge_provider_catalog_mutex)
-	if bridge_provider_catalog_snapshot == nil do return "", false
-	for provider in bridge_provider_catalog_snapshot.providers {
-		if provider.provider != name || provider.state != "active" || provider.binary == "" do continue
-		return strings.clone(provider.binary, allocator), true
-	}
-	return "", false
-}
-
-// Projects one catalog entry onto the launch profile. The result aliases the
-// entry's strings, so it lives as long as the snapshot that owns the entry.
+// Projects one catalog entry onto the launch profile. Everything that decides
+// what runs (args, starter prompt, bootstrap file, skill dir, extension detect
+// argv, auto-answered startup prompts) comes from the compiled recipe, never
+// from the catalog; an unregistered provider gets the generic recipe (no
+// auto-answers). The catalog supplies the extension metadata and detection
+// tuning (probe timing, blocked patterns: status only, never keystrokes). The
+// result aliases the entry's strings and the static registry, so it lives as
+// long as the snapshot that owns the entry.
 bridge_provider_profile_from_catalog :: proc(provider: Bridge_Catalog_Provider) -> Bridge_Provider_Profile {
+	recipe, _ := contracts.provider_launch_recipe(provider.provider)
+	extension := provider.extension
+	extension.detect_argv = recipe.extension_detect_argv
+	// Only the compiled recipe decides which startup prompts the bridge answers.
+	startup := provider.startup_detection
+	startup.auto_enter_patterns = recipe.auto_enter_patterns
+	startup.auto_enter_pre_keys = recipe.auto_enter_pre_keys
 	return Bridge_Provider_Profile{
 		name = provider.provider,
-		base_args = provider.base_args,
-		yolo_flags = provider.yolo_args,
-		ask_flags = provider.ask_args,
-		prompt_flags = provider.prompt_args,
-		starter_prompt = provider.starter_prompt,
-		extension = provider.extension,
-		prompt_delivery = provider.prompt_delivery,
-		skill_dir = provider.skill_dir,
-		bootstrap_file_name = provider.bootstrap_file,
-		model_flag = provider.model_flag,
-		startup_detection = provider.startup_detection,
+		base_args = recipe.base_args,
+		yolo_flags = recipe.yolo_args,
+		ask_flags = recipe.ask_args,
+		prompt_flags = recipe.prompt_args,
+		starter_prompt = recipe.starter_prompt,
+		extension = extension,
+		prompt_delivery = recipe.prompt_delivery,
+		skill_dir = recipe.skill_dir,
+		bootstrap_file_name = recipe.bootstrap_file,
+		model_flag = recipe.model_flag,
+		startup_detection = startup,
 		activity_detection = provider.activity_detection,
 	}
+}
+
+// bridge_provider_launch_allowed: a registered provider launches its compiled
+// binary (or the user's sealed profile override); an unregistered one only a
+// binary the user sealed into the selected provider profile. pp is nil for a
+// launch without a stored profile.
+bridge_provider_launch_allowed :: proc(provider: string, pp: ^Provider_Profile) -> bool {
+	if _, registered := contracts.provider_descriptor(provider); registered do return true
+	return pp != nil && strings.trim_space(pp.config.binary_path) != ""
 }
 
 // A discovered model matches by its launch id or by the concrete id it resolves
@@ -427,7 +466,7 @@ bridge_provider_catalog_handle_frame :: proc(conn: ^ws.Connection, frame_type, t
 	if !bridge_provider_catalog_apply(etag, catalog_json) {
 		// bridge_provider_catalog_save prints its own reason when the cache write
 		// is what failed; a silent false here means the body itself was bad.
-		fmt.println("bridge provider catalog rejected: malformed body or sha256 mismatch")
+		fmt.println("bridge provider catalog rejected: malformed body, etag mismatch or a launch recipe this bridge does not run")
 	} else {
 		// A new catalog can turn a custom profile id into a slug clash.
 		bridge_send_provider_profiles_report(conn)

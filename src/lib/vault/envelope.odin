@@ -270,6 +270,7 @@ seal_with_key :: proc(plaintext: []byte, key: []byte, vault_id: Vault_Id, epoch:
 // seal encrypts under the keyring's CURRENT epoch; encryption never uses an older one.
 seal :: proc(plaintext: []byte, kr: ^Vault_Keyring, allocator := context.allocator, random_source := os_random.DEFAULT_SOURCE) -> (token: string, ok: bool) {
 	if kr == nil do return "", false
+	if kr.oracle != nil do return kr.oracle.seal(plaintext, allocator)
 	key, key_ok := keyring_key_for_epoch(kr, kr.current_epoch)
 	if !key_ok do return "", false
 	return seal_with_key(plaintext, key, kr.vault_id, kr.current_epoch, allocator, random_source)
@@ -310,6 +311,11 @@ open :: proc(token: string, kr: ^Vault_Keyring, allocator := context.allocator) 
 	defer crypto.zero_explicit(raw_data(payload), len(payload))
 	if kr == nil do return "", .No_Keyring
 	if vault_id != kr.vault_id do return "", .Other_Vault
+	if kr.oracle != nil {
+		plain, res := kr.oracle.open(token, allocator)
+		if res != .Ok do return "", res
+		return plain, .Ok
+	}
 	key, key_ok := keyring_key_for_epoch(kr, epoch)
 	if !key_ok do return "", .Unknown_Epoch
 	plain, ok := open_payload_with_key(payload, key, vault_id, epoch, allocator)

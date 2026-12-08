@@ -14,9 +14,11 @@
 
 import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
+import { openSealedReply } from '../../utils/sealedReply';
 import { getActiveVaultKey } from '../../utils/vaultContent';
 import { sealFsWriteContent } from '../../utils/vaultCrypto';
 import { resolveFsWriteRoot } from './projectFs';
+import { sealBridgeOp } from '../sealedOp';
 
 // ---- Contract types (mirror the bridge vcs_* result JSON exactly) -----------
 
@@ -185,6 +187,17 @@ function base(projectId: string): string {
   return `/projects/${encodeURIComponent(projectId)}/vcs`;
 }
 
+/**
+ * Seal one vcs write for `bridgeId` (src/bridge/sealed_op.odin): bound to the command
+ * type and the repo root it runs in (the selected worktree, else the project root the
+ * bridge reports), carrying the values the bridge will act on.
+ */
+async function sealVcsOp(projectId: string, bridgeId: string, worktreePath: string | undefined, kind: string, params: Record<string, unknown>): Promise<string> {
+  if (!bridgeId) throw new Error('No bridge selected for this change');
+  const root = worktreePath || (await resolveFsWriteRoot({ projectId }, bridgeId));
+  return sealBridgeOp(bridgeId, kind, root, params);
+}
+
 export const projectVcsApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
     // Detect the VCS provider at the project root (drives the "Changes" tab
@@ -219,7 +232,7 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (cursor) qs.set('cursor', cursor);
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = await cookieJsonFetch(`${base(projectId)}/files${suffix}`);
+          const data = await openSealedReply(await cookieJsonFetch(`${base(projectId)}/files${suffix}`));
           return { data: data as VcsFilesResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -240,7 +253,7 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (cursor) qs.set('cursor', cursor);
           if (limit != null) qs.set('limit', String(limit));
-          const data = await cookieJsonFetch(`${base(projectId)}/diff?${qs.toString()}`);
+          const data = await openSealedReply(await cookieJsonFetch(`${base(projectId)}/diff?${qs.toString()}`));
           return { data: data as VcsDiffResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -289,7 +302,7 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (limit != null) qs.set('limit', String(limit));
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = await cookieJsonFetch(`${base(projectId)}/log${suffix}`);
+          const data = await openSealedReply(await cookieJsonFetch(`${base(projectId)}/log${suffix}`));
           return { data: data as VcsLogResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -310,7 +323,7 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (file) qs.set('file', file);
           if (cursor) qs.set('cursor', cursor);
           if (worktree_path) qs.set('worktree_path', worktree_path);
-          const data = await cookieJsonFetch(`${base(projectId)}/commit-diff?${qs.toString()}`);
+          const data = await openSealedReply(await cookieJsonFetch(`${base(projectId)}/commit-diff?${qs.toString()}`));
           return { data: data as VcsDiffResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -333,7 +346,7 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (head_ref) qs.set('head_ref', head_ref);
           if (worktree_path) qs.set('worktree_path', worktree_path);
-          const data = await cookieJsonFetch(`${base(projectId)}/commit-diff?${qs.toString()}`);
+          const data = await openSealedReply(await cookieJsonFetch(`${base(projectId)}/commit-diff?${qs.toString()}`));
           return { data: data as VcsCommitDiffFilesResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -372,7 +385,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/stage${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', { file });
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_stage', { path: file });
+          const data = await cookieMutation(url, 'POST', { file, sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -391,7 +405,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/unstage${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', { file });
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_unstage', { path: file });
+          const data = await cookieMutation(url, 'POST', { file, sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -410,7 +425,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/revert${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', { file });
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_revert', { path: file });
+          const data = await cookieMutation(url, 'POST', { file, sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -439,7 +455,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (!bridgeId) throw new Error('No bridge selected for this save');
           const root = worktree_path || await resolveFsWriteRoot({ projectId }, bridgeId);
           const sealed = await sealFsWriteContent(content, bridgeId, root, file.trim(), activeKey);
-          const data = await cookieMutation(url, 'POST', { file, content: sealed });
+          const sealed_op = await sealBridgeOp(bridgeId, 'vcs_save_file', root, { path: file.trim() });
+          const data = await cookieMutation(url, 'POST', { file, content: sealed, sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -461,7 +478,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/commit${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', { message, amend });
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_commit', { message, amend });
+          const data = await cookieMutation(url, 'POST', { message, amend, sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -480,7 +498,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/upload${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', {});
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_upload', {});
+          const data = await cookieMutation(url, 'POST', { sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -501,7 +520,8 @@ export const projectVcsApi = heimdallApi.injectEndpoints({
           if (bridgeId) qs.set('bridge_id', bridgeId);
           if (worktree_path) qs.set('worktree_path', worktree_path);
           const url = `${base(projectId)}/sync${qs.size ? `?${qs}` : ''}`;
-          const data = await cookieMutation(url, 'POST', {});
+          const sealed_op = await sealVcsOp(projectId, bridgeId, worktree_path, 'vcs_sync', {});
+          const data = await cookieMutation(url, 'POST', { sealed_op });
           return { data: data as VcsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

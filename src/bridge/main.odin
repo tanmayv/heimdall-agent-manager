@@ -51,6 +51,9 @@ Bridge_Config :: struct {
 	browser_headed: bool,
 	video_encoder: string, // [bridge].video_encoder (ffmpeg); see browser_record.odin.
 	fs_root: string,
+	fs_extra_roots: []string, // [bridge].fs_extra_roots; see bridge_fs_init
+	lsp_allowed_commands: []string, // [bridge].lsp_allowed_commands; see bridge_lsp_command_allowed
+	agent_env_deny: []string, // [bridge].agent_env_deny; see agent_env.odin
 	fs_read_page_bytes: i64,
 	// BR-2: when true the bridge drives agents through ham-pty-host instead of
 	// tmux. Default false (tmux path) until DEL-1 flips it. Also overridable at
@@ -116,6 +119,11 @@ main :: proc() {
 
 	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "prune" {
 		if !bridge_vault_prune_command(os.args) do os.exit(1)
+		return
+	}
+	// Vault reset is the user's, on this machine: no agent or Hub path reaches it.
+	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "reset" {
+		if !bridge_vault_reset_command(os.args) do os.exit(1)
 		return
 	}
 	if len(os.args) > 2 && os.args[1] == "vault" && os.args[2] == "reseal-task-prose" {
@@ -241,7 +249,7 @@ main :: proc() {
 	// Multi-bridge isolation: bind vault state to the configured hub and refuse a hub
 	// mismatch or a second instance on the same config/scope.
 	if !bridge_bind_runtime_hub(bridge_config, cfg_lib.config_path_from_args(os.args)) do os.exit(1)
-	bridge_fs_init(bridge_config.fs_root, bridge_config.fs_read_page_bytes)
+	bridge_fs_init(bridge_config.fs_root, bridge_config.fs_read_page_bytes, bridge_config.fs_extra_roots)
 	vcs_init()
 	bridge_provider_store_init()
 	bridge_provider_catalog_init()
@@ -258,14 +266,11 @@ main :: proc() {
 		defer delete(credential_snapshot_146)
 		// The protocol-2 fetch stages a wrapper fileset. This one-shot
 		// process must place it before exit because no wrapper will read it.
+		// F11: no fallback to a Hub-assembled AGENTS.md; the bridge renders it.
 		assembled := bridge_bootstrap_fetch_manifest_and_materialize(bridge_config.daemon_url, credential_snapshot_146, instance_id, run_dir, bridge_endpoint, agent_token, provider, &bootstrap_global_cache)
 		if !assembled || !bridge_bootstrap_fileset_store_write_run_dir(instance_id, run_dir) {
-			credential_snapshot_147 := bridge_credential_snapshot()
-			defer delete(credential_snapshot_147)
-			if !bridge_bootstrap_fetch_and_materialize(bridge_config.daemon_url, credential_snapshot_147, instance_id, run_dir, bridge_endpoint, agent_token, provider) {
-				fmt.eprintln("bootstrap fetch/materialization failed")
-				os.exit(1)
-			}
+			fmt.eprintln("bootstrap fetch/materialization failed")
+			os.exit(1)
 		}
 		fmt.println("bootstrap materialized", run_dir)
 		return
@@ -332,6 +337,7 @@ print_usage :: proc() {
 	fmt.println("list:    ham-bridge list [--json]   (every bridge profile of this OS user)")
 	fmt.println("vault:  ham-bridge vault prune [--config PATH [--bridge-token-file PATH] [--remove]] [--remove-scope BRIDGE_ID --hub URL]   (list / prune vault state of bridges whose hub rejects them; never silent)")
 	fmt.println("        ham-bridge vault reseal-task-prose --config PATH [--apply]   (dry-run by default)")
+	fmt.println("        ham-bridge vault reset --config PATH --yes   (delete this bridge's vault keyring and identity key; re-approval needed)")
 	fmt.println("probe:  ham-bridge --probe-hub https://hub.example.com   (GET /api/v1/health through the bridge's own TLS transport; exit 0/1)")
 	fmt.println("TLS: https:// Hub URLs use HTTPS and wss:// with certificate/hostname validation; http:// tunnel URLs use ws://.")
 	fmt.println("bootstrap fetch: ham-bridge --bootstrap-fetch --daemon-url URL --bridge-token TOKEN|--bridge-token-file PATH --instance-id INST --run-dir DIR")
@@ -629,6 +635,9 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		// Task System v2: the bridge no longer polls the hub for actionable tasks,
 		// so the [bridge]/[daemon] nudge_* keys are parsed but ignored here.
 		cfg.fs_root = loaded.config.bridge.fs_root
+		cfg.fs_extra_roots = loaded.config.bridge.fs_extra_roots
+		cfg.lsp_allowed_commands = loaded.config.bridge.lsp_allowed_commands
+		cfg.agent_env_deny = loaded.config.bridge.agent_env_deny
 		if loaded.config.bridge.fs_read_page_bytes > 0 {
 			cfg.fs_read_page_bytes = i64(loaded.config.bridge.fs_read_page_bytes)
 		}
@@ -739,6 +748,14 @@ handle_bridge_client :: proc(client: net.TCP_Socket) {
 		return
 	}
 	if method == "GET" && route == "/api/v1/telemetry/agents-count" {
+		// Same rule as on the local endpoint: a loopback Host and a local agent token
+		// (or the scraper's token), or the bridge's own loopback credential.
+		if !bridge_loopback_authorized(request) {
+			if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(request), extra = bridge_telemetry_scrape_token_get()); refusal.status != 0 {
+				write_response(client, refusal.status, bridge_proxy_status_text(refusal.status), fmt.tprintf(`{{"ok":false,"message":"%s"}}`, refusal.message))
+				return
+			}
+		}
 		body := bridge_telemetry_agents_count_json()
 		defer delete(body)
 		write_response(client, 200, "OK", body)

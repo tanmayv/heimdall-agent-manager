@@ -299,7 +299,8 @@ MIGRATION_053_BRIDGE_VERSION_AND_UPDATES :: #load(
 	string,
 )
 
-// MIGRATION_054_BRIDGE_TELEMETRY adds telemetry_enabled to bridges (REQ-TEL-1).
+// MIGRATION_054_BRIDGE_TELEMETRY adds telemetry_enabled to bridges (REQ-TEL-1);
+// 360 drops it again when telemetry becomes one per-account switch.
 MIGRATION_054_BRIDGE_TELEMETRY :: #load("migrations/054_bridge_telemetry.sql", string)
 
 // MIGRATION_055_MEMORY_ACTION_EXPIRY adds expires_at to memories and backfills
@@ -976,6 +977,8 @@ MIGRATION_357_AGENT_TOKEN_TOOL_CALLS :: #load("migrations/357_agent_token_tool_c
 MIGRATION_358_EXTENSION_VERSION_SYNC :: #load("migrations/358_extension_version_sync_0_5_142.sql", string)
 
 MIGRATION_359_EXTENSION_VERSION_SYNC :: #load("migrations/359_extension_version_sync_0_5_143.sql", string)
+// Bridge telemetry becomes one per-account switch; drops bridges.telemetry_enabled.
+MIGRATION_360_BRIDGE_TELEMETRY_GLOBAL :: #load("migrations/360_bridge_telemetry_global.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1393,6 +1396,8 @@ migration_order :: [?]string {
 	"357_agent_token_tool_calls.sql",
 	"358_extension_version_sync_0_5_142.sql",
 	"359_extension_version_sync_0_5_143.sql",
+	"360_bridge_telemetry_global.sql",
+	"webhooks_003_signing_secret.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1488,6 +1493,10 @@ run_migrations :: proc(
 		}
 		// Repair a crash after ALTER TABLE but before the migration ledger write.
 		if name == "webhooks_002_dedupe_header.sql" && table_column_exists(conn, "event_webhooks", "dedupe_header") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		if name == "webhooks_003_signing_secret.sql" && table_column_exists(conn, "event_webhooks", "signing_secret") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -1776,6 +1785,13 @@ run_migrations :: proc(
 			mark_migration_applied(conn, name)
 			continue
 		}
+		// 360 drops the column 054 adds; with the column already gone a re-run
+		// would abort on DROP COLUMN, and there is nothing left to migrate.
+		if name == "360_bridge_telemetry_global.sql" &&
+		   !table_column_exists(conn, "bridges", "telemetry_enabled") {
+			mark_migration_applied(conn, name)
+			continue
+		}
 		if name == "055_memory_action_expiry.sql" &&
 		   table_column_exists(conn, "memories", "expires_at") {
 			mark_migration_applied(conn, name)
@@ -2050,6 +2066,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "360_bridge_telemetry_global.sql" do return strings.clone(MIGRATION_360_BRIDGE_TELEMETRY_GLOBAL)
 	if name == "359_extension_version_sync_0_5_143.sql" do return strings.clone(MIGRATION_359_EXTENSION_VERSION_SYNC)
 	if name == "358_extension_version_sync_0_5_142.sql" do return strings.clone(MIGRATION_358_EXTENSION_VERSION_SYNC)
 	if name == "357_agent_token_tool_calls.sql" do return strings.clone(MIGRATION_357_AGENT_TOKEN_TOOL_CALLS)
@@ -2177,6 +2194,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
  if name == "actions_012_trigger_aggregate.sql" do return strings.clone(MIGRATION_ACTIONS_012_TRIGGER_AGGREGATE)
  if name == "actions_011_prompt_expiry.sql" do return strings.clone(MIGRATION_ACTIONS_011_PROMPT_EXPIRY)
 	if name == "webhooks_002_dedupe_header.sql" do return strings.clone(MIGRATION_WEBHOOKS_002_DEDUPE_HEADER)
+	if name == "webhooks_003_signing_secret.sql" do return strings.clone(MIGRATION_WEBHOOKS_003_SIGNING_SECRET)
 	if name == "apps_001.sql" do return strings.clone(MIGRATION_APPS_001)
 	if name == "apps_002_grants.sql" do return strings.clone(MIGRATION_APPS_002_GRANTS)
 	if name == "apps_003_session_run.sql" do return strings.clone(MIGRATION_APPS_003_SESSION_RUN)
@@ -3121,3 +3139,5 @@ MIGRATION_APPS_008_DELETE :: #load("migrations/apps_008_delete.sql", string)
 MIGRATION_WEBHOOKS_001 :: #load("migrations/webhooks_001.sql",string)
 
 MIGRATION_WEBHOOKS_002_DEDUPE_HEADER :: #load("migrations/webhooks_002_dedupe_header.sql",string)
+// Optional HMAC body signing secret for an event webhook ('' = not required).
+MIGRATION_WEBHOOKS_003_SIGNING_SECRET :: #load("migrations/webhooks_003_signing_secret.sql",string)

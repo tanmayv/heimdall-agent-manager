@@ -19,6 +19,8 @@ Shell_Session_Rest_Handlers :: struct {
 	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
 	preview_origin: string,
 	ui_origin: string,
+	// --preview-legacy-path: whether same-origin preview links may be handed out.
+	preview_legacy_path: bool,
 }
 
 // --- bridge-offline session state (REQ-SHELL-10 work item 3) ------------------
@@ -73,16 +75,20 @@ shell_session_status_unknown :: proc(registry: ^project_service.Bridge_Runtime_R
 
 // --- JSON serialization ---
 
-shell_session_preview_url :: proc(s: domain.Shell_Session, preview_origin, ui_origin: string) -> string {
+// shell_session_preview_url is the link a viewer opens: the dedicated preview origin when
+// configured, else the same-origin route only when the operator opted into it
+// (preview_legacy_path_allowed), else "" (previews are unavailable on this Hub).
+shell_session_preview_url :: proc(s: domain.Shell_Session, preview_origin, ui_origin: string, legacy_path := false) -> string {
 	if s.server_port <= 0 do return strings.clone("")
 	if preview_origin != "" {
 		return strings.concatenate({strings.trim_right(preview_origin, "/"), "/p/", s.session_id, "/"})
 	}
+	if !preview_legacy_path_allowed(preview_origin, legacy_path) do return strings.clone("")
 	base := strings.trim_right(ui_origin, "/")
 	return strings.concatenate({base, "/api/v1/preview/", s.session_id, "/"})
 }
 
-write_shell_session_json :: proc(b: ^strings.Builder, s: domain.Shell_Session, registry: ^project_service.Bridge_Runtime_Registry = nil, preview_origin: string = "", ui_origin: string = "") {
+write_shell_session_json :: proc(b: ^strings.Builder, s: domain.Shell_Session, registry: ^project_service.Bridge_Runtime_Registry = nil, preview_origin: string = "", ui_origin: string = "", legacy_path := false) {
 	strings.write_string(b, "{\"session_id\":\"")
 	write_handler_json_string(b, s.session_id)
 	strings.write_string(b, "\",\"owner_user_id\":\"")
@@ -113,7 +119,7 @@ write_shell_session_json :: proc(b: ^strings.Builder, s: domain.Shell_Session, r
 	}
 	strings.write_string(b, fmt.tprintf(",\"pid\":%d", s.pid))
 	strings.write_string(b, fmt.tprintf(",\"server_port\":%d", s.server_port))
-	preview_url := shell_session_preview_url(s, preview_origin, ui_origin)
+	preview_url := shell_session_preview_url(s, preview_origin, ui_origin, legacy_path)
 	defer delete(preview_url)
 	strings.write_string(b, ",\"preview_url\":\"")
 	write_handler_json_string(b, preview_url)
@@ -196,7 +202,7 @@ shell_session_create_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"session\":")
-	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	strings.write_string(&b, "}")
 	body := strings.to_string(b)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
@@ -222,7 +228,7 @@ shell_session_list_by_bridge_handler :: proc(ctx: rawptr, req: Request) -> Respo
 	defer domain.shell_sessions_destroy(sessions)
 	defer delete(next_cursor)
 
-	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -242,7 +248,7 @@ shell_session_list_by_project_handler :: proc(ctx: rawptr, req: Request) -> Resp
 	defer domain.shell_sessions_destroy(sessions)
 	defer delete(next_cursor)
 
-	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -282,7 +288,7 @@ shell_session_list_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	defer domain.shell_sessions_destroy(sessions)
 	defer delete(next_cursor)
 
-	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	body := _shell_session_list_json(sessions[:], next_cursor, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -303,7 +309,7 @@ shell_session_get_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"session\":")
-	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	strings.write_string(&b, "}")
 	body := strings.to_string(b)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
@@ -386,7 +392,7 @@ shell_session_restart_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"session\":")
-	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	strings.write_string(&b, "}")
 	body := strings.to_string(b)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
@@ -420,12 +426,12 @@ shell_session_set_port_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		return respond_error(domain.domain_error(.Validation_Failed, "server_port is required (1-65535, or 0 to clear)"), req.request_id)
 	}
 
-	session, ok2, err := shell_session_svc.shell_session_set_port(h.shell_sessions, auth_ctx, session_id, server_port)
+	session, ok2, err := shell_session_svc.shell_session_set_port(h.shell_sessions, auth_ctx, session_id, server_port, request_sealed_op(req))
 	if !ok2 do return respond_error(err, req.request_id)
 
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"session\":")
-	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin)
+	write_shell_session_json(&b, session, h.bridge_runtime_registry, h.preview_origin, h.ui_origin, h.preview_legacy_path)
 	strings.write_string(&b, "}")
 	body := strings.to_string(b)
 	return respond_success(body, req.request_id, auth_ctx_server_time(req))
@@ -519,12 +525,12 @@ shell_session_pane_handler :: proc(ctx: rawptr, req: Request) -> Response {
 
 // --- private ---
 
-_shell_session_list_json :: proc(sessions: []domain.Shell_Session, next_cursor: string, registry: ^project_service.Bridge_Runtime_Registry = nil, preview_origin: string = "", ui_origin: string = "") -> string {
+_shell_session_list_json :: proc(sessions: []domain.Shell_Session, next_cursor: string, registry: ^project_service.Bridge_Runtime_Registry = nil, preview_origin: string = "", ui_origin: string = "", legacy_path := false) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"ok\":true,\"sessions\":[")
 	for s, i in sessions {
 		if i > 0 do strings.write_string(&b, ",")
-		write_shell_session_json(&b, s, registry, preview_origin, ui_origin)
+		write_shell_session_json(&b, s, registry, preview_origin, ui_origin, legacy_path)
 	}
 	strings.write_string(&b, "],\"next_cursor\":\"")
 	write_handler_json_string(&b, next_cursor)

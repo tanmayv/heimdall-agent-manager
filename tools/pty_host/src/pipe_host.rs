@@ -154,7 +154,7 @@ impl PipeHost {
         let mut cmd = Command::new(&spec.argv[0]);
         cmd.args(&spec.argv[1..])
             .env_clear()
-            .envs(
+            .envs(crate::host::child_env_with(
                 crate::host::build_child_env()
                     .into_iter()
                     .filter(|(key, _)| {
@@ -162,9 +162,10 @@ impl PipeHost {
                             key.as_str(),
                             "HEIMDALL_AGENT_TOKEN" | "HEIMDALL_STARTUP_KEY"
                         )
-                    }),
-            )
-            .envs(spec.env.iter().cloned());
+                    })
+                    .collect(),
+                &spec.env,
+            ));
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }

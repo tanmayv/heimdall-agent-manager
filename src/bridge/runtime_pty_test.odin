@@ -209,6 +209,22 @@ pty_body_is_pasted_without_esc :: proc(t: ^testing.T) {
 	testing.expect_value(t, bracketed, "\x1b[200~ab\x1b[201~")
 }
 
+@(test)
+pty_body_drops_terminal_controls_in_every_mode :: proc(t: ^testing.T) {
+	// Ctrl-C, Ctrl-U, DEL and the one-rune C1 CSI never reach the PTY, even when a
+	// profile turns sanitize off.
+	attack := "a\x03b\x15c\x7fd\u009b2Je"
+	raw := pty_runtime_body(attack, contracts.pty_delivery_resolve({sanitize = "false"}))
+	defer delete(raw)
+	testing.expect_value(t, raw, "abcd2Je")
+	folded := pty_runtime_body(attack, contracts.pty_delivery_resolve())
+	defer delete(folded)
+	testing.expect_value(t, folded, "abcd2Je")
+	bracketed := pty_runtime_body(attack, contracts.pty_delivery_resolve({paste_mode = "bracketed"}))
+	defer delete(bracketed)
+	testing.expect_value(t, bracketed, "\x1b[200~abcd2Je\x1b[201~")
+}
+
 // ---- delivery modes -------------------------------------------------------------
 
 @(test)

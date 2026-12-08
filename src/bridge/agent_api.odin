@@ -20,8 +20,6 @@ package main
 // never see a hub URL or hub token.
 
 import contracts "odin_test:contracts"
-import "core:crypto"
-import "core:encoding/base64"
 import "core:strconv"
 import "core:strings"
 import httpc "odin_test:lib/httpc"
@@ -418,13 +416,22 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 	case "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill":
 		return Bridge_Agent_Route{kind = .Local, local_op = method[len("agent."):]}
 
-	// ---- vault commands (bridge-local vault key inspection) --------------------
+	// ---- vault service (bridge-local; agent_vault_oracle.odin) -----------------
+	// No method returns key material or resets the vault: agents get status and
+	// key OPERATIONS only. Reset is the user's `ham-bridge vault reset`.
 	case "agent.vault.status":
 		return Bridge_Agent_Route{kind = .Local, local_op = "vault.status"}
-	case "agent.vault.get":
-		return Bridge_Agent_Route{kind = .Local, local_op = "vault.get"}
-	case "agent.vault.reset":
-		return Bridge_Agent_Route{kind = .Local, local_op = "vault.reset"}
+	case "agent.vault.seal", "agent.vault.open", "agent.vault.call":
+		return Bridge_Agent_Route{kind = .Local, local_op = method[len("agent."):]}
+
+	// ---- own-bridge sessions (agent_shell_local.odin): the bridge seals, never the agent
+	case "agent.shell.start":
+		return Bridge_Agent_Route{kind = .Local, local_op = "shell.start"}
+	case "agent.shell.set_port":
+		return Bridge_Agent_Route{kind = .Local, local_op = "shell.set_port"}
+	// ---- app documents (agent_app_seal.odin): app orders and secrets only
+	case "agent.app.seal":
+		return Bridge_Agent_Route{kind = .Local, local_op = "app.seal"}
 
 	// ---- telemetry -------------------------------------------------------------
 	case "agent.telemetry.agents_count":
@@ -505,7 +512,11 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     // Bridge-owned agent runs (bridge-local)
 	     "agent.run.start", "agent.run.wait", "agent.run.status", "agent.run.log", "agent.run.list", "agent.run.kill",
 	     // vault commands (bridge-local)
-	     "agent.vault.status", "agent.vault.get", "agent.vault.reset",
+	     "agent.vault.status", "agent.vault.seal", "agent.vault.open", "agent.vault.call",
+	     // own-bridge session start (bridge-local)
+	     "agent.shell.start", "agent.shell.set_port",
+	     // app document sealing (bridge-local)
+	     "agent.app.seal",
 	     // telemetry (bridge-local)
 	     "agent.telemetry.agents_count":
 		return true
@@ -640,34 +651,18 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 		status := bridge_vault_status()
 		status_str := bridge_vault_status_string(status)
 		_, permissions_valid, key_length := bridge_vault_key_status()
-		data, _ := vault.wire_encode(Bridge_Agent_Vault_Status{
+		out := Bridge_Agent_Vault_Status{
 			status = status_str, vault_status = status_str, configured = status != .Not_Enrolled,
 			permissions_valid = permissions_valid, key_length = key_length,
-		}, context.temp_allocator)
-		return bridge_local_response_data(request_id, data)
-	}
-	if op == "vault.reset" do return bridge_vault_reset_response(request_id)
-	if op == "vault.get" {
-		// Hands the local agent this bridge's WHOLE keyring (every epoch it holds), so
-		// ham-ctl can read history sealed under older epochs. That is the existing trust
-		// level for local agents (they could already ask for the key), now with history.
-		kr, ok := bridge_read_vault_keyring()
-		defer vault.keyring_wipe(&kr)
-		if !ok {
-			return bridge_local_response_error(request_id, "not_found", "vault keyring not configured")
 		}
-		raw: [vault.KEYRING_MAX_BYTES]byte
-		defer crypto.zero_explicit(&raw, size_of(raw))
-		used, ser_ok := vault.keyring_serialize_into(&kr, raw[:])
-		if !ser_ok do return bridge_local_response_error(request_id, "not_found", "vault keyring not configured")
-		encoded, enc_err := base64.encode(used, allocator = context.temp_allocator)
-		if enc_err != nil do return bridge_local_response_error(request_id, "internal", "could not encode keyring")
-		defer crypto.zero_explicit(raw_data(encoded), len(encoded))
-		data, data_ok := vault.wire_encode(Bridge_Agent_Vault_Keyring{keyring_b64 = string(encoded), current_epoch = kr.current_epoch}, context.temp_allocator)
-		if !data_ok do return bridge_local_response_error(request_id, "internal", "could not encode keyring")
-		defer crypto.zero_explicit(raw_data(data), len(data))
+		bridge_agent_vault_status_metadata(&out)
+		data, _ := vault.wire_encode(out, context.temp_allocator)
 		return bridge_local_response_data(request_id, data)
 	}
+	if op == "vault.seal" || op == "vault.open" || op == "vault.call" do return bridge_agent_vault_rpc(request_id, op, params, rec)
+	if op == "shell.start" do return bridge_agent_shell_start_rpc(request_id, params, rec)
+	if op == "shell.set_port" do return bridge_agent_shell_set_port_rpc(request_id, params, rec)
+	if op == "app.seal" do return bridge_agent_app_seal_rpc(request_id, params)
 	if op == "telemetry.agents_count" {
 		json := bridge_telemetry_agents_count_json()
 		defer delete(json)
@@ -749,11 +744,11 @@ bridge_agent_json_array_objects :: proc(array: string) -> []string {
 	return out[:]
 }
 
-// bridge_vault_reset_response serves the bridge-local vault.reset op: it purges the
+// bridge_vault_reset_response performs a vault reset for `ham-bridge vault reset`
+// (the user, on this machine; no agent or Hub path reaches it): it purges the
 // keyring and deletes the identity key, so the bridge reports not_enrolled and must
 // be enrolled (approved by a human) again before it is trusted with a keyring. The
-// hub learns the new state from the next heartbeat; it has no command that reaches
-// this path.
+// hub learns the new state from the next heartbeat.
 bridge_vault_reset_response :: proc(request_id: string, purge_cache := bridge_vault_purge_dir) -> string {
 	if !bridge_vault_reset(purge_cache) {
 		return bridge_local_response_error(request_id, "cache_cleanup_failed",
@@ -770,6 +765,24 @@ Bridge_Agent_Vault_Status :: struct {
 	configured:        bool,
 	permissions_valid: bool,
 	key_length:        int,
+	// Public keyring metadata, present while the bridge holds a keyring. ham-ctl
+	// builds its delegated keyring from these; they are not secret (every token
+	// carries vault_id and epoch).
+	user_id:           string `json:"user_id,omitempty"`,
+	vault_id:          string `json:"vault_id,omitempty"`,
+	current_epoch:     u32 `json:"current_epoch,omitempty"`,
+}
+
+// bridge_agent_vault_status_metadata fills the public keyring metadata, or leaves
+// it empty when no keyring is held.
+bridge_agent_vault_status_metadata :: proc(out: ^Bridge_Agent_Vault_Status, read_keyring: Agent_Vault_Keyring_Reader = bridge_read_vault_keyring) {
+	kr, ok := read_keyring()
+	defer vault.keyring_wipe(&kr)
+	if !ok || !vault.keyring_validate(&kr) do return
+	buf: [vault.VAULT_ID_HEX_CHARS]byte
+	out.user_id = strings.clone(vault.keyring_user_id(&kr), context.temp_allocator)
+	out.vault_id = strings.clone(vault.vault_id_hex(kr.vault_id, buf[:]), context.temp_allocator)
+	out.current_epoch = kr.current_epoch
 }
 
 Bridge_Agent_Vault_Op_Result :: struct {
@@ -777,8 +790,3 @@ Bridge_Agent_Vault_Op_Result :: struct {
 	status: string,
 }
 
-// keyring_b64 is the whole keyring (HKR2, every epoch); see agent.vault.get.
-Bridge_Agent_Vault_Keyring :: struct {
-	keyring_b64:   string,
-	current_epoch: u32,
-}

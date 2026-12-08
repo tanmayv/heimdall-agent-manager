@@ -3,7 +3,7 @@ package main
 // `ham-bridge update (--bundle DIR | --version TAG|latest) [--hub URL [--profile P]
 // | --service NAME] [--json-progress] [--detach]`: update an installed profile from
 // an unpacked, verified release bundle. --version downloads it first: resolve the
-// GitHub release, SHA-256 verify the bundle against its SHA256SUMS and unpack it
+// GitHub release, verify the bundle against its signed release manifest and unpack it
 // (release_fetch.odin); an unknown or unverifiable release changes nothing. The NEW binary runs `setup` for the profile
 // (bridgesvc.update_setup_argv), whose transaction stages, keeps bin.bak,
 // re-renders the service, refreshes provider extensions on every OS (Windows
@@ -94,7 +94,7 @@ bridge_update_command :: proc(args: []string) -> bool {
 			fmt.eprintfln("ham-bridge update: %s; nothing was changed", ferr)
 			return false
 		}
-		fmt.printfln("ham-bridge update: %s downloaded and SHA-256 verified", tag)
+		fmt.printfln("ham-bridge update: %s downloaded and signature verified", tag)
 		bundle = dir
 	}
 	exe := bridgesvc.update_bundle_exe(host, bundle, proc(p: string) -> bool {return os.is_file(p)})

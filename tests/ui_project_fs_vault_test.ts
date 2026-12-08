@@ -21,6 +21,7 @@ import {
   isVaultArmored,
   encryptVaultText,
   decryptVaultText,
+  decryptVaultCommand,
   getActiveVaultKey,
   VAULT_ARMOR_PREFIX,
 } from '../src/ui/utils/vaultContent.ts';
@@ -158,7 +159,7 @@ test('writeProjectFile: seals content for the target bridge and exact path', asy
   const store = await freshStore();
   await unlockVault(store, TEST_KEY_HEX_RAW);
   cap.reset();
-  cap.setNextResponse({ ok: true, root: '/srv/proj_test' });
+  cap.setNextResponse({ ok: true, root: '/srv/proj_test', unseal_boot_id: 'ab12' });
 
   const res = await store.dispatch(
     endpoints.writeProjectFile.initiate({ projectId: 'proj_test', bridgeId: 'brg_test', path: 'secrets/prod.env', content: plainContent }),
@@ -173,6 +174,11 @@ test('writeProjectFile: seals content for the target bridge and exact path', asy
   await assert.rejects(openFsWriteContent(wire.body.content, 'brg_test', '/srv/proj_test', 'secrets/other.env', TEST_KEY_HEX), 'bound to the path');
   await assert.rejects(openFsWriteContent(wire.body.content, 'brg_other', '/srv/proj_test', 'secrets/prod.env', TEST_KEY_HEX), 'bound to the bridge');
   await assert.rejects(decryptVaultText(wire.body.content, TEST_KEY_HEX), 'not a content envelope');
+  const op = JSON.parse(await decryptVaultCommand(wire.body.sealed_op, TEST_KEY_HEX));
+  assert.equal(op.kind, 'fs_write_file');
+  assert.equal(op.session_id, '/srv/proj_test', 'the op seal is bound to the canonical root');
+  assert.equal(op.bridge_id, 'brg_test');
+  assert.deepEqual(op.params, { path: 'secrets/prod.env' });
   await lockVaultFully(store);
 });
 
@@ -201,7 +207,7 @@ test('batchWriteProjectFiles: seals every file for its own path', async () => {
   const store = await freshStore();
   await unlockVault(store, TEST_KEY_HEX_RAW);
   cap.reset();
-  cap.setNextResponse({ ok: true, root: '/srv/proj_test' });
+  cap.setNextResponse({ ok: true, root: '/srv/proj_test', unseal_boot_id: 'ab12' });
 
   const res = await store.dispatch(endpoints.batchWriteProjectFiles.initiate({ projectId: 'proj_test', bridgeId: 'brg_test', files }));
   assert.ok(!res?.error, `batchWriteProjectFiles errored: ${JSON.stringify(res?.error)}`);
@@ -213,7 +219,41 @@ test('batchWriteProjectFiles: seals every file for its own path', async () => {
     assert.equal(sent.path, files[i].path);
     assert.equal(await openFsWriteContent(sent.content, 'brg_test', '/srv/proj_test', files[i].path, TEST_KEY_HEX), files[i].content);
   }
+  const op = JSON.parse(await decryptVaultCommand(wire.body.sealed_op, TEST_KEY_HEX));
+  assert.equal(op.kind, 'fs_batch_write');
+  assert.deepEqual(op.params, { paths: files.map((f) => f.path) });
   await lockVaultFully(store);
+});
+
+test('create, mkdir, move and delete carry a seal of their paths', async () => {
+  const store = await freshStore();
+  await unlockVault(store, TEST_KEY_HEX_RAW);
+  cap.reset();
+  cap.setNextResponse({ ok: true, root: '/srv/proj_test', unseal_boot_id: 'ab12' });
+  const scope = { projectId: 'proj_test', bridgeId: 'brg_test' };
+  const cases: Array<[any, string, string, Record<string, unknown>]> = [
+    [endpoints.createProjectFile.initiate({ ...scope, path: 'a.txt' }), 'POST', 'fs_create_file', { path: 'a.txt' }],
+    [endpoints.createProjectDir.initiate({ ...scope, path: 'd' }), 'POST', 'fs_make_dir', { path: 'd' }],
+    [endpoints.moveProjectPath.initiate({ ...scope, from: 'a.txt', to: 'b.txt' }), 'POST', 'fs_move', { from: 'a.txt', to: 'b.txt' }],
+    [endpoints.deleteProjectPath.initiate({ ...scope, path: 'b.txt', recursive: true }), 'DELETE', 'fs_delete', { path: 'b.txt', recursive: true }],
+  ];
+  for (const [thunk, method, kind, params] of cases) {
+    cap.reset();
+    const res = await store.dispatch(thunk);
+    assert.ok(!res?.error, `${kind} errored: ${JSON.stringify(res?.error)}`);
+    const wire = cap.find((r) => r.method === method);
+    const sealed = method === 'DELETE' ? new URL(wire.url, 'http://x').searchParams.get('sealed_op') : wire.body.sealed_op;
+    const op = JSON.parse(await decryptVaultCommand(String(sealed), TEST_KEY_HEX));
+    assert.equal(op.kind, kind);
+    assert.equal(op.session_id, '/srv/proj_test');
+    assert.deepEqual(op.params, params);
+  }
+  // Locked: nothing is sent.
+  await lockVaultFully(store);
+  cap.reset();
+  const locked = await store.dispatch(endpoints.deleteProjectPath.initiate({ ...scope, path: 'b.txt' }));
+  assert.ok(locked?.error, 'a locked device cannot delete');
+  assert.equal(cap.requests.filter((r) => r.method === 'DELETE').length, 0);
 });
 
 // ---- Section 5: searchProjectFiles grep match decryption --------------------

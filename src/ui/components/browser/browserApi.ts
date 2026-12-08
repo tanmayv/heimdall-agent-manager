@@ -2,6 +2,7 @@
 import { apiAbsoluteUrl } from '../../api/apiBase.ts';
 import { authenticatedStreamUrl } from '../../api/userStreamUrl.ts';
 import { ApiError, cookieJsonFetch, cookieMutation } from '../../api/cookieFetch.ts';
+import { sealBridgeOp } from '../../api/sealedOp.ts';
 import { isBrowserSessionId } from './browserProtocol.ts';
 import { BRIDGE_BROWSER_REJECTED_STATUS, parseBridgeBrowserConfig, type BridgeBrowserConfig } from './browserSetupGuide.ts';
 
@@ -159,7 +160,10 @@ export async function getBridgeBrowserConfig(bridgeId: string): Promise<BridgeBr
  * auto-detection. A path the bridge refuses throws ApiError 400 with its reason.
  */
 export async function saveBridgeBrowserConfig(bridgeId: string, browserBinary: string): Promise<BridgeBrowserConfig> {
-  const config = parseBridgeBrowserConfig(await cookieMutation(bridgeBrowserPath(bridgeId), 'PUT', { browser_binary: browserBinary }));
+  // The bridge runs this path, so the save is sealed on this device and the bridge
+  // reads the path from the seal.
+  const sealed_op = await sealBridgeOp(bridgeId, 'browser_config', bridgeId, { browser_binary: browserBinary });
+  const config = parseBridgeBrowserConfig(await cookieMutation(bridgeBrowserPath(bridgeId), 'PUT', { browser_binary: browserBinary, sealed_op }));
   if (!config.ok) throw new ApiError(config.error || 'The bridge did not accept this path.', BRIDGE_BROWSER_REJECTED_STATUS);
   return config;
 }

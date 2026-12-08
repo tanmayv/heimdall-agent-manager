@@ -394,6 +394,7 @@ bridge_pty_host_ping :: proc(socket: string) -> bool {
 // env layer goes before env (so the HEIMDALL_* variables always win).
 bridge_pty_host_build_spawn :: proc(instance_id, run_dir, provider, model, agent_token: string, env: []string, display_name := "", timeout_seconds: u64 = 0, permission_mode := "", pp: ^Provider_Profile = nil) -> (Pty_Host_Spawn_Request, bool) {
 	if strings.trim_space(provider) == "" || strings.trim_space(model) == "" do return {}, false
+	if !bridge_provider_launch_allowed(provider, pp) do return {}, false
 	if pp != nil {
 		if !profile_has_model(pp,provider,model) do return {},false
 	} else if !bridge_provider_catalog_has_model(provider,model) { return {},false }
@@ -466,6 +467,10 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	copy(spawn_env[:], env_pairs)
 	delete(env_pairs)
 	append(&spawn_env, [2]string{strings.clone("HEIMDALL_STARTUP_KEY"), bridge_local_hash_token(agent_token)})
+	// The agent never inherits this bridge's own secrets or [bridge].agent_env_deny.
+	removals := bridge_agent_env_removals(bridge_agent_env_inherited(), spawn_env[:], bridge_config.agent_env_deny)
+	append(&spawn_env, ..removals)
+	delete(removals)
 	req := Pty_Host_Spawn_Request{
 		instance         = strings.clone(instance_id),
 		argv             = cloned_argv,
@@ -738,9 +743,12 @@ bridge_pty_host_deliver_shell_resize :: proc{
 
 // bridge_pty_host_message_notice renders the agent_message notice text (pure, so
 // it is unit-testable). Names the documented `ham-ctl chat read` verb (no `agent` prefix).
+// The sender comes from the Hub, so it is folded to one short line of plain text.
 bridge_pty_host_message_notice :: proc(sender: string, sender_display_name: string = "") -> string {
-	s := sender_display_name if strings.trim_space(sender_display_name) != "" else sender
-	if strings.trim_space(s) == "" do s = "user"
+	ta := context.temp_allocator
+	s := bridge_pty_notice_text(sender_display_name, PTY_NOTICE_NAME_MAX, ta)
+	if s == "" do s = bridge_pty_notice_text(sender, PTY_NOTICE_NAME_MAX, ta)
+	if s == "" do s = "user"
 	return strings.concatenate({"New message from ", s, " \u2014 run '" + agent_runtime.CTL_SHIM_INVOCATION + " chat read' to view."})
 }
 
@@ -752,11 +760,13 @@ bridge_pty_host_unread_notice :: proc() -> string {
 
 // bridge_pty_host_task_nudge_notice renders the task-nudge notice text (pure).
 bridge_pty_host_task_nudge_notice :: proc(task_id, target_role: string, task_title: string = "") -> string {
-	tid := task_id
-	if strings.trim_space(tid) == "" do tid = "unknown"
-	role := target_role
-	if strings.trim_space(role) == "" do role = "participant"
-	title := strings.trim_space(task_title)
+	ta := context.temp_allocator
+	tid := bridge_pty_notice_text(task_id, PTY_NOTICE_NAME_MAX, ta)
+	if tid == "" do tid = "unknown"
+	role := bridge_pty_notice_text(target_role, PTY_NOTICE_NAME_MAX, ta)
+	if role == "" do role = "participant"
+	// A sealed title is opened first, so its plaintext is folded too.
+	title := bridge_pty_notice_text(bridge_decrypt_embedded_vault_tokens(task_title, ta), PTY_NOTICE_TITLE_MAX, ta)
 	if title != "" {
 		return strings.concatenate({"Nudge: you have been nudged on \"", title, "\" (", tid, ") (", role, "). Run '" + agent_runtime.CTL_SHIM_INVOCATION + " task list' and complete your assignment."})
 	}
@@ -778,11 +788,12 @@ bridge_pty_host_task_nudge_notice :: proc(task_id, target_role: string, task_tit
 // Pure and testable, like bridge_pty_host_task_nudge_notice above. Caller owns the
 // returned string.
 bridge_shell_run_notice :: proc(session_id, status, exit_code: string) -> string {
-	sid := strings.trim_space(session_id)
+	ta := context.temp_allocator
+	sid := bridge_pty_notice_text(session_id, PTY_NOTICE_NAME_MAX, ta)
 	if sid == "" do sid = "unknown"
-	st := strings.trim_space(status)
+	st := bridge_pty_notice_text(status, PTY_NOTICE_NAME_MAX, ta)
 	if st == "" do st = "exited"
-	code := strings.trim_space(exit_code)
+	code := bridge_pty_notice_text(exit_code, PTY_NOTICE_NAME_MAX, ta)
 	if code != "" {
 		return strings.concatenate({"Shell run ", sid, " ", st, " (exit ", code, "). Run '" + agent_runtime.CTL_SHIM_INVOCATION + " shell log ", sid, "' to read its output."})
 	}
@@ -799,7 +810,7 @@ bridge_pty_host_deliver_message :: proc(socket, instance, sender: string) -> boo
 }
 
 // bridge_pty_host_deliver_task_nudge delivers the task-nudge notice. MEM-6: when
-// the hub supplies a human_message it is delivered verbatim (context-rich line);
+// the hub supplies a human_message it is delivered as one plain line (context-rich line);
 // otherwise we fall back to the legacy generated notice for backwards compat with
 // older hubs that don't populate human_message. Notices never interrupt (CONTRACT-07).
 bridge_pty_host_deliver_task_nudge :: proc(socket, instance, task_id, target_role: string, human_message: string = "", task_title: string = "") -> bool {
@@ -809,11 +820,14 @@ bridge_pty_host_deliver_task_nudge :: proc(socket, instance, task_id, target_rol
 }
 
 // bridge_pty_host_task_nudge_line picks the line to deliver for a task nudge: the
-// hub's human_message verbatim when present, else the legacy generated notice
+// hub's human_message (folded to one plain line) when present, else the legacy generated notice
 // (backwards compat with hubs that don't populate human_message). Pure/testable.
 // Caller owns the returned string.
 bridge_pty_host_task_nudge_line :: proc(task_id, target_role, human_message: string, task_title: string = "") -> string {
-	if strings.trim_space(human_message) != "" do return strings.clone(human_message)
+	// The Hub's human_message is typed into the terminal: one plain line, capped.
+	opened := bridge_decrypt_embedded_vault_tokens(human_message, context.temp_allocator)
+	if line := bridge_pty_notice_text(opened, PTY_NOTICE_LINE_MAX); line != "" do return line
+	else do delete(line)
 	return bridge_pty_host_task_nudge_notice(task_id, target_role, task_title)
 }
 

@@ -127,7 +127,7 @@ test_t9_locked_shell_start_refuses_enc_spec :: proc(t: ^testing.T) {
 
 	canary := fmt.tprintf("%s/t9_enc", f.sb.dir)
 	spec := fmt.tprintf(`{{"cmd":"touch %s","cwd":"%s","timestamp":%d,"nonce":"n_t9_b"}}`, canary, f.sb.dir, bridge_now_unix_ms())
-	armored := test_vault_seal(spec, TEST_ENC_VAULT_KEY)
+	armored := test_vault_seal_command(spec, TEST_ENC_VAULT_KEY)
 	enc_ok := armored != ""
 	testing.expect(t, enc_ok, "enc_spec built")
 	defer delete(armored)

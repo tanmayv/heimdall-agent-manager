@@ -14,16 +14,12 @@ import cfg_lib "odin_test:lib/config"
 // traits come from the compiled registry (contracts/provider_descriptor.odin);
 // the ACP runtime recipe stays contracts.acp_provider_descriptor(d.provider).
 
-// bridge_provider_descriptor joins the static registry with the cached Hub
-// catalog. A registered provider keeps its registry binary; a catalog-only slug
-// gets the generic descriptor with the catalog row's binary ("" when the row is
-// absent or inactive). Strings it adds live in the temp allocator.
+// bridge_provider_descriptor is the registry descriptor. A catalog-only slug
+// gets the generic descriptor with no binary: the Hub catalog never names what
+// a bridge runs, so such a provider resolves only through a profile's sealed
+// binary_path (bridge_provider_resolve_binary).
 bridge_provider_descriptor :: proc(name: string) -> contracts.Provider_Descriptor {
-	d := bridge_provider_traits(name)
-	if d.binary == "" {
-		if binary, ok := bridge_provider_catalog_binary(name); ok do d.binary = binary
-	}
-	return d
+	return bridge_provider_traits(name)
 }
 
 // bridge_provider_traits is the pure registry lookup used by profile handling.

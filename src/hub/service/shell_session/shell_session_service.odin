@@ -1431,7 +1431,9 @@ Shell_Session_Set_Port_Timeout_Ms :: 10_000
 //
 // The port is still never read from a dial-time request; this changes only how
 // the session RECORD gets its value.
-shell_session_set_port :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_Context, session_id: string, server_port: int) -> (domain.Shell_Session, bool, domain.Domain_Error) {
+// sealed_op is the caller's vault seal over {server_port} (kind shell_set_port, bound
+// to the session); the bridge takes the port from it and refuses without one.
+shell_session_set_port :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth_Context, session_id: string, server_port: int, sealed_op: string = "") -> (domain.Shell_Session, bool, domain.Domain_Error) {
 	if svc == nil || svc.repo == nil do return {}, false, domain.domain_error(.Internal_Error, "shell session service is not configured")
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return {}, false, err
@@ -1450,7 +1452,10 @@ shell_session_set_port :: proc(svc: ^Shell_Session_Service, auth: contracts.Auth
 	if session.kind == domain.Shell_Session_Kind_App do return session, false, domain.domain_error(.Conflict, "the bridge chooses an app's port")
 
 	cmd_id := platform.generate_id(svc.ids, "cmd_sh_set_port_")
-	cmd_json := _shell_set_port_command_json(cmd_id, session_id, server_port)
+	if sealed_op != "" && !contracts.sealed_op_relayable(sealed_op) {
+		return session, false, domain.domain_error(.Validation_Failed, "sealed_op is malformed")
+	}
+	cmd_json := _shell_set_port_command_json(cmd_id, session_id, server_port, sealed_op)
 	defer delete(cmd_json)
 
 	// 10s, not the 30s the spawn/restart paths use. A bridge is offline as an
@@ -2239,7 +2244,7 @@ _set_port_unreachable_message :: proc(err: domain.Domain_Error) -> string {
 	return fmt.tprintf("the bridge did not apply the port, so nothing changed (%s)", cause)
 }
 
-_shell_set_port_command_json :: proc(cmd_id, session_id: string, server_port: int) -> string {
+_shell_set_port_command_json :: proc(cmd_id, session_id: string, server_port: int, sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"shell_set_port\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
@@ -2247,6 +2252,13 @@ _shell_set_port_command_json :: proc(cmd_id, session_id: string, server_port: in
 	contracts.write_json_string(&b, session_id)
 	strings.write_string(&b, "\",\"server_port\":")
 	strings.write_int(&b, server_port)
+	if sealed_op != "" {
+		strings.write_string(&b, ",\"")
+		strings.write_string(&b, contracts.SEALED_OP_FIELD)
+		strings.write_string(&b, "\":\"")
+		contracts.write_json_string(&b, sealed_op)
+		strings.write_string(&b, "\"")
+	}
 	strings.write_string(&b, "}")
 	return strings.to_string(b)
 }

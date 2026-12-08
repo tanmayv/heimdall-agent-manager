@@ -170,7 +170,8 @@ bridge_runtime_agent_argv_for_profile :: proc(profile: Bridge_Provider_Profile, 
 	}
 	// T6: a context rollover restart tells the agent to read its previous_context.
 	rp.starter_prompt_suffix = bridge_rollover_launch_prompt_line(agent_instance_id)
-	return agent_runtime.build_agent_command(rp, model, bridge_config.daemon_url, agent_token, agent_instance_id, permission_mode)
+	// The starter prompt names the token only where one is exported (caller_identity.odin).
+	return agent_runtime.build_agent_command(rp, model, bridge_config.daemon_url, caller_identity_exported_token(agent_token), agent_instance_id, permission_mode)
 }
 
 bridge_runtime_shell_command_for_profile :: proc(profile: Bridge_Provider_Profile, model, agent_token, agent_instance_id: string) -> string {

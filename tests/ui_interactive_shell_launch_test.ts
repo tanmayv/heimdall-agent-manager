@@ -283,8 +283,8 @@ test('auto-start attempts once and exposes an explicit retry after failure', asy
       chain_id: 'chain-a',
       project_id: 'project-a',
     });
-    const { decryptVaultText } = await import('../src/ui/utils/vaultCrypto.ts');
-    const spec = JSON.parse(await decryptVaultText(String(enc_spec)));
+    const { decryptVaultCommand } = await import('../src/ui/utils/vaultCrypto.ts');
+    const spec = JSON.parse(await decryptVaultCommand(String(enc_spec)));
     assert.equal(spec.cwd, '/srv/project-a', 'the bridge takes cwd from the sealed spec');
     assert.equal(spec.cmd, '', 'no command: the login shell');
     assert.deepEqual([spec.bridge_id, spec.session_id, spec.kind, spec.boot_id], ['bridge-a', session_id, 'shell', BOOT_ID]);

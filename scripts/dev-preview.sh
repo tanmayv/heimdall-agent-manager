@@ -168,12 +168,22 @@ echo "$SID" > "$STATE"
 log "started session $SID on port $PORT (PID $(printf '%s' "$START_RESPONSE" | json 'print(d.get("data",{}).get("data",{}).get("session",{}).get("pid","?"))'))"
 
 # --- 3. wait for server to become ready -------------------------------------
-BASE="http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID"
+# The Bridge's local /proxy/. On a unix: endpoint outside Windows the Bridge
+# identifies this agent from its process (no token is issued there); otherwise it
+# needs this agent's token in X-Heimdall-Agent-Token (stripped before relaying).
+case "${HEIMDALL_BRIDGE_ENDPOINT:-}:$(uname -s)" in
+  unix:*:MINGW*|unix:*:MSYS*|unix:*:CYGWIN*|tcp:*|:*)
+    BASE="http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID"
+    PROXY_AUTH=(-H "X-Heimdall-Agent-Token: ${HEIMDALL_AGENT_TOKEN:?run from a Heimdall agent: HEIMDALL_AGENT_TOKEN is required}") ;;
+  unix:*)
+    BASE="http://localhost/proxy/$SID"
+    PROXY_AUTH=(--unix-socket "${HEIMDALL_BRIDGE_ENDPOINT#unix:}") ;;
+esac
 log "waiting for preview tunnel at $BASE/ to become ready"
 
 ready=0
 for _ in $(seq 1 60); do
-  code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/" 2>/dev/null || echo 000)"
+  code="$(curl -s "${PROXY_AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/" 2>/dev/null || echo 000)"
   if [[ "$code" == "200" ]]; then
     ready=1
     break
@@ -197,7 +207,7 @@ if [[ -n "$PREVIEW_URL" ]]; then
 fi
 
 log "verifying preview HTML and guard"
-html="$(curl -s "$BASE/")"
+html="$(curl -s "${PROXY_AUTH[@]}" "$BASE/")"
 
 if echo "$html" | grep -q 'data-heimdall-preview-guard'; then
   printf '  ok   %-28s guard injected\n' "slash guard"
@@ -213,7 +223,7 @@ fi
 
 log "dev preview is ready!"
 echo "  Session ID:      $SID"
-echo "  Bridge Local:    http://127.0.0.1:$ENDPOINT_PORT/proxy/$SID/#/"
+echo "  Bridge Local:    $BASE/#/ (curl ${PROXY_AUTH[0]} ...; not for browsers)"
 if [[ -n "$PREVIEW_URL" ]]; then
   echo "  Remote Preview:  ${PREVIEW_URL}#/"
 else

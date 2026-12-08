@@ -133,6 +133,30 @@ bridge_vault_prune_command :: proc(args: []string) -> bool {
 	return bridge_prune_remove(bridge_id)
 }
 
+// bridge_vault_reset_command is `ham-bridge vault reset --config <path> --yes`: the
+// user resets this bridge's vault on its own machine (the only path to a reset;
+// agents and the Hub have none). The bridge must then be re-enrolled. A running
+// bridge keeps the key it already unsealed in memory until it restarts.
+bridge_vault_reset_command :: proc(args: []string) -> bool {
+	if strings.trim_space(option_value(args, "--config", "")) == "" || !has_flag(args, "--yes") {
+		fmt.eprintln("usage: ham-bridge vault reset --config <path> --yes")
+		fmt.eprintln("Deletes this bridge's vault keyring and identity key; the bridge must be approved again.")
+		return false
+	}
+	cfg := bridge_config_from_args(args)
+	bridge_id := strings.trim_space(cfg.daemon_id)
+	if !keystore_bridge_id_is_enrolled(bridge_id) || !bridge_keystore_set_hub(cfg.daemon_url) {
+		fmt.eprintln("the --config names no enrolled bridge with a usable hub")
+		return false
+	}
+	bridge_config = cfg
+	if !bridge_vault_reset() {
+		fmt.eprintln("vault reset could not remove the sealed recall cache. Retry after fixing local storage access.")
+		return false
+	}
+	fmt.printfln("Vault reset for bridge %s. Restart the bridge, then approve it again from a trusted device.", bridge_id)
+	return true
+}
 
 // The prune decision must authenticate against a route available to every owner.
 bridge_prune_probe :: proc(cfg: Bridge_Config, send := bridge_hub_http_send_alloc) -> Prune_Verdict {

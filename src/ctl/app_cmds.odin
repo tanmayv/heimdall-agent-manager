@@ -4,6 +4,7 @@ package main
 // the user or as an agent for its owner. Grants, secrets and files are sealed here, like a shell start,
 // and the hub passes them on unread. A secret comes from the inputs file, never from the command line.
 
+import "core:crypto"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
@@ -387,10 +388,23 @@ ctl_app_grant_spec :: proc(app: json.Object, env_name, bridge_id, path: string, 
 	return spec, ""
 }
 
+// ctl_app_seal seals an app document the bridge executes or reads (grant, grant
+// removal, run input, volume delete, stored secret, secret reference) under the
+// command label. With an agent's delegated keyring, the agent's bridge seals it
+// (agent.app.seal), so ham-ctl never holds the key.
 ctl_app_seal :: proc(spec: $T, args: []string) -> string {
 	text, encoded := vault.wire_encode(spec, context.temp_allocator)
 	if !encoded do ctl_print_error_exit("the sealed document could not be encoded")
-	return ctl_seal_or_exit(text, ctl_vault_keyring_for_write(args))
+	defer crypto.zero_explicit(raw_data(text), len(text))
+	keyring := ctl_vault_keyring_for_write(args)
+	if vault.keyring_is_delegated(keyring) {
+		sealed, problem := ctl_vault_bridge_app_seal(text, context.temp_allocator)
+		if problem != "" do ctl_print_error_exit(problem)
+		return sealed
+	}
+	sealed, ok := vault.seal_command_string(text, keyring, context.temp_allocator)
+	if !ok do ctl_print_error_exit("vault encryption failed; refusing to send plaintext")
+	return sealed
 }
 
 ctl_app_grant :: proc(transport: Ctl_Transport, ref: string, args: []string) {

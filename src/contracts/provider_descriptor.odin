@@ -3,12 +3,16 @@ package contracts
 import "core:strings"
 
 // Provider registry: the compiled source of truth for provider IDENTITY and
-// TRAITS (names, telemetry symbol, default CLI binary, version-output format,
-// config-directory convention, profile fields, extension kind, model probe and
-// user-facing hints). The Hub's SQLite provider_catalog stays the source of
-// truth for the launch recipe and models; acp_provider.odin stays the source of
-// truth for the ACP runtime recipe (linked by provider id). Every consumer
-// resolves these facts here instead of comparing provider names (G7, G9).
+// TRAITS (names, telemetry symbol, default CLI binary, PTY launch recipe,
+// version-output format, config-directory convention, profile fields,
+// extension kind, model probe and user-facing hints). The Hub's SQLite
+// provider_catalog stays the source of truth for display data, models and
+// detection tuning, but never for what a bridge executes: the binary and every
+// launch argument come from this compiled registry (Provider_Launch_Recipe),
+// and a bridge refuses a catalog whose registered rows disagree with it.
+// acp_provider.odin stays the source of truth for the ACP runtime recipe
+// (linked by provider id). Every consumer resolves these facts here instead of
+// comparing provider names (G7, G9).
 //
 // Heimdall never installs a provider CLI (G2): install_hint is guidance the user
 // follows, never a command Heimdall runs. It carries no version number: the
@@ -68,12 +72,37 @@ Provider_Profile_Env_Field :: struct {
 	label, help: string,
 }
 
+// Provider_Launch_Recipe is everything a PTY launch adds around the binary:
+// the compiled argv template, the starter prompt and where the bootstrap file
+// and skills go, plus the argv the extension detector runs. The Hub catalog
+// carries the same fields for older bridges; a bridge launches from these.
+Provider_Launch_Recipe :: struct {
+	base_args, yolo_args, ask_args, prompt_args: []string,
+	model_flag, prompt_delivery, starter_prompt: string,
+	bootstrap_file, skill_dir:                   string,
+	extension_detect_argv:                       []string,
+	// Startup prompts the bridge answers by itself (Enter, after the parallel
+	// pre-key, when the pattern shows during the startup probe). Compiled, so
+	// the Hub catalog cannot make a bridge send keystrokes to an agent.
+	auto_enter_patterns, auto_enter_pre_keys:    []string,
+}
+
+// PROVIDER_GENERIC_LAUNCH is the recipe of a provider the registry does not
+// know. It only runs with a binary the user sealed into a provider profile,
+// whose own sealed launch args follow the model flag.
+PROVIDER_GENERIC_LAUNCH :: Provider_Launch_Recipe{
+	model_flag = "--model", prompt_delivery = "flag-injection",
+	starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+	bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+}
+
 Provider_Descriptor :: struct {
 	provider, display_name: string,
 	aliases:                []string, // accepted alternative ids, e.g. "claude-code"
 	program_names:          []string, // lowercase process basenames for telemetry
 	log_sym:                Bridge_Log_Sym,
 	binary:                 string, // default CLI command (bare name, resolved on PATH)
+	launch:                 Provider_Launch_Recipe,
 	version_format:         Provider_Version_Format,
 	version_label:          string, // Labelled only: text before the version
 	// Config directory: the profile field that sets it, the env var the CLI
@@ -154,6 +183,15 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		aliases = {"claude-code"},
 		program_names = {"claude", "claude-code", "claude-agent-acp"},
 		log_sym = .claude, binary = "claude",
+		launch = {
+			yolo_args = {"--dangerously-skip-permissions"}, ask_args = {"--permission-mode", "default"},
+			model_flag = "--model", prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read your bootstrap file (CLAUDE.md) for context, identity, and what you can do.",
+			bootstrap_file = "CLAUDE.md", skill_dir = ".claude/skills",
+			extension_detect_argv = {"plugin", "list", "--json"},
+			auto_enter_patterns = {"Choose the text style that looks best with your terminal", "Yes, I trust this folder", "Bypass Permissions mode"},
+			auto_enter_pre_keys = {"Up", "Up", "Down"},
+		},
 		version_format = .Leading_Numeric,
 		config_field = .Config_Dir, config_dir_env = "CLAUDE_CONFIG_DIR", config_dir_default = ".claude",
 		config_file = "settings.json", history_dir = "projects",
@@ -208,6 +246,15 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "codex", display_name = "Codex",
 		program_names = {"codex"},
 		log_sym = .codex, binary = "codex",
+		launch = {
+			yolo_args = {"--ask-for-approval", "never", "--sandbox", "danger-full-access"},
+			model_flag = "-m", prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".codex/skills",
+			extension_detect_argv = {"plugin", "list", "--marketplace", "heimdall-codex", "--json"},
+			auto_enter_patterns = {"Do you trust the contents of this directory?", "Allow for this session", "1. Trust and continue"},
+			auto_enter_pre_keys = {"", "", ""},
+		},
 		version_format = .Labelled, version_label = "codex-cli ",
 		config_field = .Home_Path, config_dir_env = "CODEX_HOME", config_dir_default = ".codex",
 		config_file = "config.toml", history_dir = "sessions",
@@ -248,6 +295,12 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "copilot", display_name = "GitHub Copilot",
 		program_names = {"copilot", "github-copilot", "gh"},
 		log_sym = .copilot, binary = "copilot",
+		launch = {
+			yolo_args = {"--yolo"}, model_flag = "--model", prompt_args = {"-i"}, prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+			auto_enter_patterns = {"Do you trust the files in this folder?"}, auto_enter_pre_keys = {""},
+		},
 		version_format = .Labelled, version_label = "GitHub Copilot CLI ",
 		config_field = .Config_Dir, config_dir_env = "COPILOT_HOME", config_dir_default = ".copilot",
 		profile_launch_args = true, profile_custom_models = true,
@@ -317,6 +370,14 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "antigravity", display_name = "Antigravity",
 		program_names = {"antigravity", "agy"},
 		log_sym = .antigravity, binary = "agy",
+		launch = {
+			yolo_args = {"--dangerously-skip-permissions"}, model_flag = "--model", prompt_args = {"--prompt-interactive"},
+			prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+			extension_detect_argv = {"plugin", "list", "--json"},
+			auto_enter_patterns = {"Do you trust the contents of this project?"}, auto_enter_pre_keys = {""},
+		},
 		// `agy --version` prints only the version ("1.2.16\n", verified on
 		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
 		version_format = .Bare,
@@ -398,6 +459,11 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "pi", display_name = "Pi",
 		program_names = {"pi"},
 		log_sym = .pi, binary = "pi",
+		launch = {
+			yolo_args = {"--approve"}, model_flag = "--model", prompt_args = {"--"}, prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+		},
 		version_format = .Raw, // `pi --version` output format not verified
 		// Pi's agent directory; no profile field or env var sets it.
 		config_dir_default = ".pi/agent", config_file = "extensions",
@@ -423,6 +489,11 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "kiro", display_name = "Kiro",
 		program_names = {"kiro-cli"},
 		log_sym = .kiro, binary = "kiro-cli",
+		launch = {
+			prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+		},
 		version_format = .Labelled, version_label = "kiro-cli ",
 		// Without a profile dir the CLI's own default (~/.kiro) and login are inherited.
 		config_field = .Config_Dir, config_dir_env = "KIRO_HOME", config_dir_default = ".kiro",
@@ -451,6 +522,11 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		provider = "opencode", display_name = "OpenCode",
 		program_names = {"opencode"},
 		log_sym = .opencode, binary = "opencode",
+		launch = {
+			prompt_delivery = "flag-injection",
+			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
+			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+		},
 		version_format = .Bare,
 		// The global config dir is $XDG_CONFIG_HOME/opencode (default below).
 		// OPENCODE_CONFIG_DIR adds an extra directory, it does not replace this one.
@@ -478,6 +554,46 @@ provider_descriptor :: proc(name: string) -> (Provider_Descriptor, bool) {
 		for alias in d.aliases do if alias == name do return d, true
 	}
 	return {}, false
+}
+
+// provider_launch_recipe is the compiled launch recipe for a provider: the
+// registered one, else PROVIDER_GENERIC_LAUNCH (registered is false).
+provider_launch_recipe :: proc(name: string) -> (recipe: Provider_Launch_Recipe, registered: bool) {
+	if d, ok := provider_descriptor(name); ok do return d.launch, true
+	return PROVIDER_GENERIC_LAUNCH, false
+}
+
+// provider_launch_recipe_matches reports whether launch fields received from
+// elsewhere (the Hub catalog) equal the compiled recipe exactly.
+provider_launch_recipe_matches :: proc(compiled, received: Provider_Launch_Recipe) -> bool {
+	strings_equal :: proc(a, b: []string) -> bool {
+		if len(a) != len(b) do return false
+		for v, i in a do if v != b[i] do return false
+		return true
+	}
+	return strings_equal(compiled.base_args, received.base_args) &&
+		strings_equal(compiled.yolo_args, received.yolo_args) &&
+		strings_equal(compiled.ask_args, received.ask_args) &&
+		strings_equal(compiled.prompt_args, received.prompt_args) &&
+		strings_equal(compiled.extension_detect_argv, received.extension_detect_argv) &&
+		strings_equal(compiled.auto_enter_patterns, received.auto_enter_patterns) &&
+		strings_equal(compiled.auto_enter_pre_keys, received.auto_enter_pre_keys) &&
+		compiled.model_flag == received.model_flag &&
+		compiled.prompt_delivery == received.prompt_delivery &&
+		compiled.starter_prompt == received.starter_prompt &&
+		compiled.bootstrap_file == received.bootstrap_file &&
+		compiled.skill_dir == received.skill_dir
+}
+
+// provider_launch_recipe_shape_valid: a bare bootstrap file name, a relative
+// skill directory without traversal and a known prompt delivery. An empty
+// model flag marks an ACP-only provider (a PTY argv needs one).
+provider_launch_recipe_shape_valid :: proc(r: Provider_Launch_Recipe) -> bool {
+	if r.bootstrap_file == "" || r.skill_dir == "" do return false
+	if r.prompt_delivery != "flag-injection" && r.prompt_delivery != "tmux" && r.prompt_delivery != "none" do return false
+	if strings.contains_any(r.bootstrap_file, "/\\") || strings.contains(r.bootstrap_file, "..") do return false
+	if strings.has_prefix(r.skill_dir, "/") || strings.contains(r.skill_dir, "..") do return false
+	return true
 }
 
 // provider_descriptor_or_generic returns the registered descriptor, or for an
@@ -623,6 +739,8 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 	for pair in ph.sign_in_env do if pair[0] == "" do return false
 	if (len(ph.sign_in_env) > 0) != (len(ph.sign_in_auth_methods) > 0) do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
+	if !provider_launch_recipe_shape_valid(d.launch) do return false
+	if d.extension == .None && len(d.launch.extension_detect_argv) > 0 do return false
 	if !provider_fault_rules_valid(d.fault_rules) do return false
 	return true
 }

@@ -44,12 +44,17 @@ test_extension_install_resolves_catalog_binary_on_path :: proc(t: ^testing.T) {
 	old, old_loaded := provider_binary_path_with_catalog(&snap)
 	defer provider_binary_path_restore_catalog(old, old_loaded)
 
-	// Default profile (the hub sends profile_id == provider): no override, so the
-	// catalog binary is resolved on PATH, exactly as discovery does.
+	// Default profile (the hub sends profile_id == provider) of a catalog-only
+	// provider: the catalog binary is never run.
 	pp := Provider_Profile{profile_id = "binpathprov", provider = "binpathprov", enabled = true}
+	_, refused := bridge_extension_resolve_profile_binary("binpathprov", &pp)
+	testing.expect(t, !refused, "a catalog-only binary must not resolve")
+
+	// A bare-name binary the user sealed into the profile resolves on PATH.
+	pp.config.binary_path = "sh"
 	path, ok := bridge_extension_resolve_profile_binary("binpathprov", &pp)
 	defer if ok do delete(path)
-	testing.expect(t, ok, "PATH binary must resolve for a default profile")
+	testing.expect(t, ok, "a sealed PATH binary must resolve")
 	testing.expect(t, strings.has_prefix(path, "/"), "resolved path is absolute")
 
 	// An override wins over PATH.

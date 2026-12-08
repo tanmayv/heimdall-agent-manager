@@ -435,12 +435,13 @@ preview_origin_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Socket
 	preview_proxy_relay(ctx, req, client, .Dedicated_Origin)
 }
 
-// preview_legacy_path_allowed is the fail-closed gate for the same-origin route. With
-// no preview origin it is the only preview transport and stays open; once a dedicated
-// origin is configured it is closed unless the operator explicitly opted back in
-// (--preview-legacy-path true), which app.preview_legacy_path_notice flags as unsafe.
+// preview_legacy_path_allowed is the fail-closed gate for the same-origin route. Code
+// served from it runs on the Hub origin, so it is closed unless the operator explicitly
+// opted in (--preview-legacy-path true), whether or not a dedicated preview origin is
+// configured; app.preview_legacy_path_notice flags the opt-in as unsafe. Without either,
+// previews are unavailable rather than served next to the Hub.
 preview_legacy_path_allowed :: proc(preview_origin: string, enabled: bool) -> bool {
-	return preview_origin == "" || enabled
+	return enabled
 }
 
 // ANY /api/v1/preview/{session_id}/**  — legacy same-origin preview tunnel proxy;

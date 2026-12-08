@@ -1,18 +1,18 @@
 package main
 
 // `ham-bridge update --version <tag|latest>`: resolve a GitHub release, download
-// this target's bundle and the release's SHA256SUMS, verify the bundle, unpack it
+// this target's bundle and the release's signed manifest, verify the bundle
+// against it (release_verify.odin), unpack it
 // and hand the directory to the --bundle update path (setup transaction with
 // bin.bak rollback). This is the only release resolve/download/verify code on
 // the bridge side; scripts/install.sh and scripts/install.ps1 carry the minimal
 // bootstrap copy needed before ham-bridge exists.
 //
 // "latest" picks the newest promoted release (not draft, not prerelease) that
-// carries SHA256SUMS and this target's bundle. An explicit tag may name a
-// prerelease (a canary candidate) but never a draft, and must carry both assets.
+// carries the signed manifest and this target's bundle. An explicit tag may name a
+// prerelease (a canary candidate) but never a draft, and must carry those assets.
+// SHA256SUMS is published for people checking by hand; it is not a trust anchor.
 
-import "core:crypto/hash"
-import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -22,7 +22,6 @@ import httpc "odin_test:lib/httpc"
 import "odin_test:lib/releaserepo"
 
 BRIDGE_RELEASE_REPO :: releaserepo.REPO
-BRIDGE_RELEASE_SUMS :: "SHA256SUMS"
 // The newest promoted (non-draft, non-prerelease) release as a single object.
 // Never a page of the release list: with many prereleases between promotions
 // the promoted release falls off the first page (report F9).
@@ -87,54 +86,23 @@ bridge_release_select :: proc(doc, target, want: string) -> (tag: string, err: s
 			continue
 		}
 		bundle := bridge_release_bundle_name(target, name)
-		has_sums, has_bundle := false, false
+		has_manifest, has_sig, has_bundle := false, false, false
 		assets, _ := rel["assets"].(json.Array)
 		for a in assets {
 			obj, _ := a.(json.Object)
 			n, _ := obj["name"].(json.String)
-			if n == BRIDGE_RELEASE_SUMS do has_sums = true
+			if n == BRIDGE_RELEASE_MANIFEST do has_manifest = true
+			if n == BRIDGE_RELEASE_MANIFEST_SIG do has_sig = true
 			if n == bundle do has_bundle = true
 		}
-		if has_sums && has_bundle do return name, ""
-		if !latest do return "", fmt.tprintf("release %s has no %s or %s; it cannot be verified for this machine", want, bundle, BRIDGE_RELEASE_SUMS)
+		if has_manifest && has_sig && has_bundle do return name, ""
+		if !latest do return "", fmt.tprintf("release %s has no %s or no signed %s; it cannot be verified for this machine", want, bundle, BRIDGE_RELEASE_MANIFEST)
 	}
-	if latest do return "", fmt.tprintf("no promoted release carries a %s bundle and %s", target, BRIDGE_RELEASE_SUMS)
+	if latest do return "", fmt.tprintf("no promoted release carries a %s bundle and a signed %s", target, BRIDGE_RELEASE_MANIFEST)
 	return "", fmt.tprintf("release %s not found", want)
 }
 
-// bridge_release_expected_sha256 returns the digest SHA256SUMS lists for name.
-// Exactly one well-formed entry must match (a leading '*' binary marker and
-// CRLF line ends are accepted), as in install.sh.
-bridge_release_expected_sha256 :: proc(sums, name: string) -> (digest: string, ok: bool) {
-	found := 0
-	rest := sums
-	for line in strings.split_lines_iterator(&rest) {
-		fields := strings.fields(strings.trim_right(line, "\r"), context.temp_allocator)
-		if len(fields) != 2 do continue
-		if strings.trim_left(fields[1], "*") != name do continue
-		if len(fields[0]) != 64 do return "", false
-		if _, hex_ok := hex.decode(transmute([]byte)fields[0], context.temp_allocator); !hex_ok do return "", false
-		digest = strings.to_lower(fields[0], context.temp_allocator)
-		found += 1
-	}
-	return digest, found == 1
-}
-
-// bridge_release_verify_file checks path against the SHA256SUMS entry for name.
-bridge_release_verify_file :: proc(path, sums, name: string) -> (ok: bool, detail: string) {
-	expected, listed := bridge_release_expected_sha256(sums, name)
-	if !listed do return false, fmt.tprintf("%s does not list %s exactly once", BRIDGE_RELEASE_SUMS, name)
-	data, err := os.read_entire_file_from_path(path, context.allocator)
-	if err != nil do return false, fmt.tprintf("cannot read %s", path)
-	defer delete(data)
-	digest: [32]byte
-	hash.hash_bytes_to_buffer(.SHA256, data, digest[:])
-	actual := string(hex.encode(digest[:], context.temp_allocator))
-	if actual != expected do return false, fmt.tprintf("SHA-256 mismatch for %s (expected %s, got %s)", name, expected, actual)
-	return true, ""
-}
-
-// Bridge_Release_Get fetches a small document (release list, SHA256SUMS); tests
+// Bridge_Release_Get fetches a small document (release list, signed manifest); tests
 // script it. download is the bundle transport (bridge_update_download's seam).
 Bridge_Release_Get :: #type proc(url: string) -> (body: string, ok: bool, detail: string)
 
@@ -159,6 +127,7 @@ bridge_release_fetch :: proc(
 	want, target, work_dir: string,
 	get: Bridge_Release_Get = bridge_release_http_get,
 	download: Bridge_Update_Download = httpc.download_to_file,
+	pins: Bridge_Release_Pins = nil,
 ) -> (bundle_dir: string, tag: string, err: string) {
 	if want != "latest" && !bridge_release_tag_valid(want) do return "", "", fmt.tprintf("invalid release tag %q", want)
 	wanted := bridge_release_tag_for(want) // a bare hub/catalog version names tag v<version>
@@ -168,18 +137,17 @@ bridge_release_fetch :: proc(
 	tag, err = bridge_release_select(doc, target, wanted)
 	if err != "" do return "", "", err
 	base := fmt.tprintf("https://github.com/%s/releases/download/%s", BRIDGE_RELEASE_REPO, tag)
-	sums: string
-	sums, ok, detail = get(fmt.tprintf("%s/%s", base, BRIDGE_RELEASE_SUMS))
-	if !ok do return "", tag, fmt.tprintf("cannot download %s for %s (%s)", BRIDGE_RELEASE_SUMS, tag, detail)
+	manifest, signature: string
+	manifest, ok, detail = get(fmt.tprintf("%s/%s", base, BRIDGE_RELEASE_MANIFEST))
+	if !ok do return "", tag, fmt.tprintf("cannot download %s for %s (%s)", BRIDGE_RELEASE_MANIFEST, tag, detail)
+	signature, ok, detail = get(fmt.tprintf("%s/%s", base, BRIDGE_RELEASE_MANIFEST_SIG))
+	if !ok do return "", tag, fmt.tprintf("cannot download %s for %s (%s)", BRIDGE_RELEASE_MANIFEST_SIG, tag, detail)
 	name := bridge_release_bundle_name(target, tag)
-	if _, listed := bridge_release_expected_sha256(sums, name); !listed {
-		return "", tag, fmt.tprintf("%s of %s does not list %s exactly once; refusing an unverifiable bundle", BRIDGE_RELEASE_SUMS, tag, name)
-	}
 	archive := fmt.tprintf("%s/%s", work_dir, name)
 	if dl_ok, dl_err := bridge_update_download(fmt.tprintf("%s/%s", base, name), archive, download); !dl_ok {
 		return "", tag, dl_err
 	}
-	if v_ok, v_err := bridge_release_verify_file(archive, sums, name); !v_ok {
+	if _, v_ok, v_err := bridge_release_verify_bundle(transmute([]byte)manifest, transmute([]byte)signature, target, tag, archive, pins); !v_ok {
 		_ = os.remove(archive)
 		return "", tag, fmt.tprintf("%s; nothing was changed", v_err)
 	}

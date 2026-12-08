@@ -64,6 +64,7 @@ seal_authored :: proc(scope: Reply_Scope, plaintext: string, kr: ^vault.Vault_Ke
 	if !reply_scope_valid(scope) || kr == nil || !vault.keyring_validate(kr) ||
 	   vault.keyring_user_id(kr) != scope.owner_user_id || len(plaintext) == 0 ||
 	   len(plaintext) > contracts.BOT_CHANNEL_VAULT_MAX_PLAINTEXT || !utf8.valid_string(plaintext) {return "", "", false}
+	if vault.keyring_is_delegated(kr) do return seal_authored_delegated(scope, plaintext, kr, allocator)
 	key, have_key := vault.keyring_current_key(kr)
 	if !have_key do return "", "", false
 	sealed, sealed_ok := vault.seal_string(plaintext, kr, allocator)

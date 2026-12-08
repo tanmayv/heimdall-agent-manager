@@ -36,6 +36,7 @@ test_bridge_local_rpc_rejects_plain_task_prose_before_transport :: proc(t: ^test
 		{"agent.task.create", `{"title":"title","brief":{"goal":"private goal"}}`},
 		{"agent.task.update", `{"brief":{"acceptance":["private acceptance"]}}`},
 		{"agent.task_chain.propose", `{"tasks":[{"title":"private implicit","goal":null}]}`},
+		{"agent.task.update", `{"description":"private description"}`},
 		{"agent.rest.request", `{"http_method":"PATCH","path":"/api/v1/task-chains/chain_a/tasks/task_a","body":{"brief":{"goal":"private goal"}}}`},
 		{"agent.rest.request", `{"http_method":"POST","path":"/api/v1/agent-actions/lease/submit","body":{"params":{"summary":"private summary"}}}`},
 	}) {

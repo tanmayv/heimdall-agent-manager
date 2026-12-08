@@ -56,8 +56,16 @@ voice_secret_load :: proc(dir, id, bridge_id, version: string, kr: ^vault.Vault_
 	if path == "" || kr == nil do return {}, false
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil || len(data) > VOICE_SEAL_MAX do return {}, false
-	plain, opened := bridge_decrypt_vault_token(string(data), kr, context.temp_allocator)
-	if !opened do return {}, false
+	// The file holds the user's command token exactly as voice_secret_put accepted
+	// it: any held epoch opens it here (no epoch floor). Files stored before the
+	// command label existed are content-labelled; they stay readable so an
+	// upgrade does not drop configured voice credentials.
+	plain, res := vault.open_command(string(data), kr, 0, context.temp_allocator)
+	if res != .Ok {
+		legacy, legacy_ok := bridge_decrypt_vault_token(string(data), kr, context.temp_allocator)
+		if !legacy_ok do return {}, false
+		plain = legacy
+	}
 	defer crypto.zero_explicit(raw_data(plain), len(plain))
 	op, ok := voice_secret_decode(plain, id, bridge_id, version)
 	if !ok do return {}, false

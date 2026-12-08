@@ -86,6 +86,15 @@ proposal :: proc(value: json.Value, kr: ^vault.Vault_Keyring) -> bool {
 			item["goal"] = json.String(strings.trim_space(string(title)))
 			if _, good := transform(&item, .Brief, kr); !good do return false
 		}
+		// The description becomes agent instructions in TASK.md: it is sealed like
+		// the brief and a validator (nil keyring) refuses it in plain text. A title
+		// is sealed when a keyring is at hand; a plain one is still accepted.
+		if _, is_null := item["description"].(json.Null); !is_null {
+			if _, ok := field(&item, "description", false, false, kr); !ok do return false
+		}
+		if _, is_str := item["title"].(json.String); is_str && kr != nil {
+			if _, ok := field(&item, "title", false, false, kr); !ok do return false
+		}
 		task = item
 	}
 	return true
@@ -133,6 +142,11 @@ project :: proc(obj: json.Object, kind: Kind) -> json.Object {
 					task, typed := value.(json.Object)
 					row := project(task, .Brief)
 					if typed {
+						// The description and title are sealed with the brief (F6), so a
+						// key rotation must re-seal them too (F11).
+						for key in ([]string{"description", "title"}) {
+							if text, is_str := task[key].(json.String); is_str do row[key] = text
+						}
 						if brief, has := task["brief"].(json.Object); has {
 							row["brief"] = project(brief, .Brief)
 						} else if proposal_uses_title(task) {

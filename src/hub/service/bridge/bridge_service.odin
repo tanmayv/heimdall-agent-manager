@@ -217,31 +217,14 @@ bridge_absence_marker :: proc(service: ^Bridge_Service, bridge_id: string) -> (l
 	return strings.clone(bridge.last_seen_at), true
 }
 
-telemetry_effective :: proc(setting: string, account_default: bool) -> bool {
-	return setting == "enabled" || ((setting == "" || setting == "inherit") && account_default)
-}
-
-patch_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id: string, label: string, has_label: bool, telemetry_enabled: string, has_telemetry: bool) -> (domain.Bridge, bool, domain.Domain_Error) {
+rename_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id, label: string) -> (domain.Bridge, bool, domain.Domain_Error) {
+	if strings.trim_space(label) == "" do return domain.Bridge{}, false, domain.domain_error(.Validation_Failed, "label is required")
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return domain.Bridge{}, false, err
-	if has_label {
-		if strings.trim_space(label) == "" do return domain.Bridge{}, false, domain.domain_error(.Validation_Failed, "label is required")
-		bridge.label = label
-		bridge.label_is_user_customized = true
-	}
-	if has_telemetry {
-		val := strings.trim_space(telemetry_enabled)
-		if val != "inherit" && val != "enabled" && val != "disabled" {
-			return domain.Bridge{}, false, domain.domain_error(.Validation_Failed, "telemetry_enabled must be 'inherit', 'enabled', or 'disabled'")
-		}
-		bridge.telemetry_enabled = val
-	}
+	bridge.label = label
+	bridge.label_is_user_customized = true
 	bridge.updated_at = platform.clock_now(service.clock)
 	return iface.bridge_save_bridge(service.repo, bridge)
-}
-
-rename_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id, label: string) -> (domain.Bridge, bool, domain.Domain_Error) {
-	return patch_bridge(service, auth, bridge_id, label, true, "", false)
 }
 
 bridge_runtime_connect :: proc(service: ^Bridge_Service, token: string, hostname, os_name, arch, capabilities_json: string, version: string = "", commit_sha: string = "", build_timestamp: string = "") -> (domain.Bridge, bool, domain.Domain_Error) {
@@ -873,7 +856,9 @@ send_shell_resize :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context
 // same client session id must not collide on it; the relay allocates an opaque
 // wire id per session and that is what crosses this boundary.
 
-lsp_start_command_json :: proc(cmd_id, session_id, language, cmd, args, cwd, owner_user_id: string, root_markers: string = "", file_path: string = "") -> string {
+// sealed_op is the browser's vault seal over {cmd,args,cwd,file_path,root_markers};
+// the bridge runs only what it carries, so the cleartext fields are informational.
+lsp_start_command_json :: proc(cmd_id, session_id, language, cmd, args, cwd, owner_user_id: string, root_markers: string = "", file_path: string = "", sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"lsp_start\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
@@ -898,6 +883,13 @@ lsp_start_command_json :: proc(cmd_id, session_id, language, cmd, args, cwd, own
 	if strings.trim_space(file_path) != "" {
 		strings.write_string(&b, ",\"file_path\":\"")
 		contracts.write_json_string(&b, file_path)
+		strings.write_string(&b, "\"")
+	}
+	if sealed_op != "" {
+		strings.write_string(&b, ",\"")
+		strings.write_string(&b, contracts.SEALED_OP_FIELD)
+		strings.write_string(&b, "\":\"")
+		contracts.write_json_string(&b, sealed_op)
 		strings.write_string(&b, "\"")
 	}
 	strings.write_string(&b, "}")
@@ -956,6 +948,7 @@ send_lsp_start :: proc(
 	root_markers: string = "",
 	file_path: string = "",
 	sink_override: project_service.Bridge_Command_Sink = {},
+	sealed_op: string = "",
 ) -> (bool, domain.Domain_Error) {
 	if strings.trim_space(cmd) == "" {
 		return false, domain.domain_error(.Validation_Failed, "cmd is required")
@@ -966,7 +959,10 @@ send_lsp_start :: proc(
 	cmd_id := ""
 	if service.ids != nil do cmd_id = platform.generate_id(service.ids, "cmd_lsp_start_")
 
-	cmd_json := lsp_start_command_json(cmd_id, session_id, language, cmd, args, cwd, owner_user_id, root_markers, file_path)
+	if sealed_op != "" && !contracts.sealed_op_relayable(sealed_op) {
+		return false, domain.domain_error(.Validation_Failed, "sealed_op is malformed")
+	}
+	cmd_json := lsp_start_command_json(cmd_id, session_id, language, cmd, args, cwd, owner_user_id, root_markers, file_path, sealed_op)
 	defer delete(cmd_json)
 
 	sent, send_err := project_service.bridge_command_send_runtime(
@@ -1233,12 +1229,16 @@ log_bridge_uninstall :: proc(outcome, bridge_id, user_id, command_id, request_id
 	)
 }
 
-bridge_uninstall_command_json :: proc(cmd_id: string, purge: bool) -> string {
+bridge_uninstall_command_json :: proc(cmd_id: string, purge: bool, sealed_op: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"bridge_uninstall\",\"command_id\":\"")
 	contracts.write_json_string(&b, cmd_id)
 	strings.write_string(&b, "\",\"mode\":\"")
 	strings.write_string(&b, "purge" if purge else "keep_data")
+	if sealed_op != "" {
+		strings.write_string(&b, "\",\"sealed_op\":\"")
+		contracts.write_json_string(&b, sealed_op)
+	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b)
 }
@@ -1257,6 +1257,7 @@ send_bridge_uninstall :: proc(
 	purge: bool = true,
 	live: bool = true,
 	sink_override: project_service.Bridge_Command_Sink = {},
+	sealed_op: string = "",
 ) -> (
 	string,
 	bool,
@@ -1267,6 +1268,9 @@ send_bridge_uninstall :: proc(
 	}
 	if !contracts.is_user_auth(auth) {
 		return "", false, domain.domain_error(.Forbidden, "user authentication required to uninstall a bridge")
+	}
+	if !contracts.sealed_op_relayable(sealed_op) {
+		return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
 	}
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return "", false, err
@@ -1285,7 +1289,7 @@ send_bridge_uninstall :: proc(
 	}
 	// generate_id is temp-allocated; the caller owns (and deletes) the result.
 	cmd_id := strings.clone(platform.generate_id(service.ids, "cmd_uninst_") if service.ids != nil else "cmd_uninst_default")
-	cmd_json := bridge_uninstall_command_json(cmd_id, purge)
+	cmd_json := bridge_uninstall_command_json(cmd_id, purge, sealed_op)
 	defer delete(cmd_json)
 	sent, send_err := project_service.bridge_command_send_runtime(
 		sink,

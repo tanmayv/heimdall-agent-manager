@@ -237,6 +237,16 @@ browser_proxy_host_allowed :: proc(host: string) -> bool {
 	return name == "127.0.0.1" || strings.equal_fold(name, "localhost")
 }
 
+// CDP clients (Playwright, Puppeteer, the desktop relay) send no Origin. A browser
+// always does, so a web page that reaches the loopback port (its fetch, form post
+// or WebSocket) is refused unless it is the proxy's own origin, as Chromium refuses
+// foreign origins without --remote-allow-origins.
+browser_proxy_origin_allowed :: proc(origin: string, count: int, host: string) -> bool {
+	if count == 0 do return true
+	if count != 1 do return false
+	return strings.equal_fold(origin, strings.concatenate({"http://", host}, context.temp_allocator))
+}
+
 @(private = "file")
 browser_proxy_digits :: proc(s: string) -> bool {
 	if len(s) == 0 || len(s) > 5 do return false
@@ -257,6 +267,8 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 		return
 	}
 	host_seen, host_ok := false, false
+	host_value, origin_value := "", ""
+	origin_count := 0
 	upgrade_ws := false
 	kept := make([dynamic]string, context.temp_allocator)
 	for line in lines[1:] {
@@ -268,6 +280,10 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 		case strings.equal_fold(name, "Host"):
 			if host_seen { req.status = 400; return }
 			host_seen, host_ok = true, browser_proxy_host_allowed(value)
+			host_value = value
+		case strings.equal_fold(name, "Origin"):
+			origin_value = value
+			origin_count += 1
 		case strings.equal_fold(name, "Upgrade"):
 			upgrade_ws = strings.equal_fold(value, "websocket")
 		case strings.equal_fold(name, "Sec-WebSocket-Extensions"):
@@ -276,6 +292,7 @@ browser_proxy_rewrite_request :: proc(head: string, allocator := context.temp_al
 		append(&kept, line)
 	}
 	if !host_ok { req.status = 403; return }
+	if !browser_proxy_origin_allowed(origin_value, origin_count, host_value) { req.status = 403; return }
 	req.upgrade = upgrade_ws
 	if !upgrade_ws {
 		// Close after one exchange; drop the client's connection preferences.

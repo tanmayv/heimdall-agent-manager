@@ -77,7 +77,12 @@ startup_activation_is_catalog_driven :: proc(t: ^testing.T) {
 	err := json.unmarshal_string(`{"provider":"future-provider","base_args":["--load","/repo/extensions/native"],"starter_prompt":"First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.","extension":{"load_args":["--load"],"load_path_suffix":"extensions/native"}}`, &provider)
 	testing.expect(t, err == nil)
 	profile := bridge_provider_profile_from_catalog(provider)
-	testing.expect(t, bridge_provider_extension_expected(profile, "absent"), "explicit catalog loader predicts extension")
+	// Launch args never come from the catalog: only a compiled recipe (or the
+	// user's sealed profile args) can carry the loader.
+	testing.expect_value(t, len(profile.base_args), 0)
+	testing.expect(t, !bridge_provider_extension_expected(profile, "absent"), "catalog base_args do not reach the launch")
+	profile.base_args = []string{"--load", "/repo/extensions/native"}
+	testing.expect(t, bridge_provider_extension_expected(profile, "absent"), "explicit loader in the launch args predicts extension")
 	profile.base_args = nil
 	testing.expect(t, bridge_provider_extension_expected(profile, "present"), "discovered present extension predicts startup")
 	for state in ([]string{"", "unknown", "absent", "disabled", "outdated", "error", "unsupported"}) {
@@ -122,7 +127,8 @@ startup_profile_reaches_pty_argv_and_launch_fence :: proc(t: ^testing.T) {
 	defer bridge_pty_host_untrack_instance_provider("startup_profile_spawn")
 	prompt := req.argv[len(req.argv) - 1]
 	// The seeded "Then read AGENTS.md" sentence is replaced by the lease/TASK.md instruction.
-	testing.expect(t, strings.contains(prompt, "lease next") && !strings.contains(prompt, "AGENTS.md") && strings.contains(prompt, "HEIMDALL_AGENT_TOKEN"), "startup/runtime text reaches PTY spawn")
+	testing.expect(t, strings.contains(prompt, "lease next") && !strings.contains(prompt, "AGENTS.md") && strings.contains(prompt, "HEIMDALL_AGENT_INSTANCE_ID"), "startup/runtime text reaches PTY spawn")
+	testing.expect_value(t, strings.contains(prompt, "agent-secret"), !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS)
 	testing.expect(t, !strings.contains(prompt, "start-success"), "expected extension omits startup instruction in actual argv")
 	key := bridge_local_hash_token("agent-secret")
 	saw_key, saw_original_env := false, false

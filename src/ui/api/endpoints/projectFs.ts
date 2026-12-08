@@ -21,6 +21,8 @@ import type { WireError } from '../wireError';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import { isVaultArmored, decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import { sealFsWriteContent } from '../../utils/vaultCrypto';
+import { sealBridgeOp } from '../sealedOp';
+import { openSealedReply } from '../../utils/sealedReply';
 
 // ---- Contract types (mirror the LOCKED contract exactly) --------------------
 
@@ -218,7 +220,7 @@ type FsScope = { projectId?: string; chainId?: string; directoryId?: string; age
 export async function resolveFsWriteRoot(scope: FsScope, bridgeId: string): Promise<string> {
   const qs = new URLSearchParams({ limit: '1' });
   if (bridgeId && !scope.agentInstanceId) qs.set('bridge_id', bridgeId);
-  const data = (await cookieJsonFetch(`${base(scope)}?${qs.toString()}`)) as Partial<FsListResult>;
+  const data = await openSealedReply<Partial<FsListResult>>(await cookieJsonFetch(`${base(scope)}?${qs.toString()}`));
   const root = typeof data?.root === 'string' ? data.root : '';
   if (!root) throw new Error('The bridge did not report the project root; the file was not sent');
   return root;
@@ -235,6 +237,17 @@ async function sealFsWrite(content: string, bridgeId: string, root: string, path
   if (!activeKey) throw new Error('Vault key unavailable: file content cannot be encrypted');
   if (!bridgeId) throw new Error('No bridge selected for this write');
   return sealFsWriteContent(content, bridgeId, root, path, activeKey);
+}
+
+/**
+ * Seal one fs mutation for `bridgeId` (src/bridge/sealed_op.odin): bound to the
+ * command type and the canonical root the bridge reports for `scope`, carrying the
+ * paths the bridge will act on. The bridge refuses an unsealed mutation and reads
+ * the paths only from the seal.
+ */
+export async function sealFsOp(scope: FsScope, bridgeId: string, kind: string, params: Record<string, unknown>, root?: string): Promise<string> {
+  if (!bridgeId) throw new Error('No bridge selected for this change');
+  return sealBridgeOp(bridgeId, kind, root ?? (await resolveFsWriteRoot(scope, bridgeId)), params);
 }
 
 export const projectFsApi = heimdallApi.injectEndpoints({
@@ -259,8 +272,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (cursor) qs.set('cursor', cursor);
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}${suffix}`);
-          return { data: data as FsListResult };
+          const data = await openSealedReply<FsListResult>(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}${suffix}`));
+          return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
@@ -313,7 +326,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', path }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`, 'POST', { path });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_create_file', { path });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`, 'POST', { path, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -329,7 +343,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', path }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/dir${bp ? `?${bp}` : ''}`, 'POST', { path });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_make_dir', { path });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/dir${bp ? `?${bp}` : ''}`, 'POST', { path, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -345,7 +360,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ projectId, chainId, directoryId, agentInstanceId, bridgeId = '', from, to }) => {
         try {
           const bp = bridgeParam(bridgeId);
-          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/move${bp ? `?${bp}` : ''}`, 'POST', { from, to });
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_move', { from, to });
+          const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}/move${bp ? `?${bp}` : ''}`, 'POST', { from, to, sealed_op });
           return { data: data as FsMutationResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -364,6 +380,8 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           const qs = new URLSearchParams({ path });
           if (recursive) qs.set('recursive', 'true');
           if (bridgeId && !agentInstanceId) qs.set('bridge_id', bridgeId);
+          // DELETE carries no body: the seal travels as a query parameter.
+          qs.set('sealed_op', await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_delete', { path, recursive }));
           const data = await cookieMutation(`${base({ projectId, chainId, directoryId, agentInstanceId })}?${qs.toString()}`, 'DELETE');
           return { data: data as FsMutationResult };
         } catch (error: any) {
@@ -384,10 +402,11 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           // (finding N4); without a key or a bridge id nothing is sent.
           const root = await resolveFsWriteRoot({ projectId, chainId, directoryId, agentInstanceId }, bridgeId);
           const outgoingContent = await sealFsWrite(content, bridgeId, root, path);
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_write_file', { path }, root);
           const data = await cookieMutation(
             `${base({ projectId, chainId, directoryId, agentInstanceId })}/file${bp ? `?${bp}` : ''}`,
             'PUT',
-            { path, content: outgoingContent, encoding },
+            { path, content: outgoingContent, encoding, sealed_op },
           );
           return { data: data as FsWriteResult };
         } catch (error: any) {
@@ -409,10 +428,11 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           const outgoingFiles = await Promise.all(
             (files || []).map(async (file) => ({ ...file, content: await sealFsWrite(file.content, bridgeId, root, file.path) })),
           );
+          const sealed_op = await sealFsOp({ projectId, chainId, directoryId, agentInstanceId }, bridgeId, 'fs_batch_write', { paths: (files || []).map((f) => f.path) }, root);
           const data = await cookieMutation(
             `${base({ projectId, chainId, directoryId, agentInstanceId })}/files${bp ? `?${bp}` : ''}`,
             'PUT',
-            { files: outgoingFiles },
+            { files: outgoingFiles, sealed_op },
           );
           return { data: data as FsBatchWriteResult };
         } catch (error: any) {
@@ -442,7 +462,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (query) qs.set('query', query);
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/quick-open${suffix}`)) as any;
+          const data = await openSealedReply(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/quick-open${suffix}`));
           const files = Array.isArray(data?.files) ? data.files : Array.isArray(data?.matches) ? data.matches : [];
           return { data: { ...data, files } as FsQuickOpenResult };
         } catch (error: any) {
@@ -465,7 +485,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (caseSensitive) qs.set('case_sensitive', 'true');
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/search${suffix}`)) as any;
+          const data = (await openSealedReply(await cookieJsonFetch(`${base({ projectId, chainId, directoryId, agentInstanceId })}/search${suffix}`))) as any;
           const rawMatches = Array.isArray(data?.matches) ? data.matches : [];
           const state: any = api?.getState?.();
           const activeKey = getActiveVaultKey();
@@ -494,7 +514,7 @@ export const projectFsApi = heimdallApi.injectEndpoints({
           if (caseSensitive) qs.set('case_sensitive', 'true');
           if (limit != null) qs.set('limit', String(limit));
           const suffix = qs.toString() ? `?${qs.toString()}` : '';
-          const data = (await cookieJsonFetch(`/agent-instances/${encodeURIComponent(agentInstanceId)}/fs/search${suffix}`)) as any;
+          const data = (await openSealedReply(await cookieJsonFetch(`/agent-instances/${encodeURIComponent(agentInstanceId)}/fs/search${suffix}`))) as any;
           const rawMatches = Array.isArray(data?.matches) ? data.matches : [];
           const state: any = api?.getState?.();
           const activeKey = getActiveVaultKey();
@@ -635,7 +655,13 @@ export async function orchestrateMultiScopeSearch(
       qs.set('limit', String(limitPerScope));
 
       const endpoint = `${base(scope.scopeArgs)}/search?${qs.toString()}`;
-      const data = (await cookieJsonFetch(endpoint)) as FsSearchResult;
+      // fs_grep replies arrive as one sealed envelope, and each matched line keeps
+      // its own seal inside it (src/bridge/fs_management.odin).
+      const data = (await openSealedReply(await cookieJsonFetch(endpoint))) as FsSearchResult;
+      const activeKey = getActiveVaultKey();
+      if (data?.ok && Array.isArray(data.matches) && activeKey) {
+        data.matches = await decryptSearchMatches(data.matches, activeKey);
+      }
 
       if (!data || !data.ok) {
         if (data?.error?.message) {

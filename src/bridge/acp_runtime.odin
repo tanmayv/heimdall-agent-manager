@@ -696,7 +696,10 @@ acp_descriptor_child_env :: proc(env: []string, d: contracts.ACP_Provider_Descri
 
 acp_runtime_build_spawn :: proc(r: ^ACP_Runtime, endpoint, token: string, pp: ^Provider_Profile) -> (Pty_Host_Spawn_Request, bool) {
     context.allocator = context.temp_allocator
-    env, ok := acp_profile_child_env(pp); if !ok do return {}, false
+    inherited, ok := acp_profile_child_env(pp); if !ok do return {}, false
+    // The inherited environment is sent whole, so drop this bridge's own secrets
+    // and [bridge].agent_env_deny before the launch's own variables are added.
+    env := bridge_agent_env_strip(inherited, bridge_config.agent_env_deny, profile_env_plan(pp).set[:])
     // Use the same authoritative profile and desktop context as the TUI path.
     bootstrap := bridge_prespawn_env(r.run_dir, endpoint, token, r.instance)
     defer { for e in bootstrap do delete(e); delete(bootstrap) }
@@ -708,6 +711,12 @@ acp_runtime_build_spawn :: proc(r: ^ACP_Runtime, endpoint, token: string, pp: ^P
     append(&plan.set, [2]string{"HEIMDALL_STARTUP_KEY", r.rec.token_hash}, [2]string{"HEIMDALL_RUNTIME_TRANSPORT", "acp"})
     full := profile_apply_env_plan(env, plan)
     pairs := bridge_pty_host_env_pairs(full)
+    // ham-pty-host also starts from its own inherited environment.
+    if removals := bridge_agent_env_removals(bridge_agent_env_inherited(), pairs, bridge_config.agent_env_deny); removals != nil {
+        all := make([dynamic][2]string, 0, len(pairs) + len(removals))
+        append(&all, ..pairs); append(&all, ..removals)
+        pairs = all[:]
+    }
     root := acp_adapter_root(pp.provider)
     meta, _ := json.marshal(struct{effective_transport, launch_epoch, state_path: string}{"acp", r.epoch, r.state_path})
     d, known := contracts.acp_provider_descriptor(pp.provider)

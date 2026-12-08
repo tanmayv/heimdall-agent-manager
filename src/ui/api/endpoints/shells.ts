@@ -1,9 +1,10 @@
 import { heimdallApi } from '../heimdallApi';
 import { ApiError, cookieJsonFetch, cookieJsonFetchEnvelope, cookieMutation, customQueryError } from '../cookieFetch';
 import { announcePaneVaultLocked } from '../../utils/vaultLockedError';
-import { encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
+import { encryptVaultCommand, getActiveVaultKey } from '../../utils/vaultContent';
 import { encryptShellStreamPayload } from '../../components/shells/useShellStream';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
+import { fetchBridgeBootId, randomHex, sealBridgeOp } from '../sealedOp';
 
 // Hub shell sessions are user terminals (`shell`) and dev previews (`server`).
 // Agent runs (`ham-ctl shell run`) are Bridge-owned agent_run records with no Hub
@@ -303,20 +304,8 @@ export function setShellSpecClock(now?: () => number): void {
   specClock = now ?? (() => Date.now());
 }
 
-export function randomHex(bytes: number): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-/**
- * The bridge's current unseal boot id (relayed by the hub from its hello). A shell
- * enc_spec is bound to it, so the request is refused when it is unknown.
- */
-export async function fetchBridgeBootId(bridgeId: string): Promise<string> {
-  const rec: any = await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/public-key`);
-  const bootId = String(rec?.unseal_boot_id || '');
-  if (!/^[0-9a-f]{1,64}$/.test(bootId)) throw new Error(`Bridge ${bridgeId} has not announced a boot id; it must be online to take a sealed command`);
-  return bootId;
-}
+// Moved to ../sealedOp (shared by every sealed bridge command); re-exported for callers.
+export { fetchBridgeBootId, randomHex } from '../sealedOp';
 
 export const shellsApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
@@ -396,7 +385,7 @@ export const shellsApi = heimdallApi.injectEndpoints({
             kind,
             boot_id: bootId,
           };
-          const enc_spec = await encryptVaultText(JSON.stringify(spec), activeKey);
+          const enc_spec = await encryptVaultCommand(JSON.stringify(spec), activeKey);
           // cmd and cwd travel ONLY inside the sealed spec: the bridge reads them from
           // there and the hub never needs (or stores) them in clear.
           const { cmd: _cmd, cwd: _cwd, ...clearFields } = body;
@@ -465,13 +454,20 @@ export const shellsApi = heimdallApi.injectEndpoints({
     // XM-9: declare (or clear, with server_port 0) the port of a session that is
     // already running. Invalidates the same tags restartShell does, because the
     // reachability of the row changes with it and both views read server_port.
-    setShellPort: build.mutation<ShellSession, { sessionId: string; server_port: number }>({
-      queryFn: async ({ sessionId, server_port }) => {
+    // The bridge takes the port only from a seal made on this device (F1).
+    setShellPort: build.mutation<ShellSession, { sessionId: string; server_port: number; bridgeId?: string }>({
+      queryFn: async ({ sessionId, server_port, bridgeId }) => {
         try {
+          let bridge = bridgeId || '';
+          if (!bridge) {
+            const shown: any = await cookieJsonFetch(`/shells/${encodeURIComponent(sessionId)}`);
+            bridge = String((shown?.session ?? shown)?.bridge_id || '');
+          }
+          const sealed_op = await sealBridgeOp(bridge, 'shell_set_port', sessionId, { server_port });
           const data = await cookieMutation(
             `/shells/${encodeURIComponent(sessionId)}/port`,
             'POST',
-            { server_port },
+            { server_port, sealed_op },
           );
           const session: ShellSession = data?.session ?? data;
           return { data: session };

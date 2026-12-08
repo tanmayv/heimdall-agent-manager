@@ -518,17 +518,20 @@ transactional SQLite outbox buffers events. `/health` reports, for example:
 Restore NATS connectivity and the relay drains the backlog in order. Monitor the
 event health and backlog; restarting the hub is not required for recovery.
 
-### 1.6a Preview origin (recommended when previews are enabled)
+### 1.6a Preview origin (required for previews)
 
 Shell-session previews (`ham-ctl shell serve --port N`) run code from your projects in the
-browser. Served from the hub's own origin, that code has your full hub privileges. Serve previews
-from a **separate origin** instead:
+browser. Served from the hub's own origin, that code has your full hub privileges, so the hub
+serves previews only from a **separate origin**:
 
 ```bash
 ham-hub ... \
   --ui-origin      https://hub.example.com \
-  --preview-origin https://hub-preview.example.com   # empty = previews stay on the hub origin
+  --preview-origin https://hub-preview.example.com   # empty = previews are disabled
 ```
+
+Without `--preview-origin` previews are off: sessions report an empty `preview_url`, the preview
+sidebar says so, and `/api/v1/preview/` answers 404.
 
 The hub then returns every preview link as `preview_url = <preview-origin>/p/<session-id>/`, and
 **any request for that host is answered only by the preview relay**. Hub APIs, UI and assets are
@@ -551,10 +554,11 @@ SPA fallback would swallow `/p/…`. As defense in depth, proxy only `/p/` and r
    is what stops previewed code from acting through your browser session. Keep `--ui-origin` set
    correctly.
 
-**Legacy same-origin route.** Once `--preview-origin` is set, the old `/api/v1/preview/<session-id>/`
-route on the hub origin answers **404** (code served from it could call every hub API as the viewer).
-`--preview-legacy-path true` reopens it for old links; the hub then logs a `WARNING:` line at startup,
-as it does when `--preview-origin` is unset. Prefer migrating links to `preview_url` over the opt-in.
+**Legacy same-origin route.** The old `/api/v1/preview/<session-id>/` route on the hub origin
+answers **404** by default, with or without `--preview-origin` (code served from it could call every
+hub API as the viewer). `--preview-legacy-path true` reopens it, for old links or a local dev hub
+without a preview host (`scripts/dev-stack.sh` does this); the hub then logs a `WARNING:` line at
+startup. Do not use the opt-in on a shared hub.
 
 **What reaches the previewed app.** On both routes the hub strips its own cookies
 (`__Host-heimdall_*`) and any `authentik_*` cookies. Only the preview origin additionally forwards
@@ -867,18 +871,18 @@ curl -s http://127.0.0.1:9464/metrics | head
   counters) carry `bridge_id` at most; the owner appears only on
   `heimdall_bridge_info`, which disappears when the bridge disconnects. Join:
   `heimdall_shell_sessions * on(bridge_id) group_left(owner) heimdall_bridge_info`.
-- **Bridge host resources** (`heimdall_bridge_process_resident_bytes`,
-  `..._cpu_seconds_total`, `heimdall_bridge_host_memory_bytes`,
-  `heimdall_bridge_host_load1`, `heimdall_bridge_disk_free_bytes`,
-  `heimdall_instance_resident_bytes{provider}`, `heimdall_instance_cpu_seconds_total{provider}`)
-  ride on the bridge's existing 45 s heartbeat as a `stats` object — one `ps -A`
-  per heartbeat on the bridge host, no inbound connection. The hub size-caps,
-  clamps and rate-limits (5 s) what it accepts and maps providers onto its
-  catalog (`claude|codex|copilot|antigravity|gemini|other`).
-  **`telemetry_enabled` now governs both** the local Telegraf exporter and
-  these heartbeat stats: `disabled` turns them off (the hub says so in
-  `bridge_ready` and on `set_telemetry`), `inherit`/`enabled` keep them on.
-  Bridges older than this release simply send no `stats`.
+- **Bridge host resources** arrive only in the 30-minute `bridge_telemetry_v1`
+  rollups (the heartbeat carries none) and are exported as
+  `heimdall_bridge_telemetry_*` (latest window per bridge, see
+  [`tools/telemetry/hub/README.md`](tools/telemetry/hub/README.md)). The older
+  per-heartbeat gauges (`heimdall_bridge_process_resident_bytes`,
+  `heimdall_bridge_host_load1`, `heimdall_instance_resident_bytes{provider}`, …)
+  are only fed by bridges from before the rollups.
+  **The account's Bridge telemetry switch** (Settings → Telemetry, one switch for
+  every bridge of the account, off by default) governs the rollups, the error
+  events in 1.9, the diagnostics frame and the bridge's local Telegraf exporter.
+  The hub sends it in `bridge_ready` and on `set_telemetry`. What each of them
+  contains: [`docs/telemetry.md`](docs/telemetry.md).
 
 **Full stack on the NixOS hub host** (Prometheus 15 d / 8 GB, node_exporter,
 blackbox probe of your public URL, Grafana behind Authentik OIDC for the
@@ -920,9 +924,11 @@ output — so there is nothing to scrub; the hub renders the human sentence from
 `code` + fields. The bridge keeps a 256-entry ring, dedups identical events into
 a `count`, and flushes ≤ 10 entries / ≤ 4 KiB per frame after each
 `bridge_ready` (so the reason for the *previous* disconnect arrives on
-reconnect). Shipping follows the same switch as the heartbeat stats
-(`telemetry_enabled = disabled` turns it off on both ends; the local stderr line
-is always printed).
+reconnect). The account's Bridge telemetry switch (off by default) gates it
+on both ends: while it is off the bridge queues and sends no events and the hub
+drops any it receives; the local stderr line is always printed. Turning the
+switch off does not delete events already stored; they expire after 7 days or
+can be deleted with the `DELETE` below.
 
 On the hub, every event is:
 
@@ -1579,7 +1585,8 @@ Every update, hub-initiated or local, runs the **new** release's `ham-bridge upd
 There is no separate update script: setup's transaction is the update.
 
 - **From the hub** (Settings → Bridges → Update). The bridge downloads the release
-  bundle for its target, checks its SHA-256, extracts it into `DATA_DIR/updates/stage`,
+  bundle for its target and the release's signed manifest, verifies them (see
+  *Signed releases* below), extracts the bundle into `DATA_DIR/updates/stage`,
   checks that the staged `ham-bridge --version` runs, stops its PTY host (and the agents
   it hosts), then runs the staged `ham-bridge update --bundle <stage> --service <name>
   --detach`. The PTY host is found through its socket's peer process, and only a
@@ -1605,8 +1612,29 @@ There is no separate update script: setup's transaction is the update.
   ```
 
   `--version` resolves the GitHub release, downloads the bundle for this OS/arch and
-  verifies it against the release's `SHA256SUMS`. An unknown or unverifiable release is
-  refused, and nothing changes.
+  verifies it against the release's signed manifest (see *Signed releases* below). An
+  unknown or unverifiable release is refused, and nothing changes.
+- **Signed releases.** Both update paths install a bundle only when the release's
+  `heimdall-release-manifest.json` and its `heimdall-release-manifest.json.minisig`
+  verify with a release key built into the bridge
+  ([docs/release-signing.md](docs/release-signing.md)). The manifest must name the
+  requested release, and the bundle must be the file it lists for this target
+  (`heimdall-local-<target>-<tag>`, the exact size and SHA-256). The download URL and
+  digest the Hub sends are hints only: the bridge fetches the manifest and its
+  signature from the **same directory** as the bundle URL, and the Hub's digest must
+  equal the signed one. The bridge fetches only `http(s)` URLs and Hub `/api/` paths,
+  and refuses local paths, `file://` URLs and an update without a digest. Releases
+  v0.5.74 and older have no manifest, so they cannot be installed through the Hub or
+  `--version`; use the installer for those.
+- **Mirrors and the offline fallback.** A mirror used through
+  `HEIMDALL_UPDATE_MANIFEST_PATH` (`tarball_url`) or an operator override must serve,
+  next to each bundle, that release's `heimdall-release-manifest.json` and
+  `heimdall-release-manifest.json.minisig` exactly as published (do not edit or
+  re-sign them), and must keep the bundle's published file name. A mirror that serves
+  only the bundle fails with "cannot download the signed release manifest", and
+  nothing changes on the bridge. `sha256` in the fallback manifest is the bundle's
+  digest (as listed in the release's `SHA256SUMS` and signed manifest); a value that
+  differs from the signed digest is refused.
 - **What the update does.** The new binary runs `setup` for the profile: it stages the
   binaries, keeps `bin.bak`, re-renders the service (systemd user unit, LaunchAgent,
   Scheduled Task or Termux runit), refreshes provider extensions, restarts the service,
@@ -1774,8 +1802,10 @@ cannot restart.
 - **Hub catalog.** The Hub selects a promoted release with a verified `termux-arm64`
   bundle. For the offline fallback manifest at `HEIMDALL_UPDATE_MANIFEST_PATH`, add
   a `termux-arm64` entry under `targets` that
-  points to `heimdall-local-termux-arm64-<tag>.tar.gz` and gives its `SHA256SUMS`
-  digest:
+  points to `heimdall-local-termux-arm64-<tag>.tar.gz` and gives its SHA-256 digest.
+  Host the release's signed manifest and `.minisig` next to it (see
+  [2.11](#211-bridge-self-update), *Mirrors and the offline fallback*); the release's
+  signed manifest must list a `termux-arm64` bundle, or the bridge refuses it:
 
   ```json
   {"version": "0.3.30", "targets": {
@@ -1799,7 +1829,7 @@ cannot restart.
   `sv down` / `sv up "$PREFIX/var/service/<service>"` and never calls `systemctl`.
   On a failed health check it rolls back and runs `sv up` again.
 - **`ham-bridge update --version`.** Resolves the `termux-arm64` asset of the release
-  and refuses a release that has none, or whose `SHA256SUMS` does not list it.
+  and refuses a release that has none, or whose signed manifest does not list it.
 
 ## Provider accounts and local isolation
 

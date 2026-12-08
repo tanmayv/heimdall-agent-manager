@@ -1,5 +1,6 @@
 package main
 
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -156,7 +157,16 @@ bridge_permission_request_reply_roundtrip_via_handler :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, registered)
 
-	reply_params := "{\"request_id\":\"rq_integ_roundtrip\",\"decision\":\"allow\",\"reason\":\"approved in test\"}"
+	// The local path is the agent's own: it cannot approve its own request, and a
+	// refused allow leaves the request pending for the user.
+	for approve in ([]string{"allow", "APPROVE", "yes", "ask"}) {
+		allow_params := fmt.tprintf("{{\"request_id\":\"rq_integ_roundtrip\",\"decision\":\"%s\"}}", approve)
+		allow_resp := bridge_local_handle_agent_method("id-allow", "agent.permission.reply", allow_params, rec)
+		testing.expectf(t, strings.contains(allow_resp, "forbidden") && !strings.contains(allow_resp, "\"accepted\":true"), "local %s refused: %s", approve, allow_resp)
+	}
+	testing.expect(t, bridge_permission_test_is_pending("inst_integ", "rq_integ_roundtrip"), "still pending after refused approvals")
+
+	reply_params := "{\"request_id\":\"rq_integ_roundtrip\",\"decision\":\"deny\",\"reason\":\"refused in test\"}"
 	reply_resp := bridge_local_handle_agent_method("id-reply", "agent.permission.reply", reply_params, rec)
 	testing.expect(t, strings.contains(reply_resp, "\"accepted\":true"))
 
@@ -170,8 +180,8 @@ bridge_permission_request_reply_roundtrip_via_handler :: proc(t: ^testing.T) {
 		time.sleep(5 * time.Millisecond)
 	}
 	testing.expect(t, got)
-	testing.expect(t, strings.contains(response, "\"decision\":\"allow\""))
-	testing.expect(t, strings.contains(response, "\"reason\":\"approved in test\""))
+	testing.expect(t, strings.contains(response, "\"decision\":\"deny\""))
+	testing.expect(t, strings.contains(response, "\"reason\":\"refused in test\""))
 	testing.expect(t, strings.contains(response, "\"request_id\":\"rq_integ_roundtrip\""))
 
 	thread.join(worker_thread)
@@ -186,6 +196,6 @@ bridge_permission_reply_unknown_request_not_accepted :: proc(t: ^testing.T) {
 	defer bridge_permission_test_reset("inst_integ2")
 
 	rec := Bridge_Local_Agent_Token_Record{agent_instance_id = "inst_integ2", role = .Agent}
-	resp := bridge_local_handle_agent_method("id-x", "agent.permission.reply", "{\"request_id\":\"nope\",\"decision\":\"allow\"}", rec)
+	resp := bridge_local_handle_agent_method("id-x", "agent.permission.reply", "{\"request_id\":\"nope\",\"decision\":\"deny\"}", rec)
 	testing.expect(t, strings.contains(resp, "\"accepted\":false"))
 }

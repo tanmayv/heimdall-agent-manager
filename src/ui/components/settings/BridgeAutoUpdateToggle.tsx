@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { cookieJsonFetch, cookieMutation } from '../../api/cookieFetch';
+import { sealBridgeOp } from '../../api/sealedOp';
 import { Text, Toggle } from '@ui';
 
 export default function BridgeAutoUpdateToggle({ bridgeId, online }: { bridgeId: string; online: boolean }) {
@@ -24,7 +25,9 @@ export default function BridgeAutoUpdateToggle({ bridgeId, online }: { bridgeId:
     setSaving(true);
     setError('');
     try {
-      const reply: any = await cookieMutation(path, 'PUT', { enabled: value });
+      // The bridge applies the setting from this device's seal only.
+      const sealed_op = await sealBridgeOp(bridgeId, 'auto_update_config', bridgeId, { enabled: value });
+      const reply: any = await cookieMutation(path, 'PUT', { enabled: value, sealed_op });
       const data = reply?.data ?? reply;
       if (typeof data?.enabled !== 'boolean') throw new Error('Bridge did not confirm the setting');
       setEnabled(data.enabled);

@@ -3,6 +3,7 @@ package vault
 import "core:crypto"
 import "core:crypto/sha2"
 import "core:encoding/endian"
+import "core:mem"
 
 // HKR2 keyring (docs/plans/passwordless-vault.md §1):
 //   "HKR2" | u16be uid_len | user_id | vault_id[8] | u32be current_epoch | u16be count |
@@ -69,6 +70,46 @@ Vault_Keyring :: struct {
 	current_epoch: u32,
 	entries:       [KEYRING_MAX_EPOCHS]Keyring_Entry,
 	count:         int,
+	// oracle is set only on a delegated keyring (keyring_from_oracle): it holds the
+	// public metadata above, no entries and no key bytes, and every operation that
+	// needs a key goes to the oracle (ham-ctl asks its local bridge). nil otherwise.
+	oracle:        ^Keyring_Oracle,
+}
+
+// Keyring_Oracle performs key operations for a delegated keyring. seal and open use
+// the ordinary content envelope; call runs a named higher-level operation (packages
+// that derive keys of their own, such as channelvault and topicvault) with JSON
+// params and returns its JSON result. Results are allocated with allocator.
+Keyring_Oracle :: struct {
+	seal: proc(plaintext: []byte, allocator: mem.Allocator) -> (token: string, ok: bool),
+	open: proc(token: string, allocator: mem.Allocator) -> (plaintext: string, result: Open_Result),
+	call: proc(op: string, params: string, allocator: mem.Allocator) -> (result: string, ok: bool),
+}
+
+// Named oracle operations (Keyring_Oracle.call). Each is a fixed, structured
+// operation the key holder performs itself; none returns key material.
+ORACLE_OP_CHANNEL_SEAL_AUTHORED :: "channel_seal_authored"
+ORACLE_OP_CHANNEL_SIGN_QUESTION :: "channel_sign_question"
+ORACLE_OP_TOPIC_KEY_TAG         :: "topic_key_tag"
+
+// keyring_is_delegated reports whether kr carries no keys and delegates to an oracle.
+keyring_is_delegated :: proc(kr: ^Vault_Keyring) -> bool {
+	return kr != nil && kr.oracle != nil
+}
+
+// keyring_from_oracle builds a delegated keyring: public metadata plus the oracle
+// that holds the keys. It never contains key material.
+keyring_from_oracle :: proc(user_id: string, vault_id: Vault_Id, current_epoch: u32, oracle: ^Keyring_Oracle) -> (kr: Vault_Keyring, ok: bool) {
+	defer if !ok do keyring_wipe(&kr)
+	if oracle == nil || oracle.seal == nil || oracle.open == nil || oracle.call == nil do return
+	if len(user_id) < 1 || len(user_id) > KEYRING_MAX_USER_ID do return
+	copy(kr.user_id_buf[:], user_id)
+	kr.user_id_len = len(user_id)
+	kr.vault_id = vault_id
+	kr.current_epoch = current_epoch
+	kr.oracle = oracle
+	ok = keyring_validate(&kr)
+	return
 }
 
 // valid_id_value is the statement value grammar [A-Za-z0-9_.:-]; user ids must satisfy
@@ -100,6 +141,10 @@ keyring_validate :: proc(kr: ^Vault_Keyring) -> bool {
 	if kr.user_id_len < 1 || kr.user_id_len > KEYRING_MAX_USER_ID do return false
 	if !valid_id_value(keyring_user_id(kr)) do return false
 	if kr.vault_id == (Vault_Id{}) do return false
+	if kr.oracle != nil {
+		// Delegated: metadata only. Any entry here would be key material it must not hold.
+		return kr.count == 0 && kr.current_epoch >= 1
+	}
 	if kr.count < 1 || kr.count > KEYRING_MAX_EPOCHS do return false
 	prev: u32 = 0
 	for i in 0 ..< kr.count {
@@ -149,7 +194,7 @@ keyring_parse :: proc(data: []byte, expected_user_id: string = "") -> (kr: Vault
 // keyring_serialize writes HKR2 bytes into dst (at least KEYRING_MAX_BYTES long) and
 // returns the used prefix. It refuses a keyring that does not validate.
 keyring_serialize_into :: proc(kr: ^Vault_Keyring, dst: []byte) -> (out: []byte, ok: bool) {
-	if !keyring_validate(kr) do return nil, false
+	if !keyring_validate(kr) || keyring_is_delegated(kr) do return nil, false
 	need := 4 + 2 + kr.user_id_len + VAULT_ID_BYTES + 4 + 2 + kr.count * KEYRING_ENTRY_BYTES
 	if len(dst) < need do return nil, false
 	copy(dst[:4], KEYRING_MAGIC)

@@ -59,14 +59,18 @@ their events ([extension_ingest.odin](../src/bridge/extension_ingest.odin),
 
 ### Shipped prompts and skills
 
-[src/prompts](../src/prompts) holds the text the hub injects into every agent run:
+[src/prompts](../src/prompts) holds the scaffolding every agent run receives:
 `bootstrap_agents.md` and `bootstrap_profile_guidance.md` (the generated `AGENTS.md`/`CLAUDE.md` an
 agent sees), `skills/<name>/` (the canonical skills: `ham-ctl-reference`, `worker-task-management`,
 `coordinator-task-management`, `heimdall-ctl-communication`, `memory-management-workflow`,
 `search-command`, `heimdall-preview-setup`, `artifact-authoring`) and `workflows/*.json`
-(built-in workflow definitions). At hub build time `tools/gen_static_skills` compiles the skills into
-[static_skills_gen.odin](../src/hub/service/agent/static_skills_gen.odin) (flake.nix runs
-`odin run tools/gen_static_skills -collection:odin_test=src -- src/prompts/skills src/hub/service/agent/static_skills_gen.odin`).
+(built-in workflow definitions). At hub and bridge build time `tools/gen_static_skills` compiles the skills into
+[agent_scaffold_skills_gen.odin](../src/contracts/agent_scaffold_skills_gen.odin) (flake.nix runs
+`odin run tools/gen_static_skills -collection:odin_test=src -- src/prompts/skills src/contracts/agent_scaffold_skills_gen.odin`).
+The AGENTS.md templates, built-in role templates (`src/templates`), skills and TASK.md Protocol Rules are
+compiled into both binaries through [agent_scaffold.odin](../src/contracts/agent_scaffold.odin): the bridge
+renders an agent's scaffolding from its own copies and ignores the Hub's, so a Hub cannot rewrite agent
+instructions (F11). A Hub test keeps the Hub's manifest and task packs equal to these copies.
 
 ### Who talks to whom
 
@@ -317,7 +321,11 @@ The bridge is a flat Odin package (`package main`, [src/bridge](../src/bridge));
    Bridge-initiated notice, pipeline and bot wakes first POST to
    `/api/v1/bridge/agent-instances/<id>/start-begin` with a stable reference,
    then pass the returned launch object to the same launcher. The launcher issues
-   an agent token, ensures the local endpoint, and clean-slates the run dir.
+   a per-launch local record (agent token), ensures the local endpoint, and clean-slates the run dir.
+   On Linux and macOS the token never leaves the bridge: callers of the local endpoint are
+   identified from the calling process (unix-socket peer pid walked up its parent chain to the
+   launch root recorded at spawn; [caller_identity.odin](../src/bridge/caller_identity.odin)).
+   Windows still hands the agent its per-launch token.
 3. Bootstrap files come from the hub: `bridge_bootstrap_fetch_and_materialize` ([bootstrap_service.odin](../src/bridge/bootstrap_service.odin))
    and `bridge_prespawn_materialize` ([bootstrap_prespawn.odin](../src/bridge/bootstrap_prespawn.odin)) fetch the manifest
    (hub handlers `bridge_instance_bootstrap_handler` / `bridge_agent_manifest_handler`, which honour `If-None-Match`)

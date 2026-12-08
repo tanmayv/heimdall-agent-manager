@@ -10,8 +10,8 @@ import "core:testing"
 import "core:sys/posix"
 
 // BR-1 unit tests: the bridge-side clean-slate + HEIMDALL_* env map that runs
-// pre-spawn. The hub-backed assembly (bridge_bootstrap_fetch_and_materialize) is
-// covered through the launch path; here we lock in the clean-slate guarantee and
+// pre-spawn. The assembly (bridge_bootstrap_materialize_run_dir) is covered
+// through the launch path; here we lock in the clean-slate guarantee and
 // the env shape, which are the parts that carry the WRP-1 semantics forward.
 
 // bridge_prespawn_test_tmp returns a unique tmp run_dir path for a test.
@@ -123,7 +123,9 @@ bridge_prespawn_env_has_all_heimdall_vars :: proc(t: ^testing.T) {
 	for e in env do if strings.has_prefix(e, fmt.tprintf("%s=", BRIDGE_BROWSER_CDP_PORT_ENV)) do cdp += 1
 	testing.expect_value(t, cdp, 1)
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_BRIDGE_ENDPOINT=unix:/tmp/bridge.sock"), "endpoint entry")
-	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_TOKEN=hlat_tok_1"), "token entry")
+	// The token reaches the env only where the bridge cannot identify the process;
+	// elsewhere the name is set empty so no inherited value leaks through.
+	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_TOKEN=" if agent_runtime.CALLER_IDENTIFIED_BY_PROCESS else "HEIMDALL_AGENT_TOKEN=hlat_tok_1"), "token entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_INSTANCE_ID=inst_abc"), "instance entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_CTL_BIN=/tmp/run/inst_abc/bin/ham-ctl"), "ctl bin entry")
 }
@@ -156,7 +158,9 @@ bridge_prespawn_env_omits_vault_key :: proc(t: ^testing.T) {
 	defer { for e in env do delete(e); delete(env) }
 
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_BRIDGE_ENDPOINT=unix:/tmp/bridge.sock"), "endpoint entry")
-	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_TOKEN=hlat_tok_1"), "token entry")
+	// The token reaches the env only where the bridge cannot identify the process;
+	// elsewhere the name is set empty so no inherited value leaks through.
+	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_TOKEN=" if agent_runtime.CALLER_IDENTIFIED_BY_PROCESS else "HEIMDALL_AGENT_TOKEN=hlat_tok_1"), "token entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_AGENT_INSTANCE_ID=inst_abc"), "instance entry")
 	testing.expect(t, bridge_prespawn_test_env_has(env, "HEIMDALL_CTL_BIN=/tmp/run/inst_abc/bin/ham-ctl"), "ctl bin entry")
 
@@ -228,7 +232,7 @@ bridge_bootstrap_shim_omits_vault_key :: proc(t: ^testing.T) {
 	// The three the shim legitimately carries must all still be there, so this test
 	// fails loudly if the removal took anything else with it.
 	testing.expect(t, strings.contains(script, "HEIMDALL_BRIDGE_ENDPOINT="), "shim keeps the endpoint")
-	testing.expect(t, strings.contains(script, "HEIMDALL_AGENT_TOKEN="), "shim keeps the agent token")
+	testing.expect_value(t, strings.contains(script, "HEIMDALL_AGENT_TOKEN="), !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS) // shim: token only without process identity
 	testing.expect(t, strings.contains(script, "HEIMDALL_AGENT_INSTANCE_ID="), "shim keeps the instance id")
 }
 
@@ -292,7 +296,7 @@ bridge_bootstrap_written_wrapper_omits_vault_key :: proc(t: ^testing.T) {
 		"the written ham-ctl wrapper must not bake the vault key",
 	)
 	testing.expect(t, strings.contains(script, "HEIMDALL_BRIDGE_ENDPOINT="), "wrapper keeps the endpoint")
-	testing.expect(t, strings.contains(script, "HEIMDALL_AGENT_TOKEN="), "wrapper keeps the agent token")
+	testing.expect_value(t, strings.contains(script, "HEIMDALL_AGENT_TOKEN="), !agent_runtime.CALLER_IDENTIFIED_BY_PROCESS) // wrapper: token only without process identity
 	testing.expect(t, strings.contains(script, "HEIMDALL_AGENT_INSTANCE_ID="), "wrapper keeps the instance id")
 
 	// The starter prompt must name exactly the shim the bridge just wrote.

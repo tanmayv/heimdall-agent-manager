@@ -3,7 +3,7 @@
 //      route points to the task, matched_field is body|id, and preview is a
 //      "…text [match] text…" snippet. Owner-scoped on BOTH the comment and the
 //      joined task (a comment whose task is missing/foreign is not returned).
-//   2. Skills: in-memory STATIC_SKILLS scan (slug + contents), owner-INDEPENDENT
+//   2. Skills: in-memory contracts.AGENT_SCAFFOLD_SKILLS scan (slug + contents), owner-INDEPENDENT
 //      (same result for any owner), real /skills/<slug> route, matched_field
 //      name|content. Typed parent filters (SEARCH-8) do NOT apply to skills.
 //   2b. Comment typed scoping: task_ids/chain_ids surface the comment; negation drops it.

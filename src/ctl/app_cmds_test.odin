@@ -227,7 +227,7 @@ test_app_sends_inputs_sealed :: proc(t: ^testing.T) {
 		request := object(strings.trim_space(line))
 		params, _ := request["params"].(json.Object)
 		sealed := ctl_app_text(object(ctl_app_text(params, "body")), "sealed")
-		text, opened := ctl_vault_open(sealed, tkr(KEY))
+		text, opened := vault.open_command(sealed, tkr(KEY), 0, context.temp_allocator)
 		testing.expect(t, opened == .Ok, line)
 		document := object(text)
 		testing.expect_value(t, len(document), 12)
@@ -242,6 +242,18 @@ test_app_sends_inputs_sealed :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_app_orders_are_command_sealed :: proc(t: ^testing.T) {
+	// App documents are sealed under the command label, so the content opener (and the
+	// agent vault service built on it) never reads them.
+	kr := tkr(KEY)
+	testing.expect(t, !vault.keyring_is_delegated(kr))
+	sealed, ok := vault.seal_command_string(`{"kind":"app_volume_delete"}`, kr, context.temp_allocator)
+	testing.expect(t, ok)
+	_, as_content := vault.open(sealed, kr, context.temp_allocator)
+	testing.expect_value(t, as_content, vault.Open_Result.Auth_Failed)
+}
+
+@(test)
 test_app_delete_seals_orders_for_each_machine :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	plan := object(`{"volumes":[{"id":"vol_a","env_id":"env_prod","bridge_id":"brg_a","name":"db"},{"id":"vol_b","env_id":"env_dev","bridge_id":"brg_b","name":"db"},{"id":"vol_removed","env_id":"env_dev","bridge_id":"brg_removed","name":"db","removed":true}],"grants":[{"id":"g_b","env_id":"env_dev","bridge_id":"brg_b"},{"id":"g_removed","env_id":"env_dev","bridge_id":"brg_removed","removed":true}]}`)
@@ -253,7 +265,7 @@ test_app_delete_seals_orders_for_each_machine :: proc(t: ^testing.T) {
 	sealed := []Ctl_App_Delete_Order{volumes[0], volumes[1], grants[0]}
 	nonces: [3]string
 	for order, i in sealed {
-		clear, opened := ctl_vault_open(order.sealed, tkr(KEY))
+		clear, opened := vault.open_command(order.sealed, tkr(KEY), 0, context.temp_allocator)
 		testing.expect(t, opened == .Ok)
 		doc := object(clear)
 		testing.expect(t, order.id == want[i][0] && ctl_app_text(doc, "session_id") == want[i][1] && ctl_app_text(doc, "bridge_id") == want[i][2] && ctl_app_text(doc, "kind") == want[i][3], clear)

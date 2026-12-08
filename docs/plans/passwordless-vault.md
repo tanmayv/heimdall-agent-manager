@@ -272,7 +272,7 @@ During this phase the UI keeps its old password vault as the source of key mater
 - `enroll_device_flow.odin`: the authorize body adds `bridge_identity_public_key`.
 - ham-ctl:
   - `vault.odin` and `vault_content.odin` use `lib/vault`.
-  - `agent.vault.get` returns `{"keyring_b64","current_epoch"}`.
+  - Superseded: agents get no key material. `agent.vault.status` reports public keyring metadata (`user_id`, `vault_id`, `current_epoch`), and ham-ctl delegates key operations to `agent.vault.seal|open|call` on its bridge.
   - Drop `ENC:v1` / v1 decoding.
 - Hub: one helper `domain.vault_token_prefix_len` / `is_vault_armored` in `vault_text_caps.odin`, used at every literal listed in §0.
 - Hub `bridge_handlers.odin:303-360,523-560`: relay `unseal_key_signature` and the identity key.
@@ -468,7 +468,7 @@ Acceptance: script exits 0 on Windows; output lists each step PASS/FAIL. Add it 
 **UI cleanup**
 - Delete from `vaultCrypto.ts`: PBKDF2, `deriveKeyFrom*`, `encrypt/decryptVaultKeyEnvelope*`, `activeBridgeVaultKeyHex`.
 - Remove `VaultKeyNotExportableError` paths.
-- Remove the ctl `vault lock` and UI lock code. Keep bridge `vault.reset` for purge-on-revoke.
+- Remove the ctl `vault lock` and UI lock code. Keep the bridge vault reset for purge-on-revoke (now the local `ham-bridge vault reset` CLI only).
 - Update `tests/device_auth_security_matrix_test.odin`, `tests/e2e_req_fix_2_vault_delivery.sh` and `tests/helpers/req_fix_2_seal.mjs` to v2.
 - Docs: `SECURITY.md`.
 
@@ -514,7 +514,7 @@ $out="$env:USERPROFILE\.cache\heimdall-tests"
 
 - `getActiveVaultKey()` changes type, which cascades through 57 files. Do it in P1 and let `tsc` enumerate them.
 - `decryptVaultText` returns non-armored input unchanged (`vaultCrypto.ts:576-583`). Fields that must be encrypted (enc_spec, unseal) must not accept plaintext.
-- `agent.vault.get` gives every local agent process the whole keyring (all epochs). That is the existing trust level, now with history included; document it.
+- Superseded: local agents no longer receive the keyring; their bridge performs seal/open for them.
 - Bridge grants live in memory, so a hub restart drops pending bridge approvals. Pending browsers are durable.
 - The `npm test` script enumerates files explicitly, so new files must match an existing glob or be added.
 

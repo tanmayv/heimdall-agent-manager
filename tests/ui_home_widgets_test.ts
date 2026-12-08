@@ -197,7 +197,7 @@ test('Widget DOM: metrics, readouts, independent failures, overrides, tooltips a
     const now = Date.UTC(2026, 11, 6, 9, 12);
     await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: recallFromWire(recallFixture('opted-out', now), labels) }, now }));
     assert.match(get('home-widget-recall').textContent!, /Telemetry is off for this bridge/);
-    assert.equal(get('home-recall-settings-link').getAttribute('href'), '#/settings/bridges?bridge=mock-bridge-0');
+    assert.equal(get('home-recall-settings-link').getAttribute('href'), '#/settings/telemetry');
     assert.equal(get('home-recall-grafana'), null, 'no Grafana link without telemetry');
     await render(React.createElement(RecallWidget, { resource: { status: 'ready', data: recallFromWire(recallFixture('waiting', now), labels) }, now }));
     assert.match(get('home-widget-recall').textContent!, /Waiting for the first 30-minute window/);

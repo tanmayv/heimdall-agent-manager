@@ -11,6 +11,7 @@ import {
   ELECTRON_DEFAULT_HOST,
   WEB_DEFAULT_HOST,
   detectPlatform,
+  isDroppedProperty,
   posthogInitOptions,
   redactCapturedUrls,
   stripUrlQueryAndHash,
@@ -171,16 +172,37 @@ test('automatic URL properties lose their query and hash (device codes, routes)'
   assert.equal(stripUrlQueryAndHash('$direct'), '$direct');
   const event = {
     event: 'app_login',
-    properties: { $current_url: 'https://web.ninjy.ai/?auth_error=1#/x', $referrer: 'https://idp.example/cb?state=s', platform: 'web' },
-    $set_once: { $initial_current_url: 'https://web.ninjy.ai/#/device/add?code=Z' },
+    properties: { $current_url: 'https://web.ninjy.ai/?auth_error=1#/x', $session_entry_url: 'https://web.ninjy.ai/?a=1#/y', platform: 'web' },
   };
   const out = redactCapturedUrls(event)!;
   assert.equal(out.properties.$current_url, 'https://web.ninjy.ai/');
-  assert.equal(out.properties.$referrer, 'https://idp.example/cb');
+  assert.equal(out.properties.$session_entry_url, 'https://web.ninjy.ai/');
   assert.equal(out.properties.platform, 'web');
-  assert.equal(out.$set_once.$initial_current_url, 'https://web.ninjy.ai/');
   assert.equal(redactCapturedUrls(null), null);
   assert.equal(posthogInitOptions(resolveAnalyticsConfig({ VITE_POSTHOG_KEY: 'k' }, 'web')!).before_send, redactCapturedUrls);
+});
+
+test('init options stop flags, remote config, campaign params and the stored referrer', () => {
+  const options = posthogInitOptions(resolveAnalyticsConfig({ VITE_POSTHOG_KEY: 'k' }, 'web')!);
+  assert.equal(options.advanced_disable_flags, true, 'no /flags and no /array/<key>/config request');
+  assert.equal(options.save_campaign_params, false);
+  assert.equal(options.save_referrer, false);
+});
+
+test('before_send drops campaign, click-id, referrer and $initial_* properties (defence in depth)', () => {
+  const dropped = [
+    'utm_source', 'utm_campaign', 'utm_whatever', 'gclid', 'fbclid', 'msclkid', 'gad_source', 'mc_cid', 'li_fat_id', '_kx', '$fbc', '$fbp',
+    '$referrer', '$referring_domain', '$search_engine', 'ph_keyword',
+    '$initial_current_url', '$initial_referrer', '$initial_utm_source', '$initial_gclid', '$initial_host',
+    '$session_entry_referrer', '$session_entry_referring_domain', '$session_entry_utm_source', '$session_entry_gclid',
+  ];
+  const kept = ['platform', 'app_version', '$current_url', '$host', '$pathname', '$session_entry_url', '$session_entry_pathname', '$browser', 'app_login_at', 'bridge_count'];
+  for (const name of dropped) assert.equal(isDroppedProperty(name), true, name);
+  for (const name of kept) assert.equal(isDroppedProperty(name), false, name);
+
+  const bag = () => Object.fromEntries([...dropped, ...kept].map((name) => [name, 'v']));
+  const out = redactCapturedUrls({ event: 'app_login', properties: bag(), $set: bag(), $set_once: bag() })!;
+  for (const props of [out.properties, out.$set, out.$set_once]) assert.deepEqual(Object.keys(props).sort(), [...kept].sort());
 });
 
 test('sanitizeProps keeps only short primitives', () => {

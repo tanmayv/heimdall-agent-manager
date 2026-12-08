@@ -138,7 +138,7 @@ webhook_auth_scenario :: proc(t:^testing.T,api:^Action_API_Fixture) {
  testing.expect_value(t,disabled.status,200)
  testing.expect_value(t,event_webhook_test_send(&f,event_webhook_test_request(id,new_token)).body,missing.body)
  for operation in ([]string{"update","rotate","delete"}) {
-  other,secret,oe:=webhooks.mutate(&f.service,"other-owner",id,operation)
+  other,secret,oe,_:=webhooks.mutate(&f.service,"other-owner",id,operation)
   domain.event_webhook_destroy(&other);delete(secret)
   testing.expect_value(t,oe.code,domain.Error_Code.Not_Found)
  }

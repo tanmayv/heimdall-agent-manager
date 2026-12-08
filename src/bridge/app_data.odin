@@ -69,7 +69,11 @@ app_secret_open :: proc(start: ^App_Start, sent: ^contracts.App_Secret_Wire, kr:
 // app_sealed_document opens a stored document whose members are exactly the string fields of T.
 @(private = "file")
 app_sealed_document :: proc(sealed, type: string, $T: typeid, kr: ^vault.Vault_Keyring) -> (document: T, code: string) {
-	text, res := vault.open(sealed, kr, context.temp_allocator)
+	// Stored secrets carry the command label, so the agent vault service can never
+	// open one; any held epoch reads it. A secret stored before the command label
+	// existed is content-labelled and stays readable until it is set again.
+	text, res := vault.open_command(sealed, kr, 0, context.temp_allocator)
+	if res == .Auth_Failed do text, res = vault.open(sealed, kr, context.temp_allocator)
 	if res == .Unknown_Epoch || res == .No_Keyring do return {}, "secret_locked"
 	if res != .Ok do return {}, "secret_unreadable"
 	defer crypto.zero_explicit(raw_data(text), len(text))

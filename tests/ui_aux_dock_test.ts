@@ -55,8 +55,12 @@ async function withDom<T>(fn: (dom: any) => Promise<T>): Promise<T> {
   (globalThis as any).localStorage = dom.window.localStorage;
   Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-  (globalThis as any).fetch = async () => {
-    const body = { data: {} };
+  (globalThis as any).fetch = async (input: any) => {
+    const url = String(input?.url ?? input);
+    // The preview tab frames the Hub-issued preview_url (its isolated origin).
+    const body = url.includes('/shells/srv')
+      ? { data: { session: { session_id: 'srv', status: 'running', server_port: 3000, preview_url: 'https://preview.example/p/srv/' } } }
+      : { data: {} };
     return {
       ok: true,
       status: 200,
@@ -385,7 +389,9 @@ test('aux dock: one strip, only the active tab is mounted, multiple shell tabs, 
         (q('[data-debug-id="aux-tab-preview__srv:3000"]') as any).click();
         await settle();
       });
-      assert.ok(q('[data-debug-id="workbench-preview-iframe"]'));
+      const frame = q('[data-debug-id="workbench-preview-iframe"]') as any;
+      assert.ok(frame);
+      assert.equal(frame.getAttribute('src'), 'https://preview.example/p/srv/');
       assert.equal(q('[data-debug-id="workbench-preview-toolbar"]'), null);
       await act(async () => {
         (q('[data-debug-id="aux-overflow-menu-btn-agent:agent-a"]') as any).click();

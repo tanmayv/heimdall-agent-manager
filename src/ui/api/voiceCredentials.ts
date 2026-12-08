@@ -1,5 +1,5 @@
 import { cookieJsonFetch, cookieMutation } from './cookieFetch';
-import { encryptVaultText, getActiveVaultKey } from '../utils/vaultCrypto';
+import { encryptVaultCommand, getActiveVaultKey } from '../utils/vaultCrypto';
 import type { VoiceModel } from './voice';
 
 export type VoiceCredentials = {
@@ -37,7 +37,7 @@ export async function discoverVoiceChoices(
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(binding));
   const version = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
   if (getActiveVaultKey() !== keyring) throw new Error('The device keyring changed. Try again.');
-  const sealed = await encryptVaultText(JSON.stringify({
+  const sealed = await encryptVaultCommand(JSON.stringify({
     provider_id: 'voice_discovery', bridge_id: bridgeId, boot_id: bootId,
     version, nonce: crypto.randomUUID(), ts: Date.now(), body: credentials,
   }), keyring);
@@ -62,7 +62,7 @@ export async function saveVoiceCredentials(providerId: string, revision: string,
   if (getActiveVaultKey() !== keyring) throw new Error('The device keyring changed. Try again.');
 
   const version = crypto.randomUUID();
-  const sealed = await encryptVaultText(JSON.stringify({
+  const sealed = await encryptVaultCommand(JSON.stringify({
     provider_id: providerId,
     bridge_id: bridgeId,
     boot_id: bootId,

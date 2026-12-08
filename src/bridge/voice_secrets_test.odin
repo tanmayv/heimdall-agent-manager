@@ -20,7 +20,7 @@ test_voice_draft_seal_binds_configuration_bridge_boot_and_purpose :: proc(t: ^te
 		ts = now, body = {api_key = "transient-fixture-key"}}
 	body, jerr := json.marshal(op, allocator = context.temp_allocator)
 	if !testing.expect(t, jerr == nil) do return
-	sealed, ok := bridge_encrypt_vault_text(string(body), &kr, context.temp_allocator)
+	sealed, ok := vault.seal_command_string(string(body), &kr, context.temp_allocator)
 	if !testing.expect(t, ok) do return
 	_, changed := voice_draft_open(sealed, strings.repeat("b", 64, context.temp_allocator), &kr, op.bridge_id, op.boot_id, now)
 	testing.expect_value(t, changed, "voice_wrong_target")
@@ -58,7 +58,7 @@ test_voice_secret_store_binding_and_mode :: proc(t: ^testing.T) {
 	}
 	bytes, jerr := json.marshal(op, allocator = context.temp_allocator)
 	if !testing.expect(t, jerr == nil) do return
-	sealed, ok := bridge_encrypt_vault_text(string(bytes), &kr, context.temp_allocator)
+	sealed, ok := vault.seal_command_string(string(bytes), &kr, context.temp_allocator)
 	if !testing.expect(t, ok) do return
 	cmd := c.Voice_Secret_Command{provider_id = op.provider_id, version = "v1", sealed = sealed}
 	other := cmd
@@ -86,6 +86,16 @@ test_voice_secret_store_binding_and_mode :: proc(t: ^testing.T) {
 	_, wrong_bridge := voice_secret_load(dir, op.provider_id, "brg_test_b", "v1", &kr)
 	_, wrong_version := voice_secret_load(dir, op.provider_id, op.bridge_id, "v2", &kr)
 	testing.expect(t, !wrong_bridge && !wrong_version)
+
+	// A file stored before the command label existed (content-labelled) still loads.
+	legacy_op := op
+	legacy_op.version = "v0"
+	legacy_bytes, _ := json.marshal(legacy_op, allocator = context.temp_allocator)
+	legacy_sealed, legacy_ok := vault.seal_string(string(legacy_bytes), &kr, context.temp_allocator)
+	if !testing.expect(t, legacy_ok) do return
+	if !testing.expect(t, profile_atomic_write(voice_secret_path(dir, op.provider_id, "v0"), transmute([]byte)legacy_sealed)) do return
+	old_saved, old_loaded := voice_secret_load(dir, op.provider_id, op.bridge_id, "v0", &kr)
+	testing.expect(t, old_loaded && old_saved.api_key == const_key, "a pre-upgrade content-labelled voice file still loads")
 }
 
 // The Hub can miss a bridge ACK or fail to commit after receiving it. It keeps
@@ -109,7 +119,7 @@ test_voice_secret_interrupted_rotation_keeps_acknowledged_version :: proc(t: ^te
 		}
 		body, jerr := json.marshal(op, allocator = context.temp_allocator)
 		if !testing.expect(t, jerr == nil) do return "test_encode_failed"
-		sealed, ok := bridge_encrypt_vault_text(string(body), kr, context.temp_allocator)
+		sealed, ok := vault.seal_command_string(string(body), kr, context.temp_allocator)
 		if !testing.expect(t, ok) do return "test_seal_failed"
 		cmd := c.Voice_Secret_Command{provider_id = op.provider_id, version = version, sealed = sealed}
 		return voice_secret_put(dir, cmd, kr, op.bridge_id, op.boot_id, now)

@@ -32,7 +32,6 @@ Bridge :: struct {
 	update_message: string,
 	update_progress: int,
 	update_error: string,
-	telemetry_enabled: string,
 	// vault_status is the bridge's SELF-REPORTED vault tri-state (REQ-BVS-1):
 	// "unlocked" | "locked", or "" for a bridge that has never reported
 	// one (an older build, or one not yet heard from since the hub started).
@@ -87,7 +86,6 @@ bridge_destroy :: proc(b: ^Bridge) {
 	if len(b.update_status) > 0 do delete(b.update_status)
 	if len(b.update_message) > 0 do delete(b.update_message)
 	if len(b.update_error) > 0 do delete(b.update_error)
-	if len(b.telemetry_enabled) > 0 do delete(b.telemetry_enabled)
 	if len(b.vault_status) > 0 do delete(b.vault_status)
 	if len(b.enrollment_pending_until) > 0 do delete(b.enrollment_pending_until)
 	b^ = Bridge{}

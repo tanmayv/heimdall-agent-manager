@@ -5,6 +5,7 @@ import contracts "odin_test:contracts"
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -54,76 +55,6 @@ bridge_bootstrap_http_get_retry :: proc(req: httpc.Request, deadline_ns: i64 = 0
 	get := req
 	get.method = .GET
 	return bridge_http_request_retry(get, deadline_ns = deadline_ns)
-}
-
-bridge_bootstrap_fetch_and_materialize :: proc(hub_url, bridge_token, instance_id, run_dir, bridge_endpoint, agent_token, provider: string) -> bool {
-	if strings.trim_space(hub_url) == "" || strings.trim_space(bridge_token) == "" || strings.trim_space(instance_id) == "" || strings.trim_space(run_dir) == "" do return false
-	headers := [?]httpc.Header{httpc.bearer(bridge_token)}
-	resp, http_err := bridge_http_request_retry({method = .GET, url = bridge_hub_url(hub_url), path = {"api", "v1", "bridge", "agent-instances", instance_id, "bootstrap"}, headers = headers[:]})
-	defer httpc.response_destroy(&resp)
-	if http_err != .None || resp.status != 200 do return false
-	resp_body := httpc.text(resp)
-	_ = bridge_make_directory_all(run_dir)
-	content := bridge_bootstrap_decrypt_owned(extract_json_string(resp_body, "content", strings.concatenate({"# Agent bootstrap\n\nInstance: ", instance_id, "\n"})))
-	agents_md_name := bridge_bootstrap_agents_md_name(provider)
-	bridge_bootstrap_cleanup_stale_agents_md(run_dir, agents_md_name)
-	if os.write_entire_file(strings.concatenate({strings.trim_right(run_dir, "/"), "/", agents_md_name}), content) != nil do return false
-	mem_content := extract_json_string(resp_body, "memory_md", "")
-	if mem_content == "" {
-		delete(mem_content)
-		mem_content = extract_json_string(resp_body, "MEMORY.md", "")
-	}
-	mem_content = bridge_bootstrap_decrypt_owned(mem_content)
-	has_mem := mem_content != ""
-	if has_mem {
-		mem_path := strings.concatenate({strings.trim_right(run_dir, "/"), "/MEMORY.md"})
-		defer delete(mem_path)
-		_ = os.write_entire_file(mem_path, transmute([]u8)mem_content)
-	}
-	delete(mem_content)
-	skill_paths := bridge_bootstrap_write_skills(run_dir, provider, resp_body)
-	if !bridge_bootstrap_write_ham_ctl_wrapper(run_dir, bridge_endpoint, agent_token, instance_id) do return false
-	manifest := strings.builder_make()
-	strings.write_string(&manifest, "{\"agent_instance_id\":\""); strings.write_string(&manifest, instance_id)
-	strings.write_string(&manifest, "\",\"managed_files\":[{\"relative_path\":\""); bridge_bootstrap_json_string(&manifest, agents_md_name); strings.write_string(&manifest, "\",\"kind\":\"AGENTS_MD\"},{\"relative_path\":\"" + agent_runtime.CTL_SHIM_PATH + "\",\"kind\":\"CTL_WRAPPER\"}")
-	if has_mem {
-		strings.write_string(&manifest, ",{\"relative_path\":\"MEMORY.md\",\"kind\":\"MEMORY_MD\"}")
-	}
-	for skill_path in skill_paths {
-		strings.write_string(&manifest, ",{\"relative_path\":\""); bridge_bootstrap_json_string(&manifest, skill_path); strings.write_string(&manifest, "\",\"kind\":\"SKILL\"}")
-	}
-	strings.write_string(&manifest, "]}")
-	if os.write_entire_file(strings.concatenate({run_dir, "/heimdall-bootstrap-manifest.json"}), strings.to_string(manifest)) != nil do return false
-	return true
-}
-
-bridge_bootstrap_write_skills :: proc(run_dir, provider, body: string) -> []string {
-	written := make([dynamic]string)
-	if skills_array, ok := bridge_provider_json_extract_array(body, "skills"); ok {
-		for obj in bridge_provider_json_top_level_objects(skills_array) {
-			name := bridge_provider_json_extract_string(obj, "name", "")
-			payload := bridge_provider_json_extract_string(obj, "content", "")
-			plain_name, content, valid := bridge_bootstrap_render_skill(name, payload)
-			delete(name); delete(payload)
-			if !valid do continue
-			path := bridge_bootstrap_skill_relative_path(provider, plain_name)
-			delete(plain_name)
-			if bridge_bootstrap_write_skill_file(run_dir, path, content) { append(&written, path) } else { delete(path) }
-			delete(content)
-		}
-	}
-	if len(written) == 0 {
-		skill_name := extract_json_string(body, "default_skill_name", "heimdall-ctl-communication")
-		skill_content := extract_json_string(body, "default_skill_content", "")
-		plain_name, content, valid := bridge_bootstrap_render_skill(skill_name, skill_content)
-		delete(skill_name); delete(skill_content)
-		if valid {
-			skill_path := bridge_bootstrap_skill_relative_path(provider, plain_name)
-			if bridge_bootstrap_write_skill_file(run_dir, skill_path, content) { append(&written, skill_path) } else { delete(skill_path) }
-			delete(plain_name); delete(content)
-		}
-	}
-	return written[:]
 }
 
 bridge_bootstrap_materialize_local_provider_test :: proc(run_dir, bridge_endpoint, agent_token, instance_id, provider: string) -> bool {
@@ -198,7 +129,14 @@ bridge_bootstrap_skill_relative_path :: proc(provider, skill_name: string) -> st
 	if skill_dir == "" do return ""
 	name := bridge_bootstrap_safe_path_part(skill_name)
 	if name == "" do name = "heimdall-ctl-communication"
-	return strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name, "/SKILL.md"})
+	path := strings.concatenate({strings.trim_right(skill_dir, "/"), "/", name, "/SKILL.md"})
+	// skill_dir comes from the provider catalog; a path that leaves the run dir is dropped.
+	if !bridge_bootstrap_relative_path_safe(path) {
+		fmt.eprintfln("bootstrap: refusing unsafe skill path for provider %q", provider)
+		delete(path)
+		return ""
+	}
+	return path
 }
 
 bridge_bootstrap_safe_path_part :: proc(value: string) -> string {
@@ -214,13 +152,8 @@ bridge_bootstrap_safe_path_part :: proc(value: string) -> string {
 }
 
 bridge_bootstrap_write_skill_file :: proc(run_dir, relative_path, content: string) -> bool {
-	if strings.trim_space(relative_path) == "" || strings.trim_space(content) == "" do return false
-	if strings.has_prefix(relative_path, "/") || strings.contains(relative_path, "..") do return false
-	full_path := strings.concatenate({strings.trim_right(run_dir, "/"), "/", relative_path})
-	if slash := strings.last_index_byte(full_path, '/'); slash > 0 {
-		_ = bridge_make_directory_all(full_path[:slash])
-	}
-	return os.write_entire_file(full_path, content) == nil
+	if strings.trim_space(content) == "" do return false
+	return bridge_bootstrap_place_file(run_dir, Bridge_Bootstrap_File{relative_path = relative_path, content = content, mode = 0o644})
 }
 
 bridge_bootstrap_json_string :: proc(b: ^strings.Builder, value: string) {
@@ -237,7 +170,7 @@ bridge_bootstrap_json_string :: proc(b: ^strings.Builder, value: string) {
 }
 
 // bridge_bootstrap_render_ham_ctl_shim renders the ham-ctl shim script content in
-// memory (BRG-3): the bridge holds the tokens/endpoint + resolved ctl-binary path,
+// memory (BRG-3): the bridge holds the endpoint (+ token where one is exported) and resolved ctl-binary path,
 // so it renders the shim and the wrapper merely places it (chmod +x). Returns
 // ("", false) when ham-ctl cannot be resolved.
 bridge_bootstrap_render_ham_ctl_shim :: proc(bridge_endpoint, agent_token, instance_id: string) -> (string, bool) {
@@ -246,7 +179,10 @@ bridge_bootstrap_render_ham_ctl_shim :: proc(bridge_endpoint, agent_token, insta
 	b := strings.builder_make()
 	strings.write_string(&b, "#!/bin/sh\n")
 	strings.write_string(&b, "export HEIMDALL_BRIDGE_ENDPOINT="); bridge_bootstrap_shell_quote(&b, bridge_endpoint); strings.write_byte(&b, '\n')
-	strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, agent_token); strings.write_byte(&b, '\n')
+	// Linux/macOS: no token; the bridge identifies the calling process (caller_identity.odin).
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, exported); strings.write_byte(&b, '\n')
+	}
 	strings.write_string(&b, "export HEIMDALL_AGENT_INSTANCE_ID="); bridge_bootstrap_shell_quote(&b, instance_id); strings.write_byte(&b, '\n')
 	strings.write_string(&b, "exec "); bridge_bootstrap_shell_quote(&b, ctl); strings.write_string(&b, " \"$@\"\n")
 	return strings.to_string(b), true
@@ -265,7 +201,10 @@ bridge_bootstrap_write_ham_ctl_wrapper :: proc(run_dir, bridge_endpoint, agent_t
 	b := strings.builder_make()
 	strings.write_string(&b, "#!/bin/sh\n")
 	strings.write_string(&b, "export HEIMDALL_BRIDGE_ENDPOINT="); bridge_bootstrap_shell_quote(&b, bridge_endpoint); strings.write_byte(&b, '\n')
-	strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, agent_token); strings.write_byte(&b, '\n')
+	// Linux/macOS: no token; the bridge identifies the calling process (caller_identity.odin).
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "export HEIMDALL_AGENT_TOKEN="); bridge_bootstrap_shell_quote(&b, exported); strings.write_byte(&b, '\n')
+	}
 	strings.write_string(&b, "export HEIMDALL_AGENT_INSTANCE_ID="); bridge_bootstrap_shell_quote(&b, instance_id); strings.write_byte(&b, '\n')
 	strings.write_string(&b, "exec "); bridge_bootstrap_shell_quote(&b, ctl); strings.write_string(&b, " \"$@\"\n")
 	if os.write_entire_file(wrapper_path, strings.to_string(b)) != nil do return false
@@ -310,7 +249,10 @@ bridge_bootstrap_render_ham_ctl_cmd_shim :: proc(bridge_endpoint, agent_token, i
 	b := strings.builder_make()
 	strings.write_string(&b, "@echo off\r\n")
 	strings.write_string(&b, "set \"HEIMDALL_BRIDGE_ENDPOINT="); strings.write_string(&b, esc(bridge_endpoint)); strings.write_string(&b, "\"\r\n")
-	strings.write_string(&b, "set \"HEIMDALL_AGENT_TOKEN="); strings.write_string(&b, esc(agent_token)); strings.write_string(&b, "\"\r\n")
+	// Defence in depth: no token where the bridge identifies the process.
+	if exported := caller_identity_exported_token(agent_token); exported != "" {
+		strings.write_string(&b, "set \"HEIMDALL_AGENT_TOKEN="); strings.write_string(&b, esc(exported)); strings.write_string(&b, "\"\r\n")
+	}
 	strings.write_string(&b, "set \"HEIMDALL_AGENT_INSTANCE_ID="); strings.write_string(&b, esc(instance_id)); strings.write_string(&b, "\"\r\n")
 	strings.write_string(&b, "\""); strings.write_string(&b, esc(ctl)); strings.write_string(&b, "\" %*\r\n")
 	return strings.to_string(b), true
@@ -626,63 +568,21 @@ bridge_bootstrap_render_header :: proc(d: Bridge_Bootstrap_Descriptor) -> string
 	return strings.to_string(b)
 }
 
-// bridge_bootstrap_assemble_agents_md produces the full AGENTS.md body. BT-3: when
-// the manifest carries a single-template blob ("template":{...}) it renders via the
-// substitution + role-conditional engine (bridge_bootstrap_render_template);
-// otherwise it falls back to the legacy concat-by-assembly path so older manifests
-// still work. In both cases the ctl guidance appendix is appended.
+// bridge_bootstrap_assemble_agents_md produces the full AGENTS.md body from this
+// bridge's compiled template (F11): the Hub picks the agent's template id and
+// sends the per-agent variables, but not the scaffolding text. A Hub template
+// blob or legacy inline assembly is ignored; a template hash that differs from
+// the compiled copy is logged as drift.
 bridge_bootstrap_assemble_agents_md :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache) -> (string, bool) {
-	// Prefer the single-template path when the hub advertised a template blob.
+	template_id := bridge_provider_json_extract_string(manifest_json, "template_id", "")
+	defer delete(template_id)
+	template_body := contracts.agent_scaffold_agents_template(template_id)
 	if tpl_obj, ok := bridge_provider_json_extract_object(manifest_json, "template"); ok {
-		if rendered, r_ok := bridge_bootstrap_render_template(tpl_obj, manifest_json, d, cache); r_ok {
-			return rendered, true
-		}
-		return "", false
+		hub_hash := bridge_provider_json_extract_string(tpl_obj, "hash", "")
+		defer delete(hub_hash)
+		bridge_bootstrap_scaffold_drift("AGENTS.md template", template_id, hub_hash, template_body)
 	}
-	return bridge_bootstrap_assemble_agents_md_legacy(manifest_json, d, cache)
-}
-
-// bridge_bootstrap_assemble_agents_md_legacy is the pre-BT-3 assembler: the
-// locally-rendered header + each cached fragment (in manifest assembly order) +
-// the ctl guidance appendix. Kept as a fallback for manifests without a template.
-bridge_bootstrap_assemble_agents_md_legacy :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache) -> (string, bool) {
-	b := strings.builder_make()
-	header := bridge_bootstrap_render_header(d)
-	strings.write_string(&b, header)
-	delete(header)
-
-	files_array, files_ok := bridge_provider_json_extract_array(manifest_json, "files")
-	if !files_ok { strings.builder_destroy(&b); return "", false }
-	file_objs := bridge_provider_json_top_level_objects(files_array)
-	defer bridge_bootstrap_free_object_slice(file_objs)
-	for f_obj in file_objs {
-		kind := bridge_provider_json_extract_string(f_obj, "kind", "")
-		is_agents := kind == "AGENTS_MD"
-		delete(kind)
-		if !is_agents do continue
-		ass_arr, got := bridge_provider_json_extract_array(f_obj, "assembly")
-		if !got do continue
-		ass_objs := bridge_provider_json_top_level_objects(ass_arr)
-		defer bridge_bootstrap_free_object_slice(ass_objs)
-		for a_obj in ass_objs {
-			// A section is either an inline literal or a content-addressed hash.
-			inline_str := bridge_provider_json_extract_string(a_obj, "inline", "")
-			if inline_str != "" {
-				strings.write_string(&b, inline_str)
-				delete(inline_str)
-				continue
-			}
-			delete(inline_str)
-			h := bridge_provider_json_extract_string(a_obj, "hash", "")
-			if h == "" { delete(h); continue }
-			body, found := bootstrap_cache_get(cache, h)
-			delete(h)
-			if !found { strings.builder_destroy(&b); return "", false }
-			strings.write_string(&b, body)
-			delete(body)
-		}
-	}
-	return strings.to_string(b), true
+	return bridge_bootstrap_render_template(template_body, template_id, manifest_json, d, cache), true
 }
 
 // -----------------------------------------------------------------------------
@@ -697,17 +597,10 @@ bridge_bootstrap_assemble_agents_md_legacy :: proc(manifest_json: string, d: Bri
 // substitution (its static heading may remain; no hiding).
 // -----------------------------------------------------------------------------
 
-// bridge_bootstrap_render_template loads the template blob referenced by tpl_obj,
-// builds the variable set (hub DB variables + bridge-local header values + role
-// flags from the descriptor), substitutes/evaluates, and appends the ctl guidance.
-// Returns ("", false) if the template blob is missing from the cache.
-bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache) -> (string, bool) {
-	tpl_hash := bridge_provider_json_extract_string(tpl_obj, "hash", "")
-	defer delete(tpl_hash)
-	if tpl_hash == "" do return "", false
-	template_body, found := bootstrap_cache_get(cache, tpl_hash)
-	if !found do return "", false
-	defer delete(template_body)
+// bridge_bootstrap_render_template renders the compiled template_body: it builds
+// the variable set (hub DB variables + bridge-local header values + role flags
+// from the descriptor) and substitutes/evaluates. Caller owns the result.
+bridge_bootstrap_render_template :: proc(template_body, template_id, manifest_json: string, d: Bridge_Bootstrap_Descriptor, cache: ^Bootstrap_Cache) -> string {
 
 	// Scalar variable set: names -> values. Hub DB variables first.
 	names := make([dynamic]string)
@@ -717,12 +610,17 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 	add_var :: proc(names, values: ^[dynamic]string, name, value: string) {
 		append(names, strings.clone(name)); append(values, strings.clone(value))
 	}
+	builtin, is_builtin := contracts.agent_scaffold_builtin_template(template_id)
 	if vars_arr, ok := bridge_provider_json_extract_array(manifest_json, "variables"); ok {
 		var_objs := bridge_provider_json_top_level_objects(vars_arr)
 		defer bridge_bootstrap_free_object_slice(var_objs)
 		for v_obj in var_objs {
 			n := bridge_provider_json_extract_string(v_obj, "name", "")
-			if n == "" { delete(n); continue }
+			// F11: the Hub fills only per-agent values. Header values are the
+			// bridge's own, and a built-in template's text is compiled in.
+			if !bridge_bootstrap_hub_variable(n) || (is_builtin && strings.has_prefix(n, "template_")) { delete(n); continue }
+			// The first value wins; a repeated name cannot replace it.
+			if slice.contains(names[:], n) { delete(n); continue }
 			// Prefer the inline value; fall back to the cached blob by hash.
 			val, has_val := bridge_provider_json_extract_string_set(v_obj, "value")
 			if !has_val {
@@ -730,20 +628,27 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 				if h != "" { if body, ok2 := bootstrap_cache_get(cache, h); ok2 { val = body; has_val = true } }
 				delete(h)
 			}
-			add_var(&names, &values, n, val if has_val else "")
+			opened := bridge_bootstrap_template_variable(n, val if has_val else "", template_id)
+			add_var(&names, &values, n, opened)
+			delete(opened)
 			delete(n); if has_val do delete(val)
 		}
 	}
-	decrypted_chain_title := bridge_decrypt_embedded_vault_tokens(d.chain_title)
-	defer delete(decrypted_chain_title)
+	if is_builtin {
+		add_var(&names, &values, "template_persona", builtin.persona)
+		add_var(&names, &values, "template_instructions", builtin.instructions)
+	}
+	decrypted_chain_title := bridge_bootstrap_header_value(d.chain_title)
 	// Bridge-local header values (the agent-keyed manifest is instance-free, so the
-	// hub does not carry these; BT-1 §2/§5).
-	add_var(&names, &values, "agent_name", d.agent_name)
-	add_var(&names, &values, "instance_id", d.instance_id)
+	// hub does not carry these; BT-1 §2/§5). Each is one plain line (F6).
+	add_var(&names, &values, "agent_name", bridge_bootstrap_header_value(d.agent_name))
+	add_var(&names, &values, "instance_id", bridge_bootstrap_header_value(d.instance_id))
 	add_var(&names, &values, "chain_title", decrypted_chain_title)
-	add_var(&names, &values, "chain_id", d.chain_id)
-	add_var(&names, &values, "coordinator_id", d.coordinator_id)
-	coord_dn := d.coordinator_display_name if strings.trim_space(d.coordinator_display_name) != "" else d.coordinator_id
+	add_var(&names, &values, "chain_id", bridge_bootstrap_header_value(d.chain_id))
+	add_var(&names, &values, "coordinator_id", bridge_bootstrap_header_value(d.coordinator_id))
+	coord_name := bridge_bootstrap_header_value(d.coordinator_display_name)
+	coord_id := bridge_bootstrap_header_value(d.coordinator_id)
+	coord_dn := coord_name if coord_name != "" else coord_id
 	add_var(&names, &values, "coordinator_display_name", coord_dn)
 
 	// Role flags from the descriptor role. Exactly one is true for a chain member;
@@ -761,11 +666,11 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 	coord_line_owned := false
 	if is_coordinator {
 		coordinator_line = "\nCoordinator: you (coordinator)"
-	} else if d.coordinator_id != "" {
-		if strings.trim_space(d.coordinator_display_name) != "" && strings.trim_space(d.coordinator_display_name) != d.coordinator_id {
-			coordinator_line = strings.concatenate({"\nCoordinator: ", d.coordinator_display_name, " (", d.coordinator_id, ")"})
+	} else if coord_id != "" {
+		if coord_name != "" && coord_name != coord_id {
+			coordinator_line = strings.concatenate({"\nCoordinator: ", coord_name, " (", coord_id, ")"})
 		} else {
-			coordinator_line = strings.concatenate({"\nCoordinator: ", d.coordinator_id})
+			coordinator_line = strings.concatenate({"\nCoordinator: ", coord_id})
 		}
 		coord_line_owned = true
 	}
@@ -776,10 +681,49 @@ bridge_bootstrap_render_template :: proc(tpl_obj, manifest_json: string, d: Brid
 	defer delete(body)
 	substituted := bridge_bootstrap_substitute_scalars(body, names[:], values[:])
 
-	b := strings.builder_make()
-	strings.write_string(&b, substituted)
-	delete(substituted)
-	return strings.to_string(b), true
+	return substituted
+}
+
+// F6/F11: AGENTS.md variables. A built-in template's persona and instructions
+// come from this bridge's compiled copy, whatever the Hub sends. A user's custom
+// template is sealed by the UI, so with a vault its plain text is refused. Agent
+// instructions and project fields are sealed by the UI; with a vault, plain text
+// there is legacy and is fenced. Short identifying values are folded to one
+// plain line. Caller owns the result.
+BOOTSTRAP_HEADER_VALUE_MAX :: 200
+bridge_bootstrap_template_variable :: proc(name, value: string, template_id := "") -> string {
+	switch name {
+	case "template_persona", "template_instructions":
+		// Built-in templates never reach here: render_template uses the compiled copy.
+		return bridge_sealed_open(value, .Refuse)
+	case "agent_instructions", "project_description":
+		return bridge_sealed_open(value, .Fence)
+	case "project_name":
+		return bridge_sealed_open(value, .Fence, inline = true)
+	case "project_path", "project_repo", "project_vcs":
+		return strings.clone(bridge_bootstrap_header_value(value))
+	}
+	// Unknown variables keep today's behaviour; the final AGENTS.md pass opens tokens.
+	return strings.clone(value)
+}
+
+// bridge_bootstrap_hub_variable reports whether the Hub may set a template
+// variable: the project fields and the persona/instructions slots. Every other
+// placeholder ({agent_name}, {coordinator_line}, ...) is the bridge's own.
+bridge_bootstrap_hub_variable :: proc(name: string) -> bool {
+	switch name {
+	case "project_name", "project_path", "project_repo", "project_vcs", "project_description",
+	     "template_persona", "template_instructions", "agent_instructions":
+		return true
+	}
+	return false
+}
+
+// bridge_bootstrap_header_value opens a (possibly sealed) short value and folds it
+// to one plain line. Result is temp-allocated.
+bridge_bootstrap_header_value :: proc(value: string) -> string {
+	opened := bridge_decrypt_embedded_vault_tokens(value, context.temp_allocator, VAULT_LOCKED_MARKER)
+	return bridge_pty_notice_text(opened, BOOTSTRAP_HEADER_VALUE_MAX, context.temp_allocator)
 }
 
 // bridge_bootstrap_eval_role_sections drops or keeps each {{#flag}}..{{/flag}}
@@ -928,6 +872,12 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					delete(rel_path)
 					rel_path = strings.clone("MEMORY.md")
 				}
+				if !bridge_bootstrap_memory_path_allowed(rel_path) {
+					delete(kind)
+					delete(rel_path)
+					bridge_bootstrap_free_file_set(files)
+					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "unsafe memory file path"}
+				}
 				h := bridge_bootstrap_memory_hash(f_obj)
 				content, found := bootstrap_cache_get(cache, h)
 				delete(h)
@@ -960,12 +910,27 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 		}
 	}
 
+	// F11: built-in skills are written from this bridge's compiled copies. A Hub
+	// skill entry that lands on a built-in path is ignored (drift is logged); any
+	// other Hub skill is user content and must be a sealed memory skill.
+	builtin_paths := make(map[string]bool, allocator = context.temp_allocator)
+	for skill in contracts.AGENT_SCAFFOLD_SKILLS {
+		path := bridge_bootstrap_skill_relative_path(provider, skill.slug)
+		if strings.trim_space(path) == "" { delete(path); continue }
+		builtin_paths[strings.clone(path, context.temp_allocator)] = true
+		append(&files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = strings.clone(strings.trim_left_space(skill.content)), mode = 0o644})
+	}
 	if skills_array, skills_ok := bridge_provider_json_extract_array(manifest_json, "skills"); skills_ok {
 		skill_objs := bridge_provider_json_top_level_objects(skills_array)
 		defer bridge_bootstrap_free_object_slice(skill_objs)
 		for s_obj in skill_objs {
 			name := bridge_provider_json_extract_string(s_obj, "name", "")
 			h := bridge_provider_json_extract_string(s_obj, "hash", "")
+			if compiled, is_builtin := contracts.agent_scaffold_skill(name); is_builtin {
+				bridge_bootstrap_scaffold_drift("skill", name, h, compiled)
+				delete(name); delete(h)
+				continue
+			}
 			content, found := bootstrap_cache_get(cache, h)
 			if !found {
 				delete(name); delete(h)
@@ -978,7 +943,10 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 			content = rendered
 			path := bridge_bootstrap_skill_relative_path(provider, plain_name)
 			delete(plain_name)
-			if strings.trim_space(path) == "" { delete(path); delete(content); continue }
+			if strings.trim_space(path) == "" || path in builtin_paths {
+				if path in builtin_paths do fmt.eprintln("bridge bootstrap skill:", path, "refused: a Hub skill may not replace a built-in skill")
+				delete(path); delete(content); continue
+			}
 			append(&files, Bridge_Bootstrap_File{file_id = strings.clone(path), relative_path = path, kind = "SKILL", content = content, mode = 0o644})
 		}
 	}
@@ -1085,23 +1053,11 @@ bridge_bootstrap_materialize_run_dir :: proc(manifest_json: string, d: Bridge_Bo
 	bridge_prespawn_clean_slate(clean)
 
 	for f in files {
-		rel := strings.trim_left(f.relative_path, "/")
-		if strings.trim_space(rel) == "" do continue
-		full := strings.concatenate({clean, "/", rel})
-		defer delete(full)
-		// Ensure parent dirs (skills live under nested dirs; ctl shim under agent_runtime.CTL_SHIM_DIR).
-		if slash := strings.last_index_byte(full, '/'); slash > 0 {
-			parent := full[:slash]
-			_ = bridge_make_directory_all(parent)
-		}
-		if bridge_bootstrap_write_file(full, f) != nil {
-			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", rel})}
+		// Refuses paths that leave run_dir; creates parent dirs, chmods the ctl shim.
+		if !bridge_bootstrap_place_file(clean, f) {
+			return Bridge_Bootstrap_Result{ok = false, stage = "write_run_dir", detail = strings.concatenate({"failed to write ", f.relative_path})}
 		}
 		if f.kind == "TASK_MD" do bridge_bootstrap_store_task_marker(clean, f)
-		// Executable bit for the ham-ctl shim (mode 0755): owner rwx.
-		if f.mode == 0o755 {
-			bridge_os_make_owner_executable(full)
-		}
 	}
 	if credential != "" {
 		delivered := make([dynamic]string, context.temp_allocator)
@@ -1381,6 +1337,11 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 				delete(rel_path)
 				rel_path = strings.clone("MEMORY.md")
 			}
+			if !bridge_bootstrap_memory_path_allowed(rel_path) {
+				delete(kind)
+				delete(rel_path)
+				return false
+			}
 			h := bridge_bootstrap_memory_hash(f_obj)
 			content := ""
 			if cache != nil {
@@ -1447,4 +1408,16 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 
 	bridge_bootstrap_fileset_store_put(instance_id, provider, files[:])
 	return true
+}
+
+// bridge_bootstrap_scaffold_drift logs when the Hub's copy of compiled
+// scaffolding (by hash) differs from this bridge's. The bridge's copy is used
+// either way (F11); the log shows a Hub/bridge version skew or a tampered Hub.
+bridge_bootstrap_scaffold_drift :: proc(kind, name, hub_hash, compiled: string) {
+	if hub_hash == "" do return
+	want := contracts.agent_scaffold_hash(compiled, context.temp_allocator)
+	if hub_hash == want do return
+	fmt.eprintfln("bridge bootstrap: Hub %s %q differs from this bridge's compiled copy; using the bridge copy", kind, bridge_pty_notice_text(name, PTY_NOTICE_NAME_MAX, context.temp_allocator))
+	// Owner-visible too: the structured bridge log reaches the Hub's per-bridge ring.
+	blog_warn(.agent_scaffold_drift, blog_sym(.stage, .skill if kind == "skill" else .agents_template))
 }

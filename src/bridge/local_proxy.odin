@@ -19,15 +19,20 @@ package main
 // names are deliberately NOT shared with the tunnel_* family: the two directions
 // have different lifecycles and overloading the names makes both harder to debug.
 //
-// AUTH: intentionally permissive, pending REQ-XM-5. Any process that can reach the
-// local endpoint acts with this bridge's owner's authority. That is a deliberate,
-// user-accepted trade recorded in the task, not an oversight. The bridge performs
-// NO authorisation here; the single authorisation decision lives hub-side in
-// bridge_proxy_authorise_target so that hardening is one function to change.
+// AUTH: a caller must be a live local agent and send a loopback Host header, so
+// neither an arbitrary local process nor a web page reaching the port through DNS
+// rebinding acts with this bridge's owner's authority (bridge_local_http_auth_refusal).
+// On Linux/macOS the agent is identified from the calling process on the unix socket
+// (caller_identity.odin; TCP is refused there); elsewhere it presents its per-launch
+// token in X-Heimdall-Agent-Token. The token header is stripped before the request is
+// relayed. Which target sessions a
+// caller may reach is still decided hub-side in bridge_proxy_authorise_target.
 // The feature is ENABLED BY DEFAULT (user decision) and disabled by
 // --no-local-proxy / [bridge] local_proxy_enabled=false.
 
 import contracts "odin_test:contracts"
+import agent_runtime "odin_test:lib/agent_runtime"
+import "core:crypto"
 import local_socket "odin_test:lib/local_socket"
 import "base:runtime"
 import base64 "core:encoding/base64"
@@ -73,6 +78,82 @@ bridge_proxy_looks_like_http :: proc(line: string) -> bool {
 		if strings.has_prefix(line, m) do return true
 	}
 	return false
+}
+
+// BRIDGE_LOCAL_AGENT_TOKEN_HEADER carries the caller's local agent token on the local
+// endpoint's HTTP surfaces (/proxy/ and the telemetry scrapes). A dedicated header, not
+// Authorization, so a relayed app keeps its own Authorization.
+BRIDGE_LOCAL_AGENT_TOKEN_HEADER :: "X-Heimdall-Agent-Token"
+
+// Bridge_Local_Http_Auth is what a local HTTP request head says about its caller.
+// Strings are views into the head.
+Bridge_Local_Http_Auth :: struct {
+	host:        string,
+	host_count:  int,
+	token:       string,
+	token_count: int,
+}
+
+// bridge_local_http_auth_read collects the Host and agent-token headers of a request
+// head (request line, headers, optional blank line).
+bridge_local_http_auth_read :: proc(head: string) -> Bridge_Local_Http_Auth {
+	auth: Bridge_Local_Http_Auth
+	block := head
+	if end := strings.index(block, "\r\n\r\n"); end >= 0 do block = block[:end]
+	first := true
+	for line in strings.split_lines_iterator(&block) {
+		if first { first = false; continue }
+		colon := strings.index_byte(line, ':')
+		if colon <= 0 do continue
+		name := strings.trim_space(line[:colon])
+		value := strings.trim_space(line[colon + 1:])
+		if strings.equal_fold(name, "Host") {
+			auth.host = value
+			auth.host_count += 1
+		} else if strings.equal_fold(name, BRIDGE_LOCAL_AGENT_TOKEN_HEADER) {
+			auth.token = value
+			auth.token_count += 1
+		}
+	}
+	return auth
+}
+
+// bridge_local_agent_token_valid reports whether token is a live local agent token.
+bridge_local_agent_token_valid :: proc(token: string) -> bool {
+	_, ok := bridge_agent_token_verify(token)
+	return ok
+}
+
+// bridge_local_http_auth_refusal decides whether a local HTTP caller may go on
+// (status 0). The Host check comes first and needs no secret: a browser page that
+// reached the loopback port through a rebound DNS name always sends its own name.
+// extra lets a surface accept one more secret (the telemetry scraper's token, which
+// is not an agent). Otherwise the caller must be a live agent: identified from its
+// process on caller's connection where the OS allows it (by_process), else by its
+// per-launch token in the header. `verify` and `by_process` are injectable for tests.
+bridge_local_http_auth_refusal :: proc(auth: Bridge_Local_Http_Auth, verify: proc(string) -> bool = bridge_local_agent_token_valid, extra := "", caller: ^Caller_Conn = nil, by_process := agent_runtime.CALLER_IDENTIFIED_BY_PROCESS) -> Bridge_Proxy_Body_Refusal {
+	if auth.host_count != 1 || !bridge_loopback_host_allowed(auth.host) {
+		return {403, "forbidden_host"}
+	}
+	if extra != "" && auth.token_count == 1 && crypto.compare_constant_time(transmute([]byte)auth.token, transmute([]byte)extra) == 1 {
+		return {}
+	}
+	if by_process {
+		if _, _, ok := caller_identity_authenticate_with(caller, "", true); !ok do return {401, "unidentified_caller"}
+		return {}
+	}
+	if auth.token_count != 1 || auth.token == "" {
+		return {401, "missing_agent_token"}
+	}
+	if !verify(auth.token) do return {401, "invalid_agent_token"}
+	return {}
+}
+
+// bridge_loopback_host_allowed accepts only loopback Host values (127.0.0.1,
+// localhost, [::1], with an optional port), so a web page cannot reach a local
+// listener through DNS rebinding.
+bridge_loopback_host_allowed :: proc(host: string) -> bool {
+	return browser_proxy_host_allowed(host)
 }
 
 // Bridge_Proxy_Request is a parsed local HTTP request line + header block.
@@ -153,10 +234,12 @@ bridge_proxy_parse_request :: proc(head: string, allocator := context.allocator)
 			if strings.contains(value, "chunked") do chunked = true
 		}
 	}
-	// split_lines_iterator consumes header_block; recompute it for the caller.
+	// split_lines_iterator consumes header_block; recompute it for the caller, without
+	// the caller's agent token, which authenticates to this bridge only.
 	if head_end := strings.index(head, "\r\n\r\n"); head_end >= 0 {
 		header_block = head[line_end + 2:head_end + 2]
 	}
+	header_block = bridge_proxy_strip_token_header(header_block, context.temp_allocator)
 
 	req.method = strings.clone(method, allocator)
 	req.session_id = strings.clone(session_id, allocator)
@@ -167,6 +250,27 @@ bridge_proxy_parse_request :: proc(head: string, allocator := context.allocator)
 	req.chunked = chunked
 	req.ok = true
 	return req
+}
+
+// bridge_proxy_strip_token_header drops every X-Heimdall-Agent-Token line from a
+// "Name: Value\r\n..." header block.
+bridge_proxy_strip_token_header :: proc(block: string, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	rest := block
+	for len(rest) > 0 {
+		line := rest
+		next := len(rest)
+		if nl := strings.index(rest, "\r\n"); nl >= 0 {
+			line = rest[:nl]
+			next = nl + 2
+		}
+		rest = rest[next:]
+		colon := strings.index_byte(line, ':')
+		if colon > 0 && strings.equal_fold(strings.trim_space(line[:colon]), BRIDGE_LOCAL_AGENT_TOKEN_HEADER) do continue
+		strings.write_string(&b, line)
+		strings.write_string(&b, "\r\n")
+	}
+	return strings.to_string(b)
 }
 
 // bridge_proxy_open_frame builds the proxy_open frame.
@@ -526,19 +630,9 @@ bridge_proxy_refuse_body :: proc(
 // requests the bridge rejects before anything reaches the hub.
 bridge_proxy_write_local_error :: proc(kind: Bridge_Wrapper_Push_Conn_Kind, tcp: net.TCP_Socket, unix: local_socket.Socket, status: int, message: string) {
 	heap := runtime.heap_allocator()
-	b := strings.builder_make(heap)
-	defer strings.builder_destroy(&b)
-	strings.write_string(&b, "HTTP/1.1 ")
-	strings.write_int(&b, status)
-	strings.write_string(&b, " ")
-	strings.write_string(&b, bridge_proxy_status_text(status))
-	strings.write_string(&b, "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
-	body := strings.concatenate({"{\"error\":\"", message, "\"}"}, heap)
-	defer delete(body, heap)
-	strings.write_int(&b, len(body))
-	strings.write_string(&b, "\r\n\r\n")
-	strings.write_string(&b, body)
-	payload := transmute([]byte)strings.to_string(b)
+	response := bridge_proxy_error_response(status, message, heap)
+	defer delete(response, heap)
+	payload := transmute([]byte)response
 	switch kind {
 	case .TCP:
 		_, _ = net.send_tcp(tcp, payload)
@@ -547,9 +641,25 @@ bridge_proxy_write_local_error :: proc(kind: Bridge_Wrapper_Push_Conn_Kind, tcp:
 	}
 }
 
+// bridge_proxy_error_response is a complete HTTP response carrying {"error":"<message>"}.
+bridge_proxy_error_response :: proc(status: int, message: string, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "HTTP/1.1 ")
+	strings.write_int(&b, status)
+	strings.write_string(&b, " ")
+	strings.write_string(&b, bridge_proxy_status_text(status))
+	strings.write_string(&b, "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+	body := strings.concatenate({"{\"error\":\"", message, "\"}"}, context.temp_allocator)
+	strings.write_int(&b, len(body))
+	strings.write_string(&b, "\r\n\r\n")
+	strings.write_string(&b, body)
+	return strings.to_string(b)
+}
+
 bridge_proxy_status_text :: proc(status: int) -> string {
 	switch status {
 	case 400: return "Bad Request"
+	case 401: return "Unauthorized"
 	case 411: return "Length Required"
 	case 413: return "Content Too Large"
 	case 504: return "Gateway Timeout"
@@ -632,13 +742,18 @@ bridge_proxy_recv_unix :: proc(ctx: rawptr, buf: []byte) -> int {
 	return n
 }
 
-bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string) {
+bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string, caller: ^Caller_Conn = nil) {
 	heap := runtime.heap_allocator()
 	ctx := Bridge_Proxy_Tcp_Ctx{sock = client}
 	head, head_ok := bridge_proxy_read_head(head_in, bridge_proxy_recv_tcp, rawptr(&ctx))
 	defer delete(head, heap)
 	if !head_ok {
 		bridge_proxy_write_local_error(.TCP, client, local_socket.INVALID_SOCKET, 400, "incomplete or oversized request head")
+		net.close(client)
+		return
+	}
+	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), caller = caller); refusal.status != 0 {
+		bridge_proxy_refuse_body(.TCP, client, local_socket.INVALID_SOCKET, bridge_proxy_recv_tcp, rawptr(&ctx), refusal.status, refusal.message)
 		net.close(client)
 		return
 	}
@@ -673,13 +788,18 @@ bridge_local_proxy_serve_tcp :: proc(client: net.TCP_Socket, head_in: string) {
 	bridge_proxy_finish_local(proxy_id)
 }
 
-bridge_local_proxy_serve_unix :: proc(client: local_socket.Socket, head_in: string) {
+bridge_local_proxy_serve_unix :: proc(client: local_socket.Socket, head_in: string, caller: ^Caller_Conn = nil) {
 	heap := runtime.heap_allocator()
 	ctx := Bridge_Proxy_Unix_Ctx{fd = client}
 	head, head_ok := bridge_proxy_read_head(head_in, bridge_proxy_recv_unix, rawptr(&ctx))
 	defer delete(head, heap)
 	if !head_ok {
 		bridge_proxy_write_local_error(.Unix, net.TCP_Socket(0), client, 400, "incomplete or oversized request head")
+		local_socket.close(client)
+		return
+	}
+	if refusal := bridge_local_http_auth_refusal(bridge_local_http_auth_read(head), caller = caller); refusal.status != 0 {
+		bridge_proxy_refuse_body(.Unix, net.TCP_Socket(0), client, bridge_proxy_recv_unix, rawptr(&ctx), refusal.status, refusal.message)
 		local_socket.close(client)
 		return
 	}

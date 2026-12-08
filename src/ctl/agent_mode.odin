@@ -23,7 +23,8 @@ import httpc "odin_test:lib/httpc"
 // local agent token. It never holds or sends a Hub URL or Hub credential; the
 // Bridge is the sole runtime process with Hub access and relays on the agent's
 // behalf. Endpoint discovery: --bridge-endpoint / HEIMDALL_BRIDGE_ENDPOINT.
-// Token discovery: --agent-token / HEIMDALL_AGENT_TOKEN.
+// Token discovery: --agent-token / HEIMDALL_AGENT_TOKEN, only where the bridge
+// cannot identify the calling process (ctl_agent_ready).
 
 // Agent API v2 dispatch (docs/agent-api-redesign.md). Groups: bridge, agents
 // (identity|template|instance), task-chain, task, chat, memory, artifact,
@@ -44,8 +45,8 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 		ctl_secure_form(endpoint, token, action, args)
 		return
 	}
-	if endpoint == "" || token == "" {
-		fmt.println(`{"ok":false,"message":"agent mode requires HEIMDALL_BRIDGE_ENDPOINT and HEIMDALL_AGENT_TOKEN (or --bridge-endpoint/--agent-token)"}`)
+	if !ctl_agent_ready(endpoint, token) {
+		fmt.println(`{"ok":false,"message":"agent mode requires ` + CTL_AGENT_CREDENTIALS_HINT + `"}`)
 		return
 	}
 	switch resource {

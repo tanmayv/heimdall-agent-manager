@@ -41,7 +41,7 @@ export const homeApi = heimdallApi.injectEndpoints({
           return { data: recallFromWire(recall, labels) };
         } catch (error) { return { error: customQueryError(error) as any }; }
       },
-      // Telemetry preferences live on the bridge rows; toggling them refreshes this widget.
+      // The bridge telemetry switch (Settings → Telemetry) invalidates the bridge list, refreshing this widget.
       providesTags: [{ type: 'Bridges', id: 'LIST' }],
     }),
     getHomeTokenUsage: build.query<TokenUsageData, TokenUsageDays>({

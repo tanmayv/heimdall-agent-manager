@@ -8,8 +8,10 @@
 
 import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
+import { sealBridgeOp } from '../sealedOp';
 import type { WireError } from '../wireError';
 import { decryptVaultText, getActiveVaultKey, isVaultArmored } from '../../utils/vaultContent';
+import { openSealedReply } from '../../utils/sealedReply';
 import type { FsReadFileResult } from './projectFs';
 
 // Hover hint for a listing entry whose name_lossy flag is set (shared by every
@@ -63,8 +65,8 @@ export const bridgeFsApi = heimdallApi.injectEndpoints({
       queryFn: async ({ bridgeId, path = '' }) => {
         try {
           const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-          const data = await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs${qs}`);
-          return { data: data as BridgeFsListResult };
+          const data = await openSealedReply<BridgeFsListResult>(await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs${qs}`));
+          return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
@@ -74,8 +76,8 @@ export const bridgeFsApi = heimdallApi.injectEndpoints({
     statBridgePath: build.query<BridgeFsStatResult, { bridgeId: string; path: string }>({
       queryFn: async ({ bridgeId, path }) => {
         try {
-          const data = await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs/stat?path=${encodeURIComponent(path)}`);
-          return { data: data as BridgeFsStatResult };
+          const data = await openSealedReply<BridgeFsStatResult>(await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs/stat?path=${encodeURIComponent(path)}`));
+          return { data };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
         }
@@ -108,7 +110,13 @@ export const bridgeFsApi = heimdallApi.injectEndpoints({
     mkdirBridgePath: build.mutation<BridgeFsMkdirResult, { bridgeId: string; path: string }>({
       queryFn: async ({ bridgeId, path }) => {
         try {
-          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/fs/mkdir`, 'POST', { path });
+          // Sealed for the bridge's fs root (the `root` its listing reports); the
+          // bridge refuses an unsealed mkdir and reads the path from the seal.
+          const listing = await openSealedReply(await cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/fs`));
+          const root = typeof listing?.root === 'string' ? listing.root : '';
+          if (!root) throw new Error('The bridge did not report its file root; the folder was not created');
+          const sealed_op = await sealBridgeOp(bridgeId, 'fs_make_dir', root, { path });
+          const data = await cookieMutation(`/bridges/${encodeURIComponent(bridgeId)}/fs/mkdir`, 'POST', { path, sealed_op });
           return { data: data as BridgeFsMkdirResult };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

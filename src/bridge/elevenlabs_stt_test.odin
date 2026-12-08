@@ -39,7 +39,7 @@ test_scribe_batch_paths_use_sealed_credentials_and_return_transcripts :: proc(t:
 		body = {api_key = "fixture-scribe-key"}}
 	plain, json_err := json.marshal(secret, allocator = context.temp_allocator)
 	if !testing.expect(t, json_err == nil) do return
-	sealed_key, sealed_ok := bridge_encrypt_vault_text(string(plain), &kr, context.temp_allocator)
+	sealed_key, sealed_ok := vault.seal_command_string(string(plain), &kr, context.temp_allocator)
 	if !testing.expect(t, sealed_ok) do return
 	put_error := voice_secret_put(bridge_voice_secret_dir(),
 		{provider_id = secret.provider_id, version = secret.version, sealed = sealed_key}, &kr, bridge_id, secret.boot_id, secret.ts)
