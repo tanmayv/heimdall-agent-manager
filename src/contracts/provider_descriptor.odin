@@ -81,6 +81,10 @@ Provider_Launch_Recipe :: struct {
 	model_flag, prompt_delivery, starter_prompt: string,
 	bootstrap_file, skill_dir:                   string,
 	extension_detect_argv:                       []string,
+	// Startup prompts the bridge answers by itself (Enter, after the parallel
+	// pre-key, when the pattern shows during the startup probe). Compiled, so
+	// the Hub catalog cannot make a bridge send keystrokes to an agent.
+	auto_enter_patterns, auto_enter_pre_keys:    []string,
 }
 
 // PROVIDER_GENERIC_LAUNCH is the recipe of a provider the registry does not
@@ -185,6 +189,8 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read your bootstrap file (CLAUDE.md) for context, identity, and what you can do.",
 			bootstrap_file = "CLAUDE.md", skill_dir = ".claude/skills",
 			extension_detect_argv = {"plugin", "list", "--json"},
+			auto_enter_patterns = {"Choose the text style that looks best with your terminal", "Yes, I trust this folder", "Bypass Permissions mode"},
+			auto_enter_pre_keys = {"Up", "Up", "Down"},
 		},
 		version_format = .Leading_Numeric,
 		config_field = .Config_Dir, config_dir_env = "CLAUDE_CONFIG_DIR", config_dir_default = ".claude",
@@ -246,6 +252,8 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
 			bootstrap_file = "AGENTS.md", skill_dir = ".codex/skills",
 			extension_detect_argv = {"plugin", "list", "--marketplace", "heimdall-codex", "--json"},
+			auto_enter_patterns = {"Do you trust the contents of this directory?", "Allow for this session", "1. Trust and continue"},
+			auto_enter_pre_keys = {"", "", ""},
 		},
 		version_format = .Labelled, version_label = "codex-cli ",
 		config_field = .Home_Path, config_dir_env = "CODEX_HOME", config_dir_default = ".codex",
@@ -291,6 +299,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			yolo_args = {"--yolo"}, model_flag = "--model", prompt_args = {"-i"}, prompt_delivery = "flag-injection",
 			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
 			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
+			auto_enter_patterns = {"Do you trust the files in this folder?"}, auto_enter_pre_keys = {""},
 		},
 		version_format = .Labelled, version_label = "GitHub Copilot CLI ",
 		config_field = .Config_Dir, config_dir_env = "COPILOT_HOME", config_dir_default = ".copilot",
@@ -367,6 +376,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			starter_prompt = "First, run: {ctl_bin} agent start-success. Then read AGENTS.md for context.",
 			bootstrap_file = "AGENTS.md", skill_dir = ".agents/skills",
 			extension_detect_argv = {"plugin", "list", "--json"},
+			auto_enter_patterns = {"Do you trust the contents of this project?"}, auto_enter_pre_keys = {""},
 		},
 		// `agy --version` prints only the version ("1.2.16\n", verified on
 		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
@@ -566,6 +576,8 @@ provider_launch_recipe_matches :: proc(compiled, received: Provider_Launch_Recip
 		strings_equal(compiled.ask_args, received.ask_args) &&
 		strings_equal(compiled.prompt_args, received.prompt_args) &&
 		strings_equal(compiled.extension_detect_argv, received.extension_detect_argv) &&
+		strings_equal(compiled.auto_enter_patterns, received.auto_enter_patterns) &&
+		strings_equal(compiled.auto_enter_pre_keys, received.auto_enter_pre_keys) &&
 		compiled.model_flag == received.model_flag &&
 		compiled.prompt_delivery == received.prompt_delivery &&
 		compiled.starter_prompt == received.starter_prompt &&

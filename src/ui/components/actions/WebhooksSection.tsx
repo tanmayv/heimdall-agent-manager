@@ -1,7 +1,7 @@
 import React from 'react';
 import { Alert, Button, FormField, Input, Panel, StatusPill, Text } from '@ui';
 import { apiAbsoluteUrl } from '../../api/apiBase';
-import { createWebhook, listWebhooks, rotateWebhook, setWebhookEnabled, setWebhookDedupeHeader, type EventWebhook, type WebhookSecret } from '../../api/endpoints/webhooks';
+import { createWebhook, listWebhooks, rotateWebhook, setWebhookEnabled, setWebhookDedupeHeader, setWebhookSigning, type EventWebhook, type WebhookSecret } from '../../api/endpoints/webhooks';
 import { actionErrorText } from './actionModel';
 import './webhooks.css';
 
@@ -11,18 +11,25 @@ function SecretValue({ label, value, id }: { label: string; value: string; id: s
     try { await navigator.clipboard.writeText(value); setNotice('Copied'); }
     catch { setNotice('Could not copy. Select the value and copy it manually.'); }
   }
-  return <div className="webhook-secret-value"><FormField label={label}><Input aria-label={label} data-debug-id={'webhook-' + id} value={value} className="text-code" onChange={() => {}} readOnly /></FormField><Button variant="secondary" data-debug-id={'webhook-copy-' + id} onClick={() => void copy()}>Copy {label === 'Token' ? 'token' : label === 'Header URL' ? 'header URL' : 'secret URL'}</Button><span role="status" className="webhook-copy-notice">{notice}</span></div>;
+  return <div className="webhook-secret-value"><FormField label={label}><Input aria-label={label} data-debug-id={'webhook-' + id} value={value} className="text-code" onChange={() => {}} readOnly /></FormField><Button variant="secondary" data-debug-id={'webhook-copy-' + id} onClick={() => void copy()}>Copy {label.charAt(0).toLowerCase() + label.slice(1)}</Button><span role="status" className="webhook-copy-notice">{notice}</span></div>;
 }
 export function WebhookSecretNotice({ secret, onDismiss }: { secret: WebhookSecret; onDismiss: () => void }) {
   const url = apiAbsoluteUrl('/api/v1/hooks/' + encodeURIComponent(secret.webhook.webhook_id));
   return <Panel className="webhook-secret">
     <Text as="h3" role="heading" id="webhook-secret-title" tabIndex={-1}>Save your webhook credentials now</Text>
     <Text role="body-sm">These credentials are shown once. After you dismiss this panel or leave this page, rotate the token to get new credentials.</Text>
-    <SecretValue label="Token" value={secret.token} id="token" />
-    <SecretValue label="Header URL" value={url} id="header-url" />
-    <Text role="code-sm">Authorization: Bearer YOUR_TOKEN</Text>
-    <Alert tone="warning" title="Keep the secret URL private">Anyone holding the secret URL can post events. Prefer the header URL when your sender supports it.</Alert>
-    <SecretValue label="Secret URL" value={url + '/' + encodeURIComponent(secret.token)} id="secret-url" />
+    {secret.token ? <>
+      <SecretValue label="Token" value={secret.token} id="token" />
+      <SecretValue label="Header URL" value={url} id="header-url" />
+      <Text role="code-sm">Authorization: Bearer YOUR_TOKEN</Text>
+      <Alert tone="warning" title="Keep the secret URL private">Anyone holding the secret URL can post events. Prefer the header URL when your sender supports it.</Alert>
+      <SecretValue label="Secret URL" value={url + '/' + encodeURIComponent(secret.token)} id="secret-url" />
+    </> : null}
+    {secret.signing_secret ? <>
+      <SecretValue label="Signing secret" value={secret.signing_secret} id="signing-secret" />
+      <Text role="body-sm">Every request must also carry the HMAC-SHA256 of its exact body under this secret, as lowercase hex. GitHub sends this header when you set this value as its webhook secret.</Text>
+      <Text role="code-sm">X-Heimdall-Signature-256: sha256=HEX_HMAC_OF_BODY</Text>
+    </> : null}
     <Button variant="secondary" data-debug-id="webhook-secret-dismiss" onClick={onDismiss}>I saved these credentials</Button>
   </Panel>;
 }
@@ -74,7 +81,7 @@ export default function WebhooksSection() {
       if (!mounted.current) return;
       const row = 'webhook' in result ? result.webhook : result;
       setRows(prev => [row, ...prev.filter(item => item.webhook_id !== row.webhook_id)]);
-      if ('token' in result) { setSecret(result); setName(''); }
+      if ('webhook' in result && (result.token || result.signing_secret)) { setSecret(result); if (result.token) setName(''); }
       setConfirmRotate(null);
     } catch (e) { if (mounted.current) setError(actionErrorText(e)); }
     finally { if (mounted.current) setBusy(false); }
@@ -95,11 +102,11 @@ export default function WebhooksSection() {
       <Button type="submit" variant="primary" data-debug-id="webhook-create" disabled={!name.trim() || !validHeader || busy || Boolean(secret)}>Create webhook</Button>
     </form>
     {rows.map(row => <Panel key={row.webhook_id} className="webhook-row">
-      <Text as="h3" role="title">{row.name || 'Unnamed webhook'}</Text><StatusPill className="self-start" tone={row.enabled ? 'success' : 'neutral'}>{row.enabled ? 'Enabled' : 'Disabled'}</StatusPill>
+      <Text as="h3" role="title">{row.name || 'Unnamed webhook'}</Text><StatusPill className="self-start" tone={row.enabled ? 'success' : 'neutral'}>{row.enabled ? 'Enabled' : 'Disabled'}</StatusPill>{row.signing_required ? <StatusPill className="self-start" tone="neutral">Signed requests only</StatusPill> : null}
       <Text role="code-sm" className="webhook-value">{row.webhook_id}</Text>
       <Text role="body-sm" tone="muted">{row.last_received_at ? 'Last received ' + row.last_received_at : 'No events received yet'}</Text>
       <DedupeHeaderEditor row={row} disabled={busy || Boolean(secret)} onSave={value => void mutate(() => setWebhookDedupeHeader(row.webhook_id, value))} />
-      <div className="webhook-actions"><Button variant="secondary" data-debug-id={'webhook-enabled-' + row.webhook_id} disabled={busy || Boolean(secret)} onClick={() => void mutate(() => setWebhookEnabled(row.webhook_id, !row.enabled))}>{row.enabled ? 'Disable' : 'Enable'}</Button><Button variant="secondary" data-debug-id={'webhook-rotate-' + row.webhook_id} disabled={busy || Boolean(secret)} onClick={() => setConfirmRotate(row)}>Rotate token</Button></div>
+      <div className="webhook-actions"><Button variant="secondary" data-debug-id={'webhook-enabled-' + row.webhook_id} disabled={busy || Boolean(secret)} onClick={() => void mutate(() => setWebhookEnabled(row.webhook_id, !row.enabled))}>{row.enabled ? 'Disable' : 'Enable'}</Button><Button variant="secondary" data-debug-id={'webhook-rotate-' + row.webhook_id} disabled={busy || Boolean(secret)} onClick={() => setConfirmRotate(row)}>Rotate token</Button><Button variant="secondary" data-debug-id={'webhook-signing-' + row.webhook_id} disabled={busy || Boolean(secret)} onClick={() => void mutate(() => setWebhookSigning(row.webhook_id, !row.signing_required))}>{row.signing_required ? 'Stop requiring signatures' : 'Require signed requests'}</Button></div>
       {confirmRotate?.webhook_id === row.webhook_id ? <div role="group" aria-label="Confirm token rotation"><Alert tone="warning" title="Replace this webhook’s token?">Both current URLs will stop accepting the old token immediately. Update your sender with the new credentials.</Alert><div className="webhook-actions"><Button variant="secondary" data-debug-id="webhook-rotate-cancel" onClick={() => { setConfirmRotate(null); requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-debug-id="webhook-rotate-' + row.webhook_id + '"]')?.focus()); }} disabled={busy}>Cancel</Button><Button variant="danger" data-debug-id="webhook-rotate-confirm" onClick={() => void mutate(() => rotateWebhook(row.webhook_id))} disabled={busy}>Replace token</Button></div></div> : null}
     </Panel>)}
   </section>;

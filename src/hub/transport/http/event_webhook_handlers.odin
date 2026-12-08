@@ -165,17 +165,22 @@ event_webhook_crud_handler :: proc(ctx:rawptr,req:Request)->Response {
     enabled,ok:=item.(bool)
     if !ok do return event_webhook_status(400,`{"error":"invalid_payload"}`)
     input.enabled=enabled
+   case "signing":
+    signing,ok:=item.(bool)
+    if !ok do return event_webhook_status(400,`{"error":"invalid_payload"}`)
+    input.signing=signing
    case: return event_webhook_status(400,`{"error":"invalid_payload"}`)
    }
   }
  }
- row,token,e:=webhooks.mutate(h.service,owner,id,operation,input)
+ row,token,e,signing_secret:=webhooks.mutate(h.service,owner,id,operation,input)
  defer domain.event_webhook_destroy(&row)
  defer delete(token)
+ defer delete(signing_secret)
  if e.code!=.None do return action_error(e,req.request_id)
  if operation=="delete" do return action_response(req,struct{deleted:bool}{true})
- if token!="" {
-  result:=action_response(req,struct{webhook:domain.Event_Webhook,token:string}{row,token},status)
+ if token!="" || signing_secret!="" {
+  result:=action_response(req,struct{webhook:domain.Event_Webhook,token:string `json:"token,omitempty"`,signing_secret:string `json:"signing_secret,omitempty"`}{row,token,signing_secret},status)
   result.sensitive=true
   return result
  }

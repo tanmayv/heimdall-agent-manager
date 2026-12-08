@@ -1397,6 +1397,7 @@ migration_order :: [?]string {
 	"358_extension_version_sync_0_5_142.sql",
 	"359_extension_version_sync_0_5_143.sql",
 	"360_bridge_telemetry_global.sql",
+	"webhooks_003_signing_secret.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1492,6 +1493,10 @@ run_migrations :: proc(
 		}
 		// Repair a crash after ALTER TABLE but before the migration ledger write.
 		if name == "webhooks_002_dedupe_header.sql" && table_column_exists(conn, "event_webhooks", "dedupe_header") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		if name == "webhooks_003_signing_secret.sql" && table_column_exists(conn, "event_webhooks", "signing_secret") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -2189,6 +2194,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
  if name == "actions_012_trigger_aggregate.sql" do return strings.clone(MIGRATION_ACTIONS_012_TRIGGER_AGGREGATE)
  if name == "actions_011_prompt_expiry.sql" do return strings.clone(MIGRATION_ACTIONS_011_PROMPT_EXPIRY)
 	if name == "webhooks_002_dedupe_header.sql" do return strings.clone(MIGRATION_WEBHOOKS_002_DEDUPE_HEADER)
+	if name == "webhooks_003_signing_secret.sql" do return strings.clone(MIGRATION_WEBHOOKS_003_SIGNING_SECRET)
 	if name == "apps_001.sql" do return strings.clone(MIGRATION_APPS_001)
 	if name == "apps_002_grants.sql" do return strings.clone(MIGRATION_APPS_002_GRANTS)
 	if name == "apps_003_session_run.sql" do return strings.clone(MIGRATION_APPS_003_SESSION_RUN)
@@ -3133,3 +3139,5 @@ MIGRATION_APPS_008_DELETE :: #load("migrations/apps_008_delete.sql", string)
 MIGRATION_WEBHOOKS_001 :: #load("migrations/webhooks_001.sql",string)
 
 MIGRATION_WEBHOOKS_002_DEDUPE_HEADER :: #load("migrations/webhooks_002_dedupe_header.sql",string)
+// Optional HMAC body signing secret for an event webhook ('' = not required).
+MIGRATION_WEBHOOKS_003_SIGNING_SECRET :: #load("migrations/webhooks_003_signing_secret.sql",string)

@@ -38,12 +38,56 @@ pub(crate) fn build_child_env() -> HashMap<String, String> {
         "NO_COLOR",     // service/automation preference; interactive panes support color
     ];
     let mut env: HashMap<String, String> = std::env::vars()
-        .filter(|(k, _)| !DROP.contains(&k.as_str()))
+        .filter(|(k, _)| !DROP.contains(&k.as_str()) && !is_bridge_secret(k))
         .collect();
     env.insert("TERM".into(), "xterm-256color".into());
     // Signal to well-behaved programs that they're on a color-capable terminal.
     env.entry("COLORTERM".into()).or_insert_with(|| "truecolor".into());
     env
+}
+
+/// The bridge's own secrets (its Hub/bridge tokens, vault and enrolment material,
+/// control tokens) are never inherited by a child: a HEIMDALL_/HAM_/NINJY_ name
+/// that names a token, secret, keyring, password, credential or key. A child that
+/// needs one gets it explicitly in its spawn env. Mirrors
+/// bridge_agent_env_is_bridge_secret (src/bridge/agent_env.odin).
+pub(crate) fn is_bridge_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if !["HEIMDALL_", "HAM_", "NINJY_"].iter().any(|p| upper.starts_with(p)) {
+        return false;
+    }
+    ["TOKEN", "SECRET", "KEYRING", "PASSWORD", "PRIVATE_KEY", "CREDENTIAL"]
+        .iter()
+        .any(|w| upper.contains(w))
+        || upper.ends_with("_KEY")
+}
+
+/// Spawn env marker: a comma-separated list of inherited names to remove from
+/// this child (the bridge's [bridge].agent_env_deny). The bridge also sends each
+/// listed name empty, for older hosts; those empty entries are dropped here.
+pub(crate) const ENV_REMOVE_MARKER: &str = "HEIMDALL_ENV_REMOVE";
+
+/// The child's environment: `base` (already filtered) without the names the
+/// request removes, then the request's own pairs.
+pub(crate) fn child_env_with(
+    base: HashMap<String, String>,
+    extra: &[(String, String)],
+) -> Vec<(String, String)> {
+    let remove: Vec<String> = extra
+        .iter()
+        .filter(|(k, _)| k == ENV_REMOVE_MARKER)
+        .flat_map(|(_, v)| v.split(',').map(|n| n.trim().to_string()).collect::<Vec<_>>())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let removed = |k: &str| remove.iter().any(|n| n == k);
+    let mut out: Vec<(String, String)> = base.into_iter().filter(|(k, _)| !removed(k)).collect();
+    for (k, v) in extra {
+        if k == ENV_REMOVE_MARKER || (v.is_empty() && removed(k)) {
+            continue;
+        }
+        out.push((k.clone(), v.clone()));
+    }
+    out
 }
 
 /// One daemon registry and lifecycle for terminal and stdio children.
@@ -145,11 +189,8 @@ impl PtyHost {
         for a in &config.args {
             cmd.arg(a);
         }
-        for (k, v) in build_child_env() {
-            cmd.env(k, v);
-        }
         // Per-instance overrides win over the filtered base env (HOST-1).
-        for (k, v) in &config.extra_env {
+        for (k, v) in child_env_with(build_child_env(), &config.extra_env) {
             cmd.env(k, v);
         }
         if let Some(cwd) = &config.cwd {
@@ -732,6 +773,84 @@ pub(crate) mod tests {
         assert_eq!(cap.rows, 30);
         assert_eq!(cap.cols, 100);
         host.write_input(b"exit\n").unwrap();
+        host.wait_timeout(Duration::from_secs(3));
+    }
+
+    #[test]
+    fn bridge_secrets_are_recognised_by_name() {
+        for name in [
+            "HEIMDALL_VAULT_KEYRING", "HEIMDALL_VAULT_KEY", "HEIMDALL_AGENT_TOKEN", "HEIMDALL_STARTUP_KEY",
+            "HAM_BRIDGE_TOKEN_FILE", "HAM_USER_TOKEN", "HEIMDALL_TELEMETRY_TOKEN", "NINJY_SPIKE_WA_SECRET",
+            "heimdall_whatsapp_app_secret",
+        ] {
+            assert!(is_bridge_secret(name), "{name} is a bridge secret");
+        }
+        for name in [
+            "PATH", "HOME", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+            "HEIMDALL_BRIDGE_ENDPOINT", "HEIMDALL_AGENT_INSTANCE_ID", "HEIMDALL_HOME", "MY_HEIMDALL_TOKEN",
+        ] {
+            assert!(!is_bridge_secret(name), "{name} is not a bridge secret");
+        }
+    }
+
+    #[test]
+    fn child_env_removes_marked_names_and_keeps_explicit_pairs() {
+        let base: HashMap<String, String> = [
+            ("PATH", "/bin"), ("AWS_SECRET_ACCESS_KEY", "aws"), ("GH_TOKEN", "gh"), ("KEEP", "k"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let extra: Vec<(String, String)> = [
+            (ENV_REMOVE_MARKER, "AWS_SECRET_ACCESS_KEY,GH_TOKEN"),
+            ("AWS_SECRET_ACCESS_KEY", ""), // the older-host blank: dropped here
+            ("GH_TOKEN", "explicit"),     // a launch's own value still wins
+            ("HEIMDALL_AGENT_INSTANCE_ID", "inst_1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let env: HashMap<String, String> = child_env_with(base, &extra).into_iter().collect();
+        assert!(!env.contains_key(ENV_REMOVE_MARKER));
+        assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"), "removed, not blanked: {env:?}");
+        assert_eq!(env.get("GH_TOKEN").map(String::as_str), Some("explicit"));
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("k"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+        assert_eq!(env.get("HEIMDALL_AGENT_INSTANCE_ID").map(String::as_str), Some("inst_1"));
+    }
+
+    #[test]
+    fn child_does_not_inherit_bridge_secrets() {
+        if !pty_available() {
+            eprintln!("[skip] no PTY available in this environment");
+            return;
+        }
+        let sh = skip_if_none!(shell(), "sh");
+        // Test-local values; no other test reads them.
+        std::env::set_var("HEIMDALL_VAULT_KEYRING", "vault-secret-f9");
+        std::env::set_var("F9_USER_CREDENTIAL", "user-visible-f9");
+        let host = PtyHost::spawn(SpawnConfig {
+            program: sh,
+            args: vec!["-c".into(), "echo \"K=[$HEIMDALL_VAULT_KEYRING] U=[$F9_USER_CREDENTIAL] D=[$F9_DENIED]\"".into()],
+            rows: 10,
+            cols: 120,
+            login_shell: false,
+            cwd: None,
+            extra_env: vec![
+                (ENV_REMOVE_MARKER.into(), "F9_DENIED".into()),
+                ("F9_DENIED".into(), "".into()),
+            ],
+        })
+        .unwrap();
+        std::env::remove_var("HEIMDALL_VAULT_KEYRING");
+        std::env::remove_var("F9_USER_CREDENTIAL");
+        let ok = wait_for(|| host.capture().lines.iter().any(|l| l.contains("K=[")), Duration::from_secs(3));
+        let lines = host.capture().lines;
+        assert!(ok, "no output: {lines:?}");
+        let line = lines.iter().find(|l| l.contains("K=[")).unwrap();
+        assert!(line.contains("K=[]"), "bridge secret inherited: {line}");
+        assert!(line.contains("U=[user-visible-f9]"), "user credentials stay: {line}");
+        assert!(line.contains("D=[]"), "denied name removed: {line}");
         host.wait_timeout(Duration::from_secs(3));
     }
 }

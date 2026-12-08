@@ -131,6 +131,7 @@ Bridge_Command_Authority :: enum {
 	Unknown,
 	Read_Only, // reads, acks, stream plumbing or in-memory signals; no spawn, write, delete or approval
 	Sealed,    // requires sealed_op (or its own enc_spec / sealed field) from the user's device
+	Pinned,    // spawns only a program, package and arguments compiled or bundled into this bridge; the frame picks only which registered provider
 	Exempt,    // spawns or writes without a device seal today; the reason names its owner
 }
 
@@ -140,7 +141,7 @@ SEALED_OP_COMMANDS :: [?]string{
 	"permission_decision", "browser_config", "bridge_uninstall",
 	"fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete",
 	"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
-	"lsp_start", "shell_set_port",
+	"lsp_start", "shell_set_port", "auto_update_config",
 }
 
 // bridge_command_authority classifies every Hub command type. A new command must be
@@ -155,15 +156,30 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 	case "shell_start", "shell_pty_input", "agent_pty_input", "app_grant_op", "app_prepare", "app_start", "app_run_input",
 	     "app_volume_delete", "app_purge_log", "provider_profile_op", "voice_secret_put", "agent_run_start", "bridge_unseal":
 		return .Sealed, "own seal"
+	case "mcp_transform":
+		// Runs nothing; reads or seals vault content only for a job an approved device
+		// signed a scoped connector consent for (vault.control_job_verify).
+		return .Sealed, "own seal: device-signed connector consent"
+	case "provider_extension_install":
+		// The bridge's bundled extension, registered with the locally resolved provider
+		// CLI (bridge_extension_ensure); a frame names only a registered provider.
+		return .Pinned, "bundled extension, local provider binary"
+	case "install_acp_adapter":
+		// The compiled ACP package at its compiled version (acp_adapter_install).
+		return .Pinned, "compiled ACP adapter package"
 	case "launch_agent", "start_agent", "launch_provider_test", "wake_agent":
 		return .Exempt, "F4: agent launch spec is chosen by the Hub"
 	case "bridge_update":
 		return .Exempt, "F3: release signature verification"
 	case "work_delivery_git", "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
-	case "shell_restart", "context_window_op", "set_telemetry", "auto_update_config", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
-	     "provider_extension_install", "install_acp_adapter", "provider_discover", "provider_models_discover",
-	     "mcp_transform", "app_release", "app_registry", "app_prepare_status", "force_reset_agent", "stop_agent",
+	case "set_telemetry":
+		// Turning telemetry off needs nothing; turning it on follows the account
+		// switch, relayed at every connect, so a per-boot seal cannot carry it.
+		// Metrics go only to the user's own Hub. Deferred by decision (F9).
+		return .Exempt, "residual risk: account telemetry switch"
+	case "shell_restart", "context_window_op", contracts.BRIDGE_EMBEDDING_CONFIG_COMMAND,
+	     "provider_discover", "provider_models_discover", "app_release", "app_registry", "app_prepare_status", "force_reset_agent", "stop_agent",
 	     "shell_kill", "shell_signal", "agent_run_kill", "agent_run_background", "lsp_stop", "lsp_send",
 	     "speech_transcribe", "speech_synthesize", "voice_test", "event_deliver", "bot_deliver",
 	     "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "task_status_changed_notify",

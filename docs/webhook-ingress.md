@@ -7,12 +7,13 @@ Owner APIs require session/user authentication and the `actions` experiment:
 | GET | `/api/v1/webhooks` | Array of webhook records |
 | POST | `/api/v1/webhooks` | `201 {webhook, token}`; token shown once |
 | GET | `/api/v1/webhooks/<id>` | Webhook record |
-| PATCH | `/api/v1/webhooks/<id>` | Webhook record; optional `name` and `enabled` |
+| PATCH | `/api/v1/webhooks/<id>` | Webhook record; optional `name`, `enabled`, `dedupe_header` and `signing`. Turning `signing` on returns `{webhook, signing_secret}` once |
 | DELETE | `/api/v1/webhooks/<id>` | `{deleted: true}` |
-| POST | `/api/v1/webhooks/<id>/rotate` | `{webhook, token}`; token shown once |
+| POST | `/api/v1/webhooks/<id>/rotate` | `{webhook, token}`, plus a new `signing_secret` when signing is on; shown once |
 
-A record has `webhook_id`, `owner_user_id`, `name`, `enabled`, `created_at`,
-`updated_at`, and `last_received_at`. No read API serializes `token_hash`.
+A record has `webhook_id`, `owner_user_id`, `name`, `enabled`, `signing_required`,
+`created_at`, `updated_at`, and `last_received_at`. No read API serializes
+`token_hash` or the signing secret.
 Create accepts optional `name` and `enabled`. Tokens contain 32 CSPRNG bytes encoded
 as URL-safe hex after `whsec_`; SQLite stores only their SHA-256 digest. Rotation
 replaces that digest, invalidating both URL forms immediately.
@@ -52,6 +53,16 @@ Counters use fixed one-minute windows and reset on restart. Failed-auth IP limit
 apply to that client's following requests, including valid ones; they cannot
 consume another IP's per-webhook authenticated budget. Client IP resolution uses
 the existing trusted forwarded-for CIDRs. `429` carries `Retry-After: 60`.
+
+## Optional body signing
+
+With `signing` on, a request also needs `X-Heimdall-Signature-256` (or GitHub's
+`X-Hub-Signature-256`) set to `sha256=` plus the hex HMAC-SHA256 of the exact
+request body under the signing secret (`whsig_` plus 32 CSPRNG bytes as hex).
+A missing or wrong signature gets the same `401` as a wrong token; the token is
+still required. Rotating the token while signing is on also replaces the signing
+secret. Turning `signing` off deletes the secret. The owner's agent `test` send
+is signed by the Hub.
 
 ## Rules and run snapshots
 
