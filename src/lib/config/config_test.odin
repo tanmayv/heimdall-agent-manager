@@ -57,3 +57,12 @@ browser_binary = 'C:/Program Files/Google/Chrome/Application/chrome.exe'
 	testing.expect_value(t, cfg.daemon.data_dir, `C:\Users\me\heimdall`)
 	testing.expect_value(t, cfg.bridge.browser_binary, `C:/Program Files/Google/Chrome/Application/chrome.exe`)
 }
+
+@(test)
+test_parse_config_model_pricing_refresh :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	cfg := default_config()
+	testing.expect(t, !cfg.bridge.model_pricing_refresh_enabled) // opt-in
+	parse_config("[bridge]\nmodel_pricing_refresh_enabled = true\n", &cfg)
+	testing.expect(t, cfg.bridge.model_pricing_refresh_enabled)
+}

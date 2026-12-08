@@ -31,7 +31,8 @@ Agent_Next_Title_Counter_Proc :: proc(ctx: rawptr, agent_id: string, owner_user_
 // only when run_count is newer than the last counted run and not beyond the
 // instance's current run_count; added=false means it was a duplicate/stale.
 Agent_Update_Token_Usage_Proc :: proc(ctx: rawptr, instance_id, bridge_id, usage_json, updated_at: string) -> (bool, domain.Domain_Error)
-Agent_Add_Token_Totals_Proc :: proc(ctx: rawptr, instance_id, bridge_id: string, run_count: int, context_tokens, est_tool_tokens, output_tokens: i64) -> (added: bool, err: domain.Domain_Error)
+// The run's totals include its consumption and cost when the bridge sent them.
+Agent_Add_Token_Totals_Proc :: proc(ctx: rawptr, instance_id, bridge_id: string, run_count: int, totals: domain.Agent_Token_Run_Totals) -> (added: bool, err: domain.Domain_Error)
 
 // User activity stamp (coordinator idle-stop timers, REQ-CIS-1). touch moves
 // agent_instances.user_activity_at forward to `at` (never backwards: an older
@@ -209,9 +210,9 @@ agent_update_token_usage :: proc(repo: ^Agent_Repository, instance_id, bridge_id
 	return repo.update_token_usage(repo.ctx, instance_id, bridge_id, usage_json, updated_at)
 }
 
-agent_add_token_totals :: proc(repo: ^Agent_Repository, instance_id, bridge_id: string, run_count: int, context_tokens, est_tool_tokens, output_tokens: i64) -> (bool, domain.Domain_Error) {
+agent_add_token_totals :: proc(repo: ^Agent_Repository, instance_id, bridge_id: string, run_count: int, totals: domain.Agent_Token_Run_Totals) -> (bool, domain.Domain_Error) {
 	if repo == nil || repo.add_token_totals == nil do return false, {}
-	return repo.add_token_totals(repo.ctx, instance_id, bridge_id, run_count, context_tokens, est_tool_tokens, output_tokens)
+	return repo.add_token_totals(repo.ctx, instance_id, bridge_id, run_count, totals)
 }
 
 

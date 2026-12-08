@@ -12,6 +12,12 @@ package domain
 // its own and has not been restarted). A snapshot whose run_count is already
 // <= token_totals_last_run is the frozen final of a counted run, so adding it
 // again would double count it.
+//
+// Consumption (token usage accuracy chain, REQ-USE-3/7): total_tokens means
+// consumption: the sum of every consumed channel (uncached input + cache read +
+// cache write + output). A run without consumption (older bridge, or counted
+// before migration 353) contributes its old context + output instead and makes
+// the figures partial. Cost sums the runs' costs; cost_flags tells its source.
 
 import "core:slice"
 import "core:strings"
@@ -21,12 +27,36 @@ Chain_Token_Figures :: struct {
 	est_tool_tokens: i64,
 	output_tokens:   i64,
 	runs:            int, // counted runs + the uncounted latest run, if any
+	// Consumption of the runs that reported it (consumption_runs of them).
+	consumed_input:       i64, // uncached input
+	consumed_cache_read:  i64,
+	consumed_cache_write: i64,
+	consumed_output:      i64,
+	consumed_reasoning:   i64, // subset of consumed_output
+	cost_usd_micros:      i64,
+	cost_flags:           int, // AGENT_TOKEN_COST_* bits
+	consumption_runs:     int,
+	// Runs without consumption and their old figure (context + output).
+	legacy_runs:          int,
+	legacy_tokens:        i64,
+}
+
+// chain_token_figures_has_consumption: at least one run reported consumption.
+chain_token_figures_has_consumption :: proc(f: Chain_Token_Figures) -> bool {
+	return f.consumption_runs > 0
+}
+
+// chain_token_figures_partial: some runs only have the legacy figure, so the
+// total mixes real consumption with old context + output estimates.
+chain_token_figures_partial :: proc(f: Chain_Token_Figures) -> bool {
+	return f.legacy_runs > 0
 }
 
 // chain_token_figures_total is the single "tokens used" number the UI and CLI
-// show: context (sum of runs) + output.
+// show: consumption of every run that reported it, plus the legacy
+// context + output figure of every run that did not.
 chain_token_figures_total :: proc(f: Chain_Token_Figures) -> i64 {
-	return f.context_tokens + f.output_tokens
+	return f.consumed_input + f.consumed_cache_read + f.consumed_cache_write + f.consumed_output + f.legacy_tokens
 }
 
 chain_token_figures_add :: proc(dst: ^Chain_Token_Figures, src: Chain_Token_Figures) {
@@ -34,6 +64,32 @@ chain_token_figures_add :: proc(dst: ^Chain_Token_Figures, src: Chain_Token_Figu
 	dst.est_tool_tokens += src.est_tool_tokens
 	dst.output_tokens += src.output_tokens
 	dst.runs += src.runs
+	dst.consumed_input += src.consumed_input
+	dst.consumed_cache_read += src.consumed_cache_read
+	dst.consumed_cache_write += src.consumed_cache_write
+	dst.consumed_output += src.consumed_output
+	dst.consumed_reasoning += src.consumed_reasoning
+	dst.cost_usd_micros += src.cost_usd_micros
+	dst.cost_flags |= src.cost_flags
+	dst.consumption_runs += src.consumption_runs
+	dst.legacy_runs += src.legacy_runs
+	dst.legacy_tokens += src.legacy_tokens
+}
+
+// chain_token_figures_from_run is one run's figures (a live or uncounted run).
+chain_token_figures_from_run :: proc(r: Agent_Token_Run_Totals) -> Chain_Token_Figures {
+	f := Chain_Token_Figures{context_tokens = r.context_tokens, est_tool_tokens = r.est_tool_tokens, output_tokens = r.output_tokens, runs = 1}
+	if r.has_consumption {
+		c := r.consumption
+		f.consumed_input, f.consumed_cache_read, f.consumed_cache_write = c.input, c.cache_read, c.cache_write
+		f.consumed_output, f.consumed_reasoning, f.cost_usd_micros = c.output, c.reasoning, c.cost_usd_micros
+		f.cost_flags = agent_token_cost_flags(c)
+		f.consumption_runs = 1
+	} else {
+		f.legacy_runs = 1
+		f.legacy_tokens = agent_token_run_legacy_tokens(r)
+	}
+	return f
 }
 
 Chain_Token_Instance :: struct {
@@ -119,6 +175,18 @@ chain_token_instance_from :: proc(inst: Agent_Instance) -> Chain_Token_Instance 
 			est_tool_tokens = inst.token_total_est_tool_tokens,
 			output_tokens = inst.token_total_output_tokens,
 			runs = inst.token_runs_counted,
+			consumed_input = inst.token_total_input_uncached,
+			consumed_cache_read = inst.token_total_cache_read,
+			consumed_cache_write = inst.token_total_cache_write,
+			consumed_output = inst.token_total_consumed_output,
+			consumed_reasoning = inst.token_total_reasoning,
+			cost_usd_micros = inst.token_total_cost_usd_micros,
+			cost_flags = inst.token_cost_reported,
+			consumption_runs = inst.token_consumption_runs,
+			// Counted runs that carried no consumption (incl. all runs counted
+			// before migration 353, whose figure the migration copied over).
+			legacy_runs = max(inst.token_runs_counted - inst.token_consumption_runs, 0),
+			legacy_tokens = inst.token_total_legacy_tokens,
 		}
 	}
 	row.lifetime = row.counted
@@ -130,10 +198,7 @@ chain_token_instance_from :: proc(inst: Agent_Instance) -> Chain_Token_Instance 
 			// never counted by the hub, so it is always uncounted here.
 			row.snapshot_counted = u.run_count > 0 && inst.has_token_totals && u.run_count <= inst.token_totals_last_run
 			if !row.snapshot_counted {
-				live_run := Chain_Token_Figures{est_tool_tokens = u.est_tokens_total, runs = 1}
-				if u.has_context do live_run.context_tokens = u.context_tokens
-				if u.has_output_total do live_run.output_tokens = u.output_tokens_total
-				chain_token_figures_add(&row.lifetime, live_run)
+				chain_token_figures_add(&row.lifetime, chain_token_figures_from_run(agent_token_run_totals_from(u)))
 			}
 			if row.live {
 				row.context_pct = agent_token_usage_context_pct(u)
