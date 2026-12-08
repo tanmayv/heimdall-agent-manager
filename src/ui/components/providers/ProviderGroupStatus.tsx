@@ -181,6 +181,8 @@ export function EntryRow({ entry, label, isActive, isNext, skip, onClear, cleari
   /** Restart on this entry (shown only when the entry is pickable). */
   onUse?: () => void; using?: boolean; useDisabled?: boolean;
 }) {
+  const retry = Boolean(skip && skip.reason === 'cooling_down' && onClear);
+  const pick = Boolean(onUse && providerGroupEntryPickable(isActive, skip));
   return (
     <li
       data-debug-id={`provider-group-entry-${entry.position}`}
@@ -191,20 +193,25 @@ export function EntryRow({ entry, label, isActive, isNext, skip, onClear, cleari
       {isActive ? <Badge tone="info" data-debug-id="provider-group-active-badge">Active</Badge> : null}
       {!isActive && isNext ? <Badge tone="neutral">Next</Badge> : null}
       {skip ? <Badge tone={skipIsFailover(skip) ? 'warning' : 'neutral'}>{providerGroupSkipText(skip)}</Badge> : null}
-      {skip && skip.reason === 'cooling_down' && onClear ? (
-        <Button variant="ghost" size="sm" loading={clearing} onClick={onClear}
-          data-debug-id={`provider-group-entry-${entry.position}-retry`} className={touch ? 'min-h-11' : ''}
-          leading={clearing ? undefined : <Icon name="refresh" size="sm" />}>
-          Retry now
-        </Button>
-      ) : null}
-      {onUse && providerGroupEntryPickable(isActive, skip) ? (
-        <Button variant="ghost" size="sm" loading={using} disabled={useDisabled && !using} onClick={onUse}
-          data-debug-id={`provider-group-entry-${entry.position}-use`} className={touch ? 'min-h-11' : ''}
-          aria-label={`Use ${label}`}
-          leading={using ? undefined : <Icon name="play" size="sm" />}>
-          Use this
-        </Button>
+      {retry || pick ? (
+        // The row's actions wrap together, so a narrow row keeps them side by side.
+        <span className="ml-auto flex shrink-0 flex-wrap items-center gap-1">
+          {retry ? (
+            <Button variant="ghost" size="sm" loading={clearing} onClick={onClear}
+              data-debug-id={`provider-group-entry-${entry.position}-retry`} className={touch ? 'min-h-11' : ''}
+              leading={clearing ? undefined : <Icon name="refresh" size="sm" />}>
+              Retry now
+            </Button>
+          ) : null}
+          {pick ? (
+            <Button variant="ghost" size="sm" loading={using} disabled={useDisabled && !using} onClick={onUse}
+              data-debug-id={`provider-group-entry-${entry.position}-use`} className={touch ? 'min-h-11' : ''}
+              aria-label={`Use ${label}`}
+              leading={using ? undefined : <Icon name="play" size="sm" />}>
+              Use this
+            </Button>
+          ) : null}
+        </span>
       ) : null}
     </li>
   );
