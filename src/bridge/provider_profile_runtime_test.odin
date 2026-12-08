@@ -380,7 +380,7 @@ test_profile_extension_detection_uses_child_config_only :: proc(t: ^testing.T) {
 	p1c_put(t, profile_join(cfg, "config.json"), `{"plugins":{"heimdall":{"enabled":false}}}`)
 	p1c_put(t, profile_join(cfg, "plugins/heimdall/plugin.json"), `{"version":"2.0.0"}`)
 	env := []string {
-		strings.concatenate({"GEMINI_CONFIG_DIR=", cfg}, context.temp_allocator),
+		strings.concatenate({"GEMINI_HOME=", cfg}, context.temp_allocator),
 		"HOME=/unrelated-home",
 	}
 	ext := Bridge_Catalog_Extension {

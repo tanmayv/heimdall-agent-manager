@@ -48,7 +48,7 @@ def check_provider(provider, binary, ctl, source, root):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("HEIMDALL_", "CLAUDE_", "CODEX_", "GEMINI_", "XDG_"))}
     env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"),
-               CODEX_HOME=str(home / ".codex"), GEMINI_CONFIG_DIR=str(home / ".gemini"),
+               CODEX_HOME=str(home / ".codex"), GEMINI_HOME=str(home / ".gemini"),
                XDG_CONFIG_HOME=str(home / ".config"),
                XDG_DATA_HOME=str(home / ".local/share"),
                XDG_CACHE_HOME=str(home / ".cache"),

@@ -87,6 +87,8 @@ acp_driver_acp_prompt :: proc(r: ^ACP_Runtime, input: Bridge_Inbox_Input, bootst
         append(&blocks, block)
     }
     raw, _ := json.marshal(struct{sessionId: string, prompt: []json.Value}{r.session, blocks[:]}, allocator = context.temp_allocator)
+    // Before the prompt leaves: the provider's post-turn evidence baseline.
+    acp_turn_outcome_begin(r, input.id)
     if acp_runtime_events.prompt_started != nil do acp_runtime_events.prompt_started(r, input.id, input.voice_input_id)
     if acp_runtime_request(r, "session/prompt", string(raw)) {
         bridge_runtime_note_agent_activity(r.instance, "active", "acp")
@@ -182,6 +184,13 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         case: acp_runtime_error(r, "acp_protocol_error"); return
         }
         acp_permissions_cancel(r)
+        // A provider that reports an upstream failure as a normal turn end
+        // (Antigravity's quota error with end_turn) fails the runtime with the
+        // classified fault, like a failed session/prompt, so the Hub fails over.
+        if fault, failed := acp_turn_outcome_classify(r, string(reason)); failed {
+            acp_runtime_fault_error(r, fault)
+            return
+        }
         if acp_runtime_events.prompt_finished != nil do acp_runtime_events.prompt_finished(r, r.d.current_input, result.result_json, "")
         bridge_inbox_remember(r.inbox, r.d.current_input)
         acp_runtime_replace(&r.d.current_input, ""); acp_runtime_replace(&r.d.phase, "ready")

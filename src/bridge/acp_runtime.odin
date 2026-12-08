@@ -99,6 +99,8 @@ ACP_Runtime :: struct {
     notice_interval_ms: i64,
     inbox_started: bool, // dispatcher enables ticks only after begin/restore
     hint_dispatch_pending: []string, // borrowed within one synchronous prompt call
+    // Per-turn post-turn fault check (acp_turn_outcome.odin); in memory only.
+    turn_outcome: ACP_Turn_Outcome,
 }
 
 // The ownership mutex quiesces external producers before closing a client.
@@ -542,6 +544,7 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
     delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
     acp_fault_record_delete(&r.d.fault)
+    acp_turn_outcome_destroy(&r.turn_outcome)
     bridge_inbox_input_delete(r.d.steering_input)
     for id in r.d.dispatched do delete(id); delete(r.d.dispatched)
     acp_runtime_durable_free_driver_state(acp_runtime_driver(r), &r.d)

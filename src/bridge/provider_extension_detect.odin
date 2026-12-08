@@ -296,7 +296,7 @@ bridge_provider_extension_probe :: proc(binary_path: string, ext: Bridge_Catalog
 // Candidate plugin config/manifest files under the config directory of the
 // provider that owns Antigravity-style plugins, resolved from env (nil: the
 // bridge's environment) by the config-dir resolver. An explicit
-// GEMINI_CONFIG_DIR excludes the bridge HOME's other account.
+// GEMINI_HOME excludes the bridge HOME's other account.
 bridge_extension_plugin_config_paths :: proc(env: []string, plugin_id: string, manifest: bool) -> []string {
 	root := ""
 	for d in contracts.provider_descriptors() {

@@ -31,6 +31,9 @@ TASK_CHAIN_SEARCH_SQLITE_TRANSIENT :: rawptr(~uintptr(0))
 @(default_calling_convention="c")
 foreign task_chain_search_sqlite {
 	sqlite3_open :: proc(filename: cstring, db: [^]Task_Chain_Search_SQLite) -> c.int ---
+	// Read-only opens of a provider's own session log (acp_turn_outcome_antigravity.odin).
+	sqlite3_open_v2 :: proc(filename: cstring, db: [^]Task_Chain_Search_SQLite, flags: c.int, vfs: cstring) -> c.int ---
+	sqlite3_busy_timeout :: proc(db: Task_Chain_Search_SQLite, ms: c.int) -> c.int ---
 	sqlite3_close :: proc(db: Task_Chain_Search_SQLite) -> c.int ---
 	sqlite3_exec :: proc(db: Task_Chain_Search_SQLite, sql: cstring, callback, arg: rawptr, errmsg: [^]cstring) -> c.int ---
 	sqlite3_free :: proc(ptr: rawptr) ---
@@ -49,6 +52,8 @@ foreign task_chain_search_sqlite {
 	sqlite3_bind_int64 :: proc(stmt: Task_Chain_Search_Stmt, index: c.int, value: i64) -> c.int ---
 	sqlite3_column_text :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> cstring ---
 	sqlite3_column_bytes :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> c.int ---
+	sqlite3_column_blob :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> rawptr ---
+	sqlite3_column_type :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> c.int ---
 	sqlite3_column_int64 :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> i64 ---
 	sqlite3_column_double :: proc(stmt: Task_Chain_Search_Stmt, column: c.int) -> c.double ---
 }

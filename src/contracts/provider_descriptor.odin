@@ -26,6 +26,13 @@ Provider_Version_Format :: enum u8 {
 // How the bridge discovers a provider's models (provider_model_discovery.odin).
 Provider_Model_Probe :: enum u8 { None, Claude_Control, Codex_App_Server, Pi_Rpc, Copilot_Rpc, Agy_Models, ACP }
 
+// How the bridge double-checks an ACP prompt turn that ended normally
+// (acp_turn_outcome.odin). Antigravity reports an upstream API failure (quota,
+// rate limit, account verification) as a chat message and stopReason end_turn;
+// its own session log ends that turn with an error step, which the bridge
+// reads to fail the runtime with a classified provider fault.
+Provider_Turn_Outcome :: enum u8 { None, Antigravity_Session_Log }
+
 // Which Heimdall extension mechanism a provider supports (None: not installable).
 Provider_Extension_Kind :: enum u8 { None, Claude_Plugin, Codex_Plugin, Antigravity_Plugin }
 
@@ -77,6 +84,7 @@ Provider_Descriptor :: struct {
 	extension_dir:          string, // variant directory under the extensions bundle
 	extension_marketplace:  string,
 	model_probe:            Provider_Model_Probe,
+	turn_outcome:           Provider_Turn_Outcome,
 	install_hint:           string,
 	auth_guidance:          string,
 	// PTY delivery key data over the defaults (pty_delivery.odin, CONTRACT-17).
@@ -203,8 +211,10 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		// `agy --version` prints only the version ("1.2.16\n", verified on
 		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
 		version_format = .Bare,
-		// No profile field sets it; extension detection reads it.
-		config_dir_env = "GEMINI_CONFIG_DIR", config_dir_default = ".gemini",
+		// No profile field sets it; extension detection and the session-log
+		// reader read it. agy reads GEMINI_HOME (verified on agy 1.5.25), not
+		// GEMINI_CONFIG_DIR.
+		config_dir_env = "GEMINI_HOME", config_dir_default = ".gemini",
 		config_file = "hooks.json",
 		// Its loading of AGENTS.md could not be confirmed.
 		keeps_bootstrap_read = true,
@@ -216,24 +226,49 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		profile_auth_methods = {"oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"},
 		extension = .Antigravity_Plugin, extension_dir = "antigravity",
 		model_probe = .Agy_Models,
+		turn_outcome = .Antigravity_Session_Log,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
 		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host (works over SSH; Google OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
-		// Not probed. Gemini-backed quota is per model, so RESOURCE_EXHAUSTED
-		// (the Google API status name) is entry-scoped, overriding the
-		// generic profile-wide quota rule; auth falls to the generic rules.
+		// Observed (agy 1.5.25, 2026-12-08): an exhausted Google account ends
+		// the turn with end_turn, the chat line "Individual quota reached ...
+		// Resets in 123h22m46s." and an error step whose text is
+		// "RESOURCE_EXHAUSTED (code 429): Individual quota reached ..." with
+		// ErrorInfo reason QUOTA_EXHAUSTED. The bridge's session-log reader
+		// (turn_outcome) turns that step into error_type QUOTA_EXHAUSTED,
+		// RESOURCE_EXHAUSTED (a plain 429 throttle) or VALIDATION_REQUIRED (403
+		// account verification), matched here. Gemini-backed quota is per model,
+		// so quota and rate faults are entry-scoped (failover tries another agy
+		// model before another provider).
 		fault_rules = {
 			pty_rules = {
-				{kind = .Quota_Exhausted, scope = .Entry, phase = .Both, reason_code = "antigravity_resource_exhausted",
+				// Specific to agy's own error rendering, so an agent that merely
+				// mentions a rate limit does not match mid-session.
+				{kind = .Quota_Exhausted, scope = .Entry, phase = .Both, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
-				 patterns = {"RESOURCE_EXHAUSTED"}},
+				 patterns = {"QUOTA_EXHAUSTED", "Individual quota reached"}},
+				{kind = .Rate_Limited, scope = .Entry, phase = .Both, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 patterns = {"RESOURCE_EXHAUSTED (code 429)", "Error 429, Message:"}},
 			},
 			acp_rules = {
-				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
-				 error_types = {"RESOURCE_EXHAUSTED"}},
-				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_resource_exhausted",
+				 error_types = {"QUOTA_EXHAUSTED"}},
+				{kind = .Quota_Exhausted, scope = .Entry, reason_code = "antigravity_quota_exhausted",
 				 default_cooldown_ms = PROVIDER_FAULT_QUOTA_COOLDOWN_MS,
+				 message_substrings = {"QUOTA_EXHAUSTED", "Individual quota reached"}},
+				{kind = .Rate_Limited, scope = .Entry, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
+				 error_types = {"RESOURCE_EXHAUSTED"}, http_statuses = {429}},
+				// An RPC error naming RESOURCE_EXHAUSTED without a status stays
+				// entry-scoped instead of the generic profile-wide quota rule.
+				{kind = .Rate_Limited, scope = .Entry, reason_code = "antigravity_rate_limited",
+				 default_cooldown_ms = PROVIDER_FAULT_RATE_COOLDOWN_MS,
 				 message_substrings = {"RESOURCE_EXHAUSTED"}},
+				// 403 PERMISSION_DENIED with ErrorInfo VALIDATION_REQUIRED: the
+				// Google account must be verified in a browser.
+				{kind = .Auth_Required, scope = .Profile, reason_code = "antigravity_verification_required",
+				 error_types = {"VALIDATION_REQUIRED"}},
 			},
 		},
 	},

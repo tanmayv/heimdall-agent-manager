@@ -2,6 +2,7 @@ package contracts
 
 import "core:encoding/json"
 import "core:strings"
+import "core:time"
 import jsonx "odin_test:lib/jsonx"
 
 // Provider faults (REQ-DET-1, REQ-DET-2): one classification of "this provider
@@ -334,7 +335,8 @@ pty_rule_fault :: proc(rule: Pty_Fault_Rule, normalized_text: string, phase: Pro
 // (session setup = Startup, a prompt turn = Runtime). provider_rules are tried
 // before DEFAULT_ACP_FAULT_RULES; the first matching rule wins. A retry hint
 // in data_json (retry_after_ms / retryAfterMs in ms, retry_after / retryAfter /
-// retryAfterSeconds in seconds) or in the message text overrides the rule's
+// retryAfterSeconds in seconds, else a future reset time: rateLimit.resetsAt,
+// resetsAt, resets_at or reset_at) or in the message text overrides the rule's
 // default cooldown.
 match_acp_fault :: proc(provider_rules: []Acp_Fault_Rule, input: Acp_Fault_Input, phase: Provider_Fault_Phase) -> (fault: Provider_Fault, ok: bool) {
 	in_ := input
@@ -407,7 +409,10 @@ Acp_Fault_Data :: struct {
 // codexErrorInfo ("usageLimitExceeded", or an object keyed by the variant),
 // claude -p json api_error ("usage_limit_reached") / api_error_type, and the
 // common type / code / status / retry-after members. It looks at the top level
-// and one nested "error" object.
+// and one nested "error" object. Without a retry-after member, a provider-stated
+// reset time sets the hint: claude-agent-acp data.rateLimit.resetsAt, or
+// resetsAt / resets_at / reset_at at the top level or one object down (epoch
+// seconds or an RFC 3339 time; only a future time counts).
 //
 // error_type is picked in two passes so an envelope discriminator never
 // shadows the real error: first the specific keys, nested "error" object
@@ -433,7 +438,69 @@ acp_fault_data_parse :: proc(data_json: string) -> (out: Acp_Fault_Data) {
 
 	acp_fault_data_read_numbers(top, &out)
 	if has_nested do acp_fault_data_read_numbers(nested, &out)
+	if out.retry_after_ms <= 0 do out.retry_after_ms = acp_fault_data_reset_ms(top, time.now())
 	return
+}
+
+// The keys a provider states its reset time under, epoch seconds or RFC 3339.
+@(private = "file")
+ACP_FAULT_RESET_KEYS := [?]string{"resetsAt", "resets_at", "reset_at"}
+
+// acp_fault_data_reset_ms is the time from now until a reset time stated in
+// obj, its "rateLimit" / "rate_limit" object or any other object one level
+// down; 0 when none is stated or it is not in the future. Capped at
+// PROVIDER_FAULT_MAX_RETRY_MS.
+@(private = "file")
+acp_fault_data_reset_ms :: proc(obj: json.Object, now: time.Time) -> i64 {
+	if ms := acp_fault_reset_in(obj, now); ms > 0 do return ms
+	for key in ([]string{"rateLimit", "rate_limit"}) {
+		if sub, ok := obj[key].(json.Object); ok {
+			if ms := acp_fault_reset_in(sub, now); ms > 0 do return ms
+		}
+	}
+	for _, v in obj {
+		if sub, ok := v.(json.Object); ok {
+			if ms := acp_fault_reset_in(sub, now); ms > 0 do return ms
+		}
+	}
+	return 0
+}
+
+@(private = "file")
+acp_fault_reset_in :: proc(obj: json.Object, now: time.Time) -> i64 {
+	for key in ACP_FAULT_RESET_KEYS {
+		if at, ok := provider_fault_reset_time(obj[key]); ok {
+			ms := time.duration_milliseconds(time.diff(now, at))
+			if ms >= 1 do return min(i64(ms), PROVIDER_FAULT_MAX_RETRY_MS)
+		}
+	}
+	return 0
+}
+
+// provider_fault_reset_time reads a reset time: epoch seconds (a number; a
+// value above 1e11 is taken as epoch milliseconds) or an RFC 3339 string.
+provider_fault_reset_time :: proc(v: json.Value) -> (time.Time, bool) {
+	#partial switch x in v {
+	case json.Integer:
+		if x <= 0 do return {}, false
+		if x > 100_000_000_000 do return time.unix(0, i64(x) * i64(time.Millisecond)), true
+		return time.unix(i64(x), 0), true
+	case json.Float:
+		if x <= 0 do return {}, false
+		if x > 1e11 do return time.unix(0, i64(x * f64(time.Millisecond))), true
+		return time.unix(0, i64(x * f64(time.Second))), true
+	case json.String:
+		return provider_fault_rfc3339(string(x))
+	}
+	return {}, false
+}
+
+// provider_fault_rfc3339 parses a whole RFC 3339 / ISO 8601 UTC-offset time.
+provider_fault_rfc3339 :: proc(s: string) -> (time.Time, bool) {
+	if s == "" do return {}, false
+	t, consumed := time.rfc3339_to_time_utc(s)
+	if consumed != len(s) do return {}, false
+	return t, true
 }
 
 // acp_fault_data_type is the first usable string under keys (a codexErrorInfo
@@ -571,11 +638,16 @@ provider_fault_retry_after_from_text :: proc(normalized: string) -> (ms: i64, ok
 
 // parse_duration_prefix reads "<spaces><digits><spaces?><unit?>" from the start
 // of s. Units: ms, s/sec/second(s), m/min/minute(s), h/hr/hour(s), d/day(s);
-// none = seconds.
+// none = seconds. A compound Go duration ("123h22m46s", "4m42s", "1.5s", as
+// Antigravity prints "Resets in 123h22m46s") is summed.
 @(private = "file")
 parse_duration_prefix :: proc(s: string) -> (i64, bool) {
 	i := 0
 	for i < len(s) && s[i] == ' ' do i += 1
+	// A Go duration ends at a non-letter (so "5min" is not "5m" + "in").
+	if ms, n, ok := provider_fault_go_duration(s[i:]); ok && ms > 0 {
+		if end := i + n; end >= len(s) || !(s[end] >= 'a' && s[end] <= 'z') do return ms, true
+	}
 	start := i
 	n: i64 = 0
 	for i < len(s) && s[i] >= '0' && s[i] <= '9' && i - start < 9 {
@@ -596,4 +668,52 @@ parse_duration_prefix :: proc(s: string) -> (i64, bool) {
 	case "d", "day", "days":                                 return n * PROVIDER_FAULT_DAY_MS, true
 	}
 	return 0, false
+}
+
+// provider_fault_go_duration reads a Go time.Duration string ("123h22m46s",
+// "9.317305536s", "500ms") from the start of s: one or more <number><unit>
+// parts with no spaces, units h, m, s, ms, us/µs/μs, ns. ms is the summed
+// length in milliseconds (fractions truncated), capped at
+// PROVIDER_FAULT_MAX_RETRY_MS; consumed is the number of bytes read. ok is
+// false when s does not start with such a part.
+provider_fault_go_duration :: proc(s: string) -> (ms: i64, consumed: int, ok: bool) {
+	total: f64 = 0
+	i := 0
+	for {
+		j := i
+		digits_start := j
+		whole: f64 = 0
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' && j - digits_start < 12 {
+			whole = whole * 10 + f64(s[j] - '0')
+			j += 1
+		}
+		if j == digits_start || (j < len(s) && s[j] >= '0' && s[j] <= '9') do break
+		if j + 1 < len(s) && s[j] == '.' && s[j + 1] >= '0' && s[j + 1] <= '9' {
+			j += 1
+			scale: f64 = 0.1
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				whole += f64(s[j] - '0') * scale
+				scale /= 10
+				j += 1
+			}
+		}
+		unit_ms: f64
+		switch {
+		case strings.has_prefix(s[j:], "ms"):        unit_ms = 1; j += 2
+		case strings.has_prefix(s[j:], "ns"):        unit_ms = 1e-6; j += 2
+		case strings.has_prefix(s[j:], "us"):        unit_ms = 1e-3; j += 2
+		case strings.has_prefix(s[j:], "\u00b5s"):   unit_ms = 1e-3; j += 3 // µ (U+00B5)
+		case strings.has_prefix(s[j:], "\u03bcs"):   unit_ms = 1e-3; j += 3 // μ (U+03BC)
+		case strings.has_prefix(s[j:], "h"):         unit_ms = f64(PROVIDER_FAULT_HOUR_MS); j += 1
+		case strings.has_prefix(s[j:], "m"):         unit_ms = f64(PROVIDER_FAULT_MINUTE_MS); j += 1
+		case strings.has_prefix(s[j:], "s"):         unit_ms = f64(PROVIDER_FAULT_SECOND_MS); j += 1
+		case:                                        unit_ms = 0
+		}
+		if unit_ms == 0 do break
+		total += whole * unit_ms
+		i = j
+		ok = true
+	}
+	if !ok do return 0, 0, false
+	return i64(min(total, f64(PROVIDER_FAULT_MAX_RETRY_MS))), i, true
 }

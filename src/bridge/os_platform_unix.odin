@@ -179,6 +179,15 @@ bridge_os_socket_file_identity :: proc(path: string) -> (Pty_Host_Daemon_Identit
 	}, true
 }
 
+// bridge_os_file_dev_ino is the identity (device, inode) of path itself (a
+// link is not followed). ok=false when path cannot be stat'ed.
+bridge_os_file_dev_ino :: proc(path: string) -> (dev, ino: u64, ok: bool) {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	st: posix.stat_t
+	if posix.lstat(cpath, &st) != .OK do return 0, 0, false
+	return u64(st.st_dev), u64(st.st_ino), true
+}
+
 // bridge_os_private_dir_name is the per-user directory under the scratch root that
 // holds sockets whose natural path is too long ("heimdall-<euid>").
 bridge_os_private_dir_name :: proc() -> string {

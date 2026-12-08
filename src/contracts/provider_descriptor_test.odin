@@ -113,7 +113,7 @@ provider_config_dir_precedence :: proc(t: ^testing.T) {
 	codex, _ := provider_descriptor("codex")
 	testing.expect(t, codex.config_field == .Home_Path && codex.config_dir_env == "CODEX_HOME")
 	testing.expect_value(t, provider_config_dir_resolve(codex, "", "", "/home/u"), "/home/u/.codex")
-	// Antigravity profiles have no config field: only GEMINI_CONFIG_DIR or ~/.gemini.
+	// Antigravity profiles have no config field: only GEMINI_HOME or ~/.gemini.
 	agy, _ := provider_descriptor("antigravity")
 	testing.expect_value(t, provider_config_dir_resolve(agy, "/ignored", "", "/home/u"), "/home/u/.gemini")
 	testing.expect_value(t, provider_config_dir_resolve(agy, "", "/g", "/home/u"), "/g")

@@ -1,6 +1,8 @@
 package contracts
 
+import "core:fmt"
 import "core:testing"
+import "core:time"
 
 // Real outputs captured by probe task_18ef08fe06d561b4 (2026-12-07, sanitized).
 @(private = "file") CLAUDE_QUOTA_TUI :: "  \x1b[31m⎿  You've hit your weekly limit · resets 10:30pm (Asia/Kolkata)\x1b[0m\n⚠ Usage limit reached · limit resets 10:30pm   Continuing automatically at 10:30pm · Esc to cancel"
@@ -8,6 +10,14 @@ import "core:testing"
 @(private = "file") KIRO_AUTH_TUI :: "You are not logged in. Login now?\n❯ Yes\n  No"
 @(private = "file") PI_QUOTA_TUI :: "Error: Codex error: The usage limit has been reached\nIf this looks like a pi bug, use /bug to send a report to the developers."
 @(private = "file") PI_AUTH_TUI :: "Error: No API key found for anthropic.\nUse /login to log into a provider via OAuth or API key."
+// agy 1.5.25 (riverwood, 2026-12-08): the ACP chat line and the session log's
+// error-step text for an exhausted Google account.
+@(private = "file") AGY_QUOTA_CHAT :: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 123h22m46s.\n"
+@(private = "file") AGY_QUOTA_STEP :: "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 123h22m46s.\u001aHTTP 429 Too Many Requests\n\n{\n  \"error\": {\n    \"code\": 429,\n    \"details\": [{\"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\", \"reason\": \"QUOTA_EXHAUSTED\"}],\n    \"status\": \"RESOURCE_EXHAUSTED\"\n  }\n}"
+// t3code AntigravityTurnOutcome.test.ts samples (agy 1.4.5 and 1.5).
+@(private = "file") AGY_T3_QUOTA :: "Error 429, Message: Quota exhausted for test model., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]"
+@(private = "file") AGY_T3_RATE :: "Error 429, Message: Resource has been exhausted (e.g. check quota)., Status: RESOURCE_EXHAUSTED, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:cloudcode-pa.googleapis.com reason:RATE_LIMIT_EXCEEDED] map[@type:type.googleapis.com/google.rpc.RetryInfo retryDelay:42s]]"
+@(private = "file") AGY_T3_STATUS_QUOTA :: "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4m42s."
 
 @(test)
 test_provider_fault_names_round_trip :: proc(t: ^testing.T) {
@@ -74,7 +84,11 @@ test_match_pty_fault_observed_provider_outputs :: proc(t: ^testing.T) {
 		{"pi", PI_QUOTA_TUI, .Runtime, .Quota_Exhausted, .Profile, "pi_usage_limit"},
 		{"pi", PI_AUTH_TUI, .Runtime, .Auth_Required, .Profile, "pi_auth_required"},
 		{"copilot", "Authorization error. Your credentials may be expired or invalid.", .Startup, .Auth_Required, .Profile, "copilot_auth_required"},
-		{"antigravity", "Error 429: RESOURCE_EXHAUSTED for model gemini-3-pro", .Runtime, .Quota_Exhausted, .Entry, "antigravity_resource_exhausted"},
+		{"antigravity", AGY_QUOTA_CHAT, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_QUOTA_STEP, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_T3_QUOTA, .Runtime, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{"antigravity", AGY_T3_RATE, .Runtime, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+		{"antigravity", AGY_T3_STATUS_QUOTA, .Startup, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
 	}
 	for c in cases {
 		f, ok := provider_match_pty_fault(c.provider, c.screen, c.phase)
@@ -290,4 +304,125 @@ test_match_acp_fault_envelope_type_does_not_shadow_error :: proc(t: ^testing.T) 
 	// An envelope alone classifies nothing.
 	_, ok = match_acp_fault(nil, {code = -32603, data_json = `{"type":"error"}`}, .Runtime)
 	testing.expect(t, !ok)
+}
+
+// Antigravity at runtime: only its own error renderings match, never an agent's
+// prose about rate limits or quotas; the reset hint is the compound duration.
+@(test)
+test_antigravity_pty_rules_runtime :: proc(t: ^testing.T) {
+	f, ok := provider_match_pty_fault("antigravity", AGY_QUOTA_CHAT, .Runtime)
+	testing.expect(t, ok)
+	testing.expect_value(t, f.retry_after_ms, 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS)
+	f, ok = provider_match_pty_fault("antigravity", AGY_T3_RATE, .Runtime)
+	testing.expect(t, ok && f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS, "a rate limit without a reset keeps the default")
+	prose := []string{
+		"I hit a rate limit earlier, so I will retry after the build finishes.",
+		"The API returns 429 Too Many Requests when the quota is exceeded; handle RESOURCE_EXHAUSTED in the client.",
+	}
+	for text in prose {
+		_, hit := provider_match_pty_fault("antigravity", text, .Runtime)
+		testing.expectf(t, !hit, "agent prose matched: %q", text)
+	}
+}
+
+@(test)
+test_antigravity_acp_rules :: proc(t: ^testing.T) {
+	Case :: struct { input: Acp_Fault_Input, kind: Provider_Fault_Kind, scope: Provider_Fault_Scope, reason: string }
+	cases := []Case{
+		// What the bridge's session-log reader builds (acp_turn_outcome_antigravity.odin).
+		{{error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP, data_json = `{"status":429}`}, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{{error_type = "RESOURCE_EXHAUSTED", message = "Resource has been exhausted (e.g. check quota).", data_json = `{"status":429}`}, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+		{{error_type = "VALIDATION_REQUIRED", message = "Verify your account to continue.", data_json = `{"status":403}`}, .Auth_Required, .Profile, "antigravity_verification_required"},
+		// A JSON-RPC error carrying the same text.
+		{{code = -32603, message = AGY_T3_STATUS_QUOTA}, .Quota_Exhausted, .Entry, "antigravity_quota_exhausted"},
+		{{code = -32603, message = "RESOURCE_EXHAUSTED: try later"}, .Rate_Limited, .Entry, "antigravity_rate_limited"},
+	}
+	for c in cases {
+		f, ok := provider_match_acp_fault("antigravity", c.input, .Runtime)
+		testing.expectf(t, ok && f.kind == c.kind && f.scope == c.scope && f.reason_code == c.reason, "%v: got %v %v", c.input.error_type, f, ok)
+	}
+	// The real string's reset ("Resets in 123h22m46s") becomes the cooldown.
+	f, _ := provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS)
+	// A structured hint wins over the text.
+	f, _ = provider_match_acp_fault("antigravity", {error_type = "QUOTA_EXHAUSTED", message = AGY_QUOTA_STEP, data_json = `{"retry_after_ms":5000}`}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, i64(5000))
+}
+
+@(test)
+test_provider_fault_compound_durations :: proc(t: ^testing.T) {
+	Case :: struct { text: string, ms: i64, ok: bool }
+	cases := []Case{
+		{"resets in 123h22m46s.", 123 * PROVIDER_FAULT_HOUR_MS + 22 * PROVIDER_FAULT_MINUTE_MS + 46 * PROVIDER_FAULT_SECOND_MS, true},
+		{"resets in 4m42s.", 4 * PROVIDER_FAULT_MINUTE_MS + 42 * PROVIDER_FAULT_SECOND_MS, true},
+		{"retry after 1m30s", 90 * PROVIDER_FAULT_SECOND_MS, true},
+		{"retry after 1.5s", 1500, true},
+		{"retry in 2h500ms", 2 * PROVIDER_FAULT_HOUR_MS + 500, true},
+		// A long unit word is still the old single-number form.
+		{"try again in 5min", 5 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"try again in 5 minutes", 5 * PROVIDER_FAULT_MINUTE_MS, true},
+		{"resets in 9999h", PROVIDER_FAULT_MAX_RETRY_MS, true},
+	}
+	for c in cases {
+		ms, ok := provider_fault_retry_after_from_text(c.text)
+		testing.expectf(t, ok == c.ok && ms == c.ms, "%q: got %d,%v", c.text, ms, ok)
+	}
+	Go :: struct { text: string, ms: i64, consumed: int, ok: bool }
+	gos := []Go{
+		{"122h59m9.317305536s", 122 * PROVIDER_FAULT_HOUR_MS + 59 * PROVIDER_FAULT_MINUTE_MS + 9317, 19, true},
+		{"442749.317305536s\"", 442749317, 17, true},
+		{"42s]", 42 * PROVIDER_FAULT_SECOND_MS, 3, true},
+		{"1500\u00b5s", 1, 7, true},
+		{"5 minutes", 0, 0, false},
+		{"h5", 0, 0, false},
+	}
+	for c in gos {
+		ms, n, ok := provider_fault_go_duration(c.text)
+		testing.expectf(t, ok == c.ok && ms == c.ms && n == c.consumed, "%q: got %d,%d,%v", c.text, ms, n, ok)
+	}
+}
+
+// A provider-stated reset time (claude-agent-acp data.rateLimit.resetsAt,
+// resetsAt / resets_at / reset_at) sets the cooldown when no retry-after is
+// given; a past or garbled time keeps the rule default.
+@(test)
+test_match_acp_fault_reset_time :: proc(t: ^testing.T) {
+	now := time.now()
+	in_hour := time.time_to_unix(now) + 3600
+	near :: proc(got, want: i64) -> bool { return got <= want && got > want - 5 * PROVIDER_FAULT_SECOND_MS }
+	hour := PROVIDER_FAULT_HOUR_MS
+	data := []string{
+		fmt.tprintf(`{{"errorKind":"rate_limit","rateLimit":{{"resetsAt":%d}}}}`, in_hour),
+		fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, in_hour),
+		fmt.tprintf(`{{"error":{{"type":"rate_limit_error","resets_at":%d}}}}`, in_hour),
+		fmt.tprintf(`{{"errorKind":"rate_limit","reset_at":"%s"}}`, iso(time.time_add(now, time.Hour))),
+		fmt.tprintf(`{{"errorKind":"rate_limit","rateLimit":{{"resetsAt":%d}}}}`, in_hour * 1000),
+	}
+	for d in data {
+		f, ok := match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
+		testing.expectf(t, ok && near(f.retry_after_ms, hour), "%s: got %d", d, f.retry_after_ms)
+	}
+	// Capped at the 7-day maximum.
+	far := fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) + 30 * 86400)
+	f, _ := match_acp_fault(nil, {code = -32603, data_json = far}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, PROVIDER_FAULT_MAX_RETRY_MS)
+	// A retry-after member wins over a reset time.
+	both := fmt.tprintf(`{{"errorKind":"rate_limit","retryAfter":12,"resetsAt":%d}}`, in_hour)
+	f, _ = match_acp_fault(nil, {code = -32603, data_json = both}, .Runtime)
+	testing.expect_value(t, f.retry_after_ms, 12 * PROVIDER_FAULT_SECOND_MS)
+	for d in ([]string{
+		fmt.tprintf(`{{"errorKind":"rate_limit","resetsAt":%d}}`, time.time_to_unix(now) - 60),
+		`{"errorKind":"rate_limit","resetsAt":"next tuesday"}`,
+		`{"errorKind":"rate_limit","resetsAt":-5}`,
+	}) {
+		f, _ = match_acp_fault(nil, {code = -32603, data_json = d}, .Runtime)
+		testing.expectf(t, f.retry_after_ms == PROVIDER_FAULT_RATE_COOLDOWN_MS, "%s: got %d", d, f.retry_after_ms)
+	}
+}
+
+@(private = "file")
+iso :: proc(t: time.Time) -> string {
+	y, mon, d := time.date(t)
+	h, m, s := time.clock(t)
+	return fmt.tprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, int(mon), d, h, m, s)
 }
