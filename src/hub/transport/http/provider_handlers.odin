@@ -223,8 +223,10 @@ write_bridge_provider_extension_json :: proc(
 }
 
 // write_bridge_provider_profile_config_dir_json tells the UI which provider
-// profile field holds the provider's config directory and the env var the CLI
-// reads it from (provider registry); null when profiles have no such field.
+// profile field holds the provider's config directory, the env var the CLI
+// reads it from and (generated) whether a blank field on a non-default
+// profile means a private directory (provider registry); null when profiles
+// have no such field.
 write_bridge_provider_profile_config_dir_json :: proc(b: ^strings.Builder, provider: string) {
 	strings.write_string(b, ",\"profile_config_dir\":")
 	d, ok := contracts.provider_descriptor(provider)
@@ -242,7 +244,10 @@ write_bridge_provider_profile_config_dir_json :: proc(b: ^strings.Builder, provi
 	}
 	strings.write_string(b, "{\"field\":\""); strings.write_string(b, field)
 	strings.write_string(b, "\",\"env\":\""); write_handler_json_string(b, d.config_dir_env)
-	strings.write_string(b, "\"}")
+	strings.write_byte(b, '"')
+	// Non-default profiles that leave the field blank get a private directory.
+	if d.private_home.generated do strings.write_string(b, ",\"generated\":true")
+	strings.write_byte(b, '}')
 }
 
 // write_bridge_provider_profile_fields_json tells the UI which provider-specific

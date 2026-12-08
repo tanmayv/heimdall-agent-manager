@@ -350,6 +350,14 @@ acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false, fault 
 }
 
 acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
+    // A profile with a private home signs in there, not in the bridge's own one.
+    sign_in := ""
+    // The stored record is enough (names and paths only), so no runtime prepare.
+    if records, perr := profile_list(); perr == .None {
+        for &rec in records do if rec.profile_id == r.profile && rec.provider == r.provider {
+            if env := profile_sign_in_env(&rec); env != "" do sign_in = strings.concatenate({" Sign this profile in with ", env, " set."}, context.temp_allocator)
+        }
+    }
     context.allocator = runtime.heap_allocator()
     hash := bridge_local_hash_token(r.epoch); defer delete(hash)
     id := strings.concatenate({"acpauth_", strings.trim_prefix(hash, "sha1:")})
@@ -358,7 +366,7 @@ acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
     for p in bridge_permission_pending { if p.agent_instance_id == r.instance && p.request_id == id { delete(id); return } }
     append(&bridge_permission_pending, Bridge_Permission_Pending{
         request_id = id, agent_instance_id = strings.clone(r.instance), provider = strings.clone(r.provider),
-        kind = "startup", summary = strings.concatenate({"ACP authentication required for profile ", r.profile, ". ", bridge_provider_traits(r.provider).auth_guidance}),
+        kind = "startup", summary = strings.concatenate({"ACP authentication required for profile ", r.profile, ". ", bridge_provider_traits(r.provider).auth_guidance, sign_in}),
         input = `{"reason":"acp_auth_required","actions":[]}`, created_unix_ms = bridge_runtime_now_ms(), generation = 1,
     })
     bridge_blockers_touch_locked(r.instance)

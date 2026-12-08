@@ -84,6 +84,7 @@ test_profile_env_fields_and_secrets_come_from_descriptor :: proc(t: ^testing.T) 
 	agy := Provider_Profile{profile_id = "agy_work", provider = "antigravity",
 		config = {api_key = "k", gcp_project = "proj", gcp_location = "loc", auth_method = "agent-platform"}}
 	plan := profile_env_plan(&agy)
+	// Unsaved (created_at 0): no generated home, only the descriptor's fields.
 	want := [][2]string{{"GEMINI_API_KEY", "k"}, {"GOOGLE_CLOUD_PROJECT", "proj"}, {"GOOGLE_CLOUD_LOCATION", "loc"}}
 	testing.expect_value(t, len(plan.set), len(want))
 	for pair, i in want do if i < len(plan.set) do testing.expect(t, plan.set[i] == pair)

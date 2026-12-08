@@ -39,6 +39,24 @@ Provider_Extension_Kind :: enum u8 { None, Claude_Plugin, Codex_Plugin, Antigrav
 // Which provider-profile field holds the provider's config directory.
 Provider_Config_Field :: enum u8 { None, Config_Dir, Home_Path }
 
+// A private config home for profiles other than the provider's default one
+// (Antigravity; t3code antigravityAuthSupport.ts). Without it every profile
+// shares the bridge user's config directory, and so one sign-in and one quota.
+// A profile that sets no directory (field or env row) gets the generated
+// ~/.heimdall-<provider>-<profile id>; the default profile keeps the bridge's.
+Provider_Private_Home :: struct {
+	generated:     bool,
+	// Paths relative to the config directory linked from the bridge's own one
+	// (global skills, rules and MCP servers), never credentials.
+	shared:        []string,
+	// Set in the env of a launch that uses a private home.
+	env:           [][2]string,
+	// Set only when the bridge environment has no value, for profiles signing
+	// in with one of sign_in_auth_methods ("" is the CLI's default sign-in).
+	sign_in_env:          [][2]string,
+	sign_in_auth_methods: []string,
+}
+
 // A provider-specific profile config field exported to the CLI as `env`.
 // label and help are the UI's field name and hint (sent with the Hub's
 // provider status rows as profile_fields).
@@ -77,6 +95,7 @@ Provider_Descriptor :: struct {
 	// Profiles may set a shadow home: a private overlay of the Home_Path config
 	// dir with its own authentication and state (Codex, t3code CodexHomeLayout).
 	profile_shadow_home:    bool,
+	private_home:           Provider_Private_Home,
 	// The harness is not known to load its bootstrap file (CLAUDE.md /
 	// AGENTS.md) by itself, so the startup prompt keeps an explicit read step.
 	keeps_bootstrap_read:   bool,
@@ -222,10 +241,22 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		// `agy --version` prints only the version ("1.2.16\n", verified on
 		// agy 1.2.16; the ACP docs show the same command for agy >= 1.5.0).
 		version_format = .Bare,
-		// No profile field sets it; extension detection and the session-log
-		// reader read it. agy reads GEMINI_HOME (verified on agy 1.5.25), not
-		// GEMINI_CONFIG_DIR.
-		config_dir_env = "GEMINI_HOME", config_dir_default = ".gemini",
+		// A profile's home_path sets GEMINI_HOME (agy 1.5.25 reads it, not
+		// GEMINI_CONFIG_DIR); extension detection and the session-log reader
+		// read it from the launch env.
+		config_field = .Home_Path, config_dir_env = "GEMINI_HOME", config_dir_default = ".gemini",
+		// Each non-default profile gets its own sign-in, conversations and
+		// hooks (REQ-AGYQ-6). agy keeps Google sign-ins in one OS keyring entry
+		// for every GEMINI_HOME unless it believes it runs over SSH, so a
+		// Google sign-in also gets file token storage and SSH_CONNECTION
+		// (t3code antigravityAuthSupport.ts antigravityEnvironment).
+		private_home = {
+			generated = true,
+			shared = {"config/skills", "antigravity-cli/skills", "AGENTS.md", "GEMINI.md", "config/skills.json", "config/mcp_config.json"},
+			env = {{"AGY_ACP_FORCE_FILE_STORAGE", "1"}},
+			sign_in_env = {{"SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0"}},
+			sign_in_auth_methods = {"", "oauth-personal"},
+		},
 		config_file = "hooks.json",
 		// Its loading of AGENTS.md could not be confirmed.
 		keeps_bootstrap_read = true,
@@ -239,7 +270,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		model_probe = .Agy_Models,
 		turn_outcome = .Antigravity_Session_Log,
 		install_hint = "install antigravity-cli (agy); extension: agy plugin install <repo>/extensions/antigravity",
-		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host (works over SSH; Google OAuth token at ~/.gemini/antigravity-cli/antigravity-oauth-token), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
+		auth_guidance = "Sign in once with an interactive agy session, or run agy acp --login on the bridge host using the selected provider profile and its GEMINI_HOME (works over SSH; Google OAuth token at <GEMINI_HOME>/antigravity-cli/antigravity-oauth-token, ~/.gemini for the default profile), or set the profile's API key (gemini-api-key) or Google Cloud project and location (agent-platform), then restart this instance.",
 		// Observed (agy 1.5.25, 2026-12-08): an exhausted Google account ends
 		// the turn with end_turn, the chat line "Individual quota reached ...
 		// Resets in 123h22m46s." and an error step whose text is
@@ -501,6 +532,12 @@ provider_descriptor_shape_valid :: proc(d: Provider_Descriptor) -> bool {
 	if !binary_listed do return false
 	for f in d.profile_env_fields do if f.field == "" || f.env == "" || f.label == "" do return false
 	if d.profile_shadow_home && d.config_field != .Home_Path do return false
+	ph := d.private_home
+	if (ph.generated || len(ph.shared) > 0 || len(ph.env) > 0 || len(ph.sign_in_env) > 0) && d.config_field == .None do return false
+	for rel in ph.shared do if rel == "" || strings.has_prefix(rel, "/") || strings.contains(rel, "..") do return false
+	for pair in ph.env do if pair[0] == "" do return false
+	for pair in ph.sign_in_env do if pair[0] == "" do return false
+	if (len(ph.sign_in_env) > 0) != (len(ph.sign_in_auth_methods) > 0) do return false
 	if !pty_delivery_spec_valid(d.pty_delivery) do return false
 	if !provider_fault_rules_valid(d.fault_rules) do return false
 	return true

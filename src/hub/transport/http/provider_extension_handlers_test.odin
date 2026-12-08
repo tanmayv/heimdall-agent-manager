@@ -1631,7 +1631,7 @@ test_bridge_provider_row_descriptor_fields :: proc(t: ^testing.T) {
 
 	agy := row("antigravity", "active", EXT)
 	testing.expect(t, strings.contains(agy, `"installable":true`), agy)
-	testing.expect(t, strings.contains(agy, `"profile_config_dir":null`), agy)
+	testing.expect(t, strings.contains(agy, `"profile_config_dir":{"field":"home_path","env":"GEMINI_HOME","generated":true}`), agy)
 
 	// Extension JSON alone is not enough: the registry has no copilot extension.
 	copilot := row("copilot", "active", EXT)
