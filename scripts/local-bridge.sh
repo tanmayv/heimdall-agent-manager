@@ -54,7 +54,7 @@
 # Keychain-backed sign-ins have not been verified with a moved HOME) a new instance
 # runs the bridge and everything it starts
 # with HOME=<instance>/home (XDG dirs inside it; CLAUDE_CONFIG_DIR, CODEX_HOME,
-# GEMINI_CONFIG_DIR and HEIMDALL_HOME unset), so an extension installed from this
+# GEMINI_HOME, GEMINI_CONFIG_DIR and HEIMDALL_HOME unset), so an extension installed from this
 # bridge's hub lands there, never in your ~/.claude or ~/.codex. On first use your
 # provider sign-in, onboarding/consent state and project trust are COPIED in
 # (scripts/local-runtime/provider-home.mjs; listed with checksums in
@@ -166,7 +166,7 @@ resolve() {
   PROVIDERS="${PROVIDERS:-claude,codex,gemini,pi,git}"
   ISO_ENV=()
   if [ "$ISOLATED" = 1 ]; then
-    ISO_ENV=(-u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GEMINI_CONFIG_DIR -u HEIMDALL_HOME
+    ISO_ENV=(-u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GEMINI_HOME -u GEMINI_CONFIG_DIR -u HEIMDALL_HOME
       "HOME=$PHOME" "XDG_CONFIG_HOME=$PHOME/.config" "XDG_DATA_HOME=$PHOME/.local/share"
       "XDG_STATE_HOME=$PHOME/.local/state" "XDG_CACHE_HOME=$PHOME/.cache")
   fi

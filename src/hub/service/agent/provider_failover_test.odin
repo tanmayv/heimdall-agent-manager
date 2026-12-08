@@ -242,6 +242,64 @@ failover_inline_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Tes
 	testing.expect_value(t, len(h.commands), 2)
 }
 
+// REQ-AGYQ-4/6: Antigravity's post-turn quota fault (the bridge's session-log
+// check fails the runtime with an entry-scoped antigravity_quota_exhausted
+// fault and the provider's reset as retry_after_ms) fails over from profile A
+// to profile B of the same provider. Only A's entry cools down, for the stated
+// reset; B stays selectable. Like the codex scenarios, the fixture bridge runs
+// PTY only, so the report is the runtime-phase "blocked" status.
+failover_antigravity_profiles_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	pr := provider_service.apply_profiles_report(&f.ps, "brg", []domain.Bridge_Provider_Profile{
+		{profile_id = "agy_a", provider = "antigravity", enabled = true, state = "ok"},
+		{profile_id = "agy_b", provider = "antigravity", enabled = true, state = "ok"},
+	})
+	if !testing.expect_value(t, pr.code, domain.Error_Code.None) do return
+	for profile in ([]string{"agy_a", "agy_b"}) {
+		_, perr := iface.bridge_provider_status_upsert(&h.pr, {bridge_id = "brg", provider = "antigravity", profile_id = profile, binary_path = "/usr/bin/agy", state = "present", checked_at = START_TEST_NOW})
+		if !testing.expect_value(t, perr.code, domain.Error_Code.None) do return
+	}
+	entry, found, _ := iface.provider_catalog_get(&h.pr, "antigravity")
+	if !testing.expect(t, found, "antigravity in catalog") do return
+	model := ""
+	for m in entry.models do if m.state == "active" && model == "" do model = strings.clone(m.model_id)
+	domain.provider_catalog_entry_destroy(entry)
+	if !testing.expect(t, model != "", "antigravity has an active model") do return
+
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "antigravity", provider_profile = "agy_a", model = model, transport = "pty"},
+		{position = 1, provider = "antigravity", provider_profile = "agy_b", model = model, transport = "pty"},
+		{position = 2, provider = "pi", model = f.pi},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	testing.expect_value(t, inst.provider, "antigravity")
+	testing.expect_value(t, inst.provider_profile, "agy_a")
+	domain.agent_instance_destroy(&inst)
+
+	// "Resets in 123h22m46s" as the bridge reports it.
+	resets :: i64((123 * 3600 + 22 * 60 + 46) * 1000)
+	failover_test_fault(t, h, "blocked", "quota_exhausted", "entry", "antigravity_quota_exhausted", resets)
+	now := time.now()
+	cooldown, cooling := providergroup.health_cooling(&f.groups.health, "brg", "antigravity", "agy_a", model, now)
+	testing.expect(t, cooling && cooldown.kind == .Quota_Exhausted && cooldown.scope == .Entry, "A's entry cools down")
+	remaining := time.duration_milliseconds(time.diff(now, cooldown.until))
+	testing.expectf(t, remaining > f64(resets - 60_000) && remaining <= f64(resets), "cooldown follows the stated reset: %v ms", remaining)
+	_, b_cooling := providergroup.health_cooling(&f.groups.health, "brg", "antigravity", "agy_b", model, now)
+	testing.expect(t, !b_cooling, "A's quota never cools B")
+	row := start_test_row(t, h)
+	defer domain.agent_instance_destroy(&row)
+	testing.expect_value(t, row.provider, "antigravity")
+	testing.expect_value(t, row.provider_profile, "agy_b")
+	testing.expect_value(t, row.model, model)
+	testing.expect_value(t, row.runtime_status, "launching")
+	testing.expect_value(t, len(h.commands), 2)
+	testing.expect(t, strings.contains(h.commands[1], `"provider_profile":"agy_b"`), "the relaunch names profile B")
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 1)
+}
+
+@(test)
+test_provider_failover_antigravity_runtime_quota_moves_to_next_profile :: proc(t: ^testing.T) {failover_test_run(t, failover_antigravity_profiles_scenario)}
+
 @(test)
 test_provider_failover_named_group :: proc(t: ^testing.T) {failover_test_run(t, failover_named_group_scenario)}
 

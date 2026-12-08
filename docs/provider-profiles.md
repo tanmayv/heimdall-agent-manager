@@ -122,7 +122,7 @@ State is under `$HEIMDALL_LOCAL_STATE_ROOT` (normally `~/.local/state/heimdall-l
 
 Initial seeding copies allowlisted provider auth, onboarding/trust and Git files. It filters code-running configuration, including hooks, plugins, MCP servers and status-line commands. It does not copy history, installed bridge credentials or extension installations. The checksum manifest is `home/.heimdall-home-manifest.json`.
 
-Inherited `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CONFIG_DIR` and `HEIMDALL_HOME` are cleared; HOME/XDG point inside the instance. Authentication environment variables may still pass through. Copied OAuth tokens can expire or rotate; sign in normally and run `reseed-auth` as needed. A separate profile runtime directory receives no automatic auth seeding.
+Inherited `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME` (the Antigravity home agy reads), `GEMINI_CONFIG_DIR` and `HEIMDALL_HOME` are cleared; HOME/XDG point inside the instance. Authentication environment variables may still pass through. Copied OAuth tokens can expire or rotate; sign in normally and run `reseed-auth` as needed. A separate profile runtime directory receives no automatic auth seeding.
 
 The bridge’s extension assets are synced from the checkout’s `extensions/` into its own `data/extensions` at start, so preview installs test the extension under development.
 
