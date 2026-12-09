@@ -1288,7 +1288,10 @@ _preview_build_http_request :: proc(method, fwd_path, query: string, headers: []
 		// token require_auth just accepted, so it never leaves the Hub there.
 		case "authorization":
 			pass = !(forward.strip_bearer_authorization && preview_authorization_is_bearer(hdr.value))
-		case "x-heimdall-device-sig-version", "x-heimdall-device-id", "x-heimdall-device-ts", "x-heimdall-device-nonce", "x-heimdall-device-sig":
+		// X-Heimdall-Expected-User is the app UI's "I am still signed in as" hint for its
+		// own hub (expected_user_gate); it names a user of that hub, not of this one.
+		case "x-heimdall-device-sig-version", "x-heimdall-device-id", "x-heimdall-device-ts", "x-heimdall-device-nonce", "x-heimdall-device-sig",
+		     "x-heimdall-expected-user":
 			pass = forward.forward_device_signature
 		// Never forward hub credentials or identity assertions into an untrusted preview.
 		case "cookie":

@@ -81,7 +81,7 @@ test_preview_client_addr_strips_transport_port :: proc(t: ^testing.T) {
 
 @(private = "file")
 preview_signed_headers := [?]contracts.HTTP_Header{
-	{"X-Heimdall-Device-Sig-Version", "2"}, {"X-Heimdall-Device-Id", "dev_1"}, {"X-Heimdall-Device-Ts", "1700000000000"},
+	{"X-Heimdall-Device-Sig-Version", "2"}, {"X-Heimdall-Device-Id", "dev_1"}, {"X-Heimdall-Expected-User", "usr_app"}, {"X-Heimdall-Device-Ts", "1700000000000"},
 	{"X-Heimdall-Device-Nonce", "nonce_1"}, {"X-Heimdall-Device-Sig", "sig_1"},
 	{"Cookie", "app=1; authentik_proxy_x=hub-session"}, {"X-Authentik-Username", "admin"},
 	{"Authorization", "Bearer hlut_hub_token"},
@@ -120,7 +120,7 @@ test_app_gateway_forwards_device_signature_to_the_app :: proc(t: ^testing.T) {
 	expected_headers := []string{
 		"X-Heimdall-Device-Sig-Version: 2\r\n", "X-Heimdall-Device-Id: dev_1\r\n",
 		"X-Heimdall-Device-Ts: 1700000000000\r\n", "X-Heimdall-Device-Nonce: nonce_1\r\n",
-		"X-Heimdall-Device-Sig: sig_1\r\n", "Cookie: app=1\r\n",
+		"X-Heimdall-Device-Sig: sig_1\r\n", "Cookie: app=1\r\n", "X-Heimdall-Expected-User: usr_app\r\n",
 	}
 	for expected in expected_headers {
 		testing.expect(t, strings.contains(request, expected), expected)
