@@ -1,6 +1,7 @@
 #+private file
 package sqlite
 
+import "core:fmt"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -371,4 +372,28 @@ test_dr_merge_of_a_no_changes_task_stays_no_changes :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.state, "no_changes")
 	testing.expect_value(t, row.landed_sha, "")
 	testing.expect_value(t, row.landed_at, i64(0))
+}
+
+@(test)
+test_dr_started_task_keeps_its_repo :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	a, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	b, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="other", vcs="git", default_branch="main", created_at=2}, "")
+	_, err := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", a.repo_id, "")
+	testing.expect(t, err.code == .None, err.message)
+	for state in ([]string{"in_progress", "in_review"}) {
+		testing.expect(t, exec(&f.conn, fmt.tprintf("UPDATE tasks SET state='%s' WHERE task_id='task_1'", state)))
+		_, moved := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", b.repo_id, "")
+		testing.expect_value(t, moved.code, domain.Error_Code.Conflict)
+		_, cleared := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", "", "")
+		testing.expect_value(t, cleared.code, domain.Error_Code.Conflict)
+		// The destination on the same repo may still change.
+		_, dest := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", a.repo_id, "release")
+		testing.expect(t, dest.code == .None, dest.message)
+	}
+	testing.expect(t, exec(&f.conn, "UPDATE tasks SET state='done' WHERE task_id='task_1'"))
+	_, after := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", b.repo_id, "")
+	testing.expect(t, after.code == .None, after.message)
 }
