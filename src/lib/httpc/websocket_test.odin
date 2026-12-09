@@ -374,3 +374,50 @@ websocket_wss_refuses_hostname_mismatch_and_untrusted_ca :: proc(t: ^testing.T) 
 	if err2 == .None do websocket_close(&ws2)
 	testing.expectf(t, err2 == .Certificate, "untrusted certificate: %v", err2)
 }
+
+// A peer that accepts the connection and reads the upgrade request but never
+// answers it (the state a hub bridge was stuck in for ~25 minutes on 2026-12-09:
+// TLS up, no HTTP 101). The dial must give up within its deadline, not block.
+@(private = "file")
+Ws_Silent_Peer :: struct {
+	listener: net.TCP_Socket,
+	client:   net.TCP_Socket,
+	accepted: bool,
+}
+
+@(private = "file")
+ws_silent_peer_accept :: proc(data: rawptr) {
+	p := (^Ws_Silent_Peer)(data)
+	sock, _, err := net.accept_tcp(p.listener)
+	if err != nil do return
+	p.client = sock
+	p.accepted = true
+	// Swallow the upgrade request and say nothing.
+	buf: [1024]byte
+	_, _ = net.recv_tcp(sock, buf[:])
+}
+
+@(test)
+websocket_dial_gives_up_when_the_upgrade_is_never_answered :: proc(t: ^testing.T) {
+	if !ws_test_must_init(t) do return
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expect(t, lerr == nil, "silent peer listens") do return
+	bound, _ := net.bound_endpoint(listener)
+	peer := new(Ws_Silent_Peer, runtime.heap_allocator())
+	peer.listener = listener
+	worker := thread.create_and_start_with_data(peer, ws_silent_peer_accept)
+	defer {
+		net.close(listener)
+		if peer.accepted do net.close(peer.client)
+		thread.join(worker)
+		thread.destroy(worker)
+		free(peer, runtime.heap_allocator())
+	}
+
+	started := time.tick_now()
+	ws, err, detail := websocket_connect(fmt.tprintf("ws://127.0.0.1:%d/api/v1/bridge/ws", bound.port), "tok", 1500)
+	elapsed := time.tick_since(started)
+	if err == .None do websocket_close(&ws)
+	testing.expectf(t, err == .Timeout, "an unanswered upgrade is a timeout, got %v (%s)", err, detail)
+	testing.expectf(t, elapsed < 5 * time.Second, "the dial returned within its 1.5 s deadline plus slack, took %v", elapsed)
+}

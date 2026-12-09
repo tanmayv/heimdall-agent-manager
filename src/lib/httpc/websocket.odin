@@ -4,7 +4,9 @@ package httpc
 // certificate/hostname verification, the HTTP Upgrade, masking, control frames,
 // and the socket. Callers never see CURL types or codes.
 
+import "base:runtime"
 import "core:c"
+import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -78,6 +80,25 @@ WebSocket_Options :: struct {
 	tls_ca_pem: string,
 }
 
+@(private = "file")
+Ws_Dial_Guard :: struct {
+	ctx:      runtime.Context,
+	started:  time.Tick,
+	deadline: time.Duration,
+	expired:  bool,
+}
+
+@(private = "file")
+ws_dial_guard_cb :: proc "c" (clientp: rawptr, dltotal, dlnow, ultotal, ulnow: i64) -> c.int {
+	g := (^Ws_Dial_Guard)(clientp)
+	context = g.ctx
+	if time.tick_since(g.started) >= g.deadline {
+		g.expired = true
+		return 1
+	}
+	return 0
+}
+
 websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_TIMEOUT_MS, _test_ca_file := "", options: WebSocket_Options = {}) -> (WebSocket, Error, string) {
 	url, url_err := websocket_url(raw_url, context.temp_allocator)
 	if url_err != .None do return {}, url_err, error_string(url_err)
@@ -140,16 +161,34 @@ websocket_connect :: proc(raw_url, bearer_token: string, timeout_ms := DEFAULT_T
 		blob := curl_blob{data = raw_data(trust.blob), len = len(trust.blob), flags = CURL_BLOB_NOCOPY}
 		set_ok &= set_ptr(easy, CURLOPT_CAINFO_BLOB, &blob)
 	}
+	// Hard deadline over the whole dial, enforced by us rather than by libcurl's
+	// timers alone. A hub bridge was observed (2026-12-09) blocked here for ~25
+	// minutes with TLS up and no HTTP 101, although CURLOPT_TIMEOUT_MS was 20 s;
+	// the bridge stayed "offline" with nothing logged. The progress callback runs
+	// at least about once a second even when no byte moves, so it bounds the
+	// dial to the deadline plus ~1 s whatever state the transfer is stuck in.
+	guard := Ws_Dial_Guard{ctx = context, started = time.tick_now(), deadline = time.Duration(timeout_ms) * time.Millisecond}
+	set_ok &= set_long(easy, CURLOPT_NOPROGRESS, c.long(0))
+	set_ok &= set_ptr(easy, CURLOPT_XFERINFOFUNCTION, rawptr(Curl_Xferinfo_Callback(ws_dial_guard_cb)))
+	set_ok &= set_ptr(easy, CURLOPT_XFERINFODATA, rawptr(&guard))
 	if !set_ok do return {}, .Internal, "libcurl rejected a required WebSocket option"
 
 	rc := curl_easy_perform(easy)
 	if rc != CURLE_OK {
+		if rc == CURLE_ABORTED_BY_CALLBACK && guard.expired {
+			return {}, .Timeout, fmt.tprintf("WebSocket dial exceeded its %d ms deadline (DNS, TCP, TLS or the upgrade response did not complete)", timeout_ms)
+		}
 		detail := string(cstring(&errbuf[0]))
 		if detail == "" do detail = string(curl_easy_strerror(rc))
 		t: Transfer
 		err := map_curl_error(rc, &t)
 		return {}, err, strings.clone(detail, context.temp_allocator)
 	}
+	// `guard` lives on this stack frame: detach it before the handle outlives the
+	// dial (curl_ws_recv/send never need a progress callback).
+	_ = set_long(easy, CURLOPT_NOPROGRESS, c.long(1))
+	_ = set_ptr(easy, CURLOPT_XFERINFOFUNCTION, nil)
+	_ = set_ptr(easy, CURLOPT_XFERINFODATA, nil)
 	ok = true
 	return WebSocket{_easy = easy, _connected = true}, .None, ""
 }
