@@ -365,6 +365,14 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	defer delete(relay.body)
 	if !relay.ok do return bridge_local_relay_failure(request_id, "Hub relay failed", relay)
 	if relay.status < 200 || relay.status >= 300 do return bridge_local_response_error(request_id, "hub_error", relay.body)
+	// A repo task's placement names no paths: resolve them on this machine
+	// before TASK.md, ham-ctl or the agent read the reply.
+	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.claim" {
+		if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+			delete(relay.body)
+			relay.body = strings.clone(rewritten)
+		}
+	}
 	// Switch has already committed the handoff before this Bridge installs the
 	// next task's pack. A local checkout/materialization failure cannot undo it.
 	bridge_report_memory_write_citations(method, eff, relay, instance_id = rec.agent_instance_id)
@@ -1306,6 +1314,9 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 		}
 	}
 	if !has do return true
+	if _, is_repo := jsonx.extract_raw_object(place, "repo", true, context.temp_allocator); is_repo {
+		return delivery_ensure_from_placement(place, jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator))
+	}
 	repo := jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator)
 	workdir := jsonx.extract_string(place, "workdir", "", true, context.temp_allocator)
 	branch := jsonx.extract_string(place, "branch", "", true, context.temp_allocator)
@@ -1472,6 +1483,9 @@ bridge_taskv2_handle_command :: proc(conn: ^ws.Connection, type, text: string) -
 	if cached, ok := bridge_runtime_cached_command(command_id); ok {
 		_ = bridge_hub_send(conn, cached)
 		return true
+	}
+	if jsonx.extract_string(text, "repo_id", "", true, context.temp_allocator) != "" {
+		return delivery_merge_command(conn, command_id, text)
 	}
     // Hub uses one stable command identity per task attempt. Keep the settled
     // result on disk as well as in the bounded runtime cache: a delayed replay

@@ -1,7 +1,12 @@
 package taskv2
 
+import "core:strings"
 import "core:testing"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import project "odin_test:hub/service/project"
+import jsonx "odin_test:lib/jsonx"
 
 @(test)
 test_delivery_submit_facts_parse_the_bridge_facet :: proc(t: ^testing.T) {
@@ -56,4 +61,99 @@ test_delivery_row_is_written_by_an_accepted_submit :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.bridge_id, "br_1")
 	testing.expect_value(t, row.commits_n, i64(1))
 	testing.expect_value(t, row.files_n, i64(1))
+}
+
+@(private = "file")
+dr_merged_reply :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+	sent := (^string)(raw)
+	sent^ = strings.clone(command.body_json)
+	return strings.clone(`{"ok":true,"head":"4444444444444444444444444444444444444444","mode":"merge"}`), true, {}
+}
+
+@(test)
+test_repo_task_is_placed_merged_and_marked_landed :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "dr_repo_merge")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	fx.svc.delivery_records = &records
+	chain := seed_live_chain(t, fx, "chain_rm")
+	seed_fleet(fx, chain, "agt_w")
+	seed_fleet(fx, chain, "agt_r")
+	seed_instance(fx, chain, "inst_rm", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_rm_r", "agt_r", "br_1", "idle")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "tanmayv/app", vcs = "git", remote_url_norm = "https://github.com/tanmayv/app", clone_url = "git@github.com:tanmayv/app.git", default_branch = "main", created_at = 1}, "")
+	_ = publish_task(t, fx, chain, "task_rm", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
+	_, serr := records.set_task_repo(records.ctx, "u1", "task_rm", repo.repo_id, "")
+	if !testing.expect(t, serr.code == .None, serr.message) do return
+
+	// The pack names the repo; the bridge picks the paths.
+	task := get_task(fx, "task_rm")
+	ch, _, _ := iface.taskchain_get_chain(&fx.repo, task.chain_id)
+	pack := build_pack_json(&fx.svc, ch, task, domain.Task_Lease{lease_id = "l1", bridge_id = "br_1", attempt_no = 1, kind = domain.LEASE_KIND_WORK}, domain.Agent_Instance{bridge_id = "br_1"})
+	place, _ := jsonx.extract_raw_object(pack, "placement", true, context.temp_allocator)
+	placed_repo, has_repo := jsonx.extract_raw_object(place, "repo", true, context.temp_allocator)
+	if !testing.expect(t, has_repo, pack) do return
+	testing.expect_value(t, jsonx.extract_string(placed_repo, "branch", "", true, context.temp_allocator), "heimdall/task_rm")
+	testing.expect_value(t, jsonx.extract_string(placed_repo, "dest", "", true, context.temp_allocator), "main")
+	testing.expect_value(t, jsonx.extract_string(placed_repo, "clone_url", "", true, context.temp_allocator), "git@github.com:tanmayv/app.git")
+	testing.expect_value(t, jsonx.extract_string(place, "workdir", "", true, context.temp_allocator), "")
+
+	confirm_holder(fx, "inst_rm")
+	head :: "2222222222222222222222222222222222222222"
+	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_rm"), {summary = "done", vcs_json = `{"head":"` + head + `","workdir":"/w","branch":"heimdall/task_rm","pushed":true,
+		"submitted_commits":{"state":"complete","base_sha":"1111111111111111111111111111111111111111","commits":["` + head + `"]}}`})
+	if !testing.expect(t, sok, err.message) do return
+	confirm_holder(fx, "inst_rm_r")
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_rm_r"), {verdict = "approve"})
+	if !testing.expect(t, rok, rerr.message) do return
+	done := get_task(fx, "task_rm")
+	if !testing.expect_value(t, done.state, domain.Task_State.Done) do return
+	// No chain directory, but the repo makes a merge due.
+	testing.expect_value(t, task_merge_status(&fx.svc, done).state, "pending")
+
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, done.task_id, done.owner_user_id)
+	u, uok, _ := begin_uow(&fx.svc)
+	if !testing.expect(t, uok) do return
+	effect_merge_worktree(&fx.svc, &u, done, evs)
+	if !testing.expect_value(t, len(u.effects.merges), 1) { _, _ = end_uow(&fx.svc, &u, false); return }
+	m := u.effects.merges[0]
+	testing.expect_value(t, m.repo_id, repo.repo_id)
+	testing.expect_value(t, m.branch, "heimdall/task_rm")
+	effect := Merge_Effect{owner = m.owner, task_id = m.task_id, bridge_id = m.bridge_id, branch = m.branch, repo_id = m.repo_id, dest = m.dest,
+		remote_url = m.remote_url, clone_url = m.clone_url, attempt_no = m.attempt_no, completion_event_id = m.completion_event_id}
+	clear(&u.effects.merges)
+	_, _ = end_uow(&fx.svc, &u, true)
+
+	sent: string
+	sink := fx.svc.bridge_command_sink
+	defer fx.svc.bridge_command_sink = sink
+	fx.svc.bridge_command_sink = {ctx = &sent, send_runtime_command_wait = dr_merged_reply}
+	run_merge(&fx.svc, effect)
+	testing.expect_value(t, jsonx.extract_string(sent, "repo_id", "", true, context.temp_allocator), repo.repo_id)
+	testing.expect_value(t, jsonx.extract_string(sent, "dest", "", true, context.temp_allocator), "main")
+	testing.expect_value(t, task_merge_status(&fx.svc, get_task(fx, "task_rm")).state, "merged")
+	row, found, _ := records.task_delivery(records.ctx, "u1", "task_rm")
+	if !testing.expect(t, found) do return
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.landed_via, "merge")
+	testing.expect_value(t, row.landed_sha, "4444444444444444444444444444444444444444")
+}
+
+@(test)
+test_new_task_inherits_the_chains_repo :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "dr_inherit")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	chain := seed_live_chain(t, fx, "chain_inh")
+	seed_fleet(fx, chain, "agt_w")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", default_branch = "main", created_at = 1}, "")
+	_ = publish_task(t, fx, chain, "task_first", brief = `{"goal":"g","assignee":"agt_w"}`)
+	_, _ = records.set_task_repo(records.ctx, "u1", "task_first", repo.repo_id, "release")
+	_ = publish_task(t, fx, chain, "task_second", brief = `{"goal":"g","assignee":"agt_w"}`)
+	info, found, _ := records.task_repo(records.ctx, "u1", "task_second")
+	if !testing.expect(t, found) do return
+	testing.expect_value(t, info.repo_id, repo.repo_id)
+	testing.expect_value(t, info.dest, "release")
 }

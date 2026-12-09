@@ -13,4 +13,10 @@ Delivery_Records_Repository :: struct {
 	chain_delivery: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain_Delivery_Rows, domain.Domain_Error),
 	// Runs inside the submit's unit of work. A task without a repo is a no-op.
 	record_submit:  proc(ctx: rawptr, facts: domain.Delivery_Submit_Facts) -> domain.Domain_Error,
+	// The repo and resolved destination of a task; found=false without one.
+	task_repo:      proc(ctx: rawptr, owner, task_id: string) -> (domain.Task_Repo_Info, bool, domain.Domain_Error),
+	// The task machine's worktree state. Creates the row (state working) if needed.
+	record_worktree: proc(ctx: rawptr, owner, bridge_id: string, report: domain.Delivery_Worktree_Report, at: i64) -> domain.Domain_Error,
+	// Merge outcome from the hub's own merge: landed, or attention with a note.
+	record_merge:   proc(ctx: rawptr, owner, task_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error,
 }

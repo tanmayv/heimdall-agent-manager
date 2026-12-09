@@ -208,3 +208,81 @@ test_dr_chain_delivery_counts_and_scope :: proc(t: ^testing.T) {
 	_, bad := f.dr.set_task_repo(f.dr.ctx, "bob", "task_z", repo.repo_id, "")
 	testing.expect_value(t, bad.code, domain.Error_Code.Not_Found)
 }
+
+@(test)
+test_dr_clone_url_backfill_and_task_repo :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repos, _ := f.dr.list_repos(f.dr.ctx, "alice", "proj_a")
+	if !testing.expect_value(t, len(repos), 1) do return
+	testing.expect_value(t, repos[0].clone_url, "https://github.com/tanmayv/heimdall-agent-manager")
+	_, none, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, !none)
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repos[0].repo_id, "")
+	info, found, err := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, found && err.code == .None, err.message)
+	testing.expect_value(t, info.clone_url, "https://github.com/tanmayv/heimdall-agent-manager")
+	testing.expect_value(t, info.dest, "") // no default branch known yet
+	_, other, _ := f.dr.task_repo(f.dr.ctx, "bob", "task_1")
+	testing.expect(t, !other)
+}
+
+@(test)
+test_dr_worktree_report_and_merge_outcomes :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	// A worktree report before any submit creates the row.
+	err := f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="preparing", path="/h/worktrees/app/task_1", branch="heimdall/task_1"}, 10)
+	testing.expect(t, err.code == .None, err.message)
+	row, found, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	if !testing.expect(t, found) do return
+	testing.expect_value(t, row.state, "working")
+	testing.expect_value(t, row.worktree, "preparing")
+	testing.expect_value(t, row.dest_ref, "main")
+	err = f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="ready", base_sha=DR_BASE}, 11)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.worktree, "ready")
+	testing.expect_value(t, row.worktree_path, "/h/worktrees/app/task_1")
+	testing.expect_value(t, row.base_sha, DR_BASE)
+	// Another owner's bridge cannot report on it.
+	other := f.dr.record_worktree(f.dr.ctx, "bob", "bridge_z", {task_id="task_1", state="ready"}, 12)
+	testing.expect_value(t, other.code, domain.Error_Code.Not_Found)
+
+	dr_submit(t, &f, dr_facts())
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "conflict", "", "conflict: app.txt", 20).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect_value(t, row.note, "conflict: app.txt")
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", DR_HEAD_B, "", 30).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.landed_sha, DR_HEAD_B)
+	testing.expect_value(t, row.worktree, "none")
+	testing.expect_value(t, row.note, "")
+}
+
+@(test)
+test_dr_new_task_inherits_repo_on_insert_only :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "release")
+	testing.expect(t, exec(&f.conn, "INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at) VALUES('task_3','chain_a','alice','Three','2026-01-03','')"))
+	info, found, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_3")
+	testing.expect(t, found)
+	testing.expect_value(t, info.dest, "release")
+	// Clearing a task's repo later is not undone by anything.
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_3", "", "")
+	testing.expect(t, exec(&f.conn, "UPDATE tasks SET title='Three again' WHERE task_id='task_3'"))
+	_, still, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_3")
+	testing.expect(t, !still)
+	// Bob's chain inherits nothing from Alice's.
+	testing.expect(t, exec(&f.conn, "INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at) VALUES('task_z2','chain_z','bob','Z2','2026-01-04','')"))
+	_, bobs, _ := f.dr.task_repo(f.dr.ctx, "bob", "task_z2")
+	testing.expect(t, !bobs)
+}
