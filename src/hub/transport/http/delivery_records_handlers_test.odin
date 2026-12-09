@@ -1,5 +1,6 @@
 package http
 
+import "core:encoding/json"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -58,7 +59,11 @@ test_delivery_query_frames_name_the_repo_and_task_only :: proc(t: ^testing.T) {
 test_delivery_query_result_passes_data_or_the_machine_reason :: proc(t: ^testing.T) {
 	data, err := delivery_query_result(`{"type":"delivery_query_result","command_id":"c","ok":true,"data":{"commits":[],"truncated":false}}`)
 	testing.expect(t, err.code == .None)
-	testing.expect_value(t, data, `{"commits":[],"truncated":false}`)
+	// extract_raw_object re-serializes from a map: compare values, not key order.
+	Commits_Data :: struct { commits: []json.Value, truncated: bool }
+	parsed: Commits_Data
+	testing.expect(t, json.unmarshal_string(data, &parsed, allocator = context.temp_allocator) == nil, data)
+	testing.expect(t, len(parsed.commits) == 0 && !parsed.truncated, data)
 	_, err = delivery_query_result(`{"type":"delivery_query_result","command_id":"c","ok":false,"error":"the task's commit is not on this machine"}`)
 	testing.expect_value(t, err.code, domain.Error_Code.Unprocessable_Entity)
 	testing.expect_value(t, err.message, "the task's commit is not on this machine")
