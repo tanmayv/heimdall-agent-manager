@@ -16,8 +16,8 @@ test_repo_create_input_normalizes_and_names_from_url :: proc(t: ^testing.T) {
 	testing.expect_value(t, named.remote_url_norm, "")
 	_, no_name := repo_create_input("alice", {}, 5)
 	testing.expect(t, no_name.code == .Validation_Failed)
-	_, local_url := repo_create_input("alice", {url = "/home/me/repo"}, 5)
-	testing.expect(t, local_url.code == .Validation_Failed)
+	_, local_url := repo_create_input("alice", {url = "ext::/bin/sh"}, 5)
+	testing.expect(t, local_url.code == .Validation_Failed) // unsupported transports stay refused
 	_, bad_vcs := repo_create_input("alice", {name = "x", vcs = "svn"}, 5)
 	testing.expect(t, bad_vcs.code == .Validation_Failed)
 }
