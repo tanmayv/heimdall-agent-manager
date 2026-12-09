@@ -2187,7 +2187,7 @@ print_help_overview :: proc() {
 	fmt.println("  app         Apps and scripts (list, show, start, stop, restart, run, logs, versions, rollback)")
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
 	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, withdraw, handoff, block")
-	fmt.println("  repos       A task's repo and destination: list, assign, machines")
+	fmt.println("  repos       Repos and a task's repo and destination: list, add, link, assign, machines")
 	fmt.println("  delivery    What reached the destination: task, chain, commits, files, diff, refresh, doctor")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")
 	fmt.println("  review      Post a review verdict on the task you were woken to review (post)")
@@ -2886,7 +2886,10 @@ ctl_task_integration_link_request :: proc(original_task_id, integrate_task_id: s
 print_help_delivery :: proc() {
 	fmt.println(`ham-ctl repos | ham-ctl delivery
 Repo tasks: which repo and destination a task delivers to, and what reached it.
+Agents can run every command here; nothing is reserved for the operator.
   ham-ctl repos list [--project-id <id>]
+  ham-ctl repos add --url <remote> [--name <n>] [--default-branch <b>] [--project-id <id>]
+  ham-ctl repos link --repo-id <id> --project-id <id>   add a repo to a project
   ham-ctl repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
   ham-ctl repos machines --repo-id <id>        machines that hold a clone (to choose where to work)
   ham-ctl delivery task --task-id <id>         state, counts, worktree, destination
