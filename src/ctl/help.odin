@@ -15,7 +15,7 @@ ctl_help :: proc(cmd: []string) {
 	// matching `ham-ctl search --help` (main.odin) rather than always showing the
 	// user-mode page to an agent.
 	if len(cmd) >= 2 && cmd[1] == "search" {
-		print_search_help(agent_mode_endpoint(os.args) != "" && agent_mode_token(os.args) != "")
+		print_search_help(ctl_in_agent_context(os.args))
 		return
 	}
 	if len(cmd) >= 2 && cmd[1] == "hub" { print_hub_help(cmd[2:]); return }
