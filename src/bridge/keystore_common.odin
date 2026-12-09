@@ -267,7 +267,9 @@ keystore_delete_identity_key :: proc(bridge_id: string) -> bool {
 
 // ── Backend dispatch ────────────────────────────────────────────────────────
 //
-// Production always uses the OS backend (keystore_os_* in the per-OS files). A test
+// Production always uses the OS backend (keystore_os_* in the per-OS files); a local
+// development build made with -define:HAM_KEYSTORE_FILE=true uses 0600 files
+// instead (keystore_file.odin). A test
 // build uses an in-process fake by default, so no test reads or writes the real
 // Credential Manager / Keychain / kernel keyring / data directory. The fake honors
 // keystore_set_mock_syscall_error the way the OS backends do.
@@ -281,6 +283,7 @@ keystore_backend_write :: proc(slot: Keystore_Slot, bridge_id: string, data: []b
 	when ODIN_TEST {
 		if g_keystore_use_fake do return keystore_fake_write(slot, name, data)
 	}
+	when HAM_KEYSTORE_FILE do return keystore_file_write(keystore_file_dir(), slot, name, data)
 	return keystore_os_write_secret(slot, name, data)
 }
 
@@ -290,6 +293,7 @@ keystore_backend_read :: proc(slot: Keystore_Slot, bridge_id: string, dst: []byt
 	when ODIN_TEST {
 		if g_keystore_use_fake do return keystore_fake_read(slot, name, dst)
 	}
+	when HAM_KEYSTORE_FILE do return keystore_file_read(keystore_file_dir(), slot, name, dst)
 	return keystore_os_read_secret_status(slot, name, dst)
 }
 
@@ -299,6 +303,7 @@ keystore_backend_delete :: proc(slot: Keystore_Slot, bridge_id: string) -> bool 
 	when ODIN_TEST {
 		if g_keystore_use_fake do return keystore_fake_delete(slot, name)
 	}
+	when HAM_KEYSTORE_FILE do return keystore_file_delete(keystore_file_dir(), slot, name)
 	return keystore_os_delete_secret(slot, name)
 }
 
