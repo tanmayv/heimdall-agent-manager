@@ -68,6 +68,12 @@ ACP_Provider_Descriptor :: struct {
     // which the agent splits). Lets one CLI-wide model list serve both a PTY
     // `--model` and an ACP session whose options split model and level.
     model_level_category: string,
+    // ACP only. Family aliases the agent advertises as model values (Claude:
+    // opus, sonnet, ...). A catalog model id that is not itself advertised
+    // falls back to the advertised alias that is one of its '-'-separated
+    // segments (claude-opus-5-5 -> opus), so a model newer than the adapter's
+    // own list still launches on its family; the runtime logs the substitution.
+    model_family_aliases: []string,
     // ACP only. Auth method ids (a subset of the provider's
     // profile_auth_methods) whose credentials come from the child environment.
     // When the profile selects one and the agent advertises it, the runtime
@@ -87,6 +93,7 @@ ACP_CLAUDE_DESCRIPTOR :: ACP_Provider_Descriptor{
     bootstrap_filename = "CLAUDE.md",
     permission_policy = .Session_Mode, model_category = "model", permission_category = "mode",
     ask_mode = "default", yolo_mode = "bypassPermissions",
+    model_family_aliases = {"opus", "sonnet", "fable", "haiku"},
     legacy = {id = "claude-acp", revision = 1, version = "0.108.0", root = "bridge/acp-adapters/claude/0.108.0"},
 }
 
@@ -213,8 +220,12 @@ acp_descriptor_shape_valid :: proc(d: ACP_Provider_Descriptor) -> bool {
     if d.protocol != .ACP && d.protocol != .Codex_App_Server do return false
     // Discovery opens an ACP session, whatever launches the runtime.
     if d.discover_models_via_acp && d.protocol != .ACP do return false
-    if (d.model_level_category != "" || len(d.env_auth_methods) != 0) && d.protocol != .ACP do return false
+    if (d.model_level_category != "" || len(d.env_auth_methods) != 0 || len(d.model_family_aliases) != 0) && d.protocol != .ACP do return false
     if d.model_level_category == d.model_category do return false
+    for alias, i in d.model_family_aliases {
+        if alias == "" || strings.contains_rune(alias, '-') do return false
+        for previous in d.model_family_aliases[:i] do if previous == alias do return false
+    }
     for method, i in d.env_auth_methods {
         offered := false
         for profile_method in provider.profile_auth_methods do if profile_method == method do offered = true

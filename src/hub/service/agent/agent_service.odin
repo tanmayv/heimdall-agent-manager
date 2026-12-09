@@ -1390,13 +1390,15 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 	}
 	// Status frames are observations. Only the pty-host's generation-bound
 	// exit evidence can project a process into a terminal state, with one
-	// exception (REQ-DET-5): an ACP runtime the Bridge closed itself on a
-	// classified provider fault (acp_error_child_closed). There is no PTY exit
-	// to report; the matching launch_epoch (checked above) is the generation
-	// proof, so the fault can cool the entry down and fail over.
+	// exception (REQ-DET-5): an ACP runtime that failed with an error the
+	// report carries, whose child exited (acp_error_child_closed) or which the
+	// Bridge closed (acp_runtime_failed). There is no PTY exit to report; the
+	// matching launch_epoch (checked above) is the generation proof, so the
+	// instance stops with the real cause and a classified fault can cool the
+	// entry down and fail over.
 	fault, is_fault := status_report_fault(error_json)
-	acp_fault_closed := is_fault && runtime_status == "stopped" && reason == "acp_error_child_closed" && inst.launch_epoch != "" && contracts.runtime_transport_capabilities(inst.runtime_transport).explicit_launch_epoch
-	if instance_runtime_is_terminal(runtime_status) && !acp_fault_closed {
+	acp_failed_closed := error_json != "" && runtime_status == "stopped" && acp_failure_stop_reason(reason) && inst.launch_epoch != "" && contracts.runtime_transport_capabilities(inst.runtime_transport).explicit_launch_epoch
+	if instance_runtime_is_terminal(runtime_status) && !acp_failed_closed {
 		if process_exit == nil || runtime_status == "unreachable" || process_exit.pid <= 0 || process_exit.exit_code == nil ||
 		   process_exit.run_count <= 0 || process_exit.run_count != inst.run_count || reason != "pty_child_exited" {
 			domain.agent_instance_destroy(&inst)
@@ -1404,6 +1406,11 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		}
 	}
 	normalized_reason := runtime_observation_reason(reason)
+	// The stopped ACP runtime's status names its real cause (acp_model_unavailable,
+	// acp_protocol_error, ...), not only how the child went away.
+	if acp_failed_closed {
+		if code := acp_failure_status_code(error_json); code != "" do normalized_reason = code
+	}
 	// These durable fence reasons are reserved. Neither a delayed ready
 	// observation nor a legacy status hint can manufacture or undo one.
 	if normalized_reason == "pty_stop_confirmed" || normalized_reason == "missing_from_pty_roster" || normalized_reason == "orphan_reaped" || normalized_reason == BRIDGE_UPDATE_STOPPED_STATUS ||
@@ -1483,7 +1490,15 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		// instance remains blocked or stopped on that run (REQ-DET-5); any
 		// other state clears it as before.
 		keep := (inst.runtime_status == "blocked" || inst.runtime_status == "stopped") && strings.contains(inst.last_error_json, `"provider_group_exhausted"`)
-		if !keep {
+		if acp_failed_closed && !keep {
+			// A failed ACP runtime stays explained while it is stopped; a
+			// repeated report of the same stop does not count another attempt.
+			if prior_runtime != "stopped" || inst.last_error_json == "" {
+				recorded := instance_last_error_record(inst.last_error_json, error_json)
+				if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
+				inst.last_error_json = recorded
+			}
+		} else if !keep {
 			if len(inst.last_error_json) > 0 do delete(inst.last_error_json)
 			inst.last_error_json = ""
 		}
@@ -1529,6 +1544,21 @@ apply_bridge_status_report :: proc(service: ^Agent_Service, bridge_id, instance_
 		emit_fact(service, facts, fact)
 	}
 	return saved, saved_ok, save_err
+}
+
+// The Bridge's runtime reasons for an ACP runtime stopped by an error: its
+// child exited on its own, or the Bridge closed it (Bridge_Runtime_Reason).
+acp_failure_stop_reason :: proc(reason: string) -> bool {
+	return reason == "acp_error_child_closed" || reason == "acp_runtime_failed"
+}
+
+// The ACP error code a failed runtime's status report carries: the wire error's
+// message is the Bridge's acp_error_code (bridge_runtime_write_instance_error).
+// "" when it is not a bounded acp_* code.
+acp_failure_status_code :: proc(error_json: string) -> string {
+	werr, found := contracts.wire_error_parse(strings.concatenate({"{\"error\":", error_json, "}"}, context.temp_allocator), context.temp_allocator)
+	if !found || !strings.has_prefix(werr.message, "acp_") do return ""
+	return runtime_observation_reason(werr.message)
 }
 
 runtime_observation_reason :: proc(reason: string) -> string {

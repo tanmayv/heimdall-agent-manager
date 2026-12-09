@@ -27,8 +27,18 @@ acp_runtime_configure :: proc(r: ^ACP_Runtime, category, value, failure: string)
     }
     id: string
     ok: bool
-    if category == "model" do id, ok = acp_config_model_selection(r.d.config_json, r.descriptor, value)
-    else do id, ok = acp_config_selection(r.d.config_json, r.descriptor.permission_category, value)
+    value := value
+    if category == "model" {
+        // A catalog id the agent does not list falls back to its family alias.
+        chosen := acp_config_model_value(r.d.config_json, r.descriptor, value)
+        if chosen == "" { acp_runtime_config_error(r, failure); return }
+        if chosen != value {
+            fmt.eprintfln("ACP_MODEL_ALIAS instance=%q provider=%q requested=%q selected=%q", r.instance, r.provider, value, chosen)
+        }
+        acp_runtime_replace(&r.d.model_value, chosen)
+        value = r.d.model_value
+        id, ok = acp_config_model_selection(r.d.config_json, r.descriptor, value)
+    } else do id, ok = acp_config_selection(r.d.config_json, r.descriptor.permission_category, value)
     defer delete(id)
     if !ok { acp_runtime_config_error(r, failure); return }
     acp_runtime_replace(&r.d.phase, category)
@@ -47,6 +57,13 @@ acp_runtime_config_error :: proc(r: ^ACP_Runtime, failure: string) {
 // descriptor that opts in may fall back to linking the bootstrap file.
 acp_runtime_bootstrap_supported :: proc(r: ^ACP_Runtime) -> bool {
     return r.d.embedded_context || r.descriptor.bootstrap_resource_link
+}
+
+// The model value the session was asked to select: the family alias when the
+// catalog id fell back to one, else the catalog id (also for journals that
+// predate model_value).
+acp_runtime_model_value :: proc(r: ^ACP_Runtime) -> string {
+    return r.d.model_value if r.d.model_value != "" else r.model
 }
 
 // The descriptor's agent-default model keeps the agent's own model choice.
@@ -170,7 +187,7 @@ acp_driver_acp_result :: proc(data: rawptr, result: ACP_RPC_Result) {
         else { acp_runtime_configure(r, "mode", r.mode, "acp_permission_mode_unsupported") }
     case "model", "mode":
         category := r.d.phase
-        value := r.model if category == "model" else r.mode
+        value := acp_runtime_model_value(r) if category == "model" else r.mode
         id: string
         selected: bool
         if category == "model" do id, selected = acp_config_model_selection(result.result_json, r.descriptor, value, selected = true)
@@ -356,7 +373,7 @@ acp_driver_acp_durable_valid :: proc(d: ^ACP_Runtime_Durable) -> bool {
     // A fault only ever accompanies an error, and is sanitized (static code,
     // bounded retry hint).
     if !acp_fault_record_valid(d.fault) || (d.fault.kind != "" && d.error == "") do return false
-    if len(d.config_json) > ACP_RPC_MAX_LINE || len(d.plan_json)>64*1024 || len(d.starter) > ACP_RPC_MAX_LINE || len(d.current_input) > 1024 || d.stream_retries < 0 || d.stream_retries > 4 do return false
+    if len(d.config_json) > ACP_RPC_MAX_LINE || len(d.plan_json)>64*1024 || len(d.starter) > ACP_RPC_MAX_LINE || len(d.current_input) > 1024 || len(d.model_value) > 1024 || d.stream_retries < 0 || d.stream_retries > 4 do return false
     // The queue itself is the inbox's (bridge_inbox_valid); here only the
     // input in flight and the receipts of the outgoing RPC.
     if d.steering_pending != (d.steering_input.id != "") || (d.steering_pending && !bridge_inbox_input_valid(d.steering_input)) do return false

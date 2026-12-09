@@ -313,7 +313,7 @@ acp_events_config :: proc(r:^ACP_Runtime,update:json.Object) {
     if !r.d.ready do return
     for category in ([]string{r.descriptor.model_category,r.descriptor.permission_category}) {
         if category=="" do continue
-        value:=r.model if category==r.descriptor.model_category else r.mode
+        value:=acp_runtime_model_value(r) if category==r.descriptor.model_category else r.mode
         if value=="" || (category==r.descriptor.model_category && !acp_runtime_model_selected(r)) do continue
         id:string;selected:bool
         if category==r.descriptor.model_category do id,selected=acp_config_model_selection(raw,r.descriptor,value,selected=true)

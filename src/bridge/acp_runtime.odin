@@ -29,6 +29,10 @@ ACP_Runtime_Durable :: struct {
     // The classified provider fault behind `error` (REQ-DET-4), if any. Kept
     // in the journal so a restored terminal checkpoint reports it again.
     fault: ACP_Fault_Record,
+    // The advertised model value set on the session: the catalog model id, or
+    // the family alias it fell back to (acp_config_model_value). Empty until
+    // the model is configured and in journals written before it.
+    model_value: string,
 }
 
 // A Provider_Fault as journal JSON: wire names and the rule's reason code, all
@@ -348,11 +352,19 @@ acp_runtime_error :: proc(r: ^ACP_Runtime, reason: string, auth := false, fault 
             return
         }
         bridge_runtime_set_pty_process_alive(r.instance, false)
-        bridge_runtime_set_status(r.instance, "stopped", "idle", .acp_error_child_closed)
+        bridge_runtime_set_status(r.instance, "stopped", "idle", acp_runtime_stop_reason(reason))
         // The child is gone: a dead agent must not keep a launch record (it would
         // hold the auto-update quiet window forever, T16d). A relaunch records anew.
         bridge_runtime_remove_launch(r.instance)
     }
+}
+
+// Why a failed ACP runtime stopped. acp_error_child_closed means the child
+// exited on its own (acp_adapter_exited); any other error is the Bridge closing
+// a live child (acp_runtime_failed). Either way the status frame's error names
+// the real cause (acp_error_code, and the classified fault if any).
+acp_runtime_stop_reason :: proc(error_code: string) -> Bridge_Runtime_Reason {
+    return .acp_error_child_closed if error_code == "acp_adapter_exited" else .acp_runtime_failed
 }
 
 acp_runtime_auth_blocker :: proc(r: ^ACP_Runtime) {
@@ -611,7 +623,7 @@ acp_runtime_destroy :: proc(r: ^ACP_Runtime) {
     delete(r.provider); delete(r.profile); delete(r.etag); delete(r.model); delete(r.mode); delete(r.session)
     delete(r.saved_tools); delete(r.saved_outbox); delete(r.usage_model)
     delete(r.rec.token_hash); delete(r.rec.agent_instance_id); delete(r.rec.instance_token)
-    delete(r.d.phase); delete(r.d.config_json); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
+    delete(r.d.phase); delete(r.d.config_json); delete(r.d.model_value); delete(r.d.plan_json); delete(r.d.starter); delete(r.d.current_input); delete(r.d.error)
     acp_fault_record_delete(&r.d.fault)
     acp_turn_outcome_destroy(&r.turn_outcome)
     bridge_inbox_input_delete(r.d.steering_input)

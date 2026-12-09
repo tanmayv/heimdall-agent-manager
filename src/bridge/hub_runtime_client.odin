@@ -3803,6 +3803,7 @@ Bridge_Runtime_Reason :: enum {
 	start_success_timeout_no_live_child,
 	acp_close_unconfirmed,
 	acp_error_child_closed,
+	acp_runtime_failed,
 	acp_failed_intent,
 	acp_inventory_unavailable,
 	acp_recovery_child_closed,

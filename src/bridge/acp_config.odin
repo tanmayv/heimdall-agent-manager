@@ -60,6 +60,26 @@ acp_config_model_selection :: proc(raw: string, d: contracts.ACP_Provider_Descri
     return id, true
 }
 
+// The advertised model value a session sets for catalog model id `value`:
+// the id itself when acp_config_model_selection accepts it, otherwise the
+// descriptor's family alias that is one of the id's '-'-separated segments and
+// that the agent advertises (claude-opus-5-5 -> opus when the adapter lists no
+// claude-opus-5-5). "" when neither is offered. The result borrows value or d.
+acp_config_model_value :: proc(raw: string, d: contracts.ACP_Provider_Descriptor, value: string) -> string {
+    if id, ok := acp_config_model_selection(raw, d, value); ok { delete(id); return value }
+    if len(d.model_family_aliases) == 0 do return ""
+    segments := strings.split(value, "-", context.temp_allocator)
+    for alias in d.model_family_aliases {
+        named := false
+        for segment in segments do if segment == alias do named = true
+        if !named do continue
+        id, ok := acp_config_selection(raw, d.model_category, alias)
+        delete(id)
+        if ok do return alias
+    }
+    return ""
+}
+
 // Profile inventories use the same category and exact value IDs as selection.
 acp_model_options_append :: proc(values: json.Array, models: ^[dynamic]Bridge_Discovered_Model, depth := 0) -> bool {
     if depth > 8 do return false

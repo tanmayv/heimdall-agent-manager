@@ -208,6 +208,7 @@ ACP_KIRO_DESCRIPTOR :: ACP_Provider_Descriptor{
 | `system_os` | System only: the operating systems the CLI ships for. |
 | `discover_models_via_acp` | ACP only. Opt in after a metadata-only session probe has been verified. |
 | `agent_default_model` | System only: the catalog model id that keeps the agent's own default model (no `session/set_config_option`). |
+| `model_family_aliases` | ACP only: family aliases the agent advertises as model values (Claude: `opus`, `sonnet`, `fable`, `haiku`). A catalog id the agent does not list falls back to the alias that is one of its `-`-separated segments, logged as `ACP_MODEL_ALIAS`. |
 | `bootstrap_resource_link` | System only: an agent that does not advertise `embeddedContext` gets the bootstrap file as a baseline ACP `resource_link` instead. |
 | `command`, `args`, `env` | The fixed argv and env. For System, `command` must equal the registry `binary`. |
 | `protocol_version`, `node_min_major` | ACP version (must be 1). Minimum Node major for adapters (at least 22). |

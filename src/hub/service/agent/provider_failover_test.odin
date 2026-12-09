@@ -592,18 +592,20 @@ failover_adoption_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_T
 test_provider_group_adoption_fleet_and_instances :: proc(t: ^testing.T) {failover_test_run(t, failover_adoption_scenario)}
 
 // failover_test_acp_fault reports what the Bridge sends when it closes an ACP
-// runtime on a classified fault: stopped, acp_error_child_closed, the current
-// launch_epoch and no PTY exit evidence. Delivers the facts after the write.
-failover_test_acp_fault :: proc(t: ^testing.T, h: ^Start_Test, kind, scope, cause: string, retry_ms: i64 = 0) -> bool {
+// runtime on a classified fault: stopped, acp_runtime_failed (or, from a
+// Bridge that predates it or a child that exited, acp_error_child_closed), the
+// current launch_epoch and no PTY exit evidence. Delivers the facts after the
+// write.
+failover_test_acp_fault :: proc(t: ^testing.T, h: ^Start_Test, kind, scope, cause: string, retry_ms: i64 = 0, reason := "acp_runtime_failed", message := "limit") -> bool {
 	// The test bridge has no ACP feature: mark the current run as an ACP one
 	// (transport and its explicit launch epoch) as the Bridge would have it.
 	start_test_sql(t, h, "UPDATE agent_instances SET runtime_transport='acp', launch_epoch='launch_acp_' || run_count WHERE agent_instance_id='inst';")
 	row := start_test_row(t, h)
 	defer domain.agent_instance_destroy(&row)
-	err_json := fmt.tprintf(`{{"code":"provider_unavailable","class":"recoverable","cause":"%s","message":"limit","fault_kind":"%s","fault_scope":"%s","retry_after_ms":%d}}`, cause, kind, scope, retry_ms)
+	err_json := fmt.tprintf(`{{"code":"provider_unavailable","class":"recoverable","cause":"%s","message":"%s","fault_kind":"%s","fault_scope":"%s","retry_after_ms":%d}}`, cause, message, kind, scope, retry_ms)
 	facts := make([dynamic]Lifecycle_Fact)
 	defer lifecycle_facts_destroy(&facts)
-	saved, applied, err := apply_bridge_status_report(&h.service, "brg", "inst", row.last_applied_seq + 1, "stopped", "idle", launch_epoch = row.launch_epoch, error_json = err_json, facts = &facts, reason = "acp_error_child_closed")
+	saved, applied, err := apply_bridge_status_report(&h.service, "brg", "inst", row.last_applied_seq + 1, "stopped", "idle", launch_epoch = row.launch_epoch, error_json = err_json, facts = &facts, reason = reason)
 	if !testing.expect(t, applied, err.message) do return false
 	domain.agent_instance_destroy(&saved)
 	notify_facts(&h.service, facts[:])
@@ -634,8 +636,9 @@ failover_acp_stop_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_T
 	domain.agent_instance_destroy(&row)
 
 	// The second entry hits its limit too: exhausted, the row stays stopped
-	// and says so (with the earliest retry), and the terminal notice runs.
-	if !failover_test_acp_fault(t, h, "quota_exhausted", "entry", "codex_usage_limit", 120_000) do return
+	// and says so (with the earliest retry), and the terminal notice runs. A
+	// Bridge that predates acp_runtime_failed still fails over.
+	if !failover_test_acp_fault(t, h, "quota_exhausted", "entry", "codex_usage_limit", 120_000, reason = "acp_error_child_closed") do return
 	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 1)
 	testing.expect_value(t, terminal_calls, 1)
 	row = start_test_row(t, h)
@@ -651,6 +654,66 @@ failover_acp_stop_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_T
 	testing.expect(t, failover_fault_first(&h.service, "inst", row.run_count, .Auth_Required), "another kind is new")
 	testing.expect(t, failover_fault_first(&h.service, "inst", row.run_count + 1, .Auth_Required), "a new run is new")
 	domain.agent_instance_destroy(&row)
+}
+
+// An ACP model the adapter does not offer (acp_model_unavailable) is an
+// entry-scoped fault: the runtime the Bridge closed fails over to the next
+// entry, and the stopped run names the real cause, not how the child went away.
+failover_acp_model_unavailable_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "codex", model = f.codex[1], transport = "pty"},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	domain.agent_instance_destroy(&inst)
+	if !failover_test_acp_fault(t, h, "model_unavailable", "entry", "model_unavailable", 60_000, message = "acp_model_unavailable") do return
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 1)
+	row := start_test_row(t, h)
+	testing.expect_value(t, row.model, f.codex[1])
+	testing.expect_value(t, row.runtime_status, "launching")
+	domain.agent_instance_destroy(&row)
+}
+
+// A non-auth ACP runtime error that is not a provider fault (a protocol error)
+// still stops the instance on the Hub, with that error as its status and
+// last_error, and no failover. A repeated report of the same stop is not
+// another attempt; a report without the error stays an observation.
+failover_acp_unclassified_stop_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Failover_Test) {
+	failover_test_group(t, h, f, .Ordered, []contracts.Provider_Group_Entry{
+		{position = 0, provider = "codex", model = f.codex[0], transport = "pty"},
+		{position = 1, provider = "codex", model = f.codex[1], transport = "pty"},
+	})
+	inst, ok, err := start_instance(&h.service, start_test_auth(), "inst", .User_Start)
+	if !testing.expect(t, ok, err.message) do return
+	domain.agent_instance_destroy(&inst)
+	start_test_sql(t, h, "UPDATE agent_instances SET runtime_transport='acp', launch_epoch='launch_acp_' || run_count WHERE agent_instance_id='inst';")
+	row := start_test_row(t, h)
+	seq := row.last_applied_seq
+	epoch := strings.clone(row.launch_epoch, context.temp_allocator)
+	domain.agent_instance_destroy(&row)
+
+	_, applied, aerr := apply_bridge_status_report(&h.service, "brg", "inst", seq + 1, "stopped", "idle", launch_epoch = epoch, reason = "acp_runtime_failed")
+	testing.expect(t, !applied, "a terminal ACP report without its error is not exit evidence")
+	testing.expect_value(t, aerr.code, domain.Error_Code.Conflict)
+
+	err_json := `{"code":"acp_unavailable","class":"recoverable","cause":"acp_protocol_error","message":"acp_protocol_error"}`
+	for i in 0..<2 {
+		facts := make([dynamic]Lifecycle_Fact)
+		defer lifecycle_facts_destroy(&facts)
+		saved, sent, serr := apply_bridge_status_report(&h.service, "brg", "inst", seq + 2 + i, "stopped", "idle", launch_epoch = epoch, error_json = err_json, facts = &facts, reason = "acp_runtime_failed")
+		if !testing.expect(t, sent, serr.message) do return
+		domain.agent_instance_destroy(&saved)
+		notify_facts(&h.service, facts[:])
+	}
+	testing.expect_value(t, failover_test_has_start(f, "provider_failover"), 0)
+	row = start_test_row(t, h)
+	defer domain.agent_instance_destroy(&row)
+	testing.expect_value(t, row.runtime_status, "stopped")
+	testing.expect_value(t, row.status_message, "acp_protocol_error")
+	testing.expect_value(t, row.model, f.codex[0])
+	testing.expect(t, strings.contains(row.last_error_json, `"cause":"acp_protocol_error"`), row.last_error_json)
+	testing.expect(t, strings.contains(row.last_error_json, `"attempt":1`), row.last_error_json)
 }
 
 // Review #3 for 'blocked': an exhausted auth fault is persisted on a blocked
@@ -703,6 +766,12 @@ failover_user_stop_race_scenario :: proc(t: ^testing.T, h: ^Start_Test, f: ^Fail
 
 @(test)
 test_provider_failover_acp_stop_and_exhaustion :: proc(t: ^testing.T) {failover_test_run(t, failover_acp_stop_scenario)}
+
+@(test)
+test_provider_failover_acp_model_unavailable :: proc(t: ^testing.T) {failover_test_run(t, failover_acp_model_unavailable_scenario)}
+
+@(test)
+test_provider_failover_acp_unclassified_stop :: proc(t: ^testing.T) {failover_test_run(t, failover_acp_unclassified_stop_scenario)}
 
 @(test)
 test_provider_failover_blocked_exhaustion_persists :: proc(t: ^testing.T) {failover_test_run(t, failover_blocked_exhausted_scenario)}

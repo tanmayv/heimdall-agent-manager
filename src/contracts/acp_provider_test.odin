@@ -307,3 +307,17 @@ acp_descriptor_model_level_and_env_auth_shape :: proc(t: ^testing.T) {
     codex := ACP_CODEX_DESCRIPTOR; codex.model_level_category = "thought_level"
     testing.expect(t, !acp_descriptor_shape_valid(codex))
 }
+
+@(test)
+acp_descriptor_model_family_aliases_shape :: proc(t: ^testing.T) {
+    testing.expect(t, acp_descriptor_shape_valid(ACP_CLAUDE_DESCRIPTOR))
+    testing.expect(t, len(ACP_CLAUDE_DESCRIPTOR.model_family_aliases) == 4)
+    empty := ACP_CLAUDE_DESCRIPTOR; empty.model_family_aliases = {"opus", ""}
+    testing.expect(t, !acp_descriptor_shape_valid(empty))
+    dashed := ACP_CLAUDE_DESCRIPTOR; dashed.model_family_aliases = {"claude-opus"}
+    testing.expect(t, !acp_descriptor_shape_valid(dashed), "an alias is one id segment")
+    duplicate := ACP_CLAUDE_DESCRIPTOR; duplicate.model_family_aliases = {"opus", "opus"}
+    testing.expect(t, !acp_descriptor_shape_valid(duplicate))
+    codex := ACP_CODEX_DESCRIPTOR; codex.model_family_aliases = {"gpt"}
+    testing.expect(t, !acp_descriptor_shape_valid(codex), "ACP only")
+}

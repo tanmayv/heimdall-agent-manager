@@ -383,7 +383,7 @@ Require response protocolVersion=1, save agentInfo, agentCapabilities.loadSessio
 {"jsonrpc":"2.0","id":"ham:epoch:2","method":"session/new","params":{"cwd":"/absolute/bootstrap/run-dir","mcpServers":[]}}
 ```
 
-4. Persist returned sessionId and configOptions before output acknowledgment. For explicit nonempty selected model find exactly one select option with category=model; accept a grouped or flat option list, match the validated resolved model ID exactly, then set using that option's id. Missing option/value fails `acp_model_unavailable`; never silently select another model. An empty model leaves the adapter default. Consume full updated configOptions response and validate the returned selection. Existing bespoke discovery/static seeds continue to feed the picker; no scratch-session discovery is added.
+4. Persist returned sessionId and configOptions before output acknowledgment. For explicit nonempty selected model find exactly one select option with category=model; accept a grouped or flat option list, match the validated resolved model ID exactly, then set using that option's id. When the exact ID is not advertised and the descriptor lists `model_family_aliases`, select the advertised alias that is one of the ID's `-`-separated segments (Claude: `claude-opus-5-5` -> `opus`) and log `ACP_MODEL_ALIAS` with the requested and selected values; the alias is then the value the response must report as current. Missing option/value (no exact ID and no advertised alias) fails `acp_model_unavailable`; never select an unrelated model. An empty model leaves the adapter default. Consume full updated configOptions response and validate the returned selection. Existing bespoke discovery/static seeds continue to feed the picker; no scratch-session discovery is added.
 
 ```json
 {"jsonrpc":"2.0","id":"ham:epoch:3","method":"session/set_config_option","params":{"sessionId":"session-example","configId":"model-option-id","value":"selected-model-id"}}
@@ -408,9 +408,9 @@ Use the actual configId from the session, following [config options](https://age
 | Prompt response end_turn/max_tokens/max_turn_requests/refusal | finalize assistant row | running, idle; record stopReason; drain next input |
 | Interrupt | session/cancel notification | keep running; after prompt result cancelled, idle and drain queue |
 | Stop | cancel, resolve pending permissions cancelled, daemon Close after ≤10s | stopping then stopped only after daemon exit/close confirmation |
-| Unexpected child exit | drain final stdout; fail pending RPC/outbox turn | failed with acp_adapter_exited, process_alive=false; common child-exited/status path |
+| Unexpected child exit | drain final stdout; fail pending RPC/outbox turn | stopped with runtime_reason acp_error_child_closed and error acp_adapter_exited, process_alive=false |
 | Auth required | §10 login blocker | starting with blocked startup; waiting_user |
-| Protocol/setup error | close owned child | failed with classified safe error; never ready from a late callback |
+| Protocol/setup error | close owned child | stopped with runtime_reason acp_runtime_failed; the status error carries the safe code (acp_model_unavailable, acp_protocol_error, ...) and any classified fault. The Hub records it as status_message and last_error, and a classified fault still fails over; never ready from a late callback |
 
 The common runtime currently calls its process flag `pty_process_alive`; reuse it consistently for both modes in MVP rather than retaining a PTY-only liveness check. `last_seen_unix_ms` comes from daemon heartbeat, not stdout activity; quiet assistants stay alive. Use source `acp` for activity and give it the same authoritative precedence as extension events. Do not feed ACP instances to pane-diff/startup detectors. Preserve stop-intent and launch-epoch fencing so late completion cannot resurrect a stopped/replaced child.
 
