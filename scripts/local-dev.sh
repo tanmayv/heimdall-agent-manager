@@ -85,7 +85,10 @@ native_build() {
   odin_dir="$("$SCRIPTS/ci/install-odin.sh" "$CI_CACHE/odin" | tail -n 1)"
   export PATH="$odin_dir:$PATH"
   lr_log "building ham-hub ham-bridge ham-ctl into $bin"
-  "$SCRIPTS/unix/build-binaries.sh" "$native" "$bin" ham-hub ham-bridge ham-ctl | sed "s/^/[$LR_TAG] /"
+  # The bridge keeps its vault key in 0600 files (src/bridge/keystore_file.odin): a
+  # rebuilt, ad-hoc signed bridge would otherwise block on a macOS Keychain prompt.
+  HAM_KEYSTORE_FILE=1 "$SCRIPTS/unix/build-binaries.sh" "$native" "$bin" ham-hub ham-bridge ham-ctl | sed "s/^/[$LR_TAG] /"
+  export HEIMDALL_LOCAL_KEYSTORE=file
   # ham-dev-proxy is pure Odin (no native libraries).
   (cd "$LR_ROOT" && odin build src/dev_proxy -collection:odin_test=src -out:"$bin/ham-dev-proxy") || lr_die "odin build ham-dev-proxy failed"
   BIN_DIR="$bin"

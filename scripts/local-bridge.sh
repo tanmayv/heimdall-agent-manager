@@ -215,6 +215,25 @@ prepare() {
 
 enrolled() { [ -s "$TOKEN" ] && [ -s "$TOKEN.refresh" ]; }
 
+# File keystore (HEIMDALL_LOCAL_KEYSTORE=file, set by local-dev.sh for its nix-free
+# builds made with -define:HAM_KEYSTORE_FILE=true): the bridge keeps its vault key
+# as 0600 files in $DIR/keystore instead of the macOS Keychain, whose access prompt
+# blocks every rebuilt bridge at startup (src/bridge/keystore_file.odin).
+file_keystore() { [ "${HEIMDALL_LOCAL_KEYSTORE:-}" = file ]; }
+keystore_has_key() { compgen -G "$DIR/keystore/keyring-*" >/dev/null; }
+
+# A bridge enrolled before the switch has its key in the Keychain only: move its
+# credential and config aside (a config of an enrolled bridge is never repointed) so
+# it enrolls again as a new bridge and receives its key in the file keystore.
+retire_keychain_enrollment() {
+  file_keystore && enrolled && ! keystore_has_key || return 0
+  local stamp; stamp="$(date +%Y%m%d%H%M%S)"
+  lr_log "bridge '$NAME' keeps its vault key in the Keychain; enrolling it again with a file keystore"
+  mv "$TOKEN" "$TOKEN.keychain-$stamp"; mv "$TOKEN.refresh" "$TOKEN.refresh.keychain-$stamp"
+  [ -f "$CFG" ] && mv "$CFG" "$CFG.keychain-$stamp"
+  return 0
+}
+
 # seed_approve <code>: headless approval by the hub instance's seed approver
 # (scripts/local-runtime/approver.mjs: the UI's vault modules, real API calls).
 seed_approve() {
@@ -307,6 +326,8 @@ start() {
   resolve
   lr_owned_pid "$DIR" bridge >/dev/null && lr_die "bridge '$NAME' is already running"
   lr_check_ports "$DIR" "$PORT" "$EP_PORT"
+  export HEIMDALL_KEYSTORE_DIR="$DIR/keystore"
+  [ "$AUTO" = 1 ] && retire_keychain_enrollment
   prepare
   if ! enrolled; then
     [ "$AUTO" = 1 ] || lr_die "bridge '$NAME' is not enrolled; run '$0 enroll --name $NAME' or pass --auto-enroll"
@@ -334,6 +355,7 @@ enroll() {
   resolve
   lr_owned_pid "$DIR" bridge >/dev/null && lr_die "stop bridge '$NAME' before re-enrolling"
   prepare
+  export HEIMDALL_KEYSTORE_DIR="$DIR/keystore"
   enroll_flow "$AUTO"
 }
 
