@@ -20,6 +20,8 @@
 #   --build MODE         nix | native | odin | none (default: nix when installed,
 #                        else native: the nix-free release build, see below)
 #   --bin-dir DIR        prebuilt ham-hub/ham-dev-proxy/ham-bridge/ham-ctl
+#   --plan PLAN          billing plan of the dev user (default: hobbyist, a paid plan:
+#                        terminal input and shells work; pass free to test limits)
 #   --hub-port, --proxy-port, --ui-port, --oidc-port N   passed to local-hub.sh
 #   --bridge-port, --endpoint-port N                     passed to local-bridge.sh
 #                        (ports are recorded per instance on first start)
@@ -31,7 +33,9 @@
 # Without nix (e.g. macOS) `up` builds like the nix-free release: the pinned static
 # native libraries (scripts/unix/build-native-libs.sh, cached in ./native-libs;
 # needs cmake, perl, make and a C compiler) and the binaries
-# (scripts/unix/build-binaries.sh) into $HEIMDALL_LOCAL_STATE_ROOT/bin, with the
+# (scripts/unix/build-binaries.sh) into $HEIMDALL_LOCAL_STATE_ROOT/bin/<name> (one
+# folder per instance: a running instance's agents keep the ham-ctl its bridge was
+# built with when another instance is rebuilt from another branch), with the
 # pinned Odin and nats-server installed by scripts/ci into ~/.cache/heimdall-ci. The
 # bridge runs agents with the installed Heimdall's ham-pty-host.
 set -euo pipefail
@@ -44,7 +48,7 @@ SCRIPTS="$LR_ROOT/scripts"
 usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
 
 CMD="${1:-help}"; [ $# -gt 0 ] && shift
-NAME=default PREVIEW=0 PUBLIC_ORIGIN="" BUILD="" BIN_DIR="" HUB_PORTS=() BRIDGE_PORTS=()
+NAME=default PREVIEW=0 PUBLIC_ORIGIN="" BUILD="" BIN_DIR="" PLAN=hobbyist HUB_PORTS=() BRIDGE_PORTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -52,6 +56,7 @@ while [ $# -gt 0 ]; do
     --public-origin) PUBLIC_ORIGIN="$2"; shift 2 ;;
     --build) BUILD="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --plan) PLAN="$2"; shift 2 ;;
     --hub-port|--proxy-port|--ui-port|--oidc-port) HUB_PORTS+=("$1" "$2"); shift 2 ;;
     --bridge-port) BRIDGE_PORTS+=(--port "$2"); shift 2 ;;
     --endpoint-port) BRIDGE_PORTS+=(--local-endpoint-port "$2"); shift 2 ;;
@@ -71,7 +76,7 @@ CI_CACHE="$HOME/.cache/heimdall-ci"
 # libcurl on macOS is older than MIN_CURL_VERSION.
 native_build() {
   local bin native="$LR_ROOT/native-libs" odin_dir
-  bin="$(lr_state_root)/bin"
+  bin="$(lr_state_root)/bin/$NAME"
   for tool in cmake perl make cc; do
     command -v "$tool" >/dev/null || lr_die "building without nix needs $tool (macOS: brew install $tool)"
   done
@@ -122,7 +127,7 @@ up() {
   if lr_owned_pid "$HUB_DIR" hub >/dev/null; then
     lr_log "hub '$NAME' already running"
   else
-    local hub_args=(start --name "$NAME" "${args[@]}" ${HUB_PORTS[@]+"${HUB_PORTS[@]}"})
+    local hub_args=(start --name "$NAME" --plan "$PLAN" "${args[@]}" ${HUB_PORTS[@]+"${HUB_PORTS[@]}"})
     [ -n "$PUBLIC_ORIGIN" ] && hub_args+=(--public-origin "$PUBLIC_ORIGIN")
     "$SCRIPTS/local-hub.sh" "${hub_args[@]}"
   fi

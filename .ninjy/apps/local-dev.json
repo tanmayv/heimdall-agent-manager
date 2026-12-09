@@ -7,7 +7,8 @@
       "port": "http",
       "expose": true,
       "health": {"http": "/"},
-      "build": "npm ci --legacy-peer-deps --no-audit --no-fund && scripts/local-dev.sh build",
+      "secrets": ["LOCAL_DEV_INSTANCE", "LOCAL_DEV_PUBLIC_ORIGIN"],
+      "build": "npm ci --legacy-peer-deps --no-audit --no-fund",
       "run": "scripts/local-dev-app.sh"
     }
   }
