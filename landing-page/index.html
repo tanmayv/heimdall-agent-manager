@@ -16,7 +16,8 @@
   --serif:"Source Serif 4",Georgia,serif;--sans:"IBM Plex Sans",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace;
   --bg:var(--bg-000);--amber:var(--accent)}
 *{box-sizing:border-box;min-width:0}
-html{scroll-behavior:smooth}
+/* One swipe or wheel step moves one state of the story: each story section is a screen tall and a stop. */
+html{scroll-behavior:smooth;scroll-snap-type:y mandatory}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 var(--sans);overflow-x:clip}
 #scene{position:fixed;inset:0;width:100%;height:100%;display:block;z-index:0}
 .vig{position:fixed;inset:0;pointer-events:none;z-index:1;background:radial-gradient(ellipse at 60% 50%,transparent 45%,rgba(0,0,0,.65))}
@@ -51,7 +52,8 @@ a{color:var(--amber)}
 main{position:relative;z-index:2}
 /* The picture owns the top 70% of the screen; the words live in the bottom 30%. */
 .fade{position:fixed;left:0;right:0;bottom:0;height:36svh;z-index:1;pointer-events:none;background:linear-gradient(rgba(15,15,15,0),rgba(15,15,15,.88) 38%,var(--bg))}
-.frame{position:relative;height:160svh}
+.frame{position:relative;height:100svh;scroll-snap-align:start;scroll-snap-stop:always}
+.fit{scroll-snap-align:start}.foot{scroll-snap-align:end}
 /* Each frame's words are pinned and moved by the script: they rise in, hold under the picture, then rise out. */
 .copy{position:fixed;left:50%;top:0;transform:translate(-50%,100vh);width:min(760px,calc(100vw - 32px));z-index:3;will-change:transform,opacity}
 .copy{text-align:center}
@@ -488,23 +490,32 @@ const spark = new THREE.Points(spGeo, new THREE.PointsMaterial({ size: 0.36, map
 scene.add(spark);
 
 const frames = [...document.querySelectorAll('.frame')], copies = frames.map(f => f.querySelector('.copy'));
-// Scroll choreography, in screen heights: each frame holds (its text in place, its beats playing), then a
-// transition moves its text up and out while the next text rises in. The dots rearrange into the next picture
-// as the old text rises, settling as the new text lands.
-const HOLD = [0.8, 0.7, 0.7, 2.2, 0.6], TRANS = 0.9, TEXT_AT = 0.69;
+// Scroll picks the state; time plays it. The sections snap, so a swipe lands on the next state, and the picture
+// glides there on its own clock instead of following the finger, so it never stops half-way. In a move the text
+// rises out while the next rises in and the dots rearrange; once a state is reached its own beats play through.
+const PLAY = [4, 3, 3, 12, 2.5], STEP = 1.1, TEXT_AT = 0.69; // seconds: each state's beats; one state-to-state move
 // On phones the first frame's copy (with the invite form) sits higher so picture and headline both fit above the fold.
 const textAt = i => phone() && i === 0 ? 0.5 : TEXT_AT;
-function sizeFrames() { frames.forEach((e, i) => { e.style.height = ((HOLD[i] + (i < frames.length - 1 ? TRANS : 1)) * innerHeight) + 'px'; }); }
-sizeFrames(); addEventListener('resize', sizeFrames);
-function where() {
-  const sv = scrollY / innerHeight; let start = 0;
-  for (let i = 0; i < frames.length; i++) {
-    const holdEnd = start + HOLD[i];
-    if (sv < holdEnd || i === frames.length - 1) return { f: i, local: seg(sv, start, holdEnd), blend: 0 };
-    if (sv < holdEnd + TRANS) return { f: i, local: 1, blend: (sv - holdEnd) / TRANS };
-    start = holdEnd + TRANS;
+let frameTops = [];
+const measureFrames = () => { frameTops = frames.map(e => e.getBoundingClientRect().top + scrollY); };
+measureFrames(); addEventListener('resize', measureFrames); addEventListener('load', measureFrames);
+const targetFrame = () => frameTops.reduce((best, top, i) => Math.abs(scrollY - top) < Math.abs(scrollY - frameTops[best]) ? i : best, 0);
+// at: where the picture is, in states (2.4 = 40% of the way from the third to the fourth). locals: each state's beats, 0 → 1.
+const locals = frames.map(() => 0);
+let at = targetFrame(), moveFrom = at, moveTo = at, moveStart = 0, moveMs = 0, lastNow = performance.now();
+function story(now) {
+  const dt = Math.min(0.1, (now - lastNow) / 1000), last = frames.length - 1, target = targetFrame();
+  lastNow = now;
+  if (reduce) { at = moveFrom = moveTo = target; locals[target] = 1; }
+  else if (target !== moveTo) {
+    moveFrom = at; moveTo = target; moveStart = now; moveMs = STEP * 1000 * Math.sqrt(Math.abs(moveTo - moveFrom));
+    // Moving on to a state already seen replays its beats; coming back keeps where they were.
+    if (moveFrom <= moveTo - 1 && locals[moveTo] >= 1) locals[moveTo] = 0;
   }
-  return { f: 0, local: 0, blend: 0 };
+  if (at !== moveTo) { const p = Math.min(1, (now - moveStart) / moveMs); at = p >= 1 ? moveTo : moveFrom + (moveTo - moveFrom) * ease(p); }
+  else locals[moveTo] = Math.min(1, locals[moveTo] + dt / PLAY[moveTo]);
+  const f = Math.min(Math.floor(at), last), g = Math.min(f + 1, last);
+  return { f, g, local: locals[f], localNext: locals[g], blend: at - f };
 }
 // Text positions: the current frame's text rises from TEXT_AT to the top as blend goes 0 → 1; the next rises from the bottom to TEXT_AT.
 // How far the static content after the story (the fit check, then the footer) has scrolled into view, in px.
@@ -513,6 +524,28 @@ let tailTop = 0;
 const measureTail = () => { tailTop = tail.getBoundingClientRect().top + scrollY; };
 measureTail(); addEventListener('resize', measureTail); addEventListener('load', measureTail);
 const tailIn = () => Math.max(0, scrollY + innerHeight - tailTop);
+// Wheel and trackpad: any deliberate scroll in the story moves one state, where snapping alone would pull a short
+// trackpad swipe back. One move per gesture; the rest of that gesture's momentum is ignored. Touch and keys snap natively.
+if (!reduce) {
+  let acc = 0, lastWheel = 0, locked = false;
+  addEventListener('wheel', e => {
+    if (e.ctrlKey) return; // pinch zoom
+    const y = scrollY, inStory = y < tailTop - 2, backFromTail = Math.abs(y - tailTop) <= 2 && e.deltaY < 0;
+    if (!inStory && !backFromTail) return;
+    e.preventDefault();
+    const now = performance.now(), gap = now - lastWheel;
+    lastWheel = now;
+    if (locked && gap < 160) return;
+    if (gap > 300) acc = 0;
+    locked = false;
+    acc += e.deltaMode ? e.deltaY * 40 : e.deltaY;
+    if (Math.abs(acc) < 24) return;
+    const dir = Math.sign(acc), stops = [...frameTops, tailTop];
+    const i = stops.reduce((best, top, k) => Math.abs(y - top) < Math.abs(y - stops[best]) ? k : best, 0);
+    acc = 0; locked = true;
+    scrollTo({ top: stops[Math.max(0, Math.min(stops.length - 1, i + dir))], behavior: 'smooth' });
+  }, { passive: false });
+}
 // Only touch a style when its value changes.
 const setStyle = (el, key, val) => { if (el['_' + key] !== val) { el['_' + key] = val; el.style[key] = val; } };
 function placeCopies(f, blend) {
@@ -707,11 +740,10 @@ function setGlow(f, g, blend, local, t, keyF, keyG) {
 const t0 = performance.now(), wts = new Float32Array(4);
 function frame() {
   const t = reduce ? 4 : (performance.now() - t0) / 1000;
-  const { f, local, blend } = where();
+  const { f, g, local, localNext, blend } = story(performance.now());
   // Once the page past the story covers the screen, nothing behind it needs drawing.
   if (tailIn() >= innerHeight) { placeCopies(f, blend); setStyle(glowEl, 'opacity', '0'); if (!reduce) requestAnimationFrame(frame); return; }
-  const g = Math.min(f + 1, POSE.length - 1);
-  const [a1, b1, w1] = POSE[f](local), [a2, b2, w2] = POSE[g](0);
+  const [a1, b1, w1] = POSE[f](local), [a2, b2, w2] = POSE[g](localNext);
   const keys = [a1, b1, a2, b2];
   for (let i = 0; i < N; i++) {
     const p = i * 3; let x = 0, y = 0, z = 0, r = 0, gg = 0, b = 0;
@@ -722,10 +754,10 @@ function frame() {
     for (let k = 0; k < 4; k++) {
       const w = wts[k]; if (w < 1e-4) continue;
       const Lk = L[keys[k]];
-      const mv = Lk.move && Lk.move(i, t, k < 2 ? local : 0);
+      const mv = Lk.move && Lk.move(i, t, k < 2 ? local : localNext);
       const q = mv ? xform(Lk, mv[0], mv[1], mv[2], t) : xform(Lk, Lk.pos[p], Lk.pos[p+1], Lk.pos[p+2], t);
       x += q[0] * w; y += q[1] * w; z += q[2] * w;
-      const [c, kk] = Lk.shade(i, t, k < 2 ? local : 0), kb = Math.min(1, kk * 1.25);
+      const [c, kk] = Lk.shade(i, t, k < 2 ? local : localNext), kb = Math.min(1, kk * 1.25);
       r += c[0] * kb * w; gg += c[1] * kb * w; b += c[2] * kb * w;
     }
     // On the way, each dot curves gently off the straight line, so the picture flows into the next one.
