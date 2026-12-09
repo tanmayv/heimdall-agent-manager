@@ -9,6 +9,7 @@ import { formatAgo, keyFor, ticketKeys, ticketTabTitle, type TicketAsk } from '.
 import { useTaskActions } from '../tasks/useTaskActions';
 import { useTicketClock } from '../tasks/useTicketClock';
 import { ChainTokenUsageSection } from '../taskchain/ChainTokenUsage';
+import { ChainDeliverySection } from '../delivery/DeliveryPanels';
 import {
   NEEDS_YOU_ACTIONS,
   NEEDS_YOU_LABELS,
@@ -271,6 +272,18 @@ function ChainPanelBody({
             <PanelLink icon="folder" label="Files" isMobile={isMobile} debugId="chain-side-panel-files" onClick={() => onOpenTab({ type: 'files' })} />
           </>
         ) : null}
+        <ChainDeliverySection
+          chainId={chainId}
+          isMobile={isMobile}
+          onOpenTicket={(taskId) => {
+            const task = tasks.find((t) => t.task_id === taskId);
+            if (task) openTicket(task);
+          }}
+          taskLabel={(taskId) => {
+            const task = tasks.find((t) => t.task_id === taskId);
+            return <><span className="font-mono text-faint">{keyFor(keys, taskId)}</span>{' '}<VaultText value={task?.title || ''} fallback="Untitled ticket" as="span" /></>;
+          }}
+        />
         <button
           type="button"
           aria-expanded={showTokens}

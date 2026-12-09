@@ -16,7 +16,7 @@ Delivery_Records_Repository :: struct {
 	// The repo and resolved destination of a task; found=false without one.
 	task_repo:      proc(ctx: rawptr, owner, task_id: string) -> (domain.Task_Repo_Info, bool, domain.Domain_Error),
 	// The task machine's worktree state. Creates the row (state working) if needed.
-	record_worktree: proc(ctx: rawptr, owner, bridge_id: string, report: domain.Delivery_Worktree_Report, at: i64) -> domain.Domain_Error,
+	record_worktree: proc(ctx: rawptr, owner, bridge_id: string, report: domain.Delivery_Worktree_Report, at: i64) -> (chain_id: string, err: domain.Domain_Error),
 	// Merge outcome from the hub's own merge: landed, or attention with a note.
 	record_merge:   proc(ctx: rawptr, owner, task_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error,
 }

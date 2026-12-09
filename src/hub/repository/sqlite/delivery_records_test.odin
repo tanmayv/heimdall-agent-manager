@@ -236,20 +236,21 @@ test_dr_worktree_report_and_merge_outcomes :: proc(t: ^testing.T) {
 	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
 	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
 	// A worktree report before any submit creates the row.
-	err := f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="preparing", path="/h/worktrees/app/task_1", branch="heimdall/task_1"}, 10)
+	chain, err := f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="preparing", path="/h/worktrees/app/task_1", branch="heimdall/task_1"}, 10)
+	testing.expect_value(t, chain, "chain_a")
 	testing.expect(t, err.code == .None, err.message)
 	row, found, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	if !testing.expect(t, found) do return
 	testing.expect_value(t, row.state, "working")
 	testing.expect_value(t, row.worktree, "preparing")
 	testing.expect_value(t, row.dest_ref, "main")
-	err = f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="ready", base_sha=DR_BASE}, 11)
+	_, err = f.dr.record_worktree(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="ready", base_sha=DR_BASE}, 11)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.worktree, "ready")
 	testing.expect_value(t, row.worktree_path, "/h/worktrees/app/task_1")
 	testing.expect_value(t, row.base_sha, DR_BASE)
 	// Another owner's bridge cannot report on it.
-	other := f.dr.record_worktree(f.dr.ctx, "bob", "bridge_z", {task_id="task_1", state="ready"}, 12)
+	_, other := f.dr.record_worktree(f.dr.ctx, "bob", "bridge_z", {task_id="task_1", state="ready"}, 12)
 	testing.expect_value(t, other.code, domain.Error_Code.Not_Found)
 
 	dr_submit(t, &f, dr_facts())

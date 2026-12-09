@@ -7,14 +7,23 @@ import domain "odin_test:hub/domain"
 // delivery_record_submit writes the task's delivery row from an accepted
 // submit's vcs facet, inside the submit's unit of work. Tasks without a repo
 // have no row; the repository makes that a no-op.
-delivery_record_submit :: proc(svc: ^Service, task: domain.Task, bridge, vcs: string) -> domain.Domain_Error {
+delivery_record_submit :: proc(svc: ^Service, u: ^Uow, task: domain.Task, bridge, vcs: string) -> domain.Domain_Error {
 	repo := svc.delivery_records
 	if repo == nil || repo.record_submit == nil || vcs == "" do return {}
 	facts, ok := delivery_submit_facts(vcs)
 	if !ok do return {}
 	facts.owner, facts.task, facts.bridge = string(task.owner_user_id), string(task.task_id), bridge
 	facts.attempt, facts.at = i64(task.attempt_no), now_ms(svc.clock)
-	return repo.record_submit(repo.ctx, facts)
+	if err := repo.record_submit(repo.ctx, facts); err.code != .None do return err
+	effect_publish_delivery(u, task)
+	return {}
+}
+
+// effect_publish_delivery announces a delivery row write after commit:
+// task/delivery_changed, so the UI refetches that task's delivery only.
+effect_publish_delivery :: proc(u: ^Uow, task: domain.Task) {
+	if u == nil do return
+	append(&u.effects.publishes, Publish_Effect{owner = string(task.owner_user_id), resource = "task", resource_id = string(task.task_id), change = "delivery_changed", chain_id = string(task.chain_id)})
 }
 
 // delivery_submit_facts parses the bridge's vcs facet. Pure.
@@ -73,7 +82,7 @@ delivery_repo_placement_json :: proc(info: domain.Task_Repo_Info, task_id: strin
 
 // delivery_record_merge records the outcome of the hub's own merge on the
 // task's delivery row, in the merge's unit of work.
-delivery_record_merge :: proc(svc: ^Service, task: domain.Task, outcome: Merge_Outcome, head, detail: string) -> domain.Domain_Error {
+delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome: Merge_Outcome, head, detail: string) -> domain.Domain_Error {
 	repo := svc.delivery_records
 	if repo == nil || repo.record_merge == nil do return {}
 	kind := "failed"
@@ -84,5 +93,7 @@ delivery_record_merge :: proc(svc: ^Service, task: domain.Task, outcome: Merge_O
 	case .Failed:
 	}
 	if len(note) > 500 do note = note[:500]
-	return repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), kind, head, note, now_ms(svc.clock))
+	if err := repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), kind, head, note, now_ms(svc.clock)); err.code != .None do return err
+	effect_publish_delivery(u, task)
+	return {}
 }

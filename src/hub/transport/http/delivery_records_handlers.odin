@@ -6,6 +6,7 @@ import "core:time"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import auth_service "odin_test:hub/service/auth"
+import events "odin_test:hub/service/events"
 import libvcs "odin_test:lib/vcs"
 
 // Delivery records routes (checkpoint 2 of the delivery tracking plan):
@@ -18,10 +19,25 @@ import libvcs "odin_test:lib/vcs"
 Delivery_Records_Handlers :: struct {
 	auth: ^auth_service.Auth_Service,
 	repo: ^iface.Delivery_Records_Repository,
+	event_bus: ^events.User_Event_Bus,
 }
 
 Repo_Create_Request :: struct {
 	name, url, vcs, default_branch, project_id: string,
+}
+
+// DELIVERY_CHANGED is the task event change every delivery write publishes;
+// the UI refetches only that task's delivery and its chain's rows.
+DELIVERY_CHANGED :: "delivery_changed"
+
+delivery_changed_summary :: proc(task_id, chain_id: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"task_id":`)
+	json.marshal_to_builder(&b, task_id, {})
+	strings.write_string(&b, `,"chain_id":`)
+	json.marshal_to_builder(&b, chain_id, {})
+	strings.write_byte(&b, '}')
+	return strings.to_string(b)
 }
 
 delivery_invalid :: proc(message: string) -> domain.Domain_Error {
@@ -123,9 +139,18 @@ task_repo_set_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if json.unmarshal(transmute([]u8)req.body, &body, allocator = context.temp_allocator) != nil do return respond_error(delivery_invalid("invalid task repo"), req.request_id)
 	dest := strings.trim_prefix(strings.trim_space(body.dest_ref), "refs/heads/")
 	if dest != "" && (body.repo_id == "" || !delivery_ref_ok(dest)) do return respond_error(delivery_invalid("dest_ref must be a valid branch name and needs a repo_id"), req.request_id)
-	saved, err := h.repo.set_task_repo(h.repo.ctx, auth.user_id, path_part(req.path, 4), strings.trim_space(body.repo_id), dest)
+	task := path_part(req.path, 4)
+	saved, err := h.repo.set_task_repo(h.repo.ctx, auth.user_id, task, strings.trim_space(body.repo_id), dest)
 	if err.code != .None do return respond_error(err, req.request_id)
+	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, ""))
 	return respond_success_typed(saved, req.request_id, auth_ctx_server_time(req))
+}
+
+// The task's repo (null without one) and its delivery row (null before the
+// first worktree report or submit): everything the task page needs at once.
+Task_Delivery_View :: struct {
+	repo: Maybe(domain.Task_Repo_Info) `json:"repo"`,
+	row:  Maybe(domain.Task_Delivery) `json:"row"`,
 }
 
 delivery_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -133,10 +158,15 @@ delivery_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, refusal := require_auth_any(h.auth, req)
 	if !ok do return refusal
 	if h.repo == nil do return delivery_unavailable(req)
-	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, path_part(req.path, 5))
+	task := path_part(req.path, 5)
+	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, task)
 	if err.code != .None do return respond_error(err, req.request_id)
-	if !found do return respond_error(domain.domain_error(.Not_Found, "no delivery yet: the task has no repo or has not been submitted"), req.request_id)
-	return respond_success_typed(row, req.request_id, auth_ctx_server_time(req))
+	info, has_repo, rerr := h.repo.task_repo(h.repo.ctx, auth.user_id, task)
+	if rerr.code != .None do return respond_error(rerr, req.request_id)
+	view: Task_Delivery_View
+	if has_repo do view.repo = info
+	if found && has_repo do view.row = row
+	return respond_success_typed(view, req.request_id, auth_ctx_server_time(req))
 }
 
 delivery_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -160,9 +190,9 @@ delivery_worktree_report_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	if json.unmarshal(transmute([]u8)req.body, &report, allocator = context.temp_allocator) != nil do return respond_error(delivery_invalid("invalid worktree report"), req.request_id)
 	if verr := delivery_worktree_report_valid(report); verr.code != .None do return respond_error(verr, req.request_id)
 	repo := h.delivery_records
-	if err := repo.record_worktree(repo.ctx, auth.user_id, auth.bridge_id, report, delivery_now_ms()); err.code != .None {
-		return respond_error(err, req.request_id)
-	}
+	chain, err := repo.record_worktree(repo.ctx, auth.user_id, auth.bridge_id, report, delivery_now_ms())
+	if err.code != .None do return respond_error(err, req.request_id)
+	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", report.task_id, DELIVERY_CHANGED, delivery_changed_summary(report.task_id, chain))
 	return respond_success(`{"recorded":true}`, req.request_id, auth_ctx_server_time(req))
 }
 

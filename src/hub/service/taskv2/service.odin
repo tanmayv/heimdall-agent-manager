@@ -841,7 +841,7 @@ record_event :: proc(svc: ^Service, u: ^Uow, task: domain.Task, actor: Actor, ki
 	if kind==EV_SUBMITTED && submission_bridge!="" {
 		err := work_checkpoint(svc,task.owner_user_id,task.task_id,submission_bridge,"submit",submission_vcs,event.event_id)
 		if err.code != .None do return task,Task_View{},false,err
-		if derr := delivery_record_submit(svc,task,submission_bridge,submission_vcs); derr.code != .None do return task,Task_View{},false,derr
+		if derr := delivery_record_submit(svc,u,task,submission_bridge,submission_vcs); derr.code != .None do return task,Task_View{},false,derr
 	}
 	uow_note_actor(u, actor)
 	// Any event can change whether the task awaits the user — including ones

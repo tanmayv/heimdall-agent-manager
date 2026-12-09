@@ -291,7 +291,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	if outcome == .Conflict && merge_conflict_worker_first(svc, task, evs) do json_bool(&p, "worker_first", true)
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
 	if rok && m.repo_id != "" {
-		rok = delivery_record_merge(svc, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail).code == .None
+		rok = delivery_record_merge(svc, &u, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail).code == .None
 	}
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
