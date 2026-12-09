@@ -8,8 +8,19 @@
 |---|---|---|
 | `local-hub` | `start`, `stop`, `status`, `approve-device`, `help` | `--name`, `--hub-port`, `--proxy-port`, `--ui-port`, `--user`, `--build nix\|odin\|none`, `--bin-dir`, `--no-ui`, `--no-seed`, `--no-plan-limits`, `--code` |
 | `local-bridge` | `start`, `enroll`, `stop`, `status`, `help` | `--name`, `--hub-url`, `--hub <hub-instance>`, `--port`, `--local-endpoint-port`, `--auto-enroll`, `--user`, `--build`, `--bin-dir`, `--pty-host-bin` |
+| `local-dev` | `up`, `down`, `status`, `help` | `--name` (hub and bridge), `--preview`, `--public-origin`, `--build`, `--bin-dir` |
 
 PowerShell spells the options the same way (`-Name` aliases are optional). Exit code 0 means success, and anything else means the launcher refused or failed. The reason goes on stderr.
+
+## Recommended flow: `local-dev.sh up`
+
+`scripts/local-dev.sh up` is the one command for a working local Heimdall: it runs `local-hub.sh start` (with the UI), then `local-bridge.sh start --hub <name> --auto-enroll`, and with `--preview` also `dev-preview.sh` against that hub. Running parts are left alone, so `up` can be repeated. `scripts/dev-stack.sh` is legacy.
+
+- **Bridge enrollment** is approved headlessly by the hub's seed approver (`approver.mjs bridge`).
+- **Browser pairing** is automatic too (DEV ONLY). When a seed approver exists, `local-hub.sh` starts its Vite UI with `VITE_HEIMDALL_LOCAL_AUTO_PAIR=1` and `HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR=<hub dir>`. The UI then posts its fresh pairing code to `POST /_dev/auto-pair` on the server that served it (`scripts/lib/dev-auto-pair.mjs`, also wired into `dev-preview.mjs` and `preview-server.mjs`), which approves it with the seed approver: the default user's key, then each seeded account's. It accepts loopback peers, JSON bodies and well-formed codes only. In that mode the UI also accepts the local account next to an account the browser already trusts (for example a staging sign-in); keys and pins stay per account. Production builds define `__HEIMDALL_LOCAL_AUTO_PAIR__` as `false` and contain no auto-pair code.
+- **Run from any terminal**, including one inside a Heimdall session. `local-hub.sh` and `local-bridge.sh` drop inherited `HEIMDALL_*` session variables (`lr_scrub_session_env`; `HEIMDALL_LOCAL_*` and the NATS test binaries are kept). Inherited `HEIMDALL_BRIDGE_SERVICE_NAME` and friends otherwise pointed the local bridge's enrollment at the installed bridge service, and the enrollment was reported as failed.
+- **No seed approver** (the hub was seeded with `--no-seed`, or a browser rooted its vault first): `up` stops with the reset command instead of waiting for a manual approval.
+- **Without nix** (`--build native`, the default when nix is missing): `up` builds like the nix-free release, with the pinned static native libraries (`scripts/unix/build-native-libs.sh`, cached in `./native-libs`) and `scripts/unix/build-binaries.sh` into `<state root>/bin`, plus `ham-dev-proxy` with plain `odin build`, and passes them with `--bin-dir`. It installs the pinned Odin and nats-server with `scripts/ci/install-*.sh` into `~/.cache/heimdall-ci` when missing, and gives the bridge the installed Heimdall's `ham-pty-host`.
 
 ## State layout
 

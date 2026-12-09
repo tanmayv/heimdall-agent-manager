@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# LEGACY. For a local hub + UI + bridge use scripts/local-dev.sh up: it enrolls the
+# bridge and pairs the browser automatically (local-hub.sh / local-bridge.sh).
+#
 # Local Heimdall dev stack: mock OIDC + hub + dev-proxy + bridge + (optional) UI.
 # Users authenticate only with OIDC; locally that is tools/mock-oidc (DEV ONLY).
 # Everything talks to the LOCAL hub (127.0.0.1:8081), never hub.mundus.in.

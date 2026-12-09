@@ -17,8 +17,9 @@
 #                      brokered session for it as for the local UI. Not needed for a
 #                      Heimdall preview (dev-preview.sh, ui-preview.sh). Recorded and
 #                      reused on restart; pass --public-origin local to drop it.
-#   --user NAME        dev user the browser signs in as (default: $USER): the dev
-#                      proxy passes it to the mock OIDC provider as login_hint
+#   --user NAME        dev user the browser signs in as (default: $USER when the dev
+#                      proxy's roster has it, else tanmay): the dev proxy passes it to
+#                      the mock OIDC provider as login_hint
 #   --build MODE       nix | odin | none       (default: nix; none = use --bin-dir as is)
 #   --bin-dir DIR      take ham-hub/ham-dev-proxy from DIR instead of building
 #   --no-ui            do not start the browser UI
@@ -53,11 +54,17 @@ set -euo pipefail
 LR_TAG=local-hub
 # shellcheck source=local-runtime/lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/local-runtime/lib.sh"
+lr_scrub_session_env
 
-usage() { sed -n '2,46p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# The whole header comment, however long it grows (as local-bridge.sh).
+usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
 
 CMD="${1:-help}"; [ $# -gt 0 ] && shift
-NAME=default HUB_PORT="" PROXY_PORT="" UI_PORT="" OIDC_PORT="" PUBLIC_ORIGIN="" DEV_USER="${USER:-local}"
+# The dev proxy signs in only users of its roster (src/dev_proxy/users.odin:
+# tanmay, reviewer, paid); any other login name failed seeding with "unknown dev
+# user". Default to $USER when the roster has it, else to the proxy's default user.
+case "${USER:-}" in tanmay|reviewer) DEFAULT_DEV_USER="$USER" ;; *) DEFAULT_DEV_USER=tanmay ;; esac
+NAME=default HUB_PORT="" PROXY_PORT="" UI_PORT="" OIDC_PORT="" PUBLIC_ORIGIN="" DEV_USER="$DEFAULT_DEV_USER"
 BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" UI=1 SEED=1 PLAN_LIMITS=true CODE=""
 # Seeded paid accounts as user:plan; each must be in the dev proxy's default roster.
 SEED_PLANS="paid:hobbyist"

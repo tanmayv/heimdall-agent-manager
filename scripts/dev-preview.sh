@@ -20,6 +20,8 @@
 #                               local-hub.sh instance, else dev-stack.sh's :8080;
 #                               see scripts/lib/dev-proxy-upstream.sh)
 #   HAM_CTL                     ham-ctl binary path (optional)
+#   HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR  local-hub.sh instance dir: pair browsers opening
+#                               the preview with its seed approver (scripts/local-dev.sh)
 #
 # Sign-in: the preview strips hub cookies, so ham-dev-proxy signs in on your behalf
 # (docs/auth-oidc.md, "Local development"). Nothing to configure: the relay vouches
@@ -134,6 +136,15 @@ else
   log "WARN: no ham-dev-proxy found (start scripts/local-hub.sh or dev-stack.sh, or set HEIMDALL_PREVIEW_UPSTREAM); /api/v1 will 502"
 fi
 
+# DEV ONLY: the session runs in the bridge's environment, not this shell's, so the
+# auto-pair switches (scripts/lib/dev-auto-pair.mjs; set by scripts/local-dev.sh)
+# travel on the command line.
+AUTO_PAIR_ENV=""
+if [[ -n "${HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR:-}" ]]; then
+  AUTO_PAIR_ENV="VITE_HEIMDALL_LOCAL_AUTO_PAIR=1 HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR=$(printf '%q' "$HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR") "
+  log "auto-pair: browsers opening this preview are paired by the seed approver of $HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR"
+fi
+
 SID=""
 for attempt in 0 1 2 3; do
   CUR_PORT=$((PORT + attempt * 2))
@@ -145,7 +156,7 @@ for attempt in 0 1 2 3; do
     --port "$CUR_PORT" \
     --label "$LABEL" \
     --cwd "$REPO" \
-    --cmd "node \"$SCRIPT_DIR/dev-preview.mjs\" --port $CUR_PORT --vite-port $CUR_VITE_PORT --root \"$REPO\" --ham-ctl \"$HAM_CTL\" ${UPSTREAM_FLAG}")"
+    --cmd "${AUTO_PAIR_ENV}node \"$SCRIPT_DIR/dev-preview.mjs\" --port $CUR_PORT --vite-port $CUR_VITE_PORT --root \"$REPO\" --ham-ctl \"$HAM_CTL\" ${UPSTREAM_FLAG}")"
 
   SID="$(printf '%s' "$START_RESPONSE" | json 'print(d.get("data",{}).get("data",{}).get("session",{}).get("session_id",""))' 2>/dev/null || true)"
   if [[ -n "$SID" ]]; then

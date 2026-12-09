@@ -100,6 +100,23 @@ lr_owned_pid() { # <dir> <svc> -> prints pid when the recorded process is ours
   printf '%s\n' "$pid"
 }
 
+# lr_scrub_session_env: drop Heimdall session variables inherited from the shell.
+# A terminal opened inside Heimdall (an agent session, a bridge's shell tab) exports
+# HEIMDALL_BRIDGE_SERVICE_NAME, HEIMDALL_AGENT_TOKEN, HEIMDALL_BRIDGE_ENDPOINT,
+# HEIMDALL_HOME, ... for the INSTALLED bridge. Inherited by a local hub or bridge they
+# point it at the installed one: `ham-bridge enroll` then tried to restart the
+# installed service and reported the local enrollment as failed. Only this runtime's
+# own knobs survive; every variable a launched process needs is set explicitly.
+lr_scrub_session_env() {
+  local v
+  for v in $(compgen -e); do
+    case "$v" in
+      HEIMDALL_LOCAL_*|HEIMDALL_E2E_NATS_BIN|HEIMDALL_TEST_NATS_BIN) ;;
+      HEIMDALL_*) unset "$v" ;;
+    esac
+  done
+}
+
 # lr_spawn <dir> <svc> <log> <cmd...>: start detached in a new session and record it.
 # Extra environment is passed by the caller with `env` in the command.
 lr_spawn() {

@@ -71,6 +71,7 @@ set -euo pipefail
 LR_TAG=local-bridge
 # shellcheck source=local-runtime/lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/local-runtime/lib.sh"
+lr_scrub_session_env
 
 # The whole header comment, however long it grows. One process, so a reader that
 # stops early (grep -q) cannot SIGPIPE a second stage under pipefail.
@@ -264,7 +265,12 @@ enroll_flow() {
   local approval_args=()
   [ -z "$APPROVAL_BASE_URL" ] || approval_args=(--approval-base-url "$APPROVAL_BASE_URL")
   # Same HOME as the running bridge, so the identity it writes is the one start finds.
-  setsid env -u PREFIX ${ISO_ENV[@]+"${ISO_ENV[@]}"} PATH="$DIR/enroll-bin:$PATH" "$BRIDGE_BIN" enroll --hub "$HUB_URL" --headless "${approval_args[@]}" \
+  # setsid is Linux-only (macOS has none): there the process just keeps our group,
+  # as in lr_spawn, and giving up signals the pid alone. Empty arrays are expanded
+  # with ${a[@]+...}: macOS bash 3.2 treats a bare "${a[@]}" as unbound under set -u.
+  local session=()
+  command -v setsid >/dev/null 2>&1 && session=(setsid)
+  ${session[@]+"${session[@]}"} env -u PREFIX ${ISO_ENV[@]+"${ISO_ENV[@]}"} PATH="$DIR/enroll-bin:$PATH" "$BRIDGE_BIN" enroll --hub "$HUB_URL" --headless ${approval_args[@]+"${approval_args[@]}"} \
     --config "$CFG" --bridge-token-file "$TOKEN" > "$log" 2>&1 &
   local pid=$! prompt="" i
   for i in $(seq 1 60); do
@@ -276,12 +282,12 @@ enroll_flow() {
   # Enrollment may exit between the final prompt read and the liveness check.
   [ -n "$prompt" ] || prompt="$(lr_enroll_prompt "$log")"
   if [ -z "$prompt" ]; then
-    kill -- "-$pid" 2>/dev/null || true
+    kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
     sed 's/^/  /' "$log" >&2; lr_die "ham-bridge enroll printed no approval link and pairing code"
   fi
   local url="${prompt% *}" code="${prompt#* }"
   if [ "$auto" = 1 ]; then
-    seed_approve "$code" || { kill -- "-$pid" 2>/dev/null || true; sed 's/^/  /' "$log" >&2; lr_die "headless approval failed"; }
+    seed_approve "$code" || { kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true; sed 's/^/  /' "$log" >&2; lr_die "headless approval failed"; }
   else
     # Hub-blind pairing: the hub cannot approve a bridge by itself. A trusted vault
     # device of the hub's user (the browser on this hub's UI) types the code once,

@@ -59,3 +59,6 @@ __pycache__/
 
 # Real-Chromium test fixtures left by an interrupted run.
 ham-browser-fixture-*/
+
+# Pinned static native libraries (scripts/unix/build-native-libs.sh; local-dev.sh, CI)
+/native-libs/
