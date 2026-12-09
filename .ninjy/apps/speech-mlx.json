@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "name": "Speech (MLX)",
+  "volumes": {"models": {"shared": true}},
+  "processes": {
+    "speech": {
+      "role": "speech",
+      "port": "http",
+      "health": {"http": "/health"},
+      "volumes": {"models": "HF_HOME"},
+      "build": "tools/mlx_speech/app.sh build",
+      "run": "tools/mlx_speech/app.sh serve"
+    }
+  },
+  "scripts": {
+    "pull-models": {
+      "role": "speech",
+      "build": "tools/mlx_speech/app.sh build",
+      "run": "tools/mlx_speech/app.sh pull-models",
+      "volumes": {"models": "HF_HOME"},
+      "timeout": 3600
+    },
+    "smoke": {
+      "role": "speech",
+      "build": "tools/mlx_speech/app.sh build",
+      "run": "tools/mlx_speech/app.sh smoke",
+      "needs": ["speech"],
+      "timeout": 300
+    }
+  }
+}

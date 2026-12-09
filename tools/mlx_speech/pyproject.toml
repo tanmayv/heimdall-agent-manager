@@ -1,0 +1,26 @@
+[project]
+name = "mlx-speech"
+version = "0.1.0"
+description = "OpenAI-compatible speech server (Whisper STT, Kokoro TTS) on Apple MLX for Heimdall/Ninjy voice"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "mlx-audio==0.6.10",
+  "mlx-whisper==0.4.3",
+  "misaki[en]==0.9.4",
+  # spaCy English model for misaki G2P, pinned here so nothing downloads at runtime.
+  "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+  "fastapi==0.166.0",
+  "uvicorn==0.56.0",
+  "python-multipart>=0.0.20",
+  "av==19.0.2",
+  "numpy>=2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx>=0.28"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
