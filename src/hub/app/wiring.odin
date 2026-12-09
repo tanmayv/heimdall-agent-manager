@@ -186,6 +186,7 @@ App_Graph :: struct {
 	project_handlers: http.Project_Handlers,
 	content_handlers: http.Content_Handlers,
 	taskchain_handlers: http.Taskchain_Handlers,
+	delivery_records_handlers: http.Delivery_Records_Handlers,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -452,6 +453,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.projects = sqlite.new_project_repository(&graph.sqlite_projects, &graph.db)
 	graph.repos.content = sqlite.new_content_repository(&graph.sqlite_content, &graph.db)
 	graph.repos.work_delivery = sqlite.new_work_delivery_repository(&graph.db)
+	graph.repos.delivery_records = sqlite.new_delivery_records_repository(&graph.db)
 	graph.repos.taskchains = sqlite.new_taskchain_repository(&graph.sqlite_taskchains, &graph.db)
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
@@ -545,6 +547,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
 	graph.task_engine.work_delivery = &graph.repos.work_delivery
+	graph.task_engine.delivery_records = &graph.repos.delivery_records
 	graph.task_engine.question_content = &graph.repos.content
 	graph.content.question_tasks = &graph.task_engine
 	graph.task_engine.legacy_event_notices = config.legacy_event_notices
@@ -773,6 +776,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	chain_chat_origin, _, _ := normalize_preview_origin(config.ui_origin, "")
 	graph.task_prose_handlers = {auth=&graph.auth, db=&graph.db, engine=&graph.task_engine}
 	graph.taskchain_handlers = http.Taskchain_Handlers{bridge_runtime_registry = &graph.bridge_runtime_registry, work_delivery = &graph.work_delivery, chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
+	graph.delivery_records_handlers = http.Delivery_Records_Handlers{auth = &graph.auth, repo = &graph.repos.delivery_records}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -1460,6 +1464,12 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/branch/register", rawptr(&graph.taskchain_handlers), http.work_delivery_register_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/owner-action", rawptr(&graph.taskchain_handlers), http.work_delivery_owner_action_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/delivery/integration", rawptr(&graph.taskchain_handlers), http.work_delivery_link_integration_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/repos", rawptr(&graph.delivery_records_handlers), http.repos_list_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/repos", rawptr(&graph.delivery_records_handlers), http.repos_create_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/repos/*/projects", rawptr(&graph.delivery_records_handlers), http.repos_link_project_handler)
+	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/repo", rawptr(&graph.delivery_records_handlers), http.task_repo_set_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/delivery/tasks/*", rawptr(&graph.delivery_records_handlers), http.delivery_task_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/delivery/chains/*", rawptr(&graph.delivery_records_handlers), http.delivery_chain_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).

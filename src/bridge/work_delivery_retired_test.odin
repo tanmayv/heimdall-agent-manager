@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 
@@ -154,4 +155,24 @@ test_wd_pin_after_submit_uses_accepted_task_and_placed_head :: proc(t: ^testing.
 	// Legacy enrichment without delivery evidence is not pinned.
 	legacy := fmt.tprintf(`{{"vcs":{{"kind":"git","head":"%s","dirty":false,"workdir":"%s","files":[]}}}}`,head,linked)
 	testing.expect(t,!bridge_taskv2_pin_after_submit(g,legacy,`{"task":{"task_id":"task_8"}}`))
+}
+
+@(test)
+test_head_pushed_reads_local_remote_tracking_refs_only :: proc(t: ^testing.T) {
+	f: WD_Fixture
+	defer wd_fixture_close(&f)
+	if !wd_fixture_open(&f,t) do return
+	linked := fmt.tprintf("%s/.git/pushed-linked",f.path)
+	_, head := retired_submit(&f,linked)
+	g := WD_Git{run=wd_fixture_run,user=&f}
+	testing.expect_value(t,bridge_taskv2_head_pushed(g,linked,head),0)
+	_ = wd_fixture_cmd(&f,"update-ref","refs/remotes/origin/ticket",head)
+	testing.expect_value(t,bridge_taskv2_head_pushed(g,linked,head),1)
+	testing.expect_value(t,bridge_taskv2_head_pushed(g,linked,"nope"),-1)
+	obj := bridge_taskv2_vcs_object_json(head,false,"[]","/w","ticket","","",1)
+	defer delete(obj)
+	testing.expect(t,strings.contains(obj,`"pushed":true`))
+	legacy := bridge_taskv2_vcs_object_json(head,false,"[]")
+	defer delete(legacy)
+	testing.expect(t,!strings.contains(legacy,`"pushed"`))
 }

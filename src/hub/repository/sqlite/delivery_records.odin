@@ -1,0 +1,272 @@
+package sqlite
+
+import "core:strings"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+
+// Delivery records: repos, a task's repo and destination, and the one
+// task_delivery row per task with a repo. Every statement is owner-scoped.
+
+new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_Repository {
+	return {ctx=conn, create_repo=dr_create_repo, list_repos=dr_list_repos, link_project=dr_link_project,
+		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
+		record_submit=dr_record_submit}
+}
+
+@(private="file")
+dr_missing :: proc(what: string) -> domain.Domain_Error {
+	return domain.domain_error(.Not_Found, what)
+}
+
+// dr_exists runs a SELECT 1 query and reports whether it returned a row.
+@(private="file")
+dr_exists :: proc(conn: ^Conn, sql: cstring, args: ..WD_Arg) -> (bool, domain.Domain_Error) {
+	stmt, err := wd_prepare(conn, sql, args)
+	if err.code != .None do return false, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_ROW do return true, {}
+	if rc == SQLITE_DONE do return false, {}
+	return false, wd_error("could not read delivery records")
+}
+
+@(private="file")
+DR_REPO_COLUMNS :: `r.repo_id, r.name, r.vcs, r.remote_url_norm, r.default_branch, r.created_at, r.updated_at,
+coalesce((SELECT group_concat(pr.project_id, ',') FROM project_repos pr WHERE pr.repo_id=r.repo_id AND pr.owner_user_id=r.owner_user_id), '')`
+
+@(private="file")
+dr_read_repo :: proc(stmt: sqlite3_stmt, owner: string) -> domain.Repo {
+	projects := wd_column(stmt, 7)
+	ids := []string{}
+	if projects != "" do ids = strings.split(projects, ",", context.temp_allocator)
+	return {repo_id=wd_column(stmt,0), owner_user_id=owner, name=wd_column(stmt,1), vcs=wd_column(stmt,2),
+		remote_url_norm=wd_column(stmt,3), default_branch=wd_column(stmt,4),
+		created_at=sqlite3_column_int64(stmt,5), updated_at=sqlite3_column_int64(stmt,6), project_ids=ids}
+}
+
+@(private="file")
+dr_get_repo :: proc(conn: ^Conn, owner, repo_id: string) -> (domain.Repo, domain.Domain_Error) {
+	sql :: "SELECT " + DR_REPO_COLUMNS + " FROM repos r WHERE r.repo_id=? AND r.owner_user_id=?"
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{repo_id, owner})
+	if err.code != .None do return {}, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, dr_missing("repo not found")
+	if rc != SQLITE_ROW do return {}, wd_error("could not read repo")
+	return dr_read_repo(stmt, owner), {}
+}
+
+@(private="file")
+dr_project_owned :: proc(conn: ^Conn, owner, project_id: string) -> domain.Domain_Error {
+	found, err := dr_exists(conn, "SELECT 1 FROM projects WHERE project_id=? AND owner_user_id=?", project_id, owner)
+	if err.code != .None do return err
+	if !found do return dr_missing("project not found")
+	return {}
+}
+
+dr_create_repo :: proc(ctx: rawptr, repo: domain.Repo, project_id: string) -> (domain.Repo, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	owner := repo.owner_user_id
+	if project_id != "" {
+		if err := dr_project_owned(conn, owner, project_id); err.code != .None do return {}, err
+	}
+	insert :: `INSERT INTO repos(repo_id, owner_user_id, name, vcs, remote_url_norm, default_branch, created_at, updated_at)
+VALUES('repo_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING repo_id`
+	stmt, err := wd_prepare(conn, insert, []WD_Arg{owner, repo.name, repo.vcs, repo.remote_url_norm, repo.default_branch, repo.created_at, repo.created_at})
+	if err.code != .None do return {}, err
+	repo_id := ""
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_ROW {
+		repo_id = wd_column(stmt, 0)
+		rc = sqlite3_step(stmt)
+	}
+	sqlite3_finalize(stmt)
+	if rc != SQLITE_DONE do return {}, wd_error("could not create repo")
+	if repo_id == "" {
+		// The URL is already a repo of this owner: adding it again is a no-op.
+		lookup, lerr := wd_prepare(conn, "SELECT repo_id FROM repos WHERE owner_user_id=? AND remote_url_norm=? AND remote_url_norm<>''", []WD_Arg{owner, repo.remote_url_norm})
+		if lerr.code != .None do return {}, lerr
+		if sqlite3_step(lookup) == SQLITE_ROW do repo_id = wd_column(lookup, 0)
+		sqlite3_finalize(lookup)
+		if repo_id == "" do return {}, wd_error("could not create repo")
+	}
+	if project_id != "" {
+		if _, lerr := wd_exec(conn, "INSERT OR IGNORE INTO project_repos(owner_user_id, project_id, repo_id, created_at) VALUES(?,?,?,?)", owner, project_id, repo_id, repo.created_at); lerr.code != .None do return {}, lerr
+	}
+	return dr_get_repo(conn, owner, repo_id)
+}
+
+dr_list_repos :: proc(ctx: rawptr, owner, project_id: string) -> ([]domain.Repo, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	sql :: "SELECT " + DR_REPO_COLUMNS + ` FROM repos r WHERE r.owner_user_id=?
+AND (?='' OR EXISTS(SELECT 1 FROM project_repos pr WHERE pr.repo_id=r.repo_id AND pr.project_id=? AND pr.owner_user_id=r.owner_user_id))
+ORDER BY r.name, r.repo_id LIMIT 500`
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{owner, project_id, project_id})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Repo, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, wd_error("could not list repos")
+		append(&out, dr_read_repo(stmt, owner))
+	}
+	return out[:], {}
+}
+
+dr_link_project :: proc(ctx: rawptr, owner, repo_id, project_id: string, at: i64) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, err := dr_get_repo(conn, owner, repo_id); err.code != .None do return err
+	if err := dr_project_owned(conn, owner, project_id); err.code != .None do return err
+	_, err := wd_exec(conn, "INSERT OR IGNORE INTO project_repos(owner_user_id, project_id, repo_id, created_at) VALUES(?,?,?,?)", owner, project_id, repo_id, at)
+	return err
+}
+
+dr_set_task_repo :: proc(ctx: rawptr, owner, task_id, repo_id, dest_ref: string) -> (domain.Task_Repo, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	found, err := dr_exists(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=?", task_id, owner)
+	if err.code != .None do return {}, err
+	if !found do return {}, dr_missing("task not found")
+	resolved := ""
+	if repo_id != "" {
+		repo, rerr := dr_get_repo(conn, owner, repo_id)
+		if rerr.code != .None do return {}, rerr
+		resolved = dest_ref if dest_ref != "" else repo.default_branch
+	}
+	stored := dest_ref if repo_id != "" else ""
+	if _, uerr := wd_exec(conn, "UPDATE tasks SET repo_id=?, dest_ref=? WHERE task_id=? AND owner_user_id=?", repo_id, stored, task_id, owner); uerr.code != .None do return {}, uerr
+	// No repo, or another repo: the old row describes nothing we track now.
+	if _, derr := wd_exec(conn, "DELETE FROM task_delivery WHERE task_id=? AND owner_user_id=? AND (?='' OR repo_id<>?)", task_id, owner, repo_id, repo_id); derr.code != .None do return {}, derr
+	// Same repo, new destination: landed was judged against the old one.
+	moved :: `UPDATE task_delivery SET dest_ref=?, landed_sha='', landed_via='', landed_at=0,
+state=CASE WHEN state='landed' THEN 'pushed' ELSE state END
+WHERE task_id=? AND owner_user_id=? AND repo_id=? AND dest_ref<>?`
+	if repo_id != "" {
+		if _, merr := wd_exec(conn, moved, resolved, task_id, owner, repo_id, resolved); merr.code != .None do return {}, merr
+	}
+	return {task_id=task_id, repo_id=repo_id, dest_ref=stored}, {}
+}
+
+@(private="file")
+DR_DELIVERY_COLUMNS :: `task_id, chain_id, project_id, repo_id, dest_ref, bridge_id, attempt, worktree, worktree_path, branch, state,
+base_sha, head_sha, commits_n, files_n, adds, dels, landed_sha, landed_via, landed_at, source, observed_at, note, updated_at`
+
+@(private="file")
+dr_read_delivery :: proc(stmt: sqlite3_stmt) -> domain.Task_Delivery {
+	return {task_id=wd_column(stmt,0), chain_id=wd_column(stmt,1), project_id=wd_column(stmt,2), repo_id=wd_column(stmt,3),
+		dest_ref=wd_column(stmt,4), bridge_id=wd_column(stmt,5), attempt=sqlite3_column_int64(stmt,6), worktree=wd_column(stmt,7),
+		worktree_path=wd_column(stmt,8), branch=wd_column(stmt,9), state=wd_column(stmt,10), base_sha=wd_column(stmt,11),
+		head_sha=wd_column(stmt,12), commits_n=sqlite3_column_int64(stmt,13), files_n=sqlite3_column_int64(stmt,14),
+		adds=sqlite3_column_int64(stmt,15), dels=sqlite3_column_int64(stmt,16), landed_sha=wd_column(stmt,17),
+		landed_via=wd_column(stmt,18), landed_at=sqlite3_column_int64(stmt,19), source=wd_column(stmt,20),
+		observed_at=sqlite3_column_int64(stmt,21), note=wd_column(stmt,22), updated_at=sqlite3_column_int64(stmt,23)}
+}
+
+dr_task_delivery :: proc(ctx: rawptr, owner, task_id: string) -> (domain.Task_Delivery, bool, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	found, err := dr_exists(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=?", task_id, owner)
+	if err.code != .None do return {}, false, err
+	if !found do return {}, false, dr_missing("task not found")
+	sql :: "SELECT " + DR_DELIVERY_COLUMNS + " FROM task_delivery WHERE task_id=? AND owner_user_id=?"
+	stmt, perr := wd_prepare(conn, sql, []WD_Arg{task_id, owner})
+	if perr.code != .None do return {}, false, perr
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return {}, false, {}
+	if rc != SQLITE_ROW do return {}, false, wd_error("could not read task delivery")
+	return dr_read_delivery(stmt), true, {}
+}
+
+dr_chain_delivery :: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain_Delivery_Rows, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	found, err := dr_exists(conn, "SELECT 1 FROM task_chains WHERE chain_id=? AND owner_user_id=?", chain_id, owner)
+	if err.code != .None do return {}, err
+	if !found do return {}, dr_missing("task chain not found")
+	out := domain.Chain_Delivery_Rows{chain_id=chain_id}
+	counts := make([dynamic]domain.Delivery_State_Count, context.temp_allocator)
+	cstmt, cerr := wd_prepare(conn, "SELECT state, count(*) FROM task_delivery WHERE owner_user_id=? AND chain_id=? GROUP BY state ORDER BY state", []WD_Arg{owner, chain_id})
+	if cerr.code != .None do return {}, cerr
+	for {
+		rc := sqlite3_step(cstmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW { sqlite3_finalize(cstmt); return {}, wd_error("could not count chain delivery") }
+		append(&counts, domain.Delivery_State_Count{state=wd_column(cstmt,0), tasks=sqlite3_column_int64(cstmt,1)})
+	}
+	sqlite3_finalize(cstmt)
+	rows := make([dynamic]domain.Task_Delivery, context.temp_allocator)
+	sql :: "SELECT " + DR_DELIVERY_COLUMNS + " FROM task_delivery WHERE owner_user_id=? AND chain_id=? ORDER BY repo_id, dest_ref, updated_at DESC, task_id LIMIT 1000"
+	stmt, serr := wd_prepare(conn, sql, []WD_Arg{owner, chain_id})
+	if serr.code != .None do return {}, serr
+	defer sqlite3_finalize(stmt)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return {}, wd_error("could not read chain delivery")
+		append(&rows, dr_read_delivery(stmt))
+	}
+	out.counts, out.tasks = counts[:], rows[:]
+	return out, {}
+}
+
+// delivery_submit_state turns submit facts into the row's state.
+delivery_submit_state :: proc(f: domain.Delivery_Submit_Facts) -> string {
+	switch {
+	case f.dirty: return "uncommitted"
+	case f.commits_n == 0 && f.files_n == 0: return "no_changes"
+	case f.pushed: return "pushed"
+	}
+	return "not_pushed"
+}
+
+dr_record_submit :: proc(ctx: rawptr, f: domain.Delivery_Submit_Facts) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	if !outbox_uow_owns(conn) do return wd_error("delivery submit requires a unit of work")
+	lookup :: `SELECT t.repo_id, t.dest_ref, t.chain_id, coalesce(ch.work_project_id,''), coalesce(r.default_branch,'')
+FROM tasks t JOIN task_chains ch ON ch.chain_id=t.chain_id AND ch.owner_user_id=t.owner_user_id
+LEFT JOIN repos r ON r.repo_id=t.repo_id AND r.owner_user_id=t.owner_user_id
+WHERE t.task_id=? AND t.owner_user_id=?`
+	stmt, err := wd_prepare(conn, lookup, []WD_Arg{f.task, f.owner})
+	if err.code != .None do return err
+	rc := sqlite3_step(stmt)
+	if rc != SQLITE_ROW {
+		sqlite3_finalize(stmt)
+		if rc == SQLITE_DONE do return {}
+		return wd_error("could not read task repo")
+	}
+	repo_id, dest, chain, project, default_branch := wd_column(stmt,0), wd_column(stmt,1), wd_column(stmt,2), wd_column(stmt,3), wd_column(stmt,4)
+	sqlite3_finalize(stmt)
+	if repo_id == "" do return {} // no repo, no tracking
+	if dest == "" do dest = default_branch
+	worktree := "ready" if f.worktree_path != "" else "none"
+	// A resubmit of the same head to the same destination keeps a landed verdict.
+	upsert :: `INSERT INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref, bridge_id, attempt,
+  worktree, worktree_path, branch, state, base_sha, head_sha, commits_n, files_n, adds, dels, source, observed_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submit',?,?)
+ON CONFLICT(task_id) DO UPDATE SET chain_id=excluded.chain_id, project_id=excluded.project_id, repo_id=excluded.repo_id,
+  bridge_id=excluded.bridge_id, attempt=excluded.attempt, worktree=excluded.worktree, worktree_path=excluded.worktree_path,
+  branch=excluded.branch, base_sha=excluded.base_sha, commits_n=excluded.commits_n, files_n=excluded.files_n,
+  adds=excluded.adds, dels=excluded.dels, source=excluded.source, observed_at=excluded.observed_at, note='',
+  state=CASE WHEN task_delivery.state='landed' AND task_delivery.head_sha=excluded.head_sha AND task_delivery.dest_ref=excluded.dest_ref
+             THEN 'landed' ELSE excluded.state END,
+  landed_sha=CASE WHEN task_delivery.head_sha=excluded.head_sha AND task_delivery.dest_ref=excluded.dest_ref THEN task_delivery.landed_sha ELSE '' END,
+  landed_via=CASE WHEN task_delivery.head_sha=excluded.head_sha AND task_delivery.dest_ref=excluded.dest_ref THEN task_delivery.landed_via ELSE '' END,
+  landed_at=CASE WHEN task_delivery.head_sha=excluded.head_sha AND task_delivery.dest_ref=excluded.dest_ref THEN task_delivery.landed_at ELSE 0 END,
+  head_sha=excluded.head_sha, dest_ref=excluded.dest_ref, updated_at=excluded.updated_at
+WHERE task_delivery.owner_user_id=excluded.owner_user_id`
+	_, uerr := wd_exec(conn, upsert, f.task, f.owner, chain, project, repo_id, dest, f.bridge, f.attempt,
+		worktree, f.worktree_path, strings.trim_prefix(f.branch, "refs/heads/"), delivery_submit_state(f),
+		f.base, f.head, f.commits_n, f.files_n, f.adds, f.dels, f.at, f.at)
+	return uerr
+}
