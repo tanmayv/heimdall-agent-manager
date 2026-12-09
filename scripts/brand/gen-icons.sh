@@ -74,6 +74,8 @@ mkdir -p "$root/src/ui/electron" "$root/build" "$root/public" "$root/landing-pag
 
 # Desktop app.
 size "$tmp/app.png" "$root/src/ui/electron/icon.png" 1024
+# macOS dock icon set at runtime (app.dock.setIcon): same grid as the icns.
+size "$tmp/mac.png" "$root/src/ui/electron/icon-mac.png" 1024
 ico  "$tmp/app.png" "$root/src/ui/electron/icon.ico" 16 24 32 48 64 128 256
 for n in 16 32 64 128 256 512 1024; do size "$tmp/mac.png" "$tmp/icns_$n.png" "$n"; done
 # png2icns picks the icns slot from each PNG's size.
@@ -97,7 +99,7 @@ done
 
 if [[ -n "$sheet" ]]; then
   # Every committed icon at its real size, labelled, on a mid-grey tile.
-  files=(src/ui/electron/icon.png public/icon.png public/icon-maskable.png public/apple-touch-icon.png
+  files=(src/ui/electron/icon.png src/ui/electron/icon-mac.png public/icon.png public/icon-maskable.png public/apple-touch-icon.png
          public/favicon-32.png landing-page/favicon.png)
   for level in ok warning error; do
     for n in "${TRAY_SIZES[@]}"; do files+=("src/bridge/assets/tray/tray-$level-$n.png"); done

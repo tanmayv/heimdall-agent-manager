@@ -4,15 +4,19 @@ const path = require('path');
 
 // Visible product identity (window title + dock/taskbar + macOS app menu).
 const APP_DISPLAY_NAME = 'Ninjy';
-const APP_ICON_PATH = path.join(__dirname, 'icon.png');
-const appIcon = (() => {
+function loadIcon(file: string) {
   try {
-    const img = nativeImage.createFromPath(APP_ICON_PATH);
+    const img = nativeImage.createFromPath(path.join(__dirname, file));
     return img.isEmpty() ? undefined : img;
   } catch (_err) {
     return undefined;
   }
-})();
+}
+// Full-bleed artwork for window/taskbar icons (Windows, Linux).
+const appIcon = loadIcon('icon.png');
+// macOS dock: artwork inset on Apple's icon grid (824px in 1024px), matching build/icon.icns,
+// so the runtime dock icon is the same size as other apps.
+const macDockIcon = loadIcon('icon-mac.png') ?? appIcon;
 const bridgeManager = require('./bridgeManager.cjs');
 const { trustedIpcSender, allowedExternalUrl, desktopPairingOrigins, allowedPairingUrl, classifyNavigation, idpOriginFromAuthConfig, isAuthStartUrl, oidcWindowNavigationAllowed } = require('./externalUrl.cjs');
 const { installDesktopUpdates } = require('./desktopUpdatesMain.cjs');
@@ -492,8 +496,8 @@ function installAppMenu() {
 
 app.whenReady().then(async () => {
   // macOS dock icon (window `icon` is ignored on macOS; the dock uses this).
-  if (process.platform === 'darwin' && appIcon && app.dock) {
-    app.dock.setIcon(appIcon);
+  if (process.platform === 'darwin' && macDockIcon && app.dock) {
+    app.dock.setIcon(macDockIcon);
   }
 
   // About-panel identity (macOS shows this from the app menu > About).
