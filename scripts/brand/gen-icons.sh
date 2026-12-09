@@ -25,8 +25,14 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 PLATE='#f7f6f2'
-# Status dot colours, one per bridgesvc.Tray_Level.
-declare -A DOT=([ok]='#22c55e' [warning]='#f59e0b' [error]='#ef4444')
+# Status dot colours, one per bridgesvc.Tray_Level. A function rather than an
+# associative array so the script also runs on macOS's stock bash 3.2.
+dot_colour() {
+  case "$1" in
+    ok) echo '#22c55e' ;; warning) echo '#f59e0b' ;; error) echo '#ef4444' ;;
+    *) echo "unknown tray level: $1" >&2; return 1 ;;
+  esac
+}
 TRAY_SIZES=(16 22 24 32 44)
 
 # Deterministic PNG output: no timestamps, no ancillary text.
@@ -90,12 +96,30 @@ size "$tmp/small.png"    "$root/landing-page/favicon.png"    64
 
 # Bridge tray: one PNG per size and one .ico per level (src/bridge/assets/tray).
 for level in ok warning error; do
-  dot "$tmp/small.png" "$tmp/tray-$level.png" "${DOT[$level]}"
+  dot "$tmp/small.png" "$tmp/tray-$level.png" "$(dot_colour "$level")"
   for n in "${TRAY_SIZES[@]}"; do
     size "$tmp/tray-$level.png" "$root/src/bridge/assets/tray/tray-$level-$n.png" "$n"
   done
   ico "$tmp/tray-$level.png" "$root/src/bridge/assets/tray/tray-$level.ico" 16 20 24 32 48
 done
+
+# macOS menu-bar template icons (src/bridge/tray_darwin.odin): black rings on
+# transparent; macOS tints them like the system icons. The glyph is the ink of
+# the master (1 - min(R,G,B)), which keeps the white gaps where the rings
+# interlock. Status is a shape, not a colour: a badge cut out of the bottom-right
+# corner, hollow for warning and filled for error. 36px = 18 pt @2x.
+magick "$src" -alpha off -gravity center -crop 760x760+0+0 +repage \
+  -separate -evaluate-sequence min -negate -level 30%,50% "$tmp/ink.png"
+magick -size 760x760 xc:black "$tmp/ink.png" -alpha off -compose copy-opacity -composite \
+  -trim +repage -filter Lanczos -resize 960x960 -gravity center -background none \
+  -extent 1024x1024 "$tmp/glyph.png"
+magick "$tmp/glyph.png" \( -size 1024x1024 xc:none -fill black -draw "circle 790,790 790,520" \) \
+  -compose dst-out -composite "$tmp/glyph-cut.png"
+magick "$tmp/glyph.png" -filter Lanczos -resize 36x36 $(png "$root/src/bridge/assets/tray/tray-mac-ok.png")
+magick "$tmp/glyph-cut.png" -fill none -stroke black -strokewidth 70 -draw "circle 790,790 790,625" \
+  -filter Lanczos -resize 36x36 $(png "$root/src/bridge/assets/tray/tray-mac-warning.png")
+magick "$tmp/glyph-cut.png" -fill black -draw "circle 790,790 790,600" \
+  -filter Lanczos -resize 36x36 $(png "$root/src/bridge/assets/tray/tray-mac-error.png")
 
 if [[ -n "$sheet" ]]; then
   # Every committed icon at its real size, labelled, on a mid-grey tile.
@@ -103,6 +127,7 @@ if [[ -n "$sheet" ]]; then
          public/favicon-32.png landing-page/favicon.png)
   for level in ok warning error; do
     for n in "${TRAY_SIZES[@]}"; do files+=("src/bridge/assets/tray/tray-$level-$n.png"); done
+    files+=("src/bridge/assets/tray/tray-mac-$level.png")
   done
   args=()
   for f in "${files[@]}"; do

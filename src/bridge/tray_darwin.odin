@@ -6,10 +6,11 @@ package main
 // entry's tag is its Tray_Action; the action selector is registered on NSObject,
 // so the NSApplication (nil target -> responder chain) receives it.
 //
-// Icons: the logo + status dot PNG per level is embedded and made into a
-// non-template NSImage (colour, so the dot stays green/amber/red) of 18 pt. A
-// level whose image cannot be made shows the SF Symbol instead, with the reason
-// logged.
+// Icons: a monochrome rings glyph per level (scripts/brand/gen-icons.sh) is
+// embedded and made into a template NSImage of 18 pt, so macOS tints it like
+// the other menu-bar icons (light/dark/tinted bars, highlighted state). Status
+// is a shape badge: none (ok), hollow (warning), filled (error). A level whose
+// image cannot be made shows the SF Symbol instead, with the reason logged.
 
 import "base:intrinsics"
 import "core:fmt"
@@ -40,12 +41,12 @@ tray_clicked: Maybe(bridgesvc.Tray_Action)
 @(private = "file")
 tray_have_ui: bool
 
-// 44 px drawn at 18 pt: sharp on @2x (36 px) displays.
+// 36 px template glyphs drawn at 18 pt: pixel-exact on @2x displays.
 @(private = "file")
 TRAY_LOGO_PNG := [bridgesvc.Tray_Level][]byte {
-	.Ok      = #load("assets/tray/tray-ok-44.png"),
-	.Warning = #load("assets/tray/tray-warning-44.png"),
-	.Error   = #load("assets/tray/tray-error-44.png"),
+	.Ok      = #load("assets/tray/tray-mac-ok.png"),
+	.Warning = #load("assets/tray/tray-mac-warning.png"),
+	.Error   = #load("assets/tray/tray-mac-error.png"),
 }
 @(private = "file")
 tray_logo: [bridgesvc.Tray_Level]^NS.Image
@@ -67,7 +68,7 @@ tray_load_logo :: proc() {
 			continue
 		}
 		intrinsics.objc_send(nil, image, "setSize:", NS.Size{18, 18})
-		intrinsics.objc_send(nil, image, "setTemplate:", NS.BOOL(false))
+		intrinsics.objc_send(nil, image, "setTemplate:", NS.BOOL(true))
 		tray_logo[level] = image
 	}
 }
