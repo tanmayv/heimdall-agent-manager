@@ -10,7 +10,8 @@ import iface "odin_test:hub/repository/iface"
 new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_Repository {
 	return {ctx=conn, create_repo=dr_create_repo, list_repos=dr_list_repos, link_project=dr_link_project,
 		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
-		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge}
+		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge,
+		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos}
 }
 
 @(private="file")
@@ -309,6 +310,9 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	_, uerr := wd_exec(conn, upsert, info.repo_id, info.dest, bridge_id, r.state, r.path, strings.trim_prefix(r.branch, "refs/heads/"),
 		r.base_sha, bridge_id, at, r.detail, at, r.task_id, owner)
 	if uerr.code != .None do return "", uerr
+	if r.state == "ready" && r.clone_path != "" {
+		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, r.clone_path, r.clone_kind, at); merr.code != .None do return "", merr
+	}
 	chain := ""
 	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{r.task_id, owner}); cerr.code == .None {
 		if sqlite3_step(stmt) == SQLITE_ROW do chain = wd_column(stmt, 0)
@@ -331,4 +335,101 @@ WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 		return err
 	}
 	return {}
+}
+
+DELIVERY_REFRESH_STATES :: []string{"working", "no_changes", "uncommitted", "not_pushed", "pushed", "landed"}
+
+dr_record_refresh :: proc(ctx: rawptr, owner, bridge_id: string, f: domain.Delivery_Refresh_Facts, at: i64) -> (string, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	known := false
+	for s in DELIVERY_REFRESH_STATES do if s == f.state do known = true
+	if !known do return "", wd_error("unknown refreshed delivery state")
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	info, found, err := dr_task_repo(ctx, owner, f.task_id)
+	if err.code != .None do return "", err
+	if !found do return "", dr_missing("task has no repo")
+	worktree := f.worktree if f.worktree == "ready" || f.worktree == "missing" else "none"
+	landed := f.state == "landed"
+	// A landed row stays landed for the same head; an attention note stays
+	// until the work lands; the machine that holds the row keeps it.
+	upsert :: `INSERT INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref, bridge_id, worktree,
+  worktree_path, branch, state, base_sha, head_sha, commits_n, files_n, adds, dels, landed_sha, landed_via, landed_at,
+  source, observed_at, note, updated_at)
+SELECT t.task_id, t.owner_user_id, t.chain_id, coalesce(ch.work_project_id,''), ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+  'refresh', ?, ?, ?
+FROM tasks t JOIN task_chains ch ON ch.chain_id=t.chain_id AND ch.owner_user_id=t.owner_user_id
+WHERE t.task_id=? AND t.owner_user_id=?
+ON CONFLICT(task_id) DO UPDATE SET
+  state=CASE
+    WHEN excluded.state='landed' THEN 'landed'
+    WHEN task_delivery.state='landed' AND (excluded.head_sha='' OR excluded.head_sha=task_delivery.head_sha) THEN 'landed'
+    WHEN task_delivery.state='attention' THEN 'attention'
+    ELSE excluded.state END,
+  note=CASE WHEN task_delivery.state='attention' AND excluded.state<>'landed' THEN task_delivery.note ELSE excluded.note END,
+  landed_sha=CASE WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_sha<>'' THEN task_delivery.landed_sha
+                  WHEN excluded.state='landed' THEN excluded.landed_sha ELSE task_delivery.landed_sha END,
+  landed_via=CASE WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_via<>'' THEN task_delivery.landed_via
+                  WHEN excluded.state='landed' THEN excluded.landed_via ELSE task_delivery.landed_via END,
+  landed_at=CASE WHEN excluded.state='landed' AND task_delivery.landed_at>0 THEN task_delivery.landed_at
+                 WHEN excluded.state='landed' THEN excluded.landed_at ELSE task_delivery.landed_at END,
+  head_sha=CASE WHEN excluded.head_sha<>'' THEN excluded.head_sha ELSE task_delivery.head_sha END,
+  base_sha=CASE WHEN excluded.base_sha<>'' THEN excluded.base_sha ELSE task_delivery.base_sha END,
+  commits_n=CASE WHEN excluded.head_sha<>'' THEN excluded.commits_n ELSE task_delivery.commits_n END,
+  files_n=CASE WHEN excluded.head_sha<>'' THEN excluded.files_n ELSE task_delivery.files_n END,
+  adds=CASE WHEN excluded.head_sha<>'' THEN excluded.adds ELSE task_delivery.adds END,
+  dels=CASE WHEN excluded.head_sha<>'' THEN excluded.dels ELSE task_delivery.dels END,
+  worktree=CASE WHEN excluded.worktree IN ('ready','missing') THEN excluded.worktree
+                WHEN task_delivery.worktree IN ('ready','missing') THEN 'none' ELSE task_delivery.worktree END,
+  worktree_path=CASE WHEN excluded.worktree_path<>'' THEN excluded.worktree_path ELSE task_delivery.worktree_path END,
+  bridge_id=CASE WHEN task_delivery.bridge_id='' THEN excluded.bridge_id ELSE task_delivery.bridge_id END,
+  source='refresh', observed_at=excluded.observed_at, updated_at=excluded.updated_at
+WHERE task_delivery.owner_user_id=excluded.owner_user_id`
+	_, uerr := wd_exec(conn, upsert, info.repo_id, info.dest, bridge_id, worktree, f.worktree_path, f.state, f.base, f.head,
+		f.commits, f.files, f.adds, f.dels, f.landed_sha if landed else "", f.landed_via if landed else "", at if landed else 0,
+		at, f.note, at, f.task_id, owner)
+	if uerr.code != .None do return "", uerr
+	if f.clone_path != "" {
+		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, f.clone_path, f.clone_kind, at); merr.code != .None do return "", merr
+	}
+	chain := ""
+	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{f.task_id, owner}); cerr.code == .None {
+		if sqlite3_step(stmt) == SQLITE_ROW do chain = wd_column(stmt, 0)
+		sqlite3_finalize(stmt)
+	}
+	return chain, {}
+}
+
+@(private="file")
+dr_upsert_machine_repo :: proc(conn: ^Conn, owner, bridge_id, repo_id, path, kind: string, at: i64) -> domain.Domain_Error {
+	if bridge_id == "" || repo_id == "" || len(path) > 4096 do return wd_error("invalid machine repo")
+	k := kind if kind == "linked" else "managed"
+	_, err := wd_exec(conn, `INSERT INTO machine_repos(owner_user_id, bridge_id, repo_id, path, kind, seen_at)
+SELECT ?, ?, r.repo_id, ?, ?, ? FROM repos r WHERE r.repo_id=? AND r.owner_user_id=?
+ON CONFLICT(owner_user_id, bridge_id, repo_id) DO UPDATE SET path=excluded.path, kind=excluded.kind, seen_at=excluded.seen_at`,
+		owner, bridge_id, path, k, at, repo_id, owner)
+	return err
+}
+
+dr_record_machine_repo :: proc(ctx: rawptr, owner, bridge_id, repo_id, path, kind: string, at: i64) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	return dr_upsert_machine_repo(conn, owner, bridge_id, repo_id, path, kind, at)
+}
+
+dr_list_machine_repos :: proc(ctx: rawptr, owner, repo_id: string) -> ([]domain.Machine_Repo, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, `SELECT bridge_id, repo_id, path, kind, seen_at FROM machine_repos
+WHERE owner_user_id=? AND (?='' OR repo_id=?) ORDER BY seen_at DESC, bridge_id`, []WD_Arg{owner, repo_id, repo_id})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Machine_Repo, context.temp_allocator)
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		append(&out, domain.Machine_Repo{bridge_id=wd_column(stmt,0), repo_id=wd_column(stmt,1), path=wd_column(stmt,2),
+			kind=wd_column(stmt,3), seen_at=sqlite3_column_int64(stmt,4)})
+	}
+	return out[:], {}
 }

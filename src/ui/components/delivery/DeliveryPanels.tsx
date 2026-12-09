@@ -10,8 +10,10 @@ import {
   useGetChainDeliveryRowsQuery,
   useGetTaskDeliveryViewQuery,
   useListReposQuery,
+  useRefreshTaskDeliveryMutation,
   useSetTaskRepoMutation,
 } from '../../api/endpoints/delivery';
+import { ChainCommits, DeliveryDisclosure, DeliveryDoctor, DestinationField, TaskChanges } from './DeliveryDetails';
 import {
   chainSummary,
   countsText,
@@ -107,11 +109,12 @@ function RepoPicker({ taskId, chainId, currentRepoId, currentDest, commits, onDo
           options={[{ value: '', label: 'No repo (no tracking)', textValue: 'No repo' }, ...options]}
           aria-label="Repo" data-debug-id="ticket-delivery-repo-select" />
       </label>
-      <label className="flex min-w-0 flex-col gap-1">
+      <div className="flex min-w-0 flex-col gap-1">
         <Text role="label" tone="muted">Destination branch</Text>
-        <Input value={dest} onChange={setDest} width="full" placeholder="Repo default" disabled={!repoId}
-          aria-label="Destination branch" data-debug-id="ticket-delivery-dest-input" />
-      </label>
+        {repoId
+          ? <DestinationField taskId={taskId} enabled={repoId === currentRepoId} value={dest} onChange={setDest} />
+          : <Input value="" onChange={() => undefined} width="full" placeholder="Repo default" disabled aria-label="Destination branch" data-debug-id="ticket-delivery-dest-input" />}
+      </div>
     </div>
     {state.isError ? <Text role="caption" tone="danger">{String((state.error as any)?.error || 'Could not save')}</Text> : null}
     {!options.length && !repos.isLoading ? <Text role="caption" tone="muted">No repos yet. Add one with ham-ctl hub repos add --url &lt;remote&gt;.</Text> : null}
@@ -133,13 +136,20 @@ export function TaskDeliveryPanel({ chainId, taskId, legacy }: { chainId: string
   const machine = useMachineName();
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [doctor, setDoctor] = useState(0); // 0 closed; else a fresh check each open
+  const [refresh, refreshing] = useRefreshTaskDeliveryMutation();
   const repo = view.data?.repo ?? null;
   const row = view.data?.row ?? null;
   if (view.isLoading) return null;
   if (view.isError && !view.data) return legacy ? <>{legacy}</> : null;
   const header = <div className="flex items-center justify-between gap-3">
     <Text role="heading" as="h2">Delivery</Text>
-    {repo ? <DeliveryStatePill state={row?.worktree === 'failed' ? 'attention' : row?.state || 'working'} debugId="ticket-delivery-state" /> : null}
+    {repo ? <div className="flex items-center gap-1.5">
+      <Button size="sm" variant="ghost" data-debug-id="ticket-delivery-check" onClick={() => setDoctor(Date.now())}>Check</Button>
+      <IconButton icon="refresh" label="Re-check delivery now" size="sm" data-debug-id="ticket-delivery-refresh"
+        disabled={refreshing.isLoading} onClick={() => void refresh({ taskId, chainId })} />
+      <DeliveryStatePill state={row?.worktree === 'failed' ? 'attention' : row?.state || 'working'} debugId="ticket-delivery-state" />
+    </div> : null}
   </div>;
   if (!repo) {
     return <>
@@ -164,6 +174,9 @@ export function TaskDeliveryPanel({ chainId, taskId, legacy }: { chainId: string
     {header}
     <Text role="body">{deliverySentence(row, repo)}</Text>
     {row?.worktree === 'preparing' ? <div aria-hidden="true" className="h-1 overflow-hidden rounded-full bg-neutral-soft"><div className="h-1 w-1/3 animate-pulse rounded-full bg-info" /></div> : null}
+    {refreshing.isLoading ? <Text role="caption" tone="muted">Re-checking on the task's machine…</Text> : null}
+    {refreshing.isError ? <Text role="caption" tone="danger" data-debug-id="ticket-delivery-refresh-error">{String((refreshing.error as any)?.error || 'Could not re-check')}</Text> : null}
+    {doctor ? <DeliveryDoctor taskId={taskId} nonce={doctor} onClose={() => setDoctor(0)} /> : null}
     <Steps row={row} />
     {row ? <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <Stat label="Commits" value={row.commits} />
@@ -171,6 +184,7 @@ export function TaskDeliveryPanel({ chainId, taskId, legacy }: { chainId: string
       <Stat label="Additions" value={`+${row.adds}`} tone={changed ? 'success' : undefined} />
       <Stat label="Deletions" value={`−${row.dels}`} tone={changed ? 'danger' : undefined} />
     </dl> : null}
+    {row?.head_sha ? <TaskChanges taskId={taskId} head={row.head_sha} commits={row.commits} files={row.files} /> : null}
     {editing
       ? <RepoPicker taskId={taskId} chainId={chainId} currentRepoId={repo.repo_id} currentDest={view.data?.repo?.dest === row?.dest_ref ? '' : (row?.dest_ref || '')}
           commits={row?.commits ?? 0} onDone={() => setEditing(false)} />
@@ -254,6 +268,9 @@ export function ChainDeliverySection({ chainId, isMobile = false, onOpenTicket, 
           </li>)}
         </ul>
       </div>)}
+      <DeliveryDisclosure label="All commits" debugId="chain-side-panel-delivery-commits-toggle">
+        {() => <ChainCommits chainId={chainId} taskLabel={taskLabel} />}
+      </DeliveryDisclosure>
     </div> : null}
   </>;
 }

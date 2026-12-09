@@ -960,6 +960,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       if (change === 'delivery_changed' && taskId) {
         queueInvalidation(dispatch, [
           { type: 'Delivery', id: `row:${taskId}` },
+          { type: 'Delivery', id: `details:${taskId}` },
           ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }] : []),
         ]);
         return;

@@ -15,6 +15,11 @@ import httpc "odin_test:lib/httpc"
 //   ham-ctl hub repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
 //   ham-ctl hub delivery task --task-id <id>
 //   ham-ctl hub delivery chain --chain-id <id>
+//   ham-ctl hub delivery commits (--task-id <id> | --chain-id <id>)
+//   ham-ctl hub delivery files|refresh|doctor|branches --task-id <id> [--bridge-id <id>]
+//   ham-ctl hub delivery diff --task-id <id> --path <file>
+//   ham-ctl hub repos machines --repo-id <id>
+// Agents run the same commands without "hub" (relayed with their instance token).
 
 Ctl_Repo_Create_Body :: struct {
 	name:           string `json:"name,omitempty"`,
@@ -28,11 +33,15 @@ CTL_REPOS_USAGE :: `usage:
   ham-ctl hub repos list [--project-id <id>]
   ham-ctl hub repos add (--url <remote> | --name <name>) [--name <name>] [--vcs git|jj] [--default-branch <branch>] [--project-id <id>]
   ham-ctl hub repos link --repo-id <id> --project-id <id>
-  ham-ctl hub repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)`
+  ham-ctl hub repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
+  ham-ctl hub repos machines --repo-id <id>`
 
 CTL_DELIVERY_USAGE :: `usage:
   ham-ctl hub delivery task --task-id <id>
-  ham-ctl hub delivery chain --chain-id <id>`
+  ham-ctl hub delivery chain --chain-id <id>
+  ham-ctl hub delivery commits (--task-id <id> | --chain-id <id>)
+  ham-ctl hub delivery files|refresh|doctor|branches --task-id <id> [--bridge-id <id>]
+  ham-ctl hub delivery diff --task-id <id> --path <file>`
 
 // ctl_repos_request builds the hub request for a repos action. Pure, so the
 // flag handling is testable without a hub.
@@ -54,6 +63,10 @@ ctl_repos_request :: proc(action: string, args: []string) -> (Ctl_Request, bool)
 		repo, project := option_value(args, "--repo-id", ""), option_value(args, "--project-id", "")
 		if repo == "" || project == "" do return {}, false
 		return {method = .POST, path = ctl_api("repos", repo, "projects"), body = httpc.json_body(struct { project_id: string }{project})}, true
+	case "machines":
+		repo := option_value(args, "--repo-id", "")
+		if repo == "" do return {}, false
+		return {method = .GET, path = ctl_api("repos", repo, "machines")}, true
 	case "assign":
 		task := option_value(args, "--task-id", "")
 		repo, dest := option_value(args, "--repo-id", ""), option_value(args, "--dest", "")
@@ -74,8 +87,39 @@ ctl_delivery_request :: proc(action: string, args: []string) -> (Ctl_Request, bo
 		chain := option_value(args, "--chain-id", "")
 		if chain == "" do return {}, false
 		return {method = .GET, path = ctl_api("delivery", "chains", chain)}, true
+	case "commits":
+		task, chain := option_value(args, "--task-id", ""), option_value(args, "--chain-id", "")
+		if (task == "") == (chain == "") do return {}, false
+		if chain != "" do return {method = .GET, path = ctl_api("delivery", "chains", chain, "commits")}, true
+		return {method = .GET, path = ctl_api("delivery", "tasks", task, "commits")}, true
+	case "files", "branches", "doctor", "refresh", "diff":
+		task := option_value(args, "--task-id", "")
+		if task == "" do return {}, false
+		query := ctl_query_make()
+		ctl_query_add(&query, "bridge_id", option_value(args, "--bridge-id", ""))
+		if action == "diff" {
+			file := option_value(args, "--path", "")
+			if file == "" do return {}, false
+			ctl_query_add(&query, "path", file)
+		}
+		method: httpc.Method = .POST if action == "refresh" else .GET
+		return {method = method, path = ctl_api("delivery", "tasks", task, action), query = query[:]}, true
 	}
 	return {}, false
+}
+
+// ctl_agent_repos and ctl_agent_delivery: the same commands for an agent,
+// relayed through its bridge with the instance token.
+ctl_agent_repos :: proc(endpoint, token: string, tokens, args: []string) {
+	req, ok := ctl_repos_request(pos(tokens, 0), args)
+	if !ok { usage, _ := strings.replace_all(CTL_REPOS_USAGE, "ham-ctl hub ", "ham-ctl ", context.temp_allocator); fmt.println(usage); return }
+	ctl_agent_rest(endpoint, token, req)
+}
+
+ctl_agent_delivery :: proc(endpoint, token: string, tokens, args: []string) {
+	req, ok := ctl_delivery_request(pos(tokens, 0), args)
+	if !ok { usage, _ := strings.replace_all(CTL_DELIVERY_USAGE, "ham-ctl hub ", "ham-ctl ", context.temp_allocator); fmt.println(usage); return }
+	ctl_agent_rest(endpoint, token, req)
 }
 
 ctl_hub_repos :: proc(hub: Ctl_Hub, action: string, args: []string) {

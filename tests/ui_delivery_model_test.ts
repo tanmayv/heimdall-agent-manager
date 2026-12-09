@@ -9,10 +9,12 @@ import {
   chainSummary,
   countsText,
   deliverySentence,
+  diffLineKind,
   groupChainRows,
   progressSteps,
   relativeAge,
   rowsByTask,
+  shortSha,
   stateMeta,
 } from '../src/ui/components/delivery/deliveryModel.ts';
 import type { DeliveryRow } from '../src/ui/api/endpoints/delivery.ts';
@@ -92,4 +94,10 @@ test('chain rows group by repo and destination with totals and ordered segments'
   assert.equal(other.repoName, 'repo_b');
   assert.equal(other.dest, 'release');
   assert.equal(rowsByTask(groups.flatMap((g) => g.tasks)).get('c')?.state, 'not_pushed');
+});
+
+test('diff lines are classed by their prefix; SHAs shorten to seven', () => {
+  assert.deepEqual(['@@ -1 +1 @@', '+++ b/a', '--- a/a', '+new', '-old', ' same', 'diff --git a/a b/a'].map(diffLineKind),
+    ['hunk', 'meta', 'meta', 'add', 'del', 'context', 'meta']);
+  assert.equal(shortSha('abcdef0123456789'), 'abcdef0');
 });

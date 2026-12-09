@@ -381,6 +381,12 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 		return Bridge_Command_Spec{class = .General_IO, priority = .Background, key_kind = .None, queued = true, requires_id = true, timeout_ms = 15_000, cost_units = 4, retry_safe = true}, true
 	case "fs_make_dir", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .Filesystem, queued = true, requires_id = true, timeout_ms = 20_000, cost_units = 8}, true
+	case "delivery_query":
+		// Repo-task details by SHA (commits, files, diff); cached on disk.
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = 20_000, cost_units = 4, retry_safe = true}, true
+	case "delivery_probe":
+		// Repo-task fetch, refresh and doctor: network round trips, one per repo at a time.
+		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, key_kind = .VCS, queued = true, requires_id = true, timeout_ms = 150_000, cost_units = 8, retry_safe = true}, true
 	case "vcs_delivery_details":
 		return Bridge_Command_Spec{class = .General_IO, priority = .Interactive, queued = true, requires_id = true, timeout_ms = 1500, cost_units = 1, retry_safe = true}, true
 	case "vcs_capabilities", "vcs_status", "vcs_files", "vcs_diff", "vcs_log", "vcs_commit_diff", "vcs_workspaces", "vcs_show_file":
@@ -423,6 +429,8 @@ bridge_command_may_spawn_process :: proc(command_type: string) -> bool {
 	       command_type == "lsp_start" ||
 	       command_type == "bridge_update" ||
 	       command_type == "bridge_uninstall" ||
+	       command_type == "delivery_query" ||
+	       command_type == "delivery_probe" ||
 	       (strings.has_prefix(command_type, "vcs_") && command_type != "vcs_delivery_details")
 }
 
@@ -460,6 +468,11 @@ bridge_command_ordering_key :: proc(command_type, text: string) -> string {
 		}
 		defer delete(root)
 		return strings.concatenate({"vcs:", root if root != "" else "global"})
+	}
+	if command_type == "delivery_probe" {
+		repo := extract_json_string(text, "repo_id", "")
+		defer delete(repo)
+		return strings.concatenate({"delivery:", repo if repo != "" else "global"})
 	}
 	if command_type == "taskv2_merge_worktree" {
 		repo := extract_json_string(text, "repo", "")

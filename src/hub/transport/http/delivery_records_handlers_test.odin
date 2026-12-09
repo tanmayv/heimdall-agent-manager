@@ -1,6 +1,8 @@
 package http
 
+import "core:strings"
 import "core:testing"
+import domain "odin_test:hub/domain"
 
 @(test)
 test_repo_create_input_normalizes_and_names_from_url :: proc(t: ^testing.T) {
@@ -34,4 +36,32 @@ test_delivery_worktree_report_valid :: proc(t: ^testing.T) {
 	testing.expect(t, delivery_worktree_report_valid({task_id = "task_1", state = "ready", base_sha = "abc"}).code == .Validation_Failed)
 	repo, _ := repo_create_input("alice", {url = "git@github.com:a/b.git"}, 1)
 	testing.expect_value(t, repo.clone_url, "git@github.com:a/b.git")
+}
+
+@(test)
+test_delivery_query_frames_name_the_repo_and_task_only :: proc(t: ^testing.T) {
+	a := Delivery_Query_Args{op = "diff", path = "src/a.odin", task_id = "task_1",
+		repo = {repo_id = "repo_a", name = "tanmayv/app", remote_url = "https://github.com/tanmayv/app", clone_url = "git@github.com:tanmayv/app.git", dest = "main"}}
+	frame := delivery_query_command_json("cmd_1", a)
+	testing.expect(t, strings.has_prefix(frame, `{"type":"delivery_query","command_id":"cmd_1","op":"diff"`), frame)
+	testing.expect(t, strings.contains(frame, `"branch":"heimdall/task_1"`) && strings.contains(frame, `"head":""`), frame)
+	a.op, a.path = "refresh", ""
+	a.row = domain.Task_Delivery{branch = "feature/x", head_sha = "abc", base_sha = "def"}
+	frame = delivery_query_command_json("cmd_2", a)
+	testing.expect(t, strings.has_prefix(frame, `{"type":"delivery_probe"`), frame)
+	testing.expect(t, strings.contains(frame, `"branch":"feature/x"`) && strings.contains(frame, `"head":"abc"`) && strings.contains(frame, `"base":"def"`), frame)
+	testing.expect_value(t, delivery_query_timeout_ms("commits"), 25_000)
+	testing.expect_value(t, delivery_query_timeout_ms("doctor"), 150_000)
+}
+
+@(test)
+test_delivery_query_result_passes_data_or_the_machine_reason :: proc(t: ^testing.T) {
+	data, err := delivery_query_result(`{"type":"delivery_query_result","command_id":"c","ok":true,"data":{"commits":[],"truncated":false}}`)
+	testing.expect(t, err.code == .None)
+	testing.expect_value(t, data, `{"commits":[],"truncated":false}`)
+	_, err = delivery_query_result(`{"type":"delivery_query_result","command_id":"c","ok":false,"error":"the task's commit is not on this machine"}`)
+	testing.expect_value(t, err.code, domain.Error_Code.Unprocessable_Entity)
+	testing.expect_value(t, err.message, "the task's commit is not on this machine")
+	_, err = delivery_query_result(`not json`)
+	testing.expect_value(t, err.code, domain.Error_Code.Internal_Error)
 }

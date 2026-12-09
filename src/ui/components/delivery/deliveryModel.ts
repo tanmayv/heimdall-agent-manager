@@ -144,3 +144,17 @@ export function machineLabel(bridgeId: string): string {
   if (!bridgeId) return 'unknown machine';
   return bridgeId.length > 14 ? `…${bridgeId.slice(-8)}` : bridgeId;
 }
+
+/** The first seven characters of a commit SHA. */
+export function shortSha(sha: string): string {
+  return (sha || '').slice(0, 7);
+}
+
+/** How a unified-diff line is shown. */
+export function diffLineKind(line: string): 'add' | 'del' | 'hunk' | 'meta' | 'context' {
+  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('new file') || line.startsWith('deleted file') || line.startsWith('Binary')) return 'meta';
+  if (line.startsWith('@@')) return 'hunk';
+  if (line.startsWith('+')) return 'add';
+  if (line.startsWith('-')) return 'del';
+  return 'context';
+}
