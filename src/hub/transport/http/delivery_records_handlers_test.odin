@@ -81,3 +81,9 @@ test_repo_create_input_accepts_repos_on_disk :: proc(t: ^testing.T) {
 	_, bad := repo_create_input("alice", {url = "relative/dir"}, 5)
 	testing.expect_value(t, bad.code, domain.Error_Code.Validation_Failed)
 }
+
+@(test)
+test_delivery_doctor_body_is_valid_json :: proc(t: ^testing.T) {
+	body := delivery_doctor_body("brg_1", `{"ok":true,"checks":[]}`)
+	testing.expect_value(t, body, `{"bridge_id":"brg_1","report":{"ok":true,"checks":[]}}`)
+}

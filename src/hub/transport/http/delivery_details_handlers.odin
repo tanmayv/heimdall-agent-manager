@@ -186,7 +186,14 @@ delivery_task_branches_handler :: proc(ctx: rawptr, req: Request) -> Response {
 delivery_task_doctor_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	data, _, _, bridge, refusal, ok := delivery_task_query((^Delivery_Records_Handlers)(ctx), req, "doctor")
 	if !ok do return refusal
-	return respond_success(fmt.tprintf(`{"bridge_id":%q,"report":%s}`, bridge, data), req.request_id, auth_ctx_server_time(req))
+	return respond_success(delivery_doctor_body(bridge, data), req.request_id, auth_ctx_server_time(req))
+}
+
+// delivery_doctor_body wraps the bridge's doctor report with the machine that
+// produced it. Pure. Odin's fmt reads a bare `{` as a directive, so the braces
+// are doubled.
+delivery_doctor_body :: proc(bridge, report: string) -> string {
+	return fmt.tprintf(`{{"bridge_id":%q,"report":%s}}`, bridge, report)
 }
 
 // POST refresh: ask the machine, fold the answer into the row, tell the UI.
