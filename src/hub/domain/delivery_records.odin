@@ -1,0 +1,73 @@
+package domain
+
+// Delivery records: a repo the hub knows about, a task's chosen repo and
+// destination, and one row of delivery facts per task with a repo.
+
+DELIVERY_STATES :: [?]string{"working", "no_changes", "uncommitted", "not_pushed", "pushed", "landed", "attention"}
+
+Repo :: struct {
+	repo_id:         string `json:"repo_id"`,
+	owner_user_id:   string `json:"-"`,
+	name:            string `json:"name"`,
+	vcs:             string `json:"vcs"`,
+	remote_url_norm: string `json:"remote_url"`,
+	default_branch:  string `json:"default_branch"`,
+	project_ids:     []string `json:"project_ids"`,
+	created_at:      i64 `json:"created_at"`,
+	updated_at:      i64 `json:"updated_at"`,
+}
+
+Task_Repo :: struct {
+	task_id:  string `json:"task_id"`,
+	repo_id:  string `json:"repo_id"`,
+	dest_ref: string `json:"dest_ref"`,
+}
+
+Task_Delivery :: struct {
+	task_id:       string `json:"task_id"`,
+	chain_id:      string `json:"chain_id"`,
+	project_id:    string `json:"project_id"`,
+	repo_id:       string `json:"repo_id"`,
+	dest_ref:      string `json:"dest_ref"`,
+	bridge_id:     string `json:"bridge_id"`,
+	attempt:       i64 `json:"attempt"`,
+	worktree:      string `json:"worktree"`,
+	worktree_path: string `json:"worktree_path"`,
+	branch:        string `json:"branch"`,
+	state:         string `json:"state"`,
+	base_sha:      string `json:"base_sha"`,
+	head_sha:      string `json:"head_sha"`,
+	commits_n:     i64 `json:"commits"`,
+	files_n:       i64 `json:"files"`,
+	adds:          i64 `json:"adds"`,
+	dels:          i64 `json:"dels"`,
+	landed_sha:    string `json:"landed_sha"`,
+	landed_via:    string `json:"landed_via"`,
+	landed_at:     i64 `json:"landed_at"`,
+	source:        string `json:"source"`,
+	observed_at:   i64 `json:"observed_at"`,
+	note:          string `json:"note"`,
+	updated_at:    i64 `json:"updated_at"`,
+}
+
+Delivery_State_Count :: struct {
+	state: string `json:"state"`,
+	tasks: i64 `json:"tasks"`,
+}
+
+Chain_Delivery_Rows :: struct {
+	chain_id: string `json:"chain_id"`,
+	counts:   []Delivery_State_Count `json:"counts"`,
+	tasks:    []Task_Delivery `json:"tasks"`,
+}
+
+// Delivery_Submit_Facts is what an accepted submit tells the hub, parsed
+// from the bridge's vcs facet.
+Delivery_Submit_Facts :: struct {
+	owner, task, bridge: string,
+	attempt:             i64,
+	head, base, branch, worktree_path: string,
+	dirty, pushed, pushed_known: bool,
+	commits_n, files_n, adds, dels: i64,
+	at:                  i64,
+}

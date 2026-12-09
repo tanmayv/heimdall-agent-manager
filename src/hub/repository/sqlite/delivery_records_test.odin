@@ -1,0 +1,210 @@
+#+private file
+package sqlite
+
+import "core:testing"
+import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
+
+DR_HEAD_A :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+DR_HEAD_B :: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+DR_BASE :: "1111111111111111111111111111111111111111"
+
+DR_Fixture :: struct {
+	conn: Conn,
+	repos: iface.Repositories,
+	factory_impl: SQLite_Unit_Of_Work_Factory,
+	factory: iface.Unit_Of_Work_Factory,
+	dr: iface.Delivery_Records_Repository,
+}
+
+dr_fixture :: proc(t: ^testing.T, f: ^DR_Fixture) -> bool {
+	opened: bool
+	f.conn, opened, _ = open(":memory:")
+	if !testing.expect(t, opened) do return false
+	migrated, err := run_migrations(&f.conn, stop_before = "363_delivery_records.sql")
+	if !testing.expect(t, migrated, err.message) do return false
+	// A project with a repo URL before the migration becomes a repo record.
+	seeded := exec(&f.conn, `
+	  INSERT INTO projects(project_id,owner_user_id,name,slug,repo_url,vcs_kind,default_path,created_at,updated_at)
+	  VALUES('proj_a','alice','A','heimdall','https://github.com/tanmayv/heimdall-agent-manager','git','/repo','',''),
+	        ('proj_b','alice','B','heimdall-docs','https://github.com/tanmayv/heimdall-agent-manager','git','/docs','',''),
+	        ('proj_c','alice','C','scratch','','','/tmp','',''),
+	        ('proj_z','bob','Z','z','https://github.com/bob/z','git','/z','','');
+	`)
+	if !testing.expect(t, seeded) do return false
+	migrated, err = run_migrations(&f.conn)
+	if !testing.expect(t, migrated, err.message) do return false
+	f.repos.delivery_records = new_delivery_records_repository(&f.conn)
+	f.dr = f.repos.delivery_records
+	f.factory = new_unit_of_work_factory(&f.factory_impl, &f.conn, &f.repos)
+	return testing.expect(t, exec(&f.conn, `
+	  INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
+	  VALUES('chain_a','alice','A','',''),('chain_z','bob','Z','','');
+	  INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+	  VALUES('task_1','chain_a','alice','One','2026-01-01',''),('task_2','chain_a','alice','Two','2026-01-02',''),
+	        ('task_z','chain_z','bob','Private','2026-01-01','');
+	`))
+}
+
+dr_scalar :: proc(f: ^DR_Fixture, sql: cstring) -> i64 {
+	stmt: sqlite3_stmt
+	if sqlite3_prepare_v2(f.conn.db, sql, -1, &stmt, nil) != SQLITE_OK do return -1
+	defer sqlite3_finalize(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW do return -1
+	return sqlite3_column_int64(stmt, 0)
+}
+
+dr_submit :: proc(t: ^testing.T, f: ^DR_Fixture, facts: domain.Delivery_Submit_Facts) {
+	u, ok, err := iface.unit_of_work_begin(&f.factory)
+	if !testing.expect(t, ok, err.message) do return
+	err = u.repos.delivery_records.record_submit(u.repos.delivery_records.ctx, facts)
+	if !testing.expect(t, err.code == .None, err.message) {
+		iface.unit_of_work_rollback(&u)
+		return
+	}
+	_, err = iface.unit_of_work_commit(&u)
+	testing.expect(t, err.code == .None, err.message)
+}
+
+dr_facts :: proc(task := "task_1", head := DR_HEAD_A) -> domain.Delivery_Submit_Facts {
+	return {owner="alice", task=task, bridge="bridge_a", attempt=1, head=head, base=DR_BASE, branch="refs/heads/heimdall/task_1",
+		worktree_path="/repo/.heimdall/worktrees/task_1", commits_n=2, files_n=3, adds=40, dels=5, at=1000}
+}
+
+@(test)
+test_dr_migration_seeds_repos_from_projects :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	// Two projects with one URL share a repo; a project without a URL has none.
+	repos, err := f.dr.list_repos(f.dr.ctx, "alice", "")
+	testing.expect(t, err.code == .None, err.message)
+	if !testing.expect_value(t, len(repos), 1) do return
+	testing.expect_value(t, repos[0].remote_url_norm, "https://github.com/tanmayv/heimdall-agent-manager")
+	testing.expect_value(t, len(repos[0].project_ids), 2)
+	by_project, _ := f.dr.list_repos(f.dr.ctx, "alice", "proj_c")
+	testing.expect_value(t, len(by_project), 0)
+	bob, _ := f.dr.list_repos(f.dr.ctx, "bob", "")
+	testing.expect_value(t, len(bob), 1)
+}
+
+@(test)
+test_dr_create_repo_is_idempotent_per_url_and_owner_scoped :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	first, err := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="infra", vcs="git", remote_url_norm="ssh://github.com/tanmayv/infra", created_at=5}, "proj_c")
+	if !testing.expect(t, err.code == .None, err.message) do return
+	again, err2 := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="other name", vcs="git", remote_url_norm="ssh://github.com/tanmayv/infra", created_at=6}, "")
+	testing.expect(t, err2.code == .None, err2.message)
+	testing.expect_value(t, again.repo_id, first.repo_id)
+	testing.expect_value(t, again.name, "infra")
+	// Local-only repos have no URL and never collide.
+	l1, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="scratch", vcs="git", created_at=7}, "")
+	l2, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="scratch", vcs="git", created_at=8}, "")
+	testing.expect(t, l1.repo_id != "" && l1.repo_id != l2.repo_id)
+	// Another owner's project is not found.
+	_, other_owner := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="x", vcs="git", created_at=9}, "proj_z")
+	testing.expect_value(t, other_owner.code, domain.Error_Code.Not_Found)
+	link := f.dr.link_project(f.dr.ctx, "bob", first.repo_id, "proj_z", 10)
+	testing.expect_value(t, link.code, domain.Error_Code.Not_Found)
+}
+
+@(test)
+test_dr_submit_writes_row_only_for_tasks_with_a_repo :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	dr_submit(t, &f, dr_facts())
+	testing.expect_value(t, dr_scalar(&f, "SELECT count(*) FROM task_delivery"), i64(0))
+
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, err := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	testing.expect(t, err.code == .None, err.message)
+	dr_submit(t, &f, dr_facts())
+	row, found, rerr := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, rerr.code == .None && found, rerr.message)
+	testing.expect_value(t, row.state, "not_pushed")
+	testing.expect_value(t, row.dest_ref, "main")
+	testing.expect_value(t, row.branch, "heimdall/task_1")
+	testing.expect_value(t, row.commits_n, i64(2))
+	testing.expect_value(t, row.adds, i64(40))
+	testing.expect_value(t, row.worktree, "ready")
+	testing.expect_value(t, row.source, "submit")
+
+	// Bob cannot read Alice's task.
+	_, _, ferr := f.dr.task_delivery(f.dr.ctx, "bob", "task_1")
+	testing.expect_value(t, ferr.code, domain.Error_Code.Not_Found)
+}
+
+@(test)
+test_dr_submit_state_rules :: proc(t: ^testing.T) {
+	base := dr_facts()
+	testing.expect_value(t, delivery_submit_state(base), "not_pushed")
+	pushed := base; pushed.pushed = true
+	testing.expect_value(t, delivery_submit_state(pushed), "pushed")
+	dirty := pushed; dirty.dirty = true
+	testing.expect_value(t, delivery_submit_state(dirty), "uncommitted")
+	empty := base; empty.commits_n, empty.files_n = 0, 0
+	testing.expect_value(t, delivery_submit_state(empty), "no_changes")
+}
+
+@(test)
+test_dr_landed_survives_same_head_and_clears_on_new_head_or_destination :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	dr_submit(t, &f, dr_facts())
+	testing.expect(t, exec(&f.conn, "UPDATE task_delivery SET state='landed', landed_sha='" + DR_HEAD_B + "', landed_via='merge', landed_at=7"))
+
+	// The same head resubmitted keeps the verdict.
+	dr_submit(t, &f, dr_facts())
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.landed_via, "merge")
+
+	// A new destination clears it.
+	_, err := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "release-0.9")
+	testing.expect(t, err.code == .None, err.message)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.dest_ref, "release-0.9")
+	testing.expect_value(t, row.state, "pushed")
+	testing.expect_value(t, row.landed_sha, "")
+
+	// A new head clears it too.
+	testing.expect(t, exec(&f.conn, "UPDATE task_delivery SET state='landed', landed_sha='x', landed_via='merge'"))
+	dr_submit(t, &f, dr_facts(head = DR_HEAD_B))
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "not_pushed")
+	testing.expect_value(t, row.landed_sha, "")
+
+	// Clearing the repo removes the row.
+	_, err = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", "", "")
+	testing.expect(t, err.code == .None, err.message)
+	_, found, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, !found)
+}
+
+@(test)
+test_dr_chain_delivery_counts_and_scope :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "")
+	dr_submit(t, &f, dr_facts())
+	pushed := dr_facts(task = "task_2"); pushed.pushed = true
+	dr_submit(t, &f, pushed)
+	chain, err := f.dr.chain_delivery(f.dr.ctx, "alice", "chain_a")
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, len(chain.tasks), 2)
+	testing.expect_value(t, len(chain.counts), 2)
+	_, other_owner := f.dr.chain_delivery(f.dr.ctx, "bob", "chain_a")
+	testing.expect_value(t, other_owner.code, domain.Error_Code.Not_Found)
+	// A repo of another owner cannot be assigned.
+	_, bad := f.dr.set_task_repo(f.dr.ctx, "bob", "task_z", repo.repo_id, "")
+	testing.expect_value(t, bad.code, domain.Error_Code.Not_Found)
+}

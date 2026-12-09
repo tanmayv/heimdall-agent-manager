@@ -1,0 +1,16 @@
+package iface
+
+import domain "odin_test:hub/domain"
+
+// Every call is scoped to the owner; a missing or foreign row is Not_Found.
+Delivery_Records_Repository :: struct {
+	ctx: rawptr,
+	create_repo:    proc(ctx: rawptr, repo: domain.Repo, project_id: string) -> (domain.Repo, domain.Domain_Error),
+	list_repos:     proc(ctx: rawptr, owner, project_id: string) -> ([]domain.Repo, domain.Domain_Error),
+	link_project:   proc(ctx: rawptr, owner, repo_id, project_id: string, at: i64) -> domain.Domain_Error,
+	set_task_repo:  proc(ctx: rawptr, owner, task_id, repo_id, dest_ref: string) -> (domain.Task_Repo, domain.Domain_Error),
+	task_delivery:  proc(ctx: rawptr, owner, task_id: string) -> (domain.Task_Delivery, bool, domain.Domain_Error),
+	chain_delivery: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain_Delivery_Rows, domain.Domain_Error),
+	// Runs inside the submit's unit of work. A task without a repo is a no-op.
+	record_submit:  proc(ctx: rawptr, facts: domain.Delivery_Submit_Facts) -> domain.Domain_Error,
+}

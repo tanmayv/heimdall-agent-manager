@@ -115,7 +115,7 @@ bridge_taskv2_write_file_change :: proc(b: ^strings.Builder, path, status: strin
 
 // bridge_taskv2_vcs_object_json builds the `vcs` params object for submit /
 // handoff from already-computed pieces. Pure; `files_json` is spliced raw.
-bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "", clone_path := "", submitted_commits := "") -> string {
+bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: string, workdir := "", branch := "", clone_path := "", submitted_commits := "", pushed := -1) -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"kind\":\"git\",\"head\":\"")
 	bridge_local_write_json_string(&b, head)
@@ -133,6 +133,10 @@ bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: str
 		bridge_local_write_json_string(&b,clone_path)
 		strings.write_byte(&b,'"')
 	}
+	if pushed >= 0 {
+		strings.write_string(&b, ",\"pushed\":")
+		strings.write_string(&b, "true" if pushed == 1 else "false")
+	}
 	if submitted_commits != "" {
 		strings.write_string(&b, ",\"submitted_commits\":")
 		strings.write_string(&b, submitted_commits)
@@ -141,6 +145,16 @@ bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: str
 	strings.write_string(&b, files_json if strings.trim_space(files_json) != "" else "[]")
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)
+}
+
+// bridge_taskv2_head_pushed reports whether any remote-tracking ref already
+// contains head, from refs on this machine only (no network): 1 yes, 0 no,
+// -1 unknown. Delivery tracking refines this later.
+bridge_taskv2_head_pushed :: proc(g: WD_Git, repo, head: string) -> int {
+	if !wd_sha(head) do return -1
+	out, code := wd_git_call(g,repo,{"for-each-ref","--count=1","--format=%(refname)","--contains",head,"refs/remotes",WD_REF_ROOT})
+	if code != 0 do return -1
+	return 1 if strings.trim_space(out) != "" else 0
 }
 
 // Only the recorded base contributes to delivery evidence. Use the already
@@ -304,6 +318,7 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 			if canonical, found := bridge_os_real_path(placed); found && canonical == repo do checkpoint_path = placed
 		}
 		submitted: string
+		pushed := -1
 		if method == "agent.lease.submit" && branch != "" {
 			// Only the placed or explicitly registered checkout can carry
 			// new delivery evidence. Leave legacy review enrichment intact.
@@ -313,9 +328,10 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 				if recorded == "" && clone_path != "" do recorded = reg_base
 				evidence := bridge_taskv2_submitted_commits(WD_Git{run=wd_git_exact_process},repo,recorded,head)
 				if body, err := json.marshal(evidence,allocator=context.temp_allocator); err == nil do submitted = string(body)
+				pushed = bridge_taskv2_head_pushed(WD_Git{run=wd_git_process},repo,head)
 			}
 		}
-		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path, submitted)
+		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path, submitted, pushed)
 		defer delete(obj)
 		return bridge_taskv2_params_inject(params, "vcs", obj)
 	}
