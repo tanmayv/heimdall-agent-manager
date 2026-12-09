@@ -142,6 +142,15 @@ up() {
     HEIMDALL_PREVIEW_UPSTREAM="$(lr_env_get "$HUB_DIR/instance.env" PROXY_URL)" \
     HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR="$HUB_DIR" \
       bash -c 'cd "$1" && exec "$1/scripts/dev-preview.sh"' _ "$LR_ROOT"
+    # The browser pairs against the page's origin, and the local hub accepts only the
+    # pairing origins it was started with (local-hub.sh --public-origin adds one).
+    local preview_url preview_origin
+    preview_url="$(cat "$LR_ROOT/.dev-preview-url" 2>/dev/null || true)"
+    preview_origin="$(printf '%s' "$preview_url" | sed -nE 's#^(https?://[^/]+).*#\1#p')"
+    if [ -n "$preview_origin" ] && [ "$preview_origin" != "$(lr_env_get "$HUB_DIR/instance.env" PUBLIC_ORIGIN)" ]; then
+      lr_log "WARN: hub '$NAME' does not accept pairing from the preview origin $preview_origin; for the preview to pair your browser run:"
+      lr_log "  $0 down --name $NAME && $0 up --name $NAME --preview --public-origin $preview_origin"
+    fi
   fi
 
   echo

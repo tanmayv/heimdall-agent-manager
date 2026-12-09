@@ -141,7 +141,8 @@ fi
 # travel on the command line.
 AUTO_PAIR_ENV=""
 if [[ -n "${HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR:-}" ]]; then
-  AUTO_PAIR_ENV="VITE_HEIMDALL_LOCAL_AUTO_PAIR=1 HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR=$(printf '%q' "$HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR") "
+  # `env`, not bare assignments: the bridge runs the command with `exec`.
+  AUTO_PAIR_ENV="env VITE_HEIMDALL_LOCAL_AUTO_PAIR=1 HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR=$(printf '%q' "$HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR") "
   log "auto-pair: browsers opening this preview are paired by the seed approver of $HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR"
 fi
 
