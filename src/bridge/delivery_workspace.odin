@@ -309,6 +309,30 @@ delivery_mark_task :: proc(g: WD_Git, workdir, task: string) {
 	_ = os.write_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-task"}, context.temp_allocator), transmute([]byte)task)
 }
 
+// delivery_mark_base records the commit a new task branch starts from in the
+// worktree's private Git directory, so submit can count the task's own commits
+// and files (taskv2 checkouts keep theirs in heimdall-work-bases instead).
+// An existing record is kept: the base never moves for a branch.
+delivery_mark_base :: proc(g: WD_Git, workdir, base: string) {
+	if !wd_sha(base) do return
+	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
+	if code != 0 do return
+	path := strings.concatenate({strings.trim_space(out), "/heimdall-base"}, context.temp_allocator)
+	if os.exists(path) do return
+	_ = os.write_entire_file(path, transmute([]byte)base)
+}
+
+// delivery_worktree_base reads the base delivery_mark_base recorded; "" when
+// workdir is not a delivery worktree.
+delivery_worktree_base :: proc(g: WD_Git, workdir: string) -> string {
+	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
+	if code != 0 do return ""
+	data, err := os.read_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-base"}, context.temp_allocator), context.temp_allocator)
+	if err != nil do return ""
+	base := strings.trim_space(string(data))
+	return base if wd_sha(base) else ""
+}
+
 // delivery_ensure_worktree makes workdir a worktree of spec.branch, cloning
 // and fetching as needed. Safe to repeat: an existing worktree is kept.
 delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string) -> (base: string, ok: bool, detail: string) {
@@ -337,14 +361,16 @@ delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Sp
 	_ = bridge_make_directory_all(delivery_parent(workdir))
 	_, _ = wd_git_call(g, clone, {"worktree", "prune"})
 	args: []string
-	if delivery_branch_exists(g, clone, spec.branch) {
-		args = {"worktree", "add", "--quiet", workdir, spec.branch}
-	} else {
+	new_branch := !delivery_branch_exists(g, clone, spec.branch)
+	if new_branch {
 		args = {"worktree", "add", "--quiet", "-b", spec.branch, workdir, base}
+	} else {
+		args = {"worktree", "add", "--quiet", workdir, spec.branch}
 	}
 	out, code := wd_git_call(g, clone, args, DELIVERY_NETWORK_TIMEOUT)
 	if code != 0 do return "", false, strings.concatenate({"could not create the worktree: ", strings.trim_space(out)}, context.temp_allocator)
 	delivery_mark_task(g, workdir, task)
+	if new_branch do delivery_mark_base(g, workdir, base)
 	return base, true, ""
 }
 

@@ -149,6 +149,12 @@ test_delivery_new_machine_clones_and_creates_the_worktree :: proc(t: ^testing.T)
 	gitdir := dw_cmd(&d, workdir, "rev-parse", "--absolute-git-dir")
 	marker, _ := os.read_entire_file(fmt.tprintf("%s/heimdall-task", gitdir), context.temp_allocator)
 	testing.expect_value(t, string(marker), "task_1")
+	// Submit counts the task's commits from the recorded base.
+	testing.expect_value(t, delivery_worktree_base(dw_g(&d), workdir), base)
+	head := dw_task_commit(&d, workdir, "a1.txt", "a1\n")
+	evidence := bridge_taskv2_submitted_commits(dw_g(&d), workdir, delivery_worktree_base(dw_g(&d), workdir), head)
+	testing.expect_value(t, evidence.state, "complete")
+	testing.expect_value(t, len(evidence.commits), 1)
 	// Repeating it keeps the worktree.
 	dw_write(&d, workdir, "work.txt", "kept\n")
 	_, again, _ := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
