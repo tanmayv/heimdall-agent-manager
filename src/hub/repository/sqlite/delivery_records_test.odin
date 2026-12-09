@@ -353,3 +353,22 @@ test_dr_worktree_report_records_the_machine_clone :: proc(t: ^testing.T) {
 	theirs, _ := f.dr.list_machine_repos(f.dr.ctx, "bob", "")
 	testing.expect_value(t, len(theirs), 0)
 }
+
+@(test)
+test_dr_merge_of_a_no_changes_task_stays_no_changes :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	facts := dr_facts(head = DR_BASE)
+	facts.commits_n, facts.files_n, facts.adds, facts.dels = 0, 0, 0, 0
+	dr_submit(t, &f, facts)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "no_changes")
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", DR_BASE, "", 30).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "no_changes")
+	testing.expect_value(t, row.landed_sha, "")
+	testing.expect_value(t, row.landed_at, i64(0))
+}
