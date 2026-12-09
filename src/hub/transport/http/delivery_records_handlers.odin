@@ -51,6 +51,7 @@ repo_create_input :: proc(owner: string, r: Repo_Create_Request, now: i64) -> (d
 	if out.vcs != "git" && out.vcs != "jj" do return {}, delivery_invalid("vcs must be git or jj")
 	if strings.trim_space(r.url) != "" {
 		out.remote_url_norm = strings.clone(libvcs.normalize_remote_url(r.url), context.temp_allocator)
+		out.clone_url = strings.trim_space(r.url)
 		if out.remote_url_norm == "" do return {}, delivery_invalid("url must be an https, ssh or git remote, or user@host:path")
 	}
 	out.name = strings.trim_space(r.name)
@@ -146,4 +147,32 @@ delivery_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	rows, err := h.repo.chain_delivery(h.repo.ctx, auth.user_id, path_part(req.path, 5))
 	if err.code != .None do return respond_error(err, req.request_id)
 	return respond_success_typed(rows, req.request_id, auth_ctx_server_time(req))
+}
+
+// POST /api/v1/bridges/delivery/worktree (bridge token): the task machine's
+// report on a repo task's worktree. The owner and machine come from the token.
+delivery_worktree_report_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth, ok, refusal := require_bridge_bearer(h, req)
+	if !ok do return refusal
+	if h.delivery_records == nil do return delivery_unavailable(req)
+	report: domain.Delivery_Worktree_Report
+	if json.unmarshal(transmute([]u8)req.body, &report, allocator = context.temp_allocator) != nil do return respond_error(delivery_invalid("invalid worktree report"), req.request_id)
+	if verr := delivery_worktree_report_valid(report); verr.code != .None do return respond_error(verr, req.request_id)
+	repo := h.delivery_records
+	if err := repo.record_worktree(repo.ctx, auth.user_id, auth.bridge_id, report, delivery_now_ms()); err.code != .None {
+		return respond_error(err, req.request_id)
+	}
+	return respond_success(`{"recorded":true}`, req.request_id, auth_ctx_server_time(req))
+}
+
+delivery_worktree_report_valid :: proc(r: domain.Delivery_Worktree_Report) -> domain.Domain_Error {
+	switch r.state {
+	case "preparing", "ready", "failed", "missing":
+	case: return delivery_invalid("worktree state must be preparing, ready, failed or missing")
+	}
+	if !delivery_name_ok(r.task_id) || len(r.path) > 4096 || len(r.detail) > 2000 do return delivery_invalid("invalid worktree report")
+	if r.branch != "" && !delivery_ref_ok(strings.trim_prefix(r.branch, "refs/heads/")) do return delivery_invalid("invalid worktree branch")
+	if r.base_sha != "" && len(r.base_sha) != 40 && len(r.base_sha) != 64 do return delivery_invalid("invalid base sha")
+	return {}
 }

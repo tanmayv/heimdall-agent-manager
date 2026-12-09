@@ -1,6 +1,7 @@
 package taskv2
 
 import "core:encoding/json"
+import "core:strings"
 import domain "odin_test:hub/domain"
 
 // delivery_record_submit writes the task's delivery row from an accepted
@@ -46,4 +47,42 @@ delivery_submit_facts :: proc(vcs: string) -> (domain.Delivery_Submit_Facts, boo
 		if c.state == "complete" do out.commits_n = i64(len(c.commits))
 	}
 	return out, true
+}
+
+// delivery_task_repo returns the task's repo, if it has one.
+delivery_task_repo :: proc(svc: ^Service, task: domain.Task) -> (domain.Task_Repo_Info, bool) {
+	repo := svc.delivery_records
+	if repo == nil || repo.task_repo == nil do return {}, false
+	info, found, err := repo.task_repo(repo.ctx, string(task.owner_user_id), string(task.task_id))
+	return info, found && err.code == .None
+}
+
+// delivery_repo_placement_json is the pack's placement.repo object. Pure.
+// The task branch is fixed (heimdall/<task>); the bridge picks the paths.
+delivery_repo_placement_json :: proc(info: domain.Task_Repo_Info, task_id: string) -> string {
+	o := json_begin()
+	json_str(&o, "repo_id", info.repo_id)
+	json_str(&o, "name", info.name)
+	json_str(&o, "vcs", info.vcs)
+	json_str(&o, "remote_url", info.remote_url)
+	json_str(&o, "clone_url", info.clone_url)
+	json_str(&o, "dest", info.dest)
+	json_str(&o, "branch", strings.concatenate({TASK_BRANCH_PREFIX, task_id}, context.temp_allocator))
+	return json_end(&o)
+}
+
+// delivery_record_merge records the outcome of the hub's own merge on the
+// task's delivery row, in the merge's unit of work.
+delivery_record_merge :: proc(svc: ^Service, task: domain.Task, outcome: Merge_Outcome, head, detail: string) -> domain.Domain_Error {
+	repo := svc.delivery_records
+	if repo == nil || repo.record_merge == nil do return {}
+	kind := "failed"
+	note := strings.concatenate({"merge failed: ", detail}, context.temp_allocator)
+	switch outcome {
+	case .Merged: kind, note = "merged", ""
+	case .Conflict: kind, note = "conflict", strings.concatenate({"conflict: ", detail}, context.temp_allocator)
+	case .Failed:
+	}
+	if len(note) > 500 do note = note[:500]
+	return repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), kind, head, note, now_ms(svc.clock))
 }

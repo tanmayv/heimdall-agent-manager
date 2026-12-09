@@ -11,6 +11,7 @@ Repo :: struct {
 	name:            string `json:"name"`,
 	vcs:             string `json:"vcs"`,
 	remote_url_norm: string `json:"remote_url"`,
+	clone_url:       string `json:"clone_url"`,
 	default_branch:  string `json:"default_branch"`,
 	project_ids:     []string `json:"project_ids"`,
 	created_at:      i64 `json:"created_at"`,
@@ -70,4 +71,25 @@ Delivery_Submit_Facts :: struct {
 	dirty, pushed, pushed_known: bool,
 	commits_n, files_n, adds, dels: i64,
 	at:                  i64,
+}
+
+// Task_Repo_Info is what a lease needs to place a repo task: the repo and
+// the destination already resolved (task override, else repo default).
+Task_Repo_Info :: struct {
+	repo_id:    string `json:"repo_id"`,
+	name:       string `json:"name"`,
+	vcs:        string `json:"vcs"`,
+	remote_url: string `json:"remote_url"`,
+	clone_url:  string `json:"clone_url"`,
+	dest:       string `json:"dest"`,
+}
+
+// Delivery_Worktree_Report is the task machine's report on the worktree.
+Delivery_Worktree_Report :: struct {
+	task_id:  string `json:"task_id"`,
+	state:    string `json:"state"`, // preparing | ready | failed | missing
+	path:     string `json:"path"`,
+	branch:   string `json:"branch"`,
+	base_sha: string `json:"base_sha"`,
+	detail:   string `json:"detail"`,
 }

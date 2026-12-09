@@ -25,3 +25,13 @@ test_delivery_ref_ok_rejects_unsafe_branch_names :: proc(t: ^testing.T) {
 	for good in ([]string{"main", "release-0.9", "feature/x_y"}) do testing.expectf(t, delivery_ref_ok(good), "%s", good)
 	for bad in ([]string{"", "-x", "a..b", "a b", "x.lock", "a:b", "/x", "x/", "a@{1}"}) do testing.expectf(t, !delivery_ref_ok(bad), "%q", bad)
 }
+
+@(test)
+test_delivery_worktree_report_valid :: proc(t: ^testing.T) {
+	testing.expect(t, delivery_worktree_report_valid({task_id = "task_1", state = "ready", path = "/h/w", branch = "heimdall/task_1", base_sha = "1111111111111111111111111111111111111111"}).code == .None)
+	testing.expect(t, delivery_worktree_report_valid({task_id = "task_1", state = "done"}).code == .Validation_Failed)
+	testing.expect(t, delivery_worktree_report_valid({task_id = "task_1", state = "ready", branch = "a..b"}).code == .Validation_Failed)
+	testing.expect(t, delivery_worktree_report_valid({task_id = "task_1", state = "ready", base_sha = "abc"}).code == .Validation_Failed)
+	repo, _ := repo_create_input("alice", {url = "git@github.com:a/b.git"}, 1)
+	testing.expect_value(t, repo.clone_url, "git@github.com:a/b.git")
+}

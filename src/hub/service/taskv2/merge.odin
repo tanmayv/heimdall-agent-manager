@@ -37,6 +37,9 @@ Merge_Effect :: struct {
 	repo:      string,
 	workdir:   string,
 	branch:    string,
+	// Repo tasks (delivery records): the bridge resolves the clone and
+	// worktree itself, merges in a temporary worktree and pushes.
+	repo_id, dest, remote_url, clone_url: string,
 }
 
 // effect_merge_worktree queues the merge-back for a task that just became done.
@@ -54,6 +57,23 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 		break
 	}
 	if bridge_id == "" || (only_bridge != "" && bridge_id != only_bridge) do return
+	if info, has_repo := delivery_task_repo(svc, task); has_repo {
+		append(&u.effects.merges, Merge_Effect{
+			attempt_no = task.attempt_no,
+			completion_event_id = merge_completion_event_id(evs),
+			owner      = strings.clone(string(task.owner_user_id)),
+			task_id    = strings.clone(string(task.task_id)),
+			bridge_id  = strings.clone(bridge_id),
+			repo       = strings.clone(""),
+			workdir    = strings.clone(""),
+			branch     = strings.clone(strings.concatenate({TASK_BRANCH_PREFIX, string(task.task_id)}, context.temp_allocator)),
+			repo_id    = strings.clone(info.repo_id),
+			dest       = strings.clone(info.dest),
+			remote_url = strings.clone(info.remote_url),
+			clone_url  = strings.clone(info.clone_url),
+		})
+		return
+	}
 	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
 	if derr.code != .None do return
 	for d in dirs {
@@ -81,6 +101,10 @@ destroy_merge_effect :: proc(m: Merge_Effect) {
 	delete(m.repo)
 	delete(m.workdir)
 	delete(m.branch)
+	delete(m.repo_id)
+	delete(m.dest)
+	delete(m.remote_url)
+	delete(m.clone_url)
 }
 
 Merge_Job :: struct {
@@ -114,6 +138,10 @@ flush_merges :: proc(svc: ^Service, e: ^Effects) {
 			repo      = strings.clone(m.repo),
 			workdir   = strings.clone(m.workdir),
 			branch    = strings.clone(m.branch),
+			repo_id    = strings.clone(m.repo_id),
+			dest       = strings.clone(m.dest),
+			remote_url = strings.clone(m.remote_url),
+			clone_url  = strings.clone(m.clone_url),
 		}
 		_ = thread.create_and_start_with_data(rawptr(job), merge_job_run, self_cleanup = true)
 	}
@@ -184,6 +212,12 @@ merge_command_json :: proc(command_id: string, m: Merge_Effect) -> string {
 	json_str(&o, "repo", m.repo)
 	json_str(&o, "workdir", m.workdir)
 	json_str(&o, "branch", m.branch)
+	if m.repo_id != "" {
+		json_str(&o, "repo_id", m.repo_id)
+		json_str(&o, "dest", m.dest)
+		json_str(&o, "remote_url", m.remote_url)
+		json_str(&o, "clone_url", m.clone_url)
+	}
 	return json_end(&o)
 }
 
@@ -256,6 +290,9 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	}
 	if outcome == .Conflict && merge_conflict_worker_first(svc, task, evs) do json_bool(&p, "worker_first", true)
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
+	if rok && m.repo_id != "" {
+		rok = delivery_record_merge(svc, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail).code == .None
+	}
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
 			"conflict" if outcome == .Conflict else "failed", saved.task_id, saved.title, m.branch, m.repo, first_line_trimmed(detail))
@@ -460,6 +497,11 @@ git_directory_ids_at :: proc(dirs: []domain.Task_Chain_Directory, before_ms: i64
 record_merge_snapshot :: proc(svc: ^Service, task: domain.Task) -> domain.Domain_Error {
 	if svc == nil || svc.repo == nil || !PER_LEASE_WORKTREES_ENABLED do return domain.Domain_Error{}
 	if task_is_attention_recommendation(task) do return append_merge_snapshot(svc, task, nil, false)
+	// A repo task always has a merge to do, whatever the chain directories.
+	if info, has_repo := delivery_task_repo(svc, task); has_repo {
+		repo_dirs := []string{strings.concatenate({"repo:", info.repo_id}, context.temp_allocator)}
+		return append_merge_snapshot(svc, task, repo_dirs, false)
+	}
 	dirs, derr := git_directories_at(svc, task)
 	if derr.code != .None do return derr
 	return append_merge_snapshot(svc, task, dirs[:], false)

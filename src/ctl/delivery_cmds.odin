@@ -1,6 +1,11 @@
 package main
 
 import "core:fmt"
+import "core:encoding/json"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import cfg_lib "odin_test:lib/config"
 import httpc "odin_test:lib/httpc"
 
 // Delivery records commands (hub mode):
@@ -83,4 +88,47 @@ ctl_hub_delivery :: proc(hub: Ctl_Hub, action: string, args: []string) {
 	req, ok := ctl_delivery_request(action, args)
 	if !ok { fmt.println(CTL_DELIVERY_USAGE); return }
 	ctl_hub_request(hub, req)
+}
+
+// ham-ctl repo link <repo-id> <folder>: tells this machine's bridge to use
+// your own clone for the repo's tasks (~/.heimdall/repos.json). The bridge
+// still checks that the clone's origin matches the repo before using it.
+Ctl_Delivery_Links :: struct { links: map[string]string }
+
+ctl_delivery_home :: proc() -> string {
+	if v := os.get_env("HEIMDALL_DELIVERY_HOME", context.temp_allocator); strings.trim_space(v) != "" do return strings.trim_right(v, "/")
+	expanded := cfg_lib.expand_home("~/.heimdall")
+	return strings.trim_right(expanded, "/")
+}
+
+ctl_repo_link_local :: proc(args: []string) {
+	positional := make([dynamic]string, context.temp_allocator)
+	for a in args do if !strings.has_prefix(a, "--") do append(&positional, a)
+	if len(positional) != 2 { fmt.println("usage: ham-ctl repo link <repo-id> <folder>"); os.exit(2) }
+	repo_id := positional[0]
+	abs, aerr := filepath.abs(positional[1], context.temp_allocator)
+	if aerr != nil || !os.is_dir(abs) { fmt.printfln(`{{"ok":false,"message":"not a folder: %s"}}`, positional[1]); os.exit(1) }
+	if err, ok := ctl_repo_link_write(ctl_delivery_home(), repo_id, abs); !ok { fmt.printfln(`{{"ok":false,"message":"%s"}}`, err); os.exit(1) }
+	fmt.printfln(`{{"ok":true,"repo_id":"%s","path":"%s"}}`, repo_id, abs)
+}
+
+ctl_repo_link_write :: proc(home, repo_id, path: string) -> (string, bool) {
+	if len(repo_id) == 0 || len(repo_id) > 128 do return "invalid repo id", false
+	for b in transmute([]u8)repo_id {
+		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+		if !ok do return "invalid repo id", false
+	}
+	file := strings.concatenate({home, "/repos.json"}, context.temp_allocator)
+	v: Ctl_Delivery_Links
+	if data, err := os.read_entire_file(file, context.temp_allocator); err == nil {
+		_ = json.unmarshal(data, &v, allocator = context.temp_allocator)
+	}
+	if v.links == nil do v.links = make(map[string]string, 4, context.temp_allocator)
+	v.links[repo_id] = path
+	body, merr := json.marshal(v, {pretty = true}, context.temp_allocator)
+	if merr != nil do return "could not encode repos.json", false
+	_ = os.make_directory_all(home)
+	tmp := strings.concatenate({file, ".tmp"}, context.temp_allocator)
+	if os.write_entire_file(tmp, body) != nil || os.rename(tmp, file) != nil do return "could not write repos.json", false
+	return "", true
 }

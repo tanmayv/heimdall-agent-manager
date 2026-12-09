@@ -108,6 +108,12 @@ main :: proc() {
 		return
 	}
 
+	// Local machine: link your own clone of a repo for repo tasks.
+	if cmd[0] == "repo" && len(cmd) > 1 && cmd[1] == "link" {
+		ctl_repo_link_local(cmd[2:])
+		return
+	}
+
 	// Provider Groups (REQ-PG-6): one REST contract for user and agent tokens.
 	if cmd[0] == "provider-group" || cmd[0] == "provider-groups" {
 		ctl_provider_group_command(cmd[1:], os.args)

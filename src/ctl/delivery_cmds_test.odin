@@ -1,5 +1,7 @@
 package main
 
+import "core:os"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -26,4 +28,19 @@ test_ctl_repos_request_shapes :: proc(t: ^testing.T) {
 	testing.expect_value(t, chain.path[len(chain.path) - 1], "c1")
 	_, unknown := ctl_delivery_request("nope", {})
 	testing.expect(t, !unknown)
+}
+
+@(test)
+test_ctl_repo_link_write_merges_links :: proc(t: ^testing.T) {
+	parent, _ := os.temp_directory(context.temp_allocator)
+	home, err := os.make_directory_temp(parent, "ham-link-*", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return
+	defer os.remove_all(home)
+	_, ok1 := ctl_repo_link_write(home, "repo_a", "/src/a")
+	_, ok2 := ctl_repo_link_write(home, "repo_b", "/src/b")
+	testing.expect(t, ok1 && ok2)
+	data, _ := os.read_entire_file(strings.concatenate({home, "/repos.json"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, strings.contains(string(data), `"repo_a"`) && strings.contains(string(data), `"/src/b"`))
+	_, bad := ctl_repo_link_write(home, "../x", "/src/x")
+	testing.expect(t, !bad)
 }

@@ -729,6 +729,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		queue_integration_notices = taskv2.queue_work_integration_notices,
 		authorize_integration_link = taskv2.authorize_work_integration_link}
 	graph.bridge_handlers = http.Bridge_Handlers{
+		delivery_records = &graph.repos.delivery_records,
 		work_delivery = &graph.work_delivery,
 		telemetry = sqlite.telemetry_create_store(&graph.db),
 		grafana_url = http.telemetry_grafana_base_url(config.grafana_url),
@@ -1461,6 +1462,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/bridges/work-delivery/inventory", rawptr(&graph.bridge_handlers), http.work_delivery_inventory_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/register", rawptr(&graph.bridge_handlers), http.work_delivery_created_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/work-delivery/report", rawptr(&graph.bridge_handlers), http.work_delivery_report_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridges/delivery/worktree", rawptr(&graph.bridge_handlers), http.delivery_worktree_report_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/branch/register", rawptr(&graph.taskchain_handlers), http.work_delivery_register_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/tasks/*/owner-action", rawptr(&graph.taskchain_handlers), http.work_delivery_owner_action_handler)
 	http.router_add(&graph.router, "PUT", "/api/v1/tasks/*/delivery/integration", rawptr(&graph.taskchain_handlers), http.work_delivery_link_integration_handler)

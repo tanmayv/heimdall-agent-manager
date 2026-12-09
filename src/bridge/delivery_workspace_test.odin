@@ -1,0 +1,265 @@
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import "core:time"
+import jsonx "odin_test:lib/jsonx"
+import domain "odin_test:hub/domain"
+
+// Real Git against a bare "origin" reached through https://example.invalid/app
+// (an insteadOf alias in a private global config), so clone, fetch and push
+// behave as they would against a forge.
+
+DW_URL :: "https://example.invalid/app"
+
+DW :: struct {
+	t: ^testing.T,
+	root, git, origin, seed, home, gitconfig: string,
+}
+
+dw_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	d := (^DW)(user)
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, d.git)
+	append(&args, ..argv[1:])
+	in_file, input_dir, ok := wd_git_input(input)
+	if !ok do return "", -1
+	defer wd_git_input_close(in_file, input_dir)
+	env := bridge_app_env({fmt.tprintf("HOME=%s", d.root), "GIT_CONFIG_NOSYSTEM=1", fmt.tprintf("GIT_CONFIG_GLOBAL=%s", d.gitconfig),
+		"GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file", "LC_ALL=C"})
+	run := bridge_app_exec(args[:], {cwd = d.root, stdin = in_file, env = env, timeout = timeout, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
+	return run.output, run.exit_code if run.end == .Exited else -1
+}
+
+dw_g :: proc(d: ^DW) -> WD_Git { return {run = dw_run, user = d} }
+
+dw_cmd :: proc(d: ^DW, path: string, args: ..string) -> string {
+	out, code := wd_git_call(dw_g(d), path, args)
+	testing.expectf(d.t, code == 0, "git %v in %s returned %d: %s", args, path, code, out)
+	return strings.trim_space(out)
+}
+
+dw_write :: proc(d: ^DW, path, name, content: string) {
+	testing.expect(d.t, os.write_entire_file(fmt.tprintf("%s/%s", path, name), transmute([]byte)content) == nil)
+}
+
+dw_open :: proc(d: ^DW, t: ^testing.T) -> bool {
+	d.t = t
+	d.git = bridge_runtime_find_on_path("git")
+	if !testing.expect(t, d.git != "", "git is required") do return false
+	parent, _ := os.temp_directory(context.temp_allocator)
+	root, err := os.make_directory_temp(parent, "ham-dw-*", context.temp_allocator)
+	if !testing.expect(t, err == nil) do return false
+	d.root, d.origin, d.seed, d.home = root, fmt.tprintf("%s/origin.git", root), fmt.tprintf("%s/seed", root), fmt.tprintf("%s/home", root)
+	d.gitconfig = fmt.tprintf("%s/gitconfig", root)
+	cfg := fmt.tprintf("[user]\n\tname = DW\n\temail = dw@example.invalid\n[commit]\n\tgpgSign = false\n[core]\n\thooksPath = /dev/null\n[url \"file://%s\"]\n\tinsteadOf = %s\n", d.origin, DW_URL)
+	testing.expect(t, os.write_entire_file(d.gitconfig, transmute([]byte)cfg) == nil)
+	_ = dw_cmd(d, root, "init", "--bare", "-b", "main", d.origin)
+	_ = dw_cmd(d, root, "init", "-b", "main", d.seed)
+	dw_write(d, d.seed, "app.txt", "one\n")
+	_ = dw_cmd(d, d.seed, "add", "app.txt")
+	_ = dw_cmd(d, d.seed, "commit", "-m", "base")
+	_ = dw_cmd(d, d.seed, "remote", "add", "origin", DW_URL)
+	_ = dw_cmd(d, d.seed, "push", "origin", "main")
+	return true
+}
+
+dw_close :: proc(d: ^DW) {
+	if d.root != "" do _ = os.remove_all(d.root)
+	delete(d.git)
+}
+
+dw_spec :: proc() -> Delivery_Repo_Spec {
+	return {repo_id = "repo_abc123", name = "tanmayv/app", vcs = "git", remote_url = DW_URL, clone_url = DW_URL, dest = "main", branch = "heimdall/task_1"}
+}
+
+dw_no_report :: proc(_: domain.Delivery_Worktree_Report) -> bool { return true }
+
+@(test)
+test_delivery_paths_are_stable_and_safe :: proc(t: ^testing.T) {
+	testing.expect_value(t, delivery_slug("tanmayv/Heimdall Agent!", "repo_0123456789"), "heimdall-agent-456789")
+	testing.expect_value(t, delivery_slug("", "repo_x"), "repo-repo_x")
+	testing.expect_value(t, delivery_worktree_path("/h", dw_spec(), "task_1"), "/h/worktrees/app-abc123/task_1")
+	testing.expect(t, !delivery_id_ok("../x"))
+	testing.expect_value(t, delivery_parent("/a/b/c/"), "/a/b")
+}
+
+@(test)
+test_delivery_rewrite_fills_paths_only_for_repo_placements :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	body := `{"data":{"pack_version":"7","pack":{"task_id":"task_1","placement":{"bridge_id":"b","directory_path":"","repo":{"repo_id":"repo_abc123","name":"tanmayv/app","vcs":"git","remote_url":"` + DW_URL + `","clone_url":"` + DW_URL + `","dest":"main","branch":"heimdall/task_1"}}}}}`
+	out, changed := delivery_rewrite_lease_response(dw_g(&d), d.home, body)
+	if !testing.expect(t, changed) do return
+	data, _ := jsonx.extract_raw_object(out, "data", true, context.temp_allocator)
+	pack, _ := jsonx.extract_raw_object(data, "pack", true, context.temp_allocator)
+	place, _ := jsonx.extract_raw_object(pack, "placement", true, context.temp_allocator)
+	testing.expect_value(t, jsonx.extract_string(place, "workdir", "", true, context.temp_allocator), fmt.tprintf("%s/worktrees/app-abc123/task_1", d.home))
+	testing.expect_value(t, jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator), fmt.tprintf("%s/repos/repo_abc123.git", d.home))
+	testing.expect_value(t, jsonx.extract_string(place, "branch", "", true, context.temp_allocator), "heimdall/task_1")
+	testing.expect_value(t, jsonx.extract_string(data, "pack_version", "", true, context.temp_allocator), "7")
+	// Your own clone is used when its origin matches.
+	hinted, _ := strings.replace_all(body, `"directory_path":""`, fmt.tprintf(`"directory_path":"%s"`, d.seed), context.temp_allocator)
+	out2, _ := delivery_rewrite_lease_response(dw_g(&d), d.home, hinted)
+	testing.expect(t, strings.contains(out2, fmt.tprintf(`"directory_path":"%s"`, d.seed)))
+	// Chain-directory placements are left alone.
+	plain := `{"data":{"pack":{"task_id":"task_1","placement":{"workdir":"/r/.heimdall/worktrees/task_1"}}}}`
+	same, unchanged := delivery_rewrite_lease_response(dw_g(&d), d.home, plain)
+	testing.expect(t, !unchanged && same == plain)
+}
+
+@(test)
+test_delivery_links_only_accept_a_matching_clone :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	testing.expect(t, delivery_links_write(d.home, spec.repo_id, d.seed))
+	path, exists := delivery_resolve_clone(dw_g(&d), d.home, spec, "")
+	testing.expect(t, exists)
+	testing.expect_value(t, path, d.seed)
+	other := spec; other.remote_url = "https://example.invalid/other"
+	path, exists = delivery_resolve_clone(dw_g(&d), d.home, other, "")
+	testing.expect(t, !exists)
+	testing.expect_value(t, path, fmt.tprintf("%s/repos/repo_abc123.git", d.home))
+	// A local-only repo needs the link.
+	local := spec; local.remote_url, local.clone_url = "", ""
+	testing.expect(t, delivery_clone_matches(dw_g(&d), d.seed, local, true))
+	testing.expect(t, !delivery_clone_matches(dw_g(&d), d.seed, local, false))
+}
+
+@(test)
+test_delivery_new_machine_clones_and_creates_the_worktree :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	base, ok, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, ok, detail) do return
+	testing.expect_value(t, base, dw_cmd(&d, d.seed, "rev-parse", "main"))
+	testing.expect_value(t, dw_cmd(&d, workdir, "symbolic-ref", "--short", "HEAD"), "heimdall/task_1")
+	testing.expect_value(t, dw_cmd(&d, clone, "rev-parse", "--is-bare-repository"), "true")
+	testing.expect_value(t, dw_cmd(&d, workdir, "status", "--porcelain"), "")
+	gitdir := dw_cmd(&d, workdir, "rev-parse", "--absolute-git-dir")
+	marker, _ := os.read_entire_file(fmt.tprintf("%s/heimdall-task", gitdir), context.temp_allocator)
+	testing.expect_value(t, string(marker), "task_1")
+	// Repeating it keeps the worktree.
+	dw_write(&d, workdir, "work.txt", "kept\n")
+	_, again, _ := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	testing.expect(t, again)
+	testing.expect(t, os.exists(fmt.tprintf("%s/work.txt", workdir)))
+	// A local-only repo that is not linked explains the fix.
+	local := spec; local.repo_id, local.remote_url, local.clone_url = "repo_local", "", ""
+	_, lok, ldetail := delivery_ensure_worktree(dw_g(&d), d.home, local, "task_2", delivery_managed_clone_path(d.home, "repo_local"), delivery_worktree_path(d.home, local, "task_2"))
+	testing.expect(t, !lok)
+	testing.expect(t, strings.contains(ldetail, "ham-ctl repo link repo_local"))
+}
+
+@(test)
+test_delivery_ensure_reports_ready_with_base :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	place := fmt.tprintf(`{{"directory_path":"%s","workdir":"%s","repo":{{"repo_id":"%s","name":"%s","remote_url":"%s","clone_url":"%s","dest":"main","branch":"%s"}}}}`,
+		delivery_managed_clone_path(d.home, spec.repo_id), delivery_worktree_path(d.home, spec, "task_1"), spec.repo_id, spec.name, DW_URL, DW_URL, spec.branch)
+	Seen :: struct { states: [dynamic]string, base: string }
+	@(static) seen: Seen
+	seen = {states = make([dynamic]string, context.temp_allocator)}
+	record :: proc(r: domain.Delivery_Worktree_Report) -> bool {
+		append(&seen.states, strings.clone(r.state, context.temp_allocator))
+		if r.state == "ready" do seen.base = strings.clone(r.base_sha, context.temp_allocator)
+		return true
+	}
+	os.set_env("HEIMDALL_DELIVERY_HOME", d.home)
+	defer os.unset_env("HEIMDALL_DELIVERY_HOME")
+	testing.expect(t, delivery_ensure_with(dw_g(&d), place, "task_1", record))
+	testing.expect_value(t, len(seen.states), 2)
+	if len(seen.states) == 2 {
+		testing.expect_value(t, seen.states[0], "preparing")
+		testing.expect_value(t, seen.states[1], "ready")
+	}
+	testing.expect_value(t, seen.base, dw_cmd(&d, d.seed, "rev-parse", "main"))
+}
+
+dw_task_commit :: proc(d: ^DW, workdir, name, content: string) -> string {
+	dw_write(d, workdir, name, content)
+	_ = dw_cmd(d, workdir, "add", name)
+	_ = dw_cmd(d, workdir, "commit", "-m", name)
+	return dw_cmd(d, workdir, "rev-parse", "HEAD")
+}
+
+@(test)
+test_delivery_merge_pushes_and_cleans_up :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	_, ok, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, ok, detail) do return
+	head := dw_task_commit(&d, workdir, "feature.txt", "new\n")
+	dw_write(&d, workdir, "left.txt", "uncommitted\n")
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, r.ok && !r.conflict, r.detail) do return
+	testing.expect_value(t, r.mode, "fast-forward") // the uncommitted file became a commit on the task branch
+	testing.expect_value(t, dw_cmd(&d, d.origin, "rev-parse", "main"), r.head)
+	testing.expect(t, !os.exists(workdir))
+	testing.expect(t, !delivery_branch_exists(dw_g(&d), clone, spec.branch))
+	pins := dw_cmd(&d, clone, "for-each-ref", "--format=%(refname)", "refs/heimdall/tasks/task_1/")
+	testing.expect(t, pins != "")
+	_ = head
+}
+
+@(test)
+test_delivery_merge_conflict_changes_nothing :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	_, ok, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, ok, detail) do return
+	_ = dw_task_commit(&d, workdir, "app.txt", "task change\n")
+	// Someone else changed the same line on origin.
+	dw_write(&d, d.seed, "app.txt", "upstream change\n")
+	_ = dw_cmd(&d, d.seed, "commit", "-am", "upstream")
+	_ = dw_cmd(&d, d.seed, "push", "origin", "main")
+	before := dw_cmd(&d, d.origin, "rev-parse", "main")
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	testing.expect(t, r.conflict && !r.ok)
+	testing.expect_value(t, len(r.files), 1)
+	testing.expect_value(t, dw_cmd(&d, d.origin, "rev-parse", "main"), before)
+	testing.expect(t, os.exists(workdir))
+	testing.expect(t, delivery_branch_exists(dw_g(&d), clone, spec.branch))
+}
+
+@(test)
+test_delivery_merge_in_your_clone_only_fast_forwards_a_clean_checkout :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	testing.expect(t, delivery_links_write(d.home, spec.repo_id, d.seed))
+	clone, exists := delivery_resolve_clone(dw_g(&d), d.home, spec, "")
+	if !testing.expect(t, exists && clone == d.seed) do return
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	_, ok, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, ok, detail) do return
+	_ = dw_task_commit(&d, workdir, "feature.txt", "new\n")
+	// Your checkout of main has local changes: it is left alone, origin still gets the merge.
+	dw_write(&d, d.seed, "notes.txt", "mine\n")
+	before := dw_cmd(&d, d.seed, "rev-parse", "HEAD")
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, r.ok, r.detail) do return
+	testing.expect_value(t, dw_cmd(&d, d.origin, "rev-parse", "main"), r.head)
+	testing.expect_value(t, dw_cmd(&d, d.seed, "rev-parse", "HEAD"), before)
+	testing.expect(t, os.exists(fmt.tprintf("%s/notes.txt", d.seed)))
+}
