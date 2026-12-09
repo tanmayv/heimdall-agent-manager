@@ -7,6 +7,7 @@ import "core:testing"
 import "core:time"
 import jsonx "odin_test:lib/jsonx"
 import domain "odin_test:hub/domain"
+import libvcs "odin_test:lib/vcs"
 
 // Real Git against a bare "origin" reached through https://example.invalid/app
 // (an insteadOf alias in a private global config), so clone, fetch and push
@@ -262,4 +263,88 @@ test_delivery_merge_in_your_clone_only_fast_forwards_a_clean_checkout :: proc(t:
 	testing.expect_value(t, dw_cmd(&d, d.origin, "rev-parse", "main"), r.head)
 	testing.expect_value(t, dw_cmd(&d, d.seed, "rev-parse", "HEAD"), before)
 	testing.expect(t, os.exists(fmt.tprintf("%s/notes.txt", d.seed)))
+}
+
+@(private = "file", thread_local)
+dw_launch_reports: [dynamic]string
+
+// Finding 4: a launched worker's pack names its repo but no paths. The
+// launch path fills them, and the worktree step fills any it still lacks.
+@(test)
+test_delivery_launch_pack_gets_paths_and_a_worktree :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	repo_json := strings.concatenate({`"repo":{"repo_id":"repo_abc123","name":"tanmayv/app","vcs":"git","remote_url":"`, DW_URL, `","clone_url":"`, DW_URL, `","dest":"main","branch":"heimdall/task_1"}`}, context.temp_allocator)
+	pack := strings.concatenate({`{"task_id":"task_1","lease":{"lease_id":"l1","kind":"work","placement":{"bridge_id":"b","directory_id":"",`, repo_json, `}}}`}, context.temp_allocator)
+	filled := delivery_fill_pack(dw_g(&d), d.home, pack)
+	testing.expect(t, filled != pack)
+	want := delivery_worktree_path(d.home, dw_spec(), "task_1")
+	testing.expect(t, strings.contains(filled, want), filled)
+	testing.expect(t, strings.contains(filled, delivery_managed_clone_path(d.home, "repo_abc123")), filled)
+	// The unfilled placement still gets its worktree.
+	place := strings.concatenate({"{", repo_json, "}"}, context.temp_allocator)
+	dw_launch_reports = make([dynamic]string, context.temp_allocator)
+	os.set_env("HEIMDALL_DELIVERY_HOME", d.home)
+	defer os.unset_env("HEIMDALL_DELIVERY_HOME")
+	ok := delivery_ensure_with(dw_g(&d), place, "task_1", proc(r: domain.Delivery_Worktree_Report) -> bool {
+		append(&dw_launch_reports, r.state)
+		return true
+	})
+	testing.expect(t, ok)
+	testing.expect(t, os.is_dir(want))
+	testing.expect(t, len(dw_launch_reports) > 0 && dw_launch_reports[len(dw_launch_reports) - 1] == "ready", fmt.tprintf("%v", dw_launch_reports))
+	// A pack without a repo is left alone.
+	plain := `{"task_id":"task_2","placement":{"directory_path":"/x"}}`
+	testing.expect_value(t, delivery_fill_pack(dw_g(&d), d.home, plain), plain)
+}
+
+// Finding 1: a repo whose remote is a plain path on this machine.
+@(test)
+test_delivery_local_path_remote_works_end_to_end :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	spec.clone_url = d.origin // a bare path, no alias
+	spec.remote_url = libvcs.normalize_repo_url(d.origin)
+	testing.expect(t, strings.has_prefix(spec.remote_url, "file:///"), spec.remote_url)
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	_, made, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, made, detail) do return
+	testing.expect(t, delivery_has_origin(dw_g(&d), clone))
+	testing.expect_value(t, delivery_origin_identity(dw_g(&d), clone), spec.remote_url)
+	head := dw_task_commit(&d, workdir, "local.txt", "x\n")
+	q := Delivery_Query{repo_id = spec.repo_id, name = spec.name, remote_url = spec.remote_url, clone_url = d.origin, dest = "main", branch = spec.branch, task_id = "task_1", head = head}
+	_ = dw_cmd(&d, workdir, "push", "origin", "heimdall/task_1")
+	r: Delivery_Refresh
+	if dq_run(t, &d, "delivery_probe", "refresh", q, &r) do testing.expect_value(t, r.state, "pushed")
+	doc: Delivery_Doctor
+	if dq_run(t, &d, "delivery_probe", "doctor", q, &doc) {
+		for c in doc.checks do if c.name == "origin" do testing.expect(t, c.ok, c.detail)
+	}
+}
+
+@(test)
+test_delivery_repo_urls_accept_local_and_keep_paths_exact :: proc(t: ^testing.T) {
+	for example in ([][2]string{
+		{"/srv/git/origin.git", "file:///srv/git/origin.git"},
+		{"file:///srv/git/origin.git/", "file:///srv/git/origin.git"},
+		{"file://localhost/srv/git/origin", "file:///srv/git/origin"},
+		{"/srv/./git//origin", "file:///srv/git/origin"},
+		{"/srv/../etc", ""},
+		{"relative/path", ""},
+		{"localhost:/srv/git/origin.git", "ssh://localhost/srv/git/origin.git"},
+		{"localhost:/srv/git/origin", "ssh://localhost/srv/git/origin"},
+		{"git@GitHub.com:o/r.git", "ssh://github.com/o/r"},
+		{"git://localhost/origin.git", "git://localhost/origin"},
+		{"https://u:p@Example.com/o/r.git", "https://example.com/o/r"},
+	}) {
+		testing.expect_value(t, libvcs.normalize_repo_url(example[0]), example[1])
+	}
+	// The work-delivery scan still never reports local paths; host:/path no
+	// longer doubles its slash.
+	testing.expect_value(t, wd_normalize_remote("/srv/git/origin"), "")
+	testing.expect_value(t, wd_normalize_remote("localhost:/srv/git/origin.git"), "ssh://localhost/srv/git/origin")
 }

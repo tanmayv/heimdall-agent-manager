@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import libvcs "odin_test:lib/vcs"
 import "core:time"
 import cfg_lib "odin_test:lib/config"
 import jsonx "odin_test:lib/jsonx"
@@ -110,8 +111,28 @@ delivery_clone_matches :: proc(g: WD_Git, path: string, spec: Delivery_Repo_Spec
 	if path == "" || !os.is_dir(path) do return false
 	if _, located := wd_git_common_directory(g, path); !located do return false
 	if spec.remote_url == "" do return linked
-	origin, read := wd_read_origin(g, path)
-	return read && origin.url == spec.remote_url
+	return delivery_origin_identity(g, path) == spec.remote_url
+}
+
+// delivery_origin_url is the clone's origin URL as configured ("" when there
+// is none). Unlike the work-delivery scan it keeps local paths: a repo record
+// may live on this machine's disk.
+delivery_origin_url :: proc(g: WD_Git, clone: string) -> string {
+	out, code := wd_git_call(g, clone, {"config", "--get", "remote.origin.url"})
+	if code != 0 do return ""
+	return strings.trim_space(out)
+}
+
+// delivery_origin_identity: the origin as the hub keys repos
+// (vcs.normalize_repo_url). A relative local origin is resolved against the
+// clone, as Git does.
+delivery_origin_identity :: proc(g: WD_Git, clone: string) -> string {
+	raw := delivery_origin_url(g, clone)
+	if raw == "" do return ""
+	if strings.has_prefix(raw, "./") || strings.has_prefix(raw, "../") {
+		raw = strings.concatenate({clone, "/", raw}, context.temp_allocator)
+	}
+	return libvcs.normalize_repo_url(raw)
 }
 
 // delivery_resolve_clone picks the clone for spec: your linked clone, the
@@ -152,27 +173,64 @@ delivery_rewrite_lease_response :: proc(g: WD_Git, home, body: string) -> (strin
 	if perr != nil do return body, false
 	obj, is_obj := root.(json.Object)
 	if !is_obj do return body, false
-	// The pack sits at data.pack or pack; its placement at pack.placement or
-	// pack.lease.placement. Maps are copied by header: write every level back.
+	// The pack sits at data.pack or pack. Maps are copied by header: write
+	// every level back.
 	data, in_data := delivery_json_obj(obj, "data")
 	holder := data if in_data else obj
 	pack, has_pack := delivery_json_obj(holder, "pack")
-	if !has_pack do return body, false
+	if !has_pack || !delivery_fill_pack_object(g, home, &pack) do return body, false
+	holder["pack"] = pack
+	out_obj := obj
+	if in_data do obj["data"] = holder
+	else do out_obj = holder
+	out, oerr := json.marshal(json.Value(out_obj), allocator = context.temp_allocator)
+	if oerr != nil do return body, false
+	return string(out), true
+}
+
+// delivery_fill_pack fills a bare lease pack (the one a launch or wake
+// delivers) the same way, so the worktree step and TASK.md see real paths.
+// Packs without a repo placement come back unchanged.
+delivery_fill_pack :: proc(g: WD_Git, home, pack_json: string) -> string {
+	if !strings.contains(pack_json, `"repo"`) do return pack_json
+	root, perr := json.parse_string(pack_json, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if perr != nil do return pack_json
+	pack, is_obj := root.(json.Object)
+	if !is_obj || !delivery_fill_pack_object(g, home, &pack) do return pack_json
+	out, oerr := json.marshal(json.Value(pack), allocator = context.temp_allocator)
+	if oerr != nil do return pack_json
+	return string(out)
+}
+
+delivery_fill_pack_json :: proc(pack_json: string) -> string {
+	return delivery_fill_pack(WD_Git{run = wd_git_process}, delivery_home(), pack_json)
+}
+
+// delivery_fill_pack_object sets the repo placement's directory_path (the
+// clone), workdir (the task worktree), branch and destination_ref. The
+// placement sits at pack.placement or pack.lease.placement.
+delivery_fill_pack_object :: proc(g: WD_Git, home: string, pack: ^json.Object) -> bool {
 	task := ""
 	if t, ok := pack["task_id"].(json.String); ok do task = string(t)
-	place, in_pack := delivery_json_obj(pack, "placement")
+	place, in_pack := delivery_json_obj(pack^, "placement")
 	lease, in_lease := json.Object{}, false
 	if !in_pack {
-		lease, in_lease = delivery_json_obj(pack, "lease")
-		if !in_lease do return body, false
+		lease, in_lease = delivery_json_obj(pack^, "lease")
+		if !in_lease do return false
 		place, in_lease = delivery_json_obj(lease, "placement")
-		if !in_lease do return body, false
+		if !in_lease do return false
+		if task == "" {
+			if t, ok := lease["task_id"].(json.String); ok do task = string(t)
+		}
 	}
-	if _, has_repo := place["repo"]; !has_repo do return body, false
+	if _, has_repo := place["repo"]; !has_repo do return false
 	place_raw, merr := json.marshal(place, allocator = context.temp_allocator)
-	if merr != nil do return body, false
+	if merr != nil do return false
 	spec, ok := delivery_spec_from_placement(string(place_raw))
-	if !ok || !delivery_id_ok(task) do return body, false
+	if !ok || !delivery_id_ok(task) {
+		fmt.eprintfln("delivery: pack for task %q has an unusable repo placement", task)
+		return false
+	}
 	hint := ""
 	if h, hok := place["directory_path"].(json.String); hok do hint = string(h)
 	clone, _ := delivery_resolve_clone(g, home, spec, hint)
@@ -186,13 +244,7 @@ delivery_rewrite_lease_response :: proc(g: WD_Git, home, body: string) -> (strin
 		lease["placement"] = place
 		pack["lease"] = lease
 	}
-	holder["pack"] = pack
-	if in_data do obj["data"] = holder
-	else_obj := obj
-	if !in_data do else_obj = holder
-	out, oerr := json.marshal(json.Value(else_obj), allocator = context.temp_allocator)
-	if oerr != nil do return body, false
-	return string(out), true
+	return true
 }
 
 delivery_json_obj :: proc(o: json.Object, key: string) -> (json.Object, bool) {
@@ -234,8 +286,7 @@ delivery_default_dest :: proc(g: WD_Git, clone: string) -> string {
 
 // delivery_has_origin: the clone has an origin remote configured.
 delivery_has_origin :: proc(g: WD_Git, clone: string) -> bool {
-	origin, read := wd_read_origin(g, clone)
-	return read && origin.url != ""
+	return delivery_origin_url(g, clone) != ""
 }
 
 // delivery_fetch_dest brings origin's destination branch up to date and
@@ -321,10 +372,19 @@ delivery_ensure_from_placement :: proc(place, task: string, report: Delivery_Rep
 
 delivery_ensure_with :: proc(g: WD_Git, place, task: string, report: Delivery_Report_Proc) -> bool {
 	spec, ok := delivery_spec_from_placement(place)
-	if !ok || !delivery_id_ok(task) do return false
+	if !ok || !delivery_id_ok(task) {
+		fmt.eprintfln("delivery: task %q worktree failed: the repo placement has no repo id or branch", task)
+		return false
+	}
 	workdir := jsonx.extract_string(place, "workdir", "", true, context.temp_allocator)
 	clone := jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator)
-	if workdir == "" || clone == "" do return false
+	if workdir == "" || clone == "" {
+		// A pack that skipped delivery_fill_pack: fill the paths here.
+		home := delivery_home()
+		resolved, _ := delivery_resolve_clone(g, home, spec, clone)
+		if clone == "" do clone = resolved
+		if workdir == "" do workdir = delivery_worktree_path(home, spec, task)
+	}
 	if bridge_taskv2_is_checkout_root(workdir) do return true
 	home := delivery_home()
 	if !os.is_dir(clone) do _ = report({task_id = task, state = "preparing", path = workdir, branch = spec.branch, detail = "cloning repo"})
@@ -505,4 +565,11 @@ delivery_merge_command :: proc(conn: ^ws.Connection, command_id, text: string) -
 	bridge_runtime_cache_command(command_id, out)
 	_ = bridge_hub_send(conn, out)
 	return true
+}
+
+// delivery_scratch_path is the work folder for a task with no repo and no
+// project folder: ~/.heimdall/scratch/<task>. Nothing there is tracked.
+delivery_scratch_path :: proc(home, task_id: string) -> string {
+	if home == "" || !delivery_id_ok(task_id) do return ""
+	return strings.concatenate({home, "/scratch/", task_id}, context.temp_allocator)
 }

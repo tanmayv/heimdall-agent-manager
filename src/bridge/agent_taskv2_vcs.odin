@@ -551,6 +551,10 @@ BRIDGE_TASK_MD_DESCRIPTION_MIN_HEAD :: 2_000
 Bridge_Task_Md_Doc :: struct {
 	task_id, title, kind_label, lease_id, phase:                                  string,
 	bridge_id, directory_id, provider, model, why, workdir, branch:               string,
+	// What the Workdir is: "" (per-task checkout of the chain directory),
+	// "repo" (repo task: merges into repo_dest of repo_name), "folder" (the
+	// chain directory itself) or "scratch" (no repo and no folder).
+	workdir_kind, repo_name, repo_dest:                                           string,
 	merge_conflict, gate_feedback:                                                string,
 	attempt_no, max_attempts, review_rounds:                                      int,
 	goal, review_focus:                                                           string,
@@ -598,7 +602,17 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		fmt.sbprintf(&b, "- **Placement**: bridge=`%s` directory=`%s` provider=`%s` model=`%s`\n", d.bridge_id, d.directory_id, d.provider, d.model)
 	}
 	if d.workdir != "" {
-		fmt.sbprintf(&b, "- **Workdir**: `%s` on branch `%s`. `cd` there and do all work and commits in it; it is your own checkout, merged into the directory when the task is done.\n", d.workdir, d.branch)
+		switch d.workdir_kind {
+		case "repo":
+			fmt.sbprintf(&b, "- **Workdir**: `%s` on branch `%s`. `cd` there and do all work and commits in it; it is your own checkout of %s, merged into `%s` when the task is done.\n",
+				d.workdir, d.branch, d.repo_name if d.repo_name != "" else "the task's repo", d.repo_dest if d.repo_dest != "" else "the repo's default branch")
+		case "folder":
+			fmt.sbprintf(&b, "- **Workdir**: `%s`. `cd` there and do the work in it; it is the project folder itself (no per-task checkout, nothing is merged).\n", d.workdir)
+		case "scratch":
+			fmt.sbprintf(&b, "- **Workdir**: `%s`. `cd` there and do the work in it. It is a scratch folder: this task has no repo and its project has no folder, so nothing here is tracked or merged. To track delivery, set a repo: `ham-ctl repos assign --task-id %s --repo-id <id>`.\n", d.workdir, d.task_id)
+		case:
+			fmt.sbprintf(&b, "- **Workdir**: `%s` on branch `%s`. `cd` there and do all work and commits in it; it is your own checkout, merged into the directory when the task is done.\n", d.workdir, d.branch)
+		}
 	}
 	// gate_feedback carries ready-made sections (answered block, gate rejection).
 	if d.gate_feedback != "" do strings.write_string(&b, d.gate_feedback)
@@ -765,6 +779,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 	model := jsonx.extract_string(placement_obj, "model", "", true, context.temp_allocator)
 	workdir := jsonx.extract_string(placement_obj, "workdir", "", true, context.temp_allocator)
 	branch := jsonx.extract_string(placement_obj, "branch", "", true, context.temp_allocator)
+	workdir_kind, repo_name, repo_dest := bridge_taskv2_workdir_kind(placement_obj, task_id, &workdir)
 	merge_conflict := ""
 	if mc, has_mc := jsonx.extract_raw_object(pack_json, "merge_conflict", true, context.temp_allocator); has_mc {
 		detail := jsonx.extract_string(mc, "detail", "", true, context.temp_allocator)
@@ -1004,6 +1019,7 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 		phase = phase,
 		bridge_id = bridge_id, directory_id = directory_id, provider = provider, model = model,
 		why = why, workdir = workdir, branch = branch, merge_conflict = merge_conflict, gate_feedback = gate_feedback,
+		workdir_kind = workdir_kind, repo_name = repo_name, repo_dest = repo_dest,
 		attempt_no = attempt_no, max_attempts = max_attempts, review_rounds = review_rounds,
 		goal = goal, review_focus = review_focus, acceptance = acceptance[:],
 		description = description, goal_fenced = goal_fenced, description_fenced = description_fenced,
@@ -1303,6 +1319,25 @@ bridge_taskv2_ensure_task_worktree :: proc(repo, workdir, branch: string, destin
 	return ok
 }
 
+// bridge_taskv2_workdir_kind names what the placement's Workdir is, and gives
+// a task with neither a repo nor a folder its scratch folder (see
+// delivery_scratch_path). Pure apart from reading HEIMDALL_DELIVERY_HOME.
+bridge_taskv2_workdir_kind :: proc(place, task_id: string, workdir: ^string) -> (kind, repo_name, repo_dest: string) {
+	if repo, is_repo := jsonx.extract_raw_object(place, "repo", true, context.temp_allocator); is_repo {
+		return "repo", jsonx.extract_string(repo, "name", "", true, context.temp_allocator), jsonx.extract_string(repo, "dest", "", true, context.temp_allocator)
+	}
+	if workdir^ != "" do return "", "", ""
+	if folder := jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator); folder != "" {
+		workdir^ = folder
+		return "folder", "", ""
+	}
+	if scratch := delivery_scratch_path(delivery_home(), task_id); scratch != "" {
+		workdir^ = scratch
+		return "scratch", "", ""
+	}
+	return "", "", ""
+}
+
 // bridge_taskv2_ensure_pack_worktree creates the checkout a lease pack names
 // (placement.workdir/branch in placement.directory_path). No-op for packs
 // without a workdir.
@@ -1320,6 +1355,13 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	repo := jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator)
 	workdir := jsonx.extract_string(place, "workdir", "", true, context.temp_allocator)
 	branch := jsonx.extract_string(place, "branch", "", true, context.temp_allocator)
+	if workdir == "" && repo == "" {
+		// No repo and no folder: the scratch folder TASK.md names.
+		if scratch := delivery_scratch_path(delivery_home(), jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)); scratch != "" {
+			_ = bridge_make_directory_all(scratch)
+		}
+		return true
+	}
 	if workdir == "" do return true
 	if repo == "" || branch == "" do return false
 	destination := jsonx.extract_string(place, "destination_ref", "", true, context.temp_allocator)

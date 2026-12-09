@@ -543,9 +543,11 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	if !exists do return delivery_json(Delivery_Doctor{checks = checks[:]}), ""
 	has_origin := delivery_has_origin(g, clone)
 	if q.remote_url != "" {
-		origin, _ := wd_read_origin(g, clone)
-		add(&checks, "origin", has_origin, origin.url if has_origin else "the clone has no origin remote",
-			fmt.tprintf("git -C %s remote add origin %s", clone, q.clone_url if q.clone_url != "" else q.remote_url))
+		matches := delivery_origin_identity(g, clone) == q.remote_url
+		detail := "the clone has no origin remote"
+		if has_origin do detail = delivery_origin_url(g, clone) if matches else fmt.tprintf("origin is %s, not this repo (%s)", delivery_origin_url(g, clone), q.remote_url)
+		add(&checks, "origin", has_origin && matches, detail,
+			fmt.tprintf("git -C %s remote %s origin %s", clone, "set-url" if has_origin else "add", q.clone_url if q.clone_url != "" else q.remote_url))
 	}
 	reachable := false
 	if has_origin {
