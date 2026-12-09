@@ -319,6 +319,16 @@ wd_note_detail_retry :: proc(d: ^WD_Directory, retry_at: i64) {
 	if retry_at!=0 && (d.detail_retry_at==0 || retry_at<d.detail_retry_at) do d.detail_retry_at=retry_at
 }
 
+// wd_directory_git_path is where Git runs for a directory. A linked worktree
+// that was removed (typically after its task finished) leaves the shared
+// clone behind: its refs, objects and pins still answer every delivery
+// question, so the scan continues there instead of going silent.
+wd_directory_git_path :: proc(d: ^WD_Directory) -> (string,string) {
+	path, provider := wd_git_working_path(d.path,d.kind)
+	if provider!="jj" && d.common!="" && !os.exists(path) && os.is_dir(d.common) do return d.common,provider
+	return path,provider
+}
+
 wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origin: WD_Origin, utc_ms: i64 = 0) {
 	f := d.fetch
 	use_remote := d.origin_verified && f!=nil
@@ -329,7 +339,8 @@ wd_read_directory_state :: proc(e: ^WD_Engine, d: ^WD_Directory, now: i64, origi
 	// of where the work integrates. Use the verified remote default, if any.
 	path_scope := strings.has_prefix(d.id,domain.WORK_PATH_SCOPE_PREFIX)
 	configured := "" if path_scope else d.destination
-	repo, ok := wd_read_repo(e.git,d.path,configured,d.kind,d.identity,d.common,origin,use_remote,branch,sha,observed,allow_head_fallback=!path_scope)
+	git_path, _ := wd_directory_git_path(d)
+	repo, ok := wd_read_repo(e.git,git_path,configured,d.kind,d.identity,d.common,origin,use_remote,branch,sha,observed,allow_head_fallback=!path_scope)
 	witnessed := ok && use_remote && repo.remote_sha!=""
 	observe := ok && (origin.url=="" || repo.identity.provider!="git" || witnessed)
 	if !witnessed && d.tip.sha!="" {
@@ -470,7 +481,7 @@ wd_wants_report :: proc(d: ^WD_Directory, now: i64) -> bool {
 }
 
 wd_refresh_source :: proc(e: ^WD_Engine, d: ^WD_Directory, now, utc_ms: i64) -> (WD_Origin,bool) {
-	path, provider := wd_git_working_path(d.path,d.kind)
+	path, provider := wd_directory_git_path(d)
 	common, located := wd_git_common_directory(e.git,path)
 	origin, read := wd_read_origin(e.git,path)
 	if !located || !read do return {},false
@@ -527,7 +538,7 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 	// fetch can then include every linked directory's inventory in one batch.
 	for _, d in e.dirs {
 		if d.fetch!=nil || now<d.source_retry_after do continue
-		path, _ := wd_git_working_path(d.path,d.kind)
+		path, _ := wd_directory_git_path(d)
 		if common, ok := wd_git_common_directory(e.git,path); ok do wd_bind_fetch(e,d,common)
 	}
 	for _, d in e.dirs {
@@ -563,7 +574,7 @@ wd_engine_tick :: proc(e: ^WD_Engine, now, utc_ms: i64) {
 		if scan && (e.details!=nil || will_report) {
 			// Don't publish newly read refs if the clone or its source
 			// moved during scanning.
-			path, _ := wd_git_working_path(d.path,d.kind)
+			path, _ := wd_directory_git_path(d)
 			after, checked := wd_read_origin(e.git,path)
 			common, located := wd_git_common_directory(e.git,path)
 			if !checked || !located || after.source!=origin.source || common!=d.common {
