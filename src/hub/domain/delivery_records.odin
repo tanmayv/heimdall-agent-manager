@@ -92,4 +92,40 @@ Delivery_Worktree_Report :: struct {
 	branch:   string `json:"branch"`,
 	base_sha: string `json:"base_sha"`,
 	detail:   string `json:"detail"`,
+	// The clone the worktree was made from, for machine_repos (information only).
+	clone_path: string `json:"clone_path"`,
+	clone_kind: string `json:"clone_kind"`, // managed | linked
+}
+
+// Delivery_Refresh_Facts is what the task's machine sees now (delivery_probe
+// refresh); the hub folds it into the task's row.
+Delivery_Refresh_Facts :: struct {
+	task_id:       string `json:"task_id"`,
+	state:         string `json:"state"`,
+	head:          string `json:"head"`,
+	base:          string `json:"base"`,
+	dest_tip:      string `json:"dest_tip"`,
+	commits:       i64 `json:"commits"`,
+	files:         i64 `json:"files"`,
+	adds:          i64 `json:"adds"`,
+	dels:          i64 `json:"dels"`,
+	dirty:         bool `json:"dirty"`,
+	worktree:      string `json:"worktree"`, // ready | missing | none
+	worktree_path: string `json:"worktree_path"`,
+	landed_sha:    string `json:"landed_sha"`,
+	landed_via:    string `json:"landed_via"`, // ancestry | patch
+	pushed:        bool `json:"pushed"`,
+	note:          string `json:"note"`,
+	clone_path:    string `json:"clone_path"`,
+	clone_kind:    string `json:"clone_kind"`,
+}
+
+// Machine_Repo: a machine reported holding a clone of the repo. Information
+// for choosing where to run work; never used for decisions.
+Machine_Repo :: struct {
+	bridge_id: string `json:"bridge_id"`,
+	repo_id:   string `json:"repo_id"`,
+	path:      string `json:"path"`,
+	kind:      string `json:"kind"`,
+	seen_at:   i64 `json:"seen_at"`,
 }

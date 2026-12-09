@@ -144,6 +144,7 @@ bridge_command_registry_covers_every_reader_command :: proc(t: ^testing.T) {
 		"notify_agent_message", "notify_task_nudge", "notify_title_nudge", "task_status_changed_notify", "capture_agent_pane", "get_agent_pane",
 		"provider_discover", "shell_stream_attach", "bridge_update",
 		"session_projects", "fs_list_dir", "fs_stat", "fs_make_dir", "fs_read_file", "agent_run_dir_list", "agent_run_dir_read", "fs_create_file", "fs_write_file", "fs_batch_write", "fs_move", "fs_delete", "fs_find_files", "fs_grep",
+		"delivery_query", "delivery_probe",
 		"vcs_capabilities", "vcs_status", "vcs_delivery_details", "vcs_files", "vcs_diff", "vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull", "vcs_log", "vcs_commit_diff", "vcs_workspaces",
 		"shell_pty_input", "shell_pty_resize", "shell_stream_detach", "shell_start", "shell_kill", "shell_signal", "shell_restart", "shell_set_port", "shell_list", "shell_logs", "shell_capture", "shell_get_pane",
 	}
@@ -332,6 +333,7 @@ HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES := []string{
 	"agent_run_dir_list", "agent_run_dir_read",
 	// vcs
 	"vcs_capabilities", "vcs_status", "vcs_delivery_details", "vcs_files", "vcs_diff", "vcs_log", "vcs_commit_diff", "vcs_workspaces",
+	"delivery_query", "delivery_probe",
 	"vcs_stage", "vcs_unstage", "vcs_revert", "vcs_save_file", "vcs_commit", "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull",
 }
 

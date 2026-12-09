@@ -334,7 +334,8 @@ delivery_ensure_with :: proc(g: WD_Git, place, task: string, report: Delivery_Re
 		fmt.eprintfln("delivery: task %s worktree failed: %s", task, detail)
 		return false
 	}
-	_ = report({task_id = task, state = "ready", path = workdir, branch = spec.branch, base_sha = base})
+	_ = report({task_id = task, state = "ready", path = workdir, branch = spec.branch, base_sha = base,
+		clone_path = clone, clone_kind = delivery_clone_kind(home, spec.repo_id, clone)})
 	return true
 }
 

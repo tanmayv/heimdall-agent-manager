@@ -204,6 +204,10 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		return .Read_Only, ""
 	case "vcs_capabilities", "vcs_status", "vcs_files", "vcs_diff", "vcs_log", "vcs_commit_diff", "vcs_workspaces", "vcs_show_file":
 		return .Read_Only, READ_ONLY_GIT
+	case "delivery_query", "delivery_probe":
+		// Reads by SHA, fetches into the repo's own remote-tracking refs, and a push
+		// --dry-run; the Hub names a repo id, never a path or a program.
+		return .Read_Only, READ_ONLY_GIT
 	}
 	return .Unknown, ""
 }

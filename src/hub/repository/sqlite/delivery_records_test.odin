@@ -287,3 +287,69 @@ test_dr_new_task_inherits_repo_on_insert_only :: proc(t: ^testing.T) {
 	_, bobs, _ := f.dr.task_repo(f.dr.ctx, "bob", "task_z2")
 	testing.expect(t, !bobs)
 }
+
+@(test)
+test_dr_refresh_folds_what_the_machine_sees :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	// A refresh before anything else creates the row.
+	chain, err := f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="not_pushed", head=DR_HEAD_A, base=DR_BASE,
+		commits=2, files=3, adds=10, dels=1, worktree="ready", worktree_path="/w/task_1", clone_path="/h/repos/app.git", clone_kind="managed"}, 10)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, chain, "chain_a")
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.state == "not_pushed" && row.commits_n == 2 && row.source == "refresh" && row.worktree == "ready" && row.bridge_id == "bridge_a")
+	// Landed outside Heimdall.
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="landed", head=DR_HEAD_A, commits=2, landed_sha=DR_HEAD_A, landed_via="patch"}, 20)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.state == "landed" && row.landed_via == "patch" && row.landed_at == 20 && row.worktree == "none")
+	// A later view of the same head never un-lands it; a landed_at stays.
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="pushed", head=DR_HEAD_A, commits=2}, 30)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "landed")
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="landed", head=DR_HEAD_A, commits=2, landed_sha=DR_HEAD_A, landed_via="ancestry"}, 40)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.landed_at == 20 && row.landed_via == "patch")
+	// New work (a new head) is not landed any more.
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="not_pushed", head=DR_HEAD_B, commits=3}, 50)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.state == "not_pushed" && row.head_sha == DR_HEAD_B && row.commits_n == 3)
+	// A conflict note survives refreshes until the work lands.
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "conflict", "", "conflict: app.txt", 60).code == .None)
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="pushed", head=DR_HEAD_B, commits=3}, 70)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.state == "attention" && row.note == "conflict: app.txt")
+	// Unknown states and other owners are refused.
+	_, bad := f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="attention"}, 80)
+	testing.expect(t, bad.code != .None)
+	_, other_owner := f.dr.record_refresh(f.dr.ctx, "bob", "bridge_z", {task_id="task_1", state="pushed"}, 80)
+	testing.expect_value(t, other_owner.code, domain.Error_Code.Not_Found)
+	// The clone was recorded for the machine (information only).
+	machines, _ := f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	testing.expect(t, len(machines) == 1 && machines[0].bridge_id == "bridge_a" && machines[0].path == "/h/repos/app.git" && machines[0].kind == "managed")
+	none, _ := f.dr.list_machine_repos(f.dr.ctx, "bob", "")
+	testing.expect_value(t, len(none), 0)
+}
+
+@(test)
+test_dr_worktree_report_records_the_machine_clone :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	_, err := f.dr.record_worktree(f.dr.ctx, "alice", "bridge_b", {task_id="task_1", state="ready", path="/w", branch="heimdall/task_1", base_sha=DR_BASE, clone_path="/home/me/app", clone_kind="linked"}, 5)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect(t, f.dr.record_machine_repo(f.dr.ctx, "alice", "bridge_c", repo.repo_id, "/h/repos/app.git", "managed", 9).code == .None)
+	machines, _ := f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	if testing.expect_value(t, len(machines), 2) {
+		testing.expect(t, machines[0].bridge_id == "bridge_c" && machines[1].kind == "linked" && machines[1].path == "/home/me/app")
+	}
+	// A repo the owner does not have records nothing.
+	testing.expect(t, f.dr.record_machine_repo(f.dr.ctx, "bob", "bridge_z", repo.repo_id, "/x", "managed", 9).code == .None)
+	theirs, _ := f.dr.list_machine_repos(f.dr.ctx, "bob", "")
+	testing.expect_value(t, len(theirs), 0)
+}

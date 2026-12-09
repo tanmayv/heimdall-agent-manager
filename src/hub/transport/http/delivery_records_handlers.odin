@@ -6,6 +6,8 @@ import "core:time"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import auth_service "odin_test:hub/service/auth"
+import bridge_service "odin_test:hub/service/bridge"
+import project_service "odin_test:hub/service/project"
 import events "odin_test:hub/service/events"
 import libvcs "odin_test:lib/vcs"
 
@@ -20,6 +22,9 @@ Delivery_Records_Handlers :: struct {
 	auth: ^auth_service.Auth_Service,
 	repo: ^iface.Delivery_Records_Repository,
 	event_bus: ^events.User_Event_Bus,
+	// Delivery details (checkpoint 5) ask the task's machine.
+	bridges: ^bridge_service.Bridge_Service,
+	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
 }
 
 Repo_Create_Request :: struct {

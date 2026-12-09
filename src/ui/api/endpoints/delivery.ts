@@ -6,6 +6,12 @@
 //   GET /api/v1/repos                 -> Repo[]
 //   PUT /api/v1/tasks/{id}/repo       -> { task_id, repo_id, dest_ref }
 //
+// Details come from the task's machine on demand (checkpoint 5):
+//   GET  /api/v1/delivery/tasks/{id}/commits | files | diff?path= | branches | doctor
+//   POST /api/v1/delivery/tasks/{id}/refresh   -> TaskDeliveryView (also publishes delivery_changed)
+//   GET  /api/v1/delivery/chains/{id}/commits
+//   GET  /api/v1/repos/{id}/machines
+//
 // Every write publishes task/delivery_changed; wsInvalidation refetches the
 // task's view and its chain's rows (tags Delivery row:<task>, rows:<chain>).
 
@@ -69,7 +75,36 @@ export type Repo = {
   project_ids: string[];
 };
 
+export type DeliveryCommit = {
+  sha: string;
+  parents: string[];
+  author: string;
+  email: string;
+  at: number; // unix seconds
+  subject: string;
+  files: number;
+  adds: number;
+  dels: number;
+};
+export type DeliveryCommits = { base: string; head: string; commits: DeliveryCommit[]; truncated: boolean };
+export type DeliveryFile = { path: string; adds: number; dels: number; binary: boolean };
+export type DeliveryFiles = { base: string; head: string; files: DeliveryFile[] };
+export type DeliveryPatch = { path: string; base: string; head: string; patch: string; truncated: boolean };
+export type DeliveryBranches = { branches: Array<{ name: string; at: number }>; default_branch: string; source: 'clone' | 'remote'; note: string };
+export type DeliveryCheck = { name: string; ok: boolean; detail: string; fix: string };
+export type DeliveryDoctor = { bridge_id: string; report: { checks: DeliveryCheck[]; ok: boolean } };
+export type ChainTaskCommits = { task_id: string; state: DeliveryState; repo_id: string; dest: string; commits: DeliveryCommit[] | null; error: string };
+export type MachineRepo = { bridge_id: string; repo_id: string; path: string; kind: 'managed' | 'linked'; seen_at: number };
+
 const enc = encodeURIComponent;
+
+function asError(error: any) {
+  return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
+}
+
+// Details are keyed by the head they describe, so a new submit is a new cache
+// entry; the tag still lets delivery_changed drop stale lists.
+const detailTag = (taskId: string) => ({ type: 'Delivery' as const, id: `details:${taskId}` });
 
 export const deliveryApi = heimdallApi.injectEndpoints({
   endpoints: (build) => ({
@@ -107,6 +142,63 @@ export const deliveryApi = heimdallApi.injectEndpoints({
       },
       providesTags: [{ type: 'Delivery' as const, id: 'repos' }],
     }),
+    getTaskDeliveryCommits: build.query<DeliveryCommits, { taskId: string; head: string }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/commits`) }; } catch (error) { return asError(error); }
+      },
+      providesTags: (_r, _e, { taskId }) => [detailTag(taskId)],
+    }),
+    getTaskDeliveryFiles: build.query<DeliveryFiles, { taskId: string; head: string }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/files`) }; } catch (error) { return asError(error); }
+      },
+      providesTags: (_r, _e, { taskId }) => [detailTag(taskId)],
+    }),
+    getTaskDeliveryDiff: build.query<DeliveryPatch, { taskId: string; head: string; path: string }>({
+      queryFn: async ({ taskId, path }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/diff?path=${enc(path)}`) }; } catch (error) { return asError(error); }
+      },
+      keepUnusedDataFor: 120,
+    }),
+    getTaskDeliveryBranches: build.query<DeliveryBranches, { taskId: string }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/branches`) }; } catch (error) { return asError(error); }
+      },
+      keepUnusedDataFor: 300,
+    }),
+    getTaskDeliveryDoctor: build.query<DeliveryDoctor, { taskId: string; nonce: number }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/doctor`) }; } catch (error) { return asError(error); }
+      },
+      keepUnusedDataFor: 0,
+    }),
+    getChainDeliveryCommits: build.query<ChainTaskCommits[], { chainId: string }>({
+      queryFn: async ({ chainId }) => {
+        try {
+          const data = await cookieJsonFetch(`/delivery/chains/${enc(chainId)}/commits`);
+          return { data: Array.isArray(data) ? (data as ChainTaskCommits[]) : [] };
+        } catch (error) { return asError(error); }
+      },
+      providesTags: (_r, _e, { chainId }) => [{ type: 'Delivery' as const, id: `rows:${chainId}` }],
+    }),
+    listRepoMachines: build.query<MachineRepo[], { repoId: string }>({
+      queryFn: async ({ repoId }) => {
+        try {
+          const data = await cookieJsonFetch(`/repos/${enc(repoId)}/machines`);
+          return { data: Array.isArray(data) ? (data as MachineRepo[]) : [] };
+        } catch (error) { return asError(error); }
+      },
+    }),
+    refreshTaskDelivery: build.mutation<TaskDeliveryView, { taskId: string; chainId?: string }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieMutation(`/delivery/tasks/${enc(taskId)}/refresh`, 'POST', {}) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { taskId, chainId }) => [
+        { type: 'Delivery' as const, id: `row:${taskId}` },
+        detailTag(taskId),
+        ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }] : []),
+      ],
+    }),
     setTaskRepo: build.mutation<unknown, { taskId: string; chainId?: string; repoId: string; destRef?: string }>({
       queryFn: async ({ taskId, repoId, destRef = '' }) => {
         try {
@@ -128,4 +220,12 @@ export const {
   useGetChainDeliveryRowsQuery,
   useListReposQuery,
   useSetTaskRepoMutation,
+  useGetTaskDeliveryCommitsQuery,
+  useGetTaskDeliveryFilesQuery,
+  useGetTaskDeliveryDiffQuery,
+  useGetTaskDeliveryBranchesQuery,
+  useGetTaskDeliveryDoctorQuery,
+  useGetChainDeliveryCommitsQuery,
+  useListRepoMachinesQuery,
+  useRefreshTaskDeliveryMutation,
 } = deliveryApi;

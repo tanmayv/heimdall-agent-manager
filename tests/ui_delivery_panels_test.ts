@@ -30,7 +30,7 @@ async function harness(run: (h: any) => Promise<void>) {
       requests.push(path);
       if (init?.method && init.method !== 'GET') {
         writes.push({ path, method: init.method, body: JSON.parse(String(init.body || '{}')) });
-        return Response.json({ data: { ok: true } });
+        return Response.json({ data: responses.get(`${init.method} ${path}`) ?? { ok: true } });
       }
       return Response.json({ data: responses.get(path) ?? null }, { status: responses.has(path) ? 200 : 404 });
     },
@@ -173,5 +173,109 @@ test('a chain without repo tasks shows no delivery row', async () => {
     responses.set('/api/v1/delivery/chains/c2', { chain_id: 'c2', counts: [], tasks: [] });
     await render(React.createElement(panels.ChainDeliverySection, { chainId: 'c2' }));
     assert.equal(byDebug('chain-side-panel-delivery-toggle'), null);
+  });
+});
+
+const HEAD = 'a'.repeat(40);
+function commit(sha: string, subject: string, adds = 3, dels = 1) {
+  return { sha, parents: ['p'.repeat(40)], author: 'Ada', email: 'ada@x', at: 1_700_000_000, subject, files: 1, adds, dels };
+}
+
+test('a submitted task lists its commits and files, and a file opens its diff', async () => {
+  await harness(async ({ panels, render, click, container, byDebug, responses, requests }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    responses.set('/api/v1/delivery/tasks/t1/commits', { base: 'b', head: HEAD, truncated: false, commits: [commit('c'.repeat(40), 'Add parser'), commit('d'.repeat(40), 'Wire it up')] });
+    responses.set('/api/v1/delivery/tasks/t1/files', { base: 'b', head: HEAD, files: [{ path: 'src/a.ts', adds: 4, dels: 1, binary: false }, { path: 'logo.png', adds: 0, dels: 0, binary: true }] });
+    responses.set('/api/v1/delivery/tasks/t1/diff?path=src%2Fa.ts', { path: 'src/a.ts', base: 'b', head: HEAD, truncated: false, patch: '@@ -1 +1 @@\n-old\n+new\n' });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    assert.ok(!requests.some((p: string) => p.endsWith('/commits')), 'details load only when opened');
+    await click(byDebug('ticket-delivery-commits-toggle'));
+    assert.match(byDebug('ticket-delivery-commits')?.textContent || '', /Add parser.*Wire it up/s);
+    assert.ok(byDebug(`ticket-delivery-commit-${'c'.repeat(12)}`));
+    await click(byDebug('ticket-delivery-files-toggle'));
+    assert.match(byDebug('ticket-delivery-files')?.textContent || '', /src\/a\.ts.*binary/s);
+    await click(byDebug('ticket-delivery-file-src/a.ts'));
+    const diff = byDebug('ticket-delivery-diff');
+    assert.ok(diff);
+    const lines = [...diff!.children].map((el: any) => [el.textContent, el.className.includes('text-success') ? 'add' : el.className.includes('text-danger') ? 'del' : 'other']);
+    assert.deepEqual(lines.slice(0, 3), [['@@ -1 +1 @@', 'other'], ['-old', 'del'], ['+new', 'add']]);
+    assert.equal((byDebug('ticket-delivery-file-logo.png') as HTMLButtonElement).disabled, true);
+  });
+});
+
+test('a machine that cannot answer says why, in place', async () => {
+  await harness(async ({ panels, render, click, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    await click(byDebug('ticket-delivery-commits-toggle'));
+    assert.ok(byDebug('ticket-delivery-commits-error'));
+  });
+});
+
+test('refresh re-checks on the machine and shows the new state', async () => {
+  await harness(async ({ panels, render, click, byDebug, responses, writes }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    const landed = { repo, row: row({ state: 'landed', landed_sha: HEAD, landed_via: 'patch', source: 'refresh' }) };
+    responses.set('POST /api/v1/delivery/tasks/t1/refresh', landed);
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    responses.set('/api/v1/delivery/tasks/t1', landed);
+    await click(byDebug('ticket-delivery-refresh'));
+    assert.deepEqual(writes.map((w: any) => [w.method, w.path]), [['POST', '/api/v1/delivery/tasks/t1/refresh']]);
+    assert.equal(byDebug('ticket-delivery-state')?.textContent, 'Landed');
+  });
+});
+
+test('check lists problems first, each with its fix', async () => {
+  await harness(async ({ panels, render, click, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    responses.set('/api/v1/delivery/tasks/t1/doctor', { bridge_id: 'brg_laptop', report: { ok: false, checks: [
+      { name: 'clone', ok: true, detail: '/h/repos/repo_a.git', fix: '' },
+      { name: 'pushed', ok: false, detail: 'the commits exist only on this machine', fix: 'git -C /h push origin abc:refs/heads/heimdall/t1' },
+    ] } });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    await click(byDebug('ticket-delivery-check'));
+    const doctor = byDebug('ticket-delivery-doctor');
+    assert.ok(doctor);
+    const names = [...doctor!.querySelectorAll('[data-debug-id^="ticket-delivery-check-"]')].map((el: Element) => el.getAttribute('data-debug-id'));
+    assert.deepEqual(names, ['ticket-delivery-check-pushed', 'ticket-delivery-check-clone']);
+    assert.match(doctor!.textContent || '', /git -C \/h push origin/);
+    await click(byDebug('ticket-delivery-doctor-close'));
+    assert.equal(byDebug('ticket-delivery-doctor'), null);
+  });
+});
+
+test('the destination is picked from the repo branches, or typed', async () => {
+  await harness(async ({ panels, render, click, container, byDebug, responses, writes }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row({ commits: 0, files: 0, head_sha: '' }) });
+    responses.set('/api/v1/repos', [{ repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: '', clone_url: '', default_branch: 'main', project_ids: [] }]);
+    responses.set('/api/v1/delivery/tasks/t1/branches', { default_branch: 'main', source: 'clone', note: '', branches: [{ name: 'main', at: 2 }, { name: 'release', at: 1 }] });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    await click(byDebug('ticket-delivery-change'));
+    await click(byDebug('ticket-delivery-dest-select'));
+    const option = [...container.ownerDocument.querySelectorAll('[role="option"]')].find((el: Element) => el.textContent === 'release');
+    await click(option || null);
+    await click(byDebug('ticket-delivery-repo-save'));
+    assert.deepEqual(writes.map((w: any) => [w.path, w.body.repo_id, w.body.dest_ref]), [['/api/v1/tasks/t1/repo', 'repo_a', 'release']]);
+    // Typing is always possible (a branch that does not exist yet).
+    await click(byDebug('ticket-delivery-change'));
+    await click(byDebug('ticket-delivery-dest-type'));
+    assert.ok(byDebug('ticket-delivery-dest-input'));
+  });
+});
+
+test('the chain popover lists every commit, task by task', async () => {
+  await harness(async ({ panels, render, click, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/chains/c1', { chain_id: 'c1', counts: [], tasks: [row({ task_id: 't1' }), row({ task_id: 't2', head_sha: '' })] });
+    responses.set('/api/v1/repos', []);
+    responses.set('/api/v1/delivery/chains/c1/commits', [
+      { task_id: 't1', state: 'pushed', repo_id: 'repo_a', dest: 'main', error: '', commits: [commit('e'.repeat(40), 'First'), commit('f'.repeat(40), 'Second')] },
+      { task_id: 't2', state: 'working', repo_id: 'repo_a', dest: 'main', error: 'nothing submitted yet', commits: null },
+    ]);
+    await render(React.createElement(panels.ChainDeliverySection, { chainId: 'c1', taskLabel: (id: string) => `Ticket ${id}` }));
+    await click(byDebug('chain-side-panel-delivery-toggle'));
+    await click(byDebug('chain-side-panel-delivery-commits-toggle'));
+    const list = byDebug('chain-side-panel-delivery-commits');
+    assert.match(list?.textContent || '', /2 commits across 2 tasks/);
+    assert.match(list?.textContent || '', /Ticket t1.*First.*Second.*Ticket t2.*nothing submitted yet/s);
   });
 });

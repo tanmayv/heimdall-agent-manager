@@ -61,6 +61,8 @@ ctl_agent_mode :: proc(cmd: []string, args: []string) {
 	case "task-chain", "task-chains", "chain", "chains": ctl_v2_task_chain(endpoint, token, rest, args); return
 	case "task", "tasks": ctl_v2_task(endpoint, token, rest, args); return
 	case "lease":         ctl_v2_lease(endpoint, token, rest, args); return
+	case "repos":         ctl_agent_repos(endpoint, token, rest, args); return
+	case "delivery":      ctl_agent_delivery(endpoint, token, rest, args); return
 	case "review":        ctl_v2_review(endpoint, token, rest, args); return
 	case "verify":        ctl_v2_verify(endpoint, token, rest, args); return
 	case "workflow", "workflows": ctl_v2_workflow(endpoint, token, rest, args); return
@@ -2133,6 +2135,7 @@ print_agent_help :: proc(cmd: []string) {
 		return
 	case "task", "tasks": print_help_task(); return
 	case "lease": print_help_lease(); return
+	case "repos", "delivery": print_help_delivery(); return
 	case "review": print_help_review(); return
 	case "verify": print_help_verify(); return
 	case "workflow", "workflows": print_help_workflow(); return
@@ -2184,6 +2187,8 @@ print_help_overview :: proc() {
 	fmt.println("  app         Apps and scripts (list, show, start, stop, restart, run, logs, versions, rollback)")
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
 	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, withdraw, handoff, block")
+	fmt.println("  repos       A task's repo and destination: list, assign, machines")
+	fmt.println("  delivery    What reached the destination: task, chain, commits, files, diff, refresh, doctor")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")
 	fmt.println("  review      Post a review verdict on the task you were woken to review (post)")
 	fmt.println("  context     One-shot snapshot of this instance (chain, task, unread)")
@@ -2876,4 +2881,23 @@ ctl_task_branch_register_request :: proc(task_id, directory_id, branch, base_sha
 ctl_task_integration_link_request :: proc(original_task_id, integrate_task_id: string) -> Ctl_Request {
 	body := Ctl_Task_Integration_Link_Body{integrate_task_id = integrate_task_id}
 	return {method = .PUT, path = ctl_api("tasks", original_task_id, "delivery", "integration"), body = httpc.json_body(body)}
+}
+
+print_help_delivery :: proc() {
+	fmt.println(`ham-ctl repos | ham-ctl delivery
+Repo tasks: which repo and destination a task delivers to, and what reached it.
+  ham-ctl repos list [--project-id <id>]
+  ham-ctl repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
+  ham-ctl repos machines --repo-id <id>        machines that hold a clone (to choose where to work)
+  ham-ctl delivery task --task-id <id>         state, counts, worktree, destination
+  ham-ctl delivery chain --chain-id <id>
+  ham-ctl delivery commits (--task-id <id> | --chain-id <id>)
+  ham-ctl delivery files --task-id <id>
+  ham-ctl delivery diff --task-id <id> --path <file>
+  ham-ctl delivery branches --task-id <id>     destination choices
+  ham-ctl delivery refresh --task-id <id>      re-check now (detects work landed outside Heimdall)
+  ham-ctl delivery doctor --task-id <id>       what blocks delivery, with the command that fixes it
+  ham-ctl repo link <repo-id> <folder>         use your own clone on this machine
+Example:
+  ham-ctl delivery doctor --task-id task_123`)
 }

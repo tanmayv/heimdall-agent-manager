@@ -19,4 +19,10 @@ Delivery_Records_Repository :: struct {
 	record_worktree: proc(ctx: rawptr, owner, bridge_id: string, report: domain.Delivery_Worktree_Report, at: i64) -> (chain_id: string, err: domain.Domain_Error),
 	// Merge outcome from the hub's own merge: landed, or attention with a note.
 	record_merge:   proc(ctx: rawptr, owner, task_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error,
+	// What the task's machine sees now. Never moves a landed row back for the
+	// same head, and keeps an attention note until the work lands.
+	record_refresh: proc(ctx: rawptr, owner, bridge_id: string, facts: domain.Delivery_Refresh_Facts, at: i64) -> (chain_id: string, err: domain.Domain_Error),
+	// A machine reported holding a clone of the repo (information only).
+	record_machine_repo: proc(ctx: rawptr, owner, bridge_id, repo_id, path, kind: string, at: i64) -> domain.Domain_Error,
+	list_machine_repos:  proc(ctx: rawptr, owner, repo_id: string) -> ([]domain.Machine_Repo, domain.Domain_Error),
 }
