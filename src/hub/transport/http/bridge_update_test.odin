@@ -996,3 +996,38 @@ test_bridge_embedding_command_for_methods :: proc(t: ^testing.T) {
 	_, bad_ok := bridge_embedding_command_for("PUT", `{"tier":"huge"}`)
 	testing.expect(t, !bad_ok)
 }
+
+
+// The delivery details relay (delivery_details_handlers.odin) waits for the
+// bridge's "<type>_result" reply; the hub must route those frames to the
+// pending command rather than refuse them as unknown_frame_type.
+@(test)
+test_delivery_result_frames_are_not_refused :: proc(t: ^testing.T) {
+	f := setup_update_test_fixture(t, "delivery-result-frames")
+	defer teardown_update_test_fixture(f)
+	_, generation, live := project_service.bridge_runtime_registry_accept_live(&f.registry, f.bridge_id, false, "", f.owner_user_id)
+	if !testing.expect(t, live) do return
+	defer project_service.bridge_runtime_registry_destroy(&f.registry)
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if listen_err != nil do testing.fail_now(t, "loopback listen")
+	defer net.close(listener)
+	bound, _ := net.bound_endpoint(listener)
+	peer, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = bound.port})
+	if dial_err != nil do testing.fail_now(t, "loopback dial")
+	defer net.close(peer)
+	hub, _, accept_err := net.accept_tcp(listener)
+	if accept_err != nil do testing.fail_now(t, "loopback accept")
+	defer net.close(hub)
+	project_service.bridge_runtime_registry_set_command_socket(&f.registry, f.bridge_id, hub, generation)
+	for frame_type in ([]string{"delivery_query_result", "delivery_probe_result"}) {
+		chunks: [dynamic]Bridge_Chunk_Reassembly
+		frame := fmt.aprintf(`{{"type":"%s","command_id":"cmd_dq_unmatched","ok":true,"data":{{}}}}`, frame_type)
+		_ = bridge_ws_process_frame(&f.bh, f.bridge_id, generation, hub, &chunks, frame)
+		bridge_chunk_reassemblies_free(&chunks)
+	}
+	reader: ws.Frame_Reader
+	defer ws.reader_destroy(&reader)
+	_, refusal, got := ws.read_frame(peer, &reader, 300 * time.Millisecond)
+	if got do defer delete(refusal)
+	testing.expectf(t, !got, "hub refused a delivery result frame: %s", refusal)
+}
