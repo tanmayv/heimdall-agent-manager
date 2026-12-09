@@ -423,10 +423,12 @@ test_app_gateway_relay_headers :: proc(t: ^testing.T) {
 	testing.expect(t, strings.has_prefix(string(piped_bytes), "GET /x ") && !strings.contains(string(piped_bytes), "/y"))
 
 	// The port is the stored one.
-	for want in ([]string{"GET /data?port=9999 HTTP/1.1\r\n", "Host: 127.0.0.1:4001\r\n", "Cookie: own=kept\r\n", "Authorization: Bearer app-own\r\n", strings.concatenate({"X-Forwarded-Host: ", g.host, "\r\n"})}) {
+	// An app host is its own browser origin: its vault device signature is the app's (app_gateway_forward_context).
+	device_sig := "X-Heimdall-Device-Sig: sig\r\n"
+	for want in ([]string{"GET /data?port=9999 HTTP/1.1\r\n", "Host: 127.0.0.1:4001\r\n", "Cookie: own=kept\r\n", "Authorization: Bearer app-own\r\n", device_sig, strings.concatenate({"X-Forwarded-Host: ", g.host, "\r\n"})}) {
 		testing.expectf(t, strings.contains(upstream, want), "missing %q in %s", want, upstream)
 	}
-	lower = strings.to_lower(upstream)
+	lower, _ = strings.replace_all(strings.to_lower(upstream), strings.to_lower(device_sig), "")
 	for never in ([]string{"heimdall", "authentik", "root", "9.9.9.9", "evil", "hit_x"}) do testing.expectf(t, !strings.contains(lower, never), "%s in %s", never, upstream)
 }
 
