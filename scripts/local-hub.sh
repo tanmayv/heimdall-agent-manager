@@ -29,7 +29,11 @@
 #                      runs behave like the free plan for the default user)
 #   --code CODE        (approve-device) pairing code the hub UI shows a new browser
 #
-# Accounts: the dev proxy signs in as --user, which stays on the free plan.
+#   --plan PLAN        billing plan of the --user account (default: free; local-dev.sh
+#                      passes hobbyist, whose terminal input and shells are enabled).
+#                      Applied on every start, so it can be changed later.
+#
+# Accounts: the dev proxy signs in as --user, on --plan (free by default).
 # Seeding also creates the dev proxy user "paid" on the hobbyist plan (set in
 # hub.db by local-runtime/plans.mjs), with its own sample data and seed approver.
 # Switch accounts in the browser with /_dev/login?user=paid (or the /_dev/ page).
@@ -64,7 +68,7 @@ CMD="${1:-help}"; [ $# -gt 0 ] && shift
 # tanmay, reviewer, paid); any other login name failed seeding with "unknown dev
 # user". Default to $USER when the roster has it, else to the proxy's default user.
 case "${USER:-}" in tanmay|reviewer) DEFAULT_DEV_USER="$USER" ;; *) DEFAULT_DEV_USER=tanmay ;; esac
-NAME=default HUB_PORT="" PROXY_PORT="" UI_PORT="" OIDC_PORT="" PUBLIC_ORIGIN="" DEV_USER="$DEFAULT_DEV_USER"
+NAME=default HUB_PORT="" PROXY_PORT="" UI_PORT="" OIDC_PORT="" PUBLIC_ORIGIN="" DEV_USER="$DEFAULT_DEV_USER" DEV_PLAN=free
 BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" UI=1 SEED=1 PLAN_LIMITS=true CODE=""
 # Seeded paid accounts as user:plan; each must be in the dev proxy's default roster.
 SEED_PLANS="paid:hobbyist"
@@ -72,6 +76,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
     --hub-port) HUB_PORT="$2"; shift 2 ;;
+    --plan) DEV_PLAN="$2"; shift 2 ;;
     --proxy-port) PROXY_PORT="$2"; shift 2 ;;
     --ui-port) UI_PORT="$2"; shift 2 ;;
     --oidc-port) OIDC_PORT="$2"; shift 2 ;;
@@ -237,6 +242,9 @@ start() {
     # The hub is still usable without a seed approver; bridges are then approved in the UI.
     init_approver "$DEV_USER"
     seed_accounts
+    # Seeding made a request as the dev user, so its billing account exists.
+    node "$LR_HELPERS/plans.mjs" --db "$DIR/hub.db" --user "$DEV_USER" --plan "$DEV_PLAN" \
+      | sed "s/^/[$LR_TAG] /" || { stop_all; lr_die "setting the $DEV_PLAN plan for $DEV_USER failed"; }
   fi
 
   if [ "$UI" = 1 ]; then
