@@ -81,7 +81,7 @@ test_preview_client_addr_strips_transport_port :: proc(t: ^testing.T) {
 
 @(private = "file")
 preview_signed_headers := [?]contracts.HTTP_Header{
-	{"X-Heimdall-Device-Id", "dev_1"}, {"X-Heimdall-Device-Ts", "1700000000000"},
+	{"X-Heimdall-Device-Sig-Version", "2"}, {"X-Heimdall-Device-Id", "dev_1"}, {"X-Heimdall-Device-Ts", "1700000000000"},
 	{"X-Heimdall-Device-Nonce", "nonce_1"}, {"X-Heimdall-Device-Sig", "sig_1"},
 	{"Cookie", "app=1; authentik_proxy_x=hub-session"}, {"X-Authentik-Username", "admin"},
 	{"Authorization", "Bearer hlut_hub_token"},
@@ -93,6 +93,7 @@ test_preview_request_builder_dedicated_origin_forwards_device_signature :: proc(
 	request := _preview_build_http_request("POST", "/api/v1/vault/devices/register", "", preview_signed_headers[:], "{}", 3000, ctx)
 	defer delete(request)
 	expected_headers := []string{
+		"X-Heimdall-Device-Sig-Version: 2\r\n",
 		"X-Heimdall-Device-Id: dev_1\r\n", "X-Heimdall-Device-Ts: 1700000000000\r\n",
 		"X-Heimdall-Device-Nonce: nonce_1\r\n", "X-Heimdall-Device-Sig: sig_1\r\n",
 		// The signed path is the upstream path: the prefix is stripped, not re-signed.
@@ -106,6 +107,25 @@ test_preview_request_builder_dedicated_origin_forwards_device_signature :: proc(
 	}
 	forbidden_headers := []string{"authentik_proxy_x", "X-Authentik-", "hub-session"}
 	for forbidden in forbidden_headers {
+		testing.expect(t, !strings.contains(request, forbidden), forbidden)
+	}
+}
+
+@(test)
+test_app_gateway_forwards_device_signature_to_the_app :: proc(t: ^testing.T) {
+	ctx := app_gateway_forward_context("w6ynbhqy-app.example", "203.0.113.7", "https://web.example/", false)
+	testing.expect(t, ctx.forward_device_signature && ctx.forward_cookies && !ctx.strip_bearer_authorization)
+	request := _preview_build_http_request("GET", "/api/v1/vault/devices/self", "", preview_signed_headers[:], "", 3000, ctx)
+	defer delete(request)
+	expected_headers := []string{
+		"X-Heimdall-Device-Sig-Version: 2\r\n", "X-Heimdall-Device-Id: dev_1\r\n",
+		"X-Heimdall-Device-Ts: 1700000000000\r\n", "X-Heimdall-Device-Nonce: nonce_1\r\n",
+		"X-Heimdall-Device-Sig: sig_1\r\n", "Cookie: app=1\r\n",
+	}
+	for expected in expected_headers {
+		testing.expect(t, strings.contains(request, expected), expected)
+	}
+	for forbidden in ([]string{"authentik_proxy_x", "X-Authentik-", "hub-session"}) {
 		testing.expect(t, !strings.contains(request, forbidden), forbidden)
 	}
 }

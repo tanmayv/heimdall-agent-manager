@@ -1167,10 +1167,10 @@ Preview_Forward_Context :: struct {
 	add_referrer_policy: bool,
 	frame_ancestors: string, // app hosts only; see _preview_filter_response_head
 	link_visitor: bool, // app hosts only: opened with a secret link
-	// Forward the vault request signature (X-Heimdall-Device-{Id,Ts,Nonce,Sig}) so a
-	// Heimdall hub running as the previewed app can verify its own UI's signed calls.
-	// Set only for the dedicated preview origin, whose browser storage (and so device
-	// keys) is separate from the Hub UI's.
+	// Forward the vault request signature (X-Heimdall-Device-{Sig-Version,Id,Ts,Nonce,Sig})
+	// so a Heimdall hub running as the previewed app can verify its own UI's signed calls.
+	// Set only for dedicated origins (the preview origin and app hosts), whose browser
+	// storage (and so device keys) is separate from the Hub UI's.
 	forward_device_signature: bool,
 	// Drop "Authorization: Bearer ..." because on the Hub origin require_auth may have
 	// authenticated the caller with exactly that hub token. The dedicated origin
@@ -1288,7 +1288,7 @@ _preview_build_http_request :: proc(method, fwd_path, query: string, headers: []
 		// token require_auth just accepted, so it never leaves the Hub there.
 		case "authorization":
 			pass = !(forward.strip_bearer_authorization && preview_authorization_is_bearer(hdr.value))
-		case "x-heimdall-device-id", "x-heimdall-device-ts", "x-heimdall-device-nonce", "x-heimdall-device-sig":
+		case "x-heimdall-device-sig-version", "x-heimdall-device-id", "x-heimdall-device-ts", "x-heimdall-device-nonce", "x-heimdall-device-sig":
 			pass = forward.forward_device_signature
 		// Never forward hub credentials or identity assertions into an untrusted preview.
 		case "cookie":

@@ -65,13 +65,22 @@ app_gateway_handler :: proc(g: ^App_Gateway, req: Request, client: net.TCP_Socke
 	stay := App_Stream{g, req.headers, label, viewer.token, domain.User_ID(viewer.auth.user_id), target}
 	tunnel_relay(g.tunnels, req, client, viewer.auth, Tunnel_Target{
 		session_id = target.session_id, bridge_id = string(target.bridge_id), server_port = target.port,
-		forward = {
-			host = header_value(req.headers, "Host"), proto = "https", client_addr = client_addr,
-			forward_cookies = true, add_referrer_policy = true, link_visitor = visitor,
-			frame_ancestors = strings.concatenate({"'self' ", strings.trim_right(g.tunnels.ui_origin, "/")}, context.temp_allocator),
-		},
+		forward = app_gateway_forward_context(header_value(req.headers, "Host"), client_addr, g.tunnels.ui_origin, visitor),
 		may_stay = app_stream_may_stay, may_stay_ctx = &stay, recheck = g.recheck if g.recheck > 0 else APP_STREAM_RECHECK,
 	})
+}
+
+// app_gateway_forward_context: what an app host passes on to the app. An app host is its own
+// browser origin, like the dedicated preview origin, so its cookies are the app's and the
+// device signature it sends was made with keys of that origin: a Heimdall hub running as
+// the app (scripts/local-dev-app.sh) verifies its own UI's signed vault calls with them.
+app_gateway_forward_context :: proc(host, client_addr, ui_origin: string, visitor: bool) -> Preview_Forward_Context {
+	return Preview_Forward_Context{
+		host = host, proto = "https", client_addr = client_addr,
+		forward_cookies = true, add_referrer_policy = true, link_visitor = visitor,
+		forward_device_signature = true,
+		frame_ancestors = strings.concatenate({"'self' ", strings.trim_right(ui_origin, "/")}, context.temp_allocator),
+	}
 }
 
 // app_request_clean refuses what could carry a header past the relay's list of allowed ones: a method that
