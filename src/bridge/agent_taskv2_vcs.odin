@@ -308,6 +308,7 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 		if strings.trim_space(base)=="" {
 			base=taskv2_checkpoint_base(repo,branch)
 			if base=="" && clone_path!="" && wd_sha(reg_base) do base=reg_base
+			if base=="" do base=delivery_worktree_base(WD_Git{run=wd_git_process},repo)
 		}
 		files := bridge_taskv2_git_files_json(repo,base)
 		defer delete(files)
@@ -326,6 +327,7 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 			if (placed != "" && checkpoint_path == placed) || clone_path != "" {
 				recorded := taskv2_checkpoint_base(repo,branch)
 				if recorded == "" && clone_path != "" do recorded = reg_base
+				if recorded == "" do recorded = delivery_worktree_base(WD_Git{run=wd_git_process},repo)
 				evidence := bridge_taskv2_submitted_commits(WD_Git{run=wd_git_exact_process},repo,recorded,head)
 				if body, err := json.marshal(evidence,allocator=context.temp_allocator); err == nil do submitted = string(body)
 				pushed = bridge_taskv2_head_pushed(WD_Git{run=wd_git_process},repo,head)
