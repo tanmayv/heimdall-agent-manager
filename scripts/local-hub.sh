@@ -235,7 +235,11 @@ start() {
   if [ "$UI" = 1 ]; then
     ensure_node_modules || { stop_all; lr_die "npm ci failed"; }
     lr_log "starting browser UI on $ui_origin"
-    lr_spawn "$DIR" ui "$DIR/logs/ui.log" env \
+    # A seeded hub pairs the browser that opens this UI automatically with its seed
+    # approver (scripts/lib/dev-auto-pair.mjs), so no approve-device step is needed.
+    local auto_pair=()
+    [ -s "$APPROVER_KEY" ] && auto_pair=("VITE_HEIMDALL_LOCAL_AUTO_PAIR=1" "HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR=$DIR")
+    lr_spawn "$DIR" ui "$DIR/logs/ui.log" env ${auto_pair[@]+"${auto_pair[@]}"} \
       "HEIMDALL_DEV_PROXY_URL=http://127.0.0.1:$PROXY_PORT" "HEIMDALL_HUB_API_URL=http://127.0.0.1:$HUB_PORT" \
       "$LR_ROOT/node_modules/.bin/vite" "$LR_ROOT" --host 127.0.0.1 --port "$UI_PORT" --strictPort
     lr_wait_http "$ui_origin/" 60 || { tail -20 "$DIR/logs/ui.log" >&2 || true; stop_all; lr_die "UI did not come up"; }

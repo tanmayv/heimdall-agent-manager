@@ -24,6 +24,7 @@ import { spawn, execSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPreviewOriginGate } from './lib/preview-origin.mjs';
+import { AUTO_PAIR_PATH, createDevAutoPairHandler } from './lib/dev-auto-pair.mjs';
 
 function argValue(name, fallback = '') {
   const idx = process.argv.indexOf(name);
@@ -306,12 +307,20 @@ function stripPrefix(urlPath) {
 }
 
 startVite(sessionId);
+const autoPair = createDevAutoPairHandler();
 
 // Start the reverse proxy server on PORT
 const server = http.createServer((req, res) => {
   const handler = () => {
     let targetPath = req.url || '/';
     const cleanPath = stripPrefix(targetPath);
+
+    // DEV ONLY: browser auto-pair with the local hub's seed approver, when enabled
+    // (HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR; scripts/lib/dev-auto-pair.mjs).
+    if (autoPair && cleanPath === AUTO_PAIR_PATH) {
+      autoPair(req, res);
+      return;
+    }
 
     // Forward API and dev-auth routes directly to the local ham-dev-proxy
     if (cleanPath.startsWith('/api/v1/') || cleanPath.startsWith('/_dev/')) {

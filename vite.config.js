@@ -4,6 +4,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
+import { createDevAutoPairHandler } from './scripts/lib/dev-auto-pair.mjs';
 
 // `app_version` for analytics (src/ui/analytics): VITE_APP_VERSION wins, else package.json.
 const APP_VERSION = process.env.VITE_APP_VERSION
@@ -41,6 +42,19 @@ function assetBytes(name, pkg) {
   }
   return bytes;
 }
+// DEV ONLY: POST /_dev/auto-pair, when scripts/local-hub.sh starts this server with
+// HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR (scripts/lib/dev-auto-pair.mjs).
+function localDevAutoPair() {
+  return {
+    name: 'local-dev-auto-pair',
+    apply: 'serve',
+    configureServer(server) {
+      const handler = createDevAutoPairHandler({ log: (line) => server.config.logger.info(line) });
+      if (handler) server.middlewares.use(handler);
+    },
+  };
+}
+
 function localVoiceAssets() {
   return {
     name: 'local-voice-assets',
@@ -62,13 +76,16 @@ function localVoiceAssets() {
 }
 
 export default defineConfig({
-  plugins: [react(), localVoiceAssets()],
+  plugins: [react(), localVoiceAssets(), localDevAutoPair()],
   base: './',
   // Discovered only when the speaker worker starts. Prebundle it in dev so
   // Vite doesn't reload the settings page during the first enrollment.
   optimizeDeps: { include: ['onnxruntime-web/wasm'] },
   define: {
     'import.meta.env.VITE_APP_VERSION': JSON.stringify(APP_VERSION),
+    // DEV ONLY (src/ui/services/localAutoPair.ts): false in every normal build, so
+    // the auto-pair code path is dropped from the bundle.
+    __HEIMDALL_LOCAL_AUTO_PAIR__: JSON.stringify(process.env.VITE_HEIMDALL_LOCAL_AUTO_PAIR === '1'),
   },
   resolve: {
     alias: [

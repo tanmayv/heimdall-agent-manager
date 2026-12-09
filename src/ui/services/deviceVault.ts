@@ -12,6 +12,7 @@
 // approver's pair_mac. The code never leaves this device and is wiped once paired.
 
 import { consumeAddAccountIntent } from '../utils/clientPersistence';
+import { localAutoPair } from './localAutoPair';
 import * as vaultApi from '../api/endpoints/vaultDevices';
 import { ApiError } from '../api/cookieFetch';
 import {
@@ -74,6 +75,11 @@ export interface DeviceVaultDeps {
   pollIntervalMs: number;
   /** Default label for this browser (signed into its approval; editable by the approver). */
   label: (identity: DeviceIdentity) => string;
+  /**
+   * DEV ONLY (localAutoPair.ts): hands a fresh pairing code to the local dev server
+   * for approval by the local hub's seed approver. null in every production build.
+   */
+  autoPair: ((code: string) => Promise<void>) | null;
 }
 
 interface Ctx {
@@ -107,6 +113,7 @@ function defaultDeps(): DeviceVaultDeps {
     bridges: null,
     pollIntervalMs: 4000,
     label: defaultBrowserLabel,
+    autoPair: localAutoPair,
   };
 }
 
@@ -654,6 +661,9 @@ async function register(c: Ctx, dir: VaultDirectory): Promise<void> {
   const reset = resetFrom(dir);
   c.dispatch(deviceVaultStatusChanged({ status: reset ? 'reset-scheduled' : 'pending-approval', reset, userCode: code, codeExpiresAt: new Date(pending.expiresAt).toISOString() }));
   startPolling();
+  // Local dev only: the polling above picks up the approval like any other.
+  const autoPair = d().autoPair;
+  if (autoPair && !reset) void autoPair(code).catch(() => {});
 }
 
 /**
@@ -693,7 +703,10 @@ export async function restartPairing(): Promise<void> {
  */
 async function refuseUnacknowledgedAccount(c: Ctx, stale: () => boolean = () => ctx !== c): Promise<boolean> {
   if (stale()) return true; // a stopped refresh must not consume the intent meant for the next user
-  if (consumeAddAccountIntent()) {
+  // A local dev UI with auto-pair (localAutoPair.ts) signs a throwaway local account
+  // into a browser that usually already trusts a real one: accept it as a separate
+  // account here instead of stopping at the warning. Keys and pins stay per account.
+  if (consumeAddAccountIntent() || d().autoPair) {
     await acknowledgeOtherAccount(d().kv, c.userId);
     return false;
   }

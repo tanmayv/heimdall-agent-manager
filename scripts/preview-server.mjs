@@ -39,6 +39,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPreviewOriginGate } from './lib/preview-origin.mjs';
+import { AUTO_PAIR_PATH, createDevAutoPairHandler } from './lib/dev-auto-pair.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PORT = Number(process.env.HEIMDALL_PREVIEW_PORT || 45180);
@@ -202,10 +203,19 @@ function serveFile(res, filePath, status = 200) {
   });
 }
 
+const autoPair = createDevAutoPairHandler();
+
 const server = http.createServer((req, res) => {
   logRequest(req, res);
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const pathname = decodeURIComponent(url.pathname);
+
+  // DEV ONLY: browser auto-pair with the local hub's seed approver, when enabled
+  // (HEIMDALL_LOCAL_AUTO_PAIR_HUB_DIR; scripts/lib/dev-auto-pair.mjs).
+  if (autoPair && pathname === AUTO_PAIR_PATH) {
+    autoPair(req, res);
+    return;
+  }
 
   if (pathname.startsWith('/api/v1') || pathname.startsWith('/_dev/')) {
     proxyApi(req, res);
