@@ -108,7 +108,7 @@ test_agent_vault_seal_open_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, res == .Ok && plain == "chat reply", sealed)
 	testing.expect(t, !strings.contains(sealed, "chat reply"))
 
-	opened := bridge_agent_vault_rpc("r2", "vault.open", strings.concatenate({`{"token":"`, string(token), `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
+	opened := bridge_agent_vault_rpc("r2", "vault.open", strings.concatenate({`{"sealed":"`, string(token), `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
 	defer delete(opened)
 	got, _ := oracle_test_data(t, opened)["data_b64"].(json.String)
 	testing.expect_value(t, string(got), data_b64)
@@ -118,7 +118,7 @@ test_agent_vault_seal_open_round_trip :: proc(t: ^testing.T) {
 	other, _ := vault.keyring_from_single_key("usr_oracle", vault.Vault_Id{9, 9, 9, 9, 9, 9, 9, 9}, 1, other_key[:])
 	defer vault.keyring_wipe(&other)
 	other_token, _ := vault.seal_string("x", &other, context.temp_allocator)
-	refused := bridge_agent_vault_rpc("r3", "vault.open", strings.concatenate({`{"token":"`, other_token, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
+	refused := bridge_agent_vault_rpc("r3", "vault.open", strings.concatenate({`{"sealed":"`, other_token, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
 	defer delete(refused)
 	testing.expect_value(t, oracle_test_error_code(refused), "other_vault")
 }
@@ -190,7 +190,7 @@ test_agent_vault_seals_never_open_as_commands :: proc(t: ^testing.T) {
 
 	// And an agent cannot read a command the user sealed.
 	cmd, _ := vault.seal_command_string(spec, &oracle_test_kr, context.temp_allocator)
-	refused := bridge_agent_vault_rpc("r2", "vault.open", strings.concatenate({`{"token":"`, cmd, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
+	refused := bridge_agent_vault_rpc("r2", "vault.open", strings.concatenate({`{"sealed":"`, cmd, `"}`}, context.temp_allocator), oracle_test_rec(), oracle_test_reader)
 	defer delete(refused)
 	testing.expect_value(t, oracle_test_error_code(refused), "auth_failed")
 	plain, ok := bridge_open_current_epoch_token(cmd, &oracle_test_kr, context.temp_allocator)
@@ -209,4 +209,21 @@ test_agent_shell_set_port_op_matches_sealed_op_shape :: proc(t: ^testing.T) {
 		defer delete(response)
 		testing.expectf(t, oracle_test_error_code(response) == "bad_request", "%s: %s", params, response)
 	}
+}
+
+// Every agent.vault.* request shape ham-ctl sends must pass the local endpoint's
+// spoof guard, which runs before any handler. In v0.5.145 agent.vault.open sent
+// {"token": ...}, the guard refused it as a credential, and no agent on any bridge
+// could decrypt a message, title or task.
+@(test)
+agent_vault_request_shapes_pass_the_local_spoof_guard :: proc(t: ^testing.T) {
+	shapes := []string{
+		`{"data_b64":"aGk="}`,                               // agent.vault.seal
+		`{"sealed":"vault:v2:2cec19f798f238c9:e1:AAAA"}`,    // agent.vault.open
+		`{"op":"topic_key_tag","params":"{}"}`,             // agent.vault.call
+	}
+	for shape in shapes {
+		testing.expectf(t, !bridge_local_spoofable_params(shape), "the spoof guard refuses %s", shape)
+	}
+	testing.expect(t, bridge_local_spoofable_params(`{"token":"vault:v2:x"}`), "a token key is still refused")
 }

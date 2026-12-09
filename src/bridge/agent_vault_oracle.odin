@@ -14,7 +14,9 @@ import vault "odin_test:lib/vault"
 // sends every key operation here:
 //
 //   agent.vault.seal  {data_b64}        -> {token}       content envelope, current epoch
-//   agent.vault.open  {token}           -> {data_b64}    content envelope, any held epoch
+//   agent.vault.open  {sealed}          -> {data_b64}    content envelope, any held epoch
+//                     (not "token": the local endpoint refuses any "token" key in params
+//                     as a credential spoof, wrapper_endpoint.odin bridge_local_spoofable_params)
 //   agent.vault.call  {op, params}      -> op result     the named vault.ORACLE_OP_* only
 //
 // The bridge runs each operation with its own keyring and returns only the result.
@@ -37,7 +39,7 @@ Agent_Vault_Seal_Result :: struct {
 }
 
 Agent_Vault_Open_Params :: struct {
-	token: string,
+	sealed: string,
 }
 
 Agent_Vault_Open_Result :: struct {
@@ -101,10 +103,10 @@ agent_vault_seal :: proc(request_id, params: string, kr: ^vault.Vault_Keyring) -
 @(private = "file")
 agent_vault_open :: proc(request_id, params: string, kr: ^vault.Vault_Keyring) -> string {
 	in_: Agent_Vault_Open_Params
-	if json.unmarshal_string(params, &in_, allocator = context.temp_allocator) != nil || in_.token == "" {
-		return bridge_local_response_error(request_id, "bad_request", "vault.open requires token")
+	if json.unmarshal_string(params, &in_, allocator = context.temp_allocator) != nil || in_.sealed == "" {
+		return bridge_local_response_error(request_id, "bad_request", "vault.open requires sealed")
 	}
-	plain, res := vault.open(in_.token, kr, context.temp_allocator)
+	plain, res := vault.open(in_.sealed, kr, context.temp_allocator)
 	defer if len(plain) > 0 do crypto.zero_explicit(raw_data(plain), len(plain))
 	if res != .Ok do return bridge_local_response_error(request_id, agent_vault_open_error(res), "vault token could not be opened")
 	encoded, enc_err := base64.encode(transmute([]byte)plain, allocator = context.temp_allocator)
