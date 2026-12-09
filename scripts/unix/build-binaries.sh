@@ -66,6 +66,9 @@ odin_component() {
 	local name=$1 src=$2 defs flags
 	defs=(-define:HAM_CURL_VERSION="$(pin "$root/nix/libcurl-pin.json" 'd["curl"]["version"]')" -define:HAM_CURL_STATIC=true)
 	[[ -n ${HAM_APP_VERSION:-} ]] && defs+=(-define:HAM_APP_VERSION="$HAM_APP_VERSION")
+	# Local development only (scripts/local-dev.sh): vault keys in 0600 files, not the
+	# OS keystore (src/bridge/keystore_file.odin). Release workflows never set it.
+	[[ ${HAM_KEYSTORE_FILE:-} == 1 && $name == ham-bridge ]] && defs+=(-define:HAM_KEYSTORE_FILE=true)
 	if [[ $os == Linux ]]; then
 		defs+=(-define:HAM_LIBC_MUSL=true)
 		local cab
