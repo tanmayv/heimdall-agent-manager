@@ -26,8 +26,27 @@ APP_RESULT_FRAMES := [?]string{
 	"app_registry_result",
 }
 
+// The repo-task delivery replies (src/bridge/delivery_query.odin, merge):
+// unrouted, every ham-ctl/UI delivery detail call timed out.
+@(private = "file")
+DELIVERY_RESULT_FRAMES := [?]string{
+	"delivery_query_result",
+	"delivery_probe_result",
+	"taskv2_merge_worktree_result",
+}
+
 @(test)
 test_app_result_frames_reach_waiting_command :: proc(t: ^testing.T) {
+	result_frames_reach_waiting_command(t, APP_RESULT_FRAMES[:])
+}
+
+@(test)
+test_delivery_result_frames_reach_waiting_command :: proc(t: ^testing.T) {
+	result_frames_reach_waiting_command(t, DELIVERY_RESULT_FRAMES[:])
+}
+
+@(private = "file")
+result_frames_reach_waiting_command :: proc(t: ^testing.T, frames: []string) {
 	listener, listen_err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if listen_err != nil { testing.fail(t); return }
 	defer net.close(listener)
@@ -49,7 +68,7 @@ test_app_result_frames_reach_waiting_command :: proc(t: ^testing.T) {
 	reassemblies := make([dynamic]Bridge_Chunk_Reassembly)
 	defer bridge_chunk_reassemblies_free(&reassemblies)
 
-	for frame_type in APP_RESULT_FRAMES {
+	for frame_type in frames {
 		command_id := strings.concatenate({"cmd_app_result_", frame_type}, context.temp_allocator)
 		frame := strings.concatenate({`{"type":"`, frame_type, `","command_id":"`, command_id, `","ok":true}`})
 		testing.expect(t, bridge_ws_process_frame(&bh, bridge_id, generation, hub, &reassemblies, frame), frame_type)
