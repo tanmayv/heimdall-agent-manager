@@ -358,6 +358,10 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 			return bridge_local_response_error(request_id, code, message)
 		}
 	}
+	if method == "agent.lease.submit" {
+		// Best effort: a failed pin never fails an accepted submit.
+		_ = bridge_taskv2_pin_after_submit(WD_Git{run=wd_git_process}, enriched, relay.body)
+	}
 	if method == "agent.lease.submit" || method == "agent.lease.handoff" {
 		if _, has_vcs := jsonx.extract_raw_object(enriched, "vcs", true, context.temp_allocator); !has_vcs {
 			warned := bridge_taskv2_params_inject(relay.body, "warning", `"No task worktree HEAD was recorded. Pass --workdir <path>."`)
