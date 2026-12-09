@@ -47,7 +47,7 @@ fake_bridge :: proc(method, params_json: string) -> (string, bool) {
 	case "agent.vault.open":
 		p: Ctl_Vault_Open_Params
 		if json.unmarshal_string(params_json, &p, allocator = context.temp_allocator) != nil do return fake_error("bad_request")
-		plain, res := vault.open(p.token, &fake_bridge_kr, context.temp_allocator)
+		plain, res := vault.open(p.sealed, &fake_bridge_kr, context.temp_allocator)
 		switch res {
 		case .Ok:
 		case .Unknown_Epoch: return fake_error("unknown_epoch")
