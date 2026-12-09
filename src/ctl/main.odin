@@ -66,7 +66,7 @@ main :: proc() {
 	// resolved to a genuine search for the word "help" — verified against a binary
 	// built from HEAD — so treating it as help there would silently change search
 	// behavior, which this task explicitly must not do.
-	search_agent_ctx := agent_mode_endpoint(os.args) != "" && agent_mode_token(os.args) != ""
+	search_agent_ctx := ctl_in_agent_context(os.args)
 	search_help_asked := has_flag(os.args, "--help") || has_flag(os.args, "-h") ||
 		(search_agent_ctx && len(cmd) >= 2 && cmd[1] == "help")
 	if cmd[0] == "search" && search_help_asked {
@@ -78,7 +78,7 @@ main :: proc() {
 	// context (bridge endpoint + agent token present) search instead routes
 	// through agent mode (agent.search RPC) via the agent_ctx switch below, so
 	// this early user-mode return is skipped when running as an agent.
-	if cmd[0] == "search" && !(agent_mode_endpoint(os.args) != "" && agent_mode_token(os.args) != "") {
+	if cmd[0] == "search" && !(ctl_in_agent_context(os.args)) {
 		ctl_search_command(cmd[:], os.args)
 		return
 	}
@@ -124,7 +124,7 @@ main :: proc() {
 	// token exported by the managed run-dir bin/ham-ctl shim), the agent-facing
 	// groups dispatch through agent mode WITHOUT the `agent` prefix. This takes
 	// priority over the legacy user-mode task/task-chain commands.
-	agent_ctx := agent_mode_endpoint(os.args) != "" && agent_mode_token(os.args) != ""
+	agent_ctx := ctl_in_agent_context(os.args)
 	if agent_ctx {
 		switch cmd[0] {
 		case "bridge", "bridges", "agents", "task-chain", "task-chains",
@@ -188,7 +188,7 @@ main :: proc() {
 	}
 
 	if cmd[0] == "start-success" {
-		if agent_mode_endpoint(os.args) != "" && agent_mode_token(os.args) != "" {
+		if ctl_in_agent_context(os.args) {
 			agent_cmd := [?]string{"agent", "start-success"}
 			ctl_agent_mode(agent_cmd[:], os.args)
 			return
