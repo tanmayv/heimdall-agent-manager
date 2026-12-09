@@ -10,6 +10,7 @@
 #             parts are left alone.
 #   down      stop the preview (if any), the bridge and the hub. State is kept.
 #   status    show the hub and bridge instances.
+#   build     only build the binaries `up` would use (nothing is started).
 #
 #   --name NAME          hub AND bridge instance name (default: default)
 #   --preview            also start a Heimdall live preview of the UI against this hub
@@ -19,6 +20,9 @@
 #   --build MODE         nix | native | odin | none (default: nix when installed,
 #                        else native: the nix-free release build, see below)
 #   --bin-dir DIR        prebuilt ham-hub/ham-dev-proxy/ham-bridge/ham-ctl
+#   --hub-port, --proxy-port, --ui-port, --oidc-port N   passed to local-hub.sh
+#   --bridge-port, --endpoint-port N                     passed to local-bridge.sh
+#                        (ports are recorded per instance on first start)
 #
 # This wraps scripts/local-hub.sh and scripts/local-bridge.sh (see their headers for
 # every knob); use them directly for anything unusual. scripts/dev-stack.sh is the
@@ -40,7 +44,7 @@ SCRIPTS="$LR_ROOT/scripts"
 usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
 
 CMD="${1:-help}"; [ $# -gt 0 ] && shift
-NAME=default PREVIEW=0 PUBLIC_ORIGIN="" BUILD="" BIN_DIR=""
+NAME=default PREVIEW=0 PUBLIC_ORIGIN="" BUILD="" BIN_DIR="" HUB_PORTS=() BRIDGE_PORTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
@@ -48,6 +52,9 @@ while [ $# -gt 0 ]; do
     --public-origin) PUBLIC_ORIGIN="$2"; shift 2 ;;
     --build) BUILD="$2"; shift 2 ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --hub-port|--proxy-port|--ui-port|--oidc-port) HUB_PORTS+=("$1" "$2"); shift 2 ;;
+    --bridge-port) BRIDGE_PORTS+=(--port "$2"); shift 2 ;;
+    --endpoint-port) BRIDGE_PORTS+=(--local-endpoint-port "$2"); shift 2 ;;
     -h|--help) CMD=help; shift ;;
     *) lr_die "unknown option $1 (see: $0 help)" ;;
   esac
@@ -115,7 +122,7 @@ up() {
   if lr_owned_pid "$HUB_DIR" hub >/dev/null; then
     lr_log "hub '$NAME' already running"
   else
-    local hub_args=(start --name "$NAME" "${args[@]}")
+    local hub_args=(start --name "$NAME" "${args[@]}" ${HUB_PORTS[@]+"${HUB_PORTS[@]}"})
     [ -n "$PUBLIC_ORIGIN" ] && hub_args+=(--public-origin "$PUBLIC_ORIGIN")
     "$SCRIPTS/local-hub.sh" "${hub_args[@]}"
   fi
@@ -135,7 +142,7 @@ up() {
   else
     local pty=()
     while IFS= read -r line; do pty+=("$line"); done < <(pty_host_args)
-    "$SCRIPTS/local-bridge.sh" start --name "$NAME" --hub "$NAME" --auto-enroll "${args[@]}" ${pty[@]+"${pty[@]}"}
+    "$SCRIPTS/local-bridge.sh" start --name "$NAME" --hub "$NAME" --auto-enroll "${args[@]}" ${BRIDGE_PORTS[@]+"${BRIDGE_PORTS[@]}"} ${pty[@]+"${pty[@]}"}
   fi
 
   if [ "$PREVIEW" = 1 ]; then
@@ -170,6 +177,7 @@ status() {
 
 case "$CMD" in
   up) up ;;
+  build) toolchain; lr_log "binaries: ${BIN_DIR:-built by the launchers with --build $BUILD}" ;;
   down) down ;;
   status) status ;;
   help) usage ;;

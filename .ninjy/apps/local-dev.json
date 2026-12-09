@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "name": "Local dev",
+  "processes": {
+    "local-dev": {
+      "role": "dev",
+      "port": "http",
+      "expose": true,
+      "health": {"http": "/"},
+      "build": "npm ci --legacy-peer-deps --no-audit --no-fund && scripts/local-dev.sh build",
+      "run": "scripts/local-dev-app.sh"
+    }
+  }
+}
