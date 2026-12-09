@@ -582,16 +582,14 @@ ctl_v2_task :: proc(endpoint, token: string, tokens, args: []string) {
 			ctl_agent_call_task(endpoint,token,"agent.task.branch.register_path",params,args)
 			return
 		}
-		body := json_object(json_kv("directory_id",directory),json_kv("branch",branch),json_kv("base_sha",base))
-		params := ctl_agent_rest_params_or_exit({method=.POST,path=ctl_api("tasks",tid,"branch","register"),body=httpc.json_body(body)})
+		params := ctl_agent_rest_params_or_exit(ctl_task_branch_register_request(tid, directory, branch, base))
 		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "integration":
 		original, integrate := pos(tokens, 2), pos(tokens, 3)
 		if pos(tokens, 1) != "link" || original == "" || integrate == "" {
 			ctl_print_error_exit("usage: ham-ctl task integration link <original-task-id> <integrate-task-id>")
 		}
-		body := json_object(json_kv("integrate_task_id", integrate))
-		params := ctl_agent_rest_params_or_exit({method=.PUT,path=ctl_api("tasks",original,"delivery","integration"),body=httpc.json_body(body)})
+		params := ctl_agent_rest_params_or_exit(ctl_task_integration_link_request(original, integrate))
 		ctl_agent_call_task(endpoint,token,"agent.rest.request",params,args)
 	case "fetch":
 		ctl_v2_task_fetch(endpoint, token, tokens, args)
@@ -2855,4 +2853,27 @@ ctl_knowledge_check_params :: proc(args: []string, chain_arg: string) -> string 
 		append(&fields, json_kv("note", note))
 	}
 	return json_object_from_slice(fields[:])
+}
+
+// Work-delivery request bodies are structs marshalled once by httpc.json_body.
+// A pre-built JSON string passed to json_body is re-encoded as a JSON string
+// literal, which the Hub cannot unmarshal into its request struct.
+Ctl_Task_Branch_Register_Body :: struct {
+	directory_id: string `json:"directory_id"`,
+	branch:       string `json:"branch"`,
+	base_sha:     string `json:"base_sha"`,
+}
+
+Ctl_Task_Integration_Link_Body :: struct {
+	integrate_task_id: string `json:"integrate_task_id"`,
+}
+
+ctl_task_branch_register_request :: proc(task_id, directory_id, branch, base_sha: string) -> Ctl_Request {
+	body := Ctl_Task_Branch_Register_Body{directory_id = directory_id, branch = branch, base_sha = base_sha}
+	return {method = .POST, path = ctl_api("tasks", task_id, "branch", "register"), body = httpc.json_body(body)}
+}
+
+ctl_task_integration_link_request :: proc(original_task_id, integrate_task_id: string) -> Ctl_Request {
+	body := Ctl_Task_Integration_Link_Body{integrate_task_id = integrate_task_id}
+	return {method = .PUT, path = ctl_api("tasks", original_task_id, "delivery", "integration"), body = httpc.json_body(body)}
 }
