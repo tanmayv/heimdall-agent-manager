@@ -102,7 +102,7 @@ recall_citations_path :: proc(allocator := context.allocator) -> string {
 recall_citations_open :: proc(path: string) -> (Recall_Citation_Store, bool) {
 	store: Recall_Citation_Store
 	name := strings.clone_to_cstring(path, context.temp_allocator)
-	if sqlite3_open(name, &store.db) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	if bridge_sqlite_open(name, &store.db) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   sqlite3_exec(store.db, RECALL_CITATIONS_SCHEMA, nil, nil, nil) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		recall_citations_close(&store)
 		return {}, false

@@ -23,6 +23,9 @@ Task_Chain_Search_SQLite :: distinct rawptr
 Task_Chain_Search_Stmt :: distinct rawptr
 
 TASK_CHAIN_SEARCH_SQLITE_OK :: 0
+// SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE (what sqlite3_open uses) plus
+// SQLITE_OPEN_FULLMUTEX.
+TASK_CHAIN_SEARCH_SQLITE_OPEN_SERIALIZED :: c.int(0x00000002 | 0x00000004 | 0x00010000)
 TASK_CHAIN_SEARCH_SQLITE_ROW :: 100
 TASK_CHAIN_SEARCH_SQLITE_DONE :: 101
 TASK_CHAIN_SEARCH_SQLITE_UTF8 :: 1
@@ -32,10 +35,13 @@ TASK_CHAIN_SEARCH_SQLITE_TRANSIENT :: rawptr(~uintptr(0))
 @(default_calling_convention="c")
 foreign task_chain_search_sqlite {
 	sqlite3_open :: proc(filename: cstring, db: [^]Task_Chain_Search_SQLite) -> c.int ---
-	// Read-only opens of a provider's own session log (acp_turn_outcome_antigravity.odin).
+	// Serialized read-write opens (bridge_sqlite_open) and read-only opens of a
+	// provider's own session log (acp_turn_outcome_antigravity.odin).
 	sqlite3_open_v2 :: proc(filename: cstring, db: [^]Task_Chain_Search_SQLite, flags: c.int, vfs: cstring) -> c.int ---
 	sqlite3_busy_timeout :: proc(db: Task_Chain_Search_SQLite, ms: c.int) -> c.int ---
 	sqlite3_close :: proc(db: Task_Chain_Search_SQLite) -> c.int ---
+	// NULL unless the connection has its own mutex (serialized mode).
+	sqlite3_db_mutex :: proc(db: Task_Chain_Search_SQLite) -> rawptr ---
 	sqlite3_exec :: proc(db: Task_Chain_Search_SQLite, sql: cstring, callback, arg: rawptr, errmsg: [^]cstring) -> c.int ---
 	sqlite3_free :: proc(ptr: rawptr) ---
 	sqlite3_prepare_v2 :: proc(db: Task_Chain_Search_SQLite, sql: cstring, bytes: c.int, stmt: [^]Task_Chain_Search_Stmt, tail: [^]cstring) -> c.int ---
@@ -239,10 +245,22 @@ task_chain_search_exec :: proc(index: ^Task_Chain_Search_Index, sql: string) -> 
 	return false
 }
 
+// bridge_sqlite_open opens a read-write connection in SERIALIZED mode. The
+// bridge links the platform SQLite, and macOS ships /usr/lib/libsqlite3.dylib
+// built with SQLITE_THREADSAFE=2 (multi-thread): plain sqlite3_open there gives
+// a connection with NO mutex. The recall index is queried by many threads at
+// once under a shared (read) lock, so two threads parsing on one connection
+// corrupted its lookaside allocator and crashed the bridge (SIGSEGV in
+// sqlite3DbMallocRawNNTyped under recall_index_arm, 2026-12-09). FULLMUTEX
+// makes each connection safe to share whatever the library's compile default.
+bridge_sqlite_open :: proc(path: cstring, db: ^Task_Chain_Search_SQLite) -> c.int {
+	return sqlite3_open_v2(path, db, TASK_CHAIN_SEARCH_SQLITE_OPEN_SERIALIZED, nil)
+}
+
 task_chain_search_index_open :: proc() -> (Task_Chain_Search_Index, bool) {
 	index: Task_Chain_Search_Index
 	path := strings.clone_to_cstring(":memory:", context.temp_allocator)
-	if sqlite3_open(path, &index.db) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	if bridge_sqlite_open(path, &index.db) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		task_chain_search_index_close(&index)
 		return Task_Chain_Search_Index{}, false
 	}

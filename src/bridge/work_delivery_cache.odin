@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS wd_remote_namespace_age ON wd_remote_namespaces(clone
 wd_cache_open :: proc(path: string) -> WD_Cache {
 	cache: WD_Cache
 	name := strings.clone_to_cstring(path,context.temp_allocator)
-	if sqlite3_open(name,&cache.db)!=TASK_CHAIN_SEARCH_SQLITE_OK ||
+	if bridge_sqlite_open(name,&cache.db)!=TASK_CHAIN_SEARCH_SQLITE_OK ||
 		sqlite3_exec(cache.db,WD_CACHE_SCHEMA,nil,nil,nil)!=TASK_CHAIN_SEARCH_SQLITE_OK {
 		wd_cache_close(&cache)
 	}

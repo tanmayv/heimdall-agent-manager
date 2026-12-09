@@ -1,8 +1,10 @@
 package main
 
+import "core:c"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import vault "odin_test:lib/vault"
 
 // The bridge search index is process-global, and the test runner is
@@ -150,4 +152,62 @@ task_chain_search_lock_generation_prevents_late_refresh_swap :: proc(t: ^testing
 	testing.expect(t, !bridge_task_chain_search_rebuild(documents[:], 1, generation), "refresh captured before lock must not swap plaintext back in")
 	_, ready, _, _ := bridge_task_chain_search_query("locked", "", "", 20)
 	testing.expect(t, !ready, "index remains unavailable after rejected late refresh")
+}
+
+// Every read-write bridge connection must carry its own mutex: the recall index
+// is queried from many threads at once under a SHARED lock, and macOS's system
+// SQLite (SQLITE_THREADSAFE=2) gives a plain sqlite3_open connection none. That
+// crashed the bridge twice on 2026-12-09 (SIGSEGV in sqlite3DbMallocRawNNTyped
+// under recall_index_arm).
+@(test)
+bridge_sqlite_connections_are_serialized :: proc(t: ^testing.T) {
+	index, ok := task_chain_search_index_open()
+	if !testing.expect(t, ok, "in-memory index opens") do return
+	defer task_chain_search_index_close(&index)
+	testing.expect(t, sqlite3_db_mutex(index.db) != nil, "the recall index connection has its own mutex (SQLITE_OPEN_FULLMUTEX)")
+
+	db: Task_Chain_Search_SQLite
+	testing.expect_value(t, bridge_sqlite_open(":memory:", &db), c.int(TASK_CHAIN_SEARCH_SQLITE_OK))
+	defer sqlite3_close(db)
+	testing.expect(t, sqlite3_db_mutex(db) != nil, "bridge_sqlite_open always returns a serialized connection")
+}
+
+@(private = "file")
+Recall_Concurrency_Job :: struct {
+	index:  ^Task_Chain_Search_Index,
+	failed: int,
+}
+
+@(private = "file")
+recall_concurrency_worker :: proc(data: rawptr) {
+	job := (^Recall_Concurrency_Job)(data)
+	for i in 0 ..< 300 {
+		arm := Recall_Index_Arm.Exact if i % 2 == 0 else Recall_Index_Arm.Lexical
+		hits, ok := recall_index_arm(job.index, "reliable", {}, 5, arm)
+		if !ok do sync.atomic_add(&job.failed, 1)
+		task_chain_search_hits_destroy(hits)
+	}
+}
+
+// The shape of the field crash: several threads preparing recall queries on ONE
+// connection at the same time (callers hold only a shared lock). Without a
+// serialized connection this corrupts SQLite's allocator on macOS.
+@(test)
+recall_index_arm_is_safe_from_many_threads_at_once :: proc(t: ^testing.T) {
+	index, ok := task_chain_search_index_open()
+	if !testing.expect(t, ok, "in-memory index opens") do return
+	defer task_chain_search_index_close(&index)
+	testing.expect(t, task_chain_search_index_upsert(&index, Task_Chain_Search_Document{
+		chain_id = "chain_conc", project_id = "proj", status = "active", source_revision = 1,
+		updated_at = "2026-12-09T00:00:00Z", title = "Reliable recall", description = "Reliable concurrent recall queries",
+	}), "document indexes")
+
+	job := Recall_Concurrency_Job{index = &index}
+	workers: [8]^thread.Thread
+	for &w in workers do w = thread.create_and_start_with_data(&job, recall_concurrency_worker)
+	for w in workers {
+		thread.join(w)
+		thread.destroy(w)
+	}
+	testing.expect_value(t, sync.atomic_load(&job.failed), 0)
 }
