@@ -1,4 +1,5 @@
 import { TicketDeliverySection } from '../workDelivery/DeliveryViews';
+import { TaskDeliveryPanel } from '../delivery/DeliveryPanels';
 import { TicketWorkflowActions } from '../workDelivery/TicketActions';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -528,8 +529,9 @@ export const TicketView: React.FC<TicketViewProps> = ({ chainId, taskId, isMobil
         <div className={`mx-auto flex w-full flex-col gap-5 p-4 sm:p-5 ${wide ? 'max-w-6xl' : ''}`}>
           {masked && <VaultLockedBanner debugId="ticket-view-vault-locked" editing />}
           {header}
-          <TicketDeliverySection key={`delivery-${taskId}`} chainId={chainId} taskId={taskId} bucket={task.delivery_bucket} title={task.title}
-            onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />
+          <TaskDeliveryPanel key={`delivery-${taskId}`} chainId={chainId} taskId={taskId} legacy={
+            <TicketDeliverySection chainId={chainId} taskId={taskId} bucket={task.delivery_bucket} title={task.title}
+              onOpenTicket={(id) => onOpenTicket(id, ticketTabTitle(keyFor(ctx.keys, id), ctx.tasks.find((t) => t.task_id === id)?.title || ''))} />} />
           {!isFinishedTask(task) && !recoveryTaskId(task) && <TicketPlacement key={taskId} chainId={chainId} taskId={taskId} />}
           {wide ? (
             <div className="grid grid-cols-[minmax(0,1fr)_18rem] gap-6">

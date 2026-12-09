@@ -1,0 +1,177 @@
+// Repo-task delivery panels against a mocked hub: the task page section,
+// the repo change confirmation, the chain popover row, and live refresh on
+// task/delivery_changed.
+//
+// RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_delivery_panels_test.ts
+
+import { makeVaultStore } from './helpers/vaultEndpointHarness.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import React, { act } from 'react';
+
+async function harness(run: (h: any) => Promise<void>) {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://delivery.test/' });
+  const saved = Object.fromEntries(['window', 'document', 'fetch', 'CSS', 'IS_REACT_ACT_ENVIRONMENT'].map((k) => [k, (globalThis as any)[k]]));
+  // jsdom has no layout: the Select scrolls the active option into view.
+  (dom.window as any).HTMLElement.prototype.scrollIntoView = function scrollIntoView() {};
+  const requests: string[] = [];
+  const writes: Array<{ path: string; method: string; body: any }> = [];
+  const responses = new Map<string, unknown>();
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    // jsdom has no CSS.escape; the Select's listbox uses it for ids.
+    CSS: { escape: (v: string) => String(v).replace(/[^a-zA-Z0-9_-]/g, (c) => `\\${c}`) },
+    fetch: async (input: string, init?: RequestInit) => {
+      const url = new URL(input, dom.window.location.href);
+      const path = url.pathname + url.search;
+      requests.push(path);
+      if (init?.method && init.method !== 'GET') {
+        writes.push({ path, method: init.method, body: JSON.parse(String(init.body || '{}')) });
+        return Response.json({ data: { ok: true } });
+      }
+      return Response.json({ data: responses.get(path) ?? null }, { status: responses.has(path) ? 200 : 404 });
+    },
+  });
+  const { createRoot } = await import('react-dom/client');
+  const { Provider } = await import('react-redux');
+  const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
+  const panels = await import('../src/ui/components/delivery/DeliveryPanels.tsx');
+  const ws = await import('../src/ui/api/wsInvalidation.ts');
+  const store = await makeVaultStore();
+  const container = dom.window.document.querySelector('#root')!;
+  const root = createRoot(container);
+  const drain = async () => act(async () => {
+    for (let i = 0; i < 3; i++) {
+      const queries = store.dispatch(heimdallApi.util.getRunningQueriesThunk());
+      await Promise.all([...queries, ...store.dispatch(heimdallApi.util.getRunningMutationsThunk())]);
+      await new Promise((r) => setTimeout(r, 0));
+      // Flush RTK auto-batched completion notifications before asserting DOM.
+      store.dispatch({ type: 'test/flushDeliveryPanels' });
+    }
+  });
+  const render = async (element: React.ReactNode) => {
+    await act(async () => root.render(React.createElement(Provider, { store }, element)));
+    await drain();
+  };
+  const click = async (el: Element | null) => {
+    assert.ok(el, 'element to click');
+    await act(async () => (el as HTMLElement).click());
+    await drain();
+  };
+  const byDebug = (id: string) => container.querySelector(`[data-debug-id="${id}"]`);
+  try {
+    await run({ container, requests, writes, responses, render, click, byDebug, panels, ws, store, drain });
+  } finally {
+    await act(async () => root.unmount());
+    store.dispatch(heimdallApi.util.resetApiState());
+    dom.window.close();
+    Object.assign(globalThis, saved);
+  }
+}
+
+const repo = { repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: 'https://github.com/tanmayv/app', clone_url: 'git@github.com:tanmayv/app.git', dest: 'main' };
+function row(over: Record<string, unknown> = {}) {
+  return {
+    task_id: 't1', chain_id: 'c1', project_id: '', repo_id: 'repo_a', dest_ref: 'main', bridge_id: 'brg_laptop', attempt: 1,
+    worktree: 'ready', worktree_path: '/home/me/.heimdall/worktrees/app-repo_a/t1', branch: 'heimdall/t1', state: 'pushed',
+    base_sha: '', head_sha: 'a'.repeat(40), commits: 3, files: 6, adds: 120, dels: 14, landed_sha: '', landed_via: '',
+    landed_at: 0, source: 'submit', observed_at: Date.now() - 120_000, note: '', updated_at: 0, ...over,
+  };
+}
+
+test('without a repo the section offers one and keeps the legacy delivery beneath', async () => {
+  await harness(async ({ panels, render, container, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo: null, row: null });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1', legacy: React.createElement('div', { id: 'legacy' }, 'legacy delivery') }));
+    assert.match(container.textContent, /No repo\. Delivery tracking is off/);
+    assert.ok(byDebug('ticket-delivery-set-repo'));
+    assert.ok(container.querySelector('#legacy'));
+  });
+});
+
+test('a repo task shows state, sentence, counts, worktree and destination', async () => {
+  await harness(async ({ panels, render, container, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1', legacy: React.createElement('div', { id: 'legacy' }) }));
+    assert.equal(byDebug('ticket-delivery-state')?.textContent, 'Pushed');
+    assert.match(container.textContent, /Pushed to origin\. Not in main yet\./);
+    assert.match(container.textContent, /\+120/);
+    assert.match(container.textContent, /−14/);
+    assert.match(container.textContent, /\.heimdall\/worktrees\/app-repo_a\/t1/);
+    assert.match(container.textContent, /heimdall\/t1 into main/);
+    assert.match(byDebug('ticket-delivery-asof')?.textContent || '', /As of 2m ago · from submit/);
+    assert.equal(container.querySelector('#legacy'), null, 'a repo task does not show the chain-directory delivery');
+  });
+});
+
+test('changing a repo that has commits asks first, then sends the new repo', async () => {
+  await harness(async ({ panels, render, click, container, byDebug, responses, writes }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    responses.set('/api/v1/repos', [
+      { repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: '', clone_url: '', default_branch: 'main', project_ids: [] },
+      { repo_id: 'repo_b', name: 'tanmayv/infra', vcs: 'git', remote_url: '', clone_url: '', default_branch: 'main', project_ids: [] },
+    ]);
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    await click(byDebug('ticket-delivery-change'));
+    assert.ok(byDebug('ticket-delivery-repo-picker'));
+    // Pick the other repo through the select's hidden value, as a user choice would.
+    const select = byDebug('ticket-delivery-repo-select');
+    assert.ok(select);
+    await click(select);
+    const option = [...container.ownerDocument.querySelectorAll('[role="option"]')].find((el: Element) => el.textContent === 'tanmayv/infra');
+    await click(option || null);
+    await click(byDebug('ticket-delivery-repo-save'));
+    assert.match(container.textContent, /Change repo to tanmayv\/infra\?/);
+    assert.equal(writes.length, 0, 'nothing is sent before the confirmation');
+    await click(byDebug('ticket-delivery-repo-confirm'));
+    assert.deepEqual(writes.map((w: any) => [w.method, w.path, w.body.repo_id]), [['PUT', '/api/v1/tasks/t1/repo', 'repo_b']]);
+  });
+});
+
+test('task/delivery_changed refetches the task delivery and its chain rows only', async () => {
+  await harness(async ({ panels, render, byDebug, responses, requests, ws, store, drain }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row() });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    assert.equal(byDebug('ticket-delivery-state')?.textContent, 'Pushed');
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row({ state: 'landed', landed_sha: 'b'.repeat(40), landed_via: 'merge' }) });
+    const before = requests.length;
+    ws.handleUserWsEvent(store.dispatch, { type: 'resource_changed', resource: 'task', resource_id: 't1', change: 'delivery_changed', summary: { task_id: 't1', chain_id: 'c1' } });
+    ws.flushQueuedInvalidations();
+    await drain();
+    assert.equal(byDebug('ticket-delivery-state')?.textContent, 'Landed');
+    const after = requests.slice(before);
+    assert.ok(after.includes('/api/v1/delivery/tasks/t1'));
+    assert.ok(after.every((p: string) => p.startsWith('/api/v1/delivery/') || p.startsWith('/api/v1/bridges')), `unexpected refetches: ${after}`);
+  });
+});
+
+test('the chain popover row summarises, then groups by destination with the tasks', async () => {
+  await harness(async ({ panels, render, click, container, byDebug, responses, requests }) => {
+    responses.set('/api/v1/delivery/chains/c1', { chain_id: 'c1', counts: [], tasks: [
+      row({ task_id: 't1', state: 'landed' }), row({ task_id: 't2', state: 'pushed' }), row({ task_id: 't3', state: 'attention', note: 'conflict: a' }),
+    ] });
+    responses.set('/api/v1/repos', [{ repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: 'https://github.com/tanmayv/app', clone_url: '', default_branch: 'main', project_ids: [] }]);
+    await render(React.createElement(panels.ChainDeliverySection, { chainId: 'c1', taskLabel: (id: string) => `Ticket ${id}` }));
+    const toggle = byDebug('chain-side-panel-delivery-toggle');
+    assert.match(toggle?.textContent || '', /1 needs attention/);
+    await click(toggle);
+    const section = byDebug('chain-side-panel-delivery');
+    assert.ok(section);
+    assert.match(section!.textContent || '', /Lands in/);
+    assert.match(section!.textContent || '', /tanmayv\/app/);
+    assert.match(section!.textContent || '', /Landed 1/);
+    assert.match(section!.textContent || '', /Ticket t3/);
+    assert.ok(byDebug('chain-side-panel-delivery-task-t2'));
+  });
+});
+
+test('a chain without repo tasks shows no delivery row', async () => {
+  await harness(async ({ panels, render, byDebug, responses }) => {
+    responses.set('/api/v1/delivery/chains/c2', { chain_id: 'c2', counts: [], tasks: [] });
+    await render(React.createElement(panels.ChainDeliverySection, { chainId: 'c2' }));
+    assert.equal(byDebug('chain-side-panel-delivery-toggle'), null);
+  });
+});

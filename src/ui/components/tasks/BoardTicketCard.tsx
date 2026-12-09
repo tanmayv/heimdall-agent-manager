@@ -1,4 +1,6 @@
 import { DeliveryStatus } from '../workDelivery/DeliveryStatus';
+import { CompactDeliveryLine } from '../delivery/DeliveryPanels';
+import type { DeliveryRow } from '../../api/endpoints/delivery';
 import React from 'react';
 import { useDispatch } from 'react-redux';
 import { Badge, Button, Icon, IconButton, Menu, StatusDot } from '@ui';
@@ -43,6 +45,8 @@ export interface BoardTicketCardProps {
   chainKind?: string;
   onOpen: (taskId: string, focus?: TicketOpenFocus) => void;
   onEdit: (taskId: string, field: TaskEditField) => void;
+  /** The ticket's delivery row when it works in a repo (delivery records). */
+  deliveryRow?: DeliveryRow;
 }
 
 /**
@@ -62,6 +66,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
   chainKind = '',
   onOpen,
   onEdit,
+  deliveryRow,
 }: BoardTicketCardProps) {
   const id = task.task_id;
   const key = keyFor(keys, id);
@@ -214,7 +219,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
           </span>
         </div>
         <span className="flex shrink-0 items-center gap-1.5">
-          {showDelivery && <DeliveryStatus status={delivery} />}
+          {deliveryRow ? <CompactDeliveryLine row={deliveryRow} /> : showDelivery && <DeliveryStatus status={delivery} />}
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (

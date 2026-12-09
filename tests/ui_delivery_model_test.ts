@@ -1,0 +1,95 @@
+// Repo-task delivery rules: labels, sentences, counts, progress and chain grouping.
+//
+// RUN: node --import ./tests/helpers/vaultEndpointHarness.ts --test tests/ui_delivery_model_test.ts
+
+import './helpers/vaultEndpointHarness.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  chainSummary,
+  countsText,
+  deliverySentence,
+  groupChainRows,
+  progressSteps,
+  relativeAge,
+  rowsByTask,
+  stateMeta,
+} from '../src/ui/components/delivery/deliveryModel.ts';
+import type { DeliveryRow } from '../src/ui/api/endpoints/delivery.ts';
+
+function row(over: Partial<DeliveryRow> = {}): DeliveryRow {
+  return {
+    task_id: 't1', chain_id: 'c1', project_id: '', repo_id: 'repo_a', dest_ref: 'main', bridge_id: 'brg_1', attempt: 1,
+    worktree: 'ready', worktree_path: '/h/w/t1', branch: 'heimdall/t1', state: 'pushed', base_sha: '', head_sha: 'a'.repeat(40),
+    commits: 3, files: 6, adds: 120, dels: 14, landed_sha: '', landed_via: '', landed_at: 0, source: 'submit',
+    observed_at: 0, note: '', updated_at: 0, ...over,
+  };
+}
+const repo = { repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: 'https://github.com/tanmayv/app', clone_url: '', dest: 'main' };
+
+test('every state has a word and a tone; unknown states stay neutral', () => {
+  assert.deepEqual(stateMeta('landed'), { label: 'Landed', tone: 'success' });
+  assert.deepEqual(stateMeta('not_pushed'), { label: 'Not pushed', tone: 'warning' });
+  assert.deepEqual(stateMeta('attention'), { label: 'Needs attention', tone: 'danger' });
+  assert.deepEqual(stateMeta('nonsense'), { label: 'Unknown', tone: 'neutral' });
+});
+
+test('counts read as words, with one and many', () => {
+  assert.equal(countsText(row()), '3 commits · 6 files');
+  assert.equal(countsText(row({ commits: 1, files: 1 })), '1 commit · 1 file');
+  assert.equal(countsText(row({ commits: 0, files: 0 })), 'No code changes');
+});
+
+test('the sentence explains the state in the user\'s words', () => {
+  assert.equal(deliverySentence(null, null), 'No repo. Delivery tracking is off, and the agent works in the project folder.');
+  assert.equal(deliverySentence(null, repo), 'Not started. The worktree is created when the task is picked up.');
+  assert.equal(deliverySentence(row(), repo), 'Pushed to origin. Not in main yet.');
+  assert.equal(deliverySentence(row({ state: 'not_pushed', commits: 2 }), repo), '2 commits only on this machine. Not pushed yet.');
+  assert.equal(deliverySentence(row({ state: 'landed', landed_sha: 'b'.repeat(40) }), repo), 'In main as bbbbbbb.');
+  assert.equal(deliverySentence(row({ state: 'attention', note: 'conflict: app.txt' }), repo), 'conflict: app.txt');
+  assert.equal(deliverySentence(row({ worktree: 'failed', note: 'could not clone' }), repo), 'The worktree could not be prepared: could not clone');
+  assert.equal(deliverySentence(row({ worktree: 'preparing', note: 'cloning repo' }), repo), 'Preparing the worktree: cloning repo.');
+});
+
+test('progress steps follow the state', () => {
+  const done = (r: DeliveryRow | null) => progressSteps(r).map((s) => s.done);
+  assert.deepEqual(done(null), [false, false, false]);
+  assert.deepEqual(done(row({ state: 'not_pushed' })), [true, false, false]);
+  assert.deepEqual(done(row({ state: 'pushed' })), [true, true, false]);
+  assert.deepEqual(done(row({ state: 'landed' })), [true, true, true]);
+  assert.deepEqual(done(row({ state: 'working', commits: 0 })), [false, false, false]);
+});
+
+test('ages are short and relative', () => {
+  const now = 10 * 86_400_000;
+  assert.equal(relativeAge(0, now), '');
+  assert.equal(relativeAge(now - 30_000, now), 'just now');
+  assert.equal(relativeAge(now - 5 * 60_000, now), '5m ago');
+  assert.equal(relativeAge(now - 3 * 3_600_000, now), '3h ago');
+  assert.equal(relativeAge(now - 2 * 86_400_000, now), '2d ago');
+});
+
+test('the chain summary leads with the worst news, else how much landed', () => {
+  assert.deepEqual(chainSummary([]), { text: 'No repo tasks', tone: 'neutral' });
+  assert.deepEqual(chainSummary([row({ state: 'landed' }), row({ state: 'pushed' })]), { text: '1/2 landed', tone: 'neutral' });
+  assert.deepEqual(chainSummary([row({ state: 'landed' }), row({ state: 'no_changes' })]), { text: '1/1 landed', tone: 'success' });
+  assert.deepEqual(chainSummary([row({ state: 'not_pushed' }), row({ state: 'landed' })]), { text: '1 not pushed', tone: 'warning' });
+  assert.deepEqual(chainSummary([row({ state: 'attention' }), row({ state: 'attention' }), row({ state: 'not_pushed' })]), { text: '2 need attention', tone: 'danger' });
+});
+
+test('chain rows group by repo and destination with totals and ordered segments', () => {
+  const groups = groupChainRows([
+    row({ task_id: 'a', state: 'landed' }),
+    row({ task_id: 'b', state: 'attention', commits: 1, files: 2, adds: 5, dels: 1 }),
+    row({ task_id: 'c', repo_id: 'repo_b', dest_ref: 'release', state: 'not_pushed' }),
+  ], [{ repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: 'https://github.com/tanmayv/app', clone_url: '', default_branch: 'main', project_ids: [] }]);
+  assert.equal(groups.length, 2);
+  const app = groups.find((g) => g.repoId === 'repo_a')!;
+  assert.equal(app.repoName, 'tanmayv/app');
+  assert.deepEqual(app.segments.map((s) => s.state), ['landed', 'attention']);
+  assert.deepEqual(app.totals, { commits: 4, files: 8, adds: 125, dels: 15 });
+  const other = groups.find((g) => g.repoId === 'repo_b')!;
+  assert.equal(other.repoName, 'repo_b');
+  assert.equal(other.dest, 'release');
+  assert.equal(rowsByTask(groups.flatMap((g) => g.tasks)).get('c')?.state, 'not_pushed');
+});

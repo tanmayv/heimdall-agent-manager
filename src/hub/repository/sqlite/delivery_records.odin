@@ -288,13 +288,13 @@ WHERE t.task_id=? AND t.owner_user_id=? AND t.repo_id<>''`
 		clone_url=wd_column(stmt,4), dest=wd_column(stmt,5)}, true, {}
 }
 
-dr_record_worktree :: proc(ctx: rawptr, owner, bridge_id: string, r: domain.Delivery_Worktree_Report, at: i64) -> domain.Domain_Error {
+dr_record_worktree :: proc(ctx: rawptr, owner, bridge_id: string, r: domain.Delivery_Worktree_Report, at: i64) -> (string, domain.Domain_Error) {
 	conn := (^Conn)(ctx)
 	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
 	info, found, err := dr_task_repo(ctx, owner, r.task_id)
-	if err.code != .None do return err
-	if !found do return dr_missing("task has no repo")
+	if err.code != .None do return "", err
+	if !found do return "", dr_missing("task has no repo")
 	upsert :: `INSERT INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref, bridge_id, worktree,
   worktree_path, branch, state, base_sha, source, observed_at, note, updated_at)
 SELECT t.task_id, t.owner_user_id, t.chain_id, coalesce(ch.work_project_id,''), ?, ?, ?, ?, ?, ?, 'working', ?, ?, ?, ?, ?
@@ -308,7 +308,13 @@ ON CONFLICT(task_id) DO UPDATE SET bridge_id=excluded.bridge_id, worktree=exclud
 WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	_, uerr := wd_exec(conn, upsert, info.repo_id, info.dest, bridge_id, r.state, r.path, strings.trim_prefix(r.branch, "refs/heads/"),
 		r.base_sha, bridge_id, at, r.detail, at, r.task_id, owner)
-	return uerr
+	if uerr.code != .None do return "", uerr
+	chain := ""
+	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{r.task_id, owner}); cerr.code == .None {
+		if sqlite3_step(stmt) == SQLITE_ROW do chain = wd_column(stmt, 0)
+		sqlite3_finalize(stmt)
+	}
+	return chain, {}
 }
 
 dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error {

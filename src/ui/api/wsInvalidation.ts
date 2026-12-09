@@ -955,6 +955,15 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       const change = String(payload.change || '');
       // A facet write names (task, attempt, kind): refetch that facet only, not the
       // task, its log or the chain lists.
+      // A delivery row write (submit, worktree report, merge, repo change):
+      // refetch that task's delivery and its chain's rows, nothing else.
+      if (change === 'delivery_changed' && taskId) {
+        queueInvalidation(dispatch, [
+          { type: 'Delivery', id: `row:${taskId}` },
+          ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }] : []),
+        ]);
+        return;
+      }
       if (change === 'facet_changed' && taskId) {
         const attemptNo = Number(summary.attempt_no || 0);
         const kind = String(summary.kind || '');

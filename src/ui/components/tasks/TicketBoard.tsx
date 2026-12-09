@@ -9,6 +9,8 @@ import { isVaultArmored } from '../../utils/vaultContent';
 import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
+import { useGetChainDeliveryRowsQuery } from '../../api/endpoints/delivery';
+import { rowsByTask } from '../delivery/deliveryModel';
 import { useTicketClock } from './useTicketClock';
 import type { TaskEditField } from './TaskEditModal';
 import { EMPTY_TASK_NAMES, type TaskNames } from './taskNames';
@@ -116,6 +118,9 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   const [showAllFinished, setShowAllFinished] = useState(false);
   const now = useTicketClock();
   const vaultUnlocked = useSelector(selectIsVaultUnlocked);
+  // Repo tasks: one request for the chain's delivery rows feeds every card.
+  const deliveryRows = useGetChainDeliveryRowsQuery({ chainId }, { skip: !chainId });
+  const deliveryByTask = useMemo(() => rowsByTask(deliveryRows.data?.tasks), [deliveryRows.data?.tasks]);
 
   const counts = useMemo(() => boardFilterCounts(filteredTasks), [filteredTasks]);
   const groups = useMemo(() => groupTickets(filteredTasks, filter, order), [filteredTasks, filter, order]);
@@ -290,6 +295,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
                       replacedByTaskId={replacedBy[t.task_id] || null}
                       onOpen={onOpenTicket}
                       onEdit={onEditTicket}
+                      deliveryRow={deliveryByTask.get(t.task_id)}
                     />
                   ))
                 )}

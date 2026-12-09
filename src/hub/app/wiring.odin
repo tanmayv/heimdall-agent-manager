@@ -777,7 +777,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	chain_chat_origin, _, _ := normalize_preview_origin(config.ui_origin, "")
 	graph.task_prose_handlers = {auth=&graph.auth, db=&graph.db, engine=&graph.task_engine}
 	graph.taskchain_handlers = http.Taskchain_Handlers{bridge_runtime_registry = &graph.bridge_runtime_registry, work_delivery = &graph.work_delivery, chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
-	graph.delivery_records_handlers = http.Delivery_Records_Handlers{auth = &graph.auth, repo = &graph.repos.delivery_records}
+	graph.delivery_records_handlers = http.Delivery_Records_Handlers{auth = &graph.auth, repo = &graph.repos.delivery_records, event_bus = &graph.event_bus}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
