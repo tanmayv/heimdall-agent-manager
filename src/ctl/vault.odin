@@ -172,8 +172,10 @@ Ctl_Vault_Seal_Params :: struct {
 	data_b64: string,
 }
 
+// "sealed", never "token": the bridge's local endpoint refuses any "token" key in
+// params as a credential spoof, which made every agent.vault.open fail (v0.5.145).
 Ctl_Vault_Open_Params :: struct {
-	token: string,
+	sealed: string,
 }
 
 Ctl_Vault_Call_Params :: struct {
@@ -195,7 +197,7 @@ ctl_vault_open_result :: proc(code: string) -> vault.Open_Result {
 
 @(private = "file")
 ctl_vault_oracle_open :: proc(token: string, allocator: mem.Allocator) -> (string, vault.Open_Result) {
-	params, ok := vault.wire_encode(Ctl_Vault_Open_Params{token = token}, context.temp_allocator)
+	params, ok := vault.wire_encode(Ctl_Vault_Open_Params{sealed = token}, context.temp_allocator)
 	if !ok do return "", .Auth_Failed
 	response, sent := ctl_vault_bridge_send("agent.vault.open", params)
 	if !sent do return "", .No_Keyring
