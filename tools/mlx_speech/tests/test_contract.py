@@ -7,6 +7,7 @@ import io
 import json
 import os
 import wave
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from mlx_speech import audio
 from mlx_speech.app import create_app
-from mlx_speech.engines import Engines, Transcript, split_sentences
+from mlx_speech.engines import ESPEAK_PATH_LIMIT, Engines, Transcript, short_espeak_data_path, split_sentences
 from oggcheck import ogg_duration
 
 STT, TTS = "mlx-community/whisper-large-v3-turbo", "mlx-community/Kokoro-82M-bf16"
@@ -163,3 +164,19 @@ def test_real_models_round_trip():
         t = c.post("/v1/audio/transcriptions", files={"file": ("c.ogg", r.content, "audio/ogg")},
                    data={"language": "en", "response_format": "verbose_json"}).json()
         assert "thursday" in t["text"].lower() and t["language"] == "en"
+
+
+def test_long_espeak_data_path_gets_a_short_copy(tmp_path):
+    short = tmp_path / "data"
+    short.mkdir()
+    assert short_espeak_data_path(str(short)) == str(short)
+    deep = tmp_path / ("x" * 60) / ("y" * 60) / ("z" * 60) / "espeak-ng-data"
+    deep.mkdir(parents=True)
+    (deep / "phontab").write_bytes(b"tab")
+    (deep / "phondata").write_bytes(b"data")
+    cache = tmp_path / "c"
+    cache.mkdir()
+    copy = short_espeak_data_path(str(deep), cache_dir=str(cache))
+    assert len(os.path.realpath(copy)) <= ESPEAK_PATH_LIMIT and not Path(copy).is_symlink()
+    assert (Path(copy) / "phontab").read_bytes() == b"tab"
+    assert short_espeak_data_path(str(deep), cache_dir=str(cache)) == copy, "reused while the source is unchanged"

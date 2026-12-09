@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +48,46 @@ def split_sentences(text: str) -> list[str]:
     return out
 
 
+# espeak-ng copies its data directory into a 160-byte buffer (N_PATH_HOME) and exits the
+# whole process when the truncated path has no phontab. A Ninjy app's checkout lives at
+# .../apps/<app>/code/<commit>/, which pushes the bundled espeakng_loader data past that.
+# phonemizer resolve()s the path it is given, so a symlink does not help: use a copy.
+ESPEAK_PATH_LIMIT = 150
+
+
+def short_espeak_data_path(data_path: str, cache_dir: str | None = None) -> str:
+    """`data_path` when espeak can hold it, else a copy of it under a short directory."""
+    if len(os.path.realpath(data_path)) <= ESPEAK_PATH_LIMIT:
+        return data_path
+    src = Path(data_path)
+    stamp = f"{src.resolve()}:{(src / 'phontab').stat().st_size}:{(src / 'phondata').stat().st_mtime_ns}"
+    base = Path(cache_dir or tempfile.gettempdir()).resolve()
+    if len(str(base)) > ESPEAK_PATH_LIMIT - 40:
+        base = Path("/tmp").resolve()
+    copy = base / f"mlx-speech-espeak-{os.getuid()}"
+    marker = copy / ".source"
+    if not (marker.is_file() and marker.read_text() == stamp):
+        staging = base / f"{copy.name}.{os.getpid()}"
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.copytree(src, staging)
+        (staging / ".source").write_text(stamp)
+        old = base / f"{copy.name}.old.{os.getpid()}"
+        if copy.exists():
+            copy.rename(old)
+        staging.rename(copy)  # a concurrent reader sees the old copy or the new one, never half of one
+        shutil.rmtree(old, ignore_errors=True)
+    return str(copy)
+
+
+def use_short_espeak_data_path() -> None:
+    """Point the espeak fallback of Kokoro's English G2P at a path espeak can hold."""
+    import espeakng_loader
+    import misaki.espeak  # noqa: F401  (sets the bundled data path on import; overridden below)
+    from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+    EspeakWrapper.set_data_path(short_espeak_data_path(espeakng_loader.get_data_path()))
+
+
 class Engines:
     """The real MLX models. Tests substitute an object with the same methods."""
 
@@ -67,6 +109,7 @@ class Engines:
         from huggingface_hub import snapshot_download
         from mlx_audio.tts.utils import load_model
 
+        use_short_espeak_data_path()
         self._kokoro = load_model(self.tts_model)
         # mlx-audio caches only the files Kokoro needs, so ask the model where it was loaded
         # from: an offline snapshot_download of the repo would call the cache incomplete.
