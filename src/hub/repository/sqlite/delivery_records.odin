@@ -325,7 +325,13 @@ dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string,
 	conn := (^Conn)(ctx)
 	switch outcome {
 	case "merged":
-		_, err := wd_exec(conn, `UPDATE task_delivery SET state='landed', landed_sha=?, landed_via='merge', landed_at=?,
+		// A task submitted with no commits (head == base) merges as a no-op:
+		// it stays no_changes rather than claiming it landed something.
+		_, err := wd_exec(conn, `UPDATE task_delivery SET
+  state=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN state ELSE 'landed' END,
+  landed_sha=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_sha ELSE ? END,
+  landed_via=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_via ELSE 'merge' END,
+  landed_at=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_at ELSE ? END,
   worktree=CASE WHEN worktree='ready' THEN 'none' ELSE worktree END, source='merge', observed_at=?, note=?, updated_at=?
 WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 		return err
