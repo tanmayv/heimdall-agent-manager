@@ -65,3 +65,19 @@ test_delivery_query_result_passes_data_or_the_machine_reason :: proc(t: ^testing
 	_, err = delivery_query_result(`not json`)
 	testing.expect_value(t, err.code, domain.Error_Code.Internal_Error)
 }
+
+@(test)
+test_repo_create_input_accepts_repos_on_disk :: proc(t: ^testing.T) {
+	local, err := repo_create_input("alice", {url = "/srv/git/origin.git"}, 5)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, local.remote_url_norm, "file:///srv/git/origin.git")
+	testing.expect_value(t, local.clone_url, "/srv/git/origin.git")
+	testing.expect_value(t, local.name, "origin")
+	file_url, ferr := repo_create_input("alice", {url = "file:///srv/git/app"}, 5)
+	testing.expect(t, ferr.code == .None && file_url.name == "app" && file_url.remote_url_norm == "file:///srv/git/app")
+	scp, _ := repo_create_input("alice", {url = "localhost:/srv/git/origin.git"}, 5)
+	testing.expect_value(t, scp.remote_url_norm, "ssh://localhost/srv/git/origin.git")
+	testing.expect_value(t, scp.clone_url, "localhost:/srv/git/origin.git")
+	_, bad := repo_create_input("alice", {url = "relative/dir"}, 5)
+	testing.expect_value(t, bad.code, domain.Error_Code.Validation_Failed)
+}

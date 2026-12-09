@@ -829,6 +829,10 @@ Bridge_Bootstrap_File :: struct {
 // (BRG-3). Caller owns the returned files (free via bridge_bootstrap_free_file_set).
 bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstrap_Descriptor, bridge_endpoint, agent_token, provider: string, cache: ^Bootstrap_Cache) -> ([dynamic]Bridge_Bootstrap_File, Bridge_Bootstrap_Result) {
 	files := make([dynamic]Bridge_Bootstrap_File)
+	d := d
+	// A repo task's pack names its repo, not paths: fill the clone and
+	// worktree paths first, so the worktree step and TASK.md agree.
+	d.pack_json = delivery_fill_pack_json(d.pack_json)
 	has_pack := strings.has_prefix(strings.trim_space(d.pack_json), "{")
 	prose: Bridge_Task_Md_Prose
 	recall: Prompt_Recall

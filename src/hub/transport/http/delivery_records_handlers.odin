@@ -66,20 +66,28 @@ delivery_name_ok :: proc(name: string) -> bool {
 	return true
 }
 
+// repo_default_name names a repo from its URL: owner/repo for a network
+// remote, the folder name (without .git) for a repo on disk. Pure.
+repo_default_name :: proc(norm: string) -> string {
+	path := norm[strings.index(norm, "://") + 3:]
+	if strings.has_prefix(norm, "file://") {
+		last := path[strings.last_index_byte(path, '/') + 1:]
+		return strings.trim_suffix(last, ".git") if last != ".git" else last
+	}
+	return path[strings.index_byte(path, '/') + 1:]
+}
+
 // repo_create_input validates a create request into a Repo. Pure.
 repo_create_input :: proc(owner: string, r: Repo_Create_Request, now: i64) -> (domain.Repo, domain.Domain_Error) {
 	out := domain.Repo{owner_user_id = owner, vcs = r.vcs if r.vcs != "" else "git", created_at = now, updated_at = now}
 	if out.vcs != "git" && out.vcs != "jj" do return {}, delivery_invalid("vcs must be git or jj")
 	if strings.trim_space(r.url) != "" {
-		out.remote_url_norm = strings.clone(libvcs.normalize_remote_url(r.url), context.temp_allocator)
+		out.remote_url_norm = strings.clone(libvcs.normalize_repo_url(r.url), context.temp_allocator)
 		out.clone_url = strings.trim_space(r.url)
-		if out.remote_url_norm == "" do return {}, delivery_invalid("url must be an https, ssh or git remote, or user@host:path")
+		if out.remote_url_norm == "" do return {}, delivery_invalid("url must be an https, ssh or git remote, user@host:path, an absolute path or a file:// URL")
 	}
 	out.name = strings.trim_space(r.name)
-	if out.name == "" && out.remote_url_norm != "" {
-		path := out.remote_url_norm[strings.index(out.remote_url_norm, "://") + 3:]
-		out.name = path[strings.index_byte(path, '/') + 1:]
-	}
+	if out.name == "" && out.remote_url_norm != "" do out.name = repo_default_name(out.remote_url_norm)
 	if !delivery_name_ok(out.name) do return {}, delivery_invalid("name is required (or give a url) and must be 1-255 printable characters")
 	if r.default_branch != "" {
 		out.default_branch = strings.trim_prefix(strings.trim_space(r.default_branch), "refs/heads/")

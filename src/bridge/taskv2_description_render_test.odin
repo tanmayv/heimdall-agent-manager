@@ -156,3 +156,19 @@ test_bridge_taskv2_utf8_head :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_taskv2_utf8_head(s, 99), s)
 	testing.expect_value(t, bridge_taskv2_utf8_head(s, 0), "")
 }
+
+// Finding 3: every pack gets a Workdir that says what it is.
+@(test)
+test_bridge_taskv2_task_md_workdir_names_its_kind :: proc(t: ^testing.T) {
+	scratch := bridge_taskv2_render_task_md(desc_pack("d", extra = `,"placement":{"bridge_id":"b"}`), 32_000)
+	testing.expect(t, strings.contains(scratch, "/scratch/task_d`"), scratch)
+	testing.expect(t, strings.contains(scratch, "nothing here is tracked or merged"))
+	testing.expect(t, strings.contains(scratch, "ham-ctl repos assign --task-id task_d"))
+	folder := bridge_taskv2_render_task_md(desc_pack("d", extra = `,"placement":{"bridge_id":"b","directory_path":"/work/project"}`), 32_000)
+	testing.expect(t, strings.contains(folder, "- **Workdir**: `/work/project`. `cd` there"), folder)
+	testing.expect(t, strings.contains(folder, "project folder itself"))
+	repo := bridge_taskv2_render_task_md(desc_pack("d", extra = `,"placement":{"bridge_id":"b","directory_path":"/h/repos/r.git","workdir":"/h/worktrees/app/task_d","branch":"heimdall/task_d","repo":{"repo_id":"repo_1","name":"tanmayv/app","dest":"main","branch":"heimdall/task_d"}}`), 32_000)
+	testing.expect(t, strings.contains(repo, "your own checkout of tanmayv/app, merged into `main`"), repo)
+	chain := bridge_taskv2_render_task_md(desc_pack("d", extra = `,"placement":{"bridge_id":"b","directory_path":"/p","workdir":"/p-wt/task_d","branch":"ham/task_d"}`), 32_000)
+	testing.expect(t, strings.contains(chain, "merged into the directory when the task is done"), chain)
+}
