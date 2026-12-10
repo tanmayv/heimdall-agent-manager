@@ -87,6 +87,12 @@ try {
     $srcRoot = (Join-Path $repo 'src') -replace '\\', '/'
     $pin = Get-Content -Raw (Join-Path $repo 'nix\libcurl-pin.json') | ConvertFrom-Json
     $defines += "-define:HAM_CURL_VERSION=$($pin.curl.version)"
+    # Bridge lifecycle e2e only: pin an ephemeral release-signing key next to the
+    # release keys (tests/e2e/releaseSigning.mjs). Never with a release version.
+    if ($env:HEIMDALL_E2E_RELEASE_PUBKEY) {
+      if ($Version) { throw "HEIMDALL_E2E_RELEASE_PUBKEY is for e2e builds, not release $Version" }
+      $defines += "-define:HEIMDALL_E2E_RELEASE_PUBKEY=$env:HEIMDALL_E2E_RELEASE_PUBKEY"
+    }
     if (-not $CurlLibDir) {
       $curlOut = Join-Path $work 'libcurl'
       & (Join-Path $PSScriptRoot 'build-libcurl.ps1') -OutDir $curlOut # throws on failure

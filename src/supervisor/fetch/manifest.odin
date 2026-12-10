@@ -36,6 +36,14 @@ PINNED_KEY_FILES := [?]string {
 	#load("../../../scripts/release/minisign/heimdall-release-2.pub", string),
 }
 
+// E2E_RELEASE_PUBKEY is the base64 key line of an ephemeral minisign key, pinned
+// next to the release keys ONLY in the bridge lifecycle e2e build
+// (.github/workflows/bridge-lifecycle-e2e.yml, tests/e2e/releaseSigning.mjs), so
+// that e2e can sign the update it hands the Hub. Release builds never pass
+// -define:HEIMDALL_E2E_RELEASE_PUBKEY, and the build scripts refuse it alongside a
+// release version (scripts/unix/build-binaries.sh, scripts/windows/build.ps1).
+E2E_RELEASE_PUBKEY :: #config(HEIMDALL_E2E_RELEASE_PUBKEY, "")
+
 MANIFEST_KIND :: "heimdall-release-manifest"
 MANIFEST_SCHEMA :: 1
 
@@ -102,7 +110,12 @@ manifest_destroy :: proc(m: ^Manifest, allocator := context.allocator) {
 // pinned_keys parses the embedded key files (temp-allocated).
 pinned_keys :: proc() -> (keys: []Public_Key, err: Error) {
 	out := make([dynamic]Public_Key, 0, len(PINNED_KEY_FILES), context.temp_allocator)
-	for text in PINNED_KEY_FILES {
+	texts := make([dynamic]string, 0, len(PINNED_KEY_FILES) + 1, context.temp_allocator)
+	append(&texts, ..PINNED_KEY_FILES[:])
+	when E2E_RELEASE_PUBKEY != "" {
+		append(&texts, e2e_pin_text(E2E_RELEASE_PUBKEY))
+	}
+	for text in texts {
 		k := parse_public_key(text) or_return
 		for other in out {
 			if other.key_id == k.key_id do return nil, fail(.Key_Unpinned, "duplicate pinned key id %s", k.key_id)
@@ -111,6 +124,11 @@ pinned_keys :: proc() -> (keys: []Public_Key, err: Error) {
 	}
 	if len(out) == 0 do return nil, fail(.Key_Unpinned, "no pinned keys")
 	return out[:], {}
+}
+
+// e2e_pin_text renders a bare base64 key line as a minisign public key file.
+e2e_pin_text :: proc(key_line: string) -> string {
+	return strings.concatenate({"untrusted comment: heimdall e2e ephemeral release key\n", key_line, "\n"}, context.temp_allocator)
 }
 
 @(private)

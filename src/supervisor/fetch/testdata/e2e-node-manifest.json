@@ -1,0 +1,1 @@
+{"commit":"0000000000000000000000000000000000000000","journal_schema":0,"key_id":"0D4DD6FE65122F84","kind":"heimdall-release-manifest","min_engine":0,"schema":1,"tag":"v1.2.3","targets":{"linux-amd64":{"asset":"heimdall-local-linux-amd64-v1.2.3.tar.gz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":3}},"version":"1.2.3"}

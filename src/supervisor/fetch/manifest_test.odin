@@ -288,3 +288,34 @@ test_valid_tag :: proc(t: ^testing.T) {
 		testing.expectf(t, !valid_tag(bad), "%s invalid", bad)
 	}
 }
+
+// The bridge lifecycle e2e signs its update with tests/e2e/releaseSigning.mjs (Node
+// crypto, not minisign) and pins the key with -define:HEIMDALL_E2E_RELEASE_PUBKEY.
+// This fixture came from that helper with an ephemeral key whose secret was
+// discarded, so a format drift between the helper and the verifier fails here
+// rather than only in the e2e. Default builds pin no e2e key.
+E2E_NODE_MANIFEST :: #load("testdata/e2e-node-manifest.json")
+E2E_NODE_SIGNATURE :: #load("testdata/e2e-node-manifest.json.minisig")
+E2E_NODE_KEY_LINE :: "RWSELxJl/tZNDeqAE75ezpKrh0BDuFpjeytHt77mOlApRXO5Cp9tGlrL"
+
+@(test)
+test_e2e_helper_signature_verifies_with_its_pinned_line :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	k, kerr := parse_public_key(e2e_pin_text(E2E_NODE_KEY_LINE))
+	testing.expectf(t, kerr == nil, "e2e key line parses: %v", kerr)
+	pins := []Public_Key{k}
+	m, err := verify_manifest(E2E_NODE_MANIFEST, E2E_NODE_SIGNATURE, {target = "linux-amd64", now = 1_800_000_000, check_expiry = true, pins = pins,
+		expected_tag = "v1.2.3", expected_asset = "heimdall-local-linux-amd64-v1.2.3.tar.gz"}, context.temp_allocator)
+	testing.expectf(t, err == nil, "verify: %v", err)
+	testing.expect_value(t, m.key_id, k.key_id)
+	testing.expect_value(t, m.size, 3)
+}
+
+@(test)
+test_default_build_pins_no_e2e_key :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	testing.expect_value(t, E2E_RELEASE_PUBKEY, "")
+	keys, err := pinned_keys()
+	testing.expectf(t, err == nil, "pinned keys: %v", err)
+	testing.expect_value(t, len(keys), len(PINNED_KEY_FILES))
+}

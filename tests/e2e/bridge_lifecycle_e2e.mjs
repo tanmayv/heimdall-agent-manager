@@ -26,6 +26,7 @@
 //   node --import ./tests/helpers/vaultEndpointHarness.ts tests/e2e/bridge_lifecycle_e2e.mjs
 
 import { startNats } from './natsServer.mjs';
+import { signReleaseManifest } from './releaseSigning.mjs';
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process';
 
 // These are background probes, including on a developer's Windows desktop.
@@ -33,6 +34,7 @@ const spawn = (command, args, options = {}) => nodeSpawn(command, args, { ...opt
 const spawnSync = (command, args, options = {}) => nodeSpawnSync(command, args, { ...options, windowsHide: true });
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -490,14 +492,40 @@ async function main() {
   await step('5b hub-initiated update is accepted by the installed service and it reconnects', async () => {
     const bridge = (await bridgesOf(B)).find((b) => b.bridge_id === S.b.bridgeId);
     expect(bridge && bridge.version && bridge.target, `the hub knows the bridge version/target (${JSON.stringify(bridge)})`);
+    // A Hub update is accepted only as an http(s) bundle whose signed release
+    // manifest verifies with a pinned key (50d9812). CI pins an ephemeral key in
+    // this build (-define:HEIMDALL_E2E_RELEASE_PUBKEY) and hands its secret half to
+    // this step; the bundle, manifest and signature are served over loopback HTTP
+    // side by side, as release assets are.
+    const keyDir = process.env.HEIMDALL_E2E_RELEASE_KEY_DIR || '';
+    expect(keyDir && fs.existsSync(keyDir), 'HEIMDALL_E2E_RELEASE_KEY_DIR names the ephemeral release key this bridge was built with (tests/e2e/releaseSigning.mjs)');
     const work = path.join(ROOT, 'hub-update');
     fs.rmSync(work, { recursive: true, force: true });
     fs.cpSync(path.dirname(BRIDGE_BIN), path.join(work, 'pkg', 'bin'), { recursive: true });
-    const tarball = path.join(work, 'ham-bridge-e2e-update.tar.gz');
+    const tag = `v${bridge.version}`;
+    // The release asset name the bridge expects (bridge_release_bundle_name); the
+    // bridge unpacks it with `tar -xzf` on every OS.
+    const asset = `heimdall-local-${bridge.target}-${tag}${bridge.target.startsWith('windows-') ? '.zip' : '.tar.gz'}`;
+    const tarball = path.join(work, asset);
     const tar = spawnSync('tar', ['-czf', path.relative(path.join(work, 'pkg'), tarball), 'bin'], { cwd: path.join(work, 'pkg'), encoding: 'utf8' });
     expect(tar.status === 0, `packed the update bundle (exit ${tar.status}) ${tar.stderr}`);
-    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
-    fs.writeFileSync(path.join(ROOT, 'hub', 'update-manifest.json'), JSON.stringify({ version: bridge.version, commit_sha: '', targets: { [bridge.target]: { tarball_url: tarball, sha256 } } }));
+    const bundleBytes = fs.readFileSync(tarball);
+    const sha256 = crypto.createHash('sha256').update(bundleBytes).digest('hex');
+    const MANIFEST = 'heimdall-release-manifest.json';
+    const signed = signReleaseManifest(keyDir, { tag, target: bridge.target, asset, size: bundleBytes.length, sha256 });
+    fs.writeFileSync(path.join(work, MANIFEST), signed.manifest);
+    fs.writeFileSync(path.join(work, `${MANIFEST}.minisig`), signed.signature);
+    const served = new Set([asset, MANIFEST, `${MANIFEST}.minisig`]);
+    const assets = createHttpServer((req, res) => {
+      const name = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname.slice(1));
+      if (req.method !== 'GET' || !served.has(name)) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      fs.createReadStream(path.join(work, name)).pipe(res);
+    });
+    await new Promise((resolve) => assets.listen(0, '127.0.0.1', resolve));
+    children.push({ kill: () => assets.close() });
+    const tarballUrl = `http://127.0.0.1:${assets.address().port}/${encodeURIComponent(asset)}`;
+    fs.writeFileSync(path.join(ROOT, 'hub', 'update-manifest.json'), JSON.stringify({ version: bridge.version, commit_sha: '', targets: { [bridge.target]: { tarball_url: tarballUrl, sha256 } } }));
     const offered = (await bridgesOf(B)).find((b) => b.bridge_id === S.b.bridgeId);
     expect(offered?.update_artifact_available === true && offered?.latest_source === 'manifest', `the hub offers the manifest bundle (${JSON.stringify(offered)})`);
     // Change just the installed fixture so this same-version update must
