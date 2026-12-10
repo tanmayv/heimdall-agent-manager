@@ -556,6 +556,10 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	add(&checks, "clone", exists, clone if exists else "no clone of this repo on this machine", link_fix)
 	if !exists do return delivery_json(Delivery_Doctor{checks = checks[:]}), ""
 	clone_kind := delivery_clone_kind(home, q.repo_id, clone)
+	// No destination from the hub: check against the clone's default branch,
+	// as the merge will.
+	q := q
+	if q.dest == "" do q.dest = delivery_default_dest(g, clone)
 	has_origin := delivery_has_origin(g, clone)
 	if q.remote_url != "" {
 		matches := delivery_origin_identity(g, clone) == q.remote_url

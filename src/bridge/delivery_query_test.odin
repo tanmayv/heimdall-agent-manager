@@ -208,6 +208,14 @@ test_delivery_doctor_names_each_problem_and_its_fix :: proc(t: ^testing.T) {
 		testing.expectf(t, failed["committed"] && failed["pushed"] && len(failed) == 2, "checks: %v", doc.checks)
 		for c in doc.checks do if c.name == "push access" do testing.expect(t, c.ok, c.detail)
 	}
+	// No destination from the hub: the destination and push checks still run,
+	// against the clone's default branch.
+	q2.dest = ""
+	if dq_run(t, &d, "delivery_probe", "doctor", q2, &doc) {
+		names := make(map[string]bool, context.temp_allocator)
+		for c in doc.checks do names[c.name] = true
+		testing.expectf(t, names["destination"] && names["push access"], "checks: %v", doc.checks)
+	}
 }
 
 @(test)
