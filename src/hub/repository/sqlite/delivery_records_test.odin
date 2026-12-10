@@ -23,7 +23,7 @@ dr_fixture :: proc(t: ^testing.T, f: ^DR_Fixture) -> bool {
 	opened: bool
 	f.conn, opened, _ = open(":memory:")
 	if !testing.expect(t, opened) do return false
-	migrated, err := run_migrations(&f.conn, stop_before = "363_delivery_records.sql")
+	migrated, err := run_migrations(&f.conn, stop_before = "366_delivery_records.sql")
 	if !testing.expect(t, migrated, err.message) do return false
 	// A project with a repo URL before the migration becomes a repo record.
 	seeded := exec(&f.conn, `
@@ -506,7 +506,7 @@ test_applied_migrations_are_reported_once :: proc(t: ^testing.T) {
 	applied := take_applied_migrations()
 	defer { for n in applied do delete(n, runtime.heap_allocator()); delete(applied, runtime.heap_allocator()) }
 	found := false
-	for n in applied do if n == "366_tasks_fts_update_of_text.sql" do found = true
+	for n in applied do if n == "369_tasks_fts_update_of_text.sql" do found = true
 	testing.expectf(t, found, "a new database reports migration 366 (%d reported)", len(applied))
 	again := take_applied_migrations()
 	testing.expect_value(t, len(again), 0)

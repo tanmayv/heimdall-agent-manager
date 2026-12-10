@@ -990,11 +990,11 @@ MIGRATION_363_EXTENSION_VERSION_SYNC :: #load("migrations/363_extension_version_
 MIGRATION_364_EXTENSION_VERSION_SYNC :: #load("migrations/364_extension_version_sync_0_5_147.sql", string)
 
 MIGRATION_365_EXTENSION_VERSION_SYNC :: #load("migrations/365_extension_version_sync_0_5_148.sql", string)
-MIGRATION_363_DELIVERY_RECORDS :: #load("migrations/363_delivery_records.sql", string)
+MIGRATION_366_DELIVERY_RECORDS :: #load("migrations/366_delivery_records.sql", string)
 
-MIGRATION_364_REPO_CLONE_URL :: #load("migrations/364_repo_clone_url.sql", string)
-MIGRATION_365_MACHINE_REPOS :: #load("migrations/365_machine_repos.sql", string)
-MIGRATION_366_TASKS_FTS_UPDATE_OF_TEXT :: #load("migrations/366_tasks_fts_update_of_text.sql", string)
+MIGRATION_367_REPO_CLONE_URL :: #load("migrations/367_repo_clone_url.sql", string)
+MIGRATION_368_MACHINE_REPOS :: #load("migrations/368_machine_repos.sql", string)
+MIGRATION_369_TASKS_FTS_UPDATE_OF_TEXT :: #load("migrations/369_tasks_fts_update_of_text.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1419,10 +1419,10 @@ migration_order :: [?]string {
 	"363_extension_version_sync_0_5_146.sql",
 	"364_extension_version_sync_0_5_147.sql",
 	"365_extension_version_sync_0_5_148.sql",
-	"363_delivery_records.sql",
-	"364_repo_clone_url.sql",
-	"365_machine_repos.sql",
-	"366_tasks_fts_update_of_text.sql",
+	"366_delivery_records.sql",
+	"367_repo_clone_url.sql",
+	"368_machine_repos.sql",
+	"369_tasks_fts_update_of_text.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2094,10 +2094,10 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "365_extension_version_sync_0_5_148.sql" do return strings.clone(MIGRATION_365_EXTENSION_VERSION_SYNC)
 	if name == "364_extension_version_sync_0_5_147.sql" do return strings.clone(MIGRATION_364_EXTENSION_VERSION_SYNC)
 	if name == "363_extension_version_sync_0_5_146.sql" do return strings.clone(MIGRATION_363_EXTENSION_VERSION_SYNC)
-	if name == "364_repo_clone_url.sql" do return strings.clone(MIGRATION_364_REPO_CLONE_URL)
-	if name == "365_machine_repos.sql" do return strings.clone(MIGRATION_365_MACHINE_REPOS)
-	if name == "366_tasks_fts_update_of_text.sql" do return strings.clone(MIGRATION_366_TASKS_FTS_UPDATE_OF_TEXT)
-	if name == "363_delivery_records.sql" do return strings.clone(MIGRATION_363_DELIVERY_RECORDS)
+	if name == "367_repo_clone_url.sql" do return strings.clone(MIGRATION_367_REPO_CLONE_URL)
+	if name == "368_machine_repos.sql" do return strings.clone(MIGRATION_368_MACHINE_REPOS)
+	if name == "369_tasks_fts_update_of_text.sql" do return strings.clone(MIGRATION_369_TASKS_FTS_UPDATE_OF_TEXT)
+	if name == "366_delivery_records.sql" do return strings.clone(MIGRATION_366_DELIVERY_RECORDS)
 	if name == "362_extension_version_sync_0_5_145.sql" do return strings.clone(MIGRATION_362_EXTENSION_VERSION_SYNC)
 	if name == "361_extension_version_sync_0_5_144.sql" do return strings.clone(MIGRATION_361_EXTENSION_VERSION_SYNC)
 	if name == "360_bridge_telemetry_global.sql" do return strings.clone(MIGRATION_360_BRIDGE_TELEMETRY_GLOBAL)
