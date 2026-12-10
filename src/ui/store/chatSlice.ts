@@ -9,7 +9,6 @@ const DEFAULT_DAEMON_URL = 'http://127.0.0.1:49322';
 const DEFAULT_USER_ID = '';
 const DAEMON_PROFILES_KEY = 'odin.daemonProfiles';
 export const GUIDE_AGENT_ID = 'guide@heimdall';
-const CHAT_OPTIMISTIC_GRACE_MS = 30_000;
 
 function getStoredValue(key: string, fallback: string): string {
   try {
@@ -81,152 +80,9 @@ function createClientInstanceId() {
   return clientInstanceId;
 }
 
-function extractMessageArtifactIds(message: any): string[] | undefined {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const push = (value: any) => {
-    const raw = typeof value === 'object' && value !== null
-      ? String(value.artifact_id || value.artifactId || value.id || '')
-      : String(value || '');
-    const id = raw.replace(/^artifact:\/\//i, '').trim();
-    if (!id || seen.has(id)) return;
-    seen.add(id);
-    out.push(id);
-  };
-  const direct = message?.artifact_ids ?? message?.artifactIds;
-  if (Array.isArray(direct)) direct.forEach(push);
-  const json = message?.artifact_ids_json ?? message?.artifactIdsJson;
-  if (typeof json === 'string' && json.trim()) {
-    try {
-      const parsed = JSON.parse(json);
-      if (Array.isArray(parsed)) parsed.forEach(push);
-    } catch (_err) {}
-  } else if (Array.isArray(json)) {
-    json.forEach(push);
-  }
-  const body = String(message?.body || '');
-  const re = /artifact:\/\/([A-Za-z0-9._:-]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(body)) !== null) push(match[1]);
-  return out.length ? out : undefined;
-}
-
-function mapMessage(message: any) {
-  const createdUnixMs = Number(message.created_unix_ms ?? message.createdUnixMs ?? 0) || (message.created_at || message.createdAt ? Date.parse(message.created_at || message.createdAt) : 0) || 0;
-  const createdTime = createdUnixMs ? new Date(createdUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
-  const deliveredUnixMs = Number(message.delivered_unix_ms ?? message.deliveredUnixMs ?? 0) || (message.delivered_at || message.deliveredAt ? Date.parse(message.delivered_at || message.deliveredAt) : 0) || 0;
-  const readUnixMs = Number(message.read_unix_ms ?? message.readUnixMs ?? 0) || (message.read_at || message.readAt ? Date.parse(message.read_at || message.readAt) : 0) || 0;
-  const deliveryFailedUnixMs = Number(message.delivery_failed_unix_ms ?? message.deliveryFailedUnixMs ?? 0) || (message.delivery_failed_at || message.deliveryFailedAt ? Date.parse(message.delivery_failed_at || message.deliveryFailedAt) : 0) || 0;
-  return {
-    id: message.message_id ?? message.id,
-    author: message.direction === 'user_to_agent' || message.author === 'user' ? 'user' : 'agent',
-    body: message.body,
-    timestamp: createdTime || message.timestamp || '',
-    createdUnixMs,
-    deliveredAt: deliveredUnixMs > 0 ? new Date(deliveredUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (message.deliveredAt || ''),
-    deliveredUnixMs,
-    readAt: readUnixMs > 0 ? new Date(readUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (message.readAt || ''),
-    readUnixMs,
-    deliveryFailedAt: deliveryFailedUnixMs > 0 ? new Date(deliveryFailedUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (message.deliveryFailedAt || ''),
-    deliveryFailedUnixMs,
-    deliveryError: message.delivery_error ?? message.deliveryError ?? '',
-    interrupt: !!message.interrupt,
-    artifactIds: extractMessageArtifactIds(message),
-    metadata: message.metadata ?? message.metadata_json,
-    messageStatus: message.messageStatus ?? message.message_status,
-    sending: Boolean(message.sending),
-    optimistic: Boolean(message.optimistic),
-    error: Boolean(message.error),
-  };
-}
-
-function mergeMessage(existing: any, incoming: any) {
-  const deliveredUnixMs = Math.max(Number(existing.deliveredUnixMs || 0), Number(incoming.deliveredUnixMs || 0));
-  const readUnixMs = Math.max(Number(existing.readUnixMs || 0), Number(incoming.readUnixMs || 0));
-  const deliveryFailedUnixMs = Math.max(Number(existing.deliveryFailedUnixMs || 0), Number(incoming.deliveryFailedUnixMs || 0));
-  const merged = { ...existing, ...incoming, deliveredUnixMs, readUnixMs, deliveryFailedUnixMs };
-  return {
-    ...merged,
-    body: incoming.body ?? existing.body,
-    timestamp: incoming.timestamp || existing.timestamp,
-    deliveredAt: deliveredUnixMs > 0 ? new Date(deliveredUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (incoming.deliveredAt || existing.deliveredAt || ''),
-    readAt: readUnixMs > 0 ? new Date(readUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (incoming.readAt || existing.readAt || ''),
-    deliveryFailedAt: deliveryFailedUnixMs > 0 ? new Date(deliveryFailedUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : (incoming.deliveryFailedAt || existing.deliveryFailedAt || ''),
-    sending: false,
-    optimistic: false,
-    error: deliveryFailedUnixMs > 0 ? false : (existing.error && !incoming.id ? existing.error : false),
-  };
-}
-
-function patchMessageStatus(messages: any[], status: any) {
-  const messageId = String(status.messageId || status.message_id || '');
-  const readUnixMs = Number(status.readUnixMs ?? status.read_unix_ms ?? 0);
-  const deliveredUnixMs = Number(status.deliveredUnixMs ?? status.delivered_unix_ms ?? 0);
-  const deliveryFailedUnixMs = Number(status.deliveryFailedUnixMs ?? status.delivery_failed_unix_ms ?? 0);
-  const deliveryError = String(status.deliveryError ?? status.delivery_error ?? '');
-  for (const message of messages || []) {
-    const matchesId = messageId && String(message.id || '') === messageId;
-    const matchesReadWatermark = !messageId && readUnixMs > 0 && message.author === 'user' && Number(message.createdUnixMs || 0) <= readUnixMs;
-    if (!matchesId && !matchesReadWatermark) continue;
-    if (deliveredUnixMs > 0 && deliveredUnixMs > Number(message.deliveredUnixMs || 0)) {
-      message.deliveredUnixMs = deliveredUnixMs;
-      message.deliveredAt = new Date(deliveredUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-    if (readUnixMs > 0 && readUnixMs > Number(message.readUnixMs || 0)) {
-      message.readUnixMs = readUnixMs;
-      message.readAt = new Date(readUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    }
-    if (deliveryFailedUnixMs > 0 && deliveryFailedUnixMs > Number(message.deliveryFailedUnixMs || 0)) {
-      message.deliveryFailedUnixMs = deliveryFailedUnixMs;
-      message.deliveryFailedAt = new Date(deliveryFailedUnixMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      message.deliveryError = deliveryError || message.deliveryError || 'delivery failed';
-    }
-    message.sending = false;
-    message.optimistic = false;
-  }
-}
-
-function isRecentOptimisticMessage(message: any): boolean {
-  if (!message) return false;
-  const marker = Boolean(message.sending || message.optimistic || String(message.id || '').startsWith('local_'));
-  if (!marker) return false;
-  const at = Number(message.deliveredUnixMs || message.createdUnixMs || 0);
-  return Boolean(message.sending) || !at || Date.now() - at < CHAT_OPTIMISTIC_GRACE_MS;
-}
-
-function mergeMessages(existingMessages: any[], incomingMessages: any[]) {
-  const result = [...existingMessages];
-  for (const incoming of incomingMessages) {
-    const byId = result.findIndex((m: any) => m.id === incoming.id);
-    if (byId >= 0) {
-      result[byId] = mergeMessage(result[byId], incoming);
-      continue;
-    }
-    const optimisticIndex = incoming.author === 'user'
-      ? result.findIndex((m: any) => m.author === 'user' && m.body === incoming.body && (m.sending || m.optimistic || String(m.id).startsWith('local_')))
-      : -1;
-    if (optimisticIndex >= 0) {
-      result[optimisticIndex] = mergeMessage(result[optimisticIndex], incoming);
-    } else {
-      result.push(incoming);
-    }
-  }
-  return result;
-}
-
 function applyReceivedChatPage(state: any, payload: any) {
   const { agentId: payloadAgentId, messages, nextCursor, isAppend, markedRead } = payload || {};
   if (!payloadAgentId) return;
-  if (!state.chats[payloadAgentId]) {
-    state.chats[payloadAgentId] = [];
-  }
-  if (isAppend) {
-    state.chats[payloadAgentId] = mergeMessages(messages || [], state.chats[payloadAgentId]);
-  } else {
-    const optimistic = state.chats[payloadAgentId].filter(isRecentOptimisticMessage);
-    const unmatchedOptimistic = optimistic.filter((local: any) => !(messages || []).some((server: any) => server.id === local.id || (server.author === local.author && server.body === local.body)));
-    state.chats[payloadAgentId] = [...(messages || []), ...unmatchedOptimistic];
-  }
   state.chatsCursor[payloadAgentId] = Number(nextCursor || 0);
   state.chatsHasMore[payloadAgentId] = Number(nextCursor || 0) > 0;
 
@@ -291,9 +147,8 @@ export const fetchSelectedChat = createAsyncThunk(
         return false;
       }
       const isSelected = agentId === state.selectedAgentId;
-      const isCached = Boolean(state.chats?.[agentId]);
       const hasExplicitAgentId = typeof payload === 'string' || Boolean(payload && typeof payload === 'object' && payload.agentId);
-      if (!hasExplicitAgentId && !isSelected && !isCached) {
+      if (!hasExplicitAgentId && !isSelected) {
         return false;
       }
     }
@@ -367,7 +222,6 @@ const initialState = {
   // list_chats on explicit triggers only; the sidebar uses these for ordering +
   // titles instead of locally-loaded messages.
   conversationSummaryById: {} as Record<string, any>,
-  chats: {},
   chatsCursor: {} as Record<string, number>,   // Track cursor per agent (identity)
   chatsHasMore: {} as Record<string, boolean>,  // Track if there are more messages per agent
   sending: false,
@@ -412,7 +266,6 @@ const chatSlice = createSlice({
       state.session.error = '';
       state.selectedAgentId = '';
       state.conversationSummaryById = {};
-      state.chats = {};
       state.chatsCursor = {};
       state.chatsHasMore = {};
       state.sending = false;
@@ -469,8 +322,7 @@ const chatSlice = createSlice({
         state.session.clientInstanceId = newClientInstanceId();
         state.session.clientToken = '';
         state.session.lastChatEvent = null;
-        state.chats = {};
-        state.chatsCursor = {};
+          state.chatsCursor = {};
         state.chatsHasMore = {};
         state.fetchingChatsByAgentId = {};
         state.selectedAgentId = '';
@@ -555,18 +407,6 @@ const chatSlice = createSlice({
         completedUnixMs: r.completed_unix_ms,
       }));
     },
-    appendMessage(state, action) {
-      const { agentId, message } = action.payload;
-      if (!state.chats[agentId]) {
-        state.chats[agentId] = [];
-      }
-      state.chats[agentId] = mergeMessages(state.chats[agentId], [mapMessage(message)]);
-    },
-    patchChatMessageStatus(state, action) {
-      const agentId = action.payload?.agentId || action.payload?.agent_instance_id || '';
-      if (!agentId || !state.chats[agentId]) return;
-      patchMessageStatus(state.chats[agentId], action.payload || {});
-    },
     receiveChatPage(state, action) {
       applyReceivedChatPage(state, action.payload);
     },
@@ -640,95 +480,27 @@ const chatSlice = createSlice({
       .addCase(sendGuideMessage.pending, (state: any, action) => {
         state.guideSending = true;
         state.session.error = '';
-        const { body, tempId } = action.meta.arg;
-        if (!state.chats[GUIDE_AGENT_ID]) state.chats[GUIDE_AGENT_ID] = [];
-        state.chats[GUIDE_AGENT_ID].push({
-          id: tempId,
-          author: 'user',
-          body,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          sending: true,
-          readUnixMs: 0,
-          deliveredUnixMs: 0,
-          createdUnixMs: Date.now(),
-          optimistic: true,
-        });
       })
       .addCase(sendGuideMessage.fulfilled, (state: any, action) => {
         state.guideSending = false;
-        const { tempId } = action.meta.arg;
-        const { messageId } = action.payload;
-        const msg = (state.chats[GUIDE_AGENT_ID] || []).find((m: any) => m.id === tempId);
-        if (msg) {
-          msg.id = messageId;
-          msg.sending = false;
-          msg.deliveredUnixMs = Date.now();
-          msg.optimistic = true;
-        }
       })
       .addCase(sendGuideMessage.rejected, (state: any, action) => {
         state.guideSending = false;
-        const { tempId } = action.meta.arg;
-        const msg = (state.chats[GUIDE_AGENT_ID] || []).find((m: any) => m.id === tempId);
-        if (msg) {
-          msg.sending = false;
-          msg.error = true;
-        }
         state.session.error = action.error.message || 'Failed to send guide message';
       })
-      .addCase(sendMessageToSelectedAgent.pending, (state: any, action) => {
+      .addCase(sendMessageToSelectedAgent.pending, (state: any) => {
         state.sending = true;
         state.session.error = '';
-        const { body, tempId, agentId: explicitAgentId, artifactIds } = action.meta.arg;
-        const agentId = explicitAgentId || state.selectedAgentId;
-        if (agentId && tempId) {
-          if (!state.chats[agentId]) {
-            state.chats[agentId] = [];
-          }
-          state.chats[agentId].push({
-            id: tempId,
-            author: 'user',
-            body,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            sending: true,
-            readUnixMs: 0,
-            deliveredUnixMs: 0,
-            createdUnixMs: Date.now(),
-            optimistic: true,
-            artifactIds,
-          });
-        }
       })
-      .addCase(sendMessageToSelectedAgent.fulfilled, (state: any, action) => {
+      .addCase(sendMessageToSelectedAgent.fulfilled, (state: any) => {
         state.sending = false;
-        const { tempId, agentId: explicitAgentId } = action.meta.arg;
-        const agentId = action.payload.agentId || explicitAgentId || state.selectedAgentId;
-        const { messageId } = action.payload;
-        if (agentId && tempId && state.chats[agentId]) {
-          const msg = state.chats[agentId].find((m: any) => m.id === tempId);
-          if (msg) {
-            msg.id = messageId;
-            msg.sending = false;
-            msg.deliveredUnixMs = Date.now();
-            msg.optimistic = true;
-          }
-        }
       })
       .addCase(sendMessageToSelectedAgent.rejected, (state: any, action) => {
         state.sending = false;
-        const { tempId, agentId: explicitAgentId } = action.meta.arg;
-        const agentId = explicitAgentId || state.selectedAgentId;
-        if (agentId && tempId && state.chats[agentId]) {
-          const msg = state.chats[agentId].find((m: any) => m.id === tempId);
-          if (msg) {
-            msg.sending = false;
-            msg.error = true;
-          }
-        }
         state.session.error = action.error.message || 'Failed to send message';
       });
   },
 });
 
-export const { selectAgent, setView, setDaemonUrl, addDaemonProfile, renameDaemonProfile, removeDaemonProfile, updateSessionConfig, clearUserClientState, userWsConnecting, userWsConnected, userWsDisconnected, userWsError, chatEventReceived, testStartReceived, testDoneReceived, setTestRuns, appendMessage, patchChatMessageStatus, receiveChatPage, openGuidePanel, closeGuidePanel, toggleGuidePanel } = chatSlice.actions;
+export const { selectAgent, setView, setDaemonUrl, addDaemonProfile, renameDaemonProfile, removeDaemonProfile, updateSessionConfig, clearUserClientState, userWsConnecting, userWsConnected, userWsDisconnected, userWsError, chatEventReceived, testStartReceived, testDoneReceived, setTestRuns, receiveChatPage, openGuidePanel, closeGuidePanel, toggleGuidePanel } = chatSlice.actions;
 export default chatSlice.reducer;
