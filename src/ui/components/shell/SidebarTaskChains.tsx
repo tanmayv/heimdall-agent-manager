@@ -17,7 +17,7 @@ import { readSidebarChainPreferences, sidebarChainPreferencesKey, SidebarChainFi
 import { useSidebarChainGroups, type SidebarGroupPage } from './useSidebarChainGroups';
 import { useChainIndicatorRefresh } from './useChainIndicatorRefresh';
 import { SidebarChainRow } from './SidebarChainRow';
-import { groupSummary, hiddenForQuery } from './sidebarChainModel';
+import { groupSummary, groupSummaryText, hiddenForQuery } from './sidebarChainModel';
 import { VaultText } from '../vault/VaultText';
 import {
   filterHomeChains, homeChainsFromSearchHits,
@@ -233,7 +233,11 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
             if (trimmed && !rows.length) return null;
             const label = prefs.mode === 'none' ? '' : group.key === 'pending' ? 'With pending work' :
               group.key === 'active_agents' ? 'With active agents' : group.label;
-            const summary = label ? groupSummary(group.items.map(chain => indicatorsFor(chain.chainId))) : '';
+            // Every row loaded: count the live rows. Otherwise the server's count
+            // covers the chains past the loaded page.
+            const summary = !label ? '' : group.items.length >= group.total || !group.summary
+              ? groupSummary(group.items.map(chain => indicatorsFor(chain.chainId)))
+              : groupSummaryText(group.summary);
             return <ChainGroup key={key} group={group} label={label} summary={summary}
               collapsed={prefs.mode !== 'none' && collapsed.has(key)}
               toggle={() => setCollapsed(current => {
@@ -287,8 +291,9 @@ function ChainGroup({ group, label, summary, collapsed, toggle, scrollRoot, acti
   return (
     <div data-chain-group={key}>
       {label ? (
-        <button type="button" id={bodyId + '-label'} aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
-          className="flex min-h-9 w-full items-center gap-1 rounded-md px-1.5 text-left text-[11px] text-muted hover:bg-neutral-soft md:min-h-7">
+        <button type="button" id={bodyId + '-label'} data-debug-id={'sidebar-chain-group-toggle-' + key}
+          aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
+          className="flex min-h-11 w-full items-center gap-1 rounded-md px-1.5 text-left text-[11px] text-muted hover:bg-neutral-soft md:min-h-7">
           <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
           <span className="min-w-0 truncate font-medium"><VaultText value={label} fallback={key} /></span>
           <span className="shrink-0 tabular-nums">· {group.total}</span>
@@ -298,7 +303,8 @@ function ChainGroup({ group, label, summary, collapsed, toggle, scrollRoot, acti
       <div id={bodyId} hidden={collapsed}
         tabIndex={scrollable ? 0 : undefined} role={scrollable ? 'region' : undefined}
         aria-labelledby={scrollable ? bodyId + '-label' : undefined}
-        className={scrollable ? 'max-h-[14.25rem] overflow-y-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent' : undefined}>
+        // On a phone the drawer scrolls as one list: no scroll area inside it.
+        className={scrollable ? 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent md:max-h-[14.25rem] md:overflow-y-auto' : undefined}>
         {!collapsed ? (
           <>
             <ul aria-labelledby={label ? bodyId + '-label' : undefined} aria-label={label ? undefined : 'Task chains'} aria-busy={paging}

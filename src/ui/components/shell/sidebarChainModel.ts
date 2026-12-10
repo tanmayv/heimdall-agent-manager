@@ -1,5 +1,6 @@
 import type { ChainIndicators } from '../../api/endpoints/chainIndicators';
 import type { SidebarChainQuery } from '../../api/endpoints/tasks';
+import type { SidebarGroupSummary } from '../../api/endpoints/tasks';
 
 /**
  * Compact sidebar chain rows: one glyph says the most urgent state, a small
@@ -78,14 +79,19 @@ export function hiddenForQuery(query: SidebarChainQuery, groupKey: string): RowH
 /** Group header summary of the loaded rows: "1 needs you · 2 to land", most
  * urgent first, at most two parts, empty when nothing needs a look. */
 export function groupSummary(rows: Array<ChainIndicators | undefined>): string {
-  let needsYou = 0; let blocked = 0; let stalled = 0; let toLand = 0;
+  const counts: SidebarGroupSummary = { needsYou: 0, blocked: 0, stalled: 0, toLand: 0, partial: false };
   for (const ind of rows) {
     const v = chainVerdict(ind);
-    if (v === 'needs_you') needsYou++;
-    else if (v === 'blocked') blocked++;
-    else if (v === 'stalled') stalled++;
-    if (ind && ind.toLand > 0) toLand++;
+    if (v === 'needs_you') counts.needsYou++;
+    else if (v === 'blocked') counts.blocked++;
+    else if (v === 'stalled') counts.stalled++;
+    if (ind && ind.toLand > 0) counts.toLand++;
   }
+  return groupSummaryText(counts);
+}
+
+/** The header's right side: the two most urgent counts. */
+export function groupSummaryText({ needsYou, blocked, stalled, toLand }: SidebarGroupSummary): string {
   const parts: string[] = [];
   if (needsYou) parts.push(`${needsYou} need${needsYou === 1 ? 's' : ''} you`);
   if (blocked) parts.push(`${blocked} blocked`);

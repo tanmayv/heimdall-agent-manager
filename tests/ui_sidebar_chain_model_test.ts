@@ -78,3 +78,9 @@ test('the wire mirrors normalize and reject malformed rows', () => {
   assert.equal(normalizeChainSidebarAgent({ agent_instance_id: 'i', running: 'yes', coordinator: true })?.running, false);
   assert.equal(normalizeChainSidebarAgent({}), undefined);
 });
+
+test('groupSummaryText keeps the two most urgent counts', async () => {
+  const { groupSummaryText } = await import('../src/ui/components/shell/sidebarChainModel.ts');
+  assert.equal(groupSummaryText({ needsYou: 0, blocked: 3, stalled: 1, toLand: 2, partial: false }), '3 blocked · 1 stalled');
+  assert.equal(groupSummaryText({ needsYou: 0, blocked: 0, stalled: 0, toLand: 0, partial: false }), '');
+});

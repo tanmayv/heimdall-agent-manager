@@ -146,3 +146,29 @@ INSERT INTO task_chain_members(chain_id,agent_instance_id,agent_id,owner_user_id
 	testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status='launching' WHERE agent_instance_id='inst_l';"))
 	testing.expect_value(t, active(&conn), "1")
 }
+
+// A group's summary counts every chain of the group, including those past
+// the listed page.
+@(test)
+test_chain_group_summary_counts_chains_past_the_page :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	if !ci_seed(t, &conn) do return
+	repo := new_chain_lists_repository(&conn)
+	for limit in ([]int{1, 5}) {
+		groups, gerr := repo.groups(repo.ctx, "alice", {mode = .none}, limit)
+		if !testing.expect(t, gerr.code == .None, gerr.message) do return
+		if !testing.expect_value(t, len(groups), 1) do return
+		testing.expect_value(t, len(groups[0].group.items), min(limit, 2))
+		s, has := groups[0].group.summary.?
+		if !testing.expectf(t, has, "summary at limit %d", limit) do continue
+		// chain_a needs you (pending card) and has work to land; chain_b is done.
+		testing.expect_value(t, s.needs_you, 1)
+		testing.expect_value(t, s.blocked, 0)
+		testing.expect_value(t, s.to_land, 1)
+		testing.expect(t, !s.partial)
+	}
+}

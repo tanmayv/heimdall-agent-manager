@@ -169,7 +169,7 @@ export function SidebarChainFilters({
   return (
     <div className="relative">
       <IconButton ref={trigger} icon="filter" size={mobile ? 'md' : 'sm'}
-        label={count ? TITLE + ' (' + count + ' active filters)' : TITLE}
+        label={count ? TITLE + ' (' + count + (count === 1 ? ' active filter)' : ' active filters)') : TITLE}
         aria-haspopup="dialog" aria-expanded={shown} onClick={() => setOpen(value => !value)}
         className={count || query.mode !== 'none' ? 'text-accent' : 'text-muted'} />
       {count > 0 ? (

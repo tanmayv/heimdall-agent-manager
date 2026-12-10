@@ -29,6 +29,40 @@ Work_Chain_Group :: struct {
 	total: int,
 	items: []Work_Chain_Item,
 	next_cursor: Maybe(string),
+	// Over every chain of the group, not only the listed page (first pages
+	// only; nil on a continuation page).
+	summary: Maybe(Chain_Group_Summary),
+}
+
+// Chain_Group_Summary counts a group's chains by their row verdict (see
+// chain_verdict) and those with work to land. partial: the group was larger
+// than CHAIN_GROUP_SUMMARY_MAX and only its newest chains were counted.
+Chain_Group_Summary :: struct {
+	needs_you, blocked, stalled, to_land: int,
+	partial: bool,
+}
+
+CHAIN_GROUP_SUMMARY_MAX :: 500
+
+// chain_verdict is the row's one glyph, by priority. Mirrors chainVerdict in
+// src/ui/components/shell/sidebarChainModel.ts.
+chain_verdict :: proc(ind: Chain_Indicators) -> string {
+	t := ind.tasks
+	if ind.needs_you > 0 do return "needs_you"
+	if t.blocked > 0 do return "blocked"
+	if t.ready + t.in_progress > 0 && ind.agents_running == 0 do return "stalled"
+	if ind.agents_running > 0 do return "running"
+	if t.total > 0 && t.done + t.cancelled == t.total do return "done"
+	return "idle"
+}
+
+chain_group_summary_add :: proc(s: ^Chain_Group_Summary, ind: Chain_Indicators) {
+	switch chain_verdict(ind) {
+	case "needs_you": s.needs_you += 1
+	case "blocked": s.blocked += 1
+	case "stalled": s.stalled += 1
+	}
+	if ind.to_land > 0 do s.to_land += 1
 }
 
 Work_Chain_Item :: struct {

@@ -110,7 +110,7 @@ export function useSidebarChainGroups(query: SidebarChainQuery, revision: number
         const kept = (old?.items ?? []).filter(item => (home.get(item.chainId) ?? head.key) === head.key);
         const items = uniqueItems([...head.items, ...kept]).sort(byRecent);
         next.set(head.key, old
-          ? { ...old, label: head.label, total: head.total, items }
+          ? { ...old, label: head.label, total: head.total, summary: head.summary, items }
           : { ...head, items: uniqueItems(head.items) });
       }
       run.groups = next;

@@ -219,7 +219,32 @@ wd_groups :: proc(ctx: rawptr,owner: string,q: domain.Work_Group_Query, limit: i
 		if err.code!=.None do return nil,err
 	}
 	if err=wd_fill_indicators(conn,owner,groups); err.code!=.None do return nil,err
+	for &g in groups {
+		if err=wd_fill_summary(conn,owner,q,&g); err.code!=.None do return nil,err
+	}
 	return groups,{}
+}
+
+// wd_fill_summary counts the whole group's verdicts, so a header can say
+// "2 blocked" when those chains are past the listed page.
+wd_fill_summary :: proc(conn: ^Conn, owner: string, q: domain.Work_Group_Query, g: ^domain.Work_Group_Result) -> domain.Domain_Error {
+	s: domain.Chain_Group_Summary
+	if g.group.total<=len(g.group.items) {
+		for item in g.group.items do domain.chain_group_summary_add(&s,item.indicators)
+		g.group.summary=s
+		return {}
+	}
+	limit:=min(g.group.total,domain.CHAIN_GROUP_SUMMARY_MAX)
+	all,err:=wd_group_page_inner(conn,owner,g.group.group_key,q,{limit=limit,total=g.group.total,label=g.group.label})
+	if err.code!=.None do return err
+	ids:=make([dynamic]string,0,len(all.group.items),context.temp_allocator)
+	for item in all.group.items do append(&ids,item.chain_id)
+	found,ierr:=chain_indicators(conn,owner,ids[:])
+	if ierr.code!=.None do return ierr
+	for id in ids do if row,ok:=found[id]; ok do domain.chain_group_summary_add(&s,row)
+	s.partial=g.group.total>limit
+	g.group.summary=s
+	return {}
 }
 
 // wd_fill_indicators adds each listed chain's row indicators, in one batch

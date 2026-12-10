@@ -587,13 +587,22 @@ export type SidebarChainQuery = {
   filters: SidebarChainFilter[];
   projects: string[];
 };
+/** Verdict counts over every chain of a group (first pages only). */
+export type SidebarGroupSummary = { needsYou: number; blocked: number; stalled: number; toLand: number; partial: boolean };
 export type SidebarChainGroup = {
   key: string;
   label: string;
   total: number;
   items: ChainListItem[];
   nextCursor: string | null;
+  summary?: SidebarGroupSummary;
 };
+
+function normalizeSidebarGroupSummary(raw: any): SidebarGroupSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : 0);
+  return { needsYou: n(raw.needs_you), blocked: n(raw.blocked), stalled: n(raw.stalled), toLand: n(raw.to_land), partial: raw.partial === true };
+}
 
 function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
   if (typeof raw?.group_key !== 'string' || !raw.group_key || typeof raw.label !== 'string'
@@ -605,6 +614,7 @@ function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
   return {
     key: raw.group_key, label: raw.label, total: raw.total,
     items: raw.items.map(normalizeChainListItem), nextCursor: raw.next_cursor,
+    summary: normalizeSidebarGroupSummary(raw.summary),
   };
 }
 

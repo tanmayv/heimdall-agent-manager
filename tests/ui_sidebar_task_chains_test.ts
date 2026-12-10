@@ -594,3 +594,18 @@ test('a chain whose agents start moves from "No active agents" to "With active a
       : [group([chain('fresh', { indicators: indicators('fresh') })], null, 'no_active_agents', 'No active agents')] });
   });
 });
+
+test('a group header counts chains past the loaded page from the server summary', async () => {
+  await fixture(async f => {
+    f.dom.window.localStorage.setItem('sidebar-chain-preferences:sidebar-test-owner', JSON.stringify({ mode: 'pending', filters: [], projects: [] }));
+    await f.render();
+    await f.wait(() => f.rows().includes('quiet'));
+    const header = () => f.doc.querySelector('[data-debug-id="sidebar-chain-group-summary-no_pending"]')?.textContent ?? '';
+    assert.equal(header(), '1 needs you · 2 blocked', 'the loaded row is idle; the counts come from the server');
+    assert.ok(f.doc.querySelector('[data-debug-id="sidebar-chain-group-toggle-no_pending"]'), 'the header has a debug id');
+  }, url => {
+    if (url.pathname === '/api/v1/chain-indicators') return json({ data: [] });
+    return json({ data: [{ ...group([chain('quiet', { indicators: indicators('quiet') })], 'next', 'no_pending', 'No pending work', 9),
+      summary: { needs_you: 1, blocked: 2, stalled: 0, to_land: 0, partial: false } }] });
+  });
+});
