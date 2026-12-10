@@ -238,12 +238,18 @@ Group=heimdall
 # HAM_OIDC_* settings (see 1.4); the client secret, if any, by file path only
 EnvironmentFile=/etc/heimdall/hub-oidc.env
 EnvironmentFile=/etc/heimdall/hub-nats.env
+# Memory (see "Hub memory limits" below): fewer glibc malloc arenas, a soft and a
+# hard cgroup limit, and the private Prometheus endpoint so RSS can be watched.
+Environment=MALLOC_ARENA_MAX=2
+MemoryHigh=1536M
+MemoryMax=2G
 ExecStart=/usr/local/bin/ham-hub \
     --db /var/lib/heimdall/hub.db \
     --migrations-dir /usr/local/share/ham-hub/migrations \
     --port 8081 \
     --host 127.0.0.1 \
-    --ui-origin https://hub.example.com
+    --ui-origin https://hub.example.com \
+    --metrics-addr 127.0.0.1:9464
 Restart=on-failure
 RestartSec=5s
 StateDirectory=heimdall
@@ -257,6 +263,24 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now heimdall-hub
 ```
+
+#### Hub memory limits
+
+The hub is one long-lived process with many threads (one per WebSocket and dispatch
+worker), so recommended settings bound how much memory it can hold:
+
+- `Environment=MALLOC_ARENA_MAX=2` caps glibc's per-thread malloc arenas. Without it,
+  each busy thread can get its own arena, and freed memory stays as RSS that no other
+  thread reuses.
+- `MemoryHigh=` is a soft limit. Above it the kernel reclaims and throttles the hub
+  instead of letting it grow. `MemoryMax=` is the hard ceiling: past it, the kernel
+  OOM-kills and restarts only the hub (`Restart=on-failure`), not other services on the host.
+  The values above (1.5 GiB / 2 GiB) are a starting point. Set `MemoryHigh` to about
+  2–3× the hub's steady-state RSS, and set `MemoryMax` somewhat above that.
+- `--metrics-addr 127.0.0.1:9464` turns on the private Prometheus endpoint (loopback
+  only). Use it to watch `process_resident_memory_bytes`, and see
+  [1.8](#18-hub-telemetry-prometheus--grafana-optional) to scrape it. Sample `VmRSS` in `/proc/<pid>/status` if you do
+  not run Prometheus.
 
 ### 1.6 NixOS module (hub + nginx)
 
@@ -292,8 +316,13 @@ In `nix-homelab-config` or any NixOS flake:
               ${inputs.heimdall.packages.x86_64-linux.ham-hub}/bin/ham-hub \
                 --db /var/lib/heimdall/hub.db \
                 --migrations-dir ${inputs.heimdall.packages.x86_64-linux.ham-hub}/share/ham-hub/migrations \
-                --port 8081 --host 127.0.0.1 --ui-origin https://hub.example.com
+                --port 8081 --host 127.0.0.1 --ui-origin https://hub.example.com \
+                --metrics-addr 127.0.0.1:9464
             '';
+            # Memory limits; see "Hub memory limits" in 1.5.
+            Environment = [ "MALLOC_ARENA_MAX=2" ];
+            MemoryHigh = "1536M";
+            MemoryMax = "2G";
             # HAM_OIDC_* (see 1.4 and docs/auth-oidc.md); keep secrets in files (sops/agenix).
             EnvironmentFile = [
               "/run/secrets/heimdall-hub-oidc.env"
