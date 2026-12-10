@@ -305,3 +305,84 @@ export async function searchTaskChainsEncrypted(
     controllers.forEach((controller) => controller.abort());
   }
 }
+
+/** One recalled item, as `Agent_Recall_Item` in src/contracts/agent_recall.odin. */
+export type PaletteRecallItem = {
+  source: {
+    kind: string;
+    id: string;
+    project_id: string;
+    chain_id: string;
+    task_id: string;
+    updated_at: string;
+    /** Set for a message: the conversation that opens it. */
+    conversation_id?: string;
+  };
+  title: string;
+  excerpt: string;
+  score: number;
+};
+
+/** `Agent_Recall_Bundle`: mode is `lexical` or `hybrid`. */
+export type PaletteRecallBundle = {
+  items: PaletteRecallItem[];
+  warnings: string[];
+  mode: string;
+  model_fingerprint: string;
+  token_budget: number;
+  estimated_tokens: number;
+};
+
+export type PaletteRecallResponse = {
+  op: 'recall';
+  request_id: string;
+  bridge_id: string;
+  bundle: PaletteRecallBundle;
+};
+
+export const PALETTE_RECALL_MAX_LIMIT = 20;
+
+/**
+ * Owner recall for the command palette (op `recall` on the sealed search relay).
+ * Like task-chain search, the query and excerpts are sealed end to end, so the
+ * Hub forwards them without reading them. Picks the first online, unlocked
+ * search Bridge and hedges to a second.
+ */
+export async function recallEncrypted(
+  query: string,
+  ownerId: string,
+  options: { scopes?: string; chainIds?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<PaletteRecallResponse> {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) throw new ApiError('Enter at least two characters', 400, 'query_too_short');
+  const limit = options.limit ?? 10;
+  if (limit < 1 || limit > PALETTE_RECALL_MAX_LIMIT) throw new ApiError('Recall limit exceeded', 400, 'limit_exceeded');
+  const key = await activeSearchKey();
+  let candidates = searchCandidates(await readBridgeRows());
+  if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
+  if (!candidates.length) throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
+
+  const requestId = crypto.randomUUID();
+  const expiresAtMs = Date.now() + DEADLINE_MS;
+  const controllers = candidates.map(() => new AbortController());
+  const abortAll = () => controllers.forEach((controller) => controller.abort());
+  options.signal?.addEventListener('abort', abortAll, { once: true });
+  const payload: Record<string, unknown> = { op: 'recall', request_id: requestId, query: trimmed, limit };
+  if (options.scopes) payload.scopes = options.scopes;
+  if (options.chainIds) payload.chain_ids = options.chainIds;
+  const attempt = (index: number) => relaySealed<PaletteRecallResponse>(
+    String(candidates[index].bridge_id || candidates[index].id), ownerId, requestId, expiresAtMs,
+    payload, key, controllers[index].signal,
+  );
+  try {
+    return await firstValidWithSingleHedge(
+      () => attempt(0),
+      candidates.length > 1 ? () => attempt(1) : undefined,
+      HEDGE_DELAY_MS,
+      DEADLINE_MS,
+    );
+  } finally {
+    abortAll();
+    options.signal?.removeEventListener('abort', abortAll);
+  }
+}
