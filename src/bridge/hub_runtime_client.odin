@@ -535,7 +535,6 @@ bridge_hub_runtime_worker :: proc() {
 			// (GET /bridges/{id}/shells, REQ-REAP-SHELL-1) duplicated it and is gone.
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
-			if !bridge_hub_is_enroll_only_runtime() do bridge_work_delivery_connected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
@@ -1129,7 +1128,6 @@ bridge_hub_handle_command :: proc(conn: ^ws.Connection, text: string) {
 	if bridge_vcs_handle_command(conn, type, text) do return
 	if bridge_taskv2_handle_command(conn, type, text) do return
 	if bridge_delivery_query_handle(conn, type, text) do return
-	if bridge_handle_work_delivery_git(conn,type,text) do return
 	if bridge_lsp_handle_command(conn, type, text) do return
 }
 

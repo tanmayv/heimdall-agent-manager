@@ -152,7 +152,7 @@ bridge_taskv2_vcs_object_json :: proc(head: string, dirty: bool, files_json: str
 // -1 unknown. Delivery tracking refines this later.
 bridge_taskv2_head_pushed :: proc(g: WD_Git, repo, head: string) -> int {
 	if !wd_sha(head) do return -1
-	out, code := wd_git_call(g,repo,{"for-each-ref","--count=1","--format=%(refname)","--contains",head,"refs/remotes",WD_REF_ROOT})
+	out, code := wd_git_call(g,repo,{"for-each-ref","--count=1","--format=%(refname)","--contains",head,"refs/remotes"})
 	if code != 0 do return -1
 	return 1 if strings.trim_space(out) != "" else 0
 }
@@ -230,30 +230,15 @@ bridge_taskv2_git_toplevel :: proc(path: string) -> string {
 	return root if resolved else ""
 }
 
-bridge_taskv2_registered_root :: proc(path, branch: string) -> string {
-	root := bridge_taskv2_git_toplevel(path)
-	if root == "" || !wd_fetch_branch(strings.trim_prefix(branch,"refs/heads/")) do return ""
-	ref := fmt.tprintf("refs/heads/%s", strings.trim_prefix(branch,"refs/heads/"))
-	repo := WD_Repo{trees=make(map[string]WD_Tree,context.temp_allocator)}
-	if !wd_read_worktrees(WD_Git{run=wd_git_process},root,&repo) do return ""
-	checkout := repo.trees[ref].path
-	return bridge_taskv2_git_toplevel(checkout)
-}
-
 bridge_taskv2_submit_repo :: proc(params, shared_path: string, allow_cwd := true) -> string {
 	get :: proc(params, key: string) -> string {
 		return bridge_local_extract_json_string(params, key, "", context.temp_allocator)
 	}
 	shared := bridge_taskv2_git_toplevel(shared_path)
-	for key in ([?]string{"placement_workdir", "workdir", "registered_workdir", "cwd"}) {
+	for key in ([?]string{"placement_workdir", "workdir", "cwd"}) {
 		if key == "cwd" && !allow_cwd do continue
 		path := get(params, key)
 		if path == "" do continue
-		if key == "registered_workdir" {
-			root := bridge_taskv2_registered_root(path,get(params,"registered_branch"))
-			if root != "" && root != shared do return root
-			continue
-		}
 		root := bridge_taskv2_git_toplevel(path)
 		if root == "" || root == shared do continue
 		if key != "cwd" {
@@ -297,19 +282,8 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 		ref, _ := vcs_run({"git", "-C", repo, "symbolic-ref", "-q", "HEAD"})
 		defer delete(ref)
 		branch := strings.trim_prefix(strings.trim_space(ref), "refs/heads/")
-		reg_path := jsonx.extract_string(params,"registered_workdir","",true,context.temp_allocator)
-		reg_branch := jsonx.extract_string(params,"registered_branch","",true,context.temp_allocator)
-		reg_base := jsonx.extract_string(params,"registered_base_sha","",true,context.temp_allocator)
-		clone_path := ""
-		if strings.trim_prefix(reg_branch,"refs/heads/")==branch && bridge_taskv2_registered_root(reg_path,reg_branch)==repo {
-			clone_path=reg_path
-		}
 		base := bridge_local_extract_json_string(params,"vcs_base","",context.temp_allocator)
-		if strings.trim_space(base)=="" {
-			base=taskv2_checkpoint_base(repo,branch)
-			if base=="" && clone_path!="" && wd_sha(reg_base) do base=reg_base
-			if base=="" do base=delivery_worktree_base(WD_Git{run=wd_git_process},repo)
-		}
+		if strings.trim_space(base)=="" do base=delivery_worktree_base(WD_Git{run=wd_git_process},repo)
 		files := bridge_taskv2_git_files_json(repo,base)
 		defer delete(files)
 		checkpoint_path := repo
@@ -321,19 +295,17 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 		submitted: string
 		pushed := -1
 		if method == "agent.lease.submit" && branch != "" {
-			// Only the placed or explicitly registered checkout can carry
-			// new delivery evidence. Leave legacy review enrichment intact.
+			// Only the placed checkout can carry new delivery evidence. Leave
+			// legacy review enrichment intact.
 			placed := jsonx.extract_string(params,"placement_workdir","",true,context.temp_allocator)
-			if (placed != "" && checkpoint_path == placed) || clone_path != "" {
-				recorded := taskv2_checkpoint_base(repo,branch)
-				if recorded == "" && clone_path != "" do recorded = reg_base
-				if recorded == "" do recorded = delivery_worktree_base(WD_Git{run=wd_git_process},repo)
+			if placed != "" && checkpoint_path == placed {
+				recorded := delivery_worktree_base(WD_Git{run=wd_git_process},repo)
 				evidence := bridge_taskv2_submitted_commits(WD_Git{run=wd_git_exact_process},repo,recorded,head)
 				if body, err := json.marshal(evidence,allocator=context.temp_allocator); err == nil do submitted = string(body)
 				pushed = bridge_taskv2_head_pushed(delivery_git(),repo,head)
 			}
 		}
-		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path, submitted, pushed)
+		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, "", submitted, pushed)
 		defer delete(obj)
 		return bridge_taskv2_params_inject(params, "vcs", obj)
 	}
@@ -1376,32 +1348,7 @@ bridge_taskv2_ensure_pack_worktree :: proc(pack_json: string) -> bool {
 	destination := jsonx.extract_string(place, "destination_ref", "", true, context.temp_allocator)
 	directory := jsonx.extract_string(place, "directory_id", "", true, context.temp_allocator)
 	task := jsonx.extract_string(pack_json, "task_id", "", true, context.temp_allocator)
-	return taskv2_ensure_named_worktree(repo,workdir,directory,task,branch,destination)
-}
-
-taskv2_ensure_named_worktree :: proc(repo,workdir,directory,task,branch,destination: string,
-	write_intent: taskv2_write_creation_proc = taskv2_write_creation,
-	post: taskv2_send_creation_proc = taskv2_created_post,
-	write_ack: taskv2_write_creation_proc = taskv2_write_creation) -> bool {
-	if directory=="" || task=="" do return bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination)
-	work, path, prepared := taskv2_prepare_creation(repo,workdir,directory,task,branch,destination,write_intent)
-	if !prepared {
-		fmt.eprintfln("taskv2: could not persist worktree creation intent for %s",workdir)
-		return false
-	}
-	if !bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination,work.registration.base_sha) do return false
-	if work.task_id!="" {
-		ack := fmt.tprintf("%s.registered",path)
-		if !taskv2_creation_marker_matches(path,"registered",work.registration.creation_id) {
-			if !post(work) {
-				fmt.eprintfln("taskv2: registration pending for %s",workdir)
-				return false
-			}
-			// An ack write failure only causes a harmless idempotent repost.
-			_ = write_ack(ack,transmute([]byte)work.registration.creation_id)
-		}
-	}
-	return true
+	return bridge_taskv2_ensure_task_worktree(repo,workdir,branch,destination)
 }
 
 Bridge_Taskv2_Merge_Result :: struct {
@@ -1493,12 +1440,6 @@ bridge_taskv2_merge_task_worktree :: proc(repo, workdir, branch, task_id: string
 	case r.head == before: r.mode = "none"
 	case r.head == tip:    r.mode = "fast-forward"
 	case:                  r.mode = "merge"
-	}
-	if !taskv2_retire_creation(repo,branch) {
-		// The merge succeeded. Keep the checkout rather than losing the
-		// evidence needed to distinguish a restart from an interrupted add.
-		fmt.eprintfln("taskv2: merged %s but could not record branch retirement; keeping checkout",branch)
-		return r
 	}
 	if bridge_taskv2_is_checkout_root(workdir) do _ = bridge_taskv2_worktree_remove_force(repo, workdir)
 	del, _ := vcs_run([]string{"git", "-C", repo, "branch", "-D", branch})

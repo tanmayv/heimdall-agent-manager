@@ -77,7 +77,6 @@ EXPLORER_ROUTES := [?]Explorer_Route{
 	{"directory fs delete", delete_chain_directory_path_handler, "DELETE", DIRECTORY_PATH + "/fs", "path=a.txt", "", false},
 	{"directory vcs capabilities", chain_directory_handle_vcs_capabilities, "GET", DIRECTORY_PATH + "/vcs/capabilities", "", "", false},
 	{"directory vcs status", chain_directory_handle_vcs_status, "GET", DIRECTORY_PATH + "/vcs/status", "", "", false},
-	{"directory delivery details", chain_directory_handle_vcs_delivery_details, "GET", DIRECTORY_PATH + "/vcs/delivery-details", "task_id=task_gate", "", false},
 	{"directory vcs files", chain_directory_handle_vcs_files, "GET", DIRECTORY_PATH + "/vcs/files", "", "", false},
 	{"directory vcs diff", chain_directory_handle_vcs_diff, "GET", DIRECTORY_PATH + "/vcs/diff", "file=a.txt", "", false},
 	{"directory vcs log", chain_directory_handle_vcs_log, "GET", DIRECTORY_PATH + "/vcs/log", "", "", false},

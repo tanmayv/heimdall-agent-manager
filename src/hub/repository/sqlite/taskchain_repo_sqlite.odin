@@ -280,8 +280,7 @@ task_list_for_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, 
 	fields :: "SELECT task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no, task_key"
 	from_tasks :: " FROM tasks t"
 	scope :: " WHERE t.chain_id = ? AND t.owner_user_id = ?"
-	work_state :: " LEFT JOIN (SELECT task_id AS work_task_id,owner_user_id AS work_owner,bucket FROM task_work_state) AS w ON w.work_task_id=t.task_id AND w.work_owner=t.owner_user_id"
-	query := fields + ", w.bucket" + from_tasks + work_state + scope + " ORDER BY created_at ASC;"
+	query := fields + from_tasks + scope + " ORDER BY created_at ASC;"
 	if placement_only do query = fields + from_tasks + scope + " AND state IN ('ready', 'in_review') AND publish_state = 'published' ORDER BY created_at ASC, task_id ASC;"
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(query)), -1, &stmt, nil) != SQLITE_OK do return nil, domain.domain_error(.Internal_Error, "failed to prepare task list")
 	defer sqlite3_finalize(stmt)
@@ -291,12 +290,7 @@ task_list_for_chain_sqlite :: proc(ctx: rawptr, chain_id: domain.Task_Chain_ID, 
 		rc := sqlite3_step(stmt)
 		if rc == SQLITE_DONE do break
 		if rc != SQLITE_ROW do return out[:], domain.domain_error(.Internal_Error, "failed to read task list")
-		task := task_from_stmt(stmt)
-		// task_from_stmt consumes the shared task fields (columns 0–25).
-		if !placement_only && column_text_unowned(stmt, 26) != "" {
-			task.delivery_bucket = wd_bucket_text(int(sqlite3_column_int64(stmt, 26)))
-		}
-		append(&out, task)
+		append(&out, task_from_stmt(stmt))
 	}
 	return out[:], domain.Domain_Error{}
 }

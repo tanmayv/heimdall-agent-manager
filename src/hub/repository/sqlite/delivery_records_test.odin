@@ -720,9 +720,10 @@ test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	conn, opened, _ := open(":memory:")
 	defer close(&conn)
 	if !testing.expect(t, opened) do return
-	// All migrations ran on an empty hub (372 moved nothing); seed folder
-	// chains as an older hub had them, then run 372's SQL again on them.
-	migrated, err := run_migrations(&conn)
+	// Migrations up to 375 ran on an empty hub (372 moved nothing); seed
+	// folder chains as an older hub had them, run 372's SQL again on them,
+	// then 375 drops the old engine's tables.
+	migrated, err := run_migrations(&conn, stop_before = "375_drop_work_delivery_engine.sql")
 	if !testing.expect(t, migrated, err.message) do return
 	seeded := true
 	seeded = seeded && exec(&conn, `INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('br_1','alice','',''),('br_2','alice','','');`)
@@ -749,6 +750,9 @@ test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	if !testing.expect(t, owner_legacy_frozen_view_create(&conn)) do return
 	if !testing.expect(t, exec(&conn, MIGRATION_372_FOLDER_CHAINS_TO_REPOS)) do return
 	owner_legacy_frozen_view_drop(&conn)
+	migrated, err = run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, !sqlite_object_exists(&conn, "task_work_refs"), "375 dropped the old work refs")
 	f := DR_Fixture{conn = conn}
 	dr := new_delivery_records_repository(&conn)
 

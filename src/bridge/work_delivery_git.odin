@@ -210,38 +210,6 @@ wd_git_dirty :: proc(g: WD_Git, path: string) -> (int, bool) {
 	return count,true
 }
 
-WD_Decision :: struct {
-	remote, local: WD_Pair,
-	local_known, has_remote: bool,
-	push_rejected, pushed, base_stale, base_wrong, no_commits: bool,
-	dirty: int,
-}
-
-wd_delivery_bucket :: proc(d: WD_Decision, row: ^domain.Work_Observation) {
-	row.cause=""
-	row.landed_local=false
-	contained := wd_git_contained(d.remote)
-	local_only := !contained && d.has_remote && d.local_known && wd_git_contained(d.local)
-	if !contained && !local_only && !d.no_commits {
-		switch {
-		case d.remote.match==.conflict: row.cause="conflict"
-		case d.push_rejected: row.cause="push_rejected"
-		case d.base_wrong: row.cause="wrong_base"
-		case d.base_stale: row.cause="stale_base"
-		case d.remote.ahead>0 && d.remote.behind>0: row.cause="diverged"
-		}
-	}
-	switch {
-	case row.cause!="": row.bucket="needs_integration"
-	case d.dirty>0: row.bucket="uncommitted"
-	case d.no_commits: row.bucket="no_work"
-	case contained: row.bucket="landed"
-	case local_only: row.bucket="not_landed"; row.landed_local=true
-	case d.has_remote && d.pushed: row.bucket="not_landed"
-	case: row.bucket="unpushed"
-	}
-}
-
 WD_Merge_Pair :: struct { dest, head, tree: string }
 
 // The stdin protocol gives each merge its own status and a NUL-terminated

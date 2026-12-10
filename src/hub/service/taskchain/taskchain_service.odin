@@ -1,6 +1,5 @@
 package taskchain
 
-import work_delivery "odin_test:hub/service/work_delivery"
 
 import provider_service "odin_test:hub/service/provider"
 import fleet_settings "odin_test:hub/service/fleet_settings"
@@ -1972,7 +1971,7 @@ add_chain_directory :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Co
 	} else if err = validate_task_bridge(service, chain.owner_user_id, bridge_id); err.code != .None do return {}, false, err
 
 	destination := strings.trim_space(input.destination_ref)
-	if destination!="" && !work_delivery.valid_text(destination,255) {
+	if destination!="" && !destination_ref_ok(destination) {
 		return {},false,domain.domain_error(.Validation_Failed,"invalid destination ref")
 	}
 	now := platform.clock_now(service.clock)
@@ -2573,4 +2572,12 @@ recall_completion_digest :: proc(service: ^Taskchain_Service, auth: contracts.Au
 	if auth.kind != .Bridge_Token do return "", 0, domain.domain_error(.Forbidden, "bridge authentication is required")
 	if service.repo.recall_completion_digest == nil do return "", 0, {}
 	return service.repo.recall_completion_digest(service.repo.ctx, owner, chain_id)
+}
+
+// destination_ref_ok accepts a branch or ref name of at most 255 bytes with no
+// control characters.
+destination_ref_ok :: proc(value: string) -> bool {
+	if len(value) == 0 || len(value) > 255 do return false
+	for b in transmute([]u8)value do if b < 32 || b == 127 do return false
+	return true
 }

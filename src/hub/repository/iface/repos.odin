@@ -14,7 +14,7 @@ Repositories :: struct {
 	projects: Project_Repository,
 	content: Content_Repository,
 	taskchains: Taskchain_Repository,
-	work_delivery: Work_Delivery_Repository,
+	chain_lists: Chain_Lists_Repository,
 	delivery_records: Delivery_Records_Repository,
 	search: Search_Repository,
 	actions: Action_Repository,

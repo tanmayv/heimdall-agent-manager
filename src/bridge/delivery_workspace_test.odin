@@ -369,10 +369,10 @@ test_delivery_repo_urls_accept_local_and_keep_paths_exact :: proc(t: ^testing.T)
 	}) {
 		testing.expect_value(t, libvcs.normalize_repo_url(example[0]), example[1])
 	}
-	// The work-delivery scan still never reports local paths; host:/path no
-	// longer doubles its slash.
-	testing.expect_value(t, wd_normalize_remote("/srv/git/origin"), "")
-	testing.expect_value(t, wd_normalize_remote("localhost:/srv/git/origin.git"), "ssh://localhost/srv/git/origin")
+	// Remote normalisation never reports local paths; host:/path no longer
+	// doubles its slash.
+	testing.expect_value(t, libvcs.normalize_remote_url("/srv/git/origin"), "")
+	testing.expect_value(t, libvcs.normalize_remote_url("localhost:/srv/git/origin.git"), "ssh://localhost/srv/git/origin")
 }
 
 // #19: a failed push says why (Git writes its errors to stderr, which the

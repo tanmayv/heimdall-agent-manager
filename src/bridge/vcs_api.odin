@@ -450,11 +450,6 @@ bridge_vcs_refused_json :: proc(command_id, result_type, code, message: string, 
 // are cached by command_id for idempotent replay, matching the fs_* handlers.
 bridge_vcs_handle_command :: proc(conn: ^ws.Connection, type, text: string) -> bool {
 	switch type {
-	case "vcs_delivery_details":
-		cmd: WD_Details_Command
-		if json.unmarshal_string(text,&cmd,json.DEFAULT_SPECIFICATION,context.temp_allocator)!=nil do return false
-		_ = bridge_hub_send(conn,wd_details_reply(&bridge_wd_details,cmd))
-		return true
 	case "vcs_capabilities":
 		cmd: Bridge_Vcs_Capabilities_Command
 		if err := json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator); err != nil {

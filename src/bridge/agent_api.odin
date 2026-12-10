@@ -640,7 +640,6 @@ bridge_local_handle_agent_local_op :: proc(request_id, op, params: string, rec: 
 	if op == "search" do return bridge_agent_search_rpc(request_id, params, rec, fetch, timing)
 	// Task System v2 lease verbs: enrich with git state, then relay to the hub
 	// path the route table names (agent_taskv2_vcs.odin).
-	if op == "task.branch.register_path" do return bridge_taskv2_register_path_rpc(request_id, params, rec)
 	if op == "lease.claim" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.claim", route_path("api", "v1", "agent-actions", "lease", "claim"), params, rec, fetch)
 	if op == "lease.next" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.next", route_path("api", "v1", "agent-actions", "lease", "next"), params, rec, fetch)
 	if op == "lease.submit" do return bridge_agent_lease_local_rpc(request_id, "agent.lease.submit", route_path("api", "v1", "agent-actions", "lease", "submit"), params, rec, fetch)

@@ -176,7 +176,7 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 		// Not a frame type: the seal kind a bridge_update to an older release must carry
 		// (bridge_update_authorize in hub_runtime_client.odin).
 		return .Sealed, "sealed_op: downgrade to the sealed version"
-	case "work_delivery_git", "taskv2_merge_worktree":
+	case "taskv2_merge_worktree":
 		return .Exempt, "Hub automation without a browser (task merge-back); residual risk"
 	case "set_telemetry":
 		// Turning telemetry off needs nothing; turning it on follows the account
@@ -200,7 +200,7 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 	     "shell_stream_attach", "shell_stream_detach", "tool_stream_batch", "tool_stream_attach", "tool_stream_detach",
 	     "tunnel_data", "tunnel_close", "proxy_data", "proxy_close", "task_chain_search",
 	     "session_projects", "validate_project_path", "fs_list_dir", "fs_stat", "fs_read_file", "fs_find_files", "fs_grep",
-	     "agent_run_dir_list", "agent_run_dir_read", "vcs_delivery_details":
+	     "agent_run_dir_list", "agent_run_dir_read":
 		return .Read_Only, ""
 	case "vcs_capabilities", "vcs_status", "vcs_files", "vcs_diff", "vcs_log", "vcs_commit_diff", "vcs_workspaces", "vcs_show_file":
 		return .Read_Only, READ_ONLY_GIT

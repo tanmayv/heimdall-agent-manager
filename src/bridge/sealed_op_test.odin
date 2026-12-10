@@ -192,7 +192,7 @@ test_hub_command_authority_covers_every_command :: proc(t: ^testing.T) {
 	seen := make(map[string]bool, allocator = context.temp_allocator)
 	for command_type in HUB_TO_BRIDGE_RUNTIME_FRAME_TYPES do seen[command_type] = true
 	for route in bridge_hub_command_table do seen[route.type] = true
-	for extra in ([]string{"work_delivery_git", "taskv2_merge_worktree", "vcs_show_file", "install_acp_adapter", "start_agent"}) do seen[extra] = true
+	for extra in ([]string{"taskv2_merge_worktree", "vcs_show_file", "install_acp_adapter", "start_agent"}) do seen[extra] = true
 	for command_type in seen {
 		authority, reason := bridge_command_authority(command_type)
 		testing.expectf(t, authority != .Unknown, "hub command %q has no authority class in bridge_command_authority", command_type)

@@ -7,7 +7,7 @@ import contracts "odin_test:contracts"
 import "core:slice"
 import "core:strings"
 import domain "odin_test:hub/domain"
-import work_delivery "odin_test:hub/service/work_delivery"
+import taskv2 "odin_test:hub/service/taskv2"
 
 work_group_query :: proc(req: Request) -> (q: domain.Work_Group_Query, err: domain.Domain_Error) {
 	switch query_value(req.query,"group_by") {
@@ -15,7 +15,7 @@ work_group_query :: proc(req: Request) -> (q: domain.Work_Group_Query, err: doma
 	case "project": q.mode=.project
 	case "pending": q.mode=.pending
 	case "active_agents": q.mode=.active_agents
-	case: return {},work_delivery.invalid("invalid group_by value")
+	case: return {},work_list_invalid("invalid group_by value")
 	}
 	if raw := query_value(req.query,"filter"); raw!="" {
 		for filter in strings.split(raw,",",context.temp_allocator) {
@@ -23,16 +23,16 @@ work_group_query :: proc(req: Request) -> (q: domain.Work_Group_Query, err: doma
 			case "open": q.open=true
 			case "pending": q.pending=true
 			case "active_agents": q.active_agents=true
-			case: return {},work_delivery.invalid("invalid chain filter")
+			case: return {},work_list_invalid("invalid chain filter")
 			}
 		}
 	}
 	if query_bool(req.query,"pending",false) || query_value(req.query,"pending")=="1" do q.pending=true
 	if raw := query_value(req.query,"project"); raw!="" {
 		projects := strings.split(raw,",",context.temp_allocator)
-		if len(projects)>200 do return {},work_delivery.invalid("too many project filters")
+		if len(projects)>200 do return {},work_list_invalid("too many project filters")
 		for p in projects {
-			if !work_delivery.valid_text(p,128) do return {},work_delivery.invalid("invalid project filter")
+			if !taskv2.owner_action_text_ok(p,128) do return {},work_list_invalid("invalid project filter")
 		}
 		slice.sort(projects)
 		n:=0
@@ -68,7 +68,7 @@ work_group_key_valid :: proc(mode: domain.Work_Group_Mode, key: string) -> bool 
 	switch mode {
 	case .none: return key=="all"
 	case .project:
-		return key=="project:" || (strings.has_prefix(key,"project:") && work_delivery.valid_text(key[8:],128))
+		return key=="project:" || (strings.has_prefix(key,"project:") && taskv2.owner_action_text_ok(key[8:],128))
 	case .pending: return key=="pending" || key=="no_pending"
 	case .active_agents: return key=="active_agents" || key=="no_active_agents"
 	}
@@ -78,24 +78,24 @@ work_group_key_valid :: proc(mode: domain.Work_Group_Mode, key: string) -> bool 
 work_delivery_grouped_chains :: proc(h: ^Taskchain_Handlers, auth: contracts.Auth_Context, req: Request) -> Response {
 	query,err := work_group_query(req)
 	if err.code!=.None do return respond_error(err,req.request_id)
-	if h.work_delivery==nil || h.work_delivery.reads==nil do return work_delivery_read_unavailable(req)
-	repo := h.work_delivery.reads
+	if h.chain_lists==nil do return work_delivery_read_unavailable(req)
+	repo := h.chain_lists
 	limit:=clamp(query_int(req.query,"per_group",5),1,200)
 	key:=query_value(req.query,"group")
 	if key!="" {
 		if !work_group_key_valid(query.mode,key) || query_value(req.query,"cursor")=="" {
-			return respond_error(work_delivery.invalid("group pagination requires a matching group key and cursor"),req.request_id)
+			return respond_error(work_list_invalid("group pagination requires a matching group key and cursor"),req.request_id)
 		}
 		scope:=work_group_cursor_scope(auth.user_id,key,query)
 		page,valid:=work_delivery_page(req,scope,limit)
-		if !valid do return respond_error(work_delivery.invalid("cursor does not match the group and filters"),req.request_id)
+		if !valid do return respond_error(work_list_invalid("cursor does not match the group and filters"),req.request_id)
 		result,page_err:=repo.group_page(repo.ctx,auth.user_id,key,query,page)
 		if page_err.code!=.None do return respond_error(page_err,req.request_id)
 		if result.next.id!="" do result.group.next_cursor=work_delivery_cursor_encode(scope,result.next)
 		return respond_success_typed(result.group,req.request_id,auth_ctx_server_time(req))
 	}
 	if query_value(req.query,"cursor")!="" {
-		return respond_error(work_delivery.invalid("group pagination requires a group key"),req.request_id)
+		return respond_error(work_list_invalid("group pagination requires a group key"),req.request_id)
 	}
 	result,groups_err:=repo.groups(repo.ctx,auth.user_id,query,limit)
 	if groups_err.code!=.None do return respond_error(groups_err,req.request_id)

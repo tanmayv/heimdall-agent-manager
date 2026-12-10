@@ -115,7 +115,7 @@ delivery_clone_matches :: proc(g: WD_Git, path: string, spec: Delivery_Repo_Spec
 }
 
 // delivery_origin_url is the clone's origin URL as configured ("" when there
-// is none). Unlike the work-delivery scan it keeps local paths: a repo record
+// is none). It keeps local paths: a repo record
 // may live on this machine's disk.
 delivery_origin_url :: proc(g: WD_Git, clone: string) -> string {
 	out, code := wd_git_call(g, clone, {"config", "--get", "remote.origin.url"})

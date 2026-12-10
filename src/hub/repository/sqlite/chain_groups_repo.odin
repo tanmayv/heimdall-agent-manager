@@ -5,26 +5,14 @@ import "core:fmt"
 import "core:strings"
 import domain "odin_test:hub/domain"
 
-WD_REPAIR_GROUP_ATTRIBUTES :: `
-UPDATE task_chains SET work_project_id=p.project_id,work_live_agents=a.active_count,
-  work_pending=coalesce(r.pending_tasks>0,0)
-FROM work_chain_project p
-JOIN work_chain_live_agents a ON a.chain_id=p.chain_id AND a.owner_user_id=p.owner_user_id
-LEFT JOIN chain_work_rollup r ON r.chain_id=p.chain_id AND r.owner_user_id=p.owner_user_id
-WHERE task_chains.owner_user_id=?1 AND task_chains.chain_id=?2
-  AND p.owner_user_id=?1 AND p.chain_id=?2
-  AND (task_chains.work_project_id<>p.project_id OR task_chains.work_live_agents<>a.active_count
-       OR task_chains.work_pending<>coalesce(r.pending_tasks>0,0))
-`
-wd_repair_group_attributes :: proc(conn: ^Conn, owner, chain: string) -> domain.Domain_Error {
-	_, err := wd_exec(conn,WD_REPAIR_GROUP_ATTRIBUTES,owner,chain)
-	return err
-}
+// A chain has pending work while any of its tasks holds work that has not
+// landed: uncommitted, committed but not pushed, pushed, or needing attention.
+WD_PENDING :: "EXISTS(SELECT 1 FROM task_delivery d WHERE d.owner_user_id=t.owner_user_id AND d.chain_id=t.chain_id AND d.state IN ('uncommitted','not_pushed','pushed','attention'))"
 
 wd_group_filter_sql :: proc(q: domain.Work_Group_Query) -> string {
 	b:=strings.builder_make(context.temp_allocator)
 	if q.open do strings.write_string(&b," AND t.work_open=1")
-	if q.pending do strings.write_string(&b," AND t.work_pending=1")
+	if q.pending do strings.write_string(&b," AND "+WD_PENDING)
 	if q.active_agents do strings.write_string(&b," AND t.work_active_agents=1")
 	return strings.to_string(b)
 }
@@ -52,7 +40,7 @@ wd_group_totals_query :: proc(owner: string, q: domain.Work_Group_Query) -> (str
 			" LEFT JOIN projects p ON p.project_id=g.group_key AND p.owner_user_id=?1",
 		},context.temp_allocator),args[:]
 	case .pending,.active_agents:
-		flag := "t.work_pending" if q.mode==.pending else "t.work_active_agents"
+		flag := "("+WD_PENDING+")" if q.mode==.pending else "t.work_active_agents"
 		positive := "'pending'" if q.mode==.pending else "'active_agents'"
 		negative := "'no_pending'" if q.mode==.pending else "'no_active_agents'"
 		return strings.concatenate({
@@ -94,12 +82,10 @@ wd_group_totals :: proc(conn: ^Conn, owner: string, q: domain.Work_Group_Query) 
 }
 
 WD_GROUP_ITEM_FIELDS :: `
-SELECT t.chain_id,t.title,t.status,t.created_at,t.updated_at,t.work_project_id,coalesce(p.name,''),t.work_active_agents,
-       r.chain_id,r.pending_tasks,r.needs_integration,r.unknown,r.landed
+SELECT t.chain_id,t.title,t.status,t.created_at,t.updated_at,t.work_project_id,coalesce(p.name,''),t.work_active_agents
 FROM task_chains t INDEXED BY `
 WD_GROUP_ITEM_LOOKUPS :: `
 LEFT JOIN projects p ON p.project_id=t.work_project_id AND p.owner_user_id=t.owner_user_id
-LEFT JOIN chain_work_rollup r ON r.chain_id=t.chain_id AND r.owner_user_id=t.owner_user_id
 WHERE t.owner_user_id=?1 AND (t.updated_at,t.chain_id)<(?2,?3)
 `
 WD_GROUP_ITEM_SORT :: " ORDER BY t.updated_at DESC,t.chain_id DESC LIMIT ?4"
@@ -115,8 +101,7 @@ wd_group_page_query :: proc(owner,key: string,q: domain.Work_Group_Query,page: d
 	case .none:
 	case .project:
 	case .pending:
-		group_filter=" AND t.work_pending=1" if key=="pending" else " AND t.work_pending=0"
-		index="idx_work_chain_group_pending"
+		group_filter=" AND "+WD_PENDING if key=="pending" else " AND NOT "+WD_PENDING
 	case .active_agents:
 		group_filter=" AND t.work_active_agents=1" if key=="active_agents" else " AND t.work_active_agents=0"
 		index="idx_work_chain_group_active"
@@ -134,8 +119,7 @@ wd_group_page_query :: proc(owner,key: string,q: domain.Work_Group_Query,page: d
 	}
 	if len(project_seeks)==0 {
 		if index=="idx_work_chains_by_owner" {
-			if q.pending do index="idx_work_chain_group_pending"
-			else if q.active_agents do index="idx_work_chain_group_active"
+			if q.active_agents do index="idx_work_chain_group_active"
 			else if q.open do index="idx_work_chain_group_open"
 		}
 		strings.write_string(&b,WD_GROUP_ITEM_FIELDS)
@@ -165,7 +149,6 @@ wd_group_item :: proc(stmt: sqlite3_stmt) -> domain.Work_Chain_Item {
 		updated_at=wd_column(stmt,4),project_id=wd_column(stmt,5),project_name=wd_column(stmt,6),
 		active_agents=sqlite3_column_int64(stmt,7)!=0,
 	}
-	if wd_column(stmt,8)!="" do item.rollup=wd_read_rollup(stmt,9)
 	return item
 }
 

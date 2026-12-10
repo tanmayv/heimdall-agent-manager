@@ -74,3 +74,30 @@ taskv2_select_work_base :: proc(g: WD_Git, path, configured_destination: string)
 	if destination == "" do destination = fmt.tprintf("refs/heads/%s", branch)
 	return {taskv2_read_commit(g, path, fmt.tprintf("refs/heads/%s",branch)), "manual", destination}
 }
+
+// wd_fetch_branch reports whether branch is a plain Git branch name that is
+// safe to put in a ref or refspec.
+wd_fetch_branch :: proc(branch: string) -> bool {
+	// The inventory may contain invalid Git names. Never let one become a
+	// wildcard, refspec separator or negative pattern in an observation.
+	if branch=="" || strings.has_prefix(branch,"-") || strings.contains_any(branch," ~^:?*[\\") ||
+		strings.has_prefix(branch,"/") || strings.has_suffix(branch,"/") { return false }
+	for c in transmute([]byte)branch do if c<=32 || c==127 do return false
+	return true
+}
+
+wd_destination_branch :: proc(destination: string) -> (branch: string, ok: bool) {
+	switch {
+	case strings.has_prefix(destination,"refs/heads/"):
+		branch=destination[len("refs/heads/"):]
+	case strings.has_prefix(destination,"refs/remotes/origin/"):
+		branch=destination[len("refs/remotes/origin/"):]
+	case strings.has_prefix(destination,"refs/remotes/"):
+		return // Only the configured origin is observed.
+	case strings.has_prefix(destination,"origin/"):
+		branch=destination[len("origin/"):]
+	case:
+		branch=destination
+	}
+	return branch,wd_fetch_branch(branch)
+}

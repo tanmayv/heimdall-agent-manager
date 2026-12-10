@@ -160,7 +160,8 @@ SELECT 'chat_'||chain_id,owner_user_id,chain_id,'old_project','t','t' FROM task_
 	if !ol_seed_fence_state(t, &conn) do return
 	fences := ol_fences_digest(&conn)
 
-	migrated, err = run_migrations(&conn)
+	// Through the old work-delivery engine; 375 removes it at the end.
+	migrated, err = run_migrations(&conn, stop_before = "375_drop_work_delivery_engine.sql")
 	if !testing.expect(t, migrated, err.message) do return
 	testing.expect(t, migration_applied(&conn, "312_extension_version_sync_0_5_119.sql"))
 	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM tasks WHERE task_id IN ('legacy_live','legacy_drain') AND task_key=task_id;"), "2")
@@ -198,6 +199,14 @@ VALUES ('legacy_%s','ol_wd_owner','req','commit','%s','bridge','main','',1);
 	testing.expect_value(t, s0b_text(&conn, "SELECT group_concat(task_id) FROM task_events WHERE kind='owner_git_action';"), "legacy_live")
 	testing.expect(t, !exec(&conn, "UPDATE tasks SET title='Must not change' WHERE task_id='legacy_frozen';"), "direct canonical writes are still rejected")
 	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM owner_legacy_source_generations WHERE chain_id IN ('chain_frozen','chain_imported') AND generation=1;"), "2")
+	testing.expect_value(t, ol_fences_digest(&conn), fences)
+
+	// 375 drops the old engine without touching the fences or frozen chains.
+	migrated, err = run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, !sqlite_object_exists(&conn, "chain_work_rollup") && !sqlite_object_exists(&conn, "task_work_refs") && !sqlite_object_exists(&conn, "vcs_clones"), "old engine tables dropped")
+	testing.expect(t, sqlite_object_exists(&conn, "task_owner_actions"), "owner action receipts kept")
+	testing.expect_value(t, s0b_text(&conn, "SELECT group_concat(task_id) FROM task_owner_actions;"), "legacy_live")
 	testing.expect_value(t, ol_fences_digest(&conn), fences)
 }
 

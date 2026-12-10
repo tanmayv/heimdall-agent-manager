@@ -1,6 +1,5 @@
 package http
 
-import work_delivery "odin_test:hub/service/work_delivery"
 
 import "base:runtime"
 
@@ -48,7 +47,6 @@ import metrics "odin_test:lib/metrics"
 import bots "odin_test:hub/service/bots"
 
 Bridge_Handlers :: struct {
-	work_delivery: ^work_delivery.Service,
 	delivery_records: ^iface.Delivery_Records_Repository,
 	telemetry: iface.Telemetry_Store,
 	// Optional Grafana base URL (--grafana-url); the Recall widget links to the
@@ -1235,7 +1233,6 @@ fs_command_timeout_ms :: proc(command_type: string) -> int {
 
 vcs_command_timeout_ms :: proc(command_type: string) -> int {
 	switch command_type {
-	case "vcs_delivery_details": return 1500
 	case "vcs_upload", "vcs_push", "vcs_sync", "vcs_pull":
 		return 120_000
 	}
@@ -1308,13 +1305,6 @@ project_vcs_command_json :: proc(cmd: Project_Vcs_Command, command_id, root_path
 	strings.write_string(&b, "\",\"command_id\":\""); write_handler_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"root\":\""); write_handler_json_string(&b, root_path)
 	strings.write_string(&b, "\"")
-	if cmd.command_type=="vcs_delivery_details" {
-		strings.write_string(&b, ",\"directory_id\":\""); write_handler_json_string(&b,cmd.directory_id); strings.write_string(&b,"\"")
-		if cmd.orphans do strings.write_string(&b,",\"orphans\":true")
-		else {
-			strings.write_string(&b,",\"task_id\":\""); write_handler_json_string(&b,cmd.task_id); strings.write_string(&b,"\"")
-		}
-	}
 
 	if cmd.send_path {
 		strings.write_string(&b, ",\"path\":\""); write_handler_json_string(&b, cmd.path); strings.write_string(&b, "\"")
@@ -1529,11 +1519,6 @@ directory_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_
 	dir, dir_ok, dir_err := taskchain_service.get_chain_directory(h.taskchains, auth_ctx, chain_id, dir_id)
 	if !dir_ok do return "", false, dir_err
 
-	// Delivery is bound to the WD inventory's directory assignment, never
-	// an alternate bridge hint or an explorer worktree override.
-	if cmd.command_type=="vcs_delivery_details" && dir.bridge_id=="" {
-		return "",false,domain.domain_error(.Validation_Failed,"directory has no bridge configured")
-	}
 
 	bridge_id := dir.bridge_id
 	if bridge_id == "" {
@@ -1560,10 +1545,6 @@ directory_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if cmd.command_type=="vcs_delivery_details" {
-		online := bridge.status==.Online && project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry,bridge.bridge_id)
-		return directory_delivery_details(h,req,auth_ctx,chain_id,dir,bridge,online)
-	}
 
 	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
 		return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
@@ -2702,7 +2683,7 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		mcp_bridge_result(h,bridge_id,text,connection_generation)
 	case "provider_profiles_report":
 		if err:=bridge_provider_profiles_frame(h,bridge_id,text);err.code!=.None do fmt.eprintln("provider profiles report:",err.message)
-	case "session_projects_result", "auto_update_config_result", "browser_config_result", contracts.BRIDGE_EMBEDDING_CONFIG_RESULT, "provider_profile_op_result", "voice_secret_put_result", "voice_test_result", "speech_transcribe_result", "speech_synthesize_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "vcs_delivery_details_result", "delivery_query_result", "delivery_probe_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_purge_log_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "work_delivery_git_result", "context_window_op_result", contracts.AGENT_RUN_RESULT_FRAME:
+	case "session_projects_result", "auto_update_config_result", "browser_config_result", contracts.BRIDGE_EMBEDDING_CONFIG_RESULT, "provider_profile_op_result", "voice_secret_put_result", "voice_test_result", "speech_transcribe_result", "speech_synthesize_result", "command_result", "project_path_validation_result", "provider_discovery_report", "provider_model_discovery_report", "fs_list_dir_result", "fs_stat_result", "fs_make_dir_result", "fs_read_file_result", "fs_create_file_result", "fs_write_file_result", "fs_batch_write_result", "fs_move_result", "fs_delete_result", "vcs_capabilities_result", "vcs_status_result", "delivery_query_result", "delivery_probe_result", "vcs_files_result", "vcs_diff_result", "vcs_log_result", "vcs_commit_diff_result", "vcs_show_file_result", "vcs_workspaces_result", "vcs_stage_result", "vcs_unstage_result", "vcs_revert_result", "vcs_save_file_result", "vcs_commit_result", "vcs_upload_result", "vcs_sync_result", "fs_find_files_result", "fs_grep_result", "shell_start_result", "shell_restart_result", "shell_list_result", "shell_logs_result", "shell_capture_result", "shell_set_port_result", "app_grant_op_result", "app_release_result", "app_prepare_result", "app_prepare_status_result", "app_start_result", "app_status_result", "app_run_input_result", "app_volume_delete_result", "app_purge_log_result", "app_registry_result", "bridge_unseal_result", "task_chain_search_result", "taskv2_merge_worktree_result", "context_window_op_result", contracts.AGENT_RUN_RESULT_FRAME:
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension command result:", ext_err.message)
 		command_id := json_string(text, "command_id")
 		if h.delivery != nil && type == "command_result" && strings.has_prefix(command_id, contracts.DELIVERY_ID_PREFIX) do delivery.on_command_result(h.delivery, bridge_id, command_id, text)

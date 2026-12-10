@@ -419,22 +419,14 @@ vcs_git_commit :: proc(path, message: string, amend: bool = false) -> (ok: bool)
 // "push_failed" plus a stderr excerpt (vcs_error_detail) so the failure response
 // can show WHY the push failed instead of only the generic message.
 vcs_git_push :: proc(path: string) -> (ok: bool, code: string, detail: string) {
-	head := ""
-	if sync.atomic_load(&bridge_wd_running) {
-		sha, ok := vcs_run({"git","-C",path,"rev-parse","--verify","HEAD"})
-		if ok do head=strings.clone(strings.trim_space(sha),context.temp_allocator)
-		delete(sha)
-	}
 	out, stderr, rok := vcs_run_capture([]string{"git", "-C", path, "push"}, VCS_NETWORK_TIMEOUT)
 	if len(out) > 0 do delete(out)
 	if !rok {
-		if head!="" && wd_git_push_non_ff(stderr) do bridge_work_delivery_note_push(path,head,true)
 		d := vcs_error_detail(stderr)
 		if len(stderr) > 0 do delete(stderr)
 		return false, "push_failed", d
 	}
 	if len(stderr) > 0 do delete(stderr)
-	if head!="" do bridge_work_delivery_note_push(path,head,false)
 	return true, "", ""
 }
 

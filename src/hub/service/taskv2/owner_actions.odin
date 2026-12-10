@@ -4,21 +4,23 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import platform "odin_test:hub/platform"
-import work_delivery "odin_test:hub/service/work_delivery"
+import "core:crypto/hash"
+import "core:encoding/hex"
+import "core:encoding/json"
 
-owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_id: string, input: work_delivery.Action_Input) -> (work_delivery.Action_Result, domain.Domain_Error) {
+owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_id: string, input: Owner_Action_Input) -> (Owner_Action_Result, domain.Domain_Error) {
 	if !contracts.is_interactive_browser_auth(auth) do return {},domain.domain_error(.Forbidden,"an interactive owner session is required")
-	if svc==nil || svc.work_delivery==nil do return {},domain.domain_error(.Internal_Error,"ticket actions unavailable")
+	if svc==nil || svc.chain_lists==nil do return {},domain.domain_error(.Internal_Error,"ticket actions unavailable")
 	if input.preview || input.bridge!="" || input.branch!="" || input.target!="" || input.message!="" ||
-		(input.action!="send_for_review" && input.action!="complete") { return {},work_delivery.invalid("invalid workflow action") }
-	key, err := work_delivery.action_key(auth.user_id,task_id,input)
+		(input.action!="send_for_review" && input.action!="complete") { return {},domain.domain_error(.Validation_Failed,"invalid workflow action") }
+	key, err := owner_action_key(auth.user_id,task_id,input)
 	if err.code!=.None do return {},err
 	u, started, start_err := begin_uow(svc)
 	if !started do return {},start_err
 	ended := false
 	defer if !ended { _, _ = end_uow(svc,&u,false) }
-	repo := svc.work_delivery
-	if replay, found, replay_err := work_delivery.action_replay(repo,key); found || replay_err.code!=.None do return replay,replay_err
+	repo := svc.chain_lists
+	if replay, found, replay_err := owner_action_replay(repo,key); found || replay_err.code!=.None do return replay,replay_err
 	task, found, task_err := iface.taskchain_get_task(svc.repo,domain.Task_ID(task_id))
 	if task_err.code!=.None do return {},task_err
 	if !found || string(task.owner_user_id)!=auth.user_id do return {},domain.domain_error(.Not_Found,"ticket not found")
@@ -65,4 +67,44 @@ owner_workflow_action :: proc(svc: ^Service, auth: contracts.Auth_Context, task_
 	_, commit_err := end_uow(svc,&u,true)
 	ended=true
 	return {ok=commit_err.code==.None},commit_err
+}
+
+// Owner_Action_Input is the body of POST /tasks/{id}/owner-action.
+Owner_Action_Input :: struct {
+	request_id, action, bridge, branch, target, message: string,
+	preview: bool,
+}
+
+Owner_Action_Result :: struct {
+	ok: bool,
+	code, bridge, branch, target: string,
+}
+
+owner_action_text_ok :: proc(value: string, max_len: int) -> bool {
+	if value=="" || len(value)>max_len do return false
+	for ch in value do if ch<0x20 || ch==0x7f do return false
+	return true
+}
+
+// owner_action_key fingerprints a request so a retry with the same request ID
+// replays the first result and a different action under that ID is refused.
+owner_action_key :: proc(owner, task: string, input: Owner_Action_Input) -> (domain.Work_Action_Receipt, domain.Domain_Error) {
+	if !owner_action_text_ok(task,128) || !owner_action_text_ok(input.request_id,128) {
+		return {},domain.domain_error(.Validation_Failed,"ticket and request ID are required")
+	}
+	data, err := json.marshal(input,allocator=context.temp_allocator)
+	if err!=nil do return {},domain.domain_error(.Validation_Failed,"invalid ticket action")
+	digest: [32]byte
+	hash.hash_string_to_buffer(.SHA256,string(data),digest[:])
+	return {task=task,owner=owner,request_id=input.request_id,action=input.action,
+		fingerprint=string(hex.encode(digest[:],context.temp_allocator))},{}
+}
+
+owner_action_replay :: proc(repo: ^iface.Chain_Lists_Repository, key: domain.Work_Action_Receipt) -> (Owner_Action_Result, bool, domain.Domain_Error) {
+	old, found, err := repo.action_find(repo.ctx,key)
+	if err.code!=.None || !found do return {},found,err
+	if old.fingerprint!=key.fingerprint do return {},true,domain.domain_error(.Conflict,"request ID already belongs to a different action")
+	code, finished := old.result.?
+	if !finished do return {},true,domain.domain_error(.Conflict,"ticket action result is pending or unknown; inspect the ticket before trying again")
+	return {ok=code=="",code=code,branch=old.branch,target=old.target},true,{}
 }

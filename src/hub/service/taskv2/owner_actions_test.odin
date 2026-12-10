@@ -6,21 +6,21 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
-import work_delivery "odin_test:hub/service/work_delivery"
+
 
 @(test)
 test_wd_owner_workflow_submission_complete_override_and_replay :: proc(t: ^testing.T) {
 	fx, log, ok := lease_fixture(t,"wd_owner_workflow")
 	defer lease_fixture_close(fx,log)
 	if !ok do return
-	fx.repos.work_delivery=sqlite.new_work_delivery_repository(&fx.conn)
-	fx.svc.work_delivery=&fx.repos.work_delivery
+	fx.repos.chain_lists=sqlite.new_chain_lists_repository(&fx.conn)
+	fx.svc.chain_lists=&fx.repos.chain_lists
 	chain := seed_live_chain(t,fx,"chain_owner_workflow")
 	seed_fleet(fx,chain,"agt_w")
 	seed_instance(fx,chain,"inst_w1","agt_w","br_1","idle")
 	task := publish_task(t,fx,chain,"task_owner_workflow",brief=`{"goal":"g","acceptance":["a"]}`)
 	confirm_holder(fx,"inst_w1")
-	action := work_delivery.Action_Input{action="send_for_review",request_id="submit-ticket"}
+	action := Owner_Action_Input{action="send_for_review",request_id="submit-ticket"}
 	for auth in ([]contracts.Auth_Context{inst_auth("inst_w1"),{kind=.OIDC,user_id="u1"},{kind=.Internal_User,user_id="u1"}}) {
 		_, err := owner_workflow_action(&fx.svc,auth,string(task.task_id),action)
 		testing.expect(t,err.code==.Forbidden)
