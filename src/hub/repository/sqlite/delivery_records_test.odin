@@ -422,3 +422,22 @@ test_dr_inherited_repo_keeps_the_search_index_sound :: proc(t: ^testing.T) {
 		testing.expect(t, sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int64(stmt, 0) == 1)
 	}
 }
+
+// #23: a machine that no longer holds the clone drops off the list.
+@(test)
+test_dr_machine_repo_is_forgotten :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", created_at=1}, "")
+	testing.expect(t, f.dr.record_machine_repo(f.dr.ctx, "alice", "bridge_a", repo.repo_id, "/h/repos/app.git", "managed", 1).code == .None)
+	testing.expect(t, f.dr.record_machine_repo(f.dr.ctx, "alice", "bridge_a", repo.repo_id, "/home/me/app", "linked", 2).code == .None)
+	machines, _ := f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	testing.expect(t, len(machines) == 1 && machines[0].kind == "linked" && machines[0].path == "/home/me/app")
+	testing.expect(t, f.dr.forget_machine_repo(f.dr.ctx, "bob", "bridge_a", repo.repo_id).code == .None)
+	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	testing.expect_value(t, len(machines), 1) // another owner forgets nothing
+	testing.expect(t, f.dr.forget_machine_repo(f.dr.ctx, "alice", "bridge_a", repo.repo_id).code == .None)
+	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	testing.expect_value(t, len(machines), 0)
+}

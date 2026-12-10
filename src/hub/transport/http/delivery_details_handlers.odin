@@ -132,12 +132,16 @@ delivery_task_args :: proc(h: ^Delivery_Records_Handlers, owner, task, op: strin
 	return a, {}
 }
 
-delivery_send_query :: proc(h: ^Delivery_Records_Handlers, bridge_id: string, a: Delivery_Query_Args) -> (string, domain.Domain_Error) {
+DELIVERY_DEST_CHECK_MS :: 8_000
+// The bridge's words when the repo has no clone on the machine (delivery_query.odin).
+DELIVERY_NOT_CLONED :: "the repo is not cloned on this machine yet"
+
+delivery_send_query :: proc(h: ^Delivery_Records_Handlers, bridge_id: string, a: Delivery_Query_Args, timeout_ms := 0) -> (string, domain.Domain_Error) {
 	seq := sync.atomic_add(&delivery_query_seq, 1)
 	command_id := fmt.tprintf("cmd_dq_%d_%d", time.to_unix_nanoseconds(time.now()), seq)
 	body := delivery_query_command_json(command_id, a)
 	reply, ok, err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry,
-		project_service.Runtime_Command{bridge_id = bridge_id, command_id = command_id, body_json = body}, delivery_query_timeout_ms(a.op))
+		project_service.Runtime_Command{bridge_id = bridge_id, command_id = command_id, body_json = body}, timeout_ms if timeout_ms > 0 else delivery_query_timeout_ms(a.op))
 	if !ok do return "", err
 	return delivery_query_result(reply)
 }
@@ -184,8 +188,16 @@ delivery_task_branches_handler :: proc(ctx: rawptr, req: Request) -> Response {
 }
 
 delivery_task_doctor_handler :: proc(ctx: rawptr, req: Request) -> Response {
-	data, _, _, bridge, refusal, ok := delivery_task_query((^Delivery_Records_Handlers)(ctx), req, "doctor")
+	h := (^Delivery_Records_Handlers)(ctx)
+	data, auth, a, bridge, refusal, ok := delivery_task_query(h, req, "doctor")
 	if !ok do return refusal
+	// The machine's clone, as it is now (information only).
+	Clone :: struct { clone_path, clone_kind: string }
+	c: Clone
+	if json.unmarshal_string(data, &c, allocator = context.temp_allocator) == nil {
+		if c.clone_path == "" do _ = h.repo.forget_machine_repo(h.repo.ctx, auth.user_id, bridge, a.repo.repo_id)
+		else do _ = h.repo.record_machine_repo(h.repo.ctx, auth.user_id, bridge, a.repo.repo_id, c.clone_path, c.clone_kind, delivery_now_ms())
+	}
 	return respond_success(delivery_doctor_body(bridge, data), req.request_id, auth_ctx_server_time(req))
 }
 
@@ -200,7 +212,11 @@ delivery_doctor_body :: proc(bridge, report: string) -> string {
 delivery_task_refresh_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Delivery_Records_Handlers)(ctx)
 	data, auth, a, bridge, refusal, ok := delivery_task_query(h, req, "refresh")
-	if !ok do return refusal
+	if !ok {
+		// The machine has no clone any more: drop it from the machine list.
+		if bridge != "" && strings.contains(string(refusal.body), DELIVERY_NOT_CLONED) do _ = h.repo.forget_machine_repo(h.repo.ctx, auth.user_id, bridge, a.repo.repo_id)
+		return refusal
+	}
 	facts: domain.Delivery_Refresh_Facts
 	if json.unmarshal_string(data, &facts, allocator = context.temp_allocator) != nil do return respond_error(domain.domain_error(.Internal_Error, "the machine sent an unreadable refresh"), req.request_id)
 	facts.task_id = a.task_id

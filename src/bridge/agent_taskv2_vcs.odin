@@ -620,8 +620,15 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 	if d.gate_feedback != "" do strings.write_string(&b, d.gate_feedback)
 	if d.merge_conflict != "" {
 		strings.write_string(&b, "\n## Merge Conflict\n")
-		fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into its directory: %s\n", d.branch, d.merge_conflict)
-		strings.write_string(&b, "In the Workdir, merge the directory's current branch into yours (`git merge <that branch>`), resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary.\n")
+		if d.workdir_kind == "repo" {
+			// Name the exact ref: the destination as origin has it now.
+			dest := d.repo_dest if d.repo_dest != "" else "<destination>"
+			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into `%s`: %s\n", d.branch, dest, d.merge_conflict)
+			fmt.sbprintf(&b, "In the Workdir, bring in the destination and resolve: `git fetch origin %s && git merge origin/%s`. Resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary. This merge is part of the task; it does not break the brief's limits.\n", dest, dest)
+		} else {
+			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into its directory: %s\n", d.branch, d.merge_conflict)
+			strings.write_string(&b, "In the Workdir, merge the directory's current branch into yours (`git merge <that branch>`), resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary.\n")
+		}
 	}
 	strings.write_string(&b, "\n## Brief\n")
 	if d.goal != "" && d.goal_fenced {

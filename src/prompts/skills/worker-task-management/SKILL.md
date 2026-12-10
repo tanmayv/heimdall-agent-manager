@@ -89,7 +89,7 @@ to its approval rules.
 ## 2. Work in the Workdir
 In a git directory every task gets its own checkout: `<dir>/.heimdall/worktrees/<task_id>` on branch `heimdall/<task_id>`. **`cd` to the Workdir and do all edits and commits there.** `lease submit` runs there automatically. When the task is `done` the Hub merges your branch into the directory's branch. Work from tasks you depend on is already merged into your starting point.
 
-If you are woken with a **Merge Conflict** section: in the Workdir, merge the directory's current branch into yours, resolve, commit, re-run the checks the merge affects, submit.
+If you are woken with a **Merge Conflict** section: in the Workdir, merge the ref it names (for a repo task, `origin/<destination>` after `git fetch origin <destination>`; otherwise the directory's current branch) into yours, resolve, commit, re-run the checks the merge affects, submit. That merge is part of the task.
 
 ## 3. Heartbeat and `409 lease_lost`
 Claims do not expire. Heartbeats are optional progress notes or explicit requirements acknowledgements; they never renew ownership. At a meaningful milestone, you may leave a note:

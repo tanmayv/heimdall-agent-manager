@@ -90,7 +90,14 @@ export type DeliveryCommits = { base: string; head: string; commits: DeliveryCom
 export type DeliveryFile = { path: string; adds: number; dels: number; binary: boolean };
 export type DeliveryFiles = { base: string; head: string; files: DeliveryFile[] };
 export type DeliveryPatch = { path: string; base: string; head: string; patch: string; truncated: boolean };
-export type DeliveryBranches = { branches: Array<{ name: string; at: number }>; default_branch: string; source: 'clone' | 'remote'; note: string };
+export type DeliveryBranches = {
+  branches: Array<{ name: string; at: number }>;
+  default_branch: string; // origin's HEAD branch ('' when unknown)
+  dest: string; // the task's destination now
+  dest_exists: boolean; // false: the first merge creates it
+  source: 'clone' | 'remote';
+  note: string;
+};
 export type DeliveryCheck = { name: string; ok: boolean; detail: string; fix: string };
 export type DeliveryDoctor = { bridge_id: string; report: { checks: DeliveryCheck[]; ok: boolean } };
 export type ChainTaskCommits = { task_id: string; state: DeliveryState; repo_id: string; dest: string; commits: DeliveryCommit[] | null; error: string };

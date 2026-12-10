@@ -259,7 +259,15 @@ test('the destination is picked from the repo branches, or typed', async () => {
     // Typing is always possible (a branch that does not exist yet).
     await click(byDebug('ticket-delivery-change'));
     await click(byDebug('ticket-delivery-dest-type'));
-    assert.ok(byDebug('ticket-delivery-dest-input'));
+    const input = byDebug('ticket-delivery-dest-input') as HTMLInputElement | null;
+    assert.ok(input);
+    // A branch origin does not have is allowed, with a warning.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(container.ownerDocument.defaultView!.HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, 'brand-new');
+      input!.dispatchEvent(new container.ownerDocument.defaultView!.Event('input', { bubbles: true }));
+    });
+    assert.match(byDebug('ticket-delivery-dest-missing')?.textContent || '', /origin has no branch brand-new yet/);
   });
 });
 

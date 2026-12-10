@@ -174,6 +174,7 @@ test_delivery_branches_list_destinations_only :: proc(t: ^testing.T) {
 	if dq_run(t, &d, "delivery_probe", "branches", q, &b) {
 		testing.expect_value(t, b.source, "remote")
 		testing.expect_value(t, len(b.branches), 2)
+		testing.expect(t, b.dest == "main" && b.dest_exists)
 	}
 	_, _, _ = delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", delivery_managed_clone_path(d.home, spec.repo_id), delivery_worktree_path(d.home, spec, "task_1"))
 	if dq_run(t, &d, "delivery_probe", "branches", q, &b) {
@@ -222,4 +223,22 @@ test_delivery_cache_drops_the_oldest_over_its_limit :: proc(t: ^testing.T) {
 	_, newest := delivery_cache_get(d.home, "k4")
 	testing.expect(t, newest)
 	testing.expect_value(t, delivery_query_reply("c1", "delivery_query_result", "", "boom"), `{"type":"delivery_query_result","command_id":"c1","ok":false,"error":"boom"}`)
+}
+
+// #17: a destination that origin does not have is reported, not presented
+// as the repo default.
+@(test)
+test_delivery_branches_flag_a_missing_destination :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	_, _, _ = delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", delivery_managed_clone_path(d.home, spec.repo_id), delivery_worktree_path(d.home, spec, "task_1"))
+	q := Delivery_Query{repo_id = spec.repo_id, name = spec.name, remote_url = DW_URL, clone_url = DW_URL, dest = "no-such-branch"}
+	b: Delivery_Branches
+	if dq_run(t, &d, "delivery_probe", "branches", q, &b) {
+		testing.expect_value(t, b.dest, "no-such-branch")
+		testing.expect(t, !b.dest_exists)
+		testing.expect(t, b.default_branch != "no-such-branch", b.default_branch)
+	}
 }

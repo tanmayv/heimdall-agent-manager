@@ -346,9 +346,16 @@ Delivery_Branch :: struct {
 
 Delivery_Branches :: struct {
 	branches: []Delivery_Branch `json:"branches"`,
-	default_branch: string `json:"default_branch"`,
+	default_branch: string `json:"default_branch"`, // origin's HEAD branch ("" when unknown)
+	dest: string `json:"dest"`, // the task's destination
+	dest_exists: bool `json:"dest_exists"`, // false: the first merge creates it
 	source: string `json:"source"`, // clone | remote
 	note: string `json:"note"`,
+}
+
+delivery_branches_finish :: proc(r: ^Delivery_Branches, dest: string) {
+	r.dest = dest
+	for b in r.branches do if b.name == dest do r.dest_exists = true
 }
 
 delivery_branch_listed :: proc(name: string) -> bool {
@@ -379,15 +386,17 @@ delivery_probe_branches :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (
 		if url == "" do return "", "the repo has no remote and is not on this machine"
 		out, code := wd_git_call(g, "/", {"ls-remote", "--heads", "--", url}, DELIVERY_PROBE_TIMEOUT)
 		if code != 0 do return "", strings.concatenate({"could not list the remote's branches: ", strings.trim_space(out)}, context.temp_allocator)
-		return delivery_json(Delivery_Branches{branches = delivery_parse_ls_remote(out), default_branch = q.dest, source = "remote"}), ""
+		result := Delivery_Branches{branches = delivery_parse_ls_remote(out), source = "remote"}
+		delivery_branches_finish(&result, q.dest)
+		return delivery_json(result), ""
 	}
-	result := Delivery_Branches{default_branch = q.dest, source = "clone"}
+	result := Delivery_Branches{source = "clone"}
 	prefix := "refs/heads"
 	if delivery_has_origin(g, clone) {
 		prefix = "refs/remotes/origin"
 		out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_PROBE_TIMEOUT)
 		if code != 0 do result.note = strings.concatenate({"showing the last fetched branches; fetch failed: ", strings.trim_space(out)}, context.temp_allocator)
-		if d := delivery_default_dest(g, clone); d != "" && result.default_branch == "" do result.default_branch = d
+		result.default_branch = delivery_default_dest(g, clone)
 	}
 	out, code := wd_git_call(g, clone, {"for-each-ref", "--sort=-committerdate", "--format=%(refname)%1f%(committerdate:unix)", prefix})
 	if code != 0 do return "", "could not list branches"
@@ -402,6 +411,7 @@ delivery_probe_branches :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (
 		append(&branches, Delivery_Branch{name = name, at = at})
 	}
 	result.branches = branches[:]
+	delivery_branches_finish(&result, q.dest)
 	return delivery_json(result), ""
 }
 
@@ -527,6 +537,10 @@ Delivery_Check :: struct {
 Delivery_Doctor :: struct {
 	checks: []Delivery_Check `json:"checks"`,
 	ok: bool `json:"ok"`,
+	// The clone this machine uses for the repo ("" when it has none), for the
+	// hub's machine list.
+	clone_path: string `json:"clone_path"`,
+	clone_kind: string `json:"clone_kind"`,
 }
 
 // delivery_probe_doctor explains, in order, what stands between the task
@@ -541,6 +555,7 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	link_fix := fmt.tprintf("ham-ctl repo link %s <your clone>, or start the task here to clone it", q.repo_id)
 	add(&checks, "clone", exists, clone if exists else "no clone of this repo on this machine", link_fix)
 	if !exists do return delivery_json(Delivery_Doctor{checks = checks[:]}), ""
+	clone_kind := delivery_clone_kind(home, q.repo_id, clone)
 	has_origin := delivery_has_origin(g, clone)
 	if q.remote_url != "" {
 		matches := delivery_origin_identity(g, clone) == q.remote_url
@@ -569,9 +584,17 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 			clean := code == 0 && strings.trim_space(st) == ""
 			add(&checks, "committed", clean, "no uncommitted changes" if clean else "the worktree has uncommitted changes",
 				fmt.tprintf("commit them in %s (git -C %s status)", workdir, workdir))
+		case workdir != "" && wd_sha(q.head) && delivery_rev(g, clone, q.head) != "":
+			// Deleted after submit: nothing is lost, the submitted commit is
+			// still on the task branch (and pinned once merged).
+			kept := fmt.tprintf("the task branch %s", q.branch)
+			if pins, pcode := wd_git_call(g, clone, {"for-each-ref", "--count=1", "--format=%(refname)", strings.concatenate({"refs/heimdall/tasks/", q.task_id, "/"}, context.temp_allocator)}); pcode == 0 && strings.trim_space(pins) != "" {
+				kept = strings.trim_space(pins)
+			}
+			add(&checks, "worktree", true, fmt.tprintf("%s was deleted after submit; the submitted commit is kept on %s (git -C %s worktree prune tidies the record)", workdir, kept, clone), "")
 		case workdir != "":
-			add(&checks, "worktree", false, fmt.tprintf("%s was deleted; its submitted commits are still pinned", workdir),
-				fmt.tprintf("git -C %s worktree prune, then take the task again to recreate it", clone))
+			add(&checks, "worktree", false, fmt.tprintf("%s was deleted before anything was submitted", workdir),
+				fmt.tprintf("git -C %s worktree prune, then take the task again (ham-ctl lease next) to recreate it", clone))
 		case:
 			add(&checks, "worktree", true, "no worktree on this machine (none needed once submitted)", "")
 		}
@@ -604,7 +627,7 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	}
 	ok := true
 	for c in checks do if !c.ok do ok = false
-	return delivery_json(Delivery_Doctor{checks = checks[:], ok = ok}), ""
+	return delivery_json(Delivery_Doctor{checks = checks[:], ok = ok, clone_path = clone, clone_kind = clone_kind}), ""
 }
 
 // delivery_local_origin is the folder of an origin on this machine's disk.

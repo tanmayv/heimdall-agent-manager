@@ -1,8 +1,10 @@
 package http
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import "core:time"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import auth_service "odin_test:hub/service/auth"
@@ -156,7 +158,33 @@ task_repo_set_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	saved, err := h.repo.set_task_repo(h.repo.ctx, auth.user_id, task, strings.trim_space(body.repo_id), dest)
 	if err.code != .None do return respond_error(err, req.request_id)
 	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, ""))
-	return respond_success_typed(saved, req.request_id, auth_ctx_server_time(req))
+	out := Task_Repo_Assigned{task_id = saved.task_id, repo_id = saved.repo_id, dest_ref = saved.dest_ref}
+	if dest != "" && saved.repo_id != "" do out.warning = delivery_dest_warning(h, auth, task, dest)
+	return respond_success_typed(out, req.request_id, auth_ctx_server_time(req))
+}
+
+Task_Repo_Assigned :: struct {
+	task_id:  string `json:"task_id"`,
+	repo_id:  string `json:"repo_id"`,
+	dest_ref: string `json:"dest_ref"`,
+	// Set when the task's machine says origin has no such branch: the first
+	// merge would create it. Saved anyway; a branch may be meant to be new.
+	warning:  string `json:"warning,omitempty"`,
+}
+
+// delivery_dest_warning asks the task's machine (only when it is connected,
+// with a short wait) whether origin has the destination branch.
+delivery_dest_warning :: proc(h: ^Delivery_Records_Handlers, auth: contracts.Auth_Context, task, dest: string) -> string {
+	a, err := delivery_task_args(h, auth.user_id, task, "branches")
+	if err.code != .None do return ""
+	bridge, berr := delivery_pick_bridge(h, auth, a.row, "", true)
+	if berr.code != .None do return ""
+	data, qerr := delivery_send_query(h, bridge, a, DELIVERY_DEST_CHECK_MS)
+	if qerr.code != .None do return ""
+	Seen :: struct { dest: string, dest_exists: bool }
+	seen: Seen
+	if json.unmarshal_string(data, &seen, allocator = context.temp_allocator) != nil || seen.dest != dest || seen.dest_exists do return ""
+	return fmt.tprintf("origin has no branch %s yet: the first merge will create it. Pick an existing branch if that is not intended.", dest)
 }
 
 // The task's repo (null without one) and its delivery row (null before the

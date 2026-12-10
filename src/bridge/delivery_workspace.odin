@@ -322,12 +322,32 @@ delivery_mark_base :: proc(g: WD_Git, workdir, base: string) {
 	_ = os.write_entire_file(path, transmute([]byte)base)
 }
 
-// delivery_worktree_base reads the base delivery_mark_base recorded; "" when
-// workdir is not a delivery worktree.
+// delivery_mark_dest records the destination branch the worktree delivers
+// into (rewritten on every ensure: the destination may change before start).
+delivery_mark_dest :: proc(g: WD_Git, workdir, dest: string) {
+	if dest == "" || strings.contains_any(dest, "\n\x00") do return
+	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
+	if code != 0 do return
+	_ = os.write_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-dest"}, context.temp_allocator), transmute([]byte)dest)
+}
+
+// delivery_worktree_base is where a delivery worktree's own work starts: the
+// merge-base of HEAD and the destination's tip, so commits already in the
+// destination (merged in to resolve a conflict, or landed before) are not
+// counted, and a worktree re-created on an existing branch still has a base.
+// Falls back to the base recorded when the branch was made; "" when workdir
+// is not a delivery worktree.
 delivery_worktree_base :: proc(g: WD_Git, workdir: string) -> string {
 	out, code := wd_git_call(g, workdir, {"rev-parse", "--absolute-git-dir"})
 	if code != 0 do return ""
-	data, err := os.read_entire_file(strings.concatenate({strings.trim_space(out), "/heimdall-base"}, context.temp_allocator), context.temp_allocator)
+	git_dir := strings.trim_space(out)
+	if dest_raw, derr := os.read_entire_file(strings.concatenate({git_dir, "/heimdall-dest"}, context.temp_allocator), context.temp_allocator); derr == nil {
+		if tip := delivery_dest_tip(g, workdir, strings.trim_space(string(dest_raw))); tip != "" {
+			mb, mcode := wd_git_call(g, workdir, {"merge-base", tip, "HEAD"})
+			if mcode == 0 && wd_sha(strings.trim_space(mb)) do return strings.clone(strings.trim_space(mb), context.temp_allocator)
+		}
+	}
+	data, err := os.read_entire_file(strings.concatenate({git_dir, "/heimdall-base"}, context.temp_allocator), context.temp_allocator)
 	if err != nil do return ""
 	base := strings.trim_space(string(data))
 	return base if wd_sha(base) else ""
@@ -367,10 +387,11 @@ delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Sp
 	} else {
 		args = {"worktree", "add", "--quiet", workdir, spec.branch}
 	}
-	out, code := wd_git_call(g, clone, args, DELIVERY_NETWORK_TIMEOUT)
+	out, code := wd_git_call_errors(g, clone, args, DELIVERY_NETWORK_TIMEOUT)
 	if code != 0 do return "", false, strings.concatenate({"could not create the worktree: ", strings.trim_space(out)}, context.temp_allocator)
 	delivery_mark_task(g, workdir, task)
 	if new_branch do delivery_mark_base(g, workdir, base)
+	delivery_mark_dest(g, workdir, dest)
 	return base, true, ""
 }
 
@@ -532,7 +553,13 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		break
 	}
 	if !r.ok do return r
+	// Keep the task's head reachable after its branch goes, then tidy up: the
+	// worktree (or the record of a deleted one) and the branch.
+	if tip := delivery_rev(g, clone, strings.concatenate({"refs/heads/", spec.branch}, context.temp_allocator)); tip != "" {
+		_ = taskv2_pin_submission(g, clone, task, tip)
+	}
 	if bridge_taskv2_is_checkout_root(workdir) do _, _ = wd_git_call(g, clone, {"worktree", "remove", "--force", workdir})
+	_, _ = wd_git_call(g, clone, {"worktree", "prune"})
 	_, _ = wd_git_call(g, clone, {"branch", "-D", spec.branch})
 	return r
 }
