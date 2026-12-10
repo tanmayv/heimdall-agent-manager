@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:c"
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -2632,7 +2633,26 @@ owner_legacy_frozen_view_drop :: proc(conn: ^Conn) {
 	_ = exec(conn, "DROP VIEW IF EXISTS temp.owner_legacy_frozen_chains;")
 }
 
+// The migrations this process recorded as applied (newly), for the hub's
+// startup log (take_applied_migrations). Per thread: the hub runs and reads
+// its migrations on one thread, while tests run many databases in parallel.
+@(private = "file", thread_local)
+migrations_applied_this_run: [dynamic]string
+
+// take_applied_migrations hands over (and clears) the migrations recorded
+// since the last call; the caller frees them with runtime.heap_allocator().
+take_applied_migrations :: proc() -> []string {
+	out := migrations_applied_this_run[:]
+	migrations_applied_this_run = {}
+	return out
+}
+
 mark_migration_applied :: proc(conn: ^Conn, version: string) {
+	if !migration_applied(conn, version) {
+		// The plain heap: tests run migrations without collecting this list.
+		if migrations_applied_this_run.allocator.procedure == nil do migrations_applied_this_run.allocator = runtime.heap_allocator()
+		append(&migrations_applied_this_run, strings.clone(version, runtime.heap_allocator()))
+	}
 	query := fmt.tprintf(
 		"INSERT OR IGNORE INTO schema_migrations (version) VALUES ('%s');",
 		escape_sql_literal(version),

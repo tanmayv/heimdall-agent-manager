@@ -257,3 +257,18 @@ test_delivery_branches_flag_a_missing_destination :: proc(t: ^testing.T) {
 		testing.expect(t, b.default_branch != "no-such-branch", b.default_branch)
 	}
 }
+
+// #31: an empty destination resolves to origin's default branch.
+@(test)
+test_delivery_branches_resolve_an_empty_destination :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	_, _, _ = delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", delivery_managed_clone_path(d.home, spec.repo_id), delivery_worktree_path(d.home, spec, "task_1"))
+	q := Delivery_Query{repo_id = spec.repo_id, name = spec.name, remote_url = DW_URL, clone_url = DW_URL, dest = ""}
+	b: Delivery_Branches
+	if dq_run(t, &d, "delivery_probe", "branches", q, &b) {
+		testing.expect(t, b.dest == "main" && b.dest_exists && b.default_branch == "main", fmt.tprintf("%v", b))
+	}
+}

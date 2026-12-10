@@ -359,9 +359,11 @@ Delivery_Branches :: struct {
 	note: string `json:"note"`,
 }
 
+// delivery_branches_finish names the destination a merge would use: the
+// task's, else origin's default branch.
 delivery_branches_finish :: proc(r: ^Delivery_Branches, dest: string) {
-	r.dest = dest
-	for b in r.branches do if b.name == dest do r.dest_exists = true
+	r.dest = dest if dest != "" else r.default_branch
+	for b in r.branches do if b.name == r.dest do r.dest_exists = true
 }
 
 delivery_branch_listed :: proc(name: string) -> bool {

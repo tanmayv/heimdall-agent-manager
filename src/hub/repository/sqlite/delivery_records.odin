@@ -159,7 +159,12 @@ WHERE task_id=? AND owner_user_id=? AND repo_id=? AND dest_ref<>?`
 	if repo_id != "" {
 		if _, merr := wd_exec(conn, moved, resolved, task_id, owner, repo_id, resolved); merr.code != .None do return {}, merr
 	}
-	return {task_id=task_id, repo_id=repo_id, dest_ref=stored}, {}
+	chain := ""
+	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{task_id, owner}); cerr.code == .None {
+		if sqlite3_step(stmt) == SQLITE_ROW do chain = wd_column(stmt, 0)
+		sqlite3_finalize(stmt)
+	}
+	return {task_id=task_id, chain_id=chain, repo_id=repo_id, dest_ref=stored}, {}
 }
 
 @(private="file")

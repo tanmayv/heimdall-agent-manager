@@ -1804,6 +1804,7 @@ create_task_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		brief_json = brief_json, assignee_agent_id = assignee, reviewer_agent_ids = reviewers,
 		requires_user_approval = requires_user_approval, has_requires_user_approval = has_requires_user_approval, priority = priority, has_priority = has_priority, depends_on = deps, bridge_id = bridge_id,
 		kind = domain.task_kind_from_string(json_string(req.body, "kind")),
+		repo_id = strings.trim_space(json_string(req.body, "repo_id")), dest_ref = strings.trim_space(json_string(req.body, "dest_ref")),
 	})
 	if !created do return respond_error(err, req.request_id)
 	publish_task_changed(h, string(task.owner_user_id), string(task.task_id), string(task.chain_id), "created")

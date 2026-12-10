@@ -1,6 +1,7 @@
 #+private file
 package sqlite
 
+import "base:runtime"
 import "core:fmt"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -479,4 +480,34 @@ test_dr_already_landed_merge_keeps_the_landing_record :: proc(t: ^testing.T) {
 	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "landed_ancestry", DR_HEAD_B, "", 30).code == .None)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
 	testing.expect(t, row.state == "landed" && row.landed_via == "ancestry" && row.landed_sha == DR_HEAD_B && row.landed_at == 30, fmt.tprintf("%v", row))
+}
+
+// #28: assigning a repo reports the task's chain (for the delivery_changed event).
+@(test)
+test_dr_set_task_repo_names_the_chain :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", created_at=1}, "")
+	saved, err := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, saved.chain_id, "chain_a")
+	cleared, _ := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", "", "")
+	testing.expect_value(t, cleared.chain_id, "chain_a")
+}
+
+// #32: the hub can log which migrations a start applied.
+@(test)
+test_applied_migrations_are_reported_once :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	_ = take_applied_migrations() // anything earlier on this thread
+	if !dr_fixture(t, &f) do return
+	applied := take_applied_migrations()
+	defer { for n in applied do delete(n, runtime.heap_allocator()); delete(applied, runtime.heap_allocator()) }
+	found := false
+	for n in applied do if n == "366_tasks_fts_update_of_text.sql" do found = true
+	testing.expectf(t, found, "a new database reports migration 366 (%d reported)", len(applied))
+	again := take_applied_migrations()
+	testing.expect_value(t, len(again), 0)
 }

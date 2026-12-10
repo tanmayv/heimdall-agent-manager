@@ -172,3 +172,12 @@ test_bridge_taskv2_task_md_workdir_names_its_kind :: proc(t: ^testing.T) {
 	chain := bridge_taskv2_render_task_md(desc_pack("d", extra = `,"placement":{"bridge_id":"b","directory_path":"/p","workdir":"/p-wt/task_d","branch":"ham/task_d"}`), 32_000)
 	testing.expect(t, strings.contains(chain, "merged into the directory when the task is done"), chain)
 }
+
+// #15b: Git's multi-line merge output becomes one line naming the files.
+@(test)
+test_bridge_taskv2_conflict_summary_is_one_line :: proc(t: ^testing.T) {
+	raw := "conflict: Auto-merging shared.txt\nCONFLICT (content): Merge conflict in shared.txt\nCONFLICT (content): Merge conflict in src/a.odin\nAutomatic merge failed; fix conflicts and then commit the result."
+	testing.expect_value(t, bridge_taskv2_conflict_summary(raw), "conflicts in shared.txt, src/a.odin")
+	testing.expect_value(t, bridge_taskv2_conflict_summary("fatal: refusing to merge unrelated histories"), "fatal: refusing to merge unrelated histories")
+	testing.expect_value(t, bridge_taskv2_conflict_summary(""), "the merge did not apply cleanly")
+}
