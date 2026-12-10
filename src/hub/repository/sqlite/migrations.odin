@@ -996,6 +996,8 @@ MIGRATION_367_REPO_CLONE_URL :: #load("migrations/367_repo_clone_url.sql", strin
 MIGRATION_368_MACHINE_REPOS :: #load("migrations/368_machine_repos.sql", string)
 MIGRATION_369_TASKS_FTS_UPDATE_OF_TEXT :: #load("migrations/369_tasks_fts_update_of_text.sql", string)
 
+MIGRATION_370_EXTENSION_VERSION_SYNC :: #load("migrations/370_extension_version_sync_0_5_149.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1423,6 +1425,7 @@ migration_order :: [?]string {
 	"367_repo_clone_url.sql",
 	"368_machine_repos.sql",
 	"369_tasks_fts_update_of_text.sql",
+	"370_extension_version_sync_0_5_149.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2091,6 +2094,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "370_extension_version_sync_0_5_149.sql" do return strings.clone(MIGRATION_370_EXTENSION_VERSION_SYNC)
 	if name == "365_extension_version_sync_0_5_148.sql" do return strings.clone(MIGRATION_365_EXTENSION_VERSION_SYNC)
 	if name == "364_extension_version_sync_0_5_147.sql" do return strings.clone(MIGRATION_364_EXTENSION_VERSION_SYNC)
 	if name == "363_extension_version_sync_0_5_146.sql" do return strings.clone(MIGRATION_363_EXTENSION_VERSION_SYNC)
