@@ -657,3 +657,80 @@ test_dr_chains_delivery_counts_follow_shown_state :: proc(t: ^testing.T) {
 	none, _ := f.dr.chains_delivery_counts(f.dr.ctx, "alice", nil)
 	testing.expect_value(t, len(none), 0)
 }
+
+@(test)
+test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	// All migrations ran on an empty hub (368 moved nothing); seed folder
+	// chains as an older hub had them, then run 368's SQL again on them.
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	seeded := true
+	seeded = seeded && exec(&conn, `INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES('br_1','alice','',''),('br_2','alice','','');`)
+	seeded = seeded && exec(&conn, `INSERT INTO projects(project_id,owner_user_id,name,slug,repo_url,vcs_kind,default_path,created_at,updated_at)
+	  VALUES('proj_a','alice','A','a','','git','/w/app','','');`)
+	seeded = seeded && exec(&conn, `INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at)
+	  VALUES('chain_r','alice','Remote','',''),('chain_l','alice','Local','',''),('chain_k','alice','Kept','','');`)
+	seeded = seeded && exec(&conn, `UPDATE task_chains SET work_project_id='proj_a' WHERE chain_id='chain_r';`)
+	seeded = seeded && exec(&conn, `INSERT INTO task_chain_directories(directory_id,chain_id,owner_user_id,path,bridge_id,vcs_kind,destination_ref,created_at,updated_at)
+	  VALUES('dir_r','chain_r','alice','/w/app/','br_1','git','refs/heads/main','',''),
+	        ('dir_l','chain_l','alice','/w/scratch-repo','br_2','git','origin/dev','',''),
+	        ('dir_k','chain_k','alice','/w/notes','br_1','none','','','');`)
+	seeded = seeded && exec(&conn, `INSERT INTO vcs_repos(repo_id,owner_user_id,repo_key,provider) VALUES(1,'alice','ssh://github.com/acme/app','git');`)
+	seeded = seeded && exec(&conn, `INSERT INTO vcs_clones(clone_id,repo_id,bridge_id,path) VALUES(10,1,'br_1','/w/app');`)
+	seeded = seeded && exec(&conn, `INSERT INTO tasks(task_id,chain_id,owner_user_id,title,created_at,updated_at)
+	  VALUES('t_r1','chain_r','alice','One','2026-01-01',''),('t_r2','chain_r','alice','Two','2026-01-02',''),
+	        ('t_l1','chain_l','alice','Local','2026-01-01',''),('t_k1','chain_k','alice','Kept','2026-01-01','');`)
+	seeded = seeded && exec(&conn, `INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+	  VALUES('t_r1',10,'dir_r','heimdall/t_r1','','` + DR_HEAD_A + `',0,0,0,7,'br_1'),
+	        ('t_r2',10,'dir_r','heimdall/t_r2','','` + DR_HEAD_B + `',6,3,0,8,'br_1'),
+	        ('t_r2',10,'dir_r','heimdall/t_r2-old','','` + DR_HEAD_B + `',2,0,0,9,'br_1');`)
+	if !testing.expect(t, seeded) do return
+	if !testing.expect(t, exec(&conn, MIGRATION_368_FOLDER_CHAINS_TO_REPOS)) do return
+	f := DR_Fixture{conn = conn}
+	dr := new_delivery_records_repository(&conn)
+
+	// The remote folder became the remote's repo, with a usable clone URL.
+	info, found, _ := dr.task_repo(dr.ctx, "alice", "t_r1")
+	if !testing.expect(t, found) do return
+	testing.expect_value(t, info.remote_url, "ssh://github.com/acme/app")
+	testing.expect_value(t, info.clone_url, "git@github.com:acme/app.git")
+	testing.expect_value(t, info.name, "acme/app")
+	testing.expect_value(t, info.dest, "main")
+	repos, _ := dr.list_repos(dr.ctx, "alice", "proj_a")
+	testing.expect_value(t, len(repos), 1)
+	machines, _ := dr.list_machine_repos(dr.ctx, "alice", info.repo_id)
+	if testing.expect_value(t, len(machines), 1) {
+		testing.expect_value(t, machines[0].path, "/w/app")
+		testing.expect_value(t, machines[0].kind, "linked")
+	}
+
+	// The local folder became a local-only repo named by the folder.
+	local, lfound, _ := dr.task_repo(dr.ctx, "alice", "t_l1")
+	if !testing.expect(t, lfound) do return
+	testing.expect_value(t, local.remote_url, "")
+	testing.expect_value(t, local.clone_url, "/w/scratch-repo")
+	testing.expect_value(t, local.name, "scratch-repo")
+	testing.expect_value(t, local.dest, "dev")
+
+	// A folder without Git keeps its tasks without a repo.
+	_, kfound, _ := dr.task_repo(dr.ctx, "alice", "t_k1")
+	testing.expect(t, !kfound)
+
+	// Old delivery rows carried over: landed, and the worst known row.
+	row, rfound, _ := dr.task_delivery(dr.ctx, "alice", "t_r1")
+	if testing.expect(t, rfound) {
+		testing.expect_value(t, row.state, "landed")
+		testing.expect_value(t, row.landed_via, "ancestry")
+		testing.expect_value(t, row.bridge_id, "br_1")
+	}
+	row, rfound, _ = dr.task_delivery(dr.ctx, "alice", "t_r2")
+	if testing.expect(t, rfound) {
+		testing.expect_value(t, row.state, "attention")
+		testing.expect_value(t, row.note, "push rejected")
+		testing.expect_value(t, row.branch, "heimdall/t_r2")
+	}
+	_ = f
+}

@@ -43,6 +43,9 @@ Merge_Effect :: struct {
 	// The commit the reviewer approved (the task's submitted head): the bridge
 	// merges exactly this, even if the task branch moved or is gone.
 	head: string,
+	// Where the machine last held this repo (its own clone, or the chain's
+	// folder on it), so a merge finds the clone the work was done in.
+	clone_hint: string,
 }
 
 // effect_merge_worktree queues the merge-back for a task that just became done.
@@ -78,6 +81,7 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 			remote_url = strings.clone(info.remote_url),
 			clone_url  = strings.clone(info.clone_url),
 			head       = strings.clone(merge_approved_head(svc, task, evs)),
+			clone_hint = strings.clone(delivery_clone_hint(svc, task, info.repo_id, bridge_id)),
 		})
 		return
 	}
@@ -113,6 +117,7 @@ destroy_merge_effect :: proc(m: Merge_Effect) {
 	delete(m.remote_url)
 	delete(m.clone_url)
 	delete(m.head)
+	delete(m.clone_hint)
 }
 
 Merge_Job :: struct {
@@ -151,6 +156,7 @@ flush_merges :: proc(svc: ^Service, e: ^Effects) {
 			remote_url = strings.clone(m.remote_url),
 			clone_url  = strings.clone(m.clone_url),
 			head       = strings.clone(m.head),
+			clone_hint = strings.clone(m.clone_hint),
 		}
 		_ = thread.create_and_start_with_data(rawptr(job), merge_job_run, self_cleanup = true)
 	}
@@ -227,6 +233,7 @@ merge_command_json :: proc(command_id: string, m: Merge_Effect) -> string {
 		json_str(&o, "remote_url", m.remote_url)
 		json_str(&o, "clone_url", m.clone_url)
 		if m.head != "" do json_str(&o, "head", m.head)
+		if m.clone_hint != "" do json_str(&o, "clone_hint", m.clone_hint)
 	}
 	return json_end(&o)
 }

@@ -169,3 +169,18 @@ delivery_prs_changed :: proc(svc: ^Service, owner: string, task_ids: []string) -
 	}
 	return {}
 }
+
+// delivery_clone_hint is where the machine last held the repo: the clone it
+// reported (machine_repos), else the chain's folder on that machine.
+delivery_clone_hint :: proc(svc: ^Service, task: domain.Task, repo_id, bridge_id: string) -> string {
+	if repo := svc.delivery_records; repo != nil && repo.list_machine_repos != nil {
+		if rows, err := repo.list_machine_repos(repo.ctx, string(task.owner_user_id), repo_id); err.code == .None {
+			for r in rows do if r.bridge_id == bridge_id && r.path != "" do return r.path
+		}
+	}
+	if svc.repo == nil do return ""
+	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
+	if derr.code != .None do return ""
+	for d in dirs do if d.bridge_id == bridge_id do return strings.trim_right(strings.trim_space(d.path), "/")
+	return ""
+}

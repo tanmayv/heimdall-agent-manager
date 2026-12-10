@@ -991,6 +991,7 @@ MIGRATION_364_REPO_CLONE_URL :: #load("migrations/364_repo_clone_url.sql", strin
 MIGRATION_365_MACHINE_REPOS :: #load("migrations/365_machine_repos.sql", string)
 MIGRATION_366_TASKS_FTS_UPDATE_OF_TEXT :: #load("migrations/366_tasks_fts_update_of_text.sql", string)
 MIGRATION_367_DELIVERY_PRS :: #load("migrations/367_delivery_prs.sql", string)
+MIGRATION_368_FOLDER_CHAINS_TO_REPOS :: #load("migrations/368_folder_chains_to_repos.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1417,6 +1418,7 @@ migration_order :: [?]string {
 	"365_machine_repos.sql",
 	"366_tasks_fts_update_of_text.sql",
 	"367_delivery_prs.sql",
+	"368_folder_chains_to_repos.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2089,6 +2091,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "365_machine_repos.sql" do return strings.clone(MIGRATION_365_MACHINE_REPOS)
 	if name == "366_tasks_fts_update_of_text.sql" do return strings.clone(MIGRATION_366_TASKS_FTS_UPDATE_OF_TEXT)
 	if name == "367_delivery_prs.sql" do return strings.clone(MIGRATION_367_DELIVERY_PRS)
+	if name == "368_folder_chains_to_repos.sql" do return strings.clone(MIGRATION_368_FOLDER_CHAINS_TO_REPOS)
 	if name == "363_delivery_records.sql" do return strings.clone(MIGRATION_363_DELIVERY_RECORDS)
 	if name == "362_extension_version_sync_0_5_145.sql" do return strings.clone(MIGRATION_362_EXTENSION_VERSION_SYNC)
 	if name == "361_extension_version_sync_0_5_144.sql" do return strings.clone(MIGRATION_361_EXTENSION_VERSION_SYNC)
