@@ -5,6 +5,7 @@ import "core:strconv"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import events "odin_test:hub/service/events"
+import taskv2 "odin_test:hub/service/taskv2"
 import libvcs "odin_test:lib/vcs"
 
 // Pull requests in a chain, and repo edits:
@@ -99,6 +100,7 @@ pr_add_input :: proc(chain_id: string, r: Pr_Add_Request, repos: []domain.Repo) 
 }
 
 delivery_pr_publish :: proc(h: ^Delivery_Records_Handlers, owner: string, change: domain.Chain_PR_Change) {
+	if h.task_engine != nil do _ = taskv2.delivery_prs_changed(h.task_engine, owner, change.tasks)
 	if h.event_bus == nil do return
 	for task in change.tasks {
 		events.publish_resource_changed(h.event_bus, owner, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, change.pr.chain_id))

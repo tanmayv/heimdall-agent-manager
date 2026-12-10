@@ -11,6 +11,7 @@ import auth_service "odin_test:hub/service/auth"
 import bridge_service "odin_test:hub/service/bridge"
 import project_service "odin_test:hub/service/project"
 import events "odin_test:hub/service/events"
+import taskv2 "odin_test:hub/service/taskv2"
 import libvcs "odin_test:lib/vcs"
 
 // Delivery records routes (checkpoint 2 of the delivery tracking plan):
@@ -27,6 +28,9 @@ Delivery_Records_Handlers :: struct {
 	// Delivery details (checkpoint 5) ask the task's machine.
 	bridges: ^bridge_service.Bridge_Service,
 	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
+	// PR changes move done tasks on: landed by a merged PR, or back to the
+	// hub's merge when no open PR carries them any more.
+	task_engine: ^taskv2.Service,
 }
 
 Repo_Create_Request :: struct {
