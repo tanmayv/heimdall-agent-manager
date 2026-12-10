@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "core:unicode/utf8"
 
 @(private = "file")
 recall_citations_test_dir :: proc(name: string) -> string {
@@ -313,4 +314,60 @@ recall_citations_read_response_validates_and_handles_missing_file :: proc(t: ^te
 	defer delete(empty)
 	testing.expect_value(t, code, "")
 	testing.expect(t, strings.contains(empty, `"rows":[],"next_after":0,"has_more":false`))
+}
+
+@(test)
+recall_citations_read_response_previews_messages :: proc(t: ^testing.T) {
+	dir := recall_citations_test_dir("msgpreview")
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/%s", dir, RECALL_CITATIONS_FILENAME)
+	store, _ := recall_citations_open(path)
+	rows := make([dynamic]Recall_Citation, context.temp_allocator)
+	append(&rows, ..recall_citation_shown_rows(.Message, "msg_now", "chat_c1", "", "inst_a", {"msg_old1", "msg_gone"}, i64(1_800_000_000_000)))
+	_, _ = recall_citations_write(store, rows[:])
+	recall_citations_close(&store)
+
+	state: Task_Chain_Search_State
+	index, opened := task_chain_search_index_open()
+	testing.expect(t, opened)
+	state.index, state.ready = index, true
+	defer task_chain_search_index_close(&state.index)
+	body := "Ship the  vault\nunlock flow first.\n\nQuoted context (source material):\nsecret quoted text"
+	testing.expect(t, task_chain_search_index_upsert(&state.index, {kind = "message", id = "msg_old1", conversation_id = "chat_c0", description = body}))
+
+	page, code := recall_citations_read_response({conversation_id = "chat_c1", limit = 10}, "req_1", "brg_x", path, &state)
+	defer delete(page)
+	testing.expect_value(t, code, "")
+	testing.expect(t, strings.contains(page, `"item_id":"msg_old1","title":"Ship the vault unlock flow first.","item_conversation_id":"chat_c0"`), page)
+	testing.expect(t, !strings.contains(page, "secret quoted text"), "quoted context is not previewed")
+	testing.expect(t, strings.contains(page, `"item_id":"msg_gone","title":"","item_conversation_id":""`), "an unindexed message has no preview")
+
+	state.vault_locked = true
+	locked, _ := recall_citations_read_response({conversation_id = "chat_c1", limit = 10}, "req_2", "brg_x", path, &state)
+	defer delete(locked)
+	testing.expect(t, !strings.contains(locked, "Ship the") && !strings.contains(locked, "chat_c0"), "locked vault hides previews")
+}
+
+@(test)
+recall_citation_excerpt_caps_on_a_rune_boundary :: proc(t: ^testing.T) {
+	long := strings.repeat("é", RECALL_CITATION_EXCERPT_MAX, context.temp_allocator)
+	got := recall_citation_excerpt(long)
+	testing.expect(t, strings.has_suffix(got, "…"))
+	testing.expect(t, len(got) <= RECALL_CITATION_EXCERPT_MAX + len("…"))
+	testing.expect(t, utf8.valid_string(got))
+	testing.expect_value(t, recall_citation_excerpt("  a \n\t b  "), "a b")
+}
+
+@(test)
+recall_citation_label_caps_an_indexed_message_title :: proc(t: ^testing.T) {
+	index, opened := task_chain_search_index_open()
+	testing.expect(t, opened)
+	defer task_chain_search_index_close(&index)
+	title := strings.concatenate({"  Ship\n\nthe ", strings.repeat("x", RECALL_CITATION_EXCERPT_MAX, context.temp_allocator)}, context.temp_allocator)
+	testing.expect(t, task_chain_search_index_upsert(&index, {kind = "message", id = "msg_titled", conversation_id = "chat_c0", title = title, description = "body"}))
+	label := recall_citation_label(&index, "msg_titled")
+	testing.expect(t, strings.has_prefix(label.title, "Ship the x"), label.title)
+	testing.expect(t, strings.has_suffix(label.title, "…"), label.title)
+	testing.expect(t, len(label.title) <= RECALL_CITATION_EXCERPT_MAX + len("…"))
+	testing.expect_value(t, label.conversation_id, "chat_c0")
 }

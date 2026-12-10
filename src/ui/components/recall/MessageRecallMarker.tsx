@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Icon, Popover } from '@ui';
 import { groupRecall, recallCitedLabel, type RecallCache, type RecallSubject } from '../../utils/recallCitationsModel';
 import { RecallNotices, RecallSubjectList, useRecallCitations } from './RecallList';
@@ -31,12 +31,15 @@ export function messageHasRecall(subject: RecallSubject | undefined): subject is
  * accessible name and tooltip, so the chip itself stays icon-only.
  */
 export function MessageRecallMarker({ subject, data, debugPrefix }: { subject: RecallSubject | undefined; data: RecallCache; debugPrefix: string }) {
+  const [open, setOpen] = useState(false);
   if (!messageHasRecall(subject)) return null;
   const label = subject.shown.length > 0 ? `Recall · ${recallCitedLabel(subject)}` : 'Recall · found by agent';
   return (
     <Popover
       label="Recall for this message"
       align="end"
+      open={open}
+      onOpenChange={setOpen}
       trigger={
         <button
           type="button"
@@ -51,7 +54,7 @@ export function MessageRecallMarker({ subject, data, debugPrefix }: { subject: R
     >
       <div className="flex w-[min(22rem,calc(100vw-4.5rem))] flex-col gap-2">
         <RecallNotices data={data} debugPrefix={`${debugPrefix}-recall`} />
-        <RecallSubjectList subject={subject} debugPrefix={`${debugPrefix}-recall`} />
+        <RecallSubjectList subject={subject} debugPrefix={`${debugPrefix}-recall`} onNavigate={() => setOpen(false)} />
       </div>
     </Popover>
   );
