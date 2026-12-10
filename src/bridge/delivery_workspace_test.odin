@@ -554,3 +554,43 @@ test_delivery_merge_takes_only_the_approved_commit :: proc(t: ^testing.T) {
 	_, reached := wd_git_call(dw_g(&d), d.origin, {"merge-base", "--is-ancestor", later, "refs/heads/main"})
 	testing.expect(t, reached != 0, "an unapproved commit reached main")
 }
+
+// Phase 4: a folder chain moved to a local-only repo. The folder itself is
+// the clone (the hub's hint names it), a task already checked out in the old
+// chain-folder worktree keeps it, and the merge finds the folder by the hint.
+@(test)
+test_delivery_folder_chain_keeps_its_folder_and_worktree :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	folder := d.seed
+	_ = dw_cmd(&d, folder, "remote", "remove", "origin")
+	old := fmt.tprintf("%s/.heimdall/worktrees/task_1", folder)
+	// Folder chains keep .heimdall/ out of the main checkout (as the old engine set up).
+	dw_write(&d, folder, ".git/info/exclude", ".heimdall/\n")
+	_ = dw_cmd(&d, folder, "worktree", "add", "-b", "heimdall/task_1", old, "main")
+	dw_write(&d, old, "app.txt", "two\n")
+	_ = dw_cmd(&d, old, "commit", "-am", "task work")
+	head := dw_cmd(&d, old, "rev-parse", "HEAD")
+	spec := Delivery_Repo_Spec{repo_id = "repo_local1", name = "seed", vcs = "git", clone_url = folder, dest = "main", branch = "heimdall/task_1"}
+	testing.expect(t, delivery_hint_is_the_repo(folder, spec))
+	testing.expect(t, !delivery_hint_is_the_repo(d.origin, spec))
+	clone, exists := delivery_resolve_clone(dw_g(&d), d.home, spec, folder)
+	testing.expect(t, exists)
+	testing.expect_value(t, clone, folder)
+
+	repo_json := strings.concatenate({`"repo":{"repo_id":"repo_local1","name":"seed","vcs":"git","remote_url":"","clone_url":"`, folder, `","dest":"main","branch":"heimdall/task_1"}`}, context.temp_allocator)
+	pack := strings.concatenate({`{"task_id":"task_1","placement":{"directory_path":"`, folder, `",`, repo_json, `}}`}, context.temp_allocator)
+	filled := delivery_fill_pack(dw_g(&d), d.home, pack)
+	place, _ := jsonx.extract_raw_object(filled, "placement", true, context.temp_allocator)
+	testing.expect_value(t, jsonx.extract_string(place, "workdir", "", true, context.temp_allocator), old)
+
+	os.set_env("HEIMDALL_DELIVERY_HOME", d.home)
+	defer os.unset_env("HEIMDALL_DELIVERY_HOME")
+	cmd := strings.concatenate({`{"type":"taskv2_merge_worktree","task_id":"task_1","repo_id":"repo_local1","dest":"main","remote_url":"","clone_url":"`, folder,
+		`","branch":"heimdall/task_1","head":"`, head, `","clone_hint":"`, folder, `"}`}, context.temp_allocator)
+	r, handled := delivery_handle_merge(cmd)
+	testing.expect(t, handled)
+	testing.expect(t, r.ok, r.detail)
+	testing.expect_value(t, dw_cmd(&d, folder, "rev-parse", "main"), head)
+}

@@ -135,13 +135,21 @@ delivery_origin_identity :: proc(g: WD_Git, clone: string) -> string {
 	return libvcs.normalize_repo_url(raw)
 }
 
+// delivery_hint_is_the_repo: a local-only repo (no remote) is the folder its
+// clone_url names; the hub's hint naming that same folder is the repo itself.
+delivery_hint_is_the_repo :: proc(hint: string, spec: Delivery_Repo_Spec) -> bool {
+	if spec.remote_url != "" || spec.clone_url == "" do return false
+	a, b := libvcs.normalize_repo_url(hint), libvcs.normalize_repo_url(spec.clone_url)
+	return a != "" && a == b
+}
+
 // delivery_resolve_clone picks the clone for spec: your linked clone, the
 // chain directory the hub suggested, else Heimdall's managed bare clone
 // (exists=false when it still has to be cloned).
 delivery_resolve_clone :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, hint: string) -> (path: string, exists: bool) {
 	links := delivery_links_read(home)
 	if linked, ok := links[spec.repo_id]; ok && delivery_clone_matches(g, linked, spec, true) do return linked, true
-	if hint != "" && delivery_clone_matches(g, hint, spec, false) do return hint, true
+	if hint != "" && delivery_clone_matches(g, hint, spec, delivery_hint_is_the_repo(hint, spec)) do return hint, true
 	managed := delivery_managed_clone_path(home, spec.repo_id)
 	return managed, os.is_dir(managed)
 }
@@ -235,7 +243,13 @@ delivery_fill_pack_object :: proc(g: WD_Git, home: string, pack: ^json.Object) -
 	if h, hok := place["directory_path"].(json.String); hok do hint = string(h)
 	clone, _ := delivery_resolve_clone(g, home, spec, hint)
 	place["directory_path"] = json.String(clone)
-	place["workdir"] = json.String(delivery_worktree_path(home, spec, task))
+	// A task already checked out (a chain-folder worktree from before the
+	// task had a repo) keeps working where it is.
+	workdir := delivery_worktree_path(home, spec, task)
+	if os.is_dir(clone) {
+		if at := delivery_checked_out_at(g, clone, spec.branch); at != "" && at != clone do workdir = at
+	}
+	place["workdir"] = json.String(workdir)
 	place["branch"] = json.String(spec.branch)
 	dest := spec.dest
 	// No destination from the hub (the task has none and the repo's default
@@ -612,7 +626,8 @@ delivery_handle_merge :: proc(text: string) -> (Bridge_Taskv2_Merge_Result, bool
 	}
 	g := delivery_git()
 	home := delivery_home()
-	clone, exists := delivery_resolve_clone(g, home, spec, "")
+	// The hub names the folder it last saw this repo in on this machine.
+	clone, exists := delivery_resolve_clone(g, home, spec, jsonx.extract_string(text, "clone_hint", "", true, context.temp_allocator))
 	if !exists do return {detail = "the repo's clone is not on this machine"}, true
 	// The worktree folder name uses the repo name, which merges do not carry;
 	// find it by branch instead.
