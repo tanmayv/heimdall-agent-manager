@@ -441,3 +441,21 @@ test_dr_machine_repo_is_forgotten :: proc(t: ^testing.T) {
 	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
 	testing.expect_value(t, len(machines), 0)
 }
+
+@(test)
+test_dr_merge_without_a_commit_does_not_land :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	dr_submit(t, &f, dr_facts())
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "failed", "", "merge failed: push to origin failed", 20).code == .None)
+	// A retry that finds no task branch reports "merged" with no head.
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", "", "", 30).code == .None)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect_value(t, row.landed_sha, "")
+	testing.expect_value(t, row.landed_at, i64(0))
+	testing.expect_value(t, row.note, "merge reported no commit: nothing was merged")
+}
