@@ -37,9 +37,6 @@ export function ActionDetailActions({ record, busy, onVerb }: { record: Action; 
   </div>;
 }
 export function ActionDetailMeta({ record }: { record: Action }) { return <span>{record.enabled ? 'Enabled' : 'Disabled'} · {record.triggers.length} triggers</span>; }
-export function ActionDetailHeader({ record, busy, onVerb, onBack }: { record: Action; busy: ActionVerb | ''; onVerb: (verb: ActionVerb) => void; onBack?: () => void }) {
-  return <div><div className="flex justify-between gap-2"><h2>{actionTitle(record)}</h2>{onBack ? <Button data-debug-id="action-detail-back" variant="secondary" onClick={onBack}>Back</Button> : null}</div><ActionDetailMeta record={record} /><ActionDetailActions record={record} busy={busy} onVerb={onVerb} /></div>;
-}
 export function ActionDetailBody({ record, actionError, runNotice: _notice, wide: _wide }: { record: Action; actionError?: string; runNotice?: string; wide?: boolean }) {
   const catalog = useActionCatalog(record.target.kind === 'bot');
   const [setEnabled, enabledState] = useSetActionEnabledMutation();
@@ -59,5 +56,4 @@ export function ActionDetailBody({ record, actionError, runNotice: _notice, wide
   </div>;
 }
 export function ActionDetailMobileActions(_props: { record: Action; onVerb: (verb: ActionVerb) => void }) { return null; }
-export function ActionDetailPaneSkeleton() { return <div role="status">Loading action…</div>; }
 export { actionTitle };

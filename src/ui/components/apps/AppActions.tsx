@@ -35,6 +35,8 @@ export function StatusNote({ app, env = 'prod', className }: { app: App; env?: '
 
 export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPackage | undefined; detail?: boolean }) {
   const { busy, actOrToast } = useAppAction(app.app_id);
+  // Cards are compact; the detail page keeps full-size buttons.
+  const size = detail ? 'md' : 'sm';
   const toast = useToast();
   const [sharing, setSharing] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -50,15 +52,16 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
   return (
     <>
       {deletionPending ? null : scriptsOnly ? (
-        detail ? null : <Button variant="secondary" onClick={() => { window.location.hash = appHref(app.slug, 'scripts'); }} data-debug-id={`apps-scripts-${app.app_id}`} aria-label={`Scripts of ${app.name}`}>Scripts</Button>
+        detail ? null : <Button size={size} variant="secondary" onClick={() => { window.location.hash = appHref(app.slug, 'scripts'); }} data-debug-id={`apps-scripts-${app.app_id}`} aria-label={`Scripts of ${app.name}`}>Scripts</Button>
       ) : canStop(env) ? (
         <>
-          <Button key="stop" variant="secondary" loading={busy === 'stop'} disabled={busy !== ''} onClick={() => void actOrToast('stop', () => stopApp(app, 'prod'))} data-debug-id={`apps-stop-${app.app_id}`} aria-label={`Stop ${app.name}`}>Stop</Button>
-          {detail ? <Button variant="ghost" disabled={busy !== ''} onClick={() => setRestarting(true)} data-debug-id={`apps-restart-${app.app_id}`}>Restart</Button> : null}
+          <Button key="stop" size={size} variant="secondary" loading={busy === 'stop'} disabled={busy !== ''} onClick={() => void actOrToast('stop', () => stopApp(app, 'prod'))} data-debug-id={`apps-stop-${app.app_id}`} aria-label={`Stop ${app.name}`}>Stop</Button>
+          {detail ? <Button size={size} variant="ghost" disabled={busy !== ''} onClick={() => setRestarting(true)} data-debug-id={`apps-restart-${app.app_id}`}>Restart</Button> : null}
         </>
       ) : (
         <Button
           key="start"
+          size={size}
           variant={detail ? 'primary' : 'secondary'}
           loading={busy === 'start'}
           disabled={busy !== ''}
@@ -71,6 +74,7 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
       )}
       {deletionPending || scriptsOnly ? null : (
         <Button
+          size={size}
           variant={detail && url ? 'primary' : 'secondary'}
           disabled={!url}
           onClick={() => { window.open(url, '_blank', 'noopener,noreferrer'); }}
@@ -80,7 +84,7 @@ export function AppActions({ app, pkg, detail = false }: { app: App; pkg: AppPac
           Open
         </Button>
       )}
-      {deletionPending ? null : <Button variant="ghost" onClick={() => setSharing(true)} data-debug-id={`apps-share-${app.app_id}`} aria-label={`Share ${app.name}`}>Share</Button>}
+      {deletionPending ? null : <Button size={size} variant="ghost" onClick={() => setSharing(true)} data-debug-id={`apps-share-${app.app_id}`} aria-label={`Share ${app.name}`}>Share</Button>}
       {detail ? <Button variant="danger" onClick={() => setDeleting(true)} disabled={busy !== ''} data-debug-id="apps-delete">{deletionPending ? 'Resume deletion' : 'Delete'}</Button> : null}
       {deleting ? <DeleteAppDialog app={app} onClose={() => setDeleting(false)} /> : null}
       {sharing ? <ShareDialog app={app} pkg={pkg} onClose={() => setSharing(false)} /> : null}

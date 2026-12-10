@@ -1,32 +1,21 @@
 import React from 'react';
 import {
-  ActionButton,
   Alert,
-  BulkActionBar,
   Button,
+  CollectionFilterGroup,
+  CollectionFilterOption,
+  CollectionGrid,
+  CollectionPage,
   EmptyState,
-  FilterBar,
-  Icon,
   Modal,
   ModalBody,
   ModalFooter,
-  ResourceContainer,
-  ResourceSearchFilter,
-  Select,
   Text,
   Toast,
-  TOUCH_TARGET_CLASS,
-  useViewport,
+  useCollectionView,
 } from '@ui';
-import ActionRow from './ActionRow';
+import ActionCard from './ActionCard';
 import WebhooksSection from './WebhooksSection';
-import {
-  ActionDetailBody,
-  ActionDetailHeader,
-  ActionDetailPaneSkeleton,
-  useActionDetail,
-  usePaneIsWide,
-} from './ActionDetail';
 import { getRouteSearch } from '../../utils/appLocation';
 import { isVaultArmored } from '../../utils/vaultContent.ts';
 import {
@@ -41,7 +30,6 @@ import {
   STATE_FILTER_OPTIONS,
   actionEditHref,
   actionErrorText,
-  actionListHref,
   actionNewHref,
   actionState,
   actionTitle,
@@ -57,10 +45,8 @@ import {
   rememberRow,
   replaceListSearch,
   scheduleLabel,
-  stateLabel,
   takeRememberedRow,
   type ActionListUrlState,
-  type ActionState,
   type ActionTab,
   type ActionVerb,
 } from './actionModel';
@@ -80,9 +66,7 @@ type ToastEntry = {
  * There is no `action` scope in the hub's search (`domain/search.odin:11`), so this
  * is the whole of it. It is deliberately NOT a scoring fuzzy match: every
  * whitespace-separated term must appear somewhere in the row's searchable text, so
- * the result set is predictable and a user can narrow by adding a word. The fields
- * matched are named in the input's placeholder and in the no-results copy, because
- * a search whose reach is invisible produces "it isn't there" when it is.
+ * the result set is predictable and a user can narrow by adding a word.
  */
 function searchableText(row: Action, catalog: ActionCatalog): string {
   return [
@@ -92,7 +76,6 @@ function searchableText(row: Action, catalog: ActionCatalog): string {
     scheduleLabel(row),
     targetLabel(row, catalog),
     JSON.stringify(row.target),
-
   ]
     .filter(Boolean)
     .join(' ')
@@ -106,19 +89,13 @@ function matchesQuery(row: Action, catalog: ActionCatalog, query: string): boole
   return terms.every((term) => haystack.includes(term));
 }
 
-export default function ActionListPage({ selectedId = '' }: { selectedId?: string } = {}) {
-  const viewport = useViewport();
-  const isMobile = viewport === 'mobile';
-  const twoPane = viewport === 'desktop';
-  const searchRef = React.useRef<HTMLInputElement | null>(null);
-
+export default function ActionListPage() {
   const listQuery = useListActionsQuery();
   const catalog = useActionCatalog(Boolean(listQuery.data?.actions.some(action => action.target.kind === 'bot')));
+  const [view, setView] = useCollectionView('actions');
 
   /* ---------------- URL state ---------------- */
-  const [urlState, setUrlState] = React.useState<ActionListUrlState>(() =>
-    parseActionListUrl(getRouteSearch()),
-  );
+  const [urlState, setUrlState] = React.useState<ActionListUrlState>(() => parseActionListUrl(getRouteSearch()));
   const tab: ActionTab = urlState.tab || 'all';
   const searching = Boolean(urlState.q);
   const filtersActive = hasActiveFilters(urlState);
@@ -136,24 +113,15 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
   const [queryInput, setQueryInput] = React.useState(urlState.q);
   React.useEffect(() => {
     if (queryInput === urlState.q) return undefined;
-    const timer = window.setTimeout(() => {
-      applyUrlState({ ...urlState, q: queryInput });
-    }, SEARCH_DEBOUNCE_MS);
+    const timer = window.setTimeout(() => applyUrlState({ ...urlState, q: queryInput }), SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [queryInput, urlState, applyUrlState]);
 
   /* ---------------- The one data path ---------------- */
+  const allRows: Action[] = React.useMemo(() => (listQuery.data?.actions || []) as Action[], [listQuery.data]);
 
-  const allRows: Action[] = React.useMemo(
-    () => (listQuery.data?.actions || []) as Action[],
-    [listQuery.data],
-  );
-
-  /* Live-ish updates: re-read on focus, the same convenience Projects and Agents get.
-     There is no keyset window to hold position in, so this is a plain refetch.
-     The refetch goes through a ref because RTK hands back a NEW query object every
-     render — depending on it directly would tear down and re-add the listener on
-     every keystroke. */
+  /* Re-read on focus. The refetch goes through a ref because RTK hands back a NEW
+     query object every render. */
   const refetchRef = React.useRef(listQuery.refetch);
   refetchRef.current = listQuery.refetch;
   React.useEffect(() => {
@@ -162,9 +130,7 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     return () => window.removeEventListener('focus', onFocus);
   }, []);
 
-  /* ---------------- Tab + filters + search, over one array ----------------
-   * REQ-UI-5: a query disregards tab AND filters. Here that is literally one
-   * branch rather than a promise about two endpoints. */
+  /* REQ-UI-5: a query disregards tab AND filters. */
   const visibleRows = React.useMemo(() => {
     if (searching) return allRows.filter((row) => matchesQuery(row, catalog, urlState.q));
     return allRows.filter((row) => {
@@ -176,20 +142,15 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     });
   }, [allRows, catalog, searching, tab, urlState.bridge, urlState.project, urlState.q, urlState.state]);
 
-  /* Filter options come from the rows actually loaded, so a filter can never offer a
-     value that matches nothing. */
+  /* Filter options come from the rows actually loaded, so a filter never offers a value that matches nothing. */
   const projectOptions = React.useMemo(() => {
     const ids = new Set(allRows.map((row) => (row.target.kind === 'agent' ? row.target.project_id || '' : '')).filter(Boolean));
-    return Array.from(ids)
-      .map((id) => ({ id, label: projectLabel(id, catalog) }))
-      .sort((l, r) => l.label.localeCompare(r.label));
+    return Array.from(ids).map((id) => ({ id, label: projectLabel(id, catalog) })).sort((l, r) => l.label.localeCompare(r.label));
   }, [allRows, catalog]);
 
   const bridgeOptions = React.useMemo(() => {
     const ids = new Set(allRows.flatMap((row) => row.target.kind === 'agent' ? row.target.rules.map(r => r.bridge_id).filter(id => id !== '*') : []).filter(Boolean));
-    return Array.from(ids)
-      .map((id) => ({ id, label: bridgeLabel(id, catalog) }))
-      .sort((l, r) => l.label.localeCompare(r.label));
+    return Array.from(ids).map((id) => ({ id, label: bridgeLabel(id, catalog) })).sort((l, r) => l.label.localeCompare(r.label));
   }, [allRows, catalog]);
 
   /* ---------------- Scroll restoration ---------------- */
@@ -200,20 +161,10 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     restoredRef.current = true;
     const rowId = takeRememberedRow();
     if (!rowId) return;
-    // The whole list is loaded, so there is nothing to page through looking for the
-    // remembered row — it is either rendered or it is not in the current filter.
     window.requestAnimationFrame(() => {
-      const node = document.querySelector(`[data-action-row="${CSS.escape(rowId)}"]`);
-      node?.scrollIntoView({ block: 'center' });
+      document.querySelector(`[data-action-row="${CSS.escape(rowId)}"]`)?.scrollIntoView({ block: 'center' });
     });
   }, [allRows.length, listQuery.isLoading]);
-
-  /* ---------------- Selection ---------------- */
-  const [selectionMode, setSelectionMode] = React.useState(false);
-  const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
-  React.useEffect(() => {
-    setSelectedIds([]);
-  }, [tab, urlState.q, urlState.state, urlState.project, urlState.bridge]);
 
   /* ---------------- Toasts ---------------- */
   const [toasts, setToasts] = React.useState<ToastEntry[]>([]);
@@ -221,92 +172,13 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     const id = `action-toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-2), { ...entry, id }]);
   }, []);
-  const dismissToast = React.useCallback((id: string) => {
-    setToasts((prev) => prev.filter((entry) => entry.id !== id));
-  }, []);
+  const dismissToast = React.useCallback((id: string) => setToasts((prev) => prev.filter((entry) => entry.id !== id)), []);
 
-  /* ---------------- Verbs ---------------- */
-  const [confirm, setConfirm] = React.useState<{ ids: string[] } | null>(null);
-  const [bulkBusy, setBulkBusy] = React.useState(false);
-  const [busyRow, setBusyRow] = React.useState('');
+  /* ---------------- Delete ---------------- */
+  const [confirm, setConfirm] = React.useState<Action | null>(null);
+  const [deleteAction, deleteState] = useDeleteActionMutation();
 
-  const [deleteAction] = useDeleteActionMutation();
-  const runBulkDelete = React.useCallback(
-    async (ids: string[]) => {
-      setBulkBusy(true);
-      const failed: string[] = [];
-      let done = 0;
-      for (const id of ids) {
-        try {
-          await deleteAction({ id }).unwrap();
-          done += 1;
-        } catch {
-          failed.push(id);
-        }
-      }
-      setBulkBusy(false);
-      setSelectedIds(failed);
-      pushToast({
-        tone: failed.length ? 'danger' : 'success',
-        title: failed.length ? `${done} deleted, ${failed.length} failed` : `${done} deleted`,
-        message: failed.length ? 'The rows that failed are still selected.' : undefined,
-      });
-    },
-    [deleteAction, pushToast],
-  );
-
-  /* ---------------- Keyboard ----------------
-   * j/k move, e edits, / focuses search. Run and Delete are deliberately NOT bound:
-   * one dispatches work and the other is irreversible, and neither should be one
-   * keystroke away while a list has focus. */
-  const [cursorId, setCursorId] = React.useState('');
-  const cursorRef = React.useRef('');
-  cursorRef.current = cursorId || selectedId;
-
-  React.useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
-      if (event.key === '/' && !typing) {
-        event.preventDefault();
-        searchRef.current?.focus();
-        return;
-      }
-      if (typing || confirm) return;
-
-      const items = visibleRows;
-      const index = items.findIndex((row) => row.id === cursorRef.current);
-
-      if (event.key === 'j' || event.key === 'k') {
-        if (items.length === 0) return;
-        event.preventDefault();
-        const nextIndex = event.key === 'j'
-          ? Math.min(items.length - 1, index < 0 ? 0 : index + 1)
-          : Math.max(0, index < 0 ? 0 : index - 1);
-        const next = items[nextIndex];
-        const nextId = next ? next.id : '';
-        setCursorId(nextId);
-        if (twoPane && nextId) navigateTo(actionViewHref(nextId, urlState));
-        const node = nextId ? document.querySelector(`[data-action-row="${CSS.escape(nextId)}"]`) : null;
-        node?.scrollIntoView({ block: 'nearest' });
-        return;
-      }
-
-      if (event.key === 'e') {
-        const row = index >= 0 ? items[index] : null;
-        if (!row) return;
-        event.preventDefault();
-        rememberRow(row.id);
-        navigateTo(actionEditHref(row.id));
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirm, twoPane, urlState, visibleRows]);
-
-  /* ---------------- Empty states (REQ-UI-16: all four read differently) -------- */
+  /* ---------------- Empty states (REQ-UI-16: each reads differently) -------- */
   function emptyState(): React.ReactNode {
     if (searching) {
       return (
@@ -332,19 +204,11 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     }
     if (allRows.length > 0) {
       return tab === 'scheduled' ? (
-        <EmptyState
-          data-debug-id="action-empty-scheduled"
-          icon="clock"
-          title="Nothing on a schedule"
-          description="Every action you have runs only when you run it. Give one a cron schedule and it will appear here."
-        />
+        <EmptyState data-debug-id="action-empty-scheduled" icon="clock" title="Nothing on a schedule"
+          description="Every action you have runs only when you run it. Give one a cron schedule and it will appear here." />
       ) : (
-        <EmptyState
-          data-debug-id="action-empty-on-demand"
-          icon="zap"
-          title="No matching triggers"
-          description="Choose another trigger filter to see other actions."
-        />
+        <EmptyState data-debug-id="action-empty-on-demand" icon="zap" title="No matching triggers"
+          description="Choose another tab to see other actions." />
       );
     }
     return (
@@ -358,27 +222,79 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
     );
   }
 
-  /* ---------------- Rows ---------------- */
-  const openAction = React.useCallback(
-    (actionId: string) => {
-      if (!actionId) return;
-      rememberRow(actionId);
-      navigateTo(actionViewHref(actionId, urlState));
-    },
-    [urlState],
+  const openAction = (row: Action) => {
+    rememberRow(row.id);
+    navigateTo(actionViewHref(row.id, urlState));
+  };
+  const onVerb = (row: Action, verb: ActionVerb) => {
+    if (verb === 'edit') {
+      rememberRow(row.id);
+      navigateTo(actionEditHref(row.id));
+      return;
+    }
+    setConfirm(row);
+  };
+
+  const catalogNotes = [catalogNote(catalog.projects.state, 'projects'), catalogNote(catalog.bridges.state, 'bridges')].filter(Boolean);
+  const filters = (
+    <>
+      <CollectionFilterGroup label="State">
+        {STATE_FILTER_OPTIONS.map((entry) => (
+          <CollectionFilterOption key={entry.value} selected={urlState.state === entry.value} disabled={searching}
+            onSelect={() => applyUrlState({ ...urlState, state: urlState.state === entry.value ? '' : entry.value })}
+            data-debug-id={`action-filter-state-${entry.value}`}>
+            {entry.label}
+          </CollectionFilterOption>
+        ))}
+      </CollectionFilterGroup>
+      {projectOptions.length > 0 ? (
+        <CollectionFilterGroup label="Project">
+          {projectOptions.map((entry) => (
+            <CollectionFilterOption key={entry.id} selected={urlState.project === entry.id} disabled={searching}
+              onSelect={() => applyUrlState({ ...urlState, project: urlState.project === entry.id ? '' : entry.id })}
+              data-debug-id={`action-filter-project-${entry.id}`}>
+              {entry.label}
+            </CollectionFilterOption>
+          ))}
+        </CollectionFilterGroup>
+      ) : null}
+      {bridgeOptions.length > 0 ? (
+        <CollectionFilterGroup label="Machine">
+          {bridgeOptions.map((entry) => (
+            <CollectionFilterOption key={entry.id} selected={urlState.bridge === entry.id} disabled={searching}
+              onSelect={() => applyUrlState({ ...urlState, bridge: urlState.bridge === entry.id ? '' : entry.id })}
+              data-debug-id={`action-filter-bridge-${entry.id}`}>
+              {entry.label}
+            </CollectionFilterOption>
+          ))}
+        </CollectionFilterGroup>
+      ) : null}
+      {searching ? <p className="m-0 px-2 py-1.5 text-caption text-muted">Filters don&apos;t apply while you&apos;re searching.</p> : null}
+      {catalogNotes.length ? <p className="m-0 px-2 py-1.5 text-caption text-muted">{catalogNotes.join(' ')}</p> : null}
+    </>
   );
 
-  /** Auto-select the first action in two-pane mode if none is selected */
-  React.useEffect(() => {
-    if (twoPane && !selectedId && visibleRows.length > 0) {
-      openAction(visibleRows[0].id);
-    }
-  }, [twoPane, selectedId, visibleRows, openAction]);
-
-  const selectable = !searching;
-
-  const listBody = (
-    <>
+  return (
+    <CollectionPage
+      title="Actions"
+      debugIdPrefix="action"
+      breadcrumbs={listCrumbs()}
+      tabs={ACTION_TABS.map((entry) => ({ value: entry.value, label: entry.label, disabled: searching, debugId: `action-tab-${entry.value}` }))}
+      tabsLabel="Action triggers"
+      activeTab={searching ? '' : tab}
+      onTabChange={(next) => applyUrlState({ ...urlState, tab: next as ActionTab })}
+      searchQuery={queryInput}
+      onSearchChange={setQueryInput}
+      searchPlaceholder="Search prompts, schedules and targets"
+      filters={filters}
+      activeFilterCount={activeFilterCount(urlState)}
+      onClearFilters={clearFilters}
+      view={view}
+      onViewChange={setView}
+      addLabel="New action"
+      onAdd={() => navigateTo(actionNewHref())}
+      loading={listQuery.isLoading}
+    >
       {listQuery.error ? (
         <Alert tone="danger" title="Couldn't load actions">
           <div className="flex flex-col items-start gap-3">
@@ -386,274 +302,40 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
             <Button size="sm" variant="secondary" onClick={() => void listQuery.refetch()}>Retry</Button>
           </div>
         </Alert>
-      ) : listQuery.isLoading ? (
-        <div role="status" aria-live="polite" aria-busy="true" data-debug-id="action-list-skeleton">
-          <span className="sr-only">Loading actions…</span>
-          <ul aria-hidden="true" className="flex flex-col">
-            {[0, 1, 2, 3, 4, 5].map((i) => (
-              <li key={i} className="flex min-h-[72px] flex-col justify-center gap-2 border-b border-subtle px-3 py-3">
-                <div className="h-4 w-2/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-                <div className="h-3 w-5/6 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-                <div className="h-3 w-1/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-              </li>
-            ))}
-          </ul>
-        </div>
       ) : visibleRows.length === 0 ? (
         emptyState()
       ) : (
-        <ul
-          aria-label={searching ? 'Action search results' : 'Actions'}
+        <CollectionGrid
+          columns="md"
+          view={view}
+          label={searching ? 'Action search results' : 'Actions'}
           data-debug-id={searching ? 'action-search-rows' : 'action-rows'}
-          className="flex flex-col"
         >
           {visibleRows.map((row) => (
-            <ActionRow
-              key={row.id}
-              row={row}
-              catalog={catalog}
-              href={actionViewHref(row.id, urlState)}
-              selectable={selectable}
-              showCheckbox={selectionMode && selectable}
-              selected={selectedIds.includes(row.id)}
-              active={row.id === selectedId}
-              busy={busyRow === row.id}
-              onSelectedChange={(next) =>
-                setSelectedIds((prev) => (next ? [...prev, row.id] : prev.filter((id) => id !== row.id)))
-              }
-              onVerb={(target, verb: ActionVerb) => {
-                if (verb === 'edit') {
-                  rememberRow(target.id);
-                  navigateTo(actionEditHref(target.id));
-                  return;
-                }
-                setConfirm({ ids: [target.id] });
-              }}
-              onOpen={() => openAction(row.id)}
-            />
+            <ActionCard key={row.id} row={row} catalog={catalog} href={actionViewHref(row.id, urlState)} onOpen={openAction} onVerb={onVerb} />
           ))}
-        </ul>
+        </CollectionGrid>
       )}
-    </>
-  );
+      <WebhooksSection />
 
-  const listSection = (
-    <div className={`flex w-full min-w-0 flex-col gap-4 ${twoPane ? 'flex-1 min-h-0 overflow-hidden' : ''}`}>
-      <div className={twoPane ? 'flex-1 min-h-0 overflow-y-auto' : undefined}>
-        {listBody}
-        <WebhooksSection />
-      </div>
-
-      {selectable ? (
-        <div className="shrink-0">
-          <BulkActionBar
-            selectedCount={selectedIds.length}
-            loadedCount={visibleRows.length}
-            onCancel={() => setSelectedIds([])}
-          >
-            <ActionButton
-              icon="trash"
-              label="Delete"
-              variant="danger"
-              loading={bulkBusy}
-              disabled={selectedIds.length === 0}
-              data-debug-id="action-bulk-delete"
-              onClick={() => selectedIds.length && setConfirm({ ids: selectedIds })}
-            />
-          </BulkActionBar>
-        </div>
-      ) : null}
-    </div>
-  );
-
-  /* ---------------- Toolbar ---------------- */
-  const catalogNotes = [
-    catalogNote(catalog.projects.state, 'projects'),
-    catalogNote(catalog.bridges.state, 'bridges'),
-  ].filter(Boolean);
-
-  const toolbar = (
-    <div data-debug-id="action-toolbar">
-      <ResourceSearchFilter
-        searchQuery={queryInput}
-        onSearchChange={setQueryInput}
-        searchPlaceholder="Search prompts, schedules and targets…"
-        searchDebugId="action-search-input"
-        searchClearDebugId="action-search-clear"
-        searchRef={searchRef}
-        activeTab={searching ? '' : tab}
-        onTabChange={(next) => applyUrlState({ ...urlState, tab: next as ActionTab })}
-        selectionMode={selectionMode}
-        onToggleSelection={() => {
-          setSelectionMode((prev) => !prev);
-          if (selectionMode) setSelectedIds([]);
-        }}
-        tabs={ACTION_TABS.map((entry) => ({
-          value: entry.value,
-          label: entry.label,
-          disabled: searching,
-          debugId: `action-tab-${entry.value}`,
-        }))}
-        tabsLabel="Action schedule"
-      >
-        <FilterBar
-          active={filtersActive}
-          activeCount={activeFilterCount(urlState)}
-          iconTrigger
-          disabled={searching}
-          disabledTitle="Filters don't apply while you're searching"
-          surface={isMobile ? 'sheet' : 'popover'}
-          note={
-            <>
-              Filters narrow the actions already loaded — this list is not paged, so what
-              you see is everything.
-              {catalogNotes.length ? ` ${catalogNotes.join(' ')}` : ''}
-            </>
-          }
-        >
-          <Select
-            value={urlState.state}
-            onChange={(next) => applyUrlState({ ...urlState, state: next as ActionState | '' })}
-            size="sm"
-            aria-label="Action state"
-            data-debug-id="action-filter-state"
-            options={[
-              { value: '', label: 'Any state' },
-              ...STATE_FILTER_OPTIONS.map((entry) => ({ value: entry.value, label: entry.label })),
-            ]}
-          />
-          <Select
-            value={urlState.project}
-            onChange={(next) => applyUrlState({ ...urlState, project: next })}
-            size="sm"
-            aria-label="Project"
-            disabled={projectOptions.length === 0}
-            data-debug-id="action-filter-project"
-            options={[
-              { value: '', label: 'Any project' },
-              ...projectOptions.map((entry) => ({ value: entry.id, label: entry.label })),
-            ]}
-          />
-          <Select
-            value={urlState.bridge}
-            onChange={(next) => applyUrlState({ ...urlState, bridge: next })}
-            size="sm"
-            aria-label="Bridge"
-            disabled={bridgeOptions.length === 0}
-            data-debug-id="action-filter-bridge"
-            options={[
-              { value: '', label: 'Any bridge' },
-              ...bridgeOptions.map((entry) => ({ value: entry.id, label: entry.label })),
-            ]}
-          />
-        </FilterBar>
-      </ResourceSearchFilter>
-    </div>
-  );
-
-  /* Active filters as removable chips, under the toolbar. */
-  const chips: { key: string; label: string; clear: () => void }[] = [];
-  if (urlState.state) {
-    chips.push({
-      key: 'state',
-      label: stateLabel(urlState.state),
-      clear: () => applyUrlState({ ...urlState, state: '' }),
-    });
-  }
-  if (urlState.project) {
-    chips.push({
-      key: 'project',
-      label: projectLabel(urlState.project, catalog) || urlState.project,
-      clear: () => applyUrlState({ ...urlState, project: '' }),
-    });
-  }
-  if (urlState.bridge) {
-    chips.push({
-      key: 'bridge',
-      label: bridgeLabel(urlState.bridge, catalog) || urlState.bridge,
-      clear: () => applyUrlState({ ...urlState, bridge: '' }),
-    });
-  }
-
-  const filterChipRow =
-    filtersActive && !searching ? (
-      <div className="flex flex-wrap items-center gap-1.5" data-debug-id="action-filter-chips">
-        {chips.map((chip) => (
-          <button
-            key={chip.key}
-            type="button"
-            onClick={chip.clear}
-            data-debug-id={`action-filter-chip-${chip.key}`}
-            aria-label={`Remove filter ${chip.label}`}
-            className="inline-flex items-center gap-1 rounded-full border border-subtle bg-neutral-soft px-2 py-0.5 text-caption text-muted hover:text-primary focus-visible:shadow-focus focus-visible:outline-none"
-          >
-            {chip.label}
-            <Icon name="close" size="sm" aria-hidden="true" />
-          </button>
-        ))}
-        {/* Gated on `!searching` for Amendment 3's reason: FilterBar's actions slot and
-            anything beside it stay live while the bar is disabled, and clearing the
-            held filter state while a query is active destroys what is restored when
-            the query is cleared. */}
-        <Button size="sm" variant="ghost" data-debug-id="action-filter-clear" onClick={clearFilters}>
-          Clear filters
-        </Button>
-      </div>
-    ) : null;
-
-  const listColumn = (
-    <div className="flex w-full min-w-0 flex-col gap-3 flex-1 min-h-0 h-full overflow-hidden">
-      <div className="shrink-0">{toolbar}</div>
-      {filterChipRow ? <div className="shrink-0">{filterChipRow}</div> : null}
-      <div className="flex min-w-0 flex-col gap-4 flex-1 min-h-0 overflow-hidden">
-        {listSection}
-      </div>
-    </div>
-  );
-
-  const confirmTitles = React.useMemo(
-    () =>
-      (confirm?.ids || []).map((id) => {
-        const row = allRows.find((item) => item.id === id);
-        return row ? actionTitle(row) : id;
-      }),
-    [confirm, allRows],
-  );
-
-  const overlays = (
-    <>
       {confirm ? (
-        <Modal
-          open
-          onOpenChange={(next) => { if (!next) setConfirm(null); }}
-          title={confirm.ids.length === 1 ? `Delete "${confirmTitles[0]}"?` : `Delete ${confirm.ids.length} actions?`}
-          size="sm"
-          data-debug-id="action-delete-modal"
-        >
+        <Modal open onOpenChange={(next) => { if (!next) setConfirm(null); }} title={`Delete "${actionTitle(confirm)}"?`} size="sm" data-debug-id="action-delete-modal">
           <ModalBody>
-            <Text role="body">{deleteConfirmBody(confirmTitles)}</Text>
+            <Text role="body">{deleteConfirmBody([actionTitle(confirm)])}</Text>
           </ModalBody>
           <ModalFooter>
             <Button variant="secondary" data-debug-id="action-delete-cancel" onClick={() => setConfirm(null)}>Cancel</Button>
             <Button
               variant="danger"
-              loading={bulkBusy}
+              loading={deleteState.isLoading}
               data-debug-id="action-delete-confirm"
               onClick={() => {
                 const pending = confirm;
                 setConfirm(null);
-                if (!pending) return;
-                if (pending.ids.length === 1) {
-                  const only = pending.ids[0];
-                  setBusyRow(only);
-                  void deleteAction({ id: only })
-                    .unwrap()
-                    .then(() => pushToast({ tone: 'success', title: 'Action deleted' }))
-                    .catch((err) => pushToast({ tone: 'danger', title: "Couldn't delete this action", message: actionErrorText(err) }))
-                    .finally(() => setBusyRow(''));
-                  return;
-                }
-                void runBulkDelete(pending.ids);
+                void deleteAction({ id: pending.id })
+                  .unwrap()
+                  .then(() => pushToast({ tone: 'success', title: 'Action deleted' }))
+                  .catch((err) => pushToast({ tone: 'danger', title: "Couldn't delete this action", message: actionErrorText(err) }));
               }}
             >
               Delete
@@ -673,93 +355,7 @@ export default function ActionListPage({ selectedId = '' }: { selectedId?: strin
           ))}
         </div>
       ) : null}
-    </>
-  );
-
-  const headerDescription =
-    'An action sends a prompt when a schedule or event trigger matches.';
-
-  return (
-    <ResourceContainer
-      title="Actions"
-      description={headerDescription}
-      breadcrumbs={listCrumbs()}
-      actions={
-        <Button
-          variant="primary"
-          data-debug-id="action-new-btn"
-          leading={<Icon name="plus" size="sm" />}
-          onClick={() => navigateTo(actionNewHref())}
-        >
-          New action
-        </Button>
-      }
-      selectedId={selectedId}
-      detailTitle="Action Details"
-      listDebugId="action-list-page"
-      detailDebugId="action-detail-pane"
-      emptyDetailText="Select an action to see it here."
-      list={listColumn}
-      detail={
-        selectedId ? (
-          <ActionDetailPane
-            actionId={selectedId}
-            onAfterDelete={() => navigateTo(actionListHref(urlState))}
-            onBack={() => navigateTo(actionListHref(urlState))}
-          />
-        ) : null
-      }
-    >
-      {overlays}
-    </ResourceContainer>
-  );
-}
-
-/**
- * The right-hand pane of the two-pane layout.
- */
-function ActionDetailPane({
-  actionId,
-  onAfterDelete,
-  onBack,
-}: {
-  actionId: string;
-  onAfterDelete: () => void;
-  onBack?: () => void;
-}) {
-  const { query, record, busy, actionError, runNotice, runVerb } = useActionDetail(actionId, (verb) => {
-    if (verb === 'delete') onAfterDelete();
-  });
-  const paneRef = React.useRef<HTMLDivElement | null>(null);
-  const wide = usePaneIsWide(paneRef);
-
-  if (query.isLoading) return <ActionDetailPaneSkeleton />;
-  if (query.error || !record) {
-    return (
-      <EmptyState
-        data-debug-id="action-pane-missing"
-        icon="search"
-        title="That action doesn't exist"
-        description={query.error ? actionErrorText(query.error) : undefined}
-        action={<Button variant="secondary" onClick={() => navigateTo(actionListHref())}>Back to Actions</Button>}
-      />
-    );
-  }
-
-  return (
-    <div ref={paneRef} className="min-w-0 flex flex-col min-h-0 h-full overflow-hidden">
-      <div className="mb-3 shrink-0">
-        <ActionDetailHeader
-          record={record}
-          busy={busy}
-          onVerb={(verb) => void runVerb(verb)}
-          onBack={onBack}
-        />
-      </div>
-      <div className="flex-1 min-h-0 overflow-y-auto">
-        <ActionDetailBody record={record} actionError={actionError} runNotice={runNotice} wide={wide} />
-      </div>
-    </div>
+    </CollectionPage>
   );
 }
 

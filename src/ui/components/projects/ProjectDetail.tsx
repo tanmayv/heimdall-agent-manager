@@ -1,9 +1,7 @@
 /**
- * ProjectDetail — the detail view's guts, rendered as a full page AND as the
- * two-pane right-hand pane.
+ * ProjectDetail — the pieces of the project page (`/projects/:id`).
  * ------------------------------------------------------------------
- * One implementation, two mounts, so the page and the pane cannot drift apart —
- * the Memory arrangement, inherited. `useProjectDetail` holds the data + verbs,
+ * `useProjectDetail` holds the data + verbs,
  * `ProjectDetailActions` is the header cluster, `ProjectDetailBody` is the stack of
  * surface cards.
  *
@@ -34,11 +32,8 @@ import {
   Alert,
   Badge,
   Button,
-  Icon,
   IconButton,
   Link,
-  Panel,
-  ResourceDetailHeader,
   ResourceSectionCard,
   Spinner,
   StatusPill,
@@ -69,8 +64,6 @@ import {
   navigateTo,
   projectEditHref,
   projectState,
-  projectTitle,
-  projectViewHref,
   relativeTime,
   stateLabel,
   stateTone,
@@ -206,70 +199,6 @@ export function ProjectDetailMeta({ record }: { record: ProjectRecord }) {
         Updated {relativeTime(record.updatedAt)}
       </Text>
     </div>
-  );
-}
-
-export function ProjectDetailHeader({
-  record,
-  busy,
-  onVerb,
-  onBack,
-  alert,
-}: {
-  record: ProjectRecord;
-  busy: ProjectVerb | '';
-  onVerb: (verb: ProjectVerb) => void;
-  onBack?: () => void;
-  alert?: React.ReactNode;
-}) {
-  const project = record;
-  const state = projectState(record);
-  const isFig = project.project_type === 'fig';
-  const title = projectTitle(record);
-
-  return (
-    <ResourceDetailHeader
-      dataDebugId="project-pane-header"
-      title={
-        <a
-          href={projectViewHref(record.projectId)}
-          data-debug-id="project-pane-title"
-          className="rounded-[var(--radius-sm)] hover:underline focus-visible:shadow-focus focus-visible:outline-none"
-        >
-          <VaultText value={record.name || title} fallback={record.projectId} />
-        </a>
-      }
-      id={record.projectId}
-      status={
-        state === 'archived' ? (
-          <StatusPill tone={stateTone(state)} data-debug-id="project-view-state">
-            {stateLabel(state)}
-          </StatusPill>
-        ) : undefined
-      }
-      badges={
-        <>
-          {isFig ? (
-            <Badge tone="warning" data-debug-id="project-view-fig-badge">
-              Fig (CitC)
-            </Badge>
-          ) : null}
-          {isFig && project.workspace_name ? (
-            <Text as="span" role="caption" tone="warning" className="font-mono text-warning" data-debug-id="project-view-meta-workspace">
-              {project.workspace_name}
-            </Text>
-          ) : null}
-          {record.vcsKind ? (
-            <Badge data-debug-id="project-view-vcs">{vcsLabel(record.vcsKind)}</Badge>
-          ) : null}
-        </>
-      }
-      timestamp={`Updated ${relativeTime(record.updatedAt)}`}
-      timestampTooltip={absoluteTime(record.updatedAt)}
-      alert={alert}
-      onBack={onBack}
-      actions={<ProjectDetailActions record={record} busy={busy} onVerb={onVerb} />}
-    />
   );
 }
 
@@ -689,14 +618,4 @@ export function usePaneIsWide(ref: React.RefObject<HTMLElement | null>): boolean
     return () => observer.disconnect();
   }, [ref, viewport]);
   return wide;
-}
-
-/** Shown while the detail is loading inside the two-pane layout. */
-export function ProjectDetailPaneSkeleton() {
-  return (
-    <div className="flex items-center gap-2 p-6" data-debug-id="project-detail-pane-loading">
-      <Spinner size="sm" />
-      <Text as="span" role="body-sm" tone="muted">Loading project…</Text>
-    </div>
-  );
 }

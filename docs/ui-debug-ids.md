@@ -161,6 +161,20 @@ pickers use `review-role-add-agent-${roleName}`.
 > Roles dialog, which SCHED-0d removes with the rest of the role UI (spec
 > art_18eb828949cd9431, 4.5). Delete them from this list when that UI goes.
 
+### Shared component: CollectionPage
+
+`CollectionPage` (`src/ui/components/ui/composites/CollectionPage.tsx`) is the layout of the Apps, Actions,
+Projects, Knowledge, Issues and Task chains pages: serif heading, underline tabs, icon actions on the right
+of the tab row, items as cards in a grid. It takes a `debugIdPrefix` and derives `${prefix}-toolbar`,
+`${prefix}-tab-<value>` (unless the tab names its own `debugId`), `${prefix}-search-toggle`, the search
+input (`searchDebugId`, default `${prefix}-search-input`), `${prefix}-filter-toggle`, `${prefix}-filter-panel`,
+`${prefix}-filter-clear`, `${prefix}-view-toggle` and `${prefix}-add`. Prefixes in use: `apps`, `action`,
+`project`, `knowledge`, `issues`, `task-chains`. Cards keep their page's row IDs: `apps-row-${appId}`,
+`action-row-${actionId}`, `project-row-${projectId}`, `knowledge-card-${topicId}` (title link
+`knowledge-open-${topicId}`), `issue-card-${issueId}`, `task-chains-row-${chainId}` (title link
+`task-chains-row-select-${chainId}`, menu `task-chains-row-menu-${chainId}`). A card's `…` menu items use
+`<row id>-<verb>-menu-${id}` or the page's existing verb IDs.
+
 ### Shared component: SearchableSelect
 
 `SearchableSelect` is the scalable single-select used where option lists can be large (10–50+), e.g. the New chat agent/project pickers. It requires a `debugId` and derives child IDs: `${debugId}` (trigger button), `${debugId}-popover`, `${debugId}-search-input`, `${debugId}-list`, `${debugId}-option-${value}`, `${debugId}-empty`, `${debugId}-loading`, and `${debugId}-count`. Each option renders title + optional tag + subtitle + monospace id, and search matches title/tag/subtitle/id/keywords. Current callers: `new-convo-agent-select`, `new-convo-project-select`.

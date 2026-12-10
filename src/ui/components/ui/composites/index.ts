@@ -86,3 +86,24 @@ export type { ResourceDetailHeaderProps } from './ResourceDetailHeader';
 export { ResourceSectionCard } from './ResourceSectionCard';
 export type { ResourceSectionCardProps } from './ResourceSectionCard';
 
+
+export {
+  CollectionPage,
+  CollectionGrid,
+  CollectionCard,
+  CollectionCardTitle,
+  CollectionCardFooter,
+  CollectionCardMenu,
+  CollectionTile,
+  CollectionFilterGroup,
+  CollectionFilterOption,
+  useCollectionView,
+} from './CollectionPage';
+export type {
+  CollectionPageProps,
+  CollectionGridProps,
+  CollectionCardProps,
+  CollectionTab,
+  CollectionCardAction,
+  CollectionView,
+} from './CollectionPage';

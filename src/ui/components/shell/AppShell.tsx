@@ -1189,14 +1189,18 @@ function RouteOutlet({
 
   const isDesktopTwoPaneRoute =
     viewport === 'desktop' &&
-    ['/projects', '/actions', '/agents', '/memory', '/issues'].some(
+    // Collection pages (Projects, Actions, Issues, Knowledge, Apps, Task chains) scroll as
+    // one page of cards; only the remaining master/detail pages fill the height.
+    ['/agents', '/memory'].some(
       (prefix) => path === prefix || path.startsWith(`${prefix}/`)
     ) &&
     !path.endsWith('/new') &&
     !path.endsWith('/edit');
   const isProjectKnowledge = path.startsWith('/projects/') && path.endsWith('/knowledge');
   const isKnowledge = path === '/knowledge' || isProjectKnowledge;
-  const isFullHeightRoute = isDesktopTwoPaneRoute || isKnowledge;
+  // A chain's ticket board scrolls inside itself, so it fills the height too.
+  const isChainBoard = path.startsWith('/chains/') && path !== '/chains/new';
+  const isFullHeightRoute = isDesktopTwoPaneRoute || isChainBoard;
 
   return (
     <main
