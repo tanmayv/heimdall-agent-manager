@@ -26,18 +26,22 @@ taskv2_pin_submission :: proc(g: WD_Git, path, task, head: string) -> bool {
 	return code==0
 }
 
-// bridge_taskv2_pin_after_submit pins the head an accepted submit carried as
-// delivery evidence. It runs only after the Hub accepted the submit, and only
-// for submissions that carry submitted_commits (placed or registered work).
+// bridge_taskv2_pin_after_submit pins the head an accepted submit carried. It
+// runs only after the Hub accepted the submit, and only for the task's own
+// work: a submission carrying submitted_commits (the placed checkout), or one
+// made on the task's branch `heimdall/<task_id>` (a repo task's worktree). A
+// shared checkout on another branch is never pinned.
 bridge_taskv2_pin_after_submit :: proc(g: WD_Git, enriched, response: string) -> bool {
 	vcs, has_vcs := jsonx.extract_raw_object(enriched,"vcs",true,context.temp_allocator)
 	if !has_vcs do return false
-	if _, carried := jsonx.extract_raw_object(vcs,"submitted_commits",true,context.temp_allocator); !carried do return false
 	head := jsonx.extract_string(vcs,"head","",true,context.temp_allocator)
 	path := jsonx.extract_string(vcs,"workdir","",true,context.temp_allocator)
 	task_obj, has_task := jsonx.extract_raw_object(response,"task",true,context.temp_allocator)
 	if !has_task do return false
 	task := jsonx.extract_string(task_obj,"task_id","",true,context.temp_allocator)
+	_, carried := jsonx.extract_raw_object(vcs,"submitted_commits",true,context.temp_allocator)
+	branch := strings.trim_prefix(jsonx.extract_string(vcs,"branch","",true,context.temp_allocator),"refs/heads/")
+	if !carried && (task=="" || branch!=strings.concatenate({"heimdall/",task},context.temp_allocator)) do return false
 	return taskv2_pin_submission(g,path,task,head)
 }
 

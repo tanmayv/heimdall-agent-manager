@@ -653,3 +653,25 @@ test_delivery_refresh_of_a_merged_task_without_its_branch :: proc(t: ^testing.T)
 	testing.expect_value(t, jsonx.extract_string(data, "landed_via", "", true, context.temp_allocator), "ancestry")
 	testing.expect_value(t, jsonx.extract_string(data, "default_branch", "", true, context.temp_allocator), "main")
 }
+
+// R7-1: an accepted submit pins its head on the task's own branch even when the
+// old engine's registration (which carried submitted_commits) is gone. A
+// shared checkout on another branch is not pinned.
+@(test)
+test_delivery_submit_pins_the_task_branch_head :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	head := dw_cmd(&d, d.seed, "rev-parse", "main")
+	response := `{"task":{"task_id":"task_pin"}}`
+	shared := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"main"}}}}`, head, d.seed)
+	testing.expect(t, !bridge_taskv2_pin_after_submit(dw_g(&d), shared, response), "another branch is not pinned")
+	testing.expect_value(t, dw_cmd(&d, d.seed, "for-each-ref", "refs/heimdall/tasks/task_pin/"), "")
+	own := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"refs/heads/heimdall/task_pin"}}}}`, head, d.seed)
+	testing.expect(t, bridge_taskv2_pin_after_submit(dw_g(&d), own, response), "the task's branch is pinned")
+	testing.expect(t, strings.contains(dw_cmd(&d, d.seed, "for-each-ref", "--format=%(refname)", "refs/heimdall/tasks/task_pin/"), head))
+	other := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"heimdall/task_other"}}}}`, head, d.seed)
+	testing.expect(t, !bridge_taskv2_pin_after_submit(dw_g(&d), other, response), "another task's branch is not pinned")
+	carried := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"main","submitted_commits":{{"state":"complete"}}}}}}`, head, d.seed)
+	testing.expect(t, bridge_taskv2_pin_after_submit(dw_g(&d), carried, `{"task":{"task_id":"task_placed"}}`), "placed evidence is still pinned")
+}
