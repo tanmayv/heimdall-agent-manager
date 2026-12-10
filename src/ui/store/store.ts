@@ -101,6 +101,9 @@ const actionLogger = (store: any) => (next: any) => (action: any) => {
 
 export const store = configureStore({
   reducer: rootReducer,
+  // REQ-MEM-UI-4: the DevTools enhancer keeps an action/state history; production tabs
+  // pay for it in retained heap, so it is wired only in development builds.
+  devTools: import.meta.env.DEV,
   middleware: (getDefaultMiddleware) =>
     // REQ-CACHE-1: vaultCacheInvalidationMiddleware runs BEFORE heimdallApi.middleware
     // so the reset it dispatches on a lock/unlock transition is handled by the API
