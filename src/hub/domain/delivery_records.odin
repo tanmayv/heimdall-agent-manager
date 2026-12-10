@@ -20,6 +20,7 @@ Repo :: struct {
 
 Task_Repo :: struct {
 	task_id:  string `json:"task_id"`,
+	chain_id: string `json:"chain_id"`,
 	repo_id:  string `json:"repo_id"`,
 	dest_ref: string `json:"dest_ref"`,
 }

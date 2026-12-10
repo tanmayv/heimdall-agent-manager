@@ -380,6 +380,16 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 
 	migrations_ok, migration_err := sqlite.run_migrations(&graph.db, config.migrations_dir)
 	if !migrations_ok do return false, migration_err.message
+	if applied := sqlite.take_applied_migrations(); len(applied) > 0 {
+		// A fresh database applies every migration: name only an upgrade's few.
+		if len(applied) <= 20 {
+			fmt.println("hub: applied migrations:", strings.join(applied, ", ", context.temp_allocator))
+		} else {
+			fmt.println("hub: applied", len(applied), "migrations (new database)")
+		}
+		for name in applied do delete(name, runtime.heap_allocator())
+		delete(applied, runtime.heap_allocator())
+	}
 	pool_size := config.db_read_pool_size
 	if pool_size == 0 do pool_size = sqlite.SQLITE_READ_POOL_DEFAULT
 	if pool_size < 1 || pool_size > sqlite.SQLITE_READ_POOL_MAX do return false, "HEIMDALL_DB_READ_POOL_SIZE must be between 1 and 16"
@@ -571,6 +581,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.task_engine.wake_coordinator = task_engine_wake_coordinator
 	graph.task_engine.wake_coordinator_ctx = rawptr(graph)
 	taskchain_service.set_engine(&graph.taskchains, &graph.task_engine)
+	graph.taskchains.delivery_records = &graph.repos.delivery_records
 	// User chat / action cards / question answers reset the coordinator
 	// idle-stop stamp (REQ-CIS-1); the engine arms its timers.
 	graph.content.user_activity = content_service.User_Activity_Hook{ctx = rawptr(&graph.task_engine), run = task_engine_on_user_activity}

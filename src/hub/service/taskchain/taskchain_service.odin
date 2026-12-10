@@ -32,6 +32,8 @@ import json "core:encoding/json"
 // mutation that can change who should act next. There is no manual reconcile.
 Taskchain_Service :: struct {
 	repo: ^iface.Taskchain_Repository,
+	// Optional: lets create_task attach a repo (Create_Task_Input.repo_id).
+	delivery_records: ^iface.Delivery_Records_Repository,
 	agents: ^iface.Agent_Repository,
 	clock: ^platform.Clock,
 	ids: ^platform.ID_Generator,
@@ -185,6 +187,11 @@ Create_Task_Input :: struct {
 	bridge_id: string,
 	// kind: task (default) or gate (workflow materialiser only).
 	kind: domain.Task_Kind,
+	// repo_id / dest_ref attach the task to a repo (delivery records) as it is
+	// created, before anything can start it. dest_ref needs repo_id; "" = the
+	// repo's default branch. Without repo_id the chain's repo is inherited.
+	repo_id: string,
+	dest_ref: string,
 }
 
 Update_Task_Input :: struct {
@@ -1109,6 +1116,7 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	}
 
 	now := platform.clock_now(service.clock)
+	if rerr := create_task_repo_check(service, chain.owner_user_id, input); rerr.code != .None do return domain.Task{}, false, rerr
 	task := domain.Task{
 		task_id = domain.Task_ID(platform.generate_id(service.ids, "task_")),
 		chain_id = chain.chain_id,
@@ -1139,6 +1147,14 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 	}
 	saved_task, save_ok, save_err := save_task(service, task, insert_only = true)
 	if !save_ok do return domain.Task{}, false, save_err
+	// The repo goes on before the engine sees the task (task_created below
+	// can dispatch it at once), so the worker is placed in the repo.
+	if input.repo_id != "" {
+		dr := service.delivery_records
+		if _, serr := dr.set_task_repo(dr.ctx, string(chain.owner_user_id), string(saved_task.task_id), input.repo_id, strings.trim_prefix(input.dest_ref, "refs/heads/")); serr.code != .None {
+			return domain.Task{}, false, serr
+		}
+	}
 
 	for dep_id in input.depends_on {
 		if _, dep_ok, dep_err := add_task_dependency_row(service, auth, saved_task.task_id, dep_id); !dep_ok {
@@ -1156,6 +1172,26 @@ create_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
 		if fresh, fresh_ok, _ := iface.taskchain_get_task(service.repo, saved_task.task_id); fresh_ok do saved_task = fresh
 	}
 	return saved_task, true, domain.Domain_Error{}
+}
+
+// create_task_repo_check validates Create_Task_Input.repo_id/dest_ref before
+// the task is saved: the repo must be the owner's, and a destination needs a
+// repo and a plain branch name.
+create_task_repo_check :: proc(service: ^Taskchain_Service, owner: domain.User_ID, input: Create_Task_Input) -> domain.Domain_Error {
+	dest := strings.trim_prefix(input.dest_ref, "refs/heads/")
+	if input.repo_id == "" {
+		if dest != "" do return domain.domain_error(.Validation_Failed, "dest_ref needs repo_id")
+		return {}
+	}
+	dr := service.delivery_records
+	if dr == nil || dr.list_repos == nil || dr.set_task_repo == nil do return domain.domain_error(.Validation_Failed, "repos are not available on this hub")
+	if dest != "" && (strings.contains_any(dest, " ~^:?*[\\") || strings.contains(dest, "..") || strings.has_prefix(dest, "-") || len(dest) > 255) {
+		return domain.domain_error(.Validation_Failed, "dest_ref must be a valid branch name")
+	}
+	repos, err := dr.list_repos(dr.ctx, string(owner), "")
+	if err.code != .None do return err
+	for r in repos do if r.repo_id == input.repo_id do return {}
+	return domain.domain_error(.Not_Found, "repo not found")
 }
 
 // task_has_work_lease reports whether the engine holds a live work lease on the

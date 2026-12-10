@@ -157,7 +157,7 @@ task_repo_set_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	task := path_part(req.path, 4)
 	saved, err := h.repo.set_task_repo(h.repo.ctx, auth.user_id, task, strings.trim_space(body.repo_id), dest)
 	if err.code != .None do return respond_error(err, req.request_id)
-	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, ""))
+	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, saved.chain_id))
 	out := Task_Repo_Assigned{task_id = saved.task_id, repo_id = saved.repo_id, dest_ref = saved.dest_ref}
 	if dest != "" && saved.repo_id != "" do out.warning = delivery_dest_warning(h, auth, task, dest)
 	return respond_success_typed(out, req.request_id, auth_ctx_server_time(req))

@@ -64,3 +64,14 @@ test_ctl_delivery_detail_requests :: proc(t: ^testing.T) {
 	machines, mok := ctl_repos_request("machines", {"--repo-id", "repo_1"})
 	testing.expect(t, mok && machines.path[len(machines.path) - 1] == "machines")
 }
+
+@(test)
+test_ctl_task_create_passes_repo_and_dest :: proc(t: ^testing.T) {
+	fields := make([dynamic]string, context.temp_allocator)
+	ctl_task_create_repo_fields(&fields, {"--title", "x", "--repo", "repo_1", "--dest", "release"})
+	joined := strings.join(fields[:], ",", context.temp_allocator)
+	testing.expect(t, strings.contains(joined, `"repo_id":"repo_1"`) && strings.contains(joined, `"dest_ref":"release"`), joined)
+	plain := make([dynamic]string, context.temp_allocator)
+	ctl_task_create_repo_fields(&plain, {"--chain", "chain_1"})
+	testing.expect_value(t, len(plain), 0)
+}

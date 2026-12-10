@@ -623,10 +623,10 @@ bridge_taskv2_build_task_md :: proc(d: ^Bridge_Task_Md_Doc, alloc := context.tem
 		if d.workdir_kind == "repo" {
 			// Name the exact ref: the destination as origin has it now.
 			dest := d.repo_dest if d.repo_dest != "" else "<destination>"
-			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into `%s`: %s\n", d.branch, dest, d.merge_conflict)
+			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into `%s`: %s.\n", d.branch, dest, bridge_taskv2_conflict_summary(d.merge_conflict))
 			fmt.sbprintf(&b, "In the Workdir, bring in the destination and resolve: `git fetch origin %s && git merge origin/%s`. Resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary. This merge is part of the task; it does not break the brief's limits.\n", dest, dest)
 		} else {
-			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into its directory: %s\n", d.branch, d.merge_conflict)
+			fmt.sbprintf(&b, "This task was done, but branch `%s` did not merge into its directory: %s.\n", d.branch, bridge_taskv2_conflict_summary(d.merge_conflict))
 			strings.write_string(&b, "In the Workdir, merge the directory's current branch into yours (`git merge <that branch>`), resolve the conflicts, commit, run checks appropriate to the change, and submit with the commands and outcomes in the summary.\n")
 		}
 	}
@@ -1586,4 +1586,25 @@ bridge_taskv2_handle_command :: proc(conn: ^ws.Connection, type, text: string) -
 bridge_taskv2_claim_is_local :: proc(params, caller_instance_id: string) -> bool {
     target := jsonx.extract_string(params, "instance_id", "", true, context.temp_allocator)
     return target == "" || target == caller_instance_id
+}
+
+// bridge_taskv2_conflict_summary turns Git's merge output into one line:
+// "conflicts in a.txt, b.txt", else its first meaningful line. Pure.
+bridge_taskv2_conflict_summary :: proc(detail: string) -> string {
+	files := make([dynamic]string, context.temp_allocator)
+	first := ""
+	text := detail
+	MARK :: "Merge conflict in "
+	for line in strings.split_lines_iterator(&text) {
+		l := strings.trim_space(line)
+		for prefix in ([]string{"conflict:", "CONFLICT"}) do if strings.has_prefix(l, prefix) && first == "" && !strings.contains(l, MARK) do first = l
+		if i := strings.index(l, MARK); i >= 0 {
+			append(&files, l[i + len(MARK):])
+		} else if first == "" && l != "" && !strings.has_prefix(l, "Auto-merging") && !strings.has_prefix(l, "Automatic merge failed") {
+			first = l
+		}
+	}
+	if len(files) > 0 do return strings.concatenate({"conflicts in ", strings.join(files[:], ", ", context.temp_allocator)}, context.temp_allocator)
+	first = strings.trim_suffix(first, ".")
+	return first if first != "" else "the merge did not apply cleanly"
 }

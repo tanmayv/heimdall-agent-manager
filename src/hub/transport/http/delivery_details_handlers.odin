@@ -228,12 +228,26 @@ delivery_task_refresh_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success_typed(view, req.request_id, auth_ctx_server_time(req))
 }
 
+// Delivery_Commit_View mirrors the bridge's commit (delivery_query.odin):
+// typed so counts and times stay integers (a json.Value makes them floats).
+Delivery_Commit_View :: struct {
+	sha:     string `json:"sha"`,
+	parents: []string `json:"parents"`,
+	author:  string `json:"author"`,
+	email:   string `json:"email"`,
+	at:      i64 `json:"at"`,
+	subject: string `json:"subject"`,
+	files:   i64 `json:"files"`,
+	adds:    i64 `json:"adds"`,
+	dels:    i64 `json:"dels"`,
+}
+
 Chain_Task_Commits :: struct {
 	task_id: string `json:"task_id"`,
 	state:   string `json:"state"`,
 	repo_id: string `json:"repo_id"`,
 	dest:    string `json:"dest"`,
-	commits: json.Value `json:"commits"`,
+	commits: []Delivery_Commit_View `json:"commits"`,
 	error:   string `json:"error"`,
 }
 
@@ -264,8 +278,9 @@ delivery_chain_commits_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if aerr.code != .None {
 			item.error = aerr.message
 		} else {
-			parsed, perr := json.parse_string(data, allocator = context.temp_allocator)
-			if perr == nil do if obj, is_obj := parsed.(json.Object); is_obj do item.commits = obj["commits"]
+			Commits :: struct { commits: []Delivery_Commit_View }
+			parsed: Commits
+			if json.unmarshal_string(data, &parsed, allocator = context.temp_allocator) == nil do item.commits = parsed.commits
 		}
 		append(&out, item)
 	}

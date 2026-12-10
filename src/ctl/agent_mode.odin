@@ -1602,6 +1602,7 @@ ctl_agentmode_task_create_params :: proc(args: []string) -> string {
 	if has_flag(args, "--require-user-approval") do append(&fields, `"requires_user_approval":true`)
 	if deps, present := ctl_task_depends_on_flag(args, "--depends-on"); present && deps != "" do append(&fields, ctl_v2_json_string_array("depends_on", deps))
 	if b := option_value(args, "--bridge", ""); b != "" do append(&fields, json_kv("bridge_id", b))
+	ctl_task_create_repo_fields(&fields, args)
 	// Task System v2 brief: --goal/--acceptance/--input/--review-focus over an
 	// optional --brief-file base (taskv2_cmds.odin).
 	if brief, replace, ok := ctl_task_brief_value(args); ok {
@@ -2474,6 +2475,9 @@ print_help_task :: proc() {
 	fmt.println("                                          `update --depends-on` replaces the ticket-id list and takes")
 	fmt.println("                                          ticket ids only.")
 	fmt.println("")
+	fmt.println("  create --repo <repo-id> [--dest <branch>] attaches the repo as the task is created, before it")
+	fmt.println("  can start (otherwise the chain's previous task's repo is inherited). See `ham-ctl help repos`.")
+	fmt.println("")
 	fmt.println("  --assignee / --reviewer take durable agent ids (agt_...); --reviewer also takes `user` and is")
 	fmt.println("  repeatable or comma-separated. Instance pins (inst_...) were removed in Task System v2 and are rejected.")
 	fmt.println("")
@@ -2903,4 +2907,11 @@ Agents can run every command here; nothing is reserved for the operator.
   ham-ctl repo link <repo-id> <folder>         use your own clone on this machine
 Example:
   ham-ctl delivery doctor --task-id task_123`)
+}
+
+// ctl_task_create_repo_fields: a repo (and destination) attached as the task is
+// created, before it can start (task create --repo/--dest).
+ctl_task_create_repo_fields :: proc(fields: ^[dynamic]string, args: []string) {
+	if r := option_value(args, "--repo", ""); r != "" do append(fields, json_kv("repo_id", r))
+	if d := option_value(args, "--dest", ""); d != "" do append(fields, json_kv("dest_ref", d))
 }

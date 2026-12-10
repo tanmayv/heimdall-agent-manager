@@ -1218,6 +1218,8 @@ agent_action_task_create_handler :: proc(ctx: rawptr, req: Request) -> Response 
 		has_priority = has_priority,
 		depends_on = deps,
 		bridge_id = bridge_id,
+		repo_id = strings.trim_space(json_string(params, "repo_id")),
+		dest_ref = strings.trim_space(json_string(params, "dest_ref")),
 	})
 	if !created do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "task_create", fmt.tprintf("created task \"%s\"", task.title))
