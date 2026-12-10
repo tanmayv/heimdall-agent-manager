@@ -45,7 +45,7 @@ import { refuseLegacyInstall, scrubHeimdallEnv } from './realHomeGuard.mjs';
 import { verifyDirectory } from '../../src/ui/utils/vaultDirectoryVerify.ts';
 import { openVerifiedWrap } from '../../src/ui/utils/vaultKeyringWrap.ts';
 import { importKeyring, serializeKeyringBytes } from '../../src/ui/utils/vaultKeyring.ts';
-import { encryptVaultText } from '../../src/ui/utils/vaultCrypto.ts';
+import { encryptVaultCommand } from '../../src/ui/utils/vaultCrypto.ts';
 import { deliverKeyringToBridge } from '../../src/ui/utils/vaultBridgeDelivery.ts';
 import { bridgeUnsealTargetFromRecord } from '../../src/ui/utils/vaultBridgeUnseal.ts';
 import { buildBridgeApproval, buildGenesis, checkBridgeCodeInfo } from '../../src/ui/utils/vaultDeviceFlows.ts';
@@ -155,7 +155,8 @@ async function startRestartProbe(acct, bridgeId) {
   const sessionId = `sh_${crypto.randomBytes(16).toString('hex')}`;
   const pub = await http(acct, 'GET', `/api/v1/bridges/${bridgeId}/public-key`);
   const keyring = await importKeyring(Uint8Array.from(acct.keyringBytes), acct.userId);
-  const enc_spec = await encryptVaultText(JSON.stringify({ cmd: '', cwd: HOME, timestamp: Date.now(), nonce: crypto.randomBytes(16).toString('hex'),
+  // The bridge opens shell specs with the command label (vault.open_command since 5219c6a), as the UI's createShell seals them.
+  const enc_spec = await encryptVaultCommand(JSON.stringify({ cmd: '', cwd: HOME, timestamp: Date.now(), nonce: crypto.randomBytes(16).toString('hex'),
     bridge_id: bridgeId, session_id: sessionId, kind: 'shell', boot_id: pub.data.unseal_boot_id }), keyring);
   const created = await http(acct, 'POST', `/api/v1/bridges/${bridgeId}/shells`, { body: { session_id: sessionId, kind: 'shell', enc_spec } });
   expect(created.status === 201 || created.status === 200, `live PTY shell accepted (${created.status}${created.status >= 400 ? ` ${created.raw}` : ''})`);
