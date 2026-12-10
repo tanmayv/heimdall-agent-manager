@@ -333,3 +333,21 @@ test('the chain delivery page groups a PR with its tasks and adds PRs by link', 
     void click; void writes;
   });
 });
+
+test('finished ticket rows keep one delivery column, so attempts and times line up', async () => {
+  const { FinishedRow } = await import('../src/ui/components/tasks/TicketBoard.tsx');
+  await harness(async ({ render, byDebug }) => {
+    const task = (id: string) => ({ task_id: id, chain_id: 'c1', title: id, state: 'done', attempt_no: 1, completed_at: '2026-12-10T10:00:00Z' });
+    const pr = { pr_id: 'pr_1', number: 1, url: 'https://github.com/tanmayv/app/pull/1', state: 'merged' };
+    await render(React.createElement('ul', null,
+      React.createElement(FinishedRow, { task: task('t1'), keyLabel: 'T1', now: Date.parse('2026-12-10T10:03:00Z'), isMobile: false, onOpen: () => {}, deliveryRow: row({ task_id: 't1', state: 'landed' }), deliverySlot: true }),
+      React.createElement(FinishedRow, { task: task('t2'), keyLabel: 'T2', now: Date.parse('2026-12-10T10:03:00Z'), isMobile: false, onOpen: () => {}, deliveryRow: row({ task_id: 't2', state: 'landed', landed_via: 'pr', pr }), deliverySlot: true }),
+      React.createElement(FinishedRow, { task: task('t3'), keyLabel: 'T3', now: Date.parse('2026-12-10T10:03:00Z'), isMobile: false, onOpen: () => {}, deliverySlot: true }),
+    ));
+    const slots = ['t1', 't2', 't3'].map((id) => byDebug(`ticket-board-finished-delivery-slot-${id}`) as HTMLElement | null);
+    assert.ok(slots.every(Boolean), 'every row keeps the delivery slot, chip or not');
+    assert.ok(slots.every((s) => s!.className.includes('w-40') && s!.className.includes('shrink-0')), 'one fixed width');
+    assert.match(slots[1]!.textContent || '', /Landed via #1/);
+    assert.equal(slots[2]!.textContent, '');
+  });
+});
