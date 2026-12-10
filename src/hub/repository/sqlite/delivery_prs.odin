@@ -406,7 +406,7 @@ delivery_folder_dest :: proc(ref: string) -> string {
 	return r
 }
 
-// dr_adopt_folder makes a Git chain folder a repo, as migration 368 did for
+// dr_adopt_folder makes a Git chain folder a repo, as migration 372 did for
 // folders that existed then: the repo with the folder's remote when it is
 // known, else a local-only repo whose clone_url is the folder. The folder is
 // recorded as the machine's linked clone, the chain's project gets the repo,
