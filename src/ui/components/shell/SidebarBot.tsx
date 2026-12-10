@@ -42,22 +42,20 @@ export function SidebarBot({ currentPath, onNavigate }: SidebarBotProps) {
     onNavigate?.();
   };
   return (
-    <section aria-label="Bot" data-debug-id="sidebar-bot" className="mt-4 min-w-0 border-t border-subtle pt-3">
-      <h2 className="mb-2 px-2.5 text-xs font-semibold text-muted">Bot</h2>
+    <section aria-label="Bot" data-debug-id="sidebar-bot" className="mt-3 min-w-0 border-t border-subtle pt-2">
+      <h2 className="flex min-h-8 items-center px-1.5 text-[11px] font-medium text-muted">Bot</h2>
       <a href={buildRouteHash(BOT_CHAT_ROUTE, '')} onClick={open} data-debug-id="sidebar-bot-row"
         aria-current={active ? 'page' : undefined} title="Chat with your bot"
-        className={`flex min-h-11 min-w-0 items-center gap-2 rounded-xl px-2.5 py-2 hover:bg-neutral-soft ${active ? 'bg-neutral-soft font-semibold' : ''}`}>
-        <Icon name="bot" size={16} className="shrink-0 text-muted" />
-        <span className="min-w-0 flex-1">
-          <span data-debug-id="sidebar-bot-name" className="block truncate text-[13px] font-medium text-primary">{bot?.display_name || 'Bot'}</span>
-          {fresh?.generation ? <span className="text-xs text-muted">{fresh.enabled ? 'Shared conversation' : 'Shared conversation paused'}</span>
-          : bot ? <span data-debug-id="sidebar-bot-status" className="flex min-w-0 items-center gap-1.5 text-xs text-muted">
-            <StatusDot size="sm" tone={running ? 'success' : 'neutral'} pulse={bot.status === 'working' || bot.status === 'starting'}
-              label={resolveBotStatusLabel(bot.status)} />
-            <span className="sr-only">{running ? 'Running on ' : 'Stopped on '}</span>
-            <span data-debug-id="sidebar-bot-placement" className="min-w-0 truncate">{bridge} · {provider}</span>
-          </span> : null}
-        </span>
+        className={`grid min-h-11 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-2 rounded-lg px-1.5 py-1.5 hover:bg-neutral-soft md:min-h-8 md:py-1 ${active ? 'bg-neutral-soft' : ''}`}>
+        <Icon name="bot" size={15} className="text-muted" />
+        <span data-debug-id="sidebar-bot-name" className="min-w-0 truncate text-[13px] text-primary">{bot?.display_name || 'Bot'}</span>
+        {fresh?.generation ? <span className="shrink-0 text-[11px] text-muted">{fresh.enabled ? 'shared' : 'paused'}</span>
+        : bot ? <span data-debug-id="sidebar-bot-status" className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted">
+          <StatusDot size="sm" tone={running ? 'success' : 'neutral'} pulse={bot.status === 'working' || bot.status === 'starting'}
+            label={resolveBotStatusLabel(bot.status)} />
+          <span className="sr-only">{running ? 'Running on ' : 'Stopped on '}</span>
+          <span data-debug-id="sidebar-bot-placement" className="min-w-0 max-w-[8rem] truncate" title={`${bridge} · ${provider}`}>{bridge} · {provider}</span>
+        </span> : null}
       </a>
     </section>
   );

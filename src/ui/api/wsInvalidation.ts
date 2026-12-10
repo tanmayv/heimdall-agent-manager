@@ -2,6 +2,7 @@ import { publishAssistantOutput, publishInputDeliveries } from '../services/voic
 import { agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived } from '../store/agentOutputSlice';
 import { secureFormChanged, secureFormEventDetail } from '../utils/secureFormCrypto';
 import { announceTaskChainCreated } from './taskChainCreationEvents';
+import { noteChainActivity, noteChainListChange } from './chainActivityEvents';
 import { analytics } from '../analytics/analytics';
 import { heimdallApi, HEIMDALL_TAG_TYPES } from './heimdallApi';
 import { tasksApi } from './endpoints/tasks';
@@ -931,6 +932,12 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
   // TODO(FIX): Replace loose fallback chain with canonical typed schema property
   const taskId = String(summary.task_id || (resource === 'task' ? resourceId : '') || '');
   dispatch(wsRefreshRequested(`resource_changed:${resource}:${resourceId}`));
+  // Sidebar chain rows: tasks, agents, conversations (unread) and delivery move them.
+  // A created chain is handled by the creation refresh, not as row activity.
+  if (resource === 'task' || resource === 'conversation' || resource === 'agent_instance' ||
+      (resource === 'task_chain' && payload.change !== 'created')) {
+    noteChainActivity(chainId);
+  }
 
   switch (resource) {
     case 'bridge_fleet_settings': {
@@ -1004,6 +1011,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         if (chainId) queueInvalidation(dispatch, [{ type: 'Delivery', id: `prs:${chainId}` }, { type: 'Delivery', id: `rows:${chainId}` }]);
         return;
       }
+      if (chainChange !== 'created' && chainId) noteChainListChange(chainId);
       if (chainChange === 'created') {
         announceTaskChainCreated(chainId);
         // A chain an agent created for the user (e.g. via ham-ctl) reaches the app only here.
@@ -1227,12 +1235,14 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
       handleTaskEvent(dispatch, payload);
       return;
     case 'chat_event':
+      noteChainActivity(String(payload.chain_id || payload.summary?.chain_id || ''));
       handleChatEvent(dispatch, payload, ctx);
       return;
     case 'chat_approval':
       dispatch(attentionEventReceived());
       return;
     case 'attention_changed':
+      noteChainActivity('');
       queueAttentionChange(dispatch, payload);
       return;
     case 'memory_event':
@@ -1244,6 +1254,7 @@ export function handleUserWsEvent(dispatch: any, payload: any, ctx: WsCtx = {}) 
     case 'card_discarded':
     case 'card_accepted':
     case 'card_rejected':
+      noteChainActivity('');
       handleCardEvent(dispatch, payload);
       return;
     case 'agent_action':

@@ -1,4 +1,5 @@
 import { announceTaskChainCreated } from '../taskChainCreationEvents';
+import { normalizeChainIndicators, type ChainIndicators } from './chainIndicators';
 import type { VaultKeyring } from '../../utils/vaultKeyring';
 import * as daemonApi from '../daemonApi';
 import { upsertTaskLogEvent } from '../taskCache';
@@ -465,6 +466,8 @@ export type ChainListItem = {
   hasUserValidation: boolean;
   isPinned: boolean;
   pinnedAt: string;
+  /** Sidebar row facts (grouped list and GET /chain-indicators). */
+  indicators?: ChainIndicators;
 };
 export type ChainProjectGroup = {
   projectId: string;
@@ -494,6 +497,7 @@ function normalizeChainListItem(c: any): ChainListItem {
     hasUserValidation: Boolean((c?.user_validation_count ?? c?.userValidationCount ?? 0) > 0),
     isPinned: Boolean(c?.is_pinned ?? c?.isPinned ?? false),
     pinnedAt: String(c?.pinned_at ?? c?.pinnedAt ?? ''),
+    indicators: normalizeChainIndicators(c?.indicators),
   };
 }
 function normalizeChainProjectGroup(g: any): ChainProjectGroup {
@@ -583,13 +587,22 @@ export type SidebarChainQuery = {
   filters: SidebarChainFilter[];
   projects: string[];
 };
+/** Verdict counts over every chain of a group (first pages only). */
+export type SidebarGroupSummary = { needsYou: number; blocked: number; stalled: number; toLand: number; partial: boolean };
 export type SidebarChainGroup = {
   key: string;
   label: string;
   total: number;
   items: ChainListItem[];
   nextCursor: string | null;
+  summary?: SidebarGroupSummary;
 };
+
+function normalizeSidebarGroupSummary(raw: any): SidebarGroupSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const n = (v: unknown) => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : 0);
+  return { needsYou: n(raw.needs_you), blocked: n(raw.blocked), stalled: n(raw.stalled), toLand: n(raw.to_land), partial: raw.partial === true };
+}
 
 function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
   if (typeof raw?.group_key !== 'string' || !raw.group_key || typeof raw.label !== 'string'
@@ -601,6 +614,7 @@ function normalizeSidebarChainGroup(raw: any): SidebarChainGroup {
   return {
     key: raw.group_key, label: raw.label, total: raw.total,
     items: raw.items.map(normalizeChainListItem), nextCursor: raw.next_cursor,
+    summary: normalizeSidebarGroupSummary(raw.summary),
   };
 }
 

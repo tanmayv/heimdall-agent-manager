@@ -16,6 +16,14 @@ function uniqueItems(items: SidebarChainGroup['items']) {
   });
 }
 
+const HEADS = '\u0000heads';
+
+// Newest first, as the server pages them (updated_at, then chain id).
+function byRecent(a: SidebarChainGroup['items'][number], b: SidebarChainGroup['items'][number]) {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt < b.updatedAt ? 1 : -1;
+  return a.chainId < b.chainId ? 1 : a.chainId > b.chainId ? -1 : 0;
+}
+
 /** One request session per account, filter scope and creation refresh. */
 export function useSidebarChainGroups(query: SidebarChainQuery, revision: number) {
   const [state, setState] = useState<GroupState>({ status: 'loading', groups: [] });
@@ -70,13 +78,49 @@ export function useSidebarChainGroups(query: SidebarChainQuery, revision: number
       run.cursors.set(key, seen);
       // Continuation totals are not guaranteed on the wire. Keep the first
       // response's snapshot count and append items in cursor order.
-      update({ ...group, items: uniqueItems([...group.items, ...page.items]), nextCursor: page.nextCursor, pageError: false });
+      // A head refresh may have changed the group meanwhile: append to what it holds now.
+      const now = run.groups.get(key) ?? group;
+      update({ ...now, paging: false, items: uniqueItems([...now.items, ...page.items]), nextCursor: page.nextCursor, pageError: false });
     } catch {
-      if (!run.controller.signal.aborted) update({ ...group, pageError: true });
+      if (!run.controller.signal.aborted) update({ ...(run.groups.get(key) ?? group), paging: false, pageError: true });
     } finally {
       run.pending.delete(key);
     }
   }, [query]);
 
-  return { state: current ? state : { status: 'loading', groups: [] } as const, load, reload: () => setRetry(n => n + 1) };
+  /**
+   * Refresh the first page of every group and merge it into what is loaded,
+   * keeping the deeper pages and their cursors. A chain that moved (renamed,
+   * new activity, joined or left a group) shows up in its new place without
+   * a reset: the keyset cursors of later pages are positions, so they stay
+   * valid, and a chain the head now places in another group leaves its old one.
+   */
+  const refreshHeads = useCallback(async () => {
+    const run = session.current;
+    if (!run || run.pending.has(HEADS)) return;
+    run.pending.add(HEADS);
+    try {
+      const heads = await fetchSidebarChainGroups(query, run.controller.signal);
+      if (run.controller.signal.aborted || session.current !== run) return;
+      const home = new Map<string, string>();
+      for (const head of heads) for (const item of head.items) home.set(item.chainId, head.key);
+      const next = new Map<string, SidebarGroupPage>();
+      for (const head of heads) {
+        const old = run.groups.get(head.key);
+        const kept = (old?.items ?? []).filter(item => (home.get(item.chainId) ?? head.key) === head.key);
+        const items = uniqueItems([...head.items, ...kept]).sort(byRecent);
+        next.set(head.key, old
+          ? { ...old, label: head.label, total: head.total, summary: head.summary, items }
+          : { ...head, items: uniqueItems(head.items) });
+      }
+      run.groups = next;
+      setState({ status: 'ready', groups: [...next.values()] });
+    } catch {
+      /* keep what is shown; the next change or a reload tries again */
+    } finally {
+      run.pending.delete(HEADS);
+    }
+  }, [query]);
+
+  return { state: current ? state : { status: 'loading', groups: [] } as const, load, refreshHeads, reload: () => setRetry(n => n + 1) };
 }

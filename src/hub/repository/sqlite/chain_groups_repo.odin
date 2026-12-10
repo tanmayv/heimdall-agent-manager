@@ -82,7 +82,7 @@ wd_group_totals :: proc(conn: ^Conn, owner: string, q: domain.Work_Group_Query) 
 }
 
 WD_GROUP_ITEM_FIELDS :: `
-SELECT t.chain_id,t.title,t.status,t.created_at,t.updated_at,t.work_project_id,coalesce(p.name,''),t.work_active_agents
+SELECT t.chain_id,t.title,t.status,t.created_at,t.updated_at,t.work_project_id,coalesce(p.name,''),t.work_active_agents,t.coordinator_agent_instance_id
 FROM task_chains t INDEXED BY `
 WD_GROUP_ITEM_LOOKUPS :: `
 LEFT JOIN projects p ON p.project_id=t.work_project_id AND p.owner_user_id=t.owner_user_id
@@ -148,6 +148,7 @@ wd_group_item :: proc(stmt: sqlite3_stmt) -> domain.Work_Chain_Item {
 		chain_id=wd_column(stmt,0),title=wd_column(stmt,1),status=wd_column(stmt,2),created_at=wd_column(stmt,3),
 		updated_at=wd_column(stmt,4),project_id=wd_column(stmt,5),project_name=wd_column(stmt,6),
 		active_agents=sqlite3_column_int64(stmt,7)!=0,
+		coordinator_agent_instance_id=wd_column(stmt,8),
 	}
 	return item
 }
@@ -217,12 +218,56 @@ wd_groups :: proc(ctx: rawptr,owner: string,q: domain.Work_Group_Query, limit: i
 		groups[i],err=wd_group_page_inner(conn,owner,total.group_key,q,{limit=limit,total=total.total,label=total.label})
 		if err.code!=.None do return nil,err
 	}
+	if err=wd_fill_indicators(conn,owner,groups); err.code!=.None do return nil,err
+	for &g in groups {
+		if err=wd_fill_summary(conn,owner,q,&g); err.code!=.None do return nil,err
+	}
 	return groups,{}
+}
+
+// wd_fill_summary counts the whole group's verdicts, so a header can say
+// "2 blocked" when those chains are past the listed page.
+wd_fill_summary :: proc(conn: ^Conn, owner: string, q: domain.Work_Group_Query, g: ^domain.Work_Group_Result) -> domain.Domain_Error {
+	s: domain.Chain_Group_Summary
+	if g.group.total<=len(g.group.items) {
+		for item in g.group.items do domain.chain_group_summary_add(&s,item.indicators)
+		g.group.summary=s
+		return {}
+	}
+	limit:=min(g.group.total,domain.CHAIN_GROUP_SUMMARY_MAX)
+	all,err:=wd_group_page_inner(conn,owner,g.group.group_key,q,{limit=limit,total=g.group.total,label=g.group.label})
+	if err.code!=.None do return err
+	ids:=make([dynamic]string,0,len(all.group.items),context.temp_allocator)
+	for item in all.group.items do append(&ids,item.chain_id)
+	found,ierr:=chain_indicators(conn,owner,ids[:])
+	if ierr.code!=.None do return ierr
+	for id in ids do if row,ok:=found[id]; ok do domain.chain_group_summary_add(&s,row)
+	s.partial=g.group.total>limit
+	g.group.summary=s
+	return {}
+}
+
+// wd_fill_indicators adds each listed chain's row indicators, in one batch
+// for all groups of the response.
+wd_fill_indicators :: proc(conn: ^Conn, owner: string, groups: []domain.Work_Group_Result) -> domain.Domain_Error {
+	ids:=make([dynamic]string,context.temp_allocator)
+	for g in groups do for item in g.group.items do append(&ids,item.chain_id)
+	found,err:=chain_indicators(conn,owner,ids[:])
+	if err.code!=.None do return err
+	for &g in groups do for &item in g.group.items {
+		if row,ok:=found[item.chain_id]; ok do item.indicators=row
+		else do item.indicators.chain_id=item.chain_id
+	}
+	return {}
 }
 
 wd_group_page :: proc(ctx: rawptr, owner,key: string,q: domain.Work_Group_Query,page: domain.Work_Page_Request) -> (domain.Work_Group_Result,domain.Domain_Error) {
 	conn := (^Conn)(ctx)
 	guard:=tx_repository_enter()
 	defer tx_repository_leave(guard)
-	return wd_group_page_inner(conn,owner,key,q,page)
+	result,err:=wd_group_page_inner(conn,owner,key,q,page)
+	if err.code!=.None do return result,err
+	one:=[]domain.Work_Group_Result{result}
+	err=wd_fill_indicators(conn,owner,one)
+	return one[0],err
 }

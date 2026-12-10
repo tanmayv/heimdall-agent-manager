@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Icon } from '@ui';
+import { Icon, IconButton } from '@ui';
 import { tasksApi, type ChainListItem, type SidebarChainQuery } from '../../api/endpoints/tasks';
 import { subscribeTaskChainCreation, taskChainCreationRevision } from '../../api/taskChainCreationEvents';
+import { ANY_CHAIN, subscribeChainActivity, subscribeChainListChange } from '../../api/chainActivityEvents';
+import type { ChainIndicators } from '../../api/endpoints/chainIndicators';
 import { selectSearchChains } from '../../store/searchTitleSlice';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { buildRouteHash } from '../../utils/appLocation';
@@ -13,6 +15,9 @@ import { searchTaskChainsEncrypted, taskChainSearchErrorMessage } from '../../ut
 import { useAuthUser } from '../auth/AuthUserContext';
 import { readSidebarChainPreferences, sidebarChainPreferencesKey, SidebarChainFilters } from './SidebarChainFilters';
 import { useSidebarChainGroups, type SidebarGroupPage } from './useSidebarChainGroups';
+import { useChainIndicatorRefresh } from './useChainIndicatorRefresh';
+import { SidebarChainRow } from './SidebarChainRow';
+import { groupSummary, groupSummaryText, hiddenForQuery } from './sidebarChainModel';
 import { VaultText } from '../vault/VaultText';
 import {
   filterHomeChains, homeChainsFromSearchHits,
@@ -29,6 +34,7 @@ export interface SidebarTaskChainsProps {
 }
 
 const EMPTY_GROUPS: SidebarGroupPage[] = [];
+export const HEADS_REFRESH_MS = 3000;
 
 /** Remount the sidebar's local preferences and request scope on account switch. */
 export function SidebarTaskChains(props: SidebarTaskChainsProps) {
@@ -48,7 +54,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
     }
   };
   const [collapsed, setCollapsed] = useState(() => new Set<string>());
-  const { state, load, reload } = useSidebarChainGroups(prefs, creationRevision);
+  const { state, load, refreshHeads, reload } = useSidebarChainGroups(prefs, creationRevision);
   const groups = state.status === 'ready' ? state.groups : EMPTY_GROUPS;
   const loaded = useMemo(() => {
     const byId = new Map<string, ChainListItem>();
@@ -58,6 +64,62 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
     return [...byId.values()];
   }, [groups]);
   useEffect(() => { onChainsChange?.(loaded); }, [loaded, onChainsChange]);
+  const loadedById = useMemo(() => new Map(loaded.map(chain => [chain.chainId, chain])), [loaded]);
+  const loadedIds = useMemo(() => loaded.map(chain => chain.chainId), [loaded]);
+  const fresh = useChainIndicatorRefresh(loadedIds, JSON.stringify([userId, prefs, creationRevision]));
+  const indicatorsFor = (chainId: string) => fresh.get(chainId) ?? loadedById.get(chainId)?.indicators;
+  // Keep each chain in its right place without resetting paging: a chain we
+  // do not show yet had activity (it may have moved onto a loaded page), a
+  // chain changed itself, or a row's facts crossed its group's line.
+  const headsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastHeads = useRef(0);
+  const scheduleHeads = useCallback(() => {
+    if (headsTimer.current) return;
+    const wait = Math.max(0, lastHeads.current + HEADS_REFRESH_MS - Date.now());
+    headsTimer.current = setTimeout(() => {
+      headsTimer.current = undefined;
+      lastHeads.current = Date.now();
+      void refreshHeads();
+    }, wait);
+  }, [refreshHeads]);
+  useEffect(() => () => { if (headsTimer.current) clearTimeout(headsTimer.current); headsTimer.current = undefined; }, [refreshHeads]);
+  const loadedIdSet = useRef(new Set<string>());
+  loadedIdSet.current = new Set(loadedIds);
+  useEffect(() => {
+    const offActivity = subscribeChainActivity(changed => {
+      for (const id of changed) if (id !== ANY_CHAIN && !loadedIdSet.current.has(id)) { scheduleHeads(); return; }
+    });
+    const offList = subscribeChainListChange(() => scheduleHeads());
+    return () => { offActivity(); offList(); };
+  }, [scheduleHeads]);
+  const seenFacts = useRef(new Map<string, ChainIndicators>());
+  useEffect(() => {
+    const groupedByFacts = prefs.mode === 'pending' || prefs.mode === 'active_agents'
+      || prefs.filters.includes('pending') || prefs.filters.includes('active_agents');
+    let moved = false;
+    for (const [id, now] of fresh) {
+      const before = seenFacts.current.get(id) ?? loadedById.get(id)?.indicators;
+      seenFacts.current.set(id, now);
+      if (!groupedByFacts || !before) continue;
+      if ((before.agentsRunning > 0) !== (now.agentsRunning > 0) || (before.toLand > 0) !== (now.toLand > 0)) moved = true;
+    }
+    if (moved) scheduleHeads();
+  }, [fresh, loadedById, prefs, scheduleHeads]);
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  const toggleExpanded = useCallback((chainId: string, open: boolean) => setExpanded(current => {
+    if (open === current.has(chainId)) return current;
+    const next = new Set(current);
+    if (open) next.add(chainId); else next.delete(chainId);
+    return next;
+  }), []);
+  // Row ages ("4m") move on without a request.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [active]);
+  const [searchOpen, setSearchOpen] = useState(false);
   const filtered = prefs.filters.length > 0 || prefs.projects.length > 0;
   // The existing encrypted search API doesn't return delivery predicates.
   // Preserve remote search for the unfiltered flat view. A scoped search only
@@ -114,33 +176,38 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
     navigateToHash(buildRouteHash(coordinator ? chainConversationRoute(chain.chainId) : `/chains/${encodeURIComponent(chain.chainId)}`, ''));
     onNavigate?.();
   };
-  const renderRow = (chain: HomeChainItem) => (
-    <li key={chain.chainId}>
-      <a href={buildRouteHash(chainConversationRoute(chain.chainId), '')}
-        onClick={event => void open(event, chain)}
-        data-debug-id={'sidebar-chain-row-' + chain.chainId}
-        aria-current={currentPath === chainConversationRoute(chain.chainId) ? 'page' : undefined}
-        title="Open coordinator conversation"
-        className={`flex min-h-11 min-w-0 items-center rounded-xl px-2.5 py-2 hover:bg-neutral-soft ${currentPath === chainConversationRoute(chain.chainId) ? 'bg-neutral-soft font-semibold' : ''}`}>
-        <span className="block truncate text-[13px] font-medium text-primary">
-          <VaultText value={titles[chain.chainId]?.decryptedTitle || chain.title} fallback={chain.chainId} />
-        </span>
-      </a>
-    </li>
-  );
+  const renderRow = (chain: HomeChainItem, groupKey = '') => {
+    const route = chainConversationRoute(chain.chainId);
+    return <SidebarChainRow key={chain.chainId} chainId={chain.chainId}
+      title={titles[chain.chainId]?.decryptedTitle || chain.title}
+      href={buildRouteHash(route, '')} updatedAt={chain.updatedAt}
+      indicators={indicatorsFor(chain.chainId)} current={currentPath === route} currentPath={currentPath}
+      hidden={hiddenForQuery(prefs, groupKey)} now={now}
+      expanded={expanded.has(chain.chainId)} onToggle={open => toggleExpanded(chain.chainId, open)}
+      onOpen={event => void open(event, chain)} onNavigate={onNavigate} />;
+  };
   return (
-    <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-4 min-w-0 border-t border-subtle pt-2">
-      <div className="mb-1 flex items-center justify-between gap-2 px-2">
-        <h2 className="text-sm font-medium text-primary">Task chains</h2>
-        <SidebarChainFilters active={active} mobile={mobile} query={prefs} onChange={updatePrefs} />
+    <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-3 min-w-0 border-t border-subtle pt-2">
+      <div className="mb-1 flex min-h-8 items-center justify-between gap-2 px-1.5">
+        <h2 className="text-[11px] font-medium text-muted">Task chains</h2>
+        <div className="flex items-center">
+          <IconButton icon="search" size={mobile ? 'md' : 'sm'} data-debug-id="sidebar-chain-search-toggle"
+            label={searchOpen ? 'Hide task chain search' : 'Search task chains'} aria-expanded={searchOpen || Boolean(query)}
+            onClick={() => { if (searchOpen) setQuery(''); setSearchOpen(!searchOpen); }}
+            className={searchOpen || query ? 'text-primary' : 'text-muted'} />
+          <SidebarChainFilters active={active} mobile={mobile} query={prefs} onChange={updatePrefs} />
+        </div>
       </div>
-      <div className="relative mb-2">
-        <Icon name="search" size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
-        <input type="search" aria-label={remoteAllowed ? 'Search task chains' : 'Search loaded task chains'}
-          placeholder="Search task chains…" data-debug-id="sidebar-chain-search" value={query}
-          onChange={event => setQuery(event.target.value)}
-          className="min-h-11 w-full min-w-0 rounded-xl border border-subtle bg-surface pl-9 pr-3 text-base text-primary placeholder:text-muted focus:border-accent focus:outline-none sm:text-sm" />
-      </div>
+      {searchOpen || query ? (
+        <div className="relative mb-1.5">
+          <Icon name="search" size={14} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" />
+          <input type="search" autoFocus aria-label={remoteAllowed ? 'Search task chains' : 'Search loaded task chains'}
+            placeholder="Search task chains…" data-debug-id="sidebar-chain-search" value={query}
+            onChange={event => setQuery(event.target.value)}
+            onKeyDown={event => { if (event.key === 'Escape') { setQuery(''); setSearchOpen(false); } }}
+            className="min-h-11 w-full min-w-0 rounded-lg border border-subtle bg-surface pl-8 pr-3 text-base text-primary placeholder:text-muted focus:border-accent focus:outline-none md:min-h-8 sm:text-[13px]" />
+        </div>
+      ) : null}
       {activeRemote && activeRemote.state !== 'idle' ? (
         <p role="status" className="px-2.5 py-2 text-xs text-muted">
           {activeRemote.state === 'searching' ? 'Searching unlocked Bridges…' : activeRemote.state === 'stale' ? 'Results may be stale.' : activeRemote.error}
@@ -154,7 +221,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
           <Retry onClick={reload} />
         </div>
       ) : showRemoteOnly ? (
-        <ul aria-label="Task chains">{remoteRows?.map(renderRow)}</ul>
+        <ul aria-label="Task chains">{remoteRows?.map(chain => renderRow(chain))}</ul>
       ) : !displayed.some(({ rows }) => rows.length) && (trimmed || !displayed.some(({ group }) => group.nextCursor)) ? (
         <p data-debug-id="sidebar-chain-empty" className="px-2.5 py-3 text-sm text-muted">
           {trimmed && !remoteAllowed ? 'No matching loaded chains.' : trimmed || filtered ? 'No matching task chains.' : 'No task chains yet.'}
@@ -166,7 +233,12 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
             if (trimmed && !rows.length) return null;
             const label = prefs.mode === 'none' ? '' : group.key === 'pending' ? 'With pending work' :
               group.key === 'active_agents' ? 'With active agents' : group.label;
-            return <ChainGroup key={key} group={group} label={label}
+            // Every row loaded: count the live rows. Otherwise the server's count
+            // covers the chains past the loaded page.
+            const summary = !label ? '' : group.items.length >= group.total || !group.summary
+              ? groupSummary(group.items.map(chain => indicatorsFor(chain.chainId)))
+              : groupSummaryText(group.summary);
+            return <ChainGroup key={key} group={group} label={label} summary={summary}
               collapsed={prefs.mode !== 'none' && collapsed.has(key)}
               toggle={() => setCollapsed(current => {
                 const next = new Set(current);
@@ -175,7 +247,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
                 return next;
               })}
               scrollRoot={scrollRoot} active={active && !trimmed} load={load}>
-              {rows.map(renderRow)}
+              {rows.map(chain => renderRow(chain, group.key))}
             </ChainGroup>;
           })}
         </div>
@@ -189,9 +261,10 @@ function Retry({ onClick }: { onClick: () => void }) {
     className="min-h-11 rounded-xl px-3 text-sm text-accent hover:bg-neutral-soft">Retry</button>;
 }
 
-function ChainGroup({ group, label, collapsed, toggle, scrollRoot, active, load, children }: {
+function ChainGroup({ group, label, summary, collapsed, toggle, scrollRoot, active, load, children }: {
   group: SidebarGroupPage;
   label: string;
+  summary: string;
   collapsed: boolean;
   toggle: () => void;
   scrollRoot: HTMLElement | null;
@@ -218,21 +291,24 @@ function ChainGroup({ group, label, collapsed, toggle, scrollRoot, active, load,
   return (
     <div data-chain-group={key}>
       {label ? (
-        <button type="button" id={bodyId + '-label'} aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
-          className="flex min-h-9 w-full items-center gap-1 rounded-md px-2 text-left text-xs font-semibold text-muted hover:bg-neutral-soft">
+        <button type="button" id={bodyId + '-label'} data-debug-id={'sidebar-chain-group-toggle-' + key}
+          aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
+          className="flex min-h-11 w-full items-center gap-1 rounded-md px-1.5 text-left text-[11px] text-muted hover:bg-neutral-soft md:min-h-7">
           <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-          <span className="truncate"><VaultText value={label} fallback={key} /></span>
+          <span className="min-w-0 truncate font-medium"><VaultText value={label} fallback={key} /></span>
           <span className="shrink-0 tabular-nums">· {group.total}</span>
+          {summary ? <span data-debug-id={'sidebar-chain-group-summary-' + key} className="ml-auto shrink-0 pl-2">{summary}</span> : null}
         </button>
       ) : null}
       <div id={bodyId} hidden={collapsed}
         tabIndex={scrollable ? 0 : undefined} role={scrollable ? 'region' : undefined}
         aria-labelledby={scrollable ? bodyId + '-label' : undefined}
-        className={scrollable ? 'max-h-[14.25rem] overflow-y-auto focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent' : undefined}>
+        // On a phone the drawer scrolls as one list: no scroll area inside it.
+        className={scrollable ? 'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent md:max-h-[14.25rem] md:overflow-y-auto' : undefined}>
         {!collapsed ? (
           <>
             <ul aria-labelledby={label ? bodyId + '-label' : undefined} aria-label={label ? undefined : 'Task chains'} aria-busy={paging}
-              className={label ? 'space-y-0.5 pl-2' : 'space-y-0.5'}>{children}</ul>
+              className="space-y-px">{children}</ul>
             {paging ? <p role="status" className="flex items-center gap-1.5 px-2.5 py-2 text-xs text-muted"><Icon name="refresh" size={12} className="motion-safe:animate-spin" />Loading more chains…</p> : null}
             {pageError && nextCursor ? (
               <div role="status" className="px-2.5 py-2 text-xs text-muted">

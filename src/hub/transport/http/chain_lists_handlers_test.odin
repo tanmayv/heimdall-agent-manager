@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import sqlite "odin_test:hub/repository/sqlite"
+import events "odin_test:hub/service/events"
 
 @(test)
 test_chain_group_cursors_are_filter_and_group_scoped :: proc(t: ^testing.T) {
@@ -116,4 +117,69 @@ test_owner_actions_reject_agent_bridge_other_owner_and_mcp :: proc(t: ^testing.T
 		response := mcp_control_request(&mcp.h,mcp.token,body)
 		testing.expectf(t,strings.contains(response.body,"unknown_tool"),"%s: %s",action,response.body)
 	}
+}
+
+@(test)
+test_chain_indicators_and_sidebar_agents_routes :: proc(t: ^testing.T) {
+	context.allocator=context.temp_allocator
+	c:=xc_setup(t)
+	defer xc_close(c)
+	f:=c.wire
+	c.repos.chain_lists=sqlite.new_chain_lists_repository(&f.conn)
+	f.th.chain_lists=&c.repos.chain_lists
+	if !testing.expect(t,sqlite.exec(&f.conn,fmt.tprintf(
+		"INSERT INTO task_chains(chain_id,owner_user_id,title,status,created_at,updated_at) VALUES('chain_ind','%s','Ind','active','','');"+
+		"INSERT INTO tasks(task_id,chain_id,owner_user_id,title,publish_state,state,kind,created_at,updated_at) VALUES('t_ind','chain_ind','%s','T','published','ready','task','','');",
+		f.owner,f.owner))) { return }
+	req:=wire_cookie_request(f,"GET","/api/v1/chain-indicators","")
+	req.query="ids=chain_ind,chain_missing"
+	resp:=chain_indicators_handler(&f.th,req)
+	xc_expect(t,resp,200)
+	testing.expect(t,strings.contains(resp.body,`"chain_id":"chain_ind"`) && strings.contains(resp.body,`"ready":1`) && !strings.contains(resp.body,"chain_missing"),resp.body)
+	req.query=""
+	xc_expect(t,chain_indicators_handler(&f.th,req),400)
+	req.query="ids=bad\x01id"
+	xc_expect(t,chain_indicators_handler(&f.th,req),400)
+	many:=strings.builder_make(context.temp_allocator)
+	strings.write_string(&many,"ids=")
+	for i in 0..=domain.CHAIN_INDICATORS_MAX do fmt.sbprintf(&many,"c%d,",i)
+	req.query=strings.to_string(many)
+	xc_expect(t,chain_indicators_handler(&f.th,req),400)
+
+	// Another user sees nothing of this chain.
+	other:=wire_cookie_request(f,"GET","/api/v1/chain-indicators","")
+	other.headers=http_test_login(t,&f.auth_svc,"other_owner")
+	other.query="ids=chain_ind"
+	resp=chain_indicators_handler(&f.th,other)
+	xc_expect(t,resp,200)
+	testing.expect(t,!strings.contains(resp.body,"chain_ind"),resp.body)
+
+	agents:=wire_cookie_request(f,"GET","/api/v1/task-chains/chain_ind/sidebar-agents","")
+	xc_expect(t,chain_sidebar_agents_handler(&f.th,agents),200)
+	agents.headers=other.headers
+	xc_expect(t,chain_sidebar_agents_handler(&f.th,agents),404)
+
+	// The grouped list carries each row's indicators.
+	list:=wire_cookie_request(f,"GET","/api/v1/task-chains","")
+	list.query="group_by=none&per_group=10"
+	resp=list_task_chains_handler(&f.th,list)
+	xc_expect(t,resp,200)
+	testing.expect(t,strings.contains(resp.body,`"indicators":{"chain_id":"chain_ind"`),resp.body)
+}
+
+// "+ New" starts a conversation with no chain; the hub makes one for it and
+// must announce it, or the sidebar shows it only after a reload.
+@(test)
+test_implicit_chain_is_announced_once :: proc(t: ^testing.T) {
+	bus: events.User_Event_Bus
+	defer events.user_ws_bus_destroy(&bus)
+	inst := domain.Agent_Instance{agent_instance_id = "inst_new", owner_user_id = "alice", chain_id = "chain_new"}
+	before := bus.event_seq
+	publish_implicit_chain_created(&bus, "", inst)
+	testing.expect_value(t, bus.event_seq, before + 1)
+	publish_implicit_chain_created(&bus, "chain_new", inst)
+	testing.expect_value(t, bus.event_seq, before + 1)
+	inst.chain_id = ""
+	publish_implicit_chain_created(&bus, "", inst)
+	testing.expect_value(t, bus.event_seq, before + 1)
 }
