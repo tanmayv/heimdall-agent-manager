@@ -59,6 +59,15 @@ delivery_submit_facts :: proc(vcs: string) -> (domain.Delivery_Submit_Facts, boo
 }
 
 // delivery_task_repo returns the task's repo, if it has one.
+// delivery_task_head is the task's submitted head ("" before a submit).
+delivery_task_head :: proc(svc: ^Service, task: domain.Task) -> string {
+	repo := svc.delivery_records
+	if repo == nil || repo.task_delivery == nil do return ""
+	row, found, err := repo.task_delivery(repo.ctx, string(task.owner_user_id), string(task.task_id))
+	if !found || err.code != .None do return ""
+	return row.head_sha
+}
+
 delivery_task_repo :: proc(svc: ^Service, task: domain.Task) -> (domain.Task_Repo_Info, bool) {
 	repo := svc.delivery_records
 	if repo == nil || repo.task_repo == nil do return {}, false
@@ -82,13 +91,17 @@ delivery_repo_placement_json :: proc(info: domain.Task_Repo_Info, task_id: strin
 
 // delivery_record_merge records the outcome of the hub's own merge on the
 // task's delivery row, in the merge's unit of work.
-delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome: Merge_Outcome, head, detail: string) -> domain.Domain_Error {
+delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome: Merge_Outcome, head, detail: string, landed_via := "") -> domain.Domain_Error {
 	repo := svc.delivery_records
 	if repo == nil || repo.record_merge == nil do return {}
 	kind := "failed"
 	note := strings.concatenate({"merge failed: ", detail}, context.temp_allocator)
 	switch outcome {
-	case .Merged: kind, note = "merged", ""
+	case .Merged:
+		kind, note = "merged", ""
+		// Already in the destination before the merge ran (merged or
+		// cherry-picked by hand): no merge commit was made.
+		if landed_via == "ancestry" || landed_via == "patch" do kind = strings.concatenate({"landed_", landed_via}, context.temp_allocator)
 	case .Conflict: kind, note = "conflict", strings.concatenate({"conflict: ", detail}, context.temp_allocator)
 	case .Failed:
 	}

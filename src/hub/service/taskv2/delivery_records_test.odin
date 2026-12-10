@@ -122,7 +122,8 @@ test_repo_task_is_placed_merged_and_marked_landed :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.repo_id, repo.repo_id)
 	testing.expect_value(t, m.branch, "heimdall/task_rm")
 	effect := Merge_Effect{owner = m.owner, task_id = m.task_id, bridge_id = m.bridge_id, branch = m.branch, repo_id = m.repo_id, dest = m.dest,
-		remote_url = m.remote_url, clone_url = m.clone_url, attempt_no = m.attempt_no, completion_event_id = m.completion_event_id}
+		remote_url = m.remote_url, clone_url = m.clone_url, attempt_no = m.attempt_no, completion_event_id = m.completion_event_id, head = m.head}
+	testing.expect_value(t, m.head, head) // from the submit, not the branch
 	clear(&u.effects.merges)
 	_, _ = end_uow(&fx.svc, &u, true)
 
@@ -133,6 +134,8 @@ test_repo_task_is_placed_merged_and_marked_landed :: proc(t: ^testing.T) {
 	run_merge(&fx.svc, effect)
 	testing.expect_value(t, jsonx.extract_string(sent, "repo_id", "", true, context.temp_allocator), repo.repo_id)
 	testing.expect_value(t, jsonx.extract_string(sent, "dest", "", true, context.temp_allocator), "main")
+	// #24a: the bridge is told the exact commit the reviewer approved.
+	testing.expect_value(t, jsonx.extract_string(sent, "head", "", true, context.temp_allocator), head)
 	testing.expect_value(t, task_merge_status(&fx.svc, get_task(fx, "task_rm")).state, "merged")
 	row, found, _ := records.task_delivery(records.ctx, "u1", "task_rm")
 	if !testing.expect(t, found) do return

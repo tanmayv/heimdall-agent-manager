@@ -40,6 +40,9 @@ Merge_Effect :: struct {
 	// Repo tasks (delivery records): the bridge resolves the clone and
 	// worktree itself, merges in a temporary worktree and pushes.
 	repo_id, dest, remote_url, clone_url: string,
+	// The commit the reviewer approved (the task's submitted head): the bridge
+	// merges exactly this, even if the task branch moved or is gone.
+	head: string,
 }
 
 // effect_merge_worktree queues the merge-back for a task that just became done.
@@ -71,6 +74,7 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 			dest       = strings.clone(info.dest),
 			remote_url = strings.clone(info.remote_url),
 			clone_url  = strings.clone(info.clone_url),
+			head       = strings.clone(merge_approved_head(svc, task, evs)),
 		})
 		return
 	}
@@ -105,6 +109,7 @@ destroy_merge_effect :: proc(m: Merge_Effect) {
 	delete(m.dest)
 	delete(m.remote_url)
 	delete(m.clone_url)
+	delete(m.head)
 }
 
 Merge_Job :: struct {
@@ -142,6 +147,7 @@ flush_merges :: proc(svc: ^Service, e: ^Effects) {
 			dest       = strings.clone(m.dest),
 			remote_url = strings.clone(m.remote_url),
 			clone_url  = strings.clone(m.clone_url),
+			head       = strings.clone(m.head),
 		}
 		_ = thread.create_and_start_with_data(rawptr(job), merge_job_run, self_cleanup = true)
 	}
@@ -217,6 +223,7 @@ merge_command_json :: proc(command_id: string, m: Merge_Effect) -> string {
 		json_str(&o, "dest", m.dest)
 		json_str(&o, "remote_url", m.remote_url)
 		json_str(&o, "clone_url", m.clone_url)
+		if m.head != "" do json_str(&o, "head", m.head)
 	}
 	return json_end(&o)
 }
@@ -291,7 +298,8 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	if outcome == .Conflict && merge_conflict_worker_first(svc, task, evs) do json_bool(&p, "worker_first", true)
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
 	if rok && m.repo_id != "" {
-		rok = delivery_record_merge(svc, &u, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail).code == .None
+		rok = delivery_record_merge(svc, &u, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail,
+			jsonx.extract_string(reply, "landed_via", "", true, context.temp_allocator)).code == .None
 	}
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
@@ -559,6 +567,15 @@ workflow_merge_allowed :: proc(svc: ^Service, task: domain.Task) -> bool {
 }
 
 // Identifies the completed result, independently of later comments or audit records.
+// merge_approved_head is the commit the reviewer approved: the head recorded
+// with the attempt's submit, else (older submits) the delivery row's head. A
+// refresh can move the row's head to later, unreviewed work; the submit
+// event cannot.
+merge_approved_head :: proc(svc: ^Service, task: domain.Task, evs: []domain.Task_Event) -> string {
+	if head := requirements_submission(evs, task.attempt_no).head; head != "" do return head
+	return delivery_task_head(svc, task)
+}
+
 // merge_command_id names one try of a task attempt's merge-back. Bridges keep
 // each settled reply under this id (a duplicate frame replays it, never
 // merges twice), so a try that failed must not be retried under the same

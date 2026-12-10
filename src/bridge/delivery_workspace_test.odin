@@ -458,3 +458,99 @@ test_delivery_worktree_base_follows_the_destination :: proc(t: ^testing.T) {
 	if !testing.expect(t, again, adetail) do return
 	testing.expect_value(t, delivery_worktree_base(dw_g(&d), workdir), main_tip)
 }
+
+@(private = "file")
+dm_setup :: proc(d: ^DW, t: ^testing.T) -> (spec: Delivery_Repo_Spec, clone, workdir: string, ok: bool) {
+	if !dw_open(d, t) do return
+	spec = dw_spec()
+	clone = delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir = delivery_worktree_path(d.home, spec, "task_1")
+	_, made, detail := delivery_ensure_worktree(dw_g(d), d.home, spec, "task_1", clone, workdir)
+	return spec, clone, workdir, testing.expect(t, made, detail)
+}
+
+@(private = "file")
+dm_origin_main :: proc(d: ^DW) -> string {
+	return dw_cmd(d, d.origin, "rev-parse", "refs/heads/main")
+}
+
+// #24a: the approved commit lands even when the task branch is gone.
+@(test)
+test_delivery_merge_lands_the_approved_commit_without_its_branch :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, workdir, ok := dm_setup(&d, t)
+	if !ok do return
+	approved := dw_task_commit(&d, workdir, "q.txt", "q\n")
+	_ = dw_cmd(&d, clone, "worktree", "remove", "--force", workdir)
+	_ = dw_cmd(&d, clone, "branch", "-D", spec.branch)
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, "", approved)
+	testing.expect(t, r.ok, r.detail)
+	testing.expect_value(t, r.mode, "fast-forward")
+	testing.expect_value(t, dm_origin_main(&d), approved)
+}
+
+@(test)
+test_delivery_merge_fails_when_the_approved_commit_is_gone :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, _, ok := dm_setup(&d, t)
+	if !ok do return
+	before := dm_origin_main(&d)
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, "", strings.repeat("c", 40, context.temp_allocator))
+	testing.expect(t, !r.ok && !r.conflict)
+	testing.expect(t, strings.contains(r.detail, "approved commit ccccccc is not on this machine"), r.detail)
+	testing.expect_value(t, dm_origin_main(&d), before)
+}
+
+// #26: work already in the destination is recorded, not merged again.
+@(test)
+test_delivery_merge_reports_work_already_landed :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, workdir, ok := dm_setup(&d, t)
+	if !ok do return
+	approved := dw_task_commit(&d, workdir, "p.txt", "p\n")
+	_ = dw_cmd(&d, workdir, "push", "origin", spec.branch)
+	// Cherry-picked onto main by hand, after an unrelated commit.
+	_ = dw_cmd(&d, d.seed, "fetch", "origin", spec.branch)
+	dw_write(&d, d.seed, "other.txt", "other\n")
+	_ = dw_cmd(&d, d.seed, "add", "other.txt")
+	_ = dw_cmd(&d, d.seed, "commit", "-m", "other")
+	_ = dw_cmd(&d, d.seed, "cherry-pick", approved)
+	_ = dw_cmd(&d, d.seed, "push", "origin", "HEAD:main")
+	picked := dm_origin_main(&d)
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir, approved)
+	testing.expect(t, r.ok, r.detail)
+	testing.expect(t, r.mode == "already" && r.landed_via == "patch", fmt.tprintf("%s %s", r.mode, r.landed_via))
+	testing.expect_value(t, dm_origin_main(&d), picked) // no empty merge commit
+	// Merged by hand: ancestry, and the approved commit is the landed sha.
+	// (The landed merge tidied the task's worktree and branch away.)
+	_, again, adetail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, again, adetail) do return
+	approved2 := dw_task_commit(&d, workdir, "n.txt", "n\n")
+	_ = dw_cmd(&d, workdir, "push", "--force", "origin", spec.branch)
+	_ = dw_cmd(&d, d.seed, "fetch", "origin", spec.branch)
+	_ = dw_cmd(&d, d.seed, "merge", "--no-edit", approved2)
+	_ = dw_cmd(&d, d.seed, "push", "origin", "HEAD:main")
+	merged := dm_origin_main(&d)
+	r = delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, "", approved2)
+	testing.expect(t, r.ok && r.mode == "already" && r.landed_via == "ancestry" && r.head == approved2, fmt.tprintf("%v", r))
+	testing.expect_value(t, dm_origin_main(&d), merged)
+}
+
+// Unreviewed commits made after approval are not merged.
+@(test)
+test_delivery_merge_takes_only_the_approved_commit :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, workdir, ok := dm_setup(&d, t)
+	if !ok do return
+	approved := dw_task_commit(&d, workdir, "a.txt", "a\n")
+	later := dw_task_commit(&d, workdir, "b.txt", "b\n")
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir, approved)
+	testing.expect(t, r.ok, r.detail)
+	testing.expect_value(t, dm_origin_main(&d), approved)
+	_, reached := wd_git_call(dw_g(&d), d.origin, {"merge-base", "--is-ancestor", later, "refs/heads/main"})
+	testing.expect(t, reached != 0, "an unapproved commit reached main")
+}
