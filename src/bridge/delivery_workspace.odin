@@ -493,7 +493,12 @@ delivery_git_with :: proc(g: WD_Git, path: string, pre: []string, args: ..string
 // delivery_merge merges the task branch into the destination in a temporary
 // worktree and pushes it. Your own checkout is only ever fast-forwarded, and
 // only when it has no local changes. Conflicts leave everything as it was.
-delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string) -> Bridge_Taskv2_Merge_Result {
+// delivery_merge lands a repo task. head is the commit the reviewer approved
+// (the hub sends it): that exact commit is merged, whatever the task branch
+// points to now, so the branch may be gone. A commit already in the
+// destination (merged or cherry-picked by hand) is reported as landed without
+// a merge commit. Without head (an older hub) the task branch is merged.
+delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, clone, workdir: string, head := "") -> Bridge_Taskv2_Merge_Result {
 	r := Bridge_Taskv2_Merge_Result{files = make([dynamic]string, context.temp_allocator)}
 	ident := delivery_identity_args(g, clone)
 	if bridge_taskv2_is_checkout_root(workdir) {
@@ -502,11 +507,20 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 			_, _ = delivery_git_with(g, workdir, ident, "commit", "--quiet", "-m", fmt.tprintf("heimdall: uncommitted work left in %s", task))
 		}
 	}
-	if !delivery_branch_exists(g, clone, spec.branch) {
-		r.ok, r.mode, r.detail = true, "none", "branch not found; nothing to merge"
-		return r
+	tip := ""
+	if wd_sha(head) {
+		tip = delivery_rev(g, clone, head)
+		if tip == "" {
+			r.detail = fmt.tprintf("the approved commit %s is not on this machine (it was submitted elsewhere, or the clone was replaced): run ham-ctl delivery doctor --task-id %s", head[:7], task)
+			return r
+		}
+	} else {
+		if !delivery_branch_exists(g, clone, spec.branch) {
+			r.ok, r.mode, r.detail = true, "none", "branch not found; nothing to merge"
+			return r
+		}
+		tip = delivery_rev(g, clone, strings.concatenate({"refs/heads/", spec.branch}, context.temp_allocator))
 	}
-	tip := delivery_rev(g, clone, strings.concatenate({"refs/heads/", spec.branch}, context.temp_allocator))
 	_ = taskv2_pin_submission(g, clone, task, tip)
 	dest := spec.dest if spec.dest != "" else delivery_default_dest(g, clone)
 	if dest == "" { r.detail = "no destination branch"; return r }
@@ -515,6 +529,12 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		if fetch_detail != "" { r.detail = fetch_detail; return r }
 		if !has_origin do target = delivery_rev(g, clone, strings.concatenate({"refs/heads/", dest}, context.temp_allocator))
 		if target == "" { r.detail = strings.concatenate({"destination branch ", dest, " not found"}, context.temp_allocator); return r }
+		// Already there (merged, fast-forwarded or cherry-picked by hand):
+		// record how, and make no merge commit.
+		if sha, via := delivery_landed(g, clone, "", tip, target); via != "" {
+			r.ok, r.mode, r.head, r.landed_via = true, "already", sha, via
+			break
+		}
 		temp := fmt.tprintf("%s/tmp/merge-%s-%d", home, task, time.to_unix_nanoseconds(time.now()))
 		_ = bridge_make_directory_all(delivery_parent(temp))
 		if out, code := wd_git_call_errors(g, clone, {"worktree", "add", "--quiet", "--detach", temp, target}); code != 0 {
@@ -524,7 +544,7 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		merged := ""
 		{
 			defer { _, _ = wd_git_call(g, clone, {"worktree", "remove", "--force", temp}) }
-			out, code := delivery_git_with(g, temp, ident, "merge", "--no-edit", "-m", fmt.tprintf("Merge %s (%s)", spec.branch, task), spec.branch)
+			out, code := delivery_git_with(g, temp, ident, "merge", "--no-edit", "-m", fmt.tprintf("Merge %s (%s)", spec.branch, task), tip)
 			if code != 0 {
 				r.conflict = true
 				if u, ucode := wd_git_call(g, temp, {"diff", "--name-only", "--diff-filter=U"}); ucode == 0 {
@@ -597,7 +617,7 @@ delivery_handle_merge :: proc(text: string) -> (Bridge_Taskv2_Merge_Result, bool
 	// The worktree folder name uses the repo name, which merges do not carry;
 	// find it by branch instead.
 	workdir := delivery_checked_out_at(g, clone, spec.branch)
-	return delivery_merge(g, home, spec, task, clone, workdir), true
+	return delivery_merge(g, home, spec, task, clone, workdir, jsonx.extract_string(text, "head", "", true, context.temp_allocator)), true
 }
 
 

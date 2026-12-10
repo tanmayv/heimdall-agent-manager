@@ -459,3 +459,24 @@ test_dr_merge_without_a_commit_does_not_land :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.landed_at, i64(0))
 	testing.expect_value(t, row.note, "merge reported no commit: nothing was merged")
 }
+
+// #26: a merge that finds the work already in the destination keeps the
+// landing a refresh recorded, and records ancestry/patch otherwise.
+@(test)
+test_dr_already_landed_merge_keeps_the_landing_record :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "")
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="landed", head=DR_HEAD_A, base=DR_BASE, commits=1, landed_sha="cherrypicked", landed_via="patch"}, 10)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "landed_patch", "othertip", "", 20).code == .None)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, row.state == "landed" && row.landed_via == "patch" && row.landed_sha == "cherrypicked" && row.landed_at == 10, fmt.tprintf("%v", row))
+	// Not seen landed before: the merge records how it got there.
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_2", state="pushed", head=DR_HEAD_B, base=DR_BASE, commits=1}, 10)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "landed_ancestry", DR_HEAD_B, "", 30).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
+	testing.expect(t, row.state == "landed" && row.landed_via == "ancestry" && row.landed_sha == DR_HEAD_B && row.landed_at == 30, fmt.tprintf("%v", row))
+}

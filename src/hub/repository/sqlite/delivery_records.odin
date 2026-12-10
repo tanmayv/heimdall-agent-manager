@@ -348,6 +348,19 @@ dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string,
   worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='merge', observed_at=?, note=?, updated_at=?
 WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 		return err
+	case "landed_ancestry", "landed_patch":
+		// Already in the destination before the merge: keep an earlier landing
+		// record (from a refresh) as it is; otherwise record how it got there.
+		// A no-changes task stays no_changes.
+		via := outcome[len("landed_"):]
+		_, err := wd_exec(conn, `UPDATE task_delivery SET
+  state=CASE WHEN state='landed' OR (state='no_changes' AND base_sha<>'' AND head_sha=base_sha) THEN state ELSE 'landed' END,
+  landed_via=CASE WHEN state='landed' AND landed_via<>'' THEN landed_via WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_via ELSE ? END,
+  landed_sha=CASE WHEN state='landed' AND landed_sha<>'' THEN landed_sha WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_sha ELSE ? END,
+  landed_at=CASE WHEN state='landed' AND landed_at>0 THEN landed_at WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_at ELSE ? END,
+  worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='merge', observed_at=?, note='', updated_at=?
+WHERE task_id=? AND owner_user_id=?`, via, sha, at, at, at, task_id, owner)
+		return err
 	case "conflict", "failed":
 		_, err := wd_exec(conn, `UPDATE task_delivery SET state=CASE WHEN state='landed' THEN state ELSE 'attention' END,
   source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, at, note, at, task_id, owner)
