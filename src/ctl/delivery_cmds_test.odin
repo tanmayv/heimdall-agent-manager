@@ -75,3 +75,41 @@ test_ctl_task_create_passes_repo_and_dest :: proc(t: ^testing.T) {
 	ctl_task_create_repo_fields(&plain, {"--chain", "chain_1"})
 	testing.expect_value(t, len(plain), 0)
 }
+
+@(test)
+test_ctl_delivery_pr_requests :: proc(t: ^testing.T) {
+	list, ok := ctl_delivery_request("pr", {"--chain-id", "c1"}, "list")
+	testing.expect(t, ok && list.method == .GET && list.path[len(list.path) - 1] == "prs" && list.path[len(list.path) - 2] == "c1")
+	add, aok := ctl_delivery_request("pr", {"--chain-id", "c1", "--url", "https://github.com/a/b/pull/3", "--task-ids", "t1, t2"}, "add")
+	testing.expect(t, aok && add.method == .POST)
+	_, missing_url := ctl_delivery_request("pr", {"--chain-id", "c1"}, "add")
+	testing.expect(t, !missing_url)
+	link, lok := ctl_delivery_request("pr", {"--pr-id", "p1", "--task-id", "t1"}, "link")
+	testing.expect(t, lok && link.method == .POST && link.path[len(link.path) - 1] == "tasks")
+	unlink, uok := ctl_delivery_request("pr", {"--pr-id", "p1", "--task-id", "t1"}, "unlink")
+	testing.expect(t, uok && unlink.method == .DELETE && unlink.path[len(unlink.path) - 1] == "t1")
+	set, sok := ctl_delivery_request("pr", {"--pr-id", "p1", "--state", "merged"}, "set")
+	testing.expect(t, sok && set.method == .PATCH)
+	_, empty_set := ctl_delivery_request("pr", {"--pr-id", "p1"}, "set")
+	testing.expect(t, !empty_set)
+	_, bad_number := ctl_delivery_request("pr", {"--pr-id", "p1", "--number", "x"}, "set")
+	testing.expect(t, !bad_number)
+	remove, rok := ctl_delivery_request("pr", {"--pr-id", "p1"}, "remove")
+	testing.expect(t, rok && remove.method == .DELETE && remove.path[len(remove.path) - 1] == "p1")
+	open, ook := ctl_delivery_request("pr", {"--task-id", "t1"}, "open")
+	testing.expect(t, ook && open.method == .GET && open.path[len(open.path) - 1] == "pr-link")
+	_, unknown := ctl_delivery_request("pr", {}, "")
+	testing.expect(t, !unknown)
+}
+
+@(test)
+test_ctl_repos_update_unlink_remove :: proc(t: ^testing.T) {
+	update, ok := ctl_repos_request("update", {"--repo-id", "r1", "--default-branch", "trunk"})
+	testing.expect(t, ok && update.method == .PATCH && update.path[len(update.path) - 1] == "r1")
+	_, nothing := ctl_repos_request("update", {"--repo-id", "r1"})
+	testing.expect(t, !nothing)
+	unlink, uok := ctl_repos_request("unlink", {"--repo-id", "r1", "--project-id", "p1"})
+	testing.expect(t, uok && unlink.method == .DELETE && unlink.path[len(unlink.path) - 1] == "p1")
+	remove, rok := ctl_repos_request("remove", {"--repo-id", "r1"})
+	testing.expect(t, rok && remove.method == .DELETE)
+}

@@ -251,3 +251,67 @@ repos_unlink_project_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	}
 	return respond_success(`{"unlinked":true}`, req.request_id, auth_ctx_server_time(req))
 }
+
+// pr_link_escape percent-encodes a branch for a URL path or query. Pure.
+pr_link_escape :: proc(s: string, keep_slash: bool) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	HEX := "0123456789ABCDEF"
+	for c in transmute([]u8)s {
+		plain := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || (keep_slash && c == '/')
+		if plain { strings.write_byte(&b, c); continue }
+		strings.write_byte(&b, '%'); strings.write_byte(&b, HEX[c >> 4]); strings.write_byte(&b, HEX[c & 15])
+	}
+	return strings.to_string(b)
+}
+
+// pr_open_link is the forge page that starts a PR from head into base, for
+// GitHub and GitLab remotes; "" for others. Pure.
+pr_open_link :: proc(remote_norm, base, head: string) -> string {
+	key := pr_repo_key(remote_norm)
+	if key == "" || base == "" || head == "" do return ""
+	key = strings.trim_suffix(key, ".git")
+	slash := strings.index_byte(key, '/')
+	if slash <= 0 do return ""
+	host := key[:slash]
+	if at := strings.last_index_byte(host, '@'); at >= 0 do host = host[at + 1:]
+	if colon := strings.index_byte(host, ':'); colon >= 0 do host = host[:colon]
+	web := strings.concatenate({"https://", host, key[slash:]}, context.temp_allocator)
+	if host == "github.com" {
+		return strings.concatenate({web, "/compare/", pr_link_escape(base, true), "...", pr_link_escape(head, true), "?expand=1"}, context.temp_allocator)
+	}
+	if strings.contains(host, "gitlab") {
+		return strings.concatenate({web, "/-/merge_requests/new?merge_request%5Bsource_branch%5D=", pr_link_escape(head, false),
+			"&merge_request%5Btarget_branch%5D=", pr_link_escape(base, false)}, context.temp_allocator)
+	}
+	return ""
+}
+
+Pr_Open_Link :: struct {
+	url:    string `json:"url"`,
+	head:   string `json:"head"`,
+	base:   string `json:"base"`,
+	pushed: bool `json:"pushed"`,
+	note:   string `json:"note,omitempty"`,
+}
+
+// GET /api/v1/delivery/tasks/{id}/pr-link: where to open a PR for the task's
+// branch into its destination. Opening it is the person's step (until a forge
+// is connected); add the PR's link to the chain afterwards.
+delivery_pr_link_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Delivery_Records_Handlers)(ctx)
+	auth, ok, refusal := require_auth_any(h.auth, req)
+	if !ok do return refusal
+	if h.repo == nil do return delivery_unavailable(req)
+	task := path_part(req.path, 5)
+	info, has_repo, rerr := h.repo.task_repo(h.repo.ctx, auth.user_id, task)
+	if rerr.code != .None do return respond_error(rerr, req.request_id)
+	if !has_repo do return respond_error(delivery_invalid("the task has no repo"), req.request_id)
+	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, task)
+	if err.code != .None do return respond_error(err, req.request_id)
+	if !found || row.branch == "" do return respond_error(domain.domain_error(.Conflict, "the task has no branch yet"), req.request_id)
+	out := Pr_Open_Link{head = row.branch, base = info.dest, pushed = row.state == "pushed" || row.state == "attention" || row.state == "landed"}
+	out.url = pr_open_link(info.remote_url, info.dest, row.branch)
+	if out.url == "" do out.note = "no PR page is known for this remote: open the PR on your forge, then add its link to the chain"
+	else if !out.pushed do out.note = "the branch is not pushed yet: approval pushes it, or push it from the task's machine first"
+	return respond_success_typed(out, req.request_id, auth_ctx_server_time(req))
+}
