@@ -271,7 +271,8 @@ Tm_Bridge_Repo :: struct {
 @(private = "file")
 tm_bridge_get :: proc(ctx: rawptr, bridge_id: string) -> (domain.Bridge, bool, domain.Domain_Error) {
 	f := (^Tm_Bridge_Repo)(ctx)
-	return f.b, true, domain.Domain_Error{}
+	// Owned like a repository row: the send procs destroy what they fetch (REQ-MEM-HUB-1).
+	return domain.Bridge{bridge_id = strings.clone(f.b.bridge_id), owner_user_id = domain.User_ID(strings.clone(string(f.b.owner_user_id))), status = f.b.status}, true, domain.Domain_Error{}
 }
 
 @(private = "file")
@@ -658,7 +659,8 @@ tm_agent_get_instance :: proc(ctx: rawptr, instance_id: string) -> (domain.Agent
 	if f.instance.agent_instance_id != instance_id do return domain.Agent_Instance{}, false, domain.Domain_Error{}
 	return domain.Agent_Instance{
 		agent_instance_id = strings.clone(f.instance.agent_instance_id),
-		owner_user_id     = f.instance.owner_user_id,
+		// Owned like a repository row: the send procs destroy what they fetch (REQ-MEM-HUB-1).
+		owner_user_id     = domain.User_ID(strings.clone(string(f.instance.owner_user_id))),
 		bridge_id         = strings.clone(f.instance.bridge_id),
 		runtime_status    = strings.clone(f.instance.runtime_status),
 	}, true, domain.Domain_Error{}

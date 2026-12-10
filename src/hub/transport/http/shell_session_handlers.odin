@@ -223,6 +223,9 @@ shell_session_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_
 	sink_override := h.bridge_command_sink
 	guard := stream_auth_guard_make(h.auth, auth_ctx)
 	for {
+		// REQ-MEM-HUB-1: per-frame temp scope; see the agent pane read loop.
+		frame_temp := runtime.default_temp_allocator_temp_begin()
+		defer runtime.default_temp_allocator_temp_end(frame_temp)
 		// Same read as read_ws_text_blocking; the reason is kept only for the
 		// ws_disconnects_total label (REQ-SHELL-41 made it available for exactly this).
 		text, ok, why := bridge_ws_read_frame(&reader, 120 * time.Second)

@@ -28,7 +28,7 @@ pty_plan_lookup :: proc(ctx: rawptr, user_id: string) -> (domain.User_Entitlemen
 }
 
 pty_plan_agent_get :: proc(ctx: rawptr, id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
-	return {agent_instance_id = strings.clone(id), owner_user_id = "owner", bridge_id = strings.clone("bridge")}, true, {}
+	return {agent_instance_id = strings.clone(id), owner_user_id = domain.User_ID(strings.clone("owner")), bridge_id = strings.clone("bridge")}, true, {}
 }
 
 pty_plan_shell_get :: proc(ctx: rawptr, owner, id: string) -> (domain.Shell_Session, bool, domain.Domain_Error) {
