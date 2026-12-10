@@ -1,4 +1,3 @@
-import { DeliveryStatus } from '../workDelivery/DeliveryStatus';
 import { CompactDeliveryLine } from '../delivery/DeliveryPanels';
 import type { DeliveryRow } from '../../api/endpoints/delivery';
 import React from 'react';
@@ -163,10 +162,6 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
           : upNextContext(task, keys, tasks, names);
   const showAttempt = Boolean(lease && state !== 'in_review' && !ask);
   const statusDebugId = !ask && hold && !(lease && state !== 'in_review') && state !== 'in_review' ? `task-card-hold-${id}` : `task-card-status-${id}`;
-  // Delivery only says something once work exists: an open ticket with no work or
-  // an unknown delivery shows nothing rather than a chip that conveys nothing.
-  const delivery = task.delivery_bucket || 'no_work';
-  const showDelivery = state === 'done' || (delivery !== 'no_work' && delivery !== 'unknown');
   const stateLabel = hold ? 'Held' : TASK_STATE_LABELS[state];
   const stateTone = hold ? 'warning' : TASK_STATE_TONE[state];
   const hasExtras = Boolean(reqLine || rework || replacedKey || primary.length > 0);
@@ -219,7 +214,7 @@ export const BoardTicketCard = React.memo(function BoardTicketCard({
           </span>
         </div>
         <span className="flex shrink-0 items-center gap-1.5">
-          {deliveryRow ? <CompactDeliveryLine row={deliveryRow} /> : showDelivery && <DeliveryStatus status={delivery} />}
+          {deliveryRow ? <CompactDeliveryLine row={deliveryRow} /> : null}
           {ask ? (
             <Badge tone="warning" data-debug-id={`task-card-ask-${id}`}>{ASK_LABELS[ask]}</Badge>
           ) : (

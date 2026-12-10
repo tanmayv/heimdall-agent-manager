@@ -638,3 +638,22 @@ test_dr_repo_update_unlink_and_remove :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.dr.remove_repo(f.dr.ctx, "alice", other.repo_id).code, domain.Error_Code.None)
 	testing.expect_value(t, dr_scalar(&f, "SELECT count(*) FROM repos WHERE name='other'"), i64(0))
 }
+
+@(test)
+test_dr_chains_delivery_counts_follow_shown_state :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	_ = dr_two_pushed_tasks(t, &f)
+	_, err := f.dr.add_pr(f.dr.ctx, "alice", {chain_id="chain_a", url="https://github.com/acme/app/pull/1"}, []string{"task_1"}, 50)
+	testing.expect(t, err.code == .None, err.message)
+	counts, cerr := f.dr.chains_delivery_counts(f.dr.ctx, "alice", []string{"chain_a", "chain_z", "chain_missing"})
+	testing.expect(t, cerr.code == .None, cerr.message)
+	got := counts["chain_a"]
+	testing.expect_value(t, len(got), 2)
+	testing.expect_value(t, got[0].state, "in_pr")
+	testing.expect_value(t, got[1].state, "pushed")
+	testing.expect_value(t, len(counts["chain_z"]), 0) // Bob's chain: nothing for Alice
+	none, _ := f.dr.chains_delivery_counts(f.dr.ctx, "alice", nil)
+	testing.expect_value(t, len(none), 0)
+}

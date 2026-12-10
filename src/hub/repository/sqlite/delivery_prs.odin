@@ -356,3 +356,43 @@ dr_remove_repo :: proc(ctx: rawptr, owner, repo_id: string) -> domain.Domain_Err
 	_, derr := wd_exec(conn, "DELETE FROM repos WHERE repo_id=? AND owner_user_id=?", repo_id, owner)
 	return derr
 }
+
+// dr_chains_delivery_counts counts each chain's rows by shown state (in_pr
+// while an open or draft PR carries a not-landed row), for list views.
+dr_chains_delivery_counts :: proc(ctx: rawptr, owner: string, chain_ids: []string) -> (map[string][]domain.Delivery_State_Count, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	out := make(map[string][]domain.Delivery_State_Count, len(chain_ids), context.temp_allocator)
+	if len(chain_ids) == 0 do return out, {}
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `SELECT d.chain_id,
+  CASE WHEN d.state IN ('not_pushed','pushed','attention') AND EXISTS(SELECT 1 FROM task_prs tp
+    JOIN chain_prs p ON p.pr_id=tp.pr_id AND p.owner_user_id=tp.owner_user_id
+    WHERE tp.task_id=d.task_id AND tp.owner_user_id=d.owner_user_id AND p.state IN ('open','draft')) THEN 'in_pr' ELSE d.state END AS shown,
+  count(*) FROM task_delivery d WHERE d.owner_user_id=? AND d.chain_id IN (`)
+	args := make([dynamic]WD_Arg, 0, len(chain_ids) + 1, context.temp_allocator)
+	append(&args, owner)
+	for id, i in chain_ids {
+		if i > 0 do strings.write_byte(&b, ',')
+		strings.write_byte(&b, '?')
+		append(&args, id)
+	}
+	strings.write_string(&b, ") GROUP BY 1, 2 ORDER BY 1, 2")
+	sql := strings.clone_to_cstring(strings.to_string(b), context.temp_allocator)
+	stmt, err := wd_prepare(conn, sql, args[:])
+	if err.code != .None do return out, err
+	defer sqlite3_finalize(stmt)
+	lists := make(map[string][dynamic]domain.Delivery_State_Count, len(chain_ids), context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return out, wd_error("could not count chain delivery")
+		chain := wd_column(stmt, 0)
+		list := lists[chain] or_else make([dynamic]domain.Delivery_State_Count, context.temp_allocator)
+		append(&list, domain.Delivery_State_Count{state=wd_column(stmt,1), tasks=sqlite3_column_int64(stmt,2)})
+		lists[chain] = list
+	}
+	for chain, list in lists do out[chain] = list[:]
+	return out, {}
+}

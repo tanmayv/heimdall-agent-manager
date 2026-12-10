@@ -3,7 +3,7 @@ import { ButtonLink, IconButton, Link, StatusDot, StatusPill, Text } from '@ui';
 import { useFetchHomeTaskChainsQuery, type ChainListItem } from '../../api/endpoints/tasks';
 import { chainConversationRoute } from '../../utils/chainConversation';
 import { buildRouteHash } from '../../utils/appLocation';
-import { DeliveryCounts } from '../workDelivery/DeliveryStatus';
+import { ChainDeliveryLine } from '../delivery/ChainDelivery';
 import { VaultText } from '../vault/VaultText';
 import { activeWidgetChains, chainWidgetPage, type ChainProgress, type WidgetResource } from './widgetData';
 import { Legend, WidgetHeading, WidgetState } from './WidgetShared';
@@ -39,7 +39,7 @@ function TaskChainCard({ chain }: { chain: ChainListItem }) {
     </div>
     <div className="home-chain-meta"><Text role="body-sm" tone="muted"><VaultText value={chain.projectName} fallback="No project" /></Text>{chain.coordinatorName && <Text role="code-sm" tone="muted"><VaultText value={chain.coordinatorName} fallback="Coordinator" /></Text>}</div>
     <div className="home-chain-progress-row"><ChainProgressBar counts={counts} /><Text role="caption" tone="muted">{counts.done} of {counts.total} tickets done</Text></div>
-    <div className="mt-1"><DeliveryCounts rollup={chain.deliveryRollup} /></div>
+    <div className="mt-1"><ChainDeliveryLine chainId={chain.chainId} counts={chain.deliveryCounts} /></div>
   </article>;
 }
 export function TaskChainsWidget({ resource: supplied, onRetry }: { resource?: WidgetResource<ChainListItem[]>; onRetry?: () => void } = {}) {

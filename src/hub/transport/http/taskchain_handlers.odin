@@ -27,6 +27,7 @@ Taskchain_Handlers :: struct {
 	bridge_runtime_registry: ^project_service.Bridge_Runtime_Registry,
 	ticket_git_relay: Ticket_Git_Relay,
 	work_delivery: ^work_delivery.Service,
+	delivery_records: ^iface.Delivery_Records_Repository,
 	chain_chat_origin: string, // validated configured UI origin; empty means no absolute link
 	auth: ^auth_service.Auth_Service,
 	taskchains: ^taskchain_service.Taskchain_Service,
@@ -159,6 +160,8 @@ Task_Chain_Wire :: struct {
 
 Chain_List_Item_Wire :: struct {
 	delivery_rollup: Maybe(domain.Work_Rollup) `json:"delivery_rollup,omitempty"`,
+	// Repo-task delivery: the chain's rows counted by shown state (?delivery_rollup=1).
+	delivery_counts: []domain.Delivery_State_Count `json:"delivery_counts,omitempty"`,
 	chain_id:                      string `json:"chain_id"`,
 	title:                         string `json:"title"`,
 	status:                        string `json:"status"`,
@@ -936,6 +939,13 @@ list_task_chains_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		wires := make([]Chain_List_Item_Wire, len(items), context.temp_allocator)
 		for it, i in items {
 			wires[i] = make_chain_list_item_wire(it)
+		}
+		if query_bool(req.query,"delivery_rollup",false) && h.delivery_records != nil && h.delivery_records.chains_delivery_counts != nil {
+			ids := make([]string, len(wires), context.temp_allocator)
+			for wire, i in wires do ids[i] = wire.chain_id
+			counts, count_err := h.delivery_records.chains_delivery_counts(h.delivery_records.ctx, auth_ctx.user_id, ids)
+			if count_err.code != .None do return respond_error(count_err, req.request_id)
+			for &wire in wires do wire.delivery_counts = counts[wire.chain_id]
 		}
 		if query_bool(req.query,"delivery_rollup",false) && h.work_delivery != nil && h.work_delivery.reads != nil && h.work_delivery.reads.home_rollups != nil {
 			repo := h.work_delivery.reads

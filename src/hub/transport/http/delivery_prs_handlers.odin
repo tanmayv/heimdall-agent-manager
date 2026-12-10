@@ -103,7 +103,8 @@ delivery_pr_publish :: proc(h: ^Delivery_Records_Handlers, owner: string, change
 	for task in change.tasks {
 		events.publish_resource_changed(h.event_bus, owner, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, change.pr.chain_id))
 	}
-	events.publish_resource_changed(h.event_bus, owner, "task_chain", change.pr.chain_id, DELIVERY_CHANGED, delivery_changed_summary("", change.pr.chain_id))
+	// A PR with no tasks changes only the chain's list.
+	if len(change.tasks) == 0 do events.publish_resource_changed(h.event_bus, owner, "task_chain", change.pr.chain_id, DELIVERY_CHANGED, delivery_changed_summary("", change.pr.chain_id))
 }
 
 delivery_prs_list_handler :: proc(ctx: rawptr, req: Request) -> Response {

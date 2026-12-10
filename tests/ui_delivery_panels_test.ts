@@ -233,7 +233,7 @@ test('check lists problems first, each with its fix', async () => {
       { name: 'pushed', ok: false, detail: 'the commits exist only on this machine', fix: 'git -C /h push origin abc:refs/heads/heimdall/t1' },
     ] } });
     await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
-    await click(byDebug('ticket-delivery-check'));
+    await click(byDebug('ticket-delivery-refresh'));
     const doctor = byDebug('ticket-delivery-doctor');
     assert.ok(doctor);
     const names = [...doctor!.querySelectorAll('[data-debug-id^="ticket-delivery-check-"]')].map((el: Element) => el.getAttribute('data-debug-id'));
@@ -285,5 +285,51 @@ test('the chain popover lists every commit, task by task', async () => {
     const list = byDebug('chain-side-panel-delivery-commits');
     assert.match(list?.textContent || '', /2 commits across 2 tasks/);
     assert.match(list?.textContent || '', /Ticket t1.*First.*Second.*Ticket t2.*nothing submitted yet/s);
+  });
+});
+
+test('a task in an open PR shows its chip and can be taken out of the PR', async () => {
+  await harness(async ({ render, click, byDebug, responses, writes, panels }) => {
+    const pr = { pr_id: 'pr_1', number: 142, url: 'https://github.com/tanmayv/app/pull/142', title: 'Retry', state: 'open' };
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row({ shown_state: 'in_pr', pr }) });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    const chip = byDebug('ticket-delivery-state') as HTMLAnchorElement;
+    assert.equal(chip?.tagName, 'A');
+    assert.equal(chip.getAttribute('href'), pr.url);
+    assert.equal(chip.textContent, 'In PR #142');
+    assert.equal(byDebug('ticket-delivery-open-pr'), null);
+    await click(byDebug('ticket-delivery-remove-pr'));
+    assert.deepEqual(writes.map((w: any) => [w.method, w.path]), [['DELETE', '/api/v1/delivery/prs/pr_1/tasks/t1']]);
+  });
+});
+
+test('a pushed task offers Open a PR and Add to a PR; a failed merge offers Retry merge', async () => {
+  await harness(async ({ render, byDebug, responses, panels }) => {
+    responses.set('/api/v1/delivery/tasks/t1', { repo, row: row({ state: 'attention', shown_state: 'attention', source: 'merge', note: 'push rejected' }) });
+    await render(React.createElement(panels.TaskDeliveryPanel, { chainId: 'c1', taskId: 't1' }));
+    assert.ok(byDebug('ticket-delivery-open-pr'));
+    assert.ok(byDebug('ticket-delivery-add-pr'));
+    assert.ok(byDebug('ticket-delivery-retry-merge'));
+    assert.equal(byDebug('ticket-delivery-remove-pr'), null);
+  });
+});
+
+test('the chain delivery page groups a PR with its tasks and adds PRs by link', async () => {
+  await harness(async ({ render, click, byDebug, responses, writes, container }) => {
+    const { ChainDeliveryOverview } = await import('../src/ui/components/delivery/ChainDelivery.tsx');
+    const pr = { pr_id: 'pr_1', number: 142, url: 'https://github.com/tanmayv/app/pull/142', title: 'Retry', state: 'open' };
+    responses.set('/api/v1/delivery/chains/c1', { chain_id: 'c1', counts: [], tasks: [
+      row({ task_id: 't1', shown_state: 'in_pr', pr }), row({ task_id: 't2', state: 'landed', shown_state: 'landed' }),
+    ] });
+    responses.set('/api/v1/delivery/chains/c1/prs', [{ ...pr, chain_id: 'c1', repo_id: 'repo_a', head_branch: 'heimdall/t1', base_branch: 'main',
+      merge_sha: '', source: 'manual', tasks: [{ task_id: 't1', how: 'branch' }], created_at: 1, updated_at: 1 }]);
+    responses.set('/api/v1/repos', [{ repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: '', clone_url: '', default_branch: 'main', project_ids: [] }]);
+    await render(React.createElement(ChainDeliveryOverview, { chainId: 'c1', taskName: (id: string) => `Task ${id}`, onOpenTicket: () => {} }));
+    const lines = [...container.querySelectorAll('[data-debug-id^="taskchain-delivery-pr-"], [data-debug-id^="taskchain-delivery-task-"]')]
+      .map((el: Element) => el.getAttribute('data-debug-id'));
+    assert.deepEqual(lines, ['taskchain-delivery-pr-pr_1', 'taskchain-delivery-task-t1', 'taskchain-delivery-task-t2']);
+    assert.ok(byDebug('taskchain-prs-row-pr_1'));
+    assert.equal((byDebug('taskchain-prs-add') as HTMLButtonElement).disabled, true);
+    void click; void writes;
   });
 });

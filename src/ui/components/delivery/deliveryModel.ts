@@ -3,9 +3,10 @@
 // so tests/ui_delivery_model_test.ts can pin every rule.
 
 import type { Tone } from '../ui/types';
-import type { DeliveryRow, DeliveryState, Repo, TaskRepoInfo } from '../../api/endpoints/delivery';
+import type { ChainPr, DeliveryRow, DeliveryState, Repo, ShownState, TaskRepoInfo } from '../../api/endpoints/delivery';
 
-export const STATE_META: Record<DeliveryState, { label: string; tone: Tone }> = {
+export const STATE_META: Record<ShownState, { label: string; tone: Tone }> = {
+  in_pr: { label: 'In PR', tone: 'pending' },
   working: { label: 'Working', tone: 'neutral' },
   no_changes: { label: 'No changes', tone: 'neutral' },
   uncommitted: { label: 'Uncommitted', tone: 'warning' },
@@ -16,7 +17,39 @@ export const STATE_META: Record<DeliveryState, { label: string; tone: Tone }> = 
 };
 
 export function stateMeta(state: string | undefined): { label: string; tone: Tone } {
-  return STATE_META[(state || '') as DeliveryState] ?? { label: 'Unknown', tone: 'neutral' };
+  return STATE_META[(state || '') as ShownState] ?? { label: 'Unknown', tone: 'neutral' };
+}
+
+/** The state a row shows (older hubs send no shown_state). */
+export function shownState(row: Pick<DeliveryRow, 'state'> & { shown_state?: ShownState } | null | undefined): ShownState {
+  return (row?.shown_state || row?.state || 'working') as ShownState;
+}
+
+/** "In PR #142", "Landed via #139", else the state's label. */
+export function shownLabel(row: DeliveryRow): string {
+  const shown = shownState(row);
+  if (shown === 'in_pr' && row.pr) return row.pr.number ? `In PR #${row.pr.number}` : 'In PR';
+  if (shown === 'landed' && row.landed_via === 'pr' && row.pr?.number) return `Landed via #${row.pr.number}`;
+  return stateMeta(shown).label;
+}
+
+/** The PR's short name: "#142", or its title / "PR" when the link has no number. */
+export function prName(pr: { number: number; title?: string }): string {
+  return pr.number ? `#${pr.number}` : (pr.title || 'PR');
+}
+
+/** Open PRs first, then merged, then closed; newest first within each. */
+export function sortPrs(prs: ChainPr[]): ChainPr[] {
+  const rank = (s: string) => (s === 'open' || s === 'draft' ? 0 : s === 'merged' ? 1 : 2);
+  return [...prs].sort((a, b) => rank(a.state) - rank(b.state) || b.created_at - a.created_at);
+}
+
+export const PR_STATE_LABEL: Record<string, string> = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' };
+
+/** The PR link a pasted value names: an http(s) URL, trimmed; '' otherwise. */
+export function prLinkFrom(value: string): string {
+  const v = value.trim();
+  return /^https?:\/\/\S+$/i.test(v) ? v : '';
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -38,10 +71,19 @@ export function deliverySentence(row: DeliveryRow | null, repo: TaskRepoInfo | n
     case 'working': return 'Work in progress. Nothing submitted yet.';
     case 'no_changes': return 'Submitted with no code changes.';
     case 'uncommitted': return 'Submitted with changes that were never committed.';
-    case 'not_pushed': return `${plural(row.commits, 'commit')} only on this machine. Not pushed yet.`;
-    case 'pushed': return `Pushed to origin. Not in ${dest} yet.`;
-    case 'landed': return row.landed_sha ? `In ${dest} as ${row.landed_sha.slice(0, 7)}.` : `In ${dest}.`;
-    case 'attention': return row.note || 'Needs attention before it can land.';
+    case 'not_pushed':
+      if (row.shown_state === 'in_pr' && row.pr) return `In PR ${prName(row.pr)}, but ${plural(row.commits, 'commit')} are only on the task's machine.`;
+      return `${plural(row.commits, 'commit')} only on this machine. Not pushed yet.`;
+    case 'pushed':
+      if (row.shown_state === 'in_pr' && row.pr) return `In PR ${prName(row.pr)}${row.pr.state === 'draft' ? ' (draft)' : ''}. Lands when it merges into ${dest}.`;
+      return `Pushed to origin. Not in ${dest} yet.`;
+    case 'landed': {
+      const via = row.landed_via === 'pr' && row.pr ? ` via PR ${prName(row.pr)}` : '';
+      return row.landed_sha ? `In ${dest} as ${row.landed_sha.slice(0, 7)}${via}.` : `In ${dest}${via}.`;
+    }
+    case 'attention':
+      if (row.shown_state === 'in_pr' && row.pr) return `In PR ${prName(row.pr)}. Lands when it merges into ${dest}.`;
+      return row.note || 'Needs attention before it can land.';
   }
   return '';
 }
@@ -82,7 +124,7 @@ export function sourceLabel(source: string): string {
 
 // Order of the bar segments and the legend: worst news last, so it is never
 // hidden at the end of a long bar.
-const SEGMENT_ORDER: DeliveryState[] = ['landed', 'pushed', 'not_pushed', 'uncommitted', 'working', 'no_changes', 'attention'];
+const SEGMENT_ORDER: ShownState[] = ['landed', 'in_pr', 'pushed', 'not_pushed', 'uncommitted', 'working', 'no_changes', 'attention'];
 
 export type DeliveryGroup = {
   key: string;
@@ -90,7 +132,7 @@ export type DeliveryGroup = {
   repoName: string;
   remoteUrl: string;
   dest: string;
-  segments: Array<{ state: DeliveryState; count: number }>;
+  segments: Array<{ state: ShownState; count: number }>;
   totals: { commits: number; files: number; adds: number; dels: number };
   tasks: DeliveryRow[];
 };
@@ -115,8 +157,8 @@ export function groupChainRows(rows: DeliveryRow[], repos: Repo[] = []): Deliver
     g.totals.dels += row.dels || 0;
   }
   for (const g of groups.values()) {
-    const counts = new Map<DeliveryState, number>();
-    for (const t of g.tasks) counts.set(t.state, (counts.get(t.state) ?? 0) + 1);
+    const counts = new Map<ShownState, number>();
+    for (const t of g.tasks) counts.set(shownState(t), (counts.get(shownState(t)) ?? 0) + 1);
     g.segments = SEGMENT_ORDER.filter((s) => counts.has(s)).map((state) => ({ state, count: counts.get(state)! }));
   }
   return [...groups.values()].sort((a, b) => a.repoName.localeCompare(b.repoName) || a.dest.localeCompare(b.dest));
@@ -124,14 +166,57 @@ export function groupChainRows(rows: DeliveryRow[], repos: Repo[] = []): Deliver
 
 /** The collapsed row's summary: the worst news first, else how much landed. */
 export function chainSummary(rows: DeliveryRow[]): { text: string; tone: Tone } {
-  const count = (s: DeliveryState) => rows.filter((r) => r.state === s).length;
+  const count = (s: ShownState) => rows.filter((r) => shownState(r) === s).length;
   const attention = count('attention');
   if (attention) return { text: attention === 1 ? '1 needs attention' : `${attention} need attention`, tone: 'danger' };
   const unpushed = count('not_pushed') + count('uncommitted');
   if (unpushed) return { text: `${unpushed} not pushed`, tone: 'warning' };
   const tracked = rows.filter((r) => r.state !== 'no_changes' && r.state !== 'working').length;
   if (!tracked) return { text: rows.length ? 'Nothing submitted' : 'No repo tasks', tone: 'neutral' };
-  return { text: `${count('landed')}/${tracked} landed`, tone: count('landed') === tracked ? 'success' : 'neutral' };
+  const inPr = count('in_pr');
+  const landed = `${count('landed')}/${tracked} landed`;
+  return { text: inPr ? `${inPr} in PR · ${landed}` : landed, tone: count('landed') === tracked ? 'success' : 'neutral' };
+}
+
+/** The home widget's line: what needs a person first, then PRs waiting, then landed. '' without repo tasks. */
+export function chainDeliveryLine(rows: DeliveryRow[]): { text: string; tone: Tone } {
+  const counts = new Map<string, number>();
+  for (const r of rows) counts.set(shownState(r), (counts.get(shownState(r)) ?? 0) + 1);
+  return deliveryLineFromCounts([...counts].map(([state, tasks]) => ({ state, tasks })));
+}
+
+/** The same line from per-state counts (the chain list's delivery_counts). */
+export function deliveryLineFromCounts(counts: Array<{ state: string; tasks: number }> | undefined): { text: string; tone: Tone } {
+  const count = (s: string) => (counts ?? []).filter((c) => c.state === s).reduce((n, c) => n + c.tasks, 0);
+  const tracked = (counts ?? []).filter((c) => c.state !== 'no_changes' && c.state !== 'working').reduce((n, c) => n + c.tasks, 0);
+  if (!tracked) return { text: '', tone: 'neutral' };
+  const landed = count('landed');
+  const parts: string[] = [];
+  const attention = count('attention');
+  if (attention) parts.push(attention === 1 ? '1 needs attention' : `${attention} need attention`);
+  const inPr = count('in_pr');
+  if (inPr) parts.push(`${inPr} in PR`);
+  parts.push(landed === tracked ? `All ${landed} landed` : `${landed} of ${tracked} landed`);
+  return { text: parts.join(' · '), tone: attention ? 'danger' : landed === tracked ? 'success' : inPr ? 'pending' : 'neutral' };
+}
+
+/** Board filter: which delivery chips a row matches. */
+export type DeliveryFilterKey = 'not_landed' | 'attention' | 'in_pr' | 'landed';
+export const DELIVERY_FILTERS: Array<{ key: DeliveryFilterKey; label: string }> = [
+  { key: 'not_landed', label: 'Not landed' },
+  { key: 'attention', label: 'Needs attention' },
+  { key: 'in_pr', label: 'In a PR' },
+  { key: 'landed', label: 'Landed' },
+];
+export function rowMatchesFilter(row: DeliveryRow | undefined, key: DeliveryFilterKey): boolean {
+  if (!row) return false;
+  const s = shownState(row);
+  switch (key) {
+    case 'not_landed': return s !== 'landed' && s !== 'no_changes';
+    case 'attention': return s === 'attention';
+    case 'in_pr': return s === 'in_pr';
+    case 'landed': return s === 'landed';
+  }
 }
 
 /** Rows keyed by task, for the board's cards. */
@@ -157,4 +242,12 @@ export function diffLineKind(line: string): 'add' | 'del' | 'hunk' | 'meta' | 'c
   if (line.startsWith('+')) return 'add';
   if (line.startsWith('-')) return 'del';
   return 'context';
+}
+
+/** A hint for a typed destination branch: '' when it looks like a branch name. */
+export function deliveryRefHint(ref: string): string {
+  const r = ref.trim().replace(/^refs\/heads\//, '');
+  if (!r) return "The repo's default branch";
+  if (/\s|\.\.|[~^:?*[\\]|^[-/]|\/$|\.lock$|@\{/.test(r)) return 'Not a valid branch name';
+  return 'A branch that does not exist yet is created by the first merge';
 }

@@ -14,6 +14,8 @@ import {
   useSetTaskRepoMutation,
 } from '../../api/endpoints/delivery';
 import { ChainCommits, DeliveryDisclosure, DeliveryDoctor, DestinationField, TaskChanges } from './DeliveryDetails';
+import { useGetTaskDeliveryDoctorQuery } from '../../api/endpoints/delivery';
+import { ShownStateChip, TaskDeliveryActions } from './DeliveryActions';
 import {
   chainSummary,
   countsText,
@@ -22,6 +24,8 @@ import {
   machineLabel,
   progressSteps,
   relativeAge,
+  shownLabel,
+  shownState,
   sourceLabel,
   stateMeta,
 } from './deliveryModel';
@@ -35,7 +39,7 @@ export function DeliveryStatePill({ state, debugId }: { state: string; debugId?:
 export function CompactDeliveryLine({ row }: { row: DeliveryRow }) {
   const changed = row.commits > 0 || row.files > 0;
   return <span className="inline-flex min-w-0 items-center gap-1.5" data-debug-id={`task-card-delivery-${row.task_id}`}>
-    <DeliveryStatePill state={row.state} />
+    <ShownStateChip row={row} />
     <span className="hidden truncate text-caption text-muted md:inline">
       {countsText(row)}
       {changed ? <> · <span className="text-success">+{row.adds}</span> <span className="text-danger">−{row.dels}</span></> : null}
@@ -136,20 +140,28 @@ export function TaskDeliveryPanel({ chainId, taskId, legacy }: { chainId: string
   const machine = useMachineName();
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [doctor, setDoctor] = useState(0); // 0 closed; else a fresh check each open
+  // The refresh icon re-checks on the task's machine, then runs the delivery
+  // check; its panel opens only when the check finds a problem.
+  const [check, setCheck] = useState({ nonce: 0, dismissed: false });
   const [refresh, refreshing] = useRefreshTaskDeliveryMutation();
+  const doctor = useGetTaskDeliveryDoctorQuery({ taskId, nonce: check.nonce }, { skip: !check.nonce });
   const repo = view.data?.repo ?? null;
   const row = view.data?.row ?? null;
   if (view.isLoading) return null;
   if (view.isError && !view.data) return legacy ? <>{legacy}</> : null;
-  const header = <div className="flex items-center justify-between gap-3">
-    <Text role="heading" as="h2">Delivery</Text>
-    {repo ? <div className="flex items-center gap-1.5">
-      <Button size="sm" variant="ghost" data-debug-id="ticket-delivery-check" onClick={() => setDoctor(Date.now())}>Check</Button>
-      <IconButton icon="refresh" label="Re-check delivery now" size="sm" data-debug-id="ticket-delivery-refresh"
-        disabled={refreshing.isLoading} onClick={() => void refresh({ taskId, chainId })} />
-      <DeliveryStatePill state={row?.worktree === 'failed' ? 'attention' : row?.state || 'working'} debugId="ticket-delivery-state" />
-    </div> : null}
+  const checking = refreshing.isLoading || doctor.isFetching;
+  const runCheck = async () => {
+    await refresh({ taskId, chainId });
+    setCheck({ nonce: Date.now(), dismissed: false });
+  };
+  const showCheck = !!check.nonce && !check.dismissed && !doctor.isFetching && (doctor.isError || doctor.data?.report.ok === false);
+  const header = <div className="flex flex-wrap items-start justify-between gap-3">
+    <div className="flex min-w-0 items-center gap-2">
+      <Text role="heading" as="h2">Delivery</Text>
+      {repo ? (row ? <ShownStateChip row={row.worktree === 'failed' ? { ...row, state: 'attention', shown_state: 'attention' } : row} debugId="ticket-delivery-state" />
+        : <DeliveryStatePill state="working" debugId="ticket-delivery-state" />) : null}
+    </div>
+    {repo ? <TaskDeliveryActions chainId={chainId} taskId={taskId} row={row} refreshing={checking} onRefresh={() => void runCheck()} /> : null}
   </div>;
   if (!repo) {
     return <>
@@ -174,9 +186,8 @@ export function TaskDeliveryPanel({ chainId, taskId, legacy }: { chainId: string
     {header}
     <Text role="body">{deliverySentence(row, repo)}</Text>
     {row?.worktree === 'preparing' ? <div aria-hidden="true" className="h-1 overflow-hidden rounded-full bg-neutral-soft"><div className="h-1 w-1/3 animate-pulse rounded-full bg-info" /></div> : null}
-    {refreshing.isLoading ? <Text role="caption" tone="muted">Re-checking on the task's machine…</Text> : null}
     {refreshing.isError ? <Text role="caption" tone="danger" data-debug-id="ticket-delivery-refresh-error">{String((refreshing.error as any)?.error || 'Could not re-check')}</Text> : null}
-    {doctor ? <DeliveryDoctor taskId={taskId} nonce={doctor} onClose={() => setDoctor(0)} /> : null}
+    {showCheck ? <DeliveryDoctor data={doctor.data} error={doctor.isError ? doctor.error : undefined} onClose={() => setCheck((c) => ({ ...c, dismissed: true }))} /> : null}
     <Steps row={row} />
     {row ? <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <Stat label="Commits" value={row.commits} />
@@ -263,7 +274,7 @@ export function ChainDeliverySection({ chainId, isMobile = false, onOpenTicket, 
             <button type="button" data-debug-id={`chain-side-panel-delivery-task-${t.task_id}`} onClick={() => onOpenTicket?.(t.task_id)}
               className="flex min-h-7 w-full items-center gap-2 rounded-[var(--radius-sm)] px-1 text-left hover:bg-neutral-soft focus-visible:outline-none focus-visible:shadow-focus">
               <span className="min-w-0 flex-1 truncate text-body-sm text-primary">{taskLabel ? taskLabel(t.task_id) : <Text role="code-sm" tone="muted">{t.branch || t.task_id}</Text>}</span>
-              <DeliveryStatePill state={t.state} />
+              <DeliveryStatePill state={shownState(t)} />
             </button>
           </li>)}
         </ul>

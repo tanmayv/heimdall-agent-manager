@@ -6,6 +6,11 @@ import './helpers/vaultEndpointHarness.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  chainDeliveryLine,
+  prLinkFrom,
+  rowMatchesFilter,
+  shownLabel,
+  shownState,
   chainSummary,
   countsText,
   deliverySentence,
@@ -24,7 +29,7 @@ function row(over: Partial<DeliveryRow> = {}): DeliveryRow {
     task_id: 't1', chain_id: 'c1', project_id: '', repo_id: 'repo_a', dest_ref: 'main', bridge_id: 'brg_1', attempt: 1,
     worktree: 'ready', worktree_path: '/h/w/t1', branch: 'heimdall/t1', state: 'pushed', base_sha: '', head_sha: 'a'.repeat(40),
     commits: 3, files: 6, adds: 120, dels: 14, landed_sha: '', landed_via: '', landed_at: 0, source: 'submit',
-    observed_at: 0, note: '', updated_at: 0, ...over,
+    observed_at: 0, note: '', updated_at: 0, pr: null, shown_state: (over.state as any) || 'pushed', ...over,
   };
 }
 const repo = { repo_id: 'repo_a', name: 'tanmayv/app', vcs: 'git', remote_url: 'https://github.com/tanmayv/app', clone_url: '', dest: 'main' };
@@ -100,4 +105,56 @@ test('diff lines are classed by their prefix; SHAs shorten to seven', () => {
   assert.deepEqual(['@@ -1 +1 @@', '+++ b/a', '--- a/a', '+new', '-old', ' same', 'diff --git a/a b/a'].map(diffLineKind),
     ['hunk', 'meta', 'meta', 'add', 'del', 'context', 'meta']);
   assert.equal(shortSha('abcdef0123456789'), 'abcdef0');
+});
+
+const PR = { pr_id: 'pr_1', number: 142, url: 'https://github.com/tanmayv/app/pull/142', title: 'Retry', state: 'open' as const };
+
+test('a PR names the state: In PR #n while open, Landed via #n once merged', () => {
+  const inPr = row({ shown_state: 'in_pr', pr: PR });
+  assert.equal(shownState(inPr), 'in_pr');
+  assert.equal(shownLabel(inPr), 'In PR #142');
+  assert.match(deliverySentence(inPr, repo), /^In PR #142\. Lands when it merges into main\./);
+  const landed = row({ state: 'landed', shown_state: 'landed', landed_via: 'pr', landed_sha: 'b'.repeat(40), pr: { ...PR, state: 'merged' } });
+  assert.equal(shownLabel(landed), 'Landed via #142');
+  assert.equal(deliverySentence(landed, repo), 'In main as bbbbbbb via PR #142.');
+  // Older hubs send no shown_state: the stored state is shown.
+  assert.equal(shownState({ state: 'pushed' } as any), 'pushed');
+});
+
+test('the home line leads with attention, then PRs, then landed', () => {
+  assert.deepEqual(chainDeliveryLine([]), { text: '', tone: 'neutral' });
+  const rows = [row({ state: 'attention', shown_state: 'attention' }), row({ shown_state: 'in_pr', pr: PR }), row({ state: 'landed', shown_state: 'landed' })];
+  assert.deepEqual(chainDeliveryLine(rows), { text: '1 needs attention · 1 in PR · 1 of 3 landed', tone: 'danger' });
+  assert.deepEqual(chainDeliveryLine([row({ state: 'landed', shown_state: 'landed' })]), { text: 'All 1 landed', tone: 'success' });
+});
+
+test('board filter chips match by shown state', () => {
+  assert.equal(rowMatchesFilter(row({ shown_state: 'in_pr', pr: PR }), 'in_pr'), true);
+  assert.equal(rowMatchesFilter(row({ shown_state: 'in_pr', pr: PR }), 'not_landed'), true);
+  assert.equal(rowMatchesFilter(row({ state: 'landed', shown_state: 'landed' }), 'not_landed'), false);
+  assert.equal(rowMatchesFilter(row({ state: 'no_changes', shown_state: 'no_changes' }), 'not_landed'), false);
+  assert.equal(rowMatchesFilter(undefined, 'landed'), false);
+});
+
+test('a pasted PR link must be an http(s) URL', () => {
+  assert.equal(prLinkFrom('  https://github.com/a/b/pull/1 '), 'https://github.com/a/b/pull/1');
+  assert.equal(prLinkFrom('javascript:alert(1)'), '');
+  assert.equal(prLinkFrom('github.com/a/b/pull/1'), '');
+});
+
+test('adding a repo to a project offers its URL, your other repos, then what you typed', async () => {
+  const { repoAddOptions } = await import('../src/ui/components/delivery/ProjectRepos.tsx');
+  const mine = { repo_id: 'repo_a', name: 'acme/app', vcs: 'git', remote_url: 'https://github.com/acme/app', clone_url: 'git@github.com:acme/app.git', default_branch: 'main', project_ids: ['p_other'] };
+  const here = { ...mine, repo_id: 'repo_b', name: 'acme/here', clone_url: 'https://github.com/acme/here', project_ids: ['p1'] };
+  const opts = repoAddOptions([mine, here], 'p1', 'https://github.com/acme/site', '/srv/repo');
+  assert.deepEqual(opts.map((o) => o.value), ['new:https://github.com/acme/site', 'repo_a', 'new:/srv/repo']);
+  // The project's URL that is already a repo is not offered as new.
+  assert.deepEqual(repoAddOptions([mine, here], 'p1', 'https://github.com/acme/here', '').map((o) => o.value), ['repo_a']);
+});
+
+test('a typed destination is checked like a branch name', async () => {
+  const { deliveryRefHint } = await import('../src/ui/components/delivery/deliveryModel.ts');
+  assert.equal(deliveryRefHint(''), "The repo's default branch");
+  assert.equal(deliveryRefHint('a b'), 'Not a valid branch name');
+  assert.equal(deliveryRefHint('release/1.0'), 'A branch that does not exist yet is created by the first merge');
 });

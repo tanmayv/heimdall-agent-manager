@@ -152,14 +152,15 @@ test('Live widget: vault-safe labels and account cache reset never expose old-ow
 test('Home chain cards label delivery counts from the same snapshot without probing chains', async () => {
   await withWidget(async (h) => {
     h.state.rows = [
-      row('a', { delivery_rollup: { pending_tasks: 1, needs_integration: 1, unknown: 0, landed: 2 } }),
-      row('b', { delivery_rollup: { pending_tasks: 0, needs_integration: 0, unknown: 0, landed: 3 } }),
+      row('a', { delivery_counts: [{ state: 'attention', tasks: 1 }, { state: 'in_pr', tasks: 2 }, { state: 'landed', tasks: 1 }] }),
+      row('b', { delivery_counts: [{ state: 'landed', tasks: 3 }, { state: 'no_changes', tasks: 1 }] }),
       row('c'),
     ];
     await h.render();
     const widget = h.get('home-widget-chains');
-    assert.ok(widget.querySelector('[aria-label="1 ticket · Pending"]'));
-    assert.ok(widget.querySelector('[aria-label="0 tracked tickets · No delivery data"]'));
+    assert.equal(h.get('home-chain-delivery-a')?.textContent, '1 needs attention · 2 in PR · 1 of 4 landed');
+    assert.equal(h.get('home-chain-delivery-b')?.textContent, 'All 3 landed');
+    assert.equal(h.get('home-chain-delivery-c'), null, 'no repo tasks, no line');
     assert.equal(widget.querySelector('input[type=checkbox]'), null, 'no pending-work filter on Home');
     assert.equal(h.requests.length, 1);
   });

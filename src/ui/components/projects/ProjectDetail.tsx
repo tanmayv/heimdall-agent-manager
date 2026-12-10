@@ -27,6 +27,7 @@
  * change one. It is the one part of a project that is not a form field, because
  * each path is its own endpoint and only exists once the project does.
  */
+import { ProjectReposCard } from '../delivery/ProjectRepos';
 import React from 'react';
 import {
   ActionButton,
@@ -560,6 +561,7 @@ export function ProjectDetailBody({
       </Card>
 
       <BridgePathsCard record={record} />
+      <ProjectReposCard projectId={record.projectId} projectUrl={record.repoUrl || ''} />
     </>
   );
 
