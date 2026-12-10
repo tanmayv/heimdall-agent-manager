@@ -2,6 +2,12 @@ import UpgradePrompt from '../billing/UpgradePrompt';
 import { useEntitlements } from '../../hooks/useEntitlements';
 import { planLimitDetails, type PlanLimitDetails } from '../../utils/planLimit';
 import { isPaneRepaintStart } from '../shells/paneDeliveryQueue.ts';
+import {
+  createAgentPaneOutputBuffer,
+  drainAgentPaneOutput,
+  holdAgentPaneOutput,
+  resetAgentPaneOutputBuffer,
+} from './agentPaneOutputBuffer';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Terminal as TerminalType } from '@xterm/xterm';
 import type { FitAddon as FitAddonType } from '@xterm/addon-fit';
@@ -177,7 +183,9 @@ function PtyAgentPane({
   }, [onStreamClosed]);
 
   const hasReceivedOutputRef = useRef<boolean>(false);
-  const streamBufferRef = useRef<Array<Uint8Array | string>>([]);
+  // REQ-MEM-UI-1: holds output only until xterm mounts (byte-capped), then is drained into
+  // it; after that chunks are written straight to xterm. `hasOutput` drives the empty state.
+  const streamBufferRef = useRef(createAgentPaneOutputBuffer());
   // REQ-PTY-NET-7: replay gate. While an absolute repaint (snapshot/screen, recognised by
   // its leading erase-screen or alt-screen escape) is being written, xterm's own answers to
   // the queries inside it (DA, DSR, OSC 11 colour reports) must not be sent back to the pty
@@ -189,7 +197,7 @@ function PtyAgentPane({
     // A mounted pane may switch targets: discard the old agent's scrollback and
     // buffered output, while same-agent reconnects keep their terminal contents.
     hasReceivedOutputRef.current = false;
-    streamBufferRef.current = [];
+    resetAgentPaneOutputBuffer(streamBufferRef.current);
     pendingReplaysRef.current = 0;
     userScrolledUpRef.current = false;
     lastWrittenOutputRef.current = '';
@@ -199,7 +207,7 @@ function PtyAgentPane({
   useEffect(() => {
     if (isStarting) {
       hasReceivedOutputRef.current = false;
-      streamBufferRef.current = [];
+      resetAgentPaneOutputBuffer(streamBufferRef.current);
     }
   }, [isStarting]);
 
@@ -251,12 +259,16 @@ function PtyAgentPane({
       onStreamClosedRef.current?.(info);
     },
     onOutput: (bytes) => {
+      const term = terminalRef.current;
       if (bytes && bytes.length > 0) {
-        streamBufferRef.current.push(bytes);
+        if (term) {
+          streamBufferRef.current.hasOutput = true;
+        } else {
+          holdAgentPaneOutput(streamBufferRef.current, bytes);
+        }
         onStreamOutputRef.current?.();
       }
       hasReceivedOutputRef.current = true;
-      const term = terminalRef.current;
       if (!term) return;
       if (term.options.convertEol) {
         term.options.convertEol = false;
@@ -316,7 +328,7 @@ function PtyAgentPane({
 
     if (runCountChanged || startedAtChanged || isRestartStarting) {
       setStreamRuntimeStatus(null);
-      streamBufferRef.current = [];
+      resetAgentPaneOutputBuffer(streamBufferRef.current);
       hasReceivedOutputRef.current = false;
       if (terminalRef.current) {
         terminalRef.current.reset();
@@ -547,12 +559,12 @@ function PtyAgentPane({
     });
 
     // Initial write if output already present in streaming/legacy mode, or startup indicator
-    if (streamBufferRef.current.length > 0) {
+    if (streamBufferRef.current.chunks.length > 0) {
       hasReceivedOutputRef.current = true;
       if (term.options.convertEol) {
         term.options.convertEol = false;
       }
-      for (const chunk of streamBufferRef.current) {
+      for (const chunk of drainAgentPaneOutput(streamBufferRef.current)) {
         term.write(chunk);
       }
       const buffer = term.buffer.active;
@@ -569,7 +581,7 @@ function PtyAgentPane({
         }
       });
       lastWrittenOutputRef.current = output;
-    } else if (isStarting && !output && streamBufferRef.current.length === 0) {
+    } else if (isStarting && !output && !streamBufferRef.current.hasOutput) {
       term.write('\x1b[90mStarting agent…\x1b[0m');
     } else if (isLoading && !isStreamingActive) {
       term.write('\x1b[90mLoading terminal output…\x1b[0m');
@@ -613,7 +625,7 @@ function PtyAgentPane({
 
   // When pane is open but terminal is awaiting initial output during startup, show subtle 'Starting agent…' loading indicator
   useEffect(() => {
-    if (isStarting && isExpanded && !hasReceivedOutputRef.current && streamBufferRef.current.length === 0 && !output) {
+    if (isStarting && isExpanded && !hasReceivedOutputRef.current && !streamBufferRef.current.hasOutput && !output) {
       const term = terminalRef.current;
       if (term) {
         term.reset();
@@ -728,7 +740,7 @@ function PtyAgentPane({
               : 'min-h-[140px] h-[140px] max-h-[200px] sm:min-h-[360px] sm:h-[360px] sm:max-h-[420px]'
           }`}
         >
-          {isStarting && !hasReceivedOutputRef.current && streamBufferRef.current.length === 0 && !output && (
+          {isStarting && !hasReceivedOutputRef.current && !streamBufferRef.current.hasOutput && !output && (
             <div
               data-debug-id="agent-pane-starting-indicator"
               className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 font-sans text-xs text-muted"
@@ -752,7 +764,7 @@ function PtyAgentPane({
           aria-hidden="true"
           className="sr-only chat-scrollbar overflow-auto whitespace-pre-wrap p-3 font-mono text-xs leading-5 text-primary max-h-[200px] sm:max-h-[420px]"
         >
-          {output || (isStarting && !hasReceivedOutputRef.current && streamBufferRef.current.length === 0 ? 'Starting agent…' : isLoading ? 'Loading terminal output…' : '')}
+          {output || (isStarting && !hasReceivedOutputRef.current && !streamBufferRef.current.hasOutput ? 'Starting agent…' : isLoading ? 'Loading terminal output…' : '')}
         </pre>
       </div>
     </div>
