@@ -143,6 +143,16 @@ delivery_hint_is_the_repo :: proc(hint: string, spec: Delivery_Repo_Spec) -> boo
 	return a != "" && a == b
 }
 
+// delivery_origin_absolute is the clone's origin URL as configured, with a
+// relative path resolved against the clone ("" without an origin).
+delivery_origin_absolute :: proc(g: WD_Git, clone: string) -> string {
+	raw := delivery_origin_url(g, clone)
+	if strings.has_prefix(raw, "./") || strings.has_prefix(raw, "../") {
+		if abs, err := filepath.abs(strings.concatenate({clone, "/", raw}, context.temp_allocator), context.temp_allocator); err == nil do return abs
+	}
+	return raw
+}
+
 // delivery_resolve_clone picks the clone for spec: your linked clone, the
 // chain directory the hub suggested, else Heimdall's managed bare clone
 // (exists=false when it still has to be cloned).
@@ -467,7 +477,7 @@ delivery_ensure_with :: proc(g: WD_Git, place, task: string, report: Delivery_Re
 		return false
 	}
 	_ = report({task_id = task, state = "ready", path = workdir, branch = spec.branch, base_sha = base,
-		clone_path = clone, clone_kind = delivery_clone_kind(home, spec.repo_id, clone)})
+		clone_path = clone, clone_kind = delivery_clone_kind(home, spec.repo_id, clone), clone_origin_url = delivery_origin_absolute(g, clone)})
 	return true
 }
 

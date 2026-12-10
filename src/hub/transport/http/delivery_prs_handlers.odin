@@ -312,9 +312,12 @@ delivery_pr_link_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, task)
 	if err.code != .None do return respond_error(err, req.request_id)
 	if !found || row.branch == "" do return respond_error(domain.domain_error(.Conflict, "the task has no branch yet"), req.request_id)
-	out := Pr_Open_Link{head = row.branch, base = info.dest, pushed = row.state == "pushed" || row.state == "attention" || row.state == "landed"}
+	out := Pr_Open_Link{head = row.branch, base = info.dest, pushed = row.state == "pushed"}
 	out.url = pr_open_link(info.remote_url, info.dest, row.branch)
-	if out.url == "" do out.note = "no PR page is known for this remote: open the PR on your forge, then add its link to the chain"
-	else if !out.pushed do out.note = "the branch is not pushed yet: approval pushes it, or push it from the task's machine first"
+	switch {
+	case row.state == "landed": out.note = "the work already landed in the destination: there is nothing left for a PR"
+	case out.url == "": out.note = "no PR page is known for this remote: open the PR on your forge, then add its link to the chain"
+	case !out.pushed: out.note = "the branch may not be on origin yet: push it from the task's machine first (approval merges it instead)"
+	}
 	return respond_success_typed(out, req.request_id, auth_ctx_server_time(req))
 }

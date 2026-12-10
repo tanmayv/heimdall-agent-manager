@@ -153,6 +153,7 @@ Delivery_Worktree_Report :: struct {
 	// The clone the worktree was made from, for machine_repos (information only).
 	clone_path: string `json:"clone_path"`,
 	clone_kind: string `json:"clone_kind"`, // managed | linked
+	clone_origin_url: string `json:"clone_origin_url"`,
 }
 
 // Delivery_Refresh_Facts is what the task's machine sees now (delivery_probe
@@ -176,6 +177,7 @@ Delivery_Refresh_Facts :: struct {
 	note:          string `json:"note"`,
 	clone_path:    string `json:"clone_path"`,
 	clone_kind:    string `json:"clone_kind"`,
+	clone_origin_url: string `json:"clone_origin_url"`,
 }
 
 // Machine_Repo: a machine reported holding a clone of the repo. Information

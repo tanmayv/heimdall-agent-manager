@@ -321,7 +321,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), kind, json_end(&p))
 	if rok && m.repo_id != "" {
 		rok = delivery_record_merge(svc, &u, task, outcome, jsonx.extract_string(reply, "head", "", true, context.temp_allocator), detail,
-			jsonx.extract_string(reply, "landed_via", "", true, context.temp_allocator)).code == .None
+			jsonx.extract_string(reply, "landed_via", "", true, context.temp_allocator), m.bridge_id).code == .None
 	}
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",

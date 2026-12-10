@@ -256,11 +256,11 @@ test_dr_worktree_report_and_merge_outcomes :: proc(t: ^testing.T) {
 	testing.expect_value(t, other.code, domain.Error_Code.Not_Found)
 
 	dr_submit(t, &f, dr_facts())
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "conflict", "", "conflict: app.txt", 20).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "conflict", "", "conflict: app.txt", 20).code == .None)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.state, "attention")
 	testing.expect_value(t, row.note, "conflict: app.txt")
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", DR_HEAD_B, "", 30).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "merged", DR_HEAD_B, "", 30).code == .None)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.state, "landed")
 	testing.expect_value(t, row.landed_sha, DR_HEAD_B)
@@ -320,7 +320,7 @@ test_dr_refresh_folds_what_the_machine_sees :: proc(t: ^testing.T) {
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect(t, row.state == "not_pushed" && row.head_sha == DR_HEAD_B && row.commits_n == 3)
 	// A conflict note survives refreshes until the work lands.
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "conflict", "", "conflict: app.txt", 60).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "conflict", "", "conflict: app.txt", 60).code == .None)
 	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="pushed", head=DR_HEAD_B, commits=3}, 70)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect(t, row.state == "attention" && row.note == "conflict: app.txt")
@@ -368,7 +368,7 @@ test_dr_merge_of_a_no_changes_task_stays_no_changes :: proc(t: ^testing.T) {
 	dr_submit(t, &f, facts)
 	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.state, "no_changes")
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", DR_BASE, "", 30).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "merged", DR_BASE, "", 30).code == .None)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.state, "no_changes")
 	testing.expect_value(t, row.landed_sha, "")
@@ -438,9 +438,65 @@ test_dr_machine_repo_is_forgotten :: proc(t: ^testing.T) {
 	testing.expect(t, f.dr.forget_machine_repo(f.dr.ctx, "bob", "bridge_a", repo.repo_id).code == .None)
 	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
 	testing.expect_value(t, len(machines), 1) // another owner forgets nothing
+	// A linked folder is kept: a machine that cannot see it now does not
+	// prove it is gone (round 3, C-3). A managed clone is forgotten.
 	testing.expect(t, f.dr.forget_machine_repo(f.dr.ctx, "alice", "bridge_a", repo.repo_id).code == .None)
 	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
-	testing.expect_value(t, len(machines), 0)
+	testing.expect_value(t, len(machines), 1)
+	testing.expect(t, f.dr.record_machine_repo(f.dr.ctx, "alice", "bridge_b", repo.repo_id, "/h/repos/app.git", "managed", 3).code == .None)
+	testing.expect(t, f.dr.forget_machine_repo(f.dr.ctx, "alice", "bridge_b", repo.repo_id).code == .None)
+	machines, _ = f.dr.list_machine_repos(f.dr.ctx, "alice", repo.repo_id)
+	testing.expect_value(t, len(machines), 1)
+}
+
+@(test)
+test_dr_merge_creates_a_missing_row_and_no_commit_work_is_no_changes :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "")
+	// R3-4: merged on bridge hello with no row yet: the row is made, landed.
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "br_1", "merged", DR_HEAD_B, "", 10).code == .None)
+	row, found, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	if testing.expect(t, found) {
+		testing.expect_value(t, row.state, "landed")
+		testing.expect_value(t, row.landed_sha, DR_HEAD_B)
+		testing.expect_value(t, row.bridge_id, "br_1")
+		testing.expect_value(t, row.dest_ref, "main")
+	}
+	// C-4: a task that never submitted work, merged with no commit: no changes.
+	_, _ = f.dr.record_worktree(f.dr.ctx, "alice", "br_1", {task_id="task_2", state="failed", detail="could not fetch ui-dest from origin"}, 11)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "br_1", "merged", "", "", 12).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, row.state, "no_changes")
+	testing.expect_value(t, row.worktree, "none")
+	testing.expect_value(t, row.note, "Done with no commits: nothing to merge.")
+}
+
+@(test)
+test_dr_refresh_corrects_a_migrated_landing :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	dr_submit(t, &f, dr_facts())
+	// R3-3: the old engine's "landed" (merged only into a local branch).
+	testing.expect(t, exec(&f.conn, "UPDATE task_delivery SET state='landed', landed_via='ancestry', landed_at=5, source='migrated', head_sha='" + DR_HEAD_A + "'"))
+	_, err := f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="not_pushed", head=DR_HEAD_A, commits=1, files=1}, 20)
+	testing.expect(t, err.code == .None, err.message)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "not_pushed")
+	testing.expect_value(t, row.landed_via, "")
+	testing.expect_value(t, row.landed_at, i64(0))
+	testing.expect_value(t, row.source, "refresh")
+	// Once corrected, a landed row stays landed for the same head as before.
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="landed", head=DR_HEAD_A, landed_sha=DR_HEAD_A, landed_via="ancestry"}, 30)
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="pushed", head=DR_HEAD_A}, 40)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "landed")
 }
 
 @(test)
@@ -451,9 +507,9 @@ test_dr_merge_without_a_commit_does_not_land :: proc(t: ^testing.T) {
 	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
 	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
 	dr_submit(t, &f, dr_facts())
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "failed", "", "merge failed: push to origin failed", 20).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "failed", "", "merge failed: push to origin failed", 20).code == .None)
 	// A retry that finds no task branch reports "merged" with no head.
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "merged", "", "", 30).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "merged", "", "", 30).code == .None)
 	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect_value(t, row.state, "attention")
 	testing.expect_value(t, row.landed_sha, "")
@@ -472,12 +528,12 @@ test_dr_already_landed_merge_keeps_the_landing_record :: proc(t: ^testing.T) {
 	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
 	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "")
 	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_1", state="landed", head=DR_HEAD_A, base=DR_BASE, commits=1, landed_sha="cherrypicked", landed_via="patch"}, 10)
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "landed_patch", "othertip", "", 20).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "landed_patch", "othertip", "", 20).code == .None)
 	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
 	testing.expect(t, row.state == "landed" && row.landed_via == "patch" && row.landed_sha == "cherrypicked" && row.landed_at == 10, fmt.tprintf("%v", row))
 	// Not seen landed before: the merge records how it got there.
 	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "bridge_a", {task_id="task_2", state="pushed", head=DR_HEAD_B, base=DR_BASE, commits=1}, 10)
-	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "landed_ancestry", DR_HEAD_B, "", 30).code == .None)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "", "landed_ancestry", DR_HEAD_B, "", 30).code == .None)
 	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
 	testing.expect(t, row.state == "landed" && row.landed_via == "ancestry" && row.landed_sha == DR_HEAD_B && row.landed_at == 30, fmt.tprintf("%v", row))
 }
@@ -765,4 +821,28 @@ test_dr_adopt_folder_makes_the_chain_folder_a_repo :: proc(t: ^testing.T) {
 	testing.expect_value(t, one.repo_id, known.repo_id)
 	again, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_2", "/w/scratch", "", "", "", 7)
 	testing.expect_value(t, again, local)
+}
+
+@(test)
+test_dr_a_folder_repo_learns_its_remote :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	folder, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_1", "/w/app", "main", "", "", 5)
+	// R3-1: the machine reports the folder's origin; the repo takes it.
+	_, err := f.dr.record_worktree(f.dr.ctx, "alice", "br_1", {task_id="task_1", state="ready", path="/w/app/.heimdall/worktrees/task_1",
+		branch="heimdall/task_1", clone_path="/w/app", clone_kind="linked", clone_origin_url="/srv/git/app.git"}, 6)
+	testing.expect(t, err.code == .None, err.message)
+	info, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, info.repo_id, folder)
+	testing.expect_value(t, info.remote_url, "file:///srv/git/app.git")
+	testing.expect_value(t, info.clone_url, "/srv/git/app.git")
+	// Another folder with an origin another repo already has stays separate.
+	other, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="dup", vcs="git", remote_url_norm="ssh://github.com/acme/dup", created_at=1}, "")
+	second, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_2", "/w/dup-copy", "", "", "", 7)
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", second, "")
+	_, _ = f.dr.record_refresh(f.dr.ctx, "alice", "br_2", {task_id="task_2", state="working", clone_path="/w/dup-copy", clone_kind="linked", clone_origin_url="git@github.com:acme/dup.git"}, 8)
+	two, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, two.remote_url, "")
+	testing.expect(t, other.repo_id != second)
 }

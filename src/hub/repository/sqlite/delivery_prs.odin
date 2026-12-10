@@ -192,6 +192,19 @@ WHERE d.owner_user_id=? AND d.chain_id=? AND d.branch=?`, pr_id, at, owner, pr.c
 			return {}, lerr
 		}
 	}
+	// Facts the link did not give, from the tasks: the repo, the base (their
+	// destination) and, for a PR of one task, its branch.
+	if _, ferr := wd_exec(conn, `UPDATE chain_prs SET
+  repo_id=CASE WHEN repo_id='' THEN coalesce((SELECT d.repo_id FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
+    WHERE tp.pr_id=chain_prs.pr_id ORDER BY tp.created_at LIMIT 1), '') ELSE repo_id END,
+  base_branch=CASE WHEN base_branch='' THEN coalesce((SELECT d.dest_ref FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
+    WHERE tp.pr_id=chain_prs.pr_id AND d.dest_ref<>'' ORDER BY tp.created_at LIMIT 1), '') ELSE base_branch END,
+  head_branch=CASE WHEN head_branch='' AND (SELECT count(*) FROM task_prs tp WHERE tp.pr_id=chain_prs.pr_id)=1
+    THEN coalesce((SELECT d.branch FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
+      WHERE tp.pr_id=chain_prs.pr_id LIMIT 1), '') ELSE head_branch END
+WHERE pr_id=? AND owner_user_id=?`, pr_id, owner); ferr.code != .None {
+		return {}, ferr
+	}
 	saved, gerr := dp_get(conn, owner, pr_id)
 	if gerr.code != .None do return {}, gerr
 	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
@@ -451,7 +464,8 @@ WHERE ch.chain_id=? AND ch.owner_user_id=? AND ch.work_project_id<>''
   AND EXISTS(SELECT 1 FROM projects p WHERE p.project_id=ch.work_project_id AND p.owner_user_id=ch.owner_user_id)`, repo_id, at, chain_id, owner); perr.code != .None {
 		return "", perr
 	}
-	_, terr := wd_exec(conn, "UPDATE tasks SET repo_id=?, dest_ref=? WHERE chain_id=? AND owner_user_id=? AND repo_id=''",
+	// Finished tasks keep no repo: their work ran before the folder was there.
+	_, terr := wd_exec(conn, "UPDATE tasks SET repo_id=?, dest_ref=? WHERE chain_id=? AND owner_user_id=? AND repo_id='' AND state NOT IN ('done','cancelled')",
 		repo_id, delivery_folder_dest(destination_ref), chain_id, owner)
 	return repo_id, terr
 }

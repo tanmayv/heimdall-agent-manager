@@ -111,7 +111,8 @@ export function ChainDeliveryOverview({ chainId, taskName, onOpenTicket }: {
   const observed = Math.max(checkedAt, ...tasks.map((t) => t.observed_at || 0));
   const refreshAll = async () => {
     setBusy(true);
-    const todo = tasks.filter((t) => t.state !== 'landed' && t.state !== 'no_changes');
+    // Landed rows carried over from the old tracker are re-checked too.
+    const todo = tasks.filter((t) => (t.state !== 'landed' || t.source === 'migrated') && t.state !== 'no_changes');
     for (let i = 0; i < todo.length; i += 4) {
       await Promise.all(todo.slice(i, i + 4).map((t) => refresh({ taskId: t.task_id, chainId })));
     }
@@ -236,7 +237,7 @@ function PrRow({ chainId, pr, taskName, rows }: { chainId: string; pr: ChainPr; 
       <PrChip pr={pr} />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="truncate text-body-sm text-primary">{pr.title || pr.url}</span>
-        {pr.head_branch ? <Text role="code-sm" tone="muted" className="truncate">{pr.head_branch} → {pr.base_branch || 'base'}</Text> : null}
+        {pr.head_branch ? <Text role="code-sm" tone="muted" className="truncate">{pr.base_branch ? `${pr.head_branch} → ${pr.base_branch}` : pr.head_branch}</Text> : null}
       </span>
       <Menu label={`State of PR ${prName(pr)}`} align="end"
         trigger={<Button size="sm" variant="ghost" data-debug-id={`taskchain-prs-state-${pr.pr_id}`} trailing={<Icon name="chevron-down" size={12} />}>{PR_STATE_LABEL[pr.state]}</Button>}>

@@ -60,7 +60,7 @@ function AddToPrPanel({ chainId, taskId, currentPrId, onDone }: { chainId: strin
   const [error, setError] = useState('');
   const options = sortPrs(prs.data ?? []).filter((p) => p.pr_id !== currentPrId && p.state !== 'closed' && p.state !== 'merged')
     .map((p) => ({ value: p.pr_id, title: `${prName(p)} ${p.title}`.trim(), tag: PR_STATE_LABEL[p.state],
-      subtitle: [p.head_branch && `${p.head_branch} → ${p.base_branch || 'base'}`, `${p.tasks.length} ${p.tasks.length === 1 ? 'task' : 'tasks'}`].filter(Boolean).join(' · '),
+      subtitle: [p.head_branch && (p.base_branch ? `${p.head_branch} → ${p.base_branch}` : p.head_branch), `${p.tasks.length} ${p.tasks.length === 1 ? 'task' : 'tasks'}`].filter(Boolean).join(' · '),
       keywords: `${p.url} ${p.number}` }));
   const pasted = prLinkFrom(link);
   const busy = linking.isLoading || adding.isLoading;

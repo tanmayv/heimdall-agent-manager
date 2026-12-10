@@ -594,3 +594,20 @@ test_delivery_folder_chain_keeps_its_folder_and_worktree :: proc(t: ^testing.T) 
 	testing.expect(t, r.ok, r.detail)
 	testing.expect_value(t, dw_cmd(&d, folder, "rev-parse", "main"), head)
 }
+
+// R3-2 / R3-1: a machine query names the folder (clone_hint), so refresh
+// finds a folder repo without a link, and reports the folder's origin.
+@(test)
+test_delivery_refresh_uses_the_hint_and_reports_the_origin :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	q := Delivery_Query{op = "refresh", repo_id = "repo_fold1", name = "seed", clone_url = d.seed, dest = "main", branch = "heimdall/task_9", task_id = "task_9"}
+	_, refused := delivery_probe_refresh(dw_g(&d), d.home, q)
+	testing.expect_value(t, refused, "the repo is not cloned on this machine yet")
+	q.clone_hint = d.seed
+	data, err := delivery_probe_refresh(dw_g(&d), d.home, q)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, jsonx.extract_string(data, "clone_path", "", true, context.temp_allocator), d.seed)
+	testing.expect_value(t, jsonx.extract_string(data, "clone_origin_url", "", true, context.temp_allocator), DW_URL)
+}

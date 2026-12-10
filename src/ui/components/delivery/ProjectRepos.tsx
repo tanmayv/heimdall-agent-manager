@@ -60,7 +60,7 @@ export function ProjectReposCard({ projectId, projectUrl }: { projectId: string;
   };
   return <ResourceSectionCard title="Repos" subtitle="Where this project's tasks commit and land. A task picks one of these, or the chain's."
     dataDebugId="project-view-repos-card">
-    <div className="flex flex-col gap-3">
+    <div className="flex min-w-0 flex-col gap-3 overflow-hidden">
       <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <Combobox value="" onChange={(v) => void add(v)} options={options} size="sm" placeholder="Add a repo"
           searchPlaceholder="Pick one of yours, or type below" emptyLabel="Type a URL or path below" debugId="project-view-repos-add"
@@ -79,6 +79,7 @@ export function ProjectReposCard({ projectId, projectUrl }: { projectId: string;
 function RepoRow({ repo, projectId }: { repo: Repo; projectId: string }) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [name, setName] = useState(repo.name);
   const [branch, setBranch] = useState(repo.default_branch);
   const [url, setUrl] = useState(repo.clone_url || repo.remote_url);
@@ -113,9 +114,15 @@ function RepoRow({ repo, projectId }: { repo: Repo; projectId: string }) {
         <Menu.Item onClick={() => setEditing(true)}>Edit</Menu.Item>
         <Menu.Item onClick={() => void navigator.clipboard?.writeText(repo.repo_id)}>Copy repo ID</Menu.Item>
         <Menu.Item description="Other projects keep it" onClick={() => void run(unlink({ repoId: repo.repo_id, projectId }))}>Remove from this project</Menu.Item>
-        <Menu.Item danger description="Only when no task uses it" onClick={() => void run(remove({ repoId: repo.repo_id }))}>Delete repo</Menu.Item>
+        <Menu.Item danger description="Only when no task uses it" onClick={() => setConfirmDelete(true)}>Delete repo…</Menu.Item>
       </Menu>
     </div>
+    {confirmDelete ? <div className="flex flex-wrap items-center justify-end gap-2 rounded-[var(--radius-md)] bg-danger-soft px-2.5 py-2" data-debug-id={`project-view-repo-delete-confirm-${repo.repo_id}`}>
+      <Text role="caption" className="mr-auto">Delete {repo.name}? Every project loses it. This cannot be undone.</Text>
+      <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>Keep</Button>
+      <Button size="sm" variant="danger" data-debug-id={`project-view-repo-delete-${repo.repo_id}`}
+        onClick={() => { setConfirmDelete(false); void run(remove({ repoId: repo.repo_id })); }}>Delete</Button>
+    </div> : null}
     {editing ? <div className="grid gap-2 sm:grid-cols-3">
       <Input value={name} onChange={setName} size="sm" width="full" aria-label="Repo name" data-debug-id={`project-view-repo-name-${repo.repo_id}`} />
       <Input value={branch} onChange={setBranch} size="sm" width="full" placeholder="Default branch" aria-label="Default branch" data-debug-id={`project-view-repo-branch-${repo.repo_id}`} />
@@ -161,7 +168,7 @@ function RepoMachines({ repo }: { repo: Repo }) {
         data-debug-id={`project-view-repo-clone-folder-${repo.repo_id}`} />
     </div>
     <div className="flex min-w-0 items-center gap-1.5">
-      <Text role="code-sm" className="min-w-0 flex-1 break-all">{command}</Text>
+      <Text role="code-sm" className="min-w-0 flex-1 break-all [overflow-wrap:anywhere]">{command}</Text>
       <IconButton icon={copied ? 'check' : 'copy'} label="Copy the command" size="sm" onClick={() => void copy()} />
     </div>
     <Text role="caption" tone="muted">Run it on {machine ? name(machine) : 'that machine'}: its tasks then use your clone (its origin must match this repo).</Text>

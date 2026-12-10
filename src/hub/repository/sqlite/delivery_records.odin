@@ -3,6 +3,7 @@ package sqlite
 import "core:slice"
 import "core:strings"
 import domain "odin_test:hub/domain"
+import libvcs "odin_test:lib/vcs"
 import iface "odin_test:hub/repository/iface"
 
 // Delivery records: repos, a task's repo and destination, and the one
@@ -325,10 +326,11 @@ ON CONFLICT(task_id) DO UPDATE SET bridge_id=excluded.bridge_id, worktree=exclud
   note=excluded.note, updated_at=excluded.updated_at
 WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	_, uerr := wd_exec(conn, upsert, info.repo_id, info.dest, bridge_id, r.state, r.path, strings.trim_prefix(r.branch, "refs/heads/"),
-		r.base_sha, bridge_id, at, r.detail, at, r.task_id, owner)
+		r.base_sha, "worktree", at, r.detail, at, r.task_id, owner)
 	if uerr.code != .None do return "", uerr
 	if r.state == "ready" && r.clone_path != "" {
 		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, r.clone_path, r.clone_kind, at); merr.code != .None do return "", merr
+		if lerr := dr_learn_remote(conn, owner, info.repo_id, r.clone_origin_url, at); lerr.code != .None do return "", lerr
 	}
 	chain := ""
 	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{r.task_id, owner}); cerr.code == .None {
@@ -338,14 +340,34 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	return chain, {}
 }
 
-dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error {
+dr_record_merge :: proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
+	// A task that never reported a worktree or submitted on this hub (merged
+	// on bridge hello after an upgrade) has no row yet: make it, so the merge
+	// is recorded and the task is counted.
+	if _, err := wd_exec(conn, `INSERT OR IGNORE INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref, bridge_id,
+  state, branch, source, observed_at, updated_at)
+SELECT t.task_id, t.owner_user_id, t.chain_id, coalesce(ch.work_project_id,''), t.repo_id,
+  CASE WHEN t.dest_ref<>'' THEN t.dest_ref ELSE coalesce(r.default_branch,'') END, ?, 'working', 'heimdall/' || t.task_id, 'merge', ?, ?
+FROM tasks t JOIN task_chains ch ON ch.chain_id=t.chain_id AND ch.owner_user_id=t.owner_user_id
+LEFT JOIN repos r ON r.repo_id=t.repo_id AND r.owner_user_id=t.owner_user_id
+WHERE t.task_id=? AND t.owner_user_id=? AND t.repo_id<>''`, bridge_id, at, at, task_id, owner); err.code != .None {
+		return err
+	}
+	if bridge_id != "" {
+		if _, err := wd_exec(conn, "UPDATE task_delivery SET bridge_id=? WHERE task_id=? AND owner_user_id=? AND bridge_id=''", bridge_id, task_id, owner); err.code != .None do return err
+	}
 	switch outcome {
 	case "merged":
 		// A merge that names no commit (the bridge found no task branch to
-		// merge) proves nothing landed: keep the row's state and say why.
+		// merge) proves nothing landed. A task that never submitted work is
+		// done with no changes; otherwise keep the row's state and say why.
 		if sha == "" {
-			_, err := wd_exec(conn, `UPDATE task_delivery SET source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`,
+			_, err := wd_exec(conn, `UPDATE task_delivery SET source='merge', observed_at=?,
+  state=CASE WHEN state='working' THEN 'no_changes' ELSE state END,
+  worktree=CASE WHEN state='working' AND worktree IN ('failed','preparing') THEN 'none' ELSE worktree END,
+  note=CASE WHEN state='working' THEN 'Done with no commits: nothing to merge.' ELSE ? END, updated_at=?
+WHERE task_id=? AND owner_user_id=?`,
 				at, note if note != "" else "merge reported no commit: nothing was merged", at, task_id, owner)
 			return err
 		}
@@ -406,15 +428,18 @@ WHERE t.task_id=? AND t.owner_user_id=?
 ON CONFLICT(task_id) DO UPDATE SET
   state=CASE
     WHEN excluded.state='landed' THEN 'landed'
-    WHEN task_delivery.state='landed' AND (excluded.head_sha='' OR excluded.head_sha=task_delivery.head_sha) THEN 'landed'
-    WHEN task_delivery.state='attention' THEN 'attention'
+    WHEN task_delivery.state='landed' AND task_delivery.source<>'migrated' AND (excluded.head_sha='' OR excluded.head_sha=task_delivery.head_sha) THEN 'landed'
+    WHEN task_delivery.state='attention' AND task_delivery.source<>'migrated' THEN 'attention'
     ELSE excluded.state END,
-  note=CASE WHEN task_delivery.state='attention' AND excluded.state<>'landed' THEN task_delivery.note ELSE excluded.note END,
-  landed_sha=CASE WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_sha<>'' THEN task_delivery.landed_sha
+  note=CASE WHEN task_delivery.state='attention' AND task_delivery.source<>'migrated' AND excluded.state<>'landed' THEN task_delivery.note ELSE excluded.note END,
+  landed_sha=CASE WHEN task_delivery.source='migrated' AND excluded.state<>'landed' THEN ''
+                  WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_sha<>'' AND task_delivery.source<>'migrated' THEN task_delivery.landed_sha
                   WHEN excluded.state='landed' THEN excluded.landed_sha ELSE task_delivery.landed_sha END,
-  landed_via=CASE WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_via<>'' THEN task_delivery.landed_via
+  landed_via=CASE WHEN task_delivery.source='migrated' AND excluded.state<>'landed' THEN ''
+                  WHEN excluded.state='landed' AND task_delivery.state='landed' AND task_delivery.landed_via<>'' AND task_delivery.source<>'migrated' THEN task_delivery.landed_via
                   WHEN excluded.state='landed' THEN excluded.landed_via ELSE task_delivery.landed_via END,
-  landed_at=CASE WHEN excluded.state='landed' AND task_delivery.landed_at>0 THEN task_delivery.landed_at
+  landed_at=CASE WHEN task_delivery.source='migrated' AND excluded.state<>'landed' THEN 0
+                 WHEN excluded.state='landed' AND task_delivery.landed_at>0 AND task_delivery.source<>'migrated' THEN task_delivery.landed_at
                  WHEN excluded.state='landed' THEN excluded.landed_at ELSE task_delivery.landed_at END,
   head_sha=CASE WHEN excluded.head_sha<>'' THEN excluded.head_sha ELSE task_delivery.head_sha END,
   base_sha=CASE WHEN excluded.base_sha<>'' THEN excluded.base_sha ELSE task_delivery.base_sha END,
@@ -434,6 +459,7 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	if uerr.code != .None do return "", uerr
 	if f.clone_path != "" {
 		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, f.clone_path, f.clone_kind, at); merr.code != .None do return "", merr
+		if lerr := dr_learn_remote(conn, owner, info.repo_id, f.clone_origin_url, at); lerr.code != .None do return "", lerr
 	}
 	chain := ""
 	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{f.task_id, owner}); cerr.code == .None {
@@ -441,6 +467,20 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 		sqlite3_finalize(stmt)
 	}
 	return chain, {}
+}
+
+// dr_learn_remote gives a repo known only as a folder (no remote) the remote
+// its clone reports, unless another repo of the owner already has it (then
+// the two stay separate; the folder still works). R3-1.
+dr_learn_remote :: proc(conn: ^Conn, owner, repo_id, origin_url: string, at: i64) -> domain.Domain_Error {
+	if origin_url == "" do return {}
+	norm := libvcs.normalize_repo_url(origin_url)
+	if norm == "" do return {}
+	_, err := wd_exec(conn, `UPDATE repos SET remote_url_norm=?, clone_url=?, updated_at=?
+WHERE repo_id=? AND owner_user_id=? AND remote_url_norm=''
+  AND NOT EXISTS(SELECT 1 FROM repos x WHERE x.owner_user_id=repos.owner_user_id AND x.remote_url_norm=? AND x.repo_id<>repos.repo_id)`,
+		norm, strings.trim_space(origin_url), at, repo_id, owner, norm)
+	return err
 }
 
 @(private="file")
@@ -481,6 +521,8 @@ dr_forget_machine_repo :: proc(ctx: rawptr, owner, bridge_id, repo_id: string) -
 	conn := (^Conn)(ctx)
 	guard := tx_repository_enter(.Write)
 	defer tx_repository_leave(guard)
-	_, err := wd_exec(conn, "DELETE FROM machine_repos WHERE owner_user_id=? AND bridge_id=? AND repo_id=?", owner, bridge_id, repo_id)
+	// A linked folder (yours, or a chain folder) stays until it is unlinked:
+	// a machine that cannot see it now does not prove it is gone.
+	_, err := wd_exec(conn, "DELETE FROM machine_repos WHERE owner_user_id=? AND bridge_id=? AND repo_id=? AND kind<>'linked'", owner, bridge_id, repo_id)
 	return err
 }

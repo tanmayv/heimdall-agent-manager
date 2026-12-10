@@ -92,7 +92,7 @@ delivery_repo_placement_json :: proc(info: domain.Task_Repo_Info, task_id: strin
 
 // delivery_record_merge records the outcome of the hub's own merge on the
 // task's delivery row, in the merge's unit of work.
-delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome: Merge_Outcome, head, detail: string, landed_via := "") -> domain.Domain_Error {
+delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome: Merge_Outcome, head, detail: string, landed_via := "", bridge_id := "") -> domain.Domain_Error {
 	repo := svc.delivery_records
 	if repo == nil || repo.record_merge == nil do return {}
 	kind := "failed"
@@ -107,7 +107,7 @@ delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome
 	case .Failed:
 	}
 	if len(note) > 500 do note = note[:500]
-	if err := repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), kind, head, note, now_ms(svc.clock)); err.code != .None do return err
+	if err := repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), bridge_id, kind, head, note, now_ms(svc.clock)); err.code != .None do return err
 	effect_publish_delivery(u, task)
 	return {}
 }

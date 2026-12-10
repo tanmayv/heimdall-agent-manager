@@ -27,6 +27,9 @@ import ws "odin_test:lib/ws"
 
 Delivery_Query :: struct {
 	command_id, op, repo_id, name, remote_url, clone_url, dest, branch, task_id, head, base, path: string,
+	// The folder the hub last saw this repo in on this machine (a chain
+	// folder or your clone): used when no link names the repo.
+	clone_hint: string,
 	limit: int,
 }
 
@@ -123,7 +126,7 @@ delivery_cache_trim :: proc(dir: string, limit, trim: int) {
 
 delivery_query_clone :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (string, string) {
 	if !delivery_id_ok(q.repo_id) do return "", "invalid repo id"
-	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), "")
+	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), q.clone_hint)
 	if !exists do return "", "the repo is not cloned on this machine yet"
 	return clone, ""
 }
@@ -388,7 +391,7 @@ delivery_parse_ls_remote :: proc(out: string) -> []Delivery_Branch {
 // origin after a fetch, newest first; with no clone yet, ls-remote.
 delivery_probe_branches :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (string, string) {
 	if !delivery_id_ok(q.repo_id) do return "", "invalid repo id"
-	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), "")
+	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), q.clone_hint)
 	if !exists {
 		url := q.clone_url if q.clone_url != "" else q.remote_url
 		if url == "" do return "", "the repo has no remote and is not on this machine"
@@ -445,6 +448,9 @@ Delivery_Refresh :: struct {
 	note: string `json:"note"`,
 	clone_path: string `json:"clone_path"`,
 	clone_kind: string `json:"clone_kind"`, // managed | linked
+	// The clone's origin (as configured, a relative path made absolute), so
+	// the hub can learn the remote of a repo it only knows as a folder.
+	clone_origin_url: string `json:"clone_origin_url"`,
 }
 
 // delivery_refresh_state orders what was observed into one state. Pure.
@@ -487,9 +493,10 @@ delivery_landed :: proc(g: WD_Git, clone, base, head, tip: string) -> (sha, via:
 delivery_probe_refresh :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (string, string) {
 	if !delivery_id_ok(q.repo_id) || !delivery_id_ok(q.task_id) do return "", "invalid repo or task id"
 	r := Delivery_Refresh{task_id = q.task_id, worktree = "none"}
-	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), "")
+	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), q.clone_hint)
 	if !exists do return "", "the repo is not cloned on this machine yet"
 	r.clone_path, r.clone_kind = clone, delivery_clone_kind(home, q.repo_id, clone)
+	r.clone_origin_url = delivery_origin_absolute(g, clone)
 	if delivery_has_origin(g, clone) {
 		out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_NETWORK_TIMEOUT)
 		if code != 0 do r.note = strings.concatenate({"could not reach origin, using the last fetch: ", strings.trim_space(out)}, context.temp_allocator)
@@ -559,7 +566,7 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	add :: proc(list: ^[dynamic]Delivery_Check, name: string, ok: bool, detail, fix: string) {
 		append(list, Delivery_Check{name = name, ok = ok, detail = detail, fix = "" if ok else fix})
 	}
-	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), "")
+	clone, exists := delivery_resolve_clone(g, home, delivery_query_spec(q), q.clone_hint)
 	link_fix := fmt.tprintf("ham-ctl repo link %s <your clone>, or start the task here to clone it", q.repo_id)
 	add(&checks, "clone", exists, clone if exists else "no clone of this repo on this machine", link_fix)
 	if !exists do return delivery_json(Delivery_Doctor{checks = checks[:]}), ""

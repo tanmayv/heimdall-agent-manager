@@ -31,6 +31,10 @@ import jsonx "odin_test:lib/jsonx"
 Delivery_Query_Args :: struct {
 	op, path: string,
 	task_id: string,
+	owner: string,
+	// Where that machine holds the repo (machine_repos), so the machine looks
+	// in the folder the work ran in, not only its links and managed clone.
+	clone_hint: string,
 	repo: domain.Task_Repo_Info,
 	row: Maybe(domain.Task_Delivery),
 }
@@ -77,6 +81,7 @@ delivery_query_command_json :: proc(command_id: string, a: Delivery_Query_Args) 
 	field(&b, "head", head)
 	field(&b, "base", base)
 	field(&b, "path", a.path)
+	if a.clone_hint != "" do field(&b, "clone_hint", a.clone_hint)
 	strings.write_byte(&b, '}')
 	return strings.to_string(b)
 }
@@ -121,7 +126,7 @@ delivery_pick_bridge :: proc(h: ^Delivery_Records_Handlers, auth: contracts.Auth
 }
 
 delivery_task_args :: proc(h: ^Delivery_Records_Handlers, owner, task, op: string) -> (Delivery_Query_Args, domain.Domain_Error) {
-	a := Delivery_Query_Args{op = op, task_id = task}
+	a := Delivery_Query_Args{op = op, task_id = task, owner = owner}
 	info, has_repo, err := h.repo.task_repo(h.repo.ctx, owner, task)
 	if err.code != .None do return a, err
 	if !has_repo do return a, domain.domain_error(.Not_Found, "the task has no repo")
@@ -139,6 +144,12 @@ DELIVERY_NOT_CLONED :: "the repo is not cloned on this machine yet"
 delivery_send_query :: proc(h: ^Delivery_Records_Handlers, bridge_id: string, a: Delivery_Query_Args, timeout_ms := 0) -> (string, domain.Domain_Error) {
 	seq := sync.atomic_add(&delivery_query_seq, 1)
 	command_id := fmt.tprintf("cmd_dq_%d_%d", time.to_unix_nanoseconds(time.now()), seq)
+	a := a
+	if a.clone_hint == "" && a.owner != "" && h.repo != nil && h.repo.list_machine_repos != nil {
+		if rows, merr := h.repo.list_machine_repos(h.repo.ctx, a.owner, a.repo.repo_id); merr.code == .None {
+			for r in rows do if r.bridge_id == bridge_id && r.path != "" { a.clone_hint = r.path; break }
+		}
+	}
 	body := delivery_query_command_json(command_id, a)
 	reply, ok, err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry,
 		project_service.Runtime_Command{bridge_id = bridge_id, command_id = command_id, body_json = body}, timeout_ms if timeout_ms > 0 else delivery_query_timeout_ms(a.op))
