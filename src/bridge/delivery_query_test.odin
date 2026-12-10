@@ -145,6 +145,13 @@ test_delivery_refresh_sees_pushes_and_outside_landings :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.state, "landed")
 		testing.expect_value(t, r.landed_via, "patch")
 	}
+	// Without a task dest the clone's default branch is measured instead.
+	nodest := q
+	nodest.dest = ""
+	if dq_run(t, &d, "delivery_probe", "refresh", nodest, &r) {
+		testing.expect_value(t, r.state, "landed")
+		testing.expect_value(t, r.landed_via, "patch")
+	}
 
 	// The worktree is deleted; the submitted head is still found, and a real
 	// merge of it lands by ancestry.
