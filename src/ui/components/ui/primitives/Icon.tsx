@@ -98,6 +98,11 @@ export type IconName =
   | 'bot'
   | 'save'
   | 'git-branch'
+  | 'git-merge'
+  | 'git-pull-request'
+  | 'git-commit'
+  | 'unlink'
+  | 'external'
   | 'layers'
   | 'activity'
   | 'pin'
@@ -409,6 +414,11 @@ const PATHS: Record<IconName, ReactElement> = {
     </g>
   ),
   // Source-control glyph (two branch nodes joined to a trunk) for the VCS tab.
+  'git-merge': <path d="M6 3a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM18 15a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM6 9v12M6 9a9 9 0 0 0 9 9" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />,
+  'git-pull-request': <path d="M6 3a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM6 9v12M13 6h3a2 2 0 0 1 2 2v3M18 15v6M21 18h-6" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />,
+  'git-commit': <path d="M12 9a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM3 12h6M15 12h6" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />,
+  unlink: <path d="m18.8 12.3 1.7-1.7a5 5 0 0 0-7.1-7.1l-1.7 1.7M5.2 11.7l-1.7 1.7a5 5 0 0 0 7.1 7.1l1.7-1.7M8 2v3M2 8h3M16 22v-3M22 16h-3" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />,
+  external: <path d="M7 17 17 7M8 7h9v9" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />,
   'git-branch': (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
       <line x1="6" y1="3" x2="6" y2="15" />

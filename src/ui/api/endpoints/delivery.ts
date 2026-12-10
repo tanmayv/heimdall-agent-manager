@@ -12,6 +12,13 @@
 //   GET  /api/v1/delivery/chains/{id}/commits
 //   GET  /api/v1/repos/{id}/machines
 //
+// Pull requests in a chain, and repo edits:
+//   GET/POST /api/v1/delivery/chains/{id}/prs ; PATCH/DELETE /api/v1/delivery/prs/{id}
+//   POST /api/v1/delivery/prs/{id}/tasks ; DELETE /api/v1/delivery/prs/{id}/tasks/{task}
+//   GET  /api/v1/delivery/tasks/{id}/pr-link   where to open a PR for the task's branch
+//   POST /api/v1/repos ; PATCH/DELETE /api/v1/repos/{id}
+//   POST /api/v1/repos/{id}/projects ; DELETE /api/v1/repos/{id}/projects/{project}
+//
 // Every write publishes task/delivery_changed; wsInvalidation refetches the
 // task's view and its chain's rows (tags Delivery row:<task>, rows:<chain>).
 
@@ -19,6 +26,27 @@ import { heimdallApi } from '../heimdallApi';
 import { cookieJsonFetch, cookieMutation } from '../cookieFetch';
 
 export type DeliveryState = 'working' | 'no_changes' | 'uncommitted' | 'not_pushed' | 'pushed' | 'landed' | 'attention';
+/** What a row shows: its state, or in_pr while an open PR carries work that has not landed. */
+export type ShownState = DeliveryState | 'in_pr';
+export type PrState = 'open' | 'draft' | 'merged' | 'closed';
+export type TaskPrRef = { pr_id: string; number: number; url: string; title: string; state: PrState };
+export type ChainPr = {
+  pr_id: string;
+  chain_id: string;
+  repo_id: string;
+  number: number;
+  url: string;
+  title: string;
+  head_branch: string;
+  base_branch: string;
+  state: PrState;
+  merge_sha: string;
+  source: 'manual' | 'forge';
+  tasks: Array<{ task_id: string; how: 'hand' | 'branch' }>;
+  created_at: number;
+  updated_at: number;
+};
+export type PrOpenLink = { url: string; head: string; base: string; pushed: boolean; note?: string };
 export type WorktreeState = 'none' | 'preparing' | 'ready' | 'missing' | 'failed';
 
 export type DeliveryRow = {
@@ -46,6 +74,8 @@ export type DeliveryRow = {
   observed_at: number;
   note: string;
   updated_at: number;
+  pr: TaskPrRef | null;
+  shown_state: ShownState;
 };
 
 export type TaskRepoInfo = {
@@ -61,7 +91,7 @@ export type TaskDeliveryView = { repo: TaskRepoInfo | null; row: DeliveryRow | n
 
 export type ChainDeliveryRows = {
   chain_id: string;
-  counts: Array<{ state: DeliveryState; tasks: number }>;
+  counts: Array<{ state: ShownState; tasks: number }>;
   tasks: DeliveryRow[];
 };
 
@@ -104,6 +134,10 @@ export type ChainTaskCommits = { task_id: string; state: DeliveryState; repo_id:
 export type MachineRepo = { bridge_id: string; repo_id: string; path: string; kind: 'managed' | 'linked'; seen_at: number };
 
 const enc = encodeURIComponent;
+
+const rowsTag = (chainId: string) => ({ type: 'Delivery' as const, id: `rows:${chainId}` });
+const prsTag = (chainId: string) => ({ type: 'Delivery' as const, id: `prs:${chainId}` });
+const reposTag = { type: 'Delivery' as const, id: 'repos' };
 
 function asError(error: any) {
   return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };
@@ -219,10 +253,99 @@ export const deliveryApi = heimdallApi.injectEndpoints({
         ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }] : []),
       ],
     }),
+    listChainPrs: build.query<ChainPr[], { chainId: string }>({
+      queryFn: async ({ chainId }) => {
+        try {
+          const data = await cookieJsonFetch(`/delivery/chains/${enc(chainId)}/prs`);
+          return { data: Array.isArray(data) ? (data as ChainPr[]) : [] };
+        } catch (error) { return asError(error); }
+      },
+      providesTags: (_r, _e, { chainId }) => [prsTag(chainId), rowsTag(chainId)],
+    }),
+    addChainPr: build.mutation<ChainPr, { chainId: string; url: string; taskIds?: string[]; title?: string; headBranch?: string; baseBranch?: string; state?: PrState }>({
+      queryFn: async ({ chainId, url, taskIds = [], title = '', headBranch = '', baseBranch = '', state = '' }) => {
+        try {
+          return { data: await cookieMutation(`/delivery/chains/${enc(chainId)}/prs`, 'POST',
+            { url, task_ids: taskIds, title, head_branch: headBranch, base_branch: baseBranch, state }) };
+        } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { chainId }) => [prsTag(chainId), rowsTag(chainId)],
+    }),
+    updateChainPr: build.mutation<ChainPr, { chainId: string; prId: string; state?: PrState; title?: string; mergeSha?: string }>({
+      queryFn: async ({ prId, state = '', title = '', mergeSha = '' }) => {
+        try { return { data: await cookieMutation(`/delivery/prs/${enc(prId)}`, 'PATCH', { state, title, merge_sha: mergeSha }) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { chainId }) => [prsTag(chainId), rowsTag(chainId)],
+    }),
+    removeChainPr: build.mutation<unknown, { chainId: string; prId: string }>({
+      queryFn: async ({ prId }) => {
+        try { return { data: await cookieMutation(`/delivery/prs/${enc(prId)}`, 'DELETE') }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { chainId }) => [prsTag(chainId), rowsTag(chainId)],
+    }),
+    linkPrTask: build.mutation<ChainPr, { chainId: string; prId: string; taskId: string }>({
+      queryFn: async ({ prId, taskId }) => {
+        try { return { data: await cookieMutation(`/delivery/prs/${enc(prId)}/tasks`, 'POST', { task_id: taskId }) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { chainId, taskId }) => [prsTag(chainId), rowsTag(chainId), { type: 'Delivery' as const, id: `row:${taskId}` }],
+    }),
+    unlinkPrTask: build.mutation<ChainPr, { chainId: string; prId: string; taskId: string }>({
+      queryFn: async ({ prId, taskId }) => {
+        try { return { data: await cookieMutation(`/delivery/prs/${enc(prId)}/tasks/${enc(taskId)}`, 'DELETE') }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: (_r, _e, { chainId, taskId }) => [prsTag(chainId), rowsTag(chainId), { type: 'Delivery' as const, id: `row:${taskId}` }],
+    }),
+    getPrOpenLink: build.mutation<PrOpenLink, { taskId: string }>({
+      queryFn: async ({ taskId }) => {
+        try { return { data: await cookieJsonFetch(`/delivery/tasks/${enc(taskId)}/pr-link`) }; } catch (error) { return asError(error); }
+      },
+    }),
+    createRepo: build.mutation<Repo, { url?: string; name?: string; defaultBranch?: string; projectId?: string }>({
+      queryFn: async ({ url = '', name = '', defaultBranch = '', projectId = '' }) => {
+        try { return { data: await cookieMutation('/repos', 'POST', { url, name, default_branch: defaultBranch, project_id: projectId }) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: [reposTag],
+    }),
+    updateRepo: build.mutation<Repo, { repoId: string; name?: string; defaultBranch?: string; url?: string }>({
+      queryFn: async ({ repoId, name = '', defaultBranch = '', url = '' }) => {
+        try { return { data: await cookieMutation(`/repos/${enc(repoId)}`, 'PATCH', { name, default_branch: defaultBranch, url }) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: [reposTag],
+    }),
+    removeRepo: build.mutation<unknown, { repoId: string }>({
+      queryFn: async ({ repoId }) => {
+        try { return { data: await cookieMutation(`/repos/${enc(repoId)}`, 'DELETE') }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: [reposTag],
+    }),
+    linkRepoProject: build.mutation<unknown, { repoId: string; projectId: string }>({
+      queryFn: async ({ repoId, projectId }) => {
+        try { return { data: await cookieMutation(`/repos/${enc(repoId)}/projects`, 'POST', { project_id: projectId }) }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: [reposTag],
+    }),
+    unlinkRepoProject: build.mutation<unknown, { repoId: string; projectId: string }>({
+      queryFn: async ({ repoId, projectId }) => {
+        try { return { data: await cookieMutation(`/repos/${enc(repoId)}/projects/${enc(projectId)}`, 'DELETE') }; } catch (error) { return asError(error); }
+      },
+      invalidatesTags: [reposTag],
+    }),
   }),
 });
 
 export const {
+  useListChainPrsQuery,
+  useAddChainPrMutation,
+  useUpdateChainPrMutation,
+  useRemoveChainPrMutation,
+  useLinkPrTaskMutation,
+  useUnlinkPrTaskMutation,
+  useGetPrOpenLinkMutation,
+  useCreateRepoMutation,
+  useUpdateRepoMutation,
+  useRemoveRepoMutation,
+  useLinkRepoProjectMutation,
+  useUnlinkRepoProjectMutation,
   useGetTaskDeliveryViewQuery,
   useGetChainDeliveryRowsQuery,
   useListReposQuery,

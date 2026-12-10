@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Badge, Button, IconButton, Modal, ModalBody, ModalFooter, Text } from '@ui';
 import { useFetchChainTaskDetailQuery, usePublishTaskChainMutation } from '../../api/endpoints/tasks';
-import { ChainDeliveryStrip } from '../workDelivery/DeliveryStatus';
-import { ChainDeliveryView } from '../workDelivery/DeliveryViews';
+import { ChainDeliveryOverview, ChainDeliveryStrip } from '../delivery/ChainDelivery';
+import { useDecryptedIssues } from '../vault/VaultText';
 import { TicketBoard } from '../tasks/TicketBoard';
 import { TicketView } from '../tasks/TicketView';
 import { RequirementsEditorModal } from '../tasks/RequirementsEditorModal';
@@ -124,6 +124,12 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
 
   const ctx = useChainTickets(chainId);
   const { chain, tasks, tickets, keys, names, fleets, bridges } = ctx;
+  // Plain titles for the delivery page's lists and pickers (titles may be vault-sealed).
+  const plainTasks = useDecryptedIssues(tasks);
+  const deliveryTaskName = React.useCallback((id: string) => {
+    const t = plainTasks.find((x) => x.task_id === id);
+    return [keyFor(keys, id), t?.title].filter(Boolean).join(' ') || id;
+  }, [plainTasks, keys]);
 
   const openTicket = React.useCallback(
     (taskId: string, focus?: TicketOpenFocus) => {
@@ -225,9 +231,9 @@ export const TaskChainOverview: React.FC<TaskChainOverviewProps> = ({
         </header>
       )}
 
-      <ChainDeliveryStrip overview={chain.workDelivery} showDelivery={showDelivery} onDelivery={() => setShowDelivery((value) => !value)} />
+      <ChainDeliveryStrip chainId={chainId} open={showDelivery} onToggle={() => setShowDelivery((value) => !value)} />
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {showDelivery ? <ChainDeliveryView key={chainId} chainId={chainId} keys={keys} bridges={bridges} /> :
+        {showDelivery ? <ChainDeliveryOverview key={chainId} chainId={chainId} onOpenTicket={(id) => openTicket(id)} taskName={deliveryTaskName} /> :
           <TicketBoard
             chainId={chainId}
             tasks={tickets}

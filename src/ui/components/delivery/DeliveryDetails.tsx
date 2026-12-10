@@ -7,11 +7,11 @@ import { Button, Icon, IconButton, Input, Select, Text } from '@ui';
 import {
   type DeliveryCheck,
   type DeliveryCommit,
+  type DeliveryDoctor as DeliveryDoctorData,
   useGetChainDeliveryCommitsQuery,
   useGetTaskDeliveryBranchesQuery,
   useGetTaskDeliveryCommitsQuery,
   useGetTaskDeliveryDiffQuery,
-  useGetTaskDeliveryDoctorQuery,
   useGetTaskDeliveryFilesQuery,
 } from '../../api/endpoints/delivery';
 import { diffLineKind, shortSha } from './deliveryModel';
@@ -132,16 +132,16 @@ function CheckRow({ check }: { check: DeliveryCheck }) {
   </li>;
 }
 
-/** Doctor: every check from the task's machine, problems first. */
-export function DeliveryDoctor({ taskId, nonce, onClose }: { taskId: string; nonce: number; onClose: () => void }) {
-  const q = useGetTaskDeliveryDoctorQuery({ taskId, nonce });
-  const checks = [...(q.data?.report.checks ?? [])].sort((a, b) => Number(a.ok) - Number(b.ok));
+/** The delivery check: every check from the task's machine, problems first. */
+export function DeliveryDoctor({ data, error, onClose }: { data?: DeliveryDoctorData; error?: unknown; onClose: () => void }) {
+  const checks = [...(data?.report.checks ?? [])].sort((a, b) => Number(a.ok) - Number(b.ok));
+  const problems = checks.filter((c) => !c.ok).length;
   return <div data-debug-id="ticket-delivery-doctor" className="flex flex-col gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface-raised p-3">
     <div className="flex items-center justify-between gap-2">
-      <Text role="label">{q.isFetching ? 'Checking…' : q.data?.report.ok ? 'Nothing is blocking delivery' : 'Delivery check'}</Text>
+      <Text role="label">Delivery check{data?.bridge_id ? ` · ${data.bridge_id}` : ''}{problems ? ` · ${problems} ${problems === 1 ? 'problem' : 'problems'}` : ''}</Text>
       <IconButton icon="close" label="Close the check" size="sm" data-debug-id="ticket-delivery-doctor-close" onClick={onClose} />
     </div>
-    {q.isError ? <Text role="caption" tone="danger">{errorText(q.error)}</Text> : null}
+    {error ? <Text role="caption" tone="danger">{errorText(error)}</Text> : null}
     {checks.length ? <ul className="flex flex-col divide-y divide-[var(--color-border-subtle)]">{checks.map((c) => <CheckRow key={c.name} check={c} />)}</ul> : null}
   </div>;
 }

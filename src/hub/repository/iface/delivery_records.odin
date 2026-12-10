@@ -39,4 +39,6 @@ Delivery_Records_Repository :: struct {
 	update_repo:    proc(ctx: rawptr, owner, repo_id: string, u: domain.Repo_Update, at: i64) -> (domain.Repo, domain.Domain_Error),
 	unlink_project: proc(ctx: rawptr, owner, repo_id, project_id: string) -> domain.Domain_Error,
 	remove_repo:    proc(ctx: rawptr, owner, repo_id: string) -> domain.Domain_Error,
+	// Counts by shown state for each of the chains (list views).
+	chains_delivery_counts: proc(ctx: rawptr, owner: string, chain_ids: []string) -> (map[string][]domain.Delivery_State_Count, domain.Domain_Error),
 }

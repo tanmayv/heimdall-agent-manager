@@ -9,6 +9,9 @@ import { formatFleetRoleName } from './fleetNames';
 import { useAuthUser } from '../auth/AuthUserContext';
 import { BRIEF_ACCEPTANCE_ITEM_MAX, BRIEF_ACCEPTANCE_MAX, BRIEF_GOAL_MAX, buildTaskBrief } from '../../utils/taskBrief';
 import { ReviewerPicker } from './ReviewerPicker';
+import { Combobox } from '@ui';
+import { useListReposQuery } from '../../api/endpoints/delivery';
+import { deliveryRefHint } from '../delivery/deliveryModel';
 
 export interface CreateTaskModalProps {
   chainId: string;
@@ -46,6 +49,16 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
   const [acceptanceText, setAcceptanceText] = useState('');
   // REQ-TB-5: '' = Inherit (coordinator bridge) — the default create pins nothing.
   const [bridgeId, setBridgeId] = useState('');
+  // Repo task: '' = the chain's repo (inherited at create). The destination
+  // is the repo's default branch unless named.
+  const [repoId, setRepoId] = useState('');
+  const [destRef, setDestRef] = useState('');
+  const reposQuery = useListReposQuery(undefined, { skip: !isOpen });
+  const repoOptions = useMemo(() => [
+    { value: '', title: "The chain's repo", subtitle: 'Inherited when the chain has one' },
+    ...(reposQuery.data || []).map((r) => ({ value: r.repo_id, title: r.name, subtitle: r.remote_url || 'local only',
+      tag: r.default_branch || undefined, id: r.repo_id, keywords: r.clone_url })),
+  ], [reposQuery.data]);
   // REQ-SCHED-3: every task names its assignee agent. REQ-AUTO-4: no literal
   // placeholder default — the user picks a real durable identity.
   const [assigneeAgentId, setAssigneeAgentIdRaw] = useState('');
@@ -109,6 +122,8 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
         description: desc.trim(),
         // '' is dropped by the createTask serialization (absent = inherit).
         bridgeId,
+        repoId,
+        destRef: repoId ? destRef.trim().replace(/^refs\/heads\//, '') : '',
         requiresUserApproval,
         brief: briefBuild.brief,
         assigneeRef: { type: 'agent_id', agent_id: assigneeAgentId },
@@ -128,6 +143,8 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
       setAcceptanceText('');
       setAssigneeAgentIdRaw('');
       setBridgeId('');
+      setRepoId('');
+      setDestRef('');
       setReviewerAgentIds([]);
       setRequiresUserApproval(false);
       setDependsOnIds([]);
@@ -227,6 +244,19 @@ export const CreateTaskModal: React.FC<CreateTaskModalProps> = ({
             <p className="text-[11px] text-muted mt-1">
               Pin this ticket to a specific bridge, or leave it on the coordinator&apos;s bridge.
             </p>
+          </div>
+
+          {/* Repo and destination (delivery tracking). */}
+          <div className="grid gap-3 border-t border-subtle pt-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,12rem)]">
+            <FormField label="Repo" hint="Where the work is committed and tracked until it lands.">
+              <Combobox value={repoId} onChange={setRepoId} options={repoOptions} size="sm" placeholder="The chain's repo"
+                searchPlaceholder="Find a repo by name or URL" debugId="create-task-repo" />
+            </FormField>
+            <FormField label="Destination" hint={repoId ? deliveryRefHint(destRef) : 'Set with a repo'}>
+              <Input value={destRef} onChange={setDestRef} width="full" disabled={!repoId}
+                placeholder={(reposQuery.data || []).find((r) => r.repo_id === repoId)?.default_branch || 'Repo default'}
+                aria-label="Destination branch" data-debug-id="create-task-dest-input" />
+            </FormField>
           </div>
 
           {/* Assignee (REQ-SCHED-3): required, an agent. */}

@@ -11,7 +11,17 @@ import { openSealedReply } from '../../utils/sealedReply';
 import { taskCreateBridgeFields, taskPatchBridgeFields } from '../../utils/taskBridgePin';
 import { publishErrorMessage } from '../../utils/taskBrief';
 import { sealForSaveFromState } from '../../utils/vaultSaveSeal';
-import { deliveryDetailsPath, deliveryPagePath, type DeliveryDetails, type DeliveryDetailsRequest, type TicketActionInput, type TicketActionResult, type ChainDelivery, type DeliveryOverview, type DeliveryRollup, type TaskDelivery } from '../workDelivery';
+/** Owner workflow actions on a ticket (POST /tasks/{id}/owner-action). */
+export type TicketAction = 'send_for_review' | 'complete';
+export interface TicketActionInput {
+  action: TicketAction;
+  request_id?: string;
+  preview?: boolean;
+}
+export interface TicketActionResult {
+  ok: boolean;
+  code: string;
+}
 import { taskCancelBody } from '../taskCancel';
 import type { TaskBriefWire, TaskLeaseWire, TaskListSummaryWire, TaskWire } from '../taskWire';
 
@@ -406,7 +416,6 @@ export function normalizeTaskChainDetail(data: any) {
     kind: data.kind || 'team_work',
     coordinatorAgentInstanceId: data.coordinator_agent_instance_id || '',
     defaultReviewerRefs: data.default_reviewer_refs || [],
-    workDelivery: data.work_delivery as DeliveryOverview | undefined,
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     members: (data.members || []).map((m: any) => ({
       chainId: m.chain_id,
@@ -446,7 +455,8 @@ export type ChainListItem = {
   coordinatorAgentInstanceId: string;
   coordinatorName?: string;
   taskCountsByState?: Partial<Record<string, number>>;
-  deliveryRollup?: DeliveryRollup | null;
+  /** Repo-task delivery rows counted by shown state (task_delivery). */
+  deliveryCounts?: Array<{ state: string; tasks: number }>;
   projectId: string;
   projectName: string;
   taskCount: number;
@@ -475,7 +485,7 @@ function normalizeChainListItem(c: any): ChainListItem {
     coordinatorAgentInstanceId: String(c?.coordinator_agent_instance_id ?? c?.coordinatorAgentInstanceId ?? ''),
     coordinatorName: String(c?.coordinator_name ?? ''),
     taskCountsByState: c?.task_counts_by_state,
-    deliveryRollup: c?.delivery_rollup,
+    deliveryCounts: Array.isArray(c?.delivery_counts) ? c.delivery_counts : undefined,
     projectId: String(c?.project_id ?? c?.projectId ?? ''),
     projectName: String(c?.project_name ?? c?.projectName ?? ''),
     taskCount: Number(c?.task_count ?? c?.taskCount ?? 0),
@@ -800,58 +810,6 @@ export const tasksApi = heimdallApi.injectEndpoints({
         }
       },
       providesTags: (_result, _error, { chainId }) => [{ type: 'Chain', id: chainId }],
-    }),
-    fetchChainDelivery: build.query<ChainDelivery, { chainId: string; cursor?: string }>({
-      queryFn: async ({ chainId, cursor }, { signal }) => {
-        try {
-          const data = unwrapData(await cookieJsonFetch(deliveryPagePath('task-chains', chainId, cursor), { signal }));
-          if (!data || (data.items != null && !Array.isArray(data.items))) throw new Error('Invalid chain delivery response');
-          return { data };
-        } catch (error) {
-          return { error: customQueryError(error) };
-        }
-      },
-      providesTags: (result, _error, { chainId }) => [
-        { type: 'Delivery', id: `chain:${chainId}` },
-        ...[...new Set(result?.items?.flatMap((task) => task.refs?.map((ref) => ref.bridge_id) || []))]
-          .map((id) => ({ type: 'Delivery' as const, id: `bridge:${id}` })),
-      ],
-    }),
-    fetchDeliveryDetails: build.query<DeliveryDetails, DeliveryDetailsRequest>({
-      queryFn: async (args, { signal }) => {
-        try {
-          const data = unwrapData(await cookieJsonFetch(deliveryDetailsPath(args), { signal }));
-          if (data?.v !== 1) throw new Error('Unsupported delivery details version');
-          if (data.status === 'unavailable') return { data };
-          if (data.status !== 'ok' || !Array.isArray(args.taskId ? data.refs : data.orphans)) {
-            throw new Error('Invalid delivery details');
-          }
-          return { data };
-        } catch {
-          return { data: { v: 1, status: 'unavailable', unavailable_reason: null, as_of: null } };
-        }
-      },
-      providesTags: (_result, _error, { chainId, taskId }) => [
-        { type: 'Delivery', id: `${taskId ? 'chain-tasks' : 'chain'}:${chainId}` },
-        ...(taskId ? [{ type: 'Delivery' as const, id: `task:${taskId}` }] : []),
-      ],
-    }),
-    fetchTaskDelivery: build.query<TaskDelivery, { taskId: string; chainId?: string; cursor?: string }>({
-      queryFn: async ({ taskId, cursor }, { signal }) => {
-        try {
-          const data = unwrapData(await cookieJsonFetch(deliveryPagePath('tasks', taskId, cursor), { signal }));
-          if (data?.task?.task_id !== taskId) throw new Error('Invalid ticket delivery response');
-          return { data };
-        } catch (error) {
-          return { error: customQueryError(error) };
-        }
-      },
-      providesTags: (result, _error, { taskId, chainId }) => [
-        { type: 'Delivery', id: `task:${taskId}` },
-        ...(chainId ? [{ type: 'Delivery' as const, id: `chain-tasks:${chainId}` }] : []),
-        ...[...new Set(result?.task.refs?.map((ref) => ref.bridge_id))]
-          .map((id) => ({ type: 'Delivery' as const, id: `bridge:${id}` })),
-      ],
     }),
     ticketOwnerAction: build.mutation<TicketActionResult, { chainId: string; taskId: string; input: TicketActionInput }>({
       queryFn: async ({ taskId, input }, { signal }) => {
@@ -1470,8 +1428,8 @@ export const tasksApi = heimdallApi.injectEndpoints({
       },
     }),
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
-    createTask: build.mutation<any, { chainId: string; title: string; description?: string; status?: string; agentToken?: string; assigneeRef?: any; reviewerRefs?: any[]; requiresUserApproval?: boolean; dependsOn?: string[]; bridgeId?: string; brief?: TaskBriefWire }>({
-      queryFn: async ({ chainId, title, description, assigneeRef, reviewerRefs, requiresUserApproval, dependsOn, bridgeId, brief }, api) => {
+    createTask: build.mutation<any, { chainId: string; title: string; description?: string; status?: string; agentToken?: string; assigneeRef?: any; reviewerRefs?: any[]; requiresUserApproval?: boolean; dependsOn?: string[]; bridgeId?: string; brief?: TaskBriefWire; repoId?: string; destRef?: string }>({
+      queryFn: async ({ chainId, title, description, assigneeRef, reviewerRefs, requiresUserApproval, dependsOn, bridgeId, brief, repoId, destRef }, api) => {
         try {
           const state: any = api.getState();
           const isUnlocked = Boolean(state?.vault?.isUnlocked);
@@ -1486,6 +1444,8 @@ export const tasksApi = heimdallApi.injectEndpoints({
           // REQ-TB-5: bridge_id is only sent when a concrete bridge is chosen —
           // absent and '' both mean inherit on the hub create endpoint.
           const body: any = { title: encTitle, description: encDesc, ...taskCreateBridgeFields(bridgeId) };
+          // Repo task: absent = the chain's repo (inherited).
+          if (repoId) { body.repo_id = repoId; if (destRef) body.dest_ref = destRef; }
           if (assigneeRef !== undefined) body.assignee_ref = assigneeRef;
           if (reviewerRefs !== undefined) body.reviewer_refs = reviewerRefs;
           if (requiresUserApproval !== undefined) body.requires_user_approval = requiresUserApproval;
@@ -1916,12 +1876,7 @@ export const {
   useLazyFetchTaskChainProjectPageQuery,
   useListTaskChainsQuery,
   useFetchTaskChainSummaryQuery,
-  useFetchChainDeliveryQuery,
-  useLazyFetchChainDeliveryQuery,
-  useFetchTaskDeliveryQuery,
   useTicketOwnerActionMutation,
-  useFetchDeliveryDetailsQuery,
-  useLazyFetchTaskDeliveryQuery,
   useFetchTaskSummariesQuery,
   useFetchTaskChainConversationQuery,
   useLazyFetchTaskChainConversationQuery,

@@ -961,7 +961,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         queueInvalidation(dispatch, [
           { type: 'Delivery', id: `row:${taskId}` },
           { type: 'Delivery', id: `details:${taskId}` },
-          ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }] : []),
+          ...(chainId ? [{ type: 'Delivery' as const, id: `rows:${chainId}` }, { type: 'Delivery' as const, id: `prs:${chainId}` }] : []),
         ]);
         return;
       }
@@ -997,6 +997,11 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
     }
     case 'task_chain': {
       const chainChange = String(payload.change || '');
+      // A chain's PR list changed with no task in it: refetch only its PRs and rows.
+      if (chainChange === 'delivery_changed') {
+        if (chainId) queueInvalidation(dispatch, [{ type: 'Delivery', id: `prs:${chainId}` }, { type: 'Delivery', id: `rows:${chainId}` }]);
+        return;
+      }
       if (chainChange === 'created') {
         announceTaskChainCreated(chainId);
         // A chain an agent created for the user (e.g. via ham-ctl) reaches the app only here.

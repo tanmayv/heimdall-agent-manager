@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, ButtonLink, EmptyState, Icon, IconButton, Menu, Tab, Tabs, TabsList, Text } from '@ui';
-import { hasPendingDelivery } from '../../api/workDelivery';
-import { DeliveryFilter, DeliveryStatus } from '../workDelivery/DeliveryStatus';
+import { DeliveryFilterChips } from '../delivery/DeliveryFilterChips';
+import { ShownStateChip } from '../delivery/DeliveryActions';
+import type { DeliveryRow } from '../../api/endpoints/delivery';
 import type { TaskWire } from '../../api/taskWire';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { isVaultArmored } from '../../utils/vaultContent';
@@ -10,7 +11,7 @@ import { buildRouteHash } from '../../utils/appLocation';
 import { VaultText } from '../vault/VaultText';
 import { BoardTicketCard, type TicketOpenFocus } from './BoardTicketCard';
 import { useGetChainDeliveryRowsQuery } from '../../api/endpoints/delivery';
-import { rowsByTask } from '../delivery/deliveryModel';
+import { type DeliveryFilterKey, rowMatchesFilter, rowsByTask } from '../delivery/deliveryModel';
 import { useTicketClock } from './useTicketClock';
 import type { TaskEditField } from './TaskEditModal';
 import { EMPTY_TASK_NAMES, type TaskNames } from './taskNames';
@@ -112,8 +113,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
 }) => {
   // Kept per chain: the board is keyed by chain, so this state is too.
   const [filter, setFilter] = useState<BoardFilter>('open');
-  const [pendingOnly, setPendingOnly] = useState(false);
-  const filteredTasks = useMemo(() => pendingOnly ? tasks.filter((task) => hasPendingDelivery(task.delivery_bucket)) : tasks, [tasks, pendingOnly]);
+  const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey[]>([]);
   const [order, setOrder] = useState<FinishedOrder>('newest');
   const [showAllFinished, setShowAllFinished] = useState(false);
   const now = useTicketClock();
@@ -121,6 +121,9 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
   // Repo tasks: one request for the chain's delivery rows feeds every card.
   const deliveryRows = useGetChainDeliveryRowsQuery({ chainId }, { skip: !chainId });
   const deliveryByTask = useMemo(() => rowsByTask(deliveryRows.data?.tasks), [deliveryRows.data?.tasks]);
+  const filteredTasks = useMemo(() => deliveryFilter.length
+    ? tasks.filter((task) => deliveryFilter.some((key) => rowMatchesFilter(deliveryByTask.get(task.task_id), key)))
+    : tasks, [tasks, deliveryFilter, deliveryByTask]);
 
   const counts = useMemo(() => boardFilterCounts(filteredTasks), [filteredTasks]);
   const groups = useMemo(() => groupTickets(filteredTasks, filter, order), [filteredTasks, filter, order]);
@@ -173,7 +176,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
           </div>
         </div>
         {isMobile && newTicket && <div>{newTicket}</div>}
-        {tasks.length > 0 && <div className="self-end"><DeliveryFilter checked={pendingOnly} onChange={setPendingOnly} /></div>}
+        {deliveryByTask.size > 0 && <DeliveryFilterChips rows={deliveryRows.data?.tasks ?? []} value={deliveryFilter} onChange={setDeliveryFilter} />}
         {publishError && (
           <Text role="caption" tone="danger" className="break-words">
             {publishError}
@@ -235,7 +238,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
         )
       ) : groups.length === 0 ? (
         <Text role="caption" tone="faint" data-debug-id="ticket-board-filter-empty">
-          {pendingOnly ? 'No tickets with pending work in this view.' : filter === 'open' ? 'No open tickets. Everything here is finished.' : 'Nothing finished yet.'}
+          {deliveryFilter.length ? 'No tickets in these delivery states.' : filter === 'open' ? 'No open tickets. Everything here is finished.' : 'Nothing finished yet.'}
         </Text>
       ) : (
         <div className="flex flex-col gap-5">
@@ -266,7 +269,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
                     <ul className="divide-y divide-subtle">
                       {visible.map((t) => (
                         <li key={t.task_id}>
-                          <FinishedRow task={t} keyLabel={keys.get(t.task_id) || ''} now={now} isMobile={isMobile} onOpen={() => onOpenTicket(t.task_id)} />
+                          <FinishedRow task={t} keyLabel={keys.get(t.task_id) || ''} now={now} isMobile={isMobile} onOpen={() => onOpenTicket(t.task_id)} deliveryRow={deliveryByTask.get(t.task_id)} />
                         </li>
                       ))}
                     </ul>
@@ -309,7 +312,7 @@ export const TicketBoard: React.FC<TicketBoardProps> = ({
 };
 
 /** A finished ticket as one line: check, title, attempts, finished time (REQ-B6). */
-function FinishedRow({ task, keyLabel, now, isMobile, onOpen }: { task: TaskWire; keyLabel: string; now: number; isMobile: boolean; onOpen: () => void }) {
+function FinishedRow({ task, keyLabel, now, isMobile, onOpen, deliveryRow }: { task: TaskWire; keyLabel: string; now: number; isMobile: boolean; onOpen: () => void; deliveryRow?: DeliveryRow }) {
   const cancelled = String(task.state || '').toLowerCase().startsWith('cancel');
   const attempts = attemptInfo(task).no;
   return (
@@ -326,7 +329,7 @@ function FinishedRow({ task, keyLabel, now, isMobile, onOpen }: { task: TaskWire
         {!isMobile && <span className="shrink-0 text-caption tabular-nums text-faint">{attempts} attempt{attempts === 1 ? '' : 's'}</span>}
         <span className="w-16 shrink-0 text-right text-caption tabular-nums text-faint">{formatAgo(task.completed_at || task.updated_at || task.created_at, now)}</span>
       </button>
-      <DeliveryStatus status={task.delivery_bucket || 'no_work'} />
+      {deliveryRow ? <ShownStateChip row={deliveryRow} debugId={`ticket-board-finished-delivery-${task.task_id}`} /> : null}
     </div>
   );
 }
