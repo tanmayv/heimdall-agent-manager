@@ -16,7 +16,7 @@ new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_R
 		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, update_pr=dr_update_pr,
 		remove_pr=dr_remove_pr, link_pr_task=dr_link_pr_task, unlink_pr_task=dr_unlink_pr_task,
 		update_repo=dr_update_repo, unlink_project=dr_unlink_project, remove_repo=dr_remove_repo,
-		chains_delivery_counts=dr_chains_delivery_counts}
+		chains_delivery_counts=dr_chains_delivery_counts, adopt_folder=dr_adopt_folder}
 }
 
 @(private="file")
