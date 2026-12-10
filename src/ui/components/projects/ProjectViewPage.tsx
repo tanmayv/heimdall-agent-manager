@@ -3,12 +3,7 @@
  * ------------------------------------------------------------------
  * Read-only (REQ-UI-11): every mutation is a verb in the header, the mobile action
  * bar, or a trip to `/projects/:id/edit`. The guts live in `ProjectDetail.tsx`,
- * because the same detail also renders as the right-hand pane of the two-pane list
- * at >=1024 — one implementation, so the page and the pane cannot drift apart.
- *
- * At >=1024 this route hands off to the list page, which renders list + pane, so a
- * pasted `/projects/:id` link and a click on a row land in the same place and one
- * project never has two URLs. Below that, this page is the detail.
+ * so the page's pieces stay in one place. It renders the same at every width.
  *
  * `description` renders as markdown because that is how it is authored; `name`
  * stays plain text — it is a row label, a breadcrumb and a search label.
@@ -16,7 +11,6 @@
 import React from 'react';
 import { Button, EmptyState, Icon, PageShell, Text, useViewport } from '@ui';
 import { projectErrorText } from '../../api/endpoints/projects';
-import ProjectListPage from './ProjectListPage';
 import {
   ProjectDetailActions,
   ProjectDetailBody,
@@ -45,13 +39,6 @@ export default function ProjectViewPage({ projectId }: { projectId: string }) {
   // link carries none, and `detailCrumbs` falls back to the tab the record's own
   // state belongs to rather than rendering an empty crumb.
   const listState = React.useMemo(() => parseProjectListUrl(getRouteSearch()), []);
-
-  // At >=1024 the detail belongs in the list's right-hand pane. The ROUTE is
-  // unchanged. Every hook above runs first, so this early return cannot reorder
-  // them.
-  if (viewport === 'desktop') {
-    return <ProjectListPage selectedId={projectId} />;
-  }
 
   if (query.isLoading) {
     return <PageShell rhythm="banded" title="Projects" breadcrumbs={viewCrumbs('Loading…')} loading />;

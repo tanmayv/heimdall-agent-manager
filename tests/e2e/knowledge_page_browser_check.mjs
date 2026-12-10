@@ -25,10 +25,11 @@ try {
     await page.route('**/*', (route) => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
     await page.route('**/tests/fixtures/icon.png', async (route) => route.fulfill({ response: await route.fetch({ url: origin + '/icon.png' }) }));
     await page.routeWebSocket('**/*', (route) => route.close());
+    // The recovery-key notice floats over the page on narrow screens; it is not under test here.
+    await page.addInitScript(() => addEventListener('DOMContentLoaded', () => document.head.append(Object.assign(document.createElement('style'), { textContent: '[data-debug-id="vault-notices"]{display:none}' }))));
     const by = (debug) => page.locator(`[data-debug-id="${debug}"]`);
     const list = by('knowledge-list');
     const reader = by('knowledge-reader');
-    const listScroll = by('knowledge-list-scroll');
     const shot = async (view) => {
       await page.evaluate(() => document.fonts.ready.then(() => true));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${view}: no horizontal page overflow`);
@@ -46,21 +47,25 @@ try {
     await shot('project');
 
     await page.goto(`${origin}/tests/fixtures/knowledge-page.html#/projects/proj_release/knowledge`);
-    await list.getByText('How do we verify the canary before rollout?', { exact: true }).waitFor();
-    assert.equal(await by('knowledge-filter-project').getAttribute('aria-pressed'), 'true');
+    const card = (name) => list.getByRole('link', { name, exact: true });
+    await card('How do we verify the canary before rollout?').waitFor();
+    assert.equal(await by('knowledge-filter-project').getAttribute('aria-selected'), 'true');
     const nav = by('shell-nav-knowledge');
     if (mobile) await by('shell-sidebar-collapse-toggle').click();
+    // Knowledge sits under "Show more" until it is the active page.
+    if (!await nav.count()) await by('shell-primary-nav-toggle').click();
     assert.equal(await nav.evaluate((node) => node.previousElementSibling?.getAttribute('data-debug-id')), 'shell-nav-memory');
     await nav.click();
-    await list.getByText('How do we triage a support escalation?').waitFor();
+    await card('How do we triage a support escalation?').waitFor();
     await list.getByText(/2h ago · 3 sources/).waitFor();
-    assert.equal(await list.getByText('How should we write incident updates?').count(), 1);
+    assert.equal(await card('How should we write incident updates?').count(), 1);
     await shot('list');
 
     await by('knowledge-filter-global').click();
-    await list.getByText('How should we write incident updates?').waitFor();
-    assert.equal(await list.getByText('How do we verify the canary before rollout?').count(), 0);
+    await card('How should we write incident updates?').waitFor();
+    assert.equal(await card('How do we verify the canary before rollout?').count(), 0);
     await by('knowledge-filter-all').click();
+    await by('knowledge-search-toggle').click();
     await by('knowledge-search').fill('customer-facing regression');
     await by('knowledge-open-ktop_rollback').waitFor();
     assert.equal(await list.getByRole('listitem').count(), 1);
@@ -69,7 +74,7 @@ try {
     await by('knowledge-open-ktop_canary').click();
     await reader.getByRole('heading', { name: 'How do we verify the canary before rollout?' }).waitFor();
     await reader.getByRole('heading', { name: 'Sources' }).waitFor();
-    assert.equal(await list.isVisible(), !mobile);
+    assert.equal(await list.count(), 0, 'the reader replaces the topic grid');
     assert.doesNotMatch(await reader.getByRole('heading', { name: 'When to pause' }).locator('..').innerText(), /decision_canary_hold/);
     await by('knowledge-source-mark-lead-1').click();
     assert.match(await page.locator(':focus').innerText(), /task_release_checklist/);
@@ -78,17 +83,6 @@ try {
     await reader.getByRole('heading', { name: 'Sources' }).scrollIntoViewIfNeeded();
     await shot('sources');
     await reader.evaluate((node) => node.scrollTop = 0);
-
-    if (!mobile) {
-      await listScroll.evaluate((node) => node.scrollTop = node.scrollHeight);
-      assert.ok(await listScroll.evaluate((node) => node.scrollTop > 0));
-      assert.equal(await reader.evaluate((node) => node.scrollTop), 0);
-      await reader.evaluate((node) => node.scrollTop = node.scrollHeight);
-      assert.ok(await reader.evaluate((node) => node.scrollTop > 0));
-      assert.ok(await listScroll.evaluate((node) => node.scrollTop > 0));
-      await listScroll.evaluate((node) => node.scrollTop = 0);
-      await reader.evaluate((node) => node.scrollTop = 0);
-    }
 
     await by('knowledge-edit').click();
     await by('knowledge-editor').waitFor();
@@ -158,12 +152,14 @@ try {
     await by('knowledge-actions').click();
     await reader.getByRole('menuitem', { name: 'Pin', exact: true }).waitFor();
     await page.keyboard.press('Escape');
-    if (!mobile) {
-      await by('knowledge-show-archived').click();
-      await by('knowledge-open-ktop_legacy').waitFor();
-      await by('knowledge-show-archived').click();
-      assert.equal(await by('knowledge-open-ktop_legacy').count(), 0);
-    }
+    await by('knowledge-back').click();
+    await by('knowledge-filter-toggle').click();
+    await by('knowledge-show-archived').click();
+    await by('knowledge-open-ktop_legacy').waitFor();
+    await by('knowledge-show-archived').click();
+    assert.equal(await by('knowledge-open-ktop_legacy').count(), 0);
+    await page.keyboard.press('Escape');
+    await by('knowledge-open-ktop_canary').click();
     await by('knowledge-actions').click();
     await by('knowledge-archive-ktop_canary').click();
     await by('knowledge-unarchive-ktop_canary').waitFor();
@@ -176,8 +172,8 @@ try {
     await shot('archived');
     await by('knowledge-unarchive-ktop_canary').click();
     await by('knowledge-edit').waitFor();
-    if (mobile) await by('knowledge-back').click();
-    await by('knowledge-new').click();
+    await by('knowledge-back').click();
+    await by('knowledge-add').click();
     await by('knowledge-question').fill('How do we check version changes?');
     await by('knowledge-add-section').click();
     await by('knowledge-section-title-0').fill('Answer');

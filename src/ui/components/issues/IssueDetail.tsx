@@ -12,7 +12,6 @@ import {
   StatusPill,
   Text,
   Textarea,
-  useViewport,
 } from '@ui';
 import type { Issue } from '../../api/endpoints/issues';
 import {
@@ -58,8 +57,6 @@ function IssueCommentContent({ body }: { body: string }) {
 }
 
 export function IssueDetail({ issueId, onBack, onEdit, onDelete }: IssueDetailProps) {
-  const viewport = useViewport();
-  const isMobile = viewport === 'mobile';
 
   // Key material lives only as a non-extractable CryptoKey (REQ-VAULT-HARDEN-1):
   // state.vault.rawVaultKeyHex is never assigned, so the old selectRawVaultKeyHex
@@ -193,7 +190,7 @@ export function IssueDetail({ issueId, onBack, onEdit, onDelete }: IssueDetailPr
       {/* Header section: Title, badges, and primary action controls */}
       <ResourceDetailHeader
         dataDebugId={`issue-detail-header-${issueId}`}
-        onBack={isMobile && onBack ? onBack : undefined}
+        onBack={onBack}
         backLabel="All issues"
         alert={
           actionError ? (

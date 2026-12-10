@@ -251,11 +251,6 @@ export function matchesVcsFilter(record: { vcsKind?: string }, vcs: string): boo
   return vcs === 'none' ? kind === '' : kind === vcs;
 }
 
-/** The chip label for an applied VCS filter. */
-export function vcsFilterLabel(vcs: string): string {
-  return vcs === 'none' ? 'No VCS' : vcs;
-}
-
 /* ------------------------------------------------------------------ *
  * Routes and breadcrumbs
  * ------------------------------------------------------------------ */

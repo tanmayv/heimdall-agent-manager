@@ -1,0 +1,91 @@
+/*
+ * CollectionPage — grid and card styles.
+ * ------------------------------------------------------------------
+ * The column minimums are the only literals: they are the card widths each page's
+ * content is designed around (compact rows, standard cards, wide cards). Everything
+ * else resolves to a token.
+ */
+
+.ui-collection-grid {
+  --cg-min-sm: 17.5rem; /* 280px: document tiles */
+  --cg-min-md: 20rem;   /* 320px: standard cards (apps, actions) */
+  --cg-min-lg: 21.25rem; /* 340px: projects */
+  --cg-min-xl: 27.5rem; /* 440px: wide cards (task chains, issues) */
+
+  display: grid;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.ui-collection-grid[data-columns='sm'] { grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cg-min-sm)), 1fr)); }
+.ui-collection-grid[data-columns='md'] { grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cg-min-md)), 1fr)); }
+.ui-collection-grid[data-columns='lg'] { grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cg-min-lg)), 1fr)); }
+.ui-collection-grid[data-columns='xl'] { grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cg-min-xl)), 1fr)); }
+.ui-collection-grid[data-loose='true'] { row-gap: var(--space-8); column-gap: var(--space-6); }
+.ui-collection-grid[data-view='list'] { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+
+.ui-collection-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  padding: var(--space-4);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) ease;
+}
+.ui-collection-card:hover,
+.ui-collection-card[data-active='true'] { background: var(--color-surface-raised); }
+.ui-collection-card:focus-within { box-shadow: var(--shadow-focus); }
+
+/* Document-style card: a preview tile with the title and meta underneath, no frame. */
+.ui-collection-card[data-variant='tile'] {
+  gap: var(--space-2);
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+.ui-collection-card[data-variant='tile']:hover,
+.ui-collection-card[data-variant='tile'][data-active='true'] { background: transparent; }
+.ui-collection-card[data-variant='tile']:hover .ui-collection-tile,
+.ui-collection-card[data-variant='tile'][data-active='true'] .ui-collection-tile { background: var(--color-surface-raised); }
+
+.ui-collection-tile {
+  height: 12.25rem;
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  background: var(--color-surface);
+  padding: var(--space-6) var(--space-6) 0;
+  transition: background-color var(--duration-fast) ease;
+}
+.ui-collection-tile-sheet {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  gap: var(--space-2);
+  overflow: hidden;
+  border: 1px solid var(--color-border-subtle);
+  border-bottom: 0;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--color-canvas);
+  padding: var(--space-4);
+}
+
+.ui-collection-card-footer {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: auto;
+  border-top: 1px solid var(--color-border-subtle);
+  padding-top: var(--space-3);
+}
+
+.ui-collection-card[hidden] { display: none; }

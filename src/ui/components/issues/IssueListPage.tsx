@@ -1,11 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Button,
-  Icon,
-  ResourceContainer,
-  ResourceSearchFilter,
-  useViewport,
+  CollectionFilterGroup,
+  CollectionFilterOption,
+  CollectionGrid,
+  CollectionPage,
+  EmptyState,
+  PageShell,
+  useCollectionView,
 } from '@ui';
 import type { Issue } from '../../api/endpoints/issues';
 import {
@@ -16,9 +19,10 @@ import {
 } from '../../api/endpoints/issues';
 import { getRoutePathname } from '../../utils/appLocation';
 import { IssueDetail } from './IssueDetail';
-import { IssueRow } from './IssueRow';
+import { IssueCard, issueId } from './IssueCard';
 import { useDecryptedIssues } from '../vault/VaultText';
 import {
+  SCOPE_OPTIONS,
   issueEditHref,
   issueNewHref,
   issuesListHref,
@@ -28,261 +32,193 @@ import {
   navigateTo,
 } from './issueModel';
 
-const STATUS_FILTERS = [
+const STATUS_TABS = [
   { value: '', label: 'All' },
   { value: 'new', label: 'New' },
   { value: 'fixed', label: 'Fixed' },
   { value: 'obsolete', label: 'Obsolete' },
 ];
 
+type IssueSort = 'updated' | 'votes' | 'comments';
+const SORTS: { value: IssueSort; label: string }[] = [
+  { value: 'updated', label: 'Last updated' },
+  { value: 'votes', label: 'Most votes' },
+  { value: 'comments', label: 'Most comments' },
+];
+
+function sortIssues(issues: Issue[], sort: IssueSort): Issue[] {
+  if (sort === 'updated') return issues;
+  const key = (issue: Issue) => sort === 'votes'
+    ? Number(issue?.vote_count ?? issue?.voteCount ?? 0)
+    : Number(issue?.comment_count ?? issue?.commentCount ?? 0);
+  return [...issues].sort((a, b) => key(b) - key(a));
+}
+
 export interface IssueListPageProps {
   selectedIssueId?: string;
 }
 
 export function IssueListPage({ selectedIssueId }: IssueListPageProps) {
-  const viewport = useViewport();
-  const twoPane = viewport === 'desktop';
-
   const routePath = getRoutePathname();
   const pathIssueId =
-    routePath.startsWith('/issues/') &&
-    !routePath.endsWith('/new') &&
-    !routePath.endsWith('/edit')
+    routePath.startsWith('/issues/') && !routePath.endsWith('/new') && !routePath.endsWith('/edit')
       ? decodeURIComponent(routePath.slice('/issues/'.length))
       : '';
-
-  const [selectedId, setSelectedId] = useState<string>(
-    selectedIssueId || pathIssueId || '',
-  );
-
-  useEffect(() => {
-    if (selectedIssueId) {
-      setSelectedId(selectedIssueId);
-    } else if (pathIssueId) {
-      setSelectedId(pathIssueId);
-    }
-  }, [selectedIssueId, pathIssueId]);
+  const selectedId = selectedIssueId || pathIssueId;
 
   const [statusFilter, setStatusFilter] = useState('');
   const [scopeFilter, setScopeFilter] = useState('');
+  const [sort, setSort] = useState<IssueSort>('updated');
   const [searchQuery, setSearchQuery] = useState('');
+  const [view, setView] = useCollectionView('issues');
+  const [voteBusy, setVoteBusy] = useState('');
 
-  // Fetch list of issues with reactive filters
   const { data, isLoading, error } = useListIssuesQuery({
     status: statusFilter || undefined,
     scope: scopeFilter || undefined,
     q: searchQuery.trim() || undefined,
     limit: 100,
-  });
+  }, { skip: Boolean(selectedId) });
 
-  const rawIssues: Issue[] = useMemo(() => {
-    return data?.items || [];
-  }, [data]);
-  const issues = useDecryptedIssues(rawIssues);
-
-  // If in two-pane mode and an issue is selected, but not found in current results, keep selectedId
-  // If no issue is selected in twoPane, auto-select the first issue if available
-  useEffect(() => {
-    if (twoPane && !selectedId && issues.length > 0) {
-      setSelectedId(issues[0].issue_id || issues[0].issueId || issues[0].id);
-    }
-  }, [twoPane, selectedId, issues]);
+  const rawIssues: Issue[] = useMemo(() => data?.items || [], [data]);
+  const decrypted = useDecryptedIssues(rawIssues);
+  const issues = useMemo(() => sortIssues(decrypted, sort), [decrypted, sort]);
 
   const [voteIssue] = useVoteIssueMutation();
   const [unvoteIssue] = useUnvoteIssueMutation();
   const [deleteIssue] = useDeleteIssueMutation();
 
+  useEffect(() => { if (!selectedId) window.scrollTo?.(0, 0); }, [selectedId]);
+
   const handleVoteToggle = async (issue: Issue) => {
-    const id = issue.issue_id || issue.issueId || issue.id;
+    const id = issueId(issue);
+    setVoteBusy(id);
     try {
-      if (issue.has_voted ?? issue.hasVoted) {
-        await unvoteIssue({ issueId: id }).unwrap();
-      } else {
-        await voteIssue({ issueId: id }).unwrap();
-      }
-    } catch (err: any) {
+      if (issue.has_voted ?? issue.hasVoted) await unvoteIssue({ issueId: id }).unwrap();
+      else await voteIssue({ issueId: id }).unwrap();
+    } catch (err) {
       console.error('Vote toggle error', err);
+    } finally {
+      setVoteBusy('');
     }
   };
 
-  const handleOpen = (issue: Issue) => {
-    const id = issue.issue_id || issue.issueId || issue.id;
-    setSelectedId(id);
-    if (!twoPane) {
-      navigateTo(issueViewHref(id));
-    }
-  };
-
-  const handleEdit = (issue: Issue) => {
-    const id = issue.issue_id || issue.issueId || issue.id;
-    navigateTo(issueEditHref(id));
-  };
+  const handleEdit = (issue: Issue) => navigateTo(issueEditHref(issueId(issue)));
 
   const handleDelete = async (issue: Issue) => {
-    const id = issue.issue_id || issue.issueId || issue.id;
     if (!window.confirm(`Delete issue "${issueTitle(issue)}"?`)) return;
     try {
-      await deleteIssue({ issueId: id }).unwrap();
-      if (selectedId === id) {
-        setSelectedId('');
-      }
+      await deleteIssue({ issueId: issueId(issue) }).unwrap();
     } catch (err: any) {
       alert(String(err?.data?.message || err?.message || 'Failed to delete issue'));
     }
   };
 
-  const [selectionMode, setSelectionMode] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-
-  // List column rendered inside ResourceContainer
-  const listColumn = (
-    <div
-      data-debug-id="issues-list-column"
-      className="flex flex-col h-full min-w-0 overflow-hidden"
-    >
-      {/* Search and Filters via ResourceSearchFilter */}
-      <ResourceSearchFilter
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        searchPlaceholder="Search issues…"
-        searchDebugId="issues-search-input"
-        activeTab={statusFilter}
-        onTabChange={setStatusFilter}
-        selectionMode={selectionMode}
-        onToggleSelection={() => {
-          setSelectionMode((prev) => !prev);
-          if (selectionMode) setSelectedIds([]);
-        }}
-        tabs={STATUS_FILTERS.map((tab) => ({
-          value: tab.value,
-          label: tab.label,
-          debugId: `issues-filter-status-${tab.value || 'all'}`,
-        }))}
-        filters={[
-          {
-            value: scopeFilter,
-            onChange: setScopeFilter,
-            options: [
-              { value: '', label: 'All Scopes' },
-              { value: 'global', label: 'Global' },
-              { value: 'project', label: 'Project' },
-              { value: 'agent_id', label: 'Agent' },
-              { value: 'bridge_id', label: 'Bridge' },
-            ],
-            ariaLabel: 'Filter by scope',
-            debugId: 'issues-scope-filter',
-          },
-        ]}
-      />
-
-      {/* List items */}
-      <div className="flex-1 min-h-0 overflow-y-auto">
-        {isLoading ? (
-          <div className="p-8 text-center text-muted">
-            <Icon name="refresh" className="animate-spin inline-block mb-2" size={18} />
-            <p className="text-xs">Loading issues...</p>
-          </div>
-        ) : error ? (
-          <div className="p-4">
-            <Alert tone="danger" title="Failed to load issues">
-              {String((error as any)?.error || error)}
-            </Alert>
-          </div>
-        ) : issues.length === 0 ? (
-          <div className="p-8 text-center text-muted">
-            <div className="mx-auto w-10 h-10 mb-3 rounded-full bg-neutral-soft grid place-items-center text-muted">
-              <Icon name="alert" size={20} />
-            </div>
-            <p className="text-sm font-medium text-primary">No issues found</p>
-            <p className="text-xs text-muted mt-1">
-              {searchQuery || statusFilter || scopeFilter
-                ? 'Try clearing your search filters.'
-                : 'No issues have been reported yet.'}
-            </p>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => navigateTo(issueNewHref())}
-              className="mt-4"
-            >
-              Report an issue
-            </Button>
-          </div>
-        ) : (
-          <ul className="flex flex-col">
-            {issues.map((issue) => {
-              const id = issue.issue_id || issue.issueId || issue.id;
-              return (
-                <IssueRow
-                  key={id}
-                  issue={issue}
-                  href={issueViewHref(id)}
-                  active={selectedId === id}
-                  selected={selectedIds.includes(id)}
-                  showCheckbox={selectionMode}
-                  onSelectedChange={(checked) =>
-                    setSelectedIds((prev) =>
-                      checked ? [...prev, id] : prev.filter((item) => item !== id),
-                    )
-                  }
-                  onOpen={handleOpen}
-                  onVoteToggle={handleVoteToggle}
-                  onEdit={handleEdit}
-                  onDelete={handleDelete}
-                />
-              );
-            })}
-          </ul>
-        )}
-      </div>
-
-      {/* Footer count */}
-      <div className="p-2 border-t border-subtle text-[11px] text-muted text-right px-3 shrink-0">
-        {issues.length} {issues.length === 1 ? 'issue' : 'issues'}
-      </div>
-    </div>
-  );
-
-  return (
-    <ResourceContainer
-      title="Issues"
-      description="Track, vote, and comment on blockers and bugs reported across task chains and environments."
-      breadcrumbs={listCrumbs()}
-      actions={
-        <Button
-          variant="primary"
-          data-debug-id="issues-header-new-btn"
-          leading={<Icon name="plus" size="sm" />}
-          onClick={() => navigateTo(issueNewHref())}
-        >
-          New issue
-        </Button>
-      }
-      selectedId={selectedId}
-      detailTitle="Issue Details"
-      listDebugId="issues-list-column"
-      detailDebugId="issues-detail-pane"
-      emptyDetailText="Select an issue to see it here."
-      list={listColumn}
-      detail={
-        selectedId ? (
+  if (selectedId) {
+    return (
+      <PageShell
+        title="Issue"
+        breadcrumbs={[{ label: 'Issues', href: issuesListHref() }, { label: 'Issue' }]}
+        width="content"
+        rhythm="banded"
+      >
+        <div data-debug-id="issues-detail-pane" className="min-h-0">
           <IssueDetail
             issueId={selectedId}
-            onBack={() => {
-              setSelectedId('');
-              navigateTo(issuesListHref());
-            }}
+            onBack={() => navigateTo(issuesListHref())}
             onEdit={handleEdit}
-            onDelete={() => {
-              setSelectedId('');
-              if (!twoPane) {
-                navigateTo(issuesListHref());
-              }
-            }}
+            onDelete={() => navigateTo(issuesListHref())}
           />
-        ) : null
+        </div>
+      </PageShell>
+    );
+  }
+
+  const filtersSet = Number(Boolean(scopeFilter)) + Number(sort !== 'updated');
+  const filtering = Boolean(searchQuery || statusFilter || scopeFilter);
+
+  return (
+    <CollectionPage
+      title="Issues"
+      debugIdPrefix="issues"
+      breadcrumbs={listCrumbs()}
+      tabs={STATUS_TABS.map((tab) => ({ ...tab, debugId: `issues-filter-status-${tab.value || 'all'}` }))}
+      activeTab={statusFilter}
+      onTabChange={setStatusFilter}
+      searchQuery={searchQuery}
+      onSearchChange={setSearchQuery}
+      searchPlaceholder="Search issues"
+      activeFilterCount={filtersSet}
+      onClearFilters={() => { setScopeFilter(''); setSort('updated'); }}
+      filters={
+        <>
+          <CollectionFilterGroup label="Scope">
+            {SCOPE_OPTIONS.map((option) => (
+              <CollectionFilterOption
+                key={option.value}
+                selected={scopeFilter === option.value}
+                onSelect={() => setScopeFilter(scopeFilter === option.value ? '' : option.value)}
+                data-debug-id={`issues-scope-filter-${option.value}`}
+              >
+                {option.label}
+              </CollectionFilterOption>
+            ))}
+          </CollectionFilterGroup>
+          <CollectionFilterGroup label="Sort">
+            {SORTS.map((option) => (
+              <CollectionFilterOption
+                key={option.value}
+                selected={sort === option.value}
+                onSelect={() => setSort(option.value)}
+                data-debug-id={`issues-sort-${option.value}`}
+              >
+                {option.label}
+              </CollectionFilterOption>
+            ))}
+          </CollectionFilterGroup>
+        </>
       }
-    />
+      view={view}
+      onViewChange={setView}
+      addLabel="New issue"
+      onAdd={() => navigateTo(issueNewHref())}
+      loading={isLoading}
+    >
+      {error ? (
+        <Alert tone="danger" title="Issues could not be loaded">
+          {String((error as any)?.error || (error as any)?.data?.message || error)}
+        </Alert>
+      ) : issues.length === 0 ? (
+        <EmptyState
+          icon="alert"
+          title={filtering ? 'No issues match' : 'No issues yet'}
+          description={filtering ? 'Try another tab, search or filter.' : 'Issues that you or your agents report show up here.'}
+          action={filtering ? undefined : (
+            <Button variant="secondary" size="sm" onClick={() => navigateTo(issueNewHref())} data-debug-id="issues-empty-new">
+              Report an issue
+            </Button>
+          )}
+        />
+      ) : (
+        <CollectionGrid columns="xl" view={view} label="Issues" data-debug-id="issues-list-column">
+          {issues.map((issue) => {
+            const id = issueId(issue);
+            return (
+              <IssueCard
+                key={id}
+                issue={issue}
+                href={issueViewHref(id)}
+                onOpen={() => navigateTo(issueViewHref(id))}
+                onVoteToggle={handleVoteToggle}
+                onEdit={handleEdit}
+                onDelete={handleDelete}
+                busy={voteBusy === id}
+              />
+            );
+          })}
+        </CollectionGrid>
+      )}
+    </CollectionPage>
   );
 }
 

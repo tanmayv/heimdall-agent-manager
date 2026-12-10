@@ -9,7 +9,6 @@
  */
 import React from 'react';
 import { Button, EmptyState, Icon, PageShell, Text, useViewport } from '@ui';
-import ActionListPage from './ActionListPage';
 import {
   ActionDetailActions,
   ActionDetailBody,
@@ -38,11 +37,6 @@ export default function ActionViewPage({ actionId }: { actionId: string }) {
   });
   const paneRef = React.useRef<HTMLDivElement | null>(null);
   const wide = usePaneIsWide(paneRef);
-
-  // At >=1024 the detail belongs in the list's right-hand pane.
-  if (viewport === 'desktop') {
-    return <ActionListPage selectedId={actionId} />;
-  }
 
   if (query.isLoading) {
     return <PageShell rhythm="banded" title="Actions" breadcrumbs={viewCrumbs('Loading…')} loading />;

@@ -22,7 +22,6 @@ export const deleteConfirmBody = (titles: string[]) => 'Delete ' + titles.join('
 export function actionTitle(record: Pick<Action, 'prompt_text'> & Partial<Pick<Action, 'name'>> | null | undefined) {
   return record?.name?.trim() || record?.prompt_text.split('\n').find(line => line.trim())?.trim() || 'Untitled action';
 }
-export const actionSnippet = (record: Pick<Action, 'prompt_text'>) => record.prompt_text;
 export const scheduleLabel = (record: Pick<Action, 'triggers'>) => record.triggers.map(triggerSummary).join(' · ') || 'No trigger';
 export const absoluteTime = (iso?: string) => iso ? (Number.isFinite(Date.parse(iso)) ? new Date(iso).toLocaleString() : iso) : '—';
 export const absoluteRun = (iso?: string, _timezone?: string) => absoluteTime(iso);
