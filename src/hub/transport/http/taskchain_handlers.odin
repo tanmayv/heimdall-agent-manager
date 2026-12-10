@@ -11,6 +11,7 @@ import "core:time"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import libvcs "odin_test:lib/vcs"
 import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import content_service "odin_test:hub/service/content"
@@ -2269,6 +2270,17 @@ add_chain_directory_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		destination_ref = json_string(req.body,"destination_ref"),
 	})
 	if !added do return respond_error(err, req.request_id)
+	// A Git folder is tracked as a repo (delivery records): its remote when
+	// the folder's facts name one, else the folder itself.
+	if dir.vcs_kind == "git" && h.delivery_records != nil && h.delivery_records.adopt_folder != nil {
+		raw_remote := json_string(dir.vcs_info_json, "remote_url")
+		if raw_remote == "" do raw_remote = json_string(dir.vcs_info_json, "origin_url")
+		norm := libvcs.normalize_remote_url(raw_remote) if raw_remote != "" else ""
+		if _, aerr := h.delivery_records.adopt_folder(h.delivery_records.ctx, string(dir.owner_user_id), string(dir.chain_id), dir.bridge_id, dir.path,
+			dir.destination_ref, norm, raw_remote if norm != "" else "", time.to_unix_nanoseconds(time.now()) / 1_000_000); aerr.code != .None {
+			fmt.eprintfln("taskchain: folder %s could not become a repo: %s", dir.path, aerr.message)
+		}
+	}
 	// Refold the chain and requeue its pending merges (REQ-TV2-3b). The
 	// directory is already saved; a failure here is retried by bridge hello and
 	// the rematch timers, so it does not fail the request.

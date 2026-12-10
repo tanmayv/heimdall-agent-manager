@@ -40,5 +40,7 @@ Delivery_Records_Repository :: struct {
 	unlink_project: proc(ctx: rawptr, owner, repo_id, project_id: string) -> domain.Domain_Error,
 	remove_repo:    proc(ctx: rawptr, owner, repo_id: string) -> domain.Domain_Error,
 	// Counts by shown state for each of the chains (list views).
+	// A Git chain folder becomes a repo (see migration 368); returns its repo.
+	adopt_folder: proc(ctx: rawptr, owner, chain_id, bridge_id, path, destination_ref, remote_norm, clone_url: string, at: i64) -> (string, domain.Domain_Error),
 	chains_delivery_counts: proc(ctx: rawptr, owner: string, chain_ids: []string) -> (map[string][]domain.Delivery_State_Count, domain.Domain_Error),
 }

@@ -396,3 +396,62 @@ dr_chains_delivery_counts :: proc(ctx: rawptr, owner: string, chain_ids: []strin
 	for chain, list in lists do out[chain] = list[:]
 	return out, {}
 }
+
+// delivery_folder_dest is a chain folder's destination as a branch name.
+delivery_folder_dest :: proc(ref: string) -> string {
+	r := strings.trim_space(ref)
+	for p in ([]string{"refs/heads/", "refs/remotes/origin/", "origin/"}) {
+		if strings.has_prefix(r, p) do return r[len(p):]
+	}
+	return r
+}
+
+// dr_adopt_folder makes a Git chain folder a repo, as migration 368 did for
+// folders that existed then: the repo with the folder's remote when it is
+// known, else a local-only repo whose clone_url is the folder. The folder is
+// recorded as the machine's linked clone, the chain's project gets the repo,
+// and the chain's tasks without a repo take it and the folder's destination.
+dr_adopt_folder :: proc(ctx: rawptr, owner, chain_id, bridge_id, path, destination_ref, remote_norm, clone_url: string, at: i64) -> (string, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	folder := strings.trim_right(strings.trim_space(path), "/")
+	if folder == "" do return "", wd_error("empty folder")
+	repo_id := ""
+	found := false
+	err: domain.Domain_Error
+	if remote_norm != "" {
+		repo_id, found, err = dp_one(conn, "SELECT repo_id FROM repos WHERE owner_user_id=? AND remote_url_norm=?", owner, remote_norm)
+	} else {
+		repo_id, found, err = dp_one(conn, "SELECT repo_id FROM repos WHERE owner_user_id=? AND remote_url_norm='' AND clone_url=? ORDER BY created_at, repo_id LIMIT 1", owner, folder)
+	}
+	if err.code != .None do return "", err
+	if !found {
+		name := folder[strings.last_index_byte(folder, '/') + 1:]
+		clone := folder
+		if remote_norm != "" {
+			rest := remote_norm[strings.index(remote_norm, "://") + 3:]
+			name = rest[strings.index_byte(rest, '/') + 1:]
+			clone = clone_url if clone_url != "" else remote_norm
+		}
+		if name == "" do name = folder
+		repo_id, found, err = dp_one(conn, `INSERT INTO repos(repo_id, owner_user_id, name, vcs, remote_url_norm, default_branch, created_at, updated_at, clone_url)
+VALUES('repo_' || lower(hex(randomblob(8))), ?, ?, 'git', ?, '', ?, ?, ?) RETURNING repo_id`, owner, name, remote_norm, at, at, clone)
+		if err.code != .None || !found do return "", err if err.code != .None else wd_error("could not add the folder's repo")
+	}
+	if bridge_id != "" {
+		if _, merr := wd_exec(conn, `INSERT INTO machine_repos(owner_user_id, bridge_id, repo_id, path, kind, seen_at) VALUES(?,?,?,?,'linked',?)
+ON CONFLICT(owner_user_id, bridge_id, repo_id) DO UPDATE SET path=excluded.path, kind='linked', seen_at=excluded.seen_at`, owner, bridge_id, repo_id, folder, at); merr.code != .None {
+			return "", merr
+		}
+	}
+	if _, perr := wd_exec(conn, `INSERT OR IGNORE INTO project_repos(owner_user_id, project_id, repo_id, created_at)
+SELECT ch.owner_user_id, ch.work_project_id, ?, ? FROM task_chains ch
+WHERE ch.chain_id=? AND ch.owner_user_id=? AND ch.work_project_id<>''
+  AND EXISTS(SELECT 1 FROM projects p WHERE p.project_id=ch.work_project_id AND p.owner_user_id=ch.owner_user_id)`, repo_id, at, chain_id, owner); perr.code != .None {
+		return "", perr
+	}
+	_, terr := wd_exec(conn, "UPDATE tasks SET repo_id=?, dest_ref=? WHERE chain_id=? AND owner_user_id=? AND repo_id=''",
+		repo_id, delivery_folder_dest(destination_ref), chain_id, owner)
+	return repo_id, terr
+}

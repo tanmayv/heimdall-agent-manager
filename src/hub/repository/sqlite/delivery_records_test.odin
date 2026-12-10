@@ -734,3 +734,35 @@ test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	}
 	_ = f
 }
+
+@(test)
+test_dr_adopt_folder_makes_the_chain_folder_a_repo :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	// A folder with a remote reuses the repo that has it.
+	known, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", remote_url_norm="ssh://github.com/acme/app", created_at=1}, "")
+	repo_id, err := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_1", "/w/app/", "refs/heads/main", "ssh://github.com/acme/app", "git@github.com:acme/app.git", 5)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, repo_id, known.repo_id)
+	info, found, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect(t, found)
+	testing.expect_value(t, info.dest, "main")
+	machines, _ := f.dr.list_machine_repos(f.dr.ctx, "alice", known.repo_id)
+	if testing.expect_value(t, len(machines), 1) do testing.expect_value(t, machines[0].path, "/w/app")
+
+	// A folder without a known remote is a local-only repo; tasks that have a
+	// repo keep it.
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", "", "")
+	local, lerr := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_2", "/w/scratch", "", "", "", 6)
+	testing.expect(t, lerr.code == .None, lerr.message)
+	testing.expect(t, local != known.repo_id)
+	two, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, two.repo_id, local)
+	testing.expect_value(t, two.clone_url, "/w/scratch")
+	testing.expect_value(t, two.name, "scratch")
+	one, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, one.repo_id, known.repo_id)
+	again, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_2", "/w/scratch", "", "", "", 7)
+	testing.expect_value(t, again, local)
+}
