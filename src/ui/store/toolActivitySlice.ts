@@ -2,6 +2,10 @@ import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
 // Ephemeral mounted-view data only. Never persist or reconstruct from Activity/chat.
 export const LIVE_MEMBER_CAP = 256;
+// REQ-MEM-UI-5: most recent completed-call identities remembered per member, so a long-lived
+// generation cannot grow the set without bound. Older ones can only matter for a replay of
+// a completion this far back, which then shows as non-fresh at worst.
+export const COMPLETED_IDENTITY_CAP = 512;
 export type ToolSummary = {
   call_id: string; source: 'provider' | 'shell'; tool_name: string;
   summary: string; summary_truncated: boolean;
@@ -121,8 +125,12 @@ const slice = createSlice({
           ? prior.completedIdentities : []);
         const identity = (call: LiveCompletion) => JSON.stringify([call.source, call.call_id]);
         const fresh = new Set(snapshot.completed_since_last.filter((call) => !known.has(identity(call))).map(identity));
-        for (const call of snapshot.completed_since_last) known.add(identity(call));
-        state.members[id] = { snapshot, availability: 'ready', delivery, completedIdentities: [...known] };
+        for (const call of snapshot.completed_since_last) {
+          known.delete(identity(call));
+          known.add(identity(call));
+        }
+        const completedIdentities = [...known].slice(-COMPLETED_IDENTITY_CAP);
+        state.members[id] = { snapshot, availability: 'ready', delivery, completedIdentities };
         for (const observer of Object.values(state.completionObservers)) {
           // Pending deliveries survive later transient snapshots until each view
           // has rendered them, then its acknowledgement drops the content. This
