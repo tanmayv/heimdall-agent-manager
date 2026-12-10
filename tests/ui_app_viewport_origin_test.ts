@@ -262,7 +262,7 @@ test('AppShell and the composer demo shells rely on the utility (no second origi
   const appShell = fs.readFileSync(path.join(REPO_ROOT, 'src/ui/components/shell/AppShell.tsx'), 'utf8');
   const demo = fs.readFileSync(path.join(REPO_ROOT, 'src/ui/dev/composerDemo.tsx'), 'utf8');
   assert.match(appShell, /data-debug-id="app-shell"\s+className="fixed inset-x-0 top-0 app-viewport-height /);
-  assert.match(appShell, /fixed top-0 left-0 z-50 app-viewport-height w-80/, 'mobile sidebar is placed with the shell');
+  assert.match(appShell, /fixed top-0 left-0 z-50 app-viewport-height w-full/, 'mobile sidebar (a full-width drawer) is placed with the shell');
   assert.match(demo, /'fixed inset-x-0 top-0 app-viewport-height flex/);
   for (const [name, src] of [['AppShell', appShell], ['composerDemo shells', demo.replace(/function KeyboardReadout[\s\S]*?\n}\n/, '')]] as const) {
     assert.doesNotMatch(src, /offsetTop|--app-viewport-offset-top/, `${name} applies no origin itself`);

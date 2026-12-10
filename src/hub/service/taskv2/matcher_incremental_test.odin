@@ -236,3 +236,32 @@ test_full_match_on_recheck_timer_and_boot :: proc(t: ^testing.T) {
 	_, _ = end_uow(&fx.svc, &u, aok)
 	testing.expect_value(t, match_last_pass, Match_Pass.Full)
 }
+
+// A coordinator whose instance lives in its home chain reviews on behalf of
+// the user in the chain it coordinates (R8); a chain it has nothing to do
+// with stays not found.
+@(test)
+test_proxy_review_reaches_a_coordinated_chain_from_another_home :: proc(t: ^testing.T) {
+	fx, wlog, ok := lease_fixture(t, "proxy_review_home")
+	defer lease_fixture_close(fx, wlog)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_runs")
+	seed_fleet(fx, chain, "agt_w")
+	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "idle")
+	_ = publish_task(t, fx, chain, "task_1", brief = `{"goal":"g","assignee":"agt_w","reviewers":["user"]}`)
+	confirm_holder(fx, "inst_w1")
+	_, sok, serr := lease_submit(&fx.svc, inst_auth("inst_w1"), Submit_Input{summary = "done", vcs_json = GREEN_VCS})
+	if !testing.expectf(t, sok, "submit: %s", serr.message) do return
+	// The coordinator's instance is homed in another chain.
+	coord, _, _ := iface.agent_get_instance(&fx.agents, "inst_coord")
+	coord.chain_id = "chain_home"
+	_, _, _ = iface.agent_save_instance(&fx.agents, coord)
+	// A stranger homed elsewhere, not in chain_runs, cannot see the task.
+	other := seed_live_chain(t, fx, "chain_other")
+	_ = seed_instance(fx, other, "inst_x", "agt_x", "br_1", "running")
+	_, xok, xerr := review_post(&fx.svc, inst_auth("inst_x"), Review_Input{task_id = "task_1", verdict = "approve", on_behalf_of = "user"})
+	testing.expectf(t, !xok && xerr.code == .Not_Found, "an unrelated instance gets not found: %v %s", xerr.code, xerr.message)
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_coord"), Review_Input{task_id = "task_1", verdict = "approve", on_behalf_of = "user"})
+	if !testing.expectf(t, rok, "approve: %s", rerr.message) do return
+	testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.Done)
+}

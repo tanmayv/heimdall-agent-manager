@@ -14,7 +14,7 @@ new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_R
 		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
 		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge,
 		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos,
-		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, update_pr=dr_update_pr,
+		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, pr_chains=dr_pr_chains, update_pr=dr_update_pr,
 		remove_pr=dr_remove_pr, link_pr_task=dr_link_pr_task, unlink_pr_task=dr_unlink_pr_task,
 		update_repo=dr_update_repo, unlink_project=dr_unlink_project, remove_repo=dr_remove_repo,
 		chains_delivery_counts=dr_chains_delivery_counts, adopt_folder=dr_adopt_folder}
@@ -340,7 +340,7 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	return chain, {}
 }
 
-dr_record_merge :: proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error {
+dr_record_merge :: proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64, worktree_gone := false) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	// A task that never reported a worktree or submitted on this hub (merged
 	// on bridge hello after an upgrade) has no row yet: make it, so the merge
@@ -396,8 +396,11 @@ WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 WHERE task_id=? AND owner_user_id=?`, via, sha, at, at, at, task_id, owner)
 		return err
 	case "conflict", "failed":
+		// The machine found no worktree on the task branch: a row that still
+		// says ready names a folder that is gone (R8-3).
 		_, err := wd_exec(conn, `UPDATE task_delivery SET state=CASE WHEN state='landed' THEN state ELSE 'attention' END,
-  source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, at, note, at, task_id, owner)
+  worktree=CASE WHEN ?=1 AND worktree='ready' THEN 'missing' ELSE worktree END,
+  source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, 1 if worktree_gone else 0, at, note, at, task_id, owner)
 		return err
 	}
 	return {}

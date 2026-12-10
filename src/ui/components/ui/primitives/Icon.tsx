@@ -108,7 +108,11 @@ export type IconName =
   | 'pin'
   | 'star'
   | 'star-filled'
-  | 'filter';
+  | 'filter'
+  | 'hand'
+  | 'moon'
+  | 'circle-check'
+  | 'dot';
 
 /** Token size scale → px (the `--icon-*` sizes: 14 / 16 / 20 / 24). */
 export type IconSize = 'sm' | 'md' | 'lg' | 'xl';
@@ -433,9 +437,21 @@ const PATHS: Record<IconName, ReactElement> = {
       <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z" />
     </g>
   ),
+  // A raised hand: something waits on the person (sidebar chain rows).
+  hand: <path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 5.5v-2a1.5 1.5 0 1 1 3 0V12M14 5.5a1.5 1.5 0 0 1 3 0V12M17 7.5a1.5 1.5 0 0 1 3 0V16a6 6 0 0 1-6 6h-1.8a6 6 0 0 1-5-2.7L7 19c-.3-.5-1.4-2.4-3.3-5.7a1.5 1.5 0 0 1 .5-2 1.9 1.9 0 0 1 2.3.3L8 13" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" />,
+  moon: <path d="M12 3h.4a7.5 7.5 0 0 0 7.9 12.4A9 9 0 1 1 12 3z" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />,
+  'circle-check': (
+    <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx={12} cy={12} r={8.5} />
+      <path d="M8.5 12l2.5 2.5 4.5-5" />
+    </g>
+  ),
+  // A filled disc sized to sit with the 14-16px outline glyphs beside it.
+  dot: <circle cx={12} cy={12} r={4.5} fill="currentColor" />,
   filter: (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+      {/* Same 15px footprint as search, so toolbar glyphs match. */}
+      <polygon points="19.5 4.5 4.5 4.5 10.4 11.6 10.4 17.4 13.6 19.5 13.6 11.6 19.5 4.5" />
     </g>
   ),
 };

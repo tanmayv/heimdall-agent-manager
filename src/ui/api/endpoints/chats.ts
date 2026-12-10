@@ -7,6 +7,7 @@ import { guardDesktopUpdateRequest } from '../../utils/desktopUpdatePreparation'
 import { vaultSendBlockFromState } from '../../utils/vaultSendGuard';
 import { noteLocalMessageSent, conversationOptionsRevision, expireConversationOptions } from '../conversationMessageEvents';
 import * as daemonApi from '../daemonApi';
+import { announceTaskChainCreated } from '../taskChainCreationEvents';
 import { apiUrl, cookieJsonFetch, cookieMutation, customQueryError, errorFromResponse } from '../cookieFetch';
 import { heimdallApi, withSessionQuery } from '../heimdallApi';
 import { isVaultArmored, encryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
@@ -240,6 +241,9 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           }
           const payload = { agent_id: agentId, ...buildRuntimePayload(runtime), initial_message: { body: encBody }, artifact_ids: artifactIds };
           const conversation = await cookieMutation('/chats', 'POST', payload);
+          // No chain was asked for, so the hub made one: the sidebar lists it now,
+          // whether or not its WS echo arrives first.
+          if (!(payload as any).chain_id && conversation?.chain_id) announceTaskChainCreated(String(conversation.chain_id));
           let instance: any = {};
           if (conversation?.agent_instance_id) {
             try { instance = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(String(conversation.agent_instance_id))}`); } catch (_err) { instance = {}; }

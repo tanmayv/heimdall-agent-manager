@@ -473,7 +473,7 @@ review_post :: proc(svc: ^Service, auth: contracts.Auth_Context, input: Review_I
 	has_target := false
 	if tid != "" {
 		t_lookup, tok_lookup, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(tid))
-		if tok_lookup && t_lookup.owner_user_id == inst.owner_user_id && (inst.chain_id == "" || string(t_lookup.chain_id) == inst.chain_id) {
+		if tok_lookup && t_lookup.owner_user_id == inst.owner_user_id && review_target_reachable(svc, inst, t_lookup) {
 			target_task = t_lookup
 			has_target = true
 		}
@@ -1582,4 +1582,15 @@ require_change_reason :: proc(input: Review_Input) -> domain.Domain_Error {
 	f := strings.trim_space(input.findings_json)
 	if f != "" && f != "[]" && f != "null" do return {}
 	return domain.domain_error(.Validation_Failed, "request_changes needs a summary or findings: post your findings first, then the verdict")
+}
+
+// review_target_reachable: a task in the instance's own chain, or in another
+// chain the instance belongs to or coordinates (a coordinator whose home chain
+// is not the chain it runs, R8). Other chains stay not found.
+@(private = "file")
+review_target_reachable :: proc(svc: ^Service, inst: domain.Agent_Instance, task: domain.Task) -> bool {
+	if inst.chain_id == "" || string(task.chain_id) == inst.chain_id do return true
+	chain, ok, _ := iface.taskchain_get_chain(svc.repo, task.chain_id)
+	if !ok || chain.owner_user_id != inst.owner_user_id do return false
+	return is_coordinator(svc, chain, inst.agent_instance_id) || instance_in_chain(svc, chain, inst)
 }

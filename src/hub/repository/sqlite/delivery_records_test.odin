@@ -900,3 +900,24 @@ test_dr_round5_no_self_remote_via_a_managed_clone_and_no_work_note :: proc(t: ^t
 	testing.expect_value(t, row.state, "no_changes")
 	testing.expect_value(t, row.note, "Done with no commits: nothing to merge.")
 }
+
+@(test)
+test_dr_failed_merge_with_no_worktree_marks_it_missing :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	dr_submit(t, &f, dr_facts())
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.worktree, "ready")
+	// A failure where the worktree still exists leaves it ready.
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "failed", "", "merge failed: push", 20).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.worktree, "ready")
+	// The machine found no worktree on the branch (R8-3).
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "", "failed", "", "merge failed: commit gone", 30, true).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect_value(t, row.worktree, "missing")
+}

@@ -185,6 +185,7 @@ App_Graph :: struct {
 	content_handlers: http.Content_Handlers,
 	taskchain_handlers: http.Taskchain_Handlers,
 	delivery_records_handlers: http.Delivery_Records_Handlers,
+	forge_handlers: http.Forge_Handlers,
 	task_prose_handlers: http.Task_Prose_Handlers,
 	search_handlers: http.Search_Handlers,
 	skills_handlers: http.Skills_Handlers,
@@ -462,6 +463,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.content = sqlite.new_content_repository(&graph.sqlite_content, &graph.db)
 	graph.repos.chain_lists = sqlite.new_chain_lists_repository(&graph.db)
 	graph.repos.delivery_records = sqlite.new_delivery_records_repository(&graph.db)
+	graph.repos.forge = sqlite.new_forge_repository(&graph.db)
 	graph.repos.taskchains = sqlite.new_taskchain_repository(&graph.sqlite_taskchains, &graph.db)
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
@@ -783,6 +785,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.task_prose_handlers = {auth=&graph.auth, db=&graph.db, engine=&graph.task_engine}
 	graph.taskchain_handlers = http.Taskchain_Handlers{bridge_runtime_registry = &graph.bridge_runtime_registry, chain_lists = &graph.repos.chain_lists, delivery_records = &graph.repos.delivery_records, chain_chat_origin = chain_chat_origin, auth = &graph.auth, taskchains = &graph.taskchains, agents = &graph.agents, content = &graph.content, projects = &graph.projects, event_bus = &graph.event_bus, task_engine = &graph.task_engine, shell_sessions = &graph.shell_session_service}
 	graph.delivery_records_handlers = http.Delivery_Records_Handlers{auth = &graph.auth, task_engine = &graph.task_engine, repo = &graph.repos.delivery_records, event_bus = &graph.event_bus, bridges = &graph.bridges, bridge_runtime_registry = &graph.bridge_runtime_registry}
+	graph.forge_handlers = http.Forge_Handlers{auth = &graph.auth, forge = &graph.repos.forge, delivery = &graph.delivery_records_handlers, api = http.FORGE_GITHUB_API,
+		config = http.Forge_GitHub_Config{app_slug = config.github_app_slug, client_id = config.github_client_id, client_secret = config.github_client_secret,
+			webhook_secret = config.github_webhook_secret, web_url = config.github_web_url, api_url = config.github_api_url, public_app_origin = config.public_app_origin}}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -1303,6 +1308,8 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/tasks/*/attempts/*/facets/*", rawptr(&graph.taskchain_handlers), http.get_task_facet_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/task-chains/*", rawptr(&graph.taskchain_handlers), http.patch_task_chain_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/members", rawptr(&graph.taskchain_handlers), http.list_chain_members_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/sidebar-agents", rawptr(&graph.taskchain_handlers), http.chain_sidebar_agents_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/chain-indicators", rawptr(&graph.taskchain_handlers), http.chain_indicators_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/task-chains/*/members", rawptr(&graph.taskchain_handlers), http.add_chain_member_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/task-chains/*/members/*", rawptr(&graph.taskchain_handlers), http.remove_chain_member_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/task-chains/*/directories", rawptr(&graph.taskchain_handlers), http.list_chain_directories_handler)
@@ -1486,6 +1493,11 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "DELETE", "/api/v1/delivery/prs/*", rawptr(&graph.delivery_records_handlers), http.delivery_pr_remove_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/delivery/prs/*/tasks", rawptr(&graph.delivery_records_handlers), http.delivery_pr_task_add_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/delivery/prs/*/tasks/*", rawptr(&graph.delivery_records_handlers), http.delivery_pr_task_remove_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/forge/github", rawptr(&graph.forge_handlers), http.forge_github_status_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/forge/github/connect", rawptr(&graph.forge_handlers), http.forge_github_connect_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/forge/github/callback", rawptr(&graph.forge_handlers), http.forge_github_callback_handler)
+	http.router_add(&graph.router, "DELETE", "/api/v1/forge/github/installations/*", rawptr(&graph.forge_handlers), http.forge_github_unlink_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/forge/github/webhook", rawptr(&graph.forge_handlers), http.forge_github_webhook_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridges/*/update", rawptr(&graph.bridge_handlers), http.bridge_update_handler)
 	// Cross-bridge agent runs: stateless relay to the target bridge (agent_run_handlers.odin).

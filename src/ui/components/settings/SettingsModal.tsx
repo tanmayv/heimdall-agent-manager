@@ -12,6 +12,7 @@ import { VoiceSettings } from './VoiceSettings';
 import BridgesPanel, { type BridgeSettingsHeading } from './BridgesPanel';
 import ProviderGroupsPanel, { ProviderGroupsHeaderAction } from './ProviderGroupsPanel';
 import { McpConnections } from './McpConnections';
+import { GitHubConnection } from './GitHubConnection';
 import ExperimentalPanel from './ExperimentalPanel';
 import DevicesPanel from './DevicesPanel';
 import LspPanel from './LspPanel';
@@ -83,7 +84,7 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     id: 'integrations',
     label: 'Integrations',
     title: 'Integrations',
-    description: 'External MCP clients connected to your account.',
+    description: 'GitHub and the external MCP clients connected to your account.',
   },
   {
     id: 'lsp',
@@ -253,7 +254,7 @@ export function SettingsModal({
       case 'telemetry':
         return <TelemetryPanel />;
       case 'integrations':
-        return <McpConnections />;
+        return <><GitHubConnection /><McpConnections /></>;
       case 'voice':
         return <VoiceSettings dismissEditorRef={dismissVoiceEditor} />;
       case 'bridges':

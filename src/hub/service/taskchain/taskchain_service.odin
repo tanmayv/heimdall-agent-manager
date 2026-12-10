@@ -1274,10 +1274,11 @@ update_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Conte
         }
     }
 
-	// Leased: requirements may change, but assignment and execution settings may not.
+	// Leased: requirements (and the title, a label) may change, but assignment
+	// and execution settings may not. A refused title made `task update
+	// --title --goal` look like the title was silently dropped (R7).
 	if task_has_work_lease(service, task.task_id) {
 		offending := make([dynamic]string, context.temp_allocator)
-		if new_title != task.title do append(&offending, "title")
 		if new_description != task.description do append(&offending, "description")
 		for k in brief_keys {
 			allowed := false

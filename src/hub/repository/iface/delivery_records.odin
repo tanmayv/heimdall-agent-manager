@@ -18,7 +18,7 @@ Delivery_Records_Repository :: struct {
 	// The task machine's worktree state. Creates the row (state working) if needed.
 	record_worktree: proc(ctx: rawptr, owner, bridge_id: string, report: domain.Delivery_Worktree_Report, at: i64) -> (chain_id: string, err: domain.Domain_Error),
 	// Merge outcome from the hub's own merge: landed, or attention with a note.
-	record_merge:   proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error,
+	record_merge:   proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64, worktree_gone := false) -> domain.Domain_Error,
 	// What the task's machine sees now. Never moves a landed row back for the
 	// same head, and keeps an attention note until the work lands.
 	record_refresh: proc(ctx: rawptr, owner, bridge_id: string, facts: domain.Delivery_Refresh_Facts, at: i64) -> (chain_id: string, err: domain.Domain_Error),
@@ -31,6 +31,9 @@ Delivery_Records_Repository :: struct {
 	// delivery view changed; a PR marked merged lands its tasks (via pr).
 	add_pr:         proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	list_prs:       proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Chain_PR, domain.Domain_Error),
+	// The chains a forge PR belongs to: those already listing its URL, and those
+	// with a task on its head branch in the repo.
+	pr_chains:      proc(ctx: rawptr, owner, url, repo_id, head_branch: string) -> ([]string, domain.Domain_Error),
 	update_pr:      proc(ctx: rawptr, owner, pr_id: string, u: domain.Chain_PR_Update, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	remove_pr:      proc(ctx: rawptr, owner, pr_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	link_pr_task:   proc(ctx: rawptr, owner, pr_id, task_id: string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),

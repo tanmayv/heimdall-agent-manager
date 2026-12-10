@@ -65,8 +65,14 @@ test_leased_task_acceptance_patch_preserves_scope_and_refreshes_lease :: proc(t:
 	// acceptance + a legacy key is still an acceptance patch
 	_, aok, aerr := update_task(&svc, owner, task.task_id, Update_Task_Input{brief_json = `{"acceptance":["corrected again"],"verify":"true"}`})
 	testing.expectf(t, aok, "owner can correct acceptance: %s", aerr.message)
+	// A rename is a label change, allowed while leased alongside a goal edit.
+	renamed, rnok, rnerr := update_task(&svc, coordinator, task.task_id, Update_Task_Input{title = "renamed", brief_json = `{"goal":"keep scope, renamed"}`, expected_requirements_revision = 3, requirements_reason = "rename"})
+	if testing.expectf(t, rnok, "leased rename with a goal edit: %s", rnerr.message) {
+		testing.expect_value(t, renamed.title, "renamed")
+		testing.expect_value(t, jsonx.extract_string(renamed.brief_json, "goal", "", true, context.temp_allocator), "keep scope, renamed")
+	}
 	for input in ([]Update_Task_Input{
-		{title = "renamed"}, {has_reviewers = true, reviewer_agent_ids = []string{"agt_rev"}}, {has_assignee = true, assignee_agent_id = "other"},
+		{description = "new instructions"}, {has_reviewers = true, reviewer_agent_ids = []string{"agt_rev"}}, {has_assignee = true, assignee_agent_id = "other"},
 	}) {
 		_, bad_ok, bad_err := update_task(&svc, owner, task.task_id, input)
 		testing.expect(t, !bad_ok && bad_err.code == .Conflict, "leased scope/assignment edits still refused")

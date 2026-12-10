@@ -927,7 +927,7 @@ function ProjectGroupItem({
 
 function NavItem({ item, active, collapsed, badge = 0, onClick }: { item: ShellRoute; active: boolean; collapsed: boolean; badge?: number; onClick?: (e: React.MouseEvent<HTMLAnchorElement>) => void }) {
   const activeClass = active
-    ? 'bg-neutral-soft text-primary font-semibold'
+    ? 'bg-neutral-soft text-primary font-medium'
     : 'text-muted hover:bg-neutral-soft hover:text-primary';
   return (
     <a
@@ -936,9 +936,9 @@ function NavItem({ item, active, collapsed, badge = 0, onClick }: { item: ShellR
       onClick={onClick}
       aria-label={collapsed ? item.label : undefined}
       title={collapsed ? item.label : item.description}
-      className={`group flex min-h-11 items-center gap-3 rounded-xl px-2.5 py-2 text-[13px] font-medium transition ${activeClass} ${collapsed ? 'justify-center' : ''}`}
+      className={`group flex min-h-11 items-center gap-2 rounded-lg px-1.5 py-2 text-[13px] transition md:min-h-8 md:py-1 ${activeClass} ${collapsed ? 'justify-center' : ''}`}
     >
-      <span aria-hidden="true" className={`grid h-5 w-5 shrink-0 place-items-center ${active ? 'text-accent' : ''}`}><Icon name={item.icon} size={17} /></span>
+      <span aria-hidden="true" className={`grid h-4 w-4 shrink-0 place-items-center ${active ? 'text-accent' : ''}`}><Icon name={item.icon} size={15} /></span>
       {!collapsed && <span className="min-w-0 flex-1 truncate">{item.label}</span>}
       {!collapsed && <UnreadBadge count={badge} debugId={`shell-nav-unread-${item.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`} />}
     </a>
@@ -2078,7 +2078,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         aria-hidden={isEffectiveCollapsed}
         className={`flex shrink-0 flex-col overflow-hidden bg-surface motion-reduce:transition-none ${
           isMobile
-            ? `fixed top-0 left-0 z-50 app-viewport-height w-80 max-w-[calc(100vw-1rem)] border-r border-subtle transition-[transform,visibility] duration-200 ease-out ${
+            ? `fixed top-0 left-0 z-50 app-viewport-height w-full transition-[transform,visibility] duration-200 ease-out ${
                 isEffectiveCollapsed ? 'invisible -translate-x-full' : 'visible translate-x-0'
               }`
             : `transition-[width,visibility] duration-200 ease-out ${
@@ -2087,11 +2087,12 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         }`}
         aria-label="Primary navigation"
       >
-        <div className="flex w-80 max-w-[calc(100vw-1rem)] min-h-0 flex-1 flex-col">
+        {/* Mobile: the drawer takes the full width; the fixed top-left cluster (z-60) keeps its close toggle. */}
+        <div className={`flex min-h-0 flex-1 flex-col ${isMobile ? 'w-full' : 'w-80'}`}>
         {/* Reserves the fixed top-left cluster's row; the update badge lives in the top bar. */}
         <div aria-hidden="true" className="window-drag shrink-0" style={{ height: chromeHeight }} />
 
-        <div ref={setSidebarScrollRoot} data-debug-id="shell-sidebar-scroll" className="min-h-0 flex-1 overflow-y-auto p-3">
+        <div ref={setSidebarScrollRoot} data-debug-id="shell-sidebar-scroll" className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           {/* Primary action: open the command palette (search + jump + new chat).
               The palette is the canonical entry point (also Cmd/Ctrl-K on desktop). */}
           <button
@@ -2104,13 +2105,13 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
             title="Search (⌘K)"
             aria-label="Search"
             aria-keyshortcuts="Meta+K Control+K"
-            className="mb-2 flex min-h-11 w-full items-center gap-2 rounded-2xl border border-subtle bg-surface-raised px-3 py-2 text-sm text-muted hover:bg-neutral-soft hover:text-primary"
+            className="mb-1.5 flex min-h-11 w-full items-center gap-2 rounded-lg border border-subtle bg-surface-raised px-2 py-1.5 text-[13px] text-muted hover:bg-neutral-soft hover:text-primary md:min-h-8"
           >
-            <Icon name="search" size={18} />
+            <Icon name="search" size={15} />
             <span className="flex-1 text-left">Search</span>
             <kbd className="rounded border border-subtle bg-surface px-1.5 py-0.5 text-[10px] font-medium text-faint">⌘K</kbd>
           </button>
-          <nav data-debug-id="shell-primary-nav" className="mt-2 space-y-0.5" aria-label="Primary destinations">
+          <nav data-debug-id="shell-primary-nav" className="space-y-px" aria-label="Primary destinations">
             {primaryNav.visible.map((item) => (
               <NavItem
                 key={item.path}
@@ -2126,9 +2127,9 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
                 data-debug-id="shell-primary-nav-toggle"
                 aria-expanded={primaryNavExpanded}
                 onClick={togglePrimaryNav}
-                className="flex min-h-11 w-full items-center gap-3 rounded-xl px-2.5 py-2 text-[13px] font-medium text-muted transition hover:bg-neutral-soft hover:text-primary"
+                className="flex min-h-11 w-full items-center gap-2 rounded-lg px-1.5 py-2 text-[13px] text-muted transition hover:bg-neutral-soft hover:text-primary md:min-h-8 md:py-1"
               >
-                <span aria-hidden="true" className="grid h-5 w-5 shrink-0 place-items-center"><Icon name={primaryNavExpanded ? 'chevron-up' : 'chevron-down'} size={17} /></span>
+                <span aria-hidden="true" className="grid h-4 w-4 shrink-0 place-items-center"><Icon name={primaryNavExpanded ? 'chevron-up' : 'chevron-down'} size={15} /></span>
                 <span className="min-w-0 flex-1 truncate text-left">{primaryNavExpanded ? 'Show less' : `Show ${primaryNav.hiddenCount} more`}</span>
               </button>
             )}

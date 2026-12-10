@@ -155,10 +155,10 @@ leased_edit_error :: proc(fields: []string) -> domain.Domain_Error {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"code":"task_leased","fields":`)
 	write_json_string_array(&b, fields)
-	strings.write_string(&b, `,"allowed":["brief.goal","brief.acceptance","priority","depends_on","requires_user_approval"],"see":"REQ-TV2-5 hold/checkpoint"}`)
+	strings.write_string(&b, `,"allowed":["title","brief.goal","brief.acceptance","priority","depends_on","requires_user_approval"],"see":"REQ-TV2-5 hold/checkpoint"}`)
 	msg := strings.concatenate({
 		"task is leased: cannot change ", strings.join(fields, ", ", context.temp_allocator),
-		" while a worker holds it. Allowed while leased: brief.goal, brief.acceptance, priority, depends_on, requires_user_approval. ",
+		" while a worker holds it. Allowed while leased: title, brief.goal, brief.acceptance, priority, depends_on, requires_user_approval. ",
 		"Hold the task at a checkpoint (REQ-TV2-5) or wait for the lease to end, then edit.",
 	}, context.temp_allocator)
 	return domain.domain_error(.Conflict, msg, strings.to_string(b))

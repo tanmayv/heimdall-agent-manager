@@ -274,6 +274,7 @@ create_agent_instance_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	inst, created, err := agent_service.create_instance(h.agents, auth_ctx, input)
 	if !created do return respond_error(err, req.request_id)
 	publish_instance_created(h.event_bus, inst)
+	publish_implicit_chain_created(h.event_bus, input.chain_id, inst)
 	b := strings.builder_make(); write_agent_instance_json(&b, inst)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }

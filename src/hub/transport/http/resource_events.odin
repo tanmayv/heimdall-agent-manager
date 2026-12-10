@@ -219,6 +219,14 @@ publish_instance_created :: proc(bus: ^events.User_Event_Bus, inst: domain.Agent
 	publish_conversation_changed(bus, domain.Chat_Conversation{conversation_id = inst.conversation_id, owner_user_id = inst.owner_user_id, agent_instance_id = inst.agent_instance_id, chain_id = inst.chain_id, updated_at = inst.updated_at}, "created")
 }
 
+// publish_implicit_chain_created announces the chain an instance creation made
+// for itself (no chain_id was asked for), so lists of chains (the sidebar)
+// show it without a reload. A chain named by the request already existed.
+publish_implicit_chain_created :: proc(bus: ^events.User_Event_Bus, requested_chain_id: string, inst: domain.Agent_Instance) {
+	if strings.trim_space(requested_chain_id) != "" || inst.chain_id == "" do return
+	publish_chain_event(bus, string(inst.owner_user_id), inst.chain_id, "created")
+}
+
 //   resource_changed resource=agent change=created|updated|archived|support_changed
 //       summary {agent_id, bridge_id?}
 // publish_agent_changed: owner is the authenticated user (agents are owner-scoped

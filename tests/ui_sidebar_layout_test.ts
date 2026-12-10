@@ -52,7 +52,7 @@ test('primary nav shows the top entries and a toggle for the rest, keeping the a
 
 test('sidebar chains share the navigation scroller; legacy chain tree and pinned rail stay removed', () => {
   assert.doesNotMatch(source, /ProjectChainTree|CollapsedPinnedChains/);
-  assert.match(source, /data-debug-id="shell-sidebar-scroll" className="min-h-0 flex-1 overflow-y-auto p-3"/);
+  assert.match(source, /data-debug-id="shell-sidebar-scroll" className="min-h-0 flex-1 overflow-y-auto px-2 py-2"/);
   // REQ-WEB-4: the Bot entry sits between the primary nav and the task chains.
   assert.match(source, /<\/nav>\s*<SidebarBot\b[^\n]*\/>\s*<SidebarTaskChains/);
   assert.match(source, /data-debug-id="shell-sidebar-account" className={`shrink-0 border-t/);

@@ -1004,8 +1004,12 @@ MIGRATION_373_EXTENSION_VERSION_SYNC :: #load("migrations/373_extension_version_
 
 MIGRATION_374_EXTENSION_VERSION_SYNC :: #load("migrations/374_extension_version_sync_0_5_151.sql", string)
 MIGRATION_375_DROP_WORK_DELIVERY_ENGINE :: #load("migrations/375_drop_work_delivery_engine.sql", string)
+MIGRATION_377_CHAIN_LIVE_AGENTS_STATES :: #load("migrations/377_chain_live_agents_states.sql", string)
 
 MIGRATION_376_EXTENSION_VERSION_SYNC :: #load("migrations/376_extension_version_sync_0_5_152.sql", string)
+MIGRATION_378_FORGE_GITHUB :: #load("migrations/378_forge_github.sql", string)
+
+MIGRATION_379_EXTENSION_VERSION_SYNC :: #load("migrations/379_extension_version_sync_0_5_153.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1441,6 +1445,9 @@ migration_order :: [?]string {
 	"374_extension_version_sync_0_5_151.sql",
 	"375_drop_work_delivery_engine.sql",
 	"376_extension_version_sync_0_5_152.sql",
+	"377_chain_live_agents_states.sql",
+	"378_forge_github.sql",
+	"379_extension_version_sync_0_5_153.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2046,13 +2053,13 @@ run_migrations :: proc(
 		// 260 on a database with owner legacy source fences: a fence trigger
 		// reads task_leases.review_role, so the variant that keeps that column
 		// runs under the same ledger name.
-		if (name == "260_drop_fleet_roles.sql" || name == "308_work_delivery.sql" || name == "311_work_delivery_actions.sql") &&
+		if (name == "260_drop_fleet_roles.sql" || name == "308_work_delivery.sql" || name == "311_work_delivery_actions.sql" || name == "377_chain_live_agents_states.sql") &&
 		   owner_legacy_fences_present(conn) {
 			base_sql := sql
 			switch name {
 			case "260_drop_fleet_roles.sql":
 				sql = strings.clone(MIGRATION_260_DROP_FLEET_ROLES_OWNER_LEGACY)
-			case "308_work_delivery.sql":
+			case "308_work_delivery.sql", "377_chain_live_agents_states.sql":
 				sql, _ = strings.replace_all(base_sql, "/* writable chain */ 1",
 					"NOT EXISTS (SELECT 1 FROM owner_legacy_migrations m WHERE m.chain_id=task_chains.chain_id AND m.state IN ('frozen','imported'))")
 			case "311_work_delivery_actions.sql":
@@ -2109,7 +2116,9 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "379_extension_version_sync_0_5_153.sql" do return strings.clone(MIGRATION_379_EXTENSION_VERSION_SYNC)
 	if name == "376_extension_version_sync_0_5_152.sql" do return strings.clone(MIGRATION_376_EXTENSION_VERSION_SYNC)
+	if name == "378_forge_github.sql" do return strings.clone(MIGRATION_378_FORGE_GITHUB)
 	if name == "374_extension_version_sync_0_5_151.sql" do return strings.clone(MIGRATION_374_EXTENSION_VERSION_SYNC)
 	if name == "373_extension_version_sync_0_5_150.sql" do return strings.clone(MIGRATION_373_EXTENSION_VERSION_SYNC)
 	if name == "370_extension_version_sync_0_5_149.sql" do return strings.clone(MIGRATION_370_EXTENSION_VERSION_SYNC)
@@ -2123,6 +2132,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "371_delivery_prs.sql" do return strings.clone(MIGRATION_371_DELIVERY_PRS)
 	if name == "372_folder_chains_to_repos.sql" do return strings.clone(MIGRATION_372_FOLDER_CHAINS_TO_REPOS)
 	if name == "375_drop_work_delivery_engine.sql" do return strings.clone(MIGRATION_375_DROP_WORK_DELIVERY_ENGINE)
+	if name == "377_chain_live_agents_states.sql" do return strings.clone(MIGRATION_377_CHAIN_LIVE_AGENTS_STATES)
 	if name == "362_extension_version_sync_0_5_145.sql" do return strings.clone(MIGRATION_362_EXTENSION_VERSION_SYNC)
 	if name == "361_extension_version_sync_0_5_144.sql" do return strings.clone(MIGRATION_361_EXTENSION_VERSION_SYNC)
 	if name == "360_bridge_telemetry_global.sql" do return strings.clone(MIGRATION_360_BRIDGE_TELEMETRY_GLOBAL)
