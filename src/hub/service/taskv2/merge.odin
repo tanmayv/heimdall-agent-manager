@@ -61,6 +61,9 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 	}
 	if bridge_id == "" || (only_bridge != "" && bridge_id != only_bridge) do return
 	if info, has_repo := delivery_task_repo(svc, task); has_repo {
+		// Work in an open PR lands when the PR merges, not by the hub's merge;
+		// the merge stays pending, so dependents wait (delivery_prs_changed).
+		if delivery_task_open_pr(svc, task) do return
 		append(&u.effects.merges, Merge_Effect{
 			attempt_no = task.attempt_no,
 			completion_event_id = merge_completion_event_id(evs),
@@ -250,16 +253,28 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	initial_events, initial_err := iface.taskchain_list_events_by_task(svc.repo, initial.task_id, initial.owner_user_id)
 	if initial_err.code != .None || merge_completion_event_id(initial_events) != m.completion_event_id do return
 	command_id := merge_command_id(string(initial.task_id), initial.attempt_no, m.completion_event_id, merge_failures_since(initial_events, m.completion_event_id))
-	reply, ok, err := project.bridge_command_send_runtime_wait(svc.bridge_command_sink, project.Runtime_Command{
-		bridge_id  = m.bridge_id,
-		command_id = command_id,
-		body_json  = merge_command_json(command_id, m),
-	}, MERGE_TIMEOUT_MS)
+	// A merged PR already landed the work: record it without asking the machine.
+	landed_row, landed_by_pr := domain.Task_Delivery{}, false
+	if m.repo_id != "" do landed_row, landed_by_pr = delivery_landed_by_pr(svc, initial)
+	reply: string
+	ok: bool
+	err: domain.Domain_Error
+	if !landed_by_pr {
+		reply, ok, err = project.bridge_command_send_runtime_wait(svc.bridge_command_sink, project.Runtime_Command{
+			bridge_id  = m.bridge_id,
+			command_id = command_id,
+			body_json  = merge_command_json(command_id, m),
+		}, MERGE_TIMEOUT_MS)
+	}
 	defer if ok do delete(reply)
 
 	outcome := Merge_Outcome.Failed
 	detail := err.message
 	if ok do outcome, detail = parse_merge_reply(reply)
+	if landed_by_pr {
+		outcome, detail = .Merged, ""
+		reply = fmt.tprintf(`{{"ok":true,"head":"%s","mode":"pr","landed_via":"pr"}}`, landed_row.landed_sha)
+	}
 
 
 	p := json_begin()

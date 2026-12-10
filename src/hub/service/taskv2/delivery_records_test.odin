@@ -241,3 +241,52 @@ test_failed_repo_merge_retries_under_a_new_command_id :: proc(t: ^testing.T) {
 	row, _, _ = records.task_delivery(records.ctx, "u1", "task_mr")
 	testing.expect_value(t, row.state, "landed")
 }
+
+@(test)
+test_work_in_an_open_pr_waits_for_the_pr_to_merge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "dr_pr_wait")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	fx.svc.delivery_records = &records
+	chain := seed_live_chain(t, fx, "chain_pr")
+	seed_fleet(fx, chain, "agt_w")
+	seed_fleet(fx, chain, "agt_r")
+	seed_instance(fx, chain, "inst_pr", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_pr_r", "agt_r", "br_1", "idle")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", remote_url_norm = "https://github.com/acme/app", default_branch = "main", created_at = 1}, "")
+	_ = publish_task(t, fx, chain, "task_pr", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
+	if !testing.expect(t, dr_attach_repo(fx, "task_pr", repo.repo_id)) do return
+	confirm_holder(fx, "inst_pr")
+	head :: "2222222222222222222222222222222222222222"
+	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_pr"), {summary = "done", vcs_json = `{"head":"` + head + `","workdir":"/w","branch":"heimdall/task_pr","pushed":true,
+		"submitted_commits":{"state":"complete","base_sha":"1111111111111111111111111111111111111111","commits":["` + head + `"]}}`})
+	if !testing.expect(t, sok, err.message) do return
+	change, perr := records.add_pr(records.ctx, "u1", {chain_id = string(chain.chain_id), url = "https://github.com/acme/app/pull/9", head_branch = "heimdall/task_pr"}, nil, 10)
+	if !testing.expect(t, perr.code == .None, perr.message) do return
+	testing.expect_value(t, len(change.tasks), 1)
+	confirm_holder(fx, "inst_pr_r")
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_pr_r"), {verdict = "approve"})
+	if !testing.expect(t, rok, rerr.message) do return
+
+	// Approved while in an open PR: no hub merge; the merge stays pending.
+	done := get_task(fx, "task_pr")
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, done.task_id, done.owner_user_id)
+	u, uok, _ := begin_uow(&fx.svc)
+	if !testing.expect(t, uok) do return
+	effect_merge_worktree(&fx.svc, &u, done, evs)
+	testing.expect_value(t, len(u.effects.merges), 0)
+	_, _ = end_uow(&fx.svc, &u, false)
+	testing.expect_value(t, task_merge_status(&fx.svc, done).state, "pending")
+
+	// The PR merges: the task's merge is recorded as landed by the PR.
+	merged, merr := records.update_pr(records.ctx, "u1", change.pr.pr_id, {state = "merged", merge_sha = "5555555555555555555555555555555555555555"}, 20)
+	if !testing.expect(t, merr.code == .None, merr.message) do return
+	testing.expect(t, delivery_prs_changed(&fx.svc, "u1", merged.tasks).code == .None)
+	status := task_merge_status(&fx.svc, get_task(fx, "task_pr"))
+	testing.expect_value(t, status.state, "merged")
+	testing.expect_value(t, status.detail, "pr")
+	row, _, _ := records.task_delivery(records.ctx, "u1", "task_pr")
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.landed_via, "pr")
+}

@@ -359,7 +359,7 @@ dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string,
   worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='merge', observed_at=?, note=?, updated_at=?
 WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 		return err
-	case "landed_ancestry", "landed_patch":
+	case "landed_ancestry", "landed_patch", "landed_pr":
 		// Already in the destination before the merge: keep an earlier landing
 		// record (from a refresh) as it is; otherwise record how it got there.
 		// A no-changes task stays no_changes.

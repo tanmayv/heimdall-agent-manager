@@ -3,6 +3,7 @@ package taskv2
 import "core:encoding/json"
 import "core:strings"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 
 // delivery_record_submit writes the task's delivery row from an accepted
 // submit's vcs facet, inside the submit's unit of work. Tasks without a repo
@@ -101,12 +102,70 @@ delivery_record_merge :: proc(svc: ^Service, u: ^Uow, task: domain.Task, outcome
 		kind, note = "merged", ""
 		// Already in the destination before the merge ran (merged or
 		// cherry-picked by hand): no merge commit was made.
-		if landed_via == "ancestry" || landed_via == "patch" do kind = strings.concatenate({"landed_", landed_via}, context.temp_allocator)
+		if landed_via == "ancestry" || landed_via == "patch" || landed_via == "pr" do kind = strings.concatenate({"landed_", landed_via}, context.temp_allocator)
 	case .Conflict: kind, note = "conflict", strings.concatenate({"conflict: ", detail}, context.temp_allocator)
 	case .Failed:
 	}
 	if len(note) > 500 do note = note[:500]
 	if err := repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), kind, head, note, now_ms(svc.clock)); err.code != .None do return err
 	effect_publish_delivery(u, task)
+	return {}
+}
+
+// delivery_task_row is the task's delivery row (with its PR), if it has one.
+delivery_task_row :: proc(svc: ^Service, task: domain.Task) -> (domain.Task_Delivery, bool) {
+	repo := svc.delivery_records
+	if repo == nil || repo.task_delivery == nil do return {}, false
+	row, found, err := repo.task_delivery(repo.ctx, string(task.owner_user_id), string(task.task_id))
+	return row, found && err.code == .None
+}
+
+// delivery_task_open_pr: the task's work is in an open (or draft) PR, so the
+// PR lands it, not the hub's own merge.
+delivery_task_open_pr :: proc(svc: ^Service, task: domain.Task) -> bool {
+	row, found := delivery_task_row(svc, task)
+	if !found do return false
+	ref, has := row.pr.?
+	return has && (ref.state == "open" || ref.state == "draft")
+}
+
+// delivery_landed_by_pr: a merged PR already landed the task's work.
+delivery_landed_by_pr :: proc(svc: ^Service, task: domain.Task) -> (domain.Task_Delivery, bool) {
+	row, found := delivery_task_row(svc, task)
+	return row, found && row.state == "landed" && row.landed_via == "pr"
+}
+
+// delivery_prs_changed runs after a PR was added, changed or lost tasks. For
+// each done task whose merge is still pending: a merged PR that landed it
+// records the merge (its dependents may go on); a task no longer in an open
+// PR goes back to the hub's own merge. Tasks in an open PR keep waiting.
+delivery_prs_changed :: proc(svc: ^Service, owner: string, task_ids: []string) -> domain.Domain_Error {
+	if svc == nil || svc.uow_factory == nil || svc.repo == nil do return {}
+	for id in task_ids {
+		u, ok, err := begin_uow(svc)
+		if !ok do return err
+		task, found, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(id))
+		if !found || string(task.owner_user_id) != owner || task.state != .Done { _, _ = end_uow(svc, &u, false); continue }
+		evs, eerr := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
+		if eerr.code != .None || !merge_pending(evs) || !workflow_merge_allowed(svc, task) { _, _ = end_uow(svc, &u, false); continue }
+		if row, landed := delivery_landed_by_pr(svc, task); landed {
+			p := json_begin()
+			json_str(&p, "branch", row.branch)
+			json_str(&p, "into", row.dest_ref)
+			json_str(&p, "head", row.landed_sha)
+			json_str(&p, "mode", "pr")
+			if ref, has := row.pr.?; has do json_str(&p, "detail", ref.url)
+			saved, _, rok, _ := record_event(svc, &u, task, hub_actor(), EV_MERGED, json_end(&p))
+			if rok do rok, _ = after_chain_change(svc, &u, saved.chain_id, saved.owner_user_id, .Task_Updated)
+			_, _ = end_uow(svc, &u, rok)
+			continue
+		}
+		if !delivery_task_open_pr(svc, task) {
+			effect_merge_worktree(svc, &u, task, evs)
+			_, _ = end_uow(svc, &u, true)
+			continue
+		}
+		_, _ = end_uow(svc, &u, false)
+	}
 	return {}
 }
