@@ -357,3 +357,17 @@ recall_citation_excerpt_caps_on_a_rune_boundary :: proc(t: ^testing.T) {
 	testing.expect(t, utf8.valid_string(got))
 	testing.expect_value(t, recall_citation_excerpt("  a \n\t b  "), "a b")
 }
+
+@(test)
+recall_citation_label_caps_an_indexed_message_title :: proc(t: ^testing.T) {
+	index, opened := task_chain_search_index_open()
+	testing.expect(t, opened)
+	defer task_chain_search_index_close(&index)
+	title := strings.concatenate({"  Ship\n\nthe ", strings.repeat("x", RECALL_CITATION_EXCERPT_MAX, context.temp_allocator)}, context.temp_allocator)
+	testing.expect(t, task_chain_search_index_upsert(&index, {kind = "message", id = "msg_titled", conversation_id = "chat_c0", title = title, description = "body"}))
+	label := recall_citation_label(&index, "msg_titled")
+	testing.expect(t, strings.has_prefix(label.title, "Ship the x"), label.title)
+	testing.expect(t, strings.has_suffix(label.title, "…"), label.title)
+	testing.expect(t, len(label.title) <= RECALL_CITATION_EXCERPT_MAX + len("…"))
+	testing.expect_value(t, label.conversation_id, "chat_c0")
+}

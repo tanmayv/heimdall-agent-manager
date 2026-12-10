@@ -505,10 +505,12 @@ recall_citation_message_label :: proc(index: ^Task_Chain_Search_Index, item_id: 
 	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return {}
 	defer _ = sqlite3_finalize(stmt)
 	if !task_chain_search_bind_text(stmt, 1, item_id) || sqlite3_step(stmt) != TASK_CHAIN_SEARCH_SQLITE_ROW do return {}
+	// The hub feed sends messages without a title; should one be indexed, it is
+	// capped and collapsed the same way so a row never shows an unbounded line.
 	title := recall_citations_column(stmt, 0)
-	if title == "" do title = recall_citation_excerpt(recall_citations_column(stmt, 1))
+	if title == "" do title = recall_citations_column(stmt, 1)
 	return {
-		title = strings.clone(title, context.temp_allocator),
+		title = recall_citation_excerpt(title),
 		conversation_id = strings.clone(recall_citations_column(stmt, 2), context.temp_allocator),
 	}
 }
