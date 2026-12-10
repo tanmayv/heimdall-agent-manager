@@ -510,3 +510,9 @@ bridge_browser_windows_safe_root :: proc(path: win.LPCWSTR, sid: win.PSID) -> bo
 	}
 	return true
 }
+
+// bridge_os_is_writable: Windows ACLs are not inspected; a path that exists is
+// assumed writable (the push itself reports a refusal).
+bridge_os_is_writable :: proc(path: string) -> bool {
+	return os.exists(path)
+}

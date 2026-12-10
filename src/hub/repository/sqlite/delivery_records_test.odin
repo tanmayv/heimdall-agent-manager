@@ -397,3 +397,28 @@ test_dr_started_task_keeps_its_repo :: proc(t: ^testing.T) {
 	_, after := f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", b.repo_id, "")
 	testing.expect(t, after.code == .None, after.message)
 }
+
+// #10: inheriting a repo on insert must not corrupt the task search index.
+// The inheritance trigger updates the new row before the index's insert
+// trigger runs; an index update trigger that fired for any column then
+// deleted a row the index never had (SQLITE_CORRUPT on the next search).
+@(test)
+test_dr_inherited_repo_keeps_the_search_index_sound :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "release")
+	for i in 3 ..< 8 {
+		testing.expect(t, exec(&f.conn, fmt.tprintf("INSERT INTO tasks(task_id,chain_id,owner_user_id,title,description,created_at,updated_at) VALUES('task_s%d','chain_a','alice','Searchable %d','body words %d','2026-01-0%d','')", i, i, i, i)))
+	}
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_s3", "", "")
+	testing.expect(t, exec(&f.conn, "INSERT INTO tasks_fts(tasks_fts, rank) VALUES('integrity-check', 1)"), "tasks_fts integrity-check failed")
+	testing.expect(t, exec(&f.conn, "UPDATE tasks SET title='Renamed searchable' WHERE task_id='task_s4'"))
+	testing.expect(t, exec(&f.conn, "INSERT INTO tasks_fts(tasks_fts, rank) VALUES('integrity-check', 1)"), "tasks_fts integrity-check failed after a rename")
+	stmt, err := wd_prepare(&f.conn, "SELECT count(*) FROM tasks_fts WHERE tasks_fts MATCH 'renamed'", nil)
+	if testing.expect(t, err.code == .None, err.message) {
+		defer sqlite3_finalize(stmt)
+		testing.expect(t, sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int64(stmt, 0) == 1)
+	}
+}

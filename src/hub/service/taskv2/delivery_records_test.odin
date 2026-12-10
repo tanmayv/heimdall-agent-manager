@@ -1,5 +1,6 @@
 package taskv2
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -44,8 +45,7 @@ test_delivery_row_is_written_by_an_accepted_submit :: proc(t: ^testing.T) {
 	confirm_holder(fx, "inst_dr")
 	repo, rerr := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", default_branch = "main", created_at = 1}, "")
 	if !testing.expect(t, rerr.code == .None, rerr.message) do return
-	_, serr := records.set_task_repo(records.ctx, "u1", "task_dr", repo.repo_id, "")
-	if !testing.expect(t, serr.code == .None, serr.message) do return
+	if !testing.expect(t, dr_attach_repo(fx, "task_dr", repo.repo_id)) do return
 	head :: "2222222222222222222222222222222222222222"
 	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_dr"), {
 		summary = "done", vcs_json = `{"head":"` + head + `","workdir":"/w","branch":"heimdall/task_dr","dirty":false,"pushed":true,
@@ -84,8 +84,9 @@ test_repo_task_is_placed_merged_and_marked_landed :: proc(t: ^testing.T) {
 	seed_instance(fx, chain, "inst_rm_r", "agt_r", "br_1", "idle")
 	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "tanmayv/app", vcs = "git", remote_url_norm = "https://github.com/tanmayv/app", clone_url = "git@github.com:tanmayv/app.git", default_branch = "main", created_at = 1}, "")
 	_ = publish_task(t, fx, chain, "task_rm", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
-	_, serr := records.set_task_repo(records.ctx, "u1", "task_rm", repo.repo_id, "")
-	if !testing.expect(t, serr.code == .None, serr.message) do return
+	// Publishing started the task (an idle worker matched): attach the repo
+	// directly, as if it had been set before the start.
+	if !testing.expect(t, dr_attach_repo(fx, "task_rm", repo.repo_id)) do return
 
 	// The pack names the repo; the bridge picks the paths.
 	task := get_task(fx, "task_rm")
@@ -150,10 +151,90 @@ test_new_task_inherits_the_chains_repo :: proc(t: ^testing.T) {
 	seed_fleet(fx, chain, "agt_w")
 	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", default_branch = "main", created_at = 1}, "")
 	_ = publish_task(t, fx, chain, "task_first", brief = `{"goal":"g","assignee":"agt_w"}`)
-	_, _ = records.set_task_repo(records.ctx, "u1", "task_first", repo.repo_id, "release")
+	if !testing.expect(t, dr_attach_repo(fx, "task_first", repo.repo_id, "release")) do return
 	_ = publish_task(t, fx, chain, "task_second", brief = `{"goal":"g","assignee":"agt_w"}`)
 	info, found, _ := records.task_repo(records.ctx, "u1", "task_second")
 	if !testing.expect(t, found) do return
 	testing.expect_value(t, info.repo_id, repo.repo_id)
 	testing.expect_value(t, info.dest, "release")
+}
+
+// dr_attach_repo gives a task its repo without the started-task guard.
+@(private = "file")
+dr_attach_repo :: proc(fx: ^Fixture, task, repo: string, dest := "") -> bool {
+	return sqlite.exec(&fx.conn, fmt.tprintf("UPDATE tasks SET repo_id='%s', dest_ref='%s' WHERE task_id='%s';", repo, dest, task))
+}
+
+@(private = "file")
+Dr_Tries :: struct { ids: [dynamic]string, fail_first: bool }
+
+@(private = "file")
+dr_fail_then_merge :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+	tries := (^Dr_Tries)(raw)
+	append(&tries.ids, strings.clone(command.command_id, context.temp_allocator))
+	if len(tries.ids) == 1 && tries.fail_first do return strings.clone(`{"ok":false,"detail":"push to origin failed: permission denied"}`), true, {}
+	return strings.clone(`{"ok":true,"head":"4444444444444444444444444444444444444444","mode":"merge"}`), true, {}
+}
+
+// #21: a failed merge-back is retried under a new command id (the bridge keeps
+// each try's reply under its id), and the retry lands.
+@(test)
+test_failed_repo_merge_retries_under_a_new_command_id :: proc(t: ^testing.T) {
+	testing.expect_value(t, merge_command_id("task_x", 1, 42, 0), "cmd_merge_task_x_1_42")
+	testing.expect_value(t, merge_command_id("task_x", 1, 42, 2), "cmd_merge_task_x_1_42_r2")
+	evs := []domain.Task_Event{{event_id = 40, kind = EV_MERGE_FAILED}, {event_id = 42, kind = EV_APPROVED}, {event_id = 43, kind = EV_MERGE_FAILED}, {event_id = 44, kind = EV_MERGE_CONFLICT}}
+	testing.expect_value(t, merge_failures_since(evs, 42), 1)
+
+	fx, log, ok := lease_fixture(t, "dr_merge_retry")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	fx.svc.delivery_records = &records
+	chain := seed_live_chain(t, fx, "chain_mr")
+	seed_fleet(fx, chain, "agt_w")
+	seed_fleet(fx, chain, "agt_r")
+	seed_instance(fx, chain, "inst_mr", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_mr_r", "agt_r", "br_1", "idle")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", remote_url_norm = "file:///srv/origin.git", clone_url = "/srv/origin.git", default_branch = "main", created_at = 1}, "")
+	_ = publish_task(t, fx, chain, "task_mr", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
+	if !testing.expect(t, dr_attach_repo(fx, "task_mr", repo.repo_id)) do return
+	confirm_holder(fx, "inst_mr")
+	head :: "2222222222222222222222222222222222222222"
+	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_mr"), {summary = "done", vcs_json = `{"head":"` + head + `","workdir":"/w","branch":"heimdall/task_mr",
+		"submitted_commits":{"state":"complete","base_sha":"1111111111111111111111111111111111111111","commits":["` + head + `"]}}`})
+	if !testing.expect(t, sok, err.message) do return
+	confirm_holder(fx, "inst_mr_r")
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_mr_r"), {verdict = "approve"})
+	if !testing.expect(t, rok, rerr.message) do return
+
+	tries := Dr_Tries{ids = make([dynamic]string, context.temp_allocator), fail_first = true}
+	sink := fx.svc.bridge_command_sink
+	defer fx.svc.bridge_command_sink = sink
+	fx.svc.bridge_command_sink = {ctx = &tries, send_runtime_command_wait = dr_fail_then_merge}
+	run_one := proc(t: ^testing.T, fx: ^Fixture) {
+		done := get_task(fx, "task_mr")
+		evs, _ := iface.taskchain_list_events_by_task(&fx.repo, done.task_id, done.owner_user_id)
+		u, uok, _ := begin_uow(&fx.svc)
+		if !testing.expect(t, uok) do return
+		effect_merge_worktree(&fx.svc, &u, done, evs)
+		if !testing.expect_value(t, len(u.effects.merges), 1) { _, _ = end_uow(&fx.svc, &u, false); return }
+		m := u.effects.merges[0]
+		clear(&u.effects.merges)
+		_, _ = end_uow(&fx.svc, &u, true)
+		run_merge(&fx.svc, m)
+	}
+	run_one(t, fx)
+	testing.expect_value(t, task_merge_status(&fx.svc, get_task(fx, "task_mr")).state, "failed")
+	row, _, _ := records.task_delivery(records.ctx, "u1", "task_mr")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect(t, strings.contains(row.note, "permission denied"), row.note)
+
+	run_one(t, fx) // what task recheck queues
+	if testing.expect_value(t, len(tries.ids), 2) {
+		testing.expect(t, tries.ids[0] != tries.ids[1], "the retry reused the failed try's command id")
+		testing.expect(t, strings.has_suffix(tries.ids[1], "_r1"), tries.ids[1])
+	}
+	testing.expect_value(t, task_merge_status(&fx.svc, get_task(fx, "task_mr")).state, "merged")
+	row, _, _ = records.task_delivery(records.ctx, "u1", "task_mr")
+	testing.expect_value(t, row.state, "landed")
 }
