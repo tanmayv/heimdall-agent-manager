@@ -223,3 +223,26 @@ test_lease_stall_chain_override_and_hub_disable :: proc(t: ^testing.T) {
 		testing.expect_value(t, notice_count(notices, "lease_stalled"), 0)
 	}
 }
+
+// A repo change on an in-progress task tells its worker to move (R: repo
+// updates while in progress); a task nobody holds gets no notice.
+@(test)
+test_repo_moved_nudges_the_worker_of_an_in_progress_task :: proc(t: ^testing.T) {
+	fx, log, _, _, ok := stall_fixture(t, "repo_moved")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	if !testing.expect_value(t, get_task(fx, "task_1").state, domain.Task_State.In_Progress) do return
+	err := delivery_repo_moved(&fx.svc, string(get_task(fx, "task_1").owner_user_id), "task_1", "acme/old", "acme/new")
+	testing.expect(t, err.code == .None, err.message)
+	found := false
+	for c in log.cmds {
+		if jsonx.extract_string(c.body_json, "origin", "", true, context.temp_allocator) != "taskv2_nudge" do continue
+		if jsonx.extract_string(c.body_json, "agent_instance_id", "", true, context.temp_allocator) != "inst_w1" do continue
+		found = found || strings.contains(c.body_json, "repo changed: task task_1 now delivers to acme/new (was acme/old)")
+	}
+	testing.expect(t, found, "the worker is told where to continue")
+	// Someone else's task id: nothing is sent.
+	wake_log_reset(log)
+	_ = delivery_repo_moved(&fx.svc, "someone_else", "task_1", "a", "b")
+	testing.expect_value(t, len(log.cmds), 0)
+}

@@ -166,10 +166,21 @@ task_repo_set_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	dest := strings.trim_prefix(strings.trim_space(body.dest_ref), "refs/heads/")
 	if dest != "" && (body.repo_id == "" || !delivery_ref_ok(dest)) do return respond_error(delivery_invalid("dest_ref must be a valid branch name and needs a repo_id"), req.request_id)
 	task := path_part(req.path, 4)
+	before, had_repo, _ := h.repo.task_repo(h.repo.ctx, auth.user_id, task)
 	saved, err := h.repo.set_task_repo(h.repo.ctx, auth.user_id, task, strings.trim_space(body.repo_id), dest)
 	if err.code != .None do return respond_error(err, req.request_id)
 	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", task, DELIVERY_CHANGED, delivery_changed_summary(task, saved.chain_id))
 	out := Task_Repo_Assigned{task_id = saved.task_id, repo_id = saved.repo_id, dest_ref = saved.dest_ref}
+	// A task in progress that changed repo: its worker moves to the new one.
+	from_id := before.repo_id if had_repo else ""
+	if from_id != saved.repo_id && h.task_engine != nil {
+		after, has_after, _ := h.repo.task_repo(h.repo.ctx, auth.user_id, task)
+		to_name := after.name if has_after else ""
+		from_name := before.name if had_repo else ""
+		if nerr := taskv2.delivery_repo_moved(h.task_engine, auth.user_id, task, from_name, to_name); nerr.code != .None {
+			out.warning = "the repo changed, but the task's worker could not be told; it moves on its next lease next"
+		}
+	}
 	if dest != "" && saved.repo_id != "" do out.warning = delivery_dest_warning(h, auth, task, dest)
 	return respond_success_typed(out, req.request_id, auth_ctx_server_time(req))
 }

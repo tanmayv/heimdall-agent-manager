@@ -142,11 +142,13 @@ dr_set_task_repo :: proc(ctx: rawptr, owner, task_id, repo_id, dest_ref: string)
 	found, err := dr_exists(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=?", task_id, owner)
 	if err.code != .None do return {}, err
 	if !found do return {}, dr_missing("task not found")
-	// A started task's worktree belongs to its repo: moving it mid-attempt would
-	// strand that worktree and its commits. Only the destination may change then.
-	moving, merr := dr_exists(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=? AND state IN ('in_progress','in_review') AND coalesce(repo_id,'')<>?", task_id, owner, repo_id)
+	// Submitted work names a commit of its repo: the review and merge are of
+	// that commit, so the repo stays until the review ends. A task in progress
+	// may move: its worker is told and continues in a worktree of the new repo
+	// (the old worktree and branch stay on the machine).
+	moving, merr := dr_exists(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=? AND state='in_review' AND coalesce(repo_id,'')<>?", task_id, owner, repo_id)
 	if merr.code != .None do return {}, merr
-	if moving do return {}, domain.domain_error(.Conflict, "the task has started: its repo can only change before it starts or after it finishes")
+	if moving do return {}, domain.domain_error(.Conflict, "the task is in review: its repo can change once the review ends", `{"code":"task_in_review"}`)
 	resolved := ""
 	if repo_id != "" {
 		repo, rerr := dr_get_repo(conn, owner, repo_id)

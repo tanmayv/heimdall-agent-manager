@@ -105,7 +105,7 @@ function RepoPicker({ taskId, chainId, currentRepoId, currentDest, commits, onDo
   const repoName = (repos.data || []).find((r) => r.repo_id === repoId)?.name || repoId;
   if (confirming) {
     return <Alert tone="warning" title={`Change repo to ${repoName || 'none'}?`}>
-      <p className="mb-3">This task has {commits} {commits === 1 ? 'commit' : 'commits'} on the current repo. They won't move. They stay saved and show in Attempts, and the agent starts again in the new repo.</p>
+      <p className="mb-3">This task has {commits} {commits === 1 ? 'commit' : 'commits'} on the current repo. They won't move: they stay on that repo's task branch on the agent's machine. If an agent is working on it, it's told to continue in the new repo.</p>
       <div className="flex justify-end gap-2">
         <Button size="sm" variant="secondary" data-debug-id="ticket-delivery-repo-keep" onClick={() => setConfirming(false)}>Keep current repo</Button>
         <Button size="sm" variant="primary" data-debug-id="ticket-delivery-repo-confirm" loading={state.isLoading} onClick={() => void save(true)}>Change repo</Button>
