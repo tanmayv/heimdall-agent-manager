@@ -28,6 +28,13 @@ export const SerializeAddon = (
 export const MAX_DELTA_BYTES = 1024 * 1024;
 
 /**
+ * Most saved sessions kept at once (REQ-MEM-UI-2). Each holds a serialized screen plus up to
+ * MAX_DELTA_BYTES of deltas; past this the least recently used session that is not mounted is
+ * evicted. Its pane self-heals from the full `screen` frame the server sends on reconnect.
+ */
+export const MAX_SAVED_SESSIONS = 8;
+
+/**
  * Saved state interface satisfying both PROJECT.md Contract and DISPATCH.md specifications
  */
 export interface SavedTerminalState {
@@ -77,9 +84,30 @@ export interface TerminalRestorationData {
 }
 
 export class TerminalSessionRegistry {
+  // Map iteration order is insertion order; `touch` re-inserts, so the first key is the LRU.
   private sessions = new Map<string, SavedTerminalState>();
   private activeSessions = new Set<string>();
   private serializeAddons = new Map<string, SerializeAddonType>();
+
+  constructor(private readonly maxSessions: number = MAX_SAVED_SESSIONS) {}
+
+  /** Marks `sessionId` most recently used and evicts past the cap (REQ-MEM-UI-2). */
+  private touch(sessionId: string, state: SavedTerminalState): void {
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, state);
+    if (this.sessions.size <= this.maxSessions) return;
+    for (const id of this.sessions.keys()) {
+      if (this.sessions.size <= this.maxSessions) break;
+      // A mounted pane's entry is in use; its own unmount or close settles it.
+      if (id === sessionId || this.activeSessions.has(id)) continue;
+      this.sessions.delete(id);
+    }
+  }
+
+  /** Number of sessions with saved state (inspection / tests). */
+  get size(): number {
+    return this.sessions.size;
+  }
 
   // --------------------------------------------------------------------------
   // Addon Lifecycle Integration
@@ -178,7 +206,7 @@ export class TerminalSessionRegistry {
       isSized: true,
     };
 
-    this.sessions.set(sessionId, state);
+    this.touch(sessionId, state);
   }
 
   /**
@@ -240,10 +268,11 @@ export class TerminalSessionRegistry {
         rows: 24,
         isSized: false,
       };
-      this.sessions.set(sessionId, state);
+      this.touch(sessionId, state);
       return;
     }
 
+    this.touch(sessionId, state);
     state.deltaBuffer.push(safeChunk);
     state.totalDeltaBytes += safeChunk.byteLength;
     state.updatedAt = Date.now();
@@ -303,6 +332,7 @@ export class TerminalSessionRegistry {
   consumeRestorationData(sessionId: string): TerminalRestorationData | null {
     const state = this.sessions.get(sessionId);
     if (!state) return null;
+    this.touch(sessionId, state);
 
     const wasTruncated = state.truncated;
     const deltas = this.drainSessionDeltas(sessionId);
