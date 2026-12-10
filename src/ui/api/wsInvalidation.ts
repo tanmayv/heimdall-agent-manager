@@ -26,7 +26,7 @@ import { upsertTaskLogEvent } from './taskCache';
 import { attentionEventReceived } from '../store/attentionSlice';
 import { announcePaneVaultLocked } from '../utils/vaultLockedError';
 import { runMcpWorker } from '../services/mcpWorker';
-import { GUIDE_AGENT_ID, appendMessage, chatEventReceived, patchChatMessageStatus } from '../store/chatSlice';
+import { GUIDE_AGENT_ID, chatEventReceived } from '../store/chatSlice';
 import { wsChainViewRefreshRequested } from '../store/chainViewSlice';
 import { wsRefreshRequested } from '../store/homeSlice';
 import { auditEndedReceived, auditStartedReceived, memoryEventReceived } from '../store/memorySlice';
@@ -182,7 +182,6 @@ function applyChatMessageToCaches(dispatch: any, message: ChatMessage, rawMessag
   if (agentId) {
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     dispatch(chatEndpoints.util.updateQueryData('listConversationSummaries', undefined, (draft: any) => patchConversationSummary(draft, agentId, { message: rawMessage })));
-    dispatch(appendMessage({ agentId, message: rawMessage }));
   }
 }
 
@@ -422,8 +421,8 @@ function applyMessagesRead(dispatch: any, payload: any, conversationId: string):
   announceConversationMessagesRead(receipt);
 }
 
-// Legacy daemon caches (fetchDirectChat/fetchGuideChat/listConversationSummaries and the
-// chat slice). Not mounted by the cookie shell; kept patched for the legacy client path.
+// Legacy daemon caches (fetchDirectChat/fetchGuideChat/listConversationSummaries).
+// Not mounted by the cookie shell; kept patched for the legacy client path.
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
 function applyLegacyStatusPatch(dispatch: any, payload: any, agentId: string): void {
   // TODO(FIX): Replace loose fallback chain with canonical typed schema property
@@ -442,7 +441,6 @@ function applyLegacyStatusPatch(dispatch: any, payload: any, agentId: string): v
     // TODO(FIX): Replace loose fallback chain with canonical typed schema property
     deliveryError: String(payload.delivery_error || payload.deliveryError || ''),
   };
-  dispatch(patchChatMessageStatus(statusPatch));
   // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
   const patchCache = (draft: any) => {
     if (!draft?.messages) return;

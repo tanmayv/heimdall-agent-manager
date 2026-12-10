@@ -173,8 +173,22 @@ get_bridge :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridg
 get_bridge_for_enrollment :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id: string) -> (domain.Bridge, bool, domain.Domain_Error) {
 	bridge, ok, err := iface.bridge_get_bridge(service.repo, bridge_id)
 	if !ok do return domain.Bridge{}, false, err
-	if owner_ok, owner_err := ownership.require_owner(auth, bridge.owner_user_id); !owner_ok do return domain.Bridge{}, false, owner_err
+	if owner_ok, owner_err := ownership.require_owner(auth, bridge.owner_user_id); !owner_ok {
+		domain.bridge_destroy(&bridge)
+		return domain.Bridge{}, false, owner_err
+	}
 	return bridge, true, domain.Domain_Error{}
+}
+
+// bridge_absent_or_offline is the liveness probe for long-lived sockets (the preview
+// WebSocket heartbeat, REQ-MEM-HUB-2): those threads run on the persistent heap, so
+// the owned row get_bridge returns is destroyed here instead of being dropped by the
+// caller on every heartbeat.
+bridge_absent_or_offline :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id: string) -> bool {
+	bridge, found, _ := get_bridge(service, auth, bridge_id)
+	if !found do return true
+	defer domain.bridge_destroy(&bridge)
+	return bridge.status == .Offline
 }
 
 bridge_owner_user_id :: proc(service: ^Bridge_Service, bridge_id: string) -> string {
@@ -781,8 +795,11 @@ send_shell_input_binary :: proc(service: ^Bridge_Service, auth: contracts.Auth_C
 		return false, domain.domain_error(.Validation_Failed, "shell_id is required")
 	}
 	if len(payload) == 0 do return true, domain.Domain_Error{}
+	// REQ-MEM-HUB-1: once per keystroke frame on the persistent heap; the row is
+	// destroyed here and the encoded frame is the caller's per-frame temp.
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return false, err
+	defer domain.bridge_destroy(&bridge)
 	if bridge.status == .Revoked {
 		return false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
 	}
@@ -807,6 +824,7 @@ send_shell_resize :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context
 	}
 	bridge, ok, err := get_bridge(service, auth, bridge_id)
 	if !ok do return false, err
+	defer domain.bridge_destroy(&bridge) // REQ-MEM-HUB-1: per resize frame
 
 	if bridge.status == .Revoked {
 		return false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")

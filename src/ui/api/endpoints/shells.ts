@@ -5,6 +5,7 @@ import { encryptVaultCommand, getActiveVaultKey } from '../../utils/vaultContent
 import { encryptShellStreamPayload } from '../../components/shells/useShellStream';
 import { openPaneReplyOutput } from '../../components/shells/ptyWire';
 import { fetchBridgeBootId, randomHex, sealBridgeOp } from '../sealedOp';
+import { terminalSessionRegistry } from '../../components/shells/terminalSessionRegistry';
 
 // Hub shell sessions are user terminals (`shell`) and dev previews (`server`).
 // Agent runs (`ham-ctl shell run`) are Bridge-owned agent_run records with no Hub
@@ -418,6 +419,9 @@ export const shellsApi = heimdallApi.injectEndpoints({
         try {
           const data = await cookieMutation(`/shells/${encodeURIComponent(sessionId)}`, 'DELETE', undefined);
           const outcome: ShellKillOutcome = data?.outcome === 'queued' ? 'queued' : 'delivered';
+          // REQ-MEM-UI-2: an explicitly killed session's saved terminal state is released
+          // here, whichever surface killed it and whether or not its pane is mounted.
+          terminalSessionRegistry.closeSession(sessionId);
           return { data: { outcome, message: typeof data?.message === 'string' ? data.message : '' } };
         } catch (error: any) {
           return { error: { status: 'CUSTOM_ERROR', error: String(error?.message || error) } as any };

@@ -624,7 +624,10 @@ supported_bridge_count_for_agent :: proc(service: ^Agent_Service, agent: domain.
 get_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
 	inst, ok, err := iface.agent_get_instance(service.agents, instance_id)
 	if !ok do return domain.Agent_Instance{}, false, err
-	if owner_ok, owner_err := ownership.require_owner(auth, inst.owner_user_id); !owner_ok do return domain.Agent_Instance{}, false, owner_err
+	if owner_ok, owner_err := ownership.require_owner(auth, inst.owner_user_id); !owner_ok {
+		domain.agent_instance_destroy(&inst)
+		return domain.Agent_Instance{}, false, owner_err
+	}
 	return inst, true, domain.Domain_Error{}
 }
 
@@ -1250,9 +1253,14 @@ cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, insta
 // agent_service_send_pty_input_binary is the pane-WebSocket form: one binary pty_wire
 // INPUT frame, no command_id, no ack (REQ-PTY-NET-3). Twin of
 // bridge_service.send_shell_input_binary; the bridge keys both on shell_id.
+//
+// REQ-MEM-HUB-1: called once per keystroke frame from a pane read loop that runs on
+// the persistent heap, so the fetched instance row is destroyed here. The encoded
+// frame lives in context.temp_allocator, which the caller resets per frame.
 agent_service_send_pty_input_binary :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, payload: []byte, encrypted: bool) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	defer domain.agent_instance_destroy(&inst)
 	if strings.trim_space(inst.bridge_id) == "" {
 		return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
 	}
@@ -1280,9 +1288,12 @@ agent_pty_resize_command_json :: proc(command_id, instance_id: string, rows, col
 
 shell_pty_resize_command_json :: agent_pty_resize_command_json
 
+// REQ-MEM-HUB-1: per-frame from the pane read loop, like the input relay above; the
+// instance row and the command JSON are freed here.
 agent_service_send_pty_resize :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, rows, cols: int) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	defer domain.agent_instance_destroy(&inst)
 
 	if strings.trim_space(inst.bridge_id) == "" {
 		return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
@@ -1294,6 +1305,7 @@ agent_service_send_pty_resize :: proc(service: ^Agent_Service, auth: contracts.A
 	}
 
 	cmd_json := agent_pty_resize_command_json(cmd_id, instance_id, rows, cols)
+	defer delete(cmd_json)
 	sent, send_err := project_service.bridge_command_send_runtime(
 		service.bridge_command_sink,
 		project_service.Runtime_Command{

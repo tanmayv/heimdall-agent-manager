@@ -209,11 +209,6 @@ function hydrateChatPage(dispatch: any, payload: { agentId: string; messages: Ch
   dispatch({ type: 'chat/receiveChatPage', payload });
 }
 
-function appendChatMessage(dispatch: any, agentId: string, rawMessage: any) {
-  if (!agentId || !rawMessage) return;
-  dispatch({ type: 'chat/appendMessage', payload: { agentId, message: rawMessage } });
-}
-
 function guideChatArgs() {
   return { limit: 80 };
 }
@@ -792,7 +787,6 @@ export const chatEndpoints = heimdallApi.injectEndpoints({
           if (message.messageType !== 'tool_activity') {
             dispatch(chatEndpoints.util.updateQueryData('listConversationSummaries', undefined, (draft: any) => patchConversationSummary(draft, agentInstanceId, String(rawMessage.body || ''))));
           }
-          appendChatMessage(dispatch, agentInstanceId, rawMessage);
         } catch (_error) {
           // noop
         }

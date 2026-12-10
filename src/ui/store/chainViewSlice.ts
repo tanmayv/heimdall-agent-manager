@@ -1,7 +1,7 @@
 import { createAsyncThunk, createSlice } from '@reduxjs/toolkit';
 import * as daemonApi from '../api/daemonApi';
 import { selectCachedChainById } from '../api/chainViewCache';
-import { fetchSelectedChat, appendMessage } from './chatSlice';
+import { fetchSelectedChat } from './chatSlice';
 
 // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
 function auth(state: any) {
@@ -30,22 +30,6 @@ export const sendCoordinatorMessage = createAsyncThunk('chainView/sendCoordinato
   const chain = selectCachedChainById(state, payload.chainId);
   // TODO(FIX): Replace loose fallback chain with canonical typed schema property
   const coordinatorAgentInstanceId = chain?.coordinatorAgentInstanceId || chain?.coordinator_agent_instance_id || '';
-  if (coordinatorAgentInstanceId) {
-    dispatch(appendMessage({
-      agentId: coordinatorAgentInstanceId,
-      message: {
-        id: payload.localId,
-        author: 'user',
-        body: payload.body,
-        createdUnixMs: Date.now(),
-        deliveredUnixMs: 0,
-        readUnixMs: 0,
-        sending: true,
-        optimistic: true,
-        artifactIds: payload.artifactIds,
-      },
-    }));
-  }
   const result = await daemonApi.sendToCoordinator({
     daemonUrl: session.daemonUrl,
     clientInstanceId: session.clientInstanceId,
@@ -54,20 +38,6 @@ export const sendCoordinatorMessage = createAsyncThunk('chainView/sendCoordinato
     body: payload.body,
     artifactIds: payload.artifactIds,
   });
-  if (coordinatorAgentInstanceId && result?.message_id) {
-    dispatch(appendMessage({
-      agentId: coordinatorAgentInstanceId,
-      message: {
-        id: result.message_id,
-        author: 'user',
-        body: payload.body,
-        createdUnixMs: Date.now(),
-        deliveredUnixMs: Number(result.delivered_unix_ms || 0),
-        readUnixMs: 0,
-        artifactIds: payload.artifactIds,
-      },
-    }));
-  }
   return { chainId: payload.chainId, localId: payload.localId, result: { message_id: result?.message_id || '' }, coordinatorAgentInstanceId };
 });
 

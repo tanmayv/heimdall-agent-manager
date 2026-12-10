@@ -168,7 +168,7 @@ bridge_proxy_handle_open :: proc(h: ^Bridge_Handlers, origin_bridge_id, text: st
 
 	// Register the tunnel stream BEFORE tunnel_open, so a fast bridge cannot deliver
 	// response bytes into an unregistered stream. Same ordering as the preview path.
-	stream := shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id)
+	stream := bridge_proxy_tunnel_register(h, stream_id)
 	// heimdall_preview_active_tunnels{bridge_id} counts this proxy tunnel against its
 	// TARGET bridge, exactly like a browser preview; bridge_proxy_finish releases it.
 	_ = preview_tunnel_open(session.bridge_id)
@@ -383,13 +383,25 @@ bridge_proxy_relay_worker :: proc(data: rawptr) {
 				project_service.Runtime_Command{bridge_id = d.origin_bridge_id, body_json = frame},
 			)
 			delete(frame)
+			sync.atomic_sub(&stream.queued, len(chunk))
 			delete(chunk)
 		}
 		delete(to_write, heap)
 
 		if done do break
 	}
-	bridge_proxy_finish(d, "done")
+	// A queue past its cap was emptied and closed by tunnel_deliver (REQ-MEM-HUB-3).
+	bridge_proxy_finish(d, "client_stalled" if sync.atomic_load(&stream.overflow) else "done")
+}
+
+// REQ-MEM-HUB-3: the proxy tunnel's queue is bounded like an app stream's. Registered
+// with no cap, a target that answered faster than the origin leg drained it queued
+// without limit on the hub heap. Past the cap tunnel_deliver drops what is waiting and
+// closes the stream, and the relay worker ends both legs as "client_stalled".
+HUB_PROXY_STREAM_QUEUE_MAX :: APP_STREAM_QUEUE_MAX
+
+bridge_proxy_tunnel_register :: proc(h: ^Bridge_Handlers, stream_id: string) -> ^shell_session_svc.Preview_Tunnel_Stream {
+	return shell_session_svc.shell_session_tunnel_register(h.shell_sessions, stream_id, HUB_PROXY_STREAM_QUEUE_MAX)
 }
 
 // bridge_proxy_finish closes both legs exactly once.
