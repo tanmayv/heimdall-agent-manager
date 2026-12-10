@@ -277,3 +277,63 @@ test_sched0_migrations_without_owner_legacy_fences_drop_review_role :: proc(t: ^
 	testing.expect(t, !table_column_exists(&conn, "task_leases", "review_role"), "review_role dropped")
 	testing.expect(t, s0b_text(&conn, "SELECT count(*) FROM sqlite_temp_master WHERE name='owner_legacy_frozen_chains';") == "0", "migration view dropped")
 }
+
+// Migration 372 must leave frozen and imported owner legacy chains alone: the
+// guard triggers abort any write to their tasks (the v0.5.150 Mundus deploy
+// failed on exactly this). Live chains in the same database still move.
+@(test)
+test_owner_legacy_fences_skip_frozen_chains_in_folder_migration :: proc(t: ^testing.T) {
+	conn, path, ok := tmpl_open_file_prod(t, "ol_372_folders")
+	if !ok do return
+	defer tmpl_remove_db(path)
+	defer close(&conn)
+
+	migrated, err := run_migrations(&conn, stop_before = S0B_DROP)
+	if !testing.expect(t, migrated, err.message) do return
+	if !testing.expect(t, exec(&conn, OWNER_LEGACY_FENCES_SQL), "install owner legacy fences") do return
+	migrated, err = run_migrations(&conn, stop_before = "372_folder_chains_to_repos.sql")
+	if !testing.expect(t, migrated, err.message) do return
+
+	if !testing.expect(t, exec(&conn, `
+INSERT INTO users(user_id,name,display_name,status,created_at,updated_at) VALUES ('ol_owner','Owner','Owner','active','t','t');
+INSERT INTO bridges(bridge_id,owner_user_id,created_at,updated_at) VALUES ('br_ol','ol_owner','','');
+INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES
+ ('chain_live','ol_owner','Live','t','t'), ('chain_drain','ol_owner','Draining','t','t'),
+ ('chain_frozen','ol_owner','Frozen','t','t'), ('chain_imported','ol_owner','Imported','t','t');
+INSERT INTO tasks(task_id,chain_id,owner_user_id,title,publish_state,state,kind,created_at,updated_at) VALUES
+ ('t_live','chain_live','ol_owner','Live','published','done','task','t','t'),
+ ('t_drain','chain_drain','ol_owner','Draining','published','done','task','t','t'),
+ ('t_frozen','chain_frozen','ol_owner','Frozen','published','done','task','t','t'),
+ ('t_imported','chain_imported','ol_owner','Imported','published','done','task','t','t');
+`), "seed chains and tasks before freezing them") {
+		return
+	}
+	if !ol_seed_fence_state(t, &conn) do return
+	fences := ol_fences_digest(&conn)
+	// Folder chains as the old engine knew them; directories and work refs
+	// are not fenced.
+	for chain in ([]string{"live", "drain", "frozen", "imported"}) {
+		testing.expectf(t, exec(&conn, fmt.tprintf(`
+INSERT INTO task_chain_directories(directory_id,chain_id,owner_user_id,path,bridge_id,vcs_kind,destination_ref,created_at,updated_at)
+ VALUES ('dir_%s','chain_%s','ol_owner','/w/%s','br_ol','git','main','','');
+INSERT INTO vcs_repos(owner_user_id,repo_key,provider) VALUES ('ol_owner','local:%s','git');
+INSERT INTO vcs_clones(repo_id,bridge_id,path) VALUES ((SELECT repo_id FROM vcs_repos WHERE repo_key='local:%s'),'br_ol','/w/%s');
+INSERT INTO task_work_refs(task_id,clone_id,directory_id,branch,base_sha,head_sha,bucket,cause,flags,reported_at,bridge_id)
+ VALUES ('t_%s',(SELECT c.clone_id FROM vcs_clones c WHERE c.path='/w/%s'),'dir_%s','heimdall/t_%s','','%s',0,0,0,7,'br_ol');
+`, chain, chain, chain, chain, chain, chain, chain, chain, chain, chain, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), "seed folder %s", chain)
+	}
+
+	migrated, err = run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	testing.expect(t, migration_applied(&conn, "372_folder_chains_to_repos.sql"))
+	for task in ([]string{"t_live", "t_drain"}) {
+		testing.expectf(t, s0b_text(&conn, fmt.tprintf("SELECT repo_id<>'' FROM tasks WHERE task_id='%s';", task)) == "1", "%s takes its folder's repo", task)
+		testing.expectf(t, s0b_text(&conn, fmt.tprintf("SELECT state FROM task_delivery WHERE task_id='%s';", task)) == "landed", "%s has a delivery row", task)
+	}
+	for task in ([]string{"t_frozen", "t_imported"}) {
+		testing.expectf(t, s0b_text(&conn, fmt.tprintf("SELECT repo_id FROM tasks WHERE task_id='%s';", task)) == "", "%s is untouched", task)
+		testing.expectf(t, s0b_text(&conn, fmt.tprintf("SELECT count(*) FROM task_delivery WHERE task_id='%s';", task)) == "0", "%s gets no delivery row", task)
+	}
+	testing.expect_value(t, s0b_text(&conn, "SELECT count(*) FROM owner_legacy_source_generations WHERE chain_id IN ('chain_frozen','chain_imported') AND generation=1;"), "2")
+	testing.expect_value(t, ol_fences_digest(&conn), fences)
+}

@@ -10,6 +10,11 @@
 --   old delivery rows        -> task_delivery (worst row per task; unknown
 --                               rows are skipped and a refresh fills them)
 -- Only Git folders move; a task that already has a repo keeps it.
+--
+-- Owner legacy chains that are frozen or imported (owner_legacy_frozen_chains,
+-- the TEMP view run_migrations provides; empty without the fences) are left
+-- alone: their rows are read-only (the owner_legacy_guard_* triggers abort any
+-- write) and this hub never runs their work again.
 
 CREATE TEMP TABLE m372_dirs AS
 SELECT d.directory_id, d.chain_id, d.owner_user_id AS owner, d.bridge_id,
@@ -24,7 +29,8 @@ SELECT d.directory_id, d.chain_id, d.owner_user_id AS owner, d.bridge_id,
        ELSE trim(d.destination_ref) END AS dest,
   '' AS repo_id
 FROM task_chain_directories d
-WHERE d.vcs_kind = 'git' AND rtrim(trim(d.path), '/') <> '';
+WHERE d.vcs_kind = 'git' AND rtrim(trim(d.path), '/') <> ''
+  AND d.chain_id NOT IN (SELECT chain_id FROM owner_legacy_frozen_chains);
 
 -- Repos with a remote: one per owner and remote, reused when it exists.
 -- The clone URL of an ssh remote gets the usual git@ user back.
@@ -74,7 +80,8 @@ UPDATE tasks SET
                        ORDER BY m.directory_id LIMIT 1), ''),
   repo_id = (SELECT m.repo_id FROM m372_dirs m WHERE m.chain_id = tasks.chain_id AND m.owner = tasks.owner_user_id AND m.repo_id <> ''
              ORDER BY m.directory_id LIMIT 1)
-WHERE repo_id = '' AND EXISTS (SELECT 1 FROM m372_dirs m WHERE m.chain_id = tasks.chain_id AND m.owner = tasks.owner_user_id AND m.repo_id <> '');
+WHERE repo_id = '' AND chain_id NOT IN (SELECT chain_id FROM owner_legacy_frozen_chains)
+  AND EXISTS (SELECT 1 FROM m372_dirs m WHERE m.chain_id = tasks.chain_id AND m.owner = tasks.owner_user_id AND m.repo_id <> '');
 
 -- Old delivery rows become task_delivery rows: the worst known row per task.
 INSERT OR IGNORE INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref, bridge_id, attempt,
@@ -97,6 +104,6 @@ LEFT JOIN repos r ON r.repo_id = t.repo_id AND r.owner_user_id = t.owner_user_id
 JOIN task_work_refs w ON w.task_id = t.task_id AND w.bucket <> 2
   AND w.bucket = (SELECT max(x.bucket) FROM task_work_refs x WHERE x.task_id = t.task_id AND x.bucket <> 2)
 LEFT JOIN vcs_clones c ON c.clone_id = w.clone_id
-WHERE t.repo_id <> '';
+WHERE t.repo_id <> '' AND t.chain_id NOT IN (SELECT chain_id FROM owner_legacy_frozen_chains);
 
 DROP TABLE m372_dirs;

@@ -745,7 +745,10 @@ test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	        ('t_r2',10,'dir_r','heimdall/t_r2','','` + DR_HEAD_B + `',6,3,0,8,'br_1'),
 	        ('t_r2',10,'dir_r','heimdall/t_r2-old','','` + DR_HEAD_B + `',2,0,0,9,'br_1');`)
 	if !testing.expect(t, seeded) do return
+	// 372 reads owner_legacy_frozen_chains, which run_migrations provides.
+	if !testing.expect(t, owner_legacy_frozen_view_create(&conn)) do return
 	if !testing.expect(t, exec(&conn, MIGRATION_372_FOLDER_CHAINS_TO_REPOS)) do return
+	owner_legacy_frozen_view_drop(&conn)
 	f := DR_Fixture{conn = conn}
 	dr := new_delivery_records_repository(&conn)
 
