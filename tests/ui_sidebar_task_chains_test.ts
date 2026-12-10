@@ -197,11 +197,14 @@ test('creation refresh cancels paging, drops late old pages and dedupes local/WS
       handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task_chain', resource_id: 'new', change: 'updated' });
       f.store.dispatch(tasksApi.util.invalidateTags(['ChainList', 'Chain']));
     });
-    // An update refreshes only the visible rows' facts, in one batched request.
-    await f.wait(() => f.requests.length > n);
+    // An update refreshes the visible row's facts and the list heads (the chain
+    // may have moved); nothing per row, and no reset of the shown rows.
+    await f.wait(() => f.requests.length >= n + 2);
     const after = f.requests.slice(n);
-    assert.deepEqual(after.map((u: URL) => u.pathname), ['/api/v1/chain-indicators']);
-    assert.equal(after[0].searchParams.get('ids'), 'new');
+    assert.deepEqual(after.map((u: URL) => u.pathname).sort(), ['/api/v1/chain-indicators', '/api/v1/task-chains']);
+    assert.equal(after.find((u: URL) => u.pathname === '/api/v1/chain-indicators')!.searchParams.get('ids'), 'new');
+    assert.equal(after.find((u: URL) => u.pathname === '/api/v1/task-chains')!.searchParams.has('cursor'), false);
+    assert.deepEqual(f.rows(), ['new']);
     assert.equal(f.requests.some((u: URL) => /\/tasks/.test(u.pathname)), false, 'no per-row tasks request');
     resetQueuedInvalidations();
   }, (url, init) => {
@@ -512,7 +515,6 @@ test('activity refreshes only visible rows, batched, and patches their facts in 
     await f.act(async () => {
       handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'conversation', resource_id: 'chat_a', change: 'updated', summary: { chain_id: 'a' } });
       handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task', resource_id: 't', change: 'updated', summary: { chain_id: 'a' } });
-      handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task', resource_id: 't', change: 'updated', summary: { chain_id: 'not-listed' } });
     });
     await f.wait(() => Boolean(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]')));
     assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]').textContent, '5');
@@ -542,5 +544,53 @@ test('starting a conversation with + New shows its new chain without a reload', 
     if (init.method === 'POST' && url.pathname === '/api/v1/chats') return json({ data: { conversation_id: 'chat_new', chain_id: 'chain_from_new_conversation' } });
     if (url.pathname.startsWith('/api/v1/agent-instances/')) return json({ data: {} });
     return ++initial === 1 ? page([chain('before-new')]) : page([chain('after-new')]);
+  });
+});
+
+test('a chain that moves onto a loaded page or into another group appears there without resetting paging', async () => {
+  let heads = 0;
+  await fixture(async f => {
+    const { handleUserWsEvent, resetQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+    await f.render();
+    await f.wait(() => f.rows().length === 2);
+    await f.fire();
+    await f.wait(() => f.rows().length === 3);
+    assert.deepEqual(f.rows(), ['a', 'b', 'c']);
+    // "z" was on an unloaded page; a rename moves it to the top.
+    await f.act(async () => handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task_chain', resource_id: 'z', change: 'updated' }));
+    await f.wait(() => f.rows().includes('z'));
+    assert.deepEqual(f.rows(), ['z', 'a', 'b', 'c'], 'merged by recency; the loaded deeper page is kept');
+    assert.equal(f.requests.filter((u: URL) => u.searchParams.has('group_by') && !u.searchParams.has('cursor')).length, 2, 'one head refresh, no reset');
+    resetQueuedInvalidations();
+  }, url => {
+    if (url.pathname === '/api/v1/chain-indicators') return json({ data: [] });
+    if (url.searchParams.get('cursor')) return continuation([chain('c', { updated_at: '2026-09-01T00:00:00Z' })]);
+    heads++;
+    return heads === 1
+      ? page([chain('a', { updated_at: '2026-10-02T00:00:00Z' }), chain('b')], 'page-2')
+      : page([chain('z', { updated_at: '2026-10-03T00:00:00Z' }), chain('a', { updated_at: '2026-10-02T00:00:00Z' })], 'page-2b');
+  });
+});
+
+test('a chain whose agents start moves from "No active agents" to "With active agents"', async () => {
+  let heads = 0;
+  await fixture(async f => {
+    const { handleUserWsEvent, resetQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+    f.dom.window.localStorage.setItem('sidebar-chain-preferences:sidebar-test-owner', JSON.stringify({ mode: 'active_agents', filters: [], projects: [] }));
+    await f.render();
+    await f.wait(() => f.rows().includes('fresh'));
+    const groupOf = (id: string) => f.doc.querySelector(`[data-chain-row="${id}"]`)?.closest('[data-chain-group]')?.getAttribute('data-chain-group');
+    assert.equal(groupOf('fresh'), 'no_active_agents');
+    await f.act(async () => handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'agent_instance', resource_id: 'inst', change: 'updated', summary: { chain_id: 'fresh' } }));
+    await f.wait(() => groupOf('fresh') === 'active_agents');
+    assert.equal(f.doc.querySelectorAll('[data-chain-row="fresh"]').length, 1, 'it leaves its old group');
+    resetQueuedInvalidations();
+  }, url => {
+    if (url.pathname === '/api/v1/chain-indicators') return json({ data: [indicators('fresh', { agents_running: 1 })] });
+    heads++;
+    const running = heads > 1;
+    return json({ data: running
+      ? [group([chain('fresh', { indicators: indicators('fresh', { agents_running: 1 }) })], null, 'active_agents', 'With active agents')]
+      : [group([chain('fresh', { indicators: indicators('fresh') })], null, 'no_active_agents', 'No active agents')] });
   });
 });

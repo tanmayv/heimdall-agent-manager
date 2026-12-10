@@ -117,3 +117,32 @@ test_chain_groups_carry_indicators_and_coordinator :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found, "chain_a listed")
 }
+
+// "With active agents" counts every live runtime state, not only 'running':
+// a started coordinator mostly sits idle or busy (377).
+@(test)
+test_chain_active_agents_group_counts_idle_and_busy_agents :: proc(t: ^testing.T) {
+	conn, opened, _ := open(":memory:")
+	defer close(&conn)
+	if !testing.expect(t, opened) do return
+	migrated, err := run_migrations(&conn)
+	if !testing.expect(t, migrated, err.message) do return
+	if !testing.expect(t, exec(&conn, `
+INSERT INTO task_chains(chain_id,owner_user_id,title,created_at,updated_at) VALUES('chain_live','alice','L','','');
+INSERT INTO agent_instances(agent_instance_id,owner_user_id,agent_id,bridge_id,runtime_status,created_at,updated_at) VALUES('inst_l','alice','agt','brg','idle','now','now');
+INSERT INTO task_chain_members(chain_id,agent_instance_id,agent_id,owner_user_id,role,created_at) VALUES('chain_live','inst_l','agt','alice','coordinator','now');
+`)) { return }
+	active :: proc(conn: ^Conn) -> string {
+		stmt, _ := wd_prepare(conn, "SELECT work_active_agents FROM task_chains WHERE chain_id='chain_live'", {})
+		defer sqlite3_finalize(stmt)
+		if sqlite3_step(stmt) != SQLITE_ROW do return ""
+		return wd_column(stmt, 0)
+	}
+	testing.expect_value(t, active(&conn), "1")
+	testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status='busy' WHERE agent_instance_id='inst_l';"))
+	testing.expect_value(t, active(&conn), "1")
+	testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status='stopped' WHERE agent_instance_id='inst_l';"))
+	testing.expect_value(t, active(&conn), "0")
+	testing.expect(t, exec(&conn, "UPDATE agent_instances SET runtime_status='launching' WHERE agent_instance_id='inst_l';"))
+	testing.expect_value(t, active(&conn), "1")
+}

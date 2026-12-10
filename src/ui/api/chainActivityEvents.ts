@@ -26,3 +26,16 @@ export function noteChainActivity(chainId: string): void {
     listeners.forEach(listener => listener(batch));
   });
 }
+
+// A chain itself changed (renamed, archived, members changed): its place in
+// the sidebar's lists may have moved, not only its row facts.
+const listListeners = new Set<(chainId: string) => void>();
+
+export function subscribeChainListChange(listener: (chainId: string) => void): () => void {
+  listListeners.add(listener);
+  return () => { listListeners.delete(listener); };
+}
+
+export function noteChainListChange(chainId: string): void {
+  listListeners.forEach(listener => listener(chainId));
+}

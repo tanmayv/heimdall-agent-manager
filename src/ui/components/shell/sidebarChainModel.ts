@@ -22,13 +22,17 @@ export function chainVerdict(ind: ChainIndicators | undefined): ChainVerdict {
   return 'idle';
 }
 
+// Amber that holds its contrast on light themes too: mixed toward the text colour.
+export const WARNING_TONE = 'text-[color-mix(in_oklab,var(--color-warning),var(--color-text-primary)_25%)]';
+export const WARNING_FILL = 'bg-[color-mix(in_oklab,var(--color-warning),var(--color-text-primary)_25%)]';
+
 export const VERDICT_META: Record<ChainVerdict, { icon: 'hand' | 'lock' | 'pause' | 'dot' | 'circle-check' | 'moon'; tone: string; label: string }> = {
   needs_you: { icon: 'hand', tone: 'text-danger', label: 'Needs you' },
-  blocked: { icon: 'lock', tone: 'text-warning', label: 'Blocked' },
-  stalled: { icon: 'pause', tone: 'text-warning', label: 'Waiting for an agent' },
+  blocked: { icon: 'lock', tone: WARNING_TONE, label: 'Blocked' },
+  stalled: { icon: 'pause', tone: WARNING_TONE, label: 'Waiting for an agent' },
   running: { icon: 'dot', tone: 'text-accent', label: 'Agents working' },
   done: { icon: 'circle-check', tone: 'text-success', label: 'All done' },
-  idle: { icon: 'moon', tone: 'text-faint', label: 'Idle' },
+  idle: { icon: 'moon', tone: 'text-muted', label: 'Idle' },
 };
 
 export const STALE_MS = 7 * 24 * 60 * 60 * 1000;

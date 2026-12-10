@@ -2,7 +2,7 @@ import { publishAssistantOutput, publishInputDeliveries } from '../services/voic
 import { agentOutputPayloadFromEvent, agentOutputSegmentReceived, agentReplyReceived } from '../store/agentOutputSlice';
 import { secureFormChanged, secureFormEventDetail } from '../utils/secureFormCrypto';
 import { announceTaskChainCreated } from './taskChainCreationEvents';
-import { noteChainActivity } from './chainActivityEvents';
+import { noteChainActivity, noteChainListChange } from './chainActivityEvents';
 import { analytics } from '../analytics/analytics';
 import { heimdallApi, HEIMDALL_TAG_TYPES } from './heimdallApi';
 import { tasksApi } from './endpoints/tasks';
@@ -933,7 +933,9 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
   const taskId = String(summary.task_id || (resource === 'task' ? resourceId : '') || '');
   dispatch(wsRefreshRequested(`resource_changed:${resource}:${resourceId}`));
   // Sidebar chain rows: tasks, agents, conversations (unread) and delivery move them.
-  if (resource === 'task' || resource === 'task_chain' || resource === 'conversation' || resource === 'agent_instance') {
+  // A created chain is handled by the creation refresh, not as row activity.
+  if (resource === 'task' || resource === 'conversation' || resource === 'agent_instance' ||
+      (resource === 'task_chain' && payload.change !== 'created')) {
     noteChainActivity(chainId);
   }
 
@@ -1009,6 +1011,7 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
         if (chainId) queueInvalidation(dispatch, [{ type: 'Delivery', id: `prs:${chainId}` }, { type: 'Delivery', id: `rows:${chainId}` }]);
         return;
       }
+      if (chainChange !== 'created' && chainId) noteChainListChange(chainId);
       if (chainChange === 'created') {
         announceTaskChainCreated(chainId);
         // A chain an agent created for the user (e.g. via ham-ctl) reaches the app only here.

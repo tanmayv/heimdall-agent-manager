@@ -3,6 +3,8 @@ import { useDispatch, useSelector } from 'react-redux';
 import { Icon, IconButton } from '@ui';
 import { tasksApi, type ChainListItem, type SidebarChainQuery } from '../../api/endpoints/tasks';
 import { subscribeTaskChainCreation, taskChainCreationRevision } from '../../api/taskChainCreationEvents';
+import { ANY_CHAIN, subscribeChainActivity, subscribeChainListChange } from '../../api/chainActivityEvents';
+import type { ChainIndicators } from '../../api/endpoints/chainIndicators';
 import { selectSearchChains } from '../../store/searchTitleSlice';
 import { selectIsVaultUnlocked } from '../../store/vaultSlice';
 import { buildRouteHash } from '../../utils/appLocation';
@@ -32,6 +34,7 @@ export interface SidebarTaskChainsProps {
 }
 
 const EMPTY_GROUPS: SidebarGroupPage[] = [];
+export const HEADS_REFRESH_MS = 3000;
 
 /** Remount the sidebar's local preferences and request scope on account switch. */
 export function SidebarTaskChains(props: SidebarTaskChainsProps) {
@@ -51,7 +54,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
     }
   };
   const [collapsed, setCollapsed] = useState(() => new Set<string>());
-  const { state, load, reload } = useSidebarChainGroups(prefs, creationRevision);
+  const { state, load, refreshHeads, reload } = useSidebarChainGroups(prefs, creationRevision);
   const groups = state.status === 'ready' ? state.groups : EMPTY_GROUPS;
   const loaded = useMemo(() => {
     const byId = new Map<string, ChainListItem>();
@@ -65,6 +68,43 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
   const loadedIds = useMemo(() => loaded.map(chain => chain.chainId), [loaded]);
   const fresh = useChainIndicatorRefresh(loadedIds, JSON.stringify([userId, prefs, creationRevision]));
   const indicatorsFor = (chainId: string) => fresh.get(chainId) ?? loadedById.get(chainId)?.indicators;
+  // Keep each chain in its right place without resetting paging: a chain we
+  // do not show yet had activity (it may have moved onto a loaded page), a
+  // chain changed itself, or a row's facts crossed its group's line.
+  const headsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const lastHeads = useRef(0);
+  const scheduleHeads = useCallback(() => {
+    if (headsTimer.current) return;
+    const wait = Math.max(0, lastHeads.current + HEADS_REFRESH_MS - Date.now());
+    headsTimer.current = setTimeout(() => {
+      headsTimer.current = undefined;
+      lastHeads.current = Date.now();
+      void refreshHeads();
+    }, wait);
+  }, [refreshHeads]);
+  useEffect(() => () => { if (headsTimer.current) clearTimeout(headsTimer.current); headsTimer.current = undefined; }, [refreshHeads]);
+  const loadedIdSet = useRef(new Set<string>());
+  loadedIdSet.current = new Set(loadedIds);
+  useEffect(() => {
+    const offActivity = subscribeChainActivity(changed => {
+      for (const id of changed) if (id !== ANY_CHAIN && !loadedIdSet.current.has(id)) { scheduleHeads(); return; }
+    });
+    const offList = subscribeChainListChange(() => scheduleHeads());
+    return () => { offActivity(); offList(); };
+  }, [scheduleHeads]);
+  const seenFacts = useRef(new Map<string, ChainIndicators>());
+  useEffect(() => {
+    const groupedByFacts = prefs.mode === 'pending' || prefs.mode === 'active_agents'
+      || prefs.filters.includes('pending') || prefs.filters.includes('active_agents');
+    let moved = false;
+    for (const [id, now] of fresh) {
+      const before = seenFacts.current.get(id) ?? loadedById.get(id)?.indicators;
+      seenFacts.current.set(id, now);
+      if (!groupedByFacts || !before) continue;
+      if ((before.agentsRunning > 0) !== (now.agentsRunning > 0) || (before.toLand > 0) !== (now.toLand > 0)) moved = true;
+    }
+    if (moved) scheduleHeads();
+  }, [fresh, loadedById, prefs, scheduleHeads]);
   const [expanded, setExpanded] = useState(() => new Set<string>());
   const toggleExpanded = useCallback((chainId: string, open: boolean) => setExpanded(current => {
     if (open === current.has(chainId)) return current;
@@ -149,7 +189,7 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
   return (
     <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-3 min-w-0 border-t border-subtle pt-2">
       <div className="mb-1 flex min-h-8 items-center justify-between gap-2 px-1.5">
-        <h2 className="text-[11px] font-medium text-faint">Task chains</h2>
+        <h2 className="text-[11px] font-medium text-muted">Task chains</h2>
         <div className="flex items-center">
           <IconButton icon="search" size={mobile ? 'md' : 'sm'} data-debug-id="sidebar-chain-search-toggle"
             label={searchOpen ? 'Hide task chain search' : 'Search task chains'} aria-expanded={searchOpen || Boolean(query)}
@@ -248,7 +288,7 @@ function ChainGroup({ group, label, summary, collapsed, toggle, scrollRoot, acti
     <div data-chain-group={key}>
       {label ? (
         <button type="button" id={bodyId + '-label'} aria-expanded={!collapsed} aria-controls={bodyId} onClick={toggle}
-          className="flex min-h-9 w-full items-center gap-1 rounded-md px-1.5 text-left text-[11px] text-faint hover:bg-neutral-soft md:min-h-7">
+          className="flex min-h-9 w-full items-center gap-1 rounded-md px-1.5 text-left text-[11px] text-muted hover:bg-neutral-soft md:min-h-7">
           <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
           <span className="min-w-0 truncate font-medium"><VaultText value={label} fallback={key} /></span>
           <span className="shrink-0 tabular-nums">· {group.total}</span>
