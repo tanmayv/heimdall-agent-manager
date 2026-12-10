@@ -13,7 +13,8 @@ import iface "odin_test:hub/repository/iface"
 // owner workflow actions' replay records.
 new_chain_lists_repository :: proc(conn: ^Conn) -> iface.Chain_Lists_Repository {
 	return {ctx=conn, action_find=wd_action_find, action_reserve=wd_action_reserve, action_finish=wd_action_finish,
-		groups=wd_groups, group_page=wd_group_page}
+		groups=wd_groups, group_page=wd_group_page,
+		indicators=wd_chain_indicators, sidebar_agents=wd_chain_sidebar_agents}
 }
 
 WD_Arg :: union {string, i64}

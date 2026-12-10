@@ -109,3 +109,42 @@ work_delivery_grouped_chains :: proc(h: ^Taskchain_Handlers, auth: contracts.Aut
 	}
 	return respond_success_typed(groups,req.request_id,auth_ctx_server_time(req))
 }
+
+// chain_indicators_handler serves GET /api/v1/chain-indicators?ids=a,b,…: the
+// row indicators of the listed chains the caller owns, in the given order.
+// The sidebar refreshes its visible rows with it after activity events.
+chain_indicators_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Taskchain_Handlers)(ctx)
+	auth, ok, refusal := require_auth_any(h.auth, req)
+	if !ok do return refusal
+	if h.chain_lists == nil || h.chain_lists.indicators == nil do return work_delivery_read_unavailable(req)
+	raw := query_value(req.query, "ids")
+	ids := make([dynamic]string, context.temp_allocator)
+	seen := make(map[string]bool, context.temp_allocator)
+	for part in strings.split(raw, ",", context.temp_allocator) {
+		id := strings.trim_space(part)
+		if id == "" || id in seen do continue
+		if !taskv2.owner_action_text_ok(id, 128) do return respond_error(work_list_invalid("invalid chain id"), req.request_id)
+		seen[id] = true
+		append(&ids, id)
+	}
+	if len(ids) == 0 do return respond_error(work_list_invalid("ids is required"), req.request_id)
+	if len(ids) > domain.CHAIN_INDICATORS_MAX do return respond_error(work_list_invalid("too many chain ids"), req.request_id)
+	rows, err := h.chain_lists.indicators(h.chain_lists.ctx, auth.user_id, ids[:])
+	if err.code != .None do return respond_error(err, req.request_id)
+	return respond_success_typed(rows, req.request_id, auth_ctx_server_time(req))
+}
+
+// chain_sidebar_agents_handler serves GET /api/v1/task-chains/{id}/sidebar-agents:
+// the chain's instances for the sidebar's expanded row.
+chain_sidebar_agents_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Taskchain_Handlers)(ctx)
+	auth, ok, refusal := require_auth_any(h.auth, req)
+	if !ok do return refusal
+	if h.chain_lists == nil || h.chain_lists.sidebar_agents == nil do return work_delivery_read_unavailable(req)
+	chain_id := path_part(req.path, 4)
+	if !taskv2.owner_action_text_ok(chain_id, 128) do return respond_error(work_list_invalid("invalid chain id"), req.request_id)
+	rows, err := h.chain_lists.sidebar_agents(h.chain_lists.ctx, auth.user_id, chain_id)
+	if err.code != .None do return respond_error(err, req.request_id)
+	return respond_success_typed(rows, req.request_id, auth_ctx_server_time(req))
+}
