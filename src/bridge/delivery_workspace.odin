@@ -659,7 +659,9 @@ delivery_handle_merge :: proc(text: string) -> (Bridge_Taskv2_Merge_Result, bool
 	// The worktree folder name uses the repo name, which merges do not carry;
 	// find it by branch instead.
 	workdir := delivery_checked_out_at(g, clone, spec.branch)
-	return delivery_merge(g, home, spec, task, clone, workdir, jsonx.extract_string(text, "head", "", true, context.temp_allocator)), true
+	r := delivery_merge(g, home, spec, task, clone, workdir, jsonx.extract_string(text, "head", "", true, context.temp_allocator))
+	r.worktree_gone = workdir == ""
+	return r, true
 }
 
 
