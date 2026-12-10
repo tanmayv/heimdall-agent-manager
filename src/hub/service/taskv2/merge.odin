@@ -105,6 +105,14 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 	}
 }
 
+// merge_destination names where a merge goes: the destination branch for a
+// repo-tracked task (whose directory path is empty), else the directory.
+merge_destination :: proc(m: Merge_Effect) -> string {
+	if m.repo_id != "" && m.dest != "" do return m.dest
+	if m.repo != "" do return m.repo
+	return "its destination"
+}
+
 destroy_merge_effect :: proc(m: Merge_Effect) {
 	delete(m.owner)
 	delete(m.task_id)
@@ -302,7 +310,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	switch outcome {
 	case .Merged:
 		kind = EV_MERGED
-		json_str(&p, "into", m.repo)
+		json_str(&p, "into", merge_destination(m))
 		json_str(&p, "head", jsonx.extract_string(reply, "head", "", true, context.temp_allocator))
 		json_str(&p, "mode", jsonx.extract_string(reply, "mode", "", true, context.temp_allocator))
 	case .Conflict:
@@ -335,7 +343,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	}
 	if rok && outcome != .Merged {
 		line := fmt.tprintf("[taskv2] merge %s: task %s (%s) branch %s did not merge into %s: %s",
-			"conflict" if outcome == .Conflict else "failed", saved.task_id, saved.title, m.branch, m.repo, first_line_trimmed(detail))
+			"conflict" if outcome == .Conflict else "failed", saved.task_id, saved.title, m.branch, merge_destination(m), first_line_trimmed(detail))
 		effect_notify_task(svc, &u, saved, "merge_conflict" if outcome == .Conflict else "merge_failed", line)
 	}
 	if rok {
