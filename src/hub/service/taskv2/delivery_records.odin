@@ -228,3 +228,32 @@ delivery_known_head :: proc(svc: ^Service, owner, task_id: string) -> string {
 	}
 	return ""
 }
+
+// delivery_repo_moved tells the worker of an in-progress task that its repo
+// changed: its next `lease next` places it in a worktree of the new repo.
+// The old worktree and branch stay on its machine; nothing is carried over.
+// No worker holding the task (or a task not in progress): nothing to say.
+delivery_repo_moved :: proc(svc: ^Service, owner, task_id, from_name, to_name: string) -> domain.Domain_Error {
+	if svc == nil || svc.uow_factory == nil || svc.repo == nil do return {}
+	u, ok, err := begin_uow(svc)
+	if !ok do return err
+	task, found, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(task_id))
+	if !found || string(task.owner_user_id) != owner || task.state != .In_Progress {
+		_, _ = end_uow(svc, &u, false)
+		return {}
+	}
+	leases, lerr := iface.taskchain_list_leases_by_task(svc.repo, task.task_id)
+	if lerr.code != .None {
+		_, _ = end_uow(svc, &u, false)
+		return lerr
+	}
+	to := to_name if to_name != "" else "no repo"
+	from := from_name if from_name != "" else "no repo"
+	line := fmt.tprintf("[taskv2] repo changed: task %s now delivers to %s (was %s). Run ham-ctl lease next and read TASK.md: continue in the new Workdir; commits in the old worktree stay there and are not carried over.", task.task_id, to, from)
+	for lease in leases {
+		if lease.kind != domain.LEASE_KIND_WORK || lease.phase == domain.LEASE_PHASE_WAITING do continue
+		effect_nudge_instance(&u, lease.holder_instance_id, lease.bridge_id, line)
+	}
+	_, cerr := end_uow(svc, &u, true)
+	return cerr
+}
