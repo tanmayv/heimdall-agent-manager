@@ -36,7 +36,11 @@ bridge_taskv2_pin_after_submit :: proc(g: WD_Git, enriched, response: string) ->
 	if !has_vcs do return false
 	head := jsonx.extract_string(vcs,"head","",true,context.temp_allocator)
 	path := jsonx.extract_string(vcs,"workdir","",true,context.temp_allocator)
-	task_obj, has_task := jsonx.extract_raw_object(response,"task",true,context.temp_allocator)
+	// The Hub's reply is the {"data":{"task":…},"meta":…} envelope; a bare
+	// {"task":…} is accepted too.
+	holder := response
+	if data, in_data := jsonx.extract_raw_object(response,"data",true,context.temp_allocator); in_data do holder = data
+	task_obj, has_task := jsonx.extract_raw_object(holder,"task",true,context.temp_allocator)
 	if !has_task do return false
 	task := jsonx.extract_string(task_obj,"task_id","",true,context.temp_allocator)
 	_, carried := jsonx.extract_raw_object(vcs,"submitted_commits",true,context.temp_allocator)

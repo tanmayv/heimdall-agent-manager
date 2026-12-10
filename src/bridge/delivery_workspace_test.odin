@@ -663,7 +663,8 @@ test_delivery_submit_pins_the_task_branch_head :: proc(t: ^testing.T) {
 	defer dw_close(&d)
 	if !dw_open(&d, t) do return
 	head := dw_cmd(&d, d.seed, "rev-parse", "main")
-	response := `{"task":{"task_id":"task_pin"}}`
+	// The Hub's reply envelope, as relayed (R8-1).
+	response := `{"data":{"outcome":"in_review","task":{"task_id":"task_pin","state":"in_review"}},"meta":{"request_id":"r"}}`
 	shared := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"main"}}}}`, head, d.seed)
 	testing.expect(t, !bridge_taskv2_pin_after_submit(dw_g(&d), shared, response), "another branch is not pinned")
 	testing.expect_value(t, dw_cmd(&d, d.seed, "for-each-ref", "refs/heimdall/tasks/task_pin/"), "")
@@ -673,5 +674,5 @@ test_delivery_submit_pins_the_task_branch_head :: proc(t: ^testing.T) {
 	other := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"heimdall/task_other"}}}}`, head, d.seed)
 	testing.expect(t, !bridge_taskv2_pin_after_submit(dw_g(&d), other, response), "another task's branch is not pinned")
 	carried := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"main","submitted_commits":{{"state":"complete"}}}}}}`, head, d.seed)
-	testing.expect(t, bridge_taskv2_pin_after_submit(dw_g(&d), carried, `{"task":{"task_id":"task_placed"}}`), "placed evidence is still pinned")
+	testing.expect(t, bridge_taskv2_pin_after_submit(dw_g(&d), carried, `{"task":{"task_id":"task_placed"}}`), "a bare reply and placed evidence are pinned")
 }
