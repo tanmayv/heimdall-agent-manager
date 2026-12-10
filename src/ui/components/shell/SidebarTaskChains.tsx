@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Icon } from '@ui';
+import { Icon, IconButton } from '@ui';
 import { tasksApi, type ChainListItem, type SidebarChainQuery } from '../../api/endpoints/tasks';
 import { subscribeTaskChainCreation, taskChainCreationRevision } from '../../api/taskChainCreationEvents';
 import { selectSearchChains } from '../../store/searchTitleSlice';
@@ -150,13 +150,11 @@ function AccountSidebarChains({ userId, scrollRoot, active, mobile = false, curr
     <section aria-label="Task chains" data-debug-id="sidebar-task-chains" className="mt-3 min-w-0 border-t border-subtle pt-2">
       <div className="mb-1 flex min-h-8 items-center justify-between gap-2 px-1.5">
         <h2 className="text-[11px] font-medium text-faint">Task chains</h2>
-        <div className="flex items-center gap-1">
-          <button type="button" data-debug-id="sidebar-chain-search-toggle" aria-expanded={searchOpen || Boolean(query)}
-            aria-label={searchOpen ? 'Hide task chain search' : 'Search task chains'} title="Search task chains"
+        <div className="flex items-center">
+          <IconButton icon="search" size={mobile ? 'md' : 'sm'} data-debug-id="sidebar-chain-search-toggle"
+            label={searchOpen ? 'Hide task chain search' : 'Search task chains'} aria-expanded={searchOpen || Boolean(query)}
             onClick={() => { if (searchOpen) setQuery(''); setSearchOpen(!searchOpen); }}
-            className="grid h-8 w-8 place-items-center rounded-lg text-faint hover:bg-neutral-soft hover:text-primary md:h-6 md:w-6">
-            <Icon name="search" size={14} />
-          </button>
+            className={searchOpen || query ? 'text-primary' : 'text-muted'} />
           <SidebarChainFilters active={active} mobile={mobile} query={prefs} onChange={updatePrefs} />
         </div>
       </div>

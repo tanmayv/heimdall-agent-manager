@@ -2074,7 +2074,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         aria-hidden={isEffectiveCollapsed}
         className={`flex shrink-0 flex-col overflow-hidden bg-surface motion-reduce:transition-none ${
           isMobile
-            ? `fixed top-0 left-0 z-50 app-viewport-height w-80 max-w-[calc(100vw-1rem)] border-r border-subtle transition-[transform,visibility] duration-200 ease-out ${
+            ? `fixed top-0 left-0 z-50 app-viewport-height w-full transition-[transform,visibility] duration-200 ease-out ${
                 isEffectiveCollapsed ? 'invisible -translate-x-full' : 'visible translate-x-0'
               }`
             : `transition-[width,visibility] duration-200 ease-out ${
@@ -2083,7 +2083,8 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         }`}
         aria-label="Primary navigation"
       >
-        <div className="flex w-80 max-w-[calc(100vw-1rem)] min-h-0 flex-1 flex-col">
+        {/* Mobile: the drawer takes the full width; the fixed top-left cluster (z-60) keeps its close toggle. */}
+        <div className={`flex min-h-0 flex-1 flex-col ${isMobile ? 'w-full' : 'w-80'}`}>
         {/* Reserves the fixed top-left cluster's row; the update badge lives in the top bar. */}
         <div aria-hidden="true" className="window-drag shrink-0" style={{ height: chromeHeight }} />
 

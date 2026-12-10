@@ -41,19 +41,19 @@ export function SidebarChainRow(props: SidebarChainRowProps) {
     if (event.key === 'ArrowRight' && !expanded) { event.preventDefault(); onToggle(true); }
     if (event.key === 'ArrowLeft' && expanded) { event.preventDefault(); onToggle(false); }
   };
-  const glyph = <Icon name={meta.icon} size={meta.icon === 'dot' ? 'md' : 'sm'} className={meta.tone} />;
+  const glyph = <Icon name={meta.icon} size="sm" className={meta.tone} />;
   return (
     <li data-chain-row={chainId}>
-      <div className={`grid grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 rounded-lg px-1.5 hover:bg-neutral-soft ${current ? 'bg-neutral-soft' : ''}`}>
+      <div className={`grid grid-cols-[1rem_minmax(0,1fr)] items-center gap-x-2 rounded-lg px-1.5 hover:bg-neutral-soft ${current ? 'bg-neutral-soft' : ''}`}>
         {expandable ? (
           <button type="button" data-debug-id={'sidebar-chain-expand-' + chainId}
             aria-expanded={expanded} aria-label={`${expanded ? 'Hide' : 'Show'} agents of this chain`}
             title={meta.label} onClick={() => onToggle(!expanded)}
-            className="mt-1.5 grid h-[18px] w-4 place-items-center rounded md:mt-[7px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            className="grid h-4 w-4 place-items-center rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
             {glyph}
           </button>
         ) : (
-          <span className="mt-1.5 grid h-[18px] w-4 place-items-center md:mt-[7px]" title={meta.label} aria-hidden="true">{glyph}</span>
+          <span className="grid h-4 w-4 place-items-center" title={meta.label} aria-hidden="true">{glyph}</span>
         )}
         <a href={href} onClick={props.onOpen} onKeyDown={onKeyDown}
           data-debug-id={'sidebar-chain-row-' + chainId} data-verdict={verdict}

@@ -446,10 +446,12 @@ const PATHS: Record<IconName, ReactElement> = {
       <path d="M8.5 12l2.5 2.5 4.5-5" />
     </g>
   ),
-  dot: <circle cx={12} cy={12} r={2.6} fill="currentColor" />,
+  // A filled disc sized to sit with the 14-16px outline glyphs beside it.
+  dot: <circle cx={12} cy={12} r={4.5} fill="currentColor" />,
   filter: (
     <g fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round">
-      <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+      {/* Same 15px footprint as search, so toolbar glyphs match. */}
+      <polygon points="19.5 4.5 4.5 4.5 10.4 11.6 10.4 17.4 13.6 19.5 13.6 11.6 19.5 4.5" />
     </g>
   ),
 };
