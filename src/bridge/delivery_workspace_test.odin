@@ -119,6 +119,13 @@ test_delivery_rewrite_fills_paths_only_for_repo_placements :: proc(t: ^testing.T
 	hinted, _ := strings.replace_all(body, `"directory_path":""`, fmt.tprintf(`"directory_path":"%s"`, d.seed), context.temp_allocator)
 	out2, _ := delivery_rewrite_lease_response(dw_g(&d), d.home, hinted)
 	testing.expect(t, strings.contains(out2, fmt.tprintf(`"directory_path":"%s"`, d.seed)))
+	// No destination from the hub: the clone's default branch is named.
+	nodest, _ := strings.replace_all(hinted, `"dest":"main",`, "", context.temp_allocator)
+	out3, _ := delivery_rewrite_lease_response(dw_g(&d), d.home, nodest)
+	place3, _ := jsonx.extract_raw_object(out3, "placement", false, context.temp_allocator)
+	repo3, _ := jsonx.extract_raw_object(place3, "repo", true, context.temp_allocator)
+	testing.expect_value(t, jsonx.extract_string(place3, "destination_ref", "", true, context.temp_allocator), "main")
+	testing.expect_value(t, jsonx.extract_string(repo3, "dest", "", true, context.temp_allocator), "main")
 	// Chain-directory placements are left alone.
 	plain := `{"data":{"pack":{"task_id":"task_1","placement":{"workdir":"/r/.heimdall/worktrees/task_1"}}}}`
 	same, unchanged := delivery_rewrite_lease_response(dw_g(&d), d.home, plain)

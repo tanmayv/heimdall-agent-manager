@@ -237,7 +237,18 @@ delivery_fill_pack_object :: proc(g: WD_Git, home: string, pack: ^json.Object) -
 	place["directory_path"] = json.String(clone)
 	place["workdir"] = json.String(delivery_worktree_path(home, spec, task))
 	place["branch"] = json.String(spec.branch)
-	if spec.dest != "" do place["destination_ref"] = json.String(spec.dest)
+	dest := spec.dest
+	// No destination from the hub (the task has none and the repo's default
+	// branch is not known there yet): name the clone's default, so TASK.md
+	// and the conflict instructions give a real branch.
+	if dest == "" && os.is_dir(clone) {
+		dest = delivery_default_dest(g, clone)
+		if repo, rok := place["repo"].(json.Object); rok && dest != "" {
+			repo["dest"] = json.String(dest)
+			place["repo"] = repo
+		}
+	}
+	if dest != "" do place["destination_ref"] = json.String(dest)
 	if in_pack {
 		pack["placement"] = place
 	} else {
