@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:encoding/json"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import cfg_lib "odin_test:lib/config"
 import httpc "odin_test:lib/httpc"
@@ -19,6 +20,15 @@ import httpc "odin_test:lib/httpc"
 //   ham-ctl hub delivery files|refresh|doctor|branches --task-id <id> [--bridge-id <id>]
 //   ham-ctl hub delivery diff --task-id <id> --path <file>
 //   ham-ctl hub repos machines --repo-id <id>
+//   ham-ctl hub repos update --repo-id <id> [--name <n>] [--default-branch <b>] [--url <remote>]
+//   ham-ctl hub repos unlink --repo-id <id> --project-id <id>
+//   ham-ctl hub repos remove --repo-id <id>
+//   ham-ctl hub delivery pr list --chain-id <id>
+//   ham-ctl hub delivery pr add --chain-id <id> --url <pr link> [--task-ids a,b] [--title t] [--head b] [--base b] [--state s] [--repo-id id]
+//   ham-ctl hub delivery pr link|unlink --pr-id <id> --task-id <id>
+//   ham-ctl hub delivery pr set --pr-id <id> [--state open|draft|merged|closed] [--merge-sha <sha>] [--title t] [--number n]
+//   ham-ctl hub delivery pr remove --pr-id <id>
+//   ham-ctl hub delivery pr open --task-id <id>    the link that opens a PR for the task's branch
 // Agents run the same commands without "hub" (relayed with their instance token).
 
 Ctl_Repo_Create_Body :: struct {
@@ -34,14 +44,24 @@ CTL_REPOS_USAGE :: `usage:
   ham-ctl hub repos add (--url <remote> | --name <name>) [--name <name>] [--vcs git|jj] [--default-branch <branch>] [--project-id <id>]
   ham-ctl hub repos link --repo-id <id> --project-id <id>
   ham-ctl hub repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
-  ham-ctl hub repos machines --repo-id <id>`
+  ham-ctl hub repos machines --repo-id <id>
+  ham-ctl hub repos update --repo-id <id> [--name <name>] [--default-branch <branch>] [--url <remote>]
+  ham-ctl hub repos unlink --repo-id <id> --project-id <id>
+  ham-ctl hub repos remove --repo-id <id>`
 
 CTL_DELIVERY_USAGE :: `usage:
   ham-ctl hub delivery task --task-id <id>
   ham-ctl hub delivery chain --chain-id <id>
   ham-ctl hub delivery commits (--task-id <id> | --chain-id <id>)
   ham-ctl hub delivery files|refresh|doctor|branches --task-id <id> [--bridge-id <id>]
-  ham-ctl hub delivery diff --task-id <id> --path <file>`
+  ham-ctl hub delivery diff --task-id <id> --path <file>
+  ham-ctl hub delivery pr list --chain-id <id>
+  ham-ctl hub delivery pr add --chain-id <id> --url <pr link> [--task-ids <a,b>] [--title <t>] [--head <branch>] [--base <branch>] [--state open|draft|merged|closed] [--repo-id <id>]
+  ham-ctl hub delivery pr link|unlink --pr-id <id> --task-id <id>
+  ham-ctl hub delivery pr set --pr-id <id> [--state open|draft|merged|closed] [--merge-sha <sha>] [--title <t>] [--number <n>]
+  ham-ctl hub delivery pr remove --pr-id <id>
+  ham-ctl hub delivery pr open --task-id <id>
+A PR marked merged lands its tasks. While a PR is open, its pushed tasks show "In PR".`
 
 // ctl_repos_request builds the hub request for a repos action. Pure, so the
 // flag handling is testable without a hub.
@@ -73,12 +93,95 @@ ctl_repos_request :: proc(action: string, args: []string) -> (Ctl_Request, bool)
 		clear := has_flag(args, "--clear")
 		if task == "" || (clear == (repo != "")) || (clear && dest != "") do return {}, false
 		return {method = .PUT, path = ctl_api("tasks", task, "repo"), body = httpc.json_body(struct { repo_id, dest_ref: string }{repo, dest})}, true
+	case "update":
+		repo := option_value(args, "--repo-id", "")
+		body := Ctl_Repo_Update_Body{name = option_value(args, "--name", ""), default_branch = option_value(args, "--default-branch", ""), url = option_value(args, "--url", "")}
+		if repo == "" || (body.name == "" && body.default_branch == "" && body.url == "") do return {}, false
+		return {method = .PATCH, path = ctl_api("repos", repo), body = httpc.json_body(body)}, true
+	case "unlink":
+		repo, project := option_value(args, "--repo-id", ""), option_value(args, "--project-id", "")
+		if repo == "" || project == "" do return {}, false
+		return {method = .DELETE, path = ctl_api("repos", repo, "projects", project)}, true
+	case "remove":
+		repo := option_value(args, "--repo-id", "")
+		if repo == "" do return {}, false
+		return {method = .DELETE, path = ctl_api("repos", repo)}, true
 	}
 	return {}, false
 }
 
-ctl_delivery_request :: proc(action: string, args: []string) -> (Ctl_Request, bool) {
+Ctl_Repo_Update_Body :: struct {
+	name:           string `json:"name,omitempty"`,
+	default_branch: string `json:"default_branch,omitempty"`,
+	url:            string `json:"url,omitempty"`,
+}
+
+Ctl_Pr_Add_Body :: struct {
+	url:         string `json:"url"`,
+	title:       string `json:"title,omitempty"`,
+	repo_id:     string `json:"repo_id,omitempty"`,
+	head_branch: string `json:"head_branch,omitempty"`,
+	base_branch: string `json:"base_branch,omitempty"`,
+	state:       string `json:"state,omitempty"`,
+	task_ids:    []string `json:"task_ids,omitempty"`,
+}
+
+Ctl_Pr_Set_Body :: struct {
+	title:     string `json:"title,omitempty"`,
+	state:     string `json:"state,omitempty"`,
+	merge_sha: string `json:"merge_sha,omitempty"`,
+	number:    i64 `json:"number,omitempty"`,
+}
+
+// ctl_delivery_pr_request builds the request for "delivery pr <sub>". Pure.
+ctl_delivery_pr_request :: proc(sub: string, args: []string) -> (Ctl_Request, bool) {
+	pr, task := option_value(args, "--pr-id", ""), option_value(args, "--task-id", "")
+	switch sub {
+	case "list":
+		chain := option_value(args, "--chain-id", "")
+		if chain == "" do return {}, false
+		return {method = .GET, path = ctl_api("delivery", "chains", chain, "prs")}, true
+	case "add":
+		chain := option_value(args, "--chain-id", "")
+		body := Ctl_Pr_Add_Body{url = option_value(args, "--url", ""), title = option_value(args, "--title", ""),
+			repo_id = option_value(args, "--repo-id", ""), head_branch = option_value(args, "--head", ""),
+			base_branch = option_value(args, "--base", ""), state = option_value(args, "--state", "")}
+		if chain == "" || body.url == "" do return {}, false
+		if ids := option_value(args, "--task-ids", ""); ids != "" {
+			list := make([dynamic]string, context.temp_allocator)
+			for id in strings.split(ids, ",", context.temp_allocator) do if strings.trim_space(id) != "" do append(&list, strings.trim_space(id))
+			body.task_ids = list[:]
+		}
+		return {method = .POST, path = ctl_api("delivery", "chains", chain, "prs"), body = httpc.json_body(body)}, true
+	case "link":
+		if pr == "" || task == "" do return {}, false
+		return {method = .POST, path = ctl_api("delivery", "prs", pr, "tasks"), body = httpc.json_body(struct { task_id: string }{task})}, true
+	case "unlink":
+		if pr == "" || task == "" do return {}, false
+		return {method = .DELETE, path = ctl_api("delivery", "prs", pr, "tasks", task)}, true
+	case "set":
+		body := Ctl_Pr_Set_Body{title = option_value(args, "--title", ""), state = option_value(args, "--state", ""), merge_sha = option_value(args, "--merge-sha", "")}
+		if n := option_value(args, "--number", ""); n != "" {
+			v, ok := strconv.parse_i64(n)
+			if !ok || v <= 0 do return {}, false
+			body.number = v
+		}
+		if pr == "" || (body.title == "" && body.state == "" && body.merge_sha == "" && body.number == 0) do return {}, false
+		return {method = .PATCH, path = ctl_api("delivery", "prs", pr), body = httpc.json_body(body)}, true
+	case "remove":
+		if pr == "" do return {}, false
+		return {method = .DELETE, path = ctl_api("delivery", "prs", pr)}, true
+	case "open":
+		if task == "" do return {}, false
+		return {method = .GET, path = ctl_api("delivery", "tasks", task, "pr-link")}, true
+	}
+	return {}, false
+}
+
+ctl_delivery_request :: proc(action: string, args: []string, sub := "") -> (Ctl_Request, bool) {
 	switch action {
+	case "pr", "prs":
+		return ctl_delivery_pr_request(sub, args)
 	case "task":
 		task := option_value(args, "--task-id", "")
 		if task == "" do return {}, false
@@ -117,7 +220,7 @@ ctl_agent_repos :: proc(endpoint, token: string, tokens, args: []string) {
 }
 
 ctl_agent_delivery :: proc(endpoint, token: string, tokens, args: []string) {
-	req, ok := ctl_delivery_request(pos(tokens, 0), args)
+	req, ok := ctl_delivery_request(pos(tokens, 0), args, pos(tokens, 1))
 	if !ok { usage, _ := strings.replace_all(CTL_DELIVERY_USAGE, "ham-ctl hub ", "ham-ctl ", context.temp_allocator); fmt.println(usage); return }
 	ctl_agent_rest(endpoint, token, req)
 }
@@ -128,8 +231,8 @@ ctl_hub_repos :: proc(hub: Ctl_Hub, action: string, args: []string) {
 	ctl_hub_request(hub, req)
 }
 
-ctl_hub_delivery :: proc(hub: Ctl_Hub, action: string, args: []string) {
-	req, ok := ctl_delivery_request(action, args)
+ctl_hub_delivery :: proc(hub: Ctl_Hub, action: string, args: []string, sub := "") {
+	req, ok := ctl_delivery_request(action, args, sub)
 	if !ok { fmt.println(CTL_DELIVERY_USAGE); return }
 	ctl_hub_request(hub, req)
 }

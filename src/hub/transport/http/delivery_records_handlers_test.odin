@@ -144,3 +144,13 @@ test_repo_update_input_rules :: proc(t: ^testing.T) {
 	_, bad := repo_update_input({default_branch="a..b"})
 	testing.expect_value(t, bad.code, domain.Error_Code.Validation_Failed)
 }
+
+@(test)
+test_pr_open_link_for_github_gitlab_and_others :: proc(t: ^testing.T) {
+	testing.expect_value(t, pr_open_link("ssh://github.com/acme/app", "main", "heimdall/task_1"),
+		"https://github.com/acme/app/compare/main...heimdall/task_1?expand=1")
+	testing.expect_value(t, pr_open_link("https://gitlab.example.com/g/app.git", "main", "heimdall/t#1"),
+		"https://gitlab.example.com/g/app/-/merge_requests/new?merge_request%5Bsource_branch%5D=heimdall%2Ft%231&merge_request%5Btarget_branch%5D=main")
+	testing.expect_value(t, pr_open_link("https://git.example/acme/app", "main", "x"), "")
+	testing.expect_value(t, pr_open_link("file:///repo", "main", "x"), "")
+}

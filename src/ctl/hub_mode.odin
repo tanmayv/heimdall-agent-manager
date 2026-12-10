@@ -40,7 +40,7 @@ ctl_hub_user_mode :: proc(cmd: []string, args: []string) {
 	}
 	if resource == "projects" || resource == "project" { ctl_hub_projects(hub, action, args); return }
 	if resource == "repos" || resource == "repo" { ctl_hub_repos(hub, action, args); return }
-	if resource == "delivery" { ctl_hub_delivery(hub, action, args); return }
+	if resource == "delivery" { ctl_hub_delivery(hub, action, args, pos(cmd, idx + 2)); return }
 	if resource == "artifacts" || resource == "artifact" { ctl_hub_artifacts(hub, cmd[idx + 1:], args); return }
 	if resource == "memories" || resource == "memory" { ctl_hub_memories(hub, cmd[idx + 1:], args); return }
 	if resource == "cards" || resource == "card" { ctl_hub_cards(hub, cmd[idx + 1:], args); return }

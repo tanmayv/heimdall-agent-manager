@@ -1495,6 +1495,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "DELETE", "/api/v1/repos/*", rawptr(&graph.delivery_records_handlers), http.repos_remove_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/repos/*/projects/*", rawptr(&graph.delivery_records_handlers), http.repos_unlink_project_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/delivery/chains/*/prs", rawptr(&graph.delivery_records_handlers), http.delivery_prs_list_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/delivery/tasks/*/pr-link", rawptr(&graph.delivery_records_handlers), http.delivery_pr_link_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/delivery/chains/*/prs", rawptr(&graph.delivery_records_handlers), http.delivery_prs_add_handler)
 	http.router_add(&graph.router, "PATCH", "/api/v1/delivery/prs/*", rawptr(&graph.delivery_records_handlers), http.delivery_pr_update_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/delivery/prs/*", rawptr(&graph.delivery_records_handlers), http.delivery_pr_remove_handler)

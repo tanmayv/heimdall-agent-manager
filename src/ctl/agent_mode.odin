@@ -2189,7 +2189,7 @@ print_help_overview :: proc() {
 	fmt.println("  vault       Report the vault key source: env override and bridge status (status)")
 	fmt.println("  lease       Durable task claims: <task-id>, next, transfer, submit, withdraw, handoff, block")
 	fmt.println("  repos       Repos and a task's repo and destination: list, add, link, assign, machines")
-	fmt.println("  delivery    What reached the destination: task, chain, commits, files, diff, refresh, doctor")
+	fmt.println("  delivery    What reached the destination: task, chain, commits, files, diff, refresh, doctor, pr")
 	fmt.println("  verify      Removed (stub for one release): prints {\"ok\":true,\"verify\":\"removed\"} and exits 0")
 	fmt.println("  review      Post a review verdict on the task you were woken to review (post)")
 	fmt.println("  context     One-shot snapshot of this instance (chain, task, unread)")
@@ -2896,6 +2896,9 @@ Agents can run every command here; nothing is reserved for the operator.
   ham-ctl repos link --repo-id <id> --project-id <id>   add a repo to a project
   ham-ctl repos assign --task-id <id> (--repo-id <id> [--dest <branch>] | --clear)
   ham-ctl repos machines --repo-id <id>        machines that hold a clone (to choose where to work)
+  ham-ctl repos update --repo-id <id> [--name <n>] [--default-branch <b>] [--url <remote>]
+  ham-ctl repos unlink --repo-id <id> --project-id <id>
+  ham-ctl repos remove --repo-id <id>          only a repo no task uses
   ham-ctl delivery task --task-id <id>         state, counts, worktree, destination
   ham-ctl delivery chain --chain-id <id>
   ham-ctl delivery commits (--task-id <id> | --chain-id <id>)
@@ -2904,7 +2907,14 @@ Agents can run every command here; nothing is reserved for the operator.
   ham-ctl delivery branches --task-id <id>     destination choices
   ham-ctl delivery refresh --task-id <id>      re-check now (detects work landed outside Heimdall)
   ham-ctl delivery doctor --task-id <id>       what blocks delivery, with the command that fixes it
+  ham-ctl delivery pr list --chain-id <id>     the chain's PRs and their tasks
+  ham-ctl delivery pr add --chain-id <id> --url <pr link> [--task-ids a,b] [--head <branch>] [--title <t>]
+  ham-ctl delivery pr link|unlink --pr-id <id> --task-id <id>
+  ham-ctl delivery pr set --pr-id <id> --state open|draft|merged|closed [--merge-sha <sha>]
+  ham-ctl delivery pr remove --pr-id <id>
+  ham-ctl delivery pr open --task-id <id>      link that starts a PR for the task's branch
   ham-ctl repo link <repo-id> <folder>         use your own clone on this machine
+A task in an open PR shows "In PR"; a PR set to merged lands its tasks.
 Example:
   ham-ctl delivery doctor --task-id task_123`)
 }
