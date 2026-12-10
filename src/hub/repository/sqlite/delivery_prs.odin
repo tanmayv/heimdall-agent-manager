@@ -197,8 +197,10 @@ WHERE d.owner_user_id=? AND d.chain_id=? AND d.branch=?`, pr_id, at, owner, pr.c
 	if _, ferr := wd_exec(conn, `UPDATE chain_prs SET
   repo_id=CASE WHEN repo_id='' THEN coalesce((SELECT d.repo_id FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
     WHERE tp.pr_id=chain_prs.pr_id ORDER BY tp.created_at LIMIT 1), '') ELSE repo_id END,
-  base_branch=CASE WHEN base_branch='' THEN coalesce((SELECT d.dest_ref FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
-    WHERE tp.pr_id=chain_prs.pr_id AND d.dest_ref<>'' ORDER BY tp.created_at LIMIT 1), '') ELSE base_branch END,
+  base_branch=CASE WHEN base_branch='' THEN coalesce((SELECT CASE WHEN d.dest_ref<>'' THEN d.dest_ref ELSE coalesce(r.default_branch,'') END
+    FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
+    LEFT JOIN repos r ON r.repo_id=d.repo_id AND r.owner_user_id=d.owner_user_id
+    WHERE tp.pr_id=chain_prs.pr_id AND (d.dest_ref<>'' OR coalesce(r.default_branch,'')<>'') ORDER BY tp.created_at LIMIT 1), '') ELSE base_branch END,
   head_branch=CASE WHEN head_branch='' AND (SELECT count(*) FROM task_prs tp WHERE tp.pr_id=chain_prs.pr_id)=1
     THEN coalesce((SELECT d.branch FROM task_prs tp JOIN task_delivery d ON d.task_id=tp.task_id AND d.owner_user_id=tp.owner_user_id
       WHERE tp.pr_id=chain_prs.pr_id LIMIT 1), '') ELSE head_branch END

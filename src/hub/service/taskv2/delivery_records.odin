@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import jsonx "odin_test:lib/jsonx"
 
 // delivery_record_submit writes the task's delivery row from an accepted
 // submit's vcs facet, inside the submit's unit of work. Tasks without a repo
@@ -182,5 +183,22 @@ delivery_clone_hint :: proc(svc: ^Service, task: domain.Task, repo_id, bridge_id
 	dirs, derr := iface.taskchain_list_directories_by_chain(svc.repo, task.chain_id, task.owner_user_id)
 	if derr.code != .None do return ""
 	for d in dirs do if d.bridge_id == bridge_id do return strings.trim_right(strings.trim_space(d.path), "/")
+	return ""
+}
+
+// delivery_known_head is the task's work as the hub recorded it: the head of
+// its submission, else the head its last merge reported ("" when neither).
+// Machine queries use it when the task's branch is gone (R4-1).
+delivery_known_head :: proc(svc: ^Service, owner, task_id: string) -> string {
+	if svc == nil || svc.repo == nil do return ""
+	task, found, _ := iface.taskchain_get_task(svc.repo, domain.Task_ID(task_id))
+	if !found || string(task.owner_user_id) != owner do return ""
+	evs, err := iface.taskchain_list_events_by_task(svc.repo, task.task_id, task.owner_user_id)
+	if err.code != .None do return ""
+	if head := requirements_submission(evs, task.attempt_no).head; head != "" do return head
+	#reverse for ev in evs {
+		if ev.kind != EV_MERGED do continue
+		if head := jsonx.extract_string(ev.payload_json, "head", "", true, context.temp_allocator); head != "" do return head
+	}
 	return ""
 }

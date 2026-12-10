@@ -611,3 +611,45 @@ test_delivery_refresh_uses_the_hint_and_reports_the_origin :: proc(t: ^testing.T
 	testing.expect_value(t, jsonx.extract_string(data, "clone_path", "", true, context.temp_allocator), d.seed)
 	testing.expect_value(t, jsonx.extract_string(data, "clone_origin_url", "", true, context.temp_allocator), DW_URL)
 }
+
+// R4-6: completing a task that made no commits merges nothing and lands
+// nothing, even when the destination moved on (another task's commit).
+@(test)
+test_delivery_merge_of_a_branch_with_no_work_lands_nothing :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, workdir, ok := dm_setup(&d, t)
+	if !ok do return
+	dw_write(&d, d.seed, "other.txt", "other\n")
+	_ = dw_cmd(&d, d.seed, "add", "other.txt")
+	_ = dw_cmd(&d, d.seed, "commit", "-m", "another task")
+	_ = dw_cmd(&d, d.seed, "push", "origin", "HEAD:main")
+	before := dm_origin_main(&d)
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir, "")
+	testing.expect(t, r.ok, r.detail)
+	testing.expect_value(t, r.mode, "none")
+	testing.expect_value(t, r.head, "")
+	testing.expect_value(t, r.landed_via, "")
+	testing.expect_value(t, dm_origin_main(&d), before)
+}
+
+// R4-1: a done task whose branch was deleted after its merge is landed when
+// the commit the hub knows is in the destination; never "no changes".
+@(test)
+test_delivery_refresh_of_a_merged_task_without_its_branch :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	spec, clone, workdir, ok := dm_setup(&d, t)
+	if !ok do return
+	head := dw_task_commit(&d, workdir, "done.txt", "done\n")
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir, head)
+	if !testing.expect(t, r.ok, r.detail) do return
+	testing.expect(t, !delivery_branch_exists(dw_g(&d), clone, spec.branch))
+	q := Delivery_Query{op = "refresh", repo_id = spec.repo_id, name = spec.name, remote_url = spec.remote_url, clone_url = spec.clone_url,
+		dest = "main", branch = spec.branch, task_id = "task_1", head = head}
+	data, err := delivery_probe_refresh(dw_g(&d), d.home, q)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, jsonx.extract_string(data, "state", "", true, context.temp_allocator), "landed")
+	testing.expect_value(t, jsonx.extract_string(data, "landed_via", "", true, context.temp_allocator), "ancestry")
+	testing.expect_value(t, jsonx.extract_string(data, "default_branch", "", true, context.temp_allocator), "main")
+}

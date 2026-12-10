@@ -86,8 +86,8 @@ SELECT t.task_id, t.owner_user_id, t.chain_id, coalesce(ch.work_project_id, ''),
                 WHEN 5 THEN 'uncommitted' ELSE 'attention' END,
   w.base_sha, w.head_sha,
   CASE WHEN w.bucket = 0 THEN w.head_sha ELSE '' END, CASE WHEN w.bucket = 0 THEN 'ancestry' ELSE '' END,
-  CASE WHEN w.bucket = 0 THEN w.reported_at ELSE 0 END,
-  'migrated', w.reported_at,
+  CASE WHEN w.bucket = 0 THEN (CASE WHEN w.reported_at < 100000000000 THEN w.reported_at * 1000 ELSE w.reported_at END) ELSE 0 END,
+  'migrated', CASE WHEN w.reported_at < 100000000000 THEN w.reported_at * 1000 ELSE w.reported_at END,
   CASE WHEN w.bucket = 6 THEN CASE w.cause WHEN 1 THEN 'merge conflict' WHEN 2 THEN 'diverged from the destination'
     WHEN 3 THEN 'push rejected' WHEN 4 THEN 'stale base' WHEN 5 THEN 'wrong base' ELSE 'needs integration' END ELSE '' END,
   CAST(unixepoch('subsec') * 1000 AS INTEGER)

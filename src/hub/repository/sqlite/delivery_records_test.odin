@@ -3,6 +3,7 @@ package sqlite
 
 import "base:runtime"
 import "core:fmt"
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -778,6 +779,7 @@ test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	// Old delivery rows carried over: landed, and the worst known row.
 	row, rfound, _ := dr.task_delivery(dr.ctx, "alice", "t_r1")
 	if testing.expect(t, rfound) {
+		testing.expect_value(t, row.observed_at, i64(7000)) // seconds from the old tracker -> ms (R4-7)
 		testing.expect_value(t, row.state, "landed")
 		testing.expect_value(t, row.landed_via, "ancestry")
 		testing.expect_value(t, row.bridge_id, "br_1")
@@ -845,4 +847,27 @@ test_dr_a_folder_repo_learns_its_remote :: proc(t: ^testing.T) {
 	two, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_2")
 	testing.expect_value(t, two.remote_url, "")
 	testing.expect(t, other.repo_id != second)
+}
+
+@(test)
+test_dr_round4_refresh_guard_default_branch_and_self_remote :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	folder, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_1", "/w/app", "", "", "", 5)
+	dr_submit(t, &f, dr_facts())
+	// R4-1: the machine sees no commit where the hub knows one: attention, not no_changes.
+	_, err := f.dr.record_refresh(f.dr.ctx, "alice", "br_1", {task_id="task_1", state="no_changes"}, 10)
+	testing.expect(t, err.code == .None, err.message)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect(t, strings.contains(row.note, "cannot find the task's commit aaaaaaa"), row.note)
+	// R4-3: the repo learns the clone's default branch; R4-2: a folder is not its own remote.
+	_, err = f.dr.record_refresh(f.dr.ctx, "alice", "br_1", {task_id="task_1", state="pushed", head=DR_HEAD_A, commits=1,
+		clone_path="/w/app", clone_kind="linked", clone_origin_url="/w/app", default_branch="trunk"}, 20)
+	testing.expect(t, err.code == .None, err.message)
+	info, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, info.repo_id, folder)
+	testing.expect_value(t, info.dest, "trunk")
+	testing.expect_value(t, info.remote_url, "")
 }

@@ -232,6 +232,7 @@ repos_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if verr.code != .None do return respond_error(verr, req.request_id)
 	saved, err := h.repo.update_repo(h.repo.ctx, auth.user_id, path_part(req.path, 4), u, delivery_now_ms())
 	if err.code != .None do return respond_error(err, req.request_id)
+	delivery_repos_changed(h, auth.user_id, saved.repo_id)
 	return respond_success_typed(saved, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -241,6 +242,7 @@ repos_remove_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return refusal
 	if h.repo == nil do return delivery_unavailable(req)
 	if err := h.repo.remove_repo(h.repo.ctx, auth.user_id, path_part(req.path, 4)); err.code != .None do return respond_error(err, req.request_id)
+	delivery_repos_changed(h, auth.user_id, path_part(req.path, 4))
 	return respond_success(`{"removed":true}`, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -252,6 +254,7 @@ repos_unlink_project_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if err := h.repo.unlink_project(h.repo.ctx, auth.user_id, path_part(req.path, 4), path_part(req.path, 6)); err.code != .None {
 		return respond_error(err, req.request_id)
 	}
+	delivery_repos_changed(h, auth.user_id, path_part(req.path, 4))
 	return respond_success(`{"unlinked":true}`, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -306,11 +309,12 @@ delivery_pr_link_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return refusal
 	if h.repo == nil do return delivery_unavailable(req)
 	task := path_part(req.path, 5)
+	// task_delivery answers not found for a task that is not the caller's.
+	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, task)
+	if err.code != .None do return respond_error(err, req.request_id)
 	info, has_repo, rerr := h.repo.task_repo(h.repo.ctx, auth.user_id, task)
 	if rerr.code != .None do return respond_error(rerr, req.request_id)
 	if !has_repo do return respond_error(delivery_invalid("the task has no repo"), req.request_id)
-	row, found, err := h.repo.task_delivery(h.repo.ctx, auth.user_id, task)
-	if err.code != .None do return respond_error(err, req.request_id)
 	if !found || row.branch == "" do return respond_error(domain.domain_error(.Conflict, "the task has no branch yet"), req.request_id)
 	out := Pr_Open_Link{head = row.branch, base = info.dest, pushed = row.state == "pushed"}
 	out.url = pr_open_link(info.remote_url, info.dest, row.branch)

@@ -995,6 +995,10 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
       }
       return;
     }
+    case 'repo':
+      // A repo was added, edited, linked or removed: refetch the repo lists.
+      queueInvalidation(dispatch, [{ type: 'Delivery', id: 'repos' }]);
+      return;
     case 'task_chain': {
       const chainChange = String(payload.change || '');
       // A chain's PR list changed with no task in it: refetch only its PRs and rows.

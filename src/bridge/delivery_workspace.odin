@@ -477,7 +477,7 @@ delivery_ensure_with :: proc(g: WD_Git, place, task: string, report: Delivery_Re
 		return false
 	}
 	_ = report({task_id = task, state = "ready", path = workdir, branch = spec.branch, base_sha = base,
-		clone_path = clone, clone_kind = delivery_clone_kind(home, spec.repo_id, clone), clone_origin_url = delivery_origin_absolute(g, clone)})
+		clone_path = clone, clone_kind = delivery_clone_kind(home, spec.repo_id, clone), clone_origin_url = delivery_origin_absolute(g, clone), default_branch = delivery_default_dest(g, clone)})
 	return true
 }
 
@@ -553,6 +553,13 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		if fetch_detail != "" { r.detail = fetch_detail; return r }
 		if !has_origin do target = delivery_rev(g, clone, strings.concatenate({"refs/heads/", dest}, context.temp_allocator))
 		if target == "" { r.detail = strings.concatenate({"destination branch ", dest, " not found"}, context.temp_allocator); return r }
+		// No commits of its own (the branch never moved past where it started,
+		// or nothing was submitted and the branch sits inside the destination):
+		// nothing to merge, and nothing landed (R4-6).
+		if delivery_branch_has_no_work(g, clone, workdir, tip, target, head) {
+			r.ok, r.mode, r.detail = true, "none", "the task has no commits of its own: nothing to merge"
+			break
+		}
 		// Already there (merged, fast-forwarded or cherry-picked by hand):
 		// record how, and make no merge commit.
 		if sha, via := delivery_landed(g, clone, "", tip, target); via != "" {
@@ -617,6 +624,16 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 	_, _ = wd_git_call(g, clone, {"worktree", "prune"})
 	_, _ = wd_git_call(g, clone, {"branch", "-D", spec.branch})
 	return r
+}
+
+// delivery_branch_has_no_work: nothing was submitted and the task branch is
+// already inside the destination, so it made no commits of its own. Work
+// that was submitted is judged by the landed check instead (already merged
+// or cherry-picked outside).
+delivery_branch_has_no_work :: proc(g: WD_Git, clone, workdir, tip, target, submitted: string) -> bool {
+	if tip == "" || wd_sha(submitted) do return false
+	_, code := wd_git_call(g, clone, {"merge-base", "--is-ancestor", tip, target})
+	return code == 0
 }
 
 // delivery_handle_merge serves a hub merge command for a repo task. Returns

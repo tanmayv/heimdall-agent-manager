@@ -105,9 +105,9 @@ function RepoRow({ repo, projectId }: { repo: Repo; projectId: string }) {
   return <li className="flex flex-col gap-2 px-3 py-2" data-debug-id={`project-view-repo-${repo.repo_id}`}>
     <div className="flex min-w-0 items-center gap-2">
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} data-debug-id={`project-view-repo-machines-toggle-${repo.repo_id}`}
-        className="flex min-w-0 flex-1 flex-col items-start rounded-[var(--radius-sm)] text-left focus-visible:outline-none focus-visible:shadow-focus">
-        <span className="truncate text-body-sm font-medium text-primary">{repo.name}</span>
-        <span className="truncate font-mono text-caption text-muted">{repo.remote_url || 'local only'}{repo.default_branch ? ` · ${repo.default_branch}` : ''}</span>
+        className="flex min-w-0 flex-1 flex-col items-stretch overflow-hidden rounded-[var(--radius-sm)] text-left focus-visible:outline-none focus-visible:shadow-focus">
+        <span className="block truncate text-body-sm font-medium text-primary">{repo.name}</span>
+        <span className="block truncate font-mono text-caption text-muted" title={repo.remote_url || undefined}>{repo.remote_url || 'local only'}{repo.default_branch ? ` · ${repo.default_branch}` : ''}</span>
       </button>
       <Menu label={`More for ${repo.name}`} align="end"
         trigger={<IconButton icon="more-horizontal" label={`More for ${repo.name}`} size="sm" data-debug-id={`project-view-repo-more-${repo.repo_id}`} />}>

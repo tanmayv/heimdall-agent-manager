@@ -154,6 +154,9 @@ Delivery_Worktree_Report :: struct {
 	clone_path: string `json:"clone_path"`,
 	clone_kind: string `json:"clone_kind"`, // managed | linked
 	clone_origin_url: string `json:"clone_origin_url"`,
+	// The clone's default branch (origin's HEAD), so a repo known only as a
+	// folder learns where tasks land by default.
+	default_branch: string `json:"default_branch"`,
 }
 
 // Delivery_Refresh_Facts is what the task's machine sees now (delivery_probe
@@ -178,6 +181,9 @@ Delivery_Refresh_Facts :: struct {
 	clone_path:    string `json:"clone_path"`,
 	clone_kind:    string `json:"clone_kind"`,
 	clone_origin_url: string `json:"clone_origin_url"`,
+	// The clone's default branch (origin's HEAD), so a repo known only as a
+	// folder learns where tasks land by default.
+	default_branch: string `json:"default_branch"`,
 }
 
 // Machine_Repo: a machine reported holding a clone of the repo. Information

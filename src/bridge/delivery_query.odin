@@ -451,6 +451,7 @@ Delivery_Refresh :: struct {
 	// The clone's origin (as configured, a relative path made absolute), so
 	// the hub can learn the remote of a repo it only knows as a folder.
 	clone_origin_url: string `json:"clone_origin_url"`,
+	default_branch: string `json:"default_branch"`,
 }
 
 // delivery_refresh_state orders what was observed into one state. Pure.
@@ -516,7 +517,13 @@ delivery_probe_refresh :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (s
 		}
 		if head == "" do head = delivery_rev(g, clone, strings.concatenate({"refs/heads/", q.branch}, context.temp_allocator))
 	}
-	if head == "" && wd_sha(q.head) do head = delivery_rev(g, clone, q.head)
+	// The task's branch is gone (merged and deleted): judge the commit the hub
+	// knows. A branch that is gone after its work landed is not "no work".
+	from_hub := false
+	if head == "" && wd_sha(q.head) {
+		head = delivery_rev(g, clone, q.head)
+		from_hub = head != ""
+	}
 	if head != "" {
 		qq := q
 		qq.head = head
@@ -534,8 +541,15 @@ delivery_probe_refresh :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (s
 			r.landed_sha, r.landed_via = delivery_landed(g, clone, base, head, r.dest_tip)
 			out, code := wd_git_call(g, clone, {"for-each-ref", "--count=1", "--contains", head, "--format=%(refname)", "refs/remotes/origin"})
 			r.pushed = code == 0 && strings.trim_space(out) != ""
+		} else if from_hub && r.dest_tip != "" {
+			// Counted from the destination, the landed work has no commits of
+			// its own any more: check that it is in the destination.
+			if _, code := wd_git_call(g, clone, {"merge-base", "--is-ancestor", head, r.dest_tip}); code == 0 {
+				r.landed_sha, r.landed_via = head, "ancestry"
+			}
 		}
 	}
+	r.default_branch = delivery_default_dest(g, clone)
 	r.state = delivery_refresh_state(r)
 	return delivery_json(r), ""
 }

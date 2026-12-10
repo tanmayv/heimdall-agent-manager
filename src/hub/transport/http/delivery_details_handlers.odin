@@ -6,6 +6,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import domain "odin_test:hub/domain"
+import taskv2 "odin_test:hub/service/taskv2"
 import bridge_service "odin_test:hub/service/bridge"
 import events "odin_test:hub/service/events"
 import project_service "odin_test:hub/service/project"
@@ -133,6 +134,10 @@ delivery_task_args :: proc(h: ^Delivery_Records_Handlers, owner, task, op: strin
 	a.repo = info
 	row, found, rerr := h.repo.task_delivery(h.repo.ctx, owner, task)
 	if rerr.code != .None do return a, rerr
+	// A row without a head (carried over, or merged before it reported):
+	// tell the machine the commit the hub knows, so a deleted branch does
+	// not read as no work.
+	if found && row.head_sha == "" && h.task_engine != nil do row.head_sha = taskv2.delivery_known_head(h.task_engine, owner, task)
 	if found do a.row = row
 	return a, {}
 }
@@ -235,7 +240,9 @@ delivery_task_refresh_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if err.code != .None do return respond_error(err, req.request_id)
 	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, auth.user_id, "task", a.task_id, DELIVERY_CHANGED, delivery_changed_summary(a.task_id, chain))
 	row, _, _ := h.repo.task_delivery(h.repo.ctx, auth.user_id, a.task_id)
-	view := Task_Delivery_View{repo = a.repo, row = row}
+	// The refresh may have taught the repo its remote: show it as it is now.
+	info, has_repo, _ := h.repo.task_repo(h.repo.ctx, auth.user_id, a.task_id)
+	view := Task_Delivery_View{repo = info if has_repo else a.repo, row = row}
 	return respond_success_typed(view, req.request_id, auth_ctx_server_time(req))
 }
 
@@ -303,7 +310,13 @@ repo_machines_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	auth, ok, refusal := require_auth_any(h.auth, req)
 	if !ok do return refusal
 	if h.repo == nil do return delivery_unavailable(req)
-	machines, err := h.repo.list_machine_repos(h.repo.ctx, auth.user_id, path_part(req.path, 4))
+	repo_id := path_part(req.path, 4)
+	repos, lerr := h.repo.list_repos(h.repo.ctx, auth.user_id, "")
+	if lerr.code != .None do return respond_error(lerr, req.request_id)
+	owned := false
+	for r in repos do if r.repo_id == repo_id { owned = true; break }
+	if !owned do return respond_error(domain.domain_error(.Not_Found, "repo not found"), req.request_id)
+	machines, err := h.repo.list_machine_repos(h.repo.ctx, auth.user_id, repo_id)
 	if err.code != .None do return respond_error(err, req.request_id)
 	return respond_success_typed(machines, req.request_id, auth_ctx_server_time(req))
 }

@@ -51,6 +51,11 @@ delivery_changed_summary :: proc(task_id, chain_id: string) -> string {
 	return strings.to_string(b)
 }
 
+// delivery_repos_changed tells open views that the owner's repo list changed.
+delivery_repos_changed :: proc(h: ^Delivery_Records_Handlers, owner, repo_id: string) {
+	if h.event_bus != nil do events.publish_resource_changed(h.event_bus, owner, "repo", repo_id, "repo_changed", "{}")
+}
+
 delivery_invalid :: proc(message: string) -> domain.Domain_Error {
 	return domain.domain_error(.Validation_Failed, message)
 }
@@ -131,6 +136,7 @@ repos_create_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if verr.code != .None do return respond_error(verr, req.request_id)
 	saved, err := h.repo.create_repo(h.repo.ctx, repo, strings.trim_space(body.project_id))
 	if err.code != .None do return respond_error(err, req.request_id)
+	delivery_repos_changed(h, auth.user_id, saved.repo_id)
 	return respond_success_typed(saved, req.request_id, auth_ctx_server_time(req), 201)
 }
 
@@ -146,6 +152,7 @@ repos_link_project_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if err := h.repo.link_project(h.repo.ctx, auth.user_id, path_part(req.path, 4), body.project_id, delivery_now_ms()); err.code != .None {
 		return respond_error(err, req.request_id)
 	}
+	delivery_repos_changed(h, auth.user_id, path_part(req.path, 4))
 	return respond_success(`{"linked":true}`, req.request_id, auth_ctx_server_time(req))
 }
 

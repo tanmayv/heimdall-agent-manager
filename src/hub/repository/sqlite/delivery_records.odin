@@ -330,7 +330,7 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	if uerr.code != .None do return "", uerr
 	if r.state == "ready" && r.clone_path != "" {
 		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, r.clone_path, r.clone_kind, at); merr.code != .None do return "", merr
-		if lerr := dr_learn_remote(conn, owner, info.repo_id, r.clone_origin_url, at); lerr.code != .None do return "", lerr
+		if lerr := dr_learn_remote(conn, owner, info.repo_id, r.clone_origin_url, r.clone_path, r.default_branch, at); lerr.code != .None do return "", lerr
 	}
 	chain := ""
 	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{r.task_id, owner}); cerr.code == .None {
@@ -414,6 +414,15 @@ dr_record_refresh :: proc(ctx: rawptr, owner, bridge_id: string, f: domain.Deliv
 	info, found, err := dr_task_repo(ctx, owner, f.task_id)
 	if err.code != .None do return "", err
 	if !found do return "", dr_missing("task has no repo")
+	f := f
+	// The machine found no commit at all where the hub knows one: that is a
+	// missing commit, not a task with no changes (R4-1).
+	if f.state == "no_changes" && f.head == "" && f.commits == 0 {
+		if prev, kfound, _ := dr_task_delivery(ctx, owner, f.task_id); kfound && prev.head_sha != "" {
+			f.state = "attention"
+			f.note = strings.concatenate({"this machine cannot find the task's commit ", prev.head_sha[:min(7, len(prev.head_sha))], ": refresh on the machine that has it"}, context.temp_allocator)
+		}
+	}
 	worktree := f.worktree if f.worktree == "ready" || f.worktree == "missing" else "none"
 	landed := f.state == "landed"
 	// A landed row stays landed for the same head; an attention note stays
@@ -459,7 +468,7 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	if uerr.code != .None do return "", uerr
 	if f.clone_path != "" {
 		if merr := dr_upsert_machine_repo(conn, owner, bridge_id, info.repo_id, f.clone_path, f.clone_kind, at); merr.code != .None do return "", merr
-		if lerr := dr_learn_remote(conn, owner, info.repo_id, f.clone_origin_url, at); lerr.code != .None do return "", lerr
+		if lerr := dr_learn_remote(conn, owner, info.repo_id, f.clone_origin_url, f.clone_path, f.default_branch, at); lerr.code != .None do return "", lerr
 	}
 	chain := ""
 	if stmt, cerr := wd_prepare(conn, "SELECT chain_id FROM tasks WHERE task_id=? AND owner_user_id=?", []WD_Arg{f.task_id, owner}); cerr.code == .None {
@@ -472,10 +481,17 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 // dr_learn_remote gives a repo known only as a folder (no remote) the remote
 // its clone reports, unless another repo of the owner already has it (then
 // the two stay separate; the folder still works). R3-1.
-dr_learn_remote :: proc(conn: ^Conn, owner, repo_id, origin_url: string, at: i64) -> domain.Domain_Error {
+dr_learn_remote :: proc(conn: ^Conn, owner, repo_id, origin_url, clone_path, default_branch: string, at: i64) -> domain.Domain_Error {
+	// A repo without a default branch takes the clone's (R4-3).
+	if default_branch != "" && len(default_branch) <= 255 && !strings.contains_any(default_branch, " ~^:?*[\\") {
+		if _, derr := wd_exec(conn, "UPDATE repos SET default_branch=?, updated_at=? WHERE repo_id=? AND owner_user_id=? AND default_branch=''",
+			default_branch, at, repo_id, owner); derr.code != .None do return derr
+	}
 	if origin_url == "" do return {}
 	norm := libvcs.normalize_repo_url(origin_url)
 	if norm == "" do return {}
+	// A folder is never its own remote (R4-2).
+	if clone_path != "" && norm == libvcs.normalize_repo_url(clone_path) do return {}
 	_, err := wd_exec(conn, `UPDATE repos SET remote_url_norm=?, clone_url=?, updated_at=?
 WHERE repo_id=? AND owner_user_id=? AND remote_url_norm=''
   AND NOT EXISTS(SELECT 1 FROM repos x WHERE x.owner_user_id=repos.owner_user_id AND x.remote_url_norm=? AND x.repo_id<>repos.repo_id)`,

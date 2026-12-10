@@ -38,6 +38,13 @@ export function DeliveryStatePill({ state, debugId }: { state: string; debugId?:
 /** The board card's one line: state, then commits · files · +adds −dels. */
 export function CompactDeliveryLine({ row }: { row: DeliveryRow }) {
   const changed = row.commits > 0 || row.files > 0;
+  // Rows carried over from the old tracker have no counts until re-checked.
+  if (row.source === 'migrated') {
+    return <span className="inline-flex min-w-0 items-center gap-1.5" data-debug-id={`task-card-delivery-${row.task_id}`}>
+      <ShownStateChip row={row} />
+      <span className="hidden truncate text-caption text-muted md:inline">not re-checked yet</span>
+    </span>;
+  }
   return <span className="inline-flex min-w-0 items-center gap-1.5" data-debug-id={`task-card-delivery-${row.task_id}`}>
     <ShownStateChip row={row} />
     <span className="hidden truncate text-caption text-muted md:inline">
