@@ -25,15 +25,47 @@ export function freePort() {
   });
 }
 
-export async function startMockOidc({ username = 'dev', clientId = 'heimdall-web' } = {}) {
+// A cold Python start on a CI runner (Windows especially) can take well over
+// 10 s, so wait generously; a provider that exits fails at once with its stderr.
+const MOCK_START_TIMEOUT_MS = 30_000;
+const MOCK_START_ATTEMPTS = 3;
+
+// One start attempt on a fresh port. Resolves with the running child, or
+// rejects with why it did not come up (its stderr tail when it exited).
+async function spawnMockOidc(username, clientId) {
   const port = await freePort();
-  const child = spawn(process.env.PYTHON || 'python3', [MOCK, '--port', String(port), '--username', username, '--client-id', clientId], { stdio: 'ignore' });
+  const child = spawn(process.env.PYTHON || 'python3', [MOCK, '--port', String(port), '--username', username, '--client-id', clientId], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4096); });
+  let exited = '';
+  child.on('error', (err) => { exited ||= `spawn failed: ${err.message}`; });
+  child.on('exit', (code, signal) => { exited ||= `exited (${signal || code})`; });
   const issuer = `http://127.0.0.1:${port}/application/o/heimdall-native/`;
-  const deadline = Date.now() + 10_000;
+  const started = Date.now();
   for (;;) {
-    try { if ((await fetch(`${issuer}jwks/`)).ok) break; } catch { /* not up yet */ }
-    if (Date.now() > deadline) { child.kill(); throw new Error('mock OIDC provider did not start'); }
+    try { if ((await fetch(`${issuer}jwks/`)).ok) return { child, port, issuer }; } catch { /* not up yet */ }
+    if (exited) throw new Error(`mock OIDC provider ${exited} on port ${port}${stderr.trim() ? `:\n${stderr.trim()}` : ''}`);
+    if (Date.now() - started > MOCK_START_TIMEOUT_MS) {
+      child.kill();
+      throw new Error(`mock OIDC provider did not start within ${MOCK_START_TIMEOUT_MS / 1000}s on port ${port}${stderr.trim() ? `:\n${stderr.trim()}` : ''}`);
+    }
     await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+export async function startMockOidc({ username = 'dev', clientId = 'heimdall-web' } = {}) {
+  // Retry an early exit: freePort() releases its port before Python binds it,
+  // so another process can take it in between.
+  let child, port, issuer;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      ({ child, port, issuer } = await spawnMockOidc(username, clientId));
+      break;
+    } catch (err) {
+      if (attempt >= MOCK_START_ATTEMPTS || /did not start within/.test(err.message)) throw err;
+      console.error(`${err.message}\nretrying (${attempt + 1}/${MOCK_START_ATTEMPTS})`);
+    }
   }
   return {
     port,
