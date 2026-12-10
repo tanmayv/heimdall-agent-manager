@@ -1,5 +1,6 @@
 package sqlite
 
+import "core:slice"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -12,7 +13,9 @@ new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_R
 		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
 		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge,
 		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos,
-		forget_machine_repo=dr_forget_machine_repo}
+		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, update_pr=dr_update_pr,
+		remove_pr=dr_remove_pr, link_pr_task=dr_link_pr_task, unlink_pr_task=dr_unlink_pr_task,
+		update_repo=dr_update_repo, unlink_project=dr_unlink_project, remove_repo=dr_remove_repo}
 }
 
 @(private="file")
@@ -196,7 +199,9 @@ dr_task_delivery :: proc(ctx: rawptr, owner, task_id: string) -> (domain.Task_De
 	rc := sqlite3_step(stmt)
 	if rc == SQLITE_DONE do return {}, false, {}
 	if rc != SQLITE_ROW do return {}, false, wd_error("could not read task delivery")
-	return dr_read_delivery(stmt), true, {}
+	rows := []domain.Task_Delivery{dr_read_delivery(stmt)}
+	if aerr := dr_attach_prs(conn, owner, "", task_id, rows); aerr.code != .None do return {}, false, aerr
+	return rows[0], true, {}
 }
 
 dr_chain_delivery :: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain_Delivery_Rows, domain.Domain_Error) {
@@ -207,16 +212,6 @@ dr_chain_delivery :: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain
 	if err.code != .None do return {}, err
 	if !found do return {}, dr_missing("task chain not found")
 	out := domain.Chain_Delivery_Rows{chain_id=chain_id}
-	counts := make([dynamic]domain.Delivery_State_Count, context.temp_allocator)
-	cstmt, cerr := wd_prepare(conn, "SELECT state, count(*) FROM task_delivery WHERE owner_user_id=? AND chain_id=? GROUP BY state ORDER BY state", []WD_Arg{owner, chain_id})
-	if cerr.code != .None do return {}, cerr
-	for {
-		rc := sqlite3_step(cstmt)
-		if rc == SQLITE_DONE do break
-		if rc != SQLITE_ROW { sqlite3_finalize(cstmt); return {}, wd_error("could not count chain delivery") }
-		append(&counts, domain.Delivery_State_Count{state=wd_column(cstmt,0), tasks=sqlite3_column_int64(cstmt,1)})
-	}
-	sqlite3_finalize(cstmt)
 	rows := make([dynamic]domain.Task_Delivery, context.temp_allocator)
 	sql :: "SELECT " + DR_DELIVERY_COLUMNS + " FROM task_delivery WHERE owner_user_id=? AND chain_id=? ORDER BY repo_id, dest_ref, updated_at DESC, task_id LIMIT 1000"
 	stmt, serr := wd_prepare(conn, sql, []WD_Arg{owner, chain_id})
@@ -228,6 +223,16 @@ dr_chain_delivery :: proc(ctx: rawptr, owner, chain_id: string) -> (domain.Chain
 		if rc != SQLITE_ROW do return {}, wd_error("could not read chain delivery")
 		append(&rows, dr_read_delivery(stmt))
 	}
+	if aerr := dr_attach_prs(conn, owner, chain_id, "", rows[:]); aerr.code != .None do return {}, aerr
+	// Counts follow the shown state, so "in_pr" is counted on its own.
+	counts := make([dynamic]domain.Delivery_State_Count, context.temp_allocator)
+	outer: for row in rows {
+		for &c in counts {
+			if c.state == row.shown_state { c.tasks += 1; continue outer }
+		}
+		append(&counts, domain.Delivery_State_Count{state=row.shown_state, tasks=1})
+	}
+	slice.sort_by(counts[:], proc(a, b: domain.Delivery_State_Count) -> bool { return a.state < b.state })
 	out.counts, out.tasks = counts[:], rows[:]
 	return out, {}
 }

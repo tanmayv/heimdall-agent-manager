@@ -50,6 +50,63 @@ Task_Delivery :: struct {
 	observed_at:   i64 `json:"observed_at"`,
 	note:          string `json:"note"`,
 	updated_at:    i64 `json:"updated_at"`,
+	// Read-time facts: the PR that carries the task (open first, then the
+	// latest), and the state to show ("in_pr" while that PR is open and the
+	// work is not landed yet; otherwise state).
+	pr:            Maybe(Task_PR_Ref) `json:"pr"`,
+	shown_state:   string `json:"shown_state"`,
+}
+
+DELIVERY_PR_STATES :: [?]string{"open", "draft", "merged", "closed"}
+
+// Task_PR_Ref is the PR shown on a task.
+Task_PR_Ref :: struct {
+	pr_id:  string `json:"pr_id"`,
+	number: i64 `json:"number"`,
+	url:    string `json:"url"`,
+	title:  string `json:"title"`,
+	state:  string `json:"state"`,
+}
+
+Chain_PR_Task :: struct {
+	task_id: string `json:"task_id"`,
+	how:     string `json:"how"`, // hand | branch
+}
+
+// Chain_PR is a pull request added to a chain.
+Chain_PR :: struct {
+	pr_id:       string `json:"pr_id"`,
+	chain_id:    string `json:"chain_id"`,
+	repo_id:     string `json:"repo_id"`,
+	number:      i64 `json:"number"`,
+	url:         string `json:"url"`,
+	title:       string `json:"title"`,
+	head_branch: string `json:"head_branch"`,
+	base_branch: string `json:"base_branch"`,
+	state:       string `json:"state"`,
+	merge_sha:   string `json:"merge_sha"`,
+	source:      string `json:"source"`,
+	tasks:       []Chain_PR_Task `json:"tasks"`,
+	created_at:  i64 `json:"created_at"`,
+	updated_at:  i64 `json:"updated_at"`,
+}
+
+// Chain_PR_Update changes a PR; empty fields keep their value.
+Chain_PR_Update :: struct {
+	title, state, merge_sha, head_branch, base_branch: string,
+	number: i64,
+}
+
+// Chain_PR_Change is what a PR write touched: the PR and every task whose
+// delivery view changed (for delivery_changed events).
+Chain_PR_Change :: struct {
+	pr:    Chain_PR,
+	tasks: []string,
+}
+
+// Repo_Update changes a repo's record; empty fields keep their value.
+Repo_Update :: struct {
+	name, default_branch, url_norm, clone_url: string,
 }
 
 Delivery_State_Count :: struct {
