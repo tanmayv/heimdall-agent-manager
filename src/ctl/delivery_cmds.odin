@@ -151,9 +151,9 @@ ctl_repo_link_local :: proc(args: []string) {
 	if len(positional) != 2 { fmt.println("usage: ham-ctl repo link <repo-id> <folder>"); os.exit(2) }
 	repo_id := positional[0]
 	abs, aerr := filepath.abs(positional[1], context.temp_allocator)
-	if aerr != nil || !os.is_dir(abs) { fmt.printfln(`{{"ok":false,"message":"not a folder: %s"}}`, positional[1]); os.exit(1) }
-	if err, ok := ctl_repo_link_write(ctl_delivery_home(), repo_id, abs); !ok { fmt.printfln(`{{"ok":false,"message":"%s"}}`, err); os.exit(1) }
-	fmt.printfln(`{{"ok":true,"repo_id":"%s","path":"%s"}}`, repo_id, abs)
+	if aerr != nil || !os.is_dir(abs) { fmt.println(ctl_error_json(strings.concatenate({"not a folder: ", positional[1]}, context.temp_allocator))); os.exit(1) }
+	if err, ok := ctl_repo_link_write(ctl_delivery_home(), repo_id, abs); !ok { fmt.println(ctl_error_json(err)); os.exit(1) }
+	fmt.println(json_object(json_kv_raw("ok", "true"), json_kv("repo_id", repo_id), json_kv("path", abs)))
 }
 
 ctl_repo_link_write :: proc(home, repo_id, path: string) -> (string, bool) {
