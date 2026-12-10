@@ -1359,6 +1359,7 @@ Bridge_Taskv2_Merge_Result :: struct {
 	mode:     string, // "fast-forward" | "merge" | "none" | "already" (repo task: already in the destination)
 	files:    [dynamic]string,
 	landed_via: string, // mode "already": "ancestry" | "patch"
+	worktree_gone: bool, // repo merge: no worktree has the task branch checked out
 }
 
 // bridge_taskv2_git_identity_args supplies a committer identity for the merge
@@ -1461,7 +1462,9 @@ bridge_taskv2_merge_result_json :: proc(command_id: string, r: Bridge_Taskv2_Mer
 		strings.write_string(&b, "\",\"landed_via\":\"")
 		bridge_local_write_json_string(&b, r.landed_via)
 	}
-	strings.write_string(&b, "\",\"files\":[")
+	strings.write_byte(&b, '"')
+	if r.worktree_gone do strings.write_string(&b, ",\"worktree_gone\":true")
+	strings.write_string(&b, ",\"files\":[")
 	for f, i in r.files {
 		if i > 0 do strings.write_byte(&b, ',')
 		strings.write_byte(&b, '"')

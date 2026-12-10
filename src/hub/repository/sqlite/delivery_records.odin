@@ -340,7 +340,7 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	return chain, {}
 }
 
-dr_record_merge :: proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64) -> domain.Domain_Error {
+dr_record_merge :: proc(ctx: rawptr, owner, task_id, bridge_id, outcome, sha, note: string, at: i64, worktree_gone := false) -> domain.Domain_Error {
 	conn := (^Conn)(ctx)
 	// A task that never reported a worktree or submitted on this hub (merged
 	// on bridge hello after an upgrade) has no row yet: make it, so the merge
@@ -396,8 +396,11 @@ WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 WHERE task_id=? AND owner_user_id=?`, via, sha, at, at, at, task_id, owner)
 		return err
 	case "conflict", "failed":
+		// The machine found no worktree on the task branch: a row that still
+		// says ready names a folder that is gone (R8-3).
 		_, err := wd_exec(conn, `UPDATE task_delivery SET state=CASE WHEN state='landed' THEN state ELSE 'attention' END,
-  source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, at, note, at, task_id, owner)
+  worktree=CASE WHEN ?=1 AND worktree='ready' THEN 'missing' ELSE worktree END,
+  source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, 1 if worktree_gone else 0, at, note, at, task_id, owner)
 		return err
 	}
 	return {}
