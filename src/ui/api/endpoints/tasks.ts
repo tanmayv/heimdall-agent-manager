@@ -1,4 +1,5 @@
 import { announceTaskChainCreated } from '../taskChainCreationEvents';
+import { normalizeChainIndicators, type ChainIndicators } from './chainIndicators';
 import type { VaultKeyring } from '../../utils/vaultKeyring';
 import * as daemonApi from '../daemonApi';
 import { upsertTaskLogEvent } from '../taskCache';
@@ -465,6 +466,8 @@ export type ChainListItem = {
   hasUserValidation: boolean;
   isPinned: boolean;
   pinnedAt: string;
+  /** Sidebar row facts (grouped list and GET /chain-indicators). */
+  indicators?: ChainIndicators;
 };
 export type ChainProjectGroup = {
   projectId: string;
@@ -494,6 +497,7 @@ function normalizeChainListItem(c: any): ChainListItem {
     hasUserValidation: Boolean((c?.user_validation_count ?? c?.userValidationCount ?? 0) > 0),
     isPinned: Boolean(c?.is_pinned ?? c?.isPinned ?? false),
     pinnedAt: String(c?.pinned_at ?? c?.pinnedAt ?? ''),
+    indicators: normalizeChainIndicators(c?.indicators),
   };
 }
 function normalizeChainProjectGroup(g: any): ChainProjectGroup {

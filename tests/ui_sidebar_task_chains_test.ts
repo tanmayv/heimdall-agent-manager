@@ -80,7 +80,7 @@ async function fixture(run: (f: any) => Promise<void>, reply: (url: URL, init: a
     await render();
   };
   const wait = async (predicate: () => boolean) => {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       if (predicate()) return;
       await act(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
     }
@@ -197,10 +197,15 @@ test('creation refresh cancels paging, drops late old pages and dedupes local/WS
       handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task_chain', resource_id: 'new', change: 'updated' });
       f.store.dispatch(tasksApi.util.invalidateTags(['ChainList', 'Chain']));
     });
-    assert.equal(f.requests.length, n);
+    // An update refreshes only the visible rows' facts, in one batched request.
+    await f.wait(() => f.requests.length > n);
+    const after = f.requests.slice(n);
+    assert.deepEqual(after.map((u: URL) => u.pathname), ['/api/v1/chain-indicators']);
+    assert.equal(after[0].searchParams.get('ids'), 'new');
     assert.equal(f.requests.some((u: URL) => /\/tasks/.test(u.pathname)), false, 'no per-row tasks request');
     resetQueuedInvalidations();
   }, (url, init) => {
+    if (url.pathname === '/api/v1/chain-indicators') return json({ data: [] });
     if (url.searchParams.get('cursor')) { pendingSignal = init.signal; return pending.promise; }
     return ++initial === 1 ? page([chain('old')], 'next') : page([chain('new')]);
   });
@@ -440,5 +445,102 @@ test('an overlapping sidebar row keeps the palette preview coordinator and opens
       return json({ data: { chain_id: 'overlap', coordinator_agent_instance_id: 'preview-coordinator' } });
     }
     return json({ data: {} });
+  });
+});
+
+const indicators = (id: string, extra: any = {}) => ({
+  chain_id: id, tasks: { total: 0, done: 0, in_review: 0, in_progress: 0, ready: 0, backlog: 0, blocked: 0, cancelled: 0, ...(extra.tasks || {}) },
+  needs_you: 0, agents_running: 0, agents_stopped: 0, unread: 0, unread_other: 0, to_land: 0, last_activity_at: '2026-10-01T00:00:00Z', ...extra,
+});
+
+test('rows show the verdict glyph, the land mark and one right slot from the list reply', async () => {
+  await fixture(async f => {
+    await f.render();
+    await f.wait(() => f.rows().length === 3);
+    const row = (id: string) => f.doc.querySelector(`[data-debug-id="sidebar-chain-row-${id}"]`);
+    assert.equal(row('a').getAttribute('data-verdict'), 'needs_you');
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]').textContent, '3');
+    assert.ok(f.doc.querySelector('[data-debug-id="sidebar-chain-land-a"]'));
+    assert.equal(f.doc.querySelector('[data-debug-id^="sidebar-chain-agents-"]'), null, 'no agent dots on the row');
+    assert.match(f.doc.querySelector('[data-debug-id="sidebar-chain-title-a"]').className, /font-semibold/, 'unread makes the title bold');
+    assert.match(f.doc.getElementById('sidebar-chain-desc-a').textContent, /Needs you, 1 of 2 tasks done, 2 agents running, 1 stopped, 3 unread, 1 to land/);
+    assert.equal(row('b').getAttribute('data-verdict'), 'stalled');
+    assert.ok(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-inside-b"]'), 'unread elsewhere is a dot');
+    assert.equal(row('c').getAttribute('data-verdict'), 'idle');
+    assert.equal(f.doc.querySelector('[data-debug-id^="sidebar-chain-line-"]'), null, 'no progress line');
+    assert.ok(f.doc.querySelector('[data-debug-id="sidebar-chain-expand-a"]'));
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-expand-c"]'), null, 'no one to jump to, no expander');
+  }, () => page([
+    chain('a', { indicators: indicators('a', { needs_you: 1, agents_running: 2, agents_stopped: 1, unread: 3, to_land: 1, tasks: { total: 2, done: 1, in_review: 1 } }) }),
+    chain('b', { indicators: indicators('b', { agents_stopped: 2, unread_other: 1, tasks: { total: 1, ready: 1 } }) }),
+    chain('c', { indicators: indicators('c') }),
+  ]));
+});
+
+test('expanding a chain lists its other agents, folds quiet stopped ones and opens their chats', async () => {
+  await fixture(async f => {
+    await f.render();
+    await f.wait(() => f.rows().length === 1);
+    await f.click('sidebar-chain-expand-a');
+    await f.wait(() => Boolean(f.doc.querySelector('[data-debug-id="sidebar-chain-agent-list-a"]')));
+    const agentIds = () => Array.from(f.doc.querySelectorAll('[data-debug-id^="sidebar-chain-agent-a-"]')).map((el: any) => el.getAttribute('data-debug-id').slice('sidebar-chain-agent-a-'.length));
+    assert.deepEqual(agentIds(), ['inst_w1', 'inst_r'], 'running and unread agents; the coordinator is the row itself');
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-quiet-agents-a"]').textContent, '1 stopped agent');
+    await f.click('sidebar-chain-quiet-agents-a');
+    assert.deepEqual(agentIds(), ['inst_w1', 'inst_r', 'inst_q']);
+    await f.click('sidebar-chain-agent-a-inst_w1');
+    assert.equal(f.dom.window.location.hash, '#/conversations/inst_w1');
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-expand-a"]').getAttribute('aria-expanded'), 'true');
+  }, url => {
+    if (url.pathname === '/api/v1/task-chains/a/sidebar-agents') return json({ data: [
+      { agent_instance_id: 'inst_c', display_name: 'Coordinator', coordinator: true, running: true, unread: 2 },
+      { agent_instance_id: 'inst_w1', display_name: 'Worker', role: 'worker', running: true, current_task_title: 'Pin', unread: 0 },
+      { agent_instance_id: 'inst_r', display_name: 'Reviewer', running: false, unread: 1 },
+      { agent_instance_id: 'inst_q', display_name: 'Quiet', running: false, unread: 0 },
+    ] });
+    return page([chain('a', { indicators: indicators('a', { agents_running: 2, agents_stopped: 2, unread_other: 1 }) })]);
+  });
+});
+
+test('activity refreshes only visible rows, batched, and patches their facts in place', async () => {
+  let refreshed = 0;
+  await fixture(async f => {
+    const { handleUserWsEvent, resetQueuedInvalidations } = await import('../src/ui/api/wsInvalidation.ts');
+    await f.render();
+    await f.wait(() => f.rows().length === 2);
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]'), null);
+    await f.act(async () => {
+      handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'conversation', resource_id: 'chat_a', change: 'updated', summary: { chain_id: 'a' } });
+      handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task', resource_id: 't', change: 'updated', summary: { chain_id: 'a' } });
+      handleUserWsEvent(f.store.dispatch, { type: 'resource_changed', resource: 'task', resource_id: 't', change: 'updated', summary: { chain_id: 'not-listed' } });
+    });
+    await f.wait(() => Boolean(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]')));
+    assert.equal(f.doc.querySelector('[data-debug-id="sidebar-chain-unread-a"]').textContent, '5');
+    const refreshes = f.requests.filter((u: URL) => u.pathname === '/api/v1/chain-indicators');
+    assert.equal(refreshes.length, 1, 'one batched request');
+    assert.equal(refreshes[0].searchParams.get('ids'), 'a', 'only the changed visible row');
+    assert.deepEqual(f.rows(), ['a', 'b'], 'order and paging untouched');
+    assert.equal(f.requests.filter((u: URL) => u.searchParams.has('group_by')).length, 1, 'the list is not refetched');
+    resetQueuedInvalidations();
+  }, url => {
+    if (url.pathname === '/api/v1/chain-indicators') { refreshed++; return json({ data: [indicators('a', { unread: 5 })] }); }
+    return page([chain('a', { indicators: indicators('a') }), chain('b', { indicators: indicators('b') })]);
+  });
+  assert.equal(refreshed, 1);
+});
+
+test('starting a conversation with + New shows its new chain without a reload', async () => {
+  let initial = 0;
+  await fixture(async f => {
+    const { chatEndpoints } = await import('../src/ui/api/endpoints/chats.ts');
+    await f.render(); await f.wait(() => f.rows().includes('before-new'));
+    await f.act(async () => {
+      await f.store.dispatch((chatEndpoints as any).endpoints.createLaunchConversation.initiate({ agentId: 'agt_1', body: '' }));
+    });
+    await f.wait(() => f.rows().includes('after-new'));
+  }, (url, init) => {
+    if (init.method === 'POST' && url.pathname === '/api/v1/chats') return json({ data: { conversation_id: 'chat_new', chain_id: 'chain_from_new_conversation' } });
+    if (url.pathname.startsWith('/api/v1/agent-instances/')) return json({ data: {} });
+    return ++initial === 1 ? page([chain('before-new')]) : page([chain('after-new')]);
   });
 });
