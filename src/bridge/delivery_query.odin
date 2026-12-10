@@ -128,6 +128,12 @@ delivery_query_clone :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (str
 	return clone, ""
 }
 
+// delivery_query_dest is the destination a query measures against: the
+// task's, else the clone's default branch (what the merge would use).
+delivery_query_dest :: proc(g: WD_Git, clone: string, q: Delivery_Query) -> string {
+	return q.dest if q.dest != "" else delivery_default_dest(g, clone)
+}
+
 delivery_dest_tip :: proc(g: WD_Git, clone, dest: string) -> string {
 	if dest == "" do return ""
 	if tip := delivery_rev(g, clone, strings.concatenate({"refs/remotes/origin/", dest}, context.temp_allocator)); tip != "" do return tip
@@ -143,7 +149,7 @@ delivery_range :: proc(g: WD_Git, clone: string, q: Delivery_Query) -> (base, he
 	if wd_sha(q.base) && delivery_rev(g, clone, q.base) != "" {
 		if _, code := wd_git_call(g, clone, {"merge-base", "--is-ancestor", q.base, head}); code == 0 do return q.base, head, ""
 	}
-	if tip := delivery_dest_tip(g, clone, q.dest); tip != "" {
+	if tip := delivery_dest_tip(g, clone, delivery_query_dest(g, clone, q)); tip != "" {
 		out, code := wd_git_call(g, clone, {"merge-base", tip, head})
 		if code == 0 && wd_sha(strings.trim_space(out)) do return strings.clone(strings.trim_space(out), context.temp_allocator), head, ""
 	}
@@ -486,7 +492,7 @@ delivery_probe_refresh :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (s
 		out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_NETWORK_TIMEOUT)
 		if code != 0 do r.note = strings.concatenate({"could not reach origin, using the last fetch: ", strings.trim_space(out)}, context.temp_allocator)
 	}
-	r.dest_tip = delivery_dest_tip(g, clone, q.dest)
+	r.dest_tip = delivery_dest_tip(g, clone, delivery_query_dest(g, clone, q))
 	head := ""
 	if q.branch != "" {
 		if workdir := delivery_checked_out_at(g, clone, q.branch); workdir != "" {
