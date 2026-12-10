@@ -57,13 +57,17 @@ build_pack_json :: proc(svc: ^Service, chain: domain.Task_Chain, task: domain.Ta
 		workdir, branch = task_worktree(d, task.task_id)
 		break
 	}
-	json_str(&placement_obj, "directory_path", dir_path)
 	// A task with a repo is placed by repo, not by chain directory: the
 	// bridge resolves its clone and worktree paths (delivery_placement).
 	if info, has_repo := delivery_task_repo(svc, task); has_repo {
 		json_raw(&placement_obj, "repo", delivery_repo_placement_json(info, string(task.task_id)))
 		workdir = ""
+		// The folder this machine holds the repo in, when the hub knows it:
+		// with several chain folders on one machine, the first one is not
+		// necessarily this repo's (R5-2).
+		if hint := delivery_clone_hint(svc, task, info.repo_id, bridge_id); hint != "" do dir_path = hint
 	}
+	json_str(&placement_obj, "directory_path", dir_path)
 	// Per-task checkout (git directories): the agent works, verifies and
 	// submits here; the hub merges `branch` back when the task is done.
 	if workdir != "" {

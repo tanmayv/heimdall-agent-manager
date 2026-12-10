@@ -871,3 +871,25 @@ test_dr_round4_refresh_guard_default_branch_and_self_remote :: proc(t: ^testing.
 	testing.expect_value(t, info.dest, "trunk")
 	testing.expect_value(t, info.remote_url, "")
 }
+
+@(test)
+test_dr_round5_no_self_remote_via_a_managed_clone_and_no_work_note :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	folder, _ := f.dr.adopt_folder(f.dr.ctx, "alice", "chain_a", "br_1", "/w/folder-r2", "", "", "", 5)
+	// A managed clone made from the folder reports the folder as its origin.
+	_, err := f.dr.record_worktree(f.dr.ctx, "alice", "br_1", {task_id="task_1", state="ready", path="/h/worktrees/x/task_1",
+		branch="heimdall/task_1", clone_path="/h/repos/" + "x.git", clone_kind="managed", clone_origin_url="/w/folder-r2"}, 6)
+	testing.expect(t, err.code == .None, err.message)
+	info, _, _ := f.dr.task_repo(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, info.repo_id, folder)
+	testing.expect_value(t, info.remote_url, "")
+	// R5-1: work submitted with no commits, merged: no changes, with the note.
+	none := dr_facts(); none.commits_n, none.files_n, none.head, none.base = 0, 0, DR_BASE, DR_BASE
+	dr_submit(t, &f, none)
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_1", "br_1", "merged", "", "", 7).code == .None)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "no_changes")
+	testing.expect_value(t, row.note, "Done with no commits: nothing to merge.")
+}

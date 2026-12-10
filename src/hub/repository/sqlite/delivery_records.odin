@@ -366,13 +366,14 @@ WHERE t.task_id=? AND t.owner_user_id=? AND t.repo_id<>''`, bridge_id, at, at, t
 			_, err := wd_exec(conn, `UPDATE task_delivery SET source='merge', observed_at=?,
   state=CASE WHEN state='working' THEN 'no_changes' ELSE state END,
   worktree=CASE WHEN state='working' AND worktree IN ('failed','preparing') THEN 'none' ELSE worktree END,
-  note=CASE WHEN state='working' THEN 'Done with no commits: nothing to merge.' ELSE ? END, updated_at=?
+  note=CASE WHEN state IN ('working','no_changes') THEN 'Done with no commits: nothing to merge.' ELSE ? END, updated_at=?
 WHERE task_id=? AND owner_user_id=?`,
 				at, note if note != "" else "merge reported no commit: nothing was merged", at, task_id, owner)
 			return err
 		}
 		// A task submitted with no commits (head == base) merges as a no-op:
 		// it stays no_changes rather than claiming it landed something.
+		// (The hub sends no merge for it; see run_merge.)
 		_, err := wd_exec(conn, `UPDATE task_delivery SET
   state=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN state ELSE 'landed' END,
   landed_sha=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_sha ELSE ? END,
@@ -478,6 +479,15 @@ WHERE task_delivery.owner_user_id=excluded.owner_user_id`
 	return chain, {}
 }
 
+@(private="file")
+dr_repo_clone_url :: proc(conn: ^Conn, owner, repo_id: string) -> (string, bool, domain.Domain_Error) {
+	stmt, err := wd_prepare(conn, "SELECT clone_url FROM repos WHERE repo_id=? AND owner_user_id=? AND remote_url_norm=''", []WD_Arg{repo_id, owner})
+	if err.code != .None do return "", false, err
+	defer sqlite3_finalize(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW do return "", false, {}
+	return wd_column(stmt, 0), true, {}
+}
+
 // dr_learn_remote gives a repo known only as a folder (no remote) the remote
 // its clone reports, unless another repo of the owner already has it (then
 // the two stay separate; the folder still works). R3-1.
@@ -490,8 +500,11 @@ dr_learn_remote :: proc(conn: ^Conn, owner, repo_id, origin_url, clone_path, def
 	if origin_url == "" do return {}
 	norm := libvcs.normalize_repo_url(origin_url)
 	if norm == "" do return {}
-	// A folder is never its own remote (R4-2).
+	// A folder is never its own remote (R4-2): not the clone that reported,
+	// and not the folder a local-only repo is (a managed clone made from that
+	// folder reports it as its origin, R5-2).
 	if clone_path != "" && norm == libvcs.normalize_repo_url(clone_path) do return {}
+	if own, found, _ := dr_repo_clone_url(conn, owner, repo_id); found && own != "" && norm == libvcs.normalize_repo_url(own) do return {}
 	_, err := wd_exec(conn, `UPDATE repos SET remote_url_norm=?, clone_url=?, updated_at=?
 WHERE repo_id=? AND owner_user_id=? AND remote_url_norm=''
   AND NOT EXISTS(SELECT 1 FROM repos x WHERE x.owner_user_id=repos.owner_user_id AND x.remote_url_norm=? AND x.repo_id<>repos.repo_id)`,

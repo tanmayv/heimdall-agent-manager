@@ -290,3 +290,68 @@ test_work_in_an_open_pr_waits_for_the_pr_to_merge :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.state, "landed")
 	testing.expect_value(t, row.landed_via, "pr")
 }
+
+@(private = "file")
+dr_must_not_send :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
+	(^int)(raw)^ += 1
+	return strings.clone(`{"ok":true,"head":"4444444444444444444444444444444444444444","mode":"merge"}`), true, {}
+}
+
+// R5-1: work submitted with no commits merges as nothing, without asking the
+// machine. R5-2: the pack names the folder the machine holds this repo in,
+// not the chain's first folder on that machine.
+@(test)
+test_no_work_merge_and_the_repo_folder_hint :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "dr_no_work")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	fx.svc.delivery_records = &records
+	chain := seed_live_chain(t, fx, "chain_nw")
+	seed_fleet(fx, chain, "agt_w")
+	seed_fleet(fx, chain, "agt_r")
+	seed_instance(fx, chain, "inst_nw", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_nw_r", "agt_r", "br_1", "idle")
+	seed_directory(fx, chain, "dir_first", "br_1", "git")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "r2", vcs = "git", clone_url = "/w/folder-r2", created_at = 1}, "")
+	_ = records.record_machine_repo(records.ctx, "u1", "br_1", repo.repo_id, "/w/folder-r2", "linked", 2)
+	_ = publish_task(t, fx, chain, "task_nw", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
+	if !testing.expect(t, dr_attach_repo(fx, "task_nw", repo.repo_id)) do return
+	task := get_task(fx, "task_nw")
+	ch, _, _ := iface.taskchain_get_chain(&fx.repo, task.chain_id)
+	pack := build_pack_json(&fx.svc, ch, task, domain.Task_Lease{lease_id = "l1", bridge_id = "br_1", attempt_no = 1, kind = domain.LEASE_KIND_WORK}, domain.Agent_Instance{bridge_id = "br_1"})
+	place, _ := jsonx.extract_raw_object(pack, "placement", true, context.temp_allocator)
+	testing.expect_value(t, jsonx.extract_string(place, "directory_path", "", true, context.temp_allocator), "/w/folder-r2")
+
+	confirm_holder(fx, "inst_nw")
+	base :: "1111111111111111111111111111111111111111"
+	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_nw"), {summary = "nothing to do", vcs_json = `{"head":"` + base + `","workdir":"/w","branch":"heimdall/task_nw",
+		"submitted_commits":{"state":"complete","base_sha":"` + base + `","commits":[]}}`})
+	if !testing.expect(t, sok, err.message) do return
+	confirm_holder(fx, "inst_nw_r")
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_nw_r"), {verdict = "approve"})
+	if !testing.expect(t, rok, rerr.message) do return
+	done := get_task(fx, "task_nw")
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, done.task_id, done.owner_user_id)
+	u, uok, _ := begin_uow(&fx.svc)
+	if !testing.expect(t, uok) do return
+	effect_merge_worktree(&fx.svc, &u, done, evs)
+	if !testing.expect_value(t, len(u.effects.merges), 1) { _, _ = end_uow(&fx.svc, &u, false); return }
+	m := u.effects.merges[0]
+	testing.expect_value(t, m.clone_hint, "/w/folder-r2")
+	clear(&u.effects.merges)
+	_, _ = end_uow(&fx.svc, &u, true)
+	sent := 0
+	sink := fx.svc.bridge_command_sink
+	defer fx.svc.bridge_command_sink = sink
+	fx.svc.bridge_command_sink = {ctx = &sent, send_runtime_command_wait = dr_must_not_send}
+	run_merge(&fx.svc, m)
+	testing.expect_value(t, sent, 0)
+	status := task_merge_status(&fx.svc, get_task(fx, "task_nw"))
+	testing.expect_value(t, status.state, "merged")
+	testing.expect_value(t, status.detail, "none")
+	row, _, _ := records.task_delivery(records.ctx, "u1", "task_nw")
+	testing.expect_value(t, row.state, "no_changes")
+	testing.expect_value(t, row.note, "Done with no commits: nothing to merge.")
+	testing.expect_value(t, row.landed_sha, "")
+}

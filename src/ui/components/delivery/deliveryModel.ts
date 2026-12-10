@@ -78,7 +78,11 @@ export function deliverySentence(row: DeliveryRow | null, repo: TaskRepoInfo | n
       if (row.shown_state === 'in_pr' && row.pr) return `In PR ${prName(row.pr)}${row.pr.state === 'draft' ? ' (draft)' : ''}. Lands when it merges into ${dest}.`;
       return `Pushed to origin. Not in ${dest} yet.`;
     case 'landed': {
-      if (row.source === 'migrated') return `In ${dest}, as the old tracker saw it. Re-check to confirm it is on origin.`;
+      if (row.source === 'migrated') {
+        return repo?.remote_url
+          ? `In ${dest}, as the old tracker saw it. Re-check to confirm it is on origin.`
+          : `In ${dest}, as the old tracker saw it. Re-check to confirm it is in ${dest}.`;
+      }
       const via = row.landed_via === 'pr' && row.pr ? ` via PR ${prName(row.pr)}` : '';
       return row.landed_sha ? `In ${dest} as ${row.landed_sha.slice(0, 7)}${via}.` : `In ${dest}${via}.`;
     }

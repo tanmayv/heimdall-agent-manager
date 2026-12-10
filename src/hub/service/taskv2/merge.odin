@@ -263,10 +263,16 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	// A merged PR already landed the work: record it without asking the machine.
 	landed_row, landed_by_pr := domain.Task_Delivery{}, false
 	if m.repo_id != "" do landed_row, landed_by_pr = delivery_landed_by_pr(svc, initial)
+	// Work submitted with no commits (its head is its base): nothing to
+	// merge, and nothing to ask the machine (R5-1).
+	no_work := false
+	if m.repo_id != "" && !landed_by_pr {
+		if row, found := delivery_task_row(svc, initial); found && row.state == "no_changes" && row.head_sha != "" && row.head_sha == row.base_sha do no_work = true
+	}
 	reply: string
 	ok: bool
 	err: domain.Domain_Error
-	if !landed_by_pr {
+	if !landed_by_pr && !no_work {
 		reply, ok, err = project.bridge_command_send_runtime_wait(svc.bridge_command_sink, project.Runtime_Command{
 			bridge_id  = m.bridge_id,
 			command_id = command_id,
@@ -281,6 +287,10 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
 	if landed_by_pr {
 		outcome, detail = .Merged, ""
 		reply = fmt.tprintf(`{{"ok":true,"head":"%s","mode":"pr","landed_via":"pr"}}`, landed_row.landed_sha)
+	}
+	if no_work {
+		outcome, detail = .Merged, "the task has no commits of its own: nothing to merge"
+		reply = `{"ok":true,"head":"","mode":"none"}`
 	}
 
 
