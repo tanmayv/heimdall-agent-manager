@@ -180,6 +180,17 @@ get_bridge_for_enrollment :: proc(service: ^Bridge_Service, auth: contracts.Auth
 	return bridge, true, domain.Domain_Error{}
 }
 
+// bridge_absent_or_offline is the liveness probe for long-lived sockets (the preview
+// WebSocket heartbeat, REQ-MEM-HUB-2): those threads run on the persistent heap, so
+// the owned row get_bridge returns is destroyed here instead of being dropped by the
+// caller on every heartbeat.
+bridge_absent_or_offline :: proc(service: ^Bridge_Service, auth: contracts.Auth_Context, bridge_id: string) -> bool {
+	bridge, found, _ := get_bridge(service, auth, bridge_id)
+	if !found do return true
+	defer domain.bridge_destroy(&bridge)
+	return bridge.status == .Offline
+}
+
 bridge_owner_user_id :: proc(service: ^Bridge_Service, bridge_id: string) -> string {
 	bridge, ok, _ := iface.bridge_get_bridge(service.repo, bridge_id)
 	if !ok do return ""

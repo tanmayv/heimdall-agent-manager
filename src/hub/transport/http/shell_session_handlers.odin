@@ -727,7 +727,7 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 				reason := "" if target.may_stay(target.may_stay_ctx) else "auth_revoked"
 				if reason == "" && upgraded && time.tick_since(last_heartbeat) >= PREVIEW_WS_HEARTBEAT {
 					last_heartbeat = time.tick_now()
-					if bridge, bridge_found, _ := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id); !bridge_found || bridge.status == .Offline do reason = "bridge_offline"
+					if bridge_service.bridge_absent_or_offline(h.bridges, auth_ctx, target.bridge_id) do reason = "bridge_offline"
 				}
 				if reason == "" && !upgraded && time.tick_since(last_byte) >= PREVIEW_IDLE_TIMEOUT do reason = "idle_timeout"
 				if reason != "" {
@@ -743,7 +743,7 @@ tunnel_relay :: proc(h: ^Shell_Session_Stream_Handlers, req: Request, client: ne
 				signaled := sync.cond_wait_with_timeout(&stream.cond, &stream.mu, PREVIEW_WS_HEARTBEAT)
 				if !signaled && len(stream.chunks) == 0 && !stream.closed {
 					sync.mutex_unlock(&stream.mu)
-					if bridge, bridge_found, _ := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id); !bridge_found || bridge.status == .Offline {
+					if bridge_service.bridge_absent_or_offline(h.bridges, auth_ctx, target.bridge_id) {
 						// Bridge is gone — tear down the orphaned socket.
 						if _preview_ws_ctrl_try_close(ws_ctrl) {
 							orphan_close := _preview_tunnel_close_json(stream_id, "bridge_offline")

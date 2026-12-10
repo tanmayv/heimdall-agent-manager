@@ -11,11 +11,12 @@ import platform "odin_test:hub/platform"
 import sqlite "odin_test:hub/repository/sqlite"
 import project_service "odin_test:hub/service/project"
 
-// REQ-MEM-HUB-1: the shells pane read loop runs on the persistent heap for the life of
-// its socket. Every keystroke and resize fetched an owned Bridge row (a dozen heap
-// strings) and dropped it. Drive N of each through a tracking allocator standing in for
-// that heap and require the heap to be back where it started. Temp is the caller's to
-// reset per frame (the read loop does), so it gets its own arena here.
+// REQ-MEM-HUB-1 / REQ-MEM-HUB-2: the shells pane read loop and the preview WebSocket
+// heartbeat run on the persistent heap for the life of their socket. Every keystroke,
+// resize and heartbeat fetched an owned Bridge row (a dozen heap strings) and dropped
+// it. Drive N of each through a tracking allocator standing in for that heap and
+// require the heap to be back where it started. Temp is the caller's to reset per
+// frame (the read loop does), so it gets its own arena here.
 
 BRIDGE_RELAY_LEAK_FRAMES :: 1000
 
@@ -43,7 +44,7 @@ expect_heap_clean :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, what: s
 }
 
 @(test)
-test_shell_pty_relay_leaves_nothing_on_the_heap :: proc(t: ^testing.T) {
+test_shell_pty_relay_and_preview_heartbeat_leave_nothing_on_the_heap :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	conn, opened, _ := sqlite.open(":memory:")
 	if !testing.expect(t, opened, "open") do return
@@ -71,6 +72,7 @@ test_shell_pty_relay_leaves_nothing_on_the_heap :: proc(t: ^testing.T) {
 	// Warm up once outside the tracker: first-use caches are process-lifetime.
 	_, _ = send_shell_input_binary(&svc, auth, "brg_leak", "sh_leak", payload, false)
 	_, _ = send_shell_resize(&svc, auth, "brg_leak", "sh_leak", 40, 120)
+	_ = bridge_absent_or_offline(&svc, auth, "brg_leak")
 
 	temp: virtual.Arena
 	testing.expect(t, virtual.arena_init_growing(&temp) == nil, "temp arena")
@@ -97,9 +99,24 @@ test_shell_pty_relay_leaves_nothing_on_the_heap :: proc(t: ^testing.T) {
 		expect_heap_clean(t, &track, "shell input/resize frames")
 	}
 
+	// HUB-2: the preview heartbeat's liveness probe, online and offline.
+	{
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		gone := false
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			context.temp_allocator = virtual.arena_allocator(&temp)
+			for _ in 0 ..< BRIDGE_RELAY_LEAK_FRAMES do gone = gone || bridge_absent_or_offline(&svc, auth, "brg_leak")
+		}
+		testing.expect(t, !gone, "an online bridge is live")
+		expect_heap_clean(t, &track, "preview heartbeat probes")
+	}
+
 	// A refused owner and a missing bridge read nothing they keep, either.
 	other := contracts.Auth_Context{kind = .Internal_User, user_id = "u_other"}
-	_, _ = send_shell_input_binary(&svc, other, "brg_leak", "sh_leak", payload, false)
+	_ = bridge_absent_or_offline(&svc, other, "brg_leak")
 	{
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, runtime.heap_allocator())
@@ -108,6 +125,7 @@ test_shell_pty_relay_leaves_nothing_on_the_heap :: proc(t: ^testing.T) {
 			context.allocator = mem.tracking_allocator(&track)
 			context.temp_allocator = virtual.arena_allocator(&temp)
 			for _ in 0 ..< 10 {
+				testing.expect(t, bridge_absent_or_offline(&svc, other, "brg_leak"), "another owner's bridge reads as absent")
 				refused, _ := send_shell_input_binary(&svc, other, "brg_leak", "sh_leak", payload, false)
 				testing.expect(t, !refused, "another owner is refused")
 			}
