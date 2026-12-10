@@ -168,6 +168,7 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	apply_telegram_env(config)
 	apply_whatsapp_env(config)
 	apply_paddle_env(config)
+	apply_github_env(config)
 	apply_coordinator_idle_env(config)
 
 	// public_app_origin resolves default -> env -> flag, same shape as the above.
@@ -516,6 +517,16 @@ parse_plan_limits_setting :: proc(value, source: string) -> bool {
 	if normalized == "false" do return false
 	fmt.eprintln(source, "must be true or false")
 	os.exit(2)
+}
+
+// GitHub App for delivery: secrets stay on the server and are never printed.
+apply_github_env :: proc(config: ^app.Hub_Config) {
+	config.github_app_slug = os.get_env_alloc("HEIMDALL_GITHUB_APP_SLUG", context.allocator)
+	config.github_client_id = os.get_env_alloc("HEIMDALL_GITHUB_CLIENT_ID", context.allocator)
+	config.github_client_secret = os.get_env_alloc("HEIMDALL_GITHUB_CLIENT_SECRET", context.allocator)
+	config.github_webhook_secret = os.get_env_alloc("HEIMDALL_GITHUB_WEBHOOK_SECRET", context.allocator)
+	config.github_web_url = os.get_env_alloc("HEIMDALL_GITHUB_WEB_URL", context.allocator)
+	config.github_api_url = os.get_env_alloc("HEIMDALL_GITHUB_API_URL", context.allocator)
 }
 
 // Paddle secrets stay on the server and are never printed.

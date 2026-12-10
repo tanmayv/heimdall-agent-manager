@@ -31,6 +31,9 @@ Delivery_Records_Repository :: struct {
 	// delivery view changed; a PR marked merged lands its tasks (via pr).
 	add_pr:         proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	list_prs:       proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Chain_PR, domain.Domain_Error),
+	// The chains a forge PR belongs to: those already listing its URL, and those
+	// with a task on its head branch in the repo.
+	pr_chains:      proc(ctx: rawptr, owner, url, repo_id, head_branch: string) -> ([]string, domain.Domain_Error),
 	update_pr:      proc(ctx: rawptr, owner, pr_id: string, u: domain.Chain_PR_Update, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	remove_pr:      proc(ctx: rawptr, owner, pr_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error),
 	link_pr_task:   proc(ctx: rawptr, owner, pr_id, task_id: string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
