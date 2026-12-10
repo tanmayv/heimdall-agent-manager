@@ -157,10 +157,52 @@ test('views: list marks cited and self-found, marker hides without data, notices
   const offline = renderToStaticMarkup(React.createElement(RecallNotices, { debugPrefix: 'p',
     data: { rows: [row(1, 'shown', 'mem_1', { title: '' })], cursors: {}, unavailable: { brg_a: 'bridge_offline' }, titlesAvailable: false } }));
   assert.match(offline, /bridge that holds it is offline/);
-  assert.match(offline, /titles are hidden until/);
+  assert.match(offline, /titles and message previews are hidden until/);
   assert.equal(renderToStaticMarkup(React.createElement(RecallNotices, { debugPrefix: 'p', data: model.EMPTY_RECALL })), '');
 
   assert.deepEqual(taskRecallBridges({ bridge_id: 'brg_a', leases: [{ bridge_id: 'brg_b' }, { bridge_id: 'brg_a' }] as any }), ['brg_a', 'brg_b']);
   assert.notEqual(taskRecallRefreshKey({ updated_at: 't1', attempt_no: 1 }), taskRecallRefreshKey({ updated_at: 't1', attempt_no: 1, comment_summary: { count: 1 } as any }));
   assert.equal(conversationRecallRefreshKey([{ messageId: 'msg_a', isUser: false }, { messageId: 'msg_u', isUser: true }]), 'msg_a');
+});
+
+test('recalled messages: preview and conversation carried through, openable rows, locked fallback', async () => {
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { Provider } = await import('react-redux');
+  const { makeVaultStore } = await import('./helpers/vaultEndpointHarness.ts');
+  const { RecallSubjectList } = await import('../src/ui/components/recall/RecallList.tsx');
+  const { recalledMessageHash } = await import('../src/ui/components/recall/openRecalledMessage.ts');
+  const MSG = 'msg_18eff642d37cb2f1';
+
+  const rows = [
+    row(1, 'shown', MSG, { title: 'Ship the vault unlock flow first.', item_conversation_id: 'chat_c0' }),
+    row(2, 'shown', 'msg_gone', { title: '' }),
+    row(3, 'cited', MSG),
+  ];
+  const subject = model.groupRecall(rows).get('msg_1')!;
+  assert.equal(subject.shown[0].conversationId, 'chat_c0');
+  assert.equal(subject.shown[0].cited, true);
+  assert.equal(subject.shown[1].conversationId, '', 'older bridges omit the field');
+
+  // A locked re-read keeps the preview and conversation an unlocked read supplied.
+  const merged = model.mergeRecall(model.mergeRecall(undefined, { ...model.EMPTY_RECALL, rows }),
+    { ...model.EMPTY_RECALL, rows: [row(1, 'shown', MSG, { title: '' })], titlesAvailable: false });
+  assert.equal(merged.rows[0].title, 'Ship the vault unlock flow first.');
+  assert.equal(merged.rows[0].item_conversation_id, 'chat_c0');
+
+  const store = await makeVaultStore();
+  const html = renderToStaticMarkup(React.createElement(Provider, { store } as any, React.createElement(RecallSubjectList, { subject, debugPrefix: 'p' })));
+  assert.match(html, /data-debug-id="p-item-preview-msg_18eff642d37cb2f1"[^>]*>Ship the vault unlock flow first\.</, 'the message body is previewed');
+  assert.match(html, /<button[^>]*data-debug-id="p-item-open-msg_18eff642d37cb2f1"/, 'a message with a known conversation opens');
+  assert.match(html, /aria-label="Open message: Ship the vault unlock flow first\."/);
+  assert.doesNotMatch(html, /p-item-open-msg_gone/, 'no conversation, no button');
+  assert.match(html, />Message</, 'an unpreviewed message falls back to its kind');
+  assert.match(html, /line-clamp-2/);
+
+  const bare = renderToStaticMarkup(React.createElement(RecallSubjectList, { subject, debugPrefix: 'p' }));
+  assert.doesNotMatch(bare, /<button/, 'outside a store the row is not openable');
+
+  assert.equal(recalledMessageHash('inst_b', MSG, '/conversations/inst_a', ''), `#/conversations/inst_b?msg=${MSG}`);
+  assert.equal(recalledMessageHash('inst_b', MSG, '/conversations/inst_a+inst_b', '?focused=inst_a'),
+    `#/conversations/inst_a+inst_b?focused=inst_b&msg=${MSG}`, 'an open pane keeps the layout and takes focus');
+  store.dispatch({ type: 'heimdallApi/resetApiState' });
 });

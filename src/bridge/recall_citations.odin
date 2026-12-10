@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
+import "core:unicode/utf8"
 import jsonx "odin_test:lib/jsonx"
 
 // Recall citations (REQ-CITE-1, REQ-CITE-6): which recall items were shown to
@@ -463,6 +464,64 @@ Recall_Citations_Read_Request :: struct {
 	limit: int,
 }
 
+// What the read shows for one item: a title, and for a message the
+// conversation that holds it so the UI can open it there.
+Recall_Citation_Label :: struct {
+	title, conversation_id: string,
+}
+
+// Longest message preview, in bytes; cut back to a rune boundary.
+RECALL_CITATION_EXCERPT_MAX :: 280
+
+// A one-line preview of a message body: quoted context dropped, whitespace
+// collapsed, cut at a rune boundary with an ellipsis. Allocated in temp.
+recall_citation_excerpt :: proc(body: string) -> string {
+	text := strings.trim_space(recall_delivery_message_text(body))
+	b := strings.builder_make(context.temp_allocator)
+	space := false
+	for r in text {
+		if strings.is_space(r) {
+			space = true
+			continue
+		}
+		_, width := utf8.encode_rune(r)
+		gap := 1 if space && strings.builder_len(b) > 0 else 0
+		if strings.builder_len(b) + gap + width > RECALL_CITATION_EXCERPT_MAX {
+			strings.write_string(&b, "…")
+			break
+		}
+		if gap == 1 do strings.write_byte(&b, ' ')
+		space = false
+		strings.write_rune(&b, r)
+	}
+	return strings.to_string(b)
+}
+
+// A message has no title of its own: show the start of its body and name its
+// conversation. Empty when the message is not indexed.
+recall_citation_message_label :: proc(index: ^Task_Chain_Search_Index, item_id: string) -> Recall_Citation_Label {
+	stmt: Task_Chain_Search_Stmt
+	sql: cstring = "SELECT title, description, conversation_id FROM task_chain_search_docs WHERE kind = 'message' AND id = ?1 ORDER BY part LIMIT 1"
+	if sqlite3_prepare_v2(index.db, sql, -1, &stmt, nil) != TASK_CHAIN_SEARCH_SQLITE_OK do return {}
+	defer _ = sqlite3_finalize(stmt)
+	if !task_chain_search_bind_text(stmt, 1, item_id) || sqlite3_step(stmt) != TASK_CHAIN_SEARCH_SQLITE_ROW do return {}
+	title := recall_citations_column(stmt, 0)
+	if title == "" do title = recall_citation_excerpt(recall_citations_column(stmt, 1))
+	return {
+		title = strings.clone(title, context.temp_allocator),
+		conversation_id = strings.clone(recall_citations_column(stmt, 2), context.temp_allocator),
+	}
+}
+
+// Label for one item: a message's preview and conversation, else the exact
+// indexed document's title, then its base id (a task for task_X:1:decision:2),
+// then the topic header for a ktop_ base.
+recall_citation_label :: proc(index: ^Task_Chain_Search_Index, item_id: string) -> Recall_Citation_Label {
+	if index == nil || index.db == nil do return {}
+	if strings.has_prefix(item_id, "msg_") do return recall_citation_message_label(index, item_id)
+	return {title = recall_citation_title(index, item_id)}
+}
+
 // Title for one item: the exact indexed document, then its base id (a task for
 // task_X:1:decision:2), then the topic header for a ktop_ base.
 recall_citation_title :: proc(index: ^Task_Chain_Search_Index, item_id: string) -> string {
@@ -510,14 +569,14 @@ recall_citations_read_response :: proc(req: Recall_Citations_Read_Request, reque
 		rows, read_ok = recall_citations_read(store, req.conversation_id, req.task_id, req.after, req.limit, context.temp_allocator)
 		if !read_ok do return "", "search_not_ready"
 	}
-	titles := make(map[string]string, allocator = context.temp_allocator)
+	labels := make(map[string]Recall_Citation_Label, allocator = context.temp_allocator)
 	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
 	titled := false
 	if len(rows) > 0 {
 		sync.rw_mutex_shared_lock(&state.mutex)
 		if state.ready && !state.vault_locked {
 			titled = true
-			for row in rows do if row.item_id not_in titles do titles[row.item_id] = recall_citation_title(&state.index, row.item_id)
+			for row in rows do if row.item_id not_in labels do labels[row.item_id] = recall_citation_label(&state.index, row.item_id)
 		}
 		sync.rw_mutex_shared_unlock(&state.mutex)
 	}
@@ -538,7 +597,9 @@ recall_citations_read_response :: proc(req: Recall_Citations_Read_Request, reque
 		strings.write_string(&b, `","conversation_id":"`); bridge_runtime_write_json_string(&b, row.conversation_id)
 		strings.write_string(&b, `","task_id":"`); bridge_runtime_write_json_string(&b, row.task_id)
 		strings.write_string(&b, `","item_id":"`); bridge_runtime_write_json_string(&b, row.item_id)
-		strings.write_string(&b, `","title":"`); bridge_runtime_write_json_string(&b, titles[row.item_id])
+		label := labels[row.item_id]
+		strings.write_string(&b, `","title":"`); bridge_runtime_write_json_string(&b, label.title)
+		strings.write_string(&b, `","item_conversation_id":"`); bridge_runtime_write_json_string(&b, label.conversation_id)
 		strings.write_string(&b, `"}`)
 	}
 	fmt.sbprintf(&b, `],"next_after":%d,"has_more":%s}`, next, "true" if len(rows) == req.limit else "false")

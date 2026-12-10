@@ -31,7 +31,10 @@ export function mergeRecall(current: RecallCache | undefined, page: RecallCache)
   const byKey = new Map(base.rows.map((row) => [recallRowKey(row), row]));
   for (const row of page.rows) {
     const prior = byKey.get(recallRowKey(row));
-    byKey.set(recallRowKey(row), prior && !row.title && prior.title ? { ...row, title: prior.title } : row);
+    // A locked re-read keeps what an unlocked read already showed.
+    byKey.set(recallRowKey(row), prior && !row.title && prior.title
+      ? { ...row, title: prior.title, item_conversation_id: row.item_conversation_id || prior.item_conversation_id }
+      : row);
   }
   const cursors = { ...base.cursors };
   for (const [bridge, after] of Object.entries(page.cursors)) cursors[bridge] = Math.max(cursors[bridge] ?? 0, after);
@@ -50,7 +53,16 @@ export function recallNeedsTitles(cache: RecallCache | undefined): boolean {
   return Boolean(cache && !cache.titlesAvailable && cache.rows.some((row) => !row.title));
 }
 
-export type RecallItem = { itemId: string; title: string; cited: boolean; selfFound: boolean; atMs: number };
+export type RecallItem = {
+  itemId: string;
+  /** A message's title is a preview of its body. */
+  title: string;
+  /** For a message, the conversation that holds it, so the row can open it there. */
+  conversationId: string;
+  cited: boolean;
+  selfFound: boolean;
+  atMs: number;
+};
 
 export type RecallSubject = {
   subjectId: string;
@@ -83,7 +95,7 @@ export function groupRecall(rows: RecallRow[]): Map<string, RecallSubject> {
     if (row.kind !== 'shown') continue;
     const entry = subject(row);
     if (!entry.shown.some((item) => item.itemId === row.item_id)) {
-      entry.shown.push({ itemId: row.item_id, title: row.title, cited: false, selfFound: false, atMs: row.at_ms });
+      entry.shown.push({ itemId: row.item_id, title: row.title, conversationId: row.item_conversation_id ?? '', cited: false, selfFound: false, atMs: row.at_ms });
     }
   }
   for (const row of ordered) {
@@ -93,8 +105,9 @@ export function groupRecall(rows: RecallRow[]): Map<string, RecallSubject> {
     if (hit) {
       hit.cited = true;
       if (!hit.title && row.title) hit.title = row.title;
+      if (!hit.conversationId && row.item_conversation_id) hit.conversationId = row.item_conversation_id;
     } else if (!entry.selfFound.some((item) => item.itemId === row.item_id)) {
-      entry.selfFound.push({ itemId: row.item_id, title: row.title, cited: true, selfFound: true, atMs: row.at_ms });
+      entry.selfFound.push({ itemId: row.item_id, title: row.title, conversationId: row.item_conversation_id ?? '', cited: true, selfFound: true, atMs: row.at_ms });
     }
   }
   for (const entry of subjects.values()) entry.citedCount = entry.shown.filter((item) => item.cited).length;
@@ -113,6 +126,11 @@ export function recallItemKind(itemId: string): string {
   if (itemId.startsWith('ktop_')) return 'Topic';
   if (itemId.startsWith('msg_')) return 'Message';
   return 'Item';
+}
+
+/** True for a recalled chat message, which the row previews and can open. */
+export function recallItemIsMessage(itemId: string): boolean {
+  return itemId.startsWith('msg_');
 }
 
 export function recallUnavailableMessage(code: string): string {

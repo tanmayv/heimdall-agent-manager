@@ -207,8 +207,13 @@ export type RecallCitationRow = {
   conversation_id: string;
   task_id: string;
   item_id: string;
-  /** Empty when the bridge vault is locked or the item is no longer indexed. */
+  /**
+   * Empty when the bridge vault is locked or the item is no longer indexed.
+   * For a message, the start of its body.
+   */
   title: string;
+  /** For a message item, the conversation that holds it; empty when unknown. Older bridges omit it. */
+  item_conversation_id?: string;
 };
 
 export type RecallCitationsResponse = {
