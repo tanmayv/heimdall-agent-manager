@@ -1,0 +1,358 @@
+package sqlite
+
+import "core:strings"
+import domain "odin_test:hub/domain"
+
+// Pull requests in a chain, and the repo edits that go with them. Every
+// statement is owner-scoped; a foreign or missing row is Not_Found.
+
+@(private="file")
+dp_missing :: proc(what: string) -> domain.Domain_Error {
+	return domain.domain_error(.Not_Found, what)
+}
+
+@(private="file")
+dp_one :: proc(conn: ^Conn, sql: cstring, args: ..WD_Arg) -> (string, bool, domain.Domain_Error) {
+	stmt, err := wd_prepare(conn, sql, args)
+	if err.code != .None do return "", false, err
+	defer sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_DONE do return "", false, {}
+	if rc != SQLITE_ROW do return "", false, wd_error("could not read pull requests")
+	return wd_column(stmt, 0), true, {}
+}
+
+// delivery_shown_state is the state to show for a row: "in_pr" while an
+// open (or draft) PR carries work that has not landed. Pure.
+delivery_shown_state :: proc(state: string, pr: Maybe(domain.Task_PR_Ref)) -> string {
+	ref, has := pr.?
+	if !has || (ref.state != "open" && ref.state != "draft") do return state
+	switch state {
+	case "not_pushed", "pushed", "attention": return "in_pr"
+	}
+	return state
+}
+
+// dr_attach_prs fills pr and shown_state on rows of one chain (or of the one
+// task when task_id is set): open PRs first, then the newest.
+dr_attach_prs :: proc(conn: ^Conn, owner, chain_id, task_id: string, rows: []domain.Task_Delivery) -> domain.Domain_Error {
+	refs := make(map[string]domain.Task_PR_Ref, 16, context.temp_allocator)
+	sql :: `SELECT tp.task_id, p.pr_id, p.number, p.url, p.title, p.state FROM task_prs tp
+JOIN chain_prs p ON p.pr_id=tp.pr_id AND p.owner_user_id=tp.owner_user_id
+WHERE tp.owner_user_id=? AND (?='' OR p.chain_id=?) AND (?='' OR tp.task_id=?)
+ORDER BY CASE p.state WHEN 'open' THEN 0 WHEN 'draft' THEN 0 WHEN 'merged' THEN 1 ELSE 2 END, p.created_at DESC, p.pr_id`
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{owner, chain_id, chain_id, task_id, task_id})
+	if err.code != .None do return err
+	defer sqlite3_finalize(stmt)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return wd_error("could not read task pull requests")
+		task := wd_column(stmt, 0)
+		if task in refs do continue
+		refs[task] = {pr_id=wd_column(stmt,1), number=sqlite3_column_int64(stmt,2), url=wd_column(stmt,3), title=wd_column(stmt,4), state=wd_column(stmt,5)}
+	}
+	for &row in rows {
+		if ref, ok := refs[row.task_id]; ok do row.pr = ref
+		row.shown_state = delivery_shown_state(row.state, row.pr)
+	}
+	return {}
+}
+
+@(private="file")
+DP_COLUMNS :: `pr_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at`
+
+@(private="file")
+dp_read :: proc(stmt: sqlite3_stmt) -> domain.Chain_PR {
+	return {pr_id=wd_column(stmt,0), chain_id=wd_column(stmt,1), repo_id=wd_column(stmt,2), number=sqlite3_column_int64(stmt,3),
+		url=wd_column(stmt,4), title=wd_column(stmt,5), head_branch=wd_column(stmt,6), base_branch=wd_column(stmt,7),
+		state=wd_column(stmt,8), merge_sha=wd_column(stmt,9), source=wd_column(stmt,10),
+		created_at=sqlite3_column_int64(stmt,11), updated_at=sqlite3_column_int64(stmt,12)}
+}
+
+@(private="file")
+dp_tasks :: proc(conn: ^Conn, owner, pr_id: string) -> ([]domain.Chain_PR_Task, domain.Domain_Error) {
+	stmt, err := wd_prepare(conn, "SELECT task_id, how FROM task_prs WHERE pr_id=? AND owner_user_id=? ORDER BY created_at, task_id", []WD_Arg{pr_id, owner})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Chain_PR_Task, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, wd_error("could not read pull request tasks")
+		append(&out, domain.Chain_PR_Task{task_id=wd_column(stmt,0), how=wd_column(stmt,1)})
+	}
+	return out[:], {}
+}
+
+@(private="file")
+dp_get :: proc(conn: ^Conn, owner, pr_id: string) -> (domain.Chain_PR, domain.Domain_Error) {
+	sql :: "SELECT " + DP_COLUMNS + " FROM chain_prs WHERE pr_id=? AND owner_user_id=?"
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{pr_id, owner})
+	if err.code != .None do return {}, err
+	rc := sqlite3_step(stmt)
+	if rc != SQLITE_ROW {
+		sqlite3_finalize(stmt)
+		if rc == SQLITE_DONE do return {}, dp_missing("pull request not found")
+		return {}, wd_error("could not read pull request")
+	}
+	pr := dp_read(stmt)
+	sqlite3_finalize(stmt)
+	tasks, terr := dp_tasks(conn, owner, pr_id)
+	if terr.code != .None do return {}, terr
+	pr.tasks = tasks
+	return pr, {}
+}
+
+@(private="file")
+dp_task_ids :: proc(pr: domain.Chain_PR, extra: ..string) -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	for t in pr.tasks do append(&out, t.task_id)
+	outer: for e in extra {
+		if e == "" do continue
+		for t in out do if t == e do continue outer
+		append(&out, e)
+	}
+	return out[:]
+}
+
+// dp_land_merged lands the work of a merged PR's tasks (landed_via pr).
+// Landed and no-changes rows keep what they say.
+@(private="file")
+dp_land_merged :: proc(conn: ^Conn, owner: string, pr: domain.Chain_PR, at: i64) -> domain.Domain_Error {
+	if pr.state != "merged" do return {}
+	_, err := wd_exec(conn, `UPDATE task_delivery SET state='landed', landed_via='pr', landed_sha=?, landed_at=?, note='',
+  worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='pr', observed_at=?, updated_at=?
+WHERE owner_user_id=? AND state NOT IN ('landed','no_changes')
+  AND task_id IN (SELECT task_id FROM task_prs WHERE pr_id=? AND owner_user_id=?)`,
+		pr.merge_sha, at, at, at, owner, pr.pr_id, owner)
+	return err
+}
+
+@(private="file")
+dp_task_in_chain :: proc(conn: ^Conn, owner, chain_id, task_id: string) -> domain.Domain_Error {
+	_, found, err := dp_one(conn, "SELECT 1 FROM tasks WHERE task_id=? AND owner_user_id=? AND chain_id=?", task_id, owner, chain_id)
+	if err.code != .None do return err
+	if !found do return dp_missing("task not found in this chain")
+	return {}
+}
+
+// dr_add_pr adds a PR to a chain, or updates the one with the same URL.
+// Tasks named are linked by hand; tasks whose branch is the PR's head branch
+// are linked by branch.
+dr_add_pr :: proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, found, err := dp_one(conn, "SELECT 1 FROM task_chains WHERE chain_id=? AND owner_user_id=?", pr.chain_id, owner); err.code != .None || !found {
+		return {}, err if err.code != .None else dp_missing("task chain not found")
+	}
+	for t in task_ids {
+		if err := dp_task_in_chain(conn, owner, pr.chain_id, t); err.code != .None do return {}, err
+	}
+	if pr.repo_id != "" {
+		if _, found, err := dp_one(conn, "SELECT 1 FROM repos WHERE repo_id=? AND owner_user_id=?", pr.repo_id, owner); err.code != .None || !found {
+			return {}, err if err.code != .None else dp_missing("repo not found")
+		}
+	}
+	state := pr.state if pr.state != "" else "open"
+	upsert :: `INSERT INTO chain_prs(pr_id, owner_user_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at)
+VALUES('pr_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)
+ON CONFLICT(owner_user_id, chain_id, url) DO UPDATE SET
+  repo_id=CASE WHEN excluded.repo_id<>'' THEN excluded.repo_id ELSE chain_prs.repo_id END,
+  number=CASE WHEN excluded.number>0 THEN excluded.number ELSE chain_prs.number END,
+  title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE chain_prs.title END,
+  head_branch=CASE WHEN excluded.head_branch<>'' THEN excluded.head_branch ELSE chain_prs.head_branch END,
+  base_branch=CASE WHEN excluded.base_branch<>'' THEN excluded.base_branch ELSE chain_prs.base_branch END,
+  merge_sha=CASE WHEN excluded.merge_sha<>'' THEN excluded.merge_sha ELSE chain_prs.merge_sha END,
+  state=CASE WHEN ?<>'' THEN excluded.state ELSE chain_prs.state END,
+  updated_at=excluded.updated_at
+RETURNING pr_id`
+	stmt, err := wd_prepare(conn, upsert, []WD_Arg{owner, pr.chain_id, pr.repo_id, pr.number, pr.url, pr.title, pr.head_branch,
+		pr.base_branch, state, pr.merge_sha, at, at, pr.state})
+	if err.code != .None do return {}, err
+	pr_id := ""
+	rc := sqlite3_step(stmt)
+	if rc == SQLITE_ROW {
+		pr_id = wd_column(stmt, 0)
+		rc = sqlite3_step(stmt)
+	}
+	sqlite3_finalize(stmt)
+	if rc != SQLITE_DONE || pr_id == "" do return {}, wd_error("could not add pull request")
+	if pr.head_branch != "" {
+		branch := strings.trim_prefix(pr.head_branch, "refs/heads/")
+		if _, lerr := wd_exec(conn, `INSERT OR IGNORE INTO task_prs(pr_id, task_id, owner_user_id, how, created_at)
+SELECT ?, d.task_id, d.owner_user_id, 'branch', ? FROM task_delivery d
+WHERE d.owner_user_id=? AND d.chain_id=? AND d.branch=?`, pr_id, at, owner, pr.chain_id, branch); lerr.code != .None {
+			return {}, lerr
+		}
+	}
+	for t in task_ids {
+		if _, lerr := wd_exec(conn, "INSERT OR IGNORE INTO task_prs(pr_id, task_id, owner_user_id, how, created_at) VALUES(?,?,?,'hand',?)", pr_id, t, owner, at); lerr.code != .None {
+			return {}, lerr
+		}
+	}
+	saved, gerr := dp_get(conn, owner, pr_id)
+	if gerr.code != .None do return {}, gerr
+	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
+	return {pr=saved, tasks=dp_task_ids(saved)}, {}
+}
+
+dr_list_prs :: proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Chain_PR, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	if _, found, err := dp_one(conn, "SELECT 1 FROM task_chains WHERE chain_id=? AND owner_user_id=?", chain_id, owner); err.code != .None || !found {
+		return nil, err if err.code != .None else dp_missing("task chain not found")
+	}
+	sql :: "SELECT " + DP_COLUMNS + " FROM chain_prs WHERE owner_user_id=? AND chain_id=? ORDER BY created_at, pr_id LIMIT 500"
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{owner, chain_id})
+	if err.code != .None do return nil, err
+	out := make([dynamic]domain.Chain_PR, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW { sqlite3_finalize(stmt); return nil, wd_error("could not list pull requests") }
+		append(&out, dp_read(stmt))
+	}
+	sqlite3_finalize(stmt)
+	for &pr in out {
+		tasks, terr := dp_tasks(conn, owner, pr.pr_id)
+		if terr.code != .None do return nil, terr
+		pr.tasks = tasks
+	}
+	return out[:], {}
+}
+
+dr_update_pr :: proc(ctx: rawptr, owner, pr_id: string, u: domain.Chain_PR_Update, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, err := dp_get(conn, owner, pr_id); err.code != .None do return {}, err
+	_, err := wd_exec(conn, `UPDATE chain_prs SET
+  title=CASE WHEN ?<>'' THEN ? ELSE title END, state=CASE WHEN ?<>'' THEN ? ELSE state END,
+  merge_sha=CASE WHEN ?<>'' THEN ? ELSE merge_sha END, head_branch=CASE WHEN ?<>'' THEN ? ELSE head_branch END,
+  base_branch=CASE WHEN ?<>'' THEN ? ELSE base_branch END, number=CASE WHEN ?>0 THEN ? ELSE number END, updated_at=?
+WHERE pr_id=? AND owner_user_id=?`, u.title, u.title, u.state, u.state, u.merge_sha, u.merge_sha, u.head_branch, u.head_branch,
+		u.base_branch, u.base_branch, u.number, u.number, at, pr_id, owner)
+	if err.code != .None do return {}, err
+	saved, gerr := dp_get(conn, owner, pr_id)
+	if gerr.code != .None do return {}, gerr
+	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
+	return {pr=saved, tasks=dp_task_ids(saved)}, {}
+}
+
+dr_remove_pr :: proc(ctx: rawptr, owner, pr_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	pr, err := dp_get(conn, owner, pr_id)
+	if err.code != .None do return {}, err
+	if _, derr := wd_exec(conn, "DELETE FROM task_prs WHERE pr_id=? AND owner_user_id=?", pr_id, owner); derr.code != .None do return {}, derr
+	if _, derr := wd_exec(conn, "DELETE FROM chain_prs WHERE pr_id=? AND owner_user_id=?", pr_id, owner); derr.code != .None do return {}, derr
+	return {pr=pr, tasks=dp_task_ids(pr)}, {}
+}
+
+dr_link_pr_task :: proc(ctx: rawptr, owner, pr_id, task_id: string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	pr, err := dp_get(conn, owner, pr_id)
+	if err.code != .None do return {}, err
+	if terr := dp_task_in_chain(conn, owner, pr.chain_id, task_id); terr.code != .None do return {}, terr
+	if _, lerr := wd_exec(conn, "INSERT OR IGNORE INTO task_prs(pr_id, task_id, owner_user_id, how, created_at) VALUES(?,?,?,'hand',?)", pr_id, task_id, owner, at); lerr.code != .None {
+		return {}, lerr
+	}
+	saved, gerr := dp_get(conn, owner, pr_id)
+	if gerr.code != .None do return {}, gerr
+	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
+	return {pr=saved, tasks=dp_task_ids(saved)}, {}
+}
+
+dr_unlink_pr_task :: proc(ctx: rawptr, owner, pr_id, task_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, err := dp_get(conn, owner, pr_id); err.code != .None do return {}, err
+	n, derr := wd_exec(conn, "DELETE FROM task_prs WHERE pr_id=? AND task_id=? AND owner_user_id=?", pr_id, task_id, owner)
+	if derr.code != .None do return {}, derr
+	if n == 0 do return {}, dp_missing("the task is not in this pull request")
+	saved, gerr := dp_get(conn, owner, pr_id)
+	if gerr.code != .None do return {}, gerr
+	return {pr=saved, tasks=dp_task_ids(saved, task_id)}, {}
+}
+
+// dr_update_repo edits a repo's name, default branch or URL. A URL another
+// repo of the owner already has is a conflict.
+dr_update_repo :: proc(ctx: rawptr, owner, repo_id: string, u: domain.Repo_Update, at: i64) -> (domain.Repo, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, found, err := dp_one(conn, "SELECT 1 FROM repos WHERE repo_id=? AND owner_user_id=?", repo_id, owner); err.code != .None || !found {
+		return {}, err if err.code != .None else dp_missing("repo not found")
+	}
+	if u.url_norm != "" {
+		_, taken, err := dp_one(conn, "SELECT 1 FROM repos WHERE owner_user_id=? AND remote_url_norm=? AND repo_id<>?", owner, u.url_norm, repo_id)
+		if err.code != .None do return {}, err
+		if taken do return {}, domain.domain_error(.Conflict, "another repo already has this URL")
+	}
+	_, err := wd_exec(conn, `UPDATE repos SET name=CASE WHEN ?<>'' THEN ? ELSE name END,
+  default_branch=CASE WHEN ?<>'' THEN ? ELSE default_branch END,
+  remote_url_norm=CASE WHEN ?<>'' THEN ? ELSE remote_url_norm END,
+  clone_url=CASE WHEN ?<>'' THEN ? ELSE clone_url END, updated_at=?
+WHERE repo_id=? AND owner_user_id=?`, u.name, u.name, u.default_branch, u.default_branch, u.url_norm, u.url_norm,
+		u.clone_url, u.clone_url, at, repo_id, owner)
+	if err.code != .None do return {}, err
+	repos, lerr := dr_list_repos_locked(conn, owner, repo_id)
+	if lerr.code != .None do return {}, lerr
+	if len(repos) == 0 do return {}, dp_missing("repo not found")
+	return repos[0], {}
+}
+
+@(private="file")
+dr_list_repos_locked :: proc(conn: ^Conn, owner, repo_id: string) -> ([]domain.Repo, domain.Domain_Error) {
+	sql :: `SELECT r.repo_id, r.name, r.vcs, r.remote_url_norm, r.default_branch, r.created_at, r.updated_at,
+coalesce((SELECT group_concat(pr.project_id, ',') FROM project_repos pr WHERE pr.repo_id=r.repo_id AND pr.owner_user_id=r.owner_user_id), ''), r.clone_url
+FROM repos r WHERE r.owner_user_id=? AND r.repo_id=?`
+	stmt, err := wd_prepare(conn, sql, []WD_Arg{owner, repo_id})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]domain.Repo, context.temp_allocator)
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		projects := wd_column(stmt, 7)
+		ids := []string{}
+		if projects != "" do ids = strings.split(projects, ",", context.temp_allocator)
+		append(&out, domain.Repo{repo_id=wd_column(stmt,0), owner_user_id=owner, name=wd_column(stmt,1), vcs=wd_column(stmt,2),
+			remote_url_norm=wd_column(stmt,3), default_branch=wd_column(stmt,4), created_at=sqlite3_column_int64(stmt,5),
+			updated_at=sqlite3_column_int64(stmt,6), project_ids=ids, clone_url=wd_column(stmt,8)})
+	}
+	return out[:], {}
+}
+
+dr_unlink_project :: proc(ctx: rawptr, owner, repo_id, project_id: string) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	n, err := wd_exec(conn, "DELETE FROM project_repos WHERE owner_user_id=? AND repo_id=? AND project_id=?", owner, repo_id, project_id)
+	if err.code != .None do return err
+	if n == 0 do return dp_missing("the repo is not linked to this project")
+	return {}
+}
+
+// dr_remove_repo deletes a repo no task uses. Tasks keep their repo until
+// they are moved, so a repo in use is a conflict.
+dr_remove_repo :: proc(ctx: rawptr, owner, repo_id: string) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	if _, found, err := dp_one(conn, "SELECT 1 FROM repos WHERE repo_id=? AND owner_user_id=?", repo_id, owner); err.code != .None || !found {
+		return err if err.code != .None else dp_missing("repo not found")
+	}
+	used, found, err := dp_one(conn, "SELECT count(*) FROM tasks WHERE owner_user_id=? AND repo_id=?", owner, repo_id)
+	if err.code != .None do return err
+	if found && used != "0" do return domain.domain_error(.Conflict, strings.concatenate({used, " task(s) use this repo: move them to another repo first"}, context.temp_allocator))
+	if _, derr := wd_exec(conn, "DELETE FROM machine_repos WHERE owner_user_id=? AND repo_id=?", owner, repo_id); derr.code != .None do return derr
+	if _, derr := wd_exec(conn, "UPDATE chain_prs SET repo_id='' WHERE owner_user_id=? AND repo_id=?", owner, repo_id); derr.code != .None do return derr
+	_, derr := wd_exec(conn, "DELETE FROM repos WHERE repo_id=? AND owner_user_id=?", repo_id, owner)
+	return derr
+}

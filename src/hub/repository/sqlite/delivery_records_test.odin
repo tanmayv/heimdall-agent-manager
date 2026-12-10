@@ -511,3 +511,130 @@ test_applied_migrations_are_reported_once :: proc(t: ^testing.T) {
 	again := take_applied_migrations()
 	testing.expect_value(t, len(again), 0)
 }
+
+dr_two_pushed_tasks :: proc(t: ^testing.T, f: ^DR_Fixture) -> domain.Repo {
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", default_branch="main",
+		remote_url_norm="https://github.com/acme/app", created_at=1}, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_2", repo.repo_id, "")
+	one := dr_facts(); one.pushed = true
+	dr_submit(t, f, one)
+	two := dr_facts(task = "task_2"); two.pushed = true; two.branch = "refs/heads/heimdall/task_2"
+	dr_submit(t, f, two)
+	return repo
+}
+
+@(test)
+test_dr_pr_shows_in_pr_while_open_and_lands_when_merged :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo := dr_two_pushed_tasks(t, &f)
+
+	// Added with task_1 by hand; task_2 joins because its branch is the head.
+	change, err := f.dr.add_pr(f.dr.ctx, "alice", {chain_id="chain_a", url="https://github.com/acme/app/pull/142", number=142,
+		repo_id=repo.repo_id, head_branch="heimdall/task_2"}, []string{"task_1"}, 50)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, change.pr.state, "open")
+	testing.expect_value(t, len(change.pr.tasks), 2)
+	testing.expect_value(t, len(change.tasks), 2)
+
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.state, "pushed")
+	testing.expect_value(t, row.shown_state, "in_pr")
+	ref, has := row.pr.?
+	testing.expect(t, has)
+	testing.expect_value(t, ref.number, i64(142))
+	chain, _ := f.dr.chain_delivery(f.dr.ctx, "alice", "chain_a")
+	testing.expect_value(t, len(chain.counts), 1)
+	testing.expect_value(t, chain.counts[0].state, "in_pr")
+	testing.expect_value(t, chain.counts[0].tasks, i64(2))
+
+	// Adding the same URL again updates it rather than adding a second PR.
+	again, aerr := f.dr.add_pr(f.dr.ctx, "alice", {chain_id="chain_a", url="https://github.com/acme/app/pull/142", title="Retry"}, nil, 60)
+	testing.expect(t, aerr.code == .None, aerr.message)
+	testing.expect_value(t, again.pr.pr_id, change.pr.pr_id)
+	testing.expect_value(t, again.pr.title, "Retry")
+	testing.expect_value(t, again.pr.number, i64(142))
+
+	// Merged lands both tasks (via pr); landed never goes back.
+	merged, merr := f.dr.update_pr(f.dr.ctx, "alice", change.pr.pr_id, {state="merged", merge_sha=DR_HEAD_B}, 70)
+	testing.expect(t, merr.code == .None, merr.message)
+	testing.expect_value(t, merged.pr.state, "merged")
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.shown_state, "landed")
+	testing.expect_value(t, row.landed_via, "pr")
+	testing.expect_value(t, row.landed_sha, DR_HEAD_B)
+	_, _ = f.dr.update_pr(f.dr.ctx, "alice", change.pr.pr_id, {state="open"}, 80)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, row.state, "landed")
+}
+
+@(test)
+test_dr_pr_tasks_link_unlink_and_owner_scope :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	_ = dr_two_pushed_tasks(t, &f)
+	change, err := f.dr.add_pr(f.dr.ctx, "alice", {chain_id="chain_a", url="https://github.com/acme/app/pull/7"}, nil, 50)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, len(change.pr.tasks), 0)
+
+	linked, lerr := f.dr.link_pr_task(f.dr.ctx, "alice", change.pr.pr_id, "task_1", 51)
+	testing.expect(t, lerr.code == .None, lerr.message)
+	testing.expect_value(t, len(linked.pr.tasks), 1)
+	testing.expect_value(t, linked.pr.tasks[0].how, "hand")
+
+	// A task of another chain, another owner's PR or chain: refused.
+	_, other := f.dr.link_pr_task(f.dr.ctx, "alice", change.pr.pr_id, "task_z", 52)
+	testing.expect_value(t, other.code, domain.Error_Code.Not_Found)
+	_, someone_else := f.dr.link_pr_task(f.dr.ctx, "bob", change.pr.pr_id, "task_z", 52)
+	testing.expect_value(t, someone_else.code, domain.Error_Code.Not_Found)
+	_, chain_err := f.dr.add_pr(f.dr.ctx, "bob", {chain_id="chain_a", url="https://x.test/pull/1"}, nil, 52)
+	testing.expect_value(t, chain_err.code, domain.Error_Code.Not_Found)
+
+	unlinked, uerr := f.dr.unlink_pr_task(f.dr.ctx, "alice", change.pr.pr_id, "task_1")
+	testing.expect(t, uerr.code == .None, uerr.message)
+	testing.expect_value(t, len(unlinked.pr.tasks), 0)
+	testing.expect_value(t, len(unlinked.tasks), 1) // task_1 changed
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.shown_state, "pushed")
+
+	prs, perr := f.dr.list_prs(f.dr.ctx, "alice", "chain_a")
+	testing.expect(t, perr.code == .None, perr.message)
+	testing.expect_value(t, len(prs), 1)
+	removed, rerr := f.dr.remove_pr(f.dr.ctx, "alice", change.pr.pr_id)
+	testing.expect(t, rerr.code == .None, rerr.message)
+	testing.expect_value(t, removed.pr.pr_id, change.pr.pr_id)
+	prs, _ = f.dr.list_prs(f.dr.ctx, "alice", "chain_a")
+	testing.expect_value(t, len(prs), 0)
+}
+
+@(test)
+test_dr_repo_update_unlink_and_remove :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	repo, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="app", vcs="git", remote_url_norm="https://github.com/acme/app", created_at=1}, "proj_c")
+	other, _ := f.dr.create_repo(f.dr.ctx, {owner_user_id="alice", name="other", vcs="git", remote_url_norm="https://github.com/acme/other", created_at=1}, "")
+
+	saved, err := f.dr.update_repo(f.dr.ctx, "alice", repo.repo_id, {name="app2", default_branch="trunk"}, 5)
+	testing.expect(t, err.code == .None, err.message)
+	testing.expect_value(t, saved.name, "app2")
+	testing.expect_value(t, saved.default_branch, "trunk")
+	testing.expect_value(t, saved.remote_url_norm, "https://github.com/acme/app")
+	_, taken := f.dr.update_repo(f.dr.ctx, "alice", repo.repo_id, {url_norm="https://github.com/acme/other"}, 6)
+	testing.expect_value(t, taken.code, domain.Error_Code.Conflict)
+	_, someone_else := f.dr.update_repo(f.dr.ctx, "bob", repo.repo_id, {name="x"}, 6)
+	testing.expect_value(t, someone_else.code, domain.Error_Code.Not_Found)
+
+	testing.expect_value(t, f.dr.unlink_project(f.dr.ctx, "alice", repo.repo_id, "proj_c").code, domain.Error_Code.None)
+	testing.expect_value(t, f.dr.unlink_project(f.dr.ctx, "alice", repo.repo_id, "proj_c").code, domain.Error_Code.Not_Found)
+
+	// A repo a task uses cannot be deleted.
+	_, _ = f.dr.set_task_repo(f.dr.ctx, "alice", "task_1", repo.repo_id, "")
+	testing.expect_value(t, f.dr.remove_repo(f.dr.ctx, "alice", repo.repo_id).code, domain.Error_Code.Conflict)
+	testing.expect_value(t, f.dr.remove_repo(f.dr.ctx, "alice", other.repo_id).code, domain.Error_Code.None)
+	testing.expect_value(t, dr_scalar(&f, "SELECT count(*) FROM repos WHERE name='other'"), i64(0))
+}

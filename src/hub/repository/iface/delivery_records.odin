@@ -27,4 +27,16 @@ Delivery_Records_Repository :: struct {
 	list_machine_repos:  proc(ctx: rawptr, owner, repo_id: string) -> ([]domain.Machine_Repo, domain.Domain_Error),
 	// The machine reported it holds no clone of the repo any more.
 	forget_machine_repo: proc(ctx: rawptr, owner, bridge_id, repo_id: string) -> domain.Domain_Error,
+	// Pull requests in a chain. Every write returns the PR and the tasks whose
+	// delivery view changed; a PR marked merged lands its tasks (via pr).
+	add_pr:         proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
+	list_prs:       proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Chain_PR, domain.Domain_Error),
+	update_pr:      proc(ctx: rawptr, owner, pr_id: string, u: domain.Chain_PR_Update, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
+	remove_pr:      proc(ctx: rawptr, owner, pr_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error),
+	link_pr_task:   proc(ctx: rawptr, owner, pr_id, task_id: string, at: i64) -> (domain.Chain_PR_Change, domain.Domain_Error),
+	unlink_pr_task: proc(ctx: rawptr, owner, pr_id, task_id: string) -> (domain.Chain_PR_Change, domain.Domain_Error),
+	// Repo edits.
+	update_repo:    proc(ctx: rawptr, owner, repo_id: string, u: domain.Repo_Update, at: i64) -> (domain.Repo, domain.Domain_Error),
+	unlink_project: proc(ctx: rawptr, owner, repo_id, project_id: string) -> domain.Domain_Error,
+	remove_repo:    proc(ctx: rawptr, owner, repo_id: string) -> domain.Domain_Error,
 }
