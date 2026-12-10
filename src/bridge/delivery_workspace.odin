@@ -203,7 +203,7 @@ delivery_fill_pack :: proc(g: WD_Git, home, pack_json: string) -> string {
 }
 
 delivery_fill_pack_json :: proc(pack_json: string) -> string {
-	return delivery_fill_pack(WD_Git{run = wd_git_process}, delivery_home(), pack_json)
+	return delivery_fill_pack(delivery_git(), delivery_home(), pack_json)
 }
 
 // delivery_fill_pack_object sets the repo placement's directory_path (the
@@ -295,7 +295,7 @@ delivery_has_origin :: proc(g: WD_Git, clone: string) -> bool {
 delivery_fetch_dest :: proc(g: WD_Git, clone, dest: string) -> (tip: string, origin: bool, detail: string) {
 	if !delivery_has_origin(g, clone) do return "", false, ""
 	refspec := strings.concatenate({"+refs/heads/", dest, ":refs/remotes/origin/", dest}, context.temp_allocator)
-	out, code := wd_git_call(g, clone, {"fetch", "--quiet", "origin", refspec}, DELIVERY_NETWORK_TIMEOUT)
+	out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "origin", refspec}, DELIVERY_NETWORK_TIMEOUT)
 	tip = delivery_rev(g, clone, strings.concatenate({"refs/remotes/origin/", dest}, context.temp_allocator))
 	if code != 0 && tip == "" do return "", true, strings.concatenate({"could not fetch ", dest, " from origin: ", strings.trim_space(out)}, context.temp_allocator)
 	return tip, true, ""
@@ -342,7 +342,7 @@ delivery_ensure_worktree :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Sp
 			return "", false, fmt.tprintf("repo %s has no remote and is not linked on this machine: run ham-ctl repo link %s <folder>", spec.name, spec.repo_id)
 		}
 		_ = bridge_make_directory_all(delivery_parent(clone))
-		out, code := wd_git_call(g, delivery_parent(clone), {"clone", "--bare", "--quiet", "--", spec.clone_url, filepath.base(clone)}, DELIVERY_CLONE_TIMEOUT)
+		out, code := wd_git_call_errors(g, delivery_parent(clone), {"clone", "--bare", "--quiet", "--", spec.clone_url, filepath.base(clone)}, DELIVERY_CLONE_TIMEOUT)
 		if code != 0 {
 			_ = os.remove_all(clone)
 			return "", false, strings.concatenate({"could not clone ", spec.clone_url, ": ", strings.trim_space(out)}, context.temp_allocator)
@@ -393,7 +393,7 @@ delivery_report_worktree :: proc(report: domain.Delivery_Worktree_Report) -> boo
 Delivery_Report_Proc :: #type proc(report: domain.Delivery_Worktree_Report) -> bool
 
 delivery_ensure_from_placement :: proc(place, task: string, report: Delivery_Report_Proc = delivery_report_worktree) -> bool {
-	return delivery_ensure_with(WD_Git{run = wd_git_process}, place, task, report)
+	return delivery_ensure_with(delivery_git(), place, task, report)
 }
 
 delivery_ensure_with :: proc(g: WD_Git, place, task: string, report: Delivery_Report_Proc) -> bool {
@@ -485,7 +485,7 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		if target == "" { r.detail = strings.concatenate({"destination branch ", dest, " not found"}, context.temp_allocator); return r }
 		temp := fmt.tprintf("%s/tmp/merge-%s-%d", home, task, time.to_unix_nanoseconds(time.now()))
 		_ = bridge_make_directory_all(delivery_parent(temp))
-		if out, code := wd_git_call(g, clone, {"worktree", "add", "--quiet", "--detach", temp, target}); code != 0 {
+		if out, code := wd_git_call_errors(g, clone, {"worktree", "add", "--quiet", "--detach", temp, target}); code != 0 {
 			r.detail = strings.concatenate({"could not create a merge worktree: ", strings.trim_space(out)}, context.temp_allocator)
 			return r
 		}
@@ -506,7 +506,7 @@ delivery_merge :: proc(g: WD_Git, home: string, spec: Delivery_Repo_Spec, task, 
 		}
 		if merged == "" { r.detail = "merge produced no commit"; return r }
 		if has_origin {
-			out, code := wd_git_call(g, clone, {"push", "--quiet", "origin", strings.concatenate({merged, ":refs/heads/", dest}, context.temp_allocator)}, DELIVERY_NETWORK_TIMEOUT)
+			out, code := wd_git_call_errors(g, clone, {"push", "--quiet", "origin", strings.concatenate({merged, ":refs/heads/", dest}, context.temp_allocator)}, DELIVERY_NETWORK_TIMEOUT)
 			if code != 0 {
 				if attempt == 0 do continue // origin moved: fetch and merge once more
 				r.detail = strings.concatenate({"push to origin failed: ", strings.trim_space(out)}, context.temp_allocator)
@@ -552,7 +552,7 @@ delivery_handle_merge :: proc(text: string) -> (Bridge_Taskv2_Merge_Result, bool
 	if !delivery_id_ok(spec.repo_id) || !delivery_id_ok(task) || spec.branch == "" {
 		return {detail = "invalid repo merge command"}, true
 	}
-	g := WD_Git{run = wd_git_process}
+	g := delivery_git()
 	home := delivery_home()
 	clone, exists := delivery_resolve_clone(g, home, spec, "")
 	if !exists do return {detail = "the repo's clone is not on this machine"}, true
@@ -598,4 +598,10 @@ delivery_merge_command :: proc(conn: ^ws.Connection, command_id, text: string) -
 delivery_scratch_path :: proc(home, task_id: string) -> string {
 	if home == "" || !delivery_id_ok(task_id) do return ""
 	return strings.concatenate({home, "/scratch/", task_id}, context.temp_allocator)
+}
+
+// delivery_git is the production runner: Git's error text is kept for the
+// commands whose failures people read (wd_git_call_errors).
+delivery_git :: proc() -> WD_Git {
+	return WD_Git{run = wd_git_process, run_errors = wd_git_process_errors}
 }

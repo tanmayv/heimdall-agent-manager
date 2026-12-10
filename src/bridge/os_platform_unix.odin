@@ -376,6 +376,12 @@ bridge_os_default_data_dir :: proc() -> string {
 	return bridge_expand_home("~/.local/share/heimdall")
 }
 
+// bridge_os_is_writable is access(2) W_OK for the bridge's own user.
+bridge_os_is_writable :: proc(path: string) -> bool {
+	c_path := strings.clone_to_cstring(path, context.temp_allocator)
+	return posix.access(c_path, {.W_OK}) == .OK
+}
+
 // bridge_os_is_executable is access(2) X_OK.
 bridge_os_is_executable :: proc(path: string) -> bool {
 	c_path := strings.clone_to_cstring(path, context.temp_allocator)

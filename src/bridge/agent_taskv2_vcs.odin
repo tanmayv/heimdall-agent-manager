@@ -330,7 +330,7 @@ bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Lo
 				if recorded == "" do recorded = delivery_worktree_base(WD_Git{run=wd_git_process},repo)
 				evidence := bridge_taskv2_submitted_commits(WD_Git{run=wd_git_exact_process},repo,recorded,head)
 				if body, err := json.marshal(evidence,allocator=context.temp_allocator); err == nil do submitted = string(body)
-				pushed = bridge_taskv2_head_pushed(WD_Git{run=wd_git_process},repo,head)
+				pushed = bridge_taskv2_head_pushed(delivery_git(),repo,head)
 			}
 		}
 		obj := bridge_taskv2_vcs_object_json(head, dirty, files, checkpoint_path, branch, clone_path, submitted, pushed)

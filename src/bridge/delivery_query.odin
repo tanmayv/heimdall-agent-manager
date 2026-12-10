@@ -385,7 +385,7 @@ delivery_probe_branches :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (
 	prefix := "refs/heads"
 	if delivery_has_origin(g, clone) {
 		prefix = "refs/remotes/origin"
-		out, code := wd_git_call(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_PROBE_TIMEOUT)
+		out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_PROBE_TIMEOUT)
 		if code != 0 do result.note = strings.concatenate({"showing the last fetched branches; fetch failed: ", strings.trim_space(out)}, context.temp_allocator)
 		if d := delivery_default_dest(g, clone); d != "" && result.default_branch == "" do result.default_branch = d
 	}
@@ -473,7 +473,7 @@ delivery_probe_refresh :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (s
 	if !exists do return "", "the repo is not cloned on this machine yet"
 	r.clone_path, r.clone_kind = clone, delivery_clone_kind(home, q.repo_id, clone)
 	if delivery_has_origin(g, clone) {
-		out, code := wd_git_call(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_NETWORK_TIMEOUT)
+		out, code := wd_git_call_errors(g, clone, {"fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"}, DELIVERY_NETWORK_TIMEOUT)
 		if code != 0 do r.note = strings.concatenate({"could not reach origin, using the last fetch: ", strings.trim_space(out)}, context.temp_allocator)
 	}
 	r.dest_tip = delivery_dest_tip(g, clone, q.dest)
@@ -551,7 +551,7 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	}
 	reachable := false
 	if has_origin {
-		out, code := wd_git_call(g, clone, {"ls-remote", "--heads", "origin", q.dest if q.dest != "" else "HEAD"}, DELIVERY_PROBE_TIMEOUT)
+		out, code := wd_git_call_errors(g, clone, {"ls-remote", "--heads", "origin", q.dest if q.dest != "" else "HEAD"}, DELIVERY_PROBE_TIMEOUT)
 		reachable = code == 0
 		add(&checks, "remote reachable", reachable, "origin answered" if reachable else strings.trim_space(out),
 			"check the network and this machine's Git credentials for the remote")
@@ -590,14 +590,41 @@ delivery_probe_doctor :: proc(g: WD_Git, home: string, q: Delivery_Query) -> (st
 	if has_origin && reachable && q.dest != "" {
 		tip := delivery_dest_tip(g, clone, q.dest)
 		if tip != "" {
-			out, code := wd_git_call(g, clone, {"push", "--dry-run", "--porcelain", "origin", strings.concatenate({tip, ":refs/heads/", q.dest}, context.temp_allocator)}, DELIVERY_PROBE_TIMEOUT)
-			add(&checks, "push access", code == 0, fmt.tprintf("can push to %s", q.dest) if code == 0 else strings.trim_space(out),
-				"give this machine write access to the remote, or merge the task's branch yourself")
+			fix := "give this machine write access to the remote, or merge the task's branch yourself"
+			if local, is_local := delivery_local_origin(g, clone); is_local {
+				// A dry run writes nothing, so it cannot see a read-only folder:
+				// check the folders a push writes.
+				blocked := delivery_unwritable(local)
+				add(&checks, "push access", blocked == "", fmt.tprintf("can write to %s", local) if blocked == "" else fmt.tprintf("cannot write to %s", blocked), fix)
+			} else {
+				out, code := wd_git_call_errors(g, clone, {"push", "--dry-run", "--porcelain", "origin", strings.concatenate({tip, ":refs/heads/", q.dest}, context.temp_allocator)}, DELIVERY_PROBE_TIMEOUT)
+				add(&checks, "push access", code == 0, fmt.tprintf("can push to %s (dry run: branch protection is not checked)", q.dest) if code == 0 else strings.trim_space(out), fix)
+			}
 		}
 	}
 	ok := true
 	for c in checks do if !c.ok do ok = false
 	return delivery_json(Delivery_Doctor{checks = checks[:], ok = ok}), ""
+}
+
+// delivery_local_origin is the folder of an origin on this machine's disk.
+delivery_local_origin :: proc(g: WD_Git, clone: string) -> (string, bool) {
+	id := delivery_origin_identity(g, clone)
+	if !strings.has_prefix(id, "file://") do return "", false
+	return id[len("file://"):], true
+}
+
+// delivery_unwritable names the first folder a push into this repository
+// needs to write but cannot ("" when all are writable). A bare repo keeps
+// objects and refs at its top; a non-bare one under .git.
+delivery_unwritable :: proc(repo: string) -> string {
+	git_dir := repo
+	if os.is_dir(strings.concatenate({repo, "/.git"}, context.temp_allocator)) do git_dir = strings.concatenate({repo, "/.git"}, context.temp_allocator)
+	for sub in ([]string{"objects", "refs/heads", "refs"}) {
+		dir := strings.concatenate({git_dir, "/", sub}, context.temp_allocator)
+		if os.is_dir(dir) && !bridge_os_is_writable(dir) do return dir
+	}
+	return ""
 }
 
 // ---- dispatch ------------------------------------------------------------------
@@ -633,7 +660,7 @@ bridge_delivery_query_handle :: proc(conn: ^ws.Connection, type, text: string) -
 		_ = bridge_hub_send(conn, cached)
 		return true
 	}
-	data, err := delivery_query_run(WD_Git{run = wd_git_process}, delivery_home(), type, q)
+	data, err := delivery_query_run(delivery_git(), delivery_home(), type, q)
 	out := delivery_query_reply(command_id, strings.concatenate({type, "_result"}, context.temp_allocator), data, err)
 	bridge_runtime_cache_command(command_id, out)
 	_ = bridge_hub_send(conn, out)

@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import jsonx "odin_test:lib/jsonx"
@@ -34,7 +35,19 @@ dw_run :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: stri
 	return run.output, run.exit_code if run.end == .Exited else -1
 }
 
-dw_g :: proc(d: ^DW) -> WD_Git { return {run = dw_run, user = d} }
+dw_g :: proc(d: ^DW) -> WD_Git { return {run = dw_run, run_errors = dw_run_errors, user = d} }
+
+// dw_run_errors joins stderr like wd_git_process_errors.
+dw_run_errors :: proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	d := (^DW)(user)
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, "/bin/sh", "-c", `exec 2>&1; exec "$@"`, "sh", d.git)
+	append(&args, ..argv[1:])
+	env := bridge_app_env({fmt.tprintf("HOME=%s", d.root), "GIT_CONFIG_NOSYSTEM=1", fmt.tprintf("GIT_CONFIG_GLOBAL=%s", d.gitconfig),
+		"GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file", "LC_ALL=C"})
+	run := bridge_app_exec(args[:], {cwd = d.root, env = env, timeout = timeout, output_limit = BRIDGE_PROCESS_OUTPUT_LIMIT})
+	return run.output, run.exit_code if run.end == .Exited else -1
+}
 
 dw_cmd :: proc(d: ^DW, path: string, args: ..string) -> string {
 	out, code := wd_git_call(dw_g(d), path, args)
@@ -353,4 +366,56 @@ test_delivery_repo_urls_accept_local_and_keep_paths_exact :: proc(t: ^testing.T)
 	// longer doubles its slash.
 	testing.expect_value(t, wd_normalize_remote("/srv/git/origin"), "")
 	testing.expect_value(t, wd_normalize_remote("localhost:/srv/git/origin.git"), "ssh://localhost/srv/git/origin")
+}
+
+// #19: a failed push says why (Git writes its errors to stderr, which the
+// process starter discards unless the runner joins it).
+@(test)
+test_delivery_git_errors_keep_the_reason :: proc(t: ^testing.T) {
+	missing := "/nonexistent-heimdall-dir"
+	quiet, qcode := wd_git_call(delivery_git(), missing, {"status"})
+	loud, lcode := wd_git_call_errors(delivery_git(), missing, {"status"})
+	testing.expect(t, qcode != 0 && lcode != 0)
+	testing.expect_value(t, strings.trim_space(quiet), "")
+	testing.expect(t, strings.contains(loud, "cannot change to"), loud)
+	// A runner without run_errors behaves like wd_git_call.
+	_, plain := wd_git_call_errors(WD_Git{run = wd_git_process}, missing, {"status"})
+	testing.expect(t, plain != 0)
+}
+
+@(test)
+test_delivery_merge_push_failure_names_the_git_error :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	spec.clone_url = d.origin
+	spec.remote_url = libvcs.normalize_repo_url(d.origin)
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	_, made, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, made, detail) do return
+	_ = dw_task_commit(&d, workdir, "x.txt", "x\n")
+	// The origin disappears: the merge cannot fetch or push, and says so.
+	testing.expect(t, os.rename(d.origin, strings.concatenate({d.origin, ".gone"}, context.temp_allocator)) == nil)
+	r := delivery_merge(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	testing.expect(t, !r.ok)
+	testing.expect(t, strings.contains(r.detail, "does not appear to be a git repository") || strings.contains(r.detail, "not a git repository"), r.detail)
+}
+
+// #20: a read-only origin on disk fails the push-access check (a dry run
+// cannot see it). Root writes everywhere, so this runs as a normal user only.
+@(test)
+test_delivery_doctor_sees_a_read_only_origin :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	testing.expect_value(t, delivery_unwritable(d.origin), "")
+	when ODIN_OS != .Windows {
+		if posix.geteuid() == 0 do return
+		objects := strings.concatenate({d.origin, "/objects"}, context.temp_allocator)
+		testing.expect(t, os.chmod(objects, {.Read_User, .Execute_User, .Read_Group, .Execute_Group}) == nil)
+		defer _ = os.chmod(objects, {.Read_User, .Write_User, .Execute_User})
+		testing.expect(t, strings.has_suffix(delivery_unwritable(d.origin), "/objects"), delivery_unwritable(d.origin))
+	}
 }

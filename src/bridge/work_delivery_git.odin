@@ -10,6 +10,9 @@ import domain "odin_test:hub/domain"
 WD_Git_Run :: #type proc(user: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int)
 WD_Git :: struct {
 	run, run_exact: WD_Git_Run,
+	// Optional: like run, with stderr joined to the output, for commands whose
+	// error text is shown to people (push, fetch, clone). See wd_git_call_errors.
+	run_errors: WD_Git_Run,
 	user: rawptr,
 	degraded, single_merge: bool,
 	call_count: ^int,
@@ -25,11 +28,19 @@ wd_git_exact_process :: proc(_: rawptr, argv: []string, timeout: time.Duration, 
 	return wd_git_process_run(argv,timeout,input,exact=true)
 }
 
-wd_git_process_run :: proc(argv: []string, timeout: time.Duration, input: string, exact := false) -> (string, int) {
+// wd_git_process_errors runs Git with stderr joined to stdout, so a failed
+// push or fetch says why. The process starter discards stderr; a fixed shell
+// line re-joins it and Git's argv stays positional.
+wd_git_process_errors :: proc(_: rawptr, argv: []string, timeout: time.Duration, input: string) -> (string, int) {
+	return wd_git_process_run(argv,timeout,input,join_stderr=true)
+}
+
+wd_git_process_run :: proc(argv: []string, timeout: time.Duration, input: string, exact := false, join_stderr := false) -> (string, int) {
 	git := bridge_runtime_find_on_path("git")
 	defer delete(git)
 	if git=="" do return "",-1
 	args := make([dynamic]string,context.temp_allocator)
+	if join_stderr do append(&args,"/bin/sh","-c",`exec 2>&1; exec "$@"`,"sh")
 	append(&args,git)
 	for setting in ([]string{
 		"core.hooksPath=/dev/null", "core.fsmonitor=false", "protocol.ext.allow=never",
@@ -93,6 +104,15 @@ wd_git_call :: proc(g: WD_Git, path: string, args: []string, timeout := 15*time.
 	append(&argv,..args)
 	if g.call_count!=nil do g.call_count^+=1
 	return g.run(g.user,argv[:],timeout,input)
+}
+
+// wd_git_call_errors is wd_git_call with Git's error text in the output when
+// the runner supports it (g.run_errors); otherwise the same as wd_git_call.
+wd_git_call_errors :: proc(g: WD_Git, path: string, args: []string, timeout := 15*time.Second, input := "") -> (string, int) {
+	if g.run_errors==nil do return wd_git_call(g,path,args,timeout,input)
+	gg := g
+	gg.run = g.run_errors
+	return wd_git_call(gg,path,args,timeout,input)
 }
 
 wd_split :: proc(input: ^string, delimiter: string) -> string {

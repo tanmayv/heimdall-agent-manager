@@ -242,7 +242,7 @@ run_merge :: proc(svc: ^Service, m: Merge_Effect) {
     if !found || initial.state != .Done || initial.attempt_no != m.attempt_no || !workflow_merge_allowed(svc, initial) do return
 	initial_events, initial_err := iface.taskchain_list_events_by_task(svc.repo, initial.task_id, initial.owner_user_id)
 	if initial_err.code != .None || merge_completion_event_id(initial_events) != m.completion_event_id do return
-	command_id := fmt.tprintf("cmd_merge_%s_%d_%d", initial.task_id, initial.attempt_no, m.completion_event_id)
+	command_id := merge_command_id(string(initial.task_id), initial.attempt_no, m.completion_event_id, merge_failures_since(initial_events, m.completion_event_id))
 	reply, ok, err := project.bridge_command_send_runtime_wait(svc.bridge_command_sink, project.Runtime_Command{
 		bridge_id  = m.bridge_id,
 		command_id = command_id,
@@ -559,6 +559,25 @@ workflow_merge_allowed :: proc(svc: ^Service, task: domain.Task) -> bool {
 }
 
 // Identifies the completed result, independently of later comments or audit records.
+// merge_command_id names one try of a task attempt's merge-back. Bridges keep
+// each settled reply under this id (a duplicate frame replays it, never
+// merges twice), so a try that failed must not be retried under the same
+// id: every recorded failure gives the next try a new id. Merged and
+// conflicted tries record no failure, so their id (and receipt) stays final.
+// The first try keeps the original form. Pure.
+merge_command_id :: proc(task_id: string, attempt_no: int, completion_event_id: i64, failures: int) -> string {
+	if failures <= 0 do return fmt.tprintf("cmd_merge_%s_%d_%d", task_id, attempt_no, completion_event_id)
+	return fmt.tprintf("cmd_merge_%s_%d_%d_r%d", task_id, attempt_no, completion_event_id, failures)
+}
+
+// merge_failures_since counts the failed merge tries after the completion
+// event. Pure.
+merge_failures_since :: proc(evs: []domain.Task_Event, completion_event_id: i64) -> int {
+	n := 0
+	for e in evs do if e.event_id > completion_event_id && e.kind == EV_MERGE_FAILED do n += 1
+	return n
+}
+
 merge_completion_event_id :: proc(evs: []domain.Task_Event) -> i64 {
 	for i := len(evs)-1; i >= 0; i -= 1 {
 		if evs[i].kind == EV_APPROVED || evs[i].kind == EV_SUBMITTED do return evs[i].event_id
