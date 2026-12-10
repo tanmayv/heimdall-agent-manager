@@ -501,3 +501,12 @@ bridge_browser_profile_matches_in_agent_and_shell_children :: proc(t: ^testing.T
 		testing.expect_value(t, string(stdout), expected)
 	}
 }
+
+// #5: a repo task's pack carries placement.repo.name; it is not the provider.
+@(test)
+launch_descriptor_ignores_a_nested_repo_name :: proc(t: ^testing.T) {
+	cmd := `{"type":"launch_agent","payload":{"agent_instance_id":"inst_r","agent_id":"agt_r","role":"worker","provider":"claude","pack":{"task_id":"task_r","placement":{"repo":{"repo_id":"repo_1","name":"test-app-git"}}}}}`
+	d := bridge_bootstrap_descriptor_from_launch(cmd)
+	testing.expect(t, d.provider != "test-app-git", d.provider)
+	testing.expect_value(t, d.agent_id, "agt_r")
+}

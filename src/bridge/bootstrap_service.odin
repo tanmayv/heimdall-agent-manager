@@ -10,6 +10,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import httpc "odin_test:lib/httpc"
+import jsonx "odin_test:lib/jsonx"
 import agent_runtime "odin_test:lib/agent_runtime"
 
 // Bridge_Bootstrap_Result carries the staged outcome of a conditional bootstrap
@@ -364,7 +365,9 @@ bridge_bootstrap_descriptor_from_launch :: proc(command_json: string) -> Bridge_
 		project_id               = bridge_provider_json_extract_string(payload, "project_id", ""),
 		project_path             = bridge_provider_json_extract_string(payload, "project_path", ""),
 		conversation_id          = bridge_provider_json_extract_string(payload, "conversation_id", ""),
-		provider                 = bridge_provider_json_extract_string(payload, "name", ""),
+		// Top level only: a nested "name" (a repo task's placement.repo.name in
+		// the pack) is not the provider.
+		provider                 = jsonx.extract_string(payload, "name", "", true, context.allocator),
 		pack_json                = pack_obj,
 	}
 	if strings.trim_space(d.role) == "" do d.role = "worker"

@@ -419,3 +419,35 @@ test_delivery_doctor_sees_a_read_only_origin :: proc(t: ^testing.T) {
 		testing.expect(t, strings.has_suffix(delivery_unwritable(d.origin), "/objects"), delivery_unwritable(d.origin))
 	}
 }
+
+// #16 and re-created worktrees: a task's own work starts where its head
+// leaves the destination, not where its branch began.
+@(test)
+test_delivery_worktree_base_follows_the_destination :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	spec := dw_spec()
+	clone := delivery_managed_clone_path(d.home, spec.repo_id)
+	workdir := delivery_worktree_path(d.home, spec, "task_1")
+	start, made, detail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, made, detail) do return
+	testing.expect_value(t, delivery_worktree_base(dw_g(&d), workdir), start)
+	_ = dw_task_commit(&d, workdir, "mine.txt", "mine\n")
+	// Someone else lands on main; the task merges main in (as after a conflict).
+	_ = dw_cmd(&d, d.seed, "fetch", "origin")
+	dw_write(&d, d.seed, "theirs.txt", "theirs\n")
+	_ = dw_cmd(&d, d.seed, "add", "theirs.txt")
+	_ = dw_cmd(&d, d.seed, "commit", "-m", "theirs")
+	_ = dw_cmd(&d, d.seed, "push", "origin", "HEAD:main")
+	_ = dw_cmd(&d, workdir, "fetch", "origin", "+refs/heads/main:refs/remotes/origin/main")
+	_ = dw_cmd(&d, workdir, "merge", "--no-edit", "origin/main")
+	main_tip := dw_cmd(&d, workdir, "rev-parse", "origin/main")
+	testing.expect_value(t, delivery_worktree_base(dw_g(&d), workdir), main_tip)
+	testing.expect_value(t, dw_cmd(&d, workdir, "rev-list", "--count", strings.concatenate({main_tip, "..HEAD"}, context.temp_allocator)), "2") // mine + the merge
+	// The worktree is deleted and made again on the existing branch.
+	_ = os.remove_all(workdir)
+	_, again, adetail := delivery_ensure_worktree(dw_g(&d), d.home, spec, "task_1", clone, workdir)
+	if !testing.expect(t, again, adetail) do return
+	testing.expect_value(t, delivery_worktree_base(dw_g(&d), workdir), main_tip)
+}

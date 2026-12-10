@@ -25,4 +25,6 @@ Delivery_Records_Repository :: struct {
 	// A machine reported holding a clone of the repo (information only).
 	record_machine_repo: proc(ctx: rawptr, owner, bridge_id, repo_id, path, kind: string, at: i64) -> domain.Domain_Error,
 	list_machine_repos:  proc(ctx: rawptr, owner, repo_id: string) -> ([]domain.Machine_Repo, domain.Domain_Error),
+	// The machine reported it holds no clone of the repo any more.
+	forget_machine_repo: proc(ctx: rawptr, owner, bridge_id, repo_id: string) -> domain.Domain_Error,
 }

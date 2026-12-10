@@ -164,6 +164,9 @@ export function DestinationField({ taskId, enabled, value, onChange }: {
         aria-label="Destination branch" data-debug-id="ticket-delivery-dest-input" />
       {enabled && branches.isFetching ? <Text role="caption" tone="muted">Loading branches…</Text> : null}
       {enabled && branches.isError ? <Text role="caption" tone="muted">Branches unavailable: {errorText(branches.error)}</Text> : null}
+      {enabled && value && names.length && !names.includes(value)
+        ? <Text role="caption" tone="warning" data-debug-id="ticket-delivery-dest-missing">origin has no branch {value} yet: the first merge will create it.</Text>
+        : null}
       {typing && names.length ? <Button size="sm" variant="ghost" data-debug-id="ticket-delivery-dest-pick" onClick={() => { setTyping(false); onChange(''); }}>Pick from branches</Button> : null}
     </div>;
   }

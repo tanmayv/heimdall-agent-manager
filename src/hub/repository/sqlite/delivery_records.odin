@@ -11,7 +11,8 @@ new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_R
 	return {ctx=conn, create_repo=dr_create_repo, list_repos=dr_list_repos, link_project=dr_link_project,
 		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
 		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge,
-		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos}
+		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos,
+		forget_machine_repo=dr_forget_machine_repo}
 }
 
 @(private="file")
@@ -337,7 +338,7 @@ dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string,
   landed_sha=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_sha ELSE ? END,
   landed_via=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_via ELSE 'merge' END,
   landed_at=CASE WHEN state='no_changes' AND base_sha<>'' AND head_sha=base_sha THEN landed_at ELSE ? END,
-  worktree=CASE WHEN worktree='ready' THEN 'none' ELSE worktree END, source='merge', observed_at=?, note=?, updated_at=?
+  worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='merge', observed_at=?, note=?, updated_at=?
 WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
 		return err
 	case "conflict", "failed":
@@ -443,4 +444,12 @@ WHERE owner_user_id=? AND (?='' OR repo_id=?) ORDER BY seen_at DESC, bridge_id`,
 			kind=wd_column(stmt,3), seen_at=sqlite3_column_int64(stmt,4)})
 	}
 	return out[:], {}
+}
+
+dr_forget_machine_repo :: proc(ctx: rawptr, owner, bridge_id, repo_id: string) -> domain.Domain_Error {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter(.Write)
+	defer tx_repository_leave(guard)
+	_, err := wd_exec(conn, "DELETE FROM machine_repos WHERE owner_user_id=? AND bridge_id=? AND repo_id=?", owner, bridge_id, repo_id)
+	return err
 }
