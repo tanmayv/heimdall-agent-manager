@@ -331,6 +331,13 @@ dr_record_merge :: proc(ctx: rawptr, owner, task_id, outcome, sha, note: string,
 	conn := (^Conn)(ctx)
 	switch outcome {
 	case "merged":
+		// A merge that names no commit (the bridge found no task branch to
+		// merge) proves nothing landed: keep the row's state and say why.
+		if sha == "" {
+			_, err := wd_exec(conn, `UPDATE task_delivery SET source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`,
+				at, note if note != "" else "merge reported no commit: nothing was merged", at, task_id, owner)
+			return err
+		}
 		// A task submitted with no commits (head == base) merges as a no-op:
 		// it stays no_changes rather than claiming it landed something.
 		_, err := wd_exec(conn, `UPDATE task_delivery SET
