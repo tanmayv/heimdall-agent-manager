@@ -157,7 +157,7 @@ dr_add_pr :: proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []s
 	}
 	state := pr.state if pr.state != "" else "open"
 	upsert :: `INSERT INTO chain_prs(pr_id, owner_user_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at)
-VALUES('pr_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)
+VALUES('pr_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ?='forge' THEN 'forge' ELSE 'manual' END, ?, ?)
 ON CONFLICT(owner_user_id, chain_id, url) DO UPDATE SET
   repo_id=CASE WHEN excluded.repo_id<>'' THEN excluded.repo_id ELSE chain_prs.repo_id END,
   number=CASE WHEN excluded.number>0 THEN excluded.number ELSE chain_prs.number END,
@@ -169,7 +169,7 @@ ON CONFLICT(owner_user_id, chain_id, url) DO UPDATE SET
   updated_at=excluded.updated_at
 RETURNING pr_id`
 	stmt, err := wd_prepare(conn, upsert, []WD_Arg{owner, pr.chain_id, pr.repo_id, pr.number, pr.url, pr.title, pr.head_branch,
-		pr.base_branch, state, pr.merge_sha, at, at, pr.state})
+		pr.base_branch, state, pr.merge_sha, pr.source, at, at, pr.state})
 	if err.code != .None do return {}, err
 	pr_id := ""
 	rc := sqlite3_step(stmt)
@@ -211,6 +211,25 @@ WHERE pr_id=? AND owner_user_id=?`, pr_id, owner); ferr.code != .None {
 	if gerr.code != .None do return {}, gerr
 	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
 	return {pr=saved, tasks=dp_task_ids(saved)}, {}
+}
+
+dr_pr_chains :: proc(ctx: rawptr, owner, url, repo_id, head_branch: string) -> ([]string, domain.Domain_Error) {
+	conn := (^Conn)(ctx)
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	stmt, err := wd_prepare(conn, `SELECT chain_id FROM chain_prs WHERE owner_user_id=?1 AND url=?2
+UNION SELECT d.chain_id FROM task_delivery d WHERE d.owner_user_id=?1 AND ?3<>'' AND ?4<>'' AND d.repo_id=?3 AND d.branch=?4
+LIMIT 50`, []WD_Arg{owner, url, repo_id, head_branch})
+	if err.code != .None do return nil, err
+	defer sqlite3_finalize(stmt)
+	out := make([dynamic]string, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE do break
+		if rc != SQLITE_ROW do return nil, wd_error("could not find the PR's chains")
+		append(&out, wd_column(stmt, 0))
+	}
+	return out[:], {}
 }
 
 dr_list_prs :: proc(ctx: rawptr, owner, chain_id: string) -> ([]domain.Chain_PR, domain.Domain_Error) {

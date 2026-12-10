@@ -16,6 +16,7 @@ Repositories :: struct {
 	taskchains: Taskchain_Repository,
 	chain_lists: Chain_Lists_Repository,
 	delivery_records: Delivery_Records_Repository,
+	forge: Forge_Repository,
 	search: Search_Repository,
 	actions: Action_Repository,
 	push_subscriptions: Push_Repository,

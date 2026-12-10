@@ -75,6 +75,9 @@ Hub_Config :: struct {
 	paddle_api_key: string,
 	paddle_client_token: string,
 	paddle_webhook_secret: string,
+	// GitHub App for delivery (contracts/forge_wire.odin); unset = no GitHub connection.
+	github_app_slug, github_client_id, github_client_secret, github_webhook_secret: string,
+	github_web_url, github_api_url: string,
 	paddle_hobbyist_price_id: string,
 	paddle_past_due_grace_seconds: int,
 	runtime_max_live_bridges: int,

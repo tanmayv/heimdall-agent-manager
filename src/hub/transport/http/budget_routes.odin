@@ -64,6 +64,7 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	{"POST", "/api/v1/auth/logout", .Public, "session ring: may sign out several accounts, no single owner"},
 	{"POST", "/api/v1/device/bridge-refresh", .Public, "the refresh credential names no owner before rotation, and refusing after rotation would strand the bridge's new token"},
 	{"POST", "/api/v1/billing/paddle/webhook", .Public, ""},
+	{"POST", "/api/v1/forge/github/webhook", .Public, ""},
 	{"*", "/api/v1/channels/whatsapp/webhook", .Public, ""},
 	{"*", "/api/v1/hooks/**", .Public, ""},
 	{"GET", "/api/v1/push/vapid-public-key", .Public, ""},

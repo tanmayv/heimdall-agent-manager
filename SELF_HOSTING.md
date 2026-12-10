@@ -221,6 +221,45 @@ For catalog configuration, the entitlement/override table, SQL examples,
 30-second cache behavior, and a manual preview checklist, see
 [Account billing and plan limits](docs/account-billing.md).
 
+### 1.4b GitHub connection (optional)
+
+With a GitHub App set up, users connect GitHub in **Settings > Integrations**.
+Pull requests from task branches (`heimdall/<task>`) then join their chain, and a
+merged pull request lands its tasks, squash merges included. GitHub tells the hub
+through the app's webhook; nothing polls GitHub. The hub must be reachable from
+GitHub at its public address.
+
+Register one GitHub App per hub (GitHub: **Settings > Developer settings > GitHub
+Apps > New GitHub App**; for an organization, its **Settings > Developer settings**):
+
+| Field | Value |
+|---|---|
+| Callback URL | `https://<hub>/api/v1/forge/github/callback` |
+| Request user authorization (OAuth) during installation | on |
+| Setup URL | leave empty (the callback above is used) |
+| Webhook URL | `https://<hub>/api/v1/forge/github/webhook` |
+| Webhook secret | a long random string (also `HEIMDALL_GITHUB_WEBHOOK_SECRET`) |
+| Repository permissions | **Pull requests: Read-only**, **Metadata: Read-only** (nothing else) |
+| Subscribe to events | **Pull request** |
+| Where can it be installed | Any account (or only yours, for a private hub) |
+
+Then generate a client secret and set, on the hub:
+
+```bash
+export HEIMDALL_GITHUB_APP_SLUG=your-app-slug      # from the app's public URL, github.com/apps/<slug>
+export HEIMDALL_GITHUB_CLIENT_ID=Iv1.xxxxxxxx
+export HEIMDALL_GITHUB_CLIENT_SECRET=...           # server-side only, never printed
+export HEIMDALL_GITHUB_WEBHOOK_SECRET=...
+# GitHub Enterprise Server only:
+# export HEIMDALL_GITHUB_WEB_URL=https://github.example.com
+# export HEIMDALL_GITHUB_API_URL=https://github.example.com/api/v3
+```
+
+`HEIMDALL_PUBLIC_APP_ORIGIN` decides where the browser returns after connecting.
+Connecting signs the user in with GitHub once to see which installations of the
+app they may use; that GitHub token is not stored. The app needs no private key
+for this. Uninstalling the app on GitHub removes every user's link to it.
+
 ### 1.5 Systemd service (Linux hub)
 
 Create `/etc/systemd/system/heimdall-hub.service`:

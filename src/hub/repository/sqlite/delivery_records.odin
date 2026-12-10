@@ -14,7 +14,7 @@ new_delivery_records_repository :: proc(conn: ^Conn) -> iface.Delivery_Records_R
 		set_task_repo=dr_set_task_repo, task_delivery=dr_task_delivery, chain_delivery=dr_chain_delivery,
 		record_submit=dr_record_submit, task_repo=dr_task_repo, record_worktree=dr_record_worktree, record_merge=dr_record_merge,
 		record_refresh=dr_record_refresh, record_machine_repo=dr_record_machine_repo, list_machine_repos=dr_list_machine_repos,
-		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, update_pr=dr_update_pr,
+		forget_machine_repo=dr_forget_machine_repo, add_pr=dr_add_pr, list_prs=dr_list_prs, pr_chains=dr_pr_chains, update_pr=dr_update_pr,
 		remove_pr=dr_remove_pr, link_pr_task=dr_link_pr_task, unlink_pr_task=dr_unlink_pr_task,
 		update_repo=dr_update_repo, unlink_project=dr_unlink_project, remove_repo=dr_remove_repo,
 		chains_delivery_counts=dr_chains_delivery_counts, adopt_folder=dr_adopt_folder}
