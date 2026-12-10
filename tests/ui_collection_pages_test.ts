@@ -113,7 +113,7 @@ test('app tabs split running, stopped, failed and scripts', () => {
   assert.equal(appMatchesTab(app('running'), false, ''), true);
 });
 
-test('the six pages are built on CollectionPage and the replaced list pieces are gone', () => {
+test('the collection pages are built on CollectionPage and the replaced list pieces are gone', () => {
   for (const rel of [
     'src/ui/components/apps/AppsListPage.tsx',
     'src/ui/components/actions/ActionListPage.tsx',
@@ -121,12 +121,13 @@ test('the six pages are built on CollectionPage and the replaced list pieces are
     'src/ui/components/projects/KnowledgePage.tsx',
     'src/ui/components/issues/IssueListPage.tsx',
     'src/ui/components/taskchain/TaskChainsPage.tsx',
+    'src/ui/components/memory/MemoryListPage.tsx',
   ]) {
     const src = read(rel);
     assert.match(src, /<CollectionPage\b/, `${rel} uses CollectionPage`);
     assert.doesNotMatch(src, /ResourceContainer|ResourceSearchFilter|BulkActionBar/, `${rel} no longer uses the master/detail list`);
   }
-  for (const rel of ['src/ui/components/issues/IssueRow.tsx', 'src/ui/components/actions/ActionRow.tsx', 'src/ui/components/projects/ProjectRow.tsx']) {
+  for (const rel of ['src/ui/components/issues/IssueRow.tsx', 'src/ui/components/actions/ActionRow.tsx', 'src/ui/components/projects/ProjectRow.tsx', 'src/ui/components/memory/MemoryRow.tsx']) {
     assert.equal(fs.existsSync(path.join(REPO_ROOT, rel)), false, `${rel} is deleted`);
   }
 });

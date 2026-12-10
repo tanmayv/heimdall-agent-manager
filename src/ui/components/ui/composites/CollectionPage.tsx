@@ -159,7 +159,7 @@ export function CollectionPage({
             <TabsList label={tabsLabel ?? `Filter ${titleText}`} className="border-b-0">
               {tabs!.map((tab) => (
                 <Tab key={tab.value} value={tab.value} disabled={tab.disabled} data-debug-id={tab.debugId ?? `${p}-tab-${tab.value || 'all'}`}>
-                  {tab.label}
+                  <span className="whitespace-nowrap">{tab.label}</span>
                 </Tab>
               ))}
             </TabsList>

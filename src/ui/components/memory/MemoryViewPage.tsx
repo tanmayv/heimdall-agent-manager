@@ -5,14 +5,8 @@
  * bar, or a trip to `/memory/:id/edit`. Spec: `docs/ui-rebuild/memory-redesign-spec.md`
  * › DETAIL VIEW.
  *
- * This file is now only the PAGE FRAME. Everything that draws a memory lives in
- * `MemoryDetail.tsx`, because the same detail also renders as the right-hand pane of
- * the two-pane list at >=1024 — one implementation, so the page and the pane cannot
- * drift apart.
- *
- * At >=1024 this route hands off to the list page, which renders list + pane; a
- * pasted `/memory/:id` link and a click on a row therefore land in the same place.
- * Below that, this page is the detail.
+ * This file is only the PAGE FRAME. Everything that draws a memory lives in
+ * `MemoryDetail.tsx`. It renders the same at every width.
  *
  * The three free-text fields render as markdown because that is how agents author
  * them; `title` stays plain text — it is a row label and a search label.
@@ -20,7 +14,6 @@
 import React from 'react';
 import { Button, EmptyState, Icon, PageShell, Text, useViewport } from '@ui';
 import { maskVaultArmored, memoryErrorText } from '../../api/endpoints/memory';
-import MemoryListPage from './MemoryListPage';
 import {
   MemoryDetailActions,
   MemoryDetailBody,
@@ -56,16 +49,8 @@ export default function MemoryViewPage({ memoryId }: { memoryId: string }) {
   // reach — enabled but LOCKED — and re-runs on unlock, so a record cached while
   // locked still resolves without a refetch. The mask covers the hook's own first
   // synchronous render, where `useState(raw)` returns the token before the effect
-  // replaces it. Declared above the desktop early return so hook order never shifts.
+  // replaces it.
   const title = maskVaultArmored(useDecryptedText(memoryTitle(record)).text);
-
-  // At >=1024 the detail belongs in the list's right-hand pane (spec › Desktop
-  // layout). The ROUTE stays `#/memory/:id`, so a pasted link and a row click land in
-  // the same place and one memory never has two URLs — the layout differs, not the
-  // address. Every hook above runs first, so this early return cannot reorder them.
-  if (viewport === 'desktop') {
-    return <MemoryListPage selectedId={memoryId} />;
-  }
 
   if (query.isLoading) {
     return <PageShell rhythm="banded" title="Memory" breadcrumbs={viewCrumbs('Loading…')} loading />;

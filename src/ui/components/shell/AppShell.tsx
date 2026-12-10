@@ -1189,9 +1189,9 @@ function RouteOutlet({
 
   const isDesktopTwoPaneRoute =
     viewport === 'desktop' &&
-    // Collection pages (Projects, Actions, Issues, Knowledge, Apps, Task chains) scroll as
-    // one page of cards; only the remaining master/detail pages fill the height.
-    ['/agents', '/memory'].some(
+    // Collection pages (Projects, Actions, Issues, Knowledge, Apps, Task chains, Memory)
+    // scroll as one page of cards; only the remaining master/detail page fills the height.
+    ['/agents'].some(
       (prefix) => path === prefix || path.startsWith(`${prefix}/`)
     ) &&
     !path.endsWith('/new') &&

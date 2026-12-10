@@ -64,9 +64,9 @@ export function IssueCard({ issue, href, onOpen, onVoteToggle, onEdit, onDelete,
         <p data-debug-id={`issue-card-body-${id}`} className="m-0 truncate text-body-sm text-muted">
           {snippet ? <VaultText value={snippet} as="span" /> : <span className="italic text-faint">No description</span>}
         </p>
-        <div className="flex min-w-0 items-center gap-2 text-caption text-muted">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted">
           <StatusPill tone={statusTone(status)}>{statusLabel(status)}</StatusPill>
-          <code className="min-w-0 truncate rounded-[var(--radius-sm)] bg-neutral-soft px-1.5 py-0.5 font-mono text-code-sm text-primary">
+          <code className="min-w-0 max-w-full truncate rounded-[var(--radius-sm)] bg-neutral-soft px-1.5 py-0.5 font-mono text-code-sm text-primary">
             {scopeLabel(scopeType).toLowerCase()}{targetId ? `: ${targetId}` : ''}
           </code>
           {chainId ? (

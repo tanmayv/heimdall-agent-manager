@@ -1,13 +1,8 @@
 /**
- * MemoryDetail — the detail view's guts, rendered as a full page AND as the
- * two-pane right-hand pane.
+ * MemoryDetail — the pieces of the memory page (`/memory/:id`).
  * ------------------------------------------------------------------
- * The redesign puts the same detail on screen in two places (spec › DETAIL VIEW, and
- * the >=1024 master/detail layout). This module is the single implementation of it:
  * `useMemoryDetail` holds the data + verbs, `MemoryDetailActions` is the header's
- * action cluster, and `MemoryDetailBody` is the stack of surface cards. The page and
- * the pane differ only in which heading element wraps them and where the mobile
- * action bar goes — everything else is shared, so the two cannot drift.
+ * action cluster, and `MemoryDetailBody` is the stack of surface cards.
  *
  * Sections (spec): Body · Evidence · Scope · Details. Scope MERGES what were two
  * sections (Scope and Linked resources) into one 4-row key/value list, which is the
@@ -30,14 +25,16 @@ import {
   Button,
   Icon,
   IconButton,
-  Panel,
-  ResourceDetailHeader,
   ResourceSectionCard,
   StatusPill,
   Text,
   useViewport,
 } from '@ui';
-import { ScopeChips, SCOPE_DIMS, targetingFromRecord, useMemoryScopeCatalog } from '@ui';
+import {
+  SCOPE_DIMS,
+  targetingFromRecord,
+  useMemoryScopeCatalog,
+} from '@ui';
 import type { ScopeCatalog, ScopeDimKey } from '@ui';
 import { useSelector } from 'react-redux';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
@@ -59,7 +56,6 @@ import {
   isEditable,
   memoryEditHref,
   memoryStatus,
-  memoryTitle,
   navigateTo,
   relativeTime,
   statusLabel,
@@ -221,36 +217,6 @@ export function MemoryDetailMeta({ record }: { record: any }) {
         Updated {relativeTime(record.updatedAt)}
       </Text>
     </div>
-  );
-}
-
-export function MemoryDetailHeader({
-  record,
-  busy,
-  onVerb,
-  onBack,
-  alert,
-}: {
-  record: any;
-  busy: MemoryVerb | '';
-  onVerb: (verb: MemoryVerb) => void;
-  onBack?: () => void;
-  alert?: React.ReactNode;
-}) {
-  const status = memoryStatus(record);
-  return (
-    <ResourceDetailHeader
-      dataDebugId="memory-pane-header"
-      title={<span data-debug-id="memory-pane-title"><VaultText value={record.title || memoryTitle(record)} as="span" /></span>}
-      id={String(record.memoryId || '')}
-      status={<StatusPill tone={statusTone(status)} data-debug-id="memory-view-status">{statusLabel(status)}</StatusPill>}
-      badges={<Badge data-debug-id="memory-view-type">{String(record.type || 'fact')}</Badge>}
-      timestamp={`Updated ${relativeTime(record.updatedAt)}`}
-      timestampTooltip={absoluteTime(record.updatedAt)}
-      alert={alert}
-      onBack={onBack}
-      actions={<MemoryDetailActions record={record} busy={busy} onVerb={onVerb} />}
-    />
   );
 }
 

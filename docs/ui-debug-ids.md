@@ -169,10 +169,10 @@ of the tab row, items as cards in a grid. It takes a `debugIdPrefix` and derives
 `${prefix}-tab-<value>` (unless the tab names its own `debugId`), `${prefix}-search-toggle`, the search
 input (`searchDebugId`, default `${prefix}-search-input`), `${prefix}-filter-toggle`, `${prefix}-filter-panel`,
 `${prefix}-filter-clear`, `${prefix}-view-toggle` and `${prefix}-add`. Prefixes in use: `apps`, `action`,
-`project`, `knowledge`, `issues`, `task-chains`. Cards keep their page's row IDs: `apps-row-${appId}`,
+`project`, `knowledge`, `issues`, `task-chains`, `memory`. Cards keep their page's row IDs: `apps-row-${appId}`,
 `action-row-${actionId}`, `project-row-${projectId}`, `knowledge-card-${topicId}` (title link
 `knowledge-open-${topicId}`), `issue-card-${issueId}`, `task-chains-row-${chainId}` (title link
-`task-chains-row-select-${chainId}`, menu `task-chains-row-menu-${chainId}`). A card's `…` menu items use
+`task-chains-row-select-${chainId}`, menu `task-chains-row-menu-${chainId}`), `memory-row-${memoryId}`. A card's `…` menu items use
 `<row id>-<verb>-menu-${id}` or the page's existing verb IDs.
 
 ### Shared component: SearchableSelect

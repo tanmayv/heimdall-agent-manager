@@ -1,40 +1,32 @@
 /**
  * MemoryListPage — `/memory`.
  * ------------------------------------------------------------------
- * The reference resource list: three tabs, five server-backed filters, a
- * server-scoped search that replaces (rather than filters) the list, keyset
- * infinite scroll, and bulk verbs that differ per tab.
+ * The collection layout shared with Apps, Actions, Projects, Knowledge, Issues
+ * and Task chains: tabs and icon actions on one row, memories as cards. Three
+ * tabs, five server-backed filters, a server-scoped search that replaces (rather
+ * than filters) the list, and keyset infinite scroll. A card opens the memory's
+ * own page.
  *
  * Spec: `docs/ui-rebuild/memory.md` revision 3 + Amendment 1 — §1 tabs, §2 filters,
- * §3 search, §4 columns, §5 mobile, §6 actions, §10 states, §11 URL. Section
- * numbers in the comments below refer to it.
- *
- * Everything list-shaped is `@ui`: `DataList` (columns on desktop, cards at
- * ≤767px), `FilterBar` (drawer on mobile, disable-able wholesale), `BulkActionBar`
- * and `useInfiniteList`. What lives here is only what is true of MEMORY.
+ * §3 search, §6 actions, §10 states, §11 URL. Section numbers below refer to it.
  */
 import React from 'react';
 import {
-  ActionButton,
   Alert,
-  BulkActionBar,
   Button,
+  CollectionFilterGroup,
+  CollectionFilterOption,
+  CollectionGrid,
+  CollectionPage,
   Combobox,
   EmptyState,
-  FilterBar,
-  Icon,
   Modal,
   ModalBody,
   ModalFooter,
-  ResourceContainer,
-  ResourceSearchFilter,
-  Select,
   Text,
   Toast,
-  TOUCH_TARGET_CLASS,
+  useCollectionView,
   useInfiniteList,
-  useViewport,
-  type IconName,
 } from '@ui';
 import {
   ScopeCatalogNote,
@@ -42,13 +34,7 @@ import {
   scopeCatalogEmptyLabel,
   useMemoryScopeCatalog,
 } from '@ui';
-import MemoryRow from './MemoryRow';
-import {
-  MemoryDetailBody,
-  MemoryDetailHeader,
-  useMemoryDetail,
-  usePaneIsWide,
-} from './MemoryDetail';
+import MemoryCard from './MemoryCard';
 import { getRouteSearch } from '../../utils/appLocation';
 import { normalizeMemory } from '../../api/memoryCatalog';
 import {
@@ -66,31 +52,23 @@ import {
   MEMORY_TABS,
   MEMORY_TYPE_OPTIONS,
   VERB_LABEL,
-  absoluteTime,
   hasActiveFilters,
   isMemoryExpired,
   listCrumbs,
   memoryEditHref,
-  memoryListHref,
   memoryListSearch,
   memoryNewHref,
-  memoryStatus,
   memoryTitle,
   memoryViewHref,
   navigateTo,
   parseMemoryListUrl,
-  relativeTime,
   rememberRow,
   replaceListSearch,
   statusForTab,
-  statusLabel,
-  statusTone,
   takeRememberedRow,
-  verbsForStatus,
   type ArchivedView,
   type Memory,
   type MemoryListUrlState,
-  type MemoryStatus,
   type MemoryTab,
   type MemoryVerb,
 } from './memoryModel';
@@ -102,15 +80,6 @@ const SEARCH_DEBOUNCE_MS = 250;
 /** §6: how long the single-reject undo stays up. */
 const UNDO_MS = 5000;
 
-/** The glyph each bulk verb collapses to on touch. The label is carried either way. */
-const BULK_VERB_ICON: Record<MemoryVerb, IconName> = {
-  approve: 'check',
-  reject: 'close',
-  archive: 'folder',
-  restore: 'refresh',
-  edit: 'pencil',
-};
-
 type ToastEntry = {
   id: string;
   tone: 'success' | 'danger' | 'info';
@@ -120,14 +89,9 @@ type ToastEntry = {
   duration?: number;
 };
 
-export default function MemoryListPage({ selectedId = '' }: { selectedId?: string } = {}) {
-  const viewport = useViewport();
-  const isMobile = viewport === 'mobile';
-  // Two-pane master/detail is a >=1024 layout (spec › Desktop layout). Below that the
-  // detail is its own page, which is what `/memory/:id` renders on its own.
-  const twoPane = viewport === 'desktop';
+export default function MemoryListPage() {
   const catalog = useMemoryScopeCatalog();
-  const searchRef = React.useRef<HTMLInputElement | null>(null);
+  const [view, setView] = useCollectionView('memory');
 
   /* ---------------- URL state (§11) ---------------- */
   const [urlState, setUrlState] = React.useState<MemoryListUrlState>(() =>
@@ -266,15 +230,6 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
     return () => window.removeEventListener('scroll', dismiss, { capture: true });
   }, [list]);
 
-  /* ---------------- Selection (§6, REQ-UI-19) ---------------- */
-  const [selectionMode, setSelectionMode] = React.useState(false);
-  const [selectedIds, setSelectedIds] = React.useState<string[]>([]);
-  // Selection is scoped to what is on screen: changing tab, filters or query means
-  // the selected rows may no longer even be loaded.
-  React.useEffect(() => {
-    setSelectedIds([]);
-  }, [listStatus, urlState.type, urlState.project, urlState.agent, urlState.bridge, urlState.template, urlState.q]);
-
   /* ---------------- Toasts (§6) ----------------
    * The app's global toast store carries no action slot, and the single-reject undo
    * needs one, so the page renders its own small stack with `@ui` Toast. */
@@ -350,49 +305,9 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
     [pushToast, runVerb],
   );
 
-  /* ---------------- Bulk (§6) ---------------- */
-  const [confirm, setConfirm] = React.useState<{ verb: MemoryVerb; ids: string[] } | null>(null);
-  const [bulkBusy, setBulkBusy] = React.useState(false);
-
-  const runBulk = React.useCallback(
-    async (verb: MemoryVerb, ids: string[]) => {
-      setBulkBusy(true);
-      const failed: string[] = [];
-      let done = 0;
-      for (const id of ids) {
-        try {
-          await runVerb(id, verb);
-          done += 1;
-        } catch {
-          failed.push(id);
-        }
-      }
-      setBulkBusy(false);
-      // Partial failure is reported honestly and the failed rows STAY selected, so
-      // a retry hits only them.
-      setSelectedIds(failed);
-      const past = verb === 'approve' ? 'approved' : verb === 'reject' ? 'rejected' : verb === 'archive' ? 'archived' : 'restored';
-      pushToast({
-        tone: failed.length ? 'danger' : 'success',
-        title: failed.length ? `${done} ${past}, ${failed.length} failed` : `${done} ${past}`,
-        message: failed.length ? 'The rows that failed are still selected.' : undefined,
-      });
-    },
-    [pushToast, runVerb],
-  );
-
-  /** §6: bulk anything confirms; approve and restore are constructive and do not. */
-  const requestBulk = React.useCallback(
-    (verb: MemoryVerb) => {
-      if (selectedIds.length === 0) return;
-      if (verb === 'approve' || verb === 'restore') {
-        void runBulk(verb, selectedIds);
-        return;
-      }
-      setConfirm({ verb, ids: selectedIds });
-    },
-    [runBulk, selectedIds],
-  );
+  /* ---------------- Archive confirm (§6) ----------------
+   * Archive always confirms: it changes what agents receive. */
+  const [confirmId, setConfirmId] = React.useState('');
 
   /* ---------------- Filters (§2) ---------------- */
   const filtersActive = hasActiveFilters(urlState);
@@ -401,44 +316,6 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
     .filter(Boolean).length;
   const clearFilters = () =>
     applyUrlState({ ...urlState, type: '', project: '', agent: '', bridge: '', template: '' });
-
-  /** The human name of the filter state being held while a query is active (§3). */
-  const heldStateLabel = React.useMemo(() => {
-    const parts: string[] = [MEMORY_TABS.find((entry) => entry.value === tab)?.label || 'Active'];
-    if (urlState.type) parts.push(urlState.type);
-    for (const dim of SCOPE_DIMS) {
-      const id =
-        dim.key === 'projectIds' ? urlState.project
-          : dim.key === 'agentIds' ? urlState.agent
-            : dim.key === 'bridgeIds' ? urlState.bridge
-              : urlState.template;
-      if (id) parts.push(catalog[dim.key].byId.get(id) || id);
-    }
-    return parts.join(' · ');
-  }, [catalog, tab, urlState]);
-
-  /**
-   * §2 / design pass: the page shows the filters that are ON, as removable chips,
-   * and keeps the five controls behind the Filters button. A chip you cannot click
-   * would be just a second label, so each one clears its own filter.
-   */
-  const filterChips = React.useMemo(() => {
-    const entries: { key: string; label: string; clear: () => void }[] = [];
-    if (urlState.type) {
-      entries.push({ key: 'type', label: urlState.type, clear: () => applyUrlState({ ...urlState, type: '' }) });
-    }
-    for (const dim of SCOPE_DIMS) {
-      const field = dim.key === 'projectIds' ? 'project' : dim.key === 'agentIds' ? 'agent' : dim.key === 'bridgeIds' ? 'bridge' : 'template';
-      const id = urlState[field as 'project' | 'agent' | 'bridge' | 'template'];
-      if (!id) continue;
-      entries.push({
-        key: field,
-        label: catalog[dim.key].byId.get(id) || id,
-        clear: () => applyUrlState({ ...urlState, [field]: '' } as MemoryListUrlState),
-      });
-    }
-    return entries;
-  }, [applyUrlState, catalog, urlState]);
 
   const scopeFilterControls = SCOPE_DIMS.map((dim) => {
     const current =
@@ -476,96 +353,6 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
       </div>
     );
   });
-
-  /* ---------------- Keyboard (spec › Desktop layout) ----------------
-   * j/k move through the loaded rows, a approves, r rejects, / focuses search. They
-   * are bound on the window, so they work without the list holding focus — and every
-   * one of them is ignored while the user is typing in a field or a modal is open,
-   * because a single-letter shortcut that fires inside an input is a bug, not a
-   * feature. Each verb is only sent when the focused row actually offers it. */
-  const [cursorId, setCursorId] = React.useState('');
-  const cursorRef = React.useRef('');
-  cursorRef.current = cursorId || selectedId;
-
-  React.useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const target = event.target as HTMLElement | null;
-      const tag = target?.tagName?.toLowerCase();
-      const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
-      if (event.key === '/' && !typing) {
-        event.preventDefault();
-        searchRef.current?.focus();
-        return;
-      }
-      if (typing || confirm) return;
-
-      const items = list.items;
-      const currentId = cursorRef.current;
-      const index = items.findIndex((row: any) => String(row.memoryId || row.id || '') === currentId);
-
-      if (event.key === 'j' || event.key === 'k') {
-        if (items.length === 0) return;
-        event.preventDefault();
-        const nextIndex = event.key === 'j'
-          ? Math.min(items.length - 1, index < 0 ? 0 : index + 1)
-          : Math.max(0, index < 0 ? 0 : index - 1);
-        const next = items[nextIndex];
-        const nextId = next ? String(next.memoryId || next.id || '') : '';
-        setCursorId(nextId);
-        // In two-pane, moving the cursor opens the memory — that IS the pane's job.
-        if (twoPane && nextId) navigateTo(memoryViewHref(nextId, urlState));
-        const node = nextId ? document.querySelector(`[data-memory-row="${CSS.escape(nextId)}"]`) : null;
-        node?.scrollIntoView({ block: 'nearest' });
-        return;
-      }
-
-      if (event.key === 'a' || event.key === 'r') {
-        const row = index >= 0 ? items[index] : null;
-        if (!row) return;
-        const verb: MemoryVerb = event.key === 'a' ? 'approve' : 'reject';
-        if (!verbsForStatus(memoryStatus(row)).includes(verb)) return;
-        event.preventDefault();
-        void singleVerb(row, verb);
-      }
-    }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirm, list.items, singleVerb, twoPane, urlState]);
-
-  /* ---------------- Rows (spec › LIST VIEW › Rows) ----------------
-   * The column table is gone. A memory row is four lines, on every viewport:
-   *
-   *     title + "…" trigger  /  body line 1  /  body line 2  /  pills … time
-   *
-   * `MemoryRow` owns that shape. 72px is a FLOOR, not the height — four lines take
-   * what they take (measured at 135px with the current type scale).
-   *
-   * The row carries a single "…" menu and NOTHING else: no inline Approve/Reject, no
-   * hover-revealed cluster, and no swipe gesture — all three were built and then
-   * removed at the user's request. Approve and Reject live in the row menu and in the
-   * bulk bar during selection, and nowhere else on this page.
-   *
-   * `DataList`'s table path is untouched and still generic: Agents and Actions carry
-   * more columns than Memory ever did and still need it (Amendment 4). */
-
-  /**
-   * Auto-advance (spec › GLOBAL FIXES): acting on a proposal moves to the NEXT one
-   * rather than leaving the user on a row that is no longer in this tab. It only
-   * fires in the two-pane layout, where there is a pane to advance; on a list with no
-   * open pane there is nothing to advance to and the row simply updates in place.
-   */
-  const advanceFrom = React.useCallback(
-    (memoryId: string) => {
-      const items = tab === 'proposals' ? list.items.filter((m: any) => !isMemoryExpired(m)) : list.items;
-      const index = items.findIndex((row: any) => String(row.memoryId || row.id || '') === memoryId);
-      if (index < 0) return '';
-      const next = items[index + 1] || items[index - 1];
-      return next ? String(next.memoryId || next.id || '') : '';
-    },
-    [list.items, tab],
-  );
-
 
   /* ---------------- Empty states (§10) ---------------- */
   function emptyState(): React.ReactNode {
@@ -656,24 +443,11 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
     </div>
   );
 
-  const bulkVerbs: MemoryVerb[] =
-    tab === 'proposals' ? ['approve', 'reject']
-      : tab === 'active' ? ['archive']
-        : archivedView === 'rejected' ? ['approve'] : ['restore'];
-
-  /**
-   * Everything below the tab strip: the Archived sub-control, the filter bar, the
-   * list itself and the bulk bar. It is one variable because it renders INSIDE the
-   * tab panel normally and OUTSIDE it while a query is active — search results
-   * belong to no tab, and a panel labelled by a tab that is not selected would
-   * claim otherwise.
-   */
-  /* ---------------- The rows themselves ---------------- */
+  /* ---------------- Cards ---------------- */
   const activeTab = searching ? '' : tab;
   const rows = searching ? search.items : list.items;
-  const visibleRows = (activeTab === 'proposals' ? rows.filter(m => !isMemoryExpired(m)) : rows);
+  const visibleRows = activeTab === 'proposals' ? rows.filter((m: any) => !isMemoryExpired(m)) : rows;
 
-  /** Open a memory: in the two-pane layout that means the pane, not a navigation. */
   const openMemory = React.useCallback(
     (memoryId: string) => {
       if (!memoryId) return;
@@ -683,309 +457,199 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
     [urlState],
   );
 
-  /** Auto-select the first memory in two-pane mode if none is selected */
-  React.useEffect(() => {
-    if (twoPane && !selectedId && visibleRows.length > 0) {
-      const firstId = String(visibleRows[0].memoryId || visibleRows[0].id || '');
-      if (firstId) {
-        navigateTo(memoryViewHref(firstId, urlState));
-      }
+  const onVerb = (target: any, verb: MemoryVerb) => {
+    const memoryId = String(target.memoryId || target.id || '');
+    if (verb === 'edit') {
+      rememberRow(memoryId);
+      navigateTo(memoryEditHref(memoryId));
+      return;
     }
-  }, [twoPane, selectedId, visibleRows, urlState]);
+    if (verb === 'archive') {
+      setConfirmId(memoryId);
+      return;
+    }
+    void singleVerb(target, verb);
+  };
 
-  const listBody = (
+  let body: React.ReactNode;
+  if (active.isLoadingInitial) {
+    body = (
+      <div role="status" aria-live="polite" aria-busy="true" data-debug-id="memory-list-skeleton">
+        <span className="sr-only">Loading memories…</span>
+        <CollectionGrid columns="md" view={view}>
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <li key={i} aria-hidden="true" className="ui-collection-card">
+              <div className="h-4 w-1/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
+              <div className="h-4 w-2/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
+              <div className="h-3 w-5/6 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
+            </li>
+          ))}
+        </CollectionGrid>
+      </div>
+    );
+  } else if (visibleRows.length === 0) {
+    body = emptyState();
+  } else {
+    body = (
+      <CollectionGrid
+        columns="md"
+        view={view}
+        label={searching ? 'Memory search results' : 'Memories'}
+        data-debug-id="memory-rows"
+        className={querySettling ? 'opacity-60' : undefined}
+      >
+        {visibleRows.map((row: any) => {
+          const memoryId = String(row.memoryId || row.id || '');
+          return (
+            <MemoryCard
+              key={memoryId}
+              row={row}
+              catalog={catalog}
+              href={memoryViewHref(memoryId, urlState)}
+              busy={busyRow === memoryId}
+              onOpen={() => openMemory(memoryId)}
+              // A search hit carries no reliable status, so it is a navigation
+              // target only, with no verbs that need a status.
+              onVerb={searching ? undefined : onVerb}
+            />
+          );
+        })}
+      </CollectionGrid>
+    );
+  }
+
+  const filters = (
     <>
-      {active.status === 'error' ? (
-        <Alert tone="danger" title="Couldn't load memories">
-          <div className="flex flex-col items-start gap-3">
-            <span>{memoryErrorText(active.error)}</span>
-            <Button size="sm" variant="secondary" onClick={() => active.reload()}>Retry</Button>
-          </div>
-        </Alert>
-      ) : active.isLoadingInitial ? (
-        // Skeleton ROWS at the real row height — never a spinner, never a shift.
-        <div role="status" aria-live="polite" aria-busy="true" data-debug-id="memory-list-skeleton">
-          <span className="sr-only">Loading memories…</span>
-          <ul aria-hidden="true" className="flex flex-col">
-            {[0, 1, 2, 3, 4, 5].map((i) => (
-              <li key={i} className="flex min-h-[72px] flex-col justify-center gap-2 border-b border-subtle px-3 py-3">
-                <div className="h-4 w-2/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-                <div className="h-3 w-5/6 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-                <div className="h-3 w-1/3 animate-pulse rounded-[var(--radius-sm)] bg-neutral-soft" />
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : visibleRows.length === 0 ? (
-        emptyState()
-      ) : (
-        <ul
-          aria-label={searching ? 'Memory search results' : 'Memories'}
-          data-debug-id="memory-rows"
-          className={['flex flex-col', querySettling ? 'opacity-60' : ''].filter(Boolean).join(' ')}
-        >
-          {visibleRows.map((row: any) => {
-            const memoryId = String(row.memoryId || row.id || '');
-            return (
-              <MemoryRow
-                key={memoryId}
-                row={row}
-                catalog={catalog}
-                href={memoryViewHref(memoryId, urlState)}
-                // A search hit carries no reliable status, so it is a navigation
-                // target only: no selection, and no verbs that need a status.
-                selectable={!searching}
-                showCheckbox={selectionMode && !searching}
-                selected={selectedIds.includes(memoryId)}
-                active={memoryId === selectedId}
-                busy={busyRow === memoryId}
-                onSelectedChange={(next) =>
-                  setSelectedIds((prev) => (next ? [...prev, memoryId] : prev.filter((id) => id !== memoryId)))
-                }
-                onVerb={(target, verb) => {
-                  if (verb === 'edit') {
-                    rememberRow(memoryId);
-                    navigateTo(memoryEditHref(memoryId));
-                    return;
-                  }
-                  if (verb === 'archive') {
-                    setConfirm({ verb, ids: [memoryId] });
-                    return;
-                  }
-                  void singleVerb(target, verb);
-                }}
-                onOpen={() => openMemory(memoryId)}
-              />
-            );
-          })}
-        </ul>
-      )}
-      {footer}
+      <CollectionFilterGroup label="Type">
+        {['', ...MEMORY_TYPE_OPTIONS].map((type) => (
+          <CollectionFilterOption
+            key={type || 'any'}
+            selected={urlState.type === type}
+            disabled={searching}
+            onSelect={() => applyUrlState({ ...urlState, type })}
+            data-debug-id={`memory-filter-type-${type || 'any'}`}
+          >
+            {type || 'Any type'}
+          </CollectionFilterOption>
+        ))}
+      </CollectionFilterGroup>
+      <CollectionFilterGroup
+        label="Applies to"
+        hint="Includes global memories."
+      >
+        <div className="flex w-full flex-col gap-2">{scopeFilterControls}</div>
+      </CollectionFilterGroup>
     </>
   );
 
-  /**
-   * Everything below the tabs: the Archived sub-control, the rows and the bulk bar.
-   * One variable because it renders INSIDE the tab panel normally and OUTSIDE it
-   * while a query is active — search results belong to no tab, and a panel labelled
-   * by a tab that is not selected would claim otherwise.
-   */
-  const listSection = (
-    <div className={`flex w-full min-w-0 flex-col gap-4 ${twoPane ? 'flex-1 min-h-0 overflow-hidden' : ''}`}>
-      {/* The Archived tab's second level. Both options are terminal — a memory under
-          this tab is out of force either way — so neither level can misdescribe its
-          contents. The Rejected view issues no request until it is selected. */}
-      {tab === 'archived' && !searching ? (
-        <div role="group" aria-label="Archived memories" data-debug-id="memory-archived-view" className="flex items-center gap-2 shrink-0">
-          {(['archived', 'rejected'] as ArchivedView[]).map((view) => (
-            <Button
-              key={view}
-              size="sm"
-              variant={archivedView === view ? 'primary' : 'secondary'}
-              aria-pressed={archivedView === view}
-              data-debug-id={`memory-archived-view-${view}`}
-              onClick={() => applyUrlState({ ...urlState, archivedView: view })}
-            >
-              {view === 'archived' ? 'Archived' : 'Rejected'}
-            </Button>
-          ))}
-        </div>
-      ) : null}
-
-      {/* REQ-UI-5's explanatory banner is REMOVED at the user's instruction. The
-          behaviour it described is unchanged — a query still replaces the list and
-          the server still disregards tabs and filters — and the UI still SHOWS that
-          rather than only saying it: the tabs go unselected and the Filters control
-          goes inert while a query is active. What is gone is the paragraph, not the
-          signal. The held filter state is still restored when the query is cleared. */}
-
-      {/* REQ-UI-20: nothing re-sorts under the user. Changes from elsewhere wait
-          behind this pill and are applied only on tap. */}
-      {!searching && list.pendingCount > 0 ? (
-        <div className="shrink-0">
-          <Button size="sm" variant="secondary" data-debug-id="memory-pending-pill" onClick={() => list.applyPending()}>
-            {list.pendingCount} new or updated — refresh
-          </Button>
-        </div>
-      ) : null}
-
-      {list.restoreNotice ? (
-        <div className="shrink-0">
-          <Text role="body-sm" tone="muted" data-debug-id="memory-restore-notice">
-            Couldn&apos;t find where you were — showing the top of the list.
-          </Text>
-        </div>
-      ) : null}
-
-      <div className={twoPane ? 'flex-1 min-h-0 overflow-y-auto' : undefined}>
-        {listBody}
-      </div>
-
-      {/* Bulk verbs are scoped to what the current tab can actually do. Search
-          results offer none — the row is a navigation target there. */}
-      {!searching ? (
-        <div className="shrink-0">
-          <BulkActionBar
-            selectedCount={selectedIds.length}
-            loadedCount={list.loadedCount}
-            onCancel={() => setSelectedIds([])}
-          >
-            {bulkVerbs.map((verb) => (
-              <ActionButton
-                key={verb}
-                icon={BULK_VERB_ICON[verb]}
-                label={VERB_LABEL[verb]}
-                variant={verb === 'reject' || verb === 'archive' ? 'danger' : 'primary'}
-                loading={bulkBusy}
-                disabled={selectedIds.length === 0}
-                data-debug-id={`memory-bulk-${verb}`}
-                onClick={() => requestBulk(verb)}
-              />
-            ))}
-          </BulkActionBar>
-        </div>
-      ) : null}
-    </div>
-  );
-
-  /* ---------------- Toolbar (spec › LIST VIEW › Toolbar) ----------------
-   * One row, 12px below the header: search takes the slack, then Filters carrying a
-   * count of what is actually applied, then Select. Below 768 Filters and Select are
-   * icon buttons — `ActionButton` makes that the component's rule, not the page's. */
-  const searchFilter = (
-    <ResourceSearchFilter
-      searchQuery={queryInput}
-      onSearchChange={(next) => {
-        setQueryInput(next);
-        if (!next) {
-          applyUrlState({ ...urlState, q: '' });
-        }
-      }}
-      searchPlaceholder="Search titles and bodies…"
-      searchDebugId="memory-search-input"
-      searchRef={searchRef}
-      searchClearDebugId="memory-search-clear"
-      activeTab={searching ? '' : tab}
-      onTabChange={(next) => applyUrlState({ ...urlState, tab: next as MemoryTab })}
-      selectionMode={selectionMode}
-      onToggleSelection={() => {
-        setSelectionMode((prev) => !prev);
-        if (selectionMode) setSelectedIds([]);
-      }}
-      tabsLabel="Memory status"
-      tabs={MEMORY_TABS.map((entry) => ({
-        value: entry.value,
-        label: entry.label,
-        disabled: searching,
-        debugId: `memory-tab-${entry.value}`,
-      }))}
-    >
-      <div className="flex items-center gap-2">
-        <FilterBar
-          active={filtersActive}
-          activeCount={activeFilterCount}
-          iconTrigger
-          disabled={searching}
-          disabledTitle="Filters don't apply while you're searching"
-          surface={isMobile ? 'sheet' : 'popover'}
-          note={
-            <>
-              Scope filters show memories that <strong>apply to</strong> the selection — including global memories.
-            </>
-          }
+  // The Archived tab's second level. Both options are terminal, so neither can
+  // misdescribe what is under the tab. The Rejected view requests nothing until chosen.
+  const archivedSwitch = tab === 'archived' && !searching ? (
+    <div role="group" aria-label="Archived memories" data-debug-id="memory-archived-view" className="flex items-center gap-2">
+      {(['archived', 'rejected'] as ArchivedView[]).map((entry) => (
+        <Button
+          key={entry}
+          size="sm"
+          variant={archivedView === entry ? 'secondary' : 'ghost'}
+          aria-pressed={archivedView === entry}
+          data-debug-id={`memory-archived-view-${entry}`}
+          onClick={() => applyUrlState({ ...urlState, archivedView: entry })}
         >
-          <Select
-            value={urlState.type}
-            onChange={(next) => applyUrlState({ ...urlState, type: next })}
-            size="sm"
-            aria-label="Type"
-            data-debug-id="memory-filter-type"
-          >
-            <option value="">All types</option>
-            {MEMORY_TYPE_OPTIONS.map((type) => (
-              <option key={type} value={type}>{type}</option>
-            ))}
-          </Select>
-          {scopeFilterControls}
-        </FilterBar>
-      </div>
-    </ResourceSearchFilter>
-  );
-
-  /* Active filters as removable chips, under the toolbar. Only what is ON gets page
-     space; the controls that mostly read "All" stay behind the button. */
-  const filterChipRow =
-    filterChips.length && !searching ? (
-      <div className="flex flex-wrap items-center gap-1.5" data-debug-id="memory-filter-chips">
-        {filterChips.map((chip) => (
-          <button
-            key={chip.key}
-            type="button"
-            onClick={chip.clear}
-            data-debug-id={`memory-filter-chip-${chip.key}`}
-            aria-label={`Remove filter ${chip.label}`}
-            className="inline-flex items-center gap-1 rounded-full border border-subtle bg-neutral-soft px-2 py-0.5 text-caption text-muted hover:text-primary focus-visible:shadow-focus focus-visible:outline-none"
-          >
-            {chip.label}
-            <Icon name="close" size="sm" aria-hidden="true" />
-          </button>
-        ))}
-        {/* Clear filters lives with the chips, not in the toolbar. It is gated on
-            `!searching` for Amendment 3's reason: while a query is active the Alert
-            promises to restore the exact held filter state, and a live Clear would
-            destroy the state being promised. */}
-        <Button size="sm" variant="ghost" data-debug-id="memory-filter-clear" onClick={clearFilters}>
-          Clear filters
+          {entry === 'archived' ? 'Archived' : 'Rejected'}
         </Button>
-      </div>
-    ) : null;
-
-  const listColumn = (
-    <div data-debug-id="memory-list-page" className="flex w-full min-w-0 flex-col gap-3 flex-1 min-h-0 h-full overflow-hidden">
-      {searchFilter}
-      {filterChipRow ? <div className="shrink-0">{filterChipRow}</div> : null}
-      <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-        {listSection}
-      </div>
+      ))}
     </div>
-  );
+  ) : null;
 
-  const overlays = (
-    <>
-      {confirm ? (
-        <ConfirmModal
-          verb={confirm.verb}
-          ids={confirm.ids}
-          rows={visibleRows}
-          busy={bulkBusy}
-          onCancel={() => setConfirm(null)}
-          onConfirm={() => {
-            const pending = confirm;
-            setConfirm(null);
-            void runBulk(pending.verb, pending.ids);
-          }}
-        />
+  const confirmRow = confirmId ? visibleRows.find((row: any) => String(row.memoryId || row.id || '') === confirmId) : null;
+
+  return (
+    <div data-debug-id="memory-list-page" className="flex w-full min-w-0 flex-1 flex-col">
+      <CollectionPage
+        title="Memory"
+        debugIdPrefix="memory"
+        breadcrumbs={listCrumbs()}
+        tabs={MEMORY_TABS.map((entry) => ({ value: entry.value, label: entry.label, disabled: searching, debugId: `memory-tab-${entry.value}` }))}
+        activeTab={activeTab}
+        onTabChange={(next) => applyUrlState({ ...urlState, tab: next as MemoryTab })}
+        tabsLabel="Memory status"
+        searchQuery={queryInput}
+        onSearchChange={(next) => {
+          setQueryInput(next);
+          if (!next) applyUrlState({ ...urlState, q: '' });
+        }}
+        searchPlaceholder="Search titles and bodies…"
+        searchDebugId="memory-search-input"
+        filters={filters}
+        activeFilterCount={activeFilterCount}
+        onClearFilters={clearFilters}
+        view={view}
+        onViewChange={setView}
+        addLabel="New memory"
+        onAdd={() => navigateTo(memoryNewHref(urlState.project))}
+        notice={<>
+          {archivedSwitch}
+          {/* REQ-UI-20: nothing re-sorts under the user. Changes from elsewhere wait
+              behind this pill and are applied only on tap. */}
+          {!searching && list.pendingCount > 0 ? (
+            <div>
+              <Button size="sm" variant="secondary" data-debug-id="memory-pending-pill" onClick={() => list.applyPending()}>
+                {list.pendingCount} new or updated — refresh
+              </Button>
+            </div>
+          ) : null}
+          {list.restoreNotice ? (
+            <Text role="body-sm" tone="muted" data-debug-id="memory-restore-notice">
+              Couldn&apos;t find where you were — showing the top of the list.
+            </Text>
+          ) : null}
+        </>}
+        error={active.status === 'error' ? (
+          <Alert tone="danger" title="Couldn't load memories">
+            <div className="flex flex-col items-start gap-3">
+              <span>{memoryErrorText(active.error)}</span>
+              <Button size="sm" variant="secondary" data-debug-id="memory-list-retry" onClick={() => active.reload()}>Retry</Button>
+            </div>
+          </Alert>
+        ) : undefined}
+      >
+        {body}
+        {footer}
+      </CollectionPage>
+
+      {confirmId ? (
+        <Modal open onOpenChange={(next) => { if (!next) setConfirmId(''); }} title="Archive this memory?" size="sm" data-debug-id="memory-confirm-modal">
+          <ModalBody>
+            <Text role="body">
+              Archive “{confirmRow ? maskVaultArmored(memoryTitle(confirmRow)) : 'this memory'}”? Agents will stop receiving it. You can restore it from the Archived tab.
+            </Text>
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" data-debug-id="memory-confirm-cancel" onClick={() => setConfirmId('')}>Cancel</Button>
+            <Button
+              variant="danger"
+              data-debug-id="memory-confirm-accept"
+              onClick={() => {
+                const row = confirmRow || { memoryId: confirmId };
+                setConfirmId('');
+                void singleVerb(row, 'archive');
+              }}
+            >
+              Archive
+            </Button>
+          </ModalFooter>
+        </Modal>
       ) : null}
 
       {toasts.length ? (
         <div className="pointer-events-none fixed inset-x-0 app-viewport-bottom z-toast flex flex-col items-center gap-2 p-4 sm:items-end">
           {toasts.map((entry) => (
             <div key={entry.id} className="pointer-events-auto">
-              <Toast
-                tone={entry.tone}
-                title={entry.title}
-                duration={entry.duration ?? 4000}
-                onDismiss={() => dismissToast(entry.id)}
-              >
+              <Toast tone={entry.tone} title={entry.title} duration={entry.duration ?? 4000} onDismiss={() => dismissToast(entry.id)}>
                 <div className="flex items-center gap-3">
                   {entry.message ? <span>{entry.message}</span> : null}
                   {entry.undo ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-debug-id="memory-toast-undo"
-                      onClick={() => { entry.undo?.(); dismissToast(entry.id); }}
-                    >
+                    <Button size="sm" variant="secondary" data-debug-id="memory-toast-undo" onClick={() => { entry.undo?.(); dismissToast(entry.id); }}>
                       Undo
                     </Button>
                   ) : null}
@@ -995,149 +659,7 @@ export default function MemoryListPage({ selectedId = '' }: { selectedId?: strin
           ))}
         </div>
       ) : null}
-    </>
-  );
-
-  /* ---------------- Two-pane (spec › Desktop layout) ----------------
-   * At >=1024 the list keeps its place on the left (max 420px) and the memory opens
-   * in a pane on the right. The ROUTE is unchanged — `#/memory/:id` still deep-links
-   * to the same memory — so a pasted link and a click land in the same place, and
-   * the same memory never has two URLs. Between 768 and 1023 the spec asks for a
-   * single centred column, which is what `width="content"` gives. */
-  return (
-    <ResourceContainer
-      title="Memory"
-      description="Durable facts, habits and skills your agents carry between sessions. An empty scope applies to all."
-      breadcrumbs={listCrumbs()}
-      actions={
-        <Button
-          variant="primary"
-          data-debug-id="memory-new-btn"
-          leading={<Icon name="plus" size="sm" />}
-          onClick={() => navigateTo(memoryNewHref(urlState.project))}
-        >
-          New memory
-        </Button>
-      }
-      selectedId={selectedId}
-      detailTitle="Memory Details"
-      listDebugId="memory-list-column"
-      detailDebugId="memory-detail-pane"
-      emptyDetailText="Select a memory to see it here."
-      list={listColumn}
-      detail={
-        selectedId ? (
-          <MemoryDetailPane
-            memoryId={selectedId}
-            onAfterVerb={() => {
-              const next = advanceFrom(selectedId);
-              // Auto-advance to the next proposal; if this was the last one,
-              // close the pane rather than leaving a stale record open.
-              navigateTo(next ? memoryViewHref(next, urlState) : memoryListHref(urlState));
-            }}
-          />
-        ) : null
-      }
-    >
-      {overlays}
-    </ResourceContainer>
-  );
-}
-
-/**
- * The right-hand pane of the two-pane layout: the same detail the standalone page
- * renders, with its own heading instead of the page's `<h1>` (the page already has
- * one, and a second would break the single-h1 contract `PageShell` enforces).
- */
-function MemoryDetailPane({ memoryId, onAfterVerb }: { memoryId: string; onAfterVerb: () => void }) {
-  const { query, record, busy, actionError, runVerb } = useMemoryDetail(memoryId, () => onAfterVerb());
-  const paneRef = React.useRef<HTMLDivElement | null>(null);
-  const wide = usePaneIsWide(paneRef);
-
-  if (query.isLoading) {
-    return (
-      <div role="status" aria-live="polite" className="p-6">
-        <Text role="body-sm" tone="muted">Loading…</Text>
-      </div>
-    );
-  }
-  if (query.error || !record) {
-    return (
-      <div className="p-6">
-        <Alert tone="danger" title="Couldn't load that memory">
-          {query.error ? memoryErrorText(query.error) : 'It may have been removed.'}
-        </Alert>
-      </div>
-    );
-  }
-
-  return (
-    <div ref={paneRef} className="flex min-w-0 flex-col gap-3 flex-1 min-h-0 h-full overflow-hidden" data-debug-id="memory-pane">
-      <MemoryDetailHeader
-        record={record}
-        busy={busy}
-        onVerb={(verb) => void runVerb(verb)}
-      />
-      <div className="flex-1 min-h-0 overflow-y-auto">
-        <MemoryDetailBody record={record} actionError={actionError} wide={wide} />
-      </div>
     </div>
-  );
-}
-
-/**
- * The destructive confirm (§6, REQ-UI-18). Archive always confirms — it changes
- * what agents receive. Reject confirms only in bulk, because an N-row mistake is
- * not undoable in one tap.
- */
-function ConfirmModal({
-  verb,
-  ids,
-  rows,
-  busy,
-  onCancel,
-  onConfirm,
-}: {
-  verb: MemoryVerb;
-  ids: string[];
-  rows: any[];
-  busy: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const titles = ids
-    .map((id) => rows.find((row) => String(row.memoryId || row.id || '') === id))
-    .filter(Boolean)
-    .slice(0, 3)
-    .map((row) => maskVaultArmored(memoryTitle(row)));
-  const count = ids.length;
-  const single = count === 1;
-  const label = verb === 'archive' ? (single ? 'Archive' : `Archive ${count}`) : `Reject ${count}`;
-  const title = verb === 'archive'
-    ? (single ? 'Archive this memory?' : `Archive ${count} memories?`)
-    : `Reject ${count} proposals?`;
-  const body = verb === 'archive'
-    ? (single
-      ? `Archive “${titles[0] || 'this memory'}”? Agents will stop receiving it. You can restore it from the Archived tab.`
-      : `Archive ${count} memories? Agents will stop receiving them. You can restore them from the Archived tab.`)
-    : `Reject ${count} proposals? They'll stay under Archived › Rejected and can be approved later.`;
-
-  return (
-    <Modal open onOpenChange={(next) => { if (!next) onCancel(); }} title={title} size="sm" data-debug-id="memory-confirm-modal">
-      <ModalBody>
-        <Text role="body">{body}</Text>
-        {!single && titles.length ? (
-          <ul className="mt-3 list-disc pl-5 text-body-sm text-muted">
-            {titles.map((entry) => <li key={entry}>{entry}</li>)}
-            {count > titles.length ? <li>and {count - titles.length} more</li> : null}
-          </ul>
-        ) : null}
-      </ModalBody>
-      <ModalFooter>
-        <Button variant="secondary" data-debug-id="memory-confirm-cancel" onClick={onCancel}>Cancel</Button>
-        <Button variant="danger" loading={busy} data-debug-id="memory-confirm-accept" onClick={onConfirm}>{label}</Button>
-      </ModalFooter>
-    </Modal>
   );
 }
 
