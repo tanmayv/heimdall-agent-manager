@@ -1,5 +1,6 @@
 package http
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:net"
@@ -250,6 +251,11 @@ agent_instance_stream_handler :: proc(ctx: rawptr, req: Request, client: net.TCP
 
 	guard := stream_auth_guard_make(h.auth, auth_ctx)
 	for {
+		// REQ-MEM-HUB-1: this loop runs for the life of the socket on the persistent
+		// heap, so each frame's temp allocations (pty frame encode, resize JSON, ids)
+		// are released when the iteration ends, as bridge_ws_process_frame does.
+		frame_temp := runtime.default_temp_allocator_temp_begin()
+		defer runtime.default_temp_allocator_temp_end(frame_temp)
 		// Same read as read_ws_text_blocking; the reason feeds ws_disconnects_total only.
 		text, ok, why := bridge_ws_read_frame(&reader, 120 * time.Second)
 		if !ok {

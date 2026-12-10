@@ -834,7 +834,8 @@ shell_stream_check_input_policy :: proc(t: ^testing.T, read_only: bool) {
 	fake_bridge_repo_impl.b = bridge_inst
 	fake_bridge_get := proc(ctx: rawptr, bridge_id: string) -> (domain.Bridge, bool, domain.Domain_Error) {
 		f := (^struct { b: domain.Bridge })(ctx)
-		return f.b, true, domain.Domain_Error{}
+		// Owned like a repository row: the send procs destroy what they fetch (REQ-MEM-HUB-1).
+		return domain.Bridge{bridge_id = strings.clone(f.b.bridge_id), owner_user_id = domain.User_ID(strings.clone(string(f.b.owner_user_id))), status = f.b.status}, true, domain.Domain_Error{}
 	}
 	bridge_repo := iface.Bridge_Repository{
 		ctx = rawptr(&fake_bridge_repo_impl),

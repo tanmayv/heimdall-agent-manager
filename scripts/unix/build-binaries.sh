@@ -18,7 +18,7 @@
 #
 # Needs: odin (Odin components), cargo for the pinned Rust (ham-pty-host),
 # cmake, c++ and git (ham-embedding), python3.
-# Optional environment: HAM_APP_VERSION. Linux Odin binaries embed the
+# Optional environment: HAM_APP_VERSION, HEIMDALL_E2E_RELEASE_PUBKEY (e2e only). Linux Odin binaries embed the
 # Mozilla CA bundle pinned in ci/pins.json (ca_bundle) as their last-resort
 # trust store, as the flake embeds nixpkgs' cacert.
 set -euo pipefail
@@ -69,6 +69,12 @@ odin_component() {
 	# Local development only (scripts/local-dev.sh): vault keys in 0600 files, not the
 	# OS keystore (src/bridge/keystore_file.odin). Release workflows never set it.
 	[[ ${HAM_KEYSTORE_FILE:-} == 1 && $name == ham-bridge ]] && defs+=(-define:HAM_KEYSTORE_FILE=true)
+	# Bridge lifecycle e2e only: pin an ephemeral release-signing key next to the
+	# release keys (tests/e2e/releaseSigning.mjs). Never with a release version.
+	if [[ -n ${HEIMDALL_E2E_RELEASE_PUBKEY:-} && $name == ham-bridge ]]; then
+		[[ -z ${HAM_APP_VERSION:-} ]] || { echo "build-binaries: HEIMDALL_E2E_RELEASE_PUBKEY is for e2e builds, not release $HAM_APP_VERSION" >&2; exit 1; }
+		defs+=(-define:HEIMDALL_E2E_RELEASE_PUBKEY="$HEIMDALL_E2E_RELEASE_PUBKEY")
+	fi
 	if [[ $os == Linux ]]; then
 		defs+=(-define:HAM_LIBC_MUSL=true)
 		local cab

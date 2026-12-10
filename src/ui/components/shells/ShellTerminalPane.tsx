@@ -290,6 +290,15 @@ export function ShellTerminalPane({
     sessionIdRef.current = paneSessionId;
   }, [paneSessionId]);
 
+  // REQ-MEM-UI-2: a session that has ended (exited, killed, failed) is closed for good. Purge
+  // its saved state and mark the pane explicitly closed so the unmount saves no snapshot; a
+  // restart (failed -> starting) reopens it.
+  const sessionEnded = isTerminal && (session.status === 'exited' || session.status === 'killed' || session.status === 'failed');
+  useEffect(() => {
+    isExplicitlyClosedRef.current = sessionEnded;
+    if (sessionEnded) terminalSessionRegistry.closeSession(session.session_id);
+  }, [sessionEnded, session.session_id]);
+
   const refetchRef = useRef(refetch);
   useEffect(() => {
     refetchRef.current = refetch;

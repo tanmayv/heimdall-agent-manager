@@ -17,6 +17,8 @@ on:
       - 'tests/e2e/bridge_*_e2e.mjs'
       - 'tests/e2e/hubOidc.mjs'
       - 'tests/e2e/natsServer.mjs'
+      - 'tests/e2e/releaseSigning.mjs'
+      - 'src/supervisor/fetch/**'
       - 'tests/e2e/nats_server_test.mjs'
       - 'scripts/e2e-bridge-enroll.ps1'
       - 'scripts/windows/**'
@@ -41,6 +43,8 @@ on:
       - 'tests/e2e/bridge_*_e2e.mjs'
       - 'tests/e2e/hubOidc.mjs'
       - 'tests/e2e/natsServer.mjs'
+      - 'tests/e2e/releaseSigning.mjs'
+      - 'src/supervisor/fetch/**'
       - 'tests/e2e/nats_server_test.mjs'
       - 'scripts/e2e-bridge-enroll.ps1'
       - 'scripts/windows/**'
@@ -129,6 +133,18 @@ jobs:
           security unlock-keychain -p e2e "$kc"
           security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
           security default-keychain -d user -s "$kc"
+      - name: Ephemeral release-signing key (step 5b)
+        shell: bash
+        run: |
+          # The bridge accepts a Hub update only with a release manifest signed by a
+          # pinned key. This build pins a throwaway key (never a release build:
+          # scripts/unix/build-binaries.sh refuses it with HAM_APP_VERSION); step 5b
+          # signs its update with the secret half (tests/e2e/releaseSigning.mjs).
+          set -euo pipefail
+          dir="$RUNNER_TEMP/e2e-release-key"
+          pub="$(node tests/e2e/releaseSigning.mjs keygen "$dir")"
+          echo "HEIMDALL_E2E_RELEASE_PUBKEY=$pub" >> "$GITHUB_ENV"
+          echo "HEIMDALL_E2E_RELEASE_KEY_DIR=$dir" >> "$GITHUB_ENV"
       - name: Build ham-hub and the Bridge bundle
         id: build
         shell: bash
@@ -222,6 +238,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/nats-static
           key: ${{ steps.nats-cache.outputs.cache-primary-key }}
+      - name: Ephemeral release-signing key (step 5b)
+        shell: pwsh
+        run: |
+          # See the unix job: a throwaway key pinned only in this e2e build
+          # (scripts/windows/build.ps1 refuses it with -Version).
+          $dir = Join-Path $env:RUNNER_TEMP 'e2e-release-key'
+          $pub = (node tests/e2e/releaseSigning.mjs keygen $dir).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $pub) { throw 'e2e release key generation failed' }
+          "HEIMDALL_E2E_RELEASE_PUBKEY=$pub" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "HEIMDALL_E2E_RELEASE_KEY_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Build ham-bridge and ham-hub
         shell: pwsh
         run: |

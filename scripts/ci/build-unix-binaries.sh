@@ -25,6 +25,7 @@ case "$(uname -s)" in
 		docker run --rm -v "$root:/w" -v "$out:/out" -w /w \
 			-e NEED_RUST="$need_rust" -e RUST_VERSION="$rust" -e HOST_IDS="$(id -u):$(id -g)" \
 			-e HAM_APP_VERSION="${HAM_APP_VERSION:-}" \
+			-e HEIMDALL_E2E_RELEASE_PUBKEY="${HEIMDALL_E2E_RELEASE_PUBKEY:-}" \
 			"$image" sh -euc '
 				apk add -q bash build-base clang cmake curl file git linux-headers patch perl python3
 				if [ "$NEED_RUST" = 1 ]; then
