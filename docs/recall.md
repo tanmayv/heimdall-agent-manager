@@ -30,6 +30,20 @@ hits actually returned. Recall reserves its budget for serialized items includin
 citations, charging UTF-8 bytes as a conservative estimated token bound. It stops
 at the first item that cannot fit and returns a warning.
 
+## Recall in the command palette
+
+The UI's Cmd+K palette has a Recall category. It sends op `recall` on the
+sealed task-chain search relay, the same Hub-blind envelope as chain search
+and recall citations, so the Hub never sees the query, excerpts or item IDs.
+The Bridge answers only for its enrolled owner and accepts only `query`,
+`scopes`, `project_ids`, `chain_ids`, `task_ids`, `limit` (1-20) and
+`token_budget`. It returns the same `Agent_Recall_Bundle` as `agent.recall`.
+Because the owner can open every one of their conversations and topics, this
+path does not narrow messages to one conversation or topic sections to one
+project or template, as the agent path does. Owner scoping still applies, and
+the palette does not record memory or topic usage. A message item carries its
+`conversation_id` so the palette can open the conversation at that message.
+
 ## Configure a Bridge
 
 Embeddings are off by default. In Home → Fleet, expand an online Bridge and

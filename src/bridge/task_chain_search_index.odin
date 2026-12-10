@@ -99,6 +99,7 @@ Task_Chain_Search_Hit :: struct {
 	updated_at: string,
 	title: string,
 	description_snippet: string,
+	conversation_id: string, // a message's conversation; empty for other kinds
 	score: f64,
 	attempt_no: int,
 	event_id, related_event_id, scope_decision_id: i64,
@@ -398,6 +399,9 @@ Task_Chain_Search_Filter :: struct {
 	chains_only, raw_excerpt, include_archived: bool,
 	offset: int,
 	viewer_project, viewer_template, conversation, omit_id, before_at: string,
+	// The owner's own palette: owner-scoped messages and topic sections are not
+	// narrowed to one conversation, project or template. Never set for an agent.
+	owner_view: bool,
 }
 
 task_chain_search_index_query :: proc(index: ^Task_Chain_Search_Index, query, project_id, status: string, limit: int) -> ([]Task_Chain_Search_Hit, bool) {
@@ -468,7 +472,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       `, snippet, `,
       `, score, `, d.kind,
       `, RECALL_PUBLIC_ID_SQL, `,
-      d.task_id, d.rowid, d.attempt_no, d.event_id, d.related_event_id, d.scope_decision_id
+      d.task_id, d.rowid, d.attempt_no, d.event_id, d.related_event_id, d.scope_decision_id, d.conversation_id
     FROM `, source, `
     LEFT JOIN task_chain_search_docs chain ON chain.kind = 'task-chain' AND chain.id = d.chain_id AND (chain.owner_user_id = d.owner_user_id OR chain.owner_user_id = '')
     LEFT JOIN task_chain_search_docs parent
@@ -489,9 +493,9 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
       AND (?11 = '' OR ?11 = CASE WHEN d.kind IN ('comment','handoff','decision','dead_end','hiccup') THEN coalesce(parent.status,'') ELSE d.status END)
       AND (?14 = '' OR (`, RECALL_PUBLIC_ID_SQL, `) = ?14)
       AND (?15 = 0 OR d.kind = 'task-chain')
-      AND (d.kind <> 'topic-section' OR ((d.project_id = '' OR d.project_id = ?16)
+      AND (d.kind <> 'topic-section' OR (?23 <> 0 AND ?3 <> '') OR ((d.project_id = '' OR d.project_id = ?16)
         AND (d.template_id = '' OR d.template_id = ?17)))
-      AND (d.kind <> 'message' OR (?18 <> '' AND d.conversation_id = ?18))
+      AND (d.kind <> 'message' OR (?18 <> '' AND d.conversation_id = ?18) OR (?23 <> 0 AND ?3 <> '' AND ?18 = ''))
       AND (?19 = '' OR d.id <> ?19)
       AND (d.kind <> 'message' OR ?20 = '' OR d.updated_at < ?20)
       AND (?21 != 0 OR (d.chain_status <> 'archived' AND COALESCE(chain.status, '') <> 'archived'))
@@ -512,7 +516,8 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 	   sqlite3_bind_int64(stmt, 13, i64(filter.offset)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
 	   !task_chain_search_bind_text(stmt, 14, query if arm == .Citation else filter.id) ||
 	   sqlite3_bind_int(stmt, 15, c.int(1 if filter.chains_only else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
-	   sqlite3_bind_int(stmt, 21, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
+	   sqlite3_bind_int(stmt, 21, c.int(1 if filter.include_archived else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK ||
+	   sqlite3_bind_int(stmt, 23, c.int(1 if filter.owner_view else 0)) != TASK_CHAIN_SEARCH_SQLITE_OK {
 		return nil, false
 	}
 
@@ -546,6 +551,7 @@ recall_index_arm :: proc(index: ^Task_Chain_Search_Index, query: string, filter:
 			event_id = sqlite3_column_int64(stmt, 12),
 			related_event_id = sqlite3_column_int64(stmt, 13),
 			scope_decision_id = sqlite3_column_int64(stmt, 14),
+			conversation_id = task_chain_search_column_text(stmt, 15),
 		})
 	}
 }
@@ -564,6 +570,7 @@ task_chain_search_hits_destroy :: proc(hits: []Task_Chain_Search_Hit) {
 		delete(hit.updated_at, runtime.default_allocator())
 		delete(hit.title, runtime.default_allocator())
 		delete(hit.description_snippet, runtime.default_allocator())
+		delete(hit.conversation_id, runtime.default_allocator())
 	}
 	delete(hits, runtime.default_allocator())
 }

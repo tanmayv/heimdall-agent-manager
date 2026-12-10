@@ -120,6 +120,13 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 		task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
 		return
 	}
+	if op == "recall" {
+		response_plain, code := task_chain_search_recall_response(plain, owner_user_id, request_id, bridge_id)
+		defer recall_feed_destroy_plain(response_plain)
+		if code != "" { task_chain_search_send_error(conn, command_id, request_id, code); return }
+		task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
+		return
+	}
 	if op != "" { task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return }
 	if len(strings.trim_space(query)) < 2 { task_chain_search_send_error(conn, command_id, request_id, "query_too_short"); return }
 	if !limit_ok || limit < 1 || limit > TASK_CHAIN_SEARCH_RPC_MAX_LIMIT { task_chain_search_send_error(conn, command_id, request_id, "limit_exceeded"); return }
