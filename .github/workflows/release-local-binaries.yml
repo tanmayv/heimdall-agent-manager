@@ -482,6 +482,7 @@ jobs:
         env:
           HEIMDALL_EXPECTED_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           HEIMDALL_REQUIRE_NOTARIZED: '1'
+          HEIMDALL_REQUIRE_BRIDGE_APP: '1'
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/portable-verify"
@@ -496,6 +497,7 @@ jobs:
           # @rpath dylib either), and an rpath may only be relative to the
           # binary (Odin adds @loader_path), never a build-machine directory.
           for f in "$work"/bin/*; do
+            [ -f "$f" ] || continue # bin/ninjy-bridge.app: verify-macos-signatures.sh checks it
             if otool -L "$f" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
               echo "FAIL: $f links a dylib outside /usr/lib and /System/Library" >&2
               exit 1
@@ -511,6 +513,7 @@ jobs:
           # libobjc, libiconv, libsqlite3, system frameworks). Show it, and
           # re-reject any libcurl/libssl/libcrypto/libz, even the OS's own.
           for f in "$work"/bin/*; do
+            [ -f "$f" ] || continue
             otool -L "$f"
             if otool -L "$f" | tail -n +2 | grep -Eq '/(libcurl|libssl|libcrypto|libz)[.0-9]*\.dylib'; then
               echo "FAIL: $f links a shared libcurl/libssl/libcrypto/libz" >&2
@@ -520,6 +523,8 @@ jobs:
           # The scan above proves which libraries load; execution proves they load and run on a stock host, and
           # --probe-hub that TLS verifies through Apple SecTrust.
           "$work/bin/ham-bridge" --version
+          # bin/ham-bridge execs into this bundle (src/bridge/app_bundle.odin).
+          "$work/bin/ninjy-bridge.app/Contents/MacOS/ninjy-bridge" --version
           "$work/bin/ham-ctl" --version
           "$work/bin/ham-pty-host" --help >/dev/null
           # Retried: a hosted macOS runner sometimes gets no bytes back from
@@ -901,6 +906,7 @@ jobs:
         env:
           HEIMDALL_EXPECTED_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           HEIMDALL_REQUIRE_NOTARIZED: '1'
+          HEIMDALL_REQUIRE_BRIDGE_APP: '1'
         run: |
           set -euo pipefail
           if security find-identity -v -p codesigning | grep -q 'Developer ID Application:'; then

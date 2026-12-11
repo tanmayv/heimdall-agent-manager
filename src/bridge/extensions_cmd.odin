@@ -241,7 +241,7 @@ bridge_extensions_command :: proc(args: []string) -> bool {
 	}
 	source := strings.trim_space(option_value(args, "--source", ""))
 	if source == "" {
-		exe, _ := os.get_executable_path(context.temp_allocator)
+		exe, _ := bridge_self_exe_path(context.temp_allocator)
 		if exe == "" && len(os.args) > 0 do exe = os.args[0]
 		source = bridge_extensions_bundle_source(bridgesvc.pdir(exe))
 	}

@@ -1924,7 +1924,7 @@ bridge_exe_in_bin_dir :: proc(exe, bin_dir: string) -> bool {
 bridge_update_via_ham_bridge :: proc(target_version: string, allow_downgrade: bool = false) -> (service: string, refusal: string) {
 	host := bridge_service_host()
 	name, registered := bridge_enroll_service_for(host, os.args)
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if !registered || !strings.has_prefix(name, bridgesvc.SERVICE_PREFIX) || !bridge_exe_in_bin_dir(exe, bridgesvc.layout_for(host, name).bin_dir) {
 		return "", fmt.tprintf("this bridge is not a ham-bridge profile install, so it cannot apply updates; reinstall it once with %s", BRIDGE_REINSTALL_HINT)
 	}
@@ -2293,7 +2293,7 @@ bridge_runtime_apply_update :: proc(
 	// restarts on the next agent launch.
 	// The current updater installs an older bundle via that binary's setup;
 	// the older binary need not implement the update command.
-	current_exe, _ := os.get_executable_path(context.temp_allocator)
+	current_exe, _ := bridge_self_exe_path(context.temp_allocator)
 	argv := bridge_update_handoff_argv(current_exe, bridge_binary, contracts.APP_VERSION, target_version, service)
 	_ = bridge_update_send_progress(conn, command_id, "restarting", 95, "PTY host stopped. Handing off to ham-bridge update...")
 	h_out, h_err, h_exit, h_ok, h_timed_out := bridge_process_run_capture_status(argv, 30 * time.Second)

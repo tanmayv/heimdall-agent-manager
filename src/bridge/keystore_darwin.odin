@@ -15,11 +15,23 @@ KEYSTORE_ERR_ENOKEY   :: 126
 //
 // A TEST BUILD NEVER NAMES A PRODUCTION ITEM: a shared name would let a test
 // overwrite and then delete a developer Mac's real enrolled secrets.
-KEYCHAIN_SERVICE_KEYRING  :: "works.earendil.heimdall-bridge.vault-keyring.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-keyring"
-KEYCHAIN_SERVICE_IDENTITY :: "works.earendil.heimdall-bridge.vault-identity.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-identity"
-KEYCHAIN_SERVICE_FLOOR    :: "works.earendil.heimdall-bridge.vault-epoch-floor.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-epoch-floor"
-KEYCHAIN_SERVICE_IDENTITY_PREVIOUS :: "works.earendil.heimdall-bridge.vault-identity-previous.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-identity-previous"
-KEYCHAIN_SERVICE_FLOOR_PREVIOUS    :: "works.earendil.heimdall-bridge.vault-epoch-floor-previous.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-epoch-floor-previous"
+KEYCHAIN_SERVICE_KEYRING  :: "ai.brolabs.ninjy-bridge.vault-keyring.test" when ODIN_TEST else "ai.brolabs.ninjy-bridge.vault-keyring"
+KEYCHAIN_SERVICE_IDENTITY :: "ai.brolabs.ninjy-bridge.vault-identity.test" when ODIN_TEST else "ai.brolabs.ninjy-bridge.vault-identity"
+KEYCHAIN_SERVICE_FLOOR    :: "ai.brolabs.ninjy-bridge.vault-epoch-floor.test" when ODIN_TEST else "ai.brolabs.ninjy-bridge.vault-epoch-floor"
+KEYCHAIN_SERVICE_IDENTITY_PREVIOUS :: "ai.brolabs.ninjy-bridge.vault-identity-previous.test" when ODIN_TEST else "ai.brolabs.ninjy-bridge.vault-identity-previous"
+KEYCHAIN_SERVICE_FLOOR_PREVIOUS    :: "ai.brolabs.ninjy-bridge.vault-epoch-floor-previous.test" when ODIN_TEST else "ai.brolabs.ninjy-bridge.vault-epoch-floor-previous"
+
+// Items written before the ai.brolabs rename. A read that finds only the legacy
+// item copies it to the new name and deletes the legacy one. The legacy items'
+// ACLs trust the old code identifier (works.earendil.heimdall.bridge), so macOS
+// asks once per migrated item on the first start of a bridge signed as
+// ai.brolabs.ninjy.bridge; the new items trust the new identifier. Writes and
+// deletes also drop the legacy item, so a stale one can never be migrated later.
+KEYCHAIN_LEGACY_SERVICE_KEYRING  :: "works.earendil.heimdall-bridge.vault-keyring.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-keyring"
+KEYCHAIN_LEGACY_SERVICE_IDENTITY :: "works.earendil.heimdall-bridge.vault-identity.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-identity"
+KEYCHAIN_LEGACY_SERVICE_FLOOR    :: "works.earendil.heimdall-bridge.vault-epoch-floor.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-epoch-floor"
+KEYCHAIN_LEGACY_SERVICE_IDENTITY_PREVIOUS :: "works.earendil.heimdall-bridge.vault-identity-previous.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-identity-previous"
+KEYCHAIN_LEGACY_SERVICE_FLOOR_PREVIOUS    :: "works.earendil.heimdall-bridge.vault-epoch-floor-previous.test" when ODIN_TEST else "works.earendil.heimdall-bridge.vault-epoch-floor-previous"
 
 // OSStatus values from <Security/SecBase.h>.
 KEYCHAIN_ERR_SEC_SUCCESS        :: 0
@@ -53,7 +65,6 @@ keystore_set_mock_syscall_error :: proc(errno: int) {
 	_keystore_mock_syscall_errno = errno
 }
 
-@(private = "file")
 keychain_service :: proc(slot: Keystore_Slot) -> string {
 	switch slot {
 	case .Keyring:     return KEYCHAIN_SERVICE_KEYRING
@@ -65,12 +76,22 @@ keychain_service :: proc(slot: Keystore_Slot) -> string {
 	return KEYCHAIN_SERVICE_IDENTITY
 }
 
-// Looks up the slot's item. A nil `item` is a valid out: the lookup then only
+keychain_legacy_service :: proc(slot: Keystore_Slot) -> string {
+	switch slot {
+	case .Keyring:     return KEYCHAIN_LEGACY_SERVICE_KEYRING
+	case .Identity:    return KEYCHAIN_LEGACY_SERVICE_IDENTITY
+	case .Epoch_Floor: return KEYCHAIN_LEGACY_SERVICE_FLOOR
+	case .Identity_Previous:    return KEYCHAIN_LEGACY_SERVICE_IDENTITY_PREVIOUS
+	case .Epoch_Floor_Previous: return KEYCHAIN_LEGACY_SERVICE_FLOOR_PREVIOUS
+	}
+	return KEYCHAIN_LEGACY_SERVICE_IDENTITY
+}
+
+// Looks up the service's item. A nil `item` is a valid out: the lookup then only
 // tests for existence. The caller CFReleases a returned item.
 @(private = "file")
-keychain_find_item :: proc(slot: Keystore_Slot, bridge_id: string, item: ^rawptr, password_len: ^u32 = nil, password_data: ^rawptr = nil) -> i32 {
+keychain_find_item :: proc(service: string, bridge_id: string, item: ^rawptr, password_len: ^u32 = nil, password_data: ^rawptr = nil) -> i32 {
 	if _keystore_mock_syscall_errno != 0 do return i32(_keystore_mock_syscall_errno)
-	service := keychain_service(slot)
 	service_c := strings.clone_to_cstring(service, context.temp_allocator)
 	account := strings.clone_to_cstring(bridge_id, context.temp_allocator)
 	return SecKeychainFindGenericPassword(
@@ -85,19 +106,18 @@ keystore_os_requires_persistence :: proc() -> bool {
 	return false
 }
 
-// keystore_os_write_secret upserts the slot's item in the login keychain. The
+// keychain_upsert writes data as the service's item for bridge_id. The
 // generic-password API takes plain buffers, so the secret never appears in argv.
-keystore_os_write_secret :: proc(slot: Keystore_Slot, bridge_id: string, data: []byte) -> int {
+keychain_upsert :: proc(service: string, bridge_id: string, data: []byte) -> int {
 	if _keystore_mock_syscall_errno != 0 do return _keystore_mock_syscall_errno
 	if len(data) == 0 do return -1
 	item: rawptr
-	status := keychain_find_item(slot, bridge_id, &item)
+	status := keychain_find_item(service, bridge_id, &item)
 	if status == KEYCHAIN_ERR_SEC_SUCCESS {
 		defer CFRelease(item)
 		return int(SecKeychainItemModifyAttributesAndData(item, nil, u32(len(data)), raw_data(data)))
 	}
 	if status != KEYCHAIN_ERR_SEC_ITEM_NOT_FOUND do return int(status)
-	service := keychain_service(slot)
 	service_c := strings.clone_to_cstring(service, context.temp_allocator)
 	account := strings.clone_to_cstring(bridge_id, context.temp_allocator)
 	return int(SecKeychainAddGenericPassword(
@@ -109,13 +129,23 @@ keystore_os_write_secret :: proc(slot: Keystore_Slot, bridge_id: string, data: [
 	))
 }
 
-// keystore_os_read_secret_status copies the slot's secret into dst; the
-// Keychain's own copy is zeroed before it is freed. Only errSecItemNotFound is
-// absence; any other failure (a locked keychain, a denied ACL) is an error.
-keystore_os_read_secret_status :: proc(slot: Keystore_Slot, bridge_id: string, dst: []byte) -> (n: int, status: Keystore_Read_Status) {
+// keychain_delete removes the service's item; absent counts as deleted.
+keychain_delete :: proc(service: string, bridge_id: string) -> bool {
+	item: rawptr
+	status := keychain_find_item(service, bridge_id, &item)
+	if status == KEYCHAIN_ERR_SEC_ITEM_NOT_FOUND do return true
+	if status != KEYCHAIN_ERR_SEC_SUCCESS do return false
+	defer CFRelease(item)
+	return SecKeychainItemDelete(item) == KEYCHAIN_ERR_SEC_SUCCESS
+}
+
+// keychain_read copies the service's secret into dst; the Keychain's own copy
+// is zeroed before it is freed. Only errSecItemNotFound is absence; any other
+// failure (a locked keychain, a denied ACL) is an error.
+keychain_read :: proc(service: string, bridge_id: string, dst: []byte) -> (n: int, status: Keystore_Read_Status) {
 	password_len: u32
 	password_data: rawptr
-	found := keychain_find_item(slot, bridge_id, nil, &password_len, &password_data)
+	found := keychain_find_item(service, bridge_id, nil, &password_len, &password_data)
 	if found == KEYCHAIN_ERR_SEC_ITEM_NOT_FOUND do return 0, .Not_Found
 	if found != KEYCHAIN_ERR_SEC_SUCCESS do return 0, .Error
 	defer {
@@ -130,13 +160,32 @@ keystore_os_read_secret_status :: proc(slot: Keystore_Slot, bridge_id: string, d
 	return size, .Found
 }
 
+// keystore_os_write_secret upserts the slot's item in the login keychain and
+// drops any legacy item, so it can never be migrated over this one.
+keystore_os_write_secret :: proc(slot: Keystore_Slot, bridge_id: string, data: []byte) -> int {
+	rc := keychain_upsert(keychain_service(slot), bridge_id, data)
+	if rc == 0 do _ = keychain_delete(keychain_legacy_service(slot), bridge_id)
+	return rc
+}
+
+// keystore_os_read_secret_status reads the slot's item, migrating a legacy
+// (works.earendil.*) item to the new name the first time it is the only one.
+// A failed migration write still returns the secret and keeps the legacy item.
+keystore_os_read_secret_status :: proc(slot: Keystore_Slot, bridge_id: string, dst: []byte) -> (n: int, status: Keystore_Read_Status) {
+	n, status = keychain_read(keychain_service(slot), bridge_id, dst)
+	if status != .Not_Found do return
+	n, status = keychain_read(keychain_legacy_service(slot), bridge_id, dst)
+	if status != .Found do return
+	if keychain_upsert(keychain_service(slot), bridge_id, dst[:n]) == 0 {
+		_ = keychain_delete(keychain_legacy_service(slot), bridge_id)
+	}
+	return
+}
+
 keystore_os_delete_secret :: proc(slot: Keystore_Slot, bridge_id: string) -> bool {
-	item: rawptr
-	status := keychain_find_item(slot, bridge_id, &item)
-	if status == KEYCHAIN_ERR_SEC_ITEM_NOT_FOUND do return true
-	if status != KEYCHAIN_ERR_SEC_SUCCESS do return false
-	defer CFRelease(item)
-	return SecKeychainItemDelete(item) == KEYCHAIN_ERR_SEC_SUCCESS
+	legacy := keychain_delete(keychain_legacy_service(slot), bridge_id)
+	current := keychain_delete(keychain_service(slot), bridge_id)
+	return current && legacy
 }
 
 // The Android/Termux keystore backend is a Linux-only compilation unit

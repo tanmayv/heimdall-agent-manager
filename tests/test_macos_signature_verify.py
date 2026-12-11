@@ -16,12 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/release/verify-macos-signatures.sh"
 MACHO = bytes.fromhex("cffaedfe") + b"\0" * 60
 IDS = {
-    "ham-bridge": "works.earendil.heimdall.bridge",
-    "ham-ctl": "works.earendil.heimdall.ctl",
-    "ham-pty-host": "works.earendil.heimdall.pty-host",
-    "ham-launcher": "works.earendil.heimdall.launcher",
-    "ham-supervisor": "works.earendil.heimdall.supervisor",
-    "ham-embedding": "works.earendil.heimdall.embedding",
+    "ham-bridge": "ai.brolabs.ninjy.bridge",
+    "ham-ctl": "ai.brolabs.ninjy.ctl",
+    "ham-pty-host": "ai.brolabs.ninjy.pty-host",
+    "ham-launcher": "ai.brolabs.ninjy.launcher",
+    "ham-supervisor": "ai.brolabs.ninjy.supervisor",
+    "ham-embedding": "ai.brolabs.ninjy.embedding",
 }
 
 FAKE = textwrap.dedent(r'''
@@ -79,10 +79,20 @@ class Fixture:
     def set(self, name, text):
         (self.fake / f"{name}.details").write_text(text)
 
-    def run(self, target=None, team=None, notarized=False):
+    def add_app(self, plist_id="ai.brolabs.ninjy.bridge", ident="ai.brolabs.ninjy.bridge"):
+        app = self.bin / "ninjy-bridge.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/ninjy-bridge").write_bytes(MACHO)
+        (app / "Contents/Info.plist").write_text(
+            f"<plist><dict><key>CFBundleIdentifier</key><string>{plist_id}</string></dict></plist>\n")
+        self.set("ninjy-bridge.app", details("ham-bridge", ident=ident))
+        return app
+
+    def run(self, target=None, team=None, notarized=False, require_app=False):
         env = dict(os.environ, CODESIGN=str(self.codesign), FAKE_DIR=str(self.fake))
         env.pop("HEIMDALL_EXPECTED_TEAM_ID", None)
         env["HEIMDALL_REQUIRE_NOTARIZED"] = "1" if notarized else "0"
+        env["HEIMDALL_REQUIRE_BRIDGE_APP"] = "1" if require_app else "0"
         if team:
             env["HEIMDALL_EXPECTED_TEAM_ID"] = team
         return subprocess.run(["bash", str(SCRIPT), str(target or self.bin)],
@@ -105,6 +115,29 @@ def test_valid_bundle_passes_dir_and_tarball():
         t.add(fx.bin, arcname="bin")
     r = fx.run(target=tgz, team="ABCDE12345")
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_bridge_app_bundle_is_verified_and_required_when_asked():
+    fx = Fixture()
+    expect_fail(fx, "ninjy-bridge.app is missing", require_app=True)
+    fx.add_app()
+    r = fx.run(require_app=True, notarized=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "ok: ninjy-bridge.app identifier=ai.brolabs.ninjy.bridge" in r.stdout
+    assert "verified 7 Developer ID" in r.stdout
+
+
+def test_bridge_app_bundle_rejects_wrong_identifiers():
+    fx = Fixture()
+    fx.add_app(plist_id="works.earendil.heimdall.bridge")
+    expect_fail(fx, "CFBundleIdentifier is not ai.brolabs.ninjy.bridge")
+    fx = Fixture()
+    fx.add_app(ident="works.earendil.heimdall.bridge")
+    expect_fail(fx, "ninjy-bridge.app: identifier is 'works.earendil.heimdall.bridge'")
+    fx = Fixture()
+    fx.add_app()
+    (fx.fake / "ninjy-bridge.app.badverify").write_text("")
+    expect_fail(fx, "ninjy-bridge.app: signature does not verify")
 
 
 def test_pty_host_optional_but_bridge_and_ctl_required():

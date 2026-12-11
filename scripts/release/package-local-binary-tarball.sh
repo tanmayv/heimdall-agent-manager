@@ -7,6 +7,7 @@ usage: package-local-binary-tarball.sh <target> <version> <out-dir> <ham-bridge-
 
 Creates dist tarball: <out-dir>/heimdall-local-<target>.tar.gz
 Tarball root contains: bin/ham-bridge, bin/ham-ctl, share/heimdall/extensions/, README.md, LICENSE, METADATA.json
+Signed macOS bundles also ship bin/ninjy-bridge.app (ham-bridge as an app bundle).
 When the optional <ham-pty-host-out> is given, bin/ham-pty-host is also shipped
 (self-contained; PTYH-4).
 When <ham-launcher-out> and <ham-supervisor-out> are given (T15, Phase 1), bin/ham-launcher
@@ -308,17 +309,66 @@ if [[ "$target" == darwin-* ]]; then
         *) continue ;;
       esac
       case "$(basename "$staged")" in
-        ham-bridge) identifier=works.earendil.heimdall.bridge ;;
-        ham-ctl) identifier=works.earendil.heimdall.ctl ;;
-        ham-pty-host) identifier=works.earendil.heimdall.pty-host ;;
-        ham-launcher) identifier=works.earendil.heimdall.launcher ;;
-        ham-supervisor) identifier=works.earendil.heimdall.supervisor ;;
-        ham-embedding) identifier=works.earendil.heimdall.embedding ;;
-        *) identifier="works.earendil.heimdall.$(basename "$staged" | tr -cs 'A-Za-z0-9.-' '-')" ;;
+        ham-bridge) identifier=ai.brolabs.ninjy.bridge ;;
+        ham-ctl) identifier=ai.brolabs.ninjy.ctl ;;
+        ham-pty-host) identifier=ai.brolabs.ninjy.pty-host ;;
+        ham-launcher) identifier=ai.brolabs.ninjy.launcher ;;
+        ham-supervisor) identifier=ai.brolabs.ninjy.supervisor ;;
+        ham-embedding) identifier=ai.brolabs.ninjy.embedding ;;
+        *) identifier="ai.brolabs.ninjy.$(basename "$staged" | tr -cs 'A-Za-z0-9.-' '-')" ;;
       esac
       codesign --force --sign "$signing_identity" --identifier "$identifier" --options runtime --timestamp "$staged"
       codesign --verify --strict --verbose=2 "$staged"
     done
+    # bin/ninjy-bridge.app: the same ham-bridge as a bundle, so macOS shows it as
+    # "ninjy-bridge" with the Ninjy icon (Keychain prompts, Login Items, Activity
+    # Monitor). bin/ham-bridge execs into it (src/bridge/app_bundle.odin). It is
+    # signed with the same identifier and team as bin/ham-bridge, so both satisfy
+    # the one designated requirement the Keychain ACLs trust.
+    app="$stage/bin/ninjy-bridge.app"
+    rm -rf "$app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$stage/bin/ham-bridge" "$app/Contents/MacOS/ninjy-bridge"
+    chmod 0755 "$app/Contents/MacOS/ninjy-bridge"
+    cp build/icon.icns "$app/Contents/Resources/ninjy-bridge.icns"
+    bundle_version="${version#v}"
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>ninjy-bridge</string>
+	<key>CFBundleExecutable</key>
+	<string>ninjy-bridge</string>
+	<key>CFBundleIconFile</key>
+	<string>ninjy-bridge</string>
+	<key>CFBundleIdentifier</key>
+	<string>ai.brolabs.ninjy.bridge</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>ninjy-bridge</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$bundle_version</string>
+	<key>CFBundleVersion</key>
+	<string>$bundle_version</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>
+PLIST
+    plutil -lint "$app/Contents/Info.plist"
+    codesign --force --sign "$signing_identity" --identifier ai.brolabs.ninjy.bridge --options runtime --timestamp "$app"
+    codesign --verify --deep --strict --verbose=2 "$app"
   fi
 fi
 

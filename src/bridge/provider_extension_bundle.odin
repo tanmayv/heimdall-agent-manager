@@ -137,7 +137,7 @@ bridge_bundled_extension_base_candidates :: proc(allocator := context.allocator)
 
 	// 3. Executable-relative share directory. args[0] is a bare name when the
 	// bridge was started through PATH, so prefer the resolved executable.
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if exe == "" && len(os.args) > 0 do exe = os.args[0]
 	if exe != "" {
 		slash := max(strings.last_index_byte(exe, '/'), strings.last_index_byte(exe, '\\'))

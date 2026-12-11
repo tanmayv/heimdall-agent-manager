@@ -178,7 +178,7 @@ bridge_embedding_worker_supports :: proc(path: string, mode: Bridge_Embedding_Wo
 }
 
 bridge_embedding_bundle_dir :: proc() -> string {
-	exe, err := os.get_executable_path(context.temp_allocator)
+	exe, err := bridge_self_exe_path(context.temp_allocator)
 	if err != nil || exe == "" do return ""
 	slash := strings.last_index_any(exe, "/\\")
 	return exe[:slash] if slash > 0 else ""

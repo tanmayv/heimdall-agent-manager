@@ -68,6 +68,9 @@ bridge_config: Bridge_Config
 bridge_sequence: i64
 
 main :: proc() {
+	// macOS: run as ninjy-bridge.app when the bundle sits beside bin/ham-bridge
+	// (app_bundle.odin). Before anything else, so no state is set up twice.
+	bridge_app_bundle_reexec()
 	when ODIN_OS != .Windows {
 		_ = posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
 		crashlog.install("ham-bridge")
