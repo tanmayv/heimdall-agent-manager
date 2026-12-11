@@ -75,6 +75,8 @@ export type AuxContent =
       bridgeId?: string;
       /** The person switched this tab to the stream: it never opens desktop views. */
       preferStream?: boolean;
+      /** Transient: the page a provisional tab opens (a link followed from rendered markdown). */
+      url?: string;
     };
 
 export interface AuxTab {
@@ -120,7 +122,7 @@ export function isProvisionalBrowserSessionId(sessionId: string | null | undefin
  * Content for a NEW Browser tab. Each call yields a distinct provisional id, so
  * several Browser tabs (each its own session) can be open at once.
  */
-export function newBrowserTabContent(extra: { bridgeId?: string; preferStream?: boolean } = {}): AuxContent {
+export function newBrowserTabContent(extra: { bridgeId?: string; preferStream?: boolean; url?: string } = {}): AuxContent {
   const nonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   return { type: 'browser', sessionId: `${NEW_SHELL_SESSION_ID}-${nonce}`, ...extra };
 }

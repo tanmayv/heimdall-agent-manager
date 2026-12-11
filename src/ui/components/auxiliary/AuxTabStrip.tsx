@@ -1,6 +1,7 @@
 import React from 'react';
 import { Icon, Menu, type IconName } from '@ui';
 import { VaultText } from '../vault/VaultText';
+import { chromeIconButtonSizeClass } from '../shell/shellChrome';
 import { maskVaultArmored } from '../../utils/vaultContent';
 import {
   NEW_TAB_ID,
@@ -123,7 +124,9 @@ export function AuxTabStrip({
   return (
     <div
       data-debug-id={`aux-tab-strip-${treeKey}`}
-      className={`flex ${isMobile ? 'h-12' : 'h-10'} shrink-0 select-none items-stretch justify-between border-b border-subtle bg-surface px-1`}
+      // Same height as the chat header and the fixed top-right cluster, so the
+      // strip's controls share one centre line with the side-panel toggle.
+      className={`flex h-12 shrink-0 select-none items-stretch justify-between border-b border-subtle bg-surface px-1`}
       style={reserveLeft || reserveRight ? {
         ...(reserveLeft ? { paddingLeft: reserveLeft } : {}),
         ...(reserveRight ? { paddingRight: reserveRight } : {}),
@@ -266,7 +269,7 @@ export function AuxTabStrip({
       {fade.right ? <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[var(--color-surface)] to-transparent" /> : null}
       </div>
 
-      <div className="ml-1 flex shrink-0 items-center gap-0.5 border-l border-subtle pl-1">
+      <div className="ml-1 flex shrink-0 items-center gap-1 border-l border-subtle pl-1">
         <Menu
           align="end"
           label="Tab options"
@@ -279,9 +282,9 @@ export function AuxTabStrip({
               title="More options"
               aria-label="Tab options"
               data-debug-id={`aux-overflow-menu-btn-${treeKey}`}
-              className={`grid ${isMobile ? 'h-11 w-11 rounded-full' : 'h-6 w-6 rounded'} place-items-center text-muted hover:bg-neutral-soft hover:text-primary`}
+              className={`grid ${chromeIconButtonSizeClass(isMobile)} place-items-center text-muted hover:bg-neutral-soft hover:text-primary`}
             >
-              <Icon name="more-vertical" size={isMobile ? 20 : 14} />
+              <Icon name="more-vertical" size={isMobile ? 20 : 16} />
             </button>
           }
         >
@@ -294,11 +297,11 @@ export function AuxTabStrip({
             title={isMaximized ? 'Restore side panel' : 'Maximize side panel'}
             aria-label={isMaximized ? 'Restore side panel' : 'Maximize side panel'}
             data-debug-id={`aux-maximize-btn-${treeKey}`}
-            className={`grid h-6 w-6 place-items-center rounded transition-colors ${
+            className={`grid ${chromeIconButtonSizeClass(false)} place-items-center transition-colors ${
               isMaximized ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-neutral-soft hover:text-primary'
             }`}
           >
-            <Icon name={isMaximized ? 'minimize' : 'maximize'} size={12} />
+            <Icon name={isMaximized ? 'minimize' : 'maximize'} size={15} />
           </button>
         ) : null}
         {/* Desktop: the workspace top bar's toggle closes the dock. The mobile
@@ -310,9 +313,9 @@ export function AuxTabStrip({
           title="Close side panel"
           aria-label="Close side panel"
           data-debug-id={`aux-close-dock-btn-${treeKey}`}
-          className={`grid ${isMobile ? 'h-11 w-11 rounded-full' : 'h-6 w-6 rounded'} place-items-center text-muted hover:bg-neutral-soft hover:text-primary`}
+          className={`grid ${chromeIconButtonSizeClass(isMobile)} place-items-center text-muted hover:bg-neutral-soft hover:text-primary`}
         >
-          <Icon name="close" size={isMobile ? 18 : 12} />
+          <Icon name="close" size={isMobile ? 18 : 15} />
         </button>
         ) : null}
       </div>

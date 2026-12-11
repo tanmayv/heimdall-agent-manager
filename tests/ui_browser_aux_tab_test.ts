@@ -772,6 +772,52 @@ test('the picker lists usable bridges and open pages and opens a session with a 
   });
 });
 
+test('a followed link opens on the preselected bridge at once; without a usable bridge it offers a new window', async () => {
+  for (const usable of [true, false]) {
+    await withDom(async (dom) => {
+      const posts: unknown[] = [];
+      (globalThis as any).fetch = async (input: string, init?: RequestInit) => {
+        const url = new URL(String(input), 'http://localhost');
+        if (url.pathname === '/api/v1/browser/bridges') {
+          return json([{ bridge_id: 'brg_1', label: 'Riverwood', online: usable, supported: true, sessions: 0 }]);
+        }
+        if (url.pathname === '/api/v1/browser/sessions' && init?.method === 'POST') {
+          posts.push(JSON.parse(String(init.body)));
+          return json({ session_id: SID2, bridge_id: 'brg_1', instance: '', url: 'https://docs.example.com/a', title: '', loading: true,
+            can_go_back: false, can_go_forward: false, control: 'none', viewers: 0 }, 201);
+        }
+        if (url.pathname === '/api/v1/browser/sessions') return json([]);
+        throw new Error(`unexpected fetch ${url.pathname}`);
+      };
+      const { createRoot } = await import('react-dom/client');
+      const { BrowserAuxTab } = await import('../src/ui/components/browser/BrowserAuxTab.tsx');
+      const inApp = await appProvider();
+      const bound: unknown[][] = [];
+      const root = createRoot(dom.window.document.getElementById('root')!);
+      const q = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as any;
+      try {
+        await React.act(async () => root.render(inApp(React.createElement(BrowserAuxTab, {
+          initialUrl: 'https://docs.example.com/a',
+          onBindSession: (...args: unknown[]) => bound.push(args), onReset: () => {}, onTitle: () => {},
+        }))));
+        await settle();
+        await settle();
+        if (usable) {
+          assert.deepEqual(posts, [{ bridge_id: 'brg_1', url: 'https://docs.example.com/a' }], 'opened once, without a click');
+          assert.deepEqual(bound.at(-1)?.slice(0, 2), [SID2, 'brg_1']);
+        } else {
+          assert.equal(posts.length, 0);
+          const elsewhere = q('browser-picker-open-elsewhere');
+          assert.equal(elsewhere.getAttribute('href'), 'https://docs.example.com/a');
+          assert.equal(elsewhere.getAttribute('target'), '_blank');
+        }
+      } finally {
+        await React.act(async () => root.unmount());
+      }
+    });
+  }
+});
+
 test('the new-tab launcher offers Browser (globe icon) and opens a fresh Browser tab', async () => {
   await withDom(async (dom) => {
     const { createRoot } = await import('react-dom/client');

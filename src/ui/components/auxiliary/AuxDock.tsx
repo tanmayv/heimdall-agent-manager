@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MarkdownAuxContext } from '../markdownLinkContext';
 import { useDispatch, useSelector } from 'react-redux';
 import { Icon, Menu, StatusDot, runtimeStatusToTone } from '@ui';
 import { useGetAgentsLiveQuery } from '../../api/endpoints/agentsLive';
@@ -389,6 +390,8 @@ export function AuxDock({
                     : ''
               }`}
             >
+              {/* Links in a tab's markdown (a ticket, an artifact) open as tabs here. */}
+              <MarkdownAuxContext.Provider value={openTab}>
               <AuxTabContent
                 tab={activeTab}
                 ctx={ctx}
@@ -402,6 +405,7 @@ export function AuxDock({
                 }
                 onPublishComments={publishComments}
               />
+              </MarkdownAuxContext.Provider>
             </div>
           ) : (
             <div

@@ -1,4 +1,3 @@
-import { openArtifactPage } from '../utils/artifactPage';
 import MarkdownBody, { type MarkdownTextSelection } from './MarkdownBody';
 import type { StreamRevealOptions } from './chat/streamReveal';
 
@@ -25,7 +24,6 @@ export default function Markdown({ source, className, compact, variant, copyAll 
       variant={variant}
       copyAll={copyAll}
       data-debug-id={dataDebugId}
-      onArtifactClick={openArtifactPage}
       onTextSelectionChange={onTextSelectionChange}
       reveal={reveal}
     />

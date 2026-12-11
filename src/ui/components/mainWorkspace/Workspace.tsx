@@ -32,6 +32,7 @@ import {
   type MainPaneValue,
 } from '../../store/workspaceLayoutSlice';
 import {
+  auxTreeKey,
   ensureAuxPane,
   hydrateAuxPanes,
   openAuxTab,
@@ -42,6 +43,7 @@ import {
   setAuxPaneOpen,
   toggleAuxPane,
   visibleAuxTabs,
+  type AuxTreeId,
 } from '../../store/auxPanesSlice';
 import {
   AUX_DEFAULT_WIDTH,
@@ -350,8 +352,17 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
   }, [auxTreeId, ctx.chainId, ctx.agentInstanceId, ctx.isResolved, dispatch, hasChain, routeAgentInstanceId]);
 
   const openAuxFromPane = useCallback(
-    (paneAgentId: string, content: AuxContent, title?: string) => {
-      if (!auxTreeId) return;
+    (paneAgentId: string, content: AuxContent, title?: string, paneTarget?: { paneId: string; targetId: string }) => {
+      // A pane opens tabs in ITS OWN side panel (a coordinator's chat: its task
+      // chain's), focusing the pane so the dock shows that panel.
+      const paneTree: AuxTreeId | null = paneTarget
+        ? (chainIdFromTargetId(paneTarget.targetId)
+          ? { kind: 'chain', chainId: chainIdFromTargetId(paneTarget.targetId) }
+          : { kind: 'agent', agentInstanceId: paneTarget.targetId })
+        : null;
+      const treeId = paneTree ?? auxTreeId;
+      if (!treeId) return;
+      const isFocusedTree = !paneTree || (auxTreeId ? auxTreeKey(auxTreeId) === auxTreeKey(paneTree) : false);
       const ownTerminal = content.type === 'agentPty' && content.agentInstanceId === paneAgentId;
       if (
         !ownTerminal &&
@@ -364,7 +375,8 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
       ) {
         return;
       }
-      dispatch(openAuxTab({ treeId: auxTreeId, content, title, hasChain }));
+      if (paneTarget && !isFocusedTree) dispatch(setFocusedMainPane(paneTarget.paneId));
+      dispatch(openAuxTab({ treeId, content, title, hasChain: isFocusedTree ? hasChain : paneTree?.kind === 'chain' || undefined }));
     },
     [auxTreeId, ctx.agentInstanceId, ctx.chainId, ctx.participantIds, ctx.projectVcsEnabled, dispatch, hasChain],
   );
@@ -738,7 +750,7 @@ export function Workspace({ focusMessageId, isMobile = false, leading, leadingWi
         isSinglePane,
         isMobile,
         projectVcsEnabled: ctx.projectVcsEnabled,
-        onOpenAuxTab: (content, title) => openAuxFromPane(instanceId, content, title),
+        onOpenAuxTab: (content, title) => openAuxFromPane(instanceId, content, title, { paneId, targetId: agentId }),
         onSwitchAgent: (nextTargetId) =>
           dispatch(assignMainPaneAgent({ paneId, agentInstanceId: nextTargetId })),
         onOpenAgentInSplit: (nextTargetId, direction) =>
