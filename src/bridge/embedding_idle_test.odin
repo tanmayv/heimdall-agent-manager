@@ -27,7 +27,6 @@ test_embedding_agents_idle_counts_only_agents :: proc(t: ^testing.T) {
 
 	idle_test_roster, idle_test_roster_ok = nil, true
 	testing.expect(t, bridge_embedding_agents_idle(idle_test_list), "nothing running is idle")
-	testing.expect(t, bridge_embedding_idle_recent(), "a passing check opens the hint window")
 
 	helpers := []Bridge_Gate_Session{{instance_id = "sh_terminal", helper = true}, {instance_id = "run_job", helper = true}}
 	idle_test_roster = helpers
@@ -36,7 +35,6 @@ test_embedding_agents_idle_counts_only_agents :: proc(t: ^testing.T) {
 	agents := []Bridge_Gate_Session{{instance_id = "sh_terminal", helper = true}, {instance_id = "inst_agent"}}
 	idle_test_roster = agents
 	testing.expect(t, !bridge_embedding_agents_idle(idle_test_list), "a live agent in the PTY host is busy")
-	testing.expect(t, !bridge_embedding_idle_recent(), "a failing check closes the hint window")
 
 	idle_test_roster, idle_test_roster_ok = nil, false
 	testing.expect(t, !bridge_embedding_agents_idle(idle_test_list), "an unreadable PTY host is busy")

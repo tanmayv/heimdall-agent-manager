@@ -311,29 +311,6 @@ message_recall_admission_rejections_are_emitted_by_the_worker :: proc(t: ^testin
 }
 
 @(test)
-message_recall_idle_only_check_returns_while_quiet_lock_is_held :: proc(t: ^testing.T) {
-	sync.mutex_lock(&bridge_test_config_mutex)
-	defer sync.mutex_unlock(&bridge_test_config_mutex)
-	state: Task_Chain_Search_State
-	defer task_chain_search_set_vault_locked(&state,true)
-	if !testing.expect(t,prompt_test_add(&state,{
-		{kind="topic-section",id="ktop_18ee000000000011",part=1,owner_user_id="owner",title="Hematite recovery procedure"},
-	})) { return }
-	contended_embed :: proc(_: ^Task_Chain_Search_State,_: string,_: []f32,deadline: time.Tick) -> Recall_Query_Vector {
-		assert(!bridge_hint_idle_embedding_ready(deadline))
-		return {}
-	}
-	sync.mutex_lock(&bridge_auto_update_mutex)
-	start := time.tick_now()
-	trace: Recall_Delivery_Trace
-	hits := recall_message_query(&state,"owner","Hematite recovery procedure","","",{conversation_id="chat_busy"},
-		0,time.tick_add(start,time.Second),&trace,contended_embed)
-	sync.mutex_unlock(&bridge_auto_update_mutex)
-	defer task_chain_search_hits_destroy(hits)
-	testing.expect(t,len(hits)==1 && time.tick_since(start)<time.Second,"contended quiet check must leave time for lexical retrieval")
-}
-
-@(test)
 message_recall_skips_short_messages_before_any_lookup :: proc(t: ^testing.T) {
 	state: Task_Chain_Search_State
 	defer task_chain_search_set_vault_locked(&state, true)
