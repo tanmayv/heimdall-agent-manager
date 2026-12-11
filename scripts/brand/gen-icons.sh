@@ -120,6 +120,8 @@ magick "$tmp/glyph-cut.png" -fill none -stroke black -strokewidth 70 -draw "circ
   -filter Lanczos -resize 36x36 $(png "$root/src/bridge/assets/tray/tray-mac-warning.png")
 magick "$tmp/glyph-cut.png" -fill black -draw "circle 790,790 790,600" \
   -filter Lanczos -resize 36x36 $(png "$root/src/bridge/assets/tray/tray-mac-error.png")
+# The app icon beside "Ninjy Bridge" at the top of the macOS menu: 64px = 32 pt @2x.
+size "$tmp/app.png" "$root/src/bridge/assets/tray/tray-mac-app.png" 64
 
 if [[ -n "$sheet" ]]; then
   # Every committed icon at its real size, labelled, on a mid-grey tile.

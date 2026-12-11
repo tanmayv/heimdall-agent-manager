@@ -210,6 +210,7 @@ bridge_tray_native_update :: proc(view: bridgesvc.Tray_View, enabled: Bridge_Tra
 	g.indicator_set_icon_full(tray_indicator, tray_icon_names[view.level], strings.clone_to_cstring(view.tooltip, context.temp_allocator))
 	g.indicator_set_title(tray_indicator, strings.clone_to_cstring(view.tooltip, context.temp_allocator))
 	g.menu_item_set_label(tray_status_item, strings.clone_to_cstring(view.title, context.temp_allocator))
+	g.menu_item_set_label(tray_items[.Update], strings.clone_to_cstring(bridgesvc.tray_action_label(.Update, view), context.temp_allocator))
 	for a in bridgesvc.Tray_Action do g.widget_set_sensitive(tray_items[a], b32(enabled[a]))
 }
 
@@ -227,7 +228,8 @@ bridge_tray_native_pump :: proc(wait: time.Duration) -> (action: bridgesvc.Tray_
 	return {}, false
 }
 
-bridge_tray_native_confirm :: proc(text: string) -> bool {
+bridge_tray_native_confirm :: proc(text: string, ok_label: string) -> bool {
+	_ = ok_label // GTK_BUTTONS_YES_NO: the question carries the action
 	g := &tray_gtk
 	GTK_DIALOG_MODAL :: 1
 	GTK_MESSAGE_QUESTION :: 2

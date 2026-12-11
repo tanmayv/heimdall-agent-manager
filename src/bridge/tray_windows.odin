@@ -38,6 +38,8 @@ tray_title := "Checking..."
 @(private = "file")
 tray_enabled: Bridge_Tray_Enabled
 @(private = "file")
+tray_update_label: string // "Update to x.y.z" while a release is offered
+@(private = "file")
 tray_clicked: Maybe(bridgesvc.Tray_Action)
 
 @(private = "file")
@@ -105,7 +107,7 @@ tray_show_menu :: proc(hwnd: win.HWND) {
 		if a == .Uninstall || a == .Quit do win.AppendMenuW(menu, win.MF_SEPARATOR, 0, nil)
 		flags: win.UINT = win.MF_STRING
 		if !tray_enabled[a] do flags |= win.MF_GRAYED
-		win.AppendMenuW(menu, flags, win.UINT_PTR(int(a) + 1), win.utf8_to_wstring(bridgesvc.TRAY_ACTION_LABELS[a], context.temp_allocator))
+		win.AppendMenuW(menu, flags, win.UINT_PTR(int(a) + 1), win.utf8_to_wstring(tray_update_label if a == .Update && tray_update_label != "" else bridgesvc.TRAY_ACTION_LABELS[a], context.temp_allocator))
 	}
 	pt: win.POINT
 	win.GetCursorPos(&pt)
@@ -190,6 +192,8 @@ bridge_tray_native_update :: proc(view: bridgesvc.Tray_View, enabled: Bridge_Tra
 	delete(tray_title)
 	tray_title = strings.clone(view.title)
 	tray_enabled = enabled
+	delete(tray_update_label)
+	tray_update_label = strings.clone(bridgesvc.tray_action_label(.Update, view)) if view.update_tag != "" else ""
 	tray_nid.hIcon = tray_icon(view.level)
 	tray_set_tip(view.tooltip)
 	win.Shell_NotifyIconW(win.NIM_MODIFY, &tray_nid)
@@ -212,7 +216,8 @@ bridge_tray_native_pump :: proc(wait: time.Duration) -> (action: bridgesvc.Tray_
 	return {}, false
 }
 
-bridge_tray_native_confirm :: proc(text: string) -> bool {
+bridge_tray_native_confirm :: proc(text: string, ok_label: string) -> bool {
+	_ = ok_label // MB_YESNO: the question carries the action
 	MB_ICONWARNING :: 0x30
 	MB_SETFOREGROUND :: 0x10000
 	r := win.MessageBoxW(tray_hwnd, win.utf8_to_wstring(text, context.temp_allocator), win.utf8_to_wstring("Ninjy Bridge", context.temp_allocator), win.MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND)
