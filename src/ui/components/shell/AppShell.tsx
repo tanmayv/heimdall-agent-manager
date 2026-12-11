@@ -95,7 +95,7 @@ import {
 } from '../../store/searchTitleSlice';
 import { isVaultArmored, maskVaultArmored } from '../../utils/vaultContent';
 import { VaultText } from '../vault/VaultText';
-import { batchDecryptTitles, type RawSearchItemInput } from '../../utils/vaultSearch';
+import { chainTitlesToDecrypt, decryptChainTitlesOnce } from '../../utils/vaultSearch';
 import { useFetchExperimentsQuery } from '../../api/endpoints/settings';
 import { clearUserClientState } from '../../store/chatSlice';
 import { priorUserClientStateCleared } from '../../store/store';
@@ -1586,36 +1586,11 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
     const groups = chainGroups;
     if (!groups || groups.length === 0) return;
 
-    const toDecrypt: RawSearchItemInput[] = [];
-    for (const g of groups) {
-      for (const ch of g.chains) {
-        const id = ch.chainId;
-        const rawTitle = ch.title || '';
-        const searchItem = searchChains[id];
-        const isArmored = isVaultArmored(rawTitle);
-        const needsDecryption =
-          isArmored &&
-          (!searchItem ||
-            !searchItem.decryptedTitle ||
-            isVaultArmored(searchItem.decryptedTitle));
-
-        if (needsDecryption) {
-          toDecrypt.push({
-            id,
-            type: 'chain',
-            rawTitle,
-            projectId: ch.projectId || g.projectId,
-            status: ch.status,
-            updatedAt: ch.updatedAt,
-          });
-        }
-      }
-    }
-
+    const toDecrypt = chainTitlesToDecrypt(groups, searchChains, activeVaultKey);
     if (toDecrypt.length === 0) return;
 
     let canceled = false;
-    batchDecryptTitles(toDecrypt, activeVaultKey)
+    decryptChainTitlesOnce(toDecrypt, activeVaultKey)
       .then((decryptedItems) => {
         if (!canceled && decryptedItems.length > 0) {
           dispatch(setBulkChainTitles(decryptedItems));

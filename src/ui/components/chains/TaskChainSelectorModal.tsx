@@ -11,7 +11,7 @@ import {
   getActiveVaultKey,
 } from '../../store/vaultSlice';
 import { isVaultArmored } from '../../utils/vaultContent';
-import { batchDecryptTitles, type RawSearchItemInput } from '../../utils/vaultSearch';
+import { chainTitlesToDecrypt, decryptChainTitlesOnce } from '../../utils/vaultSearch';
 import { VaultText } from '../vault/VaultText';
 import { Icon, StatusDot } from '../ui/primitives';
 import { useDialogA11y } from '../ui/composites/useDialogA11y';
@@ -121,37 +121,11 @@ export function TaskChainSelectorModal({
   // Background batch decryption of armored titles
   useEffect(() => {
     if (!activeVaultKey || !open) return;
-    const toDecrypt: RawSearchItemInput[] = [];
-
-    for (const g of resolvedGroups) {
-      for (const ch of g.chains) {
-        const id = ch.chainId;
-        const rawTitle = ch.title || '';
-        const searchItem = searchChains[id];
-        const isArmored = isVaultArmored(rawTitle);
-        const needsDecryption =
-          isArmored &&
-          (!searchItem ||
-            !searchItem.decryptedTitle ||
-            isVaultArmored(searchItem.decryptedTitle));
-
-        if (needsDecryption) {
-          toDecrypt.push({
-            id,
-            type: 'chain',
-            rawTitle,
-            projectId: ch.projectId || g.projectId,
-            status: ch.status,
-            updatedAt: ch.updatedAt,
-          });
-        }
-      }
-    }
-
+    const toDecrypt = chainTitlesToDecrypt(resolvedGroups, searchChains, activeVaultKey);
     if (toDecrypt.length === 0) return;
 
     let canceled = false;
-    batchDecryptTitles(toDecrypt, activeVaultKey)
+    decryptChainTitlesOnce(toDecrypt, activeVaultKey)
       .then((decryptedItems) => {
         if (!canceled && decryptedItems.length > 0) {
           dispatch(setBulkChainTitles(decryptedItems));
