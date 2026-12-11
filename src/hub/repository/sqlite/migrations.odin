@@ -1014,6 +1014,8 @@ MIGRATION_380_CHAIN_PR_HEAD_SHA :: #load("migrations/380_chain_pr_head_sha.sql",
 
 MIGRATION_381_EXTENSION_VERSION_SYNC :: #load("migrations/381_extension_version_sync_0_5_154.sql", string)
 
+MIGRATION_382_EXTENSION_VERSION_SYNC :: #load("migrations/382_extension_version_sync_0_5_155.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1453,6 +1455,7 @@ migration_order :: [?]string {
 	"379_extension_version_sync_0_5_153.sql",
 	"380_chain_pr_head_sha.sql",
 	"381_extension_version_sync_0_5_154.sql",
+	"382_extension_version_sync_0_5_155.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2121,6 +2124,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "382_extension_version_sync_0_5_155.sql" do return strings.clone(MIGRATION_382_EXTENSION_VERSION_SYNC)
 	if name == "381_extension_version_sync_0_5_154.sql" do return strings.clone(MIGRATION_381_EXTENSION_VERSION_SYNC)
 	if name == "380_chain_pr_head_sha.sql" do return strings.clone(MIGRATION_380_CHAIN_PR_HEAD_SHA)
 	if name == "379_extension_version_sync_0_5_153.sql" do return strings.clone(MIGRATION_379_EXTENSION_VERSION_SYNC)
