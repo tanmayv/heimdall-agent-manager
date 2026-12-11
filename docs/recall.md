@@ -30,6 +30,41 @@ hits actually returned. Recall reserves its budget for serialized items includin
 citations, charging UTF-8 bytes as a conservative estimated token bound. It stops
 at the first item that cannot fit and returns a warning.
 
+## Recall in the command palette
+
+The UI's Cmd+K palette has a Recall category. It sends op `recall` on the
+sealed task-chain search relay, the same Hub-blind envelope as chain search
+and recall citations, so the Hub never sees the query, excerpts or item IDs.
+The Bridge answers only for its enrolled owner and accepts only `query`,
+`scopes`, `project_ids`, `chain_ids`, `task_ids`, `limit` (1-20) and
+`token_budget`. It returns the same `Agent_Recall_Bundle` as `agent.recall`.
+Because the owner can open every one of their conversations and topics, this
+path does not narrow messages to one conversation or topic sections to one
+project or template, as the agent path does. Owner scoping still applies, and
+the palette does not record memory or topic usage. A message item carries its
+`conversation_id` so the palette can open the conversation at that message.
+
+Recall is slow, so the palette keeps type-ahead cheap for the Bridge
+(`createRecallScheduler` in `src/ui/components/ui/patterns/paletteSources.ts`).
+It runs only while the Recall tab is open (the All tab shows commands and Hub
+search), from 3 characters and after a 500 ms pause in typing. One recall runs
+at a time: when a newer query is due, or the user leaves the Recall tab or
+closes the palette, the running one is aborted. Successful answers are cached
+for 60 seconds per query, scope and owner, so backspacing, switching tabs or
+reopening the palette reuses them. Recall does not hedge to a second Bridge:
+the second one is asked only if the first fails.
+
+An aborted recall is cancelled on the Bridge too. The UI posts
+`POST /api/v1/task-chains/search/relay/cancel {bridge_id, request_id}`; the Hub
+takes the owner from the session and forwards `task_chain_search_cancel` (only
+that correlation, never the envelope). The Bridge handles it inline on the
+reader, ahead of the queued searches, and remembers {owner, request_id} for 10
+seconds (`src/bridge/task_chain_search_cancel.odin`). A queued search that was
+cancelled answers `cancelled` without opening its envelope or querying the
+index. A palette recall that is already running checks again once its query
+embedding is ready, before it takes the index lock; a query already inside
+SQLite runs to the end.
+
 ## Configure a Bridge
 
 Embeddings are off by default. In Home → Fleet, expand an online Bridge and

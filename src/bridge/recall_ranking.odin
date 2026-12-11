@@ -351,7 +351,7 @@ recall_hybrid_query :: proc(index: ^Task_Chain_Search_Index, query: string, filt
 		dst = r.row.hit
 		dst.score = r.score
 		for field in ([?]^string{&dst.kind, &dst.id, &dst.task_id, &dst.chain_id, &dst.project_id,
-			&dst.status, &dst.updated_at, &dst.title, &dst.description_snippet}) {
+			&dst.status, &dst.updated_at, &dst.title, &dst.description_snippet, &dst.conversation_id}) {
 			field^ = strings.clone(field^, runtime.default_allocator())
 		}
 	}

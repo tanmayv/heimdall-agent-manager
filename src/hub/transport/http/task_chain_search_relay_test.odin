@@ -251,3 +251,55 @@ task_chain_search_relay_handler_rejects_malformed_and_unauthorized :: proc(t: ^t
 	testing.expect_value(t, r.status, status_for_error(.Bridge_Offline)); delete(r.body)
 	testing.expect_value(t, f.registry.command_count, 0)
 }
+
+@(test)
+task_chain_search_relay_cancel_forwards_only_correlation_for_the_owner :: proc(t: ^testing.T) {
+	body := task_chain_search_cancel_command_json("brg_one", "usr_one", "req_one")
+	defer delete(body)
+	testing.expect_value(t, json_string(body, "type", context.temp_allocator), contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND)
+	testing.expect_value(t, json_string(body, "owner_user_id", context.temp_allocator), "usr_one")
+	testing.expect_value(t, json_string(body, "request_id", context.temp_allocator), "req_one")
+	testing.expect(t, !strings.contains(body, "envelope"), "a cancel carries no envelope")
+
+	f := search_relay_fixture(t); defer search_relay_fixture_destroy(f)
+	cancel_request := proc(f: ^Search_Relay_Fixture, body: string) -> Request {
+		return {method = "POST", path = "/api/v1/task-chains/search/relay/cancel", request_id = "http_correlation", remote_addr = "127.0.0.1:4444", headers = f.user_headers, body = body}
+	}
+	good := fmt.tprintf(`{{"bridge_id":"%s","request_id":"req_fixture"}}`, f.bridge_id)
+	for bad in ([]string{"", "{}", "[]", `{"bridge_id":4,"request_id":"r"}`, fmt.tprintf(`{{"bridge_id":"%s","request_id":"bad|aad"}}`, f.bridge_id), fmt.tprintf(`{{"bridge_id":"%s","request_id":"r","extra":1}}`, f.bridge_id), fmt.tprintf("%s {{}}", good), strings.repeat(" ", 1025, context.temp_allocator)}) {
+		r := task_chain_search_relay_cancel_handler(&f.h, cancel_request(f, bad))
+		testing.expect_value(t, r.status, 400); delete(r.body)
+	}
+	req := cancel_request(f, good)
+	req.headers = nil
+	r := task_chain_search_relay_cancel_handler(&f.h, req)
+	testing.expect_value(t, r.status, 401); delete(r.body)
+	req.headers = http_test_login(t, &f.auth, "search_cancel_other_owner")
+	r = task_chain_search_relay_cancel_handler(&f.h, req)
+	testing.expect_value(t, r.status, 404); delete(r.body) // another owner's bridge
+
+	// The owner's cancel reaches the bridge with the session's owner id.
+	listener, listen_err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	if listen_err != nil do testing.fail_now(t, "loopback listen")
+	defer net.close(listener)
+	bound, _ := net.bound_endpoint(listener)
+	peer, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = bound.port})
+	if dial_err != nil do testing.fail_now(t, "loopback dial")
+	defer net.close(peer)
+	hub, _, accept_err := net.accept_tcp(listener)
+	if accept_err != nil do testing.fail_now(t, "loopback accept")
+	defer net.close(hub)
+	project.bridge_runtime_registry_set_command_socket(&f.registry, f.bridge_id, hub)
+	r = task_chain_search_relay_cancel_handler(&f.h, cancel_request(f, good))
+	defer delete(r.body)
+	testing.expect_value(t, r.status, 200)
+	testing.expect(t, strings.contains(r.body, `"sent":true`), r.body)
+	reader: ws.Frame_Reader
+	defer ws.reader_destroy(&reader)
+	_, frame, received := ws.read_frame(peer, &reader, time.Second)
+	testing.expect(t, received, "cancel frame sent")
+	testing.expect_value(t, json_string(frame, "type", context.temp_allocator), contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND)
+	testing.expect_value(t, json_string(frame, "owner_user_id", context.temp_allocator), f.owner)
+	testing.expect_value(t, json_string(frame, "request_id", context.temp_allocator), "req_fixture")
+	testing.expect_value(t, json_string(frame, "bridge_id", context.temp_allocator), f.bridge_id)
+}

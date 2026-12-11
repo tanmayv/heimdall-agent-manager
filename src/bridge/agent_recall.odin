@@ -57,7 +57,7 @@ bridge_recall_bundle :: proc(hits: []Task_Chain_Search_Hit, budget: int, fingerp
 	used := 0
 	for hit in hits {
 		item := contracts.Agent_Recall_Item{
-			source = {hit.kind, hit.id, hit.project_id, hit.chain_id, hit.task_id, hit.updated_at},
+			source = {hit.kind, hit.id, hit.project_id, hit.chain_id, hit.task_id, hit.updated_at, hit.conversation_id if hit.kind == "message" else ""},
 			title = hit.title, excerpt = hit.description_snippet, score = hit.score,
 		}
 		// Charge compact serialized UTF-8 bytes as conservative token units.
@@ -82,27 +82,42 @@ bridge_recall_bundle :: proc(hits: []Task_Chain_Search_Hit, budget: int, fingerp
 bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^Task_Chain_Search_State,
 	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {},
 	capture: ^string = nil, topic_ids: ^[dynamic]string = nil, timing: ^Recall_Timing = nil) -> (string, []string) {
+	wire, ids, code, message := bridge_recall_run(params, owner, state, vector_for, audience, capture, topic_ids, timing)
+	if code != "" do return bridge_local_response_error(request_id, code, message), nil
+	defer if len(wire) > 0 do crypto.zero_explicit(raw_data(wire), len(wire))
+	return bridge_local_response_data(request_id, wire), ids
+}
+
+// bridge_recall_run ranks one recall request and returns the encoded
+// Agent_Recall_Bundle (temp-allocated; the caller zeroes it) and the memory IDs it
+// returned. owner_view is the owner's own palette (op "recall" on the sealed
+// search relay): messages and topic sections are not narrowed to one
+// conversation, project or template, because the owner can open every one of
+// them. Owner scoping (filter.owner) still applies, and usage is not recorded.
+bridge_recall_run :: proc(params, owner: string, state: ^Task_Chain_Search_State,
+	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {},
+	capture: ^string = nil, topic_ids: ^[dynamic]string = nil, timing: ^Recall_Timing = nil, owner_view := false, cancel_request_id := "") -> (wire: string, ids: []string, code, message: string) {
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, ok := value.(json.Object)
-	if err != .None || !ok do return bridge_local_response_error(request_id, "validation_failed", "Recall params must be a JSON object"), nil
+	if err != .None || !ok do return "", nil, "validation_failed", "Recall params must be a JSON object"
 	for key, field in object {
 		switch key {
 		case "token_budget", "limit":
 			n, integer := field.(json.Integer)
 			cap := contracts.AGENT_RECALL_MAX_BUDGET if key == "token_budget" else contracts.AGENT_RECALL_MAX_LIMIT
-			if !integer || n < 1 || n > json.Integer(cap) do return bridge_local_response_error(request_id, "validation_failed", "Recall budget or limit is out of range"), nil
+			if !integer || n < 1 || n > json.Integer(cap) do return "", nil, "validation_failed", "Recall budget or limit is out of range"
 		case "include_archived":
-			if _, is_bool := field.(json.Boolean); !is_bool do return bridge_local_response_error(request_id, "validation_failed", "include_archived must be a boolean"), nil
+			if _, is_bool := field.(json.Boolean); !is_bool do return "", nil, "validation_failed", "include_archived must be a boolean"
 		case "query", "scopes", "project_ids", "chain_ids", "task_ids", "near_project_id", "near_chain_id", "near_task_id":
-			if _, is_string := field.(json.String); !is_string do return bridge_local_response_error(request_id, "validation_failed", "Recall query and scopes must be strings"), nil
+			if _, is_string := field.(json.String); !is_string do return "", nil, "validation_failed", "Recall query and scopes must be strings"
 		case:
-			return bridge_local_response_error(request_id, "validation_failed", "Unknown recall parameter"), nil
+			return "", nil, "validation_failed", "Unknown recall parameter"
 		}
 	}
 	plan := bridge_agent_search_local_plan(object, owner)
 	hub_only, ignored_hub, known := agent_search_scope_route(agent_search_csv(object, "scopes"))
-	if !recall_query_input_valid(plan.query) || plan.filter.kinds == "" || hub_only || !known do return bridge_local_response_error(request_id, "validation_failed", "Recall needs a plaintext query and a supported local scope"), nil
+	if !recall_query_input_valid(plan.query) || plan.filter.kinds == "" || hub_only || !known do return "", nil, "validation_failed", "Recall needs a plaintext query and a supported local scope"
 	budget := int(object["token_budget"].(json.Integer) or_else contracts.AGENT_RECALL_DEFAULT_BUDGET)
 
 	buffer: [1024]f32
@@ -112,6 +127,8 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	embed_start := recall_timing_start(timing)
 	if unlocked do vector = vector_for(state, plan.query, buffer[:])
 	if timing != nil do timing.embedding = time.tick_since(embed_start)
+	// A palette recall the owner aborted while its embedding ran: skip the index.
+	if cancel_request_id != "" && task_chain_search_cancel_requested(owner, cancel_request_id) do return "", nil, "cancelled", "Recall was cancelled"
 	lock_start := recall_timing_start(timing)
 	sync.rw_mutex_lock(&state.mutex)
 	if timing != nil do timing.index_lock = time.tick_since(lock_start)
@@ -136,24 +153,24 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 		plan.filter.viewer_project = audience.project_id
 		plan.filter.viewer_template = audience.template_id
 		plan.filter.conversation = audience.conversation_id
+		plan.filter.owner_view = owner_view
 		plan.filter.include_archived = bool(object["include_archived"].(json.Boolean) or_else false)
 		found: bool
 		hits, found = recall_hybrid_query(&state.index, plan.query, plan.filter, plan.limit, vector, time.now(), recall_query_closeness(object),
 			timing = timing, collapse_comments = true, sentence = true)
-		if !found do return bridge_local_response_error(request_id, "recall_unavailable", "Bridge recall index could not be queried"), nil
+		if !found do return "", nil, "recall_unavailable", "Bridge recall index could not be queried"
 	}
 	if capture != nil && !state.vault_locked && state.index.recall_ready && initial_generation == state.vault_generation {
 		capture^ = plan.query
 	}
 	render_start := recall_timing_start(timing)
 	bundle := bridge_recall_bundle(hits, budget, fp, notes[:])
-	wire, encode_err := json.marshal(bundle, allocator = ta)
-	if encode_err != nil do return bridge_local_response_error(request_id, "recall_unavailable", "Could not encode recall bundle"), nil
-	defer if len(wire) > 0 do crypto.zero_explicit(raw_data(wire), len(wire))
-	ids := make([dynamic]string, 0, len(bundle.items), ta)
+	encoded, encode_err := json.marshal(bundle, allocator = ta)
+	if encode_err != nil do return "", nil, "recall_unavailable", "Could not encode recall bundle"
+	memory_ids := make([dynamic]string, 0, len(bundle.items), ta)
 	for item in bundle.items {
-		if item.source.kind == "memory" do append(&ids, strings.clone(item.source.id, ta))
-		if item.source.kind == "topic-section" {
+		if item.source.kind == "memory" do append(&memory_ids, strings.clone(item.source.id, ta))
+		if item.source.kind == "topic-section" && !owner_view {
 			recall_topic_record_use(&state.index,item.source.id)
 			if topic_ids != nil do append(topic_ids,strings.clone(item.source.id,ta))
 		}
@@ -161,7 +178,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 	if timing != nil do timing.render = time.tick_since(render_start)
 	response_start := recall_timing_start(timing)
 	defer if timing != nil do timing.response = time.tick_since(response_start)
-	return bridge_local_response_data(request_id, string(wire)), ids[:]
+	return string(encoded), memory_ids[:], "", ""
 }
 
 bridge_recall_index_admission :: proc(state: ^Task_Chain_Search_State) -> (i64, bool) {

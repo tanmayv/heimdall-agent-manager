@@ -310,3 +310,128 @@ export async function searchTaskChainsEncrypted(
     controllers.forEach((controller) => controller.abort());
   }
 }
+
+/** One recalled item, as `Agent_Recall_Item` in src/contracts/agent_recall.odin. */
+export type PaletteRecallItem = {
+  source: {
+    kind: string;
+    id: string;
+    project_id: string;
+    chain_id: string;
+    task_id: string;
+    updated_at: string;
+    /** Set for a message: the conversation that opens it. */
+    conversation_id?: string;
+  };
+  title: string;
+  excerpt: string;
+  score: number;
+};
+
+/** `Agent_Recall_Bundle`: mode is `lexical` or `hybrid`. */
+export type PaletteRecallBundle = {
+  items: PaletteRecallItem[];
+  warnings: string[];
+  mode: string;
+  model_fingerprint: string;
+  token_budget: number;
+  estimated_tokens: number;
+};
+
+export type PaletteRecallResponse = {
+  op: 'recall';
+  request_id: string;
+  bridge_id: string;
+  bundle: PaletteRecallBundle;
+};
+
+export const PALETTE_RECALL_MAX_LIMIT = 20;
+
+/**
+ * Owner recall for the command palette (op `recall` on the sealed search relay).
+ * Like task-chain search, the query and excerpts are sealed end to end, so the
+ * Hub forwards them without reading them. Picks the first online, unlocked
+ * search Bridge and hedges to a second.
+ */
+export async function recallEncrypted(
+  query: string,
+  ownerId: string,
+  options: { scopes?: string; chainIds?: string; limit?: number; signal?: AbortSignal } = {},
+): Promise<PaletteRecallResponse> {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) throw new ApiError('Enter at least two characters', 400, 'query_too_short');
+  const limit = options.limit ?? 10;
+  if (limit < 1 || limit > PALETTE_RECALL_MAX_LIMIT) throw new ApiError('Recall limit exceeded', 400, 'limit_exceeded');
+  const key = await activeSearchKey();
+  let candidates = searchCandidates(await readBridgeRows());
+  if (!candidates.length) candidates = searchCandidates(await readBridgeRows({ fresh: true }));
+  if (!candidates.length) throw new ApiError('No unlocked search Bridge is online', 409, 'bridge_offline');
+
+  const requestId = crypto.randomUUID();
+  const expiresAtMs = Date.now() + DEADLINE_MS;
+  const controllers = candidates.map(() => new AbortController());
+  const abortAll = () => controllers.forEach((controller) => controller.abort());
+  options.signal?.addEventListener('abort', abortAll, { once: true });
+  const payload: Record<string, unknown> = { op: 'recall', request_id: requestId, query: trimmed, limit };
+  if (options.scopes) payload.scopes = options.scopes;
+  if (options.chainIds) payload.chain_ids = options.chainIds;
+  // Bridges asked and not answered yet. If the caller aborts, each is told to skip
+  // this request if it is still queued, so a superseded recall never runs.
+  const unanswered = new Set<string>();
+  const attempt = (index: number) => {
+    const bridgeId = String(candidates[index].bridge_id || candidates[index].id);
+    unanswered.add(bridgeId);
+    return relaySealed<PaletteRecallResponse>(bridgeId, ownerId, requestId, expiresAtMs, payload, key, controllers[index].signal)
+      .finally(() => { if (!controllers[index].signal.aborted) unanswered.delete(bridgeId); });
+  };
+  const cancelUnanswered = () => { for (const bridgeId of unanswered) cancelRelay(bridgeId, requestId); unanswered.clear(); };
+  options.signal?.addEventListener('abort', cancelUnanswered, { once: true });
+  // No hedge: recall is slow, so a timed hedge would almost always fire and double
+  // the bridge work. A second bridge is asked only after the first one fails.
+  try {
+    return await firstValidWithFailover(
+      () => attempt(0),
+      candidates.length > 1 ? () => attempt(1) : undefined,
+      DEADLINE_MS,
+      () => options.signal?.aborted === true,
+    );
+  } finally {
+    abortAll();
+    options.signal?.removeEventListener('abort', abortAll);
+    options.signal?.removeEventListener('abort', cancelUnanswered);
+  }
+}
+
+/**
+ * Tell a bridge to skip a sealed relay request the caller gave up on. Carries only
+ * the outer correlation (bridge and request id); fire-and-forget.
+ */
+export function cancelRelay(bridgeId: string, requestId: string): void {
+  void fetch(apiUrl('/task-chains/search/relay/cancel'), {
+    method: 'POST', credentials: 'include', keepalive: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bridge_id: bridgeId, request_id: requestId }),
+  }).catch(() => undefined);
+}
+
+/** Primary first; the backup runs only if the primary fails, inside the same deadline. */
+export async function firstValidWithFailover<T>(
+  primary: () => Promise<T>,
+  backup: (() => Promise<T>) | undefined,
+  deadlineMs: number,
+  cancelled: () => boolean = () => false,
+): Promise<T> {
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    deadlineTimer = setTimeout(() => reject(new ApiError('Search deadline exceeded', 504, 'deadline_exceeded')), deadlineMs);
+  });
+  const chain = primary().catch((error) => {
+    if (!backup || cancelled()) throw error;
+    return backup();
+  });
+  try {
+    return await Promise.race([chain, deadline]);
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+  }
+}

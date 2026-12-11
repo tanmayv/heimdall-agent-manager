@@ -97,6 +97,10 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 	if request_id == "" || owner_user_id == "" || bridge_id != bridge_config.daemon_id || expires_at_ms < now_ms || expires_at_ms > now_ms + 5_000 || len(envelope) > 32_768 {
 		task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return
 	}
+	// The owner aborted this request while it waited in the queue: skip it unopened.
+	if task_chain_search_cancel_requested(owner_user_id, request_id) {
+		task_chain_search_send_error(conn, command_id, request_id, "cancelled"); return
+	}
 	kr, key_ok := bridge_read_vault_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !key_ok { task_chain_search_send_error(conn, command_id, request_id, "vault_locked"); return }
@@ -116,6 +120,13 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 		after, _ := bridge_provider_json_extract_int(plain, "after")
 		response_plain, code := recall_citations_read_response({conversation_id, task_id, i64(after), limit if limit_ok else 0}, request_id, bridge_id)
 		defer delete(response_plain)
+		if code != "" { task_chain_search_send_error(conn, command_id, request_id, code); return }
+		task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
+		return
+	}
+	if op == "recall" {
+		response_plain, code := task_chain_search_recall_response(plain, owner_user_id, request_id, bridge_id)
+		defer recall_feed_destroy_plain(response_plain)
 		if code != "" { task_chain_search_send_error(conn, command_id, request_id, code); return }
 		task_chain_search_send_sealed(conn, command_id, request_id, response_plain, &kr, epoch, owner_user_id, bridge_id, expires_at_ms)
 		return

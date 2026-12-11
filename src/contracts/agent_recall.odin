@@ -19,6 +19,8 @@ Agent_Recall_Request :: struct {
 Agent_Recall_Provenance :: struct {
 	kind, id: string,
 	project_id, chain_id, task_id, updated_at: string,
+	// Set for a message: the conversation that opens it.
+	conversation_id: string `json:"conversation_id,omitempty"`,
 }
 
 Agent_Recall_Item :: struct {
