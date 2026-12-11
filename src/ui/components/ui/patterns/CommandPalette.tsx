@@ -45,7 +45,7 @@ import {
   getActiveVaultKey,
 } from '../../../store/vaultSlice';
 import { isVaultArmored, decryptVaultText } from '../../../utils/vaultContent';
-import { batchDecryptTitles, type RawSearchItemInput } from '../../../utils/vaultSearch';
+import { chainTitlesToDecrypt, decryptChainTitlesOnce } from '../../../utils/vaultSearch';
 import { VaultText, useDecryptedText } from '../../vault/VaultText';
 import { Badge, Icon, Kbd, Spinner, StatusDot, type IconName } from '../primitives';
 import { runtimeStatusToTone } from './RuntimeChip';
@@ -185,39 +185,16 @@ export function CommandPalette({
     }
   });
 
-  // Batch decrypt any armored task chain titles in chainGroups not yet decrypted in searchChains
+  // Batch decrypt any armored task chain titles in chainGroups not yet decrypted in searchChains.
+  // Only while open: the shell already pre-warms the same groups in the background, and
+  // the palette stays mounted while closed.
   useEffect(() => {
-    if (!activeVaultKey) return;
-    const toDecrypt: RawSearchItemInput[] = [];
-    for (const g of chainGroups) {
-      for (const ch of g.chains) {
-        const id = ch.chainId;
-        const rawTitle = ch.title || '';
-        const searchItem = searchChains[id];
-        const isArmored = isVaultArmored(rawTitle);
-        const needsDecryption =
-          isArmored &&
-          (!searchItem ||
-            !searchItem.decryptedTitle ||
-            isVaultArmored(searchItem.decryptedTitle));
-
-        if (needsDecryption) {
-          toDecrypt.push({
-            id,
-            type: 'chain',
-            rawTitle,
-            projectId: ch.projectId || g.projectId,
-            status: ch.status,
-            updatedAt: ch.updatedAt,
-          });
-        }
-      }
-    }
-
+    if (!open || !activeVaultKey) return;
+    const toDecrypt = chainTitlesToDecrypt(chainGroups, searchChains, activeVaultKey);
     if (toDecrypt.length === 0) return;
 
     let canceled = false;
-    batchDecryptTitles(toDecrypt, activeVaultKey)
+    decryptChainTitlesOnce(toDecrypt, activeVaultKey)
       .then((decryptedItems) => {
         if (!canceled && decryptedItems.length > 0) {
           dispatch(setBulkChainTitles(decryptedItems));
@@ -230,7 +207,7 @@ export function CommandPalette({
     return () => {
       canceled = true;
     };
-  }, [chainGroups, searchChains, activeVaultKey, dispatch]);
+  }, [open, chainGroups, searchChains, activeVaultKey, dispatch]);
 
   const [decryptedProjectNames, setDecryptedProjectNames] = useState<Record<string, string>>({});
 
