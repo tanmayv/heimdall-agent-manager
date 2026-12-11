@@ -586,6 +586,8 @@ ctl_v2_chat :: proc(endpoint, token: string, tokens, args: []string) {
 	switch verb {
 	case "", "read":
 		ctl_agentmode_chat_fetch(endpoint, token, "read", args)
+	case "catchup", "catch-up":
+		ctl_agentmode_chat_catchup(endpoint, token, args)
 	case "send":
 		to := option_value(args, "--to", "")
 		body := option_value(args, "--body", "")
@@ -2476,6 +2478,9 @@ print_help_chat :: proc() {
 	fmt.println("VERBS")
 	fmt.println("  read [--limit N] [--since T] [--include-read] [--transcript]   Read messages.")
 	fmt.println("      [--agent-instance-id <inst-id>]   Read another agent's inbox (same owner). Default: your own inbox.")
+	fmt.println("  catchup [--budget-tokens N]                                    After a relaunch: your previous run's note,")
+	fmt.println("                                                                 recent messages (newest first) and your task,")
+	fmt.println("                                                                 within about N tokens (default 16000). Marks nothing read.")
 	fmt.println("  send --to <user|agent-instance-id> --body <t> | --stdin        Send a message.")
 	fmt.println("      [--options <a,b> | --option <opt>] [--expected-answers <...>] [--choices <...>]")
 	fmt.println("      [--actions <a,b> | --action <act>]")
