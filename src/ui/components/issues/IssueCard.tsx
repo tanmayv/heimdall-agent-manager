@@ -3,6 +3,7 @@ import { CollectionCard, CollectionCardMenu, CollectionCardTitle, Icon, StatusPi
 import type { Issue } from '../../api/endpoints/issues';
 import { absoluteTime, issueSnippet, issueStatus, issueTitle, relativeTime, scopeLabel, statusLabel, statusTone } from './issueModel';
 import { VaultText } from '../vault/VaultText';
+import { useIssueNames } from './issueNames';
 
 export interface IssueCardProps {
   issue: Issue;
@@ -27,6 +28,7 @@ export function IssueCard({ issue, href, onOpen, onVoteToggle, onEdit, onDelete,
   const targetId = String(issue?.target_id || issue?.targetId || '');
   const chainId = String(issue?.chain_id || issue?.chainId || '');
   const createdBy = String(issue?.created_by || issue?.createdBy || '');
+  const names = useIssueNames(issue);
   const votes = Number(issue?.vote_count ?? issue?.voteCount ?? 0);
   const comments = Number(issue?.comment_count ?? issue?.commentCount ?? 0);
   const voted = Boolean(issue?.has_voted ?? issue?.hasVoted);
@@ -66,9 +68,13 @@ export function IssueCard({ issue, href, onOpen, onVoteToggle, onEdit, onDelete,
         </p>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted">
           <StatusPill tone={statusTone(status)}>{statusLabel(status)}</StatusPill>
-          <code className="min-w-0 max-w-full truncate rounded-[var(--radius-sm)] bg-neutral-soft px-1.5 py-0.5 font-mono text-code-sm text-primary">
-            {scopeLabel(scopeType).toLowerCase()}{targetId ? `: ${targetId}` : ''}
-          </code>
+          <span
+            title={targetId || undefined}
+            data-debug-id={`issue-card-scope-${id}`}
+            className="min-w-0 max-w-full truncate rounded-[var(--radius-sm)] bg-neutral-soft px-1.5 py-0.5 text-caption text-primary"
+          >
+            {scopeLabel(scopeType)}{targetId ? `: ${names.target}` : ''}
+          </span>
           {chainId ? (
             <a
               data-row-control
@@ -83,8 +89,8 @@ export function IssueCard({ issue, href, onOpen, onVoteToggle, onEdit, onDelete,
           <span className="inline-flex shrink-0 items-center gap-1" title={`${comments} ${comments === 1 ? 'comment' : 'comments'}`}>
             <Icon name="chat" size="sm" />{comments}
           </span>
-          <span className="ml-auto shrink-0 whitespace-nowrap" title={absoluteTime(updatedAt)} data-debug-id={`issue-card-time-${id}`}>
-            {createdBy ? `${createdBy} · ` : ''}{relativeTime(updatedAt)}
+          <span className="ml-auto shrink-0 whitespace-nowrap" title={[createdBy, absoluteTime(updatedAt)].filter(Boolean).join(' · ')} data-debug-id={`issue-card-time-${id}`}>
+            {createdBy ? `${names.actor} · ` : ''}{relativeTime(updatedAt)}
           </span>
         </div>
       </div>

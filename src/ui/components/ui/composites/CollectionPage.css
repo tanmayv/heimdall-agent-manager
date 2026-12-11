@@ -89,3 +89,18 @@
 }
 
 .ui-collection-card[hidden] { display: none; }
+
+/*
+ * The tab strip scrolls sideways on narrow screens, but shows no scroll bar.
+ * Each tab sits 1px over the strip's bottom border (`-mb-px`) so the active
+ * underline covers it; without `overflow-y: hidden` that 1px made the strip
+ * scroll vertically and drew a scroll bar beside the last tab.
+ */
+.ui-collection-tabs {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.ui-collection-tabs::-webkit-scrollbar {
+  display: none;
+}
