@@ -707,3 +707,40 @@ delivery_scratch_path :: proc(home, task_id: string) -> string {
 delivery_git :: proc() -> WD_Git {
 	return WD_Git{run = wd_git_process, run_errors = wd_git_process_errors}
 }
+
+// ---- a project's checkout (projects that live in their repos) ---------------
+
+// bridge_project_repo_workdir turns a launch's project path into a folder.
+// A plain folder comes back as it is (is_repo false). A repo path
+// (domain.PROJECT_REPO_PATH_PREFIX) is the machine's own checkout of the repo
+// when one is linked and is a working tree, else a worktree of the managed
+// clone on its own branch heimdall/project-<project>, made once and reused.
+bridge_project_repo_workdir :: proc(project_path, project_id: string) -> (path: string, is_repo: bool, ok: bool, detail: string) {
+	return bridge_project_repo_workdir_with(delivery_git(), delivery_home(), project_path, project_id)
+}
+
+bridge_project_repo_workdir_with :: proc(g: WD_Git, home, project_path, project_id: string) -> (path: string, is_repo: bool, ok: bool, detail: string) {
+	if !domain.project_path_is_repo(project_path) do return project_path, false, true, ""
+	r: domain.Project_Repo_Path
+	if json.unmarshal(transmute([]u8)project_path[len(domain.PROJECT_REPO_PATH_PREFIX):], &r, allocator = context.temp_allocator) != nil || !delivery_id_ok(r.repo_id) {
+		return "", true, false, "the project's repository is not readable"
+	}
+	if !delivery_id_ok(project_id) do return "", true, false, "the project id is not valid"
+	spec := Delivery_Repo_Spec{repo_id = r.repo_id, name = r.name, vcs = r.vcs if r.vcs != "" else "git", remote_url = r.remote_url,
+		clone_url = r.clone_url, dest = r.dest, branch = strings.concatenate({"heimdall/project-", project_id}, context.temp_allocator)}
+	// The user's own checkout (ham-ctl repo link, or a folder project that
+	// became a repo) is used as it is.
+	links := delivery_links_read(home)
+	if linked, has := links[spec.repo_id]; has && delivery_clone_matches(g, linked, spec, true) && bridge_taskv2_is_checkout_root(linked) {
+		return strings.clone(linked, context.temp_allocator), true, true, ""
+	}
+	// A local-only repo (no remote) is the folder its clone URL names.
+	hint := spec.clone_url if spec.remote_url == "" else ""
+	clone, _ := delivery_resolve_clone(g, home, spec, hint)
+	if hint != "" && clone == hint && bridge_taskv2_is_checkout_root(clone) do return strings.clone(clone, context.temp_allocator), true, true, ""
+	workdir := delivery_worktree_path(home, spec, strings.concatenate({"project-", project_id}, context.temp_allocator))
+	if _, eok, edetail := delivery_ensure_worktree(g, home, spec, "", clone, workdir); !eok {
+		return "", true, false, strings.concatenate({"could not prepare a checkout of ", spec.name, ": ", edetail}, context.temp_allocator)
+	}
+	return workdir, true, true, ""
+}

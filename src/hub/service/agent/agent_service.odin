@@ -12,6 +12,7 @@ import contracts "odin_test:contracts"
 import dbt "odin_test:hub/platform/dbtelemetry"
 import bootcache "odin_test:hub/bootcache"
 import domain "odin_test:hub/domain"
+import libvcs "odin_test:lib/vcs"
 import iface "odin_test:hub/repository/iface"
 import placement "odin_test:hub/service/placement"
 import provider_service "odin_test:hub/service/provider"
@@ -25,6 +26,8 @@ import jsonx "odin_test:lib/jsonx"
 
 Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
+	// A project with no folder launches in a checkout of its primary repo.
+	delivery_repos: ^iface.Delivery_Records_Repository,
 	reconfiguration_mutex: sync.Mutex,
 	// Instances with a force stop or force restart in flight (force_reset.odin).
 	force_reset_mutex: sync.Mutex,
@@ -1974,7 +1977,38 @@ resolve_project_path_for_launch :: proc(service: ^Agent_Service, owner: domain.U
 	if !path_ok && path_err.code != .Not_Found do return "", false, path_err
 	// REQ-PROJ-FALLBACK-1: an absent or empty per-Bridge override inherits the
 	// project's default path instead of preventing the launch.
-	return project.default_path, true, domain.Domain_Error{}
+	if strings.trim_space(project.default_path) != "" do return project.default_path, true, domain.Domain_Error{}
+	// No folder: the project lives in its repos. The Bridge resolves the
+	// primary repo to a checkout on its machine at launch.
+	if repo, has, rerr := project_primary_repo(service, owner, project); has {
+		return domain.project_repo_launch_path(repo), true, domain.Domain_Error{}
+	} else if rerr.code != .None {
+		return "", false, rerr
+	}
+	return "", false, domain.domain_error(.Validation_Failed, "this project has no folder or repository to work in: add a repository or a folder to the project")
+}
+
+repo_url_identity :: proc(norm: string) -> string {
+	if i := strings.index(norm, "://"); i >= 0 do return norm[i + 3:]
+	return norm
+}
+
+// project_primary_repo is the repo the project's repo URL names, else its
+// oldest linked repo.
+project_primary_repo :: proc(service: ^Agent_Service, owner: domain.User_ID, project: domain.Project) -> (domain.Repo, bool, domain.Domain_Error) {
+	if service.delivery_repos == nil || service.delivery_repos.list_repos == nil do return {}, false, {}
+	repos, err := service.delivery_repos.list_repos(service.delivery_repos.ctx, string(owner), string(project.project_id))
+	if err.code != .None do return {}, false, err
+	// https and ssh spellings of one remote name the same repo.
+	if named := repo_url_identity(libvcs.normalize_repo_url(project.repo_url)); named != "" {
+		for r in repos do if repo_url_identity(r.remote_url_norm) == named do return r, true, {}
+	}
+	best := -1
+	for r, i in repos {
+		if best < 0 || r.created_at < repos[best].created_at || (r.created_at == repos[best].created_at && r.repo_id < repos[best].repo_id) do best = i
+	}
+	if best < 0 do return {}, false, {}
+	return repos[best], true, {}
 }
 
 publish_state_string :: proc(state: domain.Publish_State) -> string { if state == .Published do return "published"; return "draft" }
@@ -2464,7 +2498,7 @@ bootstrap_manifest_json_for_bridge :: proc(service: ^Agent_Service, owner: domai
 	project_repo := ""
 	project_vcs := ""
 	project_desc := ""
-	project_path := inst.project_path
+	project_path := domain.project_path_display(inst.project_path)
 	if inst.project_id != "" && service.projects != nil {
 		if project, project_ok, _ := iface.project_get(service.projects, inst.project_id); project_ok {
 			project_name = project.name

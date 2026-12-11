@@ -539,6 +539,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		graph.bridge_update_catalog.release_get = bridge_service.bridge_catalog_http_get
 	}
 	graph.agents = agent_service.new_agent_service_with_runtime(&graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.content, &graph.repos.taskchains, bridge_command_sink, &graph.bridge_runtime_registry, &graph.clock, &graph.ids)
+	graph.agents.delivery_repos = &graph.repos.delivery_records
 	graph.agents.event_bus = &graph.event_bus
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.agents.providers = &graph.provider_repo
@@ -787,7 +788,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.delivery_records_handlers = http.Delivery_Records_Handlers{auth = &graph.auth, task_engine = &graph.task_engine, repo = &graph.repos.delivery_records, event_bus = &graph.event_bus, bridges = &graph.bridges, bridge_runtime_registry = &graph.bridge_runtime_registry}
 	graph.forge_handlers = http.Forge_Handlers{auth = &graph.auth, forge = &graph.repos.forge, delivery = &graph.delivery_records_handlers, api = http.FORGE_GITHUB_API,
 		config = http.Forge_GitHub_Config{app_slug = config.github_app_slug, client_id = config.github_client_id, client_secret = config.github_client_secret,
-			webhook_secret = config.github_webhook_secret, web_url = config.github_web_url, api_url = config.github_api_url, public_app_origin = config.public_app_origin}}
+			webhook_secret = config.github_webhook_secret, web_url = config.github_web_url, api_url = config.github_api_url, public_app_origin = config.public_app_origin,
+			private_key = config.github_private_key}}
 	graph.search_handlers = http.Search_Handlers{auth = &graph.auth, search = &graph.search}
 	graph.skills_handlers = http.Skills_Handlers{auth = &graph.auth}
 	graph.push_handlers = http.Push_Handlers{auth = &graph.auth, push = &graph.push, vapid_public_key = config.vapid_public_key}
@@ -1497,6 +1499,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/forge/github", rawptr(&graph.forge_handlers), http.forge_github_status_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/forge/github/connect", rawptr(&graph.forge_handlers), http.forge_github_connect_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/forge/github/callback", rawptr(&graph.forge_handlers), http.forge_github_callback_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/forge/github/repositories", rawptr(&graph.forge_handlers), http.forge_github_repositories_handler)
 	http.router_add(&graph.router, "DELETE", "/api/v1/forge/github/installations/*", rawptr(&graph.forge_handlers), http.forge_github_unlink_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/forge/github/webhook", rawptr(&graph.forge_handlers), http.forge_github_webhook_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/self/revoke", rawptr(&graph.bridge_handlers), http.bridge_self_revoke_handler)

@@ -328,3 +328,46 @@ VALUES('proj_none','%s','None','none','https://github.com/acme/other','none','',
 	all, _ := f.delivery.list_repos(f.delivery.ctx, owner, "")
 	testing.expect_value(t, len(all), 1)
 }
+
+fg_token_calls: int
+
+@(test)
+test_forge_github_repositories_list_linked_installations :: proc(t: ^testing.T) {
+	f := fg_setup(t)
+	defer fg_close(f)
+	fg_token_calls = 0
+	f.h.api.installation_token = proc(c: Forge_GitHub_Config, id: i64, now: i64) -> (string, i64, bool) {
+		fg_token_calls += 1
+		if id == 43 do return "", 0, false // uninstalled on GitHub
+		return fmt.tprintf("ghs_%d", id), now + 3_600_000, true
+	}
+	f.h.api.list_repositories = proc(c: Forge_GitHub_Config, token: string) -> ([]Forge_GitHub_Repository_Info, bool) {
+		if token != "ghs_42" do return nil, false
+		out := make([]Forge_GitHub_Repository_Info, 3, context.temp_allocator)
+		out[0] = {name = "app", full_name = "acme/app", default_branch = "main", clone_url = "https://github.com/acme/app.git", html_url = "https://github.com/acme/app", private = true}
+		out[0].owner.login, out[0].owner.type = "acme", "Organization"
+		out[1] = {name = "bad", full_name = "acme/bad", clone_url = "http://insecure", html_url = "https://github.com/acme/bad"}
+		out[2] = out[0] // listed twice: shown once
+		return out, true
+	}
+	list := forge_github_repositories_handler(&f.h, wire_cookie_request(f.wire, "GET", "/api/v1/forge/github/repositories", ""))
+	testing.expect_value(t, list.status, 409) // no private key yet
+	testing.expect(t, strings.contains(list.body, "forge_repositories_unavailable"), list.body)
+	status := forge_github_status_handler(&f.h, wire_cookie_request(f.wire, "GET", "/api/v1/forge/github", ""))
+	testing.expect(t, strings.contains(status.body, `"can_list_repositories":false`), status.body)
+
+	f.h.config.private_key = "-----BEGIN PRIVATE KEY-----"
+	fg_link(t, f, string(f.wire.owner), 42)
+	fg_link(t, f, string(f.wire.owner), 43)
+	fg_link(t, f, "someone_else", 44)
+	list = forge_github_repositories_handler(&f.h, wire_cookie_request(f.wire, "GET", "/api/v1/forge/github/repositories", ""))
+	testing.expectf(t, list.status == 200, "%d %s", list.status, list.body)
+	testing.expect_value(t, strings.count(list.body, `"full_name":"acme/app"`), 1)
+	testing.expect(t, !strings.contains(list.body, "acme/bad"), "non-https clone URLs are dropped")
+	testing.expect(t, strings.contains(list.body, `"private":true`) && strings.contains(list.body, `"owner_type":"Organization"`) && strings.contains(list.body, `"default_branch":"main"`), list.body)
+	testing.expect(t, strings.contains(list.body, `"partial":true`), "installation 43 failed")
+	testing.expect_value(t, fg_token_calls, 2) // 44 belongs to someone else
+	// The token is reused within its hour.
+	_ = forge_github_repositories_handler(&f.h, wire_cookie_request(f.wire, "GET", "/api/v1/forge/github/repositories", ""))
+	testing.expect_value(t, fg_token_calls, 3) // only the failed one is asked again
+}

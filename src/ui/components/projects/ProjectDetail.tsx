@@ -489,7 +489,9 @@ export function ProjectDetailBody({
         )}
       </Card>
 
-      <BridgePathsCard record={record} />
+      {/* A project that lives in its repos has no folder: the Repos card says
+          where each machine checks it out. */}
+      {record.defaultPath || record.bridgePaths.length ? <BridgePathsCard record={record} /> : null}
       <ProjectReposCard projectId={record.projectId} projectUrl={record.repoUrl || ''} />
     </>
   );

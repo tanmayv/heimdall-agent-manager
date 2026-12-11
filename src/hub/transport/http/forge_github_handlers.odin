@@ -33,6 +33,9 @@ Forge_GitHub_Config :: struct {
 	web_url, api_url: string,
 	// Where the browser goes after connecting (the app's origin); "" = this hub.
 	public_app_origin: string,
+	// The app's private key (PEM): signs the app's JWT for installation tokens,
+	// which list repositories. Optional: without it the picker isn't offered.
+	private_key: string,
 }
 
 forge_github_configured :: proc(c: Forge_GitHub_Config) -> bool {
@@ -49,6 +52,9 @@ Forge_GitHub_Installation_Info :: struct {
 Forge_GitHub_Api :: struct {
 	exchange_code:      proc(c: Forge_GitHub_Config, code: string) -> (token: string, ok: bool),
 	list_installations: proc(c: Forge_GitHub_Config, token: string) -> (out: []Forge_GitHub_Installation_Info, ok: bool),
+	// Installation-scoped calls (forge_github_repos.odin).
+	installation_token: proc(c: Forge_GitHub_Config, installation_id: i64, now_ms: i64) -> (token: string, expires_ms: i64, ok: bool),
+	list_repositories:  proc(c: Forge_GitHub_Config, token: string) -> (out: []Forge_GitHub_Repository_Info, ok: bool),
 }
 
 Forge_Handlers :: struct {
@@ -58,6 +64,7 @@ Forge_Handlers :: struct {
 	config:   Forge_GitHub_Config,
 	api:      Forge_GitHub_Api,
 	now_ms:   proc() -> i64, // tests
+	tokens:   Forge_Token_Cache,
 }
 
 forge_now_ms :: proc(h: ^Forge_Handlers) -> i64 {
@@ -99,7 +106,8 @@ forge_github_status_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Forge_Handlers)(ctx)
 	auth, ok, refusal := forge_require_user(h, req)
 	if !ok do return refusal
-	out := contracts.Forge_GitHub_Status_Wire{configured = forge_github_configured(h.config), app_slug = h.config.app_slug}
+	out := contracts.Forge_GitHub_Status_Wire{configured = forge_github_configured(h.config), app_slug = h.config.app_slug,
+		can_list_repositories = forge_github_configured(h.config) && h.config.private_key != ""}
 	rows, err := h.forge.list_github(h.forge.ctx, auth.user_id)
 	if err.code != .None do return respond_error(err, req.request_id)
 	list := make([]contracts.Forge_GitHub_Installation_Wire, len(rows), context.temp_allocator)
@@ -374,4 +382,5 @@ forge_github_list_installations :: proc(c: Forge_GitHub_Config, token: string) -
 	return out.installations, true
 }
 
-FORGE_GITHUB_API :: Forge_GitHub_Api{exchange_code = forge_github_exchange_code, list_installations = forge_github_list_installations}
+FORGE_GITHUB_API :: Forge_GitHub_Api{exchange_code = forge_github_exchange_code, list_installations = forge_github_list_installations,
+	installation_token = forge_github_installation_token, list_repositories = forge_github_list_repositories}

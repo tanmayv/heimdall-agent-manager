@@ -3052,6 +3052,15 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// A staged failure surfaces the stage + HTTP status instead of a generic string.
 	descriptor := bridge_bootstrap_descriptor_from_launch(command_json)
 	if strings.trim_space(descriptor.provider) == "" do descriptor.provider = provider
+	// A project that lives in its repos launches in a checkout of its primary
+	// repo on this machine (cloned and checked out on first use).
+	if workdir, is_repo, repo_ok, repo_detail := bridge_project_repo_workdir(descriptor.project_path, descriptor.project_id); is_repo {
+		if !repo_ok {
+			fmt.println("bridge launch_agent project checkout failed", "instance=", instance_id, "detail=", repo_detail)
+			return false, repo_detail, bridge_error(.agent_launch_failed, .unsupported)
+		}
+		descriptor.project_path = workdir
+	}
 	// Every launch that reaches this point starts the provider with an empty
 	// context; resumed sessions (ACP retry/reattach, confirmed duplicates)
 	// returned above. Hints shown to the previous session may be shown again.

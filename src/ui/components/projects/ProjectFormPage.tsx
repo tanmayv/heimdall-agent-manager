@@ -21,6 +21,11 @@
  *     the section says so rather than letting a user think Save covers it. On
  *     create the section is a placeholder: there is no project id to hang a path
  *     on yet.
+ *
+ *  3. **A project lives in its repositories** (the default), or in a folder
+ *     when it has no code. Repos are picked from GitHub when it is connected
+ *     (ProjectRepositoriesField); each machine checks them out itself, so no
+ *     path is asked for. A folder project keeps the path fields.
  */
 import React from 'react';
 import {
@@ -41,6 +46,13 @@ import {
   Textarea,
 } from '@ui';
 import BridgeDirectoryPicker from '../BridgeDirectoryPicker';
+import { ProjectRepositoriesField, chosenFromRepo, repoKey as repoKeyOf, type ChosenRepo } from './ProjectRepositoriesField';
+import {
+  useCreateRepoMutation,
+  useLinkRepoProjectMutation,
+  useListReposQuery,
+  useUnlinkRepoProjectMutation,
+} from '../../api/endpoints/delivery';
 import {
   normalizeProject,
   projectErrorText,
@@ -74,6 +86,9 @@ interface FormState {
   repoUrl: string;
   vcsKind: string;
   defaultPath: string;
+  /** Where the project lives: its repositories, or a folder (no code). */
+  mode: 'repos' | 'folder';
+  repos: ChosenRepo[];
 }
 
 const EMPTY_FORM: FormState = {
@@ -82,6 +97,8 @@ const EMPTY_FORM: FormState = {
   repoUrl: '',
   vcsKind: '',
   defaultPath: '',
+  mode: 'repos',
+  repos: [],
 };
 
 /* ------------------------------------------------------------------ *
@@ -183,26 +200,34 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
 
   const [createProject] = useCreateProjectMutation();
   const [updateProject] = useUpdateProjectMutation();
+  const [createRepo] = useCreateRepoMutation();
+  const [linkRepo] = useLinkRepoProjectMutation();
+  const [unlinkRepo] = useUnlinkRepoProjectMutation();
+  const linkedQuery = useListReposQuery({ projectId: projectId || '' }, { skip: !projectId });
 
   /** What the record held when the form was seeded — the clear-guard's reference. */
   const originalRef = React.useRef<FormState>(EMPTY_FORM);
 
   // Seed from the record once it arrives. Keyed on identity, never on the whole
   // record: re-seeding on a cache refresh would clobber edits in progress.
+  const linkedRepos = linkedQuery.data;
   React.useEffect(() => {
-    if (!record) return;
+    if (!record || (projectId && !linkedRepos)) return;
+    const chosen = orderPrimaryFirst((linkedRepos || []).map(chosenFromRepo), record.repoUrl);
     const next: FormState = {
       name: record.name,
       description: record.description,
       repoUrl: record.repoUrl,
       vcsKind: record.vcsKind,
       defaultPath: record.defaultPath,
+      mode: !chosen.length && record.defaultPath ? 'folder' : 'repos',
+      repos: chosen,
     };
     setForm(next);
     originalRef.current = next;
     setDirty(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [record?.projectId]);
+  }, [record?.projectId, Boolean(linkedRepos)]);
 
   const guard = useUnsavedChangesGuard(dirty);
 
@@ -219,22 +244,25 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
   function validate(): boolean {
     const next: Partial<Record<ProjectFormField, string>> = {};
     if (!form.name.trim()) next.name = 'Give the project a name.';
-    if (!form.defaultPath.trim()) next.defaultPath = 'Choose the folder this project lives in.';
-    if (!looksLikeRepoUrl(form.repoUrl)) next.repoUrl = "That doesn't look like a repository URL.";
+    if (form.mode === 'folder' && !form.defaultPath.trim()) next.defaultPath = 'Choose the folder this project lives in.';
+    if (form.mode === 'repos' && !form.repos.length) next.repos = 'Add a repository, or use a folder instead.';
+    for (const repo of form.repos) {
+      if (!repo.repoId && !looksLikeRepoUrl(repo.url)) next.repos = `${repo.url} doesn't look like a repository URL.`;
+    }
 
     // The clear-guard: only on EDIT, and only for a field that HAD a value and is
     // now empty. On create an empty optional field is simply absent.
     if (editing) {
       const original = originalRef.current;
       if (original.description.trim() && !form.description.trim()) next.description = CANNOT_CLEAR_MESSAGE;
-      if (original.repoUrl.trim() && !form.repoUrl.trim()) next.repoUrl = CANNOT_CLEAR_MESSAGE;
-      if (original.vcsKind.trim() && !form.vcsKind.trim()) next.vcsKind = CANNOT_CLEAR_MESSAGE;
+      if (form.mode === 'folder' && original.repoUrl.trim() && !form.repoUrl.trim()) next.repoUrl = CANNOT_CLEAR_MESSAGE;
     }
 
     setErrors(next);
     // The first failing field is focused.
     if (next.name) nameRef.current?.focus();
     else if (next.defaultPath) pathRef.current?.focus();
+    else if (next.repos) document.querySelector<HTMLInputElement>('[data-debug-id="project-form-repo-search"]')?.focus();
     else if (next.repoUrl) repoRef.current?.focus();
     else if (next.description) descriptionRef.current?.focus();
     return Object.keys(next).length === 0;
@@ -250,26 +278,48 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
   async function save() {
     if (!validate()) return;
     setSaving(true);
+    // The primary repo's URL is the project's repo URL: the hub tracks it and
+    // launches chats in a checkout of it.
+    const primary = form.mode === 'repos' ? form.repos[0] : undefined;
     const payload = {
       name: form.name.trim(),
       description: form.description.trim(),
-      repo_url: form.repoUrl.trim(),
-      vcs_kind: form.vcsKind.trim(),
-      default_path: form.defaultPath.trim(),
+      repo_url: primary ? primary.url : form.repoUrl.trim(),
+      vcs_kind: primary ? 'git' : form.vcsKind.trim(),
+      default_path: form.mode === 'folder' ? form.defaultPath.trim() : '',
     };
     try {
+      let id = projectId as string;
       if (!editing) {
         const created = await createProject(payload as any).unwrap();
-        const newId = String(created?.project_id || created?.projectId || '');
-        guard.leaveTo(newId ? projectViewHref(newId) : projectListHref());
-        return;
+        id = String(created?.project_id || created?.projectId || '');
+      } else {
+        await updateProject({ projectId: id, ...payload } as any).unwrap();
       }
-      await updateProject({ projectId: projectId as string, ...payload } as any).unwrap();
-      guard.leaveTo(projectViewHref(projectId as string));
+      if (id && form.mode === 'repos') await syncRepos(id);
+      guard.leaveTo(id ? projectViewHref(id) : projectListHref());
     } catch (err) {
       applyServerError(err);
     } finally {
       setSaving(false);
+    }
+  }
+
+  /** Links the chosen repos to the project (adding new ones) and unlinks the dropped ones. */
+  async function syncRepos(id: string) {
+    const before = new Map((linkedRepos || []).map((r) => [r.repo_id, r]));
+    const keep = new Set<string>();
+    for (const repo of form.repos) {
+      if (repo.repoId) {
+        keep.add(repo.repoId);
+        if (!before.has(repo.repoId)) await linkRepo({ repoId: repo.repoId, projectId: id }).unwrap();
+      } else {
+        const made = await createRepo({ url: repo.url, defaultBranch: repo.dest, projectId: id }).unwrap();
+        if (made?.repo_id) keep.add(made.repo_id);
+      }
+    }
+    for (const repoId of before.keys()) {
+      if (!keep.has(repoId)) await unlinkRepo({ repoId, projectId: id }).unwrap();
     }
   }
 
@@ -297,78 +347,63 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
           />
         </FormField>
 
-        <FormField
-          label="Default path"
-          required
-          error={errors.defaultPath}
-          hint="The folder this project lives in. A bridge with no override of its own uses this one."
-        >
-          <div className="flex items-start gap-2">
-            <Input
-              ref={pathRef}
-              value={form.defaultPath}
-              onChange={(next) => update('defaultPath', next)}
-              width="full"
-              invalid={Boolean(errors.defaultPath)}
-              data-debug-id="project-form-path"
-              placeholder="/home/you/code/my-project"
-              className="min-w-0 flex-1 font-mono"
-            />
-            {/* The modal picker (REQ-UI-9's "modal picker" input type). It browses a
-                REAL bridge's filesystem, so it needs one chosen first — which is why
-                it opens a chooser rather than a bare tree. */}
-            <Button
-              variant="secondary"
-              data-debug-id="project-form-browse"
-              leading={<Icon name="folder" size="sm" />}
-              onClick={() => setPickerOpen(true)}
-            >
-              Browse
-            </Button>
-          </div>
-        </FormField>
-
-        <FormField label="Description" error={errors.description} hint="Optional. Markdown. Shown on the project page and given to agents.">
+        <FormField label="Description" error={errors.description} hint="Optional. Markdown. Agents get it with every task.">
           <Textarea
             ref={descriptionRef}
             value={form.description}
             onChange={(next) => update('description', next)}
-            rows={5}
+            rows={3}
             width="full"
             invalid={Boolean(errors.description)}
             data-debug-id="project-form-description"
           />
         </FormField>
 
-        <FormField label="Repository URL" error={errors.repoUrl} hint="Optional. Used when validating a path against a remote.">
-          <Input
-            ref={repoRef}
-            value={form.repoUrl}
-            onChange={(next) => update('repoUrl', next)}
-            width="full"
-            invalid={Boolean(errors.repoUrl)}
-            data-debug-id="project-form-repo"
-            placeholder="https://github.com/you/my-project"
-          />
-        </FormField>
+        {form.mode === 'repos' ? (
+          <>
+            <ProjectRepositoriesField value={form.repos} onChange={(next) => update('repos', next)} error={errors.repos} />
+            <Button variant="ghost" size="sm" className="self-start" data-debug-id="project-form-use-folder" onClick={() => update('mode', 'folder')}>
+              Not code? Use a folder instead
+            </Button>
+          </>
+        ) : (
+          <>
+            <FormField
+              label="Folder"
+              required
+              error={errors.defaultPath}
+              hint="For notes or docs with no repository. Agents work in this folder directly; nothing is branched or merged."
+            >
+              <div className="flex items-start gap-2">
+                <Input
+                  ref={pathRef}
+                  value={form.defaultPath}
+                  onChange={(next) => update('defaultPath', next)}
+                  width="full"
+                  invalid={Boolean(errors.defaultPath)}
+                  data-debug-id="project-form-path"
+                  placeholder="/home/you/code/my-project"
+                  className="min-w-0 flex-1 font-mono"
+                />
+                {/* The modal picker (REQ-UI-9's "modal picker" input type). It browses a
+                    REAL bridge's filesystem, so it needs one chosen first — which is why
+                    it opens a chooser rather than a bare tree. */}
+                <Button
+                  variant="secondary"
+                  data-debug-id="project-form-browse"
+                  leading={<Icon name="folder" size="sm" />}
+                  onClick={() => setPickerOpen(true)}
+                >
+                  Browse
+                </Button>
+              </div>
+            </FormField>
 
-        <FormField
-          label="Version control"
-          error={errors.vcsKind}
-          hint="Only git changes behaviour — a bridge validating a path checks for a git root."
-        >
-          <Select
-            value={form.vcsKind}
-            onChange={(next) => update('vcsKind', next)}
-            width="full"
-            invalid={Boolean(errors.vcsKind)}
-            data-debug-id="project-form-vcs"
-          >
-            <option value="">None</option>
-            <option value="git">git</option>
-            <option value="jj">jj</option>
-          </Select>
-        </FormField>
+            <Button variant="ghost" size="sm" className="self-start" data-debug-id="project-form-use-repos" onClick={() => update('mode', 'repos')}>
+              Use repositories instead
+            </Button>
+          </>
+        )}
 
         {/* No Slug field (T17): the slug is derived from the name when the project
             is created (createProject) and is never shown or edited in the UI. */}
@@ -398,7 +433,7 @@ export default function ProjectFormPage({ projectId }: { projectId?: string }) {
         </div>
 
         {/* ---- the per-bridge paths section ---- */}
-        <BridgePathsSection projectId={projectId || ''} paths={record?.bridgePaths || []} defaultPath={form.defaultPath} />
+        {form.mode === 'folder' ? <BridgePathsSection projectId={projectId || ''} paths={record?.bridgePaths || []} defaultPath={form.defaultPath} /> : null}
       </div>
 
       {pickerOpen ? (
@@ -725,4 +760,12 @@ function BridgePickerModal({
       </ModalFooter>
     </Modal>
   );
+}
+
+/** The repo the project's repo URL names goes first: it is the primary. */
+function orderPrimaryFirst(repos: ChosenRepo[], repoUrl: string): ChosenRepo[] {
+  if (!repoUrl) return repos;
+  const key = repoKeyOf(repoUrl);
+  const i = repos.findIndex((r) => r.key === key);
+  return i <= 0 ? repos : [repos[i], ...repos.slice(0, i), ...repos.slice(i + 1)];
 }

@@ -3,6 +3,7 @@
 //   GET    /api/v1/forge/github                     -> GitHubStatus
 //   POST   /api/v1/forge/github/connect {mode}      -> { url }  (send the browser there)
 //   DELETE /api/v1/forge/github/installations/{id}  -> { unlinked }
+//   GET    /api/v1/forge/github/repositories        -> GitHubRepositories (needs canListRepositories)
 //
 // GitHub returns the browser to /api/v1/forge/github/callback, which lands on
 // #/settings/integrations?github=connected|none|failed|signin.
@@ -17,7 +18,22 @@ export type GitHubInstallation = {
   manageUrl: string;
 };
 
-export type GitHubStatus = { configured: boolean; appSlug: string; installations: GitHubInstallation[] };
+export type GitHubStatus = { configured: boolean; appSlug: string; installations: GitHubInstallation[]; canListRepositories: boolean };
+
+export type GitHubRepository = {
+  installationId: number;
+  fullName: string;
+  name: string;
+  ownerLogin: string;
+  ownerType: string;
+  private: boolean;
+  defaultBranch: string;
+  cloneUrl: string;
+  htmlUrl: string;
+  pushedAt: string;
+};
+
+export type GitHubRepositories = { repositories: GitHubRepository[]; partial: boolean };
 
 export type GitHubConnectResult = 'connected' | 'none' | 'failed' | 'signin';
 
@@ -37,6 +53,7 @@ export async function fetchGitHubStatus(): Promise<GitHubStatus> {
     configured: data?.configured === true,
     appSlug: String(data?.app_slug ?? ''),
     installations: Array.isArray(data?.installations) ? data.installations.map(normalizeInstallation).filter((i: GitHubInstallation) => i.installationId > 0) : [],
+    canListRepositories: data?.can_list_repositories === true,
   };
 }
 
@@ -58,4 +75,33 @@ export function gitHubConnectResult(hash: string): GitHubConnectResult | null {
   if (q < 0) return null;
   const value = new URLSearchParams(hash.slice(q + 1)).get('github');
   return value === 'connected' || value === 'none' || value === 'failed' || value === 'signin' ? value : null;
+}
+
+function normalizeRepository(raw: any): GitHubRepository | null {
+  const cloneUrl = String(raw?.clone_url ?? '');
+  const htmlUrl = String(raw?.html_url ?? '');
+  const fullName = String(raw?.full_name ?? '');
+  if (!cloneUrl.startsWith('https://') || !htmlUrl.startsWith('https://') || !fullName) return null;
+  return {
+    installationId: Number(raw?.installation_id ?? 0),
+    fullName,
+    name: String(raw?.name ?? fullName.split('/').pop() ?? ''),
+    ownerLogin: String(raw?.owner_login ?? fullName.split('/')[0] ?? ''),
+    ownerType: String(raw?.owner_type ?? ''),
+    private: raw?.private === true,
+    defaultBranch: String(raw?.default_branch ?? ''),
+    cloneUrl,
+    htmlUrl,
+    pushedAt: String(raw?.pushed_at ?? ''),
+  };
+}
+
+/** The repositories the user's linked GitHub installations can see. */
+export async function fetchGitHubRepositories(): Promise<GitHubRepositories> {
+  const data = await cookieJsonFetch('/forge/github/repositories');
+  const list = Array.isArray(data?.repositories) ? data.repositories : [];
+  return {
+    repositories: list.map(normalizeRepository).filter((r: GitHubRepository | null): r is GitHubRepository => r !== null),
+    partial: data?.partial === true,
+  };
 }

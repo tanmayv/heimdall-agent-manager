@@ -676,3 +676,42 @@ test_delivery_submit_pins_the_task_branch_head :: proc(t: ^testing.T) {
 	carried := fmt.tprintf(`{{"vcs":{{"head":"%s","workdir":"%s","branch":"main","submitted_commits":{{"state":"complete"}}}}}}`, head, d.seed)
 	testing.expect(t, bridge_taskv2_pin_after_submit(dw_g(&d), carried, `{"task":{"task_id":"task_placed"}}`), "a bare reply and placed evidence are pinned")
 }
+
+@(test)
+test_project_repo_workdir_uses_a_linked_checkout_or_makes_one :: proc(t: ^testing.T) {
+	d: DW
+	defer dw_close(&d)
+	if !dw_open(&d, t) do return
+	repo := domain.Repo{repo_id = "repo_abc123", name = "tanmayv/app", vcs = "git", remote_url_norm = DW_URL, clone_url = DW_URL, default_branch = "main"}
+	path := domain.project_repo_launch_path(repo, context.temp_allocator)
+	testing.expect(t, domain.project_path_is_repo(path))
+	testing.expect_value(t, domain.project_path_display(path), "a checkout of tanmayv/app")
+
+	// A folder is left alone.
+	folder, is_repo, ok, _ := bridge_project_repo_workdir_with(dw_g(&d), d.home, "/srv/notes", "proj_1")
+	testing.expect(t, ok && !is_repo && folder == "/srv/notes")
+
+	// No checkout on this machine: a worktree of a managed clone, reused.
+	got, is_repo2, ok2, detail := bridge_project_repo_workdir_with(dw_g(&d), d.home, path, "proj_1")
+	if !testing.expect(t, ok2 && is_repo2, detail) do return
+	testing.expect_value(t, got, delivery_worktree_path(d.home, dw_spec(), "project-proj_1"))
+	testing.expect_value(t, dw_cmd(&d, got, "symbolic-ref", "--short", "HEAD"), "heimdall/project-proj_1")
+	testing.expect(t, os.exists(fmt.tprintf("%s/app.txt", got)))
+	dw_write(&d, got, "draft.txt", "kept\n")
+	again, _, ok3, _ := bridge_project_repo_workdir_with(dw_g(&d), d.home, path, "proj_1")
+	testing.expect(t, ok3 && again == got && os.exists(fmt.tprintf("%s/draft.txt", again)), "the same checkout is reused")
+
+	// The user's own linked checkout wins.
+	testing.expect(t, delivery_links_write(d.home, repo.repo_id, d.seed))
+	linked, _, ok4, _ := bridge_project_repo_workdir_with(dw_g(&d), d.home, path, "proj_1")
+	testing.expect(t, ok4 && linked == d.seed, linked)
+
+	// A local-only repo is its own folder.
+	local := domain.Repo{repo_id = "repo_local1", name = "notes", vcs = "git", clone_url = d.seed, default_branch = "main"}
+	own, _, ok5, ldetail := bridge_project_repo_workdir_with(dw_g(&d), d.home, domain.project_repo_launch_path(local, context.temp_allocator), "proj_2")
+	testing.expect(t, ok5 && own == d.seed, ldetail)
+
+	// Garbage is refused, not launched somewhere else.
+	_, bad_repo, bad_ok, _ := bridge_project_repo_workdir_with(dw_g(&d), d.home, "heimdall-repo:{nope", "proj_1")
+	testing.expect(t, bad_repo && !bad_ok)
+}

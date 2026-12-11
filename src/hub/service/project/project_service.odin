@@ -158,7 +158,8 @@ create :: proc(service: ^Project_Service, auth: contracts.Auth_Context, input: C
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return domain.Project{}, false, err
 	if input.name == "" do return domain.Project{}, false, domain.domain_error(.Validation_Failed, "project name is required")
-	if input.default_path == "" do return domain.Project{}, false, domain.domain_error(.Validation_Failed, "default_path is required")
+	// No folder is fine: a project can live in its repos (linked after create,
+	// or from repo_url), and launches use a checkout of its primary repo.
 	now := platform.clock_now(service.clock)
 	base := input.slug
 	// default_project_slug allocates only for an armored name (a plaintext name is returned as is).

@@ -333,3 +333,48 @@ test('the chain delivery page groups a PR with its tasks and adds PRs by link', 
     void click; void writes;
   });
 });
+
+test('the project form picks repositories from GitHub, so nothing is typed', async () => {
+  await harness(async ({ responses, render, click, byDebug, container, drain }) => {
+    // Imported once the DOM exists: its UI kit loads react-dom.
+    const { ProjectRepositoriesField, repoKey } = await import('../src/ui/components/projects/ProjectRepositoriesField.tsx');
+    assert.equal(repoKey('git@github.com:Acme/App.git'), repoKey('https://github.com/acme/app'), 'one remote, any spelling');
+    responses.set('/api/v1/forge/github', { configured: true, app_slug: 'ninjy', can_list_repositories: true,
+      installations: [{ installation_id: 42, account_login: 'acme', account_type: 'Organization', repository_selection: 'selected', manage_url: 'https://github.com/organizations/acme/settings/installations/42' }] });
+    responses.set('/api/v1/forge/github/repositories', { partial: false, repositories: [
+      { installation_id: 42, full_name: 'acme/app', name: 'app', owner_login: 'acme', owner_type: 'Organization', private: true, default_branch: 'main', clone_url: 'https://github.com/acme/app.git', html_url: 'https://github.com/acme/app', pushed_at: '' },
+      { installation_id: 42, full_name: 'acme/site', name: 'site', owner_login: 'acme', owner_type: 'Organization', private: false, default_branch: 'trunk', clone_url: 'https://github.com/acme/site.git', html_url: 'https://github.com/acme/site', pushed_at: '' },
+    ] });
+    responses.set('/api/v1/repos', [repo]);
+    let latest: any[] = [];
+    function Harness() {
+      const [value, setValue] = React.useState<any[]>([]);
+      latest = value;
+      return React.createElement(ProjectRepositoriesField, { value, onChange: setValue });
+    }
+    await render(React.createElement(Harness));
+    const search = byDebug('project-form-repo-search') as HTMLInputElement;
+    await act(async () => { search.focus(); });
+    await drain();
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    await drain();
+    const options = byDebug('project-form-repo-options');
+    assert.ok(options, 'the list opens');
+    assert.match(options!.textContent || '', /acme · organization/);
+    assert.match(options!.textContent || '', /Already in Ninjy/);
+    assert.ok(byDebug('project-form-repo-manage'), 'a way to let Ninjy see more repositories');
+    await click(byDebug('project-form-repo-option-acme/app'));
+    assert.deepEqual(latest.map((r) => [r.name, r.url, r.dest, r.private]), [['app', 'https://github.com/acme/app.git', 'main', true]]);
+    assert.ok(byDebug('project-form-repo-primary'), 'the first repo is the primary');
+    await click(byDebug('project-form-repo-option-acme/site'));
+    assert.equal(latest.length, 2);
+    await click(byDebug(`project-form-repo-make-primary-${repoKey('https://github.com/acme/site.git')}`));
+    assert.equal(latest[0].name, 'site');
+    // A pasted URL still works.
+    const setter = Object.getOwnPropertyDescriptor((container.ownerDocument.defaultView as any).HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => { setter.call(search, 'git@gitlab.com:acme/tools.git'); search.dispatchEvent(new (container.ownerDocument.defaultView as any).Event('input', { bubbles: true })); });
+    await click(byDebug('project-form-repo-add-url'));
+    assert.equal(latest[2].url, 'git@gitlab.com:acme/tools.git');
+    assert.equal(latest[2].name, 'tools');
+  });
+});

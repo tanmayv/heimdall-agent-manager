@@ -250,6 +250,9 @@ export HEIMDALL_GITHUB_APP_SLUG=your-app-slug      # from the app's public URL, 
 export HEIMDALL_GITHUB_CLIENT_ID=Iv1.xxxxxxxx
 export HEIMDALL_GITHUB_CLIENT_SECRET=...           # server-side only, never printed
 export HEIMDALL_GITHUB_WEBHOOK_SECRET=...
+# Optional, for picking repositories on the New project page: the app's
+# private key (GitHub: the app's settings > Private keys > Generate).
+export HEIMDALL_GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem
 # GitHub Enterprise Server only:
 # export HEIMDALL_GITHUB_WEB_URL=https://github.example.com
 # export HEIMDALL_GITHUB_API_URL=https://github.example.com/api/v3
@@ -257,8 +260,15 @@ export HEIMDALL_GITHUB_WEBHOOK_SECRET=...
 
 `HEIMDALL_PUBLIC_APP_ORIGIN` decides where the browser returns after connecting.
 Connecting signs the user in with GitHub once to see which installations of the
-app they may use; that GitHub token is not stored. The app needs no private key
-for this. Uninstalling the app on GitHub removes every user's link to it.
+app they may use; that GitHub token is not stored. With the private key set,
+the hub signs a short-lived app token to list the repositories each linked
+installation can see (read-only, kept in memory for under an hour), and the New
+project page offers them instead of asking for URLs. Without it, repositories
+are added by URL. Uninstalling the app on GitHub removes every user's link to it.
+
+A project no longer needs a folder: one that lives in its repositories launches
+chats in a checkout of its primary repository on each machine (the machine's own
+linked checkout, or a worktree of a managed clone made on first use).
 
 ### 1.5 Systemd service (Linux hub)
 

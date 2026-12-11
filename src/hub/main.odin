@@ -527,6 +527,12 @@ apply_github_env :: proc(config: ^app.Hub_Config) {
 	config.github_webhook_secret = os.get_env_alloc("HEIMDALL_GITHUB_WEBHOOK_SECRET", context.allocator)
 	config.github_web_url = os.get_env_alloc("HEIMDALL_GITHUB_WEB_URL", context.allocator)
 	config.github_api_url = os.get_env_alloc("HEIMDALL_GITHUB_API_URL", context.allocator)
+	// The app's private key (PEM), from a file (preferred) or the variable.
+	if path := os.get_env_alloc("HEIMDALL_GITHUB_PRIVATE_KEY_FILE", context.temp_allocator); path != "" {
+		config.github_private_key = read_key_file(path)
+	} else {
+		config.github_private_key = os.get_env_alloc("HEIMDALL_GITHUB_PRIVATE_KEY", context.allocator)
+	}
 }
 
 // Paddle secrets stay on the server and are never printed.
