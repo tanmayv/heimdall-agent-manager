@@ -104,7 +104,8 @@ test_tray_actions_run_ham_bridge :: proc(t: ^testing.T) {
 		testing.expectf(t, ok, "argv %v, want %v", got, want)
 	}
 	expect_argv(t, tray_action_argv(h, s, self, .Open_Heimdall), {"xdg-open", "https://h.example"})
-	expect_argv(t, tray_action_argv(h, s, self, .Update), {"xdg-open", "https://h.example/settings/bridges"})
+	testing.expect(t, tray_action_argv(h, s, self, .Update) == nil, "no Update without a newer release")
+	expect_argv(t, tray_action_argv(h, s, self, .Update, "v0.5.157"), {self, "update", "--version", "v0.5.157", "--service", s.service, "--detach"})
 	expect_argv(t, tray_action_argv(h, s, self, .Restart), {self, "service", "restart", "--service", s.service})
 	expect_argv(t, tray_action_argv(h, s, self, .Reenroll), {self, "setup", "--hub", s.hub, "--profile", "work", "--new-bridge"})
 	expect_argv(t, tray_action_argv(h, s, self, .View_Logs), {"xdg-open", "/home/u/.local/share/heimdall/bridges/heimdall-bridge-h_work/logs"})
@@ -150,4 +151,34 @@ test_tray_ico_pick_shipped_icons :: proc(t: ^testing.T) {
 			testing.expectf(t, ok && size == want && len(img) > 40, "want %d: size %d ok %v", want, size, ok)
 		}
 	}
+}
+
+@(test)
+test_tray_update_entry_needs_a_release :: proc(t: ^testing.T) {
+	installed := Status{installed = true, hub = "https://h", state = "connected", vault = "unlocked"}
+	testing.expect(t, !tray_action_enabled(.Update, installed), "no release found: no Update entry")
+	testing.expect(t, tray_action_enabled(.Update, installed, "v0.5.157"), "a newer release offers Update")
+	testing.expect(t, !tray_action_enabled(.Update, Status{hub = "https://h"}, "v0.5.157"), "nothing installed to update")
+	testing.expect(t, tray_action_enabled(.Open_Heimdall, installed), "Open needs only a hub")
+
+	v := tray_view(installed, "v0.5.157")
+	testing.expect_value(t, tray_action_label(.Update, v), "Update to 0.5.157")
+	testing.expect_value(t, tray_action_label(.Update, tray_view(installed)), "Update")
+	testing.expect_value(t, tray_action_label(.Restart, v), "Restart")
+	testing.expect_value(t, tray_update_version("v1.2.3"), "1.2.3")
+	testing.expect_value(t, tray_update_version("1.2.3"), "1.2.3")
+	testing.expect_value(t, tray_update_version("vnext"), "vnext")
+	confirm := tray_update_confirm("v0.5.157")
+	testing.expect(t, strings.has_prefix(confirm, "Update Ninjy Bridge to 0.5.157 now?\n\n"), confirm)
+	testing.expect(t, strings.contains(confirm, "stopped"), "the question says running agents stop")
+}
+
+@(test)
+test_tray_view_version_details :: proc(t: ^testing.T) {
+	v := tray_view(Status{state = "connected", vault = "unlocked", hub = "https://h.example", version = "0.5.156", bridge_id = "brg_1"})
+	testing.expect_value(t, v.version, "0.5.156")
+	testing.expect_value(t, v.update_tag, "")
+	testing.expect_value(t, v.details, "Ninjy Bridge 0.5.156\nBridge ID: brg_1\nHub: https://h.example\nStatus: Connected")
+	v = tray_view(Status{state = "stopped"})
+	testing.expect_value(t, v.details, "Ninjy Bridge (version unknown)\nStatus: Offline (bridge stopped)")
 }

@@ -196,14 +196,18 @@ Tray_Level :: enum {
 }
 
 Tray_View :: struct {
-	level:   Tray_Level,
-	title:   string, // the status line at the top of the menu
-	tooltip: string,
+	level:      Tray_Level,
+	title:      string, // the status line at the top of the menu
+	tooltip:    string,
+	version:    string, // the installed bridge's version ("" when unknown)
+	update_tag: string, // a newer signed release (tray_update_check); "" = none
+	details:    string, // what "copy version" puts on the clipboard
 }
 
-// tray_view folds a Status into what the tray shows (temp-allocated).
-tray_view :: proc(s: Status) -> Tray_View {
-	v := Tray_View{level = .Warning}
+// tray_view folds a Status into what the tray shows (temp-allocated). update_tag
+// is the newer release the tray's own check found, "" when there is none.
+tray_view :: proc(s: Status, update_tag := "") -> Tray_View {
+	v := Tray_View{level = .Warning, version = s.version, update_tag = update_tag}
 	switch s.state {
 	case "connected":
 		if s.vault == "locked" {
@@ -220,7 +224,30 @@ tray_view :: proc(s: Status) -> Tray_View {
 	}
 	hub := s.hub if s.hub != "" else s.service
 	v.tooltip = fmt.tprintf("Ninjy Bridge: %s - %s", v.title, hub)
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, "Ninjy Bridge %s", s.version if s.version != "" else "(version unknown)")
+	if s.bridge_id != "" do fmt.sbprintf(&b, "\nBridge ID: %s", s.bridge_id)
+	if hub != "" do fmt.sbprintf(&b, "\nHub: %s", hub)
+	fmt.sbprintf(&b, "\nStatus: %s", v.title)
+	v.details = strings.to_string(b)
 	return v
+}
+
+// tray_update_version: a release tag as people read it ("v0.5.157" -> "0.5.157").
+tray_update_version :: proc(tag: string) -> string {
+	if len(tag) > 1 && tag[0] == 'v' && tag[1] >= '0' && tag[1] <= '9' do return tag[1:]
+	return tag
+}
+
+// tray_action_label: the entry's text; Update names the release it installs.
+tray_action_label :: proc(a: Tray_Action, v: Tray_View) -> string {
+	if a == .Update && v.update_tag != "" do return fmt.tprintf("Update to %s", tray_update_version(v.update_tag))
+	return TRAY_ACTION_LABELS[a]
+}
+
+// tray_update_confirm: the question asked before Update replaces a running bridge.
+tray_update_confirm :: proc(tag: string) -> string {
+	return fmt.tprintf("Update Ninjy Bridge to %s now?\n\nThe bridge restarts on the new version right away, without waiting for agents to finish. Agents and shell sessions running on this computer are stopped.", tray_update_version(tag))
 }
 
 // tray_ico_pick finds the image in an .ico file (ICONDIR + 16-byte entries)
@@ -265,10 +292,13 @@ TRAY_ACTION_LABELS := [Tray_Action]string {
 	.Quit          = "Close tray",
 }
 
-// tray_action_enabled: menu entries that cannot do anything in a state are greyed.
-tray_action_enabled :: proc(a: Tray_Action, s: Status) -> bool {
+// tray_action_enabled: menu entries that cannot do anything in a state are greyed
+// (hidden on macOS for Update). Update needs a newer release (update_tag) and an
+// installed service to replace.
+tray_action_enabled :: proc(a: Tray_Action, s: Status, update_tag := "") -> bool {
 	#partial switch a {
-	case .Open_Heimdall, .Update: return s.hub != ""
+	case .Open_Heimdall:          return s.hub != ""
+	case .Update:                 return s.installed && update_tag != ""
 	case .Restart:                return s.installed
 	case .Reenroll:               return s.installed && s.hub != ""
 	}
@@ -287,19 +317,21 @@ open_url_argv :: proc(target: Target_OS, url: string) -> []string {
 }
 
 // tray_action_argv: the command one menu entry runs (temp-allocated); nil for
-// Quit. self is the running ham-bridge (the installed binary). Uninstall is run
-// only after the user confirmed TRAY_UNINSTALL_CONFIRM.
-tray_action_argv :: proc(host: Host, s: Status, self: string, a: Tray_Action) -> []string {
+// Quit, and for Update without a release. self is the running ham-bridge (the
+// installed binary). Uninstall and Update are run only after the user confirmed
+// TRAY_UNINSTALL_CONFIRM / tray_update_confirm.
+tray_action_argv :: proc(host: Host, s: Status, self: string, a: Tray_Action, update_tag := "") -> []string {
 	l := layout_for(host, s.service)
 	switch a {
 	case .Open_Heimdall:
 		return open_url_argv(host.os, s.hub)
 	case .Update:
-		// Updates are applied by the hub-initiated flow (Settings > Bridges > Update),
-		// which stages the release and runs `ham-bridge update --bundle`. A local
-		// `update --version` (release download + SHA-256) belongs to the bootstraps
-		// (w5); until it exists the tray opens that page for this bridge.
-		return open_url_argv(host.os, fmt.tprintf("%s/settings/bridges", strings.trim_right(s.hub, "/")))
+		// A forced update to the release the tray found: download, verify the signed
+		// bundle and run its setup now, detached so it outlives this tray (the tray
+		// relaunches itself from the new binary). Unlike the automatic update it does
+		// not wait for a quiet window.
+		if update_tag == "" do return nil
+		return clone_argv({self, "update", "--version", update_tag, "--service", s.service, "--detach"})
 	case .Restart:
 		return clone_argv({self, "service", "restart", "--service", s.service})
 	case .Reenroll:

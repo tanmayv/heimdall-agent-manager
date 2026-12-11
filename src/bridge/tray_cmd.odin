@@ -11,7 +11,7 @@ package main
 //   bridge_tray_native_init(title) -> (ok, why)  show the icon; false = unsupported here
 //   bridge_tray_native_update(view, enabled)     status line, icon level, greyed entries
 //   bridge_tray_native_pump(wait) -> (action, clicked)  run the UI loop for up to `wait`
-//   bridge_tray_native_confirm(text) -> bool     a native yes/no dialog
+//   bridge_tray_native_confirm(text, ok) -> bool a native yes/no dialog (ok: the yes button)
 //   bridge_tray_native_shutdown()
 //
 // A desktop without a tray host (GNOME without the AppIndicator extension, no
@@ -25,15 +25,32 @@ package main
 // where bin/ can be renamed under it; only Windows stops it to unlock bin/ and
 // restarts it from the update (the bridge's Scheduled Task runs with the user's
 // InteractiveToken, so that tray lands on the user's desktop).
+//
+// Update button: a worker thread looks up the latest signed release for this
+// platform (the same GitHub lookup as `ham-bridge update --version latest`) soon
+// after start and then every BRIDGE_TRAY_UPDATE_CHECK. Only a release newer than
+// this binary offers the Update entry; it confirms, then runs a forced
+// `ham-bridge update --version <tag> --detach` (no quiet window).
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
 import bridgesvc "odin_test:lib/bridgesvc"
 
 BRIDGE_TRAY_POLL :: 2 * time.Second
 BRIDGE_TRAY_TICK :: 100 * time.Millisecond
+BRIDGE_TRAY_UPDATE_FIRST :: 10 * time.Second
+// Hourly: 24 unauthenticated GitHub API calls a day, well inside its 60 an hour.
+BRIDGE_TRAY_UPDATE_CHECK :: 60 * time.Minute
+
+// The newest release the update worker found, heap-owned; "" when none is newer.
+bridge_tray_update_mutex: sync.Mutex
+bridge_tray_update_found: string
 
 Bridge_Tray_Enabled :: [bridgesvc.Tray_Action]bool
 
@@ -79,9 +96,11 @@ bridge_tray_command :: proc(args: []string) -> bool {
 	}
 	defer bridge_tray_native_shutdown()
 
+	thread.run(bridge_tray_update_worker)
+
 	children := make([dynamic]os.Process)
 	defer delete(children)
-	last_state, last_vault := "", ""
+	last_state, last_vault, last_version, update_tag := "", "", "", ""
 	next_poll := time.now()
 	status: bridgesvc.Status
 	for {
@@ -89,11 +108,15 @@ bridge_tray_command :: proc(args: []string) -> bool {
 		if time.diff(next_poll, time.now()) >= 0 {
 			status = bridge_service_status(host, name)
 			next_poll = time.time_add(time.now(), BRIDGE_TRAY_POLL)
-			if status.state != last_state || status.vault != last_vault {
+			found := bridge_tray_update_get()
+			if status.state != last_state || status.vault != last_vault || status.version != last_version || found != update_tag {
 				delete(last_state)
 				delete(last_vault)
-				last_state, last_vault = strings.clone(status.state), strings.clone(status.vault)
-				bridge_tray_native_update(bridgesvc.tray_view(status), bridge_tray_enabled(status))
+				delete(last_version)
+				delete(update_tag)
+				last_state, last_vault, last_version = strings.clone(status.state), strings.clone(status.vault), strings.clone(status.version)
+				update_tag = strings.clone(found)
+				bridge_tray_native_update(bridgesvc.tray_view(status, update_tag), bridge_tray_enabled(status, update_tag))
 			}
 			bridge_tray_reap(&children)
 			// An update replaced the installed binary: run the new one. Wait until
@@ -118,8 +141,22 @@ bridge_tray_command :: proc(args: []string) -> bool {
 		if action == .Quit do return true
 		// The polled status lives in the temp allocator, freed every tick: act on a fresh one.
 		status = bridge_service_status(host, name)
+		if action == .Update {
+			// The entry is offered only with a newer release; check again on a click.
+			if !bridgesvc.tray_action_enabled(.Update, status, update_tag) do continue
+			if !bridge_tray_native_confirm(bridgesvc.tray_update_confirm(update_tag), "Update") do continue
+			if !bridge_os_spawn_new_session(bridgesvc.tray_action_argv(host, status, self, action, update_tag)) {
+				fmt.eprintln("ham-bridge tray: Update failed to start")
+				continue
+			}
+			// Started: hide the entry. A successful update replaces the binary and
+			// relaunches this tray; a failed one is offered again by the next check.
+			bridge_tray_update_set("")
+			next_poll = time.now()
+			continue
+		}
 		if action == .Uninstall {
-			if !bridge_tray_native_confirm(bridgesvc.TRAY_UNINSTALL_CONFIRM) do continue
+			if !bridge_tray_native_confirm(bridgesvc.TRAY_UNINSTALL_CONFIRM, "Uninstall") do continue
 			// uninstall removes this tray's login entry and stops it; leave first so
 			// nothing holds bin/ open (Windows) while it is deleted. A session of its
 			// own keeps it alive past this tray (launchd also has AbandonProcessGroup).
@@ -149,9 +186,50 @@ bridge_tray_exe_id :: proc(path: string) -> Bridge_Tray_Exe_Id {
 	return {ok = true, size = fi.size, mtime = fi.modification_time}
 }
 
-bridge_tray_enabled :: proc(s: bridgesvc.Status) -> (e: Bridge_Tray_Enabled) {
-	for a in bridgesvc.Tray_Action do e[a] = bridgesvc.tray_action_enabled(a, s)
+bridge_tray_enabled :: proc(s: bridgesvc.Status, update_tag := "") -> (e: Bridge_Tray_Enabled) {
+	for a in bridgesvc.Tray_Action do e[a] = bridgesvc.tray_action_enabled(a, s, update_tag)
 	return
+}
+
+// ---- update check ------------------------------------------------------------
+
+// bridge_tray_update_get: the release the worker found (temp-allocated copy).
+bridge_tray_update_get :: proc() -> string {
+	sync.mutex_lock(&bridge_tray_update_mutex)
+	defer sync.mutex_unlock(&bridge_tray_update_mutex)
+	return strings.clone(bridge_tray_update_found, context.temp_allocator)
+}
+
+bridge_tray_update_set :: proc(tag: string) {
+	sync.mutex_lock(&bridge_tray_update_mutex)
+	defer sync.mutex_unlock(&bridge_tray_update_mutex)
+	delete(bridge_tray_update_found, runtime.heap_allocator())
+	bridge_tray_update_found = strings.clone(tag, runtime.heap_allocator())
+}
+
+// bridge_tray_update_newer: the latest signed release for this platform when it is
+// newer than current, else "" (temp-allocated). Same release selection as
+// `ham-bridge update --version latest`. looked_up is false when the lookup itself
+// failed (offline, rate limited), so the caller keeps its last answer.
+bridge_tray_update_newer :: proc(current: string, get: Bridge_Release_Get = bridge_release_http_get) -> (tag: string, looked_up: bool) {
+	target, blocked := bridge_release_target()
+	if blocked do return "", true // this build cannot update itself: never offer it
+	doc, ok, _ := get(BRIDGE_RELEASE_LATEST_URL)
+	if !ok do return "", false
+	latest, detail := bridge_release_select(doc, target, "latest")
+	if detail != "" || !bridge_auto_update_newer(latest, current) do return "", true
+	return latest, true
+}
+
+// bridge_tray_update_worker runs for the life of the tray (its thread ends with
+// the process).
+bridge_tray_update_worker :: proc() {
+	time.sleep(BRIDGE_TRAY_UPDATE_FIRST)
+	for {
+		if tag, ok := bridge_tray_update_newer(contracts.APP_VERSION); ok do bridge_tray_update_set(tag)
+		free_all(context.temp_allocator)
+		time.sleep(BRIDGE_TRAY_UPDATE_CHECK)
+	}
 }
 
 // bridge_tray_spawn starts argv without waiting; children (if given) are reaped

@@ -324,12 +324,14 @@ The tray polls the token-free status (the same as `ham-bridge status --json`) ev
 | entry | runs |
 |---|---|
 | Open Heimdall | opens the hub URL (`xdg-open` / `open` / `explorer.exe`) |
-| Update | opens `<hub>/settings/bridges` (the hub-initiated update stages the release and runs `ham-bridge update --bundle`); a local `update --version` belongs to the bootstraps (w5) |
+| Update | shown only when GitHub `releases/latest` has a newer signed bundle for this OS/arch (checked 10 s after start, then hourly); labelled `Update to <version>`. After a native confirmation: `ham-bridge update --version <tag> --service <name> --detach`, which restarts the bridge right away without waiting for agents |
 | Restart | `ham-bridge service restart --service <name>` |
 | Re-enroll | `ham-bridge setup --hub <hub> [--profile P] --new-bridge` (browser approval) |
 | View logs | opens `<data dir>/logs` |
 | Uninstall... | after a native yes/no confirmation: `ham-bridge uninstall --service <name> --keep-data --yes` (removes every credential and secret, the service and this tray); the tray exits first |
 | Close tray | exits the tray; the bridge keeps running |
+
+On macOS the menu is lean: a header row (app icon, `Ninjy Bridge`, coloured status dot) whose submenu holds Restart, Re-enroll, View logs and Uninstall; a version row (`Ninjy Bridge <version>`, ⌘C copies version, bridge ID, hub and status); Update when one is available; Open Ninjy (⌘O); Close Ninjy Tray (⌘Q). Linux and Windows keep the flat list above, with Update greyed until a newer release exists.
 
 The running tray records its pid in `<data dir>/run/tray.pid`; a second start for the
 same profile exits. A desktop without a tray host (no libayatana, no display, no
