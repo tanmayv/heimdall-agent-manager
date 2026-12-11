@@ -8,6 +8,8 @@ import React from 'react';
 
 import {
   ALL_TAB_LIMITS,
+  RECALL_MIN_CHARS,
+  createRecallScheduler,
   cleanRecallExcerpt,
   filterPaletteCommands,
   highlightParts,
@@ -138,7 +140,7 @@ async function withPalette(run: (f: any) => Promise<void>) {
     const key = async (k: string, shiftKey = false) => {
       await React.act(async () => { input.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: k, shiftKey, bubbles: true })); });
     };
-    const settle = async (ms = 400) => { await React.act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
+    const settle = async (ms = 700) => { await React.act(async () => { await new Promise((r) => setTimeout(r, ms)); }); };
     const options = () => Array.from(doc.querySelectorAll('[role="option"]')).map((el: any) => el.textContent.replace(/\s+/g, ' ').trim());
     const selectedTab = () => doc.querySelector('[role="tab"][aria-selected="true"]')?.getAttribute('data-debug-id');
     const text = (id: string) => doc.querySelector(`[data-debug-id="${id}"]`)?.textContent || '';
@@ -203,4 +205,68 @@ test('rendered palette: a query fills commands, search and recall; Tab switches 
     await f.key('Enter');
     assert.deepEqual(f.routes, ['/conversations/inst_1?msg=msg_1']);
   });
+});
+
+test('recall type-ahead: debounced, one query at a time, latest wins, answers cached', async () => {
+  assert.ok(RECALL_MIN_CHARS >= 3, 'recall waits for a few characters');
+  let clock = 0;
+  const timers: { at: number; fn: () => void; live: boolean }[] = [];
+  const advance = async (ms: number) => {
+    clock += ms;
+    for (const t of timers) if (t.live && t.at <= clock) { t.live = false; t.fn(); }
+    await new Promise((r) => setImmediate(r));
+  };
+  const runs: string[] = [];
+  const resolvers = new Map<string, { ok: (v: string) => void; fail: (e: unknown) => void }>();
+  const scheduler = createRecallScheduler<string>({
+    run: (key) => { runs.push(key); return new Promise((ok, fail) => resolvers.set(key, { ok, fail })); },
+    debounceMs: 500,
+    ttlMs: 60_000,
+    now: () => clock,
+    setTimer: (fn, ms) => { const t = { at: clock + ms, fn, live: true }; timers.push(t); return t; },
+    clearTimer: (t: any) => { t.live = false; },
+  });
+  const delivered: string[] = [];
+  const ask = (key: string) => scheduler.request(key, (k, o) => delivered.push(`${k}=${o.ok ? o.value : 'error:' + o.error}`));
+
+  // Typing quickly fires nothing until a pause, then only the last query.
+  for (const key of ['dea', 'dead', 'dead ', 'dead e', 'dead end']) { ask(key); await advance(100); }
+  assert.deepEqual(runs, []);
+  await advance(500);
+  assert.deepEqual(runs, ['dead end']);
+
+  // More typing while it runs: nothing is aborted, keys collapse to the latest.
+  ask('dead ends'); await advance(600);
+  ask('dead ends in'); await advance(600);
+  ask('dead ends in auth'); await advance(600);
+  assert.deepEqual(runs, ['dead end'], 'single flight');
+  resolvers.get('dead end')!.ok('A');
+  await advance(0);
+  assert.deepEqual(runs, ['dead end', 'dead ends in auth'], 'only the latest pending key runs next');
+  assert.deepEqual(delivered, [], 'a stale answer is not shown');
+  resolvers.get('dead ends in auth')!.ok('B');
+  await advance(0);
+  assert.deepEqual(delivered, ['dead ends in auth=B']);
+
+  // Backspacing to an earlier query reuses its answer with no new query.
+  assert.equal(ask('dead end'), 'A');
+  assert.equal(ask('dead ends in auth'), 'B');
+  assert.equal(runs.length, 2);
+
+  // Switching away mid-debounce asks for nothing; the cache expires after the TTL.
+  ask('memory x'); ask(''); await advance(1000);
+  assert.equal(runs.length, 2);
+  await advance(61_000);
+  assert.equal(ask('dead end'), undefined);
+  await advance(500);
+  assert.equal(runs.at(-1), 'dead end');
+
+  // Errors are delivered but not cached; closing drops a pending key.
+  resolvers.get('dead end')!.fail({ code: 'deadline_exceeded' });
+  await advance(0);
+  assert.equal(delivered.at(-1), 'dead end=error:deadline_exceeded');
+  ask('dead end'); await advance(500);
+  assert.equal(runs.filter((k) => k === 'dead end').length, 3, 'an error is retried');
+  ask('closing'); scheduler.cancel(); await advance(1000);
+  assert.ok(!runs.includes('closing'));
 });

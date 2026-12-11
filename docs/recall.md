@@ -44,6 +44,17 @@ project or template, as the agent path does. Owner scoping still applies, and
 the palette does not record memory or topic usage. A message item carries its
 `conversation_id` so the palette can open the conversation at that message.
 
+Recall is slow, so the palette keeps type-ahead cheap for the Bridge
+(`createRecallScheduler` in `src/ui/components/ui/patterns/paletteSources.ts`).
+It asks only from 3 characters and after a 500 ms pause in typing, and only
+while recall results are on screen (the All and Recall tabs). At most one
+recall runs at a time. Keys typed while it runs collapse into the latest one,
+which starts when it finishes. A running recall is never aborted, because the
+Bridge would finish the query anyway. Successful answers are cached for 60
+seconds per query, scope and owner, so backspacing, switching tabs or reopening
+the palette reuses them. Recall does not hedge to a second Bridge: the second
+one is asked only if the first fails.
+
 ## Configure a Bridge
 
 Embeddings are off by default. In Home → Fleet, expand an online Bridge and

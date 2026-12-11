@@ -30,7 +30,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { cookieJsonFetchEnvelope } from '../../../api/cookieFetch';
 import { chatEndpoints } from '../../../api/endpoints/chats';
 import { useAuthUser } from '../../auth/AuthUserContext';
-import { recallEncrypted, type PaletteRecallItem } from '../../../utils/taskChainSearch';
+import { recallEncrypted, type PaletteRecallItem, type PaletteRecallResponse } from '../../../utils/taskChainSearch';
 import { useDispatch, useSelector } from 'react-redux';
 import type { ChainProjectGroup } from '../../../api/endpoints/tasks';
 import {
@@ -68,7 +68,7 @@ import {
 import {
   ALL_TAB_LIMITS,
   PALETTE_CATEGORIES,
-  RECALL_DEBOUNCE_MS,
+  createRecallScheduler,
   RECALL_LIMIT,
   RECALL_MIN_CHARS,
   RECALL_SCOPES,
@@ -398,28 +398,39 @@ export function CommandPalette({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, searchKey]);
 
-  // --- Bridge recall (debounced, 2+ characters, sealed end to end) -----------
-  const [recall, setRecall] = useState<{ key: string; status: 'loading' | 'done' | 'error'; items: PaletteRecallItem[]; mode: string; warnings: string[]; bridgeId: string; error: string }>({ key: '', status: 'done', items: [], mode: '', warnings: [], bridgeId: '', error: '' });
+  // --- Bridge recall (sealed end to end; see createRecallScheduler) ----------
+  // Recall is slow, so type-ahead never fires one query per keystroke: it waits for
+  // a pause, runs at most one recall at a time (latest key wins, nothing is aborted
+  // mid-bridge), reuses answers for a minute, and only asks while recall results are
+  // on screen (the All and Recall tabs).
+  type RecallState = { key: string; status: 'idle' | 'loading' | 'done' | 'error'; items: PaletteRecallItem[]; mode: string; warnings: string[]; bridgeId: string; error: string };
+  const [recall, setRecall] = useState<RecallState>({ key: '', status: 'idle', items: [], mode: '', warnings: [], bridgeId: '', error: '' });
   const recallKey = qTrim.length >= RECALL_MIN_CHARS && ownerId ? JSON.stringify([qTrim, recallScope, scopeChainId, ownerId]) : '';
+  const recallVisible = category === 'all' || category === 'recall';
+  const recallScheduler = useRef<ReturnType<typeof createRecallScheduler<PaletteRecallResponse>> | null>(null);
+  if (!recallScheduler.current) {
+    recallScheduler.current = createRecallScheduler<PaletteRecallResponse>({
+      run: (key) => {
+        const [q, scopes, chainIds, owner] = JSON.parse(key) as string[];
+        return recallEncrypted(q, owner, { scopes: scopes || undefined, chainIds: chainIds || undefined, limit: RECALL_LIMIT });
+      },
+    });
+  }
   useEffect(() => {
-    if (!open || !recallKey) return;
-    const controller = new AbortController();
-    setRecall((prev) => ({ ...prev, key: recallKey, status: 'loading', error: '', items: prev.key === recallKey ? prev.items : [] }));
-    const timer = window.setTimeout(() => {
-      recallEncrypted(qTrim, ownerId, { scopes: recallScope || undefined, chainIds: scopeChainId || undefined, limit: RECALL_LIMIT, signal: controller.signal })
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          const bundle = res.bundle || ({} as any);
-          setRecall({ key: recallKey, status: 'done', items: Array.isArray(bundle.items) ? bundle.items : [], mode: String(bundle.mode || ''), warnings: Array.isArray(bundle.warnings) ? bundle.warnings : [], bridgeId: res.bridge_id, error: '' });
-        })
-        .catch((error: any) => {
-          if (controller.signal.aborted) return;
-          setRecall({ key: recallKey, status: 'error', items: [], mode: '', warnings: [], bridgeId: '', error: String(error?.code || 'unavailable') });
-        });
-    }, RECALL_DEBOUNCE_MS);
-    return () => { window.clearTimeout(timer); controller.abort(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, recallKey]);
+    const scheduler = recallScheduler.current!;
+    const wanted = open && recallVisible ? recallKey : '';
+    const done = (key: string, res: PaletteRecallResponse): RecallState => {
+      const bundle = res.bundle || ({} as any);
+      return { key, status: 'done', items: Array.isArray(bundle.items) ? bundle.items : [], mode: String(bundle.mode || ''), warnings: Array.isArray(bundle.warnings) ? bundle.warnings : [], bridgeId: res.bridge_id, error: '' };
+    };
+    const hit = scheduler.request(wanted, (key, outcome) => {
+      setRecall(outcome.ok ? done(key, outcome.value as PaletteRecallResponse) : { key, status: 'error', items: [], mode: '', warnings: [], bridgeId: '', error: String(outcome.error) });
+    });
+    if (!wanted) return;
+    if (hit !== undefined) setRecall(done(wanted, hit));
+    else setRecall((prev) => prev.key === wanted && prev.status !== 'idle' ? prev : { key: wanted, status: 'loading', items: [], mode: '', warnings: [], bridgeId: '', error: '' });
+  }, [open, recallKey, recallVisible]);
+  useEffect(() => { if (!open) recallScheduler.current?.cancel(); }, [open]);
 
   // conversation_id -> agent_instance_id, for opening a recalled message.
   const instanceByConversation = useMemo(() => {
@@ -551,9 +562,9 @@ export function CommandPalette({
     if (!qTrim) return null;
     const commands = hasScope ? filterPaletteCommands(qTrim, paletteNavItems(actionsEnabled), actions).length : filterPaletteCommands(qTrim, paletteNavItems(actionsEnabled), actions).length;
     const searchCount = search.key === searchKey && search.status !== 'loading' ? searchRows.length : null;
-    const recallCount = !recallKey ? 0 : recall.key === recallKey && recall.status !== 'loading' ? recall.items.length : null;
+    const recallCount = !recallKey ? 0 : recall.key !== recallKey || recall.status === 'idle' ? (recallVisible ? null : undefined) : recall.status === 'loading' ? null : recall.items.length;
     return { commands, search: searchCount, recall: recallCount };
-  }, [qTrim, hasScope, actionsEnabled, actions, search, searchKey, searchRows, recall, recallKey]);
+  }, [qTrim, hasScope, actionsEnabled, actions, search, searchKey, searchRows, recall, recallKey, recallVisible]);
 
   // The Search tab's type chips come from the unfiltered result.
   const typeChips = useMemo(() => {
@@ -670,7 +681,7 @@ export function CommandPalette({
   const tabCount = (id: PaletteCategory): string => {
     if (!counts || id === 'all') return '';
     const n = counts[id];
-    return n === null ? '…' : String(n);
+    return n === undefined ? '' : n === null ? '…' : String(n);
   };
 
   let flatIndex = 0;
@@ -905,7 +916,7 @@ function SectionStatus({ section, recallError, query }: { section: PaletteSectio
   let text = '';
   if (section.status === 'loading') text = section.key === 'recall' ? 'Recalling on your bridge…' : 'Searching…';
   else if (section.status === 'error') text = section.key === 'recall' ? recallErrorMessage(recallError) : 'Search is unavailable right now.';
-  else if (section.status === 'idle' && section.key === 'recall') text = 'Type at least two characters to recall.';
+  else if (section.status === 'idle' && section.key === 'recall') text = `Type at least ${RECALL_MIN_CHARS} characters to recall.`;
   else if (section.status === 'done') text = section.key === 'recall' ? `Nothing on your bridge matches “${query}”.` : `No matches for “${query}”.`;
   if (!text) return null;
   return (

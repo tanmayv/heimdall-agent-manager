@@ -374,15 +374,39 @@ export async function recallEncrypted(
     String(candidates[index].bridge_id || candidates[index].id), ownerId, requestId, expiresAtMs,
     payload, key, controllers[index].signal,
   );
+  // No hedge: recall is slow, so a timed hedge would almost always fire and double
+  // the bridge work. A second bridge is asked only after the first one fails.
   try {
-    return await firstValidWithSingleHedge(
+    return await firstValidWithFailover(
       () => attempt(0),
       candidates.length > 1 ? () => attempt(1) : undefined,
-      HEDGE_DELAY_MS,
       DEADLINE_MS,
+      () => options.signal?.aborted === true,
     );
   } finally {
     abortAll();
     options.signal?.removeEventListener('abort', abortAll);
+  }
+}
+
+/** Primary first; the backup runs only if the primary fails, inside the same deadline. */
+export async function firstValidWithFailover<T>(
+  primary: () => Promise<T>,
+  backup: (() => Promise<T>) | undefined,
+  deadlineMs: number,
+  cancelled: () => boolean = () => false,
+): Promise<T> {
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    deadlineTimer = setTimeout(() => reject(new ApiError('Search deadline exceeded', 504, 'deadline_exceeded')), deadlineMs);
+  });
+  const chain = primary().catch((error) => {
+    if (!backup || cancelled()) throw error;
+    return backup();
+  });
+  try {
+    return await Promise.race([chain, deadline]);
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
   }
 }

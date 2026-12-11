@@ -27,8 +27,15 @@ export function nextCategory(current: PaletteCategory, direction: 1 | -1): Palet
 /** How many of each source the All tab shows before "All N results". */
 export const ALL_TAB_LIMITS = { commands: 3, search: 4, recall: 3 } as const;
 export const SEARCH_DEBOUNCE_MS = 150;
-export const RECALL_DEBOUNCE_MS = 300;
-export const RECALL_MIN_CHARS = 2;
+/**
+ * Recall is slow (it ranks on the bridge, sometimes with embeddings), so it waits
+ * for a real pause in typing and starts at three characters. See createRecallScheduler.
+ */
+export const RECALL_DEBOUNCE_MS = 500;
+export const RECALL_MIN_CHARS = 3;
+/** How long a finished recall answer is reused for the same query, scope and owner. */
+export const RECALL_CACHE_TTL_MS = 60_000;
+export const RECALL_CACHE_SIZE = 32;
 export const SEARCH_LIMIT = 20;
 export const RECALL_LIMIT = 10;
 
@@ -282,7 +289,7 @@ export function recallErrorMessage(code: string): string {
     case 'search_not_ready': return 'Recall on your bridge is still preparing.';
     case 'deadline_exceeded':
     case 'bridge_timeout': return 'Recall timed out.';
-    case 'query_too_short': return 'Type at least two characters to recall.';
+    case 'query_too_short': return `Type at least ${RECALL_MIN_CHARS} characters to recall.`;
     default: return 'Recall is unavailable right now.';
   }
 }
@@ -298,4 +305,107 @@ export function relativeTime(value: string, now = Date.now()): string {
   const d = Math.floor(h / 24);
   if (d < 30) return `${d}d ago`;
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+// ---------------------------------------------------------------------------
+// Recall scheduling
+// ---------------------------------------------------------------------------
+
+export type RecallOutcome<T> = { ok: true; value: T; error?: undefined } | { ok: false; error: string; value?: undefined };
+
+export type RecallSchedulerOptions<T> = {
+  /** Runs one recall. It is never aborted: an aborted relay still costs the bridge the full query. */
+  run: (key: string) => Promise<T>;
+  debounceMs?: number;
+  ttlMs?: number;
+  cacheSize?: number;
+  now?: () => number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+};
+
+/**
+ * Keeps type-ahead recall cheap for the bridge:
+ *  - debounce: a query starts only after the typist pauses;
+ *  - single flight: at most one recall runs at a time. Keys typed while it runs
+ *    collapse into one pending key (the latest), started when it finishes;
+ *  - cache: successful answers are reused for `ttlMs`, so backspacing, retyping,
+ *    switching tabs or reopening the palette does not ask again;
+ *  - an in-flight answer for the key still wanted is delivered without a new query.
+ * Errors are not cached, so the next keystroke retries.
+ */
+export function createRecallScheduler<T>(options: RecallSchedulerOptions<T>) {
+  const debounceMs = options.debounceMs ?? RECALL_DEBOUNCE_MS;
+  const ttlMs = options.ttlMs ?? RECALL_CACHE_TTL_MS;
+  const cacheSize = options.cacheSize ?? RECALL_CACHE_SIZE;
+  const now = options.now ?? (() => Date.now());
+  const setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
+  const cache = new Map<string, { at: number; value: T }>();
+  let wanted = '';
+  let listener: ((key: string, outcome: RecallOutcome<T>) => void) | null = null;
+  let timer: unknown = null;
+  let inFlight = '';
+  let pending = '';
+
+  const cached = (key: string): T | undefined => {
+    const hit = cache.get(key);
+    if (!hit) return undefined;
+    if (now() - hit.at > ttlMs) { cache.delete(key); return undefined; }
+    cache.delete(key); cache.set(key, hit); // refresh LRU order
+    return hit.value;
+  };
+  const remember = (key: string, value: T) => {
+    cache.delete(key);
+    cache.set(key, { at: now(), value });
+    while (cache.size > cacheSize) cache.delete(cache.keys().next().value as string);
+  };
+  const deliver = (key: string, outcome: RecallOutcome<T>) => { if (key === wanted) listener?.(key, outcome); };
+
+  const start = (key: string) => {
+    if (inFlight) { pending = key; return; }
+    inFlight = key;
+    pending = '';
+    options.run(key).then(
+      (value) => { remember(key, value); finish(key, { ok: true, value }); },
+      (error: any) => finish(key, { ok: false, error: String(error?.code || 'unavailable') }),
+    );
+  };
+  const finish = (key: string, outcome: RecallOutcome<T>) => {
+    inFlight = '';
+    deliver(key, outcome);
+    const next = pending;
+    pending = '';
+    if (!next || next !== wanted) return;
+    const hit = cached(next);
+    if (hit !== undefined) deliver(next, { ok: true, value: hit });
+    else start(next);
+  };
+
+  return {
+    /**
+     * Ask for `key` ('' stops asking). Returns the cached answer at once when there
+     * is one; otherwise the listener gets the outcome later.
+     */
+    request(key: string, onOutcome: (key: string, outcome: RecallOutcome<T>) => void): T | undefined {
+      wanted = key;
+      listener = onOutcome;
+      if (timer !== null) { clearTimer(timer); timer = null; }
+      if (!key) { pending = ''; return undefined; }
+      const hit = cached(key);
+      if (hit !== undefined) { pending = ''; return hit; }
+      if (key === inFlight) { pending = ''; return undefined; }
+      timer = setTimer(() => { timer = null; if (key === wanted) start(key); }, debounceMs);
+      return undefined;
+    },
+    /** The palette closed: drop the pending query. A running one finishes into the cache. */
+    cancel() {
+      wanted = '';
+      listener = null;
+      pending = '';
+      if (timer !== null) { clearTimer(timer); timer = null; }
+    },
+    /** For tests and diagnostics. */
+    get inFlight() { return inFlight; },
+  };
 }
