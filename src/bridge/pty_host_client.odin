@@ -63,6 +63,10 @@ PTY_HOST_T_STARTUP_INPUT :: 0x3A
 PTY_HOST_T_STARTUP_INPUT_DONE :: 0xB1
 PTY_HOST_T_STARTUP_LAUNCH :: 0x3B
 PTY_HOST_T_STARTUP_LAUNCH_REPLY :: 0xB2
+// Kill a running child (pid-fenced) after N seconds; the daemon enforces it on
+// its own. An older daemon drops the connection on this tag.
+PTY_HOST_T_SET_DEADLINE :: 0x3C
+PTY_HOST_T_DEADLINE_SET :: 0xB4
 
 PTY_HOST_T_CAPABILITIES :: 0x40
 PTY_HOST_T_SPAWN_PIPE :: 0x41
@@ -187,6 +191,7 @@ Pty_Host_Reply_Kind :: enum {
 	Startup_Input_Done,
 	Startup_Launch,
 	Fault_Detected,
+	Deadline_Set,
 	Capabilities, Pipe_List, Pipe_Ready, Pipe_Output, Pipe_Input_Done, Pipe_Gap,
 }
 
@@ -211,6 +216,7 @@ Pty_Host_Reply :: struct {
 	reason_code:      string, // StartupBlocked reason_code
 	hash:             u64, // ScreenChanged content hash
 	ts_unix_ms:       u64, // HostHeartbeat timestamp
+	deadline_unix_ms: u64, // DeadlineSet: absolute kill time, 0 = cleared
 	data:             []byte, // Output bytes
 	screen:           Pty_Host_Screen,
 	agents:           []Pty_Host_Agent_Info,
@@ -413,6 +419,16 @@ pty_host_encode_key :: proc(instance: string, key: Pty_Host_Key) -> []byte {
 	return pty_host_frame(p[:])
 }
 
+pty_host_encode_set_deadline :: proc(instance: string, pid: i32, seconds: u64) -> []byte {
+	p := make([dynamic]byte)
+	defer delete(p)
+	append(&p, PTY_HOST_T_SET_DEADLINE)
+	pty_host_put_str(&p, instance)
+	pty_host_put_i32(&p, pid)
+	pty_host_put_u64(&p, seconds)
+	return pty_host_frame(p[:])
+}
+
 pty_host_encode_resize :: proc(instance: string, rows, cols: u16) -> []byte {
 	p := make([dynamic]byte)
 	defer delete(p)
@@ -441,6 +457,12 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 		pid, pok := pty_host_get_i32(rest, &off); if !pok { delete(inst); return {}, false }
 		key, kok := pty_host_get_str(rest, &off); if !kok { delete(inst); return {}, false }
 		r.instance = inst; r.pid = pid; r.startup_key = key
+	case PTY_HOST_T_DEADLINE_SET:
+		r.kind = .Deadline_Set
+		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
+		pid, pok := pty_host_get_i32(rest, &off); if !pok { delete(inst); return {}, false }
+		deadline, dok := pty_host_get_u64(rest, &off); if !dok { delete(inst); return {}, false }
+		r.instance = inst; r.pid = pid; r.deadline_unix_ms = deadline
 	case PTY_HOST_T_SPAWNED:
 		r.kind = .Spawned
 		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false

@@ -210,6 +210,8 @@ struct Agent {
     exited_at: Arc<AtomicU64>,
     /// Set on close/restart so this agent's background threads stop.
     stop: Arc<AtomicBool>,
+    /// Unix ms at which the exit watcher kills this child (SetDeadline); 0 = none.
+    deadline_ms: Arc<AtomicU64>,
     pump: Option<JoinHandle<()>>,
     exit_watch: Option<JoinHandle<()>>,
     /// HOST-2: per-agent startup detector + activity-signal thread (only present
@@ -544,6 +546,7 @@ impl Daemon {
         // see it interleaved with their reply (HOST-5). Watchers get it without any
         // per-instance Output flood.
         let exited_at = Arc::new(AtomicU64::new(0));
+        let deadline_ms = Arc::new(AtomicU64::new(0));
         // The detect config (startup patterns + REQ-DET-3 fault rules) drives
         // both the detector thread and the exit watcher's exit classification.
         // Pipe children have no screen, so they get neither.
@@ -562,6 +565,7 @@ impl Daemon {
             let host = Arc::clone(&host);
             let instance = instance.clone();
             let timeout = spec.timeout_seconds.map(Duration::from_secs);
+            let deadline_ms = Arc::clone(&deadline_ms);
             let fault_rules = detect_cfg.fault_rules.clone();
             let probe_window_ms = detect_cfg.probe_seconds() * 1000;
             std::thread::Builder::new().spawn(move || {
@@ -571,7 +575,11 @@ impl Daemon {
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    if !timeout_fired && timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                    // A spawn timeout and a runtime deadline (SetDeadline) end the
+                    // child the same way; either counts as our own kill below.
+                    let deadline = deadline_ms.load(Ordering::SeqCst);
+                    let deadline_due = deadline != 0 && now_millis() >= deadline;
+                    if !timeout_fired && (deadline_due || timeout.is_some_and(|limit| started.elapsed() >= limit)) {
                         timeout_fired = true;
                         host.lock().unwrap().terminate();
                         let dead = host.lock().unwrap().wait_timeout(TERM_GRACE).is_some();
@@ -669,6 +677,7 @@ impl Daemon {
             last_activity,
             exited_at,
             stop,
+            deadline_ms,
             pump,
             exit_watch: Some(exit_watch),
             detector,
@@ -846,6 +855,23 @@ impl Daemon {
 
     /// The registry contains a spec only after build_agent successfully spawned
     /// its child. Never infer this identity from a bridge's persisted credentials.
+    /// Arm (or with `seconds == 0` clear) the kill deadline of the live child
+    /// `pid`. The exit watcher enforces it, so it holds without the caller.
+    /// Returns the absolute unix-ms deadline (0 when cleared).
+    pub fn set_deadline(&self, instance: &str, pid: i32, seconds: u64) -> Result<u64> {
+        let agents = self.agents.lock().unwrap();
+        let a = agents.get(instance).ok_or_else(|| anyhow!("no such instance: {instance}"))?;
+        if pid <= 0 || a.pid != pid {
+            return Err(anyhow!("set deadline: pid {pid} is not the live child of {instance}"));
+        }
+        if a.stop.load(Ordering::SeqCst) || !a.alive.load(Ordering::SeqCst) {
+            return Err(anyhow!("set deadline: {instance} has already exited"));
+        }
+        let deadline = if seconds == 0 { 0 } else { now_millis().saturating_add(seconds.saturating_mul(1000)) };
+        a.deadline_ms.store(deadline, Ordering::SeqCst);
+        Ok(deadline)
+    }
+
     pub fn startup_launch_pid(&self, instance: &str, launch_key: &str) -> i32 {
         let agents = self.agents.lock().unwrap();
         let Some(a) = agents.get(instance) else { return 0 };
@@ -1649,6 +1675,13 @@ fn handle_ctl(daemon: &Daemon, id: u64, msg: CtlMsg, tx: &ReplySink) {
                 });
             }
         }
+        CtlMsg::SetDeadline { instance, pid, seconds } => {
+            let reply = match daemon.set_deadline(&instance, pid, seconds) {
+                Ok(deadline_unix_ms) => CtlReply::DeadlineSet { instance, pid, deadline_unix_ms },
+                Err(e) => CtlReply::Error { instance, message: format!("{e:#}") },
+            };
+            let _ = tx.send_control(reply);
+        }
         CtlMsg::Resize { instance, rows, cols } => {
             if let Err(e) = daemon.resize(&instance, rows, cols) {
                 let _ = tx.send_control(CtlReply::Error {
@@ -2236,6 +2269,53 @@ mod tests {
             "timed child was still alive after its deadline"
         );
         assert!(d.is_alive("unlimited"), "omitted timeout must leave the child running");
+
+        d.shutdown();
+    }
+
+    #[test]
+    fn set_deadline_kills_running_child_and_is_pid_fenced() {
+        require_pty!();
+        let sh = match shell() {
+            Some(s) => s,
+            None => return,
+        };
+        let d = Daemon::new();
+        // The draining child ignores SIGTERM, so only the SIGKILL step ends it.
+        let mut draining = sh_spec("draining", &sh);
+        draining.argv = vec![sh.clone(), "-c".into(), "trap '' TERM; while :; do sleep 1; done".into()];
+        d.spawn(draining).unwrap();
+        let mut kept = sh_spec("kept", &sh);
+        kept.argv = vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()];
+        d.spawn(kept).unwrap();
+        let mut cleared = sh_spec("cleared", &sh);
+        cleared.argv = vec![sh, "-c".into(), "while :; do sleep 1; done".into()];
+        d.spawn(cleared).unwrap();
+        let pid = find(&d.list(), "draining").unwrap().pid;
+        let kept_pid = find(&d.list(), "kept").unwrap().pid;
+        let cleared_pid = find(&d.list(), "cleared").unwrap().pid;
+
+        // Wrong pid or unknown instance: refused, nothing armed.
+        assert!(d.set_deadline("draining", pid + 100_000, 1).is_err());
+        assert!(d.set_deadline("missing", pid, 1).is_err());
+        // Armed then cleared: the child keeps running.
+        assert!(d.set_deadline("cleared", cleared_pid, 1).unwrap() > 0);
+        assert_eq!(d.set_deadline("cleared", cleared_pid, 0).unwrap(), 0);
+        // A later request replaces an earlier, longer one.
+        d.set_deadline("draining", pid, 3600).unwrap();
+        let before = now_millis();
+        let deadline = d.set_deadline("draining", pid, 1).unwrap();
+        assert!(deadline >= before + 1000 && deadline <= now_millis() + 1000);
+
+        assert!(
+            wait_for(|| !d.is_alive("draining"), Duration::from_secs(4)),
+            "draining child was still alive after its deadline"
+        );
+        assert!(d.is_alive("kept"), "an instance without a deadline keeps running");
+        assert!(d.is_alive("cleared"), "a cleared deadline must not fire");
+        assert_eq!(find(&d.list(), "kept").unwrap().pid, kept_pid);
+        // An exited child cannot be re-armed.
+        assert!(d.set_deadline("draining", pid, 1).is_err());
 
         d.shutdown();
     }
