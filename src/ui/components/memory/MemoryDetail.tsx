@@ -63,6 +63,7 @@ import {
   verbsForStatus,
   type MemoryVerb,
 } from './memoryModel';
+import { MemorySize } from './MemorySize';
 
 /** Where each scope dimension's chips navigate (REQ-UI-12). */
 function linkForDimension(dim: ScopeDimKey, id: string): string {
@@ -215,6 +216,9 @@ export function MemoryDetailMeta({ record }: { record: any }) {
           repeats it as text, because a tooltip does not exist on touch. */}
       <Text as="span" role="body-sm" tone="muted" title={absoluteTime(record.updatedAt)}>
         Updated {relativeTime(record.updatedAt)}
+      </Text>
+      <Text as="span" role="body-sm" tone="muted">
+        <MemorySize body={record.body} data-debug-id="memory-view-size" />
       </Text>
     </div>
   );

@@ -11,6 +11,7 @@
  */
 import { buildRouteHash } from '../../utils/appLocation';
 import type { Tone } from '@ui';
+import { containsVaultArmored } from '../../utils/vaultCrypto';
 
 /* ------------------------------------------------------------------ *
  * Status and type
@@ -230,6 +231,42 @@ export function memoryTitle(record: { title?: string; body?: string; type?: stri
   if (firstLine) return stripProposalPrefix(firstLine);
   const type = String(record?.type || '').trim();
   return type ? `Untitled ${type} memory` : 'Untitled memory';
+}
+
+/** Longest label a compact memory row (project/agent detail pages) shows. */
+export const MEMORY_ROW_LABEL_MAX = 120;
+
+/**
+ * Clip a memory row label for display. Call it on DECRYPTED text only: a vault
+ * envelope cut short can no longer be authenticated, so clipping ciphertext first
+ * made every sealed title render as "[🔒 Encrypted]" even with the vault unlocked.
+ * Anything still armored is returned whole so the decryptor gets the full token.
+ */
+export function clipMemoryLabel(text: string, max: number = MEMORY_ROW_LABEL_MAX): string {
+  const value = String(text ?? '');
+  if (containsVaultArmored(value) || value.length <= max) return value;
+  return `${value.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/**
+ * UTF-8 size of a memory's body, the content agents receive. Returns null while
+ * the body is still vault ciphertext: the sealed envelope's size is not the
+ * memory's size, so nothing is shown until it is decrypted.
+ */
+export function memoryBodyBytes(body: string | null | undefined): number | null {
+  const value = String(body ?? '');
+  if (containsVaultArmored(value)) return null;
+  return new TextEncoder().encode(value).length;
+}
+
+/** "0 B", "842 B", "3.4 KB", "12 KB", "1.2 MB". */
+export function formatMemoryBytes(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let index = 0;
+  let scaled = Math.max(0, bytes);
+  while (scaled >= 1024 && index < units.length - 1) { scaled /= 1024; index++; }
+  const shown = index === 0 || scaled >= 10 ? String(Math.round(scaled)) : scaled.toFixed(1).replace(/\.0$/, '');
+  return `${shown} ${units[index]}`;
 }
 
 /** The client-only 200-character convention on single-line display names (§7). */
