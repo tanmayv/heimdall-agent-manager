@@ -21,6 +21,7 @@ import { chainMatchesTab, sortChains } from '../src/ui/components/taskchain/Task
 import { repoShortName } from '../src/ui/components/projects/ProjectCard.tsx';
 import { actionWhen } from '../src/ui/components/actions/ActionCard.tsx';
 import { appMatchesTab } from '../src/ui/components/apps/AppsListPage.tsx';
+import { issueActorName, issueTargetName } from '../src/ui/components/issues/issueNames.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel: string) => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
@@ -130,4 +131,33 @@ test('the collection pages are built on CollectionPage and the replaced list pie
   for (const rel of ['src/ui/components/issues/IssueRow.tsx', 'src/ui/components/actions/ActionRow.tsx', 'src/ui/components/projects/ProjectRow.tsx', 'src/ui/components/memory/MemoryRow.tsx']) {
     assert.equal(fs.existsSync(path.join(REPO_ROOT, rel)), false, `${rel} is deleted`);
   }
+});
+
+test('issue cards name the reporter and the scope target, falling back to the raw id', () => {
+  const entry = (rows: [string, string][]) => ({ options: [], loading: false, failed: false, retry: () => {}, byId: new Map(rows) });
+  const catalog: any = {
+    agentIds: entry([['agt_1', 'Reviewer']]),
+    projectIds: entry([['proj_1', 'Heimdall']]),
+    bridgeIds: entry([['brg_1', 'Laptop']]),
+    templateIds: entry([]),
+  };
+  assert.equal(issueTargetName('project', 'proj_1', catalog), 'Heimdall');
+  assert.equal(issueTargetName('bridge_id', 'brg_1', catalog), 'Laptop');
+  assert.equal(issueTargetName('agent_id', 'agt_1', catalog), 'Reviewer');
+  assert.equal(issueTargetName('project', 'proj_gone', catalog), 'proj_gone');
+  assert.equal(issueTargetName('global', '', catalog), '');
+
+  assert.equal(issueActorName('agt_1', catalog), 'Reviewer');
+  assert.equal(issueActorName('inst_9', catalog, { agent_id: 'agt_1' }), 'Reviewer');
+  assert.equal(issueActorName('inst_9', catalog, { agent_id: 'agt_x', display_name: 'Worker 2' }), 'Worker 2');
+  assert.equal(issueActorName('inst_9', catalog), 'inst_9');
+  assert.equal(issueActorName('tanmay', catalog), 'tanmay');
+});
+
+test('the collection tab strip scrolls sideways without a scroll bar', () => {
+  const tsx = read('src/ui/components/ui/composites/CollectionPage.tsx');
+  const css = read('src/ui/components/ui/composites/CollectionPage.css');
+  assert.match(tsx, /className="ui-collection-tabs /);
+  assert.match(css, /\.ui-collection-tabs \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;[^}]*scrollbar-width: none;/);
+  assert.match(css, /\.ui-collection-tabs::-webkit-scrollbar \{\s*display: none;\s*\}/);
 });
