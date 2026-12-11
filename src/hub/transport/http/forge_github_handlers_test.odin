@@ -65,12 +65,12 @@ fg_link :: proc(t: ^testing.T, f: ^Forge_Fixture, owner: string, id: i64) {
 	testing.expect(t, f.forge.link_github(f.forge.ctx, {owner_user_id = owner, installation_id = id, account_login = "acme", account_type = "Organization", created_at = 1, updated_at = 1}).code == .None)
 }
 
-fg_pr_body :: proc(action, state: string, merged: bool, head := "heimdall/task_fg", installation := i64(42), fork := false) -> string {
+fg_pr_body :: proc(action, state: string, merged: bool, head := "heimdall/task_fg", installation := i64(42), fork := false, head_sha := "") -> string {
 	head_repo := 99 if fork else 5
 	return fmt.tprintf(`{{"action":"%s","number":7,"installation":{{"id":%d}},
 "repository":{{"id":5,"html_url":"https://github.com/acme/app","clone_url":"https://github.com/acme/app.git","ssh_url":"git@github.com:acme/app.git"}},
 "pull_request":{{"number":7,"html_url":"%s","title":"Add things","state":"%s","draft":false,"merged":%v,"merge_commit_sha":"%s",
-"head":{{"ref":"%s","repo":{{"id":%d}}}},"base":{{"ref":"main"}}}}}}`, action, installation, FG_URL, state, merged, FG_SHA if merged else "", head, head_repo)
+"head":{{"ref":"%s","sha":"%s","repo":{{"id":%d}}}},"base":{{"ref":"main"}}}}}}`, action, installation, FG_URL, state, merged, FG_SHA if merged else "", head, head_sha, head_repo)
 }
 
 fg_hook :: proc(f: ^Forge_Fixture, event, delivery, body: string, secret := FG_SECRET) -> Response {
@@ -237,4 +237,94 @@ test_forge_github_unconfigured_hub_refuses_connect_and_webhooks :: proc(t: ^test
 fg_location :: proc(r: Response) -> string {
 	for h in r.headers do if h.name == "Location" do return h.value
 	return ""
+}
+
+FG_SHA_A :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+FG_SHA_B :: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+
+@(test)
+test_forge_github_webhook_follows_the_pr_head_on_synchronize :: proc(t: ^testing.T) {
+	f := fg_setup(t)
+	defer fg_close(f)
+	_ = fg_seed(t, f)
+	fg_link(t, f, string(f.wire.owner), 42)
+	opened := fg_hook(f, "pull_request", "s1", fg_pr_body("opened", "open", false, head_sha = FG_SHA_A))
+	testing.expectf(t, opened.status == 200, "opened: %d %s", opened.status, opened.body)
+	prs, _ := f.delivery.list_prs(f.delivery.ctx, string(f.wire.owner), string(f.wire.chain_id))
+	if !testing.expect_value(t, len(prs), 1) do return
+	testing.expect_value(t, prs[0].head_sha, FG_SHA_A)
+	testing.expect_value(t, fg_row(f).head_sha, FG_SHA_A)
+	// New commits pushed to the open PR: both heads follow (GitHub's hex is
+	// read case-insensitively).
+	synced := fg_hook(f, "pull_request", "s2", fg_pr_body("synchronize", "open", false, head_sha = FG_SHA_B))
+	testing.expectf(t, synced.status == 200, "synchronize: %d %s", synced.status, synced.body)
+	lower := strings.to_lower(FG_SHA_B, context.temp_allocator)
+	prs, _ = f.delivery.list_prs(f.delivery.ctx, string(f.wire.owner), string(f.wire.chain_id))
+	testing.expect_value(t, prs[0].head_sha, lower)
+	row := fg_row(f)
+	testing.expect_value(t, row.head_sha, lower)
+	testing.expect_value(t, row.shown_state, "in_pr")
+	// An event without a usable head keeps the last one.
+	_ = fg_hook(f, "pull_request", "s3", fg_pr_body("edited", "open", false, head_sha = "nothex"))
+	testing.expect_value(t, fg_row(f).head_sha, lower)
+	// Once merged, the landed row's head is not moved.
+	_ = fg_hook(f, "pull_request", "s4", fg_pr_body("closed", "closed", true, head_sha = FG_SHA_A))
+	row = fg_row(f)
+	testing.expect_value(t, row.state, "landed")
+	testing.expect_value(t, row.head_sha, lower)
+}
+
+@(test)
+test_forge_github_webhook_links_a_pr_opened_during_the_lease :: proc(t: ^testing.T) {
+	f := fg_setup(t)
+	defer fg_close(f)
+	owner := string(f.wire.owner)
+	repo, err := f.delivery.create_repo(f.delivery.ctx, {owner_user_id = owner, name = "app", vcs = "git", remote_url_norm = "https://github.com/acme/app", default_branch = "main", created_at = 1}, "")
+	testing.expectf(t, err.code == .None, "repo: %s", err.message)
+	// In progress, with a repo, but no delivery row yet (no worktree report,
+	// no submit): the worker pushed its branch and opened a PR.
+	ok := sqlite.exec(&f.wire.conn, fmt.tprintf(`INSERT INTO tasks(task_id,chain_id,owner_user_id,title,publish_state,state,kind,repo_id,created_at,updated_at)
+VALUES('task_fg','%s','%s','FG','published','in_progress','task','%s','','');`, f.wire.chain_id, owner, repo.repo_id))
+	testing.expect(t, ok, "seed task")
+	fg_link(t, f, owner, 42)
+	opened := fg_hook(f, "pull_request", "l1", fg_pr_body("opened", "open", false, head_sha = FG_SHA_A))
+	testing.expectf(t, opened.status == 200, "opened: %d %s", opened.status, opened.body)
+	prs, _ := f.delivery.list_prs(f.delivery.ctx, owner, string(f.wire.chain_id))
+	if !testing.expect_value(t, len(prs), 1) do return
+	testing.expect(t, len(prs[0].tasks) == 1 && prs[0].tasks[0].task_id == "task_fg", "linked by its branch")
+	row := fg_row(f)
+	testing.expect_value(t, row.state, "working")
+	testing.expect_value(t, row.shown_state, "in_pr")
+	testing.expect_value(t, row.head_sha, FG_SHA_A)
+	testing.expect_value(t, row.branch, "heimdall/task_fg")
+	// A branch that is not a task branch of this repo starts no row.
+	_ = fg_hook(f, "pull_request", "l2", fg_pr_body("opened", "open", false, head = "heimdall/task_other", head_sha = FG_SHA_A))
+	_, found, _ := f.delivery.task_delivery(f.delivery.ctx, owner, "task_other")
+	testing.expect(t, !found, "no row for an unknown task")
+}
+
+@(test)
+test_project_repo_url_becomes_a_linked_repo :: proc(t: ^testing.T) {
+	f := fg_setup(t)
+	defer fg_close(f)
+	owner := string(f.wire.owner)
+	ok := sqlite.exec(&f.wire.conn, fmt.tprintf(`INSERT INTO projects(project_id,owner_user_id,name,slug,repo_url,vcs_kind,default_path,created_at,updated_at)
+VALUES('proj_fg','%s','FG','fg','git@github.com:acme/app.git','git','','','');
+INSERT INTO projects(project_id,owner_user_id,name,slug,repo_url,vcs_kind,default_path,created_at,updated_at)
+VALUES('proj_none','%s','None','none','https://github.com/acme/other','none','','','');`, owner, owner))
+	testing.expect(t, ok, "seed projects")
+	ph := Project_Handlers{delivery = &f.dh}
+	p := domain.Project{project_id = "proj_fg", owner_user_id = domain.User_ID(owner), repo_url = "git@github.com:acme/app.git", vcs_kind = "git"}
+	project_track_repo(&ph, p)
+	project_track_repo(&ph, p) // again: links the same repo, adds nothing
+	repos, _ := f.delivery.list_repos(f.delivery.ctx, owner, "proj_fg")
+	if !testing.expect_value(t, len(repos), 1) do return
+	testing.expect_value(t, repos[0].name, "acme/app")
+	// The webhook's repository now matches it without `repos add`.
+	ev, _ := forge_github_pr_event(fg_pr_body("opened", "open", false))
+	testing.expect_value(t, forge_github_repo_for(ev, repos), repos[0].repo_id)
+	// A project without version control tracks no repo.
+	project_track_repo(&ph, domain.Project{project_id = "proj_none", owner_user_id = domain.User_ID(owner), repo_url = "https://github.com/acme/other", vcs_kind = "none"})
+	all, _ := f.delivery.list_repos(f.delivery.ctx, owner, "")
+	testing.expect_value(t, len(all), 1)
 }

@@ -208,7 +208,9 @@ recheck_merge_in_uow :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> strin
 	bridge := last_work_bridge(evs)
 	if bridge == "" || !bridge_online(svc, bridge) do return ""
 	queued := len(u.effects.merges)
-	effect_merge_worktree(svc, u, task, evs)
+	// Recheck is the explicit Retry merge: it also merges a task whose PR was
+	// closed without merging (held by effect_merge_worktree otherwise).
+	effect_merge_worktree(svc, u, task, evs, force_closed_pr = true)
 	if len(u.effects.merges) == queued do return ""
 	return fmt.tprintf("merge-back re-queued on bridge %s (was %s)", bridge, st.state)
 }

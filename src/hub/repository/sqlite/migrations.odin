@@ -1010,6 +1010,7 @@ MIGRATION_376_EXTENSION_VERSION_SYNC :: #load("migrations/376_extension_version_
 MIGRATION_378_FORGE_GITHUB :: #load("migrations/378_forge_github.sql", string)
 
 MIGRATION_379_EXTENSION_VERSION_SYNC :: #load("migrations/379_extension_version_sync_0_5_153.sql", string)
+MIGRATION_380_CHAIN_PR_HEAD_SHA :: #load("migrations/380_chain_pr_head_sha.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1448,6 +1449,7 @@ migration_order :: [?]string {
 	"377_chain_live_agents_states.sql",
 	"378_forge_github.sql",
 	"379_extension_version_sync_0_5_153.sql",
+	"380_chain_pr_head_sha.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2116,6 +2118,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "380_chain_pr_head_sha.sql" do return strings.clone(MIGRATION_380_CHAIN_PR_HEAD_SHA)
 	if name == "379_extension_version_sync_0_5_153.sql" do return strings.clone(MIGRATION_379_EXTENSION_VERSION_SYNC)
 	if name == "376_extension_version_sync_0_5_152.sql" do return strings.clone(MIGRATION_376_EXTENSION_VERSION_SYNC)
 	if name == "378_forge_github.sql" do return strings.clone(MIGRATION_378_FORGE_GITHUB)

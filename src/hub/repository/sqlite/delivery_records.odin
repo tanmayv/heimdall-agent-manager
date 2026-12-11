@@ -395,6 +395,12 @@ WHERE task_id=? AND owner_user_id=?`, sha, at, at, note, at, task_id, owner)
   worktree=CASE WHEN worktree IN ('ready','missing') THEN 'none' ELSE worktree END, source='merge', observed_at=?, note='', updated_at=?
 WHERE task_id=? AND owner_user_id=?`, via, sha, at, at, at, task_id, owner)
 		return err
+	case "held":
+		// The task's PR was closed without merging: the hub's merge waits for
+		// an explicit Retry merge. Nothing was merged; say why.
+		_, err := wd_exec(conn, `UPDATE task_delivery SET state=CASE WHEN state IN ('landed','no_changes') THEN state ELSE 'attention' END,
+  source='merge', observed_at=?, note=?, updated_at=? WHERE task_id=? AND owner_user_id=?`, at, note, at, task_id, owner)
+		return err
 	case "conflict", "failed":
 		// The machine found no worktree on the task branch: a row that still
 		// says ready names a folder that is gone (R8-3).

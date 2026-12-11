@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
+import { ClosedPrNotice } from '../delivery/ClosedPrNotice';
 import { Button, Icon, Menu, Modal, ModalBody, ModalFooter, type IconName } from '@ui';
 import { useGetAttentionBodyQuery, type AttentionBlockerItem, type AttentionAssignInput, type AttentionAssignment, type AttentionItem, type AttentionMessageItem, type AttentionMessageRefs, type AttentionPlanRef, type AttentionTaskRefs } from '../../api/endpoints/attention';
 import { chatEndpoints, extractMessageArtifactIds, useAnswerCardQuestionMutation, useFetchConversationMessagesQuery, useMarkConversationReadMutation, useSendConversationMessageMutation } from '../../api/endpoints/chats';
@@ -808,6 +809,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
         {body.trim() && !grouped ? <CardBody key={body} source={body} afterLead={Boolean(sealedChat) && body === sealedChat} debug={debug} refs={refs} onNavigate={card.onNavigate} /> : null}
         {card.visible && !grouped && card.chain && item.plan_refs?.[0] ? <PlanPreview chainId={card.chain} plan={item.plan_refs[0]} debug={debug} /> : null}
         {item.plan_stale ? <p role="status" className="text-sm text-warning">The plan changed. Ask for a new plan review before approving.</p> : null}
+        {card.visible && task && card.kind === 'approve' ? <ClosedPrNotice taskId={task.action_refs.task_id} debugId={`${debug}-closed-pr`} /> : null}
         {card.visible && shots.length ? <div aria-label="Screenshots" className={shots.length > 1 ? 'grid grid-cols-2 gap-2' : 'block'}>{shots.map((id, i) => <Shot key={id} id={id} index={i} debug={debug} single={shots.length === 1} />)}</div> : null}
         {links.length > 0 && !grouped ? (
           <div className="flex flex-wrap items-center gap-1.5" aria-label="Related links">

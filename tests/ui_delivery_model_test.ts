@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   chainDeliveryLine,
+  closedPrWarning,
   prLinkFrom,
   rowMatchesFilter,
   shownLabel,
@@ -157,4 +158,20 @@ test('a typed destination is checked like a branch name', async () => {
   assert.equal(deliveryRefHint(''), "The repo's default branch");
   assert.equal(deliveryRefHint('a b'), 'Not a valid branch name');
   assert.equal(deliveryRefHint('release/1.0'), 'A branch that does not exist yet is created by the first merge');
+});
+
+test('a PR closed without merging warns that approving will not land the work', () => {
+  const pr = { pr_id: 'pr_1', number: 9, url: 'https://github.com/acme/app/pull/9', title: 'T', state: 'closed' as const };
+  assert.match(closedPrWarning(row({ state: 'attention', pr })) || '', /^PR #9 was closed without merging, so approving will not land this work\. Use Retry merge/);
+  assert.match(closedPrWarning(row({ state: 'pushed', pr: { ...pr, number: 0 } })) || '', /^Its PR was closed/);
+  assert.equal(closedPrWarning(row({ state: 'pushed', pr: { ...pr, state: 'open' } })), null);
+  assert.equal(closedPrWarning(row({ state: 'landed', pr })), null);
+  assert.equal(closedPrWarning(row({ state: 'no_changes', pr })), null);
+  assert.equal(closedPrWarning(row({ pr: null })), null);
+  assert.equal(closedPrWarning(null), null);
+});
+
+test('a task still working in an open PR reads as In PR', () => {
+  const pr = { pr_id: 'pr_1', number: 4, url: 'https://github.com/acme/app/pull/4', title: 'T', state: 'open' as const };
+  assert.equal(shownLabel(row({ state: 'working', shown_state: 'in_pr', pr })), 'In PR #4');
 });

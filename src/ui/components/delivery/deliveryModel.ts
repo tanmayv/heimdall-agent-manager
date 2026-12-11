@@ -257,3 +257,14 @@ export function deliveryRefHint(ref: string): string {
   if (/\s|\.\.|[~^:?*[\\]|^[-/]|\/$|\.lock$|@\{/.test(r)) return 'Not a valid branch name';
   return 'A branch that does not exist yet is created by the first merge';
 }
+
+/**
+ * Why approving will not land the task: its PR was closed without merging, so
+ * the hub holds the merge until Retry merge (or the PR is reopened). Null when
+ * nothing is held.
+ */
+export function closedPrWarning(row: Pick<DeliveryRow, 'state' | 'pr'> | null | undefined): string | null {
+  if (!row?.pr || row.pr.state !== 'closed' || row.state === 'landed' || row.state === 'no_changes') return null;
+  const name = row.pr.number ? `PR #${row.pr.number}` : 'Its PR';
+  return `${name} was closed without merging, so approving will not land this work. Use Retry merge in the task's Delivery section to merge it with the hub, or reopen the PR.`;
+}

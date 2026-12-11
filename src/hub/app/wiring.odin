@@ -777,7 +777,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		experiments    = &graph.experiment_repo,
 	}
 	graph.agent_write_handlers = http.Agent_Write_Handlers{auth = &graph.auth, writes = &graph.agent_write_repo}
-	graph.project_handlers = http.Project_Handlers{agent_writes = &graph.agent_write_repo, auth = &graph.auth, projects = &graph.projects}
+	graph.project_handlers = http.Project_Handlers{agent_writes = &graph.agent_write_repo, auth = &graph.auth, projects = &graph.projects, delivery = &graph.delivery_records_handlers}
 	graph.content_handlers = http.Content_Handlers{voice_notes=&graph.bots,write_policy={ctx=&graph.bots, read=http.bot_conversation_write_state, deliver=bots_service.deliver_canonical_message}, agent_writes = &graph.agent_write_repo, auth = &graph.auth, agents = &graph.agents, content = &graph.content, event_bus = &graph.event_bus}
 	// Use the configured web origin only. Never infer a mobile link from a
 	// request's Host or the Bridge's transport address.

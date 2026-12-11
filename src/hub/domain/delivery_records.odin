@@ -85,6 +85,7 @@ Chain_PR :: struct {
 	base_branch: string `json:"base_branch"`,
 	state:       string `json:"state"`,
 	merge_sha:   string `json:"merge_sha"`,
+	head_sha:    string `json:"head_sha"`, // the head branch commit the forge last reported
 	source:      string `json:"source"`,
 	tasks:       []Chain_PR_Task `json:"tasks"`,
 	created_at:  i64 `json:"created_at"`,

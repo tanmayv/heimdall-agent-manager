@@ -1,6 +1,7 @@
 package taskv2
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -128,6 +129,31 @@ delivery_task_open_pr :: proc(svc: ^Service, task: domain.Task) -> bool {
 	if !found do return false
 	ref, has := row.pr.?
 	return has && (ref.state == "open" || ref.state == "draft")
+}
+
+// delivery_closed_pr_note is what a held task says. Pure.
+delivery_closed_pr_note :: proc(ref: domain.Task_PR_Ref) -> string {
+	name := fmt.tprintf("PR #%d", ref.number) if ref.number > 0 else "Its PR"
+	return fmt.tprintf("%s was closed without merging, so nothing was merged. Retry merge to merge it with the hub, or reopen the PR.", name)
+}
+
+// delivery_hold_closed_pr: the task's work was in a PR that was closed
+// without merging (and no open or merged PR carries it), so the hub's merge
+// does not run on its own. The row says why and needs attention; Retry merge
+// (recheck) merges it anyway. Returns whether the task is held.
+delivery_hold_closed_pr :: proc(svc: ^Service, u: ^Uow, task: domain.Task) -> bool {
+	row, found := delivery_task_row(svc, task)
+	if !found do return false
+	ref, has := row.pr.?
+	if !has || ref.state != "closed" || row.state == "landed" || row.state == "no_changes" do return false
+	note := delivery_closed_pr_note(ref)
+	if row.state == "attention" && row.note == note do return true
+	repo := svc.delivery_records
+	if repo == nil || repo.record_merge == nil do return true
+	if err := repo.record_merge(repo.ctx, string(task.owner_user_id), string(task.task_id), "", "held", "", note, now_ms(svc.clock)); err.code == .None {
+		effect_publish_delivery(u, task)
+	}
+	return true
 }
 
 // delivery_landed_by_pr: a merged PR already landed the task's work.

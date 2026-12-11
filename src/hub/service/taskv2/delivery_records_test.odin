@@ -291,6 +291,69 @@ test_work_in_an_open_pr_waits_for_the_pr_to_merge :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.landed_via, "pr")
 }
 
+// Caveat 4: a PR closed without merging is a decision; the hub does not merge
+// the task's branch on its own. The task needs attention until Retry merge
+// (recheck, force_closed_pr) merges it with the hub.
+@(test)
+test_work_in_a_pr_closed_unmerged_is_held_until_retry_merge :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "dr_pr_closed")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	records := sqlite.new_delivery_records_repository(&fx.conn)
+	fx.svc.delivery_records = &records
+	chain := seed_live_chain(t, fx, "chain_pc")
+	seed_fleet(fx, chain, "agt_w")
+	seed_fleet(fx, chain, "agt_r")
+	seed_instance(fx, chain, "inst_pc", "agt_w", "br_1", "idle")
+	seed_instance(fx, chain, "inst_pc_r", "agt_r", "br_1", "idle")
+	repo, _ := records.create_repo(records.ctx, {owner_user_id = "u1", name = "app", vcs = "git", remote_url_norm = "https://github.com/acme/app", default_branch = "main", created_at = 1}, "")
+	_ = publish_task(t, fx, chain, "task_pc", brief = `{"goal":"g","assignee":"agt_w","reviewers":["agt_r"]}`)
+	if !testing.expect(t, dr_attach_repo(fx, "task_pc", repo.repo_id)) do return
+	confirm_holder(fx, "inst_pc")
+	head :: "2222222222222222222222222222222222222222"
+	_, sok, err := lease_submit(&fx.svc, inst_auth("inst_pc"), {summary = "done", vcs_json = `{"head":"` + head + `","workdir":"/w","branch":"heimdall/task_pc","pushed":true,
+		"submitted_commits":{"state":"complete","base_sha":"1111111111111111111111111111111111111111","commits":["` + head + `"]}}`})
+	if !testing.expect(t, sok, err.message) do return
+	change, perr := records.add_pr(records.ctx, "u1", {chain_id = string(chain.chain_id), number = 9, url = "https://github.com/acme/app/pull/9", head_branch = "heimdall/task_pc"}, nil, 10)
+	if !testing.expect(t, perr.code == .None, perr.message) do return
+	confirm_holder(fx, "inst_pc_r")
+	_, rok, rerr := review_post(&fx.svc, inst_auth("inst_pc_r"), {verdict = "approve"})
+	if !testing.expect(t, rok, rerr.message) do return
+	testing.expect_value(t, task_merge_status(&fx.svc, get_task(fx, "task_pc")).state, "pending")
+
+	// The PR is closed without merging: nothing is merged, the task says why.
+	closed, cerr := records.update_pr(records.ctx, "u1", change.pr.pr_id, {state = "closed"}, 20)
+	if !testing.expect(t, cerr.code == .None, cerr.message) do return
+	testing.expect(t, delivery_prs_changed(&fx.svc, "u1", closed.tasks).code == .None)
+	done := get_task(fx, "task_pc")
+	testing.expect_value(t, task_merge_status(&fx.svc, done).state, "pending")
+	row, _, _ := records.task_delivery(records.ctx, "u1", "task_pc")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect_value(t, row.source, "merge") // offers Retry merge
+	testing.expect_value(t, row.shown_state, "attention")
+	testing.expect(t, strings.contains(row.note, "PR #9 was closed without merging"), row.note)
+
+	// Automatic paths (approval, bridge hello, directory added) hold it too.
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, done.task_id, done.owner_user_id)
+	u, uok, _ := begin_uow(&fx.svc)
+	if !testing.expect(t, uok) do return
+	effect_merge_worktree(&fx.svc, &u, done, evs)
+	testing.expect_value(t, len(u.effects.merges), 0)
+	_, _ = end_uow(&fx.svc, &u, false)
+
+	// Retry merge (recheck) merges it with the hub, from the reviewed head.
+	u2, uok2, _ := begin_uow(&fx.svc)
+	if !testing.expect(t, uok2) do return
+	effect_merge_worktree(&fx.svc, &u2, done, evs, force_closed_pr = true)
+	if testing.expect_value(t, len(u2.effects.merges), 1) {
+		testing.expect_value(t, u2.effects.merges[0].head, head)
+		testing.expect_value(t, u2.effects.merges[0].dest, "main")
+	}
+	clear(&u2.effects.merges)
+	_, _ = end_uow(&fx.svc, &u2, false)
+	testing.expect_value(t, delivery_closed_pr_note({}), "Its PR was closed without merging, so nothing was merged. Retry merge to merge it with the hub, or reopen the PR.")
+}
+
 @(private = "file")
 dr_must_not_send :: proc(raw: rawptr, command: project.Runtime_Command, timeout_ms: int) -> (string, bool, domain.Domain_Error) {
 	(^int)(raw)^ += 1

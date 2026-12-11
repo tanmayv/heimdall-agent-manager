@@ -2,6 +2,8 @@ import React from 'react';
 import { Alert, Badge, Button, Text } from '@ui';
 import type { TaskWire } from '../../api/taskWire';
 import { useFetchTaskFacetQuery } from '../../api/endpoints/tasks';
+import { useGetTaskDeliveryViewQuery } from '../../api/endpoints/delivery';
+import { closedPrWarning } from '../delivery/deliveryModel';
 import { DecryptedMarkdown } from '../vault';
 import { blockReasonText, describeHold, recoveryTaskId, taskChangedFiles, taskHold } from './taskV2Types';
 import { awaitingYourReview, blockedOnYou, isSupersededReview, youApproved } from './taskActions';
@@ -33,6 +35,7 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now, onOpen
   const attemptNo = task.attempt_no || 1;
   const { data: handoffData } = useFetchTaskFacetQuery({ chainId, taskId: task.task_id, attemptNo, kind: 'handoff' }, { skip: !reviewing });
   const { data: vcsData } = useFetchTaskFacetQuery({ chainId, taskId: task.task_id, attemptNo, kind: 'vcs' }, { skip: !reviewing });
+  const { data: deliveryView } = useGetTaskDeliveryViewQuery({ taskId: task.task_id }, { skip: !reviewing });
   const b: any = task.blocked_on || {};
 
   if (hold && !(b.kind === 'agent_not_running' || b.kind === 'dispatch')) {
@@ -129,6 +132,7 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now, onOpen
   const files = taskChangedFiles(vcsData?.facet);
   const votes = (task.reviews || []).filter((r) => !isSupersededReview(r) && r.reviewer !== 'user');
   const worker = task.brief?.assignee ? names.agent(String(task.brief.assignee)) : 'The worker';
+  const closedPr = closedPrWarning(deliveryView?.row);
   return (
     <TicketCard title="Your review" aside={rework ? <Badge tone="warning">Waiting for rework</Badge> : undefined} debugId="your-review-block" className="border-warning/40">
       <div className="flex flex-col gap-3">
@@ -137,6 +141,11 @@ export function TicketDecisionBlock({ task, chainId, actions, names, now, onOpen
             <Alert tone="warning" title="The requirements changed after this was submitted.">
               {worker} submitted attempt {task.attempt_no || 1} against rev {submitted || current - 1}; the requirements are now rev {current}, so this submission can't be approved. {worker} has been asked to rework it.
             </Alert>
+          </div>
+        )}
+        {closedPr && !userApproved && (
+          <div data-debug-id="ticket-view-closed-pr-notice">
+            <Alert tone="warning" title="This PR was closed without merging.">{closedPr}</Alert>
           </div>
         )}
         {handoff?.summary && <DecryptedMarkdown source={String(handoff.summary)} compact copyAll={false} data-debug-id="your-review-summary" />}

@@ -1,5 +1,6 @@
 package http
 
+import "core:fmt"
 import "core:strings"
 import contracts "odin_test:contracts"
 import iface "odin_test:hub/repository/iface"
@@ -7,7 +8,30 @@ import domain "odin_test:hub/domain"
 import auth_service "odin_test:hub/service/auth"
 import project_service "odin_test:hub/service/project"
 
-Project_Handlers :: struct { auth: ^auth_service.Auth_Service, projects: ^project_service.Project_Service, agent_writes: ^iface.Agent_Write_Repository }
+Project_Handlers :: struct { auth: ^auth_service.Auth_Service, projects: ^project_service.Project_Service, agent_writes: ^iface.Agent_Write_Repository, delivery: ^Delivery_Records_Handlers }
+
+// project_track_repo makes a project's repo URL a delivery repo linked to the
+// project (what `repos add --project` does), so PRs and tasks match it without
+// a separate step. Adding an existing URL only links it. Best effort: the
+// project is saved either way; a URL delivery cannot use is logged.
+project_track_repo :: proc(h: ^Project_Handlers, p: domain.Project) {
+	if h.delivery == nil || h.delivery.repo == nil || strings.trim_space(p.repo_url) == "" do return
+	vcs := p.vcs_kind
+	if vcs == "" do vcs = "git"
+	if vcs != "git" && vcs != "jj" do return
+	owner := string(p.owner_user_id)
+	repo, verr := repo_create_input(owner, Repo_Create_Request{url = p.repo_url, vcs = vcs}, delivery_now_ms())
+	if verr.code != .None {
+		fmt.printfln("ham-hub project_repo_not_tracked project=%s reason=%s", string(p.project_id), verr.message)
+		return
+	}
+	saved, err := h.delivery.repo.create_repo(h.delivery.repo.ctx, repo, string(p.project_id))
+	if err.code != .None {
+		fmt.printfln("ham-hub project_repo_not_tracked project=%s reason=%s", string(p.project_id), err.message)
+		return
+	}
+	delivery_repos_changed(h.delivery, owner, saved.repo_id)
+}
 
 list_projects_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// Accept user tokens AND bridge-relayed instance tokens so a coordinator agent
@@ -30,6 +54,7 @@ create_project_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Project_Handlers)(ctx); auth_ctx, ok, auth_resp := require_auth_any(h.auth, req); if !ok do return auth_resp
 	p, created, err := project_service.create(h.projects, auth_ctx, project_input(req.body)); if !created do return respond_error(err, req.request_id)
 	record_agent_write(h.agent_writes, auth_ctx, domain.AGENT_WRITE_KIND_PROJECT, string(p.project_id), "create", agent_write_body_fields(req.body, AGENT_WRITE_PROJECT_FIELDS, true))
+	project_track_repo(h, p)
 	b := strings.builder_make(); write_project_json(&b, p); return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
@@ -45,6 +70,7 @@ update_project_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Project_Handlers)(ctx); auth_ctx, ok, auth_resp := require_auth_any(h.auth, req); if !ok do return auth_resp
 	p, updated, err := project_service.update(h.projects, auth_ctx, domain.Project_ID(path_part(req.path, 4)), update_input(req.body)); if !updated do return respond_error(err, req.request_id)
 	record_agent_write(h.agent_writes, auth_ctx, domain.AGENT_WRITE_KIND_PROJECT, string(p.project_id), "update", agent_write_body_fields(req.body, AGENT_WRITE_PROJECT_FIELDS, true))
+	if json_string(req.body, "repo_url") != "" do project_track_repo(h, p)
 	b := strings.builder_make(); write_project_json(&b, p); return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req))
 }
 

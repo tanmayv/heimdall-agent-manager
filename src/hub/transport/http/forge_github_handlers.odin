@@ -230,7 +230,7 @@ Forge_GitHub_PR_Payload :: struct {
 		html_url, title, state, merge_commit_sha: string,
 		draft, merged: bool,
 		number: i64,
-		head: struct { ref: string, repo: Maybe(struct { id: i64 }) },
+		head: struct { ref, sha: string, repo: Maybe(struct { id: i64 }) },
 		base: struct { ref: string },
 	},
 }
@@ -245,6 +245,7 @@ forge_github_pr_event :: proc(body: string) -> (domain.Forge_PR_Event, bool) {
 		url = strings.trim_space(pr.html_url), title = forge_clip(strings.trim_space(pr.title), 512),
 		head_branch = pr.head.ref, base_branch = pr.base.ref,
 		repo_urls = {p.repository.html_url, p.repository.clone_url, p.repository.ssh_url}}
+	if head_sha := strings.to_lower(pr.head.sha, context.temp_allocator); pr_sha_ok(head_sha) do ev.head_sha = head_sha
 	if head_repo, has := pr.head.repo.?; has do ev.head_repo_is_base = head_repo.id != 0 && head_repo.id == p.repository.id
 	switch {
 	case pr.merged:
@@ -292,8 +293,8 @@ forge_github_apply :: proc(h: ^Forge_Handlers, owner: string, ev: domain.Forge_P
 		for pr in prs do if pr.url == ev.url { existing = pr.state; break }
 		if existing == "" && ev.state == "closed" do continue // never tracked, and nothing to land
 		pr := domain.Chain_PR{chain_id = chain, repo_id = repo_id, number = ev.number, url = ev.url, title = ev.title,
-			head_branch = head, base_branch = ev.base_branch, state = ev.state, merge_sha = ev.merge_sha, source = "forge"}
-		if existing == "merged" do pr.state, pr.merge_sha = "", ""
+			head_branch = head, base_branch = ev.base_branch, state = ev.state, merge_sha = ev.merge_sha, head_sha = ev.head_sha, source = "forge"}
+		if existing == "merged" do pr.state, pr.merge_sha, pr.head_sha = "", "", ""
 		change, aerr := d.repo.add_pr(d.repo.ctx, owner, pr, nil, forge_now_ms(h))
 		if aerr.code != .None do return aerr
 		delivery_pr_publish(d, owner, change)

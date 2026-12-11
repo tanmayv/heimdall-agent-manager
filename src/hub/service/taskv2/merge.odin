@@ -50,7 +50,10 @@ Merge_Effect :: struct {
 
 // effect_merge_worktree queues the merge-back for a task that just became done.
 // No-op unless its work ran on a bridge whose chain directory gets worktrees.
-effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []domain.Task_Event, only_bridge := "") {
+// A task whose PR was closed without merging is held, not merged: closing the
+// PR was a decision, so only an explicit Retry merge (recheck, force_closed_pr)
+// merges it with the hub.
+effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []domain.Task_Event, only_bridge := "", force_closed_pr := false) {
 	if u == nil || !PER_LEASE_WORKTREES_ENABLED || task_is_attention_recommendation(task) do return
 	if merge_queued(u, task.task_id) do return
 	if !workflow_merge_allowed(svc, task) do return
@@ -67,6 +70,7 @@ effect_merge_worktree :: proc(svc: ^Service, u: ^Uow, task: domain.Task, evs: []
 		// Work in an open PR lands when the PR merges, not by the hub's merge;
 		// the merge stays pending, so dependents wait (delivery_prs_changed).
 		if delivery_task_open_pr(svc, task) do return
+		if !force_closed_pr && delivery_hold_closed_pr(svc, u, task) do return
 		append(&u.effects.merges, Merge_Effect{
 			attempt_no = task.attempt_no,
 			completion_event_id = merge_completion_event_id(evs),

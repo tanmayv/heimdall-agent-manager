@@ -41,6 +41,8 @@ export type ChainPr = {
   base_branch: string;
   state: PrState;
   merge_sha: string;
+  /** The head branch commit the forge last reported ("" for hand-added PRs). */
+  head_sha?: string;
   source: 'manual' | 'forge';
   tasks: Array<{ task_id: string; how: 'hand' | 'branch' }>;
   created_at: number;

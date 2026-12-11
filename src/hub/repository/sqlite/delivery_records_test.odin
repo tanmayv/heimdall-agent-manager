@@ -715,6 +715,35 @@ test_dr_chains_delivery_counts_follow_shown_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(none), 0)
 }
 
+// Caveat 2: a task still working (a PR opened during its lease) shows and
+// counts as in_pr; caveat 4: a held merge needs attention and lands nothing.
+@(test)
+test_dr_working_row_in_an_open_pr_is_in_pr_and_held_needs_attention :: proc(t: ^testing.T) {
+	f: DR_Fixture
+	defer close(&f.conn)
+	if !dr_fixture(t, &f) do return
+	_ = dr_two_pushed_tasks(t, &f)
+	testing.expect(t, exec(&f.conn, "UPDATE task_delivery SET state='working', head_sha='' WHERE task_id='task_1'"), "working row")
+	testing.expect_value(t, delivery_shown_state("working", domain.Task_PR_Ref{state = "open"}), "in_pr")
+	testing.expect_value(t, delivery_shown_state("working", domain.Task_PR_Ref{state = "closed"}), "working")
+	testing.expect_value(t, delivery_shown_state("working", nil), "working")
+	_, err := f.dr.add_pr(f.dr.ctx, "alice", {chain_id="chain_a", url="https://github.com/acme/app/pull/3", head_sha=DR_HEAD_B}, []string{"task_1"}, 50)
+	testing.expect(t, err.code == .None, err.message)
+	row, _, _ := f.dr.task_delivery(f.dr.ctx, "alice", "task_1")
+	testing.expect_value(t, row.shown_state, "in_pr")
+	testing.expect_value(t, row.head_sha, "") // linked by hand: its head is not the PR's
+	counts, _ := f.dr.chains_delivery_counts(f.dr.ctx, "alice", []string{"chain_a"})
+	got := counts["chain_a"]
+	testing.expect(t, len(got) == 2 && got[0].state == "in_pr" && got[0].tasks == 1, "working row counted as in_pr")
+
+	testing.expect(t, f.dr.record_merge(f.dr.ctx, "alice", "task_2", "", "held", "", "PR #3 was closed without merging", 60).code == .None)
+	row, _, _ = f.dr.task_delivery(f.dr.ctx, "alice", "task_2")
+	testing.expect_value(t, row.state, "attention")
+	testing.expect_value(t, row.source, "merge")
+	testing.expect_value(t, row.landed_sha, "")
+	testing.expect_value(t, row.note, "PR #3 was closed without merging")
+}
+
 @(test)
 test_folder_chains_move_to_repos :: proc(t: ^testing.T) {
 	conn, opened, _ := open(":memory:")

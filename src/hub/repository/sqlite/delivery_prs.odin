@@ -23,12 +23,13 @@ dp_one :: proc(conn: ^Conn, sql: cstring, args: ..WD_Arg) -> (string, bool, doma
 }
 
 // delivery_shown_state is the state to show for a row: "in_pr" while an
-// open (or draft) PR carries work that has not landed. Pure.
+// open (or draft) PR carries work that has not landed, including work still
+// in progress (a PR opened during the lease). Pure.
 delivery_shown_state :: proc(state: string, pr: Maybe(domain.Task_PR_Ref)) -> string {
 	ref, has := pr.?
 	if !has || (ref.state != "open" && ref.state != "draft") do return state
 	switch state {
-	case "not_pushed", "pushed", "attention": return "in_pr"
+	case "working", "not_pushed", "pushed", "attention": return "in_pr"
 	}
 	return state
 }
@@ -60,14 +61,14 @@ ORDER BY CASE p.state WHEN 'open' THEN 0 WHEN 'draft' THEN 0 WHEN 'merged' THEN 
 }
 
 @(private="file")
-DP_COLUMNS :: `pr_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at`
+DP_COLUMNS :: `pr_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at, head_sha`
 
 @(private="file")
 dp_read :: proc(stmt: sqlite3_stmt) -> domain.Chain_PR {
 	return {pr_id=wd_column(stmt,0), chain_id=wd_column(stmt,1), repo_id=wd_column(stmt,2), number=sqlite3_column_int64(stmt,3),
 		url=wd_column(stmt,4), title=wd_column(stmt,5), head_branch=wd_column(stmt,6), base_branch=wd_column(stmt,7),
 		state=wd_column(stmt,8), merge_sha=wd_column(stmt,9), source=wd_column(stmt,10),
-		created_at=sqlite3_column_int64(stmt,11), updated_at=sqlite3_column_int64(stmt,12)}
+		created_at=sqlite3_column_int64(stmt,11), updated_at=sqlite3_column_int64(stmt,12), head_sha=wd_column(stmt,13)}
 }
 
 @(private="file")
@@ -156,8 +157,8 @@ dr_add_pr :: proc(ctx: rawptr, owner: string, pr: domain.Chain_PR, task_ids: []s
 		}
 	}
 	state := pr.state if pr.state != "" else "open"
-	upsert :: `INSERT INTO chain_prs(pr_id, owner_user_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at)
-VALUES('pr_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ?='forge' THEN 'forge' ELSE 'manual' END, ?, ?)
+	upsert :: `INSERT INTO chain_prs(pr_id, owner_user_id, chain_id, repo_id, number, url, title, head_branch, base_branch, state, merge_sha, source, created_at, updated_at, head_sha)
+VALUES('pr_' || lower(hex(randomblob(8))), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ?='forge' THEN 'forge' ELSE 'manual' END, ?, ?, ?)
 ON CONFLICT(owner_user_id, chain_id, url) DO UPDATE SET
   repo_id=CASE WHEN excluded.repo_id<>'' THEN excluded.repo_id ELSE chain_prs.repo_id END,
   number=CASE WHEN excluded.number>0 THEN excluded.number ELSE chain_prs.number END,
@@ -165,11 +166,12 @@ ON CONFLICT(owner_user_id, chain_id, url) DO UPDATE SET
   head_branch=CASE WHEN excluded.head_branch<>'' THEN excluded.head_branch ELSE chain_prs.head_branch END,
   base_branch=CASE WHEN excluded.base_branch<>'' THEN excluded.base_branch ELSE chain_prs.base_branch END,
   merge_sha=CASE WHEN excluded.merge_sha<>'' THEN excluded.merge_sha ELSE chain_prs.merge_sha END,
+  head_sha=CASE WHEN excluded.head_sha<>'' THEN excluded.head_sha ELSE chain_prs.head_sha END,
   state=CASE WHEN ?<>'' THEN excluded.state ELSE chain_prs.state END,
   updated_at=excluded.updated_at
 RETURNING pr_id`
 	stmt, err := wd_prepare(conn, upsert, []WD_Arg{owner, pr.chain_id, pr.repo_id, pr.number, pr.url, pr.title, pr.head_branch,
-		pr.base_branch, state, pr.merge_sha, pr.source, at, at, pr.state})
+		pr.base_branch, state, pr.merge_sha, pr.source, at, at, pr.head_sha, pr.state})
 	if err.code != .None do return {}, err
 	pr_id := ""
 	rc := sqlite3_step(stmt)
@@ -181,6 +183,17 @@ RETURNING pr_id`
 	if rc != SQLITE_DONE || pr_id == "" do return {}, wd_error("could not add pull request")
 	if pr.head_branch != "" {
 		branch := strings.trim_prefix(pr.head_branch, "refs/heads/")
+		// A PR opened from a task's branch before the task reported a worktree
+		// or submitted (no row yet): start its row, so the PR links now.
+		if _, rerr := wd_exec(conn, `INSERT OR IGNORE INTO task_delivery(task_id, owner_user_id, chain_id, project_id, repo_id, dest_ref,
+  state, branch, source, observed_at, updated_at)
+SELECT t.task_id, t.owner_user_id, t.chain_id, coalesce(ch.work_project_id,''), t.repo_id,
+  CASE WHEN t.dest_ref<>'' THEN t.dest_ref ELSE coalesce(r.default_branch,'') END, 'working', 'heimdall/' || t.task_id, 'forge', ?, ?
+FROM tasks t JOIN task_chains ch ON ch.chain_id=t.chain_id AND ch.owner_user_id=t.owner_user_id
+LEFT JOIN repos r ON r.repo_id=t.repo_id AND r.owner_user_id=t.owner_user_id
+WHERE t.owner_user_id=? AND t.chain_id=? AND t.repo_id<>'' AND t.repo_id=? AND t.task_id=CASE WHEN substr(?,1,9)='heimdall/' THEN substr(?,10) ELSE '' END`, at, at, owner, pr.chain_id, pr.repo_id, branch, branch); rerr.code != .None {
+			return {}, rerr
+		}
 		if _, lerr := wd_exec(conn, `INSERT OR IGNORE INTO task_prs(pr_id, task_id, owner_user_id, how, created_at)
 SELECT ?, d.task_id, d.owner_user_id, 'branch', ? FROM task_delivery d
 WHERE d.owner_user_id=? AND d.chain_id=? AND d.branch=?`, pr_id, at, owner, pr.chain_id, branch); lerr.code != .None {
@@ -209,8 +222,22 @@ WHERE pr_id=? AND owner_user_id=?`, pr_id, owner); ferr.code != .None {
 	}
 	saved, gerr := dp_get(conn, owner, pr_id)
 	if gerr.code != .None do return {}, gerr
+	if herr := dp_follow_head(conn, owner, saved, at); herr.code != .None do return {}, herr
 	if lerr := dp_land_merged(conn, owner, saved, at); lerr.code != .None do return {}, lerr
 	return {pr=saved, tasks=dp_task_ids(saved)}, {}
+}
+
+// dp_follow_head moves the head of the tasks an open PR carries from its
+// branch to the commit the forge reports, so pushes to the PR (during the
+// lease or after a submit) show without a resubmit. Landed and hand-linked
+// rows keep theirs; the merge still uses the reviewed submit head.
+@(private="file")
+dp_follow_head :: proc(conn: ^Conn, owner: string, pr: domain.Chain_PR, at: i64) -> domain.Domain_Error {
+	if pr.head_sha == "" || (pr.state != "open" && pr.state != "draft") do return {}
+	_, err := wd_exec(conn, `UPDATE task_delivery SET head_sha=?, updated_at=?
+WHERE owner_user_id=? AND state NOT IN ('landed','no_changes') AND head_sha<>?
+  AND task_id IN (SELECT task_id FROM task_prs WHERE pr_id=? AND owner_user_id=? AND how='branch')`, pr.head_sha, at, owner, pr.head_sha, pr.pr_id, owner)
+	return err
 }
 
 dr_pr_chains :: proc(ctx: rawptr, owner, url, repo_id, head_branch: string) -> ([]string, domain.Domain_Error) {
@@ -219,6 +246,7 @@ dr_pr_chains :: proc(ctx: rawptr, owner, url, repo_id, head_branch: string) -> (
 	defer tx_repository_leave(guard)
 	stmt, err := wd_prepare(conn, `SELECT chain_id FROM chain_prs WHERE owner_user_id=?1 AND url=?2
 UNION SELECT d.chain_id FROM task_delivery d WHERE d.owner_user_id=?1 AND ?3<>'' AND ?4<>'' AND d.repo_id=?3 AND d.branch=?4
+UNION SELECT t.chain_id FROM tasks t WHERE t.owner_user_id=?1 AND ?3<>'' AND t.repo_id=?3 AND t.task_id=CASE WHEN substr(?4,1,9)='heimdall/' THEN substr(?4,10) ELSE '' END
 LIMIT 50`, []WD_Arg{owner, url, repo_id, head_branch})
 	if err.code != .None do return nil, err
 	defer sqlite3_finalize(stmt)
@@ -401,7 +429,7 @@ dr_chains_delivery_counts :: proc(ctx: rawptr, owner: string, chain_ids: []strin
 	defer tx_repository_leave(guard)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `SELECT d.chain_id,
-  CASE WHEN d.state IN ('not_pushed','pushed','attention') AND EXISTS(SELECT 1 FROM task_prs tp
+  CASE WHEN d.state IN ('working','not_pushed','pushed','attention') AND EXISTS(SELECT 1 FROM task_prs tp
     JOIN chain_prs p ON p.pr_id=tp.pr_id AND p.owner_user_id=tp.owner_user_id
     WHERE tp.task_id=d.task_id AND tp.owner_user_id=d.owner_user_id AND p.state IN ('open','draft')) THEN 'in_pr' ELSE d.state END AS shown,
   count(*) FROM task_delivery d WHERE d.owner_user_id=? AND d.chain_id IN (`)

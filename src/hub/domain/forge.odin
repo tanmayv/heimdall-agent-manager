@@ -22,6 +22,7 @@ Forge_PR_Event :: struct {
 	url:             string, // the PR's html_url
 	title:           string,
 	head_branch:     string,
+	head_sha:        string, // the head branch commit (lowercase hex), "" when invalid
 	head_repo_is_base: bool, // a fork's branch is never a task branch
 	base_branch:     string,
 	state:           string, // open | draft | merged | closed (Chain_PR states)
