@@ -11,7 +11,19 @@ import React from 'react';
 import { Alert, Button, Link, Panel, Spinner, Text, useInfiniteList } from '@ui';
 import { buildRouteHash } from '../../utils/appLocation';
 import { fetchMemoryPage } from '../../api/endpoints/memory';
-import { VaultText } from '../vault/VaultText';
+import { useDecryptedText } from '../vault/VaultText';
+import { clipMemoryLabel, memoryTitle } from '../memory/memoryModel';
+import { MemorySize } from '../memory/MemorySize';
+
+/**
+ * One row's label: decrypt the WHOLE title (or body first line) first, then clip.
+ * Clipping the ciphertext before decrypting broke the envelope, so every sealed
+ * memory showed "[🔒 Encrypted]" with the vault unlocked.
+ */
+function MemoryRowLabel({ item, fallback }: { item: any; fallback: string }) {
+  const { text } = useDecryptedText(memoryTitle(item) || fallback);
+  return <>{clipMemoryLabel(text)}</>;
+}
 
 const PAGE_SIZE = 25;
 
@@ -87,7 +99,6 @@ export default function PaginatedMemoriesSection({
         <ul className="flex flex-col" data-debug-id={`${debugPrefix}-list`}>
           {list.items.map((item: any) => {
             const id = String(item.memoryId || item.id || '');
-            const label = String(item.title || item.body || id).slice(0, 120);
             const sub = String(item.type || '');
             const href = buildRouteHash(`/memory/${encodeURIComponent(id)}`, '');
             return (
@@ -97,8 +108,11 @@ export default function PaginatedMemoriesSection({
                   data-debug-id={`${debugPrefix}-item-${id}`}
                   className="flex min-w-0 flex-col rounded-[var(--radius-sm)] focus-visible:shadow-focus focus-visible:outline-none"
                 >
-                  <Text as="span" role="body-sm" className="truncate"><VaultText value={label} as="span" /></Text>
-                  {sub ? <Text as="span" role="caption" tone="muted" className="truncate">{sub}</Text> : null}
+                  <Text as="span" role="body-sm" className="truncate"><MemoryRowLabel item={item} fallback={id} /></Text>
+                  <Text as="span" role="caption" tone="muted" className="truncate">
+                    {sub}
+                    <MemorySize body={item.body} data-debug-id={`${debugPrefix}-item-size-${id}`} prefix={sub ? ' · ' : ''} />
+                  </Text>
                 </a>
               </li>
             );
