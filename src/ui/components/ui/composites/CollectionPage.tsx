@@ -155,7 +155,7 @@ export function CollectionPage({
     >
       <div data-debug-id={`${p}-toolbar`} className="flex min-w-0 flex-wrap items-end justify-between gap-x-3 gap-y-1 border-b border-subtle">
         {hasTabs ? (
-          <Tabs value={activeTab ?? ''} onChange={onTabChange!} className="min-w-0 max-w-full overflow-x-auto">
+          <Tabs value={activeTab ?? ''} onChange={onTabChange!} className="ui-collection-tabs min-w-0 max-w-full">
             <TabsList label={tabsLabel ?? `Filter ${titleText}`} className="border-b-0">
               {tabs!.map((tab) => (
                 <Tab key={tab.value} value={tab.value} disabled={tab.disabled} data-debug-id={tab.debugId ?? `${p}-tab-${tab.value || 'all'}`}>

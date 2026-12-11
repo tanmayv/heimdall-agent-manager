@@ -27,6 +27,7 @@ import {
   type MemoryVerb,
 } from './memoryModel';
 import { VaultText, useDecryptedText } from '../vault/VaultText';
+import { MemorySize } from './MemorySize';
 import { maskVaultArmored } from '../../api/endpoints/memory';
 
 export interface MemoryCardProps {
@@ -83,11 +84,14 @@ export function MemoryCard({ row, catalog, href, onOpen, onVerb, busy = false }:
         <span className="min-w-0">
           <ScopeChips targeting={targetingFromRecord(row)} catalog={catalog} max={2} debugId={`memory-row-scope-${id}`} />
         </span>
+        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+        <MemorySize body={row.body} data-debug-id={`memory-row-size-${id}`} />
         {row.updatedAt ? (
           <span data-debug-id={`memory-row-time-${id}`} title={absoluteTime(row.updatedAt)} className="shrink-0 whitespace-nowrap">
             {relativeTime(row.updatedAt)}
           </span>
         ) : null}
+        </span>
       </CollectionCardFooter>
     </CollectionCard>
   );

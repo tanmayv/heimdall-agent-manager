@@ -29,6 +29,7 @@ import { useSelector } from 'react-redux';
 import { selectActiveVaultKey } from '../../store/vaultSlice';
 import { isVaultArmored } from '../../utils/vaultContent';
 import { VaultText, DecryptedMarkdown } from '../vault/VaultText';
+import { useIssueNames } from './issueNames';
 import {
   absoluteTime,
   issueEditHref,
@@ -77,6 +78,7 @@ export function IssueDetail({ issueId, onBack, onEdit, onDelete }: IssueDetailPr
   const [unvoteIssue, { isLoading: isUnvoting }] = useUnvoteIssueMutation();
   const [addComment, { isLoading: isAddingComment }] = useAddIssueCommentMutation();
   const [deleteComment] = useDeleteIssueCommentMutation();
+  const names = useIssueNames(issue);
 
   const [commentText, setCommentText] = useState('');
   const [commentError, setCommentError] = useState('');
@@ -204,10 +206,10 @@ export function IssueDetail({ issueId, onBack, onEdit, onDelete }: IssueDetailPr
         status={<StatusPill tone={statusTone(status)}>{statusLabel(status)}</StatusPill>}
         badges={
           <Badge tone={scopeTone(scopeType)}>
-            {scopeLabel(scopeType)}{targetId ? `: ${targetId}` : ''}
+            {scopeLabel(scopeType)}{targetId ? `: ${names.target}` : ''}
           </Badge>
         }
-        timestamp={`Reported ${relativeTime(createdAt)} ${createdBy ? `by ${createdBy}` : ''}`}
+        timestamp={`Reported ${relativeTime(createdAt)} ${createdBy ? `by ${names.actor}` : ''}`}
         timestampTooltip={absoluteTime(createdAt)}
         actions={
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -317,13 +319,13 @@ export function IssueDetail({ issueId, onBack, onEdit, onDelete }: IssueDetailPr
           </div>
           {targetId ? (
             <div>
-              <span className="text-muted block mb-0.5">Target Identifier</span>
-              <span className="font-mono text-primary">{targetId}</span>
+              <span className="text-muted block mb-0.5">Applies to</span>
+              <span className="text-primary" title={targetId}>{names.target}</span>
             </div>
           ) : null}
           <div>
             <span className="text-muted block mb-0.5">Created By</span>
-            <span className="font-medium text-primary">{createdBy || 'User'}</span>
+            <span className="font-medium text-primary" title={createdBy || undefined}>{createdBy ? names.actor : 'User'}</span>
           </div>
           <div>
             <span className="text-muted block mb-0.5">Last Updated</span>
