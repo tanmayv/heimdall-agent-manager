@@ -268,11 +268,7 @@ bridge_recall_embed_run :: proc() {
 	provision :: proc(dir: string, model: contracts.Bridge_Embedding_Model) {
 		_ = bridge_embedding_provision_idle(&bridge_embedding_runtime, &bridge_embedding_mu, dir, model)
 	}
-	if !bridge_recall_embed_admit(dir, cfg, model, provision, admitted, bridge_recall_embed_allowed) {
-		// Keep the recall-hint idle sample fresh while no pass needs it.
-		if cfg.idle_only && model.id != "" do _ = bridge_embedding_agents_idle()
-		return
-	}
+	if !bridge_recall_embed_admit(dir, cfg, model, provision, admitted, bridge_recall_embed_allowed) do return
 
 	admission := bridge_embedding_admit(&bridge_embedding_vault_gate)
 	if admission.epoch == 0 do return

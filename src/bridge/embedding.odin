@@ -379,7 +379,9 @@ bridge_hint_query_vector :: proc(state: ^Task_Chain_Search_State, query: string,
 	if epoch == 0 do return {}
 	dir := bridge_embedding_dir()
 	cfg, model, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
-	if model.sha256 != fingerprint || len(buffer) < model.dims || (cfg.idle_only && !bridge_hint_idle_embedding_ready(deadline)) do return {}
+	// Like bridge_embed_plaintext, idle_only never holds a query: hints serve a
+	// running agent. The try-locks, warm worker and deadline keep this cheap.
+	if model.sha256 != fingerprint || len(buffer) < model.dims do return {}
 	text := strings.concatenate({"Represent this sentence for searching relevant passages: ", query}, context.temp_allocator)
 	defer crypto.zero_explicit(raw_data(text), len(text))
 	values := buffer[:model.dims]
@@ -392,18 +394,3 @@ bridge_hint_query_vector :: proc(state: ^Task_Chain_Search_State, query: string,
 	return {values, fingerprint}
 }
 
-// Never query the PTY host or wait for a launch/refresh from the hint budget.
-// A missing or stale idle sample (embedding_idle.odin) leaves the optional
-// semantic arm cold.
-bridge_hint_idle_embedding_ready :: proc(deadline: time.Tick) -> bool {
-	if recall_delivery_deadline_passed(deadline) || !bridge_embedding_idle_recent() do return false
-	mu := &bridge_auto_update_mutex
-	if !sync.mutex_try_lock(mu) do return false
-	preparing := bridge_auto_update_launches
-	sync.mutex_unlock(mu)
-	if preparing > 0 do return false
-	if !sync.mutex_try_lock(&bridge_runtime_mutex) do return false
-	defer sync.mutex_unlock(&bridge_runtime_mutex)
-	if len(bridge_runtime_launches) != 0 do return false
-	return !recall_delivery_deadline_passed(deadline)
-}
