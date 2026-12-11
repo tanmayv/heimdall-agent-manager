@@ -46,14 +46,24 @@ the palette does not record memory or topic usage. A message item carries its
 
 Recall is slow, so the palette keeps type-ahead cheap for the Bridge
 (`createRecallScheduler` in `src/ui/components/ui/patterns/paletteSources.ts`).
-It asks only from 3 characters and after a 500 ms pause in typing, and only
-while recall results are on screen (the All and Recall tabs). At most one
-recall runs at a time. Keys typed while it runs collapse into the latest one,
-which starts when it finishes. A running recall is never aborted, because the
-Bridge would finish the query anyway. Successful answers are cached for 60
-seconds per query, scope and owner, so backspacing, switching tabs or reopening
-the palette reuses them. Recall does not hedge to a second Bridge: the second
-one is asked only if the first fails.
+It runs only while the Recall tab is open (the All tab shows commands and Hub
+search), from 3 characters and after a 500 ms pause in typing. One recall runs
+at a time: when a newer query is due, or the user leaves the Recall tab or
+closes the palette, the running one is aborted. Successful answers are cached
+for 60 seconds per query, scope and owner, so backspacing, switching tabs or
+reopening the palette reuses them. Recall does not hedge to a second Bridge:
+the second one is asked only if the first fails.
+
+An aborted recall is cancelled on the Bridge too. The UI posts
+`POST /api/v1/task-chains/search/relay/cancel {bridge_id, request_id}`; the Hub
+takes the owner from the session and forwards `task_chain_search_cancel` (only
+that correlation, never the envelope). The Bridge handles it inline on the
+reader, ahead of the queued searches, and remembers {owner, request_id} for 10
+seconds (`src/bridge/task_chain_search_cancel.odin`). A queued search that was
+cancelled answers `cancelled` without opening its envelope or querying the
+index. A palette recall that is already running checks again once its query
+embedding is ready, before it takes the index lock; a query already inside
+SQLite runs to the end.
 
 ## Configure a Bridge
 

@@ -20,11 +20,12 @@ task_chain_search_recall_response :: proc(plain, owner_user_id, request_id, brid
 	params, params_code := palette_recall_params(plain)
 	if params_code != "" do return "", params_code
 	state := state_arg if state_arg != nil else &bridge_task_chain_search_state
-	wire, _, cause, _ := bridge_recall_run(params, owner_user_id, state, owner_view = true)
+	wire, _, cause, _ := bridge_recall_run(params, owner_user_id, state, owner_view = true, cancel_request_id = request_id)
 	defer if len(wire) > 0 do crypto.zero_explicit(raw_data(wire), len(wire))
 	switch cause {
 	case "": // ok
 	case "validation_failed": return "", "query_too_short"
+	case "cancelled": return "", "cancelled"
 	case: return "", "search_not_ready"
 	}
 	b := strings.builder_make()

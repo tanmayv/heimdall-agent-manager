@@ -195,3 +195,11 @@ BRIDGE_READY_WAKE_STUCK_REPORT :: "wake_stuck_report"
 // a Hub whose bridge_ready carried BRIDGE_READY_AGENT_RUN_EVENTS (true): an older Hub
 // refuses unknown frames out loud (REQ-ERR-PROTO-A), so it gets nothing.
 BRIDGE_READY_AGENT_RUN_EVENTS :: "agent_run_events"
+
+// Hub -> Bridge: the owner gave up on a sealed task-chain search relay (the UI
+// aborted it). Carries only the outer correlation {bridge_id, owner_user_id,
+// request_id}, never the envelope. The Bridge handles it on the reader, ahead of
+// the queued search, and skips that request if it has not run yet.
+TASK_CHAIN_SEARCH_CANCEL_COMMAND :: "task_chain_search_cancel"
+// How long a cancelled request id is remembered: longer than the 5 s relay deadline.
+TASK_CHAIN_SEARCH_CANCEL_TTL_MS :: 10_000

@@ -96,7 +96,7 @@ bridge_agent_recall_rpc_via :: proc(request_id, params, owner: string, state: ^T
 // them. Owner scoping (filter.owner) still applies, and usage is not recorded.
 bridge_recall_run :: proc(params, owner: string, state: ^Task_Chain_Search_State,
 	vector_for: proc(^Task_Chain_Search_State, string, []f32) -> Recall_Query_Vector = bridge_recall_query_vector, audience: Recall_Audience = {},
-	capture: ^string = nil, topic_ids: ^[dynamic]string = nil, timing: ^Recall_Timing = nil, owner_view := false) -> (wire: string, ids: []string, code, message: string) {
+	capture: ^string = nil, topic_ids: ^[dynamic]string = nil, timing: ^Recall_Timing = nil, owner_view := false, cancel_request_id := "") -> (wire: string, ids: []string, code, message: string) {
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, ok := value.(json.Object)
@@ -127,6 +127,8 @@ bridge_recall_run :: proc(params, owner: string, state: ^Task_Chain_Search_State
 	embed_start := recall_timing_start(timing)
 	if unlocked do vector = vector_for(state, plan.query, buffer[:])
 	if timing != nil do timing.embedding = time.tick_since(embed_start)
+	// A palette recall the owner aborted while its embedding ran: skip the index.
+	if cancel_request_id != "" && task_chain_search_cancel_requested(owner, cancel_request_id) do return "", nil, "cancelled", "Recall was cancelled"
 	lock_start := recall_timing_start(timing)
 	sync.rw_mutex_lock(&state.mutex)
 	if timing != nil do timing.index_lock = time.tick_since(lock_start)

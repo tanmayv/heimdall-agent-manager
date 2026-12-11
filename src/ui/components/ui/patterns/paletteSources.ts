@@ -25,7 +25,7 @@ export function nextCategory(current: PaletteCategory, direction: 1 | -1): Palet
 }
 
 /** How many of each source the All tab shows before "All N results". */
-export const ALL_TAB_LIMITS = { commands: 3, search: 4, recall: 3 } as const;
+export const ALL_TAB_LIMITS = { commands: 3, search: 4 } as const;
 export const SEARCH_DEBOUNCE_MS = 150;
 /**
  * Recall is slow (it ranks on the bridge, sometimes with embeddings), so it waits
@@ -314,8 +314,11 @@ export function relativeTime(value: string, now = Date.now()): string {
 export type RecallOutcome<T> = { ok: true; value: T; error?: undefined } | { ok: false; error: string; value?: undefined };
 
 export type RecallSchedulerOptions<T> = {
-  /** Runs one recall. It is never aborted: an aborted relay still costs the bridge the full query. */
-  run: (key: string) => Promise<T>;
+  /**
+   * Runs one recall. The signal aborts it when the query is superseded or nobody is
+   * waiting any more; recallEncrypted then tells the bridge to skip it if queued.
+   */
+  run: (key: string, signal: AbortSignal) => Promise<T>;
   debounceMs?: number;
   ttlMs?: number;
   cacheSize?: number;
@@ -327,12 +330,14 @@ export type RecallSchedulerOptions<T> = {
 /**
  * Keeps type-ahead recall cheap for the bridge:
  *  - debounce: a query starts only after the typist pauses;
- *  - single flight: at most one recall runs at a time. Keys typed while it runs
- *    collapse into one pending key (the latest), started when it finishes;
+ *  - one at a time: when a new query is due, the running one is aborted (and the
+ *    bridge told to skip it if it is still queued) before the new one starts;
+ *  - stop asking: an empty key (left the Recall tab, cleared the query) or cancel()
+ *    (palette closed) aborts the running recall at once;
  *  - cache: successful answers are reused for `ttlMs`, so backspacing, retyping,
  *    switching tabs or reopening the palette does not ask again;
- *  - an in-flight answer for the key still wanted is delivered without a new query.
- * Errors are not cached, so the next keystroke retries.
+ *  - a running recall for the key wanted again is kept, not restarted.
+ * Errors and aborted runs are not cached.
  */
 export function createRecallScheduler<T>(options: RecallSchedulerOptions<T>) {
   const debounceMs = options.debounceMs ?? RECALL_DEBOUNCE_MS;
@@ -345,8 +350,7 @@ export function createRecallScheduler<T>(options: RecallSchedulerOptions<T>) {
   let wanted = '';
   let listener: ((key: string, outcome: RecallOutcome<T>) => void) | null = null;
   let timer: unknown = null;
-  let inFlight = '';
-  let pending = '';
+  let running: { key: string; controller: AbortController } | null = null;
 
   const cached = (key: string): T | undefined => {
     const hit = cache.get(key);
@@ -360,52 +364,54 @@ export function createRecallScheduler<T>(options: RecallSchedulerOptions<T>) {
     cache.set(key, { at: now(), value });
     while (cache.size > cacheSize) cache.delete(cache.keys().next().value as string);
   };
-  const deliver = (key: string, outcome: RecallOutcome<T>) => { if (key === wanted) listener?.(key, outcome); };
+  const stopTimer = () => { if (timer !== null) { clearTimer(timer); timer = null; } };
+  const abortRunning = () => { if (running) { running.controller.abort(); running = null; } };
 
   const start = (key: string) => {
-    if (inFlight) { pending = key; return; }
-    inFlight = key;
-    pending = '';
-    options.run(key).then(
-      (value) => { remember(key, value); finish(key, { ok: true, value }); },
-      (error: any) => finish(key, { ok: false, error: String(error?.code || 'unavailable') }),
+    abortRunning();
+    const controller = new AbortController();
+    const self = { key, controller };
+    running = self;
+    options.run(key, controller.signal).then(
+      (value) => {
+        if (controller.signal.aborted) return;
+        remember(key, value);
+        if (running === self) running = null;
+        if (key === wanted) listener?.(key, { ok: true, value });
+      },
+      (error: any) => {
+        if (controller.signal.aborted) return;
+        if (running === self) running = null;
+        if (key === wanted) listener?.(key, { ok: false, error: String(error?.code || 'unavailable') });
+      },
     );
-  };
-  const finish = (key: string, outcome: RecallOutcome<T>) => {
-    inFlight = '';
-    deliver(key, outcome);
-    const next = pending;
-    pending = '';
-    if (!next || next !== wanted) return;
-    const hit = cached(next);
-    if (hit !== undefined) deliver(next, { ok: true, value: hit });
-    else start(next);
   };
 
   return {
     /**
-     * Ask for `key` ('' stops asking). Returns the cached answer at once when there
-     * is one; otherwise the listener gets the outcome later.
+     * Ask for `key` ('' stops asking and aborts the running recall). Returns the
+     * cached answer at once when there is one; otherwise the listener gets the
+     * outcome later.
      */
     request(key: string, onOutcome: (key: string, outcome: RecallOutcome<T>) => void): T | undefined {
       wanted = key;
       listener = onOutcome;
-      if (timer !== null) { clearTimer(timer); timer = null; }
-      if (!key) { pending = ''; return undefined; }
+      stopTimer();
+      if (!key) { abortRunning(); return undefined; }
       const hit = cached(key);
-      if (hit !== undefined) { pending = ''; return hit; }
-      if (key === inFlight) { pending = ''; return undefined; }
+      if (hit !== undefined) { if (running && running.key !== key) abortRunning(); return hit; }
+      if (running?.key === key) return undefined;
       timer = setTimer(() => { timer = null; if (key === wanted) start(key); }, debounceMs);
       return undefined;
     },
-    /** The palette closed: drop the pending query. A running one finishes into the cache. */
+    /** The palette closed: drop the pending query and abort the running one. */
     cancel() {
       wanted = '';
       listener = null;
-      pending = '';
-      if (timer !== null) { clearTimer(timer); timer = null; }
+      stopTimer();
+      abortRunning();
     },
     /** For tests and diagnostics. */
-    get inFlight() { return inFlight; },
+    get inFlight() { return running?.key ?? ''; },
   };
 }

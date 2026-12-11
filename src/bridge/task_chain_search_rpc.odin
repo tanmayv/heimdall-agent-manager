@@ -97,6 +97,10 @@ bridge_task_chain_search_handle_command :: proc(conn: ^ws.Connection, text: stri
 	if request_id == "" || owner_user_id == "" || bridge_id != bridge_config.daemon_id || expires_at_ms < now_ms || expires_at_ms > now_ms + 5_000 || len(envelope) > 32_768 {
 		task_chain_search_send_error(conn, command_id, request_id, "invalid_envelope"); return
 	}
+	// The owner aborted this request while it waited in the queue: skip it unopened.
+	if task_chain_search_cancel_requested(owner_user_id, request_id) {
+		task_chain_search_send_error(conn, command_id, request_id, "cancelled"); return
+	}
 	kr, key_ok := bridge_read_vault_keyring()
 	defer vault.keyring_wipe(&kr)
 	if !key_ok { task_chain_search_send_error(conn, command_id, request_id, "vault_locked"); return }

@@ -1167,6 +1167,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.APP_PURGE_LOG_COMMAND, bridge_hub_handle_app_purge_log},
 	{contracts.APP_REGISTRY_COMMAND, bridge_hub_handle_app_registry},
 	{"task_chain_search", bridge_task_chain_search_handle_command},
+	{contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND, bridge_task_chain_search_handle_cancel},
 	{"context_window_op", bridge_hub_handle_context_window_op},
 	{"mcp_transform", bridge_mcp_transform},
 	{"set_telemetry", bridge_hub_cmd_set_telemetry},

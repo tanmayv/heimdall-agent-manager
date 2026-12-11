@@ -1,7 +1,10 @@
 package main
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import contracts "odin_test:contracts"
 
 @(private = "file")
 palette_recall_test_state :: proc(t: ^testing.T) -> (Task_Chain_Search_State, bool) {
@@ -72,4 +75,54 @@ palette_recall_refuses_other_owners_and_agent_only_fields :: proc(t: ^testing.T)
 		testing.expect_value(t, code, c.code)
 		testing.expect_value(t, response, "")
 	}
+}
+
+@(test)
+task_chain_search_cancel_registry_is_owner_scoped_and_expires :: proc(t: ^testing.T) {
+	now: i64 = 1_900_000_000_000
+	task_chain_search_cancel_note("cancel_owner_a", "cancel_req_1", now)
+	testing.expect(t, task_chain_search_cancel_requested("cancel_owner_a", "cancel_req_1", now + 1))
+	testing.expect(t, !task_chain_search_cancel_requested("cancel_owner_b", "cancel_req_1", now + 1), "another owner cannot cancel it")
+	testing.expect(t, !task_chain_search_cancel_requested("cancel_owner_a", "cancel_req_2", now + 1))
+	testing.expect(t, !task_chain_search_cancel_requested("", "", now + 1))
+	testing.expect(t, !task_chain_search_cancel_requested("cancel_owner_a", "cancel_req_1", now + contracts.TASK_CHAIN_SEARCH_CANCEL_TTL_MS + 1), "forgotten after the TTL")
+
+	// The reader-side handler ignores frames for another bridge or without ids.
+	daemon := bridge_config.daemon_id
+	other := fmt.tprintf(`{{"type":"task_chain_search_cancel","bridge_id":"%s-other","owner_user_id":"cancel_owner_c","request_id":"cancel_req_3"}}`, daemon)
+	bridge_task_chain_search_handle_cancel(nil, other)
+	testing.expect(t, !task_chain_search_cancel_requested("cancel_owner_c", "cancel_req_3"))
+	ours := fmt.tprintf(`{{"type":"task_chain_search_cancel","bridge_id":"%s","owner_user_id":"cancel_owner_c","request_id":"cancel_req_3"}}`, daemon)
+	bridge_task_chain_search_handle_cancel(nil, ours)
+	testing.expect(t, task_chain_search_cancel_requested("cancel_owner_c", "cancel_req_3"))
+	spec, known := bridge_command_spec(contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND)
+	testing.expect(t, known && !spec.queued, "cancel runs on the reader, ahead of queued searches")
+}
+
+@(test)
+task_chain_search_cancelled_requests_are_skipped :: proc(t: ^testing.T) {
+	// A queued search the owner cancelled answers `cancelled` before it opens the
+	// envelope or reads the keyring (which would otherwise answer vault_locked).
+	daemon := bridge_config.daemon_id
+	expires := time.to_unix_nanoseconds(time.now()) / 1_000_000 + 4_000
+	task_chain_search_cancel_note("cancel_owner_d", "cancel_req_4")
+	command := fmt.tprintf(`{{"type":"task_chain_search","command_id":"cmd_cancel_skip","bridge_id":"%s","owner_user_id":"cancel_owner_d","request_id":"cancel_req_4","expires_at_ms":%d,"envelope":"search:v2:e4:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}`, daemon, expires)
+	bridge_task_chain_search_handle_command(nil, command)
+	result, cached := bridge_runtime_cached_command("cmd_cancel_skip") // borrowed
+	testing.expect(t, cached && strings.contains(result, "cancelled"), result)
+
+	// A palette recall cancelled while it ran stops before querying the index.
+	state, ok := palette_recall_test_state(t)
+	defer task_chain_search_index_close(&state.index)
+	if !ok do return
+	task_chain_search_cancel_note("owner", "cancel_req_5")
+	response, code := task_chain_search_recall_response(`{"op":"recall","request_id":"cancel_req_5","query":"garnet rollout","limit":10}`,
+		"owner", "cancel_req_5", "bridge_1", &state, enrolled_owner = "owner")
+	defer recall_feed_destroy_plain(response)
+	testing.expect_value(t, code, "cancelled")
+	testing.expect_value(t, response, "")
+	live, live_code := task_chain_search_recall_response(`{"op":"recall","request_id":"cancel_req_6","query":"garnet rollout","limit":10}`,
+		"owner", "cancel_req_6", "bridge_1", &state, enrolled_owner = "owner")
+	defer recall_feed_destroy_plain(live)
+	testing.expect_value(t, live_code, "")
 }

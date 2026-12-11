@@ -370,10 +370,17 @@ export async function recallEncrypted(
   const payload: Record<string, unknown> = { op: 'recall', request_id: requestId, query: trimmed, limit };
   if (options.scopes) payload.scopes = options.scopes;
   if (options.chainIds) payload.chain_ids = options.chainIds;
-  const attempt = (index: number) => relaySealed<PaletteRecallResponse>(
-    String(candidates[index].bridge_id || candidates[index].id), ownerId, requestId, expiresAtMs,
-    payload, key, controllers[index].signal,
-  );
+  // Bridges asked and not answered yet. If the caller aborts, each is told to skip
+  // this request if it is still queued, so a superseded recall never runs.
+  const unanswered = new Set<string>();
+  const attempt = (index: number) => {
+    const bridgeId = String(candidates[index].bridge_id || candidates[index].id);
+    unanswered.add(bridgeId);
+    return relaySealed<PaletteRecallResponse>(bridgeId, ownerId, requestId, expiresAtMs, payload, key, controllers[index].signal)
+      .finally(() => { if (!controllers[index].signal.aborted) unanswered.delete(bridgeId); });
+  };
+  const cancelUnanswered = () => { for (const bridgeId of unanswered) cancelRelay(bridgeId, requestId); unanswered.clear(); };
+  options.signal?.addEventListener('abort', cancelUnanswered, { once: true });
   // No hedge: recall is slow, so a timed hedge would almost always fire and double
   // the bridge work. A second bridge is asked only after the first one fails.
   try {
@@ -386,7 +393,20 @@ export async function recallEncrypted(
   } finally {
     abortAll();
     options.signal?.removeEventListener('abort', abortAll);
+    options.signal?.removeEventListener('abort', cancelUnanswered);
   }
+}
+
+/**
+ * Tell a bridge to skip a sealed relay request the caller gave up on. Carries only
+ * the outer correlation (bridge and request id); fire-and-forget.
+ */
+export function cancelRelay(bridgeId: string, requestId: string): void {
+  void fetch(apiUrl('/task-chains/search/relay/cancel'), {
+    method: 'POST', credentials: 'include', keepalive: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bridge_id: bridgeId, request_id: requestId }),
+  }).catch(() => undefined);
 }
 
 /** Primary first; the backup runs only if the primary fails, inside the same deadline. */

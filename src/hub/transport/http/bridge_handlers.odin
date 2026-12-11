@@ -609,6 +609,51 @@ task_chain_search_relay_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(reply, req.request_id, auth_ctx_server_time(req))
 }
 
+task_chain_search_cancel_command_json :: proc(bridge_id, owner_user_id, request_id: string) -> string {
+	b := strings.builder_make()
+	strings.write_string(&b, `{"type":"`); write_handler_json_string(&b, contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND)
+	strings.write_string(&b, `","bridge_id":"`); write_handler_json_string(&b, bridge_id)
+	strings.write_string(&b, `","owner_user_id":"`); write_handler_json_string(&b, owner_user_id)
+	strings.write_string(&b, `","request_id":"`); write_handler_json_string(&b, request_id)
+	strings.write_string(&b, `"}`)
+	return strings.to_string(b)
+}
+
+// POST /api/v1/task-chains/search/relay/cancel {bridge_id, request_id}: the owner
+// aborted a relay. Forwarded fire-and-forget; the Bridge skips the request if it is
+// still queued. The owner comes from the session, so a caller can only cancel its
+// own requests, and an offline Bridge has nothing queued to cancel.
+task_chain_search_relay_cancel_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	auth_ctx, auth_ok, auth_resp := require_auth(h.auth, req)
+	if !auth_ok do return auth_resp
+	if len(req.body) > 1024 || !utf8.valid_string(req.body) do return respond_error(domain.domain_error(.Validation_Failed, "invalid search cancel"), req.request_id)
+	parser := json.make_parser_from_string(req.body, .JSON, true, context.allocator)
+	value, parse_err := json.parse_value(&parser)
+	defer json.destroy_value(value)
+	object, object_ok := value.(json.Object)
+	if parse_err != nil || !object_ok || parser.curr_token.kind != .EOF || len(object) != 2 {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid search cancel"), req.request_id)
+	}
+	bridge_value, bridge_type_ok := object["bridge_id"].(json.String)
+	request_value, request_type_ok := object["request_id"].(json.String)
+	if !bridge_type_ok || !request_type_ok do return respond_error(domain.domain_error(.Validation_Failed, "invalid search cancel"), req.request_id)
+	bridge_id, request_id := string(bridge_value), string(request_value)
+	if bridge_id == "" || len(bridge_id) > 256 || !vault.valid_id_value(bridge_id) || request_id == "" || len(request_id) > 128 || !vault.valid_id_value(request_id) {
+		return respond_error(domain.domain_error(.Validation_Failed, "invalid search cancel"), req.request_id)
+	}
+	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
+	if !bridge_ok do return respond_error(bridge_err, req.request_id)
+	defer domain.bridge_destroy(&bridge)
+	sent := false
+	if bridge.status == .Online && project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+		command_id := fmt.aprintf("cmd_search_cancel_%d", time.to_unix_nanoseconds(time.now())); defer delete(command_id)
+		body := task_chain_search_cancel_command_json(bridge.bridge_id, auth_ctx.user_id, request_id); defer delete(body)
+		sent, _ = bridge_runtime_service.send_runtime_command(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = body})
+	}
+	return respond_success(`{"sent":true}` if sent else `{"sent":false}`, req.request_id, auth_ctx_server_time(req))
+}
+
 // bridge_enrollment_status_handler serves GET /api/v1/bridges/<id>/enrollment for the
 // approval page (REQ-EA-6): whether the enrollment is still pending, whether the
 // enroll-only process is connected to receive the key, and the key it holds — which

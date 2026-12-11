@@ -4,13 +4,15 @@
  * ------------------------------------------------------------------
  * Purpose: one keyboard-first surface for commands, search and recall, invoked
  * from Cmd/Ctrl-K, the sidebar "Search" item, and the mobile center tab. A query
- * fills three categories, shown together on All or one at a time on its tab
- * (Tab / Shift+Tab cycle them):
+ * fills three categories, one at a time on its tab (Tab / Shift+Tab cycle them).
+ * All shows Commands and Search together; Recall is slow, so it runs only on its
+ * own tab:
  *   - Commands: the palette's own navigation and actions, filtered locally.
  *   - Search: task chains and conversations matched on decrypted titles locally,
  *     then Hub search (`GET /api/v1/search`), narrowed by type chips.
  *   - Recall: owner recall on an unlocked bridge (op `recall` on the sealed search
- *     relay; the Hub never sees the query), narrowed by scope chips.
+ *     relay; the Hub never sees the query), narrowed by scope chips. A superseded
+ *     or abandoned recall is aborted and the bridge told to skip it if queued.
  *
  * Layer: pattern (product-specific). Built on the shared dialog a11y contract
  * (`useDialogA11y`, the same focus-trap/Esc/scroll-lock/restore Modal uses) and
@@ -400,19 +402,19 @@ export function CommandPalette({
 
   // --- Bridge recall (sealed end to end; see createRecallScheduler) ----------
   // Recall is slow, so type-ahead never fires one query per keystroke: it waits for
-  // a pause, runs at most one recall at a time (latest key wins, nothing is aborted
-  // mid-bridge), reuses answers for a minute, and only asks while recall results are
-  // on screen (the All and Recall tabs).
+  // a pause, runs one recall at a time (a superseded one is aborted and the bridge
+  // told to skip it if still queued), reuses answers for a minute, and only asks
+  // while the Recall tab is open.
   type RecallState = { key: string; status: 'idle' | 'loading' | 'done' | 'error'; items: PaletteRecallItem[]; mode: string; warnings: string[]; bridgeId: string; error: string };
   const [recall, setRecall] = useState<RecallState>({ key: '', status: 'idle', items: [], mode: '', warnings: [], bridgeId: '', error: '' });
   const recallKey = qTrim.length >= RECALL_MIN_CHARS && ownerId ? JSON.stringify([qTrim, recallScope, scopeChainId, ownerId]) : '';
-  const recallVisible = category === 'all' || category === 'recall';
+  const recallVisible = category === 'recall';
   const recallScheduler = useRef<ReturnType<typeof createRecallScheduler<PaletteRecallResponse>> | null>(null);
   if (!recallScheduler.current) {
     recallScheduler.current = createRecallScheduler<PaletteRecallResponse>({
-      run: (key) => {
+      run: (key, signal) => {
         const [q, scopes, chainIds, owner] = JSON.parse(key) as string[];
-        return recallEncrypted(q, owner, { scopes: scopes || undefined, chainIds: chainIds || undefined, limit: RECALL_LIMIT });
+        return recallEncrypted(q, owner, { scopes: scopes || undefined, chainIds: chainIds || undefined, limit: RECALL_LIMIT, signal });
       },
     });
   }
@@ -547,10 +549,10 @@ export function CommandPalette({
       const shown = category === 'all' ? rows.slice(0, ALL_TAB_LIMITS.search) : rows;
       if (shown.length || category === 'all') out.push({ key: 'search', label: 'Search', rows: shown, status: search.key === searchKey ? search.status : 'loading', more: category === 'all' && rows.length > shown.length ? { count: rows.length, category: 'search' } : undefined });
     }
-    if (category === 'all' || category === 'recall') {
+    // Recall is slow, so it runs only on its own tab (Tab from All gets there).
+    if (category === 'recall') {
       const rows: PaletteRow[] = recall.key === recallKey ? recall.items.map((item, i) => ({ kind: 'recall', key: `recall:${item.source.kind}:${item.source.id}:${i}`, group: 'Recall', item })) : [];
-      const shown = category === 'all' ? rows.slice(0, ALL_TAB_LIMITS.recall) : rows;
-      out.push({ key: 'recall', label: 'Recall', rows: shown, status: !recallKey ? 'idle' : recall.key === recallKey ? recall.status : 'loading', more: category === 'all' && rows.length > shown.length ? { count: rows.length, category: 'recall' } : undefined });
+      out.push({ key: 'recall', label: 'Recall', rows, status: !recallKey ? 'idle' : recall.key === recallKey ? recall.status : 'loading' });
     }
     return out;
     // searchRows is derived below from the same inputs.

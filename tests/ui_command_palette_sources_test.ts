@@ -175,7 +175,7 @@ test('rendered palette: a query fills commands, search and recall; Tab switches 
     assert.ok(all.some((o: string) => o.startsWith('New project')), 'action listed');
     assert.ok(all.some((o: string) => o.includes('the project card should show the path') && o.includes('41 of 120')), 'message hit with position');
     assert.ok(all.length <= ALL_TAB_LIMITS.commands + ALL_TAB_LIMITS.search, 'All shows only the top of each source');
-    assert.match(f.text('command-palette-recall-status'), /vault is locked/i, 'recall says why it could not run');
+    assert.ok(!f.doc.querySelector('[data-debug-id="command-palette-recall-status"]'), 'All does not run recall');
 
     await f.key('Tab');
     assert.equal(f.selectedTab(), 'command-palette-tab-commands');
@@ -196,6 +196,8 @@ test('rendered palette: a query fills commands, search and recall; Tab switches 
     await f.key('Tab', true);
     assert.equal(f.selectedTab(), 'command-palette-tab-recall');
     assert.ok(f.doc.querySelector('[data-debug-id="command-palette-recall-scope-message"]'), 'recall scope chips listed');
+    await f.settle();
+    assert.match(f.text('command-palette-recall-status'), /vault is locked/i, 'the Recall tab runs recall and says why it could not');
 
     // Open the message hit from the Search tab.
     await f.key('Tab');
@@ -207,7 +209,7 @@ test('rendered palette: a query fills commands, search and recall; Tab switches 
   });
 });
 
-test('recall type-ahead: debounced, one query at a time, latest wins, answers cached', async () => {
+test('recall type-ahead: debounced, superseded runs aborted, answers cached', async () => {
   assert.ok(RECALL_MIN_CHARS >= 3, 'recall waits for a few characters');
   let clock = 0;
   const timers: { at: number; fn: () => void; live: boolean }[] = [];
@@ -217,9 +219,14 @@ test('recall type-ahead: debounced, one query at a time, latest wins, answers ca
     await new Promise((r) => setImmediate(r));
   };
   const runs: string[] = [];
+  const aborted: string[] = [];
   const resolvers = new Map<string, { ok: (v: string) => void; fail: (e: unknown) => void }>();
   const scheduler = createRecallScheduler<string>({
-    run: (key) => { runs.push(key); return new Promise((ok, fail) => resolvers.set(key, { ok, fail })); },
+    run: (key, signal) => {
+      runs.push(key);
+      signal.addEventListener('abort', () => aborted.push(key));
+      return new Promise((ok, fail) => resolvers.set(key, { ok, fail }));
+    },
     debounceMs: 500,
     ttlMs: 60_000,
     now: () => clock,
@@ -235,38 +242,44 @@ test('recall type-ahead: debounced, one query at a time, latest wins, answers ca
   await advance(500);
   assert.deepEqual(runs, ['dead end']);
 
-  // More typing while it runs: nothing is aborted, keys collapse to the latest.
-  ask('dead ends'); await advance(600);
-  ask('dead ends in'); await advance(600);
-  ask('dead ends in auth'); await advance(600);
-  assert.deepEqual(runs, ['dead end'], 'single flight');
-  resolvers.get('dead end')!.ok('A');
+  // A new query is due: the running one is aborted first, so only one runs.
+  ask('dead ends'); await advance(200);
+  assert.deepEqual(aborted, [], 'not aborted while the user is still typing');
+  await advance(300);
+  assert.deepEqual(runs, ['dead end', 'dead ends']);
+  assert.deepEqual(aborted, ['dead end']);
+  assert.equal(scheduler.inFlight, 'dead ends');
+  resolvers.get('dead end')!.ok('stale');
   await advance(0);
-  assert.deepEqual(runs, ['dead end', 'dead ends in auth'], 'only the latest pending key runs next');
-  assert.deepEqual(delivered, [], 'a stale answer is not shown');
-  resolvers.get('dead ends in auth')!.ok('B');
+  assert.deepEqual(delivered, [], 'an aborted answer is neither shown nor cached');
+  resolvers.get('dead ends')!.ok('A');
   await advance(0);
-  assert.deepEqual(delivered, ['dead ends in auth=B']);
+  assert.deepEqual(delivered, ['dead ends=A']);
 
-  // Backspacing to an earlier query reuses its answer with no new query.
-  assert.equal(ask('dead end'), 'A');
-  assert.equal(ask('dead ends in auth'), 'B');
-  assert.equal(runs.length, 2);
+  // Asking again for the running key keeps it; a cached key costs nothing.
+  ask('dead ends in auth'); await advance(500);
+  ask('dead ends in auth');
+  assert.equal(runs.filter((k) => k === 'dead ends in auth').length, 1);
+  assert.equal(ask('dead ends'), 'A', 'backspacing reuses the cached answer');
+  assert.deepEqual(aborted, ['dead end', 'dead ends in auth'], 'the cache hit drops the running recall');
 
-  // Switching away mid-debounce asks for nothing; the cache expires after the TTL.
-  ask('memory x'); ask(''); await advance(1000);
-  assert.equal(runs.length, 2);
+  // Leaving the Recall tab ('' key) aborts at once; so does closing the palette.
+  ask('memory paths'); await advance(500);
+  ask('');
+  assert.equal(aborted.at(-1), 'memory paths');
+  ask('closing'); await advance(500);
+  scheduler.cancel();
+  assert.equal(aborted.at(-1), 'closing');
+  ask('pending'); scheduler.cancel(); await advance(1000);
+  assert.ok(!runs.includes('pending'), 'a debounced query dropped on close never runs');
+
+  // Errors are delivered but not cached; the cache expires after the TTL.
+  ask('flaky'); await advance(500);
+  resolvers.get('flaky')!.fail({ code: 'deadline_exceeded' });
+  await advance(0);
+  assert.equal(delivered.at(-1), 'flaky=error:deadline_exceeded');
+  ask('flaky'); await advance(500);
+  assert.equal(runs.filter((k) => k === 'flaky').length, 2, 'an error is retried');
   await advance(61_000);
-  assert.equal(ask('dead end'), undefined);
-  await advance(500);
-  assert.equal(runs.at(-1), 'dead end');
-
-  // Errors are delivered but not cached; closing drops a pending key.
-  resolvers.get('dead end')!.fail({ code: 'deadline_exceeded' });
-  await advance(0);
-  assert.equal(delivered.at(-1), 'dead end=error:deadline_exceeded');
-  ask('dead end'); await advance(500);
-  assert.equal(runs.filter((k) => k === 'dead end').length, 3, 'an error is retried');
-  ask('closing'); scheduler.cancel(); await advance(1000);
-  assert.ok(!runs.includes('closing'));
+  assert.equal(ask('dead ends'), undefined, 'expired');
 });

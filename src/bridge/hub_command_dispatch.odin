@@ -349,6 +349,9 @@ bridge_command_spec :: proc(command_type: string) -> (Bridge_Command_Spec, bool)
 	// T2b: list/set/clear bridge-persisted context-window overrides (small JSON file).
 	case "context_window_op":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2}, true
+	// Inline on the reader so it overtakes the queued searches it cancels.
+	case contracts.TASK_CHAIN_SEARCH_CANCEL_COMMAND:
+		return Bridge_Command_Spec{priority = .Control, queued = false, timeout_ms = 1000, cost_units = 1}, true
 	case "task_chain_search":
 		return Bridge_Command_Spec{class = .Interactive, priority = .Interactive, key_kind = .Bridge, queued = true, requires_id = true, timeout_ms = 5000, cost_units = 2, retry_safe = true}, true
 	case "mcp_transform":
