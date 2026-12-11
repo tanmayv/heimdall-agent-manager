@@ -124,3 +124,16 @@ test_embedding_build_now_arms_pending_pass :: proc(t: ^testing.T) {
 	bridge_embedding_build_now_done()
 	testing.expect(t, !bridge_embedding_may_build(cfg, time.now(), override = sync.atomic_load(&bridge_embedding_build_now), idle = busy))
 }
+
+// An agent calling recall is itself a running agent. idle_only must hold back
+// only the background vector pass, never the caller's query embedding.
+@(test)
+test_embedding_query_admitted_while_agents_busy :: proc(t: ^testing.T) {
+	busy :: proc() -> bool { return false }
+	model := contracts.Bridge_Embedding_Model{id = "bge-small", sha256 = "abc", dims = 4, bytes = 3}
+	cfg := contracts.Bridge_Embedding_Config{tier = "small", idle_only = true}
+	testing.expect(t, !bridge_embedding_may_build(cfg, time.now(), idle = busy), "busy agents still hold the vector pass")
+	testing.expect(t, bridge_embedding_query_admits(cfg, model, 4), "busy agents do not block a query embedding")
+	testing.expect(t, !bridge_embedding_query_admits(cfg, model, 3), "buffer must match the model's dimensions")
+	testing.expect(t, !bridge_embedding_query_admits(cfg, {}, 4), "no model selected")
+}

@@ -217,6 +217,14 @@ bridge_embedding_infer_admitted :: proc(
 	return true, false
 }
 
+// A query embedding serves the agent that asked for it, so it must not wait
+// for agents to be idle: the caller is itself a running agent, and recall
+// would never leave lexical mode. idle_only defers only the background vector
+// pass (bridge_recall_embed_allowed).
+bridge_embedding_query_admits :: proc(cfg: contracts.Bridge_Embedding_Config, model: contracts.Bridge_Embedding_Model, dims: int) -> bool {
+	return model.id != "" && dims == model.dims
+}
+
 // Bridge-local interface for hybrid retrieval. Call with authenticated,
 // decrypted text only. false means use lexical search. Fingerprint binds the
 // result to exact weights. The caller owns the RAM buffer and must neither log
@@ -231,7 +239,7 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 	if admission.epoch == 0 do return "", false
 	dir := bridge_embedding_dir()
 	cfg, m, _ := contracts.bridge_embedding_selection(bridge_embedding_config(dir))
-	if m.id == "" || len(out) != m.dims || (cfg.idle_only && !bridge_embedding_agents_idle()) do return "", false
+	if !bridge_embedding_query_admits(cfg, m, len(out)) do return "", false
 	backend := bridge_embedding_backend_path(dir)
 	if backend == "" do return "", false
 	// A live worker already owns a hash-verified, sealed snapshot of these
@@ -253,7 +261,6 @@ bridge_embed_plaintext :: proc(text: string, out: []f32) -> (fingerprint: string
 		info, err := os.stat(weights, context.temp_allocator)
 		if err != nil || info.type != .Regular || info.size != m.bytes do return "", false
 	}
-	if cfg.idle_only && !bridge_embedding_agents_idle() do return "", false
 	sync.mutex_lock(&bridge_embedding_vault_gate.mu)
 	defer sync.mutex_unlock(&bridge_embedding_vault_gate.mu)
 	if cfg != bridge_embedding_config(dir) do return "", false
