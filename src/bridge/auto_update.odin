@@ -373,7 +373,7 @@ bridge_auto_update_tick :: proc(
 				bridge_auto_update_log("check: %s is available, but the state file %s cannot be written; not updating", version, path)
 			}
 			if persisted && newer && bridge_auto_update_enabled(config) {
-				exe, _ := os.get_executable_path(context.temp_allocator)
+				exe, _ := bridge_self_exe_path(context.temp_allocator)
 				if spawn({exe, "update", "--version", version, "--service", service, "--auto-worker"}) {
 					bridge_auto_update_log("check: updating %s -> %s (detached ham-bridge update --auto-worker)", contracts.APP_VERSION, version)
 				} else {
@@ -460,7 +460,7 @@ bridge_auto_update_force_step :: proc(
 	if !bridge_auto_update_write(path, state^) {
 		failure = "cannot persist the auto-update state"
 	} else {
-		exe, _ := os.get_executable_path(context.temp_allocator)
+		exe, _ := bridge_self_exe_path(context.temp_allocator)
 		if !spawn({exe, "update", "--version", version, "--service", service, "--auto-worker"}) do failure = "cannot start ham-bridge update"
 	}
 	if failure != "" {

@@ -64,7 +64,7 @@ bridge_tray_command :: proc(args: []string) -> bool {
 	_ = os.write_entire_file_from_string(tl.pid_file, fmt.tprintf("%d\n", os.get_pid()))
 	defer if pid, ok := bridge_tray_read_pid(tl.pid_file); ok && pid == os.get_pid() do _ = os.remove(tl.pid_file)
 
-	self, _ := os.get_executable_path(context.temp_allocator)
+	self, _ := bridge_self_exe_path(context.temp_allocator)
 	if self == "" do self = tl.exe
 	self = strings.clone(self)
 	defer delete(self)

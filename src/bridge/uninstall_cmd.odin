@@ -466,7 +466,8 @@ bridge_uninstall_trust_pid :: proc(pid, own_pid: int, service_running: bool, ima
 	if pid <= 0 || pid == own_pid do return false
 	if !image_known do return service_running
 	base := strings.to_lower(bridgesvc.pbase(strings.trim_space(image)), context.temp_allocator)
-	return strings.has_prefix(base, "ham-bridge")
+	// macOS runs the bridge from ninjy-bridge.app (app_bundle.odin); ps names that image.
+	return strings.has_prefix(base, "ham-bridge") || base == BRIDGE_APP_EXECUTABLE
 }
 
 // bridge_uninstall_pid_image names the executable running as pid (known=false when
@@ -534,7 +535,7 @@ bridge_uninstall_relocated_argv :: proc(copy_path: string, args: []string, servi
 // means "carry on in this process".
 bridge_uninstall_relocate :: proc(l: bridgesvc.Layout, args: []string) -> (relocated: bool, ok: bool) {
 	if has_flag(args, BRIDGE_UNINSTALL_RELOCATED_FLAG) do return false, false
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if !bridge_exe_in_bin_dir(exe, l.bin_dir) do return false, false
 	tmp, _ := os.lookup_env("TEMP", context.temp_allocator)
 	if tmp == "" do return false, false
@@ -557,7 +558,7 @@ bridge_uninstall_relocate :: proc(l: bridgesvc.Layout, args: []string) -> (reloc
 // executes from. POSIX unlinks a running executable; Windows cannot, so a hidden
 // PowerShell deletes it a few seconds after this process exits.
 bridge_uninstall_remove_own_copy :: proc() {
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if exe == "" || !strings.has_prefix(bridgesvc.pbase(exe), BRIDGE_UNINSTALL_COPY_PREFIX) do return
 	when ODIN_OS == .Windows {
 		_ = bridge_os_spawn_new_session(bridge_uninstall_delayed_delete_argv(exe))
@@ -582,7 +583,7 @@ bridge_uninstall_delayed_delete_argv :: proc(path: string) -> []string {
 // AbandonProcessGroup, Scheduled Task End only ends the bridge itself). Used by
 // the hub's remote uninstall.
 bridge_uninstall_spawn_detached :: proc(service_name: string, purge: bool) -> (ok: bool, detail: string) {
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if exe == "" do return false, "cannot resolve the bridge executable"
 	tmp_dir := ""
 	when ODIN_OS == .Windows {

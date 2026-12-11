@@ -54,6 +54,7 @@ test_bridge_uninstall_frame_is_registered :: proc(t: ^testing.T) {
 test_bridge_uninstall_trust_pid :: proc(t: ^testing.T) {
 	testing.expect(t, bridge_uninstall_trust_pid(42, 7, false, "ham-bridge", true), "stopped service, live ham-bridge (foreground run)")
 	testing.expect(t, bridge_uninstall_trust_pid(42, 7, true, "/Users/u/.local/bin/ham-bridge", true), "macOS ps prints the full path")
+	testing.expect(t, bridge_uninstall_trust_pid(42, 7, true, "/Users/u/.local/share/heimdall/bridges/s/bin/ninjy-bridge.app/Contents/MacOS/ninjy-bridge", true), "macOS app bundle image")
 	testing.expect(t, bridge_uninstall_trust_pid(42, 7, true, `C:\Users\u\AppData\Local\heimdall\bin\Ham-Bridge.exe`, true), "Windows path, any case")
 	testing.expect(t, bridge_uninstall_trust_pid(42, 7, false, "ham-bridge-uninstall-9", true), "a temp copy is still a bridge binary")
 	testing.expect(t, !bridge_uninstall_trust_pid(42, 7, true, "firefox", true), "reused pid: never trusted, even with the service running")

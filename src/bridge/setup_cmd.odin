@@ -126,7 +126,7 @@ bridge_setup_command :: proc(args: []string) -> int {
 		fmt.eprintln("ham-bridge setup: no supported service manager on this platform")
 		return bridgesvc.EXIT_FAILED
 	}
-	exe, _ := os.get_executable_path(context.temp_allocator)
+	exe, _ := bridge_self_exe_path(context.temp_allocator)
 	if exe == "" && len(os.args) > 0 do exe = os.args[0]
 	s.bundle_dir = bridgesvc.pdir(exe)
 	s.staging = bridgesvc.pjoin(s.layout.data_dir, ".staging")
@@ -580,6 +580,11 @@ bridge_setup_run :: proc(data: rawptr, step: bridgesvc.Step) -> bridgesvc.Step_R
 			if err := os.copy_file(dst, src); err != nil do return {failure = .Partial_Install, message = fmt.tprintf("copy %s: %v", src, err)}
 			_ = os.chmod(dst, {.Read_User, .Write_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
 		}
+		// macOS: the signed ninjy-bridge.app travels in the same bin swap
+		// (app_bundle.odin); bin/ham-bridge execs into it.
+		if s.host.os == .Darwin {
+			if ok, msg := bridge_setup_stage_app_bundle(s.bundle_dir, s.staging); !ok do return {failure = .Partial_Install, message = msg}
+		}
 		return {ok = true, message = fmt.tprintf("staged from %s", s.bundle_dir)}
 
 	case .Binaries:
@@ -954,4 +959,18 @@ bridge_setup_finish :: proc(data: rawptr, ok: bool) {
 		bridge_setup_emit(data, bridgesvc.Event{step = "tray", state = state, pct = 100, message = msg, attempt = 1})
 	}
 	bridgesvc.lock_release(s.lock_path, s.pid)
+}
+
+// bridge_setup_stage_app_bundle copies <bundle_dir>/ninjy-bridge.app into the
+// staging dir when the bundle ships one, and marks its executable executable.
+// Bundles without it (older releases, local builds) stage as before.
+bridge_setup_stage_app_bundle :: proc(bundle_dir, staging: string) -> (ok: bool, msg: string) {
+	src := bridgesvc.pjoin(bundle_dir, BRIDGE_APP_BUNDLE_DIR)
+	if !os.is_dir(src) do return true, ""
+	dst := bridgesvc.pjoin(staging, BRIDGE_APP_BUNDLE_DIR)
+	if copied, cmsg := bridge_extensions_copy_tree(src, dst); !copied do return false, cmsg
+	exe := bridge_app_bundle_exe(staging)
+	if !os.is_file(exe) do return false, fmt.tprintf("%s has no Contents/MacOS/%s", src, BRIDGE_APP_EXECUTABLE)
+	_ = os.chmod(exe, {.Read_User, .Write_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other})
+	return true, ""
 }

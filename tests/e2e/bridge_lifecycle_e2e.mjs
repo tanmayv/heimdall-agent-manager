@@ -357,7 +357,7 @@ function secretItems(bridgeId) {
   if (MAC) {
     const found = [];
     for (const svc of ['vault-keyring', 'vault-identity', 'vault-epoch-floor', 'vault-identity-previous', 'vault-epoch-floor-previous']) {
-      const r = spawnSync('security', ['find-generic-password', '-s', `works.earendil.heimdall-bridge.${svc}`, '-a', SCOPES.get(bridgeId) || bridgeId], { encoding: 'utf8' });
+      const r = spawnSync('security', ['find-generic-password', '-s', `ai.brolabs.ninjy-bridge.${svc}`, '-a', SCOPES.get(bridgeId) || bridgeId], { encoding: 'utf8' });
       if (r.status === 0) found.push(`${svc}:${bridgeId}`);
     }
     return found;
@@ -683,7 +683,7 @@ function cleanupSecrets() {
   for (const id of CREATED) {
     for (const item of secretItems(id)) {
       if (WIN) spawnSync('cmdkey', [`/delete:${item}`]);
-      else if (MAC) { const [svc] = item.split(':'); spawnSync('security', ['delete-generic-password', '-s', `works.earendil.heimdall-bridge.${svc}`, '-a', SCOPES.get(id) || id]); }
+      else if (MAC) { const [svc] = item.split(':'); spawnSync('security', ['delete-generic-password', '-s', `ai.brolabs.ninjy-bridge.${svc}`, '-a', SCOPES.get(id) || id]); }
       else { const kid = item.trim().split(/\s+/)[0]; spawnSync('keyctl', ['unlink', `0x${kid}`, '@u']); }
     }
   }
