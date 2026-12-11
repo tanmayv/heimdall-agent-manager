@@ -168,8 +168,9 @@ bridge_runtime_agent_argv_for_profile :: proc(profile: Bridge_Provider_Profile, 
 		append(&args, "--no-daemon")
 		rp.extra_args = args[:]
 	}
-	// T6: a context rollover restart tells the agent to read its previous_context.
-	rp.starter_prompt_suffix = bridge_rollover_launch_prompt_line(agent_instance_id)
+	// A launch that continues an earlier run tells the agent to catch up first
+	// (launch_resume.odin); an older Hub's rollover restart keeps the T6 line.
+	rp.starter_prompt_suffix = bridge_launch_starter_suffix(agent_instance_id)
 	// The starter prompt names the token only where one is exported (caller_identity.odin).
 	return agent_runtime.build_agent_command(rp, model, bridge_config.daemon_url, caller_identity_exported_token(agent_token), agent_instance_id, permission_mode)
 }

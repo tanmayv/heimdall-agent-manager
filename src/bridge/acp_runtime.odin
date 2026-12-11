@@ -773,7 +773,7 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     acp_runtime_detach(instance)
     r := acp_runtime_new(instance, epoch, run_dir, provider, pp.profile_id, etag, model, mode, rec)
     acp_provider_binding_delete(&r.binding); r.binding = acp_provider_binding_copy(binding)
-    r.d.phase = strings.clone("initialize"); r.d.starter = strings.clone(catalog.starter_prompt)
+    r.d.phase = strings.clone("initialize"); r.d.starter = bridge_launch_starter_with_suffix(catalog.starter_prompt, instance)
     if r.state_path == "" || r.inbox_unreadable { acp_runtime_destroy(r); return false, "acp_state_write_failed", bridge_error(.agent_launch_failed) }
     acp_runtime_inbox_relaunch(r)
     initial := ACP_State{schema_version = 1, instance = strings.clone(instance), launch_epoch = strings.clone(epoch), effective_transport = strings.clone("acp"), next_rpc_id = 1, next_delivery_id = 1}

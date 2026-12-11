@@ -2052,7 +2052,7 @@ launch_command_json :: proc(command_id: string, inst: domain.Agent_Instance) -> 
 // locally — WITHOUT the bridge querying hub chains/agents tables. When `service`
 // is nil (or lookups fail) the descriptor fields degrade to empty strings and the
 // role defaults to "worker"; the routing fields are always present.
-launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, inst: domain.Agent_Instance, lease: ^Start_Lease = nil) -> string {
+launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, inst: domain.Agent_Instance, lease: ^Start_Lease = nil, resume: Launch_Resume = {}) -> string {
 	role := "worker"
 	coordinator_id := ""
 	chain_title := ""
@@ -2115,6 +2115,7 @@ launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, in
 			strings.write_string(&b, ",\"pack\":"); strings.write_string(&b, strings.trim_space(lease.pack_json))
 		}
 	}
+	write_launch_resume_json(&b, resume)
 	strings.write_string(&b, "}}")
 	return strings.to_string(b)
 }
