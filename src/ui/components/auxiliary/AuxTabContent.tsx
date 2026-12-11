@@ -263,6 +263,7 @@ function renderAuxTabBody({
           sessionId={bound}
           bridgeId={c.bridgeId || ctx.bridgeId}
           preferStream={Boolean(c.preferStream)}
+          initialUrl={bound ? undefined : c.url}
           isMobile={isMobile}
           onBindSession={(sessionId, bridgeId, title, options) =>
             onRekeyTab(tab.id, { type: 'browser', sessionId, bridgeId, ...(options?.preferStream ? { preferStream: true } : {}) }, title)

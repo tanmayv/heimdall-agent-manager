@@ -7,6 +7,8 @@ import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 import { artifactGlyphKind, artifactGlyphSvg } from './artifactLinkGlyph';
 import { openArtifactPage } from '../utils/artifactPage';
+import { externalLinkAuxContent, resolveMarkdownLink } from './markdownLinks';
+import { useMarkdownAuxOpener } from './markdownLinkContext';
 import { containsVaultArmored, decryptEmbeddedVaultTokens, maskVaultArmored } from '../utils/vaultContent';
 
 export {
@@ -33,6 +35,10 @@ export type MarkdownBodyProps = {
   variant?: 'conversation';
   copyAll?: boolean;
   'data-debug-id'?: string;
+  /**
+   * Overrides where an artifact link opens. Without it an artifact opens in the
+   * surrounding side panel, or else its page in this tab (see markdownLinks.ts).
+   */
   onArtifactClick?: (artifactId: string) => void;
   onTextSelectionChange?: (selection: MarkdownTextSelection | null) => void;
   /** Word-by-word reveal of a live reply (chat/streamReveal.ts). Omit to render instantly. */
@@ -104,6 +110,7 @@ export async function renderMermaidElement(
 
 export default function MarkdownBody({ source, className, compact, variant, copyAll = true, 'data-debug-id': dataDebugId, onArtifactClick, onTextSelectionChange, reveal, cardRefs }: MarkdownBodyProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const openInAux = useMarkdownAuxOpener();
   const refsKey = cardRefs?.join('\n');
   const html = useMemo(() => refsKey === undefined ? renderMarkdown(source || '', copyAll) : renderCardMarkdown(source || '', refsKey.split('\n')),
     [source, copyAll, refsKey]);
@@ -219,12 +226,18 @@ export default function MarkdownBody({ source, className, compact, variant, copy
     if (!root) return undefined;
     const onClick = async (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
-      // An artifact link opens in this window (browser tab or desktop app), never a new one.
+      // A modified or non-primary click keeps the browser's own behaviour (e.g. Cmd+click opens a new tab).
+      const plainClick = !(event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+      // An artifact link opens in the side panel, or its page in this window, never a new one.
       const artifactLink = target?.closest?.('[data-artifact-id]') as HTMLElement | null;
       if (artifactLink) {
+        if (!plainClick && artifactLink.tagName === 'A') return;
         event.preventDefault();
         const artifactId = String(artifactLink.getAttribute('data-artifact-id') || '');
-        if (artifactId) (onArtifactClick ?? openArtifactPage)(artifactId);
+        if (!artifactId) return;
+        if (onArtifactClick) onArtifactClick(artifactId);
+        else if (openInAux) openInAux({ type: 'artifact', artifactId });
+        else openArtifactPage(artifactId);
         return;
       }
       const button = target?.closest?.('[data-markdown-copy-code="true"],[data-markdown-copy-table="true"],[data-markdown-copy-all="true"]') as HTMLButtonElement | null;
@@ -270,27 +283,42 @@ export default function MarkdownBody({ source, className, compact, variant, copy
         return;
       }
 
-    const resourceAnchor = target?.closest?.('a[data-resource-id],a[href^="#/"]') as HTMLAnchorElement | null;
-    if (resourceAnchor) {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-        return;
-      }
-      const href = resourceAnchor.getAttribute('href') || '';
-      if (href.startsWith('#/')) {
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor || !plainClick || anchor.hasAttribute('download')) return;
+      const link = resolveMarkdownLink(anchor.getAttribute('href') || '', window.location.origin);
+      if (!link) return;
+      const followRoute = (hash: string) => {
         event.preventDefault();
-        const targetHash = href.startsWith('#') ? href.slice(1) : href;
-        if (window.location.hash === targetHash || window.location.hash === `#${targetHash}`) {
+        const targetHash = hash.startsWith('#') ? hash.slice(1) : hash;
+        if (window.location.hash === `#${targetHash}`) {
           window.dispatchEvent(new Event('hashchange'));
         } else {
           window.location.hash = targetHash;
         }
-        return;
+      };
+      if (link.kind === 'route') {
+        followRoute(link.hash);
+      } else if (link.kind === 'aux') {
+        if (link.content.type === 'artifact' && onArtifactClick) {
+          event.preventDefault();
+          onArtifactClick(link.content.artifactId);
+        } else if (openInAux) {
+          event.preventDefault();
+          openInAux(link.content, link.title);
+        } else if (link.fallbackHash) {
+          followRoute(link.fallbackHash);
+        }
+      } else if (openInAux) {
+        // A web page opens in a Browser tab of the side panel. Without a panel the
+        // link keeps its own target (a new tab): following it here would unload the app.
+        event.preventDefault();
+        const { content, title } = externalLinkAuxContent(link.url);
+        openInAux(content, title);
       }
-    }
-  };
+    };
     root.addEventListener('click', onClick);
     return () => root.removeEventListener('click', onClick);
-  }, [html, source, onArtifactClick]);
+  }, [html, source, onArtifactClick, openInAux]);
 
   useEffect(() => {
     const root = rootRef.current;

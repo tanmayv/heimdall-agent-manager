@@ -113,6 +113,7 @@ import { useActionsAccess } from '../actions/useActionsAccess';
 import { TaskChainSelectorModal } from '../chains/TaskChainSelectorModal';
 import { useIsMobile } from '../shell/responsive';
 import { chromeIconButtonSizeClass } from '../shell/shellChrome';
+import { MarkdownAuxContext } from '../markdownLinkContext';
 import LiveToolActivity from '../extension/LiveToolActivity';
 import AgentActivityBubbles from '../chat/AgentActivityBubbles';
 import AtMentionPopup, { type MentionEntity } from '../chat/AtMentionPopup';
@@ -2538,6 +2539,8 @@ export function AgentChatPane({
   }
 
   return (
+    // Links in this conversation's markdown open in its side panel (a coordinator's: its chain's).
+    <MarkdownAuxContext.Provider value={onOpenAuxTab ? openAux : null}>
     <div
       data-debug-id={`workbench-agent-chat-pane-${agentInstanceId}`}
       className="relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-row overflow-hidden bg-canvas text-left"
@@ -3159,6 +3162,7 @@ export function AgentChatPane({
         conversationGroups={chainAgentGroups}
       />
     </div>
+    </MarkdownAuxContext.Provider>
   );
 }
 

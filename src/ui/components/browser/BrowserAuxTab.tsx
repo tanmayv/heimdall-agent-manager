@@ -60,6 +60,11 @@ export interface BrowserAuxTabProps {
   bridgeId?: string;
   /** The person switched this tab to the stream: pages it opens are never desktop views. */
   preferStream?: boolean;
+  /**
+   * A page to open as soon as a bridge is chosen (a link followed from rendered
+   * markdown). Only an unbound tab uses it.
+   */
+  initialUrl?: string;
   isMobile?: boolean;
   /** Binds this tab to a session (an opened or an existing one). */
   onBindSession: (sessionId: string, bridgeId: string, title?: string, options?: { preferStream?: boolean }) => void;
@@ -747,14 +752,16 @@ export function BrowserSetupCard({ bridgeId, machineOs, desktop = false, onDismi
   );
 }
 
-function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, preferStream = false, onBindSession }: BrowserAuxTabProps) {
+function BrowserSessionPicker({ bridgeId: preferredBridgeId, initialUrl, isMobile = false, preferStream = false, onBindSession }: BrowserAuxTabProps) {
   const host = useMemo(desktopBrowserHost, []);
   const [local, setLocal] = useState<ReadonlySet<string>>(new Set());
   const [bridges, setBridges] = useState<BrowserBridge[]>();
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
   const [loadError, setLoadError] = useState('');
   const [bridgeId, setBridgeId] = useState('');
-  const [address, setAddress] = useState('');
+  const followUrl = initialUrl ? normalizeBrowserUrl(initialUrl) : undefined;
+  const [address, setAddress] = useState(followUrl || '');
+  const autoOpened = useRef(false);
   const [error, setError] = useState('');
   // The refusal code behind `error` (browser_unavailable shows the setup card)
   // and whether that open asked for a desktop view.
@@ -814,10 +821,21 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, p
     setErrorCode('');
   };
 
-  const open = async (event: FormEvent) => {
+  const open = (event: FormEvent) => {
     event.preventDefault();
+    void openAddress(address);
+  };
+
+  // A followed link opens on the preselected bridge without another click.
+  useEffect(() => {
+    if (!followUrl || !bridgeId || autoOpened.current) return;
+    autoOpened.current = true;
+    void openAddress(followUrl);
+  }, [followUrl, bridgeId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openAddress = async (raw: string) => {
     if (!bridgeId || opening) return;
-    const url = address.trim() ? normalizeBrowserUrl(address) : 'about:blank';
+    const url = raw.trim() ? normalizeBrowserUrl(raw) : 'about:blank';
     if (!url) {
       setError('Enter a web address (http or https).');
       setErrorCode('');
@@ -865,7 +883,15 @@ function BrowserSessionPicker({ bridgeId: preferredBridgeId, isMobile = false, p
             <Text role="body-sm" tone="muted">
               No online bridge has the shared browser. Start a bridge with browser sessions, then try again.
             </Text>
-            <Button size="sm" variant="secondary" className="mt-3" onClick={() => setReload((value) => value + 1)}>Refresh</Button>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Button size="sm" variant="secondary" onClick={() => setReload((value) => value + 1)}>Refresh</Button>
+              {/* A followed link still has somewhere to go without a shared browser. */}
+              {followUrl ? (
+                <Link href={followUrl} target="_blank" rel="noreferrer" data-debug-id="browser-picker-open-elsewhere">
+                  Open in a new window instead
+                </Link>
+              ) : null}
+            </div>
           </div>
         ) : (
           <form onSubmit={open} className="space-y-3" data-debug-id="browser-picker-form">

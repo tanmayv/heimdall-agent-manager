@@ -5,7 +5,6 @@ import {
   useFetchArtifactMetaQuery,
   useFetchArtifactTextContentQuery,
 } from '../api/endpoints/artifacts';
-import { openArtifactPage } from '../utils/artifactPage';
 import { copyTextToClipboard } from '../utils/artifactAnnotations';
 import MarkdownBody from './MarkdownBody';
 import { DocumentViewerHeader } from './DocumentViewerHeader';
@@ -353,7 +352,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                   data-debug-id="artifact-viewer-markdown-preview"
                   source={textContent}
                   className="p-4 text-primary"
-                  onArtifactClick={onOpenArtifact ?? openArtifactPage}
+                  onArtifactClick={onOpenArtifact}
                 />
               )
             ) : previewKind === 'json' || previewKind === 'diff' || previewKind === 'text' ? (

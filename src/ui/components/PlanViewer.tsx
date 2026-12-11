@@ -9,7 +9,7 @@ import { DocumentViewerHeader } from './DocumentViewerHeader';
 import { useDecryptedText } from './vault/VaultText';
 import MarkdownBody from './MarkdownBody';
 import { copyTextToClipboard } from '../utils/artifactAnnotations';
-import { openArtifactPage, type PlanPageRef } from '../utils/artifactPage';
+import { type PlanPageRef } from '../utils/artifactPage';
 
 export default function PlanViewer({ plan, onClose }: { plan: PlanPageRef; onClose: () => void }) {
   const result = useFetchTaskFacetQuery({ chainId: plan.chainId, taskId: plan.taskId, attemptNo: plan.attemptNo, kind: 'plan' });
@@ -46,7 +46,7 @@ export default function PlanViewer({ plan, onClose }: { plan: PlanPageRef; onClo
           {result.isFetching && !source ? <Spinner size="lg" label="Loading plan" className="mx-auto mt-10" /> :
             !source ? <p role="status" className="mt-10 text-center text-sm text-muted">This plan is unavailable.</p> :
             isLocked ? <p role="status" className="mt-10 text-center text-sm text-muted">Unlock the vault to read this plan.</p> :
-            <MarkdownBody data-debug-id="plan-viewer-markdown" source={text} className="text-primary" onArtifactClick={openArtifactPage} />}
+            <MarkdownBody data-debug-id="plan-viewer-markdown" source={text} className="text-primary" />}
         </div>
       </div>
     </div>

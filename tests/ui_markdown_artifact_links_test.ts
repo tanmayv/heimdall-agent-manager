@@ -57,3 +57,88 @@ test('artifact links show names and kinds, keep written labels, and open in this
     for (const [name, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete (globalThis as any)[name]; }
   }
 });
+
+test('markdown links resolve to the side panel, an in-app route or a web page', async () => {
+  const { resolveMarkdownLink, externalLinkAuxContent } = await import('../src/ui/components/markdownLinks.ts');
+  const origin = 'https://hub.test';
+  assert.deepEqual(resolveMarkdownLink(`artifact://${CLIP}`, origin),
+    { kind: 'aux', content: { type: 'artifact', artifactId: CLIP }, fallbackHash: `#/library/artifacts/${CLIP}` });
+  assert.deepEqual(resolveMarkdownLink(`https://hub.test/#/library/artifacts/${CLIP}`, origin)?.kind, 'aux');
+  assert.deepEqual(resolveMarkdownLink('#/streams/0123456789abcdef0123456789abcdef', origin),
+    { kind: 'aux', content: { type: 'browser', sessionId: '0123456789abcdef0123456789abcdef' }, title: 'Browser',
+      fallbackHash: '#/streams/0123456789abcdef0123456789abcdef' });
+  assert.deepEqual(resolveMarkdownLink('#/chains/chain_1', origin), { kind: 'route', hash: '#/chains/chain_1' });
+  assert.deepEqual(resolveMarkdownLink('/agents/agt_1', origin), { kind: 'route', hash: '#/agents/agt_1' });
+  assert.deepEqual(resolveMarkdownLink('https://hub.test/#/issues/iss_1', origin), { kind: 'route', hash: '#/issues/iss_1' });
+  assert.deepEqual(resolveMarkdownLink('https://docs.example.com/a?b=1', origin), { kind: 'external', url: 'https://docs.example.com/a?b=1' });
+  for (const href of ['mailto:a@b.test', '#section', 'javascript:alert(1)', '//evil.test/x', '']) {
+    assert.equal(resolveMarkdownLink(href, origin), null, href);
+  }
+  const { content, title } = externalLinkAuxContent('https://docs.example.com/a');
+  assert.equal(content.type, 'browser');
+  assert.equal((content as any).url, 'https://docs.example.com/a');
+  assert.equal(title, 'docs.example.com');
+});
+
+test('inside a conversation, links open in its side panel; modified clicks keep the browser behaviour', async () => {
+  const { MarkdownAuxContext } = await import('../src/ui/components/markdownLinkContext.tsx');
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/#/conversations/c1' });
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  const install = (name: string, value: any) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }); };
+  for (const [k, v] of Object.entries({ window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node,
+    Element: dom.window.Element, navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true })) install(k, v);
+  const session = { clientToken: 'tok', daemonUrl: 'http://hub.test' };
+  const store = configureStore({ reducer: { chat: () => ({ session }), vault, [heimdallApi.reducerPath]: heimdallApi.reducer },
+    middleware: (g: any) => g({ serializableCheck: false, immutableCheck: false }).concat(heimdallApi.middleware) });
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ artifact: { artifact_id: CLIP, name: 'clip.mp4' } }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } })) as any;
+  const opened: unknown[][] = [];
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const click = (el: Element, init: Record<string, unknown> = {}) => {
+    const event = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ...init });
+    el.dispatchEvent(event);
+    return event;
+  };
+  try {
+    await act(async () => root.render(React.createElement(Provider, { store, children:
+      React.createElement(MarkdownAuxContext.Provider, { value: (...args: unknown[]) => { opened.push(args); } },
+        React.createElement(MarkdownBody, {
+          source: `See ${CLIP}, [docs](https://docs.example.com/a), [the chain](#/chains/chain_1) and https://site.example.org/x.`,
+          copyAll: false,
+        })) })));
+    const anchors = Array.from(dom.window.document.querySelectorAll('a')) as HTMLAnchorElement[];
+    const byHref = (href: string) => anchors.find((a) => a.getAttribute('href') === href)!;
+
+    let event: MouseEvent;
+    await act(async () => { event = click(dom.window.document.querySelector(`[data-debug-id="artifact-link-${CLIP}"]`)!); });
+    assert.equal(event!.defaultPrevented, true);
+    assert.deepEqual(opened.at(-1), [{ type: 'artifact', artifactId: CLIP }]);
+    assert.equal(dom.window.location.hash, '#/conversations/c1', 'the artifact page does not replace the conversation');
+
+    await act(async () => { event = click(byHref('https://docs.example.com/a')); });
+    assert.equal(event!.defaultPrevented, true, 'no new browser tab');
+    const [content, title] = opened.at(-1) as [any, string];
+    assert.equal(content.type, 'browser');
+    assert.equal(content.url, 'https://docs.example.com/a');
+    assert.equal(title, 'docs.example.com');
+
+    await act(async () => { event = click(byHref('https://site.example.org/x')); });
+    assert.equal(event!.defaultPrevented, true, 'a bare URL opens in the panel too');
+    assert.equal((opened.at(-1)![0] as any).url, 'https://site.example.org/x');
+
+    const count = opened.length;
+    await act(async () => { event = click(byHref('#/chains/chain_1')); });
+    assert.equal(event!.defaultPrevented, true);
+    assert.equal(dom.window.location.hash, '#/chains/chain_1', 'an in-app route follows in this tab');
+    assert.equal(opened.length, count);
+
+    await act(async () => { event = click(byHref('https://docs.example.com/a'), { metaKey: true }); });
+    assert.equal(event!.defaultPrevented, false, 'Cmd+click keeps the new-tab behaviour');
+    assert.equal(opened.length, count);
+  } finally {
+    await act(async () => { root.unmount(); store.dispatch(heimdallApi.util.resetApiState()); });
+    globalThis.fetch = previousFetch; dom.window.close();
+    for (const [name, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete (globalThis as any)[name]; }
+  }
+});

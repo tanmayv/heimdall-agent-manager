@@ -524,3 +524,21 @@ test('workspace: URL <-> layout sync (pane set in the URL, replace pushes, no lo
     }
   });
 });
+
+test('the aux tab strip shares the top chrome height and button size, so its icons line up with the side-panel toggle', async () => {
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { AuxTabStrip } = await import('../src/ui/components/auxiliary/AuxTabStrip.tsx');
+  const { TOP_CHROME_HEIGHT, chromeIconButtonSizeClass } = await import('../src/ui/components/shell/shellChrome.ts');
+  const html = renderToStaticMarkup(React.createElement(AuxTabStrip, {
+    treeKey: 't1', tabs: [], activeTabId: undefined, onSelectTab: () => {}, onCloseTab: () => {}, onOpenNewTab: () => {},
+    onToggleMaximize: () => {}, onCloseDock: () => {},
+  }));
+  assert.equal(TOP_CHROME_HEIGHT, 48);
+  const strip = /<div data-debug-id="aux-tab-strip-t1" class="([^"]+)"/.exec(html)?.[1] || '';
+  assert.match(strip, /(^|\s)h-12(\s|$)/, 'the strip is as tall as the top chrome row (48px)');
+  for (const id of ['aux-overflow-menu-btn-t1', 'aux-maximize-btn-t1']) {
+    const button = new RegExp(`<button[^>]*data-debug-id="${id}"[^>]*class="([^"]+)"`).exec(html)?.[1]
+      || new RegExp(`<button[^>]*class="([^"]+)"[^>]*data-debug-id="${id}"`).exec(html)?.[1] || '';
+    for (const cls of chromeIconButtonSizeClass(false).split(' ')) assert.ok(button.split(/\s+/).includes(cls), `${id} has ${cls}`);
+  }
+});
