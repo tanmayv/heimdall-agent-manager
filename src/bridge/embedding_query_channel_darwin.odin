@@ -15,18 +15,34 @@ DARWIN_SO_NOSIGPIPE :: 0x1022
 bridge_embedding_query_channel :: proc() -> (channel, peer: ^os.File) {
 	fds: [2]posix.FD
 	if posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &fds) != .OK do return
-	ok := fds[1] > 2 // the launcher dup2s the peer; a no-op dup2 would keep CLOEXEC
+	defer for fd in fds do _ = posix.close(fd)
+	ok := true
 	for fd in fds do ok = ok && posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC)) != -1
 	flags := posix.fcntl(fds[0], .GETFL)
 	ok = ok && flags != -1 && posix.fcntl(fds[0], .SETFL, flags | c.int(posix.O_NONBLOCK)) != -1
 	one: c.int = 1
 	ok = ok && posix.setsockopt(fds[0], posix.SOL_SOCKET, posix.Sock_Option(DARWIN_SO_NOSIGPIPE), &one, size_of(one)) == .OK
-	if !ok {
-		_ = posix.close(fds[0])
-		_ = posix.close(fds[1])
+	if !ok do return
+	// os.new_file cannot wrap a socket on Darwin: it panics on an empty name,
+	// and otherwise on fcntl(F_GETPATH), which sockets do not support. os.pipe
+	// builds its files without a path, so move the socket ends onto its
+	// descriptors. dup2 shares the open file description (O_NONBLOCK and
+	// SO_NOSIGPIPE carry over) but clears FD_CLOEXEC, so set it again.
+	ends: [2]^os.File
+	err: os.Error
+	ends[0], ends[1], err = os.pipe()
+	if err != nil do return
+	for end, i in ends {
+		fd := posix.FD(os.fd(end))
+		ok = ok && posix.dup2(fds[i], fd) == fd && posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC)) != -1
+	}
+	// The launcher dup2s the peer; a no-op dup2 would keep CLOEXEC.
+	if !ok || os.fd(ends[1]) <= 2 {
+		os.close(ends[0])
+		os.close(ends[1])
 		return
 	}
-	return os.new_file(uintptr(fds[0]), ""), os.new_file(uintptr(fds[1]), "")
+	return ends[0], ends[1]
 }
 
 bridge_embedding_query_exchange :: proc(channel: ^os.File, frame, reply: []byte, deadline := time.Tick{}) -> bool {

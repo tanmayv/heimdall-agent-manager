@@ -18,7 +18,8 @@ bridge_embedding_query_channel :: proc() -> (channel, peer: ^os.File) {
 		_ = linux.close(fds[1])
 		return
 	}
-	return os.new_file(uintptr(fds[0]), ""), os.new_file(uintptr(fds[1]), "")
+	// Linux os.new_file ignores the name; label the ends anyway for errors and debugging.
+	return os.new_file(uintptr(fds[0]), "embedding-query"), os.new_file(uintptr(fds[1]), "embedding-query-peer")
 }
 
 bridge_embedding_query_exchange :: proc(channel: ^os.File, frame, reply: []byte, deadline := time.Tick{}) -> bool {
