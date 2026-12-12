@@ -1,6 +1,6 @@
 {
   "name": "heimdall",
-  "version": "0.5.159",
+  "version": "0.5.160",
   "description": "Heimdall Codex lifecycle and permission hooks",
   "hooks": "./hooks/hooks.json"
 }
