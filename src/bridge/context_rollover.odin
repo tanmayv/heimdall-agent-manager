@@ -258,7 +258,10 @@ bridge_rollover_phase_in_progress :: proc(phase: Bridge_Rollover_Phase) -> bool 
 // bridge_rollover_decide_event folds one main-agent signal into the state:
 // context_pct (-1 = unknown) and whether the main agent just went idle.
 // can_compact: the instance's runtime compacts natively (Agent_Runtime.compact).
-bridge_rollover_decide_event :: proc(instance_id: string, context_pct: i64, idle: bool, rollover_pct: int, window: i64, now: i64, can_compact := false) -> [dynamic]Bridge_Rollover_Action {
+// drain_handoff: the runtime hands off by draining (a PTY child). The restart is
+// asked for at once and the old process writes its note beside the new run
+// (run_drain.odin), so the agent never waits on its own handoff.
+bridge_rollover_decide_event :: proc(instance_id: string, context_pct: i64, idle: bool, rollover_pct: int, window: i64, now: i64, can_compact := false, drain_handoff := false) -> [dynamic]Bridge_Rollover_Action {
 	context.allocator = bridge_rollover_heap()
 	actions := make([dynamic]Bridge_Rollover_Action)
 	if strings.trim_space(instance_id) == "" do return actions
@@ -294,6 +297,17 @@ bridge_rollover_decide_event :: proc(instance_id: string, context_pct: i64, idle
 		s.run_count = run_count
 		s.notices_released = false
 		s.notice_deadline_ms = now + 2 * BRIDGE_ROLLOVER_REQUEST_TIMEOUT_MS
+		if drain_handoff {
+			// Make-before-break: the same handoff as a reconfiguration. The
+			// new run starts now; the old one is moved aside, asked for its
+			// note and stopped within two minutes.
+			s.attempts = 0
+			bridge_rollover_set_phase_locked(s, .Restarting, now)
+			s.restart_requested = true
+			s.stall_alerted = false
+			append(&actions, Bridge_Rollover_Action{kind = .Restart, instance_id = strings.clone(s.agent_instance_id), cycle_id = strings.clone(s.cycle_id), run_count = s.run_count})
+			return actions
+		}
 		s.attempts = 1
 		bridge_rollover_set_phase_locked(s, .Requested, now)
 		append(&actions, bridge_rollover_request_action_locked(s, window))
@@ -363,6 +377,9 @@ bridge_rollover_begin_persist :: proc(instance_id: string, now: i64) -> (request
 	defer sync.mutex_unlock(&bridge_rollover_mutex)
 	s := bridge_rollover_state_locked(instance_id, create = false)
 	if s == nil || (s.phase != .Requested && s.phase != .Restarting) do return
+	// A drained rollover asked nothing of this run (attempts 0): its sends are
+	// its own. The old run's note goes through run_drain.odin instead.
+	if s.attempts == 0 do return
 	if s.phase == .Requested do bridge_rollover_set_phase_locked(s, .Persisting, now)
 	return strings.clone(s.cycle_id), s.attempts, s.context_pct, true
 }
@@ -523,7 +540,7 @@ bridge_context_observe :: proc(instance_id: string, source: Runtime_Context_Sour
 	if strings.trim_space(instance_id) == "" || !bridge_runtime_context_accepts(instance_id, source) do return
 	window, _, pct := bridge_ext_context_window_for(instance_id)
 	_, rollover_pct, _ := bridge_context_window_thresholds()
-	actions := bridge_rollover_decide_event(instance_id, pct, idle, rollover_pct, window, now, bridge_runtime_can_compact(instance_id))
+	actions := bridge_rollover_decide_event(instance_id, pct, idle, rollover_pct, window, now, bridge_runtime_can_compact(instance_id), bridge_runtime_drains_for_handoff(instance_id) && bridge_pty_host_drain_available())
 	if len(actions) > 0 || bridge_rollover_phase_of(instance_id) != .Normal do bridge_rollover_worker_ensure_started()
 	bridge_rollover_run(actions)
 }

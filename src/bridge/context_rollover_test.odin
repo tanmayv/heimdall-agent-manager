@@ -916,3 +916,35 @@ test_rollover_pty_runtime_context_sources :: proc(t: ^testing.T) {
 	// A handoff request is never typed into an agent that is not running.
 	testing.expect(t, !pty_agent_handoff_request("inst_test_roll_pty_absent", "x"))
 }
+
+// One handoff mechanism: a PTY agent's rollover restarts at once and its old
+// process writes the note beside the new run (run_drain.odin), exactly like a
+// model switch. Nothing is typed into the agent, and its own self-sends are
+// never taken for a handoff.
+@(test)
+test_rollover_with_drain_restarts_at_once_and_asks_the_old_run_aside :: proc(t: ^testing.T) {
+	roll_begin()
+	id := "inst_test_roll_drain"
+	defer roll_end(id)
+	now := i64(2_000_000)
+	bridge_rollover_run(bridge_rollover_decide_event(id, 85, false, 80, 200_000, now, drain_handoff = true))
+	testing.expect_value(t, bridge_rollover_phase_of(id), Bridge_Rollover_Phase.Pending)
+	testing.expect_value(t, len(roll_rec.restarts), 0) // never mid-turn
+	bridge_rollover_run(bridge_rollover_decide_event(id, 86, true, 80, 200_000, now + 1, drain_handoff = true))
+	testing.expect_value(t, bridge_rollover_phase_of(id), Bridge_Rollover_Phase.Restarting)
+	testing.expect_value(t, len(roll_rec.restarts), 1)
+	testing.expect_value(t, len(roll_rec.requests), 0)
+	// The new run's own self-send is relayed as usual.
+	_, handled := roll_self_send(id, "note to self")
+	testing.expect(t, !handled, "not intercepted as a rollover handoff")
+	testing.expect_value(t, len(roll_rec.persists), 0)
+	// A second idle asks no second restart.
+	bridge_rollover_run(bridge_rollover_decide_event(id, 86, true, 80, 200_000, now + 2, drain_handoff = true))
+	testing.expect_value(t, len(roll_rec.restarts), 1)
+	actions, completed := bridge_rollover_decide_start_success(id, now + 3)
+	bridge_rollover_run(actions)
+	testing.expect(t, completed)
+	testing.expect_value(t, bridge_rollover_phase_of(id), Bridge_Rollover_Phase.Normal)
+	testing.expect_value(t, len(roll_rec.handoffs), 0) // the drain delivers the note
+	testing.expect_value(t, len(roll_rec.alerts), 0)
+}

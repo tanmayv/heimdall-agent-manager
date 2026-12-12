@@ -39,6 +39,9 @@ Start_Request :: struct {
 	// preferred_entry: a person's one-shot pick of a group entry to launch on
 	// (REQ-AGYQ-9; user Start/Restart only). Never saved on the instance.
 	preferred_entry: Maybe(contracts.Provider_Group_Entry),
+	// skip_handoff: a forced switch. The previous run is closed at once and
+	// writes no handoff note (run_drain.odin).
+	skip_handoff: bool,
 }
 
 Start_Ticket :: struct {
@@ -227,7 +230,10 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if grouped do launch_group_selected(service, saved, group_launch, req.reason)
 	lifecycle_log_start(service, saved, req.reason)
 	t = start_ticket_for_row(service, saved, req.ref, false, false)
-	t.resume = launch_resume_clone(launch_resume_for(req.reason, inst.run_count, inst.provider, inst.model))
+	// Make-before-break: a live old run on the same Bridge keeps running for
+	// its handoff note (two minutes at most); otherwise it is fenced now.
+	resume := launch_drain_decide(service, launch_resume_for(req.reason, inst.run_count, inst.provider, inst.model), inst.agent_instance_id, inst.launch_epoch if saved.launch_epoch != inst.launch_epoch else "", inst.bridge_id, saved.bridge_id, fact.state == .Alive, req.skip_handoff, hub_run_drain_now_ms())
+	t.resume = launch_resume_clone(resume)
 	t.reservation = generation
 	t.reserved = true
 	return t, {}

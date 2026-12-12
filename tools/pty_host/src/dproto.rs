@@ -29,6 +29,7 @@
 //! | 0x38 | WatchEvents | subscribe to host-level events (heartbeat + lifecycle) |
 //! | 0x39 | Signal  | POSIX signal to a shell's process group                    |
 //! | 0x3C | SetDeadline | kill a running child (pid-fenced) after N seconds      |
+//! | 0x3D | Drain   | move a running child to an alias name + kill deadline       |
 //!
 //! ## daemon -> client ([`CtlReply`])
 //!
@@ -50,6 +51,7 @@
 //! | 0xB0 | AlreadyExited| Signal target had already exited (instance + code)  |
 //! | 0xB3 | FaultDetected| classified provider fault (runtime screen or exit)   |
 //! | 0xB4 | DeadlineSet | ack SetDeadline with the absolute deadline (0 = none) |
+//! | 0xB5 | Drained     | ack Drain: the child now lives under the alias        |
 //! | 0x3B | StartupLaunch | query actual live child by immutable spawn key   |
 //! | 0xB2 | StartupLaunch | reply with matching live pid, or 0 if absent     |
 //! | 0x3A | StartupInput | launch-fenced, idempotent startup instruction       |
@@ -347,6 +349,13 @@ pub enum CtlMsg {
     /// an earlier one. Pid-fenced: a restarted or replaced child is untouched.
     /// An older daemon drops the connection on this unknown tag.
     SetDeadline { instance: String, pid: i32, seconds: u64 },
+    /// Move the running child `pid` of `instance` to the name `alias` and kill it
+    /// once `seconds` pass (as SetDeadline), in one step. The instance name is
+    /// then free for a new spawn while the old child finishes. Events of the
+    /// moved child carry the alias; clients attached to `instance` get
+    /// StreamClosed. Refused when the pid is not the live child, the alias is
+    /// taken, or `seconds` is 0. An older daemon drops the connection.
+    Drain { instance: String, pid: i32, alias: String, seconds: u64 },
     Capture { instance: String },
     Detach { instance: String },
     Ping,
@@ -379,6 +388,8 @@ pub enum CtlReply {
     /// Ack for [`CtlMsg::SetDeadline`]: unix ms at which the child is killed,
     /// or 0 when the deadline was cleared.
     DeadlineSet { instance: String, pid: i32, deadline_unix_ms: u64 },
+    /// Ack for [`CtlMsg::Drain`]: the child `pid` now lives under `alias`.
+    Drained { instance: String, alias: String, pid: i32, deadline_unix_ms: u64 },
     Closed { instance: String },
     Restarted { instance: String, pid: i32 },
     AgentList(Vec<AgentInfo>),
@@ -460,6 +471,7 @@ const T_SIGNAL: u8 = 0x39;
 const T_STARTUP_INPUT: u8 = 0x3A;
 const T_STARTUP_LAUNCH: u8 = 0x3B;
 const T_SET_DEADLINE: u8 = 0x3C;
+const T_DRAIN: u8 = 0x3D;
 const T_STARTUP_LAUNCH_REPLY: u8 = 0xB2;
 
 const T_SPAWNED: u8 = 0xA0;
@@ -482,6 +494,7 @@ pub const T_ALREADY_EXITED: u8 = 0xB0;
 const T_STARTUP_INPUT_DONE: u8 = 0xB1;
 const T_FAULT_DETECTED: u8 = 0xB3;
 const T_DEADLINE_SET: u8 = 0xB4;
+const T_DRAINED: u8 = 0xB5;
 
 fn put_bytes(p: &mut Vec<u8>, data: &[u8]) {
     p.extend_from_slice(&(data.len() as u32).to_be_bytes()); p.extend_from_slice(data);
@@ -676,6 +689,7 @@ impl CtlMsg {
             CtlMsg::Key { instance, .. } => Some(instance),
             CtlMsg::Resize { instance, .. } => Some(instance),
             CtlMsg::SetDeadline { instance, .. } => Some(instance),
+            CtlMsg::Drain { instance, .. } => Some(instance),
             CtlMsg::Capture { instance } => Some(instance),
             CtlMsg::Detach { instance } => Some(instance),
             CtlMsg::Signal(req) => Some(&req.shell_id),
@@ -775,6 +789,13 @@ impl CtlMsg {
                 p.push(T_SET_DEADLINE);
                 put_str(&mut p, instance);
                 put_i32(&mut p, *pid);
+                put_u64(&mut p, *seconds);
+            }
+            CtlMsg::Drain { instance, pid, alias, seconds } => {
+                p.push(T_DRAIN);
+                put_str(&mut p, instance);
+                put_i32(&mut p, *pid);
+                put_str(&mut p, alias);
                 put_u64(&mut p, *seconds);
             }
             CtlMsg::Capture { instance } => {
@@ -895,6 +916,13 @@ impl CtlMsg {
                 let seconds = get_u64(rest, &mut off)?;
                 CtlMsg::SetDeadline { instance, pid, seconds }
             }
+            T_DRAIN => {
+                let instance = get_str(rest, &mut off)?;
+                let pid = get_i32(rest, &mut off)?;
+                let alias = get_str(rest, &mut off)?;
+                let seconds = get_u64(rest, &mut off)?;
+                CtlMsg::Drain { instance, pid, alias, seconds }
+            }
             T_CAPTURE => CtlMsg::Capture {
                 instance: get_str(rest, &mut off)?,
             },
@@ -998,6 +1026,13 @@ impl CtlReply {
             CtlReply::DeadlineSet { instance, pid, deadline_unix_ms } => {
                 p.push(T_DEADLINE_SET);
                 put_str(&mut p, instance);
+                put_i32(&mut p, *pid);
+                put_u64(&mut p, *deadline_unix_ms);
+            }
+            CtlReply::Drained { instance, alias, pid, deadline_unix_ms } => {
+                p.push(T_DRAINED);
+                put_str(&mut p, instance);
+                put_str(&mut p, alias);
                 put_i32(&mut p, *pid);
                 put_u64(&mut p, *deadline_unix_ms);
             }
@@ -1139,6 +1174,12 @@ impl CtlReply {
                 let instance = get_str(rest, &mut off)?;
                 let pid = get_i32(rest, &mut off)?;
                 CtlReply::DeadlineSet { instance, pid, deadline_unix_ms: get_u64(rest, &mut off)? }
+            }
+            T_DRAINED => {
+                let instance = get_str(rest, &mut off)?;
+                let alias = get_str(rest, &mut off)?;
+                let pid = get_i32(rest, &mut off)?;
+                CtlReply::Drained { instance, alias, pid, deadline_unix_ms: get_u64(rest, &mut off)? }
             }
             T_CLOSED => CtlReply::Closed {
                 instance: get_str(rest, &mut off)?,
@@ -1569,6 +1610,7 @@ mod tests {
         });
         round_msg(CtlMsg::SetDeadline { instance: "a".into(), pid: 4242, seconds: 120 });
         round_msg(CtlMsg::SetDeadline { instance: "a".into(), pid: 7, seconds: 0 });
+        round_msg(CtlMsg::Drain { instance: "a".into(), pid: 4242, alias: "a.draining.3".into(), seconds: 120 });
         round_msg(CtlMsg::Capture { instance: "a".into() });
         round_msg(CtlMsg::Detach { instance: "a".into() });
     }
@@ -1576,6 +1618,7 @@ mod tests {
     #[test]
     fn replies_roundtrip() {
         round_reply(CtlReply::DeadlineSet { instance: "a".into(), pid: 4242, deadline_unix_ms: 1_800_000_000_123 });
+        round_reply(CtlReply::Drained { instance: "a".into(), alias: "a.draining.3".into(), pid: 4242, deadline_unix_ms: 1_800_000_000_123 });
         round_reply(CtlReply::Spawned {
             instance: "a".into(),
             pid: 4242,

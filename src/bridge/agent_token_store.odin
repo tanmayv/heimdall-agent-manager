@@ -26,6 +26,9 @@ Bridge_Local_Agent_Token_Record :: struct {
 	bot_idle_stopped: bool,
 	process_identity: Bridge_Agent_Process_Identity,
 	revoked_through: int, // runs up to this one were force stopped; never launch them
+	// A superseded run moved aside to finish (run_drain.odin) keeps its invalidated
+	// agent record usable until this unix ms, for its handoff note only.
+	draining_until_unix_ms: i64,
 }
 
 Bridge_Local_Token_Issue_Result :: struct {
@@ -173,6 +176,71 @@ bridge_agent_token_invalidate_instance :: proc(agent_instance_id: string, bot_id
 	return count
 }
 
+// bridge_agent_token_drain_instance retires the instance's current tokens for a
+// make-before-break replacement (run_drain.odin): every valid record is
+// invalidated as on a relaunch, but the agent record of the run being moved
+// aside (run_count) stays usable until until_unix_ms through
+// bridge_agent_token_draining only, so that run can still send its handoff
+// note. Its process-tree anchor is kept the same way. Returns whether a
+// draining record was kept.
+bridge_agent_token_drain_instance :: proc(agent_instance_id: string, run_count: int, until_unix_ms: i64) -> bool {
+	if bridge_local_token_records == nil do bridge_agent_token_store_init()
+	target := strings.trim_space(agent_instance_id)
+	if target == "" || run_count <= 0 do return false
+	now := bridge_local_now_unix_ms()
+	kept := false
+	sync.mutex_lock(&bridge_local_token_mutex)
+	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
+		record := &bridge_local_token_records[i]
+		if record.agent_instance_id != target || record.invalidated_at_unix_ms != 0 do continue
+		record.invalidated_at_unix_ms = now
+		if !kept && record.role == .Agent && record.run_count == run_count && until_unix_ms > now {
+			record.draining_until_unix_ms = until_unix_ms
+			kept = true
+		}
+	}
+	bridge_agent_token_store_save_locked()
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	if kept {
+		caller_registry_drain(target, until_unix_ms)
+	} else {
+		caller_registry_drop(target)
+	}
+	return kept
+}
+
+// bridge_agent_token_draining returns the draining agent record of one launch
+// (instance + launch key) while its drain window is open.
+bridge_agent_token_draining :: proc(agent_instance_id, token_hash: string) -> (Bridge_Local_Agent_Token_Record, bool) {
+	if bridge_local_token_records == nil do bridge_agent_token_store_init()
+	if agent_instance_id == "" || token_hash == "" do return {}, false
+	now := bridge_local_now_unix_ms()
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for rec in bridge_local_token_records {
+		if rec.token_hash == token_hash && rec.agent_instance_id == agent_instance_id && rec.role == .Agent && rec.draining_until_unix_ms > now {
+			return rec, true
+		}
+	}
+	return {}, false
+}
+
+// bridge_agent_token_verify_or_draining is bridge_agent_token_verify that also
+// accepts a draining record (token-identified platforms; the caller then limits
+// it to the drain allowlist). Never used to rotate or reissue a token.
+bridge_agent_token_verify_or_draining :: proc(plaintext: string) -> (Bridge_Local_Agent_Token_Record, bool) {
+	if rec, ok := bridge_agent_token_verify(plaintext); ok do return rec, true
+	hash := bridge_local_hash_token(strings.trim_space(plaintext))
+	defer delete(hash)
+	now := bridge_local_now_unix_ms()
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for rec in bridge_local_token_records {
+		if rec.token_hash == hash && rec.role == .Agent && rec.draining_until_unix_ms > now do return rec, true
+	}
+	return {}, false
+}
+
 bridge_agent_token_idle_restart_allowed :: proc(instance_id: string, run_count: int) -> bool {
 	sync.mutex_lock(&bridge_local_token_mutex)
 	defer sync.mutex_unlock(&bridge_local_token_mutex)
@@ -281,6 +349,7 @@ bridge_agent_token_store_load_file :: proc(path: string, target: ^[dynamic]Bridg
 			invalidated_at_unix_ms = bridge_agent_token_json_i64(trimmed, "invalidated_at_unix_ms", 0),
 			bot_idle_stopped = extract_json_bool(trimmed, "bot_idle_stopped", false),
 			revoked_through = int(bridge_agent_token_json_i64(trimmed, "revoked_through", 0)),
+			draining_until_unix_ms = bridge_agent_token_json_i64(trimmed, "draining_until_unix_ms", 0),
 			process_identity = {
 				pid = i32(bridge_agent_token_json_i64(trimmed, "process_pid", 0)),
 				start = bridge_agent_token_json_i64(trimmed, "process_start", 0),
@@ -315,6 +384,7 @@ bridge_agent_token_store_save_locked :: proc() {
 		}
 		if rec.revoked_through > 0 do strings.write_string(&b, fmt.tprintf(",\"revoked_through\":%d", rec.revoked_through))
 		if rec.bot_idle_stopped do strings.write_string(&b, ",\"bot_idle_stopped\":true")
+		if rec.draining_until_unix_ms > 0 do strings.write_string(&b, fmt.tprintf(",\"draining_until_unix_ms\":%d", rec.draining_until_unix_ms))
 		strings.write_string(&b, "}\n")
 	}
 	// S2: atomic write — write to a temp file then rename over the target, so a

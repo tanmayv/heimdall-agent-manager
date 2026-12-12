@@ -917,6 +917,9 @@ stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, ins
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if guard!=nil {if err:=guard(guard_ctx);err.code!=.None do return {},false,err}
+	// A stop ends any handoff drain: a note the previous run writes after it
+	// is dropped (run_drain.odin). The Bridge still closes that run on time.
+	hub_run_drain_fence(instance_id)
 	if input.force {
 		if inst, handled, err := force_stop_instance_reconfiguration_locked(service, auth, instance_id); handled do return inst, err.code == .None, err
 	}

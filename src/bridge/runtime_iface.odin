@@ -238,6 +238,13 @@ bridge_runtime_can_compact :: proc(instance: string) -> bool {
 	return rt != nil && rt.compact != nil
 }
 
+// bridge_runtime_drains_for_handoff: the instance runs as a PTY child, which
+// a continuing launch moves aside to write its handoff note (run_drain.odin).
+bridge_runtime_drains_for_handoff :: proc(instance: string) -> bool {
+	transport, known := bridge_runtime_transport(instance)
+	return known && transport == "pty"
+}
+
 bridge_runtime_compact :: proc(instance: string) -> bool {
 	rt := bridge_runtime_for(instance)
 	return rt != nil && rt.compact != nil && rt.compact(instance)

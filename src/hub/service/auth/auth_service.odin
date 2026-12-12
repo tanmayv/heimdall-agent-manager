@@ -122,7 +122,11 @@ is_bridge_bearer :: proc(token: string) -> bool {
 	return strings.has_prefix(token, BRIDGE_LEGACY_BEARER_PREFIX) || strings.has_prefix(token, BRIDGE_ACCESS_BEARER_PREFIX)
 }
 
-resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
+// allow_draining accepts, besides the current launch token, the token of the
+// instance's previous run while it drains for its handoff note (until two
+// minutes after the new launch; agent_service.hub_run_drain_*). Only the note
+// write passes it: every other call refuses that token as before.
+resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request, allow_draining := false) -> (contracts.Auth_Context, bool, domain.Domain_Error) {
 	if service == nil || service.bridges == nil || service.agents == nil {
 		return contracts.Auth_Context{}, false, domain.domain_error(.Internal_Error, "bridge auth service is not configured")
 	}
@@ -158,11 +162,15 @@ resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) 
 	}
 
 	if inst.launch_epoch != "" && relay_token == "" do return {}, false, domain.domain_error(.Forbidden, "launch assertion is required for this instance")
+	draining_run_count := 0
 	if relay_token != "" {
 		expected_relay_token := agent_service.instance_assertion_token(inst)
 		defer delete(expected_relay_token)
 		if relay_token != expected_relay_token {
-			return contracts.Auth_Context{}, false, domain.domain_error(.Forbidden, "bridge instance assertion token is invalid")
+			run_count, draining := 0, false
+			if allow_draining do run_count, draining = agent_service.hub_run_drain_match(inst.agent_instance_id, relay_token, agent_service.hub_run_drain_now_ms())
+			if !draining do return contracts.Auth_Context{}, false, domain.domain_error(.Forbidden, "bridge instance assertion token is invalid")
+			draining_run_count = run_count
 		}
 	}
 
@@ -171,6 +179,7 @@ resolve_bridge_instance_auth :: proc(service: ^Auth_Service, req: Auth_Request) 
 		user_id = string(inst.owner_user_id),
 		agent_instance_id = inst.agent_instance_id,
 		bridge_id = inst.bridge_id,
+		draining_run_count = draining_run_count,
 	}, true, domain.Domain_Error{}
 }
 

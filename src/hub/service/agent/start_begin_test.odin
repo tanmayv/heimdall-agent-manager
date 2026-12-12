@@ -95,10 +95,11 @@ start_test_expected :: proc(t: ^testing.T, h: ^Start_Test, i: int) -> string {
 }
 
 // Captured by running origin/main 99879b7b, before production edits. The
-// restart (index 1) has since gained its resume block (launch_resume.odin).
+// restart (index 1) has since gained its resume block (launch_resume.odin),
+// marked source_fenced because the fixture bridge cannot drain (run_drain.odin).
 START_ORIGIN_COMMANDS := [3]string {
 	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap"}}`,
-	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap","resume":{"reason":"user_restart","previous_run_count":3,"previous_provider":"codex","previous_model":"gpt-6.1-sol"}}}`,
+	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap","resume":{"reason":"user_restart","previous_run_count":3,"previous_provider":"codex","previous_model":"gpt-6.1-sol","source_fenced":true}}}`,
 	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst_fixed","command_id":"cmd_launch_fixed_inst_fixed","payload":{"agent_instance_id":"inst_fixed","agent_id":"agt","agent_name":"Worker","display_name":"Worker #1","role":"coordinator","coordinator_agent_instance_id":"inst_fixed","chain_title":"Worker #1","project_id":"","project_path":"","chain_id":"chain_fixed","conversation_id":"chat_fixed","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":1,"permission_mode":"yolo","instance_token":"hit_inst_fixed","bootstrap_url":"/api/v1/bridge/agent-instances/inst_fixed/bootstrap"}}`,
 }
 
@@ -1218,4 +1219,51 @@ test_start_begin_unobserved_process_stays_retriable :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, start_test_row(t, h).run_count, 3)
 	})
+}
+
+// Make-before-break: a restart that finds the old run alive on a Bridge that
+// can drain it keeps the old run for its handoff note. The old launch token is
+// accepted for the note until the deadline; a forced switch fences it.
+start_drain_scenario :: proc(t:^testing.T,h:^Start_Test) {
+	hub_run_drain_reset()
+	defer hub_run_drain_reset()
+	start_test_sql(t,h,`UPDATE bridges SET capabilities_json='{"features":["pty_launch_supersede_v1","run_drain_v1"]}';`)
+	start_test_sql(t,h,`UPDATE agent_instances SET runtime_status='running', launch_epoch='launch_live';`)
+	before:=start_test_row(t,h)
+	alive:=Agent_Liveness{state=.Alive,ready=true}
+	ticket,err:=start_begin(&h.service,start_test_auth(),"inst",{reason=.User_Restart,if_live=.Relaunch,process_fact=alive})
+	if !testing.expect_value(t,err.code,domain.Error_Code.None) do return
+	testing.expect(t,!ticket.resume.source_fenced,"a live old run on a draining bridge is kept for its note")
+	testing.expect(t,ticket.instance.launch_epoch!="launch_live","the new run has its own launch token")
+	run,ok:=hub_run_drain_match("inst","hit_inst~launch_live",hub_run_drain_now_ms())
+	testing.expect(t,ok && run==before.run_count,"the old token may write the note, stamped with the old run")
+	launch:=start_launch_json(&h.service,ticket,allocator=context.temp_allocator)
+	testing.expect(t,!strings.contains(launch,"source_fenced"),launch)
+	start_cancel(&h.service,&ticket)
+	start_ticket_destroy(&ticket)
+
+	// A forced switch fences the old run: no note, the bridge closes it at once.
+	start_test_sql(t,h,`UPDATE agent_instances SET runtime_status='running', launch_epoch='launch_live_2';`)
+	forced,ferr:=start_begin(&h.service,start_test_auth(),"inst",{reason=.User_Restart,if_live=.Relaunch,process_fact=alive,skip_handoff=true})
+	if !testing.expect_value(t,ferr.code,domain.Error_Code.None) do return
+	testing.expect(t,forced.resume.source_fenced,"forced switch")
+	testing.expect_value(t,hub_run_drain_count(),0)
+	start_cancel(&h.service,&forced)
+	start_ticket_destroy(&forced)
+
+	// Out of quota (provider failover) fences it too.
+	start_test_sql(t,h,`UPDATE agent_instances SET runtime_status='running', launch_epoch='launch_live_3', stopped_by='';`)
+	failover,oerr:=start_begin(&h.service,start_test_auth(),"inst",{reason=.Provider_Failover,if_live=.Relaunch,process_fact=alive})
+	if testing.expect_value(t,oerr.code,domain.Error_Code.None) {
+		testing.expect(t,failover.resume.source_fenced,"provider failover")
+		testing.expect_value(t,hub_run_drain_count(),0)
+		start_cancel(&h.service,&failover)
+		start_ticket_destroy(&failover)
+	}
+}
+@(test)
+test_restart_keeps_a_live_old_run_for_its_handoff_note :: proc(t:^testing.T) {
+	sync.mutex_lock(&hub_run_drain_test_mutex)
+	defer sync.mutex_unlock(&hub_run_drain_test_mutex)
+	start_test_run(t,start_drain_scenario)
 }

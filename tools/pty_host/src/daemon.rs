@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -212,6 +212,9 @@ struct Agent {
     stop: Arc<AtomicBool>,
     /// Unix ms at which the exit watcher kills this child (SetDeadline); 0 = none.
     deadline_ms: Arc<AtomicU64>,
+    /// The registry key this child's events carry. Drain moves it to an alias,
+    /// so the background threads read it at each event instead of keeping a copy.
+    name: Arc<RwLock<String>>,
     pump: Option<JoinHandle<()>>,
     exit_watch: Option<JoinHandle<()>>,
     /// HOST-2: per-agent startup detector + activity-signal thread (only present
@@ -516,6 +519,7 @@ impl Daemon {
         let host = Arc::new(Mutex::new(host));
 
         let instance = spec.instance.clone();
+        let name = Arc::new(RwLock::new(instance.clone()));
         // REQ-PTY-3: a thread that cannot be created fails this spawn (child
         // killed, threads already started told to stop) instead of panicking.
         let abort = |what: &str, e: std::io::Error| {
@@ -530,11 +534,11 @@ impl Daemon {
         let pump = if let Some(output_rx) = output_rx {
             let subs = Arc::clone(&self.subs);
             let last_activity = Arc::clone(&last_activity);
-            let instance = instance.clone();
+            let name = Arc::clone(&name);
             let tee_path = spec.tee_path.clone();
             Some(std::thread::Builder::new()
                 .spawn(move || {
-                    pump_output(output_rx, subs, instance, last_activity, tee_path);
+                    pump_output(output_rx, subs, name, last_activity, tee_path);
                 })
                 .map_err(|e| abort("pump", e))?)
         } else { None };
@@ -563,7 +567,7 @@ impl Daemon {
             let alive = Arc::clone(&alive);
             let stop = Arc::clone(&stop);
             let host = Arc::clone(&host);
-            let instance = instance.clone();
+            let name = Arc::clone(&name);
             let timeout = spec.timeout_seconds.map(Duration::from_secs);
             let deadline_ms = Arc::clone(&deadline_ms);
             let fault_rules = detect_cfg.fault_rules.clone();
@@ -607,6 +611,9 @@ impl Daemon {
                 prune_tombstones(&mut agents.lock().unwrap(), TOMBSTONE_MAX, TOMBSTONE_TTL);
 
                 let code = host.lock().unwrap().exit_code().unwrap_or(-1);
+                // A drained child reports under its alias, never the name a
+                // newer child now holds.
+                let instance = name.read().unwrap().clone();
                 // REQ-DET-3: a non-zero exit we did not cause (not our timeout
                 // kill) may be a CLI that quit on an auth/quota error. Classify
                 // its final screen tail and report the fault just before the
@@ -658,11 +665,11 @@ impl Daemon {
             let alive = Arc::clone(&alive);
             let stop = Arc::clone(&stop);
             let host = Arc::clone(&host);
-            let instance = instance.clone();
+            let name = Arc::clone(&name);
             Some(
                 std::thread::Builder::new()
                     .spawn(move || {
-                        run_detector(cfg, host, watchers, instance, alive, stop);
+                        run_detector(cfg, host, watchers, name, alive, stop);
                     })
                     .map_err(|e| abort("detector", e))?,
             )
@@ -678,6 +685,7 @@ impl Daemon {
             exited_at,
             stop,
             deadline_ms,
+            name,
             pump,
             exit_watch: Some(exit_watch),
             detector,
@@ -869,6 +877,51 @@ impl Daemon {
         }
         let deadline = if seconds == 0 { 0 } else { now_millis().saturating_add(seconds.saturating_mul(1000)) };
         a.deadline_ms.store(deadline, Ordering::SeqCst);
+        Ok(deadline)
+    }
+
+    /// Move the live child `pid` of `instance` to `alias` and arm its kill
+    /// deadline, so a newer child can be spawned under `instance` while this one
+    /// finishes (make-before-break handoff). Clients attached to `instance` get
+    /// StreamClosed; the moved child's later events carry `alias`.
+    /// Returns the absolute unix-ms deadline.
+    pub fn drain(&self, instance: &str, pid: i32, alias: &str, seconds: u64) -> Result<u64> {
+        let _spawn = self.spawn_serial.lock().unwrap();
+        if alias.is_empty() || alias == instance {
+            return Err(anyhow!("drain: alias must be a different, non-empty name"));
+        }
+        if seconds == 0 {
+            return Err(anyhow!("drain: a drained child needs a kill deadline"));
+        }
+        let deadline = {
+            let mut agents = self.agents.lock().unwrap();
+            if agents.contains_key(alias) {
+                return Err(anyhow!("drain: alias {alias} already exists"));
+            }
+            let a = agents.get(instance).ok_or_else(|| anyhow!("drain: no such instance {instance}"))?;
+            if pid <= 0 || a.pid != pid {
+                return Err(anyhow!("drain: pid {pid} is not the live child of {instance}"));
+            }
+            if a.spec.mode != SpawnMode::Pty {
+                return Err(anyhow!("drain: only PTY children can be drained"));
+            }
+            if a.stop.load(Ordering::SeqCst) || !a.alive.load(Ordering::SeqCst) {
+                return Err(anyhow!("drain: {instance} has already exited"));
+            }
+            let mut a = agents.remove(instance).expect("checked above");
+            let deadline = now_millis().saturating_add(seconds.saturating_mul(1000));
+            a.deadline_ms.store(deadline, Ordering::SeqCst);
+            *a.name.write().unwrap() = alias.to_string();
+            a.spec.instance = alias.to_string();
+            agents.insert(alias.to_string(), a);
+            deadline
+        };
+        // Viewers of `instance` follow the name to the next child.
+        broadcast_instance_subs(
+            &self.subs,
+            instance,
+            &CtlReply::StreamClosed { instance: instance.to_string(), code: None },
+        );
         Ok(deadline)
     }
 
@@ -1114,7 +1167,7 @@ impl Daemon {
 fn pump_output(
     output_rx: Receiver<Vec<u8>>,
     subs: Subscribers,
-    instance: String,
+    name: Arc<RwLock<String>>,
     last_activity: Arc<AtomicU64>,
     tee_path: Option<String>,
 ) {
@@ -1122,6 +1175,7 @@ fn pump_output(
     while let Ok(chunk) = output_rx.recv() {
         last_activity.store(now_secs(), Ordering::SeqCst);
         let mut dead_subscribers = Vec::new();
+        let instance = name.read().unwrap().clone();
         let map = subs.lock().unwrap();
         for (&id, sub) in map.iter() {
             if sub.instances.contains(&instance) {
@@ -1183,7 +1237,7 @@ fn run_detector(
     cfg: StartupDetectionConfig,
     host: Arc<Mutex<Host>>,
     watchers: Watchers,
-    instance: String,
+    name: Arc<RwLock<String>>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
@@ -1203,6 +1257,8 @@ fn run_detector(
             return;
         }
 
+        // A drained child reports under its alias.
+        let instance = name.read().unwrap().clone();
         // Render the current screen to a single text blob for matching/hashing.
         let text = {
             let Some(cap) = host.lock().unwrap().capture() else { return };
@@ -1678,6 +1734,13 @@ fn handle_ctl(daemon: &Daemon, id: u64, msg: CtlMsg, tx: &ReplySink) {
         CtlMsg::SetDeadline { instance, pid, seconds } => {
             let reply = match daemon.set_deadline(&instance, pid, seconds) {
                 Ok(deadline_unix_ms) => CtlReply::DeadlineSet { instance, pid, deadline_unix_ms },
+                Err(e) => CtlReply::Error { instance, message: format!("{e:#}") },
+            };
+            let _ = tx.send_control(reply);
+        }
+        CtlMsg::Drain { instance, pid, alias, seconds } => {
+            let reply = match daemon.drain(&instance, pid, &alias, seconds) {
+                Ok(deadline_unix_ms) => CtlReply::Drained { instance, alias, pid, deadline_unix_ms },
                 Err(e) => CtlReply::Error { instance, message: format!("{e:#}") },
             };
             let _ = tx.send_control(reply);
@@ -2317,6 +2380,71 @@ mod tests {
         // An exited child cannot be re-armed.
         assert!(d.set_deadline("draining", pid, 1).is_err());
 
+        d.shutdown();
+    }
+
+    #[test]
+    fn drain_moves_child_aside_frees_the_name_and_kills_at_deadline() {
+        require_pty!();
+        let sh = match shell() {
+            Some(s) => s,
+            None => return,
+        };
+        let d = Daemon::new();
+        let (sink, rx) = reply_channel(None);
+        d.register_sink(1, sink);
+        d.watch_events(1);
+        let mut old = sh_spec("agent", &sh);
+        old.argv = vec![sh.clone(), "-c".into(), "trap '' TERM; while :; do sleep 1; done".into()];
+        d.spawn(old).unwrap();
+        let pid = find(&d.list(), "agent").unwrap().pid;
+        let mut other = sh_spec("other", &sh);
+        other.argv = vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()];
+        d.spawn(other).unwrap();
+
+        // Refused: wrong pid, no deadline, same name, unknown instance, alias taken.
+        assert!(d.drain("agent", pid + 100_000, "agent.draining.1", 2).is_err());
+        assert!(d.drain("agent", pid, "agent.draining.1", 0).is_err());
+        assert!(d.drain("agent", pid, "agent", 2).is_err());
+        assert!(d.drain("missing", pid, "missing.draining.1", 2).is_err());
+        assert!(d.drain("agent", pid, "other", 2).is_err());
+        assert_eq!(find(&d.list(), "agent").unwrap().pid, pid, "a refused drain leaves the child in place");
+
+        let before = now_millis();
+        let deadline = d.drain("agent", pid, "agent.draining.1", 2).unwrap();
+        assert!(deadline >= before + 2000 && deadline <= now_millis() + 2000);
+        assert!(find(&d.list(), "agent").is_none(), "the name is free");
+        assert_eq!(find(&d.list(), "agent.draining.1").unwrap().pid, pid);
+        assert!(d.is_alive("agent.draining.1"));
+
+        // A new child takes the name while the old one still runs.
+        let mut new = sh_spec("agent", &sh);
+        new.argv = vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()];
+        d.spawn(new).unwrap();
+        let new_pid = find(&d.list(), "agent").unwrap().pid;
+        assert_ne!(new_pid, pid);
+        assert!(d.is_alive("agent.draining.1"));
+
+        assert!(
+            wait_for(|| !d.is_alive("agent.draining.1"), Duration::from_secs(5)),
+            "drained child was still alive after its deadline"
+        );
+        assert!(d.is_alive("agent"), "the new child keeps running");
+        assert_eq!(find(&d.list(), "agent").unwrap().pid, new_pid);
+        assert!(d.is_alive("other"));
+
+        // The drained child's exit is reported under its alias, never the name.
+        let mut exited = Vec::new();
+        let until = Instant::now() + Duration::from_secs(3);
+        while exited.is_empty() && Instant::now() < until {
+            let Ok(frame) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+            if let Some(CtlReply::ChildExited { instance, .. }) =
+                dproto::read_ctl_reply(&mut std::io::Cursor::new(&frame.bytes)).unwrap()
+            {
+                exited.push(instance);
+            }
+        }
+        assert_eq!(exited, vec!["agent.draining.1".to_string()]);
         d.shutdown();
     }
 

@@ -528,16 +528,21 @@ agent_action_chat_send_to_agent_handler :: proc(ctx: rawptr, req: Request) -> Re
 // conversation and is NOT notified to the agent; only the owner's UI gets the
 // message_created hint. Idempotent on params.request_id: a retry returns the
 // original message with created=false.
+//
+// Make-before-break: the previous run, moved aside while the new one starts,
+// may write here with its own launch token until two minutes after the new
+// launch (and nowhere else). Its note is stamped with its own run_count, so the
+// new run reads it and the old one does not.
 agent_action_chat_previous_context_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)
-	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	auth, inst, ok, resp := require_instance_action_auth(h, req, allow_draining = true)
 	if !ok do return resp
 	params := json_object_raw(req.body, "params")
 	input := content_service.Previous_Context_Input{
 		request_id = json_string(params, "request_id"),
 		body = json_string(params, "body"),
 		metadata_json = json_object_raw(params, "metadata"),
-		written_run_count = inst.run_count,
+		written_run_count = auth.draining_run_count if auth.draining_run_count > 0 else inst.run_count,
 	}
 	msg, created, err := content_service.store_previous_context(h.content, auth, inst.agent_instance_id, input)
 	if err.code != .None do return respond_error(err, req.request_id)
@@ -1877,14 +1882,14 @@ agent_action_accepted_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 202)
 }
 
-require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request) -> (contracts.Auth_Context, domain.Agent_Instance, bool, Response) {
+require_instance_action_auth :: proc(h: ^Agent_Action_Handlers, req: Request, allow_draining := false) -> (contracts.Auth_Context, domain.Agent_Instance, bool, Response) {
 	budget_auth_attempted()
 	auth, ok, err := auth_service.resolve_bridge_instance_auth(h.auth, auth_service.Auth_Request{
 		remote_addr = req.remote_addr,
 		query = req.query,
 		body = req.body,
 		headers = req.headers,
-	})
+	}, allow_draining)
 	if !ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, respond_error(err, req.request_id)
 	// Charged to the instance's owner (http.agent) before any work.
 	if charged, refusal := budget_charge_owner(auth, req); !charged do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, refusal

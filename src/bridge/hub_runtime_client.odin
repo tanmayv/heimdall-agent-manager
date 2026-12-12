@@ -2980,8 +2980,10 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 				return false, "manual start targets a superseded process", bridge_error(.agent_launch_failed, .denied)
 			}
 			// Close's acknowledgement is sent after the daemon has reaped the
-			// child. This stays under the same lock as the replacement spawn.
-			if !bridge_pty_host_close(socket, instance_id) {
+			// child. This stays under the same lock as the replacement spawn. A
+			// continuing launch moves a live child aside instead (run_drain.odin).
+			old_pid := child.pid if child.state == "alive" else 0
+			if !bridge_run_retire_old(socket, instance_id, old_pid) {
 				return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
 			}
 			bridge_runtime_release(instance_id)
@@ -2993,7 +2995,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 		existing, listed := bridge_pty_host_list(socket)
 		if !listed do return false, "cannot inspect existing destination runtime", bridge_error(.pty_host_unreachable)
 		registered, alive := false, false
-		for agent in existing.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; break }
+		old_pid: i32
+		for agent in existing.agents do if agent.instance_id == instance_id { registered = true; alive = agent.alive; old_pid = agent.pid; break }
 		pty_host_reply_delete(existing)
 		// A launch for a strictly newer generation than this bridge's own record is
 		// the Hub's committed replacement (restart). Close the older child (alive or
@@ -3001,7 +3004,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 		// as a duplicate of the live launch; a delayed or duplicate command never has
 		// a newer run, and automatic wakes were already refused above for a live one.
 		if registered && bridge_launch_supersedes_local_generation(run_count, bridge_agent_instance_run_count(instance_id)) {
-			if !bridge_pty_host_close(socket, instance_id) do return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
+			// A continuing launch moves a live child aside to hand off instead (run_drain.odin).
+			if !bridge_run_retire_old(socket, instance_id, old_pid if alive else 0) do return false, "cannot confirm the previous process exited", bridge_error(.agent_launch_failed, .replaced)
 			bridge_runtime_release(instance_id)
 			registered = false
 		}
@@ -5103,7 +5107,7 @@ Bridge_Hello_Wire :: struct {
 // on every hello and on every legacy beat that carries features.
 // heartbeat_metadata_omission tells the hub this Bridge understands the bridge_ready
 // flag of the same name (contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION).
-BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1}
+BRIDGE_RUNTIME_FEATURES := [?]string{"capture_agent_pane", "get_agent_pane", "instance_reconfiguration_v1", "tool_stream_demand_v2", "mcp_transform_v1", contracts.BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION, contracts.BRIDGE_FEATURE_BOT_DELIVER_V1, contracts.BRIDGE_FEATURE_EVENT_PIPELINE_V1, contracts.BRIDGE_FEATURE_START_AGENT_V1, contracts.BRIDGE_FEATURE_PTY_LAUNCH_SUPERSEDE_V1, contracts.BRIDGE_FEATURE_RUN_DRAIN_V1, contracts.BRIDGE_FEATURE_FORCE_RESET_AGENT_V1, contracts.BRIDGE_FEATURE_DYNAMIC_SKILL_V2, contracts.BRIDGE_FEATURE_BOT_CHANNEL_VAULT_V1, contracts.BRIDGE_FEATURE_BOT_CHANNEL_ARTIFACT_V1, contracts.BRIDGE_FEATURE_APP_SESSION_V1, contracts.BRIDGE_FEATURE_APP_STREAMS_V1, contracts.BRIDGE_FEATURE_APP_DELETE_V1, contracts.BRIDGE_FEATURE_BROWSER_SESSION_V1, contracts.BRIDGE_FEATURE_BROWSER_DESKTOP_V1}
 bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])

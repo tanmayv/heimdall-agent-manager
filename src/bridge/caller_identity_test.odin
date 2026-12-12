@@ -566,3 +566,51 @@ test_caller_identity_unix_proxy_needs_no_token_but_an_anchor :: proc(t: ^testing
 	passed := caller_test_unix_exchange(t, request)
 	testing.expectf(t, strings.has_prefix(passed, "HTTP/1.1 411"), "anchored caller without a token: %q", passed)
 }
+
+@(test)
+test_caller_identity_draining_run_resolves_beside_the_new_run :: proc(t: ^testing.T) {
+	caller_test_install()
+	sync.mutex_lock(&caller_test_source_mutex)
+	defer sync.mutex_unlock(&caller_test_source_mutex)
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	old := caller_test_agent(t, "inst_caller_drain", "hlat_caller_drain_old")
+	defer caller_test_forget(old.instance_id, old.hash)
+	defer caller_registry_drop_draining(old.instance_id)
+
+	// The old run is moved aside: its record drains and its anchor is kept.
+	until := bridge_local_now_unix_ms() + 60_000
+	sync.mutex_lock(&bridge_local_token_mutex)
+	for &rec in bridge_local_token_records do if rec.token_hash == old.hash { rec.invalidated_at_unix_ms = 1; rec.draining_until_unix_ms = until }
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	caller_registry_drain(old.instance_id, until)
+	// The new run anchors under the same instance without replacing it.
+	new_run := caller_test_agent(t, "inst_caller_drain", "hlat_caller_drain_new")
+	defer caller_test_forget(new_run.instance_id, new_run.hash)
+
+	old_conn := caller_test_conn(old.ctl)
+	defer caller_conn_destroy(&old_conn)
+	rec, _, ok := caller_identity_authenticate_with(&old_conn, "", true)
+	testing.expect(t, ok, "the draining run still resolves")
+	testing.expect(t, rec.draining_until_unix_ms == until, "as its draining record")
+	new_conn := caller_test_conn(new_run.ctl)
+	defer caller_conn_destroy(&new_conn)
+	cur, _, cur_ok := caller_identity_authenticate_with(&new_conn, "", true)
+	testing.expect(t, cur_ok && cur.draining_until_unix_ms == 0 && cur.token_hash == new_run.hash, "the new run resolves to its current record")
+
+	// A relaunch's invalidation drops the current anchor, never the draining one.
+	caller_registry_drop(old.instance_id)
+	again := caller_test_conn(old.ctl)
+	defer caller_conn_destroy(&again)
+	_, _, still := caller_identity_authenticate_with(&again, "", true)
+	testing.expect(t, still, "the draining anchor survives a drop")
+
+	// After its window the draining run is refused.
+	sync.mutex_lock(&bridge_local_token_mutex)
+	for &rec in bridge_local_token_records do if rec.token_hash == old.hash do rec.draining_until_unix_ms = 1
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	late := caller_test_conn(old.ctl)
+	defer caller_conn_destroy(&late)
+	_, _, late_ok := caller_identity_authenticate_with(&late, "", true)
+	testing.expect(t, !late_ok, "a draining run is refused after its deadline")
+}

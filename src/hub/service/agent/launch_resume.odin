@@ -16,6 +16,10 @@ Launch_Resume :: struct {
 	reason: Start_Reason,
 	previous_run_count: int,
 	previous_provider, previous_model: string,
+	// source_fenced: the previous run is not kept for a handoff note (it is not
+	// running, is elsewhere, is out of quota, or the switch was forced). The
+	// Bridge closes it at once instead of moving it aside (run_drain.odin).
+	source_fenced: bool,
 }
 
 // launch_resume_reason_continues reports whether a start for reason carries
@@ -37,7 +41,7 @@ launch_resume_for :: proc(reason: Start_Reason, previous_run_count: int, previou
 
 launch_resume_clone :: proc(r: Launch_Resume, allocator := context.allocator) -> Launch_Resume {
 	if r.reason == .Unspecified do return {}
-	return {reason = r.reason, previous_run_count = r.previous_run_count, previous_provider = strings.clone(r.previous_provider, allocator), previous_model = strings.clone(r.previous_model, allocator)}
+	return {reason = r.reason, previous_run_count = r.previous_run_count, previous_provider = strings.clone(r.previous_provider, allocator), previous_model = strings.clone(r.previous_model, allocator), source_fenced = r.source_fenced}
 }
 
 launch_resume_destroy :: proc(r: ^Launch_Resume) {
@@ -56,5 +60,7 @@ write_launch_resume_json :: proc(b: ^strings.Builder, r: Launch_Resume) {
 	strings.write_string(b, "\",\"previous_run_count\":"); strings.write_string(b, fmt.tprintf("%d", r.previous_run_count))
 	strings.write_string(b, ",\"previous_provider\":\""); write_service_json_string(b, r.previous_provider)
 	strings.write_string(b, "\",\"previous_model\":\""); write_service_json_string(b, r.previous_model)
-	strings.write_string(b, "\"}")
+	strings.write_string(b, "\"")
+	if r.source_fenced do strings.write_string(b, ",\"source_fenced\":true")
+	strings.write_string(b, "}")
 }
