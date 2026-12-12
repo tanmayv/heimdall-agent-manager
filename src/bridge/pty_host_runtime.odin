@@ -1121,6 +1121,23 @@ bridge_pty_host_set_deadline :: proc(socket, instance: string, pid: i32, seconds
 	return reply.deadline_unix_ms, .Set
 }
 
+// bridge_pty_host_drain moves the live child pid of instance to alias and arms
+// its kill deadline in the daemon, freeing instance for the next run while the
+// old one finishes (make-before-break). Set: moved and armed. Refused: no such
+// live child, alias taken, or a daemon error. Unsupported: no reply (an older
+// daemon drops the connection on the unknown tag); the caller then closes the
+// old child as before.
+bridge_pty_host_drain :: proc(socket, instance: string, pid: i32, alias: string, seconds: u64) -> (deadline_unix_ms: u64, result: Pty_Host_Deadline_Result) {
+	if strings.trim_space(instance) == "" || strings.trim_space(alias) == "" || alias == instance || pid <= 0 || seconds == 0 do return 0, .Refused
+	frame := pty_host_encode_drain(instance, pid, alias, seconds)
+	defer delete(frame)
+	reply, received := pty_host_request_deadline(socket, frame, PTY_HOST_SET_DEADLINE_TIMEOUT_MS)
+	if !received do return 0, .Unsupported
+	defer pty_host_reply_delete(reply)
+	if reply.kind != .Drained || reply.instance != instance || reply.alias != alias || reply.pid != pid do return 0, .Refused
+	return reply.deadline_unix_ms, .Set
+}
+
 // Query actual successful spawn identity. A missing/mismatched/dead child returns
 // pid=0; transport/protocol failures stay retryable and must not trigger replacement.
 bridge_pty_host_startup_launch :: proc(socket, instance, launch_key: string) -> (pid: i32, ok: bool) {

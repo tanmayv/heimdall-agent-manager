@@ -26,12 +26,23 @@ BRIDGE_LAUNCH_RESUME_FIELD_MAX :: 80
 Bridge_Launch_Resume :: struct {
 	reason, previous_provider, previous_model: string,
 	previous_run_count: int,
+	// The Hub already fenced the previous run (offline, out of quota, forced
+	// switch): close it instead of moving it aside to write a note.
+	source_fenced: bool,
+}
+
+// What the bridge keeps per instance from its latest launch's resume block.
+@(private = "file")
+Bridge_Launch_Resume_Entry :: struct {
+	line, reason: string, // heap-owned
+	previous_run_count: int,
+	source_fenced: bool,
 }
 
 @(private = "file")
 bridge_launch_resume_mutex: sync.Mutex
 @(private = "file")
-bridge_launch_resume_lines: map[string]string
+bridge_launch_resume_lines: map[string]Bridge_Launch_Resume_Entry
 
 // bridge_launch_resume_parse reads payload.resume from a launch_agent command.
 // Borrowed from allocator; ok is false when the launch starts fresh.
@@ -45,6 +56,7 @@ bridge_launch_resume_parse :: proc(command_json: string, allocator := context.te
 	r.previous_provider = jsonx.extract_string(block, "previous_provider", "", true, allocator)
 	r.previous_model = jsonx.extract_string(block, "previous_model", "", true, allocator)
 	r.previous_run_count = jsonx.extract_int(block, "previous_run_count", 0, true)
+	r.source_fenced = jsonx.extract_bool(block, "source_fenced", false, true)
 	return r, true
 }
 
@@ -95,20 +107,35 @@ bridge_launch_resume_note :: proc(instance_id, command_json: string) {
 	if instance_id in bridge_launch_resume_lines {
 		key, old := delete_key(&bridge_launch_resume_lines, instance_id)
 		delete(key, heap)
-		delete(old, heap)
+		delete(old.line, heap)
+		delete(old.reason, heap)
 	}
 	if !ok do return
-	if bridge_launch_resume_lines == nil do bridge_launch_resume_lines = make(map[string]string, heap)
-	bridge_launch_resume_lines[strings.clone(instance_id, heap)] = bridge_launch_resume_prompt_line(r, heap)
+	if bridge_launch_resume_lines == nil do bridge_launch_resume_lines = make(map[string]Bridge_Launch_Resume_Entry, heap)
+	bridge_launch_resume_lines[strings.clone(instance_id, heap)] = Bridge_Launch_Resume_Entry{
+		line = bridge_launch_resume_prompt_line(r, heap), reason = strings.clone(r.reason, heap),
+		previous_run_count = r.previous_run_count, source_fenced = r.source_fenced,
+	}
+}
+
+// bridge_launch_resume_drain_wanted: the instance's latest launch continues an
+// earlier run whose process may be moved aside to hand off (run_drain.odin).
+// reason is temp-allocated.
+bridge_launch_resume_drain_wanted :: proc(instance_id: string, allocator := context.temp_allocator) -> (reason: string, wanted: bool) {
+	sync.mutex_lock(&bridge_launch_resume_mutex)
+	defer sync.mutex_unlock(&bridge_launch_resume_mutex)
+	entry, found := bridge_launch_resume_lines[instance_id]
+	if !found || entry.source_fenced do return "", false
+	return strings.clone(entry.reason, allocator), true
 }
 
 // bridge_launch_resume_line returns the instance's resume line ("" for a fresh launch).
 bridge_launch_resume_line :: proc(instance_id: string, allocator := context.temp_allocator) -> string {
 	sync.mutex_lock(&bridge_launch_resume_mutex)
 	defer sync.mutex_unlock(&bridge_launch_resume_mutex)
-	line, found := bridge_launch_resume_lines[instance_id]
+	entry, found := bridge_launch_resume_lines[instance_id]
 	if !found do return ""
-	return strings.clone(line, allocator)
+	return strings.clone(entry.line, allocator)
 }
 
 // bridge_launch_starter_suffix is the extra starter-prompt text for a launch of

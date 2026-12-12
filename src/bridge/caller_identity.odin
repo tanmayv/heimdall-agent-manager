@@ -74,6 +74,10 @@ Caller_Conn :: struct {
 Caller_Anchor :: struct {
 	instance_id, token_hash: string,
 	root:                    Caller_Process,
+	// Non-zero: a superseded run moved aside to finish (run_drain.odin). It
+	// resolves to its draining record until then, beside the instance's new
+	// anchor, and only for the drain allowlist.
+	draining_until_ms:       i64,
 }
 
 // Caller_Anchor_Sighting is a live launch root reported by an anchor source
@@ -136,7 +140,7 @@ caller_identity_authenticate :: proc(conn: ^Caller_Conn, token: string) -> (Brid
 
 caller_identity_authenticate_with :: proc(conn: ^Caller_Conn, token: string, by_process: bool) -> (Bridge_Local_Agent_Token_Record, Caller_Identity_Method, bool) {
 	if !by_process {
-		rec, ok := bridge_agent_token_verify(token)
+		rec, ok := bridge_agent_token_verify_or_draining(token)
 		return rec, .Token if ok else .None, ok
 	}
 	if conn == nil || conn.transport != .Unix || !conn.peer_ok do return {}, .None, false
@@ -182,7 +186,7 @@ caller_registry_put :: proc(instance_id, token_hash: string, pid: i32) -> bool {
 	sync.mutex_lock(&caller_registry_mutex)
 	defer sync.mutex_unlock(&caller_registry_mutex)
 	for &anchor in caller_registry {
-		if anchor.instance_id != instance_id do continue
+		if anchor.instance_id != instance_id || anchor.draining_until_ms != 0 do continue
 		if anchor.token_hash != token_hash {
 			delete(anchor.token_hash, runtime.heap_allocator())
 			anchor.token_hash = strings.clone(token_hash, runtime.heap_allocator())
@@ -199,16 +203,39 @@ caller_registry_put :: proc(instance_id, token_hash: string, pid: i32) -> bool {
 	return true
 }
 
-// caller_registry_drop forgets the instance's anchor (stop, invalidation).
+// caller_registry_drop forgets the instance's anchor (stop, invalidation). A
+// draining anchor stays until its window ends (caller_registry_drop_draining).
 caller_registry_drop :: proc(instance_id: string) {
+	caller_registry_remove(instance_id, draining = false)
+}
+
+// caller_registry_drop_draining forgets the instance's draining anchors.
+caller_registry_drop_draining :: proc(instance_id: string) {
+	caller_registry_remove(instance_id, draining = true)
+}
+
+@(private = "file")
+caller_registry_remove :: proc(instance_id: string, draining: bool) {
 	sync.mutex_lock(&caller_registry_mutex)
 	defer sync.mutex_unlock(&caller_registry_mutex)
-	for i := 0; i < len(caller_registry); i += 1 {
-		if caller_registry[i].instance_id != instance_id do continue
+	for i := len(caller_registry) - 1; i >= 0; i -= 1 {
+		if caller_registry[i].instance_id != instance_id || (caller_registry[i].draining_until_ms != 0) != draining do continue
 		delete(caller_registry[i].instance_id, runtime.heap_allocator())
 		delete(caller_registry[i].token_hash, runtime.heap_allocator())
 		unordered_remove(&caller_registry, i)
-		return
+	}
+}
+
+// caller_registry_drain marks the instance's current anchor as draining until
+// until_ms: the moved-aside run keeps resolving while a new launch anchors anew.
+caller_registry_drain :: proc(instance_id: string, until_ms: i64) {
+	sync.mutex_lock(&caller_registry_mutex)
+	defer sync.mutex_unlock(&caller_registry_mutex)
+	for &anchor in caller_registry {
+		if anchor.instance_id == instance_id && anchor.draining_until_ms == 0 {
+			anchor.draining_until_ms = until_ms
+			return
+		}
 	}
 }
 
@@ -227,15 +254,15 @@ caller_registry_reset :: proc() {
 // caller_registry_anchor_of returns the (instance, launch key) whose root is p,
 // temp-allocated.
 @(private = "file")
-caller_registry_anchor_of :: proc(p: Caller_Process) -> (instance_id, token_hash: string, found: bool) {
+caller_registry_anchor_of :: proc(p: Caller_Process) -> (instance_id, token_hash: string, draining, found: bool) {
 	sync.mutex_lock(&caller_registry_mutex)
 	defer sync.mutex_unlock(&caller_registry_mutex)
 	for anchor in caller_registry {
 		if anchor.root.pid == p.pid && anchor.root.start == p.start {
-			return strings.clone(anchor.instance_id, context.temp_allocator), strings.clone(anchor.token_hash, context.temp_allocator), true
+			return strings.clone(anchor.instance_id, context.temp_allocator), strings.clone(anchor.token_hash, context.temp_allocator), anchor.draining_until_ms != 0, true
 		}
 	}
-	return "", "", false
+	return "", "", false, false
 }
 
 // caller_registry_match walks from peer up its parent chain to a registered launch
@@ -243,7 +270,8 @@ caller_registry_anchor_of :: proc(p: Caller_Process) -> (instance_id, token_hash
 caller_registry_match :: proc(peer: Caller_Process) -> (Bridge_Local_Agent_Token_Record, bool) {
 	cur := peer
 	for _ in 0..<CALLER_CHAIN_MAX_DEPTH {
-		if instance_id, token_hash, anchored := caller_registry_anchor_of(cur); anchored {
+		if instance_id, token_hash, draining, anchored := caller_registry_anchor_of(cur); anchored {
+			if draining do return bridge_agent_token_draining(instance_id, token_hash)
 			return bridge_agent_token_current(instance_id, token_hash)
 		}
 		if cur.ppid <= 1 do return {}, false

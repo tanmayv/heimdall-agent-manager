@@ -222,6 +222,9 @@ bridge_pty_host_events_run_once :: proc(socket: string, sweep_after_subscribe :=
 // surface. Output/Screen/Pong/ack replies are ignored here (control-plane replies
 // are consumed by their request callers); this loop cares about async events.
 bridge_pty_host_dispatch_event :: proc(socket: string, reply: Pty_Host_Reply) {
+	// A run moved aside (run_drain.odin) is no instance's runtime any more: its
+	// events must not touch the new run's status. The sweep retires it.
+	if reply.kind != .Host_Heartbeat && bridge_run_drain_is_alias(reply.instance) do return
 	#partial switch reply.kind {
 	case .Child_Exited:
 		bridge_pty_host_apply_child_exited(reply.instance, reply.code)
@@ -247,6 +250,7 @@ bridge_pty_host_dispatch_event :: proc(socket: string, reply: Pty_Host_Reply) {
 		// reports alive=false (or drops from the roster) and stops being touched,
 		// so it is still correctly reaped; ChildExited remains the instant path.
 		for a in reply.heartbeat_agents {
+			if bridge_run_drain_is_alias(a.instance_id) do continue
 			if a.alive {
 				bridge_runtime_touch_liveness(a.instance_id, true)
 			} else {

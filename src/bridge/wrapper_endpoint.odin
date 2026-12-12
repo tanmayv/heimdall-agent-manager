@@ -334,6 +334,10 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string, caller: ^Caller_Co
 	rec, _, ok := caller_identity_authenticate(caller, token)
 	if !ok do return bridge_local_response_error(request_id, "unauthenticated", "caller is not a current Heimdall agent (not in a live agent's process tree, or the local agent token is invalid or rotated)")
 	if !bridge_local_method_allowed(method, rec.role) do return bridge_local_response_error(request_id, "forbidden", "method is not allowed for this local token role")
+	// A run moved aside for a newer one (run_drain.odin) may only hand off.
+	if rec.draining_until_unix_ms != 0 {
+		if response, handled := bridge_run_drain_handle(request_id, method, params, rec); handled do return response
+	}
 	if strings.has_prefix(method, "wrapper.") do return bridge_local_handle_wrapper_method(request_id, method, params, rec)
 	if strings.has_prefix(method, "agent.") {
 		if method != "agent.recall" && method != "agent.search" do return bridge_local_handle_agent_method(request_id, method, params, rec)

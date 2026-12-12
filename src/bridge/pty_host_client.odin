@@ -67,6 +67,8 @@ PTY_HOST_T_STARTUP_LAUNCH_REPLY :: 0xB2
 // its own. An older daemon drops the connection on this tag.
 PTY_HOST_T_SET_DEADLINE :: 0x3C
 PTY_HOST_T_DEADLINE_SET :: 0xB4
+PTY_HOST_T_DRAIN :: 0x3D
+PTY_HOST_T_DRAINED :: 0xB5
 
 PTY_HOST_T_CAPABILITIES :: 0x40
 PTY_HOST_T_SPAWN_PIPE :: 0x41
@@ -192,6 +194,7 @@ Pty_Host_Reply_Kind :: enum {
 	Startup_Launch,
 	Fault_Detected,
 	Deadline_Set,
+	Drained,
 	Capabilities, Pipe_List, Pipe_Ready, Pipe_Output, Pipe_Input_Done, Pipe_Gap,
 }
 
@@ -216,7 +219,8 @@ Pty_Host_Reply :: struct {
 	reason_code:      string, // StartupBlocked reason_code
 	hash:             u64, // ScreenChanged content hash
 	ts_unix_ms:       u64, // HostHeartbeat timestamp
-	deadline_unix_ms: u64, // DeadlineSet: absolute kill time, 0 = cleared
+	deadline_unix_ms: u64, // DeadlineSet / Drained: absolute kill time, 0 = cleared
+	alias:            string, // Drained: the name the moved child now lives under
 	data:             []byte, // Output bytes
 	screen:           Pty_Host_Screen,
 	agents:           []Pty_Host_Agent_Info,
@@ -429,6 +433,19 @@ pty_host_encode_set_deadline :: proc(instance: string, pid: i32, seconds: u64) -
 	return pty_host_frame(p[:])
 }
 
+// Drain moves the live child pid of instance to alias and arms its kill
+// deadline in one step (make-before-break handoff).
+pty_host_encode_drain :: proc(instance: string, pid: i32, alias: string, seconds: u64) -> []byte {
+	p := make([dynamic]byte)
+	defer delete(p)
+	append(&p, PTY_HOST_T_DRAIN)
+	pty_host_put_str(&p, instance)
+	pty_host_put_i32(&p, pid)
+	pty_host_put_str(&p, alias)
+	pty_host_put_u64(&p, seconds)
+	return pty_host_frame(p[:])
+}
+
 pty_host_encode_resize :: proc(instance: string, rows, cols: u16) -> []byte {
 	p := make([dynamic]byte)
 	defer delete(p)
@@ -463,6 +480,13 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 		pid, pok := pty_host_get_i32(rest, &off); if !pok { delete(inst); return {}, false }
 		deadline, dok := pty_host_get_u64(rest, &off); if !dok { delete(inst); return {}, false }
 		r.instance = inst; r.pid = pid; r.deadline_unix_ms = deadline
+	case PTY_HOST_T_DRAINED:
+		r.kind = .Drained
+		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
+		alias, aok := pty_host_get_str(rest, &off); if !aok { delete(inst); return {}, false }
+		pid, pok := pty_host_get_i32(rest, &off); if !pok { delete(inst); delete(alias); return {}, false }
+		deadline, dok := pty_host_get_u64(rest, &off); if !dok { delete(inst); delete(alias); return {}, false }
+		r.instance = inst; r.alias = alias; r.pid = pid; r.deadline_unix_ms = deadline
 	case PTY_HOST_T_SPAWNED:
 		r.kind = .Spawned
 		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
@@ -672,6 +696,7 @@ pty_host_reply_delete :: proc(r: Pty_Host_Reply) {
 	delete(r.startup_key)
 	if r.instance != "" do delete(r.instance)
 	if r.message != "" do delete(r.message)
+	if r.alias != "" do delete(r.alias)
 	if r.reason_code != "" do delete(r.reason_code)
 	if r.fault.reason_code != "" do delete(r.fault.reason_code)
 	if r.data != nil do delete(r.data)
