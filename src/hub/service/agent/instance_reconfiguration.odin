@@ -418,6 +418,11 @@ reconfiguration_notify :: proc(service: ^Agent_Service, op: domain.Instance_Reco
 	service.resource_events.on_reconfiguration_changed(service.resource_events.ctx, op, change, config_committed)
 }
 reconfiguration_start_stop :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) -> (domain.Instance_Reconfiguration, bool, domain.Domain_Error) {
+	// Make-before-break: a live PTY source on a Bridge that can drain it is
+	// not stopped first. The destination launches at once, the Bridge moves
+	// the source aside, and the source writes its handoff note for at most
+	// two minutes (run_drain.odin). New messages go to the destination.
+	if reconfiguration_handoff_eligible(service, op) do return reconfiguration_fence_source_and_launch(service, op, handoff = true)
 	stopping, accepted, err := reconfiguration_advance(service, op, .Stopping, false, false)
 	if !accepted do return {}, false, err
 	return reconfiguration_send_stop(service, stopping)
@@ -445,15 +450,34 @@ reconfiguration_send_stop :: proc(service: ^Agent_Service, stopping: domain.Inst
 // destination commit changes canonical ownership. The source Bridge's next
 // inventory heartbeat then receives the instance as superseded and terminates
 // any stale local runtime.
-reconfiguration_fence_source_and_launch :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) -> (domain.Instance_Reconfiguration, bool, domain.Domain_Error) {
+//
+// With handoff, the source is still running on the destination's Bridge; the
+// launch moves it aside instead (make-before-break, run_drain.odin). Its
+// ownership is fenced the same way: the instance row names the destination.
+reconfiguration_fence_source_and_launch :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration, handoff := false) -> (domain.Instance_Reconfiguration, bool, domain.Domain_Error) {
 	fenced, fenced_ok, fence_err := reconfiguration_advance(service, op, .Source_Stopped, true, false)
 	if !fenced_ok do return {}, false, fence_err
 	defer domain.instance_reconfiguration_destroy(&fenced)
-	reconfiguration_launch_destination(service, fenced)
+	reconfiguration_launch_destination(service, fenced, handoff)
 	return iface.instance_reconfiguration_get(service.agents, op.owner_user_id, op.agent_instance_id, op.idempotency_key)
 }
 
-reconfiguration_launch_destination :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) {
+// reconfiguration_handoff_eligible: the source can keep running beside the
+// destination for its handoff note. Same Bridge, live and draining-capable,
+// a PTY source that is running now, and no recovery or force involved.
+reconfiguration_handoff_eligible :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) -> bool {
+	if op.source.bridge_id == "" || op.source.bridge_id != op.destination.bridge_id do return false
+	if !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, op.source.bridge_id) do return false
+	if !bridge_supports_run_drain(service, op.source.bridge_id) do return false
+	inst, found, _ := iface.agent_get_instance(service.agents, op.agent_instance_id)
+	if !found do return false
+	defer domain.agent_instance_destroy(&inst)
+	if inst.launch_epoch != op.source_launch_epoch || inst.run_count != op.source_run_count || inst.stopped_by != "" do return false
+	if contracts.runtime_transport_capabilities(inst.runtime_transport).explicit_launch_epoch do return false
+	return agent_liveness(service, inst, cache_only = true).state == .Alive
+}
+
+reconfiguration_launch_destination :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration, handoff := false) {
 	if valid, validity_err := reconfiguration_validate_live_destination(service, op); !valid {
 		failed, _, _ := reconfiguration_advance(service, op, .Recovery_Required, true, false, "destination_invalid", validity_err.message)
 		domain.instance_reconfiguration_destroy(&failed)
@@ -482,7 +506,7 @@ reconfiguration_launch_destination :: proc(service: ^Agent_Service, op: domain.I
 		return
 	}
 	defer domain.instance_reconfiguration_destroy(&launching)
-	if sent, _ := send_reconfiguration_launch(service, launching); !sent {
+	if sent, _ := send_reconfiguration_launch(service, launching, handoff); !sent {
 		fresh,found,_:=iface.instance_reconfiguration_get(service.agents,op.owner_user_id,op.agent_instance_id,op.idempotency_key)
 		if found {
 			failed, _, _ := reconfiguration_advance(service, fresh, .Recovery_Required, true, true, "launch_unconfirmed", "Source is stopped; destination launch could not be confirmed.")
@@ -838,7 +862,7 @@ reconfiguration_commit_acceptance :: proc(u:^iface.Unit_Of_Work, active:^bool)->
 
 // The commit trigger owns the generation increment. Read its committed row,
 // freeze one complete frame durably, then use the existing command transport.
-send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration) -> (bool, domain.Domain_Error) {
+send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance_Reconfiguration, handoff := false) -> (bool, domain.Domain_Error) {
 	inst, found, err := iface.agent_get_instance(service.agents,op.agent_instance_id)
 	if !found do return false,err
 	defer domain.agent_instance_destroy(&inst)
@@ -856,7 +880,9 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 		ptr: ^Start_Lease
 		if has_lease do ptr=&lease
 		// The destination continues the source run's work (launch_resume.odin).
-		resume:=launch_resume_for(.Reconfiguration,op.source_run_count,op.source.provider,op.source.model)
+		// With handoff the source is still running and writes its note; else it
+		// was stopped or fenced and the destination starts from the chat alone.
+		resume:=launch_drain_decide(service,launch_resume_for(.Reconfiguration,op.source_run_count,op.source.provider,op.source.model),op.agent_instance_id,op.source_launch_epoch,op.source.bridge_id,op.destination.bridge_id,handoff,false,hub_run_drain_now_ms())
 		frame=start_launch_json(service,{instance=inst,command_id=op.launch_command_id,resume=resume},ptr)
 		defer delete(frame)
 		next:=op;next.launch_json=frame;next.revision+=1

@@ -16,7 +16,7 @@ package main
 //      the new run gets a clean run dir under the normal name;
 //   3. its local credentials are retired as on any relaunch, except that its
 //      agent record and process-tree anchor stay usable until the deadline for
-//      the drain allowlist only (bridge_run_drain_method_allowed);
+//      its handoff note only (bridge_run_drain_method_allowed);
 //   4. it is asked, in its own terminal, to send its handoff note to itself.
 //      The bridge saves that send as the previous_context note (with the old
 //      run's Hub credential, which the Hub accepts for the note only during the
@@ -118,6 +118,15 @@ bridge_run_drain_request_text :: proc(instance_id, reason: string, allocator := 
 	)
 }
 
+// Set once the pty-host daemon answers a Drain as unsupported (a daemon from
+// before this feature, until it is restarted with the new build). Context
+// rollover then asks the old run for its note before restarting, as before.
+bridge_pty_host_drain_unsupported: bool
+
+bridge_pty_host_drain_available :: proc() -> bool {
+	return !sync.atomic_load(&bridge_pty_host_drain_unsupported)
+}
+
 // bridge_run_retire_old frees instance_id for a new spawn: it moves the live
 // child aside when the launch continues its run (bridge_launch_resume_drain_wanted),
 // and otherwise closes it as before. Returns whether the name is free.
@@ -149,6 +158,7 @@ bridge_run_drain_aside :: proc(socket, instance_id: string, pid: i32, run_count:
 
 	alias := bridge_run_drain_alias(instance_id, run_count, context.temp_allocator)
 	deadline, result := drain(socket, instance_id, pid, alias, BRIDGE_DRAIN_SECONDS)
+	if result == .Unsupported do sync.atomic_store(&bridge_pty_host_drain_unsupported, true)
 	if result != .Set {
 		fmt.println("bridge drain: could not move the old run aside; closing it", instance_id, result)
 		return .Not_Moved
@@ -185,24 +195,19 @@ bridge_run_drain_aside :: proc(socket, instance_id: string, pid: i32, run_count:
 
 // ---- the draining run's own calls ------------------------------------------
 
-// bridge_run_drain_method_allowed: what a draining run may still call. Its
-// handoff note is a self-addressed chat send (bridge_run_drain_intercept);
-// reads help it write the note. Everything else belongs to the new run.
+// bridge_run_drain_method_allowed: what a draining run may still call: only
+// its handoff note, a self-addressed chat send. It reads nothing either: a
+// chat read would mark messages read that now belong to the new run, and the
+// Hub accepts the old run's token for the note write alone.
 bridge_run_drain_method_allowed :: proc(method: string) -> bool {
-	switch method {
-	case "agent.chat.send", "agent.chat.read", "agent.context.get":
-		return true
-	}
-	return false
+	return method == "agent.chat.send"
 }
 
-// bridge_run_drain_handle answers a call from a draining run. handled=false
-// means relay it as usual (an allowed read).
+// bridge_run_drain_handle answers every call from a draining run.
 bridge_run_drain_handle :: proc(request_id, method, params: string, rec: Bridge_Local_Agent_Token_Record) -> (response: string, handled: bool) {
 	if !bridge_run_drain_method_allowed(method) {
-		return bridge_local_response_error(request_id, "run_replaced", "a newer run of this agent has taken over; this run may only send its handoff note to itself and read chat"), true
+		return bridge_local_response_error(request_id, "run_replaced", "a newer run of this agent has taken over; this run may only send its handoff note to itself"), true
 	}
-	if method != "agent.chat.send" do return "", false
 	to := strings.trim_space(bridge_local_extract_json_string(params, "to", "", context.temp_allocator))
 	if to != rec.agent_instance_id {
 		return bridge_local_response_error(request_id, "run_replaced", "a newer run of this agent has taken over; send your handoff note to your own instance only"), true

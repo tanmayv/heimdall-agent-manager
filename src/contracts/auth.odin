@@ -34,6 +34,10 @@ Auth_Context :: struct {
 	// connection (kind Internal_User): the grant id, recorded as the acting
 	// principal of app runs (REQ-MCPAPP-6). Never from a header or token claim.
 	mcp_grant_id: string,
+	// Set only by the Hub's bridge-instance auth when the call carries the
+	// launch token of the instance's previous run while that run drains for its
+	// handoff note (make-before-break): that run's run_count. 0 otherwise.
+	draining_run_count: int,
 }
 
 // is_user_auth reports whether the principal is a human user (as opposed to a
