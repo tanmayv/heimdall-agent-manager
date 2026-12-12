@@ -855,7 +855,9 @@ send_reconfiguration_launch :: proc(service: ^Agent_Service, op: domain.Instance
 		defer {delete(lease.task_id);delete(lease.role);delete(lease.lease_id);delete(lease.pack_json);delete(lease.permission_mode)}
 		ptr: ^Start_Lease
 		if has_lease do ptr=&lease
-		frame=start_launch_json(service,{instance=inst,command_id=op.launch_command_id},ptr)
+		// The destination continues the source run's work (launch_resume.odin).
+		resume:=launch_resume_for(.Reconfiguration,op.source_run_count,op.source.provider,op.source.model)
+		frame=start_launch_json(service,{instance=inst,command_id=op.launch_command_id,resume=resume},ptr)
 		defer delete(frame)
 		next:=op;next.launch_json=frame;next.revision+=1
 		stored, saved, se:=iface.instance_reconfiguration_advance(service.agents,next,op.revision)

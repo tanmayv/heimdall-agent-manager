@@ -46,6 +46,8 @@ Start_Ticket :: struct {
 	command_id: string,
 	reservation: int,
 	reserved, kept_live, reused: bool,
+	// resume: set when this launch continues an earlier run (launch_resume.odin).
+	resume: Launch_Resume,
 	allocator: mem.Allocator,
 }
 
@@ -56,6 +58,7 @@ start_ticket_destroy :: proc(t: ^Start_Ticket) {
 	if t.allocator.procedure != nil do context.allocator = t.allocator
 	domain.agent_instance_destroy(&t.instance)
 	delete(t.command_id)
+	launch_resume_destroy(&t.resume)
 	t^ = {}
 }
 
@@ -94,6 +97,7 @@ start_begin :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, insta
 	t.allocator = allocator
 	t.instance = domain.agent_instance_clone(scratch.instance)
 	t.command_id = strings.clone(scratch.command_id)
+	t.resume = launch_resume_clone(scratch.resume)
 	return t, {}
 }
 
@@ -223,6 +227,7 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if grouped do launch_group_selected(service, saved, group_launch, req.reason)
 	lifecycle_log_start(service, saved, req.reason)
 	t = start_ticket_for_row(service, saved, req.ref, false, false)
+	t.resume = launch_resume_clone(launch_resume_for(req.reason, inst.run_count, inst.provider, inst.model))
 	t.reservation = generation
 	t.reserved = true
 	return t, {}
@@ -267,7 +272,7 @@ start_launch_json :: proc(service: ^Agent_Service, t: Start_Ticket, lease: ^Star
 	defer virtual.arena_destroy(&arena)
 	context.allocator = virtual.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
-	text := launch_command_json_full(service, t.command_id, t.instance, lease)
+	text := launch_command_json_full(service, t.command_id, t.instance, lease, t.resume)
 	return strings.clone(text, allocator)
 }
 

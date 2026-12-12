@@ -1098,6 +1098,29 @@ bridge_pty_host_reap_superseded :: proc(socket, instance: string) {
 	}
 }
 
+Pty_Host_Deadline_Result :: enum { Set, Refused, Unsupported }
+
+// PTY_HOST_SET_DEADLINE_TIMEOUT_MS bounds the one request; the deadline itself
+// then lives in the daemon and needs nothing more from the bridge.
+PTY_HOST_SET_DEADLINE_TIMEOUT_MS :: 2_000
+
+// bridge_pty_host_set_deadline arms the daemon's kill deadline for the live
+// child pid of instance (seconds == 0 clears it). The daemon ends the child
+// through its close path (SIGTERM, grace, SIGKILL) even if this bridge loses the
+// hub or restarts. Refused: no such live child (pid fence). Unsupported: no
+// reply, which is what an older daemon gives (it drops the connection on the
+// unknown tag); the caller then keeps its own timer.
+bridge_pty_host_set_deadline :: proc(socket, instance: string, pid: i32, seconds: u64) -> (deadline_unix_ms: u64, result: Pty_Host_Deadline_Result) {
+	if strings.trim_space(instance) == "" || pid <= 0 do return 0, .Refused
+	frame := pty_host_encode_set_deadline(instance, pid, seconds)
+	defer delete(frame)
+	reply, received := pty_host_request_deadline(socket, frame, PTY_HOST_SET_DEADLINE_TIMEOUT_MS)
+	if !received do return 0, .Unsupported
+	defer pty_host_reply_delete(reply)
+	if reply.kind != .Deadline_Set || reply.instance != instance || reply.pid != pid do return 0, .Refused
+	return reply.deadline_unix_ms, .Set
+}
+
 // Query actual successful spawn identity. A missing/mismatched/dead child returns
 // pid=0; transport/protocol failures stay retryable and must not trigger replacement.
 bridge_pty_host_startup_launch :: proc(socket, instance, launch_key: string) -> (pid: i32, ok: bool) {

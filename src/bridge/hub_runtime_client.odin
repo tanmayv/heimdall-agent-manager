@@ -2907,6 +2907,8 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if run_count > 0 && run_count <= bridge_agent_revoked_through(instance_id) {
 		return false, "this run was force stopped on the bridge; use force restart to open a newer run", bridge_error(.agent_launch_failed, .denied)
 	}
+	// The starter prompt of a launch that continues an earlier run (launch_resume.odin).
+	bridge_launch_resume_note(instance_id, command_json)
 	instance_token := extract_json_string(command_json, "instance_token", "")
 	defer delete(instance_token)
 	requested_transport := extract_json_string(command_json, "effective_transport", "pty")

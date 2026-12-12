@@ -28,6 +28,7 @@
 //! | 0x37 | Shutdown| stop all agents and terminate the daemon process           |
 //! | 0x38 | WatchEvents | subscribe to host-level events (heartbeat + lifecycle) |
 //! | 0x39 | Signal  | POSIX signal to a shell's process group                    |
+//! | 0x3C | SetDeadline | kill a running child (pid-fenced) after N seconds      |
 //!
 //! ## daemon -> client ([`CtlReply`])
 //!
@@ -48,6 +49,7 @@
 //! | 0xAF | StreamClosed| stream closed (child exited or teardown)             |
 //! | 0xB0 | AlreadyExited| Signal target had already exited (instance + code)  |
 //! | 0xB3 | FaultDetected| classified provider fault (runtime screen or exit)   |
+//! | 0xB4 | DeadlineSet | ack SetDeadline with the absolute deadline (0 = none) |
 //! | 0x3B | StartupLaunch | query actual live child by immutable spawn key   |
 //! | 0xB2 | StartupLaunch | reply with matching live pid, or 0 if absent     |
 //! | 0x3A | StartupInput | launch-fenced, idempotent startup instruction       |
@@ -338,6 +340,13 @@ pub enum CtlMsg {
     StartupLaunch { instance: String, launch_key: String },
     Key { instance: String, key: NamedKey },
     Resize { instance: String, rows: u16, cols: u16 },
+    /// Kill the running child `pid` of `instance` once `seconds` pass, through
+    /// the same SIGTERM -> grace -> SIGKILL path as a spawn timeout. It needs
+    /// no further message, so it fires even if the caller disconnects or
+    /// restarts. `seconds == 0` clears the deadline. A later request replaces
+    /// an earlier one. Pid-fenced: a restarted or replaced child is untouched.
+    /// An older daemon drops the connection on this unknown tag.
+    SetDeadline { instance: String, pid: i32, seconds: u64 },
     Capture { instance: String },
     Detach { instance: String },
     Ping,
@@ -367,6 +376,9 @@ pub enum CtlReply {
     /// pid=0 means no live child was spawned with the requested key.
     StartupLaunch { instance: String, pid: i32, launch_key: String },
     Spawned { instance: String, pid: i32 },
+    /// Ack for [`CtlMsg::SetDeadline`]: unix ms at which the child is killed,
+    /// or 0 when the deadline was cleared.
+    DeadlineSet { instance: String, pid: i32, deadline_unix_ms: u64 },
     Closed { instance: String },
     Restarted { instance: String, pid: i32 },
     AgentList(Vec<AgentInfo>),
@@ -447,6 +459,7 @@ const T_WATCH_EVENTS: u8 = 0x38;
 const T_SIGNAL: u8 = 0x39;
 const T_STARTUP_INPUT: u8 = 0x3A;
 const T_STARTUP_LAUNCH: u8 = 0x3B;
+const T_SET_DEADLINE: u8 = 0x3C;
 const T_STARTUP_LAUNCH_REPLY: u8 = 0xB2;
 
 const T_SPAWNED: u8 = 0xA0;
@@ -468,6 +481,7 @@ pub const T_STREAM_CLOSED: u8 = 0xAF;
 pub const T_ALREADY_EXITED: u8 = 0xB0;
 const T_STARTUP_INPUT_DONE: u8 = 0xB1;
 const T_FAULT_DETECTED: u8 = 0xB3;
+const T_DEADLINE_SET: u8 = 0xB4;
 
 fn put_bytes(p: &mut Vec<u8>, data: &[u8]) {
     p.extend_from_slice(&(data.len() as u32).to_be_bytes()); p.extend_from_slice(data);
@@ -661,6 +675,7 @@ impl CtlMsg {
             CtlMsg::StartupLaunch { instance, .. } => Some(instance),
             CtlMsg::Key { instance, .. } => Some(instance),
             CtlMsg::Resize { instance, .. } => Some(instance),
+            CtlMsg::SetDeadline { instance, .. } => Some(instance),
             CtlMsg::Capture { instance } => Some(instance),
             CtlMsg::Detach { instance } => Some(instance),
             CtlMsg::Signal(req) => Some(&req.shell_id),
@@ -755,6 +770,12 @@ impl CtlMsg {
                 put_str(&mut p, instance);
                 put_u16(&mut p, *rows);
                 put_u16(&mut p, *cols);
+            }
+            CtlMsg::SetDeadline { instance, pid, seconds } => {
+                p.push(T_SET_DEADLINE);
+                put_str(&mut p, instance);
+                put_i32(&mut p, *pid);
+                put_u64(&mut p, *seconds);
             }
             CtlMsg::Capture { instance } => {
                 p.push(T_CAPTURE);
@@ -868,6 +889,12 @@ impl CtlMsg {
                 let cols = get_u16(rest, &mut off)?;
                 CtlMsg::Resize { instance, rows, cols }
             }
+            T_SET_DEADLINE => {
+                let instance = get_str(rest, &mut off)?;
+                let pid = get_i32(rest, &mut off)?;
+                let seconds = get_u64(rest, &mut off)?;
+                CtlMsg::SetDeadline { instance, pid, seconds }
+            }
             T_CAPTURE => CtlMsg::Capture {
                 instance: get_str(rest, &mut off)?,
             },
@@ -967,6 +994,12 @@ impl CtlReply {
                 p.push(T_SPAWNED);
                 put_str(&mut p, instance);
                 put_i32(&mut p, *pid);
+            }
+            CtlReply::DeadlineSet { instance, pid, deadline_unix_ms } => {
+                p.push(T_DEADLINE_SET);
+                put_str(&mut p, instance);
+                put_i32(&mut p, *pid);
+                put_u64(&mut p, *deadline_unix_ms);
             }
             CtlReply::Closed { instance } => {
                 p.push(T_CLOSED);
@@ -1101,6 +1134,11 @@ impl CtlReply {
                     instance,
                     pid: get_i32(rest, &mut off)?,
                 }
+            }
+            T_DEADLINE_SET => {
+                let instance = get_str(rest, &mut off)?;
+                let pid = get_i32(rest, &mut off)?;
+                CtlReply::DeadlineSet { instance, pid, deadline_unix_ms: get_u64(rest, &mut off)? }
             }
             T_CLOSED => CtlReply::Closed {
                 instance: get_str(rest, &mut off)?,
@@ -1529,12 +1567,15 @@ mod tests {
             rows: 50,
             cols: 200,
         });
+        round_msg(CtlMsg::SetDeadline { instance: "a".into(), pid: 4242, seconds: 120 });
+        round_msg(CtlMsg::SetDeadline { instance: "a".into(), pid: 7, seconds: 0 });
         round_msg(CtlMsg::Capture { instance: "a".into() });
         round_msg(CtlMsg::Detach { instance: "a".into() });
     }
 
     #[test]
     fn replies_roundtrip() {
+        round_reply(CtlReply::DeadlineSet { instance: "a".into(), pid: 4242, deadline_unix_ms: 1_800_000_000_123 });
         round_reply(CtlReply::Spawned {
             instance: "a".into(),
             pid: 4242,

@@ -15,7 +15,9 @@ Once you are initialized and ready to work, run `./bin/ham-ctl start-success` (i
 ./bin/ham-ctl chat read                                              # unread messages
 ./bin/ham-ctl chat read --transcript [--limit N] [--since <timestamp>]   # history
 ./bin/ham-ctl chat read --include-read [--limit N]                   # include already-read
+./bin/ham-ctl chat catchup [--budget-tokens N]                       # after a restart or switch
 ```
+`chat catchup` is for a run that continues an earlier one (your starter prompt says so): it returns the previous run's handoff note (`previous_context`) if one was saved, the most recent messages newest first within the budget (default 16000 tokens), and your current task. It marks nothing read. The previous run may still send its note as a message after you start; read it when it arrives.
 
 ## 3. Send
 ```bash

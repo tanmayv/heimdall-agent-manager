@@ -94,10 +94,11 @@ start_test_expected :: proc(t: ^testing.T, h: ^Start_Test, i: int) -> string {
 	return out
 }
 
-// Captured by running origin/main 99879b7b, before production edits.
+// Captured by running origin/main 99879b7b, before production edits. The
+// restart (index 1) has since gained its resume block (launch_resume.odin).
 START_ORIGIN_COMMANDS := [3]string {
 	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap"}}`,
-	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap"}}`,
+	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst","command_id":"cmd_launch_fixed_inst","payload":{"agent_instance_id":"inst","agent_id":"agt","agent_name":"Worker","display_name":"","role":"worker","coordinator_agent_instance_id":"","chain_title":"","project_id":"","project_path":"","chain_id":"","conversation_id":"chat","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":4,"permission_mode":"yolo","instance_token":"hit_inst","bootstrap_url":"/api/v1/bridge/agent-instances/inst/bootstrap","resume":{"reason":"user_restart","previous_run_count":3,"previous_provider":"codex","previous_model":"gpt-6.1-sol"}}}`,
 	`{"type":"launch_agent","protocol_version":1,"message_id":"msg_cmd_launch_fixed_inst_fixed","command_id":"cmd_launch_fixed_inst_fixed","payload":{"agent_instance_id":"inst_fixed","agent_id":"agt","agent_name":"Worker","display_name":"Worker #1","role":"coordinator","coordinator_agent_instance_id":"inst_fixed","chain_title":"Worker #1","project_id":"","project_path":"","chain_id":"chain_fixed","conversation_id":"chat_fixed","provider":"codex","provider_profile":"codex","effective_transport":"pty","catalog_etag":"sha256:7b106ddce0851ff5c63fcd79fc2399fc50c6451f92bf06d6cb903429b1945ace","model":"gpt-6.1-sol","launch_epoch":"","run_count":1,"permission_mode":"yolo","instance_token":"hit_inst_fixed","bootstrap_url":"/api/v1/bridge/agent-instances/inst_fixed/bootstrap"}}`,
 }
 
@@ -535,6 +536,31 @@ start_owned_scenario :: proc(t:^testing.T,h:^Start_Test) {
 	testing.expect_value(t,len(track.allocation_map),0)
 
 }
+
+// A restart tells the new run what it continues from; the ticket owns that block.
+start_resume_scenario :: proc(t:^testing.T,h:^Start_Test) {
+	track:mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track,runtime.heap_allocator());defer mem.tracking_allocator_destroy(&track)
+	allocator:=mem.tracking_allocator(&track)
+	before:=start_test_row(t,h)
+	{
+		context.allocator=allocator
+		ticket,err:=start_begin(&h.service,start_test_auth(),"inst",{if_live=.Relaunch,reason=.User_Restart,ref="resume"},allocator)
+		testing.expect_value(t,err.code,domain.Error_Code.None)
+		testing.expect_value(t,ticket.resume.reason,Start_Reason.User_Restart)
+		testing.expect_value(t,ticket.resume.previous_run_count,before.run_count)
+		testing.expect_value(t,ticket.instance.run_count,before.run_count+1)
+		launch:=start_launch_json(&h.service,ticket,allocator=allocator)
+		testing.expect(t,strings.contains(launch,fmt.tprintf(`"resume":{{"reason":"user_restart","previous_run_count":%d`,before.run_count)),launch)
+		delete(launch,allocator)
+		start_cancel(&h.service,&ticket)
+		start_ticket_destroy(&ticket)
+	}
+	testing.expect_value(t,len(track.allocation_map),0)
+}
+
+@(test)
+test_start_begin_restart_carries_resume :: proc(t:^testing.T) {start_test_run(t,start_resume_scenario)}
 
 @(test)
 test_start_begin_race_with_manual_start :: proc(t:^testing.T) {start_test_run(t,start_thread_race_scenario)}
