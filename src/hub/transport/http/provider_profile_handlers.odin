@@ -84,7 +84,7 @@ bridge_provider_profiles_handler :: proc(ctx: rawptr, req: Request) -> Response 
 			}
 		}
 	}
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
 	request_id := fmt.tprintf("ppr_%d", time.to_unix_nanoseconds(time.now()))
 	// The bridge compares route binding to the authenticated inner envelope,
 	// preventing a sealed remove from bypassing the in-use check via /get or PUT.

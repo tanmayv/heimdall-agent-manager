@@ -104,7 +104,7 @@ delivery_bridge_live :: proc(h: ^Delivery_Records_Handlers, auth: contracts.Auth
 	bridge, ok, err := bridge_service.get_bridge(h.bridges, auth, bridge_id)
 	if !ok do return err
 	if bridge.status == .Revoked do return domain.domain_error(.Bridge_Revoked, "the task's machine is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge_id) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return domain.domain_error(.Bridge_Offline, fmt.tprintf("the task's machine (%s) is not connected", bridge.label if bridge.label != "" else bridge_id))
 	}
 	return {}
@@ -119,7 +119,7 @@ delivery_pick_bridge :: proc(h: ^Delivery_Records_Handlers, auth: contracts.Auth
 		list, err := bridge_service.list_bridges(h.bridges, auth)
 		if err.code != .None do return "", err
 		for b in list {
-			if b.status == .Online && project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, b.bridge_id) do return b.bridge_id, {}
+			if project_service.bridge_is_connected(h.bridge_runtime_registry, b) do return b.bridge_id, {}
 		}
 		return "", domain.domain_error(.Bridge_Offline, "none of your machines is connected")
 	}

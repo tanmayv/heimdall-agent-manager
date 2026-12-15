@@ -1255,15 +1255,21 @@ bridge_online :: proc(svc: ^Service, bridge_id: string) -> bool {
 	if bridge_id == "" do return false
 	bridge, ok, _ := iface.bridge_get_bridge(svc.bridges, bridge_id)
 	if !ok do return false
+	defer domain.bridge_destroy(&bridge)
 	return bridge.status == .Online
 }
 
 // bridge_connected also needs a live connection: the stored status survives a
-// Hub restart, so until the bridge reconnects it still reads online.
+// Hub restart, so until the bridge reconnects it still reads online. Answered by
+// project.bridge_is_connected (REQ-CONN-1). Engines built without runtime wiring
+// (unit fixtures) fall back to the stored status alone.
 bridge_connected :: proc(svc: ^Service, bridge_id: string) -> bool {
-	if !bridge_online(svc, bridge_id) do return false
-	if svc.agent_service == nil || svc.agent_service.bridge_runtime_registry == nil do return true
-	return project.bridge_runtime_registry_has_live(svc.agent_service.bridge_runtime_registry, bridge_id)
+	if bridge_id == "" do return false
+	if svc.agent_service == nil || svc.agent_service.bridge_runtime_registry == nil do return bridge_online(svc, bridge_id)
+	bridge, ok, _ := iface.bridge_get_bridge(svc.bridges, bridge_id)
+	if !ok do return false
+	defer domain.bridge_destroy(&bridge)
+	return project.bridge_is_connected(svc.agent_service.bridge_runtime_registry, bridge)
 }
 
 // PER_LEASE_WORKTREES_ENABLED: several work leases may run in one git

@@ -311,7 +311,7 @@ bridge_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, bridge_id, command_ty
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	command_id := fmt.tprintf("cmd_fs_%d", time.to_unix_nanoseconds(time.now()))
 	sealed_op := request_sealed_op(req)
 	if !contracts.sealed_op_relayable(sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
@@ -449,7 +449,7 @@ bridge_unseal_handler :: proc(ctx: rawptr, req: Request) -> Response {
 			}
 		}
 		target_key = enroll_key
-	} else if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+	} else if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return respond_error(domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id)), req.request_id)
 	}
 
@@ -594,7 +594,7 @@ task_chain_search_relay_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return respond_error(bridge_err, req.request_id)
 	defer domain.bridge_destroy(&bridge)
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return respond_error(domain.domain_error(.Bridge_Offline, "target bridge is offline"), req.request_id)
 	}
 	command_id := fmt.aprintf("cmd_search_%d", time.to_unix_nanoseconds(time.now())); defer delete(command_id)
@@ -646,7 +646,7 @@ task_chain_search_relay_cancel_handler :: proc(ctx: rawptr, req: Request) -> Res
 	if !bridge_ok do return respond_error(bridge_err, req.request_id)
 	defer domain.bridge_destroy(&bridge)
 	sent := false
-	if bridge.status == .Online && project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+	if project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		command_id := fmt.aprintf("cmd_search_cancel_%d", time.to_unix_nanoseconds(time.now())); defer delete(command_id)
 		body := task_chain_search_cancel_command_json(bridge.bridge_id, auth_ctx.user_id, request_id); defer delete(body)
 		sent, _ = bridge_runtime_service.send_runtime_command(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = body})
@@ -871,7 +871,7 @@ project_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Fs_Comm
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	command_id := fmt.tprintf("cmd_pfs_%d", time.to_unix_nanoseconds(time.now()))
 	cmd := cmd
 	cmd.sealed_op = request_sealed_op(req)
@@ -1068,7 +1068,7 @@ directory_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Fs_Co
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	}
 
@@ -1253,7 +1253,7 @@ project_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_Co
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, target.bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	// Resolve the effective repo root, honoring an optional ?worktree_path override
 	// validated against the bridge's vcs_workspaces whitelist (path-traversal guard).
 	root_path, root_ok, root_err := project_vcs_effective_root(h, req, bridge.bridge_id, target.root_path)
@@ -1591,7 +1591,7 @@ directory_vcs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Project_Vcs_
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
 
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	}
 
@@ -1770,7 +1770,7 @@ instance_fs_relay :: proc(h: ^Bridge_Handlers, req: Request, cmd: Instance_Fs_Co
 	bridge, bridge_ok, bridge_err := bridge_service.get_bridge(h.bridges, auth_ctx, inst.bridge_id)
 	if !bridge_ok do return "", false, bridge_err
 	if bridge.status == .Revoked do return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return "", false, domain.domain_error(.Bridge_Offline, fmt.tprintf("Bridge %s is not connected", bridge.bridge_id))
 	command_id := fmt.tprintf("cmd_ifs_%d", time.to_unix_nanoseconds(time.now()))
 	cmd_body := instance_fs_command_json(cmd, command_id, inst.agent_instance_id)
 	reply, reply_ok, reply_err := bridge_runtime_service.send_runtime_command_wait(h.bridge_runtime_registry, project_service.Runtime_Command{bridge_id = bridge.bridge_id, command_id = command_id, body_json = cmd_body}, fs_command_timeout_ms(cmd.command_type))
@@ -2019,30 +2019,81 @@ bridge_ws_upgrade_handler :: proc(ctx: rawptr, req: Request, client: net.TCP_Soc
 // briefly-slow bridge is never falsely reaped.
 BRIDGE_INSTANCE_STALE_MS :: 90_000
 
-// bridge_ws_disconnect clears the durable runtime state of a disconnected
-// bridge's instances (registry offline alone leaves them "running" forever) and
-// fans out resource_changed so the UI updates immediately.
+// bridge_disconnect_persist is the durable half of a live disconnect: it marks the
+// bridge offline and its instances unreachable (registry offline alone leaves them
+// "running" forever) unless the connection was already retired by a newer one.
 bridge_disconnect_persist :: proc(h: ^Bridge_Handlers, connection: ^project_service.Bridge_Runtime_Connection) -> (domain.Bridge, bool, []domain.Agent_Instance, bool) {
 	if connection == nil do return {}, false, nil, false
+	return bridge_offline_persist(h, connection.bridge_id, proc(h: ^Bridge_Handlers, bridge_id: string, ctx: rawptr) -> bool {
+		connection := (^project_service.Bridge_Runtime_Connection)(ctx)
+		project_service.connection_state_lock(connection)
+		retired := sync.atomic_load(&connection.retired)
+		project_service.connection_state_unlock(connection)
+		return !retired
+	}, connection)
+}
+
+// Bridge_Offline_Guard decides, INSIDE the offline unit of work, whether the
+// offline cascade may still run. Runtime admission takes the same outer UoW
+// (bridge_admit_hello), so a guard that reads the registry here cannot interleave
+// with a reconnect's admission.
+Bridge_Offline_Guard :: proc(h: ^Bridge_Handlers, bridge_id: string, ctx: rawptr) -> bool
+
+// bridge_offline_persist is THE offline cascade, shared by a live disconnect and
+// the reaper's stale-online heal (REQ-CONN-4): mark_bridge_offline +
+// mark_bridge_instances_unreachable in one unit of work, then the bots hook.
+// Returns the bridge row, whether its status changed, the instances it cleared
+// (all caller-owned) and whether it committed. Post-commit fan-out is
+// bridge_offline_notify_terminal + bridge_offline_publish.
+bridge_offline_persist :: proc(h: ^Bridge_Handlers, bridge_id: string, guard: Bridge_Offline_Guard, guard_ctx: rawptr) -> (domain.Bridge, bool, []domain.Agent_Instance, bool) {
+	if bridge_id == "" do return {}, false, nil, false
 	uow, opened, _ := bridge_persist_begin(h)
 	if !opened do return {}, false, nil, false
 	defer bridge_persist_rollback(&uow)
-	project_service.connection_state_lock(connection)
-	retired := sync.atomic_load(&connection.retired)
-	project_service.connection_state_unlock(connection)
-	if retired do return {}, false, nil, false
+	if guard != nil && !guard(h, bridge_id, guard_ctx) do return {}, false, nil, false
 	bridge: domain.Bridge
 	changed := false
-	if h.bridges != nil { bridge, changed, _ = bridge_service.mark_bridge_offline(h.bridges, connection.bridge_id) }
+	if h.bridges != nil { bridge, changed, _ = bridge_service.mark_bridge_offline(h.bridges, bridge_id) }
 	cleared: []domain.Agent_Instance
-	if h.agents != nil { cleared = agent_service.mark_bridge_instances_unreachable(h.agents, connection.bridge_id) }
+	if h.agents != nil { cleared = agent_service.mark_bridge_instances_unreachable(h.agents, bridge_id) }
 	if committed, _ := bridge_persist_commit(&uow); !committed {
 		domain.bridge_destroy(&bridge)
 		domain.agent_instances_destroy(cleared)
 		return {}, false, nil, false
 	}
-	if h.bots != nil do bots.bots_on_bridge_disconnect(h.bots, connection.bridge_id)
+	if h.bots != nil do bots.bots_on_bridge_disconnect(h.bots, bridge_id)
 	return bridge, changed, cleared, true
+}
+
+// bridge_offline_notify_terminal delivers the lifecycle facts of an offline
+// cascade, after the state_mutex is released (review B1). The engine treats
+// `unreachable` on an Offline bridge as bridge absence, not death: the lease runs
+// out via its TTL (review B2). Blockers live in memory only; the bridge resends
+// them when it reconnects, so they are cleared only when the cascade was current.
+bridge_offline_notify_terminal :: proc(h: ^Bridge_Handlers, bridge_id: string, cleared: []domain.Agent_Instance, current: bool) {
+	agent_service.notify_instances_terminal(h.agents, cleared)
+	if current {
+		agent_service.clear_bridge_blockers(h.agents, bridge_id)
+		agent_service.tool_live_clear_bridge(h.agents, bridge_id)
+	}
+}
+
+// bridge_offline_publish fans a committed offline cascade out to placement,
+// delivery and the UI (status_changed + one event per cleared instance). Skipped
+// once a replacement connection is live: it publishes its own newer state, and an
+// old summary must not land after it.
+bridge_offline_publish :: proc(h: ^Bridge_Handlers, bridge_id: string, bridge: domain.Bridge, changed: bool, cleared: []domain.Agent_Instance) {
+	if project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) != 0 do return
+	taskv2.on_bridge_placement_changed(h.task_engine)
+	if h.delivery != nil do delivery.on_bridge_offline(h.delivery, bridge_id)
+	if changed {
+		summary := bridge_status_summary_json(domain.bridge_status_string(bridge.status))
+		events.publish_resource_changed(h.event_bus, string(bridge.owner_user_id), "bridge", bridge.bridge_id, "status_changed", summary)
+		delete(summary)
+	}
+	for inst in cleared {
+		publish_instance_changed(h.event_bus, inst, "status_changed")
+	}
 }
 
 bridge_ws_disconnect :: proc(
@@ -2071,15 +2122,7 @@ bridge_ws_disconnect :: proc(
 	bridge, changed, cleared, still_current := bridge_disconnect_persist(h, connection)
 	defer domain.bridge_destroy(&bridge)
 	defer domain.agent_instances_destroy(cleared)
-	// Lifecycle facts after the state_mutex is released (review B1). The engine
-	// treats `unreachable` on an Offline bridge as bridge absence, not death: the
-	// lease runs out via its TTL (review B2).
-	agent_service.notify_instances_terminal(h.agents, cleared)
-	// Blockers live in memory only; the bridge resends them when it reconnects.
-	if still_current {
-		agent_service.clear_bridge_blockers(h.agents, bridge_id)
-		agent_service.tool_live_clear_bridge(h.agents, bridge_id)
-	}
+	bridge_offline_notify_terminal(h, bridge_id, cleared, still_current)
 	duration_ms := i64(-1)
 	if connected_at_ns > 0 do duration_ms = (time.now()._nsec - connected_at_ns) / 1_000_000
 	bridge_ws_log_disconnect(bridge_id, reason, connection_generation, duration_ms, still_current)
@@ -2093,19 +2136,7 @@ bridge_ws_disconnect :: proc(
 	// live: a replaced connection's teardown must not erase its successor's info.
 	bridge_metrics_disconnected(reason, connected_at_ns, project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) == 0, bridge_id)
 	if !still_current do return
-	// A replacement already published its newer generation; do not publish old
-	// status summaries after its connection has started.
-	if project_service.bridge_runtime_registry_generation(h.bridge_runtime_registry, bridge_id) != 0 do return
-	taskv2.on_bridge_placement_changed(h.task_engine)
-	if h.delivery != nil do delivery.on_bridge_offline(h.delivery, bridge_id)
-	if changed {
-		summary := bridge_status_summary_json(domain.bridge_status_string(bridge.status))
-		events.publish_resource_changed(h.event_bus, string(bridge.owner_user_id), "bridge", bridge.bridge_id, "status_changed", summary)
-		delete(summary)
-	}
-	for inst in cleared {
-		publish_instance_changed(h.event_bus, inst, "status_changed")
-	}
+	bridge_offline_publish(h, bridge_id, bridge, changed, cleared)
 }
 
 // Bridge_Chunk_Reassembly buffers the fragments of one in-flight chunk stream on
@@ -3370,9 +3401,8 @@ bridge_uninstall_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if !valid do return respond_error(domain.domain_error(.Validation_Failed, "purge must be a JSON boolean"), req.request_id)
 		purge = value
 	}
-	live := project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge_id)
 	sealed_op := jsonx.extract_string(req.body, "sealed_op", top_level_only = true)
-	cmd_id, sent, err := bridge_service.send_bridge_uninstall(h.bridges, auth_ctx, bridge_id, purge, live, sealed_op = sealed_op)
+	cmd_id, sent, err := bridge_service.send_bridge_uninstall(h.bridges, auth_ctx, bridge_id, purge, h.bridge_runtime_registry, sealed_op = sealed_op)
 	if !sent {
 		outcome := "failed"
 		#partial switch err.code {
@@ -3414,11 +3444,7 @@ bridge_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !bridge_ok do return respond_error(err, req.request_id)
 
 	// Validate bridge state and reject offline or not-live bridges with 422
-	if bridge.status != .Online ||
-	   !project_service.bridge_runtime_registry_has_live(
-			   h.bridge_runtime_registry,
-			   bridge.bridge_id,
-		   ) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return respond_error(
 			domain.domain_error(
 				.Unprocessable_Entity,
@@ -3530,7 +3556,7 @@ write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent
 	strings.write_string(b, "\",\"hub_url\":\""); write_handler_json_string(b, br.hub_url)
 	strings.write_string(b, "\",\"status\":\""); write_handler_json_string(b, domain.bridge_status_string(br.status))
 	strings.write_string(b, "\",\"capabilities\":"); strings.write_string(b, bridge_capabilities_json(br))
-	connected := agents != nil && project_service.bridge_runtime_registry_has_live(agents.bridge_runtime_registry, br.bridge_id)
+	connected := agents != nil && project_service.bridge_is_connected(agents.bridge_runtime_registry, br)
 	strings.write_string(b, ",\"runtime_connected\":"); strings.write_string(b, "true" if connected else "false")
 	strings.write_string(b, ",\"reconfiguration_supported\":"); strings.write_string(b, "true" if agent_service.reconfiguration_bridge_supported(br) else "false")
 	strings.write_string(b, ",\"tool_stream_supported\":"); strings.write_string(b, "true" if agent_service.tool_stream_feature_supported(br) else "false")

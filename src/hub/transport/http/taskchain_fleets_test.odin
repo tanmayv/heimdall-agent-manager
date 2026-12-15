@@ -230,7 +230,8 @@ test_json_int_field :: proc(t: ^testing.T) {
 
 // Exercise the HTTP response against the existing real repository/start fixture.
 fleet_result_send :: proc(ctx: rawptr, command: project_service.Runtime_Command) -> (bool, domain.Domain_Error) {
-	assert(sqlite.tx_mutex_try_lock(), "fleet send must happen after commit")
+	// Thread-local: the process-wide gate may be held by a parallel test.
+	assert(!sqlite.tx_thread_owns_uow(), "fleet send must happen after commit")
 	return coordinator_wake_test_command(ctx, command)
 }
 

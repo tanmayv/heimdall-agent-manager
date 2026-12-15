@@ -388,7 +388,9 @@ Repository_Scope :: struct {
 @(thread_local, private)
 repository_scope: Repository_Scope
 
-@(private)
+// tx_thread_owns_uow reports whether THIS thread holds an open unit of work.
+// Exported for tests that assert "effects run after commit": unlike
+// tx_mutex_try_lock it is not fooled by a parallel test holding the global gate.
 tx_thread_owns_uow :: proc() -> bool {
 	return sync.atomic_load(&tx_depth) > 0 && sync.atomic_load(&tx_owner_thread) == sync.current_thread_id()
 }

@@ -37,7 +37,7 @@ bridge_eligible :: proc(s: ^Service, b: domain.Bridge, req: Requirements) -> (bo
 	}
 	if disabled do return false, REASON_PLAN_DISABLED
 	if b.status != .Online do return false, REASON_OFFLINE
-	if s.registry == nil || !project.bridge_runtime_registry_has_live(s.registry, b.bridge_id) do return false, REASON_NO_LIVE_CONNECTION
+	if !project.bridge_is_connected(s.registry, b) do return false, REASON_NO_LIVE_CONNECTION
 	for feature in req.features do if !bridge_has_feature(b, feature) do return false, REASON_MISSING_FEATURE
 	return true, ""
 }

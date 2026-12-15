@@ -8,6 +8,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import bridge_service "odin_test:hub/service/bridge"
+import project_service "odin_test:hub/service/project"
 
 TELEMETRY_DAY_MS :: i64(86_400_000)
 
@@ -205,14 +206,17 @@ telemetry_uptime_widget_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		if bridge.status == .Revoked do continue
 		series, ready := h.telemetry.uptime(h.telemetry.ctx, auth.user_id, bridge.bridge_id, first)
 		if !ready do return telemetry_widget_unavailable(req)
+		// REQ-CONN-2: "connected now" is the predicate, never the stored status
+		// alone, which can read online for a bridge the Hub lost track of.
+		connected := project_service.bridge_is_connected(h.bridge_runtime_registry, bridge)
 		row := Telemetry_Uptime_Bridge{
 			bridge_id = bridge.bridge_id, label = bridge.label,
-			status = "online" if bridge.status == .Online else "offline",
+			status = "online" if connected else "offline",
 			days = make([]Telemetry_Uptime_Day, days, context.temp_allocator),
 		}
 		known, down, connected_at, incidents := telemetry_uptime_days(series, first, now_ms, row.days)
 		fleet.total += 1
-		if bridge.status == .Online do fleet.connected += 1
+		if connected do fleet.connected += 1
 		fleet_known += known
 		fleet_down += down
 		if known > 0 do row.uptime_pct = 100 * f64(known - down) / f64(known)

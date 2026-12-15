@@ -451,6 +451,21 @@ bridge_runtime_registry_has_live :: proc(r: ^Bridge_Runtime_Registry, id: string
 	bridge_runtime_connection_release(r, c)
 	return true
 }
+// bridge_is_connected is the Hub's ONE answer to "is this bridge connected now?"
+// (REQ-CONN-1). Every reader whose meaning is "connected now" calls it; nothing
+// pairs the two facts inline. Both halves are required:
+//   - stored status .Online (which also excludes .Revoked and .Offline): the
+//     durable record, which survives a Hub restart or a skipped disconnect and so
+//     can read online for a bridge that is long gone;
+//   - a live registry connection: the in-memory truth, which a fresh Hub has
+//     none of until the bridge reconnects.
+// Launch restrictions (plan_disabled_at, enrollment_pending_until, revoked_at on
+// a row still online) are NOT connectivity and are deliberately not consulted:
+// placement/eligibility.odin owns them. A nil registry is never connected.
+bridge_is_connected :: proc(r: ^Bridge_Runtime_Registry, bridge: domain.Bridge) -> bool {
+	if bridge.status != .Online || bridge.bridge_id == "" do return false
+	return bridge_runtime_registry_has_live(r, bridge.bridge_id)
+}
 bridge_runtime_registry_generation :: proc(r: ^Bridge_Runtime_Registry, id: string) -> int {
 	c := bridge_runtime_connection_acquire(r, id)
 	if c == nil do return 0

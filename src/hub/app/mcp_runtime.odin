@@ -71,7 +71,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	if tool=="instances.create" || tool=="instances.reconfigure" {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,a.bridge_id)
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "",mcp.not_found("bridge_id","bridges.list")
-		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_runtime_registry_has_live(g.agents.bridge_runtime_registry,a.bridge_id) do return "","bridge_offline"
+		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge) do return "","bridge_offline"
 		durable:=a.agent_id;if tool=="instances.reconfigure" do durable=i.agent_id
 		// A Provider Group is validated where it is resolved (instance
 		// preparation / reconfiguration select an entry on the bridge).
@@ -86,7 +86,7 @@ mcp_runtime_call :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,tool:string,
 	} else {
 		bridge,found,err:=iface.bridge_get_bridge(&g.repos.bridges,i.bridge_id)
 		if !found || err.code!=.None || string(bridge.owner_user_id)!=view.owner do return "","not_found"
-		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_runtime_registry_has_live(g.agents.bridge_runtime_registry,i.bridge_id) do return "","bridge_offline"
+		if !mcp.catalog_bridge_eligible(bridge) || !project.bridge_is_connected(g.agents.bridge_runtime_registry,bridge) do return "","bridge_offline"
 	}
 	state:=MCP_Runtime_State{args=a,result={operation_id=mcp_runtime_key(view,tool,a.request_id),tool=tool,agent_instance_id=i.agent_instance_id,agent_id=i.agent_id,status="accepted",phase="prepared",created_at=platform.clock_now(&g.clock)},run_count=i.run_count}
 	if tool=="instances.start" do state.run_count+=1
