@@ -17,6 +17,7 @@ test('bridgeLaunchOptions pure option derivation for launch/add-agent dropdowns'
     bridge_id: 'brg_1',
     label: 'Mac Studio',
     status: 'online',
+    runtime_connected: true,
     capabilities: {
       providers: [
         { provider: 'anthropic', models: ['cheap', 'smart'], default_model: 'smart' },
@@ -25,7 +26,7 @@ test('bridgeLaunchOptions pure option derivation for launch/add-agent dropdowns'
     },
   };
   const offlineBridge = { bridge_id: 'brg_off', status: 'offline', capabilities: { providers: [{ provider: 'anthropic', models: ['normal'] }] } };
-  const onlineNoCaps = { bridge_id: 'brg_empty', status: 'online', capabilities: { providers: [] } };
+  const onlineNoCaps = { bridge_id: 'brg_empty', status: 'online', runtime_connected: true, capabilities: { providers: [] } };
 
   assert.equal(bridgeIdOf(onlineBridge), 'brg_1');
   assert.equal(bridgeIdOf({ bridgeId: 'x' }), 'x');

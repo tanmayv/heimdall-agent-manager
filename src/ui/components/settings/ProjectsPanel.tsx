@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useEffect, useMemo, useState } from "react";
 import {
   useListProjectsQuery,
@@ -68,10 +69,7 @@ export default function ProjectsPanel() {
   // Default selectedBridgeId to first online bridge (or first bridge)
   useEffect(() => {
     if (!selectedBridgeId && bridges.length > 0) {
-      const online = bridges.find((b) => {
-        const s = String(b?.status || b?.runtime_status || "").toLowerCase();
-        return s === "online" || s === "connected";
-      });
+      const online = bridges.find((b) => isBridgeConnected(b));
       setSelectedBridgeId(String(online?.bridge_id || online?.bridgeId || online?.id || bridges[0]?.bridge_id || bridges[0]?.bridgeId || bridges[0]?.id || ""));
     }
   }, [bridges, selectedBridgeId]);
@@ -407,7 +405,7 @@ export default function ProjectsPanel() {
                               {bridges.map((b) => {
                                 const bid = String(b?.bridge_id || b?.bridgeId || b?.id || "");
                                 const blabel = String(b?.label || b?.machine_hostname || b?.hostname || bid);
-                                const bonline = String(b?.status || b?.runtime_status || "").toLowerCase() === "online";
+                                const bonline = isBridgeConnected(b);
                                 return (
                                   <option key={bid} value={bid}>
                                     {blabel} ({bonline ? "● Online" : "○ Offline"})
@@ -523,9 +521,7 @@ export default function ProjectsPanel() {
                       const bridgeId = String(bridge?.bridge_id || bridge?.bridgeId || bridge?.id || "");
                       // TODO(FIX): Replace loose fallback chain with canonical typed schema property
                       const bridgeName = String(bridge?.label || bridge?.machine_hostname || bridge?.hostname || bridgeId);
-                      // TODO(FIX): Replace loose fallback chain with canonical typed schema property
-                      const bridgeStatus = String(bridge?.status || bridge?.runtime_status || "").toLowerCase();
-                      const isOnline = bridgeStatus === "online" || bridgeStatus === "connected";
+                      const isOnline = isBridgeConnected(bridge);
 
                       const existingOverride = bridgePaths.find((bp) => bp.bridge_id === bridgeId);
                       const currentInputValue = bridgePathInputs[bridgeId] !== undefined

@@ -369,7 +369,7 @@ test('REQ-B3: fleet rows grouped by machine with Working / Idle / Coordinating /
       { agent_id: 'agt_linux', capacity: 2, bridge_id: 'brg_linux' },
     ],
     bridges: [
-      { bridge_id: 'brg_mac', label: 'Tanmays-MacBook-Pro.local', status: 'online' },
+      { bridge_id: 'brg_mac', label: 'Tanmays-MacBook-Pro.local', status: 'online', runtime_connected: true },
       { bridge_id: 'brg_linux', label: 'linux-builder', status: 'offline' },
     ],
     coordinatorInstanceId: 'inst_coord',
@@ -404,7 +404,7 @@ test('a starting agent reads Starting, not Not running', () => {
     tasks: [],
     members: [{ agent_instance_id: 'inst_new', agent_id: 'agt_worker', display_name: 'worker #6', runtime_status: 'starting' }],
     fleets: [{ agent_id: 'agt_worker', capacity: 1, bridge_id: 'brg_mac' }],
-    bridges: [{ bridge_id: 'brg_mac', label: 'mac', status: 'online' }],
+    bridges: [{ bridge_id: 'brg_mac', label: 'mac', status: 'online', runtime_connected: true }],
     keys: new Map(),
     agentName: () => 'worker',
   });
@@ -424,7 +424,7 @@ test('edge state "Agent stopped mid-work": the slot reads Blocked on that ticket
     tasks: [stalled],
     members: [{ agent_instance_id: 'inst_w5', agent_id: 'agt_worker', display_name: 'worker #5', runtime_status: 'stopped' }],
     fleets: [{ agent_id: 'agt_worker', capacity: 1, bridge_id: 'brg_mac' }],
-    bridges: [{ bridge_id: 'brg_mac', label: 'mac', status: 'online' }],
+    bridges: [{ bridge_id: 'brg_mac', label: 'mac', status: 'online', runtime_connected: true }],
     keys,
     agentName: () => 'worker',
   });
@@ -737,7 +737,7 @@ test('fleet waiting claim remains tied to its task without active work animation
   const machines = buildFleetMachines({
     tasks: [task], members: [{ agent_instance_id: 'inst_w5', agent_id: 'agt_worker', runtime_status: 'live' }],
     fleets: [{ agent_id: 'agt_worker', capacity: 1, bridge_id: 'brg_mac' }],
-    bridges: [{ bridge_id: 'brg_mac', status: 'online' }], coordinatorInstanceId: '',
+    bridges: [{ bridge_id: 'brg_mac', status: 'online', runtime_connected: true }], coordinatorInstanceId: '',
     keys: ticketKeys([task]), agentName: () => 'Worker',
   });
   const slot = machines.flatMap((m) => m.slots).find((s) => s.instanceId === 'inst_w5')!;

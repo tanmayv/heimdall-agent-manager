@@ -15,7 +15,7 @@ test('aborting a palette recall sends one cancel per unanswered bridge', async (
   globalThis.fetch = (async (input: any, init: any = {}) => {
     const url = String(input?.url ?? input);
     if (url.endsWith('/bridges')) {
-      return new Response(JSON.stringify({ bridges: [{ bridge_id: 'bridge-a', status: 'online', vault_status: 'unlocked', task_chain_search_ready: true }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ bridges: [{ bridge_id: 'bridge-a', status: 'online', runtime_connected: true, vault_status: 'unlocked', task_chain_search_ready: true }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (url.endsWith('/task-chains/search/relay/cancel')) {
       cancels.push({ body: JSON.parse(init.body), keepalive: init.keepalive, credentials: init.credentials });

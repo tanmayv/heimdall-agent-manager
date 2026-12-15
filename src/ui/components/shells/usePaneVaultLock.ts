@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { useListBridgesQuery, type Bridge } from '../../api/endpoints/bridgeSupport';
 import { resolveBridgeVaultStatus, type BridgeVaultStatus } from '../../utils/bridgeVaultStatus';
@@ -58,7 +59,7 @@ export function usePaneVaultLock({ bridgeId: propBridgeId, sessionId, onResume }
     if (!bridgeId) return undefined;
     const row = (data?.bridges || []).find((b: Bridge) => bridgeIdOf(b) === bridgeId);
     if (!row) return undefined;
-    return resolveBridgeVaultStatus({ bridgeStatus: row?.status || row?.runtime_status, vaultStatus: row?.vault_status });
+    return resolveBridgeVaultStatus({ bridgeStatus: isBridgeConnected(row) ? 'online' : 'offline', vaultStatus: row?.vault_status });
   }, [data, bridgeId]);
 
   const bridgeStatusRef = useRef(bridgeStatus);

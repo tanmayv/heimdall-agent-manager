@@ -652,8 +652,8 @@ import {
 } from '../src/ui/utils/taskBridgePin.ts';
 
 const PIN_BRIDGES = [
-  { bridge_id: 'brg_alpha', label: 'alpha host', status: 'online' },
-  { bridge_id: 'brg_beta', machine_hostname: 'beta.example', status: 'online' },
+  { bridge_id: 'brg_alpha', label: 'alpha host', status: 'online', runtime_connected: true },
+  { bridge_id: 'brg_beta', machine_hostname: 'beta.example', status: 'online', runtime_connected: true },
   { bridge_id: 'brg_gone', label: 'retired host', status: 'revoked' },
 ];
 
@@ -672,7 +672,7 @@ test('taskBridgeOptions lists only active bridges by name; the current pin stays
   const bridges = [
     ...PIN_BRIDGES,
     { bridge_id: 'brg_off', label: 'laptop', status: 'offline' },
-    { bridge_id: 'brg_plan', label: 'over plan', status: 'online', plan_disabled_at: '2026-10-01T00:00:00Z' },
+    { bridge_id: 'brg_plan', label: 'over plan', status: 'online', runtime_connected: true, plan_disabled_at: '2026-10-01T00:00:00Z' },
   ];
   assert.deepEqual(taskBridgeOptions(bridges).map((o) => o.value), ['', 'brg_alpha', 'brg_beta']);
   assert.deepEqual(taskBridgeOptions(bridges, 'brg_off').slice(-1), [{ value: 'brg_off', label: 'laptop (offline)' }]);

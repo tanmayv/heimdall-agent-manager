@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import ModelCatalogRefresh from '../providers/ModelCatalogRefresh';
 import { Combobox, Icon } from '@ui';
 import ProviderIcon from '../providers/ProviderIcon';
@@ -24,7 +25,7 @@ export default function RuntimeConfigurationOptions({ bridges, selection, onChan
       return <button type="button" key={id} data-debug-id={`${debugPrefix}-destination-bridge-option-${id}`} aria-pressed={selected} disabled={disabled || disabledReason !== null} onClick={() => onChange({ bridgeId: id, provider: selection.provider, providerProfile: selectedId, model: selection.model })} className={`flex min-h-14 items-center justify-between gap-3 rounded-xl border px-3 py-3 text-left disabled:opacity-50 ${selected ? 'border-accent bg-accent/10' : 'border-subtle hover:bg-neutral-soft'}`}><span className="min-w-0"><span className="block break-words text-sm font-medium text-primary">{b.label || b.machine_hostname || id}</span><span className="block text-xs text-muted">{COMPOSER_BRIDGE_STATUS_LABEL[disabledReason ?? 'ok']}</span></span>{selected ? <Icon name="check" size={18} className="shrink-0 text-accent" /> : null}</button>;
     })}</div>{bridgeOptions.some(option => option.disabledReason === 'plan_limit') ? <a href="#/settings/account" data-debug-id={`${debugPrefix}-bridge-plan-upgrade`} className="mt-2 inline-block text-xs text-accent underline">Upgrade to enable more bridges</a> : null}{!bridge && selection.bridgeId ? <p className="mt-2 text-xs text-danger">Selected bridge is unavailable. Choose a connected bridge.</p> : null}</section>
     <section data-debug-id={`${debugPrefix}-provider-model-picker`}>
-      <ModelCatalogRefresh key={selection.bridgeId} bridgeId={selection.bridgeId} provider={selection.provider} profileId={selectedId} online={Boolean(bridge && String(bridge.status).toLowerCase() === 'online')} disabled={disabled} debugPrefix={debugPrefix} />
+      <ModelCatalogRefresh key={selection.bridgeId} bridgeId={selection.bridgeId} provider={selection.provider} profileId={selectedId} online={isBridgeConnected(bridge)} disabled={disabled} debugPrefix={debugPrefix} />
       <div className="mb-2 grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-3 text-xs font-semibold uppercase tracking-wide text-muted"><h3>Provider</h3><h3>Model</h3></div>
       <div className="space-y-2">{providers.map(p => {
         const available = Boolean(capFor(p));

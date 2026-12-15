@@ -1,3 +1,5 @@
+import { isBridgeConnected } from './bridgeConnected.ts';
+
 export type ConfigurationValidityInput = {
   instanceLoaded: boolean;
   instanceError: boolean;
@@ -28,8 +30,10 @@ export function conversationConfigurationIssues(input: ConfigurationValidityInpu
   else {
     const status = String(input.bridge.status || '').toLowerCase();
     if (['archived', 'revoked', 'deleted'].includes(status)) issues.push(`Bridge is ${status}. Choose an active bridge.`);
-    else if (status !== 'online') issues.push('Bridge is offline or unavailable. Reconnect it or choose an online bridge.');
-    else if (input.bridge.runtime_connected === false) issues.push('Bridge command connection is disconnected. Reconnect it or choose a connected bridge.');
+    // Connectivity is the shared rule; the stored status only picks the wording.
+    else if (!isBridgeConnected(input.bridge)) issues.push(status !== 'online'
+      ? 'Bridge is offline or unavailable. Reconnect it or choose an online bridge.'
+      : 'Bridge command connection is disconnected. Reconnect it or choose a connected bridge.');
     else if (input.bridge.provider_status_error) issues.push('Provider availability could not be verified on this bridge. Refresh its provider status.');
     else if (input.capabilitiesLoaded === false) issues.push('Checking provider availability on this bridge before allowing messages.');
     else {

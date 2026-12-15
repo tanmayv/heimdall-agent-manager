@@ -7,10 +7,12 @@
 // always sent by the change control and '' is the explicit clear-to-inherit
 // signal.
 //
-// Deliberately free of ANY import (not even bridgeLaunchOptions, whose
-// bridgeSupport import chain cannot load under node --test): these helpers are
-// unit-tested directly by tests/ui_fleet_actions_test.ts, so they must resolve
-// from plain node. Keep it that way.
+// Deliberately free of any import but the import-free bridgeConnected (not even
+// bridgeLaunchOptions, whose bridgeSupport import chain cannot load under node
+// --test): these helpers are unit-tested directly by tests/ui_fleet_actions_test.ts,
+// so they must resolve from plain node. Keep it that way.
+
+import { isBridgeConnected } from './bridgeConnected.ts';
 
 export const TASK_BRIDGE_INHERIT_LABEL = 'Inherit (coordinator bridge)';
 
@@ -47,7 +49,7 @@ export function isRevokedBridge(bridge: any): boolean {
 // Only an online (connected, not revoked, not plan-disabled) bridge can take a
 // task, so only those are offered.
 export function isActiveBridge(bridge: any): boolean {
-  return !isRevokedBridge(bridge) && !bridge?.plan_disabled_at && String(bridge?.status || '').toLowerCase() === 'online';
+  return !isRevokedBridge(bridge) && !bridge?.plan_disabled_at && isBridgeConnected(bridge);
 }
 
 // The pin options: inherit, then every active bridge by name. keepId (the

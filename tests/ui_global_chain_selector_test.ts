@@ -144,7 +144,7 @@ async function fixture(options: {
       return json({ data: { ok: true, envelope } });
     }
     if (/\/bridges(\?|$)/.test(url)) return json({ bridges: [{
-      bridge_id: 'fixture-bridge', status: 'online', vault_status: 'unlocked', task_chain_search_ready: true,
+      bridge_id: 'fixture-bridge', status: 'online', runtime_connected: true, vault_status: 'unlocked', task_chain_search_ready: true,
     }] });
     const instance = url.match(/\/agent-instances\/([^/?]+)$/);
     if (instance) return json({ data: { agent_instance_id: instance[1], project_id: projectId } });

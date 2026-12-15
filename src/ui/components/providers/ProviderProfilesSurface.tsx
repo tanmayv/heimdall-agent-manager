@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Alert, Button, Icon, IconButton, Panel, Spinner, Text, Toggle } from '@ui';
@@ -351,7 +352,7 @@ export function SettingRow({ label, help, htmlFor, children }: { label: string; 
 export default function ProviderProfilesSurface({ bridge }: { bridge: any }) {
   const bridgeId = String(bridge?.bridge_id || bridge?.id || '');
   const unlocked = useSelector(selectIsVaultUnlocked);
-  const editable = unlocked && bridge?.status === 'online' && bridge?.vault_status === 'unlocked';
+  const editable = unlocked && isBridgeConnected(bridge) && bridge?.vault_status === 'unlocked';
   const editableRef = useRef(editable);
   editableRef.current = editable;
   const dispatch = useDispatch();
@@ -873,7 +874,7 @@ export default function ProviderProfilesSurface({ bridge }: { bridge: any }) {
                   </SettingRow>
                   {step === null ? (
                     <SettingRow label="Context windows">
-                      <div data-debug-id="profile-context-windows"><BridgeContextWindows bridgeId={bridgeId} online={bridge?.status === 'online'} provider={draft.provider} /></div>
+                      <div data-debug-id="profile-context-windows"><BridgeContextWindows bridgeId={bridgeId} online={isBridgeConnected(bridge)} provider={draft.provider} /></div>
                     </SettingRow>
                   ) : null}
                 </>}

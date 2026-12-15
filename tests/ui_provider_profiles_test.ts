@@ -369,7 +369,7 @@ test('mounted wizard validates identity, environment never reveals stored secret
           Provider,
           { store },
           React.createElement(Surface, {
-            bridge: { bridge_id: 'b', status: 'online', vault_status: 'unlocked' },
+            bridge: { bridge_id: 'b', status: 'online', runtime_connected: true, vault_status: 'unlocked' },
           }),
         ),
       );
@@ -662,7 +662,7 @@ test('mounted wizard validates identity, environment never reveals stored secret
           Provider,
           { store },
           React.createElement(Picker, {
-            bridges: [{ bridge_id: 'b', status: 'online' }],
+            bridges: [{ bridge_id: 'b', status: 'online', runtime_connected: true }],
             selection: {
               bridgeId: 'b',
               provider: 'claude',

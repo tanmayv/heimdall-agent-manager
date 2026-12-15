@@ -124,11 +124,13 @@ test('reconnect wait: a ready poll wins, failed polls retry, and nothing runs af
 });
 
 test('reconnect is ready only when the bridge is online AND enrolled', () => {
-  assert.equal(bridgeReconnectReady({ status: 'online', enrollment_state: 'enrolled' }), true);
-  assert.equal(bridgeReconnectReady({ status: 'ONLINE', enrollment_state: 'enrolled' }), true);
+  assert.equal(bridgeReconnectReady({ status: 'online', runtime_connected: true, enrollment_state: 'enrolled' }), true);
+  assert.equal(bridgeReconnectReady({ status: 'ONLINE', runtime_connected: true, enrollment_state: 'enrolled' }), true);
   assert.equal(bridgeReconnectReady({ status: 'offline', enrollment_state: 'enrolled' }), false);
-  assert.equal(bridgeReconnectReady({ status: 'online', enrollment_state: 'pending' }), false);
-  assert.equal(bridgeReconnectReady({ status: 'online' }), false);
+  // REQ-CONN-3: a stale-online row without a live connection is not ready.
+  assert.equal(bridgeReconnectReady({ status: 'online', enrollment_state: 'enrolled' }), false);
+  assert.equal(bridgeReconnectReady({ status: 'online', runtime_connected: true, enrollment_state: 'pending' }), false);
+  assert.equal(bridgeReconnectReady({ status: 'online', runtime_connected: true }), false);
   assert.equal(bridgeReconnectReady(null), false);
   assert.equal(bridgeReconnectReady(undefined), false);
 });

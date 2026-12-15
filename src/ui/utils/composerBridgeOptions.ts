@@ -8,8 +8,10 @@
  *  - OFFLINE bridges are shown but disabled: online at the hub AND with a live runtime
  *    connection, or not selectable.
  *
- * Pure and import-free so `node --test` can pin it.
+ * Pure (its one import, bridgeConnected, is import-free) so `node --test` can pin it.
  */
+
+import { isBridgeConnected } from './bridgeConnected.ts';
 
 export type ComposerBridgeDisabledReason = 'offline' | 'update_required' | 'plan_limit' | null;
 
@@ -29,7 +31,7 @@ export function composerBridgeIsArchived(bridge: any): boolean {
 }
 
 export function composerBridgeIsOnline(bridge: any): boolean {
-  return !bridge?.plan_disabled_at && String(bridge?.status || '').trim().toLowerCase() === 'online' && bridge?.runtime_connected === true;
+  return !bridge?.plan_disabled_at && isBridgeConnected(bridge);
 }
 
 export function composerBridgeOptions(bridges: any[] | null | undefined, requireReconfiguration = false): ComposerBridgeOption[] {

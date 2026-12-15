@@ -630,7 +630,7 @@ test('rendered encrypted search: page-three reset, opaque limit10 unscoped RPC, 
     ],
     fetch: async (url, init) => {
       if (url.endsWith('/bridges')) return jsonResponse({ bridges: [{
-        bridge_id: 'bridge-home', status: 'online', vault_status: 'unlocked', task_chain_search_ready: true,
+        bridge_id: 'bridge-home', status: 'online', runtime_connected: true, vault_status: 'unlocked', task_chain_search_ready: true,
       }] });
       if (!url.endsWith('/task-chains/search/relay')) return undefined;
       const wire = JSON.parse(init.body);

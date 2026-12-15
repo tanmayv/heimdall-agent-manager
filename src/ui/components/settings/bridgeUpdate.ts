@@ -1,5 +1,6 @@
 // REQ-BUPD-3: Helper functions and predicates for Bridge version reporting and update pipeline.
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import type { Bridge, BridgeUpdateChoice } from '../../api/endpoints/bridgeSupport.ts';
 
 /** New hubs supply the allowed list; older hubs retain their single target. */
@@ -114,7 +115,7 @@ export interface PendingBridgeUpdate { bridgeId: string; latestVersion: string; 
  */
 export function pendingBridgeUpdates(bridges: Partial<Bridge>[] | null | undefined): PendingBridgeUpdate[] {
   return (Array.isArray(bridges) ? bridges : [])
-    .filter((bridge) => String(bridge?.status || '').trim().toLowerCase() === 'online' && (bridge as any)?.runtime_connected === true)
+    .filter((bridge) => isBridgeConnected(bridge as any))
     .filter((bridge) => Boolean(bridge?.update_available) && !isUpdateUnavailableForTarget(bridge) && !isBridgeUpdating(bridge))
     .map((bridge) => {
       const bridgeId = String(bridge?.bridge_id || (bridge as any)?.id || '');

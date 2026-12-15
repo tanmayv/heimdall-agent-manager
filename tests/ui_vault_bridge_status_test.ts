@@ -97,15 +97,17 @@ test('REQ-BVS-3: vault_status matching is case- and whitespace-insensitive', () 
 
 test('REQ-AUX-10: reconciliation selects every and only online reported-locked bridge', () => {
   assert.deepEqual(selectOnlineLockedBridgeIds([
-    { bridge_id: 'brg_locked_a', status: 'online', vault_status: 'locked' },
-    { bridgeId: 'brg_locked_b', runtime_status: ' ONLINE ', vault_status: ' LOCKED ' },
-    { id: 'brg_unlocked', status: 'online', vault_status: 'unlocked' },
-    { id: 'brg_unknown', status: 'online', vault_status: '' },
-    { id: 'brg_disabled', status: 'online', vault_status: 'disabled' },
+    { bridge_id: 'brg_locked_a', status: 'online', runtime_connected: true, vault_status: 'locked' },
+    { bridgeId: 'brg_locked_b', runtime_status: ' ONLINE ', runtime_connected: true, vault_status: ' LOCKED ' },
+    { id: 'brg_unlocked', status: 'online', runtime_connected: true, vault_status: 'unlocked' },
+    { id: 'brg_unknown', status: 'online', runtime_connected: true, vault_status: '' },
+    { id: 'brg_disabled', status: 'online', runtime_connected: true, vault_status: 'disabled' },
     { id: 'brg_offline_cached_locked', status: 'offline', vault_status: 'locked' },
     { id: 'brg_revoked_cached_locked', status: 'revoked', vault_status: 'locked' },
-    { id: 'brg_locked_a', status: 'online', vault_status: 'locked' },
-    { status: 'online', vault_status: 'locked' },
+    // REQ-CONN-3: stale-online (status online, no live connection) is not online.
+    { id: 'brg_stale_online_locked', status: 'online', runtime_connected: false, vault_status: 'locked' },
+    { id: 'brg_locked_a', status: 'online', runtime_connected: true, vault_status: 'locked' },
+    { status: 'online', runtime_connected: true, vault_status: 'locked' },
   ]), ['brg_locked_a', 'brg_locked_b']);
 });
 

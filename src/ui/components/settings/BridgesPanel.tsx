@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useEntitlements } from '../../hooks/useEntitlements';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
@@ -29,17 +30,12 @@ const idOf = (bridge: Bridge) => String(bridge?.bridge_id || bridge?.bridgeId ||
 const nameOf = (bridge: Bridge) => bridge.label || bridge.machine_hostname || bridge.hostname || idOf(bridge) || 'Bridge';
 const hostOf = (bridge: Bridge) => bridge.machine_hostname || bridge.hostname || idOf(bridge);
 
-function bridgeOnline(bridge: Bridge): boolean {
-  const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-  return bridge.runtime_connected === true || status === 'online' || status === 'connected';
-}
-
 /** One status word per bridge, used on the list and the bridge page alike. */
 function bridgeStatus(bridge: Bridge): { tone: Tone; label: string } {
   if (bridge.plan_disabled_at) return { tone: 'warning', label: 'Over plan limit' };
   if (isBridgeUpdating(bridge)) return { tone: 'info', label: 'Updating' };
   if (bridge.update_status === 'failed') return { tone: 'danger', label: 'Update failed' };
-  if (!bridgeOnline(bridge)) return { tone: 'neutral', label: 'Offline' };
+  if (!isBridgeConnected(bridge)) return { tone: 'neutral', label: 'Offline' };
   if (bridge.update_available && bridge.update_artifact_available !== false) return { tone: 'warning', label: 'Update ready' };
   return { tone: 'success', label: 'Online' };
 }
@@ -118,7 +114,7 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
     setActionError('');
     try {
       // An offline bridge cannot run its own uninstall: revoke it instead.
-      if (bridgeOnline(bridge)) await uninstallBridge({ bridgeId: id, purge: true }).unwrap();
+      if (isBridgeConnected(bridge)) await uninstallBridge({ bridgeId: id, purge: true }).unwrap();
       else await revokeBridge({ bridgeId: id }).unwrap();
       open('');
     } catch (err: any) {
@@ -176,7 +172,7 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
 
   const detail = (bridge: Bridge) => {
     const id = idOf(bridge);
-    const online = bridgeOnline(bridge);
+    const online = isBridgeConnected(bridge);
     const local = id === localBridgeId;
     const facts = [
       [bridge.machine_os || bridge.os, bridge.machine_arch || bridge.arch].filter(Boolean).join(' · '),

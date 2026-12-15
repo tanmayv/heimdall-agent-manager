@@ -11,6 +11,7 @@
  *    (drag or arrow keys to reorder, model per row, remove), inline "Paused: quota ·
  *    Retry now" for a model cooling down on the chosen bridge, Add model, Delete group.
  */
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import { Alert, Button, EmptyState, FormField, Icon, IconButton, Input, Select, Spinner, Text } from '@ui';
 import { apiErrorText } from '../../api/cookieFetch';
@@ -61,10 +62,6 @@ export const PROVIDER_GROUPS_HELP = "Pick a group anywhere you pick a model. Age
 
 const bridgeKey = (bridge: any) => String(bridge?.bridge_id || bridge?.id || '');
 const bridgeName = (bridge: any) => String(bridge?.label || bridge?.machine_hostname || bridgeKey(bridge));
-const bridgeOnline = (bridge: any) => {
-  const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-  return bridge?.runtime_connected === true || status === 'online' || status === 'connected';
-};
 
 /** The group the route opens: '' = the list, 'new' = a new group, else a pg id. */
 export function useProviderGroupRoute(): string {
@@ -300,7 +297,7 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
   const [touched, setTouched] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const catalog = useProviderGroupCatalog(bridges, true);
-  const defaultBridge = bridges.find(bridgeOnline) || bridges[0];
+  const defaultBridge = bridges.find(isBridgeConnected) || bridges[0];
   const [bridgeId, setBridgeId] = useState(() => bridgeKey(defaultBridge));
   useEffect(() => { if (!bridgeId && defaultBridge) setBridgeId(bridgeKey(defaultBridge)); }, [bridgeId, defaultBridge]);
   const states = useEntryStates(group, bridgeId);
@@ -357,7 +354,7 @@ function GroupEditor({ group, bridges }: { group: ProviderGroup | null; bridges:
               {states.fetching || catalog.loading ? <Spinner size="sm" /> : null}
               <Text as="span" role="caption" tone="muted">Status on</Text>
               <Select size="sm" aria-label="Show status on bridge" data-debug-id="provider-group-editor-bridge" value={bridgeId}
-                options={bridges.map((b) => ({ value: bridgeKey(b), label: bridgeName(b) + (bridgeOnline(b) ? '' : ' (offline)') }))}
+                options={bridges.map((b) => ({ value: bridgeKey(b), label: bridgeName(b) + (isBridgeConnected(b) ? '' : ' (offline)') }))}
                 onChange={setBridgeId} />
             </span>
           ) : catalog.loading ? <Spinner size="sm" /> : null}

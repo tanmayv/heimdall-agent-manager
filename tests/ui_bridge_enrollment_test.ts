@@ -18,13 +18,16 @@ test('statusLabel correctly extracts bridge status or defaults to offline', () =
   assert.equal(statusLabel(null), 'offline');
 });
 
-test('bridgeReady returns true for online or connected bridges regardless of capabilities', () => {
-  assert.equal(bridgeReady({ status: 'online' }), true);
-  assert.equal(bridgeReady({ status: 'connected' }), true);
-  assert.equal(bridgeReady({ runtime_status: 'online' }), true);
+test('bridgeReady returns true for connected bridges regardless of capabilities', () => {
+  assert.equal(bridgeReady({ status: 'online', runtime_connected: true }), true);
+  // REQ-CONN-3: the status word alone (a stale-online row) is not connected.
+  assert.equal(bridgeReady({ status: 'online' }), false);
+  assert.equal(bridgeReady({ status: 'connected' }), false);
+  assert.equal(bridgeReady({ runtime_status: 'online' }), false);
+  assert.equal(bridgeReady({ status: 'online', runtime_connected: false }), false);
 
-  assert.equal(bridgeReady({ status: 'online', capabilities: [] }), true);
-  assert.equal(bridgeReady({ status: 'online', provider_profiles: [] }), true);
+  assert.equal(bridgeReady({ status: 'online', runtime_connected: true, capabilities: [] }), true);
+  assert.equal(bridgeReady({ status: 'online', runtime_connected: true, provider_profiles: [] }), true);
 });
 
 test('bridgeReady returns false for offline or revoked bridges', () => {

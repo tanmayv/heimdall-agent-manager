@@ -5,6 +5,7 @@
 // pair with live log) → bridge identity (reuse one, or register new and sunset one
 // when the plan is full) → agents → projects from past sessions → New conversation.
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import type { DesktopBridgeStatus, WizardModel, WizardStepState } from '../../bridge/desktopBridge';
 import type { ReusableBridge } from '../../api/endpoints/vaultDevices';
 
@@ -129,7 +130,7 @@ export function sunsetCandidates(bridges: readonly any[] | null | undefined): Su
       bridge_id: String(b.bridge_id || b.id || ''),
       label: String(b.label || b.machine_hostname || b.bridge_id || ''),
       machine_hostname: String(b.machine_hostname || b.hostname || ''),
-      status: String(b.status || ''),
+      status: isBridgeConnected(b) ? 'online' : 'offline',
     }))
     .filter((b) => /^brg_[A-Za-z0-9_-]{1,60}$/.test(b.bridge_id));
 }

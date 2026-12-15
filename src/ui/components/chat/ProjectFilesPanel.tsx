@@ -18,6 +18,7 @@
 // adding one needs either a React-18 compatible virtualizer or a React bump.
 // Tracked as a Phase-4 follow-up.
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import Editor, { DiffEditor, useMonaco, type OnMount, type DiffOnMount, type EditorProps, type DiffEditorProps } from '@monaco-editor/react';
@@ -76,7 +77,7 @@ export function getBridgeDisplay(bridgeId?: string, bridges: any[] = []): { name
   const found = (bridges || []).find((b: any) => (b.bridge_id || b.bridgeId) === bId);
   if (found) {
     const name = found.name || found.label || (bId.startsWith('brg_') ? bId.slice(4, 12) : bId);
-    return { name, id: bId, isOnline: found.status === 'online' };
+    return { name, id: bId, isOnline: isBridgeConnected(found) };
   }
   const name = bId.startsWith('brg_') ? bId.slice(4, 12) : bId;
   return { name, id: bId, isOnline: false };
@@ -3346,13 +3347,13 @@ export function AddChainDirectoryModal({
   const normalizedBridges = useMemo(() => {
     const list = Array.isArray(bridges) ? bridges : [];
     if (list.length > 0) return list;
-    return [{ bridge_id: 'local', name: 'local', status: 'online' }];
+    return [{ bridge_id: 'local', name: 'local', status: 'online', runtime_connected: true }];
   }, [bridges]);
 
   const [selectedBridgeId, setSelectedBridgeId] = useState<string>(() => {
     if (initialBridgeId) return initialBridgeId;
     const online = normalizedBridges.find(
-      (b: any) => b.status === 'online' || b.runtime_status === 'online'
+      (b: any) => isBridgeConnected(b)
     );
     return String(
       online?.bridge_id ||
@@ -3372,7 +3373,7 @@ export function AddChainDirectoryModal({
         setSelectedBridgeId(initialBridgeId);
       } else if (!selectedBridgeId && normalizedBridges.length > 0) {
         const online = normalizedBridges.find(
-          (b: any) => b.status === 'online' || b.runtime_status === 'online'
+          (b: any) => isBridgeConnected(b)
         );
         setSelectedBridgeId(
           String(

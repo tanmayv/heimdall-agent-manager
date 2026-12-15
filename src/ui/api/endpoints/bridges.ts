@@ -1,5 +1,6 @@
 // REQ-VAULT-HARDEN-3: Bridges API endpoint for E2EE unseal and public key retrieval
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { ApiError, cookieJsonFetch, cookieMutation } from '../cookieFetch';
 import type { WireError } from '../wireError';
 import { heimdallApi } from '../heimdallApi';
@@ -164,10 +165,7 @@ export async function listOnlineLockedBridgeIds(): Promise<string[]> {
 /** Every online, non-revoked bridge id (re-unseal after a rotation), read fresh. */
 export async function listOnlineBridgeIds(): Promise<string[]> {
   return (await readBridgeRows({ fresh: true }))
-    .filter((b) => {
-      const status = String(b?.status || b?.runtime_status || '').toLowerCase();
-      return status === 'online' || status === 'connected';
-    })
+    .filter((b) => isBridgeConnected(b))
     .map((b) => String(b?.bridge_id || b?.bridgeId || b?.id || ''))
     .filter(Boolean);
 }

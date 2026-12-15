@@ -64,7 +64,7 @@ async function surfaceHarness(options: { state?: string; installable?: boolean }
   }
   const previousFetch = globalThis.fetch;
   const requests: Array<{ path: string; method: string; body: any }> = [];
-  const bridge = { bridge_id: 'bridge-1', label: 'Test bridge', status: 'online',
+  const bridge = { bridge_id: 'bridge-1', label: 'Test bridge', status: 'online', runtime_connected: true,
     version: '0.4.30', latest_version: '0.4.31', update_available: true, update_artifact_available: true };
   const provider = { provider: 'codex', display_name: 'Test provider', enabled: true, state: 'present', models: [],
     extension: { state: options.state || 'absent', min_version: '0.4.31', version: '0.1.0', installable: options.installable ?? true } };

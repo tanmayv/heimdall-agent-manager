@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { cookieJsonFetch, cookieMutation } from '../../api/cookieFetch';
 import type { RuntimeTransport, ProviderSetupCommand } from './providerRuntime';
 export type { RuntimeTransport, AcpAdapterStatus } from './providerRuntime';
@@ -38,7 +39,7 @@ export const providerSetupApi = {
     return {
       bridge: { bridge_id: bridgeId, label: String(bridge?.label || bridge?.machine_hostname || bridgeId),
         machine_hostname: String(bridge?.machine_hostname || ''),
-        status: String(bridge?.status || '').toLowerCase() === 'online' ? 'online' : 'offline' },
+        status: isBridgeConnected(bridge) ? 'online' : 'offline' },
       discovery: { state: 'idle', requested_at: null, completed_at: null },
       acp_runtime_supported: status?.acp_runtime_supported === true,
       extension_commands: Array.isArray(status?.extension_commands) ? status.extension_commands : [],
