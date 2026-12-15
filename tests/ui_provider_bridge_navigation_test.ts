@@ -26,9 +26,9 @@ test('providers live on each bridge page; old Providers links open Bridges witho
   const previousFetch = globalThis.fetch;
   const calls: string[] = [];
   const bridges = [
-    { bridge_id: 'bridge_a', label: 'Riverwood', machine_hostname: 'riverwood', status: 'online', vault_status: 'unlocked' },
+    { bridge_id: 'bridge_a', label: 'Riverwood', machine_hostname: 'riverwood', status: 'online', runtime_connected: true, vault_status: 'unlocked' },
     { bridge_id: 'bridge_b', label: 'Laptop', machine_hostname: 'laptop', status: 'offline', vault_status: 'sealed' },
-    { bridge_id: 'bridge_c', label: 'Locked', status: 'online', vault_status: 'locked' },
+    { bridge_id: 'bridge_c', label: 'Locked', status: 'online', runtime_connected: true, vault_status: 'locked' },
     { bridge_id: 'bridge_revoked', status: 'revoked' },
   ];
   const providers = [

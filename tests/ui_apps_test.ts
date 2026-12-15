@@ -298,7 +298,7 @@ test('a start is followed by a fresh read, and a new link is in the dialog only 
     const links: any[] = [];
     serve({
       'GET /apps/photos': () => current, 'GET /apps/app_1/envs/prod/package': PKG, 'GET /apps/app_1/versions': { versions: [{ version_id: 'appver_1', number: 3, commit: COMMIT, source_ref: 'main', newest: true, created_at: '2026-12-01T10:00:00Z' }] },
-      'GET /apps/app_1/envs/prod/links': () => ({ links }), 'GET /bridges': [{ bridge_id: 'brg', label: 'riverwood', status: 'online' }], 'GET /app-runs/apprun_1': run({ processes: [{ name: 'web', role: 'web', bridge_id: 'brg', session_id: 's', status: 'running', restart_count: 0 }] }),
+      'GET /apps/app_1/envs/prod/links': () => ({ links }), 'GET /bridges': [{ bridge_id: 'brg', label: 'riverwood', status: 'online', runtime_connected: true }], 'GET /app-runs/apprun_1': run({ processes: [{ name: 'web', role: 'web', bridge_id: 'brg', session_id: 's', status: 'running', restart_count: 0 }] }),
       'GET /app-runs/apprun_1/logs': { lines: ['hello'], total_lines: 1 },
       'POST /apps/app_1/envs/prod/start': () => { current = app({ run: run(), status: 'running' }); return { run: run(), note: '' }; },
       'POST /apps/app_1/envs/prod/links': () => { const link = { link_id: 'applnk_1', env_id: 'appenv_p', state: 'active', created_at: '2026-12-01T10:00:00Z', expires_at: '', revoked_at: '', last_opened_at: '' }; links.push(link); return { link, url: TOKEN_URL }; },
@@ -372,7 +372,7 @@ test('typed secrets leave the form when they are used and are in no state', asyn
   const { readPackage } = await import('../src/ui/api/endpoints/apps.ts');
   await unlocked(async () => rendered(async ({ dom, store, render, until, $, click, type }) => {
     const calls = serve({
-      'GET /apps/app_1/envs/prod/package': PKG, 'GET /apps/app_1/envs/prod/runs': { runs: [] }, 'GET /bridges': [{ bridge_id: 'brg', label: 'riverwood', status: 'online' }], 'GET /bridges/brg/public-key': { unseal_boot_id: BOOT },
+      'GET /apps/app_1/envs/prod/package': PKG, 'GET /apps/app_1/envs/prod/runs': { runs: [] }, 'GET /bridges': [{ bridge_id: 'brg', label: 'riverwood', status: 'online', runtime_connected: true }], 'GET /bridges/brg/public-key': { unseal_boot_id: BOOT },
       'POST /apps/app_1/envs/prod/scripts/load/runs': { run: run({ run_id: 'apprun_4', script: 'load' }), note: '' }, 'POST /app-runs/apprun_4/inputs': { accepted: true },
       'GET /apps/app_1/envs/prod/grants': { grants: [{ bridge_id: 'brg', granted_at: '', state: 'grant_missing' }] }, 'GET /apps/app_1/envs/prod/secrets': { secrets: [] }, 'GET /apps/app_1/envs/prod/volumes': { volumes: [] },
       'GET /projects/prj': { project: { project_id: 'prj', name: 'P', bridge_paths: [{ bridge_id: 'brg', path: '/src/photos' }] } }, 'PUT /apps/app_1/envs/prod/secrets/API_KEY': { name: 'API_KEY', set: true },
@@ -406,7 +406,7 @@ test('typed secrets leave the form when they are used and are in no state', asyn
 
 // ── Several machines ──
 
-const TWO = [{ bridge_id: 'brg_r', label: 'riverwood', status: 'online' }, { bridge_id: 'brg_d', label: 'dawnstar', status: 'offline' }];
+const TWO = [{ bridge_id: 'brg_r', label: 'riverwood', status: 'online', runtime_connected: true }, { bridge_id: 'brg_d', label: 'dawnstar', status: 'offline' }];
 const SPLIT = {
   known: true, commit: COMMIT, scripts: null,
   processes: [

@@ -39,9 +39,9 @@ const fleets = agents.map((a) => ({
 }));
 const bridges = [
   { bridge_id: 'brg_mac', label: 'MacBook', status: 'offline' },
-  { bridge_id: 'brg_river', label: 'Riverwood', status: 'online' },
-  { bridge_id: 'brg_revoked', label: 'Revoked', status: 'online', revoked_at: 'yesterday' },
-  { bridge_id: 'brg_pending', label: 'Pending', status: 'online', enrollment_pending_until: 'tomorrow' },
+  { bridge_id: 'brg_river', label: 'Riverwood', status: 'online', runtime_connected: true },
+  { bridge_id: 'brg_revoked', label: 'Revoked', status: 'online', runtime_connected: true, revoked_at: 'yesterday' },
+  { bridge_id: 'brg_pending', label: 'Pending', status: 'online', runtime_connected: true, enrollment_pending_until: 'tomorrow' },
 ];
 const task = { task_id: 'task_recovery', chain_id: 'chain_recovery', state: 'in_review', brief: { assignee: 'agt_worker', reviewers: ['agt_failed', 'agt_second'] }, requires_user_approval: true, leases: [] };
 
