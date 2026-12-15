@@ -167,11 +167,27 @@ bridge_sealed_fence_escape :: proc(text: string, inline: bool) -> string {
 
 // ---- chat bodies ----------------------------------------------------------------
 
+// bridge_chat_body_policy is how an unsealed chat body is shown when the account
+// has a vault. The Hub itself writes `action` (automation run prompts) and
+// `system` (start messages) bodies, and it holds no vault key, so those bodies
+// can never arrive sealed: they are fenced as unverified Hub text (information
+// only) instead of being withheld. Every other type, including the user's own
+// `text` messages, which sealing clients always seal, is refused.
+bridge_chat_body_policy :: proc(message_type: string) -> Sealed_Policy {
+	switch message_type {
+	case "action", "system":
+		return .Fence
+	}
+	return .Refuse
+}
+
 // bridge_chat_read_refuse_unsealed rewrites an agent.chat.read reply: with a
-// vault, every message body that is not one sealed token is replaced by the
-// fixed marker (and flagged body_refused), so neither ham-ctl nor an ACP turn
-// ever shows an agent plain text the Hub put in a conversation. A reply that is
-// not JSON is returned unchanged (nothing in it can be shown as a message).
+// vault, every message body that is not one sealed token is either replaced by
+// the fixed marker (flagged body_refused) or, for Hub-authored message types
+// (bridge_chat_body_policy), wrapped in the block unverified-Hub-text fence
+// (flagged body_fenced). Neither ham-ctl nor an ACP turn ever shows an agent
+// unfenced plain text the Hub put in a conversation. A reply that is not JSON is
+// returned unchanged (nothing in it can be shown as a message).
 // Result is temp-allocated.
 bridge_chat_read_refuse_unsealed :: proc(reply: string) -> string {
 	if !bridge_vault_configured() do return reply
@@ -188,8 +204,15 @@ bridge_chat_read_refuse_unsealed :: proc(reply: string) -> string {
 			if !ok do continue
 			body, is_str := msg["body"].(json.String)
 			if !is_str || strings.trim_space(string(body)) == "" || bridge_sealed_whole(string(body)) do continue
-			msg["body"] = json.String(SEALED_REFUSED_MARKER)
-			msg["body_refused"] = json.Boolean(true)
+			message_type, _ := msg["message_type"].(json.String)
+			if bridge_chat_body_policy(string(message_type)) == .Fence {
+				// Same as a fenced TASK.md field: embedded tokens are opened, the whole value stays fenced.
+				msg["body"] = json.String(bridge_sealed_open(string(body), .Fence, allocator = context.temp_allocator))
+				msg["body_fenced"] = json.Boolean(true)
+			} else {
+				msg["body"] = json.String(SEALED_REFUSED_MARKER)
+				msg["body_refused"] = json.Boolean(true)
+			}
 			changed^ = true
 		}
 	}
