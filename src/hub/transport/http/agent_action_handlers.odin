@@ -1411,13 +1411,99 @@ agent_action_artifact_show_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	artifact_id := json_string(params, "artifact_id")
 	if artifact_id == "" do artifact_id = json_string(params, "artifact")
 	if artifact_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "artifact_id is required"), req.request_id)
-	artifact, got, err := content_service.get_artifact(h.content, auth, artifact_id)
+	with_content := strings.contains(params, "\"with_content\":true")
+	version, version_err := agent_action_artifact_version_param(params)
+	if version_err.code != .None do return respond_error(version_err, req.request_id)
+	artifact, got, err := agent_action_artifact_at_version(h, auth, artifact_id, version, with_content)
 	if !got do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "artifact_show", "opened an artifact")
-	with_content := strings.contains(params, "\"with_content\":true")
 	b := strings.builder_make()
-	write_artifact_json(&b, artifact, with_content)
+	write_artifact_json(&b, artifact, with_content, version)
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)
+}
+
+// agent_action_artifact_version_param reads params.version ("", 0, N or "vN").
+agent_action_artifact_version_param :: proc(params: string) -> (int, domain.Domain_Error) {
+	if n := json_int(params, "version", -1); n >= 0 do return n, {}
+	return artifact_version_number(json_string(params, "version", context.temp_allocator))
+}
+
+// agent_action_artifact_at_version reads the artifact; for version N > 0 the
+// payload fields (content, size, type, digest) are version N's.
+agent_action_artifact_at_version :: proc(h: ^Agent_Action_Handlers, auth: contracts.Auth_Context, id: string, version: int, with_content: bool) -> (domain.Artifact, bool, domain.Domain_Error) {
+	if version <= 0 do return content_service.get_artifact(h.content, auth, id)
+	a, _, found, err := content_service.get_artifact_bounded(h.content, auth, id, 0)
+	if !found do return {}, false, err
+	v, v_err := content_service.get_artifact_version(h.content, auth, id, version, with_content)
+	if v_err.code != .None do return {}, false, v_err
+	a.size_bytes, a.mime, a.content_type, a.ext, a.sha256, a.content = v.size_bytes, v.mime, v.content_type, v.ext, v.sha256, v.content
+	return a, true, {}
+}
+
+// agent_action_artifact_update_handler uploads a new version of an artifact
+// (REQ-ART-V2): params {artifact_id, base_version, content | content_base64 |
+// inline_bytes, mime?, content_type?, ext?, sha256?, change_summary?}. The
+// author is the authenticated instance; 409 version_conflict on a stale base.
+agent_action_artifact_update_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	if size_err, too_large := artifact_request_too_large(req); too_large do return respond_error(size_err, req.request_id)
+	params := json_object_raw(req.body, "params", context.temp_allocator)
+	if params == "" do return respond_error(domain.domain_error(.Validation_Failed, "params object is required"), req.request_id)
+	artifact_id := json_string(params, "artifact_id", context.temp_allocator)
+	if artifact_id == "" do artifact_id = json_string(params, "artifact", context.temp_allocator)
+	if artifact_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "artifact_id is required"), req.request_id)
+	input, input_err := artifact_version_input_json(params)
+	if input_err.code != .None do return respond_error(input_err, req.request_id)
+	a, v, err := content_service.create_artifact_version(h.content, auth, artifact_id, input, content_service.artifact_author_agent(inst.agent_id, inst.agent_instance_id))
+	if err.code != .None do return respond_error(err, req.request_id)
+	publish_agent_action(h, inst, "artifact_update", fmt.tprintf("updated artifact \"%s\" to v%d", a.name, v.version_no))
+	publish_artifact_version_event(h.event_bus, string(a.owner_user_id), a, v, ARTIFACT_CHANGE_VERSION_CREATED)
+	b := strings.builder_make()
+	write_artifact_version_result_json(&b, a, v)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
+}
+
+// agent_action_artifact_versions_handler lists version metadata, newest first:
+// params {artifact_id, before?, limit?}.
+agent_action_artifact_versions_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	params := json_object_raw(req.body, "params")
+	artifact_id := json_string(params, "artifact_id")
+	if artifact_id == "" do artifact_id = json_string(params, "artifact")
+	if artifact_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "artifact_id is required"), req.request_id)
+	before := json_int(params, "before", 0)
+	limit := json_int(params, "limit", 50)
+	if before < 0 || limit < 1 do return respond_error(domain.domain_error(.Validation_Failed, "before and limit must be positive"), req.request_id)
+	rows, err := content_service.list_artifact_versions(h.content, auth, artifact_id, before, limit)
+	if err.code != .None do return respond_error(err, req.request_id)
+	publish_agent_action(h, inst, "artifact_versions", "listed artifact versions")
+	return respond_artifact_versions_page(rows, limit, req)
+}
+
+// agent_action_artifact_rollback_handler makes an older version the new head
+// v(N+1): params {artifact_id, target_version (alias version), base_version?,
+// change_summary?}.
+agent_action_artifact_rollback_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Agent_Action_Handlers)(ctx)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
+	if !ok do return resp
+	params := json_object_raw(req.body, "params")
+	artifact_id := json_string(params, "artifact_id")
+	if artifact_id == "" do artifact_id = json_string(params, "artifact")
+	if artifact_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "artifact_id is required"), req.request_id)
+	body, body_err := artifact_rollback_body(params)
+	if body_err.code != .None do return respond_error(body_err, req.request_id)
+	a, v, err := content_service.rollback_artifact(h.content, auth, artifact_id, body.target_version, body.base_version, body.change_summary, content_service.artifact_author_agent(inst.agent_id, inst.agent_instance_id))
+	if err.code != .None do return respond_error(err, req.request_id)
+	publish_agent_action(h, inst, "artifact_rollback", fmt.tprintf("rolled artifact \"%s\" back to v%d as v%d", a.name, v.rollback_of, v.version_no))
+	publish_artifact_version_event(h.event_bus, string(a.owner_user_id), a, v, ARTIFACT_CHANGE_ROLLED_BACK)
+	b := strings.builder_make()
+	write_artifact_version_result_json(&b, a, v)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
 }
 
 agent_action_artifact_content_handler :: proc(ctx: rawptr, req: Request) -> Response {
@@ -1428,7 +1514,9 @@ agent_action_artifact_content_handler :: proc(ctx: rawptr, req: Request) -> Resp
 	artifact_id := json_string(params, "artifact_id")
 	if artifact_id == "" do artifact_id = json_string(params, "artifact")
 	if artifact_id == "" do return respond_error(domain.domain_error(.Validation_Failed, "artifact_id is required"), req.request_id)
-	artifact, got, err := content_service.get_artifact(h.content, auth, artifact_id)
+	version, version_err := agent_action_artifact_version_param(params)
+	if version_err.code != .None do return respond_error(version_err, req.request_id)
+	artifact, got, err := agent_action_artifact_at_version(h, auth, artifact_id, version, true)
 	if !got do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "artifact_content", "read an artifact")
 	b := strings.builder_make()
@@ -1437,6 +1525,10 @@ agent_action_artifact_content_handler :: proc(ctx: rawptr, req: Request) -> Resp
 	strings.write_string(&b, "\",\"content_type\":\""); write_handler_json_string(&b, artifact.content_type)
 	strings.write_string(&b, "\",\"mime\":\""); write_handler_json_string(&b, artifact.mime)
 	strings.write_string(&b, "\",\"size_bytes\":"); strings.write_string(&b, fmt.tprintf("%d", artifact.size_bytes))
+	// The version served: the requested one, or the head's current_version.
+	served := version if version > 0 else artifact.current_version
+	if served > 0 { strings.write_string(&b, ",\"version_no\":"); strings.write_int(&b, served) }
+	if artifact.current_version > 0 { strings.write_string(&b, ",\"current_version\":"); strings.write_int(&b, artifact.current_version) }
 	strings.write_string(&b, ",\"content\":\""); write_handler_json_string(&b, artifact.content)
 	strings.write_string(&b, "\"}")
 	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 200)

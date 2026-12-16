@@ -36,6 +36,7 @@ ROUTE_BUDGET_OVERRIDES := [?]Route_Budget{
 	{"GET", "/api/v1/search", .Heavy, ""},
 	{"POST", "/api/v1/task-chains/search/relay", .Heavy, ""},
 	{"POST", "/api/v1/artifacts", .Heavy, ""},
+	{"POST", "/api/v1/artifacts/*/versions", .Heavy, ""}, // a new version is a full upload
 	{"*", "/api/v1/projects/*/fs/**", .Heavy, ""},
 	{"*", "/api/v1/projects/*/fs", .Heavy, ""},
 	{"*", "/api/v1/projects/*/vcs/**", .Heavy, ""},

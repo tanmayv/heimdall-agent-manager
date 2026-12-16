@@ -871,6 +871,8 @@ MIGRATION_298_EXTENSION_VERSION_SYNC :: #load("migrations/298_extension_version_
 // Per-owner budgets: plan_quotas and account_quota_overrides (key-value quotas).
 MIGRATION_BUDGETS_001_QUOTA_TABLES :: #load("migrations/budgets_001_quota_tables.sql", string)
 MIGRATION_BUDGETS_002_ACCOUNT_USAGE :: #load("migrations/budgets_002_account_usage.sql", string)
+// Immutable artifact versions, content-addressed history blobs (REQ-ART-V1..V6).
+MIGRATION_ARTIFACTS_001_VERSIONS :: #load("migrations/artifacts_001_versions.sql", string)
 
 MIGRATION_299_EXTENSION_VERSION_SYNC :: #load("migrations/299_extension_version_sync_0_5_113.sql", string)
 
@@ -1471,6 +1473,7 @@ migration_order :: [?]string {
 	"385_extension_version_sync_0_5_158.sql",
 	"386_extension_version_sync_0_5_159.sql",
 	"387_extension_version_sync_0_5_160.sql",
+	"artifacts_001_versions.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1561,6 +1564,12 @@ run_migrations :: proc(
 		}
 		// 215 commits atomically; repair a crash before its ledger insert.
 		if name == "215_bots_whatsapp.sql" && sqlite_object_exists(conn, "channel_push_events_pending") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// artifacts_001 commits atomically; its last index proves a commit that
+		// crashed before its ledger insert.
+		if name == "artifacts_001_versions.sql" && sqlite_object_exists(conn, "artifact_blobs_owner_hash") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -2232,6 +2241,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "300_extension_version_sync_0_5_114.sql" do return strings.clone(MIGRATION_300_EXTENSION_VERSION_SYNC)
 	if name == "299_extension_version_sync_0_5_113.sql" do return strings.clone(MIGRATION_299_EXTENSION_VERSION_SYNC)
 	if name == "budgets_002_account_usage.sql" do return strings.clone(MIGRATION_BUDGETS_002_ACCOUNT_USAGE)
+	if name == "artifacts_001_versions.sql" do return strings.clone(MIGRATION_ARTIFACTS_001_VERSIONS)
 	if name == "budgets_001_quota_tables.sql" do return strings.clone(MIGRATION_BUDGETS_001_QUOTA_TABLES)
 	if name == "298_extension_version_sync_0_5_112.sql" do return strings.clone(MIGRATION_298_EXTENSION_VERSION_SYNC)
 	if name == "297_extension_version_sync_0_5_111.sql" do return strings.clone(MIGRATION_297_EXTENSION_VERSION_SYNC)
