@@ -939,6 +939,11 @@ export function artifactChangedTags(artifactId: string): Array<{ type: string; i
   ];
 }
 
+/** Tags an `artifact_thread` resource_changed frame refreshes: that artifact's thread list. */
+export function artifactThreadChangedTags(artifactId: string): Array<{ type: string; id: string }> {
+  return artifactId ? [{ type: 'ArtifactAnnotations', id: artifactId }] : [];
+}
+
 function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
   const resource = String(payload.resource || '');
   const resourceId = String(payload.resource_id || '');
@@ -1108,6 +1113,13 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
     // case the payload fell through to `default: return` below and the correction was
     // silently dropped, which is precisely the class of update the deleted pollers
     // were papering over.
+    case 'artifact_thread': {
+      // A thread was created, replied to, resolved or deleted (REQ-ART-C4). The summary
+      // carries ids and the status only; open viewers refetch and decrypt locally.
+      const threadArtifactId = String(summary.artifact_id || '');
+      if (threadArtifactId) queueInvalidation(dispatch, artifactThreadChangedTags(threadArtifactId));
+      return;
+    }
     case 'artifact':
       // A new head version (version_created / rolled_back, content_handlers.odin
       // publish_artifact_version_event). The summary carries ids and numbers only.

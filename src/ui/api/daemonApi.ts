@@ -642,6 +642,51 @@ export async function rollbackArtifact({ daemonUrl, clientToken, artifactId, tar
   });
 }
 
+// ---- Anchored comment threads (REQ-ART-C2) -----------------------------------------
+// Bodies and anchor quote fields must already be vault-sealed; mentions[] ids, anchor
+// structure (coords, selector, page_path, lines) and statuses are plaintext.
+
+type ArtifactThreadAuth = { daemonUrl: string; clientToken: string; artifactId: string };
+
+function artifactThreadsUrl(daemonUrl: string, artifactId: string, rest = '') {
+  return joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/threads${rest}`);
+}
+
+/** GET /api/v1/artifacts/:id/threads — every thread (all versions) with its comments. */
+export async function listArtifactThreads({ daemonUrl, clientToken, artifactId, status = '', limit = 0 }: ArtifactThreadAuth & { status?: '' | 'open' | 'resolved'; limit?: number }) {
+  const params = new URLSearchParams();
+  if (status) params.set('status', status);
+  if (limit > 0) params.set('limit', String(limit));
+  const query = params.toString();
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, query ? `?${query}` : ''), { headers: bearerHeaders(clientToken) });
+}
+
+/** POST /api/v1/artifacts/:id/threads — one new thread with its first comment. */
+export async function createArtifactThread({ daemonUrl, clientToken, artifactId, thread }: ArtifactThreadAuth & { thread: Record<string, unknown> }) {
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId), { method: 'POST', headers: bearerHeaders(clientToken), body: thread });
+}
+
+/** POST /api/v1/artifacts/:id/threads/:tid/replies */
+export async function replyArtifactThread({ daemonUrl, clientToken, artifactId, threadId, reply }: ArtifactThreadAuth & { threadId: string; reply: Record<string, unknown> }) {
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, `/${encodeURIComponent(threadId)}/replies`), { method: 'POST', headers: bearerHeaders(clientToken), body: reply });
+}
+
+/** PATCH /api/v1/artifacts/:id/threads/:tid — resolve (with the version that addressed it) or reopen. */
+export async function setArtifactThreadStatus({ daemonUrl, clientToken, artifactId, threadId, status, resolvedInVersion }: ArtifactThreadAuth & { threadId: string; status: 'open' | 'resolved'; resolvedInVersion?: number | null }) {
+  const body: Record<string, unknown> = { status };
+  if (status === 'resolved' && resolvedInVersion && resolvedInVersion > 0) body.resolved_in_version = resolvedInVersion;
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, `/${encodeURIComponent(threadId)}`), { method: 'PATCH', headers: bearerHeaders(clientToken), body });
+}
+
+/** POST /api/v1/artifacts/:id/review-batch — many threads/replies, one coalesced wake per mentioned agent. */
+export async function submitArtifactReviewBatch({ daemonUrl, clientToken, artifactId, threads, replies }: ArtifactThreadAuth & { threads: Record<string, unknown>[]; replies: Record<string, unknown>[] }) {
+  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/review-batch`), {
+    method: 'POST',
+    headers: bearerHeaders(clientToken),
+    body: { threads, replies },
+  });
+}
+
 export async function deleteArtifact({ daemonUrl, clientToken, artifactId }: { daemonUrl: string; clientToken: string; artifactId: string }) {
   // UI-10: DELETE /api/v1/artifacts/{id} is the Hub rewrite route (Bearer auth,
   // returns 204 No Content). Legacy POST /artifacts/delete is unserved by the Hub.
