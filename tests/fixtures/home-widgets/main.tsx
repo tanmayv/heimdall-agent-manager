@@ -13,6 +13,7 @@ import FleetWidget from '../../../src/ui/components/home/FleetWidget';
 import RecallWidget from '../../../src/ui/components/home/RecallWidget';
 import TokenUsageWidget from '../../../src/ui/components/home/TokenUsageWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
+import SettingsModal from '../../../src/ui/components/settings/SettingsModal';
 import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, tokenUsageFixture, type RecallFixtureState, type TokenUsageFixtureState } from './homeWidgetFixtures';
 import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
 import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
@@ -145,7 +146,8 @@ function renderFixture(user: string | null = fixtureUser) {
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
       token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
-    }} /> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
+    }} /> : params.has('settings') ? <SettingsModal open onOpenChange={() => {}} initialTab={params.get('settings') || undefined} user={{ user_id: fixtureUser, name: 'Fixture user' }} />
+    : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}
 </main></div></Provider>);

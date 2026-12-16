@@ -84,7 +84,7 @@ async function postChallenge(payload) {
 // ---- Shared pieces -----------------------------------------------------------
 function flowHead(challenge, subtitle) {
   // flow_info.title is the blueprint's own flow title, so copy edits there flow through.
-  const title = challenge.flow_info?.title || 'Heimdall';
+  const title = challenge.flow_info?.title || 'Ninjy';
   return el('div', { cls: 'flow-head' }, [
     el('h1', { cls: 'flow-title', text: title }),
     subtitle ? el('p', { cls: 'flow-sub', text: subtitle }) : null,
@@ -305,7 +305,7 @@ const STAGES = {
     nodes.push(otherErrors(c, fields.map((f) => f.field_key)));
     nodes.push(submitButton('Continue'));
     const form = el('form', { novalidate: true }, nodes);
-    return [flowHead(c, 'Create your Heimdall account.'),
+    return [flowHead(c, 'Create your Ninjy account.'),
       onSubmit(form, () => {
         const out = { component: c.component };
         for (const [k, read] of inputs) out[k] = read();
@@ -330,7 +330,7 @@ const STAGES = {
       otherErrors(c, ['code']),
       submitButton('Continue'),
     ]);
-    return [flowHead(c, 'Create your Heimdall account.'),
+    return [flowHead(c, 'Create your Ninjy account.'),
       onSubmit(form, () => ({ component: c.component, code: input.value.trim() }))];
   },
 
@@ -344,7 +344,7 @@ const STAGES = {
       submitButton('I have saved these codes'),
       otherErrors(c, []),
     ]);
-    return [flowHead(c, 'Create your Heimdall account.'), onSubmit(form, () => ({ component: c.component }))];
+    return [flowHead(c, 'Create your Ninjy account.'), onSubmit(form, () => ({ component: c.component }))];
   },
 
   // "Stay signed in?" — answered here rather than handed to the stock UI. Declining still
