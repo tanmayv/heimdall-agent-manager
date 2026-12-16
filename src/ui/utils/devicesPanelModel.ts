@@ -43,6 +43,9 @@ async function rowFingerprint(d: { sign_public_key: string; ecdh_public_key?: st
   }
 }
 
+/** `approvedByLabel` of the device that created the account's vault (it approved itself). */
+export const FIRST_DEVICE_LABEL = 'first device on this account';
+
 export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: string): Promise<DeviceRow[]> {
   const rows: DeviceRow[] = [];
   const labelOf = (id: string) => chain.everApproved.get(id)?.label || id;
@@ -55,7 +58,7 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
       label: d.label || d.device_id,
       fingerprint: await rowFingerprint(d),
       status: 'approved',
-      approvedByLabel: d.approved_by_device_id === d.device_id ? '(account root)' : labelOf(d.approved_by_device_id),
+      approvedByLabel: d.approved_by_device_id === d.device_id ? FIRST_DEVICE_LABEL : labelOf(d.approved_by_device_id),
       lastSeenAt: String(d.row.last_seen_at ?? ''),
       addedAt: String(d.row.approved_at || d.row.created_at || ''),
       approvedDeviceLabels: [...chain.trusted.values()]
@@ -66,7 +69,7 @@ export async function buildDeviceRows(chain: VerifiedChain, currentDeviceId: str
       bridgeId: String(d.row.bridge_id ?? ''),
       isCurrent,
       canRevoke: !isCurrent && !lastApprover,
-      revokeBlockedReason: isCurrent ? 'This device' : lastApprover ? 'Only other approver (create a recovery key first)' : '',
+      revokeBlockedReason: isCurrent ? 'This device' : lastApprover ? (d.kind === 'recovery' ? 'Only other approver: add another device before revoking your recovery key' : 'Only other approver: add another device or a recovery key first') : '',
       canDeny: false,
     });
   }

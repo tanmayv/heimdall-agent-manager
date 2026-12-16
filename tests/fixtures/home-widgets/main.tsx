@@ -4,6 +4,11 @@ import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { heimdallApi } from '../../../src/ui/api/heimdallApi';
 import vault from '../../../src/ui/store/vaultSlice';
+import deviceVault, { deviceVaultStatusChanged } from '../../../src/ui/store/deviceVaultSlice';
+import { RecoveryKeySection } from '../../../src/ui/components/settings/RecoveryKeySection';
+import { AccountFingerprintSection, DevicesList } from '../../../src/ui/components/settings/DevicesPanel';
+import { VaultNotices } from '../../../src/ui/components/devices/VaultNotices';
+import { FIRST_DEVICE_LABEL } from '../../../src/ui/utils/devicesPanelModel';
 import HomePage, { HomeDashboard } from '../../../src/ui/components/home/HomePage';
 import { AuthUserProvider } from '../../../src/ui/components/auth/AuthUserContext';
 import ActivityWidget from '../../../src/ui/components/home/ActivityWidget';
@@ -14,13 +19,14 @@ import RecallWidget from '../../../src/ui/components/home/RecallWidget';
 import TokenUsageWidget from '../../../src/ui/components/home/TokenUsageWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
 import SettingsModal from '../../../src/ui/components/settings/SettingsModal';
+import NoBridgeOnline from '../../../src/ui/components/chat/launcher/NoBridgeOnline';
 import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, tokenUsageFixture, type RecallFixtureState, type TokenUsageFixtureState } from './homeWidgetFixtures';
 import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
 import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
 import { createLocalHomeLayoutAdapter, HomeLayoutConflict } from '../../../src/ui/components/home/homeLayout';
 import '../../../src/ui/styles.css';
 
-const store = configureStore({ reducer: { vault, [heimdallApi.reducerPath]: heimdallApi.reducer }, middleware: (getDefault) => getDefault({ serializableCheck: false }).concat(heimdallApi.middleware) });
+const store = configureStore({ reducer: { vault, deviceVault, [heimdallApi.reducerPath]: heimdallApi.reducer }, middleware: (getDefault) => getDefault({ serializableCheck: false }).concat(heimdallApi.middleware) });
 const params = new URLSearchParams(location.search);
 // Isolated API boundary: screenshots exercise the production Fleet/chain UI without
 // contacting a Hub or restarting a live instance.
@@ -28,6 +34,15 @@ const fixtureFleet = fleetFromWire(fleetFixture());
 const fleetState = params.get('fleet-state') || 'normal';
 // /me/widgets/* state for the Activity, Uptime, Recall and Token usage widgets: live | opted-out | empty | waiting | error.
 const widgetState = params.get('widget-state') || 'live';
+// ?first-run: a brand-new account (no bridges, chains or conversations); the real
+// HomePage then shows the Getting-started checklist. ?no-bridge[=offline] renders
+// the launcher's full-screen no-bridge state (first-run, or two offline bridges).
+const firstRun = params.has('first-run');
+const noBridge = params.get('no-bridge');
+const OFFLINE_BRIDGES = [
+  { bridge_id: 'b_river', label: 'riverwood', machine_os: 'linux', status: 'offline', runtime_connected: false, last_seen_at: new Date(Date.now() - 3 * 3600_000).toISOString() },
+  { bridge_id: 'b_dawn', label: 'dawnstar', machine_os: 'darwin', status: 'offline', runtime_connected: false, last_seen_at: new Date(Date.now() - 26 * 3600_000).toISOString() },
+];
 /** Pinned clock so "Updated ..." reads the same in every capture. */
 const RECALL_NOW = Date.UTC(2026, 11, 6, 9, 12);
 let fixtureUser = 'home-visual-fixture';
@@ -63,7 +78,8 @@ window.fetch = async (input, init) => {
   }
   const bridge = fixtureFleet.find((b) => path.includes('/' + b.id + '/')) || fixtureFleet[0];
   let data: any;
-  if (path === '/api/v1/task-chains') data = [0, 1, 2].flatMap((page) => chainsFixture(page).chains);
+  if (firstRun && (path === '/api/v1/bridges' || path === '/api/v1/task-chains' || path === '/api/v1/chats')) data = path === '/api/v1/bridges' ? { bridges: [] } : [];
+  else if (path === '/api/v1/task-chains') data = [0, 1, 2].flatMap((page) => chainsFixture(page).chains);
   else if (path.startsWith('/api/v1/task-chains/')) {
     const id = decodeURIComponent(path.split('/')[4]);
     const detail = chainDetailFixture(id);
@@ -135,6 +151,27 @@ function WidgetMatrix() {
     </div>
   </div>;
 }
+/**
+ * ?recovery-key: Settings › Devices pieces for a ready vault with no recovery key (the
+ * real RecoveryKeySection with a fake vault call, device rows, the fingerprint block)
+ * and the app's vault notices. &auto starts creation as "Set up now" does.
+ */
+const recoveryKeyMode = params.has('recovery-key');
+if (recoveryKeyMode) store.dispatch(deviceVaultStatusChanged({ status: 'ready', userId: 'usr_fixture', accountFingerprint: 'K7QF-2M9D-XR4T' } as any));
+const DEVICE_ROWS: any[] = [
+  { deviceId: 'dev_me', kind: 'browser', label: 'Chrome on MacBook', fingerprint: 'H3KD-9QWE', status: 'approved', approvedByLabel: FIRST_DEVICE_LABEL, lastSeenAt: '', addedAt: '2026-12-16T09:00:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: true, canRevoke: false, revokeBlockedReason: 'This device', canDeny: false },
+  { deviceId: 'dev_phone', kind: 'browser', label: 'Safari on iPhone', fingerprint: 'P8ZL-4TYU', status: 'approved', approvedByLabel: 'Chrome on MacBook', lastSeenAt: '2026-12-16T08:40:00Z', addedAt: '2026-12-15T18:00:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: false, canRevoke: true, revokeBlockedReason: '', canDeny: false },
+  { deviceId: 'dev_rk', kind: 'recovery', label: 'Recovery key', fingerprint: 'R2VN-7CXB', status: 'approved', approvedByLabel: 'Chrome on MacBook', lastSeenAt: '', addedAt: '2026-12-16T09:05:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: false, canRevoke: false, revokeBlockedReason: 'Only other approver: add another device before revoking your recovery key', canDeny: false },
+];
+function RecoveryKeyFixture() {
+  // DevicesPanel reloads the verified rows after a change; here the key simply exists then.
+  const [hasKey, setHasKey] = useState(false);
+  return <div style={{ maxWidth: 720, display: 'flex', flexDirection: 'column', gap: 24, padding: 24 }} data-debug-id="recovery-key-fixture">
+    <RecoveryKeySection hasRecoveryKey={hasKey} onChanged={() => { setHasKey(true); store.dispatch(deviceVaultStatusChanged({ status: 'ready', hasRecoveryKey: true } as any)); }} autoStart={params.has('auto')} createKey={() => new Promise((resolve) => setTimeout(resolve, 400))} />
+    <DevicesList rows={DEVICE_ROWS} />
+    <AccountFingerprintSection fingerprint="K7QF-2M9D-XR4T" directoryVersion={12} headHash="9f2c41d0a7e3" />
+  </div>;
+}
 const fixtureRoot = createRoot(document.getElementById('root')!);
 function renderFixture(user: string | null = fixtureUser) {
   fixtureRoot.render(user === null ? null : <Provider store={store}><div className="fixture-shell"><aside className="fixture-sidebar">Ninjy</aside><main className="fixture-main">
@@ -146,8 +183,10 @@ function renderFixture(user: string | null = fixtureUser) {
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
       token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
-    }} /> : params.has('settings') ? <SettingsModal open onOpenChange={() => {}} initialTab={params.get('settings') || undefined} user={{ user_id: fixtureUser, name: 'Fixture user' }} />
-    : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
+    }} /> : recoveryKeyMode ? <><RecoveryKeyFixture /><VaultNotices /></> : params.has('settings') ? <SettingsModal open onOpenChange={() => {}} initialTab={params.get('settings') || undefined} user={{ user_id: fixtureUser, name: 'Fixture user' }} />
+    : params.has('matrix') ? <WidgetMatrix /> : noBridge !== null ? <div style={{ maxWidth: 760, margin: '0 auto', paddingTop: 96 }}>
+      <NoBridgeOnline bridges={noBridge === 'offline' ? OFFLINE_BRIDGES : []} onCheckAgain={() => {}} desktopManager={null} />
+    </div> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}
 </main></div></Provider>);
