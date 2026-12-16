@@ -5,6 +5,13 @@ import { formatCount } from './statusBarModel';
 
 const plural = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
+/** What the NOR/INS badge means, for its tooltip (FTF W01: the bare badge was cryptic). */
+export function shortcutModeHint(mode: string): string {
+  return mode === 'normal'
+    ? 'Normal mode: single-key keyboard shortcuts are on. Press ? to see them. Typing in a text field switches to Insert mode.'
+    : 'Insert mode: you are typing in a text field, so single-key shortcuts are off. Leave the field to turn them back on.';
+}
+
 /** Vim-style shortcut mode, derived from focus and the one-shot editable override. */
 export const shortcutModeModule: StatusBarModuleDef = {
   id: 'shortcut-mode',
@@ -19,7 +26,7 @@ export const shortcutModeModule: StatusBarModuleDef = {
         data-mode={data.shortcutMode}
         role="status"
         aria-label={`Shortcut mode: ${fullLabel}`}
-        title={`${fullLabel} shortcut mode`}
+        title={shortcutModeHint(data.shortcutMode)}
         className={`inline-flex items-center px-1.5 font-bold tracking-wide ${compact ? 'text-[13px]' : 'text-[11px]'} ${
           normal ? 'text-info' : 'text-accent'
         }`}

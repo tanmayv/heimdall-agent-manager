@@ -5,7 +5,7 @@
   <!-- No zooming on mobile: user-scalable=no covers Android; iOS needs the 16px
        input font-size in .field, since it ignores the meta since iOS 10. -->
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>Sign in · Heimdall</title>
+  <title>Sign in · Ninjy</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -216,13 +216,13 @@
   <canvas id="rain" aria-hidden="true"></canvas>
 
   <header>
-    <span class="brand" aria-label="Heimdall">
+    <span class="brand" aria-label="Ninjy">
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="9.5" stroke="var(--accent)" stroke-width="1.2"/>
         <circle cx="12" cy="12" r="3" fill="var(--accent)"/>
         <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" stroke="var(--accent)" stroke-width="1.2" stroke-linecap="round" opacity=".6"/>
       </svg>
-      Heimdall
+      Ninjy
     </span>
   </header>
 
@@ -797,7 +797,7 @@ async function postChallenge(payload) {
 // ---- Shared pieces -----------------------------------------------------------
 function flowHead(challenge, subtitle) {
   // flow_info.title is the blueprint's own flow title, so copy edits there flow through.
-  const title = challenge.flow_info?.title || 'Heimdall';
+  const title = challenge.flow_info?.title || 'Ninjy';
   return el('div', { cls: 'flow-head' }, [
     el('h1', { cls: 'flow-title', text: title }),
     subtitle ? el('p', { cls: 'flow-sub', text: subtitle }) : null,
@@ -1018,7 +1018,7 @@ const STAGES = {
     nodes.push(otherErrors(c, fields.map((f) => f.field_key)));
     nodes.push(submitButton('Continue'));
     const form = el('form', { novalidate: true }, nodes);
-    return [flowHead(c, 'Create your Heimdall account.'),
+    return [flowHead(c, 'Create your Ninjy account.'),
       onSubmit(form, () => {
         const out = { component: c.component };
         for (const [k, read] of inputs) out[k] = read();
@@ -1043,7 +1043,7 @@ const STAGES = {
       otherErrors(c, ['code']),
       submitButton('Continue'),
     ]);
-    return [flowHead(c, 'Create your Heimdall account.'),
+    return [flowHead(c, 'Create your Ninjy account.'),
       onSubmit(form, () => ({ component: c.component, code: input.value.trim() }))];
   },
 
@@ -1057,7 +1057,7 @@ const STAGES = {
       submitButton('I have saved these codes'),
       otherErrors(c, []),
     ]);
-    return [flowHead(c, 'Create your Heimdall account.'), onSubmit(form, () => ({ component: c.component }))];
+    return [flowHead(c, 'Create your Ninjy account.'), onSubmit(form, () => ({ component: c.component }))];
   },
 
   // "Stay signed in?" — answered here rather than handed to the stock UI. Declining still

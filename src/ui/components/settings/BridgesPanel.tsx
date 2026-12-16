@@ -68,6 +68,17 @@ function ProviderLogos({ bridge }: { bridge: Bridge }) {
 // delivery, diagnostics, and rename / remove. The desktop app adds a "This machine"
 // card; only it can uninstall (a live bridge uninstalls itself, an offline one is revoked).
 export interface BridgeSettingsHeading { title: string; description: string; breadcrumb: string; focusKey: string }
+/** "1 of 3 bridges on your plan" (FTF W03: "0 of 1 enabled" did not say what the 1 was). */
+export function bridgePlanUsageLabel(enabled: number, maxBridges: number): string {
+  if (maxBridges < 0) return `${enabled} ${enabled === 1 ? 'bridge' : 'bridges'} · unlimited on your plan`;
+  return `${enabled} of ${maxBridges} ${maxBridges === 1 ? 'bridge' : 'bridges'} on your plan`;
+}
+
+export function bridgePlanUsageHint(maxBridges: number): string {
+  if (maxBridges < 0) return 'Your plan has no limit on bridges.';
+  return `Your plan includes up to ${maxBridges} ${maxBridges === 1 ? 'bridge' : 'bridges'}. Bridges over the limit are turned off until you upgrade in Account.`;
+}
+
 export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingChange }: {
   bridgeId?: string;
   onHeadingChange?: (heading: BridgeSettingsHeading) => void;
@@ -151,8 +162,8 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
           <Text as="div" role="overline" tone="muted">Your bridges ({bridges.length})</Text>
           <span className="flex items-center gap-3">
-            <Text as="span" role="caption" tone="muted" data-debug-id="settings-bridges-usage">
-              {bridges.filter((b) => !b.plan_disabled_at).length} of {entitlements.max_bridges < 0 ? 'unlimited' : entitlements.max_bridges} enabled
+            <Text as="span" role="caption" tone="muted" data-debug-id="settings-bridges-usage" title={bridgePlanUsageHint(entitlements.max_bridges)}>
+              {bridgePlanUsageLabel(bridges.filter((b) => !b.plan_disabled_at).length, entitlements.max_bridges)}
             </Text>
             {bridges.length > 0 ? <Button size="sm" variant="secondary" data-debug-id="settings-bridges-add-btn" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}>{addOpen ? 'Hide' : 'Add a bridge'}</Button> : null}
           </span>

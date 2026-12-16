@@ -18,6 +18,7 @@ import FleetWidget from '../../../src/ui/components/home/FleetWidget';
 import RecallWidget from '../../../src/ui/components/home/RecallWidget';
 import TokenUsageWidget from '../../../src/ui/components/home/TokenUsageWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
+import SettingsModal from '../../../src/ui/components/settings/SettingsModal';
 import NoBridgeOnline from '../../../src/ui/components/chat/launcher/NoBridgeOnline';
 import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, tokenUsageFixture, type RecallFixtureState, type TokenUsageFixtureState } from './homeWidgetFixtures';
 import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
@@ -182,7 +183,8 @@ function renderFixture(user: string | null = fixtureUser) {
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
       token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
-    }} /> : recoveryKeyMode ? <><RecoveryKeyFixture /><VaultNotices /></> : params.has('matrix') ? <WidgetMatrix /> : noBridge !== null ? <div style={{ maxWidth: 760, margin: '0 auto', paddingTop: 96 }}>
+    }} /> : recoveryKeyMode ? <><RecoveryKeyFixture /><VaultNotices /></> : params.has('settings') ? <SettingsModal open onOpenChange={() => {}} initialTab={params.get('settings') || undefined} user={{ user_id: fixtureUser, name: 'Fixture user' }} />
+    : params.has('matrix') ? <WidgetMatrix /> : noBridge !== null ? <div style={{ maxWidth: 760, margin: '0 auto', paddingTop: 96 }}>
       <NoBridgeOnline bridges={noBridge === 'offline' ? OFFLINE_BRIDGES : []} onCheckAgain={() => {}} desktopManager={null} />
     </div> : <HomePage />}
   </AuthUserProvider>

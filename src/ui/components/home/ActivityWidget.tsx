@@ -34,7 +34,7 @@ export function ActivityWidget({ resource: supplied, load }: ActivityWidgetProps
     {resource.status !== 'ready' ? <WidgetState status={resource.status} name="Activity" message={resource.status === 'error' ? resource.message : undefined} onRetry={retry} /> : <>
       {firstRun && !data!.summary.activeDays ? <Text role="body-sm" tone="muted" className="home-activity-first-run" data-debug-id="home-activity-first-run">Your activity shows here once your agents start working.</Text> : <div className="home-activity-stats">
         <WidgetStat label={data!.kind === 'counter' ? 'Last 12 months' : 'Daily average'} value={data!.kind === 'counter' ? data!.summary.total : data!.summary.average?.toFixed(1)} detail={selected.unit} />
-        <WidgetStat label="Busiest day" value={data!.summary.best.value} detail={data!.summary.best.date ? format(data!.summary.best.date) : 'No activity yet'} />
+        <WidgetStat label="Busiest day" value={data!.summary.best.value > 0 ? data!.summary.best.value : '—'} detail={data!.summary.best.value > 0 && data!.summary.best.date ? format(data!.summary.best.date) : 'No activity yet'} />
         <WidgetStat label="Active days" value={data!.summary.activeDays} detail="days with activity" />
         <WidgetStat label="Current streak" value={`${data!.summary.streakDays} days`} detail="through today" />
       </div>}
