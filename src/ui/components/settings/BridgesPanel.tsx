@@ -15,6 +15,7 @@ import type { Tone } from '@ui';
 import ProviderIcon from '../providers/ProviderIcon';
 import ProviderProfilesSurface from '../providers/ProviderProfilesSurface';
 import ThisMachineCard from './ThisMachineCard';
+import AddBridgeCard from './AddBridgeCard';
 import BridgeAutoUpdateToggle from './BridgeAutoUpdateToggle';
 import BridgeSemanticSearch from './BridgeSemanticSearch';
 import BridgeBrowserSettings from './BridgeBrowserSettings';
@@ -89,6 +90,7 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
   const [renameValue, setRenameValue] = useState('');
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
 
   const refetchBridges = useCallback(() => { void bridgesQuery.refetch(); }, [bridgesQuery.refetch]);
   const bridges: Bridge[] = (bridgesQuery.data?.bridges || [])
@@ -148,12 +150,15 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
       <div data-debug-id="settings-bridges-list" className="mt-6">
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
           <Text as="div" role="overline" tone="muted">Your bridges ({bridges.length})</Text>
-          <Text as="span" role="caption" tone="muted" data-debug-id="settings-bridges-usage">
-            {bridges.filter((b) => !b.plan_disabled_at).length} of {entitlements.max_bridges < 0 ? 'unlimited' : entitlements.max_bridges} enabled
-          </Text>
+          <span className="flex items-center gap-3">
+            <Text as="span" role="caption" tone="muted" data-debug-id="settings-bridges-usage">
+              {bridges.filter((b) => !b.plan_disabled_at).length} of {entitlements.max_bridges < 0 ? 'unlimited' : entitlements.max_bridges} enabled
+            </Text>
+            {bridges.length > 0 ? <Button size="sm" variant="secondary" data-debug-id="settings-bridges-add-btn" aria-expanded={addOpen} onClick={() => setAddOpen((v) => !v)}>{addOpen ? 'Hide' : 'Add a bridge'}</Button> : null}
+          </span>
         </div>
         {bridgesQuery.isFetching && bridges.length === 0 ? <Text role="body-sm" tone="muted">Loading bridges…</Text>
-          : bridges.length === 0 ? <div data-debug-id="settings-bridges-empty" className="rounded-xl border border-dashed border-subtle p-4 text-center text-sm text-muted">No bridges yet.</div>
+          : bridges.length === 0 ? <div data-debug-id="settings-bridges-empty"><AddBridgeCard /></div>
           : <div className="grid grid-cols-1 gap-2">
             {bridges.map((bridge) => {
               const id = idOf(bridge);
@@ -170,6 +175,7 @@ export default function BridgesPanel({ bridgeId: routeBridgeId = '', onHeadingCh
               </button>;
             })}
           </div>}
+        {bridges.length > 0 && addOpen ? <div className="mt-3"><AddBridgeCard /></div> : null}
       </div>
     </>
   );
