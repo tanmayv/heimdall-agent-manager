@@ -200,3 +200,58 @@ test_artifact_versions_agent_actions :: proc(t: ^testing.T) {
 	after := agent_action_artifact_content_handler(&x.f.ah, wire_agent_request(x.f, "artifact/content", fmt.tprintf(`{{"agent_instance_id":"inst_wire_tb2","params":{{"artifact_id":"%s"}}}}`, id)))
 	testing.expect(t, strings.contains(after.body, `"content":"agent v1"`))
 }
+
+// Review blocker regression: PATCH metadata must never write a stale head back
+// over a version committed after the caller read the row. A stale read, then a
+// new version, then PATCH: the head, every version's bytes, current_version and
+// the storage total are unchanged; only the name moves.
+@(test)
+test_artifact_patch_metadata_never_overwrites_a_newer_version :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	x := av_setup(t, "artifact-versions-patch-race")
+	defer wire_teardown(x.f)
+	created := create_artifact_handler(&x.ch, wire_cookie_request(x.f, "POST", "/api/v1/artifacts", `{"name":"doc.md","content":"version one"}`))
+	if !testing.expect_value(t, created.status, 201) do return
+	art: struct { data: struct { artifact_id: string } }
+	testing.expect(t, json.unmarshal_string(created.body, &art, .JSON, context.temp_allocator) == nil)
+	id := art.data.artifact_id
+	base := fmt.tprintf("/api/v1/artifacts/%s", id)
+	owner := string(x.f.owner)
+
+	// The PATCH caller's (stale) view of the row, taken before the version write.
+	stale, found, _ := iface.content_get_artifact(&x.repo, id)
+	testing.expect(t, found && stale.content == "version one")
+	up := create_artifact_version_handler(&x.ch, wire_cookie_request(x.f, "POST", strings.concatenate({base, "/versions"}), `{"base_version":1,"content":"version two, longer"}`))
+	if !testing.expect_value(t, up.status, 201) do return
+	used_before := av_storage_used(x, owner)
+
+	// Deterministic race guard: PATCH must not write the payload columns at all
+	// (a read-modify-write would carry the stale head into this window).
+	testing.expect(t, sqlite.exec(&x.f.conn, `CREATE TEMP TRIGGER patch_writes_no_payload BEFORE UPDATE OF content, size_bytes, sha256, mime, content_type, ext ON main.artifacts BEGIN SELECT RAISE(ABORT, 'PATCH wrote the artifact payload'); END;`))
+	patched := patch_artifact_handler(&x.ch, wire_cookie_request(x.f, "PATCH", base, `{"name":"renamed.md","description":"d"}`))
+	testing.expect(t, sqlite.exec(&x.f.conn, "DROP TRIGGER temp.patch_writes_no_payload;"))
+	if !testing.expectf(t, patched.status == 200, "patch: %d %s", patched.status, patched.body) do return
+	testing.expect(t, strings.contains(patched.body, `"name":"renamed.md"`) && strings.contains(patched.body, `"current_version":2`))
+	head, _, _ := iface.content_get_artifact(&x.repo, id)
+	testing.expect_value(t, head.content, "version two, longer")
+	testing.expect_value(t, head.size_bytes, len("version two, longer"))
+	testing.expect_value(t, head.current_version, 2)
+	testing.expect_value(t, head.name, "renamed.md")
+	testing.expect_value(t, av_storage_used(x, owner), used_before)
+	// v2 stays readable after it becomes history (its hash was not cleared).
+	up3 := create_artifact_version_handler(&x.ch, wire_cookie_request(x.f, "POST", strings.concatenate({base, "/versions"}), `{"base_version":2,"content":"version three"}`))
+	testing.expect_value(t, up3.status, 201)
+	testing.expect_value(t, artifact_content_handler(&x.ch, av_get(x, strings.concatenate({base, "/content"}), "version=1")).body, "version one")
+	testing.expect_value(t, artifact_content_handler(&x.ch, av_get(x, strings.concatenate({base, "/content"}), "version=2")).body, "version two, longer")
+	testing.expect_value(t, artifact_content_handler(&x.ch, av_get(x, strings.concatenate({base, "/content"}), "version=3")).body, "version three")
+	// PATCH of a missing or foreign artifact is a 404, not an empty error.
+	testing.expect_value(t, patch_artifact_handler(&x.ch, wire_cookie_request(x.f, "PATCH", "/api/v1/artifacts/art_missing", `{"name":"x"}`)).status, 404)
+}
+
+@(private = "file")
+av_storage_used :: proc(x: ^Av_Fixture, owner: string) -> int {
+	uimpl: sqlite.Usage_Repo_SQLite
+	urepo := sqlite.new_usage_repository(&uimpl, &x.f.conn)
+	used, _ := iface.usage_used(&urepo, owner, iface.USAGE_STORAGE_ARTIFACTS)
+	return used
+}

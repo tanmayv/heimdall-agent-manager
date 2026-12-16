@@ -526,7 +526,12 @@ list_artifacts :: proc(s: ^Content_Service, auth: contracts.Auth_Context, filter
 	return iface.content_list_artifacts(s.content, owner, f)
 }
 get_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Artifact,bool,domain.Domain_Error){ a,ok,err:=iface.content_get_artifact(s.content,id); if !ok do return {},false,err; if ok2,e:=ownership.require_owner(auth,a.owner_user_id); !ok2 do return {},false,e; return a,true,{} }
-update_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id,name,description:string)->(domain.Artifact,bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return {},false,err; if name!="" do a.name=name; if description!="" do a.description=description; a.updated_at=platform.clock_now(s.clock); return iface.content_save_artifact(s.content,a) }
+// update_artifact changes name/description only (PATCH). It must never write
+// the row back: a version write committing between a read and that write
+// would be overwritten with the stale head payload (REQ-ART-V1). The SQLite
+// repository updates the two fields in one statement under the tx gate; the
+// read-modify-write fallback remains only for repositories without it (fakes).
+update_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id,name,description:string)->(domain.Artifact,bool,domain.Domain_Error){ if s.content!=nil && s.content.update_artifact_metadata!=nil && s.content.get_artifact_bounded!=nil do return update_artifact_bounded(s,auth,id,name,description); a,ok,err:=get_artifact(s,auth,id); if !ok do return {},false,err; if name!="" do a.name=name; if description!="" do a.description=description; a.updated_at=platform.clock_now(s.clock); return iface.content_save_artifact(s.content,a) }
 delete_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return false,err; return iface.content_delete_artifact(s.content,a.artifact_id,a.owner_user_id) }
 
 // ---- Artifact versions (REQ-ART-V1..V4, V6) --------------------------------
