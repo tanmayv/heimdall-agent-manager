@@ -396,6 +396,15 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "show")}
 	case "agent.artifact.content":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "content")}
+	// Anchored artifact comment threads (REQ-ART-C2): bodies stay sealed end to end.
+	case "agent.artifact.threads.list":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "list")}
+	case "agent.artifact.threads.create":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "create")}
+	case "agent.artifact.threads.reply":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "reply")}
+	case "agent.artifact.threads.resolve":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "resolve")}
 
 	// ---- cards ------------------------------------------------------------
 	case "agent.cards.create":
@@ -488,6 +497,7 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
 	     "agent.artifact.content",
+	     "agent.artifact.threads.list", "agent.artifact.threads.create", "agent.artifact.threads.reply", "agent.artifact.threads.resolve",
 	     // automations
          "agent.automations.webhooks.update",
          "agent.automations.webhooks.create",
