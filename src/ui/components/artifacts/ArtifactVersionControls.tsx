@@ -1,14 +1,15 @@
 /**
- * Artifact version UI for ArtifactViewer (REQ-ART-U2): the version switcher, the
- * banner shown on a historical version (Jump to latest, Restore as new version), and
- * the Compare view (a line diff with the previous version).
+ * Artifact version UI for ArtifactViewer (REQ-ART-U2): a subtle header version
+ * trigger opening a desktop popover or mobile bottom sheet, the banner shown on a
+ * historical version (Jump to latest, Restore as new version), and the Compare
+ * view (a line diff with the previous version).
  *
- * Ninjy DESIGN.md: neutral surfaces with 1px borders (no shadows), the gold accent
- * only on the active Compare toggle and focus rings, status colour always paired with
- * a sign and a word, >=44px targets, wrapping text so 360px never scrolls sideways.
+ * Ninjy DESIGN.md: neutral surfaces with 1px borders, the gold accent only on
+ * active Compare/open states and focus rings, status colour always paired with a
+ * sign and a word, >=44px targets, wrapping text so 360px never scrolls sideways.
  */
-import { useMemo, useState } from 'react';
-import { Button, IconButton, Modal, Select, Spinner, type SelectOption } from '@ui';
+import { useMemo, useRef, useState } from 'react';
+import { Button, Drawer, Icon, Modal, Popover, Spinner, useIsMobile, type SelectOption } from '@ui';
 import { useFetchArtifactTextContentQuery, type ArtifactVersion } from '../../api/endpoints/artifacts';
 import { diffTexts, normalizeJsonForDiff, type DiffLine } from '../../utils/textDiff';
 import { formatVersionTime, versionSummaryText } from '../../utils/artifactVersions';
@@ -55,7 +56,7 @@ export function versionOptions(versions: ArtifactVersion[], latestNo: number | n
   ];
 }
 
-type VersionBarProps = {
+type VersionMenuProps = {
   versions: ArtifactVersion[];
   latestNo: number | null;
   /** The pinned version, or null when following the latest. */
@@ -68,46 +69,203 @@ type VersionBarProps = {
   shownNo: number | null;
 };
 
-export function ArtifactVersionBar({ versions, latestNo, selectedNo, onSelect, canCompare, comparing, onToggleCompare, shownNo }: VersionBarProps) {
-  const options = useMemo(() => versionOptions(versions, latestNo), [versions, latestNo]);
-  const shown = versions.find((v) => v.versionNo === shownNo);
-  const summary = shown ? versionSummaryText(shown) : '';
-  return (
-    <div
-      data-debug-id="artifact-version-bar"
-      role="group"
-      aria-label="Artifact versions"
-      className="flex min-w-0 flex-wrap items-center gap-2 border-b border-subtle bg-surface px-3 py-2"
-    >
-      <Select
-        data-debug-id="artifact-version-select"
-        aria-label="Version"
-        value={selectedNo == null ? LATEST_VERSION_VALUE : String(selectedNo)}
-        onChange={(value) => onSelect(value === LATEST_VERSION_VALUE ? null : Number(value))}
-        options={options}
-        mobileSheet
-        className="min-w-0 max-w-full flex-1 sm:max-w-xs [&_button[role=combobox]]:min-h-11"
-      />
+/**
+ * Subtle header version button (`v3`, or `v1/3` when pinned to an older version)
+ * that opens a Popover on desktop and a bottom-sheet Drawer on mobile (<768px).
+ */
+export function ArtifactVersionMenu({
+  versions,
+  latestNo,
+  selectedNo,
+  onSelect,
+  canCompare,
+  comparing,
+  onToggleCompare,
+  shownNo,
+}: VersionMenuProps) {
+  const [open, setOpen] = useState(false);
+  const isMobile = useIsMobile();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const shown = versions.find((v) => v.versionNo === shownNo) || null;
+  const shownSummary = shown ? versionSummaryText(shown) : '';
+  const historical = selectedNo != null && latestNo != null && selectedNo < latestNo;
+  const triggerText = shownNo != null ? (historical && latestNo != null ? `v${shownNo}/${latestNo}` : `v${shownNo}`) : 'Versions';
+  const triggerAriaLabel = shownNo != null
+    ? (selectedNo == null
+        ? `Version v${shownNo} (latest). Choose version`
+        : `Version v${shownNo}${latestNo != null && shownNo < latestNo ? ` of v${latestNo}` : ''} (pinned). Choose version`)
+    : 'Choose version';
+  const triggerTitle = shownNo != null
+    ? (shownSummary && !shown?.summaryLocked ? `v${shownNo} — ${shownSummary}` : `Version v${shownNo}`)
+    : 'Choose version';
+
+  const triggerToneClass = open || comparing
+    ? 'border-accent/40 bg-accent-soft text-accent'
+    : historical
+      ? 'border-subtle bg-surface-raised text-primary hover:bg-surface-hover'
+      : 'border-transparent bg-transparent text-secondary hover:border-subtle hover:bg-surface-hover hover:text-primary';
+
+  const triggerClass = [
+    'inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[var(--radius-md)] border px-2 text-body-sm font-medium tabular-nums',
+    'transition-colors duration-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
+    triggerToneClass,
+  ].join(' ');
+
+  function pick(next: number | null) {
+    onSelect(next);
+    setOpen(false);
+  }
+
+  const latest = versions.find((v) => v.versionNo === latestNo) || versions[0];
+
+  const selectorContent = (
+    <div className="flex min-w-0 flex-col gap-1">
       {canCompare ? (
-        <IconButton
-          data-debug-id="artifact-version-compare-btn"
-          icon="layers"
-          label={comparing ? `Hide changes from v${(shownNo || 2) - 1}` : `Compare with v${(shownNo || 2) - 1}`}
-          pressed={comparing}
-          onClick={onToggleCompare}
-        />
+        <>
+          <button
+            type="button"
+            data-debug-id="artifact-version-compare-btn"
+            aria-pressed={comparing}
+            aria-label={comparing ? `Hide changes from v${(shownNo || 2) - 1}` : `Compare with v${(shownNo || 2) - 1}`}
+            onClick={() => {
+              onToggleCompare();
+              setOpen(false);
+            }}
+            className={`flex min-h-11 w-full items-center gap-2.5 rounded-[var(--radius-md)] px-3 py-2 text-left text-body-sm transition-colors duration-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+              comparing ? 'bg-accent-soft font-medium text-accent' : 'text-primary hover:bg-surface-hover'
+            }`}
+          >
+            <Icon name="layers" size={16} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate">
+              {comparing ? `Hide changes from v${(shownNo || 2) - 1}` : `Compare with v${(shownNo || 2) - 1}`}
+            </span>
+          </button>
+          <div className="my-1 border-t border-subtle" />
+        </>
       ) : null}
-      {summary ? (
-        <p
-          data-debug-id="artifact-version-summary"
-          className={`min-w-0 basis-full break-words text-body-sm ${shown?.summaryLocked ? 'italic text-muted' : 'text-muted'}`}
+      <div role="listbox" aria-label="Artifact versions" className="flex min-w-0 flex-col gap-0.5">
+        <button
+          type="button"
+          role="option"
+          aria-selected={selectedNo == null}
+          data-debug-id="artifact-version-option-latest"
+          onClick={() => pick(null)}
+          className={`flex min-h-11 w-full items-start gap-2 rounded-[var(--radius-md)] px-3 py-2 text-left transition-colors duration-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+            selectedNo == null ? 'bg-surface-hover text-primary' : 'text-primary hover:bg-surface-hover'
+          }`}
         >
-          {summary}
-        </p>
-      ) : null}
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="text-body-sm font-medium text-primary">{latest ? `Latest (v${latest.versionNo})` : 'Latest'}</span>
+            <span className="text-label text-muted">Updates when a new version is saved</span>
+          </span>
+          {selectedNo == null ? <Icon name="check" size={16} className="mt-0.5 shrink-0 text-accent" /> : null}
+        </button>
+        {versions.map((version) => {
+          const summary = versionSummaryText(version);
+          const text = versionLabel(version, latestNo);
+          const isSelected = selectedNo === version.versionNo;
+          return (
+            <button
+              key={version.versionNo}
+              type="button"
+              role="option"
+              aria-selected={isSelected}
+              data-debug-id={`artifact-version-option-${version.versionNo}`}
+              onClick={() => pick(version.versionNo)}
+              className={`flex min-h-11 w-full items-start gap-2 rounded-[var(--radius-md)] px-3 py-2 text-left transition-colors duration-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+                isSelected ? 'bg-surface-hover text-primary' : 'text-primary hover:bg-surface-hover'
+              }`}
+            >
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="text-body-sm font-medium text-primary">{text}</span>
+                {summary ? (
+                  <span className={`break-words text-label ${version.summaryLocked ? 'italic text-muted' : 'text-muted'}`}>{summary}</span>
+                ) : null}
+              </span>
+              {isSelected ? <Icon name="check" size={16} className="mt-0.5 shrink-0 text-accent" /> : null}
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
+
+  const triggerButton = (
+    <button
+      ref={triggerRef}
+      type="button"
+      data-debug-id="artifact-version-trigger"
+      aria-label={triggerAriaLabel}
+      title={triggerTitle}
+      className={triggerClass}
+    >
+      <span>{triggerText}</span>
+      <Icon
+        name="chevron-down"
+        size={14}
+        className={`shrink-0 transition-transform duration-fast ${open ? 'rotate-180' : ''}`}
+      />
+    </button>
+  );
+
+  if (isMobile) {
+    return (
+      <>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-debug-id="artifact-version-trigger"
+          aria-label={triggerAriaLabel}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          title={triggerTitle}
+          onClick={() => setOpen(true)}
+          className={triggerClass}
+        >
+          <span>{triggerText}</span>
+          <Icon
+            name="chevron-down"
+            size={14}
+            className={`shrink-0 transition-transform duration-fast ${open ? 'rotate-180' : ''}`}
+          />
+        </button>
+        <Drawer
+          open={open}
+          onOpenChange={setOpen}
+          side="bottom"
+          variant="sheet"
+          title="Versions"
+          returnFocusRef={triggerRef}
+          data-debug-id="artifact-version-sheet"
+        >
+          <Drawer.Body className="flex min-w-0 flex-col p-2">
+            {selectorContent}
+          </Drawer.Body>
+        </Drawer>
+      </>
+    );
+  }
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      align="end"
+      side="bottom"
+      label="Artifact versions"
+      className="w-80 max-w-[calc(100vw-1rem)] bg-surface-raised p-2"
+      trigger={triggerButton}
+    >
+      <div data-debug-id="artifact-version-popover" className="flex max-h-[min(26rem,60vh)] min-w-0 flex-col overflow-y-auto">
+        {selectorContent}
+      </div>
+    </Popover>
+  );
 }
+
+/** @deprecated Alias kept for backward compatibility; use ArtifactVersionMenu. */
+export const ArtifactVersionBar = ArtifactVersionMenu;
 
 type HistoricalBannerProps = {
   shown: ArtifactVersion | null;
@@ -123,17 +281,28 @@ type HistoricalBannerProps = {
 export function ArtifactHistoricalBanner({ shown, shownNo, latestNo, restoring, error, onJumpToLatest, onRestore }: HistoricalBannerProps) {
   const [confirming, setConfirming] = useState(false);
   const time = shown ? formatVersionTime(shown.createdAt) : '';
+  const summary = shown ? versionSummaryText(shown) : '';
   return (
     <div
       data-debug-id="artifact-historical-banner"
       role="status"
       className="flex min-w-0 flex-col gap-2 border-b border-subtle bg-surface-raised px-3 py-2 sm:flex-row sm:items-center"
     >
-      <p className="min-w-0 flex-1 break-words text-body-sm text-primary">
-        <span className="font-medium">You're viewing v{shownNo}</span>
-        {time ? <span className="text-muted">{` from ${time}`}</span> : null}
-        <span className="text-muted">{`. The latest is v${latestNo}.`}</span>
-      </p>
+      <div className="min-w-0 flex-1">
+        <p className="break-words text-body-sm text-primary">
+          <span className="font-medium">You're viewing v{shownNo}</span>
+          {time ? <span className="text-muted">{` from ${time}`}</span> : null}
+          <span className="text-muted">{`. The latest is v${latestNo}.`}</span>
+        </p>
+        {summary ? (
+          <p
+            data-debug-id="artifact-version-summary"
+            className={`mt-0.5 break-words text-label ${shown?.summaryLocked ? 'italic text-muted' : 'text-muted'}`}
+          >
+            {summary}
+          </p>
+        ) : null}
+      </div>
       <div className="flex flex-wrap gap-2">
         <Button data-debug-id="artifact-jump-latest-btn" variant="ghost" className="min-h-11" onClick={onJumpToLatest}>
           Jump to latest
@@ -203,10 +372,11 @@ type DiffViewProps = {
   fromNo: number;
   toNo: number;
   json?: boolean;
+  onClose?: () => void;
 };
 
 /** The line diff between two decrypted versions. Long lines wrap; nothing scrolls sideways. */
-export function ArtifactDiffView({ oldText, newText, fromNo, toNo, json = false }: DiffViewProps) {
+export function ArtifactDiffView({ oldText, newText, fromNo, toNo, json = false, onClose }: DiffViewProps) {
   const [fullFile, setFullFile] = useState(false);
   const diff = useMemo(() => {
     const a = json ? normalizeJsonForDiff(oldText) : oldText;
@@ -226,11 +396,18 @@ export function ArtifactDiffView({ oldText, newText, fromNo, toNo, json = false 
             {' removed'}
           </span>
         ) : null}
-        {!diff.tooLarge && !diff.identical ? (
-          <Button data-debug-id="artifact-diff-full-btn" variant="ghost" size="sm" className="ml-auto min-h-11" onClick={() => setFullFile((on) => !on)}>
-            {fullFile ? 'Show changes only' : 'Show full file'}
-          </Button>
-        ) : null}
+        <div className="ml-auto flex items-center gap-1">
+          {!diff.tooLarge && !diff.identical ? (
+            <Button data-debug-id="artifact-diff-full-btn" variant="ghost" size="sm" className="min-h-11" onClick={() => setFullFile((on) => !on)}>
+              {fullFile ? 'Show changes only' : 'Show full file'}
+            </Button>
+          ) : null}
+          {onClose ? (
+            <Button data-debug-id="artifact-diff-close-btn" variant="ghost" size="sm" className="min-h-11" onClick={onClose}>
+              Done
+            </Button>
+          ) : null}
+        </div>
       </div>
       {diff.tooLarge ? (
         <p data-debug-id="artifact-diff-too-large" className="m-3 rounded-[var(--radius-md)] border border-subtle bg-surface-raised px-3 py-2 text-body-sm text-muted">
@@ -275,10 +452,11 @@ type CompareProps = {
   json: boolean;
   daemonUrl: string;
   clientToken: string;
+  onClose?: () => void;
 };
 
 /** Fetches (and decrypts) both versions, then shows their diff. Exact versions only, never "latest". */
-export function ArtifactVersionCompare({ artifactId, fromNo, toNo, json, daemonUrl, clientToken }: CompareProps) {
+export function ArtifactVersionCompare({ artifactId, fromNo, toNo, json, daemonUrl, clientToken, onClose }: CompareProps) {
   const skip = !artifactId || !clientToken;
   const from = useFetchArtifactTextContentQuery({ artifactId, versionNo: fromNo, daemonUrl, clientToken }, { skip });
   const to = useFetchArtifactTextContentQuery({ artifactId, versionNo: toNo, daemonUrl, clientToken }, { skip });
@@ -296,5 +474,5 @@ export function ArtifactVersionCompare({ artifactId, fromNo, toNo, json, daemonU
       </div>
     );
   }
-  return <ArtifactDiffView oldText={String(from.data?.text || '')} newText={String(to.data?.text || '')} fromNo={fromNo} toNo={toNo} json={json} />;
+  return <ArtifactDiffView oldText={String(from.data?.text || '')} newText={String(to.data?.text || '')} fromNo={fromNo} toNo={toNo} json={json} onClose={onClose} />;
 }

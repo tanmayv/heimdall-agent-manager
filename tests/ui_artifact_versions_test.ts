@@ -383,8 +383,9 @@ test('normalizeArtifactVersion rejects rows without an id or a valid version', (
 
 // ---- ArtifactViewer -----------------------------------------------------------------
 
-async function mountViewer(props: Record<string, unknown>, extraRoutes: Route[] = []) {
+async function mountViewer(props: Record<string, unknown>, extraRoutes: Route[] = [], innerWidth = 1280) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/#/library' });
+  Object.defineProperty(dom.window, 'innerWidth', { value: innerWidth, configurable: true, writable: true });
   (dom.window as any).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: any) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { value, configurable: true, writable: true }); };
@@ -422,7 +423,10 @@ test('viewer: a pinned historical version shows the banner and restores only aft
     ? { status: 201, body: { data: { artifact: { artifact_id: ART, current_version: 4 }, version: { artifact_id: ART, version_no: 4, rollback_of: 1 } } } } : null;
   const v = await mountViewer({ versionNo: 1 }, [rollback]);
   try {
-    assert.ok(v.$('artifact-version-bar'), 'switcher in embedded mode');
+    assert.equal(v.$('artifact-version-bar'), null, 'no full-width version bar below the header');
+    const trigger = v.$('artifact-version-trigger')!;
+    assert.ok(trigger, 'subtle version trigger in toolbar');
+    assert.match(trigger.textContent || '', /v1\/3/);
     assert.ok(v.calls.some((c) => c.url === `/api/v1/artifacts/${ART}/content?version=1`), 'the pinned version is what is fetched');
     assert.match(v.$('artifact-viewer-markdown-preview')?.textContent || '', /First draft/);
     const banner = v.$('artifact-historical-banner')!;
@@ -463,22 +467,57 @@ test('viewer: Jump to latest unpins; a 409 on restore explains the conflict and 
   }
 });
 
-test('viewer: Compare with the previous version shows a decrypted line diff', async () => {
-  const v = await mountViewer({});
+test('viewer: subtle version trigger opens desktop popover, compares versions, and closes diff cleanly', async () => {
+  const v = await mountViewer({}, [], 1280);
   try {
     assert.equal(v.$('artifact-historical-banner'), null, 'latest: no banner');
+    assert.equal(v.$('artifact-version-bar'), null, 'latest: no dead-space version bar');
+    const trigger = v.$('artifact-version-trigger')!;
+    assert.match(trigger.textContent || '', /v3/);
+    assert.equal(v.$('artifact-version-popover'), null, 'closed until clicked');
+
+    await act(async () => { trigger.click(); });
+    const popover = v.$('artifact-version-popover')!;
+    assert.ok(popover, 'desktop opens a popover');
+    assert.match(v.$('artifact-version-option-3')?.textContent || '', /Add risks/);
+    assert.match(v.$('artifact-version-option-2')?.textContent || '', /Rework draft/);
+
     const compare = v.$('artifact-version-compare-btn')!;
     assert.equal(compare.getAttribute('aria-pressed'), 'false');
     assert.equal(compare.getAttribute('aria-label'), 'Compare with v2');
     await act(async () => { compare.click(); });
     for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
-    assert.equal(v.$('artifact-version-compare-btn')!.getAttribute('aria-pressed'), 'true');
+    assert.equal(v.$('artifact-version-popover'), null, 'selecting compare closes popover');
     assert.ok(v.calls.some((c) => c.url.endsWith('/content?version=2')));
     const view = v.$('artifact-diff-view')!;
     const kinds = Array.from(view.querySelectorAll('[data-diff-kind]')).map((el) => `${el.getAttribute('data-diff-kind')}:${(el.textContent || '').replace(/^\S*?(Added: |Removed: )/, '')}`);
     assert.ok(kinds.some((k) => k.startsWith('remove:') && k.includes('Second draft')), kinds.join(' | '));
     assert.ok(kinds.some((k) => k.startsWith('add:') && k.includes('Risks')), kinds.join(' | '));
     assert.ok(!(view.textContent || '').includes('vault:v2:'));
+
+    await act(async () => { v.$('artifact-diff-close-btn')!.click(); });
+    assert.equal(v.$('artifact-diff-view'), null, 'Done button exits compare');
+  } finally {
+    await v.cleanup();
+  }
+});
+
+test('viewer: on mobile (<768px) the version trigger opens a bottom sheet and selects a version', async () => {
+  const v = await mountViewer({ embedded: false }, [], 360);
+  try {
+    const trigger = v.$('artifact-version-trigger')!;
+    assert.ok(trigger, 'version button in full-page header');
+    assert.equal(v.$('artifact-version-sheet'), null);
+
+    await act(async () => { trigger.click(); });
+    const sheet = v.$('artifact-version-sheet')!;
+    assert.ok(sheet, 'mobile opens a bottom sheet Drawer');
+    assert.equal(v.$('artifact-version-popover'), null, 'no desktop popover on mobile');
+    assert.match(sheet.textContent || '', /Versions/);
+    assert.match(sheet.textContent || '', /Add risks/);
+
+    await act(async () => { v.$('artifact-version-option-2')!.click(); });
+    assert.deepEqual(v.changes.at(-1), 2);
   } finally {
     await v.cleanup();
   }

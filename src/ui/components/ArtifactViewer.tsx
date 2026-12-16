@@ -31,7 +31,7 @@ import {
   useFetchArtifactVersionsQuery,
   useRollbackArtifactMutation,
 } from '../api/endpoints/artifacts';
-import { ArtifactHistoricalBanner, ArtifactVersionBar, ArtifactVersionCompare } from './artifacts/ArtifactVersionControls';
+import { ArtifactHistoricalBanner, ArtifactVersionCompare, ArtifactVersionMenu } from './artifacts/ArtifactVersionControls';
 import { isComparablePreviewKind, restoreSummary, versionConflictOf } from '../utils/artifactVersions';
 import { artifactUri, parseArtifactVersion } from '../utils/artifactRef';
 import { copyTextToClipboard } from '../utils/artifactAnnotations';
@@ -777,6 +777,19 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
     document.body.removeChild(anchor);
   }
 
+  const versionMenu = meta && (versions.length > 1 || selectedNo != null) ? (
+    <ArtifactVersionMenu
+      versions={versions}
+      latestNo={latestNo}
+      selectedNo={selectedNo}
+      onSelect={selectVersion}
+      canCompare={canCompare}
+      comparing={showDiff}
+      onToggleCompare={() => setComparing((on) => !on)}
+      shownNo={shownNo}
+    />
+  ) : null;
+
   return (
     <div data-debug-id={embedded ? 'artifact-viewer-embedded-shell' : 'artifact-viewer-page-shell'} className="flex h-full min-h-0 w-full flex-col bg-canvas">
       <div
@@ -791,13 +804,15 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
         }}
       >
         {embedded ? (
-          // REQ-ART-U3: the aux pane has no document header, so the comment controls get
-          // their own slim toolbar.
-          <div data-debug-id="artifact-viewer-embedded-toolbar" role="toolbar" aria-label="Comments" className="flex shrink-0 items-center justify-end gap-2 border-b border-subtle px-2 py-1">
+          // REQ-ART-U2/U3: the aux pane has no document header, so the subtle version
+          // button and comment controls share one slim toolbar.
+          <div data-debug-id="artifact-viewer-embedded-toolbar" role="toolbar" aria-label="Artifact actions" className="relative z-10 flex shrink-0 items-center justify-end gap-2 border-b border-subtle px-2 py-1">
+            {versionMenu ? <div className="mr-auto">{versionMenu}</div> : null}
             {commentControls('artifact-viewer-embedded')}
           </div>
         ) : (
           <DocumentViewerHeader title={title} fallback={artifactId} onClose={onClose} debugPrefix="artifact-viewer">
+            {versionMenu}
             {commentControls('artifact-viewer')}
             <IconButton
               data-debug-id="artifact-viewer-copy-link-btn"
@@ -815,19 +830,6 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
             />
           </DocumentViewerHeader>
         )}
-        {/* REQ-ART-U2: versions (full page and embedded). One version: nothing to switch. */}
-        {meta && (versions.length > 1 || selectedNo != null) ? (
-          <ArtifactVersionBar
-            versions={versions}
-            latestNo={latestNo}
-            selectedNo={selectedNo}
-            onSelect={selectVersion}
-            canCompare={canCompare}
-            comparing={showDiff}
-            onToggleCompare={() => setComparing((on) => !on)}
-            shownNo={shownNo}
-          />
-        ) : null}
         {meta && historical && selectedNo != null && latestNo != null ? (
           <ArtifactHistoricalBanner
             shown={shownVersion}
@@ -865,6 +867,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                 fromNo={shownNo - 1}
                 toNo={shownNo}
                 json={previewKind === 'json'}
+                onClose={() => setComparing(false)}
                 {...artifactRequestAuth}
               />
             ) : loadingContent ? (
@@ -889,7 +892,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                 onPageChange={setHtmlPage}
               />
             ) : previewKind === 'image' ? (
-              <ZoomableImage contentUrl={contentUrl} alt={meta.name || artifactId} annotation={mediaAnnotation} />
+              <ZoomableImage contentUrl={contentUrl} alt={isVaultArmored(meta.name || '') ? 'Artifact image' : (meta.name || artifactId)} annotation={mediaAnnotation} />
             ) : previewKind === 'audio' ? (
               <div data-debug-id="artifact-viewer-audio" className="rounded-xl border border-subtle bg-surface-raised px-4 py-3">
                 <AudioPlayer src={audioUrl} debugId="artifact-viewer-audio-player" label="Audio" />
