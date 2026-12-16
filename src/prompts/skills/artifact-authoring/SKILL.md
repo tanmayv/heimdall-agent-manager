@@ -1,6 +1,6 @@
 ---
 name: artifact-authoring
-description: How to produce a deliverable the user will read or view in Heimdall (a report, a diagram or screenshot, a multi-page static site) as an artifact: choose Markdown vs image vs html-bundle, write it well, upload with `ham-ctl artifact create`, verify the upload, and deliver it in chat or a task comment as an `artifact://<id>` link. Load when the user asks for a document, report, image or page, or when a result is too long or too visual for a chat message.
+description: How to produce a deliverable the user will read or view in Heimdall (a report, a diagram or screenshot, a multi-page static site) as an artifact: choose Markdown vs image vs html-bundle, write it well, upload with `ham-ctl artifact create`, verify the upload, and deliver it in chat or a task comment as an `artifact://<id>` link; then revise it as new versions with token-cheap outline/scoped reads and patches, and answer anchored review comments (`artifact comments --with-context`, reply, resolve, @mentions). Load when the user asks for a document, report, image or page, when a result is too long or too visual for a chat message, or when you must edit an artifact or respond to comments on one.
 ---
 
 # Author artifacts for the user
@@ -35,6 +35,7 @@ Prefer the simplest format that works. Markdown renders headings, tables, code a
 - Relative paths everywhere (`assets/style.css`, `../index.html`, `#section`); `/x` means the bundle root; paths are case-sensitive.
 - Entry page: a root `index.html`, or `--entry docs/index.html`. With several pages and no root `index.html`, `--entry` is required. A generated or supplied `heimdall-artifact.json` (`{"format_version":1,"entrypoint":…}`) names it; manifest entrypoint and `--entry` must agree if both are set; otherwise the entry is the root `index.html`, else the only HTML file.
 - Responsive and readable: `<meta name="viewport" content="width=device-width, initial-scale=1">`, a max content width, `img { max-width: 100% }`, a nav linking every page.
+- Make it editable and reviewable: give every section and important block a **unique, semantic `id`** (`id="pricing"`, `id="faq-refunds"`, not `id="div3"`) or a `data-section="…"` attribute. Reviewers' comments are pinned to those elements, `artifact outline` lists them as landmarks, and `artifact patch --element-id pricing` replaces one element without re-sending the page. Ids must be unique per page (a duplicate id makes a patch by id fail closed).
 - Allowed file types: `.html .htm .css .js .mjs .json .map .txt .md .xml .csv .webmanifest .png .jpg .jpeg .gif .webp .avif .bmp .ico .svg .woff .woff2 .ttf .otf .eot`. Anything else, including extensionless files like `LICENSE` or `.DS_Store`, is rejected: remove it.
 - Limits: 15 MiB archive (15,728,640 bytes; `--directory` packs without compression, so roughly the sum of file sizes), 50 MiB expanded, 1000 files, 15 MiB per file; symlinks are skipped.
 
@@ -92,3 +93,34 @@ ham-ctl task comment task_123 --body "Report uploaded: artifact://art_18e2abc123
 ```
 
 Say in one or two lines what the artifact contains and what you want from the user (read, decide, approve). For task work, also reference the id in your `lease submit --summary` so reviewers and later tasks find it.
+
+## 6. Revise it: versions, not new artifacts
+Artifacts are versioned: `artifact://<id>` always opens the latest version, `artifact://<id>@v3` pins version 3 (every `<id>` argument accepts both forms). To change a delivered artifact, add a version to the same id instead of creating a new one, and keep edits small: decryption, slicing and patching all run locally in ham-ctl, so a one-line fix costs a few dozen tokens instead of the whole document.
+
+1. **Look before you read**: `ham-ctl artifact outline <id> [--version N]` prints the structure only (Markdown headings with line ranges, html-bundle files with sizes and `#id`/`[data-*]` landmarks, JSON key paths).
+2. **Read only the part you need**: `ham-ctl artifact read <id> --section '## Results'`, `--lines 40-60`, or `--file docs/index.html` for one bundle member.
+3. **Patch in place**: `ham-ctl artifact patch <id> --base-version N --summary '<what changed>' …` uploads v(N+1):
+   - `--replace '<old>' --with '<new>'` (fails closed unless `<old>` matches exactly once), `--lines A-B --with …`, `--section '## Results' --with-file new.md`;
+   - html-bundles: `--file <member>` with any of the above, or `--element-id pricing --with '<section id="pricing">…</section>'`;
+   - several edits at once, or JSON (RFC 6902) and bundle file operations: `--ops-file ops.json` (`ham-ctl artifact --help` lists the op shapes). All ops apply atomically or nothing is uploaded; `--dry-run` checks them first.
+4. **Replace everything** only when most of it changes: `ham-ctl artifact update <id> --base-version N --summary '…' --file report.md` (bundles: `--directory site`).
+5. History: `artifact versions <id>` (with each version's change summary), `artifact rollback <id> --to-version 2 --base-version N --summary 'why'` (makes v2's content the new head; history is kept).
+
+`--base-version` is the version you read. If someone saved a newer one meanwhile, the command exits **3** with `version_conflict` and the current version: re-read (`outline`/`read`), redo the edit on top of it, and retry with the new base. Deliver the result as `artifact://<id>@v<N+1>` when the reader should see that exact revision.
+
+## 7. Handle review comments
+Reviewers pin comment threads to a text passage, an image region, or an html-bundle element, and can @mention you; a mention wakes the mentioned agent once per comment or review batch.
+
+```bash
+# Open threads with only the anchored excerpt (±5 lines, or the element's outer HTML), never the whole artifact
+ham-ctl artifact comments art_123 --open-only --with-context --context-lines 5
+
+# Fix it, then reply and resolve in one step, naming the version that addressed it
+ham-ctl artifact patch art_123 --base-version 4 --summary 'clarify refund window' --replace '30 days' --with '30 calendar days'
+ham-ctl artifact comment art_123 --thread ath_9 --body 'Clarified in v5.' --addressed-in-version 5
+```
+
+- `comments` prints each thread's decrypted comments and, with `--with-context`, a `context` object: `lines`/`match_lines` (use them with `read --lines` or `patch --lines`), `heading` for Markdown, `file` for bundles, `excerpt`, and `anchored:false` with a note when the anchored text no longer exists in the version read (then `read` the thread's own version, shown as `version`). It decrypts one version per call: `--version N`, else the latest.
+- `comment <id> --body '…'` opens a general thread; add `--anchor-file a.json` to pin it, e.g. `{"kind":"text","text_quote":"exact words","line_start":12}` or `{"kind":"html_node","page_path":"index.html","selector":"#pricing"}`. `--thread <tid> --body '…'` replies; `--resolve`, `--addressed-in-version N` or `--reopen` change the status (with or without a reply).
+- Mention with `--mention agt_…,inst_…` (or `user:<id>`); `@agt_…`/`@inst_…` written in the body count too. Mention only who must act: each mention wakes that agent. The comment text and quotes are sealed before they leave ham-ctl; only the mentioned ids travel in plaintext, so never put prose in a mention.
+- Reply to every thread you addressed, say what changed, and resolve it. Leave a thread open, with a reply that says why, when you disagree or need a decision.

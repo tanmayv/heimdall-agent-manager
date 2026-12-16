@@ -23,7 +23,9 @@ ARTIFACT_EXIT_CONFLICT :: 3
 ctl_artifact_value_flag :: proc(flag: string) -> bool {
 	switch flag {
 	case "--base-version", "--to-version", "--lines", "--section", "--ops-file", "--replace",
-	     "--with", "--with-file", "--element-id", "--directory", "--before":
+	     "--with", "--with-file", "--element-id", "--directory", "--before",
+	     "--thread", "--thread-id", "--anchor-file", "--mention", "--mentions", "--context-lines",
+	     "--addressed-in-version", "--body-file":
 		return true
 	}
 	return false
