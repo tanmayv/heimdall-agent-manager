@@ -32,13 +32,13 @@ mcp_mutate_resource :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:m
 		if mcp.resource_revision_guarded(command.tool,a) && revision!=a.expected_revision do return "","revision_conflict"
 	}
 	id,state,comment_id,code:string;changed:=true
-	artifact_extra:mcp.Resource_Result
+	artifact_extra:mcp.Resource_Result;artifact_event:MCP_Artifact_Event
 	switch kind {
 	case "memory":
 		if command.tool=="memories.archive" && mcp.resource_text(current,"status")=="archived" {id=a.id;state="archived";changed=false} else {id,state,code=mcp_resource_memory(g,view,command)}
 	case "project":
 		if command.tool=="projects.archive" && mcp.resource_text(current,"state")=="archived" {id=a.id;state="archived";changed=false} else {id,state,code=mcp_resource_project(g,view,command)}
-	case "artifact":id,state,code=mcp_resource_artifact(g,view,command,&artifact_extra);comment_id=artifact_extra.comment_id
+	case "artifact":id,state,code=mcp_resource_artifact(g,view,command,&artifact_extra,&artifact_event);comment_id=artifact_extra.comment_id
 	case "issue":id,state,comment_id,code=mcp_resource_issue(g,view,command)
 	case:return "","invalid_arguments"
 	}
@@ -56,6 +56,9 @@ mcp_mutate_resource :: proc(ctx:rawptr,raw:string,view:mcp.Access_View,command:m
 	}
 	ok,commit_err:=iface.unit_of_work_commit(&uow);finished=true
 	if !ok || commit_err.code!=.None do return "","request_failed"
+	// Open viewers learn of new versions and thread changes only after the commit
+	// (a replayed receipt returned above publishes nothing: nothing changed).
+	if kind=="artifact" do mcp_artifact_event_publish(g,view.owner,id,artifact_event)
 	return string(encoded),""
 }
 mcp_resource_memory :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Command)->(string,string,string) {
