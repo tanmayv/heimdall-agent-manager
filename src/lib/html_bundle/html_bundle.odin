@@ -481,6 +481,97 @@ html_bundle_append_manifest :: proc(archive: ^Html_Bundle_Archive, manifest: []b
 	return out[:]
 }
 
+// ── Targeted rewrite (REQ-ART-P3) ──────────────────────────────────────────
+
+// Html_Bundle_Change replaces (or, with delete, removes) one file member. A path
+// the archive does not hold yet is added at the end.
+Html_Bundle_Change :: struct {
+	path:   string,
+	data:   []byte,
+	delete: bool,
+}
+
+ZIP_FLAG_DATA_DESCRIPTOR :: 0x0008
+ZIP_DATA_DESCRIPTOR_SIG  :: 0x08074b50
+
+// html_bundle_local_record_end is where member m's local record ends: after its
+// data and, when general purpose bit 3 is set, its data descriptor (12 bytes, or
+// 16 with the optional signature).
+@(private = "file")
+html_bundle_local_record_end :: proc(archive: ^Html_Bundle_Archive, m: Html_Bundle_Member) -> (int, string) {
+	end := m.data_offset + m.compressed
+	if m.flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 {
+		size := 12
+		if end + 4 <= archive.cd_offset && le32(archive.data, end) == ZIP_DATA_DESCRIPTOR_SIG do size = 16
+		end += size
+	}
+	if end > archive.cd_offset do return 0, fmt.tprintf("corrupt ZIP archive (record for %q runs into the central directory)", m.path)
+	return end, ""
+}
+
+// html_bundle_rewrite applies changes to a parsed archive and returns the new ZIP.
+// Every member NOT named in changes is carried over byte-for-byte: its local
+// header, data (still compressed exactly as before) and data descriptor are
+// copied, and its central record is reused with only the local-offset field
+// moved. Changed and added members are written stored. Central directory order is
+// preserved; additions follow it. The caller re-validates the result
+// (html_bundle_from_zip) so every structural, type and size rule still applies.
+html_bundle_rewrite :: proc(archive: ^Html_Bundle_Archive, changes: []Html_Bundle_Change, allocator := context.allocator) -> (out: []byte, err: string) {
+	by_path := make(map[string]int, allocator = context.temp_allocator)
+	for c, i in changes {
+		if reason := html_bundle_validate_path(c.path); reason != "" do return nil, fmt.tprintf("%s: %q", reason, c.path)
+		if c.path in by_path do return nil, fmt.tprintf("member %q is changed twice in one rewrite", c.path)
+		by_path[c.path] = i
+	}
+	present := make(map[string]bool, allocator = context.temp_allocator)
+	for m in archive.members do present[m.path] = true
+	for c in changes {
+		if c.delete && !(c.path in present) do return nil, fmt.tprintf("member %q does not exist", c.path)
+	}
+
+	buf := make([dynamic]byte, context.temp_allocator)
+	Central :: struct { record: []byte, path: string, size: int, crc: u32, offset: int, stored: bool }
+	centrals := make([dynamic]Central, context.temp_allocator)
+	for m in archive.members {
+		if idx, changed := by_path[m.path]; changed {
+			c := changes[idx]
+			if c.delete do continue
+			if m.is_dir do return nil, fmt.tprintf("member %q is a directory", m.path)
+			offset := len(buf)
+			crc := hash.crc32(c.data)
+			write_local_stored(&buf, c.path, c.data, crc)
+			append(&centrals, Central{path = c.path, size = len(c.data), crc = crc, offset = offset, stored = true})
+			continue
+		}
+		end, end_err := html_bundle_local_record_end(archive, m)
+		if end_err != "" do return nil, end_err
+		offset := len(buf)
+		append(&buf, ..archive.data[m.local_offset:end])
+		record := slice.clone(m.central_record, context.temp_allocator)
+		endian.put_u32(record[42:], .Little, u32(offset))
+		append(&centrals, Central{record = record, offset = offset})
+	}
+	for c in changes {
+		if c.delete || c.path in present do continue
+		offset := len(buf)
+		crc := hash.crc32(c.data)
+		write_local_stored(&buf, c.path, c.data, crc)
+		append(&centrals, Central{path = c.path, size = len(c.data), crc = crc, offset = offset, stored = true})
+	}
+	if len(centrals) > HTML_BUNDLE_MAX_ENTRIES do return nil, fmt.tprintf("archive has %d entries; the limit is %d", len(centrals), HTML_BUNDLE_MAX_ENTRIES)
+	cd_offset := len(buf)
+	for c in centrals {
+		if c.stored {
+			write_central_stored(&buf, c.path, c.size, c.crc, c.offset)
+		} else {
+			append(&buf, ..c.record)
+		}
+	}
+	write_eocd(&buf, len(centrals), len(buf) - cd_offset, cd_offset)
+	if len(buf) > HTML_BUNDLE_MAX_ARCHIVE do return nil, fmt.tprintf("archive is %d bytes; the limit is %d (15 MB = 15 MiB)", len(buf), HTML_BUNDLE_MAX_ARCHIVE)
+	return slice.clone(buf[:], allocator), ""
+}
+
 // ── Packaging entry points ─────────────────────────────────────────────────
 
 Html_Bundle_Result :: struct {

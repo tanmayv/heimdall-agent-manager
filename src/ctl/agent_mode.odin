@@ -980,10 +980,23 @@ ctl_agentmode_artifacts_v2 :: proc(endpoint, token, verb: string, tokens, args: 
 		if has_flag(args, "--with-content") do append(&fields, json_kv_raw("with_content", "true"))
 		ctl_agent_artifact_call_and_decrypt(endpoint, token, "agent.artifact.show", json_object_from_slice(fields[:]), args)
 	case "content", "get", "read":
+		// A pinned version (@vN / --version) or a slice (--lines/--section/--file)
+		// takes the local, version-aware read (REQ-ART-P2); a plain read is unchanged.
+		if artifact_read_scoped(tokens, args) { artifact_run_exit(artifact_read_run(endpoint, token, tokens, args), raw = true); return }
 		artifact_id := pos(tokens, 1)
 		if artifact_id == "" do artifact_id = option_value(args, "--artifact-id", option_value(args, "--artifact", option_value(args, "--id", "")))
 		if artifact_id == "" { print_agent_help([]string{"artifact"}); return }
 		ctl_agent_artifact_content(endpoint, token, artifact_id, args)
+	case "outline":
+		artifact_run_exit(artifact_outline_run(endpoint, token, tokens, args))
+	case "update":
+		artifact_run_exit(artifact_update_run(endpoint, token, tokens, args))
+	case "versions", "history":
+		artifact_run_exit(artifact_versions_run(endpoint, token, tokens, args))
+	case "rollback":
+		artifact_run_exit(artifact_rollback_run(endpoint, token, tokens, args))
+	case "patch":
+		artifact_run_exit(artifact_patch_run(endpoint, token, tokens, args))
 	case "download":
 		artifact_id := pos(tokens, 1)
 		if artifact_id == "" do artifact_id = option_value(args, "--artifact-id", option_value(args, "--artifact", option_value(args, "--id", "")))
@@ -2151,7 +2164,7 @@ print_help_overview :: proc() {
 	fmt.println("  channel     Read and answer Telegram and WhatsApp messages (bot only)")
 	fmt.println("  chat        Read your inbox / send to the user or another agent")
 	fmt.println("  memory      List, show, read, or propose memories")
-	fmt.println("  artifact    Create / read / download artifacts")
+	fmt.println("  artifact    Create / read / outline / patch / version artifacts")
 	fmt.println("  automations Event/cron prompts: create, list, show, update, delete, runs, trigger-types, filter-test")
 	fmt.println("  action      Action cards (create, list, show, accept, discard)")
 	fmt.println("  cards       Curator action cards (list, show, create, discard, accept)")
@@ -2502,7 +2515,7 @@ print_help_chat :: proc() {
 }
 
 print_help_artifact :: proc() {
-	fmt.println("ham-ctl artifact — create / read / download artifacts")
+	fmt.println("ham-ctl artifact — create / read / outline / patch / version artifacts")
 	fmt.println("")
 	fmt.println("VERBS")
 	fmt.println("  list [--project <id>] [--agent-instance <id>] [--task <id>] [--chain <id>]")
@@ -2520,10 +2533,35 @@ print_help_artifact :: proc() {
 	fmt.println("       entrypoint or --entry (they must agree if both are set), else the root")
 	fmt.println("       index.html, else the only .html/.htm file; otherwise --entry is required.")
 	fmt.println("       Paths are relative to the bundle root and case-sensitive.")
-	fmt.println("       Limits: 10 MiB archive, 50 MiB expanded, 1000 files, 10 MiB per file.")
+	fmt.println("       Limits: 15 MiB archive, 50 MiB expanded, 1000 files, 15 MiB per file.")
 	fmt.println("  show <artifact-id> [--with-content]")
-	fmt.println("  content <artifact-id>                Print the raw artifact content.")
+	fmt.println("  content|read <artifact-id> [--version N] [--lines A-B] [--section '<heading>'] [--file <member>]")
+	fmt.println("       Print the content, or only the requested slice (decrypted locally).")
+	fmt.println("       --section takes 'Title' or '## Title'; --file reads one html-bundle member.")
+	fmt.println("  outline <artifact-id> [--version N]  Compact structure, no raw content: Markdown headings")
+	fmt.println("       with line ranges, html-bundle files + sizes + #id/[data-*] landmarks, JSON key paths.")
 	fmt.println("  download <artifact-id> --dir <dir>   Write to a file (inferred extension).")
+	fmt.println("")
+	fmt.println("VERSIONS  (every <artifact-id> also accepts artifact://<id> and artifact://<id>@vN)")
+	fmt.println("  versions <artifact-id> [--limit N] [--before N]   Version history, newest first.")
+	fmt.println("  update <artifact-id> --base-version N --summary '<what changed>'")
+	fmt.println("       (--file <path> | --directory <dir> | --content <text> | --stdin) [--content-type <mime>]")
+	fmt.println("       Upload a full new version v(N+1); html-bundles take --directory or --file <zip>.")
+	fmt.println("  rollback <artifact-id> --to-version N --base-version M --summary '<why>'")
+	fmt.println("       Make vN's content the new head v(M+1); history is kept.")
+	fmt.println("  patch <artifact-id> --base-version N --summary '<what changed>' [--dry-run]")
+	fmt.println("       (--ops-file <ops.json> | --replace '<old>' | --lines A-B | --section '<heading>' [--include-heading]")
+	fmt.println("        | --element-id <id>) (--with '<new>' | --with-file <path>) [--file <member>]")
+	fmt.println("       Decrypts vN locally, applies the edits atomically and uploads v(N+1). Any failing")
+	fmt.println("       edit (a --replace that matches 0 or >1 times, a missing section/id/path) aborts")
+	fmt.println("       with nothing uploaded. --file applies the edit to one html-bundle member;")
+	fmt.println("       untouched members stay byte-identical. Ops file: {\"ops\":[{\"op\":\"replace_text\",")
+	fmt.println("       \"old\",\"new\"} | replace_lines {start,end,text} | replace_section {heading,text}")
+	fmt.println("       | replace_id_outer {id,html} | json_patch {patch:[RFC 6902 add/remove/replace/test]}")
+	fmt.println("       | patch_file {path,ops} | put_file {path,content|content_base64|from_file}")
+	fmt.println("       | delete_file {path} | rename_file {from,to}]}")
+	fmt.println("  Content and --summary are sealed with the vault keyring before upload. A stale")
+	fmt.println("  --base-version exits 3 with code version_conflict and the current version.")
 	fmt.println("")
 	fmt.println("EXAMPLES")
 	fmt.println("  ham-ctl artifact list --limit 10")
@@ -2534,6 +2572,12 @@ print_help_artifact :: proc() {
 	fmt.println("  ham-ctl artifact create --name report --kind html-bundle --directory ./site --entry docs/index.html")
 	fmt.println("  (cd site && zip -r ../site.zip .) && ham-ctl artifact create --name site --kind html-bundle --file site.zip")
 	fmt.println("  ham-ctl artifact content art_123")
+	fmt.println("  ham-ctl artifact outline art_123")
+	fmt.println("  ham-ctl artifact read artifact://art_123@v2 --section '## Setup'")
+	fmt.println("  ham-ctl artifact patch art_123 --base-version 3 --summary 'fix typo' --replace 'teh' --with 'the'")
+	fmt.println("  ham-ctl artifact patch art_site --base-version 1 --summary 'new hero' --file index.html --element-id hero --with-file hero.html")
+	fmt.println("  ham-ctl artifact update art_123 --base-version 4 --summary 'rewrite' --file report.md")
+	fmt.println("  ham-ctl artifact rollback art_123 --to-version 2 --base-version 5 --summary 'restore v2'")
 	fmt.println("  ham-ctl artifact download art_123 --dir /tmp")
 }
 

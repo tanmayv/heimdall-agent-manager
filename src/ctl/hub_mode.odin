@@ -350,18 +350,58 @@ ctl_hub_artifacts :: proc(hub: Ctl_Hub, tokens, args: []string) {
 		ctl_hub_request(hub, {method = .POST, path = ctl_api("artifacts"), body = httpc.json_body(body)})
 		return
 	}
-	artifact_id := pos(tokens, 1)
-	if artifact_id == "" do artifact_id = option_value(args, "--artifact-id", option_value(args, "--artifact", option_value(args, "--id", "")))
-	if artifact_id == "" { fmt.println("usage: ham-ctl hub artifacts <show|content|update|delete> --artifact-id <id>"); return }
-	if action == "show" { ctl_hub_request(hub, {method = .GET, path = ctl_api("artifacts", artifact_id)}); return }
-	if action == "content" || action == "get" { ctl_hub_request_raw(hub, {method = .GET, path = ctl_api("artifacts", artifact_id, "content")}); return }
+	raw_id := pos(tokens, 1)
+	if raw_id == "" do raw_id = option_value(args, "--artifact-id", option_value(args, "--artifact", option_value(args, "--id", "")))
+	if raw_id == "" { fmt.println("usage: ham-ctl hub artifacts <show|content|update|delete|versions|rollback> --artifact-id <id>"); return }
+	// artifact://<id>@vN and --version pin a version (REQ-ART-V3/V5).
+	artifact_id, version, ref_err := artifact_ref_with_version(raw_id, option_value(args, "--version", ""))
+	if ref_err != "" { fmt.println(ctl_error_json(ref_err)); os.exit(2) }
+	version_query := ctl_query_make()
+	if version > 0 do ctl_query_add(&version_query, "version", fmt.tprintf("%d", version))
+	if action == "show" {
+		if version > 0 {
+			// The REST API has no single-version GET: page the history to exactly vN.
+			query := ctl_query_make()
+			ctl_query_add(&query, "before", fmt.tprintf("%d", version + 1))
+			ctl_query_add(&query, "limit", "1")
+			ctl_hub_request(hub, {method = .GET, path = ctl_api("artifacts", artifact_id, "versions"), query = query[:]})
+			return
+		}
+		ctl_hub_request(hub, {method = .GET, path = ctl_api("artifacts", artifact_id)}); return
+	}
+	if action == "content" || action == "get" { ctl_hub_request_raw(hub, {method = .GET, path = ctl_api("artifacts", artifact_id, "content"), query = version_query[:]}); return }
+	if action == "versions" || action == "history" {
+		query := ctl_query_make()
+		ctl_query_add(&query, "limit", option_value(args, "--limit", ""))
+		ctl_query_add(&query, "before", option_value(args, "--before", ""))
+		ctl_hub_request(hub, {method = .GET, path = ctl_api("artifacts", artifact_id, "versions"), query = query[:]})
+		return
+	}
+	if action == "rollback" {
+		target, target_ok := artifact_version_arg(option_value(args, "--to-version", ""))
+		base, base_ok := artifact_version_arg(option_value(args, "--base-version", ""))
+		if !target_ok || !base_ok { fmt.println("usage: ham-ctl hub artifacts rollback <id> --to-version N --base-version M [--summary <vault:v2 sealed text>]"); os.exit(2) }
+		// Hub mode holds no keyring: a change summary must arrive already sealed,
+		// never as plaintext (the Hub is blind to it). Agent mode seals for you.
+		summary := option_value(args, "--summary", "")
+		if summary != "" && !is_vault_armored(summary) { fmt.println(ctl_error_json("--summary must be vault-sealed in hub mode; use `ham-ctl artifact rollback` (agent mode) to seal it")); os.exit(2) }
+		body := Ctl_Artifact_Rollback_Body{target_version = target, base_version = base, change_summary = summary}
+		ctl_hub_request(hub, {method = .POST, path = ctl_api("artifacts", artifact_id, "rollback"), body = httpc.json_body(body)})
+		return
+	}
 	if action == "update" {
 		body := Ctl_Artifact_Update_Body{name = option_value(args, "--name", ""), description = option_value(args, "--description", "")}
 		ctl_hub_request(hub, {method = .PATCH, path = ctl_api("artifacts", artifact_id), body = httpc.json_body(body)})
 		return
 	}
 	if action == "delete" { ctl_hub_request(hub, {method = .DELETE, path = ctl_api("artifacts", artifact_id)}); return }
-	fmt.println("usage: ham-ctl hub artifacts <list|create|show|content|update|delete>")
+	fmt.println("usage: ham-ctl hub artifacts <list|create|show|content|update|delete|versions|rollback>")
+}
+
+Ctl_Artifact_Rollback_Body :: struct {
+	target_version: int    `json:"target_version"`,
+	base_version:   int    `json:"base_version"`,
+	change_summary: string `json:"change_summary,omitempty"`,
 }
 
 Ctl_Memory_Create_Body :: struct {
@@ -535,7 +575,7 @@ print_hub_help :: proc(cmd: []string) {
 	if resource == "repos" || resource == "repo" { fmt.println(CTL_REPOS_USAGE); return }
 	if resource == "delivery" { fmt.println(CTL_DELIVERY_USAGE); return }
 	if resource == "projects" { fmt.println("ham-ctl hub projects <list|create|show|update>\nPurpose: manage Hub projects.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... projects create --name demo --repo-url https://example/repo.git"); return }
-	if resource == "artifacts" { fmt.println("ham-ctl hub artifacts <list|create|show|content|update|delete>\nPurpose: manage Hub artifacts.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts create --name notes --content 'hello'"); return }
+	if resource == "artifacts" { fmt.println("ham-ctl hub artifacts <list|create|show|content|update|delete|versions|rollback>\nPurpose: manage Hub artifacts.\n  show|content <id> [--version N]   (also artifact://<id>@vN)\n  versions <id> [--limit N] [--before N]\n  rollback <id> --to-version N --base-version M [--summary <vault:v2 sealed>]\n  New content versions, outline and patch need the vault keyring: use agent-mode `ham-ctl artifact update|patch`.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts create --name notes --content 'hello'\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... artifacts versions art_123"); return }
 	if resource == "memories" || resource == "memory" { fmt.println("ham-ctl hub memories <list|create|show|content|approve|reject|archive>\nPurpose: manage Hub memories.\nExamples:\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories list\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories show mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories content mem_123\n  ham-ctl hub --hub-url http://127.0.0.1:49322 --user-token hut_... memories create --project proj_123 --body 'Use nix check.' --title 'Test command'"); return }
 	if resource == "cards" || resource == "card" {
 		fmt.println("ham-ctl hub cards — action cards (user/Hub mode)")
