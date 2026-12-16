@@ -18,6 +18,14 @@ export function recoveryKeySettingsHref(): string {
   return buildRouteHash('/settings/devices', '');
 }
 
+/** Route param that makes Settings › Devices open the create-recovery-key flow at once. */
+export const RECOVERY_KEY_CREATE_PARAM = 'recovery=create';
+
+/** Settings › Devices with the recovery-key creation already started. */
+export function recoveryKeyCreateHref(): string {
+  return buildRouteHash('/settings/devices', RECOVERY_KEY_CREATE_PARAM);
+}
+
 /** True for the hub's refusal of a bridge approval made without a recovery key. */
 export function isRecoveryKeyRequiredError(err: unknown): boolean {
   return err instanceof ApiError && err.details?.reason === RECOVERY_KEY_REQUIRED_REASON;
@@ -38,7 +46,7 @@ export function RecoveryKeyRequiredAlert({ debugId }: { debugId: string }) {
   return (
     <Alert tone="warning" title="Set up a recovery key first" data-debug-id={debugId}>
       A bridge can only be added once your account has a recovery key, so you do not lose access to your vault if this device is lost.{' '}
-      <Link data-debug-id={`${debugId}-link`} href={recoveryKeySettingsHref()}>Set up a recovery key</Link>
+      <Link data-debug-id={`${debugId}-link`} href={recoveryKeyCreateHref()}>Set up a recovery key</Link>
     </Alert>
   );
 }

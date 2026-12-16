@@ -4,6 +4,11 @@ import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
 import { heimdallApi } from '../../../src/ui/api/heimdallApi';
 import vault from '../../../src/ui/store/vaultSlice';
+import deviceVault, { deviceVaultStatusChanged } from '../../../src/ui/store/deviceVaultSlice';
+import { RecoveryKeySection } from '../../../src/ui/components/settings/RecoveryKeySection';
+import { AccountFingerprintSection, DevicesList } from '../../../src/ui/components/settings/DevicesPanel';
+import { VaultNotices } from '../../../src/ui/components/devices/VaultNotices';
+import { FIRST_DEVICE_LABEL } from '../../../src/ui/utils/devicesPanelModel';
 import HomePage, { HomeDashboard } from '../../../src/ui/components/home/HomePage';
 import { AuthUserProvider } from '../../../src/ui/components/auth/AuthUserContext';
 import ActivityWidget from '../../../src/ui/components/home/ActivityWidget';
@@ -19,7 +24,7 @@ import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
 import { createLocalHomeLayoutAdapter, HomeLayoutConflict } from '../../../src/ui/components/home/homeLayout';
 import '../../../src/ui/styles.css';
 
-const store = configureStore({ reducer: { vault, [heimdallApi.reducerPath]: heimdallApi.reducer }, middleware: (getDefault) => getDefault({ serializableCheck: false }).concat(heimdallApi.middleware) });
+const store = configureStore({ reducer: { vault, deviceVault, [heimdallApi.reducerPath]: heimdallApi.reducer }, middleware: (getDefault) => getDefault({ serializableCheck: false }).concat(heimdallApi.middleware) });
 const params = new URLSearchParams(location.search);
 // Isolated API boundary: screenshots exercise the production Fleet/chain UI without
 // contacting a Hub or restarting a live instance.
@@ -134,6 +139,27 @@ function WidgetMatrix() {
     </div>
   </div>;
 }
+/**
+ * ?recovery-key: Settings › Devices pieces for a ready vault with no recovery key (the
+ * real RecoveryKeySection with a fake vault call, device rows, the fingerprint block)
+ * and the app's vault notices. &auto starts creation as "Set up now" does.
+ */
+const recoveryKeyMode = params.has('recovery-key');
+if (recoveryKeyMode) store.dispatch(deviceVaultStatusChanged({ status: 'ready', userId: 'usr_fixture', accountFingerprint: 'K7QF-2M9D-XR4T' } as any));
+const DEVICE_ROWS: any[] = [
+  { deviceId: 'dev_me', kind: 'browser', label: 'Chrome on MacBook', fingerprint: 'H3KD-9QWE', status: 'approved', approvedByLabel: FIRST_DEVICE_LABEL, lastSeenAt: '', addedAt: '2026-12-16T09:00:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: true, canRevoke: false, revokeBlockedReason: 'This device', canDeny: false },
+  { deviceId: 'dev_phone', kind: 'browser', label: 'Safari on iPhone', fingerprint: 'P8ZL-4TYU', status: 'approved', approvedByLabel: 'Chrome on MacBook', lastSeenAt: '2026-12-16T08:40:00Z', addedAt: '2026-12-15T18:00:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: false, canRevoke: true, revokeBlockedReason: '', canDeny: false },
+  { deviceId: 'dev_rk', kind: 'recovery', label: 'Recovery key', fingerprint: 'R2VN-7CXB', status: 'approved', approvedByLabel: 'Chrome on MacBook', lastSeenAt: '', addedAt: '2026-12-16T09:05:00Z', approvedDeviceLabels: [], leavesSingleApprover: false, retiredHint: false, bridgeId: '', isCurrent: false, canRevoke: false, revokeBlockedReason: 'Only other approver: add another device before revoking your recovery key', canDeny: false },
+];
+function RecoveryKeyFixture() {
+  // DevicesPanel reloads the verified rows after a change; here the key simply exists then.
+  const [hasKey, setHasKey] = useState(false);
+  return <div style={{ maxWidth: 720, display: 'flex', flexDirection: 'column', gap: 24, padding: 24 }} data-debug-id="recovery-key-fixture">
+    <RecoveryKeySection hasRecoveryKey={hasKey} onChanged={() => { setHasKey(true); store.dispatch(deviceVaultStatusChanged({ status: 'ready', hasRecoveryKey: true } as any)); }} autoStart={params.has('auto')} createKey={() => new Promise((resolve) => setTimeout(resolve, 400))} />
+    <DevicesList rows={DEVICE_ROWS} />
+    <AccountFingerprintSection fingerprint="K7QF-2M9D-XR4T" directoryVersion={12} headHash="9f2c41d0a7e3" />
+  </div>;
+}
 const fixtureRoot = createRoot(document.getElementById('root')!);
 function renderFixture(user: string | null = fixtureUser) {
   fixtureRoot.render(user === null ? null : <Provider store={store}><div className="fixture-shell"><aside className="fixture-sidebar">Ninjy</aside><main className="fixture-main">
@@ -145,7 +171,7 @@ function renderFixture(user: string | null = fixtureUser) {
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
       token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
-    }} /> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
+    }} /> : recoveryKeyMode ? <><RecoveryKeyFixture /><VaultNotices /></> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}
 </main></div></Provider>);

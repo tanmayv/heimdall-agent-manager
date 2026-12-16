@@ -10,9 +10,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { Alert, Button, StatusPill, Text } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
-import { buildDeviceRows, splitDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
+import { buildDeviceRows, FIRST_DEVICE_LABEL, splitDeviceRows, type DeviceRow } from '../../utils/devicesPanelModel';
 import { cancelVaultReset, denyPendingDevice, fetchVerifiedChain, revokeDevice } from '../../services/deviceVault';
-import { buildRouteHash } from '../../utils/appLocation';
+import { buildRouteHash, getRouteSearch } from '../../utils/appLocation';
 import { RecoveryKeySection } from './RecoveryKeySection';
 
 const KIND_LABEL: Record<string, string> = { browser: 'Browser', recovery: 'Recovery key' };
@@ -52,7 +52,7 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
             </div>
             <div className="mt-1 grid gap-x-4 text-xs text-muted sm:grid-cols-2">
               <span>Fingerprint <code className="font-mono text-primary">{r.fingerprint}</code></span>
-              <span>Approved by {r.approvedByLabel || '—'}</span>
+              <span data-debug-id={`settings-device-approved-by-${r.deviceId}`}>{r.approvedByLabel === FIRST_DEVICE_LABEL ? 'First device on this account' : `Approved by ${r.approvedByLabel || '—'}`}</span>
               <span>Added {when(r.addedAt)}</span>
               <span>Last seen {when(r.lastSeenAt)}</span>
             </div>
@@ -79,8 +79,11 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
                   <Button size="sm" variant="ghost" data-debug-id={`settings-device-revoke-cancel-btn-${r.deviceId}`} onClick={() => onCancelRevoke?.()}>Cancel</Button>
                   </div>
                 </div>
+              ) : r.canRevoke ? (
+                <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
               ) : (
-                <Button size="sm" variant="danger" data-debug-id={`settings-device-revoke-btn-${r.deviceId}`} disabled={!r.canRevoke} title={r.revokeBlockedReason || undefined} onClick={() => onRevoke?.(r.deviceId)}>Revoke</Button>
+                // A faded disabled button read as broken (FTF W07); say why instead.
+                <Text as="span" role="caption" tone="muted" className="max-w-[220px] text-right" data-debug-id={`settings-device-revoke-blocked-${r.deviceId}`}>Can't revoke. {r.revokeBlockedReason.replace(/^Only other approver: /, 'It is your only other approver: ')}.</Text>
               )
             ) : null}
           </div>
@@ -90,6 +93,26 @@ export function DevicesList({ rows, busyId, confirmRevokeId, onRevoke, onConfirm
   );
 }
 
+/** The account fingerprint, explained (FTF W04: it was an unexplained, empty-looking collapsed row). */
+export function AccountFingerprintSection({ fingerprint, directoryVersion, headHash }: { fingerprint: string; directoryVersion: number; headHash: string }) {
+  return (
+    <section data-debug-id="settings-devices-details" className="rounded-xl border border-subtle bg-surface p-4">
+      <Text as="h2" role="title">Account fingerprint</Text>
+      <Text as="p" role="body-sm" tone="muted" className="mt-1">A short code that identifies your account. When you add a device, it shows this code before it gets your keys: check that the two match.</Text>
+      <code data-debug-id="settings-devices-account-fingerprint" className="mt-2 inline-block rounded bg-neutral-soft px-2 py-1 font-mono tracking-wider text-primary">{fingerprint || 'Loading…'}</code>
+      <details className="mt-3">
+        <summary className="cursor-pointer text-xs text-muted">Technical details</summary>
+        <p data-debug-id="settings-devices-log-head" className="mt-1 text-xs text-muted">Device log head #{directoryVersion} · <code className="font-mono text-primary">{headHash || '…'}</code></p>
+      </details>
+    </section>
+  );
+}
+
+/** The route asks Devices to open the create-recovery-key flow (`recoveryKeyCreateHref`). */
+export function wantsRecoveryKeyCreate(): boolean {
+  return new URLSearchParams(getRouteSearch()).get('recovery') === 'create';
+}
+
 export default function DevicesPanel() {
   const state = useSelector(selectDeviceVault);
   const [rows, setRows] = useState<DeviceRow[]>([]);
@@ -97,12 +120,21 @@ export default function DevicesPanel() {
   const [notice, setNotice] = useState('');
   const [busyId, setBusyId] = useState('');
   const [confirmRevokeId, setConfirmRevokeId] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  // "Set up now" links here with ?recovery=create: start creating once the rows say no key exists.
+  const [createRequested, setCreateRequested] = useState(() => wantsRecoveryKeyCreate());
+  useEffect(() => {
+    const onHash = () => { if (wantsRecoveryKeyCreate()) setCreateRequested(true); };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const reload = useCallback(async () => {
     try {
       const { chain } = await fetchVerifiedChain();
       setRows(await buildDeviceRows(chain, state.deviceId));
       setError('');
+      setLoaded(true);
     } catch (err) {
       setRows([]);
       setError(`The device directory does not verify: ${String((err as Error)?.message || err)}`);
@@ -152,7 +184,16 @@ export default function DevicesPanel() {
           </Alert>
         </div>
       ) : null}
-      <RecoveryKeySection hasRecoveryKey={rows.some((r) => r.kind === 'recovery' && r.status === 'approved')} onChanged={() => void reload()} />
+      <RecoveryKeySection
+        hasRecoveryKey={rows.some((r) => r.kind === 'recovery' && r.status === 'approved')}
+        onChanged={() => void reload()}
+        autoStart={loaded && createRequested}
+        onAutoStarted={() => {
+          setCreateRequested(false);
+          // Drop the request from the URL (no hashchange) so a reload does not start over.
+          try { window.history.replaceState(window.history.state, '', buildRouteHash('/settings/devices', '')); } catch { /* the param is harmless */ }
+        }}
+      />
       <section>
         <div className="mb-2 flex items-center justify-between">
           <Text as="h2" role="heading">Your devices</Text>
@@ -164,14 +205,7 @@ export default function DevicesPanel() {
           <a data-debug-id="settings-devices-bridges-link" className="text-accent hover:underline" href={buildRouteHash('/settings/bridges', '')}>Manage bridges</a>
         </Text> : null}
       </section>
-      <details data-debug-id="settings-devices-details" className="rounded-xl border border-subtle bg-surface">
-        <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-primary">Account fingerprint</summary>
-        <div className="space-y-1 border-t border-subtle p-4">
-          <p className="text-xs text-muted">A new device shows this before it receives keys. Compare them.</p>
-          <code data-debug-id="settings-devices-account-fingerprint" className="inline-block rounded bg-neutral-soft px-2 py-1 font-mono tracking-wider text-primary">{state.accountFingerprint || '…'}</code>
-          <p data-debug-id="settings-devices-log-head" className="text-xs text-muted">Device log head #{state.directoryVersion} · <code className="font-mono text-primary">{state.headHash || '…'}</code></p>
-        </div>
-      </details>
+      <AccountFingerprintSection fingerprint={state.accountFingerprint} directoryVersion={state.directoryVersion} headHash={state.headHash} />
       {notice ? <div data-debug-id="settings-devices-notice"><Alert tone="success">{notice}</Alert></div> : null}
       {error ? <div data-debug-id="settings-devices-error"><Alert tone="danger">{error}</Alert></div> : null}
     </div>
