@@ -54,8 +54,18 @@ export const TEXT_QUOTE_CONTEXT_CHARS = 32;
 export const TEXT_QUOTE_MAX_CHARS = 2000;
 /** Minimum similarity (0..1) for a fuzzy re-anchor to count. */
 export const FUZZY_MIN_SIMILARITY = 0.75;
-/** Upper bound on edit-distance work per fuzzy search (cells), so huge texts stay cheap. */
+/**
+ * Upper bound on edit-distance work per fuzzy search (cells = quote length x text length),
+ * so huge texts stay cheap. Above it (e.g. about 200 KB of text for a 20-character quote)
+ * there is no fuzzy fallback: an edited quote in a very large text shows as Unanchored.
+ */
 export const FUZZY_MAX_CELLS = 4_000_000;
+/** Shorter quotes are matched exactly (or reflowed) only: a fuzzy hit would be noise. */
+export const FUZZY_MIN_QUOTE_CHARS = 8;
+/** Share of the kept prefix/suffix that must still surround a fuzzy match (0..1). */
+export const FUZZY_MIN_CONTEXT = 0.25;
+/** Exact occurrences scored per re-anchor (a one-letter quote in a huge text). */
+export const REANCHOR_MAX_OCCURRENCES = 10_000;
 /** Smallest box side (normalized) a drag must cover to count as a box, not a click. */
 export const BBOX_MIN_SIDE = 0.01;
 
@@ -159,9 +169,19 @@ export function reanchorTextQuote(text: string, anchor: Pick<TextQuoteAnchor, 'e
   if (!exact || !text) return null;
   let best: TextMatch | null = null;
   let bestScore = -1;
-  for (let at = text.indexOf(exact); at >= 0; at = text.indexOf(exact, at + 1)) {
+  // Linear in the text: the line number is carried forward between hits (counting only
+  // the newlines since the previous hit), and at most REANCHOR_MAX_OCCURRENCES hits are
+  // scored, so a one-character quote in a megabyte log stays cheap.
+  let line = 1;
+  let lineFrom = 0;
+  let scored = 0;
+  for (let at = text.indexOf(exact); at >= 0 && scored < REANCHOR_MAX_OCCURRENCES; at = text.indexOf(exact, at + 1), scored++) {
     let score = contextScore(text, at, at + exact.length, anchor);
-    if (anchor.lineStart > 0) score -= Math.min(Math.abs(lineAt(text, at) - anchor.lineStart), 1000) / 1_000_000;
+    if (anchor.lineStart > 0) {
+      for (let i = lineFrom; i < at; i++) if (text.charCodeAt(i) === 10) line++;
+      lineFrom = at;
+      score -= Math.min(Math.abs(line - anchor.lineStart), 1000) / 1_000_000;
+    }
     if (score > bestScore) { bestScore = score; best = { start: at, end: at + exact.length, exact: true, similarity: 1 }; }
   }
   if (best) return best;
@@ -181,10 +201,15 @@ export function reanchorTextQuote(text: string, anchor: Pick<TextQuoteAnchor, 'e
     if (bestWs) return bestWs;
   }
 
+  // Approximate match: only for quotes long enough to be distinctive, and only where the
+  // surrounding context still partly agrees, so a short quote never jumps to an
+  // unrelated spot. (Disabled above FUZZY_MAX_CELLS: such anchors show as Unanchored.)
+  if (exact.length < FUZZY_MIN_QUOTE_CHARS) return null;
   const approx = bestApproximateMatch(text, exact);
   if (!approx) return null;
   const similarity = 1 - approx.distance / exact.length;
   if (similarity < FUZZY_MIN_SIMILARITY) return null;
+  if (anchor.prefix.length + anchor.suffix.length > 0 && contextScore(text, approx.start, approx.end, anchor) < FUZZY_MIN_CONTEXT) return null;
   return { start: approx.start, end: approx.end, exact: false, similarity };
 }
 

@@ -97,6 +97,32 @@ test('re-anchoring picks the occurrence whose context matches, survives reflow a
   assert.equal(reanchorTextQuote('Completely different words here.', anchor), null);
 });
 
+test('fuzzy re-anchoring never jumps a short quote, or a quote whose context is gone, to an unrelated spot', () => {
+  // Short quote: exact or nothing.
+  assert.equal(reanchorTextQuote('The lead is nul here.', { exact: 'null', prefix: 'is ', suffix: ' here', lineStart: 1 }), null);
+  // Long enough and close, but nothing around it matches the kept context.
+  const quote = { exact: 'retry the request twice', prefix: 'On a timeout, ', suffix: ' before failing.', lineStart: 1 };
+  assert.equal(reanchorTextQuote('Unrelated paragraph. Retry the requests twice, maybe. End.', quote), null);
+  // Same edit with the context intact still re-anchors.
+  const ok = reanchorTextQuote('On a timeout, retry the requests twice before failing.', quote)!;
+  assert.ok(ok && !ok.exact && ok.similarity >= 0.75);
+});
+
+test('re-anchoring is linear: a one-character quote in 1 MB of text resolves well under 200 ms', () => {
+  const line = 'the quick brown fox jumps over the lazy dog e e e e\n';
+  const text = line.repeat(Math.ceil(1_000_000 / line.length));
+  for (const exact of ['e', 'the', 'fox jumps']) {
+    const started = performance.now();
+    const hit = reanchorTextQuote(text, { exact, prefix: '', suffix: '', lineStart: 5000 });
+    const elapsed = performance.now() - started;
+    assert.ok(hit, exact);
+    assert.ok(elapsed < 200, `${exact}: ${elapsed.toFixed(1)} ms`);
+  }
+  // The line hint still picks the occurrence nearest the old line when context ties.
+  const near = reanchorTextQuote(text, { exact: 'fox jumps', prefix: '', suffix: '', lineStart: 300 })!;
+  assert.equal(text.slice(0, near.start).split('\n').length, 300);
+});
+
 // ---- Boxes ----------------------------------------------------------------------------
 
 test('boxes are normalized to the media, clamped inside 0..1, and tiny drags are ignored', () => {
@@ -281,11 +307,14 @@ test('a batched review is ONE /review-batch request: prose and quotes sealed, me
   const key = await unlockVault(store, KEY_HEX);
   const stub = stubFetch([(url, init) => url.pathname === `/api/v1/artifacts/${ART}/review-batch` && init.method === 'POST'
     ? { status: 201, body: { data: { threads: [], batch_id: 'arb_1', comment_ids: ['acmt_1', 'acmt_2', 'acmt_3'], deliveries: [], wakes: 1 } } } : null]);
+  const armorLookalike = await encryptVaultText('typed by the user', key);
   try {
     const result = await store.dispatch(artifactThreadsApi.endpoints.submitArtifactReview.initiate({ artifactId: ART, drafts: [
       { kind: 'thread', draftId: 'd1', artifactVersion: 3, anchor: { kind: 'text', exact: 'TOPSECRET quote', prefix: 'before', suffix: 'after', lineStart: 2, lineEnd: 2 }, body: 'Fix this, @inst_w', mentions: [{ kind: 'instance', id: 'inst_w' }] },
       { kind: 'thread', draftId: 'd2', artifactVersion: 3, anchor: { kind: 'image_bbox', bbox: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } }, body: 'PRIVATE box note', mentions: [] },
       { kind: 'reply', draftId: 'd3', artifactVersion: 3, threadId: 'ath_9', body: 'CONFIDENTIAL reply', mentions: [{ kind: 'user', id: 'tanmay' }] },
+      // Typed text that merely looks like armor is still user plaintext: it is sealed too.
+      { kind: 'reply', draftId: 'd4', artifactVersion: 3, threadId: 'ath_9', body: armorLookalike, mentions: [] },
     ] })).unwrap();
     assert.equal(result.wakes, 1);
     const posts = stub.calls.filter((c) => c.method === 'POST');
@@ -293,7 +322,9 @@ test('a batched review is ONE /review-batch request: prose and quotes sealed, me
     const { threads, replies } = posts[0].body;
     for (const needle of ['TOPSECRET', 'PRIVATE', 'CONFIDENTIAL', 'Fix this', 'before', 'after']) assert.ok(!posts[0].raw.includes(needle), `${needle} never leaves the browser in plaintext`);
     assert.equal(threads.length, 2);
-    assert.equal(replies.length, 1);
+    assert.equal(replies.length, 2);
+    assert.notEqual(replies[1].body, armorLookalike, 'armor-looking text is not passed through');
+    assert.equal(await decryptVaultText(replies[1].body, key), armorLookalike, 'it is sealed like any other text');
     assert.ok(isVaultArmored(threads[0].body) && isVaultArmored(threads[0].anchor.text_quote) && isVaultArmored(threads[0].anchor.prefix));
     assert.equal(await decryptVaultText(threads[0].body, key), 'Fix this, @inst_w');
     assert.equal(await decryptVaultText(threads[0].anchor.text_quote, key), 'TOPSECRET quote');
@@ -414,11 +445,12 @@ test('html-bundle annotate mode: the host overlay outlines and picks a node; pin
     { name: 'index.html', data: '<section id="hero"><h1>Welcome</h1><a id="cta" href="#">Buy now</a></section>' },
   ])], { type: 'application/zip' });
   const picked: any[] = [];
+  const pinClicks: string[] = [];
   const resolutions: any[] = [];
   const pins = [{ threadId: 'ath_1', n: 1, state: 'open' as const, anchor: { kind: 'html_node' as const, pagePath: 'index.html', selector: '#cta', textQuote: 'Buy now' } }];
   const root = createRoot(dom.window.document.getElementById('root')!);
   const render = (annotate: boolean) => root.render(React.createElement(HtmlBundlePreview, {
-    blob, locked: false, annotate, showPins: true, pins, onPickNode: (a: any) => picked.push(a), onResolve: (r: any) => resolutions.push(r),
+    blob, locked: false, annotate, showPins: true, pins, onPickNode: (a: any) => picked.push(a), onResolve: (r: any) => resolutions.push(r), onPinClick: (id: string) => pinClicks.push(id),
   }));
   const $ = (id: string) => dom.window.document.querySelector(`[data-debug-id="${id}"]`) as HTMLElement | null;
   try {
@@ -445,8 +477,17 @@ test('html-bundle annotate mode: the host overlay outlines and picks a node; pin
     assert.equal(picked[0].pagePath, 'index.html');
     assert.equal(picked[0].textQuote, 'Buy now');
 
+    // Existing pins sit above the overlay: in annotate mode a pin opens its thread, not a pick.
+    const pinsLayer = $('artifact-viewer-html-bundle-pins')!;
+    assert.match(pinsLayer.className, /z-\[2\]/);
+    assert.match(overlay.className, /z-\[1\]/);
+    await act(async () => { $('artifact-viewer-html-bundle-pin-1')!.click(); });
+    assert.deepEqual(pinClicks, ['ath_1']);
+    assert.equal(picked.length, 1, 'a pin click is not a pick');
+
     await act(async () => render(false));
     assert.equal($('artifact-viewer-html-bundle-annotate-overlay'), null, 'outside annotate mode the page is interactive again');
+    assert.equal($('artifact-viewer-html-bundle-hover-box'), null, 'the outline goes with annotate mode');
   } finally {
     await act(async () => root.unmount());
     delete (dom.window.HTMLIFrameElement.prototype as any).contentDocument;

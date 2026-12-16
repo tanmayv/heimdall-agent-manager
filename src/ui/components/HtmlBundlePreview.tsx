@@ -214,9 +214,12 @@ export default function HtmlBundlePreview({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [navigateRequest?.nonce, navigateRequest?.page, status.kind]);
 
+  // The outline belongs to one element of one document: drop it when annotate mode ends,
+  // the page changes or the frame is remounted, until the pointer moves again.
   useEffect(() => {
-    if (!annotate) { setHoverBox(null); hoverElementRef.current = null; }
-  }, [annotate]);
+    setHoverBox(null);
+    hoverElementRef.current = null;
+  }, [annotate, location.page, frameKey]);
 
   /** The loaded, current document, or null (never a stale page or escaped frame). */
   const currentDoc = useCallback((): Document | null => {
@@ -404,7 +407,9 @@ export default function HtmlBundlePreview({
         />
         {/* Pins of this page, positioned from parent-side rect reads (never in-frame listeners). */}
         {showPins && pagePins.length > 0 ? (
-          <div data-debug-id="artifact-viewer-html-bundle-pins" className="pointer-events-none absolute inset-0 overflow-hidden">
+          // Above the annotate overlay (z-[2] over z-[1]): pins stay clickable to open their
+          // thread in annotate mode; everything else in this layer lets the pointer through.
+          <div data-debug-id="artifact-viewer-html-bundle-pins" className="pointer-events-none absolute inset-0 z-[2] overflow-hidden">
             {pagePins.map((pin) => {
               const box = pinBoxes[pin.threadId];
               if (!box) return null;

@@ -90,8 +90,12 @@ export async function openSealedText(value: string, key: any): Promise<string | 
   }
 }
 
+/**
+ * Drafts are always user plaintext, so every body and quote is sealed, even text that
+ * happens to look like armor (passing it through would send it to the Hub as typed).
+ */
 function sealWith(key: any) {
-  return async (plain: string) => (isVaultArmored(plain) ? plain : encryptVaultText(plain, key));
+  return async (plain: string) => encryptVaultText(plain, key);
 }
 
 function bodyOf(data: any) {
