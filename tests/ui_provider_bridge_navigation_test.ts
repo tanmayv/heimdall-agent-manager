@@ -60,6 +60,12 @@ test('providers live on each bridge page; old Providers links open Bridges witho
     assert.equal(q('settings-bridge-card-bridge_revoked'), null);
     assert.match(q('settings-bridge-card-bridge_b').textContent!, /Offline/);
     assert.equal(q('provider-profiles'), null, 'no bridge is selected implicitly');
+    // With bridges listed, adding another stays one click away.
+    assert.equal(q('settings-add-bridge'), null);
+    await act(async () => { q('settings-bridges-add-btn').click(); await tick(); });
+    assert.ok(q('settings-add-bridge'), 'Add a bridge opens the install section');
+    await act(async () => { q('settings-bridges-add-btn').click(); await tick(); });
+    assert.equal(q('settings-add-bridge'), null);
 
     await act(async () => { q('settings-bridge-card-bridge_a').click(); await tick(); });
     await act(tick);
@@ -90,6 +96,10 @@ test('providers live on each bridge page; old Providers links open Bridges witho
     await act(async () => { store.dispatch(heimdallApi.util.invalidateTags([{ type: 'Bridges', id: 'LIST' }])); await tick(); });
     await act(tick);
     assert.ok(q('settings-bridges-empty'));
+    // The empty state is the install section, not a dead end.
+    assert.ok(q('settings-add-bridge-download'));
+    assert.equal(q('settings-add-bridge-command-unix').textContent, 'curl -fsSL https://install.ninjy.ai | bash -s -- --hub http://localhost');
+    assert.equal(q('settings-bridges-add-btn'), null);
     assert.equal(q('provider-profiles'), null);
     assert.ok(calls.length > 0);
   } finally {

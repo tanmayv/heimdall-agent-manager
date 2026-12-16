@@ -2,7 +2,7 @@ import { useState, type MouseEvent } from 'react';
 import { useSelector } from 'react-redux';
 import { Icon, IconButton, Link, Text } from '@ui';
 import { selectDeviceVault } from '../../store/deviceVaultSlice';
-import { recoveryKeySettingsHref } from './RecoveryKeyRequired';
+import { recoveryKeyCreateHref } from './RecoveryKeyRequired';
 import { NOTICE_CARD_CLASS } from './PendingDevicesNotice';
 
 export const RECOVERY_KEY_NOTICE_DISMISSED_KEY = 'heimdall.recoveryKeyNoticeDismissed';
@@ -12,9 +12,9 @@ function readDismissed(): string {
 }
 
 /**
- * "Set up a recovery key" (REQ-RKB-4): a top-left notification, stacked with the
+ * "Set up a recovery key" (REQ-RKB-4): a bottom-right notification, stacked with the
  * pending-devices one by VaultNotices, while the verified vault has no recovery key.
- * Clicking it opens Devices settings; the close button hides it for this account only
+ * Clicking it opens Devices settings with the create flow started; the close button hides it for this account only
  * (another account still sees it). It goes away as soon as a recovery key exists.
  */
 export function RecoveryKeyNotice() {
@@ -23,7 +23,7 @@ export function RecoveryKeyNotice() {
   if (state.status !== 'ready' || state.hasRecoveryKey) return null;
   const account = state.accountFingerprint || state.userId;
   if (!account || dismissed === account) return null;
-  const href = recoveryKeySettingsHref();
+  const href = recoveryKeyCreateHref();
   const open = () => { window.location.hash = href; };
   const dismiss = (e: MouseEvent) => {
     e.stopPropagation();

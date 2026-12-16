@@ -1,9 +1,13 @@
 // Settings → Devices: the opt-in recovery key (plan P4). "Create recovery key" shows
 // 12 words ONCE and requires the user to re-enter 3 randomly chosen ones before the
 // key is created; "Replace recovery key" creates a new one and then revokes the old.
+// `autoStart` (Settings › Devices opened via "Set up now", ?recovery=create) begins
+// creation at once. After a first key is created the next step, adding a bridge
+// (which needs the key), is offered.
 
-import React, { useState } from 'react';
-import { Alert, Button, Input } from '@ui';
+import React, { useEffect, useState } from 'react';
+import { Alert, Button, ButtonLink, Input } from '@ui';
+import { buildRouteHash } from '../../utils/appLocation';
 import { generate12RecoveryWords, hexToBytes } from '../../utils/vaultCrypto';
 import { createRecoveryKey, replaceRecoveryKey } from '../../services/deviceVault';
 
@@ -19,14 +23,33 @@ export function confirmationMatches(words: string[], positions: number[], typed:
   return positions.length === 3 && positions.every((p, i) => String(typed[i] ?? '').trim().toLowerCase() === words[p]);
 }
 
-type Step = { kind: 'idle' } | { kind: 'show'; words: string[]; entropyHex: string } | { kind: 'confirm'; words: string[]; entropyHex: string; positions: number[] };
+export type Step = { kind: 'idle' } | { kind: 'show'; words: string[]; entropyHex: string } | { kind: 'confirm'; words: string[]; entropyHex: string; positions: number[] };
 
-export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryKey: boolean; onChanged: () => void }) {
+/** The status line under the heading; never "No recovery key" while one is being created. */
+export function recoveryKeyStatusText(hasRecoveryKey: boolean, step: Step['kind']): string {
+  if (step === 'show') return hasRecoveryKey ? 'Replacing your recovery key. Write the 12 new words down, then confirm three of them.' : 'Creating your recovery key. Write the 12 words down, then confirm three of them.';
+  if (step === 'confirm') return hasRecoveryKey ? 'Replacing your recovery key. Confirm three of the new words.' : 'Creating your recovery key. Confirm three of the words you wrote down.';
+  return hasRecoveryKey
+    ? 'A recovery key is set. With its 12 words a new browser can restore access if every device is lost.'
+    : 'No recovery key yet. You need one before adding a bridge. Without it, losing every signed-in device means starting over, and your past conversations can no longer be read.';
+}
+
+export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = false, onAutoStarted, createKey = createRecoveryKey, replaceKey = replaceRecoveryKey }: {
+  hasRecoveryKey: boolean;
+  onChanged: () => void;
+  /** The vault calls (tests inject fakes). */
+  createKey?: (entropy: Uint8Array) => Promise<unknown>;
+  replaceKey?: (entropy: Uint8Array) => Promise<unknown>;
+  /** Start creating right away (only when no key exists); `onAutoStarted` then clears the request. */
+  autoStart?: boolean;
+  onAutoStarted?: () => void;
+}) {
   const [step, setStep] = useState<Step>({ kind: 'idle' });
   const [typed, setTyped] = useState<string[]>(['', '', '']);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [created, setCreated] = useState(false);
 
   const start = () => {
     const { words, entropyHex } = generate12RecoveryWords();
@@ -34,7 +57,15 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryK
     setTyped(['', '', '']);
     setError('');
     setNotice('');
+    setCreated(false);
   };
+  useEffect(() => {
+    if (!autoStart) return;
+    if (!hasRecoveryKey && step.kind === 'idle') start();
+    onAutoStarted?.();
+    // Only a new request starts the flow; the step and key state are read at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStart]);
   const cancel = () => { setStep({ kind: 'idle' }); setTyped(['', '', '']); };
 
   const finish = async () => {
@@ -47,9 +78,10 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryK
     setError('');
     const entropy = hexToBytes(step.entropyHex);
     try {
-      if (hasRecoveryKey) await replaceRecoveryKey(entropy);
-      else await createRecoveryKey(entropy);
+      if (hasRecoveryKey) await replaceKey(entropy);
+      else await createKey(entropy);
       setNotice(hasRecoveryKey ? 'Recovery key replaced. The old words no longer work.' : 'Recovery key created. Keep the words somewhere safe and offline.');
+      setCreated(!hasRecoveryKey);
       setStep({ kind: 'idle' });
       onChanged();
     } catch (err) {
@@ -64,13 +96,9 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryK
   return (
     <section data-debug-id="settings-recovery-key">
       <h2 className="text-base font-semibold text-primary">Recovery key</h2>
-      <p data-debug-id="settings-recovery-key-status" className="text-xs text-muted">
-        {hasRecoveryKey
-          ? 'A recovery key is set. With its 12 words a new browser can restore access if every device is lost.'
-          : 'No recovery key. If you lose every device, the only way back is a vault reset (all history unreadable).'}
-      </p>
+      <p data-debug-id="settings-recovery-key-status" className="text-xs text-muted">{recoveryKeyStatusText(hasRecoveryKey, step.kind)}</p>
       {step.kind === 'idle' ? (
-        <Button size="sm" className="mt-2" data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
+        <Button size="sm" variant={hasRecoveryKey ? 'secondary' : 'primary'} className="mt-2" data-debug-id={hasRecoveryKey ? 'settings-recovery-key-replace-btn' : 'settings-recovery-key-create-btn'} onClick={start}>
           {hasRecoveryKey ? 'Replace recovery key' : 'Create recovery key'}
         </Button>
       ) : null}
@@ -91,8 +119,8 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryK
           <p className="text-xs text-primary">Enter these words from your list to confirm.</p>
           {step.positions.map((p, i) => (
             <label key={p} className="flex items-center gap-2 text-xs text-muted">
-              Word {p + 1}
-              <Input id={`settings-recovery-key-confirm-${i}`} data-debug-id={`settings-recovery-key-confirm-input-${i}`} value={typed[i]} onChange={(v: string) => setTyped((t) => t.map((x, j) => (j === i ? v : x)))} />
+              <span data-debug-id={`settings-recovery-key-confirm-label-${i}`} className="w-16 shrink-0 tabular-nums">Word {p + 1}</span>
+              <Input id={`settings-recovery-key-confirm-${i}`} data-debug-id={`settings-recovery-key-confirm-input-${i}`} className="min-w-0 max-w-xs flex-1" value={typed[i]} onChange={(v: string) => setTyped((t) => t.map((x, j) => (j === i ? v : x)))} />
             </label>
           ))}
           <div className="flex gap-2">
@@ -101,7 +129,10 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged }: { hasRecoveryK
           </div>
         </div>
       ) : null}
-      {notice ? <div data-debug-id="settings-recovery-key-notice" className="mt-2"><Alert tone="success">{notice}</Alert></div> : null}
+      {notice ? <div data-debug-id="settings-recovery-key-notice" className="mt-2"><Alert tone="success">
+        {notice}
+        {created ? <div className="mt-2"><ButtonLink size="sm" variant="primary" href={buildRouteHash('/settings/bridges', '')} data-debug-id="settings-recovery-key-next-bridge">Next: add a bridge</ButtonLink></div> : null}
+      </Alert></div> : null}
       {error ? <div data-debug-id="settings-recovery-key-error" className="mt-2"><Alert tone="danger">{error}</Alert></div> : null}
     </section>
   );

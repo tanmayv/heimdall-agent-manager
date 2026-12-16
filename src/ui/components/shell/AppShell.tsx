@@ -2219,7 +2219,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         }}
       />
       <VaultResetBanner />
-      <VaultNotices top={chromeHeight} />
+      <VaultNotices />
       {planLimit && <div className="fixed bottom-12 left-4 right-4 z-50 mx-auto max-w-2xl"><UpgradePrompt details={planLimit} debugId="global-plan-limit" onDismiss={() => setPlanLimit(null)} /></div>}
       {settingsModalLoaded && (
         <Suspense fallback={null}>

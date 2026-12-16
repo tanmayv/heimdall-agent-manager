@@ -16,7 +16,7 @@ const REVOKED = { bridge_id: 'b_old', label: 'oldbox', status: 'revoked', runtim
 test('steps: each reflects real state and links to the right place', () => {
   const fresh = gettingStartedSteps({ hasRecoveryKey: false, bridges: [], conversationCount: 0 });
   assert.deepEqual(fresh.map((s) => [s.id, s.done]), [['recovery_key', false], ['bridge', false], ['conversation', false]]);
-  assert.deepEqual(fresh.map((s) => s.href), ['#/settings/devices', '#/settings/bridges', '#/new?intent=agent']);
+  assert.deepEqual(fresh.map((s) => s.href), ['#/settings/devices?recovery=create', '#/settings/bridges', '#/new?intent=agent']);
   assert.equal(fresh[1].extra?.href, 'https://www.ninjy.ai/download', 'desktop app offered on the bridge step');
   assert.deepEqual(gettingStartedSteps({ hasRecoveryKey: true, bridges: [REVOKED], conversationCount: 0 }).map((s) => s.done), [true, false, false], 'a revoked bridge does not count');
   assert.deepEqual(gettingStartedSteps({ hasRecoveryKey: true, bridges: [RIVER], conversationCount: 2 }).map((s) => s.done), [true, true, true]);
@@ -98,7 +98,7 @@ test('fresh account: checklist shows 0 of 3, recovery key is next, "New conversa
     assert.match(card.textContent!, /0 of 3 done/);
     assert.deepEqual(stepState(doc), ['false', 'false', 'false']);
     assert.equal(q(doc, 'home-getting-started-step-recovery_key')!.getAttribute('data-step-next'), 'true');
-    assert.equal(q(doc, 'home-getting-started-recovery_key-action')!.getAttribute('href'), '#/settings/devices');
+    assert.equal(q(doc, 'home-getting-started-recovery_key-action')!.getAttribute('href'), '#/settings/devices?recovery=create');
     assert.match(q(doc, 'home-getting-started-recovery_key-action')!.className, /bg-accent/, 'next step is the primary action');
     assert.equal(q(doc, 'home-getting-started-bridge-action')!.getAttribute('href'), '#/settings/bridges');
     assert.equal(q(doc, 'home-getting-started-bridge-extra')!.getAttribute('target'), '_blank');

@@ -449,6 +449,14 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if !resolved_ok do return domain.Agent_Instance{}, 0, false, resolved_err
 	transport, transport_err := resolve_launch_transport(service,bridge.bridge_id,resolved.provider,input.provider_profile)
 	if transport_err.code!=.None do return {},0,false,transport_err
+	// Check the project before anything is minted or saved, so a launch the
+	// project cannot host leaves no chain (and burns no title counter).
+	project_path := ""
+	if input.project_id != "" {
+		path, path_ok, path_err := resolve_project_path_for_launch(service, owner, input.project_id, bridge.bridge_id)
+		if !path_ok do return domain.Agent_Instance{}, 0, false, path_err
+		project_path = path
+	}
 	// Mint one per-agent global counter for this run and derive the default title
 	// "<agent-name> #<n>". The same default title is used for the (new) chain and
 	// the conversation so a run is identifiable before the agent/user renames it.
@@ -458,12 +466,6 @@ prepare_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if default_title_override!="" do default_title=default_title_override
 	chain_id, chain_ok, chain_err := resolve_instance_chain(service, owner, input.chain_id, default_title)
 	if !chain_ok do return domain.Agent_Instance{}, 0, false, chain_err
-	project_path := ""
-	if input.project_id != "" {
-		path, path_ok, path_err := resolve_project_path_for_launch(service, owner, input.project_id, bridge.bridge_id)
-		if !path_ok do return domain.Agent_Instance{}, 0, false, path_err
-		project_path = path
-	}
 	now := platform.clock_now(service.clock)
 	instance_id := platform.generate_id(service.ids, "inst_")
 	conversation_id := platform.generate_id(service.ids, "chat_")
@@ -1985,6 +1987,9 @@ resolve_project_path_for_launch :: proc(service: ^Agent_Service, owner: domain.U
 	} else if rerr.code != .None {
 		return "", false, rerr
 	}
+	// The built-in Conversation project ("without a project") has neither by
+	// design: launch with no project folder, as before folderless projects.
+	if domain.project_is_conversation(project) do return "", true, domain.Domain_Error{}
 	return "", false, domain.domain_error(.Validation_Failed, "this project has no folder or repository to work in: add a repository or a folder to the project")
 }
 

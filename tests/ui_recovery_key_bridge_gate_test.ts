@@ -4,8 +4,9 @@
 //  - Adding a bridge (/device/add, the desktop/settings install and identity steps,
 //    re-enroll) is blocked with a warning linking to /settings/devices until it does;
 //    approving a browser never is. The hub's `recovery_key_required` refusal reads cleanly.
-//  - A dismissable top-left notice asks for a recovery key, stacks with the
-//    pending-devices notice, opens /settings/devices on click, is dismissed per account,
+//  - A dismissable bottom-right notice asks for a recovery key, stacks with the
+//    pending-devices notice, opens the create flow in /settings/devices on click
+//    (FTF W04), is dismissed per account,
 //    and goes away once a recovery key exists.
 // Hermetic: jsdom, a fake hub for the verified directory, a stubbed fetch.
 //
@@ -39,7 +40,7 @@ const { IdentityStep } = await import('../src/ui/components/bridge/LocalBridgeFl
 const { useBridgeIdentityState, useBridgeIdentityRef } = await import('../src/ui/bridge/useBridgeIdentityState.ts');
 const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
 
-const SETTINGS_DEVICES = '#/settings/devices';
+const CREATE_RECOVERY_KEY = '#/settings/devices?recovery=create';
 const READY = { ...initialDeviceVaultState, status: 'ready' as const, userId: USER, accountFingerprint: 'AAAA-BBBB' };
 
 function source(rel: string): string {
@@ -135,7 +136,7 @@ test('the hub refusal recovery_key_required reads as the recovery-key message on
   assert.match(gate.RECOVERY_KEY_REQUIRED_MESSAGE, /recovery key/);
 });
 
-test('RecoveryKeyRequiredAlert: a warning that links to /settings/devices', () => {
+test('RecoveryKeyRequiredAlert: a warning that links to the create flow in /settings/devices', () => {
   const { root, find, restore } = withDom();
   try {
     act(() => root.render(React.createElement(gate.RecoveryKeyRequiredAlert, { debugId: 'x-recovery' })));
@@ -143,7 +144,7 @@ test('RecoveryKeyRequiredAlert: a warning that links to /settings/devices', () =
     assert.ok(alert);
     assert.equal(alert.getAttribute('role'), 'status');
     assert.match(alert.textContent!, /Set up a recovery key first/);
-    assert.equal(find('x-recovery-link')!.getAttribute('href'), SETTINGS_DEVICES);
+    assert.equal(find('x-recovery-link')!.getAttribute('href'), CREATE_RECOVERY_KEY);
   } finally {
     restore();
   }
@@ -177,7 +178,7 @@ test('LocalBridgeFlow IdentityStep: Approve is disabled with the warning until a
     assert.ok(approve(), 'the review renders');
     assert.equal(approve().disabled, true);
     assert.ok(find('setup-identity-recovery-key-required'));
-    assert.equal(find('setup-identity-recovery-key-required-link')!.getAttribute('href'), SETTINGS_DEVICES);
+    assert.equal(find('setup-identity-recovery-key-required-link')!.getAttribute('href'), CREATE_RECOVERY_KEY);
     await act(async () => { store.dispatch(deviceVaultDirectoryVerified({ accountFingerprint: 'AAAA', currentEpoch: 1, directoryVersion: 3, headHash: 'h', staleHead: false, reset: null, pendingDevices: [], hasRecoveryKey: true })); });
     await settle();
     assert.equal(find('setup-identity-recovery-key-required'), null, 'the warning goes once a recovery key exists');
@@ -227,7 +228,7 @@ test('RecoveryKeyNotice: shows only when ready without a recovery key, and goes 
     const notice = find('vault-recovery-key-notice')!;
     assert.ok(notice);
     assert.match(notice.textContent!, /Set up a recovery key/);
-    assert.equal(find('vault-recovery-key-notice-link')!.getAttribute('href'), SETTINGS_DEVICES);
+    assert.equal(find('vault-recovery-key-notice-link')!.getAttribute('href'), CREATE_RECOVERY_KEY);
     assert.ok(find('vault-recovery-key-notice-dismiss')!.querySelector('svg'), 'the close control is an icon');
     act(() => { store.dispatch(deviceVaultDirectoryVerified({ accountFingerprint: 'AAAA-BBBB', currentEpoch: 1, directoryVersion: 2, headHash: 'h', staleHead: false, reset: null, pendingDevices: [], hasRecoveryKey: true })); });
     assert.equal(find('vault-recovery-key-notice'), null);
@@ -240,8 +241,9 @@ test('RecoveryKeyNotice: clicking the card opens /settings/devices; dismissing d
   const { dom, root, find, restore } = withDom();
   try {
     act(() => root.render(React.createElement(Provider, { store: noticeStore(READY) }, React.createElement(RecoveryKeyNotice))));
+    assert.equal(find('vault-recovery-key-notice-link')!.getAttribute('href'), CREATE_RECOVERY_KEY, '"Set up now" opens the create flow');
     act(() => find('vault-recovery-key-notice')!.click());
-    assert.equal(dom.window.location.hash, SETTINGS_DEVICES);
+    assert.equal(dom.window.location.hash, CREATE_RECOVERY_KEY);
     dom.window.location.hash = '#/home';
     act(() => find('vault-recovery-key-notice-dismiss')!.click());
     assert.equal(dom.window.location.hash, '#/home', 'dismiss never navigates');
@@ -272,14 +274,16 @@ test('RecoveryKeyNotice: a dismissal is remembered for this account only', () =>
   }
 });
 
-test('VaultNotices: the recovery-key and pending-devices notices stack in one fixed column under the chrome', () => {
+test('VaultNotices: the recovery-key and pending-devices notices stack in one fixed column bottom-right, clear of the sidebar', () => {
   const { root, find, restore } = withDom();
   try {
     const state = { ...READY, pendingDevices: [{ deviceId: 'dev_new', kind: 'browser', fingerprint: 'F' }] };
-    act(() => root.render(React.createElement(Provider, { store: noticeStore(state) }, React.createElement(VaultNotices, { top: 40 }))));
+    act(() => root.render(React.createElement(Provider, { store: noticeStore(state) }, React.createElement(VaultNotices))));
     const stack = find('vault-notices')!;
-    assert.equal(stack.style.top, '48px');
-    for (const cls of ['fixed', 'left-2', 'flex', 'flex-col', 'gap-2', 'pointer-events-none']) assert.ok(stack.classList.contains(cls), cls);
+    assert.match(stack.getAttribute('style') || '', /bottom: calc\(var\(--app-viewport-bottom-offset, 0px\) \+ var\(--ui-bottom-chrome, 32px\) \+ 12px\)/);
+    assert.equal(stack.style.top, '', 'not pinned to the top (FTF W01: it covered the sidebar navigation)');
+    assert.ok(!stack.classList.contains('left-2'), 'not on the sidebar side');
+    for (const cls of ['fixed', 'right-2', 'flex', 'flex-col', 'gap-2', 'pointer-events-none']) assert.ok(stack.classList.contains(cls), cls);
     const pending = find('vault-pending-devices-banner')!;
     const recovery = find('vault-recovery-key-notice')!;
     assert.equal(pending.parentElement, stack);
@@ -288,7 +292,7 @@ test('VaultNotices: the recovery-key and pending-devices notices stack in one fi
       assert.ok(!card.classList.contains('fixed'), 'cards are laid out by the stack, never positioned on their own');
       assert.ok(card.classList.contains('pointer-events-auto'));
     }
-    assert.match(source('src/ui/components/shell/AppShell.tsx'), /<VaultNotices top=\{chromeHeight\} \/>/);
+    assert.match(source('src/ui/components/shell/AppShell.tsx'), /<VaultNotices \/>/);
   } finally {
     restore();
   }

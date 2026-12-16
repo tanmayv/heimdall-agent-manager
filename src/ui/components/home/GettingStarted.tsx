@@ -12,7 +12,7 @@ import { createContext, useContext, useEffect, useState } from 'react';
 import { Button, ButtonLink, Icon, Text } from '@ui';
 import { useListBridgesQuery } from '../../api/endpoints/bridgeSupport';
 import { useListSidebarConversationsQuery } from '../../api/endpoints/sidebar';
-import { recoveryKeySettingsHref, useHasRecoveryKey } from '../devices/RecoveryKeyRequired';
+import { recoveryKeyCreateHref, useHasRecoveryKey } from '../devices/RecoveryKeyRequired';
 import { BRIDGE_DOWNLOAD_URL, bridgeSettingsHref, noBridgeRows } from '../chat/launcher/NoBridgeOnline';
 
 /** True on the Overview while the account has no usable bridge (widgets tone down empty stats). */
@@ -45,7 +45,7 @@ export function gettingStartedSteps({ hasRecoveryKey, bridges, conversationCount
       title: 'Create your recovery key',
       detail: 'It keeps you in your encrypted vault if you lose this device. A bridge can only be added once it exists.',
       done: hasRecoveryKey,
-      href: recoveryKeySettingsHref(),
+      href: recoveryKeyCreateHref(),
       cta: 'Set up recovery key',
     },
     {

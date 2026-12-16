@@ -431,7 +431,7 @@ for (const [label, bridges] of [['no bridges at all', []], ['only a revoked brid
       assert.ok(!q(ctx.doc, 'no-bridge-panel'), 'no empty "Your bridges" panel');
       // Recovery key is a prerequisite (the vault reports none here).
       assert.ok(q(ctx.doc, 'no-bridge-recovery-key'), 'recovery-key alert');
-      assert.equal(q(ctx.doc, 'no-bridge-recovery-key-link')!.getAttribute('href'), '#/settings/devices');
+      assert.equal(q(ctx.doc, 'no-bridge-recovery-key-link')!.getAttribute('href'), '#/settings/devices?recovery=create');
       const download = q(ctx.doc, 'no-bridge-download') as HTMLAnchorElement;
       assert.equal(squash(download.textContent), 'Download the desktop app');
       assert.equal(download.getAttribute('href'), 'https://www.ninjy.ai/download');

@@ -22,6 +22,15 @@ Project :: struct {
 	updated_at:    string,
 }
 
+// CONVERSATION_PROJECT_SLUG names the built-in project every user gets for
+// open-ended conversations ("without a project" in the UI). It needs no folder
+// or repository: its agents run in their own run directory.
+CONVERSATION_PROJECT_SLUG :: "conversation"
+
+project_is_conversation :: proc(project: Project) -> bool {
+	return project.slug == CONVERSATION_PROJECT_SLUG
+}
+
 project_state_string :: proc(state: Project_State) -> string {
 	if state == .Archived do return "archived"
 	return "active"

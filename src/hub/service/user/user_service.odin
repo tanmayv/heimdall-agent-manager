@@ -47,7 +47,7 @@ REVIEWER_AGENT_SLUG    :: "reviewer"
 // but does all the work itself, using tasks only to track it.
 SOLOIST_AGENT_SLUG     :: "soloist"
 
-CONVERSATION_PROJECT_SLUG :: "conversation"
+CONVERSATION_PROJECT_SLUG :: domain.CONVERSATION_PROJECT_SLUG
 CONVERSATION_PROJECT_NAME :: "Conversation"
 CONVERSATION_PROJECT_DESCRIPTION :: `Dedicated environment for open-ended conversation, brainstorming, and ad-hoc reasoning.
 
