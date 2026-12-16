@@ -1,12 +1,17 @@
 package app
 
+import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import mcp "odin_test:hub/service/mcp"
 import content "odin_test:hub/service/content"
 import hb "odin_test:lib/html_bundle"
 
-mcp_resource_artifact :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Command)->(string,string,string) {
+// extra receives what an artifact write adds to the common result: the new
+// version number, or the thread and comment ids of a comment write.
+mcp_resource_artifact :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_Command,extra:^mcp.Resource_Result)->(string,string,string) {
 	context.allocator=context.temp_allocator
 	a:=c.args;auth:=mcp.control_auth(view.owner)
 	row:domain.Artifact;ok:bool;err:domain.Domain_Error
@@ -22,9 +27,57 @@ mcp_resource_artifact :: proc(g:^App_Graph,view:mcp.Access_View,c:mcp.Resource_C
 			kind=hb.HTML_BUNDLE_KIND;ext="zip";body=bundle
 		}
 		row,ok,err=content.create_artifact(&g.content,auth,{kind=kind,name=mcp.resource_text(c.sealed,"name"),description=mcp.resource_text(c.sealed,"description"),content=body,content_type=a.content_type,mime=a.content_type,ext=ext,project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,task_id=a.task_id,agent_id=a.agent_id,agent_instance_id=a.agent_instance_id})
-	case "artifacts.update":row,ok,err=content.update_artifact_bounded(&g.content,auth,a.id,mcp.resource_text(c.sealed,"name"),mcp.resource_text(c.sealed,"description"))
+	case "artifacts.update":
+		if !mcp.resource_present(a,"base_version") {row,ok,err=content.update_artifact_bounded(&g.content,auth,a.id,mcp.resource_text(c.sealed,"name"),mcp.resource_text(c.sealed,"description"));break}
+		// A new head version (REQ-ART-V2/P5). The type is the artifact's own (an
+		// upload naming none keeps it); the transport refused html-bundles.
+		version:domain.Artifact_Version
+		row,version,err=content.create_artifact_version(&g.content,auth,a.id,{base_version=a.base_version,content=mcp.resource_text(c.sealed,"content"),change_summary=mcp.resource_text(c.sealed,"change_summary")},content.artifact_author_user(auth))
+		if err.code==.Version_Conflict do return "","",mcp_artifact_version_conflict(err.details_json)
+		ok=err.code==.None;extra.version=version.version_no
 	case "artifacts.delete":ok,err=content.delete_artifact_bounded(&g.content,auth,a.id);if ok && err.code==.None do return a.id,"deleted",""
+	case "artifacts.comments.create":
+		comment:=content.Artifact_Comment_Input{body=mcp.resource_text(c.sealed,"body"),mentions=make([]domain.Artifact_Mention,len(a.mentions))}
+		for m,i in a.mentions do comment.mentions[i]={kind=m.kind,id=m.id}
+		result:content.Artifact_Comment_Result
+		if a.thread_id!="" {
+			result,err=content.reply_artifact_thread(&g.content,auth,a.id,{thread_id=a.thread_id,artifact_version=a.artifact_version,comment=comment},content.artifact_author_user(auth))
+		} else {
+			anchor_json,anchor_ok:=mcp_artifact_anchor_json(a,c.sealed);if !anchor_ok do return "","","request_failed"
+			result,err=content.create_artifact_thread(&g.content,auth,a.id,{artifact_version=a.artifact_version,anchor_kind=a.anchor_kind,anchor_json=anchor_json,comment=comment},content.artifact_author_user(auth))
+		}
+		if err.code==.Validation_Failed do return "","","invalid_arguments: check artifact_version, anchor_kind, anchor, text_quote and mentions"
+		if err.code!=.None do return "","",mcp_resource_error(err)
+		if len(result.thread_ids)!=1 || len(result.comment_ids)!=1 do return "","","request_failed"
+		extra.thread_id=result.thread_ids[0];extra.comment_id=result.comment_ids[0]
+		return a.id,"available",""
+	case "artifacts.comments.resolve":
+		status:=domain.ARTIFACT_THREAD_STATUS_OPEN if a.reopen else domain.ARTIFACT_THREAD_STATUS_RESOLVED
+		err=content.set_artifact_thread_status(&g.content,auth,a.id,a.thread_id,status,a.resolved_in_version,content.artifact_author_user(auth))
+		if err.code==.Validation_Failed do return "","","invalid_arguments: resolved_in_version is not a version of this artifact"
+		if err.code!=.None do return "","",mcp_resource_error(err)
+		extra.thread_id=a.thread_id
+		return a.id,status,""
 	}
 	if !ok || err.code!=.None do return "","",mcp_resource_error(err)
 	return row.artifact_id,"available",""
+}
+
+// The stored anchor: plaintext structure plus the sealed quote fields, in the
+// shape content.artifact_anchor_normalize validates ("" = a general anchor).
+mcp_artifact_anchor_json :: proc(a:mcp.Resource_Arguments,sealed:json.Object)->(string,bool) {
+	anchor:=make(json.Object,context.temp_allocator)
+	for key,value in a.anchor do anchor[key]=value
+	for key in ([]string{"text_quote","prefix","suffix"}) do if text:=mcp.resource_text(sealed,key);text!="" do anchor[key]=json.String(text)
+	if len(anchor)==0 do return "",true
+	encoded,err:=json.marshal(anchor,{sort_maps_by_key=true},allocator=context.temp_allocator)
+	return string(encoded),err==nil
+}
+
+// version_conflict names only the artifact's current version number, so the
+// caller can re-read and rebase (REQ-ART-V2).
+mcp_artifact_version_conflict :: proc(details:string)->string {
+	parsed:struct {current_version:int}
+	if json.unmarshal_string(details,&parsed,.JSON,context.temp_allocator)!=nil || parsed.current_version<1 do return "version_conflict: read artifacts.get again and rebase on its current_version"
+	return strings.concatenate({"version_conflict: current_version is ",fmt.tprint(parsed.current_version),"; read it with artifacts.get, rebase your edit and send it as base_version"},context.temp_allocator)
 }

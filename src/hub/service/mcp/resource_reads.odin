@@ -65,6 +65,8 @@ resource_project_ids :: proc(values:[]domain.Project_ID)->json.Array {out:=make(
 resource_read :: proc(s:^Control_Service,owner,tool:string,a:Resource_Arguments)->(Control_Data,string) {
 	kind:=resource_kind(tool);out:=Control_Data{records_kind=kind}
 	if s.content==nil || s.projects==nil || s.issues==nil || s.resource_page==nil do return {},"request_failed"
+	if tool=="artifacts.versions" do return resource_artifact_versions(s,owner,a)
+	if tool=="artifacts.comments.list" do return resource_artifact_threads(s,owner,a)
 	if kind=="artifact" && a.id=="" {if ok,err:=content.artifact_context_owned(s.content,domain.User_ID(owner),{project_id=domain.Project_ID(a.project_id),chain_id=a.chain_id,task_id=a.task_id,agent_id=a.agent_id,agent_instance_id=a.agent_instance_id});!ok || err.code!=.None do return {},"not_found"}
 	if a.id!="" {
 		row,_,code:=resource_get(s,owner,kind,a.id,kind!="artifact" || a.include_content);if code!="" do return {},code

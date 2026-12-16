@@ -29,9 +29,10 @@ mcp_artifact_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	g.content=content.new_content_service(&g.repos.content,&g.repos.agents,&g.repos.bridges,&g.repos.projects,&g.repos.taskchains,&g.clock,&g.ids)
 	g.projects=project.new_project_service_with_command_sink(&g.repos.projects,&g.repos.bridges,{},&g.clock,&g.ids)
 	g.issues=issue.new_issue_service(&g.repos.issues,&g.clock,&g.ids)
+	g.content.uow_factory=&g.uow_factory
 	h.control=mcp_resource_control(g);h.mutate_resource=mcp_mutate_resource
 	listed:=http.mcp_control_handler(h,{method="POST",path="/api/v1/mcp",headers=headers,body=strings.clone(`{"jsonrpc":"2.0","id":50,"method":"tools/list"}`,context.temp_allocator)})
-	tools:struct {result:struct {tools:[]struct {name:string}}};json.unmarshal_string(listed.body,&tools,.JSON,context.temp_allocator);testing.expect_value(t,len(tools.result.tools),51)
+	tools:struct {result:struct {tools:[]struct {name:string}}};json.unmarshal_string(listed.body,&tools,.JSON,context.temp_allocator);testing.expect_value(t,len(tools.result.tools),55)
 	create:=json.Object{"request_id"=json.String("artifact_create"),"name"=json.String("Private result.md"),"description"=json.String("Private summary"),"content"=json.String("# Private result\nTask finished."),"content_type"=json.String("text/markdown"),"task_id"=json.String("task_comment"),"agent_id"=json.String("agt_placement")}
 	response:=mcp_resource_heap_call(h,headers,"artifacts.create",create);result:=mcp_task_test_output(t,response);if result==nil do return
 	id:=result["resource_id"].(json.String);testing.expect(t,result["link"].(json.String)==json.String(strings.concatenate({"artifact://",string(id)},context.temp_allocator)))
@@ -60,6 +61,7 @@ mcp_artifact_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers
 	json_input:=json.Object{"request_id"=json.String("artifact_json"),"name"=json.String("Result.json"),"content_type"=json.String("application/json"),"content"=json.String(`{"ok":true,"label":"π"}`)}
 	json_result:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.create",json_input));if json_result==nil do return
 	json_row:=mcp_resource_first(t,h,headers,"artifacts.get",json.Object{"artifact_id"=json_result["resource_id"]});if json_row!=nil do testing.expect(t,json_row["content"].(json.String)==`{"ok":true,"label":"π"}`)
+	mcp_artifact_versions_comments_test(t,g,h,headers,view,json_result["resource_id"].(json.String))
 	mcp_artifact_security_test(t,g,h,headers,view,raw,create)
 	mcp_artifact_bundle_test(t,g,h,headers,view)
 	del:=json.Object{"artifact_id"=id,"request_id"=json.String("artifact_delete"),"expected_revision"=row["revision"]}
@@ -133,6 +135,112 @@ mcp_artifact_security_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control
 	for th in threads {thread.join(th);thread.destroy(th)}
 	context.allocator=allocator
 	mcp_contract_race(t,jobs[:])
+}
+
+// REQ-ART-P5: artifacts.versions, artifacts.update new versions and the comment
+// thread tools, through the hosted seal/open relay and the native services.
+mcp_artifact_versions_comments_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,view:mcp.Access_View,json_id:json.String) {
+	call :: proc(h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,tool:string,args:json.Object)->string {return mcp_resource_heap_call(h,headers,tool,args).body}
+	records :: proc(t:^testing.T,h:^http.MCP_Control_Handlers,headers:[]contracts.HTTP_Header,tool:string,args:json.Object)->(json.Array,json.Object) {
+		page:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,tool,args));if page==nil do return nil,nil
+		rows,_:=page["records"].(json.Array);return rows,page
+	}
+	created:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.create",json.Object{"request_id"=json.String("ver_create"),"name"=json.String("Plan.md"),"content"=json.String("# v1"),"content_type"=json.String("text/markdown")}));if created==nil do return
+	id:=created["resource_id"].(json.String)
+	head:=mcp_resource_first(t,h,headers,"artifacts.get",json.Object{"artifact_id"=id});if head==nil do return
+	testing.expect_value(t,head["current_version"].(json.Integer),1)
+	// A new version: content + base_version, sealed content and change_summary.
+	update:=json.Object{"artifact_id"=id,"request_id"=json.String("ver_v2"),"content"=json.String("# v2\nmore"),"base_version"=json.Integer(1),"change_summary"=json.String("tighten the intro")}
+	response:=mcp_resource_heap_call(h,headers,"artifacts.update",update);result:=mcp_task_test_output(t,response);if result==nil do return
+	testing.expect_value(t,result["version"].(json.Integer),2)
+	// Only creates mark replays; an identical update retry returns the stored result.
+	testing.expect_value(t,mcp_resource_heap_call(h,headers,"artifacts.update",update).body,response.body)
+	native,found,_:=iface.content_get_artifact(&g.repos.content,string(id));testing.expect(t,found && native.current_version==2 && strings.has_prefix(native.content,"vault:v2:") && native.content_type=="text/markdown")
+	stored,_:=iface.content_list_artifact_versions(&g.repos.content,string(id),domain.User_ID(view.owner),0,10)
+	if testing.expect_value(t,len(stored),2) do testing.expect(t,strings.has_prefix(stored[0].change_summary,"vault:v2:") && stored[0].author_kind=="user")
+	stale:=json.Object{"artifact_id"=id,"request_id"=json.String("ver_stale"),"content"=json.String("# lost"),"base_version"=json.Integer(1)}
+	body:=call(h,headers,"artifacts.update",stale);testing.expectf(t,strings.contains(body,"version_conflict: current_version is 2"),"stale base: %s",body)
+	head=mcp_resource_first(t,h,headers,"artifacts.get",json.Object{"artifact_id"=id});if head==nil do return
+	testing.expect(t,head["content"].(json.String)=="# v2\nmore" && head["current_version"].(json.Integer)==2)
+	// History pages newest first; next_cursor is the next `before` version.
+	rows,page:=records(t,h,headers,"artifacts.versions",json.Object{"artifact_id"=id,"limit"=json.Integer(1)});if rows==nil do return
+	if testing.expect_value(t,len(rows),1) {
+		v2,_:=rows[0].(json.Object)
+		testing.expect(t,v2["version_no"].(json.Integer)==2 && v2["change_summary"].(json.String)=="tighten the intro" && v2["author_kind"].(json.String)=="user")
+		_,has_content:=v2["content"];testing.expect(t,!has_content)
+	}
+	testing.expect_value(t,mcp.resource_text(page,"next_cursor"),"2")
+	rows,page=records(t,h,headers,"artifacts.versions",json.Object{"artifact_id"=id,"cursor"=json.String("2")});if rows==nil do return
+	if testing.expect_value(t,len(rows),1) {v1,_:=rows[0].(json.Object);testing.expect(t,v1["version_no"].(json.Integer)==1)}
+	testing.expect_value(t,mcp.resource_text(page,"next_cursor"),"")
+	testing.expect(t,strings.contains(call(h,headers,"artifacts.versions",json.Object{"artifact_id"=id,"cursor"=json.String("02")}),"cursor is invalid"))
+	// Type checks happen on the plaintext before sealing.
+	body=call(h,headers,"artifacts.update",json.Object{"artifact_id"=json_id,"request_id"=json.String("ver_json"),"content"=json.String("{broken"),"base_version"=json.Integer(1)})
+	testing.expectf(t,strings.contains(body,"content is invalid"),"json version: %s",body)
+	_,_,_=iface.content_save_artifact(&g.repos.content,{artifact_id="art_ver_bundle",owner_user_id=domain.User_ID(view.owner),name="Site",kind="html-bundle",content_type="application/zip",content="vault:v2:x",current_version=1,version_count=1})
+	body=call(h,headers,"artifacts.update",json.Object{"artifact_id"=json.String("art_ver_bundle"),"request_id"=json.String("ver_bundle"),"content"=json.String("<p>x</p>"),"base_version"=json.Integer(1)})
+	testing.expectf(t,strings.contains(body,"ham-ctl artifact patch"),"bundle version: %s",body)
+	for bad in ([]json.Object{
+		json.Object{"artifact_id"=id,"request_id"=json.String("b"),"base_version"=json.Integer(2)},
+		json.Object{"artifact_id"=id,"request_id"=json.String("b"),"content"=json.String("x")},
+		json.Object{"artifact_id"=id,"request_id"=json.String("b"),"content"=json.String("x"),"base_version"=json.Integer(2),"name"=json.String("x")},
+		json.Object{"artifact_id"=id,"request_id"=json.String("b"),"content"=json.String("x"),"base_version"=json.Integer(0)},
+		json.Object{"artifact_id"=id,"request_id"=json.String("b"),"change_summary"=json.String("x"),"base_version"=json.Integer(2)},
+	}) {_,valid:=http.mcp_arguments("artifacts.update",bad);testing.expect(t,!valid)}
+	// Comment threads: a text anchor with sealed quotes and plaintext lines.
+	owner_mention:=strings.concatenate({"user:",view.owner},context.temp_allocator)
+	open_args:=json.Object{"artifact_id"=id,"request_id"=json.String("cmt_open"),"body"=json.String("Please expand this"),"anchor_kind"=json.String("text"),"anchor"=json.Object{"line_start"=json.Integer(1),"line_end"=json.Integer(1)},"text_quote"=json.String("v2"),"prefix"=json.String("# "),"artifact_version"=json.Integer(2),"mentions"=json.Array{json.String(owner_mention)}}
+	response=mcp_resource_heap_call(h,headers,"artifacts.comments.create",open_args);opened:=mcp_task_test_output(t,response);if opened==nil do return
+	thread_id:=mcp.resource_text(opened,"thread_id");testing.expect(t,strings.has_prefix(thread_id,"ath_") && strings.has_prefix(mcp.resource_text(opened,"comment_id"),"acmt_"))
+	mcp_contract_replayed(t,response,mcp_resource_heap_call(h,headers,"artifacts.comments.create",open_args))
+	reply:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_reply"),"thread_id"=json.String(thread_id),"body"=json.String("Expanded in v2")}));if reply==nil do return
+	testing.expect_value(t,mcp.resource_text(reply,"thread_id"),thread_id)
+	threads,_:=iface.content_list_artifact_threads(&g.repos.content,string(id),domain.User_ID(view.owner),{})
+	if testing.expect_value(t,len(threads),1) {
+		th:=threads[0]
+		testing.expect(t,strings.contains(th.anchor_json,`"line_start":1`) && strings.contains(th.anchor_json,"vault:v2:") && !strings.contains(th.anchor_json,`"v2"`),"quotes are sealed, lines plaintext")
+		if testing.expect_value(t,len(th.comments),2) do testing.expect(t,strings.has_prefix(th.comments[0].body,"vault:v2:") && len(th.comments[0].mentions)==1)
+	}
+	rows,_=records(t,h,headers,"artifacts.comments.list",json.Object{"artifact_id"=id});if rows==nil do return
+	if testing.expect_value(t,len(rows),1) {
+		row,_:=rows[0].(json.Object)
+		anchor,_:=row["anchor"].(json.Object);comments,_:=row["comments"].(json.Array)
+		testing.expect(t,row["thread_id"].(json.String)==json.String(thread_id) && row["status"].(json.String)=="open" && row["text_quote"].(json.String)=="v2" && row["prefix"].(json.String)=="# " && row["artifact_version"].(json.Integer)==2)
+		testing.expect(t,anchor["line_start"].(json.Integer)==1 && len(anchor)==2)
+		if testing.expect_value(t,len(comments),2) {
+			first,_:=comments[0].(json.Object);second,_:=comments[1].(json.Object);mentions,_:=first["mentions"].(json.Array)
+			testing.expect(t,first["body"].(json.String)=="Please expand this" && second["body"].(json.String)=="Expanded in v2" && len(mentions)==1)
+		}
+	}
+	// Resolve in v2, filter by status, reopen.
+	resolved:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_resolve"),"thread_id"=json.String(thread_id),"resolved_in_version"=json.Integer(2)}));if resolved==nil do return
+	testing.expect_value(t,mcp.resource_text(resolved,"state"),"resolved")
+	rows,_=records(t,h,headers,"artifacts.comments.list",json.Object{"artifact_id"=id,"status"=json.String("open")});testing.expect_value(t,len(rows),0)
+	rows,_=records(t,h,headers,"artifacts.comments.list",json.Object{"artifact_id"=id,"status"=json.String("resolved")})
+	if testing.expect_value(t,len(rows),1) {row,_:=rows[0].(json.Object);testing.expect(t,row["resolved_in_version"].(json.Integer)==2)}
+	body=call(h,headers,"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_resolve_v9"),"thread_id"=json.String(thread_id),"resolved_in_version"=json.Integer(9)})
+	testing.expectf(t,strings.contains(body,"resolved_in_version is not a version"),"resolve in a missing version: %s",body)
+	reopened:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_reopen"),"thread_id"=json.String(thread_id),"reopen"=json.Boolean(true)}));if reopened!=nil do testing.expect_value(t,mcp.resource_text(reopened,"state"),"open")
+	// Refusals: unknown thread, anchor checks, argument shapes, other owners.
+	testing.expect(t,strings.contains(call(h,headers,"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_missing"),"thread_id"=json.String("ath_missing")}),"not_found: check artifact_id and thread_id"))
+	body=call(h,headers,"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_bad_anchor"),"body"=json.String("x"),"anchor_kind"=json.String("image_bbox")})
+	testing.expectf(t,strings.contains(body,"invalid_arguments: check artifact_version, anchor_kind"),"bbox anchor without bbox: %s",body)
+	for bad in ([]struct {tool:string,args:json.Object}{
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"thread_id"=json.String(thread_id),"body"=json.String("x"),"anchor_kind"=json.String("text")}},
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"body"=json.String("x"),"text_quote"=json.String("q")}},
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"body"=json.String("x"),"mentions"=json.Array{json.String("bogus")}}},
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"body"=json.String("x"),"anchor_kind"=json.String("text"),"anchor"=json.Object{"text_quote"=json.String("must be top-level")}}},
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"body"=json.String(" ")}},
+		{"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"body"=json.String("x"),"expected_revision"=head["revision"]}},
+		{"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("b")}},
+		{"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("b"),"thread_id"=json.String(thread_id),"reopen"=json.Boolean(true),"resolved_in_version"=json.Integer(1)}},
+		{"artifacts.comments.list",json.Object{"status"=json.String("open")}},
+		{"artifacts.comments.list",json.Object{"artifact_id"=id,"status"=json.String("new")}},
+		{"artifacts.versions",json.Object{"limit"=json.Integer(1)}},
+	}) {_,valid:=http.mcp_arguments(bad.tool,bad.args);testing.expectf(t,!valid,"%s accepted %v",bad.tool,bad.args)}
+	_,_,_=iface.content_save_artifact(&g.repos.content,{artifact_id="art_ver_other",owner_user_id="other_owner",name="other",content="secret",content_type="text/plain",current_version=1,version_count=1})
+	for tool in ([]string{"artifacts.versions","artifacts.comments.list"}) do testing.expect(t,strings.contains(call(h,headers,tool,json.Object{"artifact_id"=json.String("art_ver_other")}),"not_found"))
+	testing.expect(t,strings.contains(call(h,headers,"artifacts.comments.create",json.Object{"artifact_id"=json.String("art_ver_other"),"request_id"=json.String("cmt_other"),"body"=json.String("x")}),"not_found"))
 }
 
 @(private="file") mcp_bundle_probe_seen:int

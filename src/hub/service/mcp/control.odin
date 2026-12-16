@@ -117,6 +117,10 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 			items,typed:=value.(json.Array);original,original_typed:=expected[key].(json.Array)
 			if !typed || !original_typed || len(items)!=len(original) do return false
 			for item,i in items {row,ok:=item.(json.Object);source,source_ok:=original[i].(json.Object);if !ok || !source_ok || !control_record_matches(source,row,.Issue_Comment) do return false}
+		} else if kind==.Artifact_Thread && key=="comments" {
+			items,typed:=value.(json.Array);original,original_typed:=expected[key].(json.Array)
+			if !typed || !original_typed || len(items)!=len(original) do return false
+			for item,i in items {row,ok:=item.(json.Object);source,source_ok:=original[i].(json.Object);if !ok || !source_ok || !control_record_matches(source,row,.Artifact_Comment) do return false}
 		} else if kind==.Provider && key=="models" {
 			items,typed:=value.(json.Array);expected_items,expected_typed:=expected[key].(json.Array)
 			if !typed || !expected_typed || len(items)!=len(expected_items) do return false
@@ -148,7 +152,8 @@ control_record_matches :: proc(expected,actual:json.Object,kind:Hosted_Record_Ki
 	}
 	for key in allowed do if _,exists:=expected[key];exists {
 		// Devices released before chain publish_state drop it; the read still works.
-		if _,present:=actual[key];!present && !(kind==.Chain && key=="publish_state") do return false
+		// Likewise artifact current_version (added with REQ-ART-P5).
+		if _,present:=actual[key];!present && !(kind==.Chain && key=="publish_state") && !(kind==.Artifact && key=="current_version") do return false
 	}
 	return true
 }

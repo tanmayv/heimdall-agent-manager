@@ -44,7 +44,7 @@ control_text :: proc(kr:^Vault_Keyring,text:string)->(string,bool) {
 	return strings.to_string(b),true
 }
 
-Control_Record_Kind :: enum {Chain,Task,Comment,Task_Detail,Agent,Instance,Bridge,Provider,Memory,Project,Issue,Issue_Comment,Artifact,App}
+Control_Record_Kind :: enum {Chain,Task,Comment,Task_Detail,Agent,Instance,Bridge,Provider,Memory,Project,Issue,Issue_Comment,Artifact,App,Artifact_Version,Artifact_Thread,Artifact_Comment}
 // Return a request-owned JSON encoding. Callers must wipe it after forwarding or
 // on any discarded-result path; never cache it. Input metadata is not mutated.
 control_record_json :: proc(kr:^Vault_Keyring,kind:Control_Record_Kind,record:json.Object)->(string,bool) {
@@ -148,6 +148,32 @@ control_record_json :: proc(kr:^Vault_Keyring,kind:Control_Record_Kind,record:js
 				append(&readable,plain)
 			}
 			out["comments"]=readable
+		}
+	}
+	if kind==.Artifact_Thread {
+		// anchor is plaintext structure only (the sealed quotes are top-level).
+		if value,present:=out["anchor"];present {if _,typed:=value.(json.Object);!typed do return "",false}
+		if value,present:=out["comments"];present {
+			items,typed:=value.(json.Array);if !typed do return "",false
+			readable:=make(json.Array,0,len(items),context.temp_allocator)
+			for item in items {
+				row,object:=item.(json.Object);if !object do return "",false
+				text,ok:=control_record_json(kr,.Artifact_Comment,row);if !ok do return "",false
+				plain,err:=json.parse_string(text,parse_integers=true,allocator=context.temp_allocator)
+				append(&nested,plain)
+				append(&opened,text);if err!=nil do return "",false
+				append(&readable,plain)
+			}
+			out["comments"]=readable
+		}
+	}
+	if kind==.Artifact_Comment {
+		if value,present:=out["mentions"];present {
+			items,typed:=value.(json.Array);if !typed || len(items)>32 do return "",false
+			for item in items {
+				m,object:=item.(json.Object);if !object || len(m)!=2 do return "",false
+				for key in ([]string{"kind","id"}) do if text,typed:=m[key].(json.String);!typed || len(text)>128 do return "",false
+			}
 		}
 	}
 	if kind==.Project {

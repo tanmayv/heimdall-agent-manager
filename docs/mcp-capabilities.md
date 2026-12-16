@@ -18,7 +18,8 @@ Instance control adds `instances.create/start/stop/reconfigure`, `chains.create`
 Chain messaging adds `chains.message`. Memory and project
 read add `list/get`; their writes add `create/update/archive`. Issue read adds
 `list/get`; issue write adds `create/update/delete/comment`. Artifact read adds
-`artifacts.list/get`; artifact write adds `artifacts.create/update/delete`. Apps read
+`artifacts.list/get/versions` and `artifacts.comments.list`; artifact write adds
+`artifacts.create/update/delete` and `artifacts.comments.create/resolve`. Apps read
 (`mcp:apps:read`) adds `apps.list`, `apps.get` and `apps.runs`; apps write
 (`mcp:apps:write`) adds `apps.create`, `apps.update` and `apps.configure`
 ([Apps](#apps)). Neither implies the other.
@@ -248,13 +249,45 @@ filesystem path. Agent uploads automatically inherit the authenticated instance'
 current task, chain and actor bindings; caller-provided task/actor overrides do
 not replace that native attribution.
 
-`artifacts.update` changes **only name and description**, preserving native
-metadata-update semantics. An explicitly empty description clears it through an
-encrypted empty string. Content replacement, association changes, versions and
-rollback are unavailable. The opaque `revision` binds native metadata,
-associations and stored length; native artifact content is immutable through
-this lifecycle. Both update and delete require `expected_revision` from a read
-or preceding mutation. Same-timestamp metadata changes still conflict.
+`artifacts.update` has two modes that cannot be combined (REQ-ART-P5).
+
+- **Rename**: `name` and/or `description` with `expected_revision`, preserving
+  native metadata-update semantics. An explicitly empty description clears it
+  through an encrypted empty string.
+- **New version**: `content` + `base_version` (the `current_version` from
+  `artifacts.get` or `artifacts.versions`) and an optional `change_summary`. It
+  appends version `base_version + 1` through the native versioning service
+  (REQ-ART-V2) and keeps every earlier version; a stale base answers
+  `version_conflict: current_version is N; …`, naming only the number. The new
+  version keeps the artifact's own text type (`text/plain`, `text/markdown`,
+  `application/json`, checked and JSON-parsed on the plaintext before sealing,
+  64 KiB). `html-bundle` artifacts are refused: edit them with
+  `ham-ctl artifact patch`. `content` and `change_summary` are sealed; the
+  result adds `version`. Targeted `artifacts.patch` is not offered over MCP yet.
+
+Association changes and rollback are unavailable. The opaque `revision` binds
+native metadata, associations, stored length and `current_version`. Rename and
+delete require `expected_revision` from a read or preceding mutation;
+same-timestamp metadata changes still conflict.
+
+`artifacts.versions` lists version metadata newest first (`version_no`, size,
+type, author, `rollback_of`, `created_at` and the opened `change_summary`), never
+content; `next_cursor` is the next older version bound (default 20, max 100).
+
+Comment threads (REQ-ART-C1..C4) are hub-blind like the REST API: bodies and the
+anchor quote fields `text_quote` / `prefix` / `suffix` are sealed; ids, versions,
+status, `anchor_kind`, the plaintext `anchor` structure (`line_start`,
+`line_end`, `page_path`, `selector`, `bbox`, `timestamp_ms`, `viewport_width`)
+and `mentions` routing ids stay plaintext.
+
+| Tool | Scope | Sealed | Notes |
+|---|---|---|---|
+| `artifacts.comments.list` | artifact read | opens `text_quote`, `prefix`, `suffix`, comment `body` | `status` (`open`/`resolved`), `version` (thread's version), `limit` ≤ 100; records kind `artifact_thread` with nested `comments` |
+| `artifacts.comments.create` | artifact write | `body`, `text_quote`, `prefix`, `suffix` (`seal_resource`) | no `thread_id`: opens a thread (`anchor_kind` required with any anchor field); with `thread_id`: a reply, no anchor fields. `mentions` (≤ 32): `inst_…`, `agt_…` or `instance:`/`agent:`/`user:<id>`; running mentioned instances get one wake after commit. Returns `thread_id`, `comment_id` |
+| `artifacts.comments.resolve` | artifact write | nothing (no device job) | `resolved_in_version` (default current) or `reopen: true` |
+
+Neither versions nor comment writes need `expected_revision`; comment writes do
+not change the artifact `revision`.
 
 `artifacts.delete` permanently deletes the native row. It is not an archive or
 soft delete; existing links subsequently become unavailable. Legacy tombstones

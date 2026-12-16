@@ -7,7 +7,7 @@ import "core:strings"
 import "core:unicode/utf8"
 import hb "odin_test:lib/html_bundle"
 
-CONTROL_FIELDS_ARTIFACT := [?]string{"artifact_id","name","description","kind","content_type","mime","ext","size_bytes","stored_bytes","agent_id","agent_instance_id","chain_id","task_id","project_id","link","created_at","updated_at","revision","content","content_error","content_base64"}
+CONTROL_FIELDS_ARTIFACT := [?]string{"artifact_id","name","description","kind","content_type","mime","ext","size_bytes","stored_bytes","agent_id","agent_instance_id","chain_id","task_id","project_id","link","created_at","updated_at","revision","content","content_error","content_base64","current_version"}
 CONTROL_TEXT_ARTIFACT := [?]string{"name","description","content"}
 // artifacts.create with entry/files: the Hub packs the html-bundle ZIP and relays
 // it as canonical base64 under this key; the device decodes, re-validates and seals
@@ -42,7 +42,24 @@ control_artifact_base64_shape_ok :: proc(text:string)->bool {
 	}
 	return true
 }
-CONTROL_SEAL_ARTIFACT_METADATA := [?]string{"name","description"}
+// artifacts.update: a rename (name, description) or a new version (content,
+// change_summary); the transport never sends both.
+CONTROL_SEAL_ARTIFACT_UPDATE := [?]string{"name","description","content","change_summary"}
+// artifacts.versions rows: only the change summary is sealed.
+CONTROL_FIELDS_ARTIFACT_VERSION := [?]string{"artifact_id","version_no","size_bytes","content_type","mime","ext","change_summary","author_kind","author_id","author_instance_id","rollback_of","created_at"}
+CONTROL_TEXT_ARTIFACT_VERSION := [?]string{"change_summary"}
+// artifacts.comments.list rows: the anchor's quote fields are sealed top-level
+// text; anchor holds only plaintext structure; comments nest below.
+CONTROL_FIELDS_ARTIFACT_THREAD := [?]string{"thread_id","artifact_id","artifact_version","status","anchor_kind","anchor","text_quote","prefix","suffix","resolved_in_version","resolved_by","resolved_at","created_by_kind","created_by_id","created_by_instance_id","created_at","updated_at","comment_count","comments"}
+CONTROL_TEXT_ARTIFACT_THREAD := [?]string{"text_quote","prefix","suffix"}
+CONTROL_FIELDS_ARTIFACT_COMMENT := [?]string{"comment_id","artifact_version","body","author_kind","author_id","author_instance_id","mentions","created_at","updated_at"}
+CONTROL_TEXT_ARTIFACT_COMMENT := [?]string{"body"}
+// artifacts.comments.create seals the body and the anchor's quote fields.
+CONTROL_SEAL_ARTIFACT_COMMENT := [?]string{"body","text_quote","prefix","suffix"}
+// Plaintext byte caps of the artifact version/comment fields (content service).
+CONTROL_ARTIFACT_CHANGE_SUMMARY_MAX :: 16*1024
+CONTROL_ARTIFACT_COMMENT_BODY_MAX :: 64*1024
+CONTROL_ARTIFACT_QUOTE_MAX :: 8*1024
 
 control_artifact_type_ok :: proc(fields:json.Object)->bool {
 	value,_:=fields["mime"].(json.String);if value=="" do value,_=fields["content_type"].(json.String)
@@ -71,7 +88,8 @@ CONTROL_SEAL_APP := [?]string{"name","description"}
 control_resource_limits :: proc(tool:string)->(kind:string,keys:[]string) {
 	switch tool {
 	case "artifacts.create":return "artifact",CONTROL_SEAL_ARTIFACT_CREATE[:]
-	case "artifacts.update":return "artifact",CONTROL_SEAL_ARTIFACT_METADATA[:]
+	case "artifacts.update":return "artifact",CONTROL_SEAL_ARTIFACT_UPDATE[:]
+	case "artifacts.comments.create":return "artifact_comment",CONTROL_SEAL_ARTIFACT_COMMENT[:]
 	case "memories.create","memories.update":return "memory",CONTROL_TEXT_MEMORY[:]
 	case "projects.create","projects.update":return "project",CONTROL_SEAL_PROJECT[:]
 	case "issues.create","issues.update":return "issue",CONTROL_TEXT_ISSUE[:]
@@ -103,7 +121,9 @@ control_seal_resource_fields :: proc(kr:^Vault_Keyring,tool:string,fields:json.O
 		text,typed:=value.(json.String);if !known || !typed do return "",false
 		cap:=20000;if key=="title" || key=="name" do cap=500;if kind=="memory" && key=="body" do cap=65536
 		if kind=="artifact" && key=="content" do cap=65536
-		if !utf8.valid_string(string(text)) || strings.contains(string(text),"\x00") || len(text)>cap || (key=="name" || key=="title" || key=="body") && strings.trim_space(string(text))=="" do return "",false
+		if key=="change_summary" do cap=CONTROL_ARTIFACT_CHANGE_SUMMARY_MAX
+		if kind=="artifact_comment" do cap=CONTROL_ARTIFACT_COMMENT_BODY_MAX if key=="body" else CONTROL_ARTIFACT_QUOTE_MAX
+		if !utf8.valid_string(string(text)) || strings.contains(string(text),"\x00") || len(text)>cap || (key=="name" || key=="title" || key=="body" || key=="text_quote") && strings.trim_space(string(text))=="" do return "",false
 		token,ok:=seal_string(string(text),kr,context.temp_allocator);if !ok do return "",false
 		out[key]=json.String(token)
 	}
