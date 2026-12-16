@@ -49,7 +49,7 @@ type Ctx = {
 };
 
 async function withPage(
-  setup: { bridges?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; desktopManager?: any },
+  setup: { bridges?: any[]; prefs?: Record<string, unknown>; reducedMotion?: boolean; storage?: Record<string, string>; failPreferenceWrites?: boolean; desktopManager?: any; hasRecoveryKey?: boolean },
   run: (ctx: Ctx) => Promise<void>,
 ) {
   const { JSDOM } = await import('jsdom');
@@ -119,7 +119,8 @@ async function withPage(
   const { act } = await import('react');
   const { heimdallApi } = await import('../src/ui/api/heimdallApi.ts');
   const { default: NewConversationPage } = await import('../src/ui/components/chat/NewConversationPage.tsx');
-  const store = await makeVaultStore();
+  // The device-vault slice answers "has a recovery key?"; absent = the initial state (false).
+  const store = await makeVaultStore(setup.hasRecoveryKey === undefined ? {} : { extraReducers: { deviceVault: (s: any = { hasRecoveryKey: setup.hasRecoveryKey }) => s } });
   await unlockVault(store, TEST_KEY);
   const root = createRoot(win.document.getElementById('root')!);
   const launched: string[] = [];
@@ -241,6 +242,7 @@ test('cold start with zero online bridges shows the full screen with copy, panel
     assert.ok(!q(ctx.doc, 'new-convo-composer-shell'));
     const h1 = screen.querySelector('h1')!;
     assert.equal(squash(h1.textContent), 'No bridge is online');
+    assert.equal(screen.getAttribute('data-no-bridge-variant'), 'offline', 'bridges exist: the offline variant');
     assert.match(h1.className, /text-headline/);
     assert.match(squash(screen.textContent), /You can't start a conversation or a shell right now\. They run through a bridge on one of your machines, and none of yours is connected\. Start one and this page picks it up\./);
     assert.ok(screen.querySelector('[data-icon-well="lg"]')?.className.includes('bg-warning-soft'), 'warning-tint 56px well');
@@ -409,5 +411,69 @@ test('reduced motion: the motion utilities are guarded and the launcher returns 
     await until(ctx, () => Boolean(q(ctx.doc, 'no-bridge-screen')), 'full screen');
     await ctx.pushBridges([RIVER]);
     await until(ctx, () => Boolean(q(ctx.doc, 'new-convo-headline')), 'launcher back', 1000);
+  });
+});
+
+// FTF W07: an account that never had a (non-revoked) bridge gets a neutral first-run
+// state, not "No bridge is online": recovery-key prerequisite, desktop app first,
+// Settings › Bridges for the one-line installer, and still the waiting line.
+for (const [label, bridges] of [['no bridges at all', []], ['only a revoked bridge', [REVOKED]]] as const) {
+  test(`first run (${label}): neutral "Connect your first machine" leads with the desktop app and links Settings › Bridges`, async () => {
+    await withPage({ bridges: [...bridges] }, async (ctx) => {
+      await ctx.render();
+      await until(ctx, () => Boolean(q(ctx.doc, 'no-bridge-screen')), 'full screen');
+      const screen = q(ctx.doc, 'no-bridge-screen')!;
+      assert.equal(screen.getAttribute('data-no-bridge-variant'), 'first-run');
+      assert.equal(squash(screen.querySelector('h1')!.textContent), 'Connect your first machine');
+      assert.doesNotMatch(squash(screen.textContent), /No bridge is online|none of yours is connected|Offline/);
+      const well = screen.querySelector('[data-icon-well="lg"]')!;
+      assert.ok(!well.className.includes('bg-warning-soft'), 'not a warning well');
+      assert.ok(!q(ctx.doc, 'no-bridge-panel'), 'no empty "Your bridges" panel');
+      // Recovery key is a prerequisite (the vault reports none here).
+      assert.ok(q(ctx.doc, 'no-bridge-recovery-key'), 'recovery-key alert');
+      assert.equal(q(ctx.doc, 'no-bridge-recovery-key-link')!.getAttribute('href'), '#/settings/devices');
+      const download = q(ctx.doc, 'no-bridge-download') as HTMLAnchorElement;
+      assert.equal(squash(download.textContent), 'Download the desktop app');
+      assert.equal(download.getAttribute('href'), 'https://www.ninjy.ai/download');
+      assert.match(download.className, /bg-accent/, 'desktop app is the primary action');
+      const add = q(ctx.doc, 'no-bridge-add-bridge') as HTMLAnchorElement;
+      assert.equal(add.getAttribute('href'), '#/settings/bridges');
+      assert.doesNotMatch(add.className, /bg-accent/);
+      assert.match(squash(q(ctx.doc, 'no-bridge-waiting')!.textContent), /Waiting for your first bridge to connect/);
+      assert.ok(q(ctx.doc, 'no-bridge-check-again'), 'Check again stays available');
+      assert.ok(!q(ctx.doc, 'no-bridge-setup-wizard'), 'browser: no setup action');
+      noCommand(ctx.doc);
+    });
+  });
+}
+
+test('first run with a recovery key hides the prerequisite alert', async () => {
+  await withPage({ bridges: [], hasRecoveryKey: true }, async (ctx) => {
+    await ctx.render();
+    await until(ctx, () => Boolean(q(ctx.doc, 'no-bridge-screen')), 'full screen');
+    assert.equal(q(ctx.doc, 'no-bridge-screen')!.getAttribute('data-no-bridge-variant'), 'first-run');
+    assert.ok(!q(ctx.doc, 'no-bridge-recovery-key'));
+  });
+});
+
+test('first run in the desktop app with nothing installed: "Set up this machine" is the primary action', async () => {
+  await withPage({ bridges: [], desktopManager: fakeManager(''), hasRecoveryKey: true }, async (ctx) => {
+    await ctx.render();
+    await until(ctx, () => Boolean(q(ctx.doc, 'no-bridge-setup-wizard')), 'setup action');
+    const action = q(ctx.doc, 'no-bridge-setup-wizard')!;
+    assert.equal(squash(action.textContent), 'Set up this machine');
+    assert.match(action.className, /bg-accent/);
+    assert.ok(!q(ctx.doc, 'no-bridge-download'), 'no download button inside the desktop app');
+    await click(ctx, action);
+    assert.equal(ctx.win.location.hash, '#/setup');
+  });
+});
+
+test('first run: the first bridge connecting swaps back to the launcher', async () => {
+  await withPage({ bridges: [], prefs: { bridge_id: '' } }, async (ctx) => {
+    await ctx.render();
+    await until(ctx, () => q(ctx.doc, 'no-bridge-screen')?.getAttribute('data-no-bridge-variant') === 'first-run', 'first-run screen');
+    await ctx.pushBridges([RIVER]);
+    await until(ctx, () => Boolean(q(ctx.doc, 'new-convo-headline')), 'launcher returns');
   });
 });

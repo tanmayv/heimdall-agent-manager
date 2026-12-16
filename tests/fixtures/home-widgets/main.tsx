@@ -13,6 +13,7 @@ import FleetWidget from '../../../src/ui/components/home/FleetWidget';
 import RecallWidget from '../../../src/ui/components/home/RecallWidget';
 import TokenUsageWidget from '../../../src/ui/components/home/TokenUsageWidget';
 import { HomeSelect } from '../../../src/ui/components/home/HomeSelect';
+import NoBridgeOnline from '../../../src/ui/components/chat/launcher/NoBridgeOnline';
 import { fleetFixture, mockActivity, MOCK_PROVIDERS, chainsFixture, chainDetailFixture, activityFixture, uptimeFixture, recallFixture, tokenUsageFixture, type RecallFixtureState, type TokenUsageFixtureState } from './homeWidgetFixtures';
 import { summarizeActivity, fleetFromWire, type ActivityMetric } from '../../../src/ui/components/home/widgetData';
 import { setExpectedUserId } from '../../../src/ui/utils/expectedUser';
@@ -27,6 +28,15 @@ const fixtureFleet = fleetFromWire(fleetFixture());
 const fleetState = params.get('fleet-state') || 'normal';
 // /me/widgets/* state for the Activity, Uptime, Recall and Token usage widgets: live | opted-out | empty | waiting | error.
 const widgetState = params.get('widget-state') || 'live';
+// ?first-run: a brand-new account (no bridges, chains or conversations); the real
+// HomePage then shows the Getting-started checklist. ?no-bridge[=offline] renders
+// the launcher's full-screen no-bridge state (first-run, or two offline bridges).
+const firstRun = params.has('first-run');
+const noBridge = params.get('no-bridge');
+const OFFLINE_BRIDGES = [
+  { bridge_id: 'b_river', label: 'riverwood', machine_os: 'linux', status: 'offline', runtime_connected: false, last_seen_at: new Date(Date.now() - 3 * 3600_000).toISOString() },
+  { bridge_id: 'b_dawn', label: 'dawnstar', machine_os: 'darwin', status: 'offline', runtime_connected: false, last_seen_at: new Date(Date.now() - 26 * 3600_000).toISOString() },
+];
 /** Pinned clock so "Updated ..." reads the same in every capture. */
 const RECALL_NOW = Date.UTC(2026, 11, 6, 9, 12);
 let fixtureUser = 'home-visual-fixture';
@@ -62,7 +72,8 @@ window.fetch = async (input, init) => {
   }
   const bridge = fixtureFleet.find((b) => path.includes('/' + b.id + '/')) || fixtureFleet[0];
   let data: any;
-  if (path === '/api/v1/task-chains') data = [0, 1, 2].flatMap((page) => chainsFixture(page).chains);
+  if (firstRun && (path === '/api/v1/bridges' || path === '/api/v1/task-chains' || path === '/api/v1/chats')) data = path === '/api/v1/bridges' ? { bridges: [] } : [];
+  else if (path === '/api/v1/task-chains') data = [0, 1, 2].flatMap((page) => chainsFixture(page).chains);
   else if (path.startsWith('/api/v1/task-chains/')) {
     const id = decodeURIComponent(path.split('/')[4]);
     const detail = chainDetailFixture(id);
@@ -145,7 +156,9 @@ function renderFixture(user: string | null = fixtureUser) {
       fleet: <FleetWidget resource={{ status: 'ready', data: [] }} />,
       recall: <RecallWidget resource={{ status: 'ready', data: { windowMs: 1800000, grafanaUrl: '', bridges: [] } }} />,
       token_usage: <TokenUsageWidget resource={{ status: 'ready', data: { windowMs: 1800000, days: 1, bridges: [] } }} />,
-    }} /> : params.has('matrix') ? <WidgetMatrix /> : <HomePage />}
+    }} /> : params.has('matrix') ? <WidgetMatrix /> : noBridge !== null ? <div style={{ maxWidth: 760, margin: '0 auto', paddingTop: 96 }}>
+      <NoBridgeOnline bridges={noBridge === 'offline' ? OFFLINE_BRIDGES : []} onCheckAgain={() => {}} desktopManager={null} />
+    </div> : <HomePage />}
   </AuthUserProvider>
   {params.has('sheet-probes') && <SheetProbes />}
 </main></div></Provider>);

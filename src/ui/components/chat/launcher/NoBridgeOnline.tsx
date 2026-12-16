@@ -20,6 +20,7 @@ import React, { useMemo } from 'react';
 import { Alert, Button, ButtonLink, EmptyState, Icon, IconWell, Link, Panel, StatusDot, StatusPill, Text } from '@ui';
 import { desktopBridgeManager, type DesktopBridgeManagerApi } from '../../../bridge/desktopBridge';
 import { useThisMachineBridge } from '../../../bridge/useThisMachineBridge';
+import { RecoveryKeyRequiredAlert, useHasRecoveryKey } from '../../devices/RecoveryKeyRequired';
 import { buildRouteHash } from '../../../utils/appLocation';
 import { composerBridgeIsOnline, composerBridgeOptions } from '../../../utils/composerBridgeOptions';
 import { formatRelativeTime } from '../../settings/bridgeEvents';
@@ -27,6 +28,16 @@ import { bridgeDisplayName, bridgeOsLabel } from './BridgeMenu';
 
 export const BRIDGE_DOWNLOAD_URL = 'https://www.ninjy.ai/download';
 export const SETUP_WIZARD_DEBUG_ID = 'no-bridge-setup-wizard';
+
+/** Settings › Bridges: the "Add a bridge" section (desktop app + one-line installer). */
+export function bridgeSettingsHref(): string {
+  return buildRouteHash('/settings/bridges', '');
+}
+
+/** Which full-screen state applies: `first-run` when the account has no usable (non-revoked) bridge at all. */
+export function noBridgeVariant(bridges: ReadonlyArray<any> | null | undefined): 'first-run' | 'offline' {
+  return noBridgeRows(bridges).length ? 'offline' : 'first-run';
+}
 
 /** Non-revoked, non-archived bridges (the same list the bridge menu uses). */
 export function noBridgeRows(bridges: ReadonlyArray<any> | null | undefined): any[] {
@@ -139,10 +150,56 @@ export interface NoBridgeOnlineProps {
   /** Desktop bridge manager; defaults to `desktopBridgeManager()`. */
   desktopManager?: DesktopBridgeManagerApi | null;
   nowMs?: number;
+  /** Overrides the vault's recovery-key answer (tests). */
+  hasRecoveryKey?: boolean;
+}
+
+function WaitingLine({ children }: { children: React.ReactNode }) {
+  return <p role="status" data-debug-id="no-bridge-waiting" className="m-0 inline-flex items-center gap-2">
+    <StatusDot tone="info" label="Waiting" aria-hidden="true" className="animate-breathe" />
+    <Text as="span" role="caption" tone="muted" className="m-0">{children}</Text>
+  </p>;
+}
+
+/** First run: no bridge yet, so guide the user to add one instead of warning. */
+function FirstBridge({ onCheckAgain, checking, leaving, desktopManager, hasRecoveryKey }: Omit<NoBridgeOnlineProps, 'bridges' | 'nowMs' | 'hasRecoveryKey'> & { hasRecoveryKey: boolean }) {
+  return <WithThisMachineSetup manager={desktopManager} offlineIds={[]}>{setup => (
+    <EmptyState
+      variant="page"
+      data-debug-id="no-bridge-screen"
+      data-no-bridge-variant="first-run"
+      className={leaving ? 'pointer-events-none animate-fade-out' : 'animate-composer-swap'}
+      media={<IconWell icon="device" size="lg" tone="neutral" />}
+      title={<Text as="h1" role="headline" className="m-0">Connect your first machine</Text>}
+      description="Conversations and shells run on your own machines through a bridge. Add one to get started; the Ninjy desktop app sets it up for you."
+    >
+      {!hasRecoveryKey ? <div className="w-full text-left"><RecoveryKeyRequiredAlert debugId="no-bridge-recovery-key" /></div> : null}
+      <div data-debug-id="no-bridge-actions" className="flex w-full flex-col gap-3 md:w-auto md:flex-row md:flex-wrap md:justify-center">
+        {setup?.kind === 'install'
+          ? <Button variant="primary" size="lg" width="full" className={`${TOUCH_TARGET} md:w-auto`} leading={<Icon name="gear" size="sm" />} data-debug-id={SETUP_WIZARD_DEBUG_ID} data-setup-kind="install" onClick={openSetupWizard}>Set up this machine</Button>
+          : <ButtonLink href={BRIDGE_DOWNLOAD_URL} target="_blank" rel="noopener" variant="primary" size="lg" className={`${TOUCH_TARGET} w-full md:w-auto`} leading={<Icon name="download" size="sm" />} data-debug-id="no-bridge-download">Download the desktop app</ButtonLink>}
+        <ButtonLink href={bridgeSettingsHref()} variant="secondary" size="lg" className={`${TOUCH_TARGET} w-full md:w-auto`} data-debug-id="no-bridge-add-bridge">Other ways to add a bridge</ButtonLink>
+      </div>
+      <Text role="body-sm" tone="muted" className="m-0">On a server or in a terminal? Settings › Bridges has a one-line installer for macOS, Linux and Windows.</Text>
+      <div className="flex flex-wrap items-center justify-center gap-3">
+        <WaitingLine>Waiting for your first bridge to connect</WaitingLine>
+        <Button variant="ghost" size="sm" className={TOUCH_TARGET} loading={checking} data-debug-id="no-bridge-check-again" onClick={onCheckAgain}>Check again</Button>
+      </div>
+    </EmptyState>
+  )}</WithThisMachineSetup>;
 }
 
 /** Spec §3.6: the full-screen state that replaces the launcher. */
-export function NoBridgeOnline({ bridges, onCheckAgain, checking = false, leaving = false, desktopManager, nowMs }: NoBridgeOnlineProps) {
+export function NoBridgeOnline(props: NoBridgeOnlineProps) {
+  const vaultHasRecoveryKey = useHasRecoveryKey();
+  if (noBridgeVariant(props.bridges) === 'first-run') {
+    return <FirstBridge onCheckAgain={props.onCheckAgain} checking={props.checking} leaving={props.leaving} desktopManager={props.desktopManager} hasRecoveryKey={props.hasRecoveryKey ?? vaultHasRecoveryKey} />;
+  }
+  return <BridgesOffline {...props} />;
+}
+
+/** Spec §3.6, bridges exist but none is online. */
+function BridgesOffline({ bridges, onCheckAgain, checking = false, leaving = false, desktopManager, nowMs }: NoBridgeOnlineProps) {
   const rows = noBridgeRows(bridges);
   const online = rows.filter(composerBridgeIsOnline).length;
   const offlineIds = rows.filter(bridge => !composerBridgeIsOnline(bridge)).map(bridge => String(bridge.bridge_id || bridge.id || ''));
@@ -151,6 +208,7 @@ export function NoBridgeOnline({ bridges, onCheckAgain, checking = false, leavin
     <EmptyState
       variant="page"
       data-debug-id="no-bridge-screen"
+      data-no-bridge-variant="offline"
       className={leaving ? 'pointer-events-none animate-fade-out' : 'animate-composer-swap'}
       media={<IconWell icon="alert" size="lg" tone="warning" />}
       title={<Text as="h1" role="headline" className="m-0">No bridge is online</Text>}
@@ -188,10 +246,7 @@ export function NoBridgeOnline({ bridges, onCheckAgain, checking = false, leavin
         <DownloadLink size="lg" className="w-full md:w-auto" />
       </div>
       <Text role="body-sm" tone="muted" className="m-0">New machine? Get the bridge at <Link href={BRIDGE_DOWNLOAD_URL} target="_blank" rel="noopener" data-debug-id="no-bridge-download-note">ninjy.ai/download</Link>, install it, and sign in.</Text>
-      <p role="status" data-debug-id="no-bridge-waiting" className="m-0 inline-flex items-center gap-2">
-        <StatusDot tone="info" label="Waiting" aria-hidden="true" className="animate-breathe" />
-        <Text as="span" role="caption" tone="muted" className="m-0">Waiting for a bridge to connect</Text>
-      </p>
+      <WaitingLine>Waiting for a bridge to connect</WaitingLine>
     </EmptyState>
   )}</WithThisMachineSetup>;
 }

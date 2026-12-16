@@ -14,14 +14,17 @@ import { getRouteSearch } from '../../utils/appLocation';
 import { HOME_WIDGETS, visibleHomeWidgets, moveHomeWidget, packHomeRows, setWidgetHidden, type HomeLayoutAdapter, type HomeWidgetId } from './homeLayout';
 import { useHomeLayout } from './useHomeLayout';
 import { WidgetLayoutContext } from './WidgetLayoutChrome';
+import { GettingStartedCard, HomeFirstRunContext, useGettingStarted } from './GettingStarted';
 import './HomePage.css';
 
 export interface HomePageProps {
   /** The new-chat workspace pane keeps its embedded composer. */
   pane?: { onOpenAgent: (agentInstanceId: string) => void; launchIntent?: LauncherIntent };
 }
-export function HomeHeader({ editing, onEdit, addWidget, busy }: {
+export function HomeHeader({ editing, onEdit, addWidget, busy, firstRun = false }: {
   editing: boolean; onEdit: () => void; addWidget?: ReactNode; busy?: boolean;
+  /** No bridge yet: the Getting-started checklist leads, so "New conversation" is not the primary action. */
+  firstRun?: boolean;
 }) {
   return <header className="home-header">
     <Text as="h1" role="display" data-debug-id="home-title">Overview</Text>
@@ -31,7 +34,7 @@ export function HomeHeader({ editing, onEdit, addWidget, busy }: {
         <Button variant={editing ? 'secondary' : 'ghost'} leading={!editing ? <Icon name="pencil" size="sm" /> : undefined} disabled={busy} aria-pressed={editing} data-debug-id="home-layout-edit" onClick={onEdit}>{editing ? 'Done' : 'Edit'}</Button>
       </div>
       <ButtonLink href="#/new?intent=shell" variant="secondary" leading={<Icon name="terminal" size="sm" />} data-debug-id="home-new-shell">New shell</ButtonLink>
-      <ButtonLink href="#/new?intent=agent" variant="primary" leading={<Icon name="plus" size="sm" />} data-debug-id="home-new-conversation">New conversation</ButtonLink>
+      <ButtonLink href="#/new?intent=agent" variant={firstRun ? 'secondary' : 'primary'} leading={<Icon name="plus" size="sm" />} data-debug-id="home-new-conversation">New conversation</ButtonLink>
     </div>
   </header>;
 }
@@ -50,8 +53,12 @@ function useMobileHome() {
   return mobile;
 }
 /** Exported to let visual fixtures exercise the real layout with independent widget states. */
-export function HomeDashboard({ userId, adapter, widgets = widgetContent }: {
+export function HomeDashboard({ userId, adapter, widgets = widgetContent, firstRun = false, intro }: {
   userId: string; adapter?: HomeLayoutAdapter; widgets?: Partial<Record<HomeWidgetId, ReactNode>>;
+  /** The account has no usable bridge yet (see GettingStarted.tsx). */
+  firstRun?: boolean;
+  /** Rendered between the header and the widgets (the Getting-started checklist). */
+  intro?: ReactNode;
 }) {
   const [editing, setEditing] = useState(false);
   const mobile = useMobileHome();
@@ -113,8 +120,9 @@ export function HomeDashboard({ userId, adapter, widgets = widgetContent }: {
   const packed = packHomeRows<{ id: HomeWidgetId | 'add'; width: 1 | 2 }>([
     ...visible, ...(editing ? [{ id: 'add' as const, width: 1 as const }] : []),
   ]);
-  return <div data-debug-id="home-page" className="home-dashboard" data-home-editing={editing}>
-    <HomeHeader editing={editing} busy={!canEdit} addWidget={addMenu} onEdit={() => setEditing((value) => !value)} />
+  return <HomeFirstRunContext.Provider value={firstRun}><div data-debug-id="home-page" className="home-dashboard" data-home-editing={editing} data-home-first-run={firstRun ? 'true' : undefined}>
+    <HomeHeader editing={editing} busy={!canEdit} addWidget={addMenu} firstRun={firstRun} onEdit={() => setEditing((value) => !value)} />
+    {intro}
     {(status === 'conflict' || status === 'error') && <div className="home-layout-feedback" role="alert" data-debug-id="home-layout-error">
       <Text role="body-sm">{status === 'conflict' ? 'Your layout changed elsewhere. Your last saved layout has been restored.' : error}</Text>
       <Button variant="secondary" size="sm" data-debug-id="home-layout-reload" onClick={reload}>Reload saved layout</Button>
@@ -163,13 +171,19 @@ export function HomeDashboard({ userId, adapter, widgets = widgetContent }: {
         </div>;
       })}
     </div>
-  </div>;
+  </div></HomeFirstRunContext.Provider>;
+}
+/** The live Overview: the dashboard plus the first-run checklist. */
+function LiveHomeDashboard({ userId }: { userId: string }) {
+  const start = useGettingStarted(userId);
+  return <HomeDashboard userId={userId} firstRun={start.firstRun}
+    intro={start.show ? <GettingStartedCard steps={start.steps} onDismiss={start.dismiss} /> : null} />;
 }
 export function HomePage({ pane }: HomePageProps = {}) {
   const user = useAuthUser();
   if (pane) return <div data-debug-id="home-page-pane" className="h-full w-full min-h-0 overflow-y-auto pb-8 max-md:flex max-md:flex-col max-md:pb-0">
     <NewConversationPage embedded launchIntent={pane.launchIntent} onLaunched={pane.onOpenAgent} />
   </div>;
-  return <HomeDashboard key={user?.user_id || ''} userId={user?.user_id || ''} />;
+  return <LiveHomeDashboard key={user?.user_id || ''} userId={user?.user_id || ''} />;
 }
 export default HomePage;
