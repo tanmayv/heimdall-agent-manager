@@ -6,7 +6,8 @@
 // (which needs the key), is offered.
 
 import React, { useEffect, useState } from 'react';
-import { Alert, Button, ButtonLink, Input } from '@ui';
+import { Alert, Button, ButtonLink, Icon, Input, Text } from '@ui';
+import { copyRecoveryWords, downloadRecoveryWords, printRecoveryWords } from './recoveryWordsExport';
 import { buildRouteHash } from '../../utils/appLocation';
 import { generate12RecoveryWords, hexToBytes } from '../../utils/vaultCrypto';
 import { createRecoveryKey, replaceRecoveryKey } from '../../services/deviceVault';
@@ -50,6 +51,17 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [created, setCreated] = useState(false);
+  const [exported, setExported] = useState('');
+  const runExport = async (label: string, fn: () => unknown) => {
+    try {
+      await fn();
+      setExported(label);
+      setError('');
+    } catch (err) {
+      setExported('');
+      setError(String((err as Error)?.message || err));
+    }
+  };
 
   const start = () => {
     const { words, entropyHex } = generate12RecoveryWords();
@@ -58,6 +70,7 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
     setError('');
     setNotice('');
     setCreated(false);
+    setExported('');
   };
   useEffect(() => {
     if (!autoStart) return;
@@ -108,6 +121,13 @@ export function RecoveryKeySection({ hasRecoveryKey, onChanged, autoStart = fals
           <ol className="grid grid-cols-3 gap-1 font-mono text-sm text-primary">
             {step.words.map((w, i) => <li key={i} data-debug-id={`settings-recovery-key-word-${i + 1}`}>{i + 1}. {w}</li>)}
           </ol>
+          <div data-debug-id="settings-recovery-key-export" className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="ghost" leading={<Icon name="copy" size="sm" />} data-debug-id="settings-recovery-key-copy-btn" onClick={() => void runExport('Copied to the clipboard.', () => copyRecoveryWords(step.words))}>Copy</Button>
+            <Button size="sm" variant="ghost" leading={<Icon name="download" size="sm" />} data-debug-id="settings-recovery-key-download-btn" onClick={() => void runExport('Downloaded as a text file.', () => downloadRecoveryWords(step.words))}>Download</Button>
+            <Button size="sm" variant="ghost" leading={<Icon name="file" size="sm" />} data-debug-id="settings-recovery-key-print-btn" onClick={() => void runExport('Sent to the printer.', () => printRecoveryWords(step.words))}>Print</Button>
+            {exported ? <Text as="span" role="caption" tone="muted" aria-live="polite" data-debug-id="settings-recovery-key-export-status">{exported}</Text> : null}
+          </div>
+          <Text as="p" role="caption" tone="muted" className="m-0" data-debug-id="settings-recovery-key-export-caution">Any copy can restore your vault. Keep it offline: clear the clipboard after pasting, and delete the downloaded file once it is stored somewhere safe.</Text>
           <div className="flex gap-2">
             <Button size="sm" variant="primary" data-debug-id="settings-recovery-key-written-btn" onClick={() => setStep({ kind: 'confirm', words: step.words, entropyHex: step.entropyHex, positions: pickConfirmPositions() })}>I wrote them down</Button>
             <Button size="sm" variant="ghost" data-debug-id="settings-recovery-key-cancel-btn" onClick={cancel}>Cancel</Button>

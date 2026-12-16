@@ -191,3 +191,68 @@ test('account fingerprint is shown with an explanation, technical detail tucked 
   assert.match(out, /AAAA-BBBB/);
   assert.match(out, /<details[^>]*><summary[^>]*>Technical details<\/summary>/);
 });
+
+const exportMod = await import('../src/ui/components/settings/recoveryWordsExport.ts');
+const WORDS = ['abandon', 'ability', 'able', 'about', 'above', 'absent', 'absorb', 'abstract', 'absurd', 'abuse', 'access', 'accident'];
+
+test('recovery words text and print page: header plus the 12 numbered words, escaped', () => {
+  const text = exportMod.recoveryWordsText(WORDS, new Date('2026-12-16T10:00:00Z'));
+  assert.match(text, /^Ninjy recovery key\nCreated 2026-12-16\nAnyone with these 12 words can restore your vault/);
+  assert.deepEqual(text.trim().split('\n').slice(-12), WORDS.map((w, i) => `${String(i + 1).padStart(2, ' ')}. ${w}`));
+  const html = exportMod.recoveryWordsPrintHtml(['<b>x</b>', ...WORDS.slice(1)]);
+  assert.match(html, /<li>&lt;b&gt;x&lt;\/b&gt;<\/li>/);
+  assert.equal((html.match(/<li>/g) || []).length, 12);
+  assert.doesNotMatch(html, /<script/i);
+});
+
+test('Copy, Download and Print on the words step hand the words over and keep no copy', async () => {
+  const { root, find, dom, restore } = withDom();
+  const copied: string[] = [];
+  Object.defineProperty(dom.window.navigator, 'clipboard', { value: { writeText: async (t: string) => { copied.push(t); } }, configurable: true });
+  const blobs: any[] = [];
+  const clicks: Array<{ href: string; download: string }> = [];
+  dom.window.URL.createObjectURL = (b: any) => { blobs.push(b); return 'blob:fixture'; };
+  dom.window.URL.revokeObjectURL = () => {};
+  dom.window.HTMLAnchorElement.prototype.click = function () { clicks.push({ href: this.href, download: this.download }); };
+  try {
+    act(() => root.render(React.createElement(RecoveryKeySection, { hasRecoveryKey: false, onChanged: () => {}, createKey: async () => 'ok' })));
+    act(() => find('settings-recovery-key-create-btn')!.click());
+    const list = words(find);
+    assert.match(find('settings-recovery-key-export-caution')!.textContent!, /Any copy can restore your vault/);
+
+    await act(async () => { find('settings-recovery-key-copy-btn')!.click(); });
+    assert.equal(copied.length, 1);
+    for (const w of list) assert.ok(copied[0].includes(`. ${w}`), w);
+    assert.match(find('settings-recovery-key-export-status')!.textContent!, /Copied/);
+
+    await act(async () => { find('settings-recovery-key-download-btn')!.click(); });
+    assert.deepEqual(clicks, [{ href: 'blob:fixture', download: 'ninjy-recovery-key.txt' }]);
+    const blobText = await new Promise<string>((resolve) => { const reader = new dom.window.FileReader(); reader.onload = () => resolve(String(reader.result)); reader.readAsText(blobs[0]); });
+    assert.match(blobText, new RegExp(`12\\. ${list[11]}`));
+    assert.equal(dom.window.document.querySelectorAll('a[download]').length, 0, 'the temporary link is removed');
+    assert.match(find('settings-recovery-key-export-status')!.textContent!, /Downloaded/);
+
+    // Print: a hidden same-document iframe with only the words; never a popup.
+    let opened = 0;
+    dom.window.open = () => { opened++; return null; };
+    const printed: string[] = [];
+    const frame = exportMod.printRecoveryWords(list, dom.window.document, (target) => { printed.push(target.document.body.textContent || ''); });
+    assert.equal(opened, 0);
+    assert.equal(frame.style.visibility, 'hidden');
+    assert.equal(printed.length, 1);
+    for (const w of list) assert.ok(printed[0].includes(w), w);
+    assert.doesNotMatch(printed[0], /I wrote them down|Cancel/, 'no app UI in the print');
+    frame.contentWindow!.dispatchEvent(new dom.window.Event('afterprint'));
+    assert.equal(find('settings-recovery-key-print-frame'), null, 'the frame (and the words) leave the page after printing');
+
+    // The flow still continues to confirmation.
+    act(() => find('settings-recovery-key-written-btn')!.click());
+    assert.ok(find('settings-recovery-key-confirm'));
+  } finally {
+    restore();
+  }
+});
+
+test('Copy without a clipboard explains instead of failing silently', async () => {
+  await assert.rejects(exportMod.copyRecoveryWords(WORDS, undefined), /Write the words down instead/);
+});
