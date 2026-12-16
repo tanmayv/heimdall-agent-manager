@@ -151,15 +151,21 @@ mcp_artifact_versions_comments_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MC
 	testing.expect_value(t,head["current_version"].(json.Integer),1)
 	// A new version: content + base_version, sealed content and change_summary.
 	update:=json.Object{"artifact_id"=id,"request_id"=json.String("ver_v2"),"content"=json.String("# v2\nmore"),"base_version"=json.Integer(1),"change_summary"=json.String("tighten the intro")}
+	// Open viewers hear of every MCP version/thread write once, after commit
+	// (resource_changed, as over REST); replays and refusals publish nothing.
+	seq:=g.event_bus.event_seq
 	response:=mcp_resource_heap_call(h,headers,"artifacts.update",update);result:=mcp_task_test_output(t,response);if result==nil do return
 	testing.expect_value(t,result["version"].(json.Integer),2)
+	testing.expect_value(t,g.event_bus.event_seq,seq+1)
 	// Only creates mark replays; an identical update retry returns the stored result.
 	testing.expect_value(t,mcp_resource_heap_call(h,headers,"artifacts.update",update).body,response.body)
+	testing.expect_value(t,g.event_bus.event_seq,seq+1)
 	native,found,_:=iface.content_get_artifact(&g.repos.content,string(id));testing.expect(t,found && native.current_version==2 && strings.has_prefix(native.content,"vault:v2:") && native.content_type=="text/markdown")
 	stored,_:=iface.content_list_artifact_versions(&g.repos.content,string(id),domain.User_ID(view.owner),0,10)
 	if testing.expect_value(t,len(stored),2) do testing.expect(t,strings.has_prefix(stored[0].change_summary,"vault:v2:") && stored[0].author_kind=="user")
 	stale:=json.Object{"artifact_id"=id,"request_id"=json.String("ver_stale"),"content"=json.String("# lost"),"base_version"=json.Integer(1)}
 	body:=call(h,headers,"artifacts.update",stale);testing.expectf(t,strings.contains(body,"version_conflict: current_version is 2"),"stale base: %s",body)
+	testing.expect_value(t,g.event_bus.event_seq,seq+1)
 	head=mcp_resource_first(t,h,headers,"artifacts.get",json.Object{"artifact_id"=id});if head==nil do return
 	testing.expect(t,head["content"].(json.String)=="# v2\nmore" && head["current_version"].(json.Integer)==2)
 	// History pages newest first; next_cursor is the next `before` version.
@@ -190,11 +196,15 @@ mcp_artifact_versions_comments_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MC
 	// Comment threads: a text anchor with sealed quotes and plaintext lines.
 	owner_mention:=strings.concatenate({"user:",view.owner},context.temp_allocator)
 	open_args:=json.Object{"artifact_id"=id,"request_id"=json.String("cmt_open"),"body"=json.String("Please expand this"),"anchor_kind"=json.String("text"),"anchor"=json.Object{"line_start"=json.Integer(1),"line_end"=json.Integer(1)},"text_quote"=json.String("v2"),"prefix"=json.String("# "),"artifact_version"=json.Integer(2),"mentions"=json.Array{json.String(owner_mention)}}
+	seq=g.event_bus.event_seq
 	response=mcp_resource_heap_call(h,headers,"artifacts.comments.create",open_args);opened:=mcp_task_test_output(t,response);if opened==nil do return
 	thread_id:=mcp.resource_text(opened,"thread_id");testing.expect(t,strings.has_prefix(thread_id,"ath_") && strings.has_prefix(mcp.resource_text(opened,"comment_id"),"acmt_"))
+	testing.expect_value(t,g.event_bus.event_seq,seq+1)
 	mcp_contract_replayed(t,response,mcp_resource_heap_call(h,headers,"artifacts.comments.create",open_args))
+	testing.expect_value(t,g.event_bus.event_seq,seq+1)
 	reply:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.comments.create",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_reply"),"thread_id"=json.String(thread_id),"body"=json.String("Expanded in v2")}));if reply==nil do return
 	testing.expect_value(t,mcp.resource_text(reply,"thread_id"),thread_id)
+	testing.expect_value(t,g.event_bus.event_seq,seq+2)
 	threads,_:=iface.content_list_artifact_threads(&g.repos.content,string(id),domain.User_ID(view.owner),{})
 	if testing.expect_value(t,len(threads),1) {
 		th:=threads[0]
@@ -215,6 +225,7 @@ mcp_artifact_versions_comments_test :: proc(t:^testing.T,g:^App_Graph,h:^http.MC
 	// Resolve in v2, filter by status, reopen.
 	resolved:=mcp_task_test_output(t,mcp_resource_heap_call(h,headers,"artifacts.comments.resolve",json.Object{"artifact_id"=id,"request_id"=json.String("cmt_resolve"),"thread_id"=json.String(thread_id),"resolved_in_version"=json.Integer(2)}));if resolved==nil do return
 	testing.expect_value(t,mcp.resource_text(resolved,"state"),"resolved")
+	testing.expect_value(t,g.event_bus.event_seq,seq+3)
 	rows,_=records(t,h,headers,"artifacts.comments.list",json.Object{"artifact_id"=id,"status"=json.String("open")});testing.expect_value(t,len(rows),0)
 	rows,_=records(t,h,headers,"artifacts.comments.list",json.Object{"artifact_id"=id,"status"=json.String("resolved")})
 	if testing.expect_value(t,len(rows),1) {row,_:=rows[0].(json.Object);testing.expect(t,row["resolved_in_version"].(json.Integer)==2)}
