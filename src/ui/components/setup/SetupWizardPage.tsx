@@ -36,6 +36,16 @@ function errText(err: unknown): string {
   return String(anyErr?.data?.error || anyErr?.error || anyErr?.message || err);
 }
 
+export const SCAN_PENDING_TEXT = 'Still reading your session history. If macOS asks whether Ninjy may access a folder such as Desktop or Documents, answer it, then check again.';
+
+/** Plain-language discovery failure; transport details stay out of the sentence. */
+export function scanErrorText(err: unknown): string {
+  const text = errText(err);
+  if (/timed out|timeout/i.test(text)) return 'Reading your session history took too long. Check again in a moment.';
+  if (/offline|not connected/i.test(text)) return 'This machine’s bridge is offline, so its session history can’t be read right now.';
+  return `Couldn’t read your session history (${text}).`;
+}
+
 function finishSetup(userId: string, route = '/conversations/new') {
   markSetupSeen(userId);
   window.location.hash = buildRouteHash(route, '');
@@ -151,6 +161,7 @@ export function ProjectsStep({ bridgeId, onDone }: { bridgeId: string; onDone: (
   const [setBridgePath] = useSetProjectBridgePathMutation();
   const [found, setFound] = useState<DiscoveredProject[] | null>(null);
   const [scanError, setScanError] = useState('');
+  const [scanPending, setScanPending] = useState(false);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
@@ -177,17 +188,25 @@ export function ProjectsStep({ bridgeId, onDone }: { bridgeId: string; onDone: (
       setFound([]);
       return;
     }
+    setScanPending(false);
     void cookieJsonFetch(`/bridges/${encodeURIComponent(bridgeId)}/session-projects`).then(async (metadata) => {
+      // The bridge answers "pending" while its scan is still running, e.g. held by a
+      // macOS folder-permission prompt; asking again collects the finished scan.
+      if (metadata?.pending) return null;
       if (!cancelled) setScanTruncated(Boolean(metadata?.truncated));
       return discoverSessionProjects(metadata, bridgeSessionFs(bridgeId));
     }).then(async (all) => {
+      if (all === null) {
+        if (!cancelled) { setScanPending(true); setFound([]); }
+        return;
+      }
       const mappings = await loadProjectBridgeMappings(existing, (projectId) =>
         cookieJsonFetch(`/projects/${encodeURIComponent(projectId)}`), { bridgeId, stat: bridgeSessionFs(bridgeId).stat });
       if (cancelled) return;
       const fresh = newProjectsOnly(all, mappings, bridgeId);
       setFound(fresh);
       setSelected(Object.fromEntries(fresh.map((p) => [p.path, true])));
-    }).catch((err) => { if (!cancelled) { setScanError(errText(err)); setFound([]); } });
+    }).catch((err) => { if (!cancelled) { setScanError(scanErrorText(err)); setFound([]); } });
     return () => { cancelled = true; };
   }, [bridgeId, projectsLoading, projectsFailed, existing, retrying, scanVersion]);
 
@@ -234,9 +253,12 @@ export function ProjectsStep({ bridgeId, onDone }: { bridgeId: string; onDone: (
         <p data-debug-id="setup-projects-scanning" className="flex items-center gap-2 text-sm text-muted"><Spinner size="sm" /> Looking through past sessions…</p>
       ) : found.length === 0 ? (
         <div data-debug-id="setup-projects-empty" className="flex flex-col gap-3">
-          <p className="text-sm text-muted">{scanError ? `Couldn't read session history: ${scanError}` : 'No past Claude Code or Codex sessions with a project folder that isn’t already in Ninjy.'}</p>
-          {scanError ? <div><Button variant="primary" data-debug-id="setup-projects-retry-btn" onClick={() => void retryDiscovery()}>Retry discovery</Button></div> : null}
-          <div><Button variant="primary" data-debug-id="setup-projects-continue-btn" onClick={onDone}>Continue</Button></div>
+          <p data-debug-id="setup-projects-empty-text" className="text-sm text-muted">{scanPending ? SCAN_PENDING_TEXT : scanError ? scanError : 'No past Claude Code or Codex sessions with a project folder that isn’t already in Ninjy.'}</p>
+          {scanPending || scanError ? <p className="text-xs text-faint">You can also continue now and add projects later from Projects.</p> : null}
+          <div className="flex gap-2">
+            {scanPending || scanError ? <Button variant="secondary" data-debug-id="setup-projects-retry-btn" onClick={() => void retryDiscovery()}>Check again</Button> : null}
+            <Button variant="primary" data-debug-id="setup-projects-continue-btn" onClick={onDone}>Continue</Button>
+          </div>
         </div>
       ) : (
         <>
