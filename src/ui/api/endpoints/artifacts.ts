@@ -145,7 +145,7 @@ function isBrowserAmbientAuth(): boolean {
   return window.location.protocol === 'http:' || window.location.protocol === 'https:';
 }
 
-function auth(session: any) {
+export function artifactRequestAuth(session: any) {
   // Hub v1 artifact endpoints should be auth-mode neutral. In the routed
   // Authentik app (and the Electron window, which loads the Hub UI origin),
   // same-origin cookies authenticate relative /api/v1 requests. Do not pass legacy
@@ -156,6 +156,7 @@ function auth(session: any) {
   if (token === 'v1' || (!token && isBrowserAmbientAuth())) return { daemonUrl: '', clientToken: '' };
   return { daemonUrl: session.daemonUrl, clientToken: token };
 }
+const auth = artifactRequestAuth;
 
 function artifactIdOf(row: any, fallback = '') {
   return String(row?.artifact_id || row?.artifactId || fallback || '');

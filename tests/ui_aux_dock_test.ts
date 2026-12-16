@@ -220,17 +220,21 @@ test('artifact viewer shows a page header with back and icon actions, and no hea
             assert.equal(q('[role="dialog"]'), null);
             assert.equal(q('[data-debug-id="artifact-viewer-copy-link-btn"]'), null);
             assert.equal(q('[data-debug-id="artifact-viewer-download-btn"]'), null);
+            // REQ-ART-U3: the aux pane still gets the comment controls, in a slim toolbar.
+            const toolbar = q('[data-debug-id="artifact-viewer-embedded-toolbar"]');
+            assert.deepEqual(Array.from(toolbar?.querySelectorAll('button') ?? []).map((button) => button.getAttribute('aria-label')), ['Enable commenting', 'Comments']);
             continue;
           }
           assert.equal(header?.textContent, fixture.name);
           assert.equal(q('[role="dialog"]'), null);
           assert.ok(q('[data-debug-id="artifact-viewer-page-shell"]'));
           const buttons = Array.from(header?.querySelectorAll('button') ?? []);
-          assert.deepEqual(buttons.map((button) => button.getAttribute('aria-label')), ['Back', 'Copy artifact link', 'Download artifact']);
+          assert.deepEqual(buttons.map((button) => button.getAttribute('aria-label')), ['Back', 'Enable commenting', 'Comments', 'Copy artifact link', 'Download artifact']);
           assert.ok(buttons.every((button) => button.querySelector('svg')));
+          assert.equal(buttons[1].getAttribute('aria-pressed'), 'false');
           await React.act(async () => {
-            buttons[1].click();
-            buttons[2].click();
+            buttons[3].click();
+            buttons[4].click();
           });
           assert.equal(copies.at(-1), `artifact://${fixture.id}`);
           assert.match(downloads.at(-1)?.href ?? '', /^blob:/);
