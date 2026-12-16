@@ -63,7 +63,8 @@ export function PinMarker({ n, state, active = false, onClick, debugId, style, c
       className={`pointer-events-auto absolute z-[2] flex h-11 w-11 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-[var(--radius-pill)] focus-visible:outline-none focus-visible:shadow-focus ${className}`}
       style={style}
     >
-      <span className={`flex h-6 min-w-6 items-center justify-center rounded-[var(--radius-pill)] border px-1.5 text-label font-semibold ${PIN_FILL[state]} ${active ? 'shadow-focus' : ''}`}>
+      {/* Selected = a larger, solid pin (the focus ring stays reserved for keyboard focus). */}
+      <span className={`flex items-center justify-center rounded-[var(--radius-pill)] border px-1.5 text-label font-semibold ${PIN_FILL[active && state === 'resolved' ? 'open' : state]} ${active ? 'h-8 min-w-8 border-2' : 'h-6 min-w-6'}`}>
         {label}
       </span>
     </button>
@@ -218,7 +219,33 @@ function textIndex(root: HTMLElement) {
 
 export type TextResolution = Record<string, boolean>;
 
-type Highlight = { threadId: string; n: number; state: PinState; rects: Array<{ left: number; top: number; width: number; height: number }> };
+type Highlight = {
+  threadId: string;
+  n: number;
+  state: PinState;
+  rects: Array<{ left: number; top: number; width: number; height: number }>;
+  /** The pin's centre, in the right-hand margin beside the span's first line. */
+  pin: { left: number; top: number } | null;
+};
+
+/** Width kept free on the right of the text for margin pins. */
+const PIN_GUTTER_PX = 32;
+const PIN_STEP_PX = 28;
+
+/** Margin pins beside each span's first line; pins on the same line step leftwards. */
+function placeMarginPins(highlights: Highlight[], width: number) {
+  const placed: Array<{ left: number; top: number }> = [];
+  for (const h of highlights) {
+    const first = h.rects[0];
+    if (!first) continue;
+    const top = first.top + first.height / 2;
+    // The 44px hit target (half = 22px) stays inside the layer.
+    let left = width - 22;
+    while (placed.some((p) => Math.abs(p.top - top) < 20 && Math.abs(p.left - left) < 4)) left -= PIN_STEP_PX;
+    h.pin = { left, top };
+    placed.push(h.pin);
+  }
+}
 
 /**
  * Wraps rendered text (Markdown / code). With `annotate`, a selection shows a small
@@ -297,8 +324,9 @@ export function TextAnnotationLayer({ annotate, showHighlights, pins, activeThre
         ? Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
           .map((r) => ({ left: r.left - origin.left, top: r.top - origin.top, width: r.width, height: r.height }))
         : [];
-      next.push({ threadId: pin.threadId, n: pin.n, state: pin.state, rects });
+      next.push({ threadId: pin.threadId, n: pin.n, state: pin.state, rects, pin: null });
     }
+    placeMarginPins(next, origin.width);
     // Measured on every content render; only a real change re-renders (no loops).
     setHighlights((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     onResolveRef.current(resolution);
@@ -353,7 +381,8 @@ export function TextAnnotationLayer({ annotate, showHighlights, pins, activeThre
       onTouchEnd={() => window.setTimeout(readSelection, 0)}
     >
       {/* Highlights sit BEHIND the text (z-0 vs z-[1]); the content has no background. */}
-      <div ref={contentRef} className="relative z-[1]">{children}</div>
+      {/* The right gutter (pr-8, PIN_GUTTER_PX) keeps margin pins off the text. */}
+      <div ref={contentRef} className="relative z-[1] pr-8">{children}</div>
       {showHighlights ? highlights.map((h) => (
         <React.Fragment key={h.threadId}>
           {h.rects.map((r, i) => (
@@ -362,18 +391,18 @@ export function TextAnnotationLayer({ annotate, showHighlights, pins, activeThre
               aria-hidden="true"
               data-thread-highlight={i === 0 ? h.threadId : undefined}
               data-debug-id={i === 0 ? `${debugPrefix}-highlight-${h.n}` : undefined}
-              className={`pointer-events-none absolute z-0 rounded-[var(--radius-sm)] ${h.state === 'resolved' ? 'bg-neutral-soft' : 'bg-accent-soft'} ${h.threadId === activeThreadId ? 'outline outline-1 outline-accent' : ''}`}
+              className={`pointer-events-none absolute z-0 rounded-[var(--radius-sm)] ${h.state === 'resolved' ? 'bg-neutral-soft' : 'bg-accent-soft'} ${h.threadId === activeThreadId ? 'border-b-2 border-accent' : ''}`}
               style={{ left: r.left, top: r.top, width: r.width, height: r.height }}
             />
           ))}
-          {h.rects[0] ? (
+          {h.pin ? (
             <PinMarker
               n={h.n}
               state={h.state}
               active={h.threadId === activeThreadId}
-              debugId={`${debugPrefix}-text-pin-${h.n}`}
+              debugId={`${debugPrefix}-text-pin-${h.state === 'draft' ? `draft-${h.threadId}` : h.n}`}
               onClick={() => onPinClick(h.threadId)}
-              style={{ left: h.rects[0].left, top: h.rects[0].top }}
+              style={{ left: h.pin.left, top: h.pin.top }}
             />
           ) : null}
         </React.Fragment>
@@ -383,13 +412,15 @@ export function TextAnnotationLayer({ annotate, showHighlights, pins, activeThre
           data-debug-id={`${debugPrefix}-selection-popover`}
           role="dialog"
           aria-label="Comment on the selected text"
-          className="absolute z-[3] rounded-[var(--radius-lg)] border border-strong bg-surface-raised p-1 shadow-overlay"
+          className="absolute z-dropdown rounded-[var(--radius-lg)] border border-strong bg-surface-raised p-1 shadow-overlay"
           style={{ top: selection.top, left: selection.left }}
           onMouseUp={(event) => event.stopPropagation()}
         >
+          {/* The only way to start a text comment on touch: a full 44px target. */}
           <Button
             data-debug-id={`${debugPrefix}-selection-comment-btn`}
-            size="sm"
+            size="md"
+            className="min-h-11"
             variant="primary"
             onClick={() => { onQuote(selection.anchor); setSelection(null); }}
           >

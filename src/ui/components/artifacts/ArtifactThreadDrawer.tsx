@@ -178,58 +178,85 @@ function CommentBody({ body, mentions, nameOf }: { body: string; mentions: Artif
 
 // ---- New anchored comment (after a selection, box or node pick) ---------------------
 
-export function PendingCommentCard({ anchor, quote, entities, batchMode, locked, busy, error, onSubmit, onCancel, compact }: {
+/**
+ * The comment being written for a fresh selection, box or node. Its text is owned by the
+ * viewer (kept per artifact for the session), and discarding written text asks first.
+ */
+export function PendingCommentCard({ anchor, quote, body, onBodyChange, entities, batchMode, locked, busy, error, onSubmit, confirmingDiscard, onRequestDiscard, onConfirmDiscard, onKeepEditing, compact }: {
   anchor: ArtifactAnchor;
   quote: string;
+  body: string;
+  onBodyChange: (body: string) => void;
   entities: MentionEntity[];
   batchMode: boolean;
   locked: boolean;
   busy: boolean;
   error: string;
   onSubmit: (body: string, mentions: ArtifactMention[]) => void;
-  onCancel: () => void;
+  /** Written text would be lost: the card asks "Discard this comment?". */
+  confirmingDiscard: boolean;
+  /** Cancel / close / Escape: discards at once when nothing was written, else asks. */
+  onRequestDiscard: () => void;
+  onConfirmDiscard: () => void;
+  onKeepEditing: () => void;
   compact: boolean;
 }) {
-  const [body, setBody] = useState('');
   const targets = useMemo(() => mentionTargetsOf(entities), [entities]);
+  const keepRef = useRef<HTMLButtonElement | null>(null);
   const canSubmit = body.trim().length > 0 && !locked && !busy;
   const submit = () => { if (canSubmit) onSubmit(body.trim(), extractMentions(body, targets)); };
+  useEffect(() => { if (confirmingDiscard) keepRef.current?.focus(); }, [confirmingDiscard]);
   return (
     <section
       data-debug-id="artifact-pending-comment"
       role="dialog"
       aria-label="New comment"
-      onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onCancel(); } }}
-      className={`absolute z-[6] flex flex-col gap-2 border border-strong bg-surface-raised p-3 shadow-overlay ${compact ? 'inset-x-2 bottom-2 rounded-[var(--radius-lg)]' : 'bottom-3 right-3 w-[320px] rounded-[var(--radius-lg)]'}`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.stopPropagation();
+        event.preventDefault();
+        if (confirmingDiscard) onKeepEditing(); else onRequestDiscard();
+      }}
+      className={`absolute z-dropdown flex flex-col gap-2 border border-strong bg-surface-raised p-3 shadow-overlay ${compact ? 'inset-x-2 bottom-2 rounded-[var(--radius-lg)]' : 'bottom-3 right-3 w-80 rounded-[var(--radius-lg)]'}`}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="text-label text-muted">{anchorLabel(anchor)}</div>
           {quote ? <blockquote className="mt-1 line-clamp-3 break-words border-l-2 border-strong pl-2 text-body-sm text-muted">{preview(quote, 240)}</blockquote> : null}
         </div>
-        <IconButton data-debug-id="artifact-pending-comment-cancel-btn" icon="close" label="Discard this comment" size="sm" onClick={onCancel} />
+        <IconButton data-debug-id="artifact-pending-comment-cancel-btn" icon="close" label="Discard this comment" onClick={onRequestDiscard} />
       </div>
       {locked ? (
         <p data-debug-id="artifact-pending-comment-locked" role="status" className="text-body-sm text-warning">Unlock the vault to comment: comments are encrypted on this device.</p>
       ) : null}
       <ArtifactMentionComposer
         value={body}
-        onChange={setBody}
+        onChange={onBodyChange}
         onSubmit={submit}
         entities={entities}
         label="Comment"
         placeholder="Add a comment. Type @ to mention an agent."
-        disabled={locked}
+        disabled={locked || confirmingDiscard}
         debugId="artifact-pending-comment-input"
         autoFocus
       />
       {error ? <p role="alert" data-debug-id="artifact-pending-comment-error" className="text-body-sm text-danger">{error}</p> : null}
-      <div className="flex justify-end gap-2">
-        <Button data-debug-id="artifact-pending-comment-discard-btn" variant="ghost" size="md" className="min-h-11" onClick={onCancel}>Cancel</Button>
-        <Button data-debug-id="artifact-pending-comment-submit-btn" variant="primary" size="md" className="min-h-11" disabled={!canSubmit} loading={busy} onClick={submit}>
-          {batchMode ? 'Add to review' : 'Comment'}
-        </Button>
-      </div>
+      {confirmingDiscard ? (
+        <div data-debug-id="artifact-pending-comment-confirm" role="alertdialog" aria-label="Discard this comment?" className="flex flex-col gap-2 rounded-[var(--radius-md)] border border-subtle bg-surface p-2">
+          <p className="text-body-sm text-primary">Discard this comment? What you wrote will be lost.</p>
+          <div className="flex justify-end gap-2">
+            <Button ref={keepRef} data-debug-id="artifact-pending-comment-keep-btn" variant="secondary" size="md" className="min-h-11" onClick={onKeepEditing}>Keep editing</Button>
+            <Button data-debug-id="artifact-pending-comment-confirm-discard-btn" variant="danger" size="md" className="min-h-11" onClick={onConfirmDiscard}>Discard</Button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex justify-end gap-2">
+          <Button data-debug-id="artifact-pending-comment-discard-btn" variant="ghost" size="md" className="min-h-11" onClick={onRequestDiscard}>Cancel</Button>
+          <Button data-debug-id="artifact-pending-comment-submit-btn" variant="primary" size="md" className="min-h-11" disabled={!canSubmit} loading={busy} onClick={submit}>
+            {batchMode ? 'Add to review' : 'Comment'}
+          </Button>
+        </div>
+      )}
     </section>
   );
 }
@@ -252,6 +279,7 @@ function ThreadCard({ thread, active, shownNo, latestNo, entities, nameOf, batch
   onSetStatus: (status: 'open' | 'resolved') => void;
 }) {
   const [replying, setReplying] = useState(false);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [reply, setReply] = useState('');
   const targets = useMemo(() => mentionTargetsOf(entities), [entities]);
   const unanchored = isUnanchored(thread);
@@ -281,7 +309,7 @@ function ThreadCard({ thread, active, shownNo, latestNo, entities, nameOf, batch
           aria-label={`Comment ${thread.n}: ${anchorLabel(thread.anchor)}${thread.anchor.kind === 'general' || unanchored ? '' : '. Show it in the artifact'}`}
           className="flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-[var(--radius-md)] text-left focus-visible:outline-none focus-visible:shadow-focus"
         >
-          <span aria-hidden="true" className={`mt-0.5 flex h-6 min-w-6 shrink-0 items-center justify-center rounded-[var(--radius-pill)] border px-1.5 text-label font-semibold ${thread.status === 'resolved' ? 'border-strong bg-strong text-primary' : 'border-accent bg-accent text-accent-fg'}`}>{thread.n}</span>
+          <span aria-hidden="true" className={`mt-0.5 flex h-6 min-w-6 shrink-0 items-center justify-center rounded-[var(--radius-pill)] border px-1.5 text-label font-semibold ${active ? 'border-accent bg-accent text-accent-fg' : 'border-strong bg-strong text-primary'}`}>{thread.n}</span>
           <span className="min-w-0">
             <span className="block truncate text-label text-muted">{anchorLabel(thread.anchor)}</span>
             {quote ? <span className="mt-0.5 block break-words text-body-sm text-muted">“{preview(quote)}”</span> : null}
@@ -340,12 +368,29 @@ function ThreadCard({ thread, active, shownNo, latestNo, entities, nameOf, batch
             autoFocus
             rows={2}
           />
+          {confirmingCancel ? (
+            <div data-debug-id={`artifact-thread-reply-confirm-${thread.threadId}`} role="alertdialog" aria-label="Discard this reply?" className="flex flex-wrap items-center justify-end gap-2">
+              <span className="mr-auto text-body-sm text-primary">Discard this reply?</span>
+              <Button variant="secondary" size="md" className="min-h-11" onClick={() => setConfirmingCancel(false)}>Keep editing</Button>
+              <Button data-debug-id={`artifact-thread-reply-discard-${thread.threadId}`} variant="danger" size="md" className="min-h-11" onClick={() => { setConfirmingCancel(false); setReplying(false); setReply(''); }}>Discard</Button>
+            </div>
+          ) : (
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="md" className="min-h-11" onClick={() => { setReplying(false); setReply(''); }}>Cancel</Button>
+            <Button
+              data-debug-id={`artifact-thread-reply-cancel-${thread.threadId}`}
+              variant="ghost"
+              size="md"
+              className="min-h-11"
+              // Written text is never dropped without asking.
+              onClick={() => { if (reply.trim()) setConfirmingCancel(true); else setReplying(false); }}
+            >
+              Cancel
+            </Button>
             <Button data-debug-id={`artifact-thread-reply-submit-${thread.threadId}`} variant="primary" size="md" className="min-h-11" disabled={!canReply} loading={busy} onClick={() => void sendReply()}>
               {batchMode ? 'Add to review' : 'Reply'}
             </Button>
           </div>
+          )}
         </div>
       ) : (
         <div className="mt-2 flex flex-wrap justify-end gap-2">
@@ -394,6 +439,8 @@ export type ArtifactThreadDrawerProps = {
   onJumpToVersion: (versionNo: number) => void;
   /** Resolves true when the comment was staged or posted. */
   onAddGeneral: (body: string, mentions: ArtifactMention[]) => Promise<boolean>;
+  general: string;
+  onGeneralChange: (body: string) => void;
   onReply: (threadId: string, body: string, mentions: ArtifactMention[]) => Promise<boolean>;
   onSetStatus: (threadId: string, status: 'open' | 'resolved') => void;
 };
@@ -407,7 +454,8 @@ const FILTERS: Array<{ id: ThreadFilter; label: string }> = [
 export default function ArtifactThreadDrawer(props: ArtifactThreadDrawerProps) {
   const { threads, loading, error, shownNo, latestNo, activeThreadId, compact, locked, entities, nameOf, batchMode, onBatchModeChange, drafts, draftLabel, onRemoveDraft, onSendDrafts, sending, sendError, sendNotice, busy, onClose } = props;
   const [filter, setFilter] = useState<ThreadFilter>('open');
-  const [general, setGeneral] = useState('');
+  // The general comment being written is owned by the viewer, so closing the drawer keeps it.
+  const { general, onGeneralChange: setGeneral } = props;
   const targets = useMemo(() => mentionTargetsOf(entities), [entities]);
   const headingId = useId();
 
@@ -446,7 +494,7 @@ export default function ArtifactThreadDrawer(props: ArtifactThreadDrawerProps) {
       aria-labelledby={headingId}
       onKeyDown={(event) => { if (event.key === 'Escape' && !event.defaultPrevented) { event.stopPropagation(); onClose(); } }}
       className={compact
-        ? 'absolute inset-x-0 bottom-0 z-[5] flex max-h-[75%] min-h-0 flex-col rounded-t-[var(--radius-lg)] border-t border-strong bg-surface'
+        ? 'absolute inset-x-0 bottom-0 z-sticky flex max-h-[75%] min-h-0 flex-col rounded-t-[var(--radius-lg)] border-t border-strong bg-surface'
         : 'flex h-full min-h-0 w-[360px] max-w-full shrink-0 flex-col border-l border-subtle bg-surface'}
     >
       {compact ? <span aria-hidden="true" className="mx-auto mt-2 block h-1 w-9 flex-none rounded-[var(--radius-pill)] bg-strong" /> : null}
@@ -541,7 +589,7 @@ export default function ArtifactThreadDrawer(props: ArtifactThreadDrawerProps) {
                   <span className="block truncate text-caption text-muted">{draftLabel(draft)}</span>
                   <span className="block truncate text-body-sm text-primary">{preview(draft.body, 80)}</span>
                 </span>
-                <IconButton data-debug-id={`artifact-review-draft-remove-${draft.draftId}`} icon="trash" label="Remove this staged comment" size="sm" onClick={() => onRemoveDraft(draft.draftId)} />
+                <IconButton data-debug-id={`artifact-review-draft-remove-${draft.draftId}`} icon="trash" label="Remove this staged comment" onClick={() => onRemoveDraft(draft.draftId)} />
               </li>
             ))}
           </ul>

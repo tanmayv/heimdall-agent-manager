@@ -536,7 +536,14 @@ async function mountViewer(props: Record<string, unknown> = {}, threads: (key: a
     stub.restore(); await clearActiveKey(); dom.window.close();
     for (const [name, descriptor] of saved) { if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete (globalThis as any)[name]; }
   };
-  return { dom, $, calls: stub.calls, changes, key, settle, cleanup };
+  // Unmount the viewer and mount a fresh one (closing and reopening it).
+  const remount = async (next: Record<string, unknown> = {}) => {
+    await act(async () => root.render(React.createElement(Provider, { store, children: React.createElement('div', null) })));
+    await act(async () => root.render(React.createElement(Provider, { store, children:
+      React.createElement(ArtifactViewer, { artifactId: ART, daemonUrl: HUB, clientToken: 'tok', embedded: true, ...props, ...next }) })));
+    await settle();
+  };
+  return { dom, $, calls: stub.calls, changes, key, settle, cleanup, remount };
 }
 
 test('viewer (embedded): IconButton toggles for commenting and the comments drawer, with an open-count badge', async () => {
@@ -644,4 +651,98 @@ test('viewer: select text -> comment with an @mention -> staged -> "Send 1 comme
   } finally {
     await v.cleanup();
   }
+});
+
+async function selectAndComment(v: Awaited<ReturnType<typeof mountViewer>>, phrase: string) {
+  const preview = v.$('artifact-viewer-markdown-preview')!;
+  const doc = v.dom.window.document;
+  const walker = doc.createTreeWalker(preview, 4);
+  let node: Text | null = null;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) if ((n as Text).data.includes(phrase)) { node = n as Text; break; }
+  const range = doc.createRange();
+  const at = node!.data.indexOf(phrase);
+  range.setStart(node!, at);
+  range.setEnd(node!, at + phrase.length);
+  const sel = v.dom.window.getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+  await act(async () => { v.$('artifact-viewer-text-layer')!.dispatchEvent(new v.dom.window.MouseEvent('mouseup', { bubbles: true })); });
+  const button = v.$('artifact-viewer-selection-comment-btn')!;
+  assert.match(button.className, /min-h-11/, 'the touch-only entry point is a 44px target');
+  await act(async () => { button.click(); });
+}
+
+const escape = (v: Awaited<ReturnType<typeof mountViewer>>, el: HTMLElement) =>
+  act(async () => { el.dispatchEvent(new v.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+
+test('viewer: written comments are never dropped silently: discard asks, Escape peels layers in the pane, staged work survives close', async () => {
+  const v = await mountViewer({}, async (key) => [await threadRow(key, 'ath_1', 3, 'general', {}, 'Earlier note')]);
+  try {
+    const mode = v.$('artifact-viewer-embedded-comment-mode-btn')!;
+    await act(async () => { mode.click(); });
+    await selectAndComment(v, 'Risks are low');
+    const input = () => v.$('artifact-pending-comment-input') as HTMLTextAreaElement;
+    await act(async () => { setTextareaValue(v.dom, input(), 'Quantify the risks'); });
+
+    // Escape (embedded: no window handler) asks before dropping written text.
+    await escape(v, input());
+    assert.ok(v.$('artifact-pending-comment-confirm'), 'discarding written text asks first');
+    assert.equal(document.activeElement, v.$('artifact-pending-comment-keep-btn'), 'focus lands on the safe choice');
+    await act(async () => { v.$('artifact-pending-comment-keep-btn')!.click(); });
+    assert.equal(v.$('artifact-pending-comment-confirm'), null);
+    assert.equal(input().value, 'Quantify the risks', 'keep editing keeps the text');
+    await act(async () => { v.$('artifact-pending-comment-discard-btn')!.click(); });
+    await act(async () => { v.$('artifact-pending-comment-confirm-discard-btn')!.click(); });
+    assert.equal(v.$('artifact-pending-comment'), null, 'discarded only after confirming');
+
+    // An empty comment is dropped at once; Escape then leaves commenting mode in the pane.
+    await selectAndComment(v, 'Risks are low');
+    await escape(v, input());
+    assert.equal(v.$('artifact-pending-comment'), null);
+    await escape(v, v.$('artifact-viewer-text-layer')!);
+    assert.equal(mode.getAttribute('aria-pressed'), 'false', 'Escape leaves commenting mode in the embedded pane');
+
+    // Stage one comment, start another, then close and reopen the viewer.
+    await act(async () => { mode.click(); });
+    await selectAndComment(v, 'pilot group');
+    await act(async () => { setTextareaValue(v.dom, input(), 'Name the pilot group'); });
+    await act(async () => { v.$('artifact-pending-comment-submit-btn')!.click(); });
+    await v.settle(2);
+    await selectAndComment(v, 'Risks are low');
+    await act(async () => { setTextareaValue(v.dom, input(), 'Half-written thought'); });
+    await v.remount();
+    const drawerBtn = v.$('artifact-viewer-embedded-comments-btn')!;
+    assert.equal(drawerBtn.getAttribute('aria-label'), 'Comments, 1 open, 1 staged, not sent', 'restored staged work is announced');
+    assert.ok(v.$('artifact-viewer-embedded-comments-staged-dot'));
+    assert.equal(input().value, 'Half-written thought', 'the comment being written survives close');
+    await act(async () => { drawerBtn.click(); });
+    await v.settle(2);
+    assert.equal(v.$('artifact-review-send-btn')?.textContent, 'Send 1 comment');
+    const remove = v.dom.window.document.querySelector('[data-debug-id^="artifact-review-draft-remove-"]') as HTMLElement;
+    assert.match(remove.className, /h-11 w-11/, 'staged-comment remove is a 44px target');
+    // Thread number badges are neutral; gold only marks the selected thread.
+    const badge = v.$('artifact-thread-select-ath_1')!.querySelector('span[aria-hidden="true"]')!;
+    assert.doesNotMatch(badge.className, /bg-accent/);
+    await act(async () => { v.$('artifact-thread-select-ath_1')!.click(); });
+    assert.match(v.$('artifact-thread-select-ath_1')!.querySelector('span[aria-hidden="true"]')!.className, /bg-accent/);
+    assert.equal(v.calls.filter((c) => c.method === 'POST').length, 0, 'nothing was sent along the way');
+  } finally {
+    await v.cleanup();
+  }
+});
+
+test('comment sessions: memory-only, per artifact, LRU-bounded, and empty ones are dropped', async () => {
+  const { readCommentSession, writeCommentSession, clearCommentSessions, commentSessionCount, COMMENT_SESSIONS_MAX } = await import('../src/ui/utils/artifactCommentDrafts.ts');
+  clearCommentSessions();
+  writeCommentSession('art_a', { drafts: [], pending: null, general: 'hello' });
+  assert.equal(readCommentSession('art_a').general, 'hello');
+  writeCommentSession('art_a', { drafts: [], pending: null, general: '  ' });
+  assert.equal(commentSessionCount(), 0, 'an empty session is not kept');
+  for (let i = 0; i < COMMENT_SESSIONS_MAX + 5; i++) writeCommentSession(`art_${i}`, { drafts: [], pending: null, general: 'x' });
+  assert.equal(commentSessionCount(), COMMENT_SESSIONS_MAX);
+  assert.equal(readCommentSession('art_0').general, '', 'the oldest is evicted');
+  clearCommentSessions();
+  assert.equal(commentSessionCount(), 0);
+  const src = fs.readFileSync(new URL('../src/ui/utils/artifactCommentDrafts.ts', import.meta.url), 'utf8').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB/, 'plaintext drafts never rest in browser storage');
 });

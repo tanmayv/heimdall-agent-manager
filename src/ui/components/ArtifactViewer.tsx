@@ -10,6 +10,7 @@ import {
 } from '../api/endpoints/artifactThreads';
 import { useGetAgentsLiveQuery } from '../api/endpoints/agentsLive';
 import { selectIsVaultUnlocked } from '../store/vaultSlice';
+import { clearCommentSessions, readCommentSession, writeCommentSession } from '../utils/artifactCommentDrafts';
 import ArtifactThreadDrawer, { PendingCommentCard, type ThreadView } from './artifacts/ArtifactThreadDrawer';
 import { BboxAnnotator, TextAnnotationLayer, type MediaPin, type TextPin } from './artifacts/ArtifactAnnotationOverlay';
 import type { HtmlPin } from './HtmlBundlePreview';
@@ -445,9 +446,16 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   const [commenting, setCommenting] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeThreadId, setActiveThreadId] = useState('');
-  const [pending, setPending] = useState<ArtifactAnchor | null>(null);
+  // The comment being written for a fresh anchor (and the version it was made on), its
+  // text, and whether discarding written text is being confirmed.
+  const [pending, setPending] = useState<{ anchor: ArtifactAnchor; versionNo: number } | null>(null);
+  const [pendingBody, setPendingBody] = useState('');
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [pendingError, setPendingError] = useState('');
   const [drafts, setDrafts] = useState<ArtifactCommentDraft[]>([]);
+  const [general, setGeneral] = useState('');
+  // Which artifact the unsent-comment state above belongs to (see the session effects).
+  const [sessionFor, setSessionFor] = useState('');
   const [batchMode, setBatchMode] = useState(true);
   const [resolution, setResolution] = useState<Record<string, boolean>>({});
   const [sendError, setSendError] = useState('');
@@ -461,11 +469,32 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   const [compact, setCompact] = useState(false);
 
   useEffect(() => {
-    setCommenting(false); setDrawerOpen(false); setActiveThreadId(''); setPending(null); setPendingError('');
-    setDrafts([]); setResolution({}); setSendError(''); setSendNotice(''); setHtmlPage(''); setHtmlNav(null);
+    setCommenting(false); setDrawerOpen(false); setActiveThreadId(''); setPendingError(''); setConfirmingDiscard(false);
+    setResolution({}); setSendError(''); setSendNotice(''); setHtmlPage(''); setHtmlNav(null);
+    // Unsent comments are kept per artifact for the session: switching away or closing
+    // the viewer never throws them away (utils/artifactCommentDrafts.ts).
+    const session = readCommentSession(artifactId);
+    setDrafts(session.drafts);
+    setPending(session.pending ? { anchor: session.pending.anchor, versionNo: session.pending.versionNo } : null);
+    setPendingBody(session.pending?.body || '');
+    setGeneral(session.general);
+    setSessionFor(artifactId);
   }, [artifactId]);
-  // Anchors are re-resolved against whatever version is on screen.
-  useEffect(() => { setResolution({}); setPending(null); }, [shownNo, showDiff]);
+  // Write-through, only once the state belongs to this artifact (never the previous one's
+  // state under the new id during the switch render).
+  useEffect(() => {
+    if (sessionFor !== artifactId) return;
+    writeCommentSession(artifactId, { drafts, pending: pending ? { ...pending, body: pendingBody } : null, general });
+  }, [sessionFor, artifactId, drafts, pending, pendingBody, general]);
+  // Locking the vault drops every unsent (plaintext) comment, like other decrypted content.
+  useEffect(() => {
+    if (vaultUnlocked) return;
+    clearCommentSessions();
+    setDrafts([]); setPending(null); setPendingBody(''); setGeneral(''); setConfirmingDiscard(false);
+  }, [vaultUnlocked]);
+  // Anchors are re-resolved against whatever version is on screen. A comment being written
+  // keeps the version it was started on.
+  useEffect(() => { setResolution({}); }, [shownNo, showDiff]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -541,9 +570,22 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   }, []);
 
   function toggleCommenting() {
-    setPending(null);
-    setPendingError('');
+    // A comment with text survives leaving commenting mode; an empty one is dropped.
+    if (pending && !pendingBody.trim()) clearPending();
     setCommenting((on) => !on);
+  }
+
+  function clearPending() {
+    setPending(null);
+    setPendingBody('');
+    setPendingError('');
+    setConfirmingDiscard(false);
+  }
+
+  /** Cancel / close / Escape on the new comment: written text is never dropped without asking. */
+  function requestDiscardPending() {
+    if (pendingBody.trim()) setConfirmingDiscard(true);
+    else clearPending();
   }
 
   function openThread(threadId: string) {
@@ -564,7 +606,9 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   function startComment(anchor: ArtifactAnchor) {
     setPendingError('');
     setSendNotice('');
-    setPending(anchor);
+    setConfirmingDiscard(false);
+    // A new selection re-anchors the comment being written; its text is kept.
+    setPending({ anchor, versionNo: shownNo ?? 1 });
   }
 
   function startBoxComment(box: NormalizedBox) {
@@ -601,14 +645,15 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
 
   function nextDraftId() {
     draftSeq.current += 1;
-    return `draft_${draftSeq.current}`;
+    // Unique across remounts too: restored session drafts keep their ids.
+    return `draft_${Date.now().toString(36)}_${draftSeq.current}`;
   }
 
   async function submitPending(body: string, mentions: ArtifactMention[]) {
     if (!pending) return;
-    const ok = await addDraft({ kind: 'thread', draftId: nextDraftId(), artifactVersion: commentVersion, anchor: pending, body, mentions }, setPendingError);
+    const ok = await addDraft({ kind: 'thread', draftId: nextDraftId(), artifactVersion: pending.versionNo, anchor: pending.anchor, body, mentions }, setPendingError);
     if (ok) {
-      setPending(null);
+      clearPending();
       if (batchMode) setDrawerOpen(true);
     }
   }
@@ -636,7 +681,8 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   }
 
   escapeLayerRef.current = () => {
-    if (pending) { setPending(null); return true; }
+    if (confirmingDiscard) { setConfirmingDiscard(false); return true; }
+    if (pending) { requestDiscardPending(); return true; }
     if (commenting) { setCommenting(false); return true; }
     return false;
   };
@@ -659,8 +705,8 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
     onPinClick: openThread,
   };
 
-  const pendingQuote = pending?.kind === 'text' ? pending.exact : pending?.kind === 'html_node' ? pending.textQuote : '';
-
+  const pendingAnchor = pending?.anchor;
+  const pendingQuote = pendingAnchor?.kind === 'text' ? pendingAnchor.exact : pendingAnchor?.kind === 'html_node' ? pendingAnchor.textQuote : '';
   function commentControls(prefix: string) {
     return (
       <>
@@ -678,7 +724,8 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
           <IconButton
             data-debug-id={`${prefix}-comments-btn`}
             icon="chat"
-            label={openCount > 0 ? `Comments, ${openCount} open` : 'Comments'}
+            // Unsent work kept from an earlier visit is announced, so it is never forgotten.
+            label={['Comments', openCount > 0 ? `${openCount} open` : '', drafts.length > 0 ? `${drafts.length} staged, not sent` : ''].filter(Boolean).join(', ')}
             pressed={drawerOpen}
             className={drawerOpen ? 'border border-strong bg-neutral-soft' : 'border border-subtle'}
             aria-controls={drawerOpen ? 'artifact-thread-drawer' : undefined}
@@ -692,6 +739,14 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
             >
               {openCount > 99 ? '99+' : openCount}
             </span>
+          ) : null}
+          {drafts.length > 0 ? (
+            // A neutral dot: staged comments waiting to be sent (the label says it in words).
+            <span
+              aria-hidden="true"
+              data-debug-id={`${prefix}-comments-staged-dot`}
+              className="pointer-events-none absolute bottom-1 right-1 h-2.5 w-2.5 rounded-[var(--radius-pill)] border-2 border-canvas bg-primary"
+            />
           ) : null}
         </span>
       </>
@@ -724,7 +779,17 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
 
   return (
     <div data-debug-id={embedded ? 'artifact-viewer-embedded-shell' : 'artifact-viewer-page-shell'} className="flex h-full min-h-0 w-full flex-col bg-canvas">
-      <div ref={rootRef} data-debug-id="artifact-viewer" className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      <div
+        ref={rootRef}
+        data-debug-id="artifact-viewer"
+        className="flex h-full min-h-0 w-full flex-col overflow-hidden"
+        // Escape peels the comment layers wherever focus is inside the viewer, embedded
+        // (aux pane, no window handler) or full page (the window handler then sees it handled).
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape' || event.defaultPrevented) return;
+          if (escapeLayerRef.current()) event.preventDefault();
+        }}
+      >
         {embedded ? (
           // REQ-ART-U3: the aux pane has no document header, so the comment controls get
           // their own slim toolbar.
@@ -774,17 +839,22 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
             onRestore={() => void handleRestore()}
           />
         ) : null}
+        <div data-debug-id="artifact-viewer-body" className="relative flex min-h-0 flex-1">
         {commenting && annotatable ? (
-          <p data-debug-id="artifact-viewer-comment-mode-hint" role="status" className="border-b border-subtle bg-accent-soft px-4 py-2 text-body-sm text-primary">
+          // Floats over the top of the content (no layout shift when the mode toggles).
+          <p
+            data-debug-id="artifact-viewer-comment-mode-hint"
+            role="status"
+            className="pointer-events-none absolute left-1/2 top-2 z-sticky w-max max-w-[calc(100%-1rem)] -translate-x-1/2 rounded-[var(--radius-md)] border border-accent bg-surface-raised px-3 py-1.5 text-center text-body-sm text-primary shadow-overlay"
+          >
             {TEXT_PREVIEW_KINDS.has(previewKind)
               ? 'Commenting is on: select text to comment on it.'
               : previewKind === 'html-bundle'
-                ? 'Commenting is on: point at an element and click it, or focus the page and use the arrow keys and Enter.'
+                ? 'Commenting is on: click an element, or focus the page and use the arrow keys and Enter.'
                 : `Commenting is on: drag on the ${previewKind === 'video' ? 'video (it pauses) ' : 'image '}to draw a box.`}
             {' '}Press Escape to stop.
           </p>
         ) : null}
-        <div data-debug-id="artifact-viewer-body" className="relative flex min-h-0 flex-1">
         <div data-debug-id="artifact-viewer-content" className="relative min-h-0 min-w-0 flex-1 overflow-auto">
           {loading && <Spinner size="lg" label="Loading artifact" className="m-4" />}
           {!loading && error && <div className="rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{error}</div>}
@@ -879,16 +949,20 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
         </div>
         {pending ? (
           <PendingCommentCard
-            key={JSON.stringify(pending)}
-            anchor={pending}
+            anchor={pending.anchor}
             quote={pendingQuote}
+            body={pendingBody}
+            onBodyChange={setPendingBody}
             entities={mentionEntities}
             batchMode={batchMode}
             locked={!vaultUnlocked}
             busy={postState.isLoading}
             error={pendingError}
             compact={compact}
-            onCancel={() => { setPending(null); setPendingError(''); }}
+            confirmingDiscard={confirmingDiscard}
+            onRequestDiscard={requestDiscardPending}
+            onConfirmDiscard={clearPending}
+            onKeepEditing={() => setConfirmingDiscard(false)}
             onSubmit={(body, mentions) => void submitPending(body, mentions)}
           />
         ) : null}
@@ -918,6 +992,8 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
               onClose={() => { setDrawerOpen(false); setActiveThreadId(''); }}
               onSelectThread={openThread}
               onJumpToVersion={(no) => { setActiveThreadId(''); selectVersion(latestNo != null && no === latestNo ? null : no); }}
+              general={general}
+              onGeneralChange={setGeneral}
               onAddGeneral={(body, mentions) => addDraft({ kind: 'thread', draftId: nextDraftId(), artifactVersion: commentVersion, anchor: { kind: 'general' }, body, mentions }, setSendError)}
               onReply={(threadId, body, mentions) => addDraft({ kind: 'reply', draftId: nextDraftId(), artifactVersion: commentVersion, threadId, body, mentions }, setSendError)}
               onSetStatus={(threadId, status) => {
