@@ -23,6 +23,9 @@ Session_Projects_Result :: struct {
 	ok: bool,
 	projects: [dynamic]Session_Project,
 	truncated: bool,
+	// The scan is still running (e.g. blocked on a macOS folder-permission
+	// prompt); projects is empty. Ask again to collect the finished scan.
+	pending: bool,
 }
 
 // A bounded prefix avoids reading multi-GB conversations. session_meta is normally
@@ -185,8 +188,8 @@ bridge_session_projects_handle_command :: proc(conn: ^ws.Connection, type, text:
 	cmd: struct {command_id: string}
 	if json.unmarshal_string(text, &cmd, json.DEFAULT_SPECIFICATION, context.temp_allocator) != nil do return false
 	if cached, ok := bridge_runtime_cached_command(cmd.command_id); ok { _ = bridge_hub_send(conn, cached); return true }
-	result := session_projects_discover(nil, bridge_fs_root, bridge_command_worker_deadline_ns(conn))
-	defer session_projects_destroy(&result)
+	result, _ := session_projects_scan_bounded(bridge_command_worker_deadline_ns(conn))
+	defer session_projects_scan_destroy(&result)
 	result.command_id = cmd.command_id
 	out, err := json.marshal(result)
 	if err != nil do return false

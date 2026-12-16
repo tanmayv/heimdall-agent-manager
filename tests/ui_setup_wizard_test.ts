@@ -518,6 +518,8 @@ test('rendered Projects step retries failed and malformed inventory before offer
     }
     if (url.pathname.endsWith('/session-projects')) {
       scans++;
+      // The bridge's scan is still running (e.g. held by a macOS folder-permission prompt).
+      if (phase === 'pending') return reply({ ok: true, pending: true, truncated: true, projects: [] });
       return reply({ ok: true, projects: [
         { source: 'Codex', path: '/work/app', sessions: 1, last_session_at: '2026-01-01T00:00:00Z', description: 'App is a calendar service.' },
         { source: 'Claude Code', path: '-work-app', canonical_path: '/work/app', sessions: 2, last_session_at: '2026-01-01T00:00:00Z', description: 'App is a calendar service.' },
@@ -543,12 +545,18 @@ test('rendered Projects step retries failed and malformed inventory before offer
     await React.act(async () => { find('setup-projects-retry-btn')!.click(); });
     await settle(() => details === 1 && Boolean(find('setup-projects-retry-btn')));
     assert.equal(find('setup-projects-import-btn'), null);
+    phase = 'pending';
+    await React.act(async () => { find('setup-projects-retry-btn')!.click(); });
+    await settle(() => scans === 2 && /Still reading your session history/.test(find('setup-projects-empty-text')?.textContent || ''));
+    assert.ok(find('setup-projects-retry-btn'), 'a pending scan offers Check again');
+    assert.ok(find('setup-projects-continue-btn'), 'a pending scan can be skipped');
+    assert.equal(find('setup-projects-import-btn'), null);
     phase = 'healthy';
     await React.act(async () => { find('setup-projects-retry-btn')!.click(); });
     await settle(() => Boolean(find('setup-projects-import-btn')));
-    assert.equal(lists, 3);
+    assert.equal(lists, 4);
     assert.equal(details, 2);
-    assert.equal(scans, 2);
+    assert.equal(scans, 3);
     assert.equal(find('setup-projects-retry-btn'), null);
     assert.ok(find('setup-projects-row-%2Fwork%2Fapp'));
     assert.equal(find('setup-projects-row-%2Fwork%2Fexisting'), null);
@@ -612,4 +620,11 @@ test('canonical mapping checks fail closed on fs errors, skip other bridges, and
   });
   assert.equal(mappings[0].bridge_paths[0].path, '/alias/app');
   assert.equal(sessions.projectPathKey('C:\\Work\\App\\'), sessions.projectPathKey('c:/work/app'));
+});
+
+test('setup wizard explains project-discovery failures in plain language', async () => {
+  const { scanErrorText } = await import('../src/ui/components/setup/SetupWizardPage.tsx');
+  assert.equal(scanErrorText(new Error('bridge websocket command timed out')), 'Reading your session history took too long. Check again in a moment.');
+  assert.match(scanErrorText(new Error('Bridge brg_1 is not connected')), /bridge is offline/);
+  assert.doesNotMatch(scanErrorText(new Error('bridge websocket command timed out')), /websocket/);
 });
