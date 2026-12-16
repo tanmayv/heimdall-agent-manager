@@ -28,7 +28,10 @@ export async function mcpJobDigest(j: McpWorkerJob): Promise<string> {
 }
 export function mcpJobScopeAllowed(scope: string, tool: string | undefined, operation: string): boolean {
   if (!validMcpScopes(scope)) return false;
-  for (const [resource, tools] of Object.entries({ artifacts: ['create', 'update'], memories: ['create', 'update'], projects: ['create', 'update'], issues: ['create', 'update', 'comment'] })) {
+  // Artifact version history and comment threads (vault.control_job_scope_ok);
+  // artifacts.comments.resolve seals nothing and never becomes a job.
+  if (tool === 'artifacts.versions' || tool === 'artifacts.comments.list') return operation === 'read' && scope.split(' ').includes('mcp:artifacts:read');
+  for (const [resource, tools] of Object.entries({ artifacts: ['create', 'update', 'comments.create'],memories: ['create', 'update'], projects: ['create', 'update'], issues: ['create', 'update', 'comment'] })) {
     if (tools.some(action => tool === `${resource}.${action}`)) return operation === 'seal_resource' && scope.split(' ').includes(`mcp:${resource}:write`);
     if ([`${resource}.list`, `${resource}.get`].includes(tool || '')) return operation === 'read' && scope.split(' ').includes(`mcp:${resource}:read`);
   }
@@ -151,7 +154,7 @@ export async function transformMcpWorkerJob(job: McpWorkerJob, keyring: VaultKey
     if (input.records !== undefined && !Array.isArray(input.records)) throw new Error('Invalid catalog records');
     const spec = catalogFields[expectedKind];
     out.records = await Promise.all((input.records || []).map(async (record: Record<string, unknown>) => {
-      const source = expectedKind === 'provider' ? { ...record, models: undefined } : expectedKind === 'issue' ? { ...record, comments: undefined } : expectedKind === 'artifact' ? { ...record, content_base64: undefined } : record;
+      const source = expectedKind === 'provider' ? { ...record, models: undefined } : expectedKind === 'issue' || expectedKind === 'artifact_thread' ? { ...record, comments: undefined } :expectedKind === 'artifact' ? { ...record, content_base64: undefined } : record;
       const row = await readable(source, spec.fields, spec.text, keyring, job.owner, expectedKind === 'memory');
       if (expectedKind === 'artifact' && record.content_base64 !== undefined) {
         if (record.content !== undefined || job.tool !== 'artifacts.get') throw new Error('Invalid artifact bundle');
@@ -179,6 +182,19 @@ export async function transformMcpWorkerJob(job: McpWorkerJob, keyring: VaultKey
         if (!Array.isArray(record.comments) || record.comments.length > 100) throw new Error('Invalid issue comments');
         const commentSpec = resourceSpecs.issue_comment;
         row.comments = await Promise.all(record.comments.map(comment => readable(comment, commentSpec.fields, commentSpec.text, keyring, job.owner)));
+      }
+      if (expectedKind === 'artifact_thread') {
+        // anchor is plaintext structure only; comments nest (vault.control_record_json).
+        if (record.anchor !== undefined && (!record.anchor || typeof record.anchor !== 'object' || Array.isArray(record.anchor))) throw new Error('Invalid artifact anchor');
+        if (record.comments !== undefined) {
+          if (!Array.isArray(record.comments)) throw new Error('Invalid artifact comments');
+          const commentSpec = resourceSpecs.artifact_comment;
+          row.comments = await Promise.all(record.comments.map(async comment => {
+            const mentions = comment?.mentions;
+            if (mentions !== undefined && (!Array.isArray(mentions) || mentions.length > 32 || mentions.some(m => !m || typeof m !== 'object' || Array.isArray(m) || Object.keys(m).length !== 2 || ['kind', 'id'].some(key => typeof m[key] !== 'string' || m[key].length > 128)))) throw new Error('Invalid artifact mentions');
+            return readable(comment, commentSpec.fields, commentSpec.text, keyring, job.owner);
+          }));
+        }
       }
       if (expectedKind === 'project' && record.bridge_paths !== undefined) {
         if (!Array.isArray(record.bridge_paths) || record.bridge_paths.length > 100) throw new Error('Invalid bridge paths');

@@ -63,8 +63,8 @@ scope_allows_tool :: proc(scope,tool:string)->bool {
 	case "projects.create","projects.update","projects.archive":capability="mcp:projects:write"
 	case "issues.list","issues.get":capability="mcp:issues:read"
 	case "issues.create","issues.update","issues.delete","issues.comment":capability="mcp:issues:write"
-	case "artifacts.list","artifacts.get":capability="mcp:artifacts:read"
-	case "artifacts.create","artifacts.update","artifacts.delete":capability="mcp:artifacts:write"
+	case "artifacts.list","artifacts.get","artifacts.versions","artifacts.comments.list":capability="mcp:artifacts:read"
+	case "artifacts.create","artifacts.update","artifacts.delete","artifacts.comments.create","artifacts.comments.resolve":capability="mcp:artifacts:write"
 	// Neither apps capability implies the other.
 	case "apps.list","apps.get","apps.runs":capability="mcp:apps:read"
 	case "apps.create","apps.update","apps.configure","apps.control":capability="mcp:apps:write"

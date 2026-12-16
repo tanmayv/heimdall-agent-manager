@@ -29,7 +29,10 @@ test('artifact workers seal only bounded typed prose with explicit artifact writ
   for (const content of ['x'.repeat(65537), 'é'.repeat(32769), '\0', '\ud800']) {
     await assert.rejects(transformMcpWorkerJob({ ...f.job, tool: 'artifacts.create', operation: 'seal_resource', payload: JSON.stringify({ content }) }, f.keyring));
   }
-  await assert.rejects(transformMcpWorkerJob({ ...f.job, tool: 'artifacts.update', operation: 'seal_resource', payload: JSON.stringify({ content: 'No replacement' }) }, f.keyring));
+  // artifacts.update seals a new version's text (REQ-ART-P5), never a bundle or comment fields.
+  for (const fields of [{ content_base64: 'UEsDBA==' }, { body: 'not an update field' }, { change_summary: 's'.repeat(16385) }]) {
+    await assert.rejects(transformMcpWorkerJob({ ...f.job, tool: 'artifacts.update', operation: 'seal_resource', payload: JSON.stringify(fields) }, f.keyring));
+  }
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:read', 'artifacts.create', 'seal_resource'), false);
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:tasks:write', 'artifacts.create', 'seal_resource'), false);
   assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:write', 'artifacts.get', 'read'), false);
@@ -58,6 +61,68 @@ test('artifact reads decrypt native content and preserve task links without path
   const metadata = JSON.parse(await transformMcpWorkerJob({ ...job, payload: JSON.stringify({ records_kind: 'artifact', records: [{ owner_user_id: f.job.owner, artifact_id: 'art_binary', content_error: 'unsupported_content_type', content_type: 'image/png' }] }) }, f.keyring));
   assert.equal(metadata.records[0].content_error, 'unsupported_content_type');
   assert.equal(metadata.records[0].content, undefined);
+});
+
+// REQ-ART-P5: new versions, comment writes and versions/threads reads mirror the
+// Odin vault tables (CONTROL_SEAL_ARTIFACT_UPDATE / _COMMENT, artifact_version /
+// artifact_thread / artifact_comment projections).
+test('artifact version and comment workers seal and open only their prose', async () => {
+  const f = await mcpWorkerFixture(Date.now(), scope);
+  const sealed = async (tool: string, input: Record<string, string>) => {
+    const job = { ...f.job, tool, operation: 'seal_resource' as const, payload: JSON.stringify(input) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    const output = JSON.parse(await transformMcpWorkerJob(job, f.keyring));
+    for (const [key, value] of Object.entries(input)) {
+      const opened = await decryptVaultBytes(output[key], f.keyring);
+      assert.equal(opened.status, 'ok');
+      if (opened.status === 'ok') { assert.equal(new TextDecoder().decode(opened.bytes), value); opened.bytes.fill(0); }
+    }
+  };
+  await sealed('artifacts.update', { content: '# v2', change_summary: 'tighten the intro' });
+  await sealed('artifacts.comments.create', { body: 'Please fix @inst_a', text_quote: 'quoted', prefix: 'pre', suffix: 'suf' });
+  for (const fields of [{ body: 'x', name: 'not a comment field' }, { body: 'x', text_quote: '  ' }, { body: 'x', prefix: 'p'.repeat(8193) }, { body: 'b'.repeat(65537) }, { body: ' ' }]) {
+    await assert.rejects(transformMcpWorkerJob({ ...f.job, tool: 'artifacts.comments.create', operation: 'seal_resource', payload: JSON.stringify(fields) }, f.keyring));
+  }
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:read', 'artifacts.versions', 'read'), true);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:read', 'artifacts.comments.list', 'read'), true);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:write', 'artifacts.comments.list', 'read'), false);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:read', 'artifacts.comments.create', 'seal_resource'), false);
+  assert.equal(mcpJobScopeAllowed('mcp:chains mcp:artifacts:write', 'artifacts.comments.create', 'seal_resource'), true);
+  assert.equal(mcpJobScopeAllowed(scope, 'artifacts.comments.resolve', 'seal_resource'), false);
+
+  const read = async (tool: string, records_kind: string, records: unknown[]) => {
+    const job = { ...f.job, tool, operation: 'read' as const, payload: JSON.stringify({ records_kind, records }) };
+    job.digest = await mcpJobDigest(job);
+    await verifyMcpWorkerJob(job, f.identity, f.chain, job.resource, f.now);
+    return job;
+  };
+  const owner = f.job.owner;
+  const summary = await encryptVaultText('tighten the intro', f.keyring);
+  const versions = await read('artifacts.versions', 'artifact_version', [{ owner_user_id: owner, artifact_id: 'art_a', version_no: 2, change_summary: summary, author_kind: 'user', content: 'never projected' }]);
+  const v = JSON.parse(await transformMcpWorkerJob(versions, f.keyring));
+  assert.equal(v.records_kind, 'artifact_version');
+  assert.equal(v.records[0].change_summary, 'tighten the intro');
+  assert.equal(v.records[0].version_no, 2);
+  assert.equal(v.records[0].content, undefined);
+  const comment = { owner_user_id: owner, comment_id: 'acmt_1', body: await encryptVaultText('please fix', f.keyring), mentions: [{ kind: 'instance', id: 'inst_a' }] };
+  const thread = { owner_user_id: owner, thread_id: 'ath_1', anchor_kind: 'text', anchor: { line_start: 3 }, text_quote: await encryptVaultText('the quote', f.keyring), comments: [comment] };
+  const threads = await read('artifacts.comments.list', 'artifact_thread', [thread]);
+  const out = JSON.parse(await transformMcpWorkerJob(threads, f.keyring));
+  assert.equal(out.records[0].text_quote, 'the quote');
+  assert.deepEqual(out.records[0].anchor, { line_start: 3 });
+  assert.equal(out.records[0].comments[0].body, 'please fix');
+  assert.deepEqual(out.records[0].comments[0].mentions, [{ kind: 'instance', id: 'inst_a' }]);
+  assert.ok(!JSON.stringify(out).includes('vault:v2:'));
+  for (const bad of [
+    { ...thread, comments: [{ ...comment, owner_user_id: 'someone_else' }] },
+    { ...thread, comments: [{ ...comment, mentions: ['inst_a'] }] },
+    { ...thread, anchor: 'not an object' },
+  ]) {
+    await assert.rejects(transformMcpWorkerJob({ ...threads, payload: JSON.stringify({ records_kind: 'artifact_thread', records: [bad] }) }, f.keyring));
+  }
+  // The records kind must match the tool.
+  await assert.rejects(transformMcpWorkerJob({ ...threads, payload: JSON.stringify({ records_kind: 'artifact', records: [thread] }) }, f.keyring));
 });
 
 // Hub-packed html-bundle (artifacts.create entry/files) relayed as content_base64.
