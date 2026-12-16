@@ -62,7 +62,13 @@ test('markdown links resolve to the side panel, an in-app route or a web page', 
   const { resolveMarkdownLink, externalLinkAuxContent } = await import('../src/ui/components/markdownLinks.ts');
   const origin = 'https://hub.test';
   assert.deepEqual(resolveMarkdownLink(`artifact://${CLIP}`, origin),
-    { kind: 'aux', content: { type: 'artifact', artifactId: CLIP }, fallbackHash: `#/library/artifacts/${CLIP}` });
+    { kind: 'aux', content: { type: 'artifact', artifactId: CLIP, versionNo: null }, fallbackHash: `#/library/artifacts/${CLIP}` });
+  // REQ-ART-V5: a pinned link opens exactly that version, in the panel and on the page.
+  assert.deepEqual(resolveMarkdownLink(`artifact://${CLIP}@v3`, origin),
+    { kind: 'aux', content: { type: 'artifact', artifactId: CLIP, versionNo: 3 }, fallbackHash: `#/library/artifacts/${CLIP}?v=3` });
+  assert.deepEqual(resolveMarkdownLink(`https://hub.test/#/library/artifacts/${CLIP}?v=2`, origin),
+    { kind: 'aux', content: { type: 'artifact', artifactId: CLIP, versionNo: 2 }, fallbackHash: `#/library/artifacts/${CLIP}?v=2` });
+  assert.equal(resolveMarkdownLink(`artifact://${CLIP}@v0`, origin), null, 'v0 is not a version');
   assert.deepEqual(resolveMarkdownLink(`https://hub.test/#/library/artifacts/${CLIP}`, origin)?.kind, 'aux');
   assert.deepEqual(resolveMarkdownLink('#/streams/0123456789abcdef0123456789abcdef', origin),
     { kind: 'aux', content: { type: 'browser', sessionId: '0123456789abcdef0123456789abcdef' }, title: 'Browser',
@@ -113,7 +119,7 @@ test('inside a conversation, links open in its side panel; modified clicks keep 
     let event: MouseEvent;
     await act(async () => { event = click(dom.window.document.querySelector(`[data-debug-id="artifact-link-${CLIP}"]`)!); });
     assert.equal(event!.defaultPrevented, true);
-    assert.deepEqual(opened.at(-1), [{ type: 'artifact', artifactId: CLIP }]);
+    assert.deepEqual(opened.at(-1), [{ type: 'artifact', artifactId: CLIP, versionNo: null }]);
     assert.equal(dom.window.location.hash, '#/conversations/c1', 'the artifact page does not replace the conversation');
 
     await act(async () => { event = click(byHref('https://docs.example.com/a')); });

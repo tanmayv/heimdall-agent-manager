@@ -26,6 +26,8 @@
  * open, a task to focus, ...) live on the content but never in the id.
  */
 
+import { parseArtifactVersion } from '../utils/artifactRef';
+
 export const NEW_TAB_ID = 'newTab__empty';
 
 export const AUX_TAB_KINDS = [
@@ -59,7 +61,12 @@ export type AuxContent =
   | { type: 'agentPty'; agentInstanceId: string }
   | { type: 'preview'; sessionId: string; port?: number; path?: string }
   | { type: 'subagentChat'; agentInstanceId: string }
-  | { type: 'artifact'; artifactId: string }
+  | {
+      type: 'artifact';
+      artifactId: string;
+      /** The version shown (`artifact://<id>@vN`); null/absent = latest. Not part of the id. */
+      versionNo?: number | null;
+    }
   | {
       type: 'ticket';
       chainId: string;
@@ -285,7 +292,9 @@ export function normalizeAuxContent(content: AuxContent): AuxContent {
     case 'subagentChat':
       return { ...content, agentInstanceId: clean(content.agentInstanceId) };
     case 'artifact':
-      return { ...content, artifactId: clean(content.artifactId) };
+      // Always explicit: reopening a bare (latest) link over a tab pinned to vN merges
+      // content, and an absent field would keep the old pin.
+      return { ...content, artifactId: clean(content.artifactId), versionNo: parseArtifactVersion(content.versionNo) };
     case 'ticket':
       return { ...content, chainId: clean(content.chainId), taskId: clean(content.taskId) };
     case 'browser':

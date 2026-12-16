@@ -1,4 +1,5 @@
-import { buildRouteHash, getRoutePathname } from './appLocation';
+import { buildRouteHash, getRoutePathname, getRouteSearch } from './appLocation';
+import { artifactPageRoute, artifactVersionFromSearch, type ArtifactRef } from './artifactRef';
 
 const ARTIFACT_PAGE_PREFIX = '/library/artifacts/';
 
@@ -9,6 +10,15 @@ export function artifactIdFromPath(path: string): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * The artifact page's artifact and pinned version (`/library/artifacts/:id?v=N`,
+ * REQ-ART-V5). No `v` (or an invalid one) is the latest version.
+ */
+export function artifactRefFromRoute(path: string, search: string): ArtifactRef | null {
+  const artifactId = artifactIdFromPath(path);
+  return artifactId ? { artifactId, versionNo: artifactVersionFromSearch(search) } : null;
 }
 
 /** A ticket attempt's plan, opened full page like an artifact. */
@@ -37,9 +47,29 @@ function updateArtifactLocation(method: 'pushState' | 'replaceState', href: stri
   window.dispatchEvent(new window.PopStateEvent('popstate', { state }));
 }
 
-export function openArtifactPage(artifactId: string): void {
-  if (!artifactId || artifactIdFromPath(getRoutePathname()) === artifactId) return;
-  updateArtifactLocation('pushState', buildRouteHash(ARTIFACT_PAGE_PREFIX + encodeURIComponent(artifactId), ''), { artifactPageBack: true });
+function isCurrentArtifactPage(ref: ArtifactRef): boolean {
+  const current = artifactRefFromRoute(getRoutePathname(), getRouteSearch());
+  return current?.artifactId === ref.artifactId && current.versionNo === ref.versionNo;
+}
+
+/** Opens the artifact page; `versionNo` pins it to that version (`?v=N`), null = latest. */
+export function openArtifactPage(artifactId: string, versionNo: number | null = null): void {
+  const ref = { artifactId, versionNo: versionNo ?? null };
+  if (!artifactId || isCurrentArtifactPage(ref)) return;
+  const { path, search } = artifactPageRoute(ref);
+  updateArtifactLocation('pushState', buildRouteHash(path, search), { artifactPageBack: true });
+}
+
+/**
+ * Switches the open artifact page to another version in place (the version switcher):
+ * replaces the history entry so Back still leaves the page, and keeps its back marker.
+ */
+export function replaceArtifactPageVersion(artifactId: string, versionNo: number | null): void {
+  const ref = { artifactId, versionNo };
+  if (!artifactId || isCurrentArtifactPage(ref)) return;
+  const { path, search } = artifactPageRoute(ref);
+  const state = window.history.state?.artifactPageBack === true ? { artifactPageBack: true } : null;
+  updateArtifactLocation('replaceState', buildRouteHash(path, search), state);
 }
 
 export function closeArtifactPage(): void {
@@ -56,8 +86,11 @@ export function handleArtifactPageLink(event: MouseEvent): void {
   const link = event.target instanceof window.Element ? event.target.closest<HTMLAnchorElement>('a[href]') : null;
   if (!link || (link.target && link.target !== '_self') || link.hasAttribute('download')) return;
   const href = link.getAttribute('href');
-  const id = href?.startsWith('#') ? artifactIdFromPath(href.slice(1)) : '';
-  if (!id) return;
+  if (!href?.startsWith('#')) return;
+  const route = href.slice(1);
+  const q = route.indexOf('?');
+  const ref = artifactRefFromRoute(q >= 0 ? route.slice(0, q) : route, q >= 0 ? route.slice(q) : '');
+  if (!ref) return;
   event.preventDefault();
-  openArtifactPage(id);
+  openArtifactPage(ref.artifactId, ref.versionNo);
 }
