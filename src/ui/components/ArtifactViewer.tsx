@@ -4,7 +4,12 @@ import {
   useArtifactContentState,
   useFetchArtifactMetaQuery,
   useFetchArtifactTextContentQuery,
+  useFetchArtifactVersionsQuery,
+  useRollbackArtifactMutation,
 } from '../api/endpoints/artifacts';
+import { ArtifactHistoricalBanner, ArtifactVersionBar, ArtifactVersionCompare } from './artifacts/ArtifactVersionControls';
+import { isComparablePreviewKind, restoreSummary, versionConflictOf } from '../utils/artifactVersions';
+import { artifactUri, parseArtifactVersion } from '../utils/artifactRef';
 import { copyTextToClipboard } from '../utils/artifactAnnotations';
 import MarkdownBody from './MarkdownBody';
 import { DocumentViewerHeader } from './DocumentViewerHeader';
@@ -23,7 +28,12 @@ type ArtifactViewerProps = {
   clientToken: string;
   onClose?: () => void;
   embedded?: boolean;
-  onOpenArtifact?: (artifactId: string) => void;
+  /** A link opened from the content; `versionNo` is set for `artifact://<id>@vN`. */
+  onOpenArtifact?: (artifactId: string, versionNo?: number | null) => void;
+  /** The version to show (`artifact://<id>@vN`, `?v=N`); null/absent follows the latest. */
+  versionNo?: number | null;
+  /** The user picked another version (null = latest), so the owner can keep it in the URL/tab. */
+  onVersionChange?: (versionNo: number | null) => void;
 };
 
 type ArtifactMeta = {
@@ -35,6 +45,8 @@ type ArtifactMeta = {
   ext: string;
   link: string;
   renderer?: string;
+  current_version?: number;
+  version_count?: number;
 };
 
 type PreviewKind = 'html-bundle' | 'markdown' | 'text' | 'json' | 'diff' | 'image' | 'audio' | 'video' | 'unsupported';
@@ -187,8 +199,8 @@ function ZoomableImage({ contentUrl, alt }: { contentUrl: string; alt: string })
 
 // UI-10: json/diff/text rendered with monospace. json is pretty-printed; diff
 // keeps +/- markers. Self-contained content fetch.
-function ArtifactCodePreview({ artifactId, kind, daemonUrl, clientToken }: { artifactId: string; kind: 'json' | 'diff' | 'text'; daemonUrl: string; clientToken: string }) {
-  const textQuery = useFetchArtifactTextContentQuery({ artifactId, versionNo: null, daemonUrl, clientToken }, { skip: !artifactId || !clientToken });
+function ArtifactCodePreview({ artifactId, versionNo, kind, daemonUrl, clientToken }: { artifactId: string; versionNo: number | null; kind: 'json' | 'diff' | 'text'; daemonUrl: string; clientToken: string }) {
+  const textQuery = useFetchArtifactTextContentQuery({ artifactId, versionNo, daemonUrl, clientToken }, { skip: !artifactId || !clientToken });
   const raw = textQuery.data?.text || '';
   const display = useMemo(() => {
     if (kind !== 'json') return raw;
@@ -215,10 +227,60 @@ function ArtifactCodePreview({ artifactId, kind, daemonUrl, clientToken }: { art
   );
 }
 
-export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onClose, embedded = false, onOpenArtifact }: ArtifactViewerProps) {
+export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onClose, embedded = false, onOpenArtifact, versionNo = null, onVersionChange }: ArtifactViewerProps) {
   const artifactRequestAuth = { daemonUrl, clientToken };
   const metaQuery = useFetchArtifactMetaQuery({ artifactId, ...artifactRequestAuth }, { skip: !artifactId || !clientToken });
   const meta = (metaQuery.currentData?.artifact || null) as ArtifactMeta | null;
+  const versionsQuery = useFetchArtifactVersionsQuery({ artifactId, ...artifactRequestAuth }, { skip: !artifactId || !clientToken });
+  const versions = versionsQuery.currentData?.versions || [];
+
+  // REQ-ART-U2: the pinned version (null follows the latest). Kept locally so the
+  // switcher answers at once, and synced from the owner (URL `?v=N` / aux tab).
+  const [selectedNo, setSelectedNo] = useState<number | null>(parseArtifactVersion(versionNo));
+  useEffect(() => { setSelectedNo(parseArtifactVersion(versionNo)); }, [versionNo, artifactId]);
+  const [comparing, setComparing] = useState(false);
+  const [restoreError, setRestoreError] = useState('');
+  const [rollbackArtifact, rollbackState] = useRollbackArtifactMutation();
+  useEffect(() => { setComparing(false); setRestoreError(''); }, [artifactId]);
+
+  // The head as the Hub reports it (current_version), else the newest listed version;
+  // null on a Hub that predates versioning, which keeps the old "head" requests.
+  const latestNo = parseArtifactVersion(meta?.current_version) ?? versions[0]?.versionNo ?? null;
+  // The exact version on screen. Requests name it so a pinned view never drifts and a
+  // "latest" view refetches when the head moves (meta refetch via WS invalidation).
+  const shownNo = selectedNo ?? latestNo;
+  const shownVersion = versions.find((v) => v.versionNo === shownNo) || null;
+  const historical = selectedNo != null && latestNo != null && selectedNo < latestNo;
+
+  function selectVersion(next: number | null) {
+    // Picking the head by number still pins it; "Latest" is the follow-the-head choice.
+    setSelectedNo(next);
+    setRestoreError('');
+    onVersionChange?.(next);
+  }
+
+  async function handleRestore() {
+    if (selectedNo == null || latestNo == null) return;
+    setRestoreError('');
+    try {
+      await rollbackArtifact({
+        artifactId,
+        targetVersion: selectedNo,
+        // T1 decision: user restores send the head they saw, so a concurrent write
+        // is refused (409) instead of silently superseded.
+        baseVersion: latestNo,
+        changeSummary: restoreSummary(selectedNo),
+        ...artifactRequestAuth,
+      }).unwrap();
+      setComparing(false);
+      selectVersion(null);
+    } catch (error) {
+      const conflict = versionConflictOf(error);
+      setRestoreError(conflict
+        ? `This artifact changed while you were viewing it${conflict.current ? ` (the latest is now v${conflict.current})` : ''}. Nothing was restored; check the latest version and try again.`
+        : `Couldn't restore v${selectedNo}: ${String((error as any)?.message || 'request failed')}`);
+    }
+  }
 
   const [copyLinkState, setCopyLinkState] = useState<CopyState>('idle');
   const copyFeedbackTimer = useRef<number | undefined>(undefined);
@@ -238,15 +300,17 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
   }, [embedded, onClose]);
 
   const previewKind = classifyPreview(meta);
-  const contentState = useArtifactContentState({ daemonUrl, clientToken, artifactId });
+  const contentState = useArtifactContentState({ daemonUrl, clientToken, artifactId, versionNo: shownNo });
+  const canCompare = isComparablePreviewKind(previewKind) && shownNo != null && shownNo > 1;
+  const showDiff = comparing && canCompare;
   const contentUrl = contentState.url;
-  const previewNeedsContent = previewKind === 'image' || previewKind === 'html-bundle' || previewKind === 'audio' || previewKind === 'video';
+  const previewNeedsContent = !showDiff && (previewKind === 'image' || previewKind === 'html-bundle' || previewKind === 'audio' || previewKind === 'video');
   const audioUrl = useAudioBlobUrl(previewKind === 'audio' && !contentState.locked ? contentState.blob : null, audioMimeForArtifact(meta));
   // The hook only types the blob for playback; it is not specific to audio.
   const videoUrl = useAudioBlobUrl(previewKind === 'video' && !contentState.locked ? contentState.blob : null, videoMimeForArtifact(meta));
   const textQuery = useFetchArtifactTextContentQuery(
-    { artifactId, versionNo: null, ...artifactRequestAuth },
-    { skip: !artifactId || !clientToken || previewKind !== 'markdown' },
+    { artifactId, versionNo: shownNo, ...artifactRequestAuth },
+    { skip: !artifactId || !clientToken || previewKind !== 'markdown' || showDiff },
   );
   const textContent = textQuery.currentData?.text || '';
   const loading = metaQuery.isFetching;
@@ -263,7 +327,8 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
 
   async function handleCopyLink() {
     try {
-      await copyTextToClipboard(meta?.link || `artifact://${artifactId}`);
+      // A pinned view copies a pinned link (artifact://<id>@vN); "latest" copies the bare one.
+      await copyTextToClipboard(selectedNo != null ? artifactUri({ artifactId, versionNo: selectedNo }) : (meta?.link || `artifact://${artifactId}`));
       setCopyLinkState('copied');
     } catch {
       setCopyLinkState('error');
@@ -305,11 +370,43 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
             />
           </DocumentViewerHeader>
         )}
+        {/* REQ-ART-U2: versions (full page and embedded). One version: nothing to switch. */}
+        {meta && (versions.length > 1 || selectedNo != null) ? (
+          <ArtifactVersionBar
+            versions={versions}
+            latestNo={latestNo}
+            selectedNo={selectedNo}
+            onSelect={selectVersion}
+            canCompare={canCompare}
+            comparing={showDiff}
+            onToggleCompare={() => setComparing((on) => !on)}
+            shownNo={shownNo}
+          />
+        ) : null}
+        {meta && historical && selectedNo != null && latestNo != null ? (
+          <ArtifactHistoricalBanner
+            shown={shownVersion}
+            shownNo={selectedNo}
+            latestNo={latestNo}
+            restoring={rollbackState.isLoading}
+            error={restoreError}
+            onJumpToLatest={() => selectVersion(null)}
+            onRestore={() => void handleRestore()}
+          />
+        ) : null}
         <div data-debug-id="artifact-viewer-content" className="min-h-0 flex-1 overflow-auto">
           {loading && <Spinner size="lg" label="Loading artifact" className="m-4" />}
           {!loading && error && <div className="rounded-xl border border-warning/30 bg-warning-soft px-4 py-3 text-sm text-warning">{error}</div>}
           {!loading && !error && meta && (
-            loadingContent ? (
+            showDiff && shownNo != null ? (
+              <ArtifactVersionCompare
+                artifactId={artifactId}
+                fromNo={shownNo - 1}
+                toNo={shownNo}
+                json={previewKind === 'json'}
+                {...artifactRequestAuth}
+              />
+            ) : loadingContent ? (
               <div data-debug-id="artifact-viewer-content-loading" className="grid min-h-[calc(var(--app-viewport-height)*0.4)] place-items-center">
                 <Spinner size="lg" label="Loading artifact content" />
               </div>
@@ -356,7 +453,7 @@ export default function ArtifactViewer({ artifactId, daemonUrl, clientToken, onC
                 />
               )
             ) : previewKind === 'json' || previewKind === 'diff' || previewKind === 'text' ? (
-              <ArtifactCodePreview artifactId={artifactId} kind={previewKind} {...artifactRequestAuth} />
+              <ArtifactCodePreview artifactId={artifactId} versionNo={shownNo} kind={previewKind} {...artifactRequestAuth} />
             ) : (
               <div data-debug-id="artifact-viewer-unsupported-preview" className="rounded-xl border border-subtle bg-surface-raised px-4 py-3 text-sm text-muted">
                 Preview is not available for this artifact type{meta.kind ? ` (${meta.kind}${meta.mime || meta.content_type || meta.contentType ? `, ${meta.mime || meta.content_type || meta.contentType}` : ''})` : ''}.
