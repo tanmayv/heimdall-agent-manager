@@ -30,6 +30,20 @@ Content_Save_Artifact_Proc :: proc(ctx: rawptr, a: domain.Artifact) -> (domain.A
 Content_Get_Artifact_Proc :: proc(ctx: rawptr, artifact_id: string) -> (domain.Artifact, bool, domain.Domain_Error)
 Content_List_Artifacts_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID, filter: domain.Artifact_List_Filter) -> ([]domain.Artifact, domain.Domain_Error)
 Content_Delete_Artifact_Proc :: proc(ctx: rawptr, artifact_id: string, owner_user_id: domain.User_ID) -> (bool, domain.Domain_Error)
+// Content_Save_Artifact_Version_Proc appends a new head version (an upload or a
+// rollback) atomically under the database lock: version_conflict (409, details
+// {"current_version":N}) when w.base_version is set and stale; the storage
+// check runs only when the write grows the owner's storage.artifacts total.
+// Returns the new head (without content) and the new version's metadata.
+Content_Save_Artifact_Version_Proc :: proc(ctx: rawptr, w: domain.Artifact_Version_Write, check: Storage_Check) -> (domain.Artifact, domain.Artifact_Version, domain.Domain_Error)
+// Content_List_Artifact_Versions_Proc lists version metadata (never payloads),
+// newest first, versions below before_version (0 = from the head), at most
+// limit+1 rows so the caller can tell has_more. Not_Found for a missing or
+// soft-deleted artifact or another owner's.
+Content_List_Artifact_Versions_Proc :: proc(ctx: rawptr, artifact_id: string, owner: domain.User_ID, before_version, limit: int) -> ([]domain.Artifact_Version, domain.Domain_Error)
+// Content_Get_Artifact_Version_Proc reads one version (0 = current). With
+// with_content it fills content with that version's exact stored bytes.
+Content_Get_Artifact_Version_Proc :: proc(ctx: rawptr, artifact_id: string, owner: domain.User_ID, version_no: int, with_content: bool) -> (domain.Artifact_Version, domain.Domain_Error)
 Content_Save_Template_Proc :: proc(ctx: rawptr, t: domain.Template) -> (domain.Template, bool, domain.Domain_Error)
 Content_Get_Template_Proc :: proc(ctx: rawptr, template_id: string) -> (domain.Template, bool, domain.Domain_Error)
 Content_List_Templates_Proc :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Template, domain.Domain_Error)
@@ -114,6 +128,11 @@ Content_Repository :: struct {
 	update_artifact_metadata: proc(ctx:rawptr,id:string,owner:domain.User_ID,name,description,updated_at:string)->(bool,domain.Domain_Error),
 	list_artifacts: Content_List_Artifacts_Proc,
 	delete_artifact: Content_Delete_Artifact_Proc,
+	// Artifact versions (REQ-ART-V1..V6, content_repo_versions.odin). nil in
+	// fakes: the content_*_artifact_version* wrappers then answer Not_Implemented.
+	save_artifact_version: Content_Save_Artifact_Version_Proc,
+	list_artifact_versions: Content_List_Artifact_Versions_Proc,
+	get_artifact_version: Content_Get_Artifact_Version_Proc,
 	save_template: Content_Save_Template_Proc,
 	get_template: Content_Get_Template_Proc,
 	list_templates: Content_List_Templates_Proc,
@@ -145,6 +164,18 @@ content_save_artifact :: proc(r: ^Content_Repository, a: domain.Artifact) -> (do
 content_get_artifact :: proc(r: ^Content_Repository, id: string) -> (domain.Artifact, bool, domain.Domain_Error) { if r == nil || r.get_artifact == nil do return {}, false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.get_artifact(r.ctx, id) }
 content_list_artifacts :: proc(r: ^Content_Repository, owner: domain.User_ID, filter: domain.Artifact_List_Filter) -> ([]domain.Artifact, domain.Domain_Error) { if r == nil || r.list_artifacts == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.list_artifacts(r.ctx, owner, filter) }
 content_delete_artifact :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID) -> (bool, domain.Domain_Error) { if r == nil || r.delete_artifact == nil do return false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.delete_artifact(r.ctx, id, owner) }
+content_save_artifact_version :: proc(r: ^Content_Repository, w: domain.Artifact_Version_Write, check: Storage_Check) -> (domain.Artifact, domain.Artifact_Version, domain.Domain_Error) {
+	if r == nil || r.save_artifact_version == nil do return {}, {}, domain.domain_error(.Not_Implemented, "artifact versions are not supported by this repository")
+	return r.save_artifact_version(r.ctx, w, check)
+}
+content_list_artifact_versions :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID, before_version, limit: int) -> ([]domain.Artifact_Version, domain.Domain_Error) {
+	if r == nil || r.list_artifact_versions == nil do return nil, domain.domain_error(.Not_Implemented, "artifact versions are not supported by this repository")
+	return r.list_artifact_versions(r.ctx, id, owner, before_version, limit)
+}
+content_get_artifact_version :: proc(r: ^Content_Repository, id: string, owner: domain.User_ID, version_no: int, with_content: bool) -> (domain.Artifact_Version, domain.Domain_Error) {
+	if r == nil || r.get_artifact_version == nil do return {}, domain.domain_error(.Not_Implemented, "artifact versions are not supported by this repository")
+	return r.get_artifact_version(r.ctx, id, owner, version_no, with_content)
+}
 content_save_template :: proc(r: ^Content_Repository, t: domain.Template) -> (domain.Template, bool, domain.Domain_Error) { if r == nil || r.save_template == nil do return {}, false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.save_template(r.ctx, t) }
 content_get_template :: proc(r: ^Content_Repository, id: string) -> (domain.Template, bool, domain.Domain_Error) { if r == nil || r.get_template == nil do return {}, false, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.get_template(r.ctx, id) }
 content_list_templates :: proc(r: ^Content_Repository, owner: domain.User_ID) -> ([]domain.Template, domain.Domain_Error) { if r == nil || r.list_templates == nil do return nil, domain.domain_error(.Internal_Error, "content repository is not configured"); return r.list_templates(r.ctx, owner) }

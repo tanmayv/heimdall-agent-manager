@@ -406,14 +406,31 @@ artifact_download_handler :: proc(ctx:rawptr, req:Request)->Response{
 }
 artifact_content_response :: proc(ctx:rawptr, req:Request, force_download:bool)->Response{
 	h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp;
-	a,got,err:=content_service.get_artifact(h.content,auth,path_part(req.path,4)); if !got do return respond_error(err,req.request_id);
+	id := path_part(req.path,4)
+	// ?version=N serves version N's exact bytes (REQ-ART-V3); without it the
+	// head (current_version) is served exactly as before.
+	version, version_err := artifact_version_number(query_value(req.query,"version"))
+	if version_err.code != .None do return respond_error(version_err,req.request_id)
+	a: domain.Artifact
+	cache := "private, max-age=60"
+	if version > 0 {
+		meta,_,found,meta_err := content_service.get_artifact_bounded(h.content,auth,id,0); if !found do return respond_error(meta_err,req.request_id)
+		v,v_err := content_service.get_artifact_version(h.content,auth,id,version,true); if v_err.code != .None do return respond_error(v_err,req.request_id)
+		a = meta
+		a.mime, a.content_type, a.content, a.current_version = v.mime, v.content_type, v.content, v.version_no
+		cache = "private, max-age=31536000, immutable" // a version never changes
+	} else {
+		got: bool; err: domain.Domain_Error
+		a,got,err = content_service.get_artifact(h.content,auth,id); if !got do return respond_error(err,req.request_id)
+	}
 	ctype := artifact_response_content_type(a)
 	disposition := "inline"
 	if force_download || artifact_query_download(req.query) do disposition = "attachment"
-	headers := make([dynamic]contracts.HTTP_Header, 0, 4)
+	headers := make([dynamic]contracts.HTTP_Header, 0, 5)
 	append(&headers, contracts.HTTP_Header{name = "Content-Disposition", value = artifact_content_disposition(disposition, a.name)})
-	append(&headers, contracts.HTTP_Header{name = "Cache-Control", value = "private, max-age=60"})
+	append(&headers, contracts.HTTP_Header{name = "Cache-Control", value = cache})
 	append(&headers, contracts.HTTP_Header{name = "X-Content-Type-Options", value = "nosniff"})
+	if a.current_version > 0 do append(&headers, contracts.HTTP_Header{name = "X-Artifact-Version", value = fmt.tprintf("%d", a.current_version)})
 	return Response{
 		status = 200,
 		content_type = ctype,
@@ -459,6 +476,233 @@ artifact_filename_star :: proc(name:string)->string{
 
 patch_artifact_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp; a,saved,err:=content_service.update_artifact(h.content,auth,path_part(req.path,4),json_string(req.body,"name"),json_string(req.body,"description")); if !saved do return respond_error(err,req.request_id); b:=strings.builder_make(); write_artifact_json(&b,a,false); return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req)) }
 delete_artifact_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth(h.auth,req); if !ok do return resp; deleted,err:=content_service.delete_artifact(h.content,auth,path_part(req.path,4)); if !deleted do return respond_error(err,req.request_id); return Response{status=204,content_type="application/json",body=""} }
+
+// ---- Artifact versions (REQ-ART-V1..V4) -------------------------------------
+//
+//   GET  /api/v1/artifacts/:id/versions?before=N&limit=M  version metadata, newest first
+//   POST /api/v1/artifacts/:id/versions                    new version (JSON or multipart)
+//   POST /api/v1/artifacts/:id/rollback                    {target_version, base_version?}
+//   GET  /api/v1/artifacts/:id/content?version=N           (and /download) exact bytes of N
+//
+// Payloads and change_summary are vault-sealed by the client; the Hub stores
+// them opaquely. Writes answer {"artifact":{...},"version":{...}} and publish
+// resource_changed("artifact") after the commit.
+
+ARTIFACT_RESOURCE :: "artifact"
+ARTIFACT_CHANGE_VERSION_CREATED :: "version_created"
+ARTIFACT_CHANGE_ROLLED_BACK :: "rolled_back"
+
+// publish_artifact_version_event tells the owner's open viewers (WS
+// resource_changed) that an artifact has a new head version. IDs and numbers
+// only: never content or the sealed change summary.
+publish_artifact_version_event :: proc(bus: ^events.User_Event_Bus, owner: string, a: domain.Artifact, v: domain.Artifact_Version, change: string) {
+	if bus == nil || owner == "" || a.artifact_id == "" do return
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "{\"artifact_id\":\""); write_handler_json_string(&b, a.artifact_id)
+	strings.write_string(&b, "\",\"current_version\":"); strings.write_int(&b, a.current_version)
+	strings.write_string(&b, ",\"version_no\":"); strings.write_int(&b, v.version_no)
+	strings.write_string(&b, ",\"rollback_of\":"); strings.write_int(&b, v.rollback_of)
+	strings.write_byte(&b, '}')
+	events.publish_resource_changed(bus, owner, ARTIFACT_RESOURCE, a.artifact_id, change, strings.to_string(b))
+}
+
+// write_artifact_version_json writes one version's metadata (and its payload
+// when with_content). link pins the version: artifact://<id>@v<N> (REQ-ART-V5).
+write_artifact_version_json :: proc(b: ^strings.Builder, v: domain.Artifact_Version, with_content: bool) {
+	strings.write_string(b, "{\"artifact_id\":\""); write_handler_json_string(b, v.artifact_id)
+	strings.write_string(b, "\",\"version_no\":"); strings.write_int(b, v.version_no)
+	strings.write_string(b, ",\"link\":\"artifact://"); write_handler_json_string(b, v.artifact_id); strings.write_string(b, "@v"); strings.write_int(b, v.version_no)
+	strings.write_string(b, "\",\"size_bytes\":"); strings.write_int(b, v.size_bytes)
+	for f in ([?][2]string{{"sha256", v.sha256}, {"mime", v.mime}, {"content_type", v.content_type}, {"ext", v.ext}, {"change_summary", v.change_summary}, {"author_kind", v.author_kind}, {"author_id", v.author_id}, {"author_instance_id", v.author_instance_id}, {"created_at", v.created_at}}) {
+		strings.write_string(b, ",\""); strings.write_string(b, f[0]); strings.write_string(b, "\":\""); write_handler_json_string(b, f[1]); strings.write_byte(b, '"')
+	}
+	strings.write_string(b, ",\"rollback_of\":"); strings.write_int(b, v.rollback_of)
+	if with_content { strings.write_string(b, ",\"content\":\""); write_handler_json_string(b, v.content); strings.write_byte(b, '"') }
+	strings.write_byte(b, '}')
+}
+
+write_artifact_version_result_json :: proc(b: ^strings.Builder, a: domain.Artifact, v: domain.Artifact_Version) {
+	strings.write_string(b, "{\"artifact\":"); write_artifact_json(b, a, false)
+	strings.write_string(b, ",\"version\":"); write_artifact_version_json(b, v, false)
+	strings.write_byte(b, '}')
+}
+
+// artifact_version_number parses a version query/body value: "" -> 0 (the
+// current version), otherwise a positive integer; "v3" is accepted too.
+artifact_version_number :: proc(raw: string) -> (int, domain.Domain_Error) {
+	s := strings.trim_space(raw)
+	if s == "" || s == "latest" || s == "current" do return 0, {}
+	if len(s) > 1 && (s[0] == 'v' || s[0] == 'V') do s = s[1:]
+	n, ok := strconv.parse_int(s, 10)
+	if !ok || n < 1 do return 0, domain.domain_error(.Validation_Failed, "version must be a positive version number")
+	return n, {}
+}
+
+// json_object_int reads an integer field (a JSON integer or a numeric string);
+// missing -> 0, present but invalid -> error.
+@(private = "file")
+json_object_int :: proc(obj: json.Object, key: string) -> (int, domain.Domain_Error) {
+	value, present := obj[key]
+	if !present do return 0, {}
+	#partial switch v in value {
+	case json.Integer: return int(v), {}
+	case json.Null: return 0, {}
+	case json.String: return artifact_version_number(string(v))
+	}
+	return 0, domain.domain_error(.Validation_Failed, fmt.tprintf("%s must be an integer", key))
+}
+
+@(private = "file")
+json_object_text :: proc(obj: json.Object, key: string) -> string {
+	if v, ok := obj[key].(json.String); ok do return string(v)
+	return ""
+}
+
+// artifact_version_input_json parses a version upload object once (bodies run
+// to ~20 MiB, so fields are not re-parsed per key). content_base64 (or the
+// agent-action alias inline_bytes) wins over content and must be valid base64.
+artifact_version_input_json :: proc(raw: string) -> (content_service.Artifact_Version_Input, domain.Domain_Error) {
+	parsed, perr := json.parse(raw, allocator = context.temp_allocator, parse_integers = true)
+	if perr != nil do return {}, domain.domain_error(.Validation_Failed, "request body must be a JSON object")
+	obj, is_object := parsed.(json.Object)
+	if !is_object do return {}, domain.domain_error(.Validation_Failed, "request body must be a JSON object")
+	input: content_service.Artifact_Version_Input
+	base, base_err := json_object_int(obj, "base_version")
+	if base_err.code != .None do return {}, base_err
+	input.base_version = base
+	input.content = json_object_text(obj, "content")
+	b64 := json_object_text(obj, "content_base64")
+	if b64 == "" do b64 = json_object_text(obj, "inline_bytes")
+	if b64 != "" {
+		dec, derr := internal_b64.decode(b64, allocator = context.temp_allocator)
+		if derr != nil do return {}, domain.domain_error(.Validation_Failed, "content_base64 is not valid base64")
+		input.content = string(dec)
+	}
+	input.mime = json_object_text(obj, "mime")
+	input.content_type = json_object_text(obj, "content_type")
+	input.ext = json_object_text(obj, "ext")
+	input.sha256 = json_object_text(obj, "sha256")
+	input.change_summary = json_object_text(obj, "change_summary")
+	return input, {}
+}
+
+// artifact_version_input_multipart reads a multipart upload: the file part is
+// the content (its Content-Type the mime), other parts are fields.
+artifact_version_input_multipart :: proc(body, ctype: string) -> (content_service.Artifact_Version_Input, domain.Domain_Error) {
+	parts, ok := multipart_parts(body, ctype)
+	if !ok do return {}, domain.domain_error(.Validation_Failed, "multipart body has no parts")
+	input: content_service.Artifact_Version_Input
+	has_file := false
+	for p in parts {
+		if p.filename != "" && (p.name == "file" || !has_file) {
+			input.content = p.body
+			has_file = true
+			if p.content_type != "" { input.content_type = p.content_type; input.mime = p.content_type }
+			continue
+		}
+		switch p.name {
+		case "base_version":
+			n, err := artifact_version_number(p.body)
+			if err.code != .None do return {}, err
+			input.base_version = n
+		case "change_summary": input.change_summary = p.body
+		case "mime": input.mime = p.body
+		case "content_type": input.content_type = p.body
+		case "ext": input.ext = p.body
+		case "sha256": input.sha256 = p.body
+		case "content": if !has_file do input.content = p.body
+		}
+	}
+	return input, {}
+}
+
+artifact_version_input_from_request :: proc(req: Request) -> (content_service.Artifact_Version_Input, domain.Domain_Error) {
+	ctype := header_value(req.headers, "Content-Type")
+	if strings.contains(ctype, "multipart/form-data") do return artifact_version_input_multipart(req.body, ctype)
+	return artifact_version_input_json(req.body)
+}
+
+list_artifact_versions_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Content_Handlers)(ctx)
+	auth, ok, resp := require_auth(h.auth, req); if !ok do return resp
+	before, before_err := artifact_version_number(query_value(req.query, "before"))
+	if before_err.code != .None do return respond_error(before_err, req.request_id)
+	limit := 50
+	if raw := query_value(req.query, "limit"); raw != "" {
+		n, parsed := strconv.parse_int(raw, 10)
+		if !parsed || n < 1 do return respond_error(domain.domain_error(.Validation_Failed, "limit must be a positive integer"), req.request_id)
+		limit = n
+	}
+	rows, err := content_service.list_artifact_versions(h.content, auth, path_part(req.path, 4), before, limit)
+	if err.code != .None do return respond_error(err, req.request_id)
+	return respond_artifact_versions_page(rows, limit, req)
+}
+
+// respond_artifact_versions_page writes a page of up to limit rows (the
+// repository returns limit+1 to signal has_more); next_cursor is the last
+// version_no, passed back as before=.
+respond_artifact_versions_page :: proc(rows: []domain.Artifact_Version, limit: int, req: Request) -> Response {
+	eff := clamp(limit, 1, 200)
+	page := min(len(rows), eff)
+	b := strings.builder_make()
+	strings.write_byte(&b, '[')
+	for i in 0 ..< page {
+		if i > 0 do strings.write_byte(&b, ',')
+		write_artifact_version_json(&b, rows[i], false)
+	}
+	strings.write_byte(&b, ']')
+	has_more := len(rows) > eff
+	next := ""
+	if has_more && page > 0 do next = fmt.tprintf("%d", rows[page - 1].version_no)
+	return respond_list(strings.to_string(b), contracts.API_Page{limit = eff, next_cursor = next, has_more = has_more}, req.request_id, auth_ctx_server_time(req))
+}
+
+create_artifact_version_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Content_Handlers)(ctx)
+	auth, ok, resp := require_auth(h.auth, req); if !ok do return resp
+	if size_err, too_large := artifact_request_too_large(req); too_large do return respond_error(size_err, req.request_id)
+	input, input_err := artifact_version_input_from_request(req)
+	if input_err.code != .None do return respond_error(input_err, req.request_id)
+	a, v, err := content_service.create_artifact_version(h.content, auth, path_part(req.path, 4), input, content_service.artifact_author_user(auth))
+	if err.code != .None do return respond_error(err, req.request_id)
+	publish_artifact_version_event(h.event_bus, string(a.owner_user_id), a, v, ARTIFACT_CHANGE_VERSION_CREATED)
+	b := strings.builder_make()
+	write_artifact_version_result_json(&b, a, v)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
+}
+
+// Artifact_Rollback_Body is {target_version (alias version), base_version?,
+// change_summary?}.
+Artifact_Rollback_Body :: struct { target_version, base_version: int, change_summary: string }
+
+artifact_rollback_body :: proc(raw: string) -> (Artifact_Rollback_Body, domain.Domain_Error) {
+	parsed, perr := json.parse(raw, allocator = context.temp_allocator, parse_integers = true)
+	if perr != nil do return {}, domain.domain_error(.Validation_Failed, "request body must be a JSON object")
+	obj, is_object := parsed.(json.Object)
+	if !is_object do return {}, domain.domain_error(.Validation_Failed, "request body must be a JSON object")
+	out: Artifact_Rollback_Body
+	err: domain.Domain_Error
+	if out.target_version, err = json_object_int(obj, "target_version"); err.code != .None do return {}, err
+	if out.target_version == 0 {
+		if out.target_version, err = json_object_int(obj, "version"); err.code != .None do return {}, err
+	}
+	if out.base_version, err = json_object_int(obj, "base_version"); err.code != .None do return {}, err
+	out.change_summary = json_object_text(obj, "change_summary")
+	return out, {}
+}
+
+rollback_artifact_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Content_Handlers)(ctx)
+	auth, ok, resp := require_auth(h.auth, req); if !ok do return resp
+	body, body_err := artifact_rollback_body(req.body)
+	if body_err.code != .None do return respond_error(body_err, req.request_id)
+	a, v, err := content_service.rollback_artifact(h.content, auth, path_part(req.path, 4), body.target_version, body.base_version, body.change_summary, content_service.artifact_author_user(auth))
+	if err.code != .None do return respond_error(err, req.request_id)
+	publish_artifact_version_event(h.event_bus, string(a.owner_user_id), a, v, ARTIFACT_CHANGE_ROLLED_BACK)
+	b := strings.builder_make()
+	write_artifact_version_result_json(&b, a, v)
+	return respond_success(strings.to_string(b), req.request_id, auth_ctx_server_time(req), 201)
+}
 
 list_templates_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth_any(h.auth,req); if !ok do return resp; rows,err:=content_service.list_templates(h.content,auth); if err.code!=.None do return respond_error(err,req.request_id); b:=strings.builder_make(); strings.write_byte(&b,'['); for r,i in rows{ if i>0 do strings.write_byte(&b,','); write_template_json(&b,r)}; strings.write_byte(&b,']'); return respond_list(strings.to_string(b),contracts.API_Page{limit=contracts.API_DEFAULT_PAGE_LIMIT,has_more=false},req.request_id,auth_ctx_server_time(req)) }
 create_template_handler :: proc(ctx:rawptr, req:Request)->Response{ h:=(^Content_Handlers)(ctx); auth,ok,resp:=require_auth_any(h.auth,req); if !ok do return resp; t,saved,err:=content_service.create_template(h.content,auth,template_input(req.body)); if !saved do return respond_error(err,req.request_id); b:=strings.builder_make(); write_template_json(&b,t); return respond_success(strings.to_string(b),req.request_id,auth_ctx_server_time(req),201) }
@@ -622,12 +866,35 @@ artifact_input_from_request :: proc(req:Request)->content_service.Artifact_Input
 	return artifact_input(req.body)
 }
 multipart_artifact_input :: proc(body,ctype:string)->(content_service.Artifact_Input,bool){
-	boundary := multipart_boundary(ctype)
-	if boundary == "" do return {},false
-	marker := strings.concatenate({"--",boundary}); defer delete(marker)
-	marker_crlf := strings.concatenate({"\r\n",marker}); defer delete(marker_crlf)
-	marker_lf := strings.concatenate({"\n",marker}); defer delete(marker_lf)
+	parts, ok := multipart_parts(body, ctype)
+	if !ok do return {}, false
 	input: content_service.Artifact_Input
+	for p in parts {
+		if p.filename != "" && (p.name == "file" || input.content == "") {
+			input.content = p.body
+			input.filename = p.filename
+			if input.name == "" do input.name = p.filename
+			if p.content_type != "" { input.content_type = p.content_type; input.mime = p.content_type }
+		} else if p.name != "" {
+			multipart_set_artifact_field(&input, p.name, p.body)
+		}
+	}
+	return input, true
+}
+
+// Multipart_Part is one form-data part; body, name and filename slice the
+// request body (no copy).
+Multipart_Part :: struct { name, filename, content_type, body: string }
+
+// multipart_parts splits a multipart/form-data body into its named parts, in
+// order; ok is false when the boundary is missing or no part has a name.
+multipart_parts :: proc(body,ctype:string)->(parts: []Multipart_Part, ok: bool){
+	boundary := multipart_boundary(ctype)
+	if boundary == "" do return nil,false
+	marker := strings.concatenate({"--",boundary}, context.temp_allocator)
+	marker_crlf := strings.concatenate({"\r\n",marker}, context.temp_allocator)
+	marker_lf := strings.concatenate({"\n",marker}, context.temp_allocator)
+	out := make([dynamic]Multipart_Part, context.temp_allocator)
 	pos := 0
 	seen := false
 	for {
@@ -649,20 +916,13 @@ multipart_artifact_input :: proc(body,ctype:string)->(content_service.Artifact_I
 		part_body := body[content_start:content_end]
 		part_name := multipart_disposition_param(head,"name")
 		filename := multipart_disposition_param(head,"filename")
-		part_ctype := multipart_header_value(head,"Content-Type")
-		if filename != "" && (part_name == "file" || input.content == "") {
-			input.content = part_body
-			input.filename = filename
-			if input.name == "" do input.name = filename
-			if part_ctype != "" { input.content_type = part_ctype; input.mime = part_ctype }
-			seen = true
-		} else if part_name != "" {
-			multipart_set_artifact_field(&input,part_name,part_body)
+		if filename != "" || part_name != "" {
+			append(&out, Multipart_Part{name = part_name, filename = filename, content_type = multipart_header_value(head,"Content-Type"), body = part_body})
 			seen = true
 		}
 		pos = content_end
 	}
-	return input,seen
+	return out[:],seen
 }
 multipart_boundary :: proc(ctype:string)->string{
 	idx := strings.index(ctype,"boundary=")
@@ -831,7 +1091,9 @@ write_message_artifact_refs_json :: proc(b:^strings.Builder, refs:[]content_serv
 	}
 	strings.write_byte(b, ']')
 }
-write_artifact_json :: proc(b:^strings.Builder,a:domain.Artifact,with_content:bool){ strings.write_string(b,"{\"artifact_id\":\""); write_handler_json_string(b,a.artifact_id); strings.write_string(b,"\",\"kind\":\""); write_handler_json_string(b,a.kind); strings.write_string(b,"\",\"name\":\""); write_handler_json_string(b,a.name); strings.write_string(b,"\",\"description\":\""); write_handler_json_string(b,a.description); strings.write_string(b,"\",\"content_type\":\""); write_handler_json_string(b,a.content_type); strings.write_string(b,"\",\"mime\":\""); write_handler_json_string(b,a.mime); strings.write_string(b,"\",\"ext\":\""); write_handler_json_string(b,a.ext); strings.write_string(b,"\",\"sha256\":\""); write_handler_json_string(b,a.sha256); strings.write_string(b,"\",\"origin_kind\":\""); write_handler_json_string(b,a.origin_kind); strings.write_string(b,"\",\"origin_ref\":\""); write_handler_json_string(b,a.origin_ref); strings.write_string(b,"\",\"agent_id\":\""); write_handler_json_string(b,a.agent_id); strings.write_string(b,"\",\"agent_instance_id\":\""); write_handler_json_string(b,a.agent_instance_id); strings.write_string(b,"\",\"chain_id\":\""); write_handler_json_string(b,a.chain_id); strings.write_string(b,"\",\"task_id\":\""); write_handler_json_string(b,a.task_id); strings.write_string(b,"\",\"project_id\":\""); write_handler_json_string(b,string(a.project_id)); strings.write_string(b,"\",\"link\":\"artifact://"); write_handler_json_string(b,a.artifact_id); strings.write_string(b,"\",\"size_bytes\":"); strings.write_string(b,fmt.tprintf("%d",a.size_bytes)); if with_content {strings.write_string(b,",\"content\":\""); write_handler_json_string(b,a.content); strings.write_byte(b,'"')}; strings.write_string(b,",\"deleted_at\":\""); write_handler_json_string(b,a.deleted_at); strings.write_string(b,"\",\"created_at\":\""); write_handler_json_string(b,a.created_at); strings.write_string(b,"\",\"updated_at\":\""); write_handler_json_string(b,a.updated_at); strings.write_string(b,"\"}") }
+// write_artifact_json: current_version/version_count are additive (REQ-ART-V1);
+// version_no > 0 marks a response describing that specific version.
+write_artifact_json :: proc(b:^strings.Builder,a:domain.Artifact,with_content:bool,version_no:=0){ strings.write_string(b,"{\"artifact_id\":\""); write_handler_json_string(b,a.artifact_id); strings.write_string(b,"\",\"kind\":\""); write_handler_json_string(b,a.kind); strings.write_string(b,"\",\"name\":\""); write_handler_json_string(b,a.name); strings.write_string(b,"\",\"description\":\""); write_handler_json_string(b,a.description); strings.write_string(b,"\",\"content_type\":\""); write_handler_json_string(b,a.content_type); strings.write_string(b,"\",\"mime\":\""); write_handler_json_string(b,a.mime); strings.write_string(b,"\",\"ext\":\""); write_handler_json_string(b,a.ext); strings.write_string(b,"\",\"sha256\":\""); write_handler_json_string(b,a.sha256); strings.write_string(b,"\",\"origin_kind\":\""); write_handler_json_string(b,a.origin_kind); strings.write_string(b,"\",\"origin_ref\":\""); write_handler_json_string(b,a.origin_ref); strings.write_string(b,"\",\"agent_id\":\""); write_handler_json_string(b,a.agent_id); strings.write_string(b,"\",\"agent_instance_id\":\""); write_handler_json_string(b,a.agent_instance_id); strings.write_string(b,"\",\"chain_id\":\""); write_handler_json_string(b,a.chain_id); strings.write_string(b,"\",\"task_id\":\""); write_handler_json_string(b,a.task_id); strings.write_string(b,"\",\"project_id\":\""); write_handler_json_string(b,string(a.project_id)); strings.write_string(b,"\",\"link\":\"artifact://"); write_handler_json_string(b,a.artifact_id); strings.write_string(b,"\",\"size_bytes\":"); strings.write_string(b,fmt.tprintf("%d",a.size_bytes)); if with_content {strings.write_string(b,",\"content\":\""); write_handler_json_string(b,a.content); strings.write_byte(b,'"')}; if a.current_version > 0 {strings.write_string(b,",\"current_version\":"); strings.write_int(b,a.current_version); strings.write_string(b,",\"version_count\":"); strings.write_int(b,max(a.version_count,a.current_version))}; if version_no > 0 {strings.write_string(b,",\"version_no\":"); strings.write_int(b,version_no)}; strings.write_string(b,",\"deleted_at\":\""); write_handler_json_string(b,a.deleted_at); strings.write_string(b,"\",\"created_at\":\""); write_handler_json_string(b,a.created_at); strings.write_string(b,"\",\"updated_at\":\""); write_handler_json_string(b,a.updated_at); strings.write_string(b,"\"}") }
 write_template_json :: proc(b:^strings.Builder,t:domain.Template){ strings.write_string(b,"{\"template_id\":\""); write_handler_json_string(b,t.template_id); strings.write_string(b,"\",\"is_system\":"); strings.write_string(b,"true" if t.is_system else "false"); strings.write_string(b,",\"name\":\""); write_handler_json_string(b,t.name); strings.write_string(b,"\",\"description\":\""); write_handler_json_string(b,t.description); strings.write_string(b,"\",\"persona\":\""); write_handler_json_string(b,t.persona); strings.write_string(b,"\",\"instructions\":\""); write_handler_json_string(b,t.instructions); strings.write_string(b,fmt.tprintf("\",\"memory_budget_bytes\":%d}",t.memory_budget_bytes)) }
 
 // chat_instance_runtime_active reports whether the conversation's bound agent

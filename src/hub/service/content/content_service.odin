@@ -496,7 +496,7 @@ artifact_storage_fits :: proc(s: ^Content_Service, owner: string, size: int) -> 
 	if s == nil || s.storage_check.fits == nil do return true
 	return s.storage_check.fits(s.storage_check.ctx, owner, size)
 }
-create_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,input:Artifact_Input)->(domain.Artifact,bool,domain.Domain_Error){ owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err; if size_err:=validate_artifact_content_size(input.content); size_err.code!=.None do return {},false,size_err; if ok_ctx,ctx_err:=artifact_context_owned(s,owner,input); !ok_ctx do return {},false,ctx_err; name:=input.name; if name=="" do name=input.filename; if name=="" do name="artifact"; kind:=input.kind; if kind=="" do kind="file"; mime,content_type:=artifact_mime_pair(input.mime,input.content_type); now:=platform.clock_now(s.clock); a:=domain.Artifact{artifact_id=platform.generate_id(s.ids,"art_"),owner_user_id=owner,kind=kind,name=name,description=input.description,content_type=content_type,size_bytes=len(input.content),content=input.content,mime=mime,ext=input.ext,sha256=input.sha256,origin_kind=input.origin_kind,origin_ref=input.origin_ref,agent_id=input.agent_id,agent_instance_id=input.agent_instance_id,chain_id=input.chain_id,task_id=input.task_id,project_id=input.project_id,created_at=now,updated_at=now}; return iface.content_save_artifact_counted(s.content,a,s.storage_check) }
+create_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,input:Artifact_Input)->(domain.Artifact,bool,domain.Domain_Error){ owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err; if size_err:=validate_artifact_content_size(input.content); size_err.code!=.None do return {},false,size_err; if ok_ctx,ctx_err:=artifact_context_owned(s,owner,input); !ok_ctx do return {},false,ctx_err; name:=input.name; if name=="" do name=input.filename; if name=="" do name="artifact"; kind:=input.kind; if kind=="" do kind="file"; mime,content_type:=artifact_mime_pair(input.mime,input.content_type); now:=platform.clock_now(s.clock); a:=domain.Artifact{artifact_id=platform.generate_id(s.ids,"art_"),owner_user_id=owner,kind=kind,name=name,description=input.description,content_type=content_type,size_bytes=len(input.content),content=input.content,mime=mime,ext=input.ext,sha256=input.sha256,origin_kind=input.origin_kind,origin_ref=input.origin_ref,agent_id=input.agent_id,agent_instance_id=input.agent_instance_id,chain_id=input.chain_id,task_id=input.task_id,project_id=input.project_id,created_at=now,updated_at=now,current_version=1,version_count=1}; return iface.content_save_artifact_counted(s.content,a,s.storage_check) }
 list_artifacts :: proc(s: ^Content_Service, auth: contracts.Auth_Context, filter: domain.Artifact_List_Filter) -> ([]domain.Artifact, domain.Domain_Error) {
 	owner, ok, err := ownership.owner_from_auth(auth)
 	if !ok do return nil, err
@@ -528,6 +528,86 @@ list_artifacts :: proc(s: ^Content_Service, auth: contracts.Auth_Context, filter
 get_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Artifact,bool,domain.Domain_Error){ a,ok,err:=iface.content_get_artifact(s.content,id); if !ok do return {},false,err; if ok2,e:=ownership.require_owner(auth,a.owner_user_id); !ok2 do return {},false,e; return a,true,{} }
 update_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id,name,description:string)->(domain.Artifact,bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return {},false,err; if name!="" do a.name=name; if description!="" do a.description=description; a.updated_at=platform.clock_now(s.clock); return iface.content_save_artifact(s.content,a) }
 delete_artifact :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(bool,domain.Domain_Error){ a,ok,err:=get_artifact(s,auth,id); if !ok do return false,err; return iface.content_delete_artifact(s.content,a.artifact_id,a.owner_user_id) }
+
+// ---- Artifact versions (REQ-ART-V1..V4, V6) --------------------------------
+//
+// A version's payload and change_summary arrive vault-sealed from the client
+// (the Hub stays blind); version numbers, sizes and digests are plaintext. All
+// writes go through one repository call that commits the head, the version row,
+// the history blob and the storage total atomically under the database lock.
+
+// ARTIFACT_CHANGE_SUMMARY_MAX_BYTES bounds a change summary's plaintext; a
+// sealed summary is checked against the armored size of that plaintext.
+ARTIFACT_CHANGE_SUMMARY_MAX_BYTES :: 16 * 1024
+// ARTIFACT_VERSION_FIELD_MAX_BYTES bounds the plaintext type/digest fields.
+ARTIFACT_VERSION_FIELD_MAX_BYTES :: 256
+
+// Artifact_Author is who wrote a version: the authenticated agent instance, or
+// the owner for a user (REST) write. Never caller-supplied.
+Artifact_Author :: struct { kind, id, instance_id: string }
+
+artifact_author_user :: proc(auth: contracts.Auth_Context) -> Artifact_Author { return {kind = "user", id = auth.user_id} }
+artifact_author_agent :: proc(agent_id, instance_id: string) -> Artifact_Author { return {kind = "agent", id = agent_id, instance_id = instance_id} }
+
+// Artifact_Version_Input is a new version upload. base_version is required.
+Artifact_Version_Input :: struct {
+	base_version: int,
+	content, mime, content_type, ext, sha256, change_summary: string,
+}
+
+@(private = "file")
+validate_artifact_version_fields :: proc(change_summary: string, fields: ..string) -> domain.Domain_Error {
+	if len(change_summary) > domain.text_cap_limit_bytes(change_summary, ARTIFACT_CHANGE_SUMMARY_MAX_BYTES) do return domain.domain_error(.Validation_Failed, fmt.tprintf("change_summary is too large: %d bytes", len(change_summary)))
+	for f in fields do if len(f) > ARTIFACT_VERSION_FIELD_MAX_BYTES do return domain.domain_error(.Validation_Failed, "artifact type or digest field is too long")
+	return {}
+}
+
+// create_artifact_version uploads version current+1 (REQ-ART-V2): 409
+// version_conflict with {"current_version":N} when base_version is stale.
+create_artifact_version :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string, input: Artifact_Version_Input, author: Artifact_Author) -> (domain.Artifact, domain.Artifact_Version, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth); if !ok do return {}, {}, err
+	if strings.trim_space(id) == "" do return {}, {}, domain.domain_error(.Validation_Failed, "artifact_id is required")
+	if input.base_version < 1 do return {}, {}, domain.domain_error(.Validation_Failed, "base_version is required (the version this update is based on)")
+	if size_err := validate_artifact_content_size(input.content); size_err.code != .None do return {}, {}, size_err
+	if field_err := validate_artifact_version_fields(input.change_summary, input.mime, input.content_type, input.ext, input.sha256); field_err.code != .None do return {}, {}, field_err
+	mime, content_type := artifact_mime_pair(input.mime, input.content_type)
+	w := domain.Artifact_Version_Write{artifact_id = id, owner_user_id = owner, base_version = input.base_version,
+		content = input.content, sha256 = input.sha256, mime = mime, content_type = content_type, ext = input.ext,
+		change_summary = input.change_summary, author_kind = author.kind, author_id = author.id,
+		author_instance_id = author.instance_id, created_at = platform.clock_now(s.clock)}
+	return iface.content_save_artifact_version(s.content, w, s.storage_check)
+}
+
+// rollback_artifact makes version target_version's payload the new head
+// v(N+1) (REQ-ART-V4); history is never deleted. base_version is optional (0
+// skips the concurrency check).
+rollback_artifact :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string, target_version, base_version: int, change_summary: string, author: Artifact_Author) -> (domain.Artifact, domain.Artifact_Version, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth); if !ok do return {}, {}, err
+	if strings.trim_space(id) == "" do return {}, {}, domain.domain_error(.Validation_Failed, "artifact_id is required")
+	if target_version < 1 do return {}, {}, domain.domain_error(.Validation_Failed, "target_version is required")
+	if base_version < 0 do return {}, {}, domain.domain_error(.Validation_Failed, "base_version must be a version number")
+	if field_err := validate_artifact_version_fields(change_summary); field_err.code != .None do return {}, {}, field_err
+	w := domain.Artifact_Version_Write{artifact_id = id, owner_user_id = owner, base_version = base_version,
+		rollback_of = target_version, change_summary = change_summary, author_kind = author.kind, author_id = author.id,
+		author_instance_id = author.instance_id, created_at = platform.clock_now(s.clock)}
+	return iface.content_save_artifact_version(s.content, w, s.storage_check)
+}
+
+// list_artifact_versions: metadata only, newest first, before_version cursor
+// (0 = from the head). Returns up to limit+1 rows; the caller pages.
+list_artifact_versions :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string, before_version, limit: int) -> ([]domain.Artifact_Version, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth); if !ok do return nil, err
+	if before_version < 0 do return nil, domain.domain_error(.Validation_Failed, "before must be a version number")
+	return iface.content_list_artifact_versions(s.content, id, owner, before_version, limit)
+}
+
+// get_artifact_version reads version_no (0 = current_version) with its exact
+// stored bytes when with_content (REQ-ART-V3).
+get_artifact_version :: proc(s: ^Content_Service, auth: contracts.Auth_Context, id: string, version_no: int, with_content: bool) -> (domain.Artifact_Version, domain.Domain_Error) {
+	owner, ok, err := ownership.owner_from_auth(auth); if !ok do return {}, err
+	if version_no < 0 do return {}, domain.domain_error(.Validation_Failed, "version must be a positive version number")
+	return iface.content_get_artifact_version(s.content, id, owner, version_no, with_content)
+}
 
 create_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,input:Template_Input)->(domain.Template,bool,domain.Domain_Error){ owner,ok,err:=ownership.owner_from_auth(auth); if !ok do return {},false,err; if input.name=="" do return {},false,domain.domain_error(.Validation_Failed,"template name is required"); if !contracts.bootstrap_memory_budget_valid(input.memory_budget_bytes) do return {},false,domain.domain_error(.Validation_Failed,"memory_budget_bytes must be 0 or at least 21"); now:=platform.clock_now(s.clock); t:=domain.Template{memory_budget_bytes=input.memory_budget_bytes,template_id=platform.generate_id(s.ids,"tmpl_"),owner_user_id=owner,name=input.name,description=input.description,persona=input.persona,instructions=input.instructions,created_at=now,updated_at=now}; return iface.content_save_template(s.content,t) }
 get_template :: proc(s:^Content_Service, auth:contracts.Auth_Context,id:string)->(domain.Template,bool,domain.Domain_Error){
