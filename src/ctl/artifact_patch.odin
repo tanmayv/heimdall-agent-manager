@@ -126,6 +126,24 @@ artifact_patch_ops_from_span :: proc(src: string, list: ^Jspan, nested: bool) ->
 	return out[:], ""
 }
 
+// text_match_count counts every offset where needle occurs, OVERLAPPING ones
+// included ("aa" occurs twice in "aaa"), and returns the first offset.
+// strings.count skips overlaps, which would let an ambiguous replace_text
+// through as a single match.
+text_match_count :: proc(text, needle: string) -> (n: int, first: int) {
+	first = -1
+	if needle == "" do return 0, -1
+	from := 0
+	for from <= len(text) - len(needle) {
+		at := strings.index(text[from:], needle)
+		if at < 0 do break
+		if first < 0 do first = from + at
+		n += 1
+		from += at + 1 // one-byte stride: overlapping matches count
+	}
+	return n, first
+}
+
 // artifact_patch_apply_text applies text-level ops to one document (a whole
 // artifact or one bundle member) of the given format.
 artifact_patch_apply_text :: proc(format: Artifact_Format, content: string, ops: []Artifact_Patch_Op) -> (string, string) {
@@ -134,10 +152,9 @@ artifact_patch_apply_text :: proc(format: Artifact_Format, content: string, ops:
 		switch o.op {
 		case "replace_text":
 			if o.old == "" do return "", fmt.tprintf("op %d replace_text: \"old\" must not be empty", i)
-			n := strings.count(text, o.old)
+			n, at := text_match_count(text, o.old)
 			if n == 0 do return "", fmt.tprintf("op %d replace_text: text not found (0 matches); nothing was changed", i)
 			if n > 1 do return "", fmt.tprintf("op %d replace_text: text matches %d times; include more surrounding context so it matches exactly once (nothing was changed)", i, n)
-			at := strings.index(text, o.old)
 			text = strings.concatenate({text[:at], o.new_text, text[at + len(o.old):]}, context.temp_allocator)
 		case "replace_lines":
 			next, err := text_splice_lines(text, o.start, o.end, o.text)

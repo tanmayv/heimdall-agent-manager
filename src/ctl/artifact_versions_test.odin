@@ -132,6 +132,19 @@ test_artifact_patch_ambiguous_match_uploads_nothing :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_artifact_patch_overlapping_match_uploads_nothing :: proc(t: ^testing.T) {
+	// "\n\n" occurs at offsets 1 and 2 of "x\n\n\ny": ambiguous, so only the
+	// read happens and no agent.artifact.update is ever sent.
+	fb := fake_bridge_start(t, []string{show_response(t, "x\n\n\ny", "text", "text/plain", 2, 2)})
+	if fb == nil do return
+	defer fake_bridge_stop(fb)
+	r := artifact_patch_run(fb.endpoint, "tok", []string{"patch", "art_1"}, key_args("--base-version", "2", "--summary", "s", "--replace", "\n\n", "--with", "\n"))
+	testing.expect_value(t, r.code, 1)
+	testing.expect(t, strings.contains(r.out, "nothing was uploaded") && strings.contains(r.out, "matches 2 times"), r.out)
+	testing.expect_value(t, fb.served, 1)
+}
+
+@(test)
 test_artifact_patch_bundle_round_trip :: proc(t: ^testing.T) {
 	zip := bundle_fixture_for_versions()
 	fb := fake_bridge_start(t, []string{show_response(t, zip, "html-bundle", "application/zip", 1, 1), version_written_response(2, 0)})
@@ -229,6 +242,21 @@ test_artifact_read_and_outline_pinned_version :: proc(t: ^testing.T) {
 	o := artifact_outline_run(fb.endpoint, "tok", []string{"outline", "art_1"}, key_args("--version", "2"))
 	testing.expect_value(t, o.code, 0)
 	testing.expect(t, strings.has_prefix(o.out, "art_1@v2 (current v4) markdown") && strings.contains(o.out, "L3-4 ## B") && !strings.contains(o.out, "two"), o.out)
+}
+
+@(test)
+test_hub_show_version_picks_exact_version :: proc(t: ^testing.T) {
+	page := `{"data":[{"artifact_id":"art_1","version_no":3,"size_bytes":9}],"meta":{"has_more":true}}`
+	out, err := ctl_hub_pick_version(page, "art_1", 3)
+	testing.expect_value(t, err, "")
+	testing.expect(t, strings.has_prefix(out, "{") && strings.contains(out, `"version_no":3`) && !strings.contains(out, "has_more"), out)
+	// v7 does not exist: the page holds the newest version below it (v3); never show that.
+	out, err = ctl_hub_pick_version(page, "art_1", 7)
+	testing.expect(t, out == "" && strings.contains(err, `"code":"not_found"`) && strings.contains(err, "no version 7"), err)
+	_, err = ctl_hub_pick_version(`{"data":[],"meta":{}}`, "art_1", 1)
+	testing.expect(t, strings.contains(err, "not_found"), err)
+	_, err = ctl_hub_pick_version(`{"error":{"code":"not_found","message":"artifact not found"}}`, "art_x", 1)
+	testing.expect(t, strings.contains(err, "artifact not found"), "a Hub error body passes through")
 }
 
 @(test)

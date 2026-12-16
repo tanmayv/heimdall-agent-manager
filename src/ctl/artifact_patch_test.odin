@@ -52,6 +52,14 @@ test_artifact_replace_text_exactly_one_match :: proc(t: ^testing.T) {
 	out, err = artifact_patch_apply_text(.Text, src, one_op({op = "replace_text", old = "beta", new_text = "x"}))
 	testing.expect(t, strings.contains(err, "matches 2 times"), err)
 	testing.expect_value(t, out, "")
+	// Overlapping occurrences are ambiguous too: "aa" sits at offsets 0 and 1 of
+	// "aaa" (strings.count would report 1 and let the edit through).
+	for c in ([][2]string{{"aaa", "aa"}, {"x\n\n\ny", "\n\n"}, {"a === b", "=="}}) {
+		out, err = artifact_patch_apply_text(.Text, c[0], one_op({op = "replace_text", old = c[1], new_text = "Z"}))
+		testing.expectf(t, strings.contains(err, "matches 2 times") && out == "", "%q in %q must be ambiguous, got %q", c[1], c[0], err)
+	}
+	n, first := text_match_count("abababa", "aba")
+	testing.expect(t, n == 3 && first == 0, "overlapping matches are all counted")
 	_, err = artifact_patch_apply_text(.Text, src, one_op({op = "replace_text", old = "", new_text = "x"}))
 	testing.expect(t, err != "", "empty old is rejected")
 
