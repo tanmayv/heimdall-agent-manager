@@ -10,6 +10,7 @@ import actions "odin_test:hub/service/actions"
 import bots "odin_test:hub/service/bots"
 import "core:strconv"
 import "core:net"
+import "core:os"
 import vault "odin_test:lib/vault"
 import auth_service "odin_test:hub/service/auth"
 import budgets_service "odin_test:hub/service/budgets"
@@ -111,6 +112,11 @@ Hub_Config :: struct {
 	// Hosts of apps, https://*-app.<domain>; "" gives apps no addresses. main fills app_hosts from it.
 	app_origin: string,
 	app_hosts: domain.App_Hosts,
+	// --static-ui-dir / HEIMDALL_STATIC_UI_DIR: the built Web UI (dist/) served on
+	// the Hub host for unmatched GET/HEAD requests (transport/http/static_ui.odin).
+	// "" (the default) serves none. main resolves it to an absolute path with
+	// validate_static_ui_dir and refuses to start on a bad directory.
+	static_ui_dir: string,
 	device_auth_expires_in: int,
 	device_auth_interval: int,
 	device_auth_rate_limit: int,
@@ -247,6 +253,7 @@ CORE_SETTINGS := [?]Core_Setting {
 	{"--preview-origin", "HEIMDALL_PREVIEW_ORIGIN"},
 	{"--preview-legacy-path", "HEIMDALL_PREVIEW_LEGACY_PATH"},
 	{"--app-origin", "HEIMDALL_APP_ORIGIN"},
+	{"--static-ui-dir", "HEIMDALL_STATIC_UI_DIR"},
 }
 
 FORWARDED_FOR_FLAG :: "--forwarded-for-trusted-cidr"
@@ -308,6 +315,10 @@ apply_core_setting :: proc(config: ^Hub_Config, flag, value, source: string) -> 
 		config.preview_origin = strings.clone(value)
 	case "--app-origin":
 		config.app_origin = strings.clone(value)
+	case "--static-ui-dir":
+		// Checked once on the final value by validate_static_ui_dir, so a flag
+		// can still replace a bad HEIMDALL_STATIC_UI_DIR.
+		config.static_ui_dir = strings.clone(value)
 	case "--preview-legacy-path":
 		parsed, ok := parse_bool_setting(value)
 		if !ok do return false, strings.concatenate({source, " must be true or false"}, context.temp_allocator)
@@ -326,6 +337,30 @@ apply_core_setting :: proc(config: ^Hub_Config, flag, value, source: string) -> 
 validate_bind_host :: proc(host: string, source := "--host") -> (bool, string) {
 	if _, ok := net.parse_ip4_address(host); ok do return true, ""
 	return false, strings.concatenate({source, " must be an IPv4 address literal such as 127.0.0.1 or 0.0.0.0, got \"", host, "\""}, context.temp_allocator)
+}
+
+STATIC_UI_DIR_SOURCE :: "--static-ui-dir / HEIMDALL_STATIC_UI_DIR"
+
+// validate_static_ui_dir resolves the static UI directory to an absolute, clean
+// path and checks that it is a directory holding a readable regular index.html
+// (not a symlink: the server refuses symlinks below the root). "" stays ""
+// (off). The resolved path is allocated with allocator.
+validate_static_ui_dir :: proc(dir: string, allocator := context.allocator) -> (resolved: string, ok: bool, message: string) {
+	if dir == "" do return "", true, ""
+	absolute, abs_err := os.get_absolute_path(dir, context.temp_allocator)
+	if abs_err != nil do return "", false, strings.concatenate({STATIC_UI_DIR_SOURCE, ": cannot resolve \"", dir, "\" (missing or unreadable directory?)"}, context.temp_allocator)
+	cleaned, clean_err := os.clean_path(absolute, context.temp_allocator)
+	if clean_err != nil do return "", false, strings.concatenate({STATIC_UI_DIR_SOURCE, ": cannot resolve \"", dir, "\""}, context.temp_allocator)
+	if !os.is_directory(cleaned) do return "", false, strings.concatenate({STATIC_UI_DIR_SOURCE, ": \"", cleaned, "\" is not a directory"}, context.temp_allocator)
+	index := strings.concatenate({strings.trim_right(cleaned, "/"), "/index.html"}, context.temp_allocator)
+	info, stat_err := os.lstat(index, context.temp_allocator)
+	if stat_err != nil || info.type != .Regular {
+		return "", false, strings.concatenate({STATIC_UI_DIR_SOURCE, ": \"", cleaned, "\" has no regular index.html (point it at the built Web UI, dist/)"}, context.temp_allocator)
+	}
+	file, open_err := os.open(index)
+	if open_err != nil do return "", false, strings.concatenate({STATIC_UI_DIR_SOURCE, ": \"", index, "\" is not readable"}, context.temp_allocator)
+	os.close(file)
+	return strings.clone(cleaned, allocator), true, ""
 }
 
 @(private = "file")

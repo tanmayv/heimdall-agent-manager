@@ -89,6 +89,13 @@ main :: proc() {
 			os.exit(2)
 		}
 	}
+	static_ui_dir, static_ui_ok, static_ui_error := app.validate_static_ui_dir(config.static_ui_dir)
+	if !static_ui_ok {
+		fmt.eprintln("ham-hub:", static_ui_error)
+		os.exit(2)
+	}
+	config.static_ui_dir = static_ui_dir
+	if static_ui_dir != "" do fmt.eprintln("ham-hub: serving the Web UI from", static_ui_dir, "on the Hub host (unmatched GET/HEAD outside /api)")
 	ok, message := app.run(config)
 	if !ok {
 		// Non-zero so systemd (and scripts) see a failed boot, e.g. an
@@ -272,8 +279,8 @@ parse_arg_list :: proc(config: ^app.Hub_Config, args: []string, strict: bool) ->
 			config.whatsapp_api_base = strings.clone(args[i + 1]); i += 1
 		} else if app.is_core_flag(arg) {
 			// --listen, --host, --port, --db, --migrations-dir, --ui-origin,
-			// --preview-origin, --preview-legacy-path, --app-origin and
-			// --forwarded-for-trusted-cidr (comma-separated).
+			// --preview-origin, --preview-legacy-path, --app-origin,
+			// --static-ui-dir and --forwarded-for-trusted-cidr (comma-separated).
 			if i + 1 >= len(args) do return false, fmt.tprintf("ham-hub: %s requires a value", arg)
 			if ok, message := app.apply_core_setting(config, arg, args[i + 1], arg); !ok do return false, strings.concatenate({"ham-hub: ", message}, context.temp_allocator)
 			i += 1

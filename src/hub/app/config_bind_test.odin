@@ -1,5 +1,6 @@
 package app
 
+import "core:os"
 import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
@@ -257,6 +258,7 @@ test_core_env :: proc(name: string) -> string {
 	case "HEIMDALL_PREVIEW_ORIGIN": return "https://preview.example.com"
 	case "HEIMDALL_PREVIEW_LEGACY_PATH": return "TRUE"
 	case "HEIMDALL_APP_ORIGIN": return "https://*-app.example.com"
+	case "HEIMDALL_STATIC_UI_DIR": return "/srv/env-ui"
 	case "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS": return "172.16.0.0/12,10.0.0.0/8"
 	}
 	return ""
@@ -301,13 +303,14 @@ test_core_settings_env_then_flag_precedence :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.preview_origin, "https://preview.example.com")
 	testing.expect(t, config.preview_legacy_path)
 	testing.expect_value(t, config.app_origin, "https://*-app.example.com")
+	testing.expect_value(t, config.static_ui_dir, "/srv/env-ui")
 	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 2 && len(config.app_forwarded_for_trusted_cidrs) == 2)
 
 	Flag :: struct {flag, value: string}
 	for f in ([]Flag{
 		{"--host", "0.0.0.0"}, {"--port", "8081"}, {"--db", "/flag/hub.db"}, {"--migrations-dir", "/flag/migrations"},
 		{"--ui-origin", "https://flag.example.com"}, {"--preview-origin", "https://flag-preview.example.com"},
-		{"--preview-legacy-path", "false"}, {"--app-origin", "https://*.apps.example.com"},
+		{"--preview-legacy-path", "false"}, {"--app-origin", "https://*.apps.example.com"}, {"--static-ui-dir", "/flag/ui"},
 		{"--forwarded-for-trusted-cidr", "192.168.1.0/24"},
 	}) {
 		testing.expect(t, is_core_flag(f.flag))
@@ -322,6 +325,7 @@ test_core_settings_env_then_flag_precedence :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.preview_origin, "https://flag-preview.example.com")
 	testing.expect(t, !config.preview_legacy_path)
 	testing.expect_value(t, config.app_origin, "https://*.apps.example.com")
+	testing.expect_value(t, config.static_ui_dir, "/flag/ui")
 	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 1 && config.forwarded_for_trusted_cidrs[0] == "192.168.1.0/24")
 	testing.expect(t, len(config.app_forwarded_for_trusted_cidrs) == 1 && config.app_forwarded_for_trusted_cidrs[0] == "192.168.1.0/24")
 	ok, _ = apply_core_setting(&config, "--listen", "127.0.0.1:18081", "--listen")
@@ -334,6 +338,7 @@ test_core_settings_env_then_flag_precedence :: proc(t: ^testing.T) {
 	testing.expect_value(t, other.bind_host, "0.0.0.0")
 	testing.expect_value(t, other.port, 8081)
 	testing.expect_value(t, other.database_path, "./hub.db")
+	testing.expect_value(t, other.static_ui_dir, "") // off unless set
 	testing.expect(t, len(other.app_forwarded_for_trusted_cidrs) == 1 && other.app_forwarded_for_trusted_cidrs[0] == "10.0.0.0/8")
 
 	conflict := default_config()
@@ -343,6 +348,36 @@ test_core_settings_env_then_flag_precedence :: proc(t: ^testing.T) {
 	ok, message = apply_core_env(&bad, test_bad_host_env)
 	testing.expect(t, !ok && strings.contains(message, "HEIMDALL_HOST") && strings.contains(message, "IPv4"))
 	testing.expect_value(t, bad.bind_host, "127.0.0.1")
+}
+
+@(test)
+test_validate_static_ui_dir :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	parent := strings.concatenate({os.get_env_alloc("HOME", context.temp_allocator), "/.cache/heimdall-tests"})
+	_ = os.make_directory_all(parent)
+	base, err := os.make_directory_temp(parent, "static-ui-config-*", context.temp_allocator)
+	if err != nil do testing.fail_now(t, "could not create the fixture directory")
+	defer os.remove_all(base)
+	dist := strings.concatenate({base, "/dist"})
+	empty := strings.concatenate({base, "/empty"})
+	linked := strings.concatenate({base, "/linked"})
+	testing.expect(t, os.make_directory(dist) == nil && os.make_directory(empty) == nil && os.make_directory(linked) == nil)
+	testing.expect(t, os.write_entire_file(strings.concatenate({dist, "/index.html"}), "<!doctype html>") == nil)
+	testing.expect(t, os.symlink(strings.concatenate({dist, "/index.html"}), strings.concatenate({linked, "/index.html"})) == nil)
+	testing.expect(t, os.make_directory(strings.concatenate({empty, "/index.html"})) == nil) // a directory, not a file
+
+	// Off by default: "" stays "" with no filesystem check.
+	resolved, ok, message := validate_static_ui_dir("")
+	testing.expect(t, ok && resolved == "" && message == "")
+	// Valid: absolute and clean, trailing slash and ".." resolved.
+	resolved, ok, message = validate_static_ui_dir(strings.concatenate({empty, "/../dist/"}))
+	testing.expectf(t, ok && resolved == dist, "%s %v %s", resolved, ok, message)
+	for bad in ([]string{strings.concatenate({base, "/missing"}), strings.concatenate({dist, "/index.html"}), empty, linked}) {
+		resolved, ok, message = validate_static_ui_dir(bad)
+		testing.expectf(t, !ok && resolved == "" && strings.contains(message, "HEIMDALL_STATIC_UI_DIR"), "%s accepted (%s)", bad, message)
+	}
+	_, _, message = validate_static_ui_dir(empty)
+	testing.expect(t, strings.contains(message, "index.html"), message)
 }
 
 @(test)

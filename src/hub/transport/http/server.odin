@@ -30,6 +30,10 @@ Server_Config :: struct {
 	preview_handler: Upgrade_Handler_Proc,
 	app_hosts: domain.App_Hosts,
 	app_gateway: ^App_Gateway,
+	// Absolute, startup-validated directory of the built Web UI (dist/), served
+	// on the Hub host only as the last resort for unmatched GET/HEAD requests
+	// (static_ui.odin). "" (the default) disables it: no behaviour change.
+	static_ui_dir: string,
 }
 
 Server_State :: struct {
@@ -178,6 +182,16 @@ handle_client :: proc(client: net.TCP_Socket, source: net.Endpoint, router: ^Rou
 	dbt.scope_begin(.Http)
 	started := time.tick_now()
 	resp, route := router_dispatch_metered(router, req_obj)
+	// Opt-in static Web UI: only a request that reached the Hub host (App hosts,
+	// app Origins and the preview origin returned above), passed CSRF, was no
+	// upgrade/raw route and matched NO router route (so never an /api/v1 handler,
+	// its auth, or MCP discovery). static_ui_applies also keeps every /api path
+	// and method other than GET/HEAD on the router's 404.
+	if route == ROUTE_UNMATCHED && resp.status == 404 && static_ui_applies(config.static_ui_dir, method, path) {
+		if static_resp, served := static_ui_response(config.static_ui_dir, method, path); served {
+			resp, route = static_resp, ROUTE_STATIC_UI
+		}
+	}
 	elapsed := time.tick_since(started)
 	http_metrics_observe(route, method, resp.status, elapsed)
 	http_request_db_observe(route, method, resp.status, elapsed, req_obj.request_id)
@@ -300,7 +314,7 @@ write_http_response :: proc(client: net.TCP_Socket, resp: Response) {
 		strings.write_string(&b, "\r\n")
 	}
 	strings.write_string(&b, "\r\n")
-	strings.write_string(&b, body)
+	if !resp.omit_body do strings.write_string(&b, body)
 	raw := strings.to_string(b)
 	defer if resp.sensitive && raw!="" do crypto.zero_explicit(raw_data(raw),len(raw))
 	if resp.write_timeout_ms>0 {_,_=ws.send_socket_bytes(client,transmute([]byte)raw,time.Duration(resp.write_timeout_ms)*time.Millisecond)} else {_,_=net.send_tcp(client,transmute([]byte)raw)}

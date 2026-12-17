@@ -172,6 +172,10 @@ router_dispatch_matched_safe :: proc(router: ^Router, req: Request) -> (Response
 	// anonymous surface and is a security-significant change, not a routing
 	// convenience. The two upgrade dispatchers above keep their own
 	// unconditional /api/v1 gate regardless.
+	//
+	// The optional static Web UI (--static-ui-dir, static_ui.odin) is NOT an
+	// exception to this gate: it is not a route, runs in handle_client only
+	// after this returns ROUTE_UNMATCHED, and serves files only, never a handler.
 	if !strings.has_prefix(req.path, contracts.API_V1_BASE_PATH) && !(req.method == "GET" && mcp_discovery_path(req.path)) {
 		budget.scope_set_class(.Unset, ROUTE_UNMATCHED)
 		return respond_error(domain.domain_error(.Not_Found, "route not found"), req.request_id), ROUTE_UNMATCHED
