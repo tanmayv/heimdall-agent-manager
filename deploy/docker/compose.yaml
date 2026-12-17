@@ -1,0 +1,133 @@
+# Heimdall Hub homelab stack: Hub (+ Web UI) and its private NATS JetStream
+# broker, plus an optional Caddy reverse proxy for TLS, previews and apps.
+#
+#   cd deploy/docker
+#   cp .env.example .env        # then edit .env: it is the only file you change
+#   docker compose up -d --build                  # Hub + NATS (bring your own proxy)
+#   docker compose --profile caddy up -d --build  # ... plus the bundled Caddy
+#
+# See README.md in this directory for the reverse-proxy, preview and app
+# subdomain recipes, and SELF_HOSTING.md for every Hub setting.
+
+name: heimdall
+
+services:
+  nats:
+    image: ${HEIMDALL_NATS_IMAGE:-nats:2.14-alpine}
+    command: ["--config", "/etc/nats/server.conf"]
+    restart: unless-stopped
+    environment:
+      # Read by nats/server.conf ($HEIMDALL_NATS_PASSWORD).
+      HEIMDALL_NATS_PASSWORD: ${HEIMDALL_NATS_PASSWORD:?set HEIMDALL_NATS_PASSWORD in .env (openssl rand -hex 32)}
+    volumes:
+      - ./nats/server.conf:/etc/nats/server.conf:ro
+      - nats-data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  hub:
+    image: ${HEIMDALL_HUB_IMAGE:-heimdall-hub:local}
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        HAM_APP_VERSION: ${HAM_APP_VERSION:-}
+    restart: unless-stopped
+    # Forward SIGTERM so `docker compose stop` ends the Hub promptly.
+    init: true
+    stop_grace_period: 30s
+    depends_on:
+      nats:
+        condition: service_healthy
+    # Every Hub setting comes from .env; the entries below only derive values
+    # from the stack's own settings (each can still be overridden in .env).
+    env_file:
+      - .env
+    environment:
+      HEIMDALL_NATS_URL: ${HEIMDALL_NATS_URL:-nats://heimdall:${HEIMDALL_NATS_PASSWORD}@nats:4222}
+      # Caddy and the host's published port both reach the Hub from this
+      # subnet, so it is the reverse proxy the Hub trusts for X-Forwarded-For.
+      HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS: ${HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS:-${HEIMDALL_DOCKER_SUBNET:-172.30.81.0/24}}
+    ports:
+      # Loopback only by default: a reverse proxy on the host (Tailscale Serve,
+      # nginx, Traefik, NPM, cloudflared) connects here. Use 0.0.0.0:8081 only
+      # behind a firewall; browser sign-in needs HTTPS in front anyway.
+      - "${HEIMDALL_PUBLISH:-127.0.0.1:8081}:8081"
+      # Private Prometheus endpoint; active only when HEIMDALL_METRICS_ADDR=0.0.0.0:9464.
+      - "${HEIMDALL_METRICS_PUBLISH:-127.0.0.1:9464}:9464"
+    volumes:
+      - hub-data:/data
+      # Mounted secrets and CA bundles (HAM_TLS_CA_FILE, *_FILE settings).
+      # Files must be readable by UID 10001.
+      - ./secrets:/run/heimdall:ro
+    networks:
+      - backend
+      - frontend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    profiles: ["caddy"]
+    image: ${CADDY_IMAGE:-heimdall-caddy:local}
+    # Stock Caddy plus the DNS provider modules named in CADDY_DNS_MODULES
+    # (needed only by caddy/Caddyfile.dns01.example). Built once, then cached.
+    build:
+      context: ./caddy
+      dockerfile_inline: |
+        FROM caddy:2-builder-alpine AS build
+        ARG CADDY_DNS_MODULES=
+        RUN set -- ; for m in $$CADDY_DNS_MODULES; do set -- "$$@" --with "$$m"; done; xcaddy build "$$@"
+        FROM caddy:2-alpine
+        COPY --from=build /usr/bin/caddy /usr/bin/caddy
+      args:
+        CADDY_DNS_MODULES: ${CADDY_DNS_MODULES:-}
+    restart: unless-stopped
+    depends_on:
+      - hub
+    # Only what the Caddyfiles read; the Hub's secrets never reach this container.
+    # Each site is the Hub's own origin setting, so Caddy and the Hub cannot
+    # disagree. An unset preview/app origin becomes a never-matching .invalid
+    # host (plain HTTP, no certificate requested). CADDY_APP_SITE in .env
+    # replaces the app wildcard with explicit hosts (README.md, strategy C).
+    environment:
+      CADDY_HUB_SITE: ${HEIMDALL_UI_ORIGIN:?set HEIMDALL_UI_ORIGIN in .env}
+      CADDY_PREVIEW_SITE: ${HEIMDALL_PREVIEW_ORIGIN:-http://preview.invalid}
+      CADDY_APP_SITE: ${CADDY_APP_SITE:-${HEIMDALL_APP_ORIGIN:-http://*.apps.invalid}}
+      CADDY_DNS_PROVIDER: ${CADDY_DNS_PROVIDER:-}
+      CADDY_DNS_API_TOKEN: ${CADDY_DNS_API_TOKEN:-}
+    ports:
+      - "${CADDY_HTTP_PUBLISH:-80}:80"
+      - "${CADDY_HTTPS_PUBLISH:-443}:443"
+      - "${CADDY_HTTPS_PUBLISH:-443}:443/udp"
+      # Second HTTPS port for a single-hostname preview origin (https://host:8443).
+      - "${CADDY_ALT_HTTPS_PUBLISH:-127.0.0.1:8443}:8443"
+    volumes:
+      - ${HEIMDALL_CADDYFILE:-./caddy/Caddyfile.internal.example}:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - frontend
+
+networks:
+  # Hub <-> NATS only; the broker has no route out and no published port.
+  backend:
+    internal: true
+  # Hub <-> reverse proxy and the outside world (OIDC, GitHub, webhooks).
+  frontend:
+    ipam:
+      config:
+        - subnet: ${HEIMDALL_DOCKER_SUBNET:-172.30.81.0/24}
+
+volumes:
+  hub-data:
+  nats-data:
+  caddy-data:
+  caddy-config:

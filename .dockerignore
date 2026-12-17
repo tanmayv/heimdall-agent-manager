@@ -1,0 +1,81 @@
+# Build context for the Hub image (Dockerfile). Keep it lean, but never exclude
+# an input of the build:
+#   native-libs  ci/pins.json, nix/libcurl-pin.json, nix/nats-windows-pin.json,
+#                nix/patches/, src/lib/nats/adapter.c, scripts/unix/build-native-libs.sh
+#   hub-builder  scripts/ci/install-odin.sh, scripts/unix/build-binaries.sh,
+#                tools/gen_static_skills/, src/, and what src/ #loads outside
+#                itself: tests/fixtures/ and extensions/ (odin build resolves
+#                #load in *_test.odin files too)
+#   ui-builder   package.json, package-lock.json, index.html, vite.config.js,
+#                postcss.config.js, tailwind.config.js, tsconfig*.json, public/,
+#                assets/ (brand logos, voice models), scripts/lib/dev-auto-pair.mjs,
+#                src/vite-env.d.ts, src/ui/
+
+# VCS, editor and agent state
+.git
+.github
+.vscode
+.idea
+.heimdall
+.ninjy
+.agents
+.cache
+**/.DS_Store
+
+# Dependencies and build outputs (rebuilt inside the image)
+**/node_modules
+dist
+dist-*
+electron-dist
+desktop-dist
+release-assets
+native-libs
+bin
+build-out
+result
+result-*
+.nix-build-links
+*.tsbuildinfo
+**/__pycache__
+**/*.pyc
+
+# Root-level Odin test binaries (see .gitignore)
+/hub
+/bridge
+/ctl
+/wrapper
+/taskchain
+/sqlite
+/content
+/http
+/ws
+*-llvm-*
+
+# Runtime state and local secrets: never send them to a builder
+hub.db
+hub.db-*
+**/*.db
+**/*.db-shm
+**/*.db-wal
+.env
+.env.*
+**/*.pem
+**/*.key
+**/*.creds
+deploy/docker/.env
+deploy/docker/nats/auth.conf
+deploy/docker/secrets
+
+# Not used by the image build (except tests/fixtures, see above)
+landing-page
+tests
+!tests/fixtures
+docs
+screenshots
+ham-browser-fixture-*
+.run-logs
+.ui-preview-*
+.dev-preview-*
+deploy
+Dockerfile
+.dockerignore
