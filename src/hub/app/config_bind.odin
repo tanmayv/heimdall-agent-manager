@@ -199,12 +199,146 @@ vapid_is_configured :: proc(config: Hub_Config) -> bool {
 	return config.vapid_public_key != "" && config.vapid_private_key != ""
 }
 
-// set_forwarded_for_trusted_cidr applies --forwarded-for-trusted-cidr.
-set_forwarded_for_trusted_cidr :: proc(config: ^Hub_Config, cidr: string) {
-	cidrs := make([]string, 1)
-	cidrs[0] = strings.clone(cidr)
-	config.forwarded_for_trusted_cidrs = cidrs
-	config.app_forwarded_for_trusted_cidrs = cidrs
+// set_forwarded_for_trusted_cidrs applies --forwarded-for-trusted-cidr /
+// HEIMDALL_FORWARDED_FOR_TRUSTED_CIDR(S): a comma-separated list (whitespace
+// trimmed, empty entries skipped) that REPLACES the loopback default. Once set,
+// the Hub and app hosts trust the same list (one shared slice, owned by config);
+// until then app hosts trust no proxy. A list with no entry fails.
+set_forwarded_for_trusted_cidrs :: proc(config: ^Hub_Config, raw: string, source := "--forwarded-for-trusted-cidr") -> (bool, string) {
+	parts := strings.split(raw, ",", context.temp_allocator)
+	cidrs := make([dynamic]string, 0, len(parts))
+	for part in parts {
+		entry := strings.trim_space(part)
+		if entry != "" do append(&cidrs, strings.clone(entry))
+	}
+	if len(cidrs) == 0 {
+		delete(cidrs)
+		return false, strings.concatenate({source, " needs at least one CIDR (comma-separated, e.g. 172.16.0.0/12,10.0.0.0/8)"}, context.temp_allocator)
+	}
+	// app_forwarded_for_trusted_cidrs is non-nil only after an explicit set, and
+	// then shares its owned slice with forwarded_for_trusted_cidrs. Otherwise the
+	// Hub list is the default slice, whose single entry is a string literal.
+	if config.app_forwarded_for_trusted_cidrs != nil {
+		for cidr in config.app_forwarded_for_trusted_cidrs do delete(cidr)
+		delete(config.app_forwarded_for_trusted_cidrs)
+	} else {
+		delete(config.forwarded_for_trusted_cidrs)
+	}
+	config.forwarded_for_trusted_cidrs = cidrs[:]
+	config.app_forwarded_for_trusted_cidrs = cidrs[:]
+	return true, ""
+}
+
+// Core_Setting pairs a core server flag with its environment variable. Each
+// resolves built-in default -> environment (apply_core_env) -> flag (main's
+// argument loop), and both sources go through apply_core_setting. Order
+// matters: HEIMDALL_LISTEN comes first so HEIMDALL_HOST / HEIMDALL_PORT refine it.
+Core_Setting :: struct {
+	flag, env: string,
+}
+
+CORE_SETTINGS := [?]Core_Setting {
+	{"--listen", "HEIMDALL_LISTEN"},
+	{"--host", "HEIMDALL_HOST"},
+	{"--port", "HEIMDALL_PORT"},
+	{"--db", "HEIMDALL_DB"},
+	{"--migrations-dir", "HEIMDALL_MIGRATIONS_DIR"},
+	{"--ui-origin", "HEIMDALL_UI_ORIGIN"},
+	{"--preview-origin", "HEIMDALL_PREVIEW_ORIGIN"},
+	{"--preview-legacy-path", "HEIMDALL_PREVIEW_LEGACY_PATH"},
+	{"--app-origin", "HEIMDALL_APP_ORIGIN"},
+}
+
+FORWARDED_FOR_FLAG :: "--forwarded-for-trusted-cidr"
+FORWARDED_FOR_ENV :: "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDR"
+FORWARDED_FOR_ENV_LIST :: "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS"
+
+// is_core_flag reports whether arg is a value-taking flag apply_core_setting handles.
+is_core_flag :: proc(arg: string) -> bool {
+	if arg == FORWARDED_FOR_FLAG do return true
+	for setting in CORE_SETTINGS do if setting.flag == arg do return true
+	return false
+}
+
+// apply_core_env applies the HEIMDALL_* variables of the core settings. lookup
+// returns "" for an unset variable (an empty value counts as unset). Setting
+// both forwarded-for variables to different values is refused as ambiguous.
+apply_core_env :: proc(config: ^Hub_Config, lookup: proc(name: string) -> string) -> (bool, string) {
+	for setting in CORE_SETTINGS {
+		value := lookup(setting.env)
+		if value == "" do continue
+		if ok, message := apply_core_setting(config, setting.flag, value, setting.env); !ok do return false, message
+	}
+	single, list := lookup(FORWARDED_FOR_ENV), lookup(FORWARDED_FOR_ENV_LIST)
+	if single != "" && list != "" && single != list {
+		return false, "set only one of " + FORWARDED_FOR_ENV + " and " + FORWARDED_FOR_ENV_LIST
+	}
+	if list != "" do return set_forwarded_for_trusted_cidrs(config, list, FORWARDED_FOR_ENV_LIST)
+	if single != "" do return set_forwarded_for_trusted_cidrs(config, single, FORWARDED_FOR_ENV)
+	return true, ""
+}
+
+// apply_core_setting validates and stores one core setting. flag names the
+// setting; source (the flag or variable actually used) names it in errors.
+// Stored strings are cloned, so value may be temporary.
+apply_core_setting :: proc(config: ^Hub_Config, flag, value, source: string) -> (bool, string) {
+	switch flag {
+	case "--listen":
+		colon := strings.last_index_byte(value, ':')
+		if colon < 0 do return false, strings.concatenate({source, " must be <ipv4>:<port> (e.g. 0.0.0.0:8081)"}, context.temp_allocator)
+		port, port_ok, port_message := parse_listen_port(value[colon + 1:], source)
+		if !port_ok do return false, port_message
+		if ok, message := validate_bind_host(value[:colon], strings.concatenate({source, " host"}, context.temp_allocator)); !ok do return false, message
+		config.bind_host = strings.clone(value[:colon])
+		config.port = port
+	case "--host":
+		if ok, message := validate_bind_host(value, source); !ok do return false, message
+		config.bind_host = strings.clone(value)
+	case "--port":
+		port, ok, message := parse_listen_port(value, source)
+		if !ok do return false, message
+		config.port = port
+	case "--db":
+		config.database_path = strings.clone(value)
+	case "--migrations-dir":
+		config.migrations_dir = strings.clone(value)
+	case "--ui-origin":
+		config.ui_origin = strings.clone(value)
+	case "--preview-origin":
+		config.preview_origin = strings.clone(value)
+	case "--app-origin":
+		config.app_origin = strings.clone(value)
+	case "--preview-legacy-path":
+		parsed, ok := parse_bool_setting(value)
+		if !ok do return false, strings.concatenate({source, " must be true or false"}, context.temp_allocator)
+		config.preview_legacy_path = parsed
+	case FORWARDED_FOR_FLAG:
+		return set_forwarded_for_trusted_cidrs(config, value, source)
+	case:
+		return false, strings.concatenate({"not a core setting: ", flag}, context.temp_allocator)
+	}
+	return true, ""
+}
+
+// validate_bind_host accepts only an IPv4 address literal: the listener binds
+// IPv4 and never resolves names, so anything else must fail startup instead of
+// silently binding somewhere the operator did not ask for.
+validate_bind_host :: proc(host: string, source := "--host") -> (bool, string) {
+	if _, ok := net.parse_ip4_address(host); ok do return true, ""
+	return false, strings.concatenate({source, " must be an IPv4 address literal such as 127.0.0.1 or 0.0.0.0, got \"", host, "\""}, context.temp_allocator)
+}
+
+@(private = "file")
+parse_listen_port :: proc(value, source: string) -> (int, bool, string) {
+	parsed, ok := strconv.parse_int(value, 10)
+	if !ok || parsed < 1 || parsed > 65535 do return 0, false, strings.concatenate({source, " port must be an integer from 1 through 65535"}, context.temp_allocator)
+	return parsed, true, ""
+}
+
+// resolve_public_app_origin: public_app_origin has no built-in default; when
+// unset, the PWA is the UI origin, so Web Push click links go there.
+resolve_public_app_origin :: proc(config: ^Hub_Config) {
+	if strings.trim_space(config.public_app_origin) == "" do config.public_app_origin = config.ui_origin
 }
 
 default_config :: proc() -> Hub_Config {
@@ -240,8 +374,11 @@ default_config :: proc() -> Hub_Config {
 		coordinator_idle_completed_seconds = DEFAULT_COORDINATOR_IDLE_COMPLETED_SECONDS,
 		coordinator_idle_seconds = DEFAULT_COORDINATOR_IDLE_SECONDS,
 		lease_stall_seconds = DEFAULT_LEASE_STALL_SECONDS,
-		vapid_subject = "mailto:12tanmayvijay@gmail.com",
-		public_app_origin = "https://heimdall.mundus.in",
+		// No deployment-specific defaults: an empty vapid_subject is warned about
+		// at startup when push is configured, and an empty public_app_origin
+		// falls back to ui_origin (resolve_public_app_origin).
+		vapid_subject = "",
+		public_app_origin = "",
 		metrics_addr = "",
 		retention_modes = "",
 		log_push_url = "",

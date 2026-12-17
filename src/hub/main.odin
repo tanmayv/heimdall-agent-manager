@@ -44,8 +44,16 @@ main :: proc() {
 		fmt.eprintln("ham-hub tokens was removed: Ninjy user tokens are no longer supported; users sign in with OIDC")
 		os.exit(1)
 	}
-	parse_args(&config)
+	parse_args(&config, strict = true)
 	if strings.trim_space(config.nats_url) == "" { fmt.eprintln("ham-hub: --nats-url / HEIMDALL_NATS_URL is required"); os.exit(2) }
+	// Flags and env validate the host as they set it; this also covers the default.
+	if ok, message := app.validate_bind_host(config.bind_host); !ok {
+		fmt.eprintln("ham-hub:", message)
+		os.exit(2)
+	}
+	if app.vapid_is_configured(config) && strings.trim_space(config.vapid_subject) == "" {
+		fmt.eprintln("ham-hub: WARNING VAPID keys are set but HEIMDALL_VAPID_SUBJECT / --vapid-subject is empty; push services may reject VAPID JWTs without a mailto: or https: contact")
+	}
 	// The server requires OIDC bearer + browser login configuration; there is no
 	// other way for a user to authenticate.
 	if oidc_ok, oidc_error := app.require_oidc_config(config); !oidc_ok {
@@ -148,8 +156,10 @@ run_users_oidc_link_command :: proc(graph: ^app.App_Graph, action: string) -> (b
 	return app.users_oidc_link_command(&graph.db, graph.config.oidc_issuer, platform.clock_now(&graph.clock), action, user_id, issuer, arg_value("--subject"))
 }
 
+// The users subcommand has its own flags (--name, --email, --user, ...), so
+// unknown flags are tolerated there.
 parse_token_global_args :: proc(config: ^app.Hub_Config) {
-	parse_args(config)
+	parse_args(config, strict = false)
 }
 
 arg_value :: proc(name: string) -> string {
@@ -159,10 +169,18 @@ arg_value :: proc(name: string) -> string {
 	return ""
 }
 
-parse_args :: proc(config: ^app.Hub_Config) {
+// env_lookup is the process-environment lookup for app.apply_core_env.
+env_lookup :: proc(name: string) -> string {
+	return os.get_env_alloc(name, context.temp_allocator)
+}
+
+// parse_args resolves configuration as built-in default -> environment ->
+// flags, then exits 2 on any invalid core setting or (strict, server mode) an
+// unknown flag.
+parse_args :: proc(config: ^app.Hub_Config, strict: bool) {
 	// VAPID config resolves as: built-in default -> environment -> flags. Applying
 	// env first (below) and flags second (in the loop) keeps precedence uniform
-	// across all VAPID fields, including vapid_subject which carries a default.
+	// across all VAPID fields.
 	apply_vapid_env(config)
 	apply_action_filter_env(config)
 	apply_telegram_env(config)
@@ -170,15 +188,19 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	apply_paddle_env(config)
 	apply_github_env(config)
 	apply_coordinator_idle_env(config)
+	// Core server settings (HEIMDALL_LISTEN, HEIMDALL_HOST, HEIMDALL_PORT,
+	// HEIMDALL_DB, ...): see app.CORE_SETTINGS. Flags below override them.
+	if ok, message := app.apply_core_env(config, env_lookup); !ok {
+		fmt.eprintln("ham-hub:", message)
+		os.exit(2)
+	}
 
-	// public_app_origin resolves default -> env -> flag, same shape as the above.
+	// public_app_origin resolves env -> flag -> ui_origin (no built-in default).
 	//
-	// This MUST be overridable per deployment: it is the origin baked into the
-	// absolute click href of every Web Push notification
-	// (agent_action_handlers.odin:72 -> build_push_payload_json). Left at its
-	// built-in default, a second instance sends its users' notification clicks to
-	// the FIRST instance's host - which is precisely what the brolabs deployment
-	// was doing, silently, because no flag existed to say otherwise.
+	// It is the origin baked into the absolute click href of every Web Push
+	// notification (agent_action_handlers.odin -> build_push_payload_json), so
+	// each deployment must point it at its own PWA; app.resolve_public_app_origin
+	// falls back to ui_origin, where the PWA normally lives.
 	if v := os.get_env_alloc("HEIMDALL_PUBLIC_APP_ORIGIN", context.allocator); v != "" {
 		config.public_app_origin = v
 	}
@@ -218,179 +240,167 @@ parse_args :: proc(config: ^app.Hub_Config) {
 	if v := os.get_env_alloc("HEIMDALL_PAIRING_HUB_ORIGINS", context.allocator); v != "" {
 		config.pairing_hub_origins = v
 	}
-	for i := 1; i < len(os.args); i += 1 {
-		arg := os.args[i]
-		if arg == "--telegram-bot-token-file" && i + 1 < len(os.args) {
-			config.telegram_bot_token = read_key_file(os.args[i + 1]); i += 1
-		} else if arg == "--telegram-api-base" && i + 1 < len(os.args) {
-			config.telegram_api_base = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-access-token-file" && i + 1 < len(os.args) {
-			config.whatsapp_access_token = read_key_file(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-app-secret-file" && i + 1 < len(os.args) {
-			config.whatsapp_app_secret = read_key_file(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-verify-token-file" && i + 1 < len(os.args) {
-			config.whatsapp_verify_token = read_key_file(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-phone-number-id" && i + 1 < len(os.args) {
-			config.whatsapp_phone_number_id = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-business-account-id" && i + 1 < len(os.args) {
-			config.whatsapp_business_account_id = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--whatsapp-api-base" && i + 1 < len(os.args) {
-			config.whatsapp_api_base = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--listen" && i + 1 < len(os.args) {
-			host, port, ok := split_host_port(os.args[i + 1])
-			if ok {
-				config.bind_host = host
-				config.port = port
-			}
+	if ok, message := parse_arg_list(config, os.args[:], strict); !ok {
+		fmt.eprintln(message)
+		os.exit(2)
+	}
+	app.resolve_public_app_origin(config)
+}
+
+// parse_arg_list applies command-line flags (args[0] is the program name) over
+// the environment-resolved config. Invalid core settings fail; with strict set
+// (server mode) so does any other unrecognised --flag, or a flag missing its
+// value. Other existing validation failures still exit 2 directly.
+parse_arg_list :: proc(config: ^app.Hub_Config, args: []string, strict: bool) -> (bool, string) {
+	for i := 1; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "--telegram-bot-token-file" && i + 1 < len(args) {
+			config.telegram_bot_token = read_key_file(args[i + 1]); i += 1
+		} else if arg == "--telegram-api-base" && i + 1 < len(args) {
+			config.telegram_api_base = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-access-token-file" && i + 1 < len(args) {
+			config.whatsapp_access_token = read_key_file(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-app-secret-file" && i + 1 < len(args) {
+			config.whatsapp_app_secret = read_key_file(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-verify-token-file" && i + 1 < len(args) {
+			config.whatsapp_verify_token = read_key_file(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-phone-number-id" && i + 1 < len(args) {
+			config.whatsapp_phone_number_id = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-business-account-id" && i + 1 < len(args) {
+			config.whatsapp_business_account_id = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--whatsapp-api-base" && i + 1 < len(args) {
+			config.whatsapp_api_base = strings.clone(args[i + 1]); i += 1
+		} else if app.is_core_flag(arg) {
+			// --listen, --host, --port, --db, --migrations-dir, --ui-origin,
+			// --preview-origin, --preview-legacy-path, --app-origin and
+			// --forwarded-for-trusted-cidr (comma-separated).
+			if i + 1 >= len(args) do return false, fmt.tprintf("ham-hub: %s requires a value", arg)
+			if ok, message := app.apply_core_setting(config, arg, args[i + 1], arg); !ok do return false, strings.concatenate({"ham-hub: ", message}, context.temp_allocator)
 			i += 1
-		} else if arg == "--port" && i + 1 < len(os.args) {
-			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.port = int(parsed)
+		} else if arg == "--nats-url" || arg == "--nats-creds-file" || arg == "--nats-ca-file" || arg == "--event-inbox-reconcile-seconds" || arg == "--legacy-event-notices" {
+			// Applied (and their values validated) by parse_nats_args.
 			i += 1
-		} else if arg == "--db" && i + 1 < len(os.args) {
-			config.database_path = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--migrations-dir" && i + 1 < len(os.args) {
-			config.migrations_dir = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--trusted-proxy-cidr" || arg == "--login-url" || arg == "--logout-url" {
 			// Removed with trusted-proxy authentication. Fail loudly so a stale
 			// deployment config is noticed instead of silently ignored.
 			fmt.eprintfln("ham-hub: %s was removed: users authenticate only with OIDC (see --oidc-* / HAM_OIDC_*). For client-IP resolution behind a proxy use --forwarded-for-trusted-cidr.", arg)
 			os.exit(2)
-		} else if arg == "--forwarded-for-trusted-cidr" && i + 1 < len(os.args) {
-			app.set_forwarded_for_trusted_cidr(config, os.args[i + 1])
-			i += 1
 		} else if arg == "--mcp-oauth-spike" {
 			config.mcp_oauth_spike = true
-		} else if arg == "--mcp-oauth-key-file" && i+1 < len(os.args) {
-			config.mcp_oauth_key_file = strings.clone(os.args[i+1]); i += 1
+		} else if arg == "--mcp-oauth-key-file" && i + 1 < len(args) {
+			config.mcp_oauth_key_file = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--oidc-allow-insecure-localhost" {
 			config.oidc_allow_insecure_localhost = true
-		} else if arg == "--oidc-issuer" && i + 1 < len(os.args) {
-			config.oidc_issuer = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-jwks-url" && i + 1 < len(os.args) {
-			config.oidc_jwks_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-userinfo-url" && i + 1 < len(os.args) {
-			config.oidc_userinfo_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-api-audience" && i + 1 < len(os.args) {
-			config.oidc_api_audience = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-api-scope" && i + 1 < len(os.args) {
-			config.oidc_api_scope = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-authorize-url" && i + 1 < len(os.args) {
-			config.oidc_authorize_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-token-url" && i + 1 < len(os.args) {
-			config.oidc_token_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-end-session-url" && i + 1 < len(os.args) {
-			config.oidc_end_session_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-web-client-id" && i + 1 < len(os.args) {
-			config.oidc_web_client_id = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-web-client-secret-file" && i + 1 < len(os.args) {
-			config.oidc_web_client_secret_file = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--oidc-redirect-uri" && i + 1 < len(os.args) {
-			config.oidc_redirect_uri = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--session-ttl-hours" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--oidc-issuer" && i + 1 < len(args) {
+			config.oidc_issuer = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-jwks-url" && i + 1 < len(args) {
+			config.oidc_jwks_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-userinfo-url" && i + 1 < len(args) {
+			config.oidc_userinfo_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-api-audience" && i + 1 < len(args) {
+			config.oidc_api_audience = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-api-scope" && i + 1 < len(args) {
+			config.oidc_api_scope = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-authorize-url" && i + 1 < len(args) {
+			config.oidc_authorize_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-token-url" && i + 1 < len(args) {
+			config.oidc_token_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-end-session-url" && i + 1 < len(args) {
+			config.oidc_end_session_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-web-client-id" && i + 1 < len(args) {
+			config.oidc_web_client_id = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-web-client-secret-file" && i + 1 < len(args) {
+			config.oidc_web_client_secret_file = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--oidc-redirect-uri" && i + 1 < len(args) {
+			config.oidc_redirect_uri = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--session-ttl-hours" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("--session-ttl-hours must be a positive integer"); os.exit(2) }
 			config.session_ttl_hours = int(parsed)
 			i += 1
-		} else if arg == "--session-idle-hours" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--session-idle-hours" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("--session-idle-hours must be a positive integer"); os.exit(2) }
 			config.session_idle_hours = int(parsed)
 			i += 1
-		} else if arg == "--oidc-claim-existing-users" && i + 1 < len(os.args) {
-			parsed, ok := app.parse_bool_setting(os.args[i + 1])
+		} else if arg == "--oidc-claim-existing-users" && i + 1 < len(args) {
+			parsed, ok := app.parse_bool_setting(args[i + 1])
 			if !ok { fmt.eprintln("--oidc-claim-existing-users must be true or false"); os.exit(2) }
 			config.oidc_claim_existing_users = parsed
 			i += 1
-		} else if arg == "--auto-provision-users" && i + 1 < len(os.args) {
-			parsed, ok := app.parse_bool_setting(os.args[i + 1])
+		} else if arg == "--auto-provision-users" && i + 1 < len(args) {
+			parsed, ok := app.parse_bool_setting(args[i + 1])
 			if !ok { fmt.eprintln("--auto-provision-users must be true or false"); os.exit(2) }
 			config.auto_provision_users_setting = parsed
 			i += 1
-		} else if arg == "--ui-origin" && i + 1 < len(os.args) {
-			config.ui_origin = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--preview-origin" && i + 1 < len(os.args) {
-			config.preview_origin = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--app-origin" && i + 1 < len(os.args) {
-			config.app_origin = strings.clone(os.args[i + 1]); i += 1
 		} else if arg == "--billing-enforce-plan-limits" {
-			if i + 1 >= len(os.args) {
+			if i + 1 >= len(args) {
 				fmt.eprintln("--billing-enforce-plan-limits requires true or false")
 				os.exit(2)
 			}
-			config.billing_enforce_plan_limits = parse_plan_limits_setting(os.args[i + 1], "--billing-enforce-plan-limits")
+			config.billing_enforce_plan_limits = parse_plan_limits_setting(args[i + 1], "--billing-enforce-plan-limits")
 			i += 1
-		} else if arg == "--preview-legacy-path" && i + 1 < len(os.args) {
-			value := strings.to_lower(os.args[i + 1], context.temp_allocator)
-			if value == "true" {
-				config.preview_legacy_path = true
-			} else if value == "false" {
-				config.preview_legacy_path = false
-			} else {
-				fmt.eprintln("--preview-legacy-path must be true or false")
-				os.exit(2)
-			}
-			i += 1
-		} else if arg == "--pairing-hub-origins" && i + 1 < len(os.args) {
-			config.pairing_hub_origins = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--public-app-origin" && i + 1 < len(os.args) {
-			config.public_app_origin = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--metrics-addr" && i + 1 < len(os.args) {
-			config.metrics_addr = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--log-push-url" && i + 1 < len(os.args) {
-			config.log_push_url = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--grafana-url" && i + 1 < len(os.args) {
-			config.grafana_url = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--pairing-hub-origins" && i + 1 < len(args) {
+			config.pairing_hub_origins = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--public-app-origin" && i + 1 < len(args) {
+			config.public_app_origin = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--metrics-addr" && i + 1 < len(args) {
+			config.metrics_addr = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--log-push-url" && i + 1 < len(args) {
+			config.log_push_url = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--grafana-url" && i + 1 < len(args) {
+			config.grafana_url = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--retention" {
 			// A missing value must not be dropped: this is also the off switch.
-			if i + 1 >= len(os.args) {
+			if i + 1 >= len(args) {
 				fmt.eprintln("--retention requires <policy>=off|dry-run|delete")
 				os.exit(2)
 			}
-			config.retention_modes = strings.clone(os.args[i + 1]); i += 1
+			config.retention_modes = strings.clone(args[i + 1]); i += 1
 		} else if arg == "--chain-archive-idle-days" {
 			parsed, ok := 0, false
-			if i + 1 < len(os.args) do parsed, ok = strconv.parse_int(os.args[i + 1])
+			if i + 1 < len(args) do parsed, ok = strconv.parse_int(args[i + 1])
 			if !ok || parsed < 0 || parsed > contracts.Chain_Archive_Max_Idle_Days {
 				fmt.eprintfln("--chain-archive-idle-days requires an integer from 0 (off) through %d", contracts.Chain_Archive_Max_Idle_Days)
 				os.exit(2)
 			}
 			config.chain_archive_idle_days = parsed
 			i += 1
-		} else if arg == "--reaper-interval-seconds" && i + 1 < len(os.args) {
-			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.reaper_interval_seconds = int(parsed)
+		} else if arg == "--reaper-interval-seconds" && i + 1 < len(args) {
+			if parsed, ok := strconv.parse_int(args[i + 1]); ok do config.reaper_interval_seconds = int(parsed)
 			i += 1
-		} else if arg == "--runtime-max-live-bridges" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-max-live-bridges" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("max-live-bridges must be a positive integer"); os.exit(2) }
 			config.runtime_max_live_bridges = int(parsed)
 			i += 1
-		} else if arg == "--runtime-max-live-bridges-per-owner" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-max-live-bridges-per-owner" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("max-live-bridges-per-owner must be a positive integer"); os.exit(2) }
 			config.runtime_max_live_bridges_per_owner = int(parsed)
 			i += 1
-		} else if arg == "--runtime-max-active-instances" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-max-active-instances" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("max-active-instances must be a positive integer"); os.exit(2) }
 			config.runtime_max_active_instances = int(parsed)
 			i += 1
-		} else if arg == "--runtime-max-active-instances-per-owner" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-max-active-instances-per-owner" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("max-active-instances-per-owner must be a positive integer"); os.exit(2) }
 			config.runtime_max_active_instances_per_owner = int(parsed)
 			i += 1
-		} else if arg == "--runtime-terminal-entries-per-bridge" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-terminal-entries-per-bridge" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("terminal-entries-per-bridge must be a positive integer"); os.exit(2) }
 			config.runtime_terminal_entries_per_bridge = int(parsed)
 			i += 1
-		} else if arg == "--runtime-terminal-retention-seconds" && i + 1 < len(os.args) {
-			parsed, ok := strconv.parse_int(os.args[i + 1])
+		} else if arg == "--runtime-terminal-retention-seconds" && i + 1 < len(args) {
+			parsed, ok := strconv.parse_int(args[i + 1])
 			if !ok || parsed <= 0 { fmt.eprintln("terminal-retention-seconds must be a positive integer"); os.exit(2) }
 			config.runtime_terminal_retention_seconds = int(parsed)
 			i += 1
-		} else if (arg == "--coordinator-idle-completed-seconds" || arg == "--coordinator-idle-seconds") && i + 1 < len(os.args) {
-			parsed, ok := app.parse_idle_seconds(os.args[i + 1])
+		} else if (arg == "--coordinator-idle-completed-seconds" || arg == "--coordinator-idle-seconds") && i + 1 < len(args) {
+			parsed, ok := app.parse_idle_seconds(args[i + 1])
 			if !ok { fmt.eprintln(arg, "must be a nonnegative integer (0 disables)"); os.exit(2) }
 			if arg == "--coordinator-idle-completed-seconds" {
 				config.coordinator_idle_completed_seconds = parsed
@@ -398,29 +408,35 @@ parse_args :: proc(config: ^app.Hub_Config) {
 				config.coordinator_idle_seconds = parsed
 			}
 			i += 1
-		} else if arg == "--lease-stall-seconds" && i + 1 < len(os.args) {
-			parsed, ok := app.parse_idle_seconds(os.args[i + 1])
+		} else if arg == "--lease-stall-seconds" && i + 1 < len(args) {
+			parsed, ok := app.parse_idle_seconds(args[i + 1])
 			if !ok { fmt.eprintln(arg, "must be a nonnegative integer (0 disables)"); os.exit(2) }
 			config.lease_stall_seconds = parsed
 			i += 1
-		} else if arg == "--recovery-tasks" && i + 1 < len(os.args) {
-			parsed, ok := app.parse_bool_setting(os.args[i + 1])
+		} else if arg == "--recovery-tasks" && i + 1 < len(args) {
+			parsed, ok := app.parse_bool_setting(args[i + 1])
 			if !ok { fmt.eprintln(arg, "must be true or false"); os.exit(2) }
 			config.recovery_tasks = parsed
 			i += 1
-		} else if arg == "--title-nudge-cooldown-seconds" && i + 1 < len(os.args) {
-			if parsed, ok := strconv.parse_int(os.args[i + 1]); ok do config.title_nudge_cooldown_seconds = int(parsed)
+		} else if arg == "--title-nudge-cooldown-seconds" && i + 1 < len(args) {
+			if parsed, ok := strconv.parse_int(args[i + 1]); ok do config.title_nudge_cooldown_seconds = int(parsed)
 			i += 1
-		} else if arg == "--vapid-public-key" && i + 1 < len(os.args) {
-			config.vapid_public_key = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--vapid-private-key" && i + 1 < len(os.args) {
-			config.vapid_private_key = strings.clone(os.args[i + 1]); i += 1
-		} else if arg == "--vapid-private-key-file" && i + 1 < len(os.args) {
-			config.vapid_private_key = read_key_file(os.args[i + 1]); i += 1
-		} else if arg == "--vapid-subject" && i + 1 < len(os.args) {
-			config.vapid_subject = strings.clone(os.args[i + 1]); i += 1
+		} else if arg == "--vapid-public-key" && i + 1 < len(args) {
+			config.vapid_public_key = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--vapid-private-key" && i + 1 < len(args) {
+			config.vapid_private_key = strings.clone(args[i + 1]); i += 1
+		} else if arg == "--vapid-private-key-file" && i + 1 < len(args) {
+			config.vapid_private_key = read_key_file(args[i + 1]); i += 1
+		} else if arg == "--vapid-subject" && i + 1 < len(args) {
+			config.vapid_subject = strings.clone(args[i + 1]); i += 1
+		} else if strict && strings.has_prefix(arg, "--") {
+			// Fail on a typo instead of silently running with a default (e.g. a
+			// misspelled --forwarded-for-trusted-cidr). Known flags land here only
+			// when their value is missing.
+			return false, fmt.tprintf("ham-hub: unknown flag or missing value: %s", arg)
 		}
 	}
+	return true, ""
 }
 
 // apply_oidc_env seeds OIDC provider settings from HAM_OIDC_* (flags parsed
@@ -502,14 +518,6 @@ read_key_file :: proc(path: string) -> string {
 	return strings.clone(strings.trim_space(string(data)))
 }
 
-split_host_port :: proc(value: string) -> (string, int, bool) {
-	colon := strings.last_index_byte(value, ':')
-	if colon < 0 do return "", 0, false
-	port_i, ok := strconv.parse_int(value[colon + 1:])
-	if !ok do return "", 0, false
-	return strings.clone(value[:colon]), int(port_i), true
-}
-
 // Reject malformed overrides rather than silently disabling enforcement.
 parse_plan_limits_setting :: proc(value, source: string) -> bool {
 	normalized := strings.to_lower(value, context.temp_allocator)
@@ -572,7 +580,7 @@ apply_coordinator_idle_env :: proc(config: ^app.Hub_Config) {
 	}
 }
 
-// apply_telegram_env seeds	configuration before flags; secrets are never logged.
+// apply_telegram_env seeds configuration before flags; secrets are never logged.
 apply_telegram_env :: proc(config: ^app.Hub_Config) {
 
 	if token := os.get_env_alloc("HEIMDALL_TELEGRAM_BOT_TOKEN", context.allocator); token != "" {

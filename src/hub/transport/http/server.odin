@@ -38,9 +38,12 @@ Server_State :: struct {
 }
 
 serve :: proc(router: ^Router, config: Server_Config) -> bool {
-	address := net.IP4_Loopback
-	if config.bind_host != "127.0.0.1" {
-		if parsed, ok := net.parse_ip4_address(config.bind_host); ok do address = parsed
+	// Never fall back to loopback on a bad host: a container would then look up
+	// but be unreachable. main validates first; this guards every other caller.
+	address, address_ok := net.parse_ip4_address(config.bind_host)
+	if !address_ok {
+		fmt.eprintfln("ham-hub: bind host %q is not an IPv4 address literal (use e.g. 127.0.0.1 or 0.0.0.0)", config.bind_host)
+		return false
 	}
 	listener, err := net.listen_tcp({address, config.port})
 	if err != nil {

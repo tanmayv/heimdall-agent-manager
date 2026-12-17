@@ -183,8 +183,190 @@ test_app_hosts_trust_forwarded_for_only_when_set :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	config := default_config()
 	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 1 && len(config.app_forwarded_for_trusted_cidrs) == 0)
-	set_forwarded_for_trusted_cidr(&config, "10.0.0.0/8")
+	ok, _ := set_forwarded_for_trusted_cidrs(&config, "10.0.0.0/8")
+	testing.expect(t, ok)
 	testing.expect(t, config.forwarded_for_trusted_cidrs[0] == "10.0.0.0/8" && config.app_forwarded_for_trusted_cidrs[0] == "10.0.0.0/8")
+}
+
+// A comma-separated list replaces the loopback default for both the Hub and app
+// hosts; whitespace is trimmed, empty entries skipped, and an empty list fails.
+@(test)
+test_forwarded_for_trusted_cidrs_comma_list :: proc(t: ^testing.T) {
+	config := default_config()
+	defer destroy_test_cidrs(&config)
+	ok, message := set_forwarded_for_trusted_cidrs(&config, " 172.16.0.0/12, ,10.0.0.0/8 ,,", "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS")
+	testing.expectf(t, ok, "comma list rejected: %s", message)
+	testing.expect_value(t, len(config.forwarded_for_trusted_cidrs), 2)
+	testing.expect_value(t, config.forwarded_for_trusted_cidrs[0], "172.16.0.0/12")
+	testing.expect_value(t, config.forwarded_for_trusted_cidrs[1], "10.0.0.0/8")
+	testing.expect_value(t, len(config.app_forwarded_for_trusted_cidrs), 2)
+	testing.expect_value(t, config.app_forwarded_for_trusted_cidrs[1], "10.0.0.0/8")
+	// Setting again (env, then flag) frees the previous owned list and replaces it.
+	ok, _ = set_forwarded_for_trusted_cidrs(&config, "192.168.0.0/16")
+	testing.expect(t, ok)
+	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 1 && config.forwarded_for_trusted_cidrs[0] == "192.168.0.0/16")
+	testing.expect(t, len(config.app_forwarded_for_trusted_cidrs) == 1 && config.app_forwarded_for_trusted_cidrs[0] == "192.168.0.0/16")
+	// No entry at all fails and leaves the current list untouched.
+	for empty in ([]string{",", " , ,", "   "}) {
+		ok, message = set_forwarded_for_trusted_cidrs(&config, empty, "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS")
+		testing.expectf(t, !ok && strings.contains(message, "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS"), "%q accepted", empty)
+	}
+	testing.expect_value(t, config.forwarded_for_trusted_cidrs[0], "192.168.0.0/16")
+}
+
+// destroy_test_cidrs frees what set_forwarded_for_trusted_cidrs / default_config allocated.
+@(private = "file")
+destroy_test_cidrs :: proc(config: ^Hub_Config) {
+	if config.app_forwarded_for_trusted_cidrs != nil {
+		for cidr in config.app_forwarded_for_trusted_cidrs do delete(cidr)
+		delete(config.app_forwarded_for_trusted_cidrs)
+	} else {
+		delete(config.forwarded_for_trusted_cidrs)
+	}
+}
+
+// No deployment-specific defaults; an unset public_app_origin is the UI origin.
+@(test)
+test_default_config_has_no_deployment_defaults :: proc(t: ^testing.T) {
+	config := default_config()
+	defer delete(config.forwarded_for_trusted_cidrs)
+	testing.expect_value(t, config.public_app_origin, "")
+	testing.expect_value(t, config.vapid_subject, "")
+	testing.expect_value(t, config.bind_host, "127.0.0.1")
+	testing.expect_value(t, len(config.app_forwarded_for_trusted_cidrs), 0)
+	config.ui_origin = "https://hub.example.com"
+	resolve_public_app_origin(&config)
+	testing.expect_value(t, config.public_app_origin, "https://hub.example.com")
+	config.public_app_origin = "https://pwa.example.com"
+	config.ui_origin = "https://other.example.com"
+	resolve_public_app_origin(&config)
+	testing.expect_value(t, config.public_app_origin, "https://pwa.example.com")
+	unset := Hub_Config{}
+	resolve_public_app_origin(&unset)
+	testing.expect_value(t, unset.public_app_origin, "")
+}
+
+@(private = "file")
+test_core_env :: proc(name: string) -> string {
+	switch name {
+	case "HEIMDALL_LISTEN": return "10.1.2.3:9000"
+	case "HEIMDALL_PORT": return "9001"
+	case "HEIMDALL_DB": return "/data/hub.db"
+	case "HEIMDALL_MIGRATIONS_DIR": return "/app/migrations"
+	case "HEIMDALL_UI_ORIGIN": return "https://hub.example.com"
+	case "HEIMDALL_PREVIEW_ORIGIN": return "https://preview.example.com"
+	case "HEIMDALL_PREVIEW_LEGACY_PATH": return "TRUE"
+	case "HEIMDALL_APP_ORIGIN": return "https://*-app.example.com"
+	case "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS": return "172.16.0.0/12,10.0.0.0/8"
+	}
+	return ""
+}
+
+@(private = "file")
+test_host_env :: proc(name: string) -> string {
+	switch name {
+	case "HEIMDALL_HOST": return "0.0.0.0"
+	case "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDR": return "10.0.0.0/8"
+	}
+	return ""
+}
+
+@(private = "file")
+test_conflicting_cidr_env :: proc(name: string) -> string {
+	switch name {
+	case "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDR": return "10.0.0.0/8"
+	case "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS": return "172.16.0.0/12"
+	}
+	return ""
+}
+
+@(private = "file")
+test_bad_host_env :: proc(name: string) -> string {
+	return "localhost" if name == "HEIMDALL_HOST" else ""
+}
+
+// Core settings resolve default -> env -> flag: main applies apply_core_env
+// first, then each flag through apply_core_setting.
+@(test)
+test_core_settings_env_then_flag_precedence :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	config := default_config()
+	ok, message := apply_core_env(&config, test_core_env)
+	testing.expectf(t, ok, "env rejected: %s", message)
+	testing.expect_value(t, config.bind_host, "10.1.2.3")
+	testing.expect_value(t, config.port, 9001) // HEIMDALL_PORT refines HEIMDALL_LISTEN
+	testing.expect_value(t, config.database_path, "/data/hub.db")
+	testing.expect_value(t, config.migrations_dir, "/app/migrations")
+	testing.expect_value(t, config.ui_origin, "https://hub.example.com")
+	testing.expect_value(t, config.preview_origin, "https://preview.example.com")
+	testing.expect(t, config.preview_legacy_path)
+	testing.expect_value(t, config.app_origin, "https://*-app.example.com")
+	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 2 && len(config.app_forwarded_for_trusted_cidrs) == 2)
+
+	Flag :: struct {flag, value: string}
+	for f in ([]Flag{
+		{"--host", "0.0.0.0"}, {"--port", "8081"}, {"--db", "/flag/hub.db"}, {"--migrations-dir", "/flag/migrations"},
+		{"--ui-origin", "https://flag.example.com"}, {"--preview-origin", "https://flag-preview.example.com"},
+		{"--preview-legacy-path", "false"}, {"--app-origin", "https://*.apps.example.com"},
+		{"--forwarded-for-trusted-cidr", "192.168.1.0/24"},
+	}) {
+		testing.expect(t, is_core_flag(f.flag))
+		ok, message = apply_core_setting(&config, f.flag, f.value, f.flag)
+		testing.expectf(t, ok, "%s %s rejected: %s", f.flag, f.value, message)
+	}
+	testing.expect_value(t, config.bind_host, "0.0.0.0")
+	testing.expect_value(t, config.port, 8081)
+	testing.expect_value(t, config.database_path, "/flag/hub.db")
+	testing.expect_value(t, config.migrations_dir, "/flag/migrations")
+	testing.expect_value(t, config.ui_origin, "https://flag.example.com")
+	testing.expect_value(t, config.preview_origin, "https://flag-preview.example.com")
+	testing.expect(t, !config.preview_legacy_path)
+	testing.expect_value(t, config.app_origin, "https://*.apps.example.com")
+	testing.expect(t, len(config.forwarded_for_trusted_cidrs) == 1 && config.forwarded_for_trusted_cidrs[0] == "192.168.1.0/24")
+	testing.expect(t, len(config.app_forwarded_for_trusted_cidrs) == 1 && config.app_forwarded_for_trusted_cidrs[0] == "192.168.1.0/24")
+	ok, _ = apply_core_setting(&config, "--listen", "127.0.0.1:18081", "--listen")
+	testing.expect(t, ok && config.bind_host == "127.0.0.1" && config.port == 18081)
+
+	// HEIMDALL_HOST and the singular CIDR variable; unset variables keep defaults.
+	other := default_config()
+	ok, message = apply_core_env(&other, test_host_env)
+	testing.expectf(t, ok, "env rejected: %s", message)
+	testing.expect_value(t, other.bind_host, "0.0.0.0")
+	testing.expect_value(t, other.port, 8081)
+	testing.expect_value(t, other.database_path, "./hub.db")
+	testing.expect(t, len(other.app_forwarded_for_trusted_cidrs) == 1 && other.app_forwarded_for_trusted_cidrs[0] == "10.0.0.0/8")
+
+	conflict := default_config()
+	ok, message = apply_core_env(&conflict, test_conflicting_cidr_env)
+	testing.expect(t, !ok && strings.contains(message, "HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS"))
+	bad := default_config()
+	ok, message = apply_core_env(&bad, test_bad_host_env)
+	testing.expect(t, !ok && strings.contains(message, "HEIMDALL_HOST") && strings.contains(message, "IPv4"))
+	testing.expect_value(t, bad.bind_host, "127.0.0.1")
+}
+
+@(test)
+test_core_settings_reject_invalid_values :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	config := default_config()
+	Bad :: struct {flag, value: string}
+	for b in ([]Bad{
+		{"--host", "localhost"}, {"--host", ""}, {"--host", "::"}, {"--host", "999.1.1.1"}, {"--host", " 127.0.0.1"},
+		{"--listen", "8081"}, {"--listen", ":8081"}, {"--listen", "localhost:8081"}, {"--listen", "127.0.0.1:"},
+		{"--listen", "127.0.0.1:0"}, {"--listen", "0.0.0.0:65536"}, {"--port", "abc"}, {"--port", "0"}, {"--port", "70000"},
+		{"--preview-legacy-path", "yes"}, {"--forwarded-for-trusted-cidr", ","},
+	}) {
+		ok, message := apply_core_setting(&config, b.flag, b.value, b.flag)
+		testing.expectf(t, !ok && strings.contains(message, b.flag), "%s %q accepted (%s)", b.flag, b.value, message)
+	}
+	// Nothing invalid was stored.
+	testing.expect_value(t, config.bind_host, "127.0.0.1")
+	testing.expect_value(t, config.port, 8081)
+	testing.expect(t, !is_core_flag("--nats-url") && !is_core_flag("--name"))
+	for host in ([]string{"127.0.0.1", "0.0.0.0", "10.0.0.5"}) {
+		ok, _ := validate_bind_host(host)
+		testing.expectf(t, ok, "%s rejected", host)
+	}
 }
 
 @(test)
