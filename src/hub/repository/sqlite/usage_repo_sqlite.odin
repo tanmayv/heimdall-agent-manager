@@ -23,6 +23,9 @@ Usage_Counted_Table :: struct {
 
 USAGE_COUNTED_TABLES :: [?]Usage_Counted_Table{
 	{iface.USAGE_STORAGE_ARTIFACTS, "artifacts", "size_bytes"},
+	// Older versions' payloads, once per (owner, content hash); the head
+	// version is the artifacts row above (artifacts_001_versions.sql).
+	{iface.USAGE_STORAGE_ARTIFACTS, "artifact_blobs", "size_bytes"},
 	{iface.USAGE_STORAGE_CONTENT, "chat_messages", "COALESCE(length(CAST(body AS BLOB)), 0) + COALESCE(length(CAST(metadata_json AS BLOB)), 0)"},
 	{iface.USAGE_STORAGE_CONTENT, "channel_messages", "COALESCE(length(CAST(body AS BLOB)), 0)"},
 	{iface.USAGE_STORAGE_CONTENT, "task_comments", "COALESCE(length(CAST(body AS BLOB)), 0)"},
@@ -92,8 +95,9 @@ usage_write :: proc(conn: ^Conn, query: string, args: []string, numbers: []i64 =
 }
 
 // usage_ensure returns the owner's total, counting it once when the row is
-// missing (backfill on first write). Call under tx_repository_enter.
-@(private = "file")
+// missing (backfill on first write). Call under tx_repository_enter. Also used
+// by the artifact version writer (content_repo_versions.odin).
+@(private)
 usage_ensure :: proc(conn: ^Conn, user_id, resource: string) -> (int, domain.Domain_Error) {
 	sum, known := usage_sum_sql(resource)
 	if !known do return 0, domain.domain_error(.Validation_Failed, "unknown storage resource")

@@ -57,6 +57,7 @@ Error_Code :: enum {
 	ACP_Unavailable,
 	ACP_Installing,
 	Account_Mismatch,
+	Version_Conflict,
 }
 
 Error_Code_Info :: struct {
@@ -92,6 +93,9 @@ ERROR_CODE_TABLE :: [Error_Code]Error_Code_Info{
 	.ACP_Installing = {"acp_installing", .recoverable, 409},
 	.Account_Mismatch     = {"account_mismatch",     .recoverable, 409}, // REQ-SWFIX-STALE-1
 	.Question_Invalid     = {"question_invalid",     .fatal,       400},
+	// REQ-ART-V2: an artifact write named a stale base_version; details carry
+	// {"current_version":N} so the client can rebase and retry.
+	.Version_Conflict     = {"version_conflict",     .recoverable, 409},
 	.Vault_Locked         = {"vault_locked",         .recoverable, 423}, // RFC 4918 Locked: retry after unseal
 }
 

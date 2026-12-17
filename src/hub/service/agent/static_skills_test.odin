@@ -80,6 +80,10 @@ test_static_skills_artifact_authoring_content :: proc(t: ^testing.T) {
 			testing.expect(t, strings.contains(skill.content, "--entry"), "artifact-authoring must document --entry")
 			testing.expect(t, strings.contains(skill.content, "--kind image --content-type image/png"), "artifact-authoring must document image kind and content type")
 			testing.expect(t, strings.contains(skill.content, "artifact://"), "artifact-authoring must document artifact:// delivery links")
+			// REQ-ART-C5 / P1-P4: versioned edits and anchored review comments.
+			for want in ([]string{"artifact://<id>@v3", "--base-version", "version_conflict", "artifact outline", "--section", "artifact patch", "--element-id", "--ops-file", "artifact update", "artifact rollback", "artifact comments", "--with-context", "--context-lines", "--addressed-in-version", "--anchor-file", "--mention", "data-section", "semantic `id`"}) {
+				testing.expectf(t, strings.contains(skill.content, want), "artifact-authoring must document %q", want)
+			}
 		}
 	}
 	testing.expect(t, found, "AGENT_SCAFFOLD_SKILLS must contain artifact-authoring")
@@ -220,8 +224,8 @@ SKILL_OWNED_TOPICS := []Skill_Owned_Topic{
 		{"## Scope", "## Types", "## Propose, review, approve"},
 		{"memory propose", "--project", "--global", "--template", "--agent <agt_id>"}},
 	{"artifact-authoring",
-		{"## 3. Upload", "## 5. Deliver it"},
-		{"artifact create", "--kind html-bundle", "artifact download", "artifact://"}},
+		{"## 3. Upload", "## 5. Deliver it", "## 6. Revise it: versions, not new artifacts", "## 7. Handle review comments"},
+		{"artifact create", "--kind html-bundle", "artifact download", "artifact://", "artifact outline", "artifact patch", "artifact comments", "--with-context"}},
 	// Section 8 differs per skill: the coordinator's half ("You as assignee and reviewer") and the
 	// worker's half ("When you are the coordinator") (design §6.2 row 18; SCHED-3).
 	{"worker-task-management",

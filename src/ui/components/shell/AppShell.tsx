@@ -67,7 +67,7 @@ import {
   isAgentConversationRoute,
 } from './shellChrome';
 import { useWindowChrome } from '../../hooks/useWindowChrome';
-import { artifactIdFromPath, closeArtifactPage, handleArtifactPageLink, planRefFromPath } from '../../utils/artifactPage';
+import { artifactRefFromRoute, closeArtifactPage, handleArtifactPageLink, planRefFromPath, replaceArtifactPageVersion } from '../../utils/artifactPage';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
 import { setApprovalPageOpener } from '../../bridge/desktopBridgeSession';
 import { Workspace } from '../mainWorkspace/Workspace';
@@ -1989,12 +1989,20 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
     );
   }
 
-  const artifactId = artifactIdFromPath(path);
-  if (artifactId) {
+  const artifactRef = artifactRefFromRoute(path, routeSearch);
+  if (artifactRef) {
+    const { artifactId, versionNo } = artifactRef;
     return (
       <main data-debug-id="artifact-standalone-page" className="window-gate-pad fixed inset-x-0 top-0 app-viewport-height w-full overflow-hidden bg-canvas text-primary">
         <Suspense fallback={null}>
-          <ArtifactViewer artifactId={artifactId} daemonUrl="" clientToken="v1" onClose={closeArtifactPage} />
+          <ArtifactViewer
+            artifactId={artifactId}
+            versionNo={versionNo}
+            onVersionChange={(next) => replaceArtifactPageVersion(artifactId, next)}
+            daemonUrl=""
+            clientToken="v1"
+            onClose={closeArtifactPage}
+          />
         </Suspense>
       </main>
     );

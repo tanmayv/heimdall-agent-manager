@@ -1193,6 +1193,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{contracts.AGENT_RUN_WAIT_WAKE_COMMAND, bridge_hub_cmd_agent_run_wait_wake},
 	{contracts.AGENT_RUN_EXITED_ACK_COMMAND, bridge_hub_cmd_agent_run_exited_ack},
 	{"notify_title_nudge", bridge_hub_cmd_notify_title_nudge},
+	{"notify_artifact_mention", bridge_hub_cmd_notify_artifact_mention},
 	{"task_status_changed_notify", bridge_hub_cmd_task_status_changed_notify},
 	{"capture_agent_pane", bridge_hub_handle_pane_capture_command},
 	{"get_agent_pane", bridge_hub_handle_get_agent_pane},
@@ -1616,6 +1617,55 @@ bridge_hub_cmd_notify_title_nudge :: proc(conn: ^ws.Connection, text: string) {
 			defer delete(res)
 			_ = bridge_hub_send(conn, res)
 		}
+}
+
+// bridge_artifact_mention_id_ok accepts only id-shaped tokens, so nothing the
+// Hub relays can put free text into the agent's input.
+bridge_artifact_mention_id_ok :: proc(id: string) -> bool {
+	if len(id) == 0 || len(id) > 128 do return false
+	for c in id {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') do return false
+	}
+	return true
+}
+
+// bridge_artifact_mention_notice_line is the one line an agent sees for an
+// artifact @mention (REQ-ART-C4). Built from ids only: the comments stay
+// sealed until the agent reads and decrypts them itself.
+bridge_artifact_mention_notice_line :: proc(artifact_id: string, thread_count: int, allocator := context.allocator) -> string {
+	threads := "a comment thread" if thread_count <= 1 else fmt.tprintf("%d comment threads", thread_count)
+	return fmt.aprintf("Artifact mention: you were mentioned in %s on artifact %s. Read them with: ham-ctl artifact comments %s --open-only --with-context",
+		threads, artifact_id, artifact_id, allocator = allocator)
+}
+
+// bridge_hub_cmd_notify_artifact_mention: the Hub's zero-payload wake for an
+// artifact comment @mention, sent once per mentioned instance per comment or
+// review batch, only after the Hub committed it. Delivered over the same gated
+// notice path as notify_title_nudge (queue to a live runtime, else wake the
+// local agent); notices for one artifact share a key so they coalesce.
+bridge_hub_cmd_notify_artifact_mention :: proc(conn: ^ws.Connection, text: string) {
+	command_id := extract_json_string(text, "command_id", "")
+	defer delete(command_id)
+	instance_id := extract_json_string(text, "agent_instance_id", "")
+	defer delete(instance_id)
+	artifact_id := extract_json_string(text, "artifact_id", "")
+	defer delete(artifact_id)
+	thread_count := extract_json_int(text, "thread_count", 1)
+	ok := false
+	if bridge_artifact_mention_id_ok(instance_id) && bridge_artifact_mention_id_ok(artifact_id) {
+		line := bridge_artifact_mention_notice_line(artifact_id, thread_count)
+		defer delete(line)
+		key := strings.concatenate({"artifact:", artifact_id}, context.temp_allocator)
+		ok = bridge_runtime_notify(instance_id, {kind = .Notification, id = command_id, text = line, key = key, origin = "artifact_mention"})
+		if !ok do fmt.println("bridge notify_artifact_mention pending/no-runtime", instance_id, command_id)
+	} else {
+		fmt.println("bridge notify_artifact_mention rejected: malformed ids", command_id)
+	}
+	if command_id != "" {
+		res := bridge_command_result_json(command_id, "succeeded" if ok else "accepted", "")
+		defer delete(res)
+		_ = bridge_hub_send(conn, res)
+	}
 }
 
 bridge_hub_cmd_task_status_changed_notify :: proc(conn: ^ws.Connection, text: string) {

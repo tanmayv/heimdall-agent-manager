@@ -92,6 +92,11 @@ function queryError(error: any): QueryError & { message: string } {
     status: 'CUSTOM_ERROR',
     error: String(error?.message || error || 'Request failed'),
     message: String(error?.message || error || 'Request failed'),
+    // The wire error, when the request failed with one (daemonApi requestJson), so a
+    // caller can branch on e.g. 409 version_conflict without parsing the message.
+    ...(typeof error?.status === 'number' ? { httpStatus: error.status } : {}),
+    ...(error?.code ? { code: String(error.code) } : {}),
+    ...(error?.details !== undefined ? { details: error.details } : {}),
   } as any;
 }
 

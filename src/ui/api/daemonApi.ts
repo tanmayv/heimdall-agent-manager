@@ -60,7 +60,13 @@ async function requestJson(url: string, { method = 'GET', body, headers, timeout
       if (data?.error) details.push(`error=${typeof data.error === 'string' ? data.error : (data.error.message || data.error.code || JSON.stringify(data.error))}`);
       if (Array.isArray(data?.blocking_dependents) && data.blocking_dependents.length) details.push(`blocking dependents: ${data.blocking_dependents.join(', ')}`);
       const suffix = details.length ? ` (${details.join('; ')})` : '';
-      throw new Error(`${data?.message || data?.error?.message || `Daemon request failed with ${response.status}`}${suffix}`);
+      // status/code/details let callers branch on the wire error (e.g. 409
+      // version_conflict with {current_version}) without parsing the message.
+      throw Object.assign(new Error(`${data?.message || data?.error?.message || `Daemon request failed with ${response.status}`}${suffix}`), {
+        status: response.status,
+        code: typeof data?.error === 'object' && data.error ? String(data.error.code || '') : '',
+        details: typeof data?.error === 'object' && data.error ? data.error.details : undefined,
+      });
     }
     return data;
   } finally {
@@ -486,10 +492,38 @@ export async function fetchArtifactMeta({ daemonUrl, clientToken, artifactId }: 
   });
 }
 
-export async function fetchArtifactVersions({ daemonUrl, clientToken, artifactId }: { daemonUrl: string; clientToken: string; artifactId: string }) {
-  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/versions`), {
+/**
+ * GET /api/v1/artifacts/:id/versions — version metadata, newest first, no payloads
+ * (REQ-ART-V3). `before` is the previous page's `next_cursor` (a version number).
+ * `change_summary` is returned exactly as stored (vault-sealed by the writer).
+ */
+export async function fetchArtifactVersions({ daemonUrl, clientToken, artifactId, before, limit }: { daemonUrl: string; clientToken: string; artifactId: string; before?: number | string | null; limit?: number }) {
+  const params = new URLSearchParams();
+  if (before != null && String(before) !== '') params.set('before', String(before));
+  if (limit != null && Number.isFinite(limit)) params.set('limit', String(limit));
+  const suffix = params.toString() ? `?${params.toString()}` : '';
+  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/versions${suffix}`), {
     method: 'GET',
     headers: bearerHeaders(clientToken),
+  });
+}
+
+/**
+ * POST /api/v1/artifacts/:id/versions — appends v(base_version+1) (REQ-ART-V2). The
+ * caller seals `contentBase64`'s payload and `changeSummary` first; the Hub stores both
+ * opaquely. A stale `baseVersion` is answered 409 version_conflict {current_version}.
+ */
+export async function createArtifactVersion({ daemonUrl, clientToken, artifactId, baseVersion, contentBase64, changeSummary = '', mime = '', contentType = '', ext = '' }: { daemonUrl: string; clientToken: string; artifactId: string; baseVersion: number; contentBase64: string; changeSummary?: string; mime?: string; contentType?: string; ext?: string }) {
+  const body: Record<string, unknown> = { base_version: baseVersion, content_base64: contentBase64 };
+  if (changeSummary) body.change_summary = changeSummary;
+  if (mime) body.mime = mime;
+  if (contentType || mime) body.content_type = contentType || mime;
+  if (ext) body.ext = ext;
+  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/versions`), {
+    method: 'POST',
+    headers: bearerHeaders(clientToken),
+    body,
+    timeoutMs: 120000,
   });
 }
 
@@ -589,56 +623,67 @@ export async function updateArtifact({ daemonUrl, clientToken, artifactId, name,
   });
 }
 
-export async function rollbackArtifact({ daemonUrl, clientToken, artifactId, versionNo, changeReason = '' }: { daemonUrl: string; clientToken: string; artifactId: string; versionNo: number; changeReason?: string }) {
-  return requestJson(joinUrl(daemonUrl, '/artifacts/rollback'), {
+/**
+ * POST /api/v1/artifacts/:id/rollback — restores `targetVersion` as a NEW head version
+ * (history is never deleted, REQ-ART-V4). Send `baseVersion` = the current version the
+ * user saw so a concurrent write is refused (409 version_conflict) instead of being
+ * silently superseded. `changeSummary` must already be sealed.
+ * (Replaces the unserved legacy POST /artifacts/rollback; the legacy
+ * /artifacts/annotations/* calls had no caller and are superseded by REQ-ART-C2 threads.)
+ */
+export async function rollbackArtifact({ daemonUrl, clientToken, artifactId, targetVersion, baseVersion, changeSummary = '' }: { daemonUrl: string; clientToken: string; artifactId: string; targetVersion: number; baseVersion?: number | null; changeSummary?: string }) {
+  const body: Record<string, unknown> = { target_version: targetVersion };
+  if (baseVersion != null && baseVersion > 0) body.base_version = baseVersion;
+  if (changeSummary) body.change_summary = changeSummary;
+  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/rollback`), {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${clientToken}` },
-    body: {
-      artifact_id: artifactId,
-      version_no: versionNo,
-      change_reason: changeReason,
-    },
-  });
-}
-
-export async function fetchArtifactAnnotations({ daemonUrl, clientToken, artifactId, versionNo }: { daemonUrl: string; clientToken: string; artifactId: string; versionNo?: number | null }) {
-  const params = new URLSearchParams();
-  if (versionNo != null && Number.isFinite(versionNo)) params.set('version', String(versionNo));
-  const suffix = params.toString() ? `?${params.toString()}` : '';
-  return requestJson(joinUrl(daemonUrl, `/artifacts/${encodeURIComponent(artifactId)}/annotations${suffix}`), {
-    method: 'GET',
-    headers: { 'Authorization': `Bearer ${clientToken}` },
-  });
-}
-
-export async function createArtifactAnnotation({ daemonUrl, clientToken, artifactId, versionNo, contextType, contextJson, comment }: { daemonUrl: string; clientToken: string; artifactId: string; versionNo?: number | null; contextType: string; contextJson: unknown; comment: string }) {
-  const body: any = {
-    artifact_id: artifactId,
-    context_type: contextType,
-    context_json: contextJson,
-    comment,
-  };
-  if (versionNo != null && Number.isFinite(versionNo)) body.version_no = versionNo;
-  return requestJson(joinUrl(daemonUrl, '/artifacts/annotations/create'), {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${clientToken}` },
+    headers: bearerHeaders(clientToken),
     body,
   });
 }
 
-export async function updateArtifactAnnotation({ daemonUrl, clientToken, annotationId, comment }: { daemonUrl: string; clientToken: string; annotationId: string; comment: string }) {
-  return requestJson(joinUrl(daemonUrl, '/artifacts/annotations/update'), {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${clientToken}` },
-    body: { annotation_id: annotationId, comment },
-  });
+// ---- Anchored comment threads (REQ-ART-C2) -----------------------------------------
+// Bodies and anchor quote fields must already be vault-sealed; mentions[] ids, anchor
+// structure (coords, selector, page_path, lines) and statuses are plaintext.
+
+type ArtifactThreadAuth = { daemonUrl: string; clientToken: string; artifactId: string };
+
+function artifactThreadsUrl(daemonUrl: string, artifactId: string, rest = '') {
+  return joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/threads${rest}`);
 }
 
-export async function deleteArtifactAnnotation({ daemonUrl, clientToken, annotationId }: { daemonUrl: string; clientToken: string; annotationId: string }) {
-  return requestJson(joinUrl(daemonUrl, '/artifacts/annotations/delete'), {
+/** GET /api/v1/artifacts/:id/threads — every thread (all versions) with its comments. */
+export async function listArtifactThreads({ daemonUrl, clientToken, artifactId, status = '', limit = 0 }: ArtifactThreadAuth & { status?: '' | 'open' | 'resolved'; limit?: number }) {
+  const params = new URLSearchParams();
+  if (status) params.set('status', status);
+  if (limit > 0) params.set('limit', String(limit));
+  const query = params.toString();
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, query ? `?${query}` : ''), { headers: bearerHeaders(clientToken) });
+}
+
+/** POST /api/v1/artifacts/:id/threads — one new thread with its first comment. */
+export async function createArtifactThread({ daemonUrl, clientToken, artifactId, thread }: ArtifactThreadAuth & { thread: Record<string, unknown> }) {
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId), { method: 'POST', headers: bearerHeaders(clientToken), body: thread });
+}
+
+/** POST /api/v1/artifacts/:id/threads/:tid/replies */
+export async function replyArtifactThread({ daemonUrl, clientToken, artifactId, threadId, reply }: ArtifactThreadAuth & { threadId: string; reply: Record<string, unknown> }) {
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, `/${encodeURIComponent(threadId)}/replies`), { method: 'POST', headers: bearerHeaders(clientToken), body: reply });
+}
+
+/** PATCH /api/v1/artifacts/:id/threads/:tid — resolve (with the version that addressed it) or reopen. */
+export async function setArtifactThreadStatus({ daemonUrl, clientToken, artifactId, threadId, status, resolvedInVersion }: ArtifactThreadAuth & { threadId: string; status: 'open' | 'resolved'; resolvedInVersion?: number | null }) {
+  const body: Record<string, unknown> = { status };
+  if (status === 'resolved' && resolvedInVersion && resolvedInVersion > 0) body.resolved_in_version = resolvedInVersion;
+  return requestJson(artifactThreadsUrl(daemonUrl, artifactId, `/${encodeURIComponent(threadId)}`), { method: 'PATCH', headers: bearerHeaders(clientToken), body });
+}
+
+/** POST /api/v1/artifacts/:id/review-batch — many threads/replies, one coalesced wake per mentioned agent. */
+export async function submitArtifactReviewBatch({ daemonUrl, clientToken, artifactId, threads, replies }: ArtifactThreadAuth & { threads: Record<string, unknown>[]; replies: Record<string, unknown>[] }) {
+  return requestJson(joinUrl(daemonUrl, `/api/v1/artifacts/${encodeURIComponent(artifactId)}/review-batch`), {
     method: 'POST',
-    headers: { 'Authorization': `Bearer ${clientToken}` },
-    body: { annotation_id: annotationId },
+    headers: bearerHeaders(clientToken),
+    body: { threads, replies },
   });
 }
 

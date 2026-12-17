@@ -8,6 +8,7 @@ import "core:sync"
 import "core:time"
 import mcp "odin_test:hub/service/mcp"
 import hb "odin_test:lib/html_bundle"
+import vault "odin_test:lib/vault"
 
 // Hub-wide bound on concurrent html-bundle work (artifacts.create with
 // entry/files, artifacts.get of a bundle). Each holds roughly 150 MiB of request
@@ -30,6 +31,22 @@ mcp_bundle_slots_in_use :: proc()->int {return sync.atomic_load(&mcp_bundle_acti
 // step so tests can observe that the slot is still held; a non-empty return is
 // treated as a transform failure.
 mcp_bundle_transform_probe: proc()->string
+// A new artifact version over MCP keeps the artifact's text type; the plaintext is
+// checked here, before it is sealed. html-bundle versions go through ham-ctl patch.
+mcp_artifact_version_content_check :: proc(row:json.Object,text:string)->string {
+	kind,_:=row["kind"].(json.String)
+	content_type,_:=row["content_type"].(json.String);mime_value,_:=row["mime"].(json.String)
+	mime:=mcp.resource_artifact_mime(string(content_type),string(mime_value))
+	if mcp.resource_artifact_is_bundle(string(kind),mime) do return "invalid_arguments: html-bundle artifacts take new versions through ham-ctl artifact patch or upload"
+	if mime!="text/plain" && mime!="text/markdown" && mime!="application/json" do return "invalid_arguments: content updates accept text/plain, text/markdown and application/json artifacts"
+	if mime=="application/json" {
+		candidate:=strings.clone(text,context.temp_allocator)
+		defer if len(candidate)>0 do crypto.zero_explicit(raw_data(candidate),len(candidate))
+		parser:=json.make_parser_from_string(candidate,.JSON,true,context.temp_allocator);value,e:=json.parse_value(&parser);defer vault.control_wipe_value(value)
+		if e!=nil || parser.curr_token.kind!=.EOF do return "invalid_arguments: content is invalid"
+	}
+	return ""
+}
 mcp_resource_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string,view:mcp.Access_View,tool:string,a:mcp.Resource_Arguments,handle:mcp.Request_Handle,started:time.Tick)->Response {
 	if h.mutate_resource==nil do return mcp_tool_result(id,"request_failed",true)
 	digest:=mcp.resource_write_digest(a);args:=a;args.fields=nil
@@ -43,6 +60,9 @@ mcp_resource_write_call :: proc(h:^MCP_Control_Handlers,id:json.Value,raw:string
 		row,_,code:=mcp.resource_get(&h.control,view.owner,mcp.resource_kind(tool),a.id,false)
 		if code!="" do return mcp_tool_error(id,tool,code)
 		if read_only,_:=row["read_only"].(json.Boolean);bool(read_only) do return mcp_tool_result(id,"read_only",true)
+		if tool=="artifacts.update" && mcp.resource_present(a,"content") {
+			if code:=mcp_artifact_version_content_check(row,mcp.resource_text(a.fields,"content"));code!="" do return mcp_tool_result(id,code,true)
+		}
 	}
 	sealed:=make(json.Object,context.temp_allocator)
 	fields:=a.fields

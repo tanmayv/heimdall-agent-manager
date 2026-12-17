@@ -7,7 +7,7 @@ import "core:encoding/json"
 @(test)
 test_resource_scopes_never_imply_read_write_or_approval :: proc(t:^testing.T) {
 	for resource in ([]struct {read_scope,write_scope:string,reads,writes:[]string}{
-		{"mcp:chains mcp:artifacts:read","mcp:chains mcp:artifacts:write",([]string{"artifacts.list","artifacts.get"}),([]string{"artifacts.create","artifacts.update","artifacts.delete"})},
+		{"mcp:chains mcp:artifacts:read","mcp:chains mcp:artifacts:write",([]string{"artifacts.list","artifacts.get","artifacts.versions","artifacts.comments.list"}),([]string{"artifacts.create","artifacts.update","artifacts.delete","artifacts.comments.create","artifacts.comments.resolve"})},
 		{"mcp:chains mcp:memories:read","mcp:chains mcp:memories:write",([]string{"memories.list","memories.get"}),([]string{"memories.create","memories.update","memories.archive"})},
 		{"mcp:chains mcp:projects:read","mcp:chains mcp:projects:write",([]string{"projects.list","projects.get"}),([]string{"projects.create","projects.update","projects.archive"})},
 		{"mcp:chains mcp:issues:read","mcp:chains mcp:issues:write",([]string{"issues.list","issues.get"}),([]string{"issues.create","issues.update","issues.delete","issues.comment"})},
@@ -16,6 +16,40 @@ test_resource_scopes_never_imply_read_write_or_approval :: proc(t:^testing.T) {
 		for tool in resource.writes {testing.expect(t,scope_allows_tool(resource.write_scope,tool));testing.expect(t,!scope_allows_tool(resource.read_scope,tool));testing.expect(t,!scope_allows_tool(DELEGATION_SCOPE,tool))}
 		testing.expect(t,!scope_allows_tool(resource.write_scope,"memories.approve"))
 	}
+}
+
+// REQ-ART-P5: versions/comments.list are reads; a new version and the comment
+// tools are guarded by base_version or nothing, never expected_revision; their
+// digests bind every input that changes the write.
+@(test)
+test_artifact_version_and_comment_tools :: proc(t:^testing.T) {
+	context.allocator=context.temp_allocator
+	for tool in ([]string{"artifacts.versions","artifacts.comments.list","artifacts.comments.create","artifacts.comments.resolve"}) {testing.expect(t,resource_tool(tool));testing.expect_value(t,resource_kind(tool),"artifact")}
+	for tool in ([]string{"artifacts.versions","artifacts.comments.list"}) do testing.expect(t,!resource_write(tool))
+	for tool in ([]string{"artifacts.comments.create","artifacts.comments.resolve","artifacts.update"}) do testing.expect(t,resource_write(tool))
+	rename:=Resource_Arguments{id="art_a",request_id="r"}
+	version:=rename;version.base_version=2
+	for key,i in RESOURCE_KEYS do if key=="base_version" do version.present|=u64(1)<<u64(i)
+	testing.expect(t,resource_revision_guarded("artifacts.update",rename))
+	testing.expect(t,!resource_revision_guarded("artifacts.update",version))
+	testing.expect(t,!resource_revision_guarded("artifacts.comments.resolve",rename))
+	testing.expect(t,resource_revision_guarded("artifacts.delete",rename))
+	// Version digests bind base_version, content and change_summary.
+	version.fields=json.Object{"content"=json.String("v3")}
+	digest:=resource_write_digest(version)
+	other:=version;other.base_version=3;testing.expect(t,resource_write_digest(other)!=digest)
+	other=version;other.fields=json.Object{"content"=json.String("v3"),"change_summary"=json.String("why")};testing.expect(t,resource_write_digest(other)!=digest)
+	// Comment digests bind anchor structure, quotes, mentions and the thread.
+	set :: proc(a:^Resource_Arguments,keys:..string) {for key in keys do for k,i in RESOURCE_KEYS do if k==key do a.present|=u64(1)<<u64(i)}
+	comment:=Resource_Arguments{id="art_a",request_id="c",anchor_kind="text",anchor=json.Object{"line_start"=json.Integer(1)},fields=json.Object{"body"=json.String("b"),"text_quote"=json.String("q")}}
+	set(&comment,"artifact_id","request_id","body","anchor_kind","anchor","text_quote")
+	base:=resource_write_digest(comment)
+	moved:=comment;moved.anchor=json.Object{"line_start"=json.Integer(2)};testing.expect(t,resource_write_digest(moved)!=base)
+	quoted:=comment;quoted.fields=json.Object{"body"=json.String("b"),"text_quote"=json.String("other")};testing.expect(t,resource_write_digest(quoted)!=base)
+	mentioned:=comment;mentioned.mentions=[]Resource_Mention{{"instance","inst_a"}};testing.expect(t,resource_write_digest(mentioned)!=base)
+	reordered:=comment;reordered.anchor=json.Object{"line_start"=json.Integer(1)};testing.expect_value(t,resource_write_digest(reordered),base)
+	resolve:=Resource_Arguments{id="art_a",request_id="s",thread_id="ath_a"};set(&resolve,"artifact_id","request_id","thread_id")
+	reopen:=resolve;reopen.reopen=true;testing.expect(t,resource_write_digest(reopen)!=resource_write_digest(resolve))
 }
 
 @(test)

@@ -3,20 +3,46 @@
  * parsing rules can be executed directly by tests.
  */
 import { artifactGlyphSvg } from './artifactLinkGlyph';
+import {
+  ARTIFACT_VERSION_SUFFIX_PATTERN,
+  artifactPageHash,
+  artifactVersionFromSearch,
+  parseArtifactVersion,
+  type ArtifactRef,
+} from '../utils/artifactRef';
+
+export type { ArtifactRef } from '../utils/artifactRef';
 
 export const ARTIFACT_ID_PATTERN = 'art_[0-9A-Za-z][0-9A-Za-z_]*';
-const ARTIFACT_URI_PATTERN = `artifact://(${ARTIFACT_ID_PATTERN})`;
-const ARTIFACT_TOKEN_RE = new RegExp(`(^|[^"'>])(${ARTIFACT_URI_PATTERN})`, 'g');
+// `artifact://<id>` resolves to the latest version; `artifact://<id>@vN` pins N (REQ-ART-V5).
+const ARTIFACT_URI_PATTERN = `artifact://(${ARTIFACT_ID_PATTERN})(?:${ARTIFACT_VERSION_SUFFIX_PATTERN})?`;
+// The (?![\w@]) keeps a malformed suffix (`@v0`, `@v01`, `@vx`) from linking the
+// artifact while leaving the rest as text, which would silently open "latest".
+const ARTIFACT_TOKEN_RE = new RegExp(`(^|[^"'>])(${ARTIFACT_URI_PATTERN})(?![\\w@])`, 'g');
 const ARTIFACT_MARKDOWN_LINK_RE = new RegExp(`\\[([^\\]\\n]+)\\]\\((${ARTIFACT_URI_PATTERN})\\)`, 'g');
-const ARTIFACT_URI_ONLY_RE = new RegExp(`^artifact://(${ARTIFACT_ID_PATTERN})$`);
+const ARTIFACT_URI_ONLY_RE = new RegExp(`^${ARTIFACT_URI_PATTERN}$`);
 // The app's own artifact page, on any host and with or without hash routing:
 // `https://host/#/library/artifacts/art_x`, `https://host/library/artifacts/art_x`, `#/library/artifacts/art_x`.
-const ARTIFACT_PAGE_URL_RE = new RegExp(`^(?:https?://[^\\s/]+(?:/[^\\s#]*)?)?(?:#)?/library/artifacts/(${ARTIFACT_ID_PATTERN})/?(?:[?#][^\\s]*)?$`);
+// A `?v=N` query pins the version.
+const ARTIFACT_PAGE_URL_RE = new RegExp(`^(?:https?://[^\\s/]+(?:/[^\\s#]*)?)?(?:#)?/library/artifacts/(${ARTIFACT_ID_PATTERN})/?(\\?[^\\s#]*)?(?:#[^\\s]*)?$`);
 // A bare artifact ID as the Hub issues it (`art_` and hex), so snake_case words like `art_history` stay text.
-const BARE_ARTIFACT_ID_RE = /(^|[^\w/:#-])(art_[0-9a-f]{12,32})(?![\w-])/g;
+// `art_<hex>@vN` (the ham-ctl id argument form) pins the version too.
+const BARE_ARTIFACT_ID_RE = new RegExp(`(^|[^\\w/:#-])(art_[0-9a-f]{12,32})(?:${ARTIFACT_VERSION_SUFFIX_PATTERN})?(?![\\w@-])`, 'g');
+const BARE_ARTIFACT_ID_ONLY_RE = new RegExp(`^(art_[0-9a-f]{12,32})(?:${ARTIFACT_VERSION_SUFFIX_PATTERN})?$`);
+
+function refOf(artifactId: string, version: string | undefined): ArtifactRef {
+  return { artifactId, versionNo: parseArtifactVersion(version) };
+}
+
+/** The artifact (and pinned version, from `?v=N`) of a link to the app's artifact page. */
+export function artifactRefFromPageUrl(url: string): ArtifactRef | null {
+  const match = String(url || '').match(ARTIFACT_PAGE_URL_RE);
+  if (!match?.[1]) return null;
+  return { artifactId: match[1], versionNo: artifactVersionFromSearch(match[2] || '') };
+}
 
 export function artifactIdFromPageUrl(url: string): string {
-  return String(url || '').match(ARTIFACT_PAGE_URL_RE)?.[1] || '';
+  return artifactRefFromPageUrl(url)?.artifactId || '';
 }
 
 export const RESOURCE_ID_PREFIXES = ['agt_', 'iss_', 'inst_', 'mem_', 'proj_', 'chain_', 'act_', 'sh_'] as const;
@@ -77,9 +103,24 @@ export function autolinkResourceIds(html: string): string {
   }).join('');
 }
 
-export function artifactIdFromUri(value: string): string {
+/** `artifact://<id>` (latest) or `artifact://<id>@vN` (pinned); null for anything else. */
+export function artifactRefFromUri(value: string): ArtifactRef | null {
   const match = String(value || '').trim().match(ARTIFACT_URI_ONLY_RE);
-  return match?.[1] || '';
+  return match?.[1] ? refOf(match[1], match[2]) : null;
+}
+
+export function artifactIdFromUri(value: string): string {
+  return artifactRefFromUri(value)?.artifactId || '';
+}
+
+/**
+ * Any written artifact reference: `artifact://<id>[@vN]`, a link to the artifact page
+ * (`?v=N` pins), or a bare Hub ID (`art_<hex>[@vN]`).
+ */
+export function artifactRefFromText(value: string): ArtifactRef | null {
+  const ref = String(value || '').trim();
+  const bare = ref.match(BARE_ARTIFACT_ID_ONLY_RE);
+  return artifactRefFromUri(ref) || artifactRefFromPageUrl(ref) || (bare ? refOf(bare[1], bare[2]) : null);
 }
 
 export function escapeHtml(value: string): string {
@@ -105,11 +146,18 @@ export function normalizeMarkdownSource(source: string): string {
  * An artifact reference as an inline link: a glyph for its kind, then its name (the ID
  * until MarkdownBody loads the name). It opens the artifact page in this window or app.
  */
-function createArtifactLinkHtml(artifactId: string, initialLabelHtml = '', placeholder = false): string {
-  const id = escapeHtml(artifactId);
+function createArtifactLinkHtml(ref: ArtifactRef, initialLabelHtml = '', placeholder = false): string {
+  const id = escapeHtml(ref.artifactId);
+  const version = ref.versionNo;
   const label = placeholder ? `<span data-artifact-label="true" data-artifact-placeholder="true">Open</span>` : `<span data-artifact-label="true">${initialLabelHtml || id}</span>`;
-  return `<a href="#/library/artifacts/${id}" data-artifact-id="${id}" data-artifact-link="true" data-debug-id="artifact-link-${id}${placeholder ? '-code' : ''}" title="Open artifact" class="artifact-link ${LINK_CLASS}">`
-    + `<span data-artifact-glyph="true" aria-hidden="true" class="mr-1 inline-block align-[-2px]">${artifactGlyphSvg('file')}</span>${label}</a>`;
+  // A pinned link says which version it opens; the badge sits outside the label, so the
+  // name lookup in MarkdownBody (which replaces an ID label) never drops it.
+  const versionBadge = version != null ? `<span data-artifact-version-badge="true" class="ml-1 font-mono text-[0.85em] text-muted">v${version}</span>` : '';
+  const versionAttr = version != null ? ` data-artifact-version="${version}"` : '';
+  const debugId = `artifact-link-${id}${version != null ? `-v${version}` : ''}${placeholder ? '-code' : ''}`;
+  const title = version != null ? `Open artifact version ${version}` : 'Open artifact';
+  return `<a href="${escapeHtml(artifactPageHash({ artifactId: ref.artifactId, versionNo: version }))}" data-artifact-id="${id}"${versionAttr} data-artifact-link="true" data-debug-id="${debugId}" title="${title}" class="artifact-link ${LINK_CLASS}">`
+    + `<span data-artifact-glyph="true" aria-hidden="true" class="mr-1 inline-block align-[-2px]">${artifactGlyphSvg('file')}</span>${label}${versionBadge}</a>`;
 }
 
 /**
@@ -117,10 +165,9 @@ function createArtifactLinkHtml(artifactId: string, initialLabelHtml = '', place
  * and gets a link right after it, reading "Open" until the artifact's name loads.
  */
 function codeArtifactLink(code: string): string {
-  const ref = code.trim();
-  const artifactId = artifactIdFromUri(ref) || artifactIdFromPageUrl(ref) || (/^art_[0-9a-f]{12,32}$/.test(ref) ? ref : '');
-  if (!artifactId) return '';
-  return ' ' + createArtifactLinkHtml(artifactId, '', true);
+  const ref = artifactRefFromText(code);
+  if (!ref) return '';
+  return ' ' + createArtifactLinkHtml(ref, '', true);
 }
 
 // Inline placeholders: `\u0000<n>\u0000` stands for already-rendered HTML (code
@@ -174,23 +221,26 @@ function renderInline(text: string): string {
   // 2. Artifact links/tokens, markdown links, then bare URLs — all stashed whole so
   //    `_` / `*` inside a URL can never become emphasis.
   //    A link or URL to the app's own artifact page is an artifact link too, so it opens here.
-  s = s.replace(ARTIFACT_MARKDOWN_LINK_RE, (_m, label, _link, artifactId) => keep(createArtifactLinkHtml(artifactId, renderEmphasis(label))));
-  s = s.replace(ARTIFACT_TOKEN_RE, (_m, prefix, _link, artifactId) => `${prefix}${keep(createArtifactLinkHtml(artifactId))}`);
+  s = s.replace(ARTIFACT_MARKDOWN_LINK_RE, (_m, label, _link, artifactId, version) => keep(createArtifactLinkHtml(refOf(artifactId, version), renderEmphasis(label))));
+  s = s.replace(ARTIFACT_TOKEN_RE, (_m, prefix, _link, artifactId, version) => `${prefix}${keep(createArtifactLinkHtml(refOf(artifactId, version)))}`);
+  // URLs were HTML-escaped above (`&` -> `&amp;`), so a page link's query is unescaped
+  // before its `?v=N` is read.
+  const pageRef = (url: string) => artifactRefFromPageUrl(url.replace(/&amp;/g, '&'));
   s = s.replace(/\[([^\]\n]+)\]\(((?:https?:\/\/|#|\/(?![\/\\]))(?:[^\s()]|\([^\s()]*\))+)\)/g, (_m, label: string, url: string) => {
-    const artifactId = artifactIdFromPageUrl(url);
-    if (artifactId) return keep(createArtifactLinkHtml(artifactId, renderEmphasis(label)));
+    const ref = pageRef(url);
+    if (ref) return keep(createArtifactLinkHtml(ref, renderEmphasis(label)));
     const targetRel = /^https?:\/\//i.test(url) ? ' target="_blank" rel="noreferrer"' : '';
     return keep(`<a href="${url}"${targetRel} class="${LINK_CLASS}">${renderEmphasis(label)}</a>`);
   });
   s = s.replace(/(^|[^\w/])(https?:\/\/[^\s\u0000]+)/g, (_m, prefix: string, raw: string) => {
     const { url, tail } = splitUrlTail(raw);
     if (!/^https?:\/\/[^/]/.test(url)) return `${prefix}${raw}`;
-    const artifactId = artifactIdFromPageUrl(url);
-    if (artifactId) return `${prefix}${keep(createArtifactLinkHtml(artifactId))}${tail}`;
+    const ref = pageRef(url);
+    if (ref) return `${prefix}${keep(createArtifactLinkHtml(ref))}${tail}`;
     return `${prefix}${keep(`<a href="${url}" target="_blank" rel="noreferrer" class="${LINK_CLASS}">${url}</a>`)}${tail}`;
   });
 
-  s = s.replace(BARE_ARTIFACT_ID_RE, (_m, prefix: string, artifactId: string) => `${prefix}${keep(createArtifactLinkHtml(artifactId))}`);
+  s = s.replace(BARE_ARTIFACT_ID_RE, (_m, prefix: string, artifactId: string, version: string | undefined) => `${prefix}${keep(createArtifactLinkHtml(refOf(artifactId, version)))}`);
 
   // 3. Quotations. Only an OPENING ‘ (U+2018) starts a curly quote and the closing ’
   //    must not run into a letter, so typographic apostrophes (I’m, I’ll, workers’)

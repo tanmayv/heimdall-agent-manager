@@ -33,6 +33,7 @@ mcp_argument_sample :: proc(tool,field:string)->json.Value {
 	case "agent_instance_id":return json.String("inst_a")
 	case "application_id":return json.String("fleet_apply_a")
 	case "artifact_id":return json.String("art_a")
+	case "thread_id":return json.String("ath_a")
 	case "bridge_id":return json.String("brg_a")
 	case "chain_id":return json.String("chain_a")
 	case "issue_id":return json.String("iss_a")
@@ -62,7 +63,9 @@ mcp_argument_minimum :: proc(tool:MCP_Tool_Schema)->json.Object {
 	extra:[]string
 	switch tool.name {
 	case "tasks.update","chains.update","memories.update","issues.update":extra=[]string{"title"}
-	case "projects.update","agents.update","artifacts.update","apps.update":extra=[]string{"name"}
+	case "projects.update","agents.update","apps.update":extra=[]string{"name"}
+	// The rename mode; a new version (content + base_version) needs no revision.
+	case "artifacts.update":extra=[]string{"name","expected_revision"}
 	case "chains.configure":extra=[]string{"max_parallel"}
 	// provider, provider_profile and model, unless provider_group_id stands in.
 	case "instances.create","instances.reconfigure":extra=[]string{"provider","provider_profile","model"}
