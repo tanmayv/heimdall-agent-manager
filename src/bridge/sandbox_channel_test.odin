@@ -1,9 +1,12 @@
 #+build !windows
 package main
 
+import "base:runtime"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
+import "core:time"
 import local_socket "odin_test:lib/local_socket"
 import sandboxchan "odin_test:lib/sandboxchan"
 
@@ -181,4 +184,129 @@ test_sandbox_channel_retired_channel_drops_late_replies :: proc(t: ^testing.T) {
 	local_socket.close(box)
 	bridge_sandbox_channel_close("inst_sbx_late")
 	local_socket.close(box2)
+}
+
+// Review round 2: keys the hub reads with a nested lookup are caught at any depth.
+@(test)
+test_sandbox_channel_nested_keys_refused_or_stripped :: proc(t: ^testing.T) {
+	conn := Caller_Conn{transport = .Channel}
+	for p in ([]string{
+		`{"task_id":"t","verdict":"approve","x":{"on_behalf_of":"user"}}`,
+		`{"task_id":"t","data":{"on_behalf_of":"user"}}`,
+		`{"task_id":"t","params":{"deep":{"on_behalf_of":"user"}}}`,
+		`{"task_id":"t","payload":[{"on_behalf_of":"user"}]}`,
+	}) {
+		_, r, _ := bridge_sandbox_channel_admit(&conn, "agent.review.post", p)
+		testing.expectf(t, r, "nested on_behalf_of refused: %s", p)
+	}
+	out, r2, _ := bridge_sandbox_channel_admit(&conn, "agent.lease.submit", `{"summary":"s","x":{"vcs_base":"abc","vcs":{"head":"h"},"keep":1},"list":[{"cwd":"/x"}]}`)
+	testing.expect(t, !r2, "submit allowed")
+	for key in ([]string{"vcs_base", `"vcs"`, "cwd"}) do testing.expectf(t, !strings.contains(out, key), "nested %s stripped: %s", key, out)
+	testing.expect(t, strings.contains(out, `"keep":1`) && strings.contains(out, `"summary":"s"`), "other nested params kept")
+}
+
+// An allowlisted verb is served as the channel's instance whatever token the
+// request carries; a rotated launch key gets nothing.
+@(test)
+test_sandbox_channel_allowed_verb_served_as_channel_instance :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hash := caller_test_record("inst_sbx_served", "hlat_sbx_served")
+	other := caller_test_record("inst_sbx_foreign", "hlat_sbx_foreign")
+	defer caller_test_forget("inst_sbx_served", hash)
+	defer caller_test_forget("inst_sbx_foreign", other)
+	box, ok := bridge_sandbox_channel_open("inst_sbx_served", hash, "c", "p")
+	if !testing.expect(t, ok, "open") do return
+	defer { bridge_sandbox_channel_close("inst_sbx_served"); local_socket.close(box) }
+	w := sandboxchan.Writer{sock = box}
+	testing.expect(t, sandboxchan.write_frame(&w, 1, `{"v":1,"id":"s","token":"hlat_sbx_foreign","method":"agent.vault.status","params":{}}`), "send")
+	_, reply, rok := sandboxchan.read_frame(box, context.temp_allocator)
+	testing.expect(t, rok && !strings.contains(reply, "unauthenticated") && !strings.contains(reply, "capability_refused"), "served as the channel instance")
+	caller_test_invalidate(hash)
+	testing.expect(t, sandboxchan.write_frame(&w, 2, `{"v":1,"id":"s2","method":"agent.vault.status","params":{}}`), "send 2")
+	_, reply2, _ := sandboxchan.read_frame(box, context.temp_allocator)
+	testing.expectf(t, strings.contains(reply2, "unauthenticated"), "rotated launch key resolves nothing: %s", reply2)
+}
+
+@(private = "file")
+slow_serve_hook :: proc() { time.sleep(300 * time.Millisecond) }
+
+// More than SANDBOX_CHANNEL_MAX_IN_FLIGHT concurrent requests: the excess is
+// answered busy at once; an oversized request frame closes the channel.
+@(test)
+test_sandbox_channel_in_flight_cap_and_oversized_frame :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hash := caller_test_record("inst_sbx_cap", "hlat_sbx_cap")
+	defer caller_test_forget("inst_sbx_cap", hash)
+	box, ok := bridge_sandbox_channel_open("inst_sbx_cap", hash, "c", "p")
+	if !testing.expect(t, ok, "open") do return
+	sandbox_channel_serve_hook = slow_serve_hook
+	defer sandbox_channel_serve_hook = nil
+	w := sandboxchan.Writer{sock = box}
+	n := SANDBOX_CHANNEL_MAX_IN_FLIGHT + 4
+	for i in 0 ..< n do sandboxchan.write_frame(&w, u32(i + 1), `{"v":1,"id":"c","method":"agent.vault.status","params":{}}`)
+	busy := 0
+	for _ in 0 ..< n {
+		_, reply, rok := sandboxchan.read_frame(box, context.temp_allocator)
+		if !rok do break
+		if strings.contains(reply, `"busy"`) do busy += 1
+	}
+	testing.expectf(t, busy >= 4, "excess requests answered busy (%d)", busy)
+	// A frame over the request cap ends the channel (EOF on the box end).
+	header: [8]byte
+	sandboxchan.put_u32(header[0:4], 2 * 1024 * 1024)
+	sandboxchan.put_u32(header[4:8], 99)
+	testing.expect(t, sandboxchan.send_all(box, header[:]), "send oversized header")
+	_, _, alive := sandboxchan.read_frame(box, context.temp_allocator)
+	testing.expect(t, !alive, "oversized frame closes the channel")
+	local_socket.close(box)
+	bridge_sandbox_channel_close("inst_sbx_cap")
+}
+
+@(private = "file")
+Blocked_Writer :: struct { ch: ^Sandbox_Channel, done: sync.Sema }
+
+@(private = "file")
+blocked_writer_proc :: proc(b: ^Blocked_Writer) {
+	big := strings.repeat("x", 8 * 1024 * 1024, runtime.heap_allocator())
+	_ = bridge_sandbox_channel_reply(b.ch, 5, big)
+	delete(big, runtime.heap_allocator())
+	sync.sema_post(&b.done)
+}
+
+@(private = "file")
+Open_Job :: struct { hash: string, box: local_socket.Socket, done: sync.Sema }
+
+@(private = "file")
+open_job_proc :: proc(j: ^Open_Job) {
+	j.box, _ = bridge_sandbox_channel_open("inst_sbx_wedge", j.hash, "c", "p")
+	sync.sema_post(&j.done)
+}
+
+// A box that stops reading must not wedge the registry: superseding a channel
+// whose writer is blocked in send returns promptly.
+@(test)
+test_sandbox_channel_blocked_writer_does_not_wedge_registry :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hash := caller_test_record("inst_sbx_wedge", "hlat_sbx_wedge")
+	defer caller_test_forget("inst_sbx_wedge", hash)
+	box, ok := bridge_sandbox_channel_open("inst_sbx_wedge", hash, "c", "p")
+	if !testing.expect(t, ok, "open") do return
+	old := sandbox_channel_test_lookup("inst_sbx_wedge")
+	sandbox_channel_test_hold(old)
+	b := new(Blocked_Writer, runtime.heap_allocator())
+	b.ch = old
+	thread.run_with_poly_data(b, blocked_writer_proc) // never read by the box: blocks in send
+	time.sleep(200 * time.Millisecond)
+	j := new(Open_Job, runtime.heap_allocator())
+	j.hash = hash
+	thread.run_with_poly_data(j, open_job_proc)
+	testing.expect(t, sync.sema_wait_with_timeout(&j.done, 3 * time.Second), "supersede returns while a writer is blocked")
+	testing.expect(t, sync.sema_wait_with_timeout(&b.done, 3 * time.Second), "the blocked send fails after shutdown")
+	sandbox_channel_test_drop(old)
+	local_socket.close(box)
+	bridge_sandbox_channel_close("inst_sbx_wedge")
+	local_socket.close(j.box)
 }

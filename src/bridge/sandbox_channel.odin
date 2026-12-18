@@ -63,8 +63,11 @@ sandbox_channel_release :: proc(ch: ^Sandbox_Channel) {
 @(private = "file")
 sandbox_channel_retire_locked :: proc(ch: ^Sandbox_Channel) {
 	ch.closed = true
-	sandboxchan.writer_close(&ch.writer)
+	// Shut the socket down FIRST: a serve thread blocked in send (a box that
+	// stopped reading) then fails and releases the writer mutex, so taking it
+	// below never waits on the box while the registry mutex is held.
 	local_socket.shutdown(ch.sock, .Both)
+	sandboxchan.writer_close(&ch.writer)
 }
 
 // bridge_sandbox_channel_open creates the channel for one launch of instance_id
@@ -171,6 +174,7 @@ bridge_sandbox_channel_serve_one :: proc(req: ^Sandbox_Channel_Request) {
 	defer caller_conn_destroy(&conn)
 	sandbox_channel_current_request = true
 	defer sandbox_channel_current_request = false
+	if sandbox_channel_serve_hook != nil do sandbox_channel_serve_hook()
 	reply := bridge_local_endpoint_handle_jsonl_line(req.line, &conn)
 	defer delete(reply)
 	_ = bridge_sandbox_channel_reply(req.ch, req.stream_id, reply)
@@ -210,6 +214,39 @@ SANDBOX_RECALL_SCOPES :: []string{"task-chain", "task", "comment", "message"}
 // lease VCS enrichment is skipped for channel callers (agent_taskv2_vcs.odin).
 SANDBOX_LEASE_HOST_PATH_PARAMS :: []string{"cwd", "workdir", "placement_workdir", "vcs", "vcs_base", "repo", "repo_path", "project_path", "path"}
 
+// json_has_key_deep reports whether key appears as an object key at any depth.
+// The hub reads some params with a nested lookup (jsonx.find_value), so a key
+// hidden under another object must count (review finding).
+json_has_key_deep :: proc(v: json.Value, key: string) -> bool {
+	#partial switch x in v {
+	case json.Object:
+		if key in x do return true
+		for _, child in x do if json_has_key_deep(child, key) do return true
+	case json.Array:
+		for child in x do if json_has_key_deep(child, key) do return true
+	}
+	return false
+}
+
+// json_remove_keys_deep deletes every occurrence of keys at any depth; it
+// returns true when something was removed.
+json_remove_keys_deep :: proc(v: ^json.Value, keys: []string) -> bool {
+	removed := false
+	#partial switch &x in v {
+	case json.Object:
+		for key in keys {
+			if key in x {
+				delete_key(&x, key)
+				removed = true
+			}
+		}
+		for _, &child in x do if json_remove_keys_deep(&child, keys) do removed = true
+	case json.Array:
+		for &child in x do if json_remove_keys_deep(&child, keys) do removed = true
+	}
+	return removed
+}
+
 sandbox_channel_method_allowed :: proc(method: string) -> bool {
 	for m in SANDBOX_CHANNEL_METHODS do if m == method do return true
 	return false
@@ -227,20 +264,14 @@ bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string)
 	case "agent.review.post":
 		// A boxed agent never records a verdict for the user (spec §2/§5.3). The
 		// key is checked after JSON decoding, so escaped spellings are caught.
-		if "on_behalf_of" in object do return "", true, "sandboxed agents cannot post a review on behalf of the user"
+		if json_has_key_deep(value, "on_behalf_of") do return "", true, "sandboxed agents cannot post a review on behalf of the user"
 	case "agent.recall", "agent.search":
 		return sandbox_channel_scope_query(conn, object)
 	case "agent.lease.next", "agent.lease.claim", "agent.lease.heartbeat", "agent.lease.submit",
 	     "agent.lease.handoff", "agent.lease.block", "agent.lease.switch", "agent.lease.withdraw":
-		stripped := false
-		for key in SANDBOX_LEASE_HOST_PATH_PARAMS {
-			if key in object {
-				delete_key(&object, key)
-				stripped = true
-			}
-		}
-		if stripped {
-			out, merr := json.marshal(object, allocator = ta)
+		// At every depth: the hub reads vcs_base/vcs with nested lookups.
+		if json_remove_keys_deep(&value, SANDBOX_LEASE_HOST_PATH_PARAMS) {
+			out, merr := json.marshal(value, allocator = ta)
 			if merr != nil do return "", true, "cannot rewrite lease params"
 			return string(out), false, ""
 		}
@@ -283,6 +314,10 @@ sandbox_channel_scope_query :: proc(conn: ^Caller_Conn, object: json.Object) -> 
 }
 
 // ---- test seams -----------------------------------------------------------------
+
+// sandbox_channel_serve_hook runs before each request is dispatched (tests only:
+// holds requests in flight).
+sandbox_channel_serve_hook: proc()
 
 sandbox_channel_test_set_current :: proc(on: bool) { sandbox_channel_current_request = on }
 
