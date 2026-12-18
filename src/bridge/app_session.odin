@@ -768,7 +768,11 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 	bridge_shell_output_sweep_if_due()
 	socket, daemon_ok := bridge_pty_host_ensure_daemon()
 	if !daemon_ok do return 0, 0, "pty_host_unreachable", ""
-	if decision == .Restart do _ = bridge_pty_host_close(socket, start.session_id)
+	// REQ-VOICE-1: .New and .Restart both mean this bridge runs nothing it knows under this id, yet
+	// the pty-host may still hold an entry for it (a surviving daemon keeps an exited one for an hour
+	// after the bridge forgot the session, and a daemon without REQ-VOICE-2 refuses to spawn over
+	// it). Close it first; the daemon refusing to close an id it does not know is harmless.
+	_ = bridge_pty_host_close(socket, start.session_id)
 	if plan.port > 0 && !app_port_wait_free(plan.port) {
 		app_port_forget(start.run_id, start.process)
 		return 0, 0, "app_port_in_use", ""

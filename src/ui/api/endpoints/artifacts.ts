@@ -16,6 +16,15 @@ import {
   base64ToBytes,
   bytesToBase64,
 } from '../../utils/vaultContent';
+import {
+  normalizeArtifactVersion,
+  openVersionSummary,
+  sortVersionsNewestFirst,
+  versionConflictOf,
+  type ArtifactVersion,
+} from '../../utils/artifactVersions';
+
+export type { ArtifactVersion } from '../../utils/artifactVersions';
 
 type ArtifactAuthArgs = {
   daemonUrl?: string;
@@ -85,42 +94,58 @@ type ArtifactTextContentArgs = ArtifactAuthArgs & {
 
 type ArtifactRollbackArgs = ArtifactAuthArgs & {
   artifactId: string;
-  versionNo: number;
-  changeReason?: string;
+  /** The version whose payload becomes the new head. */
+  targetVersion: number;
+  /** The head the user saw; a concurrent write makes the Hub answer 409 version_conflict. */
+  baseVersion?: number | null;
+  /** Plaintext; sealed here before it leaves the browser (omitted when the vault is locked). */
+  changeSummary?: string;
 };
 
-type ArtifactAnnotationsArgs = ArtifactAuthArgs & {
+type ArtifactVersionCreateArgs = ArtifactAuthArgs & {
   artifactId: string;
-  versionNo?: number | null;
+  baseVersion: number;
+  /** Plaintext; sealed here before it leaves the browser. */
+  changeSummary?: string;
+  /** Exactly one payload source. Text is sealed as text, anything else as bytes. */
+  content?: string;
+  contentBase64?: string;
+  file?: Blob | null;
+  mime?: string;
+  contentType?: string;
+  ext?: string;
 };
 
-type CreateArtifactAnnotationArgs = ArtifactAuthArgs & {
+export type ArtifactVersionsResult = {
   artifactId: string;
-  versionNo?: number | null;
-  contextType: string;
-  contextJson: unknown;
-  comment: string;
+  /** Newest first. */
+  versions: ArtifactVersion[];
+  /** More versions exist than were fetched (only past ARTIFACT_VERSION_FETCH_LIMIT). */
+  truncated: boolean;
 };
 
-type UpdateArtifactAnnotationArgs = ArtifactAuthArgs & {
-  annotationId: string;
-  artifactId: string;
-  versionNo?: number | null;
-  comment: string;
-};
+/** Versions fetched for the switcher: 5 pages of the Hub's 200-row maximum. */
+export const ARTIFACT_VERSION_PAGE_LIMIT = 200;
+export const ARTIFACT_VERSION_FETCH_LIMIT = 1000;
 
-type DeleteArtifactAnnotationArgs = ArtifactAuthArgs & {
-  annotationId: string;
-  artifactId: string;
-  versionNo?: number | null;
-};
+/** A payload or change summary would leave the browser unsealed: refused, never sent. */
+export const ARTIFACT_VAULT_LOCKED_MESSAGE = 'Unlock the vault to save a new version: its content and summary are encrypted on this device.';
+
+/**
+ * ArtifactContent tag for one fetch. The head (no version) is invalidated when a new
+ * version lands; a pinned version's bytes are immutable, so its tag is separate and a
+ * new head never refetches it.
+ */
+export function artifactContentTag(artifactId: string, versionNo?: number | null) {
+  return { type: 'ArtifactContent' as const, id: versionNo == null ? artifactId : `${artifactId}@v${versionNo}` };
+}
 
 function isBrowserAmbientAuth(): boolean {
   if (typeof window === 'undefined') return false;
   return window.location.protocol === 'http:' || window.location.protocol === 'https:';
 }
 
-function auth(session: any) {
+export function artifactRequestAuth(session: any) {
   // Hub v1 artifact endpoints should be auth-mode neutral. In the routed
   // Authentik app (and the Electron window, which loads the Hub UI origin),
   // same-origin cookies authenticate relative /api/v1 requests. Do not pass legacy
@@ -131,6 +156,7 @@ function auth(session: any) {
   if (token === 'v1' || (!token && isBrowserAmbientAuth())) return { daemonUrl: '', clientToken: '' };
   return { daemonUrl: session.daemonUrl, clientToken: token };
 }
+const auth = artifactRequestAuth;
 
 function artifactIdOf(row: any, fallback = '') {
   return String(row?.artifact_id || row?.artifactId || fallback || '');
@@ -142,10 +168,6 @@ function projectListTag(projectId = '') {
 
 function originListTag(originRef = '') {
   return `ORIGIN:${originRef || 'NONE'}`;
-}
-
-function annotationScopeTag(artifactId: string, versionNo?: number | null) {
-  return `${artifactId}:${versionNo == null ? 'HEAD' : versionNo}`;
 }
 
 function stringField(row: any, ...keys: string[]): string {
@@ -238,11 +260,100 @@ function normalizeArtifactResponse(data: any) {
   return { ...data, artifact: normalizeArtifactRecord(raw) };
 }
 
-function normalizeArtifactVersionsResponse(data: any) {
-  const rows = Array.isArray(data?.versions)
-    ? data.versions
-    : (Array.isArray(data?.data?.versions) ? data.data.versions : (Array.isArray(data?.data) ? data.data : []));
-  return { ...data, versions: rows.map((row: any) => normalizeArtifactRecord(row)) };
+function versionRowsOf(data: any): any[] {
+  if (Array.isArray(data?.versions)) return data.versions;
+  if (Array.isArray(data?.data?.versions)) return data.data.versions;
+  if (Array.isArray(data?.data)) return data.data;
+  return Array.isArray(data) ? data : [];
+}
+
+/** The `before` cursor of the next page, or '' when this was the last page. */
+function nextVersionCursor(data: any): string {
+  const page = data?.page || data?.data?.page || data;
+  if (!page?.has_more) return '';
+  return String(page.next_cursor ?? '');
+}
+
+/** The vault key when this device can seal and open vault content, else null. */
+function unlockedVaultKey(state: any) {
+  return state?.vault?.isUnlocked ? getActiveVaultKey() : null;
+}
+
+/**
+ * GET /versions, every page up to ARTIFACT_VERSION_FETCH_LIMIT, newest first, with each
+ * sealed change summary decrypted on this device (REQ-ART-U2). A summary this device
+ * cannot open is reported `summaryLocked`, never shown as ciphertext.
+ */
+export async function loadArtifactVersions(
+  fetchPage: (before: string) => Promise<any>,
+  artifactId: string,
+  decrypt: ((armored: string) => Promise<string>) | null,
+): Promise<ArtifactVersionsResult> {
+  const rows: ArtifactVersion[] = [];
+  let before = '';
+  let truncated = false;
+  for (;;) {
+    const data = await fetchPage(before);
+    for (const row of versionRowsOf(data)) {
+      const version = normalizeArtifactVersion(row, artifactId);
+      if (version) rows.push(version);
+    }
+    const next = nextVersionCursor(data);
+    if (!next || next === before) break;
+    if (rows.length >= ARTIFACT_VERSION_FETCH_LIMIT) { truncated = true; break; }
+    before = next;
+  }
+  const opened = await Promise.all(sortVersionsNewestFirst(rows).map((version) => openVersionSummary(version, decrypt)));
+  return { artifactId, versions: opened, truncated };
+}
+
+/**
+ * Seals a new version's payload for the Hub (vault:v2). Text (a string, or base64 /
+ * Blob bytes that are valid UTF-8 for a text type) is sealed as text, as the viewer
+ * reads it; anything else is sealed as exact bytes. Already-armored payloads pass through.
+ */
+async function sealVersionPayload(args: ArtifactVersionCreateArgs, key: any): Promise<string> {
+  const encode = (value: string) => bytesToBase64(new TextEncoder().encode(value));
+  if (typeof args.content === 'string') {
+    return encode(isVaultArmored(args.content) ? args.content : await encryptVaultText(args.content, key));
+  }
+  let bytes: Uint8Array;
+  if (args.file instanceof Blob) bytes = new Uint8Array(await args.file.arrayBuffer());
+  else if (typeof args.contentBase64 === 'string') bytes = base64ToBytes(args.contentBase64);
+  else throw new Error('A new artifact version needs content.');
+  try {
+    let decoded = '';
+    try { decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { decoded = ''; }
+    if (decoded && isVaultArmored(decoded)) return encode(decoded);
+    const mime = String(args.mime || args.contentType || (args.file as any)?.type || '').toLowerCase();
+    const ext = inferExt('', args.ext);
+    const isText = mime.startsWith('text/') || mime === 'application/json' || ['.md', '.markdown', '.txt', '.json', '.diff', '.patch', '.csv'].includes(ext);
+    return encode(decoded && isText ? await encryptVaultText(decoded, key) : await encryptVaultBytes(bytes, key));
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/** `{artifact, version}` of a version write (POST /versions, /rollback). */
+function versionWriteResult(data: any) {
+  const body = data?.data && typeof data.data === 'object' && !Array.isArray(data.data) ? data.data : data;
+  const artifact = normalizeArtifact(body?.artifact || null);
+  const version = normalizeArtifactVersion(body?.version, artifact?.artifact_id || '');
+  return { artifact, version };
+}
+
+/**
+ * A version write moves the head: refetch the artifact (rows and meta), its version list
+ * and its head content. A 409 version_conflict means someone else moved it, so the same
+ * tags refresh the stale view. Pinned versions' content is immutable and keeps its cache.
+ */
+function versionWriteTags(artifactId: string, error: unknown) {
+  if (error && !versionConflictOf(error)) return [];
+  return [
+    { type: 'Artifact' as const, id: artifactId },
+    { type: 'ArtifactVersions' as const, id: artifactId },
+    artifactContentTag(artifactId),
+  ];
 }
 
 function artifactContentUrl(session: any, artifactId: string, versionNo?: number | null) {
@@ -445,14 +556,15 @@ export const artifactsApi = heimdallApi.injectEndpoints({
       }),
       providesTags: (_result, _error, { artifactId }) => [{ type: 'Artifact' as const, id: artifactId }],
     }),
-    fetchArtifactVersions: build.query<any, ArtifactAuthArgs & { artifactId: string }>({
-      queryFn: withSessionQuery(async ({ artifactId }, { session }) => {
-        if (!artifactId) return { versions: [] };
-        try {
-          return normalizeArtifactVersionsResponse(await daemonApi.fetchArtifactVersions({ ...auth(session), artifactId }));
-        } catch {
-          return { versions: [] };
-        }
+    fetchArtifactVersions: build.query<ArtifactVersionsResult, ArtifactAuthArgs & { artifactId: string }>({
+      queryFn: withSessionQuery(async ({ artifactId }, { session, state }) => {
+        if (!artifactId) return { artifactId, versions: [], truncated: false };
+        const key = unlockedVaultKey(state);
+        return loadArtifactVersions(
+          (before) => daemonApi.fetchArtifactVersions({ ...auth(session), artifactId, before: before || null, limit: ARTIFACT_VERSION_PAGE_LIMIT }),
+          artifactId,
+          key ? (armored) => decryptVaultText(armored, key) : null,
+        );
       }),
       providesTags: (_result, _error, { artifactId }) => [{ type: 'ArtifactVersions' as const, id: artifactId }],
     }),
@@ -484,25 +596,12 @@ export const artifactsApi = heimdallApi.injectEndpoints({
             text = await decryptVaultText(text, activeKey);
           } catch {}
         }
-        return { artifactId, versionNo, text };
+        // `locked`: the payload is sealed and this device cannot open it; `text` is then
+        // the armored value, which callers render through VaultText, never as content.
+        return { artifactId, versionNo, text, locked: isVaultArmored(text) };
       }),
-      providesTags: (_result, _error, { artifactId }) => [{ type: 'ArtifactContent' as const, id: artifactId }],
+      providesTags: (_result, _error, { artifactId, versionNo = null }) => [artifactContentTag(artifactId, versionNo)],
       keepUnusedDataFor: 0,
-    }),
-    fetchArtifactAnnotations: build.query<any, ArtifactAnnotationsArgs>({
-      queryFn: withSessionQuery(async ({ artifactId, versionNo = null }, { session }) => {
-        if (!artifactId) return { annotations: [] };
-        try {
-          const data = await daemonApi.fetchArtifactAnnotations({ ...auth(session), artifactId, versionNo });
-          return { ...data, annotations: Array.isArray(data?.annotations) ? data.annotations : (Array.isArray(data?.data) ? data.data : []) };
-        } catch {
-          return { annotations: [] };
-        }
-      }),
-      providesTags: (_result, _error, { artifactId, versionNo = null }) => [
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: annotationScopeTag(artifactId, versionNo) },
-      ],
     }),
     createArtifact: build.mutation<any, ArtifactCreateArgs>({
       queryFn: withSessionQuery(async (args, { session, state }) => {
@@ -589,7 +688,6 @@ export const artifactsApi = heimdallApi.injectEndpoints({
             { type: 'Artifact' as const, id: artifactId },
             { type: 'ArtifactContent' as const, id: artifactId },
             { type: 'ArtifactVersions' as const, id: artifactId },
-            { type: 'ArtifactAnnotations' as const, id: artifactId },
           ] : []),
         ];
       },
@@ -625,41 +723,42 @@ export const artifactsApi = heimdallApi.injectEndpoints({
           ...(originRef || updated.origin_ref ? [{ type: 'Artifact' as const, id: originListTag(originRef || updated.origin_ref || updated.originRef || '') }] : []),
           { type: 'ArtifactContent' as const, id: artifactId },
           { type: 'ArtifactVersions' as const, id: artifactId },
-          { type: 'ArtifactAnnotations' as const, id: artifactId },
         ];
       },
     }),
-    rollbackArtifact: build.mutation<any, ArtifactRollbackArgs>({
-      queryFn: withSessionQuery(async ({ artifactId, versionNo, changeReason = '' }, { session }) => {
-        return daemonApi.rollbackArtifact({ ...auth(session), artifactId, versionNo, changeReason });
+    // POST /versions (REQ-ART-V2): payload and change summary are sealed on this device
+    // first. A locked vault refuses the write rather than send either in plaintext.
+    createArtifactVersion: build.mutation<any, ArtifactVersionCreateArgs>({
+      queryFn: withSessionQuery(async (args, { session, state }) => {
+        const key = unlockedVaultKey(state);
+        if (!key) throw Object.assign(new Error(ARTIFACT_VAULT_LOCKED_MESSAGE), { code: 'vault_locked' });
+        const summary = String(args.changeSummary || '').trim();
+        const data = await daemonApi.createArtifactVersion({
+          ...auth(session),
+          artifactId: args.artifactId,
+          baseVersion: args.baseVersion,
+          contentBase64: await sealVersionPayload(args, key),
+          changeSummary: summary ? (isVaultArmored(summary) ? summary : await encryptVaultText(summary, key)) : '',
+          mime: args.mime,
+          contentType: args.contentType,
+          ext: args.ext,
+        });
+        return versionWriteResult(data);
       }),
-      invalidatesTags: (_result, _error, { artifactId }) => [
-        { type: 'Artifact' as const, id: artifactId },
-        { type: 'ArtifactContent' as const, id: artifactId },
-        { type: 'ArtifactVersions' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
-      ],
+      invalidatesTags: (_result, error, { artifactId }) => versionWriteTags(artifactId, error),
     }),
-    createArtifactAnnotation: build.mutation<any, CreateArtifactAnnotationArgs>({
-      queryFn: withSessionQuery(async (args, { session }) => daemonApi.createArtifactAnnotation({ ...withoutArtifactAuthArgs(args), ...auth(session) })),
-      invalidatesTags: (_result, _error, { artifactId, versionNo = null }) => [
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: annotationScopeTag(artifactId, versionNo) },
-      ],
-    }),
-    updateArtifactAnnotation: build.mutation<any, UpdateArtifactAnnotationArgs>({
-      queryFn: withSessionQuery(async (args, { session }) => daemonApi.updateArtifactAnnotation({ ...withoutArtifactAuthArgs(args), ...auth(session) })),
-      invalidatesTags: (_result, _error, { artifactId, versionNo = null }) => [
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: annotationScopeTag(artifactId, versionNo) },
-      ],
-    }),
-    deleteArtifactAnnotation: build.mutation<any, DeleteArtifactAnnotationArgs>({
-      queryFn: withSessionQuery(async (args, { session }) => daemonApi.deleteArtifactAnnotation({ ...withoutArtifactAuthArgs(args), ...auth(session) })),
-      invalidatesTags: (_result, _error, { artifactId, versionNo = null }) => [
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: annotationScopeTag(artifactId, versionNo) },
-      ],
+    // POST /rollback (REQ-ART-V4): restores a version as a new head. The Hub copies the
+    // stored (sealed) payload; only the optional summary is sealed here, and it is
+    // dropped rather than sent in plaintext when the vault is locked.
+    rollbackArtifact: build.mutation<any, ArtifactRollbackArgs>({
+      queryFn: withSessionQuery(async ({ artifactId, targetVersion, baseVersion = null, changeSummary = '' }, { session, state }) => {
+        const key = unlockedVaultKey(state);
+        const summary = String(changeSummary || '').trim();
+        const sealed = summary && key ? (isVaultArmored(summary) ? summary : await encryptVaultText(summary, key)) : '';
+        const data = await daemonApi.rollbackArtifact({ ...auth(session), artifactId, targetVersion, baseVersion, changeSummary: sealed });
+        return versionWriteResult(data);
+      }),
+      invalidatesTags: (_result, error, { artifactId }) => versionWriteTags(artifactId, error),
     }),
     deleteArtifact: build.mutation<any, ArtifactAuthArgs & { artifactId: string }>({
       queryFn: withSessionQuery(async ({ artifactId }, { session }) => daemonApi.deleteArtifact({ ...auth(session), artifactId })),
@@ -667,7 +766,6 @@ export const artifactsApi = heimdallApi.injectEndpoints({
         { type: 'Artifact' as const, id: artifactId },
         { type: 'ArtifactContent' as const, id: artifactId },
         { type: 'ArtifactVersions' as const, id: artifactId },
-        { type: 'ArtifactAnnotations' as const, id: artifactId },
       ],
     }),
   }),
@@ -756,4 +854,6 @@ export const {
   useCreateArtifactMutation,
   useUpdateArtifactMutation,
   useDeleteArtifactMutation,
+  useCreateArtifactVersionMutation,
+  useRollbackArtifactMutation,
 } = artifactsApi;

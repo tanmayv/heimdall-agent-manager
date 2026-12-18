@@ -86,6 +86,10 @@ export default defineConfig({
     // DEV ONLY (src/ui/services/localAutoPair.ts): false in every normal build, so
     // the auto-pair code path is dropped from the bundle.
     __HEIMDALL_LOCAL_AUTO_PAIR__: JSON.stringify(process.env.VITE_HEIMDALL_LOCAL_AUTO_PAIR === '1'),
+    // DEV ONLY (src/ui/components/settings/addBridgeInstall.ts): the local hub's API
+    // URL (scripts/local-hub.sh exports it for Vite), so the bridge install command
+    // names the hub rather than the Vite origin. Empty in every normal build.
+    __HEIMDALL_DEV_HUB_URL__: JSON.stringify(process.env.HEIMDALL_HUB_API_URL || ''),
   },
   resolve: {
     alias: [

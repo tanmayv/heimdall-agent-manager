@@ -277,10 +277,12 @@ function renderAuxTabBody({
       return (
         <ArtifactViewer
           artifactId={c.artifactId}
+          versionNo={c.versionNo ?? null}
+          onVersionChange={(versionNo) => onUpdateTab(tab.id, { versionNo })}
           daemonUrl=""
           clientToken="v1"
           embedded={true}
-          onOpenArtifact={(artifactId) => onOpenTab({ type: 'artifact', artifactId })}
+          onOpenArtifact={(artifactId, versionNo) => onOpenTab({ type: 'artifact', artifactId, versionNo: versionNo ?? null })}
         />
       );
     default:

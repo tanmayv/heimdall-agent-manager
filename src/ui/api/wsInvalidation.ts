@@ -11,6 +11,7 @@ import { chatEndpoints } from './endpoints/chats';
 import { agentsApi, patchAgentCachesFromWs } from './endpoints/agents';
 import { agentsLiveApi } from './endpoints/agentsLive';
 import { appChangedTags } from './endpoints/apps';
+import { artifactContentTag } from './endpoints/artifacts';
 import { sidebarApi } from './endpoints/sidebar';
 import { shellListMayContain, shellListTagId, shellsApi, type ShellSessionFacts } from './endpoints/shells';
 import {
@@ -923,6 +924,26 @@ function handleAgentInstanceExtensionChange(dispatch: any, instanceId: string, c
   return false;
 }
 
+/**
+ * Tags an `artifact` resource_changed frame refreshes in open viewers (REQ-ART-C4/U1):
+ * the artifact's metadata and list rows (current_version, size), its version list, and
+ * its HEAD content. A pinned version's content (`<id>@vN`) is immutable and is not
+ * refetched; a viewer following "latest" resolves the new head from the metadata.
+ */
+export function artifactChangedTags(artifactId: string): Array<{ type: string; id: string }> {
+  if (!artifactId) return [];
+  return [
+    { type: 'Artifact', id: artifactId },
+    { type: 'ArtifactVersions', id: artifactId },
+    artifactContentTag(artifactId),
+  ];
+}
+
+/** Tags an `artifact_thread` resource_changed frame refreshes: that artifact's thread list. */
+export function artifactThreadChangedTags(artifactId: string): Array<{ type: string; id: string }> {
+  return artifactId ? [{ type: 'ArtifactAnnotations', id: artifactId }] : [];
+}
+
 function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
   const resource = String(payload.resource || '');
   const resourceId = String(payload.resource_id || '');
@@ -1092,6 +1113,18 @@ function handleResourceChanged(dispatch: any, payload: any, ctx: WsCtx) {
     // case the payload fell through to `default: return` below and the correction was
     // silently dropped, which is precisely the class of update the deleted pollers
     // were papering over.
+    case 'artifact_thread': {
+      // A thread was created, replied to, resolved or deleted (REQ-ART-C4). The summary
+      // carries ids and the status only; open viewers refetch and decrypt locally.
+      const threadArtifactId = String(summary.artifact_id || '');
+      if (threadArtifactId) queueInvalidation(dispatch, artifactThreadChangedTags(threadArtifactId));
+      return;
+    }
+    case 'artifact':
+      // A new head version (version_created / rolled_back, content_handlers.odin
+      // publish_artifact_version_event). The summary carries ids and numbers only.
+      queueInvalidation(dispatch, artifactChangedTags(resourceId));
+      return;
     case 'app':
       // Without an id every app changed (all links were turned off).
       if (resourceId) queueInvalidation(dispatch, appChangedTags(resourceId));

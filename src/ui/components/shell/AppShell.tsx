@@ -67,7 +67,7 @@ import {
   isAgentConversationRoute,
 } from './shellChrome';
 import { useWindowChrome } from '../../hooks/useWindowChrome';
-import { artifactIdFromPath, closeArtifactPage, handleArtifactPageLink, planRefFromPath } from '../../utils/artifactPage';
+import { artifactRefFromRoute, closeArtifactPage, handleArtifactPageLink, planRefFromPath, replaceArtifactPageVersion } from '../../utils/artifactPage';
 import { buildRouteHash, getRoutePathname, getRouteSearch } from '../../utils/appLocation';
 import { setApprovalPageOpener } from '../../bridge/desktopBridgeSession';
 import { Workspace } from '../mainWorkspace/Workspace';
@@ -1208,9 +1208,12 @@ function RouteOutlet({
       className={
         isFullHeightRoute
           ? 'h-full min-h-0 min-w-0 flex-1 flex flex-col overflow-hidden bg-canvas'
-          : 'min-w-0 min-h-0 flex-1 overflow-auto overflow-x-hidden bg-canvas'
+          : 'min-w-0 min-h-0 flex-1 overflow-auto overflow-x-hidden bg-canvas [scrollbar-gutter:stable]'
       }
     >
+      {/* scrollbar-gutter keeps the scroll bar's space reserved even when a page is short,
+          so switching to a tab with less content doesn't widen the frame and shift the page
+          sideways (classic, space-taking scroll bars: Windows, Linux, macOS with a mouse). */}
       {/* Two-pane list/detail pages take no vertical padding here: the shell-top-spacer
           already clears the top-left cluster above them and PageShell owns the rest
           (header top, banded body bottom), so the title sits right under the spacer and
@@ -1989,12 +1992,20 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
     );
   }
 
-  const artifactId = artifactIdFromPath(path);
-  if (artifactId) {
+  const artifactRef = artifactRefFromRoute(path, routeSearch);
+  if (artifactRef) {
+    const { artifactId, versionNo } = artifactRef;
     return (
       <main data-debug-id="artifact-standalone-page" className="window-gate-pad fixed inset-x-0 top-0 app-viewport-height w-full overflow-hidden bg-canvas text-primary">
         <Suspense fallback={null}>
-          <ArtifactViewer artifactId={artifactId} daemonUrl="" clientToken="v1" onClose={closeArtifactPage} />
+          <ArtifactViewer
+            artifactId={artifactId}
+            versionNo={versionNo}
+            onVersionChange={(next) => replaceArtifactPageVersion(artifactId, next)}
+            daemonUrl=""
+            clientToken="v1"
+            onClose={closeArtifactPage}
+          />
         </Suspense>
       </main>
     );
@@ -2219,7 +2230,7 @@ function AuthenticatedShell({ user }: { user: AuthUser }) {
         }}
       />
       <VaultResetBanner />
-      <VaultNotices top={chromeHeight} />
+      <VaultNotices />
       {planLimit && <div className="fixed bottom-12 left-4 right-4 z-50 mx-auto max-w-2xl"><UpgradePrompt details={planLimit} debugId="global-plan-limit" onDismiss={() => setPlanLimit(null)} /></div>}
       {settingsModalLoaded && (
         <Suspense fallback={null}>

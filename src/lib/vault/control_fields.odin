@@ -9,6 +9,9 @@ CONTROL_TEXT_COMMENT := [?]string{"body"}
 CONTROL_TEXT_DETAIL := [?]string{"title","description","goal","blocked_reason","hold_reason","latest_attempt_summary","requirements_history"}
 control_record_fields :: proc(kind:Control_Record_Kind)->([]string,[]string) {
 	if kind==.Artifact do return CONTROL_FIELDS_ARTIFACT[:],CONTROL_TEXT_ARTIFACT[:]
+	if kind==.Artifact_Version do return CONTROL_FIELDS_ARTIFACT_VERSION[:],CONTROL_TEXT_ARTIFACT_VERSION[:]
+	if kind==.Artifact_Thread do return CONTROL_FIELDS_ARTIFACT_THREAD[:],CONTROL_TEXT_ARTIFACT_THREAD[:]
+	if kind==.Artifact_Comment do return CONTROL_FIELDS_ARTIFACT_COMMENT[:],CONTROL_TEXT_ARTIFACT_COMMENT[:]
 	if kind==.Memory do return CONTROL_FIELDS_MEMORY[:],CONTROL_TEXT_MEMORY[:]
 	if kind==.Project do return CONTROL_FIELDS_PROJECT[:],CONTROL_TEXT_PROJECT[:]
 	if kind==.Issue do return CONTROL_FIELDS_ISSUE[:],CONTROL_TEXT_ISSUE[:]

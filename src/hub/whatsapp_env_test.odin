@@ -112,7 +112,7 @@ test_whatsapp_flags_override_env :: proc(t: ^testing.T) {
 	context.allocator = virtual.arena_allocator(&scratch)
 	context.temp_allocator = context.allocator
 	config := app.default_config()
-	parse_args(&config)
+	parse_args(&config, strict = true)
 	testing.expect_value(t, config.whatsapp_access_token, "fixture-flag")
 	testing.expect_value(t, config.whatsapp_app_secret, "fixture-flag")
 	testing.expect_value(t, config.whatsapp_verify_token, "fixture-flag")

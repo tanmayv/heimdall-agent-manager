@@ -7,6 +7,7 @@ import { withApiBase } from '../../api/apiBase';
 
 import AppearanceSettings from './AppearanceSettings';
 import DesktopUpdatesPanel from './DesktopUpdatesPanel';
+import { desktopCapabilities } from '../../bridge/desktopBridge';
 import NotificationsPanel from './NotificationsPanel';
 import { VoiceSettings } from './VoiceSettings';
 import BridgesPanel, { type BridgeSettingsHeading } from './BridgesPanel';
@@ -31,7 +32,6 @@ export interface SettingsCategory {
 }
 
 export const SETTINGS_CATEGORIES: SettingsCategory[] = [
-  { id: 'updates', label: 'App updates', title: 'App updates', description: 'Installed desktop version, automatic updates and restart controls.' },
   {
     id: 'account',
     label: 'Account',
@@ -105,13 +105,27 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     description: 'Preview and enable experimental capabilities, developer tools, and cutting-edge workflows.',
   },
   { id: 'bots', label: 'Bots', title: 'Bots', description: 'Your personal bot on Telegram and WhatsApp.' },
+  // Desktop app only, and no longer first (FTF W03): the browser has nothing to update.
+  { id: 'updates', label: 'App updates', title: 'App updates', description: 'Installed desktop version, automatic updates and restart controls.' },
 ];
 
-export function getVisibleSettingsCategories(lspEnabled: boolean, botsEnabled = false): SettingsCategory[] {
-  return SETTINGS_CATEGORIES.filter((category) => (category.id !== 'lsp' || lspEnabled) && (category.id !== 'bots' || botsEnabled));
+export function getVisibleSettingsCategories(lspEnabled: boolean, botsEnabled = false, desktopApp = false): SettingsCategory[] {
+  return SETTINGS_CATEGORIES.filter((category) => (category.id !== 'lsp' || lspEnabled) && (category.id !== 'bots' || botsEnabled) && (category.id !== 'updates' || desktopApp));
 }
 
 export { normalizeSettingsTab };
+
+/**
+ * Focus the nav item of the section the modal shows (FTF W03: focus landed on the first
+ * item, "App updates", whatever was shown). No-op when that item is not rendered
+ * (phones hide the sidebar), so the dialog's default focus stays. Returns the focused item.
+ */
+export function focusShownSettingsNavItem(panel: HTMLElement | null, initialTab?: string): HTMLElement | null {
+  const item = panel?.querySelector<HTMLElement>(`[data-debug-id="settings-nav-item-${normalizeSettingsTab(initialTab)}"]`) ?? null;
+  if (!item || item.offsetParent === null) return null;
+  item.focus();
+  return item;
+}
 
 export interface SettingsUser {
   user_id?: string;
@@ -172,7 +186,7 @@ export function SettingsModal({
   const botsEnabled = resolveExperimentFlag(experimentsQuery.data?.flags, BOTS_EXPERIMENT_KEY) === 'enabled';
 
   const categories = useMemo(() => {
-    return getVisibleSettingsCategories(lspEnabled, botsEnabled);
+    return getVisibleSettingsCategories(lspEnabled, botsEnabled, desktopCapabilities().desktop);
   }, [lspEnabled, botsEnabled]);
 
   // Sync initialTab when opening
@@ -187,6 +201,13 @@ export function SettingsModal({
       setMobileSection(null);
     }
   }, [initialTab, open]);
+
+  // useDialogA11y focuses the first focusable element, which was the first nav item
+  // ("App updates") whatever section was showing (FTF W03). Put focus on the nav item
+  // of the section actually shown; on phones the nav is hidden and the default stays.
+  useEffect(() => {
+    if (open) focusShownSettingsNavItem(panelRef.current, initialTab);
+  }, [open, initialTab]);
 
   // Populate user data if not passed
   useEffect(() => {
@@ -338,6 +359,7 @@ export function SettingsModal({
                       key={category.id}
                       type="button"
                       data-debug-id={`settings-nav-item-${category.id}`}
+                      aria-current={isActive ? 'page' : undefined}
                       onClick={() => selectCategory(category.id)}
                       className={`w-full flex items-center px-3 py-1.5 rounded-lg text-sm text-left transition-colors ${
                         isActive

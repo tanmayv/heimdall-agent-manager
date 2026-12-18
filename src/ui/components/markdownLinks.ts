@@ -20,7 +20,8 @@
 import type { AuxContent } from '../store/auxTabId';
 import { newBrowserTabContent } from '../store/auxTabId';
 import { isBrowserSessionId } from './browser/browserProtocol';
-import { artifactIdFromPageUrl, artifactIdFromUri } from './markdownRender';
+import { artifactRefFromPageUrl, artifactRefFromUri, type ArtifactRef } from './markdownRender';
+import { artifactPageHash } from '../utils/artifactRef';
 
 export type MarkdownLinkTarget =
   /** Content the side panel can show. */
@@ -32,10 +33,15 @@ export type MarkdownLinkTarget =
 
 const STREAM_ROUTE_RE = /^\/streams\/([^/?#]+)\/?(?:[?#].*)?$/;
 
+/** An artifact (pinned when the link names a version) as side-panel content. */
+function artifactTarget(ref: ArtifactRef): MarkdownLinkTarget {
+  return { kind: 'aux', content: { type: 'artifact', artifactId: ref.artifactId, versionNo: ref.versionNo }, fallbackHash: artifactPageHash(ref) };
+}
+
 function fromRoute(route: string): MarkdownLinkTarget {
   const path = route.startsWith('/') ? route : `/${route}`;
-  const artifactId = artifactIdFromPageUrl(`#${path}`);
-  if (artifactId) return { kind: 'aux', content: { type: 'artifact', artifactId }, fallbackHash: `#${path}` };
+  const artifact = artifactRefFromPageUrl(`#${path}`);
+  if (artifact) return artifactTarget(artifact);
   const stream = STREAM_ROUTE_RE.exec(path);
   if (stream && isBrowserSessionId(stream[1])) {
     return { kind: 'aux', content: { type: 'browser', sessionId: stream[1] }, title: 'Browser', fallbackHash: `#${path}` };
@@ -51,10 +57,8 @@ function fromRoute(route: string): MarkdownLinkTarget {
 export function resolveMarkdownLink(href: string, origin = ''): MarkdownLinkTarget | null {
   const raw = String(href || '').trim();
   if (!raw) return null;
-  const artifactId = artifactIdFromUri(raw) || artifactIdFromPageUrl(raw);
-  if (artifactId) {
-    return { kind: 'aux', content: { type: 'artifact', artifactId }, fallbackHash: `#/library/artifacts/${artifactId}` };
-  }
+  const artifact = artifactRefFromUri(raw) || artifactRefFromPageUrl(raw);
+  if (artifact) return artifactTarget(artifact);
   if (raw.startsWith('#/')) return fromRoute(raw.slice(1));
   // A root-relative path (`/agents/agt_x`): the app routes in the hash.
   if (raw.startsWith('/') && !raw.startsWith('//')) return fromRoute(raw);

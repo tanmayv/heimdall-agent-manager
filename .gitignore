@@ -62,3 +62,10 @@ ham-browser-fixture-*/
 
 # Pinned static native libraries (scripts/unix/build-native-libs.sh; local-dev.sh, CI)
 /native-libs/
+
+# Docker homelab stack: local settings and secrets (deploy/docker/README.md)
+/deploy/docker/.env
+/deploy/docker/secrets/
+/deploy/docker/nats/auth.conf
+/deploy/docker/caddy/Caddyfile
+/deploy/docker/caddy-root.crt

@@ -20,7 +20,11 @@ get_artifact_bounded :: proc(s:^Content_Service,auth:contracts.Auth_Context,id:s
 update_artifact_bounded :: proc(s:^Content_Service,auth:contracts.Auth_Context,id,name,description:string)->(domain.Artifact,bool,domain.Domain_Error) {
 	a,_,ok,err:=get_artifact_bounded(s,auth,id,0);if !ok do return {},false,err
 	if s.content.update_artifact_metadata==nil do return {},false,domain.domain_error(.Internal_Error,"artifact metadata repository not configured")
-	ok,err=s.content.update_artifact_metadata(s.content.ctx,id,a.owner_user_id,name,description,platform.clock_now(s.clock));if !ok || err.code!=.None do return {},false,err
+	ok,err=s.content.update_artifact_metadata(s.content.ctx,id,a.owner_user_id,name,description,platform.clock_now(s.clock));if !ok || err.code!=.None {
+		// Deleted between the lookup and the update: a 404, never an empty error.
+		if err.code==.None do err=domain.domain_error(.Not_Found,"artifact not found")
+		return {},false,err
+	}
 	row,_,found,e:=get_artifact_bounded(s,auth,id,0);return row,found,e
 }
 delete_artifact_bounded :: proc(s:^Content_Service,auth:contracts.Auth_Context,id:string)->(bool,domain.Domain_Error) {

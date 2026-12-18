@@ -1,0 +1,21 @@
+# Optional file-based NATS authorization for deploy/docker (instead of the
+# HEIMDALL_NATS_PASSWORD block in server.conf).
+#
+# 1. cp auth.conf.example auth.conf && chmod 0600 auth.conf   (never commit it)
+# 2. In server.conf, replace the whole `authorization { ... }` block with:
+#        include "auth.conf"
+# 3. In compose.yaml, mount it next to server.conf (the include path is
+#    relative to server.conf):
+#        - ./nats/auth.conf:/etc/nats/auth.conf:ro
+# 4. Set HEIMDALL_NATS_URL in .env with the same user and URL-encoded password:
+#        HEIMDALL_NATS_URL=nats://heimdall:<url-encoded-password>@nats:4222
+#    (HEIMDALL_NATS_PASSWORD is still required by compose.yaml; any value works
+#    once server.conf no longer reads it.)
+#
+# Generate a URL-safe password with: openssl rand -hex 32
+
+authorization {
+  users: [
+    { user: "heimdall", password: "REPLACE_WITH_A_RANDOM_PASSWORD" }
+  ]
+}

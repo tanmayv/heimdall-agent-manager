@@ -43,6 +43,36 @@ the web UI, and `ham-ctl` all connect to. It only needs to run on one machine.
 | Web UI / Electron app | React + Vite dashboard (optional for server-only setups) |
 | A TLS terminator | nginx, Caddy, or Tailscale — exposes hub to internet or VPN |
 
+### 1.1a Docker quickstart (homelab)
+
+The repository's [`Dockerfile`](Dockerfile) builds one Hub image: static `ham-hub` and
+`ham-ctl` plus the Web UI, which the Hub serves itself (`HEIMDALL_STATIC_UI_DIR`). It runs
+as UID 10001, keeps the database in the `/data` volume, has a `HEALTHCHECK` on
+`/api/v1/health` and is configured only through environment variables (no secrets baked
+in). [`deploy/docker/`](deploy/docker/README.md) adds a Compose stack: the Hub, its private
+NATS JetStream broker and an optional Caddy for TLS, previews and apps.
+
+```bash
+cd deploy/docker
+cp .env.example .env && chmod 0600 .env
+# Edit .env: HEIMDALL_NATS_PASSWORD (openssl rand -hex 32), HEIMDALL_UI_ORIGIN, HAM_OIDC_*
+docker compose up -d --build                  # Hub + NATS; your own proxy -> 127.0.0.1:8081
+docker compose --profile caddy up -d --build  # ... or with the bundled Caddy on :80/:443
+docker compose ps                             # hub and nats become "healthy"
+```
+
+`.env` is the only file you edit; every Hub setting below can go in it. The image alone:
+
+```bash
+docker build -t heimdall-hub .
+docker run -d --init -p 127.0.0.1:8081:8081 -v heimdall-hub:/data \
+  --env-file hub.env heimdall-hub     # hub.env: HEIMDALL_NATS_URL, HEIMDALL_UI_ORIGIN, HAM_OIDC_*
+```
+
+[`deploy/docker/README.md`](deploy/docker/README.md) covers DNS, certificates and the
+reverse proxy for the Hub, preview and app hosts, including setups without a domain.
+The rest of Part 1 explains each setting.
+
 ### 1.2 Build dependencies
 
 **Nix (recommended — all dependencies are pinned)**
@@ -126,14 +156,36 @@ set -a
 . /etc/heimdall/hub-nats.env
 set +a
 
-# Start the hub (replace /path/to/ with your actual paths)
+# Start the hub (migrations are embedded in the binary; --migrations-dir is optional)
 ham-hub \
   --db /var/lib/heimdall/hub.db \
-  --migrations-dir /path/to/share/ham-hub/migrations \
   --port 8081 \
   --host 127.0.0.1 \
   --ui-origin https://hub.example.com
 ```
+
+Each core setting is a flag or an environment variable. Precedence is built-in default,
+then environment, then flag. An empty variable counts as unset. A malformed value or an
+unknown flag stops the hub with exit code 2.
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--listen` | `HEIMDALL_LISTEN` | `127.0.0.1:8081` | `<ipv4>:<port>` to bind (`0.0.0.0:8081` in a container). |
+| `--host` | `HEIMDALL_HOST` | `127.0.0.1` | IPv4 bind address; refines `--listen`. |
+| `--port` | `HEIMDALL_PORT` | `8081` | Port; refines `--listen`. |
+| `--db` | `HEIMDALL_DB` | `./hub.db` | SQLite database (`-wal`/`-shm` files sit next to it). |
+| `--migrations-dir` | `HEIMDALL_MIGRATIONS_DIR` | `src/hub/repository/sqlite/migrations` | Embedded migrations are used when the directory does not exist. |
+| `--ui-origin` | `HEIMDALL_UI_ORIGIN` | (required) | https origin of the Web UI; sign-in and CSRF checks use it. |
+| `--preview-origin` | `HEIMDALL_PREVIEW_ORIGIN` | empty (previews off) | See 1.6a. |
+| `--preview-legacy-path` | `HEIMDALL_PREVIEW_LEGACY_PATH` | `false` | Unsafe same-origin preview route (1.6a). |
+| `--app-origin` | `HEIMDALL_APP_ORIGIN` | empty (apps cannot be opened) | See 1.6c. |
+| `--static-ui-dir` | `HEIMDALL_STATIC_UI_DIR` | empty (off) | Absolute path of a built `dist/`, served on the Hub host only (1.6b). |
+| `--forwarded-for-trusted-cidr` | `HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS` (or `..._CIDR`) | `127.0.0.1/32` for the Hub, none for app hosts | Comma-separated proxy CIDRs trusted for `X-Forwarded-For`; a value replaces the default for both. |
+| `--nats-url` | `HEIMDALL_NATS_URL` | (required) | See "NATS JetStream (required)". |
+
+The OIDC settings are the `HAM_OIDC_*` variables above ([docs/auth-oidc.md](docs/auth-oidc.md)).
+Other settings appear with their features below. In Docker,
+[`deploy/docker/.env.example`](deploy/docker/.env.example) lists the ones a homelab needs.
 
 The hub refuses to start without the OIDC settings and `--ui-origin` (an https origin).
 Configure the provider as described in [docs/auth-oidc.md](docs/auth-oidc.md#authentik-setup-mundus-as-the-example)
@@ -142,7 +194,8 @@ and link existing users with `ham-hub users link-oidc` (or set
 For local development use `tools/mock-oidc` (see its README).
 
 The hub binds to `127.0.0.1` by default. Put nginx/Caddy in front to expose it over
-HTTPS. The web UI is served as a static bundle and can be served by the same reverse proxy.
+HTTPS. The web UI is a static bundle, served by the same reverse proxy or by the hub itself
+with `--static-ui-dir` (1.6b).
 
 For inbound event webhooks, prefer `/api/v1/hooks/<id>` with a Bearer header.
 The URL-only form `/api/v1/hooks/<id>/<token>` is a credential: **anyone with this
@@ -506,7 +559,9 @@ systemd reloads the credential. Back up the JetStream store alongside hub state.
 
 #### Docker
 
-Install Docker and use a persistent named volume for JetStream. Create
+The Compose stack in [`deploy/docker/`](deploy/docker/README.md) already runs this broker
+next to the Hub (password from `.env`, no published port). For a standalone broker,
+install Docker and use a persistent named volume for JetStream. Create
 `/etc/heimdall/nats-server.conf`:
 
 ```text
@@ -691,9 +746,18 @@ curl -sI https://hub-preview.example.com/p/anything/ -H 'Sec-Fetch-Mode: navigat
 
 ### 1.6b Serving the web UI (compression and caching)
 
-The hub serves only `/api/v1`; the web UI is the static `dist/` from `npm run build`
-(`$out/share/heimdall/dist` in the Nix package), served by your reverse proxy. Two settings
-decide how fast it loads (the snippets below show only those; keep your TLS and auth directives):
+The web UI is the static `dist/` from `npm run build` (`$out/share/heimdall/dist` in the Nix
+package). Either the hub serves it, or your reverse proxy does.
+
+**From the hub (`--static-ui-dir` / `HEIMDALL_STATIC_UI_DIR`).** Off by default; the Docker
+image sets it to `/usr/share/heimdall/dist`. The hub then answers `GET`/`HEAD` for UI paths on
+the Hub host only, never on preview or app hosts and never under `/api`. Unknown routes fall
+back to `index.html`. `assets/*` is sent as immutable and everything else as `no-cache`. One
+`reverse_proxy` to the hub is then enough; add compression in the proxy (`encode zstd gzip`
+in Caddy, `gzip on` in nginx).
+
+**From the reverse proxy.** Two settings decide how fast it loads (the snippets below show
+only those; keep your TLS and auth directives):
 
 - **Compression.** The JS is text and shrinks about 4× with gzip, more with brotli.
 - **Caching.** Everything under `assets/` has a content hash in its file name, so it can be
@@ -765,6 +829,9 @@ ham-hub ... \
   --app-origin     'https://*-app.example.com' \
   --forwarded-for-trusted-cidr 127.0.0.1/32      # the proxy; * above is the app's label: 8 letters and digits, made by the hub
 ```
+
+`--forwarded-for-trusted-cidr` (or `HEIMDALL_FORWARDED_FOR_TRUSTED_CIDRS`) takes a
+comma-separated list, e.g. `127.0.0.1/32,172.30.81.0/24` for a host proxy plus a Docker network.
 
 The `*` comes first and is followed by `-` or `.` and a domain, so every app host is **one DNS label** below it. The hub
 refuses to start when the pattern is not `https://`, when `--ui-origin` is empty, or when the pattern covers the host of
@@ -1079,26 +1146,6 @@ Hubs before OIDC-only authenticated browsers with forward-auth identity headers
    non-editable usernames). New users are created only with `HAM_AUTO_PROVISION_USERS=true`.
 7. **User tokens**: migration 135 deletes all `hut_` tokens; `ham-ctl` user mode and the
    Electron app cannot sign in until they gain OIDC support. Bridges are unaffected.
-
-#### Actions rollout and rollback
-
-Upgrade the **hub first, then bridges**. Actions require a bridge that reports
-`event_pipeline_v1`; until a bridge is updated it cannot run actions. Old bridges
-can keep their existing connection and ordinary task/message paths.
-
-This release is **forward-only** (C2): the hub adds `sched.def.>` and enables
-`allow_msg_schedules` and `allow_msg_ttl` on `HEIM_EVENTS`. Those flags cannot be
-removed. An older hub cannot bring its event relay up against the upgraded stream;
-an older NATS server loses schedule support. Do not downgrade either in place.
-Before upgrading, back up SQLite and snapshot the JetStream store consistently.
-Rollback requires restoring both snapshots with the matching previous binaries.
-The action schema reset discards existing actions and run history (R1); recreate
-wanted actions after the upgrade. There is no data backfill.
-
-An action starts its target even when you stopped that agent yourself. **Disable
-the action to stop future action wakes.** Stopping the agent alone is not an off
-switch. Schedule and event triggers, placement rules and run history are available
-behind the owner's `actions` experiment.
 
 ## Part 2 — Bridge (one per agent-running device)
 
@@ -1745,8 +1792,9 @@ After that, hub and `ham-bridge update` updates work as described above.
 ## Quick-start checklist
 
 ### Hub (once)
+- [ ] Docker: `cd deploy/docker`, fill in `.env`, `docker compose up -d --build` (1.1a); or:
 - [ ] Build or install `ham-hub`, `ham-ctl`
-- [ ] Create a data directory and run `ham-hub --db … --migrations-dir …`
+- [ ] Create a data directory and run `ham-hub --db …`
 - [ ] Put a TLS-terminating reverse proxy in front (nginx/Caddy/Tailscale)
 - [ ] Confirm the API is reachable: `curl https://hub.example.com/api/v1/health`
 

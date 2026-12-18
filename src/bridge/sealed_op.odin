@@ -187,7 +187,7 @@ bridge_command_authority :: proc(command_type: string) -> (authority: Bridge_Com
 	     "provider_discover", "provider_models_discover", "app_release", "app_registry", "app_prepare_status", "force_reset_agent", "stop_agent",
 	     "shell_kill", "shell_signal", "agent_run_kill", "agent_run_background", "lsp_stop", "lsp_send",
 	     "speech_transcribe", "speech_synthesize", "voice_test", "event_deliver", "bot_deliver",
-	     "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "task_status_changed_notify",
+	     "notify_agent_message", "notify_task_nudge", "notify_title_nudge", "notify_artifact_mention", "task_status_changed_notify",
 	     "acp_send_now_batch", "agent_turn_cancel", "agent_turn_cancel_expected":
 		return .Exempt, "residual risk: Hub-driven lifecycle, discovery, notices or traffic to an already sealed process; no program or path chosen by the Hub"
 	case "tunnel_open":

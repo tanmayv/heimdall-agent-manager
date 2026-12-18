@@ -1,0 +1,66 @@
+# Caddy for the Heimdall homelab stack: a domain you own + Let's Encrypt via the
+# DNS-01 challenge (strategy A in ../README.md). Works on a private LAN or
+# Tailscale IP: no port has to be reachable from the internet, and real
+# certificates mean no CA to install on phones and browsers.
+#
+# Select it in .env (nothing in this file needs editing):
+#   HEIMDALL_CADDYFILE=./caddy/Caddyfile.dns01.example
+#   CADDY_DNS_MODULES=github.com/caddy-dns/cloudflare   # built into the image
+#   CADDY_DNS_PROVIDER=cloudflare
+#   CADDY_DNS_API_TOKEN=<token allowed to edit the zone's DNS records>
+#   HEIMDALL_UI_ORIGIN=https://hub.home.example.com
+#   HEIMDALL_PREVIEW_ORIGIN=https://preview.home.example.com
+#   HEIMDALL_APP_ORIGIN=https://*.apps.home.example.com
+#
+# DNS records (public zone or split-horizon resolver), all pointing at the
+# Docker host's LAN/Tailscale IP: hub.home, preview.home and *.apps.home.
+#
+# Providers whose Caddy module takes one API token as its argument work as-is
+# (cloudflare, duckdns, desec, hetzner, digitalocean, gandi, ...). For others
+# (porkbun, route53, ...) replace the `acme_dns` line with the module's syntax
+# from https://caddyserver.com/docs/modules/ (dns.providers.*).
+#
+# The site addresses come from compose.yaml, which passes the Hub's own origin
+# settings: CADDY_HUB_SITE = HEIMDALL_UI_ORIGIN, CADDY_PREVIEW_SITE =
+# HEIMDALL_PREVIEW_ORIGIN, CADDY_APP_SITE = HEIMDALL_APP_ORIGIN (unset ones
+# become never-matching .invalid hosts).
+{
+	acme_dns {$CADDY_DNS_PROVIDER} {$CADDY_DNS_API_TOKEN}
+}
+
+# Hub UI + API (the Hub serves the bundled Web UI itself).
+{$CADDY_HUB_SITE} {
+	encode zstd gzip
+	reverse_proxy hub:8081 {
+		flush_interval -1
+	}
+}
+
+# Shell previews: one extra hostname, no wildcard. Only the preview relay and
+# its sign-in endpoints are proxied; everything else is 404.
+{$CADDY_PREVIEW_SITE:http://preview.invalid} {
+	@preview path /p/* /__heimdall/*
+	handle @preview {
+		reverse_proxy hub:8081 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+
+# Apps & Scripts: one host per app (<8-char label>.apps.<domain>) under one
+# wildcard certificate. Caddy replaces any client X-Forwarded-For with the real
+# peer address, which is what the Hub expects from its trusted proxy.
+{$CADDY_APP_SITE:http://*.apps.invalid} {
+	@app header_regexp Host ^[a-z2-9]{8}[.-]
+	handle @app {
+		reverse_proxy hub:8081 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

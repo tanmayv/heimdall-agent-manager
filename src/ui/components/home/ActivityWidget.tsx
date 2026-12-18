@@ -4,6 +4,7 @@ import { WidgetTitle } from './WidgetLayoutChrome';
 import { useGetHomeActivityQuery } from '../../api/endpoints/home';
 import { ACTIVITY_METRICS, activityLevel, dateFromKey, type ActivityData, type ActivityMetric, type WidgetResource } from './widgetData';
 import { useWidgetData, WidgetState, WidgetStat } from './WidgetShared';
+import { useHomeFirstRun } from './GettingStarted';
 
 export interface ActivityWidgetProps {
   resource?: WidgetResource<ActivityData>;
@@ -19,6 +20,7 @@ export function ActivityWidget({ resource: supplied, load }: ActivityWidgetProps
   const { resource } = custom;
   const retry = load ? custom.retry : () => { void query.refetch(); };
   const [hovered, setHovered] = useState<string | null>(null);
+  const firstRun = useHomeFirstRun();
   const selected = ACTIVITY_METRICS.find((item) => item.id === metric)!;
   const data = resource.status === 'ready' ? resource.data : undefined;
   const day = data?.days.find((item) => item.date === hovered) || data?.days.filter((item) => !item.future).slice(-1)[0];
@@ -30,13 +32,13 @@ export function ActivityWidget({ resource: supplied, load }: ActivityWidgetProps
         <Button key={item.id} size="sm" variant="ghost" aria-pressed={metric === item.id} data-debug-id={`home-activity-metric-${item.id.replace(/_/g, '-')}`} onClick={() => { setMetric(item.id); setHovered(null); }}>{item.label}</Button>)}</div>
     </header>
     {resource.status !== 'ready' ? <WidgetState status={resource.status} name="Activity" message={resource.status === 'error' ? resource.message : undefined} onRetry={retry} /> : <>
-      <div className="home-activity-stats">
+      {firstRun && !data!.summary.activeDays ? <Text role="body-sm" tone="muted" className="home-activity-first-run" data-debug-id="home-activity-first-run">Your activity shows here once your agents start working.</Text> : <div className="home-activity-stats">
         <WidgetStat label={data!.kind === 'counter' ? 'Last 12 months' : 'Daily average'} value={data!.kind === 'counter' ? data!.summary.total : data!.summary.average?.toFixed(1)} detail={selected.unit} />
-        <WidgetStat label="Busiest day" value={data!.summary.best.value} detail={data!.summary.best.date ? format(data!.summary.best.date) : 'No activity yet'} />
+        <WidgetStat label="Busiest day" value={data!.summary.best.value > 0 ? data!.summary.best.value : '—'} detail={data!.summary.best.value > 0 && data!.summary.best.date ? format(data!.summary.best.date) : 'No activity yet'} />
         <WidgetStat label="Active days" value={data!.summary.activeDays} detail="days with activity" />
         <WidgetStat label="Current streak" value={`${data!.summary.streakDays} days`} detail="through today" />
-      </div>
-      {!data!.summary.activeDays && <Text role="body-sm" tone="muted">No activity yet</Text>}
+      </div>}
+      {!firstRun && !data!.summary.activeDays && <Text role="body-sm" tone="muted">No activity yet</Text>}
       <div className="home-heatmap-scroll"><svg className="home-heatmap" viewBox="0 0 831 132" role="img" aria-label={`53 weeks of ${selected.label.toLowerCase()}: ${data!.summary.activeDays} active days, current streak ${data!.summary.streakDays} days.`} tabIndex={0} data-debug-id="home-activity-heatmap"
         onMouseLeave={() => setHovered(null)} onBlur={() => setHovered(null)}
         onKeyDown={(event) => {

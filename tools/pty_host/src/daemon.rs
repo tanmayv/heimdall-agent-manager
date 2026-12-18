@@ -449,7 +449,8 @@ impl Daemon {
     }
 
     /// Register + launch a new agent. Errors if `instance` is empty, `argv` is
-    /// empty, or the instance id is already registered.
+    /// empty, or the instance id is registered with a live child; an exited
+    /// tombstone under the same id is closed and replaced.
     pub fn spawn(&self, spec: SpawnRequest) -> Result<i32> {
         let _spawn = self.spawn_serial.lock().unwrap();
         if spec.instance.is_empty() {
@@ -461,11 +462,33 @@ impl Daemon {
         if spec.timeout_seconds == Some(0) {
             return Err(anyhow!("spawn: timeout_seconds must be greater than zero"));
         }
-        {
-            let agents = self.agents.lock().unwrap();
-            if agents.contains_key(&spec.instance) {
-                return Err(anyhow!("spawn: instance {} already exists", spec.instance));
+        // REQ-VOICE-2: an exited tombstone under this id is replaced, a live
+        // agent is refused. A bridge that restarted (or swept the session) no
+        // longer knows the tombstone is there, so refusing it would make every
+        // respawn under the same id fail until the tombstone TTL expires.
+        let stale = {
+            let mut agents = self.agents.lock().unwrap();
+            let alive = agents
+                .get(&spec.instance)
+                .map(|a| a.alive.load(Ordering::SeqCst));
+            match alive {
+                None => None,
+                Some(true) => {
+                    return Err(anyhow!("spawn: instance {} already exists", spec.instance));
+                }
+                Some(false) => agents.remove(&spec.instance),
             }
+        };
+        if let Some(mut old) = stale {
+            broadcast_instance_subs(
+                &self.subs,
+                &spec.instance,
+                &CtlReply::StreamClosed {
+                    instance: spec.instance.clone(),
+                    code: None,
+                },
+            );
+            old.shutdown();
         }
         let agent = self.build_agent(spec)?;
         let pid = agent.pid;
@@ -2187,6 +2210,43 @@ mod tests {
         // Cross-check isolation: a's screen must not contain b's marker.
         let a = d.capture("a").unwrap();
         assert!(!a.lines.iter().any(|l| l.contains("BBB222")));
+
+        d.shutdown();
+    }
+
+    // REQ-VOICE-2: a respawn under an id whose child already exited (the
+    // tombstone a restarted bridge no longer knows about) replaces the
+    // tombstone; a respawn over a live child is still refused.
+    #[test]
+    fn spawn_replaces_exited_tombstone_but_refuses_live() {
+        require_pty!();
+        let sh = match shell() {
+            Some(s) => s,
+            None => return,
+        };
+        let d = Daemon::new();
+
+        let mut quick = sh_spec("app", &sh);
+        quick.argv = vec![sh.clone(), "-c".into(), "exit 3".into()];
+        d.spawn(quick).unwrap();
+        assert!(
+            wait_for(|| d.agents.lock().unwrap()["app"].exited_at.load(Ordering::SeqCst) != 0, Duration::from_secs(5)),
+            "child did not exit"
+        );
+        assert!(find(&d.list(), "app").is_some(), "tombstone must be kept until replaced");
+
+        let mut again = sh_spec("app", &sh);
+        again.argv = vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()];
+        let pid = d.spawn(again).unwrap();
+        assert!(pid > 0);
+        assert!(d.is_alive("app"), "replacement must be running");
+        assert_eq!(d.agent_count(), 1);
+
+        let mut dup = sh_spec("app", &sh);
+        dup.argv = vec![sh, "-c".into(), "exit 0".into()];
+        let err = d.spawn(dup).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "live instance must be refused, got {err}");
+        assert!(d.is_alive("app"), "refused spawn must leave the live child running");
 
         d.shutdown();
     }

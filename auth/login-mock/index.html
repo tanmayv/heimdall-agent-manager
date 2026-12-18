@@ -8,7 +8,7 @@
     `.field` is 16px below. Both are needed; neither alone is enough.
   -->
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>Sign in · Heimdall</title>
+  <title>Sign in · Ninjy</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -212,13 +212,13 @@
   <canvas id="rain" aria-hidden="true"></canvas>
 
   <header>
-    <a class="brand" href="#identify" aria-label="Heimdall">
+    <a class="brand" href="#identify" aria-label="Ninjy">
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="9.5" stroke="var(--accent)" stroke-width="1.2"/>
         <circle cx="12" cy="12" r="3" fill="var(--accent)"/>
         <path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4" stroke="var(--accent)" stroke-width="1.2" stroke-linecap="round" opacity=".6"/>
       </svg>
-      Heimdall
+      Ninjy
     </a>
   </header>
 
@@ -229,7 +229,7 @@
            identification -> password -> mfa-validation(skip if none) -> login
            ================================================================ -->
       <div id="head-login" class="flow-head">
-        <h1>Welcome to Heimdall</h1>
+        <h1>Welcome to Ninjy</h1>
         <p class="tagline">Command your agent fleet</p>
       </div>
 
@@ -330,7 +330,7 @@
            ================================================================ -->
       <div id="head-enroll" class="flow-head" hidden>
         <h1 class="flow-title">You have been invited to Brolabs</h1>
-        <p class="flow-sub">Create your Heimdall account. <span id="enroll-progress"></span></p>
+        <p class="flow-sub">Create your Ninjy account. <span id="enroll-progress"></span></p>
       </div>
 
       <!-- Enroll 1: prompt stage `brolabs-invite-enrollment-prompt-credentials` (order 10) -->
@@ -577,7 +577,7 @@
       svg.innerHTML = `<g fill="#0e0d0b">${rects}</g>`;
     })();
 
-    $('done-text').textContent = 'Preview mock: Authentik would sign you in here and send you on to Heimdall.';
+    $('done-text').textContent = 'Preview mock: Authentik would sign you in here and send you on to Ninjy.';
     show(current());
 
     // ---- Digital-rain backdrop -----------------------------------------

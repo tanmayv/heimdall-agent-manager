@@ -5,7 +5,8 @@ import { useEffect, useMemo, useRef } from 'react';
 // chains grouped by type. Selection inserts @<id> at the caret (handled by the
 // parent). Mobile-friendly: rows are min-h-[44px] touch targets and taps select.
 export type MentionEntity = {
-  type: 'agent' | 'project' | 'chain';
+  /** `user` is a person (the artifact comment composer's `@user`). */
+  type: 'agent' | 'project' | 'chain' | 'user';
   id: string;
   label: string;
   sublabel?: string;
@@ -17,21 +18,34 @@ type Props = {
   activeIndex: number;
   onSelect: (entity: MentionEntity) => void;
   onClose: () => void;
+  /** data-debug-id prefix (default `conversation-mention`). */
+  debugPrefix?: string;
+  /** Accessible name of the listbox. */
+  label?: string;
+  /** id of the listbox, for the composer's aria-controls. */
+  id?: string;
 };
 
 const GROUP_ORDER: Array<{ type: MentionEntity['type']; header: string }> = [
   { type: 'agent', header: 'Agents' },
+  { type: 'user', header: 'People' },
   { type: 'project', header: 'Projects' },
   { type: 'chain', header: 'Chains' },
 ];
 
 const BADGE_LABEL: Record<MentionEntity['type'], string> = {
   agent: 'agent',
+  user: 'you',
   project: 'project',
   chain: 'chain',
 };
 
-export default function AtMentionPopup({ query: _query, entities, activeIndex, onSelect, onClose }: Props) {
+/** DOM id of one option, for the composer's aria-activedescendant. */
+export function mentionOptionId(listId: string, entity: MentionEntity) {
+  return `${listId}-${entity.type}-${entity.id}`.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+export default function AtMentionPopup({ query: _query, entities, activeIndex, onSelect, onClose, debugPrefix = 'conversation-mention', label, id }: Props) {
   const rootRef = useRef<HTMLDivElement>(null);
 
   // Close when the user clicks/taps outside the popup. The composer textarea keeps
@@ -64,12 +78,14 @@ export default function AtMentionPopup({ query: _query, entities, activeIndex, o
   return (
     <div
       ref={rootRef}
-      data-debug-id="conversation-mention-popup"
+      id={id}
+      data-debug-id={`${debugPrefix}-popup`}
       className="absolute bottom-full left-0 right-0 z-50 mb-2 max-h-[calc(var(--app-viewport-height)*0.4)] overflow-y-auto rounded-2xl border border-subtle bg-surface-raised p-1 shadow-panel"
       role="listbox"
+      aria-label={label}
     >
       {entities.length === 0 ? (
-        <div data-debug-id="conversation-mention-empty" className="px-3 py-2.5 text-[13px] text-muted">
+        <div data-debug-id={`${debugPrefix}-empty`} className="px-3 py-2.5 text-[13px] text-muted">
           No matches
         </div>
       ) : (
@@ -86,7 +102,8 @@ export default function AtMentionPopup({ query: _query, entities, activeIndex, o
                   type="button"
                   role="option"
                   aria-selected={isActive}
-                  data-debug-id={`conversation-mention-item-${entity.id}`}
+                  id={id ? mentionOptionId(id, entity) : undefined}
+                  data-debug-id={`${debugPrefix}-item-${entity.id}`}
                   // pointerdown (not click) so selection fires before the textarea's
                   // blur/outside-click handling steals it on mobile.
                   onMouseDown={(e) => { e.preventDefault(); onSelect(entity); }}

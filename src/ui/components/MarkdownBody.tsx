@@ -7,6 +7,7 @@ import { escapeHtml, normalizeMarkdownSource, renderCardMarkdown, renderMarkdown
 import { useStreamReveal, type StreamRevealOptions } from './chat/streamReveal';
 import { artifactGlyphKind, artifactGlyphSvg } from './artifactLinkGlyph';
 import { openArtifactPage } from '../utils/artifactPage';
+import { parseArtifactVersion } from '../utils/artifactRef';
 import { externalLinkAuxContent, resolveMarkdownLink } from './markdownLinks';
 import { useMarkdownAuxOpener } from './markdownLinkContext';
 import { containsVaultArmored, decryptEmbeddedVaultTokens, maskVaultArmored } from '../utils/vaultContent';
@@ -17,11 +18,14 @@ export {
   RESOURCE_TYPE_CONFIG,
   artifactIdFromPageUrl,
   artifactIdFromUri,
+  artifactRefFromPageUrl,
+  artifactRefFromUri,
+  artifactRefFromText,
   autolinkResourceIds,
   escapeHtml,
   renderMarkdown,
 } from './markdownRender';
-export type { ResourceIdPrefix } from './markdownRender';
+export type { ArtifactRef, ResourceIdPrefix } from './markdownRender';
 
 export type MarkdownTextSelection = {
   selectedText: string;
@@ -39,7 +43,8 @@ export type MarkdownBodyProps = {
    * Overrides where an artifact link opens. Without it an artifact opens in the
    * surrounding side panel, or else its page in this tab (see markdownLinks.ts).
    */
-  onArtifactClick?: (artifactId: string) => void;
+  /** `versionNo` is the pinned version of an `artifact://<id>@vN` link, or null for latest. */
+  onArtifactClick?: (artifactId: string, versionNo?: number | null) => void;
   onTextSelectionChange?: (selection: MarkdownTextSelection | null) => void;
   /** Word-by-word reveal of a live reply (chat/streamReveal.ts). Omit to render instantly. */
   reveal?: StreamRevealOptions;
@@ -235,9 +240,11 @@ export default function MarkdownBody({ source, className, compact, variant, copy
         event.preventDefault();
         const artifactId = String(artifactLink.getAttribute('data-artifact-id') || '');
         if (!artifactId) return;
-        if (onArtifactClick) onArtifactClick(artifactId);
-        else if (openInAux) openInAux({ type: 'artifact', artifactId });
-        else openArtifactPage(artifactId);
+        // `artifact://<id>@vN` links open exactly version N; others open the latest.
+        const versionNo = parseArtifactVersion(artifactLink.getAttribute('data-artifact-version'));
+        if (onArtifactClick) onArtifactClick(artifactId, versionNo);
+        else if (openInAux) openInAux({ type: 'artifact', artifactId, versionNo });
+        else openArtifactPage(artifactId, versionNo);
         return;
       }
       const button = target?.closest?.('[data-markdown-copy-code="true"],[data-markdown-copy-table="true"],[data-markdown-copy-all="true"]') as HTMLButtonElement | null;
@@ -301,7 +308,7 @@ export default function MarkdownBody({ source, className, compact, variant, copy
       } else if (link.kind === 'aux') {
         if (link.content.type === 'artifact' && onArtifactClick) {
           event.preventDefault();
-          onArtifactClick(link.content.artifactId);
+          onArtifactClick(link.content.artifactId, link.content.versionNo ?? null);
         } else if (openInAux) {
           event.preventDefault();
           openInAux(link.content, link.title);

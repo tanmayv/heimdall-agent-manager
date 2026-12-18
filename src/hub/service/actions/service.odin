@@ -236,6 +236,12 @@ validate_entity :: proc(repos:^iface.Repositories,owner:string,config:json.Objec
   row:domain.Memory
   row,found,err=iface.content_get_memory(&repos.content,id)
   actual=string(row.owner_user_id)
+ case "artifact":
+  // Metadata only (cap 0): never load the payload to validate a trigger.
+  if repos.content.get_artifact_bounded==nil do return detail_error("unknown_entity")
+  row:domain.Artifact
+  row,_,found,err=repos.content.get_artifact_bounded(repos.content.ctx,id,domain.User_ID(owner),0)
+  actual=string(row.owner_user_id)
  case "webhook":
   row:domain.Event_Webhook
   row,found,err=repos.webhooks.get(repos.webhooks.ctx,id)

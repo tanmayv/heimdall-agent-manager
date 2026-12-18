@@ -88,6 +88,18 @@ EVENT_DESCRIPTORS := [?]Event_Descriptor{
 		{id = "topics_touched", label = "Topics touched", filter_json = `{"all":[{"not":{"field":"data.topic_count","op":"eq","value":0}}]}`},
 		{id = "chain_new_decisions", label = "Chain with new decisions", filter_json = `{"all":[{"not":{"field":"data.new_decision_count","op":"eq","value":0}}]}`},
 	 }},
+	// Emitted by artifact comment writes (content/artifact_comments.odin), one
+	// per mention target per comment or review batch. ids only, never prose.
+	{event_type = "artifact.comment_mentioned", class = "occurrence", label = "Mentioned in an artifact comment", scope = "artifact",
+	 data_keys = {
+		{key="mention_kind", values={"instance", "agent", "user"}}, {key="mention_id"},
+		{key="target_instance_id"}, {key="delivery", values={"wake", "inbox", "self", "unknown"}},
+		{key="artifact_version"}, {key="batch_id"}, {key="author_kind", values={"user", "agent"}}, {key="author_id"},
+		{key="chain_id"}, {key="project_id"},
+	 },
+	 presets = {
+		{id="artifact_mention_inbox", label="Mention not delivered to a running agent", filter_json=`{"all":[{"field":"data.delivery","op":"eq","value":"inbox"}]}`},
+	 }},
 	{event_type = "memory.state", class = "state", label = "Memory status changed", scope = "memory",
 	 data_keys = {
 		{key="status", values={"pending", "active", "rejected", "archived"}},

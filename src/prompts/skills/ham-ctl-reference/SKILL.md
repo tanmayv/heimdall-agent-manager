@@ -33,7 +33,7 @@ Groups documented elsewhere (the owner holds every verb, flag and valid value; d
 | `lease <task-id>`, `lease transfer`, `task cancel` | `chain-events-and-claims` "## Durable claims, cancellation and transfer" |
 | acknowledging a requirements revision | `chain-events-and-claims` "## Requirement revisions: acknowledging on your own claim" |
 | amending requirements (`task update --expected-requirements-revision`), MCP `tasks.update` | `coordinator-task-management` "## 9. Live requirement amendments and significant changes" |
-| `artifact` list, show, content, download, create, html-bundle | `artifact-authoring` "## 3. Upload"; flags: `ham-ctl artifact --help` |
+| `artifact` create, read, outline, patch, versions, comments | `artifact-authoring` "## 3. Upload" to "## 7. Handle review comments"; flags: `ham-ctl artifact --help` |
 | `memory` list, show, content, propose, scope flags | `memory-management-workflow` "## Scope", "## Commands" |
 | `action create` and card payloads | `action-cards` "## From an agent: `ham-ctl action create`" |
 | `search` | `search-command` "## Parameters (CLI flag / RPC field)" |

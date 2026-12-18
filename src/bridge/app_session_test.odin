@@ -7,11 +7,13 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
 import contracts "odin_test:contracts"
 import app_manifest "odin_test:lib/app_manifest"
+import local_socket "odin_test:lib/local_socket"
 import vault "odin_test:lib/vault"
 
 // App sessions: prepare, ports, environment and start rules, against real local repositories. No
@@ -1003,6 +1005,154 @@ test_app_start_claims_the_environment :: proc(t: ^testing.T) {
 	app_start_release(key)
 }
 
+// REQ-VOICE-1: a pty-host that survived a bridge restart may still hold an entry under a session id
+// this bridge no longer knows. A daemon without REQ-VOICE-2 refuses to spawn over it ("instance
+// ... already exists"), so the bridge closes it first. The fake answers like such a daemon.
+@(private = "file")
+Old_Pty_Host :: struct {
+	mu:                      sync.Mutex,
+	listener:                posix.FD,
+	id:                      string, // the one id it can hold
+	holds:                   bool,
+	closes, spawns, refused: int,
+	stop:                    bool,
+}
+
+@(private = "file")
+old_pty_host_answer :: proc(d: ^Old_Pty_Host, conn: posix.FD) {
+	req, ok := pty_host_read_frame(conn)
+	defer delete(req)
+	if !ok || len(req) == 0 do return
+	out := make([dynamic]byte)
+	defer delete(out)
+	off := 0
+	sync.mutex_guard(&d.mu)
+	switch req[0] {
+	case PTY_HOST_T_PING:
+		append(&out, PTY_HOST_T_PONG)
+	case PTY_HOST_T_CLOSE:
+		id, _ := pty_host_get_str(req[1:], &off)
+		defer delete(id)
+		d.closes += 1
+		if id == d.id && d.holds {
+			d.holds = false
+			append(&out, PTY_HOST_T_CLOSED)
+			pty_host_put_str(&out, id)
+		} else {
+			append(&out, PTY_HOST_T_ERROR)
+			pty_host_put_str(&out, id)
+			pty_host_put_str(&out, fmt.tprintf("close: no such instance %s", id))
+		}
+	case PTY_HOST_T_SPAWN:
+		id, _ := pty_host_get_str(req[1:], &off)
+		defer delete(id)
+		d.spawns += 1
+		if id == d.id && d.holds {
+			d.refused += 1
+			append(&out, PTY_HOST_T_ERROR)
+			pty_host_put_str(&out, id)
+			pty_host_put_str(&out, fmt.tprintf("spawn: instance %s already exists", id))
+		} else {
+			if id == d.id do d.holds = true
+			append(&out, PTY_HOST_T_SPAWNED)
+			pty_host_put_str(&out, id)
+			pty_host_put_i32(&out, 4_200_777) // not a real process; nothing here signals it
+		}
+	case:
+		append(&out, PTY_HOST_T_ERROR)
+		pty_host_put_str(&out, "")
+		pty_host_put_str(&out, "unsupported by this fake")
+	}
+	frame := pty_host_frame(out[:])
+	defer delete(frame)
+	_ = pty_host_send_all(conn, frame)
+}
+
+@(private = "file")
+old_pty_host_serve :: proc(th: ^thread.Thread) {
+	d := (^Old_Pty_Host)(th.data)
+	for {
+		conn := posix.accept(d.listener, nil, nil)
+		if conn < 0 do return
+		sync.mutex_lock(&d.mu)
+		stop := d.stop
+		sync.mutex_unlock(&d.mu)
+		if !stop do old_pty_host_answer(d, conn)
+		posix.close(conn)
+		if stop do return
+	}
+}
+
+@(test)
+test_app_start_closes_a_stale_pty_host_entry :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	bridge_shell_test_reset()
+	defer bridge_shell_test_reset()
+	f := setup(t, "stale", `"web":{"run":"exec sleep 300","role":"web"}`)
+	defer vcs_test_rm(f.dir)
+	// Its own environment: a start claims "volumes of <env>" process-wide, and other tests here
+	// expect to claim env_s themselves.
+	f.target.env_id = "env_stale"
+	op := App_Grant_Op{grant = {1, "brg_a", "app_s", "env_stale", "prj_s", f.project, ".ninjy/apps/demo.json", "branch", "main"}}
+	testing.expect_value(t, app_grant_apply(f.data, &op), App_Grant_Error.None)
+	prepare(t, &f)
+	prev := bridge_config
+	bridge_config.daemon_id, bridge_config.data_dir = "brg_a", f.data
+	defer bridge_config = prev
+	// No event worker: it would keep dialling the fake after the test.
+	saved_events := pty_host_events_started
+	pty_host_events_started = true
+	defer pty_host_events_started = saved_events
+
+	path := fmt.tprintf("/tmp/ham-voice1-%d.sock", os.get_pid())
+	listener, listening := local_socket.listen(path)
+	if !testing.expect(t, listening, "fake pty-host listening") do return
+	defer local_socket.remove_path(path)
+	d := Old_Pty_Host{listener = listener, id = "sh_stale", holds = true} // the exited entry it kept
+	th := thread.create(old_pty_host_serve)
+	th.data = &d
+	thread.start(th)
+	defer {
+		sync.mutex_lock(&d.mu)
+		d.stop = true
+		sync.mutex_unlock(&d.mu)
+		if wake, ok := local_socket.dial(path); ok do local_socket.close(wake)
+		thread.join(th)
+		thread.destroy(th)
+		local_socket.close(listener)
+	}
+	swap := pty_host_test_install_socket(path)
+	defer pty_host_test_restore_socket(swap)
+
+	// This bridge has no session for the id (the sweep finalized it before the restart).
+	s := start(&f, "run_stale", session = "sh_stale")
+	pid, _, code, _ := app_start_run(&f.gate, &s)
+	testing.expect_value(t, code, "")
+	testing.expect_value(t, pid, 4_200_777)
+	sync.mutex_lock(&d.mu)
+	testing.expect_value(t, d.closes, 1)
+	testing.expect_value(t, d.spawns, 1)
+	testing.expect_value(t, d.refused, 0)
+	testing.expect(t, d.holds, "the new process is held")
+	sync.mutex_unlock(&d.mu)
+	live, found := bridge_shell_session_snapshot(&bridge_shell_session_map, "sh_stale")
+	testing.expect(t, found && live.pid == 4_200_777 && live.status == .Running && live.kind == .App)
+	if found do bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, live)
+
+	// Nothing held under the id: the refused close changes nothing and the start goes ahead.
+	bridge_shell_test_reset()
+	fresh := start(&f, "run_fresh", session = "sh_fresh")
+	pid, _, code, _ = app_start_run(&f.gate, &fresh)
+	testing.expect_value(t, code, "")
+	testing.expect_value(t, pid, 4_200_777)
+	sync.mutex_lock(&d.mu)
+	testing.expect_value(t, d.closes, 2)
+	testing.expect_value(t, d.spawns, 2)
+	testing.expect_value(t, d.refused, 0)
+	sync.mutex_unlock(&d.mu)
+}
+
 // A real ham-pty-host. Opt in with -define and a daemon binary in HEIMDALL_HAM_PTY_HOST_BIN.
 when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 	@(test)
@@ -1014,7 +1164,8 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 		f := setup(t, "live", `"web":{"run":"echo \"$PORT $DB_DIR\" >> \"$DB_DIR/runs\"; exec sleep 300","role":"web","port":"http","volumes":{"db":"DB_DIR"}}`)
 		defer vcs_test_rm(f.dir)
 		publish_manifest(t, &f, `{"version":1,"name":"Demo","volumes":{"db":{}},
-			"processes":{"web":{"run":"echo \"$PORT $DB_DIR\" >> \"$DB_DIR/runs\"; exec sleep 300","role":"web","port":"http","volumes":{"db":"DB_DIR"}}},
+			"processes":{"web":{"run":"echo \"$PORT $DB_DIR\" >> \"$DB_DIR/runs\"; exec sleep 300","role":"web","port":"http","volumes":{"db":"DB_DIR"}},
+				"once":{"run":"exit 0","role":"web"}},
 			"scripts":{"job":{"run":"echo \"$INPUT_TITLE\" >> \"$NINJY_RUN_DIR/out\"; exit 3","role":"web","inputs":[{"name":"title","type":"text","label":"T"}]},
 				"slow":{"run":"sleep 300","role":"web","timeout":1}}}`)
 		prepare(t, &f)
@@ -1101,6 +1252,22 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 		testing.expect_value(t, code, "")
 		state = wait_ended("run_slow")
 		testing.expect(t, !state.live && state.killed, fmt.tprint(state))
+		// REQ-VOICE-1: the daemon keeps an exited process's entry after this bridge forgot its session
+		// (a restart); starting it again under the same id closes that entry first.
+		once := start(&f, "run_once", "once", "sh_once")
+		_, _, code, _ = app_start_run(&f.gate, &once)
+		testing.expect_value(t, code, "")
+		state = wait_ended("run_once")
+		testing.expect(t, !state.live, fmt.tprint(state))
+		testing.expect(t, bridge_pty_host_is_registered(socket, "sh_once"), "the daemon keeps the exited entry")
+		sync.mutex_lock(&bridge_shell_session_map.mu)
+		_, forgot := delete_key(&bridge_shell_session_map.sessions, "sh_once")
+		sync.mutex_unlock(&bridge_shell_session_map.mu)
+		bridge_shell_session_free_fields(forgot, bridge_shell_session_map_allocator(&bridge_shell_session_map))
+		once_pid: int
+		once_pid, _, code, _ = app_start_run(&f.gate, &once)
+		testing.expect(t, code == "" && once_pid > 0, code)
+		testing.expect(t, bridge_pty_host_close(socket, "sh_once"))
 		testing.expect(t, bridge_pty_host_close(socket, "sh_live"))
 	}
 }

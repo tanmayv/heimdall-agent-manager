@@ -61,6 +61,7 @@ run :: proc(config: Hub_Config) -> (bool, string) {
 		preview_handler = http.preview_origin_handler,
 		app_hosts = config.app_hosts,
 		app_gateway = &graph.app_gateway,
+		static_ui_dir = config.static_ui_dir,
 	})
 	bridge_service.bridge_catalog_refresher_stop(&graph.bridge_update_catalog)
 	if !served do return false, "hub server failed"

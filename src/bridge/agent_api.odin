@@ -392,10 +392,29 @@ bridge_agent_route :: proc(method, params: string) -> Bridge_Agent_Route {
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "create")}
 	case "agent.artifact.list":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "list")}
+	// show/content forward params verbatim, so an optional `version` (N or "vN")
+	// reaches the Hub, which serves that version's payload (REQ-ART-V3).
 	case "agent.artifact.show":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "show")}
 	case "agent.artifact.content":
 		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "content")}
+	// Versioning (REQ-ART-V2..V4, P4): content and change_summary arrive already
+	// sealed by ham-ctl; the Bridge only relays (the Hub stays blind).
+	case "agent.artifact.update":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "update")}
+	case "agent.artifact.versions":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "versions")}
+	case "agent.artifact.rollback":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "rollback")}
+	// Anchored artifact comment threads (REQ-ART-C2): bodies stay sealed end to end.
+	case "agent.artifact.threads.list":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "list")}
+	case "agent.artifact.threads.create":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "create")}
+	case "agent.artifact.threads.reply":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "reply")}
+	case "agent.artifact.threads.resolve":
+		return Bridge_Agent_Route{kind = .Envelope, path = route_path("api", "v1", "agent-actions", "artifacts", "threads", "resolve")}
 
 	// ---- cards ------------------------------------------------------------
 	case "agent.cards.create":
@@ -487,7 +506,9 @@ bridge_agent_method_allowed :: proc(method: string) -> bool {
 	     "agent.memory.propose", "agent.memory.list", "agent.memory.show", "agent.memory.content",
 	     "agent.search", contracts.AGENT_RECALL_METHOD,
 	     "agent.artifact.create", "agent.artifact.list", "agent.artifact.show",
-	     "agent.artifact.content",
+	     "agent.artifact.content", "agent.artifact.update", "agent.artifact.versions",
+	     "agent.artifact.rollback",
+	     "agent.artifact.threads.list", "agent.artifact.threads.create", "agent.artifact.threads.reply", "agent.artifact.threads.resolve",
 	     // automations
          "agent.automations.webhooks.update",
          "agent.automations.webhooks.create",

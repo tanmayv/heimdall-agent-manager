@@ -160,6 +160,66 @@ Artifact :: struct {
 	project_id: Project_ID,
 	created_at: string,
 	updated_at: string,
+	// Version history (REQ-ART-V1). The head payload above is version
+	// current_version; version_count == current_version (versions are never
+	// removed). 0 means "not loaded" (a repository that predates versioning).
+	current_version: int,
+	version_count: int,
+}
+
+// Artifact_Version is one immutable version's metadata (REQ-ART-V1). content is
+// filled only when a caller asked for the payload of that version.
+Artifact_Version :: struct {
+	artifact_id:        string,
+	version_no:         int,
+	owner_user_id:      User_ID,
+	size_bytes:         int,
+	sha256:             string, // client-declared, as Artifact.sha256
+	mime:               string,
+	content_type:       string,
+	ext:                string,
+	change_summary:     string, // vault-sealed by the client; opaque to the Hub
+	author_kind:        string, // "agent" | "user"
+	author_id:          string,
+	author_instance_id: string,
+	rollback_of:        int,    // source version of a rollback; 0 otherwise
+	created_at:         string,
+	content:            string,
+}
+
+artifact_version_destroy :: proc(v: ^Artifact_Version) {
+	if v == nil do return
+	for s in ([]string{v.artifact_id, string(v.owner_user_id), v.sha256, v.mime, v.content_type, v.ext, v.change_summary, v.author_kind, v.author_id, v.author_instance_id, v.created_at, v.content}) {
+		if len(s) > 0 do delete(s)
+	}
+	v^ = {}
+}
+
+artifact_versions_destroy :: proc(versions: []Artifact_Version) {
+	for &v in versions do artifact_version_destroy(&v)
+	delete(versions)
+}
+
+// Artifact_Version_Write is one new head version: an upload (rollback_of = 0)
+// or a rollback that copies version rollback_of's payload. base_version is the
+// optimistic-concurrency token (REQ-ART-V2): the write fails with
+// version_conflict unless it equals the artifact's current_version. A rollback
+// may pass base_version = 0 to skip the check.
+Artifact_Version_Write :: struct {
+	artifact_id:        string,
+	owner_user_id:      User_ID,
+	base_version:       int,
+	rollback_of:        int,
+	content:            string, // ignored for a rollback (the repository copies the source)
+	sha256:             string,
+	mime:               string,
+	content_type:       string,
+	ext:                string,
+	change_summary:     string,
+	author_kind:        string,
+	author_id:          string,
+	author_instance_id: string,
+	created_at:         string,
 }
 
 artifact_destroy :: proc(a: ^Artifact) {

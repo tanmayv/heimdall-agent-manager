@@ -15,6 +15,13 @@ import metrics "odin_test:lib/metrics"
 // can skip the total. Artifacts are checked before they are stored:
 // content.create_artifact passes storage_artifacts_check to the repository,
 // which reads the total and writes the row under one hold of the database lock.
+// Artifact versions (artifacts_001_versions.sql) count too: storage.artifacts =
+// every head payload (artifacts.size_bytes) + every older payload stored once
+// per (owner, content hash) in artifact_blobs. content.create_artifact_version
+// and content.rollback_artifact pass the same check; the repository checks the
+// exact total after the write, so a rollback or identical upload that stores
+// nothing new is never refused. The reconcile below sums both tables
+// (USAGE_COUNTED_TABLES).
 // storage.content is measured and shown, never checked: users cannot delete
 // messages, comments or memories yet (decision 11).
 //
@@ -122,8 +129,8 @@ usage_reconcile_loop :: proc(w: ^Usage_Reconciler) {
 	}
 }
 
-// storage_artifacts_check is the Storage_Check content.create_artifact passes to
-// the repository. In observe mode it counts would_refuse and allows the write.
+// storage_artifacts_check is the Storage_Check content.create_artifact (and the
+// artifact version writers) pass to the repository. In observe mode it counts would_refuse and allows the write.
 storage_artifacts_check :: proc(c: ^Catalog) -> iface.Storage_Check {
 	if c == nil || c.storage_artifacts == nil do return {}
 	return {ctx = c, check = storage_artifacts_check_proc, fits = storage_artifacts_fits_proc}
