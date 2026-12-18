@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useState, useMemo, useEffect } from 'react';
 import { useAgentLifecycle } from '../../hooks/useAgentLifecycle';
 
@@ -151,7 +152,7 @@ export default function ProjectLaunchModal({
       // TODO(FIX): Replace loose fallback chain with canonical typed schema property
       const status = String(b?.status || b?.runtime_status || 'offline').toLowerCase();
       if (status === 'revoked') continue;
-      const isOnline = status === 'online' || status === 'connected';
+      const isOnline = isBridgeConnected(b);
       // TODO(FIX): Replace loose fallback chain with canonical typed schema property
       const label = String(b?.label || b?.machine_hostname || b?.hostname || bridgeId);
       list.push({ bridgeId, label, status, isOnline });

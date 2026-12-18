@@ -16,7 +16,7 @@ BOUNDARY_EXCEPTIONS :: []Boundary_Exception {
 		"agent/instance_reconfiguration.odin",
 		"validate_instance_message_configuration",
 		"Messages to existing runtimes retain connectivity checks, not launch restrictions (requirements revision 4).",
-		"if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(service.bridge_runtime_registry, inst.bridge_id)",
+		"if !project_service.bridge_is_connected(service.bridge_runtime_registry, bridge)",
 	},
 	{
 		"agent/agent_service.odin",
@@ -83,7 +83,7 @@ boundary_scan :: proc(t: ^testing.T, dir: string, imports: bool) -> int {
 			}
 			if at := strings.index(line, " :: proc"); at >= 0 do procedure = line[:at]
 			forbidden := false
-			for pattern in ([]string{"bridge_runtime_registry_has_live(", ".plan_disabled_at", "status != .Online", "status == .Online", "status!=.Online", "status==.Online"}) do if strings.contains(line, pattern) do forbidden = true
+			for pattern in ([]string{"bridge_runtime_registry_has_live(", "bridge_is_connected(", ".plan_disabled_at", "status != .Online", "status == .Online", "status!=.Online", "status==.Online"}) do if strings.contains(line, pattern) do forbidden = true
 			if !forbidden do continue
 			exception := boundary_exception_allowed(entry.fullpath, procedure, line)
 			testing.expectf(t, exception, "inline eligibility in %s:%s: %s", entry.fullpath, procedure, line)

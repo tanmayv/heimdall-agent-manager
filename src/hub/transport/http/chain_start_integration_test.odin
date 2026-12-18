@@ -93,7 +93,8 @@ chain_start_scenario :: proc(t: ^testing.T, c: ^Coordinator_Wake_Fixture, update
     // Legacy wire must be the exact complete launch object, with no envelope conversion.
     legacy := agent_service.start_launch_json(&f.ag_svc, ticket)
     if failed_send do f.ag_svc.bridge_command_sink.send_runtime_command = chain_start_failed_send
-    testing.expect(t, sqlite.tx_mutex_try_lock(), "sending must happen after the UOW releases its lock")
+    // Thread-local: the process-wide gate may be held by a parallel test.
+    testing.expect(t, !sqlite.tx_thread_owns_uow(), "sending must happen after the UOW releases its lock")
     send_err := taskchain_send_prepared_coordinator(&f.th, &ticket)
     testing.expect_value(t, len(c.commands), 1)
     testing.expect(t, !ticket.reserved)

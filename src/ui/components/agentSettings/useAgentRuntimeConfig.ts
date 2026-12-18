@@ -8,6 +8,7 @@
  * Apply flow and the runtime actions (start, stop, restart, force). The surface owns
  * only how they are laid out (AgentRuntimeSections.tsx renders the panel's sections).
  */
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   agentErrorText,
@@ -358,7 +359,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
       ? 'Bot placement rules are unavailable. Check placement in Settings before applying.'
       : 'This machine, provider and model are not allowed by the bot placement rules.');
   }
-  if (destinationBridge && destinationBridge.runtime_connected !== true &&
+  if (destinationBridge && !isBridgeConnected(destinationBridge) &&
     !stagedConfigurationIssues.some((issue) => issue.includes('connection is disconnected'))) {
     stagedConfigurationIssues.push('Destination bridge is not connected. Reconnect it or choose a connected bridge before Apply.');
   }
@@ -457,7 +458,7 @@ export function useAgentRuntimeConfig(input: AgentRuntimeConfigInput) {
   const [pickedEntryPosition, setPickedEntryPosition] = useState(-1);
   const forceActionBusy = !agentInstanceId || lifecycle.isPending('force_stop') || lifecycle.isPending('force_restart') ||
     lifecycle.isPending('reconfigure') || lifecycle.isPending('retry');
-  const forceBridgeOffline = instanceBridge?.runtime_connected !== true;
+  const forceBridgeOffline = !isBridgeConnected(instanceBridge);
   async function toggleRuntime(onSending?: () => void) {
     if (!agentId || !agentInstanceId || runtimeActionBusy) return;
     onSending?.();

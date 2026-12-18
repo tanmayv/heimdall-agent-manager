@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import type { TaskWire } from '../../api/taskWire';
 import { blockReasonText, normalizeTaskState, ownershipPhase, ownershipWaitReason, recoveryTaskId, reviewLeases, taskHold, workLease } from './taskV2Types';
 import { awaitingYourReview, blockedOnYou, getTaskActions, isDraft, isSupersededReview, taskNeedsYou, type TaskActionId } from './taskActions';
@@ -870,7 +871,7 @@ export function buildFleetMachines(input: FleetInputs): FleetMachine[] {
       machine = {
         bridgeId,
         label: bridgeId ? (b ? bridgeLabelOf(b) : 'Unknown machine') : 'Any machine',
-        online: bridgeId ? String(b?.status || '').toLowerCase() === 'online' || Boolean(b?.runtime_connected) : true,
+        online: bridgeId ? isBridgeConnected(b) : true,
         slots: [],
       };
       byBridge.set(bridgeId, machine);

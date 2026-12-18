@@ -24,8 +24,8 @@ const store = configureStore({
 setupHeimdallApiListeners(store.dispatch);
 
 const ROWS = [
-  { bridge_id: 'brg_locked', label: 'Desktop', machine_hostname: 'desk', status: 'online', vault_status: 'locked', capabilities: ['x'] },
-  { bridge_id: 'brg_open', label: 'Laptop', status: 'online', vault_status: 'unlocked' },
+  { bridge_id: 'brg_locked', label: 'Desktop', machine_hostname: 'desk', status: 'online', runtime_connected: true, vault_status: 'locked', capabilities: ['x'] },
+  { bridge_id: 'brg_open', label: 'Laptop', status: 'online', runtime_connected: true, vault_status: 'unlocked' },
   { bridge_id: 'brg_unpaired', status: 'offline', vault_status: 'unpaired' },
 ];
 

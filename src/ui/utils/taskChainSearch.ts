@@ -1,3 +1,4 @@
+import { isBridgeConnected } from './bridgeConnected.ts';
 import { apiUrl, ApiError } from '../api/cookieFetch';
 import { readBridgeRows } from '../api/endpoints/bridgeSupport';
 import {
@@ -52,7 +53,7 @@ export function taskChainSearchErrorMessage(error: unknown): string {
   }
 }
 
-type SearchBridge = { bridge_id?: string; id?: string; status?: string; runtime_status?: string; vault_status?: string; task_chain_search_ready?: boolean };
+type SearchBridge = { bridge_id?: string; id?: string; status?: string; runtime_status?: string; runtime_connected?: boolean; vault_status?: string; task_chain_search_ready?: boolean };
 
 import { isValidAadId } from './vaultKeyring';
 
@@ -269,8 +270,7 @@ export async function fetchRecallCitationsEncrypted(
 /** Up to two online, unlocked bridges that can serve a task-chain search. */
 function searchCandidates(bridges: SearchBridge[]): SearchBridge[] {
   return bridges.filter((bridge) => {
-    const state = String(bridge.status || bridge.runtime_status || '').toLowerCase();
-    return state === 'online' && String(bridge.vault_status || '').toLowerCase() === 'unlocked' && bridge.task_chain_search_ready === true && Boolean(bridge.bridge_id || bridge.id);
+    return isBridgeConnected(bridge) && String(bridge.vault_status || '').toLowerCase() === 'unlocked' && bridge.task_chain_search_ready === true && Boolean(bridge.bridge_id || bridge.id);
   }).slice(0, 2);
 }
 

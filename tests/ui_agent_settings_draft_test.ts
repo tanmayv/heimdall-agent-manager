@@ -157,12 +157,12 @@ test('bridge rows: connected / offline / no folder, revoked hidden, header count
   const { bridgeRowsView } = await draftMod();
   const view = bridgeRowsView({
     bridges: [
-      { bridge_id: 'brg_a', label: 'riverwood', machine_os: 'Fedora Atomic', status: 'online' },
-      { bridge_id: 'brg_b', label: 'dawnstar', machine_os: 'Linux', status: 'online' },
+      { bridge_id: 'brg_a', label: 'riverwood', machine_os: 'Fedora Atomic', status: 'online', runtime_connected: true },
+      { bridge_id: 'brg_b', label: 'dawnstar', machine_os: 'Linux', status: 'online', runtime_connected: true },
       { bridge_id: 'brg_c', label: 'mac', status: 'offline' },
-      { bridge_id: 'brg_d', label: 'nofolder', status: 'online' },
+      { bridge_id: 'brg_d', label: 'nofolder', status: 'online', runtime_connected: true },
       { bridge_id: 'brg_r', label: 'gone', status: 'revoked' },
-      { bridge_id: 'brg_p', label: 'suspended', status: 'online', plan_disabled_at: '2026-01-01T00:00:00Z' },
+      { bridge_id: 'brg_p', label: 'suspended', status: 'online', runtime_connected: true, plan_disabled_at: '2026-01-01T00:00:00Z' },
     ],
     currentBridgeId: 'brg_a',
     projectId: 'prj',
@@ -178,10 +178,10 @@ test('bridge rows: connected / offline / no folder, revoked hidden, header count
   ]);
   assert.equal(view.header, '3 of 5 connected');
   // The project's default folder serves bridges without their own path; no project = no folder rule.
-  const withDefault = bridgeRowsView({ bridges: [{ bridge_id: 'brg_d', status: 'online' }], currentBridgeId: '', projectId: 'prj', bridgePaths: [], defaultPath: '/srv/repo' });
+  const withDefault = bridgeRowsView({ bridges: [{ bridge_id: 'brg_d', status: 'online', runtime_connected: true }], currentBridgeId: '', projectId: 'prj', bridgePaths: [], defaultPath: '/srv/repo' });
   assert.equal(withDefault.rows[0].status, 'connected');
   assert.equal(withDefault.rows[0].folder, '/srv/repo');
-  const noProject = bridgeRowsView({ bridges: [{ bridge_id: 'brg_d', status: 'online' }], currentBridgeId: '', projectId: '', bridgePaths: [] });
+  const noProject = bridgeRowsView({ bridges: [{ bridge_id: 'brg_d', status: 'online', runtime_connected: true }], currentBridgeId: '', projectId: '', bridgePaths: [] });
   assert.equal(noProject.rows[0].status, 'connected');
   assert.equal(noProject.rows[0].statusText, 'Connected');
 });
@@ -261,8 +261,8 @@ test('Runs on: radiogroup rows, Current badge, disabled offline/no-folder rows, 
     const { bridgeRowsView } = await draftMod();
     const view = bridgeRowsView({
       bridges: [
-        { bridge_id: 'brg_a', label: 'riverwood', machine_os: 'Fedora Atomic', status: 'online' },
-        { bridge_id: 'brg_b', label: 'dawnstar', status: 'online' },
+        { bridge_id: 'brg_a', label: 'riverwood', machine_os: 'Fedora Atomic', status: 'online', runtime_connected: true },
+        { bridge_id: 'brg_b', label: 'dawnstar', status: 'online', runtime_connected: true },
         { bridge_id: 'brg_c', label: 'mac', status: 'offline' },
       ],
       currentBridgeId: 'brg_a', projectId: 'prj', bridgePaths: [{ bridge_id: 'brg_b', path: '/home/t/repo' }], currentFolder: '/var/home/t/repo',

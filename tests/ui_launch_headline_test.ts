@@ -101,7 +101,7 @@ test('pure helpers: template pick, segments per template, bridge clause rule, me
     assert.equal(shouldShowBridgeClause(undefined), false);
     assert.equal(shouldShowBridgeClause([RIVER]), false, 'exactly one bridge: implied');
     assert.equal(shouldShowBridgeClause([RIVER, REVOKED, ARCHIVED]), false, 'revoked/archived do not count');
-    assert.equal(shouldShowBridgeClause([MAC_OFF, { ...DAWN, status: 'offline' }]), false, 'none online');
+    assert.equal(shouldShowBridgeClause([MAC_OFF, { ...DAWN, status: 'offline', runtime_connected: false }]), false, 'none online');
     assert.equal(shouldShowBridgeClause([MAC_OFF, { ...DAWN, runtime_connected: false }]), false, 'online at hub without runtime is not online');
     assert.equal(shouldShowBridgeClause([RIVER, MAC_OFF]), true, 'two bridges, one online');
     assert.equal(shouldShowBridgeClause([RIVER, DAWN]), true);
@@ -183,7 +183,7 @@ test('the on [bridge] clause: hidden with one bridge and with none online, shown
     await ui.rerender(React.createElement(LaunchHeadline, props({ template: 'start', bridges: [] }) as any));
     assert.equal(q(doc, 'new-convo-machine-token'), null, 'no bridges');
 
-    await ui.rerender(React.createElement(LaunchHeadline, props({ template: 'start', bridges: [MAC_OFF, { ...RIVER, status: 'offline' }] }) as any));
+    await ui.rerender(React.createElement(LaunchHeadline, props({ template: 'start', bridges: [MAC_OFF, { ...RIVER, status: 'offline', runtime_connected: false }] }) as any));
     assert.equal(q(doc, 'new-convo-machine-token'), null, 'none online');
 
     await ui.rerender(React.createElement(LaunchHeadline, props({ template: 'start', bridges: [RIVER, MAC_OFF] }) as any));

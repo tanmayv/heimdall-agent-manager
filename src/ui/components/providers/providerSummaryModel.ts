@@ -2,6 +2,8 @@
 // shared provider row helpers ProviderSetupSurface renders. No React and no fetch,
 // so every decision here is unit-testable (tests/ui_enrollment_provider_summary_test.ts).
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
+
 /** How long the approval page waits for an approved bridge to restart and reconnect. */
 export const RECONNECT_TIMEOUT_MS = 90_000;
 /** Polling fallback for the reconnect wait, next to the bridge status_changed WS event. */
@@ -26,6 +28,7 @@ export interface ProviderSummaryInput {
 /** A bridge row as GET /bridges or GET /bridges/{id} returns it (only the fields read here). */
 export interface BridgeReconnectRow {
   status?: string;
+  runtime_connected?: boolean;
   enrollment_state?: string;
 }
 
@@ -37,7 +40,7 @@ export type ReconnectStage = 'waiting' | 'ready' | 'timed-out';
  */
 export function bridgeReconnectReady(row: BridgeReconnectRow | null | undefined): boolean {
   if (!row) return false;
-  return String(row.status || '').toLowerCase() === 'online'
+  return isBridgeConnected(row)
     && String(row.enrollment_state || '').toLowerCase() === 'enrolled';
 }
 

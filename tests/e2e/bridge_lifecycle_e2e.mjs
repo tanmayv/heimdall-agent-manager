@@ -4,6 +4,10 @@
 // <data>/bridges/<service>):
 //   1 enroll as account A (pairing code -> /device/add approval -> first unseal);
 //   2 the runtime connects;
+//   2a missed disconnect (REQ-CONN-4): the hub is SIGKILLed under the connected bridge,
+//      so the row stays online; after a restart on the same DB GET bridges and the
+//      Uptime widget report it disconnected at once, the reaper heals the row to
+//      offline within its stale window, and the bridge then reconnects;
 //   3 re-enroll as the SAME account (approver reuses the bridge id);
 //   4 replace with account B (--replace-other-account): A's bridge is revoked on the
 //     hub and A's local secrets are wiped before B's credential is written;
@@ -192,17 +196,28 @@ async function startHub(label) {
   const mock = await startMockOidc();
   children.push({ kill: mock.stop });
   const base = `http://127.0.0.1:${port}`;
-  const child = spawn(bin, ['--listen', `127.0.0.1:${port}`, '--db', path.join(dir, 'hub.db'), '--migrations-dir', migrations, '--ui-origin', base],
-    // Offline, manifest-only update catalog (step 5b writes the manifest): the hub
-    // offers the build under test rather than the release GitHub has promoted.
-    { cwd: dir, env: { ...ENV, ...mock.hubEnv(base), ...nats.hubEnv, HEIMDALL_UPDATE_CATALOG_OFFLINE: '1', HEIMDALL_UPDATE_MANIFEST_PATH: path.join(dir, 'update-manifest.json') }, stdio: ['ignore', log, log] });
-  children.push(child);
-  for (const deadline = Date.now() + 30_000; ;) {
-    try { if ((await fetch(`${base}/api/v1/health`)).ok) break; } catch { /* starting */ }
-    if (Date.now() > deadline) throw new Error(`${label} did not start`);
-    await sleep(150);
-  }
-  return { base, port };
+  const hub = { base, port, log: path.join(dir, 'hub.log'), child: null };
+  // (Re)starts the hub process on the same port, DB, NATS and OIDC mock, so a
+  // restart (step 2a) keeps every row, session and the bridge's configured URL.
+  const launch = async () => {
+    const child = spawn(bin, ['--listen', `127.0.0.1:${port}`, '--db', path.join(dir, 'hub.db'), '--migrations-dir', migrations, '--ui-origin', base],
+      // Offline, manifest-only update catalog (step 5b writes the manifest): the hub
+      // offers the build under test rather than the release GitHub has promoted.
+      { cwd: dir, env: { ...ENV, ...mock.hubEnv(base), ...nats.hubEnv, HEIMDALL_UPDATE_CATALOG_OFFLINE: '1', HEIMDALL_UPDATE_MANIFEST_PATH: path.join(dir, 'update-manifest.json') }, stdio: ['ignore', log, log] });
+    children.push(child);
+    hub.child = child;
+    for (const deadline = Date.now() + 30_000; ;) {
+      try { if ((await fetch(`${base}/api/v1/health`)).ok) break; } catch { /* starting */ }
+      if (Date.now() > deadline) throw new Error(`${label} did not start`);
+      await sleep(150);
+    }
+  };
+  await launch();
+  // A crash, not a shutdown: SIGKILL runs no disconnect path, so every bridge row
+  // that read online stays online in the DB (the dawnstar failure, REQ-CONN-4).
+  hub.crash = () => kill9(hub.child);
+  hub.restart = launch;
+  return hub;
 }
 
 async function http(acct, method, p, { body, headers = {} } = {}) {
@@ -339,13 +354,32 @@ async function stop(child) {
   child.kill();
   await Promise.race([gone, sleep(10_000)]);
 }
+// Hard kill: the process gets no chance to close its sockets or write anything.
+async function kill9(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const gone = new Promise((r) => child.once('exit', r));
+  child.kill('SIGKILL');
+  await Promise.race([gone, sleep(10_000)]);
+  if (child.exitCode === null && child.signalCode === null) throw new CheckFailed(`pid ${child.pid} survived SIGKILL`);
+}
 
 async function bridgesOf(acct) {
   const r = await http(acct, 'GET', '/api/v1/bridges');
   return Array.isArray(r.data) ? r.data : (r.data?.bridges ?? []);
 }
 const isActive = (b) => !b.revoked_at && b.status !== 'revoked';
-const online = (acct, id) => async () => (await bridgesOf(acct)).some((b) => b.bridge_id === id && (b.status === 'online' || b.runtime_connected === true));
+// Connected now is runtime_connected (Hub: stored status online AND a live
+// connection), never the stored status alone, which can read online for a bridge
+// the hub lost track of (REQ-CONN-2; the UI's isBridgeConnected).
+const online = (acct, id) => async () => (await bridgesOf(acct)).some((b) => b.bridge_id === id && b.runtime_connected === true);
+// Hub: REAPER_STALE_MS (90 s unheard-from) + DEFAULT_REAPER_INTERVAL_SECONDS (20 s)
+// sweeps; the bound adds one more sweep and slack for a loaded runner.
+const STALE_HEAL_BOUND_MS = 90_000 + 2 * 20_000 + 20_000;
+async function uptimeWidget(acct) {
+  const r = await http(acct, 'GET', '/api/v1/me/widgets/uptime');
+  if (r.status !== 200 || !r.data?.fleet) throw new CheckFailed(`uptime widget answered ${r.status} ${r.raw}`);
+  return r.data;
+}
 
 // OS secret-store items named by one bridge id (keystore_<os>.odin).
 function secretItems(bridgeId) {
@@ -391,6 +425,41 @@ async function main() {
     const r = await runtime(online(A, S.first.bridgeId));
     expect(r.ok, `runtime online as ${S.first.bridgeId}${r.ok ? '' : '\n' + r.out}`);
     await stop(r.child);
+  });
+  await step('2a missed disconnect: the hub crashes under a connected bridge; the stale online row heals to offline, then reconnects', async () => {
+    const id = S.first.bridgeId;
+    const row = async () => (await bridgesOf(A)).find((b) => b.bridge_id === id);
+    const widgetRow = (w) => w.bridges.find((b) => b.bridge_id === id);
+    const r = await runtime(online(A, id));
+    expect(r.ok, `runtime connected as ${id}${r.ok ? '' : '\n' + r.out}`);
+    let w = await uptimeWidget(A);
+    expect(w.fleet.connected === 1 && widgetRow(w)?.status === 'online', `the Uptime widget counts it connected (${JSON.stringify(w.fleet)})`);
+    // The dawnstar failure: the connection goes away without the durable offline
+    // write. The hub dies first (no disconnect handler runs), then the bridge, so
+    // nothing can reach the hub before it restarts on the same DB.
+    await hub.crash();
+    await kill9(r.child);
+    await hub.restart();
+    let b = await row();
+    expect(b?.status === 'online', `after the restart the row still reads online: the offline write was missed (status ${b?.status})`);
+    expect(b.runtime_connected === false, 'GET bridges reports the stale online row runtime_connected false at once');
+    w = await uptimeWidget(A);
+    expect(w.fleet.connected === 0 && widgetRow(w)?.status === 'offline', `the Uptime widget counts it disconnected at once (${JSON.stringify(w.fleet)})`);
+    const started = Date.now();
+    for (const deadline = started + STALE_HEAL_BOUND_MS; (b = await row())?.status !== 'offline'; await sleep(1000)) {
+      if (Date.now() > deadline) throw new CheckFailed(`the reaper never healed the stale online row (status ${b?.status} after ${STALE_HEAL_BOUND_MS} ms)`);
+    }
+    expect(b.runtime_connected === false, `the reaper healed it to status offline, runtime_connected false (${Math.round((Date.now() - started) / 1000)} s after restart)`);
+    expect(/reaper healed 1 stale online bridge/.test(fs.readFileSync(hub.log, 'utf8')), 'the hub log shows the stale-online heal, not a live disconnect');
+    w = await uptimeWidget(A);
+    expect(w.fleet.connected === 0 && widgetRow(w)?.status === 'offline', 'the Uptime widget still counts it disconnected');
+    const again = await runtime(online(A, id));
+    expect(again.ok, `the bridge reconnects${again.ok ? '' : '\n' + again.out}`);
+    b = await row();
+    expect(b.status === 'online' && b.runtime_connected === true, 'GET bridges shows it online and runtime_connected again');
+    w = await uptimeWidget(A);
+    expect(w.fleet.connected === 1 && widgetRow(w)?.status === 'online', `the Uptime widget counts it connected again (${JSON.stringify(w.fleet)})`);
+    await stop(again.child);
   });
   await step('3 re-enroll as the same account reuses the bridge', async () => {
     const again = await enroll(hub, A, { reuse: S.first.bridgeId });

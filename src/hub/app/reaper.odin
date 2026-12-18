@@ -24,7 +24,9 @@ import shell_session_svc "odin_test:hub/service/shell_session"
 import taskchain_service "odin_test:hub/service/taskchain"
 import vault_directory_service "odin_test:hub/service/vault_directory"
 
-// Former instance staleness threshold, retained for shell-retention comparisons.
+// REAPER_STALE_MS: a bridge whose row reads online, with no live connection and
+// unheard-from for this long, is healed to offline (REQ-CONN-4). Two missed ~45 s
+// heartbeats; also the former instance staleness threshold.
 REAPER_STALE_MS :: 90_000
 
 // DEFAULT_REAPER_INTERVAL_SECONDS is used when the configured interval is <= 0.
@@ -96,6 +98,9 @@ reaper_loop :: proc(graph: ^App_Graph) {
 	if interval <= 0 do interval = DEFAULT_REAPER_INTERVAL_SECONDS
 	reaper_with_scratch(graph, proc(graph: ^App_Graph) {
 		mcp_cleanup_once(graph)
+		// REQ-CONN-4: a restart or crash skipped the disconnect path of every bridge
+		// that was connected; heal the ones that have not come back.
+		reaper_heal_stale_bridges(graph)
 		// Attention cards: full check at startup, then on the sweep cadence below.
 		attention_reconcile_maybe(graph)
 		// REQ-EA-3: once at startup, before the first interval, so an enrollment that
@@ -202,6 +207,7 @@ reaper_sweep_once :: proc(graph: ^App_Graph) {
 	sweep_ok := true
 	defer reaper_metrics_record(sweep_ok)
 	_ = project_service.bridge_runtime_registry_sweep(&graph.bridge_runtime_registry)
+	reaper_heal_stale_bridges(graph)
 	if plan_err := reconcile_bridge_plans(graph); plan_err.code != .None {
 		sweep_ok = false
 		fmt.eprintfln("hub: bridge plan reconciliation failed: %s", plan_err.message)
@@ -294,6 +300,21 @@ reaper_sweep_once :: proc(graph: ^App_Graph) {
 	agent_service.reconcile_active_reconfigurations(&graph.agents)
 	fleet_application.reconcile(&graph.fleet)
 
+}
+
+// reaper_heal_stale_bridges moves every bridge that reads online, has no live
+// connection and has been unheard-from for REAPER_STALE_MS to offline, through the
+// live-disconnect cascade (http.bridge_heal_stale_online_all). The graph wrapper
+// reads the clock; the decision takes `now` (http.bridge_online_is_stale), so the
+// threshold is tested without waiting. clock_now is a temp-arena string: borrowed,
+// never deleted (see reaper_sweep_gone_bridges).
+reaper_heal_stale_bridges :: proc(graph: ^App_Graph) -> int {
+	if graph == nil do return 0
+	now_ms, ok := platform.rfc3339_to_unix_ms(platform.clock_now(&graph.clock))
+	if !ok do return 0
+	healed := http.bridge_heal_stale_online_all(&graph.bridge_handlers, now_ms, REAPER_STALE_MS)
+	if healed > 0 do fmt.eprintfln("hub: reaper healed %d stale online bridge(s) to offline", healed)
+	return healed
 }
 
 // reaper_sweep_pending_enrollments rolls back every pending enrollment past its

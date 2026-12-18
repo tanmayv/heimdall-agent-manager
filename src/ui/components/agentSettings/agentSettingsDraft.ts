@@ -17,6 +17,7 @@
  *   - `bridgeRowsView`, `providerOptionsFromStatus`, `modelOptionLabel`,
  *     `permissionsDetail`: view models for the sections.
  */
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import type { AcpAvailability } from '../../api/endpoints/bridgeSupport';
 import { runtimeTransportLabel, runtimeTransportTraits, type RuntimeTransport } from '../../api/runtimeTransport';
 
@@ -323,7 +324,7 @@ function bridgeRevoked(bridge: any): boolean {
 }
 
 export function bridgeConnected(bridge: any): boolean {
-  return !bridge?.plan_disabled_at && String(bridge?.status || '').toLowerCase() === 'online';
+  return !bridge?.plan_disabled_at && isBridgeConnected(bridge);
 }
 
 /** The owned, non-revoked bridges as rows: connected, offline, or without the project's folder. */

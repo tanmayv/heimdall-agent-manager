@@ -2,6 +2,7 @@ package http
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem/virtual"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -214,6 +215,46 @@ test_telemetry_widget_endpoint_shapes_and_confirmed_account_default :: proc(t: ^
 	req.body = `{"enabled":false,"confirm_delete":true}`
 	resp = bridge_telemetry_default_handler(&f.bh, req)
 	testing.expect_value(t, resp.status, 200)
+}
+
+// REQ-CONN-2: a bridge whose stored status reads online but which holds no live
+// connection (the stale row a Hub restart leaves behind) is disconnected in the
+// Uptime widget and in the bridge JSON, and becomes connected only once live.
+@(test)
+test_uptime_widget_and_bridge_json_use_the_connected_predicate :: proc(t: ^testing.T) {
+	f := setup_telemetry_test_fixture(t, "telemetry_widget_connected")
+	defer teardown_telemetry_test_fixture(f)
+	// Handlers return request-scoped rows and envelopes: run them on an arena,
+	// as a request would.
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) do return
+	defer virtual.arena_destroy(&scratch)
+	context.allocator = virtual.arena_allocator(&scratch)
+	online, online_ok, _ := bridge_service.bridge_runtime_connect(&f.br_svc, f.bridge_token, "test-box", "linux", "amd64", "")
+	if !testing.expect(t, online_ok && online.status == .Online, "stored status online") do return
+
+	req := Request{method = "GET", headers = f.user_headers, remote_addr = "127.0.0.1:4444", query = "days=2"}
+	json_of :: proc(br: domain.Bridge, agents: ^agent_service.Agent_Service) -> string {
+		b := strings.builder_make(context.temp_allocator)
+		write_bridge_json(&b, br, agents)
+		return strings.to_string(b)
+	}
+
+	resp := telemetry_uptime_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"connected":0`) && strings.contains(resp.body, `"status":"offline"`), resp.body)
+	testing.expect(t, strings.contains(json_of(online, &f.ag_svc), `"runtime_connected":false`))
+
+	testing.expect(t, project_service.bridge_runtime_registry_mark_live(&f.registry, f.bridge_id, false, ""))
+	defer project_service.bridge_runtime_registry_mark_offline(&f.registry, f.bridge_id, 0)
+	f.ag_svc.bridge_runtime_registry = &f.registry
+	resp = telemetry_uptime_widget_handler(&f.bh, req)
+	testing.expect(t, resp.status == 200 && strings.contains(resp.body, `"connected":1`) && strings.contains(resp.body, `"status":"online"`), resp.body)
+	testing.expect(t, strings.contains(json_of(online, &f.ag_svc), `"runtime_connected":true`))
+
+	// Live connection but a stored status that is not online: still disconnected.
+	offline := online
+	offline.status = .Offline
+	testing.expect(t, strings.contains(json_of(offline, &f.ag_svc), `"runtime_connected":false`))
 }
 
 @(test)

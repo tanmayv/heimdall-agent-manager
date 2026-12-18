@@ -396,11 +396,7 @@ bridge_provider_discover_handler :: proc(ctx: rawptr, req: Request) -> Response 
 	bridge, ok, response := provider_owned_bridge(h, req, path_part(req.path, 4))
 	if !ok do return response
 	defer domain.bridge_destroy(&bridge)
-	if bridge.status != .Online ||
-	   !project_service.bridge_runtime_registry_has_live(
-			   h.bridge_runtime_registry,
-			   bridge.bridge_id,
-		   ) {
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) {
 		return respond_error(
 			domain.domain_error(.Bridge_Offline, "bridge is not connected"),
 			req.request_id,

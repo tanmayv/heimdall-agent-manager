@@ -1,6 +1,7 @@
 // REQ-PH-5: funnel milestones read from the Redux/RTK Query layer — the Hub's
 // answers — rather than from button clicks, so an event means the thing happened.
 // Each milestone goes through analytics.trackOnce (once per user). See docs/analytics.md.
+import { isBridgeConnected } from '../utils/bridgeConnected.ts';
 import { selectLaunchableProviderCapabilities } from '../api/endpoints/bridgeSupport';
 import { analytics, type Analytics } from './analytics';
 
@@ -10,12 +11,6 @@ const AGENT_START_ENDPOINTS = new Set([
   'createAgentInstance',
   'startAgentInstance',
 ]);
-
-/** Same rule as the Bridges panel (components/settings/BridgesPanel.tsx). */
-export function bridgeIsOnline(bridge: any): boolean {
-  const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
-  return bridge?.runtime_connected === true || status === 'online' || status === 'connected';
-}
 
 /** The cached `listBridges` rows, including in-place patches from the user WebSocket. */
 function cachedBridges(state: any): any[] | null {
@@ -44,7 +39,7 @@ export function observeMilestones(target: Analytics, action: any, state: any): v
   // and a WebSocket status patch count.
   const bridges = target.hasSentOnce('bridge_connected') ? null : cachedBridges(state);
   if (bridges) {
-    const online = bridges.filter(bridgeIsOnline).length;
+    const online = bridges.filter(isBridgeConnected).length;
     if (online > 0) target.trackOnce('bridge_connected', { bridge_count: bridges.length, online_count: online });
   }
 

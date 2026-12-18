@@ -8,6 +8,7 @@
 // them plain bridge objects (as returned by useListBridgesQuery) and they return
 // the option arrays the selects render.
 
+import { isBridgeConnected } from './bridgeConnected.ts';
 import { normalizeBridgeCapabilities, type BridgeCapability } from '../api/endpoints/bridgeSupport';
 
 export type LaunchBridgeRow = { bridgeId: string; bridge: any };
@@ -17,7 +18,7 @@ export function bridgeIdOf(bridge: any): string {
 }
 
 export function bridgeIsOnline(bridge: any): boolean {
-  return !bridge?.plan_disabled_at && String(bridge?.status || '').toLowerCase() === 'online';
+  return !bridge?.plan_disabled_at && isBridgeConnected(bridge);
 }
 
 export function bridgeLabel(bridge: any): string {

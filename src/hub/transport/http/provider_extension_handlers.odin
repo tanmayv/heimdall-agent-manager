@@ -90,7 +90,7 @@ bridge_provider_acp_adapter_handler :: proc(ctx: rawptr, req: Request) -> Respon
     obj, valid := value.(json.Object)
     action, _ := obj["action"].(json.String)
     if !valid || len(obj) != 1 || action != "install" do return respond_error(domain.domain_error(.Validation_Failed, "only action install is accepted"), req.request_id)
-    if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
+    if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
     command_id, err := provider_acp_install_start(h, bridge.bridge_id, path_part(req.path, 6))
     if err.code != .None do return respond_error(err, req.request_id)
     defer delete(command_id)
@@ -273,7 +273,7 @@ extension_action_start :: proc(ctx: rawptr, req: Request, kind: string) -> Respo
 	bridge, ok, response := provider_owned_bridge(h, req, path_part(req.path, 4))
 	if !ok do return response
 	defer domain.bridge_destroy(&bridge)
-	if bridge.status != .Online || !project_service.bridge_runtime_registry_has_live(h.bridge_runtime_registry, bridge.bridge_id) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
+	if !project_service.bridge_is_connected(h.bridge_runtime_registry, bridge) do return respond_error(domain.domain_error(.Bridge_Offline, "bridge is not connected"), req.request_id)
 	provider := path_part(req.path, 6)
 	profile_id:=json_string(req.body,"profile_id");defer delete(profile_id)
 	if e:=provider_service.validate_profile(h.providers.repo,bridge.bridge_id,provider,profile_id);e.code!=.None do return respond_error(e,req.request_id)

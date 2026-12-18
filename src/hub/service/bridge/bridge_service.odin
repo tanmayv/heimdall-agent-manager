@@ -1286,7 +1286,7 @@ send_bridge_uninstall :: proc(
 	auth: contracts.Auth_Context,
 	bridge_id: string,
 	purge: bool = true,
-	live: bool = true,
+	registry: ^project_service.Bridge_Runtime_Registry = nil,
 	sink_override: project_service.Bridge_Command_Sink = {},
 	sealed_op: string = "",
 ) -> (
@@ -1308,7 +1308,7 @@ send_bridge_uninstall :: proc(
 	if bridge.status == .Revoked {
 		return "", false, domain.domain_error(.Bridge_Revoked, "bridge is revoked")
 	}
-	if bridge.status != .Online || !live {
+	if !project_service.bridge_is_connected(registry, bridge) {
 		return "", false, domain.domain_error(
 			.Unprocessable_Entity,
 			fmt.tprintf("Bridge %s is not online; revoke it instead", bridge.bridge_id),

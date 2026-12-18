@@ -5,6 +5,7 @@
 // command on that machine (ham-ctl repo link), shown ready to copy.
 
 import React, { useMemo, useState } from 'react';
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { Button, Combobox, IconButton, Input, Menu, ResourceSectionCard, Text } from '@ui';
 import {
   type Repo,
@@ -162,7 +163,7 @@ function RepoMachines({ repo }: { repo: Repo }) {
     <Text role="caption" tone="faint">Use my own clone</Text>
     <div className="grid gap-2 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
       <Combobox value={machine} onChange={setMachine} size="sm" placeholder="On machine"
-        options={list.map((b) => ({ value: String(b?.bridge_id || ''), title: String(b?.label || b?.machine_hostname || b?.bridge_id || ''), tag: b?.online ? 'online' : undefined }))}
+        options={list.map((b) => ({ value: String(b?.bridge_id || ''), title: String(b?.label || b?.machine_hostname || b?.bridge_id || ''), tag: isBridgeConnected(b) ? 'online' : undefined }))}
         debugId={`project-view-repo-clone-machine-${repo.repo_id}`} />
       <Input value={folder} onChange={setFolder} size="sm" width="full" placeholder="/path/to/your/clone" aria-label="Clone folder"
         data-debug-id={`project-view-repo-clone-folder-${repo.repo_id}`} />

@@ -1,3 +1,4 @@
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSelector } from 'react-redux';
 import { Button, IconButton, Text } from '@ui';
@@ -236,7 +237,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
     // connected bridge; the issues list below catches one without usable providers.
     // Bridges disabled for being over the plan limit are never a default.
     const preferredBridge = bridges.find((b: any) => b.bridge_id === prefs.bridge_id && !b.plan_disabled_at);
-    const initialBridge = preferredBridge?.bridge_id || bridges.find((b: any) => !b.plan_disabled_at && b.runtime_connected && b.status === 'online')?.bridge_id || '';
+    const initialBridge = preferredBridge?.bridge_id || bridges.find((b: any) => !b.plan_disabled_at && isBridgeConnected(b))?.bridge_id || '';
     setAgentId(initialAgent); setProjectId(initialProject); setRuntime({ bridgeId: initialBridge, provider: '', model: '' });
     consumeProjectPreselection(); setHydrated(true);
     if (initialAgent !== prefs.agent_id) remember('agent_id', initialAgent);
@@ -280,7 +281,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
   if (preferences.isError || agentsQuery.isError || projectsQuery.isError || bridgesQuery.isError || support.isError) issues.push('Launch options could not be verified. Refresh before sending.');
   if (hydrated && (!selectedAgent || selectedAgent.state !== 'active' || !favoriteIds.includes(agentId))) issues.push('Choose an active agent from your favorites.');
   if (hydrated && (!selectedProject || selectedProject.state !== 'active')) issues.push('Selected project is unavailable or archived. Choose an active project.');
-  if (hydrated && (!selectedBridge || selectedBridge.status !== 'online' || selectedBridge.runtime_connected !== true)) issues.push(bridgeIssueText('agent', bridgeClauseShown));
+  if (hydrated && !isBridgeConnected(selectedBridge)) issues.push(bridgeIssueText('agent', bridgeClauseShown));
   if (selectedBridge?.provider_status_error) issues.push('Provider availability could not be verified on this bridge. Refresh its connection.');
   if (selectedBridge && !selectedProviders.loaded) issues.push('Checking provider availability on the selected bridge…');
   // A Provider Group picks an available provider and model at launch (the Hub refuses it when none is).
@@ -437,7 +438,7 @@ export default function NewConversationPage({ embedded = false, footer, onLaunch
                 open={runtimeMenuOpen}
                 onOpenChange={setRuntimeMenuOpen}
                 groups={providerGroups}
-                modelFooter={runtime.bridgeId ? <ModelCatalogRefresh key={runtime.bridgeId} bridgeId={runtime.bridgeId} provider={runtime.provider} profileId={profileId} online={Boolean(selectedBridge && String(selectedBridge.status).toLowerCase() === 'online')} disabled={sending} debugPrefix="new-convo" /> : undefined}
+                modelFooter={runtime.bridgeId ? <ModelCatalogRefresh key={runtime.bridgeId} bridgeId={runtime.bridgeId} provider={runtime.provider} profileId={profileId} online={isBridgeConnected(selectedBridge)} disabled={sending} debugPrefix="new-convo" /> : undefined}
               />}
               sendDisabled={sendDisabled}
             />

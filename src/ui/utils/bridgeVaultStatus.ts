@@ -24,6 +24,7 @@
  * (a `.tsx` component can only be asserted against as source text).
  */
 
+import { isBridgeConnected } from './bridgeConnected.ts';
 import type { Tone } from '../components/ui/types';
 
 /** The four states a bridge's vault can present in the UI (there is no plaintext mode). */
@@ -37,7 +38,7 @@ export type BridgeVaultStatus =
 export type ReportedVaultStatus = 'locked' | 'unlocked' | '' | string;
 
 export interface BridgeVaultStatusInput {
-  /** `bridge.status` / `bridge.runtime_status` as reported by the hub. */
+  /** 'online' when the bridge is connected (isBridgeConnected), as callers below pass it. */
   bridgeStatus?: string | null;
   /** `bridge.vault_status` as reported by the bridge via the hub. */
   vaultStatus?: ReportedVaultStatus | null;
@@ -49,6 +50,7 @@ export interface BridgeVaultStatusRecord extends BridgeVaultStatusInput {
   id?: string | null;
   status?: string | null;
   runtime_status?: string | null;
+  runtime_connected?: boolean;
   vault_status?: ReportedVaultStatus | null;
 }
 
@@ -89,7 +91,7 @@ export function selectOnlineLockedBridgeIds(
     const id = bridgeVaultId(bridge);
     if (!id) continue;
     const status = resolveBridgeVaultStatus({
-      bridgeStatus: bridge?.status || bridge?.runtime_status,
+      bridgeStatus: isBridgeConnected(bridge) ? 'online' : 'offline',
       vaultStatus: bridge?.vault_status,
     });
     if (status === 'Locked') ids.add(id);

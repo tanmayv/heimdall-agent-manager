@@ -7,6 +7,7 @@
 // more, because the endpoints that minted, listed and revoked the one-time enrollment
 // token are gone. `bridgeReady` below is unrelated and still used.
 
+import { isBridgeConnected } from '../../utils/bridgeConnected.ts';
 
 export function statusLabel(bridge: any): string {
   const status = String(bridge?.status || bridge?.runtime_status || '').toLowerCase();
@@ -14,6 +15,5 @@ export function statusLabel(bridge: any): string {
 }
 
 export function bridgeReady(bridge: any): boolean {
-  const status = statusLabel(bridge);
-  return !bridge?.plan_disabled_at && (status === 'online' || status === 'connected');
+  return !bridge?.plan_disabled_at && isBridgeConnected(bridge);
 }
