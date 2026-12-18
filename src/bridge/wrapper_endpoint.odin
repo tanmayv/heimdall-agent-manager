@@ -327,6 +327,17 @@ bridge_local_endpoint_handle_jsonl_line :: proc(line: string, caller: ^Caller_Co
 	defer if params_owned do delete(params)
 	if !params_owned do params = "{}"
 	if bridge_local_spoofable_params(params) do return bridge_local_response_error(request_id, "forbidden", "local callers cannot spoof owner, sender, instance, or Hub credentials")
+	// A sandboxed instance's channel passes the deny-by-default capability profile
+	// before any routing (docs/specs/sandboxed-agents.md §5.3).
+	if caller != nil && caller.transport == .Channel {
+		admitted, refused, why := bridge_sandbox_channel_admit(caller, method, params)
+		if refused do return bridge_local_response_error(request_id, "capability_refused", why)
+		if admitted != params {
+			if params_owned do delete(params)
+			params_owned = false
+			params = admitted
+		}
+	}
 	// The supervisor's agent gate: its own control token, never an agent token.
 	if strings.has_prefix(method, "supervisor.") do return bridge_supervisor_control_handle(request_id, method, token)
 	// The desktop app's browser relay: its own control token (browser_desktop.odin).

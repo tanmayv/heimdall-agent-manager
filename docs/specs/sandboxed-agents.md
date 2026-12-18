@@ -109,17 +109,30 @@ flowchart TB
 - **The ham-ctl shim:** the run dir's `bin/ham-ctl` sets `HEIMDALL_BRIDGE_ENDPOINT` from `bootstrap_service.odin`. For sandbox launches the bridge writes a shim pointing at `unix:/run/heimdall/agent.sock` and the image's Linux `ham-ctl`.
 
 ### 5.3 Agent socket and capability profile (B1)
-**Identity is the listener.** Each sandboxed instance gets a socket in its own `0700` directory, mounted only into its container. The listener is bound to the instance's **launch key**, so a superseded launch's socket is closed, matching `caller_identity.odin` rule 3. On Linux the bridge also checks `SO_PEERCRED`: the peer pid must not belong to *another* registered launch tree, which defeats same-UID host-mode impersonation on Linux. macOS has no such check (§2). No token is ever placed in the box.
+**Identity is the channel** (revised by S1, implemented in M1.3). Bind-mounted socket files are refused under SELinux (`container_t` → `connectto`), so each sandboxed instance instead gets **one pre-connected socket** (`socketpair`): the bridge keeps one end, and the box inherits the other as an FD (`podman run --preserve-fds`).
+- **Opening:** the channel is opened for one launch (instance plus launch-key hash, `bridge_sandbox_channel_open`). A request on it resolves to that launch's current record and nothing else (`Caller_Conn.transport = .Channel`).
+- **Superseding:** a superseded launch's token no longer resolves, and re-opening the channel for the instance closes the old one.
+- **Nothing to impersonate:** there is no socket file, so there's no same-UID impersonation path and nothing on disk. No token is ever placed in the box.
+- **Framing:** requests are framed by `src/lib/sandboxchan` (u32 length, u32 stream id, one JSONL line). Inside the box, `ham-ctl sandbox forward` listens on a box-local socket and multiplexes every `ham-ctl` call as its own stream over the inherited channel. The bridge serves each stream on its own thread.
 
-**Capability profile (deny by default).** It is enforced in the bridge's local dispatcher from the socket identity, **never from flags the agent passes**.
+**Capability profile (deny by default).** It is enforced in the bridge's local dispatcher (`bridge_sandbox_channel_admit`, before any routing) from the channel identity, **never from flags the agent passes**.
 
-| Allowed (own instance, own chain) | Refused in M1 |
+| Allowed (the exact list is `SANDBOX_CHANNEL_METHODS`, pinned by a golden test) | Refused in M1 |
 |---|---|
-| `lease *`, `task show/fetch/comment` (own chain), `chat read/send` (own conversation, coordinator, user), `review post` for its own assignments | `shell run/serve/kill` targeting the host or `--bridge` (see below), preview |
-| `agent start-success`, heartbeat | `browser *` (the user's logged-in profile) |
-| `agent.vault.seal` / `agent.vault.open` (see the limit below) | `secure-form *`, `app run`, app streams |
-| `recall` / `search` scoped **by the bridge** to own chain plus own project, each call logged | `memory propose`, `agents *`, `bridge *`, `task-chain create`, cross-project or global search |
-| | any call naming another instance, chain or bridge |
+| `agent.lease.{next,claim,heartbeat,submit,handoff,block,switch,withdraw}`, with host-path params (`cwd`, `workdir`, `placement_workdir`, `vcs`, `vcs_base`, …) stripped and no host git run (§5.4 C1) | `agent.shell.*` (in-box exec arrives with M1.2), `agent.run.*`, preview |
+| `agent.task.{show,fetch,comment,comments,readiness}`, `agent.review.post` (never `on_behalf_of`) | `agent.browser.*`, `agent.secure_form.*`, `agent.stream.*`, `agent.app.*` |
+| `agent.chat.{send,read,prepare_reply}`, `agent.events.{next,ack}`, `agent.context.get` | `agent.memory.*`, `agent.topic.*`, `agent.artifact.*`, `agent.agents.*`, `agent.task_chain.*`, `agent.workflow.*`, `agent.automations.*`, `agent.cards.*` |
+| `agent.vault.{status,seal,open,call}` (see the limit below), `agent.start_success`, `agent.activity.report`, `agent.extension.{event,status}` | `agent.lease.transfer`, `agent.task.{create,update,depend}`, `agent.extension.permission*`, `supervisor.*`, `desktop.*`, `wrapper.*` |
+| `agent.recall` / `agent.search`, rewritten **by the bridge** to the own project (or, without one, the own chain) and the task-chain/task/comment/message scopes | caller-chosen `project_ids`/`chain_ids`/`task_ids`/`near_*`, memory/topic and Hub-only scopes |
+
+**Deferred to M1.9** (`task_18f24f5eca8e1bed` follow-up, tracked):
+- **Own-chain confinement:** `task.*`, `lease.claim/switch` and `chat.send` targets (C6) limited to the channel's own chain, with any call naming another instance, chain or bridge refused.
+- **`origin: sandbox` stamping:** applied by the hub.
+- **Audit events:** `capability_refused` and per-call `search` events emitted to `sandbox_events` (M1.7).
+
+Until M1.9 lands, the hub's existing ownership and role checks are the only cross-chain guard for those verbs.
+
+**Resource bounds:** at most 16 requests in flight per channel (more are answered `busy`), and request frames are at most 1 MiB.
 
 - **`shell run` from a sandboxed instance** runs **inside its own container** (`podman exec` into the same box, same limits). Any host or `--bridge` target is refused with `capability_refused`.
 - **Vault `open` limit (C7):** `agent.vault.open` decrypts **any** content envelope of the account (`agent_vault_oracle.odin`: "content envelope, any held epoch"). The only real limit is **which ciphertext the agent can obtain**, and that is bounded by the read profile above (own chain or project). The spec states this plainly. Per-chain keys (§9) would make it a cryptographic limit.

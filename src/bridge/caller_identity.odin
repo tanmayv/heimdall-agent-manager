@@ -45,6 +45,7 @@ Caller_Identity_Method :: enum {
 	None,
 	Process_Tree, // peer process walked to a registered launch root
 	Token,        // per-launch local token (platforms without process identity)
+	Channel,      // a sandboxed instance's own inherited channel (sandbox_channel.odin)
 }
 
 // Caller_Process is one process as the resolver sees it. start is an OS-specific
@@ -60,6 +61,10 @@ Caller_Process_Reader :: #type proc(pid: i32) -> (Caller_Process, bool)
 Caller_Conn_Transport :: enum {
 	Unix,
 	TCP,
+	// Channel: a sandboxed instance's own pre-connected socket, inherited by its box
+	// (docs/specs/sandboxed-agents.md §5.3). Identity is the channel itself; the
+	// peer process is inside a container and is never walked.
+	Channel,
 }
 
 // Caller_Conn is the identity state of one accepted local-endpoint connection.
@@ -68,6 +73,9 @@ Caller_Conn :: struct {
 	peer:           Caller_Process, // read at accept
 	peer_ok:        bool,
 	bound_instance: string,         // owned; first resolved identity
+	// Channel transport only: the instance and launch key the channel was opened
+	// for. Not owned (they live in the channel registry for the channel's life).
+	channel_instance, channel_token_hash: string,
 }
 
 // Caller_Anchor is a launch root: the first process of one agent launch.
@@ -135,6 +143,13 @@ caller_identity_authenticate :: proc(conn: ^Caller_Conn, token: string) -> (Brid
 }
 
 caller_identity_authenticate_with :: proc(conn: ^Caller_Conn, token: string, by_process: bool) -> (Bridge_Local_Agent_Token_Record, Caller_Identity_Method, bool) {
+	// A sandbox channel is pre-identified: the record is the one current for the
+	// launch it was opened for; a superseded launch (rotated token) no longer
+	// resolves, so its channel answers nothing. Request tokens are ignored.
+	if conn != nil && conn.transport == .Channel {
+		rec, ok := bridge_agent_token_current(conn.channel_instance, conn.channel_token_hash)
+		return rec, .Channel if ok else .None, ok
+	}
 	if !by_process {
 		rec, ok := bridge_agent_token_verify(token)
 		return rec, .Token if ok else .None, ok
