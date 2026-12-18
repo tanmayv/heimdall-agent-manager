@@ -26,6 +26,9 @@ Bridge_Local_Agent_Token_Record :: struct {
 	bot_idle_stopped: bool,
 	process_identity: Bridge_Agent_Process_Identity,
 	revoked_through: int, // runs up to this one were force stopped; never launch them
+	// exit_reported: this run's exit was handed to the Hub (or recorded as lost). Persisted, so the
+	// hosted-process agent pass never reports one run's exit twice across a bridge restart.
+	exit_reported: bool,
 }
 
 Bridge_Local_Token_Issue_Result :: struct {
@@ -281,6 +284,7 @@ bridge_agent_token_store_load_file :: proc(path: string, target: ^[dynamic]Bridg
 			invalidated_at_unix_ms = bridge_agent_token_json_i64(trimmed, "invalidated_at_unix_ms", 0),
 			bot_idle_stopped = extract_json_bool(trimmed, "bot_idle_stopped", false),
 			revoked_through = int(bridge_agent_token_json_i64(trimmed, "revoked_through", 0)),
+			exit_reported = extract_json_bool(trimmed, "exit_reported", false),
 			process_identity = {
 				pid = i32(bridge_agent_token_json_i64(trimmed, "process_pid", 0)),
 				start = bridge_agent_token_json_i64(trimmed, "process_start", 0),
@@ -315,6 +319,7 @@ bridge_agent_token_store_save_locked :: proc() {
 		}
 		if rec.revoked_through > 0 do strings.write_string(&b, fmt.tprintf(",\"revoked_through\":%d", rec.revoked_through))
 		if rec.bot_idle_stopped do strings.write_string(&b, ",\"bot_idle_stopped\":true")
+		if rec.exit_reported do strings.write_string(&b, ",\"exit_reported\":true")
 		strings.write_string(&b, "}\n")
 	}
 	// S2: atomic write — write to a temp file then rename over the target, so a
@@ -491,6 +496,52 @@ bridge_agent_previous_process :: proc(id: string, run_count: int) -> Bridge_Agen
 		if rec.agent_instance_id == id && rec.role == .Agent && rec.run_count == run_count && rec.process_identity.pid > 0 do return rec.process_identity
 	}
 	return {}
+}
+
+// bridge_agent_run_record returns an owned copy of the newest Agent record of one run (any
+// invalidation state), for the hosted-process agent adapter. ok=false when this bridge never
+// issued that run.
+bridge_agent_run_record :: proc(id: string, run_count: int, allocator := context.allocator) -> (Bridge_Local_Agent_Token_Record, bool) {
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for i := len(bridge_local_token_records) - 1; i >= 0; i -= 1 {
+		rec := bridge_local_token_records[i]
+		if rec.agent_instance_id == id && rec.role == .Agent && rec.run_count == run_count && !strings.has_prefix(rec.token_hash, "revoked:") {
+			return bridge_startup_clone_rec(rec, allocator), true
+		}
+	}
+	return {}, false
+}
+
+// The exit fence is per launch (token hash), not per run: a bot's idle restart and an ACP recovery
+// start a new child under the same run_count with a newly issued token.
+
+// bridge_agent_launch_exit_reported: whether the exit of the child launched with this token was
+// already handed on.
+bridge_agent_launch_exit_reported :: proc(id, token_hash: string) -> bool {
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for rec in bridge_local_token_records {
+		if rec.agent_instance_id == id && rec.token_hash == token_hash do return rec.exit_reported
+	}
+	return false
+}
+
+// bridge_agent_launch_mark_exit_reported fences one launch's exit (persisted). false when this
+// bridge holds no such launch.
+bridge_agent_launch_mark_exit_reported :: proc(id, token_hash: string) -> bool {
+	if id == "" || token_hash == "" do return false
+	sync.mutex_lock(&bridge_local_token_mutex)
+	defer sync.mutex_unlock(&bridge_local_token_mutex)
+	for &rec in bridge_local_token_records {
+		if rec.agent_instance_id != id || rec.token_hash != token_hash do continue
+		if !rec.exit_reported {
+			rec.exit_reported = true
+			bridge_agent_token_store_save_locked()
+		}
+		return true
+	}
+	return false
 }
 
 // bridge_agent_revoke_runs refuses every later launch of the instance's runs up

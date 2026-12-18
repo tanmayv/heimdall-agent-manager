@@ -1059,7 +1059,7 @@ bridge_hosted_watch_daemon :: proc() {
 	if !hosted_gate_open() do return // the first pass is still due; the gate and the reconnect ask for it
 	data_dir := bridge_shell_data_dir()
 	defer delete(data_dir)
-	if len(hosted_ledger_load(data_dir, APP_HOSTED_KIND)) == 0 do return
+	if len(hosted_ledger_load(data_dir, APP_HOSTED_KIND)) == 0 && len(hosted_ledger_load(data_dir, AGENT_HOSTED_KIND)) == 0 do return
 	daemon := hosted_daemon_provider()
 	daemon_id, reachable := daemon.identity(daemon.data)
 	if reachable && hosted_daemon_changed(daemon_id) {
@@ -1147,6 +1147,13 @@ bridge_shell_session_reconcile_now :: proc() {
 	bridge_shell_session_sweep(&bridge_shell_session_map, reply.agents, data_dir)
 
 	bridge_shell_session_reconcile(&bridge_shell_session_map, reply.agents, data_dir)
+	// Agents (PTY and ACP), then apps: the hosted-process core decides each kind from its own complete
+	// roster read; the app pass opens the gate, so the gate opens only once both were decided. An agent
+	// pass that cannot complete keeps the gate closed (and skips what the app failure below skips).
+	if !bridge_hosted_reconcile_agents(data_dir) {
+		hosted_gate_record(false, true)
+		return
+	}
 	// Apps: the hosted-process core decides from its own complete roster read, and opens the gate.
 	//
 	// When that pass fails, the inventory and the kill-intent resolution below are skipped too, on

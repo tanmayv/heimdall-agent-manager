@@ -210,43 +210,28 @@ bridge_agent_instance_reconcile_now :: proc() {
 	plan := bridge_agent_instance_compute_reconcile_plan(reply.agents, hub_instances)
 	defer bridge_agent_instance_plan_delete(&plan)
 
-	// 1. Preserve surviving pty-host instances and report running to Hub
-	for id in plan.to_preserve {
-		if handled[id] do continue
-		now := bridge_runtime_now_ms()
-		sync.mutex_lock(&bridge_runtime_mutex)
-		snap, known := bridge_runtime_instance_snapshot_locked(id)
-		if bridge_runtime_stop_intent_active_locked(id, now) {
-			sync.mutex_unlock(&bridge_runtime_mutex)
-			continue
-		}
-		// A roster sighting repairs lost/terminal state, but cannot promote a
-		// newly launched, not-yet-ready child or overwrite current activity.
-		restored := !known || !bridge_runtime_status_active(snap.runtime_status)
-		if restored do bridge_runtime_set_status_locked(id, "running", "idle", now, true, .pty_reconcile_live_child)
-		bridge_runtime_set_pty_process_alive_locked(id, true)
-		// A surviving pty-host agent is a PTY runtime; record it so inputs
-		// route to it after a bridge restart (there is no default transport).
-		for &inst in bridge_runtime_instances do if inst.agent_instance_id == id && inst.runtime_transport == "" do inst.runtime_transport = pty_agent_runtime.transport
-		sync.mutex_unlock(&bridge_runtime_mutex)
-		if restored do fmt.println("bridge agent reconcile: preserved live instance", id)
-	}
+	// Surviving children (plan.to_preserve) are adopted by the hosted-process agent pass
+	// (hosted_process_agent.odin, run from bridge_shell_session_reconcile_now): it restores their
+	// pid, run, launch record and transport, which the roster sighting here never could. Deaths
+	// during the outage (plan.to_push_terminal) are that pass's too: reported once, generation-bound,
+	// when the daemon kept the child's exit; otherwise left to the Hub's own probe
+	// (agent_hosted_report_lost).
 
-	// 2. Reap instances on pty-host marked stopped by user
+	// Reap instances on pty-host marked stopped by the user while the bridge was away.
 	for id in plan.to_reap {
 		if handled[id] do continue
-		if bridge_pty_host_close(socket, id) {
-			fmt.println("bridge agent reconcile: reaped stopped instance", id)
-		} else {
-			// A failed close cannot authorize terminal publication below.
-			handled[id] = true
-			continue
+		lifecycle := bridge_agent_lifecycle_enter(id)
+		// A stop, not a crash: the child's exit is published as "stopped", never "failed".
+		bridge_runtime_mark_stop_intent(id)
+		if !bridge_pty_host_close(socket, id) {
+			bridge_agent_lifecycle_leave(lifecycle)
+			continue // a failed close proves nothing; the next reconnect tries again
 		}
+		fmt.println("bridge agent reconcile: reaped stopped instance", id)
 		bridge_agent_token_invalidate_instance(id)
+		agent_hosted_forget_all(id)
+		bridge_agent_lifecycle_leave(lifecycle)
 	}
-
-	// Missing rows are not unsolicited process-exit events. The Hub resolves
-	// them with a generation-bound point probe when deciding a lease or wake.
 }
 
 // Collect every page before doing any destructive reconciliation. Malformed,

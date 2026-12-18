@@ -1,7 +1,7 @@
 package main
 
 // Hosted processes (docs/hosted-processes.md): ONE restart-safe lifecycle for every long-running
-// process the bridge keeps under ham-pty-host. A kind (apps today; agents and the shared browser
+// process the bridge keeps under ham-pty-host. A kind (apps and agents today; the shared browser
 // next) plugs in through a Hosted_Adapter and gets, from this file:
 //
 //   ledger     an on-disk record per process, written BEFORE its spawn and updated on adopt and
@@ -58,12 +58,14 @@ Hosted_Roster_Entry :: struct {
 
 // Hosted_Daemon is the core's whole view of the process host.
 //   identity: reachable=false when no daemon answers; daemon_id "" when it is too old to say who it is.
-//   list:     the COMPLETE roster, or ok=false. Nothing is decided without one.
+//   list:     the COMPLETE roster, or ok=false. Nothing is decided without one. It includes pipe
+//             children (mode .Pipe): the daemon lists every child it holds.
+//   spawn:    pipe_generation is the daemon's generation of a pipe child (temp; "" for a PTY).
 Hosted_Daemon :: struct {
 	data:     rawptr,
 	identity: proc(data: rawptr) -> (daemon_id: string, reachable: bool),
 	list:     proc(data: rawptr) -> (roster: []Hosted_Roster_Entry, ok: bool),
-	spawn:    proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (pid: i32, ok: bool),
+	spawn:    proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (pid: i32, pipe_generation: string, ok: bool),
 	close:    proc(data: rawptr, key: string) -> bool,
 }
 
@@ -85,10 +87,17 @@ hosted_pty_host_daemon :: proc() -> Hosted_Daemon {
 		defer pty_host_reply_delete(reply)
 		return hosted_roster_from_agents(reply.agents), true
 	}
-	spawn :: proc(_: rawptr, req: Pty_Host_Spawn_Request) -> (i32, bool) {
+	spawn :: proc(_: rawptr, req: Pty_Host_Spawn_Request) -> (i32, string, bool) {
 		socket, up := bridge_pty_host_ensure_daemon()
-		if !up do return 0, false
-		return bridge_pty_host_spawn(socket, req)
+		if !up do return 0, "", false
+		if req.mode == .Pipe {
+			reply, spawned := pty_host_spawn_pipe(socket, req)
+			defer pty_host_reply_delete(reply)
+			if !spawned || reply.kind != .Spawned || reply.generation == "" do return 0, "", false
+			return reply.pid, strings.clone(reply.generation, context.temp_allocator), true
+		}
+		pid, spawned := bridge_pty_host_spawn(socket, req)
+		return pid, "", spawned
 	}
 	close :: proc(_: rawptr, key: string) -> bool {
 		socket, up := bridge_pty_host_ensure_daemon()
@@ -113,6 +122,19 @@ hosted_meta_json :: proc(kind: string, generation: int, digest: string, allocato
 	bytes, err := json.marshal(Hosted_Meta{kind, generation, digest}, allocator = context.temp_allocator)
 	if err != nil do return ""
 	return strings.clone(string(bytes), allocator)
+}
+
+// hosted_meta_merge adds the core's fields to a kind's own meta object (an ACP child keeps its
+// launch_epoch and state_path beside them). A kind meta that is not a JSON object is replaced.
+hosted_meta_merge :: proc(kind: string, generation: int, digest, own: string, allocator := context.allocator) -> string {
+	core := hosted_meta_json(kind, generation, digest, context.temp_allocator)
+	if core == "" do return ""
+	inner := strings.trim_space(own)
+	value, err := json.parse_string(inner, allocator = context.temp_allocator)
+	if _, is_object := value.(json.Object); err != nil || !is_object do return strings.clone(core, allocator)
+	inner = strings.trim_space(inner[1:len(inner) - 1])
+	if inner == "" do return strings.clone(core, allocator)
+	return strings.concatenate({core[:len(core) - 1], ",", inner, "}"}, allocator)
 }
 
 // hosted_roster_from_agents decodes a pty-host roster. Temp.
@@ -150,6 +172,7 @@ Hosted_Record :: struct {
 	identity:    Bridge_Agent_Process_Identity, // pid + OS start time (+ boot on Linux); pid only when unreadable
 	daemon_id:   string, // the daemon that runs it; "" when that daemon could not say
 	state:       Hosted_State,
+	launch:      string, // the kind's own launch record (a JSON text the core never reads); kept on adopt
 }
 
 @(private = "file")
@@ -161,6 +184,7 @@ Hosted_Record_Wire :: struct {
 	start, boot: i64,
 	daemon_id:   string,
 	state:       string,
+	launch:      string,
 }
 
 // hosted_key_valid: a key is the daemon's instance id. It is hex-encoded in the file name, so any
@@ -188,7 +212,7 @@ hosted_ledger_save :: proc(data_dir: string, r: Hosted_Record) -> bool {
 	_ = bridge_make_directory_all(hosted_ledger_dir(data_dir, r.kind), {.Read_User, .Write_User, .Execute_User})
 	wire := Hosted_Record_Wire {
 		r.kind, r.key, r.generation, r.spec_digest, r.identity.pid, r.identity.start, r.identity.boot, r.daemon_id,
-		"spawning" if r.state == .Spawning else "running",
+		"spawning" if r.state == .Spawning else "running", r.launch,
 	}
 	bytes, err := json.marshal(wire, allocator = context.temp_allocator)
 	if err != nil do return false
@@ -206,7 +230,7 @@ hosted_record_parse :: proc(raw: []byte, kind: string) -> (r: Hosted_Record, ok:
 	case "running":  state = .Running
 	case:            return
 	}
-	return {wire.kind, wire.key, wire.generation, wire.spec_digest, {wire.pid, wire.start, wire.boot}, wire.daemon_id, state}, true
+	return {wire.kind, wire.key, wire.generation, wire.spec_digest, {wire.pid, wire.start, wire.boot}, wire.daemon_id, state, wire.launch}, true
 }
 
 // hosted_ledger_get reads the record of one key. Temp.
@@ -269,6 +293,7 @@ Hosted_Intent :: struct {
 	key:        string,
 	generation: int,
 	pid:        i32, // the last pid the kind recorded, or 0
+	identity:   Bridge_Agent_Process_Identity, // the full OS identity when the kind recorded one (wins over pid)
 }
 
 // Hosted_Exit is how a process ended. lost: nobody observed it (it died while the bridge or the daemon
@@ -286,21 +311,31 @@ Hosted_Health :: enum {
 }
 
 // Hosted_Adapter is what a kind implements (docs/hosted-processes.md).
-//   hub_intents: what the Hub wants running. Temp.
+//   hub_intents: what the Hub wants running. Temp. `roster` is the complete roster the pass decides
+//                from, for a kind whose intents are only meaningful next to it.
 //   on_adopt:    rebuild the kind's runtime state for a live process found after a restart.
 //                Idempotent: a periodic pass adopts what is already adopted. false: the kind cannot
 //                own it (it is reported as an orphan and left running).
 //   on_exited:   report an exit to the Hub, once. generation -1 means "the run the kind has now"
 //                (an exit event carries no generation). Returns whether it reported, and for which run.
 //   health:      the kind's own readiness probe for a live process.
+//   claim:       optional. Taken by a pass before it acts on a key, released after; false means the
+//                key is busy (a start or stop of it is in flight) and is decided next pass. It must
+//                never block: the pass holds the kind's lock, and a start holds the kind's own lock
+//                before it takes the kind lock.
+//   strict_exit: an exit nobody observed is reported only on proof that the process is gone. A
+//                record on a replaced daemon and an unreadable identity are kept and asked again.
 Hosted_Adapter :: struct {
 	kind:          string,
 	data:          rawptr,
-	hub_intents:   proc(a: ^Hosted_Adapter) -> []Hosted_Intent,
+	hub_intents:   proc(a: ^Hosted_Adapter, roster: []Hosted_Roster_Entry) -> []Hosted_Intent,
 	on_adopt:      proc(a: ^Hosted_Adapter, key: string, generation: int, pid: i32) -> bool,
 	on_exited:     proc(a: ^Hosted_Adapter, key: string, generation: int, exit: Hosted_Exit) -> (reported: bool, generation_reported: int),
 	health:        proc(a: ^Hosted_Adapter, key: string) -> Hosted_Health,
+	claim:         proc(a: ^Hosted_Adapter, key: string) -> (handle: rawptr, ok: bool),
+	release:       proc(a: ^Hosted_Adapter, handle: rawptr),
 	unknown_grace: time.Duration, // how long Unknown is tolerated before a forced restart
+	strict_exit:   bool,
 }
 
 // Hosted_Env is where the core runs: the data directory of the ledger and the daemon.
@@ -318,9 +353,14 @@ Hosted_Spawn :: struct {
 	key:         string,
 	generation:  int,
 	spec_digest: string,
-	request:     ^Pty_Host_Spawn_Request, // meta is set here
+	request:     ^Pty_Host_Spawn_Request, // meta is set here (merged into the kind's own meta object)
 	ready:       proc(data: rawptr) -> string,
 	ready_data:  rawptr,
+	launch:      string, // the kind's launch record, stored with the ledger record
+	// replace_live: a live entry of the same generation is closed and replaced instead of answered.
+	// For a kind whose start has already rotated what the old process runs with (an agent's token).
+	replace_live:    bool,
+	pipe_generation: ^string, // optional out: the daemon's generation of a pipe child (heap clone)
 }
 
 // hosted_spawn is the single spawn path. reused: the daemon already ran this very generation, so
@@ -345,8 +385,9 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 		held := !listed // unknown: close blindly
 		for e in roster {
 			if e.key != spec.key do continue
-			if e.alive && e.has_meta && e.kind == a.kind && e.generation == spec.generation {
-				record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, hosted_identity_of(e.pid), daemon_id, .Running}
+			if e.alive && e.has_meta && e.kind == a.kind && e.generation == spec.generation && !spec.replace_live {
+				record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, hosted_identity_of(e.pid), daemon_id, .Running, spec.launch}
+				if previous, had := hosted_ledger_get(env.data_dir, a.kind, spec.key); had && spec.launch == "" do record.launch = previous.launch
 				_ = hosted_ledger_save(env.data_dir, record)
 				return e.pid, true, ""
 			}
@@ -364,19 +405,21 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	sync.mutex_guard(lock)
 	daemon_id, reachable := env.daemon.identity(env.daemon.data) // the daemon may have been replaced meanwhile
 	if !reachable do return 0, false, "pty_host_unreachable"
-	record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, {}, daemon_id, .Spawning}
+	record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, {}, daemon_id, .Spawning, spec.launch}
 	if !hosted_ledger_save(env.data_dir, record) do return 0, false, "storage_failed"
-	meta := hosted_meta_json(a.kind, spec.generation, spec.spec_digest)
+	meta := hosted_meta_merge(a.kind, spec.generation, spec.spec_digest, spec.request.meta_json if spec.request.has_meta else "")
 	defer delete(meta)
 	previous_meta, previous_has := spec.request.meta_json, spec.request.has_meta
 	spec.request.meta_json, spec.request.has_meta = meta, meta != ""
 	defer spec.request.meta_json, spec.request.has_meta = previous_meta, previous_has
 	spawned: bool
-	pid, spawned = env.daemon.spawn(env.daemon.data, spec.request^)
+	pipe_generation: string
+	pid, pipe_generation, spawned = env.daemon.spawn(env.daemon.data, spec.request^)
 	if !spawned {
 		hosted_ledger_delete(env.data_dir, a.kind, spec.key)
 		return 0, false, "spawn_failed"
 	}
+	if spec.pipe_generation != nil do spec.pipe_generation^ = strings.clone(pipe_generation)
 	record.state, record.identity = .Running, hosted_identity_of(pid)
 	_ = hosted_ledger_save(env.data_dir, record)
 	return pid, false, ""
@@ -426,8 +469,12 @@ hosted_roster_find :: proc(roster: []Hosted_Roster_Entry, key, kind: string) -> 
 //   no record or intent, roster row of this kind   -> Close_Tombstone (exited) or Orphan (alive)
 //
 // A key known only from an intent (a session from before the ledger) is decided like a Running record
-// with no daemon and the intent's pid.
-hosted_decide :: proc(kind, daemon_id: string, roster: []Hosted_Roster_Entry, records: []Hosted_Record, intents: []Hosted_Intent, probe: Hosted_Identity_Probe = hosted_identity_probe) -> []Hosted_Decision {
+// with no daemon and the intent's identity (or pid).
+//
+// strict (Hosted_Adapter.strict_exit) narrows the two "absent" rows to proof: a record on another
+// daemon is probed like any other, and an identity that cannot be read is Keep even without a start
+// time. Only Gone reports.
+hosted_decide :: proc(kind, daemon_id: string, roster: []Hosted_Roster_Entry, records: []Hosted_Record, intents: []Hosted_Intent, probe: Hosted_Identity_Probe = hosted_identity_probe, strict := false) -> []Hosted_Decision {
 	out := make([dynamic]Hosted_Decision, context.temp_allocator)
 	seen := make(map[string]bool, allocator = context.temp_allocator)
 	intended :: proc(intents: []Hosted_Intent, key: string) -> bool {
@@ -437,14 +484,15 @@ hosted_decide :: proc(kind, daemon_id: string, roster: []Hosted_Roster_Entry, re
 	for r in records {
 		seen[r.key] = true
 		e, found := hosted_roster_find(roster, r.key, kind)
-		append(&out, hosted_decide_one(daemon_id, r, intended(intents, r.key), e, found, probe))
+		append(&out, hosted_decide_one(daemon_id, r, intended(intents, r.key), e, found, probe, strict))
 	}
 	for i in intents {
 		if seen[i.key] do continue
 		seen[i.key] = true
-		r := Hosted_Record{kind = kind, key = i.key, generation = i.generation, identity = {pid = i.pid}, state = .Running}
+		identity := i.identity if i.identity.pid > 0 else Bridge_Agent_Process_Identity{pid = i.pid}
+		r := Hosted_Record{kind = kind, key = i.key, generation = i.generation, identity = identity, state = .Running}
 		e, found := hosted_roster_find(roster, i.key, kind)
-		append(&out, hosted_decide_one(daemon_id, r, true, e, found, probe))
+		append(&out, hosted_decide_one(daemon_id, r, true, e, found, probe, strict))
 	}
 	for e in roster {
 		if seen[e.key] || !e.has_meta || e.kind != kind do continue
@@ -455,7 +503,7 @@ hosted_decide :: proc(kind, daemon_id: string, roster: []Hosted_Roster_Entry, re
 }
 
 @(private = "file")
-hosted_decide_one :: proc(daemon_id: string, r: Hosted_Record, has_intent: bool, e: Hosted_Roster_Entry, found: bool, probe: Hosted_Identity_Probe) -> (d: Hosted_Decision) {
+hosted_decide_one :: proc(daemon_id: string, r: Hosted_Record, has_intent: bool, e: Hosted_Roster_Entry, found: bool, probe: Hosted_Identity_Probe, strict: bool) -> (d: Hosted_Decision) {
 	d = {key = r.key, generation = r.generation, pid = r.identity.pid}
 	if found && e.alive {
 		d.action, d.pid = .Adopt, e.pid
@@ -478,13 +526,13 @@ hosted_decide_one :: proc(daemon_id: string, r: Hosted_Record, has_intent: bool,
 		return
 	}
 	other_daemon := r.daemon_id != "" && daemon_id != "" && r.daemon_id != daemon_id
-	if !other_daemon {
+	if !other_daemon || strict {
 		switch probe(r.identity) {
 		case .Alive:
 			d.action = .Orphan
 			return
 		case .Unknown:
-			if r.identity.pid > 0 && r.identity.start > 0 {
+			if strict || (r.identity.pid > 0 && r.identity.start > 0) {
 				d.action = .Keep
 				return
 			}
@@ -513,8 +561,17 @@ hosted_reconcile_pass :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, probe: Hoste
 	roster, listed := env.daemon.list(env.daemon.data)
 	if !listed do return {}, false
 	records := hosted_ledger_load(env.data_dir, a.kind)
-	intents := a.hub_intents(a)
-	for d in hosted_decide(a.kind, daemon_id, roster, records, intents, probe) {
+	intents := a.hub_intents(a, roster)
+	for d in hosted_decide(a.kind, daemon_id, roster, records, intents, probe, a.strict_exit) {
+		handle: rawptr
+		if a.claim != nil && d.action != .Keep && d.action != .Orphan {
+			claimed: bool
+			if handle, claimed = a.claim(a, d.key); !claimed {
+				pass.kept += 1 // a start or stop of it is in flight: next pass
+				continue
+			}
+		}
+		defer if handle != nil && a.release != nil do a.release(a, handle)
 		switch d.action {
 		case .Adopt:
 			if !a.on_adopt(a, d.key, d.generation, d.pid) {
@@ -569,6 +626,17 @@ hosted_exited :: proc(data_dir: string, a: ^Hosted_Adapter, key: string, exit: H
 	return true
 }
 
+// hosted_forget_run drops the record of a run whose exit the kind already reported on its own path
+// (an agent's ChildExited, a confirmed stop). A record of a newer generation stays. Under the kind's
+// lock, like hosted_exited; the caller may hold the kind's own per-key lock (taken before the kind lock).
+hosted_forget_run :: proc(data_dir, kind, key: string, generation: int) {
+	sync.mutex_guard(hosted_kind_lock(kind))
+	hosted_health_forget(kind, key)
+	if r, found := hosted_ledger_get(data_dir, kind, key); found && r.generation <= generation {
+		hosted_ledger_delete(data_dir, kind, key)
+	}
+}
+
 // ── Kind lock ───────────────────────────────────────────────────────────────
 
 @(private = "file")
@@ -578,8 +646,10 @@ hosted_kind_locks: map[string]^sync.Mutex // one per kind: bounded by the adapte
 
 // hosted_kind_lock serialises everything that reads the daemon and then acts on one kind's processes:
 // hosted_spawn's two sections, a whole hosted_reconcile_pass and hosted_exited. Not reentrant: an
-// adapter callback must never call back into those. Lock order: kind lock, then the kind's own locks
-// (the session map, the exit queue).
+// adapter callback must never call back into those. Lock order: kind lock, then the kind's own leaf
+// locks (the session map, the exit queue). A kind's per-key lock that its start holds across
+// hosted_spawn (an agent's lifecycle lock) comes BEFORE the kind lock; a pass reaches it only
+// through Hosted_Adapter.claim, which must not block.
 hosted_kind_lock :: proc(kind: string) -> ^sync.Mutex {
 	sync.mutex_guard(&hosted_kind_locks_mu)
 	heap := runtime.default_allocator()

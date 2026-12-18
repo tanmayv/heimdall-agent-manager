@@ -523,6 +523,8 @@ bridge_hub_runtime_worker :: proc() {
 			// for up to 5s, and doing that inline would stall the WS service loop
 			// (heartbeats and command replies) on every reconnect. The shell_exited
 			// events it enqueues are drained by the loop started just below.
+			// Agent launch, wake and input wait for the first hosted pass from here on (bridge_agent_gate).
+			bridge_agent_gate_arm()
 			thread.run(bridge_shell_session_reconcile_now)
 			// REQ-BR-1: and periodically in between, so a lost exit is reported within
 			// one sweep interval instead of waiting for the next reconnect.
@@ -2806,6 +2808,8 @@ Bridge_Wake_Nudge :: enum { Unavailable, Delivered, Delivery_Failed }
 bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: string, run_count: int, pack_json: string) -> Bridge_Wake_Nudge {
 	if run_count <= 0 || strings.trim_space(instance_id) == "" do return .Unavailable
 	if bridge_agent_instance_run_count(instance_id) != run_count do return .Unavailable
+	// Before the first hosted pass: the launch path that follows answers with the gate's refusal.
+	if bridge_agent_gate() != "" do return .Unavailable
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch, _ := bridge_runtime_get_launch(instance_id)
@@ -2941,6 +2945,12 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	defer bridge_runtime_transition_op_id = previous_op
 	if !bridge_auto_update_launch_enter() do return false, "bridge is applying an update; retry after reconnect", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	defer bridge_auto_update_launch_leave()
+	// Launch, wake and bot relaunch all come here: none may judge a child before the first hosted
+	// pass decided what survived a restart (hosted_process_agent.odin).
+	if refusal := bridge_agent_gate(); refusal != "" {
+		gate_detail, gate_err := bridge_agent_gate_error(refusal)
+		return false, gate_detail, gate_err
+	}
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
 	// Retained lifecycle, token and runtime records clone their identifiers.
 	// Failure reporting and lifecycle cleanup must run before this free.
@@ -3176,7 +3186,7 @@ bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) ->
 	if !bridge_bootstrap_materialize_local_provider_test(run_dir, endpoint, agent_issue.plaintext_token, instance_id, provider) {
 		return false, "provider test bootstrap failed", bridge_error(.agent_bootstrap_invalid)
 	}
-	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile)
+	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile, hosted = false)
 }
 
 // An unknown model is a configuration error, not a missing provider binary:
@@ -3192,7 +3202,11 @@ bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: stri
 // ham-pty-host daemon, and (3) spawn (or restart, if the instance is already
 // registered) the agent under the daemon PTY. Retry/backoff on spawn preserves
 // AC-5 launch resilience.
-bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "") -> (ok: bool, detail: string, err: Bridge_Error) {
+//
+// An agent launch spawns through the hosted-process core (agent_hosted_spawn): the ledger record and
+// its launch record outlive a bridge restart, so the child is adopted, not lost. A provider test
+// (hosted = false) is a short probe the Hub reads from the daemon directly; it keeps the plain path.
+bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "", hosted := true) -> (ok: bool, detail: string, err: Bridge_Error) {
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
     bridge_runtime_release(instance_id)
@@ -3238,18 +3252,30 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 	if stream_was_active {
 		bridge_pty_stream_worker_detach(instance_id)
 	}
-	roster, listed := bridge_pty_host_list(socket)
-	if !listed {
-		return false, "cannot inspect existing PTY runtime before spawn", bridge_error(.pty_host_unreachable)
-	}
-	registered := false
-	for child in roster.agents do if child.instance_id == instance_id do registered = true
-	pty_host_reply_delete(roster)
-	if registered {
-		if !bridge_pty_host_close(socket, instance_id) {
-			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn), blog_sym(.reason, .replaced))
-			return false, "failed to close existing instance before respawn", bridge_error(.agent_launch_failed, .replaced)
+	if !hosted {
+		roster, listed := bridge_pty_host_list(socket)
+		if !listed {
+			return false, "cannot inspect existing PTY runtime before spawn", bridge_error(.pty_host_unreachable)
 		}
+		registered := false
+		for child in roster.agents do if child.instance_id == instance_id do registered = true
+		pty_host_reply_delete(roster)
+		if registered {
+			if !bridge_pty_host_close(socket, instance_id) {
+				blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn), blog_sym(.reason, .replaced))
+				return false, "failed to close existing instance before respawn", bridge_error(.agent_launch_failed, .replaced)
+			}
+		}
+	}
+	launch_key := bridge_local_hash_token(agent_token)
+	defer delete(launch_key)
+	run_count := 0
+	if rec, valid := bridge_agent_token_verify(agent_token); valid do run_count = rec.run_count
+	epoch := bridge_agent_instance_launch_epoch(instance_id)
+	defer delete(epoch)
+	launch := Agent_Hosted_Launch {
+		transport = "pty", provider = provider, model = model, launch_epoch = epoch,
+		launched_at_unix_ms = bridge_local_now_unix_ms(), project_path = strings.trim_space(project_path), token_hash = launch_key,
 	}
 	// Arm before Spawn: a hook may call the local endpoint before Spawn returns.
 	bridge_startup_begin(agent_token)
@@ -3257,14 +3283,26 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 	for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance_id { inst.runtime_transport = "pty"; bridge_runtime_replace_acp_error(&inst, "") }
 	sync.mutex_unlock(&bridge_runtime_mutex)
 	bridge_startup_arm(instance_id, agent_token, bridge_runtime_now_ms())
-	pid, ok = bridge_pty_host_spawn(socket, req)
+	spawn_code := ""
+	if hosted {
+		// The core closes whatever the daemon still holds under the id (a live older run, an exited
+		// tombstone) and records the launch before it spawns.
+		pid, _, _, spawn_code = agent_hosted_spawn(instance_id, run_count, &req, launch, replace_live = true)
+		ok = spawn_code == ""
+		if spawn_code == "pty_host_unreachable" do return false, "ham-pty-host daemon unavailable", bridge_error(.pty_host_unreachable)
+		if spawn_code == "storage_failed" {
+			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn))
+			return false, "cannot record the launch before spawn", bridge_error(.agent_launch_failed, .spawn)
+		}
+	} else {
+		pid, ok = bridge_pty_host_spawn(socket, req)
+	}
 	if !ok {
 		// Losing Spawned does not mean Spawn failed. Confirm this exact
 		// launch when possible, otherwise don't assert death on a lost reply.
-		launch_key := bridge_local_hash_token(agent_token)
-		defer delete(launch_key)
 		if actual_pid, confirmed := bridge_pty_host_startup_launch(socket, instance_id, launch_key); confirmed && actual_pid > 0 {
 			pid = actual_pid
+			if hosted do agent_hosted_note_running(instance_id, run_count, pid, launch)
 		} else {
 			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn))
 			return false, "ham-pty-host spawn failed", bridge_error(.agent_launch_failed, .spawn)
@@ -3329,6 +3367,7 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 		result := bridge_agent_force_reset_process(instance_id, ops.force)
 		if result.warning != "" do fmt.println("bridge force stop: instance", instance_id, "cleared with warning:", result.warning)
 		bridge_agent_force_clear(instance_id, bot_idle)
+		agent_hosted_forget_all(instance_id) // the stop reported it; no pass reports it again
 		return true
 	}
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
@@ -3354,6 +3393,7 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	if invalidated > 0 do fmt.println("bridge stop: invalidated local tokens for instance", instance_id, "count", invalidated)
 	// Drop any in-memory launch record so we don't hold stale pane/token data.
 	bridge_runtime_remove_launch(instance_id)
+	agent_hosted_forget_all(instance_id) // the stop reports it; no pass reports it again
 	bridge_runtime_set_status(instance_id, "stopped", "idle", .pty_stop_confirmed)
 	return true
 }

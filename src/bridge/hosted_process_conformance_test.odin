@@ -217,14 +217,14 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 		}
 		return roster, true
 	}
-	spawn :: proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (i32, bool) {
+	spawn :: proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (i32, string, bool) {
 		d := (^Hosted_Fake_Daemon)(data)
 		sync.mutex_guard(&d.mu)
-		if !d.reachable do return 0, false
+		if !d.reachable do return 0, "", false
 		heap := runtime.default_allocator()
 		for e, i in d.entries {
 			if e.key != req.instance do continue
-			if e.alive do return 0, false // "already exists"
+			if e.alive do return 0, "", false // "already exists"
 			delete(e.key, heap)
 			delete(e.meta, heap)
 			ordered_remove(&d.entries, i) // REQ-VOICE-2: an exited tombstone is replaced
@@ -234,7 +234,8 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 		d.next_pid += 1
 		meta := strings.clone(req.meta_json, heap) if req.has_meta else ""
 		append(&d.entries, Hosted_Fake_Entry{strings.clone(req.instance, heap), meta, d.next_pid, true, 0})
-		return d.next_pid, true
+		pipe_generation := fmt.tprintf("pg_%d", d.next_pid) if req.mode == .Pipe else ""
+		return d.next_pid, pipe_generation, true
 	}
 	close :: proc(data: rawptr, key: string) -> bool {
 		d := (^Hosted_Fake_Daemon)(data)
@@ -367,7 +368,7 @@ toy_harness :: proc(toy: ^Toy) -> Hosted_Conformance {
 toy_adapter :: proc(toy: ^Toy) -> Hosted_Adapter {
 	return {
 		kind = "toy", data = toy,
-		hub_intents = proc(a: ^Hosted_Adapter) -> []Hosted_Intent {
+		hub_intents = proc(a: ^Hosted_Adapter, _: []Hosted_Roster_Entry) -> []Hosted_Intent {
 			toy := (^Toy)(a.data)
 			out := make([dynamic]Hosted_Intent, context.temp_allocator)
 			for key, generation in toy.intents do append(&out, Hosted_Intent{key = key, generation = generation})

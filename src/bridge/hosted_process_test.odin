@@ -200,7 +200,7 @@ Interleave_Kind :: struct {
 interleave_adapter :: proc(k: ^Interleave_Kind) -> Hosted_Adapter {
 	return {
 		kind = "toy", data = k,
-		hub_intents = proc(a: ^Hosted_Adapter) -> []Hosted_Intent {
+		hub_intents = proc(a: ^Hosted_Adapter, _: []Hosted_Roster_Entry) -> []Hosted_Intent {
 			k := (^Interleave_Kind)(a.data)
 			sync.mutex_guard(&k.mu)
 			out := make([dynamic]Hosted_Intent, context.temp_allocator)

@@ -1003,7 +1003,23 @@ bridge_pty_host_publish_agent_exit :: proc(instance: string, event_code: i32, ob
 	bridge_instance_probe_bind(&proof, snapshot.startup.pty_pid, snapshot.startup.rec.run_count, "")
 	code, has_code := proof.exit_code.?
 	if proof.state != "exited" || !has_code || code != event_code do return
-	fmt.println("bridge pty-host: child exited", instance, "pid", proof.pid, "code", code)
+	if !bridge_agent_publish_exit_bound(instance, proof.pid, code, proof.run_count) do return
+	// The run's hosted ledger record is done with (hosted_process_agent.odin). Lifecycle lock, then
+	// the kind lock: the order a launch takes them in.
+	agent_hosted_forget(instance, proof.run_count)
+}
+
+// bridge_agent_publish_exit_bound publishes one child's exit, bound to the pid and run it was
+// spawned (or adopted) as: the evidence the Hub requires for a terminal status. false when the
+// instance's current run is another one, or this run's exit was already handed on. The caller holds
+// the instance's lifecycle lock (the ChildExited path, or the hosted pass's claim).
+bridge_agent_publish_exit_bound :: proc(instance: string, pid, code: i32, run_count: int) -> bool {
+	if pid <= 0 || run_count <= 0 do return false
+	snapshot, found := bridge_runtime_instance_snapshot(instance)
+	if !found || snapshot.startup.pty_pid != pid || snapshot.startup.rec.run_count != run_count do return false
+	launch_key := strings.clone(snapshot.startup.rec.token_hash, context.temp_allocator)
+	if bridge_agent_launch_exit_reported(instance, launch_key) do return false
+	fmt.println("bridge pty-host: child exited", instance, "pid", pid, "code", code)
 	bridge_runtime_child_exited(instance)
 	// bridge_log relay: an agent that dies within BLOG_EARLY_EXIT_WINDOW of its
 	// launch (the launch record still has the tick) is almost always a provider
@@ -1017,20 +1033,32 @@ bridge_pty_host_publish_agent_exit :: proc(instance: string, event_code: i32, ob
 	}
 	bridge_runtime_remove_launch(instance)
 	now := bridge_runtime_now_ms()
-	sync.mutex_lock(&bridge_runtime_mutex)
-	defer sync.mutex_unlock(&bridge_runtime_mutex)
-	for &inst in bridge_runtime_instances {
-		if inst.agent_instance_id != instance || inst.startup.pty_pid != proof.pid || inst.startup.rec.run_count != proof.run_count do continue
-		inst.process_exit = {pid = proof.pid, code = code, run_count = proof.run_count}
-		bridge_runtime_set_pty_process_alive_locked(instance, false)
-		previous_op := bridge_runtime_transition_op_id
-		bridge_runtime_transition_op_id = fmt.tprintf("pty_exit_%d_%d", proof.run_count, proof.pid)
-		defer bridge_runtime_transition_op_id = previous_op
-		terminal := "failed" if code != 0 && inst.stopped_intent_unix_ms == 0 else "stopped"
-		bridge_runtime_set_status_locked(instance, terminal, "idle", now, true, .pty_child_exited)
-		return
+	published := false
+	{
+		sync.mutex_lock(&bridge_runtime_mutex)
+		defer sync.mutex_unlock(&bridge_runtime_mutex)
+		for &inst in bridge_runtime_instances {
+			if inst.agent_instance_id != instance || inst.startup.pty_pid != pid || inst.startup.rec.run_count != run_count do continue
+			inst.process_exit = {pid = pid, code = code, run_count = run_count}
+			bridge_runtime_set_pty_process_alive_locked(instance, false)
+			previous_op := bridge_runtime_transition_op_id
+			bridge_runtime_transition_op_id = fmt.tprintf("pty_exit_%d_%d", run_count, pid)
+			defer bridge_runtime_transition_op_id = previous_op
+			terminal := "failed" if code != 0 && inst.stopped_intent_unix_ms == 0 else "stopped"
+			bridge_runtime_set_status_locked(instance, terminal, "idle", now, true, .pty_child_exited)
+			published = true
+			break
+		}
 	}
+	if !published do return false
+	_ = bridge_agent_launch_mark_exit_reported(instance, launch_key)
+	if bridge_agent_exit_observer != nil do bridge_agent_exit_observer(instance, run_count, false)
+	return true
 }
+
+// bridge_agent_exit_observer sees every agent exit handed on (lost: recorded without an exit code).
+// Tests count with it; nil in production.
+bridge_agent_exit_observer: proc(instance: string, run_count: int, lost: bool)
 
 // bridge_pty_host_apply_startup_ready maps a StartupReady event: the startup probe
 // saw no blocked pattern. This proves the process launched but is NOT start-success

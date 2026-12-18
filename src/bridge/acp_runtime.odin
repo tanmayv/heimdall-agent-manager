@@ -790,7 +790,7 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance { inst.runtime_transport = "acp"; inst.acp_session_ready = false; bridge_runtime_replace_acp_error(&inst, "") }
     sync.mutex_unlock(&bridge_runtime_mutex)
-    reply, spawned := pty_host_spawn_pipe(socket, req)
+    reply, spawned := acp_hosted_spawn_pipe(socket, req)
     defer pty_host_reply_delete(reply)
     if !spawned || reply.kind != .Spawned || reply.generation == "" { acp_runtime_destroy(r); return false, "acp_spawn_failed", bridge_error(.agent_launch_failed, .spawn) }
     r.generation = strings.clone(reply.generation)

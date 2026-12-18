@@ -22,8 +22,9 @@ ACP_Runtime_IO :: struct {
     endpoint: proc() -> (string, bool),
     connect: proc(r: ^ACP_Runtime, socket: string, after_seq: u64, checkpoint: string) -> bool,
 }
+// Spawns go through the hosted-process core (acp_hosted_spawn_pipe, hosted_process_agent.odin).
 acp_runtime_io := ACP_Runtime_IO{bridge_pty_host_ensure_daemon, pty_host_request_deadline, bridge_pty_host_close,
-    pty_host_spawn_pipe, bridge_runtime_ensure_local_endpoint, acp_runtime_connect}
+    acp_hosted_spawn_pipe, bridge_runtime_ensure_local_endpoint, acp_runtime_connect}
 
 acp_runtime_terminal_error :: proc(d: ^ACP_Runtime_Durable) -> bool {
     return d.error != "" && !d.auth_required

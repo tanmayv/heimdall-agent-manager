@@ -51,17 +51,17 @@ app_hosted_ctx :: proc(a: ^Hosted_Adapter) -> ^App_Hosted {
 // The specs on disk are every app the Hub started here whose exit was not reported yet; the map adds a
 // start whose spec is being written.
 @(private = "file")
-app_hosted_intents :: proc(a: ^Hosted_Adapter) -> []Hosted_Intent {
+app_hosted_intents :: proc(a: ^Hosted_Adapter, _: []Hosted_Roster_Entry) -> []Hosted_Intent {
 	ctx := app_hosted_ctx(a)
 	out := make([dynamic]Hosted_Intent, context.temp_allocator)
 	for s in bridge_shell_session_load_specs(ctx.data_dir, context.temp_allocator) {
-		if s.kind == .App do append(&out, Hosted_Intent{s.session_id, s.run_seq, i32(s.pid)})
+		if s.kind == .App do append(&out, Hosted_Intent{key = s.session_id, generation = s.run_seq, pid = i32(s.pid)})
 	}
 	sync.mutex_guard(&ctx.m.mu)
 	listed: for id, s in ctx.m.sessions {
 		if s.kind != .App || s.exit_reported || bridge_shell_session_status_is_terminal(s.status) do continue
 		for i in out do if i.key == id do continue listed
-		append(&out, Hosted_Intent{strings.clone(id, context.temp_allocator), s.run_seq, i32(s.pid)})
+		append(&out, Hosted_Intent{key = strings.clone(id, context.temp_allocator), generation = s.run_seq, pid = i32(s.pid)})
 	}
 	return out[:]
 }

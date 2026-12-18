@@ -1,12 +1,13 @@
 # Hosted processes
 
 One restart-safe lifecycle for every long-running process the bridge keeps under `ham-pty-host`:
-apps and scripts today, agents (PTY and ACP) and the shared browser next. A bridge-only restart
+apps and scripts and agents (PTY and ACP) today, the shared browser next. A bridge-only restart
 re-adopts live processes, reports the ones that died while it was away, never collides with what the
 daemon still holds, and refuses starts it cannot judge yet with a retriable code.
 
 Code: [hosted_process.odin](../src/bridge/hosted_process.odin) (the core),
 [hosted_process_app.odin](../src/bridge/hosted_process_app.odin) (the app adapter, the reference),
+[hosted_process_agent.odin](../src/bridge/hosted_process_agent.odin) (the agent adapter, PTY and ACP),
 [hosted_process_conformance_test.odin](../src/bridge/hosted_process_conformance_test.odin) (the kit and an
 in-memory daemon). Daemon side: REQ-HP-6 in `tools/pty_host` (identity, spawn meta, `exited_at`).
 
@@ -22,8 +23,8 @@ flowchart LR
 
 | Piece | What it does |
 |---|---|
-| **Ledger** | `<data_dir>/hosted/<kind>/<hex(key)>.json`: `{kind, key, generation, spec_digest, pid, start, boot, daemon_id, state}`. Written as `spawning` **before** a spawn, `running` once it has a pid, and on adopt; deleted when the exit was handed to the adapter. |
-| **`hosted_spawn`** | The only spawn path. A live entry of the same generation is the answer (a start sent again). Anything else under the key (an exited tombstone, an older generation, an entry without meta) is closed first. Then the adapter's `ready` hook, the ledger write, and the spawn with meta `{"hosted_kind","generation","spec_digest"}`. |
+| **Ledger** | `<data_dir>/hosted/<kind>/<hex(key)>.json`: `{kind, key, generation, spec_digest, pid, start, boot, daemon_id, state, launch}`. Written as `spawning` **before** a spawn, `running` once it has a pid, and on adopt (which keeps `launch`); deleted when the exit was handed to the adapter, or by `hosted_forget_run` when the kind reported it on its own path. `launch` is the kind's own launch record, opaque to the core. |
+| **`hosted_spawn`** | The only spawn path. A live entry of the same generation is the answer (a start sent again), unless the spawn sets `replace_live`. Anything else under the key (an exited tombstone, an older generation, an entry without meta) is closed first. Then the adapter's `ready` hook, the ledger write, and the spawn with meta `{"hosted_kind","generation","spec_digest"}` merged into the kind's own meta object. A pipe child's daemon generation comes back in `pipe_generation`. |
 | **`hosted_reconcile_pass`** | From the daemon's identity, a **complete** roster, the ledger and the adapter's Hub intents, decides each key with `hosted_decide` (below). Nothing is touched when the roster cannot be read. Runs at the first Hub connection after boot, on every reconnect, when the gate asks for it, and from the 30 s sweep when the daemon's `daemon_id` changed. |
 | **`hosted_exited`** | Every other exit (the daemon's `ChildExited`, the sweep, a refused kill): the adapter reports, and the record of that run is dropped (a newer generation's record stays). |
 | **`hosted_gate`** | `""` once the first pass completed; before that the retriable `bridge_reconciling`, and `pty_host_unreachable` once the daemon stayed unreachable for 20 s. It never blocks; it asks for a pass. |
@@ -44,8 +45,15 @@ flowchart LR
 | row without meta | none | not this kind's: untouched |
 
 A key known only from an intent (a process started before the ledger existed) is decided as a running
-record with no daemon id. A daemon that cannot report its identity (older than REQ-HP-6) never counts as
-replaced.
+record with no daemon id and the intent's identity. A daemon that cannot report its identity (older than
+REQ-HP-6) never counts as replaced.
+
+With `strict_exit` (agents) the two "absent" rows need proof: a record on another daemon is probed like
+any other, and an identity that cannot be read is **Keep**. Only an OS identity that is gone reports.
+
+Before acting on a key a pass takes the adapter's `claim` (when it has one) and releases it after. A claim
+must not block: a kind's start may hold its own per-key lock while it waits for the kind lock, so the pass
+only tries; a busy key is kept for the next pass.
 
 ## Adding a kind
 
@@ -53,13 +61,15 @@ replaced.
    (an app's session id, an agent's instance id, `browser/<profile-hash>`). The generation is the Hub's
    number for one start of it (an app's `run_seq`). Do not put the generation in the key.
 2. **Write the adapter** (`Hosted_Adapter`), about four procs:
-   - `hub_intents`: what the Hub wants running here, from the kind's own durable state.
+   - `hub_intents(roster)`: what the Hub wants running here, from the kind's own durable state (the
+     pass's complete roster is passed for a kind that only knows intents next to it).
    - `on_adopt(key, generation, pid)`: rebuild the kind's runtime state for a live process. Idempotent
      (a periodic pass adopts what is already adopted). Return `false` when the kind cannot own it.
    - `on_exited(key, generation, exit)`: report to the Hub once; `generation = -1` means "the run you
      have now" (an exit event carries none). Return whether it reported, and for which generation.
    - `health(key)`: the kind's readiness probe, three-state. Map a timeout to `Unknown`.
    - `unknown_grace`: how long `Unknown` is tolerated before `Force_Restart` (0: never).
+   - optional `claim` / `release` (a non-blocking per-key lock) and `strict_exit` (above).
 3. **Start only through `hosted_spawn`.** Put whatever must hold after the old process is gone (a port
    it let go of, a one-shot claim) in `ready`. Gate the start command with `hosted_gate`.
 4. **Route every exit through `hosted_exited`**, and call `hosted_reconcile_pass` for the kind from
@@ -87,6 +97,8 @@ Runs today:
 | `test_hosted_conformance_kit_on_a_minimal_adapter` | in-memory, a toy adapter (proves the kit and the core) |
 | `test_app_hosted_conformance` | in-memory, the app adapter |
 | `test_app_hosted_conformance_live` | a real `ham-pty-host` (`-define:HEIMDALL_PTY_LIVENESS_LIVE_TEST=true`, binary in `HEIMDALL_HAM_PTY_HOST_BIN`) |
+| `test_agent_hosted_conformance_pty`, `_acp` | in-memory, the agent adapter (PTY and pipe children) |
+| `test_agent_hosted_conformance_live` | a real `ham-pty-host`, both transports (same opt-in) |
 
 ## Apps
 
@@ -102,3 +114,35 @@ Runs today:
   restart is the Hub's.
 - An exit nobody observed is reported as `exited` without an exit code; the Hub counts an unknown code
   as a failure.
+
+## Agents (PTY and ACP)
+
+- Kind `agent`. Key: the agent instance id. Generation: the Hub's `run_count`. The daemon lists pipe (ACP)
+  children in the same roster as PTY ones, so one kind covers both transports.
+- Start: `bridge_runtime_launch_agent_pty_host` spawns through `agent_hosted_spawn` with `replace_live`
+  (its token was already rotated, as before); ACP launch and recovery spawn through
+  `acp_hosted_spawn_pipe`, which keeps the ACP meta (`launch_epoch`, `state_path`) and returns the pipe
+  generation. A provider test keeps the plain path. The ledger's `launch` holds
+  `{transport, provider, model, launch_epoch, launched_at_unix_ms, project_path, token_hash}`.
+- Intents: for each roster row that is not another kind's, the instance's current run when its token
+  record is still valid and its exit was not handed on. Legacy children (no meta, no record) are found
+  this way.
+- Adopt: restores `startup.pty_pid`, `startup.rec` (run_count, token hash), the launch record, the
+  transport and `pty_process_alive`, so the daemon's later `ChildExited` is published
+  (`bridge_pty_host_publish_agent_exit`) and activity and wakes work. An ACP child is only `starting`
+  here; its session re-attach stays in `acp_runtime_reconcile` (launch_epoch semantics unchanged).
+- Exits: a tombstone's exit is published like a `ChildExited`, generation-bound (`process_exit{pid,
+  exit_code, run_count}`, reason `pty_child_exited`). The pass collects them and publishes after it lets
+  go of the kind lock (publishing reaches the ACP dispatcher's lock, which an ACP recovery holds while it
+  spawns). An exit with no tombstone has no code the Hub accepts: it is recorded locally and resolved by
+  the Hub's own probe (`missing_from_pty_roster`); `agent_hosted_report_lost` is where a prompt hint goes.
+  Each launch's exit is fenced once in the token store (`exit_reported`, per token hash: a bot's idle
+  restart and an ACP recovery reuse the run under a new token).
+- Stops: a confirmed stop (and the reconnect reap of a user-stopped instance, now with a stop intent so
+  its exit reads `stopped`) forgets the instance's records.
+- Gate: `bridge_agent_gate` refuses launch, wake and runtime input with `bridge_reconciling` (as
+  `pty_host_unreachable`, retriable, not counted by the Hub) until the first pass, once the Hub
+  connection armed it. The agent pass runs in `bridge_shell_session_reconcile_now` before the app pass,
+  so the gate opens only when both kinds were decided, and again when the daemon's identity changes.
+- Lock order: the instance's lifecycle lock, then the kind lock (a launch); the pass reaches lifecycle
+  locks only through `claim` (a try-lock).
