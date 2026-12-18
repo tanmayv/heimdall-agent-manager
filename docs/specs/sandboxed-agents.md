@@ -1,0 +1,258 @@
+# Sandboxed agents: local POC with an incremental path to cloud providers
+
+- **Status:** draft for review (Fable reviewer `agt_18f24e369789f04b` + user)
+- **Chain:** `chain_18f24b0d15a4b5c8` · **Spec task:** `task_18f24e3849223823`
+- **Code baseline:** `main` at `aebac783e` (v0.5.161)
+- **Agreement trail:** requirements v2 and the approach were approved by the Fable reviewer before this spec was written (message `msg_18f24e6a08f368ee`), with conditions C1–C9, which are folded in below.
+
+## 1. Goal
+
+Run agents **inside containers** rather than directly on the user's machine: **autonomous inside the box, gated at the boundary**. Start with a minimal proof of concept on existing bridges (M1), then grow in steps to **cloud container providers** (E2B, Daytona, Cloudflare Containers and others), so a user can use Ninjy **without a bridge running on their own machine** (M4).
+
+### Agreed product constraints
+- Agents restart from context (TASK.md plus chat). Losing the box's disk on sleep is acceptable; the key behaviour is **restart on the event that unblocks the agent** (the existing taskv2 wake path).
+- Security first: no long-lived secrets in the box, an egress allowlist, every boundary crossing audited.
+- Fast to start and **diagnosable**.
+- Self-hosting stays simple. The hub stays hub-blind unless the user explicitly opts in (§9).
+
+### Non-goals for M1
+Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys; a GitHub App; billing; macOS container runtimes; providers other than Claude; interactive `boundary_access` prompts.
+
+## 2. Threat model
+
+**Protects:** the host, the user's secrets and other bridges of the account **from the sandboxed agent**, including a prompt-injected agent and malicious dependencies (postinstall scripts, poisoned READMEs).
+
+**Does not protect:**
+- **A sandboxed agent from host-mode agents running as the same UID.** They can `podman exec` into the box and connect to its socket (fully on macOS; partly mitigated on Linux, §5.3). Mixed operation is therefore weaker than all-sandboxed.
+- **Lateral movement through messages (C6).** An allowed `chat` or task call lets a compromised sandboxed agent ask a **host-mode** agent to act for it. This is why the mode is set **per chain** (REQ-SBX-1). **Decision: in M1, a chain in `sandbox` mode runs *all* of its agents sandboxed. Mixed chains are not permitted.** The coordinator or soloist of a sandbox chain is sandboxed too.
+- **Exfiltration through allowed hosts (G2), accepted as residual risk.** Allowed destinations (`github.com`, package registries) can carry data out. Two things reduce this:
+  - Model traffic goes only through the injecting endpoint (§5.6), so the agent can't use a foreign API key.
+  - The box does no remote git (§5.5).
+
+  Combined with project-wide recall (§5.3), a prompt-injected agent **can** leak project content through an allowed host. The spec accepts this risk for M1.
+- **Container escape through kernel bugs.** Mitigated by rootless operation and hardening (§5.8). gVisor or Kata is optional later.
+
+## 3. Requirements
+
+| ID | Requirement | Milestone |
+|---|---|---|
+| REQ-SBX-1 | The **user** sets the execution mode `host` \| `sandbox` **per project or chain**. Agent templates and instances cannot opt out. A sandbox chain sandboxes all its agents (no mixed chains). `host` mode is visibly badged "full machine access". | M1 |
+| REQ-SBX-2 | A bridge `Sandbox_Launcher` interface (`spawn`, `stop`, `status`, `logs`), with Podman (rootless, Linux) as the first implementation. **Fails closed:** a missing runtime or failed launch blocks the instance with a clear reason and never falls back to `host`. | M1 |
+| REQ-SBX-3 | A per-instance agent socket serving a **deny-by-default capability profile** (§5.3). | M1 |
+| REQ-SBX-4 | Filesystem isolation: the box gets its own git clone, objects are borrowed through a read-only alternates mount, the host fetches from the box as untrusted input, the run dir is mounted read-only, and `$HOME` is a tmpfs (§5.4). | M1 |
+| REQ-SBX-5 | Network isolation: one internal network per instance, the host proxy is the only way out, there is no resolver in the box, plus the CONNECT rules in §5.5. | M1 |
+| REQ-SBX-6 | Model credentials: the box holds **no real credential**. Model requests go to an injecting plain-HTTP endpoint on the proxy (§5.6). Spike S1 decides whether the subscription OAuth token can be injected; otherwise M1 supports API keys only. **There is no environment-variable token fallback.** | M1 |
+| REQ-SBX-7 | Lifecycle: the container runs with `--rm`, and sleep and wake follow the existing stop/relaunch path. Logs and egress records are persisted before removal, and checkpoints go to a separate ref (§5.7). | M1 |
+| REQ-SBX-8 | Hardening and limits (§5.8). | M1 |
+| REQ-SBX-9 | Image: pinned by digest and versioned with the bridge release (§5.9). | M1 (Dockerfile), M2 (Nix) |
+| REQ-SBX-10 | Audit: a hub `sandbox_events` table with plaintext metadata and sealed details (§5.10). | M1 |
+| REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions. | M2 |
+| REQ-SBX-12 | Remote agent endpoint plus join token, so the box needs no host bridge. Gated on the vault custody decision (§9). | M3 |
+| REQ-SBX-13 | Hub-driven cloud backends, hub-held provider keys, short-lived git credentials, and spend limits. | M4 |
+
+## 4. Architecture (M1)
+
+```mermaid
+flowchart TB
+  subgraph Hub["ham-hub"]
+    TV["taskv2 wake / lease"]
+    SE[("sandbox_events")]
+  end
+  subgraph Host["Host machine"]
+    HB["ham-bridge (host)"]
+    L["Sandbox_Launcher (podman)"]
+    SK["per-instance socket<br/>capability profile"]
+    PX["egress proxy<br/>+ model endpoint (injects creds)"]
+    HR[("host repo<br/>(merge happens here)")]
+    subgraph Box["container (--rm, rootless, own netns)"]
+      AG["provider CLI (claude)<br/>YOLO inside"]
+      BC[("box clone<br/>(alternates → host objects, RO)")]
+    end
+  end
+  TV -- "launch / stop (existing WS)" --> HB
+  HB --> L --> Box
+  AG -- "ham-ctl" --> SK --> HB
+  AG -- "CONNECT :443 / model HTTP" --> PX
+  HB -- "git fetch box clone (hardened, fsck)" --> BC
+  BC -. "objects RO" .- HR
+  HB -- "events" --> SE
+```
+
+**Where the seam is (for M3 and M4):** the stable contract is the **agent-socket protocol plus `Sandbox_Launcher`**. Podman is just the first launcher. In M3 the same agent-socket protocol is carried over a tunnel to whichever party holds the keys, so the box stays keyless.
+
+## 5. M1 design
+
+### 5.1 Mode and placement
+- The mode is stored on the project and on the chain (the chain value overrides the project's) and is set only by the user, through the UI or hub user mode. Agent-mode `ham-ctl` cannot change it.
+- At launch (`src/hub/service/agent/start_begin.odin`), the hub resolves the mode and sends it in `start_agent`. The bridge (`src/bridge/start_agent.odin`) routes `sandbox` launches through the `Sandbox_Launcher`.
+- If the selected bridge doesn't advertise the `sandbox.podman` capability, the hub refuses placement with a blocker (`agent_not_running`, cause `sandbox_unavailable`), shown as a fix card (`fix_card.odin`). It never falls back to `host`.
+
+### 5.2 Launch
+- The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run --rm -it …` (see §5.8 for flags). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
+- **Mounts** (everything else is absent):
+
+| Host path | Box path | Mode |
+|---|---|---|
+| per-instance run dir (bootstrap) | the same path | **ro** |
+| per-instance socket dir (`0700`) | `/run/heimdall/` | rw (socket only) |
+| box clone volume (per instance) | `/work` | rw |
+| host repo `objects/` | `/host-objects` | **ro** (alternates) |
+| tmpfs | `$HOME`, `/tmp` | rw, size-capped |
+
+- **The ham-ctl shim:** the run dir's `bin/ham-ctl` sets `HEIMDALL_BRIDGE_ENDPOINT` from `bootstrap_service.odin`. For sandbox launches the bridge writes a shim pointing at `unix:/run/heimdall/agent.sock` and the image's Linux `ham-ctl`.
+
+### 5.3 Agent socket and capability profile (B1)
+**Identity is the listener.** Each sandboxed instance gets a socket in its own `0700` directory, mounted only into its container. The listener is bound to the instance's **launch key**, so a superseded launch's socket is closed, matching `caller_identity.odin` rule 3. On Linux the bridge also checks `SO_PEERCRED`: the peer pid must not belong to *another* registered launch tree, which defeats same-UID host-mode impersonation on Linux. macOS has no such check (§2). No token is ever placed in the box.
+
+**Capability profile (deny by default).** It is enforced in the bridge's local dispatcher from the socket identity, **never from flags the agent passes**.
+
+| Allowed (own instance, own chain) | Refused in M1 |
+|---|---|
+| `lease *`, `task show/fetch/comment` (own chain), `chat read/send` (own conversation, coordinator, user), `review post` for its own assignments | `shell run/serve/kill` targeting the host or `--bridge` (see below), preview |
+| `agent start-success`, heartbeat | `browser *` (the user's logged-in profile) |
+| `agent.vault.seal` / `agent.vault.open` (see the limit below) | `secure-form *`, `app run`, app streams |
+| `recall` / `search` scoped **by the bridge** to own chain plus own project, each call logged | `memory propose`, `agents *`, `bridge *`, `task-chain create`, cross-project or global search |
+| | any call naming another instance, chain or bridge |
+
+- **`shell run` from a sandboxed instance** runs **inside its own container** (`podman exec` into the same box, same limits). Any host or `--bridge` target is refused with `capability_refused`.
+- **Vault `open` limit (C7):** `agent.vault.open` decrypts **any** content envelope of the account (`agent_vault_oracle.odin`: "content envelope, any held epoch"). The only real limit is **which ciphertext the agent can obtain**, and that is bounded by the read profile above (own chain or project). The spec states this plainly. Per-chain keys (§9) would make it a cryptographic limit.
+- **Lateral movement (C6):** `chat send` may target only the user and the agents of the instance's own chain. In a sandbox chain all of those are sandboxed too (REQ-SBX-1).
+
+### 5.4 Filesystem and git (B2, C1–C3, C8)
+- **Box clone.** At spawn, the bridge creates a per-instance bare-plus-worktree clone on the box volume. Its alternates point at `/host-objects`, so cloning is instant and takes no extra disk. The task branch `heimdall/<task_id>` is checked out at the lease base.
+- **C1: the host never runs git with the box clone as its repository.** The host only *fetches from it as a remote*. All commits, including checkpoints, are made **inside the container**.
+- **Hardened fetch** (extends the flags at `work_delivery_git.odin:46`): `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never -c protocol.file.allow=always -c transfer.fsckObjects=true -c fetch.fsckObjects=true`, with an explicit `--upload-pack=git-upload-pack` and `GIT_CONFIG_NOSYSTEM=1`. The fetch writes only to `refs/sandbox/<instance>/*` in the host repo. The host then merges through the existing taskv2 merge (`taskv2_merge_worktree`) in **its own** repository and config, so filters, textconv and `diff.external` defined in the box are never executed. **Open check for M1:** confirm that `git-upload-pack` reads no executable configuration from the untrusted repo (`uploadpack.packObjectsHook` is honoured only from protected config).
+- **The read-only alternates exposure (C3), accepted for M1:** the box can read **every object** in the host repo, including other chains' unmerged branches (if it can name or scan them). For M2 a narrower option is listed: a box clone fetched only at the base commit, with no alternates.
+- **Run dir (C8).** It's mounted read-only. Bootstrap material in it:
+  - `CLAUDE.md`/`AGENTS.md` (instructions)
+  - `TASK.md`
+  - `.claude/skills/*`
+  - `bin/ham-ctl` (shim)
+  - **`MEMORY.md`**, which can carry **global facts** (hosts, deploy details) that the box can then leak.
+
+  For sandbox launches the bridge renders `MEMORY.md` **without global-scope memories** (project-scoped only). **What the host reads back from the box:** only the fetched git refs and the persisted logs (§5.7), both treated as untrusted. **Open check for M1:** what the provider CLI writes beside its instructions (for example `.claude/settings.local.json`). It must work with a read-only run dir; anything it writes goes to the tmpfs `$HOME` or `/work`.
+
+### 5.5 Network (G3, C5)
+- **One internal Podman network per instance** (`--network` with `internal=true`), so sandboxes can't reach each other or each other's model endpoints. Its only peer is the proxy listener for that instance.
+- **No resolver in the box** (`--dns none`, empty `resolv.conf`). The proxy resolves names.
+- **CONNECT rules:**
+  - Port 443 only.
+  - The destination is checked **after resolution**: loopback, RFC1918, link-local, CGNAT, ULA and cloud metadata addresses are refused.
+  - The host must be on the allowlist.
+  - If SNI is peeked, it must equal the CONNECT host.
+  - No TLS decryption.
+- **Default allowlist (M1):** package registries (npm, PyPI, crates, Go proxy) as configured per project in `.ninjy/sandbox.json`. **No git remotes**: the host does all remote git.
+- Every allow and deny is logged (§5.10).
+
+### 5.6 Model endpoint (B3, C4, C9)
+- Per-instance **plain-HTTP** endpoint on the proxy. The box sets `ANTHROPIC_BASE_URL=http://model.proxy:…` and a **dummy** key.
+- The proxy:
+  - **strips** any credential header from the box (`x-api-key`, `authorization`)
+  - **injects** the real credential from the host (provider profile env on the bridge)
+  - speaks **TLS to a fixed upstream** (`api.anthropic.com`)
+  - allows only an **allowlist of paths** (`/v1/messages`, `/v1/messages/count_tokens`, plus what S1 shows is needed)
+  - enforces a **rate and spend cap** per instance.
+
+  It's reachable only from its own instance's network, so it isn't an open relay.
+- **Spike S1 (the first M1 task):** check that Claude Code works through a base-URL override with (a) API-key injection and (b) **subscription OAuth token** injection. **If (b) fails, M1 is API-key only. There is no environment-variable token fallback, now or later (C9).**
+- Codex and Gemini need their own injection answer (M2).
+
+### 5.7 Lifecycle, checkpoints and logs (G7, G8, C2)
+- **Spawn** happens when the hub sends `start_agent` for a sandbox instance. **Stop** happens on the existing agent stop: a lease block, idle, or a user stop. The `--rm` container is removed. **Wake** is the existing taskv2 relaunch (`wake.odin` `effect_wake_lease` "launch"), which starts a fresh container with a fresh box clone. Context comes from TASK.md and chat.
+- **Checkpoint (C2):** inside the container, WIP is committed to `refs/checkpoints/<instance>` (**never the task branch**), then the host fetches it (§5.4).
+  - **When:** before a graceful stop, and periodically. Proposal: on each lease heartbeat **or every 10 minutes**, whichever comes first (**open: user to confirm**).
+  - **A kill loses:** uncommitted changes since the last checkpoint.
+  - **On relaunch:** the box clone is seeded from the latest checkpoint ref, if any.
+- **Persisted before removal:** container stdout/stderr, exit code, OOM/limit flags and the egress log. They're kept under the bridge state dir. Proposed retention: **14 days or 200 MB per bridge**, whichever is hit first (**open: user to confirm**).
+- **Diagnosability:** the `sandbox_events` timeline (§5.10) answers "why hasn't my agent picked it up / why did it die".
+
+### 5.8 Hardening and limits (G4, G5)
+- **Container flags:** `--userns=keep-id` (rootless; documented mapping), `--cap-drop=all`, `--security-opt no-new-privileges`, `--read-only` rootfs with tmpfs for `/tmp` and `$HOME`, no `--device`, the default seccomp profile, no Docker or Podman socket.
+- **Limits:** `--cpus`, `--memory` (no swap), `--pids-limit`, and a **wall-clock cap** per launch enforced by the launcher. The defaults are in `.ninjy/sandbox.json` with user-set maximums.
+- **Disk quota:** best effort locally (rootless overlay on non-XFS can't enforce it); **required** for cloud backends (M4).
+
+### 5.9 Image (G6)
+- `ham-sandbox` contains the provider CLI (Claude Code), git, a Linux `ham-ctl`, CA certificates and a minimal shell. It runs as a non-root user.
+- It's built in CI from the release tag and **pinned by digest** in the bridge release manifest. The image label `org.heimdall.version` must equal the bridge version; otherwise the bridge refuses to launch.
+- M1: a Dockerfile. M2: a Nix-built image, noting the known build-input quirk (`tests/fixtures/`, `extensions/*/hooks/hooks.json`).
+
+### 5.10 Audit: `sandbox_events` (G9)
+- **Hub table**, reported by the bridge over the existing WS.
+- **Plaintext metadata (schedulable, countable):** `event_id`, `instance_id`, `chain_id`, `project_id`, `bridge_id`, `kind` (`spawn`, `ready`, `stop`, `checkpoint`, `egress_allow`, `egress_deny`, `capability_refused`, `search`, `limit_hit`, `launch_failed`), `decision`, `ts`, `count`.
+- **Sealed (`vault:v2`, sealed by the host bridge):** human-content details: hostnames, commands, paths, search queries, error text.
+- The bridge also keeps a local log for offline diagnosis. The UI shows a per-instance timeline.
+
+## 6. Milestones
+
+```mermaid
+flowchart LR
+  M1["M1 Local POC<br/>launcher · socket profile · box clone<br/>proxy + model endpoint · hardening · audit"]
+  M2["M2 Harden & widen<br/>Nix image · boundary_access asks<br/>macOS runtime · Codex/Gemini injection"]
+  D{{"User decision:<br/>vault custody"}}
+  M3["M3 Remote agent endpoint<br/>join token · keyless box<br/>no host bridge needed for the box"]
+  M4["M4 Cloud backends<br/>E2B / Daytona / Cloudflare (hub-driven)<br/>hub-held provider keys · git tokens · spend caps"]
+  M1 --> M2 --> D --> M3 --> M4
+```
+
+### M1 task breakdown (proposed; replaces T1–T9 after approval)
+| # | Task | Covers |
+|---|---|---|
+| S1 | Spike: Claude Code through an injecting base-URL proxy (API key, OAuth); read-only run dir behaviour; `upload-pack` config safety | REQ-6, open checks in §5.4 |
+| M1.1 | Mode setting (project/chain), placement refusal, fail-closed blocker | REQ-1, REQ-2 |
+| M1.2 | `Sandbox_Launcher` + Podman implementation + capability advertisement + hardening and limits + persisted logs | REQ-2, 7, 8 |
+| M1.3 | Per-instance socket + capability profile + scoped recall + sandbox shim | REQ-3 |
+| M1.4 | Box clone, hardened fetch, checkpoint ref, merge from `refs/sandbox/*` | REQ-4, 7 |
+| M1.5 | Per-instance network + egress proxy + model endpoint | REQ-5, 6 |
+| M1.6 | `ham-sandbox` Dockerfile + CI digest pin + version check | REQ-9 |
+| M1.7 | `sandbox_events` table + bridge reporting + timeline UI + "full machine access" badge | REQ-10, 1 |
+| M1.8 | End-to-end demo on dawnstar: a sandbox chain task runs, blocks, sleeps, wakes on the answer, merges; plus the security checks (§8) | all |
+
+**Existing tasks:** T1–T9 in this chain predate this spec. Once the spec is approved, they are recorded as superseded and replaced by S1 and M1.1–M1.8. T1's runtime question is answered by "Podman on dawnstar first".
+
+## 7. Path to the cloud: what changes, what stays
+
+| Concern | M1 (local) | M4 (cloud, no user bridge) |
+|---|---|---|
+| Who launches | host bridge `Sandbox_Launcher` (Podman) | hub `SandboxProvider` (E2B/Daytona/CF API) |
+| Agent ↔ Heimdall | per-instance unix socket → host bridge | **same protocol** over a tunnel to the key holder (M3) |
+| Vault | host bridge oracle | custody per §9 (per-chain key) |
+| Git | host fetches box clone | short-lived GitHub App tokens or a hub git proxy; the box pushes only `heimdall/*` and `refs/checkpoints/*` |
+| Model creds | host proxy injects | hub- or provider-side injecting endpoint |
+| Egress policy | host proxy | provider egress controls + hub proxy |
+| Provider API keys | n/a | hub-usable secrets under a KEK: file (self-host), sops-nix `LoadCredential` (VPS), then a KMS |
+| Wake | taskv2 relaunch → new container | taskv2 wake → hub calls `provider.wake` |
+| Audit | `sandbox_events` | the same table |
+
+## 8. Verification (M1)
+- **Unit tests:** capability profile (every refused verb returns `capability_refused`; identity from the socket, not from params); hardened fetch arguments; mode resolution and fail-closed placement; `sandbox_events` sealing (no plaintext hostnames).
+- **Bridge tests** with a fake launcher; real-runtime tests on dawnstar (rootless Podman).
+- **In-box security checks (scripted):**
+  - `ham-ctl shell run --bridge <host>` is refused, and the `browser` and `secure-form` verbs are refused.
+  - `curl https://example.com` is denied. `curl http://169.254.169.254` and private IPs are denied after resolution.
+  - There is no resolver.
+  - `env` holds no real credential.
+  - `$HOME` is the tmpfs, and `~/.ssh` and the host home are absent.
+  - Writing `filter.x.clean=touch /tmp/pwned` into the box git config plus `.gitattributes`: after the host fetch and merge, there is **no** `/tmp/pwned` on the host.
+  - Another sandbox's network and model endpoint are unreachable.
+- **Timings:** cold start (launch → `start-success`) and wake (unblock → lease granted), p50/p95 over 20 runs.
+
+## 9. Open decisions (for the user; not decided here)
+1. **Vault custody, before M3.**
+   - **Unit:** a **per-chain key**, so a compromised box can read only its own chain cryptographically.
+   - **Custody options:**
+     - **(b) default:** strict device unseal per sandbox, optionally with time-boxed grants. Hub-blind is preserved; a wake may wait for a device.
+     - **(a) explicit opt-in:** hub-assisted custody for unattended wakes. That chain is labelled as **not hub-blind**.
+   - **Current state (checked):** the account keyring is epoch-based (`src/lib/vault/keyring.odin`), and `channelvault`/`topicvault` are separate key domains. I found **no per-chain content key** today. Introducing one is M3 work.
+2. **Checkpoint cadence:** heartbeat or 10 minutes (proposal).
+3. **Log retention:** 14 days or 200 MB per bridge (proposal).
+4. **Mixed chains:** this spec forbids them in M1. Should they ever be allowed (with a warning)?
+5. **Alternates exposure:** accept for M1, or take the narrower no-alternates clone (slower, more disk) from day one?
+
+## 10. Risks
+| Risk | Mitigation |
+|---|---|
+| S1 fails for OAuth, so subscription users can't use sandbox mode in M1 | Ship API-key-only and record the gap; revisit with the provider |
+| The PTY host plus `podman run -it` changes signal/stop semantics | Covered in M1.2 tests; the launcher owns stop with a `podman stop` timeout |
+| A capability profile drifts as new verbs are added | Deny by default: new verbs are refused unless explicitly allowed; a test enumerates the dispatcher table |
+| Same-UID host-mode agents can reach a box on macOS | Linux-only in M1; documented in §2 |
+| Performance (cold clone, image pull) | Alternates make the clone O(1); the image is pre-pulled at bridge start; measured in M1.8 |
