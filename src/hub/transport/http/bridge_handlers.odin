@@ -2920,6 +2920,11 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	// moves the conversation's message high-water mark and the UI refetches Send now.
 	case contracts.AGENT_NOTICE_TYPED_FRAME:
 		bridge_ws_agent_notice_typed(h, bridge_id, text)
+	// A hint, never evidence: the run is queued for the Hub's own generation-bound
+	// probe, which the task engine timer runs (the probe's reply arrives on this
+	// reader). Scoped to the authenticated bridge_id.
+	case contracts.AGENT_ROSTER_LOSS_FRAME:
+		bridge_ws_agent_roster_loss(h, bridge_id, text)
 	// REQ-EXT-BLK-2: a full per-instance agent blocker snapshot. Scoped to the
 	// authenticated bridge_id; the hub replaces its in-memory list wholesale.
 	case "agent_blockers":

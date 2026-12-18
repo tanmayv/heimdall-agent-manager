@@ -349,10 +349,12 @@ agent_hosted_exited :: proc(a: ^Hosted_Adapter, key: string, generation: int, ex
 
 // agent_hosted_report_lost is where an exit with no tombstone (no exit code) goes: the Hub accepts a
 // terminal status only with a child's exit evidence, so it resolves these with its own
-// generation-bound probe (missing_from_pty_roster), which this bridge answers. The prompt hint that
-// asks the Hub to probe now is task_18f24df9ead13290; it goes here.
+// generation-bound probe (missing_from_pty_roster), which this bridge answers. The agent_roster_loss
+// hint asks the Hub to run that probe now (agent_roster_loss.odin); it is not evidence. The caller
+// has already set the run's exit_reported fence, so each lost run is hinted once.
 agent_hosted_report_lost :: proc(instance: string, run_count: int) {
-	fmt.println("hosted: agent child gone without a tombstone —", instance, "run", run_count, "(the Hub's probe resolves it)")
+	fmt.println("hosted: agent child gone without a tombstone —", instance, "run", run_count, "(hinting the Hub to probe)")
+	bridge_agent_roster_loss_note(instance, run_count)
 }
 
 // agent_hosted_restore gives an adopted (or outage-dead) child back the runtime state its exit,

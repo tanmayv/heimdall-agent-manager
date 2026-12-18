@@ -147,8 +147,16 @@ Runs today:
   stop confirmed, terminal checkpoint) fence the launch and drop the record
   (`agent_hosted_acp_exit_handed_on`); after that the pass closes the tombstone without reporting.
 - Lost exits (PTY): an exit with no tombstone has no code the Hub accepts: it is recorded locally and
-  resolved by the Hub's own probe (`missing_from_pty_roster`); `agent_hosted_report_lost` is where a
-  prompt hint goes.
+  resolved by the Hub's own probe (`missing_from_pty_roster`). `agent_hosted_report_lost` queues an
+  `agent_roster_loss{agent_instance_id, run_count}` hint
+  ([agent_roster_loss.odin](../src/bridge/agent_roster_loss.odin)), sent by the hub-runtime loop and
+  kept pending while the socket is down (memory only). It is a request to probe, never evidence: the
+  Hub ([roster_loss_hint.odin](../src/hub/service/agent/roster_loss_hint.odin)) drops it unless the
+  bridge owns the instance, the run is the row's current one and the row is running or unreachable,
+  rate-limits it per bridge/instance/run (60 s, 128 rows), and the task engine timer
+  (`taskv2.drain_roster_loss_hints`) runs the existing generation-bound probe. Only the probe's
+  absence (`missing_from_pty_roster`, `orphan_reaped`) projects the row stopped, guarded by the probed
+  generation; a lease holder is left to the terminal probe and its claim rules.
 - Each launch's exit is fenced once in the token store (`exit_reported`, per token hash: a bot's idle
   restart and an ACP recovery reuse the run under a new token).
 - Stops: a confirmed stop (and the reconnect reap of a user-stopped instance, now with a stop intent so

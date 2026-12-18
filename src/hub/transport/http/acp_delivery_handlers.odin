@@ -6,6 +6,7 @@ import "core:strings"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
+import agent_service "odin_test:hub/service/agent"
 import content "odin_test:hub/service/content"
 import events "odin_test:hub/service/events"
 import auth_service "odin_test:hub/service/auth"
@@ -169,4 +170,14 @@ bridge_ws_agent_notice_typed :: proc(h: ^Bridge_Handlers, bridge_id, text: strin
     c, moved, err := content.note_agent_notice_typed(h.content, bridge_id, frame.agent_instance_id, frame.last_message_id)
     if err.code != .None || !moved || h.event_bus == nil do return
     events.publish_owned(h.event_bus, string(c.owner_user_id), messages_delivery_event_json(c, []string{}, ""))
+}
+
+// bridge_ws_agent_roster_loss queues a bridge's agent_roster_loss hint
+// (contracts.Agent_Roster_Loss_Frame) for the Hub's probe. bridge_id is the
+// authenticated connection's; validation and rate limiting are the service's.
+bridge_ws_agent_roster_loss :: proc(h: ^Bridge_Handlers, bridge_id, text: string) {
+    if h == nil || h.agents == nil do return
+    frame: contracts.Agent_Roster_Loss_Frame
+    if len(text) > contracts.AGENT_ROSTER_LOSS_FRAME_MAX_BYTES || json.unmarshal_string(text, &frame, allocator = context.temp_allocator) != nil do return
+    _ = agent_service.note_roster_loss_hint(h.agents, bridge_id, frame.agent_instance_id, frame.run_count)
 }

@@ -255,6 +255,7 @@ agent_conformance_setup :: proc(c: ^Agent_Conformance, fake: ^Hosted_Fake_Daemon
 agent_conformance_teardown :: proc(c: ^Agent_Conformance, saved: Bridge_Config, previous_daemon: proc() -> Hosted_Daemon, previous_records: [dynamic]Bridge_Local_Agent_Token_Record) {
 	bridge_agent_exit_observer = nil
 	agent_conformance_current = nil
+	bridge_agent_roster_loss_reset() // lost runs hint the Hub (process-wide pending map)
 	if c.fake != nil {
 		hosted_fake_restore(previous_daemon)
 		hosted_fake_daemon_destroy(c.fake)
@@ -587,4 +588,48 @@ test_hosted_decide_strict :: proc(t: ^testing.T) {
 	context.user_ptr = &seen
 	_ = hosted_decide("agent", "", nil, nil, {{key = "inst_i", generation = 1, pid = 7, identity = {pid = 7, start = 99, boot = 3}}}, capture, strict = true)
 	testing.expect_value(t, seen, Bridge_Agent_Process_Identity{7, 99, 3})
+}
+
+// A run lost without a tombstone (its daemon replaced while the bridge was away) hints the Hub to
+// probe it, once: not while it is live, not on an unreadable roster, not again on the next pass or
+// after another restart (the exit_reported fence is on disk). The hint carries the lost run.
+@(test)
+test_agent_hosted_lost_run_hints_the_hub_once :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	c: Agent_Conformance
+	fake: Hosted_Fake_Daemon
+	saved, previous_daemon, previous_records := agent_conformance_setup(&c, &fake, "lost", "pty")
+	defer agent_conformance_teardown(&c, saved, previous_daemon, previous_records)
+	bridge_agent_roster_loss_reset()
+	defer bridge_agent_roster_loss_reset()
+	key := "inst_lost_1"
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	hosted_gate_record(true, false)
+	pid, code := agent_conformance_start(&c, key, 1) // run 2
+	testing.expect(t, code == "" && pid > 0, code)
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, len(bridge_agent_roster_loss_take()), 0) // live: nothing to hint
+
+	// The bridge and its daemon go away together; the child leaves no tombstone.
+	agent_conformance_restart()
+	hosted_fake_daemon_replace(&fake)
+	fake.reachable = false
+	testing.expect(t, !bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, len(bridge_agent_roster_loss_take()), 0) // no complete roster: no hint
+	fake.reachable = true
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, c.exits[key], 1)
+	hints := bridge_agent_roster_loss_take()
+	if testing.expect_value(t, len(hints), 1) {
+		testing.expect_value(t, hints[0].agent_instance_id, key)
+		testing.expect_value(t, hints[0].run_count, 2)
+	}
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, len(bridge_agent_roster_loss_take()), 0)
+	agent_conformance_restart()
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, len(bridge_agent_roster_loss_take()), 0)
+	testing.expect_value(t, c.exits[key], 1)
 }
