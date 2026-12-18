@@ -3,6 +3,7 @@
 import { cookieJsonFetch, cookieMutation, customQueryError } from '../cookieFetch';
 import { heimdallApi } from '../heimdallApi';
 import { sealBridgeOp } from '../sealedOp';
+import { decryptVaultText, getActiveVaultKey } from '../../utils/vaultContent';
 import {
   normalizeBlockersSnapshot,
   type AgentBlockersSnapshot,
@@ -19,11 +20,28 @@ function instancePath(instanceId: string, leaf: string): string {
  * boundary_access answer also seals its scope (once|chain|project, §5.12) so the
  * bridge reads the remembered scope from the user's device, not from the hub.
  */
-export async function sealPermissionDecision(instanceId: string, blockerId: string, decision: BlockerDecision, message: string, scope?: BlockerScope): Promise<string> {
+export interface BoundarySealInput { resource: string; targetSealed: string }
+
+/**
+ * A boundary_access answer also seals the resource and the target exactly as
+ * this device decrypted (and showed) it: the bridge honours an allow only when
+ * they equal the request it raised, so a hub cannot swap the card's target.
+ */
+export async function sealPermissionDecision(instanceId: string, blockerId: string, decision: BlockerDecision, message: string, scope?: BlockerScope, boundary?: BoundarySealInput): Promise<string> {
   const instance: any = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}`);
   const bridgeId = String(instance?.bridge_id || instance?.instance?.bridge_id || '');
   const params: Record<string, string> = { agent_instance_id: instanceId, decision, message };
   if (scope) params.scope = scope;
+  if (boundary?.resource) {
+    params.resource = boundary.resource;
+    const key = getActiveVaultKey();
+    const target = boundary.targetSealed && key ? await decryptVaultText(boundary.targetSealed, key).catch(() => '') : '';
+    if (!target || target.includes('vault:v2:')) {
+      if (decision === 'allow') throw new Error('Unlock the vault to approve: the target must be shown before it can be allowed.');
+    } else {
+      params.target = target;
+    }
+  }
   return sealBridgeOp(bridgeId, 'permission_decision', blockerId, params);
 }
 
@@ -42,9 +60,9 @@ export const extensionApi = heimdallApi.injectEndpoints({
     }),
     resolveAgentBlocker: build.mutation<
       { resolved: boolean; delivered: boolean },
-      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string; keepalive?: boolean; scope?: BlockerScope }
+      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string; keepalive?: boolean; scope?: BlockerScope; boundary?: BoundarySealInput }
     >({
-      queryFn: async ({ instanceId, blockerId, decision, message, keepalive, scope }) => {
+      queryFn: async ({ instanceId, blockerId, decision, message, keepalive, scope, boundary }) => {
         try {
           const body: Record<string, string> = message ? { decision, message } : { decision };
           if (scope) body.scope = scope;
@@ -53,7 +71,7 @@ export const extensionApi = heimdallApi.injectEndpoints({
           // keepalive deny on page exit goes out at once.
           if (decision === 'allow' || !keepalive) {
             try {
-              body.sealed_op = await sealPermissionDecision(instanceId, blockerId, decision, message ?? '', scope);
+              body.sealed_op = await sealPermissionDecision(instanceId, blockerId, decision, message ?? '', scope, boundary);
             } catch (error) {
               if (decision === 'allow') throw error;
             }

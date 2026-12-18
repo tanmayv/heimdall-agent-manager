@@ -843,6 +843,8 @@ Access_Saved :: struct {
 access_seams :: proc() -> (saved: Access_Saved) {
 	saved = {sandbox_access_tagger, sandbox_access_lookup, sandbox_access_minter, sandbox_access_rememberer}
 	access_state = {remembers = make([dynamic]string, context.temp_allocator)}
+	// Revocations a previous test applied must not leak into this one.
+	for r in ([]string{"host", "service", "browser", ""}) do sandbox_access_key_unrevoke(r, ACCESS_KEY)
 	sandbox_access_tagger = proc(resource, target, project_id: string) -> (string, string, bool) {
 		if access_state.locked do return "", "", false
 		return ACCESS_KEY, "vault:v2:sealed-target", true
@@ -959,7 +961,7 @@ test_sandbox_boundary_access_egress_host :: proc(t: ^testing.T) {
 	found := false
 	for id in bridge_blockers_lease_free_ids() do if id == "inst_m15_access" do found = true
 	testing.expect(t, found, "the question goes out with no viewer (lease_free)")
-	testing.expect(t, bridge_ext_permission_decide("inst_m15_access", rid2, "allow", ""), "user allows")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_access", rid2, "allow", "", Bridge_Permission_Seal{sealed = true, target = "asked.example.com", resource = "host"}), "user allows")
 	sync.sema_wait(&j.done)
 	testing.expectf(t, strings.has_prefix(j.head, "HTTP/1.1 200") && strings.has_prefix(j.rest, "srv:"), "approved CONNECT proceeds: %q %q", j.head, j.rest)
 
@@ -1150,8 +1152,7 @@ test_sandbox_boundary_access_remembered_grants_verified :: proc(t: ^testing.T) {
 	ask^ = {ch = ch, resource = "host"}
 	thread.run_with_poly_data(ask, proc(a: ^Ask) { a.ok, _ = bridge_sandbox_access_check(a.ch, a.resource, "y.example.com"); sync.sema_post(&a.done) })
 	rid, _, _ := access_wait_pending("inst_m15_grant")
-	bridge_permission_note_scope(rid, "project")
-	testing.expect(t, bridge_ext_permission_decide("inst_m15_grant", rid, "allow", ""), "allow")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_grant", rid, "allow", "", Bridge_Permission_Seal{sealed = true, scope = "project", target = "y.example.com", resource = "host"}), "allow")
 	sync.sema_wait(&ask.done)
 	want_mac, _ := access_mac("proj_t", "", "host", ACCESS_KEY, "allow", "project")
 	testing.expectf(t, ask.ok && len(access_state.remembers) == 1 && access_state.remembers[0] == fmt.tprintf("host|project|allow|%s", want_mac), "remembered with the sealed scope and a bridge MAC: %v", access_state.remembers[:])
@@ -1160,8 +1161,7 @@ test_sandbox_boundary_access_remembered_grants_verified :: proc(t: ^testing.T) {
 	ask2^ = {ch = ch, resource = "browser"}
 	thread.run_with_poly_data(ask2, proc(a: ^Ask) { a.ok, _ = bridge_sandbox_access_check(a.ch, a.resource, "shared-browser"); sync.sema_post(&a.done) })
 	rid2, _, _ := access_wait_pending("inst_m15_grant")
-	bridge_permission_note_scope(rid2, "project")
-	_ = bridge_ext_permission_decide("inst_m15_grant", rid2, "allow", "")
+	_ = bridge_ext_permission_decide("inst_m15_grant", rid2, "allow", "", Bridge_Permission_Seal{sealed = true, scope = "project", target = "shared-browser", resource = "browser"})
 	sync.sema_wait(&ask2.done)
 	testing.expectf(t, len(access_state.remembers) == 2 && strings.has_prefix(access_state.remembers[1], "browser|chain|allow|"), "browser kept per chain: %v", access_state.remembers[:])
 	// Once (no sealed scope): nothing is remembered.
@@ -1169,7 +1169,7 @@ test_sandbox_boundary_access_remembered_grants_verified :: proc(t: ^testing.T) {
 	ask3^ = {ch = ch, resource = "host"}
 	thread.run_with_poly_data(ask3, proc(a: ^Ask) { a.ok, _ = bridge_sandbox_access_check(a.ch, a.resource, "z.example.com"); sync.sema_post(&a.done) })
 	rid3, _, _ := access_wait_pending("inst_m15_grant")
-	_ = bridge_ext_permission_decide("inst_m15_grant", rid3, "allow", "")
+	_ = bridge_ext_permission_decide("inst_m15_grant", rid3, "allow", "", Bridge_Permission_Seal{sealed = true, target = "z.example.com", resource = "host"})
 	sync.sema_wait(&ask3.done)
 	testing.expect_value(t, len(access_state.remembers), 2)
 }
@@ -1234,8 +1234,13 @@ test_sandbox_boundary_access_revoke_nonblocking_and_once_scope :: proc(t: ^testi
 		return s, err == nil
 	}
 	sv := sandboxchan.mux_open(&tb.mux, "service:slowsvc")
-	time.sleep(100 * time.Millisecond) // approved; the dial is now blocked
-	testing.expect_value(t, bridge_sandbox_access_revoke("service", ACCESS_KEY), 1)
+	// Wait until it is approved and blocked in the dial (its grant registered).
+	revoked_n := 0
+	for spin := time.tick_now(); revoked_n == 0 && time.tick_since(spin) < 5 * time.Second; {
+		revoked_n = bridge_sandbox_access_revoke("service", ACCESS_KEY)
+		if revoked_n == 0 do time.sleep(10 * time.Millisecond)
+	}
+	testing.expect_value(t, revoked_n, 1)
 	sync.sema_post(&slow_dial)
 	_ = sandboxchan.stream_write(sv, transmute([]byte)string("ping"))
 	got_sv, ended_sv := test_read_until(sv, "ping")
@@ -1265,3 +1270,135 @@ test_sandbox_boundary_access_revoke_nonblocking_and_once_scope :: proc(t: ^testi
 
 @(private = "file")
 slow_dial: sync.Sema
+
+// Review round 2 (blocker + major): the scope is fixed by the call that decides
+// the request, and an allow must name the very resource and target the bridge
+// asked about; system refusals and stream opens are bounded per box.
+@(test)
+test_sandbox_boundary_access_seal_bound_to_decision_and_target :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	saved_seams := access_seams()
+	defer access_restore(saved_seams)
+	saved_timeout := sandbox_access_ask_timeout_ms
+	defer sandbox_access_ask_timeout_ms = saved_timeout
+	sandbox_access_ask_timeout_ms = 3000
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb := test_box_open("inst_m15_seal", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_seal", tb)
+	ch := sandbox_channel_test_lookup("inst_m15_seal")
+
+	Ask :: struct { ch: ^Sandbox_Channel, target: string, ok: bool, done: sync.Sema }
+	start_ask :: proc(ch: ^Sandbox_Channel, target: string) -> ^Ask {
+		a := new(Ask, context.temp_allocator)
+		a^ = {ch = ch, target = target}
+		thread.run_with_poly_data(a, proc(a: ^Ask) { a.ok, _ = bridge_sandbox_access_check(a.ch, "host", a.target); sync.sema_post(&a.done) })
+		return a
+	}
+
+	// (1) Sealed allow-once, then an unsealed deny claiming scope=project: the
+	// second frame changes nothing, so nothing is remembered.
+	a1 := start_ask(ch, "one.example.com")
+	r1, _, _ := access_wait_pending("inst_m15_seal")
+	testing.expect(t, bridge_ext_permission_decide("inst_m15_seal", r1, "allow", "", Bridge_Permission_Seal{sealed = true, target = "one.example.com", resource = "host"}), "sealed allow-once")
+	_ = bridge_ext_permission_decide("inst_m15_seal", r1, "deny", "", Bridge_Permission_Seal{scope = "project"})
+	sync.sema_wait(&a1.done)
+	testing.expectf(t, a1.ok && len(access_state.remembers) == 0, "allowed once, nothing remembered: %v", access_state.remembers[:])
+
+	// (2) An unsealed frame for another instance first (decides nothing), then a
+	// sealed allow without a scope: once, nothing remembered.
+	a2 := start_ask(ch, "two.example.com")
+	r2, _, _ := access_wait_pending("inst_m15_seal")
+	testing.expect(t, !bridge_ext_permission_decide("inst_m15_other", r2, "deny", "", Bridge_Permission_Seal{scope = "project"}), "a frame for another instance decides nothing")
+	_ = bridge_ext_permission_decide("inst_m15_seal", r2, "allow", "", Bridge_Permission_Seal{sealed = true, target = "two.example.com", resource = "host"})
+	sync.sema_wait(&a2.done)
+	testing.expectf(t, a2.ok && len(access_state.remembers) == 0, "still nothing remembered: %v", access_state.remembers[:])
+
+	// (3) A sealed allow naming another target (the card showed something else):
+	// refused at once and audited; never remembered.
+	a3 := start_ask(ch, "three.example.com")
+	r3, _, _ := access_wait_pending("inst_m15_seal")
+	_ = bridge_ext_permission_decide("inst_m15_seal", r3, "allow", "", Bridge_Permission_Seal{sealed = true, scope = "project", target = "github.com", resource = "host"})
+	sync.sema_wait(&a3.done)
+	testing.expect(t, !a3.ok && len(access_state.remembers) == 0, "a mismatched target is refused")
+	testing.expect(t, test_events_find("boundary_access|deny", "does not name this request"), "and audited")
+	// An unsealed allow is refused the same way.
+	a4 := start_ask(ch, "four.example.com")
+	r4, _, _ := access_wait_pending("inst_m15_seal")
+	_ = bridge_ext_permission_decide("inst_m15_seal", r4, "allow", "", Bridge_Permission_Seal{target = "four.example.com", resource = "host"})
+	sync.sema_wait(&a4.done)
+	testing.expect(t, !a4.ok, "an unsealed allow is refused")
+
+	// (4) A revoked key is not trusted even if the hub keeps serving the row.
+	access_state.remembered = "allow"
+	ok5, _ := bridge_sandbox_access_check(ch, "host", "five.example.com")
+	testing.expect(t, ok5, "remembered allow")
+	frame := fmt.tprintf(`{{"type":"sandbox_access_revoked","resource":"host","target_key":"%s"}}`, ACCESS_KEY)
+	_ = bridge_sandbox_access_handle_revoked(frame)
+	sandbox_access_ask_timeout_ms = 200
+	ok6, _ := bridge_sandbox_access_check(ch, "host", "five.example.com")
+	testing.expect(t, !ok6, "a revoked key's stale row is ignored (asked again, timed out)")
+	sandbox_access_key_unrevoke("host", ACCESS_KEY)
+}
+
+@(test)
+test_sandbox_boundary_access_flood_bounded :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	saved_seams := access_seams()
+	defer access_restore(saved_seams)
+	saved_port := sync.atomic_load(&browser_proxy_port_bound)
+	defer sync.atomic_store(&browser_proxy_port_bound, saved_port)
+	sync.atomic_store(&browser_proxy_port_bound, 0)
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb := test_box_open("inst_m15_flood", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_flood", tb)
+	ch := sandbox_channel_test_lookup("inst_m15_flood")
+	// 500 browser opens with no proxy, served directly (the stream thread's path).
+	for _ in 0..<500 {
+		st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_BROWSER)
+		if st == nil do break
+		sandboxchan.stream_release(st)
+	}
+	time.sleep(500 * time.Millisecond)
+	sync.lock(&test_events.mu)
+	n := 0
+	for e in test_events.list do if strings.has_prefix(e, "boundary_access|") do n += 1
+	sync.unlock(&test_events.mu)
+	testing.expectf(t, n <= SANDBOX_DENY_EVENTS_PER_MIN + 1, "refusal events bounded (%d)", n)
+	testing.expect_value(t, access_state.lookups, 0)
+	// With a proxy bound, opens past the per-box bound make no hub lookup.
+	access_state.remembered = "deny"
+	for i in 0..<400 {
+		_ = i
+		st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_BROWSER)
+		if st == nil { time.sleep(time.Millisecond); continue }
+		sandboxchan.stream_release(st)
+	}
+	_ = ch
+	sync.atomic_store(&browser_proxy_port_bound, 1)
+	for i in 0..<400 {
+		_ = i
+		st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_BROWSER)
+		if st == nil { time.sleep(time.Millisecond); continue }
+		sandboxchan.stream_release(st)
+	}
+	time.sleep(500 * time.Millisecond)
+	testing.expectf(t, access_state.lookups <= SANDBOX_EGRESS_CONNECTS_PER_MIN, "hub lookups bounded per box (%d)", access_state.lookups)
+}

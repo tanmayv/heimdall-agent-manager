@@ -567,7 +567,11 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     const key = hideKey(item);
     const { agent_instance_id: instanceId, blocker_id: blockerId } = item.action_refs;
     void send(label ?? (decision === 'allow' ? 'Allow' : 'Deny'), decision === 'allow' ? 'Allowed' : 'Denied',
-      () => resolve({ instanceId, blockerId, decision, keepalive: true, ...(scope ? { scope } : {}) }).unwrap(),
+      () => {
+        const boundary = boundaryAccessInput((item as any).details?.input);
+        return resolve({ instanceId, blockerId, decision, keepalive: true, ...(scope ? { scope } : {}),
+          ...(boundary.resource ? { boundary: { resource: boundary.resource, targetSealed: boundary.targetSealed } } : {}) }).unwrap();
+      },
     ).then((sent) => { if (sent) hiddenCards.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS); });
   };
   const decideMemory = (row: AttentionItem, approve: boolean) => {

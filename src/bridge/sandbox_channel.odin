@@ -257,7 +257,9 @@ bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
 				bridge_sandbox_channel_event(t.ch, "capability_refused", "refused", fmt.tprintf("service %q is not declared in .ninjy/sandbox.json services", name))
 				return
 			}
-			bridge_sandbox_local_serve(t.ch, t.st, "service", name, host, port)
+			// The target (card, key) names the address too: a remembered allow does
+			// not follow the name if the policy later points it elsewhere.
+			bridge_sandbox_local_serve(t.ch, t.st, "service", fmt.tprintf("%s (%s:%d)", name, host, port), host, port)
 			return
 		}
 		sandboxchan.stream_reset(t.st)

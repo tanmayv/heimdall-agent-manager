@@ -47,11 +47,14 @@ export function SandboxAccessDecisionsList({ decisions, onRevoke, busy = '', err
                 <span data-debug-id="sandbox-access-scope">{d.scope === 'chain' ? 'This chain' : 'Whole project'}</span>
                 {' · '}
                 <time dateTime={d.createdAt}>{createdLabel(d.createdAt)}</time>
+                {d.revokedAt ? <>{' · '}<span data-debug-id="sandbox-access-revoked" className="text-muted">Revoked <time dateTime={d.revokedAt}>{createdLabel(d.revokedAt)}</time></span></> : null}
               </span>
             </div>
-            <Button variant="secondary" data-debug-id={`sandbox-access-revoke-${d.decisionId}`} disabled={busy === d.decisionId} onClick={() => onRevoke(d)}>
-              {busy === d.decisionId ? 'Revoking…' : 'Revoke'}
-            </Button>
+            {d.revokedAt ? null : (
+              <Button variant="secondary" data-debug-id={`sandbox-access-revoke-${d.decisionId}`} disabled={busy === d.decisionId} onClick={() => onRevoke(d)}>
+                {busy === d.decisionId ? 'Revoking…' : 'Revoke'}
+              </Button>
+            )}
           </li>
         ))}
       </ul>
@@ -60,9 +63,13 @@ export function SandboxAccessDecisionsList({ decisions, onRevoke, busy = '', err
   );
 }
 
-/** The project's live remembered answers, with Revoke. */
+/**
+ * The project's remembered answers, with Revoke. "Show revoked" makes this the
+ * audit view of revocations (§5.12): each one with when it was revoked.
+ */
 export function SandboxAccessDecisions({ projectId }: { projectId: string }) {
-  const query = useListSandboxAccessDecisionsQuery({ projectId }, { skip: !projectId });
+  const [showRevoked, setShowRevoked] = useState(false);
+  const query = useListSandboxAccessDecisionsQuery({ projectId, includeRevoked: showRevoked }, { skip: !projectId });
   const [revoke] = useRevokeSandboxAccessDecisionMutation();
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -75,5 +82,13 @@ export function SandboxAccessDecisions({ projectId }: { projectId: string }) {
     setBusy('');
     if (result?.error) setError(apiErrorText(result.error, 'Could not revoke the answer.'));
   };
-  return <SandboxAccessDecisionsList decisions={query.data ?? []} onRevoke={(d) => void onRevoke(d)} busy={busy} error={error} />;
+  return (
+    <div className="flex flex-col gap-2">
+      <label className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+        <input type="checkbox" data-debug-id="sandbox-access-show-revoked" checked={showRevoked} onChange={(e) => setShowRevoked(e.target.checked)} />
+        Show revoked
+      </label>
+      <SandboxAccessDecisionsList decisions={query.data ?? []} onRevoke={(d) => void onRevoke(d)} busy={busy} error={error} />
+    </div>
+  );
 }

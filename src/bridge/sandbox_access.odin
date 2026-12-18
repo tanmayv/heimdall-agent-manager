@@ -110,6 +110,8 @@ sandbox_access_remember_hub :: proc(instance_id, resource, target_key, target_se
 // project-wide, and the grant MAC recomputes. Denies need no proof (fail safe).
 sandbox_access_remembered_valid :: proc(ch: ^Sandbox_Channel, resource, key: string, rec: Sandbox_Access_Remembered) -> bool {
 	if rec.decision != "allow" do return true
+	// A revocation this bridge has seen wins over a hub that still serves the row.
+	if sandbox_access_key_revoked(resource, key) do return false
 	if rec.project_id == "" || rec.project_id != ch.project_id do return false
 	switch rec.scope {
 	case "chain":   if rec.chain_id == "" || rec.chain_id != ch.chain_id do return false
@@ -129,23 +131,23 @@ sandbox_access_remembered_valid :: proc(ch: ^Sandbox_Channel, resource, key: str
 // is the target's tag (register the stream under it so a revoke can reset it).
 bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: string) -> (allowed: bool, key: string) {
 	if ch.boundary == nil {
-		sandbox_access_event(ch, "deny", resource, target, "no sandbox boundary for this channel")
+		sandbox_access_event(ch, "deny", resource, target, "no sandbox boundary for this channel", gated = true)
 		return false, ""
 	}
 	key_text, sealed, tagged := sandbox_access_tagger(resource, target, ch.project_id)
 	if !tagged {
-		sandbox_access_event(ch, "deny", resource, target, "the vault is locked, so the user cannot be asked")
+		sandbox_access_event(ch, "deny", resource, target, "the vault is locked, so the user cannot be asked", gated = true)
 		return false, ""
 	}
 	if rec, looked := sandbox_access_lookup(ch.instance_id, resource, key_text); looked && rec.decision != "" {
 		if sandbox_access_remembered_valid(ch, resource, key_text, rec) {
-			sandbox_access_event(ch, rec.decision, resource, target, fmt.tprintf("remembered decision (%s)", rec.scope))
+			sandbox_access_event(ch, rec.decision, resource, target, fmt.tprintf("remembered decision (%s)", rec.scope), gated = rec.decision != "allow")
 			return rec.decision == "allow", strings.clone(key_text, context.temp_allocator)
 		}
-		sandbox_access_event(ch, "asked", resource, target, "a remembered allow failed verification and was ignored")
+		sandbox_access_event(ch, "asked", resource, target, "a remembered allow failed verification and was ignored", gated = true)
 	}
 	if !sandbox_access_ask_admit(ch) {
-		sandbox_access_event(ch, "deny", resource, target, "too many access requests from this sandbox; not asked")
+		sandbox_access_event(ch, "deny", resource, target, "too many access requests from this sandbox; not asked", gated = true)
 		return false, ""
 	}
 	defer sandbox_access_ask_done(ch)
@@ -158,25 +160,28 @@ bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: stri
 		tool = strings.clone(resource), kind = strings.clone(SANDBOX_ACCESS_BLOCKER_KIND),
 		summary = strings.clone(sandbox_access_summary(resource)), input = strings.clone(string(input)),
 		created_unix_ms = now, deadline_unix_ms = now + i64(sandbox_access_ask_timeout_ms),
-		explicit_decision_only = true,
+		explicit_decision_only = true, boundary_target = strings.clone(target),
 	})
 	if !registered {
-		sandbox_access_event(ch, "deny", resource, target, "the request could not be raised")
+		sandbox_access_event(ch, "deny", resource, target, "the request could not be raised", gated = true)
 		return false, ""
 	}
 	sandbox_access_event(ch, "asked", resource, target, "")
-	decision, _, timed_out := bridge_permission_wait_ex(ch.instance_id, request_id, sandbox_access_ask_timeout_ms, "deny", sandbox_access_channel_gone)
-	scope := bridge_permission_take_scope(request_id)
+	scope := ""
+	decision, reason, timed_out := bridge_permission_wait_ex(ch.instance_id, request_id, sandbox_access_ask_timeout_ms, "deny", sandbox_access_channel_gone, scope_out = &scope)
 	switch {
 	case timed_out:
 		sandbox_access_event(ch, "timeout", resource, target, "no answer; refused")
 		return false, ""
 	case decision == "allow":
 		sandbox_access_event(ch, "allow", resource, target, fmt.tprintf("user approved (%s)", scope if scope != "" else "once"))
+	case decision == "deny" && reason == SANDBOX_SEALED_TARGET_MISMATCH:
+		sandbox_access_event(ch, "deny", resource, target, reason)
+		return false, ""
 	case decision == "deny":
 		sandbox_access_event(ch, "deny", resource, target, fmt.tprintf("user refused (%s)", scope if scope != "" else "once"))
 	case:
-		sandbox_access_event(ch, "deny", resource, target, "cancelled: the sandbox stopped before an answer")
+		sandbox_access_event(ch, "deny", resource, target, "cancelled: the sandbox stopped before an answer", gated = true)
 		return false, ""
 	}
 	sandbox_access_remember(ch, resource, target, key_text, sealed, decision, scope)
@@ -198,6 +203,7 @@ sandbox_access_remember :: proc(ch: ^Sandbox_Channel, resource, target, key, sea
 		sandbox_access_event(ch, decision, resource, target, "not remembered: the vault is locked")
 		return
 	}
+	sandbox_access_key_unrevoke(resource, key) // the user decided again
 	if !sandbox_access_rememberer(ch.instance_id, resource, key, sealed, scope, decision, mac) {
 		sandbox_access_event(ch, decision, resource, target, "not remembered: the hub did not store it")
 	}
@@ -246,10 +252,16 @@ sandbox_access_ask_done :: proc(ch: ^Sandbox_Channel) {
 	b.asks_pending = max(b.asks_pending - 1, 0)
 }
 
-// Every decision is audited; asks are already bounded per box, so these skip the
-// refusal rate gate.
-sandbox_access_event :: proc(ch: ^Sandbox_Channel, decision, resource, target, note: string) {
+// Every decision is audited. The user's own answers (allow, asked, timeout, a
+// user deny, revoked) are bounded by the ask limits and always recorded; every
+// other refusal (gated) goes through the per-box refusal gate (60/min + one
+// summary), so a box looping on a refused path cannot flood the audit.
+sandbox_access_event :: proc(ch: ^Sandbox_Channel, decision, resource, target, note: string, gated := false) {
 	detail, _ := json.marshal(struct{type, resource, target, note: string}{"boundary_access", resource, target, note}, allocator = context.temp_allocator)
+	if gated {
+		bridge_sandbox_channel_event(ch, "boundary_access", decision, string(detail))
+		return
+	}
 	bridge_sandbox_event_emit("boundary_access", ch.instance_id, ch.chain_id, ch.project_id, decision, string(detail))
 }
 
@@ -337,8 +349,49 @@ bridge_sandbox_access_handle_revoked :: proc(text: string) -> bool {
 	key := bridge_local_extract_json_string(text, "target_key", "", context.temp_allocator)
 	resource := bridge_local_extract_json_string(text, "resource", "", context.temp_allocator)
 	if len(key) != 64 || !vault.is_lower_hex(key) do return false
+	sandbox_access_key_mark_revoked(resource, key)
 	_ = bridge_sandbox_access_revoke(resource, key)
 	return true
+}
+
+// Revoked keys this bridge has seen (sandbox_access_revoked frames): a remembered
+// allow for one is not trusted even if a hub keeps serving the row, until the
+// user decides that target again here. Bridge memory only; bounded.
+@(private = "file")
+sandbox_revoked_mutex: sync.Mutex
+@(private = "file")
+sandbox_revoked_keys: map[string]bool
+SANDBOX_REVOKED_KEYS_MAX :: 4096
+
+@(private = "file")
+sandbox_revoked_id :: proc(resource, key: string) -> string {
+	return strings.concatenate({resource, ":", key}, context.temp_allocator)
+}
+
+sandbox_access_key_mark_revoked :: proc(resource, key: string) {
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&sandbox_revoked_mutex)
+	defer sync.mutex_unlock(&sandbox_revoked_mutex)
+	if sandbox_revoked_keys == nil do sandbox_revoked_keys = make(map[string]bool, heap)
+	id := sandbox_revoked_id(resource, key)
+	if id in sandbox_revoked_keys || len(sandbox_revoked_keys) >= SANDBOX_REVOKED_KEYS_MAX do return
+	sandbox_revoked_keys[strings.clone(id, heap)] = true
+}
+
+sandbox_access_key_revoked :: proc(resource, key: string) -> bool {
+	sync.mutex_lock(&sandbox_revoked_mutex)
+	defer sync.mutex_unlock(&sandbox_revoked_mutex)
+	return sandbox_revoked_id(resource, key) in sandbox_revoked_keys || sandbox_revoked_id("", key) in sandbox_revoked_keys
+}
+
+sandbox_access_key_unrevoke :: proc(resource, key: string) {
+	sync.mutex_lock(&sandbox_revoked_mutex)
+	defer sync.mutex_unlock(&sandbox_revoked_mutex)
+	for id in ([]string{sandbox_revoked_id(resource, key), sandbox_revoked_id("", key)}) {
+		if id not_in sandbox_revoked_keys do continue
+		k, _ := delete_key(&sandbox_revoked_keys, id)
+		delete(k, runtime.heap_allocator())
+	}
 }
 
 // ---- browser and host services --------------------------------------------------
@@ -357,9 +410,15 @@ sandbox_access_dial_default :: proc(host: string, port: int) -> (net.TCP_Socket,
 // address. Nothing is dialled before approval; the grant is registered before
 // the dial, so a revocation at any point resets it.
 bridge_sandbox_local_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel_Stream, resource, target, host: string, port: int) {
+	// Opens are bounded per box like CONNECTs, before any vault or hub work.
+	if ch.boundary == nil || !bridge_sandbox_egress_admit(ch.boundary, bridge_sandbox_now_ms()) {
+		sandboxchan.stream_reset(st)
+		sandbox_access_event(ch, "deny", resource, target, "stream open rate limit for this sandbox reached", gated = true)
+		return
+	}
 	if port <= 0 {
 		sandboxchan.stream_reset(st)
-		sandbox_access_event(ch, "deny", resource, target, "not available on this bridge")
+		sandbox_access_event(ch, "deny", resource, target, "not available on this bridge", gated = true)
 		return
 	}
 	approved, key := bridge_sandbox_access_check(ch, resource, target)
@@ -372,7 +431,7 @@ bridge_sandbox_local_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 	upstream, dialled := sandbox_access_local_dialer(host, port)
 	if !dialled {
 		sandboxchan.stream_reset(st)
-		sandbox_access_event(ch, "deny", resource, target, "approved, but the local address did not answer")
+		sandbox_access_event(ch, "deny", resource, target, "approved, but the local address did not answer", gated = true)
 		return
 	}
 	if bridge_sandbox_access_grant_revoked(st) {

@@ -216,6 +216,7 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 	request_id := bridge_local_extract_json_string(text, "request_id", "", context.temp_allocator)
 	if request_id == "" do return false
 	instance_id, decision, message: string
+	seal: Bridge_Permission_Seal
 	if params, _, why := bridge_sealed_op_from_frame(text, "permission_decision", request_id); params != nil {
 		if !bridge_sealed_has(params, "agent_instance_id", "decision") {
 			fmt.eprintfln("bridge permission_decision refused: %s", SEALED_MALFORMED)
@@ -224,8 +225,12 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 		instance_id, _ = sealed_text(params, "agent_instance_id")
 		decision, _ = sealed_text(params, "decision")
 		message, _ = sealed_text(params, "message")
-		// boundary_access (spec §5.12): only the device-SEALED scope counts.
-		if scope, has := sealed_text(params, "scope"); has do bridge_permission_note_scope(request_id, scope)
+		// boundary_access (spec §5.12): the device-sealed scope, resource and the
+		// target the user saw; checked against the request when it is decided.
+		seal.sealed = true
+		seal.scope, _ = sealed_text(params, "scope")
+		seal.target, _ = sealed_text(params, "target")
+		seal.resource, _ = sealed_text(params, "resource")
 	} else {
 		decision = bridge_local_extract_json_string(text, "decision", "", context.temp_allocator)
 		if strings.to_lower(strings.trim_space(decision), context.temp_allocator) != "deny" {
@@ -235,51 +240,15 @@ bridge_ext_permission_handle_decision_frame :: proc(text: string) -> bool {
 		instance_id = bridge_local_extract_json_string(text, "agent_instance_id", "", context.temp_allocator)
 		message = bridge_local_extract_json_string(text, "message", "", context.temp_allocator)
 		// An unsealed deny may still be remembered: deny is the safe direction.
-		if scope := bridge_local_extract_json_string(text, "scope", "", context.temp_allocator); scope != "" do bridge_permission_note_scope(request_id, scope)
+		seal.scope = bridge_local_extract_json_string(text, "scope", "", context.temp_allocator)
 	}
-	return bridge_ext_permission_decide(instance_id, request_id, decision, message)
+	return bridge_ext_permission_decide(instance_id, request_id, decision, message, seal)
 }
 
 // bridge_ext_permission_decide resolves a waiter with an authenticated decision.
-bridge_ext_permission_decide :: proc(instance_id, request_id, decision, message: string) -> bool {
+bridge_ext_permission_decide :: proc(instance_id, request_id, decision, message: string, seal := Bridge_Permission_Seal{}) -> bool {
 	d := strings.to_lower(strings.trim_space(decision), context.temp_allocator)
 	if instance_id == "" || request_id == "" do return false
 	if d != "allow" && d != "deny" do return false
-	return bridge_permission_resolve(instance_id, request_id, d, message)
-}
-
-// ---- decision scope (boundary_access, spec §5.12) --------------------------------
-
-@(private = "file")
-bridge_permission_scope_mutex: sync.Mutex
-@(private = "file")
-bridge_permission_scopes: map[string]string
-
-// bridge_permission_note_scope records the scope that came with a decision, for
-// the waiter to take after it wakes (permission prompts ignore it).
-bridge_permission_note_scope :: proc(request_id, scope: string) {
-	heap := runtime.heap_allocator()
-	sync.mutex_lock(&bridge_permission_scope_mutex)
-	defer sync.mutex_unlock(&bridge_permission_scope_mutex)
-	if bridge_permission_scopes == nil do bridge_permission_scopes = make(map[string]string, heap)
-	if len(bridge_permission_scopes) >= 1024 do return // bounded: unclaimed scopes never pile up
-	if old, has := bridge_permission_scopes[request_id]; has {
-		delete(old, heap)
-		bridge_permission_scopes[request_id] = strings.clone(scope, heap)
-		return
-	}
-	bridge_permission_scopes[strings.clone(request_id, heap)] = strings.clone(scope, heap)
-}
-
-// bridge_permission_take_scope returns and forgets the scope noted for request_id.
-bridge_permission_take_scope :: proc(request_id: string) -> string {
-	heap := runtime.heap_allocator()
-	sync.mutex_lock(&bridge_permission_scope_mutex)
-	defer sync.mutex_unlock(&bridge_permission_scope_mutex)
-	if request_id not_in bridge_permission_scopes do return ""
-	key, value := delete_key(&bridge_permission_scopes, request_id)
-	out := strings.clone(value, context.temp_allocator)
-	delete(key, heap)
-	delete(value, heap)
-	return out
+	return bridge_permission_resolve_checked(instance_id, request_id, d, message, seal)
 }

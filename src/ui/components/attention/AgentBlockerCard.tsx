@@ -29,7 +29,9 @@ export function useResolveBlocker(hiddenCards: HiddenCards = appHiddenCards) {
   return useCallback(async (item: AttentionBlockerItem, decision: BlockerDecision, scope?: BlockerScope): Promise<string> => {
     const key = hideKey(item);
     hiddenCards.settle(key);
-    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true, ...(scope ? { scope } : {}) });
+    const boundary = boundaryAccessInput(item.details?.input);
+    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true, ...(scope ? { scope } : {}),
+      ...(boundary.resource ? { boundary: { resource: boundary.resource, targetSealed: boundary.targetSealed } } : {}) });
     if (result?.error) {
       hiddenCards.unsettle(key);
       return apiErrorText(result.error, 'Could not send the decision.');

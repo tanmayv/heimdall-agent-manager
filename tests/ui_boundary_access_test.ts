@@ -167,7 +167,10 @@ test('the card shows the decrypted target and four answers; each sends its scope
       assert.equal(opened.kind, 'permission_decision');
       assert.equal(opened.session_id, 'bac_1');
       assert.equal(opened.bridge_id, 'brg_1');
-      assert.deepEqual(opened.params, { agent_instance_id: 'inst_1', decision, message: '', scope });
+      // The seal names exactly what the card showed: the bridge refuses an allow
+      // whose sealed resource/target differ from the request it raised.
+      const named = { resource: 'host', target: 'api.example.com:443' };
+      assert.deepEqual(opened.params, { agent_instance_id: 'inst_1', decision, message: '', scope, ...named });
     }
     assert.deepEqual(done, ['Allowed', 'Allowed', 'Allowed', 'Denied']);
   });
