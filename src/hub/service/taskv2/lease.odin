@@ -92,7 +92,7 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 	inst := req.instance
 	// REQ-SBX-1 / spec §2: a host-mode instance never holds work or review in a
 	// sandbox chain.
-	if se := sandbox_lease_refusal(svc, req.chain, inst); se.code != .None do return {}, false, se
+	if se := sandbox_lease_refusal(svc, req.chain, inst, req.delivery); se.code != .None do return {}, false, se
 	if req.kind == domain.LEASE_KIND_WORK {
 		if ae := attention_assignment_holder_guard(svc, task, inst.agent_instance_id); ae.code != .None do return {}, false, ae
 	}
@@ -225,6 +225,8 @@ grant_attempt_in_uow :: proc(svc: ^Service, u: ^Uow, req: Grant_Request, stoppin
 		// Match observed this generation before entering the nested grant UoW.
 		// A discarded or unavailable observation cannot open a new generation.
 		policy := agent.Start_If_Live.Keep
+		// Spec §2: never keep a live host-launched generation in a sandbox chain.
+		if instance_needs_sandbox_relaunch(svc, req.chain, inst) do policy = .Relaunch
 		if current.run_count != inst.run_count || current.launch_epoch != inst.launch_epoch {
 			domain.agent_instance_destroy(&current)
 			return {}, false, domain.domain_error(.Conflict, "instance changed before process verification")

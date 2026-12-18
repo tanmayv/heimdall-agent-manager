@@ -1,30 +1,41 @@
 package taskv2
 
 import contracts "odin_test:contracts"
+import agent "odin_test:hub/service/agent"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import jsonx "odin_test:lib/jsonx"
 
-// chain_execution_mode resolves a chain's execution mode (REQ-SBX-1): its own
-// explicit mode, else its project's. project_id is the chain's project as the
-// caller knows it (the coordinator's or the instance's).
+// chain_execution_mode resolves a chain's execution mode through the single
+// shared resolver (agent.resolve_chain_execution_mode); project_id is one more
+// project to consider (fail closed), never the only source.
 chain_execution_mode :: proc(svc: ^Service, chain: domain.Task_Chain, project_id: domain.Project_ID) -> string {
-	project_mode := domain.EXECUTION_MODE_HOST
-	if domain.execution_mode_valid(chain.execution_mode) do return chain.execution_mode
-	if svc != nil && svc.agent_service != nil && svc.agent_service.projects != nil && project_id != "" {
-		if p, ok, _ := iface.project_get(svc.agent_service.projects, project_id); ok do project_mode = p.execution_mode
+	if svc == nil || svc.agent_service == nil {
+		if domain.execution_mode_valid(chain.execution_mode) do return chain.execution_mode
+		return domain.EXECUTION_MODE_HOST
 	}
-	return domain.resolve_execution_mode(chain.execution_mode, project_mode)
+	return agent.resolve_chain_execution_mode(svc.agent_service, chain, project_id)
 }
 
-// sandbox_lease_refusal: in a sandbox chain only sandboxed instances hold work or
-// review leases; the coordinator or soloist instance stays on the host to
-// coordinate only (spec §2). Returns a non-empty error for a host-mode holder.
-sandbox_lease_refusal :: proc(svc: ^Service, chain: domain.Task_Chain, inst: domain.Agent_Instance) -> domain.Domain_Error {
+// instance_needs_sandbox_relaunch: in a sandbox chain, a live generation that
+// was not launched sandboxed must be relaunched, never kept (spec §2).
+instance_needs_sandbox_relaunch :: proc(svc: ^Service, chain: domain.Task_Chain, inst: domain.Agent_Instance) -> bool {
+	if chain_execution_mode(svc, chain, inst.project_id) != domain.EXECUTION_MODE_SANDBOX do return false
+	return iface.agent_instance_launch_mode(svc.agents, inst.agent_instance_id) != domain.EXECUTION_MODE_SANDBOX
+}
+
+// sandbox_lease_refusal: in a sandbox chain only sandboxed processes hold work or
+// review leases (spec §2). The coordinator (or soloist) instance only coordinates
+// and is always refused. Any other instance is refused for an inline grant (its
+// live process asked) unless its current generation was launched sandboxed; a
+// wake grant relaunches it in the sandbox instead (see grant_attempt_in_uow).
+sandbox_lease_refusal :: proc(svc: ^Service, chain: domain.Task_Chain, inst: domain.Agent_Instance, delivery: string) -> domain.Domain_Error {
 	mode := chain_execution_mode(svc, chain, inst.project_id)
-	if domain.instance_execution_mode(mode, chain.coordinator_agent_instance_id, inst.agent_instance_id) == domain.EXECUTION_MODE_SANDBOX do return {}
 	if mode != domain.EXECUTION_MODE_SANDBOX do return {}
-	return domain.domain_error(.Conflict, "this chain runs work in a sandbox; the coordinator instance only coordinates", `{"code":"sandbox_required"}`)
+	refused := domain.domain_error(.Conflict, "this chain runs work in a sandbox; this instance is not running sandboxed", `{"code":"sandbox_required"}`)
+	if inst.agent_instance_id != "" && inst.agent_instance_id == chain.coordinator_agent_instance_id do return refused
+	if delivery != domain.LEASE_DELIVERY_WAKE && iface.agent_instance_launch_mode(svc.agents, inst.agent_instance_id) != domain.EXECUTION_MODE_SANDBOX do return refused
+	return {}
 }
 
 ctx_sandboxed :: proc(svc: ^Service, ctx: ^Match_Context) -> bool {

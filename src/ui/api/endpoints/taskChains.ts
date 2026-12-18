@@ -91,6 +91,17 @@ export function readChainCaps(chain: any): ChainCaps {
   };
 }
 
+/**
+ * Execution mode (docs/specs/sandboxed-agents.md REQ-SBX-1). '' inherits the
+ * project's mode. Only the user's own session may change it (hub: user_only).
+ */
+export type ChainExecutionMode = '' | 'host' | 'sandbox';
+
+export function readChainExecutionMode(chain: any): ChainExecutionMode {
+  const m = String(chain?.execution_mode ?? '');
+  return m === 'host' || m === 'sandbox' ? m : '';
+}
+
 /** Returns a message for invalid caps, or '' when the hub would accept them. */
 export function chainCapsError({ maxParallel, reviewReserve }: ChainCaps): string {
   if (!Number.isInteger(maxParallel) || !Number.isInteger(reviewReserve)) return 'Use whole numbers.';

@@ -71,6 +71,8 @@ Agent_Repository :: struct {
 	update_token_usage: Agent_Update_Token_Usage_Proc,
 	add_token_totals: Agent_Add_Token_Totals_Proc,
 	runtime_busy:Agent_Runtime_Busy_Proc,
+	set_launch_mode: Agent_Set_Launch_Mode_Proc,
+	get_launch_mode: Agent_Get_Launch_Mode_Proc,
 	ctx: rawptr,
 	reconfiguration_begin: Instance_Reconfiguration_Begin_Proc,
 	reconfiguration_get: Instance_Reconfiguration_Get_Proc,

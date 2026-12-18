@@ -24,6 +24,8 @@ export type Project = {
   created_at?: string;
   updated_at?: string;
   bridge_paths?: ProjectBridgePath[];
+  /** REQ-SBX-1: user-set; 'host' when absent. */
+  execution_mode?: 'host' | 'sandbox';
 };
 
 function projectTagId(project: any, fallback = '') {

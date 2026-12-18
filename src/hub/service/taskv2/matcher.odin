@@ -626,6 +626,7 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 				if problem := instance_runtime_failure(svc, inst); problem.reason != "" do return {placement = placement, why = problem}
 			}
 			if kind == domain.LEASE_KIND_WORK && placement.directory_id != "" && directory_has_work_lease_ctx(ctx, placement.directory_id) do return {placement = placement}
+			if why := sandbox_placement_failure(svc, ctx, placement); why.reason != "" do return {placement = placement, why = why}
 			return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
 		}
 	}
@@ -636,7 +637,10 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// Recheck this task just after the earliest actual retry deadline.
 	if scan.retry_due_ms > 0 do timers_arm(svc, .Rematch, string(task.task_id), scan.retry_due_ms + 1000, domain.task_state_string(task.state))
 	choose :: proc(svc: ^Service, ctx: ^Match_Context, u: ^Uow, fleet: domain.Task_Chain_Fleet, inst: domain.Agent_Instance) -> Pick {
-		return {inst = inst, placement = placement_on_bridge(ctx, fleet, inst.bridge_id), found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
+		placement := placement_on_bridge(ctx, fleet, inst.bridge_id)
+		// A reused instance on a bridge that cannot sandbox blocks visibly too (REQ-SBX-2).
+		if why := sandbox_placement_failure(svc, ctx, placement); why.reason != "" do return {placement = placement, why = why}
+		return {inst = inst, placement = placement, found = true, counted = instance_slot_counted(svc, ctx, u, inst)}
 	}
 	// Capacity bounds every pick that starts a process: a stopped previous
 	// holder or warm instance is re-bootstrapped by the wake, so it may only be

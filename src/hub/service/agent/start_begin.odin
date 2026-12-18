@@ -177,9 +177,13 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if eligible, reason := placement.bridge_eligible(&ps, bridge, {owner=string(bridge.owner_user_id)}); !eligible do return {}, agent_placement_error(&ps, bridge, reason, "pinned bridge is offline")
 	// REQ-SBX-2: a sandbox-mode instance needs a bridge that can sandbox. Fail
 	// closed; never launch it on the host instead.
-	if instance_execution_mode(service, inst) == domain.EXECUTION_MODE_SANDBOX && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN) {
+	launch_mode := instance_execution_mode(service, inst)
+	if launch_mode == domain.EXECUTION_MODE_SANDBOX && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN) {
 		return {}, domain.domain_error(.Conflict, "this chain runs agents in a sandbox, and the bridge cannot sandbox", `{"code":"sandbox_unavailable"}`)
 	}
+	// Record the mode this new generation launches in, so the lease guard can
+	// tell a host process from a sandboxed one (spec §2).
+	if e := iface.agent_set_instance_launch_mode(service.agents, inst.owner_user_id, inst.agent_instance_id, launch_mode, inst.launch_epoch, platform.clock_now(service.clock)); e.code != .None do return {}, e
 	// Every launch resolves its Provider_Group_Ref (REQ-PG-5) on its bridge:
 	// valid, not cooling down, by the group's strategy. An inline group's one
 	// entry is the saved selection itself (kept as saved, alias included); a
