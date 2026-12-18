@@ -1,6 +1,7 @@
 #+build !windows
 package main
 
+import "core:c"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -22,13 +23,27 @@ import sandboxchan "odin_test:lib/sandboxchan"
 // connection fd 3, runs podman (the box inherits fd 3 via --preserve-fds 1) on the
 // same terminal and waits. The wall clock and a stop signal (SIGTERM/SIGHUP/SIGINT
 // from pty-host) stop the CONTAINER with `podman stop`, not just the podman
-// client. Once the client exits it records the container's exit code and OOM
-// flag, saves the box's output, and removes the container.
+// client. Once the client exits it finishes the box (ctl_sandbox_finish).
+//
+// `ham-ctl sandbox reap` is the bridge's half: on agent stop (before the PTY
+// close, which kills the wrapper 750 ms after SIGTERM) and for orphans at bridge
+// start it stops the container and finishes it. Finishing runs under a
+// per-container lock and only while the container exists, so whichever of the
+// wrapper and the reaper gets there first records the exit, OOM flag and output
+// and removes the box, exactly once.
 
 CTL_SANDBOX_STOP_GRACE_S :: 10 // podman stop --time: SIGTERM, then SIGKILL in the box
 CTL_SANDBOX_CLIENT_GRACE :: 20 * time.Second // after the stop, before the podman client is killed
 
 ctl_sandbox_stop_requested: bool // atomic; set by the signal handlers
+
+CTL_SANDBOX_LOCK_EX :: 2 // LOCK_EX (Linux and macOS)
+
+foreign import ctl_sandbox_libc "system:c"
+@(default_calling_convention = "c")
+foreign ctl_sandbox_libc {
+	@(link_name = "flock") ctl_sandbox_flock :: proc(fd: c.int, operation: c.int) -> c.int ---
+}
 
 ctl_sandbox_launch :: proc(args: []string) -> int {
 	instance := option_value(args, "--instance", "")
@@ -69,18 +84,78 @@ ctl_sandbox_launch :: proc(args: []string) -> int {
 	_ = posix.signal(.SIGHUP, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
 	_ = posix.signal(.SIGINT, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
 	podman := command[0]
-	started := time.now()
 	stopper := Ctl_Sandbox_Stopper{podman = podman, container = container}
 	run := ctl_sandbox_run(command, wall, close_after_fork = 3, stopper = stopper)
-	rec := Ctl_Sandbox_Record{instance = instance, container = container, started = started, client_exit = run.exit_code, timed_out = run.timed_out, stopped = run.stopped}
-	rec.box_exit, rec.oom_killed, rec.inspected = ctl_sandbox_inspect(podman, container)
+	rec, finished := ctl_sandbox_finish(podman, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = run.exit_code, timed_out = run.timed_out, stopped = run.stopped})
+	return rec.box_exit if finished && rec.inspected else run.exit_code
+}
+
+// `ham-ctl sandbox reap --instance ID --container NAME --log-dir DIR [--podman BIN]`:
+// stop the box and finish it (record, output, removal) unless the wrapper
+// already did. Idempotent; exit 0 when there is nothing left to reap.
+ctl_sandbox_reap :: proc(args: []string) -> int {
+	instance := option_value(args, "--instance", "")
+	container := option_value(args, "--container", "")
+	log_dir := option_value(args, "--log-dir", "")
+	podman := option_value(args, "--podman", "podman")
+	if instance == "" || container == "" {
+		fmt.eprintln("usage: ham-ctl sandbox reap --instance ID --container NAME [--log-dir DIR] [--podman BIN]")
+		return 2
+	}
+	if !ctl_sandbox_container_exists(podman, container) do return 0
+	// Tell whichever side finishes that this box was stopped on purpose.
 	if log_dir != "" {
-		rec.log_file = fmt.tprintf("%s/%s-%d.log", strings.trim_right(log_dir, "/"), instance, time.to_unix_nanoseconds(started) / 1_000_000)
+		f, err := os.open(ctl_sandbox_stop_marker(log_dir, container), {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
+		if err == nil do os.close(f)
+	}
+	_, _ = ctl_sandbox_exec({podman, "stop", "--time", fmt.tprintf("%d", CTL_SANDBOX_STOP_GRACE_S), "--", container})
+	_, _ = ctl_sandbox_finish(podman, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = -1, stopped = true, reaped = true})
+	return 0
+}
+
+ctl_sandbox_container_exists :: proc(podman, container: string) -> bool {
+	_, ok := ctl_sandbox_exec({podman, "container", "exists", "--", container})
+	return ok
+}
+
+ctl_sandbox_stop_marker :: proc(log_dir, container: string) -> string {
+	return fmt.tprintf("%s/%s.stopping", strings.trim_right(log_dir, "/"), container)
+}
+
+// ctl_sandbox_finish records the stopped box (exit code, OOM flag, start time),
+// saves its output, removes it and appends the JSONL record, under an exclusive
+// lock on <log-dir>/<container>.lock. finished = false when the container was
+// already gone (the other side finished it).
+ctl_sandbox_finish :: proc(podman, instance, container, log_dir: string, base: Ctl_Sandbox_Record) -> (rec: Ctl_Sandbox_Record, finished: bool) {
+	rec = base
+	rec.instance, rec.container = instance, container
+	lock_fd: posix.FD = -1
+	if log_dir != "" {
+		lock_path := fmt.tprintf("%s/%s.lock", strings.trim_right(log_dir, "/"), container)
+		lock_fd = posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
+		// flock(2): per open file description, so it serializes the wrapper and
+		// the reaper whether they are two processes or two threads.
+		if lock_fd >= 0 do for ctl_sandbox_flock(c.int(lock_fd), CTL_SANDBOX_LOCK_EX) < 0 && posix.errno() == .EINTR {}
+	}
+	defer if lock_fd >= 0 do posix.close(lock_fd) // releases the lock
+	if !ctl_sandbox_container_exists(podman, container) do return rec, false
+	if log_dir != "" {
+		marker := ctl_sandbox_stop_marker(log_dir, container)
+		if os.exists(marker) {
+			rec.stopped = true
+			_ = os.remove(marker)
+		}
+	}
+	started_ms: i64
+	rec.box_exit, rec.oom_killed, started_ms, rec.inspected = ctl_sandbox_inspect(podman, container)
+	rec.started = time.unix(0, started_ms * 1_000_000) if started_ms > 0 else time.now()
+	if log_dir != "" {
+		rec.log_file = fmt.tprintf("%s/%s-%d.log", strings.trim_right(log_dir, "/"), instance, time.to_unix_nanoseconds(rec.started) / 1_000_000)
 		if !ctl_sandbox_save_logs(podman, container, rec.log_file) do rec.log_file = ""
 	}
 	_, _ = ctl_sandbox_exec({podman, "rm", "--force", "--ignore", "--", container})
 	ctl_sandbox_record(log_dir, rec)
-	return rec.box_exit if rec.inspected else run.exit_code
+	return rec, true
 }
 
 ctl_sandbox_attach :: proc(sock: local_socket.Socket) -> bool {
@@ -184,21 +259,25 @@ ctl_sandbox_exec :: proc(argv: []string) -> (stdout: string, ok: bool) {
 	return string(out), state.exited && state.exit_code == 0
 }
 
-// ctl_sandbox_inspect reads the stopped container's exit code and OOM flag
-// (lost once the container is removed). pids-limit hits are not reported by
-// Podman; they show only as failed forks in the saved output.
-ctl_sandbox_inspect :: proc(podman, container: string) -> (exit_code: int, oom_killed: bool, ok: bool) {
-	out, ran := ctl_sandbox_exec({podman, "inspect", "--type", "container", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}}", "--", container})
-	if !ran do return 0, false, false
+// ctl_sandbox_inspect reads the stopped container's exit code, OOM flag and
+// start time (lost once the container is removed). pids-limit hits are not
+// reported by Podman; they show only as failed forks in the saved output.
+ctl_sandbox_inspect :: proc(podman, container: string) -> (exit_code: int, oom_killed: bool, started_ms: i64, ok: bool) {
+	out, ran := ctl_sandbox_exec({podman, "inspect", "--type", "container", "--format", "{{.State.ExitCode}} {{.State.OOMKilled}} {{.State.StartedAt.UnixMilli}}", "--", container})
+	if !ran do return 0, false, 0, false
 	return ctl_sandbox_parse_state(out)
 }
 
-ctl_sandbox_parse_state :: proc(out: string) -> (exit_code: int, oom_killed: bool, ok: bool) {
+ctl_sandbox_parse_state :: proc(out: string) -> (exit_code: int, oom_killed: bool, started_ms: i64, ok: bool) {
 	fields := strings.fields(strings.trim_space(out), context.temp_allocator)
-	if len(fields) != 2 do return 0, false, false
+	if len(fields) < 2 || len(fields) > 3 do return 0, false, 0, false
 	code, code_ok := strconv.parse_int(fields[0])
-	if !code_ok || (fields[1] != "true" && fields[1] != "false") do return 0, false, false
-	return code, fields[1] == "true", true
+	if !code_ok || (fields[1] != "true" && fields[1] != "false") do return 0, false, 0, false
+	if len(fields) == 3 {
+		ms, ms_ok := strconv.parse_i64(fields[2])
+		if ms_ok && ms > 0 do started_ms = ms
+	}
+	return code, fields[1] == "true", started_ms, true
 }
 
 // ctl_sandbox_save_logs copies the box's output (podman logs: stdout and stderr
@@ -221,7 +300,8 @@ Ctl_Sandbox_Record :: struct {
 	inspected:           bool,
 	oom_killed:          bool, // the memory limit killed the box
 	timed_out:           bool, // the wall clock ended it
-	stopped:             bool, // a stop signal (agent stop) ended it
+	stopped:             bool, // a stop signal or agent stop ended it
+	reaped:              bool, // finished by `sandbox reap` (the wrapper was gone or lost the race)
 	log_file:            string,
 }
 
@@ -230,9 +310,10 @@ ctl_sandbox_record :: proc(log_dir: string, r: Ctl_Sandbox_Record) {
 	if log_dir == "" do return
 	path := fmt.tprintf("%s/%s.jsonl", strings.trim_right(log_dir, "/"), r.instance)
 	box_exit := fmt.tprintf("%d", r.box_exit) if r.inspected else "null"
-	line := fmt.tprintf(`{"instance":"%s","container":"%s","started_ms":%d,"duration_ms":%d,"exit_code":%s,"client_exit_code":%d,"oom_killed":%v,"timed_out":%v,"stopped":%v,"log_file":"%s"}` + "\n",
+	client_exit := fmt.tprintf("%d", r.client_exit) if !r.reaped else "null"
+	line := fmt.tprintf(`{"instance":"%s","container":"%s","started_ms":%d,"duration_ms":%d,"exit_code":%s,"client_exit_code":%s,"oom_killed":%v,"timed_out":%v,"stopped":%v,"reaped":%v,"log_file":"%s"}` + "\n",
 		r.instance, r.container, time.to_unix_nanoseconds(r.started) / 1_000_000, time.duration_milliseconds(time.since(r.started)),
-		box_exit, r.client_exit, r.oom_killed, r.timed_out, r.stopped, r.log_file)
+		box_exit, client_exit, r.oom_killed, r.timed_out, r.stopped, r.reaped, r.log_file)
 	fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.WRONLY, .CREAT, .APPEND}, {.IRUSR, .IWUSR})
 	if fd < 0 do return
 	defer posix.close(fd)

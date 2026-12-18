@@ -3323,10 +3323,11 @@ Bridge_Stop_Ops :: struct {
 	roster: proc(socket: string) -> Pty_Host_Reply,
 	close: proc(socket, id: string) -> bool,
 	force: Bridge_Force_Reset_Ops,
+	sandbox_stop: proc(instance_id: string), // reaps a sandboxed instance's box before close
 }
 
 bridge_stop_ops_default :: proc() -> Bridge_Stop_Ops {
-	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS}
+	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS, sandbox_stop = bridge_sandbox_on_stop}
 }
 
 bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_idle := false) -> bool {
@@ -3341,13 +3342,15 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
 	bridge_runtime_stop(instance_id)
+	// A sandboxed instance's box is stopped, recorded and removed first, while its
+	// wrapper still runs (pty-host's close kills the wrapper 750 ms after SIGTERM).
+	if ops.sandbox_stop != nil do ops.sandbox_stop(instance_id)
 	// Force always recovers the instance: kill whatever can be found, then
 	// clear every local marker and end stopped (see agent_force_reset.odin).
 	if force {
 		result := bridge_agent_force_reset_process(instance_id, ops.force)
 		if result.warning != "" do fmt.println("bridge force stop: instance", instance_id, "cleared with warning:", result.warning)
 		bridge_agent_force_clear(instance_id, bot_idle)
-		bridge_sandbox_on_stop(instance_id)
 		return true
 	}
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
@@ -3363,8 +3366,6 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	for agent in reply.agents do if agent.instance_id == instance_id { registered = true; break }
 	pty_host_reply_delete(reply)
 	if registered && !ops.close(socket, instance_id) do return false
-	// The wrapper is gone: drop the sandbox launch and channel, remove a leftover box.
-	bridge_sandbox_on_stop(instance_id)
 	// Not on the daemon: a recorded process must be gone (reaped if needed). With
 	// no recorded identity (the launch failed before spawn, or an earlier build
 	// launched it), no live process carrying the instance id means nothing runs.

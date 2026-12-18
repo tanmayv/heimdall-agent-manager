@@ -56,6 +56,7 @@ exec "$@" 3<&-`
 
 Sandbox_Launch_Spec :: struct {
 	instance_id, chain_id, project_id, token_hash: string,
+	bridge_id:      string, // labels the container so only this bridge reaps it
 	image_ref:      string, // repo@sha256:<64 hex> (bridge_sandbox_image_check)
 	run_dir:        string, // host run dir, mounted read-only at /agent/run
 	shim_dir:       string, // host dir with the box ham-ctl shim, mounted over /agent/run/bin
@@ -66,6 +67,11 @@ Sandbox_Launch_Spec :: struct {
 	pids:           int,
 	wall_clock_s:   int,
 }
+
+// Container labels: the reaper finds this bridge's boxes by SANDBOX_LABEL_BRIDGE
+// (several bridges may share one Podman user).
+SANDBOX_LABEL_BRIDGE   :: "org.heimdall.sandbox.bridge"
+SANDBOX_LABEL_INSTANCE :: "org.heimdall.sandbox.instance"
 
 bridge_sandbox_container_name :: proc(instance_id: string, allocator := context.allocator) -> string {
 	return strings.concatenate({"heimdall-", instance_id}, allocator)
@@ -83,6 +89,8 @@ bridge_sandbox_podman_run_args :: proc(spec: Sandbox_Launch_Spec, allocator := c
 	add :: proc(a: ^[dynamic]string, args: ..string) { for x in args do append(a, x) }
 	add(&a, "run", "-it", "--init", "--replace")
 	add(&a, "--name", bridge_sandbox_container_name(spec.instance_id, allocator))
+	add(&a, "--label", strings.concatenate({SANDBOX_LABEL_BRIDGE, "=", spec.bridge_id}, allocator))
+	add(&a, "--label", strings.concatenate({SANDBOX_LABEL_INSTANCE, "=", spec.instance_id}, allocator))
 	add(&a, "--log-driver", "k8s-file", "--log-opt", "max-size=10mb")
 	add(&a, "--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges", "--read-only")
 	add(&a, fmt.aprintf("--userns=keep-id:uid=%d,gid=%d", SANDBOX_BOX_UID, SANDBOX_BOX_UID, allocator = allocator))
@@ -170,7 +178,7 @@ sandbox_launches: map[string]Sandbox_Launch_Entry
 @(private = "file")
 sandbox_launch_spec_clone :: proc(s: Sandbox_Launch_Spec, a: runtime.Allocator) -> Sandbox_Launch_Spec {
 	return Sandbox_Launch_Spec{
-		instance_id = strings.clone(s.instance_id, a), chain_id = strings.clone(s.chain_id, a),
+		instance_id = strings.clone(s.instance_id, a), chain_id = strings.clone(s.chain_id, a), bridge_id = strings.clone(s.bridge_id, a),
 		project_id = strings.clone(s.project_id, a), token_hash = strings.clone(s.token_hash, a),
 		image_ref = strings.clone(s.image_ref, a), run_dir = strings.clone(s.run_dir, a),
 		shim_dir = strings.clone(s.shim_dir, a), seed_path = strings.clone(s.seed_path, a), seed_content = strings.clone(s.seed_content, a),
@@ -181,7 +189,7 @@ sandbox_launch_spec_clone :: proc(s: Sandbox_Launch_Spec, a: runtime.Allocator) 
 @(private = "file")
 sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	heap := runtime.heap_allocator()
-	delete(s.instance_id, heap); delete(s.chain_id, heap); delete(s.project_id, heap); delete(s.token_hash, heap)
+	delete(s.instance_id, heap); delete(s.chain_id, heap); delete(s.project_id, heap); delete(s.token_hash, heap); delete(s.bridge_id, heap)
 	delete(s.image_ref, heap); delete(s.run_dir, heap); delete(s.shim_dir, heap); delete(s.seed_path, heap); delete(s.seed_content, heap)
 }
 
@@ -273,29 +281,113 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 	return .Attached
 }
 
-// ---- stop -------------------------------------------------------------------------
+// ---- stop and reap ----------------------------------------------------------------
+//
+// A box must be finished (exit code, OOM flag and output recorded, container
+// removed) whether or not its wrapper survives: pty-host kills the wrapper 750 ms
+// after SIGTERM, and a bridge restart loses the in-memory registry. So:
+//   - prepare writes a marker <state>/sandbox-launches/<instance>; stop knows the
+//     instance was sandboxed from the registry OR the marker, never from detection;
+//   - agent stop runs `ham-ctl sandbox reap` BEFORE the PTY close (the wrapper is
+//     still alive; whichever finishes first records it, under a lock);
+//   - at bridge start every box labelled with this bridge is reaped: its channel
+//     died with the old bridge process and attach is one-shot, so it can never
+//     reach the bridge again (uncommitted /work is lost; M1.4 adds checkpoints).
 
-// sandbox_container_remover removes a leftover box (fake in tests).
-sandbox_container_remover: proc(name: string) = sandbox_container_remove_default
+// sandbox_container_reaper finishes and removes an instance's box (fake in tests).
+sandbox_container_reaper: proc(instance_id: string) = sandbox_container_reap_default
 
-@(private = "file")
-sandbox_container_remove_default :: proc(name: string) {
-	owned := strings.clone(name, runtime.heap_allocator())
-	thread.run_with_poly_data(owned, proc(n: string) {
-		_, _ = vcs_run({"podman", "rm", "--force", "--time", "10", "--ignore", n})
-		delete(n, runtime.heap_allocator())
-	})
+bridge_sandbox_state_dir :: proc(name: string) -> string {
+	root := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
+	if root == "" do return ""
+	dir, _ := filepath.join({root, name}, context.temp_allocator)
+	return dir
 }
 
-// bridge_sandbox_on_stop runs when the bridge stops an instance (after the PTY
-// close ended the wrapper): the launch and channel are dropped, and a box that
-// outlived its wrapper (killed before it could stop and remove it) is removed.
+@(private = "file")
+sandbox_launch_marker :: proc(instance_id: string) -> string {
+	dir := bridge_sandbox_state_dir("sandbox-launches")
+	if dir == "" || instance_id == "" do return ""
+	p, _ := filepath.join({dir, instance_id}, context.temp_allocator)
+	return p
+}
+
+@(private = "file")
+sandbox_launch_marker_write :: proc(instance_id: string) {
+	p := sandbox_launch_marker(instance_id)
+	if p == "" do return
+	_ = os.make_directory_all(bridge_sandbox_state_dir("sandbox-launches"))
+	_ = os.write_entire_file(p, "")
+}
+
+@(private = "file")
+sandbox_container_reap_default :: proc(instance_id: string) {
+	ctl := bridge_bootstrap_ham_ctl_path()
+	defer delete(ctl)
+	log_dir := bridge_sandbox_state_dir("sandbox-logs")
+	if log_dir != "" do _ = os.make_directory_all(log_dir)
+	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", bridge_sandbox_container_name(instance_id, context.temp_allocator), "--log-dir", log_dir})
+	delete(out)
+}
+
+// bridge_sandbox_on_stop runs on agent stop BEFORE the PTY close: a sandboxed
+// instance (registry or persisted marker) is reaped while its wrapper still
+// lives; then the launch and channel are dropped. Host-mode stops do nothing.
 bridge_sandbox_on_stop :: proc(instance_id: string) {
+	marker := sandbox_launch_marker(instance_id)
+	sandboxed := bridge_sandbox_launch_active(instance_id) || (marker != "" && os.exists(marker))
 	bridge_sandbox_forget_launch(instance_id)
 	bridge_sandbox_channel_close(instance_id)
-	if sync.atomic_load(&bridge_sandbox_launcher_available) && sandbox_container_remover != nil {
-		sandbox_container_remover(bridge_sandbox_container_name(instance_id, context.temp_allocator))
+	if !sandboxed do return
+	if sandbox_container_reaper != nil do sandbox_container_reaper(instance_id)
+	if marker != "" do _ = os.remove(marker)
+}
+
+// sandbox_orphan_lister lists this bridge's boxes (fake in tests).
+sandbox_orphan_lister: proc(bridge_id: string) -> []string = sandbox_orphan_list_default
+
+@(private = "file")
+sandbox_orphan_list_default :: proc(bridge_id: string) -> []string {
+	when ODIN_OS != .Linux do return nil
+	// `podman ps` exposes .Labels as a list, so list names (heimdall-<instance>,
+	// set by the launcher) of the boxes labelled with this bridge.
+	out, ok := vcs_run({"podman", "ps", "--all", "--filter", strings.concatenate({"label=", SANDBOX_LABEL_BRIDGE, "=", bridge_id}, context.temp_allocator), "--format", "{{.Names}}"})
+	defer delete(out)
+	if !ok do return nil
+	return bridge_sandbox_instances_from_names(out)
+}
+
+// bridge_sandbox_instances_from_names maps `podman ps --format {{.Names}}` lines
+// to instance ids (temp-allocated); names without the launcher prefix are ignored.
+bridge_sandbox_instances_from_names :: proc(out: string) -> []string {
+	ids := make([dynamic]string, context.temp_allocator)
+	for line in strings.split_lines(out, context.temp_allocator) {
+		name := strings.trim_space(line)
+		if !strings.has_prefix(name, "heimdall-") || len(name) == len("heimdall-") do continue
+		append(&ids, strings.clone(name[len("heimdall-"):], context.temp_allocator))
 	}
+	return ids[:]
+}
+
+// bridge_sandbox_reap_orphans finishes every box this bridge left behind (and
+// clears stale markers). Called once at bridge start, off the start path.
+bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
+	if bridge_id == "" do return
+	for id in sandbox_orphan_lister(bridge_id) {
+		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
+		if sandbox_container_reaper != nil do sandbox_container_reaper(id)
+		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
+	}
+}
+
+bridge_sandbox_reap_orphans_async :: proc() {
+	when ODIN_OS != .Linux do return
+	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
+	thread.run_with_poly_data(id, proc(id: string) {
+		bridge_sandbox_reap_orphans(id)
+		delete(id, runtime.heap_allocator())
+		free_all(context.temp_allocator)
+	})
 }
 
 // ---- the box ham-ctl shim ---------------------------------------------------------
@@ -312,12 +404,9 @@ bridge_sandbox_write_shim :: proc(dir: string) -> bool {
 
 // ---- logs -------------------------------------------------------------------------
 
-// bridge_sandbox_log_dir holds, per launch, the wrapper's exit record
-// (<instance>.jsonl) and the box's captured output (<instance>-<started_ms>.log).
-bridge_sandbox_log_dir :: proc(state_root: string) -> string {
-	dir, _ := filepath.join({state_root, "sandbox-logs"}, context.temp_allocator)
-	return dir
-}
+// <state>/sandbox-logs (bridge_sandbox_state_dir) holds, per launch, the exit
+// record (<instance>.jsonl) and the box's captured output
+// (<instance>-<started_ms>.log), written by `ham-ctl sandbox launch|reap`.
 
 // bridge_sandbox_prune_logs deletes files older than SANDBOX_LOG_RETENTION_DAYS,
 // then the oldest files until the directory is under SANDBOX_LOG_DIR_MAX_BYTES.
@@ -427,8 +516,9 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 	defer delete(hash)
 	seed: contracts.Provider_Sandbox_Seed
 	if d, found := contracts.provider_descriptor(provider); found && contracts.sandbox_seed_path_valid(d.sandbox_seed.path) do seed = d.sandbox_seed
+	sandbox_launch_marker_write(instance_id)
 	bridge_sandbox_register_launch({
-		instance_id = instance_id, chain_id = chain_id, project_id = project_id, token_hash = hash,
+		instance_id = instance_id, chain_id = chain_id, project_id = project_id, token_hash = hash, bridge_id = bridge_config.daemon_id,
 		image_ref = bridge_sandbox_image_ref_configured(), run_dir = run_dir, shim_dir = shim_dir,
 		seed_path = seed.path, seed_content = seed.content,
 	})
@@ -450,7 +540,7 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, all
 		return nil, .Refused
 	}
 	spec.provider_argv = box_argv
-	log_dir := bridge_sandbox_log_dir(strings.trim_right(bridge_config.local_endpoint_run_dir, "/"))
+	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	_ = os.make_directory_all(log_dir)
 	bridge_sandbox_prune_logs(log_dir, time.now())
 	ctl := bridge_bootstrap_ham_ctl_path()

@@ -41,8 +41,11 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 	if len(cmd) >= 2 && cmd[1] == "launch" {
 		os.exit(ctl_sandbox_launch(args))
 	}
+	if len(cmd) >= 2 && cmd[1] == "reap" {
+		os.exit(ctl_sandbox_reap(args))
+	}
 	if len(cmd) < 2 || cmd[1] != "forward" {
-		fmt.eprintln("usage: ham-ctl sandbox forward [--fd N] [--listen PATH] | ham-ctl sandbox launch --instance ID -- podman ...")
+		fmt.eprintln("usage: ham-ctl sandbox forward [--fd N] [--listen PATH] | ham-ctl sandbox launch --instance ID --container NAME -- podman ... | ham-ctl sandbox reap --instance ID --container NAME")
 		os.exit(2)
 	}
 	fd_text := option_value(args, "--fd", "3")

@@ -23,3 +23,4 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 bridge_sandbox_forget_launch :: proc(instance_id: string) {}
 bridge_sandbox_launch_active :: proc(instance_id: string) -> bool { return false }
 bridge_sandbox_on_stop :: proc(instance_id: string) {}
+bridge_sandbox_reap_orphans_async :: proc() {}

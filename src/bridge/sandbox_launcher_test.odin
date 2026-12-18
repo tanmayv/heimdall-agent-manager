@@ -21,7 +21,7 @@ TEST_BOX_ARGV := []string{"claude", "--dangerously-skip-permissions"}
 @(private = "file")
 test_spec :: proc() -> Sandbox_Launch_Spec {
 	return Sandbox_Launch_Spec{
-		instance_id = "inst_box", image_ref = DIGEST_REF, run_dir = "/host/run/inst_box", shim_dir = "/host/run/inst_box.sandbox-bin",
+		instance_id = "inst_box", bridge_id = "brg_test", image_ref = DIGEST_REF, run_dir = "/host/run/inst_box", shim_dir = "/host/run/inst_box.sandbox-bin",
 		seed_path = ".claude.json", seed_content = contracts.CLAUDE_SANDBOX_SEED, provider_argv = TEST_BOX_ARGV,
 	}
 }
@@ -37,7 +37,8 @@ test_sandbox_podman_args_match_spec :: proc(t: ^testing.T) {
 	args := bridge_sandbox_podman_run_args(test_spec(), context.temp_allocator)
 	joined := strings.join(args, " ", context.temp_allocator)
 	wants := []string{
-		"run -it --init --replace", "--name heimdall-inst_box", "--log-driver k8s-file --log-opt max-size=10mb",
+		"run -it --init --replace", "--name heimdall-inst_box", "--label org.heimdall.sandbox.bridge=brg_test",
+		"--label org.heimdall.sandbox.instance=inst_box", "--log-driver k8s-file --log-opt max-size=10mb",
 		"--network none", "--cap-drop=all", "--security-opt no-new-privileges", "--read-only", "--userns=keep-id:uid=1001,gid=1001",
 		"--cpus 2", "--memory 4g --memory-swap 4g", "--pids-limit 512",
 		"--tmpfs /home/box:rw,size=256m,mode=1777", "--tmpfs /tmp:rw,size=256m,mode=1777",
@@ -189,22 +190,103 @@ test_sandbox_try_attach_refuses_without_reply :: proc(t: ^testing.T) {
 	testing.expect(t, local_socket.recv(b, buf[:]) <= 0, "no reply was sent on a refused attach")
 }
 
-// Stop drops the launch and channel and removes a leftover box by name.
+@(private = "file")
+reaped: [dynamic]string
+
+@(private = "file")
+with_fake_reaper :: proc() -> (saved: proc(instance_id: string)) {
+	saved = sandbox_container_reaper
+	for r in reaped do delete(r)
+	clear(&reaped)
+	sandbox_container_reaper = proc(id: string) { append(&reaped, strings.clone(id)) }
+	return
+}
+
+@(private = "file")
+restore_reaper :: proc(saved: proc(instance_id: string)) {
+	sandbox_container_reaper = saved
+	for r in reaped do delete(r)
+	delete(reaped)
+	reaped = nil
+}
+
+// Stop reaps a sandboxed instance's box (registry OR persisted marker) whether or
+// not detection has succeeded; a host-mode stop does nothing.
 @(test)
-test_sandbox_on_stop_forgets_and_removes_the_box :: proc(t: ^testing.T) {
+test_sandbox_on_stop_reaps_sandboxed_instances_only :: proc(t: ^testing.T) {
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
-	@(static) removed: [dynamic]string
-	saved_remover := sandbox_container_remover
-	saved := sync.atomic_load(&bridge_sandbox_launcher_available)
-	defer { sandbox_container_remover = saved_remover; sync.atomic_store(&bridge_sandbox_launcher_available, saved); for r in removed do delete(r); delete(removed); removed = nil }
-	sandbox_container_remover = proc(name: string) { append(&removed, strings.clone(name)) }
-	sync.atomic_store(&bridge_sandbox_launcher_available, true)
-	bridge_sandbox_register_launch({instance_id = "inst_stop", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
-	bridge_sandbox_on_stop("inst_stop")
-	testing.expect(t, !bridge_sandbox_launch_active("inst_stop"), "launch dropped")
-	testing.expect_value(t, len(removed), 1)
-	if len(removed) == 1 do testing.expect_value(t, removed[0], "heimdall-inst_stop")
+	saved := with_fake_reaper()
+	defer restore_reaper(saved)
+	saved_avail := sync.atomic_load(&bridge_sandbox_launcher_available)
+	defer sync.atomic_store(&bridge_sandbox_launcher_available, saved_avail)
+	sync.atomic_store(&bridge_sandbox_launcher_available, false) // e.g. right after a bridge restart
+	saved_root := bridge_config.local_endpoint_run_dir
+	defer bridge_config.local_endpoint_run_dir = saved_root
+	root := fmt.tprintf("/tmp/ham-sbx-stop-%d", time.tick_now()._nsec)
+	defer os.remove_all(root)
+	bridge_config.local_endpoint_run_dir = root
+
+	bridge_sandbox_register_launch({instance_id = "inst_live", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
+	bridge_sandbox_on_stop("inst_live")
+	testing.expect(t, !bridge_sandbox_launch_active("inst_live"), "launch dropped")
+	bridge_sandbox_on_stop("inst_host") // never sandboxed
+	// After a restart the registry is empty; the marker written at prepare remains.
+	marker := fmt.tprintf("%s/sandbox-launches/inst_restarted", root)
+	_ = os.make_directory_all(fmt.tprintf("%s/sandbox-launches", root))
+	_ = os.write_entire_file(marker, "")
+	bridge_sandbox_on_stop("inst_restarted")
+	testing.expect(t, !os.exists(marker), "marker removed after the reap")
+	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_live,inst_restarted")
+}
+
+// The agent-stop path reaps the box BEFORE the PTY close (which kills the wrapper
+// 750 ms after SIGTERM), so the record and output are written while it lives.
+@(test)
+test_sandbox_stop_path_reaps_before_pty_close :: proc(t: ^testing.T) {
+	@(static) order: [dynamic]string
+	defer { delete(order); order = nil }
+	ops := Bridge_Stop_Ops{
+		roster = proc(_: string) -> Pty_Host_Reply {
+			agents := make([]Pty_Host_Agent_Info, 1)
+			agents[0] = {instance_id = strings.clone("inst_stop_order"), alive = true}
+			return Pty_Host_Reply{kind = .Agent_List, agents = agents}
+		},
+		close = proc(_, _: string) -> bool { append(&order, "close"); return true },
+		sandbox_stop = proc(id: string) { append(&order, "reap") },
+	}
+	_ = bridge_runtime_stop_agent_process_with("inst_stop_order", false, false, ops)
+	testing.expect_value(t, len(order), 2)
+	if len(order) == 2 {
+		testing.expect_value(t, order[0], "reap")
+		testing.expect_value(t, order[1], "close")
+	}
+}
+
+// At bridge start every box labelled with this bridge is reaped (its channel died
+// with the old process) and its marker cleared; the listing is bridge-scoped.
+@(test)
+test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved := with_fake_reaper()
+	defer restore_reaper(saved)
+	saved_lister := sandbox_orphan_lister
+	defer sandbox_orphan_lister = saved_lister
+	@(static) asked: string
+	sandbox_orphan_lister = proc(bridge_id: string) -> []string {
+		asked = bridge_id
+		@(static) ids := [2]string{"inst_a", "inst_b"}
+		return ids[:]
+	}
+	bridge_sandbox_reap_orphans("brg_me")
+	testing.expect_value(t, asked, "brg_me")
+	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_a,inst_b")
+	clear(&reaped)
+	bridge_sandbox_reap_orphans("") // no bridge id: never lists or reaps another bridge's boxes
+	testing.expect_value(t, len(reaped), 0)
+	ids := bridge_sandbox_instances_from_names("heimdall-inst_a\nsomeone-else\n\nheimdall-\nheimdall-inst_b\n")
+	testing.expect_value(t, strings.join(ids, ",", context.temp_allocator), "inst_a,inst_b")
 }
 
 // Detection with a fake runtime: rootless + pinned image + matching label only.
@@ -299,7 +381,7 @@ LAUNCHER_ARGS_GOLDEN :: #load("../../scripts/sandbox/launcher-args.json", string
 test_sandbox_launcher_args_golden_matches :: proc(t: ^testing.T) {
 	d, _ := contracts.provider_descriptor("claude")
 	spec := Sandbox_Launch_Spec{
-		instance_id = "@INSTANCE@", image_ref = "@IMAGE@", run_dir = "@RUN_DIR@", shim_dir = "@SHIM_DIR@",
+		instance_id = "@INSTANCE@", bridge_id = "@BRIDGE@", image_ref = "@IMAGE@", run_dir = "@RUN_DIR@", shim_dir = "@SHIM_DIR@",
 		seed_path = d.sandbox_seed.path, seed_content = d.sandbox_seed.content, provider_argv = TEST_BOX_ARGV,
 	}
 	args := bridge_sandbox_podman_run_args(spec, context.temp_allocator)

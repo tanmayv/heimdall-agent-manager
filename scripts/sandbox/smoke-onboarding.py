@@ -11,8 +11,12 @@ forwarder does), that the seed is in the tmpfs HOME, and the box identity.
 Opt-in (needs Podman and the image), e.g. inside the Podman VM or on dawnstar:
   python3 -I scripts/sandbox/smoke-onboarding.py --image localhost/ham-sandbox:0.5.161
 
-Exit 0 = pass. Model calls are not exercised (the model endpoint is M1.5): the box
-gets a placeholder token so the CLI reaches its ready screen without a login.
+Exit 0 = pass. What runs is the exact launcher argv PLUS one injected env, a
+placeholder credential (CLAUDE_CODE_OAUTH_TOKEN), so the CLI reaches its ready
+screen: until M1.5's model endpoint supplies auth, a real M1.2 launch stops at the
+provider's login prompt, i.e. a sandboxed agent is not usable before M1.5. Model
+calls are not exercised. M1.5 must rerun this test without the injected env
+(pass --no-placeholder-credential).
 """
 import argparse, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, time
 
@@ -34,6 +38,8 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--seconds", type=int, default=60)
     ap.add_argument("--dump", action="store_true")
+    ap.add_argument("--no-placeholder-credential", action="store_true",
+                    help="run the launcher argv unchanged (M1.5+, when the model endpoint supplies auth)")
     a = ap.parse_args()
     instance = "inst_smoke%d" % os.getpid()
     tmp = tempfile.mkdtemp(prefix="ham-sbx-smoke-")
@@ -48,15 +54,16 @@ def main():
 
     with open(os.path.join(HERE, "launcher-args.json")) as f:
         golden = json.load(f)
-    sub = {"@INSTANCE@": instance, "@RUN_DIR@": run_dir, "@SHIM_DIR@": shim_dir, "@IMAGE@": a.image}
+    sub = {"@INSTANCE@": instance, "@BRIDGE@": "brg_smoke", "@RUN_DIR@": run_dir, "@SHIM_DIR@": shim_dir, "@IMAGE@": a.image}
     args = []
     for x in golden:
         for k, v in sub.items():
             x = x.replace(k, v)
         args.append(x)
     # Placeholder credential (never a secret): M1.5's model endpoint will supply auth.
-    sep = args.index("--")
-    args[sep:sep] = ["-e", "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-PLACEHOLDER-not-a-secret"]
+    if not a.no_placeholder_credential:
+        sep = args.index("--")
+        args[sep:sep] = ["-e", "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-PLACEHOLDER-not-a-secret"]
     container = "heimdall-" + instance
 
     bridge_end, box_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
