@@ -584,11 +584,85 @@ test_run_health_and_restarts :: proc(t: ^testing.T) {
 	sim_exit(&w, "api", 0)
 	steps(&w, 5)
 	testing.expect(t, process(&w, id, "api").generation == 2 && sim_live(&w) == 2)
-	// A port that was taken is an attempt of that process.
+	// A port that was taken is an attempt of that process. Its budget spent, a process that must always
+	// run waits for the slow retry instead of failing the run (test_infra_refusals_and_slow_restarts).
 	sim_exit(&w, "api", 0)
 	w.start_code = "app_port_in_use"
 	steps(&w, 60)
-	expect(t, &w, id, .Failed, REASON_RESTART_BUDGET, "api")
+	expect(t, &w, id, .Degraded, REASON_RESTART_BUDGET, "api")
+	testing.expect_value(t, process(&w, id, "api").restart_count, RESTART_MAX)
+}
+
+// REQ-HP-7: a start the bridge's own hosting refused (spawn collision, pty-host unreachable, bridge
+// reconciling) started nothing: the run waits, and no restart is spent however long it lasts. A process
+// that must always run is tried again every RESTART_SLOW_SECONDS once its budget is spent, never sooner.
+@(test)
+test_infra_refusals_and_slow_restarts :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	w: World
+	if !open_world(t, &w) do return
+	defer close_world(&w)
+
+	id := running(t, &w)
+	spawns := w.spawns
+	for code in ([]string{"spawn_collision", "pty_host_unreachable", "bridge_reconciling"}) {
+		w.start_code = code
+		sim_exit(&w, "api", 1)
+		steps(&w, 40)
+		expect(t, &w, id, .Degraded, code, "api")
+		testing.expect_value(t, process(&w, id, "api").restart_count, 0)
+	}
+	testing.expect_value(t, w.spawns, spawns)
+	// Once the bridge takes it, that one restart counts.
+	w.start_code = ""
+	steps(&w, 4)
+	expect(t, &w, id, .Running)
+	testing.expect_value(t, process(&w, id, "api").restart_count, 1)
+	testing.expect_value(t, w.spawns, spawns + 1)
+	ok(t, stop_app(&w.svc, OWNER, "prod"))
+	steps(&w, 3)
+
+	// restart: always, crashing: the budget is spent, the run stays open and degraded.
+	clear(&w.sessions)
+	w.pkg.processes[1].restart = "always"
+	id = running(t, &w)
+	crash :: proc(w: ^World) {
+		for &s in w.sessions do if s.live && s.process == "api" do s.live, s.has_code, s.code = false, true, 3
+	}
+	for _ in 0 ..< 80 {
+		crash(&w)
+		steps(&w)
+	}
+	expect(t, &w, id, .Degraded, REASON_RESTART_BUDGET, "api")
+	testing.expect_value(t, process(&w, id, "api").restart_count, RESTART_MAX)
+	// Waiting is no hot loop: nothing is sent, and the run is looked at on the slow cadence.
+	spawns = w.spawns
+	testing.expect_value(t, reconcile_run(&w.svc, "alice", id), Next.Later)
+	steps(&w, 10)
+	testing.expect_value(t, w.spawns, spawns)
+	// Tried again on the slow schedule: each time once, and not sooner.
+	w.seconds += RESTART_SLOW_SECONDS
+	steps(&w, 2)
+	expect(t, &w, id, .Running)
+	testing.expect_value(t, w.spawns, spawns + 1)
+	for round in 2 ..= 3 {
+		crash(&w)
+		steps(&w, 2)
+		expect(t, &w, id, .Degraded, REASON_RESTART_BUDGET, "api")
+		w.seconds += RESTART_SLOW_SECONDS - 60
+		steps(&w, 2)
+		testing.expectf(t, w.spawns == spawns + round - 1, "round %d: retried early (%d spawns)", round, w.spawns - spawns)
+		w.seconds += 60
+		steps(&w, 2)
+		expect(t, &w, id, .Running)
+		testing.expectf(t, w.spawns == spawns + round, "round %d: %d spawns", round, w.spawns - spawns)
+	}
+	// Up long enough after a slow retry: the whole budget is back.
+	w.seconds += RESTART_STABLE_SECONDS
+	crash(&w)
+	steps(&w, 4)
+	expect(t, &w, id, .Running)
+	testing.expect_value(t, process(&w, id, "api").restart_count, 1)
 }
 
 last_push :: proc(w: ^World, run: domain.App_Run_ID, bridge := "brg_a") -> (found: Sim_Push) {

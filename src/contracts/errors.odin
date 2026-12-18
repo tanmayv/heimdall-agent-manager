@@ -154,6 +154,8 @@ BRIDGE_LOG_CODE_ERROR_CODE :: [Bridge_Log_Code]Error_Code{
 	.acp_runtime_unavailable    = .Bridge_Busy,
 	.pty_host_stale             = .Bridge_Busy,
 	.agent_scaffold_drift       = .Conflict,
+	.spawn_collision            = .Bridge_Busy,
+	.bridge_reconciling         = .Bridge_Busy,
 	.pty_host_exited            = .Bridge_Busy,
 	.agent_launch_failed        = .Internal_Error,
 	.agent_exited_early         = .Internal_Error,
