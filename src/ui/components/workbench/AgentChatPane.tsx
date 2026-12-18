@@ -141,6 +141,7 @@ import type { ChatDeliveryStatus, ChatMessage } from '../chat/types';
 import type { SplitDirection } from '../../tiling/types';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
 import { useProviderGroupRunState } from '../providers/ProviderGroupStatus';
+import { normalizeContentOrigin } from '../agents/SandboxOriginBadge';
 
 export const COMPOSER_DRAFT_KEY = 'heimdall:composer:draft';
 
@@ -250,6 +251,8 @@ type Message = {
   metadataJson?: string;
   channel?: ChatMessage['channel'];
   channel_quote?: ChatMessage['channelQuote'];
+  /** Content provenance: 'sandbox' when a sandboxed agent wrote it. */
+  origin?: string;
   sending?: boolean;
 };
 
@@ -676,6 +679,7 @@ function normalizeConversationMessages(rows: Message[], agentLabel: string, keyF
           optionsRevision: (message as any).optionsRevision,
           questionAnswer: (message as any).question_answer,
           acpDelivery: isUser ? parseAcpDelivery((message as any).acp_delivery) : null,
+          origin: normalizeContentOrigin(message.origin),
         } satisfies ChatMessage,
       };
     })

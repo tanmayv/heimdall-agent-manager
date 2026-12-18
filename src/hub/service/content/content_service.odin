@@ -315,7 +315,7 @@ send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Con
 	if msg_ok, msg_err := validate_initial_message_for_owner(s, c.owner_user_id, input); !msg_ok do return {}, false, msg_err
 	now := platform.clock_now(s.clock)
 	m_type := input.message_type if input.message_type != "" else "text"
-	m := domain.Chat_Message{message_id = message_id, conversation_id = c.conversation_id, owner_user_id = c.owner_user_id, direction = "agent_to_user", sender_agent_id = c.agent_id, sender_agent_instance_id = c.agent_instance_id, body = input.body, artifact_ids_json = artifact_json_or_empty(input.artifact_ids_json), message_type = m_type, metadata_json = input.metadata_json, created_at = now}
+	m := domain.Chat_Message{message_id = message_id, conversation_id = c.conversation_id, owner_user_id = c.owner_user_id, direction = "agent_to_user", sender_agent_id = c.agent_id, sender_agent_instance_id = c.agent_instance_id, body = input.body, artifact_ids_json = artifact_json_or_empty(input.artifact_ids_json), message_type = m_type, metadata_json = input.metadata_json, created_at = now, content_origin = agent_message_origin(s, expected, instance_id)}
 	saved, save_ok, save_err := save_agent_reply(s, c, m, input.reply_to_message_id, now, expected, proof, replayed)
 	if !save_ok do return {}, false, save_err
 	if replayed != nil && replayed^ do return saved, true, {}
@@ -326,6 +326,12 @@ send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Con
 	_, _, _ = iface.content_save_conversation(s.content, c)
 	record_activity_and_maybe_nudge(s, c.conversation_id, now)
 	return saved, true, {}
+}
+// agent_message_origin stamps an agent->user message from the hub's own launch
+// record (M1.9): the caller's snapshot when it has one, else a fresh read.
+agent_message_origin :: proc(s: ^Content_Service, expected: ^domain.Agent_Instance, instance_id: string) -> string {
+	if expected != nil && expected.agent_instance_id == instance_id do return iface.agent_instance_content_origin(s.agents, expected^)
+	return iface.agent_instance_id_content_origin(s.agents, instance_id)
 }
 send_agent_to_agent :: proc(
 	s: ^Content_Service,
@@ -367,6 +373,7 @@ send_agent_to_agent :: proc(
 		message_type             = m_type,
 		metadata_json            = input.metadata_json,
 		created_at               = now,
+		content_origin           = iface.agent_instance_content_origin(s.agents, sender),
 	}
 	inbox := eventinbox.Service {
 		factory = s.uow_factory,

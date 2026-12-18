@@ -251,7 +251,9 @@ bridge_sandbox_channel_event :: proc(ch: ^Sandbox_Channel, kind, decision, detai
 	if decision != "allow" && decision != "ok" {
 		emit, suppressed := bridge_sandbox_deny_event_gate(ch.boundary, bridge_sandbox_now_ms())
 		if suppressed > 0 {
-			bridge_sandbox_event_emit("egress_deny", ch.instance_id, ch.chain_id, ch.project_id, "deny", fmt.tprintf("%d further refusals in the previous minute were not reported individually", suppressed))
+			// The gate is shared by all refusal kinds; the summary takes the kind
+			// of the refusal that rolled the minute over.
+			bridge_sandbox_event_emit(kind, ch.instance_id, ch.chain_id, ch.project_id, decision, fmt.tprintf("%d further refusals in the previous minute were not reported individually", suppressed))
 		}
 		if !emit do return
 	}
@@ -331,13 +333,59 @@ sandbox_channel_method_allowed :: proc(method: string) -> bool {
 }
 
 // bridge_sandbox_channel_admit applies the profile to one request. It returns the
-// params to use (possibly rewritten) or a refusal.
+// params to use (possibly rewritten) or a refusal. Audit (spec §5.10, M1.9):
+// every refusal is a capability_refused event (rate-gated per box) and every
+// admitted recall/search a search event; the query is in the sealed detail.
 bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string) -> (out_params: string, refused: bool, message: string) {
+	out_params, refused, message = sandbox_channel_admit_profile(conn, method, params)
+	if refused {
+		detail, _ := json.marshal(struct{type, method, reason: string}{"capability_refused", method, message}, allocator = context.temp_allocator)
+		sandbox_channel_event_for_conn(conn, "capability_refused", "refused", string(detail))
+	} else if method == "agent.recall" || method == "agent.search" {
+		query, scopes := sandbox_channel_query_fields(out_params)
+		detail, _ := json.marshal(struct{type, method, query, scopes: string}{"search", method, query, scopes}, allocator = context.temp_allocator)
+		sandbox_channel_event_for_conn(conn, "search", "ok", string(detail))
+	}
+	return
+}
+
+@(private = "file")
+sandbox_channel_query_fields :: proc(params: string) -> (query, scopes: string) {
+	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	object, is_object := value.(json.Object)
+	if err != .None || !is_object do return "", ""
+	if q, ok := object["query"].(json.String); ok do query = string(q)
+	if sc, ok := object["scopes"].(json.String); ok do scopes = string(sc)
+	return
+}
+
+// sandbox_channel_event_for_conn reports an event for the request's channel (the
+// launch the caller is bound to); nothing for a caller with no live channel.
+@(private = "file")
+sandbox_channel_event_for_conn :: proc(conn: ^Caller_Conn, kind, decision, detail: string) {
+	if conn == nil do return
+	sync.mutex_lock(&sandbox_channels_mutex)
+	ch, exists := sandbox_channels[conn.channel_instance]
+	if !exists || ch.closed || ch.token_hash != conn.channel_token_hash {
+		sync.mutex_unlock(&sandbox_channels_mutex)
+		return
+	}
+	sync.atomic_add(&ch.refs, 1)
+	sync.mutex_unlock(&sandbox_channels_mutex)
+	defer sandbox_channel_release(ch)
+	bridge_sandbox_channel_event(ch, kind, decision, detail)
+}
+
+@(private = "file")
+sandbox_channel_admit_profile :: proc(conn: ^Caller_Conn, method, params: string) -> (out_params: string, refused: bool, message: string) {
 	if !sandbox_channel_method_allowed(method) do return "", true, "this method is not available to sandboxed agents"
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, is_object := value.(json.Object)
 	if err != .None || !is_object do return "", true, "params must be a JSON object"
+	if sandbox_channel_confined_method(method) {
+		if why := sandbox_channel_names_foreign(conn, value); why != "" do return "", true, why
+	}
 	switch method {
 	case "agent.review.post":
 		// A boxed agent never records a verdict for the user (spec §2/§5.3). The
@@ -355,6 +403,78 @@ bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string)
 		}
 	}
 	return params, false, ""
+}
+
+// Own-chain confinement (spec §5.3, C6; M1.9). For these verbs a param that
+// names another chain or instance, or any bridge, is refused here; the hub then
+// checks every task and chat target against the instance's own chain (it knows
+// the instance is sandboxed from its own launch-mode record, not from us).
+SANDBOX_CONFINED_METHODS :: []string{
+	"agent.task.show", "agent.task.fetch", "agent.task.comment", "agent.task.comments", "agent.task.readiness",
+	"agent.lease.claim", "agent.lease.switch", "agent.chat.send",
+}
+@(private = "file")
+SANDBOX_CHAIN_KEYS :: []string{"chain_id", "chain_ids", "near_chain_id"}
+@(private = "file")
+SANDBOX_INSTANCE_KEYS :: []string{"instance_id", "agent_instance_id", "holder_instance_id"}
+@(private = "file")
+SANDBOX_BRIDGE_KEYS :: []string{"bridge_id", "bridge", "bridge_ids"}
+
+sandbox_channel_confined_method :: proc(method: string) -> bool {
+	for m in SANDBOX_CONFINED_METHODS do if m == method do return true
+	return false
+}
+
+// sandbox_channel_names_foreign: a refusal reason when params (at any depth)
+// name a chain other than the channel's, an instance other than its own, or any
+// bridge; "" otherwise.
+@(private = "file")
+sandbox_channel_names_foreign :: proc(conn: ^Caller_Conn, v: json.Value) -> string {
+	chain_id, _, ok := bridge_sandbox_channel_scope(conn.channel_instance, conn.channel_token_hash)
+	if !ok do return "sandbox channel has no live launch"
+	return sandbox_names_foreign_walk(v, chain_id, conn.channel_instance)
+}
+
+@(private = "file")
+sandbox_names_foreign_walk :: proc(v: json.Value, own_chain, own_instance: string) -> string {
+	#partial switch x in v {
+	case json.Object:
+		for key, child in x {
+			for k in SANDBOX_BRIDGE_KEYS do if key == k do return "sandboxed agents cannot name a bridge"
+			for k in SANDBOX_CHAIN_KEYS {
+				if key != k do continue
+				if !sandbox_value_all_equal(child, own_chain) do return "sandboxed agents may only act within their own task chain"
+			}
+			for k in SANDBOX_INSTANCE_KEYS {
+				if key != k do continue
+				if !sandbox_value_all_equal(child, own_instance) do return "sandboxed agents cannot act for another instance"
+			}
+			if why := sandbox_names_foreign_walk(child, own_chain, own_instance); why != "" do return why
+		}
+	case json.Array:
+		for child in x do if why := sandbox_names_foreign_walk(child, own_chain, own_instance); why != "" do return why
+	}
+	return ""
+}
+
+// sandbox_value_all_equal: a string (or comma list, or array of strings) whose
+// every non-empty entry equals want. Anything else (numbers, objects) is unequal.
+@(private = "file")
+sandbox_value_all_equal :: proc(v: json.Value, want: string) -> bool {
+	#partial switch x in v {
+	case json.String:
+		for part in strings.split(string(x), ",", context.temp_allocator) {
+			p := strings.trim_space(part)
+			if p != "" && p != want do return false
+		}
+		return true
+	case json.Array:
+		for child in x do if !sandbox_value_all_equal(child, want) do return false
+		return true
+	case json.Null:
+		return true
+	}
+	return false
 }
 
 // sandbox_channel_scope_query confines recall/search to the channel's own project

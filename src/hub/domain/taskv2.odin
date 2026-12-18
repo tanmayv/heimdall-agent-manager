@@ -18,6 +18,8 @@ Task_Event :: struct {
 	actor_id:      string,
 	kind:          string,
 	payload_json:  string,
+	// origin is CONTENT_ORIGIN_SANDBOX when a sandboxed instance wrote it, else "".
+	content_origin: string,
 }
 
 // Task_Attempt: one row per attempt (a lease ever granted for `work`, or a

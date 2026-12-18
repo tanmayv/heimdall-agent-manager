@@ -310,3 +310,44 @@ test_sandbox_channel_blocked_writer_does_not_wedge_registry :: proc(t: ^testing.
 	bridge_sandbox_channel_close("inst_sbx_wedge")
 	local_socket.close(j.box)
 }
+
+// M1.9 own-chain confinement, bridge side: on the task/lease/chat verbs a param
+// (at any depth) naming another chain or instance, or any bridge, is refused
+// before routing; the own chain and instance pass. The hub checks the task and
+// chat targets themselves (its own launch-mode record), tested hub-side.
+@(test)
+test_sandbox_channel_refuses_foreign_chain_instance_bridge :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hash := caller_test_record("inst_sbx_conf", "hlat_sbx_conf")
+	defer caller_test_forget("inst_sbx_conf", hash)
+	box, ok := bridge_sandbox_channel_open("inst_sbx_conf", hash, "chain_own", "proj_own")
+	if !testing.expect(t, ok, "open channel") do return
+	defer { bridge_sandbox_channel_close("inst_sbx_conf"); local_socket.close(box) }
+	conn := Caller_Conn{transport = .Channel, channel_instance = "inst_sbx_conf", channel_token_hash = hash}
+	refused := []struct{ method, params: string }{
+		{"agent.task.show", `{"task_id":"t","chain_id":"chain_other"}`},
+		{"agent.task.comments", `{"task_id":"t","filter":{"chain_ids":"chain_own,chain_other"}}`},
+		{"agent.lease.claim", `{"task_id":"t","instance_id":"inst_someone_else"}`},
+		{"agent.lease.switch", `{"task_id":"t","x":[{"holder_instance_id":"inst_x"}]}`},
+		{"agent.chat.send", `{"to":"user","body":"b","bridge_id":"brg_other"}`},
+		{"agent.task.fetch", `{"task_id":"t","ref":"#1","chain_id":7}`},
+	}
+	for c in refused {
+		_, r, why := bridge_sandbox_channel_admit(&conn, c.method, c.params)
+		testing.expectf(t, r && why != "", "%s %s refused (%s)", c.method, c.params, why)
+	}
+	allowed := []struct{ method, params: string }{
+		{"agent.task.show", `{"task_id":"t","chain_id":"chain_own"}`},
+		{"agent.lease.claim", `{"task_id":"t","instance_id":"inst_sbx_conf"}`},
+		{"agent.chat.send", `{"to":"user","body":"b"}`},
+		{"agent.task.comment", `{"task_id":"t","body":"b"}`},
+	}
+	for c in allowed {
+		_, r, why := bridge_sandbox_channel_admit(&conn, c.method, c.params)
+		testing.expectf(t, !r, "%s %s allowed (%s)", c.method, c.params, why)
+	}
+	// Verbs outside the confined set are not judged on these keys here.
+	_, r_other, _ := bridge_sandbox_channel_admit(&conn, "agent.events.next", `{"chain_id":"chain_other"}`)
+	testing.expect(t, !r_other, "events.next is not a confined verb")
+}

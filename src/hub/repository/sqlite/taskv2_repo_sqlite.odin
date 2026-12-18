@@ -14,7 +14,7 @@ CHAIN_COLS :: "chain_id, owner_user_id, title, description, publish_state, statu
 @(private = "file")
 TASK_COLS :: "task_id, chain_id, owner_user_id, title, description, publish_state, state, kind, priority, attempt_no, brief_json, blocked_on_json, requires_user_approval, ready_since, bridge_id, stage_key, stage_index, generated_by_json, created_at, updated_at, published_at, started_at, completed_at, workflow_run_id, workflow_execution_no, task_key"
 @(private = "file")
-EVENT_COLS :: "event_id, task_id, chain_id, owner_user_id, ts_ms, actor_kind, actor_id, kind, payload_json"
+EVENT_COLS :: "event_id, task_id, chain_id, owner_user_id, ts_ms, actor_kind, actor_id, kind, payload_json, content_origin"
 @(private = "file")
 ATTEMPT_COLS :: "task_id, attempt_no, chain_id, owner_user_id, started_at, ended_at, holder_instance_id, outcome, counts_toward_budget"
 @(private = "file")
@@ -188,6 +188,7 @@ event_from_stmt :: proc(stmt: sqlite3_stmt) -> domain.Task_Event {
 		actor_id = column_text(stmt, 6),
 		kind = column_text(stmt, 7),
 		payload_json = column_text(stmt, 8),
+		content_origin = column_text(stmt, 9),
 	}
 }
 
@@ -218,13 +219,14 @@ task_event_append_sqlite :: proc(ctx: rawptr, event: domain.Task_Event) -> (doma
 
 @(private = "file")
 task_event_insert :: proc(impl: ^Taskchain_Repo_SQLite, event: domain.Task_Event) -> (domain.Task_Event, bool, domain.Domain_Error) {
-	stmt, err := prepare(impl, "INSERT INTO task_events (task_id, chain_id, owner_user_id, ts_ms, actor_kind, actor_id, kind, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING event_id;", "task event append")
+	stmt, err := prepare(impl, "INSERT INTO task_events (task_id, chain_id, owner_user_id, ts_ms, actor_kind, actor_id, kind, payload_json, content_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING event_id;", "task event append")
 	if err.code != .None do return domain.Task_Event{}, false, err
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(event.task_id)); bind_text(stmt, 2, string(event.chain_id)); bind_text(stmt, 3, string(event.owner_user_id))
 	sqlite3_bind_int64(stmt, 4, event.ts_ms)
 	bind_text(stmt, 5, event.actor_kind if event.actor_kind != "" else "hub"); bind_text(stmt, 6, event.actor_id); bind_text(stmt, 7, event.kind)
 	bind_text(stmt, 8, json_or_empty_object(event.payload_json))
+	bind_text(stmt, 9, stored_content_origin(event.content_origin))
 	if sqlite3_step(stmt) != SQLITE_ROW do return domain.Task_Event{}, false, domain.domain_error(.Internal_Error, "task event could not be appended")
 	saved := event
 	saved.event_id = sqlite3_column_int64(stmt, 0)
@@ -334,7 +336,7 @@ task_read_event_list_sqlite :: proc(ctx: rawptr, chain: domain.Task_Chain_ID, ow
 // The rows are few; the kind filter keeps payload history out of memory.
 task_ownership_stop_event_list_sqlite :: proc(ctx: rawptr, owner_user_id: domain.User_ID) -> ([]domain.Task_Event, domain.Domain_Error) {
 	impl := (^Taskchain_Repo_SQLite)(ctx)
-	stmt, err := prepare(impl, "SELECT e.event_id, e.task_id, e.chain_id, e.owner_user_id, e.ts_ms, e.actor_kind, e.actor_id, e.kind, e.payload_json FROM task_events e JOIN tasks t ON t.task_id = e.task_id AND t.owner_user_id = e.owner_user_id JOIN task_chains c ON c.chain_id = t.chain_id AND c.owner_user_id = t.owner_user_id WHERE e.owner_user_id = ? AND e.kind IN ('ownership_stop_requested', 'ownership_stop_confirmed') ORDER BY e.event_id ASC;", "ownership stop event list")
+	stmt, err := prepare(impl, "SELECT e.event_id, e.task_id, e.chain_id, e.owner_user_id, e.ts_ms, e.actor_kind, e.actor_id, e.kind, e.payload_json, e.content_origin FROM task_events e JOIN tasks t ON t.task_id = e.task_id AND t.owner_user_id = e.owner_user_id JOIN task_chains c ON c.chain_id = t.chain_id AND c.owner_user_id = t.owner_user_id WHERE e.owner_user_id = ? AND e.kind IN ('ownership_stop_requested', 'ownership_stop_confirmed') ORDER BY e.event_id ASC;", "ownership stop event list")
 	if err.code != .None do return nil, err
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, string(owner_user_id))

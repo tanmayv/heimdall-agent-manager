@@ -1574,6 +1574,8 @@ comment_task_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	now := platform.clock_now(service.clock)
 	comment := domain.Task_Comment{comment_id = platform.generate_id(service.ids, "cmt_"), task_id = task.task_id, chain_id = task.chain_id, owner_user_id = task.owner_user_id, author_agent_instance_id = auth.agent_instance_id, body = input.body, created_at = now, updated_at = now}
 	comment.delegated_client_id=input.delegated_client_id;comment.delegated_grant_id=input.delegated_grant_id
+	// M1.9: provenance comes from the hub's launch record for the author instance.
+	if auth.kind == .Instance_Token do comment.content_origin = iface.agent_instance_id_content_origin(service.agents, auth.agent_instance_id)
 	saved, ok2, err2 := save_comment(service, comment)
 	if !ok2 do return saved, nil, ok2, err2
 	if service.engine != nil {

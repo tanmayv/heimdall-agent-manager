@@ -135,6 +135,8 @@ Chat_Message :: struct {
 	created_at: string,
 	delivered_at: string,
 	read_at: string,
+	// origin is CONTENT_ORIGIN_SANDBOX when a sandboxed instance wrote it, else "".
+	content_origin: string,
 }
 
 Artifact :: struct {

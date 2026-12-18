@@ -219,6 +219,8 @@ Task_Comment :: struct {
 	body:                     string,
 	created_at:               string,
 	updated_at:               string,
+	// origin is CONTENT_ORIGIN_SANDBOX when a sandboxed instance wrote it, else "".
+	content_origin:           string,
 }
 
 Task_Comment_Page_Item :: struct {comment:Task_Comment,body_bytes:int}

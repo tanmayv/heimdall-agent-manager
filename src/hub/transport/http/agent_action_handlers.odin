@@ -10,6 +10,7 @@ import "core:unicode/utf8"
 import internal_b64 "core:encoding/base64"
 import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
+import iface "odin_test:hub/repository/iface"
 import auth_service "odin_test:hub/service/auth"
 import agent_service "odin_test:hub/service/agent"
 import bridge_service "odin_test:hub/service/bridge"
@@ -282,13 +283,14 @@ gate_label :: proc(g: taskv2.Gate_Result) -> string {
 // POST /api/v1/agent-actions/task/fetch  params: {task_id, ref}
 agent_action_task_fetch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)
-	auth, _, ok, resp := require_instance_action_auth(h, req)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := json_object_raw(req.body, "params")
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, domain.Task_ID(json_string(params, "task_id")))
 	if !tok do return respond_error(terr, req.request_id)
 	ref := json_string(params, "ref")
+	if cerr := agent_service.sandbox_require_own_chain_fetch(h.agents, action_taskchain_repo(h), inst, task, ref); cerr.code != .None do return respond_error(cerr, req.request_id)
 	if strings.trim_space(ref) == contracts.BLOCK_QUESTION_ANSWER_FETCH {
 		raw, fetched, fetch_err := taskv2.fetch_linked_question_answer(h.task_engine, auth, task)
 		if !fetched do return respond_error(fetch_err, req.request_id)
@@ -303,7 +305,7 @@ agent_action_task_fetch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 // owner-scoped like task show; REQ-TV2-3b)
 agent_action_task_readiness_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	h := (^Agent_Action_Handlers)(ctx)
-	auth, _, ok, resp := require_instance_action_auth(h, req)
+	auth, inst, ok, resp := require_instance_action_auth(h, req)
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := json_object_raw(req.body, "params")
@@ -311,6 +313,7 @@ agent_action_task_readiness_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	if strings.trim_space(string(task_id)) == "" do return respond_error(domain.domain_error(.Validation_Failed, "task_id is required"), req.request_id)
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, task_id)
 	if !tok do return respond_error(terr, req.request_id)
+	if cerr := agent_service.sandbox_require_own_chain(h.agents, inst, string(task.chain_id)); cerr.code != .None do return respond_error(cerr, req.request_id)
 	raw, err := taskv2.task_readiness_json(h.task_engine, task)
 	if err.code != .None do return respond_error(err, req.request_id)
 	return respond_success(raw, req.request_id, auth_ctx_server_time(req), 200)
@@ -440,6 +443,8 @@ agent_to_user_chat_event_json :: proc(inst: domain.Agent_Instance, m: domain.Cha
 	write_handler_json_string(&b, m.message_id)
 	strings.write_string(&b, "\",\"message_type\":\"")
 	write_handler_json_string(&b, m.message_type)
+	strings.write_string(&b, "\",\"origin\":\"")
+	write_handler_json_string(&b, m.content_origin)
 	strings.write_string(&b, "\",\"body_preview\":\"")
 	write_handler_json_string(&b, chat_event_preview(m.body, 140))
 	strings.write_string(&b, "\",\"fetch_required\":true,\"fetch_kind\":\"chat_message\",\"fetch_id\":\"")
@@ -487,6 +492,7 @@ agent_action_chat_send_to_agent_handler :: proc(ctx: rawptr, req: Request) -> Re
 	params := json_object_raw(req.body, "params")
 	target := json_string(params, "to_instance")
 	if target == "" do target = json_string(params, "target_agent_instance_id")
+	if cerr := agent_service.sandbox_require_own_chain_instance(h.agents, inst, target); cerr.code != .None do return respond_error(cerr, req.request_id)
 	metadata_json := ""
 	options := json_array_optional(params, "options")
 	action_ids := json_array_optional(params, "action_ids")
@@ -1101,6 +1107,7 @@ agent_action_task_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	// including one in a chain it is not a member of.
 	task, got, err := taskchain_service.get_task_for_read(h.taskchains, auth, task_id)
 	if !got do return respond_error(err, req.request_id)
+	if cerr := agent_service.sandbox_require_own_chain(h.agents, inst, string(task.chain_id)); cerr.code != .None do return respond_error(cerr, req.request_id)
 	deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth, task.chain_id)
 	publish_agent_action(h, inst, "task_show", "opened a task")
 	tch := Taskchain_Handlers{auth = h.auth, taskchains = h.taskchains, agents = h.agents, event_bus = h.event_bus, task_engine = h.task_engine}
@@ -1118,6 +1125,7 @@ agent_action_task_comments_handler :: proc(ctx: rawptr, req: Request) -> Respons
 	params := json_object_raw(req.body, "params")
 	task_id := domain.Task_ID(json_string(params, "task_id"))
 	if strings.trim_space(string(task_id)) == "" do return respond_error(domain.domain_error(.Validation_Failed, "task_id is required"), req.request_id)
+	if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, task_id); cerr.code != .None do return respond_error(cerr, req.request_id)
 	publish_agent_action(h, inst, "task_comments", "read task comments")
 	last := 0
 	if v := strings.trim_space(json_string(params, "last")); v != "" { if n, parsed := strconv.parse_int(v); parsed { last = n } }
@@ -1143,6 +1151,7 @@ agent_action_task_list_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	chain_id := strings.trim_space(json_string(params, "chain_id"))
 	if chain_id == "" do chain_id = inst.chain_id
 	if strings.trim_space(chain_id) == "" do return respond_error(domain.domain_error(.Validation_Failed, "no chain for this instance; pass chain_id"), req.request_id)
+	if cerr := agent_service.sandbox_require_own_chain(h.agents, inst, chain_id); cerr.code != .None do return respond_error(cerr, req.request_id)
 	tasks, err := taskchain_service.list_tasks(h.taskchains, auth, domain.Task_Chain_ID(chain_id))
 	if err.code != .None do return respond_error(err, req.request_id)
 	deps, _ := taskchain_service.list_chain_dependencies(h.taskchains, auth, domain.Task_Chain_ID(chain_id))
@@ -1160,6 +1169,7 @@ agent_action_task_comment_handler :: proc(ctx: rawptr, req: Request) -> Response
 	if !ok do return resp
 	params := json_object_raw(req.body, "params")
 	notify := json_array_of_strings_raw(params, "notify")
+	if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, domain.Task_ID(json_string(params, "task_id"))); cerr.code != .None do return respond_error(cerr, req.request_id)
 	comment, notified, saved, err := taskchain_service.comment_task(h.taskchains, auth, taskchain_service.Task_Comment_Input{task_id = domain.Task_ID(json_string(params, "task_id")), body = json_string(params, "body"), notify = notify})
 	if !saved do return respond_error(err, req.request_id)
 	publish_agent_action(h, inst, "task_comment", fmt.tprintf("commented: %s", json_string(params, "body")))
@@ -2098,10 +2108,17 @@ agent_action_workflow_define_handler :: proc(ctx: rawptr, req: Request) -> Respo
 d_created_or_empty :: proc(s: string) -> string { return s }
 
 
+// action_taskchain_repo is nil when the handlers carry no taskchain service
+// (some unit fixtures); the sandbox checks then fail closed.
+action_taskchain_repo :: proc(h: ^Agent_Action_Handlers) -> ^iface.Taskchain_Repository {
+	if h == nil || h.taskchains == nil do return nil
+	return h.taskchains.repo
+}
+
 // Explicit claims preserve authenticated actor identity separately from target.
 agent_action_lease_claim_handler :: proc(ctx: rawptr, req: Request) -> Response {
     h := (^Agent_Action_Handlers)(ctx)
-    auth, _, ok, resp := require_instance_action_auth(h, req)
+    auth, inst, ok, resp := require_instance_action_auth(h, req)
     if !ok do return resp
     if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
     params := verbatim_params(req.body)
@@ -2109,6 +2126,12 @@ agent_action_lease_claim_handler :: proc(ctx: rawptr, req: Request) -> Response 
         task_id = domain.Task_ID(json_string(params, "task_id")), instance_id = json_string(params, "instance_id"),
         reason = json_string(params, "reason"), request_id = json_string(params, "request_id"),
         expected_generation = i64(jsonx.extract_int(params, "expected_generation", 0, true)), vcs_base = json_string(params, "vcs_base"),
+    }
+    // Sandboxed callers claim (or transfer) only within their own chain, and
+    // only for instances of that chain.
+    if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, input.task_id); cerr.code != .None do return respond_error(cerr, req.request_id)
+    if input.instance_id != "" && input.instance_id != inst.agent_instance_id {
+        if cerr := agent_service.sandbox_require_own_chain_instance(h.agents, inst, input.instance_id); cerr.code != .None do return respond_error(cerr, req.request_id)
     }
     res: taskv2.Lease_Claim_Result
     claimed: bool

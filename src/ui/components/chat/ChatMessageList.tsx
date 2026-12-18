@@ -2,6 +2,7 @@ import { useSpokenReplyProgress } from './useSpokenReplyProgress';
 import { useCallSnapshot, useReadAloudProvider } from '../voice/CallProvider';
 import { canReadMessage, useMessagePlayback } from './useMessagePlayback';
 import { InterruptedVoiceBody, VoiceBadge } from '../voice/VoiceMessage';
+import { SandboxOriginBadge, isSandboxOrigin } from '../agents/SandboxOriginBadge';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode, RefObject, UIEvent } from 'react';
 import { useSelector } from 'react-redux';
@@ -1382,6 +1383,7 @@ export default function ChatMessageList({
                         <MessageCopyButton debugId={`${debugPrefix}-message-copy-btn-${message.messageId}`} body={message.body} className={`rounded-full border border-subtle bg-surface/80 shadow-lg${replyMotion === 'settled' ? ' reply-chrome-in' : ''}`} />
                       )}
                       {(voice?.source === 'call' || voice?.source === 'typed' || voice?.reply || interrupted) && <VoiceBadge interrupted={interrupted} />}
+                      {isSandboxOrigin(message.origin) && <SandboxOriginBadge debugId={`${debugPrefix}-message-${message.messageId}-sandbox-origin`} />}
                       {renderMessageMeta ? renderMessageMeta(message) : null}
                       {timestamp.label ? <time data-debug-id={`${debugPrefix}-message-${message.messageId}-time`} dateTime={timestamp.iso} title={timestamp.iso} className={replyMotion === 'settled' ? 'reply-meta-in' : undefined}>{timestamp.label}</time> : null}
                       {message.isUser && delivery.glyph ? (

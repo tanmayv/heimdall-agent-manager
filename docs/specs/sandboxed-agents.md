@@ -163,12 +163,12 @@ flowchart TB
 | `agent.vault.{status,seal,open,call}` (see the limit below), `agent.start_success`, `agent.activity.report`, `agent.extension.{event,status}` | `agent.lease.transfer`, `agent.task.{create,update,depend}`, `agent.extension.permission*`, `supervisor.*`, `desktop.*`, `wrapper.*` |
 | `agent.recall` / `agent.search`, rewritten **by the bridge** to the own project (or, without one, the own chain) and the task-chain/task/comment/message scopes | caller-chosen `project_ids`/`chain_ids`/`task_ids`/`near_*`, memory/topic and Hub-only scopes |
 
-**Deferred to M1.9** (`task_18f24f5eca8e1bed` follow-up, tracked):
-- **Own-chain confinement:** `task.*`, `lease.claim/switch` and `chat.send` targets (C6) limited to the channel's own chain, with any call naming another instance, chain or bridge refused.
-- **`origin: sandbox` stamping:** applied by the hub.
-- **Audit events:** `capability_refused` and per-call `search` events emitted to `sandbox_events` (M1.7).
-
-Until M1.9 lands, the hub's existing ownership and role checks are the only cross-chain guard for those verbs.
+**As implemented in M1.9:**
+- **Own-chain confinement, two layers:**
+  - **Bridge** (`SANDBOX_CONFINED_METHODS`: `task.{show,fetch,comment,comments,readiness}`, `lease.{claim,switch}`, `chat.send`): a param at any depth that names another chain (`chain_id`, `chain_ids`, `near_chain_id`), another instance (`instance_id`, `agent_instance_id`, `holder_instance_id`) or **any** bridge (`bridge_id`, `bridge`, `bridge_ids`) is refused with `capability_refused` before routing.
+  - **Hub:** for an instance whose **current launch is sandboxed**, the target must be in the instance's own chain. The hub learns this from its own `agent_instance_launch_modes` record (matching `run_count`), never from the bridge or the request. That covers the task of `task.*` and `lease.claim`/transfer, the chain of `task.list`, every task (`output:`, `facet:`) and directory (`dir:`) a `task.fetch` ref names, and the recipient of an agent-to-agent `chat.send` (C6) (`src/hub/service/agent/sandbox_confinement.odin`). `lease.switch` already requires the current lease's chain, and chat to the user stays allowed. Refusals are HTTP 403 `capability_refused`. Host-mode instances are unaffected.
+- **`origin: sandbox` provenance:** the hub stamps `origin = "sandbox"` (decided by the same launch-mode record) on chat messages, task comments and every task event the instance writes (submit, handoff, block, review, comment). It is stored as `content_origin` (migration 391, because `chat_messages.origin` already names the inbound channel) and returned as `origin` in their wire JSON, and the UI shows a small "sandbox" badge next to the author.
+- **Audit events from the gate:** every refusal on the channel is a `capability_refused` event, sharing the per-box refusal rate gate (60 per minute plus one summary), with a sealed detail of `{method, reason}`. Every admitted `recall`/`search` is a `search` event with a sealed detail of `{method, query, scopes}`.
 
 **Resource bounds:** at most 16 requests in flight per channel (more are answered `busy`), and request frames are at most 1 MiB.
 
@@ -321,7 +321,20 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Hub table**, reported by the bridge over the existing WS.
 - **Plaintext metadata (schedulable, countable):** `event_id`, `instance_id`, `chain_id`, `project_id`, `bridge_id`, `kind` (`spawn`, `ready`, `stop`, `checkpoint`, `egress_allow`, `egress_deny`, `capability_refused`, `search`, `limit_hit`, `launch_failed`), `decision`, `ts`, `count`.
 - **Sealed (`vault:v2`, sealed by the host bridge):** human-content details: hostnames, commands, paths, search queries, error text.
-- The bridge also keeps a local log for offline diagnosis. The UI shows a per-instance timeline.
+- **Where each kind is emitted (M1.4, M1.5, M1.9):**
+
+| Kind | Emitted by | Decision / detail |
+|---|---|---|
+| `spawn` | policy load at launch | `ok`; the effective policy summary |
+| `launch_failed` | policy load, spawn refusals | `refused`; the reason |
+| `ready` | channel attach (the box is up, the CLI starts) | `ok`; `{type:"box_ready", image}` |
+| `stop` | the box's wrapper record, read after agent stop (reap) **or** the PTY exit; reported once per box | `ok` / `failed` / `killed` (OOM) / `timeout`; `{type:"box_stop", exit_code, oom_killed, timed_out, stopped, reaped, duration_ms, log_file}` |
+| `limit_hit` | the same record, when a limit killed the box (memory, wall clock); the model endpoint for rpm/token caps | `killed` / `timeout` for the box, `{type:"box_limit", limit, …}`; `deny` from the model endpoint, with the refused request |
+| `checkpoint` | bundle ingest | `ok`; `{ref, head}` |
+| `egress_allow` / `egress_deny` | the egress proxy and model endpoint | host, port, reason |
+| `capability_refused`, `search` | the channel gate (above) | method, reason / query |
+
+- **Bridge-local lifecycle log:** every `spawn`, `ready`, `stop`, `limit_hit` and `launch_failed` is also appended, in **plaintext**, to `sandbox-logs/events-<YYYY-MM-DD>.jsonl` in the bridge run dir (`0600`, host only). So "why did it die" is answerable with the hub unreachable or the vault locked. The daily files share the sandbox-logs retention (14 days, 200 MB). Boundary events are not copied there: they are numerous and carry box input. Together with the per-box `sandbox-logs/<instance>.jsonl` records and saved output (§5.2), this is the offline diagnosis trail. The UI shows a per-instance timeline.
 
 ## 6. Milestones
 

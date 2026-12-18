@@ -10,6 +10,13 @@ EXECUTION_MODE_SANDBOX :: "sandbox"
 // A chain with no explicit mode inherits its project's.
 EXECUTION_MODE_INHERIT :: ""
 
+// Content provenance (M1.9): chat messages, task comments and task events written
+// by an instance whose current generation runs sandboxed carry this origin; host
+// and human content carry CONTENT_ORIGIN_HOST (""). Decided by the hub from the
+// recorded launch mode, never from anything the caller sends.
+CONTENT_ORIGIN_HOST    :: ""
+CONTENT_ORIGIN_SANDBOX :: "sandbox"
+
 // Lease refusal and placement codes (spec §2, §5.1).
 EXECUTION_REFUSAL_SANDBOX_REQUIRED    :: "sandbox_required"
 EXECUTION_CAUSE_SANDBOX_UNAVAILABLE   :: "sandbox_unavailable"

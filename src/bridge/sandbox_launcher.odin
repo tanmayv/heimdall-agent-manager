@@ -364,7 +364,9 @@ bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Age
 	if !ok do return false
 	b := bridge_sandbox_retain_boundary(spec.instance_id)
 	defer bridge_sandbox_boundary_release(b)
-	return bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, b)
+	if !bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, b) do return false
+	bridge_sandbox_event_emit("ready", spec.instance_id, spec.chain_id, spec.project_id, "ok", sandbox_ready_detail(spec.image_ref))
+	return true
 }
 
 // bridge_sandbox_try_attach handles agent.sandbox.attach on a bridge.sock
@@ -454,12 +456,15 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
 		}
 	}
+	chain_id, project_id := bridge_sandbox_launch_scope(instance_id)
 	bridge_sandbox_vcs_forget(instance_id)
 	bridge_sandbox_forget_launch(instance_id)
 	bridge_sandbox_channel_close(instance_id)
 	if !sandboxed do return
 	if sandbox_container_reaper != nil do sandbox_container_reaper(instance_id)
 	if marker != "" do _ = os.remove(marker)
+	// The reap wrote the box's record: report its end (once per box, §5.10).
+	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id)
 }
 
 // sandbox_orphan_lister lists this bridge's boxes (fake in tests).

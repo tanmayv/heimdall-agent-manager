@@ -9,6 +9,7 @@ import { useFetchChainTaskCommentsQuery } from '../../api/endpoints/tasks';
 import { useIsMobile } from '../shell/responsive';
 import { stripArtifactLinks } from '../../utils/artifactUpload';
 import { replaceVaultTokens } from '../../utils/vaultCrypto.ts';
+import { SandboxOriginBadge, isSandboxOrigin } from '../agents/SandboxOriginBadge';
 
 // artifactIdsFromText mirrors the helper in TaskChainOverview; kept local so this
 // component is self-contained.
@@ -201,7 +202,8 @@ export const TaskCommentsThread: React.FC<{
               displayName={comment.authorDisplayName || comment.author_display_name || ''}
               userId={comment.authorUserId || comment.author_user_id || ''}
               debugId={`taskchain-task-comment-author-${taskId}-${idx}`}
-            />:
+            />
+            {isSandboxOrigin(comment.origin) && <> <SandboxOriginBadge debugId={`taskchain-task-comment-sandbox-origin-${taskId}-${idx}`} /></>}:
           </div>
           <div className="mt-1 text-primary">
             <TaskCommentBody body={comment.body || ''} debugId={`taskchain-task-comment-body-${taskId}-${idx}`} />
