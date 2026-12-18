@@ -77,3 +77,25 @@ test_sandbox_event_repo_prune_before :: proc(t: ^testing.T) {
 	for &e in left do domain.sandbox_event_destroy(&e)
 	delete(left)
 }
+
+// Chunks are each atomic: a bad row in the second chunk leaves the first chunk
+// committed and reports exactly how many rows went in.
+@(test)
+test_sandbox_event_repo_reports_committed_rows_on_chunk_failure :: proc(t: ^testing.T) {
+	conn, mig_ok := tmpl_clone_migrated(t)
+	testing.expect(t, mig_ok, "migrated template clone ok")
+	defer close(&conn)
+	testing.expect(t, exec(&conn, "INSERT INTO bridges (bridge_id, owner_user_id, created_at, updated_at) VALUES ('brg_mine','u_me','t','t');"), "bridges")
+	impl := Sandbox_Event_Repo_SQLite{}
+	repo := new_sandbox_event_repository(&impl, &conn)
+	events := make([]domain.Sandbox_Event, 300, context.temp_allocator)
+	for i in 0..<300 do events[i] = {bridge_id = "brg_mine", agent_instance_id = "inst_1", kind = "spawn", ts_ms = i64(i), received_at = 10}
+	events[280].detail_sealed = "evil.example.com" // refused by the CHECK, in chunk 2
+	n, err := iface.sandbox_event_insert_batch(&repo, events)
+	testing.expect(t, err.code != domain.Error_Code.None, "chunk 2 refused")
+	testing.expect_value(t, n, SANDBOX_EVENT_INSERT_CHUNK)
+	got, _ := iface.sandbox_event_list_by_instance(&repo, "u_me", "inst_1", 1000, 0)
+	testing.expect_value(t, len(got), SANDBOX_EVENT_INSERT_CHUNK)
+	for &e in got do domain.sandbox_event_destroy(&e)
+	delete(got)
+}

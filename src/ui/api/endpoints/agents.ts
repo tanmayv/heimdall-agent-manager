@@ -635,10 +635,12 @@ export const agentsApi = heimdallApi.injectEndpoints({
     }),
     // Sandbox audit timeline (docs/specs/sandboxed-agents.md §5.10). Details stay
     // vault-sealed on the wire; the view decrypts them with the user's key.
-    listInstanceSandboxEvents: build.query<{ launchMode: LaunchMode | null; events: SandboxEvent[] }, { instanceId: string }>({
-      queryFn: async ({ instanceId }) => {
+    // `limit: 1` serves callers that only need the launch mode (the chat pill).
+    listInstanceSandboxEvents: build.query<{ launchMode: LaunchMode | null; events: SandboxEvent[] }, { instanceId: string; limit?: number }>({
+      queryFn: async ({ instanceId, limit }) => {
         try {
-          const data = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}/sandbox-events`);
+          const qs = limit ? `?limit=${encodeURIComponent(String(limit))}` : '';
+          const data = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}/sandbox-events${qs}`);
           return { data: { launchMode: normalizeLaunchMode(data?.launch_mode), events: normalizeSandboxEvents(data?.events) } };
         } catch (error: any) { return { error: customQueryError(error) as any }; }
       },

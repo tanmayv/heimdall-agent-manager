@@ -57,7 +57,7 @@ test('event kinds have human labels and tones', () => {
 
 type Hub = Record<string, { launch_mode: string; events: any[] }>;
 
-async function withDom(hub: Hub, run: (env: { store: any; render: (el: React.ReactElement) => Promise<HTMLElement>; gets: string[] }) => Promise<void>) {
+async function withDom(hub: Hub, run: (env: { store: any; render: (el: React.ReactElement) => Promise<HTMLElement>; gets: string[]; urls: string[] }) => Promise<void>) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/', pretendToBeVisual: true });
   const names = ['window', 'document', 'HTMLElement', 'Node', 'Element', 'navigator', 'IS_REACT_ACT_ENVIRONMENT', 'fetch',
     'requestAnimationFrame', 'cancelAnimationFrame'];
@@ -70,9 +70,12 @@ async function withDom(hub: Hub, run: (env: { store: any; render: (el: React.Rea
   install('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 1));
   install('cancelAnimationFrame', (id: any) => clearTimeout(id));
   const gets: string[] = [];
+  const urls: string[] = [];
   install('fetch', async (input: any) => {
-    const path = new URL(String(input?.url ?? input), 'http://localhost').pathname;
+    const full = new URL(String(input?.url ?? input), 'http://localhost');
+    const path = full.pathname;
     gets.push(path);
+    urls.push(path + full.search);
     const m = /\/agent-instances\/([^/]+)\/sandbox-events$/.exec(path);
     const body = m && hub[decodeURIComponent(m[1])] ? { data: hub[decodeURIComponent(m[1])] } : { error: { code: 'not_found' } };
     const status = m && hub[decodeURIComponent(m[1])] ? 200 : 404;
@@ -90,7 +93,7 @@ async function withDom(hub: Hub, run: (env: { store: any; render: (el: React.Rea
     return host;
   };
   try {
-    await run({ store, render, gets });
+    await run({ store, render, gets, urls });
   } finally {
     for (const r of roots) await act(async () => r.unmount());
     for (const n of names) {
@@ -123,10 +126,20 @@ test('the pill badges each instance by its launch mode, not its chain', async ()
   });
 });
 
-test('no pill while the launch mode is unknown (fetch failed)', async () => {
+test('an unknown launch mode (fetch failed) is badged as host, never hidden', async () => {
   await withDom({}, async ({ render }) => {
     const host = await render(React.createElement(InstanceExecutionModePill, { instanceId: 'inst_missing' }));
-    assert.equal(pillMode(host), null);
+    assert.equal(pillMode(host), 'host');
+    assert.equal(host.querySelector('[data-debug-id="conversation-thread-execution-pill"]')?.getAttribute('data-execution-mode-known'), 'false');
+    assert.match(host.querySelector('[data-debug-id="conversation-thread-execution-pill"]')?.getAttribute('title') ?? '', /unknown/);
+  });
+});
+
+test('the pill asks only for the launch mode (limit=1)', async () => {
+  const hub: Hub = { inst_worker: { launch_mode: 'sandbox', events: [] } };
+  await withDom(hub, async ({ render, urls }) => {
+    await render(React.createElement(InstanceExecutionModePill, { instanceId: 'inst_worker' }));
+    assert.ok(urls.some((u) => u.endsWith('/inst_worker/sandbox-events?limit=1')), urls.join(','));
   });
 });
 
@@ -150,6 +163,11 @@ test('timeline list renders labels, counts and the injected detail; host shows t
 
     const hostList = await render(React.createElement(SandboxTimelineList, { events: [], launchMode: 'host' }));
     assert.ok(hostList.querySelector('[data-debug-id="sandbox-timeline-host"]'));
+    // Relaunched on the host: earlier sandbox events stay visible under the notice.
+    const hostWithHistory = await render(React.createElement(SandboxTimelineList, { events, launchMode: 'host', renderDetail: () => null }));
+    assert.ok(hostWithHistory.querySelector('[data-debug-id="sandbox-timeline-host"]'));
+    assert.equal(hostWithHistory.querySelectorAll('[data-debug-id="sandbox-timeline-event"]').length, 2);
+    assert.match(hostWithHistory.textContent ?? '', /earlier sandboxed runs/);
     const empty = await render(React.createElement(SandboxTimelineList, { events: [], launchMode: 'sandbox' }));
     assert.ok(empty.querySelector('[data-debug-id="sandbox-timeline-empty"]'));
   });

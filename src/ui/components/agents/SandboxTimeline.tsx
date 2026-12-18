@@ -48,17 +48,21 @@ export function SandboxTimelineList({
   launchMode: LaunchMode | null;
   renderDetail?: RenderDetail;
 }) {
-  if (launchMode === 'host') {
-    return (
-      <div data-debug-id="sandbox-timeline-host" className="text-[12px] text-warning">
-        This instance runs on the host with full machine access, so there is no sandbox activity to show.
-      </div>
-    );
-  }
+  // Host now, but earlier sandbox runs may have left events (launch_failed,
+  // limit_hit, stop): show them under the notice, never hide them.
+  const hostNotice = launchMode === 'host' ? (
+    <div data-debug-id="sandbox-timeline-host" className="text-[12px] text-warning">
+      {events.length === 0
+        ? 'This instance runs on the host with full machine access, so there is no sandbox activity to show.'
+        : 'This instance now runs on the host with full machine access. Events below are from earlier sandboxed runs.'}
+    </div>
+  ) : null;
   if (events.length === 0) {
-    return <div data-debug-id="sandbox-timeline-empty" className="text-[12px] text-muted">No sandbox activity recorded for this instance.</div>;
+    return hostNotice ?? <div data-debug-id="sandbox-timeline-empty" className="text-[12px] text-muted">No sandbox activity recorded for this instance.</div>;
   }
   return (
+    <div className="flex flex-col gap-2">
+    {hostNotice}
     <ol data-debug-id="sandbox-timeline" className="flex flex-col gap-1.5">
       {events.map((e) => {
         const { label, tone } = sandboxEventLabel(e.kind);
@@ -74,6 +78,7 @@ export function SandboxTimelineList({
         );
       })}
     </ol>
+    </div>
   );
 }
 
@@ -88,15 +93,21 @@ export function SandboxTimeline({ instanceId }: { instanceId: string }) {
   return <SandboxTimelineList events={probe.data?.events ?? []} launchMode={probe.data?.launchMode ?? null} />;
 }
 
-/** "Full machine access" / "Sandboxed" pill for one instance's actual launch mode. */
-export function ExecutionModePill({ launchMode }: { launchMode: LaunchMode | null }) {
-  if (!launchMode) return null;
-  const badge = executionModeBadge(launchMode);
+/**
+ * "Full machine access" / "Sandboxed" pill for one instance's actual launch mode.
+ * `unknown` (the mode could not be read) is badged as host: REQ-SBX-1 never lets
+ * full machine access go unbadged.
+ */
+export function ExecutionModePill({ launchMode, unknown = false }: { launchMode: LaunchMode | null; unknown?: boolean }) {
+  if (!launchMode && !unknown) return null;
+  const badge = executionModeBadge(launchMode ?? 'host');
+  const tooltip = launchMode ? badge.tooltip : `Launch mode unknown; assume full machine access. ${badge.tooltip}`;
   return (
     <span
       data-debug-id="conversation-thread-execution-pill"
       data-execution-mode={badge.kind}
-      title={badge.tooltip}
+      data-execution-mode-known={launchMode ? 'true' : 'false'}
+      title={tooltip}
       aria-label={badge.label}
       className={badge.kind === 'host'
         ? 'inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning'
@@ -110,6 +121,9 @@ export function ExecutionModePill({ launchMode }: { launchMode: LaunchMode | nul
 
 /** Pill wired to the hub: the instance's recorded launch mode. */
 export function InstanceExecutionModePill({ instanceId }: { instanceId: string }) {
-  const query = useListInstanceSandboxEventsQuery({ instanceId }, { skip: !instanceId });
-  return <ExecutionModePill launchMode={query.data?.launchMode ?? null} />;
+  const query = useListInstanceSandboxEventsQuery({ instanceId, limit: 1 }, { skip: !instanceId });
+  // Nothing while loading; after a failure (or an older hub without launch_mode)
+  // fall back to the host badge.
+  const settled = query.isError || (query.isSuccess && !query.data?.launchMode);
+  return <ExecutionModePill launchMode={query.data?.launchMode ?? null} unknown={settled} />;
 }

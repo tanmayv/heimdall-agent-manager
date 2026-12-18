@@ -14,11 +14,12 @@ new_sandbox_event_repository :: proc(impl: ^Sandbox_Event_Repo_SQLite, conn: ^Co
 	return iface.Sandbox_Event_Repository{ctx = rawptr(impl), insert_batch = sandbox_event_insert_batch_sqlite, list_by_instance = sandbox_event_list_by_instance_sqlite, prune_before = sandbox_event_prune_before_sqlite}
 }
 
-// insert_batch writes the batch as multi-row INSERTs (one statement per chunk =
-// one implicit transaction, as bridge_log_events: no explicit BEGIN on the shared
-// connection). Rows were validated at ingest; any failure (busy, a CHECK the
-// validation missed) returns an error so the caller keeps the events rather than
-// silently dropping the audit trail.
+// insert_batch writes the batch as multi-row INSERTs, one statement (= one
+// implicit transaction, as bridge_log_events: no explicit BEGIN on the shared
+// connection) per SANDBOX_EVENT_INSERT_CHUNK rows. Each chunk is all or nothing;
+// on a failure (busy, a CHECK the ingest validation missed) it returns the
+// number of rows already committed by earlier chunks plus the error, so the
+// caller retries only events[n:] and never duplicates committed rows.
 SANDBOX_EVENT_INSERT_CHUNK :: 256
 
 sandbox_event_insert_batch_sqlite :: proc(ctx: rawptr, events: []domain.Sandbox_Event) -> (int, domain.Domain_Error) {
