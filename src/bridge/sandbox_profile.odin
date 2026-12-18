@@ -36,13 +36,19 @@ SANDBOX_PROVIDER_SETTINGS_MAX_BYTES :: 16 * 1024
 SANDBOX_PROVIDER_SETTINGS_FILE :: "provider-settings.json"
 
 // SANDBOX_CHANNEL_OPTIONAL_METHODS: what a profile may add to the M1 profile
-// (SANDBOX_CHANNEL_METHODS). Anything else stays refused whatever the profile
-// says: task authoring, lease transfer, fleet and instance control, user
-// verdicts, memory/topic reads (C8), browser, secure forms, host shell and apps.
-// artifact.list is left out: it is account-wide, not confined to the own chain.
+// (SANDBOX_CHANNEL_METHODS). Only verbs whose reach is already confined:
+//   agent.artifact.create  the hub pins chain, task and project to the
+//                          instance's own (agent_action_artifact_create_handler)
+//   agent.memory.propose   a pending proposal the owner must approve; the bridge
+//                          pins its scope to the channel's project
+// Anything else stays refused whatever the profile says. The by-id artifact
+// verbs (show/content/versions/update) and artifact.list reach every artifact
+// of the account (owner check only), so they would lift the own-chain read
+// bound vault.open relies on (§5.3, C7); also refused: task authoring, lease
+// transfer, fleet and instance control, user verdicts, memory/topic reads
+// (C8), browser, secure forms, host shell and apps.
 SANDBOX_CHANNEL_OPTIONAL_METHODS :: []string{
-	"agent.artifact.create", "agent.artifact.update", "agent.artifact.show",
-	"agent.artifact.content", "agent.artifact.versions",
+	"agent.artifact.create",
 	"agent.memory.propose",
 }
 
@@ -88,6 +94,9 @@ Sandbox_Profile :: struct {
 // an object under SANDBOX_PROVIDER_SETTINGS_MAX_BYTES. Strings land in the heap.
 sandbox_profile_parse :: proc(document: string) -> (p: Sandbox_Profile, ok: bool, reason: string) {
 	ta := context.temp_allocator
+	// A typo in a restricting control must not silently give the defaults:
+	// unknown keys in the three sections, and a null list, are refused.
+	if why := sandbox_profile_keys_check(document); why != "" do return {}, false, why
 	Lists :: struct {
 		tools:   struct { allow: Maybe([]string) },
 		ham_ctl: struct { allow: Maybe([]string) },
@@ -124,6 +133,28 @@ sandbox_profile_parse :: proc(document: string) -> (p: Sandbox_Profile, ok: bool
 		}
 	}
 	return p, true, ""
+}
+
+@(private = "file")
+SANDBOX_PROFILE_SECTION_KEYS :: [][2]string{{"tools", "allow"}, {"ham_ctl", "allow"}, {"provider", "settings"}}
+
+@(private = "file")
+sandbox_profile_keys_check :: proc(document: string) -> string {
+	value, perr := json.parse(transmute([]byte)document, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if perr != .None do return "not valid JSON for the sandbox policy"
+	root, is_obj := value.(json.Object)
+	if !is_obj do return "the sandbox policy must be a JSON object"
+	for pair in SANDBOX_PROFILE_SECTION_KEYS {
+		section, has := root[pair[0]]
+		if !has do continue
+		obj, sec_obj := section.(json.Object)
+		if !sec_obj do return fmt.tprintf("%s must be an object", pair[0])
+		for key, v in obj {
+			if key != pair[1] do return fmt.tprintf("unknown key %s.%s in the sandbox profile (only %s.%s)", pair[0], key, pair[0], pair[1])
+			if _, is_null := v.(json.Null); is_null do return fmt.tprintf("%s.%s must not be null (omit it for the default)", pair[0], key)
+		}
+	}
+	return ""
 }
 
 @(private = "file")

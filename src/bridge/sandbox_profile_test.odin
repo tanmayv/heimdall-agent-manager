@@ -27,8 +27,7 @@ contains_str :: proc(xs: []string, x: string) -> bool {
 // this golden list and of spec §5.11. Every entry is a real route, none is in the
 // M1 profile, and the verbs a box must never get are not in it.
 SANDBOX_CHANNEL_OPTIONAL_METHODS_GOLDEN :: []string{
-	"agent.artifact.create", "agent.artifact.update", "agent.artifact.show",
-	"agent.artifact.content", "agent.artifact.versions",
+	"agent.artifact.create",
 	"agent.memory.propose",
 }
 
@@ -43,7 +42,9 @@ test_sandbox_profile_optional_verbs_pinned :: proc(t: ^testing.T) {
 	}
 	never := []string{"agent.task.create", "agent.task.update", "agent.lease.transfer", "agent.memory.list", "agent.memory.show",
 	                  "agent.topic.show", "agent.artifact.list", "agent.browser.open", "agent.shell.start", "agent.task_chain.publish",
-	                  "agent.agents.instance_force_stop", "agent.cards.create"}
+	                  "agent.agents.instance_force_stop", "agent.cards.create",
+	                  // by id, account-wide (owner check only): would lift the own-chain read bound
+	                  "agent.artifact.show", "agent.artifact.content", "agent.artifact.versions", "agent.artifact.update"}
 	for m in never do testing.expectf(t, !sandbox_optional_method(m), "%s can never be enabled by a profile", m)
 }
 
@@ -65,7 +66,7 @@ test_sandbox_profile_parse_defaults_and_refusals :: proc(t: ^testing.T) {
 	for p in ([]string{"/usr/local/bin/npm", "/usr/local/lib/node_modules/npm", "/opt/yarn-v1.22.22", "/usr/bin/rg", "/usr/bin/make"}) do testing.expectf(t, contains_str(masks, p), "%s masked (not listed)", p)
 	for p in ([]string{"/usr/bin/python3", "/usr/bin/pip", "/usr/lib/python3.14", "/usr/bin/jq"}) do testing.expectf(t, !contains_str(masks, p), "%s present (listed)", p)
 	testing.expect(t, bridge_sandbox_method_enabled(b, "agent.artifact.create"), "listed verb enabled")
-	testing.expect(t, !bridge_sandbox_method_enabled(b, "agent.artifact.update"), "unlisted optional verb stays off")
+	testing.expect(t, !bridge_sandbox_method_enabled(b, "agent.memory.propose"), "unlisted optional verb stays off")
 	testing.expect_value(t, bridge_sandbox_provider_settings(b), `{"permissions":{"deny":["Bash(curl:*)"]}}`)
 	summary := bridge_sandbox_policy_summary(b)
 	testing.expectf(t, strings.contains(summary, "tools [python3, jq]") && strings.contains(summary, "ham-ctl extra [agent.artifact.create]") && strings.contains(summary, "provider settings 41 bytes"), "spawn event names the profile: %s", summary)
@@ -76,6 +77,10 @@ test_sandbox_profile_parse_defaults_and_refusals :: proc(t: ^testing.T) {
 		`{"ham_ctl":{"allow":["agent.task.create"]}}`, `{"ham_ctl":{"allow":["agent.lease.transfer"]}}`,
 		`{"ham_ctl":{"allow":["agent.memory.list"]}}`, `{"ham_ctl":{"allow":["agent.chat.send"]}}`,
 		`{"provider":{"settings":"x"}}`, `{"provider":{"settings":[1]}}`, `{"provider":"x"}`,
+		// typos and unknown keys in a restricting control fail closed
+		`{"tools":{"alow":[]}}`, `{"tools":{"deny":["npm"]}}`, `{"provider":{"setting":{"x":1}}}`,
+		`{"ham_ctl":{"allow":[],"extra":1}}`, `{"tools":{"allow":null}}`, `{"tools":[]}`,
+		`{"ham_ctl":{"allow":["agent.artifact.show"]}}`, `{"ham_ctl":{"allow":["agent.artifact.update"]}}`,
 		fmt.tprintf(`{{"provider":{{"settings":{{"k":"%s"}}}}}}`, big),
 	}) {
 		bad_ok, _ := bridge_sandbox_policy_apply(b, bad)
@@ -212,8 +217,10 @@ test_sandbox_profile_channel_verbs :: proc(t: ^testing.T) {
 	testing.expect(t, !r1, "enabled by this launch's profile")
 	_, r2, m2 := bridge_sandbox_channel_admit(&plain, "agent.artifact.create", `{"title":"t"}`)
 	testing.expectf(t, r2 && strings.contains(m2, "ham_ctl.allow"), "another launch without it is refused, naming the profile: %s", m2)
-	_, r3, _ := bridge_sandbox_channel_admit(&conn, "agent.artifact.update", `{}`)
-	testing.expect(t, r3, "an optional verb the profile does not list stays refused")
+	_, r3, m3 := bridge_sandbox_channel_admit(&conn, "agent.memory.propose", `{"title":"t"}`)
+	testing.expectf(t, r3 && strings.contains(m3, "ham_ctl.allow"), "an optional verb the profile does not list stays refused: %s", m3)
+	_, r3b, _ := bridge_sandbox_channel_admit(&conn, "agent.artifact.show", `{"artifact_id":"art_x"}`)
+	testing.expect(t, r3b, "by-id artifact reads are never available")
 	_, r4, _ := bridge_sandbox_channel_admit(&conn, "agent.task.create", `{}`)
 	testing.expect(t, r4, "a never-verb stays refused")
 	_, r5, _ := bridge_sandbox_channel_admit(&conn, "agent.artifact.create", `{"title":"t","x":{"on_behalf_of":"user"}}`)
@@ -254,4 +261,28 @@ test_sandbox_profile_loader_refuses_symlinks :: proc(t: ^testing.T) {
 	ok2, reason2 := bridge_sandbox_policy_load(b, filepath.dir(p2))
 	testing.expectf(t, !ok2 && strings.contains(reason2, "symlink"), "symlinked policy file refused: %s", reason2)
 	testing.expect(t, !bridge_sandbox_method_enabled(b, "agent.artifact.create"), "nothing from the symlink target applied")
+}
+
+// memory.propose (when enabled) is pinned to the channel's project: a box cannot
+// propose a global memory or one for another project.
+@(test)
+test_sandbox_profile_memory_propose_scope_pinned :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	d, _ := contracts.provider_descriptor("claude")
+	hash := caller_test_record("inst_sbx_mem", "hlat_sbx_mem")
+	defer caller_test_forget("inst_sbx_mem", hash)
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	ok, _ := bridge_sandbox_policy_apply(b, `{"ham_ctl":{"allow":["agent.memory.propose"]}}`)
+	testing.expect(t, ok, "profile")
+	box, opened := bridge_sandbox_channel_open("inst_sbx_mem", hash, "chain_m", "proj_m", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, opened, "open channel") do return
+	defer { bridge_sandbox_channel_close("inst_sbx_mem"); local_socket.close(box) }
+	conn := Caller_Conn{transport = .Channel, channel_instance = "inst_sbx_mem", channel_token_hash = hash}
+	for params in ([]string{`{"title":"t","scope":"global"}`, `{"title":"t","project_id":"proj_other"}`, `{"title":"t"}`}) {
+		out, r, why := bridge_sandbox_channel_admit(&conn, "agent.memory.propose", params)
+		testing.expectf(t, !r, "admitted: %s", why)
+		testing.expectf(t, strings.contains(out, `"project_id":"proj_m"`) && !strings.contains(out, "global") && !strings.contains(out, "proj_other"), "pinned to the own project: %s", out)
+	}
 }

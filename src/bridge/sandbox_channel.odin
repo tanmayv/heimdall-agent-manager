@@ -362,6 +362,16 @@ bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string)
 	// No enabled verb ever acts for the user.
 	if optional && json_has_key_deep(value, "on_behalf_of") do return "", true, "sandboxed agents cannot act on behalf of the user"
 	switch method {
+	case "agent.memory.propose":
+		// Profile-enabled (M2.1): a box proposes only for its own project, never
+		// global or another project (the owner still approves every proposal).
+		_, project_id, ok := bridge_sandbox_channel_scope(conn.channel_instance, conn.channel_token_hash)
+		if !ok || project_id == "" do return "", true, "memory proposals from a sandbox need the channel's project"
+		delete_key(&object, "scope")
+		object["project_id"] = json.String(project_id)
+		out, merr := json.marshal(object, allocator = ta)
+		if merr != nil do return "", true, "cannot rewrite the memory proposal scope"
+		return string(out), false, ""
 	case "agent.review.post":
 		// A boxed agent never records a verdict for the user (spec §2/§5.3). The
 		// key is checked after JSON decoding, so escaped spellings are caught.
