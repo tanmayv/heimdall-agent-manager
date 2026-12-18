@@ -93,15 +93,39 @@ flowchart TB
 
 ### 5.2 Launch
 **As implemented in M1.2:**
-- **Spawn:** `ham-pty-host` still owns the PTY, but for a sandbox launch it spawns the host wrapper `ham-ctl sandbox launch` (the launch root, so process-tree identity holds).
-- **Attach:** the wrapper calls `agent.sandbox.attach` on `bridge.sock`. The bridge checks the caller's process tree and the pending launch's key, then adopts that connection as the instance's channel.
-- **Run:** the wrapper makes the connection fd 3 and runs `podman run -it … --preserve-fds 1` on the same terminal (`bridge_sandbox_podman_run_args`). It enforces the wall clock and appends an exit record to `sandbox-logs/<instance>.jsonl` (pruned after 14 days).
+- **Spawn:** `ham-pty-host` still owns the PTY, but for a sandbox launch it spawns the host wrapper `ham-ctl sandbox launch` (the launch root, so process-tree identity holds). If a registered sandbox launch cannot be wrapped (for example, the provider argv names a host path outside the run dir), the spawn is refused. It never falls back to the host.
+- **Launch registry:**
+  - `start_agent` registers the launch; a host-mode launch of the same instance drops any earlier registration.
+  - Agent stop drops the registration and closes the channel.
+  - Attach is **one-shot**: the first attach holding the launch's own key claims it.
+- **Attach:**
+  1. The wrapper calls `agent.sandbox.attach` on `bridge.sock`.
+  2. The bridge checks the caller's process tree and the launch key, and adopts the connection as the instance's channel.
+  3. Only then does the bridge reply `ok`.
+
+  Any failed attach closes the connection; it is never served as an ordinary `bridge.sock` client.
+- **Run:**
+  - The wrapper makes the connection fd 3 and runs `podman run -it --init --replace … --preserve-fds 1 -- <image> …` on the same terminal (`bridge_sandbox_podman_run_args`).
+  - There is no `--rm`. Once the box exits, the wrapper records the container's exit code and OOM flag (`podman inspect`), saves its output (`podman logs`) to `sandbox-logs/<instance>-<started_ms>.log`, removes the container, and appends a record to `sandbox-logs/<instance>.jsonl`.
+  - Podman does not report pids-limit hits; they show only as failed forks in the saved output.
+  - Logs are pruned after 14 days, and the oldest files are pruned once the directory exceeds 200 MB.
+- **Stop and wall clock:**
+  - The wall clock and a stop signal (SIGTERM/SIGHUP/SIGINT from `ham-pty-host`) run `podman stop --time 10` on the **container**. A client still running 20 s later is killed.
+  - After the PTY close, agent stop also removes any leftover `heimdall-<instance>` container, and `--replace` clears one at the next launch.
 - **Run dir and shim:** mounted with `:ro,Z`. Without the relabel, SELinux denies `container_t` reads.
-- **Start script:** in the box, the fixed start script starts `ham-ctl sandbox forward`, writes the non-secret CLI seed, and execs the provider CLI by name.
-- **Detection:** the launcher is detected on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). The digest is `HAM_SANDBOX_IMAGE`, stamped by the release build, or the `HEIMDALL_SANDBOX_IMAGE` override.
+- **Mounts:** only the run dir and shim. `/out`, `/host-objects` and the per-instance `/work` volume arrive with M1.4 (box clone and bundle ingest), which is a recorded decision. Until then `/work` is a 1 GB tmpfs. The tmpfs mounts (256 MB HOME, 256 MB `/tmp`, 1 MB channel dir, 1 GB `/work`) are charged to the 4 GB memory limit.
+- **Start script:** in the box, the fixed start script starts `ham-ctl sandbox forward` and **exits (70) if the channel never comes up**. It writes the provider's non-secret seed and execs the provider CLI by name **without fd 3** (`3<&-`), so only the forwarder holds the channel.
+  - The seed is provider descriptor data (`sandbox_seed`: a validated HOME-relative path plus content); Claude Code's is `.claude.json`.
+- **Host paths in the provider argv:** arguments under the host run dir are mapped to `/agent/run`. Any other absolute or `~/` path refuses the launch.
+- **MEMORY.md (C8):** for a sandbox launch the run dir's `MEMORY.md` keeps only agent, project and role memories. Global and bridge-scoped memories (hosts, deploy details, this machine), the knowledge-topic index and the user profile stay on the host. A legacy whole-file `MEMORY.md` becomes the empty file.
+- **Image:**
+  - The launcher runs only the release-stamped digest (`HAM_SANDBOX_IMAGE`). The `HEIMDALL_SANDBOX_IMAGE` override applies only to development builds without a stamp (`contracts.sandbox_image_ref_select`).
+  - Wiring the sandbox-image digest into the release workflow and the signed release manifest is M1.8 (it needs a real release).
+- **Detection:** on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). It runs off the hello path, retries every 5 minutes until it succeeds, and a success re-advertises the bridge's features.
+- **Smoke test:** `scripts/sandbox/smoke-onboarding.py` runs the launcher's exact argv (`scripts/sandbox/launcher-args.json`, which a bridge test keeps equal to the code) on a Linux Podman host. It fails on any onboarding, trust, login or connectivity prompt and checks the channel and identity inside the box.
 - **Platforms:** macOS is out of M1, because the remote Podman client cannot pass fds into the VM.
 
-- The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run --rm -it …` (see §5.8 for flags). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
+- The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run -it …` (see §5.8 for flags; M1.2 drops `--rm` so the exit state and logs are recorded before removal). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
 - **Mounts** (everything else is absent):
 
 | Host path | Box path | Mode |

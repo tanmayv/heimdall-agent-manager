@@ -172,7 +172,37 @@ Provider_Descriptor :: struct {
 	// Patterns are grounded in real CLI output (probe task_18ef08fe06d561b4,
 	// 2026-12-07) or the catalog's existing startup blocked_patterns.
 	fault_rules:            Provider_Fault_Rules,
+	// Non-secret first-run config written into a sandbox box's tmpfs HOME before
+	// the CLI starts (docs/specs/sandboxed-agents.md §5.2, S1 check 4). Empty:
+	// nothing is seeded.
+	sandbox_seed:           Provider_Sandbox_Seed,
 }
+
+Provider_Sandbox_Seed :: struct {
+	path:    string, // HOME-relative file, e.g. ".claude.json" (sandbox_seed_path_valid)
+	content: string, // never a credential: the model endpoint injects auth
+}
+
+// sandbox_seed_path_valid: a plain HOME-relative file path (no leading '/', no
+// '..' segment, no shell or control characters), so the in-box start script can
+// write "$HOME/$path" safely.
+sandbox_seed_path_valid :: proc(path: string) -> bool {
+	if path == "" || len(path) > 128 || path[0] == '/' do return false
+	for c in path do if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/') do return false
+	start := 0
+	for i := 0; i <= len(path); i += 1 {
+		if i == len(path) || path[i] == '/' {
+			seg := path[start:i]
+			if seg == "" || seg == "." || seg == ".." do return false
+			start = i + 1
+		}
+	}
+	return true
+}
+
+// Claude Code's non-secret seed (S1 check 4): without it the interactive CLI
+// blocks on onboarding or exits trying to reach api.anthropic.com directly.
+CLAUDE_SANDBOX_SEED :: `{"hasCompletedOnboarding":true,"theme":"dark","bypassPermissionsModeAccepted":true,"projects":{"/agent/run":{"hasTrustDialogAccepted":true},"/work":{"hasTrustDialogAccepted":true}}}`
 
 // Persistent backing storage (as in acp_provider.odin): descriptors returned by
 // lookup keep pointing at these immutable nested arrays.
@@ -197,6 +227,7 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		config_file = "settings.json", history_dir = "projects",
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Claude_Plugin, extension_dir = "claude-code", extension_marketplace = "heimdall",
+		sandbox_seed = {path = ".claude.json", content = CLAUDE_SANDBOX_SEED},
 		model_probe = .Claude_Control,
 		usage_input_excludes_cache = true,
 		usage_meta_model_key = "_claude/model",

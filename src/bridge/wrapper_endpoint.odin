@@ -219,9 +219,15 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 			if line == "" do continue
 			if inst, sub_ok := bridge_local_subscribe_instance(line, &caller); sub_ok { registered_instance = inst; bridge_wrapper_push_register_unix(inst, client) }
 			// A sandbox wrapper turns this connection into its instance's channel
-			// (sandbox_launcher.odin); the channel owns the socket from here on.
-			if bridge_sandbox_try_attach(line, &caller, client) {
+			// (sandbox_launcher.odin); the channel owns the socket from here on. A
+			// failed attach closes the connection: it is never served as an
+			// ordinary, unprofiled bridge.sock client.
+			switch bridge_sandbox_try_attach(line, &caller, client) {
+			case .Not_Attach:
+			case .Attached:
 				proxy_owned = true
+				return
+			case .Refused:
 				return
 			}
 			bridge_local_request_peer, bridge_local_request_peer_set = client, true
