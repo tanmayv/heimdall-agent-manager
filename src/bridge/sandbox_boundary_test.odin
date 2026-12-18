@@ -580,7 +580,9 @@ test_sandbox_model_endpoint_end_to_end :: proc(t: ^testing.T) {
 // forwarder. Egress: an allowlisted registry answers; a non-allowlisted host is
 // refused. Model: the real upstream rejects the injected (invalid) API key as an
 // x-api-key, which shows the box's bearer was stripped and the key injected; with
-// HEIMDALL_SANDBOX_TEST_API_KEY set, a real call must succeed (streaming).
+// HEIMDALL_SANDBOX_TEST_API_KEY set, a real call must succeed (streaming). With
+// HEIMDALL_SANDBOX_TEST_OAUTH_TOKEN set instead (subscription), the endpoint runs
+// in OAuth-swap mode and a real call must succeed.
 
 @(private = "file")
 Net_Pipe :: struct { tb: ^Test_Box, listener: net.TCP_Socket, kind: string }
@@ -641,8 +643,14 @@ test_sandbox_routes_real_network :: proc(t: ^testing.T) {
 	d, _ := contracts.provider_descriptor("claude")
 	b := bridge_sandbox_boundary_new(d.sandbox_model)
 	real_key := os.get_env("HEIMDALL_SANDBOX_TEST_API_KEY", context.temp_allocator)
+	oauth := os.get_env("HEIMDALL_SANDBOX_TEST_OAUTH_TOKEN", context.temp_allocator)
 	key := real_key if real_key != "" else "sk-ant-api03-heimdall-invalid-test-key"
-	_ = bridge_sandbox_boundary_set_credential(b, {strings.concatenate({"ANTHROPIC_API_KEY=", key}, context.temp_allocator)}, false)
+	if oauth != "" && real_key == "" {
+		mode := bridge_sandbox_boundary_set_credential(b, {strings.concatenate({"CLAUDE_CODE_OAUTH_TOKEN=", oauth}, context.temp_allocator)}, true)
+		testing.expect_value(t, mode, Sandbox_Credential_Mode.OAuth)
+	} else {
+		_ = bridge_sandbox_boundary_set_credential(b, {strings.concatenate({"ANTHROPIC_API_KEY=", key}, context.temp_allocator)}, false)
+	}
 	tb := test_box_open("inst_m15_net", b)
 	bridge_sandbox_boundary_release(b)
 	if !testing.expect(t, tb != nil, "channel") do return
@@ -660,11 +668,18 @@ test_sandbox_routes_real_network :: proc(t: ^testing.T) {
 
 	url := fmt.tprintf("http://127.0.0.1:%d/v1/messages", model)
 	body := `{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"Reply with exactly: SANDBOX_KEY_OK"}]}`
-	resp := run_curl({"curl", "-sS", "-m", "60", "-H", "authorization: Bearer heimdall-sandbox-placeholder-not-a-secret", "-H", "anthropic-version: 2023-06-01",
+	box_auth := "authorization: Bearer heimdall-sandbox-placeholder-not-a-secret"
+	beta := "anthropic-beta: claude-code-20250219"
+	if oauth != "" && real_key == "" {
+		// What the CLI sends in OAuth mode: its placeholder bearer and the oauth beta.
+		box_auth = strings.concatenate({"authorization: Bearer ", d.sandbox_model.oauth_placeholder}, context.temp_allocator)
+		beta = "anthropic-beta: oauth-2025-04-20,claude-code-20250219"
+	}
+	resp := run_curl({"curl", "-sS", "-m", "60", "-H", box_auth, "-H", "anthropic-version: 2023-06-01", "-H", beta,
 		"-H", "content-type: application/json", "--data", body, "-w", "\nHTTP %{http_code}", url})
-	if real_key != "" {
+	if real_key != "" || oauth != "" {
 		testing.expectf(t, strings.contains(resp, "HTTP 200") && strings.contains(resp, "message_stop") && strings.contains(resp, "SANDBOX_KEY_OK"), "real API key call streamed: %s", resp)
-		fmt.println("sandbox net test: real API-key call through the endpoint:", strings.contains(resp, "SANDBOX_KEY_OK") ? "OK" : "FAILED")
+		fmt.println("sandbox net test: real call through the endpoint (", "API key" if real_key != "" else "subscription OAuth", "):", strings.contains(resp, "SANDBOX_KEY_OK") ? "OK" : "FAILED")
 	} else {
 		// Anthropic names the header it rejected: x-api-key = ours was injected and
 		// the box's bearer placeholder was stripped.
