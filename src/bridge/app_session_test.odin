@@ -1091,6 +1091,11 @@ test_app_start_closes_a_stale_pty_host_entry :: proc(t: ^testing.T) {
 	defer bridge_shell_test_reset()
 	f := setup(t, "stale", `"web":{"run":"exec sleep 300","role":"web"}`)
 	defer vcs_test_rm(f.dir)
+	// Its own environment: a start claims "volumes of <env>" process-wide, and other tests here
+	// expect to claim env_s themselves.
+	f.target.env_id = "env_stale"
+	op := App_Grant_Op{grant = {1, "brg_a", "app_s", "env_stale", "prj_s", f.project, ".ninjy/apps/demo.json", "branch", "main"}}
+	testing.expect_value(t, app_grant_apply(f.data, &op), App_Grant_Error.None)
 	prepare(t, &f)
 	prev := bridge_config
 	bridge_config.daemon_id, bridge_config.data_dir = "brg_a", f.data
