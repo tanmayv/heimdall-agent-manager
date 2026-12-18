@@ -40,7 +40,7 @@ test_sandbox_podman_args_match_spec :: proc(t: ^testing.T) {
 		"--network none", "--cap-drop=all", "--security-opt no-new-privileges", "--read-only", "--userns=keep-id:uid=1001,gid=1001",
 		"--cpus 2", "--memory 4g --memory-swap 4g", "--pids-limit 512",
 		"--tmpfs /home/box:rw,size=256m,mode=1777", "--tmpfs /tmp:rw,size=256m,mode=1777",
-		"--tmpfs /run/heimdall:rw,size=1m,mode=1777", "--tmpfs /work:rw,size=1g,mode=1777",
+		"--tmpfs /run/heimdall:rw,size=1m,mode=1777", "--tmpfs /work:rw,size=1g,mode=0755,U",
 		"-v /host/run/inst_box:/agent/run:ro,Z", "-v /host/run/inst_box.sandbox-bin:/agent/run/bin:ro,Z",
 		"--preserve-fds 1", "-e HOME=/home/box", "-e HEIMDALL_BRIDGE_ENDPOINT=unix:/run/heimdall/agent.sock",
 		"-e HEIMDALL_AGENT_INSTANCE_ID=inst_box", "-e HEIMDALL_SEED_PATH=.claude.json", "-w /agent/run", "--entrypoint /bin/sh",
@@ -109,6 +109,9 @@ test_sandbox_box_argv_maps_run_dir_and_refuses_host_paths :: proc(t: ^testing.T)
 // cannot be wrapped (host path, already attached) is refused, never run on the host.
 @(test)
 test_sandbox_spawn_argv_outcomes :: proc(t: ^testing.T) {
+	// Emits launch_failed: serialised with the tests that count events.
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
 	_, none := bridge_sandbox_spawn_argv("inst_unregistered", []string{"/usr/local/bin/claude"}, allocator = context.temp_allocator)

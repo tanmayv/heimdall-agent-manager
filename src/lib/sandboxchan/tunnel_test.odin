@@ -2,6 +2,7 @@
 package sandboxchan
 
 import "base:runtime"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -209,6 +210,31 @@ test_tunnel_cap_counts_unreleased_streams :: proc(t: ^testing.T) {
 	time.sleep(100 * time.Millisecond)
 	testing.expectf(t, bridge.n_accepted == TUNNEL_MAX_STREAMS, "accepted %d of 200 churned opens (cap %d)", bridge.n_accepted, TUNNEL_MAX_STREAMS)
 	testing.expect_value(t, mux_live_count(&bridge.mux), TUNNEL_MAX_STREAMS)
+	local_socket.close(box.sock)
+	sync.sema_wait(&box.done)
+	sync.sema_wait(&bridge.done)
+	local_socket.close(bridge.sock)
+}
+
+// Data, then EOF, then a reset from the peer's release, all processed before the
+// reader looks: the data and a clean EOF are still delivered (review flake).
+@(test)
+test_tunnel_reset_after_eof_keeps_data :: proc(t: ^testing.T) {
+	box, bridge := make_pair()
+	st := mux_open(&box.mux, TUNNEL_KIND_MODEL)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&bridge.got_open, 2 * time.Second), "open") do return
+	testing.expect(t, stream_write(bridge.accepted, transmute([]byte)string("HTTP/1.1 411 Length Required\r\n\r\n")), "reply")
+	stream_close_write(bridge.accepted)
+	stream_release(bridge.accepted) // the box never ended its side: release sends a reset
+	deadline := time.tick_now()
+	for !stream_is_reset(st) && time.tick_since(deadline) < 2 * time.Second do time.sleep(time.Millisecond)
+	testing.expect(t, stream_is_reset(st), "the reset arrived before the read")
+	buf: [128]byte
+	n, ok := stream_read(st, buf[:])
+	testing.expect(t, ok && strings.has_prefix(string(buf[:n]), "HTTP/1.1 411"), "data sent before the EOF is delivered")
+	n2, ok2 := stream_read(st, buf[:])
+	testing.expect(t, ok2 && n2 == 0, "then a clean EOF")
+	stream_release(st)
 	local_socket.close(box.sock)
 	sync.sema_wait(&box.done)
 	sync.sema_wait(&bridge.done)

@@ -835,12 +835,19 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 	d := d
 	// A repo task's pack names its repo, not paths: fill the clone and
 	// worktree paths first, so the worktree step and TASK.md agree.
-	d.pack_json = delivery_fill_pack_json(d.pack_json)
+	// A sandbox launch gets no host worktree: the box seeds its own clone on
+	// lease next, and TASK.md names /work (spec §5.4.1).
+	boxed := d.instance_id != "" && bridge_sandbox_launch_active(d.instance_id)
+	if boxed {
+		d.pack_json, _ = bridge_sandbox_box_pack(d.pack_json)
+	} else {
+		d.pack_json = delivery_fill_pack_json(d.pack_json)
+	}
 	has_pack := strings.has_prefix(strings.trim_space(d.pack_json), "{")
 	prose: Bridge_Task_Md_Prose
 	recall: Prompt_Recall
 	if has_pack {
-		if !bridge_taskv2_ensure_pack_worktree(d.pack_json) {
+		if !boxed && !bridge_taskv2_ensure_pack_worktree(d.pack_json) {
 			bridge_bootstrap_free_file_set(files)
 			return nil, Bridge_Bootstrap_Result{ok=false,stage="worktree",detail="could not prepare or register the task worktree"}
 		}

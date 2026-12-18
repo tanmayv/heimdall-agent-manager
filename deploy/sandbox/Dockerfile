@@ -61,7 +61,7 @@ RUN apk add --no-cache ca-certificates git tini \
     && npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
     && adduser -D -u 1001 -h /home/box -s /bin/sh box \
-    && mkdir -p /agent/run /work /out /run/heimdall \
+    && mkdir -p /agent/run /work /out /host-objects /run/heimdall \
     && chown box:box /work /out
 COPY --from=ctl-builder /out/ham-ctl /usr/local/bin/ham-ctl
 LABEL org.heimdall.version="${HAM_APP_VERSION}" \

@@ -262,11 +262,15 @@ stream_read :: proc(s: ^Tunnel_Stream, out: []byte) -> (n: int, ok: bool) {
 	for len(s.inbound) - s.in_off == 0 && !s.in_eof && !s.reset {
 		sync.cond_wait(&s.cond, &s.mutex)
 	}
-	if s.reset {
-		sync.mutex_unlock(&s.mutex)
-		return 0, false
-	}
 	avail := len(s.inbound) - s.in_off
+	// A reset that arrives after the peer's EOF (an owner releasing a finished
+	// stream) must not discard the data it sent before the EOF: deliver it, then
+	// report a clean EOF. A reset without EOF aborts at once.
+	if s.reset && !(s.in_eof && avail > 0) {
+		eof := s.in_eof
+		sync.mutex_unlock(&s.mutex)
+		return 0, eof
+	}
 	if avail == 0 {
 		sync.mutex_unlock(&s.mutex)
 		return 0, true // EOF

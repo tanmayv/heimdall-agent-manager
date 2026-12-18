@@ -35,7 +35,7 @@
   "--tmpfs",
   "/run/heimdall:rw,size=1m,mode=1777",
   "--tmpfs",
-  "/work:rw,size=1g,mode=1777",
+  "/work:rw,size=1g,mode=0755,U",
   "-v",
   "@RUN_DIR@:/agent/run:ro,Z",
   "-v",

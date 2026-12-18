@@ -331,7 +331,17 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	// safely retry. A relay failure after sending stays retryable_unavailable —
 	// the hub may have committed it (F2).
 	if !sync.atomic_load(&bridge_hub_runtime_up) do return bridge_local_response_error(request_id, "hub_unreachable", "Hub is unreachable; the request was not sent")
-	enriched := bridge_taskv2_enrich_lease_params(method, params, rec)
+	// A sandboxed caller's VCS facts come from its box clone, through a bundle
+	// the host checks strictly (sandbox_vcs.odin); a refusal is never relayed.
+	enriched: string
+	box_advance: Sandbox_Pending_Advance
+	if bridge_sandbox_request_is_channel() {
+		refused: string
+		enriched, refused, box_advance = bridge_sandbox_enrich_lease_params(method, params, rec.agent_instance_id)
+		if refused != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", refused)
+	} else {
+		enriched = bridge_taskv2_enrich_lease_params(method, params, rec)
+	}
 	defer delete(enriched)
 	// REQ-SCHED-39: send the version of the pack TASK.md was written from, so
 	// an unchanged pack is neither rebuilt by the hub nor rewritten here.
@@ -350,9 +360,18 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	// A repo task's placement names no paths: resolve them on this machine
 	// before TASK.md, ham-ctl or the agent read the reply.
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.claim" {
-		if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+		// A box gets no host worktree and no delivery rewrite: its own clone is
+		// seeded and its Workdir is /work.
+		if !bridge_sandbox_request_is_channel() {
+			if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+				delete(relay.body)
+				relay.body = strings.clone(rewritten)
+			}
+		} else {
+			boxed, why := bridge_sandbox_lease_pack_for_box(rec.agent_instance_id, relay.body)
+			if why != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", why)
 			delete(relay.body)
-			relay.body = strings.clone(rewritten)
+			relay.body = strings.clone(boxed)
 		}
 	}
 	// Switch has already committed the handoff before this Bridge installs the
@@ -360,8 +379,18 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	bridge_report_memory_write_citations(method, eff, relay, instance_id = rec.agent_instance_id)
 	if strings.trim_space(relay.body) == "" do return bridge_local_response_data(request_id, "{}")
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
-		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body); code != "" {
+		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body, skip_worktree = bridge_sandbox_request_is_channel()); code != "" {
 			return bridge_local_response_error(request_id, code, message)
+		}
+	}
+	if (method == "agent.lease.submit" || method == "agent.lease.handoff") && box_advance.head != "" {
+		// The hub accepted the box's submit: only now does the host task branch
+		// move to the ingested head (fast-forward, checked before the relay).
+		if ok, why := bridge_sandbox_after_submit(box_advance); !ok {
+			fmt.eprintln("bridge sandbox: accepted submit could not advance the host task branch:", why)
+			warned := bridge_taskv2_params_inject(relay.body, "warning", `"The host task branch could not be advanced to the submitted head; the merge will use the previous tip."`)
+			defer delete(warned)
+			return bridge_local_response_data(request_id, warned)
 		}
 	}
 	if method == "agent.lease.submit" {
@@ -1093,14 +1122,15 @@ bridge_taskv2_render_task_md :: proc(pack_json: string, max_bytes: int = BRIDGE_
 // Apply a successful relay reply. Keep the bootstrap file only for an ordinary
 // next read, never for explicit --refresh or an operation that changes the lease.
 bridge_taskv2_apply_lease_pack :: proc(method, params, run_dir, sent_version, response: string,
-	stamp_for: proc() -> string = prompt_recall_bootstrap_stamp) -> (code, message: string) {
+	stamp_for: proc() -> string = prompt_recall_bootstrap_stamp, skip_worktree := false) -> (code, message: string) {
 	if peek, _ := jsonx.extract_bool_literal(params, "peek", true); peek do return
 	ta := context.temp_allocator
 	data_obj, has_data := jsonx.extract_raw_object(response, "data", true, ta)
 	target := data_obj if has_data else response
 	version := jsonx.extract_string(target, "pack_version", "", true, ta)
 	if pack, ok := jsonx.extract_raw_object(target, "pack", true, ta); ok && strings.has_prefix(strings.trim_space(pack), "{") {
-		if !bridge_taskv2_ensure_pack_worktree(pack) {
+		// skip_worktree: a sandboxed caller works in its box clone (§5.4.1).
+		if !skip_worktree && !bridge_taskv2_ensure_pack_worktree(pack) {
 			return "task_worktree_unavailable", "Could not prepare or register the task worktree; retry lease next"
 		}
 		if strings.trim_space(run_dir) != "" {
