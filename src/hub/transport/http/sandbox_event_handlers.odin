@@ -34,7 +34,14 @@ bridge_apply_sandbox_event_frame :: proc(svc: ^sandbox_events_service.Service, b
 		kind := json_string(item, "kind", ta)
 		instance := json_string(item, "agent_instance_id", ta)
 		detail := json_string(item, "detail", ta)
-		if !domain.sandbox_event_kind_valid(kind) || instance == "" || len(instance) > 128 || !domain.sandbox_event_detail_acceptable(detail) || len(detail) > 16 * 1024 {
+		decision := json_string(item, "decision", ta)
+		chain_id := json_string(item, "chain_id", ta)
+		project_id := json_string(item, "project_id", ta)
+		// Only the sealed detail may carry human content: decision is a fixed
+		// vocabulary and the ids are opaque ids (review: no plaintext side channel).
+		if !domain.sandbox_event_kind_valid(kind) || !domain.sandbox_event_id_valid(instance, false) ||
+		   !domain.sandbox_event_decision_valid(decision) || !domain.sandbox_event_id_valid(chain_id) || !domain.sandbox_event_id_valid(project_id) ||
+		   !domain.sandbox_event_detail_acceptable(detail) || len(detail) > 16 * 1024 {
 			stats.rejected += 1
 			continue
 		}
@@ -42,16 +49,14 @@ bridge_apply_sandbox_event_frame :: proc(svc: ^sandbox_events_service.Service, b
 		if ts <= 0 || ts > received + 60_000 do ts = received
 		ev := domain.Sandbox_Event{
 			bridge_id = strings.clone(bridge_id), agent_instance_id = strings.clone(instance),
-			chain_id = strings.clone(truncate(json_string(item, "chain_id", ta), 128)), project_id = strings.clone(truncate(json_string(item, "project_id", ta), 128)),
-			kind = strings.clone(kind), decision = strings.clone(truncate(json_string(item, "decision", ta), 32)),
+			chain_id = strings.clone(chain_id), project_id = strings.clone(project_id),
+			kind = strings.clone(kind), decision = strings.clone(decision),
 			detail_sealed = strings.clone(detail), count = max(1, json_int(item, "count", 1)), ts_ms = ts, received_at = received,
 		}
 		if sandbox_events_service.enqueue(svc, ev) do stats.accepted += 1
 		else do stats.rejected += 1
 	}
 	return
-
-	truncate :: proc(s: string, n: int) -> string { return s[:min(len(s), n)] }
 }
 
 // GET /api/v1/agent-instances/{id}/sandbox-events?limit=&before_id= : the
@@ -71,7 +76,11 @@ list_instance_sandbox_events_handler :: proc(ctx: rawptr, req: Request) -> Respo
 	if list_err.code != .None do return respond_error(list_err, req.request_id)
 	defer { for &e in events do domain.sandbox_event_destroy(&e); delete(events) }
 	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"events":[`)
+	// The instance's ACTUAL launch mode (its current generation), so the UI badges
+	// the instance (a sandbox chain's coordinator runs on the host).
+	strings.write_string(&b, `{"launch_mode":"`)
+	strings.write_string(&b, iface.agent_instance_launch_mode(h.agents.agents, inst))
+	strings.write_string(&b, `","events":[`)
 	for e, i in events {
 		if i > 0 do strings.write_byte(&b, ',')
 		fmt.sbprintf(&b, `{{"id":%d,"bridge_id":"`, e.id); write_handler_json_string(&b, e.bridge_id)

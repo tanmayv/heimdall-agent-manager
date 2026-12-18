@@ -493,7 +493,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bridge_log_repo = sqlite.new_bridge_log_repository(&graph.sqlite_bridge_logs, &graph.db)
 	graph.bridge_logs = bridge_log_service.new_service(&graph.bridge_log_repo)
 	graph.sandbox_event_repo = sqlite.new_sandbox_event_repository(&graph.sqlite_sandbox_events, &graph.db)
-	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo)
+	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
+	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)
 	if strings.trim_space(config.log_push_url) != "" {
 		graph.bridge_log_push = bridge_log_service.new_push_client(config.log_push_url)
 		bridge_log_service.install_push(&graph.bridge_logs, &graph.bridge_log_push)

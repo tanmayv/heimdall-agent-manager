@@ -15,10 +15,15 @@ test_sandbox_event_frame_rejects_plaintext_and_unknown :: proc(t: ^testing.T) {
 		`{"agent_instance_id":"inst_1","kind":"egress_deny","detail":"evil.example.com","ts_ms":1000},` +
 		`{"agent_instance_id":"inst_1","kind":"rm_rf","detail":"","ts_ms":1000},` +
 		`{"agent_instance_id":"","kind":"spawn","detail":"","ts_ms":1000},` +
-		`{"agent_instance_id":"inst_1","kind":"spawn","detail":"","ts_ms":999999999999999}]}`
+		`{"agent_instance_id":"inst_1","kind":"spawn","detail":"","ts_ms":999999999999999},` +
+		// Plaintext smuggled through the metadata fields is refused too.
+		`{"agent_instance_id":"inst_1","kind":"egress_deny","decision":"evil.example.com","detail":"","ts_ms":1000},` +
+		`{"agent_instance_id":"inst_1","chain_id":"evil.example.com","kind":"egress_deny","decision":"deny","detail":"","ts_ms":1000},` +
+		`{"agent_instance_id":"inst_1","project_id":"curl https://x","kind":"spawn","detail":"","ts_ms":1000},` +
+		`{"agent_instance_id":"inst/../1","kind":"spawn","detail":"","ts_ms":1000}]}`
 	stats := bridge_apply_sandbox_event_frame(&svc, "brg_1", frame, now_ms = 5000)
 	testing.expect_value(t, stats.accepted, 2)
-	testing.expect_value(t, stats.rejected, 3)
+	testing.expect_value(t, stats.rejected, 7)
 	testing.expect_value(t, len(svc.queue), 2)
 	if len(svc.queue) == 2 {
 		e := svc.queue[0]

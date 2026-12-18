@@ -1,6 +1,7 @@
 package sqlite
 
 import "core:c"
+import "core:strings"
 import iface "odin_test:hub/repository/iface"
 import domain "odin_test:hub/domain"
 
@@ -10,27 +11,62 @@ Sandbox_Event_Repo_SQLite :: struct {
 
 new_sandbox_event_repository :: proc(impl: ^Sandbox_Event_Repo_SQLite, conn: ^Conn) -> iface.Sandbox_Event_Repository {
 	impl.conn = conn
-	return iface.Sandbox_Event_Repository{ctx = rawptr(impl), insert_batch = sandbox_event_insert_batch_sqlite, list_by_instance = sandbox_event_list_by_instance_sqlite}
+	return iface.Sandbox_Event_Repository{ctx = rawptr(impl), insert_batch = sandbox_event_insert_batch_sqlite, list_by_instance = sandbox_event_list_by_instance_sqlite, prune_before = sandbox_event_prune_before_sqlite}
 }
+
+// insert_batch writes the batch as multi-row INSERTs (one statement per chunk =
+// one implicit transaction, as bridge_log_events: no explicit BEGIN on the shared
+// connection). Rows were validated at ingest; any failure (busy, a CHECK the
+// validation missed) returns an error so the caller keeps the events rather than
+// silently dropping the audit trail.
+SANDBOX_EVENT_INSERT_CHUNK :: 256
 
 sandbox_event_insert_batch_sqlite :: proc(ctx: rawptr, events: []domain.Sandbox_Event) -> (int, domain.Domain_Error) {
 	guard := tx_repository_enter()
 	defer tx_repository_leave(guard)
 	impl := (^Sandbox_Event_Repo_SQLite)(ctx)
 	if impl == nil || impl.conn == nil || impl.conn.db == nil do return 0, domain.domain_error(.Internal_Error, "sqlite repository is not open")
-	query :: "INSERT INTO sandbox_events (bridge_id, agent_instance_id, chain_id, project_id, kind, decision, detail_sealed, count, ts_ms, received_at) VALUES (?,?,?,?,?,?,?,?,?,?);"
-	stmt: sqlite3_stmt = nil
-	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(string(query))), -1, &stmt, nil) != SQLITE_OK do return 0, domain.domain_error(.Internal_Error, "failed to prepare sandbox_events insert")
-	defer sqlite3_finalize(stmt)
 	inserted := 0
-	for e in events {
-		_ = sqlite3_reset(stmt)
-		bind_text(stmt, 1, e.bridge_id); bind_text(stmt, 2, e.agent_instance_id); bind_text(stmt, 3, e.chain_id); bind_text(stmt, 4, e.project_id)
-		bind_text(stmt, 5, e.kind); bind_text(stmt, 6, e.decision); bind_text(stmt, 7, e.detail_sealed)
-		sqlite3_bind_int(stmt, 8, c.int(max(e.count, 1))); sqlite3_bind_int64(stmt, 9, e.ts_ms); sqlite3_bind_int64(stmt, 10, e.received_at)
-		if sqlite3_step(stmt) == SQLITE_DONE do inserted += 1
+	for start := 0; start < len(events); start += SANDBOX_EVENT_INSERT_CHUNK {
+		chunk := events[start:min(start + SANDBOX_EVENT_INSERT_CHUNK, len(events))]
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "INSERT INTO sandbox_events (bridge_id, agent_instance_id, chain_id, project_id, kind, decision, detail_sealed, count, ts_ms, received_at) VALUES ")
+		for _, k in chunk {
+			if k > 0 do strings.write_byte(&b, ',')
+			strings.write_string(&b, "(?,?,?,?,?,?,?,?,?,?)")
+		}
+		strings.write_byte(&b, ';')
+		stmt: sqlite3_stmt = nil
+		if sqlite3_prepare_v2(impl.conn.db, strings.clone_to_cstring(strings.to_string(b), context.temp_allocator), -1, &stmt, nil) != SQLITE_OK {
+			return inserted, domain.domain_error(.Internal_Error, "failed to prepare sandbox_events insert")
+		}
+		for e, k in chunk {
+			base := k * 10
+			bind_text(stmt, base + 1, e.bridge_id); bind_text(stmt, base + 2, e.agent_instance_id); bind_text(stmt, base + 3, e.chain_id); bind_text(stmt, base + 4, e.project_id)
+			bind_text(stmt, base + 5, e.kind); bind_text(stmt, base + 6, e.decision); bind_text(stmt, base + 7, e.detail_sealed)
+			sqlite3_bind_int(stmt, c.int(base + 8), c.int(max(e.count, 1))); sqlite3_bind_int64(stmt, c.int(base + 9), e.ts_ms); sqlite3_bind_int64(stmt, c.int(base + 10), e.received_at)
+		}
+		rc := sqlite3_step(stmt)
+		sqlite3_finalize(stmt)
+		if rc != SQLITE_DONE do return inserted, domain.domain_error(.Conflict, "sandbox_events insert failed; batch kept")
+		inserted += len(chunk)
 	}
 	return inserted, {}
+}
+
+sandbox_event_prune_before_sqlite :: proc(ctx: rawptr, received_before_ms: i64) -> (int, domain.Domain_Error) {
+	guard := tx_repository_enter()
+	defer tx_repository_leave(guard)
+	impl := (^Sandbox_Event_Repo_SQLite)(ctx)
+	if impl == nil || impl.conn == nil || impl.conn.db == nil do return 0, domain.domain_error(.Internal_Error, "sqlite repository is not open")
+	query :: "DELETE FROM sandbox_events WHERE received_at < ?;"
+	stmt: sqlite3_stmt = nil
+	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(string(query))), -1, &stmt, nil) != SQLITE_OK do return 0, domain.domain_error(.Internal_Error, "failed to prepare sandbox_events prune")
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int64(stmt, 1, received_before_ms)
+	rc, changes := step_changes(impl.conn.db, stmt)
+	if rc != SQLITE_DONE do return 0, domain.domain_error(.Internal_Error, "sandbox_events prune failed")
+	return changes, {}
 }
 
 sandbox_event_list_by_instance_sqlite :: proc(ctx: rawptr, owner: domain.User_ID, instance_id: string, limit: int, before_id: i64) -> ([]domain.Sandbox_Event, domain.Domain_Error) {

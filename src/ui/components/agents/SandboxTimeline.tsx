@@ -3,8 +3,15 @@
 // arrive vault-sealed and are decrypted on this device only.
 import React from 'react';
 import { useListInstanceSandboxEventsQuery } from '../../api/endpoints/agents';
-import { sandboxEventLabel, type SandboxEvent } from '../../api/sandboxEvents';
-import { VaultText } from '../vault/VaultText';
+import {
+  executionModeBadge,
+  parseSandboxDetail,
+  sandboxEventLabel,
+  type LaunchMode,
+  type SandboxEvent,
+} from '../../api/sandboxEvents';
+import { useDecryptedText } from '../vault/VaultText';
+import Icon from '../Icon';
 
 const TONE_CLASS: Record<string, string> = {
   neutral: 'text-muted',
@@ -13,7 +20,41 @@ const TONE_CLASS: Record<string, string> = {
   danger: 'text-danger',
 };
 
-export function SandboxTimelineList({ events }: { events: SandboxEvent[] }) {
+const POLL_SANDBOX_MS = 15000;
+
+/**
+ * Decrypts a sealed detail and shows only the typed wrapper's `.detail` for the
+ * same event kind; anything else (locked vault, foreign or malformed payload)
+ * shows nothing rather than raw text.
+ */
+export function SandboxEventDetail({ sealed, kind }: { sealed: string; kind: string }) {
+  const { text, isLocked, isDecrypting } = useDecryptedText(sealed);
+  if (isLocked) return <span data-debug-id="sandbox-timeline-detail-locked" className="shrink-0 text-muted"><Icon name="lock" size={11} /></span>;
+  if (isDecrypting) return null;
+  const detail = parseSandboxDetail(text, kind);
+  if (!detail) return null;
+  return <span data-debug-id="sandbox-timeline-detail" className="min-w-0 truncate text-muted" title={detail}>{detail}</span>;
+}
+
+type RenderDetail = (event: SandboxEvent) => React.ReactNode;
+const defaultRenderDetail: RenderDetail = (e) => <SandboxEventDetail sealed={e.detail} kind={e.kind} />;
+
+export function SandboxTimelineList({
+  events,
+  launchMode,
+  renderDetail = defaultRenderDetail,
+}: {
+  events: SandboxEvent[];
+  launchMode: LaunchMode | null;
+  renderDetail?: RenderDetail;
+}) {
+  if (launchMode === 'host') {
+    return (
+      <div data-debug-id="sandbox-timeline-host" className="text-[12px] text-warning">
+        This instance runs on the host with full machine access, so there is no sandbox activity to show.
+      </div>
+    );
+  }
   if (events.length === 0) {
     return <div data-debug-id="sandbox-timeline-empty" className="text-[12px] text-muted">No sandbox activity recorded for this instance.</div>;
   }
@@ -28,7 +69,7 @@ export function SandboxTimelineList({ events }: { events: SandboxEvent[] }) {
             </time>
             <span className={`shrink-0 font-medium ${TONE_CLASS[tone] ?? ''}`}>{label}</span>
             {e.count > 1 ? <span className="shrink-0 text-muted">×{e.count}</span> : null}
-            {e.detail ? <VaultText value={e.detail} className="min-w-0 truncate text-muted" /> : null}
+            {e.detail ? renderDetail(e) : null}
           </li>
         );
       })}
@@ -37,8 +78,38 @@ export function SandboxTimelineList({ events }: { events: SandboxEvent[] }) {
 }
 
 export function SandboxTimeline({ instanceId }: { instanceId: string }) {
-  const query = useListInstanceSandboxEventsQuery({ instanceId }, { skip: !instanceId, pollingInterval: 15000 });
-  if (query.isLoading) return <div className="text-[12px] text-muted">Loading sandbox activity…</div>;
-  if (query.isError) return <div className="text-[12px] text-muted">Sandbox activity is unavailable.</div>;
-  return <SandboxTimelineList events={query.data?.events ?? []} />;
+  // One fetch tells us the launch mode. A second subscription to the same cache
+  // entry adds polling, and only for sandboxed instances (host ones never emit).
+  const probe = useListInstanceSandboxEventsQuery({ instanceId }, { skip: !instanceId });
+  const sandboxed = probe.data?.launchMode === 'sandbox';
+  useListInstanceSandboxEventsQuery({ instanceId }, { skip: !instanceId || !sandboxed, pollingInterval: POLL_SANDBOX_MS });
+  if (probe.isLoading) return <div className="text-[12px] text-muted">Loading sandbox activity…</div>;
+  if (probe.isError) return <div className="text-[12px] text-muted">Sandbox activity is unavailable.</div>;
+  return <SandboxTimelineList events={probe.data?.events ?? []} launchMode={probe.data?.launchMode ?? null} />;
+}
+
+/** "Full machine access" / "Sandboxed" pill for one instance's actual launch mode. */
+export function ExecutionModePill({ launchMode }: { launchMode: LaunchMode | null }) {
+  if (!launchMode) return null;
+  const badge = executionModeBadge(launchMode);
+  return (
+    <span
+      data-debug-id="conversation-thread-execution-pill"
+      data-execution-mode={badge.kind}
+      title={badge.tooltip}
+      aria-label={badge.label}
+      className={badge.kind === 'host'
+        ? 'inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning'
+        : 'inline-flex items-center gap-1 rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success'}
+    >
+      <Icon name={badge.kind === 'host' ? 'alert' : 'lock'} size={12} />
+      <span className="hidden sm:inline">{badge.label}</span>
+    </span>
+  );
+}
+
+/** Pill wired to the hub: the instance's recorded launch mode. */
+export function InstanceExecutionModePill({ instanceId }: { instanceId: string }) {
+  const query = useListInstanceSandboxEventsQuery({ instanceId }, { skip: !instanceId });
+  return <ExecutionModePill launchMode={query.data?.launchMode ?? null} />;
 }

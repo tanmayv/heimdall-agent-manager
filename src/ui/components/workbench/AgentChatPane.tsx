@@ -96,7 +96,7 @@ import {
 } from '../../utils/vaultContent';
 import { ArtifactAttachmentPreview } from '../ArtifactAttachmentPreview';
 import Icon from '../Icon';
-import { executionModeBadge } from '../../api/sandboxEvents';
+import { InstanceExecutionModePill } from '../agents/SandboxTimeline';
 import Markdown from '../Markdown';
 import type { MarkdownTextSelection } from '../MarkdownBody';
 import { PREVIOUS_CONTEXT_MESSAGE_TYPE, PreviousContextBlock } from '../chat/PreviousContextBlock';
@@ -2743,24 +2743,8 @@ export function AgentChatPane({
               <span className="hidden sm:inline">Vault locked</span>
             </span>
           ) : null}
-          {chainId ? (() => {
-            // REQ-SBX-1: host mode is always visible ("full machine access").
-            const badge = executionModeBadge(chainDetailQuery.data?.chain?.execution_mode, projectQuery.data?.project?.execution_mode);
-            return (
-              <span
-                data-debug-id="conversation-thread-execution-pill"
-                data-execution-mode={badge.kind}
-                title={badge.tooltip}
-                aria-label={badge.label}
-                className={badge.kind === 'host'
-                  ? 'inline-flex items-center gap-1 rounded-full border border-warning/30 bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning'
-                  : 'inline-flex items-center gap-1 rounded-full border border-success/30 bg-success-soft px-2 py-0.5 text-[11px] font-medium text-success'}
-              >
-                <Icon name={badge.kind === 'host' ? 'alert' : 'lock'} size={12} />
-                <span className="hidden sm:inline">{badge.label}</span>
-              </span>
-            );
-          })() : null}
+          {/* REQ-SBX-1: host mode is always visible ("full machine access"), per instance. */}
+          {agentInstanceId ? <InstanceExecutionModePill instanceId={agentInstanceId} /> : null}
 
           {headerTrailing}
           <Menu

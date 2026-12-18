@@ -24,6 +24,22 @@ sandbox_event_kind_valid :: proc(kind: string) -> bool {
 	return false
 }
 
+SANDBOX_EVENT_DECISIONS :: [?]string{"", "allow", "deny", "refused", "ok", "failed", "killed", "timeout"}
+
+sandbox_event_decision_valid :: proc(decision: string) -> bool {
+	for d in SANDBOX_EVENT_DECISIONS do if d == decision do return true
+	return false
+}
+
+// sandbox_event_id_valid: chain/project/instance ids are opaque ids, never free
+// text ([A-Za-z0-9_-], at most 128), so no human content rides in them.
+sandbox_event_id_valid :: proc(id: string, allow_empty := true) -> bool {
+	if id == "" do return allow_empty
+	if len(id) > 128 do return false
+	for c in id do if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') do return false
+	return true
+}
+
 // sandbox_event_detail_acceptable: details are sealed or absent, never plaintext.
 sandbox_event_detail_acceptable :: proc(detail: string) -> bool {
 	return detail == "" || (len(detail) > 9 && detail[:9] == "vault:v2:")

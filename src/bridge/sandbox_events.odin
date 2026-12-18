@@ -19,6 +19,9 @@ import ws "odin_test:lib/ws"
 // contracts.BRIDGE_READY_SANDBOX_EVENTS.
 
 SANDBOX_EVENT_QUEUE_CAP :: 512
+// A detail is cut to this many bytes before sealing, so one event always fits a
+// frame (an oversized frame would be dropped whole by the hub).
+SANDBOX_EVENT_DETAIL_MAX :: 2048
 
 Sandbox_Event_Entry :: struct {
 	agent_instance_id, chain_id, project_id, kind, decision, detail_sealed: string, // heap-owned
@@ -52,6 +55,13 @@ sandbox_event_seal_with_keyring :: proc(document: string, allocator: runtime.All
 bridge_sandbox_event_emit :: proc(kind, instance_id, chain_id, project_id, decision, detail: string) {
 	heap := runtime.heap_allocator()
 	sealed := ""
+	detail := detail
+	if len(detail) > SANDBOX_EVENT_DETAIL_MAX {
+		// Cut on a UTF-8 boundary: never split a multi-byte rune.
+		cut := SANDBOX_EVENT_DETAIL_MAX
+		for cut > 0 && (detail[cut] & 0xC0) == 0x80 do cut -= 1
+		detail = detail[:cut]
+	}
 	if detail != "" {
 		// Typed wrapper so the sealed document cannot pass for another sealed value.
 		doc, err := json.marshal(struct{type, kind, detail: string}{"sandbox_event_detail", kind, detail}, allocator = context.temp_allocator)
@@ -67,6 +77,7 @@ bridge_sandbox_event_emit :: proc(kind, instance_id, chain_id, project_id, decis
 	if sandbox_event_queue == nil do sandbox_event_queue = make([dynamic]Sandbox_Event_Entry, heap)
 	if len(sandbox_event_queue) >= SANDBOX_EVENT_QUEUE_CAP {
 		sandbox_event_dropped += 1
+		if sandbox_event_dropped == 1 || sandbox_event_dropped % 100 == 0 do fmt.eprintfln("sandbox events: queue full, %d event(s) dropped", sandbox_event_dropped)
 		sandbox_event_entry_free(&e)
 		return
 	}

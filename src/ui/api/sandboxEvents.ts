@@ -51,16 +51,38 @@ export function sandboxEventLabel(kind: string): { label: string; tone: 'neutral
   return KIND_LABELS[kind] ?? { label: kind || 'Event', tone: 'neutral' };
 }
 
-export type ExecutionBadge = { kind: 'host' | 'sandbox'; label: string; tooltip: string };
+export type LaunchMode = 'host' | 'sandbox';
+
+/** The hub reports the instance's recorded launch mode; anything else is unknown. */
+export function normalizeLaunchMode(raw: unknown): LaunchMode | null {
+  return raw === 'host' || raw === 'sandbox' ? raw : null;
+}
 
 /**
- * The execution badge for a chain: its explicit mode wins, else the project's.
- * Host mode is always badged so "full machine access" is never invisible.
+ * A decrypted detail is the bridge's typed wrapper
+ * `{"type":"sandbox_event_detail","kind":<event kind>,"detail":<text>}`. Only
+ * that shape, for the same kind as the event row, is shown: a sealed value
+ * lifted from another record (or another event) renders nothing.
  */
-export function executionModeBadge(chainMode: string | undefined, projectMode: string | undefined): ExecutionBadge {
-  const resolved = chainMode === 'host' || chainMode === 'sandbox' ? chainMode : projectMode === 'sandbox' ? 'sandbox' : 'host';
-  if (resolved === 'sandbox') {
-    return { kind: 'sandbox', label: 'Sandboxed', tooltip: 'Agents in this chain run in a sandbox: no network except allowed hosts, no access to your files outside the task.' };
+export function parseSandboxDetail(decrypted: string, kind: string): string | null {
+  let parsed: any;
+  try { parsed = JSON.parse(decrypted); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (parsed.type !== 'sandbox_event_detail' || parsed.kind !== kind) return null;
+  return typeof parsed.detail === 'string' && parsed.detail !== '' ? parsed.detail : null;
+}
+
+export type ExecutionBadge = { kind: LaunchMode; label: string; tooltip: string };
+
+/**
+ * The execution badge for one agent instance, from the mode it was actually
+ * launched in (not the chain's setting: a coordinator in a sandbox chain still
+ * runs on the host). Host is always badged so "full machine access" is never
+ * invisible.
+ */
+export function executionModeBadge(launchMode: LaunchMode): ExecutionBadge {
+  if (launchMode === 'sandbox') {
+    return { kind: 'sandbox', label: 'Sandboxed', tooltip: 'This agent runs in a sandbox: no network except allowed hosts, no access to your files outside the task.' };
   }
-  return { kind: 'host', label: 'Full machine access', tooltip: 'Agents in this chain run directly on the bridge machine with your user’s access. Switch the chain or project to sandbox mode to contain them.' };
+  return { kind: 'host', label: 'Full machine access', tooltip: 'This agent runs directly on the bridge machine with your user’s access. Set the chain or project to sandbox mode to contain its workers.' };
 }

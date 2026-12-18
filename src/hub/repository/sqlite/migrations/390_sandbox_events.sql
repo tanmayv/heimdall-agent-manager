@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS sandbox_events (
   chain_id TEXT NOT NULL DEFAULT '',
   project_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL CHECK(kind IN ('spawn','ready','stop','checkpoint','egress_allow','egress_deny','capability_refused','search','limit_hit','launch_failed')),
-  decision TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL DEFAULT '' CHECK(decision IN ('', 'allow', 'deny', 'refused', 'ok', 'failed', 'killed', 'timeout')),
   detail_sealed TEXT NOT NULL DEFAULT '' CHECK(detail_sealed = '' OR substr(detail_sealed, 1, 9) = 'vault:v2:'),
   count INTEGER NOT NULL DEFAULT 1,
   ts_ms INTEGER NOT NULL,
