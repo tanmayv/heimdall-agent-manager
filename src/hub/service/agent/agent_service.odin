@@ -2108,6 +2108,12 @@ launch_command_json_full :: proc(service: ^Agent_Service, command_id: string, in
 	strings.write_string(&b, "\",\"run_count\":"); strings.write_string(&b, fmt.tprintf("%d", inst.run_count))
 	// REQ-EXT-PERM-2: "ask" makes the bridge launch without the catalog yolo flags.
 	strings.write_string(&b, ",\"permission_mode\":\""); write_service_json_string(&b, permission_mode)
+	// REQ-SBX-1/2: "sandbox" makes the bridge launch through its sandbox launcher
+	// or fail closed; it never falls back to the host.
+	// Omitted for host launches so existing (and old-bridge) launch bytes stay unchanged.
+	if mode := instance_execution_mode(service, inst); mode != domain.EXECUTION_MODE_HOST {
+		strings.write_string(&b, "\",\"execution_mode\":\""); write_service_json_string(&b, mode)
+	}
 	token := instance_assertion_token(inst); defer delete(token)
 	strings.write_string(&b, "\",\"instance_token\":\""); write_service_json_string(&b, token)
 	strings.write_string(&b, "\",\"bootstrap_url\":\"/api/v1/bridge/agent-instances/"); write_service_json_string(&b, inst.agent_instance_id)
@@ -2170,6 +2176,9 @@ Wake_Agent_Run_Entry :: struct {
 	// REQ-EXT-PERM-2: the durable agent's permission mode ("yolo" | "ask");
 	// omitted when empty so the bridge keeps the yolo launch.
 	permission_mode:   string,
+	// REQ-SBX-2: "sandbox" makes the bridge refuse unless it can sandbox; omitted
+	// when empty or "host".
+	execution_mode:    string,
 	// T8: "nudge" when the instance is already running on the same
 	// provider/model: the bridge keeps the child (same run_count), refreshes
 	// TASK.md and types a `lease next` nudge instead of killing and
@@ -2242,6 +2251,9 @@ wake_agent_command_json :: proc(command_id, chain_id: string, run: []Wake_Agent_
 		}
 		if entry.permission_mode != "" {
 			strings.write_string(&b, ",\"permission_mode\":\""); write_service_json_string(&b, entry.permission_mode); strings.write_string(&b, "\"")
+		}
+		if entry.execution_mode != "" && entry.execution_mode != domain.EXECUTION_MODE_HOST {
+			strings.write_string(&b, ",\"execution_mode\":\""); write_service_json_string(&b, entry.execution_mode); strings.write_string(&b, "\"")
 		}
 		strings.write_string(&b, ",\"run_count\":"); strings.write_string(&b, fmt.tprintf("%d", entry.run_count))
 		if entry.deliver != "" {

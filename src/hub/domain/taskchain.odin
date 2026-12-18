@@ -147,6 +147,8 @@ Task_Chain :: struct {
 	// instances occupied, review_reserve of them never taken by work. 0 = unlimited.
 	max_parallel:                  int,
 	review_reserve:                int,
+	// execution_mode: "" (inherit the project's), "host" or "sandbox". User-set only.
+	execution_mode:                string,
 }
 
 // A revisioned invalidation entry for the encrypted Bridge search document feed.

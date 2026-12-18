@@ -18,6 +18,7 @@
       "pinned_at": "",
       "max_parallel": 0,
       "review_reserve": 0,
+      "execution_mode": "",
       "members": [
         {
           "chain_id": "chain_wire_tb2",

@@ -483,3 +483,54 @@ test_directory_default_preflight_uses_coordinator_bridge :: proc(t: ^testing.T) 
 	_, stale_ok, stale_err := update_chain_directory(&fx.svc, auth, input)
 	testing.expect(t, !stale_ok && stale_err.code == .Conflict, "stale card cannot move an already mapped workspace")
 }
+
+// REQ-SBX-1: only the user's own session sets a chain's execution mode; it is
+// persisted and an empty value means "inherit the project's".
+@(test)
+test_chain_execution_mode_user_only_and_persisted :: proc(t: ^testing.T) {
+	fx: Az_Fx
+	if !az_make(&fx, t, "execution_mode") do return
+	defer az_free(&fx)
+	chain := az_chain(&fx, "chain_exec_mode")
+	user := contracts.Auth_Context{kind = .Session, user_id = AZ_OWNER}
+
+	_, aok, aerr := update_chain(&fx.svc, az_instance("inst_outsider"), chain.chain_id, Update_Chain_Input{execution_mode = "host", has_execution_mode = true})
+	testing.expect(t, !aok && aerr.code == .Forbidden && strings.contains(aerr.details_json, `"code":"user_only"`), "an agent cannot change the execution mode")
+
+	connector := contracts.Auth_Context{kind = .Internal_User, user_id = AZ_OWNER, mcp_grant_id = "grant_x"}
+	_, cok, cerr := update_chain(&fx.svc, connector, chain.chain_id, Update_Chain_Input{execution_mode = "host", has_execution_mode = true})
+	testing.expect(t, !cok && cerr.code == .Forbidden, "an AI connector (MCP grant) cannot change the execution mode")
+
+	_, vok, verr := update_chain(&fx.svc, user, chain.chain_id, Update_Chain_Input{execution_mode = "vm", has_execution_mode = true})
+	testing.expect(t, !vok && verr.code == .Validation_Failed, "unknown modes are rejected")
+
+	updated, uok, uerr := update_chain(&fx.svc, user, chain.chain_id, Update_Chain_Input{execution_mode = "sandbox", has_execution_mode = true})
+	testing.expectf(t, uok, "user sets sandbox: %s", uerr.message)
+	testing.expect_value(t, updated.execution_mode, "sandbox")
+	stored, _, _ := iface.taskchain_get_chain(&fx.repo, chain.chain_id)
+	testing.expect_value(t, stored.execution_mode, "sandbox")
+
+	// Other edits leave the mode untouched.
+	_, dok, derr := update_chain(&fx.svc, user, chain.chain_id, Update_Chain_Input{description = "still sandboxed", has_description = true})
+	testing.expectf(t, dok, "description edit: %s", derr.message)
+	again, _, _ := iface.taskchain_get_chain(&fx.repo, chain.chain_id)
+	testing.expect_value(t, again.execution_mode, "sandbox")
+
+	cleared, xok, xerr := update_chain(&fx.svc, user, chain.chain_id, Update_Chain_Input{execution_mode = "", has_execution_mode = true})
+	testing.expectf(t, xok, "user clears to inherit: %s", xerr.message)
+	testing.expect_value(t, cleared.execution_mode, "")
+}
+
+@(test)
+test_execution_mode_resolution :: proc(t: ^testing.T) {
+	testing.expect_value(t, domain.resolve_execution_mode("", "host"), "host")
+	testing.expect_value(t, domain.resolve_execution_mode("", "sandbox"), "sandbox")
+	testing.expect_value(t, domain.resolve_execution_mode("host", "sandbox"), "host")
+	testing.expect_value(t, domain.resolve_execution_mode("sandbox", "host"), "sandbox")
+	testing.expect_value(t, domain.resolve_execution_mode("", ""), "host")
+	// In a sandbox chain only the coordinator instance stays on the host.
+	testing.expect_value(t, domain.instance_execution_mode("sandbox", "inst_coord", "inst_coord"), "host")
+	testing.expect_value(t, domain.instance_execution_mode("sandbox", "inst_coord", "inst_worker"), "sandbox")
+	testing.expect_value(t, domain.instance_execution_mode("sandbox", "", "inst_worker"), "sandbox")
+	testing.expect_value(t, domain.instance_execution_mode("host", "inst_coord", "inst_worker"), "host")
+}

@@ -2749,6 +2749,7 @@ bridge_hub_handle_wake_agent :: proc(conn: ^ws.Connection, text: string) {
 			// can write <run_dir>/TASK.md; the agent's first act is `lease next`.
 			lease_id := extract_json_string(entry, "lease_id", "")
 			permission_mode := extract_json_string(entry, "permission_mode", "")
+			execution_mode := extract_json_string(entry, "execution_mode", "")
 			run_count, _ := bridge_provider_json_extract_int(entry, "run_count")
 			pack_json, _ := bridge_provider_json_extract_object(entry, "pack")
 			defer delete(pack_json)
@@ -2758,7 +2759,7 @@ bridge_hub_handle_wake_agent :: proc(conn: ^ws.Connection, text: string) {
             if _, has := bridge_runtime_get_launch(instance_id); has {
                 syn_command_id = fmt.tprintf("wake_restart_%s_%d", instance_id, bridge_runtime_now_ms())
             } else { coordinator_display_name = "" }
-            launch := bridge_wake_launch_command_json(syn_command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path, coordinator_display_name, lease_id, pack_json, permission_mode, run_count, provider_profile, effective_transport, catalog_etag, launch_epoch)
+            launch := bridge_wake_launch_command_json(syn_command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path, coordinator_display_name, lease_id, pack_json, permission_mode, run_count, provider_profile, effective_transport, catalog_etag, launch_epoch, execution_mode = execution_mode)
             if count > 0 do strings.write_byte(&builder, ',')
             count += 1
             strings.write_string(&builder, "{\"deliver\":\"")
@@ -2869,7 +2870,7 @@ bridge_wake_report_failed_status :: proc(conn: ^ws.Connection, instance_id: stri
 // the agent-keyed template bootstrap path rather than the header-only fallback
 // (REQ-37). Free-text fields (agent_name, chain_title) are JSON-escaped. Fields are
 // emitted unconditionally (empty is harmless) so the descriptor is deterministic.
-bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false) -> string {
+bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, provider, model, agent_id, agent_name, chain_id, chain_title, coordinator_id, project_id, project_path: string, coordinator_display_name: string = "", lease_id: string = "", pack_json: string = "", permission_mode: string = "", run_count := 0,provider_profile:string = "", effective_transport: string = "pty", catalog_etag: string = "", launch_epoch: string = "", bot_idle_restart := false, execution_mode: string = "") -> string {
 	b := strings.builder_make()
 	write_field :: proc(b: ^strings.Builder, first: ^bool, key, val: string) {
 		if !first^ do strings.write_byte(b, ',')
@@ -2918,6 +2919,9 @@ bridge_wake_launch_command_json :: proc(command_id, instance_id, task_id, role, 
 	if permission_mode != "" {
 		write_field(&b, &first, "permission_mode", permission_mode)
 	}
+	if execution_mode != "" {
+		write_field(&b, &first, "execution_mode", execution_mode)
+	}
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
 		strings.write_string(&b, ",\"pack\":")
 		strings.write_string(&b, strings.trim_space(pack_json))
@@ -2948,6 +2952,9 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if strings.trim_space(instance_id) == "" do return false, "missing agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
 	// The id names the run dir that is wiped below; refuse anything but one plain name.
 	if !bridge_runtime_instance_id_safe(instance_id) do return false, "invalid agent_instance_id", bridge_error(.agent_launch_failed, .unsupported)
+	// REQ-SBX-2: a sandbox-mode launch runs only through a sandbox launcher and
+	// fails closed otherwise. It never falls back to a host launch.
+	if !bridge_sandbox_launch_admitted(command_json) do return false, "sandbox_unavailable: this bridge cannot run sandboxed agents", bridge_error(.agent_launch_failed, .unsupported)
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch_epoch := extract_json_string(command_json, "launch_epoch", "")

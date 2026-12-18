@@ -126,6 +126,10 @@ Update_Chain_Input :: struct {
 	has_max_parallel: bool,
 	review_reserve: int,
 	has_review_reserve: bool,
+	// execution_mode (REQ-SBX-1): "" inherits the project's, "host" or "sandbox".
+	// Only the user's own session may change it.
+	execution_mode: string,
+	has_execution_mode: bool,
 }
 
 // apply_chain_caps validates and applies a chain-cap change (REQ-SCHED-34,
@@ -628,6 +632,11 @@ update_chain_impl :: proc(service: ^Taskchain_Service, auth: contracts.Auth_Cont
 	if input.status != "" && chain_status_from_string(input.status) == .Completed do return {}, false, domain.domain_error(.Validation_Failed, "use complete with expected_work_revision and final summary")
 	if (input.has_max_parallel || input.has_review_reserve) && auth.kind == .Instance_Token && !is_chain_coordinator(service, chain, auth.agent_instance_id) {
 		return domain.Task_Chain{}, false, domain.domain_error(.Forbidden, "only chain coordinator can change the chain caps")
+	}
+	if input.has_execution_mode {
+		if !contracts.is_direct_user_auth(auth) do return domain.Task_Chain{}, false, domain.domain_error(.Forbidden, "only the user can change a chain's execution mode", `{"code":"user_only"}`)
+		if input.execution_mode != domain.EXECUTION_MODE_INHERIT && !domain.execution_mode_valid(input.execution_mode) do return domain.Task_Chain{}, false, domain.domain_error(.Validation_Failed, "execution_mode must be \"\", \"host\" or \"sandbox\"")
+		chain.execution_mode = input.execution_mode
 	}
 	caps_changed, caps_err := apply_chain_caps(&chain, input)
 	if caps_err.code != .None do return {}, false, caps_err

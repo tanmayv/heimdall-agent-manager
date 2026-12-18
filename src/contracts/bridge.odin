@@ -154,6 +154,10 @@ RELAY_MAX_REQUEST_BODY_BYTES :: 64 * 1024 * 1024
 // Advertise only after detecting compatible daemon piped hosting. Old Bridges
 // cannot safely ignore explicit ACP launch payloads.
 BRIDGE_FEATURE_ACP_RUNTIME :: "acp_runtime_v1"
+// BRIDGE_FEATURE_SANDBOX_PODMAN: the bridge can launch agents in rootless Podman
+// sandboxes (docs/specs/sandboxed-agents.md REQ-SBX-2). A sandbox-mode instance is
+// only placed on a bridge that advertises it; there is never a host fallback.
+BRIDGE_FEATURE_SANDBOX_PODMAN :: "sandbox.podman"
 
 // bridge_features_update (Bridge -> Hub, after bridge_ready) replaces this
 // connection's advertised feature list without a reconnect, e.g. when a re-probe

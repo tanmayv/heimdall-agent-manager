@@ -175,6 +175,11 @@ start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, 
 	if bridge.owner_user_id != inst.owner_user_id do return {}, domain.domain_error(.Not_Found, "bridge not found")
 	ps := agent_placement(service)
 	if eligible, reason := placement.bridge_eligible(&ps, bridge, {owner=string(bridge.owner_user_id)}); !eligible do return {}, agent_placement_error(&ps, bridge, reason, "pinned bridge is offline")
+	// REQ-SBX-2: a sandbox-mode instance needs a bridge that can sandbox. Fail
+	// closed; never launch it on the host instead.
+	if instance_execution_mode(service, inst) == domain.EXECUTION_MODE_SANDBOX && !placement.bridge_has_feature(bridge, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN) {
+		return {}, domain.domain_error(.Conflict, "this chain runs agents in a sandbox, and the bridge cannot sandbox", `{"code":"sandbox_unavailable"}`)
+	}
 	// Every launch resolves its Provider_Group_Ref (REQ-PG-5) on its bridge:
 	// valid, not cooling down, by the group's strategy. An inline group's one
 	// entry is the saved selection itself (kept as saved, alias included); a

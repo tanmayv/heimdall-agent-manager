@@ -405,7 +405,8 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	// A task for the coordinator's agent is served only by the coordinator,
 	// which pulls it with `lease next` (REQ-SCHED-13). It is never woken; an
 	// unavailable process gets the Start agent card.
-	if ctx.has_coordinator && assignee == ctx.coordinator.agent_id {
+	sandboxed := ctx_sandboxed(svc, ctx)
+	if ctx.has_coordinator && assignee == ctx.coordinator.agent_id && !sandboxed {
 		if trigger != .Timer do arm_workspace_mapping(svc, ctx, task, coordinator_placement(ctx), ctx.coordinator.agent_id)
 		if failure := coordinator_unavailable(svc, u, ctx); failure.reason != "" {
 			block_ready_agent_in_uow(svc, u, task, ctx.coordinator.agent_id, coordinator_placement(ctx), failure)
@@ -413,6 +414,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 		return
 	}
 	fleet, has_row := fleet_row_for_agent(ctx.fleets[:], assignee)
+	if !has_row && sandboxed do fleet, has_row = sandbox_soloist_fleet(ctx, assignee)
 	if !has_row || fleet.paused do return
 	evs, _ := task_fold_events(svc, task)
 	view := fold_task(evs, fold_input_for_task(task, true))
@@ -424,7 +426,7 @@ grant_work :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Tas
 	if pok && trigger != .Timer do arm_workspace_mapping(svc, ctx, task, base, fleet.agent_id)
 	pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, true), domain.LEASE_KIND_WORK, prefer)
 	if !pick.found {
-		if pick.why.reason != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why)
+		if pick.why.reason != "" do block_ready_agent_in_uow(svc, u, task, fleet.agent_id, pick.placement, pick.why, cause = sandbox_cause(pick.why))
 		return
 	}
 	// The chain cap queues the grant silently; a slot frees by an event that
@@ -485,13 +487,14 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 		if !agent_review_owed(reviews, task, agent_id) do continue
 		if review_lease_live_for(ctx, svc, task.task_id, agent_id) do continue
 		// The coordinator pulls a review it owes (REQ-SCHED-13).
-		if ctx.has_coordinator && agent_id == ctx.coordinator.agent_id {
+		if ctx.has_coordinator && agent_id == ctx.coordinator.agent_id && !ctx_sandboxed(svc, ctx) {
 			if unavailable := coordinator_unavailable(svc, u, ctx); unavailable.reason != "" {
 				failure, failed_agent, failed_placement = unavailable, agent_id, coordinator_placement(ctx)
 			}
 			continue
 		}
 		fleet, has_row := fleet_row_for_agent(ctx.fleets[:], agent_id)
+		if !has_row && ctx_sandboxed(svc, ctx) do fleet, has_row = sandbox_soloist_fleet(ctx, agent_id)
 		if !has_row || fleet.paused do continue
 		base, pok := resolve_placement(ctx, task, fleet, false)
 		pick := pick_instance(svc, u, ctx, task, fleet, base, pok, placement_restriction(task, fleet, false), domain.LEASE_KIND_REVIEW, "")
@@ -529,7 +532,7 @@ grant_reviews :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// While another review lease runs, its release rematches and decides then.
 	if failure.reason == "" do return
 	for l in ctx.leases do if l.task_id == task.task_id && l.kind == domain.LEASE_KIND_REVIEW do return
-	block_ready_agent_in_uow(svc, u, task, failed_agent, failed_placement, failure)
+	block_ready_agent_in_uow(svc, u, task, failed_agent, failed_placement, failure, cause = sandbox_cause(failure))
 }
 
 // review_lease_live_for: an instance of `agent_id` already holds an active
@@ -598,7 +601,12 @@ Pick :: struct {
 // coordinator, never woken or JIT-copied (REQ-SCHED-13).
 @(private = "file")
 pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.Task, fleet: domain.Task_Chain_Fleet, base: Placement, base_ok: bool, restrict, kind, prefer: string) -> Pick {
-	if ctx.has_coordinator && fleet.agent_id == ctx.coordinator.agent_id do return {placement = base}
+	// In a sandbox chain the coordinator (or soloist) instance only coordinates:
+	// its agent's items go to a separate, sandboxed instance of the same agent
+	// (reuse_scan already skips the coordinator instance), spec §2.
+	coordinator_pulls := ctx.has_coordinator && fleet.agent_id == ctx.coordinator.agent_id
+	if coordinator_pulls && chain_execution_mode(svc, ctx.chain, ctx.coordinator.project_id) == domain.EXECUTION_MODE_SANDBOX do coordinator_pulls = false
+	if coordinator_pulls do return {placement = base}
 	// A waiting claim is a reservation for this exact instance, including rework.
 	for claim in ctx.leases {
 		if claim.task_id != task.task_id || claim.phase != domain.LEASE_PHASE_WAITING || claim.kind != kind do continue
@@ -652,6 +660,7 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// checked before an unusable instance's card (as before reuse).
 	if !base_ok do return {placement = base}
 	if reason, _ := placement_problem(svc, ctx, base, true, fleet.agent_id); reason != "" do return {placement = base}
+	if why := sandbox_placement_failure(svc, ctx, base); why.reason != "" do return {placement = base, why = why}
 	if scan.failure.reason != "" {
 		// A stale pinned instance blocks with its own runtime, not the placement's.
 		if scan.have_stale && scan.failure.reason == scan.stale_problem {
