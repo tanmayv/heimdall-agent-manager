@@ -684,6 +684,8 @@ bridge_hub_apply_ready_settings :: proc(text: string) {
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, extract_json_bool(text, contracts.BRIDGE_READY_WAKE_STUCK_REPORT, false))
 	// Absent on hubs that predate agent_run_event (agent_run_events.odin): none is sent.
 	sync.atomic_store(&bridge_hub_agent_run_events_supported, extract_json_bool(text, contracts.BRIDGE_READY_AGENT_RUN_EVENTS, false))
+	// Absent on hubs that predate sandbox_event (sandbox_events.odin): none is sent.
+	sync.atomic_store(&bridge_hub_sandbox_events_supported, extract_json_bool(text, contracts.BRIDGE_READY_SANDBOX_EVENTS, false))
 }
 
 // Per-connection heartbeat negotiation (minimal heartbeat plan §4.4, T4). Both start
@@ -719,6 +721,7 @@ bridge_hub_reset_heartbeat_negotiation :: proc() {
 	sync.atomic_store(&bridge_hub_start_begin_supported, false)
 	sync.atomic_store(&bridge_hub_wake_stuck_report_supported, false)
 	sync.atomic_store(&bridge_hub_agent_run_events_supported, false)
+	sync.atomic_store(&bridge_hub_sandbox_events_supported, false)
 }
 
 // Bridge_Heartbeat_Shape selects which optional member groups a heartbeat carries.
@@ -907,6 +910,8 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// bridge_log relay: at most one frame per iteration, only after
 		// bridge_ready (this loop), gated by the telemetry switch inside.
 		bridge_log_drain_outgoing(conn)
+		// Sandbox audit (§5.10): at most one frame per iteration, hub-gated.
+		bridge_sandbox_events_drain(conn)
 		// Flush any status transitions applied on background threads (e.g. a
 		// pty-host ChildExited) so "stopped"/"unreachable" reaches the hub now,
 		// not on the next heartbeat.

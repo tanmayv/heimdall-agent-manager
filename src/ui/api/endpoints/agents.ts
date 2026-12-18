@@ -1,3 +1,4 @@
+import { normalizeSandboxEvents, type SandboxEvent } from '../sandboxEvents';
 import { buildRuntimePayload, type CreateAgentInstanceArgs } from '../runtimePayload';
 import { runtimeTransportOr } from '../runtimeTransport';
 import * as daemonApi from '../daemonApi';
@@ -632,6 +633,18 @@ export const agentsApi = heimdallApi.injectEndpoints({
       },
       onQueryStarted: refreshLifecycleCaches,
     }),
+    // Sandbox audit timeline (docs/specs/sandboxed-agents.md §5.10). Details stay
+    // vault-sealed on the wire; the view decrypts them with the user's key.
+    listInstanceSandboxEvents: build.query<{ events: SandboxEvent[]; nextBeforeId: number | null }, { instanceId: string; beforeId?: number }>({
+      queryFn: async ({ instanceId, beforeId }) => {
+        try {
+          const qs = beforeId ? `?before_id=${encodeURIComponent(String(beforeId))}` : '';
+          const data = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}/sandbox-events${qs}`);
+          return { data: { events: normalizeSandboxEvents(data?.events), nextBeforeId: typeof data?.next_before_id === 'number' ? data.next_before_id : null } };
+        } catch (error: any) { return { error: customQueryError(error) as any }; }
+      },
+      providesTags: (_data, _error, { instanceId }) => [{ type: 'AgentInstances' as const, id: `${instanceId}:sandbox-events` }],
+    }),
     listInstanceReconfigurations: build.query<{ operations: InstanceReconfiguration[] }, { instanceId: string }>({
       queryFn: async ({ instanceId }) => {
         try {
@@ -874,6 +887,7 @@ export const {
   useRetryInstanceConfigurationMutation,
   useCancelInstanceConfigurationMutation,
   useListInstanceReconfigurationsQuery,
+  useListInstanceSandboxEventsQuery,
   useApplyInstanceConfigurationMutation,
   useListAgentIdentitiesQuery,
   useListAgentTemplatesQuery,

@@ -27,6 +27,7 @@ import agent_service "odin_test:hub/service/agent"
 import fleet_application "odin_test:hub/service/fleet_application"
 import bridge_service "odin_test:hub/service/bridge"
 import bridge_log_service "odin_test:hub/service/bridge_log"
+import sandbox_events_service "odin_test:hub/service/sandbox_events"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import shell_session_svc "odin_test:hub/service/shell_session"
 import content_service "odin_test:hub/service/content"
@@ -144,6 +145,10 @@ App_Graph :: struct {
 	// joined in shutdown_graph).
 	bridge_logs: bridge_log_service.Service,
 	bridge_log_push: bridge_log_service.Push_Client,
+	// Sandbox audit events (§5.10): repository + one writer thread.
+	sqlite_sandbox_events: sqlite.Sandbox_Event_Repo_SQLite,
+	sandbox_event_repo: iface.Sandbox_Event_Repository,
+	sandbox_events: sandbox_events_service.Service,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
 	uow_factory: iface.Unit_Of_Work_Factory,
@@ -363,6 +368,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		shell_session_svc.shell_metrics_detach_service(&graph.shell_session_service)
 		if collectors_attached do db_collectors_detach()
 		bridge_log_service.service_free(&graph.bridge_logs)
+		sandbox_events_service.service_free(&graph.sandbox_events)
 		free_graph_db_services(graph)
 		close_graph_sqlite(graph)
 	}
@@ -486,6 +492,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.lsp_server_config_repo = sqlite.new_lsp_server_config_repository(&graph.sqlite_lsp_server_configs, &graph.db)
 	graph.bridge_log_repo = sqlite.new_bridge_log_repository(&graph.sqlite_bridge_logs, &graph.db)
 	graph.bridge_logs = bridge_log_service.new_service(&graph.bridge_log_repo)
+	graph.sandbox_event_repo = sqlite.new_sandbox_event_repository(&graph.sqlite_sandbox_events, &graph.db)
+	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo)
 	if strings.trim_space(config.log_push_url) != "" {
 		graph.bridge_log_push = bridge_log_service.new_push_client(config.log_push_url)
 		bridge_log_service.install_push(&graph.bridge_logs, &graph.bridge_log_push)
@@ -759,6 +767,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 		lsp_sessions = &graph.lsp_session_registry,
 		providers = &graph.providers,
 		bridge_logs = &graph.bridge_logs,
+		sandbox_events = &graph.sandbox_events,
 		task_engine = &graph.task_engine,
 		vault = &graph.vault_directory,
 		experiments = &graph.experiment_repo,
@@ -766,7 +775,9 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.task_engine.vcs_show_file = http.bridge_vcs_show_file_callback
 	graph.task_engine.vcs_show_file_ctx = rawptr(&graph.bridge_handlers)
 	bridge_log_service.start(&graph.bridge_logs)
+	sandbox_events_service.start(&graph.sandbox_events)
 	graph.agent_handlers = http.Agent_Handlers{
+		sandbox_events = &graph.sandbox_event_repo,
 		agent_writes = &graph.agent_write_repo,
 		entitlements = billing_service.entitlement_lookup(&graph.billing),
 		launch_preferences = &graph.users,
@@ -986,6 +997,7 @@ shutdown_graph :: proc(graph: ^App_Graph) {
 	db_collectors_detach()
 	// Join the bridge_log writer (final drain) while the DB is still open.
 	bridge_log_service.service_free(&graph.bridge_logs)
+	sandbox_events_service.service_free(&graph.sandbox_events)
 	appstream.relay_destroy(&graph.app_stream_relay)
 	bridge_runtime_service.runtime_command_cache_destroy(&graph.bridge_runtime_registry)
 	http.secure_form_routing_destroy(&graph.bridge_handlers.secure_forms)
@@ -1171,6 +1183,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations/cancel", rawptr(&graph.agent_handlers), http.cancel_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.create_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.list_instance_reconfigurations_handler)
+	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/sandbox-events", rawptr(&graph.agent_handlers), http.list_instance_sandbox_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/events", rawptr(&graph.agent_handlers), http.agent_instance_extension_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/subagents", rawptr(&graph.agent_handlers), http.agent_instance_extension_subagents_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/files", rawptr(&graph.agent_handlers), http.agent_instance_extension_files_handler)

@@ -416,6 +416,8 @@ export function normalizeTaskChainDetail(data: any) {
     status: data.status || 'active',
     kind: data.kind || 'team_work',
     coordinatorAgentInstanceId: data.coordinator_agent_instance_id || '',
+    // REQ-SBX-1: '' inherits the project's mode; 'host' | 'sandbox' explicit.
+    execution_mode: data.execution_mode === 'host' || data.execution_mode === 'sandbox' ? data.execution_mode : '',
     defaultReviewerRefs: data.default_reviewer_refs || [],
     // TODO(FIX): Replace any with strict TypeScript interface matching Odin backend schema
     members: (data.members || []).map((m: any) => ({

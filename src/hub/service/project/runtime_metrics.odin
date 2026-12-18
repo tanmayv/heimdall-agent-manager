@@ -241,6 +241,7 @@ bridge_frame_kind :: proc(frame_type: string) -> string {
 	case strings.has_prefix(frame_type, "instance_") || strings.has_prefix(frame_type, "agent_"): return "instance"
 	case frame_type == "set_telemetry":                    return "telemetry"
 	case frame_type == "bridge_log":                       return "log"
+	case frame_type == "sandbox_event":                    return "sandbox"
 	case frame_type == "chunk":                            return "chunk"
 	case frame_type == "ping" || frame_type == "pong" || frame_type == "bridge_ready" || frame_type == "connection_replaced": return "control"
 	}

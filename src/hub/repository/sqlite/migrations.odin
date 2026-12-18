@@ -1032,6 +1032,7 @@ MIGRATION_387_EXTENSION_VERSION_SYNC :: #load("migrations/387_extension_version_
 
 MIGRATION_388_EXTENSION_VERSION_SYNC :: #load("migrations/388_extension_version_sync_0_5_161.sql", string)
 MIGRATION_389_EXECUTION_MODE :: #load("migrations/389_execution_mode.sql", string)
+MIGRATION_390_SANDBOX_EVENTS :: #load("migrations/390_sandbox_events.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1482,6 +1483,7 @@ migration_order :: [?]string {
 	"artifacts_002_annotations.sql",
 	"388_extension_version_sync_0_5_161.sql",
 	"389_execution_mode.sql",
+	"390_sandbox_events.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2162,6 +2164,7 @@ run_migrations :: proc(
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "388_extension_version_sync_0_5_161.sql" do return strings.clone(MIGRATION_388_EXTENSION_VERSION_SYNC)
+	if name == "390_sandbox_events.sql" do return strings.clone(MIGRATION_390_SANDBOX_EVENTS)
 	if name == "389_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)

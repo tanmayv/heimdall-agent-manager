@@ -30,6 +30,7 @@ import platform "odin_test:hub/platform"
 import bridge_service "odin_test:hub/service/bridge"
 import device_auth_service "odin_test:hub/service/device_auth"
 import bridge_log_service "odin_test:hub/service/bridge_log"
+import sandbox_events_service "odin_test:hub/service/sandbox_events"
 import bridge_runtime_service "odin_test:hub/service/bridge_runtime"
 import content_service "odin_test:hub/service/content"
 import project_service "odin_test:hub/service/project"
@@ -84,6 +85,7 @@ Bridge_Handlers :: struct {
 	// reads through it. nil in tests that do not wire it (entries are then
 	// validated and counted but not stored).
 	bridge_logs: ^bridge_log_service.Service,
+	sandbox_events: ^sandbox_events_service.Service,
 	// task_engine: Task System v2 — bridge hello re-sends unconfirmed grants,
 	// stops lease-less orphans and re-plans chains with held tasks; the bridge
 	// `busy` push is an implicit heartbeat. nil in tests that do not wire it.
@@ -2735,6 +2737,9 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 	case "bridge_log":
 		// bridge_logs plan v2 §4.1: validate + count + hand off; never SQLite here.
 		_ = bridge_apply_log_frame(h.bridge_logs, bridge_id, text, connection)
+	case contracts.SANDBOX_EVENT_FRAME_TYPE:
+		// Sandbox audit (§5.10): validate + enqueue; never SQLite on this thread.
+		_ = bridge_apply_sandbox_event_frame(h.sandbox_events, bridge_id, text)
 	case "provider_extension_install_progress":
 		if ext_err := bridge_extension_frame(h, bridge_id, type, text); ext_err.code != .None do fmt.eprintln("extension progress:", ext_err.message)
 	case "bridge_update_progress":
@@ -3705,6 +3710,8 @@ bridge_ready_payload :: proc(bridge_id: string, generation: int, replaced: bool,
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_WAKE_STUCK_REPORT + "\":true")
 	// This hub accepts agent_run_event (agent_run_event_from_bridge).
 	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_AGENT_RUN_EVENTS + "\":true")
+	// This hub accepts sandbox_event (bridge_apply_sandbox_event_frame).
+	strings.write_string(&b, ",\"" + contracts.BRIDGE_READY_SANDBOX_EVENTS + "\":true")
 	strings.write_string(&b, "}}")
 	return strings.to_string(b)
 }

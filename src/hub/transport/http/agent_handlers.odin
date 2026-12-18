@@ -16,6 +16,8 @@ import iface "odin_test:hub/repository/iface"
 import shell_session_svc "odin_test:hub/service/shell_session"
 
 Agent_Handlers :: struct {
+	// sandbox_events: the per-instance sandbox audit timeline (§5.10).
+	sandbox_events: ^iface.Sandbox_Event_Repository,
 	entitlements: domain.Entitlement_Lookup,
 	launch_preferences: ^user_service.User_Service,
 	auth:           ^auth_service.Auth_Service,
