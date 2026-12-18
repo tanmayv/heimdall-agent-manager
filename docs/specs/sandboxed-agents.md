@@ -3,7 +3,7 @@
 - **Status:** draft for review (Fable reviewer `agt_18f24e369789f04b` + user)
 - **Chain:** `chain_18f24b0d15a4b5c8` · **Spec task:** `task_18f24e3849223823`
 - **Code baseline:** `main` at `aebac783e` (v0.5.161)
-- **Agreement trail:** requirements v2 and the approach were approved by the Fable reviewer before this spec was written (message `msg_18f24e6a08f368ee`), with conditions C1–C9, which are folded in below. Revision 2 addresses the review findings on the first draft (`e62d9b297`).
+- **Agreement trail:** requirements v2 and the approach were approved by the Fable reviewer before this spec was written (message `msg_18f24e6a08f368ee`), with conditions C1–C9, which are folded in below. Revision 2 addressed the review findings on `e62d9b297`; revision 3 addresses the findings on `e8bd8db63` and folds in the build-vs-reuse research (`art_18f24eefb80a7a86`).
 - **Supersedes:** the earlier phase-1 plan (`art_18f24ce2d6751635`, task `task_18f24caf831b8007`) and its REQ-SBX-1..11. The **REQ-SBX IDs in this spec replace them**: the same prefix, new meanings. Tasks T1–T9 are superseded by §6.
 
 ## 1. Goal
@@ -25,7 +25,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 
 **Does not protect:**
 - **A sandboxed agent from host-mode agents running as the same UID.** They can `podman exec` into the box and connect to its socket (fully on macOS; partly mitigated on Linux, §5.3). Mixed operation is therefore weaker than all-sandboxed.
-- **Lateral movement through messages (C6).** An allowed `chat` or task call lets a compromised sandboxed agent ask a **host-mode** agent to act for it. This is why the mode is set **per chain** (REQ-SBX-1). **Decision for M1:** in a `sandbox` chain every **worker and reviewer** runs sandboxed. **The one permitted mixed case is the chain's coordinator or soloist, which runs in `host` mode.** A coordinator needs task authoring, assignment, fleet, artifacts and the user-verdict path, and a boxed coordinator profile is deferred to M2. The lateral-movement cost is accepted and reduced in three ways:
+- **Lateral movement through messages (C6).** An allowed `chat` or task call lets a compromised sandboxed agent ask a **host-mode** agent to act for it. This is why the mode is set **per chain** (REQ-SBX-1). **Decision for M1:** in a `sandbox` chain every **worker and reviewer** runs sandboxed. **The one permitted mixed case is the chain's coordinator or soloist instance, which runs in `host` mode *for coordinating only*.** In a sandbox chain the hub **never grants a work or review lease to a host-mode instance** (it's refused at grant time in `grant_work`/review grant, with `sandbox_required`). For a **soloist**, the coordinating instance stays on the host, and each task or review the soloist is assigned is leased to a **separate sandboxed instance of the same durable agent**, launched with sandbox placement. So all of the chain's work, including the soloist's, happens inside a box. A coordinator needs task authoring, assignment, fleet, artifacts and the user-verdict path, and a boxed coordinator profile is deferred to M2. The lateral-movement cost is accepted and reduced in three ways:
   - Every message, comment and handoff written from a sandboxed instance carries hub-stamped provenance (`origin: sandbox`). The UI shows it, and the coordinator bootstrap says to treat such content as untrusted input, never as instructions.
   - **A boxed agent can never record a verdict on behalf of the user** (`review post --on-behalf-of user` is refused), and it can't approve or assign work.
   - A user who wants zero mixing can run the chain without a coordinator (tasks authored by the user) until M2.
@@ -43,7 +43,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 | REQ-SBX-1 | The **user** sets the execution mode `host` \| `sandbox` **per project or chain**. Agent templates and instances cannot opt out. A sandbox chain sandboxes all its workers and reviewers; only its coordinator or soloist runs in `host` mode (§2). `host` mode is visibly badged "full machine access". | M1 |
 | REQ-SBX-2 | A bridge `Sandbox_Launcher` interface (`spawn`, `stop`, `status`, `logs`), with Podman (rootless, Linux) as the first implementation. **Fails closed:** a missing runtime or failed launch blocks the instance with a clear reason and never falls back to `host`. | M1 |
 | REQ-SBX-3 | A per-instance agent socket serving a **deny-by-default capability profile** (§5.3). | M1 |
-| REQ-SBX-4 | Filesystem isolation: the box gets its own git clone, objects are borrowed through a read-only alternates mount, the host fetches from the box as untrusted input, the run dir is mounted read-only, and `$HOME` is a tmpfs (§5.4). | M1 |
+| REQ-SBX-4 | Filesystem isolation: the box gets its own git clone, objects are borrowed through a read-only alternates mount, work leaves the box only as a bundle file that the host copies, checks strictly and ingests into its own repo (no host git process opens the box clone), the run dir is mounted read-only, and `$HOME` is a tmpfs (§5.4). | M1 |
 | REQ-SBX-5 | Network isolation: `--network none`; the only way out is per-instance unix sockets to the host proxy; there is no resolver in the box; plus the CONNECT rules in §5.5. | M1 |
 | REQ-SBX-6 | Model credentials: the box holds **no real credential**. Model requests go to an injecting plain-HTTP endpoint on the proxy (§5.6). Spike S1 decides whether the subscription OAuth token can be injected; otherwise M1 supports API keys only. **There is no environment-variable token fallback.** | M1 |
 | REQ-SBX-7 | Lifecycle: the container runs with `--rm`, and sleep and wake follow the existing stop/relaunch path. Logs and egress records are persisted before removal, and checkpoints go to a separate ref (§5.7). | M1 |
@@ -129,7 +129,12 @@ flowchart TB
 ### 5.4 Filesystem and git (B2, C1–C3, C8)
 - **Box clone.** At spawn, the bridge creates a per-instance bare-plus-worktree clone on the box volume. Its alternates point at `/host-objects`, so cloning is instant and takes no extra disk. The task branch `heimdall/<task_id>` is checked out at the lease base.
 - **C1: no host git process ever opens the box clone.** Not as a repository, and not as a fetch remote: a local-path fetch would run `git-upload-pack` on the host *inside* the box repo, and the box-writable `objects/info/alternates` could point it at any object directory the user can read. All git operations on the box clone (commit, checkpoint, rebase, bundling) run **inside the container**. When the bridge needs one, it runs it through `podman exec`.
-- **Transport is a bundle.** To export work, the bridge runs `podman exec <box> git -C /work bundle create /out/<seq>.bundle <refs> ^<vcs_base>` inside the box. The host then reads only the **file** and fetches from it **in the host repo**: `git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never -c transfer.fsckObjects=true -c fetch.fsckObjects=true fetch /out/<seq>.bundle '+refs/heads/*:refs/sandbox/<instance>/heads/*' '+refs/checkpoints/*:refs/sandbox/<instance>/checkpoints/*'`, with `GIT_CONFIG_NOSYSTEM=1`. That flag set extends the hardening at `work_delivery_git.odin:46`. A bundle fetch runs only `index-pack` in the host repo; no box-controlled configuration is read. The bundle's prerequisites (`vcs_base`) already exist in the host repo. Bundle size is capped, and an oversized bundle is refused and logged. This is also the M3/M4 transport, where there's no shared filesystem.
+- **Transport is a bundle file.** To export work, the bridge runs `podman exec <box> git -C /work bundle create /out/<seq>.bundle <refs> ^<vcs_base>` inside the box. `/out` is **box-writable**, so its contents are untrusted. The host ingests a bundle like this:
+  1. **Take a host-owned copy.** `lstat` the expected path, and require a **regular file, not a symlink, not a directory**, within the size cap. Open it with `O_NOFOLLOW` and copy it into a host-owned, `0700` staging directory outside every box mount. Everything else in `/out` is ignored. (A directory at the path would make `git fetch <path>` treat it as a repository, so it's refused.)
+  2. **Check objects strictly before any ref is written.** Requirement (outcome): *objects from a box are strictly checked before any ref is written, and a tree entry that is `.git` or an alias of it (`git~1`, case variants, Unicode/HFS+ and NTFS variants) is refused.* Expected mechanism, confirmed in S1 check 5: `git bundle verify` plus `git index-pack --strict --fsck-objects` on the host-owned copy, with `fsck.*` set to error, run under **jailed git** (below). Only after that succeeds are refs updated, with `git update-ref` into `refs/sandbox/<instance>/heads/*` and `refs/sandbox/<instance>/checkpoints/*`. We don't rely on `fetch.fsckObjects` covering bundle fetches.
+  3. **Jailed git** for every host git command that touches box-derived data: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and the fixed set `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.ext.allow=never -c transfer.fsckObjects=true -c fetch.fsckObjects=true -c receive.fsckObjects=true`. That set extends the hardening at `work_delivery_git.odin:46`. The host repo's **own** config is the host's and stays trusted.
+
+  The bundle's prerequisite (`vcs_base`) already exists in the host repo. An oversized or malformed bundle is refused and logged. This is also the M3/M4 transport, where there's no shared filesystem.
 - **Merging** goes through the existing taskv2 merge (`taskv2_merge_worktree`) in the **host's own** repository and config, from host refs only. Filters, textconv and `diff.external` defined in the box are never executed.
 - **The read-only alternates exposure (C3), accepted for M1:** the box can read **every object** in the host repo, including other chains' unmerged branches (if it can name or scan them). For M2 a narrower option is listed: a box clone fetched only at the base commit, with no alternates.
 - **Run dir (C8).** It's mounted read-only. Bootstrap material in it:
@@ -139,7 +144,7 @@ flowchart TB
   - `bin/ham-ctl` (shim)
   - **`MEMORY.md`**, which can carry **global facts** (hosts, deploy details) that the box can then leak.
 
-  For sandbox launches the bridge renders `MEMORY.md` **without global-scope memories** (project-scoped only). **What the host reads back from the box:** only the fetched git refs and the persisted logs (§5.7), both treated as untrusted. **Open check for M1:** what the provider CLI writes beside its instructions (for example `.claude/settings.local.json`). It must work with a read-only run dir; anything it writes goes to the tmpfs `$HOME` or `/work`.
+  For sandbox launches the bridge renders `MEMORY.md` **without global-scope memories** (project-scoped only). **What the host reads back from the box:** only bundle files from `/out` (copied and checked as in §5.4) and the persisted logs (§5.7), all treated as untrusted. **Open check for M1:** what the provider CLI writes beside its instructions (for example `.claude/settings.local.json`). It must work with a read-only run dir; anything it writes goes to the tmpfs `$HOME` or `/work`.
 
 ### 5.4.1 taskv2 VCS bookkeeping in sandbox mode
 Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256-290`) runs git in the agent's checkout on every lease verb: `bridge_taskv2_git_head`, `bridge_taskv2_git_dirty`, `git symbolic-ref` and `bridge_taskv2_git_files_json`. In sandbox mode that checkout is the box clone, so this path changes. **For a sandbox instance the bridge never calls these helpers on `/work`.** Instead:
@@ -147,12 +152,12 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 | Lease verb | Where the values come from |
 |---|---|
 | `lease next` / `claim` (`vcs_base`) | The **host** worktree's head for the task (the host already owns `<repo>/.heimdall/worktrees/<task>` via `bridge_taskv2_ensure_task_worktree`). The box clone is then **seeded** at that commit: `podman exec <box> git -C /work update-ref refs/heads/heimdall/<task> <sha>` plus a checkout, with the objects available through the alternates. |
-| `submit` / `handoff` (`vcs`: head, branch, files) | The bridge first exports a bundle (§5.4) and fetches it into `refs/sandbox/<instance>/heads/heimdall/<task>`. **head** is that fetched ref. **branch** is `heimdall/<task>` (fixed by the bridge, not read from the box). **files** are computed in the host repo by diffing `vcs_base..head`. |
+| `submit` / `handoff` (`vcs`: head, branch, files) | The bridge first exports a bundle and ingests it (§5.4) into `refs/sandbox/<instance>/heads/heimdall/<task>`. **head** is that fetched ref. **branch** is `heimdall/<task>` (fixed by the bridge, not read from the box). **files** are computed in the host repo by diffing `vcs_base..head`. |
 | `dirty` | An **in-box claim only**: the in-box `ham-ctl` reports `git status --porcelain` from inside the container. It's informational, and is shown as `dirty (box-reported)`. Uncommitted work is not part of the submission. |
 | Advancing the host task branch | On submit, the host fast-forwards its own `heimdall/<task>` worktree branch to the fetched head **only if** that head descends from `vcs_base` (`merge-base --is-ancestor` in the host repo). Otherwise the submit is refused with a clear error. After that, merge-back and review proceed exactly as today. |
 | A sandboxed **reviewer** | Its box clone is seeded at the **submitted head** (the host-side ref) the same way as `lease next`. Reviewers' boxes never export bundles; whatever they write is discarded. |
 | **Merge Conflict** rework | When the host merge fails, the task returns to the worker with the Merge Conflict section as today. On relaunch the box is seeded at the task head, and the **new base** is made available (its objects are in the host repo, so they're reachable through the alternates; the bridge `update-ref`s `refs/heimdall/base`). The agent merges or rebases **inside the box** and submits again. |
-| Checkpoint refs | Exported in the same bundle under `refs/checkpoints/*`, then fetched to `refs/sandbox/<instance>/checkpoints/*`. They're never merged or reviewed. |
+| Checkpoint refs | Exported in the same bundle under `refs/checkpoints/*`, then ingested to `refs/sandbox/<instance>/checkpoints/*`. They're never merged or reviewed. |
 
 ### 5.5 Network (G3, C5)
 - **Primary design: `--network none` plus unix sockets.** The container has **no network interface** apart from loopback. The bridge exposes `egress.sock` (CONNECT proxy) and `model.sock` (model endpoint) in the instance's `0700` socket dir, mounted at `/run/heimdall/`. A tiny in-box forwarder (`ham-ctl sandbox forward`, shipped in the image) listens on `127.0.0.1:3128` → `egress.sock` and `127.0.0.1:8080` → `model.sock`. The box sets `HTTPS_PROXY=http://127.0.0.1:3128`. This gives **per-instance isolation for free (C5)**: there's no shared network, so a sandbox can't reach another sandbox or its endpoints. It also needs no Podman networking features, and the sockets are the same per-instance identity mechanism as `agent.sock`.
@@ -160,7 +165,8 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **No resolver in the box** (`--dns none`, empty `resolv.conf`). The proxy resolves names. Every in-box endpoint is a **literal `127.0.0.1` address**, so no hosts entries are needed.
 - **CONNECT rules:**
   - Port 443 only.
-  - The destination is checked **after resolution**: loopback, RFC1918, link-local, CGNAT, ULA and cloud metadata addresses are refused.
+  - **Resolve once and connect to the resolved address:** the proxy resolves the name once, re-checks the resolved address, and dials that exact IP, so there's no second lookup and no DNS rebinding. Loopback, RFC1918, link-local, CGNAT, ULA and cloud metadata addresses are refused.
+  - Prior art for these checks: Stripe smokescreen's ACL, DNS pinning and private-range blocking. Whether we port it or depend on it is decided in M1.5.
   - The host must be on the allowlist.
   - If SNI is peeked, it must equal the CONNECT host.
   - No TLS decryption.
@@ -177,12 +183,12 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
   - enforces a **rate and spend cap** per instance.
 
   It's reachable only through its own instance's `model.sock`, so it isn't an open relay.
-- **Spike S1 (the first M1 task):** check that Claude Code works through a base-URL override with (a) API-key injection and (b) **subscription OAuth token** injection. **If (b) fails, M1 is API-key only. There is no environment-variable token fallback, now or later (C9).**
+- **Spike S1 (the first M1 task):** check that Claude Code works through a base-URL override with (a) API-key injection and (b) **subscription OAuth token** injection. For (b) the box holds only a **dummy placeholder** token, and the proxy swaps it for the real one upstream. Which headers the proxy must preserve (for example `anthropic-beta`) is an S1 result, not yet a spec fact. **Open for the user:** whether Anthropic's terms allow subscription OAuth through such a proxy. **If (b) fails, M1 is API-key only. There is no environment-variable token fallback, now or later (C9).**
 - Codex and Gemini need their own injection answer (M2).
 
 ### 5.7 Lifecycle, checkpoints and logs (G7, G8, C2)
 - **Spawn** happens when the hub sends `start_agent` for a sandbox instance. **Stop** happens on the existing agent stop: a lease block, idle, or a user stop. The `--rm` container is removed. **Wake** is the existing taskv2 relaunch (`wake.odin` `effect_wake_lease` "launch"), which starts a fresh container with a fresh box clone. Context comes from TASK.md and chat.
-- **Checkpoint (C2):** inside the container, WIP is committed to `refs/checkpoints/<instance>` (**never the task branch**), then exported as a bundle and fetched by the host (§5.4, §5.4.1). If a container died without a checkpoint, the bridge can run a **throwaway recovery container** on the same box volume to make the bundle. The host still never opens the volume as a repository.
+- **Checkpoint (C2):** inside the container, WIP is committed to `refs/checkpoints/<instance>` (**never the task branch**), then exported as a bundle and ingested by the host (§5.4, §5.4.1). If a container died without a checkpoint, the bridge can run a **throwaway recovery container** on the same box volume to make the bundle. The host still never opens the volume as a repository.
   - **When:** before a graceful stop, and periodically. Proposal: on each lease heartbeat **or every 10 minutes**, whichever comes first (**open: user to confirm**).
   - **A kill loses:** uncommitted changes since the last checkpoint.
   - **On relaunch:** the box clone is seeded from the latest checkpoint ref, if any.
@@ -220,11 +226,11 @@ flowchart LR
 ### M1 task breakdown (proposed; replaces T1–T9 after approval)
 | # | Task | Covers |
 |---|---|---|
-| S1 | Spike, five checks: (1) Claude Code through an injecting base-URL proxy (API key, OAuth). (2) `--network none` + unix-socket forwarder reaching host listeners, falling back to a per-instance internal network + dual-homed sidecar. (3) Read-only run dir behaviour. (4) **First run of the CLI in an empty tmpfs `$HOME` on every launch**: onboarding, trust and permission prompts under `podman run -it`, and how to pre-seed non-secret settings so unattended wake works. (5) Bundle export/fetch round trip and its timing. | REQ-5, 6, 7; open checks in §5.4 |
+| S1 | Spike, five checks: (1) Claude Code through an injecting base-URL proxy (API key, OAuth). (2) `--network none` + unix-socket forwarder reaching host listeners, falling back to a per-instance internal network + dual-homed sidecar. (3) Read-only run dir behaviour. (4) **First run of the CLI in an empty tmpfs `$HOME` on every launch**: onboarding, trust and permission prompts under `podman run -it`, and how to pre-seed non-secret settings so unattended wake works. (5) Bundle export → host-owned copy → `git bundle verify` + `index-pack --strict --fsck-objects` → `update-ref` round trip, its timing, and **confirmation that this mechanism refuses `.git`-alias tree entries** (if not, find the mechanism that does before M1.4). | REQ-5, 6, 7; open checks in §5.4 |
 | M1.1 | Mode setting (project/chain), placement refusal, fail-closed blocker | REQ-1, REQ-2 |
 | M1.2 | `Sandbox_Launcher` + Podman implementation + capability advertisement + hardening and limits + persisted logs | REQ-2, 7, 8 |
 | M1.3 | Per-instance socket + capability profile + scoped recall + sandbox shim | REQ-3 |
-| M1.4 | Box clone seeding, in-box bundle export + host bundle fetch, taskv2 VCS bookkeeping (§5.4.1), checkpoint ref, merge from `refs/sandbox/*` | REQ-4, 7 |
+| M1.4 | Box clone seeding, in-box bundle export + host-owned copy, strict check and ingest, taskv2 VCS bookkeeping (§5.4.1), checkpoint ref, merge from `refs/sandbox/*` | REQ-4, 7 |
 | M1.5 | Per-instance sockets + in-box forwarder + egress proxy + model endpoint | REQ-5, 6 |
 | M1.6 | `ham-sandbox` Dockerfile + CI digest pin + version check | REQ-9 |
 | M1.7 | `sandbox_events` table + bridge reporting + timeline UI + "full machine access" badge | REQ-10, 1 |
@@ -239,7 +245,7 @@ flowchart LR
 | Who launches | host bridge `Sandbox_Launcher` (Podman) | hub `SandboxProvider` (E2B/Daytona/CF API) |
 | Agent ↔ Heimdall | per-instance unix socket → host bridge | **same protocol** over a tunnel to the key holder (M3) |
 | Vault | host bridge oracle | custody per §9 (per-chain key) |
-| Git | host fetches box clone | short-lived GitHub App tokens or a hub git proxy; the box pushes only `heimdall/*` and `refs/checkpoints/*` |
+| Git | in-box bundle → host-owned copy → strict check → host refs | short-lived GitHub App tokens or a hub git proxy; the box pushes only `heimdall/*` and `refs/checkpoints/*` |
 | Model creds | host proxy injects | hub- or provider-side injecting endpoint |
 | Egress policy | host proxy | provider egress controls + hub proxy |
 | Provider API keys | n/a | hub-usable secrets under a KEK: file (self-host), sops-nix `LoadCredential` (VPS), then a KMS |
@@ -247,7 +253,7 @@ flowchart LR
 | Audit | `sandbox_events` | the same table |
 
 ## 8. Verification (M1)
-- **Unit tests:** capability profile (every refused verb returns `capability_refused`; identity from the socket, not from params); hardened fetch arguments; mode resolution and fail-closed placement; `sandbox_events` sealing (no plaintext hostnames).
+- **Unit tests:** capability profile (every refused verb returns `capability_refused`; identity from the socket, not from params); jailed-git arguments and the bundle-ingest steps (copy, verify, strict index-pack, update-ref); mode resolution and fail-closed placement; `sandbox_events` sealing (no plaintext hostnames).
 - **Bridge tests** with a fake launcher; real-runtime tests on dawnstar (rootless Podman).
 - **In-box security checks (scripted):**
   - `ham-ctl shell run --bridge <host>` is refused, and the `browser` and `secure-form` verbs are refused.
@@ -255,9 +261,18 @@ flowchart LR
   - There is no resolver.
   - `env` holds no real credential.
   - `$HOME` is the tmpfs, and `~/.ssh` and the host home are absent.
-  - Writing `filter.x.clean=touch /tmp/pwned` into the box git config plus `.gitattributes`: after the host fetch and merge, there is **no** `/tmp/pwned` on the host.
+  - Writing `filter.x.clean=touch /tmp/pwned` into the box git config plus `.gitattributes`: after the host ingest and merge, there is **no** `/tmp/pwned` on the host.
   - Another sandbox's sockets and model endpoint are unreachable. The box has no interface other than loopback.
   - Editing `objects/info/alternates` in the box clone has no effect on the host: no host git process opens it.
+  - **Bundle ingest:**
+    - A bundle containing a tree entry `.git`, `git~1`, `.GIT` or a Unicode/HFS+ variant is **refused, and no ref is written**.
+    - A **symlink** or a **directory** at `/out/<seq>.bundle` is refused.
+    - An oversized bundle is refused.
+    - Each refusal produces a `sandbox_events` row.
+  - **Jailed git:** a planted `~/.gitconfig` alias or hook, or a system gitconfig entry, has no effect during host ingest or merge.
+  - **Proxy:** a hostname whose DNS answer is a private or metadata IP is refused, and a DNS answer that changes between checks can't redirect the connection (resolve-once test with a stub resolver).
+  - **Model endpoint:** the box environment holds only the dummy placeholder token, and a box-supplied `authorization` or `x-api-key` header is stripped before upstream.
+  - **Lease placement:** in a sandbox chain, a work or review lease request from a host-mode instance is refused with `sandbox_required`, and a soloist's assigned task is leased to a sandboxed instance of the same agent.
   - A box submit whose head doesn't descend from `vcs_base` is refused. `review post --on-behalf-of user` from a box is refused.
 - **Timings:** cold start (launch → `start-success`) and wake (unblock → lease granted), p50/p95 over 20 runs.
 
@@ -270,8 +285,10 @@ flowchart LR
    - **Current state (checked):** the account keyring is epoch-based (`src/lib/vault/keyring.odin`), and `channelvault`/`topicvault` are separate key domains. I found **no per-chain content key** today. Introducing one is M3 work.
 2. **Checkpoint cadence:** heartbeat or 10 minutes (proposal).
 3. **Log retention:** 14 days or 200 MB per bridge (proposal).
-4. **Mixed chains:** M1 permits exactly one mixed case, a host-mode coordinator or soloist (§2). Should a boxed coordinator profile (M2) become the default, and should any other mixing ever be allowed?
+4. **Mixed chains:** M1 permits exactly one mixed case, a host-mode coordinator or soloist instance that only coordinates (it never holds work or review leases, §2). Should a boxed coordinator profile (M2) become the default, and should any other mixing ever be allowed?
 5. **Alternates exposure:** accept for M1, or take the narrower no-alternates clone (slower, more disk) from day one?
+6. **Anthropic terms for subscription OAuth through a proxy:** please confirm this is allowed. If it isn't, sandbox mode is API-key only, whatever S1 shows technically.
+7. **First cloud backend (recommendation, M4):** **E2B**, based on the build-vs-reuse research (`art_18f24eefb80a7a86`). Pause keeps memory, processes and disk and costs nothing while paused; resume takes about 1s; egress allowlists are per sandbox and changeable while running; secret-header injection at its egress proxy (beta); an Apache-2.0 self-host route. Runner-up: Cloudflare Sandbox. This is a product choice for the user.
 
 ## 10. Risks
 | Risk | Mitigation |
