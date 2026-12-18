@@ -92,6 +92,15 @@ flowchart TB
 - If the selected bridge doesn't advertise the `sandbox.podman` capability, the hub refuses placement with a blocker (`agent_not_running`, cause `sandbox_unavailable`), shown as a fix card (`fix_card.odin`). It never falls back to `host`.
 
 ### 5.2 Launch
+**As implemented in M1.2:**
+- **Spawn:** `ham-pty-host` still owns the PTY, but for a sandbox launch it spawns the host wrapper `ham-ctl sandbox launch` (the launch root, so process-tree identity holds).
+- **Attach:** the wrapper calls `agent.sandbox.attach` on `bridge.sock`. The bridge checks the caller's process tree and the pending launch's key, then adopts that connection as the instance's channel.
+- **Run:** the wrapper makes the connection fd 3 and runs `podman run -it … --preserve-fds 1` on the same terminal (`bridge_sandbox_podman_run_args`). It enforces the wall clock and appends an exit record to `sandbox-logs/<instance>.jsonl` (pruned after 14 days).
+- **Run dir and shim:** mounted with `:ro,Z`. Without the relabel, SELinux denies `container_t` reads.
+- **Start script:** in the box, the fixed start script starts `ham-ctl sandbox forward`, writes the non-secret CLI seed, and execs the provider CLI by name.
+- **Detection:** the launcher is detected on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). The digest is `HAM_SANDBOX_IMAGE`, stamped by the release build, or the `HEIMDALL_SANDBOX_IMAGE` override.
+- **Platforms:** macOS is out of M1, because the remote Podman client cannot pass fds into the VM.
+
 - The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run --rm -it …` (see §5.8 for flags). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
 - **Mounts** (everything else is absent):
 

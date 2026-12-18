@@ -78,6 +78,19 @@ bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_i
 	if instance_id == "" || token_hash == "" do return local_socket.INVALID_SOCKET, false
 	bridge_end, box, paired := local_socket.pair()
 	if !paired do return local_socket.INVALID_SOCKET, false
+	if !bridge_sandbox_channel_adopt(bridge_end, instance_id, token_hash, chain_id, project_id) {
+		local_socket.close(bridge_end)
+		local_socket.close(box)
+		return local_socket.INVALID_SOCKET, false
+	}
+	return box, true
+}
+
+// bridge_sandbox_channel_adopt makes an already connected socket the channel of
+// one launch of instance_id (the wrapper's own bridge connection, which the box
+// inherits as fd 3). The channel owns the socket from here on.
+bridge_sandbox_channel_adopt :: proc(sock: local_socket.Socket, instance_id, token_hash, chain_id, project_id: string) -> bool {
+	if instance_id == "" || token_hash == "" do return false
 	// Heap-owned: the channel outlives the caller's context and is freed by
 	// whichever thread drops the last reference.
 	heap := runtime.heap_allocator()
@@ -86,8 +99,8 @@ bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_i
 	ch.token_hash = strings.clone(token_hash, heap)
 	ch.chain_id = strings.clone(chain_id, heap)
 	ch.project_id = strings.clone(project_id, heap)
-	ch.sock = bridge_end
-	ch.writer = sandboxchan.Writer{sock = bridge_end}
+	ch.sock = sock
+	ch.writer = sandboxchan.Writer{sock = sock}
 	ch.refs = 1 // the reader
 	sync.mutex_lock(&sandbox_channels_mutex)
 	if sandbox_channels == nil do sandbox_channels = make(map[string]^Sandbox_Channel, heap)
@@ -99,7 +112,7 @@ bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_i
 	sandbox_channels[ch.instance_id] = ch
 	sync.mutex_unlock(&sandbox_channels_mutex)
 	thread.run_with_poly_data(ch, bridge_sandbox_channel_reader)
-	return box, true
+	return true
 }
 
 // bridge_sandbox_channel_close ends an instance's channel (stop, destroy).

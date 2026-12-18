@@ -3101,6 +3101,12 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if invalidated > 0 do fmt.println("bridge launch: invalidated prior local tokens for instance", instance_id, "count", invalidated)
 	agent_issue := bridge_agent_token_issue(instance_id, instance_token, .Agent, run_count)
 	provider, model := bridge_runtime_provider_model(command_json)
+	// REQ-SBX-2: a sandbox launch registers its launch (the spawn wraps the argv and
+	// the wrapper's attach adopts the channel); PTY only, fail closed otherwise.
+	if mode := extract_json_string(command_json, "execution_mode", ""); mode == SANDBOX_EXECUTION_MODE {
+		if requested_transport != "pty" do return false, "sandbox_unavailable: sandboxed agents run on the PTY transport only", bridge_error(.agent_launch_failed, .unsupported)
+		if !bridge_sandbox_prepare_launch(instance_id, command_json, agent_issue.plaintext_token, run_dir) do return false, "sandbox_unavailable: cannot prepare the sandbox launch", bridge_error(.agent_launch_failed, .unsupported)
+	}
 	// Conditional, per-hash bootstrap (BRG-1..BRG-4): build the per-instance
 	// descriptor from the enriched launch payload, run one conditional manifest GET
 	// + per-hash blob fetches (only what is missing from disk), then ASSEMBLE +
@@ -5163,6 +5169,9 @@ bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])
 	if sync.atomic_load(&bridge_acp_runtime_supported) do append(&features, contracts.BRIDGE_FEATURE_ACP_RUNTIME)
+	// REQ-SBX-2: advertised only when the Podman launcher verified its runtime and image.
+	bridge_sandbox_detect()
+	if sync.atomic_load(&bridge_sandbox_launcher_available) do append(&features, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
 	return features[:]
 }
 

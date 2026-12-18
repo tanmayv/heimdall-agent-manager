@@ -1,6 +1,7 @@
 package main
 
 import "core:strings"
+import "core:sync"
 
 // Sandboxed agents (docs/specs/sandboxed-agents.md). The hub resolves each
 // instance's execution mode and sends it in the launch payload. M1.1 only admits
@@ -17,5 +18,5 @@ bridge_sandbox_launch_admitted :: proc(command_json: string) -> bool {
 	mode := extract_json_string(command_json, "execution_mode", "")
 	defer delete(mode)
 	if strings.trim_space(mode) != SANDBOX_EXECUTION_MODE do return true
-	return bridge_sandbox_launcher_available
+	return sync.atomic_load(&bridge_sandbox_launcher_available)
 }
