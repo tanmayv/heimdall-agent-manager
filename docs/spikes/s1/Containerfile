@@ -1,5 +1,5 @@
 FROM docker.io/library/node:22-alpine
-RUN npm install -g @anthropic-ai/claude-code@latest && apk add --no-cache git && adduser -D -u 1001 box
+RUN npm install -g @anthropic-ai/claude-code@2.1.352 && apk add --no-cache git && adduser -D -u 1001 box
 COPY entry.sh /entry.sh
 USER box
 ENTRYPOINT ["/bin/sh", "/entry.sh"]

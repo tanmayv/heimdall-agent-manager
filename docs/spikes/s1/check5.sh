@@ -10,7 +10,7 @@ mkbad() { # $1 = evil entry name ; builds a commit whose tree has that entry as 
   tree=$(printf "040000 tree %s\t%s\n" $sub "$1" | git mktree 2>&1) || { echo "MKTREE_REFUSED"; return 1; }
   git commit-tree $tree -p $BASE -m "evil $1"
 }
-for name in ".git" "git~1" ".GIT" ".git " ".g\xe2\x80\x8cit" "GIT~1"; do
+for name in ".git" "git~1" ".GIT" ".git " ".g\xe2\x80\x8cit" "GIT~1" ".git." ".git::\$INDEX_ALLOCATION"; do
   ename=$(printf "$name")
   c=$(mkbad "$ename") || { echo "[$name] could not craft"; continue; }
   git update-ref refs/heads/evil $c
