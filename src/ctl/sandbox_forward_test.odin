@@ -2,10 +2,12 @@
 package main
 
 import "base:runtime"
+import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import local_socket "odin_test:lib/local_socket"
 import sandboxchan "odin_test:lib/sandboxchan"
 
@@ -53,4 +55,72 @@ test_sandbox_forward_multiplexes_concurrent_calls :: proc(t: ^testing.T) {
 	local_socket.close(bridge)
 	_, still := sandbox_forward_exchange(fwd, `{"v":1}`)
 	testing.expect(t, !still, "a closed channel fails calls")
+}
+
+// M1.5: a TCP connection to an in-box route becomes a tunnel stream of its kind;
+// bytes pass both ways unchanged and the client sees the bridge's EOF.
+@(private = "file")
+Fake_Bridge_Tunnel :: struct { sock: local_socket.Socket, writer: sandboxchan.Writer, mux: sandboxchan.Mux, kind: string, got: [dynamic]byte, done: sync.Sema }
+
+@(test)
+test_sandbox_forward_pipes_tcp_routes_through_tunnels :: proc(t: ^testing.T) {
+	box, bridge, ok := local_socket.pair()
+	if !testing.expect(t, ok, "socketpair") do return
+	fb := new(Fake_Bridge_Tunnel, runtime.heap_allocator())
+	fb.sock = bridge
+	fb.writer = sandboxchan.Writer{sock = bridge}
+	sandboxchan.mux_init(&fb.mux, &fb.writer, accept_opens = true)
+	// The fake bridge: accept one stream, read until EOF, answer, end.
+	thread.run_with_poly_data(fb, proc(fb: ^Fake_Bridge_Tunnel) {
+		heap := runtime.heap_allocator()
+		served: ^sandboxchan.Tunnel_Stream
+		for {
+			id, payload, rok := sandboxchan.read_frame(fb.sock, heap)
+			if !rok do break
+			st, kind := sandboxchan.mux_dispatch(&fb.mux, id, payload, heap)
+			delete(payload, heap)
+			if st != nil {
+				served, fb.kind = st, kind
+				thread.run_with_poly_data(fb, proc(fb: ^Fake_Bridge_Tunnel) {
+					st: ^sandboxchan.Tunnel_Stream
+					for st == nil {
+						sync.mutex_lock(&fb.mux.mutex)
+						for _, s in fb.mux.streams do st = s
+						sync.mutex_unlock(&fb.mux.mutex)
+					}
+					fb.got = make([dynamic]byte, runtime.heap_allocator())
+					buf: [1024]byte
+					for {
+						n, sok := sandboxchan.stream_read(st, buf[:])
+						if !sok || n == 0 do break
+						append(&fb.got, ..buf[:n])
+					}
+					_ = sandboxchan.stream_write(st, transmute([]byte)string("HTTP/1.1 200 Connection established\r\n\r\n"))
+					sandboxchan.stream_close_write(st)
+					sync.sema_post(&fb.done)
+				})
+			}
+		}
+		_ = served
+	})
+	fwd := sandbox_forwarder_make(box)
+	port, listening := sandbox_forward_listen_tcp(fwd, "127.0.0.1:0", sandboxchan.TUNNEL_KIND_EGRESS)
+	if !testing.expect(t, listening && port > 0, "listening") do return
+	conn, derr := net.dial_tcp(net.IP4_Loopback, port)
+	if !testing.expect(t, derr == nil, "dial the in-box route") do return
+	defer net.close(conn)
+	_, _ = net.send_tcp(conn, transmute([]byte)string("CONNECT example.org:443 HTTP/1.1\r\n\r\n"))
+	net.shutdown(conn, .Send)
+	testing.expect(t, sync.sema_wait_with_timeout(&fb.done, 3 * time.Second), "bridge side served the stream")
+	testing.expect_value(t, fb.kind, "egress")
+	testing.expect_value(t, string(fb.got[:]), "CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+	reply := make([dynamic]byte, context.temp_allocator)
+	buf: [256]byte
+	for {
+		n, rerr := net.recv_tcp(conn, buf[:])
+		if rerr != nil || n == 0 do break
+		append(&reply, ..buf[:n])
+	}
+	testing.expect_value(t, string(reply[:]), "HTTP/1.1 200 Connection established\r\n\r\n")
+	local_socket.close(bridge)
 }

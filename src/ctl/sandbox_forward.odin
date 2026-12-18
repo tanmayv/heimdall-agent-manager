@@ -3,6 +3,7 @@ package main
 
 import "base:runtime"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
@@ -18,9 +19,19 @@ import sandboxchan "odin_test:lib/sandboxchan"
 // would to bridge.sock (one JSONL request line, one reply line), and the forwarder
 // carries each exchange as its own stream over the single channel.
 //
+// It also listens on the box's loopback for the two other routes out (§5.5,
+// §5.6; M1.5): the egress proxy (HTTPS_PROXY) and the model endpoint
+// (the provider's base URL). Each TCP connection becomes a tunnel stream over
+// the same channel (sandboxchan tunnel.odin); the bytes are not parsed here.
+// Every rule (CONNECT allowlist, address checks, credentials) is enforced by
+// the host bridge.
+//
 //   ham-ctl sandbox forward [--fd 3] [--listen /run/heimdall/agent.sock]
+//                           [--egress 127.0.0.1:3128] [--model 127.0.0.1:8080]
 
 SANDBOX_FORWARD_DEFAULT_LISTEN :: "/run/heimdall/agent.sock"
+SANDBOX_FORWARD_DEFAULT_EGRESS :: "127.0.0.1:3128"
+SANDBOX_FORWARD_DEFAULT_MODEL  :: "127.0.0.1:8080"
 SANDBOX_FORWARD_MAX_LINE :: 64 * 1024 * 1024
 
 Sandbox_Forward_Waiter :: struct {
@@ -31,6 +42,7 @@ Sandbox_Forward_Waiter :: struct {
 
 Sandbox_Forwarder :: struct {
 	writer:  sandboxchan.Writer,
+	mux:     sandboxchan.Mux,
 	mutex:   sync.Mutex,
 	pending: map[u32]^Sandbox_Forward_Waiter,
 	next_id: u32,
@@ -45,7 +57,7 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 		os.exit(ctl_sandbox_reap(args))
 	}
 	if len(cmd) < 2 || cmd[1] != "forward" {
-		fmt.eprintln("usage: ham-ctl sandbox forward [--fd N] [--listen PATH] | ham-ctl sandbox launch --instance ID --container NAME -- podman ... | ham-ctl sandbox reap --instance ID --container NAME")
+		fmt.eprintln("usage: ham-ctl sandbox forward [--fd N] [--listen PATH] [--egress ADDR] [--model ADDR] | ham-ctl sandbox launch --instance ID --container NAME -- podman ... | ham-ctl sandbox reap --instance ID --container NAME")
 		os.exit(2)
 	}
 	fd_text := option_value(args, "--fd", "3")
@@ -56,6 +68,14 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 	}
 	listen_path := option_value(args, "--listen", SANDBOX_FORWARD_DEFAULT_LISTEN)
 	fwd := sandbox_forwarder_make(local_socket.Socket(fd))
+	for route in ([][2]string{{"--egress", SANDBOX_FORWARD_DEFAULT_EGRESS}, {"--model", SANDBOX_FORWARD_DEFAULT_MODEL}}) {
+		addr := option_value(args, route[0], route[1])
+		kind := sandboxchan.TUNNEL_KIND_EGRESS if route[0] == "--egress" else sandboxchan.TUNNEL_KIND_MODEL
+		if _, listening := sandbox_forward_listen_tcp(fwd, addr, kind); !listening {
+			fmt.eprintln("sandbox forward: cannot listen on", addr)
+			os.exit(1)
+		}
+	}
 	if !sandbox_forward_serve(fwd, listen_path) {
 		fmt.eprintln("sandbox forward: cannot listen on", listen_path)
 		os.exit(1)
@@ -67,6 +87,7 @@ sandbox_forwarder_make :: proc(channel: local_socket.Socket) -> ^Sandbox_Forward
 	heap := runtime.heap_allocator()
 	fwd := new(Sandbox_Forwarder, heap)
 	fwd.writer = sandboxchan.Writer{sock = channel}
+	sandboxchan.mux_init(&fwd.mux, &fwd.writer, accept_opens = false)
 	fwd.pending = make(map[u32]^Sandbox_Forward_Waiter, heap)
 	thread.run_with_poly_data(fwd, sandbox_forward_reader)
 	return fwd
@@ -163,6 +184,12 @@ sandbox_forward_reader :: proc(fwd: ^Sandbox_Forwarder) {
 	for {
 		id, payload, ok := sandboxchan.read_frame(fwd.writer.sock, runtime.heap_allocator())
 		if !ok do break
+		if sandboxchan.is_tunnel(id) {
+			// The box never accepts an open, so nothing is returned here.
+			_, _ = sandboxchan.mux_dispatch(&fwd.mux, id, payload)
+			delete(payload, runtime.heap_allocator())
+			continue
+		}
 		sync.mutex_lock(&fwd.mutex)
 		waiter, exists := fwd.pending[id]
 		if exists do delete_key(&fwd.pending, id)
@@ -174,10 +201,118 @@ sandbox_forward_reader :: proc(fwd: ^Sandbox_Forwarder) {
 		waiter.reply, waiter.ok = payload, true
 		sync.sema_post(&waiter.sema)
 	}
-	// Channel gone: fail every waiting call; later calls fail at once.
+	// Channel gone: fail every waiting call and tunnel; later calls fail at once.
+	sandboxchan.mux_fail_all(&fwd.mux)
 	sync.mutex_lock(&fwd.mutex)
 	fwd.dead = true
 	for _, waiter in fwd.pending do sync.sema_post(&waiter.sema)
 	clear(&fwd.pending)
 	sync.mutex_unlock(&fwd.mutex)
+}
+
+// ---- tunnel routes (egress proxy, model endpoint) ------------------------------
+
+Sandbox_Forward_Route :: struct {
+	fwd:      ^Sandbox_Forwarder,
+	listener: net.TCP_Socket,
+	kind:     string,
+}
+
+Sandbox_Forward_Pipe :: struct {
+	conn:      net.TCP_Socket,
+	st:        ^sandboxchan.Tunnel_Stream,
+	remaining: int, // pumps still running
+}
+
+// sandbox_forward_listen_tcp listens on a loopback address and starts accepting;
+// every connection is piped through a new tunnel stream of `kind`. Returns the
+// bound port (port 0 picks one; tests).
+sandbox_forward_listen_tcp :: proc(fwd: ^Sandbox_Forwarder, addr, kind: string) -> (port: int, ok: bool) {
+	ep, parsed := net.parse_endpoint(addr)
+	if !parsed do return 0, false
+	listener, err := net.listen_tcp(ep, 64)
+	if err != nil do return 0, false
+	bound, _ := net.bound_endpoint(listener)
+	route := new(Sandbox_Forward_Route, runtime.heap_allocator())
+	route^ = {fwd = fwd, listener = listener, kind = kind}
+	thread.run_with_poly_data(route, sandbox_forward_route_accept)
+	return bound.port, true
+}
+
+@(private = "file")
+sandbox_forward_route_accept :: proc(r: ^Sandbox_Forward_Route) {
+	failures := 0
+	for {
+		conn, _, err := net.accept_tcp(r.listener)
+		if err != nil {
+			failures += 1
+			if failures >= 100 do return
+			continue
+		}
+		failures = 0
+		st := sandboxchan.mux_open(&r.fwd.mux, r.kind)
+		if st == nil {
+			net.close(conn) // channel gone or too many streams
+			continue
+		}
+		sandboxchan.stream_retain(st) // one owner per pump
+		p := new(Sandbox_Forward_Pipe, runtime.heap_allocator())
+		p^ = {conn = conn, st = st, remaining = 2}
+		thread.run_with_poly_data(p, sandbox_forward_pipe_up)
+		thread.run_with_poly_data(p, sandbox_forward_pipe_down)
+	}
+}
+
+// Up: box client -> bridge. Ends the stream's data at the client's EOF.
+@(private = "file")
+sandbox_forward_pipe_up :: proc(p: ^Sandbox_Forward_Pipe) {
+	buf: [sandboxchan.TUNNEL_DATA_MAX]byte
+	for {
+		n, err := net.recv_tcp(p.conn, buf[:])
+		if err != nil {
+			sandboxchan.stream_reset(p.st)
+			break
+		}
+		if n == 0 {
+			sandboxchan.stream_close_write(p.st)
+			break
+		}
+		if !sandboxchan.stream_write(p.st, buf[:n]) do break
+	}
+	sandbox_forward_pipe_done(p)
+}
+
+// Down: bridge -> box client. A reset closes the client connection.
+@(private = "file")
+sandbox_forward_pipe_down :: proc(p: ^Sandbox_Forward_Pipe) {
+	buf: [sandboxchan.TUNNEL_DATA_MAX]byte
+	for {
+		n, ok := sandboxchan.stream_read(p.st, buf[:])
+		if !ok {
+			// Reset: unblock the up pump's recv as well.
+			net.shutdown(p.conn, .Both)
+			break
+		}
+		if n == 0 {
+			net.shutdown(p.conn, .Send)
+			break
+		}
+		if _, err := net.send_tcp(p.conn, buf[:n]); err != nil {
+			sandboxchan.stream_reset(p.st)
+			net.shutdown(p.conn, .Both)
+			break
+		}
+	}
+	sandbox_forward_pipe_done(p)
+}
+
+@(private = "file")
+sandbox_forward_pipe_done :: proc(p: ^Sandbox_Forward_Pipe) {
+	// Two pumps share the pipe; the last one closes the socket and frees it.
+	st := p.st
+	if sync.atomic_sub(&p.remaining, 1) == 1 {
+		net.close(p.conn)
+		free(p, runtime.heap_allocator())
+	}
+	sandboxchan.stream_release(st)
 }

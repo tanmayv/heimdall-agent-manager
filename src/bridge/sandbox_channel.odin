@@ -27,6 +27,9 @@ Sandbox_Channel :: struct {
 	instance_id, token_hash, chain_id, project_id: string, // heap-owned
 	sock:      local_socket.Socket,
 	writer:    sandboxchan.Writer,
+	// Tunnel streams (egress proxy, model endpoint; M1.5) share the channel.
+	mux:       sandboxchan.Mux,
+	boundary:  ^Sandbox_Boundary, // the launch's routes out; nil = none (all refused)
 	closed:    bool, // registry mutex
 	// refs: the reader thread plus every in-flight request. The socket is closed
 	// and the struct freed only when the last one drops, so a late reply can
@@ -53,6 +56,8 @@ bridge_sandbox_request_is_channel :: proc() -> bool {
 sandbox_channel_release :: proc(ch: ^Sandbox_Channel) {
 	if sync.atomic_sub(&ch.refs, 1) != 1 do return
 	local_socket.close(ch.sock)
+	sandboxchan.mux_destroy(&ch.mux)
+	bridge_sandbox_boundary_release(ch.boundary)
 	heap := runtime.heap_allocator()
 	delete(ch.instance_id, heap); delete(ch.token_hash, heap); delete(ch.chain_id, heap); delete(ch.project_id, heap)
 	free(ch, heap)
@@ -68,17 +73,18 @@ sandbox_channel_retire_locked :: proc(ch: ^Sandbox_Channel) {
 	// below never waits on the box while the registry mutex is held.
 	local_socket.shutdown(ch.sock, .Both)
 	sandboxchan.writer_close(&ch.writer)
+	sandboxchan.mux_fail_all(&ch.mux)
 }
 
 // bridge_sandbox_channel_open creates the channel for one launch of instance_id
 // (token_hash = that launch's agent token hash) and returns the box's end, which
 // the caller passes to the container and then closes. Opening a channel for an
 // instance retires its previous one (a superseded launch keeps nothing).
-bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_id: string) -> (box_end: local_socket.Socket, ok: bool) {
+bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_id: string, boundary: ^Sandbox_Boundary = nil) -> (box_end: local_socket.Socket, ok: bool) {
 	if instance_id == "" || token_hash == "" do return local_socket.INVALID_SOCKET, false
 	bridge_end, box, paired := local_socket.pair()
 	if !paired do return local_socket.INVALID_SOCKET, false
-	if !bridge_sandbox_channel_adopt(bridge_end, instance_id, token_hash, chain_id, project_id) {
+	if !bridge_sandbox_channel_adopt(bridge_end, instance_id, token_hash, chain_id, project_id, boundary) {
 		local_socket.close(bridge_end)
 		local_socket.close(box)
 		return local_socket.INVALID_SOCKET, false
@@ -89,7 +95,8 @@ bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_i
 // bridge_sandbox_channel_adopt makes an already connected socket the channel of
 // one launch of instance_id (the wrapper's own bridge connection, which the box
 // inherits as fd 3). The channel owns the socket from here on.
-bridge_sandbox_channel_adopt :: proc(sock: local_socket.Socket, instance_id, token_hash, chain_id, project_id: string) -> bool {
+// boundary (may be nil) is retained by the channel.
+bridge_sandbox_channel_adopt :: proc(sock: local_socket.Socket, instance_id, token_hash, chain_id, project_id: string, boundary: ^Sandbox_Boundary = nil) -> bool {
 	if instance_id == "" || token_hash == "" do return false
 	// Heap-owned: the channel outlives the caller's context and is freed by
 	// whichever thread drops the last reference.
@@ -101,6 +108,9 @@ bridge_sandbox_channel_adopt :: proc(sock: local_socket.Socket, instance_id, tok
 	ch.project_id = strings.clone(project_id, heap)
 	ch.sock = sock
 	ch.writer = sandboxchan.Writer{sock = sock}
+	sandboxchan.mux_init(&ch.mux, &ch.writer, accept_opens = true)
+	bridge_sandbox_boundary_retain(boundary)
+	ch.boundary = boundary
 	ch.refs = 1 // the reader
 	sync.mutex_lock(&sandbox_channels_mutex)
 	if sandbox_channels == nil do sandbox_channels = make(map[string]^Sandbox_Channel, heap)
@@ -147,6 +157,19 @@ bridge_sandbox_channel_reader :: proc(ch: ^Sandbox_Channel) {
 	for {
 		stream_id, payload, ok := sandboxchan.read_frame(ch.sock, heap, sandboxchan.MAX_REQUEST_BYTES)
 		if !ok do break
+		if sandboxchan.is_tunnel(stream_id) {
+			st, kind := sandboxchan.mux_dispatch(&ch.mux, stream_id, payload, heap)
+			delete(payload, heap)
+			if st != nil {
+				// A new egress/model stream: served on its own thread, holding a
+				// channel reference (bounded by the mux's stream limit).
+				t := new(Sandbox_Tunnel_Serve, heap)
+				t^ = {ch = ch, st = st, kind = kind}
+				sync.atomic_add(&ch.refs, 1)
+				thread.run_with_poly_data(t, bridge_sandbox_tunnel_serve)
+			}
+			continue
+		}
 		if sync.atomic_add(&ch.in_flight, 1) >= SANDBOX_CHANNEL_MAX_IN_FLIGHT {
 			sync.atomic_sub(&ch.in_flight, 1)
 			id := bridge_local_extract_json_string(payload, "id", "")
@@ -191,6 +214,37 @@ bridge_sandbox_channel_serve_one :: proc(req: ^Sandbox_Channel_Request) {
 	reply := bridge_local_endpoint_handle_jsonl_line(req.line, &conn)
 	defer delete(reply)
 	_ = bridge_sandbox_channel_reply(req.ch, req.stream_id, reply)
+}
+
+Sandbox_Tunnel_Serve :: struct {
+	ch:   ^Sandbox_Channel,
+	st:   ^sandboxchan.Tunnel_Stream,
+	kind: string, // heap
+}
+
+@(private = "file")
+bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
+	heap := runtime.heap_allocator()
+	defer {
+		sandboxchan.stream_release(t.st)
+		sandbox_channel_release(t.ch)
+		delete(t.kind, heap)
+		free(t, heap)
+		free_all(context.temp_allocator)
+	}
+	switch t.kind {
+	case sandboxchan.TUNNEL_KIND_EGRESS:
+		bridge_sandbox_egress_serve(t.ch, t.st)
+	case sandboxchan.TUNNEL_KIND_MODEL:
+		bridge_sandbox_model_serve(t.ch, t.st)
+	case:
+		sandboxchan.stream_reset(t.st)
+	}
+}
+
+// bridge_sandbox_channel_event reports a boundary event for the channel's instance.
+bridge_sandbox_channel_event :: proc(ch: ^Sandbox_Channel, kind, decision, detail: string) {
+	bridge_sandbox_event_emit(kind, ch.instance_id, ch.chain_id, ch.project_id, decision, detail)
 }
 
 // bridge_sandbox_channel_reply writes one reply; false once the channel is

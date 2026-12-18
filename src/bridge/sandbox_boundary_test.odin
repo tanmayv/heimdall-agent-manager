@@ -1,0 +1,574 @@
+#+build !windows
+package main
+
+import "base:runtime"
+import "core:fmt"
+import "core:net"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import contracts "odin_test:contracts"
+import local_socket "odin_test:lib/local_socket"
+import sandboxchan "odin_test:lib/sandboxchan"
+
+// M1.5: the box's routes out (spec §5.5, §5.6, §8 "Proxy" and "Model endpoint").
+
+// ---- unit: address classes, policy, CONNECT, SNI --------------------------------
+
+@(test)
+test_sandbox_address_classes :: proc(t: ^testing.T) {
+	forbidden := []string{
+		"127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "169.254.0.1",
+		"100.64.0.1", "100.127.255.255", "0.0.0.0", "224.0.0.1", "255.255.255.255", "198.18.0.1", "192.0.2.1",
+		"::1", "::", "fe80::1", "fc00::1", "fd00:ec2::254", "::ffff:10.0.0.1", "::ffff:169.254.169.254",
+		"64:ff9b::a00:1", "2002:a00:1::", "ff02::1", "2001:db8::1",
+	}
+	allowed := []string{"93.184.216.34", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:93.184.216.34"}
+	for s in forbidden {
+		a := net.parse_address(s)
+		testing.expectf(t, a != nil && sandbox_address_forbidden(a), "%s must be refused", s)
+	}
+	for s in allowed {
+		a := net.parse_address(s)
+		testing.expectf(t, a != nil && !sandbox_address_forbidden(a), "%s must be allowed", s)
+	}
+}
+
+@(test)
+test_sandbox_policy_file_rules :: proc(t: ^testing.T) {
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	defer bridge_sandbox_boundary_release(b)
+	// Defaults: package registries only, no git remotes.
+	testing.expect(t, bridge_sandbox_egress_host_allowed(b, "registry.npmjs.org"), "npm by default")
+	testing.expect(t, !bridge_sandbox_egress_host_allowed(b, "github.com"), "no git remote by default")
+	ok, _ := bridge_sandbox_policy_apply(b, `{"egress":{"allow":["example.org","*.example.net"]},"model":{"requests_per_minute":99999,"max_tokens_per_launch":5}}`)
+	testing.expect(t, ok, "valid policy")
+	testing.expect(t, bridge_sandbox_egress_host_allowed(b, "example.org"), "exact")
+	testing.expect(t, !bridge_sandbox_egress_host_allowed(b, "sub.example.org"), "exact entry is not a wildcard")
+	testing.expect(t, bridge_sandbox_egress_host_allowed(b, "a.b.example.net"), "wildcard subdomain")
+	testing.expect(t, !bridge_sandbox_egress_host_allowed(b, "example.net"), "wildcard excludes the apex")
+	testing.expect(t, !bridge_sandbox_egress_host_allowed(b, "badexample.net"), "suffix needs a dot boundary")
+	testing.expect(t, !bridge_sandbox_egress_host_allowed(b, "registry.npmjs.org"), "an explicit list replaces the defaults")
+	testing.expect_value(t, b.rpm, SANDBOX_MODEL_MAX_RPM) // clamped to the bridge maximum
+	testing.expect_value(t, b.token_cap, i64(5))
+	for bad in ([]string{`{"egress":{"allow":["10.0.0.1"]}}`, `{"egress":{"allow":["Example.org"]}}`, `{"egress":{"allow":["ex ample.org"]}}`,
+	                     `{"egress":{"allow":["localhost"]}}`, `{"egress":{"allow":["*"]}}`, `not json`, `{"model":{"requests_per_minute":-1}}`}) {
+		bad_ok, _ := bridge_sandbox_policy_apply(b, bad)
+		testing.expectf(t, !bad_ok, "invalid policy refused: %s", bad)
+	}
+	testing.expect(t, bridge_sandbox_egress_host_allowed(b, "example.org"), "a refused file leaves the policy unchanged")
+	// A project file on disk; a broken one fails the load.
+	dir := fmt.tprintf("/tmp/sbx-policy-%d", os.get_pid())
+	ninjy, _ := filepath.join({dir, ".ninjy"}, context.temp_allocator)
+	_ = os.make_directory_all(ninjy)
+	defer os.remove_all(dir)
+	no_file_ok, _ := bridge_sandbox_policy_load(b, dir)
+	testing.expect(t, no_file_ok, "no policy file: defaults")
+	policy_path, _ := filepath.join({dir, SANDBOX_POLICY_FILE}, context.temp_allocator)
+	_ = os.write_entire_file(policy_path, `{"egress":{"allow":["broken host"]}}`)
+	load_ok, reason := bridge_sandbox_policy_load(b, dir)
+	testing.expectf(t, !load_ok && reason != "", "invalid project file fails closed (%s)", reason)
+}
+
+@(test)
+test_sandbox_connect_parse :: proc(t: ^testing.T) {
+	Case :: struct { head: string, status: int }
+	cases := []Case{
+		{"CONNECT Example.org:443 HTTP/1.1\r\nHost: x\r\n", 0},
+		{"CONNECT example.org:80 HTTP/1.1\r\n", 403},
+		{"CONNECT 93.184.216.34:443 HTTP/1.1\r\n", 403},
+		{"CONNECT [::1]:443 HTTP/1.1\r\n", 403},
+		{"GET http://example.org/ HTTP/1.1\r\n", 405},
+		{"CONNECT example.org HTTP/1.1\r\n", 400},
+		{"CONNECT example.org:443\r\n", 400},
+	}
+	for c in cases {
+		host, _, status, _ := sandbox_egress_parse_connect(c.head)
+		testing.expectf(t, status == c.status, "%q -> %d, want %d", c.head, status, c.status)
+		if c.status == 0 do testing.expect_value(t, host, "example.org")
+	}
+}
+
+// test_client_hello builds a minimal TLS 1.2 record carrying a ClientHello with
+// the given SNI ("" = no server_name extension).
+test_client_hello :: proc(sni: string, allocator := context.temp_allocator) -> []byte {
+	body := make([dynamic]byte, allocator)
+	append(&body, 0x03, 0x03)
+	for _ in 0..<32 do append(&body, 0)
+	append(&body, 0)              // session id
+	append(&body, 0x00, 0x02, 0x13, 0x01) // one cipher suite
+	append(&body, 0x01, 0x00)     // compression: null
+	ext := make([dynamic]byte, allocator)
+	append(&ext, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04) // supported_versions, before SNI
+	if sni != "" {
+		n := len(sni)
+		append(&ext, 0x00, 0x00, u8((n + 5) >> 8), u8(n + 5), u8((n + 3) >> 8), u8(n + 3), 0x00, u8(n >> 8), u8(n))
+		append(&ext, ..transmute([]byte)sni)
+	}
+	append(&body, u8(len(ext) >> 8), u8(len(ext)))
+	append(&body, ..ext[:])
+	hs := make([dynamic]byte, allocator)
+	append(&hs, 0x01, 0, u8(len(body) >> 8), u8(len(body)))
+	append(&hs, ..body[:])
+	rec := make([dynamic]byte, allocator)
+	append(&rec, 0x16, 0x03, 0x01, u8(len(hs) >> 8), u8(len(hs)))
+	append(&rec, ..hs[:])
+	return rec[:]
+}
+
+@(test)
+test_sandbox_tls_sni_parse :: proc(t: ^testing.T) {
+	sni, ok := sandbox_tls_client_hello_sni(test_client_hello("registry.npmjs.org"))
+	testing.expect(t, ok && sni == "registry.npmjs.org", "SNI found")
+	_, none := sandbox_tls_client_hello_sni(test_client_hello(""))
+	testing.expect(t, !none, "no SNI")
+	rec := test_client_hello("a.example")
+	_, cut := sandbox_tls_client_hello_sni(rec[:len(rec) - 3])
+	testing.expect(t, !cut, "truncated record refused")
+	_, junk := sandbox_tls_client_hello_sni(transmute([]byte)string("GET / HTTP/1.1\r\n\r\n"))
+	testing.expect(t, !junk, "not TLS")
+}
+
+@(test)
+test_sandbox_usage_scan_across_chunks :: proc(t: ^testing.T) {
+	s: Sandbox_Usage_Scan
+	sandbox_usage_scan_feed(&s, transmute([]byte)string(`event: message_start\ndata: {"usage":{"input_tokens":120,"cache_creation_input_tokens":30,"cache_read_input_tokens":9999,"output_tok`))
+	sandbox_usage_scan_feed(&s, transmute([]byte)string(`ens":1}}\n\nevent: message_delta\ndata: {"usage":{"output_tokens":4`))
+	sandbox_usage_scan_feed(&s, transmute([]byte)string(`2}}`))
+	testing.expect_value(t, s.input, i64(120))
+	testing.expect_value(t, s.cache_creation, i64(30))
+	testing.expect_value(t, s.output, i64(42))
+	testing.expect_value(t, sandbox_usage_scan_total(&s), i64(192))
+}
+
+// ---- end to end over a real channel ----------------------------------------------
+
+@(private = "file")
+Test_Box :: struct {
+	sock:   local_socket.Socket,
+	writer: sandboxchan.Writer,
+	mux:    sandboxchan.Mux,
+	done:   sync.Sema,
+}
+
+@(private = "file")
+test_box_reader :: proc(b: ^Test_Box) {
+	heap := runtime.heap_allocator()
+	for {
+		id, payload, ok := sandboxchan.read_frame(b.sock, heap)
+		if !ok do break
+		if sandboxchan.is_tunnel(id) do _, _ = sandboxchan.mux_dispatch(&b.mux, id, payload, heap)
+		delete(payload, heap)
+	}
+	sandboxchan.mux_fail_all(&b.mux)
+	sync.sema_post(&b.done)
+}
+
+@(private = "file")
+test_box_open :: proc(instance: string, b: ^Sandbox_Boundary) -> ^Test_Box {
+	box_end, ok := bridge_sandbox_channel_open(instance, strings.concatenate({"hash_", instance}, context.temp_allocator), "chain_t", "proj_t", b)
+	if !ok do return nil
+	tb := new(Test_Box, runtime.heap_allocator())
+	tb.sock = box_end
+	tb.writer = sandboxchan.Writer{sock = box_end}
+	sandboxchan.mux_init(&tb.mux, &tb.writer, accept_opens = false)
+	thread.run_with_poly_data(tb, test_box_reader)
+	return tb
+}
+
+@(private = "file")
+test_box_close :: proc(instance: string, tb: ^Test_Box) {
+	bridge_sandbox_channel_close(instance)
+	sync.sema_wait(&tb.done)
+	local_socket.close(tb.sock)
+}
+
+// test_read_until reads from st until `marker` appears or the stream ends.
+@(private = "file")
+test_read_until :: proc(st: ^sandboxchan.Tunnel_Stream, marker: string) -> (got: string, ended: bool) {
+	buf := make([dynamic]byte, context.temp_allocator)
+	chunk: [4096]byte
+	for {
+		if marker != "" && strings.contains(string(buf[:]), marker) do return string(buf[:]), false
+		n, ok := sandboxchan.stream_read(st, chunk[:])
+		if !ok || n == 0 do return string(buf[:]), true
+		append(&buf, ..chunk[:n])
+	}
+}
+
+@(private = "file")
+Events :: struct { mu: sync.Mutex, list: [dynamic]string }
+@(private = "file")
+test_events: Events
+
+@(private = "file")
+test_events_observe :: proc(kind, instance_id, decision, detail: string) {
+	if !strings.has_prefix(instance_id, "inst_m15_") do return
+	sync.lock(&test_events.mu)
+	defer sync.unlock(&test_events.mu)
+	append(&test_events.list, strings.clone(fmt.tprintf("%s|%s|%s", kind, decision, detail), runtime.heap_allocator()))
+}
+
+@(private = "file")
+test_events_reset :: proc() {
+	sync.lock(&test_events.mu)
+	defer sync.unlock(&test_events.mu)
+	if test_events.list == nil do test_events.list = make([dynamic]string, runtime.heap_allocator())
+	for e in test_events.list do delete(e, runtime.heap_allocator())
+	clear(&test_events.list)
+}
+
+@(private = "file")
+test_events_find :: proc(prefix, contains: string) -> bool {
+	deadline := time.tick_now()
+	for time.tick_since(deadline) < 2 * time.Second {
+		sync.lock(&test_events.mu)
+		for e in test_events.list {
+			if strings.has_prefix(e, prefix) && strings.contains(e, contains) {
+				sync.unlock(&test_events.mu)
+				return true
+			}
+		}
+		sync.unlock(&test_events.mu)
+		time.sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+// Fake upstream for egress: reads the ClientHello, answers "srv:<n>".
+@(private = "file")
+Fake_Tls :: struct { listener: net.TCP_Socket, port: int }
+
+@(private = "file")
+fake_tls_start :: proc() -> ^Fake_Tls {
+	l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if err != nil do return nil
+	ep, _ := net.bound_endpoint(l)
+	f := new(Fake_Tls, runtime.heap_allocator())
+	f^ = {listener = l, port = ep.port}
+	thread.run_with_poly_data(f, proc(f: ^Fake_Tls) {
+		for {
+			c, _, aerr := net.accept_tcp(f.listener)
+			if aerr != nil do return
+			buf: [65536]byte
+			n, _ := net.recv_tcp(c, buf[:])
+			reply := fmt.tprintf("srv:%d", n)
+			_, _ = net.send_tcp(c, transmute([]byte)reply)
+			net.close(c)
+		}
+	})
+	return f
+}
+
+@(private = "file")
+Stub_Dns :: struct { calls: int, answers: [][]string, dialed: [dynamic]string, port: int }
+@(private = "file")
+stub_dns: Stub_Dns
+
+@(private = "file")
+stub_resolve :: proc(host: string, allocator: runtime.Allocator) -> ([]net.Address, bool) {
+	i := min(stub_dns.calls, len(stub_dns.answers) - 1)
+	stub_dns.calls += 1
+	out := make([dynamic]net.Address, allocator)
+	for s in stub_dns.answers[i] do append(&out, net.parse_address(s))
+	return out[:], len(out) > 0
+}
+
+@(private = "file")
+stub_dial :: proc(addr: net.Address, port: int) -> (net.TCP_Socket, bool) {
+	append(&stub_dns.dialed, strings.clone(fmt.tprintf("%s:%d", net.address_to_string(addr, context.temp_allocator), port), runtime.heap_allocator()))
+	s, err := net.dial_tcp(net.IP4_Loopback, stub_dns.port)
+	return s, err == nil
+}
+
+@(private = "file")
+egress_try :: proc(tb: ^Test_Box, connect_host: string, sni: string) -> (head: string, rest: string, ended: bool) {
+	st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_EGRESS)
+	defer sandboxchan.stream_release(st)
+	req := fmt.tprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", connect_host, connect_host)
+	_ = sandboxchan.stream_write(st, transmute([]byte)req)
+	got, e := test_read_until(st, "\r\n\r\n")
+	if e || !strings.has_prefix(got, "HTTP/1.1 200") do return got, "", true
+	_ = sandboxchan.stream_write(st, test_client_hello(sni))
+	tail, ended2 := test_read_until(st, "")
+	return got, tail, ended2
+}
+
+// spec §8 Proxy: allowlist, private/metadata refusal after resolution, a single
+// resolution (a changed answer cannot redirect the dial), SNI must match, and
+// every allow and deny is an event.
+@(test)
+test_sandbox_egress_end_to_end :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	fake := fake_tls_start()
+	if !testing.expect(t, fake != nil, "fake upstream") do return
+	defer net.close(fake.listener)
+	saved_r, saved_d := sandbox_egress_resolver, sandbox_egress_dialer
+	defer { sandbox_egress_resolver, sandbox_egress_dialer = saved_r, saved_d }
+	sandbox_egress_resolver, sandbox_egress_dialer = stub_resolve, stub_dial
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	stub_dns = {port = fake.port, dialed = make([dynamic]string, runtime.heap_allocator())}
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	_, _ = bridge_sandbox_policy_apply(b, `{"egress":{"allow":["example.org","*.example.net"]}}`)
+	tb := test_box_open("inst_m15_egress", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_egress", tb)
+
+	// Allowed: resolved ONCE; the rebinding answer (10.0.0.1) never takes effect;
+	// the dial goes to exactly the checked address; bytes pass unchanged.
+	stub_dns.answers = {{"93.184.216.34"}, {"10.0.0.1"}}
+	head, rest, _ := egress_try(tb, "example.org:443", "example.org")
+	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 200"), "allowed CONNECT: %q", head)
+	testing.expect_value(t, rest, fmt.tprintf("srv:%d", len(test_client_hello("example.org"))))
+	testing.expect_value(t, stub_dns.calls, 1)
+	testing.expect(t, len(stub_dns.dialed) == 1 && stub_dns.dialed[0] == "93.184.216.34:443", "dialled the checked address")
+	testing.expect(t, test_events_find("egress_allow|allow|", "CONNECT example.org:443 via 93.184.216.34"), "allow event")
+
+	refusals := []struct { host, sni, answer, status, event: string }{
+		{"github.com:443", "github.com", "140.82.112.3", "403", "not on the sandbox egress allowlist"},
+		{"example.org:80", "example.org", "93.184.216.34", "403", "only port 443"},
+		{"93.184.216.34:443", "x", "93.184.216.34", "403", "IP literals"},
+		{"a.example.net:443", "a.example.net", "10.1.2.3", "403", "private, loopback, link-local or metadata"},
+		{"b.example.net:443", "b.example.net", "169.254.169.254", "403", "169.254.169.254"},
+		{"c.example.net:443", "c.example.net", "fd00:ec2::254", "403", "fd00:ec2::254"},
+	}
+	for r in refusals {
+		stub_dns.calls = 0
+		stub_dns.answers = {{r.answer}}
+		before := len(stub_dns.dialed)
+		h, _, _ := egress_try(tb, r.host, r.sni)
+		testing.expectf(t, strings.has_prefix(h, strings.concatenate({"HTTP/1.1 ", r.status}, context.temp_allocator)), "%s refused with %s: %q", r.host, r.status, h)
+		testing.expectf(t, len(stub_dns.dialed) == before, "%s never dialled", r.host)
+		testing.expectf(t, test_events_find("egress_deny|deny|", r.event), "%s deny event (%s)", r.host, r.event)
+	}
+	// A mixed answer (one public, one metadata) is refused as a whole.
+	stub_dns.calls = 0
+	stub_dns.answers = {{"93.184.216.34", "169.254.169.254"}}
+	h2, _, _ := egress_try(tb, "example.org:443", "example.org")
+	testing.expectf(t, strings.has_prefix(h2, "HTTP/1.1 403"), "mixed answer refused: %q", h2)
+	// SNI must equal the CONNECT host; nothing is dialled otherwise.
+	stub_dns.answers = {{"93.184.216.34"}}
+	before := len(stub_dns.dialed)
+	_, tail, ended := egress_try(tb, "example.org:443", "evil.example.com")
+	testing.expect(t, ended && tail == "", "SNI mismatch: stream dropped")
+	testing.expect(t, len(stub_dns.dialed) == before, "SNI mismatch: never dialled")
+	testing.expect(t, test_events_find("egress_deny|deny|", `TLS SNI "evil.example.com" does not match`), "SNI deny event")
+	_, tail2, _ := egress_try(tb, "example.org:443", "")
+	testing.expect(t, tail2 == "", "no SNI: dropped")
+	for s in stub_dns.dialed do delete(s, runtime.heap_allocator())
+	delete(stub_dns.dialed)
+}
+
+// Fake model upstream: records each request, answers with a canned response.
+@(private = "file")
+Fake_Api :: struct { listener: net.TCP_Socket, port: int, mu: sync.Mutex, requests: [dynamic]string, reply: string }
+
+@(private = "file")
+fake_api_start :: proc() -> ^Fake_Api {
+	l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if err != nil do return nil
+	ep, _ := net.bound_endpoint(l)
+	f := new(Fake_Api, runtime.heap_allocator())
+	f^ = {listener = l, port = ep.port, requests = make([dynamic]string, runtime.heap_allocator())}
+	thread.run_with_poly_data(f, proc(f: ^Fake_Api) {
+		for {
+			c, _, aerr := net.accept_tcp(f.listener)
+			if aerr != nil do return
+			buf := make([dynamic]byte, context.temp_allocator)
+			chunk: [8192]byte
+			for {
+				n, rerr := net.recv_tcp(c, chunk[:])
+				if rerr != nil || n == 0 do break
+				append(&buf, ..chunk[:n])
+				text := string(buf[:])
+				he := strings.index(text, "\r\n\r\n")
+				if he < 0 do continue
+				cl := 0
+				for line in strings.split(text[:he], "\r\n", context.temp_allocator) {
+					if strings.has_prefix(strings.to_lower(line, context.temp_allocator), "content-length:") {
+						cl, _ = strconv.parse_int(strings.trim_space(line[15:]))
+					}
+				}
+				if len(buf) >= he + 4 + cl do break
+			}
+			sync.lock(&f.mu)
+			append(&f.requests, strings.clone(string(buf[:]), runtime.heap_allocator()))
+			reply := f.reply
+			sync.unlock(&f.mu)
+			_, _ = net.send_tcp(c, transmute([]byte)reply)
+			net.close(c)
+			free_all(context.temp_allocator)
+		}
+	})
+	return f
+}
+
+@(private = "file")
+model_call :: proc(tb: ^Test_Box, st: ^sandboxchan.Tunnel_Stream, request: string) -> string {
+	_ = sandboxchan.stream_write(st, transmute([]byte)request)
+	got, _ := test_read_until(st, "")
+	return got
+}
+
+// Reads one response: a chunked one up to its terminating chunk, or one with
+// Content-Length.
+@(private = "file")
+model_read_response :: proc(st: ^sandboxchan.Tunnel_Stream) -> string {
+	buf := make([dynamic]byte, context.temp_allocator)
+	chunk: [4096]byte
+	for {
+		text := string(buf[:])
+		if he := strings.index(text, "\r\n\r\n"); he >= 0 {
+			if strings.contains(strings.to_lower(text[:he], context.temp_allocator), "transfer-encoding: chunked") {
+				if strings.has_suffix(text, "0\r\n\r\n") do return text
+			} else {
+				for line in strings.split(text[:he], "\r\n", context.temp_allocator) {
+					if strings.has_prefix(line, "content-length: ") {
+						cl, _ := strconv.parse_int(line[16:])
+						if len(text) >= he + 4 + cl do return text
+					}
+				}
+			}
+		}
+		n, ok := sandboxchan.stream_read(st, chunk[:])
+		if !ok || n == 0 do return string(buf[:])
+		append(&buf, ..chunk[:n])
+	}
+}
+
+// spec §8 Model endpoint: box credential headers stripped, the host API key
+// injected, anthropic-beta forwarded unchanged, a streamed response re-framed,
+// keep-alive, path allowlist, no chunked request bodies, rate and token caps,
+// OAuth swap only when configured; every request is an event.
+@(test)
+test_sandbox_model_endpoint_end_to_end :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	api := fake_api_start()
+	if !testing.expect(t, api != nil, "fake upstream") do return
+	defer net.close(api.listener)
+	api.reply = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nrequest-id: req_1\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n" +
+		"2c\r\nevent: message_start\ndata: {\"usage\":{\"input_\r\n" + "1f\r\ntokens\":100,\"output_tokens\":7}}\r\n" + "0\r\n\r\n"
+	saved_up := sandbox_model_upstream_override
+	defer sandbox_model_upstream_override = saved_up
+	sandbox_model_upstream_override = fmt.tprintf("http://127.0.0.1:%d", api.port)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	mode := bridge_sandbox_boundary_set_credential(b, {"ANTHROPIC_API_KEY=sk-ant-api03-HOSTKEY", "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-HOSTOAUTH"}, false)
+	testing.expect_value(t, mode, Sandbox_Credential_Mode.Api_Key)
+	_, _ = bridge_sandbox_policy_apply(b, `{"model":{"requests_per_minute":3,"max_tokens_per_launch":150}}`)
+	tb := test_box_open("inst_m15_model", b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_model", tb)
+
+	body := `{"model":"claude-haiku","max_tokens":5,"messages":[]}`
+	req := fmt.tprintf("POST /v1/messages?beta=true HTTP/1.1\r\nhost: 127.0.0.1:8080\r\nauthorization: Bearer heimdall-sandbox-placeholder-not-a-secret\r\nx-api-key: sk-box-forged\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20,claude-code-20250219\r\ncookie: c=1\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n%s", len(body), body)
+	st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_MODEL)
+	_ = sandboxchan.stream_write(st, transmute([]byte)req)
+	resp := model_read_response(st)
+	testing.expectf(t, strings.has_prefix(resp, "HTTP/1.1 200 OK\r\n"), "200 relayed: %q", resp)
+	testing.expect(t, strings.contains(resp, "request-id: req_1\r\n") && strings.contains(resp, "transfer-encoding: chunked"), "headers relayed, re-framed")
+	testing.expect(t, strings.contains(resp, "message_start") && strings.has_suffix(resp, "0\r\n\r\n"), "body streamed")
+	sync.lock(&api.mu)
+	up := api.requests[0] if len(api.requests) > 0 else ""
+	sync.unlock(&api.mu)
+	lower := strings.to_lower(up, context.temp_allocator)
+	testing.expect(t, strings.has_prefix(up, "POST /v1/messages?beta=true HTTP/1.1"), up)
+	testing.expect(t, strings.contains(lower, "x-api-key: sk-ant-api03-hostkey"), "host API key injected")
+	testing.expect(t, !strings.contains(lower, "sk-box-forged") && !strings.contains(lower, "authorization:") && !strings.contains(lower, "placeholder"), "box credentials stripped")
+	testing.expect(t, !strings.contains(lower, "cookie:"), "cookies stripped")
+	testing.expect(t, strings.contains(lower, "anthropic-beta: oauth-2025-04-20,claude-code-20250219"), "anthropic-beta forwarded unchanged")
+	testing.expect(t, strings.has_suffix(up, body), "body forwarded")
+	testing.expect(t, test_events_find("egress_allow|allow|", "model POST /v1/messages"), "allow event")
+	testing.expect_value(t, b.tokens_used, i64(107))
+
+	// Keep-alive: a refused path on the same connection, answered in place.
+	bad := "POST /v1/files HTTP/1.1\r\ncontent-length: 0\r\n\r\n"
+	_ = sandboxchan.stream_write(st, transmute([]byte)bad)
+	r2 := model_read_response(st)
+	testing.expectf(t, strings.has_prefix(r2, "HTTP/1.1 403"), "path refused: %q", r2)
+	testing.expect(t, test_events_find("egress_deny|deny|", "model POST /v1/files refused"), "deny event")
+	// Second allowed request: the token budget (150) is spent after it (214).
+	_ = sandboxchan.stream_write(st, transmute([]byte)req)
+	r3 := model_read_response(st)
+	testing.expect(t, strings.has_prefix(r3, "HTTP/1.1 200"), "second request on the same connection")
+	_ = sandboxchan.stream_write(st, transmute([]byte)req)
+	r4 := model_read_response(st)
+	testing.expectf(t, strings.has_prefix(r4, "HTTP/1.1 403") && strings.contains(r4, "token budget"), "budget refusal: %q", r4)
+	testing.expect(t, test_events_find("limit_hit|deny|", "token budget"), "limit_hit event")
+	// A chunked request body is refused and the connection closed.
+	_ = sandboxchan.stream_write(st, transmute([]byte)string("POST /v1/messages HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"))
+	r5, _ := test_read_until(st, "")
+	testing.expectf(t, strings.has_prefix(r5, "HTTP/1.1 411"), "chunked refused: %q", r5)
+	sandboxchan.stream_release(st)
+	bridge_sandbox_boundary_release(b)
+	sync.lock(&api.mu)
+	testing.expect_value(t, len(api.requests), 2)
+	sync.unlock(&api.mu)
+
+	// Rate limit: rpm 1.
+	b2 := bridge_sandbox_boundary_new(d.sandbox_model)
+	_ = bridge_sandbox_boundary_set_credential(b2, {"ANTHROPIC_API_KEY=sk-ant-api03-HOSTKEY"}, false)
+	_, _ = bridge_sandbox_policy_apply(b2, `{"model":{"requests_per_minute":1}}`)
+	tb2 := test_box_open("inst_m15_rate", b2)
+	bridge_sandbox_boundary_release(b2)
+	defer test_box_close("inst_m15_rate", tb2)
+	st2 := sandboxchan.mux_open(&tb2.mux, sandboxchan.TUNNEL_KIND_MODEL)
+	_ = sandboxchan.stream_write(st2, transmute([]byte)req)
+	_ = model_read_response(st2)
+	_ = sandboxchan.stream_write(st2, transmute([]byte)req)
+	r6 := model_read_response(st2)
+	testing.expectf(t, strings.has_prefix(r6, "HTTP/1.1 429") && strings.contains(r6, "retry-after: "), "rate limited: %q", r6)
+	sandboxchan.stream_release(st2)
+
+	// OAuth: ignored unless configured; when configured, the bearer is swapped.
+	b3 := bridge_sandbox_boundary_new(d.sandbox_model)
+	testing.expect_value(t, bridge_sandbox_boundary_set_credential(b3, {"CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-HOSTOAUTH"}, false), Sandbox_Credential_Mode.None)
+	testing.expect_value(t, bridge_sandbox_boundary_set_credential(b3, {strings.concatenate({"CLAUDE_CODE_OAUTH_TOKEN=", d.sandbox_model.oauth_placeholder}, context.temp_allocator)}, true), Sandbox_Credential_Mode.None)
+	testing.expect_value(t, bridge_sandbox_boundary_set_credential(b3, {"CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-HOSTOAUTH"}, true), Sandbox_Credential_Mode.OAuth)
+	tb3 := test_box_open("inst_m15_oauth", b3)
+	bridge_sandbox_boundary_release(b3)
+	defer test_box_close("inst_m15_oauth", tb3)
+	st3 := sandboxchan.mux_open(&tb3.mux, sandboxchan.TUNNEL_KIND_MODEL)
+	_ = sandboxchan.stream_write(st3, transmute([]byte)req)
+	_ = model_read_response(st3)
+	sandboxchan.stream_release(st3)
+	sync.lock(&api.mu)
+	up3 := strings.to_lower(api.requests[len(api.requests) - 1], context.temp_allocator)
+	sync.unlock(&api.mu)
+	testing.expect(t, strings.contains(up3, "authorization: bearer sk-ant-oat01-hostoauth"), "OAuth bearer swapped in")
+	testing.expect(t, !strings.contains(up3, "x-api-key") && !strings.contains(up3, "placeholder"), "no box credential, no API key header")
+
+	// No credential at all: 401 from the endpoint, nothing sent upstream.
+	b4 := bridge_sandbox_boundary_new(d.sandbox_model)
+	tb4 := test_box_open("inst_m15_nocred", b4)
+	bridge_sandbox_boundary_release(b4)
+	defer test_box_close("inst_m15_nocred", tb4)
+	st4 := sandboxchan.mux_open(&tb4.mux, sandboxchan.TUNNEL_KIND_MODEL)
+	_ = sandboxchan.stream_write(st4, transmute([]byte)req)
+	r7 := model_read_response(st4)
+	testing.expectf(t, strings.has_prefix(r7, "HTTP/1.1 401"), "no credential: %q", r7)
+	sandboxchan.stream_release(st4)
+	sync.lock(&api.mu)
+	for r in api.requests do delete(r, runtime.heap_allocator())
+	delete(api.requests)
+	sync.unlock(&api.mu)
+}

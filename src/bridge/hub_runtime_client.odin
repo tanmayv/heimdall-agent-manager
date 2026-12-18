@@ -3134,6 +3134,14 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 		}
 		descriptor.project_path = workdir
 	}
+	// The sandbox's routes out (egress allowlist, model limits) come from the
+	// HOST checkout's .ninjy/sandbox.json; an invalid file fails closed.
+	if bridge_launch_is_sandbox(command_json) {
+		if policy_ok, policy_reason := bridge_sandbox_load_project_policy(instance_id, descriptor.project_path); !policy_ok {
+			bridge_sandbox_forget_launch(instance_id)
+			return false, strings.concatenate({"sandbox_unavailable: ", policy_reason}, context.temp_allocator), bridge_error(.agent_launch_failed, .unsupported)
+		}
+	}
 	// Every launch that reaches this point starts the provider with an empty
 	// context; resumed sessions (ACP retry/reattach, confirmed duplicates)
 	// returned above. Hints shown to the previous session may be shown again.

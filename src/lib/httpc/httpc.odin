@@ -518,6 +518,13 @@ request_url_handle :: proc(base: Url, path: []string, query: []Query_Param, rela
 	return h, .None
 }
 
+// relay_target_valid: target is an origin-form "/path?query" a relay may forward
+// (exactly what Request.relay_target accepts).
+relay_target_valid :: proc(target: string) -> bool {
+	_, _, ok := relay_target_split(target)
+	return ok
+}
+
 // relay_target_split validates an origin-form target: "/" then pchars, '/', and
 // an optional "?query"; percent escapes must be well formed; no fragment, no
 // spaces or controls, no "//" authority form, no dot segments.

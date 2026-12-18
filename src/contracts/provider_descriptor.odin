@@ -176,7 +176,35 @@ Provider_Descriptor :: struct {
 	// the CLI starts (docs/specs/sandboxed-agents.md §5.2, S1 check 4). Empty:
 	// nothing is seeded.
 	sandbox_seed:           Provider_Sandbox_Seed,
+	// How a sandboxed CLI reaches its model API through the bridge's injecting
+	// endpoint (docs/specs/sandboxed-agents.md §5.6). Empty upstream: the
+	// provider cannot run sandboxed (the launch is refused).
+	sandbox_model:          Provider_Sandbox_Model,
 }
+
+// Provider_Sandbox_Model is data, so the bridge never branches on a provider
+// name. The box gets base_url_env pointing at its loopback model endpoint and a
+// NON-SECRET placeholder credential; the bridge strips every box credential
+// header and injects the real one from the host launch environment.
+Provider_Sandbox_Model :: struct {
+	upstream:          string,   // fixed TLS upstream, e.g. "https://api.anthropic.com"
+	base_url_env:      string,   // box env naming the endpoint
+	paths:             []string, // exact request paths forwarded (query allowed)
+	strip_headers:     []string, // credential headers removed from every box request
+	// Formal path: an API key from the host env api_key_env, injected as
+	// api_key_header. The box holds box_api_key_env=SANDBOX_MODEL_PLACEHOLDER.
+	api_key_env:       string,
+	api_key_header:    string,
+	box_api_key_env:   string,
+	// User-approved for now, behind [bridge].sandbox_model_oauth: the host's
+	// OAuth token (oauth_env) replaces the box's placeholder of the same env as
+	// "Authorization: Bearer <token>".
+	oauth_env:         string,
+	oauth_placeholder: string,
+}
+
+// SANDBOX_MODEL_PLACEHOLDER is what a box holds instead of a credential.
+SANDBOX_MODEL_PLACEHOLDER :: "heimdall-sandbox-placeholder-not-a-secret"
 
 Provider_Sandbox_Seed :: struct {
 	path:    string, // HOME-relative file, e.g. ".claude.json" (sandbox_seed_path_valid)
@@ -228,6 +256,14 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Claude_Plugin, extension_dir = "claude-code", extension_marketplace = "heimdall",
 		sandbox_seed = {path = ".claude.json", content = CLAUDE_SANDBOX_SEED},
+		sandbox_model = {
+			upstream = "https://api.anthropic.com", base_url_env = "ANTHROPIC_BASE_URL",
+			// S1 check 1: every call the CLI made was POST /v1/messages.
+			paths = {"/v1/messages", "/v1/messages/count_tokens"},
+			strip_headers = {"authorization", "x-api-key"},
+			api_key_env = "ANTHROPIC_API_KEY", api_key_header = "x-api-key", box_api_key_env = "ANTHROPIC_AUTH_TOKEN",
+			oauth_env = "CLAUDE_CODE_OAUTH_TOKEN", oauth_placeholder = "sk-ant-oat01-PLACEHOLDER-not-a-secret",
+		},
 		model_probe = .Claude_Control,
 		usage_input_excludes_cache = true,
 		usage_meta_model_key = "_claude/model",

@@ -113,20 +113,32 @@ test_sandbox_box_argv_maps_run_dir_and_refuses_host_paths :: proc(t: ^testing.T)
 test_sandbox_spawn_argv_outcomes :: proc(t: ^testing.T) {
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
-	_, none := bridge_sandbox_spawn_argv("inst_unregistered", []string{"/usr/local/bin/claude"}, context.temp_allocator)
+	_, none := bridge_sandbox_spawn_argv("inst_unregistered", []string{"/usr/local/bin/claude"}, allocator = context.temp_allocator)
 	testing.expect_value(t, none, Sandbox_Spawn_Outcome.Host)
-	bridge_sandbox_register_launch({instance_id = "inst_reg", token_hash = "h", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/r.sandbox-bin"})
+	d, _ := contracts.provider_descriptor("claude")
+	bridge_sandbox_register_launch({instance_id = "inst_reg", token_hash = "h", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/r.sandbox-bin"}, bridge_sandbox_boundary_new(d.sandbox_model))
 	defer bridge_sandbox_forget_launch("inst_reg")
-	argv, wrapped := bridge_sandbox_spawn_argv("inst_reg", []string{"/Users/me/.local/bin/claude", "--model", "opus"}, context.temp_allocator)
+	// No model credential in the launch env (and none in the bridge env): refused.
+	if os.get_env("ANTHROPIC_API_KEY", context.temp_allocator) == "" {
+		_, no_cred := bridge_sandbox_spawn_argv("inst_reg", []string{"claude"}, allocator = context.temp_allocator)
+		testing.expect_value(t, no_cred, Sandbox_Spawn_Outcome.Refused)
+	}
+	env := []string{"ANTHROPIC_API_KEY=sk-ant-api03-REAL-SECRET-FOR-TEST"}
+	argv, wrapped := bridge_sandbox_spawn_argv("inst_reg", []string{"/Users/me/.local/bin/claude", "--model", "opus"}, env, allocator = context.temp_allocator)
 	testing.expect_value(t, wrapped, Sandbox_Spawn_Outcome.Wrapped)
 	joined := strings.join(argv, " ", context.temp_allocator)
+	// The box env carries the endpoint and a placeholder, never the real key.
+	testing.expect(t, !strings.contains(joined, "REAL-SECRET"), "the real credential never reaches the box argv")
+	testing.expect(t, strings.contains(joined, "-e ANTHROPIC_BASE_URL=http://127.0.0.1:8080"), joined)
+	testing.expect(t, strings.contains(joined, "-e ANTHROPIC_AUTH_TOKEN=" + contracts.SANDBOX_MODEL_PLACEHOLDER), joined)
+	testing.expect(t, strings.contains(joined, "-e HTTPS_PROXY=http://127.0.0.1:3128"), joined)
 	testing.expect(t, strings.contains(joined, "sh claude --model opus"), joined)
 	testing.expect(t, !strings.contains(joined, "/Users/me/.local/bin/claude"), "no host path inside the box")
-	_, host_path := bridge_sandbox_spawn_argv("inst_reg", []string{"claude", "--settings", "/etc/claude.json"}, context.temp_allocator)
+	_, host_path := bridge_sandbox_spawn_argv("inst_reg", []string{"claude", "--settings", "/etc/claude.json"}, env, allocator = context.temp_allocator)
 	testing.expect_value(t, host_path, Sandbox_Spawn_Outcome.Refused)
 	_, claimed := bridge_sandbox_claim_attach("inst_reg", "h")
 	testing.expect(t, claimed, "attached")
-	_, again := bridge_sandbox_spawn_argv("inst_reg", []string{"claude"}, context.temp_allocator)
+	_, again := bridge_sandbox_spawn_argv("inst_reg", []string{"claude"}, env, allocator = context.temp_allocator)
 	testing.expect_value(t, again, Sandbox_Spawn_Outcome.Refused)
 }
 
@@ -166,7 +178,7 @@ test_sandbox_attach_is_one_shot_and_never_stale :: proc(t: ^testing.T) {
 	// Host-mode relaunch (hub_runtime_client) forgets it: nothing wraps or attaches.
 	bridge_sandbox_forget_launch("inst_stale")
 	testing.expect(t, !bridge_sandbox_launch_active("inst_stale"), "forgotten")
-	_, spawn := bridge_sandbox_spawn_argv("inst_stale", []string{"claude"}, context.temp_allocator)
+	_, spawn := bridge_sandbox_spawn_argv("inst_stale", []string{"claude"}, allocator = context.temp_allocator)
 	testing.expect_value(t, spawn, Sandbox_Spawn_Outcome.Host)
 	_, after := bridge_sandbox_claim_attach("inst_stale", "key2")
 	testing.expect(t, !after, "no attach after forget")
@@ -383,6 +395,7 @@ test_sandbox_launcher_args_golden_matches :: proc(t: ^testing.T) {
 	spec := Sandbox_Launch_Spec{
 		instance_id = "@INSTANCE@", bridge_id = "@BRIDGE@", image_ref = "@IMAGE@", run_dir = "@RUN_DIR@", shim_dir = "@SHIM_DIR@",
 		seed_path = d.sandbox_seed.path, seed_content = d.sandbox_seed.content, provider_argv = TEST_BOX_ARGV,
+		box_env = bridge_sandbox_box_env(d.sandbox_model, .Api_Key, context.temp_allocator),
 	}
 	args := bridge_sandbox_podman_run_args(spec, context.temp_allocator)
 	golden: []string
