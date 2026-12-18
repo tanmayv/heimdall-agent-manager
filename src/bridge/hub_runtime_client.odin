@@ -3141,6 +3141,9 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 			bridge_sandbox_forget_launch(instance_id)
 			return false, strings.concatenate({"sandbox_unavailable: ", policy_reason}, context.temp_allocator), bridge_error(.agent_launch_failed, .unsupported)
 		}
+		// M1.4: the box clone borrows this repo's objects (read-only) and exports
+		// work through its own /out dir.
+		bridge_sandbox_set_repo(instance_id, descriptor.project_path)
 	}
 	// Every launch that reaches this point starts the provider with an empty
 	// context; resumed sessions (ACP retry/reattach, confirmed duplicates)

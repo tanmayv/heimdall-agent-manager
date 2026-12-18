@@ -50,16 +50,15 @@ ref_exists :: proc(repo, ref: string) -> bool {
 
 @(private = "file")
 cp_events: [dynamic]string
-@(private = "file")
-cp_mu: sync.Mutex
 
 @(test)
 test_sandbox_bundle_ingest_benign_checkpoint_and_ff :: proc(t: ^testing.T) {
 	f, ok := fixture(t, "ok")
 	if !ok do return
 	defer os.remove_all(f.root)
-	sync.lock(&cp_mu)
-	defer sync.unlock(&cp_mu)
+	// The checkpoint seam is global: shared with sandbox_vcs_test.odin.
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
 	saved := sandbox_checkpoint_event
 	defer sandbox_checkpoint_event = saved
 	cp_events = make([dynamic]string, context.temp_allocator)

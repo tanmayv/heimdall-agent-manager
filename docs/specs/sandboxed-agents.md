@@ -198,6 +198,26 @@ Until M1.9 lands, the hub's existing ownership and role checks are the only cros
   For sandbox launches the bridge renders `MEMORY.md` **without global-scope memories** (project-scoped only). **What the host reads back from the box:** only bundle files from `/out` (copied and checked as in §5.4) and the persisted logs (§5.7), all treated as untrusted. **Open check for M1:** what the provider CLI writes beside its instructions (for example `.claude/settings.local.json`). It must work with a read-only run dir; anything it writes goes to the tmpfs `$HOME` or `/work`.
 
 ### 5.4.1 taskv2 VCS bookkeeping in sandbox mode
+**As implemented in M1.4** (`src/bridge/sandbox_bundle.odin`, `src/bridge/sandbox_vcs.odin`):
+- **Mounts:** the launch's host repo objects dir (`<git common dir>/objects` of the project checkout) is mounted at `/host-objects:ro,z`, and a fresh per-instance host dir `sandbox-out/<instance>` (0700) at `/out:rw,Z`. `/work` stays a tmpfs; losing it on sleep is acceptable (§1). Work survives a stop through the checkpoint taken before the reap.
+- **Lease next/switch/claim, box caller:**
+  - Placement paths are resolved as before, but **no host worktree is created**.
+  - The box clone is seeded through `podman exec`: `git init`, the alternates file pointing at `/host-objects`, then `update-ref heimdall/<task>` and checkout. A seed never resets an existing box branch.
+  - The seed point is the host's `heimdall/<task>` tip when it exists (rework, review) or else the destination base. `refs/heimdall/base` always moves to the destination base, for merge-conflict rework.
+  - The pack the box sees names `/work`. A task in a repo other than the one mounted at launch is refused with a clear reason.
+- **Submit/handoff, box caller:**
+  - The box exports `heimdall/<task>` and its checkpoint refs beyond the seed point as a bundle to `/out`, and the host takes a host-owned copy and ingests it strictly (§5.4).
+  - `head` is the ingested ref and `branch` is fixed by the bridge. `files` are diffed in the host repo against the destination base, and `dirty` is box-reported.
+  - Submit then fast-forwards the host `heimdall/<task>` from the seed point, or the submit is refused and never relayed. Handoff does not advance it.
+- **Checkpoints:**
+  - Taken on every lease heartbeat and before a graceful stop.
+  - The box commits WIP to `refs/checkpoints/<instance>` using a private index, so the agent's index, HEAD and branch are untouched.
+  - The checkpoint is exported and ingested to `refs/sandbox/<instance>/checkpoints/*`, and each ref write emits a `checkpoint` event (sealed detail: ref and short head). A refused bundle emits `checkpoint` with decision `refused`.
+- **Deferred:**
+  - The throwaway recovery container: with a tmpfs `/work` there is no volume to recover after a crash.
+  - The 10-minute checkpoint timer: heartbeats and stop cover M1.
+  - The bundle cap is 512 MiB.
+
 Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256-290`) runs git in the agent's checkout on every lease verb: `bridge_taskv2_git_head`, `bridge_taskv2_git_dirty`, `git symbolic-ref` and `bridge_taskv2_git_files_json`. In sandbox mode that checkout is the box clone, so this path changes. **For a sandbox instance the bridge never calls these helpers on `/work`.** Instead:
 
 | Lease verb | Where the values come from |

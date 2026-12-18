@@ -66,6 +66,11 @@ Sandbox_Launch_Spec :: struct {
 	// The box's routes-out env (bridge_sandbox_box_env): proxy, model base URL,
 	// a non-secret placeholder credential. Set at spawn from the credential mode.
 	box_env:        []string,
+	// M1.4: the host repo's objects dir, mounted read-only at /host-objects (the
+	// box clone's alternates), and the instance's host-side /out dir (bundles).
+	// "" = no repo for this launch: no mounts, no box clone.
+	host_objects:   string,
+	out_dir:        string,
 	cpus, memory:   string,
 	pids:           int,
 	wall_clock_s:   int,
@@ -102,11 +107,19 @@ bridge_sandbox_podman_run_args :: proc(spec: Sandbox_Launch_Spec, allocator := c
 	add(&a, "--memory", mem, "--memory-swap", mem)
 	add(&a, "--pids-limit", fmt.aprintf("%d", spec.pids if spec.pids > 0 else SANDBOX_DEFAULT_PIDS, allocator = allocator))
 	add(&a, "--tmpfs", "/home/box:rw,size=256m,mode=1777", "--tmpfs", "/tmp:rw,size=256m,mode=1777")
-	add(&a, "--tmpfs", "/run/heimdall:rw,size=1m,mode=1777", "--tmpfs", "/work:rw,size=1g,mode=1777")
+	// /work is owned by the box user (U): git refuses a repo in a dir owned by
+	// another uid ("dubious ownership"), found by the M1.4 runtime check.
+	add(&a, "--tmpfs", "/run/heimdall:rw,size=1m,mode=1777", "--tmpfs", "/work:rw,size=1g,mode=0755,U")
 	// :Z relabels the bridge-owned run dir and shim for this box (SELinux would
 	// otherwise deny container_t reads; a no-op on hosts without SELinux).
 	add(&a, "-v", strings.concatenate({spec.run_dir, ":", SANDBOX_BOX_RUN_DIR, ":ro,Z"}, allocator))
 	add(&a, "-v", strings.concatenate({spec.shim_dir, ":", SANDBOX_BOX_RUN_DIR, "/bin:ro,Z"}, allocator))
+	if spec.host_objects != "" && spec.out_dir != "" {
+		// Host objects are shared read-only (:z, shared label: several boxes may
+		// borrow the same repo); /out is this box's alone (:Z).
+		add(&a, "-v", strings.concatenate({spec.host_objects, ":", SANDBOX_BOX_OBJECTS, ":ro,z"}, allocator))
+		add(&a, "-v", strings.concatenate({spec.out_dir, ":", SANDBOX_BOX_OUT, ":rw,Z"}, allocator))
+	}
 	add(&a, "--preserve-fds", "1")
 	add(&a, "-e", "HOME=" + SANDBOX_BOX_HOME, "-e", "TERM=xterm-256color")
 	add(&a, "-e", "HEIMDALL_BRIDGE_ENDPOINT=unix:" + SANDBOX_BOX_AGENT_SOCKET)
@@ -189,6 +202,7 @@ sandbox_launch_spec_clone :: proc(s: Sandbox_Launch_Spec, a: runtime.Allocator) 
 		shim_dir = strings.clone(s.shim_dir, a), seed_path = strings.clone(s.seed_path, a), seed_content = strings.clone(s.seed_content, a),
 		cpus = s.cpus, memory = s.memory, pids = s.pids, wall_clock_s = s.wall_clock_s,
 		box_env = sandbox_strings_clone(s.box_env, a),
+		host_objects = strings.clone(s.host_objects, a), out_dir = strings.clone(s.out_dir, a),
 	}
 }
 
@@ -205,6 +219,7 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	heap := runtime.heap_allocator()
 	delete(s.instance_id, heap); delete(s.chain_id, heap); delete(s.project_id, heap); delete(s.token_hash, heap); delete(s.bridge_id, heap)
 	delete(s.image_ref, heap); delete(s.run_dir, heap); delete(s.shim_dir, heap); delete(s.seed_path, heap); delete(s.seed_content, heap)
+	delete(s.host_objects, heap); delete(s.out_dir, heap)
 	for x in s.box_env do delete(x, heap)
 	delete(s.box_env, heap)
 }
@@ -241,6 +256,33 @@ bridge_sandbox_forget_launch :: proc(instance_id: string) {
 bridge_sandbox_launch_boundary_locked :: proc(instance_id: string) -> ^Sandbox_Boundary {
 	entry, ok := sandbox_launches[instance_id]
 	return entry.boundary if ok else nil
+}
+
+// bridge_sandbox_set_repo records the launch's host repo (the project checkout):
+// its objects are mounted read-only for the box clone, and a fresh 0700 /out dir
+// is made. A project that is not a git repo gets neither (no box clone).
+bridge_sandbox_set_repo :: proc(instance_id, project_path: string) {
+	objects := bridge_sandbox_host_objects_dir(project_path)
+	out := bridge_sandbox_out_dir(instance_id)
+	if objects == "" || out == "" do return
+	_ = os.remove_all(out) // a previous launch's bundles are never re-read
+	if os.make_directory_all(out, {.Read_User, .Write_User, .Execute_User}) != nil && !os.is_dir(out) do return
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	entry, ok := &sandbox_launches[instance_id]
+	if !ok do return
+	delete(entry.spec.host_objects, heap); delete(entry.spec.out_dir, heap)
+	entry.spec.host_objects = strings.clone(objects, heap)
+	entry.spec.out_dir = strings.clone(out, heap)
+}
+
+// bridge_sandbox_launch_objects: the objects dir mounted into the instance's box.
+bridge_sandbox_launch_objects :: proc(instance_id: string) -> string {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	if entry, ok := sandbox_launches[instance_id]; ok do return strings.clone(entry.spec.host_objects, context.temp_allocator)
+	return ""
 }
 
 // bridge_sandbox_launch_scope: the chain and project of the registered launch.
@@ -405,6 +447,14 @@ sandbox_container_reap_default :: proc(instance_id: string) {
 bridge_sandbox_on_stop :: proc(instance_id: string) {
 	marker := sandbox_launch_marker(instance_id)
 	sandboxed := bridge_sandbox_launch_active(instance_id) || (marker != "" && os.exists(marker))
+	// Graceful stop: checkpoint the box's work first (§5.7); the box still runs.
+	if st, has := sandbox_vcs_state_get(instance_id); has && sandboxed {
+		if bridge_sandbox_box_checkpoint(instance_id) {
+			chain, project := bridge_sandbox_launch_scope(instance_id)
+			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
+		}
+	}
+	bridge_sandbox_vcs_forget(instance_id)
 	bridge_sandbox_forget_launch(instance_id)
 	bridge_sandbox_channel_close(instance_id)
 	if !sandboxed do return
