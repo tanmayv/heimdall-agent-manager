@@ -468,12 +468,15 @@ impl Daemon {
         // respawn under the same id fail until the tombstone TTL expires.
         let stale = {
             let mut agents = self.agents.lock().unwrap();
-            match agents.get(&spec.instance) {
+            let alive = agents
+                .get(&spec.instance)
+                .map(|a| a.alive.load(Ordering::SeqCst));
+            match alive {
                 None => None,
-                Some(a) if a.alive.load(Ordering::SeqCst) => {
+                Some(true) => {
                     return Err(anyhow!("spawn: instance {} already exists", spec.instance));
                 }
-                Some(_) => agents.remove(&spec.instance),
+                Some(false) => agents.remove(&spec.instance),
             }
         };
         if let Some(mut old) = stale {
