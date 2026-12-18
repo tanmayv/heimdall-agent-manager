@@ -88,6 +88,7 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		title = "Allow the agent's request"
 		if item.reason == ATTENTION_REASON_TERMINAL_PROMPT do title = "Open the agent terminal"
 		if item.reason == "startup" do title = "The agent needs help starting"
+		if item.reason == ATTENTION_REASON_BOUNDARY_ACCESS do title = "Sandbox access request"
 		body = c.title
 	}
 	item.ask = contracts.user_ask_fallback(title, body)
@@ -96,6 +97,16 @@ attention_attach_display :: proc(s: ^Card_Service, owner: domain.User_ID, item: 
 		if item.reason == "startup" {
 			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "open", label = "Open agent"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "Open its chat to see how to continue."
+		} else if item.reason == ATTENTION_REASON_BOUNDARY_ACCESS {
+			// The answer's scope rides on the option id; the UI resolves with
+			// {decision, scope}: allow_once|allow_chain|allow_project -> allow, deny -> deny (once).
+			item.ask.options = slice.clone([]contracts.User_Ask_Option{
+				{id = "allow_once", label = "Allow once"},
+				{id = "allow_chain", label = "Allow for this chain"},
+				{id = "allow_project", label = "Allow for this project"},
+				{id = "deny", label = "Deny"},
+			}, context.temp_allocator)
+			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "A sandboxed agent asks to reach something outside its box."
 		} else if item.reason == ATTENTION_REASON_TERMINAL_PROMPT {
 			item.ask.options = slice.clone([]contracts.User_Ask_Option{{id = "open", label = "Open terminal"}}, context.temp_allocator)
 			if item.ask.gist[0] == "Open the task for details." do item.ask.gist[0] = "The agent is waiting for terminal input."

@@ -50,7 +50,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 | REQ-SBX-8 | Hardening and limits (§5.8). | M1 |
 | REQ-SBX-9 | Image: pinned by digest and versioned with the bridge release (§5.9). | M1 (Dockerfile), M2 (Nix) |
 | REQ-SBX-10 | Audit: a hub `sandbox_events` table with plaintext metadata and sealed details (§5.10). | M1 |
-| REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions. | M2 |
+| REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions (§5.12). | M2 |
 | REQ-SBX-12 | Remote agent endpoint plus join token, so the box needs no host bridge. Gated on the vault custody decision (§9). | M3 |
 | REQ-SBX-13 | Hub-driven cloud backends, hub-held provider keys, short-lived git credentials, and spend limits. | M4 |
 
@@ -322,6 +322,31 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Plaintext metadata (schedulable, countable):** `event_id`, `instance_id`, `chain_id`, `project_id`, `bridge_id`, `kind` (`spawn`, `ready`, `stop`, `checkpoint`, `egress_allow`, `egress_deny`, `capability_refused`, `search`, `limit_hit`, `launch_failed`), `decision`, `ts`, `count`.
 - **Sealed (`vault:v2`, sealed by the host bridge):** human-content details: hostnames, commands, paths, search queries, error text.
 - The bridge also keeps a local log for offline diagnosis. The UI shows a per-instance timeline.
+
+### 5.12 `boundary_access` approvals (REQ-SBX-11, M2.2)
+Selected boundary refusals become **user approvals** instead of hard refusals. The bridge pauses the box's request, the user sees a card, and the decision can be remembered and revoked. Every step is audited.
+
+**What can be asked for** (`resource`):
+| Resource | Asked when | Granted access |
+|---|---|---|
+| `host` | an egress CONNECT names a host that isn't on the egress allowlist (§5.5) | that host, port 443, through the same proxy and checks: resolve once, refuse private and metadata addresses, SNI must match, time bounds |
+| `service` | the box opens a `service` tunnel stream naming a **host service the user declared** in `.ninjy/sandbox.json` `services` (for example `{"services": {"postgres": "127.0.0.1:5432"}}`; loopback `host:port` only, names `[a-z0-9-]{1,32}`). The box can never name an address, only a declared service. | a TCP splice to that one local address |
+| `browser` | the box opens a `browser` tunnel stream (in the box, `127.0.0.1:9222`) | a splice into the bridge's shared-browser CDP proxy (`browser_cdp_proxy.odin`), with its usual per-command checks. It is per instance, over the box's own channel, and never reachable from another box. |
+
+**Flow:**
+1. The bridge first looks up a **remembered decision**: `POST /api/v1/bridge/sandbox-access/lookup {agent_instance_id, resource, target_key}`. The hub resolves the instance's own chain and project itself and answers `{decision: allow|deny|"", scope, decision_id}`. There is no cache on the bridge, so a revocation applies to the next request.
+2. With no remembered decision, the bridge raises an agent **blocker of kind `boundary_access`** through the permission relay. It is always delivered: unlike `permission`, it doesn't need someone viewing the instance. The blocker carries `tool_name = <resource>`, a summary, and `input = {resource, target_sealed, target_key, chain_id, project_id}`. The bridge waits up to **120 s**. No answer means **deny** (`timeout`).
+3. The user answers on the card with **Allow once**, **Allow for this chain**, **Allow for this project**, or **Deny**. The resolve request carries `{decision: allow|deny, scope: once|chain|project, sealed_op}`, and the sealed op's params include the scope. For `chain` or `project` the hub stores the decision. The `permission_decision` frame back to the bridge carries `scope`.
+4. **Remembered decisions:** hub table `sandbox_access_decisions` with columns `decision_id`, `owner_user_id`, `project_id`, `chain_id` (`''` for project scope), `resource`, `target_key`, `target_sealed`, `decision`, `created_at`, `revoked_at`. They're listable per project (`GET /api/v1/sandbox-access/decisions?project_id=`) and revocable (`POST /api/v1/sandbox-access/decisions/{id}/revoke`). A revoke sends `{"type":"sandbox_access_revoked", decision_id, resource, target_key, chain_id, project_id}` to the owner's bridges, and the bridge **resets every open stream** granted by that decision (browser and service splices included).
+5. **Hub-blind:** the hub never sees the plaintext target. `target_key` is a keyed tag computed on the bridge (`topicvault.key_tag` over `sha256("sandbox-access\x00<resource>\x00<target>")`, project, resource). `target_sealed` is vault text that the UI decrypts for display. With the vault locked the bridge can't ask, so it refuses (`deny`).
+6. **Time:** an approved egress CONNECT gets a fresh handshake deadline after the decision. The box's own client may still time out while the user decides, and simply retries.
+7. **Audit:** `sandbox_events` kind `boundary_access` with decisions `asked`, `allow`, `deny`, `timeout` and `revoked`. The sealed detail holds the resource, target and scope.
+8. **As implemented in M2.2:**
+   - **Card:** option ids `allow_once`, `allow_chain`, `allow_project` and `deny`. An allow is sealed by the device with its scope. A deny may be unsealed, as for `permission` blockers, because a deny is also the timeout outcome.
+   - **Storage:** migration 391 adds `sandbox_access_decisions`, keeping one live decision per (owner, project, chain, resource, `target_key`), and rebuilds `sandbox_events` for the new kind and decisions. Remembering needs the instance's project, and chain scope also needs its chain; otherwise only *once* is possible.
+   - **Bounds:** each box gets at most 10 questions a minute and 3 pending at once. More are refused without a card.
+   - **Audit:** the bridge emits every `boundary_access` event, including `revoked` when a revocation resets an open stream. The hub writes none.
+   - **The box side:** `ham-ctl sandbox forward` listens on `127.0.0.1:9222` (browser) and on `127.0.0.1:<port>` for each declared service (`HEIMDALL_SANDBOX_SERVICES`). The launcher sets the latter from the policy.
 
 ## 6. Milestones
 

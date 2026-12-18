@@ -679,6 +679,14 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 		return nil, .Refused
 	}
 	spec.box_env = bridge_sandbox_box_env(b.model, mode, context.temp_allocator)
+	// Declared host services (§5.12): the box forwarder listens for each one;
+	// reaching it still needs the user's approval on the host side.
+	if services := bridge_sandbox_services_env(b); services != "" {
+		env := make([dynamic]string, context.temp_allocator)
+		append(&env, ..spec.box_env)
+		append(&env, strings.concatenate({"HEIMDALL_SANDBOX_SERVICES=", services}, context.temp_allocator))
+		spec.box_env = env[:]
+	}
 	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	_ = os.make_directory_all(log_dir)
 	bridge_sandbox_prune_logs(log_dir, time.now())

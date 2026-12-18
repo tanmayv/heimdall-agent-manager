@@ -146,6 +146,14 @@ bridge_sandbox_channel_scope :: proc(instance_id, token_hash: string) -> (chain_
 	return strings.clone(ch.chain_id, context.temp_allocator), strings.clone(ch.project_id, context.temp_allocator), true
 }
 
+// bridge_sandbox_channel_live: the instance has an open channel.
+bridge_sandbox_channel_live :: proc(instance_id: string) -> bool {
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	ch, exists := sandbox_channels[instance_id]
+	return exists && !ch.closed
+}
+
 Sandbox_Channel_Request :: struct {
 	ch:        ^Sandbox_Channel,
 	stream_id: u32,
@@ -238,7 +246,20 @@ bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
 		bridge_sandbox_egress_serve(t.ch, t.st)
 	case sandboxchan.TUNNEL_KIND_MODEL:
 		bridge_sandbox_model_serve(t.ch, t.st)
+	case sandboxchan.TUNNEL_KIND_BROWSER:
+		bridge_sandbox_local_serve(t.ch, t.st, "browser", "shared-browser", "127.0.0.1", int(browser_proxy_bound_port()))
 	case:
+		if strings.has_prefix(t.kind, sandboxchan.TUNNEL_KIND_SERVICE_PREFIX) {
+			name := t.kind[len(sandboxchan.TUNNEL_KIND_SERVICE_PREFIX):]
+			host, port, declared := bridge_sandbox_service_lookup(t.ch.boundary, name)
+			if !declared {
+				sandboxchan.stream_reset(t.st)
+				bridge_sandbox_channel_event(t.ch, "capability_refused", "refused", fmt.tprintf("service %q is not declared in .ninjy/sandbox.json services", name))
+				return
+			}
+			bridge_sandbox_local_serve(t.ch, t.st, "service", name, host, port)
+			return
+		}
 		sandboxchan.stream_reset(t.st)
 		bridge_sandbox_channel_event(t.ch, "egress_deny", "deny", "tunnel stream of an unknown kind refused")
 	}

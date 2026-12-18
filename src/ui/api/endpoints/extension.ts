@@ -7,17 +7,24 @@ import {
   normalizeBlockersSnapshot,
   type AgentBlockersSnapshot,
   type BlockerDecision,
+  type BlockerScope,
 } from '../../components/extension/blockersModel';
 
 function instancePath(instanceId: string, leaf: string): string {
   return `/agent-instances/${encodeURIComponent(instanceId)}/${leaf}`;
 }
 
-/** Seals a permission decision for the bridge the agent instance runs on. */
-export async function sealPermissionDecision(instanceId: string, blockerId: string, decision: BlockerDecision, message: string): Promise<string> {
+/**
+ * Seals a permission decision for the bridge the agent instance runs on. A
+ * boundary_access answer also seals its scope (once|chain|project, §5.12) so the
+ * bridge reads the remembered scope from the user's device, not from the hub.
+ */
+export async function sealPermissionDecision(instanceId: string, blockerId: string, decision: BlockerDecision, message: string, scope?: BlockerScope): Promise<string> {
   const instance: any = await cookieJsonFetch(`/agent-instances/${encodeURIComponent(instanceId)}`);
   const bridgeId = String(instance?.bridge_id || instance?.instance?.bridge_id || '');
-  return sealBridgeOp(bridgeId, 'permission_decision', blockerId, { agent_instance_id: instanceId, decision, message });
+  const params: Record<string, string> = { agent_instance_id: instanceId, decision, message };
+  if (scope) params.scope = scope;
+  return sealBridgeOp(bridgeId, 'permission_decision', blockerId, params);
 }
 
 export const extensionApi = heimdallApi.injectEndpoints({
@@ -35,17 +42,18 @@ export const extensionApi = heimdallApi.injectEndpoints({
     }),
     resolveAgentBlocker: build.mutation<
       { resolved: boolean; delivered: boolean },
-      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string; keepalive?: boolean }
+      { instanceId: string; blockerId: string; decision: BlockerDecision; message?: string; keepalive?: boolean; scope?: BlockerScope }
     >({
-      queryFn: async ({ instanceId, blockerId, decision, message, keepalive }) => {
+      queryFn: async ({ instanceId, blockerId, decision, message, keepalive, scope }) => {
         try {
           const body: Record<string, string> = message ? { decision, message } : { decision };
+          if (scope) body.scope = scope;
           // An allow is sealed on this device for the agent's bridge, which refuses an
           // unsealed one. A deny (the fail-safe answer) is sealed when it can be, but a
           // keepalive deny on page exit goes out at once.
           if (decision === 'allow' || !keepalive) {
             try {
-              body.sealed_op = await sealPermissionDecision(instanceId, blockerId, decision, message ?? '');
+              body.sealed_op = await sealPermissionDecision(instanceId, blockerId, decision, message ?? '', scope);
             } catch (error) {
               if (decision === 'allow') throw error;
             }

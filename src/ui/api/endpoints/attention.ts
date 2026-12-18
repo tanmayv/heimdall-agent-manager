@@ -102,7 +102,7 @@ export type AttentionScope = { legacy: boolean; projects: string[]; templates: s
 
 /** A live agent blocker (never stored). input is the capped tool input object. */
 export type AttentionBlockerDetails = {
-  blocker_kind: 'permission' | 'terminal_prompt' | 'startup';
+  blocker_kind: 'permission' | 'terminal_prompt' | 'startup' | 'boundary_access';
   tool_name: string;
   summary: string;
   input: Record<string, unknown>;

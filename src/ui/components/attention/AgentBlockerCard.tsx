@@ -15,7 +15,8 @@ import { useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
 import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { summarizePermissionInput } from '../extension/permissionCardModel';
-import type { BlockerDecision } from '../extension/blockersModel';
+import { BOUNDARY_ACCESS_CHOICES, boundaryAccessInput, type BlockerDecision, type BlockerScope } from '../extension/blockersModel';
+import { useDecryptedText } from '../vault/VaultText';
 import { hideKey, isTerminalPromptItem } from './attentionModel';
 import { AcpAuthInstructions } from '../chat/AcpAuthInstructions';
 
@@ -25,10 +26,10 @@ export const BLOCKER_RESOLVE_CONFIRM_MS = 15_000;
 /** Allow / Deny one blocker: hides it at once, restores it (and returns the error) on failure. */
 export function useResolveBlocker(hiddenCards: HiddenCards = appHiddenCards) {
   const [resolve] = useResolveAgentBlockerMutation();
-  return useCallback(async (item: AttentionBlockerItem, decision: BlockerDecision): Promise<string> => {
+  return useCallback(async (item: AttentionBlockerItem, decision: BlockerDecision, scope?: BlockerScope): Promise<string> => {
     const key = hideKey(item);
     hiddenCards.settle(key);
-    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true });
+    const result: any = await resolve({ instanceId: item.action_refs.agent_instance_id, blockerId: item.action_refs.blocker_id, decision, keepalive: true, ...(scope ? { scope } : {}) });
     if (result?.error) {
       hiddenCards.unsettle(key);
       return apiErrorText(result.error, 'Could not send the decision.');
@@ -43,10 +44,42 @@ export function openBlockerAgent(item: AttentionBlockerItem) {
   navigateTo(buildRouteHash(`/conversations/${encodeURIComponent(item.action_refs.agent_instance_id)}`, ''));
 }
 
+/**
+ * The target a sandbox asks to reach (§5.12). The hub only ever holds it sealed;
+ * it is decrypted here, on the user's device, and never shown as ciphertext.
+ */
+export function BoundaryAccessTarget({ sealed, debugId = 'attention-boundary-target' }: { sealed: string; debugId?: string }) {
+  const { text, isLocked, isDecrypting } = useDecryptedText(sealed);
+  if (!sealed) return <span data-debug-id={debugId} className="text-muted">(sealed)</span>;
+  if (isLocked) return <span data-debug-id={debugId} className="inline-flex items-center gap-1 text-muted"><Icon name="lock" size={12} />(sealed)</span>;
+  if (isDecrypting) return <span data-debug-id={debugId} className="text-muted">…</span>;
+  const shown = text && !text.includes('vault:v2:') ? text : '(sealed)';
+  return <span data-debug-id={debugId} data-card-text className="select-text break-all font-mono text-primary" title={shown}>{shown}</span>;
+}
+
+/** What a sandboxed agent asks to reach: the resource kind and the decrypted target. */
+export function BoundaryAccessSummary({ item, debug = 'attention-boundary' }: { item: AttentionBlockerItem; debug?: string }) {
+  const { resourceLabel, targetSealed } = boundaryAccessInput(item.details.input);
+  return (
+    <div data-debug-id={`${debug}-summary`} className="flex flex-col gap-1 text-[13px]">
+      <p className="text-primary"><span className="font-medium">{resourceLabel}</span>{': '}<BoundaryAccessTarget sealed={targetSealed} debugId={`${debug}-target`} /></p>
+      <p className="text-[12px] text-muted">A sandboxed agent asks to reach this outside its box. No answer within two minutes denies it.</p>
+    </div>
+  );
+}
+
 /** What the agent wants to do: tool, summary and the key input line. No ids. */
 export function AgentBlockerBody({ item }: { item: AttentionBlockerItem }) {
   const d = item.details;
   const input = useMemo(() => summarizePermissionInput(d.tool_name, (d.input || {}) as Record<string, any>), [d.tool_name, d.input]);
+  if (d.blocker_kind === 'boundary_access') {
+    return (
+      <>
+        <h3 data-debug-id="attention-blocker-title" className="text-[17px] font-semibold leading-snug text-primary">Sandbox access request</h3>
+        <div className="mt-2"><BoundaryAccessSummary item={item} /></div>
+      </>
+    );
+  }
   if (d.blocker_kind !== 'permission' && d.blocker_kind !== 'terminal_prompt') {
     return d.blocker_kind === 'startup' && d.input?.reason === 'acp_auth_required'
       ? <AcpAuthInstructions guidance={d.summary} />
@@ -80,9 +113,32 @@ export function AgentBlockerBody({ item }: { item: AttentionBlockerItem }) {
 /** Allow / Deny (permission) or Open terminal (terminal prompt), with the last error. */
 export function AgentBlockerActions({ item, compact = false, hiddenCards, onDone }: { item: AttentionBlockerItem; compact?: boolean; hiddenCards?: HiddenCards; onDone?: (label: string) => void }) {
   const resolveBlocker = useResolveBlocker(hiddenCards);
-  const [busy, setBusy] = useState<BlockerDecision | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
   const id = item.action_refs.blocker_id;
+  if (item.details.blocker_kind === 'boundary_access') {
+    const answer = async (choice: (typeof BOUNDARY_ACCESS_CHOICES)[number]) => {
+      setBusy(choice.id);
+      setError('');
+      const err = await resolveBlocker(item, choice.decision, choice.scope);
+      setBusy(null);
+      if (err) setError(err);
+      else onDone?.(choice.decision === 'allow' ? 'Allowed' : 'Denied');
+    };
+    return (
+      <div className="flex flex-col gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {BOUNDARY_ACCESS_CHOICES.map((choice) => (
+            <Button key={choice.id} variant={choice.id === 'allow_once' ? 'primary' : 'secondary'} data-debug-id={`attention-blocker-${choice.id}-${id}`}
+              data-scope={choice.scope} disabled={!!busy} onClick={() => void answer(choice)}>
+              {busy === choice.id ? (choice.decision === 'allow' ? 'Allowing…' : 'Denying…') : choice.label}
+            </Button>
+          ))}
+        </div>
+        {error ? <p role="alert" data-debug-id={`attention-blocker-error-${id}`} className="text-[12px] text-danger">{error}</p> : null}
+      </div>
+    );
+  }
   if (item.details.blocker_kind !== 'permission' && item.details.blocker_kind !== 'terminal_prompt') {
     return <Button variant="secondary" data-debug-id={`attention-blocker-open-${id}`} onClick={() => openBlockerAgent(item)}>Open agent</Button>;
   }

@@ -65,7 +65,7 @@ export function SandboxTimelineList({
     {hostNotice}
     <ol data-debug-id="sandbox-timeline" className="flex flex-col gap-1.5">
       {events.map((e) => {
-        const { label, tone } = sandboxEventLabel(e.kind);
+        const { label, tone } = sandboxEventLabel(e.kind, e.decision);
         return (
           <li key={e.id} data-debug-id="sandbox-timeline-event" data-kind={e.kind} className="flex items-baseline gap-2 text-[12px]">
             <time className="shrink-0 tabular-nums text-muted" dateTime={new Date(e.tsMs).toISOString()}>

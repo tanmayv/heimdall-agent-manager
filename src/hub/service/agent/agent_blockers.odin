@@ -42,6 +42,11 @@ AGENT_BLOCKERS_REALTIME_CHANGE :: "agent_blockers_changed"
 AGENT_BLOCKER_ATTENTION_KIND :: "agent_blocker"
 AGENT_BLOCKER_KIND_PERMISSION :: "permission"
 AGENT_BLOCKER_KIND_TERMINAL_PROMPT :: "terminal_prompt"
+// boundary_access (docs/specs/sandboxed-agents.md §5.12): a sandbox box asks to
+// reach a host, a declared host service or the shared browser. Answerable from
+// the UI like permission, with a scope (once|chain|project); delivered without a
+// viewer lease (the bridge marks those snapshot frames lease_free).
+AGENT_BLOCKER_KIND_BOUNDARY_ACCESS :: "boundary_access"
 // Bounds on what a bridge snapshot may carry (the bridge caps the same way).
 AGENT_BLOCKERS_MAX_PER_INSTANCE :: 16
 AGENT_BLOCKER_INPUT_MAX_BYTES :: 4096
@@ -114,7 +119,7 @@ blocker_canonical_json :: proc(obj: json.Object, agent_instance_id: string) -> (
 	id := blocker_text(obj, "blocker_id")
 	kind := blocker_text(obj, "kind")
 	if !blocker_valid_id(id) do return {}, false
-	if kind != AGENT_BLOCKER_KIND_PERMISSION && kind != AGENT_BLOCKER_KIND_TERMINAL_PROMPT && kind != "startup" do return {}, false
+	if kind != AGENT_BLOCKER_KIND_PERMISSION && kind != AGENT_BLOCKER_KIND_TERMINAL_PROMPT && kind != AGENT_BLOCKER_KIND_BOUNDARY_ACCESS && kind != "startup" do return {}, false
 	input := "{}"
 	if in_obj, is_obj := obj["input"].(json.Object); is_obj {
 		if bytes, merr := json.marshal(in_obj, allocator = context.temp_allocator); merr == nil {
@@ -343,7 +348,12 @@ list_instance_blockers :: proc(service: ^Agent_Service, auth: contracts.Auth_Con
 // The blocker leaves the list when the bridge's next snapshot arrives.
 // sealed_op is the user's device seal of the decision (contracts.SEALED_OP_FIELD); the
 // bridge refuses an allow without one and reads the decision from it.
-resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id, blocker_id, decision, message: string, sealed_op: string = "") -> (string, bool, domain.Domain_Error) {
+//
+// boundary_access (§5.12) is answerable too, with scope once|chain|project
+// (default once; any other kind refuses a scope). A chain or project scope is
+// remembered in sandbox_access_decisions BEFORE the frame goes out; the frame
+// carries "scope" for every boundary_access answer.
+resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id, blocker_id, decision, message: string, sealed_op: string = "", scope: string = "") -> (string, bool, domain.Domain_Error) {
 	if service == nil || service.agents == nil do return "", false, domain.domain_error(.Internal_Error, "agent service is not configured")
 	// An agent can never approve its own prompt.
 	if auth.kind == .Instance_Token || auth.kind == .Bridge_Token || auth.kind == .Enrollment_Token || auth.kind == .None {
@@ -353,39 +363,59 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if d != "allow" && d != "deny" do return "", false, domain.domain_error(.Validation_Failed, "decision must be allow or deny")
 	if len(message) > AGENT_BLOCKER_MESSAGE_MAX do return "", false, domain.domain_error(.Validation_Failed, "message is too long")
 	if !contracts.sealed_op_relayable(sealed_op) do return "", false, domain.domain_error(.Validation_Failed, "sealed_op is not a sealed token")
+	sc := strings.to_lower(strings.trim_space(scope), context.temp_allocator)
+	if sc != "" && !domain.sandbox_access_scope_valid(sc) do return "", false, domain.domain_error(.Validation_Failed, "scope must be once, chain or project")
 	inst, got, err := get_instance(service, auth, instance_id)
 	if !got do return "", false, err
 	if owner_ok, owner_err := ownership.require_owner(auth, inst.owner_user_id); !owner_ok do return "", false, owner_err
 
 	sync.mutex_lock(&service.blockers.mutex)
-	kind, bridge_id := "", ""
+	kind, bridge_id, blocker_json, remembered_id := "", "", "", ""
 	if entry, has := service.blockers.entries[instance_id]; has {
 		for blk in entry.blockers {
 			if blk.blocker_id != blocker_id do continue
 			kind = strings.clone(blk.kind, context.temp_allocator)
 			bridge_id = strings.clone(entry.bridge_id, context.temp_allocator)
+			blocker_json = strings.clone(blk.json, context.temp_allocator)
 			break
 		}
 	}
 	sync.mutex_unlock(&service.blockers.mutex)
 	if kind == "" do return "", false, domain.domain_error(.Not_Found, "agent blocker not found")
-	if kind != AGENT_BLOCKER_KIND_PERMISSION do return "", false, domain.domain_error(.Conflict, "this blocker can only be answered in the terminal")
+	if kind != AGENT_BLOCKER_KIND_PERMISSION && kind != AGENT_BLOCKER_KIND_BOUNDARY_ACCESS do return "", false, domain.domain_error(.Conflict, "this blocker can only be answered in the terminal")
+	if kind == AGENT_BLOCKER_KIND_BOUNDARY_ACCESS {
+		if sc == "" do sc = "once"
+		if sc != "once" {
+			id, saved, save_err := sandbox_access_remember(service, inst, blocker_json, d, sc)
+			if !saved do return "", false, save_err
+			remembered_id = id
+		}
+	} else if sc != "" {
+		return "", false, domain.domain_error(.Validation_Failed, "scope applies only to boundary_access blockers")
+	}
 
 	command_id := platform.generate_id(service.ids, "cmd_")
-	body := permission_decision_frame_json(command_id, instance_id, blocker_id, d, message, sealed_op)
+	body := permission_decision_frame_json(command_id, instance_id, blocker_id, d, message, sealed_op, sc)
 	sent, _ := project_service.bridge_command_send_runtime(service.bridge_command_sink, project_service.Runtime_Command{bridge_id = bridge_id, command_id = command_id, body_json = body})
 	if !sent do return "", false, domain.domain_error(.Conflict, "the agent's bridge is offline")
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"resolved\":true,\"delivered\":true,\"agent_instance_id\":\""); contracts.write_json_string(&b, instance_id)
 	strings.write_string(&b, "\",\"blocker_id\":\""); contracts.write_json_string(&b, blocker_id)
 	strings.write_string(&b, "\",\"decision\":\""); contracts.write_json_string(&b, d)
+	if sc != "" {
+		strings.write_string(&b, "\",\"scope\":\""); contracts.write_json_string(&b, sc)
+	}
+	if remembered_id != "" {
+		strings.write_string(&b, "\",\"decision_id\":\""); contracts.write_json_string(&b, remembered_id)
+	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b), true, {}
 }
 
 // permission_decision_frame_json is the hub → bridge frame that releases a
 // blocked agent.extension.permission waiter.
-permission_decision_frame_json :: proc(command_id, instance_id, blocker_id, decision, message: string, sealed_op: string = "") -> string {
+// scope is set (once|chain|project) only for a boundary_access answer.
+permission_decision_frame_json :: proc(command_id, instance_id, blocker_id, decision, message: string, sealed_op: string = "", scope: string = "") -> string {
 	b := strings.builder_make()
 	strings.write_string(&b, "{\"type\":\"permission_decision\",\"protocol_version\":1,\"command_id\":\""); contracts.write_json_string(&b, command_id)
 	strings.write_string(&b, "\",\"agent_instance_id\":\""); contracts.write_json_string(&b, instance_id)
@@ -394,6 +424,9 @@ permission_decision_frame_json :: proc(command_id, instance_id, blocker_id, deci
 	strings.write_string(&b, "\",\"message\":\""); contracts.write_json_string(&b, message)
 	if sealed_op != "" {
 		strings.write_string(&b, "\",\"sealed_op\":\""); contracts.write_json_string(&b, sealed_op)
+	}
+	if scope != "" {
+		strings.write_string(&b, "\",\"scope\":\""); contracts.write_json_string(&b, scope)
 	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b)
@@ -407,6 +440,15 @@ apply_bridge_blockers_leased :: proc(service: ^Agent_Service, bridge_id, text: s
     root, obj := value.(json.Object)
     if err != .None || !obj do return false
     id := tool_live_text(root, "agent_instance_id")
+    // §5.12: an instance with (or just past) a boundary_access blocker gets its
+    // snapshots delivered with no viewer, marked lease_free and carrying no
+    // subscription. Still only the calling bridge's own live instance.
+    if lease_free, _ := root["lease_free"].(json.Boolean); lease_free {
+        inst, found, _ := tool_live_instance(service, id)
+        if !found || inst.bridge_id != bridge_id || inst.stopped_by != "" do return false
+        if agent_liveness(service, inst, cache_only = true).state == .Exited do return false
+        return apply_bridge_blockers_snapshot(service, bridge_id, text)
+    }
     token := tool_live_text(root, "subscription_id")
     run, run_ok := root["run_count"].(json.Integer)
     if token == "" || !run_ok do return false

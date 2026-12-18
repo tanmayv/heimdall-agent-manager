@@ -6,6 +6,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -78,7 +79,19 @@ Sandbox_Boundary :: struct {
 	deny_window_start:   i64,
 	deny_window_count:   int,
 	deny_suppressed:     int,
+	// M2.2 (§5.12): host services the user declared; reachable only through a
+	// user-approved `service:<name>` stream. Heap-owned.
+	services:          []Sandbox_Service,
+	ask_window_start:  i64, // boundary_access asks per minute (a card each)
+	ask_window_count:  int,
+	asks_pending:      int,
 }
+
+Sandbox_Service :: struct {
+	name, host: string, // host is a loopback literal
+	port:       int,
+}
+SANDBOX_SERVICES_MAX :: 16
 
 bridge_sandbox_boundary_new :: proc(model: contracts.Provider_Sandbox_Model) -> ^Sandbox_Boundary {
 	heap := runtime.heap_allocator()
@@ -105,6 +118,7 @@ bridge_sandbox_boundary_release :: proc(b: ^Sandbox_Boundary) {
 	sandbox_wipe_string(b.cred_value)
 	delete(b.cred_value, heap)
 	delete(b.cred_header, heap)
+	sandbox_services_free(b.services)
 	free(b, heap)
 }
 
@@ -125,6 +139,31 @@ Sandbox_Policy_File :: struct {
 		requests_per_minute:   int,
 		max_tokens_per_launch: i64,
 	},
+	services: map[string]string,
+}
+
+sandbox_services_free :: proc(xs: []Sandbox_Service) {
+	heap := runtime.heap_allocator()
+	for x in xs { delete(x.name, heap); delete(x.host, heap) }
+	delete(xs, heap)
+}
+
+// sandbox_service_parse: "127.0.0.1:<port>", "localhost:<port>" or "[::1]:<port>".
+// Only the host's loopback: a declared service never reaches another machine.
+sandbox_service_parse :: proc(name, value: string) -> (svc: Sandbox_Service, ok: bool) {
+	if len(name) == 0 || len(name) > 32 do return
+	for c in name do if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') do return
+	colon := strings.last_index_byte(value, ':')
+	if colon <= 0 do return
+	host, port_text := value[:colon], value[colon + 1:]
+	switch host {
+	case "127.0.0.1", "localhost": host = "127.0.0.1"
+	case "[::1]":                  host = "::1"
+	case:                          return
+	}
+	port, pok := strconv.parse_int(port_text)
+	if !pok || port < 1 || port > 65535 || len(port_text) > 5 do return
+	return Sandbox_Service{name = name, host = host, port = port}, true
 }
 
 // sandbox_egress_host_pattern_valid: a lowercase DNS name (LDH labels, at least
@@ -168,6 +207,10 @@ bridge_sandbox_policy_apply :: proc(b: ^Sandbox_Boundary, document: string) -> (
 		allow = make([]string, len(list), heap)
 		for h, i in list do allow[i] = strings.clone(h, heap)
 	}
+	if len(doc.services) > SANDBOX_SERVICES_MAX do return false, "services has too many entries"
+	for name, value in doc.services {
+		if _, sok := sandbox_service_parse(name, value); !sok do return false, fmt.tprintf("services entry %q: the name must be [a-z0-9-]{{1,32}} and the address 127.0.0.1:<port>, localhost:<port> or [::1]:<port>", name)
+	}
 	rpm := doc.model.requests_per_minute
 	cap := doc.model.max_tokens_per_launch
 	if rpm < 0 || cap < 0 do return false, "model limits must not be negative"
@@ -177,6 +220,17 @@ bridge_sandbox_policy_apply :: proc(b: ^Sandbox_Boundary, document: string) -> (
 		for h in b.egress_allow do delete(h, heap)
 		delete(b.egress_allow, heap)
 		b.egress_allow = allow
+	}
+	if doc.services != nil {
+		list := make([]Sandbox_Service, len(doc.services), heap)
+		i := 0
+		for name, value in doc.services {
+			svc, _ := sandbox_service_parse(name, value)
+			list[i] = {name = strings.clone(svc.name, heap), host = strings.clone(svc.host, heap), port = svc.port}
+			i += 1
+		}
+		sandbox_services_free(b.services)
+		b.services = list
 	}
 	// The bridge's maximums bound whatever the project asks for.
 	if rpm > 0 do b.rpm = min(rpm, SANDBOX_MODEL_MAX_RPM)
@@ -402,4 +456,24 @@ bridge_sandbox_policy_summary :: proc(b: ^Sandbox_Boundary, allocator := context
 	defer sync.mutex_unlock(&b.mutex)
 	return fmt.aprintf("sandbox policy: egress allow [%s]; model %d requests/min, %d tokens/launch",
 		strings.join(b.egress_allow, ", ", context.temp_allocator), b.rpm, b.token_cap, allocator = allocator)
+}
+
+// bridge_sandbox_service_lookup: the declared service by name.
+bridge_sandbox_service_lookup :: proc(b: ^Sandbox_Boundary, name: string) -> (host: string, port: int, ok: bool) {
+	if b == nil do return
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	for s in b.services do if s.name == name do return strings.clone(s.host, context.temp_allocator), s.port, true
+	return
+}
+
+// bridge_sandbox_services_env: "name=port,..." for the box forwarder, which
+// listens on 127.0.0.1:<port> per service (ham-ctl sandbox forward).
+bridge_sandbox_services_env :: proc(b: ^Sandbox_Boundary, allocator := context.temp_allocator) -> string {
+	if b == nil do return ""
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	parts := make([dynamic]string, context.temp_allocator)
+	for s in b.services do append(&parts, fmt.tprintf("%s=%d", s.name, s.port))
+	return strings.join(parts[:], ",", allocator)
 }

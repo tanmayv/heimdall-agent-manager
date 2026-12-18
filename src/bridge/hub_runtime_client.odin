@@ -1230,6 +1230,7 @@ bridge_hub_command_table := [?]Bridge_Hub_Command_Route{
 	{"bridge_unseal", bridge_hub_cmd_bridge_unseal},
 	{"bridge_enrollment_result", bridge_hub_cmd_bridge_enrollment_result},
 	{"permission_decision", bridge_hub_cmd_permission_decision},
+	{"sandbox_access_revoked", bridge_hub_cmd_sandbox_access_revoked},
 }
 
 bridge_hub_command_handler :: proc(type: string) -> Bridge_Hub_Command_Handler {
@@ -1853,6 +1854,12 @@ bridge_hub_cmd_bridge_unseal :: proc(conn: ^ws.Connection, text: string) {
 bridge_hub_cmd_bridge_enrollment_result :: proc(conn: ^ws.Connection, text: string) {
 		// REQ-EA-4: the hub's verdict on an atomic enrollment this process acked.
 		bridge_enroll_atomic_on_result(text)
+}
+
+// Spec §5.12: the user revoked a remembered boundary_access decision; open
+// streams granted for that target are reset.
+bridge_hub_cmd_sandbox_access_revoked :: proc(conn: ^ws.Connection, text: string) {
+	_ = bridge_sandbox_access_handle_revoked(text)
 }
 
 bridge_hub_cmd_permission_decision :: proc(conn: ^ws.Connection, text: string) {

@@ -416,8 +416,59 @@ bridge_blocker_frames_destroy :: proc(frames: ^[dynamic]Bridge_Blocker_Frame, al
 	delete(frames^)
 }
 
+// Instances whose snapshots go out with no viewer lease ("lease_free"): a
+// sandbox boundary_access question (spec §5.12) must reach the user whether or
+// not anyone is watching the box, and so must the empty snapshot that clears it.
+@(private = "file")
+bridge_blockers_lease_free_mutex: sync.Mutex
+@(private = "file")
+bridge_blockers_lease_free: map[string]bool
+
+bridge_blockers_mark_lease_free :: proc(instance_id: string) {
+	sync.mutex_lock(&bridge_blockers_lease_free_mutex)
+	defer sync.mutex_unlock(&bridge_blockers_lease_free_mutex)
+	if bridge_blockers_lease_free == nil do bridge_blockers_lease_free = make(map[string]bool, runtime.heap_allocator())
+	if instance_id not_in bridge_blockers_lease_free do bridge_blockers_lease_free[strings.clone(instance_id, runtime.heap_allocator())] = true
+}
+
+bridge_blockers_lease_free_ids :: proc(allocator := context.temp_allocator) -> []string {
+	sync.mutex_lock(&bridge_blockers_lease_free_mutex)
+	defer sync.mutex_unlock(&bridge_blockers_lease_free_mutex)
+	out := make([dynamic]string, allocator)
+	for id in bridge_blockers_lease_free do append(&out, strings.clone(id, allocator))
+	return out[:]
+}
+
+@(private = "file")
+bridge_blockers_unmark_lease_free :: proc(instance_id: string) {
+	sync.mutex_lock(&bridge_blockers_lease_free_mutex)
+	defer sync.mutex_unlock(&bridge_blockers_lease_free_mutex)
+	if instance_id in bridge_blockers_lease_free {
+		key, _ := delete_key(&bridge_blockers_lease_free, instance_id)
+		delete(key, runtime.heap_allocator())
+	}
+}
+
 // bridge_blockers_drain_outgoing sends dirty snapshots on the hub connection.
 bridge_blockers_drain_outgoing :: proc(conn: ^ws.Connection) {
+    watched := make(map[string]bool, context.temp_allocator)
+    for demand in bridge_tool_live_demands() do watched[demand.id] = true
+    for id in bridge_blockers_lease_free_ids() {
+        if id in watched do continue
+        frames := bridge_blockers_take_snapshots(id)
+        for f in frames {
+            value, err := json.parse_string(f.json, .JSON, true, context.temp_allocator)
+            root, obj := value.(json.Object)
+            if err != .None || !obj do continue
+            root["lease_free"] = json.Boolean(true)
+            data, _ := json.marshal(root, allocator = context.temp_allocator)
+            sent := bridge_hub_send(conn, string(data))
+            if !sent do conn.connected = false
+            bridge_blockers_ack(f, sent)
+            if sent && f.count == 0 do bridge_blockers_unmark_lease_free(id)
+        }
+        bridge_blocker_frames_destroy(&frames)
+    }
     for demand in bridge_tool_live_demands() {
         frames := bridge_blockers_take_snapshots(demand.id)
         for f in frames {

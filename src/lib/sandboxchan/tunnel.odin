@@ -43,6 +43,10 @@ TUNNEL_OP_WINDOW :: 'W'
 
 TUNNEL_KIND_EGRESS :: "egress"
 TUNNEL_KIND_MODEL  :: "model"
+// M2.2 boundary_access (spec §5.12): the shared browser (bridge CDP proxy) and
+// a user-declared host service ("service:<name>"); both need user approval.
+TUNNEL_KIND_BROWSER :: "browser"
+TUNNEL_KIND_SERVICE_PREFIX :: "service:"
 
 is_tunnel :: proc(stream_id: u32) -> bool { return stream_id & TUNNEL_BIT != 0 }
 

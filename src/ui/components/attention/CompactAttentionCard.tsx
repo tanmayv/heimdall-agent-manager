@@ -26,7 +26,8 @@ import { parseQuestionGroup, type QuestionSubmission } from '../chat/multiQuesti
 import MultiQuestionForm, { newQuestionFormMemory, type QuestionFormMemory } from '../chat/MultiQuestionForm';
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
-import { BLOCKER_RESOLVE_CONFIRM_MS } from './AgentBlockerCard';
+import { BLOCKER_RESOLVE_CONFIRM_MS, BoundaryAccessSummary } from './AgentBlockerCard';
+import { BOUNDARY_ACCESS_CHOICES, type BlockerScope } from '../extension/blockersModel';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey, isAssigned, requestHideKey } from './attentionModel';
 import { CardBody, followCardLink } from './CardBody';
@@ -351,6 +352,8 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   // attempt, question or message under the same card; it must not be answered.
   const [seen, setSeen] = useState(shown);
   const permission = item.kind === 'agent_blocker' && item.reason === 'permission' ? item : null;
+  // A sandbox's boundary_access request (§5.12): four answers, each with a scope.
+  const boundary = item.kind === 'agent_blocker' && (item.reason === 'boundary_access' || item.details?.blocker_kind === 'boundary_access') ? item : null;
   const blockerQuery = useGetAgentBlockersQuery(permission?.action_refs.agent_instance_id || '', { skip: !permission || !expanded || !active });
   const blocker = blockerQuery.currentData?.blockers.find((row) => row.blocker_id === permission?.action_refs.blocker_id);
   const conversationId = question?.conversation_id ?? '';
@@ -559,12 +562,12 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
     }, { text: kept });
     if (!sent) throw new Error('Could not send. Your draft was kept.');
   };
-  const decide = (decision: 'allow' | 'deny') => {
+  const decide = (decision: 'allow' | 'deny', scope?: BlockerScope, label?: string) => {
     if (item.kind !== 'agent_blocker') return;
     const key = hideKey(item);
     const { agent_instance_id: instanceId, blocker_id: blockerId } = item.action_refs;
-    void send(decision === 'allow' ? 'Allow' : 'Deny', decision === 'allow' ? 'Allowed' : 'Denied',
-      () => resolve({ instanceId, blockerId, decision, keepalive: true }).unwrap(),
+    void send(label ?? (decision === 'allow' ? 'Allow' : 'Deny'), decision === 'allow' ? 'Allowed' : 'Denied',
+      () => resolve({ instanceId, blockerId, decision, keepalive: true, ...(scope ? { scope } : {}) }).unwrap(),
     ).then((sent) => { if (sent) hiddenCards.recheckAfter(key, BLOCKER_RESOLVE_CONFIRM_MS); });
   };
   const decideMemory = (row: AttentionItem, approve: boolean) => {
@@ -629,6 +632,14 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   if (assigned) {
     actions = [{ id: 'take-back', key: 't', label: 'Take back', icon: 'arrow-left', primary: true, run: takeBack },
       open(item.reason === 'terminal_prompt' ? 'Open terminal' : 'Open')];
+  } else if (boundary) {
+    const keys: Record<string, string> = { allow_once: 'a', allow_chain: 'c', allow_project: 'p', deny: 'x' };
+    actions = [
+      ...BOUNDARY_ACCESS_CHOICES.map((choice): CardAction => ({ id: choice.id, key: keys[choice.id], label: choice.label,
+        icon: choice.decision === 'allow' ? 'check' : 'close', tone: choice.decision === 'allow' ? 'success' : 'danger', primary: true,
+        run: () => decide(choice.decision, choice.scope, choice.label) })),
+      open(),
+    ];
   } else if (item.kind === 'agent_blocker') {
     actions = permission ? [
       { id: 'allow', key: 'a', label: 'Allow', icon: 'check', tone: 'success', primary: true, disabled: !(permission.tool_input_preview || blocker), run: () => decide('allow') },
@@ -688,7 +699,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   const typed = actions.find((action) => action.keyOnly && (action.id === 'answer' || action.id === 'reply') && choices.length > 0) ?? null;
 
   return {
-    item, members, debug, node, visible, kind, grouped, chain, permission, blocker, blockerLoading: blockerQuery.isFetching,
+    item, members, debug, node, visible, kind, grouped, chain, permission, boundary, blocker, blockerLoading: blockerQuery.isFetching,
     expanded, setExpanded, messageActive, source, choices, choose, typed, links, assigned, questionGroup, question, questionLoading: latest.isFetching && !source, vaultKey, submitQuestions,
     assigning, openAssign, assign, panel, openPanel, other, setOther, seen, draft, menu, setMenu, failures, error,
     actions, onNavigate, openSource, openLink, goto, submit, requestChanges, decideMemory, cancelTicket, task, conversationId: conversationId || message?.action_refs.conversation_id || '',
@@ -832,6 +843,7 @@ export function CompactAttentionCard({ card, className = '', nativeSwipe = false
               memory={card.vaultKey ? questionFormMemory(card.vaultKey, card.question.message_id) : undefined} otherLabel="Other…" debugPrefix={`${debug}-questions`} onSubmit={card.submitQuestions} />
           )}</div>
         ) : null}
+        {card.boundary ? <BoundaryAccessSummary item={card.boundary} debug={`${debug}-boundary`} /> : null}
         {card.permission ? <BlockerInput item={card.permission} expanded={card.expanded} onToggle={() => card.setExpanded(!card.expanded)} onOpen={card.openSource}
           blocker={card.blocker} loading={card.blockerLoading} debug={debug} /> : null}
         {panel === 'changes' && !card.other ? (
