@@ -1,8 +1,8 @@
 package main
 
 // Hosted processes (docs/hosted-processes.md): ONE restart-safe lifecycle for every long-running
-// process the bridge keeps under ham-pty-host. A kind (apps and agents today; the shared browser
-// next) plugs in through a Hosted_Adapter and gets, from this file:
+// process the bridge keeps under ham-pty-host. A kind (apps, agents, the shared browser)
+// plugs in through a Hosted_Adapter and gets, from this file:
 //
 //   ledger     an on-disk record per process, written BEFORE its spawn and updated on adopt and
 //              exit, so a bridge that restarts knows what it had launched and on which daemon;
@@ -35,6 +35,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import "base:runtime"
+import contracts "odin_test:contracts"
 
 HOSTED_GATE_TIMEOUT :: 20 * time.Second // then a start that still finds no daemon gets pty_host_unreachable
 HOSTED_HEALTH_BACKOFF_MIN :: 1 * time.Second
@@ -60,13 +61,18 @@ Hosted_Roster_Entry :: struct {
 //   identity: reachable=false when no daemon answers; daemon_id "" when it is too old to say who it is.
 //   list:     the COMPLETE roster, or ok=false. Nothing is decided without one. It includes pipe
 //             children (mode .Pipe): the daemon lists every child it holds.
-//   spawn:    pipe_generation is the daemon's generation of a pipe child (temp; "" for a PTY).
+//   spawn:    the daemon's Spawn (a PTY child, or a piped one by req.mode). pipe_generation: temp, "" when
+//             the daemon's reply does not carry one.
+//   spawn_pipe: optional; the pipe protocol's Spawn, which binds the child's pipe generation (an ACP
+//             child's journal needs it). Used only for a spawn that asks for the generation
+//             (Hosted_Spawn.pipe_generation); nil: spawn.
 Hosted_Daemon :: struct {
-	data:     rawptr,
-	identity: proc(data: rawptr) -> (daemon_id: string, reachable: bool),
-	list:     proc(data: rawptr) -> (roster: []Hosted_Roster_Entry, ok: bool),
-	spawn:    proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (pid: i32, pipe_generation: string, ok: bool),
-	close:    proc(data: rawptr, key: string) -> bool,
+	data:       rawptr,
+	identity:   proc(data: rawptr) -> (daemon_id: string, reachable: bool),
+	list:       proc(data: rawptr) -> (roster: []Hosted_Roster_Entry, ok: bool),
+	spawn:      proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (pid: i32, pipe_generation: string, ok: bool),
+	close:      proc(data: rawptr, key: string) -> bool,
+	spawn_pipe: proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (pid: i32, pipe_generation: string, ok: bool),
 }
 
 // hosted_pty_host_daemon is the production daemon: this bridge's ham-pty-host.
@@ -90,12 +96,6 @@ hosted_pty_host_daemon :: proc() -> Hosted_Daemon {
 	spawn :: proc(_: rawptr, req: Pty_Host_Spawn_Request) -> (i32, string, bool) {
 		socket, up := bridge_pty_host_ensure_daemon()
 		if !up do return 0, "", false
-		if req.mode == .Pipe {
-			reply, spawned := pty_host_spawn_pipe(socket, req)
-			defer pty_host_reply_delete(reply)
-			if !spawned || reply.kind != .Spawned || reply.generation == "" do return 0, "", false
-			return reply.pid, strings.clone(reply.generation, context.temp_allocator), true
-		}
 		pid, spawned := bridge_pty_host_spawn(socket, req)
 		return pid, "", spawned
 	}
@@ -103,7 +103,15 @@ hosted_pty_host_daemon :: proc() -> Hosted_Daemon {
 		socket, up := bridge_pty_host_ensure_daemon()
 		return up && bridge_pty_host_close(socket, key)
 	}
-	return {nil, identity, list, spawn, close}
+	spawn_pipe :: proc(_: rawptr, req: Pty_Host_Spawn_Request) -> (i32, string, bool) {
+		socket, up := bridge_pty_host_ensure_daemon()
+		if !up do return 0, "", false
+		reply, spawned := pty_host_spawn_pipe(socket, req)
+		defer pty_host_reply_delete(reply)
+		if !spawned || reply.kind != .Spawned || reply.generation == "" do return 0, "", false
+		return reply.pid, strings.clone(reply.generation, context.temp_allocator), true
+	}
+	return {nil, identity, list, spawn, close, spawn_pipe}
 }
 
 // hosted_daemon_provider is where every production path gets its daemon. The conformance kit swaps
@@ -364,7 +372,9 @@ Hosted_Spawn :: struct {
 	// replace_live: a live entry of the same generation is closed and replaced instead of answered.
 	// For a kind whose start has already rotated what the old process runs with (an agent's token).
 	replace_live:    bool,
-	pipe_generation: ^string, // optional out: the daemon's generation of a pipe child (heap clone)
+	// optional out: the daemon's generation of a pipe child (heap clone). Set only by a kind that needs
+	// it (ACP): the spawn then goes through Hosted_Daemon.spawn_pipe.
+	pipe_generation: ^string,
 }
 
 // hosted_spawn is the single spawn path. reused: the daemon already ran this very generation, so
@@ -409,6 +419,7 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	sync.mutex_guard(lock)
 	daemon_id, reachable := env.daemon.identity(env.daemon.data) // the daemon may have been replaced meanwhile
 	if !reachable do return 0, false, "pty_host_unreachable"
+	previous, had_previous := hosted_ledger_get(env.data_dir, a.kind, spec.key) // temp; given back on a collision
 	record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, {}, daemon_id, .Spawning, spec.launch}
 	if !hosted_ledger_save(env.data_dir, record) do return 0, false, "storage_failed"
 	meta := hosted_meta_merge(a.kind, spec.generation, spec.spec_digest, spec.request.meta_json if spec.request.has_meta else "")
@@ -418,8 +429,22 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	defer spec.request.meta_json, spec.request.has_meta = previous_meta, previous_has
 	spawned: bool
 	pipe_generation: string
-	pid, pipe_generation, spawned = env.daemon.spawn(env.daemon.data, spec.request^)
+	daemon_spawn := env.daemon.spawn_pipe if spec.pipe_generation != nil && env.daemon.spawn_pipe != nil else env.daemon.spawn
+	pid, pipe_generation, spawned = daemon_spawn(env.daemon.data, spec.request^)
 	if !spawned {
+		// The daemon refuses ("already exists") while a child under the key still runs: a duplicate
+		// start that raced this one through `ready`, or a survivor no pass has adopted yet. That started
+		// nothing and ends by itself, so it is spawn_collision, which the Hub waits out without spending
+		// a restart (REQ-HP-7). The roster says so, not the daemon's wording. The record this spawn
+		// overwrote is the live process's, so it is given back.
+		if hosted_key_live(env, spec.key) {
+			if had_previous {
+				_ = hosted_ledger_save(env.data_dir, previous)
+			} else {
+				hosted_ledger_delete(env.data_dir, a.kind, spec.key)
+			}
+			return 0, false, contracts.bridge_log_code_name(.spawn_collision)
+		}
 		hosted_ledger_delete(env.data_dir, a.kind, spec.key)
 		return 0, false, "spawn_failed"
 	}
@@ -427,6 +452,16 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	record.state, record.identity = .Running, hosted_identity_of(pid)
 	_ = hosted_ledger_save(env.data_dir, record)
 	return pid, false, ""
+}
+
+// hosted_key_live reports whether the daemon's roster holds a running child under key. An unreadable
+// roster is not proof of one: the refusal stays a genuine spawn failure.
+@(private = "file")
+hosted_key_live :: proc(env: ^Hosted_Env, key: string) -> bool {
+	roster, listed := env.daemon.list(env.daemon.data)
+	if !listed do return false
+	for e in roster do if e.key == key do return e.alive
+	return false
 }
 
 // ── Reconcile ───────────────────────────────────────────────────────────────

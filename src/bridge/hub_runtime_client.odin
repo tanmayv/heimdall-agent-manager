@@ -3300,9 +3300,15 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 	if !ok {
 		// Losing Spawned does not mean Spawn failed. Confirm this exact
 		// launch when possible, otherwise don't assert death on a lost reply.
+		// The core reads a live child under the id as spawn_collision: it may be this very launch
+		// whose ACK was lost, which the startup key confirms first.
 		if actual_pid, confirmed := bridge_pty_host_startup_launch(socket, instance_id, launch_key); confirmed && actual_pid > 0 {
 			pid = actual_pid
 			if hosted do agent_hosted_note_running(instance_id, run_count, pid, launch)
+		} else if spawn_code == contracts.bridge_log_code_name(.spawn_collision) {
+			// Another start still runs under the id: it started nothing here, and the Hub waits it out
+			// without spending an attempt (REQ-HP-7).
+			return false, "an earlier start of this agent still runs", bridge_error(.spawn_collision)
 		} else {
 			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn))
 			return false, "ham-pty-host spawn failed", bridge_error(.agent_launch_failed, .spawn)

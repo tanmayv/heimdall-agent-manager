@@ -315,6 +315,10 @@ main :: proc() {
 	// a credential whose replacement is already on disk or due. Renewal stays a no-op
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
+	// The previous run's session tabs are refused to agents from the first proxied command on, until
+	// they are taken back (browser_session_ledger.odin): load the ledger before the proxy serves, and
+	// before the Hub runtime dials, whose first connect starts taking them back.
+	browser_ledger_init_default()
 	bridge_hub_runtime_start()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.

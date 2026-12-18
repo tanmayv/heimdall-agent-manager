@@ -805,6 +805,8 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 		key = start.session_id, generation = start.run_seq, spec_digest = app_hosted_digest(session_ref),
 		request = &req, ready = ready, ready_data = &readiness,
 	})
+	// spawn_collision (a live entry still holds the key) passes through like every other refusal: the
+	// Hub waits it out without spending a restart. Only a genuine failure is app_start_failed.
 	switch spawn_code {
 	case "":
 	case "spawn_failed", "storage_failed": return 0, 0, "app_start_failed", ""
@@ -850,6 +852,7 @@ app_start_run :: proc(gate: ^App_Gate, start: ^App_Start, kr: ^vault.Vault_Keyri
 	{"app_already_running", "This process of the run is already running."},
 	{"busy", "Another step for this app is still running."},
 	{"bridge_reconciling", "The bridge is still finding the processes that survived its restart."},
+	{"spawn_collision", "The process host still runs an earlier start of this process."},
 	{"app_volume_in_use", "Another process or script uses the volume."},
 	{"app_service_not_running", "A service this script needs is not running."},
 	{"inputs_invalid", "An input is not valid."},

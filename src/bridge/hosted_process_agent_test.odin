@@ -546,7 +546,9 @@ test_agent_hosted_gate :: proc(t: ^testing.T) {
 	defer bridge_agent_gate_disarm()
 	testing.expect_value(t, bridge_agent_gate(kick = nil), "bridge_reconciling")
 	detail, err := bridge_agent_gate_error("bridge_reconciling")
-	testing.expect(t, detail == "bridge_reconciling" && err.code == .pty_host_unreachable && err.class == .retriable, fmt.tprint(err))
+	testing.expect(t, detail == "bridge_reconciling" && err.code == .bridge_reconciling && err.class == .retriable, fmt.tprint(err))
+	detail, err = bridge_agent_gate_error("pty_host_unreachable")
+	testing.expect(t, detail == "pty_host_unreachable" && err.code == .pty_host_unreachable && err.class == .retriable, fmt.tprint(err))
 	hosted_gate_record(true, false)
 	testing.expect_value(t, bridge_agent_gate(kick = nil), "")
 }

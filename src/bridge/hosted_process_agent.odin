@@ -135,8 +135,11 @@ agent_hosted_spawn :: proc(instance: string, run_count: int, req: ^Pty_Host_Spaw
 	adapter := agent_hosted_adapter()
 	spec := Hosted_Spawn {
 		key = instance, generation = run_count, spec_digest = launch.transport, request = req,
-		launch = agent_hosted_launch_json(launch), replace_live = replace_live, pipe_generation = &pipe_generation,
+		launch = agent_hosted_launch_json(launch), replace_live = replace_live,
 	}
+	// An ACP child is spawned through the pipe protocol, which binds its pipe generation; a PTY child
+	// through the plain Spawn, as before.
+	if req.mode == .Pipe do spec.pipe_generation = &pipe_generation
 	pid, reused, code = hosted_spawn(&env, &adapter, spec)
 	return
 }
@@ -209,11 +212,12 @@ bridge_agent_gate :: proc(kick: proc() = bridge_shell_session_reconcile_now) -> 
 	return hosted_gate(kick = kick)
 }
 
-// bridge_agent_gate_error is the launch error for a gate refusal: pty_host_unreachable is the
-// retriable infrastructure code the Hub does not count against an agent (REQ-HP-7); the detail says
-// which refusal it was.
+// bridge_agent_gate_error is the launch error for a gate refusal: bridge_reconciling or
+// pty_host_unreachable, both retriable infrastructure refusals the Hub does not count against an
+// agent (REQ-HP-7).
 bridge_agent_gate_error :: proc(refusal: string) -> (detail: string, err: Bridge_Error) {
-	return refusal, bridge_error(.pty_host_unreachable, retry_after_ms = 2_000)
+	code := contracts.Bridge_Log_Code.bridge_reconciling if refusal == "bridge_reconciling" else .pty_host_unreachable
+	return refusal, bridge_error(code, retry_after_ms = 2_000)
 }
 
 // ── Pass ────────────────────────────────────────────────────────────────────

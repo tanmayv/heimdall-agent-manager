@@ -1327,6 +1327,25 @@ test_app_hosted_conformance :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, "pty_host_unreachable")
 	_, recorded := hosted_ledger_get(f.data, APP_HOSTED_KIND, "sh_hc8")
 	testing.expect(t, !recorded)
+
+	// REQ-HP-7: a live entry holding the key (a duplicate start that landed first) reaches the Hub as
+	// spawn_collision, which it waits out without spending a restart; a genuine spawn failure is still
+	// app_start_failed, an attempt.
+	sync.mutex_lock(&fake.mu)
+	fake.reachable, fake.refuse_next = true, .Collide
+	sync.mutex_unlock(&fake.mu)
+	s = start(&f, "run_sh_hc9", session = "sh_hc9")
+	_, _, code, _ = app_start_run(&f.gate, &s)
+	testing.expect_value(t, code, "spawn_collision")
+	testing.expect(t, !bridge_shell_session_exists(&bridge_shell_session_map, "sh_hc9"), "no session for a start that ran nothing")
+	sync.mutex_lock(&fake.mu)
+	fake.refuse_next = .Fail
+	sync.mutex_unlock(&fake.mu)
+	s = start(&f, "run_sh_hc10", session = "sh_hc10")
+	_, _, code, _ = app_start_run(&f.gate, &s)
+	testing.expect_value(t, code, "app_start_failed")
+	_, recorded = hosted_ledger_get(f.data, APP_HOSTED_KIND, "sh_hc10")
+	testing.expect(t, !recorded)
 }
 
 // A real ham-pty-host. Opt in with -define and a daemon binary in HEIMDALL_HAM_PTY_HOST_BIN.

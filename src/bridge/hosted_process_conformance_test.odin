@@ -133,6 +133,14 @@ Hosted_Fake_Daemon :: struct {
 	// lock: a test lands work between a reconcile pass's roster read and its actions here.
 	on_list:     proc(d: ^Hosted_Fake_Daemon),
 	on_list_data: rawptr,
+	// refuse_next refuses the next spawn, once.
+	refuse_next: Hosted_Fake_Refusal,
+}
+
+Hosted_Fake_Refusal :: enum {
+	None,
+	Collide, // a duplicate start lands first: a live entry holds the key, then "already exists"
+	Fail,    // a genuine spawn failure: nothing is left under the key
 }
 
 hosted_fake_daemon_init :: proc(d: ^Hosted_Fake_Daemon) {
@@ -222,6 +230,16 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 		sync.mutex_guard(&d.mu)
 		if !d.reachable do return 0, "", false
 		heap := runtime.default_allocator()
+		refusal := d.refuse_next
+		d.refuse_next = .None
+		switch refusal {
+		case .None:
+		case .Fail: return 0, "", false
+		case .Collide:
+			d.next_pid += 1
+			append(&d.entries, Hosted_Fake_Entry{strings.clone(req.instance, heap), "", d.next_pid, true, 0})
+			return 0, "", false
+		}
 		for e, i in d.entries {
 			if e.key != req.instance do continue
 			if e.alive do return 0, "", false // "already exists"
@@ -251,7 +269,7 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 		}
 		return false
 	}
-	return {d, identity, list, spawn, close}
+	return {d, identity, list, spawn, close, nil} // one spawn for both: the fake binds a pipe generation itself
 }
 
 // The fake has a single process-wide instance a production path can reach through

@@ -1,7 +1,7 @@
 # Hosted processes
 
 One restart-safe lifecycle for every long-running process the bridge keeps under `ham-pty-host`:
-apps and scripts and agents (PTY and ACP) today, the shared browser next. A bridge-only restart
+apps and scripts, agents (PTY and ACP) and the shared browser. A bridge-only restart
 re-adopts live processes, reports the ones that died while it was away, never collides with what the
 daemon still holds, and refuses starts it cannot judge yet with a retriable code.
 
@@ -102,6 +102,9 @@ Runs today:
 | `test_app_hosted_conformance_live` | a real `ham-pty-host` (`-define:HEIMDALL_PTY_LIVENESS_LIVE_TEST=true`, binary in `HEIMDALL_HAM_PTY_HOST_BIN`) |
 | `test_agent_hosted_conformance_pty`, `_acp` | in-memory, the agent adapter (PTY and pipe children; the ACP harness runs `acp_runtime_reconcile` after each pass, as a reconnect does) |
 | `test_agent_hosted_conformance_live` | a real `ham-pty-host`, both transports (same opt-in) |
+| `test_browser_hosted_conformance` | in-memory, the browser adapter |
+| `test_browser_hosted_conformance_live` | a real `ham-pty-host` (same opt-in); also checks the browser is a piped child |
+| `test_browser_real_chromium_under_pty_host` | a real `ham-pty-host` and a real Chromium (same opt-in, plus `HEIMDALL_TEST_CHROMIUM`) |
 
 ## Apps
 
@@ -142,15 +145,45 @@ Runs today:
   from before the ledger, from the ACP journal of its launch epoch) to `acp_runtime_reconcile`, which
   re-attaches, recovers under the same run, or reports it lost. Its terminal paths (lost and closed,
   stop confirmed, terminal checkpoint) fence the launch and drop the record
-  (`agent_hosted_acp_exit_handed_on`); after that the pass closes the tombstone without reporting. An exit with no tombstone has no code the Hub accepts: it is recorded locally and resolved by
-  the Hub's own probe (`missing_from_pty_roster`); `agent_hosted_report_lost` is where a prompt hint goes.
-  Each launch's exit is fenced once in the token store (`exit_reported`, per token hash: a bot's idle
+  (`agent_hosted_acp_exit_handed_on`); after that the pass closes the tombstone without reporting.
+- Lost exits (PTY): an exit with no tombstone has no code the Hub accepts: it is recorded locally and
+  resolved by the Hub's own probe (`missing_from_pty_roster`); `agent_hosted_report_lost` is where a
+  prompt hint goes.
+- Each launch's exit is fenced once in the token store (`exit_reported`, per token hash: a bot's idle
   restart and an ACP recovery reuse the run under a new token).
 - Stops: a confirmed stop (and the reconnect reap of a user-stopped instance, now with a stop intent so
   its exit reads `stopped`) forgets the instance's records.
-- Gate: `bridge_agent_gate` refuses launch, wake and runtime input with `bridge_reconciling` (as
-  `pty_host_unreachable`, retriable, not counted by the Hub) until the first pass, once the Hub
-  connection armed it. The agent pass runs in `bridge_shell_session_reconcile_now` before the app pass,
-  so the gate opens only when both kinds were decided, and again when the daemon's identity changes.
+- Gate: `bridge_agent_gate` refuses launch, wake and runtime input with `bridge_reconciling` (or
+  `pty_host_unreachable`; both retriable, not counted by the Hub) until the first pass, once the Hub
+  connection armed it. The agent pass runs in `bridge_shell_session_reconcile_now` before the app and
+  browser passes, so the gate opens only when every kind was decided, and again when the daemon's
+  identity changes.
 - Lock order: the instance's lifecycle lock, then the kind lock (a launch); the pass reaches lifecycle
   locks only through `claim` (a try-lock).
+
+## Shared browser
+
+[hosted_process_browser.odin](../src/bridge/hosted_process_browser.odin),
+[browser_session_ledger.odin](../src/bridge/browser_session_ledger.odin).
+
+- Key: `browser/<first 16 hex of sha256(profile)>`. Generation: the ledger's previous one plus one (the
+  browser has no Hub run). No Hub intents: the browser is the bridge's own. `on_adopt` and `on_exited`
+  only keep the books; a session notices a dead browser on its own CDP connection (`browser_exited`).
+- Launch: `browser_ensure` decides as before (identity check, agent port, `DevToolsActivePort`, mode
+  settling), then launches through `browser_hosted_launch`: the gate, then the roster. A live entry under
+  the key is never closed for a launch: the launch waits up to 5 s for it to exit and otherwise refuses
+  (`browser_running`). Chromium runs as a piped child (no TTY) under `/bin/sh -c 'exec "$0" "$@" >/dev/null'`,
+  which keeps its pid and keeps its stdout out of the daemon's acknowledged log (a full log stalls the
+  child). The display variables (`DISPLAY`, `WAYLAND_DISPLAY`, …) of the bridge go with the spawn, so a
+  headed browser opens where the bridge runs. With no daemon the browser is launched directly, as before;
+  it moves under the daemon when it next launches.
+- Health is the CDP identity: verified `Alive`, a refused port `Dead`, a timeout (or another browser on
+  the port) `Unknown`. `unknown_grace` is 0: the core never forces a browser restart. A `/json/version`
+  that times out is `Unknown`, never `Absent`: `browser_ensure` asks once more with 3 s and otherwise
+  fails the open without launching a second browser on the profile.
+- A browser launched outside the daemon (an older bridge) is used where it runs, by its CDP identity.
+  The only paths that close a browser on purpose (mode settling, the agent port) ask
+  `browser_shared_users` first, which counts sessions, agent CDP links, sessions being restored and
+  ledger tabs not yet decided.
+- Sessions: see [shared-browser.md](shared-browser.md) "Bridge restart" for the session ledger and the
+  fail-closed control gate.

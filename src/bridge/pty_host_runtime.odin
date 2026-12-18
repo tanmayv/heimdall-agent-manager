@@ -974,6 +974,11 @@ bridge_pty_host_apply_child_exited :: proc(instance: string, code: i32, observe 
 		agent_run_on_child_exited(instance, code)
 		return
 	}
+	// The shared browser (hosted_process_browser.odin) is not a shell session either.
+	if strings.has_prefix(instance, BROWSER_HOSTED_KEY_PREFIX) {
+		browser_hosted_child_exited(instance, code)
+		return
+	}
 
 	// Emit shell_exited WS event for any T4-registered shell session matching this daemon shell_id.
 	// An OWNED snapshot: session_id is read after the map lock is released and after
