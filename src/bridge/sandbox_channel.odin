@@ -19,21 +19,20 @@ import sandboxchan "odin_test:lib/sandboxchan"
 // same-UID process cannot connect as the instance, and SELinux's container_t ->
 // connectto denial does not apply (S1 check 2).
 
-Sandbox_Channel :: struct {
-	instance_id, token_hash, chain_id, project_id: string, // owned
-	sock:   local_socket.Socket,
-	writer: sandboxchan.Writer,
-	closed: bool,
-	// refs: the reader thread plus every in-flight request; freed at zero.
-	refs:   int,
-}
+// SANDBOX_CHANNEL_MAX_IN_FLIGHT bounds the threads one untrusted box can make the
+// bridge run at once; above it a request is answered `busy` immediately.
+SANDBOX_CHANNEL_MAX_IN_FLIGHT :: 16
 
-@(private = "file")
-sandbox_channel_release :: proc(ch: ^Sandbox_Channel) {
-	if sync.atomic_sub(&ch.refs, 1) != 1 do return
-	heap := runtime.heap_allocator()
-	delete(ch.instance_id, heap); delete(ch.token_hash, heap); delete(ch.chain_id, heap); delete(ch.project_id, heap)
-	free(ch, heap)
+Sandbox_Channel :: struct {
+	instance_id, token_hash, chain_id, project_id: string, // heap-owned
+	sock:      local_socket.Socket,
+	writer:    sandboxchan.Writer,
+	closed:    bool, // registry mutex
+	// refs: the reader thread plus every in-flight request. The socket is closed
+	// and the struct freed only when the last one drops, so a late reply can
+	// never be written to a reused fd number (it fails on writer.closed).
+	refs:      int,
+	in_flight: int,
 }
 
 @(private = "file")
@@ -41,10 +40,37 @@ sandbox_channels_mutex: sync.Mutex
 @(private = "file")
 sandbox_channels: map[string]^Sandbox_Channel
 
+// The serving thread's channel caller, for code below the dispatcher that must
+// behave differently for a box (bridge_sandbox_request_is_channel).
+@(thread_local, private = "file")
+sandbox_channel_current_request: bool
+
+bridge_sandbox_request_is_channel :: proc() -> bool {
+	return sandbox_channel_current_request
+}
+
+@(private = "file")
+sandbox_channel_release :: proc(ch: ^Sandbox_Channel) {
+	if sync.atomic_sub(&ch.refs, 1) != 1 do return
+	local_socket.close(ch.sock)
+	heap := runtime.heap_allocator()
+	delete(ch.instance_id, heap); delete(ch.token_hash, heap); delete(ch.chain_id, heap); delete(ch.project_id, heap)
+	free(ch, heap)
+}
+
+// sandbox_channel_retire stops a channel: no more writes, the reader sees EOF.
+// The fd stays open until the last reference drops. Registry mutex held.
+@(private = "file")
+sandbox_channel_retire_locked :: proc(ch: ^Sandbox_Channel) {
+	ch.closed = true
+	sandboxchan.writer_close(&ch.writer)
+	local_socket.shutdown(ch.sock, .Both)
+}
+
 // bridge_sandbox_channel_open creates the channel for one launch of instance_id
 // (token_hash = that launch's agent token hash) and returns the box's end, which
 // the caller passes to the container and then closes. Opening a channel for an
-// instance closes its previous one (a superseded launch keeps nothing).
+// instance retires its previous one (a superseded launch keeps nothing).
 bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_id: string) -> (box_end: local_socket.Socket, ok: bool) {
 	if instance_id == "" || token_hash == "" do return local_socket.INVALID_SOCKET, false
 	bridge_end, box, paired := local_socket.pair()
@@ -63,8 +89,7 @@ bridge_sandbox_channel_open :: proc(instance_id, token_hash, chain_id, project_i
 	sync.mutex_lock(&sandbox_channels_mutex)
 	if sandbox_channels == nil do sandbox_channels = make(map[string]^Sandbox_Channel, heap)
 	if old, exists := sandbox_channels[ch.instance_id]; exists {
-		old.closed = true
-		local_socket.shutdown(old.sock, .Both)
+		sandbox_channel_retire_locked(old)
 		// The map key is the old channel's string: drop it before inserting ours.
 		delete_key(&sandbox_channels, ch.instance_id)
 	}
@@ -79,8 +104,7 @@ bridge_sandbox_channel_close :: proc(instance_id: string) {
 	sync.mutex_lock(&sandbox_channels_mutex)
 	defer sync.mutex_unlock(&sandbox_channels_mutex)
 	if ch, exists := sandbox_channels[instance_id]; exists {
-		ch.closed = true
-		local_socket.shutdown(ch.sock, .Both)
+		sandbox_channel_retire_locked(ch)
 		delete_key(&sandbox_channels, instance_id)
 	}
 }
@@ -95,48 +119,74 @@ bridge_sandbox_channel_scope :: proc(instance_id, token_hash: string) -> (chain_
 	return strings.clone(ch.chain_id, context.temp_allocator), strings.clone(ch.project_id, context.temp_allocator), true
 }
 
-@(private = "file")
 Sandbox_Channel_Request :: struct {
 	ch:        ^Sandbox_Channel,
 	stream_id: u32,
-	line:      string, // owned
+	line:      string, // heap-owned
 }
 
 @(private = "file")
 bridge_sandbox_channel_reader :: proc(ch: ^Sandbox_Channel) {
+	heap := runtime.heap_allocator()
 	for {
-		stream_id, payload, ok := sandboxchan.read_frame(ch.sock, runtime.heap_allocator())
+		stream_id, payload, ok := sandboxchan.read_frame(ch.sock, heap, sandboxchan.MAX_REQUEST_BYTES)
 		if !ok do break
-		req := new(Sandbox_Channel_Request, runtime.heap_allocator())
+		if sync.atomic_add(&ch.in_flight, 1) >= SANDBOX_CHANNEL_MAX_IN_FLIGHT {
+			sync.atomic_sub(&ch.in_flight, 1)
+			id := bridge_local_extract_json_string(payload, "id", "")
+			busy := bridge_local_response_error(id, "busy", "too many concurrent sandbox requests")
+			bridge_local_free_extracted(id)
+			_ = sandboxchan.write_frame(&ch.writer, stream_id, busy)
+			delete(busy)
+			delete(payload, heap)
+			continue
+		}
+		req := new(Sandbox_Channel_Request, heap)
 		req^ = {ch = ch, stream_id = stream_id, line = payload}
 		sync.atomic_add(&ch.refs, 1)
-		// One thread per request: a long poll (events.next, run.wait) on one
-		// stream never blocks another, as with one connection per call today.
+		// One thread per request (bounded above): a long poll on one stream never
+		// blocks another, as with one connection per call today.
 		thread.run_with_poly_data(req, bridge_sandbox_channel_serve_one)
 	}
 	// Drop the registry entry if it is still this channel, then the reader's ref.
 	sync.mutex_lock(&sandbox_channels_mutex)
-	if cur, exists := sandbox_channels[ch.instance_id]; exists && cur == ch do delete_key(&sandbox_channels, ch.instance_id)
+	if cur, exists := sandbox_channels[ch.instance_id]; exists && cur == ch {
+		sandbox_channel_retire_locked(ch)
+		delete_key(&sandbox_channels, ch.instance_id)
+	}
 	sync.mutex_unlock(&sandbox_channels_mutex)
-	local_socket.close(ch.sock)
 	sandbox_channel_release(ch)
 }
 
 @(private = "file")
 bridge_sandbox_channel_serve_one :: proc(req: ^Sandbox_Channel_Request) {
 	heap := runtime.heap_allocator()
-	defer { delete(req.line, heap); sandbox_channel_release(req.ch); free(req, heap) }
+	defer {
+		delete(req.line, heap)
+		sync.atomic_sub(&req.ch.in_flight, 1)
+		sandbox_channel_release(req.ch)
+		free(req, heap)
+	}
 	conn := Caller_Conn{transport = .Channel, channel_instance = req.ch.instance_id, channel_token_hash = req.ch.token_hash}
 	defer caller_conn_destroy(&conn)
+	sandbox_channel_current_request = true
+	defer sandbox_channel_current_request = false
 	reply := bridge_local_endpoint_handle_jsonl_line(req.line, &conn)
-	_ = sandboxchan.write_frame(&req.ch.writer, req.stream_id, reply)
+	defer delete(reply)
+	_ = bridge_sandbox_channel_reply(req.ch, req.stream_id, reply)
+}
+
+// bridge_sandbox_channel_reply writes one reply; false once the channel is
+// retired (the reply is dropped rather than risk a reused fd).
+bridge_sandbox_channel_reply :: proc(ch: ^Sandbox_Channel, stream_id: u32, reply: string) -> bool {
+	return sandboxchan.write_frame(&ch.writer, stream_id, reply)
 }
 
 // ---- capability profile (deny by default) --------------------------------------
 
-// SANDBOX_CHANNEL_METHODS is everything a sandboxed agent may call (spec §5.3).
-// Anything not listed is refused with capability_refused, so a verb added to the
-// bridge later is refused here until it is deliberately allowed.
+// SANDBOX_CHANNEL_METHODS is everything a sandboxed agent may call (spec §5.3
+// table, kept in sync). Anything not listed is refused with capability_refused,
+// so a verb added to the bridge later is refused here until deliberately allowed.
 SANDBOX_CHANNEL_METHODS :: []string{
 	"agent.start_success", "agent.activity.report",
 	"agent.extension.event", "agent.extension.status",
@@ -155,6 +205,11 @@ SANDBOX_CHANNEL_METHODS :: []string{
 // only. Memories (which can be global), topics and Hub-wide scopes are refused.
 SANDBOX_RECALL_SCOPES :: []string{"task-chain", "task", "comment", "message"}
 
+// Params that name a host path or a host checkout. A box never chooses where the
+// bridge runs git (spec §5.4 C1): they are removed on every lease verb, and the
+// lease VCS enrichment is skipped for channel callers (agent_taskv2_vcs.odin).
+SANDBOX_LEASE_HOST_PATH_PARAMS :: []string{"cwd", "workdir", "placement_workdir", "vcs", "vcs_base", "repo", "repo_path", "project_path", "path"}
+
 sandbox_channel_method_allowed :: proc(method: string) -> bool {
 	for m in SANDBOX_CHANNEL_METHODS do if m == method do return true
 	return false
@@ -164,26 +219,44 @@ sandbox_channel_method_allowed :: proc(method: string) -> bool {
 // params to use (possibly rewritten) or a refusal.
 bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string) -> (out_params: string, refused: bool, message: string) {
 	if !sandbox_channel_method_allowed(method) do return "", true, "this method is not available to sandboxed agents"
+	ta := context.temp_allocator
+	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
+	object, is_object := value.(json.Object)
+	if err != .None || !is_object do return "", true, "params must be a JSON object"
 	switch method {
 	case "agent.review.post":
-		// A boxed agent never records a verdict for the user (spec §2/§5.3).
-		if strings.contains(params, `"on_behalf_of"`) do return "", true, "sandboxed agents cannot post a review on behalf of the user"
+		// A boxed agent never records a verdict for the user (spec §2/§5.3). The
+		// key is checked after JSON decoding, so escaped spellings are caught.
+		if "on_behalf_of" in object do return "", true, "sandboxed agents cannot post a review on behalf of the user"
 	case "agent.recall", "agent.search":
-		return sandbox_channel_scope_query(conn, params)
+		return sandbox_channel_scope_query(conn, object)
+	case "agent.lease.next", "agent.lease.claim", "agent.lease.heartbeat", "agent.lease.submit",
+	     "agent.lease.handoff", "agent.lease.block", "agent.lease.switch", "agent.lease.withdraw":
+		stripped := false
+		for key in SANDBOX_LEASE_HOST_PATH_PARAMS {
+			if key in object {
+				delete_key(&object, key)
+				stripped = true
+			}
+		}
+		if stripped {
+			out, merr := json.marshal(object, allocator = ta)
+			if merr != nil do return "", true, "cannot rewrite lease params"
+			return string(out), false, ""
+		}
 	}
 	return params, false, ""
 }
 
 // sandbox_channel_scope_query confines recall/search to the channel's own project
-// (or, without one, its own chain), whatever the agent asks for.
+// (or, without one, its own chain), whatever the agent asks for. With a project
+// the scope is the whole project (which includes the own chain), per spec §5.3.
 @(private = "file")
-sandbox_channel_scope_query :: proc(conn: ^Caller_Conn, params: string) -> (string, bool, string) {
+sandbox_channel_scope_query :: proc(conn: ^Caller_Conn, object: json.Object) -> (string, bool, string) {
+	object := object
 	chain_id, project_id, ok := bridge_sandbox_channel_scope(conn.channel_instance, conn.channel_token_hash)
 	if !ok || (chain_id == "" && project_id == "") do return "", true, "sandbox channel has no chain or project scope"
 	ta := context.temp_allocator
-	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
-	object, is_object := value.(json.Object)
-	if err != .None || !is_object do return "", true, "params must be a JSON object"
 	for key in ([]string{"project_ids", "chain_ids", "task_ids", "near_project_id", "near_chain_id", "near_task_id"}) {
 		if key in object do return "", true, "sandboxed agents cannot choose a search scope; it is their own chain and project"
 	}
@@ -208,3 +281,16 @@ sandbox_channel_scope_query :: proc(conn: ^Caller_Conn, params: string) -> (stri
 	if merr != nil do return "", true, "cannot rewrite search scope"
 	return string(out), false, ""
 }
+
+// ---- test seams -----------------------------------------------------------------
+
+sandbox_channel_test_set_current :: proc(on: bool) { sandbox_channel_current_request = on }
+
+sandbox_channel_test_lookup :: proc(instance_id: string) -> ^Sandbox_Channel {
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	return sandbox_channels[instance_id] or_else nil
+}
+
+sandbox_channel_test_hold :: proc(ch: ^Sandbox_Channel) { sync.atomic_add(&ch.refs, 1) }
+sandbox_channel_test_drop :: proc(ch: ^Sandbox_Channel) { sandbox_channel_release(ch) }

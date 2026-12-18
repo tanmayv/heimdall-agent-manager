@@ -254,6 +254,10 @@ bridge_taskv2_submit_repo :: proc(params, shared_path: string, allow_cwd := true
 // lease verb: next gets `vcs_base`, submit/handoff get `vcs`. Anything else, or
 // no repository, relays `params` unchanged (always an owned clone).
 bridge_taskv2_enrich_lease_params :: proc(method, params: string, rec: Bridge_Local_Agent_Token_Record) -> string {
+	// A sandboxed caller (its own channel) never makes the bridge run git: its
+	// checkout is the box clone, which the host must not open (spec §5.4 C1).
+	// Lease VCS bookkeeping for boxes arrives with the bundle ingest (M1.4).
+	if bridge_sandbox_request_is_channel() do return strings.clone(params)
 	// A coordinator assigning another instance cannot describe that instance's
 	// checkout using its own cwd or VCS base.
 	if method == "agent.lease.claim" && !bridge_taskv2_claim_is_local(params, rec.agent_instance_id) do return strings.clone(params)

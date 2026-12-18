@@ -7,39 +7,72 @@ import "core:testing"
 import local_socket "odin_test:lib/local_socket"
 import sandboxchan "odin_test:lib/sandboxchan"
 
-// Every agent.* verb the bridge routes is refused on a sandbox channel unless it
-// is in SANDBOX_CHANNEL_METHODS: enumerating the route table's source means a verb
-// added later is refused until someone deliberately allows it.
+// The allowlist is pinned: changing it is a deliberate, reviewed edit of this
+// golden list (and of spec §5.3). Every allowlisted name must be a real route.
+SANDBOX_CHANNEL_METHODS_GOLDEN :: []string{
+	"agent.start_success", "agent.activity.report", "agent.extension.event", "agent.extension.status",
+	"agent.lease.next", "agent.lease.claim", "agent.lease.heartbeat", "agent.lease.submit",
+	"agent.lease.handoff", "agent.lease.block", "agent.lease.switch", "agent.lease.withdraw",
+	"agent.task.show", "agent.task.fetch", "agent.task.comment", "agent.task.comments", "agent.task.readiness",
+	"agent.review.post", "agent.chat.send", "agent.chat.read", "agent.chat.prepare_reply",
+	"agent.events.next", "agent.events.ack", "agent.context.get",
+	"agent.vault.status", "agent.vault.seal", "agent.vault.open", "agent.vault.call",
+	"agent.recall", "agent.search",
+}
+
 @(test)
-test_sandbox_channel_refuses_every_unlisted_route :: proc(t: ^testing.T) {
-	source := #load("agent_api.odin", string)
-	seen := 0
+test_sandbox_channel_allowlist_is_pinned_and_real :: proc(t: ^testing.T) {
+	allow := SANDBOX_CHANNEL_METHODS
+	testing.expect_value(t, len(allow), len(SANDBOX_CHANNEL_METHODS_GOLDEN))
+	for m, i in SANDBOX_CHANNEL_METHODS_GOLDEN {
+		if i < len(allow) do testing.expectf(t, allow[i] == m, "allowlist entry %d changed: %s", i, allow[i])
+		testing.expectf(t, bridge_agent_method_allowed(m) || m == "agent.recall", "%s is a real agent route", m)
+	}
+	// Everything the bridge routes outside the allowlist is refused, including the
+	// stream/browser/secure-form families and the non-agent prefixes.
+	sources := []string{#load("agent_api.odin", string), #load("browser_agent.odin", string), #load("secure_form.odin", string), #load("stream.odin", string)}
 	refused := 0
-	rest := source
-	for {
-		i := strings.index(rest, `"agent.`)
-		if i < 0 do break
-		rest = rest[i + 1:]
-		j := strings.index_byte(rest, '"')
-		if j < 0 do break
-		method := rest[:j]
-		rest = rest[j:]
-		if strings.contains(method, " ") || strings.has_suffix(method, ".") do continue
-		seen += 1
-		conn := Caller_Conn{transport = .Channel, channel_instance = "inst_x", channel_token_hash = "h"}
-		_, was_refused, _ := bridge_sandbox_channel_admit(&conn, method, "{}")
-		if !sandbox_channel_method_allowed(method) {
-			testing.expectf(t, was_refused, "%s must be refused on a sandbox channel", method)
+	for source in sources {
+		rest := source
+		for {
+			i := strings.index(rest, `"agent.`)
+			if i < 0 do break
+			rest = rest[i + 1:]
+			j := strings.index_byte(rest, '"')
+			if j < 0 do break
+			method := rest[:j]
+			rest = rest[j:]
+			if strings.contains(method, " ") || strings.has_suffix(method, ".") || sandbox_channel_method_allowed(method) do continue
+			conn := Caller_Conn{transport = .Channel}
+			_, r, _ := bridge_sandbox_channel_admit(&conn, method, "{}")
+			testing.expectf(t, r, "%s must be refused on a sandbox channel", method)
 			refused += 1
 		}
 	}
-	testing.expectf(t, seen > 100, "enumerated the route table (%d verbs)", seen)
-	testing.expectf(t, refused > 80, "most verbs are refused (%d)", refused)
-	for m in ([]string{"agent.shell.start", "agent.browser.open", "agent.secure_form.run", "agent.agents.create", "agent.task_chain.create", "agent.artifact.create", "agent.memory.show", "agent.lease.transfer", "supervisor.gate", "desktop.browser", "wrapper.notifications.subscribe"}) {
+	testing.expectf(t, refused > 100, "refused verbs enumerated (%d)", refused)
+	for m in ([]string{"supervisor.gate", "desktop.browser", "wrapper.notifications.subscribe", "agent.shell.start"}) {
 		conn := Caller_Conn{transport = .Channel}
 		_, r, _ := bridge_sandbox_channel_admit(&conn, m, "{}")
 		testing.expectf(t, r, "%s refused", m)
 	}
+}
+
+// A box never chooses where the bridge runs git: host-path params are stripped
+// from every lease verb, and the lease VCS enrichment runs no git for a channel
+// caller (review finding: box-controlled repo => host code execution).
+@(test)
+test_sandbox_channel_lease_host_paths_stripped_and_no_host_git :: proc(t: ^testing.T) {
+	conn := Caller_Conn{transport = .Channel}
+	out, r, _ := bridge_sandbox_channel_admit(&conn, "agent.lease.submit", `{"summary":"s","cwd":"/var/box/clone","workdir":"/out","placement_workdir":"/x","vcs":{"head":"h"},"vcs_base":"b"}`)
+	testing.expect(t, !r, "submit itself is allowed")
+	for key in ([]string{"cwd", "workdir", "placement_workdir", `"vcs"`, "vcs_base"}) do testing.expectf(t, !strings.contains(out, key), "%s stripped: %s", key, out)
+	testing.expect(t, strings.contains(out, `"summary":"s"`), "other params kept")
+	rec := Bridge_Local_Agent_Token_Record{agent_instance_id = "inst_no_git"}
+	sandbox_channel_test_set_current(true)
+	enriched := bridge_taskv2_enrich_lease_params("agent.lease.submit", `{"summary":"s","cwd":"/tmp"}`, rec)
+	sandbox_channel_test_set_current(false)
+	defer delete(enriched)
+	testing.expect_value(t, enriched, `{"summary":"s","cwd":"/tmp"}`)
 }
 
 @(test)
@@ -47,6 +80,8 @@ test_sandbox_channel_review_on_behalf_of_user_refused :: proc(t: ^testing.T) {
 	conn := Caller_Conn{transport = .Channel}
 	_, r, _ := bridge_sandbox_channel_admit(&conn, "agent.review.post", `{"task_id":"t","verdict":"approve","on_behalf_of":"user"}`)
 	testing.expect(t, r, "on-behalf-of-user refused")
+	_, re, _ := bridge_sandbox_channel_admit(&conn, "agent.review.post", `{"task_id":"t","verdict":"approve","on_behalf_\u006ff":"user"}`)
+	testing.expect(t, re, "a JSON-escaped on_behalf_of key is refused too")
 	_, ok_r, _ := bridge_sandbox_channel_admit(&conn, "agent.review.post", `{"task_id":"t","verdict":"approve"}`)
 	testing.expect(t, !ok_r, "an own review is allowed")
 }
@@ -122,5 +157,28 @@ test_sandbox_channel_end_to_end_and_supersede :: proc(t: ^testing.T) {
 	testing.expect(t, !alive, "the superseded channel is closed")
 	local_socket.close(box)
 	bridge_sandbox_channel_close("inst_sbx_e2e")
+	local_socket.close(box2)
+}
+
+// A late reply for a retired channel is dropped, never written to the fd (which
+// the kernel may already have handed to another instance's channel).
+@(test)
+test_sandbox_channel_retired_channel_drops_late_replies :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hash := caller_test_record("inst_sbx_late", "hlat_sbx_late")
+	defer caller_test_forget("inst_sbx_late", hash)
+	box, ok := bridge_sandbox_channel_open("inst_sbx_late", hash, "c", "p")
+	if !testing.expect(t, ok, "open") do return
+	old := sandbox_channel_test_lookup("inst_sbx_late")
+	sandbox_channel_test_hold(old) // an in-flight request
+	box2, ok2 := bridge_sandbox_channel_open("inst_sbx_late", hash, "c", "p")
+	testing.expect(t, ok2, "re-open (supersede)")
+	testing.expect(t, !bridge_sandbox_channel_reply(old, 7, `{"v":1,"id":"late","ok":true}`), "the late reply is refused")
+	ready, _ := local_socket.poll_readable(box2, 50)
+	testing.expect(t, !ready, "nothing reaches the new channel")
+	sandbox_channel_test_drop(old)
+	local_socket.close(box)
+	bridge_sandbox_channel_close("inst_sbx_late")
 	local_socket.close(box2)
 }

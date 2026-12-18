@@ -21,9 +21,22 @@ import local_socket "odin_test:lib/local_socket"
 
 MAX_FRAME_BYTES :: 64 * 1024 * 1024 + 4 // matches the local endpoint's line cap
 
+// MAX_REQUEST_BYTES bounds what an untrusted box may send in one frame (the
+// bridge reads with it); replies use MAX_FRAME_BYTES.
+MAX_REQUEST_BYTES :: 1024 * 1024 + 4
+
 Writer :: struct {
-	sock:  local_socket.Socket,
-	mutex: sync.Mutex,
+	sock:   local_socket.Socket,
+	mutex:  sync.Mutex,
+	closed: bool, // under mutex: once set, write_frame refuses (the fd may be reused)
+}
+
+// writer_close marks the writer closed; later writes fail instead of reaching
+// whatever socket reuses the fd number.
+writer_close :: proc(w: ^Writer) {
+	sync.mutex_lock(&w.mutex)
+	w.closed = true
+	sync.mutex_unlock(&w.mutex)
 }
 
 put_u32 :: proc(b: []byte, v: u32) {
@@ -67,6 +80,7 @@ write_frame :: proc(w: ^Writer, stream_id: u32, payload: string) -> bool {
 	put_u32(header[4:8], stream_id)
 	sync.mutex_lock(&w.mutex)
 	defer sync.mutex_unlock(&w.mutex)
+	if w.closed do return false
 	if !send_all(w.sock, header[:]) do return false
 	if len(payload) > 0 && !send_all(w.sock, transmute([]byte)payload) do return false
 	return true
@@ -74,11 +88,11 @@ write_frame :: proc(w: ^Writer, stream_id: u32, payload: string) -> bool {
 
 // read_frame reads one frame; the payload is allocated with `allocator`.
 // ok=false on EOF, a short read or an oversized/undersized frame.
-read_frame :: proc(sock: local_socket.Socket, allocator := context.allocator) -> (stream_id: u32, payload: string, ok: bool) {
+read_frame :: proc(sock: local_socket.Socket, allocator := context.allocator, max_bytes: u32 = MAX_FRAME_BYTES) -> (stream_id: u32, payload: string, ok: bool) {
 	header: [8]byte
 	if !recv_all(sock, header[:]) do return 0, "", false
 	n := get_u32(header[0:4])
-	if n < 4 || n > MAX_FRAME_BYTES do return 0, "", false
+	if n < 4 || n > max_bytes do return 0, "", false
 	stream_id = get_u32(header[4:8])
 	body := make([]byte, int(n) - 4, allocator)
 	if len(body) > 0 && !recv_all(sock, body) {

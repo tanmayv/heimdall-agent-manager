@@ -70,13 +70,21 @@ sandbox_forwarder_make :: proc(channel: local_socket.Socket) -> ^Sandbox_Forward
 // listener fails. Each client is one request/reply exchange.
 sandbox_forward_serve :: proc(fwd: ^Sandbox_Forwarder, path: string) -> bool {
 	local_socket.remove_path(path)
+	// Create the socket 0600 from the start (no chmod window).
+	old_mask := posix.umask({.IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH})
 	listener, ok := local_socket.listen(path, 64)
+	posix.umask(old_mask)
 	if !ok do return false
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	posix.chmod(cpath, {.IRUSR, .IWUSR})
+	failures := 0
 	for {
 		client, accepted := local_socket.accept(listener)
-		if !accepted do continue
+		if !accepted {
+			// A dead listener must not spin: give up after repeated failures.
+			failures += 1
+			if failures >= 100 do return false
+			continue
+		}
+		failures = 0
 		data := new(Sandbox_Forward_Client)
 		data^ = {fwd = fwd, sock = client}
 		thread.run_with_poly_data(data, sandbox_forward_client)
