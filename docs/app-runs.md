@@ -16,7 +16,7 @@ Code: [service/apps](../src/hub/service/apps) (entries, reconciler, loop),
 - A process keeps **one session id**; each start is a new **generation**, stored before it is sent. The
   bridge answers a generation it already runs with that process, so a lost answer, a crashed bridge or a
   restarted Hub never makes a second one. After a bridge restart it answers `bridge_reconciling` until it
-  has found its surviving processes.
+  has found its surviving processes ([hosted-processes.md](hosted-processes.md)).
 - Each bridge has its own worker: a slow machine holds up only its own runs. A run on several machines is
   stepped by the worker of its own bridge, which asks each of its machines in turn.
 
