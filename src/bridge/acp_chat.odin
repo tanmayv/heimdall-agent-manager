@@ -600,8 +600,11 @@ acp_chat_queue_input :: proc(chat:^ACP_Chat,id,text:string,save_streamed_reply:b
 
 acp_chat_input_text :: proc(row:json.Object,kr:^vault.Vault_Keyring,save_streamed_reply: ^bool = nil) -> (string,bool) {
     raw_body:=acp_event_string(row,"body")
-    // F6: with a vault, a body that is not sealed never becomes agent input.
-    if strings.trim_space(raw_body)!="" && !bridge_sealed_whole(raw_body) && bridge_vault_configured() do raw_body=SEALED_REFUSED_MARKER
+    // F6: with a vault, a body that is not sealed never becomes agent input as-is:
+    // Hub-authored types (action, system) are fenced as unverified Hub text, the rest withheld.
+    if strings.trim_space(raw_body)!="" && !bridge_sealed_whole(raw_body) && bridge_vault_configured() {
+        raw_body=bridge_sealed_open(raw_body,bridge_chat_body_policy(acp_event_string(row,"message_type")),allocator=context.temp_allocator)
+    }
     body,opened:=bridge_vault_decrypt_field(raw_body,kr,context.temp_allocator)
     if !opened do return "",false
     defer crypto.zero_explicit(raw_data(body),len(body))
