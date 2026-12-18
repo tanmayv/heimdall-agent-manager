@@ -299,6 +299,9 @@ main :: proc() {
 		local_config := bridge_local_endpoint_config_default(bridge_config.local_endpoint_run_dir, bridge_config.local_endpoint_port)
 		fmt.println("bridge local endpoint", endpoint, "fallback", bridge_local_endpoint_env_value(local_config, false), "socket_mode", "0600")
 	}
+	// Boxes from a previous bridge run lost their channel with it: finish and
+	// remove them (sandbox_launcher.odin), off the start path.
+	bridge_sandbox_reap_orphans_async()
 	// Wake state must exist before the hub worker can run a launch, which
 	// records itself via bridge_task_wake_note_launched.
 	bridge_agent_wake_init()

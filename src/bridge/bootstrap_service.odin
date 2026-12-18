@@ -895,7 +895,8 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 					return nil, Bridge_Bootstrap_Result{ok = false, stage = "assemble", detail = "memory blob missing from cache"}
 				}
 				delivered: [dynamic]string
-				content, found = bridge_bootstrap_memory_content(f_obj, content, &delivered, &recall, &allowed_memory if recall.available else nil)
+				sandboxed := bridge_sandbox_launch_active(d.instance_id)
+				content, found = bridge_bootstrap_memory_content(f_obj, content, &delivered, &recall, &allowed_memory if recall.available else nil, sandboxed)
 				if !found {
 					delete(kind)
 					delete(rel_path)
@@ -908,9 +909,13 @@ bridge_bootstrap_build_file_set :: proc(manifest_json: string, d: Bridge_Bootstr
 				query := strings.join({prose.title, prose.goal, d.chain_title if prompt_recall_plain(d.chain_title) else ""}, " ", context.temp_allocator)
 				original_size := len(content)
 				generation: i64
-				content = bridge_bootstrap_topics(content, owner, query, {
-					project_id=d.project_id, template_id=template, conversation_id=d.conversation_id, chain_id=d.chain_id,
-				}, &bridge_task_chain_search_state, &generation, d.instance_id)
+				// A sandboxed agent gets no topic index or user profile: both span
+				// global, cross-project knowledge (spec §5.4, C8).
+				if !sandboxed {
+					content = bridge_bootstrap_topics(content, owner, query, {
+						project_id=d.project_id, template_id=template, conversation_id=d.conversation_id, chain_id=d.chain_id,
+					}, &bridge_task_chain_search_state, &generation, d.instance_id)
+				}
 				append(&files, Bridge_Bootstrap_File{file_id = strings.clone(rel_path), relative_path = rel_path, kind = "MEMORY_MD", content = content, mode = 0o644, delivered_memories = delivered, topic_bytes = len(content)-original_size, topic_generation = generation})
 			}
 			delete(kind)
@@ -1359,7 +1364,7 @@ bridge_bootstrap_fetch_manifest_and_materialize :: proc(hub_url, bridge_token, i
 					delete(h)
 					return false
 				}
-				content, found = bridge_bootstrap_memory_content(f_obj, got)
+				content, found = bridge_bootstrap_memory_content(f_obj, got, sandboxed = bridge_sandbox_launch_active(instance_id))
 				if !found {
 					delete(kind)
 					delete(rel_path)

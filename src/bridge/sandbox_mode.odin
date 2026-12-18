@@ -1,21 +1,42 @@
 package main
 
 import "core:strings"
+import "core:sync"
 
 // Sandboxed agents (docs/specs/sandboxed-agents.md). The hub resolves each
-// instance's execution mode and sends it in the launch payload. M1.1 only admits
-// or refuses: the Podman launcher arrives in M1.2, and until a launcher is
-// registered (and the bridge advertises contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
-// every sandbox launch fails closed.
+// instance's execution mode and sends it in the launch payload. A sandbox launch
+// fails closed unless the Podman launcher (sandbox_launcher.odin) has verified
+// its runtime and image and the bridge advertises
+// contracts.BRIDGE_FEATURE_SANDBOX_PODMAN.
 SANDBOX_EXECUTION_MODE :: "sandbox"
 
-// bridge_sandbox_launcher_available is set by the sandbox launcher once it has
-// verified its runtime (M1.2). Nothing sets it yet.
+// bridge_sandbox_launcher_available is set by launcher detection once it has
+// verified rootless Podman and the pinned image.
 bridge_sandbox_launcher_available := false
 
-bridge_sandbox_launch_admitted :: proc(command_json: string) -> bool {
+// bridge_launch_is_sandbox is the one reading of a launch payload's execution
+// mode (trimmed), shared by admission and the launch path so they never disagree.
+bridge_launch_is_sandbox :: proc(command_json: string) -> bool {
 	mode := extract_json_string(command_json, "execution_mode", "")
 	defer delete(mode)
-	if strings.trim_space(mode) != SANDBOX_EXECUTION_MODE do return true
-	return bridge_sandbox_launcher_available
+	return strings.trim_space(mode) == SANDBOX_EXECUTION_MODE
+}
+
+bridge_sandbox_launch_admitted :: proc(command_json: string) -> bool {
+	if !bridge_launch_is_sandbox(command_json) do return true
+	return sync.atomic_load(&bridge_sandbox_launcher_available)
+}
+
+// What agent.sandbox.attach did with a bridge.sock connection.
+Sandbox_Attach_Outcome :: enum {
+	Not_Attach, // another method: serve the line normally
+	Attached,   // the channel owns the socket now
+	Refused,    // an attach that failed: close the connection, never serve it
+}
+
+// What the spawn path does with an instance's provider argv.
+Sandbox_Spawn_Outcome :: enum {
+	Host,    // no sandbox launch registered: run as usual
+	Wrapped, // run through the sandbox wrapper
+	Refused, // a sandbox launch that cannot be wrapped: fail closed, never run on the host
 }

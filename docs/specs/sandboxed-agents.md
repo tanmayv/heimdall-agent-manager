@@ -46,7 +46,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 | REQ-SBX-4 | Filesystem isolation: the box gets its own git clone, objects are borrowed through a read-only alternates mount, work leaves the box only as a bundle file that the host copies, checks strictly and ingests into its own repo (no host git process opens the box clone), the run dir is mounted read-only, and `$HOME` is a tmpfs (§5.4). | M1 |
 | REQ-SBX-5 | Network isolation: `--network none`; the only way out is per-instance unix sockets to the host proxy; there is no resolver in the box; plus the CONNECT rules in §5.5. | M1 |
 | REQ-SBX-6 | Model credentials: the box holds **no real credential**. Model requests go to an injecting plain-HTTP endpoint on the proxy (§5.6). Spike S1 decides whether the subscription OAuth token can be injected; otherwise M1 supports API keys only. **There is no environment-variable token fallback.** | M1 |
-| REQ-SBX-7 | Lifecycle: the container runs with `--rm`, and sleep and wake follow the existing stop/relaunch path. Logs and egress records are persisted before removal, and checkpoints go to a separate ref (§5.7). | M1 |
+| REQ-SBX-7 | Lifecycle: the container is removed once its exit state and logs are recorded, and sleep and wake follow the existing stop/relaunch path. Logs and egress records are persisted before removal, and checkpoints go to a separate ref (§5.7). | M1 |
 | REQ-SBX-8 | Hardening and limits (§5.8). | M1 |
 | REQ-SBX-9 | Image: pinned by digest and versioned with the bridge release (§5.9). | M1 (Dockerfile), M2 (Nix) |
 | REQ-SBX-10 | Audit: a hub `sandbox_events` table with plaintext metadata and sealed details (§5.10). | M1 |
@@ -68,7 +68,7 @@ flowchart TB
     SK["per-instance socket<br/>capability profile"]
     PX["egress proxy<br/>+ model endpoint (injects creds)"]
     HR[("host repo<br/>(merge happens here)")]
-    subgraph Box["container (--rm, rootless, own netns)"]
+    subgraph Box["container (rootless, own netns)"]
       AG["provider CLI (claude)<br/>YOLO inside"]
       BC[("box clone<br/>(alternates → host objects, RO)")]
     end
@@ -92,12 +92,51 @@ flowchart TB
 - If the selected bridge doesn't advertise the `sandbox.podman` capability, the hub refuses placement with a blocker (`agent_not_running`, cause `sandbox_unavailable`), shown as a fix card (`fix_card.odin`). It never falls back to `host`.
 
 ### 5.2 Launch
-- The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run --rm -it …` (see §5.8 for flags). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
+**As implemented in M1.2:**
+- **Spawn:** `ham-pty-host` still owns the PTY, but for a sandbox launch it spawns the host wrapper `ham-ctl sandbox launch` (the launch root, so process-tree identity holds). If a registered sandbox launch cannot be wrapped (for example, the provider argv names a host path outside the run dir), the spawn is refused. It never falls back to the host.
+- **Launch registry:**
+  - `start_agent` registers the launch; a host-mode launch of the same instance drops any earlier registration.
+  - Agent stop drops the registration and closes the channel.
+  - Attach is **one-shot**: the first attach holding the launch's own key claims it.
+- **Attach:**
+  1. The wrapper calls `agent.sandbox.attach` on `bridge.sock`.
+  2. The bridge checks the caller's process tree and the launch key, and adopts the connection as the instance's channel.
+  3. Only then does the bridge reply `ok`.
+
+  Any failed attach closes the connection; it is never served as an ordinary `bridge.sock` client.
+- **Run:**
+  - The wrapper makes the connection fd 3 and runs `podman run -it --init --replace … --preserve-fds 1 -- <image> …` on the same terminal (`bridge_sandbox_podman_run_args`).
+  - There is no `--rm`. Once the box exits, the wrapper (or, on agent stop, the bridge's `ham-ctl sandbox reap`) records the container's exit code and OOM flag (`podman inspect`), saves its output (`podman logs`) to `sandbox-logs/<instance>-<started_ms>.log`, removes the container, and appends a record to `sandbox-logs/<instance>.jsonl`.
+  - Podman does not report pids-limit hits; they show only as failed forks in the saved output.
+  - Logs are pruned after 14 days, and the oldest files are pruned once the directory exceeds 200 MB.
+- **Stop and wall clock:**
+  - The wrapper handles the wall clock: `podman stop --time 10` on the **container**, then it finishes the box.
+  - **Agent stop** (user stop, idle, lease block, relaunch) runs `ham-ctl sandbox reap` from the bridge **before** the PTY close, because `ham-pty-host` kills the wrapper 750 ms after SIGTERM. The reap stops the container and finishes it.
+  - Finishing means inspect, then logs, then the record, then `rm`. It runs under a per-container `flock` and only while the container exists, so the wrapper and the reaper record each box exactly once.
+  - A stop signal reaching the wrapper itself also runs `podman stop`. A podman client still running 20 s after a stop is killed.
+  - Stop knows an instance was sandboxed from the in-memory registry **or** a marker `sandbox-launches/<instance>` written at launch. It never depends on detection, and host-mode stops do nothing.
+- **Bridge restart:** a running box's channel dies with the old bridge process, and attach is one-shot, so the box can never reach the bridge again. At start the bridge reaps every box labelled `org.heimdall.sandbox.bridge=<this bridge>` (recorded and removed) and clears its markers. Uncommitted `/work` is lost until M1.4 adds checkpoints, and the hub relaunches the instance through the normal wake path. The label keeps two bridges that share one Podman user from reaping each other's boxes.
+- **Run dir and shim:** mounted with `:ro,Z`. Without the relabel, SELinux denies `container_t` reads.
+- **Mounts:** only the run dir and shim. `/out`, `/host-objects` and the per-instance `/work` volume arrive with M1.4 (box clone and bundle ingest), which is a recorded decision. Until then `/work` is a 1 GB tmpfs. The tmpfs mounts (256 MB HOME, 256 MB `/tmp`, 1 MB channel dir, 1 GB `/work`) are charged to the 4 GB memory limit.
+- **Start script:** in the box, the fixed start script starts `ham-ctl sandbox forward` and **exits (70) if the channel never comes up**. It writes the provider's non-secret seed and execs the provider CLI by name **without fd 3** (`3<&-`), so only the forwarder holds the channel.
+  - The seed is provider descriptor data (`sandbox_seed`: a validated HOME-relative path plus content); Claude Code's is `.claude.json`.
+- **Host paths in the provider argv:** arguments under the host run dir are mapped to `/agent/run`. Any other absolute or `~/` path refuses the launch.
+- **MEMORY.md (C8):** for a sandbox launch the run dir's `MEMORY.md` keeps only agent, project and role memories. Global and bridge-scoped memories (hosts, deploy details, this machine), the knowledge-topic index and the user profile stay on the host. A legacy whole-file `MEMORY.md` becomes the empty file.
+- **Image:**
+  - The launcher runs only the release-stamped digest (`HAM_SANDBOX_IMAGE`). The `HEIMDALL_SANDBOX_IMAGE` override applies only to development builds without a stamp (`contracts.sandbox_image_ref_select`).
+  - Wiring the sandbox-image digest into the release workflow and the signed release manifest is M1.8 (it needs a real release).
+- **Detection:** on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). It runs off the hello path, retries every 5 minutes until it succeeds, and a success re-advertises the bridge's features.
+- **Smoke test:** `scripts/sandbox/smoke-onboarding.py` runs the launcher's exact argv (`scripts/sandbox/launcher-args.json`, which a bridge test keeps equal to the code) **plus one placeholder credential env**, on a Linux Podman host. It fails on any onboarding, trust, login or connectivity prompt and checks the channel and identity inside the box.
+  - The placeholder is needed because, until M1.5's model endpoint supplies auth, a real M1.2 launch stops at the provider's login prompt; **a sandboxed agent is not usable before M1.5**.
+  - M1.5 reruns the smoke test without the injected env.
+- **Platforms:** macOS is out of M1, because the remote Podman client cannot pass fds into the VM.
+
+- The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run -it …` (see §5.8 for flags; M1.2 drops `--rm` so the exit state and logs are recorded before removal). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
 - **Mounts** (everything else is absent):
 
 | Host path | Box path | Mode |
 |---|---|---|
-| per-instance run dir (bootstrap) | the same path | **ro** |
+| per-instance run dir (bootstrap) | `/agent/run` | **ro** |
 | per-instance socket dir (`0700`): `agent.sock`, `egress.sock`, `model.sock` | `/run/heimdall/` | rw (sockets only) |
 | box clone volume (per instance) | `/work` | rw (host never opens it as a repo) |
 | host repo `objects/` | `/host-objects` | **ro** (alternates) |
@@ -200,7 +239,7 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - Codex and Gemini need their own injection answer (M2).
 
 ### 5.7 Lifecycle, checkpoints and logs (G7, G8, C2)
-- **Spawn** happens when the hub sends `start_agent` for a sandbox instance. **Stop** happens on the existing agent stop: a lease block, idle, or a user stop. The `--rm` container is removed. **Wake** is the existing taskv2 relaunch (`wake.odin` `effect_wake_lease` "launch"), which starts a fresh container with a fresh box clone. Context comes from TASK.md and chat.
+- **Spawn** happens when the hub sends `start_agent` for a sandbox instance. **Stop** happens on the existing agent stop: a lease block, idle, or a user stop. The bridge reaps the box before the PTY close: it is stopped, its exit code, OOM flag and output are recorded, and it is removed (§5.2, as implemented in M1.2). **Wake** is the existing taskv2 relaunch (`wake.odin` `effect_wake_lease` "launch"), which starts a fresh container with a fresh box clone. Context comes from TASK.md and chat.
 - **Checkpoint (C2):** inside the container, WIP is committed to `refs/checkpoints/<instance>` (**never the task branch**), then exported as a bundle and ingested by the host (§5.4, §5.4.1). If a container died without a checkpoint, the bridge can run a **throwaway recovery container** on the same box volume to make the bundle. The host still never opens the volume as a repository.
   - **When:** before a graceful stop, and periodically. Proposal: on each lease heartbeat **or every 10 minutes**, whichever comes first (**open: user to confirm**).
   - **A kill loses:** uncommitted changes since the last checkpoint.

@@ -939,6 +939,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// REQ-ACP-1: re-probe piped-spawn support off-thread when the daemon changed or
 		// a retry is due; bridge_acp_features_drain (above) re-advertises a change.
 		bridge_acp_runtime_probe_tick(now)
+		bridge_sandbox_detect() // REQ-SBX-2: retries a failed detection off-thread
 		bridge_memory_archive_tick(now)
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
@@ -3106,6 +3107,16 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	if invalidated > 0 do fmt.println("bridge launch: invalidated prior local tokens for instance", instance_id, "count", invalidated)
 	agent_issue := bridge_agent_token_issue(instance_id, instance_token, .Agent, run_count)
 	provider, model := bridge_runtime_provider_model(command_json)
+	// REQ-SBX-2: a sandbox launch registers its launch (the spawn wraps the argv and
+	// the wrapper's attach adopts the channel); PTY only, fail closed otherwise.
+	// A host-mode launch drops any earlier sandbox launch of the instance, so a
+	// stale registration can never wrap or attach this one.
+	if bridge_launch_is_sandbox(command_json) {
+		if !contracts.runtime_transport_capabilities(requested_transport).sandbox_launch do return false, "sandbox_unavailable: this runtime transport cannot be sandboxed", bridge_error(.agent_launch_failed, .unsupported)
+		if !bridge_sandbox_prepare_launch(instance_id, command_json, agent_issue.plaintext_token, run_dir, provider) do return false, "sandbox_unavailable: cannot prepare the sandbox launch", bridge_error(.agent_launch_failed, .unsupported)
+	} else {
+		bridge_sandbox_forget_launch(instance_id)
+	}
 	// Conditional, per-hash bootstrap (BRG-1..BRG-4): build the per-instance
 	// descriptor from the enriched launch payload, run one conditional manifest GET
 	// + per-hash blob fetches (only what is missing from disk), then ASSEMBLE +
@@ -3317,10 +3328,11 @@ Bridge_Stop_Ops :: struct {
 	roster: proc(socket: string) -> Pty_Host_Reply,
 	close: proc(socket, id: string) -> bool,
 	force: Bridge_Force_Reset_Ops,
+	sandbox_stop: proc(instance_id: string), // reaps a sandboxed instance's box before close
 }
 
 bridge_stop_ops_default :: proc() -> Bridge_Stop_Ops {
-	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS}
+	return {roster = bridge_pty_liveness_roster_at, close = bridge_pty_host_close, force = BRIDGE_FORCE_RESET_OPS, sandbox_stop = bridge_sandbox_on_stop}
 }
 
 bridge_runtime_stop_agent_process :: proc(instance_id: string, force: bool, bot_idle := false) -> bool {
@@ -3335,6 +3347,9 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	bridge_runtime_mark_stop_intent(instance_id)
 	bridge_runtime_set_status(instance_id, "stopping", "idle")
 	bridge_runtime_stop(instance_id)
+	// A sandboxed instance's box is stopped, recorded and removed first, while its
+	// wrapper still runs (pty-host's close kills the wrapper 750 ms after SIGTERM).
+	if ops.sandbox_stop != nil do ops.sandbox_stop(instance_id)
 	// Force always recovers the instance: kill whatever can be found, then
 	// clear every local marker and end stopped (see agent_force_reset.odin).
 	if force {
@@ -5168,6 +5183,10 @@ bridge_runtime_features :: proc() -> []string {
 	features := make([dynamic]string, allocator = context.temp_allocator)
 	append(&features, ..BRIDGE_RUNTIME_FEATURES[:])
 	if sync.atomic_load(&bridge_acp_runtime_supported) do append(&features, contracts.BRIDGE_FEATURE_ACP_RUNTIME)
+	// REQ-SBX-2: advertised only when the Podman launcher verified its runtime and
+	// image. Detection runs off this (hello) path; a later success re-advertises.
+	bridge_sandbox_detect()
+	if sync.atomic_load(&bridge_sandbox_launcher_available) do append(&features, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
 	return features[:]
 }
 
