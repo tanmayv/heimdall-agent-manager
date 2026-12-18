@@ -494,7 +494,23 @@ test_app_session_spec_and_reconcile :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(raw), `"cmd":""`) && !strings.contains(string(raw), "env\":"), string(raw))
 	m: Bridge_Shell_Session_Map
 	defer map_destroy(&m)
+	// The shell reconcile leaves apps to the hosted-process core, which adopts it from the spec (a
+	// session started before the ledger existed: no record, a roster row without meta).
 	bridge_shell_session_reconcile(&m, {{instance_id = "sh_x", pid = 77, alive = true}}, dir)
+	testing.expect(t, !bridge_shell_session_exists(&m, "sh_x"))
+	sync.mutex_lock(&bridge_test_config_mutex)
+	fake: Hosted_Fake_Daemon
+	hosted_fake_daemon_init(&fake)
+	hosted_fake_daemon_hold(&fake, "sh_x", 77, true)
+	previous := hosted_fake_install(&fake)
+	adopted := bridge_hosted_reconcile_apps(&m, dir)
+	hosted_fake_restore(previous)
+	hosted_fake_daemon_destroy(&fake)
+	hosted_gate_reset()
+	sync.mutex_unlock(&bridge_test_config_mutex)
+	testing.expect(t, adopted)
+	record, recorded := hosted_ledger_get(dir, APP_HOSTED_KIND, "sh_x")
+	testing.expect(t, recorded && record.generation == 2 && record.identity.pid == 77 && record.state == .Running, fmt.tprint(record))
 	s, ok := bridge_shell_session_snapshot(&m, "sh_x")
 	defer bridge_shell_session_snapshot_destroy(&m, s)
 	testing.expect(t, ok && s.kind == .App && s.app == ref && s.pid == 77 && s.server_port == 4321 && s.run_seq == 2 && s.status == .Running)
@@ -1153,8 +1169,204 @@ test_app_start_closes_a_stale_pty_host_entry :: proc(t: ^testing.T) {
 	sync.mutex_unlock(&d.mu)
 }
 
+// ── Apps on the hosted-process core: the conformance kit ────────────────────
+
+// The app adapter's harness (hosted_process_conformance_test.odin). Every step is the production path:
+// a start is the gate plus app_start_run, a reconcile is bridge_hosted_reconcile_apps, and a bridge
+// restart forgets the session map and closes the gate while the data directory and the daemon stay.
+@(private = "file")
+App_Conformance :: struct {
+	f:      ^Fixture,
+	fake:   ^Hosted_Fake_Daemon, // nil: a real ham-pty-host
+	socket: string,
+	bin:    string,
+	home:   string,
+	daemon: os.Process,
+	pids:   [dynamic]int,
+}
+
+@(private = "file")
+app_conformance_harness :: proc(c: ^App_Conformance) -> Hosted_Conformance {
+	return {
+		data = c,
+		start = proc(h: ^Hosted_Conformance, key: string, generation: int) -> (i32, string) {
+			c := (^App_Conformance)(h.data)
+			if code := hosted_gate(kick = nil); code != "" do return 0, code // as bridge_hub_handle_app_start
+			s := start(c.f, fmt.tprintf("run_%s", key), session = key, seq = generation)
+			pid, _, code, _ := app_start_run(&c.f.gate, &s)
+			if pid > 0 do append(&c.pids, pid)
+			return i32(pid), code
+		},
+		restart_bridge = proc(h: ^Hosted_Conformance) {
+			bridge_shell_test_reset()
+			hosted_gate_reset()
+		},
+		reconcile = proc(h: ^Hosted_Conformance) -> bool {
+			return bridge_hosted_reconcile_apps(&bridge_shell_session_map, (^App_Conformance)(h.data).f.data)
+		},
+		kill = proc(h: ^Hosted_Conformance, key: string) {
+			c := (^App_Conformance)(h.data)
+			if c.fake != nil {
+				_ = hosted_fake_daemon_kill(c.fake, key)
+				return
+			}
+			for _ in 0 ..< 500 { // SIGKILL, then wait until the daemon reaped it
+				reply, ok := bridge_pty_host_list(c.socket)
+				if !ok do return
+				alive := false
+				for a in reply.agents {
+					if a.instance_id != key || !a.alive do continue
+					alive = true
+					_ = bridge_os_kill(int(a.pid))
+				}
+				pty_host_reply_delete(reply)
+				if !alive do return
+				time.sleep(10 * time.Millisecond)
+			}
+		},
+		restart_daemon = proc(h: ^Hosted_Conformance) {
+			c := (^App_Conformance)(h.data)
+			if c.fake != nil {
+				hosted_fake_daemon_replace(c.fake)
+				return
+			}
+			_ = os.process_kill(c.daemon)
+			_, _ = os.process_wait(c.daemon)
+			app_conformance_daemon_start(c)
+		},
+		live_pid = proc(h: ^Hosted_Conformance, key: string) -> (i32, bool) {
+			sc, known := bridge_shell_session_scalars(&bridge_shell_session_map, key)
+			if !known || bridge_shell_session_status_is_terminal(sc.status) do return 0, false
+			return i32(sc.pid), true
+		},
+		exits = proc(h: ^Hosted_Conformance, key: string) -> int { return hosted_test_exits(key) },
+		keys = {"sh_hc1", "sh_hc3", "sh_hc4", "sh_hc5", "sh_hc6", "sh_hc7"},
+	}
+}
+
+@(private = "file")
+app_conformance_daemon_start :: proc(c: ^App_Conformance) {
+	started, err := os.process_start({command = {c.bin, "daemon", "--socket", c.socket}, env = {fmt.tprintf("HOME=%s", c.home), "PATH=/usr/bin:/bin"}})
+	if err != nil do return
+	c.daemon = started
+	for _ in 0 ..< 500 {
+		if bridge_pty_host_ping(c.socket) do return
+		time.sleep(10 * time.Millisecond)
+	}
+}
+
+// Its own environment: a start claims "volumes of <env>" process-wide, and other tests claim env_s.
+@(private = "file")
+app_conformance_setup :: proc(t: ^testing.T, name: string) -> (f: Fixture) {
+	exit_sweep_queue_init() // the exits the kit counts go to a heap-backed queue
+	f = setup(t, name, `"web":{"run":"exec sleep 300","role":"web"}`)
+	f.target.env_id = "env_hosted"
+	op := App_Grant_Op{grant = {1, "brg_a", "app_s", "env_hosted", "prj_s", f.project, ".ninjy/apps/demo.json", "branch", "main"}}
+	testing.expect_value(t, app_grant_apply(f.data, &op), App_Grant_Error.None)
+	prepare(t, &f)
+	return
+}
+
+@(private = "file")
+app_conformance_cleanup :: proc(h: ^Hosted_Conformance, c: ^App_Conformance) {
+	for key in h.keys do hosted_test_exits_drop(key)
+	for pid in c.pids do bridge_shell_test_kill_pid(pid)
+	delete(c.pids)
+	bridge_shell_test_reset()
+	hosted_gate_reset()
+}
+
+@(test)
+test_app_hosted_conformance :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	bridge_shell_test_reset()
+	hosted_gate_reset()
+	f := app_conformance_setup(t, "hosted")
+	defer vcs_test_rm(f.dir)
+	prev := bridge_config
+	bridge_config.daemon_id, bridge_config.data_dir = "brg_a", f.data
+	defer bridge_config = prev
+	saved_events := pty_host_events_started
+	pty_host_events_started = true // no event worker: exits are the core's to find
+	defer pty_host_events_started = saved_events
+	fake: Hosted_Fake_Daemon
+	hosted_fake_daemon_init(&fake)
+	defer hosted_fake_daemon_destroy(&fake)
+	previous := hosted_fake_install(&fake)
+	defer hosted_fake_restore(previous)
+
+	c := App_Conformance{f = &f, fake = &fake}
+	h := app_conformance_harness(&c)
+	defer app_conformance_cleanup(&h, &c)
+	hosted_conformance_run(t, &h)
+
+	// What the app adds to the kit: the Hub hears each run's exit under that run's number, an adopted
+	// session keeps everything its spec held, and the ledger follows the processes.
+	frame, found := hosted_test_exit_frame("sh_hc3")
+	testing.expect(t, found && strings.contains(frame, `"run_seq":0`) && strings.contains(frame, `"exit_code":137`), frame)
+	frame, found = hosted_test_exit_frame("sh_hc5")
+	testing.expect(t, found && !strings.contains(frame, `"exit_code"`), frame) // lost with the old daemon: no code invented
+	records := hosted_ledger_load(f.data, APP_HOSTED_KIND)
+	testing.expectf(t, len(records) == 1 && records[0].key == "sh_hc6", "only the live run has a record: %v", records)
+	if len(records) == 1 {
+		testing.expect(t, records[0].daemon_id == fake.id && records[0].state == .Running, fmt.tprint(records[0]))
+	}
+	// After a restart the adopted session is the one the Hub started.
+	bridge_shell_test_reset()
+	testing.expect(t, bridge_hosted_reconcile_apps(&bridge_shell_session_map, f.data))
+	live, ok := bridge_shell_session_snapshot(&bridge_shell_session_map, "sh_hc6")
+	testing.expect(t, ok && live.kind == .App && live.app.run_id == "run_sh_hc6" && live.app.process == "web" && live.app.commit == f.head && live.owner_user_id == "usr_s" && live.status == .Running, fmt.tprint(live))
+	if ok do bridge_shell_session_snapshot_destroy(&bridge_shell_session_map, live)
+	// A start the core refused leaves no record and runs nothing.
+	sync.mutex_lock(&fake.mu)
+	fake.reachable = false
+	sync.mutex_unlock(&fake.mu)
+	s := start(&f, "run_sh_hc8", session = "sh_hc8")
+	_, _, code, _ := app_start_run(&f.gate, &s)
+	testing.expect_value(t, code, "pty_host_unreachable")
+	_, recorded := hosted_ledger_get(f.data, APP_HOSTED_KIND, "sh_hc8")
+	testing.expect(t, !recorded)
+}
+
 // A real ham-pty-host. Opt in with -define and a daemon binary in HEIMDALL_HAM_PTY_HOST_BIN.
 when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
+	@(test)
+	test_app_hosted_conformance_live :: proc(t: ^testing.T) {
+		sync.mutex_lock(&bridge_test_config_mutex)
+		defer sync.mutex_unlock(&bridge_test_config_mutex)
+		bin := os.get_env("HEIMDALL_HAM_PTY_HOST_BIN", context.temp_allocator)
+		if !testing.expect(t, os.exists(bin), "set HEIMDALL_HAM_PTY_HOST_BIN") do return
+		bridge_shell_test_reset()
+		hosted_gate_reset()
+		f := app_conformance_setup(t, "hosted-live")
+		defer vcs_test_rm(f.dir)
+		run_dir := fmt.tprintf("/tmp/ham-hosted-live-%d", os.get_pid())
+		_ = os.make_directory(run_dir, {.Read_User, .Write_User, .Execute_User})
+		defer _ = os.remove_all(run_dir)
+		prev := bridge_config
+		bridge_config.local_endpoint_run_dir, bridge_config.daemon_id, bridge_config.data_dir = run_dir, "brg_a", f.data
+		defer bridge_config = prev
+		saved_events := pty_host_events_started
+		pty_host_events_started = true
+		defer pty_host_events_started = saved_events
+		socket := pty_host_socket_path()
+		defer delete(socket)
+		swap := pty_host_test_install_socket(socket)
+		defer pty_host_test_restore_socket(swap)
+		c := App_Conformance{f = &f, socket = socket, bin = bin, home = run_dir}
+		app_conformance_daemon_start(&c)
+		defer { _ = os.process_kill(c.daemon); _, _ = os.process_wait(c.daemon) }
+		identity, known := pty_host_query_identity(socket)
+		if !testing.expect(t, known && identity.daemon_id != "", "the daemon must report its identity (REQ-HP-6)") do return
+		pty_host_identity_delete(identity)
+		h := app_conformance_harness(&c)
+		defer app_conformance_cleanup(&h, &c)
+		hosted_conformance_run(t, &h)
+		for key in h.keys do _ = bridge_pty_host_close(socket, key)
+	}
+
+	// A real ham-pty-host. Opt in with -define and a daemon binary in HEIMDALL_HAM_PTY_HOST_BIN.
 	@(test)
 	test_app_session_live :: proc(t: ^testing.T) {
 		sync.mutex_lock(&bridge_test_config_mutex)
@@ -1176,6 +1388,7 @@ when #config(HEIMDALL_PTY_LIVENESS_LIVE_TEST, false) {
 		bridge_config.local_endpoint_run_dir, bridge_config.daemon_id, bridge_config.data_dir = run_dir, "brg_a", f.data
 		defer bridge_config = prev
 		socket := pty_host_socket_path()
+		defer delete(socket)
 		swap := pty_host_test_install_socket(socket)
 		defer pty_host_test_restore_socket(swap)
 		daemon, daemon_err := os.process_start({command = {bin, "daemon", "--socket", socket}, env = {fmt.tprintf("HOME=%s", run_dir), "PATH=/usr/bin:/bin"}})

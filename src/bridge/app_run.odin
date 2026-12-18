@@ -12,11 +12,9 @@ import "core:crypto"
 import "core:encoding/base64"
 import "core:encoding/json"
 import "core:fmt"
-import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "core:time"
 import "base:runtime"
 import app_manifest "odin_test:lib/app_manifest"
@@ -31,11 +29,10 @@ APP_HEALTH_TIMEOUT_MS :: 1500
 APP_SECRETS_MAX :: 256
 APP_SECRET_KEEP :: 20 * time.Minute // longer than the Hub waits for inputs
 
-// app_sessions_known refuses while surviving processes were not found yet, and starts looking.
+// app_sessions_known refuses while surviving processes were not found yet, and starts looking: the
+// hosted-process gate (hosted_process.odin).
 app_sessions_known :: proc() -> (code: string) {
-	if sync.atomic_load(&bridge_shell_sessions_known) do return ""
-	thread.run(bridge_shell_session_reconcile_now)
-	return "bridge_reconciling"
+	return hosted_gate()
 }
 
 // ── Health and volumes, as kept in the session ──────────────────────────────
@@ -45,24 +42,9 @@ app_health_text :: proc(process: ^app_manifest.Process) -> string {
 	return "tcp" if process.port != .None else ""
 }
 
+// app_health_ok: the probe answered healthy now (app_health_probe is the three-state form).
 app_health_ok :: proc(health: string, port: int) -> bool {
-	if health == "" do return true
-	if port <= 0 do return false
-	if health == "tcp" {
-		socket, err := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
-		if err != nil do return false
-		net.close(socket)
-		return true
-	}
-	base, url_err := httpc.url_from_parts("http", "127.0.0.1", port) // temp
-	if url_err != .None do return false
-	path, query := app_health_target(strings.trim_prefix(health, "http:"))
-	response, err := httpc.send({
-		method = .GET, url = base, path = path, query = query,
-		timeout_ms = APP_HEALTH_TIMEOUT_MS, max_response_bytes = 1024 * 1024,
-	})
-	defer httpc.response_destroy(&response)
-	return err == .None && response.status >= 200 && response.status < 400
+	return app_health_probe(health, port) == .Alive
 }
 
 // app_health_target splits a manifest's health path; the HTTP client encodes the parts again. Temp.
@@ -121,10 +103,13 @@ App_Status_Session :: struct {
 }
 
 // app_run_sessions lists what this bridge knows of a run. All strings are temp.
+//
+// Health is three-state (hosted_health_check): a probe that times out is Unknown and still reported
+// healthy within APP_HEALTH_UNKNOWN_GRACE, so one slow answer does not start the Hub's unhealthy clock.
 app_run_sessions :: proc(m: ^Bridge_Shell_Session_Map, run_id: string) -> []App_Status_Session {
 	context.allocator = context.temp_allocator
 	list := make([dynamic]App_Status_Session)
-	probes := make([dynamic]string)
+	probes := make([dynamic]bool)
 	{
 		sync.mutex_guard(&m.mu)
 		for _, s in m.sessions {
@@ -133,10 +118,16 @@ app_run_sessions :: proc(m: ^Bridge_Shell_Session_Map, run_id: string) -> []App_
 				session_id = strings.clone(s.session_id), process = strings.clone(s.app.process), run_seq = s.run_seq, port = s.server_port,
 				live = app_session_alive(s), killed = s.status == .Killed, exit_code_set = s.exit_code_set, exit_code = s.exit_code,
 			})
-			append(&probes, strings.clone(s.app.health) if !bridge_shell_session_status_is_terminal(s.status) else "-")
+			append(&probes, !bridge_shell_session_status_is_terminal(s.status))
 		}
 	}
-	for &entry, i in list do if probes[i] != "-" do entry.healthy = app_health_ok(probes[i], entry.port)
+	ctx := App_Hosted{m = m}
+	adapter := app_hosted_adapter(&ctx)
+	for &entry, i in list {
+		if !probes[i] do continue
+		verdict := hosted_health_check(&adapter, entry.session_id)
+		entry.healthy = verdict == .Healthy || verdict == .Recheck
+	}
 	return list[:]
 }
 
