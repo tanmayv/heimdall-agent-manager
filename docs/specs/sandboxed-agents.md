@@ -53,6 +53,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 | REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions. | M2 |
 | REQ-SBX-12 | Remote agent endpoint plus join token, so the box needs no host bridge. Gated on the vault custody decision (§9). | M3 |
 | REQ-SBX-13 | Hub-driven cloud backends, hub-held provider keys, short-lived git credentials, and spend limits. | M4 |
+| REQ-SBX-14 | **Tool control:** the user decides, per project, which optional CLI tools are present in the box, which `ham-ctl` verbs beyond the M1 profile it may use (from a fixed opt-in list), and the provider CLI's permission settings. The bridge enforces all three at launch, and agents cannot change them (§5.11). | M2 |
 
 ## 4. Architecture (M1)
 
@@ -175,7 +176,7 @@ Until M1.9 lands, the hub's existing ownership and role checks are the only cros
 - **`shell run` from a sandboxed instance** runs **inside its own container** (`podman exec` into the same box, same limits). Any host or `--bridge` target is refused with `capability_refused`.
 - **Vault `open` limit (C7):** `agent.vault.open` decrypts **any** content envelope of the account (`agent_vault_oracle.odin`: "content envelope, any held epoch"). The only real limit is **which ciphertext the agent can obtain**, and that is bounded by the read profile above (own chain or project). The spec states this plainly. Per-chain keys (§9) would make it a cryptographic limit.
 - **Lateral movement (C6):** `chat send` may target only the user and the agents of the instance's own chain. In a sandbox chain those are sandboxed, except the host-mode coordinator or soloist. Everything the box writes is stamped `origin: sandbox` (§2).
-- **Never allowed from a box:** `review post --on-behalf-of user`, task create/propose/publish/amend, `lease assign/transfer`, fleet changes, artifact create (M1). `review post` for the box's own review assignment is allowed.
+- **Never allowed from a box:** `review post --on-behalf-of user`, task create/propose/publish/amend, `lease assign/transfer`, fleet changes. Artifact create/update and memory proposals are refused unless the project's tool profile enables them (§5.11, M2.1). `review post` for the box's own review assignment is allowed.
 
 ### 5.4 Filesystem and git (B2, C1–C3, C8)
 - **Box clone.** At spawn, the bridge creates a per-instance bare-plus-worktree clone on the box volume. Its alternates point at `/host-objects`, so cloning is instant and takes no extra disk. The task branch `heimdall/<task_id>` is checked out at the lease base.
@@ -259,7 +260,7 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **In the box**, `ham-ctl sandbox forward` also listens on `127.0.0.1:3128` (egress) and `127.0.0.1:8080` (model) and pipes bytes. It parses nothing and holds no policy. The launcher sets `HTTPS_PROXY`/`https_proxy`, `NO_PROXY=127.0.0.1,localhost` and the provider's base-URL env.
 - **On the host** (`src/bridge/sandbox_egress.odin`), all CONNECT rules below are enforced, and SNI is **required** (a ClientHello without SNI, with another name, or fragmented across records is refused before anything is dialled). The target must be a host name; IP literals are refused. IPv4-mapped, NAT64, 6to4, Teredo/ORCHID and site-local IPv6 forms are refused as well.
 - **Policy file:** `<project>/.ninjy/sandbox.json` in the **host** checkout: `{"egress":{"allow":["registry.npmjs.org","*.example.org"]},"model":{"requests_per_minute":120,"max_tokens_per_launch":50000000}}`. An `egress.allow` list replaces the registry defaults (npm, yarn, PyPI, crates, Go proxy); `*.d` matches subdomains of `d`, never `d` itself. A file that doesn't parse or names an invalid host **fails the launch closed**. The bridge clamps the limits to its maximums (1200 rpm, 1e9 tokens).
-- **Policy-file risk (reviewed change):** the policy is read from the **host** checkout at every launch, so merged agent work can widen the **next** launch's allowlist and model limits. A change to `.ninjy/sandbox.json` is a reviewable change like any other. Every launch records its effective policy in a `spawn` event (`sandbox policy: egress allow [...]; model N requests/min, M tokens/launch`), so a widening shows on the timeline, and an invalid file emits `launch_failed`.
+- **Policy-file risk:** the policy is read from the **host** checkout at every launch. Since M2.1 a box **cannot** change it: bundle ingest refuses any box commit that touches `.ninjy/sandbox.json` (§5.11), and the loader refuses a symlinked `.ninjy` or policy file. Only the user (or a host-mode agent) edits it. Every launch records its effective policy in a `spawn` event (`sandbox policy: egress allow [...]; model N requests/min, M tokens/launch; tools [...]; ham-ctl extra [...]; provider settings …`), so any change shows on the timeline, and an invalid file emits `launch_failed`.
 - **smokescreen: ported, not depended on.** It is a separate Go HTTP proxy. Its rules (ACL, DNS pinning, private ranges) are a few hundred lines here, inside the existing channel, identity and audit path.
 - Every CONNECT allow and deny emits `egress_allow`/`egress_deny` (sealed detail: host, port, dialled address or reason).
 
@@ -322,6 +323,30 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Plaintext metadata (schedulable, countable):** `event_id`, `instance_id`, `chain_id`, `project_id`, `bridge_id`, `kind` (`spawn`, `ready`, `stop`, `checkpoint`, `egress_allow`, `egress_deny`, `capability_refused`, `search`, `limit_hit`, `launch_failed`), `decision`, `ts`, `count`.
 - **Sealed (`vault:v2`, sealed by the host bridge):** human-content details: hostnames, commands, paths, search queries, error text.
 - The bridge also keeps a local log for offline diagnosis. The UI shows a per-instance timeline.
+
+### 5.11 Tool control: the project's tool profile (REQ-SBX-14, M2.1)
+The user controls what a sandboxed agent can run with three sections of the same `<project>/.ninjy/sandbox.json` (host checkout). Every section is **optional**. A missing section keeps the default; an invalid entry **fails the launch closed** (`launch_failed`).
+
+```json
+{"tools":    {"allow": ["npm", "python3"]},
+ "ham_ctl":  {"allow": ["agent.artifact.create"]},
+ "provider": {"settings": {"permissions": {"deny": ["WebFetch", "Bash(curl:*)"]}}}}
+```
+
+| Section | What it controls | Default | How the bridge enforces it |
+|---|---|---|---|
+| `tools.allow` | Which **optional** image tools are present: `npm` (npm, npx, corepack, yarn), `python3` (python, pip), `ripgrep`, `jq`, `make`. Core tools (sh/busybox, git, node, `ham-ctl`, the provider CLI) are always present. | `["npm"]`, the M1 image's tool set | `podman --security-opt mask=…` over every path of every tool not listed. A masked file reads as `/dev/null` and a masked directory as empty. With a read-only rootfs and no capabilities, the box can neither unmount nor overwrite them. |
+| `ham_ctl.allow` | Channel methods beyond the M1 profile (§5.3), **only** from `SANDBOX_CHANNEL_OPTIONAL_METHODS`: `agent.artifact.{create,update,show,content,versions}` and `agent.memory.propose`. | none | The channel admits an optional method only if **this launch's** profile lists it. A method from the opt-in list that isn't enabled is refused with a message naming `ham_ctl.allow`. Everything else stays refused whatever the file says, including task authoring, lease transfer, instance and fleet control, user verdicts, memory and topic reads (C8), `artifact.list` (account-wide), browser, secure forms, host shell and apps. No enabled method may carry `on_behalf_of`. |
+| `provider.settings` | The provider CLI's own settings (for Claude Code: permission allow/deny rules, and more), as one JSON object (16 KiB at most). | none | The bridge writes the object to a host file beside the run dir. It mounts that file **read-only** at the provider's *managed* settings path, which is descriptor data (`sandbox_seed.managed_settings`, `/etc/claude-code/managed-settings.json` for Claude Code) and outranks the CLI's user and project settings. A provider without such a path refuses a launch whose profile sets it. |
+
+- **Single source of the tool catalog:** `src/bridge/sandbox_tools.json`. The bridge embeds it (`#load`) to build the masks. The image build copies it to `/etc/heimdall/sandbox-tools.json` and runs `scripts/sandbox/check-tools.js`, which fails the build unless every listed path exists and **every match of every glob is listed**. So a base-image bump (for example Python 3.14 to 3.15) can't leave an unmasked interpreter. A bridge test keeps the catalog's packages equal to the Dockerfile's `apk add` line.
+- **Agents cannot change the profile:**
+  1. The profile is read from the host checkout by the bridge, never from the box, and nothing in the box can reach it.
+  2. Bundle ingest refuses any box commit that adds, changes, deletes or case-aliases `.ninjy/sandbox.json` (`git rev-list <tip> --not --all -- ':(icase).ninjy/sandbox.json'`), even when a later commit reverts it. History the host already has, such as the user's own policy change merged into the box branch, is not re-judged.
+  3. The loader refuses a symlinked `.ninjy` directory or policy file, so a merged symlink can't point the bridge at a file the agent controls.
+  4. The provider settings are a read-only mount, and masks and verbs are applied outside the box.
+- **What this is not:** tool control is not a code-execution boundary. `node` is always present (the provider CLI needs it), `/tmp` and `/work` are writable, and an allowed egress host can serve binaries. The egress allowlist (§5.5) governs downloads. The tool profile decides what the image *provides* and what the agent's own CLI will do.
+- **Audit:** the `spawn` event lists the effective `tools`, `ham-ctl extra` verbs and the provider settings size.
 
 ## 6. Milestones
 
@@ -386,6 +411,7 @@ flowchart LR
   - **Model endpoint:** the box environment holds only the dummy placeholder token, and a box-supplied `authorization` or `x-api-key` header is stripped before upstream.
   - **Lease placement:** in a sandbox chain, a work or review lease request from a host-mode instance is refused with `sandbox_required`, and a soloist's assigned task is leased to a sandboxed instance of the same agent.
   - A box submit whose head doesn't descend from `vcs_base` is refused. `review post --on-behalf-of user` from a box is refused.
+  - **Tool profile (M2.1):** with the default profile, `python3`, `pip`, `jq`, `rg` and `make` fail while `npm`, `node`, `git`, the CLI and `ham-ctl` work. `tools.allow: ["python3"]` flips python on and npm off. The managed settings file is readable but not writable, and `umount` is refused. An optional verb not in `ham_ctl.allow` is refused. A bundle commit touching `.ninjy/sandbox.json` (any case) is refused with no ref written.
 - **Timings:** cold start (launch → `start-success`) and wake (unblock → lease granted), p50/p95 over 20 runs.
 
 ## 9. Open decisions (for the user; not decided here)

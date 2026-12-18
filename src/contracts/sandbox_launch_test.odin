@@ -21,4 +21,7 @@ test_sandbox_seed_path_valid :: proc(t: ^testing.T) {
 	d, found := provider_descriptor("claude")
 	testing.expect(t, found && sandbox_seed_path_valid(d.sandbox_seed.path), "claude seed is valid provider data")
 	for desc in provider_descriptor_table do if desc.sandbox_seed.path != "" do testing.expectf(t, sandbox_seed_path_valid(desc.sandbox_seed.path), "%s seed path valid", desc.provider)
+	for desc in provider_descriptor_table do if desc.sandbox_seed.managed_settings != "" do testing.expectf(t, sandbox_managed_settings_path_valid(desc.sandbox_seed.managed_settings), "%s managed settings path valid", desc.provider)
+	for ok in ([]string{"/etc/claude-code/managed-settings.json", "/etc/x.json"}) do testing.expectf(t, sandbox_managed_settings_path_valid(ok), "%q valid", ok)
+	for bad in ([]string{"", "/", "etc/x.json", "/etc/../x", "/etc/a:b", "/etc/a,b", "/etc//x", "/etc/x/"}) do testing.expectf(t, !sandbox_managed_settings_path_valid(bad), "%q refused", bad)
 }

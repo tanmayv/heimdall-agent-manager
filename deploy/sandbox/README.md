@@ -5,7 +5,7 @@ The image a bridge's sandbox launcher runs agents in. See `docs/specs/sandboxed-
 | | |
 |---|---|
 | Build file | `deploy/sandbox/Dockerfile` (multi-stage; `ham-ctl` is built like the Hub image) |
-| Contents | static musl `ham-ctl`, Claude Code (`CLAUDE_CODE_VERSION`, default `2.1.352`), git, CA certificates, tini |
+| Contents | static musl `ham-ctl`, Claude Code (`CLAUDE_CODE_VERSION`, default `2.1.352`), git, CA certificates, tini; optional tools a project's tool profile picks from (npm, python3 + pip, ripgrep, jq, make: `src/bridge/sandbox_tools.json`, checked at build time by `scripts/sandbox/check-tools.js`) |
 | User | `box` (uid 1001), non-root; `HOME=/home/box` (the launcher mounts a tmpfs there) |
 | Fixed paths | `/agent/run` (run dir, read-only), `/work` (box clone), `/out` (bundles) |
 | Labels | `org.heimdall.version` (must equal the bridge version), `org.heimdall.claude_code` |

@@ -206,6 +206,18 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 			return nil, fmt.tprintf("tip %s of %s is not a commit in the host repo after indexing", r.sha[:12], r.name)
 		}
 	}
+	// The sandbox profile is user-owned (spec §5.11, REQ-SBX-14): no commit the
+	// box adds may touch the policy file, in any letter case (a case-insensitive
+	// host checkout would read .NINJY/Sandbox.json). History the host already
+	// has (every existing ref) is not re-judged; nothing is written on refusal.
+	policy_spec := strings.concatenate({":(icase)", SANDBOX_POLICY_FILE}, context.temp_allocator)
+	for r in list {
+		touched, ok := sandbox_jailed_git(repo, {"rev-list", "--max-count=1", r.sha, "--not", "--all", "--", policy_spec})
+		if !ok do return nil, "cannot check the bundle for sandbox policy changes"
+		if strings.trim_space(touched) != "" {
+			return nil, fmt.tprintf("commit %s changes %s: the sandbox profile is owned by the user and cannot be changed from a box", strings.trim_space(touched)[:12], SANDBOX_POLICY_FILE)
+		}
+	}
 	// One transaction: every ref or none.
 	txn := strings.builder_make(context.temp_allocator)
 	strings.write_string(&txn, "start\n")

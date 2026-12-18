@@ -146,6 +146,18 @@ bridge_sandbox_channel_scope :: proc(instance_id, token_hash: string) -> (chain_
 	return strings.clone(ch.chain_id, context.temp_allocator), strings.clone(ch.project_id, context.temp_allocator), true
 }
 
+// bridge_sandbox_channel_method_enabled: the channel's launch profile enables
+// method (one of SANDBOX_CHANNEL_OPTIONAL_METHODS listed in ham_ctl.allow). The
+// profile is the bridge's copy from the host checkout; nothing the box sends
+// can change it. Lock order: channels mutex, then the boundary's.
+bridge_sandbox_channel_method_enabled :: proc(instance_id, token_hash, method: string) -> bool {
+	sync.mutex_lock(&sandbox_channels_mutex)
+	defer sync.mutex_unlock(&sandbox_channels_mutex)
+	ch, exists := sandbox_channels[instance_id]
+	if !exists || ch.closed || ch.token_hash != token_hash do return false
+	return bridge_sandbox_method_enabled(ch.boundary, method)
+}
+
 Sandbox_Channel_Request :: struct {
 	ch:        ^Sandbox_Channel,
 	stream_id: u32,
@@ -333,11 +345,22 @@ sandbox_channel_method_allowed :: proc(method: string) -> bool {
 // bridge_sandbox_channel_admit applies the profile to one request. It returns the
 // params to use (possibly rewritten) or a refusal.
 bridge_sandbox_channel_admit :: proc(conn: ^Caller_Conn, method, params: string) -> (out_params: string, refused: bool, message: string) {
-	if !sandbox_channel_method_allowed(method) do return "", true, "this method is not available to sandboxed agents"
+	optional := false
+	if !sandbox_channel_method_allowed(method) {
+		// Beyond the M1 profile only what the project's tool profile enables
+		// (ham_ctl.allow, from the host checkout; M2.1).
+		if !bridge_sandbox_channel_method_enabled(conn.channel_instance, conn.channel_token_hash, method) {
+			if sandbox_optional_method(method) do return "", true, "this method is not enabled by the project's sandbox profile (.ninjy/sandbox.json ham_ctl.allow)"
+			return "", true, "this method is not available to sandboxed agents"
+		}
+		optional = true
+	}
 	ta := context.temp_allocator
 	value, err := json.parse(transmute([]byte)params, json.DEFAULT_SPECIFICATION, true, ta)
 	object, is_object := value.(json.Object)
 	if err != .None || !is_object do return "", true, "params must be a JSON object"
+	// No enabled verb ever acts for the user.
+	if optional && json_has_key_deep(value, "on_behalf_of") do return "", true, "sandboxed agents cannot act on behalf of the user"
 	switch method {
 	case "agent.review.post":
 		// A boxed agent never records a verdict for the user (spec §2/§5.3). The

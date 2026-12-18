@@ -209,6 +209,19 @@ SANDBOX_MODEL_PLACEHOLDER :: "heimdall-sandbox-placeholder-not-a-secret"
 Provider_Sandbox_Seed :: struct {
 	path:    string, // HOME-relative file, e.g. ".claude.json" (sandbox_seed_path_valid)
 	content: string, // never a credential: the model endpoint injects auth
+	// Absolute box path of the CLI's highest-precedence (managed) JSON settings
+	// file. A project's tool profile `provider.settings` is mounted there
+	// READ-ONLY, so the agent cannot loosen it (spec §5.11). "": the provider
+	// takes no settings (a profile that sets them refuses the launch).
+	managed_settings: string,
+}
+
+// sandbox_managed_settings_path_valid: an absolute path of plain segments
+// (letters, digits, '.', '_', '-'), no '..', and nothing podman's -v syntax
+// would split on (':' or ',').
+sandbox_managed_settings_path_valid :: proc(path: string) -> bool {
+	if len(path) < 2 || len(path) > 128 || path[0] != '/' do return false
+	return sandbox_seed_path_valid(path[1:])
 }
 
 // sandbox_seed_path_valid: a plain HOME-relative file path (no leading '/', no
@@ -255,7 +268,9 @@ provider_descriptor_table := [?]Provider_Descriptor{
 		config_file = "settings.json", history_dir = "projects",
 		profile_launch_args = true, profile_custom_models = true,
 		extension = .Claude_Plugin, extension_dir = "claude-code", extension_marketplace = "heimdall",
-		sandbox_seed = {path = ".claude.json", content = CLAUDE_SANDBOX_SEED},
+		// Managed settings outrank user and project settings and cannot be
+		// overridden from inside the box (Claude Code settings precedence).
+		sandbox_seed = {path = ".claude.json", content = CLAUDE_SANDBOX_SEED, managed_settings = "/etc/claude-code/managed-settings.json"},
 		sandbox_model = {
 			upstream = "https://api.anthropic.com", base_url_env = "ANTHROPIC_BASE_URL",
 			// S1 check 1: every call the CLI made was POST /v1/messages.

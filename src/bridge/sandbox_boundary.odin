@@ -21,8 +21,11 @@ import contracts "odin_test:contracts"
 //   {"egress": {"allow": ["registry.npmjs.org", "*.pythonhosted.org"]},
 //    "model":  {"requests_per_minute": 120, "max_tokens_per_launch": 50000000}}
 //
+// plus the tool profile (tools, ham_ctl, provider; sandbox_profile.odin).
 // No file, or no egress.allow: SANDBOX_EGRESS_DEFAULT_ALLOW. A file that does
-// not parse or names an invalid host fails the launch closed.
+// not parse or names an invalid host, tool or verb fails the launch closed, and
+// so does a symlinked .ninjy dir or policy file (merged work could otherwise
+// point the bridge at a file it controls).
 
 SANDBOX_POLICY_FILE :: ".ninjy/sandbox.json"
 SANDBOX_POLICY_MAX_BYTES :: 64 * 1024
@@ -78,6 +81,10 @@ Sandbox_Boundary :: struct {
 	deny_window_start:   i64,
 	deny_window_count:   int,
 	deny_suppressed:     int,
+	// The tool profile (sandbox_profile.odin, M2.1): heap-owned.
+	tools_allow:       []string, // optional image tools left visible
+	ham_ctl_allow:     []string, // optional channel methods enabled
+	provider_settings: string,   // JSON object for the managed settings mount; "" = none
 }
 
 bridge_sandbox_boundary_new :: proc(model: contracts.Provider_Sandbox_Model) -> ^Sandbox_Boundary {
@@ -90,6 +97,7 @@ bridge_sandbox_boundary_new :: proc(model: contracts.Provider_Sandbox_Model) -> 
 	allow := make([]string, len(SANDBOX_EGRESS_DEFAULT_ALLOW), heap)
 	for h, i in SANDBOX_EGRESS_DEFAULT_ALLOW do allow[i] = strings.clone(h, heap)
 	b.egress_allow = allow
+	b.tools_allow = sandbox_default_tools()
 	return b
 }
 
@@ -105,6 +113,7 @@ bridge_sandbox_boundary_release :: proc(b: ^Sandbox_Boundary) {
 	sandbox_wipe_string(b.cred_value)
 	delete(b.cred_value, heap)
 	delete(b.cred_header, heap)
+	sandbox_profile_free({tools_allow = b.tools_allow, ham_ctl_allow = b.ham_ctl_allow, provider_settings = b.provider_settings})
 	free(b, heap)
 }
 
@@ -170,7 +179,17 @@ bridge_sandbox_policy_apply :: proc(b: ^Sandbox_Boundary, document: string) -> (
 	}
 	rpm := doc.model.requests_per_minute
 	cap := doc.model.max_tokens_per_launch
-	if rpm < 0 || cap < 0 do return false, "model limits must not be negative"
+	if rpm < 0 || cap < 0 {
+		for h in allow do delete(h, heap)
+		delete(allow, heap)
+		return false, "model limits must not be negative"
+	}
+	profile, pok, preason := sandbox_profile_parse(document)
+	if !pok {
+		for h in allow do delete(h, heap)
+		delete(allow, heap)
+		return false, preason
+	}
 	sync.mutex_lock(&b.mutex)
 	defer sync.mutex_unlock(&b.mutex)
 	if allow != nil {
@@ -178,6 +197,16 @@ bridge_sandbox_policy_apply :: proc(b: ^Sandbox_Boundary, document: string) -> (
 		delete(b.egress_allow, heap)
 		b.egress_allow = allow
 	}
+	// Absent sections keep the defaults; present ones replace them.
+	if profile.tools_set {
+		sandbox_profile_free({tools_allow = b.tools_allow})
+		b.tools_allow = profile.tools_allow
+	} else {
+		sandbox_profile_free({tools_allow = profile.tools_allow})
+	}
+	sandbox_profile_free({ham_ctl_allow = b.ham_ctl_allow, provider_settings = b.provider_settings})
+	b.ham_ctl_allow = profile.ham_ctl_allow
+	b.provider_settings = profile.provider_settings
 	// The bridge's maximums bound whatever the project asks for.
 	if rpm > 0 do b.rpm = min(rpm, SANDBOX_MODEL_MAX_RPM)
 	if cap > 0 do b.token_cap = min(cap, SANDBOX_MODEL_MAX_TOKEN_CAP)
@@ -188,10 +217,14 @@ bridge_sandbox_policy_apply :: proc(b: ^Sandbox_Boundary, document: string) -> (
 // missing file keeps the defaults; anything unreadable or invalid fails.
 bridge_sandbox_policy_load :: proc(b: ^Sandbox_Boundary, project_path: string) -> (ok: bool, reason: string) {
 	if strings.trim_space(project_path) == "" do return true, ""
+	dir, _ := filepath.join({project_path, ".ninjy"}, context.temp_allocator)
+	if dinfo, derr := os.lstat(dir, context.temp_allocator); derr == nil && dinfo.type != .Directory {
+		return false, ".ninjy is not a plain directory (a symlink is refused)"
+	}
 	path, _ := filepath.join({project_path, SANDBOX_POLICY_FILE}, context.temp_allocator)
-	info, serr := os.stat(path, context.temp_allocator)
+	info, serr := os.lstat(path, context.temp_allocator)
 	if serr != nil do return true, "" // no policy file: defaults
-	if info.type != .Regular || info.size > SANDBOX_POLICY_MAX_BYTES do return false, SANDBOX_POLICY_FILE + " is not a regular file under 64 KiB"
+	if info.type != .Regular || info.size > SANDBOX_POLICY_MAX_BYTES do return false, SANDBOX_POLICY_FILE + " is not a regular file under 64 KiB (a symlink is refused)"
 	data, rerr := os.read_entire_file(path, context.temp_allocator)
 	if rerr != nil do return false, "cannot read " + SANDBOX_POLICY_FILE
 	return bridge_sandbox_policy_apply(b, string(data))
@@ -400,6 +433,8 @@ bridge_sandbox_deny_event_gate :: proc(b: ^Sandbox_Boundary, now_ms: i64) -> (em
 bridge_sandbox_policy_summary :: proc(b: ^Sandbox_Boundary, allocator := context.temp_allocator) -> string {
 	sync.mutex_lock(&b.mutex)
 	defer sync.mutex_unlock(&b.mutex)
-	return fmt.aprintf("sandbox policy: egress allow [%s]; model %d requests/min, %d tokens/launch",
-		strings.join(b.egress_allow, ", ", context.temp_allocator), b.rpm, b.token_cap, allocator = allocator)
+	settings := "none" if b.provider_settings == "" else fmt.tprintf("%d bytes", len(b.provider_settings))
+	return fmt.aprintf("sandbox policy: egress allow [%s]; model %d requests/min, %d tokens/launch; tools [%s]; ham-ctl extra [%s]; provider settings %s",
+		strings.join(b.egress_allow, ", ", context.temp_allocator), b.rpm, b.token_cap,
+		strings.join(b.tools_allow, ", ", context.temp_allocator), strings.join(b.ham_ctl_allow, ", ", context.temp_allocator), settings, allocator = allocator)
 }

@@ -1,0 +1,46 @@
+{
+  "comment": "Optional tools in the ham-sandbox image (docs/specs/sandboxed-agents.md §5.11, REQ-SBX-14). A project's .ninjy/sandbox.json tools.allow picks which are present; the bridge masks the paths of every other tool at launch (podman --security-opt mask=). The image build (scripts/sandbox/check-tools.js) fails unless every path exists and every match of every glob is listed, so a base-image version bump cannot leave an unmasked copy. Core tools (sh, git, node, ham-ctl, the provider CLI) are always present and never listed here.",
+  "default": ["npm"],
+  "tools": [
+    {
+      "name": "npm",
+      "apk": [],
+      "paths": [
+        "/usr/local/bin/npm", "/usr/local/bin/npx", "/usr/local/bin/corepack",
+        "/usr/local/bin/yarn", "/usr/local/bin/yarnpkg",
+        "/usr/local/lib/node_modules/npm", "/usr/local/lib/node_modules/corepack",
+        "/opt/yarn-v1.22.22"
+      ],
+      "globs": ["/opt/yarn-*"]
+    },
+    {
+      "name": "python3",
+      "apk": ["python3", "py3-pip"],
+      "paths": [
+        "/usr/bin/python", "/usr/bin/python3", "/usr/bin/python3.14",
+        "/usr/bin/pip", "/usr/bin/pip3",
+        "/usr/bin/pydoc3", "/usr/bin/pydoc3.14",
+        "/usr/lib/python3.14"
+      ],
+      "globs": ["/usr/bin/python*", "/usr/bin/pip*", "/usr/bin/pydoc*", "/usr/lib/python3*"]
+    },
+    {
+      "name": "ripgrep",
+      "apk": ["ripgrep"],
+      "paths": ["/usr/bin/rg"],
+      "globs": ["/usr/bin/rg*"]
+    },
+    {
+      "name": "jq",
+      "apk": ["jq"],
+      "paths": ["/usr/bin/jq"],
+      "globs": ["/usr/bin/jq*"]
+    },
+    {
+      "name": "make",
+      "apk": ["make"],
+      "paths": ["/usr/bin/make"],
+      "globs": ["/usr/bin/make*"]
+    }
+  ]
+}

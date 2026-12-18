@@ -32,7 +32,7 @@ SANDBOX_BOX_HOME         :: "/home/box"
 SANDBOX_BOX_WORK         :: "/work"
 SANDBOX_BOX_UID          :: 1001
 
-// Defaults until .ninjy/sandbox.json (M2.1) sets them per project. The tmpfs
+// Fixed defaults (the tool profile, M2.1, does not set resource limits). The tmpfs
 // mounts are charged to the memory cgroup: 256m + 256m + 1m + 1g of the 4g limit
 // at most. /work becomes a per-instance volume in M1.4 (box clone).
 SANDBOX_DEFAULT_CPUS          :: "2"
@@ -71,6 +71,13 @@ Sandbox_Launch_Spec :: struct {
 	// "" = no repo for this launch: no mounts, no box clone.
 	host_objects:   string,
 	out_dir:        string,
+	// M2.1 tool profile (§5.11). managed_settings: the provider's read-only
+	// settings path in the box (descriptor data, set at prepare). At spawn:
+	// settings_file, the host file holding the profile's provider settings
+	// ("" = none), and masked_paths, the catalog tools the profile leaves out.
+	managed_settings: string,
+	settings_file:    string,
+	masked_paths:     []string,
 	cpus, memory:   string,
 	pids:           int,
 	wall_clock_s:   int,
@@ -119,6 +126,15 @@ bridge_sandbox_podman_run_args :: proc(spec: Sandbox_Launch_Spec, allocator := c
 		// borrow the same repo); /out is this box's alone (:Z).
 		add(&a, "-v", strings.concatenate({spec.host_objects, ":", SANDBOX_BOX_OBJECTS, ":ro,z"}, allocator))
 		add(&a, "-v", strings.concatenate({spec.out_dir, ":", SANDBOX_BOX_OUT, ":rw,Z"}, allocator))
+	}
+	// The tool profile (§5.11): optional tools the project leaves out are masked
+	// (a file reads as /dev/null, a dir as empty; the box cannot unmount them),
+	// and the provider settings are a read-only mount at the CLI's managed path.
+	if len(spec.masked_paths) > 0 {
+		add(&a, "--security-opt", strings.concatenate({"mask=", strings.join(spec.masked_paths, ":", allocator)}, allocator))
+	}
+	if spec.settings_file != "" && contracts.sandbox_managed_settings_path_valid(spec.managed_settings) {
+		add(&a, "-v", strings.concatenate({spec.settings_file, ":", spec.managed_settings, ":ro,Z"}, allocator))
 	}
 	add(&a, "--preserve-fds", "1")
 	add(&a, "-e", "HOME=" + SANDBOX_BOX_HOME, "-e", "TERM=xterm-256color")
@@ -203,6 +219,8 @@ sandbox_launch_spec_clone :: proc(s: Sandbox_Launch_Spec, a: runtime.Allocator) 
 		cpus = s.cpus, memory = s.memory, pids = s.pids, wall_clock_s = s.wall_clock_s,
 		box_env = sandbox_strings_clone(s.box_env, a),
 		host_objects = strings.clone(s.host_objects, a), out_dir = strings.clone(s.out_dir, a),
+		managed_settings = strings.clone(s.managed_settings, a), settings_file = strings.clone(s.settings_file, a),
+		masked_paths = sandbox_strings_clone(s.masked_paths, a),
 	}
 }
 
@@ -220,8 +238,11 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	delete(s.instance_id, heap); delete(s.chain_id, heap); delete(s.project_id, heap); delete(s.token_hash, heap); delete(s.bridge_id, heap)
 	delete(s.image_ref, heap); delete(s.run_dir, heap); delete(s.shim_dir, heap); delete(s.seed_path, heap); delete(s.seed_content, heap)
 	delete(s.host_objects, heap); delete(s.out_dir, heap)
+	delete(s.managed_settings, heap); delete(s.settings_file, heap)
 	for x in s.box_env do delete(x, heap)
 	delete(s.box_env, heap)
+	for x in s.masked_paths do delete(x, heap)
+	delete(s.masked_paths, heap)
 }
 
 // bridge_sandbox_register_launch records (or replaces) the instance's launch.
@@ -647,6 +668,7 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 		instance_id = instance_id, chain_id = chain_id, project_id = project_id, token_hash = hash, bridge_id = bridge_config.daemon_id,
 		image_ref = bridge_sandbox_image_ref_configured(), run_dir = run_dir, shim_dir = shim_dir,
 		seed_path = seed.path, seed_content = seed.content,
+		managed_settings = d.sandbox_seed.managed_settings if contracts.sandbox_managed_settings_path_valid(d.sandbox_seed.managed_settings) else "",
 	}, boundary)
 	return true
 }
@@ -679,6 +701,27 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 		return nil, .Refused
 	}
 	spec.box_env = bridge_sandbox_box_env(b.model, mode, context.temp_allocator)
+	// The project's tool profile (§5.11), applied outside the box.
+	masks, masks_ok := bridge_sandbox_tool_masks(b)
+	if !masks_ok {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- the sandbox tool catalog is invalid")
+		bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the bridge's sandbox tool catalog is invalid")
+		return nil, .Refused
+	}
+	spec.masked_paths = masks
+	settings := bridge_sandbox_provider_settings(b)
+	if settings != "" && spec.managed_settings == "" {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- the tool profile sets provider.settings but this provider takes none")
+		bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "provider.settings is set but the provider has no managed settings path")
+		return nil, .Refused
+	}
+	settings_file, wrote := bridge_sandbox_write_provider_settings(spec.run_dir, settings)
+	if !wrote {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- cannot write the provider settings file")
+		bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "cannot write the provider settings file")
+		return nil, .Refused
+	}
+	spec.settings_file = settings_file
 	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	_ = os.make_directory_all(log_dir)
 	bridge_sandbox_prune_logs(log_dir, time.now())

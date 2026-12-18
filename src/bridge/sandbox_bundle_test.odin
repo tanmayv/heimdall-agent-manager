@@ -211,3 +211,67 @@ test_sandbox_bundle_ingest_refs_all_or_nothing :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(reason, "nothing was written"), "transaction refused: %s", reason)
 	testing.expect(t, !ref_exists(f.host, "refs/sandbox/inst_t/heads/heimdall/task_t"), "the task ref was not written either")
 }
+
+// M2.1 (spec §5.11): the sandbox profile is user-owned. A box commit that adds,
+// changes, deletes or case-aliases .ninjy/sandbox.json is refused with nothing
+// written, even when a later commit reverts it; a symlinked .ninjy replacing the
+// file is refused too (and the loader refuses symlinks on the host).
+@(test)
+test_sandbox_bundle_ingest_refuses_policy_changes :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "policy")
+	if !ok do return
+	defer os.remove_all(f.root)
+	cases := []string{
+		"mkdir -p .ninjy && echo '{\"ham_ctl\":{\"allow\":[\"agent.artifact.create\"]}}' > .ninjy/sandbox.json && git add .ninjy",
+		"mkdir -p .NINJY && echo '{}' > .NINJY/Sandbox.JSON && git add .NINJY",
+		"mkdir -p .ninjy && echo '{}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=b -c user.email=b@b commit -q -m widen && git rm -q -r .ninjy && echo r > r.txt && git add r.txt",
+	}
+	for script, i in cases {
+		branch := fmt.tprintf("heimdall/task_p%d", i)
+		_, _ = sh(f.box, fmt.tprintf("git checkout -q -B %s %s", branch, f.base))
+		head := box_commit(f, script)
+		if !testing.expectf(t, head != "", "case %d committed", i) do continue
+		_, bok := sh(f.box, fmt.tprintf("git bundle create -q '%s/p%d.bundle' refs/heads/%s ^%s", f.out, i, branch, f.base))
+		if !testing.expect(t, bok, "bundle create") do continue
+		staged, reason := bridge_sandbox_bundle_take(f.out, fmt.tprintf("p%d.bundle", i), f.staging)
+		if !testing.expect(t, reason == "", reason) do continue
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_p", fmt.tprintf("task_p%d", i))
+		testing.expectf(t, strings.contains(ireason, ".ninjy/sandbox.json"), "case %d refused: %s", i, ireason)
+		testing.expectf(t, !ref_exists(f.host, fmt.tprintf("refs/sandbox/inst_p/heads/%s", branch)), "case %d: no ref written", i)
+	}
+}
+
+// What the guard must not block: other .ninjy files, and a box branch that
+// merges the USER's own policy change from the host (history the host has).
+// Replacing the user's policy with a symlinked .ninjy is still refused.
+@(test)
+test_sandbox_bundle_ingest_policy_guard_allows_host_history :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "policyok")
+	if !ok do return
+	defer os.remove_all(f.root)
+	ingest :: proc(f: Fixture, branch, bundle, task: string) -> string {
+		_, _ = sh(f.box, fmt.tprintf("git bundle create -q '%s/%s' refs/heads/%s ^%s", f.out, bundle, branch, f.base))
+		staged, reason := bridge_sandbox_bundle_take(f.out, bundle, f.staging)
+		if reason != "" do return reason
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_q", task)
+		return ireason
+	}
+	_, _ = sh(f.box, "git checkout -q -b heimdall/task_q1")
+	_ = box_commit(f, "mkdir -p .ninjy/apps && echo '{}' > .ninjy/apps/x.json && git add .ninjy")
+	r1 := ingest(f, "heimdall/task_q1", "q1.bundle", "task_q1")
+	testing.expectf(t, r1 == "", "another .ninjy file is ordinary work: %s", r1)
+	// The user changes the policy on the host; the box merges it in.
+	_, hok := sh(f.host, "mkdir -p .ninjy && echo '{\"tools\":{\"allow\":[]}}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=u -c user.email=u@u commit -q -m 'user policy'")
+	testing.expect(t, hok, "user commit on the host")
+	_, _ = sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_q2 %s", f.base))
+	_ = box_commit(f, "echo w > w.txt && git add w.txt")
+	_, mok := sh(f.box, "git fetch -q origin HEAD && git -c user.name=b -c user.email=b@b merge -q --no-edit FETCH_HEAD")
+	testing.expect(t, mok, "box merges the host branch")
+	r2 := ingest(f, "heimdall/task_q2", "q2.bundle", "task_q2")
+	testing.expectf(t, r2 == "", "merging the user's own policy change is accepted: %s", r2)
+	// Replacing the user's policy dir with a symlink deletes the file: refused.
+	_, _ = sh(f.box, "git checkout -q -b heimdall/task_q3 heimdall/task_q2")
+	_ = box_commit(f, "git rm -q -r .ninjy && ln -s /tmp .ninjy && git add .ninjy")
+	r3 := ingest(f, "heimdall/task_q3", "q3.bundle", "task_q3")
+	testing.expectf(t, strings.contains(r3, ".ninjy/sandbox.json"), "a symlinked .ninjy replacing the policy is refused: %s", r3)
+}
