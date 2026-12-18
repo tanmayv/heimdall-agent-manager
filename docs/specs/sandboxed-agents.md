@@ -109,9 +109,13 @@ flowchart TB
 - **The ham-ctl shim:** the run dir's `bin/ham-ctl` sets `HEIMDALL_BRIDGE_ENDPOINT` from `bootstrap_service.odin`. For sandbox launches the bridge writes a shim pointing at `unix:/run/heimdall/agent.sock` and the image's Linux `ham-ctl`.
 
 ### 5.3 Agent socket and capability profile (B1)
-**Identity is the listener.** Each sandboxed instance gets a socket in its own `0700` directory, mounted only into its container. The listener is bound to the instance's **launch key**, so a superseded launch's socket is closed, matching `caller_identity.odin` rule 3. On Linux the bridge also checks `SO_PEERCRED`: the peer pid must not belong to *another* registered launch tree, which defeats same-UID host-mode impersonation on Linux. macOS has no such check (§2). No token is ever placed in the box.
+**Identity is the channel** (revised by S1, implemented in M1.3). Bind-mounted socket files are refused under SELinux (`container_t` → `connectto`), so each sandboxed instance instead gets **one pre-connected socket** (`socketpair`): the bridge keeps one end, and the box inherits the other as an FD (`podman run --preserve-fds`).
+- **Opening:** the channel is opened for one launch (instance plus launch-key hash, `bridge_sandbox_channel_open`). A request on it resolves to that launch's current record and nothing else (`Caller_Conn.transport = .Channel`).
+- **Superseding:** a superseded launch's token no longer resolves, and re-opening the channel for the instance closes the old one.
+- **Nothing to impersonate:** there is no socket file, so there's no same-UID impersonation path and nothing on disk. No token is ever placed in the box.
+- **Framing:** requests are framed by `src/lib/sandboxchan` (u32 length, u32 stream id, one JSONL line). Inside the box, `ham-ctl sandbox forward` listens on a box-local socket and multiplexes every `ham-ctl` call as its own stream over the inherited channel. The bridge serves each stream on its own thread.
 
-**Capability profile (deny by default).** It is enforced in the bridge's local dispatcher from the socket identity, **never from flags the agent passes**.
+**Capability profile (deny by default).** It is enforced in the bridge's local dispatcher (`bridge_sandbox_channel_admit`, before any routing) from the channel identity, **never from flags the agent passes**.
 
 | Allowed (own instance, own chain) | Refused in M1 |
 |---|---|
