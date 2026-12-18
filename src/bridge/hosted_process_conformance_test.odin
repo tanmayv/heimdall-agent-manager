@@ -129,6 +129,10 @@ Hosted_Fake_Daemon :: struct {
 	next_pid:    i32,
 	reachable:   bool,
 	spawns, closes: int,
+	// on_list runs once, after a list took its snapshot and before it returns, outside the daemon's
+	// lock: a test lands work between a reconcile pass's roster read and its actions here.
+	on_list:     proc(d: ^Hosted_Fake_Daemon),
+	on_list_data: rawptr,
 }
 
 hosted_fake_daemon_init :: proc(d: ^Hosted_Fake_Daemon) {
@@ -193,6 +197,7 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 	list :: proc(data: rawptr) -> ([]Hosted_Roster_Entry, bool) {
 		d := (^Hosted_Fake_Daemon)(data)
 		agents := make([dynamic]Pty_Host_Agent_Info, context.temp_allocator)
+		roster: []Hosted_Roster_Entry
 		{
 			sync.mutex_guard(&d.mu)
 			if !d.reachable do return nil, false
@@ -203,8 +208,14 @@ hosted_fake_daemon :: proc(d: ^Hosted_Fake_Daemon) -> Hosted_Daemon {
 				})
 			}
 			// Decoded under the lock: the rows borrow the entries' strings.
-			return hosted_roster_from_agents(agents[:]), true
+			roster = hosted_roster_from_agents(agents[:])
 		}
+		// The snapshot is taken; whatever the hook does now, the caller's roster predates it.
+		if hook := d.on_list; hook != nil {
+			d.on_list = nil // once
+			hook(d)
+		}
+		return roster, true
 	}
 	spawn :: proc(data: rawptr, req: Pty_Host_Spawn_Request) -> (i32, bool) {
 		d := (^Hosted_Fake_Daemon)(data)

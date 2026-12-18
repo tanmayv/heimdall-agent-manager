@@ -328,29 +328,42 @@ Hosted_Spawn :: struct {
 //
 // An older daemon without a roster gets the blind close every start used to make; the start still
 // goes ahead, as before this core.
+//
+// It runs in two sections under the kind's lock (hosted_kind_lock), so a reconcile pass never acts on
+// a roster read before a spawn: (1) roster read and close of the old entry, (2) ledger write, spawn,
+// ledger update. `ready` runs between them, unlocked: it may wait seconds for a port, and a pass in
+// that gap sees the key closed and the previous run's record, which it decides correctly (the old run
+// is gone, or still dying and left alone).
 hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -> (pid: i32, reused: bool, code: string) {
 	if !hosted_key_valid(spec.key) || spec.request == nil do return 0, false, "invalid_payload"
-	daemon_id, reachable := env.daemon.identity(env.daemon.data)
-	if !reachable do return 0, false, "pty_host_unreachable"
-	roster, listed := env.daemon.list(env.daemon.data)
-	held := !listed // unknown: close blindly
-	for e in roster {
-		if e.key != spec.key do continue
-		if e.alive && e.has_meta && e.kind == a.kind && e.generation == spec.generation {
-			record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, hosted_identity_of(e.pid), daemon_id, .Running}
-			_ = hosted_ledger_save(env.data_dir, record)
-			return e.pid, true, ""
+	lock := hosted_kind_lock(a.kind)
+	{
+		sync.mutex_guard(lock)
+		daemon_id, reachable := env.daemon.identity(env.daemon.data)
+		if !reachable do return 0, false, "pty_host_unreachable"
+		roster, listed := env.daemon.list(env.daemon.data)
+		held := !listed // unknown: close blindly
+		for e in roster {
+			if e.key != spec.key do continue
+			if e.alive && e.has_meta && e.kind == a.kind && e.generation == spec.generation {
+				record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, hosted_identity_of(e.pid), daemon_id, .Running}
+				_ = hosted_ledger_save(env.data_dir, record)
+				return e.pid, true, ""
+			}
+			held = true // an exited tombstone, an older generation, or an entry spawned without meta
+			break
 		}
-		held = true // an exited tombstone, an older generation, or an entry spawned without meta
-		break
+		// A surviving daemon keeps an exited entry for an hour, and one without REQ-VOICE-2 refuses to
+		// spawn over it; a live one is the run this start replaces. Its exit reaches the kind through the
+		// daemon's ChildExited or the next pass, under ITS generation.
+		if held do _ = env.daemon.close(env.daemon.data, spec.key)
 	}
-	// A surviving daemon keeps an exited entry for an hour, and one without REQ-VOICE-2 refuses to
-	// spawn over it; a live one is the run this start replaces. Its exit reaches the kind through the
-	// daemon's ChildExited or the next pass, under ITS generation.
-	if held do _ = env.daemon.close(env.daemon.data, spec.key)
 	if spec.ready != nil {
 		if refused := spec.ready(spec.ready_data); refused != "" do return 0, false, refused
 	}
+	sync.mutex_guard(lock)
+	daemon_id, reachable := env.daemon.identity(env.daemon.data) // the daemon may have been replaced meanwhile
+	if !reachable do return 0, false, "pty_host_unreachable"
 	record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, {}, daemon_id, .Spawning}
 	if !hosted_ledger_save(env.data_dir, record) do return 0, false, "storage_failed"
 	meta := hosted_meta_json(a.kind, spec.generation, spec.spec_digest)
@@ -489,7 +502,12 @@ Hosted_Pass :: struct {
 // hosted_reconcile_pass runs the table for one kind and acts on it. ok=false when the daemon or its
 // roster could not be read: then nothing was touched, because without a complete roster a live
 // process and a dead one look the same.
+//
+// The whole pass, roster read to last action, holds the kind's lock: a spawn landing between the read
+// and an action would otherwise be judged by a roster that predates it, and a restart over a tombstone
+// would be closed as the tombstone (hosted_spawn).
 hosted_reconcile_pass :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, probe: Hosted_Identity_Probe = hosted_identity_probe) -> (pass: Hosted_Pass, ok: bool) {
+	sync.mutex_guard(hosted_kind_lock(a.kind))
 	daemon_id, reachable := env.daemon.identity(env.daemon.data)
 	if !reachable do return {}, false
 	roster, listed := env.daemon.list(env.daemon.data)
@@ -538,15 +556,38 @@ hosted_reconcile_pass :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, probe: Hoste
 
 // hosted_exited is the exit path outside a pass (the daemon's ChildExited, the sweep, a refused kill):
 // the kind reports, and the record of that run is dropped. A record of a NEWER generation (a restart
-// that already wrote its own) is kept.
+// that already wrote its own) is kept. Under the kind's lock, so the record read and its removal cannot
+// straddle a spawn's ledger write.
 hosted_exited :: proc(data_dir: string, a: ^Hosted_Adapter, key: string, exit: Hosted_Exit) -> bool {
+	sync.mutex_guard(hosted_kind_lock(a.kind))
 	reported, generation := a.on_exited(a, key, -1, exit)
 	if !reported do return false
+	hosted_health_forget(a.kind, key)
 	if r, found := hosted_ledger_get(data_dir, a.kind, key); found && r.generation <= generation {
 		hosted_ledger_delete(data_dir, a.kind, key)
-		hosted_health_forget(a.kind, key)
 	}
 	return true
+}
+
+// ── Kind lock ───────────────────────────────────────────────────────────────
+
+@(private = "file")
+hosted_kind_locks_mu: sync.Mutex
+@(private = "file")
+hosted_kind_locks: map[string]^sync.Mutex // one per kind: bounded by the adapters compiled in
+
+// hosted_kind_lock serialises everything that reads the daemon and then acts on one kind's processes:
+// hosted_spawn's two sections, a whole hosted_reconcile_pass and hosted_exited. Not reentrant: an
+// adapter callback must never call back into those. Lock order: kind lock, then the kind's own locks
+// (the session map, the exit queue).
+hosted_kind_lock :: proc(kind: string) -> ^sync.Mutex {
+	sync.mutex_guard(&hosted_kind_locks_mu)
+	heap := runtime.default_allocator()
+	if hosted_kind_locks == nil do hosted_kind_locks = make(map[string]^sync.Mutex, allocator = heap)
+	if lock, found := hosted_kind_locks[kind]; found do return lock
+	lock := new(sync.Mutex, heap)
+	hosted_kind_locks[strings.clone(kind, heap)] = lock
+	return lock
 }
 
 // ── Daemon identity watch ───────────────────────────────────────────────────
@@ -597,9 +638,22 @@ hosted_gate :: proc(kick: proc() = bridge_shell_session_reconcile_now, timeout :
 		if !hosted_gate_state.waiting do hosted_gate_state.waiting, hosted_gate_state.waiting_since = true, time.tick_now()
 		late = hosted_gate_state.unreachable && time.tick_since(hosted_gate_state.waiting_since) >= timeout
 	}
-	if kick != nil do thread.run(kick)
+	// One kick in flight at a time: a retry storm during a long reconcile starts one thread, not one per
+	// refused request.
+	if kick != nil {
+		if _, won := sync.atomic_compare_exchange_strong(&hosted_gate_kicking, false, true); won {
+			thread.run_with_data(transmute(rawptr)kick, proc(data: rawptr) {
+				kick := transmute(proc())data
+				kick()
+				sync.atomic_store(&hosted_gate_kicking, false)
+			})
+		}
+	}
 	return "pty_host_unreachable" if late else "bridge_reconciling"
 }
+
+@(private = "file")
+hosted_gate_kicking: bool
 
 // hosted_gate_record is what a reconcile attempt tells the gate: completed opens it for good.
 hosted_gate_record :: proc(completed, unreachable: bool) {

@@ -1148,6 +1148,11 @@ bridge_shell_session_reconcile_now :: proc() {
 
 	bridge_shell_session_reconcile(&bridge_shell_session_map, reply.agents, data_dir)
 	// Apps: the hosted-process core decides from its own complete roster read, and opens the gate.
+	//
+	// When that pass fails, the inventory and the kill-intent resolution below are skipped too, on
+	// purpose: both reason from the session map, which then lacks the apps that survived the restart.
+	// An inventory without them would have the Hub reap live apps, and the resolver would discard an
+	// old kill intent for an app it cannot see. The gate stays closed, so the next attempt runs both.
 	if !bridge_hosted_reconcile_apps(&bridge_shell_session_map, data_dir) do return
 
 	// REQ-SHELL-10: hand the hub this bridge's WHOLE live truth, so it can diff its

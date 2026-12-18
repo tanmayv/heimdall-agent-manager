@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:os"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 @(private = "file")
@@ -171,6 +172,118 @@ test_hosted_spawn_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, "pty_host_unreachable")
 	_, _, code = hosted_spawn(&env, &a, {key = "bad key", generation = 0, request = &req})
 	testing.expect_value(t, code, "invalid_payload")
+}
+
+// A reconcile pass that read the roster before a spawn landed must not judge that spawn by it: a
+// restart over a tombstone would be closed as the tombstone, and a brand-new start (no intent yet)
+// forgotten. The fake daemon starts a spawn on another thread in the middle of the pass's roster read.
+@(private = "file")
+Interleave :: struct {
+	env:        ^Hosted_Env,
+	adapter:    ^Hosted_Adapter,
+	key:        string,
+	generation: int,
+	pid:        i32,
+	code:       string,
+	done:       bool,
+	th:         ^thread.Thread,
+}
+
+@(private = "file")
+Interleave_Kind :: struct {
+	intents:  map[string]int,
+	reported: map[string]int, // key -> generation reported
+	mu:       sync.Mutex,
+}
+
+@(private = "file")
+interleave_adapter :: proc(k: ^Interleave_Kind) -> Hosted_Adapter {
+	return {
+		kind = "toy", data = k,
+		hub_intents = proc(a: ^Hosted_Adapter) -> []Hosted_Intent {
+			k := (^Interleave_Kind)(a.data)
+			sync.mutex_guard(&k.mu)
+			out := make([dynamic]Hosted_Intent, context.temp_allocator)
+			for key, generation in k.intents do append(&out, Hosted_Intent{key = key, generation = generation})
+			return out[:]
+		},
+		on_adopt = proc(a: ^Hosted_Adapter, key: string, generation: int, pid: i32) -> bool { return true },
+		on_exited = proc(a: ^Hosted_Adapter, key: string, generation: int, exit: Hosted_Exit) -> (bool, int) {
+			k := (^Interleave_Kind)(a.data)
+			sync.mutex_guard(&k.mu)
+			k.reported[key] = generation
+			return true, generation
+		},
+		health = proc(a: ^Hosted_Adapter, key: string) -> Hosted_Health { return .Alive },
+	}
+}
+
+@(private = "file")
+interleave_hook :: proc(d: ^Hosted_Fake_Daemon) {
+	job := (^Interleave)(d.on_list_data)
+	job.th = thread.create(proc(th: ^thread.Thread) {
+		job := (^Interleave)(th.data)
+		req := Pty_Host_Spawn_Request{instance = job.key}
+		pid, _, code := hosted_spawn(job.env, job.adapter, {key = job.key, generation = job.generation, spec_digest = "x", request = &req})
+		job.pid, job.code = pid, code
+		sync.atomic_store(&job.done, true)
+		free_all(context.temp_allocator)
+	})
+	job.th.data = job
+	thread.start(job.th)
+	// Long enough for an unserialised spawn to land before the pass reads the ledger.
+	for _ in 0 ..< 60 {
+		if sync.atomic_load(&job.done) do break
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+@(test)
+test_hosted_pass_is_serialised_against_spawn :: proc(t: ^testing.T) {
+	dir := fmt.tprintf("%s/.cache/heimdall-tests/hosted-interleave-%d", os.get_env("HOME", context.temp_allocator), os.get_pid())
+	vcs_test_rm(dir)
+	defer vcs_test_rm(dir)
+	d: Hosted_Fake_Daemon
+	hosted_fake_daemon_init(&d)
+	defer hosted_fake_daemon_destroy(&d)
+	env := Hosted_Env{dir, hosted_fake_daemon(&d)}
+	k := Interleave_Kind{intents = make(map[string]int, allocator = context.temp_allocator), reported = make(map[string]int, allocator = context.temp_allocator)}
+	a := interleave_adapter(&k)
+
+	// 1. Restart over a tombstone: generation 0 crashed; the Hub's restart to 1 lands mid-pass.
+	req := Pty_Host_Spawn_Request{instance = "k1"}
+	_, _, code := hosted_spawn(&env, &a, {key = "k1", generation = 0, request = &req})
+	testing.expect_value(t, code, "")
+	k.intents["k1"] = 0
+	testing.expect(t, hosted_fake_daemon_kill(&d, "k1"))
+	job := Interleave{env = &env, adapter = &a, key = "k1", generation = 1}
+	d.on_list, d.on_list_data = interleave_hook, &job
+	_, ok := hosted_reconcile_pass(&env, &a, gone)
+	testing.expect(t, ok)
+	thread.join(job.th)
+	thread.destroy(job.th)
+	testing.expect_value(t, job.code, "")
+	pid, live := hosted_fake_daemon_pid(&d, "k1")
+	testing.expectf(t, live && pid == job.pid, "the new generation runs: %d live=%v, spawned %d", pid, live, job.pid)
+	r, recorded := hosted_ledger_get(dir, "toy", "k1")
+	testing.expect(t, recorded && r.generation == 1 && r.state == .Running && r.identity.pid == job.pid, fmt.tprint(r))
+	reported_gen, reported := k.reported["k1"]
+	testing.expect(t, reported && reported_gen == 0, "the crashed generation's exit is the one reported")
+
+	// 2. A brand-new start, its intent not recorded yet: never forgotten by a pass that raced it.
+	fresh := Interleave{env = &env, adapter = &a, key = "k2", generation = 0}
+	d.on_list, d.on_list_data = interleave_hook, &fresh
+	_, ok = hosted_reconcile_pass(&env, &a, gone)
+	testing.expect(t, ok)
+	thread.join(fresh.th)
+	thread.destroy(fresh.th)
+	testing.expect_value(t, fresh.code, "")
+	r, recorded = hosted_ledger_get(dir, "toy", "k2")
+	testing.expect(t, recorded && r.state == .Running && r.identity.pid == fresh.pid, fmt.tprint(r))
+	_, live = hosted_fake_daemon_pid(&d, "k2")
+	testing.expect(t, live)
+	_, reported = k.reported["k2"]
+	testing.expect(t, !reported)
 }
 
 @(test)
