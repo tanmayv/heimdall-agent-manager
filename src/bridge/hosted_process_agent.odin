@@ -23,6 +23,7 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -72,9 +73,48 @@ agent_hosted_adapter :: proc(pass: ^Agent_Hosted_Pass = nil) -> Hosted_Adapter {
 	return {
 		kind = AGENT_HOSTED_KIND, data = pass,
 		hub_intents = agent_hosted_intents, on_adopt = agent_hosted_adopt, on_exited = agent_hosted_exited, health = agent_hosted_health,
-		claim = agent_hosted_claim, release = agent_hosted_release,
+		claim = agent_hosted_claim, release = agent_hosted_release, defer_exit = agent_hosted_defer_exit,
 		strict_exit = true,
 	}
+}
+
+// An ACP (pipe-hosted) child's exit is acp_runtime_reconcile's: it re-attaches or recovers the
+// session under the same run, or reports it lost (acp_runtime_lost_status). The pass leaves the
+// daemon entry and the record to it (agent_hosted_acp_exit_handed_on drops the record).
+@(private = "file")
+agent_hosted_defer_exit :: proc(a: ^Hosted_Adapter, key: string, generation: int) -> bool {
+	return agent_hosted_pipe_hosted(key, generation)
+}
+
+// agent_hosted_pipe_hosted: whether this run of the instance is a pipe-hosted (ACP) launch, from its
+// launch record, or for a launch from before the ledger, from the ACP journal of its launch epoch.
+agent_hosted_pipe_hosted :: proc(key: string, run: int) -> bool {
+	if launch, _, found := agent_hosted_launch_of(key, run); found {
+		return contracts.runtime_transport_capabilities(launch.transport).pipe_hosted
+	}
+	epoch := bridge_agent_instance_launch_epoch(key)
+	defer delete(epoch)
+	if epoch == "" do return false
+	base := bridge_shell_data_dir()
+	defer delete(base)
+	path, ok := acp_state_path(base, key, epoch)
+	defer delete(path)
+	return ok && os.exists(path)
+}
+
+// agent_hosted_acp_exit_handed_on: an ACP terminal path (lost, stop confirmed, terminal checkpoint)
+// reported the instance's current run as ended. Its launch is fenced and its record dropped, so no
+// pass decides it again. The caller may hold the instance's lifecycle lock and acp_runtime_mu (both
+// before the kind lock; a pass never takes acp_runtime_mu).
+agent_hosted_acp_exit_handed_on :: proc(instance: string) {
+	run := bridge_agent_instance_run_count(instance)
+	if run <= 0 do return
+	if rec, found := bridge_agent_run_record(instance, run, context.temp_allocator); found {
+		if bridge_agent_launch_mark_exit_reported(instance, rec.token_hash) && bridge_agent_exit_observer != nil {
+			bridge_agent_exit_observer(instance, run, false)
+		}
+	}
+	agent_hosted_forget(instance, run)
 }
 
 // agent_hosted_env is where agents run: this bridge's data dir and daemon. Temp.
@@ -186,14 +226,33 @@ bridge_hosted_reconcile_agents :: proc(data_dir: string) -> bool {
 	env := Hosted_Env{data_dir, hosted_daemon_provider()}
 	pass, ok := hosted_reconcile_pass(&env, &adapter)
 	if ok && pass != {} do fmt.println("hosted: agent pass —", pass)
+	if agent_hosted_before_publish != nil do agent_hosted_before_publish()
 	// The kind lock is released: publish under each instance's lifecycle lock, as ChildExited does.
+	// A launch may have landed in between: only a run that is still the instance's current launch is
+	// restored and published; a newer one is never overwritten with the dead run's state.
 	for e in decided.exits {
 		lifecycle := bridge_agent_lifecycle_enter(e.key)
-		agent_hosted_restore(e.key, e.run, e.pid, e.rec, e.launch, e.has_launch, alive = false)
-		_ = bridge_agent_publish_exit_bound(e.key, e.pid, e.code, e.run)
+		if agent_hosted_still_current(e.key, e.run, e.rec.token_hash) {
+			agent_hosted_restore(e.key, e.run, e.pid, e.rec, e.launch, e.has_launch, alive = false)
+			_ = bridge_agent_publish_exit_bound(e.key, e.pid, e.code, e.run)
+		} else {
+			fmt.println("hosted: agent exit superseded before it was published —", e.key, "run", e.run)
+		}
 		bridge_agent_lifecycle_leave(lifecycle)
 	}
 	return ok
+}
+
+// agent_hosted_before_publish runs between a pass and its publishing. Tests only.
+agent_hosted_before_publish: proc()
+
+// agent_hosted_still_current: the run is the instance's current one and its launch is the same,
+// still valid and not yet handed on.
+@(private = "file")
+agent_hosted_still_current :: proc(key: string, run: int, token_hash: string) -> bool {
+	if bridge_agent_instance_run_count(key) != run do return false
+	rec, found := bridge_agent_run_record(key, run, context.temp_allocator)
+	return found && rec.token_hash == token_hash && rec.invalidated_at_unix_ms == 0 && !rec.exit_reported
 }
 
 // What the Hub wants running here, as this bridge knows it without asking: the current run of every

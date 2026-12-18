@@ -86,7 +86,59 @@ agent_conformance_start :: proc(c: ^Agent_Conformance, key: string, generation: 
 	sync.mutex_unlock(&bridge_runtime_mutex)
 	bridge_runtime_set_pty_process_alive(key, true)
 	bridge_startup_spawned(key, issue.plaintext_token, pid)
+	if c.fake != nil && c.transport == "acp" {
+		// A real spawn records the child's OS identity (bridge_agent_remember_process); the fake's
+		// pids are outside every OS range, so record one as a spawn would. ACP's own loss check
+		// (bridge_agent_roster_loss_confirmed) needs it.
+		hash := bridge_local_hash_token(issue.plaintext_token)
+		defer delete(hash)
+		sync.mutex_lock(&bridge_local_token_mutex)
+		for &rec in bridge_local_token_records do if rec.token_hash == hash do rec.process_identity = {pid = pid, start = 1}
+		bridge_agent_token_store_save_locked()
+		sync.mutex_unlock(&bridge_local_token_mutex)
+	}
 	return pid, ""
+}
+
+// agent_conformance_acp_reconcile is what bridge_agent_instance_reconcile_now does for ACP after a
+// complete Hub list: acp_runtime_reconcile over the daemon's pipe list. The Hub's intents are this
+// bridge's current runs (none was stopped by a user in the kit).
+@(private = "file")
+agent_conformance_acp_reconcile :: proc(c: ^Agent_Conformance) -> bool {
+	pipes := make([dynamic]Pty_Host_Pipe_Info, context.temp_allocator)
+	if c.fake != nil {
+		sync.mutex_lock(&c.fake.mu)
+		for e in c.fake.entries {
+			append(&pipes, Pty_Host_Pipe_Info {
+				instance = strings.clone(e.key, context.temp_allocator), generation = fmt.tprintf("pg_%d", e.pid), pid = e.pid,
+				alive = e.alive, has_exit_code = !e.alive, exit_code = e.code,
+				meta_json = strings.clone(e.meta, context.temp_allocator), has_meta = e.meta != "",
+			})
+		}
+		sync.mutex_unlock(&c.fake.mu)
+	} else {
+		frame := pty_host_encode_pipe_request({kind = .List})
+		defer delete(frame)
+		reply, listed := pty_host_request_deadline(c.socket, frame, 2000)
+		defer pty_host_reply_delete(reply)
+		if !listed || reply.kind != .Pipe_List do return false
+		for p in reply.pipes {
+			row := p
+			row.instance, row.generation, row.meta_json = strings.clone(p.instance, context.temp_allocator), strings.clone(p.generation, context.temp_allocator), strings.clone(p.meta_json, context.temp_allocator)
+			append(&pipes, row)
+		}
+	}
+	intents := make(map[string]ACP_Hub_Intent, allocator = context.temp_allocator)
+	sync.mutex_lock(&bridge_local_token_mutex)
+	ids := make([dynamic]string, context.temp_allocator)
+	for rec in bridge_local_token_records do append(&ids, strings.clone(rec.agent_instance_id, context.temp_allocator))
+	sync.mutex_unlock(&bridge_local_token_mutex)
+	for id in ids {
+		run := bridge_agent_instance_run_count(id)
+		intents[id] = {epoch = "ep_1", transport = "acp", run_count = run, provider = "claude", profile = profile_effective_id("claude", "")}
+	}
+	_ = acp_runtime_reconcile(c.socket, pipes[:], intents)
+	return true
 }
 
 // A bridge restart: memory gone, the token store re-read from disk, the gate closed.
@@ -116,8 +168,11 @@ agent_conformance_harness :: proc(c: ^Agent_Conformance, prefix: string) -> Host
 		},
 		restart_bridge = proc(h: ^Hosted_Conformance) { agent_conformance_restart() },
 		reconcile = proc(h: ^Hosted_Conformance) -> bool {
-			ok := bridge_hosted_reconcile_agents((^Agent_Conformance)(h.data).dir)
+			c := (^Agent_Conformance)(h.data)
+			ok := bridge_hosted_reconcile_agents(c.dir)
 			hosted_gate_record(ok, !ok)
+			// On a reconnect the ACP reconcile runs too; the pass leaves ACP exits to it.
+			if ok && c.transport == "acp" do ok = agent_conformance_acp_reconcile(c)
 			return ok
 		},
 		kill = proc(h: ^Hosted_Conformance, key: string) {
@@ -364,6 +419,117 @@ test_agent_hosted_outage_death_reported_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.exits[key], 1)
 	_, still := hosted_fake_daemon_pid(&fake, key)
 	testing.expect(t, !still, "the unowned tombstone is closed")
+}
+
+// An ACP child that died with a tombstone while the bridge was away is acp_runtime_reconcile's:
+// the pass publishes nothing, leaves the daemon entry for ACP's own check and recovery, and keeps
+// the record; ACP's terminal path hands it on once and the next pass closes the entry quietly.
+// A launch from before the ledger is recognised by its ACP journal.
+@(test)
+test_agent_hosted_acp_exit_left_to_acp_reconcile :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	c: Agent_Conformance
+	fake: Hosted_Fake_Daemon
+	saved, previous_daemon, previous_records := agent_conformance_setup(&c, &fake, "acpdefer", "acp")
+	defer agent_conformance_teardown(&c, saved, previous_daemon, previous_records)
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	hosted_gate_record(true, false)
+	key := "inst_acpdefer_1"
+	pid, code := agent_conformance_start(&c, key, 0)
+	testing.expect(t, code == "" && pid > 0, code)
+
+	agent_conformance_restart()
+	_ = hosted_fake_daemon_kill(&fake, key, 1)
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, c.exits[key], 0)
+	_, entry_alive := hosted_fake_daemon_pid(&fake, key)
+	held := false
+	sync.mutex_lock(&fake.mu)
+	for e in fake.entries do if e.key == key do held = true
+	sync.mutex_unlock(&fake.mu)
+	testing.expect(t, held && !entry_alive, "the tombstone stays for ACP's check")
+	_, recorded := hosted_ledger_get(c.dir, AGENT_HOSTED_KIND, key)
+	testing.expect(t, recorded, "the record stays until ACP hands the exit on")
+	snap, _ := bridge_runtime_instance_snapshot(key)
+	testing.expect(t, snap.process_exit.pid == 0 && snap.runtime_status != "failed", "no terminal status from the pass")
+
+	// ACP decides (here: lost, its journal is gone): one exit, record dropped, entry closed next pass.
+	testing.expect(t, agent_conformance_acp_reconcile(&c))
+	testing.expect_value(t, c.exits[key], 1)
+	_, recorded = hosted_ledger_get(c.dir, AGENT_HOSTED_KIND, key)
+	testing.expect(t, !recorded)
+	testing.expect(t, agent_conformance_acp_reconcile(&c))
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, c.exits[key], 1)
+	_, still := hosted_fake_daemon_pid(&fake, key)
+	testing.expect(t, !still)
+
+	// Before the ledger: no record, but an ACP journal for the launch epoch -> still deferred.
+	legacy := "inst_acpdefer_2"
+	_ = bridge_agent_token_issue(legacy, fmt.tprintf("hit_%s~ep_1", legacy), .Agent, 1)
+	path, path_ok := acp_state_path(c.dir, legacy, "ep_1")
+	defer delete(path)
+	testing.expect(t, path_ok)
+	slash := strings.last_index_byte(path, '/')
+	_ = bridge_make_directory_all(path[:slash])
+	testing.expect(t, bridge_retry_atomic_write(path, transmute([]byte)string("{}")))
+	hosted_fake_daemon_hold(&fake, legacy, 4_399_000, false, "", 1)
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	testing.expect_value(t, c.exits[legacy], 0)
+	_, legacy_pid_alive := hosted_fake_daemon_pid(&fake, legacy)
+	held = false
+	sync.mutex_lock(&fake.mu)
+	for e in fake.entries do if e.key == legacy do held = true
+	sync.mutex_unlock(&fake.mu)
+	testing.expect(t, held && !legacy_pid_alive, "a legacy ACP tombstone is ACP's too")
+}
+
+// A launch of run N+1 landing between a pass and its publishing keeps its own state: the dead run's
+// exit is dropped, and the new run's later exit still publishes.
+@(test)
+test_agent_hosted_stale_exit_does_not_clobber_a_newer_launch :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	c: Agent_Conformance
+	fake: Hosted_Fake_Daemon
+	saved, previous_daemon, previous_records := agent_conformance_setup(&c, &fake, "stale", "pty")
+	defer agent_conformance_teardown(&c, saved, previous_daemon, previous_records)
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	hosted_gate_record(true, false)
+	key := "inst_stale_1"
+	old_pid, code := agent_conformance_start(&c, key, 0) // run 1
+	testing.expect(t, code == "" && old_pid > 0, code)
+
+	agent_conformance_restart()
+	hosted_gate_record(true, false)
+	_ = hosted_fake_daemon_kill(&fake, key, 1)
+	@(static) new_pid: i32
+	agent_hosted_before_publish = proc() {
+		pid, code := agent_conformance_start(agent_conformance_current, "inst_stale_1", 1) // run 2
+		if code == "" do new_pid = pid
+	}
+	defer agent_hosted_before_publish = nil
+	testing.expect(t, bridge_hosted_reconcile_agents(c.dir))
+	agent_hosted_before_publish = nil
+	testing.expect(t, new_pid > 0 && new_pid != old_pid)
+	testing.expect_value(t, c.exits[key], 0)
+	snap, _ := bridge_runtime_instance_snapshot(key)
+	testing.expect(t, snap.startup.pty_pid == new_pid && snap.startup.rec.run_count == 2 && snap.process_exit.pid == 0, fmt.tprint(snap.startup.pty_pid, snap.startup.rec.run_count))
+
+	// The new run's own exit is still published, bound to it.
+	_ = hosted_fake_daemon_kill(&fake, key, 3)
+	observe := proc(id: string) -> Bridge_Instance_Probe_Result {
+		pid, _ := hosted_fake_daemon_pid(agent_conformance_current.fake, id)
+		return {agent_instance_id = id, state = "exited", pid = pid, exit_code = i32(3)}
+	}
+	bridge_pty_host_publish_agent_exit(key, 3, observe)
+	testing.expect_value(t, c.exits[key], 1)
+	status := bridge_instance_status_json(key)
+	defer delete(status)
+	testing.expectf(t, strings.contains(status, fmt.tprintf(`"pid":%d,"exit_code":3,"run_count":2`, new_pid)), "%s", status)
 }
 
 // A launch, wake or input before the first pass is refused with the retriable gate code, and only

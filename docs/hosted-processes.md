@@ -70,6 +70,9 @@ only tries; a busy key is kept for the next pass.
    - `health(key)`: the kind's readiness probe, three-state. Map a timeout to `Unknown`.
    - `unknown_grace`: how long `Unknown` is tolerated before `Force_Restart` (0: never).
    - optional `claim` / `release` (a non-blocking per-key lock) and `strict_exit` (above).
+   - optional `defer_exit(key, generation)`: true when another owner inside the kind decides this
+     exit (an ACP child's recovery). The pass then keeps the key: no report, the daemon entry and the
+     record stay, and that owner drops the record with `hosted_forget_run` once it reported.
 3. **Start only through `hosted_spawn`.** Put whatever must hold after the old process is gone (a port
    it let go of, a one-shot claim) in `ready`. Gate the start command with `hosted_gate`.
 4. **Route every exit through `hosted_exited`**, and call `hosted_reconcile_pass` for the kind from
@@ -97,7 +100,7 @@ Runs today:
 | `test_hosted_conformance_kit_on_a_minimal_adapter` | in-memory, a toy adapter (proves the kit and the core) |
 | `test_app_hosted_conformance` | in-memory, the app adapter |
 | `test_app_hosted_conformance_live` | a real `ham-pty-host` (`-define:HEIMDALL_PTY_LIVENESS_LIVE_TEST=true`, binary in `HEIMDALL_HAM_PTY_HOST_BIN`) |
-| `test_agent_hosted_conformance_pty`, `_acp` | in-memory, the agent adapter (PTY and pipe children) |
+| `test_agent_hosted_conformance_pty`, `_acp` | in-memory, the agent adapter (PTY and pipe children; the ACP harness runs `acp_runtime_reconcile` after each pass, as a reconnect does) |
 | `test_agent_hosted_conformance_live` | a real `ham-pty-host`, both transports (same opt-in) |
 
 ## Apps
@@ -131,10 +134,15 @@ Runs today:
   transport and `pty_process_alive`, so the daemon's later `ChildExited` is published
   (`bridge_pty_host_publish_agent_exit`) and activity and wakes work. An ACP child is only `starting`
   here; its session re-attach stays in `acp_runtime_reconcile` (launch_epoch semantics unchanged).
-- Exits: a tombstone's exit is published like a `ChildExited`, generation-bound (`process_exit{pid,
-  exit_code, run_count}`, reason `pty_child_exited`). The pass collects them and publishes after it lets
-  go of the kind lock (publishing reaches the ACP dispatcher's lock, which an ACP recovery holds while it
-  spawns). An exit with no tombstone has no code the Hub accepts: it is recorded locally and resolved by
+- Exits (PTY): a tombstone's exit is published like a `ChildExited`, generation-bound
+  (`process_exit{pid, exit_code, run_count}`, reason `pty_child_exited`). The pass collects them and
+  publishes after it lets go of the kind lock, and only when the run is still the instance's current,
+  valid, unreported launch (a launch of a newer run may land in between and is never overwritten).
+- Exits (ACP): `defer_exit` leaves every pipe-hosted launch (from its launch record, or for a launch
+  from before the ledger, from the ACP journal of its launch epoch) to `acp_runtime_reconcile`, which
+  re-attaches, recovers under the same run, or reports it lost. Its terminal paths (lost and closed,
+  stop confirmed, terminal checkpoint) fence the launch and drop the record
+  (`agent_hosted_acp_exit_handed_on`); after that the pass closes the tombstone without reporting. An exit with no tombstone has no code the Hub accepts: it is recorded locally and resolved by
   the Hub's own probe (`missing_from_pty_roster`); `agent_hosted_report_lost` is where a prompt hint goes.
   Each launch's exit is fenced once in the token store (`exit_reported`, per token hash: a bot's idle
   restart and an ACP recovery reuse the run under a new token).

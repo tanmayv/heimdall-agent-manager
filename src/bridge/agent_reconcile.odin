@@ -224,8 +224,11 @@ bridge_agent_instance_reconcile_now :: proc() {
 		// A stop, not a crash: the child's exit is published as "stopped", never "failed".
 		bridge_runtime_mark_stop_intent(id)
 		if !bridge_pty_host_close(socket, id) {
+			// A failed close proves nothing; the next reconnect tries again. The intent must not
+			// outlive the attempt: within its TTL it would fence a relaunch or an ACP recovery.
+			bridge_runtime_clear_stop_intent(id)
 			bridge_agent_lifecycle_leave(lifecycle)
-			continue // a failed close proves nothing; the next reconnect tries again
+			continue
 		}
 		fmt.println("bridge agent reconcile: reaped stopped instance", id)
 		bridge_agent_token_invalidate_instance(id)

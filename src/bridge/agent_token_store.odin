@@ -527,18 +527,17 @@ bridge_agent_launch_exit_reported :: proc(id, token_hash: string) -> bool {
 	return false
 }
 
-// bridge_agent_launch_mark_exit_reported fences one launch's exit (persisted). false when this
-// bridge holds no such launch.
+// bridge_agent_launch_mark_exit_reported fences one launch's exit (persisted). true only when this
+// call set the fence: false when it was already set, or this bridge holds no such launch.
 bridge_agent_launch_mark_exit_reported :: proc(id, token_hash: string) -> bool {
 	if id == "" || token_hash == "" do return false
 	sync.mutex_lock(&bridge_local_token_mutex)
 	defer sync.mutex_unlock(&bridge_local_token_mutex)
 	for &rec in bridge_local_token_records {
 		if rec.agent_instance_id != id || rec.token_hash != token_hash do continue
-		if !rec.exit_reported {
-			rec.exit_reported = true
-			bridge_agent_token_store_save_locked()
-		}
+		if rec.exit_reported do return false
+		rec.exit_reported = true
+		bridge_agent_token_store_save_locked()
 		return true
 	}
 	return false

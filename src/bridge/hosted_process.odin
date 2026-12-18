@@ -325,6 +325,9 @@ Hosted_Health :: enum {
 //                before it takes the kind lock.
 //   strict_exit: an exit nobody observed is reported only on proof that the process is gone. A
 //                record on a replaced daemon and an unreadable identity are kept and asked again.
+//   defer_exit:  optional. true: this exit belongs to another owner inside the kind (an ACP child's
+//                recovery): the pass neither reports it nor closes the daemon entry, and keeps the
+//                record. That owner reports it and drops the record (hosted_forget_run).
 Hosted_Adapter :: struct {
 	kind:          string,
 	data:          rawptr,
@@ -334,6 +337,7 @@ Hosted_Adapter :: struct {
 	health:        proc(a: ^Hosted_Adapter, key: string) -> Hosted_Health,
 	claim:         proc(a: ^Hosted_Adapter, key: string) -> (handle: rawptr, ok: bool),
 	release:       proc(a: ^Hosted_Adapter, handle: rawptr),
+	defer_exit:    proc(a: ^Hosted_Adapter, key: string, generation: int) -> bool,
 	unknown_grace: time.Duration, // how long Unknown is tolerated before a forced restart
 	strict_exit:   bool,
 }
@@ -587,6 +591,10 @@ hosted_reconcile_pass :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, probe: Hoste
 			_ = hosted_ledger_save(env.data_dir, record)
 			pass.adopted += 1
 		case .Report_Exited:
+			if a.defer_exit != nil && a.defer_exit(a, d.key, d.generation) {
+				pass.kept += 1 // its owner decides: no report, the entry and the record stay
+				continue
+			}
 			if reported, _ := a.on_exited(a, d.key, d.generation, d.exit); reported {
 				pass.exited += 1
 				fmt.println("hosted: reported exit —", a.kind, d.key, "generation", d.generation, "lost" if d.exit.lost else "")

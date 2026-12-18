@@ -126,6 +126,9 @@ acp_runtime_lost_status :: proc(instance: string, closed: bool, reason: string =
     // reattach or respawn): the agent is gone, so it must not keep a launch record
     // that holds the auto-update quiet window (T16d).
     if closed do bridge_runtime_remove_launch(instance)
+    // The ACP child's exit is this path's to report (the hosted agent pass defers it here): fence the
+    // launch and drop its ledger record, so no pass decides it again.
+    if closed do agent_hosted_acp_exit_handed_on(instance)
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance do bridge_runtime_replace_acp_error(&inst, reason)
     sync.mutex_unlock(&bridge_runtime_mutex)
@@ -388,6 +391,7 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                     bridge_agent_token_invalidate_instance(id)
                     bridge_runtime_set_pty_process_alive(id, false)
                     bridge_runtime_set_status(id, "stopped", "idle", .acp_stop_confirmed)
+                    agent_hosted_forget_all(id)
                 }
             }
             acp_runtime_leave_lifecycle(lifecycle); continue
@@ -434,6 +438,7 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                 closed := absent_confirmed || matching_child && !pipe.alive
                 if closed do bridge_runtime_set_pty_process_alive(id, false)
                 bridge_runtime_set_status(id, "stopped" if closed else "blocked", "idle", .acp_terminal_checkpoint)
+                if closed do agent_hosted_acp_exit_handed_on(id)
                 sync.mutex_lock(&bridge_runtime_mutex)
                 fault, _ := acp_fault_record_get(r.d.fault)
                 for &inst in bridge_runtime_instances do if inst.agent_instance_id == id do bridge_runtime_replace_acp_error(&inst, r.d.error, fault)
