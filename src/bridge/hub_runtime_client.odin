@@ -3104,7 +3104,7 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	// REQ-SBX-2: a sandbox launch registers its launch (the spawn wraps the argv and
 	// the wrapper's attach adopts the channel); PTY only, fail closed otherwise.
 	if mode := extract_json_string(command_json, "execution_mode", ""); mode == SANDBOX_EXECUTION_MODE {
-		if requested_transport != "pty" do return false, "sandbox_unavailable: sandboxed agents run on the PTY transport only", bridge_error(.agent_launch_failed, .unsupported)
+		if !contracts.runtime_transport_capabilities(requested_transport).sandbox_launch do return false, "sandbox_unavailable: this runtime transport cannot be sandboxed", bridge_error(.agent_launch_failed, .unsupported)
 		if !bridge_sandbox_prepare_launch(instance_id, command_json, agent_issue.plaintext_token, run_dir) do return false, "sandbox_unavailable: cannot prepare the sandbox launch", bridge_error(.agent_launch_failed, .unsupported)
 	}
 	// Conditional, per-hash bootstrap (BRG-1..BRG-4): build the per-instance
