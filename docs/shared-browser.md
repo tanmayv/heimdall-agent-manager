@@ -91,7 +91,17 @@ tab. Desktop sessions are not recorded (their pages are the desktop app's).
   | still there, same owner | re-adopted: a session attached to that tab (not a new one), owner, instance and holder restored, announced again. It stays pending until the session opened. |
   | still there, can't be owned here (the bridge has another owner now, no free slot) | closed if Heimdall opened it; let go if it is an agent's own shared tab (never closed) |
   | gone | dropped |
+  | the bridge's enrolled owner cannot be read (keystore not readable yet, enrollment not committed) | stays pending; an unknown owner never closes a tab |
   | browser slow, foreign, or absent while its daemon entry lives | stays pending; tried again with backoff (and on the next Hub connect) |
+
+- **Holder changes** are written right after the Hub message that made them
+  (a person taking control is on disk before the next message is handled).
+- **An unreadable ledger** (it exists but does not parse) is renamed to
+  `browser-sessions.json.unreadable-<unix time>` and logged as an ERROR; the
+  bridge starts without it, so that run's tabs are not protected from agents.
+  Refusing every tab instead would block agents' own tabs with nothing that
+  could ever tell them apart again. Writes are atomic, so this needs a damaged
+  disk or a hand edit.
 
 - **A restored viewer holder** means a person had the tab. Control stays theirs
   until a viewer attaches again, after which the usual rule applies (the last

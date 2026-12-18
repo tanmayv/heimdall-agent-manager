@@ -18,7 +18,8 @@ package main
 //              be re-adopted (the bridge has another owner now, no free slot) is closed when it is a tab
 //              Heimdall opened, and let go when it is an agent's own shared tab. One that is gone is
 //              dropped. A browser that cannot be read (slow, foreign, or absent while its daemon entry
-//              lives) leaves its entries pending, and the reconcile tries again.
+//              lives), or an enrolled owner that cannot be read, leaves its entries pending, and the
+//              reconcile tries again: nothing is closed on partial evidence.
 //
 // A restored viewer holder means a person had the tab: it stays until a viewer attaches again (then
 // the usual rule applies: the last viewer leaving hands control back) or, when nobody comes back, for
@@ -83,14 +84,22 @@ browser_ledger_reconciling: bool // atomic: one reconcile thread at a time
 browser_ledger_init :: proc(path: string) {
 	heap := runtime.heap_allocator()
 	entries: []Browser_Ledger_Entry
-	if path != "" {
-		if raw, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-			file: Browser_Ledger_File
-			if parse_err := json.unmarshal(raw, &file, allocator = context.temp_allocator); parse_err == nil {
-				entries = file.sessions
-			} else {
-				fmt.eprintln("bridge browser: the session ledger is unreadable; starting without it:", path, parse_err)
-			}
+	// A ledger that exists but cannot be read is set aside, not overwritten, and logged as an error:
+	// the previous run's tabs are then unknown and pass the control gate as before the ledger
+	// (docs/shared-browser.md "Bridge restart"). Refusing every tab instead would block agents' own
+	// tabs with nothing that could ever tell them apart again.
+	if path != "" && os.exists(path) {
+		raw, read_err := os.read_entire_file(path, context.temp_allocator)
+		file: Browser_Ledger_File
+		parse_err: json.Unmarshal_Error
+		if read_err == nil do parse_err = json.unmarshal(raw, &file, allocator = context.temp_allocator)
+		if read_err == nil && parse_err == nil {
+			entries = file.sessions
+		} else {
+			aside := fmt.tprintf("%s.unreadable-%d", path, time.time_to_unix(time.now()))
+			moved := os.rename(path, aside) == nil
+			fmt.eprintfln("bridge browser: ERROR: the session ledger %s is unreadable (%v %v); the previous run's session tabs are not protected from agents. %s",
+				path, read_err, parse_err, fmt.tprintf("Kept as %s.", aside) if moved else "It could not be moved aside.")
 		}
 	}
 	sync.mutex_guard(&browser_mu)
@@ -293,6 +302,13 @@ browser_ledger_reconcile :: proc(start: Browser_Session_Start = browser_session_
 					pass.gone += 1
 					continue
 				}
+				// The enrolled owner could not be read (a keystore not readable yet, an enrollment not
+				// committed): that proves nothing about who owns the tab. Keep it pending, refused to
+				// agents, and ask again; only a known, different owner lets a tab go below.
+				if enrolled == "" {
+					pass.kept += 1
+					continue
+				}
 				if browser_ledger_restore(e, enrolled, start) {
 					pass.restored += 1
 					continue
@@ -375,10 +391,11 @@ browser_ledger_resolve :: proc(session_id: string) {
 }
 
 // browser_ledger_restore re-adopts a pending tab as a session. true: a session for it runs (started
-// now, or already starting); the entry stays pending until it opened. false: nobody here can own it.
+// now, or already starting); the entry stays pending until it opened. false: nobody here can own it
+// (enrolled is a known owner, never "": the caller keeps entries pending while it is unknown).
 @(private = "file")
 browser_ledger_restore :: proc(e: Browser_Ledger_Entry, enrolled: string, start: Browser_Session_Start) -> bool {
-	if enrolled == "" || e.owner != enrolled do return false
+	if e.owner != enrolled do return false
 	heap := runtime.heap_allocator()
 	sync.mutex_guard(&browser_mu)
 	if browser_find_locked(e.session_id) != nil do return true // a restore in flight, or one ending: decided next pass

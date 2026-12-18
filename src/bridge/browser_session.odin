@@ -785,6 +785,9 @@ browser_hub_receive :: proc(raw: string, start: Browser_Session_Start = browser_
 	if !ok do return strings.has_prefix(strings.trim_left_space(raw), `{"type":"browser_`)
 	enrolled := ""
 	if _, is_open := message.(contracts.Browser_Open); is_open do enrolled = owner(bridge_config.daemon_id)
+	// Declared before the unlock below, so it runs after it: a holder change (a person taking control)
+	// reaches the session ledger before the next Hub message is handled, not at the next drain.
+	defer browser_ledger_flush(only_dirty = true)
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	#partial switch m in message {

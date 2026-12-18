@@ -829,3 +829,107 @@ test_browser_ledger_unreadable_browser_stays_refused :: proc(t: ^testing.T) {
 	testing.expect(t, done && pass.gone == 1, fmt.tprint(pass))
 	testing.expect_value(t, browser_agent_command_check("PERSONTAB01", "Input.dispatchKeyEvent"), Browser_Agent_Verdict.Pass)
 }
+
+// ── Review rework: unknown owner, unreadable ledger, holder on disk ─────────
+
+@(private = "file")
+hosted_browser_no_owner :: proc(_: string) -> string { return "" }
+
+@(private = "file")
+hosted_browser_other_owner :: proc(_: string) -> string { return "owner_9" }
+
+// An owner that cannot be read proves nothing: the tab stays open, pending and refused. Only a known,
+// different owner lets the bridge close it.
+@(test)
+test_browser_ledger_unknown_owner_keeps_tabs :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	hosted_browser_sessions_clear()
+	defer hosted_browser_sessions_clear()
+	browser_ledger_reset()
+	defer browser_ledger_reset()
+	dir := hosted_browser_test_dir("owner")
+	defer vcs_test_rm(dir)
+	profile := fmt.tprintf("%s/profile", dir)
+	cdp := Fake_CDP{profile = profile, targets = {"PERSONTAB01"}}
+	if !testing.expect(t, fake_cdp_start(&cdp)) do return
+	defer fake_cdp_destroy(&cdp)
+	ledger := fmt.tprintf("%s/browser-sessions.json", dir)
+	hosted_browser_ledger_write(ledger, hosted_browser_entry_json("1", "PERSONTAB01", "owner_1", profile, u16(cdp.port), holder = "viewer"))
+	browser_ledger_init(ledger)
+
+	done, pass := browser_ledger_reconcile(hosted_browser_idle_start, hosted_browser_no_owner)
+	testing.expect(t, !done && pass.kept == 1 && pass.closed == 0 && pass.restored == 0, fmt.tprint(pass))
+	testing.expect(t, !fake_cdp_was_closed(&cdp, "PERSONTAB01"), "an unknown owner never closes a tab")
+	testing.expect_value(t, browser_agent_command_check("PERSONTAB01", "Input.dispatchMouseEvent"), Browser_Agent_Verdict.Refuse)
+	sync.mutex_lock(&browser_mu)
+	restored := browser_find_locked(strings.repeat("1", 32, context.temp_allocator)) != nil
+	sync.mutex_unlock(&browser_mu)
+	testing.expect(t, !restored, "nor re-adopts it")
+
+	// A known, different owner: the tab is closed and decided.
+	done, pass = browser_ledger_reconcile(hosted_browser_idle_start, hosted_browser_other_owner)
+	testing.expect(t, done && pass.closed == 1, fmt.tprint(pass))
+	testing.expect(t, fake_cdp_was_closed(&cdp, "PERSONTAB01"))
+}
+
+// An unreadable ledger is set aside (never overwritten by the next flush) and the bridge starts
+// without it.
+@(test)
+test_browser_ledger_unreadable_file_is_set_aside :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	browser_ledger_reset()
+	defer browser_ledger_reset()
+	dir := hosted_browser_test_dir("corrupt")
+	defer vcs_test_rm(dir)
+	ledger := fmt.tprintf("%s/browser-sessions.json", dir)
+	_ = os.write_entire_file(ledger, transmute([]byte)string(`{"version":1,"sessions":[{"session_id"`))
+	browser_ledger_init(ledger)
+	sync.mutex_lock(&browser_mu)
+	pending := browser_ledger_pending_count_locked()
+	sync.mutex_unlock(&browser_mu)
+	testing.expect_value(t, pending, 0)
+	testing.expect(t, !os.exists(ledger), "moved away")
+	infos, err := os.read_directory_by_path(dir, -1, context.temp_allocator)
+	kept := false
+	if err == nil do for info in infos do if strings.has_prefix(info.name, "browser-sessions.json.unreadable-") do kept = true
+	testing.expect(t, kept, "kept aside for a person to look at")
+}
+
+// A person taking control is on disk as soon as the Hub message was handled, not at the next drain.
+@(test)
+test_browser_ledger_holder_change_written_on_receive :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	hosted_browser_sessions_clear()
+	defer hosted_browser_sessions_clear()
+	browser_ledger_reset()
+	defer browser_ledger_reset()
+	dir := hosted_browser_test_dir("holder")
+	defer vcs_test_rm(dir)
+	ledger := fmt.tprintf("%s/browser-sessions.json", dir)
+	browser_ledger_init(ledger)
+	id := strings.repeat("3", 32, context.temp_allocator)
+	s := new(Browser_Session, runtime.heap_allocator())
+	s.id, s.owner = strings.clone(id, runtime.heap_allocator()), strings.clone("owner_1", runtime.heap_allocator())
+	s.commands = make([dynamic]Browser_Command, runtime.heap_allocator())
+	s.results = make([dynamic]contracts.Browser_Command_Result, runtime.heap_allocator())
+	s.target = strings.clone("PERSONTAB01", runtime.heap_allocator())
+	s.opened = true
+	browser_control_init(&s.control)
+	sync.mutex_lock(&browser_mu)
+	browser_sessions[0] = s
+	sync.mutex_unlock(&browser_mu)
+	take := strings.concatenate({`{"type":"browser_control","protocol_version":1,"payload":{"session_id":"`, id,
+		`","holder":{"kind":"viewer","id":"viewer_1"},"action":"take"}}`}, context.temp_allocator)
+	testing.expect(t, browser_hub_receive(take, hosted_browser_idle_start, hosted_browser_owner))
+	raw, read_err := os.read_entire_file(ledger, context.temp_allocator)
+	testing.expect(t, read_err == nil && strings.contains(string(raw), `"holder_kind":"viewer"`) && strings.contains(string(raw), `"holder_id":"viewer_1"`), string(raw))
+}
