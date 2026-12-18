@@ -1208,9 +1208,12 @@ function RouteOutlet({
       className={
         isFullHeightRoute
           ? 'h-full min-h-0 min-w-0 flex-1 flex flex-col overflow-hidden bg-canvas'
-          : 'min-w-0 min-h-0 flex-1 overflow-auto overflow-x-hidden bg-canvas'
+          : 'min-w-0 min-h-0 flex-1 overflow-auto overflow-x-hidden bg-canvas [scrollbar-gutter:stable]'
       }
     >
+      {/* scrollbar-gutter keeps the scroll bar's space reserved even when a page is short,
+          so switching to a tab with less content doesn't widen the frame and shift the page
+          sideways (classic, space-taking scroll bars: Windows, Linux, macOS with a mouse). */}
       {/* Two-pane list/detail pages take no vertical padding here: the shell-top-spacer
           already clears the top-left cluster above them and PageShell owns the rest
           (header top, banded body bottom), so the title sits right under the spacer and

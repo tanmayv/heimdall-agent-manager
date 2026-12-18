@@ -161,3 +161,8 @@ test('the collection tab strip scrolls sideways without a scroll bar', () => {
   assert.match(css, /\.ui-collection-tabs \{[^}]*overflow-x: auto;[^}]*overflow-y: hidden;[^}]*scrollbar-width: none;/);
   assert.match(css, /\.ui-collection-tabs::-webkit-scrollbar \{\s*display: none;\s*\}/);
 });
+
+test('the route scroller reserves the scroll bar gutter so switching tabs does not shift the page', () => {
+  const shell = read('src/ui/components/shell/AppShell.tsx');
+  assert.match(shell, /'min-w-0 min-h-0 flex-1 overflow-auto overflow-x-hidden bg-canvas \[scrollbar-gutter:stable\]'/);
+});
