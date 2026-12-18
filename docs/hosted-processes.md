@@ -87,6 +87,9 @@ Runs today:
 | `test_hosted_conformance_kit_on_a_minimal_adapter` | in-memory, a toy adapter (proves the kit and the core) |
 | `test_app_hosted_conformance` | in-memory, the app adapter |
 | `test_app_hosted_conformance_live` | a real `ham-pty-host` (`-define:HEIMDALL_PTY_LIVENESS_LIVE_TEST=true`, binary in `HEIMDALL_HAM_PTY_HOST_BIN`) |
+| `test_browser_hosted_conformance` | in-memory, the browser adapter |
+| `test_browser_hosted_conformance_live` | a real `ham-pty-host` (same opt-in); also checks the browser is a piped child |
+| `test_browser_real_chromium_under_pty_host` | a real `ham-pty-host` and a real Chromium (same opt-in, plus `HEIMDALL_TEST_CHROMIUM`) |
 
 ## Apps
 
@@ -102,3 +105,30 @@ Runs today:
   restart is the Hub's.
 - An exit nobody observed is reported as `exited` without an exit code; the Hub counts an unknown code
   as a failure.
+
+## Shared browser
+
+[hosted_process_browser.odin](../src/bridge/hosted_process_browser.odin),
+[browser_session_ledger.odin](../src/bridge/browser_session_ledger.odin).
+
+- Key: `browser/<first 16 hex of sha256(profile)>`. Generation: the ledger's previous one plus one (the
+  browser has no Hub run). No Hub intents: the browser is the bridge's own. `on_adopt` and `on_exited`
+  only keep the books; a session notices a dead browser on its own CDP connection (`browser_exited`).
+- Launch: `browser_ensure` decides as before (identity check, agent port, `DevToolsActivePort`, mode
+  settling), then launches through `browser_hosted_launch`: the gate, then the roster. A live entry under
+  the key is never closed for a launch: the launch waits up to 5 s for it to exit and otherwise refuses
+  (`browser_running`). Chromium runs as a piped child (no TTY) under `/bin/sh -c 'exec "$0" "$@" >/dev/null'`,
+  which keeps its pid and keeps its stdout out of the daemon's acknowledged log (a full log stalls the
+  child). The display variables (`DISPLAY`, `WAYLAND_DISPLAY`, …) of the bridge go with the spawn, so a
+  headed browser opens where the bridge runs. With no daemon the browser is launched directly, as before;
+  it moves under the daemon when it next launches.
+- Health is the CDP identity: verified `Alive`, a refused port `Dead`, a timeout (or another browser on
+  the port) `Unknown`. `unknown_grace` is 0: the core never forces a browser restart. A `/json/version`
+  that times out is `Unknown`, never `Absent`: `browser_ensure` asks once more with 3 s and otherwise
+  fails the open without launching a second browser on the profile.
+- A browser launched outside the daemon (an older bridge) is used where it runs, by its CDP identity.
+  The only paths that close a browser on purpose (mode settling, the agent port) ask
+  `browser_shared_users` first, which counts sessions, agent CDP links, sessions being restored and
+  ledger tabs not yet decided.
+- Sessions: see [shared-browser.md](shared-browser.md) "Bridge restart" for the session ledger and the
+  fail-closed control gate.

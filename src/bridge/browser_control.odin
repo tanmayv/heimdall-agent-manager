@@ -75,6 +75,7 @@ browser_control_set_locked :: proc(s: ^Browser_Session, holder: contracts.Browse
 	c.generation += 1
 	stream_input_clear(&c.input)
 	c.dirty = true
+	browser_ledger_mark_dirty_locked() // The holder is on disk for a restart (browser_session_ledger.odin).
 	return true
 }
 
@@ -196,13 +197,20 @@ Browser_Agent_Mouse :: struct {type: string, x, y: f64}
 // command that arrives after a person takes control is refused. desktop: the
 // command goes to the desktop relay, whose pages are all people's webviews,
 // so one that is not a bound desktop session fails closed (Unshared).
+//
+// After a bridge restart a tab that was a session's is refused until it is
+// taken back or released (browser_session_ledger.odin): its holder before the
+// restart is not known here, and a person may have had it.
 browser_agent_command_check :: proc(target, method: string, mouse: Maybe(Browser_Agent_Mouse) = nil, desktop := false) -> Browser_Agent_Verdict {
 	if !browser_agent_method_gated(method) do return .Pass
 	if target == "" do return .Unshared if desktop else .Pass
 	sync.mutex_lock(&browser_mu)
 	defer sync.mutex_unlock(&browser_mu)
 	s := browser_find_target_locked(target, desktop)
-	if s == nil do return .Unshared if desktop else .Pass
+	if s == nil {
+		if desktop do return .Unshared
+		return .Refuse if browser_ledger_pending_target_locked(target) else .Pass
+	}
 	if s.control.holder.kind == contracts.BROWSER_HOLDER_VIEWER do return .Refuse
 	if m, has := mouse.?; has && method == "Input.dispatchMouseEvent" {
 		switch m.type {

@@ -1040,16 +1040,19 @@ bridge_shell_reconcile_end :: proc() {
 	_bridge_shell_reconcile_running = false
 }
 
-// bridge_hosted_reconcile_apps runs the hosted-process core's pass for apps and tells the gate how it
-// went (hosted_process.odin). A session missing from the map is really gone only after a completed
-// pass; until then absence proves nothing (app_status, app_start).
+// bridge_hosted_reconcile_apps runs the hosted-process core's pass for apps, then for the shared
+// browser (hosted_process_browser.odin), and tells the gate how it went (hosted_process.odin): it opens
+// only once every kind was decided. A session missing from the map is really gone only after a
+// completed pass; until then absence proves nothing (app_status, app_start). The return value is the
+// app pass's: the inventory and kill-intent resolution that follow it read the app sessions only.
 bridge_hosted_reconcile_apps :: proc(m: ^Bridge_Shell_Session_Map, data_dir: string) -> bool {
 	ctx := App_Hosted{m, data_dir}
 	adapter := app_hosted_adapter(&ctx)
 	env := Hosted_Env{data_dir, hosted_daemon_provider()}
 	pass, ok := hosted_reconcile_pass(&env, &adapter)
 	if ok && pass != {} do fmt.println("hosted: app pass —", pass)
-	hosted_gate_record(ok, !ok)
+	browser_ok := ok && bridge_hosted_reconcile_browser(data_dir)
+	hosted_gate_record(browser_ok, !browser_ok)
 	return ok
 }
 
@@ -1059,7 +1062,7 @@ bridge_hosted_watch_daemon :: proc() {
 	if !hosted_gate_open() do return // the first pass is still due; the gate and the reconnect ask for it
 	data_dir := bridge_shell_data_dir()
 	defer delete(data_dir)
-	if len(hosted_ledger_load(data_dir, APP_HOSTED_KIND)) == 0 do return
+	if len(hosted_ledger_load(data_dir, APP_HOSTED_KIND)) == 0 && len(hosted_ledger_load(data_dir, BROWSER_HOSTED_KIND)) == 0 do return
 	daemon := hosted_daemon_provider()
 	daemon_id, reachable := daemon.identity(daemon.data)
 	if reachable && hosted_daemon_changed(daemon_id) {
