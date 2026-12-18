@@ -277,6 +277,9 @@ Match_Context :: struct {
 	held:      map[string]bool,
 	coordinator: domain.Agent_Instance,
 	has_coordinator: bool,
+	// Execution mode resolved once per match pass (REQ-SBX-1; cost rules REQ-SCHED-38/40).
+	sandbox_resolved: bool,
+	sandboxed:        bool,
 	now_ms:    i64,
 }
 
@@ -605,7 +608,7 @@ pick_instance :: proc(svc: ^Service, u: ^Uow, ctx: ^Match_Context, task: domain.
 	// its agent's items go to a separate, sandboxed instance of the same agent
 	// (reuse_scan already skips the coordinator instance), spec §2.
 	coordinator_pulls := ctx.has_coordinator && fleet.agent_id == ctx.coordinator.agent_id
-	if coordinator_pulls && chain_execution_mode(svc, ctx.chain, ctx.coordinator.project_id) == domain.EXECUTION_MODE_SANDBOX do coordinator_pulls = false
+	if coordinator_pulls && ctx_sandboxed(svc, ctx) do coordinator_pulls = false
 	if coordinator_pulls do return {placement = base}
 	// A waiting claim is a reservation for this exact instance, including rework.
 	for claim in ctx.leases {

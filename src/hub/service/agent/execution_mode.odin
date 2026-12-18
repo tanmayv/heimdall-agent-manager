@@ -36,3 +36,21 @@ instance_execution_mode :: proc(service: ^Agent_Service, inst: domain.Agent_Inst
 	resolved := resolve_chain_execution_mode(service, chain, inst.project_id)
 	return domain.instance_execution_mode(resolved, chain.coordinator_agent_instance_id, inst.agent_instance_id)
 }
+
+chain_resolves_sandbox :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) -> bool {
+	if service == nil || service.taskchains == nil || inst.chain_id == "" do return false
+	chain, ok, _ := iface.taskchain_get_chain(service.taskchains, domain.Task_Chain_ID(inst.chain_id))
+	return ok && resolve_chain_execution_mode(service, chain, inst.project_id) == domain.EXECUTION_MODE_SANDBOX
+}
+
+// pin_inherited_sandbox makes an inherited sandbox mode sticky on the chain the
+// first time a launch resolves it (spec §2): afterwards only a direct user write
+// to the chain can lower it, whatever happens to member instances' projects.
+pin_inherited_sandbox :: proc(service: ^Agent_Service, inst: domain.Agent_Instance) {
+	if service == nil || service.taskchains == nil || inst.chain_id == "" do return
+	chain, ok, _ := iface.taskchain_get_chain(service.taskchains, domain.Task_Chain_ID(inst.chain_id))
+	if !ok || domain.execution_mode_valid(chain.execution_mode) do return
+	if resolve_chain_execution_mode(service, chain, inst.project_id) != domain.EXECUTION_MODE_SANDBOX do return
+	chain.execution_mode = domain.EXECUTION_MODE_SANDBOX
+	_, _, _ = iface.taskchain_save_chain(service.taskchains, chain)
+}

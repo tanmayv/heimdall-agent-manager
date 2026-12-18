@@ -21,7 +21,7 @@ chain_execution_mode :: proc(svc: ^Service, chain: domain.Task_Chain, project_id
 // was not launched sandboxed must be relaunched, never kept (spec §2).
 instance_needs_sandbox_relaunch :: proc(svc: ^Service, chain: domain.Task_Chain, inst: domain.Agent_Instance) -> bool {
 	if chain_execution_mode(svc, chain, inst.project_id) != domain.EXECUTION_MODE_SANDBOX do return false
-	return iface.agent_instance_launch_mode(svc.agents, inst.agent_instance_id) != domain.EXECUTION_MODE_SANDBOX
+	return iface.agent_instance_launch_mode(svc.agents, inst) != domain.EXECUTION_MODE_SANDBOX
 }
 
 // sandbox_lease_refusal: in a sandbox chain only sandboxed processes hold work or
@@ -34,14 +34,31 @@ sandbox_lease_refusal :: proc(svc: ^Service, chain: domain.Task_Chain, inst: dom
 	if mode != domain.EXECUTION_MODE_SANDBOX do return {}
 	refused := domain.domain_error(.Conflict, "this chain runs work in a sandbox; this instance is not running sandboxed", `{"code":"sandbox_required"}`)
 	if inst.agent_instance_id != "" && inst.agent_instance_id == chain.coordinator_agent_instance_id do return refused
-	if delivery != domain.LEASE_DELIVERY_WAKE && iface.agent_instance_launch_mode(svc.agents, inst.agent_instance_id) != domain.EXECUTION_MODE_SANDBOX do return refused
+	if delivery != domain.LEASE_DELIVERY_WAKE && iface.agent_instance_launch_mode(svc.agents, inst) != domain.EXECUTION_MODE_SANDBOX do return refused
 	return {}
 }
 
 ctx_sandboxed :: proc(svc: ^Service, ctx: ^Match_Context) -> bool {
-	project_id := domain.Project_ID("")
-	if ctx.has_coordinator do project_id = ctx.coordinator.project_id
-	return chain_execution_mode(svc, ctx.chain, project_id) == domain.EXECUTION_MODE_SANDBOX
+	if ctx.sandbox_resolved do return ctx.sandboxed
+	ctx.sandbox_resolved = true
+	if domain.execution_mode_valid(ctx.chain.execution_mode) {
+		ctx.sandboxed = ctx.chain.execution_mode == domain.EXECUTION_MODE_SANDBOX
+		return ctx.sandboxed
+	}
+	// Same fail-closed rule as agent.resolve_chain_execution_mode, over the
+	// members this pass already loaded (no extra instance listing).
+	if svc != nil && svc.agent_service != nil && svc.agent_service.projects != nil {
+		seen := make(map[domain.Project_ID]bool, context.temp_allocator)
+		check :: proc(svc: ^Service, seen: ^map[domain.Project_ID]bool, id: domain.Project_ID) -> bool {
+			if id == "" || id in seen^ do return false
+			seen^[id] = true
+			p, ok, _ := iface.project_get(svc.agent_service.projects, id)
+			return ok && domain.normalize_project_execution_mode(p.execution_mode) == domain.EXECUTION_MODE_SANDBOX
+		}
+		if ctx.has_coordinator && check(svc, &seen, ctx.coordinator.project_id) do ctx.sandboxed = true
+		for inst in ctx.instances do if !ctx.sandboxed && check(svc, &seen, inst.project_id) do ctx.sandboxed = true
+	}
+	return ctx.sandboxed
 }
 
 // sandbox_soloist_fleet: the coordinator's own agent has no fleet row (it pulls

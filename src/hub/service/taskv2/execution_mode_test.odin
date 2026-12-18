@@ -2,6 +2,7 @@ package taskv2
 
 import "core:strings"
 import "core:testing"
+import contracts "odin_test:contracts"
 import agent "odin_test:hub/service/agent"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -20,6 +21,12 @@ sbx_enable_bridge :: proc(fx: ^Fixture, id: string) {
 	if !found do return
 	b.capabilities_json = strings.concatenate({strings.trim_suffix(b.capabilities_json, "}"), `,"features":["sandbox.podman"]}`})
 	_, _, _ = iface.bridge_save_bridge(&fx.bridges, b)
+}
+
+@(private = "file")
+sbx_launch_mode :: proc(fx: ^Fixture, id: string) -> string {
+	inst, _, _ := iface.agent_get_instance(&fx.agents, id)
+	return iface.agent_instance_launch_mode(&fx.agents, inst)
 }
 
 @(private = "file")
@@ -126,7 +133,7 @@ test_sandbox_chain_wake_relaunches_live_host_worker :: proc(t: ^testing.T) {
 	if !ok do return
 	chain := seed_live_chain(t, fx, "chain_sbx_relaunch")
 	seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "running")
-	testing.expect_value(t, iface.agent_instance_launch_mode(&fx.agents, "inst_w1"), domain.EXECUTION_MODE_HOST)
+	testing.expect_value(t, sbx_launch_mode(fx, "inst_w1"), domain.EXECUTION_MODE_HOST)
 	chain.execution_mode = domain.EXECUTION_MODE_SANDBOX
 	chain, _, _ = iface.taskchain_save_chain(&fx.repo, chain)
 	sbx_enable_bridge(fx, "br_1")
@@ -136,7 +143,7 @@ test_sandbox_chain_wake_relaunches_live_host_worker :: proc(t: ^testing.T) {
 	holders := sbx_holders(fx, chain, "task_sbx_relaunch")
 	testing.expect_value(t, len(holders), 1)
 	if len(holders) == 1 {
-		testing.expect_value(t, iface.agent_instance_launch_mode(&fx.agents, holders[0]), domain.EXECUTION_MODE_SANDBOX)
+		testing.expect_value(t, sbx_launch_mode(fx, holders[0]), domain.EXECUTION_MODE_SANDBOX)
 		testing.expect(t, wake_log_has_run(log, holders[0]), "a new (sandboxed) generation is launched, not a kept host child")
 	}
 }
@@ -190,4 +197,53 @@ test_host_chain_soloist_task_still_pulled_by_coordinator :: proc(t: ^testing.T) 
 	chain := seed_live_chain(t, fx, "chain_sbx_host_default")
 	publish_task(t, fx, chain, "task_sbx_host_default", brief = `{"goal":"g","assignee":"agt_c"}`)
 	testing.expect_value(t, len(sbx_holders(fx, chain, "task_sbx_host_default")), 0)
+}
+
+// The launch-mode row is bound to a generation: a row for an older run_count
+// reads as host, and a start that fails before its row is saved never relabels
+// the live host process (review round 2, blocker).
+@(test)
+test_launch_mode_is_bound_to_generation_and_failed_start_keeps_host :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "sbx_generation")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := sbx_chain(t, fx, "chain_sbx_generation")
+	w := seed_instance(fx, chain, "inst_w1", "agt_w", "br_1", "running")
+	// A relaunch that fails (bridge cannot sandbox) leaves the live host process host.
+	_, err := agent.start_begin(&log.service, user_auth(), "inst_w1", {if_live = .Relaunch, reason = .User_Restart})
+	testing.expect(t, err.code != .None, "start refused on an incapable bridge")
+	testing.expect_value(t, sbx_launch_mode(fx, "inst_w1"), domain.EXECUTION_MODE_HOST)
+	// A sandbox row for this generation reads sandbox; the next generation does not inherit it.
+	_ = iface.agent_set_instance_launch_mode(&fx.agents, "u1", "inst_w1", domain.EXECUTION_MODE_SANDBOX, w.run_count, "now")
+	testing.expect_value(t, sbx_launch_mode(fx, "inst_w1"), domain.EXECUTION_MODE_SANDBOX)
+	w.run_count += 1
+	_, _, _ = iface.agent_save_instance(&fx.agents, w)
+	testing.expect_value(t, sbx_launch_mode(fx, "inst_w1"), domain.EXECUTION_MODE_HOST)
+}
+
+// Review round 2, major: a connector or agent cannot lower a sandboxed chain by
+// moving its only member to a host project; an inherited sandbox is pinned on
+// the chain at the first launch.
+@(test)
+test_sandbox_chain_cannot_be_lowered_by_instance_project_change :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "sbx_lower")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_sbx_lower")
+	_, _, _ = iface.project_save(&log.projects, domain.Project{project_id = "proj_sbx2", owner_user_id = "u1", name = "s", slug = "s2", execution_mode = domain.EXECUTION_MODE_SANDBOX})
+	coord, _, _ := iface.agent_get_instance(&fx.agents, "inst_coord")
+	coord.project_id = "proj_sbx2"
+	_, _, _ = iface.agent_save_instance(&fx.agents, coord)
+	testing.expect_value(t, chain_execution_mode(&fx.svc, chain, ""), domain.EXECUTION_MODE_SANDBOX)
+	connector := contracts.Auth_Context{kind = .Internal_User, user_id = "u1", mcp_grant_id = "grant_x"}
+	_, rok, rerr := agent.begin_instance_reconfiguration(&log.service, connector, "inst_coord", agent.Reconfigure_Operation_Input{bridge_id = "br_1", project_id = "", provider = "claude", model = "claude-opus-5-5", idempotency_key = "k1"})
+	testing.expect(t, !rok && rerr.code == .Forbidden && strings.contains(rerr.details_json, `"code":"user_only"`), "connector cannot move the only member out of the sandbox project")
+	agent_auth := inst_auth("inst_coord")
+	_, aok, aerr := agent.begin_instance_reconfiguration(&log.service, agent_auth, "inst_coord", agent.Reconfigure_Operation_Input{bridge_id = "br_1", project_id = "", provider = "claude", model = "claude-opus-5-5", idempotency_key = "k2"})
+	testing.expect(t, !aok && aerr.code == .Forbidden, "the agent itself cannot either")
+	// The first launch pins the inherited sandbox mode onto the chain.
+	w := seed_instance(fx, chain, "inst_pin", "agt_w", "br_1", "stopped")
+	_, _ = agent.start_begin(&log.service, user_auth(), w.agent_instance_id, {if_live = .Relaunch, reason = .User_Restart})
+	pinned, _, _ := iface.taskchain_get_chain(&fx.repo, chain.chain_id)
+	testing.expect_value(t, pinned.execution_mode, domain.EXECUTION_MODE_SANDBOX)
 }

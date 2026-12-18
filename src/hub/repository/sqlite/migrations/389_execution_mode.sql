@@ -9,6 +9,8 @@ CREATE TABLE agent_instance_launch_modes (
   agent_instance_id TEXT PRIMARY KEY,
   owner_user_id TEXT NOT NULL,
   execution_mode TEXT NOT NULL CHECK(execution_mode IN ('host', 'sandbox')),
-  launch_epoch TEXT NOT NULL DEFAULT '',
+  -- the instance generation (agent_instances.run_count) launched in this mode;
+  -- any other generation reads as host
+  run_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT ''
 );

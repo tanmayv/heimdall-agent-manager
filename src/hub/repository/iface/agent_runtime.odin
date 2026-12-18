@@ -11,19 +11,21 @@ agent_runtime_busy :: proc(repo:^Agent_Repository,instance_id:string)->(bool,dom
 }
 
 // Launch-mode snapshot (docs/specs/sandboxed-agents.md §2): the execution mode
-// the instance's current generation was launched in. Absent means host.
-Agent_Set_Launch_Mode_Proc :: proc(ctx: rawptr, owner: domain.User_ID, instance_id, mode, launch_epoch, now: string) -> domain.Domain_Error
-Agent_Get_Launch_Mode_Proc :: proc(ctx: rawptr, instance_id: string) -> (string, bool, domain.Domain_Error)
+// a specific instance generation (run_count) was launched in. A row for any
+// other generation, or no row, reads as host.
+Agent_Set_Launch_Mode_Proc :: proc(ctx: rawptr, owner: domain.User_ID, instance_id, mode: string, run_count: int, now: string) -> domain.Domain_Error
+Agent_Get_Launch_Mode_Proc :: proc(ctx: rawptr, instance_id: string) -> (mode: string, run_count: int, found: bool, err: domain.Domain_Error)
 
-agent_set_instance_launch_mode :: proc(repo: ^Agent_Repository, owner: domain.User_ID, instance_id, mode, launch_epoch, now: string) -> domain.Domain_Error {
+agent_set_instance_launch_mode :: proc(repo: ^Agent_Repository, owner: domain.User_ID, instance_id, mode: string, run_count: int, now: string) -> domain.Domain_Error {
 	if repo == nil || repo.set_launch_mode == nil do return {}
-	return repo.set_launch_mode(repo.ctx, owner, instance_id, mode, launch_epoch, now)
+	return repo.set_launch_mode(repo.ctx, owner, instance_id, mode, run_count, now)
 }
 
-// agent_instance_launch_mode returns "host" when nothing was recorded.
-agent_instance_launch_mode :: proc(repo: ^Agent_Repository, instance_id: string) -> string {
+// agent_instance_launch_mode returns "sandbox" only when the recorded row is for
+// the instance's CURRENT generation; anything else is "host" (fail safe).
+agent_instance_launch_mode :: proc(repo: ^Agent_Repository, inst: domain.Agent_Instance) -> string {
 	if repo == nil || repo.get_launch_mode == nil do return domain.EXECUTION_MODE_HOST
-	mode, found, err := repo.get_launch_mode(repo.ctx, instance_id)
-	if !found || err.code != .None || mode != domain.EXECUTION_MODE_SANDBOX do return domain.EXECUTION_MODE_HOST
+	mode, run_count, found, err := repo.get_launch_mode(repo.ctx, inst.agent_instance_id)
+	if !found || err.code != .None || run_count != inst.run_count || mode != domain.EXECUTION_MODE_SANDBOX do return domain.EXECUTION_MODE_HOST
 	return domain.EXECUTION_MODE_SANDBOX
 }
