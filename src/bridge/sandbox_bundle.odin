@@ -223,13 +223,29 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 		if strings.trim_space(touched) != "" {
 			return nil, fmt.tprintf("commit %s changes %s: the sandbox profile is owned by the user and cannot be changed from a box", strings.trim_space(touched)[:12], SANDBOX_POLICY_FILE)
 		}
-		base, bok := sandbox_jailed_git(repo, {"merge-base", r.sha, "HEAD"})
-		base = strings.trim_space(base)
-		if !bok || !sandbox_is_sha(base) do return nil, fmt.tprintf("cannot check %s against the host branch: the tip shares no history with it", SANDBOX_POLICY_FILE)
-		want, wok := sandbox_policy_state(repo, base)
+		// State rule (review findings, rounds 1-2): merging the tip into the host
+		// branch cannot change the policy when the tip's policy state equals
+		// (a) the host branch's current state (both sides agree), or (b) the
+		// state at EVERY merge base (the box side did not change it; with
+		// criss-cross history git picks one base by date and a recursive merge
+		// uses a virtual base, so one base is not enough). Anything else is a
+		// rollback or a change and is refused.
 		got, gok := sandbox_policy_state(repo, r.sha)
-		if !wok || !gok do return nil, "cannot check the bundle for sandbox policy changes"
-		if want != got {
+		head_state, hok := sandbox_policy_state(repo, "HEAD")
+		if !gok || !hok do return nil, "cannot check the bundle for sandbox policy changes"
+		bases, bok := sandbox_jailed_git(repo, {"merge-base", "--all", r.sha, "HEAD"})
+		nbases, bases_agree := 0, true
+		for line in strings.split_lines(bases, context.temp_allocator) {
+			base := strings.trim_space(line)
+			if base == "" do continue
+			if !sandbox_is_sha(base) do return nil, "cannot check the bundle for sandbox policy changes"
+			nbases += 1
+			want, wok := sandbox_policy_state(repo, base)
+			if !wok do return nil, "cannot check the bundle for sandbox policy changes"
+			if want != got do bases_agree = false
+		}
+		if !bok || nbases == 0 do return nil, fmt.tprintf("cannot check %s against the host branch: the tip shares no history with it", SANDBOX_POLICY_FILE)
+		if got != head_state && !bases_agree {
 			return nil, fmt.tprintf("tip %s of %s changes %s relative to the host branch: the sandbox profile is owned by the user and cannot be changed from a box", r.sha[:12], r.name, SANDBOX_POLICY_FILE)
 		}
 	}

@@ -311,3 +311,57 @@ test_sandbox_bundle_ingest_refuses_policy_rollback_by_merge :: proc(t: ^testing.
 		testing.expectf(t, !ref_exists(f.host, fmt.tprintf("refs/sandbox/inst_rb/heads/%s", branch)), "case %s: no ref written", c.name)
 	}
 }
+
+// Review finding (blocker, round 2): two incomparable merge bases with
+// different policies. Host: R (wide) -> B on a branch tightens (OLDER date);
+// A on main is unrelated (NEWER date, still wide); host HEAD M = merge(A, B)
+// is tight. A box based on A merges B keeping A's wide policy: history and a
+// single merge base (A) both pass, but merging it into M would restore the wide
+// policy. Every base must match: refused. Merging the tight state is accepted.
+@(test)
+test_sandbox_bundle_ingest_policy_criss_cross_bases :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "crisscross")
+	if !ok do return
+	defer os.remove_all(f.root)
+	// Built without fmt: the JSON braces would be read as format syntax.
+	script := `set -e
+g="git -c user.name=u -c user.email=u@u"
+main=$(git rev-parse --abbrev-ref HEAD)
+mkdir -p .ninjy && echo '{"egress":{"allow":["wide.example"]}}' > .ninjy/sandbox.json && git add .ninjy && $g commit -q -m R
+git checkout -q -b tighten
+echo '{"egress":{"allow":[]}}' > .ninjy/sandbox.json && git add .ninjy && GIT_COMMITTER_DATE="2001-01-01T00:00:00" GIT_AUTHOR_DATE="2001-01-01T00:00:00" $g commit -q -m B
+git checkout -q "$main"
+echo a > a.txt && git add a.txt && GIT_COMMITTER_DATE="2030-01-01T00:00:00" GIT_AUTHOR_DATE="2030-01-01T00:00:00" $g commit -q -m A
+$g merge -q --no-edit tighten
+test "$(cat .ninjy/sandbox.json)" = '{"egress":{"allow":[]}}'`
+	_, hok := sh(f.host, script)
+	if !testing.expect(t, hok, "host criss-cross history") do return
+	a, _ := sh(f.host, "git rev-parse HEAD^1")
+	b, _ := sh(f.host, "git rev-parse tighten")
+	a, b = strings.trim_space(a), strings.trim_space(b)
+	_, fok := sh(f.box, "git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'")
+	testing.expect(t, fok, "box sees the host history")
+	// Wide: work on A, merge B but keep A's policy.
+	_, wok := sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_cc1 %s && echo w > w.txt && git add w.txt && git -c user.name=b -c user.email=b@b commit -q -m work && git -c user.name=b -c user.email=b@b merge -q --no-commit %s; git checkout HEAD -- .ninjy && git -c user.name=b -c user.email=b@b commit -q -m merge", a, b))
+	testing.expect(t, wok, "box merge keeping the wide policy")
+	// The graph really has two merge bases (A wide, B tight) with host HEAD.
+	head, _ := sh(f.host, "git rev-parse HEAD")
+	nb, _ := sh(f.box, fmt.tprintf("git merge-base --all heimdall/task_cc1 %s | wc -l", strings.trim_space(head)))
+	testing.expectf(t, strings.trim_space(nb) == "2", "two merge bases (%s)", nb)
+	_, bok := sh(f.box, fmt.tprintf("git bundle create -q '%s/cc1.bundle' refs/heads/heimdall/task_cc1 ^%s", f.out, f.base))
+	if !testing.expect(t, bok, "bundle") do return
+	staged, reason := bridge_sandbox_bundle_take(f.out, "cc1.bundle", f.staging)
+	if !testing.expect(t, reason == "", reason) do return
+	_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_cc", "task_cc1")
+	testing.expectf(t, strings.contains(ireason, ".ninjy/sandbox.json"), "criss-cross rollback refused: %s", ireason)
+	testing.expect(t, !ref_exists(f.host, "refs/sandbox/inst_cc/heads/heimdall/task_cc1"), "no ref written")
+	// Tight: the same shape, but the merge takes the user's tightened policy.
+	_, tok := sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_cc2 %s && echo w2 > w2.txt && git add w2.txt && git -c user.name=b -c user.email=b@b commit -q -m work && git -c user.name=b -c user.email=b@b merge -q --no-edit %s", a, b))
+	testing.expect(t, tok, "box merge taking the user's policy")
+	_, b2 := sh(f.box, fmt.tprintf("git bundle create -q '%s/cc2.bundle' refs/heads/heimdall/task_cc2 ^%s", f.out, f.base))
+	if !testing.expect(t, b2, "bundle") do return
+	staged2, reason2 := bridge_sandbox_bundle_take(f.out, "cc2.bundle", f.staging)
+	if !testing.expect(t, reason2 == "", reason2) do return
+	_, ireason2 := bridge_sandbox_bundle_ingest(f.host, staged2, "inst_cc", "task_cc2")
+	testing.expectf(t, ireason2 == "", "merging the user's tightened policy is accepted: %s", ireason2)
+}
