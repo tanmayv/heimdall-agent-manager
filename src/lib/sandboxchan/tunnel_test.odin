@@ -15,6 +15,7 @@ Side :: struct {
 	mux:      Mux,
 	accepted: ^Tunnel_Stream,
 	kind:     string,
+	n_accepted: int,
 	got_open: sync.Sema,
 	done:     sync.Sema,
 }
@@ -29,6 +30,7 @@ side_reader :: proc(s: ^Side) {
 			st, kind := mux_dispatch(&s.mux, id, payload, heap)
 			if st != nil {
 				s.accepted, s.kind = st, kind
+				s.n_accepted += 1
 				sync.sema_post(&s.got_open)
 			}
 		}
@@ -151,5 +153,64 @@ test_tunnel_resets_on_violation_and_channel_loss :: proc(t: ^testing.T) {
 	stream_release(bridge.accepted)
 	sync.sema_wait(&bridge.done)
 	local_socket.close(box.sock)
+	local_socket.close(bridge.sock)
+}
+
+// Review finding (blocker): a sender that keeps the window full against a slow
+// reader must not grow the receiver's buffer. 8 MiB through, read 1 KiB at a
+// time: the buffer never holds more than one window.
+@(test)
+test_tunnel_buffer_bounded_with_slow_reader :: proc(t: ^testing.T) {
+	box, bridge := make_pair()
+	st := mux_open(&box.mux, TUNNEL_KIND_EGRESS)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&bridge.got_open, 2 * time.Second), "open") do return
+	data := make([]byte, 8 * 1024 * 1024, runtime.heap_allocator())
+	defer delete(data, runtime.heap_allocator())
+	bw := new(Bulk, runtime.heap_allocator())
+	bw^ = {st = st, data = data}
+	thread.run_with_poly_data(bw, bulk_writer)
+	buf: [1024]byte
+	got, peak_len, peak_cap := 0, 0, 0
+	for {
+		sync.mutex_lock(&bridge.accepted.mutex)
+		peak_len = max(peak_len, len(bridge.accepted.inbound))
+		peak_cap = max(peak_cap, cap(bridge.accepted.inbound))
+		sync.mutex_unlock(&bridge.accepted.mutex)
+		n, ok := stream_read(bridge.accepted, buf[:])
+		if !ok || n == 0 do break
+		got += n
+	}
+	sync.sema_wait(&bw.done)
+	testing.expect_value(t, got, len(data))
+	testing.expectf(t, peak_len <= TUNNEL_WINDOW, "buffer length bounded by the window (peak %d)", peak_len)
+	testing.expectf(t, peak_cap <= 2 * TUNNEL_WINDOW, "buffer capacity bounded (peak %d)", peak_cap)
+	stream_release(bridge.accepted)
+	stream_release(st)
+	local_socket.close(box.sock)
+	sync.sema_wait(&box.done)
+	sync.sema_wait(&bridge.done)
+	local_socket.close(bridge.sock)
+}
+
+// Review finding (major): open/reset churn cannot exceed the stream cap while
+// the accepting side still owns (serves) the streams it accepted.
+@(test)
+test_tunnel_cap_counts_unreleased_streams :: proc(t: ^testing.T) {
+	box, bridge := make_pair()
+	for i in 0..<200 {
+		id := TUNNEL_BIT | u32(1000 + i)
+		open_frame := [7]byte{TUNNEL_OP_OPEN, 'e', 'g', 'r', 'e', 's', 's'}
+		_ = write_frame(&box.writer, id, string(open_frame[:]))
+		reset_frame := [1]byte{TUNNEL_OP_RESET}
+		_ = write_frame(&box.writer, id, string(reset_frame[:]))
+	}
+	deadline := time.tick_now()
+	for bridge.n_accepted < TUNNEL_MAX_STREAMS && time.tick_since(deadline) < 2 * time.Second do time.sleep(time.Millisecond)
+	time.sleep(100 * time.Millisecond)
+	testing.expectf(t, bridge.n_accepted == TUNNEL_MAX_STREAMS, "accepted %d of 200 churned opens (cap %d)", bridge.n_accepted, TUNNEL_MAX_STREAMS)
+	testing.expect_value(t, mux_live_count(&bridge.mux), TUNNEL_MAX_STREAMS)
+	local_socket.close(box.sock)
+	sync.sema_wait(&box.done)
+	sync.sema_wait(&bridge.done)
 	local_socket.close(bridge.sock)
 }

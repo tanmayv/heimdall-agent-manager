@@ -38,6 +38,11 @@ call_worker :: proc(c: ^Call) {
 
 @(test)
 test_sandbox_forward_multiplexes_concurrent_calls :: proc(t: ^testing.T) {
+	// The in-process launch tests (sandbox_launch_test.odin, under the same
+	// mutex) dup2 their channel onto fd 3 and close fd 3 later: run apart so they
+	// never clobber a socket this test holds on fd 3.
+	sync.mutex_lock(&vault_test_mutex)
+	defer sync.mutex_unlock(&vault_test_mutex)
 	box, bridge, ok := local_socket.pair()
 	if !testing.expect(t, ok, "socketpair") do return
 	fb := Fake_Bridge_End{sock = bridge}
@@ -60,10 +65,15 @@ test_sandbox_forward_multiplexes_concurrent_calls :: proc(t: ^testing.T) {
 // M1.5: a TCP connection to an in-box route becomes a tunnel stream of its kind;
 // bytes pass both ways unchanged and the client sees the bridge's EOF.
 @(private = "file")
-Fake_Bridge_Tunnel :: struct { sock: local_socket.Socket, writer: sandboxchan.Writer, mux: sandboxchan.Mux, kind: string, got: [dynamic]byte, done: sync.Sema }
+Fake_Bridge_Tunnel :: struct { sock: local_socket.Socket, writer: sandboxchan.Writer, mux: sandboxchan.Mux, kind: string, got: [dynamic]byte, done: sync.Sema, reader_done: sync.Sema }
 
 @(test)
 test_sandbox_forward_pipes_tcp_routes_through_tunnels :: proc(t: ^testing.T) {
+	// The in-process launch tests (sandbox_launch_test.odin, under the same
+	// mutex) dup2 their channel onto fd 3 and close fd 3 later: run apart so they
+	// never clobber a socket this test holds on fd 3.
+	sync.mutex_lock(&vault_test_mutex)
+	defer sync.mutex_unlock(&vault_test_mutex)
 	box, bridge, ok := local_socket.pair()
 	if !testing.expect(t, ok, "socketpair") do return
 	fb := new(Fake_Bridge_Tunnel, runtime.heap_allocator())
@@ -102,6 +112,7 @@ test_sandbox_forward_pipes_tcp_routes_through_tunnels :: proc(t: ^testing.T) {
 			}
 		}
 		_ = served
+		sync.sema_post(&fb.reader_done)
 	})
 	fwd := sandbox_forwarder_make(box)
 	port, listening := sandbox_forward_listen_tcp(fwd, "127.0.0.1:0", sandboxchan.TUNNEL_KIND_EGRESS)
@@ -122,5 +133,9 @@ test_sandbox_forward_pipes_tcp_routes_through_tunnels :: proc(t: ^testing.T) {
 		append(&reply, ..buf[:n])
 	}
 	testing.expect_value(t, string(reply[:]), "HTTP/1.1 200 Connection established\r\n\r\n")
+	// Shut down first and wait for the reader: closing an fd a thread still reads
+	// lets a concurrent test's new socket reuse the number (frames stolen).
+	local_socket.shutdown(bridge, .Both)
+	sync.sema_wait(&fb.reader_done)
 	local_socket.close(bridge)
 }

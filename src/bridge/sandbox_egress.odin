@@ -6,6 +6,9 @@ import "core:fmt"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
 import "core:thread"
 import sandboxchan "odin_test:lib/sandboxchan"
 
@@ -28,6 +31,13 @@ import sandboxchan "odin_test:lib/sandboxchan"
 
 SANDBOX_EGRESS_HEAD_MAX        :: 8 * 1024
 SANDBOX_EGRESS_CLIENT_HELLO_MAX :: 16 * 1024 + 5
+SANDBOX_EGRESS_CONNECT_TIMEOUT :: 10 * time.Second
+
+// Variables so tests can shorten them: the CONNECT head plus ClientHello must
+// arrive within the handshake bound; an established tunnel with no byte in
+// either direction for the idle bound is closed. Each expiry is an egress_deny.
+sandbox_egress_handshake_timeout := 30 * time.Second
+sandbox_egress_idle_timeout      := 10 * time.Minute
 
 // Seams (tests): resolve a name once; dial an exact checked address.
 sandbox_egress_resolver: proc(host: string, allocator: runtime.Allocator) -> ([]net.Address, bool) = sandbox_egress_resolve_default
@@ -44,8 +54,7 @@ sandbox_egress_resolve_default :: proc(host: string, allocator: runtime.Allocato
 
 @(private = "file")
 sandbox_egress_dial_default :: proc(addr: net.Address, port: int) -> (net.TCP_Socket, bool) {
-	sock, err := net.dial_tcp(addr, port)
-	return sock, err == nil
+	return sandbox_dial_timeout(addr, port, SANDBOX_EGRESS_CONNECT_TIMEOUT)
 }
 
 // sandbox_address_forbidden: true for every address a box must never reach.
@@ -186,12 +195,18 @@ sandbox_egress_refuse :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel_Stre
 // bridge_sandbox_egress_serve handles one egress stream (its own thread; the
 // caller owns st and the channel reference).
 bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel_Stream) {
-	// 1. The CONNECT head.
+	// 1. The CONNECT head (head + ClientHello share one handshake deadline).
+	deadline := time.tick_add(time.tick_now(), sandbox_egress_handshake_timeout)
 	buf := make([dynamic]byte, context.temp_allocator)
 	chunk: [4096]byte
 	head_end := -1
 	for head_end < 0 {
-		n, ok := sandboxchan.stream_read(st, chunk[:])
+		n, ok, timed_out := sandboxchan.stream_read_timeout(st, chunk[:], max(time.tick_diff(time.tick_now(), deadline), 1))
+		if timed_out {
+			sandboxchan.stream_reset(st)
+			bridge_sandbox_channel_event(ch, "egress_deny", "timeout", "CONNECT refused: no complete request head within the handshake timeout")
+			return
+		}
 		if !ok || n == 0 do return
 		append(&buf, ..chunk[:n])
 		head_end = strings.index(string(buf[:]), "\r\n\r\n")
@@ -204,6 +219,10 @@ bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunne
 	target := fmt.tprintf("%s:%d", host, port) if host != "" else "?"
 	if status != 0 {
 		sandbox_egress_refuse(ch, st, status, target, reason)
+		return
+	}
+	if ch.boundary != nil && !bridge_sandbox_egress_admit(ch.boundary, bridge_sandbox_now_ms()) {
+		sandbox_egress_refuse(ch, st, 403, target, "egress connection rate limit for this sandbox reached")
 		return
 	}
 	if ch.boundary == nil || !bridge_sandbox_egress_host_allowed(ch.boundary, host) {
@@ -236,7 +255,12 @@ bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunne
 			if need > SANDBOX_EGRESS_CLIENT_HELLO_MAX do break
 			if len(hello) >= need do break
 		}
-		n, ok := sandboxchan.stream_read(st, chunk[:])
+		n, ok, timed_out := sandboxchan.stream_read_timeout(st, chunk[:], max(time.tick_diff(time.tick_now(), deadline), 1))
+		if timed_out {
+			sandboxchan.stream_reset(st)
+			bridge_sandbox_channel_event(ch, "egress_deny", "timeout", fmt.tprintf("CONNECT %s refused: no TLS ClientHello within the handshake timeout", target))
+			return
+		}
 		if !ok || n == 0 do return
 		append(&hello, ..chunk[:n])
 		if len(hello) > SANDBOX_EGRESS_CLIENT_HELLO_MAX + len(chunk) do break
@@ -263,23 +287,55 @@ bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunne
 		net.close(upstream)
 		return
 	}
-	sandbox_splice(st, upstream)
+	if sandbox_splice(st, upstream) {
+		bridge_sandbox_channel_event(ch, "egress_deny", "timeout", fmt.tprintf("CONNECT %s closed: idle for the idle timeout", target))
+	}
 }
 
-Sandbox_Splice_Up :: struct {
+Sandbox_Splice :: struct {
 	st:       ^sandboxchan.Tunnel_Stream,
 	upstream: net.TCP_Socket,
+	last_ms:  i64,  // atomic: last byte in either direction
+	idle:     bool, // atomic: closed for idleness
 }
 
-// sandbox_splice copies bytes both ways until both directions ended, then
-// closes upstream. The stream stays owned by the caller.
-sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket) {
-	up := new(Sandbox_Splice_Up, runtime.heap_allocator())
-	up^ = {st = st, upstream = upstream}
-	t := thread.create_and_start_with_poly_data(up, proc(u: ^Sandbox_Splice_Up) {
+// The splice wakes at least this often to check the idle bound.
+sandbox_splice_slice :: proc() -> time.Duration {
+	return clamp(sandbox_egress_idle_timeout / 4, 10 * time.Millisecond, 2 * time.Second)
+}
+
+@(private = "file")
+sandbox_splice_touch :: proc(sp: ^Sandbox_Splice) {
+	sync.atomic_store(&sp.last_ms, bridge_sandbox_now_ms())
+}
+
+// sandbox_splice_idle reports (and acts on) the idle bound: both directions are
+// torn down once no byte moved either way for sandbox_egress_idle_timeout.
+@(private = "file")
+sandbox_splice_idle :: proc(sp: ^Sandbox_Splice) -> bool {
+	if bridge_sandbox_now_ms() - sync.atomic_load(&sp.last_ms) < i64(time.duration_milliseconds(sandbox_egress_idle_timeout)) do return false
+	sync.atomic_store(&sp.idle, true)
+	sandboxchan.stream_reset(sp.st)
+	net.shutdown(sp.upstream, .Both)
+	return true
+}
+
+// sandbox_splice copies bytes both ways until both directions ended (or the
+// tunnel went idle), then closes upstream. The stream stays owned by the caller.
+// Returns true when it was closed for idleness.
+sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket) -> bool {
+	sp := new(Sandbox_Splice, runtime.heap_allocator())
+	sp^ = {st = st, upstream = upstream}
+	sandbox_splice_touch(sp)
+	_ = net.set_option(upstream, .Receive_Timeout, sandbox_splice_slice())
+	t := thread.create_and_start_with_poly_data(sp, proc(u: ^Sandbox_Splice) {
 		buf: [sandboxchan.TUNNEL_DATA_MAX]byte
 		for {
-			n, ok := sandboxchan.stream_read(u.st, buf[:])
+			n, ok, timed_out := sandboxchan.stream_read_timeout(u.st, buf[:], sandbox_splice_slice())
+			if timed_out {
+				if sandbox_splice_idle(u) do break
+				continue
+			}
 			if !ok {
 				net.shutdown(u.upstream, .Both) // reset: unblock the down copy too
 				break
@@ -288,6 +344,7 @@ sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket)
 				net.shutdown(u.upstream, .Send)
 				break
 			}
+			sandbox_splice_touch(u)
 			if _, err := net.send_tcp(u.upstream, buf[:n]); err != nil {
 				sandboxchan.stream_reset(u.st)
 				net.shutdown(u.upstream, .Both)
@@ -298,6 +355,10 @@ sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket)
 	buf: [sandboxchan.TUNNEL_DATA_MAX]byte
 	for {
 		n, err := net.recv_tcp(upstream, buf[:])
+		if err == .Timeout || err == .Would_Block {
+			if sync.atomic_load(&sp.idle) || sandbox_splice_idle(sp) do break
+			continue
+		}
 		if err != nil {
 			sandboxchan.stream_reset(st)
 			break
@@ -306,6 +367,7 @@ sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket)
 			sandboxchan.stream_close_write(st)
 			break
 		}
+		sandbox_splice_touch(sp)
 		if !sandboxchan.stream_write(st, buf[:n]) {
 			net.shutdown(upstream, .Both)
 			break
@@ -313,6 +375,51 @@ sandbox_splice :: proc(st: ^sandboxchan.Tunnel_Stream, upstream: net.TCP_Socket)
 	}
 	thread.join(t)
 	thread.destroy(t)
-	free(up, runtime.heap_allocator())
+	idle := sync.atomic_load(&sp.idle)
+	free(sp, runtime.heap_allocator())
 	net.close(upstream)
+	return idle
+}
+
+// ---- time bounds (review round 1) ---------------------------------------------
+
+// sandbox_dial_timeout connects to an exact address with a bound on the connect
+// (non-blocking connect + poll), then returns a blocking socket.
+sandbox_dial_timeout :: proc(addr: net.Address, port: int, timeout: time.Duration) -> (net.TCP_Socket, bool) {
+	family: posix.AF = .INET
+	if _, v6 := addr.(net.IP6_Address); v6 do family = .INET6
+	fd := posix.socket(family, .STREAM, .TCP)
+	if fd < 0 do return {}, false
+	ok := false
+	defer if !ok do posix.close(fd)
+	flags := posix.fcntl(fd, .GETFL)
+	if flags < 0 || posix.fcntl(fd, .SETFL, flags | i32(posix.O_NONBLOCK)) < 0 do return {}, false
+	rc: posix.result
+	switch a in addr {
+	case net.IP4_Address:
+		sa: posix.sockaddr_in
+		when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD do sa.sin_len = size_of(sa)
+		sa.sin_family = .INET
+		sa.sin_port = posix.in_port_t(u16be(port))
+		sa.sin_addr.s_addr = transmute(posix.in_addr_t)a
+		rc = posix.connect(fd, (^posix.sockaddr)(&sa), posix.socklen_t(size_of(sa)))
+	case net.IP6_Address:
+		sa: posix.sockaddr_in6
+		when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD do sa.sin6_len = size_of(sa)
+		sa.sin6_family = .INET6
+		sa.sin6_port = posix.in_port_t(u16be(port))
+		sa.sin6_addr.s6_addr = transmute([16]u8)a
+		rc = posix.connect(fd, (^posix.sockaddr)(&sa), posix.socklen_t(size_of(sa)))
+	}
+	if rc != .OK {
+		if posix.errno() != .EINPROGRESS do return {}, false
+		pfd := posix.pollfd{fd = fd, events = {.OUT}}
+		if posix.poll(&pfd, 1, i32(time.duration_milliseconds(timeout))) != 1 do return {}, false
+		soerr: i32
+		l := posix.socklen_t(size_of(soerr))
+		if posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &soerr, &l) != .OK || soerr != 0 do return {}, false
+	}
+	if posix.fcntl(fd, .SETFL, flags) < 0 do return {}, false
+	ok = true
+	return net.TCP_Socket(fd), true
 }

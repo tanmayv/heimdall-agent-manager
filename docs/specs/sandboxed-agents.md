@@ -212,10 +212,22 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 
 ### 5.5 Network (G3, C5)
 **As implemented in M1.5** (supersedes the socket-file wording below, per S1 check 2):
-- **No socket files.** Egress and model traffic are **tunnel streams over the instance's one inherited channel** (`src/lib/sandboxchan/tunnel.odin`): stream ids with the top bit set, opened only by the box, ops open/data/end/reset/window. **Credit flow control** (128 KiB per stream and direction, at most 32 streams) bounds the bridge's memory per box and keeps a slow stream from stalling agent requests; data past the granted credit resets the stream.
+- **No socket files.** Egress and model traffic are **tunnel streams over the instance's one inherited channel** (`src/lib/sandboxchan/tunnel.odin`): stream ids with the top bit set, opened only by the box, ops open/data/end/reset/window. **Credit flow control** keeps a slow stream from stalling agent requests; data past the granted credit resets the stream.
+- **Per-box resource bounds on the host:**
+  - Each stream's receive buffer holds only unread bytes (compacted on append), so it is at most one window of 128 KiB.
+  - At most 32 streams are **live**. A stream counts until the thread serving it releases it, not just until the box resets it, so open/reset churn can't create more serving threads.
+  - Model request bodies are buffered whole, but a box may have at most 64 MiB of body in flight; beyond that the request is answered 429 and its connection is closed.
+  - Order-of-magnitude worst case per box: 32 × (128 KiB + 64 KiB head) plus 64 MiB of bodies.
+- **Time bounds (egress):**
+  - Connecting to the checked address times out after 10 s.
+  - The CONNECT head and the ClientHello must arrive within 30 s.
+  - An established tunnel with no byte in either direction for 10 minutes is closed.
+  - Each expiry emits `egress_deny` with decision `timeout`.
+- **Rates:** at most 300 CONNECT attempts per box per minute. Refusal events are capped at 60 per box per minute; the remainder are reported in one summary event, so a box can't flood the audit.
 - **In the box**, `ham-ctl sandbox forward` also listens on `127.0.0.1:3128` (egress) and `127.0.0.1:8080` (model) and pipes bytes. It parses nothing and holds no policy. The launcher sets `HTTPS_PROXY`/`https_proxy`, `NO_PROXY=127.0.0.1,localhost` and the provider's base-URL env.
 - **On the host** (`src/bridge/sandbox_egress.odin`), all CONNECT rules below are enforced, and SNI is **required** (a ClientHello without SNI, with another name, or fragmented across records is refused before anything is dialled). The target must be a host name; IP literals are refused. IPv4-mapped, NAT64, 6to4, Teredo/ORCHID and site-local IPv6 forms are refused as well.
 - **Policy file:** `<project>/.ninjy/sandbox.json` in the **host** checkout: `{"egress":{"allow":["registry.npmjs.org","*.example.org"]},"model":{"requests_per_minute":120,"max_tokens_per_launch":50000000}}`. An `egress.allow` list replaces the registry defaults (npm, yarn, PyPI, crates, Go proxy); `*.d` matches subdomains of `d`, never `d` itself. A file that doesn't parse or names an invalid host **fails the launch closed**. The bridge clamps the limits to its maximums (1200 rpm, 1e9 tokens).
+- **Policy-file risk (reviewed change):** the policy is read from the **host** checkout at every launch, so merged agent work can widen the **next** launch's allowlist and model limits. A change to `.ninjy/sandbox.json` is a reviewable change like any other. Every launch records its effective policy in a `spawn` event (`sandbox policy: egress allow [...]; model N requests/min, M tokens/launch`), so a widening shows on the timeline, and an invalid file emits `launch_failed`.
 - **smokescreen: ported, not depended on.** It is a separate Go HTTP proxy. Its rules (ACL, DNS pinning, private ranges) are a few hundred lines here, inside the existing channel, identity and audit path.
 - Every CONNECT allow and deny emits `egress_allow`/`egress_deny` (sealed detail: host, port, dialled address or reason).
 

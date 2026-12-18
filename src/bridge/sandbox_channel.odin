@@ -3,6 +3,7 @@ package main
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -239,11 +240,21 @@ bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
 		bridge_sandbox_model_serve(t.ch, t.st)
 	case:
 		sandboxchan.stream_reset(t.st)
+		bridge_sandbox_channel_event(t.ch, "egress_deny", "deny", "tunnel stream of an unknown kind refused")
 	}
 }
 
 // bridge_sandbox_channel_event reports a boundary event for the channel's instance.
+// Refusals (any decision but allow/ok) pass a per-box rate gate; the dropped
+// ones are reported as one summary event once the minute rolls over.
 bridge_sandbox_channel_event :: proc(ch: ^Sandbox_Channel, kind, decision, detail: string) {
+	if decision != "allow" && decision != "ok" {
+		emit, suppressed := bridge_sandbox_deny_event_gate(ch.boundary, bridge_sandbox_now_ms())
+		if suppressed > 0 {
+			bridge_sandbox_event_emit("egress_deny", ch.instance_id, ch.chain_id, ch.project_id, "deny", fmt.tprintf("%d further refusals in the previous minute were not reported individually", suppressed))
+		}
+		if !emit do return
+	}
 	bridge_sandbox_event_emit(kind, ch.instance_id, ch.chain_id, ch.project_id, decision, detail)
 }
 

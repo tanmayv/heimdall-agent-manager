@@ -12,7 +12,6 @@ import "core:time"
 import contracts "odin_test:contracts"
 import local_socket "odin_test:lib/local_socket"
 
-@(private = "file")
 DIGEST_REF :: "ghcr.io/x/heimdall-sandbox:0.5.161@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 @(private = "file")
@@ -28,7 +27,6 @@ test_spec :: proc() -> Sandbox_Launch_Spec {
 
 // The launch registry, the launcher flag and the remover are process globals:
 // the tests that touch them run one at a time.
-@(private = "file")
 registry_test_mu: sync.Mutex
 
 // Spec §5.8 + S1: the exact hardening flags, fixed box paths, channel on fd 3.

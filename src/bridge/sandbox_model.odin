@@ -219,19 +219,30 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 			sandboxchan.stream_close_write(st)
 			return
 		}
-		// The body (Content-Length bytes).
+		// The body (Content-Length bytes), within the box's body memory budget.
+		if b != nil && !bridge_sandbox_model_body_reserve(b, req.content_length) {
+			_ = sandbox_model_reply_error(st, 429, "rate_limit_error", "too many large requests in flight for this sandbox", true, "retry-after: 1\r\n")
+			bridge_sandbox_channel_event(ch, "limit_hit", "deny", fmt.tprintf("model %s refused: body memory budget for this sandbox is in use", label))
+			sandboxchan.stream_close_write(st)
+			return
+		}
+		defer_release := req.content_length if b != nil else 0
 		body := make([dynamic]byte, context.temp_allocator)
 		append(&body, ..pending[head_end + 4:])
 		for len(body) < req.content_length {
 			n, ok := sandboxchan.stream_read(st, chunk[:])
-			if !ok do return
-			if n == 0 do return // client gave up mid-body
+			if !ok || n == 0 { // reset, or the client gave up mid-body
+				bridge_sandbox_model_body_release(b, defer_release)
+				return
+			}
 			append(&body, ..chunk[:n])
 		}
 		if len(body) > req.content_length {
 			append(&carry, ..body[req.content_length:])
 			resize(&body, req.content_length)
 		}
+		// From here the body is fully read: release its budget when this request ends.
+		release_body := proc(b: ^Sandbox_Boundary, n: int) { if b != nil do bridge_sandbox_model_body_release(b, n) }
 		// Policy.
 		refuse_status, refuse_type, refuse_reason := 0, "", ""
 		if b == nil || b.model.upstream == "" {
@@ -246,6 +257,7 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 			refuse_status, refuse_type, refuse_reason = 401, "authentication_error", "the bridge has no model credential for this sandbox"
 		}
 		if refuse_status != 0 {
+			release_body(b, defer_release)
 			if !sandbox_model_reply_error(st, refuse_status, refuse_type, refuse_reason, req.close) do return
 			sandbox_model_deny(ch, label, refuse_reason)
 			if req.close { sandboxchan.stream_close_write(st); return }
@@ -253,6 +265,7 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 		}
 		verdict, retry := bridge_sandbox_model_admit(b, bridge_sandbox_now_ms())
 		if verdict != .Ok {
+			release_body(b, defer_release)
 			msg := "request rate limit for this sandbox reached" if verdict == .Rate else "token budget for this sandbox launch is spent"
 			extra := fmt.tprintf("retry-after: %d\r\n", retry) if verdict == .Rate else ""
 			code, typ := 429, "rate_limit_error"
@@ -268,6 +281,7 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 		for h in req.headers do if strings.equal_fold(h.name, "content-type") && h.value != "" do ctype = h.value
 		up_headers := sandbox_model_upstream_headers(b, req.headers)
 		if uerr != .None {
+			release_body(b, defer_release)
 			_ = sandbox_model_reply_error(st, 502, "api_error", "upstream URL is invalid", true)
 			sandbox_model_deny(ch, label, "upstream URL is invalid")
 			sandboxchan.stream_close_write(st)
@@ -281,12 +295,17 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 			timeout_ms = httpc.LONG_TRANSFER_TIMEOUT_MS, connect_timeout_ms = 30_000, stall_timeout_ms = 5 * 60_000,
 		}
 		_, err := httpc.send_relay(hreq, sandbox_model_relay_head, sandbox_model_relay_body, &relay)
+		release_body(b, defer_release)
 		bridge_sandbox_model_spend(b, sandbox_usage_scan_total(&relay.usage))
 		if err != .None {
-			if relay.failed do return // the box went away
+			if relay.failed {
+				bridge_sandbox_channel_event(ch, "egress_deny", "failed", fmt.tprintf("model %s: the box stopped reading the response", label))
+				return
+			}
 			if relay.head_sent {
 				// Mid-response failure: the box must see a broken response, not a short one.
 				sandboxchan.stream_reset(st)
+				bridge_sandbox_channel_event(ch, "egress_deny", "failed", fmt.tprintf("model %s: upstream failed mid-response (%s)", label, httpc.error_string(err)))
 				return
 			}
 			msg := fmt.tprintf("upstream request failed (%s)", httpc.error_string(err))

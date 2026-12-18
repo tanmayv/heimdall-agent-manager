@@ -43,6 +43,16 @@ SANDBOX_MODEL_MAX_RPM            :: 1200
 SANDBOX_MODEL_DEFAULT_TOKEN_CAP  :: i64(50_000_000)
 SANDBOX_MODEL_MAX_TOKEN_CAP      :: i64(1_000_000_000)
 
+// Per-box memory bound for model request bodies buffered on the host: a request
+// whose Content-Length would exceed it (with others in flight) is answered 429
+// and its connection closed, so one box pins at most this much body memory.
+SANDBOX_MODEL_BODY_BUDGET :: 64 * 1024 * 1024
+// Egress CONNECT attempts per box per minute (each may open a host socket).
+SANDBOX_EGRESS_CONNECTS_PER_MIN :: 300
+// Refusal events per box per minute; the rest are counted and reported in one
+// summary event when the minute rolls over, so a box cannot flood the audit.
+SANDBOX_DENY_EVENTS_PER_MIN :: 60
+
 // In-box loopback endpoints served by `ham-ctl sandbox forward`.
 SANDBOX_BOX_EGRESS_PROXY :: "http://127.0.0.1:3128"
 SANDBOX_BOX_MODEL_URL    :: "http://127.0.0.1:8080"
@@ -62,6 +72,12 @@ Sandbox_Boundary :: struct {
 	window_start:  i64, // ms
 	window_count:  int,
 	tokens_used:   i64,
+	body_in_flight: int, // model request body bytes buffered now
+	egress_window_start: i64,
+	egress_window_count: int,
+	deny_window_start:   i64,
+	deny_window_count:   int,
+	deny_suppressed:     int,
 }
 
 bridge_sandbox_boundary_new :: proc(model: contracts.Provider_Sandbox_Model) -> ^Sandbox_Boundary {
@@ -329,4 +345,61 @@ sandbox_usage_scan_feed :: proc(s: ^Sandbox_Usage_Scan, chunk: []byte) {
 
 sandbox_usage_scan_total :: proc(s: ^Sandbox_Usage_Scan) -> i64 {
 	return s.input + s.cache_creation + s.output
+}
+
+// bridge_sandbox_model_body_reserve reserves n bytes of the box's body budget.
+bridge_sandbox_model_body_reserve :: proc(b: ^Sandbox_Boundary, n: int) -> bool {
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	if b.body_in_flight + n > SANDBOX_MODEL_BODY_BUDGET do return false
+	b.body_in_flight += n
+	return true
+}
+
+bridge_sandbox_model_body_release :: proc(b: ^Sandbox_Boundary, n: int) {
+	sync.mutex_lock(&b.mutex)
+	b.body_in_flight = max(0, b.body_in_flight - n)
+	sync.mutex_unlock(&b.mutex)
+}
+
+// bridge_sandbox_egress_admit counts one CONNECT against the per-minute bound.
+bridge_sandbox_egress_admit :: proc(b: ^Sandbox_Boundary, now_ms: i64) -> bool {
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	if now_ms - b.egress_window_start >= 60_000 {
+		b.egress_window_start = now_ms
+		b.egress_window_count = 0
+	}
+	if b.egress_window_count >= SANDBOX_EGRESS_CONNECTS_PER_MIN do return false
+	b.egress_window_count += 1
+	return true
+}
+
+// bridge_sandbox_deny_event_gate decides whether a refusal event is emitted now.
+// suppressed > 0: that many earlier refusals were dropped; report them first.
+bridge_sandbox_deny_event_gate :: proc(b: ^Sandbox_Boundary, now_ms: i64) -> (emit: bool, suppressed: int) {
+	if b == nil do return true, 0
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	if now_ms - b.deny_window_start >= 60_000 {
+		b.deny_window_start = now_ms
+		b.deny_window_count = 0
+		suppressed = b.deny_suppressed
+		b.deny_suppressed = 0
+	}
+	if b.deny_window_count >= SANDBOX_DENY_EVENTS_PER_MIN {
+		b.deny_suppressed += 1
+		return false, suppressed
+	}
+	b.deny_window_count += 1
+	return true, suppressed
+}
+
+// bridge_sandbox_policy_summary describes the effective policy for the launch
+// event (so a widened allowlist from a merged change is visible).
+bridge_sandbox_policy_summary :: proc(b: ^Sandbox_Boundary, allocator := context.temp_allocator) -> string {
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	return fmt.aprintf("sandbox policy: egress allow [%s]; model %d requests/min, %d tokens/launch",
+		strings.join(b.egress_allow, ", ", context.temp_allocator), b.rpm, b.token_cap, allocator = allocator)
 }

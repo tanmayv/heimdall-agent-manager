@@ -28,6 +28,7 @@ package sandboxchan
 import "base:runtime"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 TUNNEL_BIT        :: u32(0x8000_0000)
 TUNNEL_WINDOW     :: 128 * 1024
@@ -65,6 +66,10 @@ Mux :: struct {
 	max_streams:  int,
 	mutex:        sync.Mutex,
 	streams:      map[u32]^Tunnel_Stream,
+	// live: streams not yet freed by their owner (stream_release). The cap is
+	// checked against this, not len(streams): a reset removes the registry entry
+	// at once, but the thread serving the stream lives until it releases it.
+	live:         int,
 	next_id:      u32,
 	dead:         bool,
 }
@@ -94,6 +99,7 @@ stream_new :: proc(m: ^Mux, id: u32) -> ^Tunnel_Stream {
 	s.inbound = make([dynamic]byte, heap)
 	s.send_credit = TUNNEL_WINDOW
 	s.refs = 1
+	m.live += 1 // under m.mutex (both callers hold it)
 	return s
 }
 
@@ -111,7 +117,7 @@ send_op :: proc(m: ^Mux, id: u32, op: u8, body: []byte = nil) -> bool {
 // the stream limit is reached.
 mux_open :: proc(m: ^Mux, kind: string) -> ^Tunnel_Stream {
 	sync.mutex_lock(&m.mutex)
-	if m.dead || len(m.streams) >= m.max_streams {
+	if m.dead || m.live >= m.max_streams {
 		sync.mutex_unlock(&m.mutex)
 		return nil
 	}
@@ -139,7 +145,7 @@ mux_dispatch :: proc(m: ^Mux, id: u32, payload: string, allocator := context.all
 	s, exists := m.streams[id]
 	switch op {
 	case TUNNEL_OP_OPEN:
-		if !m.accept_opens || exists || m.dead || len(m.streams) >= m.max_streams || !is_tunnel(id) {
+		if !m.accept_opens || exists || m.dead || m.live >= m.max_streams || !is_tunnel(id) {
 			if !exists do _ = send_op(m, id, TUNNEL_OP_RESET)
 			return nil, ""
 		}
@@ -163,10 +169,15 @@ mux_dispatch :: proc(m: ^Mux, id: u32, payload: string, allocator := context.all
 			_ = send_op(m, id, TUNNEL_OP_RESET)
 			return nil, ""
 		}
-		if s.in_off > 0 && s.in_off == len(s.inbound) {
-			clear(&s.inbound)
+		// Compact before appending: the buffer holds only unread bytes, so its
+		// length never exceeds the window (consumed bytes are never kept).
+		if s.in_off > 0 {
+			unread := len(s.inbound) - s.in_off
+			copy(s.inbound[:unread], s.inbound[s.in_off:])
+			resize(&s.inbound, unread)
 			s.in_off = 0
 		}
+		if cap(s.inbound) < TUNNEL_WINDOW do reserve(&s.inbound, TUNNEL_WINDOW)
 		append(&s.inbound, ..transmute([]byte)body)
 		sync.cond_broadcast(&s.cond)
 		sync.mutex_unlock(&s.mutex)
@@ -224,6 +235,13 @@ mux_stream_count :: proc(m: ^Mux) -> int {
 	return len(m.streams)
 }
 
+// mux_live_count: streams not yet released by their owners (what the cap counts).
+mux_live_count :: proc(m: ^Mux) -> int {
+	sync.mutex_lock(&m.mutex)
+	defer sync.mutex_unlock(&m.mutex)
+	return m.live
+}
+
 @(private = "file")
 stream_mark_reset :: proc(s: ^Tunnel_Stream) {
 	m := s.mux
@@ -265,6 +283,25 @@ stream_read :: proc(s: ^Tunnel_Stream, out: []byte) -> (n: int, ok: bool) {
 	put_u32(credit[:], u32(n))
 	_ = send_op(s.mux, s.id, TUNNEL_OP_WINDOW, credit[:])
 	return n, true
+}
+
+// stream_read_timeout is stream_read with a bound on the wait: timed_out (and
+// n = 0, ok = true) when nothing arrived within `timeout`.
+stream_read_timeout :: proc(s: ^Tunnel_Stream, out: []byte, timeout: time.Duration) -> (n: int, ok: bool, timed_out: bool) {
+	if len(out) == 0 do return 0, true, false
+	deadline := time.tick_add(time.tick_now(), timeout)
+	sync.mutex_lock(&s.mutex)
+	for len(s.inbound) - s.in_off == 0 && !s.in_eof && !s.reset {
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 {
+			sync.mutex_unlock(&s.mutex)
+			return 0, true, true
+		}
+		_ = sync.cond_wait_with_timeout(&s.cond, &s.mutex, left)
+	}
+	sync.mutex_unlock(&s.mutex)
+	n, ok = stream_read(s, out) // data, EOF or reset is ready: does not block
+	return n, ok, false
 }
 
 // stream_write sends all of data, waiting for credit. false once the stream was
@@ -326,6 +363,7 @@ stream_release :: proc(s: ^Tunnel_Stream) {
 	cur, registered := m.streams[s.id]
 	registered = registered && cur == s
 	if registered do delete_key(&m.streams, s.id)
+	m.live -= 1
 	sync.mutex_unlock(&m.mutex)
 	sync.mutex_lock(&s.mutex)
 	done := s.reset || (s.in_eof && s.out_eof)

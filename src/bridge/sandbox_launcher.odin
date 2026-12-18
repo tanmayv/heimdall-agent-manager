@@ -243,6 +243,16 @@ bridge_sandbox_launch_boundary_locked :: proc(instance_id: string) -> ^Sandbox_B
 	return entry.boundary if ok else nil
 }
 
+// bridge_sandbox_launch_scope: the chain and project of the registered launch.
+bridge_sandbox_launch_scope :: proc(instance_id: string) -> (chain_id, project_id: string) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	if entry, ok := sandbox_launches[instance_id]; ok {
+		return strings.clone(entry.spec.chain_id, context.temp_allocator), strings.clone(entry.spec.project_id, context.temp_allocator)
+	}
+	return "", ""
+}
+
 // bridge_sandbox_load_project_policy applies <project>/.ninjy/sandbox.json to the
 // instance's pending launch. false (fail closed) when the file is invalid.
 bridge_sandbox_load_project_policy :: proc(instance_id, project_path: string) -> (bool, string) {
@@ -252,7 +262,16 @@ bridge_sandbox_load_project_policy :: proc(instance_id, project_path: string) ->
 	sync.mutex_unlock(&sandbox_launches_mutex)
 	if b == nil do return false, "no sandbox launch is registered"
 	defer bridge_sandbox_boundary_release(b)
-	return bridge_sandbox_policy_load(b, project_path)
+	ok, reason := bridge_sandbox_policy_load(b, project_path)
+	// The policy comes from the host checkout, which merged agent work can change:
+	// record the effective policy with every launch so a widening is visible.
+	chain_id, project_id := bridge_sandbox_launch_scope(instance_id)
+	if ok {
+		bridge_sandbox_event_emit("spawn", instance_id, chain_id, project_id, "ok", bridge_sandbox_policy_summary(b))
+	} else {
+		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "refused", reason)
+	}
+	return ok, reason
 }
 
 // bridge_sandbox_launch_active: the instance's current launch is a sandbox launch

@@ -243,21 +243,27 @@ test_events_find :: proc(prefix, contains: string) -> bool {
 
 // Fake upstream for egress: reads the ClientHello, answers "srv:<n>".
 @(private = "file")
-Fake_Tls :: struct { listener: net.TCP_Socket, port: int }
+Fake_Tls :: struct { listener: net.TCP_Socket, port: int, silent: bool }
 
 @(private = "file")
-fake_tls_start :: proc() -> ^Fake_Tls {
+fake_tls_start :: proc(silent := false) -> ^Fake_Tls {
 	l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if err != nil do return nil
 	ep, _ := net.bound_endpoint(l)
 	f := new(Fake_Tls, runtime.heap_allocator())
-	f^ = {listener = l, port = ep.port}
+	f^ = {listener = l, port = ep.port, silent = silent}
 	thread.run_with_poly_data(f, proc(f: ^Fake_Tls) {
 		for {
 			c, _, aerr := net.accept_tcp(f.listener)
 			if aerr != nil do return
 			buf: [65536]byte
 			n, _ := net.recv_tcp(c, buf[:])
+			if f.silent {
+				// Holds the connection open without a byte (idle upstream).
+				_, _ = net.recv_tcp(c, buf[:])
+				net.close(c)
+				continue
+			}
 			reply := fmt.tprintf("srv:%d", n)
 			_, _ = net.send_tcp(c, transmute([]byte)reply)
 			net.close(c)
@@ -686,4 +692,123 @@ test_sandbox_routes_real_network :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(resp, "HTTP 401") && strings.contains(resp, "x-api-key"), "real upstream saw the injected x-api-key: %s", resp)
 	}
 	fmt.println("sandbox net test model response:", resp)
+}
+
+// ---- review round 1: time bounds, budgets, event flood, launch policy event -----
+
+@(test)
+test_sandbox_egress_time_bounds :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	fake := fake_tls_start(silent = true)
+	if !testing.expect(t, fake != nil, "fake upstream") do return
+	defer net.close(fake.listener)
+	saved_r, saved_d := sandbox_egress_resolver, sandbox_egress_dialer
+	saved_h, saved_i := sandbox_egress_handshake_timeout, sandbox_egress_idle_timeout
+	defer { sandbox_egress_resolver, sandbox_egress_dialer = saved_r, saved_d; sandbox_egress_handshake_timeout, sandbox_egress_idle_timeout = saved_h, saved_i }
+	sandbox_egress_resolver, sandbox_egress_dialer = stub_resolve, stub_dial
+	sandbox_egress_handshake_timeout, sandbox_egress_idle_timeout = 200 * time.Millisecond, 300 * time.Millisecond
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	stub_dns = {port = fake.port, dialed = make([dynamic]string, runtime.heap_allocator()), answers = {{"93.184.216.34"}}}
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	_, _ = bridge_sandbox_policy_apply(b, `{"egress":{"allow":["example.org"]}}`)
+	tb := test_box_open("inst_m15_time", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_time", tb)
+	// A box that opens a stream and sends nothing is dropped at the handshake bound.
+	st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_EGRESS)
+	start := time.tick_now()
+	_, ended := test_read_until(st, "never")
+	testing.expect(t, ended && time.tick_since(start) < 3 * time.Second, "silent stream dropped at the handshake timeout")
+	testing.expect(t, test_events_find("egress_deny|timeout|", "no complete request head"), "handshake timeout event")
+	sandboxchan.stream_release(st)
+	// An established tunnel with no byte either way is closed at the idle bound.
+	start = time.tick_now()
+	h, _, ended2 := egress_try(tb, "example.org:443", "example.org")
+	testing.expectf(t, strings.has_prefix(h, "HTTP/1.1 200") && ended2, "tunnel opened then ended: %q", h)
+	testing.expect(t, time.tick_since(start) < 4 * time.Second, "closed for idleness promptly")
+	testing.expect(t, test_events_find("egress_deny|timeout|", "CONNECT example.org:443 closed: idle"), "idle timeout event")
+	// A dial to an unroutable address gives up at the connect bound.
+	dstart := time.tick_now()
+	_, dialled := sandbox_dial_timeout(net.parse_address("10.255.255.1"), 443, 300 * time.Millisecond)
+	testing.expect(t, !dialled && time.tick_since(dstart) < 3 * time.Second, "connect timeout")
+	for s in stub_dns.dialed do delete(s, runtime.heap_allocator())
+	delete(stub_dns.dialed)
+}
+
+@(test)
+test_sandbox_deny_event_gate_and_budgets :: proc(t: ^testing.T) {
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	defer bridge_sandbox_boundary_release(b)
+	emitted, dropped := 0, 0
+	for _ in 0..<(SANDBOX_DENY_EVENTS_PER_MIN + 25) {
+		emit, _ := bridge_sandbox_deny_event_gate(b, 1_000)
+		if emit do emitted += 1
+		else do dropped += 1
+	}
+	testing.expect_value(t, emitted, SANDBOX_DENY_EVENTS_PER_MIN)
+	_, suppressed := bridge_sandbox_deny_event_gate(b, 61_001)
+	testing.expect_value(t, suppressed, 25)
+	// Model body budget: two maximum bodies fit, a third does not until released.
+	testing.expect(t, bridge_sandbox_model_body_reserve(b, SANDBOX_MODEL_BODY_MAX), "first")
+	testing.expect(t, bridge_sandbox_model_body_reserve(b, SANDBOX_MODEL_BODY_MAX), "second")
+	testing.expect(t, !bridge_sandbox_model_body_reserve(b, 1), "over budget")
+	bridge_sandbox_model_body_release(b, SANDBOX_MODEL_BODY_MAX)
+	testing.expect(t, bridge_sandbox_model_body_reserve(b, 1), "after release")
+	// Egress CONNECT rate.
+	allowed := 0
+	for _ in 0..<(SANDBOX_EGRESS_CONNECTS_PER_MIN + 5) do if bridge_sandbox_egress_admit(b, 5_000) do allowed += 1
+	testing.expect_value(t, allowed, SANDBOX_EGRESS_CONNECTS_PER_MIN)
+}
+
+// The model endpoint refuses a body that would exceed the box's budget, before
+// reading it; an unknown tunnel kind is refused with an event; the launch
+// records its effective policy.
+@(test)
+test_sandbox_model_body_budget_unknown_kind_and_policy_event :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	_ = bridge_sandbox_boundary_set_credential(b, {"ANTHROPIC_API_KEY=sk-ant-api03-HOSTKEY"}, false)
+	tb := test_box_open("inst_m15_budget", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_budget", tb)
+	head := fmt.tprintf("POST /v1/messages HTTP/1.1\r\ncontent-length: %d\r\n\r\n", SANDBOX_MODEL_BODY_MAX)
+	held: [2]^sandboxchan.Tunnel_Stream
+	for i in 0..<2 {
+		held[i] = sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_MODEL)
+		_ = sandboxchan.stream_write(held[i], transmute([]byte)head) // body never sent: budget held
+	}
+	time.sleep(100 * time.Millisecond)
+	st := sandboxchan.mux_open(&tb.mux, sandboxchan.TUNNEL_KIND_MODEL)
+	_ = sandboxchan.stream_write(st, transmute([]byte)head)
+	r, _ := test_read_until(st, "")
+	testing.expectf(t, strings.has_prefix(r, "HTTP/1.1 429") && strings.contains(r, "connection: close"), "over-budget body refused: %q", r)
+	testing.expect(t, test_events_find("limit_hit|deny|", "body memory budget"), "limit_hit event")
+	sandboxchan.stream_release(st)
+	for h in held do sandboxchan.stream_release(h) // resets: the held requests end and release
+	odd := sandboxchan.mux_open(&tb.mux, "bogus")
+	_, _ = test_read_until(odd, "")
+	testing.expect(t, test_events_find("egress_deny|deny|", "unknown kind"), "unknown kind event")
+	sandboxchan.stream_release(odd)
+	// Launch policy event.
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	bridge_sandbox_register_launch({instance_id = "inst_m15_spawn", chain_id = "c", project_id = "p", token_hash = "h", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"}, bridge_sandbox_boundary_new(d.sandbox_model))
+	defer bridge_sandbox_forget_launch("inst_m15_spawn")
+	pok, _ := bridge_sandbox_load_project_policy("inst_m15_spawn", "")
+	testing.expect(t, pok, "no project path: defaults")
+	testing.expect(t, test_events_find("spawn|ok|", "sandbox policy: egress allow [registry.npmjs.org"), "launch records the effective policy")
 }
