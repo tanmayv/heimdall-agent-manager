@@ -1,187 +1,140 @@
 # Runbook: bridge restart drill (REQ-HP-8)
 
-**Status: draft procedure, not yet executed.** The evidence sections are filled in when the drill runs.
-
 This drill checks the hosted-process lifecycle ([hosted-processes.md](../hosted-processes.md),
 [shared-browser.md](../shared-browser.md) "Bridge restart") end to end against a real bridge, a real
-`ham-pty-host` and a real Hub. It covers PTY agents, ACP agents, apps and the shared browser.
+`ham-pty-host` and a real Hub, for PTY agents, ACP agents, apps and the shared browser. It was first run
+on 2026-12-18 (section 6); the procedure below is the one that run used.
 
 ## 0. Safety rules
 
 - **Never run this on a production bridge or hub** (the installed Mac mini bridge, dawnstar, brolabs)
-  without the user's explicit approval for that run. The default target is a sandboxed local stack
-  (`scripts/local-hub.sh` + `scripts/local-bridge.sh`) built from the drill checkout.
-- Every `kill` in this runbook targets a pid you have just read **and checked** with
-  `ps -o pid,pgid,command -p <pid>`. Never use `pkill`/`killall` patterns: the installed bridge,
-  its `ham-pty-host` and its Chromium share the binary names.
-- Restart the sandbox bridge by signalling **only the bridge pid** (`kill -TERM <pid>`), never its process
-  group. Production services run with `KillMode=process` (systemd) or `AbandonProcessGroup` (launchd).
-  `local-bridge.sh stop` signals the whole group (`lr_stop_svc`, `kill -TERM -- -<pid>`). On Linux,
-  `lr_spawn` starts the bridge under `setsid`, and the bridge starts the daemon without a new session
-  (`bridge_os_start_daemon`). So `stop` also kills `ham-pty-host` and its children, and that is
-  step 3's scenario, not step 1's.
-- Do not run the drill from a `ham-ctl shell run` session that you will stop or kill: on macOS
-  (no `setsid` binary) the sandbox bridge and its daemon stay in that session's process group.
+  without the user's explicit approval for that run. The target is a sandboxed local stack
+  (`scripts/local-hub.sh` + `scripts/local-bridge.sh`) built from the drill checkout, with its own state
+  root, ports, sockets, data directory and browser profile. No service install, no enrollment with a real hub.
+- Every `kill` targets a pid you have just read **and checked** (`ps -o pid,pgid,command -p <pid>`).
+  Never use `pkill`/`killall` patterns: installed bridges, their `ham-pty-host` and Chrome share the names.
+- Restart the sandbox bridge by signalling **only the bridge pid** (`kill -TERM <pid>`), as production
+  does (`KillMode=process` / `AbandonProcessGroup`). `local-bridge.sh stop` signals the whole process group
+  (`lr_stop_svc`: `kill -TERM -- -<pid>`), and the bridge starts its daemon without a new session
+  (`bridge_os_start_daemon`), so `stop` also kills `ham-pty-host` and its PTY children: that is step 3's
+  scenario, not step 1's.
+- **Scrub the installed Heimdall from `PATH`.** An agent's shell carries the production bridge's `bin/` on
+  `PATH`; anything the sandbox resolves from `PATH` (for example the daemon `ham-bridge enroll --headless`
+  starts, finding F1) would be the installed binary.
+- macOS has no `setsid(1)`, so `lr_spawn` would leave the sandbox in the caller's process group (for
+  example a `ham-ctl shell run` session that gets killed later). Put a drill-only shim on `PATH`:
+  `exec /usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV or die' -- "$@"`.
 
-## 1. Preconditions
+## 1. Preconditions and setup
 
 | Item | Value / check |
 |---|---|
-| Checkout | a clean worktree of `main` that contains the REQ-HP-1..7 work (core and apps, agents, browser, Hub budgets, spawn_collision, roster-loss hint). Record `git rev-parse HEAD`. |
-| `ham-pty-host` | built **from the same checkout** (it needs REQ-HP-6: daemon identity, spawn meta, `exited_at`). Do not use an installed bridge's binary; `local-dev.sh` falls back to that when `--bin-dir` has none. |
-| Chromium | a headed-capable Chromium/Chrome, passed with `--browser-binary` (an isolated home does not see Playwright's cache). |
-| Ports | free, and different from the installed bridge's ports. Suggested: hub 28081, proxy 28080, UI 25173, OIDC 28090, bridge 49527, endpoint 49528. |
-| State root | `export HEIMDALL_LOCAL_STATE_ROOT="$HOME/.cache/hp8-drill"` (keep it short; a socket path over 103 bytes falls back to `/tmp/heimdall-<uid>/<hash>.sock`). |
-
-Build (run in the checkout; Rust from the chain's user-approved scratch toolchain, exported in the
-same shell):
+| Checkout | a worktree of `main` with REQ-HP-1..7 (hosted core and apps, agents, browser, Hub budgets, spawn_collision, roster-loss hint). Record `git rev-parse HEAD`. |
+| `ham-pty-host` | built **from the same checkout** (REQ-HP-6: daemon identity, spawn meta, `exited_at`) and copied into the bin dir; never an installed one (`local-dev.sh` falls back to an installed bridge's binary when `--bin-dir` has none). |
+| Chrome | `--browser-binary "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`; its profile is derived from the sandbox `data_dir` (`bridge_browser_profile_dir`), and so is its CDP port (`stream_profile_port`). |
+| Ports | **check they are free** (`lsof -nP -iTCP -sTCP:LISTEN`): other local stacks commonly hold 28080-28090, 25173, 49527. The 2026-12-18 run used hub 38081, proxy 38080, UI 35173, OIDC 38090, bridge 49627, endpoint 49628. |
+| State root | `HEIMDALL_LOCAL_STATE_ROOT=$HOME/.cache/hp8-drill` (short: socket paths over 103 bytes fall back to a hashed `/tmp` path). |
+| Node deps | the approver and the drill client import `tests/` helpers and `ws`: link or install `node_modules` in the checkout (it is git-ignored). |
 
 ```sh
-export RUSTUP_HOME=<scratch>/rust/rustup CARGO_HOME=<scratch>/rust/cargo PATH="$CARGO_HOME/bin:$PATH"
-cargo build --release --manifest-path tools/pty_host/Cargo.toml
-scripts/local-dev.sh build --name drill            # prints the bin dir it built into
-cp tools/pty_host/target/release/ham-pty-host "$HEIMDALL_LOCAL_STATE_ROOT/bin/drill/"
+# env.sh (source it in every drill shell)
+export HEIMDALL_LOCAL_STATE_ROOT="$HOME/.cache/hp8-drill" HEIMDALL_LOCAL_KEYSTORE=file
+export HEIMDALL_E2E_NATS_BIN="$HOME/.cache/heimdall-ci/nats-server/nats-server"
+export DRILL_BIN="$HEIMDALL_LOCAL_STATE_ROOT/bin/drill" B="$HEIMDALL_LOCAL_STATE_ROOT/bridges/drill"
+export PATH="$HEIMDALL_LOCAL_STATE_ROOT/tools:$PATH"          # the setsid shim
+PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/.local/share/heimdall/bridges/' | paste -sd: -)"; export PATH
+
+# build (Rust: the user-approved scratch toolchain, exported in the same shell)
+cargo build --release --manifest-path tools/pty_host/Cargo.toml --target-dir "$HEIMDALL_LOCAL_STATE_ROOT/pty-target"
+scripts/local-dev.sh build --name drill --build native     # -> $DRILL_BIN (ham-hub, ham-bridge, ham-ctl, ham-dev-proxy)
+cp "$HEIMDALL_LOCAL_STATE_ROOT/pty-target/release/ham-pty-host" "$DRILL_BIN/"
+
+# start (no UI needed: a scripted viewer plays the person)
+scripts/local-hub.sh start --name drill --build none --bin-dir "$DRILL_BIN" --no-ui --plan hobbyist \
+  --hub-port 38081 --proxy-port 38080 --ui-port 35173 --oidc-port 38090
+scripts/local-bridge.sh start --name drill --hub drill --auto-enroll --build none --bin-dir "$DRILL_BIN" \
+  --port 49627 --local-endpoint-port 49628 --browser-binary "<chrome>"
 ```
 
-Start the stack:
+After enrolling, check for a daemon the enrollment left running (`ps -axo pid,pgid,command | grep 'ham-pty-host daemon'`,
+compare with the before list; F1) and kill only one whose environment is the drill's
+(`ps -E -p <pid>`).
 
-```sh
-scripts/local-dev.sh up --name drill --bin-dir "$HEIMDALL_LOCAL_STATE_ROOT/bin/drill" \
-  --hub-port 28081 --proxy-port 28080 --ui-port 25173 --oidc-port 28090 \
-  --bridge-port 49527 --endpoint-port 49528
-# once, for the browser: stop the bridge and start it with the binary recorded
-scripts/local-bridge.sh stop --name drill
-scripts/local-bridge.sh start --name drill --browser-binary <chromium>
-```
+**Isolation check (stop if any fails):** `grep -n 'data_dir\|daemon_id\|^port' "$B/config.toml"` shows
+`data_dir = "$B/data"`; the bridge's daemon is `$DRILL_BIN/ham-pty-host daemon --socket $B/endpoint/pty-host-<brg>.sock`;
+`ps -E -p <bridge pid>` has no `/.local/share/heimdall/bridges/` on `PATH`; record the installed stacks'
+processes (`ps -axo pid,ppid,pgid,lstart,command | grep -E 'ham-bridge|ham-pty-host|ham-hub'`) to compare at teardown.
 
-**Isolation check (stop if any fails):**
+### Driving the sandbox
 
-```sh
-B="$HEIMDALL_LOCAL_STATE_ROOT/bridges/drill"
-grep -n 'data_dir\|daemon_id\|port' "$B/config.toml"   # data_dir = "$B/data"
-BRIDGE_PID=$(awk '{print $1}' "$B/run/bridge.pid"); ps -o pid,pgid,command -p "$BRIDGE_PID"
-lsof -a -p "$BRIDGE_PID" -U | grep pty-host            # the drill's daemon socket -> $SOCK
-lsof -t "$SOCK"                                        # the drill's ham-pty-host pid -> $DAEMON_PID
-ps -o pid,ppid,pgid,command -p "$DAEMON_PID"           # binary is the drill build
-ls "$B/data/hosted"                                    # ledgers appear here once something runs
-```
-
-The installed bridge's `~/.local/share/heimdall/hosted` must not change during the drill (`ls -la` it
-before and after).
-
-## 2. Evidence to capture at every checkpoint
-
-Write everything under `$HEIMDALL_LOCAL_STATE_ROOT/evidence/<step>/` and attach it to the task as an
-artifact (or a task comment) when done.
-
-| What | How |
+| Need | How |
 |---|---|
-| Daemon roster (key, pid, state, meta, `exited_at`) | `"$DRILL_BIN/ham-pty-host" --socket "$SOCK" list` |
-| Process tree | `ps -o pid,ppid,pgid,lstart,command -p <pids>` for the bridge, daemon, agents, app, Chromium |
-| Ledgers | `ls -l "$B/data/hosted"/*/` and `cat` the records; `cat "$B/data/hosted/browser-sessions.json"` |
-| Bridge log | `"$B/logs/bridge.log"`: `hosted: reported exit —`, `hosted: orphan left running —`, `bridge_reconciling`, `spawn_collision`, `bridge hub runtime ready`. An adopt is not logged: prove it from the roster and the ledger (same pid and generation; the record still `running`). |
-| Hub state | the UI (instances, app runs, browser panel), and the hub log under `$HEIMDALL_LOCAL_STATE_ROOT/hubs/drill/logs/`: instance status/run_count, app run state/restart count, browser session holder |
-| Timing | `date +%s.%N` before each action and when the Hub shows the result |
+| user REST calls | sign in like the UI: `hubLogin()` / `sessionHeaders()` from `tests/e2e/hubOidc.mjs` against the dev proxy, `Origin` = the hub's UI origin (CSRF) |
+| the person in the browser | a viewer WebSocket client: `POST /api/v1/me/ws-ticket`, connect `/api/v1/browser/sessions/<id>/view?ticket=…` with that `Origin`, send `{"type":"browser_viewer_control","protocol_version":1,"payload":{"action":"take"}}` and keep the socket open |
+| PTY and ACP agents | `PUT /api/v1/bridges/<brg>/providers/claude {"transport":"pty"}`, `POST /api/v1/agent-instances {agent_id, bridge_id, provider, model, project_id}`; then `{"transport":"acp"}` (the first PUT installs the ACP adapter into the sandbox data dir; retry on `acp_installing`) and create the second. An instance without an override follows the bridge's transport on every start: pin the PTY one with `POST /agent-instances/<id>/reconfigurations {…, "runtime_transport":"pty"}` |
+| agent commands (`ham-ctl app …`, `ham-ctl browser …`) | the bridge identifies agents by process ancestry, and `POST …/input` needs a vault-sealed payload, so type into the PTY agent through the **drill** daemon: `( printf '!'; sleep 0.8; printf '%s' '<cmd> > out 2>&1'; sleep 0.5; printf '\r' ) \| script -q /dev/null "$DRILL_BIN/ham-pty-host" --socket <drill sock> attach --instance <pty inst>` (Claude Code `!` bash mode: runs as the agent's child, no model turn). Always pass `--socket`: the default is the main bridge's |
+| app | a throwaway repo with a local bare `origin` and `.ninjy/apps/drill-http.json` (`port: "http"`, `restart: "always"`, `run: "sh ./serve.sh"` with `exec python3 -m http.server "$PORT"`); enable `PUT /api/v1/me/experiments/apps {"enabled":true}`; as the agent: `ham-ctl app create/grant/bind/check/start` |
+| Hub state | `GET /api/v1/agent-instances/<id>`, `GET /api/v1/browser/sessions`, and the hub DB read-only: `agent_instances`, `app_runs`, `app_processes` |
+
+## 2. Evidence at every checkpoint
+
+Under `$HEIMDALL_LOCAL_STATE_ROOT/evidence/<step>/`: the daemon roster
+(`"$DRILL_BIN/ham-pty-host" --socket <sock> list`), the process table of the sandbox, the hosted ledgers
+(`$B/data/hosted/<kind>/*.json`, `browser-sessions.json`), the Hub views above, the bridge log slice
+(`$B/logs/bridge.log`; the passes log `hosted: <kind> pass — Hosted_Pass{…}`, exits `hosted: reported exit —`;
+an adopt has no own line), and a 250 ms state poll with timestamps around every action.
 
 ## 3. Drill
 
-Set up the workload once:
+Workload: a PTY agent, an ACP agent, the app, and a shared tab the PTY agent opened
+(`ham-ctl browser open https://example.com`) with the person holding control. Record pids, `run_count`,
+the app run, its restarts and generation, and the tab holder.
 
-1. **PTY agent**: start one seeded agent on a PTY provider (for example `claude`) from the local UI.
-2. **ACP agent**: start one on an ACP provider (for example `codex` or `copilot`).
-3. **App**: a project app with a health port and `restart: always` (for example a
-   `.ninjy/apps/drill-http.json` running `python3 -m http.server $PORT`).
-4. **Shared browser**: from the PTY agent, `ham-ctl browser open https://example.com`; in the UI's browser
-   panel **take control** of that tab as the person.
-
-Record the baseline (section 2). Note each pid, `run_count`, the app's `run_seq` and restart count,
-and the tab's target id and holder (`viewer`).
-
-### Step 1 — bridge-only restart: everything is adopted
-
-```sh
-kill -TERM "$BRIDGE_PID"; while kill -0 "$BRIDGE_PID" 2>/dev/null; do sleep 0.2; done
-scripts/local-bridge.sh start --name drill
-```
-
-| Expect | Pass when |
-|---|---|
-| daemon untouched | `$DAEMON_PID` alive, same `lstart` |
-| no relaunch | roster pids and generations equal the baseline, with no new roster entry; the Hub `run_count` and app `run_seq` are unchanged |
-| Hub view | agents, app and browser reported running within one reconcile |
-| person keeps control | the tab is the same target; the holder is still `viewer` |
-| agent input refused | from the agent, `ham-ctl browser click`/`type` on that tab is refused (the control gate, `browser_control.odin`); `ham-ctl browser snapshot` (a read) still works |
-
-### Step 2 — kill each process: exits are seen, restarts are clean
-
-Kill one at a time (`kill -KILL <pid>` after `ps` confirms it), timing each:
-
-| Kill | Pass when |
-|---|---|
-| PTY agent child | the Hub shows the exit within seconds (`pty_child_exited`, right `run_count`); the next wake/start succeeds |
-| ACP agent child | `acp_runtime_reconcile` recovers or reports it lost; the instance can be woken again |
-| app | the run is reported exited and restarted once (`restart: always`), with a new pid and no `spawn_collision` |
-| Chromium | the session sees `browser_exited`; the next `ham-ctl browser open` launches **exactly one** new Chromium (roster: one `browser/<hash>` entry) |
-
-### Step 3 — stop the bridge, kill the daemon, start the bridge
-
-```sh
-kill -TERM "$BRIDGE_PID"; wait for exit
-ps -o pid,command -p "$DAEMON_PID"; kill -KILL "$DAEMON_PID"   # takes its children with it
-scripts/local-bridge.sh start --name drill
-```
-
-| Pass when |
-|---|
-| a new daemon with a new `daemon_id`; the first reconcile reports every old entry exited (log `hosted: reported exit — … lost`) |
-| the PTY agent: exit published, or an `agent_roster_loss` hint followed by the Hub probe marking it stopped |
-| the Hub restarts the app once; agents start again on request; no `spawn_collision` in the log |
-| restart budgets: app restart count incremented only by the real restart, not by refusals; no `restart_budget_spent` |
-| no surviving orphans: `ps` shows none of the baseline pids |
-
-### Step 4 — stall CDP `/json/version`: no duplicate browser
-
-```sh
-CHROME_PID=<pid of the browser/<hash> roster entry>
-kill -STOP "$CHROME_PID"
-# from the agent: ham-ctl browser open https://example.org   (expect a failure after ~3 s, not a launch)
-"$DRILL_BIN/ham-pty-host" --socket "$SOCK" list                 # still one browser entry, same pid
-kill -CONT "$CHROME_PID"
-```
-
-Pass when: `/json/version` times out → `Unknown` → one 3 s retry → the open fails; no second
-Chromium on the profile (`ps`, roster); after `SIGCONT` the next open uses the same browser.
-
-### Step 5 — starts during the reconcile window are retried, not failed
-
-Make the window observable: stop the bridge, and right after `local-bridge.sh start` (before
-`bridge hub runtime ready`) ask for an app start and an agent wake from the UI. If the window is too
-short to hit by hand, stop the daemon process with `kill -STOP "$DAEMON_PID"` before starting the
-bridge, issue the starts, then `kill -CONT` (≥ 20 s turns `bridge_reconciling` into
-`pty_host_unreachable`; both are retriable).
-
-Pass when: the bridge log shows `bridge_reconciling` (or `pty_host_unreachable`) refusals; the Hub
-keeps the app run and the agent retriable (no `app_start_failed`, no failed instance, the restart
-count is unchanged) and both start once the pass completes.
+| Step | Action | Pass when |
+|---|---|---|
+| 1 bridge-only restart | `kill -TERM <bridge pid>`; `local-bridge.sh start` | daemon pid unchanged; roster identical (pids, rows); passes `adopted` every kind; Hub `run_count`, app run and restarts unchanged; session re-announced with holder `viewer`; a re-attached viewer gets control; agent `browser click`/`type` refused `human_control`, `snapshot` passes |
+| 2 kill each | `kill -KILL` the PTY child, the ACP child, the app process, Chrome; poll the Hub | each exit on the Hub within ~1-2 s; `POST …/start` re-wakes each agent; the app restarts once with a new pid and generation, no `spawn_collision`; the next `browser open` launches exactly one Chrome |
+| 3 daemon death | `kill -TERM <bridge>`, `kill -KILL <daemon>`, start the bridge | the first pass reports every old entry exited (PTY via the roster-loss hint and the Hub probe); the app restarts once; agents restart on `/start` with no collision; no `restart_budget_spent`; no duplicate browser |
+| 4 CDP stall | `kill -STOP` the roster's Chrome; agent `browser open`; `kill -CONT` | the open fails after ~3-4 s (`not launching another browser on its profile`); still one Chrome; after CONT the same Chrome serves |
+| 5 reconcile window | restart the bridge and send SIGSTOP to the daemon **on the `bridge hub runtime ready` log line** (a tight tail loop), send an agent restart and an app restart, `kill -CONT` after ~30 s | refusals are retriable (`bridge_reconciling`) and both starts complete after CONT; nothing is marked failed. Do not freeze the daemon before the bridge starts: the bridge then never reaches the Hub (F5). |
 
 ## 4. Failures
 
-Any step that does not pass is a finding: record the step, the exact commands, timings, the log
-excerpt and the roster/ledger before and after, then file it (`ham-ctl issue create`, or a finding on
-the drill task) with a minimal reproduction. Do not fix it as part of the drill.
+Any check that does not pass is a finding: record the step, commands, timings, log slice and the
+roster/ledger/Hub state before and after, and file it with a minimal reproduction. Do not fix it as part
+of the drill.
 
 ## 5. Teardown
 
-```sh
-scripts/local-dev.sh down --name drill          # kills the bridge's process group, then the hub
-"$DRILL_BIN/ham-pty-host" --socket "$SOCK" list || true   # expect: no daemon
-ps -o pid,command -p <every recorded pid>       # expect: none
-```
+`scripts/local-bridge.sh stop --name drill` and `scripts/local-hub.sh stop --name drill` (the bridge stop
+kills the bridge's process group). A daemon started by an **earlier** bridge process sits in that earlier
+bridge's group and survives: stop it with `"$DRILL_BIN/ham-pty-host" --socket <drill sock> stop` (then TERM if
+it is still there), and kill the drill's other leftovers, each checked first: Chrome on the drill profile
+(a piped child outlives its daemon, even its `Stop`), the viewer client. Confirm that
+`ps` shows no process with the state root in its command line, that the installed stacks' process list
+matches the one recorded before, and keep `evidence/`.
 
-Keep `$HEIMDALL_LOCAL_STATE_ROOT/evidence`; remove the rest of the state root only after the evidence is
-attached. Confirm the installed bridge's `~/.local/share/heimdall/hosted` is unchanged.
+## 6. Run of 2026-12-18 (Mac mini, sandboxed local stack)
 
-## 6. Evidence log
+Checkout `e271014fe` (origin/main) plus this runbook. Report: artifact `hp8-restart-drill-report.md`
+(art_18f255b5dd561eb4); raw evidence (rosters, pids, ledgers, Hub states, logs, timings):
+`hp8-restart-drill-evidence` (art_18f255afe5dc02e5); both on task_18f24a600c87623a. Issues:
+F1 iss_18f2559e88918ab5, F2 iss_18f2559a454a05c3, F3 iss_18f2559a2e0b7a49, F4 iss_18f2559e9e55fc39,
+F5 iss_18f2559eb52c4682, F6 iss_18f2559a5d6a2f71.
 
-_To be filled in by the drill run: date, checkout commit, host, then one table per step (expected,
-observed, pass/fail, evidence file)._
+| Step | Result | Findings |
+|---|---|---|
+| 1 bridge-only restart | PASS for the PTY agent, app, browser, session and control gate; **FAIL** for the ACP agent and the agent CDP proxy | F2, F3 |
+| 2 kill each | PASS (exits on the Hub in ~1.2-1.5 s; re-wake, app restart and a single browser relaunch all clean) | O1, O2 |
+| 3 daemon death | PASS for the PTY agent, app, restarts, no collisions/budget spend; **FAIL** for the ACP agent; Chrome survives the daemon unmanaged | F2, F3, F4 |
+| 4 CDP stall | PASS | – |
+| 5 reconcile window | PASS for the app (`bridge_reconciling`, then completed); **FAIL** for the agent restart (stuck `launching`); freezing the daemon before start keeps the bridge off the Hub | F5, F6 |
+
+- **F1** `ham-bridge enroll --headless` (via `local-bridge.sh --auto-enroll`) starts a `ham-pty-host` daemon resolved from `PATH` and leaves it running after enrollment.
+- **F2** After a bridge-only restart (and after daemon death) an ACP agent is set `blocked`/`startup_blocked` (`acp_recovery_close_unconfirmed`, `acp_reconcile.odin:119`/`124`) instead of re-attached (live child) or exited (dead child). Reproduced on 4 of 4 bridge restarts.
+- **F3** The agent CDP proxy listener (`browser_cdp_proxy.odin:96`) is not close-on-exec: the daemon spawned after it, and every daemon child (ACP adapter, Chrome) inherit it, so after any bridge restart the proxy cannot listen (`Address_In_Use`) and the agent CDP port accepts connections nobody serves, until every inheritor is gone.
+- **F4** Chrome, a piped child, survives the death of its daemon; the next pass reports it exited (lost) while it keeps running outside any roster (re-used by CDP identity, never stopped by the bridge).
+- **F5** With a daemon that accepts but does not answer (SIGSTOP), a starting bridge blocks in `local_socket::recv` before the Hub connection and stays offline (5 min 42 s observed) rather than opening its gate with `pty_host_unreachable` after 20 s.
+- **F6** An agent restart sent while the gate is closed (first pass not complete) is neither refused nor launched on the bridge; the Hub keeps the instance `launching` with the new run_count while the old run keeps running.
+- O1 (minor) PTY children killed by a signal show `exited(1)` / exit 1; pipe children show 137.
+- O2 (minor) After a browser exit the next launch is generation 0 again (`hosted_process_browser.odin:273-275`), not "previous plus one" as hosted-processes.md says.
