@@ -76,6 +76,10 @@ Bridge_Config :: struct {
 	// [bridge].pty_host_runtime; default false. Also overridable at runtime via
 	// the HEIMDALL_BRIDGE_PTY_HOST env var.
 	pty_host_runtime: bool,
+	// [bridge].sandbox_model_oauth: the sandbox model endpoint may swap a box's
+	// placeholder for the host's subscription OAuth token (user-approved for now;
+	// API keys are the formal path). Default false.
+	sandbox_model_oauth: bool,
 	// REQ-XM-4: serve the local HTTP proxy entry point on the bridge's local
 	// endpoint. ENABLED BY DEFAULT (user decision, 2026-09-21), so this pair
 	// follows the nudge_configured idiom rather than a bare bool: the zero value
@@ -445,6 +449,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		if n, ok := strconv.parse_int(value); ok do cfg.fs_read_page_bytes = int(n)
 	case "pty_host_runtime":
 		cfg.pty_host_runtime = parse_bool(value)
+	case "sandbox_model_oauth":
+		cfg.sandbox_model_oauth = parse_bool(value)
 	case "browser_cdp_port":
 		if port, ok := strconv.parse_int(value); ok && port > 0 && port <= 65535 do cfg.browser_cdp_port = u16(port)
 	case "browser_binary":

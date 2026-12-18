@@ -63,6 +63,9 @@ Sandbox_Launch_Spec :: struct {
 	seed_path:      string, // provider descriptor sandbox_seed (HOME-relative); "" = none
 	seed_content:   string,
 	provider_argv:  []string, // argv inside the box (binary name, not a host path)
+	// The box's routes-out env (bridge_sandbox_box_env): proxy, model base URL,
+	// a non-secret placeholder credential. Set at spawn from the credential mode.
+	box_env:        []string,
 	cpus, memory:   string,
 	pids:           int,
 	wall_clock_s:   int,
@@ -108,6 +111,7 @@ bridge_sandbox_podman_run_args :: proc(spec: Sandbox_Launch_Spec, allocator := c
 	add(&a, "-e", "HOME=" + SANDBOX_BOX_HOME, "-e", "TERM=xterm-256color")
 	add(&a, "-e", "HEIMDALL_BRIDGE_ENDPOINT=unix:" + SANDBOX_BOX_AGENT_SOCKET)
 	add(&a, "-e", strings.concatenate({"HEIMDALL_AGENT_INSTANCE_ID=", spec.instance_id}, allocator))
+	for kv in spec.box_env do add(&a, "-e", strings.clone(kv, allocator))
 	if spec.seed_path != "" && contracts.sandbox_seed_path_valid(spec.seed_path) {
 		add(&a, "-e", strings.concatenate({"HEIMDALL_SEED_PATH=", spec.seed_path}, allocator))
 		add(&a, "-e", strings.concatenate({"HEIMDALL_SEED=", spec.seed_content}, allocator))
@@ -168,6 +172,7 @@ bridge_sandbox_box_argv :: proc(agent_argv: []string, run_dir: string, allocator
 Sandbox_Launch_Entry :: struct {
 	spec:     Sandbox_Launch_Spec, // heap-owned strings
 	attached: bool,
+	boundary: ^Sandbox_Boundary, // the registry's reference; the channel takes its own
 }
 
 @(private = "file")
@@ -183,7 +188,16 @@ sandbox_launch_spec_clone :: proc(s: Sandbox_Launch_Spec, a: runtime.Allocator) 
 		image_ref = strings.clone(s.image_ref, a), run_dir = strings.clone(s.run_dir, a),
 		shim_dir = strings.clone(s.shim_dir, a), seed_path = strings.clone(s.seed_path, a), seed_content = strings.clone(s.seed_content, a),
 		cpus = s.cpus, memory = s.memory, pids = s.pids, wall_clock_s = s.wall_clock_s,
+		box_env = sandbox_strings_clone(s.box_env, a),
 	}
+}
+
+@(private = "file")
+sandbox_strings_clone :: proc(xs: []string, a: runtime.Allocator) -> []string {
+	if len(xs) == 0 do return nil
+	out := make([]string, len(xs), a)
+	for x, i in xs do out[i] = strings.clone(x, a)
+	return out
 }
 
 @(private = "file")
@@ -191,10 +205,12 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	heap := runtime.heap_allocator()
 	delete(s.instance_id, heap); delete(s.chain_id, heap); delete(s.project_id, heap); delete(s.token_hash, heap); delete(s.bridge_id, heap)
 	delete(s.image_ref, heap); delete(s.run_dir, heap); delete(s.shim_dir, heap); delete(s.seed_path, heap); delete(s.seed_content, heap)
+	for x in s.box_env do delete(x, heap)
+	delete(s.box_env, heap)
 }
 
 // bridge_sandbox_register_launch records (or replaces) the instance's launch.
-bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec) {
+bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec, boundary: ^Sandbox_Boundary = nil) {
 	heap := runtime.heap_allocator()
 	c := sandbox_launch_spec_clone(spec, heap)
 	sync.mutex_lock(&sandbox_launches_mutex)
@@ -203,8 +219,9 @@ bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec) {
 	if old, exists := sandbox_launches[c.instance_id]; exists {
 		delete_key(&sandbox_launches, c.instance_id)
 		sandbox_launch_spec_free(old.spec)
+		bridge_sandbox_boundary_release(old.boundary)
 	}
-	sandbox_launches[c.instance_id] = Sandbox_Launch_Entry{spec = c}
+	sandbox_launches[c.instance_id] = Sandbox_Launch_Entry{spec = c, boundary = boundary}
 }
 
 // bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch).
@@ -214,7 +231,47 @@ bridge_sandbox_forget_launch :: proc(instance_id: string) {
 	if old, exists := sandbox_launches[instance_id]; exists {
 		delete_key(&sandbox_launches, instance_id)
 		sandbox_launch_spec_free(old.spec)
+		bridge_sandbox_boundary_release(old.boundary)
 	}
+}
+
+// bridge_sandbox_launch_boundary returns the pending launch's boundary (not
+// retained; valid while the registry entry lives, i.e. under the launch).
+@(private = "file")
+bridge_sandbox_launch_boundary_locked :: proc(instance_id: string) -> ^Sandbox_Boundary {
+	entry, ok := sandbox_launches[instance_id]
+	return entry.boundary if ok else nil
+}
+
+// bridge_sandbox_launch_scope: the chain and project of the registered launch.
+bridge_sandbox_launch_scope :: proc(instance_id: string) -> (chain_id, project_id: string) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	if entry, ok := sandbox_launches[instance_id]; ok {
+		return strings.clone(entry.spec.chain_id, context.temp_allocator), strings.clone(entry.spec.project_id, context.temp_allocator)
+	}
+	return "", ""
+}
+
+// bridge_sandbox_load_project_policy applies <project>/.ninjy/sandbox.json to the
+// instance's pending launch. false (fail closed) when the file is invalid.
+bridge_sandbox_load_project_policy :: proc(instance_id, project_path: string) -> (bool, string) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	b := bridge_sandbox_launch_boundary_locked(instance_id)
+	bridge_sandbox_boundary_retain(b)
+	sync.mutex_unlock(&sandbox_launches_mutex)
+	if b == nil do return false, "no sandbox launch is registered"
+	defer bridge_sandbox_boundary_release(b)
+	ok, reason := bridge_sandbox_policy_load(b, project_path)
+	// The policy comes from the host checkout, which merged agent work can change:
+	// record the effective policy with every launch so a widening is visible.
+	chain_id, project_id := bridge_sandbox_launch_scope(instance_id)
+	if ok {
+		bridge_sandbox_event_emit("spawn", instance_id, chain_id, project_id, "ok", bridge_sandbox_policy_summary(b))
+	} else {
+		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "refused", reason)
+	}
+	return ok, reason
 }
 
 // bridge_sandbox_launch_active: the instance's current launch is a sandbox launch
@@ -247,13 +304,25 @@ bridge_sandbox_claim_attach :: proc(instance_id, token_hash: string, allocator :
 	return sandbox_launch_spec_clone(entry.spec, allocator), true
 }
 
+// bridge_sandbox_retain_boundary: the launch's boundary with a reference for the caller.
+@(private = "file")
+bridge_sandbox_retain_boundary :: proc(instance_id: string) -> ^Sandbox_Boundary {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	b := bridge_sandbox_launch_boundary_locked(instance_id)
+	bridge_sandbox_boundary_retain(b)
+	return b
+}
+
 // bridge_sandbox_attach claims the caller's launch and adopts `client` as its
 // channel. The caller was authenticated by process tree (the launch root
 // pty-host spawned) and must hold this launch's own token.
 bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Agent_Token_Record) -> bool {
 	spec, ok := bridge_sandbox_claim_attach(rec.agent_instance_id, rec.token_hash)
 	if !ok do return false
-	return bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id)
+	b := bridge_sandbox_retain_boundary(spec.instance_id)
+	defer bridge_sandbox_boundary_release(b)
+	return bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, b)
 }
 
 // bridge_sandbox_try_attach handles agent.sandbox.attach on a bridge.sock
@@ -515,20 +584,29 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 	hash := bridge_local_hash_token(agent_token)
 	defer delete(hash)
 	seed: contracts.Provider_Sandbox_Seed
-	if d, found := contracts.provider_descriptor(provider); found && contracts.sandbox_seed_path_valid(d.sandbox_seed.path) do seed = d.sandbox_seed
+	d, found := contracts.provider_descriptor(provider)
+	if found && contracts.sandbox_seed_path_valid(d.sandbox_seed.path) do seed = d.sandbox_seed
+	// No model endpoint for this provider: it cannot run sandboxed (fail closed).
+	if !found || d.sandbox_model.upstream == "" {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- provider", provider, "has no sandbox model endpoint")
+		return false
+	}
+	boundary := bridge_sandbox_boundary_new(d.sandbox_model)
 	sandbox_launch_marker_write(instance_id)
 	bridge_sandbox_register_launch({
 		instance_id = instance_id, chain_id = chain_id, project_id = project_id, token_hash = hash, bridge_id = bridge_config.daemon_id,
 		image_ref = bridge_sandbox_image_ref_configured(), run_dir = run_dir, shim_dir = shim_dir,
 		seed_path = seed.path, seed_content = seed.content,
-	})
+	}, boundary)
 	return true
 }
 
 // bridge_sandbox_spawn_argv turns the provider argv pty-host would run into the
 // wrapper argv when instance_id has a pending sandbox launch. Refused (never the
 // host argv) when the launch exists but the argv cannot run in the box.
-bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, allocator := context.allocator) -> (argv: []string, outcome: Sandbox_Spawn_Outcome) {
+// env is the host launch env (provider profile + launch env): the model
+// credential is taken from it into bridge memory, never into the box.
+bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env: []string = nil, allocator := context.allocator) -> (argv: []string, outcome: Sandbox_Spawn_Outcome) {
 	spec, ok := bridge_sandbox_pending_launch(instance_id)
 	if !ok {
 		// Attached already (a second spawn of the same launch) is not a host launch either.
@@ -540,6 +618,17 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, all
 		return nil, .Refused
 	}
 	spec.provider_argv = box_argv
+	b := bridge_sandbox_retain_boundary(instance_id)
+	defer bridge_sandbox_boundary_release(b)
+	mode := Sandbox_Credential_Mode.None
+	if b != nil do mode = bridge_sandbox_boundary_set_credential(b, env, bridge_config.sandbox_model_oauth)
+	if mode == .None {
+		// No usable credential: the box could only stop at a login prompt.
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- no model credential (set the provider's API key in its profile env, or enable [bridge].sandbox_model_oauth with an OAuth token)")
+		bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "no model credential for the sandbox model endpoint")
+		return nil, .Refused
+	}
+	spec.box_env = bridge_sandbox_box_env(b.model, mode, context.temp_allocator)
 	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	_ = os.make_directory_all(log_dir)
 	bridge_sandbox_prune_logs(log_dir, time.now())

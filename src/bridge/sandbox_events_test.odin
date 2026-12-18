@@ -6,9 +6,9 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 
-// Both tests swap the global sealer and drain the global queue: run them one at a time.
-@(private = "file")
-emit_test_mu: sync.Mutex
+// Tests that swap the global sealer, drain the global queue or emit events run
+// one at a time (also taken by the M1.5 boundary tests, which emit).
+sandbox_event_test_mu: sync.Mutex
 
 @(private = "file")
 fake_sealer :: proc(document: string, allocator: runtime.Allocator) -> string {
@@ -24,8 +24,8 @@ locked_sealer :: proc(document: string, allocator: runtime.Allocator) -> string 
 // when the vault is locked. The frame carries metadata plus the sealed token only.
 @(test)
 test_sandbox_event_emit_seals_or_drops_detail :: proc(t: ^testing.T) {
-	sync.lock(&emit_test_mu)
-	defer sync.unlock(&emit_test_mu)
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
 	saved := sandbox_event_sealer
 	defer sandbox_event_sealer = saved
 	_ = sandbox_event_take(1 << 20) // start empty
@@ -62,8 +62,8 @@ capturing_sealer :: proc(document: string, allocator: runtime.Allocator) -> stri
 // capped at SANDBOX_EVENT_DETAIL_MAX bytes on a UTF-8 boundary.
 @(test)
 test_sandbox_event_emit_seals_typed_capped_wrapper :: proc(t: ^testing.T) {
-	sync.lock(&emit_test_mu)
-	defer sync.unlock(&emit_test_mu)
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
 	saved := sandbox_event_sealer
 	defer sandbox_event_sealer = saved
 	defer { delete(captured_doc, runtime.heap_allocator()); captured_doc = "" }

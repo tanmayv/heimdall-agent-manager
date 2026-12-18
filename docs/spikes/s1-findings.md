@@ -30,6 +30,13 @@
 | 4 | Unattended interactive first run, **inside the box** | **GO with a seeded `~/.claude.json`. Unseeded = NO-GO** (the CLI exits) | M1.2 adds the seed and a smoke test |
 | 5 | Strict bundle ingest + `.git`-alias refusal | **GO** | M1.4 notes below |
 
+## M1.5 follow-up (2026-12-18)
+- **1b API key:** injection verified against the **real** `api.anthropic.com` with an invalid key. Upstream answered `authentication_error: invalid x-api-key`, so the key went out as `x-api-key` and the box's bearer was stripped (`test_sandbox_routes_real_network`, opt-in). No API key exists on this host, so a successful API-key call is not run here (the same test runs one with `HEIMDALL_SANDBOX_TEST_API_KEY`). **By the user's decision, the real end-to-end call was verified with the subscription instead:** in OAuth-swap mode, with the box sending only the OAuth placeholder plus `anthropic-beta: oauth-…`, `api.anthropic.com` returned **HTTP 200 with a streamed reply** (`HEIMDALL_SANDBOX_TEST_OAUTH_TOKEN`; the token came from the host keychain and was never printed).
+- **1c `anthropic-beta`:** forwarded unchanged (the safe default); it is no longer an open question for the design.
+- **Interactive paths:** only `POST /v1/messages` (smoke test, in-box interactive session).
+- **Streaming:** the endpoint streams (chunked relay, tested with a chunked SSE upstream and in the box).
+- **2b on dawnstar:** still unverified (dawnstar offline). The M1.5 transport adds no new FD: everything rides the 2b channel.
+
 ## Check 1: model endpoint (`check1.sh`, `model_proxy.py`)
 
 **What the proxy does:**

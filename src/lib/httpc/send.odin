@@ -48,6 +48,28 @@ send_stream :: proc(req: Request, consume: Body_Consumer, userdata: rawptr = nil
 	return Response_Meta{status = t.status, may_have_sent = t.prereq_reached || t.status > 0}, err
 }
 
+// Relay_Head_Consumer receives the final response's status and headers (borrowed)
+// once, before any body byte. Return false to abort.
+Relay_Head_Consumer :: proc(userdata: rawptr, status: int, headers: []Header) -> bool
+
+// send_relay is send_stream for forwarding a peer's exchange (the bridge's
+// sandbox model endpoint): the head of EVERY final response, whatever its
+// status, reaches on_head first, then every body chunk reaches consume. The body
+// arrives decoded (transfer and content encoding are libcurl's), so a forwarder
+// drops Content-Length/Content-Encoding/Transfer-Encoding and re-frames it.
+send_relay :: proc(req: Request, on_head: Relay_Head_Consumer, consume: Body_Consumer, userdata: rawptr = nil) -> (Response_Meta, Error) {
+	if consume == nil || on_head == nil do return {}, .Invalid_Body
+	t := Transfer{allocator = context.temp_allocator, ctx = context, mode = .Relay, consume = consume, on_head = on_head, userdata = userdata}
+	err := perform(req, &t)
+	if err == .None && !t.head_sent {
+		// No body: the head still has to reach the peer.
+		if !on_head(userdata, t.status, t.headers[:]) do err = .Aborted
+	}
+	free_headers(t.headers[:], t.allocator)
+	delete(t.headers)
+	return Response_Meta{status = t.status, may_have_sent = t.prereq_reached || t.status > 0}, err
+}
+
 // send_json performs `req` and, for a 2xx reply, decodes the body into `out`
 // with json.unmarshal (strings and slices allocated with `allocator`). A non-2xx
 // reply is returned in meta.status with `out` untouched and no error. The body
@@ -96,6 +118,7 @@ Sink_Mode :: enum u8 {
 	Memory,
 	File,
 	Stream,
+	Relay,
 }
 
 @(private)
@@ -106,6 +129,8 @@ Transfer :: struct {
 	body:           [dynamic]byte,
 	file:           ^os.File,
 	consume:        Body_Consumer,
+	on_head:        Relay_Head_Consumer,
+	head_sent:      bool,
 	userdata:       rawptr,
 	consumer_aborted: bool,
 	received:       int,
@@ -406,7 +431,7 @@ header_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: 
 		clear(&t.headers)
 		t.header_bytes = 0
 		t.body_started = false
-		if t.mode == .Stream {
+		if t.mode == .Stream || t.mode == .Relay {
 			t.received = 0
 			first_space := strings.index_byte(line, ' ')
 			t.status = 0
@@ -448,7 +473,7 @@ write_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: r
 	context = t.ctx
 	n := int(size * nmemb)
 	t.body_started = true
-	if t.mode == .Stream && t.cancel != nil && sync.atomic_load(t.cancel) {
+	if (t.mode == .Stream || t.mode == .Relay) && t.cancel != nil && sync.atomic_load(t.cancel) {
 		t.consumer_aborted = true
 		return 0
 	}
@@ -462,6 +487,18 @@ write_cb :: proc "c" (ptr: [^]byte, size: c.size_t, nmemb: c.size_t, userdata: r
 		append(&t.body, ..ptr[:n])
 	case .Stream:
 		if n > 0 && ok_status(t.status) && !t.consume(t.userdata, ptr[:n]) {
+			t.consumer_aborted = true
+			return 0
+		}
+	case .Relay:
+		if !t.head_sent {
+			t.head_sent = true
+			if !t.on_head(t.userdata, t.status, t.headers[:]) {
+				t.consumer_aborted = true
+				return 0
+			}
+		}
+		if n > 0 && !t.consume(t.userdata, ptr[:n]) {
 			t.consumer_aborted = true
 			return 0
 		}

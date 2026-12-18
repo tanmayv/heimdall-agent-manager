@@ -460,7 +460,7 @@ bridge_pty_host_build_spawn_for_profile :: proc(instance_id, run_dir: string, pr
 	delete(agent_argv)
 	// REQ-SBX-2: a registered sandbox launch runs the provider CLI inside a box
 	// through the host wrapper; pty-host still owns the terminal.
-	wrapped, sandbox := bridge_sandbox_spawn_argv(instance_id, cloned_argv)
+	wrapped, sandbox := bridge_sandbox_spawn_argv(instance_id, cloned_argv, env)
 	switch sandbox {
 	case .Host:
 	case .Wrapped:

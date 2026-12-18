@@ -52,7 +52,11 @@ sandbox_event_seal_with_keyring :: proc(document: string, allocator: runtime.All
 
 // bridge_sandbox_event_emit queues one event. kind must be one of the hub's
 // domain.SANDBOX_EVENT_KINDS; detail may be "" and is never queued in plaintext.
+// Tests only: sees every emitted event with its plaintext detail.
+sandbox_event_observer: proc(kind, instance_id, decision, detail: string)
+
 bridge_sandbox_event_emit :: proc(kind, instance_id, chain_id, project_id, decision, detail: string) {
+	if sandbox_event_observer != nil do sandbox_event_observer(kind, instance_id, decision, detail)
 	heap := runtime.heap_allocator()
 	sealed := ""
 	detail := detail
