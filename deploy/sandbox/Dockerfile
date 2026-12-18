@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+#
+# ham-sandbox: the image a bridge's Sandbox_Launcher runs agents in
+# (docs/specs/sandboxed-agents.md §5.9, REQ-SBX-9).
+#
+#   docker build -f deploy/sandbox/Dockerfile --build-arg HAM_APP_VERSION=0.5.162 -t ham-sandbox:0.5.162 .
+#   docker buildx build -f deploy/sandbox/Dockerfile --platform linux/amd64,linux/arm64 ...
+#
+# Contents: a static musl ham-ctl (built exactly like the Hub image and the
+# Nix-free release: pinned native libraries, pinned Odin, build-binaries.sh),
+# the provider CLI (Claude Code, version pinned by build arg), git and CA
+# certificates. It runs as the non-root user `box` (uid 1001). Nothing secret is
+# baked in; the launcher adds the run dir (read-only), the box clone, the
+# channel FDs and a non-secret ~/.claude.json seed at run time (S1 findings).
+#
+# Labels the bridge checks before launching (src/bridge/sandbox_image.odin):
+#   org.heimdall.version       must equal the bridge's own version
+#   org.heimdall.claude_code   the pinned Claude Code version
+# The bridge only launches images referenced by digest (…@sha256:<64 hex>).
+
+ARG ALPINE_IMAGE=alpine:3.22
+ARG NODE_IMAGE=node:22-alpine
+
+# --- Stage 1: pinned static native libraries (same as /Dockerfile) -----------
+FROM ${ALPINE_IMAGE} AS native-libs
+# hadolint ignore=DL3018
+RUN apk add --no-cache bash build-base clang cmake curl file linux-headers patch perl python3
+WORKDIR /build
+COPY ci/pins.json ci/pins.json
+COPY nix/libcurl-pin.json nix/nats-windows-pin.json nix/
+COPY nix/patches/ nix/patches/
+COPY src/lib/nats/adapter.c src/lib/nats/adapter.c
+COPY scripts/unix/build-native-libs.sh scripts/unix/build-native-libs.sh
+RUN bash scripts/unix/build-native-libs.sh /opt/native-libs
+
+# --- Stage 2: static ham-ctl ---------------------------------------------------
+FROM native-libs AS ctl-builder
+COPY scripts/ci/install-odin.sh scripts/ci/install-odin.sh
+RUN bash scripts/ci/install-odin.sh /opt/odin
+ENV PATH=/opt/odin:$PATH
+COPY scripts/unix/build-binaries.sh scripts/unix/build-binaries.sh
+COPY tools/gen_static_skills/ tools/gen_static_skills/
+# odin build resolves #load in every file of a package, *_test.odin included.
+COPY tests/fixtures/ tests/fixtures/
+COPY extensions/ extensions/
+COPY src/ src/
+ARG HAM_APP_VERSION=
+ENV HAM_APP_VERSION=${HAM_APP_VERSION}
+RUN odin run tools/gen_static_skills -collection:odin_test=src -out:/tmp/gen_static_skills \
+        -- src/prompts/skills src/contracts/agent_scaffold_skills_gen.odin \
+    && bash scripts/unix/build-binaries.sh /opt/native-libs /out ham-ctl
+
+# --- Stage 3: runtime ----------------------------------------------------------
+FROM ${NODE_IMAGE} AS runtime
+ARG HAM_APP_VERSION=
+ARG CLAUDE_CODE_VERSION=2.1.352
+# git: the box clone and bundle export; ca-certificates: TLS through the egress
+# proxy; tini: reaps the CLI's children under `podman run -it`.
+# hadolint ignore=DL3018
+RUN apk add --no-cache ca-certificates git tini \
+    && npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+    && npm cache clean --force \
+    && adduser -D -u 1001 -h /home/box -s /bin/sh box \
+    && mkdir -p /agent/run /work /out /run/heimdall \
+    && chown box:box /work /out
+COPY --from=ctl-builder /out/ham-ctl /usr/local/bin/ham-ctl
+LABEL org.heimdall.version="${HAM_APP_VERSION}" \
+      org.heimdall.claude_code="${CLAUDE_CODE_VERSION}" \
+      org.opencontainers.image.title="ham-sandbox" \
+      org.opencontainers.image.source="https://github.com/tanmayv/heimdall-agent-manager"
+USER box
+ENV HOME=/home/box
+WORKDIR /agent/run
+ENTRYPOINT ["/sbin/tini", "--"]

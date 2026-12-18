@@ -1,0 +1,80 @@
+name: Sandbox image
+# ham-sandbox (deploy/sandbox/Dockerfile; docs/specs/sandboxed-agents.md §5.9).
+# Pull requests and branch pushes that touch the image build it for both
+# architectures without pushing. A release tag (v*) builds, labels it with the
+# release version and pushes it to GHCR; the job summary records the digest the
+# release manifest pins (bridges only launch digest references whose
+# org.heimdall.version label equals their own version).
+on:
+  push:
+    branches: [main, 'feat/sandboxed-agents', 'heimdall/**']
+    tags: ['v*']
+    paths:
+      - 'deploy/sandbox/**'
+      - '.github/workflows/sandbox-image.yml'
+  pull_request:
+    paths:
+      - 'deploy/sandbox/**'
+      - '.github/workflows/sandbox-image.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sandbox-image-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/heimdall-sandbox
+jobs:
+  build:
+    name: build linux/amd64 + linux/arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Release version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: steps.version.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and push on release tags)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/sandbox/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: HAM_APP_VERSION=${{ steps.version.outputs.version }}
+          push: ${{ steps.version.outputs.push == 'true' }}
+          tags: ${{ steps.version.outputs.push == 'true' && format('{0}:{1}', env.IMAGE, steps.version.outputs.version) || 'ham-sandbox:ci' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Record the pinned reference
+        if: steps.version.outputs.push == 'true'
+        run: |
+          ref="${IMAGE}:${{ steps.version.outputs.version }}@${{ steps.build.outputs.digest }}"
+          echo "Pinned sandbox image: \`${ref}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "$ref" > sandbox-image-ref.txt
+      - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.push == 'true'
+        with:
+          name: sandbox-image-ref
+          path: sandbox-image-ref.txt
