@@ -334,9 +334,10 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	// A sandboxed caller's VCS facts come from its box clone, through a bundle
 	// the host checks strictly (sandbox_vcs.odin); a refusal is never relayed.
 	enriched: string
+	box_advance: Sandbox_Pending_Advance
 	if bridge_sandbox_request_is_channel() {
 		refused: string
-		enriched, refused = bridge_sandbox_enrich_lease_params(method, params, rec.agent_instance_id)
+		enriched, refused, box_advance = bridge_sandbox_enrich_lease_params(method, params, rec.agent_instance_id)
 		if refused != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", refused)
 	} else {
 		enriched = bridge_taskv2_enrich_lease_params(method, params, rec)
@@ -359,12 +360,14 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	// A repo task's placement names no paths: resolve them on this machine
 	// before TASK.md, ham-ctl or the agent read the reply.
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.claim" {
-		if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
-			delete(relay.body)
-			relay.body = strings.clone(rewritten)
-		}
-		// A box gets no host worktree: its own clone is seeded and its Workdir is /work.
-		if bridge_sandbox_request_is_channel() {
+		// A box gets no host worktree and no delivery rewrite: its own clone is
+		// seeded and its Workdir is /work.
+		if !bridge_sandbox_request_is_channel() {
+			if rewritten, changed := delivery_rewrite_lease_response(WD_Git{run=wd_git_process}, delivery_home(), relay.body); changed {
+				delete(relay.body)
+				relay.body = strings.clone(rewritten)
+			}
+		} else {
 			boxed, why := bridge_sandbox_lease_pack_for_box(rec.agent_instance_id, relay.body)
 			if why != "" do return bridge_local_response_error(request_id, "sandbox_vcs_refused", why)
 			delete(relay.body)
@@ -378,6 +381,16 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 	if method == "agent.lease.next" || method == "agent.lease.switch" || method == "agent.lease.withdraw" || (method == "agent.lease.claim" && bridge_taskv2_claim_is_local(params, rec.agent_instance_id)) {
 		if code, message := bridge_taskv2_apply_lease_pack(method, params, run_dir, sent_version, relay.body, skip_worktree = bridge_sandbox_request_is_channel()); code != "" {
 			return bridge_local_response_error(request_id, code, message)
+		}
+	}
+	if method == "agent.lease.submit" && box_advance.head != "" {
+		// The hub accepted the box's submit: only now does the host task branch
+		// move to the ingested head (fast-forward, checked before the relay).
+		if ok, why := bridge_sandbox_after_submit(box_advance); !ok {
+			fmt.eprintln("bridge sandbox: accepted submit could not advance the host task branch:", why)
+			warned := bridge_taskv2_params_inject(relay.body, "warning", `"The host task branch could not be advanced to the submitted head; the merge will use the previous tip."`)
+			defer delete(warned)
+			return bridge_local_response_data(request_id, warned)
 		}
 	}
 	if method == "agent.lease.submit" {

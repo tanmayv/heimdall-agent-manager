@@ -25,6 +25,9 @@ bridge_sandbox_load_project_policy :: proc(instance_id, project_path: string) ->
 bridge_sandbox_launch_active :: proc(instance_id: string) -> bool { return false }
 bridge_sandbox_on_stop :: proc(instance_id: string) {}
 bridge_sandbox_reap_orphans_async :: proc() {}
-bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) -> (out: string, refused: string) { return "", "sandboxed agents are not supported on this platform" }
+Sandbox_Pending_Advance :: struct { repo, task_id, start, head: string }
+bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) -> (out: string, refused: string, advance: Sandbox_Pending_Advance) { return "", "sandboxed agents are not supported on this platform", {} }
+bridge_sandbox_after_submit :: proc(a: Sandbox_Pending_Advance) -> (bool, string) { return true, "" }
+bridge_sandbox_box_pack :: proc(pack_json: string) -> (string, bool) { return pack_json, false }
 bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: string, reason: string) { return "", "sandboxed agents are not supported on this platform" }
 bridge_sandbox_set_repo :: proc(instance_id, project_path: string) {}

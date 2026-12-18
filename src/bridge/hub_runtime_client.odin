@@ -2825,9 +2825,16 @@ bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: strin
 	confirmed, _ := bridge_startup_confirm_spawned(socket, instance_id, run_count)
 	if !confirmed do return .Unavailable
 	if launch.run_dir == "" do fmt.eprintfln("agent_wake instance=%q source=bridge_wake_nudge_live_child reason=adopted_live_generation run_count=%d", instance_id, run_count)
-	pack_json := delivery_fill_pack_json(pack_json) // repo tasks: clone and worktree paths
+	// A sandboxed instance gets no host worktree; its TASK.md names /work.
+	boxed := bridge_sandbox_launch_active(instance_id)
+	pack_json := pack_json
+	if boxed {
+		pack_json, _ = bridge_sandbox_box_pack(pack_json)
+	} else {
+		pack_json = delivery_fill_pack_json(pack_json) // repo tasks: clone and worktree paths
+	}
 	if strings.has_prefix(strings.trim_space(pack_json), "{") {
-		if !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
+		if !boxed && !bridge_taskv2_ensure_pack_worktree(pack_json) do return .Delivery_Failed
 		run_dir := launch.run_dir
 		default_dir := ""
 		if strings.trim_space(run_dir) == "" {

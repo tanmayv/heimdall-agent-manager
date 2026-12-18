@@ -200,19 +200,27 @@ Until M1.9 lands, the hub's existing ownership and role checks are the only cros
 ### 5.4.1 taskv2 VCS bookkeeping in sandbox mode
 **As implemented in M1.4** (`src/bridge/sandbox_bundle.odin`, `src/bridge/sandbox_vcs.odin`):
 - **Mounts:** the launch's host repo objects dir (`<git common dir>/objects` of the project checkout) is mounted at `/host-objects:ro,z`, and a fresh per-instance host dir `sandbox-out/<instance>` (0700) at `/out:rw,Z`. `/work` stays a tmpfs; losing it on sleep is acceptable (§1). Work survives a stop through the checkpoint taken before the reap.
+- **Launch and wake with a pack, sandbox instance:** no delivery rewrite and **no host worktree**. TASK.md's pack names `/work`, and the placement's `repo` object is dropped.
 - **Lease next/switch/claim, box caller:**
-  - Placement paths are resolved as before, but **no host worktree is created**.
+  - There is no delivery rewrite and **no host worktree**. Only directory placements are supported in M1; a repo placement is refused with a clear reason.
   - The box clone is seeded through `podman exec`: `git init`, the alternates file pointing at `/host-objects`, then `update-ref heimdall/<task>` and checkout. A seed never resets an existing box branch.
-  - The seed point is the host's `heimdall/<task>` tip when it exists (rework, review) or else the destination base. `refs/heimdall/base` always moves to the destination base, for merge-conflict rework.
+  - The seed point is the host's `heimdall/<task>` tip when it exists (rework, review) or else the destination base.
+  - `refs/heimdall/base` (the destination base) and `refs/heimdall/task-tip` (the host's current tip) are always updated, so a rework can merge or rebase in the box.
+  - Switching the box to another task first checkpoints the previous task's WIP and cleans `/work`.
+  - **Review leases** are seeded at the submitted head and **never export**: nothing a reviewer's box writes leaves it.
   - The pack the box sees names `/work`. A task in a repo other than the one mounted at launch is refused with a clear reason.
 - **Submit/handoff, box caller:**
   - The box exports `heimdall/<task>` and its checkpoint refs beyond the seed point as a bundle to `/out`, and the host takes a host-owned copy and ingests it strictly (§5.4).
   - `head` is the ingested ref and `branch` is fixed by the bridge. `files` are diffed in the host repo against the destination base, and `dirty` is box-reported.
-  - Submit then fast-forwards the host `heimdall/<task>` from the seed point, or the submit is refused and never relayed. Handoff does not advance it.
+  - A submit is checked for fast-forward **before** it is relayed (otherwise it is refused and never relayed). The host `heimdall/<task>` moves **only after the hub accepted the submit**, so a refused submit or a lost lease never changes the branch the merge takes. Handoff does not advance it.
 - **Checkpoints:**
-  - Taken on every lease heartbeat and before a graceful stop.
+  - Taken on lease heartbeats (at most once every 5 minutes per box) and before a graceful stop. A checkpoint-only bundle is capped at 64 MiB.
   - The box commits WIP to `refs/checkpoints/<instance>` using a private index, so the agent's index, HEAD and branch are untouched.
-  - The checkpoint is exported and ingested to `refs/sandbox/<instance>/checkpoints/*`, and each ref write emits a `checkpoint` event (sealed detail: ref and short head). A refused bundle emits `checkpoint` with decision `refused`.
+  - The checkpoint is exported and ingested to `refs/sandbox/<instance>/checkpoints/*`. Each ref write emits a `checkpoint` event once the ref transaction has committed, with the sealed typed detail `{"ref","head"}`. A refused bundle emits `checkpoint` with decision `refused`.
+- **Ingest details:**
+  - Fsck severities are passed on `index-pack`'s command line (`--strict=<id>=error,…`), because index-pack ignores `fsck.<id>` config. Symlinked `.gitattributes`, `.gitignore`, `.mailmap` and `.gitmodules` are refused.
+  - The pack is streamed from the staged bundle, and the box's file in `/out` is removed after the copy.
+  - All refs are written in one `update-ref --stdin` transaction.
 - **Deferred:**
   - The throwaway recovery container: with a tmpfs `/work` there is no volume to recover after a crash.
   - The 10-minute checkpoint timer: heartbeats and stop cover M1.

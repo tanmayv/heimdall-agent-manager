@@ -59,11 +59,12 @@ test_sandbox_bundle_ingest_benign_checkpoint_and_ff :: proc(t: ^testing.T) {
 	// The checkpoint seam is global: shared with sandbox_vcs_test.odin.
 	sync.lock(&sandbox_event_test_mu)
 	defer sync.unlock(&sandbox_event_test_mu)
-	saved := sandbox_checkpoint_event
-	defer sandbox_checkpoint_event = saved
+	// The event as it reaches the sink (bridge_sandbox_event_emit's observer).
+	saved := sandbox_event_observer
+	defer sandbox_event_observer = saved
 	cp_events = make([dynamic]string, context.temp_allocator)
-	sandbox_checkpoint_event = proc(instance_id, chain_id, project_id, detail: string) {
-		append(&cp_events, strings.clone(fmt.tprintf("%s|%s", instance_id, detail), context.temp_allocator))
+	sandbox_event_observer = proc(kind, instance_id, decision, detail: string) {
+		if instance_id == "inst_a" do append(&cp_events, strings.clone(fmt.tprintf("%s|%s|%s", kind, decision, detail), context.temp_allocator))
 	}
 	_, _ = sh(f.box, "git checkout -q -b heimdall/task_x")
 	head := box_commit(f, "echo hi > a.txt && git add a.txt")
@@ -80,7 +81,8 @@ test_sandbox_bundle_ingest_benign_checkpoint_and_ff :: proc(t: ^testing.T) {
 	got, _ := sh(f.host, "git rev-parse refs/sandbox/inst_a/heads/heimdall/task_x")
 	testing.expect_value(t, strings.trim_space(got), head)
 	testing.expect(t, ref_exists(f.host, "refs/sandbox/inst_a/checkpoints/inst_a"), "checkpoint ref ingested")
-	testing.expect(t, len(cp_events) == 1 && strings.has_prefix(cp_events[0], "inst_a|refs/sandbox/inst_a/checkpoints/inst_a ") && strings.has_suffix(cp_events[0], wip[:12]), "one checkpoint event with ref + short head")
+	want := fmt.tprintf(`checkpoint|ok|{{"ref":"refs/sandbox/inst_a/checkpoints/inst_a","head":"%s"}}`, wip[:12])
+	testing.expectf(t, len(cp_events) == 1 && cp_events[0] == want, "one typed checkpoint event at the sink: %v", cp_events[:])
 	// The checkpoint never reaches the task branch: only the head advances it.
 	aok, areason := bridge_sandbox_advance_task_branch(f.host, "task_x", f.base, head)
 	testing.expectf(t, aok, "fast-forward: %s", areason)
@@ -167,4 +169,45 @@ test_sandbox_bundle_box_filters_never_run_on_host :: proc(t: ^testing.T) {
 	r := bridge_taskv2_merge_task_worktree(f.host, "", "heimdall/task_g", "task_g")
 	testing.expectf(t, r.ok, "host merge: %s", r.detail)
 	testing.expect(t, !os.exists(pwned), "no box-defined filter/diff command ran on the host")
+}
+
+// Review finding: fsck severities must reach index-pack on its command line.
+// Symlinked .gitattributes/.gitignore/.mailmap/.gitmodules are refused, no ref.
+@(test)
+test_sandbox_bundle_ingest_refuses_special_file_symlinks :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "symlinks")
+	if !ok do return
+	defer os.remove_all(f.root)
+	for name, i in ([]string{".gitattributes", ".gitignore", ".mailmap", ".gitmodules"}) {
+		script := fmt.tprintf(`blob=$(printf /etc/passwd | git hash-object -w --stdin) && tree=$(printf "120000 blob %%s\t%%s\n" $blob '%s' | git mktree) && c=$(git -c user.name=b -c user.email=b@b commit-tree $tree -p %s -m sym) && git update-ref refs/heads/heimdall/task_s $c && git bundle create -q '%s/s%d.bundle' refs/heads/heimdall/task_s ^%s`, name, f.base, f.out, i, f.base)
+		if _, made := sh(f.box, script); !made {
+			testing.expectf(t, false, "could not craft %s", name)
+			continue
+		}
+		staged, reason := bridge_sandbox_bundle_take(f.out, fmt.tprintf("s%d.bundle", i), f.staging)
+		if !testing.expect(t, reason == "", reason) do continue
+		testing.expectf(t, !os.exists(filepath.join({f.out, fmt.tprintf("s%d.bundle", i)}, context.temp_allocator) or_else ""), "%s: the box copy in /out is removed after the take", name)
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_s", "task_s")
+		testing.expectf(t, ireason != "", "%s symlink refused", name)
+		testing.expectf(t, !ref_exists(f.host, "refs/sandbox/inst_s/heads/heimdall/task_s"), "%s: no ref written", name)
+	}
+}
+
+// Review finding: ref writes are one transaction. A directory/file conflict
+// between two checkpoint names fails the ingest with NO ref written.
+@(test)
+test_sandbox_bundle_ingest_refs_all_or_nothing :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "txn")
+	if !ok do return
+	defer os.remove_all(f.root)
+	_, _ = sh(f.box, "git checkout -q -b heimdall/task_t")
+	head := box_commit(f, "echo t > t.txt && git add t.txt")
+	// Box-side refs cannot conflict, so plant the conflict on the host: an
+	// existing refs/sandbox/inst_t/checkpoints/a blocks .../checkpoints/a/b.
+	_, _ = sh(f.host, fmt.tprintf("git update-ref refs/sandbox/inst_t/checkpoints/a %s", f.base))
+	_, _ = sh(f.box, fmt.tprintf("git update-ref refs/checkpoints/a/b %s && git bundle create -q '%s/t.bundle' refs/heads/heimdall/task_t refs/checkpoints/a/b ^%s", head, f.out, f.base))
+	staged, _ := bridge_sandbox_bundle_take(f.out, "t.bundle", f.staging)
+	_, reason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_t", "task_t")
+	testing.expectf(t, strings.contains(reason, "nothing was written"), "transaction refused: %s", reason)
+	testing.expect(t, !ref_exists(f.host, "refs/sandbox/inst_t/heads/heimdall/task_t"), "the task ref was not written either")
 }

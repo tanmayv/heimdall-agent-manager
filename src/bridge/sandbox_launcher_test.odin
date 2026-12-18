@@ -40,7 +40,7 @@ test_sandbox_podman_args_match_spec :: proc(t: ^testing.T) {
 		"--network none", "--cap-drop=all", "--security-opt no-new-privileges", "--read-only", "--userns=keep-id:uid=1001,gid=1001",
 		"--cpus 2", "--memory 4g --memory-swap 4g", "--pids-limit 512",
 		"--tmpfs /home/box:rw,size=256m,mode=1777", "--tmpfs /tmp:rw,size=256m,mode=1777",
-		"--tmpfs /run/heimdall:rw,size=1m,mode=1777", "--tmpfs /work:rw,size=1g,mode=1777",
+		"--tmpfs /run/heimdall:rw,size=1m,mode=1777", "--tmpfs /work:rw,size=1g,mode=0755,U",
 		"-v /host/run/inst_box:/agent/run:ro,Z", "-v /host/run/inst_box.sandbox-bin:/agent/run/bin:ro,Z",
 		"--preserve-fds 1", "-e HOME=/home/box", "-e HEIMDALL_BRIDGE_ENDPOINT=unix:/run/heimdall/agent.sock",
 		"-e HEIMDALL_AGENT_INSTANCE_ID=inst_box", "-e HEIMDALL_SEED_PATH=.claude.json", "-w /agent/run", "--entrypoint /bin/sh",

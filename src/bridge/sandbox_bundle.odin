@@ -1,6 +1,7 @@
 #+build !windows
 package main
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -19,7 +20,8 @@ import "core:time"
 //      O_NOFOLLOW and copy it into a 0700 staging dir outside every box mount;
 //   2. checks it under JAILED git in the host repo: `bundle verify` (header and
 //      prerequisites only, NOT a safety check), then `index-pack --strict
-//      --fsck-objects --fix-thin` on the pack with fsck.* errors, which refuses
+//      --fsck-objects --fix-thin` on the pack with every listed fsck message an
+//      error ON THE COMMAND LINE (index-pack ignores fsck.<id> config), which refuses
 //      `.git` tree-entry aliases (git~1, case, Unicode/HFS+, NTFS) before the
 //      pack is kept;
 //   3. only then writes refs, taking each tip from the verified bundle's OWN ref
@@ -39,11 +41,12 @@ SANDBOX_JAILED_GIT_CONFIG :: []string{
 	"transfer.fsckObjects=true", "fetch.fsckObjects=true", "receive.fsckObjects=true",
 	"gc.auto=0", "maintenance.auto=false", "submodule.recurse=false",
 	"core.attributesFile=/dev/null", "core.pager=cat",
-	// Every fsck finding is fatal, .git aliases included.
-	"fsck.hasDotgit=error", "fsck.hasDotdot=error", "fsck.gitmodulesSymlink=error",
-	"fsck.gitmodulesPath=error", "fsck.gitmodulesUrl=error", "fsck.gitattributesSymlink=error",
-	"fsck.gitignoreSymlink=error", "fsck.mailmapSymlink=error",
 }
+
+// Fsck messages made fatal for index-pack. index-pack does not read fsck.<id>
+// config: severities only reach it as --strict=<id>=<sev> (review finding,
+// checked with git 2.54). .git aliases (hasDotgit) are errors by default too.
+SANDBOX_FSCK_ERRORS :: "hasDotgit=error,hasDotdot=error,gitmodulesSymlink=error,gitmodulesPath=error,gitmodulesUrl=error,gitmodulesName=error,gitattributesSymlink=error,gitignoreSymlink=error,mailmapSymlink=error,fullPathname=error,zeroPaddedFilemode=error,badTreeSha1=error,duplicateEntries=error"
 
 SANDBOX_JAILED_GIT_ENV :: []string{
 	"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0",
@@ -125,6 +128,8 @@ bridge_sandbox_bundle_take :: proc(out_dir, name, staging_dir: string, max_bytes
 			written += int(w)
 		}
 	}
+	// The box's copy is spent: remove it so /out never accumulates bundles.
+	_ = os.remove(src)
 	return strings.clone(dst, context.temp_allocator), ""
 }
 
@@ -158,9 +163,10 @@ sandbox_is_sha :: proc(s: string) -> bool {
 	return true
 }
 
-// Seam: checkpoint events (tests substitute a fake sink).
-sandbox_checkpoint_event: proc(instance_id, chain_id, project_id, detail: string) = proc(instance_id, chain_id, project_id, detail: string) {
-	bridge_sandbox_event_emit("checkpoint", instance_id, chain_id, project_id, "ok", detail)
+// sandbox_checkpoint_event_detail is the typed detail of a 'checkpoint' event.
+sandbox_checkpoint_event_detail :: proc(ref, sha: string) -> string {
+	out, _ := json.marshal(struct{ref, head: string}{ref, sha[:min(12, len(sha))]}, allocator = context.temp_allocator)
+	return string(out)
 }
 
 // bridge_sandbox_bundle_ingest checks a STAGED (host-owned) bundle in the host
@@ -188,7 +194,9 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 	pack, preason := sandbox_bundle_split_pack(staged)
 	if preason != "" do return nil, preason
 	defer os.remove(pack)
-	if out, ok := sandbox_jailed_git(repo, {"index-pack", "--strict", "--fsck-objects", "--fix-thin", "--stdin"}, pack); !ok {
+	strict := strings.concatenate({"--strict=", SANDBOX_FSCK_ERRORS}, context.temp_allocator)
+	fsck := strings.concatenate({"--fsck-objects=", SANDBOX_FSCK_ERRORS}, context.temp_allocator)
+	if out, ok := sandbox_jailed_git(repo, {"index-pack", strict, fsck, "--fix-thin", "--stdin"}, pack); !ok {
 		detail := strings.trim_space(out)
 		if len(detail) > 300 do detail = detail[:300]
 		return nil, fmt.tprintf("objects failed the strict check: %s", detail)
@@ -198,27 +206,53 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 			return nil, fmt.tprintf("tip %s of %s is not a commit in the host repo after indexing", r.sha[:12], r.name)
 		}
 	}
+	// One transaction: every ref or none.
+	txn := strings.builder_make(context.temp_allocator)
+	strings.write_string(&txn, "start\n")
+	for r in list do fmt.sbprintf(&txn, "update %s %s\n", r.target, r.sha)
+	strings.write_string(&txn, "prepare\ncommit\n")
+	txn_path := strings.concatenate({staged, ".txn"}, context.temp_allocator)
+	if os.write_entire_file(txn_path, strings.to_string(txn)) != nil do return nil, "cannot stage the ref transaction"
+	defer os.remove(txn_path)
+	if out, ok := sandbox_jailed_git(repo, {"update-ref", "--stdin"}, txn_path); !ok {
+		return nil, fmt.tprintf("the ref transaction failed; nothing was written: %s", strings.trim_space(out))
+	}
+	// Events only once the refs are committed.
 	for r in list {
-		if _, ok := sandbox_jailed_git(repo, {"update-ref", r.target, r.sha}); !ok do return nil, fmt.tprintf("cannot write %s", r.target)
-		if strings.has_prefix(r.name, "refs/checkpoints/") && sandbox_checkpoint_event != nil {
-			sandbox_checkpoint_event(instance_id, chain_id, project_id, fmt.tprintf("%s %s", r.target, r.sha[:12]))
+		if strings.has_prefix(r.name, "refs/checkpoints/") {
+			bridge_sandbox_event_emit("checkpoint", instance_id, chain_id, project_id, "ok", sandbox_checkpoint_event_detail(r.target, r.sha))
 		}
 	}
 	return list[:], ""
 }
 
-// sandbox_bundle_split_pack writes the pack part of a staged bundle (after the
-// header's first blank line) next to it.
+// sandbox_bundle_split_pack streams the pack part of a staged bundle (after the
+// header's first blank line) into a file next to it, never loading the bundle.
 @(private = "file")
 sandbox_bundle_split_pack :: proc(staged: string) -> (pack: string, reason: string) {
-	data, err := os.read_entire_file(staged, context.temp_allocator)
+	f, err := os.open(staged)
 	if err != nil do return "", "cannot read the staged bundle"
-	i := strings.index(string(data), "\n\n")
+	defer os.close(f)
+	head: [64 * 1024]byte
+	n, _ := os.read(f, head[:])
+	if n <= 0 do return "", "empty bundle"
+	i := strings.index(string(head[:n]), "\n\n")
 	if i < 0 do return "", "malformed bundle header"
-	body := data[i + 2:]
-	if len(body) < 12 || string(body[:4]) != "PACK" do return "", "the bundle carries no pack"
+	offset := i + 2
+	if n - offset < 4 || string(head[offset:offset + 4]) != "PACK" do return "", "the bundle carries no pack"
 	pack = strings.concatenate({staged, ".pack"}, context.temp_allocator)
-	if os.write_entire_file(pack, body) != nil do return "", "cannot stage the pack"
+	out, oerr := os.open(pack, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
+	if oerr != nil do return "", "cannot stage the pack"
+	defer os.close(out)
+	if _, werr := os.write(out, head[offset:n]); werr != nil do return "", "cannot stage the pack"
+	buf: [64 * 1024]byte
+	for {
+		m, rerr := os.read(f, buf[:])
+		if m > 0 {
+			if _, werr := os.write(out, buf[:m]); werr != nil do return "", "cannot stage the pack"
+		}
+		if rerr != nil || m <= 0 do break
+	}
 	return pack, ""
 }
 
