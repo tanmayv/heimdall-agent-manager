@@ -29,7 +29,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::detect::{screen_hash, DetectAction, Detector, StartupDetectionConfig, StartupOutcome};
 use crate::fault::{classify_exit, RuntimeFaultMatcher};
-use crate::dproto::{self, AgentInfo, CtlMsg, CtlReply, HostHeartbeatAgent, SignalRequest, SpawnRequest, SpawnMode, PipeInfo};
+use crate::dproto::{self, AgentInfo, CtlMsg, CtlReply, DaemonIdentity, HostHeartbeatAgent, SignalRequest, SpawnRequest, SpawnMode, PipeInfo};
 use crate::host::{Host, PtyHost, SpawnConfig};
 use crate::ipc::{UnixListener, UnixStream};
 use crate::proto::ScreenSnapshot;
@@ -55,6 +55,9 @@ const PTY_DRAIN_GRACE: Duration = Duration::from_millis(500);
 const TOMBSTONE_MAX: usize = 512;
 /// ...and none is kept longer than this after its child exited.
 const TOMBSTONE_TTL: Duration = Duration::from_secs(60 * 60);
+/// REQ-HP-6: how often the daemon prunes expired tombstones even when nothing
+/// spawns or exits (otherwise pruning only ran on those events).
+const TOMBSTONE_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// REQ-PTY-3: pause before the next `accept` after fd exhaustion, so the accept
 /// loop neither spins nor dies while fds are being released.
@@ -245,6 +248,8 @@ impl Agent {
             started_at: self.started_at,
             last_activity: self.last_activity.load(Ordering::SeqCst),
             display_name: self.spec.display_name.clone(),
+            meta: self.spec.meta.clone(),
+            exited_at: match self.exited_at.load(Ordering::SeqCst) { 0 => None, at => Some(at) },
         }
     }
 
@@ -404,6 +409,25 @@ pub struct Daemon {
     /// heartbeat frames go here (not to all sinks), so one-shot control
     /// connections keep clean request/reply streams (HOST-5).
     watchers: Watchers,
+    /// REQ-HP-6: who this daemon is, reported by Capabilities (reply_version >= 1).
+    identity: Arc<DaemonIdentity>,
+}
+
+/// REQ-HP-6: a 128-bit id that differs per daemon start. `RandomState` keys
+/// are seeded from the OS RNG per process, so no extra dependency is needed;
+/// the time and pid are mixed in as well.
+fn new_daemon_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut halves = [0u64; 2];
+    for (i, half) in halves.iter_mut().enumerate() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u32(std::process::id());
+        h.write_usize(i);
+        *half = h.finish();
+    }
+    format!("phd_{:016x}{:016x}", halves[0], halves[1])
 }
 
 impl Default for Daemon {
@@ -420,7 +444,26 @@ impl Daemon {
             subs: Arc::new(Mutex::new(HashMap::new())),
             sinks: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(HashMap::new())),
+            identity: Arc::new(DaemonIdentity {
+                daemon_id: new_daemon_id(),
+                started_at: now_millis(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                protocol: dproto::DAEMON_PROTOCOL,
+            }),
         }
+    }
+
+    /// REQ-HP-6: this daemon's identity (random id per start, start time,
+    /// version, wire protocol revision).
+    pub fn identity(&self) -> DaemonIdentity {
+        (*self.identity).clone()
+    }
+
+    /// REQ-PTY-1 / REQ-HP-6: drop expired (and over-count) tombstones now.
+    /// Called on every spawn and exit, and on a timer so an idle daemon does
+    /// not keep expired tombstones around.
+    pub fn prune_expired_tombstones(&self) {
+        prune_tombstones(&mut self.agents.lock().unwrap(), TOMBSTONE_MAX, TOMBSTONE_TTL);
     }
 
 
@@ -468,6 +511,9 @@ impl Daemon {
         // respawn under the same id fail until the tombstone TTL expires.
         let stale = {
             let mut agents = self.agents.lock().unwrap();
+            // REQ-HP-6: expire tombstones before looking the id up, so an
+            // expired one is simply gone instead of taking the replace path.
+            prune_tombstones(&mut agents, TOMBSTONE_MAX, TOMBSTONE_TTL);
             let alive = agents
                 .get(&spec.instance)
                 .map(|a| a.alive.load(Ordering::SeqCst));
@@ -1353,20 +1399,30 @@ impl DaemonServer {
     }
 }
 
-/// Periodic host-liveness broadcaster. Sleeps in short slices so a shutdown is
-/// observed within ~250ms rather than up to a full interval.
+/// Periodic host-liveness broadcaster and (REQ-HP-6) tombstone pruner. Sleeps
+/// in short slices so a shutdown is observed within ~250ms rather than up to a
+/// full interval.
 fn heartbeat_loop(daemon: Daemon, shutdown: Arc<AtomicBool>) {
-    let mut elapsed = Duration::ZERO;
-    let slice = Duration::from_millis(250);
+    maintenance_loop(daemon, shutdown, HOST_HEARTBEAT_INTERVAL, TOMBSTONE_PRUNE_INTERVAL);
+}
+
+fn maintenance_loop(daemon: Daemon, shutdown: Arc<AtomicBool>, heartbeat_every: Duration, prune_every: Duration) {
+    let slice = Duration::from_millis(250).min(heartbeat_every).min(prune_every);
+    let (mut since_heartbeat, mut since_prune) = (Duration::ZERO, Duration::ZERO);
     while !shutdown.load(Ordering::SeqCst) {
         std::thread::sleep(slice);
-        elapsed += slice;
-        if elapsed >= HOST_HEARTBEAT_INTERVAL {
-            elapsed = Duration::ZERO;
-            if shutdown.load(Ordering::SeqCst) {
-                break;
-            }
+        since_heartbeat += slice;
+        since_prune += slice;
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if since_heartbeat >= heartbeat_every {
+            since_heartbeat = Duration::ZERO;
             daemon.broadcast_heartbeat();
+        }
+        if since_prune >= prune_every {
+            since_prune = Duration::ZERO;
+            daemon.prune_expired_tombstones();
         }
     }
 }
@@ -1560,7 +1616,12 @@ fn handle_client(id: u64, stream: UnixStream, daemon: Daemon, shutdown: Arc<Atom
 
 fn handle_ctl(daemon: &Daemon, id: u64, msg: CtlMsg, tx: &ReplySink) {
     match msg {
-        CtlMsg::Capabilities => { let _ = tx.send_control(CtlReply::Capabilities { piped_spawn_v1: true }); }
+        CtlMsg::Capabilities { reply_version } => {
+            // REQ-HP-6: identity only for clients that asked; a bare request
+            // keeps the two-byte reply older bridges require.
+            let identity = (reply_version >= 1).then(|| daemon.identity());
+            let _ = tx.send_control(CtlReply::Capabilities { piped_spawn_v1: true, identity });
+        }
         CtlMsg::ListPipes => { let _ = tx.send_control(CtlReply::PipeList(daemon.list_pipes())); }
         CtlMsg::AttachPipe { instance, generation, after_seq } => {
             let result = daemon.pipe_host(&instance).and_then(|host| {
@@ -1880,8 +1941,8 @@ mod tests {
         let mut server = DaemonServer::start(&sock).unwrap();
         let d = server.daemon();
         let mut control = UnixStream::connect(&sock).unwrap();
-        dproto::write_ctl_msg(&mut control, &CtlMsg::Capabilities).unwrap();
-        assert_eq!(ctl_reply_strict(&mut control, Duration::from_secs(3)), CtlReply::Capabilities { piped_spawn_v1: true });
+        dproto::write_ctl_msg(&mut control, &CtlMsg::Capabilities { reply_version: 0 }).unwrap();
+        assert_eq!(ctl_reply_strict(&mut control, Duration::from_secs(3)), CtlReply::Capabilities { piped_spawn_v1: true, identity: None });
         let mut spec = sh_spec("pipe", &sh);
         spec.mode = SpawnMode::Pipe;
         spec.argv.extend(["-c".into(), "if test -t 0 || test -t 1 || test -t 2; then echo tty; else echo pipes; fi; echo diagnostic >&2; while IFS= read -r line; do printf 'got:%s\\n' \"$line\"; done".into()]);
@@ -4127,6 +4188,145 @@ mod tests {
         prune_tombstones(&mut agents, TOMBSTONE_MAX, TOMBSTONE_TTL);
         assert_eq!(agents.keys().collect::<Vec<_>>(), ["live"], "age bound expires old tombstones");
         drop(agents);
+        d.shutdown();
+    }
+
+    /// Wait until `instance`'s child has exited and become a tombstone.
+    fn wait_tombstoned(d: &Daemon, instance: &str) -> bool {
+        wait_for(
+            || d.agents.lock().unwrap().get(instance).is_some_and(|a| a.exited_at.load(Ordering::SeqCst) != 0),
+            Duration::from_secs(5),
+        )
+    }
+
+    /// Age `instance`'s tombstone past TOMBSTONE_TTL.
+    fn expire_tombstone(d: &Daemon, instance: &str) {
+        let expired = now_millis() - TOMBSTONE_TTL.as_millis() as u64 - 60_000;
+        d.agents.lock().unwrap()[instance].exited_at.store(expired, Ordering::SeqCst);
+    }
+
+    // REQ-HP-6: the bare Capabilities request still gets exactly the legacy
+    // two-byte reply (what older bridges decode), and the extended request
+    // reports this daemon's identity, which differs per daemon start.
+    #[cfg(unix)]
+    #[test]
+    fn capabilities_reports_daemon_identity_only_when_asked() {
+        use std::io::Read;
+        let sock = tmp_socket("identity");
+        let mut server = DaemonServer::start(&sock).unwrap();
+        let mut control = UnixStream::connect(&sock).unwrap();
+        control.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        control.write_all(&[0, 0, 0, 1, 0x40]).unwrap();
+        let mut legacy = [0u8; 6];
+        control.read_exact(&mut legacy).unwrap();
+        assert_eq!(legacy, [0, 0, 0, 2, 0xC0, 1], "legacy clients get the unchanged reply");
+
+        dproto::write_ctl_msg(&mut control, &CtlMsg::Capabilities { reply_version: 1 }).unwrap();
+        let CtlReply::Capabilities { piped_spawn_v1, identity: Some(identity) } =
+            ctl_reply_strict(&mut control, Duration::from_secs(3)) else { panic!("identity missing") };
+        assert!(piped_spawn_v1);
+        assert_eq!(identity, server.daemon().identity());
+        assert_eq!(identity.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(identity.protocol, dproto::DAEMON_PROTOCOL);
+        assert!(identity.daemon_id.starts_with("phd_") && identity.daemon_id.len() == 36, "{}", identity.daemon_id);
+        let started = identity.started_at;
+        assert!(started > 1_700_000_000_000 && started <= now_millis(), "started_at is unix ms: {started}");
+        server.shutdown();
+
+        assert_ne!(Daemon::new().identity().daemon_id, identity.daemon_id, "each daemon start gets a new id");
+    }
+
+    // REQ-HP-6: a PTY spawn's opaque meta comes back from List over the wire,
+    // and exited_at is set (unix ms) once the child has exited.
+    #[cfg(unix)]
+    #[test]
+    fn pty_spawn_meta_round_trips_through_list_with_exited_at() {
+        require_pty!();
+        let sh = shell().expect("a POSIX shell");
+        let sock = tmp_socket("meta");
+        let mut server = DaemonServer::start(&sock).unwrap();
+        let d = server.daemon().clone();
+        let meta = serde_json::json!({"kind": "app", "generation": "g7", "owner": {"run": "apprun_1"}});
+        let mut live = sh_spec("live", &sh);
+        live.meta = Some(meta.clone());
+        let mut done = sh_spec("done", &sh);
+        done.argv = vec![sh.clone(), "-c".into(), "exit 4".into()];
+        done.meta = Some(serde_json::json!({"generation": "g8"}));
+        let mut control = UnixStream::connect(&sock).unwrap();
+        for spec in [live, done] {
+            dproto::write_ctl_msg(&mut control, &CtlMsg::Spawn(spec)).unwrap();
+            assert!(matches!(ctl_reply_strict(&mut control, Duration::from_secs(3)), CtlReply::Spawned { .. }));
+        }
+        let before_exit = now_millis();
+        assert!(wait_tombstoned(&d, "done"), "child did not exit");
+
+        dproto::write_ctl_msg(&mut control, &CtlMsg::List).unwrap();
+        let CtlReply::AgentList(rows) = ctl_reply_strict(&mut control, Duration::from_secs(3)) else { panic!("list") };
+        let live = find(&rows, "live").expect("live row");
+        assert_eq!(live.meta, Some(meta));
+        assert_eq!(live.exited_at, None, "a live child has no exited_at");
+        let done = find(&rows, "done").expect("tombstone row");
+        assert_eq!(done.meta, Some(serde_json::json!({"generation": "g8"})));
+        assert!(!done.alive);
+        let at = done.exited_at.expect("tombstone has exited_at");
+        assert!(at + 5_000 >= before_exit && at <= now_millis(), "exited_at is unix ms: {at}");
+
+        // Restart re-spawns from the remembered spec, so meta survives it.
+        d.restart("live").unwrap();
+        assert_eq!(find(&d.list(), "live").unwrap().meta, Some(serde_json::json!({"kind": "app", "generation": "g7", "owner": {"run": "apprun_1"}})));
+        server.shutdown();
+    }
+
+    // REQ-HP-6: an expired tombstone is pruned before the existence check, so
+    // a spawn under its id neither is refused nor goes through the replace path
+    // (which would shut the old entry down); a fresh tombstone is still replaced.
+    #[test]
+    fn spawn_prunes_expired_tombstone_before_existence_check() {
+        require_pty!();
+        let sh = shell().expect("a POSIX shell");
+        let prog = resolve("true").expect("`true` on PATH");
+        let d = Daemon::new();
+        d.spawn(true_spec("app", &prog)).unwrap();
+        d.spawn(true_spec("other", &prog)).unwrap();
+        assert!(wait_tombstoned(&d, "app") && wait_tombstoned(&d, "other"));
+        expire_tombstone(&d, "app");
+        expire_tombstone(&d, "other");
+        let old_stop = Arc::clone(&d.agents.lock().unwrap()["app"].stop);
+
+        let pid = d.spawn(sh_spec("app", &sh)).unwrap();
+        assert!(pid > 0 && d.is_alive("app"));
+        assert!(!old_stop.load(Ordering::SeqCst), "expired tombstone was pruned, not shut down as a replacement");
+        assert!(find(&d.list(), "other").is_none(), "every expired tombstone is pruned");
+        assert_eq!(d.agent_count(), 1);
+        d.shutdown();
+    }
+
+    // REQ-HP-6: the maintenance timer prunes expired tombstones even when
+    // nothing spawns or exits; fresh tombstones and live agents stay.
+    #[test]
+    fn maintenance_timer_prunes_expired_tombstones() {
+        require_pty!();
+        let sh = shell().expect("a POSIX shell");
+        let prog = resolve("true").expect("`true` on PATH");
+        let d = Daemon::new();
+        d.spawn(true_spec("expired", &prog)).unwrap();
+        d.spawn(true_spec("fresh", &prog)).unwrap();
+        d.spawn(sh_spec("live", &sh)).unwrap();
+        assert!(wait_tombstoned(&d, "expired") && wait_tombstoned(&d, "fresh"));
+        expire_tombstone(&d, "expired");
+        assert!(find(&d.list(), "expired").is_some(), "nothing prunes without the timer");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let timer = {
+            let (d, shutdown) = (d.clone(), Arc::clone(&shutdown));
+            std::thread::spawn(move || maintenance_loop(d, shutdown, Duration::from_secs(3600), Duration::from_millis(20)))
+        };
+        assert!(wait_for(|| find(&d.list(), "expired").is_none(), Duration::from_secs(3)), "timer did not prune");
+        let mut left: Vec<String> = d.list().into_iter().map(|a| a.instance_id).collect();
+        left.sort();
+        assert_eq!(left, ["fresh", "live"]);
+        shutdown.store(true, Ordering::SeqCst);
+        timer.join().unwrap();
         d.shutdown();
     }
 }

@@ -982,6 +982,8 @@ mod tests {
             started_at: 0,
             last_activity: 0,
             display_name: None,
+            meta: None,
+            exited_at: None,
         }
     }
 

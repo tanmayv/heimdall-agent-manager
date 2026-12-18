@@ -60,7 +60,6 @@ use crate::proto::{NamedKey, ScreenSnapshot};
 
 /// Everything the daemon needs to (re-)spawn an agent. The daemon stores this so
 /// `Restart` re-spawns the exact same command without the caller re-plumbing it.
-// serde_json::Value is PartialEq but not Eq (f64 NaN), so Eq is not derived here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpawnMode { #[default] Pty, Pipe }
 
@@ -142,6 +141,31 @@ pub struct AgentInfo {
     pub last_activity: u64,
     /// Human-readable agent display name (e.g. "default-agent #20").
     pub display_name: Option<String>,
+    /// REQ-HP-6: the opaque metadata the spawner passed in [`SpawnRequest::meta`],
+    /// returned verbatim so a restarted bridge can re-identify the process.
+    pub meta: Option<serde_json::Value>,
+    /// REQ-HP-6: unix epoch **milliseconds** at which the child exited and the
+    /// entry became a tombstone; `None` while it is live (or not yet reaped).
+    pub exited_at: Option<u64>,
+}
+
+/// REQ-HP-6: the daemon wire protocol revision reported in
+/// [`DaemonIdentity::protocol`]. Bump it when the wire gains a feature a client
+/// must detect; additive optional fields alone do not need a bump.
+pub const DAEMON_PROTOCOL: u32 = 1;
+
+/// REQ-HP-6: who answered a Capabilities request. `daemon_id` is random per
+/// daemon start, so a bridge that sees a different id after a restart knows
+/// every process it remembers from the old daemon is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonIdentity {
+    pub daemon_id: String,
+    /// Unix epoch milliseconds at which this daemon started.
+    pub started_at: u64,
+    /// Crate version of the daemon binary.
+    pub version: String,
+    /// [`DAEMON_PROTOCOL`] of the daemon binary.
+    pub protocol: u32,
 }
 
 impl AgentInfo {
@@ -287,6 +311,8 @@ impl From<ShellInfo> for AgentInfo {
             started_at: s.started_at,
             last_activity: s.last_activity,
             display_name: s.display_name,
+            meta: None,
+            exited_at: None,
         }
     }
 }
@@ -315,7 +341,12 @@ pub struct SignalRequest {
 // SpawnRequest contains serde_json::Value (not Eq), so Eq is not derived.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CtlMsg {
-    Capabilities,
+    /// `reply_version` 0 is the legacy bare request (tag only) and gets the
+    /// legacy reply, because older bridges reject any byte after
+    /// `piped_spawn_v1`. 1 or more (one trailing byte) also asks for the
+    /// [`DaemonIdentity`]. An older daemon drops the connection on that byte,
+    /// which the client reads as "no identity".
+    Capabilities { reply_version: u8 },
     SpawnPipe(SpawnRequest),
     ListPipes,
     AttachPipe { instance: String, generation: String, after_seq: u64 },
@@ -357,7 +388,8 @@ pub enum CtlMsg {
 /// daemon -> client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CtlReply {
-    Capabilities { piped_spawn_v1: bool },
+    /// `identity` is present only when the request had `reply_version >= 1`.
+    Capabilities { piped_spawn_v1: bool, identity: Option<DaemonIdentity> },
     PipeList(Vec<PipeInfo>),
     PipeReady { instance: String, generation: String, first_seq: u64, last_seq: u64 },
     PipeOutput { instance: String, generation: String, seq: u64, stream: u8, data: Vec<u8> },
@@ -468,6 +500,9 @@ pub const T_STREAM_CLOSED: u8 = 0xAF;
 pub const T_ALREADY_EXITED: u8 = 0xB0;
 const T_STARTUP_INPUT_DONE: u8 = 0xB1;
 const T_FAULT_DETECTED: u8 = 0xB3;
+
+/// Version of the trailer appended to an `AgentList` reply (REQ-HP-6).
+const AGENT_LIST_EXT_VERSION: u8 = 1;
 
 fn put_bytes(p: &mut Vec<u8>, data: &[u8]) {
     p.extend_from_slice(&(data.len() as u32).to_be_bytes()); p.extend_from_slice(data);
@@ -675,7 +710,10 @@ impl CtlMsg {
     pub fn encode(&self) -> Vec<u8> {
         let mut p = Vec::new();
         match self {
-            CtlMsg::Capabilities => p.push(0x40),
+            CtlMsg::Capabilities { reply_version } => {
+                p.push(0x40);
+                if *reply_version > 0 { p.push(*reply_version); }
+            }
             CtlMsg::ListPipes => p.push(0x42),
             CtlMsg::AttachPipe { instance, generation, after_seq } => {
                 p.push(0x43); put_str(&mut p, instance); put_str(&mut p, generation); put_u64(&mut p, *after_seq);
@@ -882,7 +920,15 @@ impl CtlMsg {
                 let signal = *rest.get(off).ok_or_else(|| bad("signal byte missing"))?;
                 CtlMsg::Signal(SignalRequest { shell_id, signal })
             }
-            0x40 => CtlMsg::Capabilities,
+            0x40 => {
+                // An explicit 0 is non-canonical (the bare tag means version 0).
+                let reply_version = match rest.first() {
+                    None => 0,
+                    Some(0) => return Err(bad("invalid capabilities reply version")),
+                    Some(v) => { off += 1; *v }
+                };
+                CtlMsg::Capabilities { reply_version }
+            }
             0x42 => CtlMsg::ListPipes,
             0x43 => CtlMsg::AttachPipe { instance: get_str(rest, &mut off)?, generation: get_str(rest, &mut off)?, after_seq: get_u64(rest, &mut off)? },
             0x44 => CtlMsg::PipeInput { instance: get_str(rest, &mut off)?, generation: get_str(rest, &mut off)?, delivery_id: get_str(rest, &mut off)?, data: get_bytes(rest, &mut off)? },
@@ -929,7 +975,13 @@ impl CtlReply {
     pub fn encode(&self) -> Vec<u8> {
         let mut p = Vec::new();
         match self {
-            CtlReply::Capabilities { piped_spawn_v1 } => { p.push(0xC0); p.push(*piped_spawn_v1 as u8); }
+            CtlReply::Capabilities { piped_spawn_v1, identity } => {
+                p.push(0xC0); p.push(*piped_spawn_v1 as u8);
+                if let Some(id) = identity {
+                    put_str(&mut p, &id.daemon_id); put_u64(&mut p, id.started_at);
+                    put_str(&mut p, &id.version); p.extend_from_slice(&id.protocol.to_be_bytes());
+                }
+            }
             CtlReply::PipeList(rows) => {
                 p.push(0xC1); p.extend_from_slice(&(rows.len() as u32).to_be_bytes());
                 for row in rows {
@@ -997,6 +1049,16 @@ impl CtlReply {
                     put_u64(&mut p, a.started_at);
                     put_u64(&mut p, a.last_activity);
                     put_opt_str(&mut p, &a.display_name);
+                }
+                // REQ-HP-6 extension trailer, AFTER every row: older decoders
+                // read rows positionally and ignore trailing bytes, so per-row
+                // additions here never shift a row they still parse. Layout:
+                // version u8 (1), then per row in order: opt meta JSON, opt
+                // exited_at (unix ms).
+                p.push(AGENT_LIST_EXT_VERSION);
+                for a in agents {
+                    put_opt_str(&mut p, &a.meta.as_ref().map(|v| v.to_string()));
+                    put_opt_u64(&mut p, a.exited_at);
                 }
             }
             CtlReply::Output { instance, data } => {
@@ -1144,7 +1206,21 @@ impl CtlReply {
                         started_at,
                         last_activity,
                         display_name,
+                        meta: None,
+                        exited_at: None,
                     });
+                }
+                // Optional extension trailer (absent from older daemons). Fields
+                // a later version appends after the v1 block are ignored.
+                if off < rest.len() {
+                    let version = rest[off];
+                    off += 1;
+                    if version == 0 { return Err(bad("invalid agent list extension version")); }
+                    for a in agents.iter_mut() {
+                        // Like the PTY spawn meta, invalid JSON is dropped, not fatal.
+                        a.meta = get_opt_str(rest, &mut off)?.and_then(|s| serde_json::from_str(&s).ok());
+                        a.exited_at = get_opt_u64(rest, &mut off)?;
+                    }
                 }
                 CtlReply::AgentList(agents)
             }
@@ -1255,7 +1331,20 @@ impl CtlReply {
                 pid: get_i32(rest, &mut off)?,
                 launch_key: get_str(rest, &mut off)?,
             },
-            0xC0 => CtlReply::Capabilities { piped_spawn_v1: get_bool(rest, &mut off)? },
+            0xC0 => {
+                let piped_spawn_v1 = get_bool(rest, &mut off)?;
+                // Optional identity block (REQ-HP-6): only sent to clients that
+                // asked with reply_version >= 1.
+                let identity = if off < rest.len() {
+                    Some(DaemonIdentity {
+                        daemon_id: get_str(rest, &mut off)?,
+                        started_at: get_u64(rest, &mut off)?,
+                        version: get_str(rest, &mut off)?,
+                        protocol: get_u32(rest, &mut off)?,
+                    })
+                } else { None };
+                CtlReply::Capabilities { piped_spawn_v1, identity }
+            }
             0xC1 => {
                 let n = get_u32(rest, &mut off)? as usize;
                 if n > rest.len() / 15 { return Err(bad("pipe list count too large")); }
@@ -1374,7 +1463,7 @@ mod tests {
     #[test]
     fn pipe_variants_roundtrip_and_reject_truncation_or_trailing_data() {
         let requests = vec![
-            CtlMsg::Capabilities, CtlMsg::ListPipes,
+            CtlMsg::Capabilities { reply_version: 0 }, CtlMsg::ListPipes,
             CtlMsg::SpawnPipe(SpawnRequest { mode: SpawnMode::Pipe, instance: "i".into(), argv: vec!["cat".into()], ..Default::default() }),
             CtlMsg::AttachPipe { instance: "i".into(), generation: "g".into(), after_seq: 9 },
             CtlMsg::PipeInput { instance: "i".into(), generation: "g".into(), delivery_id: "d".into(), data: vec![0, 255, 10] },
@@ -1389,7 +1478,7 @@ mod tests {
             assert!(CtlMsg::decode_payload(&extra).is_err());
         }
         let replies = vec![
-            CtlReply::Capabilities { piped_spawn_v1: true },
+            CtlReply::Capabilities { piped_spawn_v1: true, identity: None },
             CtlReply::PipeList(vec![PipeInfo { instance: "i".into(), generation: "g".into(), pid: 42, alive: false, exit_code: Some(-9), meta: Some(serde_json::json!({"provider":"claude"})) }]),
             CtlReply::PipeReady { instance: "i".into(), generation: "g".into(), first_seq: 1, last_seq: 10 },
             CtlReply::PipeOutput { instance: "i".into(), generation: "g".into(), seq: 1, stream: 1, data: vec![0,255,10] },
@@ -1406,7 +1495,78 @@ mod tests {
         // Golden vectors shared with the Odin tests.
         assert_eq!(CtlMsg::AttachPipe { instance: "i".into(), generation: "g".into(), after_seq: 9 }.encode(),
             vec![0,0,0,19,0x43,0,0,0,1,b'i',0,0,0,1,b'g',0,0,0,0,0,0,0,9]);
-        assert_eq!(CtlReply::Capabilities { piped_spawn_v1: true }.encode(), vec![0,0,0,2,0xC0,1]);
+        assert_eq!(CtlReply::Capabilities { piped_spawn_v1: true, identity: None }.encode(), vec![0,0,0,2,0xC0,1]);
+    }
+
+    // REQ-HP-6: identity is opt-in. The bare request and its two-byte reply are
+    // unchanged (older bridges reject trailing reply bytes); the extended
+    // request carries one version byte and gets the identity block.
+    #[test]
+    fn capabilities_identity_is_opt_in_and_legacy_bytes_are_unchanged() {
+        assert_eq!(CtlMsg::Capabilities { reply_version: 0 }.encode(), vec![0,0,0,1,0x40]);
+        assert_eq!(CtlMsg::Capabilities { reply_version: 1 }.encode(), vec![0,0,0,2,0x40,1]);
+        round_msg(CtlMsg::Capabilities { reply_version: 1 });
+        // Explicit 0 is non-canonical; more than one byte is trailing data.
+        assert!(CtlMsg::decode_payload(&[0x40, 0]).is_err());
+        assert!(CtlMsg::decode_payload(&[0x40, 1, 0]).is_err());
+
+        let identity = DaemonIdentity { daemon_id: "d1".into(), started_at: 0x0102, version: "0.1.0".into(), protocol: 1 };
+        let reply = CtlReply::Capabilities { piped_spawn_v1: true, identity: Some(identity) };
+        // Golden vector shared with the Odin codec test.
+        let golden = vec![0,0,0,29, 0xC0,1, 0,0,0,2,b'd',b'1', 0,0,0,0,0,0,1,2,
+            0,0,0,5,b'0',b'.',b'1',b'.',b'0', 0,0,0,1];
+        assert_eq!(reply.encode(), golden);
+        round_reply(reply.clone());
+        // A truncated identity block, or bytes after it, is rejected.
+        let payload = &golden[4..];
+        for n in 3..payload.len() { assert!(CtlReply::decode_payload(&payload[..n]).is_err(), "truncated {n}"); }
+        let mut extra = payload.to_vec(); extra.push(0);
+        assert!(CtlReply::decode_payload(&extra).is_err());
+    }
+
+    // REQ-HP-6: meta + exited_at ride in a trailer after every row, so the row
+    // bytes an older decoder parses are exactly the legacy encoding.
+    #[test]
+    fn agent_list_extension_trailer_round_trips_and_keeps_legacy_prefix() {
+        let row = |id: &str, meta: Option<serde_json::Value>, exited_at: Option<u64>| AgentInfo {
+            instance_id: id.into(), program: "sh".into(), pid: 7, alive: exited_at.is_none(),
+            exit_code: exited_at.map(|_| 0), rows: 24, cols: 80, started_at: 1, last_activity: 2,
+            display_name: None, meta, exited_at,
+        };
+        let rows = vec![
+            row("a", Some(serde_json::json!({"generation": "g1", "kind": "app"})), None),
+            row("b", None, Some(1_700_000_000_123)),
+        ];
+        let reply = CtlReply::AgentList(rows.clone());
+        round_reply(reply.clone());
+
+        let new = reply.encode();
+        let legacy_rows: Vec<AgentInfo> = rows.iter().cloned().map(|r| AgentInfo { meta: None, exited_at: None, ..r }).collect();
+        // Strip the trailer from the legacy encoding to get the pre-REQ-HP-6 bytes.
+        let legacy_full = CtlReply::AgentList(legacy_rows.clone()).encode();
+        let trailer_none = 1 + legacy_rows.len() * 2; // version + (0 meta, 0 exited_at) per row
+        let legacy = &legacy_full[4..legacy_full.len() - trailer_none];
+        assert_eq!(&new[4..4 + legacy.len()], legacy, "rows keep their legacy byte layout");
+        // A legacy frame (no trailer) still decodes, with no meta/exited_at.
+        assert_eq!(CtlReply::decode_payload(legacy).unwrap(), CtlReply::AgentList(legacy_rows));
+        // A truncated trailer fails; an unknown later version's extra bytes are ignored.
+        assert!(CtlReply::decode_payload(&new[4..new.len() - 1]).is_err());
+        let mut v2 = new[4..].to_vec();
+        v2[legacy.len()] = 2; v2.extend_from_slice(b"future");
+        assert_eq!(CtlReply::decode_payload(&v2).unwrap(), reply);
+        let mut v0 = new[4..].to_vec(); v0[legacy.len()] = 0;
+        assert!(CtlReply::decode_payload(&v0).is_err());
+
+        // Golden vector shared with the Odin codec test.
+        let one = CtlReply::AgentList(vec![AgentInfo {
+            instance_id: "a".into(), program: "p".into(), pid: 7, alive: false, exit_code: Some(0),
+            rows: 24, cols: 80, started_at: 1, last_activity: 2, display_name: None,
+            meta: Some(serde_json::json!({})), exited_at: Some(5),
+        }]);
+        assert_eq!(one.encode(), vec![0,0,0,61, 0xA3, 0,1,
+            0,0,0,1,b'a', 0,0,0,1,b'p', 0,0,0,7, 0, 1, 0,0,0,0, 0,24, 0,80,
+            0,0,0,0,0,0,0,1, 0,0,0,0,0,0,0,2, 0,
+            1, 1,0,0,0,2,b'{',b'}', 1,0,0,0,0,0,0,0,5]);
     }
 
     #[test]
@@ -1613,6 +1773,8 @@ mod tests {
                 started_at: 1_700_000_000,
                 last_activity: 1_700_000_050,
                 display_name: Some("default-agent #20".into()),
+                meta: Some(serde_json::json!({"generation": 3})),
+                exited_at: None,
             },
             AgentInfo {
                 instance_id: "inst_2".into(),
@@ -1625,6 +1787,8 @@ mod tests {
                 started_at: 1_700_000_100,
                 last_activity: 1_700_000_100,
                 display_name: None,
+                meta: None,
+                exited_at: Some(1_700_000_200_000),
             },
         ]));
         round_reply(CtlReply::AgentList(vec![]));

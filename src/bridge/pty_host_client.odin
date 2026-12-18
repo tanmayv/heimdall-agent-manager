@@ -159,6 +159,29 @@ Pty_Host_Agent_Info :: struct {
 	last_activity:    u64,
 	display_name:     string,
 	has_display_name: bool,
+	// REQ-HP-6 (dproto AgentList extension trailer; absent from older daemons):
+	// the spawn's opaque meta JSON, verbatim, and the unix-ms time the child
+	// exited (has_exited_at is false while it is live).
+	meta_json:        string,
+	has_meta:         bool,
+	exited_at:        u64,
+	has_exited_at:    bool,
+}
+
+// PTY_HOST_AGENT_LIST_EXT_VERSION is the AgentList trailer version this
+// decoder understands; fields a later version appends are ignored.
+PTY_HOST_AGENT_LIST_EXT_VERSION :: 1
+
+// Pty_Host_Reported_Identity is the identity the daemon reports about itself
+// (REQ-HP-6), sent in a Capabilities reply only when the request carried
+// reply_version >= 1. daemon_id is random per daemon start; started_at is unix
+// ms. Not to be confused with Pty_Host_Daemon_Identity (pty_host_runtime.odin),
+// the bridge's stat of the socket file.
+Pty_Host_Reported_Identity :: struct {
+	daemon_id:  string,
+	started_at: u64,
+	version:    string,
+	protocol:   u32,
 }
 
 // Pty_Host_Reply is a decoded daemon->client message. kind selects the active
@@ -198,6 +221,8 @@ Pty_Host_Heartbeat_Agent :: struct {
 
 Pty_Host_Reply :: struct {
 	piped_spawn_v1: bool,
+	identity:       Pty_Host_Reported_Identity, // Capabilities, when has_identity
+	has_identity:   bool,
 	generation, delivery_id: string,
 	first_seq, last_seq, seq: u64,
 	stream: u8,
@@ -484,6 +509,7 @@ pty_host_decode_reply :: proc(payload: []byte) -> (Pty_Host_Reply, bool) {
 			agents[i] = a
 		}
 		r.agents = agents
+		pty_host_decode_agent_list_ext(rest, &off, agents)
 	case PTY_HOST_T_OUTPUT:
 		r.kind = .Output
 		inst, ok := pty_host_get_str(rest, &off); if !ok do return {}, false
@@ -634,17 +660,46 @@ pty_host_get_screen :: proc(b: []byte, off: ^int) -> (Pty_Host_Screen, bool) {
 	return s, true
 }
 
+// pty_host_decode_agent_list_ext reads dproto's REQ-HP-6 AgentList trailer
+// (after every row): version u8, then per row in order an optional meta JSON
+// string and an optional u64 exited_at. Older daemons send no trailer. Like
+// StartupBlocked's fault block, a malformed trailer drops the extension
+// fields, never the roster.
+pty_host_decode_agent_list_ext :: proc(rest: []byte, off: ^int, agents: []Pty_Host_Agent_Info) {
+	if off^ >= len(rest) || rest[off^] == 0 do return
+	off^ += 1
+	ok := true
+	for &a in agents {
+		meta, has_meta, mok := pty_host_pipe_get_opt_str(rest, off)
+		if !mok { ok = false; break }
+		a.meta_json = meta; a.has_meta = has_meta
+		has_exit, eok := pty_host_pipe_get_bool(rest, off)
+		if !eok { ok = false; break }
+		if has_exit {
+			a.exited_at, a.has_exited_at = pty_host_get_u64(rest, off)
+			if !a.has_exited_at { ok = false; break }
+		}
+	}
+	if ok do return
+	for &a in agents {
+		if a.meta_json != "" do delete(a.meta_json)
+		a.meta_json = ""; a.has_meta = false; a.exited_at = 0; a.has_exited_at = false
+	}
+}
+
 pty_host_free_agents :: proc(agents: []Pty_Host_Agent_Info) {
 	for a in agents {
 		if a.instance_id != "" do delete(a.instance_id)
 		if a.program != "" do delete(a.program)
 		if a.display_name != "" do delete(a.display_name)
+		if a.meta_json != "" do delete(a.meta_json)
 	}
 }
 
 // pty_host_reply_delete frees an owned reply's heap fields.
 pty_host_reply_delete :: proc(r: Pty_Host_Reply) {
 	delete(r.generation); delete(r.delivery_id)
+	delete(r.identity.daemon_id); delete(r.identity.version)
 	for row in r.pipes { delete(row.instance); delete(row.generation); delete(row.meta_json) }
 	delete(r.pipes)
 	delete(r.startup_key)

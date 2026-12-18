@@ -11,6 +11,10 @@ Pty_Host_Pipe_Request_Kind :: enum u8 {
 }
 Pty_Host_Pipe_Request :: struct {
     kind: Pty_Host_Pipe_Request_Kind,
+    // Capabilities only. 0 is the bare legacy request (tag only), answered
+    // with the two-byte reply; >= 1 adds one byte and asks for the REQ-HP-6
+    // daemon identity. An older daemon drops the connection on that byte.
+    reply_version: u8,
     spawn: Pty_Host_Spawn_Request,
     instance, generation, delivery_id: string,
     seq: u64,
@@ -31,6 +35,7 @@ pty_host_encode_pipe_request :: proc(req: Pty_Host_Pipe_Request) -> []byte {
         pty_host_put_str(&p, req.instance); pty_host_put_str(&p, req.generation)
     }
     #partial switch req.kind {
+    case .Capabilities: if req.reply_version > 0 do append(&p, req.reply_version)
     case .Attach, .Ack: pty_host_put_u64(&p, req.seq)
     case .Input:
         pty_host_put_str(&p, req.delivery_id)
@@ -76,7 +81,13 @@ pty_host_decode_pipe_request :: proc(payload: []byte) -> (request: Pty_Host_Pipe
     off := 1
     valid := true
     #partial switch r.kind {
-    case .Capabilities, .List:
+    case .List:
+    case .Capabilities:
+        // An explicit 0 is non-canonical: the bare tag already means version 0.
+        if off < len(payload) {
+            if payload[off] == 0 do return {}, false
+            r.reply_version = payload[off]; off += 1
+        }
     case .Attach, .Input, .Ack, .Detach:
         r.instance, valid = pty_host_get_str(payload, &off); if !valid do return {}, false
         r.generation, valid = pty_host_get_str(payload, &off); if !valid do return {}, false
@@ -123,7 +134,12 @@ pty_host_decode_pipe_request :: proc(payload: []byte) -> (request: Pty_Host_Pipe
 pty_host_encode_pipe_reply :: proc(r: Pty_Host_Reply) -> []byte {
     p := make([dynamic]byte); defer delete(p)
     #partial switch r.kind {
-    case .Capabilities: append(&p, PTY_HOST_T_CAPABILITIES_REPLY, 1 if r.piped_spawn_v1 else 0)
+    case .Capabilities:
+        append(&p, PTY_HOST_T_CAPABILITIES_REPLY, 1 if r.piped_spawn_v1 else 0)
+        if r.has_identity {
+            pty_host_put_str(&p, r.identity.daemon_id); pty_host_put_u64(&p, r.identity.started_at)
+            pty_host_put_str(&p, r.identity.version); pty_host_put_u32(&p, r.identity.protocol)
+        }
     case .Pipe_List:
         append(&p, PTY_HOST_T_PIPE_LIST); pty_host_put_u32(&p, u32(len(r.pipes)))
         for row in r.pipes {
@@ -166,6 +182,15 @@ pty_host_decode_pipe_reply :: proc(payload: []byte) -> (reply: Pty_Host_Reply, o
         valid: bool
         r.piped_spawn_v1, valid = pty_host_pipe_get_bool(payload, &off)
         if !valid do return {}, false
+        // REQ-HP-6 identity block: present only when we asked for it.
+        if off < len(payload) {
+            r.has_identity = true
+            id := &r.identity
+            id.daemon_id, valid = pty_host_get_str(payload, &off); if !valid do return {}, false
+            id.started_at, valid = pty_host_get_u64(payload, &off); if !valid do return {}, false
+            id.version, valid = pty_host_get_str(payload, &off); if !valid do return {}, false
+            id.protocol, valid = pty_host_get_u32(payload, &off); if !valid do return {}, false
+        }
     case PTY_HOST_T_PIPE_LIST:
         r.kind = .Pipe_List
         n, valid := pty_host_get_u32(payload, &off)
@@ -241,6 +266,29 @@ pty_host_probe_pipes :: proc(socket_path: string, request: Pty_Host_Request_Proc
     case .Error:        return .Lacks_Piped_Spawn
     }
     return .Bad_Reply
+}
+
+// pty_host_query_identity asks the daemon who it is (REQ-HP-6) with the
+// extended Capabilities request. ok is false for a daemon that predates
+// identity (it drops the connection on the extra byte), an Error, or any other
+// reply. On success the caller owns identity's strings (pty_host_identity_delete).
+// The pipe probe keeps sending the bare request, so it works with any daemon.
+pty_host_query_identity :: proc(socket_path: string, request: Pty_Host_Request_Proc = pty_host_request_deadline) -> (identity: Pty_Host_Reported_Identity, ok: bool) {
+    frame := pty_host_encode_pipe_request({kind = .Capabilities, reply_version = 1}); defer delete(frame)
+    reply, received := request(socket_path, frame, 2000)
+    if !received do return {}, false
+    if reply.kind != .Capabilities || !reply.has_identity {
+        pty_host_reply_delete(reply)
+        return {}, false
+    }
+    identity = reply.identity
+    reply.identity = {}
+    pty_host_reply_delete(reply)
+    return identity, true
+}
+
+pty_host_identity_delete :: proc(identity: Pty_Host_Reported_Identity) {
+    delete(identity.daemon_id); delete(identity.version)
 }
 
 pty_host_spawn_pipe :: proc(socket_path: string, req: Pty_Host_Spawn_Request) -> (Pty_Host_Reply, bool) {

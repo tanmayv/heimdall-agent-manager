@@ -281,6 +281,76 @@ pty_host_decode_agent_list_mixed :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.agents[1].exit_code, i32(0))
 	testing.expect_value(t, r.agents[1].cols, u16(120))
 	testing.expect_value(t, r.agents[1].has_display_name, false)
+	// A legacy (pre-REQ-HP-6) frame has no trailer: no meta, no exited_at.
+	testing.expect(t, !r.agents[0].has_meta && !r.agents[1].has_meta, "legacy rows carry no meta")
+	testing.expect(t, !r.agents[0].has_exited_at && !r.agents[1].has_exited_at, "legacy rows carry no exited_at")
+}
+
+// REQ-HP-6: golden vector from dproto.rs
+// agent_list_extension_trailer_round_trips_and_keeps_legacy_prefix: one
+// exited row, then the trailer (version 1, meta "{}", exited_at 5).
+@(test)
+pty_host_decode_agent_list_meta_and_exited_at_trailer :: proc(t: ^testing.T) {
+	golden := [?]byte{0,0,0,61, 0xA3, 0,1,
+		0,0,0,1,'a', 0,0,0,1,'p', 0,0,0,7, 0, 1, 0,0,0,0, 0,24, 0,80,
+		0,0,0,0,0,0,0,1, 0,0,0,0,0,0,0,2, 0,
+		1, 1,0,0,0,2,'{','}', 1,0,0,0,0,0,0,0,5}
+	payload := pty_host_test_reframe(t, golden[:])
+	r, ok := pty_host_decode_reply(payload)
+	defer pty_host_reply_delete(r)
+	testing.expect(t, ok, "decode AgentList with trailer")
+	testing.expect_value(t, len(r.agents), 1)
+	if len(r.agents) != 1 do return
+	a := r.agents[0]
+	testing.expect_value(t, a.instance_id, "a")
+	testing.expect_value(t, a.has_exit_code, true)
+	testing.expect_value(t, a.last_activity, u64(2))
+	testing.expect_value(t, a.has_display_name, false)
+	testing.expect_value(t, a.has_meta, true)
+	testing.expect_value(t, a.meta_json, "{}")
+	testing.expect_value(t, a.has_exited_at, true)
+	testing.expect_value(t, a.exited_at, u64(5))
+
+	// Two rows, live one first: per-row values stay aligned with their row.
+	p := make([dynamic]byte); defer delete(p)
+	append(&p, PTY_HOST_T_AGENTLIST)
+	pty_host_put_u16(&p, 2)
+	for id in ([?]string{"live", "done"}) {
+		pty_host_put_str(&p, id); pty_host_put_str(&p, "sh"); pty_host_put_i32(&p, 1)
+		append(&p, 1 if id == "live" else 0, 0)
+		pty_host_put_u16(&p, 24); pty_host_put_u16(&p, 80)
+		pty_host_put_u64(&p, 1); pty_host_put_u64(&p, 2)
+		pty_host_put_opt_str(&p, false, "")
+	}
+	append(&p, 1)
+	pty_host_put_opt_str(&p, true, `{"generation":"g7"}`); append(&p, 0)
+	pty_host_put_opt_str(&p, false, ""); append(&p, 1); pty_host_put_u64(&p, 1_700_000_000_123)
+	two, tok := pty_host_decode_reply(p[:])
+	defer pty_host_reply_delete(two)
+	testing.expect(t, tok, "decode two-row trailer")
+	if len(two.agents) == 2 {
+		testing.expect_value(t, two.agents[0].meta_json, `{"generation":"g7"}`)
+		testing.expect_value(t, two.agents[0].has_exited_at, false)
+		testing.expect_value(t, two.agents[1].has_meta, false)
+		testing.expect_value(t, two.agents[1].exited_at, u64(1_700_000_000_123))
+	}
+
+	// A later trailer version's extra bytes are ignored.
+	future := make([dynamic]byte); defer delete(future)
+	append(&future, ..payload); future[len(payload) - 17] = 2; append(&future, 'x', 'y')
+	fr, fok := pty_host_decode_reply(future[:])
+	defer pty_host_reply_delete(fr)
+	testing.expect(t, fok && len(fr.agents) == 1 && fr.agents[0].exited_at == 5, "future trailer version")
+
+	// A truncated trailer drops the extension fields (and frees the parsed
+	// meta) but keeps the roster.
+	cut, cok := pty_host_decode_reply(payload[:len(payload) - 1])
+	defer pty_host_reply_delete(cut)
+	testing.expect(t, cok, "roster survives a malformed trailer")
+	if len(cut.agents) == 1 {
+		testing.expect_value(t, cut.agents[0].instance_id, "a")
+		testing.expect(t, !cut.agents[0].has_meta && cut.agents[0].meta_json == "" && !cut.agents[0].has_exited_at, "extension dropped")
+	}
 }
 
 @(test)
