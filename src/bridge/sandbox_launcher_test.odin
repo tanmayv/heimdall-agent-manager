@@ -109,6 +109,9 @@ test_sandbox_box_argv_maps_run_dir_and_refuses_host_paths :: proc(t: ^testing.T)
 // cannot be wrapped (host path, already attached) is refused, never run on the host.
 @(test)
 test_sandbox_spawn_argv_outcomes :: proc(t: ^testing.T) {
+	// Emits launch_failed: serialised with the tests that count events.
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
 	_, none := bridge_sandbox_spawn_argv("inst_unregistered", []string{"/usr/local/bin/claude"}, allocator = context.temp_allocator)

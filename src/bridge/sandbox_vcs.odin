@@ -230,7 +230,7 @@ sandbox_box_pack_object :: proc(pack: ^json.Object) {
 // box's work); a different task first checkpoints and cleans /work. The host's
 // current tip is always visible as refs/heimdall/task-tip and the destination
 // base as refs/heimdall/base (rework merges or rebases onto them in the box).
-bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previous: Sandbox_Vcs_State, had_previous: bool) -> (ok: bool, reason: string) {
+bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previous: Sandbox_Vcs_State, had_previous: bool, review := false) -> (ok: bool, reason: string) {
 	branch := strings.concatenate({"refs/heads/heimdall/", task_id}, context.temp_allocator)
 	if _, has := sandbox_box_git(instance_id, {"rev-parse", "--git-dir"}); !has {
 		if out, iok := sandbox_box_git(instance_id, {"init", "-q", "."}); !iok do return false, fmt.tprintf("box git init failed: %s", strings.trim_space(out))
@@ -246,9 +246,22 @@ bridge_sandbox_seed_box :: proc(instance_id, task_id, sha, base: string, previou
 	if _, wok := sandbox_box_sh(instance_id, "printf '%s\\n' /host-objects > /work/.git/objects/info/alternates"); !wok do return false, "cannot point the box clone at the host objects"
 	_, _ = sandbox_box_git(instance_id, {"config", "user.name", "Heimdall agent"})
 	_, _ = sandbox_box_git(instance_id, {"config", "user.email", "agent@heimdall.local"})
-	if _, has_branch := sandbox_box_git(instance_id, {"rev-parse", "-q", "--verify", branch}); !has_branch {
+	short := strings.concatenate({"heimdall/", task_id}, context.temp_allocator)
+	_, has_branch := sandbox_box_git(instance_id, {"rev-parse", "-q", "--verify", branch})
+	if review || !has_branch {
+		// A review box always shows exactly the submitted head (its writes are
+		// discardable); a work box gets its branch only when it has none, so a
+		// repeated lease next never loses the box's commits.
 		if out, uok := sandbox_box_git(instance_id, {"update-ref", branch, sha}); !uok do return false, fmt.tprintf("cannot seed the task branch in the box: %s", strings.trim_space(out))
-		if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", strings.concatenate({"heimdall/", task_id}, context.temp_allocator)}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out))
+		if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out))
+		if review do _, _ = sandbox_box_git(instance_id, {"clean", "-q", "-f", "-d", "-x"})
+	} else {
+		// The branch exists: make sure HEAD is on it (a switch away and back
+		// left HEAD detached on the other task's tree).
+		cur, _ := sandbox_box_git(instance_id, {"symbolic-ref", "-q", "HEAD"})
+		if strings.trim_space(cur) != branch {
+			if out, cok := sandbox_box_git(instance_id, {"checkout", "-q", "-f", short}); !cok do return false, fmt.tprintf("cannot check out the task branch in the box: %s", strings.trim_space(out))
+		}
 	}
 	_, _ = sandbox_box_git(instance_id, {"update-ref", "refs/heimdall/task-tip", sha})
 	if base != "" do _, _ = sandbox_box_git(instance_id, {"update-ref", "refs/heimdall/base", base})
@@ -268,13 +281,20 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 	pack, has_pack := holder["pack"].(json.Object)
 	if !has_pack do return body, ""
 	place, has_place := pack["placement"].(json.Object)
-	if !has_place do return body, ""
+	task_any, _ := pack["task_id"].(json.String)
+	if !has_place {
+		// No placement: a task without a checkout. Record it so submit knows the
+		// box was given its task (no vcs is expected).
+		if string(task_any) != "" do sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{task_id = string(task_any)})
+		return body, ""
+	}
 	if _, is_repo := place["repo"]; is_repo {
 		// Repo placements resolve to managed clones the launch did not mount.
 		return "", "repository placements are not supported for sandboxed instances yet (M1 supports directory placements)"
 	}
 	task_id, _ := pack["task_id"].(json.String)
 	repo, _ := place["directory_path"].(json.String)
+	if string(task_id) != "" && string(repo) == "" do sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{task_id = string(task_id)})
 	if string(task_id) == "" || string(repo) == "" do return body, ""
 	// The box can only borrow the objects mounted at launch.
 	if mounted := bridge_sandbox_launch_objects(instance_id); mounted == "" || mounted != bridge_sandbox_host_objects_dir(string(repo)) {
@@ -291,9 +311,19 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 	if out, ok := sandbox_jailed_git(string(repo), {"rev-parse", "-q", "--verify", host_branch}); ok && strings.trim_space(out) != "" {
 		tip = strings.trim_space(out) // rework or review: the host's task branch
 	}
+	if review {
+		// A reviewer sees exactly the head the hub recorded for the submission.
+		where_obj, _ := pack["where_you_are"].(json.Object)
+		submitted, _ := where_obj["head"].(json.String)
+		if !sandbox_is_full_sha(string(submitted)) do return "", "the review pack names no submitted head"
+		if _, known := sandbox_jailed_git(string(repo), {"cat-file", "-e", strings.concatenate({string(submitted), "^{commit}"}, context.temp_allocator)}); !known {
+			return "", "the submitted head is not in the host repo"
+		}
+		tip = string(submitted)
+	}
 	if tip == "" do return "", "no base commit for the task in the host repo"
 	previous, had_previous := sandbox_vcs_state_get(instance_id)
-	if ok, why := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous); !ok do return "", why
+	if ok, why := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous, review); !ok do return "", why
 	host_workdir, _ := place["workdir"].(json.String)
 	sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{
 		task_id = string(task_id), repo = string(repo), start = tip, base = base if base != "" else tip,
@@ -420,7 +450,15 @@ Sandbox_Pending_Advance :: struct { repo, task_id, start, head: string }
 // at most every SANDBOX_CHECKPOINT_MIN_INTERVAL_MS.
 bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) -> (out: string, refused: string, advance: Sandbox_Pending_Advance) {
 	st, seeded := sandbox_vcs_state_get(instance_id)
-	if !seeded || st.review do return strings.clone(params), "", {}
+	if !seeded {
+		// A box with a mounted repo must have been given its task (lease next)
+		// before it can submit: otherwise the hub would record no head.
+		if (method == "agent.lease.submit" || method == "agent.lease.handoff") && bridge_sandbox_launch_objects(instance_id) != "" {
+			return "", "run `ham-ctl lease next` first: this sandbox has not been given its task checkout yet", {}
+		}
+		return strings.clone(params), "", {}
+	}
+	if st.review || st.repo == "" do return strings.clone(params), "", {}
 	switch method {
 	case "agent.lease.heartbeat":
 		if sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()) && bridge_sandbox_box_checkpoint(instance_id) {
@@ -437,8 +475,9 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 		if _, known := sandbox_jailed_git(st.repo, {"cat-file", "-e", strings.concatenate({head, "^{commit}"}, context.temp_allocator)}); !known {
 			return "", "the box's task head is not in the host repo", {}
 		}
-		if method == "agent.lease.submit" && head != st.start {
-			// Checked now; applied only once the hub accepted the submit.
+		if head != st.start {
+			// Submit and handoff: checked now, applied only once the hub accepted
+			// it, so the next attempt (any box) starts from the handed-off work.
 			if _, ff := sandbox_jailed_git(st.repo, {"merge-base", "--is-ancestor", st.start, head}); !ff {
 				return "", "the submitted head does not descend from where the box started", {}
 			}
@@ -450,7 +489,9 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 		// branch is fixed by the bridge, never read from the box.
 		obj := bridge_taskv2_vcs_object_json(head, dirty, files, st.placement_workdir if st.placement_workdir != "" else st.repo, strings.concatenate({"heimdall/", st.task_id}, context.temp_allocator))
 		defer delete(obj)
-		with_base := bridge_taskv2_params_inject(params, "vcs_base", strings.concatenate({"\"", st.base, "\""}, context.temp_allocator))
+		// Whatever VCS facts the box sent are replaced by the host's own.
+		clean := sandbox_params_without(params, {"vcs", "vcs_base"})
+		with_base := bridge_taskv2_params_inject(clean, "vcs_base", strings.concatenate({"\"", st.base, "\""}, context.temp_allocator))
 		defer delete(with_base)
 		return bridge_taskv2_params_inject(with_base, "vcs", obj), "", advance
 	}
@@ -462,4 +503,17 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 bridge_sandbox_after_submit :: proc(a: Sandbox_Pending_Advance) -> (ok: bool, reason: string) {
 	if a.head == "" do return true, ""
 	return bridge_sandbox_advance_task_branch(a.repo, a.task_id, a.start, a.head)
+}
+
+// sandbox_params_without drops top-level keys from a params object (temp).
+@(private = "file")
+sandbox_params_without :: proc(params: string, keys: []string) -> string {
+	root, perr := json.parse_string(params, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if perr != nil do return params
+	obj, ok := root.(json.Object)
+	if !ok do return params
+	for k in keys do delete_key(&obj, k)
+	out, merr := json.marshal(json.Value(obj), allocator = context.temp_allocator)
+	if merr != nil do return params
+	return string(out)
 }

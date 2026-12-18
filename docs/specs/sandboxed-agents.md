@@ -207,12 +207,16 @@ Until M1.9 lands, the hub's existing ownership and role checks are the only cros
   - The seed point is the host's `heimdall/<task>` tip when it exists (rework, review) or else the destination base.
   - `refs/heimdall/base` (the destination base) and `refs/heimdall/task-tip` (the host's current tip) are always updated, so a rework can merge or rebase in the box.
   - Switching the box to another task first checkpoints the previous task's WIP and cleans `/work`.
-  - **Review leases** are seeded at the submitted head and **never export**: nothing a reviewer's box writes leaves it.
+  - **Review leases** are seeded at the head the pack records for the submission (`where_you_are.head`, which must be a commit in the host repo; otherwise the lease is refused). The box branch and tree are forced to it on every review lease, and the box **never exports**: nothing a reviewer's box writes leaves it.
+  - A work box keeps an existing task branch, so a repeated lease next keeps its commits. HEAD is always put back on `heimdall/<task>`, for example after switching to another task and back.
   - The pack the box sees names `/work`. A task in a repo other than the one mounted at launch is refused with a clear reason.
 - **Submit/handoff, box caller:**
   - The box exports `heimdall/<task>` and its checkpoint refs beyond the seed point as a bundle to `/out`, and the host takes a host-owned copy and ingests it strictly (§5.4).
   - `head` is the ingested ref and `branch` is fixed by the bridge. `files` are diffed in the host repo against the destination base, and `dirty` is box-reported.
-  - A submit is checked for fast-forward **before** it is relayed (otherwise it is refused and never relayed). The host `heimdall/<task>` moves **only after the hub accepted the submit**, so a refused submit or a lost lease never changes the branch the merge takes. Handoff does not advance it.
+  - A submit or handoff is checked for fast-forward **before** it is relayed (otherwise it is refused and never relayed). The host `heimdall/<task>` moves **only after the hub accepted it**, so a refused submit or a lost lease never changes the branch the merge takes.
+  - Because an accepted handoff advances the branch too, the next attempt (any box, or a relaunch with a fresh tmpfs `/work`) starts from the handed-off work.
+  - Any VCS facts the box itself sends (`vcs`, `vcs_base`) are replaced by the host's.
+  - A box whose launch mounted a repo can't submit or hand off before lease next has seeded it; it's told to run lease next first.
 - **Checkpoints:**
   - Taken on lease heartbeats (at most once every 5 minutes per box) and before a graceful stop. A checkpoint-only bundle is capped at 64 MiB.
   - The box commits WIP to `refs/checkpoints/<instance>` using a private index, so the agent's index, HEAD and branch are untouched.

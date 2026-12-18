@@ -94,8 +94,8 @@ test_sandbox_bundle_ingest_benign_checkpoint_and_ff :: proc(t: ^testing.T) {
 	other, _ := sh(f.host, "git -c user.name=t -c user.email=t@t commit-tree -m other $(git rev-parse HEAD^{tree})")
 	nok, _ := bridge_sandbox_advance_task_branch(f.host, "task_x", f.base, strings.trim_space(other))
 	testing.expect(t, !nok, "head not descending from base refused")
-	files := bridge_sandbox_diff_files(f.host, f.base, head)
-	testing.expect(t, strings.contains(files, "a.txt"), "files computed in the host repo")
+	files := bridge_sandbox_files_json(f.host, f.base, head)
+	testing.expect_value(t, files, `[{"path":"a.txt","status":"A","add":1,"del":0}]`)
 }
 
 // Every .git alias crafted in a tree is refused with no ref written (S1 check 5).
@@ -165,7 +165,7 @@ test_sandbox_bundle_box_filters_never_run_on_host :: proc(t: ^testing.T) {
 	testing.expectf(t, reason == "", "ingest: %s", reason)
 	aok, _ := bridge_sandbox_advance_task_branch(f.host, "task_g", f.base, head)
 	testing.expect(t, aok, "advance")
-	_ = bridge_sandbox_diff_files(f.host, f.base, head)
+	_ = bridge_sandbox_files_json(f.host, f.base, head)
 	r := bridge_taskv2_merge_task_worktree(f.host, "", "heimdall/task_g", "task_g")
 	testing.expectf(t, r.ok, "host merge: %s", r.detail)
 	testing.expect(t, !os.exists(pwned), "no box-defined filter/diff command ran on the host")

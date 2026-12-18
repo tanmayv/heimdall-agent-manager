@@ -18,8 +18,16 @@ fake_hub_status: int
 @(private = "file")
 fake_hub_body: string
 
+// The last request body the fake hub received (what the bridge relayed).
+@(private = "file")
+fake_hub_sent: string
+
 @(private = "file")
 fake_hub_fetch :: proc(req: httpc.Request) -> (httpc.Response, httpc.Error) {
+	#partial switch b in req.body {
+	case httpc.Json_Body: fake_hub_sent = strings.clone(string(b.encoded), context.temp_allocator)
+	case httpc.Raw_Body:  fake_hub_sent = strings.clone(string(b.bytes), context.temp_allocator)
+	}
 	return httpc.Response{status = fake_hub_status, body = transmute([]byte)strings.clone(fake_hub_body)}, .None
 }
 
@@ -115,9 +123,15 @@ vfx_teardown :: proc(saved: Saved) {
 }
 
 @(private = "file")
-vfx_pack :: proc(kind := "work", repo := false) -> string {
+vfx_pack :: proc(kind := "work", repo := false, task := "task_v", submitted := "") -> string {
 	repo_obj := `,"repo":{"name":"x","dest":"/srv/x","clone_url":"git@example.com:x.git"}` if repo else ""
-	return fmt.tprintf(`{{"task_id":"task_v","lease":{{"kind":"%s"}},"placement":{{"directory_path":%q,"workdir":%q,"branch":"heimdall/task_v","destination_ref":"main"%s}}}}`, kind, vfx.host, vfx.host_wt, repo_obj)
+	where_obj := fmt.tprintf(`,"where_you_are":{{"head":"%s"}}`, submitted) if submitted != "" else ""
+	return fmt.tprintf(`{{"task_id":"%s","lease":{{"kind":"%s"}}%s,"placement":{{"directory_path":%q,"workdir":%q,"branch":"heimdall/%s","destination_ref":"main"%s}}}}`, task, kind, where_obj, vfx.host, vfx.host_wt, task, repo_obj)
+}
+
+@(private = "file")
+next_with :: proc(pack: string) -> string {
+	return rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, pack))
 }
 
 // rpc runs a lease verb as the box (channel caller) through the real local RPC.
@@ -172,11 +186,28 @@ test_sandbox_vcs_launch_next_submit_merge :: proc(t: ^testing.T) {
 	testing.expect(t, !branch_exists, "a refused submit never moves the host task branch")
 	testing.expect(t, git_out(vfx.host, "git rev-parse refs/sandbox/inst_v/heads/heimdall/task_v") == head, "the work is kept under refs/sandbox/ only")
 
-	// Accepted submit: now the branch moves.
-	accepted := rpc("agent.lease.submit", `{}`)
+	// Accepted submit, with the box trying to supply its own VCS facts: the
+	// relayed params carry the HOST's (head = ingested ref, fixed branch, files
+	// diffed in the host repo, box-reported dirty, the destination base).
+	accepted := rpc("agent.lease.submit", `{"vcs":{"kind":"git","head":"0000000000000000000000000000000000000000","branch":"evil","dirty":false,"files":[]},"vcs_base":"1111111111111111111111111111111111111111"}`)
 	testing.expectf(t, !strings.contains(accepted, `"ok":false`), "accepted: %s", accepted)
 	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_v"), head)
-	testing.expect(t, git_out(vfx.work, "git status --porcelain") != "", "the agent's WIP untouched")
+	sent := fake_hub_sent
+	testing.expectf(t, strings.contains(sent, fmt.tprintf(`"head":"%s"`, head)), "relayed head is the ingested ref: %s", sent)
+	testing.expect(t, strings.contains(sent, `"branch":"heimdall/task_v"`) && !strings.contains(sent, "evil"), "relayed branch is fixed by the bridge")
+	// (Key order is the relay's: assert each field.)
+	files_at := strings.index(sent, `"files":[`)
+	files_part := sent[files_at:] if files_at >= 0 else ""
+	if end := strings.index_byte(files_part, ']'); end >= 0 do files_part = files_part[:end]
+	testing.expectf(t, strings.count(files_part, "{") == 1 && strings.contains(files_part, `"path":"f.txt"`) && strings.contains(files_part, `"status":"A"`) &&
+		strings.contains(files_part, `"add":1`) && strings.contains(files_part, `"del":0`), "files from the host repo: %s", sent)
+	testing.expect(t, strings.contains(sent, `"dirty":true`), "dirty: the box has WIP")
+	testing.expect(t, strings.contains(sent, fmt.tprintf(`"vcs_base":"%s"`, vfx.base)) && !strings.contains(sent, "1111111111"), "vcs_base is the destination base")
+	testing.expect(t, !strings.contains(sent, "0000000000000000"), "the box's head is not relayed")
+	// Without WIP the relayed dirty is false.
+	_, _ = vsh(vfx.work, "rm -f wip.txt")
+	_ = rpc("agent.lease.submit", `{}`)
+	testing.expectf(t, strings.contains(fake_hub_sent, `"dirty":false`), "clean box: %s", fake_hub_sent)
 	found_cp := false
 	for e in vfx_events do if strings.has_prefix(e, `checkpoint|ok|{"ref":"refs/sandbox/inst_v/checkpoints/inst_v"`) do found_cp = true
 	testing.expect(t, found_cp, "checkpoint event at the sink")
@@ -210,7 +241,7 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	testing.expectf(t, strings.contains(rr, "repository placements are not supported") && !strings.contains(rr, vfx.host), "repo placement: %s", rr)
 
 	// Review lease: seeded at the submitted head.
-	reply := rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_pack(kind = "review")))
+	reply := next_with(vfx_pack(kind = "review", submitted = submitted))
 	testing.expectf(t, !strings.contains(reply, `"ok":false`), "review next: %s", reply)
 	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), submitted)
 	_, _ = vsh(vfx.work, "echo rogue > r.txt && git add r.txt && git commit -q -m rogue")
@@ -231,4 +262,51 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	_, _ = vsh(vfx.work, "echo b > wip2.txt")
 	_ = rpc("agent.lease.heartbeat", `{}`)
 	testing.expect_value(t, git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v"), first)
+}
+
+// Round 2: an existing box branch is re-pointed for a review (the second review
+// lands on the new submitted head), a switch away and back ends on the task's
+// branch, an unseeded box cannot submit, and an accepted handoff moves the host
+// branch (the next attempt starts from it).
+@(test)
+test_sandbox_vcs_reseed_switch_unseeded_and_handoff :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "reseed")
+	defer vfx_teardown(saved)
+	if !ok do return
+	// Unseeded box with a mounted repo: submit and handoff are refused.
+	r0 := rpc("agent.lease.submit", `{}`)
+	testing.expectf(t, strings.contains(r0, "run `ham-ctl lease next` first"), "unseeded submit: %s", r0)
+	r1 := rpc("agent.lease.handoff", `{}`)
+	testing.expectf(t, strings.contains(r1, "run `ham-ctl lease next` first"), "unseeded handoff: %s", r1)
+
+	// Two review rounds in one live box: the second lands on the new head.
+	h1 := git_out(vfx.host, "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m r1 && git rev-parse HEAD")
+	_ = next_with(vfx_pack(kind = "review", submitted = h1))
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), h1)
+	h2 := git_out(vfx.host, "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m r2 && git rev-parse HEAD")
+	_ = next_with(vfx_pack(kind = "review", submitted = h2))
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), h2)
+	bad := next_with(vfx_pack(kind = "review", submitted = "2222222222222222222222222222222222222222"))
+	testing.expectf(t, strings.contains(bad, "not in the host repo"), "unknown submitted head refused: %s", bad)
+
+	// Work on task A, switch to B, back to A: HEAD is on heimdall/task_a with its commit.
+	_ = next_with(vfx_pack(task = "task_a"))
+	_, _ = vsh(vfx.work, "echo a > a.txt && git add a.txt && git commit -q -m a")
+	a_head := git_out(vfx.work, "git rev-parse HEAD")
+	_ = next_with(vfx_pack(task = "task_b"))
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref --short HEAD"), "heimdall/task_b")
+	_ = next_with(vfx_pack(task = "task_a"))
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref --short HEAD"), "heimdall/task_a")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), a_head)
+
+	// An accepted handoff moves the host branch, so the next attempt starts there.
+	_, _ = vsh(vfx.work, "echo more > m.txt && git add m.txt && git commit -q -m more")
+	handed := git_out(vfx.work, "git rev-parse HEAD")
+	hr := rpc("agent.lease.handoff", `{}`)
+	testing.expectf(t, !strings.contains(hr, `"ok":false`), "handoff: %s", hr)
+	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_a"), handed)
 }

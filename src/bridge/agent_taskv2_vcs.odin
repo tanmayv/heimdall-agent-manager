@@ -383,7 +383,7 @@ bridge_agent_lease_local_rpc :: proc(request_id, method: string, hub_path: []str
 			return bridge_local_response_error(request_id, code, message)
 		}
 	}
-	if method == "agent.lease.submit" && box_advance.head != "" {
+	if (method == "agent.lease.submit" || method == "agent.lease.handoff") && box_advance.head != "" {
 		// The hub accepted the box's submit: only now does the host task branch
 		// move to the ingested head (fast-forward, checked before the relay).
 		if ok, why := bridge_sandbox_after_submit(box_advance); !ok {

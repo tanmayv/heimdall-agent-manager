@@ -273,10 +273,3 @@ bridge_sandbox_advance_task_branch :: proc(repo, task_id, base, head: string) ->
 	if _, w := sandbox_jailed_git(repo, {"update-ref", branch, head, ""}); !w do return false, "cannot create the host task branch"
 	return true, ""
 }
-
-// bridge_sandbox_diff_files lists base..head changes computed in the HOST repo.
-bridge_sandbox_diff_files :: proc(repo, base, head: string) -> string {
-	out, ok := sandbox_jailed_git(repo, {"diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--no-renames", base, head})
-	_ = ok
-	return out
-}
