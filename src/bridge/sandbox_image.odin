@@ -19,7 +19,13 @@ Sandbox_Image_Refusal :: enum {
 
 // bridge_sandbox_image_ref_pinned: only digest references are launched, so the
 // bytes that run are exactly the ones the release pinned (tags can move).
+// A ref may never start with '-' (it would read as a podman option); the launcher
+// (M1.2) must still pass it after `--`, never as a bare argv option. The version
+// label is a compatibility check only: the trusted control is the digest recorded
+// in the release manifest (M1.2), which the launcher compares against.
 bridge_sandbox_image_ref_pinned :: proc(ref: string) -> bool {
+	if strings.has_prefix(ref, "-") || strings.count(ref, "@sha256:") != 1 do return false
+	if strings.contains_any(ref, " \t\r\n") do return false
 	at := strings.last_index(ref, "@sha256:")
 	if at <= 0 do return false
 	digest := ref[at + len("@sha256:"):]

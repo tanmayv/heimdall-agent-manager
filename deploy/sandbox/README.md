@@ -30,3 +30,9 @@ Anything else fails the launch closed.
 
 - **`ham-ctl sandbox forward`**, the in-box channel forwarder over inherited FDs, arrives with M1.3/M1.5.
 - **The non-secret `~/.claude.json` seed** is written by the launcher at run time (M1.2), not baked in.
+
+## Known limits (until the M2 Nix image)
+
+- **Base images aren't pinned by digest.** They're tag-pinned (`alpine:3.22`, `node:22-alpine`), and Claude Code is pinned by version, not by an integrity hash. This matches the Hub Dockerfile.
+- **What makes builds reproducible:** the published image is digest-pinned, and the bridge launches only that digest. The release-manifest wiring for that is in M1.2.
+- **Labels are a compatibility check, not a supply-chain control.** Anyone building an image can set `org.heimdall.version`. The trusted control is the digest recorded in the release manifest (M1.2).

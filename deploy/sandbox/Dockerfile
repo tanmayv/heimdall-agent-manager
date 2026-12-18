@@ -69,6 +69,8 @@ LABEL org.heimdall.version="${HAM_APP_VERSION}" \
       org.opencontainers.image.title="ham-sandbox" \
       org.opencontainers.image.source="https://github.com/tanmayv/heimdall-agent-manager"
 USER box
-ENV HOME=/home/box
+# No self-update in a read-only, no-network box; the version is pinned above.
+ENV HOME=/home/box \
+    DISABLE_AUTOUPDATER=1
 WORKDIR /agent/run
 ENTRYPOINT ["/sbin/tini", "--"]
