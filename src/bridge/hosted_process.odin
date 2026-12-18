@@ -35,6 +35,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import "base:runtime"
+import contracts "odin_test:contracts"
 
 HOSTED_GATE_TIMEOUT :: 20 * time.Second // then a start that still finds no daemon gets pty_host_unreachable
 HOSTED_HEALTH_BACKOFF_MIN :: 1 * time.Second
@@ -364,6 +365,7 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	sync.mutex_guard(lock)
 	daemon_id, reachable := env.daemon.identity(env.daemon.data) // the daemon may have been replaced meanwhile
 	if !reachable do return 0, false, "pty_host_unreachable"
+	previous, had_previous := hosted_ledger_get(env.data_dir, a.kind, spec.key) // temp; given back on a collision
 	record := Hosted_Record{a.kind, spec.key, spec.generation, spec.spec_digest, {}, daemon_id, .Spawning}
 	if !hosted_ledger_save(env.data_dir, record) do return 0, false, "storage_failed"
 	meta := hosted_meta_json(a.kind, spec.generation, spec.spec_digest)
@@ -374,12 +376,35 @@ hosted_spawn :: proc(env: ^Hosted_Env, a: ^Hosted_Adapter, spec: Hosted_Spawn) -
 	spawned: bool
 	pid, spawned = env.daemon.spawn(env.daemon.data, spec.request^)
 	if !spawned {
+		// The daemon refuses ("already exists") while a child under the key still runs: a duplicate
+		// start that raced this one through `ready`, or a survivor no pass has adopted yet. That started
+		// nothing and ends by itself, so it is spawn_collision, which the Hub waits out without spending
+		// a restart (REQ-HP-7). The roster says so, not the daemon's wording. The record this spawn
+		// overwrote is the live process's, so it is given back.
+		if hosted_key_live(env, spec.key) {
+			if had_previous {
+				_ = hosted_ledger_save(env.data_dir, previous)
+			} else {
+				hosted_ledger_delete(env.data_dir, a.kind, spec.key)
+			}
+			return 0, false, contracts.bridge_log_code_name(.spawn_collision)
+		}
 		hosted_ledger_delete(env.data_dir, a.kind, spec.key)
 		return 0, false, "spawn_failed"
 	}
 	record.state, record.identity = .Running, hosted_identity_of(pid)
 	_ = hosted_ledger_save(env.data_dir, record)
 	return pid, false, ""
+}
+
+// hosted_key_live reports whether the daemon's roster holds a running child under key. An unreadable
+// roster is not proof of one: the refusal stays a genuine spawn failure.
+@(private = "file")
+hosted_key_live :: proc(env: ^Hosted_Env, key: string) -> bool {
+	roster, listed := env.daemon.list(env.daemon.data)
+	if !listed do return false
+	for e in roster do if e.key == key do return e.alive
+	return false
 }
 
 // ── Reconcile ───────────────────────────────────────────────────────────────

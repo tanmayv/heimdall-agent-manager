@@ -9,6 +9,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
 
 @(private = "file")
 gone :: proc(_: Bridge_Agent_Process_Identity) -> Bridge_Agent_Process_State { return .Gone }
@@ -172,6 +173,51 @@ test_hosted_spawn_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, "pty_host_unreachable")
 	_, _, code = hosted_spawn(&env, &a, {key = "bad key", generation = 0, request = &req})
 	testing.expect_value(t, code, "invalid_payload")
+}
+
+// REQ-HP-7: a spawn the daemon refuses because a live entry holds the key started nothing, so it is
+// spawn_collision (waited out by the Hub), not spawn_failed (an attempt that spends a restart).
+@(test)
+test_hosted_spawn_collision :: proc(t: ^testing.T) {
+	dir := fmt.tprintf("%s/.cache/heimdall-tests/hosted-collision-%d", os.get_env("HOME", context.temp_allocator), os.get_pid())
+	vcs_test_rm(dir)
+	defer vcs_test_rm(dir)
+	d: Hosted_Fake_Daemon
+	hosted_fake_daemon_init(&d)
+	defer hosted_fake_daemon_destroy(&d)
+	env := Hosted_Env{dir, hosted_fake_daemon(&d)}
+	a := Hosted_Adapter{kind = "app"}
+	req := Pty_Host_Spawn_Request{instance = "sh_c"}
+
+	// A duplicate start lands while this one waits in `ready`: the live entry wins, nothing is
+	// recorded for this start, and the code names the collision.
+	d.refuse_next = .Collide
+	_, reused, code := hosted_spawn(&env, &a, {key = "sh_c", generation = 0, request = &req})
+	testing.expect_value(t, code, "spawn_collision")
+	testing.expect(t, !reused)
+	_, live := hosted_fake_daemon_pid(&d, "sh_c")
+	testing.expect(t, live, "the colliding process is left running")
+	_, recorded := hosted_ledger_get(dir, "app", "sh_c")
+	testing.expect(t, !recorded, "no record was there before: none is left")
+
+	// A record already there (the live process's own) is given back, not deleted.
+	testing.expect(t, hosted_fake_daemon_kill(&d, "sh_c"))
+	pid, _, first := hosted_spawn(&env, &a, {key = "sh_c", generation = 1, spec_digest = "d1", request = &req})
+	testing.expect(t, first == "" && pid > 0)
+	d.refuse_next = .Collide
+	_, _, code = hosted_spawn(&env, &a, {key = "sh_c", generation = 2, spec_digest = "d2", request = &req})
+	testing.expect_value(t, code, "spawn_collision")
+	r, ok := hosted_ledger_get(dir, "app", "sh_c")
+	testing.expect(t, ok && r.generation == 1 && r.spec_digest == "d1" && r.state == .Running && r.identity.pid == pid, fmt.tprint(r))
+
+	// A genuine failure leaves nothing under the key: spawn_failed, and its record is removed.
+	d.refuse_next = .Fail
+	_, _, code = hosted_spawn(&env, &a, {key = "sh_f", generation = 0, request = &req})
+	testing.expect_value(t, code, "spawn_failed")
+	_, recorded = hosted_ledger_get(dir, "app", "sh_f")
+	testing.expect(t, !recorded)
+	testing.expect_value(t, contracts.bridge_infra_refusal("spawn_collision"), true)
+	testing.expect_value(t, contracts.bridge_infra_refusal("spawn_failed"), false)
 }
 
 // A reconcile pass that read the roster before a spawn landed must not judge that spawn by it: a
