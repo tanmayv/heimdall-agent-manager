@@ -1,6 +1,8 @@
 package taskv2
 
 import "core:fmt"
+import "core:os"
+import "core:strings"
 import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
@@ -100,4 +102,77 @@ lease_of_task :: proc(fx: ^Fixture, task_id: string) -> (domain.Task_Lease, bool
 	leases, _ := iface.taskchain_list_leases_by_task(&fx.repo, domain.Task_ID(task_id))
 	for l in leases do if l.kind == domain.LEASE_KIND_WORK do return l, true
 	return {}, false
+}
+
+// Review finding (major): events written through append_event directly by an
+// agent actor (attempt start, heartbeat note, comment audit) carry the same
+// hub-decided origin as record_event's.
+@(test)
+test_direct_agent_events_origin_sandbox :: proc(t: ^testing.T) {
+	fx, log, ok := lease_fixture(t, "origin_direct")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	chain := seed_live_chain(t, fx, "chain_origin_direct")
+	_ = publish_task(t, fx, chain, "task_direct", brief = `{"goal":"g","assignee":"agt_c"}`, priority = .P1)
+	origin_mark_sandboxed(t, fx, "inst_coord")
+	auth := inst_auth("inst_coord")
+	res, nok, _ := lease_next(&fx.svc, auth, Lease_Next_Input{})
+	if !testing.expect(t, nok && res.status == "granted", "granted") do return
+	_, hok, herr := lease_heartbeat(&fx.svc, auth, Lease_Heartbeat_Input{lease_id = res.lease.lease_id, note = "box progress"})
+	testing.expectf(t, hok, "heartbeat: %s", herr.message)
+	task, _, _ := iface.taskchain_get_task(&fx.repo, "task_direct")
+	cerr := task_comment(&fx.svc, task, Actor{kind = ACTOR_AGENT, id = "inst_coord"}, "cmt_1")
+	testing.expectf(t, cerr.code == .None, "comment event: %s", cerr.message)
+	_ = task_comment(&fx.svc, task, hub_actor(), "cmt_2")
+	for kind in ([]string{EV_ATTEMPT_STARTED, EV_HEARTBEAT}) {
+		ev, found := origin_last_event(fx, "task_direct", kind)
+		testing.expectf(t, found, "%s event", kind)
+		testing.expectf(t, ev.content_origin == domain.CONTENT_ORIGIN_SANDBOX, "%s is sandbox (%q)", kind, ev.content_origin)
+	}
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, "task_direct", "u1")
+	agent_comment, hub_comment := "", "?"
+	for ev in evs do if ev.kind == EV_COMMENT {
+		if ev.actor_kind == ACTOR_AGENT do agent_comment = ev.content_origin
+		else do hub_comment = ev.content_origin
+	}
+	testing.expect_value(t, agent_comment, domain.CONTENT_ORIGIN_SANDBOX)
+	testing.expect_value(t, hub_comment, domain.CONTENT_ORIGIN_HOST)
+}
+
+// Guard for future code: every append_event call in this package either writes
+// as the hub or passes an origin, so a new agent event cannot silently be host.
+@(test)
+test_append_event_callers_pass_origin :: proc(t: ^testing.T) {
+	dir := "src/hub/service/taskv2"
+	handle, err := os.open(dir)
+	if !testing.expectf(t, err == nil, "open %s (run from the repo root)", dir) do return
+	defer os.close(handle)
+	entries, _ := os.read_dir(handle, -1, context.temp_allocator)
+	missing := 0
+	for e in entries {
+		if !strings.has_suffix(e.name, ".odin") || strings.has_suffix(e.name, "_test.odin") do continue
+		data, _ := os.read_entire_file(e.fullpath, context.temp_allocator)
+		src := string(data)
+		for {
+			i := strings.index(src, "append_event(")
+			if i < 0 do break
+			prev := src[max(0, i - 1):i]
+			src = src[i + len("append_event("):]
+			if prev == "_" || prev == "." || (len(prev) == 1 && prev[0] >= 'a' && prev[0] <= 'z') do continue
+			// Arguments up to the matching close paren.
+			depth, commas, j := 1, 0, 0
+			for ; j < len(src) && depth > 0; j += 1 {
+				switch src[j] {
+				case '(', '{', '[': depth += 1
+				case ')', '}', ']': depth -= 1
+				case ',': if depth == 1 do commas += 1
+				}
+			}
+			args := src[:j]
+			if commas >= 6 || strings.contains(args, "hub_actor()") do continue
+			missing += 1
+			testing.expectf(t, false, "%s: append_event(%.80s...) has a non-hub actor and no origin", e.name, args)
+		}
+	}
+	testing.expect_value(t, missing, 0)
 }

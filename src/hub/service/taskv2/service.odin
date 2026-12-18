@@ -1078,7 +1078,7 @@ chain_published :: proc(svc: ^Service, chain: domain.Task_Chain, actor: Actor) -
 	if rok {
 		for t in tasks {
 			if !event_exists(svc, t, EV_PUBLISHED) {
-				if _, aok, aerr := append_event(svc.repo, svc.clock, t, actor, EV_PUBLISHED, "{}"); !aok {
+				if _, aok, aerr := append_event(svc.repo, svc.clock, t, actor, EV_PUBLISHED, "{}", actor_content_origin(svc, actor)); !aok {
 					rok = false
 					rerr = aerr
 					break
@@ -1188,7 +1188,7 @@ task_comment :: proc(svc: ^Service, task: domain.Task, actor: Actor, comment_id:
 	if !ok do return err
 	payload := json_begin()
 	json_str(&payload, "comment_id", comment_id)
-	_, aok, aerr := append_event(svc.repo, svc.clock, task, actor, EV_COMMENT, json_end(&payload))
+	_, aok, aerr := append_event(svc.repo, svc.clock, task, actor, EV_COMMENT, json_end(&payload), actor_content_origin(svc, actor))
 	_, cerr := end_uow(svc, &u, aok)
 	if !aok do return aerr
 	return cerr

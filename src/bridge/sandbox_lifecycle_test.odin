@@ -72,6 +72,10 @@ test_sandbox_gate_emits_capability_refused_and_search :: proc(t: ^testing.T) {
 	_, _, _ = bridge_sandbox_channel_admit(&stale, "agent.task_chain.publish", `{}`)
 	testing.expect_value(t, len(seen), 3)
 
+	// Searches have their own per-box bound (they never use the refusal budget).
+	for i in 0..<100 do _, _, _ = bridge_sandbox_channel_admit(&conn, "agent.search", fmt.tprintf(`{{"query":"q%d"}}`, i))
+	searches := seen_count("search|inst_sbx_ev|ok|")
+	testing.expectf(t, searches > 1 && searches <= SANDBOX_DENY_EVENTS_PER_MIN, "search events capped per minute (%d)", searches)
 	// Refusals share the per-box rate gate: a flood is capped, not queued whole.
 	for _ in 0..<100 do _, _, _ = bridge_sandbox_channel_admit(&conn, "agent.browser.open", `{}`)
 	flood := seen_count("capability_refused|", "agent.browser.open")
@@ -79,12 +83,12 @@ test_sandbox_gate_emits_capability_refused_and_search :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-write_box_record :: proc(dir, instance, log_file: string, exit_code: int, oom, timed_out, stopped: bool) {
+write_box_record :: proc(dir, instance, log_file: string, exit_code: int, oom, timed_out, stopped: bool, started_ms: i64 = 1) {
 	_ = os.make_directory_all(dir)
 	path := fmt.tprintf("%s/%s.jsonl", dir, instance)
 	prev, _ := os.read_entire_file(path, context.temp_allocator)
-	line := fmt.tprintf(`{{"instance":"%s","container":"heimdall-%s","started_ms":1,"duration_ms":4200,"exit_code":%d,"client_exit_code":%d,"oom_killed":%v,"timed_out":%v,"stopped":%v,"reaped":%v,"log_file":"%s/%s"}}`+"\n",
-		instance, instance, exit_code, exit_code, oom, timed_out, stopped, stopped, dir, log_file)
+	line := fmt.tprintf(`{{"instance":"%s","container":"heimdall-%s","started_ms":%d,"duration_ms":4200,"exit_code":%d,"client_exit_code":%d,"oom_killed":%v,"timed_out":%v,"stopped":%v,"reaped":%v,"log_file":"%s/%s"}}`+"\n",
+		instance, instance, started_ms, exit_code, exit_code, oom, timed_out, stopped, stopped, dir, log_file)
 	_ = os.write_entire_file(path, strings.concatenate({string(prev), line}, context.temp_allocator))
 }
 
@@ -161,7 +165,7 @@ test_sandbox_lifecycle_call_sites :: proc(t: ^testing.T) {
 	saved_reaper := sandbox_container_reaper
 	defer sandbox_container_reaper = saved_reaper
 	sandbox_container_reaper = proc(id: string) {
-		write_box_record(bridge_sandbox_state_dir("sandbox-logs"), id, fmt.tprintf("%s-9.log", id), 0, false, false, true)
+		write_box_record(bridge_sandbox_state_dir("sandbox-logs"), id, fmt.tprintf("%s-9.log", id), 0, false, false, true, bridge_sandbox_now_ms())
 	}
 
 	bridge_sandbox_register_launch({instance_id = "inst_cs", chain_id = "chain_cs", project_id = "proj_cs", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
@@ -179,4 +183,61 @@ test_sandbox_lifecycle_call_sites :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen_count("stop|inst_host_only|"), 0)
 	local, _ := os.read_entire_file(sandbox_event_local_file(bridge_sandbox_state_dir("sandbox-logs"), time.now()), context.temp_allocator)
 	testing.expect(t, strings.contains(string(local), `"kind":"ready"`) && strings.contains(string(local), `"kind":"stop"`), "both in the bridge-local log")
+}
+
+
+// Review finding: the case the brief is about. The box dies on its own (OOM)
+// while its launch is still registered: the PTY exit reports stop(killed) and
+// limit_hit once, and the later agent stop does not report it again. A record
+// left by an EARLIER launch is never reported as this launch's.
+@(test)
+test_sandbox_lifecycle_box_dies_on_its_own :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved := observe_into_seen()
+	defer sandbox_event_observer = saved
+	root := fmt.tprintf("/tmp/sbx-life-own-%d", os.get_pid())
+	_ = os.remove_all(root)
+	defer os.remove_all(root)
+	saved_root := bridge_config.local_endpoint_run_dir
+	defer bridge_config.local_endpoint_run_dir = saved_root
+	bridge_config.local_endpoint_run_dir = root
+	saved_reaper := sandbox_container_reaper
+	defer sandbox_container_reaper = saved_reaper
+	sandbox_container_reaper = proc(id: string) {} // the box is already gone
+	logs := bridge_sandbox_state_dir("sandbox-logs")
+
+	// A previous launch's record is on disk; this launch's wrapper dies before
+	// podman ever ran (no new record): nothing is reported.
+	write_box_record(logs, "inst_own", "inst_own-old.log", 1, false, false, false, bridge_sandbox_now_ms() - 60_000)
+	bridge_sandbox_register_launch({instance_id = "inst_own", chain_id = "chain_o", project_id = "proj_o", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
+	bridge_sandbox_on_box_exit("inst_own")
+	testing.expectf(t, seen_count("stop|inst_own|") == 0, "an earlier launch's record is not this launch's: %v", seen[:])
+
+	// This launch's box is OOM-killed.
+	write_box_record(logs, "inst_own", "inst_own-new.log", 137, true, false, false, bridge_sandbox_now_ms() + 1)
+	bridge_sandbox_on_box_exit("inst_own")
+	testing.expectf(t, seen_count("stop|inst_own|killed|") == 1 && seen_count("limit_hit|inst_own|killed|", `"limit":"memory"`) == 1, "PTY exit reports the OOM: %v", seen[:])
+	bridge_sandbox_on_stop("inst_own")
+	testing.expect_value(t, seen_count("stop|inst_own|"), 1)
+	testing.expect_value(t, seen_count("limit_hit|inst_own|"), 1)
+
+	// Bridge restart: the registry is empty; the orphan reap reports the box
+	// its record names, bound to the launch marker's time.
+	_ = os.make_directory_all(fmt.tprintf("%s/sandbox-launches", root))
+	_ = os.write_entire_file(fmt.tprintf("%s/sandbox-launches/inst_orphan", root), "")
+	sandbox_container_reaper = proc(id: string) {
+		write_box_record(bridge_sandbox_state_dir("sandbox-logs"), id, fmt.tprintf("%s-r.log", id), 143, false, false, true, bridge_sandbox_now_ms() + 1)
+	}
+	saved_lister := sandbox_orphan_lister
+	defer sandbox_orphan_lister = saved_lister
+	sandbox_orphan_lister = proc(bridge_id: string) -> []string {
+		out := make([]string, 1, context.temp_allocator)
+		out[0] = "inst_orphan"
+		return out
+	}
+	bridge_sandbox_reap_orphans("brg_test")
+	testing.expectf(t, seen_count("stop|inst_orphan|ok|", `"reaped":true`) == 1, "an orphan reaped at bridge start is reported: %v", seen[:])
 }

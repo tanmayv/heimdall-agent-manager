@@ -30,13 +30,14 @@ sandbox_require_own_chain :: proc(s: ^Agent_Service, inst: domain.Agent_Instance
 }
 
 // sandbox_require_own_chain_task resolves the task's chain only for sandboxed
-// callers (host callers pay just the launch-mode read). An unknown task is left
-// to the caller's own lookup to report.
+// callers (host callers pay just the launch-mode read). Handlers call it BEFORE
+// their own read, and an unknown task is refused exactly like a foreign one, so
+// a box cannot probe which task ids exist in other chains.
 sandbox_require_own_chain_task :: proc(s: ^Agent_Service, tasks: ^iface.Taskchain_Repository, inst: domain.Agent_Instance, task_id: domain.Task_ID) -> domain.Domain_Error {
 	if !instance_is_sandboxed(s, inst) do return {}
 	if tasks == nil do return sandbox_chain_refusal()
 	task, found, _ := iface.taskchain_get_task(tasks, task_id)
-	if !found do return {}
+	if !found do return sandbox_chain_refusal()
 	return own_chain_check(inst, string(task.chain_id))
 }
 

@@ -248,7 +248,13 @@ bridge_sandbox_tunnel_serve :: proc(t: ^Sandbox_Tunnel_Serve) {
 // Refusals (any decision but allow/ok) pass a per-box rate gate; the dropped
 // ones are reported as one summary event once the minute rolls over.
 bridge_sandbox_channel_event :: proc(ch: ^Sandbox_Channel, kind, decision, detail: string) {
-	if decision != "allow" && decision != "ok" {
+	if kind == "search" {
+		emit, suppressed := bridge_sandbox_search_event_gate(ch.boundary, bridge_sandbox_now_ms())
+		if suppressed > 0 {
+			bridge_sandbox_event_emit("search", ch.instance_id, ch.chain_id, ch.project_id, "ok", fmt.tprintf("%d further searches in the previous minute were not reported individually", suppressed))
+		}
+		if !emit do return
+	} else if decision != "allow" && decision != "ok" {
 		emit, suppressed := bridge_sandbox_deny_event_gate(ch.boundary, bridge_sandbox_now_ms())
 		if suppressed > 0 {
 			// The gate is shared by all refusal kinds; the summary takes the kind

@@ -99,6 +99,11 @@ test_sandboxed_instance_refused_outside_own_chain :: proc(t: ^testing.T) {
 		{"fetch facet ref", "task/fetch", sbx_task_params(SBX_OWN_TASK, `,"ref":"facet:` + SBX_OTHER_TASK + `:1:output"`), agent_action_task_fetch_handler},
 		{"fetch dir ref", "task/fetch", sbx_task_params(SBX_OWN_TASK, `,"ref":"dir:dir_sbx_other:abc:README.md"`), agent_action_task_fetch_handler},
 		{"fetch unknown dir ref", "task/fetch", sbx_task_params(SBX_OWN_TASK, `,"ref":"dir:dir_nope:abc:README.md"`), agent_action_task_fetch_handler},
+		// An unknown task id answers exactly like a foreign one: no existence oracle.
+		{"show unknown task", "task/show", sbx_task_params("task_sbx_does_not_exist"), agent_action_task_show_handler},
+		{"readiness unknown task", "task/readiness", sbx_task_params("task_sbx_does_not_exist"), agent_action_task_readiness_handler},
+		{"fetch unknown task", "task/fetch", sbx_task_params("task_sbx_does_not_exist", `,"ref":"#1"`), agent_action_task_fetch_handler},
+		{"comments unknown task", "task/comments", sbx_task_params("task_sbx_does_not_exist"), agent_action_task_comments_handler},
 	}
 	for c in cases {
 		r := sbx_call(s, c.handler, c.action, c.params)

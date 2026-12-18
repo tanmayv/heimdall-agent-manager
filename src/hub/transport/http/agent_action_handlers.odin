@@ -287,6 +287,7 @@ agent_action_task_fetch_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if !ok do return resp
 	if h.task_engine == nil do return respond_error(domain.domain_error(.Internal_Error, "task engine is not configured"), req.request_id)
 	params := json_object_raw(req.body, "params")
+	if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, domain.Task_ID(json_string(params, "task_id"))); cerr.code != .None do return respond_error(cerr, req.request_id)
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, domain.Task_ID(json_string(params, "task_id")))
 	if !tok do return respond_error(terr, req.request_id)
 	ref := json_string(params, "ref")
@@ -311,6 +312,7 @@ agent_action_task_readiness_handler :: proc(ctx: rawptr, req: Request) -> Respon
 	params := json_object_raw(req.body, "params")
 	task_id := domain.Task_ID(json_string(params, "task_id"))
 	if strings.trim_space(string(task_id)) == "" do return respond_error(domain.domain_error(.Validation_Failed, "task_id is required"), req.request_id)
+	if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, task_id); cerr.code != .None do return respond_error(cerr, req.request_id)
 	task, tok, terr := taskchain_service.get_task_for_read(h.taskchains, auth, task_id)
 	if !tok do return respond_error(terr, req.request_id)
 	if cerr := agent_service.sandbox_require_own_chain(h.agents, inst, string(task.chain_id)); cerr.code != .None do return respond_error(cerr, req.request_id)
@@ -1105,6 +1107,9 @@ agent_action_task_show_handler :: proc(ctx: rawptr, req: Request) -> Response {
 	if strings.trim_space(string(task_id)) == "" do return respond_error(domain.domain_error(.Validation_Failed, "task_id is required"), req.request_id)
 	// READ (REQ-SEC-3): owner-scoped; an agent may open any same-owner task,
 	// including one in a chain it is not a member of.
+	// Sandboxed callers are judged before the read, so an unknown and a foreign
+	// task answer alike (no existence oracle across chains).
+	if cerr := agent_service.sandbox_require_own_chain_task(h.agents, action_taskchain_repo(h), inst, task_id); cerr.code != .None do return respond_error(cerr, req.request_id)
 	task, got, err := taskchain_service.get_task_for_read(h.taskchains, auth, task_id)
 	if !got do return respond_error(err, req.request_id)
 	if cerr := agent_service.sandbox_require_own_chain(h.agents, inst, string(task.chain_id)); cerr.code != .None do return respond_error(cerr, req.request_id)

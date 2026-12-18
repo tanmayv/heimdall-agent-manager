@@ -54,12 +54,15 @@ sandbox_box_record_last :: proc(log_dir, instance_id: string) -> (rec: Sandbox_B
 }
 
 // bridge_sandbox_report_box_end emits stop (and limit_hit when a limit killed
-// the box) for the instance's latest box record, once per box: both the agent
-// stop path and the PTY exit path call it.
-bridge_sandbox_report_box_end :: proc(instance_id, chain_id, project_id: string, log_dir := "") -> bool {
+// the box) for the instance's latest box record, once per box: the agent stop,
+// PTY exit and orphan-reap paths all call it. since_ms binds the record to the
+// current launch: a record whose box started before it is an earlier launch's
+// (say the new wrapper died before podman ran) and is never re-reported.
+bridge_sandbox_report_box_end :: proc(instance_id, chain_id, project_id: string, log_dir := "", since_ms: i64 = 0) -> bool {
 	dir := log_dir if log_dir != "" else bridge_sandbox_state_dir("sandbox-logs")
 	rec, ok := sandbox_box_record_last(dir, instance_id)
 	if !ok do return false
+	if rec.started_ms < since_ms do return false
 	heap := runtime.heap_allocator()
 	sync.mutex_lock(&sandbox_reported_mutex)
 	if sandbox_reported == nil do sandbox_reported = make(map[string]string, heap)
@@ -109,7 +112,7 @@ bridge_sandbox_report_box_end :: proc(instance_id, chain_id, project_id: string,
 bridge_sandbox_on_box_exit :: proc(instance_id: string) {
 	if !bridge_sandbox_launch_active(instance_id) do return
 	chain_id, project_id := bridge_sandbox_launch_scope(instance_id)
-	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id)
+	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id, since_ms = bridge_sandbox_launch_since_ms(instance_id))
 }
 
 // sandbox_ready_detail: typed detail for the ready event.
