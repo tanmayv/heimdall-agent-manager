@@ -20,6 +20,8 @@ Project :: struct {
 	state:         Project_State,
 	created_at:    string,
 	updated_at:    string,
+	// execution_mode: "host" (default) or "sandbox". User-set only.
+	execution_mode: string,
 }
 
 // CONVERSATION_PROJECT_SLUG names the built-in project every user gets for

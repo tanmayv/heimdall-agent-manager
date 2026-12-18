@@ -154,6 +154,7 @@ Task_Chain_Wire :: struct {
 	pinned_at:                     string     `json:"pinned_at"`,
 	max_parallel:                  int        `json:"max_parallel"`,
 	review_reserve:                int        `json:"review_reserve"`,
+	execution_mode:                string     `json:"execution_mode"`,
 	knowledge_check: Maybe(contracts.Knowledge_Check) `json:"knowledge_check,omitempty"`,
 }
 
@@ -395,6 +396,7 @@ Task_Chain_Detail_Response_Wire :: struct {
 	pinned_at:                     string                      `json:"pinned_at"`,
 	max_parallel:                  int                         `json:"max_parallel"`,
 	review_reserve:                int                         `json:"review_reserve"`,
+	execution_mode:                string                      `json:"execution_mode"`,
 	members:                       []Task_Chain_Member_Wire    `json:"members"`,
 	tasks:                         Maybe([]Task_Detail_Wire)   `json:"tasks,omitempty"`,
 	directories:                   []Task_Chain_Directory_Wire `json:"directories"`,
@@ -422,6 +424,7 @@ make_chain_wire :: proc(c: domain.Task_Chain) -> Task_Chain_Wire {
 		pinned_at                     = c.pinned_at,
 		max_parallel                  = c.max_parallel,
 		review_reserve                = c.review_reserve,
+		execution_mode                = c.execution_mode,
 	}
 }
 
@@ -829,6 +832,7 @@ make_chain_detail_response_wire :: proc(
 		pinned_at                     = chain.pinned_at,
 		max_parallel                  = chain.max_parallel,
 		review_reserve                = chain.review_reserve,
+		execution_mode                = chain.execution_mode,
 		members                       = members_wire,
 		tasks                         = tasks_wire,
 		directories                   = dirs_wire,
@@ -1612,6 +1616,8 @@ patch_task_chain_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		has_max_parallel = has_max_parallel,
 		review_reserve = review_reserve,
 		has_review_reserve = has_review_reserve,
+		execution_mode = json_string(req.body, "execution_mode"),
+		has_execution_mode = json_key_present(req.body, "execution_mode"),
 	})
 	if !updated do return respond_error(err, req.request_id)
 	publish_chain_changed(h, string(chain.owner_user_id), string(chain.chain_id), "updated")

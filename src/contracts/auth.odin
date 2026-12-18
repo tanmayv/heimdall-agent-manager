@@ -38,6 +38,13 @@ Auth_Context :: struct {
 
 // is_user_auth reports whether the principal is a human user (as opposed to a
 // bridge, enrollment or agent-instance credential).
+// is_direct_user_auth is a human user's own session: user auth that is not an
+// AI connector acting through an MCP grant. Settings that bound what agents may do
+// (for example the sandbox execution mode) require it.
+is_direct_user_auth :: proc(ctx: Auth_Context) -> bool {
+	return is_user_auth(ctx) && ctx.mcp_grant_id == ""
+}
+
 is_user_auth :: proc(ctx: Auth_Context) -> bool {
 	#partial switch ctx.kind {
 	case .Session, .OIDC, .Internal_User:
