@@ -27,7 +27,7 @@ import MultiQuestionForm, { newQuestionFormMemory, type QuestionFormMemory } fro
 import { messageOptionsEligible, visibleMessageOptions } from '../chat/types';
 import { DecryptedMarkdown, useDecryptedText } from '../vault';
 import { BLOCKER_RESOLVE_CONFIRM_MS, BoundaryAccessSummary } from './AgentBlockerCard';
-import { BOUNDARY_ACCESS_CHOICES, type BlockerScope } from '../extension/blockersModel';
+import { boundaryAccessChoices, boundaryAccessInput, type BlockerScope } from '../extension/blockersModel';
 import { AttentionComposer, type AttentionComposerDraft, type ComposerSubmit } from './AttentionComposer';
 import { hideKey, isAssigned, requestHideKey } from './attentionModel';
 import { CardBody, followCardLink } from './CardBody';
@@ -352,7 +352,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   // attempt, question or message under the same card; it must not be answered.
   const [seen, setSeen] = useState(shown);
   const permission = item.kind === 'agent_blocker' && item.reason === 'permission' ? item : null;
-  // A sandbox's boundary_access request (§5.12): four answers, each with a scope.
+  // A sandbox's boundary_access request (§5.12): answers with a scope (no project scope for the browser).
   const boundary = item.kind === 'agent_blocker' && (item.reason === 'boundary_access' || item.details?.blocker_kind === 'boundary_access') ? item : null;
   const blockerQuery = useGetAgentBlockersQuery(permission?.action_refs.agent_instance_id || '', { skip: !permission || !expanded || !active });
   const blocker = blockerQuery.currentData?.blockers.find((row) => row.blocker_id === permission?.action_refs.blocker_id);
@@ -635,7 +635,7 @@ export function useCardController({ members, hiddenCards, active, onNavigate, on
   } else if (boundary) {
     const keys: Record<string, string> = { allow_once: 'a', allow_chain: 'c', allow_project: 'p', deny: 'x' };
     actions = [
-      ...BOUNDARY_ACCESS_CHOICES.map((choice): CardAction => ({ id: choice.id, key: keys[choice.id], label: choice.label,
+      ...boundaryAccessChoices(boundaryAccessInput(boundary.details?.input).resource).map((choice): CardAction => ({ id: choice.id, key: keys[choice.id], label: choice.label,
         icon: choice.decision === 'allow' ? 'check' : 'close', tone: choice.decision === 'allow' ? 'success' : 'danger', primary: true,
         run: () => decide(choice.decision, choice.scope, choice.label) })),
       open(),

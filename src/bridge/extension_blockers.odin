@@ -439,7 +439,14 @@ bridge_blockers_lease_free_ids :: proc(allocator := context.temp_allocator) -> [
 	return out[:]
 }
 
-@(private = "file")
+// bridge_blockers_has_kind: the instance has a pending blocker of kind.
+bridge_blockers_has_kind :: proc(instance_id, kind: string) -> bool {
+	sync.mutex_lock(&bridge_permission_mutex)
+	defer sync.mutex_unlock(&bridge_permission_mutex)
+	for p in bridge_permission_pending do if p.agent_instance_id == instance_id && p.kind == kind && !p.decided do return true
+	return false
+}
+
 bridge_blockers_unmark_lease_free :: proc(instance_id: string) {
 	sync.mutex_lock(&bridge_blockers_lease_free_mutex)
 	defer sync.mutex_unlock(&bridge_blockers_lease_free_mutex)
@@ -454,7 +461,12 @@ bridge_blockers_drain_outgoing :: proc(conn: ^ws.Connection) {
     watched := make(map[string]bool, context.temp_allocator)
     for demand in bridge_tool_live_demands() do watched[demand.id] = true
     for id in bridge_blockers_lease_free_ids() {
-        if id in watched do continue
+        if id in watched {
+            // A viewer carries this instance's snapshots; once its question is
+            // gone the mark must not outlive it (ordinary prompts stay leased).
+            if !bridge_blockers_has_kind(id, "boundary_access") do bridge_blockers_unmark_lease_free(id)
+            continue
+        }
         frames := bridge_blockers_take_snapshots(id)
         for f in frames {
             value, err := json.parse_string(f.json, .JSON, true, context.temp_allocator)
@@ -465,7 +477,7 @@ bridge_blockers_drain_outgoing :: proc(conn: ^ws.Connection) {
             sent := bridge_hub_send(conn, string(data))
             if !sent do conn.connected = false
             bridge_blockers_ack(f, sent)
-            if sent && f.count == 0 do bridge_blockers_unmark_lease_free(id)
+            if sent && !bridge_blockers_has_kind(id, "boundary_access") do bridge_blockers_unmark_lease_free(id)
         }
         bridge_blocker_frames_destroy(&frames)
     }

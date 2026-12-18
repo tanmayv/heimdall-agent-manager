@@ -4,6 +4,9 @@
 --    The hub never sees the plaintext target: target_key is the bridge's keyed
 --    tag (64 lowercase hex) and target_sealed is vault text (or empty).
 --    chain_id is '' for a project-scoped decision; revoked_at '' = live.
+--    grant_mac is the bridge's MAC over the grant (64 lowercase hex): the bridge
+--    mints and verifies remembered grants, so an allow row always carries one
+--    and a deny may carry ''.
 --    A newer decision for the same (owner, project, chain, resource, target_key)
 --    revokes the older one in the same statement (BEFORE INSERT trigger), and the
 --    partial unique index keeps at most one live decision per key.
@@ -24,8 +27,10 @@ CREATE TABLE IF NOT EXISTS sandbox_access_decisions (
   target_key TEXT NOT NULL CHECK(length(target_key) = 64 AND target_key NOT GLOB '*[^0-9a-f]*'),
   target_sealed TEXT NOT NULL DEFAULT '' CHECK(target_sealed = '' OR substr(target_sealed, 1, 9) = 'vault:v2:'),
   decision TEXT NOT NULL CHECK(decision IN ('allow','deny')),
+  grant_mac TEXT NOT NULL DEFAULT '' CHECK(grant_mac = '' OR (length(grant_mac) = 64 AND grant_mac NOT GLOB '*[^0-9a-f]*')),
   created_at TEXT NOT NULL,
-  revoked_at TEXT NOT NULL DEFAULT ''
+  revoked_at TEXT NOT NULL DEFAULT '',
+  CHECK(decision <> 'allow' OR grant_mac <> '')
 );
 CREATE INDEX IF NOT EXISTS sandbox_access_decisions_project ON sandbox_access_decisions(owner_user_id, project_id, created_at DESC);
 CREATE TRIGGER IF NOT EXISTS sandbox_access_decisions_supersede BEFORE INSERT ON sandbox_access_decisions BEGIN

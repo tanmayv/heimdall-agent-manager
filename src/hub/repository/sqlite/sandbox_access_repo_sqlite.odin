@@ -23,7 +23,7 @@ new_sandbox_access_repository :: proc(impl: ^Sandbox_Access_Repo_SQLite, conn: ^
 }
 
 @(private = "file")
-SANDBOX_ACCESS_COLUMNS :: "decision_id, owner_user_id, project_id, chain_id, resource, target_key, target_sealed, decision, created_at, revoked_at"
+SANDBOX_ACCESS_COLUMNS :: "decision_id, owner_user_id, project_id, chain_id, resource, target_key, target_sealed, decision, grant_mac, created_at, revoked_at"
 
 @(private = "file")
 sandbox_access_row :: proc(stmt: sqlite3_stmt) -> domain.Sandbox_Access_Decision {
@@ -31,7 +31,7 @@ sandbox_access_row :: proc(stmt: sqlite3_stmt) -> domain.Sandbox_Access_Decision
 		decision_id = column_text(stmt, 0), owner_user_id = domain.User_ID(column_text(stmt, 1)),
 		project_id = column_text(stmt, 2), chain_id = column_text(stmt, 3), resource = column_text(stmt, 4),
 		target_key = column_text(stmt, 5), target_sealed = column_text(stmt, 6), decision = column_text(stmt, 7),
-		created_at = column_text(stmt, 8), revoked_at = column_text(stmt, 9),
+		grant_mac = column_text(stmt, 8), created_at = column_text(stmt, 9), revoked_at = column_text(stmt, 10),
 	}
 }
 
@@ -46,13 +46,14 @@ sandbox_access_insert_sqlite :: proc(ctx: rawptr, d: domain.Sandbox_Access_Decis
 	defer tx_repository_leave(guard)
 	impl, ok := sandbox_access_open(ctx)
 	if !ok do return domain.domain_error(.Internal_Error, "sqlite repository is not open")
-	query :: "INSERT INTO sandbox_access_decisions (" + SANDBOX_ACCESS_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,'');"
+	query :: "INSERT INTO sandbox_access_decisions (" + SANDBOX_ACCESS_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,'');"
 	stmt: sqlite3_stmt = nil
 	if sqlite3_prepare_v2(impl.conn.db, cstring(raw_data(string(query))), -1, &stmt, nil) != SQLITE_OK do return domain.domain_error(.Internal_Error, "failed to prepare sandbox access insert")
 	defer sqlite3_finalize(stmt)
 	bind_text(stmt, 1, d.decision_id); bind_text(stmt, 2, string(d.owner_user_id)); bind_text(stmt, 3, d.project_id)
 	bind_text(stmt, 4, d.chain_id); bind_text(stmt, 5, d.resource); bind_text(stmt, 6, d.target_key)
-	bind_text(stmt, 7, d.target_sealed); bind_text(stmt, 8, d.decision); bind_text(stmt, 9, d.created_at)
+	bind_text(stmt, 7, d.target_sealed); bind_text(stmt, 8, d.decision); bind_text(stmt, 9, d.grant_mac)
+	bind_text(stmt, 10, d.created_at)
 	if sqlite3_step(stmt) != SQLITE_DONE do return domain.domain_error(.Validation_Failed, "sandbox access decision was refused")
 	return {}
 }

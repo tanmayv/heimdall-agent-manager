@@ -6,6 +6,8 @@ import iface "odin_test:hub/repository/iface"
 
 @(private = "file")
 SAD_KEY :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+@(private = "file")
+SAD_MAC :: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
 // Migration 391 rebuilds sandbox_events to admit boundary_access / asked / revoked
 // and keeps every pre-existing row (ids included).
@@ -57,10 +59,10 @@ test_sandbox_access_repo_supersede_checks_and_revoke :: proc(t: ^testing.T) {
 	defer close(&conn)
 	impl := Sandbox_Access_Repo_SQLite{}
 	repo := new_sandbox_access_repository(&impl, &conn)
-	base := domain.Sandbox_Access_Decision{owner_user_id = "u_me", project_id = "prj", chain_id = "chn", resource = "host", target_key = SAD_KEY, target_sealed = "vault:v2:t", decision = "allow", created_at = "2026-12-19T10:00:00Z"}
+	base := domain.Sandbox_Access_Decision{owner_user_id = "u_me", project_id = "prj", chain_id = "chn", resource = "host", target_key = SAD_KEY, target_sealed = "vault:v2:t", decision = "allow", grant_mac = SAD_MAC, created_at = "2026-12-19T10:00:00Z"}
 	d1 := base; d1.decision_id = "sad_1"
 	testing.expect_value(t, iface.sandbox_access_insert(&repo, d1).code, domain.Error_Code.None)
-	d2 := base; d2.decision_id = "sad_2"; d2.decision = "deny"; d2.created_at = "2026-12-19T10:00:05Z"
+	d2 := base; d2.decision_id = "sad_2"; d2.decision = "deny"; d2.grant_mac = ""; d2.created_at = "2026-12-19T10:00:05Z"
 	testing.expect_value(t, iface.sandbox_access_insert(&repo, d2).code, domain.Error_Code.None)
 	d3 := base; d3.decision_id = "sad_3"; d3.chain_id = ""
 	testing.expect_value(t, iface.sandbox_access_insert(&repo, d3).code, domain.Error_Code.None)
@@ -78,7 +80,22 @@ test_sandbox_access_repo_supersede_checks_and_revoke :: proc(t: ^testing.T) {
 	live, _ := iface.sandbox_access_list_by_project(&repo, "u_me", "prj", false, 50)
 	testing.expect_value(t, len(live), 2)
 
-	bad := base; bad.decision_id = "sad_bad"; bad.target_sealed = "api.example.com"
+	// The row keeps the bridge's grant_mac; a deny may carry none.
+	for d in all {
+		if d.decision_id == "sad_1" do testing.expect_value(t, d.grant_mac, SAD_MAC)
+		if d.decision_id == "sad_2" do testing.expect_value(t, d.grant_mac, "")
+	}
+
+	bad := base; bad.decision_id = "sad_bad"; bad.grant_mac = ""
+	testing.expect(t, iface.sandbox_access_insert(&repo, bad).code != .None, "allow without grant_mac refused")
+	bad.grant_mac = "ABCDEF"
+	testing.expect(t, iface.sandbox_access_insert(&repo, bad).code != .None, "malformed grant_mac refused")
+	bad.grant_mac = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+	testing.expect(t, iface.sandbox_access_insert(&repo, bad).code != .None, "uppercase grant_mac refused")
+	// A refused insert leaves the live decision in place (the supersede trigger rolls back with it).
+	still, still_found, _ := iface.sandbox_access_lookup(&repo, "u_me", "prj", "chn", "host", SAD_KEY)
+	testing.expect(t, still_found && still.decision_id == "sad_2", still.decision_id)
+	bad.grant_mac = SAD_MAC; bad.target_sealed = "api.example.com"
 	testing.expect(t, iface.sandbox_access_insert(&repo, bad).code != .None, "plaintext target refused")
 	bad.target_sealed = ""; bad.target_key = "ABC"
 	testing.expect(t, iface.sandbox_access_insert(&repo, bad).code != .None, "bad key refused")

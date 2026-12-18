@@ -15,7 +15,7 @@ import { useResolveAgentBlockerMutation } from '../../api/endpoints/extension';
 import { hiddenCards as appHiddenCards, type HiddenCards } from '../../services/attention/hiddenCards';
 import { buildRouteHash, navigateTo } from '../../utils/appLocation';
 import { summarizePermissionInput } from '../extension/permissionCardModel';
-import { BOUNDARY_ACCESS_CHOICES, boundaryAccessInput, type BlockerDecision, type BlockerScope } from '../extension/blockersModel';
+import { BOUNDARY_ACCESS_CHOICES, BOUNDARY_BROWSER_RISK, boundaryAccessChoices, boundaryAccessInput, type BlockerDecision, type BlockerScope } from '../extension/blockersModel';
 import { useDecryptedText } from '../vault/VaultText';
 import { hideKey, isTerminalPromptItem } from './attentionModel';
 import { AcpAuthInstructions } from '../chat/AcpAuthInstructions';
@@ -59,10 +59,11 @@ export function BoundaryAccessTarget({ sealed, debugId = 'attention-boundary-tar
 
 /** What a sandboxed agent asks to reach: the resource kind and the decrypted target. */
 export function BoundaryAccessSummary({ item, debug = 'attention-boundary' }: { item: AttentionBlockerItem; debug?: string }) {
-  const { resourceLabel, targetSealed } = boundaryAccessInput(item.details.input);
+  const { resource, resourceLabel, targetSealed } = boundaryAccessInput(item.details.input);
   return (
     <div data-debug-id={`${debug}-summary`} className="flex flex-col gap-1 text-[13px]">
       <p className="text-primary"><span className="font-medium">{resourceLabel}</span>{': '}<BoundaryAccessTarget sealed={targetSealed} debugId={`${debug}-target`} /></p>
+      {resource === 'browser' ? <p data-debug-id={`${debug}-risk`} className="text-[12px] text-warning">{BOUNDARY_BROWSER_RISK}</p> : null}
       <p className="text-[12px] text-muted">A sandboxed agent asks to reach this outside its box. No answer within two minutes denies it.</p>
     </div>
   );
@@ -128,7 +129,7 @@ export function AgentBlockerActions({ item, compact = false, hiddenCards, onDone
     return (
       <div className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-center gap-2">
-          {BOUNDARY_ACCESS_CHOICES.map((choice) => (
+          {boundaryAccessChoices(boundaryAccessInput(item.details.input).resource).map((choice) => (
             <Button key={choice.id} variant={choice.id === 'allow_once' ? 'primary' : 'secondary'} data-debug-id={`attention-blocker-${choice.id}-${id}`}
               data-scope={choice.scope} disabled={!!busy} onClick={() => void answer(choice)}>
               {busy === choice.id ? (choice.decision === 'allow' ? 'Allowing…' : 'Denying…') : choice.label}

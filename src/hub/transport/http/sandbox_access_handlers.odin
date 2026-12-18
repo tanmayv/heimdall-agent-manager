@@ -5,10 +5,30 @@ import agent_service "odin_test:hub/service/agent"
 import jsonx "odin_test:lib/jsonx"
 
 // Remembered boundary_access decisions (docs/specs/sandboxed-agents.md §5.12).
+//   POST /api/v1/bridge/sandbox-access/remember {agent_instance_id, resource, target_key,   (bridge bearer)
+//        target_sealed, scope: chain|project, decision: allow|deny, grant_mac}
+//        -> {decision_id, scope, chain_id, project_id}
 //   POST /api/v1/bridge/sandbox-access/lookup {agent_instance_id, resource, target_key}  (bridge bearer)
-//        -> {decision: "allow"|"deny"|"", scope: "chain"|"project"|"", decision_id}
+//        -> {decision: "allow"|"deny"|"", scope: "chain"|"project"|"", decision_id,
+//            chain_id, project_id, grant_mac}
 //   GET  /api/v1/sandbox-access/decisions?project_id=&include_revoked=1                  (user)
 //   POST /api/v1/sandbox-access/decisions/{id}/revoke                                    (user)
+
+// POST /api/v1/bridge/sandbox-access/remember: the bridge stores a grant it
+// minted from the user's device-sealed answer. The instance must run on the
+// calling bridge of the same owner (else 404).
+bridge_sandbox_access_remember_handler :: proc(ctx: rawptr, req: Request) -> Response {
+	h := (^Bridge_Handlers)(ctx)
+	if rejected, resp := reject_query_or_body_token(req); rejected do return resp
+	bridge_auth, bridge_ok, refusal := require_bridge_bearer(h, req)
+	if !bridge_ok do return refusal
+	field :: proc(req: Request, name: string) -> string { return jsonx.extract_string(req.body, name, top_level_only = true) }
+	body, ok, err := agent_service.sandbox_access_remember_for_bridge(h.agents, domain.User_ID(bridge_auth.user_id), bridge_auth.bridge_id,
+		field(req, "agent_instance_id"), field(req, "resource"), field(req, "target_key"), field(req, "target_sealed"),
+		field(req, "scope"), field(req, "decision"), field(req, "grant_mac"))
+	if !ok do return respond_error(err, req.request_id)
+	return respond_success(body, req.request_id, auth_ctx_server_time(req))
+}
 
 // POST /api/v1/bridge/sandbox-access/lookup
 bridge_sandbox_access_lookup_handler :: proc(ctx: rawptr, req: Request) -> Response {

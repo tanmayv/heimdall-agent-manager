@@ -33,8 +33,19 @@ sandbox_access_ask_timeout_ms := 120_000
 
 // The keyed tag and sealed copy of a target; ok=false when the vault is locked.
 sandbox_access_tagger: proc(resource, target, project_id: string) -> (key, sealed: string, ok: bool) = sandbox_access_tag_default
-// The hub's remembered decision ("allow" | "deny" | ""); ok=false on failure.
-sandbox_access_lookup: proc(instance_id, resource, target_key: string) -> (decision: string, ok: bool) = sandbox_access_lookup_hub
+// The hub's remembered decision for (instance, resource, key); ok=false on failure.
+sandbox_access_lookup: proc(instance_id, resource, target_key: string) -> (rec: Sandbox_Access_Remembered, ok: bool) = sandbox_access_lookup_hub
+// The grant MAC (vault-keyed); ok=false when the vault is locked.
+sandbox_access_minter: proc(project_id, chain_id, resource, target_key, decision, scope: string) -> (mac: string, ok: bool) = sandbox_access_mint_default
+// Asks the hub to remember a decision the bridge verified; false on failure.
+sandbox_access_rememberer: proc(instance_id, resource, target_key, target_sealed, scope, decision, grant_mac: string) -> bool = sandbox_access_remember_hub
+
+// A remembered decision as the hub returns it. The hub cannot mint an allow:
+// grant_mac is keyed from the account vault on the bridge that verified the
+// user's sealed decision, and every bridge recomputes it before trusting it.
+Sandbox_Access_Remembered :: struct {
+	decision, scope, decision_id, chain_id, project_id, grant_mac: string,
+}
 
 sandbox_access_tag_default :: proc(resource, target, project_id: string) -> (key, sealed: string, ok: bool) {
 	status, kr := bridge_vault_status_and_key()
@@ -47,25 +58,69 @@ sandbox_access_tag_default :: proc(resource, target, project_id: string) -> (key
 	return key, sealed, ok
 }
 
-sandbox_access_lookup_hub :: proc(instance_id, resource, target_key: string) -> (decision: string, ok: bool) {
+sandbox_access_mint_default :: proc(project_id, chain_id, resource, target_key, decision, scope: string) -> (mac: string, ok: bool) {
+	status, kr := bridge_vault_status_and_key()
+	defer vault.keyring_wipe(&kr)
+	if status != .Unlocked do return "", false
+	msg := strings.join({"sandbox-grant/v1", resource, target_key, decision, scope, chain_id}, "\x00", context.temp_allocator)
+	digest := hash.hash_string(.SHA256, msg, context.temp_allocator)
+	return topicvault.key_tag(string(vault.hex_encode_lower(digest, context.temp_allocator)), project_id, "sandbox-grant", &kr)
+}
+
+@(private = "file")
+sandbox_access_hub_post :: proc(path: []string, body: []byte) -> (resp: httpc.Response, ok: bool) {
 	credential := bridge_credential_snapshot()
 	defer delete(credential)
-	if strings.trim_space(bridge_config.daemon_url) == "" || strings.trim_space(credential) == "" do return "", false
-	body, _ := json.marshal(struct{agent_instance_id, resource, target_key: string}{instance_id, resource, target_key}, allocator = context.temp_allocator)
+	if strings.trim_space(bridge_config.daemon_url) == "" || strings.trim_space(credential) == "" do return {}, false
 	headers := [?]httpc.Header{httpc.bearer(credential)}
-	resp, err := bridge_http_request_retry(httpc.Request{
-		method = .POST, url = bridge_hub_url(), path = {"api", "v1", "bridge", "sandbox-access", "lookup"},
+	r, err := bridge_http_request_retry(httpc.Request{
+		method = .POST, url = bridge_hub_url(), path = path,
 		headers = headers[:], body = httpc.raw_body(httpc.CONTENT_TYPE_JSON, body), timeout_ms = 10_000,
 	})
-	defer httpc.response_destroy(&resp)
-	if err != .None || resp.status != 200 do return "", false
-	Reply :: struct { data: struct { decision: string } }
-	r: Reply
-	if json.unmarshal(resp.body, &r, allocator = context.temp_allocator) != nil do return "", false
-	switch r.data.decision {
-	case "allow", "deny", "": return r.data.decision, true
+	if err != .None || r.status != 200 {
+		httpc.response_destroy(&r)
+		return {}, false
 	}
-	return "", false
+	return r, true
+}
+
+sandbox_access_lookup_hub :: proc(instance_id, resource, target_key: string) -> (rec: Sandbox_Access_Remembered, ok: bool) {
+	body, _ := json.marshal(struct{agent_instance_id, resource, target_key: string}{instance_id, resource, target_key}, allocator = context.temp_allocator)
+	resp, posted := sandbox_access_hub_post({"api", "v1", "bridge", "sandbox-access", "lookup"}, body)
+	if !posted do return {}, false
+	defer httpc.response_destroy(&resp)
+	Reply :: struct { data: Sandbox_Access_Remembered }
+	r: Reply
+	if json.unmarshal(resp.body, &r, allocator = context.temp_allocator) != nil do return {}, false
+	switch r.data.decision {
+	case "allow", "deny", "": return r.data, true
+	}
+	return {}, false
+}
+
+sandbox_access_remember_hub :: proc(instance_id, resource, target_key, target_sealed, scope, decision, grant_mac: string) -> bool {
+	body, _ := json.marshal(struct{agent_instance_id, resource, target_key, target_sealed, scope, decision, grant_mac: string}{instance_id, resource, target_key, target_sealed, scope, decision, grant_mac}, allocator = context.temp_allocator)
+	resp, posted := sandbox_access_hub_post({"api", "v1", "bridge", "sandbox-access", "remember"}, body)
+	if posted do httpc.response_destroy(&resp)
+	return posted
+}
+
+// sandbox_access_remembered_valid: a remembered ALLOW is trusted only when it is
+// for this channel's project (and chain, for chain scope), browser access is not
+// project-wide, and the grant MAC recomputes. Denies need no proof (fail safe).
+sandbox_access_remembered_valid :: proc(ch: ^Sandbox_Channel, resource, key: string, rec: Sandbox_Access_Remembered) -> bool {
+	if rec.decision != "allow" do return true
+	if rec.project_id == "" || rec.project_id != ch.project_id do return false
+	switch rec.scope {
+	case "chain":   if rec.chain_id == "" || rec.chain_id != ch.chain_id do return false
+	case "project": if rec.chain_id != "" || resource == "browser" do return false
+	case:           return false
+	}
+	mac, minted := sandbox_access_minter(rec.project_id, rec.chain_id, resource, key, rec.decision, rec.scope)
+	if !minted || len(mac) != len(rec.grant_mac) do return false
+	diff: u8 = 0
+	for i in 0..<len(mac) do diff |= mac[i] ~ rec.grant_mac[i]
+	return diff == 0
 }
 
 // ---- the decision -------------------------------------------------------------
@@ -73,14 +128,21 @@ sandbox_access_lookup_hub :: proc(instance_id, resource, target_key: string) -> 
 // bridge_sandbox_access_check decides one request. allowed=true admits it; key
 // is the target's tag (register the stream under it so a revoke can reset it).
 bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: string) -> (allowed: bool, key: string) {
+	if ch.boundary == nil {
+		sandbox_access_event(ch, "deny", resource, target, "no sandbox boundary for this channel")
+		return false, ""
+	}
 	key_text, sealed, tagged := sandbox_access_tagger(resource, target, ch.project_id)
 	if !tagged {
 		sandbox_access_event(ch, "deny", resource, target, "the vault is locked, so the user cannot be asked")
 		return false, ""
 	}
-	if remembered, looked := sandbox_access_lookup(ch.instance_id, resource, key_text); looked && remembered != "" {
-		sandbox_access_event(ch, remembered, resource, target, "remembered decision")
-		return remembered == "allow", strings.clone(key_text, context.temp_allocator)
+	if rec, looked := sandbox_access_lookup(ch.instance_id, resource, key_text); looked && rec.decision != "" {
+		if sandbox_access_remembered_valid(ch, resource, key_text, rec) {
+			sandbox_access_event(ch, rec.decision, resource, target, fmt.tprintf("remembered decision (%s)", rec.scope))
+			return rec.decision == "allow", strings.clone(key_text, context.temp_allocator)
+		}
+		sandbox_access_event(ch, "asked", resource, target, "a remembered allow failed verification and was ignored")
 	}
 	if !sandbox_access_ask_admit(ch) {
 		sandbox_access_event(ch, "deny", resource, target, "too many access requests from this sandbox; not asked")
@@ -104,12 +166,41 @@ bridge_sandbox_access_check :: proc(ch: ^Sandbox_Channel, resource, target: stri
 	}
 	sandbox_access_event(ch, "asked", resource, target, "")
 	decision, _, timed_out := bridge_permission_wait_ex(ch.instance_id, request_id, sandbox_access_ask_timeout_ms, "deny", sandbox_access_channel_gone)
+	scope := bridge_permission_take_scope(request_id)
 	switch {
-	case timed_out:           sandbox_access_event(ch, "timeout", resource, target, "no answer; refused")
-	case decision == "allow": sandbox_access_event(ch, "allow", resource, target, "user approved")
-	case:                     sandbox_access_event(ch, "deny", resource, target, "user refused")
+	case timed_out:
+		sandbox_access_event(ch, "timeout", resource, target, "no answer; refused")
+		return false, ""
+	case decision == "allow":
+		sandbox_access_event(ch, "allow", resource, target, fmt.tprintf("user approved (%s)", scope if scope != "" else "once"))
+	case decision == "deny":
+		sandbox_access_event(ch, "deny", resource, target, fmt.tprintf("user refused (%s)", scope if scope != "" else "once"))
+	case:
+		sandbox_access_event(ch, "deny", resource, target, "cancelled: the sandbox stopped before an answer")
+		return false, ""
 	}
-	return decision == "allow" && !timed_out, strings.clone(key_text, context.temp_allocator)
+	sandbox_access_remember(ch, resource, target, key_text, sealed, decision, scope)
+	return decision == "allow", strings.clone(key_text, context.temp_allocator)
+}
+
+// sandbox_access_remember asks the hub to keep a chain/project decision the
+// bridge just verified (the allow arrived device-sealed, with its sealed scope).
+// Browser access is never remembered project-wide.
+@(private = "file")
+sandbox_access_remember :: proc(ch: ^Sandbox_Channel, resource, target, key, sealed, decision, scope: string) {
+	scope := scope
+	if scope != "chain" && scope != "project" do return // once: nothing to keep
+	if resource == "browser" do scope = "chain" // full browser control: never project-wide
+	if ch.project_id == "" || (scope == "chain" && ch.chain_id == "") do return
+	chain_id := ch.chain_id if scope == "chain" else ""
+	mac, minted := sandbox_access_minter(ch.project_id, chain_id, resource, key, decision, scope)
+	if !minted {
+		sandbox_access_event(ch, decision, resource, target, "not remembered: the vault is locked")
+		return
+	}
+	if !sandbox_access_rememberer(ch.instance_id, resource, key, sealed, scope, decision, mac) {
+		sandbox_access_event(ch, decision, resource, target, "not remembered: the hub did not store it")
+	}
 }
 
 // The target never appears in the summary (the hub keeps it blind); the card
@@ -132,7 +223,7 @@ sandbox_access_channel_gone :: proc(instance_id: string) -> bool {
 @(private = "file")
 sandbox_access_ask_admit :: proc(ch: ^Sandbox_Channel) -> bool {
 	b := ch.boundary
-	if b == nil do return true
+	if b == nil do return false // fail closed
 	now := bridge_sandbox_now_ms()
 	sync.mutex_lock(&b.mutex)
 	defer sync.mutex_unlock(&b.mutex)
@@ -166,8 +257,9 @@ sandbox_access_event :: proc(ch: ^Sandbox_Channel, decision, resource, target, n
 
 @(private = "file")
 Sandbox_Access_Grant :: struct {
-	instance_id, resource, key: string, // heap
-	st: ^sandboxchan.Tunnel_Stream,
+	instance_id, resource, key, target: string, // heap
+	st:      ^sandboxchan.Tunnel_Stream,
+	revoked: bool,
 }
 
 @(private = "file")
@@ -175,49 +267,72 @@ sandbox_grants_mutex: sync.Mutex
 @(private = "file")
 sandbox_grants: [dynamic]Sandbox_Access_Grant
 
-// bridge_sandbox_access_grant_open registers an approved, open stream; call
-// _close when the splice ends.
-bridge_sandbox_access_grant_open :: proc(instance_id, resource, key: string, st: ^sandboxchan.Tunnel_Stream) {
+// bridge_sandbox_access_grant_open registers an approved stream. Call it right
+// after the approval and BEFORE any resolve/dial, so a revocation that arrives
+// while the connection is still being set up finds (and aborts) it.
+bridge_sandbox_access_grant_open :: proc(instance_id, resource, key, target: string, st: ^sandboxchan.Tunnel_Stream) {
 	if key == "" do return
 	heap := runtime.heap_allocator()
 	sync.mutex_lock(&sandbox_grants_mutex)
 	defer sync.mutex_unlock(&sandbox_grants_mutex)
 	if sandbox_grants == nil do sandbox_grants = make([dynamic]Sandbox_Access_Grant, heap)
-	append(&sandbox_grants, Sandbox_Access_Grant{strings.clone(instance_id, heap), strings.clone(resource, heap), strings.clone(key, heap), st})
+	append(&sandbox_grants, Sandbox_Access_Grant{strings.clone(instance_id, heap), strings.clone(resource, heap), strings.clone(key, heap), strings.clone(target, heap), st, false})
 }
 
-bridge_sandbox_access_grant_close :: proc(st: ^sandboxchan.Tunnel_Stream) {
+// bridge_sandbox_access_grant_close drops the stream's grant. revoked=true: a
+// revocation aborted it; the caller (the stream's own thread) tells the box.
+bridge_sandbox_access_grant_close :: proc(st: ^sandboxchan.Tunnel_Stream) -> (revoked: bool) {
 	heap := runtime.heap_allocator()
 	sync.mutex_lock(&sandbox_grants_mutex)
-	defer sync.mutex_unlock(&sandbox_grants_mutex)
 	for i := len(sandbox_grants) - 1; i >= 0; i -= 1 {
 		g := sandbox_grants[i]
 		if g.st != st do continue
-		delete(g.instance_id, heap); delete(g.resource, heap); delete(g.key, heap)
+		revoked ||= g.revoked
+		delete(g.instance_id, heap); delete(g.resource, heap); delete(g.key, heap); delete(g.target, heap)
 		unordered_remove(&sandbox_grants, i)
 	}
+	sync.mutex_unlock(&sandbox_grants_mutex)
+	if revoked do sandboxchan.stream_send_reset(st)
+	return
 }
 
-// bridge_sandbox_access_revoke resets every open stream granted for (resource,
-// key): the user revoked the decision. Returns how many were reset.
-bridge_sandbox_access_revoke :: proc(resource, key: string) -> int {
-	if key == "" do return 0
-	n := 0
+// bridge_sandbox_access_grant_revoked: a revocation aborted this stream's grant
+// (checked after a slow setup step, before splicing).
+bridge_sandbox_access_grant_revoked :: proc(st: ^sandboxchan.Tunnel_Stream) -> bool {
 	sync.mutex_lock(&sandbox_grants_mutex)
 	defer sync.mutex_unlock(&sandbox_grants_mutex)
-	for g in sandbox_grants {
-		if g.key != key || (resource != "" && g.resource != resource) do continue
-		sandboxchan.stream_reset(g.st)
-		chain, project := bridge_sandbox_launch_scope(g.instance_id)
-		detail, _ := json.marshal(struct{type, resource, note: string}{"boundary_access", g.resource, "decision revoked; open stream reset"}, allocator = context.temp_allocator)
-		bridge_sandbox_event_emit("boundary_access", g.instance_id, chain, project, "revoked", string(detail))
-		n += 1
+	for g in sandbox_grants do if g.st == st do return g.revoked
+	return false
+}
+
+// bridge_sandbox_access_revoke aborts every open stream granted for (resource,
+// key): the user revoked the decision. It never writes to a channel (a box that
+// stopped reading cannot stall it): streams are only marked under the mutex;
+// each stream's own thread sends the RESET (grant_close). One event per stream.
+bridge_sandbox_access_revoke :: proc(resource, key: string) -> int {
+	if key == "" do return 0
+	Hit :: struct { instance_id, resource, target: string }
+	hits := make([dynamic]Hit, context.temp_allocator)
+	sync.mutex_lock(&sandbox_grants_mutex)
+	for &g in sandbox_grants {
+		if g.key != key || g.revoked || (resource != "" && g.resource != resource) do continue
+		g.revoked = true
+		sandboxchan.stream_abort(g.st)
+		append(&hits, Hit{strings.clone(g.instance_id, context.temp_allocator), strings.clone(g.resource, context.temp_allocator), strings.clone(g.target, context.temp_allocator)})
 	}
-	return n
+	sync.mutex_unlock(&sandbox_grants_mutex)
+	for h in hits {
+		chain, project := bridge_sandbox_launch_scope(h.instance_id)
+		detail, _ := json.marshal(struct{type, resource, target, note: string}{"boundary_access", h.resource, h.target, "decision revoked; open stream reset"}, allocator = context.temp_allocator)
+		bridge_sandbox_event_emit("boundary_access", h.instance_id, chain, project, "revoked", string(detail))
+	}
+	return len(hits)
 }
 
 // bridge_sandbox_access_handle_revoked applies the hub's sandbox_access_revoked
-// frame: {decision_id, resource, target_key, chain_id, project_id}.
+// frame: {decision_id, resource, target_key, chain_id, project_id}. Non-blocking
+// (inline on the hub reader). The hub records the revocation itself; streams
+// reset here add one event each.
 bridge_sandbox_access_handle_revoked :: proc(text: string) -> bool {
 	key := bridge_local_extract_json_string(text, "target_key", "", context.temp_allocator)
 	resource := bridge_local_extract_json_string(text, "resource", "", context.temp_allocator)
@@ -239,8 +354,8 @@ sandbox_access_dial_default :: proc(host: string, port: int) -> (net.TCP_Socket,
 
 // bridge_sandbox_local_serve handles a browser or service stream: ask (or
 // recall) the user's decision for this target, then splice to the host-local
-// address. Nothing is dialled before approval; the stream is registered so a
-// revocation resets it.
+// address. Nothing is dialled before approval; the grant is registered before
+// the dial, so a revocation at any point resets it.
 bridge_sandbox_local_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel_Stream, resource, target, host: string, port: int) {
 	if port <= 0 {
 		sandboxchan.stream_reset(st)
@@ -252,13 +367,17 @@ bridge_sandbox_local_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 		sandboxchan.stream_reset(st)
 		return
 	}
+	bridge_sandbox_access_grant_open(ch.instance_id, resource, key, target, st)
+	defer bridge_sandbox_access_grant_close(st)
 	upstream, dialled := sandbox_access_local_dialer(host, port)
 	if !dialled {
 		sandboxchan.stream_reset(st)
 		sandbox_access_event(ch, "deny", resource, target, "approved, but the local address did not answer")
 		return
 	}
-	bridge_sandbox_access_grant_open(ch.instance_id, resource, key, st)
-	defer bridge_sandbox_access_grant_close(st)
+	if bridge_sandbox_access_grant_revoked(st) {
+		net.close(upstream)
+		return
+	}
 	_ = sandbox_splice(st, upstream)
 }

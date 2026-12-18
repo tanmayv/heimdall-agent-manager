@@ -31,13 +31,24 @@ export const BOUNDARY_RESOURCE_LABELS: Record<BoundaryResource, string> = {
   browser: 'Shared browser',
 };
 
-/** The four answers of a boundary_access card, in display order. */
+/** Every answer of a boundary_access card, in display order (see boundaryAccessChoices). */
 export const BOUNDARY_ACCESS_CHOICES: ReadonlyArray<{ id: string; label: string; decision: BlockerDecision; scope: BlockerScope }> = [
   { id: 'allow_once', label: 'Allow once', decision: 'allow', scope: 'once' },
   { id: 'allow_chain', label: 'Allow for this chain', decision: 'allow', scope: 'chain' },
   { id: 'allow_project', label: 'Allow for this project', decision: 'allow', scope: 'project' },
   { id: 'deny', label: 'Deny', decision: 'deny', scope: 'once' },
 ];
+
+/**
+ * What allowing the shared browser means. It is never offered for a whole
+ * project: a browser grant is remembered for a chain at most (§5.12).
+ */
+export const BOUNDARY_BROWSER_RISK = "Grants full control of the shared browser: it can open any page, including local and private addresses, and use the browser's signed-in sessions.";
+
+/** The answers a boundary_access card offers for `resource` (browser: no project scope). */
+export function boundaryAccessChoices(resource: string): typeof BOUNDARY_ACCESS_CHOICES {
+  return resource === 'browser' ? BOUNDARY_ACCESS_CHOICES.filter((choice) => choice.scope !== 'project') : BOUNDARY_ACCESS_CHOICES;
+}
 
 /** resource + sealed target of a boundary_access blocker input ('' when absent). */
 export function boundaryAccessInput(input: Record<string, unknown> | undefined): { resource: BoundaryResource | ''; resourceLabel: string; targetSealed: string } {

@@ -556,6 +556,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.agents.providers = &graph.provider_repo
 	graph.agents.sandbox_access = &graph.sandbox_access_repo
+	graph.agents.sandbox_events = &graph.sandbox_event_repo
 	graph.projects = project_service.new_project_service_with_command_sink(&graph.repos.projects, &graph.repos.bridges, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content = content_service.new_content_service_with_runtime(&graph.repos.content, &graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.taskchains, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content.agent_configuration_service = &graph.agents
@@ -1193,6 +1194,7 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "GET", "/api/v1/sandbox-access/decisions", rawptr(&graph.agent_handlers), http.sandbox_access_decisions_list_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/sandbox-access/decisions/*/revoke", rawptr(&graph.agent_handlers), http.sandbox_access_decision_revoke_handler)
 	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/lookup", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_lookup_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/remember", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_remember_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/events", rawptr(&graph.agent_handlers), http.agent_instance_extension_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/subagents", rawptr(&graph.agent_handlers), http.agent_instance_extension_subagents_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/files", rawptr(&graph.agent_handlers), http.agent_instance_extension_files_handler)

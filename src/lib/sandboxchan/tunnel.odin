@@ -353,6 +353,20 @@ stream_reset :: proc(s: ^Tunnel_Stream) {
 	if !was do _ = send_op(s.mux, s.id, TUNNEL_OP_RESET)
 }
 
+// stream_abort ends the stream locally WITHOUT writing to the channel: readers
+// and writers wake and fail. Safe to call from any thread while holding other
+// locks (no blocking send); the owner tells the peer with stream_send_reset.
+stream_abort :: proc(s: ^Tunnel_Stream) {
+	stream_mark_reset(s)
+}
+
+// stream_send_reset sends RESET to the peer even if the stream was aborted
+// locally (stream_reset skips the send for an already-reset stream). Call it on
+// the stream owner's own thread: it may block on a slow channel.
+stream_send_reset :: proc(s: ^Tunnel_Stream) {
+	_ = send_op(s.mux, s.id, TUNNEL_OP_RESET)
+}
+
 stream_is_reset :: proc(s: ^Tunnel_Stream) -> bool {
 	sync.mutex_lock(&s.mutex)
 	defer sync.mutex_unlock(&s.mutex)

@@ -350,9 +350,10 @@ list_instance_blockers :: proc(service: ^Agent_Service, auth: contracts.Auth_Con
 // bridge refuses an allow without one and reads the decision from it.
 //
 // boundary_access (§5.12) is answerable too, with scope once|chain|project
-// (default once; any other kind refuses a scope). A chain or project scope is
-// remembered in sandbox_access_decisions BEFORE the frame goes out; the frame
-// carries "scope" for every boundary_access answer.
+// (default once; any other kind refuses a scope; browser refuses project). The
+// hub persists NOTHING here: the frame carries "scope" (and the device-sealed op,
+// whose params seal the scope too) and the bridge, which verifies the seal, mints
+// the remembered grant through POST /api/v1/bridge/sandbox-access/remember.
 resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id, blocker_id, decision, message: string, sealed_op: string = "", scope: string = "") -> (string, bool, domain.Domain_Error) {
 	if service == nil || service.agents == nil do return "", false, domain.domain_error(.Internal_Error, "agent service is not configured")
 	// An agent can never approve its own prompt.
@@ -370,7 +371,7 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if owner_ok, owner_err := ownership.require_owner(auth, inst.owner_user_id); !owner_ok do return "", false, owner_err
 
 	sync.mutex_lock(&service.blockers.mutex)
-	kind, bridge_id, blocker_json, remembered_id := "", "", "", ""
+	kind, bridge_id, blocker_json := "", "", ""
 	if entry, has := service.blockers.entries[instance_id]; has {
 		for blk in entry.blockers {
 			if blk.blocker_id != blocker_id do continue
@@ -385,10 +386,8 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	if kind != AGENT_BLOCKER_KIND_PERMISSION && kind != AGENT_BLOCKER_KIND_BOUNDARY_ACCESS do return "", false, domain.domain_error(.Conflict, "this blocker can only be answered in the terminal")
 	if kind == AGENT_BLOCKER_KIND_BOUNDARY_ACCESS {
 		if sc == "" do sc = "once"
-		if sc != "once" {
-			id, saved, save_err := sandbox_access_remember(service, inst, blocker_json, d, sc)
-			if !saved do return "", false, save_err
-			remembered_id = id
+		if sc == "project" && boundary_access_blocker_resource(blocker_json) == "browser" {
+			return "", false, domain.domain_error(.Unprocessable_Entity, "the shared browser can be remembered for a chain at most")
 		}
 	} else if sc != "" {
 		return "", false, domain.domain_error(.Validation_Failed, "scope applies only to boundary_access blockers")
@@ -404,9 +403,6 @@ resolve_instance_blocker :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 	strings.write_string(&b, "\",\"decision\":\""); contracts.write_json_string(&b, d)
 	if sc != "" {
 		strings.write_string(&b, "\",\"scope\":\""); contracts.write_json_string(&b, sc)
-	}
-	if remembered_id != "" {
-		strings.write_string(&b, "\",\"decision_id\":\""); contracts.write_json_string(&b, remembered_id)
 	}
 	strings.write_string(&b, "\"}")
 	return strings.to_string(b), true, {}

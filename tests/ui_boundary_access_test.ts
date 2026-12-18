@@ -1,5 +1,6 @@
 // boundary_access approvals (docs/specs/sandboxed-agents.md §5.12), UI side:
-// the card's four answers send {decision, scope, sealed_op} and seal the scope;
+// the card's answers send {decision, scope, sealed_op} and seal the scope (the
+// shared browser has no project answer and states its risk);
 // the target is decrypted on this device; the project's remembered answers list
 // renders decrypted targets and Revoke calls the revoke endpoint.
 import { test } from 'node:test';
@@ -10,7 +11,7 @@ import { Provider } from 'react-redux';
 import { JSDOM } from 'jsdom';
 import { makeVaultStore, unlockVault } from './helpers/vaultEndpointHarness.ts';
 import { decryptVaultCommand, encryptVaultText, getActiveVaultKey } from '../src/ui/utils/vaultCrypto.ts';
-import { boundaryAccessInput, normalizeBlocker, BOUNDARY_ACCESS_CHOICES } from '../src/ui/components/extension/blockersModel.ts';
+import { boundaryAccessChoices, boundaryAccessInput, normalizeBlocker, BOUNDARY_ACCESS_CHOICES, BOUNDARY_BROWSER_RISK } from '../src/ui/components/extension/blockersModel.ts';
 import { sandboxEventLabel, normalizeSandboxEvents } from '../src/ui/api/sandboxEvents.ts';
 import { normalizeSandboxAccessDecisions } from '../src/ui/api/endpoints/sandboxAccess.ts';
 import { AgentBlockerActions, AgentBlockerBody } from '../src/ui/components/attention/AgentBlockerCard.tsx';
@@ -108,13 +109,13 @@ async function withDom(routes: (call: Call) => { status?: number; data: any } | 
 
 const noHide: any = { settle() {}, unsettle() {}, recheckAfter() {}, subscribe: () => () => {}, getSnapshot: () => ({ hidden: new Set() }) };
 
-function boundaryItem(targetSealed: string): any {
+function boundaryItem(targetSealed: string, resource = 'host'): any {
   return {
     kind: 'agent_blocker', card_id: 'blk:bac_1', provider: 'agent_blocker', reason: 'boundary_access', urgency: 'error', status: 'pending',
     snoozed: false, snooze_until: '', attention_since: '2026-12-19T09:59:00Z', title: 'Sandbox access request', rationale: 'Needs your permission',
     primary_op: null, operations: [], context: { chain_title: '', agent_name: '', project_name: '' },
-    details: { blocker_kind: 'boundary_access', tool_name: 'host', summary: '', agent_id: '', agent_instance_id: 'inst_1', created_at: '', expires_at: '',
-      input: { resource: 'host', target_sealed: targetSealed, target_key: KEY, chain_id: 'chn_1', project_id: 'prj_1' } },
+    details: { blocker_kind: 'boundary_access', tool_name: resource, summary: '', agent_id: '', agent_instance_id: 'inst_1', created_at: '', expires_at: '',
+      input: { resource, target_sealed: targetSealed, target_key: KEY, chain_id: 'chn_1', project_id: 'prj_1' } },
     action_refs: { agent_instance_id: 'inst_1', chain_id: 'chn_1', blocker_id: 'bac_1' },
   };
 }
@@ -169,6 +170,36 @@ test('the card shows the decrypted target and four answers; each sends its scope
       assert.deepEqual(opened.params, { agent_instance_id: 'inst_1', decision, message: '', scope });
     }
     assert.deepEqual(done, ['Allowed', 'Allowed', 'Allowed', 'Denied']);
+  });
+});
+
+test('the shared browser is never offered for a project and the card states the risk', async () => {
+  const RISK = "Grants full control of the shared browser: it can open any page, including local and private addresses, and use the browser's signed-in sessions.";
+  assert.equal(BOUNDARY_BROWSER_RISK, RISK);
+  assert.deepEqual(boundaryAccessChoices('browser').map((c) => c.id), ['allow_once', 'allow_chain', 'deny']);
+  assert.deepEqual(boundaryAccessChoices('host').map((c) => c.id), ['allow_once', 'allow_chain', 'allow_project', 'deny']);
+  await withDom(hubRoutes, async ({ store, render, calls, settle }) => {
+    await unlockVault(store, '63'.repeat(32));
+    const key = getActiveVaultKey();
+    const item = boundaryItem(await encryptVaultText('127.0.0.1:9222', key), 'browser');
+    const body = await render(React.createElement(AgentBlockerBody, { item }));
+    assert.match(body.textContent ?? '', /Shared browser/);
+    assert.equal(body.querySelector('[data-debug-id="attention-boundary-risk"]')?.textContent, RISK);
+
+    const host = await render(React.createElement(AgentBlockerActions, { item, hiddenCards: noHide }));
+    assert.deepEqual([...host.querySelectorAll('button')].map((b) => b.textContent), ['Allow once', 'Allow for this chain', 'Deny']);
+    assert.equal(host.querySelector('[data-debug-id="attention-blocker-allow_project-bac_1"]'), null);
+    const chain = host.querySelector('[data-debug-id="attention-blocker-allow_chain-bac_1"]') as HTMLButtonElement;
+    await act(async () => { chain.dispatchEvent(new (globalThis as any).window.MouseEvent('click', { bubbles: true })); });
+    await settle();
+    const last = calls.filter((c) => c.method === 'POST').pop()!;
+    assert.equal(last.body.scope, 'chain');
+    const opened = JSON.parse(await decryptVaultCommand(last.body.sealed_op, key));
+    assert.equal(opened.params.scope, 'chain', 'the scope is sealed for the bridge');
+
+    // A host request shows no browser warning.
+    const hostBody = await render(React.createElement(AgentBlockerBody, { item: boundaryItem(await encryptVaultText('api.example.com:443', key)) }));
+    assert.equal(hostBody.querySelector('[data-debug-id="attention-boundary-risk"]'), null);
   });
 });
 
