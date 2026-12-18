@@ -11,14 +11,19 @@ forwarder does), that the seed is in the tmpfs HOME, and the box identity.
 Opt-in (needs Podman and the image), e.g. inside the Podman VM or on dawnstar:
   python3 -I scripts/sandbox/smoke-onboarding.py --image localhost/ham-sandbox:0.5.161
 
-Exit 0 = pass. What runs is the exact launcher argv PLUS one injected env, a
-placeholder credential (CLAUDE_CODE_OAUTH_TOKEN), so the CLI reaches its ready
-screen: until M1.5's model endpoint supplies auth, a real M1.2 launch stops at the
-provider's login prompt, i.e. a sandboxed agent is not usable before M1.5. Model
-calls are not exercised. M1.5 must rerun this test without the injected env
-(pass --no-placeholder-credential).
+Exit 0 = pass.
+
+Since M1.5 the launcher argv itself carries the routes out: ANTHROPIC_BASE_URL at
+the in-box model endpoint, HTTPS_PROXY at the in-box egress proxy, and a NON-SECRET
+placeholder credential (the bridge injects the real one). Run it unchanged with
+--no-placeholder-credential. The harness plays the bridge's side of the channel:
+it answers tunnel streams (sandboxchan tunnel.odin), refuses egress, and serves
+the model stream with a canned reply, then types a prompt and requires the reply
+on screen. So "auth via the model endpoint" is exercised end to end: the CLI's
+request travels box -> forwarder -> channel and carries only the placeholder.
+(Without the flag, the M1.2 behaviour: one extra injected placeholder env.)
 """
-import argparse, json, os, pty, re, select, shutil, socket, subprocess, sys, tempfile, time
+import argparse, json, os, pty, re, select, shutil, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAIL_PATTERNS = {
@@ -31,6 +36,89 @@ FAIL_PATTERNS = {
     "channel": "thesandboxchanneldidnotcomeup",
 }
 READY = "bypasspermissionson"
+TUNNEL_BIT = 0x80000000
+PLACEHOLDER = "heimdall-sandbox-placeholder-not-a-secret"
+MODEL_REPLY = "SMOKE_MODEL_OK"
+
+
+class FakeBridge:
+    """The bridge's end of the channel: tunnel streams only (sandboxchan tunnel.odin)."""
+
+    def __init__(self, sock):
+        self.sock, self.buf, self.streams, self.requests = sock, b"", {}, []
+
+    def send(self, sid, payload):
+        self.sock.sendall(struct.pack(">II", len(payload) + 4, sid) + payload)
+
+    def feed(self, data):
+        self.buf += data
+        while len(self.buf) >= 8:
+            n, sid = struct.unpack(">II", self.buf[:8])
+            if len(self.buf) < 4 + n:
+                return
+            payload, self.buf = self.buf[8:4 + n], self.buf[4 + n:]
+            if sid & TUNNEL_BIT and payload:
+                self.tunnel(sid, payload[:1], payload[1:])
+
+    def tunnel(self, sid, op, body):
+        if op == b"O":
+            self.streams[sid] = {"kind": body.decode(), "buf": b""}
+        elif op == b"D" and sid in self.streams:
+            self.send(sid, b"W" + struct.pack(">I", len(body)))
+            st = self.streams[sid]
+            st["buf"] += body
+            if st["kind"] == "egress":
+                if b"\r\n\r\n" in st["buf"]:
+                    self.write(sid, b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    self.send(sid, b"E")
+            else:
+                self.serve_model(sid, st)
+        elif op in (b"E", b"X"):
+            self.streams.pop(sid, None) if op == b"X" else None
+
+    def write(self, sid, data):
+        for i in range(0, len(data), 32768):
+            self.send(sid, b"D" + data[i:i + 32768])
+
+    def serve_model(self, sid, st):
+        while True:
+            he = st["buf"].find(b"\r\n\r\n")
+            if he < 0:
+                return
+            head = st["buf"][:he].decode("latin1")
+            lines = head.split("\r\n")
+            hdrs = {}
+            for l in lines[1:]:
+                k, _, v = l.partition(":")
+                hdrs[k.strip().lower()] = v.strip()
+            cl = int(hdrs.get("content-length", "0"))
+            if len(st["buf"]) < he + 4 + cl:
+                return
+            body, st["buf"] = st["buf"][he + 4:he + 4 + cl], st["buf"][he + 4 + cl:]
+            self.requests.append({"line": lines[0], "headers": hdrs})
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError:
+                req = {}
+            model = req.get("model", "claude")
+            msg = {"id": "msg_smoke", "type": "message", "role": "assistant", "model": model,
+                   "content": [{"type": "text", "text": MODEL_REPLY}], "stop_reason": "end_turn",
+                   "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            if "count_tokens" in lines[0]:
+                out, ctype = json.dumps({"input_tokens": 1}).encode(), "application/json"
+            elif req.get("stream"):
+                start = dict(msg, content=[], stop_reason=None)
+                ev = [("message_start", {"type": "message_start", "message": start}),
+                      ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                      ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": MODEL_REPLY}}),
+                      ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                      ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}}),
+                      ("message_stop", {"type": "message_stop"})]
+                out = "".join("event: %s\ndata: %s\n\n" % (n, json.dumps(d)) for n, d in ev).encode()
+                ctype = "text/event-stream"
+            else:
+                out, ctype = json.dumps(msg).encode(), "application/json"
+            self.write(sid, ("HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %d\r\n\r\n" % (ctype, len(out))).encode() + out)
 
 
 def main():
@@ -74,13 +162,16 @@ def main():
         os.execvp("podman", ["podman"] + args)
     box_end.close()
 
+    fb = FakeBridge(bridge_end)
     buf, t0, result = b"", time.time(), None
+    prompted_at = None
     try:
         while time.time() - t0 < a.seconds:
             r, _, _ = select.select([fd, bridge_end], [], [], 0.5)
             if bridge_end in r:
-                if not bridge_end.recv(65536):
-                    pass  # the box closed the channel
+                data = bridge_end.recv(65536)
+                if data:
+                    fb.feed(data)
             if fd in r:
                 try:
                     chunk = os.read(fd, 65536)
@@ -96,12 +187,28 @@ def main():
                     break
             if result:
                 break
-            if READY in flat and time.time() - t0 > 3:
-                result = ("PASS", "ready")
+            if READY in flat and time.time() - t0 > 3 and prompted_at is None:
+                if not a.no_placeholder_credential:
+                    result = ("PASS", "ready")
+                    break
+                # M1.5: one real prompt; the reply must come back through the model endpoint.
+                os.write(fd, b"Reply with the smoke word")
+                time.sleep(0.5)
+                os.write(fd, b"\r")
+                prompted_at = time.time()
+            if prompted_at is not None and MODEL_REPLY in flat:
+                result = ("PASS", "ready, and a prompt answered through the model endpoint")
                 break
         if result is None:
             result = ("FAIL", "no ready screen within %ds" % a.seconds)
         checks = in_box_checks(container) if result[0] == "PASS" else {}
+        if a.no_placeholder_credential and result[0] == "PASS":
+            msgs = [r for r in fb.requests if r["line"].startswith("POST /v1/messages")]
+            checks["model_requests_via_endpoint"] = len(msgs) > 0
+            checks["box_sends_only_the_placeholder"] = bool(msgs) and all(
+                r["headers"].get("authorization") == "Bearer " + PLACEHOLDER and "x-api-key" not in r["headers"] for r in msgs)
+            checks["env_has_no_real_credential"] = env_check(container)
+            print("model_paths_requested:", sorted({r["line"].split(" ")[1].split("?")[0] for r in fb.requests}))
     finally:
         subprocess.run(["podman", "rm", "--force", "--ignore", "--", container], capture_output=True)
         try:
@@ -143,6 +250,15 @@ def in_box_checks(container):
         "only_loopback": "lo" in ident and "eth0" not in ident,
         "seed_in_tmpfs_home": "seeded" in ident,
     }
+
+
+def env_check(container):
+    """The box env holds the endpoint, the proxy and only the placeholder credential."""
+    env = subprocess.run(["podman", "exec", container, "env"], capture_output=True, text=True).stdout
+    kv = dict(l.split("=", 1) for l in env.splitlines() if "=" in l)
+    creds = {k: v for k, v in kv.items() if any(x in k for x in ("API_KEY", "AUTH_TOKEN", "OAUTH"))}
+    return (kv.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:8080" and kv.get("HTTPS_PROXY") == "http://127.0.0.1:3128"
+            and creds == {"ANTHROPIC_AUTH_TOKEN": PLACEHOLDER})
 
 
 def strip(b):

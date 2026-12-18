@@ -572,3 +572,103 @@ test_sandbox_model_endpoint_end_to_end :: proc(t: ^testing.T) {
 	delete(api.requests)
 	sync.unlock(&api.mu)
 }
+
+// ---- opt-in, real network (HEIMDALL_SANDBOX_NET_TEST=1) ------------------------
+//
+// Real DNS, real TLS, real upstreams: curl in the role of the box's client,
+// through a loopback listener piped into tunnel streams exactly like the in-box
+// forwarder. Egress: an allowlisted registry answers; a non-allowlisted host is
+// refused. Model: the real upstream rejects the injected (invalid) API key as an
+// x-api-key, which shows the box's bearer was stripped and the key injected; with
+// HEIMDALL_SANDBOX_TEST_API_KEY set, a real call must succeed (streaming).
+
+@(private = "file")
+Net_Pipe :: struct { tb: ^Test_Box, listener: net.TCP_Socket, kind: string }
+
+@(private = "file")
+net_pipe_start :: proc(tb: ^Test_Box, kind: string) -> (port: int) {
+	l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if err != nil do return 0
+	ep, _ := net.bound_endpoint(l)
+	p := new(Net_Pipe, runtime.heap_allocator())
+	p^ = {tb = tb, listener = l, kind = kind}
+	thread.run_with_poly_data(p, proc(p: ^Net_Pipe) {
+		for {
+			c, _, aerr := net.accept_tcp(p.listener)
+			if aerr != nil do return
+			st := sandboxchan.mux_open(&p.tb.mux, p.kind)
+			if st == nil { net.close(c); continue }
+			Pump :: struct { c: net.TCP_Socket, st: ^sandboxchan.Tunnel_Stream }
+			pump := new(Pump, runtime.heap_allocator())
+			pump^ = {c, st}
+			thread.run_with_poly_data(pump, proc(u: ^Pump) {
+				buf: [16384]byte
+				for {
+					n, rerr := net.recv_tcp(u.c, buf[:])
+					if rerr != nil || n == 0 { sandboxchan.stream_close_write(u.st); return }
+					if !sandboxchan.stream_write(u.st, buf[:n]) do return
+				}
+			})
+			buf: [16384]byte
+			for {
+				n, ok := sandboxchan.stream_read(st, buf[:])
+				if !ok || n == 0 do break
+				if _, serr := net.send_tcp(c, buf[:n]); serr != nil do break
+			}
+			net.shutdown(c, .Both)
+			time.sleep(50 * time.Millisecond)
+			net.close(c)
+		}
+	})
+	return ep.port
+}
+
+@(private = "file")
+run_curl :: proc(args: []string) -> string {
+	out, _ := vcs_run(args)
+	return out
+}
+
+@(test)
+test_sandbox_routes_real_network :: proc(t: ^testing.T) {
+	if os.get_env("HEIMDALL_SANDBOX_NET_TEST", context.temp_allocator) != "1" do return
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved_obs := sandbox_event_observer
+	defer sandbox_event_observer = saved_obs
+	sandbox_event_observer = test_events_observe
+	test_events_reset()
+	d, _ := contracts.provider_descriptor("claude")
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	real_key := os.get_env("HEIMDALL_SANDBOX_TEST_API_KEY", context.temp_allocator)
+	key := real_key if real_key != "" else "sk-ant-api03-heimdall-invalid-test-key"
+	_ = bridge_sandbox_boundary_set_credential(b, {strings.concatenate({"ANTHROPIC_API_KEY=", key}, context.temp_allocator)}, false)
+	tb := test_box_open("inst_m15_net", b)
+	bridge_sandbox_boundary_release(b)
+	if !testing.expect(t, tb != nil, "channel") do return
+	defer test_box_close("inst_m15_net", tb)
+	egress := net_pipe_start(tb, sandboxchan.TUNNEL_KIND_EGRESS)
+	model := net_pipe_start(tb, sandboxchan.TUNNEL_KIND_MODEL)
+	proxy := fmt.tprintf("http://127.0.0.1:%d", egress)
+
+	ok_out := run_curl({"curl", "-sS", "-m", "30", "--proxy", proxy, "-o", "/dev/null", "-w", "%{http_code}", "https://registry.npmjs.org/-/ping"})
+	testing.expectf(t, strings.trim_space(ok_out) == "200", "allowlisted registry through the proxy: %q", ok_out)
+	testing.expect(t, test_events_find("egress_allow|allow|", "CONNECT registry.npmjs.org:443 via"), "allow event")
+	deny_out := run_curl({"curl", "-sS", "-m", "30", "--proxy", proxy, "-o", "/dev/null", "-w", "%{http_code}", "https://github.com/"})
+	testing.expectf(t, !strings.contains(deny_out, "200"), "github.com refused: %q", deny_out)
+	testing.expect(t, test_events_find("egress_deny|deny|", "CONNECT github.com:443 refused"), "deny event")
+
+	url := fmt.tprintf("http://127.0.0.1:%d/v1/messages", model)
+	body := `{"model":"claude-haiku-4-5","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"Reply with exactly: SANDBOX_KEY_OK"}]}`
+	resp := run_curl({"curl", "-sS", "-m", "60", "-H", "authorization: Bearer heimdall-sandbox-placeholder-not-a-secret", "-H", "anthropic-version: 2023-06-01",
+		"-H", "content-type: application/json", "--data", body, "-w", "\nHTTP %{http_code}", url})
+	if real_key != "" {
+		testing.expectf(t, strings.contains(resp, "HTTP 200") && strings.contains(resp, "message_stop") && strings.contains(resp, "SANDBOX_KEY_OK"), "real API key call streamed: %s", resp)
+		fmt.println("sandbox net test: real API-key call through the endpoint:", strings.contains(resp, "SANDBOX_KEY_OK") ? "OK" : "FAILED")
+	} else {
+		// Anthropic names the header it rejected: x-api-key = ours was injected and
+		// the box's bearer placeholder was stripped.
+		testing.expectf(t, strings.contains(resp, "HTTP 401") && strings.contains(resp, "x-api-key"), "real upstream saw the injected x-api-key: %s", resp)
+	}
+	fmt.println("sandbox net test model response:", resp)
+}

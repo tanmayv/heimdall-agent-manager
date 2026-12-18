@@ -126,9 +126,8 @@ flowchart TB
   - The launcher runs only the release-stamped digest (`HAM_SANDBOX_IMAGE`). The `HEIMDALL_SANDBOX_IMAGE` override applies only to development builds without a stamp (`contracts.sandbox_image_ref_select`).
   - Wiring the sandbox-image digest into the release workflow and the signed release manifest is M1.8 (it needs a real release).
 - **Detection:** on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). It runs off the hello path, retries every 5 minutes until it succeeds, and a success re-advertises the bridge's features.
-- **Smoke test:** `scripts/sandbox/smoke-onboarding.py` runs the launcher's exact argv (`scripts/sandbox/launcher-args.json`, which a bridge test keeps equal to the code) **plus one placeholder credential env**, on a Linux Podman host. It fails on any onboarding, trust, login or connectivity prompt and checks the channel and identity inside the box.
-  - The placeholder is needed because, until M1.5's model endpoint supplies auth, a real M1.2 launch stops at the provider's login prompt; **a sandboxed agent is not usable before M1.5**.
-  - M1.5 reruns the smoke test without the injected env.
+- **Smoke test:** `scripts/sandbox/smoke-onboarding.py` runs the launcher's exact argv (`scripts/sandbox/launcher-args.json`, which a bridge test keeps equal to the code) on a Linux Podman host. It fails on any onboarding, trust, login or connectivity prompt and checks the channel and identity inside the box.
+  - Since M1.5 the argv itself carries the routes out (base URL, proxy, a non-secret placeholder), and `--no-placeholder-credential` runs it **unchanged**. The harness plays the bridge's side of the channel: it serves the model tunnel stream with a canned reply, types one prompt and requires the reply on screen, and checks that the box sent only the placeholder and that its env holds no real credential.
 - **Platforms:** macOS is out of M1, because the remote Podman client cannot pass fds into the VM.
 
 - The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run -it …` (see §5.8 for flags; M1.2 drops `--rm` so the exit state and logs are recorded before removal). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
@@ -212,6 +211,14 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 | Checkpoint refs | Exported in the same bundle under `refs/checkpoints/*`, then ingested to `refs/sandbox/<instance>/checkpoints/*`. They're never merged or reviewed. |
 
 ### 5.5 Network (G3, C5)
+**As implemented in M1.5** (supersedes the socket-file wording below, per S1 check 2):
+- **No socket files.** Egress and model traffic are **tunnel streams over the instance's one inherited channel** (`src/lib/sandboxchan/tunnel.odin`): stream ids with the top bit set, opened only by the box, ops open/data/end/reset/window. **Credit flow control** (128 KiB per stream and direction, at most 32 streams) bounds the bridge's memory per box and keeps a slow stream from stalling agent requests; data past the granted credit resets the stream.
+- **In the box**, `ham-ctl sandbox forward` also listens on `127.0.0.1:3128` (egress) and `127.0.0.1:8080` (model) and pipes bytes. It parses nothing and holds no policy. The launcher sets `HTTPS_PROXY`/`https_proxy`, `NO_PROXY=127.0.0.1,localhost` and the provider's base-URL env.
+- **On the host** (`src/bridge/sandbox_egress.odin`), all CONNECT rules below are enforced, and SNI is **required** (a ClientHello without SNI, with another name, or fragmented across records is refused before anything is dialled). The target must be a host name; IP literals are refused. IPv4-mapped, NAT64, 6to4, Teredo/ORCHID and site-local IPv6 forms are refused as well.
+- **Policy file:** `<project>/.ninjy/sandbox.json` in the **host** checkout: `{"egress":{"allow":["registry.npmjs.org","*.example.org"]},"model":{"requests_per_minute":120,"max_tokens_per_launch":50000000}}`. An `egress.allow` list replaces the registry defaults (npm, yarn, PyPI, crates, Go proxy); `*.d` matches subdomains of `d`, never `d` itself. A file that doesn't parse or names an invalid host **fails the launch closed**. The bridge clamps the limits to its maximums (1200 rpm, 1e9 tokens).
+- **smokescreen: ported, not depended on.** It is a separate Go HTTP proxy. Its rules (ACL, DNS pinning, private ranges) are a few hundred lines here, inside the existing channel, identity and audit path.
+- Every CONNECT allow and deny emits `egress_allow`/`egress_deny` (sealed detail: host, port, dialled address or reason).
+
 - **Primary design: `--network none` plus unix sockets.** The container has **no network interface** apart from loopback. The bridge exposes `egress.sock` (CONNECT proxy) and `model.sock` (model endpoint) in the instance's `0700` socket dir, mounted at `/run/heimdall/`. A tiny in-box forwarder (`ham-ctl sandbox forward`, shipped in the image) listens on `127.0.0.1:3128` → `egress.sock` and `127.0.0.1:8080` → `model.sock`. The box sets `HTTPS_PROXY=http://127.0.0.1:3128`. This gives **per-instance isolation for free (C5)**: there's no shared network, so a sandbox can't reach another sandbox or its endpoints. It also needs no Podman networking features, and the sockets are the same per-instance identity mechanism as `agent.sock`.
 - **Fallback, tested in S1 only if the primary fails:** one `internal=true` Podman network per instance with a dual-homed proxy sidecar container.
 - **No resolver in the box** (`--dns none`, empty `resolv.conf`). The proxy resolves names. Every in-box endpoint is a **literal `127.0.0.1` address**, so no hosts entries are needed.
@@ -226,6 +233,15 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - Every allow and deny is logged (§5.10).
 
 ### 5.6 Model endpoint (B3, C4, C9)
+**As implemented in M1.5** (`src/bridge/sandbox_model.odin`, provider data `Provider_Sandbox_Model`, no provider-name branching):
+- **Box side:** a tunnel stream of kind `model`. The box env has the base URL and a **non-secret placeholder** chosen by the credential mode: `ANTHROPIC_AUTH_TOKEN=heimdall-sandbox-placeholder-not-a-secret` (API key) or the OAuth placeholder (OAuth). The CLI shows "API Usage Billing" and no login prompt.
+- **Credential (host memory only):** the API key from the host launch env (provider profile env, then the bridge env) is the formal path, injected as `x-api-key`. The OAuth bearer swap is used only with `[bridge].sandbox_model_oauth = true` and no API key. A placeholder value never counts as a credential. **With no credential the launch is refused** (`launch_failed` event); it never stops at a login prompt.
+- **Requests:** HTTP/1.1 keep-alive; only `POST` on the descriptor paths (`/v1/messages`, `/v1/messages/count_tokens`; query allowed). Bodies need `Content-Length` (up to 32 MiB); `Transfer-Encoding` is refused (411), and so are folded or repeated framing headers. Dropped before upstream: `authorization`, `x-api-key`, cookies, `proxy-*`, hop-by-hop headers. Forwarded unchanged: everything else, including `anthropic-beta` (the S1 open point is settled by forwarding).
+- **Upstream:** the fixed TLS upstream through `httpc.send_relay` (new: the head of any status, then streamed body chunks). The response goes back re-framed as chunked, with `content-encoding` removed (libcurl decodes it).
+- **Limits:** requests per minute (429 + `retry-after`) and a per-launch token budget (403). Spend = input + cache-creation + output tokens, scanned from the streamed `usage` fields; cache reads are not counted. A refusal emits `limit_hit`.
+- **Events:** each forwarded request emits `egress_allow` ("model POST /v1/messages"), and each refusal or upstream failure emits `egress_deny`.
+- **Paths seen (S1 open item):** an interactive Claude Code 2.1.352 session requested only `/v1/messages` (smoke test).
+
 - Per-instance **plain-HTTP** endpoint on the proxy. The box sets `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` (forwarded to `model.sock`, §5.5) and a **dummy** key.
 - The proxy:
   - **strips** any credential header from the box (`x-api-key`, `authorization`)
