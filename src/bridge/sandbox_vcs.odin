@@ -62,6 +62,10 @@ sandbox_vcs_states: map[string]Sandbox_Vcs_State
 // /work, /out and /host-objects to local directories).
 sandbox_box_git: proc(instance_id: string, args: []string) -> (out: string, ok: bool) = sandbox_box_git_podman
 
+// Seam: the delivery home a repo placement resolves its clone links under
+// (tests: a fixture directory, never the real ~/.heimdall).
+sandbox_delivery_home: proc() -> string = delivery_home
+
 @(private = "file")
 sandbox_box_git_podman :: proc(instance_id: string, args: []string) -> (string, bool) {
 	argv := make([dynamic]string, context.temp_allocator)
@@ -289,8 +293,16 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 		return body, ""
 	}
 	if _, is_repo := place["repo"]; is_repo {
-		// Repo placements resolve to managed clones the launch did not mount.
-		return "", "repository placements are not supported for sandboxed instances yet (M1 supports directory placements)"
+		// A repo placement (a git chain folder is auto-linked as a project repo)
+		// resolves on this machine exactly as for a host agent (linked clone,
+		// the hub's folder hint, else the managed clone). The box can only use
+		// it when that clone IS the repo mounted at launch (checked below on
+		// directory_path); then it is the directory flow with the clone as the
+		// repo. No host worktree is created: the repo merge needs none.
+		if !delivery_fill_pack_object(WD_Git{run = wd_git_process}, sandbox_delivery_home(), &pack) {
+			return "", "this task's repository placement cannot be resolved on this machine"
+		}
+		place, _ = pack["placement"].(json.Object)
 	}
 	task_id, _ := pack["task_id"].(json.String)
 	repo, _ := place["directory_path"].(json.String)
