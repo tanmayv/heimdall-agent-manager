@@ -31,6 +31,32 @@ BRIDGE_FEATURE_HEARTBEAT_METADATA_OMISSION :: "heartbeat_metadata_omission"
 // restore under a live Hub); the Bridge's ordinary reconnect sends a fresh hello.
 BRIDGE_RESYNC_REQUIRED_CAUSE :: "resync_required"
 
+// Search health members of bridge_heartbeat (REQ-SR-2). All three are additive and
+// optional: an older Bridge sends none of them and an older Hub ignores them.
+//   recall_ready (bool, always sent by a Bridge that knows it): the recall feed index
+//     is built. Separate from task_chain_search_ready, which means only that the
+//     chain-title index is built; recall can work while chain search does not.
+//     Absent means an older Bridge: fall back to connected + unlocked.
+//   task_chain_search_skipped (int, sent only when > 0): documents the chain index
+//     left out because they failed to decrypt or parse. A ready index with
+//     skipped > 0 is degraded: usable, but those chains are missing.
+//   task_chain_search_last_error (string, sent only when the latest refresh failed):
+//     one of the BRIDGE_SEARCH_ERROR_* values below, never free text.
+BRIDGE_HEARTBEAT_RECALL_READY :: "recall_ready"
+BRIDGE_HEARTBEAT_SEARCH_SKIPPED :: "task_chain_search_skipped"
+BRIDGE_HEARTBEAT_SEARCH_LAST_ERROR :: "task_chain_search_last_error"
+
+// task_chain_search_last_error values. fetch_status_<code> carries the Hub's HTTP
+// status (for example fetch_status_503); receivers should treat an unknown value as
+// a generic error.
+BRIDGE_SEARCH_ERROR_FETCH_TRANSPORT :: "fetch_transport" // no response from the Hub
+BRIDGE_SEARCH_ERROR_FETCH_CONFIG :: "fetch_config"       // no Hub URL or credential yet
+BRIDGE_SEARCH_ERROR_FETCH_STATUS_PREFIX :: "fetch_status_"
+BRIDGE_SEARCH_ERROR_PARSE :: "parse"           // a page, or one of its documents, was malformed
+BRIDGE_SEARCH_ERROR_DECRYPT :: "decrypt"       // a document failed to decrypt (skipped)
+BRIDGE_SEARCH_ERROR_APPLY :: "apply"           // the local index refused the page
+BRIDGE_SEARCH_ERROR_GENERATION :: "generation" // the vault changed mid-refresh; retried at once
+
 // Loopback routes served by the bridge on :49323.
 // GET health keeps ok as loopback liveness and includes event_ledger:
 // {status: ready|full|checkpoint_pending|unavailable, entries: int, capacity: int}.

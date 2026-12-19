@@ -537,6 +537,7 @@ bridge_hub_runtime_worker :: proc() {
 			// (GET /bridges/{id}/shells, REQ-REAP-SHELL-1) duplicated it and is gone.
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
+			bridge_task_chain_search_hub_reconnected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
@@ -1848,7 +1849,7 @@ bridge_hub_cmd_bridge_unseal :: proc(conn: ^ws.Connection, text: string) {
 		// Only a SUCCESSFUL unseal moved the vault; a failed one left it where it was,
 		// and reporting there would be a no-op the hub would have to filter out.
 		if ok do bridge_hub_send_vault_status(conn)
-		if ok do bridge_task_chain_search_refresh_async()
+		if ok do bridge_task_chain_search_refresh_kick()
 }
 
 bridge_hub_cmd_bridge_enrollment_result :: proc(conn: ^ws.Connection, text: string) {
@@ -4426,6 +4427,8 @@ bridge_hub_heartbeat_json_shaped :: proc(shape: Bridge_Heartbeat_Shape, roster: 
 	// blocking I/O belongs inside a lock the per-instance reporters also contend on.
 	frame.vault_status = bridge_hub_vault_status_for_report()
 	frame.search_ready, frame.search_stale, frame.search_revision = bridge_task_chain_search_status()
+	frame.search_last_error, frame.search_skipped = task_chain_search_health_snapshot(&bridge_task_chain_search_health)
+	frame.recall_ready = bridge_recall_ready()
 	// Retain the empty array keys for compatibility, without scanning agent state.
 	if shape.omit_instance_inventory do return bridge_heartbeat_frame_json(frame, shape)
 	now := bridge_runtime_now_ms()
@@ -4473,6 +4476,9 @@ Bridge_Heartbeat_Frame :: struct {
 	search_ready:        bool,
 	search_stale:        bool,
 	search_revision:     i64,
+	search_skipped:      int,    // written only when > 0 (REQ-SR-2)
+	search_last_error:   string, // written only when set; a BRIDGE_SEARCH_ERROR_* value
+	recall_ready:        bool,
 	features:            string,
 	command_dispatch:    string,
 	dependency_breakers: string,
@@ -4484,8 +4490,9 @@ Bridge_Heartbeat_Frame :: struct {
 
 // bridge_heartbeat_frame_json serializes one heartbeat. Always present, in this
 // order: type, protocol_version (the legacy per-frame envelope constant 1, unrelated
-// to hello's negotiated version), vault_status, the task_chain_search tuple,
-// active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
+// to hello's negotiated version), vault_status, the task_chain_search tuple (with
+// task_chain_search_skipped / task_chain_search_last_error only when set),
+// recall_ready, active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
 // drops only capabilities/features; shape.omit_diagnostics drops only
 // command_dispatch, dependency_breakers, http_retries and operation_recovery.
 //
@@ -4502,6 +4509,17 @@ bridge_heartbeat_frame_json :: proc(frame: Bridge_Heartbeat_Frame, shape: Bridge
 	strings.write_string(&b, `","task_chain_search_ready":`); strings.write_string(&b, "true" if frame.search_ready else "false")
 	strings.write_string(&b, `,"task_chain_search_stale":`); strings.write_string(&b, "true" if frame.search_stale else "false")
 	strings.write_string(&b, `,"task_chain_search_revision":`); strings.write_string(&b, fmt.tprintf("%d", frame.search_revision))
+	// REQ-SR-2 search health (contracts BRIDGE_HEARTBEAT_*): recall_ready always,
+	// the skip count and last error only when there is one.
+	if frame.search_skipped > 0 {
+		strings.write_string(&b, `,"task_chain_search_skipped":`); strings.write_int(&b, frame.search_skipped)
+	}
+	if frame.search_last_error != "" {
+		strings.write_string(&b, `,"task_chain_search_last_error":"`)
+		bridge_runtime_write_json_string(&b, frame.search_last_error)
+		strings.write_byte(&b, '"')
+	}
+	strings.write_string(&b, `,"recall_ready":`); strings.write_string(&b, "true" if frame.recall_ready else "false")
 	if !shape.omit_metadata {
 		strings.write_string(&b, `,"capabilities":[],"features":`)
 		strings.write_string(&b, frame.features)
