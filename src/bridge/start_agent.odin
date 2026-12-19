@@ -168,6 +168,8 @@ bridge_start_wrap_launch :: proc(text: string) -> string {
 bridge_hub_handle_start_agent :: proc(conn: ^ws.Connection, text: string) {
 	command_id := extract_json_string(text,"command_id","")
 	defer delete(command_id)
+	// Before the first hosted pass: held, and run when the gate opens (agent_start_hold.odin).
+	if agent_start_hold(contracts.START_AGENT_FRAME, command_id, text) do return
 	ok, err := bridge_start_agent_apply(conn, text, bridge_command_worker_deadline_ns(conn))
 	final := bridge_command_result_json(command_id,"succeeded","") if ok else bridge_command_failed_json(command_id,bridge_error_wire(err,""),"failed")
 	defer delete(final)
