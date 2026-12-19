@@ -78,9 +78,10 @@ agent_hosted_adapter :: proc(pass: ^Agent_Hosted_Pass = nil) -> Hosted_Adapter {
 	}
 }
 
-// An ACP (pipe-hosted) child's exit is acp_runtime_reconcile's: it re-attaches or recovers the
-// session under the same run, or reports it lost (acp_runtime_lost_status). The pass leaves the
-// daemon entry and the record to it (agent_hosted_acp_exit_handed_on drops the record).
+// An ACP (pipe-hosted) child's exit is acp_runtime_reconcile's: it re-attaches a live child, reports
+// one that died during an outage (agent_hosted_acp_outage_exit), recovers it on an explicit retry, or
+// reports it lost (acp_runtime_lost_status). The pass leaves the daemon entry and the record to it
+// (agent_hosted_acp_outage_exit and agent_hosted_acp_exit_handed_on drop the record).
 @(private = "file")
 agent_hosted_defer_exit :: proc(a: ^Hosted_Adapter, key: string, generation: int) -> bool {
 	return agent_hosted_pipe_hosted(key, generation)
@@ -115,6 +116,32 @@ agent_hosted_acp_exit_handed_on :: proc(instance: string) {
 		}
 	}
 	agent_hosted_forget(instance, run)
+}
+
+// agent_hosted_acp_outage_exit: the startup ACP reconcile found the current run's child dead (a
+// tombstone of its generation, or confirmed gone with its daemon) while the bridge was away. A death
+// during the outage is reported exited, as a PTY agent's is (REQ-HP-4, drill step 3), not recovered
+// in place: with the tombstone's exit code, bound to the run (bridge_agent_publish_exit_bound), or
+// without one through the Hub's own probe (agent_hosted_report_lost). The Hub accepts a terminal
+// status only with that evidence, so a bare "stopped" would never reach it. The run's record is
+// dropped, so no pass decides it again. The caller holds the instance's lifecycle lock (before the
+// kind lock) and not acp_runtime_mu.
+agent_hosted_acp_outage_exit :: proc(instance: string, run: int, exit: Hosted_Exit) -> bool {
+	if run <= 0 do return false
+	decided := Agent_Hosted_Pass{exits = make([dynamic]Agent_Hosted_Exit, context.temp_allocator)}
+	adapter := agent_hosted_adapter(&decided)
+	reported: bool
+	{
+		sync.mutex_guard(hosted_kind_lock(AGENT_HOSTED_KIND))
+		reported, _ = agent_hosted_exited(&adapter, instance, run, exit)
+	}
+	agent_hosted_forget(instance, run)
+	for e in decided.exits {
+		if !agent_hosted_still_current(e.key, e.run, e.rec.token_hash) do continue
+		agent_hosted_restore(e.key, e.run, e.pid, e.rec, e.launch, e.has_launch, alive = false)
+		_ = bridge_agent_publish_exit_bound(e.key, e.pid, e.code, e.run)
+	}
+	return reported
 }
 
 // agent_hosted_env is where agents run: this bridge's data dir and daemon. Temp.

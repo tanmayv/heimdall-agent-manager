@@ -169,7 +169,9 @@ c2_test_reconcile_provider_recovery :: proc(t: ^testing.T, provider: string) {
     intents[f.instance] = {status = "running", epoch = "recovery_epoch", transport = "acp", run_count = 9, provider = provider, profile = provider}
     dead_child := [1]Pty_Host_Pipe_Info{{instance=f.instance, generation="old-generation", alive=false,
         meta_json=`{"launch_epoch":"recovery_epoch"}`}}
-    handled := acp_runtime_reconcile("fixture-daemon", dead_child[:], intents)
+    // In-place recovery of a dead child is an explicit retry's (acp_runtime_retry_launch); the
+    // reconnect after a bridge restart reports it exited instead (F2, acp_restart_reconcile_test.odin).
+    handled := acp_runtime_reconcile("fixture-daemon", dead_child[:], intents, recover_dead = true)
     testing.expect(t, handled[f.instance] && f.spawns == 1 && f.closes == 1 && f.interrupted == 1)
     if !testing.expect(t, f.rpc.r != nil) do return
     testing.expect(t, f.rpc.r.d.token_reissued && f.rpc.r.generation == "new-generation")
