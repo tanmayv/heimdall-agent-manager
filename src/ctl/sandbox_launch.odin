@@ -2,6 +2,7 @@
 package main
 
 import "core:c"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -46,17 +47,28 @@ foreign ctl_sandbox_libc {
 }
 
 ctl_sandbox_launch :: proc(args: []string) -> int {
-	instance := option_value(args, "--instance", "")
-	container := option_value(args, "--container", "")
-	log_dir := option_value(args, "--log-dir", "")
-	wall, _ := strconv.parse_int(option_value(args, "--wall-clock", "0"))
 	sep := -1
 	for a, i in args do if a == "--" { sep = i; break }
+	// Options come before "--"; everything after it is the podman command.
+	opts := args[:sep] if sep >= 0 else args
+	instance := option_value(opts, "--instance", "")
+	container := option_value(opts, "--container", "")
+	log_dir := option_value(opts, "--log-dir", "")
+	wall, _ := strconv.parse_int(option_value(opts, "--wall-clock", "0"))
 	if instance == "" || container == "" || sep < 0 || sep + 1 >= len(args) {
 		fmt.eprintln("usage: ham-ctl sandbox launch --instance ID --container NAME [--log-dir DIR] [--wall-clock SECS] -- podman run ...")
 		return 2
 	}
 	command := args[sep + 1:]
+	// macOS: the box runs in the Podman VM (sandbox_vm.odin).
+	if has_flag(args[:sep], "--vm-helper") {
+		vm, vm_ok := ctl_sandbox_vm_from_args(args[:sep])
+		if !vm_ok {
+			fmt.eprintln("usage: ham-ctl sandbox launch ... --vm-helper PATH --vm-ssh-port N --vm-ssh-user U --vm-ssh-identity FILE --vm-known-hosts FILE [--podman BIN] -- podman run ...")
+			return 2
+		}
+		return ctl_sandbox_launch_vm(vm, instance, container, log_dir, int(wall), command)
+	}
 	endpoint := os.get_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
 	if !strings.has_prefix(endpoint, "unix:") {
 		fmt.eprintln("sandbox launch: HEIMDALL_BRIDGE_ENDPOINT must be a unix: endpoint")
@@ -309,11 +321,25 @@ Ctl_Sandbox_Record :: struct {
 ctl_sandbox_record :: proc(log_dir: string, r: Ctl_Sandbox_Record) {
 	if log_dir == "" do return
 	path := fmt.tprintf("%s/%s.jsonl", strings.trim_right(log_dir, "/"), r.instance)
-	box_exit := fmt.tprintf("%d", r.box_exit) if r.inspected else "null"
-	client_exit := fmt.tprintf("%d", r.client_exit) if !r.reaped else "null"
-	line := fmt.tprintf(`{"instance":"%s","container":"%s","started_ms":%d,"duration_ms":%d,"exit_code":%s,"client_exit_code":%s,"oom_killed":%v,"timed_out":%v,"stopped":%v,"reaped":%v,"log_file":"%s"}` + "\n",
-		r.instance, r.container, time.to_unix_nanoseconds(r.started) / 1_000_000, time.duration_milliseconds(time.since(r.started)),
-		box_exit, client_exit, r.oom_killed, r.timed_out, r.stopped, r.reaped, r.log_file)
+	// json.marshal, not fmt: fmt reads "{" as format syntax (the record came out
+	// as "%!(MISSING CLOSE BRACE)..." and the bridge could not parse it).
+	Line :: struct {
+		instance, container:          string,
+		started_ms, duration_ms:      i64,
+		exit_code, client_exit_code:  Maybe(int),
+		oom_killed, timed_out, stopped, reaped: bool,
+		log_file:                     string,
+	}
+	l := Line{
+		instance = r.instance, container = r.container,
+		started_ms = time.to_unix_nanoseconds(r.started) / 1_000_000, duration_ms = i64(time.duration_milliseconds(time.since(r.started))),
+		oom_killed = r.oom_killed, timed_out = r.timed_out, stopped = r.stopped, reaped = r.reaped, log_file = r.log_file,
+	}
+	if r.inspected do l.exit_code = r.box_exit
+	if !r.reaped do l.client_exit_code = r.client_exit
+	data, merr := json.marshal(l, allocator = context.temp_allocator)
+	if merr != nil do return
+	line := strings.concatenate({string(data), "\n"}, context.temp_allocator)
 	fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.WRONLY, .CREAT, .APPEND}, {.IRUSR, .IWUSR})
 	if fd < 0 do return
 	defer posix.close(fd)

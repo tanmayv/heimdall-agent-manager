@@ -2,6 +2,7 @@
 package main
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -140,6 +141,16 @@ fake_box_records :: proc(b: Fake_Box, instance: string) -> []string {
 	return strings.split_lines(strings.trim_space(string(rec)), context.temp_allocator)
 }
 
+// The record is one JSON object per line: the bridge parses it
+// (sandbox_box_record_last) to report the box's end.
+@(private = "file")
+expect_record_json :: proc(t: ^testing.T, record, instance: string) {
+	Rec :: struct { instance, container, log_file: string, started_ms, duration_ms: i64, exit_code: Maybe(int), stopped: bool }
+	r: Rec
+	err := json.unmarshal_string(record, &r, allocator = context.temp_allocator)
+	testing.expectf(t, err == nil && r.instance == instance && r.log_file != "" && r.started_ms > 0 && r.duration_ms >= 0, "record parses as JSON: %v %s", err, record)
+}
+
 @(private = "file")
 expect_log_file :: proc(t: ^testing.T, record: string) {
 	i := strings.index(record, `"log_file":"`)
@@ -180,6 +191,7 @@ test_sandbox_launch_wall_clock_records_and_removes :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(records[0], want), "record has %s: %s", want, records[0])
 	}
 	expect_log_file(t, records[0])
+	expect_record_json(t, records[0], "inst_e2e")
 }
 
 // The reviewer's case: the wrapper is gone (pty-host killed it 750 ms after
@@ -200,6 +212,7 @@ test_sandbox_reap_finishes_a_box_whose_wrapper_died :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(records[0], want), "record has %s: %s", want, records[0])
 	}
 	expect_log_file(t, records[0])
+	expect_record_json(t, records[0], "inst_orphan")
 	// Nothing left: a second reap is a no-op.
 	testing.expect_value(t, ctl_sandbox_reap({"--instance", "inst_orphan", "--container", "heimdall-inst_orphan", "--log-dir", b.logs, "--podman", b.podman}), 0)
 	testing.expect_value(t, len(fake_box_records(b, "inst_orphan")), 1)

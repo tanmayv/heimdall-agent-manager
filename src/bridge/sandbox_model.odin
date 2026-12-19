@@ -102,7 +102,7 @@ sandbox_model_upstream_headers :: proc(b: ^Sandbox_Boundary, box: []httpc.Header
 		if strings.has_prefix(strings.to_lower(h.name, context.temp_allocator), "proxy-") do continue
 		append(&out, h)
 	}
-	if b.cred_header != "" do append(&out, httpc.Header{name = b.cred_header, value = b.cred_value})
+	if header, value := bridge_sandbox_boundary_credential(b); header != "" do append(&out, httpc.Header{name = header, value = value})
 	return out[:]
 }
 
@@ -279,7 +279,9 @@ bridge_sandbox_model_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunnel
 		url, uerr := httpc.parse_url(upstream_text)
 		ctype := "application/json"
 		for h in req.headers do if strings.equal_fold(h.name, "content-type") && h.value != "" do ctype = h.value
+		bridge_sandbox_boundary_refresh_credential(b, bridge_sandbox_now_ms())
 		up_headers := sandbox_model_upstream_headers(b, req.headers)
+		defer for h in up_headers do if strings.equal_fold(h.name, b.cred_header) do sandbox_wipe_string(h.value)
 		if uerr != .None {
 			release_body(b, defer_release)
 			_ = sandbox_model_reply_error(st, 502, "api_error", "upstream URL is invalid", true)

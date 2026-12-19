@@ -54,16 +54,17 @@ RUN odin run tools/gen_static_skills -collection:odin_test=src -out:/tmp/gen_sta
 FROM ${NODE_IMAGE} AS runtime
 ARG HAM_APP_VERSION=
 ARG CLAUDE_CODE_VERSION=2.1.352
+# bash: Claude Code's Bash tool needs bash or zsh (it refuses busybox sh).
 # git: the box clone and bundle export; ca-certificates: TLS through the egress
 # proxy; tini: reaps the CLI's children under `podman run -it`.
 # The optional tools (src/bridge/sandbox_tools.json: python3, ripgrep, jq, make;
 # npm comes with the base) are installed here, and a project's tool profile
 # decides which stay visible: the bridge masks the rest at launch (§5.11).
 # hadolint ignore=DL3018
-RUN apk add --no-cache ca-certificates git tini python3 py3-pip ripgrep jq make \
+RUN apk add --no-cache bash ca-certificates git tini python3 py3-pip ripgrep jq make \
     && npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
-    && adduser -D -u 1001 -h /home/box -s /bin/sh box \
+    && adduser -D -u 1001 -h /home/box -s /bin/bash box \
     && mkdir -p /agent/run /work /out /host-objects /run/heimdall /etc/claude-code \
     && chown box:box /work /out
 # The build fails unless the catalog covers every copy of every optional tool.

@@ -114,6 +114,10 @@ test_sandbox_spawn_argv_outcomes :: proc(t: ^testing.T) {
 	defer sync.unlock(&sandbox_event_test_mu)
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
+	// The Linux path (sandbox_vm_test.odin covers the macOS one).
+	saved_vm := sandbox_launch_in_vm
+	defer sandbox_launch_in_vm = saved_vm
+	sandbox_launch_in_vm = false
 	_, none := bridge_sandbox_spawn_argv("inst_unregistered", []string{"/usr/local/bin/claude"}, allocator = context.temp_allocator)
 	testing.expect_value(t, none, Sandbox_Spawn_Outcome.Host)
 	d, _ := contracts.provider_descriptor("claude")

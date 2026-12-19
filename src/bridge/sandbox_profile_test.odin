@@ -108,10 +108,12 @@ test_sandbox_profile_catalog_matches_image :: proc(t: ^testing.T) {
 	testing.expect(t, len(catalog.tools) >= 5, "catalog lists the optional tools")
 	apk_line := ""
 	for line in strings.split_lines(SANDBOX_DOCKERFILE, context.temp_allocator) {
-		if strings.contains(line, "apk add --no-cache ca-certificates git tini") do apk_line = line
+		if strings.contains(line, "apk add --no-cache") && strings.contains(line, " tini ") do apk_line = line
 	}
 	testing.expect(t, apk_line != "", "runtime apk line found")
 	apk_words := strings.fields(apk_line, context.temp_allocator)
+	// Claude Code's Bash tool refuses busybox sh: the box needs bash.
+	testing.expect(t, contains_str(apk_words, "bash"), "the runtime image installs bash")
 	names := make(map[string]bool, context.temp_allocator)
 	for tool in catalog.tools {
 		testing.expectf(t, !(tool.name in names), "%s listed once", tool.name)
@@ -156,6 +158,9 @@ test_sandbox_profile_spawn_applies_profile :: proc(t: ^testing.T) {
 	defer sync.unlock(&sandbox_event_test_mu)
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
+	saved_vm := sandbox_launch_in_vm
+	defer sandbox_launch_in_vm = saved_vm
+	sandbox_launch_in_vm = false
 	root := fmt.tprintf("/tmp/sbx-profile-%d", os.get_pid())
 	_ = os.remove_all(root)
 	defer os.remove_all(root)

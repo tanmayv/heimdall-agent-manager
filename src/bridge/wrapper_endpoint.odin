@@ -227,7 +227,7 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 			case .Attached:
 				proxy_owned = true
 				return
-			case .Refused:
+			case .Refused, .Granted:
 				return
 			}
 			bridge_local_request_peer, bridge_local_request_peer_set = client, true

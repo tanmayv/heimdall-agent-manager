@@ -70,6 +70,12 @@ Sandbox_Boundary :: struct {
 	mode:          Sandbox_Credential_Mode,
 	cred_header:   string, // heap
 	cred_value:    string, // heap; the real credential, host memory only
+	// OAuth from the provider's host login (sandbox_host_login.odin): where to
+	// re-read it near expiry. Heap strings; zero value = not from a host login.
+	login:           Sandbox_Host_Login_Ref,
+	cred_expires_ms: i64, // 0 = unknown
+	login_checked_ms: i64,
+	login_refreshing: bool,
 	rpm:           int,
 	token_cap:     i64,
 	mutex:         sync.Mutex,
@@ -130,12 +136,12 @@ bridge_sandbox_boundary_release :: proc(b: ^Sandbox_Boundary) {
 	sandbox_wipe_string(b.cred_value)
 	delete(b.cred_value, heap)
 	delete(b.cred_header, heap)
+	sandbox_host_login_ref_free(b.login, heap)
 	sandbox_profile_free({tools_allow = b.tools_allow, ham_ctl_allow = b.ham_ctl_allow, provider_settings = b.provider_settings})
 	sandbox_services_free(b.services)
 	free(b, heap)
 }
 
-@(private = "file")
 sandbox_wipe_string :: proc(s: string) {
 	if len(s) == 0 do return
 	bytes := transmute([]byte)s
@@ -315,7 +321,6 @@ bridge_sandbox_egress_host_allowed :: proc(b: ^Sandbox_Boundary, host: string) -
 
 // sandbox_env_lookup: the launch env (KEY=VALUE) first, then the bridge's own
 // environment (a provider profile env, or the bridge service env).
-@(private = "file")
 sandbox_env_lookup :: proc(env: []string, name: string) -> string {
 	if name == "" do return ""
 	for kv in env {
@@ -324,9 +329,11 @@ sandbox_env_lookup :: proc(env: []string, name: string) -> string {
 	return strings.trim_space(os.get_env(name, context.temp_allocator))
 }
 
-// bridge_sandbox_boundary_set_credential picks the model credential from the
-// host launch env: the API key (formal path) when present; otherwise, only with
-// [bridge].sandbox_model_oauth, the OAuth token. A value that is itself a
+// bridge_sandbox_boundary_set_credential picks the model credential: the API
+// key from the host launch env (formal path) when present; otherwise, with
+// [bridge].sandbox_model_oauth (default on), the OAuth token from oauth_env in
+// the launch env, else from the provider's existing host login (Keychain or
+// credentials file, sandbox_host_login.odin). A value that is itself a
 // placeholder never counts. Returns the mode (None = nothing usable).
 bridge_sandbox_boundary_set_credential :: proc(b: ^Sandbox_Boundary, env: []string, allow_oauth: bool) -> Sandbox_Credential_Mode {
 	m := b.model
@@ -334,11 +341,23 @@ bridge_sandbox_boundary_set_credential :: proc(b: ^Sandbox_Boundary, env: []stri
 	heap := runtime.heap_allocator()
 	header, value: string
 	mode := Sandbox_Credential_Mode.None
+	login: Sandbox_Host_Login_Ref
+	expires_ms: i64
+	login_token: string // heap, wiped below
 	if key := sandbox_env_lookup(env, m.api_key_env); key != "" && key != contracts.SANDBOX_MODEL_PLACEHOLDER && m.api_key_header != "" {
 		header, value, mode = m.api_key_header, key, .Api_Key
 	} else if allow_oauth {
 		if tok := sandbox_env_lookup(env, m.oauth_env); tok != "" && tok != m.oauth_placeholder {
 			header, value, mode = "authorization", strings.concatenate({"Bearer ", tok}, context.temp_allocator), .OAuth
+		} else if ref, has_ref := sandbox_host_login_ref(m.host_login, env, heap); has_ref {
+			tok2, exp, read_ok := sandbox_host_login_read(m.host_login, ref)
+			if read_ok && tok2 != m.oauth_placeholder {
+				login_token, expires_ms, login = tok2, exp, ref
+				header, value, mode = "authorization", strings.concatenate({"Bearer ", tok2}, context.temp_allocator), .OAuth
+			} else {
+				if read_ok { sandbox_wipe_string(tok2); delete(tok2, heap) }
+				sandbox_host_login_ref_free(ref, heap)
+			}
 		}
 	}
 	sync.mutex_lock(&b.mutex)
@@ -346,11 +365,66 @@ bridge_sandbox_boundary_set_credential :: proc(b: ^Sandbox_Boundary, env: []stri
 	sandbox_wipe_string(b.cred_value)
 	delete(b.cred_value, heap)
 	delete(b.cred_header, heap)
+	sandbox_host_login_ref_free(b.login, heap)
 	b.cred_header = strings.clone(header, heap)
 	b.cred_value = strings.clone(value, heap)
 	b.mode = mode
+	b.login = login
+	b.cred_expires_ms = expires_ms
+	b.login_checked_ms = bridge_sandbox_now_ms()
 	if mode == .OAuth do sandbox_wipe_string(value) // the temp concatenation
+	if login_token != "" { sandbox_wipe_string(login_token); delete(login_token, heap) }
 	return mode
+}
+
+// bridge_sandbox_boundary_refresh_credential re-reads a host-login credential
+// that is near (or past) its expiry, at most every SANDBOX_HOST_LOGIN_RECHECK_MS
+// and by one request at a time, so the endpoint picks up the token the host CLI
+// refreshed. It never refreshes the login itself. A failed read keeps the old
+// token (upstream then answers 401 and the agent sees it).
+bridge_sandbox_boundary_refresh_credential :: proc(b: ^Sandbox_Boundary, now_ms: i64) {
+	if b == nil do return
+	heap := runtime.heap_allocator()
+	ref: Sandbox_Host_Login_Ref
+	{
+		sync.mutex_lock(&b.mutex)
+		defer sync.mutex_unlock(&b.mutex)
+		if b.mode != .OAuth || (b.login.keychain_service == "" && b.login.file == "") || b.login_refreshing do return
+		if b.cred_expires_ms > 0 && now_ms < b.cred_expires_ms - SANDBOX_HOST_LOGIN_REFRESH_AHEAD_MS do return
+		if now_ms - b.login_checked_ms < SANDBOX_HOST_LOGIN_RECHECK_MS do return
+		b.login_refreshing = true
+		b.login_checked_ms = now_ms
+		ref = Sandbox_Host_Login_Ref{
+			keychain_service = strings.clone(b.login.keychain_service, heap),
+			account = strings.clone(b.login.account, heap),
+			file = strings.clone(b.login.file, heap),
+		}
+	}
+	defer sandbox_host_login_ref_free(ref, heap)
+	tok, exp, ok := sandbox_host_login_read(b.model.host_login, ref)
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	b.login_refreshing = false
+	if !ok || tok == b.model.oauth_placeholder {
+		if ok { sandbox_wipe_string(tok); delete(tok, heap) }
+		return
+	}
+	bearer := strings.concatenate({"Bearer ", tok}, heap)
+	sandbox_wipe_string(tok)
+	delete(tok, heap)
+	sandbox_wipe_string(b.cred_value)
+	delete(b.cred_value, heap)
+	b.cred_value = bearer
+	b.cred_expires_ms = exp
+}
+
+// bridge_sandbox_boundary_credential copies the injected header under the
+// boundary lock (a refresh may swap it). The value is in temp memory; the
+// caller wipes it after the request is sent.
+bridge_sandbox_boundary_credential :: proc(b: ^Sandbox_Boundary) -> (header, value: string) {
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	return strings.clone(b.cred_header, context.temp_allocator), strings.clone(b.cred_value, context.temp_allocator)
 }
 
 // bridge_sandbox_box_env is the env a box gets for its routes out: the proxy

@@ -32,6 +32,7 @@ Sandbox_Attach_Outcome :: enum {
 	Not_Attach, // another method: serve the line normally
 	Attached,   // the channel owns the socket now
 	Refused,    // an attach that failed: close the connection, never serve it
+	Granted,    // macOS: the stream grant was sent; close the connection
 }
 
 // What the spawn path does with an instance's provider argv.
