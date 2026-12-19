@@ -312,6 +312,19 @@ ctl_shell_join :: proc(words: []string, allocator := context.temp_allocator) -> 
 	return strings.join(q, " ", allocator)
 }
 
+// ctl_sandbox_vm_sock_name: <instance>-<16 random hex>, unique per launch.
+ctl_sandbox_vm_sock_name :: proc(instance: string) -> string {
+	nonce: [8]byte
+	crypto.rand_bytes(nonce[:])
+	hex := "0123456789abcdef"
+	out: [16]byte
+	for b, i in nonce {
+		out[2 * i] = hex[b >> 4]
+		out[2 * i + 1] = hex[b & 0xf]
+	}
+	return strings.concatenate({instance, "-", string(out[:])}, context.temp_allocator)
+}
+
 // ctl_sandbox_vm_launch_remote is the PTY session's remote command.
 ctl_sandbox_vm_launch_remote :: proc(vm: Ctl_Sandbox_VM, sock_name: string, podman_command: []string) -> string {
 	words := make([dynamic]string, context.temp_allocator)
@@ -368,7 +381,8 @@ ctl_sandbox_vm_hold_start :: proc(vm: Ctl_Sandbox_VM, sock_name: string, g: Ctl_
 		os.close(in_r); os.close(in_w)
 		return
 	}
-	proc_, start_err := os.process_start({command = argv, stdin = in_r, stdout = out_w})
+	// stderr goes to the agent's terminal, so a VM-side refusal is visible there.
+	proc_, start_err := os.process_start({command = argv, stdin = in_r, stdout = out_w, stderr = os.stderr})
 	os.close(in_r)
 	os.close(out_w)
 	defer os.close(out_r)
@@ -427,9 +441,7 @@ ctl_sandbox_launch_vm :: proc(vm: Ctl_Sandbox_VM, instance, container, log_dir: 
 		fmt.eprintln("sandbox launch: the bridge refused the sandbox channel (no pending sandbox launch for this instance)")
 		return 1
 	}
-	nonce: [8]byte
-	crypto.rand_bytes(nonce[:])
-	sock_name := fmt.tprintf("%s-%x", instance, nonce[:])
+	sock_name := ctl_sandbox_vm_sock_name(instance)
 	hold, holding := ctl_sandbox_vm_hold_start(vm, sock_name, grant)
 	ctl_sandbox_wipe_string(grant.secret)
 	if !holding {

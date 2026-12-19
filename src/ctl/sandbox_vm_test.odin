@@ -51,6 +51,8 @@ test_sandbox_vm_hold_line_parse :: proc(t: ^testing.T) {
 @(test)
 test_sandbox_vm_names_quoting_and_ssh_args :: proc(t: ^testing.T) {
 	testing.expect(t, ctl_sandbox_vm_name_ok("inst_a-0123abcd"), "generated name")
+	gen := ctl_sandbox_vm_sock_name("inst_a")
+	testing.expectf(t, ctl_sandbox_vm_name_ok(gen) && len(gen) == len("inst_a-") + 16 && gen != ctl_sandbox_vm_sock_name("inst_a"), "per-launch name %q", gen)
 	for bad in ([]string{"", "../x", "a/b", "a b", "a;b", strings.repeat("a", 97, context.temp_allocator)}) {
 		testing.expectf(t, !ctl_sandbox_vm_name_ok(bad), "%q refused", bad)
 	}

@@ -2,6 +2,7 @@
 package main
 
 import "core:c"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -320,11 +321,25 @@ Ctl_Sandbox_Record :: struct {
 ctl_sandbox_record :: proc(log_dir: string, r: Ctl_Sandbox_Record) {
 	if log_dir == "" do return
 	path := fmt.tprintf("%s/%s.jsonl", strings.trim_right(log_dir, "/"), r.instance)
-	box_exit := fmt.tprintf("%d", r.box_exit) if r.inspected else "null"
-	client_exit := fmt.tprintf("%d", r.client_exit) if !r.reaped else "null"
-	line := fmt.tprintf(`{"instance":"%s","container":"%s","started_ms":%d,"duration_ms":%d,"exit_code":%s,"client_exit_code":%s,"oom_killed":%v,"timed_out":%v,"stopped":%v,"reaped":%v,"log_file":"%s"}` + "\n",
-		r.instance, r.container, time.to_unix_nanoseconds(r.started) / 1_000_000, time.duration_milliseconds(time.since(r.started)),
-		box_exit, client_exit, r.oom_killed, r.timed_out, r.stopped, r.reaped, r.log_file)
+	// json.marshal, not fmt: fmt reads "{" as format syntax (the record came out
+	// as "%!(MISSING CLOSE BRACE)..." and the bridge could not parse it).
+	Line :: struct {
+		instance, container:          string,
+		started_ms, duration_ms:      i64,
+		exit_code, client_exit_code:  Maybe(int),
+		oom_killed, timed_out, stopped, reaped: bool,
+		log_file:                     string,
+	}
+	l := Line{
+		instance = r.instance, container = r.container,
+		started_ms = time.to_unix_nanoseconds(r.started) / 1_000_000, duration_ms = i64(time.duration_milliseconds(time.since(r.started))),
+		oom_killed = r.oom_killed, timed_out = r.timed_out, stopped = r.stopped, reaped = r.reaped, log_file = r.log_file,
+	}
+	if r.inspected do l.exit_code = r.box_exit
+	if !r.reaped do l.client_exit_code = r.client_exit
+	data, merr := json.marshal(l, allocator = context.temp_allocator)
+	if merr != nil do return
+	line := strings.concatenate({string(data), "\n"}, context.temp_allocator)
 	fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.WRONLY, .CREAT, .APPEND}, {.IRUSR, .IWUSR})
 	if fd < 0 do return
 	defer posix.close(fd)

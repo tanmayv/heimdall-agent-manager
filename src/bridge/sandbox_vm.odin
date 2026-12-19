@@ -181,7 +181,9 @@ sandbox_vm_inspect :: proc(podman, machine: string) -> (Sandbox_VM_Inspect, bool
 	out, ok := sandbox_vm_runner({podman, "machine", "inspect", "--format", SANDBOX_VM_INSPECT_FORMAT, "--", machine})
 	defer delete(out)
 	if !ok do return {}, false
-	return bridge_sandbox_vm_parse_inspect(out)
+	// The parsed fields point into `out`: copy them before it is freed.
+	vi, parsed := bridge_sandbox_vm_parse_inspect(strings.clone(out, context.temp_allocator))
+	return vi, parsed
 }
 
 // sandbox_vm_helpers_alive: a previous VM's gvproxy/krunkit is still exiting.
@@ -329,7 +331,7 @@ sandbox_vm_extract_helper :: proc(vm: ^Sandbox_VM, image_ref: string) -> bool {
 	if !script_ok do return false
 	out, extracted := sandbox_vm_runner(bridge_sandbox_vm_ssh_args(vm^, script))
 	defer delete(out)
-	f := strings.fields(strings.trim_space(out), context.temp_allocator)
+	f := strings.fields(strings.trim_space(strings.clone(out, context.temp_allocator)), context.temp_allocator)
 	if !extracted || len(f) != 2 || len(f[1]) != 64 {
 		fmt.println("bridge sandbox: cannot extract ham-ctl from", image_ref, "in the Podman VM")
 		return false
