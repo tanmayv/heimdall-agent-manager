@@ -209,11 +209,12 @@ hosted_browser_test_dir :: proc(name: string) -> string {
 
 // One ledger entry as JSON. fmt reads braces in a format string as syntax: concatenate.
 @(private = "file")
-hosted_browser_entry_json :: proc(id_digit, target, owner, profile: string, port: u16, adopted := false, holder := "") -> string {
+hosted_browser_entry_json :: proc(id_digit, target, owner, profile: string, port: u16, adopted := false, holder := "", agent_opened := false) -> string {
 	return strings.concatenate({
 		`{"session_id":"`, strings.repeat(id_digit, 32, context.temp_allocator), `","target":"`, target, `","owner":"`, owner,
 		`","instance":"inst_a","run_count":1,"holder_kind":"`, holder, `","holder_id":"`, "viewer_1" if holder == "viewer" else "",
-		`","adopted":`, "true" if adopted else "false", `,"profile":"`, profile, `","port":`, fmt.tprint(port), `}`,
+		`","adopted":`, "true" if adopted else "false", `,"agent_opened":`, "true" if agent_opened else "false",
+		`,"profile":"`, profile, `","port":`, fmt.tprint(port), `}`,
 	}, context.temp_allocator)
 }
 
@@ -932,4 +933,136 @@ test_browser_ledger_holder_change_written_on_receive :: proc(t: ^testing.T) {
 	testing.expect(t, browser_hub_receive(take, hosted_browser_idle_start, hosted_browser_owner))
 	raw, read_err := os.read_entire_file(ledger, context.temp_allocator)
 	testing.expect(t, read_err == nil && strings.contains(string(raw), `"holder_kind":"viewer"`) && strings.contains(string(raw), `"holder_id":"viewer_1"`), string(raw))
+}
+
+// ── REQ-HP-9: a restored agent session waits for the first agent pass ───────
+
+@(private = "file")
+hosted_browser_agent_live :: proc(instance: string, run_count: int) -> bool { return instance == "inst_a" && run_count == 1 }
+
+@(private = "file")
+hosted_browser_agent_stopped :: proc(_: string, _: int) -> bool { return false }
+
+@(private = "file")
+hosted_browser_session_state :: proc(id: string) -> (found: bool, end_reason: string, close_queued: bool) {
+	sync.mutex_guard(&browser_mu)
+	s := browser_find_locked(id)
+	if s == nil do return
+	found, end_reason = true, strings.clone(s.end_reason, context.temp_allocator)
+	for c in s.commands do if c.action == "close" do close_queued = true
+	return
+}
+
+// The drill's N1 (iss_18f295096843451d): the ledger take-back restores an agent-opened session before
+// the hosted agent pass re-adopted its agent. The hub loop's sweep must not end it (and close its tab)
+// for liveness then; once the pass completed it ends the sessions of agents that really stopped.
+@(test)
+test_browser_restored_agent_session_waits_for_the_agent_pass :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	hosted_browser_sessions_clear()
+	defer hosted_browser_sessions_clear()
+	browser_ledger_reset()
+	defer browser_ledger_reset()
+	hosted_gate_reset() // a fresh bridge process: the first hosted pass has not completed
+	defer hosted_gate_reset()
+	dir := hosted_browser_test_dir("agentpass")
+	defer vcs_test_rm(dir)
+	profile := fmt.tprintf("%s/profile", dir)
+	cdp := Fake_CDP{profile = profile, targets = {"AGENTOPEN01"}}
+	if !testing.expect(t, fake_cdp_start(&cdp)) do return
+	defer fake_cdp_destroy(&cdp)
+	ledger := fmt.tprintf("%s/browser-sessions.json", dir)
+	// The PTY agent's `ham-ctl browser open`, a viewer holding control, as the previous process left it.
+	hosted_browser_ledger_write(ledger, hosted_browser_entry_json("8", "AGENTOPEN01", "owner_1", profile, u16(cdp.port), holder = "viewer", agent_opened = true))
+	browser_ledger_init(ledger)
+	id := strings.repeat("8", 32, context.temp_allocator)
+
+	// The take-back wins the race: the session is restored while the gate is still closed.
+	done, pass := browser_ledger_reconcile(hosted_browser_idle_start, hosted_browser_owner)
+	testing.expectf(t, !done && pass.restored == 1, "%v", pass)
+	sync.mutex_lock(&browser_mu)
+	restored := browser_find_locked(id)
+	restored_ok := restored != nil && restored.agent_opened && restored.instance == "inst_a" && restored.run_count == 1
+	sync.mutex_unlock(&browser_mu)
+	if !testing.expect(t, restored_ok, "the agent-opened session was taken back") do return
+
+	// Hub-loop turns before the agent pass, with the production liveness check (the agent is not
+	// adopted, so not live yet): the session is kept, attaching and after it opened.
+	for _ in 0 ..< 3 do stream_share_sweep()
+	found, reason, close_queued := hosted_browser_session_state(id)
+	testing.expect(t, found && reason == "" && !close_queued, "kept while attaching")
+	sync.mutex_lock(&browser_mu)
+	if s := browser_find_locked(id); s != nil {
+		s.opened = true
+		browser_ledger_session_opened_locked(s)
+	}
+	sync.mutex_unlock(&browser_mu)
+	for _ in 0 ..< 3 do stream_share_sweep()
+	found, reason, close_queued = hosted_browser_session_state(id)
+	testing.expectf(t, found && reason == "" && !close_queued, "kept once open, before the agent pass (end_reason %q)", reason)
+	testing.expect(t, !fake_cdp_was_closed(&cdp, "AGENTOPEN01"), "its tab is not closed")
+	browser_ledger_flush()
+	raw, _ := os.read_entire_file(ledger, context.temp_allocator)
+	testing.expect(t, strings.contains(string(raw), `"AGENTOPEN01"`), string(raw))
+
+	// The first hosted pass completes and re-adopted the agent: the session survives the sweep.
+	hosted_gate_record(true, false)
+	testing.expect(t, hosted_gate_open())
+	stream_share_sweep(hosted_browser_agent_live)
+	found, reason, close_queued = hosted_browser_session_state(id)
+	testing.expect(t, found && reason == "" && !close_queued, "a live agent keeps its session after the pass")
+	sync.mutex_lock(&browser_mu)
+	holder_kept := false
+	if s := browser_find_locked(id); s != nil do holder_kept = s.control.holder.kind == contracts.BROWSER_HOLDER_VIEWER && s.control.holder.id == "viewer_1"
+	sync.mutex_unlock(&browser_mu)
+	testing.expect(t, holder_kept, "the viewer keeps control")
+
+	// After the pass, a truly stopped agent's session still ends, and its tab is asked to close.
+	stream_share_sweep(hosted_browser_agent_stopped)
+	found, reason, close_queued = hosted_browser_session_state(id)
+	testing.expect(t, found, "the session stays findable until the hub loop frees it")
+	testing.expect_value(t, reason, "instance_ended")
+	testing.expect(t, close_queued, "its tab is closed")
+}
+
+// A restored session whose agent did not survive the restart: kept until the pass, ended on the first
+// sweep after it with the production liveness check (no runtime record for the instance).
+@(test)
+test_browser_restored_session_of_a_gone_agent_ends_after_the_agent_pass :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	sync.mutex_lock(&browser_test_registry_mu)
+	defer sync.mutex_unlock(&browser_test_registry_mu)
+	hosted_browser_sessions_clear()
+	defer hosted_browser_sessions_clear()
+	browser_ledger_reset()
+	defer browser_ledger_reset()
+	hosted_gate_reset()
+	defer hosted_gate_reset()
+	dir := hosted_browser_test_dir("agentgone")
+	defer vcs_test_rm(dir)
+	profile := fmt.tprintf("%s/profile", dir)
+	cdp := Fake_CDP{profile = profile, targets = {"AGENTSHARE1"}}
+	if !testing.expect(t, fake_cdp_start(&cdp)) do return
+	defer fake_cdp_destroy(&cdp)
+	ledger := fmt.tprintf("%s/browser-sessions.json", dir)
+	// An agent's shared tab (`ham-ctl stream share`): adopted, so its end detaches and leaves the tab.
+	hosted_browser_ledger_write(ledger, hosted_browser_entry_json("6", "AGENTSHARE1", "owner_1", profile, u16(cdp.port), adopted = true))
+	browser_ledger_init(ledger)
+	id := strings.repeat("6", 32, context.temp_allocator)
+	_, pass := browser_ledger_reconcile(hosted_browser_idle_start, hosted_browser_owner)
+	testing.expectf(t, pass.restored == 1, "%v", pass)
+
+	stream_share_sweep()
+	found, reason, _ := hosted_browser_session_state(id)
+	testing.expect(t, found && reason == "", "not judged before the agent pass")
+
+	hosted_gate_record(true, false)
+	stream_share_sweep()
+	found, reason, _ = hosted_browser_session_state(id)
+	testing.expect(t, found, "the session stays findable until the hub loop frees it")
+	testing.expect_value(t, reason, "instance_ended")
 }

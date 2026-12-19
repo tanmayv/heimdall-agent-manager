@@ -109,7 +109,11 @@ tab. Desktop sessions are not recorded (their pages are the desktop app's).
   (`BROWSER_RESTORED_VIEWER_GRACE`), control is released.
 - Agent sessions (`ham-ctl browser open`) and shared agent tabs are restored
   with their instance and run; `stream_share_sweep` ends them as usual once
-  that run is gone.
+  that run is gone. The sweep judges nothing before the first hosted pass
+  completed (`hosted_gate_open()`, REQ-HP-9): only the hosted agent pass gives
+  a surviving agent its runtime state back, and the take-back above can
+  restore that agent's session first. Sessions of agents that did not survive
+  end on the first hub-loop turn after the pass.
 - While tabs are pending or being restored, `browser_shared_users` counts them,
   so mode settling never closes the browser they live in.
 

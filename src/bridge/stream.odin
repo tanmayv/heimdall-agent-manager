@@ -148,7 +148,15 @@ stream_share_stop :: proc(session_id, instance: string, run_count: int) -> bool 
 // Called from the hub loop: ends shares and agent-opened sessions
 // (`ham-ctl browser open`) whose agent instance stopped. The
 // liveness check runs outside browser_mu, which instance lookups must not nest.
-stream_share_sweep :: proc(instance_live := stream_instance_live) {
+//
+// REQ-HP-9: nothing is judged before the first hosted pass completed (gate_open, hosted_process.odin).
+// Until then a surviving agent is not live here yet: only the hosted agent pass gives an adopted child
+// its runtime state back (agent_hosted_restore), while the ledger take-back (browser_session_ledger.odin)
+// can restore that agent's session first. Ending it then would close a tab whose agent survived. No new
+// session can need the sweep while the gate is closed: agent starts are held and a share or open needs a
+// live instance. Restored sessions of agents that did not survive end on the first turn after the pass.
+stream_share_sweep :: proc(instance_live := stream_instance_live, gate_open := hosted_gate_open) {
+	if !gate_open() do return
 	Candidate :: struct {id, instance: string, run_count: int}
 	candidates: [contracts.BROWSER_MAX_SESSIONS_PER_BRIDGE]Candidate
 	count := 0
