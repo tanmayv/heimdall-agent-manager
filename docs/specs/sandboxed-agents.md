@@ -351,6 +351,18 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Persisted before removal:** container stdout/stderr, exit code, OOM/limit flags and the egress log. They're kept under the bridge state dir. Proposed retention: **14 days or 200 MB per bridge**, whichever is hit first (**open: user to confirm**).
 - **Diagnosability:** the `sandbox_events` timeline (§5.10) answers "why hasn't my agent picked it up / why did it die".
 
+- **Automatic relaunch (REQ-SBX-RES-1, R2):**
+  - When a sandboxed agent that holds a lease stops, the hub parks the lease as `agent_not_running` and relaunches the same instance by itself (`src/hub/service/taskv2/recovery_sandbox.odin`).
+  - Budget: up to **3 restarts in 30 minutes**, after 30 s, 2 min and 10 min. Host-mode agents keep the single restart after 2 min.
+  - The cause comes from the box's own events (`sandbox_events`, plaintext kind and decision): `stop`/failed → crash, `limit_hit`/killed → OOM, `limit_hit`/timeout → wall clock.
+  - A `launch_failed`/refused is deterministic (image, VM, helper, credential or policy), so it is not retried. A second OOM in the window is not retried either. Both go straight to the recovery task or escalation.
+  - Each restart is a `recovery_restarted` task event carrying `sandbox_cause`, `sandbox_restart` and `sandbox_restarts_max`. The lost attempt does not count against the task's budget.
+  - **Soloists:** when the same durable agent also coordinates the chain from the host, the sandboxed work instance is still restarted itself. It is never treated as the coordinator's own outage.
+  - **Bridge restart:** the start-up reap of a leftover box closes that instance's PTY session (it survives in `ham-pty-host`) and reports the instance `stopped`. The hub then parks the lease and relaunches the agent.
+  - **Verified on the Mac (2026-12-20), with no user action:**
+    - Box killed: blocked in 2 s, restarted at 30 s, attempt 2 leased at 48 s.
+    - Bridge restarted: box reaped, restarted at 30 s, attempt 2 leased at 47 s.
+
 ### 5.8 Hardening and limits (G4, G5)
 - **Container flags:** `--userns=keep-id` (rootless; documented mapping), `--cap-drop=all`, `--security-opt no-new-privileges`, `--read-only` rootfs with tmpfs for `/tmp` and `$HOME`, no `--device`, the default seccomp profile, no Docker or Podman socket.
 - **Limits:** `--cpus`, `--memory` (no swap), `--pids-limit`, and a **wall-clock cap** per launch enforced by the launcher. The defaults are in `.ninjy/sandbox.json` with user-set maximums.

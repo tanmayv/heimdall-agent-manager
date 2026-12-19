@@ -22,6 +22,9 @@ import jsonx "odin_test:lib/jsonx"
 //   oscillation, budget_exhausted -> recovery task at once
 //   agent_not_running             -> 2 min grace, one automatic restart, grace
 //                                    again, then a recovery task
+//   ... of a SANDBOXED agent      -> up to 3 restarts in 30 min (30 s / 2 min /
+//                                    10 min backoff); none for a refused launch
+//                                    or a repeated OOM (recovery_sandbox.odin)
 //   unplaceable                   -> 2 min grace, then a recovery task
 //   the machine is offline        -> never: its reconnect clears the block
 //
@@ -448,6 +451,9 @@ recovery_step :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: do
 	due := problem.since_ms + problem.grace_ms
 	// A restart gets its own grace before anything follows it.
 	if at := recovery_restarted_at(evs, problem.agent_id); problem.cause == .Agent_Not_Running && at >= 0 do due = max(due, at + problem.grace_ms)
+	// A sandboxed agent restarts on its own backoff (recovery_sandbox.odin).
+	sbx := recovery_sandbox_decision(svc, task, problem, evs, now)
+	if sbx.sandboxed && sbx.allowed do due = sbx.due_ms
 	if now < due {
 		recovery_arm_at(svc, task, due)
 		return .Waiting
@@ -462,7 +468,18 @@ recovery_step :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: do
 		if jsonx.extract_string(task.blocked_on_json, "cause", "", true, context.temp_allocator) == "bridge_offline" {
 			return recovery_answer_in_uow(svc, u, task, problem.agent_id, "recovery_bridge_online")
 		}
-		if !recovery_restarted(evs, problem.agent_id) {
+		if sbx.sandboxed {
+			// Bounded automatic restarts; a refusal, a repeated OOM or a spent
+			// budget goes on to the recovery path below.
+			if sbx.allowed {
+				// The failed instance is the sandboxed WORK instance, even when the
+				// same durable agent also coordinates the chain (a soloist: the
+				// coordinating instance runs on the host). Restart that instance;
+				// never treat it as the coordinator's own outage.
+				restarted := recovery_restart_in_uow(svc, u, chain, task, problem, coordinator, false, sandbox_exit_cause_name(sbx.cause), sbx.used + 1)
+				if restarted != .Waiting do return restarted
+			}
+		} else if !recovery_restarted(evs, problem.agent_id) {
 			restarted := recovery_restart_in_uow(svc, u, chain, task, problem, coordinator, for_coordinator)
 			if restarted != .Waiting do return restarted
 			// Not restartable (a person stopped it): the coordinator decides.
@@ -562,10 +579,16 @@ recovery_restarted :: proc(evs: []domain.Task_Event, agent_id: string) -> bool {
 }
 
 @(private = "file")
-recovery_record_restart :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id, target: string) -> bool {
+recovery_record_restart :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent_id, target: string, sandbox_cause := "", sandbox_restart := 0) -> bool {
 	p := json_begin()
 	json_str(&p, "agent_id", agent_id)
 	json_str(&p, "target", target)
+	if sandbox_restart > 0 {
+		// A sandboxed agent's bounded restart (recovery_sandbox.odin).
+		json_str(&p, "sandbox_cause", sandbox_cause)
+		json_int(&p, "sandbox_restart", i64(sandbox_restart))
+		json_int(&p, "sandbox_restarts_max", SANDBOX_RESTARTS_MAX)
+	}
 	_, _, ok, _ := record_event(svc, u, task, hub_actor(), EV_RECOVERY_RESTARTED, json_end(&p))
 	return ok
 }
@@ -574,7 +597,7 @@ recovery_record_restart :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent
 // matcher dispatch it, as Start agent does. Waiting = nothing may be restarted:
 // a person's stop is never overridden.
 @(private = "file")
-recovery_restart_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: domain.Task, problem: Recovery_Problem, coordinator: domain.Agent_Instance, for_coordinator: bool) -> Recovery_Step {
+recovery_restart_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: domain.Task, problem: Recovery_Problem, coordinator: domain.Agent_Instance, for_coordinator: bool, sandbox_cause := "", sandbox_restart := 0) -> Recovery_Step {
 	if for_coordinator {
 		if coordinator.stopped_by == agent.STOPPED_BY_USER do return .Waiting
 		if !recovery_record_restart(svc, u, task, problem.agent_id, "coordinator") do return .Failed
@@ -586,7 +609,7 @@ recovery_restart_in_uow :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain
 	target, startable, user_stopped, rerr := recovery_restart_target(svc, task, problem)
 	if rerr.code != .None do return .Failed
 	if user_stopped do return .Waiting
-	if !recovery_record_restart(svc, u, task, problem.agent_id, "agent") do return .Failed
+	if !recovery_record_restart(svc, u, task, problem.agent_id, "agent", sandbox_cause, sandbox_restart) do return .Failed
 	if startable {
 		queue_recovery_restart(svc, task.task_id, target)
 		recovery_arm_at(svc, task, now_ms(svc.clock) + RECOVERY_GRACE_SECONDS * 1000)

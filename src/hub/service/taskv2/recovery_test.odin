@@ -1185,3 +1185,183 @@ test_merge_conflict_fold_keeps_old_events :: proc(t: ^testing.T) {
 	fresh := fold_task(base, input)
 	testing.expect(t, fresh.state == .Ready && fresh.blocked_on_json == "", fresh.blocked_on_json)
 }
+
+// ---- R2: bounded auto-relaunch for sandboxed agents (recovery_sandbox.odin) ------
+
+@(private = "file")
+Rv_Sbx :: struct {
+	impl: sqlite.Sandbox_Event_Repo_SQLite,
+	repo: iface.Sandbox_Event_Repository,
+}
+
+// rv_sandbox wires the box audit repository and marks the instance's CURRENT
+// launch as sandboxed (re-run after a restart: a new run is a new launch).
+@(private = "file")
+rv_sandbox :: proc(fx: ^Fixture, sbx: ^Rv_Sbx, id: string) {
+	if fx.svc.sandbox_events == nil {
+		sbx.repo = sqlite.new_sandbox_event_repository(&sbx.impl, &fx.conn)
+		fx.svc.sandbox_events = &sbx.repo
+	}
+	inst, _, _ := iface.agent_get_instance(&fx.agents, id)
+	_ = iface.agent_set_instance_launch_mode(&fx.agents, inst.owner_user_id, id, domain.EXECUTION_MODE_SANDBOX, inst.run_count, "2026-12-20T00:00:00Z")
+}
+
+// rv_box_exit records the box's own exit events (what the bridge sends).
+@(private = "file")
+rv_box_exit :: proc(fx: ^Fixture, sbx: ^Rv_Sbx, id, kind, decision: string) {
+	evs := []domain.Sandbox_Event{{bridge_id = "br_1", agent_instance_id = id, kind = kind, decision = decision, count = 1, ts_ms = now_ms(&fx.clock), received_at = now_ms(&fx.clock)}}
+	_, _ = iface.sandbox_event_insert_batch(&sbx.repo, evs)
+}
+
+@(test)
+test_recovery_sandbox_exit_cause_precedence :: proc(t: ^testing.T) {
+	ev :: proc(kind, decision: string, ts: i64) -> domain.Sandbox_Event { return {kind = kind, decision = decision, ts_ms = ts} }
+	c, ooms := sandbox_exit_cause_of({ev("stop", "failed", 10), ev("limit_hit", "killed", 10), ev("stop", "killed", 10)}, 0)
+	testing.expect_value(t, c, Sandbox_Exit_Cause.Oom)
+	testing.expect_value(t, ooms, 1)
+	c, _ = sandbox_exit_cause_of({ev("limit_hit", "timeout", 10), ev("stop", "timeout", 10)}, 0)
+	testing.expect_value(t, c, Sandbox_Exit_Cause.Wall_Clock)
+	c, _ = sandbox_exit_cause_of({ev("stop", "failed", 10), ev("launch_failed", "refused", 10), ev("limit_hit", "killed", 10)}, 0)
+	testing.expect_value(t, c, Sandbox_Exit_Cause.Refused)
+	c, _ = sandbox_exit_cause_of({ev("stop", "failed", 10)}, 0)
+	testing.expect_value(t, c, Sandbox_Exit_Cause.Crash)
+	// Events before the window are ignored; an ok stop is no cause.
+	c, ooms = sandbox_exit_cause_of({ev("limit_hit", "killed", 5), ev("stop", "ok", 20)}, 10)
+	testing.expect_value(t, c, Sandbox_Exit_Cause.Unknown)
+	testing.expect_value(t, ooms, 0)
+}
+
+// A sandboxed agent that keeps crashing: restarts after 30 s, 2 min and 10 min
+// (each from its own block), then the normal recovery task opens.
+@(test)
+test_recovery_sandbox_restarts_with_backoff_then_opens :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_sbx_budget")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	sbx: Rv_Sbx
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	confirm_holder(fx, "inst_w1")
+	backoff := SANDBOX_RESTART_BACKOFF_MS
+	for n in 0..<SANDBOX_RESTARTS_MAX {
+		rv_sandbox(fx, &sbx, "inst_w1")
+		rv_box_exit(fx, &sbx, "inst_w1", "stop", "failed")
+		rv_kill(fx, "inst_w1")
+		testing.expectf(t, is_agent_not_running_block(get_task(fx, "task_1").blocked_on_json), "blocked before restart %d", n + 1)
+		wait := backoff[n] / 1000
+		rv_tick(fx, wait - 5)
+		testing.expectf(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED) == n, "no restart %d before its backoff (%d s)", n + 1, wait)
+		rv_tick(fx, 10)
+		testing.expectf(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED) == n + 1, "restart %d after %d s", n + 1, wait)
+	}
+	// The budget is spent: the next crash goes to the recovery task.
+	rv_sandbox(fx, &sbx, "inst_w1")
+	rv_box_exit(fx, &sbx, "inst_w1", "stop", "failed")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), SANDBOX_RESTARTS_MAX)
+	_, _, found := rv_task(fx, "task_1")
+	testing.expect(t, found && is_recovery_block(get_task(fx, "task_1").blocked_on_json), get_task(fx, "task_1").blocked_on_json)
+	// Each restart says why and which one it was.
+	evs, _ := iface.taskchain_list_events_by_task(&fx.repo, "task_1", "u1")
+	n := 0
+	for ev in evs do if ev.kind == EV_RECOVERY_RESTARTED {
+		n += 1
+		testing.expectf(t, strings.contains(ev.payload_json, `"sandbox_cause":"crash"`) && strings.contains(ev.payload_json, fmt.tprintf(`"sandbox_restart":%d`, n)), "restart payload: %s", ev.payload_json)
+	}
+	rv_expect_strict(t, fx, "task_1")
+	assert_projection_matches_fold(t, fx, chain.chain_id, "u1", "rv_sbx_budget")
+}
+
+// A refused box launch (image, VM, helper, credential, policy) is
+// deterministic: no automatic restart, straight to the recovery path.
+@(test)
+test_recovery_sandbox_refused_launch_never_restarts :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_sbx_refused")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	sbx: Rv_Sbx
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	confirm_holder(fx, "inst_w1")
+	rv_sandbox(fx, &sbx, "inst_w1")
+	rv_box_exit(fx, &sbx, "inst_w1", "launch_failed", "refused")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, 40)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 0)
+	rv_tick(fx, RECOVERY_GRACE_SECONDS)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 0)
+	_, _, found := rv_task(fx, "task_1")
+	testing.expect(t, found, "the recovery task opens without a restart")
+}
+
+// One OOM kill is retried; a second one in the window is the task's own
+// memory need, so it is not retried again.
+@(test)
+test_recovery_sandbox_second_oom_stops_restarting :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_sbx_oom")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	sbx: Rv_Sbx
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	confirm_holder(fx, "inst_w1")
+	rv_sandbox(fx, &sbx, "inst_w1")
+	rv_box_exit(fx, &sbx, "inst_w1", "limit_hit", "killed")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, 35)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
+	rv_sandbox(fx, &sbx, "inst_w1")
+	rv_box_exit(fx, &sbx, "inst_w1", "limit_hit", "killed")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
+	_, _, found := rv_task(fx, "task_1")
+	testing.expect(t, found, "the recovery task opens after the second OOM")
+}
+
+// A host-mode agent keeps the one restart (no sandbox launch recorded), even
+// with the audit repository wired.
+@(test)
+test_recovery_host_agent_keeps_one_restart :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_sbx_host")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	sbx: Rv_Sbx
+	sbx.repo = sqlite.new_sandbox_event_repository(&sbx.impl, &fx.conn)
+	fx.svc.sandbox_events = &sbx.repo
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	confirm_holder(fx, "inst_w1")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, 35)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 0)
+	rv_tick(fx, RECOVERY_GRACE_SECONDS)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, RECOVERY_GRACE_SECONDS + 5)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
+}
+
+// A soloist: the SAME durable agent coordinates (host instance, stopped by a
+// person) and works (sandboxed instance). The sandboxed worker's crash is
+// restarted on its backoff; it is not read as the coordinator's own outage
+// (found in the R2 real run on the Mac: it escalated coordinator_holds_ticket).
+@(test)
+test_recovery_sandbox_soloist_worker_is_restarted :: proc(t: ^testing.T) {
+	fx, log, chain, ok := rv_setup(t, "rv_sbx_solo")
+	defer lease_fixture_close(fx, log)
+	if !ok do return
+	sbx: Rv_Sbx
+	_ = publish_task(t, fx, chain, "task_1", brief = RV_BRIEF)
+	confirm_holder(fx, "inst_w1")
+	// The worker's agent also coordinates the chain from a host instance that
+	// a person stopped (as in the real run).
+	solo := chain
+	solo.coordinator_agent_instance_id = "inst_wc"
+	_, _, _ = iface.taskchain_save_chain(&fx.repo, solo)
+	seed_instance(fx, solo, "inst_wc", "agt_w", "br_1", "stopped", "coordinator")
+	rv_set_status(fx, "inst_wc", "stopped", "", agent.STOPPED_BY_USER)
+	rv_sandbox(fx, &sbx, "inst_w1")
+	rv_box_exit(fx, &sbx, "inst_w1", "stop", "failed")
+	rv_kill(fx, "inst_w1")
+	rv_tick(fx, 35)
+	testing.expect_value(t, count_events(fx, "task_1", EV_RECOVERY_RESTARTED), 1)
+	testing.expect(t, !strings.contains(get_task(fx, "task_1").blocked_on_json, "coordinator_holds_ticket"), get_task(fx, "task_1").blocked_on_json)
+}

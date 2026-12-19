@@ -33,7 +33,7 @@ EV_RECOVERY_RESOLVED  :: "recovery_resolved"  // {recovery_task_id, cause} — r
 EV_RECOVERY_ESCALATED :: "recovery_escalated" // {cause, reason, in_review, recovery_task_id?, previous_block?} — parked on the user; no recovery task is open
 // Audit-only kinds (no fold effect):
 EV_CREATED           :: "created"
-EV_RECOVERY_RESTARTED :: "recovery_restarted" // {agent_id, target} — the one automatic restart before a recovery task
+EV_RECOVERY_RESTARTED :: "recovery_restarted" // {agent_id, target[, sandbox_cause, sandbox_restart, sandbox_restarts_max]} — an automatic restart before a recovery task
 EV_UPDATED           :: "updated"            // {fields:[…]}
 EV_DEP_ADDED         :: "dep_added"          // {depends_on}
 EV_DEP_REMOVED       :: "dep_removed"        // {depends_on}
