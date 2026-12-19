@@ -480,13 +480,94 @@ try {
   await wait(() => window.fixture.activeDevice() === undefined);
   assert.equal(await evaluate(() => window.fixture.transcripts.length), beforeCommands, 'commands never enter the message sender');
 
+  // REQ-VOICE-LOCK-2/3: Speaker lock rejections and an unusable enrollment are visible in the call strip.
+  const notice = q('voice-speaker-lock-notice');
+  const posts = () => evaluate(() => window.fixture.transcripts.length);
+  const speakLocked = async match => {
+    const before = await evaluate(() => window.fixture.speakerChecks());
+    await evaluate(match => { window.fixture.speakerMatch(match); window.fixture.speakLong(); }, match);
+    await wait(before => window.fixture.speakerChecks() > before, before);
+  };
+  const lockedCall = async lock => {
+    await evaluate(lock => { void window.fixture.startSpeakerLockCall(lock); }, lock);
+    await q('voice-call-recipient').getByText('Call with Scout', { exact: true }).waitFor();
+    await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  };
+  const hangUp = async () => {
+    await q('voice-call-hangup-btn').click();
+    await wait(() => window.fixture.activeDevice() === undefined);
+  };
+  await lockedCall('valid');
+  assert.equal(await notice.count(), 0, 'a usable enrollment shows no Speaker lock caption');
+  const lockedPosts = await posts();
+  await speakLocked(false);
+  await notice.waitFor();
+  assert.equal(await notice.getAttribute('data-kind'), 'rejected');
+  await q('voice-speaker-lock-text').getByText('Speaker lock didn’t recognise your voice, so that wasn’t sent.').waitFor();
+  assert.equal(await posts(), lockedPosts, 'the rejected utterance is not sent');
+  assert.match(await evaluate(() => window.fixture.laptopDiagnostics()), /speaker[.]decision \{[^\n]*"result":"rejected","reason":"below threshold","score":0,"threshold":0[.]65/);
+  assert.equal(await q('voice-speaker-lock-reenroll').getAttribute('href'), '#/settings/voice?section=speaker-lock');
+  for (const id of ['voice-speaker-lock-reenroll', 'voice-speaker-lock-off']) {
+    const box = await q(id).boundingBox();
+    assert.ok(box.height >= (compact ? 44 : 24), id + ' hit target: ' + JSON.stringify(box));
+  }
+  assert.equal((await q('voice-speaker-lock-off').textContent()).trim(), 'Turn off for this call');
+  await fits('conversation-call-strip', 'button,a');
+  await q('fixture-composer-dock').screenshot({ path: path.join(dir, 'speaker-lock-hint.png'),
+    style: '[data-debug-id="fixture-device-switcher"] { visibility: hidden }' });
+  // Re-enroll is a real link to Settings > Voice; come back to the call afterwards.
+  await q('voice-speaker-lock-reenroll').click();
+  await wait(() => location.hash === '#/settings/voice?section=speaker-lock');
+  await q('fixture-route-scout').click();
+  // An accepted utterance clears the hint and is sent.
+  await speakLocked(true);
+  await notice.waitFor({ state: 'hidden' });
+  await wait(count => window.fixture.transcripts.length === count + 1, lockedPosts);
+  await q('voice-call-phase').getByText('Listening', { exact: true }).waitFor();
+  // Rate limit: another rejection inside 10 s does not bring the hint back.
+  await speakLocked(false);
+  await page.waitForTimeout(200);
+  assert.equal(await notice.count(), 0, 'at most one hint per 10 s');
+  await hangUp();
+
+  // Turn off for this call: later speech is sent without a speaker check.
+  await lockedCall('valid');
+  await speakLocked(false);
+  await notice.waitFor();
+  await q('voice-speaker-lock-off').click();
+  await notice.waitFor({ state: 'hidden' });
+  const checksBefore = await evaluate(() => window.fixture.speakerChecks());
+  const offPosts = await posts();
+  await evaluate(() => window.fixture.speakLong());
+  await wait(count => window.fixture.transcripts.length === count + 1, offPosts);
+  assert.equal(await evaluate(() => window.fixture.speakerChecks()), checksBefore);
+  await hangUp();
+
+  // An unusable enrollment warns at call start and the call runs unlocked.
+  await lockedCall('unusable');
+  await notice.waitFor();
+  assert.equal(await notice.getAttribute('data-kind'), 'unusable');
+  await q('voice-speaker-lock-text').getByText('Speaker lock is off for this call: no voice is enrolled. Re-enroll to use it again.').waitFor();
+  await fits('conversation-call-strip', 'button,a');
+  await q('fixture-composer-dock').screenshot({ path: path.join(dir, 'speaker-lock-unusable.png'),
+    style: '[data-debug-id="fixture-device-switcher"] { visibility: hidden }' });
+  const unusablePosts = await posts();
+  const unusableChecks = await evaluate(() => window.fixture.speakerChecks());
+  await evaluate(() => window.fixture.speakLong());
+  await wait(count => window.fixture.transcripts.length === count + 1, unusablePosts);
+  assert.equal(await evaluate(() => window.fixture.speakerChecks()), unusableChecks, 'speech is sent unlocked');
+  assert.match(await evaluate(() => window.fixture.laptopDiagnostics()), /WARN speaker[.]enrollment_unusable \{[^\n]*"reason":"missing embedding","fallback":"unlocked"/);
+  await q('voice-speaker-lock-dismiss').click();
+  await notice.waitFor({ state: 'hidden' });
+  await hangUp();
+
   const silero = await evaluate(() => window.fixture.probeSilero());
   assert.equal(silero, true, 'the playback reference worklet feeds the local Silero capture graph');
   const opus = await evaluate(() => window.fixture.probeOpus());
   if (opus) assert.ok(opus.pages > 3 && Math.abs(opus.seconds - 0.384) < 0.025, 'native Ogg/Opus matches source duration');
   assert.deepEqual(pageErrors, []);
-  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'spoken mute/unmute/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'same-device agent move, mute and routed replies', 'local Silero audio graph'],
-    opus, width, screenshots: 11, out: dir };
+  const result = { pass: true, scenarios: ['wake/type/speak/navigation/hangup', 'live caption/filter/send/discard', 'spoken mute/unmute/hangup', 'barge-in/echo/heard position', 'thinking/tool/typed stop-before-send', 'early delivery despite held POST', 'composer alignment at five widths', 'two-device handoff', 'same-device agent move, mute and routed replies', 'speaker lock hint/re-enroll/turn off/unusable fallback', 'local Silero audio graph'],
+    opus, width, screenshots: 13, out: dir };
   await fs.writeFile(path.join(dir, 'results.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {

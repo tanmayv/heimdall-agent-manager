@@ -65,6 +65,23 @@ export type TranscriptCaption =
   | { state: 'not-sent'; reason: TranscriptNotSentReason }
   /** Walkie-talkie mode: what you said so far, kept until you say "over". */
   | { state: 'held'; text: string };
+/** Why a saved Speaker lock enrollment cannot be used by this client. */
+export type SpeakerEnrollmentProblem = 'missing embedding' | 'model mismatch' | 'dimension mismatch' | 'invalid threshold';
+/**
+ * Speaker lock feedback under the call controls. `rejected`: the lock ignored
+ * an utterance (rate-limited, cleared on the next accepted one). `unusable`:
+ * the enrollment cannot be used, so this call runs unlocked.
+ */
+export type SpeakerLockNotice =
+  | { kind: 'rejected'; reason: 'below threshold' | 'speaker verification failed' }
+  | { kind: 'unusable'; reason: SpeakerEnrollmentProblem };
+export function speakerEnrollmentProblem(lock: VoiceSpeakerLock | undefined): SpeakerEnrollmentProblem | undefined {
+  const threshold = lock?.threshold ?? SPEAKER_THRESHOLD;
+  if (!lock?.embedding?.length) return 'missing embedding';
+  if (lock.model !== SPEAKER_MODEL) return 'model mismatch';
+  if (lock.dim !== SPEAKER_DIM || lock.embedding.length !== SPEAKER_DIM) return 'dimension mismatch';
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) return 'invalid threshold';
+}
 interface Active {
   target: CallTarget;
   since: number;
@@ -77,6 +94,7 @@ interface Active {
   walkieTalkie?: boolean;
   /** Held speech has waited WALKIE_HINT_MS in silence: remind the user to say "over". */
   walkieHint?: boolean;
+  speakerNotice?: SpeakerLockNotice;
 }
 export interface SpokenReply {
   conversationId: string;
@@ -138,6 +156,8 @@ const ACK_WINDOW = 64;
 const DEBUG_REPLY_BUFFER_UNITS = 1024 * 1024;
 const ECHO_TAIL_MS = 1500;
 const TRANSCRIPT_RESULT_MS = 5000;
+/** A Speaker lock rejection hint shows at most once per this interval, and for this long. */
+export const SPEAKER_HINT_MS = 10_000;
 /** Silence after held speech before the "say over" reminder. */
 export const WALKIE_HINT_MS = 10_000;
 const WALKIE_STORAGE_KEY = 'heimdall:voice:walkieTalkie';
@@ -336,6 +356,12 @@ interface Run {
   /** Walkie-talkie mode: final transcripts not sent yet. */
   walkieHeld: string[];
   walkieTimer?: ReturnType<typeof setTimeout>;
+  /** When the Speaker lock rejection hint last appeared (performance.now()). */
+  speakerHintAt?: number;
+  speakerHintTimer?: ReturnType<typeof setTimeout>;
+}
+function withoutSpeakerLock(profile: VoiceProfile): VoiceProfile {
+  return profile.speaker_lock ? { ...profile, speaker_lock: { ...profile.speaker_lock, enabled: false } } : profile;
 }
 const NO_HEARD = new Map<string, number>();
 export const EMPTY_CALL: CallSnapshot = { heard: NO_HEARD };
@@ -622,17 +648,22 @@ export class CallManager {
       this.update({ error: { target, text: 'Audio playback is unavailable in this browser.' } });
       return;
     }
-    const r = this.newRun(target, profile, playback, muted, debug);
+    // An enrollment this client cannot score would reject every utterance.
+    // Run this call unlocked instead, and say so (REQ-VOICE-LOCK-3).
+    const enrollmentProblem = profile.speaker_lock?.enabled ? speakerEnrollmentProblem(profile.speaker_lock) : undefined;
+    const r = this.newRun(target, enrollmentProblem ? withoutSpeakerLock(profile) : profile, playback, muted, debug);
     this.run = r;
-    if (profile.speaker_lock?.enabled) {
+    if (r.profile.speaker_lock?.enabled) {
       // Start in parallel with call setup. Neither cold loading nor inference
       // waits inside playback, prompt delivery or a relay utterance.
       void this.speakerModel().warm().catch(() => {});
     }
     this.log(r, 'log', 'call.start', { phase: 'waking',
       sttProviderKind: 'stt', ttsProviderKind: 'tts',
-      maxSocketBytes: BUFFER_LIMIT, maxFrameBytes: FRAME_BYTES });
-    this.update({ debugging: debug?.startedAt, active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser, walkieTalkie: this.walkieTalkie } });
+      maxSocketBytes: BUFFER_LIMIT, maxFrameBytes: FRAME_BYTES, speakerLock: r.profile.speaker_lock?.enabled === true });
+    if (enrollmentProblem) this.log(r, 'warn', 'speaker.enrollment_unusable', { reason: enrollmentProblem, fallback: 'unlocked' });
+    this.update({ debugging: debug?.startedAt, active: { target, since: Date.now(), state: 'waking', muted, caption: '', analyser: playback.analyser, walkieTalkie: this.walkieTalkie,
+      speakerNotice: enrollmentProblem ? { kind: 'unusable', reason: enrollmentProblem } : undefined } });
     this.keepAwake(r);
     try {
       // A redial must not race a preceding Hang up, including one whose
@@ -684,6 +715,7 @@ export class CallManager {
     this.closeAttachment(r);
     r.abort.abort();
     clearTimeout(r.timer);
+    clearTimeout(r.speakerHintTimer);
     this.releaseWakeLock(r);
     const target: CallTarget = {
       agentId: next.agent_instance_id, conversationId: next.conversation_id, name: next.agent_name,
@@ -696,6 +728,8 @@ export class CallManager {
     const caption = 'Call transferred to ' + target.name + '.';
     this.update({ conflict: undefined, error: undefined, active: {
       target, since: active?.since ?? Date.now(), state: 'waking', muted: moved.muted, caption, analyser: moved.playback.analyser,
+      // The unlocked fallback moves with the call, so its warning does too.
+      speakerNotice: active?.speakerNotice?.kind === 'unusable' ? active.speakerNotice : undefined,
     } });
     this.keepAwake(moved);
     // Use the new attachment's existing status/echo pipeline for the cue.
@@ -709,6 +743,17 @@ export class CallManager {
     this.update({ conflict: undefined, error: undefined });
   };
   hangup = () => { if (this.run) this.dispose(this.run, true); };
+  /** Speaker lock "Turn off for this call": later speech is sent without verification. */
+  disableSpeakerLock = () => {
+    const r = this.run;
+    if (!r || !r.profile.speaker_lock?.enabled) return;
+    r.profile = withoutSpeakerLock(r.profile);
+    this.log(r, 'log', 'speaker.lock_off', { source: 'user' });
+    // Held segments were never verified; drop them rather than send them unchecked.
+    this.clearSpeaker(r, 'speaker lock turned off');
+    this.clearSpeakerNotice(r);
+  };
+  dismissSpeakerNotice = () => { if (this.run) this.clearSpeakerNotice(this.run); };
   destroy = () => {
     this.statusCancel?.();
     if (this.run) this.dispose(this.run, false);
@@ -866,6 +911,7 @@ export class CallManager {
     r.abort.abort();
     clearTimeout(r.timer);
     clearTimeout(r.walkieTimer);
+    clearTimeout(r.speakerHintTimer);
     this.releaseWakeLock(r);
     this.closeAttachment(r, keepStatus);
     r.playback.close();
@@ -1151,13 +1197,40 @@ export class CallManager {
     if (candidate.overlap?.turn !== turn) candidate.overlap = { turn, samples: 0 };
     candidate.overlap.samples += samples;
   }
-  private reportSpeaker(r: Run, candidate: SpeakerCandidate, fields: DebugFields) {
+  private reportSpeaker(r: Run, candidate: SpeakerCandidate,
+    fields: { accepted: boolean; reason?: string; score?: number; verificationMs?: number; activeMs?: number }) {
+    const threshold = r.profile.speaker_lock?.threshold ?? SPEAKER_THRESHOLD;
+    const holdMs = Math.round(performance.now() - candidate.started);
     r.debug?.add('speaker_decision', {
-      utteranceId: candidate.speech.id, codec: r.codec,
-      threshold: r.profile.speaker_lock?.threshold ?? SPEAKER_THRESHOLD,
-      holdMs: Math.round(performance.now() - candidate.started),
-      ...fields,
+      utteranceId: candidate.speech.id, codec: r.codec, threshold, holdMs, ...fields,
     }, r.turn);
+    // REQ-VOICE-LOCK-1: every decision reaches the call diagnostics. Scalars
+    // only: never the audio or either embedding.
+    const round = (value: number | undefined, places: number) =>
+      value === undefined || !Number.isFinite(value) ? undefined : Number(value.toFixed(places));
+    this.log(r, 'log', 'speaker.decision', {
+      result: fields.accepted ? 'accepted' : 'rejected', reason: fields.reason,
+      score: round(fields.score, 3), threshold: round(threshold, 3),
+      activeMs: round(fields.activeMs, 0), verificationMs: round(fields.verificationMs, 0), holdMs,
+      utteranceId: shortVoiceId(candidate.speech.id),
+    });
+  }
+  /** A voice-match rejection: show the hint at most once per SPEAKER_HINT_MS (REQ-VOICE-LOCK-2). */
+  private speakerRejected(r: Run, reason: Extract<SpeakerLockNotice, { kind: 'rejected' }>['reason']) {
+    if (!this.isCurrent(r) || this.state.active?.speakerNotice?.kind === 'unusable') return;
+    const now = performance.now();
+    if (r.speakerHintAt !== undefined && now - r.speakerHintAt < SPEAKER_HINT_MS) return;
+    r.speakerHintAt = now;
+    clearTimeout(r.speakerHintTimer);
+    r.speakerHintTimer = setTimeout(() => this.clearSpeakerNotice(r, 'rejected'), SPEAKER_HINT_MS);
+    this.view(r, { speakerNotice: { kind: 'rejected', reason } });
+  }
+  private clearSpeakerNotice(r: Run, kind?: SpeakerLockNotice['kind']) {
+    const notice = this.state.active?.speakerNotice;
+    if (!notice || (kind && notice.kind !== kind)) return;
+    clearTimeout(r.speakerHintTimer);
+    r.speakerHintTimer = undefined;
+    this.view(r, { speakerNotice: undefined });
   }
   private unlinkSpeaker(r: Run, candidate: SpeakerCandidate) {
     if (r.speakerCandidate === candidate) r.speakerCandidate = undefined;
@@ -1166,10 +1239,10 @@ export class CallManager {
     const index = ended.indexOf(candidate);
     if (index >= 0) ended.splice(index, 1);
   }
-  private dropSpeaker(r: Run, candidate: SpeakerCandidate, reason?: string) {
+  private dropSpeaker(r: Run, candidate: SpeakerCandidate, reason?: string, activeMs?: number) {
     this.unlinkSpeaker(r, candidate);
     candidate.speech.frames = [];
-    if (reason && !candidate.speech.speakerVerified) this.reportSpeaker(r, candidate, { accepted: false, reason });
+    if (reason && !candidate.speech.speakerVerified) this.reportSpeaker(r, candidate, { accepted: false, reason, activeMs });
   }
   private clearSpeaker(r: Run, reason: string) {
     if (r.speakerCandidate) this.dropSpeaker(r, r.speakerCandidate, reason);
@@ -1209,15 +1282,16 @@ export class CallManager {
     const active = activeSeconds(audio);
     const minimum = opus ? SPEAKER_MIN_SECONDS : this.speakerHoldSamples() / VAD_SAMPLE_RATE;
     if (active < minimum) {
-      if (candidate.ended) this.dropSpeaker(r, candidate, 'not enough clear speech');
+      if (candidate.ended) this.dropSpeaker(r, candidate, 'not enough clear speech', active * 1000);
       else candidate.nextCheck = candidate.totalSamples + VAD_SAMPLE_RATE / 10;
       return;
     }
     const lock = r.profile.speaker_lock;
     const threshold = lock?.threshold ?? SPEAKER_THRESHOLD;
-    if (lock?.model !== SPEAKER_MODEL || lock.dim !== SPEAKER_DIM || !lock.embedding ||
-        !Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
-      this.dropSpeaker(r, candidate, 'speaker enrollment unavailable');
+    // start() already falls back to unlocked for an unusable enrollment; this
+    // guards a profile that changes shape mid-call.
+    if (!lock?.embedding || speakerEnrollmentProblem(lock)) {
+      this.dropSpeaker(r, candidate, 'speaker enrollment unavailable', active * 1000);
       return;
     }
     const enrollment = lock.embedding;
@@ -1230,12 +1304,18 @@ export class CallManager {
       const accepted = score >= threshold;
       this.reportSpeaker(r, candidate, { accepted, score, verificationMs: ms, activeMs: active * 1000,
         reason: accepted ? undefined : 'below threshold' });
-      if (accepted) candidate.speech.speakerVerified = true;
-      else this.dropSpeaker(r, candidate);
+      if (accepted) {
+        candidate.speech.speakerVerified = true;
+        this.clearSpeakerNotice(r, 'rejected');
+      } else {
+        this.dropSpeaker(r, candidate);
+        this.speakerRejected(r, 'below threshold');
+      }
       this.admitSpeaker(r);
     }).catch(() => {
       if (!current()) return;
-      this.dropSpeaker(r, candidate, 'speaker verification failed');
+      this.dropSpeaker(r, candidate, 'speaker verification failed', active * 1000);
+      this.speakerRejected(r, 'speaker verification failed');
       this.admitSpeaker(r);
     });
   }

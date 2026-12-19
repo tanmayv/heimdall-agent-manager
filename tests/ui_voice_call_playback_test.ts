@@ -336,6 +336,127 @@ for (const action of ['toggleMute', 'hangup'] as const) {
   });
 }
 
+// REQ-VOICE-LOCK-1..4: Speaker lock decisions are visible in diagnostics and the call UI.
+const diagnosticLines = (f: Awaited<ReturnType<typeof fixture>>, event: string) => f.manager.diagnosticsText().split('\n')
+  .map(line => line.match(/^\[voice\] \S+ (INFO|WARN) (\S+) (.*)$/))
+  .filter(match => match?.[2] === event).map(match => ({ level: match![1], values: JSON.parse(match![3]) }));
+const speakerNotice = (f: Awaited<ReturnType<typeof fixture>>) => f.manager.snapshot().active?.speakerNotice;
+
+test('a below-threshold speaker rejection is logged, shows a rate-limited hint, and an accepted utterance clears it', async t => {
+  const axes = [1, 0, 1, 1]; // reject, accept, reject (inside 10 s), reject (after 10 s)
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, undefined, {
+    speakerLock, speakerModel: { async warm() {}, async embed() { return { embedding: speakerReference(axes.shift()!), ms: 30 }; } },
+  });
+  const utter = async () => {
+    f.captureStart();
+    voicedFrames(f, 38);
+    await setImmediate();
+    await f.endSpeech();
+  };
+  assert.equal(speakerNotice(f), undefined);
+  await utter();
+  assert.deepEqual(mediaEvents(f, 0), [], 'the rejected utterance is not sent');
+  assert.deepEqual(speakerNotice(f), { kind: 'rejected', reason: 'below threshold' });
+  const [rejected] = diagnosticLines(f, 'speaker.decision');
+  assert.equal(rejected.level, 'INFO');
+  const { result, reason, score, threshold, activeMs, verificationMs, holdMs, utteranceId } = rejected.values;
+  assert.deepEqual({ result, reason, score, threshold, activeMs, verificationMs },
+    { result: 'rejected', reason: 'below threshold', score: 0, threshold: SPEAKER_THRESHOLD, activeMs: 1200, verificationMs: 30 });
+  assert.ok(Number.isInteger(holdMs) && typeof utteranceId === 'string');
+  // Scalars only: never the audio samples or either embedding.
+  for (const value of Object.values(rejected.values)) assert.ok(['string', 'number', 'boolean'].includes(typeof value));
+  assert.doesNotMatch(f.manager.diagnosticsText(), /embedding|\[\s*-?\d/);
+
+  await utter();
+  assert.equal(diagnosticLines(f, 'speaker.decision').at(-1)!.values.result, 'accepted');
+  assert.equal(speakerNotice(f), undefined, 'cleared on the next accepted utterance');
+  const accepted = mediaEvents(f, 0);
+  assert.deepEqual([accepted[0].type, accepted.at(-1).type], ['speech.start', 'speech.end']);
+  await f.deliverTranscript(accepted[0].utterance_id, 'Accepted speech.');
+  assert.deepEqual(f.spoken, ['Accepted speech.']);
+
+  await utter();
+  assert.equal(diagnosticLines(f, 'speaker.decision').at(-1)!.values.result, 'rejected');
+  assert.equal(speakerNotice(f), undefined, 'at most once per 10 s');
+
+  const now = performance.now();
+  t.mock.method(performance, 'now', () => now + 10_001);
+  await utter();
+  assert.deepEqual(speakerNotice(f), { kind: 'rejected', reason: 'below threshold' }, 'shows again after 10 s');
+});
+
+test('a speaker verification failure is logged and shows the hint; Turn off for this call sends later speech unchecked', async t => {
+  let embeds = 0;
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, undefined, {
+    speakerLock, speakerModel: { async warm() {}, async embed() { embeds++; throw new Error('Model backend failed'); } },
+  });
+  f.captureStart();
+  voicedFrames(f, 38);
+  await setImmediate();
+  await f.endSpeech();
+  assert.deepEqual(speakerNotice(f), { kind: 'rejected', reason: 'speaker verification failed' });
+  const decision = diagnosticLines(f, 'speaker.decision').at(-1)!.values;
+  assert.equal(decision.result, 'rejected');
+  assert.equal(decision.reason, 'speaker verification failed');
+  assert.equal(decision.threshold, SPEAKER_THRESHOLD);
+  assert.equal(decision.activeMs, 1200);
+  assert.deepEqual(mediaEvents(f, 0), []);
+
+  f.manager.disableSpeakerLock();
+  assert.equal(speakerNotice(f), undefined);
+  assert.equal(diagnosticLines(f, 'speaker.lock_off').length, 1);
+  const utterance = f.beginSpeech(false);
+  voicedFrames(f, 3);
+  await f.endSpeech();
+  await f.deliverTranscript(utterance, 'Sent without the lock.');
+  assert.equal(embeds, 1, 'no further verification after Turn off');
+  assert.deepEqual(f.spoken, ['Sent without the lock.']);
+});
+
+const unusableLocks: Array<[string, Record<string, unknown>]> = [
+  ['missing embedding', { embedding: null }],
+  ['model mismatch', { model: 'some-older-model' }],
+  ['dimension mismatch', { dim: 192 }],
+  ['dimension mismatch', { embedding: Array.from({ length: 192 }, () => 0.1) }],
+  ['invalid threshold', { threshold: 0 }],
+];
+for (const [reason, change] of unusableLocks) {
+  test(`an unusable enrollment (${reason}: ${Object.keys(change)[0]}) warns at call start and the call runs unlocked`, async t => {
+    let warms = 0;
+    let embeds = 0;
+    const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, undefined, {
+      speakerLock: { ...speakerLock, ...change } as typeof speakerLock,
+      speakerModel: { async warm() { warms++; }, async embed() { embeds++; return { embedding: speakerReference(1), ms: 1 }; } },
+    });
+    assert.deepEqual(speakerNotice(f), { kind: 'unusable', reason });
+    const [warning] = diagnosticLines(f, 'speaker.enrollment_unusable');
+    assert.equal(warning.level, 'WARN');
+    assert.deepEqual(warning.values.reason, reason);
+    assert.equal(diagnosticLines(f, 'call.start')[0].values.speakerLock, false);
+    assert.equal(warms, 0);
+    const utterance = f.beginSpeech(false);
+    voicedFrames(f, 40);
+    await f.endSpeech();
+    await f.deliverTranscript(utterance, 'Speech still reaches the agent.');
+    assert.equal(embeds, 0);
+    assert.deepEqual(f.spoken, ['Speech still reaches the agent.']);
+    assert.deepEqual(diagnosticLines(f, 'speaker.decision'), []);
+    // A rejection hint cannot replace the warning, and Dismiss clears it.
+    assert.equal(speakerNotice(f)?.kind, 'unusable');
+    f.manager.dismissSpeakerNotice();
+    assert.equal(speakerNotice(f), undefined);
+  });
+}
+
+test('a usable enrollment shows no Speaker lock warning', async t => {
+  const f = await fixture(t, playbackStub, 'cancel', undefined, undefined, undefined, undefined, undefined, {
+    speakerLock, speakerModel: { async warm() {}, async embed() { return { embedding: speakerReference(0), ms: 1 }; } },
+  });
+  assert.equal(speakerNotice(f), undefined);
+  assert.deepEqual(diagnosticLines(f, 'speaker.enrollment_unusable'), []);
+  assert.equal(diagnosticLines(f, 'call.start')[0].values.speakerLock, true);
+});
+
 for (const receipt of ['speech.ready', 'speech.busy']) {
   test(`verified PCM restores playback gain after early ${receipt} and resets VAD overlap`, async t => {
     const gains: boolean[] = [];
