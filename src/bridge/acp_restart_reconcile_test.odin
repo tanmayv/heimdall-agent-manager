@@ -48,10 +48,20 @@ f2_live_connect :: proc(r: ^ACP_Runtime, _: string, after_seq: u64, checkpoint: 
 	return acp_rpc_restore(r.client, checkpoint)
 }
 
-F2_Case :: enum { Live, Gone_With_Daemon, Tombstone }
+// The daemon's view of the re-attached child once it was killed: exited 137, its own pid.
+@(private = "file")
+f2_observe_killed :: proc(id: string) -> Bridge_Instance_Probe_Result {
+	return {agent_instance_id = id, state = "exited", pid = F2_PID, exit_code = i32(137), source = "pty_host"}
+}
+
+F2_Case :: enum { Live, Live_Then_Killed, Gone_With_Daemon, Tombstone }
 
 @(test)
 f2_acp_live_child_is_reattached_after_bridge_restart :: proc(t: ^testing.T) { f2_test_restart(t, .Live) }
+
+// N2 (iss_18f295097ebc0773): the re-attached child's later death reaches the Hub like a fresh child's.
+@(test)
+f2_acp_reattached_child_exit_is_published :: proc(t: ^testing.T) { f2_test_restart(t, .Live_Then_Killed) }
 
 @(test)
 f2_acp_child_gone_with_its_daemon_is_reported_exited :: proc(t: ^testing.T) { f2_test_restart(t, .Gone_With_Daemon) }
@@ -107,7 +117,7 @@ f2_test_restart :: proc(t: ^testing.T, c: F2_Case) {
 		profiles = {{profile_id = "claude", provider = "claude", enabled = true, config = {binary_path = binary}}}}, allocator = context.temp_allocator)
 	_ = os.write_entire_file(g_profile_test_store_path, profile_raw)
 	acp_runtime_io = {t4_recovery_ensure, t4_recovery_list, t4_recovery_close, t4_recovery_spawn, t4_recovery_endpoint,
-		f2_live_connect if c == .Live else t4_recovery_connect}
+		f2_live_connect if c == .Live || c == .Live_Then_Killed else t4_recovery_connect}
 	acp_runtime_events.prompt_finished = t4_recovery_finished
 	bridge_agent_exit_observer = f2_observe_exit
 	f := T4_Recovery_Fixture{t = t, instance = fmt.tprintf("inst_f2_restart_%v", c), provider = "claude"}; t4_recovery_fixture = &f
@@ -146,7 +156,7 @@ f2_test_restart :: proc(t: ^testing.T, c: F2_Case) {
 	pipes: []Pty_Host_Pipe_Info
 	meta := `{"effective_transport":"acp","launch_epoch":"recovery_epoch"}`
 	switch c {
-	case .Live:
+	case .Live, .Live_Then_Killed:
 		pipes = make([]Pty_Host_Pipe_Info, 1, context.temp_allocator)
 		pipes[0] = {instance = f.instance, generation = "old-generation", pid = F2_PID, alive = true, meta_json = meta, has_meta = true}
 	case .Tombstone:
@@ -163,13 +173,38 @@ f2_test_restart :: proc(t: ^testing.T, c: F2_Case) {
 	testing.expect(t, snap.runtime_status != "blocked", "never blocked after a bridge restart")
 	testing.expect(t, snap.runtime_reason != .acp_recovery_close_unconfirmed)
 	switch c {
-	case .Live:
+	case .Live, .Live_Then_Killed:
 		testing.expect_value(t, f.closes, 0)
 		testing.expect(t, acp_runtime_owned(f.instance), "the live child is re-attached")
 		testing.expect(t, snap.pty_process_alive)
 		testing.expect(t, snap.runtime_status == "starting" || snap.runtime_status == "running", snap.runtime_status)
 		testing.expect_value(t, len(f2_exits), 0)
 		if f.rpc.r != nil do testing.expect_value(t, f.rpc.r.generation, "old-generation")
+		// The re-attach binds the child's pid and run itself: the hosted pass, which binds an adopted
+		// child, skips one whose lifecycle lock the re-attach holds (N2).
+		testing.expect_value(t, snap.startup.pty_pid, F2_PID)
+		testing.expect_value(t, snap.startup.rec.run_count, 9)
+		if c == .Live do break
+		// The child is killed. The daemon's ChildExited is published bound to the child's pid and run,
+		// the evidence the Hub requires, and the ACP runtime is told (its exit command lists pipes; the
+		// daemon has moved on to a newer generation, so nothing more is read from the old pipe).
+		f.daemon_generation = "newer-generation"
+		lists_before := f.lists
+		bridge_pty_host_apply_child_exited(f.instance, 137, f2_observe_killed)
+		exited, _ := bridge_runtime_instance_snapshot(f.instance)
+		testing.expectf(t, exited.process_exit.pid == F2_PID && exited.process_exit.code == 137 && exited.process_exit.run_count == 9,
+			"exit bound to the re-attached child: %v", exited.process_exit)
+		testing.expect_value(t, exited.runtime_status, "failed")
+		testing.expect_value(t, exited.runtime_reason, Bridge_Runtime_Reason.pty_child_exited)
+		testing.expect(t, !exited.pty_process_alive)
+		testing.expect_value(t, f.lists, lists_before + 1)
+		testing.expect_value(t, len(f2_exits), 1)
+		if len(f2_exits) == 1 do testing.expect_value(t, f2_exits[0], fmt.tprintf("%s run=9 lost=false", f.instance))
+		testing.expect(t, bridge_agent_launch_exit_reported(f.instance, launch_key))
+		testing.expect_value(t, f.spawns, 0) // no relaunch
+		// A duplicate ChildExited for the same run is not a second exit.
+		bridge_pty_host_apply_child_exited(f.instance, 137, f2_observe_killed)
+		testing.expect_value(t, len(f2_exits), 1)
 	case .Gone_With_Daemon:
 		// No tombstone, no exit code: the Hub resolves it with its own generation-bound probe.
 		testing.expect_value(t, f.closes, 0)

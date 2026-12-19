@@ -425,6 +425,36 @@ bridge_startup_confirm_spawned :: proc(socket, instance_id: string, run_count: i
 	return true, true
 }
 
+// bridge_startup_bind_reattached binds a live child re-attached after a bridge restart (an ACP pipe
+// child, acp_runtime_reconcile) to its run, as a spawn does (bridge_startup_spawned): the exit path
+// publishes a ChildExited only for the pid and run the startup state holds
+// (bridge_pty_host_publish_agent_exit). The hosted agent pass binds an adopted child too
+// (agent_hosted_restore), but it skips a child whose lifecycle lock the re-attach holds, so the
+// re-attach cannot rely on it (N2, iss_18f295097ebc0773). Readiness is left to the caller
+// (acp_runtime_publish_restored). false when the launch is no longer current or is being stopped.
+// The caller holds the instance's lifecycle lock.
+bridge_startup_bind_reattached :: proc(rec: Bridge_Local_Agent_Token_Record, pid: i32) -> bool {
+	if pid <= 0 || rec.run_count <= 0 do return false
+	sync.mutex_lock(&bridge_startup_io_mutex)
+	defer sync.mutex_unlock(&bridge_startup_io_mutex)
+	if !bridge_startup_rec_current(rec) do return false
+	bridge_agent_remember_process(rec.agent_instance_id, rec.token_hash, pid)
+	now := bridge_runtime_now_ms()
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	inst, exists := bridge_runtime_instance_snapshot_locked(rec.agent_instance_id)
+	if bridge_runtime_stop_intent_active_locked(rec.agent_instance_id, now) || exists && inst.stopped_intent_unix_ms != 0 do return false
+	if !exists || inst.startup.generation == 0 || inst.startup.launch_key != rec.token_hash do bridge_startup_begin_locked(rec, now)
+	for &current in bridge_runtime_instances {
+		if current.agent_instance_id != rec.agent_instance_id do continue
+		current.startup.pty_pid = pid
+		// An exit recorded for another child is not this one's.
+		if current.process_exit.pid != pid || current.process_exit.run_count != rec.run_count do current.process_exit = {}
+		return true
+	}
+	return false
+}
+
 bridge_startup_job_current :: proc(id: string, generation: u64) -> bool {
     sync.mutex_lock(&bridge_runtime_mutex)
     inst, exists := bridge_runtime_instance_snapshot_locked(id)

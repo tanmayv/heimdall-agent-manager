@@ -529,9 +529,10 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
         acp_runtime_drain(r)
         return true
     case "exit":
-        socket, ok := bridge_pty_host_ensure_daemon(); if !ok do return false
+        // Through the daemon seam (acp_runtime_io), as reconcile and recovery list pipes.
+        socket, ok := acp_runtime_io.ensure_daemon(); if !ok do return false
         frame := pty_host_encode_pipe_request({kind = .List}); defer delete(frame)
-        reply, got := pty_host_request_deadline(socket, frame, 2000); defer pty_host_reply_delete(reply)
+        reply, got := acp_runtime_io.request(socket, frame, 2000); defer pty_host_reply_delete(reply)
         if !got || reply.kind != .Pipe_List do return false
         for pipe in reply.pipes {
             if pipe.instance == r.instance && (pipe.generation != r.generation || pipe.alive) do return true
