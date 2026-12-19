@@ -240,17 +240,20 @@ bridge_agent_instance_reconcile_now :: proc() {
 // Collect every page before doing any destructive reconciliation. Malformed,
 // repeated or absent cursors abort the whole snapshot rather than reap unseen
 // instances. The API currently uses created_at cursors.
-bridge_agent_reconcile_fetch :: proc(headers: []httpc.Header) -> (string, bool) {
+// Rows are re-serialised, so numbers are parsed as integers: a default parse makes run_count a
+// float that json.marshal writes as 3.0000000000000000, which bridge_agent_reconcile_acp_intents
+// (json.Integer) then reads as 0 (F2: every ACP run looked mismatched after a bridge restart).
+bridge_agent_reconcile_fetch :: proc(headers: []httpc.Header, fetch: Bridge_Hub_Fetch = bridge_hub_http_send) -> (string, bool) {
     context.allocator = context.temp_allocator
     b := strings.builder_make(); strings.write_byte(&b, '[')
     cursor := ""; count := 0
     seen := make(map[string]bool)
     for _ in 0..<10000 {
         resp, err := bridge_http_request_retry({method = .GET, url = bridge_hub_url(), path = {"api", "v1", "agent-instances"},
-            query = {{"bridge_id", bridge_config.daemon_id}, {"limit", "200"}, {"cursor", cursor}}, headers = headers})
+            query = {{"bridge_id", bridge_config.daemon_id}, {"limit", "200"}, {"cursor", cursor}}, headers = headers}, fetch = fetch)
         defer httpc.response_destroy(&resp)
         if err != .None || resp.status != 200 do return "", false
-        value, perr := json.parse(httpc.text(resp)); if perr != nil do return "", false
+        value, perr := json.parse(httpc.text(resp), parse_integers = true); if perr != nil do return "", false
         obj, ok := value.(json.Object); if !ok do return "", false
         data, valid := obj["data"].(json.Array); if !valid do return "", false
         for item in data {
