@@ -682,6 +682,16 @@ sandbox_orphan_checkpointer: proc(instance_id: string, st: Sandbox_Vcs_State) = 
 
 bridge_sandbox_reap_orphans_async :: proc() {
 	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return
+	// Boxes with work to save (a persisted seed record) are checkpointed and
+	// reaped BEFORE the bridge reaches the hub (R3): the hub's reconnect check
+	// then finds them gone and its recovery relaunches them (R2). Checkpointing
+	// after that check would leave the hub believing they still run. With
+	// nothing to save, the reap stays off the start path.
+	if sandbox_vcs_persisted_any() {
+		bridge_sandbox_reap_orphans(bridge_config.daemon_id)
+		free_all(context.temp_allocator)
+		return
+	}
 	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
 	thread.run_with_poly_data(id, proc(id: string) {
 		bridge_sandbox_reap_orphans(id)

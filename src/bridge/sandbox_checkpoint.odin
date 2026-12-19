@@ -83,6 +83,19 @@ sandbox_vcs_unpersist :: proc(instance_id: string) {
 	if p := sandbox_persist_path("sandbox-vcs", instance_id); p != "" do _ = os.remove(p)
 }
 
+// sandbox_vcs_persisted_any: a previous bridge run left at least one seed record.
+sandbox_vcs_persisted_any :: proc() -> bool {
+	dir := sandbox_vcs_root("sandbox-vcs")
+	if dir == "" do return false
+	fd, err := os.open(dir)
+	if err != nil do return false
+	defer os.close(fd)
+	entries, rerr := os.read_dir(fd, -1, context.temp_allocator)
+	if rerr != nil do return false
+	for e in entries do if strings.has_suffix(e.name, ".json") do return true
+	return false
+}
+
 // sandbox_vcs_load_persisted: the seed record a previous bridge run left (temp).
 sandbox_vcs_load_persisted :: proc(instance_id: string) -> (Sandbox_Vcs_State, bool) {
 	p := sandbox_persist_path("sandbox-vcs", instance_id)
