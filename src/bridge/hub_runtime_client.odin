@@ -941,7 +941,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.
-		stream_share_sweep() // Shares of stopped agent instances end (stream.odin).
+		stream_share_sweep() // Shares of stopped agent instances end, once the first hosted pass completed (stream.odin).
 		browser_more := browser_hub_drain(conn)
 		if !conn.connected do break
 		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
