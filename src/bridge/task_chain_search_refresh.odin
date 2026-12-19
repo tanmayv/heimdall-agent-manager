@@ -96,6 +96,9 @@ bridge_task_chain_document_source :: proc() -> Task_Chain_Document_Source {
 
 // A malformed page fails (ok = false). A malformed or undecryptable document is
 // left out and appended to `skips` (REQ-SR-1): one bad record never blocks the rest.
+// The cursor still moves past a skipped change, so a skipped upsert of a chain
+// already indexed leaves its older title in place (counted as skipped) until the
+// chain's next readable update or the next full rebuild.
 bridge_task_chain_search_parse_changes :: proc(body: string, kr: ^vault.Vault_Keyring, skips: ^[dynamic]Task_Chain_Search_Skip = nil) -> (changes: []Task_Chain_Search_Change, next_revision: i64, has_more: bool, ok: bool) {
 	out := make([dynamic]Task_Chain_Search_Change)
 	data_obj, data_ok := bridge_provider_json_extract_object(body, "data")

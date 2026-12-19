@@ -173,6 +173,29 @@ task_chain_search_sync_one_undecryptable_document_leaves_index_ready_and_degrade
 	testing.expect_value(t, skipped, 1)
 	testing.expect_value(t, last_error, "decrypt")
 
+	// A later fetch failure is reported while it lasts, but once a refresh
+	// succeeds again the degraded index names its own cause, not the old failure.
+	outcome = bridge_task_chain_search_sync(health_fake_source("", 0, false), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Failed)
+	last_error, skipped = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, last_error, "fetch_transport")
+	testing.expect_value(t, skipped, 1)
+	outcome = bridge_task_chain_search_sync(health_fake_source(health_page("9")), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	last_error, skipped = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, last_error, "decrypt")
+	testing.expect_value(t, skipped, 1)
+	// The same after a refused (generation) page.
+	stale_generation := generation - 1
+	outcome = bridge_task_chain_search_sync(health_fake_source(health_page("9")), &kr, stale_generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Generation)
+	last_error, _ = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, last_error, "generation")
+	outcome = bridge_task_chain_search_sync(health_fake_source(health_page("9")), &kr, generation, &health)
+	testing.expect_value(t, outcome, Task_Chain_Search_Refresh_Outcome.Ok)
+	last_error, _ = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, last_error, "decrypt")
+
 	// A readable update of the skipped chain heals the index.
 	healed := health_page("10", health_doc(10, "chain_broken", health_seal("Readable now"), health_seal("y")))
 	outcome = bridge_task_chain_search_sync(health_fake_source(healed), &kr, generation, &health)
@@ -309,10 +332,19 @@ task_chain_search_skipped_set_is_bounded_and_counts_anonymous_skips :: proc(t: ^
 	task_chain_search_health_record_page(&health, false, applied[:], nil)
 	_, skipped = task_chain_search_health_snapshot(&health)
 	testing.expect_value(t, skipped, 1)
-	// A full rebuild starts over.
+	// Only the parse skip without an id remains: a clean finish names parse, even
+	// over an earlier failure of another stage.
+	task_chain_search_health_fail(&health, .Apply)
+	task_chain_search_health_finish_clean(&health)
+	last_error: string
+	last_error, _ = task_chain_search_health_snapshot(&health)
+	testing.expect_value(t, last_error, "parse")
+	// A full rebuild starts over, and a clean finish then clears the error.
 	task_chain_search_health_record_page(&health, true, nil, nil)
-	_, skipped = task_chain_search_health_snapshot(&health)
+	task_chain_search_health_finish_clean(&health)
+	last_error, skipped = task_chain_search_health_snapshot(&health)
 	testing.expect_value(t, skipped, 0)
+	testing.expect_value(t, last_error, "")
 }
 
 @(private = "file")

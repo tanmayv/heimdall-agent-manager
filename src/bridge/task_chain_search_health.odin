@@ -67,10 +67,11 @@ Task_Chain_Search_Health :: struct {
 	mu:             sync.Mutex,
 	last_error:     [TASK_CHAIN_SEARCH_LAST_ERROR_BYTES]byte,
 	last_error_len: int,
-	// Owned keys, default-allocator backed: the global outlives any test allocator.
-	skipped_ids:    map[string]struct{},
-	// Skips without a chain id, or beyond TASK_CHAIN_SEARCH_SKIPPED_ID_CAP.
-	skipped_other:  int,
+	// Chain id -> the stage that skipped it. Owned keys, default-allocator backed:
+	// the global outlives any test allocator.
+	skipped_ids:    map[string]Task_Chain_Search_Stage,
+	// Skips without a chain id, or beyond TASK_CHAIN_SEARCH_SKIPPED_ID_CAP, by stage.
+	skipped_other:  [Task_Chain_Search_Stage]int,
 	last_logged:    [Task_Chain_Search_Stage]time.Time,
 	suppressed:     [Task_Chain_Search_Stage]int,
 }
@@ -93,7 +94,24 @@ task_chain_search_skips_destroy :: proc(skips: ^[dynamic]Task_Chain_Search_Skip)
 task_chain_search_health_clear_skipped_locked :: proc(h: ^Task_Chain_Search_Health) {
 	for id in h.skipped_ids do delete(id, runtime.default_allocator())
 	clear(&h.skipped_ids)
-	h.skipped_other = 0
+	h.skipped_other = {}
+}
+
+@(private = "file")
+task_chain_search_health_skipped_count_locked :: proc(h: ^Task_Chain_Search_Health) -> int {
+	n := len(h.skipped_ids)
+	for count in h.skipped_other do n += count
+	return n
+}
+
+// The cause of a degraded index: decrypt if any remaining skip failed to
+// decrypt, else parse. ok = false when nothing is skipped.
+@(private = "file")
+task_chain_search_health_skip_stage_locked :: proc(h: ^Task_Chain_Search_Health) -> (stage: Task_Chain_Search_Stage, ok: bool) {
+	if h.skipped_other[.Decrypt] > 0 do return .Decrypt, true
+	for _, skip_stage in h.skipped_ids do if skip_stage == .Decrypt do return .Decrypt, true
+	if task_chain_search_health_skipped_count_locked(h) > 0 do return .Parse, true
+	return .Parse, false
 }
 
 @(private = "file")
@@ -132,22 +150,34 @@ task_chain_search_health_record_page :: proc(h: ^Task_Chain_Search_Health, full_
 		delete(key, runtime.default_allocator())
 	}
 	for skip in skips {
-		if skip.chain_id == "" || len(h.skipped_ids) >= TASK_CHAIN_SEARCH_SKIPPED_ID_CAP {
-			h.skipped_other += 1
+		if skip.chain_id in h.skipped_ids {
+			h.skipped_ids[skip.chain_id] = skip.stage // the latest cause
 			continue
 		}
-		if skip.chain_id in h.skipped_ids do continue
-		if h.skipped_ids == nil do h.skipped_ids = make(map[string]struct{}, allocator = runtime.default_allocator())
-		h.skipped_ids[strings.clone(skip.chain_id, runtime.default_allocator())] = {}
+		if skip.chain_id == "" || len(h.skipped_ids) >= TASK_CHAIN_SEARCH_SKIPPED_ID_CAP {
+			h.skipped_other[skip.stage] += 1
+			continue
+		}
+		if h.skipped_ids == nil do h.skipped_ids = make(map[string]Task_Chain_Search_Stage, allocator = runtime.default_allocator())
+		h.skipped_ids[strings.clone(skip.chain_id, runtime.default_allocator())] = skip.stage
 	}
 }
 
 // task_chain_search_health_finish_clean records a refresh that completed without
-// a failure. The last error stays while documents are still skipped: it says why.
+// a failure. last_error then names the cause of the remaining skips (decrypt or
+// parse) if the index is degraded, and is cleared otherwise: an earlier failure
+// of another stage (a fetch, a generation change) never outlives the refresh
+// that recovered from it.
 task_chain_search_health_finish_clean :: proc(h: ^Task_Chain_Search_Health) {
 	sync.mutex_lock(&h.mu)
 	defer sync.mutex_unlock(&h.mu)
-	if len(h.skipped_ids) == 0 && h.skipped_other == 0 do h.last_error_len = 0
+	stage, degraded := task_chain_search_health_skip_stage_locked(h)
+	if !degraded {
+		h.last_error_len = 0
+		return
+	}
+	value := task_chain_search_error_value(stage)
+	task_chain_search_health_set_error_locked(h, value)
 }
 
 // task_chain_search_health_snapshot returns the heartbeat view. last_error is
@@ -156,7 +186,7 @@ task_chain_search_health_snapshot :: proc(h: ^Task_Chain_Search_Health, allocato
 	sync.mutex_lock(&h.mu)
 	defer sync.mutex_unlock(&h.mu)
 	if h.last_error_len > 0 do last_error = strings.clone(string(h.last_error[:h.last_error_len]), allocator)
-	return last_error, len(h.skipped_ids) + h.skipped_other
+	return last_error, task_chain_search_health_skipped_count_locked(h)
 }
 
 // task_chain_search_error_value maps a failing stage to its last_error value. A

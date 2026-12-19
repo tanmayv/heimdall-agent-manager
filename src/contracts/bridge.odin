@@ -39,9 +39,20 @@ BRIDGE_RESYNC_REQUIRED_CAUSE :: "resync_required"
 //     Absent means an older Bridge: fall back to connected + unlocked.
 //   task_chain_search_skipped (int, sent only when > 0): documents the chain index
 //     left out because they failed to decrypt or parse. A ready index with
-//     skipped > 0 is degraded: usable, but those chains are missing.
-//   task_chain_search_last_error (string, sent only when the latest refresh failed):
-//     one of the BRIDGE_SEARCH_ERROR_* values below, never free text.
+//     skipped > 0 is degraded: usable, but those chains are missing, or (a skipped
+//     update of a chain already indexed) still show their older title until the
+//     chain's next readable update or the next full rebuild (unlock, keyring
+//     change or bridge restart).
+//   task_chain_search_last_error (string): one of the BRIDGE_SEARCH_ERROR_* values
+//     below, never free text. Present in exactly two cases, absent otherwise:
+//       1. the latest refresh failed: the stage that failed (any value);
+//       2. the latest refresh succeeded but the index is degraded: the cause of
+//          the remaining skips, "decrypt" if any skip failed to decrypt, else "parse".
+//     A receiver tells them apart by the readiness tuple: ready with
+//     skipped > 0 and a decrypt/parse value is case 2 (a degradation cause);
+//     anything else is case 1 (a refresh failure; with ready = true the index
+//     still serves its last good state, possibly stale). An earlier failure of
+//     another stage never outlives the refresh that recovered from it.
 BRIDGE_HEARTBEAT_RECALL_READY :: "recall_ready"
 BRIDGE_HEARTBEAT_SEARCH_SKIPPED :: "task_chain_search_skipped"
 BRIDGE_HEARTBEAT_SEARCH_LAST_ERROR :: "task_chain_search_last_error"
