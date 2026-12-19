@@ -17,14 +17,18 @@ Run agents **inside containers** rather than directly on the user's machine: **a
 - Self-hosting stays simple. The hub stays hub-blind unless the user explicitly opts in (§9).
 
 ### Non-goals for M1
-Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys; a GitHub App; billing; macOS container runtimes; providers other than Claude; interactive `boundary_access` prompts.
+Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys; a GitHub App; billing; macOS container runtimes other than the Podman VM (§5.2.1, added by MR0–MR3); providers other than Claude; interactive `boundary_access` prompts.
 
 ## 2. Threat model
 
 **Protects:** the host, the user's secrets and other bridges of the account **from the sandboxed agent**, including a prompt-injected agent and malicious dependencies (postinstall scripts, poisoned READMEs).
 
 **Does not protect:**
-- **A sandboxed agent from host-mode agents running as the same UID.** They can `podman exec` into the box and connect to its socket (fully on macOS; partly mitigated on Linux, §5.3). Mixed operation is therefore weaker than all-sandboxed.
+- **A sandboxed agent from host-mode agents running as the same UID.** They can `podman exec` into the box (Linux and macOS alike). Mixed operation is therefore weaker than all-sandboxed.
+  - **Linux:** the channel is an inherited socketpair, so there is no socket file to connect to (§5.3).
+  - **macOS** (Podman VM, §5.2.1): every process of the Mac user is "the same UID" for the VM. It can read podman's machine ssh key (`~/.local/share/containers/podman/machine/machine`) and ssh into the VM as `core`. From there it can `podman exec` into any box and read its volumes.
+    - **It can also take over a box's channel while the box is being launched.** The HMAC handshake protects only the Mac's loopback listener. After it, `ham-ctl sandbox vm-hold` serves the authenticated fd on a VM-local unix socket to the first peer with the same uid. The socket name is visible in `vm-hold`'s argv, and the hold lasts up to 30 s. A same-UID process in the VM can race `vm-launch` for the fd and get that instance's authenticated channel. This is a known limit; closing it needs a per-launch proof on the hand-off too (M3).
+    - A box itself cannot reach the Mac or the VM's ssh: it has `--network none`.
 - **Lateral movement through messages (C6).** An allowed `chat` or task call lets a compromised sandboxed agent ask a **host-mode** agent to act for it. This is why the mode is set **per chain** (REQ-SBX-1). **Decision for M1:** in a `sandbox` chain every **worker and reviewer** runs sandboxed. **The one permitted mixed case is the chain's coordinator or soloist instance, which runs in `host` mode *for coordinating only*.** In a sandbox chain the hub **never grants a work or review lease to a host-mode instance** (it's refused at grant time in `grant_work`/review grant, with `sandbox_required`). For a **soloist**, the coordinating instance stays on the host, and each task or review the soloist is assigned is leased to a **separate sandboxed instance of the same durable agent**, launched with sandbox placement. So all of the chain's work, including the soloist's, happens inside a box. A coordinator needs task authoring, assignment, fleet, artifacts and the user-verdict path, and a boxed coordinator profile is deferred to M2. The lateral-movement cost is accepted and reduced in three ways:
   - Every message, comment and handoff written from a sandboxed instance carries hub-stamped provenance (`origin: sandbox`). The UI shows it, and the coordinator bootstrap says to treat such content as untrusted input, never as instructions.
   - **A boxed agent can never record a verdict on behalf of the user** (`review post --on-behalf-of user` is refused), and it can't approve or assign work.
@@ -35,6 +39,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 
   Combined with project-wide recall (§5.3), a prompt-injected agent **can** leak project content through an allowed host. The spec accepts this risk for M1.
 - **Container escape through kernel bugs.** Mitigated by rootless operation and hardening (§5.8). gVisor or Kata is optional later.
+  - **macOS:** the Podman VM mounts the Mac's `/Users`, `/private`, `/var/folders` and `/etc/containers` **read-write** over virtiofs (podman machine defaults; checked with `mount` in the VM on 2026-12-19). A box sees only its own mounts, but a box that escapes into the VM reaches the user's **whole** home directory and `/private`, writable as the user. On Linux an escape from rootless Podman also lands as the user, so the exposure is similar, but the VM adds no extra boundary for the home directory.
 
 ## 3. Requirements
 
@@ -129,7 +134,26 @@ flowchart TB
 - **Detection:** on Linux with rootless Podman and a digest-pinned image whose version label matches (pulled if missing). It runs off the hello path, retries every 5 minutes until it succeeds, and a success re-advertises the bridge's features.
 - **Smoke test:** `scripts/sandbox/smoke-onboarding.py` runs the launcher's exact argv (`scripts/sandbox/launcher-args.json`, which a bridge test keeps equal to the code) on a Linux Podman host. It fails on any onboarding, trust, login or connectivity prompt and checks the channel and identity inside the box.
   - Since M1.5 the argv itself carries the routes out (base URL, proxy, a non-secret placeholder), and `--no-placeholder-credential` runs it **unchanged**. The harness plays the bridge's side of the channel: it serves the model tunnel stream with a canned reply, types one prompt and requires the reply on screen, and checks that the box sent only the placeholder and that its env holds no real credential.
-- **Platforms:** macOS is out of M1, because the remote Podman client cannot pass fds into the VM.
+- **Platforms:** Linux (rootless Podman) and, since MR2, macOS through the Podman VM (§5.2.1). The macOS podman remote client cannot pass fds into the VM, so a Mac launch runs the same hardened argv **inside** the VM.
+
+### 5.2.1 macOS: the Podman VM (MR0–MR3, REQ-SBX-MAC-1..6)
+- **Where boxes run:** in `podman-machine-default` (libkrun, Fedora CoreOS, SELinux enforcing), sized **8 GiB** (user decision 2026-12-19). Each box keeps its own 4 GB cap; the caps can add up to more than the VM has, so several busy boxes can trigger the VM's OOM killer (any box may be chosen).
+- **Detection** (`src/bridge/sandbox_vm.odin`): on darwin the bridge finds podman, the machine (`HEIMDALL_PODMAN_MACHINE`, default `podman-machine-default`), a rootless machine and the digest-pinned image with a matching version label. It extracts the image's Linux `ham-ctl` into the VM by digest (`~/.local/share/heimdall-sandbox/bin/ham-ctl-<digest[:16]>`, sha256 checked) and pins the VM's ssh host key on first use in `<state>/sandbox-vm/known_hosts`.
+- **VM supervision:** the bridge owns the VM's lifetime from its long-lived process (MR0 rule 4).
+  - It starts the machine detached, in its own session, from `/`, with every inherited fd above stderr closed, so gvproxy and krunkit never hold a bridge socket after the bridge exits.
+  - Before a start it waits for this machine's previous `gvproxy`/`krunkit`/`vfkit` to exit (matched on the machine name in their command line; MR0 rule 5).
+  - **Healthy** means `ssh` with the pinned key works, not podman's own status. Health is checked every 30 s. While unhealthy every launch fails closed (`launch_failed`, "the Podman VM is not running"); a healthy VM without the extracted helper fails with "the sandbox helper is missing in the Podman VM". There is never a host fallback.
+  - If the machine is recreated, its host key changes and health fails; the log names the `known_hosts` file to remove so the bridge pins the new key.
+- **Launch path:**
+  1. The Mac wrapper (`ham-ctl sandbox launch`, still the launch root under `ham-pty-host`) asks the bridge for a stream grant (`agent.sandbox.attach`, `transport=stream`, darwin only). The bridge opens the MR1 listener and returns port, token hash and secret over `bridge.sock`.
+  2. A non-PTY `ssh` (pinned host key, user config ignored) runs `ham-ctl sandbox vm-hold` in the VM and writes the secret on its stdin. `vm-hold` dials `192.168.127.254:<port>` (gvproxy's gateway to the Mac's loopback), runs the handshake, and serves the authenticated fd once over a 0700, owner-checked VM-local unix socket to a same-uid peer.
+  3. A PTY `ssh -tt` runs `ham-ctl sandbox vm-launch`, which receives the fd, makes it fd 3 and execs `podman run … --preserve-fds 1` with the **same argv as Linux** (golden test).
+  - The secret is only in process memory and pipes: never argv, env, disk, the PTY or the box.
+- **Mounts:** podman shares `/Users`, `/private`, `/var/folders` and `/etc/containers` into the VM read-write (§2). The bridge only uses paths under `$HOME`, so every box mount (run dir, shim, `/out`, `/host-objects`) must be under `$HOME`; any other path refuses the launch. `/tmp` is not shared. `:Z` is a no-op on virtiofs.
+- **Stop, reap and bridge restart:** the wall clock and stop stay in the Mac wrapper; reap, logs and the orphan reap at bridge start go through the Mac podman remote client, exactly as on Linux. A box whose VM dies is lost with its `/work` since the last checkpoint.
+- **Timings (MR0, Mac mini M-series):** warm box start p50 198 ms / p95 232 ms; cold (VM stopped → first box) 8.4–9.0 s.
+- **Model credential:** by default the provider's host login (macOS Keychain, §5.6). The bridge never refreshes it; a long box run fails with 401 if the host CLI does not refresh it in time.
+- **Image builds for local runs:** `podman build -f deploy/sandbox/Dockerfile --build-arg HAM_APP_VERSION=<bridge version> …`; without the build arg the version label is empty and the bridge refuses the image.
 
 - The launcher wraps the provider launch argv (as built for the PTY runtime) in `podman run -it …` (see §5.8 for flags; M1.2 drops `--rm` so the exit state and logs are recorded before removal). The PTY host spawns `podman` as the launch root, so `bridge_agent_remember_process` still anchors the instance.
 - **Mounts** (everything else is absent):
@@ -165,7 +189,7 @@ flowchart TB
   - **Where the secret goes:** it reaches the VM launcher only on stdin (64 hex characters in a caller-owned buffer that is wiped after writing), never argv, env or disk.
   - **Why the handshake is required:** the Mac sees every VM connection as `127.0.0.1`, the same as any local process.
   - **What it doesn't give:** secrecy. That is acceptable on the loopback/gvproxy path; the M3 remote endpoint adds TLS-PSK.
-- **Nothing to impersonate:** there is no socket file, so there's no same-UID impersonation path and nothing on disk. No token is ever placed in the box.
+- **Nothing to impersonate (Linux):** there is no socket file, so there's no same-UID impersonation path and nothing on disk. **On macOS** the authenticated fd passes through a VM-local unix socket during the launch hand-off, which a same-UID process in the VM can race for (§2). No token is ever placed in the box on either platform.
 - **Framing:** requests are framed by `src/lib/sandboxchan` (u32 length, u32 stream id, one JSONL line). Inside the box, `ham-ctl sandbox forward` listens on a box-local socket and multiplexes every `ham-ctl` call as its own stream over the inherited channel. The bridge serves each stream on its own thread.
 
 **Capability profile (deny by default).** It is enforced in the bridge's local dispatcher (`bridge_sandbox_channel_admit`, before any routing) from the channel identity, **never from flags the agent passes**.
@@ -487,6 +511,23 @@ flowchart LR
   - A box submit whose head doesn't descend from `vcs_base` is refused. `review post --on-behalf-of user` from a box is refused.
   - **Tool profile (M2.1):** with the default profile, `python3`, `pip`, `jq`, `rg` and `make` fail while `npm`, `node`, `git`, the CLI and `ham-ctl` work. `tools.allow: ["python3"]` flips python on and npm off. The managed settings file is readable but not writable, and `umount` is refused. An optional verb not in `ham_ctl.allow` is refused. A bundle commit touching `.ninjy/sandbox.json` (any case), and a merge that rolls the policy back to an older host state, are refused with no ref written. **For M1.8:** with a deny rule in `provider.settings` (for example `"permissions":{"deny":["Bash(curl:*)"]}`), the denied tool call is refused inside the box.
 - **Timings:** cold start (launch → `start-success`) and wake (unblock → lease granted), p50/p95 over 20 runs.
+- **Script:** `scripts/sandbox/security-checks.sh <container> [--label L]` runs part of the in-box checks above against a live box (refused verbs, egress, metadata and private IPs, resolver, interfaces, credentials, `$HOME`, read-only mounts, model-endpoint header stripping and allowlist, default tool profile, managed settings, `umount`, capabilities). The git, alternates and bundle-ingest checks need a real task submit; they are covered by bridge unit tests and the M1.8a demo.
+- **Not covered by the script** (so its pass count is not all of §8):
+
+  | Check | Where it is covered |
+  |---|---|
+  | Git config filter, alternates edit, planted hooks or aliases during ingest/merge | bridge unit tests (M1.4, `sandbox_vcs_test`, `sandbox_bundle_test`); real run in M1.8a |
+  | Bundle refusals (`.git` variants, symlink/directory, oversized) | bridge unit tests (`sandbox_bundle_test`); real run in M1.8a |
+  | Submit head not descending from `vcs_base` | hub taskv2 tests; real run in M1.8a |
+  | Another sandbox's sockets and model endpoint unreachable | by construction: each box has `--network none` and its own forwarder (the script checks only `lo` exists); a two-box run is in M1.8a |
+  | Proxy DNS answer private/metadata, resolve-once with a stub resolver | bridge unit tests (`sandbox_boundary_test`) |
+  | `tools.allow` flip, optional verb outside `ham_ctl.allow`, `.ninjy/sandbox.json` commits, policy rollback | bridge unit tests (M2.1, `sandbox_profile_test`) |
+  | `provider.settings` deny rule refused in the box | M1.8 / M1.8a |
+  | Lease placement (`sandbox_required`, soloist leased to a sandboxed instance) | hub taskv2 tests (M1.1) |
+
+- **macOS smoke test:** `scripts/sandbox/smoke-onboarding.py` covers Linux only. On macOS the smoke is a real launch through the bridge, recorded in `docs/spikes/macos-security-checks.txt`. A sandbox-mode chain starts an agent, and it reaches `ready` with no onboarding, trust or login prompt. It runs `ham-ctl agent start-success` and `lease next` through Bash over the channel, and its model calls use the host login.
+- **Results on macOS / Podman VM (MR3, 2026-12-19):** 35/35 pass in each of 3 runs, against a live box launched by the bridge at `c0b8d84ed` (image `localhost/ham-sandbox@sha256:92e40c01…`, 0.5.161, Claude Code 2.1.352, VM 8 GiB). Evidence: `docs/spikes/macos-security-checks.txt`. The Linux results are part of M1.8.
+  - **Open availability bug:** the first egress-proxy request after the box has been idle for about 15–20 s gets no answer (it is never let through). The script retries it once and reports a WARN. Back-to-back requests, `ham-ctl` calls and the model endpoint are unaffected. It is tracked as `task_18f2b2ab54eecb4e`.
 
 ## 9. Open decisions (for the user; not decided here)
 1. **Vault custody, before M3.**
@@ -508,5 +549,11 @@ flowchart LR
 | S1 fails for OAuth, so subscription users can't use sandbox mode in M1 | Ship API-key-only and record the gap; revisit with the provider |
 | The PTY host plus `podman run -it` changes signal/stop semantics | Covered in M1.2 tests; the launcher owns stop with a `podman stop` timeout |
 | A capability profile drifts as new verbs are added | Deny by default: new verbs are refused unless explicitly allowed; a test enumerates the dispatcher table |
-| Same-UID host-mode agents can reach a box on macOS | Linux-only in M1; documented in §2 |
+| Same-UID processes can reach a box (both platforms; on macOS through the VM's ssh key) | Documented in §2; all-sandboxed chains avoid host-mode agents; the channel stays authenticated |
+| macOS: the VM mounts `/Users`, `/private`, `/var/folders` and `/etc/containers` read-write, so a VM escape reaches the whole home | Box mounts stay under `$HOME` and are minimal; hardening (§5.8); a dedicated VM share set is future work |
+| macOS: a same-UID process can race for a box's channel during the launch hand-off in the VM | Documented in §2; the hold is one-shot and at most 30 s; per-launch proof on the hand-off in M3 |
+| macOS: a dead VM kills every box and its unsaved `/work` | VM supervision restarts it; launches fail closed meanwhile; R2/R3 add auto-relaunch and timer checkpoints |
+| macOS: box memory caps exceed the VM's RAM | VM sized 8 GiB for 2–3 busy boxes; the VM's OOM killer may pick any box |
+| Egress-proxy requests hang after the box is idle (seen on macOS; Linux not yet checked) | Fails closed (nothing gets through); agents see a timeout; fix tracked in `task_18f2b2ab54eecb4e` |
+| macOS: the host login expires during a long run | The bridge re-reads it near expiry; it fails with 401 (never a host fallback) if the host CLI has not refreshed it |
 | Performance (cold clone, image pull) | Alternates make the clone O(1); the image is pre-pulled at bridge start; measured in M1.8 |
