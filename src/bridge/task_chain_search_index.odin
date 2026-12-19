@@ -632,8 +632,12 @@ task_chain_search_set_vault_locked :: proc(state: ^Task_Chain_Search_State, lock
 bridge_task_chain_search_set_vault_locked :: proc(locked: bool) {
 	if locked do bridge_hint_wipe(&bridge_hint_queue, false)
 	task_chain_search_set_vault_locked(&bridge_task_chain_search_state, locked)
+	// The index the skip count and last error described is gone.
+	task_chain_search_health_reset(&bridge_task_chain_search_health)
 	if !locked do bridge_hint_wipe(&bridge_hint_queue, true)
 	bridge_bootstrap_forget_topic_context()
+	// REQ-SR-3: an unlock or keyring change (new vault generation) rebuilds now.
+	if !locked do bridge_task_chain_search_refresh_kick()
 }
 
 bridge_task_chain_search_admission :: proc() -> (generation: i64, unlocked: bool) {
