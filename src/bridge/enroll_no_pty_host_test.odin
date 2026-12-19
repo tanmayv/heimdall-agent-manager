@@ -1,3 +1,4 @@
+#+build !windows
 package main
 
 // F1 (iss_18f2559e88918ab5): `ham-bridge enroll --headless` brings up a Hub session
