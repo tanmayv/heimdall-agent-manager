@@ -346,9 +346,9 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 		tip = string(submitted)
 	}
 	if tip == "" do return "", "no base commit for the task in the host repo"
-	// Serialized with sweep/pre-stop/reap checkpoints of this box.
-	sync.mutex_lock(&sandbox_box_ops_mutex)
-	defer sync.mutex_unlock(&sandbox_box_ops_mutex)
+	// Serialized with every other checkpoint or export of this box.
+	ops := sandbox_box_ops_lock(instance_id)
+	defer sync.mutex_unlock(ops)
 	previous, had_previous := sandbox_vcs_state_get(instance_id)
 	// A box that already has the task branch keeps its own work; a fresh one
 	// (a relaunch) gets the latest checkpoint back after seeding (R3).
@@ -502,6 +502,8 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 	switch method {
 	case "agent.lease.heartbeat":
 		if due, previous := sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()); due {
+			ops := sandbox_box_ops_lock(instance_id)
+			defer sync.mutex_unlock(ops)
 			if bridge_sandbox_box_checkpoint(instance_id) {
 				chain, project := bridge_sandbox_launch_scope(instance_id)
 				_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
@@ -511,6 +513,8 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 		}
 		return strings.clone(params), "", {}
 	case "agent.lease.submit", "agent.lease.handoff":
+		ops := sandbox_box_ops_lock(instance_id)
+		defer sync.mutex_unlock(ops)
 		chain, project := bridge_sandbox_launch_scope(instance_id)
 		_ = bridge_sandbox_box_checkpoint(instance_id)
 		head, reason := bridge_sandbox_export_and_ingest(instance_id, st, true, chain, project)

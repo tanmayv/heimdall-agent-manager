@@ -360,11 +360,11 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
   - **At the wall clock:** the wrapper (`ham-ctl sandbox launch`, Linux and the Mac VM path) calls `agent.sandbox.pre_stop` on `bridge.sock` at its deadline. It uses the same process-tree and launch-key authentication as attach, and waits up to 90 s for the checkpoint before it stops the box. `[bridge].sandbox_wall_clock_s` (60 s .. 8 h, shorten only) sets a shorter wall clock for tests and demos.
   - **Before the bridge-restart reap:**
     - A seed record (`sandbox-vcs/<instance>.json`, host-side, work boxes only, removed on stop) survives the old bridge process.
-    - A leftover box with work is checkpointed from it and reaped **before** the bridge connects to the hub, so the hub's reconnect check finds it gone and relaunches it. Records whose box is already gone are dropped.
+    - A leftover box with work is checkpointed from it and reaped **before** the bridge connects to the hub, so the hub's reconnect check finds it gone and relaunches it. Records whose box is already gone are dropped. If the box listing fails (a `podman` error, or the VM still starting), it is retried twice, 2 s apart. If it still fails, **every record is kept** and nothing is reaped, so a box that is still running keeps its unsaved work for the next start.
     - Without work to save, the reap stays off the start path.
-  - Sweep, pre-stop and reap checkpoints are serialized with the box's task seeding and switching, and a checkpoint of a task the box has left is dropped.
+  - All box git operations are serialized **per instance** (striped mutexes): seeding and switching, and the heartbeat, submit/handoff, graceful-stop, sweep, pre-stop and reap checkpoints. A checkpoint of a task the box has left is dropped.
 - **Restore on relaunch:**
-  - The latest ingested checkpoint of each instance is indexed (`sandbox-checkpoints/<instance>.json`: task, repo, commit) and kept across stops.
+  - The latest ingested checkpoint of each instance is indexed (`sandbox-checkpoints/<instance>.json`: task, repo, commit) and kept across stops. An index not written for 14 days (the `sandbox-logs` retention) is removed at bridge start; the checkpoint refs stay in the host repo.
   - A fresh box seeded for the same instance and task gets it back. The task branch moves to the checkpoint's parent (the box's own commits), and the working tree gets the checkpoint's files, left uncommitted.
   - Nothing is restored for another task, or when the checkpoint no longer descends from the task's seed point (a later handoff or rework).
   - The restore is a `checkpoint`/ok event (`{"type":"restored"}`).

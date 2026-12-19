@@ -451,10 +451,10 @@ test_sandbox_reap_checkpoints_before_the_reaper :: proc(t: ^testing.T) {
 	sandbox_vcs_persist("inst_gone", Sandbox_Vcs_State{task_id = "task_gone", repo = vfx.host, start = vfx.base})
 	saved_lister := sandbox_orphan_lister
 	defer sandbox_orphan_lister = saved_lister
-	sandbox_orphan_lister = proc(bridge_id: string) -> []string {
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) {
 		out := make([]string, 1, context.temp_allocator)
 		out[0] = "inst_v"
-		return out
+		return out, true
 	}
 	saved_reaper := sandbox_container_reaper
 	defer sandbox_container_reaper = saved_reaper

@@ -626,6 +626,8 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 	sandboxed := bridge_sandbox_launch_active(instance_id) || (marker != "" && os.exists(marker))
 	// Graceful stop: checkpoint the box's work first (§5.7); the box still runs.
 	if st, has := sandbox_vcs_state_get(instance_id); has && sandboxed {
+		ops := sandbox_box_ops_lock(instance_id)
+		defer sync.mutex_unlock(ops)
 		if bridge_sandbox_box_checkpoint(instance_id) {
 			chain, project := bridge_sandbox_launch_scope(instance_id)
 			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
@@ -643,20 +645,28 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id, since_ms = since_ms)
 }
 
-// sandbox_orphan_lister lists this bridge's boxes (fake in tests).
-sandbox_orphan_lister: proc(bridge_id: string) -> []string = sandbox_orphan_list_default
+// sandbox_orphan_lister lists this bridge's boxes (fake in tests). ok=false:
+// the listing failed (podman error or timeout, the Podman VM still starting),
+// which is NOT the same as "no boxes".
+sandbox_orphan_lister: proc(bridge_id: string) -> (ids: []string, ok: bool) = sandbox_orphan_list_default
+
+// A failed listing is retried this many times, this far apart.
+SANDBOX_ORPHAN_LIST_TRIES    :: 3
+SANDBOX_ORPHAN_LIST_RETRY_MS :: 2_000
+// Seam (tests): the wait between listing attempts.
+sandbox_orphan_list_wait: proc(ms: int) = proc(ms: int) { time.sleep(time.Duration(ms) * time.Millisecond) }
 
 @(private = "file")
-sandbox_orphan_list_default :: proc(bridge_id: string) -> []string {
-	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return nil
+sandbox_orphan_list_default :: proc(bridge_id: string) -> ([]string, bool) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return nil, true
 	podman := "podman"
 	when ODIN_OS == .Darwin do podman = bridge_sandbox_vm_podman_path() // remote client: boxes in the VM
 	// `podman ps` exposes .Labels as a list, so list names (heimdall-<instance>,
 	// set by the launcher) of the boxes labelled with this bridge.
 	out, ok := vcs_run({podman, "ps", "--all", "--filter", strings.concatenate({"label=", SANDBOX_LABEL_BRIDGE, "=", bridge_id}, context.temp_allocator), "--format", "{{.Names}}"})
 	defer delete(out)
-	if !ok do return nil
-	return bridge_sandbox_instances_from_names(out)
+	if !ok do return nil, false
+	return bridge_sandbox_instances_from_names(out), true
 }
 
 // bridge_sandbox_instances_from_names maps `podman ps --format {{.Names}}` lines
@@ -671,22 +681,25 @@ bridge_sandbox_instances_from_names :: proc(out: string) -> []string {
 	return ids[:]
 }
 
-// bridge_sandbox_launch_wall_clock: the current launch's registration time and
-// wall clock (seconds; the default when unset). ok=false: no launch.
-bridge_sandbox_launch_wall_clock :: proc(instance_id: string) -> (launch_ms: i64, wall_s: int, ok: bool) {
-	sync.mutex_lock(&sandbox_launches_mutex)
-	defer sync.mutex_unlock(&sandbox_launches_mutex)
-	entry, found := sandbox_launches[instance_id]
-	if !found do return 0, 0, false
-	wall := entry.spec.wall_clock_s if entry.spec.wall_clock_s > 0 else SANDBOX_DEFAULT_WALL_CLOCK_S
-	return entry.registered_ms, wall, true
-}
-
 // bridge_sandbox_reap_orphans finishes every box this bridge left behind (and
-// clears stale markers). Called once at bridge start, off the start path.
+// clears stale markers). Called once at bridge start (see _async for when it
+// blocks the start path).
 bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 	if bridge_id == "" do return
-	listed := sandbox_orphan_lister(bridge_id)
+	listed: []string
+	listed_ok := false
+	for try in 0..<SANDBOX_ORPHAN_LIST_TRIES {
+		if try > 0 && sandbox_orphan_list_wait != nil do sandbox_orphan_list_wait(SANDBOX_ORPHAN_LIST_RETRY_MS)
+		listed, listed_ok = sandbox_orphan_lister(bridge_id)
+		if listed_ok do break
+	}
+	if !listed_ok {
+		// Unknown is not "none": a box may still run with unsaved work. Keep
+		// every seed record (the next start checkpoints and reaps it) and reap
+		// nothing now.
+		fmt.println("bridge sandbox: could not list leftover boxes; seed records kept for the next start")
+		return
+	}
 	// Seed records whose box is already gone (a Mac reboot, a recreated VM)
 	// have nothing left to save: drop them, so later starts stay async.
 	for id in sandbox_vcs_persisted_ids() {
@@ -694,6 +707,7 @@ bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 		for l in listed do if l == id { alive = true; break }
 		if !alive do sandbox_vcs_unpersist(id)
 	}
+	sandbox_checkpoint_index_prune()
 	for id in listed {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
 		// A box still running keeps uncommitted work: checkpoint it first from

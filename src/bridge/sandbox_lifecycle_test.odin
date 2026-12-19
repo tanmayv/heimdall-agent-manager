@@ -233,10 +233,10 @@ test_sandbox_lifecycle_box_dies_on_its_own :: proc(t: ^testing.T) {
 	}
 	saved_lister := sandbox_orphan_lister
 	defer sandbox_orphan_lister = saved_lister
-	sandbox_orphan_lister = proc(bridge_id: string) -> []string {
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) {
 		out := make([]string, 1, context.temp_allocator)
 		out[0] = "inst_orphan"
-		return out
+		return out, true
 	}
 	bridge_sandbox_reap_orphans("brg_test")
 	testing.expectf(t, seen_count("stop|inst_orphan|ok|", `"reaped":true`) == 1, "an orphan reaped at bridge start is reported: %v", seen[:])

@@ -18,7 +18,8 @@ package main
 // Persisted per instance under the bridge state dir (host files the box never
 // sees): sandbox-vcs/<instance>.json (the seed record, removed on stop) and
 // sandbox-checkpoints/<instance>.json (the latest ingested checkpoint: task,
-// repo, commit; kept across stops so a relaunch can restore it).
+// repo, commit; kept across stops so a relaunch can restore it, removed at
+// bridge start once unwritten for the sandbox-logs retention).
 
 import "base:runtime"
 import "core:encoding/json"
@@ -129,6 +130,14 @@ sandbox_checkpoint_index_save :: proc(instance_id, task_id, repo, sha: string) {
 	_ = sandbox_write_json_atomic(sandbox_persist_path("sandbox-checkpoints", instance_id), Sandbox_Checkpoint_Index{task_id = task_id, repo = repo, sha = sha, at_ms = bridge_sandbox_now_ms()})
 }
 
+// sandbox_checkpoint_index_prune drops index files not written for
+// SANDBOX_LOG_RETENTION_DAYS (the sandbox-logs retention): the instance is gone
+// or its task long done. Run at bridge start; a relaunch within the retention
+// still finds its checkpoint (the refs themselves stay in the host repo).
+sandbox_checkpoint_index_prune :: proc() {
+	if dir := sandbox_vcs_root("sandbox-checkpoints"); dir != "" do bridge_sandbox_prune_logs(dir, time.now())
+}
+
 sandbox_checkpoint_index_load :: proc(instance_id: string) -> (Sandbox_Checkpoint_Index, bool) {
 	p := sandbox_persist_path("sandbox-checkpoints", instance_id)
 	if p == "" do return {}, false
@@ -178,8 +187,8 @@ bridge_sandbox_restore_checkpoint :: proc(instance_id, task_id, repo, tip: strin
 // nothing changed, a review box, or the box could not be reached).
 bridge_sandbox_checkpoint_now :: proc(instance_id: string, st: Sandbox_Vcs_State, reason: string) -> bool {
 	if st.review || st.repo == "" do return false
-	sync.mutex_lock(&sandbox_box_ops_mutex)
-	defer sync.mutex_unlock(&sandbox_box_ops_mutex)
+	ops := sandbox_box_ops_lock(instance_id)
+	defer sync.mutex_unlock(ops)
 	// The box may have been switched to another task since st was read.
 	if cur, has := sandbox_vcs_state_get(instance_id); has && cur.task_id != st.task_id do return false
 	if !bridge_sandbox_box_checkpoint(instance_id) do return false
@@ -192,9 +201,33 @@ bridge_sandbox_checkpoint_now :: proc(instance_id: string, st: Sandbox_Vcs_State
 
 // ---- the sweep ---------------------------------------------------------------------
 
-// Box git operations of one instance are serialized: a sweep checkpoint never
-// runs while a lease next is switching the box to another task (seed).
-sandbox_box_ops_mutex: sync.Mutex
+// Box git operations (seed, checkpoint, export and ingest) are serialized per
+// instance: a timer, pre-stop or reap checkpoint never runs at the same time as
+// the box's heartbeat checkpoint, submit or handoff export, graceful-stop
+// checkpoint or a lease next switching it to another task. Instances hash
+// onto SANDBOX_BOX_OPS_STRIPES mutexes, so another box waits only in the rare
+// case that it shares a stripe (bounded memory, nothing to free).
+SANDBOX_BOX_OPS_STRIPES :: 64
+
+@(private = "file")
+sandbox_box_ops_mutexes: [SANDBOX_BOX_OPS_STRIPES]sync.Mutex
+
+// sandbox_box_ops_lock locks the instance's box operations; unlock the result.
+sandbox_box_ops_lock :: proc(instance_id: string) -> ^sync.Mutex {
+	m := sandbox_box_ops_lock_peek(instance_id)
+	sync.mutex_lock(m)
+	return m
+}
+
+// sandbox_box_ops_lock_peek: the instance's mutex, not locked.
+sandbox_box_ops_lock_peek :: proc(instance_id: string) -> ^sync.Mutex {
+	h: u32 = 2166136261 // FNV-1a
+	for i in 0..<len(instance_id) {
+		h ~= u32(instance_id[i])
+		h *= 16777619
+	}
+	return &sandbox_box_ops_mutexes[h % SANDBOX_BOX_OPS_STRIPES]
+}
 
 @(private = "file")
 sandbox_checkpoint_clock_mutex: sync.Mutex
