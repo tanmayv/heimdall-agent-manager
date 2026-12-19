@@ -280,13 +280,21 @@ export function recallWarningText(warnings: readonly string[]): string {
   return words.join(' · ');
 }
 
-/** Why recall could not run, from a relay error code. */
+/**
+ * Why recall could not run, from a relay or bridge-selection error code
+ * (selectSearchBridges, REQ-SR-5). Each state has its own words: the palette once
+ * said "No unlocked bridge is online" for a bridge that was online and unlocked
+ * but whose chain-title index was not built, so the offline text is reserved for a
+ * bridge that is not connected.
+ */
 export function recallErrorMessage(code: string): string {
   switch (code) {
-    case 'bridge_offline': return 'No unlocked bridge is online, so recall can\'t run.';
+    case 'bridge_offline': return 'No bridge is online, so recall can\'t run.';
+    case 'bridge_vault_locked': return 'Your bridge is online, but its vault is locked. Unlock it to recall.';
     case 'vault_locked': return 'Your vault is locked. Recall reads the index on your bridge, which opens only while the vault is unlocked.';
     case 'search_key_unavailable': return 'The search key is not ready on this device yet. Try again shortly.';
-    case 'search_not_ready': return 'Recall on your bridge is still preparing.';
+    case 'search_not_ready': return 'The recall index on your bridge is still building. Try again shortly.';
+    case 'search_index_error': return 'The search index on your bridge failed to build; see the bridge\'s log.';
     case 'deadline_exceeded':
     case 'bridge_timeout': return 'Recall timed out.';
     case 'query_too_short': return `Type at least ${RECALL_MIN_CHARS} characters to recall.`;

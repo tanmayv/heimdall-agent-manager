@@ -236,7 +236,7 @@ bridge_setup_restore :: proc(s: ^Bridge_Setup, path: string) {
 }
 
 bridge_setup_port_busy :: proc(port: int) -> bool {
-	sock, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port}, 1)
+	sock, err := bridge_listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port}, 1)
 	if err != nil do return true
 	net.close(sock)
 	return false

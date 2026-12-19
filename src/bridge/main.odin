@@ -319,6 +319,10 @@ main :: proc() {
 	// a credential whose replacement is already on disk or due. Renewal stays a no-op
 	// for a non-expiring legacy credential.
 	bridge_credential_refresh_start(bridge_config.credential_file)
+	// The previous run's session tabs are refused to agents from the first proxied command on, until
+	// they are taken back (browser_session_ledger.odin): load the ledger before the proxy serves, and
+	// before the Hub runtime dials, whose first connect starts taking them back.
+	browser_ledger_init_default()
 	bridge_hub_runtime_start()
 	bridge_task_chain_search_start()
 	// Agents reach the shared browser through the CDP proxy on their port.
@@ -726,20 +730,16 @@ run_bridge_server :: proc(cfg: Bridge_Config) -> bool {
 	if cfg.bind_host != "127.0.0.1" {
 		if parsed, ok := net.parse_ip4_address(cfg.bind_host); ok do address = parsed
 	}
-	listener, err := net.listen_tcp({address, int(cfg.port)})
+	// Close-on-exec: ham-pty-host outlives the bridge and must not keep this port.
+	listener, err := bridge_listen_tcp({address, int(cfg.port)})
 	if err != nil {
 		fmt.println("failed to listen", cfg.bind_host, cfg.port, "error:", err)
-		return false
-	}
-	if !bridge_os_socket_close_on_exec(i64(listener)) {
-		net.close(listener)
-		fmt.println("failed to secure listener", cfg.bind_host, cfg.port, "against child-process inheritance")
 		return false
 	}
 	defer net.close(listener)
 	fmt.println("ham-bridge listening", cfg.bind_host, cfg.port, "daemon_url", cfg.daemon_url)
 	for {
-		client, _, accept_err := net.accept_tcp(listener)
+		client, _, accept_err := bridge_accept_tcp(listener)
 		if accept_err != nil do continue
 		thread.run_with_poly_data(client, handle_bridge_client)
 	}

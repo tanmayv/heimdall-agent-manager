@@ -899,7 +899,11 @@ function SectionStatus({ section, recallError, query }: { section: PaletteSectio
   else if (section.status === 'done') text = section.key === 'recall' ? `Nothing on your bridge matches “${query}”.` : `No matches for “${query}”.`;
   if (!text) return null;
   return (
-    <div role="presentation" data-debug-id={`command-palette-${section.key}-status`} className="flex items-center gap-2 px-3 py-2 text-sm text-muted">
+    <div
+      role="presentation"
+      data-debug-id={`command-palette-${section.key}-status`}
+      data-reason={section.status === 'error' && section.key === 'recall' ? recallError || 'unavailable' : undefined}
+      className="flex items-center gap-2 px-3 py-2 text-sm text-muted">
       {section.status === 'loading' ? <Spinner size="sm" label={text} /> : null}
       <span>{text}</span>
     </div>

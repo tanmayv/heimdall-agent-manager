@@ -101,15 +101,30 @@ bridge_shell_session_claim_exit :: proc(m: ^Bridge_Shell_Session_Map, session_id
 // rather than inventing one (see bridge_shell_exited_event_json).
 //
 // Returns false when the exit was already claimed; nothing is emitted then.
+//
+// An app is a hosted process (hosted_process.odin): its exit goes through the core, which also
+// drops the run's ledger record, and reaches bridge_shell_session_report_exit through the app adapter.
 bridge_shell_session_finalize_exit :: proc(m: ^Bridge_Shell_Session_Map, session_id: string, exit_code: int, exit_code_set: bool, data_dir: string) -> bool {
+	if sc, known := bridge_shell_session_scalars(m, session_id); known && sc.kind == .App {
+		ctx := App_Hosted{m, data_dir}
+		adapter := app_hosted_adapter(&ctx)
+		return hosted_exited(data_dir, &adapter, session_id, {code = exit_code, code_set = exit_code_set, lost = !exit_code_set})
+	}
+	reported, _ := bridge_shell_session_report_exit(m, session_id, exit_code, exit_code_set, data_dir)
+	return reported
+}
+
+// bridge_shell_session_report_exit claims a session's exit, drops its spec and enqueues shell_exited.
+// It returns the run it reported. Every exit of every kind ends here, once.
+bridge_shell_session_report_exit :: proc(m: ^Bridge_Shell_Session_Map, session_id: string, exit_code: int, exit_code_set: bool, data_dir: string) -> (bool, int) {
 	final_status, run_seq, claimed := bridge_shell_session_claim_exit(m, session_id, exit_code, exit_code_set)
-	if !claimed do return false
+	if !claimed do return false, 0
 	status_str := "killed" if final_status == .Killed else "exited"
 	bridge_shell_session_delete_spec(data_dir, session_id)
 	event := bridge_shell_exited_event_json(session_id, exit_code, exit_code_set, status_str, run_seq)
 	defer delete(event)
 	bridge_shell_exited_enqueue(event)
-	return true
+	return true, run_seq
 }
 
 // bridge_shell_session_sweep_one decides ONE session against a daemon roster:
@@ -229,6 +244,9 @@ bridge_shell_session_sweep_ensure_started :: proc() {
 		for {
 			time.sleep(SHELL_EXIT_SWEEP_INTERVAL)
 			bridge_shell_session_sweep_now()
+			// A replaced pty-host daemon (a new daemon_id) took every process of the old one with it:
+			// reconcile at once instead of waiting for a Hub reconnect (hosted_process.odin).
+			bridge_hosted_watch_daemon()
 			// Agent runs share this tick: 30-minute cap, lost exits, RAM eviction and
 			// notice retries (agent_run.odin). No thread per run.
 			agent_run_sweep_now(bridge_now_unix_ms())

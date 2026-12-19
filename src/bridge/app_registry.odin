@@ -148,8 +148,8 @@ app_remote_listener_open :: proc(m: ^Bridge_Shell_Session_Map, run_id, service: 
 		l.handed = time.tick_now() // a start is about to use it
 		return l.port, true
 	}
-	socket, err := net.listen_tcp({address = net.IP4_Loopback, port = want})
-	if err != nil && want != 0 do socket, err = net.listen_tcp({address = net.IP4_Loopback, port = 0}) // taken meanwhile
+	socket, err := bridge_listen_tcp({address = net.IP4_Loopback, port = want})
+	if err != nil && want != 0 do socket, err = bridge_listen_tcp({address = net.IP4_Loopback, port = 0}) // taken meanwhile
 	if err != nil do return 0, false
 	bound, bound_err := net.bound_endpoint(socket)
 	if bound_err != nil {
@@ -214,7 +214,7 @@ app_remote_listener_wake :: proc(port: int) {
 @(private = "file")
 app_remote_listener_accept :: proc(l: ^App_Remote_Listener) {
 	for {
-		client, _, err := net.accept_tcp(l.socket)
+		client, _, err := bridge_accept_tcp(l.socket)
 		if sync.atomic_load(&l.closing) {
 			if err == nil do net.close(client)
 			break

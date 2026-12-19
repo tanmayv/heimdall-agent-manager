@@ -20,7 +20,8 @@
 #                               (default: the hub's dev proxy user)
 #   --build MODE                nix | odin | none (default nix)
 #   --bin-dir DIR               take ham-bridge/ham-ctl/ham-pty-host from DIR
-#   --pty-host-bin PATH         ham-pty-host to run agents with (default: built, else PATH)
+#   --pty-host-bin PATH         ham-pty-host to run agents with (default: built, else PATH
+#                               without installed bridges' bin dirs); every step gets it
 #   --browser-binary PATH       Chromium for the shared browser ([bridge] browser_binary);
 #                               an isolated home does not see ~/.cache/ms-playwright.
 #                               Recorded and reused on restart; --browser-binary auto clears it
@@ -79,7 +80,7 @@ usage() { awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURC
 
 CMD="${1:-help}"; [ $# -gt 0 ] && shift
 NAME=default HUB_URL="" HUB_NAME="" PORT="" EP_PORT="" AUTO=0 APPROVE_URL="" APPROVER_KEY="" APPROVE_USER="" APPROVAL_BASE_URL=""
-BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" PTY_BIN="" HOME_MODE="" PROVIDERS="" PURGE_HOME=0 BROWSER_BIN=""
+BUILD="${HEIMDALL_LOCAL_BUILD:-nix}" BIN_DIR="" PTY_BIN="" BRIDGE_ENV=() HOME_MODE="" PROVIDERS="" PURGE_HOME=0 BROWSER_BIN=""
 # Captured before anything can change HOME: the developer's real home, which seeds
 # an isolated provider home and stays the directory picker's root.
 REAL_HOME="$HOME"
@@ -208,9 +209,23 @@ prepare() {
   BRIDGE_BIN="$(lr_bin "$BIN" ham-bridge)"; CTL_BIN="$(lr_bin "$BIN" ham-ctl)"
   if [ -z "$PTY_BIN" ]; then
     if [ -x "$BIN/ham-pty-host" ]; then PTY_BIN="$BIN/ham-pty-host"
-    else PTY_BIN="$(command -v ham-pty-host || true)"; fi
+    else PTY_BIN="$(PATH="$(path_without_installed_bridges)" command -v ham-pty-host || true)"; fi
   fi
   [ -n "$PTY_BIN" ] && [ -x "$PTY_BIN" ] || lr_die "no ham-pty-host found; pass --pty-host-bin"
+  # Every ham-bridge this launcher runs (enroll and start) gets the same binaries.
+  BRIDGE_ENV=("HEIMDALL_HAM_CTL_BIN=$CTL_BIN" "HEIMDALL_BRIDGE_PTY_HOST=1" "HEIMDALL_HAM_PTY_HOST_BIN=$PTY_BIN")
+}
+
+# path_without_installed_bridges: PATH minus the bin dirs of installed bridges
+# (<data dir>/heimdall/bridges/<name>/bin). A shell opened inside Heimdall carries
+# one, and its ham-pty-host is the production daemon's binary (iss_18f2559e88918ab5).
+path_without_installed_bridges() {
+  local out="" d IFS=:
+  for d in $PATH; do
+    case "$d" in */heimdall/bridges/*/bin|*/heimdall/bridges/*/bin/) continue ;; esac
+    out="${out:+$out:}$d"
+  done
+  printf '%s\n' "$out"
 }
 
 enrolled() { [ -s "$TOKEN" ] && [ -s "$TOKEN.refresh" ]; }
@@ -289,7 +304,7 @@ enroll_flow() {
   # with ${a[@]+...}: macOS bash 3.2 treats a bare "${a[@]}" as unbound under set -u.
   local session=()
   command -v setsid >/dev/null 2>&1 && session=(setsid)
-  ${session[@]+"${session[@]}"} env -u PREFIX ${ISO_ENV[@]+"${ISO_ENV[@]}"} PATH="$DIR/enroll-bin:$PATH" "$BRIDGE_BIN" enroll --hub "$HUB_URL" --headless ${approval_args[@]+"${approval_args[@]}"} \
+  ${session[@]+"${session[@]}"} env -u PREFIX ${ISO_ENV[@]+"${ISO_ENV[@]}"} "${BRIDGE_ENV[@]}" PATH="$DIR/enroll-bin:$PATH" "$BRIDGE_BIN" enroll --hub "$HUB_URL" --headless ${approval_args[@]+"${approval_args[@]}"} \
     --config "$CFG" --bridge-token-file "$TOKEN" > "$log" 2>&1 &
   local pid=$! prompt="" i
   for i in $(seq 1 60); do
@@ -334,8 +349,7 @@ start() {
     enroll_flow "$AUTO"
   fi
   lr_log "starting bridge on 127.0.0.1:$PORT -> $HUB_URL"
-  lr_spawn "$DIR" bridge "$DIR/logs/bridge.log" env ${ISO_ENV[@]+"${ISO_ENV[@]}"} \
-    "HEIMDALL_HAM_CTL_BIN=$CTL_BIN" "HEIMDALL_BRIDGE_PTY_HOST=1" "HEIMDALL_HAM_PTY_HOST_BIN=$PTY_BIN" \
+  lr_spawn "$DIR" bridge "$DIR/logs/bridge.log" env ${ISO_ENV[@]+"${ISO_ENV[@]}"} "${BRIDGE_ENV[@]}" \
     "$BRIDGE_BIN" --config "$CFG" --bind-host 127.0.0.1 --port "$PORT" --hub "$HUB_URL" \
     --bridge-token-file "$TOKEN" --local-endpoint-port "$EP_PORT" --local-run-dir "$DIR/endpoint"
   local i

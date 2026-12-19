@@ -165,8 +165,16 @@ export function SpeakerLockSettings({ value, vad, onChange, onActivity }: {
     setProgress({ seconds: 0, level: 0 });
   }
 
+  // The call strip's Re-enroll link (#/settings/voice?section=speaker-lock) lands here.
+  const sectionRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (/[?&]section=speaker-lock(?:&|$)/.test(window.location.hash)) {
+      sectionRef.current?.scrollIntoView({ block: 'start' });
+    }
+  }, []);
+
   const date = lock.enrolled_at ? new Date(lock.enrolled_at) : undefined;
-  return <section aria-labelledby={heading} className="min-w-0 space-y-3 border-t border-subtle pt-3" data-debug-id="speaker-lock">
+  return <section ref={sectionRef} aria-labelledby={heading} className="min-w-0 scroll-mt-4 space-y-3 border-t border-subtle pt-3" data-debug-id="speaker-lock">
     <div className="flex items-start justify-between gap-3">
       <div className="min-w-0 space-y-1">
         <Text as="h4" role="title" id={heading}>Speaker lock</Text>

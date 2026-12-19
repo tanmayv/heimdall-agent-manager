@@ -529,9 +529,10 @@ acp_runtime_work :: proc(data: rawptr, c: ^ACP_RPC_Client, argument: string) -> 
         acp_runtime_drain(r)
         return true
     case "exit":
-        socket, ok := bridge_pty_host_ensure_daemon(); if !ok do return false
+        // Through the daemon seam (acp_runtime_io), as reconcile and recovery list pipes.
+        socket, ok := acp_runtime_io.ensure_daemon(); if !ok do return false
         frame := pty_host_encode_pipe_request({kind = .List}); defer delete(frame)
-        reply, got := pty_host_request_deadline(socket, frame, 2000); defer pty_host_reply_delete(reply)
+        reply, got := acp_runtime_io.request(socket, frame, 2000); defer pty_host_reply_delete(reply)
         if !got || reply.kind != .Pipe_List do return false
         for pipe in reply.pipes {
             if pipe.instance == r.instance && (pipe.generation != r.generation || pipe.alive) do return true
@@ -790,7 +791,7 @@ acp_runtime_launch :: proc(command, instance, epoch, etag, run_dir, endpoint, pr
     sync.mutex_lock(&bridge_runtime_mutex)
     for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance { inst.runtime_transport = "acp"; inst.acp_session_ready = false; bridge_runtime_replace_acp_error(&inst, "") }
     sync.mutex_unlock(&bridge_runtime_mutex)
-    reply, spawned := pty_host_spawn_pipe(socket, req)
+    reply, spawned := acp_hosted_spawn_pipe(socket, req)
     defer pty_host_reply_delete(reply)
     if !spawned || reply.kind != .Spawned || reply.generation == "" { acp_runtime_destroy(r); return false, "acp_spawn_failed", bridge_error(.agent_launch_failed, .spawn) }
     r.generation = strings.clone(reply.generation)

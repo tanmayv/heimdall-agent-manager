@@ -93,6 +93,13 @@ Bridge_Log_Code :: enum u8 {
 	// template or a built-in skill, stage says which) differs from this bridge's
 	// compiled copy. The bridge used its own copy.
 	agent_scaffold_drift,
+	// hosted processes (appended, REQ-HP-7): the bridge's hosting refused a start
+	// that it will accept by itself later. spawn_collision: the pty-host still
+	// holds an entry under the key; bridge_reconciling: the bridge is still
+	// re-adopting what survived its restart. Neither is a failure of the process,
+	// so the Hub retries without spending a restart budget or failure attempt.
+	spawn_collision,
+	bridge_reconciling,
 }
 
 BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
@@ -134,6 +141,8 @@ BRIDGE_LOG_CODE_NAMES :: [Bridge_Log_Code]string{
 	.acp_runtime_unavailable    = "acp_runtime_unavailable",
 	.pty_host_stale             = "pty_host_stale",
 	.agent_scaffold_drift       = "agent_scaffold_drift",
+	.spawn_collision            = "spawn_collision",
+	.bridge_reconciling         = "bridge_reconciling",
 }
 
 // Field keys. Int-valued keys carry a JSON integer; symbol-valued keys carry a
@@ -207,6 +216,10 @@ Bridge_Log_Sym :: enum u8 {
 	bridge_busy,
 	// agent scaffolding drift (appended): which compiled copy the Hub's differed from
 	agents_template, skill,
+	// task-chain search refresh (appended, REQ-SR-2): stage = the step that failed.
+	// fetch carries hub_status (0 = no response) and a reason; decrypt and parse of
+	// one document name its chain id on the local stderr line only, never on the wire.
+	fetch, parse, decrypt, apply, generation,
 }
 
 BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
@@ -290,6 +303,11 @@ BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
 	.bridge_busy      = "bridge_busy",
 	.agents_template  = "agents_template",
 	.skill            = "skill",
+	.fetch            = "fetch",
+	.parse            = "parse",
+	.decrypt          = "decrypt",
+	.apply            = "apply",
+	.generation       = "generation",
 }
 
 // Name -> enum lookups (linear over small tables; only the hub's validator and
@@ -420,6 +438,22 @@ BRIDGE_LOG_CODE_DEFAULT_CLASS :: [Bridge_Log_Code]Bridge_Error_Class{
 	.acp_runtime_unavailable    = .retriable,   // re-probed on daemon restart, scan and backoff
 	.pty_host_stale             = .retriable,   // replaced once its agents drain
 	.agent_scaffold_drift       = .recoverable, // run the same release on Hub and bridge
+	.spawn_collision            = .retriable,   // the stale entry goes once its process exits
+	.bridge_reconciling         = .retriable,   // ends by itself once re-adoption finishes
+}
+
+// bridge_infra_refusal reports whether a cause names the bridge's own hosting
+// refusing a start (REQ-HP-7): the pty-host unreachable, a spawn collision, or
+// the bridge still reconciling after its restart. Such a refusal started
+// nothing, so it is waited out and retried; it never spends an app restart
+// budget or an agent failure attempt.
+bridge_infra_refusal :: proc(cause: string) -> bool {
+	code, known := bridge_log_code_from_name(cause)
+	if !known do return false
+	#partial switch code {
+	case .spawn_collision, .pty_host_unreachable, .bridge_reconciling: return true
+	}
+	return false
 }
 
 bridge_error_class_name :: proc(class: Bridge_Error_Class) -> string {

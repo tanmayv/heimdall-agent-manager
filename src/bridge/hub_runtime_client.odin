@@ -417,11 +417,7 @@ bridge_hub_runtime_worker :: proc() {
 		// the daemon available before hello so a reboot can return a complete
 		// empty roster instead of racing the background reconcile. Keep this
 		// before the upgrade, which has a short deadline for receiving hello.
-		if !bridge_hub_is_enroll_only_runtime() {
-			inventory := bridge_pty_liveness_roster()
-			if inventory.kind != .Agent_List do _, _ = bridge_pty_host_ensure_daemon()
-			pty_host_reply_delete(inventory)
-		}
+		if !bridge_hub_is_enroll_only_runtime() do bridge_hub_pre_dial_daemon()
 		sync.atomic_store(&bridge_hub_dial_generation, dial_generation)
         conn, ok := ws.connect_with_bearer(ws_url, credential)
         delete(credential)
@@ -445,7 +441,11 @@ bridge_hub_runtime_worker :: proc() {
 		bridge_acp_runtime_probe_on_connect()
 		// Reconciliation runs after bridge_ready, but the Hub acts on hello
 		// immediately. Include survivors from the existing daemon before then.
-		roster := bridge_pty_liveness_roster()
+		// A daemon known to be silent (F5) cannot answer the 1.5 s roster read
+		// either, and the Hub drops a session whose hello is 3 s late: send the
+		// same empty roster a failed read gives, now.
+		roster: Pty_Host_Reply
+		if !bridge_pty_host_daemon_known_silent() do roster = bridge_pty_liveness_roster()
 		hello := bridge_hub_hello_json(roster.agents)
 		pty_host_reply_delete(roster)
 		if !ws.send_text(&conn, hello) {
@@ -523,6 +523,8 @@ bridge_hub_runtime_worker :: proc() {
 			// for up to 5s, and doing that inline would stall the WS service loop
 			// (heartbeats and command replies) on every reconnect. The shell_exited
 			// events it enqueues are drained by the loop started just below.
+			// Agent launch, wake and input wait for the first hosted pass from here on (bridge_agent_gate).
+			bridge_agent_gate_arm()
 			thread.run(bridge_shell_session_reconcile_now)
 			// REQ-BR-1: and periodically in between, so a lost exit is reported within
 			// one sweep interval instead of waiting for the next reconnect.
@@ -535,6 +537,7 @@ bridge_hub_runtime_worker :: proc() {
 			// (GET /bridges/{id}/shells, REQ-REAP-SHELL-1) duplicated it and is gone.
             sync.atomic_store(&bridge_hub_runtime_up, true)
 			acp_chat_hub_reconnected()
+			bridge_task_chain_search_hub_reconnected()
 			if !bridge_hub_is_enroll_only_runtime() do bridge_local_status_write(true)
 			bridge_hub_runtime_loop(&conn, secure_form_generation)
             sync.atomic_store(&bridge_hub_runtime_up, false)
@@ -884,6 +887,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		bridge_update_stop_drain_outgoing(conn)
 		bridge_tool_live_drain(conn)
 		bridge_agent_notified_drain(conn)
+		bridge_agent_roster_loss_drain(conn)
 		// REQ-SHELL-10: immediately after the exit drain, so the fast path's exits are
 		// on the wire ahead of the snapshot that is meant to be the safety net for
 		// whatever it lost.
@@ -944,7 +948,7 @@ bridge_hub_runtime_loop :: proc(conn: ^ws.Connection, secure_form_generation := 
 		// Give all drains a turn between bounded app-stream bursts. Readiness wakes
 		// an idle turn immediately, while the timeout still services other producers
 		// and timers that do not signal this wait.
-		stream_share_sweep() // Shares of stopped agent instances end (stream.odin).
+		stream_share_sweep() // Shares of stopped agent instances end, once the first hosted pass completed (stream.odin).
 		browser_more := browser_hub_drain(conn)
 		if !conn.connected do break
 		if wake_enabled && (inbound_count == BRIDGE_HUB_INBOUND_BUDGET || app_streams_more || voice_more) do continue
@@ -1326,6 +1330,9 @@ bridge_hub_cmd_launch_agent :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		if cached, ok := bridge_runtime_cached_command(command_id); ok { _ = bridge_start_send_proc(conn, cached); return }
+		// Before the first hosted pass: held, and run when the gate opens (agent_start_hold.odin).
+		// Ahead of the cached "accepted" below, which would answer the released run as a duplicate.
+		if agent_start_hold("launch_agent", command_id, text) do return
 		accepted := bridge_command_result_json(command_id, "accepted", "")
 		defer delete(accepted)
 		bridge_runtime_cache_command(command_id, accepted)
@@ -1391,6 +1398,7 @@ bridge_hub_cmd_stop_agent :: proc(conn: ^ws.Connection, text: string) {
 		_ = bridge_hub_send(conn, accepted)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(instance_id)
+		agent_start_hold_drop(instance_id) // the stop came after a start still waiting for the gate
 		expected_run := extract_json_int(text, "expected_run_count", -1)
 		expected_pid := extract_json_int(text, "expected_process_pid", 0)
 		if expected_pid < 0 || expected_pid > 0x7fff_ffff {
@@ -1848,7 +1856,7 @@ bridge_hub_cmd_bridge_unseal :: proc(conn: ^ws.Connection, text: string) {
 		// Only a SUCCESSFUL unseal moved the vault; a failed one left it where it was,
 		// and reporting there would be a no-op the hub would have to filter out.
 		if ok do bridge_hub_send_vault_status(conn)
-		if ok do bridge_task_chain_search_refresh_async()
+		if ok do bridge_task_chain_search_refresh_kick()
 }
 
 bridge_hub_cmd_bridge_enrollment_result :: proc(conn: ^ws.Connection, text: string) {
@@ -2129,7 +2137,9 @@ bridge_update_target_refusal_for :: proc(target: string, update_blocked: bool, d
 // SIGKILL follows after PTY_HOST_DAEMON_TERM_GRACE. ok=false (temp-allocated
 // detail) aborts the update before anything is swapped.
 bridge_update_stop_pty_host :: proc(socket: string) -> (ok: bool, detail: string) {
-	if !bridge_pty_host_ping(socket) do return true, ""
+	// A silent daemon (accepts, never answers: stopped or wedged) is still running the
+	// old binary, so it is stopped like an answering one; only a down one is skipped.
+	if bridge_pty_host_ping_status(socket) == .Down do return true, ""
 	s, dialed := pty_host_dial(socket)
 	if !dialed do return true, "" // stopped between the ping and the dial
 	pid, has_pid := local_socket.peer_pid(s)
@@ -2820,6 +2830,8 @@ Bridge_Wake_Nudge :: enum { Unavailable, Delivered, Delivery_Failed }
 bridge_wake_nudge_live_child :: proc(instance_id, task_id, role, lease_id: string, run_count: int, pack_json: string) -> Bridge_Wake_Nudge {
 	if run_count <= 0 || strings.trim_space(instance_id) == "" do return .Unavailable
 	if bridge_agent_instance_run_count(instance_id) != run_count do return .Unavailable
+	// Before the first hosted pass: the launch path that follows answers with the gate's refusal.
+	if bridge_agent_gate() != "" do return .Unavailable
 	lifecycle := bridge_agent_lifecycle_enter(instance_id)
 	defer bridge_agent_lifecycle_leave(lifecycle)
 	launch, _ := bridge_runtime_get_launch(instance_id)
@@ -2965,6 +2977,12 @@ bridge_runtime_launch_agent :: proc(command_id, command_json: string, deadline_n
 	defer bridge_runtime_transition_op_id = previous_op
 	if !bridge_auto_update_launch_enter() do return false, "bridge is applying an update; retry after reconnect", bridge_error(.agent_launch_failed, .other, retry_after_ms = 30_000)
 	defer bridge_auto_update_launch_leave()
+	// Launch, wake and bot relaunch all come here: none may judge a child before the first hosted
+	// pass decided what survived a restart (hosted_process_agent.odin).
+	if refusal := bridge_agent_gate(); refusal != "" {
+		gate_detail, gate_err := bridge_agent_gate_error(refusal)
+		return false, gate_detail, gate_err
+	}
 	instance_id := extract_json_string(command_json, "agent_instance_id", "")
 	// Retained lifecycle, token and runtime records clone their identifiers.
 	// Failure reporting and lifecycle cleanup must run before this free.
@@ -3224,7 +3242,7 @@ bridge_runtime_launch_provider_test :: proc(command_id, command_json: string) ->
 	if !bridge_bootstrap_materialize_local_provider_test(run_dir, endpoint, agent_issue.plaintext_token, instance_id, provider) {
 		return false, "provider test bootstrap failed", bridge_error(.agent_bootstrap_invalid)
 	}
-	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile)
+	return bridge_runtime_launch_agent_pty_host(command_id, instance_id, run_dir, endpoint, provider, model, agent_issue.plaintext_token, "Provider test", PROVIDER_TEST_TIMEOUT_SECONDS, provider_profile = provider_profile, hosted = false)
 }
 
 // An unknown model is a configuration error, not a missing provider binary:
@@ -3240,7 +3258,11 @@ bridge_launch_model_problem :: proc(pp: ^Provider_Profile, provider, model: stri
 // ham-pty-host daemon, and (3) spawn (or restart, if the instance is already
 // registered) the agent under the daemon PTY. Retry/backoff on spawn preserves
 // AC-5 launch resilience.
-bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "") -> (ok: bool, detail: string, err: Bridge_Error) {
+//
+// An agent launch spawns through the hosted-process core (agent_hosted_spawn): the ledger record and
+// its launch record outlive a bridge restart, so the child is adopted, not lost. A provider test
+// (hosted = false) is a short probe the Hub reads from the daemon directly; it keeps the plain path.
+bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, endpoint, provider, model, agent_token, display_name: string, timeout_seconds: u64, project_path: string = "", permission_mode: string = "", provider_profile: string = "", hosted := true) -> (ok: bool, detail: string, err: Bridge_Error) {
     // A previous ACP child may already be dead while its driver still owns
     // routing. Join that owner before changing transport or spawning a PTY.
     bridge_runtime_release(instance_id)
@@ -3286,18 +3308,30 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 	if stream_was_active {
 		bridge_pty_stream_worker_detach(instance_id)
 	}
-	roster, listed := bridge_pty_host_list(socket)
-	if !listed {
-		return false, "cannot inspect existing PTY runtime before spawn", bridge_error(.pty_host_unreachable)
-	}
-	registered := false
-	for child in roster.agents do if child.instance_id == instance_id do registered = true
-	pty_host_reply_delete(roster)
-	if registered {
-		if !bridge_pty_host_close(socket, instance_id) {
-			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn), blog_sym(.reason, .replaced))
-			return false, "failed to close existing instance before respawn", bridge_error(.agent_launch_failed, .replaced)
+	if !hosted {
+		roster, listed := bridge_pty_host_list(socket)
+		if !listed {
+			return false, "cannot inspect existing PTY runtime before spawn", bridge_error(.pty_host_unreachable)
 		}
+		registered := false
+		for child in roster.agents do if child.instance_id == instance_id do registered = true
+		pty_host_reply_delete(roster)
+		if registered {
+			if !bridge_pty_host_close(socket, instance_id) {
+				blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn), blog_sym(.reason, .replaced))
+				return false, "failed to close existing instance before respawn", bridge_error(.agent_launch_failed, .replaced)
+			}
+		}
+	}
+	launch_key := bridge_local_hash_token(agent_token)
+	defer delete(launch_key)
+	run_count := 0
+	if rec, valid := bridge_agent_token_verify(agent_token); valid do run_count = rec.run_count
+	epoch := bridge_agent_instance_launch_epoch(instance_id)
+	defer delete(epoch)
+	launch := Agent_Hosted_Launch {
+		transport = "pty", provider = provider, model = model, launch_epoch = epoch,
+		launched_at_unix_ms = bridge_local_now_unix_ms(), project_path = strings.trim_space(project_path), token_hash = launch_key,
 	}
 	// Arm before Spawn: a hook may call the local endpoint before Spawn returns.
 	bridge_startup_begin(agent_token)
@@ -3305,14 +3339,32 @@ bridge_runtime_launch_agent_pty_host :: proc(command_id, instance_id, run_dir, e
 	for &inst in bridge_runtime_instances do if inst.agent_instance_id == instance_id { inst.runtime_transport = "pty"; bridge_runtime_replace_acp_error(&inst, "") }
 	sync.mutex_unlock(&bridge_runtime_mutex)
 	bridge_startup_arm(instance_id, agent_token, bridge_runtime_now_ms())
-	pid, ok = bridge_pty_host_spawn(socket, req)
+	spawn_code := ""
+	if hosted {
+		// The core closes whatever the daemon still holds under the id (a live older run, an exited
+		// tombstone) and records the launch before it spawns.
+		pid, _, _, spawn_code = agent_hosted_spawn(instance_id, run_count, &req, launch, replace_live = true)
+		ok = spawn_code == ""
+		if spawn_code == "pty_host_unreachable" do return false, "ham-pty-host daemon unavailable", bridge_error(.pty_host_unreachable)
+		if spawn_code == "storage_failed" {
+			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn))
+			return false, "cannot record the launch before spawn", bridge_error(.agent_launch_failed, .spawn)
+		}
+	} else {
+		pid, ok = bridge_pty_host_spawn(socket, req)
+	}
 	if !ok {
 		// Losing Spawned does not mean Spawn failed. Confirm this exact
 		// launch when possible, otherwise don't assert death on a lost reply.
-		launch_key := bridge_local_hash_token(agent_token)
-		defer delete(launch_key)
+		// The core reads a live child under the id as spawn_collision: it may be this very launch
+		// whose ACK was lost, which the startup key confirms first.
 		if actual_pid, confirmed := bridge_pty_host_startup_launch(socket, instance_id, launch_key); confirmed && actual_pid > 0 {
 			pid = actual_pid
+			if hosted do agent_hosted_note_running(instance_id, run_count, pid, launch)
+		} else if spawn_code == contracts.bridge_log_code_name(.spawn_collision) {
+			// Another start still runs under the id: it started nothing here, and the Hub waits it out
+			// without spending an attempt (REQ-HP-7).
+			return false, "an earlier start of this agent still runs", bridge_error(.spawn_collision)
 		} else {
 			blog_error(.agent_launch_failed, blog_provider(provider), blog_sym(.stage, .spawn))
 			return false, "ham-pty-host spawn failed", bridge_error(.agent_launch_failed, .spawn)
@@ -3381,6 +3433,7 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 		result := bridge_agent_force_reset_process(instance_id, ops.force)
 		if result.warning != "" do fmt.println("bridge force stop: instance", instance_id, "cleared with warning:", result.warning)
 		bridge_agent_force_clear(instance_id, bot_idle)
+		agent_hosted_forget_all(instance_id) // the stop reported it; no pass reports it again
 		return true
 	}
 	// Wrapper-free: the bridge closes the instance on the ham-pty-host daemon
@@ -3406,6 +3459,7 @@ bridge_runtime_stop_agent_process_with :: proc(instance_id: string, force: bool,
 	if invalidated > 0 do fmt.println("bridge stop: invalidated local tokens for instance", instance_id, "count", invalidated)
 	// Drop any in-memory launch record so we don't hold stale pane/token data.
 	bridge_runtime_remove_launch(instance_id)
+	agent_hosted_forget_all(instance_id) // the stop reports it; no pass reports it again
 	bridge_runtime_set_status(instance_id, "stopped", "idle", .pty_stop_confirmed)
 	return true
 }
@@ -4425,6 +4479,8 @@ bridge_hub_heartbeat_json_shaped :: proc(shape: Bridge_Heartbeat_Shape, roster: 
 	// blocking I/O belongs inside a lock the per-instance reporters also contend on.
 	frame.vault_status = bridge_hub_vault_status_for_report()
 	frame.search_ready, frame.search_stale, frame.search_revision = bridge_task_chain_search_status()
+	frame.search_last_error, frame.search_skipped = task_chain_search_health_snapshot(&bridge_task_chain_search_health)
+	frame.recall_ready = bridge_recall_ready()
 	// Retain the empty array keys for compatibility, without scanning agent state.
 	if shape.omit_instance_inventory do return bridge_heartbeat_frame_json(frame, shape)
 	now := bridge_runtime_now_ms()
@@ -4472,6 +4528,9 @@ Bridge_Heartbeat_Frame :: struct {
 	search_ready:        bool,
 	search_stale:        bool,
 	search_revision:     i64,
+	search_skipped:      int,    // written only when > 0 (REQ-SR-2)
+	search_last_error:   string, // written only when set; a BRIDGE_SEARCH_ERROR_* value
+	recall_ready:        bool,
 	features:            string,
 	command_dispatch:    string,
 	dependency_breakers: string,
@@ -4483,8 +4542,9 @@ Bridge_Heartbeat_Frame :: struct {
 
 // bridge_heartbeat_frame_json serializes one heartbeat. Always present, in this
 // order: type, protocol_version (the legacy per-frame envelope constant 1, unrelated
-// to hello's negotiated version), vault_status, the task_chain_search tuple,
-// active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
+// to hello's negotiated version), vault_status, the task_chain_search tuple (with
+// task_chain_search_skipped / task_chain_search_last_error only when set),
+// recall_ready, active_instance_ids and instances, both arrays even when empty. shape.omit_metadata
 // drops only capabilities/features; shape.omit_diagnostics drops only
 // command_dispatch, dependency_breakers, http_retries and operation_recovery.
 //
@@ -4501,6 +4561,17 @@ bridge_heartbeat_frame_json :: proc(frame: Bridge_Heartbeat_Frame, shape: Bridge
 	strings.write_string(&b, `","task_chain_search_ready":`); strings.write_string(&b, "true" if frame.search_ready else "false")
 	strings.write_string(&b, `,"task_chain_search_stale":`); strings.write_string(&b, "true" if frame.search_stale else "false")
 	strings.write_string(&b, `,"task_chain_search_revision":`); strings.write_string(&b, fmt.tprintf("%d", frame.search_revision))
+	// REQ-SR-2 search health (contracts BRIDGE_HEARTBEAT_*): recall_ready always,
+	// the skip count and last error only when there is one.
+	if frame.search_skipped > 0 {
+		strings.write_string(&b, `,"task_chain_search_skipped":`); strings.write_int(&b, frame.search_skipped)
+	}
+	if frame.search_last_error != "" {
+		strings.write_string(&b, `,"task_chain_search_last_error":"`)
+		bridge_runtime_write_json_string(&b, frame.search_last_error)
+		strings.write_byte(&b, '"')
+	}
+	strings.write_string(&b, `,"recall_ready":`); strings.write_string(&b, "true" if frame.recall_ready else "false")
 	if !shape.omit_metadata {
 		strings.write_string(&b, `,"capabilities":[],"features":`)
 		strings.write_string(&b, frame.features)
@@ -5221,6 +5292,17 @@ bridge_pty_liveness_socket :: proc() -> string {
 	return strings.clone(pty_host_daemon_socket) if pty_host_daemon_socket != "" else pty_host_socket_path()
 }
 
+// bridge_hub_pre_dial_daemon makes the daemon available before a hub dial (see the
+// hub runtime loop). Every daemon call in it is bounded (F5): the roster read by its
+// 1.5 s deadline, ensure_daemon by its pings (PTY_HOST_PING_TIMEOUT_MS each), so a
+// daemon that accepts connections but never answers delays the dial by seconds, not
+// for as long as it stays stopped.
+bridge_hub_pre_dial_daemon :: proc() {
+	inventory := bridge_pty_liveness_roster()
+	if inventory.kind != .Agent_List do _, _ = bridge_pty_host_ensure_daemon()
+	pty_host_reply_delete(inventory)
+}
+
 bridge_pty_liveness_roster :: proc() -> Pty_Host_Reply {
 	socket := bridge_pty_liveness_socket()
 	defer delete(socket)
@@ -5235,6 +5317,8 @@ bridge_pty_liveness_roster_at :: proc(socket: string) -> Pty_Host_Reply {
 		pty_host_reply_delete(reply)
 		return {}
 	}
+	// It answered: whatever ensure_daemon last saw, the daemon is not silent now.
+	sync.atomic_store(&pty_host_daemon_silent, false)
 	return reply
 }
 
@@ -6901,7 +6985,7 @@ bridge_hub_handle_shell_capture :: proc(conn: ^ws.Connection, text: string) {
 
 	frame := pty_host_encode_capture(shell_id)
 	defer delete(frame)
-	reply, rok := pty_host_request(socket, frame)
+	reply, rok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !rok || reply.kind != .Screen {
 		if rok do pty_host_reply_delete(reply)
 		send_error(conn, session_id, command_id, "capture_failed", "capture failed")

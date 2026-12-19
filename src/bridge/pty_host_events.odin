@@ -284,7 +284,7 @@ bridge_pty_host_handle_screen_changed :: proc(socket, instance: string) {
 bridge_pty_host_capture_text :: proc(socket, instance: string) -> (string, bool) {
 	frame := pty_host_encode_capture(instance)
 	defer delete(frame)
-	reply, ok := pty_host_request(socket, frame)
+	reply, ok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !ok do return "", false
 	defer pty_host_reply_delete(reply)
 	if reply.kind != .Screen do return "", false

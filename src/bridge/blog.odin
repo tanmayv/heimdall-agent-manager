@@ -93,6 +93,13 @@ blog_warn :: proc(code: Blog_Code, fields: ..Blog_Field) {
 }
 
 blog_emit :: proc(level: Blog_Level, code: Blog_Code, fields: []Blog_Field, now_ms: i64 = 0) {
+	blog_emit_with_local_detail(level, code, fields, "", now_ms)
+}
+
+// blog_emit_with_local_detail is blog_emit with extra text appended to the local
+// stderr line only (for example an id the operator needs). The detail never
+// rides the wire; callers must still never pass plaintext, ciphertext or secrets.
+blog_emit_with_local_detail :: proc(level: Blog_Level, code: Blog_Code, fields: []Blog_Field, local_detail: string, now_ms: i64 = 0) {
 	ts := now_ms if now_ms != 0 else time.to_unix_nanoseconds(time.now()) / 1_000_000
 	e := Blog_Entry{ts_ms = ts, level = level, code = code, count = 1}
 	for f in fields {
@@ -101,7 +108,11 @@ blog_emit :: proc(level: Blog_Level, code: Blog_Code, fields: []Blog_Field, now_
 		e.n_fields += 1
 	}
 	line := blog_render_line(e, context.temp_allocator)
-	fmt.eprintln(line)
+	if local_detail != "" {
+		fmt.eprintln(line, local_detail)
+	} else {
+		fmt.eprintln(line)
+	}
 	blog_enqueue(&blog_ring, e, require_opt_in = true)
 }
 

@@ -280,8 +280,8 @@ test_diagnostics_stalled_collection_never_delays_heartbeat :: proc(t: ^testing.T
 	heartbeats, diagnostics, core := diag_test_read(t, &pair, 200 * time.Millisecond)
 	testing.expect_value(t, heartbeats, beats_sent)
 	testing.expect_value(t, len(diagnostics), 0)
-	// Negotiated both flags: the eight-member core, no diagnostics riding it.
-	diag_test_expect_keys(t, core, {"type", "protocol_version", "vault_status", "task_chain_search_ready", "task_chain_search_stale", "task_chain_search_revision", "active_instance_ids", "instances"})
+	// Negotiated both flags: the nine-member core, no diagnostics riding it.
+	diag_test_expect_keys(t, core, {"type", "protocol_version", "vault_status", "task_chain_search_ready", "task_chain_search_stale", "task_chain_search_revision", "recall_ready", "active_instance_ids", "instances"})
 
 	// Release the sample: the finished snapshot(s) go out on later ticks. The pending
 	// requests coalesced, so at most one more collection follows.

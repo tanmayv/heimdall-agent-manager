@@ -123,6 +123,10 @@ stream_test_start_stuck :: proc(_: ^Browser_Session) -> ^thread.Thread {
 @(private = "file")
 stream_test_live :: proc(instance: string, _: int) -> bool { return instance != "inst_gone" }
 
+// The first hosted pass completed: stream_share_sweep judges liveness (REQ-HP-9). Shared with the
+// other sweep tests of the package.
+stream_test_gate_open :: proc() -> bool { return true }
+
 @(private = "file")
 stream_test_session :: proc(id: string) -> ^Browser_Session {
 	sync.mutex_lock(&browser_mu)
@@ -196,7 +200,7 @@ test_stream_share_adopts_tab_as_browser_session :: proc(t: ^testing.T) {
 	testing.expect(t, joined_after_stop == s, "the session stays findable until the worker ends it")
 
 	// A share whose agent instance stopped ends.
-	stream_share_sweep(stream_test_live)
+	stream_share_sweep(stream_test_live, stream_test_gate_open)
 	sb := stream_test_session(id_b)
 	if testing.expect(t, sb != nil) {
 		sync.mutex_lock(&browser_mu)

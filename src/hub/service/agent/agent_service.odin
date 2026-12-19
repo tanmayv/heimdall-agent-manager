@@ -35,6 +35,8 @@ Agent_Service :: struct {
 	// Unit fixture only: runs between a confirmed reset and the new start.
 	fixture_before_force_start: proc(service: ^Agent_Service),
 	liveness_cache: Agent_Liveness_Cache,
+	// Bridge roster-loss hints waiting for their probe (roster_loss_hint.odin).
+	roster_loss_hints: Roster_Loss_Hints,
 	// Unit fixtures only. The observer is ignored in non-test builds.
 	fixture_start_fact: proc(domain.Agent_Instance) -> Agent_Liveness,
 	// Unit fixtures only: receives each "agent lifecycle: start" log line.

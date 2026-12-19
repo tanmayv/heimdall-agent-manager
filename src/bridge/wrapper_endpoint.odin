@@ -75,12 +75,8 @@ bridge_local_endpoint_start_unix :: proc(config: Bridge_Local_Endpoint_Config) -
 
 bridge_local_endpoint_start_loopback :: proc(config: Bridge_Local_Endpoint_Config) -> bool {
 	address := net.IP4_Loopback
-	listener, err := net.listen_tcp({address, int(config.loopback_port)})
+	listener, err := bridge_listen_tcp({address, int(config.loopback_port)})
 	if err != nil do return false
-	if !bridge_os_socket_close_on_exec(i64(listener)) {
-		net.close(listener)
-		return false
-	}
 	thread.run_with_poly_data(listener, bridge_local_endpoint_accept_loop)
 	return true
 }
@@ -89,6 +85,11 @@ bridge_local_endpoint_accept_unix_loop :: proc(listener: local_socket.Socket) {
 	for {
 		client, ok := local_socket.accept(listener)
 		if !ok do continue
+		// accept(2) does not copy the listener's close-on-exec flag (see bridge_accept_tcp).
+		if !bridge_os_socket_close_on_exec(i64(client)) {
+			local_socket.close(client)
+			continue
+		}
 		thread.run_with_poly_data(client, bridge_local_endpoint_unix_client_thread)
 	}
 }
@@ -247,7 +248,7 @@ bridge_local_endpoint_unix_client_thread :: proc(client: local_socket.Socket) {
 
 bridge_local_endpoint_accept_loop :: proc(listener: net.TCP_Socket) {
 	for {
-		client, _, err := net.accept_tcp(listener)
+		client, _, err := bridge_accept_tcp(listener)
 		if err != nil do continue
 		thread.run_with_poly_data(client, bridge_local_endpoint_client_thread)
 	}

@@ -642,6 +642,49 @@ drain_instance_terminal_probes :: proc(svc: ^Service) {
 	}
 }
 
+// Bridge roster-loss hints (agent/roster_loss_hint.odin) are probed here, on the
+// timer, never on the bridge reader. A hint is not evidence: a lease holder goes
+// to the terminal probe above, which keeps its claim rules (only a confirmed
+// holder is released on absence). Any other row is projected exited only on the
+// probe's own absence answer, guarded by the probed generation, and is then
+// reported terminal like any other observed exit. Run before
+// drain_instance_terminal_probes so a holder's probe goes out in the same tick.
+drain_roster_loss_hints :: proc(svc: ^Service) {
+	if svc == nil || svc.repo == nil || svc.agent_service == nil do return
+	for hint in agent.roster_loss_hints_take(svc.agent_service) {
+		if _, held, _ := iface.taskchain_get_lease_by_holder(svc.repo, hint.instance_id); held {
+			queue_instance_terminal_probe(svc, hint.instance_id)
+			continue
+		}
+		probed, fact, current := agent.roster_loss_hint_probe(svc.agent_service, hint)
+		if !current do continue
+		defer domain.agent_instance_destroy(&probed)
+		absence, lost := agent.roster_loss_absence(fact)
+		if !lost do continue
+		u, opened, _ := begin_uow(svc)
+		if !opened do continue
+		changed := false
+		leased_meanwhile := false
+		if fresh, found, _ := iface.agent_get_instance(svc.agents, hint.instance_id); found {
+			defer domain.agent_instance_destroy(&fresh)
+			_, leased_meanwhile, _ = iface.taskchain_get_lease_by_holder(svc.repo, hint.instance_id)
+			same := fresh.bridge_id == probed.bridge_id && fresh.run_count == probed.run_count &&
+				fresh.launch_epoch == probed.launch_epoch && fresh.last_applied_seq == probed.last_applied_seq &&
+				fresh.configuration_revision == probed.configuration_revision
+			if same && !leased_meanwhile && agent.roster_loss_hint_eligible(fresh) {
+				changed = agent.apply_observed_absent_projection(svc.agent_service, fresh, absence)
+			}
+		}
+		if changed do effect_instance_changed(&u, hint.instance_id)
+		committed, _ := end_uow(svc, &u, changed)
+		if changed && committed {
+			agent.notify_instance_terminal(svc.agent_service, hint.instance_id)
+		} else if leased_meanwhile {
+			queue_instance_terminal_probe(svc, hint.instance_id)
+		}
+	}
+}
+
 @(private = "file")
 retry_instance_ownership_stops :: proc(svc: ^Service, instance_id: string) {
 	inst, found, _ := iface.agent_get_instance(svc.agents, instance_id)
