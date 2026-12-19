@@ -14,8 +14,49 @@
 // from screen detection and can only be answered in the agent terminal.
 import { formatCountdown, parseTimeMs } from './permissionCardModel';
 
-export type BlockerKind = 'permission' | 'terminal_prompt' | 'startup';
+export type BlockerKind = 'permission' | 'terminal_prompt' | 'startup' | 'boundary_access';
 export type BlockerDecision = 'allow' | 'deny';
+/**
+ * How long a boundary_access answer holds (docs/specs/sandboxed-agents.md §5.12):
+ * this request only, or remembered for the agent's chain or project.
+ */
+export type BlockerScope = 'once' | 'chain' | 'project';
+
+/** What a sandbox asks to reach: input.resource of a boundary_access blocker. */
+export type BoundaryResource = 'host' | 'service' | 'browser';
+
+export const BOUNDARY_RESOURCE_LABELS: Record<BoundaryResource, string> = {
+  host: 'Network host',
+  service: 'Host service',
+  browser: 'Shared browser',
+};
+
+/** Every answer of a boundary_access card, in display order (see boundaryAccessChoices). */
+export const BOUNDARY_ACCESS_CHOICES: ReadonlyArray<{ id: string; label: string; decision: BlockerDecision; scope: BlockerScope }> = [
+  { id: 'allow_once', label: 'Allow once', decision: 'allow', scope: 'once' },
+  { id: 'allow_chain', label: 'Allow for this chain', decision: 'allow', scope: 'chain' },
+  { id: 'allow_project', label: 'Allow for this project', decision: 'allow', scope: 'project' },
+  { id: 'deny', label: 'Deny', decision: 'deny', scope: 'once' },
+];
+
+/**
+ * What allowing the shared browser means. It is never offered for a whole
+ * project: a browser grant is remembered for a chain at most (§5.12).
+ */
+export const BOUNDARY_BROWSER_RISK = "Grants full control of the shared browser: it can open any page, including local and private addresses, and use the browser's signed-in sessions.";
+
+/** The answers a boundary_access card offers for `resource` (browser: no project scope). */
+export function boundaryAccessChoices(resource: string): typeof BOUNDARY_ACCESS_CHOICES {
+  return resource === 'browser' ? BOUNDARY_ACCESS_CHOICES.filter((choice) => choice.scope !== 'project') : BOUNDARY_ACCESS_CHOICES;
+}
+
+/** resource + sealed target of a boundary_access blocker input ('' when absent). */
+export function boundaryAccessInput(input: Record<string, unknown> | undefined): { resource: BoundaryResource | ''; resourceLabel: string; targetSealed: string } {
+  const raw = typeof input?.resource === 'string' ? input.resource : '';
+  const resource = (raw === 'host' || raw === 'service' || raw === 'browser') ? raw : '';
+  const sealed = typeof input?.target_sealed === 'string' && input.target_sealed.startsWith('vault:v2:') ? input.target_sealed : '';
+  return { resource, resourceLabel: resource ? BOUNDARY_RESOURCE_LABELS[resource] : 'Outside access', targetSealed: sealed };
+}
 
 export interface AgentBlocker {
   blocker_id: string;
@@ -51,7 +92,7 @@ export function normalizeBlocker(raw: any): AgentBlocker | null {
   if (!raw || typeof raw !== 'object') return null;
   const blocker_id = str(raw.blocker_id);
   if (!blocker_id) return null;
-  const kind = ['terminal_prompt', 'permission', 'startup'].includes(raw.kind) ? raw.kind as BlockerKind : null;
+  const kind = ['terminal_prompt', 'permission', 'startup', 'boundary_access'].includes(raw.kind) ? raw.kind as BlockerKind : null;
   if (!kind) return null;
   return {
     blocker_id,
@@ -62,7 +103,7 @@ export function normalizeBlocker(raw: any): AgentBlocker | null {
     input: raw.input && typeof raw.input === 'object' && !Array.isArray(raw.input) ? raw.input : {},
     agent_id: str(raw.agent_id),
     created_at: str(raw.created_at),
-    expires_at: kind === 'permission' ? str(raw.expires_at) : '',
+    expires_at: kind === 'permission' || kind === 'boundary_access' ? str(raw.expires_at) : '',
   };
 }
 

@@ -28,10 +28,18 @@ import sandboxchan "odin_test:lib/sandboxchan"
 //
 //   ham-ctl sandbox forward [--fd 3] [--listen /run/heimdall/agent.sock]
 //                           [--egress 127.0.0.1:3128] [--model 127.0.0.1:8080]
+//                           [--browser 127.0.0.1:9222|off]
+//
+// M2.2 (spec §5.12): the shared browser (CDP) on --browser, and each host
+// service the user declared, from HEIMDALL_SANDBOX_SERVICES="name=port,...",
+// on 127.0.0.1:<port>. Opening one only ASKS: the bridge holds the stream
+// until the user approves (or refuses it).
 
 SANDBOX_FORWARD_DEFAULT_LISTEN :: "/run/heimdall/agent.sock"
 SANDBOX_FORWARD_DEFAULT_EGRESS :: "127.0.0.1:3128"
 SANDBOX_FORWARD_DEFAULT_MODEL  :: "127.0.0.1:8080"
+SANDBOX_FORWARD_DEFAULT_BROWSER :: "127.0.0.1:9222"
+SANDBOX_FORWARD_SERVICES_ENV :: "HEIMDALL_SANDBOX_SERVICES"
 SANDBOX_FORWARD_MAX_LINE :: 64 * 1024 * 1024
 
 Sandbox_Forward_Waiter :: struct {
@@ -74,6 +82,15 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 		if _, listening := sandbox_forward_listen_tcp(fwd, addr, kind); !listening {
 			fmt.eprintln("sandbox forward: cannot listen on", addr)
 			os.exit(1)
+		}
+	}
+	if browser := option_value(args, "--browser", SANDBOX_FORWARD_DEFAULT_BROWSER); browser != "off" {
+		// Best effort: the agent socket and the other routes matter more.
+		if _, listening := sandbox_forward_listen_tcp(fwd, browser, sandboxchan.TUNNEL_KIND_BROWSER); !listening do fmt.eprintln("sandbox forward: cannot listen on", browser, "(browser route off)")
+	}
+	for svc in sandbox_forward_services(os.get_env(SANDBOX_FORWARD_SERVICES_ENV, context.temp_allocator)) {
+		if _, listening := sandbox_forward_listen_tcp(fwd, fmt.tprintf("127.0.0.1:%d", svc.port), strings.concatenate({sandboxchan.TUNNEL_KIND_SERVICE_PREFIX, svc.name}, context.temp_allocator)); !listening {
+			fmt.eprintln("sandbox forward: cannot listen for service", svc.name, "on port", svc.port)
 		}
 	}
 	if !sandbox_forward_serve(fwd, listen_path) {
@@ -315,4 +332,28 @@ sandbox_forward_pipe_done :: proc(p: ^Sandbox_Forward_Pipe) {
 		free(p, runtime.heap_allocator())
 	}
 	sandboxchan.stream_release(st)
+}
+
+Sandbox_Forward_Service :: struct { name: string, port: int }
+
+// sandbox_forward_services parses "name=port,..." (names [a-z0-9-]{1,32},
+// ports 1..65535); malformed entries are skipped. The bridge, not this list,
+// decides what a name reaches.
+sandbox_forward_services :: proc(spec: string) -> []Sandbox_Forward_Service {
+	out := make([dynamic]Sandbox_Forward_Service, context.temp_allocator)
+	for entry in strings.split(spec, ",", context.temp_allocator) {
+		eq := strings.index_byte(entry, '=')
+		if eq <= 0 do continue
+		name := strings.trim_space(entry[:eq])
+		port, ok := strconv.parse_int(strings.trim_space(entry[eq + 1:]))
+		if !ok || port < 1 || port > 65535 || !sandbox_service_name_valid(name) do continue
+		append(&out, Sandbox_Forward_Service{name, port})
+	}
+	return out[:]
+}
+
+sandbox_service_name_valid :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 32 do return false
+	for c in name do if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') do return false
+	return true
 }

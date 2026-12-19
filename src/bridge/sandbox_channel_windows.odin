@@ -32,3 +32,4 @@ bridge_sandbox_box_pack :: proc(pack_json: string) -> (string, bool) { return pa
 bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: string, reason: string) { return "", "sandboxed agents are not supported on this platform" }
 bridge_sandbox_set_repo :: proc(instance_id, project_path: string) {}
 bridge_sandbox_on_box_exit :: proc(instance_id: string) {}
+bridge_sandbox_access_handle_revoked :: proc(text: string) -> bool { return false }

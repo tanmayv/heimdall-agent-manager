@@ -3,7 +3,10 @@
 
 export type SandboxEventKind =
   | 'spawn' | 'ready' | 'stop' | 'checkpoint' | 'egress_allow' | 'egress_deny'
-  | 'capability_refused' | 'search' | 'limit_hit' | 'launch_failed';
+  | 'capability_refused' | 'search' | 'limit_hit' | 'launch_failed' | 'boundary_access';
+
+/** boundary_access rows carry one of these decisions (§5.12). */
+export type SandboxEventDecision = '' | 'allow' | 'deny' | 'refused' | 'ok' | 'failed' | 'killed' | 'timeout' | 'asked' | 'revoked';
 
 export type SandboxEvent = {
   id: number;
@@ -45,9 +48,20 @@ const KIND_LABELS: Record<string, { label: string; tone: 'neutral' | 'success' |
   search: { label: 'Searched project', tone: 'neutral' },
   limit_hit: { label: 'Resource limit hit', tone: 'danger' },
   launch_failed: { label: 'Launch failed', tone: 'danger' },
+  boundary_access: { label: 'Access request', tone: 'neutral' },
 };
 
-export function sandboxEventLabel(kind: string): { label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+/** A boundary_access row is labelled by what happened to the request. */
+const BOUNDARY_DECISION_LABELS: Record<string, { label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' }> = {
+  asked: { label: 'Access requested', tone: 'neutral' },
+  allow: { label: 'Access allowed', tone: 'success' },
+  deny: { label: 'Access denied', tone: 'warning' },
+  timeout: { label: 'Access request timed out', tone: 'warning' },
+  revoked: { label: 'Access revoked', tone: 'warning' },
+};
+
+export function sandboxEventLabel(kind: string, decision = ''): { label: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  if (kind === 'boundary_access' && BOUNDARY_DECISION_LABELS[decision]) return BOUNDARY_DECISION_LABELS[decision];
   return KIND_LABELS[kind] ?? { label: kind || 'Event', tone: 'neutral' };
 }
 

@@ -148,6 +148,8 @@ App_Graph :: struct {
 	// Sandbox audit events (§5.10): repository + one writer thread.
 	sqlite_sandbox_events: sqlite.Sandbox_Event_Repo_SQLite,
 	sandbox_event_repo: iface.Sandbox_Event_Repository,
+	sqlite_sandbox_access: sqlite.Sandbox_Access_Repo_SQLite,
+	sandbox_access_repo: iface.Sandbox_Access_Repository,
 	sandbox_events: sandbox_events_service.Service,
 	sqlite_uow_factory: sqlite.SQLite_Unit_Of_Work_Factory,
 	repos: iface.Repositories,
@@ -493,6 +495,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.bridge_log_repo = sqlite.new_bridge_log_repository(&graph.sqlite_bridge_logs, &graph.db)
 	graph.bridge_logs = bridge_log_service.new_service(&graph.bridge_log_repo)
 	graph.sandbox_event_repo = sqlite.new_sandbox_event_repository(&graph.sqlite_sandbox_events, &graph.db)
+	graph.sandbox_access_repo = sqlite.new_sandbox_access_repository(&graph.sqlite_sandbox_access, &graph.db)
 	// The agent repository lets the writer drop events for instances not placed on the reporting bridge.
 	graph.sandbox_events = sandbox_events_service.new_service(&graph.sandbox_event_repo, &graph.repos.agents)
 	if strings.trim_space(config.log_push_url) != "" {
@@ -552,6 +555,8 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.agents.event_bus = &graph.event_bus
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.agents.providers = &graph.provider_repo
+	graph.agents.sandbox_access = &graph.sandbox_access_repo
+	graph.agents.sandbox_events = &graph.sandbox_event_repo
 	graph.projects = project_service.new_project_service_with_command_sink(&graph.repos.projects, &graph.repos.bridges, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content = content_service.new_content_service_with_runtime(&graph.repos.content, &graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.taskchains, bridge_command_sink, &graph.clock, &graph.ids)
 	graph.content.agent_configuration_service = &graph.agents
@@ -1185,6 +1190,11 @@ register_routes :: proc(graph: ^App_Graph) {
 	http.router_add(&graph.router, "POST", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.create_instance_reconfiguration_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/reconfigurations", rawptr(&graph.agent_handlers), http.list_instance_reconfigurations_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/sandbox-events", rawptr(&graph.agent_handlers), http.list_instance_sandbox_events_handler)
+	// boundary_access remembered decisions (docs/specs/sandboxed-agents.md §5.12).
+	http.router_add(&graph.router, "GET", "/api/v1/sandbox-access/decisions", rawptr(&graph.agent_handlers), http.sandbox_access_decisions_list_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/sandbox-access/decisions/*/revoke", rawptr(&graph.agent_handlers), http.sandbox_access_decision_revoke_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/lookup", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_lookup_handler)
+	http.router_add(&graph.router, "POST", "/api/v1/bridge/sandbox-access/remember", rawptr(&graph.bridge_handlers), http.bridge_sandbox_access_remember_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/events", rawptr(&graph.agent_handlers), http.agent_instance_extension_events_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/subagents", rawptr(&graph.agent_handlers), http.agent_instance_extension_subagents_handler)
 	http.router_add(&graph.router, "GET", "/api/v1/agent-instances/*/extension/files", rawptr(&graph.agent_handlers), http.agent_instance_extension_files_handler)

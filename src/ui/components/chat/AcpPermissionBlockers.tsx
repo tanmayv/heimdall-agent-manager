@@ -13,7 +13,7 @@ export function AcpPermissionBlockers({ agentInstanceId, visible, runtimeStatus,
   const state = useSyncExternalStore(hiddenCards.subscribe, hiddenCards.getSnapshot, hiddenCards.getSnapshot);
   const blockers = (query.currentData?.items || []).filter((item): item is AttentionBlockerItem =>
     item.kind === 'agent_blocker' && item.action_refs.agent_instance_id === agentInstanceId &&
-    item.details.blocker_kind === 'permission' && !state.hidden.has(hideKey(item)));
+    (item.details.blocker_kind === 'permission' || item.details.blocker_kind === 'boundary_access') && !state.hidden.has(hideKey(item)));
   if (!visible || !live || !blockers.length) return null;
   return <div className="space-y-3" aria-label="Permission requests">
     {blockers.map((item) => <section key={item.card_id} data-debug-id={`agent-acp-permission-${item.action_refs.blocker_id}`}

@@ -66,6 +66,12 @@ Agent_Service :: struct {
 	event_bus: ^events.User_Event_Bus,
 	// blockers: in-memory agent blockers fed by bridge snapshots (agent_blockers.odin).
 	blockers: Agent_Blocker_Store,
+	// sandbox_access: remembered boundary_access decisions (agent_sandbox_access.odin);
+	// nil refuses the remember/lookup/list/revoke routes.
+	sandbox_access: ^iface.Sandbox_Access_Repository,
+	// sandbox_events: the audit repository; a user revocation writes one
+	// boundary_access/revoked row through it (nil skips that row).
+	sandbox_events: ^iface.Sandbox_Event_Repository,
 	tool_live: Tool_Live_Store,
 	// provider_groups resolves every launch through Provider Groups and owns
 	// the cooldowns failover consults (provider_failover.odin). nil keeps the

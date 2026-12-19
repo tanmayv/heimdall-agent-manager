@@ -3,6 +3,7 @@ package card
 import "core:strings"
 import "core:testing"
 import "core:time"
+import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import platform "odin_test:hub/platform"
 import iface "odin_test:hub/repository/iface"
@@ -96,4 +97,58 @@ test_attention_merges_live_agent_blockers :: proc(t: ^testing.T) {
 	// Never stored: the attention tables hold no blocker card.
 	live, _ := iface.attention_list_cards(&h.attention, PH_OWNER, ATTENTION_KIND_AGENT_BLOCKER, "", platform.clock_now(&h.clock), 50)
 	testing.expect_value(t, len(live), 0)
+}
+
+// §5.12: a boundary_access blocker is an answerable 'Needs you' item with reason
+// boundary_access, a sandbox title and four ask options carrying the scope.
+@(test)
+test_attention_boundary_access_blocker_item :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "att_api_boundary")
+	defer ph_close(&h)
+	agent_repo := iface.Agent_Repository{get_instance = ab_get_instance}
+	agents := agent_service.new_agent_service(&agent_repo, nil, &h.clock, &h.ids)
+	h.svc.agents = &agents
+	testing.expect(t, agent_service.apply_bridge_blockers_snapshot(&agents, "brg_1", `{"agent_instance_id":"inst_chain","revision":1,"blockers":[{"blocker_id":"bac_1","kind":"boundary_access","tool_name":"host","summary":"","input":{"resource":"host","target_sealed":"vault:v2:t","target_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","chain_id":"chain_att","project_id":"prj"},"created_at":"2026-10-22T09:59:00Z","expires_at":"2026-10-22T10:01:00Z"}]}`))
+	defer agent_service.clear_instance_blockers(&agents, "inst_chain")
+	r, err := list_attention(&h.svc, ph_auth(), "all", ATTENTION_KIND_AGENT_BLOCKER, true)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	if !testing.expect_value(t, len(r.items), 1) do return
+	item := r.items[0]
+	testing.expect_value(t, item.reason, ATTENTION_REASON_BOUNDARY_ACCESS)
+	testing.expect_value(t, item.type, "allow")
+	testing.expect_value(t, item.card.title, "Sandbox access request")
+	testing.expect_value(t, item.card.rationale, "Needs your permission")
+	testing.expect(t, strings.contains(item.card.details_json, `"blocker_kind":"boundary_access"`) && strings.contains(item.card.details_json, `"target_sealed":"vault:v2:t"`), item.card.details_json)
+	ids := [4]string{"allow_once", "allow_chain", "allow_project", "deny"}
+	if testing.expect_value(t, len(item.ask.options), 4) {
+		for id, i in ids do testing.expect_value(t, item.ask.options[i].id, id)
+	}
+}
+
+// §5.12: the shared browser is never offered for a whole project, and the card
+// states what allowing it means.
+@(test)
+test_attention_boundary_access_browser_has_no_project_option :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	h: Projector_Harness
+	ph_open(t, &h, "att_api_boundary_browser")
+	defer ph_close(&h)
+	agent_repo := iface.Agent_Repository{get_instance = ab_get_instance}
+	agents := agent_service.new_agent_service(&agent_repo, nil, &h.clock, &h.ids)
+	h.svc.agents = &agents
+	testing.expect(t, agent_service.apply_bridge_blockers_snapshot(&agents, "brg_1", `{"agent_instance_id":"inst_chain","revision":1,"blockers":[{"blocker_id":"bac_2","kind":"boundary_access","tool_name":"browser","summary":"","input":{"resource":"browser","target_sealed":"vault:v2:t","target_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","chain_id":"chain_att","project_id":"prj"},"created_at":"2026-10-22T09:59:00Z","expires_at":"2026-10-22T10:01:00Z"}]}`))
+	defer agent_service.clear_instance_blockers(&agents, "inst_chain")
+	r, err := list_attention(&h.svc, ph_auth(), "all", ATTENTION_KIND_AGENT_BLOCKER, true)
+	testing.expect_value(t, err.code, domain.Error_Code.None)
+	if !testing.expect_value(t, len(r.items), 1) do return
+	item := r.items[0]
+	ids := [3]string{"allow_once", "allow_chain", "deny"}
+	if testing.expect_value(t, len(item.ask.options), 3) {
+		for id, i in ids do testing.expect_value(t, item.ask.options[i].id, id)
+	}
+	gist := strings.join(item.ask.gist, " ", context.temp_allocator)
+	testing.expect_value(t, gist, "Grants full control of the shared browser: it can open any page, including local and private addresses, and use the browser's signed-in sessions.")
+	testing.expect(t, contracts.user_ask_validate(item.ask) == "", contracts.user_ask_validate(item.ask))
 }

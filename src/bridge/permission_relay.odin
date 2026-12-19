@@ -22,6 +22,7 @@ package main
 // the same pending entry by request_id.
 
 import "base:runtime"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -53,6 +54,11 @@ Bridge_Permission_Pending :: struct {
 	generation: int,
 	// ACP has no terminal fallback; telemetry cannot stand in for a decision.
 	explicit_decision_only: bool,
+	// boundary_access (spec §5.12): the plaintext target the bridge asked about
+	// (bridge memory only; never in a snapshot), and the decision's scope, set
+	// in the same step that decides the entry.
+	boundary_target: string,
+	scope:           string,
 }
 
 bridge_permission_mutex: sync.Mutex
@@ -116,6 +122,24 @@ bridge_permission_test_reset :: proc(agent_instance_id: string) {
 
 // Resolve a pending request by (request_id, instance). Returns true if a match was found.
 bridge_permission_resolve :: proc(agent_instance_id, request_id, decision, reason: string) -> bool {
+	return bridge_permission_resolve_checked(agent_instance_id, request_id, decision, reason)
+}
+
+SANDBOX_SEALED_TARGET_MISMATCH :: "refused: the sealed answer does not name this request's resource and target"
+
+// Bridge_Permission_Seal: what the user's device sealed with a decision.
+Bridge_Permission_Seal :: struct {
+	sealed:   bool,
+	scope:    string,
+	target:   string,
+	resource: string,
+}
+
+// bridge_permission_resolve_checked decides an entry once. The scope is stored
+// in that same step (a later frame for a decided entry changes nothing). A
+// boundary_access ALLOW must be device-sealed and name exactly the resource and
+// target the bridge asked about; its scope is the sealed one ("" = once).
+bridge_permission_resolve_checked :: proc(agent_instance_id, request_id, decision, reason: string, seal := Bridge_Permission_Seal{}) -> bool {
 	if strings.trim_space(request_id) == "" do return false
 	sync.mutex_lock(&bridge_permission_mutex)
 	defer sync.mutex_unlock(&bridge_permission_mutex)
@@ -126,9 +150,20 @@ bridge_permission_resolve :: proc(agent_instance_id, request_id, decision, reaso
 		// A screen-detected prompt has no waiter: nothing can answer it remotely.
 		if p.kind == BRIDGE_BLOCKER_KIND_TERMINAL_PROMPT do return false
 		if p.decided do return true
+		normalized := bridge_permission_normalize_decision(decision)
+		reason := reason
+		if p.kind == "boundary_access" && normalized == "allow" {
+			if !seal.sealed || seal.resource != p.tool || seal.target != p.boundary_target {
+				// Refused, and decided as a deny so the box is not left waiting.
+				fmt.eprintfln("bridge boundary_access allow refused for %s: the sealed answer does not name this request's target", request_id)
+				normalized = "deny"
+				reason = SANDBOX_SEALED_TARGET_MISMATCH
+			}
+		}
 		p.decided = true
-		p.decision = bridge_permission_normalize_decision(decision)
+		p.decision = normalized
 		p.reason = strings.clone(reason)
+		if p.kind == "boundary_access" do p.scope = strings.clone(seal.scope)
 		if p.kind != "" do bridge_blockers_touch_locked(p.agent_instance_id)
 		return true
 	}
@@ -153,7 +188,7 @@ Bridge_Permission_Cancelled_Proc :: proc(agent_instance_id: string) -> bool
 // generation > 0 ties the waiter to one registration of request_id: when the
 // same id is registered again (a hook re-registering after its socket dropped)
 // this waiter returns "none" and leaves the entry to the newer one.
-bridge_permission_wait_ex :: proc(agent_instance_id, request_id: string, timeout_ms: int, timeout_decision: string, cancelled: Bridge_Permission_Cancelled_Proc, generation := 0) -> (decision: string, reason: string, timed_out: bool) {
+bridge_permission_wait_ex :: proc(agent_instance_id, request_id: string, timeout_ms: int, timeout_decision: string, cancelled: Bridge_Permission_Cancelled_Proc, generation := 0, scope_out: ^string = nil) -> (decision: string, reason: string, timed_out: bool) {
 	deadline := bridge_runtime_now_ms() + i64(timeout_ms)
 	polls := 0
 	for bridge_runtime_now_ms() < deadline {
@@ -174,6 +209,7 @@ bridge_permission_wait_ex :: proc(agent_instance_id, request_id: string, timeout
 			if p.decided {
 				unordered_remove(&bridge_permission_pending, i)
 				sync.mutex_unlock(&bridge_permission_mutex)
+				if scope_out != nil do scope_out^ = p.scope
 				return p.decision, p.reason, false
 			}
 			break
@@ -191,7 +227,10 @@ bridge_permission_wait_ex :: proc(agent_instance_id, request_id: string, timeout
 		if agent_instance_id != "" && p.agent_instance_id != agent_instance_id do continue
 		if generation > 0 && p.generation != generation do return "none", "permission request superseded by a re-registration", false
 		unordered_remove(&bridge_permission_pending, i)
-		if p.decided do return p.decision, p.reason, false
+		if p.decided {
+			if scope_out != nil do scope_out^ = p.scope
+			return p.decision, p.reason, false
+		}
 		if p.kind != "" do bridge_blockers_after_removal_locked(p.agent_instance_id)
 		break
 	}

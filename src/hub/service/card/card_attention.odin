@@ -40,6 +40,8 @@ ATTENTION_REASON_QUESTION        :: "question"
 ATTENTION_REASON_MEMORY_PROPOSAL :: "memory_proposal"
 ATTENTION_REASON_PERMISSION       :: "permission"
 ATTENTION_REASON_TERMINAL_PROMPT  :: "terminal_prompt"
+// A sandbox box asks to reach a host, service or the browser (§5.12).
+ATTENTION_REASON_BOUNDARY_ACCESS  :: "boundary_access"
 ATTENTION_REASON_AUTOMATION_FAILED :: "automation_failed"
 
 // ATTENTION_KIND_AGENT_BLOCKER items are live agent blockers. They are NOT
@@ -332,6 +334,7 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 	}
 	tool_name, summary, created_at := text(obj, "tool_name"), text(obj, "summary"), text(obj, "created_at")
 	is_permission := blk.kind == agent_service.AGENT_BLOCKER_KIND_PERMISSION
+	is_boundary := blk.kind == agent_service.AGENT_BLOCKER_KIND_BOUNDARY_ACCESS
 
 	d := strings.builder_make(context.temp_allocator)
 	strings.write_string(&d, `{"blocker_kind":"`); contracts.write_json_string(&d, blk.kind)
@@ -355,7 +358,7 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 		preview, preview_incomplete = attention_tool_preview(in_obj, {blk.agent_instance_id, blk.chain_id, blk.blocker_id, text(obj, "agent_id")})
 	}
 	title := summary
-	if title == "" do title = tool_name if is_permission && tool_name != "" else "Waiting for input in the terminal"
+	if title == "" do title = tool_name if is_permission && tool_name != "" else "Sandbox access request" if is_boundary else "Waiting for input in the terminal"
 	return Attention_Item{
 		card = domain.Card{
 			card_id = domain.Card_ID(strings.concatenate({"blk:", blk.blocker_id}, context.temp_allocator)),
@@ -364,14 +367,14 @@ attention_blocker_item :: proc(blk: agent_service.Owner_Blocker) -> Attention_It
 			status = "pending",
 			attention_since = created_at,
 			title = title,
-			rationale = "Needs your permission" if is_permission else "Waiting for input in the agent terminal",
+			rationale = "Needs your permission" if is_permission || is_boundary else "Waiting for input in the agent terminal",
 			operations_json = "[]",
 			details_json = strings.to_string(d),
 			action_refs_json = strings.to_string(r),
 		},
 		tool_input_preview = preview,
 		tool_input_preview_incomplete = is_permission && preview_incomplete,
-		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
+		reason = ATTENTION_REASON_PERMISSION if is_permission else ATTENTION_REASON_BOUNDARY_ACCESS if is_boundary else ATTENTION_REASON_TERMINAL_PROMPT if blk.kind == agent_service.AGENT_BLOCKER_KIND_TERMINAL_PROMPT else "startup",
 		// The agent is stalled until someone answers: always top of the deck.
 		urgency = ATTENTION_URGENCY_ERROR,
 	}

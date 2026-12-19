@@ -225,9 +225,28 @@ bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunne
 		sandbox_egress_refuse(ch, st, 403, target, "egress connection rate limit for this sandbox reached")
 		return
 	}
-	if ch.boundary == nil || !bridge_sandbox_egress_host_allowed(ch.boundary, host) {
+	if ch.boundary == nil {
 		sandbox_egress_refuse(ch, st, 403, target, "host is not on the sandbox egress allowlist")
 		return
+	}
+	grant_key := ""
+	defer if grant_key != "" do bridge_sandbox_access_grant_close(st)
+	if !bridge_sandbox_egress_host_allowed(ch.boundary, host) {
+		// Off the allowlist: ask the user (spec §5.12); the stream waits.
+		if port != 443 {
+			sandbox_egress_refuse(ch, st, 403, target, "host is not on the sandbox egress allowlist")
+			return
+		}
+		approved, key := bridge_sandbox_access_check(ch, "host", host)
+		if !approved {
+			sandbox_egress_refuse(ch, st, 403, target, "host is not on the sandbox egress allowlist and access was not approved")
+			return
+		}
+		grant_key = key
+		// Registered before resolve/dial: a revocation during setup aborts it.
+		bridge_sandbox_access_grant_open(ch.instance_id, "host", grant_key, host, st)
+		// The wait is not charged to the handshake: a fresh deadline from here.
+		deadline = time.tick_add(time.tick_now(), sandbox_egress_handshake_timeout)
 	}
 	// 2. Resolve ONCE; every answer must be public; keep the checked address.
 	addrs, resolved := sandbox_egress_resolver(host, context.temp_allocator)
@@ -282,6 +301,10 @@ bridge_sandbox_egress_serve :: proc(ch: ^Sandbox_Channel, st: ^sandboxchan.Tunne
 		return
 	}
 	bridge_sandbox_channel_event(ch, "egress_allow", "allow", fmt.tprintf("CONNECT %s via %s", target, net.address_to_string(dial_addr, context.temp_allocator)))
+	if grant_key != "" && bridge_sandbox_access_grant_revoked(st) {
+		net.close(upstream)
+		return
+	}
 	if _, err := net.send_tcp(upstream, hello[:]); err != nil {
 		sandboxchan.stream_reset(st)
 		net.close(upstream)

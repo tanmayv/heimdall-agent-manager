@@ -50,7 +50,7 @@ Cloud backends; an inner bridge or remote agent endpoint; hub-held provider keys
 | REQ-SBX-8 | Hardening and limits (§5.8). | M1 |
 | REQ-SBX-9 | Image: pinned by digest and versioned with the bridge release (§5.9). | M1 (Dockerfile), M2 (Nix) |
 | REQ-SBX-10 | Audit: a hub `sandbox_events` table with plaintext metadata and sealed details (§5.10). | M1 |
-| REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions. | M2 |
+| REQ-SBX-11 | `boundary_access` asks: chosen refusals become user prompts through the existing permission relay, with remembered decisions (§5.12). | M2 |
 | REQ-SBX-12 | Remote agent endpoint plus join token, so the box needs no host bridge. Gated on the vault custody decision (§9). | M3 |
 | REQ-SBX-13 | Hub-driven cloud backends, hub-held provider keys, short-lived git credentials, and spend limits. | M4 |
 | REQ-SBX-14 | **Tool control:** the user decides, per project, which optional CLI tools are present in the box, which `ham-ctl` verbs beyond the M1 profile it may use (from a fixed opt-in list), and the provider CLI's permission settings. The bridge enforces all three at launch, and agents cannot change them (§5.11). | M2 |
@@ -362,6 +362,46 @@ The user controls what a sandboxed agent can run with three sections of the same
   4. The provider settings are a read-only mount, and masks and verbs are applied outside the box.
 - **What this is not:** tool control is not a code-execution boundary. `node` is always present (the provider CLI needs it), `/tmp` and `/work` are writable, and an allowed egress host can serve binaries. The egress allowlist (§5.5) governs downloads. The tool profile decides what the image *provides* and what the agent's own CLI will do.
 - **Audit:** the `spawn` event lists the effective `tools`, `ham-ctl extra` verbs and the provider settings size.
+
+### 5.12 `boundary_access` approvals (REQ-SBX-11, M2.2)
+Selected boundary refusals become **user approvals** instead of hard refusals. The bridge pauses the box's request, the user sees a card, and the decision can be remembered and revoked. Every step is audited.
+
+**What can be asked for** (`resource`):
+| Resource | Asked when | Granted access |
+|---|---|---|
+| `host` | an egress CONNECT names a host that isn't on the egress allowlist (§5.5) | that host, port 443, through the same proxy and checks: resolve once, refuse private and metadata addresses, SNI must match, time bounds |
+| `service` | the box opens a `service` tunnel stream naming a **host service the user declared** in `.ninjy/sandbox.json` `services` (for example `{"services": {"postgres": "127.0.0.1:5432"}}`; loopback `host:port` only, names `[a-z0-9-]{1,32}`). The box can never name an address, only a declared service. | a TCP splice to that one local address |
+| `browser` | the box opens a `browser` tunnel stream (in the box, `127.0.0.1:9222`) | a splice into the bridge's shared-browser CDP proxy (`browser_cdp_proxy.odin`), with its usual per-command checks. It is per instance, over the box's own channel, and never reachable from another box. |
+
+**Flow:**
+1. The bridge first looks up a **remembered decision**: `POST /api/v1/bridge/sandbox-access/lookup {agent_instance_id, resource, target_key}`. The hub resolves the instance's own chain and project itself and answers `{decision: allow|deny|"", scope, decision_id}`. There is no cache on the bridge, so a revocation applies to the next request.
+2. With no remembered decision, the bridge raises an agent **blocker of kind `boundary_access`** through the permission relay. It is always delivered: unlike `permission`, it doesn't need someone viewing the instance. The blocker carries `tool_name = <resource>`, a summary, and `input = {resource, target_sealed, target_key, chain_id, project_id}`. The bridge waits up to **120 s**. No answer means **deny** (`timeout`).
+3. The user answers on the card with **Allow once**, **Allow for this chain**, **Allow for this project** (not offered for `browser`), or **Deny**. The resolve request carries `{decision: allow|deny, scope: once|chain|project, sealed_op}`. The device-sealed op's params include the scope. **The hub stores nothing at resolve time.** It relays the `permission_decision` frame.
+4. **The bridge mints and verifies remembered grants** (review round 1: the hub must not be able to grant access):
+   - **On a decision:** an allow is honoured only if the user's device sealed it **and the seal names the request**. The device seals the resource and the target exactly as it decrypted and displayed them on the card, and the bridge compares them with the request it raised; otherwise the request is decided as a deny and audited. This means the hub can't swap the card's target. The scope is the **sealed** one (absent means once). It is stored on the pending request **in the same step that decides it**, so a later frame (sealed or not) changes nothing, and an unsealed deny may carry a plain scope. For `chain` or `project`, the bridge computes `grant_mac`, a vault-keyed `topicvault.key_tag` over `sha256("sandbox-grant/v1"\x00resource\x00target_key\x00decision\x00scope\x00chain_id)` with the project. It then asks the hub to keep the decision: `POST /api/v1/bridge/sandbox-access/remember {agent_instance_id, resource, target_key, target_sealed, scope, decision, grant_mac}`. The hub takes chain and project from its own instance record, and refuses `browser` with `project`.
+   - **Storage:** table `sandbox_access_decisions` with columns `decision_id`, `owner_user_id`, `project_id`, `chain_id` (`''` for project scope), `resource`, `target_key`, `target_sealed`, `decision`, `grant_mac` (required for an allow), `created_at` and `revoked_at`. Rows are listable per project (`GET /api/v1/sandbox-access/decisions?project_id=`) and revocable (`POST /api/v1/sandbox-access/decisions/{id}/revoke`).
+   - **On lookup:** the hub answers `{decision, scope, decision_id, chain_id, project_id, grant_mac}`. A remembered **allow** is trusted only if:
+     - it is for this channel's project (and chain, for chain scope);
+     - it is not `browser` project-wide;
+     - the bridge's recomputed MAC matches.
+     
+     Otherwise the bridge ignores it, audits that, and asks the user. A remembered deny needs no proof, because deny is the safe direction.
+   - **Revoke:** the hub writes one `boundary_access` / `revoked` row per revocation and sends `{"type":"sandbox_access_revoked", decision_id, resource, target_key, chain_id, project_id}` to the owner's bridges. On the bridge the revoke only **marks** the granted streams under the grants lock; it never writes to a channel, so a box that stopped reading can't stall the hub connection. Each stream's own thread then sends the RESET and records a `revoked` event naming the target. A grant is registered right after approval, *before* resolve or dial, so a revocation that arrives while the connection is being set up still aborts it.
+5. **Hub-blind:** the hub never sees the plaintext target. `target_key` is a keyed tag computed on the bridge (`topicvault.key_tag` over `sha256("sandbox-access\x00<resource>\x00<target>")`, project, resource). `target_sealed` is vault text that the UI decrypts for display. With the vault locked the bridge can't ask, so it refuses (`deny`).
+6. **Time:** an approved egress CONNECT gets a fresh handshake deadline after the decision. The box's own client may still time out while the user decides, and simply retries.
+7. **Audit:** `sandbox_events` kind `boundary_access` with decisions `asked`, `allow`, `deny`, `timeout` and `revoked`. The sealed detail holds the resource, target and scope. A wait cut short because the box stopped is recorded as a `deny` with the note "cancelled: the sandbox stopped", not as a user refusal.
+8. **As implemented in M2.2:**
+   - **Card:** option ids `allow_once`, `allow_chain`, `allow_project` and `deny`. An allow is sealed by the device with its scope. A deny may be unsealed, as for `permission` blockers, because a deny is also the timeout outcome.
+   - **Storage:** migration 392 adds `sandbox_access_decisions`, keeping one live decision per (owner, project, chain, resource, `target_key`), and rebuilds `sandbox_events` for the new kind and decisions. Remembering needs the instance's project, and chain scope also needs its chain; otherwise only *once* is possible.
+   - **Bounds:** each box gets at most 10 questions a minute and 3 pending at once. More are refused without a card.
+   - **Audit:** the bridge emits the `asked`, `allow`, `deny` and `timeout` events and a `revoked` event per reset stream. The hub writes one `revoked` row per revocation.
+   - **The box side:** `ham-ctl sandbox forward` listens on `127.0.0.1:9222` (browser) and on `127.0.0.1:<port>` for each declared service (`HEIMDALL_SANDBOX_SERVICES`). The launcher sets the latter from the policy.
+9. **Browser risk:** an approved `browser` stream gives the box **full control of the shared browser**. It can open any page, including host-loopback, LAN, metadata and `file://` URLs, and use the browser profile's signed-in sessions. One approval therefore reaches past the egress allowlist and the service declarations. The card says so, and browser access can be remembered per chain at most, never per project.
+10. **Bounds on a box:** refusals that are not the user's own answer go through the per-box refusal gate (60 a minute plus one summary): no boundary, a locked vault, a remembered deny, too many questions, no proxy on this bridge, an undialable service, and an unverifiable grant. The user's answers (allow, asked, timeout, a user deny, revoked) are bounded by the question limits and always recorded. Browser and service stream opens share the per-box CONNECT bound (300 a minute), checked before any vault or hub work.
+11. **Limits of the grant MAC, stated plainly:**
+    - It has **no expiry** and is not tied to revocation. Revoking relies on the hub dropping the row. A bridge that received the `sandbox_access_revoked` frame also keeps the revoked key in memory and ignores a stale row for it until the user decides that target again. A hub that keeps serving a revoked row to a bridge that never saw the frame (another bridge, or one that restarted) is still trusted. **This is an accepted risk for M2.** An expiry inside the MAC is the follow-up.
+    - A **service** target is the service's name **and address** (`db (127.0.0.1:5432)`), both on the card and in the key. A remembered allow therefore doesn't follow the name if `.ninjy/sandbox.json` later points it elsewhere.
+12. **Audit views:** the box's events appear on the instance timeline. Revocations are listed in the project's **Sandbox access** list with **Show revoked**, which shows each revoked answer and when it was revoked. That list is the audit view for revocations; the hub's per-revocation `sandbox_events` row has no instance.
 
 ## 6. Milestones
 

@@ -17,14 +17,14 @@ Sandbox_Event :: struct {
 	received_at:       i64,
 }
 
-SANDBOX_EVENT_KINDS :: [?]string{"spawn", "ready", "stop", "checkpoint", "egress_allow", "egress_deny", "capability_refused", "search", "limit_hit", "launch_failed"}
+SANDBOX_EVENT_KINDS :: [?]string{"spawn", "ready", "stop", "checkpoint", "egress_allow", "egress_deny", "capability_refused", "search", "limit_hit", "launch_failed", "boundary_access"}
 
 sandbox_event_kind_valid :: proc(kind: string) -> bool {
 	for k in SANDBOX_EVENT_KINDS do if k == kind do return true
 	return false
 }
 
-SANDBOX_EVENT_DECISIONS :: [?]string{"", "allow", "deny", "refused", "ok", "failed", "killed", "timeout"}
+SANDBOX_EVENT_DECISIONS :: [?]string{"", "allow", "deny", "refused", "ok", "failed", "killed", "timeout", "asked", "revoked"}
 
 sandbox_event_decision_valid :: proc(decision: string) -> bool {
 	for d in SANDBOX_EVENT_DECISIONS do if d == decision do return true
