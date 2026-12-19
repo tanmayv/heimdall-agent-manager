@@ -5211,7 +5211,7 @@ bridge_runtime_features :: proc() -> []string {
 	// REQ-SBX-2: advertised only when the Podman launcher verified its runtime and
 	// image. Detection runs off this (hello) path; a later success re-advertises.
 	bridge_sandbox_detect()
-	if sync.atomic_load(&bridge_sandbox_launcher_available) do append(&features, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
+	if bridge_sandbox_can_launch() do append(&features, contracts.BRIDGE_FEATURE_SANDBOX_PODMAN)
 	return features[:]
 }
 

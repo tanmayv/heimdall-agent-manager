@@ -6,7 +6,7 @@ export type SandboxEventKind =
   | 'capability_refused' | 'search' | 'limit_hit' | 'launch_failed' | 'boundary_access';
 
 /** boundary_access rows carry one of these decisions (§5.12). */
-export type SandboxEventDecision = '' | 'allow' | 'deny' | 'refused' | 'ok' | 'failed' | 'killed' | 'timeout' | 'asked' | 'revoked';
+export type SandboxEventDecision = '' | 'allow' | 'deny' | 'refused' | 'unavailable' | 'ok' | 'failed' | 'killed' | 'timeout' | 'asked' | 'revoked';
 
 export type SandboxEvent = {
   id: number;

@@ -14,6 +14,18 @@ SANDBOX_EXECUTION_MODE :: "sandbox"
 // verified rootless Podman and the pinned image.
 bridge_sandbox_launcher_available := false
 
+// bridge_sandbox_can_launch: what the bridge advertises as sandbox.podman: a
+// detected launcher and, when boxes run in the Podman VM, a healthy VM (the
+// feature is withdrawn while the VM is down; REQ-SBX-RES-1).
+bridge_sandbox_can_launch :: proc() -> bool {
+	if !sync.atomic_load(&bridge_sandbox_launcher_available) do return false
+	when ODIN_OS == .Windows {
+		return true
+	} else {
+		return !sandbox_launch_in_vm || sync.atomic_load(&sandbox_vm_healthy)
+	}
+}
+
 // bridge_launch_is_sandbox is the one reading of a launch payload's execution
 // mode (trimmed), shared by admission and the launch path so they never disagree.
 bridge_launch_is_sandbox :: proc(command_json: string) -> bool {

@@ -572,6 +572,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.taskchains.catalog = graph.repos.event_outbox
 	graph.task_engine = taskv2.new_service(&graph.repos.taskchains, &graph.repos.agents, &graph.repos.bridges, &graph.clock, &graph.ids)
 	graph.task_engine.chain_lists = &graph.repos.chain_lists
+	graph.task_engine.sandbox_events = &graph.sandbox_event_repo
 	graph.task_engine.delivery_records = &graph.repos.delivery_records
 	graph.task_engine.question_content = &graph.repos.content
 	graph.content.question_tasks = &graph.task_engine

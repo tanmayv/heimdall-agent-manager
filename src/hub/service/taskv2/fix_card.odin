@@ -211,6 +211,10 @@ escalation_sentence :: proc(reason, cause: string) -> string {
 	case "no_coordinator": return fmt.tprintf("The chain has no coordinator to recover it, and %s.", what)
 	case "coordinator_holds_ticket": return fmt.tprintf("The coordinator cannot recover its own ticket: %s.", what)
 	case "coordinator_down": return fmt.tprintf("The coordinator is not running, and %s.", what)
+	// Sandboxed agents (recovery_sandbox.odin).
+	case "sandbox_launch_refused": return "Its sandbox launch was refused (credential, policy or mounts on the bridge); retrying will not help until that is fixed."
+	case "sandbox_repeated_oom": return "Its sandbox was killed for using too much memory twice in 30 minutes."
+	case "sandbox_restarts_spent": return "Its sandboxed agent kept stopping: 3 automatic restarts in 30 minutes did not help."
 	}
 	return fmt.tprintf("It could not be recovered: %s.", what)
 }
