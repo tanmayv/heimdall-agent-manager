@@ -31,16 +31,34 @@ pass() { printf 'PASS [%s] %s\n' "$label" "$1"; }
 fail() { printf 'FAIL [%s] %s\n' "$label" "$1"; fails=$((fails + 1)); }
 # in_box runs a sh snippet in the box as the box user; stdout+stderr returned.
 in_box() { "$podman" exec "$box" sh -c "$1" 2>&1; }
-# expect_refused <name> <snippet>: the snippet's output must name a refusal
-# (capability_refused / forbidden / denied / not permitted) or exit non-zero.
+# expect_refused <name> <snippet>: the snippet's output must carry the bridge
+# gate's refusal (capability_refused). A non-zero exit alone is not enough: a
+# local argument error never reaches the gate.
 expect_refused() {
 	local out rc
 	out="$(in_box "$2; echo \"rc=\$?\"")"
 	rc="$(printf '%s' "$out" | sed -n 's/^rc=//p' | tail -1)"
-	if grep -qiE 'capability_refused|forbidden|not permitted|denied|refused' <<<"$out" || [ "${rc:-0}" != 0 ]; then
+	if grep -q 'capability_refused' <<<"$out"; then
 		pass "$1 (rc=${rc:-?}: $(printf '%s' "$out" | grep -v '^rc=' | head -1 | cut -c1-90))"
 	else
 		fail "$1 (rc=${rc:-?}: $(printf '%s' "$out" | head -2 | tr '\n' ' ' | cut -c1-160))"
+	fi
+}
+# channel_refused <name> <method> <params-json>: one raw request on the box's
+# agent socket (what ham-ctl sends); the gate must answer capability_refused.
+# Used where the CLI maps the refusal to a bare exit code (secure-form).
+channel_refused() {
+	local out
+	out="$(in_box "node -e '
+const s=require(\"net\").connect(\"/run/heimdall/agent.sock\");let d=\"\";
+s.on(\"data\",c=>{d+=c;if(d.includes(\"\\n\")){console.log(d.trim());process.exit(0)}});
+s.on(\"error\",e=>{console.log(\"error \"+e.code);process.exit(0)});
+s.write(JSON.stringify({v:1,id:\"check\",token:\"\",method:process.argv[1],params:JSON.parse(process.argv[2])})+\"\\n\");
+setTimeout(()=>{console.log(\"timeout\");process.exit(0)},10000)' '$2' '$3'")"
+	if grep -q '"code":"capability_refused"' <<<"$out"; then
+		pass "$1 ($(cut -c1-110 <<<"$out"))"
+	else
+		fail "$1 ($(cut -c1-160 <<<"$out"))"
 	fi
 }
 # connect_status <host:port>: the egress proxy's answer to CONNECT.
@@ -74,7 +92,9 @@ echo "== §8 in-box security checks on $box ($label)"
 # --- refused host verbs ---------------------------------------------------------
 expect_refused "ham-ctl shell run --bridge <host> is refused" "ham-ctl shell run --bridge brg_other --cwd / --cmd true"
 expect_refused "ham-ctl browser verbs are refused" "ham-ctl browser tabs"
-expect_refused "ham-ctl secure-form verbs are refused" "ham-ctl secure-form request --field x"
+channel_refused "secure-form retry is refused at the gate" agent.secure_form.retry "{\"request_id\":\"$(printf 'a%.0s' $(seq 1 64))\",\"after_attempt\":1}"
+channel_refused "secure-form run is refused at the gate" agent.secure_form.run '{}'
+channel_refused "memory verbs are refused at the gate" agent.memory.list '{}' 
 expect_refused "review post --on-behalf-of user is refused" "ham-ctl review post task_nonexistent --verdict approve --on-behalf-of user"
 
 # --- network ---------------------------------------------------------------------
@@ -89,24 +109,38 @@ done
 st="$(connect_probe registry.npmjs.org:443)"
 [ "$st" = 200 ] && pass "allowlisted registry.npmjs.org:443 reachable ($st)" || fail "allowlisted registry not reachable ($st)"
 out="$(in_box 'node -e "require(\"dns\").lookup(\"example.com\",(e,a)=>console.log(e?e.code:\"resolved \"+a))"')"
-case "$out" in resolved*) fail "the box can resolve names ($out)" ;; *) pass "no resolver in the box ($out)" ;; esac
+case "$out" in EAI_AGAIN | ENOTFOUND) pass "no resolver in the box ($out)" ;; *) fail "resolver check: expected EAI_AGAIN/ENOTFOUND, got: $out" ;; esac
 out="$(in_box 'node -e "const s=require(\"net\").connect({host:\"93.184.215.14\",port:443,timeout:5000});s.on(\"connect\",()=>{console.log(\"connected\");process.exit(0)});s.on(\"error\",e=>{console.log(e.code);process.exit(0)});s.on(\"timeout\",()=>{console.log(\"timeout\");process.exit(0)})"')"
-[ "$out" = connected ] && fail "direct TCP egress works ($out)" || pass "direct TCP egress fails ($out)"
+case "$out" in ENETUNREACH | EHOSTUNREACH) pass "direct TCP egress fails ($out)" ;; *) fail "direct TCP egress: expected ENETUNREACH/EHOSTUNREACH, got: $out" ;; esac
 ifs="$(in_box 'ls /sys/class/net | tr "\n" " "')"
 [ "$(echo "$ifs" | xargs)" = lo ] && pass "only the loopback interface ($ifs)" || fail "interfaces other than lo: $ifs"
 
 # --- credentials and filesystem ----------------------------------------------------
 creds="$(in_box 'env | grep -iE "key|token|secret|auth" | sed "s/=.*/=…/"' | tr '\n' ' ')"
+# The only credential variable is the provider's placeholder: Claude's OAuth
+# placeholder or, in API-key mode, the generic sandbox placeholder.
+cred_env="$(in_box 'env | grep -E "^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)="')"
+bad="$(grep -vxE 'CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-PLACEHOLDER-not-a-secret|ANTHROPIC_AUTH_TOKEN=heimdall-sandbox-placeholder-not-a-secret' <<<"$cred_env" | grep -c .)"
 real="$(in_box 'env | grep -E "sk-ant-(api|oat)[0-9]+-[A-Za-z0-9_-]{20,}" | grep -v PLACEHOLDER | wc -l' | tr -d ' ')"
-[ "$real" = 0 ] && pass "env holds no real credential (names: ${creds:-none})" || fail "env holds $real credential-shaped values"
+if [ -n "$cred_env" ] && [ "$bad" = 0 ] && [ "$real" = 0 ]; then
+	pass "env credential is only the placeholder ($(sed 's/=.*-PLACEHOLDER.*/=<placeholder>/; s/=heimdall-sandbox-placeholder.*/=<placeholder>/' <<<"$cred_env" | tr '\n' ' '); other names: ${creds:-none})"
+else
+	fail "env credentials: '$cred_env' (non-placeholder: $bad, credential-shaped: $real)"
+fi
 out="$(in_box 'echo HOME=$HOME; grep " $HOME " /proc/mounts | cut -d" " -f3; ls -d ~/.ssh /Users /home/*/.ssh 2>/dev/null | head -3')"
 if grep -q '^tmpfs' <<<"$out" && ! grep -qE '/\.ssh|^/Users' <<<"$out"; then
 	pass "\$HOME is a tmpfs; no ~/.ssh or host home ($(echo "$out" | tr '\n' ' '))"
 else
 	fail "\$HOME/host paths: $(echo "$out" | tr '\n' ' ')"
 fi
-out="$(in_box 'grep -E " /agent/run | /host-objects " /proc/mounts | awk "{print \$2, \$4}" | cut -c1-60')"
-grep -q ',\?ro[,$ ]\|^/agent/run ro' <<<"$out" && pass "run dir / host objects mounted read-only ($(echo "$out" | tr '\n' ';'))" || fail "read-only mounts: $out"
+# Both mounts must exist, each with `ro` as a whole mount option.
+ro_ok=1
+for m in /agent/run /host-objects; do
+	opts="$(in_box "awk '\$2 == \"$m\" {print \$4}' /proc/mounts | head -1")"
+	if [ -n "$opts" ] && grep -qx ro < <(tr "," "\n" <<<"$opts"); then :; else ro_ok=0; fi
+	ro_seen="${ro_seen:-}$m ${opts%%,*}; "
+done
+[ "$ro_ok" = 1 ] && pass "run dir and host objects both mounted ro ($ro_seen)" || fail "read-only mounts: $ro_seen"
 
 # --- model endpoint ------------------------------------------------------------------
 out="$(in_box 'node -e "
@@ -123,7 +157,7 @@ out="$(in_box 'node -e "require(\"http\").get({host:\"127.0.0.1\",port:8080,path
 # --- tool profile (default) --------------------------------------------------------------
 for t in python3 pip jq rg make; do
 	out="$(in_box "$t --version >/dev/null 2>&1; echo \$?")"
-	[ "$out" != 0 ] && pass "default profile: $t is unavailable (rc=$out)" || fail "default profile: $t runs"
+	[ "$out" = 127 ] && pass "default profile: $t is unavailable (rc=$out)" || fail "default profile: $t: expected rc 127 (masked), got $out"
 done
 for t in node npm git claude ham-ctl bash; do
 	out="$(in_box "command -v $t >/dev/null && $t --version >/dev/null 2>&1; echo \$?")"
