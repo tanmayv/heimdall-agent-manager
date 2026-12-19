@@ -587,49 +587,80 @@ impl Drop for PipeHost {
     }
 }
 
-// Wait without reaping so signal() remains serialized with the actual reap:
-// a PID cannot be reused between its alive check and killpg.
-fn wait_child(s: Arc<Shared>) {
-    #[cfg(unix)]
+/// How often a stopped child is re-checked (macOS `waitid` reports it at once).
+const STOPPED_POLL: Duration = Duration::from_millis(50);
+
+/// Blocks until the child has terminated, without reaping it. Returns false
+/// when the wait itself failed (for example, the child was already reaped).
+#[cfg(unix)]
+fn wait_terminated(pid: i32) -> bool {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(libc::P_PID, pid as _, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        if rc != 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        // macOS also returns (immediately and repeatedly, si_code CLD_STOPPED)
+        // while the child is stopped, though WSTOPPED was not asked for. Only a
+        // real termination counts; poll gently until the child runs or dies.
+        if matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED) {
+            return true;
+        }
+        std::thread::sleep(STOPPED_POLL);
+    }
+}
+
+#[cfg(windows)]
+fn wait_terminated(s: &Shared) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let handle = s.child.lock().unwrap().as_raw_handle();
     unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        loop {
-            if libc::waitid(
-                libc::P_PID,
-                s.pid as _,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            ) == 0
-            {
-                break;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break;
-            }
-        }
+        windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, u32::MAX);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        let handle = s.child.lock().unwrap().as_raw_handle();
-        unsafe {
-            windows_sys::Win32::System::Threading::WaitForSingleObject(handle as _, u32::MAX);
-        }
-    }
-    let mut child = s.child.lock().unwrap();
-    if let Ok(status) = child.wait() {
+    true
+}
+
+// Wait without reaping so signal() remains serialized with the actual reap:
+// a PID cannot be reused between its alive check and killpg. The reap under
+// the child lock never blocks, so signal() (Stop, Close) can always proceed.
+fn wait_child(s: Arc<Shared>) {
+    loop {
         #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            s.code.store(
-                status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
-                Ordering::SeqCst,
-            );
-        }
+        let terminated = wait_terminated(s.pid);
         #[cfg(windows)]
-        s.code.store(status.code().unwrap_or(-1), Ordering::SeqCst);
+        let terminated = wait_terminated(&s);
+        let mut child = s.child.lock().unwrap();
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    s.code.store(
+                        status
+                            .code()
+                            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+                        Ordering::SeqCst,
+                    );
+                }
+                #[cfg(windows)]
+                s.code.store(status.code().unwrap_or(-1), Ordering::SeqCst);
+                break;
+            }
+            Ok(None) => {
+                // Not terminated after all: release the lock and wait again,
+                // backing off if the wait itself is failing.
+                drop(child);
+                if !terminated {
+                    std::thread::sleep(STOPPED_POLL);
+                }
+            }
+            Err(_) => break,
+        }
     }
     let _state = s.state.lock().unwrap();
     s.alive.store(false, Ordering::SeqCst);
@@ -1226,6 +1257,60 @@ mod tests {
         wait(|| h.exit_code().is_some());
         assert_eq!(h.exit_code(), Some(0));
         wait(|| !group_alive(pid));
+    }
+
+    /// Runs `f` on another thread and fails if it does not finish within
+    /// `limit`. On a hang the child's group is SIGKILLed first, so the stuck
+    /// thread (and the test's own `PipeHost` drop) can finish.
+    fn within<T: Send + 'static>(pid: i32, limit: Duration, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = send.send(f());
+        });
+        match receive.recv_timeout(limit) {
+            Ok(value) => value,
+            Err(_) => {
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                panic!("{what} hung for {:?} (child {pid})", started.elapsed());
+            }
+        }
+    }
+
+    /// N3 (REQ-HP-11): stop and continue are not exits. macOS `waitid` returns
+    /// for a stopped child; the wait thread must not then block in a reap that
+    /// holds the child lock, or every later signal (Stop, Close) hangs.
+    #[test]
+    fn pipe_stopped_child_never_blocks_signal_or_close() {
+        let h = Arc::new(spawn("exec sleep 600"));
+        let pid = h.pid();
+        // Stopped, then continued: the child keeps running and is signalable.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        let host = h.clone();
+        within(pid, Duration::from_secs(3), "signal after SIGSTOP/SIGCONT", move || host.signal(0).unwrap());
+        assert!(h.exit_code().is_none(), "a stopped then continued child has not exited");
+        // Left stopped: signalling still returns, and the daemon's close
+        // sequence (TERM, grace, KILL) ends the child.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        let host = h.clone();
+        within(pid, Duration::from_secs(3), "signal of a stopped child", move || host.signal(0).unwrap());
+        assert!(h.exit_code().is_none(), "a stopped child has not exited");
+        let host = h.clone();
+        let code = within(pid, Duration::from_secs(5), "close of a stopped child", move || {
+            host.stop_io();
+            host.terminate();
+            if host.wait_timeout(Duration::from_millis(750)).is_none() {
+                host.kill();
+            }
+            host.wait_timeout(Duration::from_secs(3))
+        });
+        assert!(code.is_some(), "a stopped child must end on close");
+        let host = Arc::try_unwrap(h).unwrap_or_else(|_| panic!("host still shared"));
+        within(pid, Duration::from_secs(3), "drop", move || drop(host));
     }
 
     #[test]
