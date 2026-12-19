@@ -352,11 +352,17 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Diagnosability:** the `sandbox_events` timeline (§5.10) answers "why hasn't my agent picked it up / why did it die".
 
 - **Automatic relaunch (REQ-SBX-RES-1, R2):**
-  - When a sandboxed agent that holds a lease stops, the hub parks the lease as `agent_not_running` and relaunches the same instance by itself (`src/hub/service/taskv2/recovery_sandbox.odin`).
-  - Budget: up to **3 restarts in 30 minutes**, after 30 s, 2 min and 10 min. Host-mode agents keep the single restart after 2 min.
-  - The cause comes from the box's own events (`sandbox_events`, plaintext kind and decision): `stop`/failed → crash, `limit_hit`/killed → OOM, `limit_hit`/timeout → wall clock.
-  - A `launch_failed`/refused is deterministic (image, VM, helper, credential or policy), so it is not retried. A second OOM in the window is not retried either. Both go straight to the recovery task or escalation.
-  - Each restart is a `recovery_restarted` task event carrying `sandbox_cause`, `sandbox_restart` and `sandbox_restarts_max`. The lost attempt does not count against the task's budget.
+  - When a sandboxed agent that holds a lease stops, the hub parks the lease as `agent_not_running` and decides by itself what happens next (`src/hub/service/taskv2/recovery_sandbox.odin`).
+  - The cause is read from the box's own events (`sandbox_events`, plaintext kind and decision), and only from the run that ended: events since the later of that run's `spawn` and the last automatic restart.
+  - **Restart with backoff:** `stop`/failed (crash), one `limit_hit`/killed (OOM), `limit_hit`/timeout (wall clock), and a reap after a bridge or VM restart. Up to **3 restarts in 30 minutes**, after 30 s, 2 min and 10 min. Host-mode agents keep the single restart after 2 min.
+  - **Wait for the bridge** on `launch_failed`/**unavailable** (the Podman VM is down or its helper is missing). This costs no budget, like an offline bridge. The bridge withdraws `sandbox.podman` while its VM is unhealthy and advertises it again when the VM is back. The hub re-checks every 30 s and restarts the agent once the feature is back; that restart is not counted.
+  - **To the user, with a fix card:**
+    - `launch_failed`/**refused** (credential, policy or mounts): it is deterministic, so it is never retried.
+    - A second OOM kill within 30 minutes.
+    - A spent budget.
+
+    The ticket is parked as `recovery_escalated` with reason `sandbox_launch_refused`, `sandbox_repeated_oom` or `sandbox_restarts_spent`, and the card names it.
+  - Each restart is a `recovery_restarted` task event carrying `sandbox_cause`, and for a counted restart also `sandbox_restart` and `sandbox_restarts_max`. The lost attempt does not count against the task's budget.
   - **Soloists:** when the same durable agent also coordinates the chain from the host, the sandboxed work instance is still restarted itself. It is never treated as the coordinator's own outage.
   - **Bridge restart:** the start-up reap of a leftover box closes that instance's PTY session (it survives in `ham-pty-host`) and reports the instance `stopped`. The hub then parks the lease and relaunches the agent.
   - **Verified on the Mac (2026-12-20), with no user action:**

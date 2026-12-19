@@ -451,9 +451,21 @@ recovery_step :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: do
 	due := problem.since_ms + problem.grace_ms
 	// A restart gets its own grace before anything follows it.
 	if at := recovery_restarted_at(evs, problem.agent_id); problem.cause == .Agent_Not_Running && at >= 0 do due = max(due, at + problem.grace_ms)
-	// A sandboxed agent restarts on its own backoff (recovery_sandbox.odin).
+	// A sandboxed agent restarts on its own backoff, waits for a bridge that
+	// can sandbox, or goes to the user (recovery_sandbox.odin).
 	sbx := recovery_sandbox_decision(svc, task, problem, evs, now)
+	if sbx.sandboxed && sbx.waiting {
+		// Like an offline bridge: no budget is spent. The bridge withdraws
+		// sandbox.podman while its VM is down; restart once it is back.
+		if !recovery_sandbox_bridge_ready(svc, sbx.bridge_id) {
+			recovery_arm_at(svc, task, now + SANDBOX_UNAVAILABLE_RECHECK_MS)
+			return .Waiting
+		}
+		restarted := recovery_restart_in_uow(svc, u, chain, task, problem, coordinator_of(svc, chain), false, sandbox_exit_cause_name(sbx.cause), 0)
+		if restarted != .Waiting do return restarted
+	}
 	if sbx.sandboxed && sbx.allowed do due = sbx.due_ms
+	if sbx.sandboxed && sbx.escalate != "" do due = problem.since_ms
 	if now < due {
 		recovery_arm_at(svc, task, due)
 		return .Waiting
@@ -469,8 +481,9 @@ recovery_step :: proc(svc: ^Service, u: ^Uow, chain: domain.Task_Chain, task: do
 			return recovery_answer_in_uow(svc, u, task, problem.agent_id, "recovery_bridge_online")
 		}
 		if sbx.sandboxed {
-			// Bounded automatic restarts; a refusal, a repeated OOM or a spent
-			// budget goes on to the recovery path below.
+			// A refused launch, a repeated OOM or a spent budget needs a person:
+			// park on the user with a fix card naming why.
+			if sbx.escalate != "" do return recovery_escalate_step(svc, u, task, recovery_cause_string(problem.cause), sbx.escalate)
 			if sbx.allowed {
 				// The failed instance is the sandboxed WORK instance, even when the
 				// same durable agent also coordinates the chain (a soloist: the
@@ -583,9 +596,10 @@ recovery_record_restart :: proc(svc: ^Service, u: ^Uow, task: domain.Task, agent
 	p := json_begin()
 	json_str(&p, "agent_id", agent_id)
 	json_str(&p, "target", target)
+	// A sandboxed agent's restart (recovery_sandbox.odin): its cause, and for a
+	// counted restart its number (a capability wait's restart has none).
+	if sandbox_cause != "" do json_str(&p, "sandbox_cause", sandbox_cause)
 	if sandbox_restart > 0 {
-		// A sandboxed agent's bounded restart (recovery_sandbox.odin).
-		json_str(&p, "sandbox_cause", sandbox_cause)
 		json_int(&p, "sandbox_restart", i64(sandbox_restart))
 		json_int(&p, "sandbox_restarts_max", SANDBOX_RESTARTS_MAX)
 	}
@@ -896,4 +910,20 @@ You can:
 You cannot approve the ticket for the user, drop a reviewer or become one. Submit this task when the ticket can run; cancelling it asks the user instead.
 `)
 	return strings.to_string(b)
+}
+
+// recovery_sandbox_bridge_ready: the bridge is connected and advertises
+// sandbox.podman (it withdraws it while its Podman VM is down).
+recovery_sandbox_bridge_ready :: proc(svc: ^Service, bridge_id: string) -> bool {
+	if bridge_id == "" || svc.bridges == nil || !bridge_connected(svc, bridge_id) do return false
+	bridge, found, err := iface.bridge_get_bridge(svc.bridges, bridge_id)
+	if !found || err.code != .None do return false
+	defer domain.bridge_destroy(&bridge)
+	return placement_bridge_has_sandbox(bridge)
+}
+
+@(private = "file")
+coordinator_of :: proc(svc: ^Service, chain: domain.Task_Chain) -> domain.Agent_Instance {
+	c, _ := recovery_coordinator(svc, chain)
+	return c
 }
