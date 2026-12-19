@@ -1,3 +1,4 @@
+#+build !windows
 package main
 
 // F5 (iss_18f2559eb52c4682): a pty-host daemon that accepts connections but never
