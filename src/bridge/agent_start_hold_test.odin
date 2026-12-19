@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import ws "odin_test:lib/ws"
 
 @(private = "file")
@@ -45,6 +46,24 @@ hold_test_requeue :: proc(command_type, command_id, text: string) -> bool {
 @(private = "file")
 hold_test_status :: proc(conn: ^ws.Connection, instance_id: string) {}
 
+// The retry's reconcile kick: each call is one pass; the pass numbered hold_test_kick_succeeds_at
+// completes (opens the gate), every earlier one fails as an unreachable daemon does.
+@(private = "file")
+hold_test_kicks: int
+@(private = "file")
+hold_test_kick_succeeds_at: int
+
+@(private = "file")
+hold_test_kick :: proc() {
+	n := sync.atomic_add(&hold_test_kicks, 1) + 1
+	at := sync.atomic_load(&hold_test_kick_succeeds_at)
+	if at > 0 && n >= at {
+		hosted_gate_record(true, false)
+	} else {
+		hosted_gate_record(false, true)
+	}
+}
+
 // hold_test_setup closes and arms the gate and replaces the launch, send and requeue seams. The
 // returned proc restores everything.
 @(private = "file")
@@ -53,7 +72,11 @@ hold_test_setup :: proc() {
 	agent_start_hold_reset()
 	bridge_agent_gate_arm()
 	hold_test = {}
+	sync.atomic_store(&hold_test_kicks, 0)
+	sync.atomic_store(&hold_test_kick_succeeds_at, 0)
 	agent_start_hold_gate_proc = hold_test_gate
+	agent_start_hold_kick_proc = hold_test_kick
+	agent_start_hold_retry_autostart = false
 	agent_start_hold_requeue_proc = hold_test_requeue
 	bridge_start_launch_proc = hold_test_launch
 	bridge_start_send_proc = hold_test_send
@@ -66,6 +89,8 @@ hold_test_teardown :: proc() {
 	bridge_agent_gate_disarm()
 	hosted_gate_reset()
 	agent_start_hold_gate_proc = proc() -> string { return bridge_agent_gate() }
+	agent_start_hold_kick_proc = proc() { _ = bridge_agent_gate() }
+	agent_start_hold_retry_autostart = true
 	agent_start_hold_requeue_proc = bridge_command_dispatch_requeue
 	bridge_start_launch_proc = bridge_start_launch
 	bridge_start_send_proc = bridge_hub_send
@@ -121,6 +146,60 @@ test_agent_start_held_until_gate_opens_then_launched :: proc(t: ^testing.T) {
 	// A gate that opened once stays open: a second record releases nothing more.
 	hosted_gate_record(true, false)
 	testing.expect_value(t, len(hold_test.requeued), 1)
+}
+
+// The first pass fails (the daemon is unreachable) and no Hub command follows: the retry asks for
+// passes until one completes, then the held start is released and launched once. No failure result
+// reaches the Hub on the way (nothing a restart budget or failure attempt could count).
+@(test)
+test_agent_start_held_across_failed_first_pass :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hold_test_setup()
+	defer hold_test_teardown()
+	sync.atomic_store(&hold_test_kick_succeeds_at, 3)
+
+	bridge_hub_handle_start_agent(nil, hold_test_frame("cmd_f6_fail", "inst_f6", 6))
+	testing.expect_value(t, agent_start_hold_count(), 1)
+	hosted_gate_record(false, true) // the first pass: daemon unreachable, gate stays closed
+	testing.expect_value(t, agent_start_hold_count(), 1)
+
+	testing.expect(t, agent_start_hold_retry_tick(), "pass 1 fails: still held")
+	testing.expect(t, agent_start_hold_retry_tick(), "pass 2 fails: still held")
+	testing.expect_value(t, len(hold_test.requeued), 0)
+	testing.expect(t, !agent_start_hold_retry_tick(), "pass 3 completes: released")
+	testing.expect_value(t, sync.atomic_load(&hold_test_kicks), 3)
+	testing.expect_value(t, agent_start_hold_count(), 0)
+	if !testing.expect_value(t, len(hold_test.requeued), 1) do return
+	testing.expect_value(t, hold_test.requeued[0], "cmd_f6_fail")
+	testing.expect_value(t, len(hold_test.sent), 0) // nothing was refused or failed
+
+	bridge_hub_handle_start_agent(nil, hold_test.texts[0]) // the dispatcher runs it
+	testing.expect_value(t, len(hold_test.launches), 1)
+	if !testing.expect_value(t, len(hold_test.sent), 1) do return
+	testing.expect(t, strings.contains(hold_test.sent[0], `"succeeded"`), hold_test.sent[0])
+	testing.expect(t, !agent_start_hold_retry_tick(), "nothing held: the retry ends")
+}
+
+// The same, driven by the retry thread a hold starts, with no other trigger at all.
+@(test)
+test_agent_start_hold_retry_thread_releases :: proc(t: ^testing.T) {
+	sync.mutex_lock(&bridge_test_config_mutex)
+	defer sync.mutex_unlock(&bridge_test_config_mutex)
+	hold_test_setup()
+	defer hold_test_teardown()
+	sync.atomic_store(&hold_test_kick_succeeds_at, 2)
+	agent_start_hold_retry_autostart = true
+
+	bridge_hub_handle_start_agent(nil, hold_test_frame("cmd_f6_thread", "inst_f6", 6))
+	hosted_gate_record(false, true)
+	testing.expect(t, agent_start_hold_retry_active())
+	deadline := time.tick_now()
+	for agent_start_hold_retry_active() && time.tick_since(deadline) < 4 * AGENT_START_HOLD_RETRY_INTERVAL do time.sleep(20 * time.Millisecond)
+	testing.expect(t, !agent_start_hold_retry_active(), "the retry thread ends once released")
+	testing.expect_value(t, agent_start_hold_count(), 0)
+	testing.expect_value(t, sync.atomic_load(&hold_test_kicks), 2)
+	if testing.expect_value(t, len(hold_test.requeued), 1) do testing.expect_value(t, hold_test.requeued[0], "cmd_f6_thread")
 }
 
 // Two restarts in the window launch only the newer run once the gate opens (no two launches back to
