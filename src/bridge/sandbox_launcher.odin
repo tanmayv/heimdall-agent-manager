@@ -275,8 +275,10 @@ bridge_sandbox_launch_since_ms :: proc(instance_id: string) -> i64 {
 	return 0
 }
 
-// bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch).
+// bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch)
+// and any stream listener still waiting for its VM-side launcher.
 bridge_sandbox_forget_launch :: proc(instance_id: string) {
+	bridge_sandbox_stream_cancel(instance_id)
 	sync.mutex_lock(&sandbox_launches_mutex)
 	defer sync.mutex_unlock(&sandbox_launches_mutex)
 	if old, exists := sandbox_launches[instance_id]; exists {
