@@ -1034,6 +1034,8 @@ MIGRATION_388_EXTENSION_VERSION_SYNC :: #load("migrations/388_extension_version_
 
 MIGRATION_389_EXTENSION_VERSION_SYNC :: #load("migrations/389_extension_version_sync_0_5_162.sql", string)
 
+MIGRATION_390_EXTENSION_VERSION_SYNC :: #load("migrations/390_extension_version_sync_0_5_163.sql", string)
+
 migration_order :: [?]string {
 	"001_foundation.sql",
 	"002_owner_scoped_core.sql",
@@ -1483,6 +1485,7 @@ migration_order :: [?]string {
 	"artifacts_002_annotations.sql",
 	"388_extension_version_sync_0_5_161.sql",
 	"389_extension_version_sync_0_5_162.sql",
+	"390_extension_version_sync_0_5_163.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2162,6 +2165,7 @@ run_migrations :: proc(
 }
 
 migration_sql :: proc(name, migrations_dir: string) -> string {
+	if name == "390_extension_version_sync_0_5_163.sql" do return strings.clone(MIGRATION_390_EXTENSION_VERSION_SYNC)
 	if name == "389_extension_version_sync_0_5_162.sql" do return strings.clone(MIGRATION_389_EXTENSION_VERSION_SYNC)
 	if name == "388_extension_version_sync_0_5_161.sql" do return strings.clone(MIGRATION_388_EXTENSION_VERSION_SYNC)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
