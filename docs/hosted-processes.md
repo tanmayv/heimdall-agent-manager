@@ -185,6 +185,13 @@ Runs today:
   child). The display variables (`DISPLAY`, `WAYLAND_DISPLAY`, …) of the bridge go with the spawn, so a
   headed browser opens where the bridge runs. With no daemon the browser is launched directly, as before;
   it moves under the daemon when it next launches.
+- The browser dies with its daemon, as every piped child does: Linux sets `PR_SET_PDEATHSIG(SIGTERM)`,
+  and on macOS a watchdog armed before exec (`parent_death_watchdog`, `tools/pty_host/src/pipe_host.rs`)
+  sends `SIGTERM` to the child's process group when the daemon exits. Chromium ignores stdin EOF, so
+  without this a killed daemon left it running outside any roster (F4). After a daemon death the next
+  pass reports the browser lost, and the next session launches exactly one under the new daemon. The
+  watchdog is a fork of the daemon, so `ps` shows it with the daemon's command line, as a child of the
+  piped child (for example of Chrome). It holds no descriptor and exits with the child.
 - Health is the CDP identity: verified `Alive`, a refused port `Dead`, a timeout (or another browser on
   the port) `Unknown`. `unknown_grace` is 0: the core never forces a browser restart. A `/json/version`
   that times out is `Unknown`, never `Absent`: `browser_ensure` asks once more with 3 s and otherwise
