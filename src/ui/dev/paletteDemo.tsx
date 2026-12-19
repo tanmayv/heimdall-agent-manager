@@ -1,6 +1,7 @@
 /** Local evidence fixture for REQ-SEARCH-PALETTE-UI-2: the real Cmd+K palette over
  * stubbed Hub search and a stubbed, really sealed bridge recall relay. No backend
- * or bridge. Not a build entry. Open /palette-demo.html?q=project&tab=all. */
+ * or bridge. Not a build entry. Open /palette-demo.html (optionally ?state=…, see
+ * BRIDGE_STATES), type a query and pick a tab. */
 import { createRoot } from 'react-dom/client';
 import { Provider } from 'react-redux';
 import { configureStore } from '@reduxjs/toolkit';
@@ -34,15 +35,32 @@ const RECALL = { items: [
   { source: { kind: 'topic-section', id: 'ktop_1:section:2', project_id: '', chain_id: '', task_id: '', updated_at: ago(220) }, title: 'Projects › Paths and bridges', excerpt: 'How a project maps to a working directory on each bridge, and what happens when a bridge has no path for it.', score: 0.5 },
 ], warnings: ['semantic_unavailable'], mode: 'hybrid', model_fingerprint: 'fp', token_budget: 2048, estimated_tokens: 900 };
 
+// `?state=` picks the bridge row the palette sees (REQ-SR-4/5 message evidence):
+// ready (default), incident (chain index failed, recall ready: recall still runs),
+// offline, locked, building (recall_ready false), legacy (an older bridge with no
+// recall_ready that answers search_not_ready itself).
+const LIVE = { bridge_id: BRIDGE, status: 'online', runtime_connected: true, vault_status: 'unlocked' };
+const BRIDGE_STATES: Record<string, Record<string, unknown>> = {
+  ready: { ...LIVE, task_chain_search_ready: true, recall_ready: true },
+  incident: { ...LIVE, task_chain_search_ready: false, recall_ready: true, task_chain_search_skipped: 1, task_chain_search_last_error: 'decrypt' },
+  offline: { ...LIVE, status: 'offline', runtime_connected: false },
+  locked: { ...LIVE, vault_status: 'locked', recall_ready: true },
+  building: { ...LIVE, task_chain_search_ready: false, recall_ready: false },
+  legacy: { ...LIVE, task_chain_search_ready: false },
+};
+
 async function main() {
   const key = await deriveTaskChainSearchKey('11'.repeat(32), 1);
   setActiveTaskChainSearchKey(key);
+  const state = new URLSearchParams(location.search).get('state') || 'ready';
+  const bridgeRow = BRIDGE_STATES[state] || BRIDGE_STATES.ready;
   const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String((input as any)?.url ?? input), location.href);
     if (url.pathname.endsWith('/search')) return json(SEARCH);
-    if (url.pathname.endsWith('/bridges')) return json({ data: [{ bridge_id: BRIDGE, status: 'online', vault_status: 'unlocked', task_chain_search_ready: true }] });
+    if (url.pathname.endsWith('/bridges')) return json({ data: [bridgeRow] });
     if (url.pathname.endsWith('/task-chains/search/relay')) {
+      if (state === 'legacy') return json({ data: { ok: false, error: { cause: 'search_not_ready' } } });
       const req = JSON.parse(String(init?.body || '{}'));
       const plain = await openTaskChainSearch<any>(req.envelope, key, taskChainSearchAad(OWNER, req.bridge_id, req.request_id, 'request', req.expires_at_ms, 1));
       await new Promise((r) => setTimeout(r, 250));
@@ -68,5 +86,27 @@ async function main() {
       </AuthUserProvider>
     </Provider>,
   );
+  void autoplay(new URLSearchParams(location.search));
+}
+
+/** `?q=` types a query and `?tab=` opens a tab, as a person would (for screenshots). */
+async function autoplay(params: URLSearchParams) {
+  const q = params.get('q');
+  const tab = params.get('tab');
+  if (!q && !tab) return;
+  const find = async (debugId: string) => {
+    for (let i = 0; i < 100; i += 1) {
+      const el = document.querySelector<HTMLElement>(`[data-debug-id="${debugId}"]`);
+      if (el) return el;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return null;
+  };
+  if (tab) (await find(`command-palette-tab-${tab}`))?.click();
+  const input = (await find('command-palette-input')) as HTMLInputElement | null;
+  if (q && input) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, q);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
 }
 void main();

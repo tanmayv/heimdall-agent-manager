@@ -53,6 +53,13 @@ BRIDGE_RESYNC_REQUIRED_CAUSE :: "resync_required"
 //     anything else is case 1 (a refresh failure; with ready = true the index
 //     still serves its last good state, possibly stale). An earlier failure of
 //     another stage never outlives the refresh that recovered from it.
+// The Hub (REQ-SR-4) keeps the latest beat's values on the live connection and
+// serves them on every bridge row (GET /bridges, GET /bridges/{id}) under the same
+// names: recall_ready only when the Bridge reported it (absent = older Bridge or no
+// live connection); task_chain_search_skipped always (0 when none); and
+// task_chain_search_last_error always ("" when none; a value that is not a token
+// of [a-z0-9_] of at most 48 bytes is served as "unknown"). UI mirror:
+// src/ui/api/endpoints/bridgeSupport.ts interface Bridge.
 BRIDGE_HEARTBEAT_RECALL_READY :: "recall_ready"
 BRIDGE_HEARTBEAT_SEARCH_SKIPPED :: "task_chain_search_skipped"
 BRIDGE_HEARTBEAT_SEARCH_LAST_ERROR :: "task_chain_search_last_error"

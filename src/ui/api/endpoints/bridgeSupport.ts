@@ -77,6 +77,23 @@ export interface Bridge {
    * absent value; see `utils/bridgeVaultStatus.ts` for the derivation.
    */
   vault_status?: string;
+  /** The bridge's chain-title index is built (task-chain search can run). */
+  task_chain_search_ready?: boolean;
+  task_chain_search_stale?: boolean;
+  task_chain_search_revision?: number;
+  /**
+   * REQ-SR-4 (contracts/bridge.odin BRIDGE_HEARTBEAT_RECALL_READY): the recall index
+   * is built. Independent of `task_chain_search_ready`. Absent for an older bridge
+   * or one with no live connection: recall then falls back to connected + unlocked.
+   */
+  recall_ready?: boolean;
+  /** Documents the chain index skipped (decrypt/parse failures); 0 when none. */
+  task_chain_search_skipped?: number;
+  /**
+   * A BRIDGE_SEARCH_ERROR_* token (`fetch_transport`, `fetch_status_503`, `decrypt`,
+   * …) or "" when none; "unknown" or an unrecognised value is a generic error.
+   */
+  task_chain_search_last_error?: string;
 }
 
 /** One row of GET /api/v1/bridges/{id}/events. `fields` values are enum names or ints. */
