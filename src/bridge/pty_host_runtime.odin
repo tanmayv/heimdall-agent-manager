@@ -245,16 +245,26 @@ bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
 
 	// Already up on this bridge's own socket (this process started it, or a prior
 	// instance of THIS bridge left it running across a restart)?
-	if pty_host_daemon_started && bridge_pty_host_ping(socket) {
-		bridge_dependency_breaker_record(breaker_key, true)
-		return socket, true
-	}
-	if bridge_pty_host_ping(socket) {
+	answered :: proc(breaker_key: string) {
 		if !pty_host_daemon_started do sync.atomic_add(&pty_host_daemon_epoch, 1)
 		pty_host_daemon_started = true
+		sync.atomic_store(&pty_host_daemon_silent, false)
 		bridge_dependency_breaker_record(breaker_key, true)
+	}
+	status := bridge_pty_host_ping_status(socket)
+	if status == .Pong {
+		answered(breaker_key)
 		return socket, true
 	}
+	if status == .Down do sync.atomic_store(&pty_host_daemon_silent, false)
+	// F5: a daemon that accepts the connection but does not answer in time (stopped,
+	// deadlocked, starved) may still be alive and still hold its children. It is
+	// reported unavailable — so the Hub connection, the hosted gate (pty_host_unreachable)
+	// and every caller go on — and is neither retired nor replaced: SIGKILLing a stopped
+	// daemon would take down every run it hosts, and a replacement could not take the
+	// socket anyway (the daemon's flock, tools/pty_host/src/daemon.rs claim_socket).
+	// The breaker turns repeated calls into fast refusals until a half-open ping.
+	if status == .Silent do return bridge_pty_host_daemon_silent(socket, breaker_key)
 
 	// REQ-BR-4: never start a second daemon while the one we started is still alive.
 	// Retiring it takes down every run it hosts, so first make sure it is really not
@@ -262,11 +272,13 @@ bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
 	if bridge_pty_host_daemon_process_running(&pty_host_daemon_process, &pty_host_daemon_has_process) {
 		for _ in 0..<3 {
 			time.sleep(500 * time.Millisecond)
-			if bridge_pty_host_ping(socket) {
-				if !pty_host_daemon_started do sync.atomic_add(&pty_host_daemon_epoch, 1)
-				pty_host_daemon_started = true
-				bridge_dependency_breaker_record(breaker_key, true)
+			switch bridge_pty_host_ping_status(socket) {
+			case .Pong:
+				answered(breaker_key)
 				return socket, true
+			case .Silent:
+				return bridge_pty_host_daemon_silent(socket, breaker_key)
+			case .Down:
 			}
 		}
 	}
@@ -305,6 +317,7 @@ bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
 		if bridge_pty_host_ping(socket) {
 			sync.atomic_add(&pty_host_daemon_epoch, 1)
 			pty_host_daemon_started = true
+			sync.atomic_store(&pty_host_daemon_silent, false)
 			bridge_dependency_breaker_record(breaker_key, true)
 			return socket, true
 		}
@@ -371,14 +384,53 @@ pty_host_spawn_gate_open :: proc() {
 }
 
 // bridge_pty_host_ping sends a Ping and expects a Pong. Used both for readiness
-// polling and liveness checks.
+// polling and liveness checks. Bounded by PTY_HOST_PING_TIMEOUT_MS (F5).
 bridge_pty_host_ping :: proc(socket: string) -> bool {
+	return bridge_pty_host_ping_status(socket) == .Pong
+}
+
+Pty_Host_Ping_Status :: enum {
+	Pong,   // the daemon answered
+	Down,   // nothing accepted the connection, it was closed, or the answer was not a Pong
+	Silent, // the connection was accepted but no answer came within PTY_HOST_PING_TIMEOUT_MS
+}
+
+// pty_host_ping_timeout_ms is PTY_HOST_PING_TIMEOUT_MS; tests shorten it.
+pty_host_ping_timeout_ms := PTY_HOST_PING_TIMEOUT_MS
+
+bridge_pty_host_ping_status :: proc(socket: string) -> Pty_Host_Ping_Status {
 	req := pty_host_encode_ping()
 	defer delete(req)
-	reply, ok := pty_host_request(socket, req)
-	if !ok do return false
+	reply, status := pty_host_request_deadline_status(socket, req, pty_host_ping_timeout_ms)
+	if status == .Timed_Out do return .Silent
+	if status != .Ok do return .Down
 	defer pty_host_reply_delete(reply)
-	return reply.kind == .Pong
+	return .Pong if reply.kind == .Pong else .Down
+}
+
+// pty_host_daemon_silent: ensure_daemon's last ping found the daemon silent (accepting,
+// not answering); its next ping that is answered or refused clears it. A breaker refusal
+// in between leaves it set. The silent spell is logged once, when it starts. Atomic.
+pty_host_daemon_silent: bool
+
+// bridge_pty_host_daemon_known_silent lets a caller with a short deadline of its own skip
+// a daemon round trip that cannot succeed: between the hub WS upgrade and the hello the
+// Hub waits only 3 s (bridge_handlers.odin read_ws_text_blocking), less than a ping
+// deadline plus a roster read on a silent daemon.
+bridge_pty_host_daemon_known_silent :: proc() -> bool {
+	return sync.atomic_load(&pty_host_daemon_silent)
+}
+
+// bridge_pty_host_daemon_silent is ensure_daemon's answer for a daemon that accepts
+// connections but does not answer: unavailable, with a breaker failure, and nothing
+// retired or started. Caller holds pty_host_daemon_lock.
+bridge_pty_host_daemon_silent :: proc(socket, breaker_key: string) -> (string, bool) {
+	if _, first := sync.atomic_compare_exchange_strong(&pty_host_daemon_silent, false, true); first {
+		fmt.eprintln("bridge pty-host: the daemon on", socket, "accepts connections but did not answer a ping within", pty_host_ping_timeout_ms, "ms (stopped or wedged); reporting it unreachable, not replacing it")
+		blog_error(.pty_host_unreachable, blog_sym(.stage, .ready))
+	}
+	bridge_dependency_breaker_record(breaker_key, false)
+	return "", false
 }
 
 // ---- spawn-request assembly ---------------------------------------------
@@ -581,10 +633,14 @@ bridge_pty_host_close :: proc(socket, instance: string) -> bool {
 }
 
 // bridge_pty_host_list enumerates registered agents. Caller owns the reply.
+// Read-only, so bounded (F5): a daemon that stops answering between ensure_daemon's
+// ping and this list gives ok=false — the same "no complete roster, decide nothing"
+// every caller already handles for a daemon that went away — instead of parking the
+// caller (a reconcile pass, the exit sweep, a heartbeat) until it resumes.
 bridge_pty_host_list :: proc(socket: string) -> (Pty_Host_Reply, bool) {
 	frame := pty_host_encode_list()
 	defer delete(frame)
-	reply, ok := pty_host_request(socket, frame)
+	reply, ok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !ok do return {}, false
 	if reply.kind != .Agent_List { pty_host_reply_delete(reply); return {}, false }
 	return reply, true
@@ -868,7 +924,7 @@ bridge_pty_host_capture_result :: proc(pending: Bridge_Pane_Capture_Pending) -> 
 	}
 	frame := pty_host_encode_capture(pending.agent_instance_id)
 	defer delete(frame)
-	reply, rok := pty_host_request(socket, frame)
+	reply, rok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !rok || reply.kind != .Screen {
 		if rok do pty_host_reply_delete(reply)
 		return bridge_pane_capture_result_json(pending, false, "capture_failed", "No screen snapshot was returned for this agent.", "", 0, false)
@@ -942,7 +998,7 @@ bridge_pty_host_get_pane :: proc(instance_id: string, since_hash: string, line_l
 
 	frame := pty_host_encode_capture(trimmed_id)
 	defer delete(frame)
-	reply, rok := pty_host_request(socket, frame)
+	reply, rok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !rok || reply.kind != .Screen {
 		if rok do pty_host_reply_delete(reply)
 		return false, false, "", "", 0, false, 0, 0, "No screen snapshot was returned for this agent."

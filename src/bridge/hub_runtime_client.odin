@@ -417,11 +417,7 @@ bridge_hub_runtime_worker :: proc() {
 		// the daemon available before hello so a reboot can return a complete
 		// empty roster instead of racing the background reconcile. Keep this
 		// before the upgrade, which has a short deadline for receiving hello.
-		if !bridge_hub_is_enroll_only_runtime() {
-			inventory := bridge_pty_liveness_roster()
-			if inventory.kind != .Agent_List do _, _ = bridge_pty_host_ensure_daemon()
-			pty_host_reply_delete(inventory)
-		}
+		if !bridge_hub_is_enroll_only_runtime() do bridge_hub_pre_dial_daemon()
 		sync.atomic_store(&bridge_hub_dial_generation, dial_generation)
         conn, ok := ws.connect_with_bearer(ws_url, credential)
         delete(credential)
@@ -445,7 +441,11 @@ bridge_hub_runtime_worker :: proc() {
 		bridge_acp_runtime_probe_on_connect()
 		// Reconciliation runs after bridge_ready, but the Hub acts on hello
 		// immediately. Include survivors from the existing daemon before then.
-		roster := bridge_pty_liveness_roster()
+		// A daemon known to be silent (F5) cannot answer the 1.5 s roster read
+		// either, and the Hub drops a session whose hello is 3 s late: send the
+		// same empty roster a failed read gives, now.
+		roster: Pty_Host_Reply
+		if !bridge_pty_host_daemon_known_silent() do roster = bridge_pty_liveness_roster()
 		hello := bridge_hub_hello_json(roster.agents)
 		pty_host_reply_delete(roster)
 		if !ws.send_text(&conn, hello) {
@@ -2119,7 +2119,9 @@ bridge_update_target_refusal_for :: proc(target: string, update_blocked: bool, d
 // SIGKILL follows after PTY_HOST_DAEMON_TERM_GRACE. ok=false (temp-allocated
 // detail) aborts the update before anything is swapped.
 bridge_update_stop_pty_host :: proc(socket: string) -> (ok: bool, detail: string) {
-	if !bridge_pty_host_ping(socket) do return true, ""
+	// A silent daemon (accepts, never answers: stopped or wedged) is still running the
+	// old binary, so it is stopped like an answering one; only a down one is skipped.
+	if bridge_pty_host_ping_status(socket) == .Down do return true, ""
 	s, dialed := pty_host_dial(socket)
 	if !dialed do return true, "" // stopped between the ping and the dial
 	pid, has_pid := local_socket.peer_pid(s)
@@ -5212,6 +5214,17 @@ bridge_pty_liveness_socket :: proc() -> string {
 	return strings.clone(pty_host_daemon_socket) if pty_host_daemon_socket != "" else pty_host_socket_path()
 }
 
+// bridge_hub_pre_dial_daemon makes the daemon available before a hub dial (see the
+// hub runtime loop). Every daemon call in it is bounded (F5): the roster read by its
+// 1.5 s deadline, ensure_daemon by its pings (PTY_HOST_PING_TIMEOUT_MS each), so a
+// daemon that accepts connections but never answers delays the dial by seconds, not
+// for as long as it stays stopped.
+bridge_hub_pre_dial_daemon :: proc() {
+	inventory := bridge_pty_liveness_roster()
+	if inventory.kind != .Agent_List do _, _ = bridge_pty_host_ensure_daemon()
+	pty_host_reply_delete(inventory)
+}
+
 bridge_pty_liveness_roster :: proc() -> Pty_Host_Reply {
 	socket := bridge_pty_liveness_socket()
 	defer delete(socket)
@@ -5226,6 +5239,8 @@ bridge_pty_liveness_roster_at :: proc(socket: string) -> Pty_Host_Reply {
 		pty_host_reply_delete(reply)
 		return {}
 	}
+	// It answered: whatever ensure_daemon last saw, the daemon is not silent now.
+	sync.atomic_store(&pty_host_daemon_silent, false)
 	return reply
 }
 
@@ -6892,7 +6907,7 @@ bridge_hub_handle_shell_capture :: proc(conn: ^ws.Connection, text: string) {
 
 	frame := pty_host_encode_capture(shell_id)
 	defer delete(frame)
-	reply, rok := pty_host_request(socket, frame)
+	reply, rok := pty_host_request_deadline(socket, frame, PTY_HOST_QUERY_TIMEOUT_MS)
 	if !rok || reply.kind != .Screen {
 		if rok do pty_host_reply_delete(reply)
 		send_error(conn, session_id, command_id, "capture_failed", "capture failed")
