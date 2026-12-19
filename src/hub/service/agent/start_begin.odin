@@ -304,6 +304,8 @@ start_send :: proc(service: ^Agent_Service, t: ^Start_Ticket) -> domain.Domain_E
 
 start :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, req: Start_Request) -> (inst: domain.Agent_Instance, kept_live: bool, ok: bool, err: domain.Domain_Error) {
 	req := req
+	// X2: an external agent runs outside Heimdall; no start, restart or relaunch.
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, false, e
 	obs_row: domain.Agent_Instance
 	defer domain.agent_instance_destroy(&obs_row)
 	if (req.require_live || req.if_live != .Relaunch) && (req.process_fact == nil || req.expected == nil) {

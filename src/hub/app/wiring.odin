@@ -464,6 +464,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	graph.repos.chain_lists = sqlite.new_chain_lists_repository(&graph.db)
 	graph.repos.delivery_records = sqlite.new_delivery_records_repository(&graph.db)
 	graph.repos.forge = sqlite.new_forge_repository(&graph.db)
+	graph.repos.external_agents = sqlite.new_external_agent_repository(&graph.db)
 	graph.repos.taskchains = sqlite.new_taskchain_repository(&graph.sqlite_taskchains, &graph.db)
 	// Inject the compiled-in skills (slug + SKILL.md contents) into the search repo
 	// so the skills provider can scan them without the repository importing the
@@ -540,6 +541,7 @@ build_graph :: proc(graph: ^App_Graph, config: Hub_Config) -> (bool, string) {
 	}
 	graph.agents = agent_service.new_agent_service_with_runtime(&graph.repos.agents, &graph.repos.bridges, &graph.repos.projects, &graph.repos.content, &graph.repos.taskchains, bridge_command_sink, &graph.bridge_runtime_registry, &graph.clock, &graph.ids)
 	graph.agents.delivery_repos = &graph.repos.delivery_records
+	graph.agents.externals = &graph.repos.external_agents
 	graph.agents.event_bus = &graph.event_bus
 	graph.agents.entitlements = billing_service.entitlement_lookup(&graph.billing)
 	graph.agents.providers = &graph.provider_repo

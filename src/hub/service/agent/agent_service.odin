@@ -28,6 +28,8 @@ Agent_Service :: struct {
 	entitlements: domain.Entitlement_Lookup,
 	// A project with no folder launches in a checkout of its primary repo.
 	delivery_repos: ^iface.Delivery_Records_Repository,
+	// External instances (external_agents.odin); nil refuses attach.
+	externals: ^iface.External_Agent_Repository,
 	reconfiguration_mutex: sync.Mutex,
 	// Instances with a force stop or force restart in flight (force_reset.odin).
 	force_reset_mutex: sync.Mutex,
@@ -645,6 +647,8 @@ verify_instance_token :: proc(service: ^Agent_Service, token: string) -> (contra
 	if instance_id == "" do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, domain.domain_error(.Unauthenticated, "instance bearer token is invalid")
 	inst, ok, err := iface.agent_get_instance(service.agents, instance_id)
 	if !ok do return contracts.Auth_Context{}, domain.Agent_Instance{}, false, err
+	// No bridge ever issued a token for an external instance (X2).
+	if domain.agent_instance_is_external(inst) do return {}, {}, false, domain.domain_error(.Unauthenticated, "instance bearer token is invalid")
 	expected := instance_assertion_token(inst); defer delete(expected)
 	if token != expected do return {}, {}, false, domain.domain_error(.Unauthenticated, "superseded launch token")
 	return contracts.Auth_Context{kind = .Instance_Token, user_id = string(inst.owner_user_id), agent_instance_id = inst.agent_instance_id, bridge_id = inst.bridge_id}, inst, true, domain.Domain_Error{}
@@ -918,6 +922,8 @@ write_bootstrap_messages :: proc(b: ^strings.Builder, service: ^Agent_Service, i
 }
 
 stop_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: Stop_Instance_Input, guard_ctx:rawptr=nil, guard:proc(ctx:rawptr)->domain.Domain_Error=nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	// X2: detach is the external equivalent of a stop.
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	defer dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
 	if guard!=nil {if err:=guard(guard_ctx);err.code!=.None do return {},false,err}
@@ -1020,6 +1026,7 @@ stop_instance_withdraw_reason :: proc(service: ^Agent_Service, instance_id: stri
 // releasing its user's task. Neither the lifecycle lock nor a DB transaction
 // may be held across a Bridge round trip: the websocket reader needs the lock.
 stop_instance_confirmed :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: Stop_Instance_Input, guard_ctx: rawptr = nil, guard: proc(ctx: rawptr) -> domain.Domain_Error = nil) -> (domain.Agent_Instance, bool, domain.Domain_Error) {
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, false, e
 	lock_tok := dbt.timed_lock(&service.reconfiguration_mutex, .Reconfig)
 	held := true
 	defer if held do dbt.timed_unlock(&service.reconfiguration_mutex, .Reconfig, lock_tok)
@@ -1111,6 +1118,8 @@ start_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, in
 get_instance_pane :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, since_hash: string, width, line_limit: int) -> (string, bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return "", false, err
+	// An external agent has no terminal; the UI shows its chat instead.
+	if e := refuse_external(inst); e.code != .None do return "", false, e
 
 	if inst.runtime_status == "stopped" || inst.runtime_status == "failed" {
 		b := strings.builder_make()
@@ -1335,6 +1344,7 @@ reconfigure_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Conte
 	observed, observed_ok, probe_err := get_instance(service, auth, instance_id)
 	if !observed_ok do return {}, false, probe_err
 	defer domain.agent_instance_destroy(&observed)
+	if e := refuse_external(observed); e.code != .None do return {}, false, e
 	fact := agent_liveness(service, observed)
 	if fact.state == .Unknown && fact.reason != .never_started {
 		return {}, false, domain.domain_error(.Bridge_Busy, "instance process could not be verified")

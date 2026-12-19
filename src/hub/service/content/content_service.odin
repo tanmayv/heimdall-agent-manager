@@ -856,6 +856,9 @@ message_delivery_assignment_matches :: proc(a,b: domain.Agent_Instance) -> bool 
 notify_agent_message_checked :: proc(s:^Content_Service, c:domain.Chat_Conversation, direction,sender_instance_id,message_id:string, sender_display_name:string="", expected:^domain.Agent_Instance=nil, created_at:string="")->(bool,domain.Domain_Error) {
 	if s==nil || s.agents==nil || s.bridge_command_sink.send_runtime_command==nil do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	inst,ok,_:=iface.agent_get_instance(s.agents,c.agent_instance_id)
+	// X2: an external agent pulls its inbox. The message is already durable;
+	// there is nothing to type anywhere, and that is a delivery, not a failure.
+	if ok && domain.agent_instance_is_external(inst) do return true,{}
 	if !ok || inst.bridge_id=="" do return false,domain.domain_error(.Bridge_Offline,"message delivery unavailable")
 	// A stop fences delivery only while it applies to this run (stopping or a
 	// user stop). stop_reason alone is history: it survives until the next run

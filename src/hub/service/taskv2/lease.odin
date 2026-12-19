@@ -387,6 +387,9 @@ lease_stop_reason :: proc(stored: string) -> bool {
 // `reported_live`: its bridge has just reported it active, which outranks the
 // stored status (still `unreachable` from the disconnect during on_bridge_hello).
 stop_instance_in_uow :: proc(svc: ^Service, u: ^Uow, inst: domain.Agent_Instance, chain_id: string, reason: agent.Stop_Reason, reported_live := false) -> (bool, domain.Domain_Error) {
+	// X2: nothing to stop for an external agent; its session is the client's to
+	// close. Record no intent and emit no bridge command.
+	if domain.agent_instance_is_external(inst) do return true, {}
 	if !reported_live {
 		fact := match_process_fact(svc, nil, inst, domain.Task_Chain_ID(chain_id))
 		if fact.state == .Exited || fact.reason == .never_started do return true, {}

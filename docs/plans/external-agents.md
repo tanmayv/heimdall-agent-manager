@@ -1,0 +1,260 @@
+# External agents in task chains: low-level design
+
+Status: design accepted for implementation, 2026-12-19. Phase 1 (external instances) is in
+progress on `claude/project-thread-66z8iq`. Product plan and mock UI:
+https://claude.ai/artifact/4hEt4caRvVB1L4diEWQnti.
+
+An **external agent** is an agent that works a chain from outside Heimdall: a Claude cloud
+session, or any MCP client. Heimdall tracks its role, claims, pushes and inbox, but never
+launches, nudges or stops its process. External agents always work by pulling.
+
+## 1. Goals and non-goals
+
+Goals
+
+1. An external agent is a first-class chain participant: coordinator, worker or reviewer.
+2. Bridge agents keep working unchanged; one chain can mix both kinds.
+3. Every task records its last pushed branch and head, from either kind of agent, and whether
+   Heimdall verified it.
+4. Takeover works for any agent, in every direction (bridge to cloud, cloud to bridge, bridge to
+   bridge, cloud to cloud). The old bridge instance is always stopped. Work resumes from the last
+   push; unpushed work is recorded as left behind.
+5. The coordinator (bridge or external) can take over or reassign any worker or reviewer, and can
+   assign the work to a bridge agent. Only the owner can take over the coordinator.
+6. An external agent's chat is the agent's normal chat: full history, editable conversation link,
+   take over, assign to another agent.
+
+Non-goals: review approval through MCP; token and cost accounting for external sessions; any way
+for Heimdall to push a notice into an external session.
+
+## 2. Invariants
+
+These are the properties the code and tests must keep. Each has an enforcement point.
+
+| # | Invariant | Enforced by |
+| --- | --- | --- |
+| X1 | An external instance has `bridge_id = ''` and `runtime_status = 'external'`, for its whole life. | DB triggers `agent_instance_external_*` (section 4.3); `domain.agent_instance_is_external` |
+| X2 | No bridge command is ever built for an external instance: no launch, wake, notify, stop or probe. | Agent service lifecycle refusals (`external_runtime`), `stop_instance_in_uow`, content notify, liveness short-circuit (section 6) |
+| X3 | Each external instance has exactly one `agent_instance_external` row, written in the same transaction as the instance row. | `external_agent_create` savepoint; trigger X3 rejects an orphan side row |
+| X4 | At most one attached external instance per (owner, agent, chain). | Partial unique index `agent_instance_external_one_attached` |
+| X5 | Detach is final. A detached instance is never reattached; a new session attaches a new instance. | Trigger on `state` |
+| X6 | Conversation links are https only, at most 2048 bytes, and every change is kept. | `domain.external_ref_validate`, CHECK constraints, `agent_instance_external_links` |
+| X7 | Elapsed time never revokes a claim. "Quiet" is a display state only. | No timer reads `last_seen_at` for authority |
+| X8 | Every write is owner-scoped and revision-checked. | Repository `WHERE owner_user_id=? AND revision=?`; service ownership check |
+| X9 | Takeover is one unit of work: claims, role, review leases, stop effect and events commit together, or none do. | `takeover_in_uow` (phase 4) |
+
+## 3. Identity model
+
+```text
+durable agent (agt_...)          the identity tasks are assigned to; owns the inbox
+  ├── bridge instance (inst_...) bridge_id = brg_..., runtime_status in pty/acp lifecycle
+  └── external instance (inst_...) bridge_id = '', runtime_status = 'external'
+          └── agent_instance_external row: kind, label, conversation_url, connection, state
+```
+
+* The external instance reuses `agent_instances` so every existing reference (chain members,
+  lease holders, reviewers, chat conversations, search) works unchanged.
+* `runtime_transport` keeps its `('pty','acp')` CHECK and is meaningless for an external instance.
+  Code must test `agent_instance_is_external`, never compare transport strings.
+* `run_count` stays 0. Liveness code already treats run_count 0 as "never started"; the
+  explicit `external_runtime` reason (section 6.2) makes the intent visible.
+
+### 3.1 External kinds
+
+| Kind | Meaning | Link |
+| --- | --- | --- |
+| `claude_cloud` | A Claude Code cloud session | The session's claude.ai URL |
+| `mcp_client` | Any other MCP client | Whatever https page shows the conversation |
+
+### 3.2 States
+
+```text
+            attach                     detach / takeover-away / connection revoked
+ (none) ───────────► attached ─────────────────────────────────────────────► detached (final)
+                        │  update link, touch last_seen (revision++ on link change only)
+                        └────────────────────────────┘
+```
+
+Display state is derived, not stored: `active` (last_seen within 30 minutes), `quiet` (older),
+`detached`.
+
+## 4. Data model
+
+### 4.1 `agent_instance_external`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `agent_instance_id` | TEXT PK | references `agent_instances`, cascade delete |
+| `owner_user_id` | TEXT | must equal the instance's owner (trigger) |
+| `agent_id`, `chain_id` | TEXT | copied from the instance; used by the X4 index |
+| `external_kind` | TEXT | `claude_cloud` or `mcp_client` |
+| `label` | TEXT | 1 to 200 bytes |
+| `conversation_url` | TEXT | `https://` prefix, at most 2048 bytes |
+| `mcp_connection_id` | TEXT | the MCP connection that attached it; '' for UI or bridge-made links |
+| `state` | TEXT | `attached` or `detached` |
+| `detached_reason` | TEXT | `user`, `takeover`, `connection_revoked`, `client` |
+| `revision` | INTEGER | starts at 1; +1 on link or label change and on detach |
+| `last_seen_at` | TEXT | RFC 3339; touched by any call from the attaching connection |
+| `created_at`, `updated_at`, `detached_at` | TEXT | |
+
+### 4.2 `agent_instance_external_links`
+
+Append-only history: `link_id` (autoincrement), `agent_instance_id`, `owner_user_id`,
+`conversation_url`, `label`, `changed_by` (`user`, `mcp:<connection>`, `system`), `changed_at`.
+The first row is written by attach.
+
+### 4.3 Triggers (migration `external_agents_001.sql`)
+
+1. `agent_instance_external_insert_guard`: an insert into `agent_instances` with
+   `runtime_status='external'` must have `bridge_id=''`.
+2. `agent_instance_external_update_guard`: an update of a row whose `OLD.runtime_status='external'`
+   cannot change `runtime_status` or `bridge_id`; an update of a non-external row cannot set
+   `runtime_status='external'`.
+3. `agent_instance_external_side_guard`: a side row is rejected unless its instance exists, is
+   external, and has the same owner, agent and chain.
+4. `agent_instance_external_detach_final`: `state` cannot go from `detached` back to `attached`.
+
+Triggers are the last line of defence: services validate first and return typed errors; a trigger
+abort means a bug and surfaces as `internal_error`.
+
+### 4.4 Later phases (not in phase 1)
+
+* `task_push_points` (phase 2): per task and attempt, `repo_id`, `remote_url`, `branch`,
+  `head_sha` (full OID), counts, `reported_by`, `verification` (`verified_forge`,
+  `verified_bridge`, `reported`, `mismatch`), `pr_id`, timestamps. Append-only.
+* `task_chain_fleet.placement` (phase 2): `bridge` (default) or `external`.
+* Task events (phase 2 to 4): `push_reported`, `push_verified`, `push_mismatch`,
+  `claim_taken_over`, `takeover_left_behind`; lease release outcome `taken_over`.
+
+## 5. Contracts and repository
+
+### 5.1 Domain (`src/hub/domain/agent_external.odin`)
+
+```odin
+RUNTIME_STATUS_EXTERNAL :: "external"
+External_Kind  :: enum { claude_cloud, mcp_client }
+External_State :: enum { attached, detached }
+Agent_Instance_External :: struct { agent_instance_id, owner_user_id, agent_id, chain_id,
+    kind, label, conversation_url, mcp_connection_id, state, detached_reason,
+    last_seen_at, created_at, updated_at, detached_at: string, revision: int }
+agent_instance_is_external :: proc(inst: Agent_Instance) -> bool
+external_ref_validate      :: proc(kind, label, url: string) -> Domain_Error
+```
+
+Error details carry a stable `code` for clients:
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `external_runtime` | 409 | start, restart, stop, reconfigure, pane or launch on an external instance |
+| `external_ref_invalid` | 422 | bad kind, empty or long label, non-https or long link |
+| `external_already_attached` | 409 | X4 would be broken |
+| `external_detached` | 409 | edit or claim on a detached instance |
+| `revision_conflict` | 409 | stale `expected_revision` |
+
+### 5.2 Repository (`iface.External_Agent_Repository`)
+
+| Proc | Semantics |
+| --- | --- |
+| `create(inst, ext, changed_by)` | One savepoint: insert the instance row (external shape), the side row, the first link row. Unique violation maps to `external_already_attached`. |
+| `get(owner, instance_id)` | Side row, owner-scoped. `Not_Found` for another owner's row. |
+| `list_by_chain(owner, chain_id)` | Side rows for the chain, attached first. |
+| `update_link(owner, instance_id, expected_revision, label, url, changed_by, now)` | Revision-checked update plus a link history row, one savepoint. |
+| `list_links(owner, instance_id)` | History, newest first. |
+| `touch(owner, instance_id, now)` | Sets `last_seen_at` on an attached row; no revision change. |
+| `detach(owner, instance_id, expected_revision, reason, now)` | attached to detached, revision+1. A second detach returns `external_detached`. |
+
+## 6. Service behaviour
+
+### 6.1 Attach (agent service)
+
+`attach_external_instance(auth, {agent_id, chain_id, kind, label, conversation_url, member_role,
+mcp_connection_id})`
+
+1. Owner from auth; agent owned and active; chain owned, not cancelled or archived.
+2. `external_ref_validate`.
+3. Build the instance: `bridge_id=''`, `runtime_status='external'`, `startup_status='external'`,
+   `activity_status='unknown'`, `display_name=label`, `run_count=0`, new `inst_` and `chat_` ids.
+4. `externals.create` (X3, X4).
+5. Ensure the conversation (same helper bridge instances use), so the agent has an inbox.
+6. Save the chain member with `member_role` (`worker` by default; `coordinator` only through the
+   takeover path in phase 5).
+
+### 6.2 Refusals and inert paths (X2)
+
+| Path | Behaviour for an external instance |
+| --- | --- |
+| `start_instance`, `restart_instance`, `relaunch_instance`, `reconfigure_instance` | `external_runtime` before any lock-protected work |
+| `stop_instance`, `stop_instance_confirmed` | `external_runtime`; detach is the external equivalent |
+| `get_instance_pane` | `external_runtime` (the UI shows the chat instead) |
+| `agent_liveness` | `{state = Unknown, reason = external_runtime}` without a probe |
+| `taskv2.stop_instance_in_uow` | Records nothing and emits no stop effect; returns success (nothing to stop) |
+| `content.notify_agent_message_checked` | Returns delivered-by-storage: the message is durable and the agent reads it on its next pull |
+| Matcher placement, wakes, coordinator wake | Inert because `bridge_id=''` is never online; a regression test locks this in |
+
+### 6.3 Pull, inbox and claims (phases 1b and 2)
+
+MCP tools, all under scope `mcp:claims`, all owner-scoped, all touching `last_seen_at`:
+`instances.attach_external`, `instances.update_external`, `instances.detach_external`,
+`inbox.read`, `inbox.send`, `claims.next`, `claims.get`, `claims.heartbeat`,
+`claims.report_push`, `claims.submit`, `claims.handoff`, `claims.block`.
+Claims reuse `grant_in_uow`, `heartbeat_in_uow` and `release_in_uow` with an external holder; the
+holder must be attached and bound to the calling connection.
+
+### 6.4 Takeover (phases 4 and 5)
+
+`agents.takeover(chain_id, from_instance_id, expected_holder_revision, mode = take_over | assign,
+to = {agent_id?, bridge_id? | external_ref?}, scope = all | task(task_id) | coordinator)`
+
+One unit of work:
+
+1. Authority: owner, or the chain coordinator for a worker or reviewer. Only the owner can take
+   the coordinator role.
+2. Bridge holder: queue `taskv2_push_task_branch` for each held task (best effort, 30 s, after
+   commit, before the stop is flushed).
+3. Resume point per task: newest verified push point, else newest reported (flagged), else base.
+4. `takeover_left_behind` events from the holder's last heartbeat and submit facts.
+5. Release old claims with outcome `taken_over`; grant to the target with `resume_from`.
+   Move pending review leases; move the coordinator member row if held.
+6. Old bridge instance: `stop_instance_in_uow(reason = taken_over)`; the stop is recorded even if
+   the bridge is offline and is flushed on reconnect. Worktrees are kept. Old external instance:
+   `detach(reason = takeover)`.
+7. Notices to both inboxes and the coordinator. The old holder's next call gets `lease_lost`.
+
+Mode `assign` changes the task's assignee (or reviewer, or coordinator role) to the target agent
+and posts a handoff note with the old conversation link and last push to the new agent's inbox.
+
+## 7. Failure modes
+
+| Failure | Result |
+| --- | --- |
+| Crash between instance insert and side row | Impossible: one savepoint (X3). |
+| Two clients attach the same agent to the same chain | Second gets `external_already_attached` (X4). |
+| Client edits the link with a stale revision | `revision_conflict`; client re-reads. |
+| A bridge command builder receives an external instance by mistake | `bridge_id=''` makes send fail with `bridge_offline`; tests assert the explicit refusal comes first. |
+| A save path tries to turn an external row into a bridge row | Trigger aborts; surfaces as an internal error with no partial write. |
+| External session ends without detaching | Instance shows `quiet`; claims stay (X7); owner or coordinator takes over. |
+| MCP connection revoked | Phase 1b: its attached instances are detached with reason `connection_revoked`; claims stay until takeover. |
+
+## 8. Test plan
+
+| Layer | Tests |
+| --- | --- |
+| Domain | `external_ref_validate` table test; `agent_instance_is_external` |
+| SQLite | create, get, owner isolation, X4 unique, revision conflict, link history, detach final, triggers X1 and X3 reject bad rows, migration crash-repair probe |
+| Agent service | attach happy path (instance, side row, conversation, member); refusals for start, restart, stop, reconfigure, pane; archived agent and foreign chain refused |
+| Liveness | external instance answers `external_runtime` with no probe |
+| taskv2 | `stop_instance_in_uow` emits no stop effect for an external instance |
+| Content | notify for an external instance stores and returns success, no bridge command |
+| MCP (1b) | scope gating, owner isolation, revision conflicts, connection binding |
+| Takeover (4, 5) | the four directions, race on `expected_holder_revision`, offline bridge stop, left-behind events, coordinator authority |
+
+## 9. Phases
+
+1. **External instances** (this change, part a): domain, migration, repository, attach, link edit,
+   detach, refusals and inert paths, tests. Part b: MCP tools for attach, link, detach and inbox,
+   scope `mcp:claims`, UI badge, chat header actions.
+2. Claims and push points.
+3. Push verification (forge `push` webhook, GitHub branch head via `httpc`, bridge
+   `taskv2_verify_remote_ref`) and PR tools.
+4. Task, worker and reviewer takeover and reassign.
+5. Coordinator takeover in both directions.

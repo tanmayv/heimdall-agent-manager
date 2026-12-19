@@ -67,6 +67,8 @@ message_delivery_state_wire :: proc(state: Message_Delivery_State) -> string { r
 // (the notice waits in the bridge inbox for its readiness), is pending.
 message_delivery_for :: proc(inst: domain.Agent_Instance, found, notified: bool, notify_err: domain.Domain_Error) -> Message_Delivery {
 	if !found do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_NOT_FOUND}
+	// An external agent pulls; its message is stored and waits, never accepted.
+	if domain.agent_instance_is_external(inst) do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_EXTERNAL_PULL}
 	if !agent.runtime_expected_active(inst.runtime_status) || inst.runtime_status == "stopping" do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_NOT_RUNNING}
 	if !notified do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_BRIDGE_OFFLINE if notify_err.code == .Bridge_Offline else contracts.MESSAGE_DELIVERY_REASON_DELIVERY_UNAVAILABLE}
 	if inst.runtime_status == "launching" || inst.runtime_status == "starting" do return {.Pending, contracts.MESSAGE_DELIVERY_REASON_AGENT_STARTING}
