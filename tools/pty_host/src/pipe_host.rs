@@ -649,7 +649,6 @@ fn wait_child(s: Arc<Shared>) {
                 }
                 #[cfg(windows)]
                 s.code.store(status.code().unwrap_or(-1), Ordering::SeqCst);
-                break;
             }
             Ok(None) => {
                 // Not terminated after all: release the lock and wait again,
@@ -658,13 +657,19 @@ fn wait_child(s: Arc<Shared>) {
                 if !terminated {
                     std::thread::sleep(STOPPED_POLL);
                 }
+                continue;
             }
-            Err(_) => break,
+            // Already reaped elsewhere, or unwaitable: no code to record. Drop
+            // still kills and reaps under this lock, so no zombie is left.
+            Err(_) => (),
         }
+        // Still holding the child lock (lock order child -> state): signal()
+        // must see alive=false before it can killpg a reaped, reusable pid.
+        let _state = s.state.lock().unwrap();
+        s.alive.store(false, Ordering::SeqCst);
+        s.changed.notify_all();
+        return;
     }
-    let _state = s.state.lock().unwrap();
-    s.alive.store(false, Ordering::SeqCst);
-    s.changed.notify_all();
 }
 
 #[cfg(unix)]
