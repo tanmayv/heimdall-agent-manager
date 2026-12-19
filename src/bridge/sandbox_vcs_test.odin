@@ -255,6 +255,9 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	// Work lease again (a different task would checkpoint+clean; same task here):
 	// heartbeat checkpoints happen at most once per interval.
 	_ = rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_pack()))
+	// A heartbeat with nothing new gives its slot back (R3): the next one with
+	// work still checkpoints at once.
+	_ = rpc("agent.lease.heartbeat", `{}`)
 	_, _ = vsh(vfx.work, "echo a > wip1.txt")
 	_ = rpc("agent.lease.heartbeat", `{}`)
 	first := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v")
@@ -309,4 +312,186 @@ test_sandbox_vcs_reseed_switch_unseeded_and_handoff :: proc(t: ^testing.T) {
 	hr := rpc("agent.lease.handoff", `{}`)
 	testing.expectf(t, !strings.contains(hr, `"ok":false`), "handoff: %s", hr)
 	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_a"), handed)
+}
+
+// R3: the latest checkpoint survives the box. A fresh box seeded for the same
+// instance and task (a relaunch) gets the box's own commits back on its task
+// branch and the uncommitted files in its working tree; another task, or a task
+// that moved on, does not.
+@(test)
+test_sandbox_vcs_relaunch_restores_latest_checkpoint :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "restore")
+	defer vfx_teardown(saved)
+	if !ok do return
+	reply := next_with(vfx_pack())
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "next: %s", reply)
+	// The agent commits once and leaves uncommitted work, then a checkpoint runs
+	// (the sweep's path).
+	_, _ = vsh(vfx.work, "echo one > c1.txt && git add c1.txt && git -c user.name=a -c user.email=a@a commit -q -m local && echo wip > wip.txt && echo changed > base.txt")
+	local := git_out(vfx.work, "git rev-parse HEAD")
+	st, has := sandbox_vcs_state_get("inst_v")
+	testing.expect(t, has, "seeded")
+	testing.expect(t, bridge_sandbox_checkpoint_now("inst_v", st, "test"), "checkpoint ingested")
+	idx, saved_idx := sandbox_checkpoint_index_load("inst_v")
+	testing.expect(t, saved_idx && idx.task_id == "task_v" && len(idx.sha) == 40, "checkpoint index saved")
+	// The seed record is on disk while the box is seeded.
+	persisted, on_disk := sandbox_vcs_load_persisted("inst_v")
+	testing.expect(t, on_disk && persisted.task_id == "task_v" && persisted.repo == vfx.host, "seed record persisted")
+
+	// The box dies: /work is gone. The relaunch seeds the same task again.
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	@(static) restored: string
+	restored = ""
+	saved_hook := sandbox_checkpoint_restored_hook
+	defer sandbox_checkpoint_restored_hook = saved_hook
+	sandbox_checkpoint_restored_hook = proc(instance_id, task_id, sha: string) { restored = strings.clone(sha, context.temp_allocator) }
+	reply = next_with(vfx_pack())
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "relaunch next: %s", reply)
+	testing.expect_value(t, restored, idx.sha)
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), local)
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref -q HEAD"), "refs/heads/heimdall/task_v")
+	wip, _ := os.read_entire_file(fmt.tprintf("%s/wip.txt", vfx.work), context.temp_allocator)
+	testing.expect_value(t, strings.trim_space(string(wip)), "wip")
+	changed, _ := os.read_entire_file(fmt.tprintf("%s/base.txt", vfx.work), context.temp_allocator)
+	testing.expect_value(t, strings.trim_space(string(changed)), "changed")
+	testing.expect(t, git_out(vfx.work, "git status --porcelain") != "", "the restored work is uncommitted")
+	testing.expect(t, slice_has_prefix(vfx_events[:], "checkpoint|ok|"), "a restored event")
+
+	// A fresh box for ANOTHER task gets nothing.
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	restored = ""
+	_ = next_with(vfx_pack(task = "task_other"))
+	testing.expect_value(t, restored, "")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/wip.txt", vfx.work)), "no WIP of another task")
+}
+
+@(private = "file")
+slice_has_prefix :: proc(xs: []string, prefix: string) -> bool {
+	for x in xs do if strings.has_prefix(x, prefix) do return true
+	return false
+}
+
+// R3 sweep, through the fake box and real git: the first sighting only starts
+// the clock; after 10 min a changed /work is checkpointed; an unchanged one is
+// not; a clean tree with a NEW local commit is (its commit leaves the box).
+@(test)
+test_sandbox_checkpoint_sweep_only_on_change :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "sweep")
+	defer vfx_teardown(saved)
+	if !ok do return
+	_ = next_with(vfx_pack())
+	ref :: proc() -> string { return git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v") }
+	t0 := i64(5_000_000_000)
+	bridge_sandbox_checkpoint_sweep(t0)
+	_, _ = vsh(vfx.work, "echo a > wip.txt")
+	bridge_sandbox_checkpoint_sweep(t0 + 60_000) // inside the 10 min
+	testing.expect_value(t, ref(), "")
+	bridge_sandbox_checkpoint_sweep(t0 + SANDBOX_CHECKPOINT_TIMER_MS)
+	first := ref()
+	testing.expect(t, len(first) == 40, "changed /work is checkpointed")
+	// Nothing changed since: no new checkpoint.
+	bridge_sandbox_checkpoint_sweep(t0 + 2 * SANDBOX_CHECKPOINT_TIMER_MS)
+	testing.expect_value(t, ref(), first)
+	// A clean tree with a new local commit: checkpointed, parent = that commit.
+	_, _ = vsh(vfx.work, "git add -A && git -c user.name=a -c user.email=a@a commit -q -m local && git status --porcelain")
+	local := git_out(vfx.work, "git rev-parse HEAD")
+	bridge_sandbox_checkpoint_sweep(t0 + 3 * SANDBOX_CHECKPOINT_TIMER_MS)
+	second := ref()
+	testing.expect(t, second != first && len(second) == 40, "a clean tree with a new commit is checkpointed")
+	testing.expect_value(t, git_out(vfx.host, fmt.tprintf("git rev-parse %s^", second)), local)
+	bridge_sandbox_checkpoint_sweep(t0 + 4 * SANDBOX_CHECKPOINT_TIMER_MS)
+	testing.expect_value(t, ref(), second) // and not again
+}
+
+// R3 wall clock: the wrapper's agent.sandbox.pre_stop checkpoints before the
+// stop (the ref exists when it returns); another launch's key is refused.
+@(test)
+test_sandbox_pre_stop_checkpoints_before_the_stop :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "prestop")
+	defer vfx_teardown(saved)
+	if !ok do return
+	_ = next_with(vfx_pack())
+	_, _ = vsh(vfx.work, "echo late > late.txt")
+	_, allowed_other := bridge_sandbox_pre_stop("inst_v", "not-this-launch")
+	testing.expect(t, !allowed_other, "another launch key is refused")
+	cp, allowed := bridge_sandbox_pre_stop("inst_v", "h")
+	testing.expect(t, allowed && cp, "checkpointed at the wall clock")
+	c := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v")
+	testing.expect(t, len(c) == 40, "the ref exists when pre_stop returns")
+	testing.expect(t, strings.contains(git_out(vfx.host, fmt.tprintf("git show --name-only --format= %s", c)), "late.txt"), "the last edits are in it")
+}
+
+// R3 reap: a leftover box with a persisted seed record is checkpointed through
+// the real path BEFORE the reaper runs; a record without a listed box is dropped.
+@(test)
+test_sandbox_reap_checkpoints_before_the_reaper :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "reap")
+	defer vfx_teardown(saved)
+	if !ok do return
+	_ = next_with(vfx_pack())
+	_, _ = vsh(vfx.work, "echo unsaved > unsaved.txt")
+	sandbox_vcs_persist("inst_gone", Sandbox_Vcs_State{task_id = "task_gone", repo = vfx.host, start = vfx.base})
+	saved_lister := sandbox_orphan_lister
+	defer sandbox_orphan_lister = saved_lister
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) {
+		out := make([]string, 1, context.temp_allocator)
+		out[0] = "inst_v"
+		return out, true
+	}
+	saved_reaper := sandbox_container_reaper
+	defer sandbox_container_reaper = saved_reaper
+	@(static) ref_at_reap: string
+	ref_at_reap = ""
+	sandbox_container_reaper = proc(id: string) {
+		ref_at_reap = strings.clone(git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v"), context.temp_allocator)
+	}
+	bridge_sandbox_reap_orphans("brg_test")
+	testing.expect(t, len(ref_at_reap) == 40, "the checkpoint exists before the reaper runs")
+	_, gone_left := sandbox_vcs_load_persisted("inst_gone")
+	testing.expect(t, !gone_left, "a record without a box is dropped")
+	_, v_left := sandbox_vcs_load_persisted("inst_v")
+	testing.expect(t, !v_left, "the reaped box's record is dropped")
+}
+
+// R3 restore of a clean committed box: commit, clean tree, checkpoint, box
+// dies; the relaunched box's HEAD is the local commit (not an older one).
+@(test)
+test_sandbox_vcs_relaunch_restores_clean_committed_work :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "restore_clean")
+	defer vfx_teardown(saved)
+	if !ok do return
+	_ = next_with(vfx_pack())
+	_, _ = vsh(vfx.work, "echo one > one.txt")
+	st, _ := sandbox_vcs_state_get("inst_v")
+	testing.expect(t, bridge_sandbox_checkpoint_now("inst_v", st, "test"), "WIP checkpoint")
+	_, _ = vsh(vfx.work, "git add -A && git -c user.name=a -c user.email=a@a commit -q -m first && echo two > two.txt && git add -A && git -c user.name=a -c user.email=a@a commit -q -m second")
+	local := git_out(vfx.work, "git rev-parse HEAD")
+	testing.expect(t, bridge_sandbox_checkpoint_now("inst_v", st, "test"), "clean tree with commits is checkpointed")
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	_ = next_with(vfx_pack())
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), local)
+	testing.expect_value(t, git_out(vfx.work, "git status --porcelain"), "")
 }

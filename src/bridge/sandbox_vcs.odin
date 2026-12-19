@@ -117,6 +117,17 @@ sandbox_vcs_state_set :: proc(instance_id: string, st: Sandbox_Vcs_State) {
 		break
 	}
 	sandbox_vcs_states[strings.clone(instance_id, heap)] = n
+	// Survives a bridge restart: the start-up reap checkpoints from it (R3).
+	sandbox_vcs_persist(instance_id, n)
+}
+
+// sandbox_vcs_instances: the instances with a seed record (temp copies).
+sandbox_vcs_instances :: proc() -> []string {
+	sync.mutex_lock(&sandbox_vcs_mutex)
+	defer sync.mutex_unlock(&sandbox_vcs_mutex)
+	out := make([dynamic]string, context.temp_allocator)
+	for k, _ in sandbox_vcs_states do append(&out, strings.clone(k, context.temp_allocator))
+	return out[:]
 }
 
 @(private = "file")
@@ -130,20 +141,34 @@ sandbox_vcs_next_seq :: proc(instance_id: string) -> int {
 }
 
 // sandbox_vcs_checkpoint_due claims a heartbeat checkpoint slot (rate bound).
+// previous: the slot's earlier value, to give it back when nothing changed.
 @(private = "file")
-sandbox_vcs_checkpoint_due :: proc(instance_id: string, now_ms: i64) -> bool {
+sandbox_vcs_checkpoint_due :: proc(instance_id: string, now_ms: i64) -> (due: bool, previous: i64) {
 	sync.mutex_lock(&sandbox_vcs_mutex)
 	defer sync.mutex_unlock(&sandbox_vcs_mutex)
 	st, ok := &sandbox_vcs_states[instance_id]
-	if !ok || st.review do return false
-	if st.last_checkpoint_ms != 0 && now_ms - st.last_checkpoint_ms < SANDBOX_CHECKPOINT_MIN_INTERVAL_MS do return false
+	if !ok || st.review do return false, 0
+	if st.last_checkpoint_ms != 0 && now_ms - st.last_checkpoint_ms < SANDBOX_CHECKPOINT_MIN_INTERVAL_MS do return false, 0
+	previous = st.last_checkpoint_ms
 	st.last_checkpoint_ms = now_ms
-	return true
+	return true, previous
+}
+
+// sandbox_vcs_checkpoint_release gives a heartbeat slot back: the box had
+// nothing new, so the next heartbeat may checkpoint at once (R3: an agent's
+// first heartbeat right after its lease must not block the next 5 minutes).
+@(private = "file")
+sandbox_vcs_checkpoint_release :: proc(instance_id: string, previous: i64) {
+	sync.mutex_lock(&sandbox_vcs_mutex)
+	defer sync.mutex_unlock(&sandbox_vcs_mutex)
+	if st, ok := &sandbox_vcs_states[instance_id]; ok do st.last_checkpoint_ms = previous
 }
 
 // bridge_sandbox_vcs_forget drops an instance's record (stop).
 bridge_sandbox_vcs_forget :: proc(instance_id: string) {
 	heap := runtime.heap_allocator()
+	sandbox_vcs_unpersist(instance_id)
+	sandbox_checkpoint_clock_forget(instance_id)
 	sync.mutex_lock(&sandbox_vcs_mutex)
 	defer sync.mutex_unlock(&sandbox_vcs_mutex)
 	for k, v in sandbox_vcs_states {
@@ -171,7 +196,6 @@ bridge_sandbox_host_objects_dir :: proc(path: string) -> string {
 // bridge state dir (other tests change bridge_config concurrently).
 sandbox_vcs_root_override: string
 
-@(private = "file")
 sandbox_vcs_root :: proc(name: string) -> string {
 	if sandbox_vcs_root_override != "" {
 		p, _ := filepath.join({sandbox_vcs_root_override, name}, context.temp_allocator)
@@ -322,8 +346,15 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 		tip = string(submitted)
 	}
 	if tip == "" do return "", "no base commit for the task in the host repo"
+	// Serialized with every other checkpoint or export of this box.
+	ops := sandbox_box_ops_lock(instance_id)
+	defer sync.mutex_unlock(ops)
 	previous, had_previous := sandbox_vcs_state_get(instance_id)
+	// A box that already has the task branch keeps its own work; a fresh one
+	// (a relaunch) gets the latest checkpoint back after seeding (R3).
+	_, had_branch := sandbox_box_git(instance_id, {"rev-parse", "-q", "--verify", strings.concatenate({"refs/heads/heimdall/", string(task_id)}, context.temp_allocator)})
 	if ok, why := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous, review); !ok do return "", why
+	if !review && !had_branch do _ = bridge_sandbox_restore_checkpoint(instance_id, string(task_id), string(repo), tip)
 	host_workdir, _ := place["workdir"].(json.String)
 	sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{
 		task_id = string(task_id), repo = string(repo), start = tip, base = base if base != "" else tip,
@@ -344,9 +375,16 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 // with another checkpoint); the agent's index, HEAD and branch are untouched.
 // false when there is nothing to checkpoint.
 bridge_sandbox_box_checkpoint :: proc(instance_id: string) -> bool {
+	// Unchanged = nothing a relaunch would lose: the tree equals HEAD's AND
+	// HEAD is what the last checkpoint already holds (or the seed point,
+	// refs/heimdall/task-tip, with no checkpoint yet). A clean tree with new
+	// local commits IS checkpointed (tree = HEAD's, parent = HEAD), so the
+	// commits leave the box and a restore never goes back to an older one.
 	line := "set -e; cd /work; GIT_INDEX_FILE=$(mktemp /tmp/heimdall-checkpoint.XXXXXX); export GIT_INDEX_FILE; trap 'rm -f \"$GIT_INDEX_FILE\"' EXIT; " +
-		"git read-tree HEAD; git add -A; t=$(git write-tree); " +
-		"if [ \"$t\" = \"$(git rev-parse 'HEAD^{tree}')\" ]; then exit 3; fi; " +
+		"git read-tree HEAD; git add -A; t=$(git write-tree); h=$(git rev-parse HEAD); " +
+		"last=$(git rev-parse -q --verify \"refs/checkpoints/$HEIMDALL_AGENT_INSTANCE_ID^{commit}\" 2>/dev/null || true); " +
+		"if [ -n \"$last\" ]; then if [ \"$(git rev-parse \"$last^\")\" = \"$h\" ] && [ \"$(git rev-parse \"$last^{tree}\")\" = \"$t\" ]; then exit 3; fi; " +
+		"elif [ \"$t\" = \"$(git rev-parse 'HEAD^{tree}')\" ] && [ \"$h\" = \"$(git rev-parse -q --verify refs/heimdall/task-tip 2>/dev/null || true)\" ]; then exit 3; fi; " +
 		"c=$(git commit-tree -p HEAD -m 'heimdall checkpoint' \"$t\"); git update-ref \"refs/checkpoints/$HEIMDALL_AGENT_INSTANCE_ID\" \"$c\""
 	_, ok := sandbox_box_sh(instance_id, line)
 	return ok
@@ -401,6 +439,8 @@ bridge_sandbox_export_and_ingest :: proc(instance_id: string, st: Sandbox_Vcs_St
 		bridge_sandbox_event_emit("checkpoint", instance_id, chain_id, project_id, "refused", fmt.tprintf("bundle %s refused: %s", name, ireason))
 		return "", ireason
 	}
+	// The latest checkpoint of this task: what a relaunched box restores (R3).
+	for r in ingested do if strings.has_prefix(r.name, "refs/checkpoints/") do sandbox_checkpoint_index_save(instance_id, st.task_id, st.repo, r.sha)
 	if !include_task do return "", ""
 	for r in ingested do if r.name == task_ref do return r.sha, ""
 	// git drops a ref with nothing beyond the prerequisite (a checkpoint kept the
@@ -461,12 +501,20 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 	if st.review || st.repo == "" do return strings.clone(params), "", {}
 	switch method {
 	case "agent.lease.heartbeat":
-		if sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()) && bridge_sandbox_box_checkpoint(instance_id) {
-			chain, project := bridge_sandbox_launch_scope(instance_id)
-			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
+		if due, previous := sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()); due {
+			ops := sandbox_box_ops_lock(instance_id)
+			defer sync.mutex_unlock(ops)
+			if bridge_sandbox_box_checkpoint(instance_id) {
+				chain, project := bridge_sandbox_launch_scope(instance_id)
+				_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
+			} else {
+				sandbox_vcs_checkpoint_release(instance_id, previous)
+			}
 		}
 		return strings.clone(params), "", {}
 	case "agent.lease.submit", "agent.lease.handoff":
+		ops := sandbox_box_ops_lock(instance_id)
+		defer sync.mutex_unlock(ops)
 		chain, project := bridge_sandbox_launch_scope(instance_id)
 		_ = bridge_sandbox_box_checkpoint(instance_id)
 		head, reason := bridge_sandbox_export_and_ingest(instance_id, st, true, chain, project)

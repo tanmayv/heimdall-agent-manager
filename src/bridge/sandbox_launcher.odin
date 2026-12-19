@@ -281,10 +281,20 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	delete(s.masked_paths, heap)
 }
 
+// sandbox_wall_clock_override_s: [bridge].sandbox_wall_clock_s from the
+// bridge's own config (tests and short demos). It can only shorten the default
+// (60 s .. SANDBOX_DEFAULT_WALL_CLOCK_S); anything else means the default.
+sandbox_wall_clock_override_s :: proc() -> int {
+	n := bridge_config.sandbox_wall_clock_s
+	if n < 60 || n > SANDBOX_DEFAULT_WALL_CLOCK_S do return 0
+	return n
+}
+
 // bridge_sandbox_register_launch records (or replaces) the instance's launch.
 bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec, boundary: ^Sandbox_Boundary = nil) {
 	heap := runtime.heap_allocator()
 	c := sandbox_launch_spec_clone(spec, heap)
+	if c.wall_clock_s <= 0 do c.wall_clock_s = sandbox_wall_clock_override_s()
 	sync.mutex_lock(&sandbox_launches_mutex)
 	defer sync.mutex_unlock(&sandbox_launches_mutex)
 	if sandbox_launches == nil do sandbox_launches = make(map[string]Sandbox_Launch_Entry, heap)
@@ -466,12 +476,19 @@ bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Age
 bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: local_socket.Socket) -> Sandbox_Attach_Outcome {
 	method := bridge_local_extract_json_string(line, "method", "")
 	defer bridge_local_free_extracted(method)
-	if method != contracts.SANDBOX_ATTACH_METHOD do return .Not_Attach
+	if method != contracts.SANDBOX_ATTACH_METHOD && method != contracts.SANDBOX_PRE_STOP_METHOD do return .Not_Attach
 	id := bridge_local_extract_json_string(line, "id", "")
 	defer bridge_local_free_extracted(id)
 	if caller == nil || caller.transport != .Unix do return .Refused
 	rec, _, ok := caller_identity_authenticate(caller, "")
 	if !ok do return .Refused
+	if method == contracts.SANDBOX_PRE_STOP_METHOD {
+		checkpointed, allowed := bridge_sandbox_pre_stop(rec.agent_instance_id, rec.token_hash)
+		if !allowed do return .Refused
+		reply := strings.concatenate({bridge_local_response_data(id, `{"checkpointed":true}` if checkpointed else `{"checkpointed":false}`), "\n"}, context.temp_allocator)
+		_ = sandboxchan.send_all(client, transmute([]byte)reply)
+		return .Granted // answered; the caller closes the connection
+	}
 	transport := bridge_local_extract_json_string(line, "transport", "")
 	defer bridge_local_free_extracted(transport)
 	if transport == contracts.SANDBOX_ATTACH_TRANSPORT_STREAM do return bridge_sandbox_grant_stream(id, rec, client)
@@ -485,6 +502,24 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 	reply := strings.concatenate({bridge_local_response_data(id, `{"attached":true}`), "\n"}, context.temp_allocator)
 	if !sandboxchan.send_all(client, transmute([]byte)reply) do bridge_sandbox_channel_close(rec.agent_instance_id)
 	return .Attached
+}
+
+// bridge_sandbox_pre_stop: the wrapper of this launch (process tree and launch
+// key, as for attach) reached its wall clock: checkpoint the box's work now,
+// before the stop (REQ-SBX-RES-3). allowed=false: not this instance's current
+// launch.
+bridge_sandbox_pre_stop :: proc(instance_id, token_hash: string) -> (checkpointed: bool, allowed: bool) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	entry, found := sandbox_launches[instance_id]
+	matches := found && entry.spec.token_hash == token_hash
+	sync.mutex_unlock(&sandbox_launches_mutex)
+	if !matches {
+		fmt.println("bridge sandbox: refused agent.sandbox.pre_stop for instance", instance_id)
+		return false, false
+	}
+	st, seeded := sandbox_vcs_state_get(instance_id)
+	if !seeded do return false, true
+	return bridge_sandbox_checkpoint_now(instance_id, st, "before the wall clock"), true
 }
 
 // sandbox_stream_grant_enabled: only the macOS bridge hands out the
@@ -591,6 +626,8 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 	sandboxed := bridge_sandbox_launch_active(instance_id) || (marker != "" && os.exists(marker))
 	// Graceful stop: checkpoint the box's work first (§5.7); the box still runs.
 	if st, has := sandbox_vcs_state_get(instance_id); has && sandboxed {
+		ops := sandbox_box_ops_lock(instance_id)
+		defer sync.mutex_unlock(ops)
 		if bridge_sandbox_box_checkpoint(instance_id) {
 			chain, project := bridge_sandbox_launch_scope(instance_id)
 			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
@@ -608,20 +645,28 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id, since_ms = since_ms)
 }
 
-// sandbox_orphan_lister lists this bridge's boxes (fake in tests).
-sandbox_orphan_lister: proc(bridge_id: string) -> []string = sandbox_orphan_list_default
+// sandbox_orphan_lister lists this bridge's boxes (fake in tests). ok=false:
+// the listing failed (podman error or timeout, the Podman VM still starting),
+// which is NOT the same as "no boxes".
+sandbox_orphan_lister: proc(bridge_id: string) -> (ids: []string, ok: bool) = sandbox_orphan_list_default
+
+// A failed listing is retried this many times, this far apart.
+SANDBOX_ORPHAN_LIST_TRIES    :: 3
+SANDBOX_ORPHAN_LIST_RETRY_MS :: 2_000
+// Seam (tests): the wait between listing attempts.
+sandbox_orphan_list_wait: proc(ms: int) = proc(ms: int) { time.sleep(time.Duration(ms) * time.Millisecond) }
 
 @(private = "file")
-sandbox_orphan_list_default :: proc(bridge_id: string) -> []string {
-	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return nil
+sandbox_orphan_list_default :: proc(bridge_id: string) -> ([]string, bool) {
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return nil, true
 	podman := "podman"
 	when ODIN_OS == .Darwin do podman = bridge_sandbox_vm_podman_path() // remote client: boxes in the VM
 	// `podman ps` exposes .Labels as a list, so list names (heimdall-<instance>,
 	// set by the launcher) of the boxes labelled with this bridge.
 	out, ok := vcs_run({podman, "ps", "--all", "--filter", strings.concatenate({"label=", SANDBOX_LABEL_BRIDGE, "=", bridge_id}, context.temp_allocator), "--format", "{{.Names}}"})
 	defer delete(out)
-	if !ok do return nil
-	return bridge_sandbox_instances_from_names(out)
+	if !ok do return nil, false
+	return bridge_sandbox_instances_from_names(out), true
 }
 
 // bridge_sandbox_instances_from_names maps `podman ps --format {{.Names}}` lines
@@ -637,11 +682,38 @@ bridge_sandbox_instances_from_names :: proc(out: string) -> []string {
 }
 
 // bridge_sandbox_reap_orphans finishes every box this bridge left behind (and
-// clears stale markers). Called once at bridge start, off the start path.
+// clears stale markers). Called once at bridge start (see _async for when it
+// blocks the start path).
 bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 	if bridge_id == "" do return
-	for id in sandbox_orphan_lister(bridge_id) {
+	listed: []string
+	listed_ok := false
+	for try in 0..<SANDBOX_ORPHAN_LIST_TRIES {
+		if try > 0 && sandbox_orphan_list_wait != nil do sandbox_orphan_list_wait(SANDBOX_ORPHAN_LIST_RETRY_MS)
+		listed, listed_ok = sandbox_orphan_lister(bridge_id)
+		if listed_ok do break
+	}
+	if !listed_ok {
+		// Unknown is not "none": a box may still run with unsaved work. Keep
+		// every seed record (the next start checkpoints and reaps it) and reap
+		// nothing now.
+		fmt.println("bridge sandbox: could not list leftover boxes; seed records kept for the next start")
+		return
+	}
+	// Seed records whose box is already gone (a Mac reboot, a recreated VM)
+	// have nothing left to save: drop them, so later starts stay async.
+	for id in sandbox_vcs_persisted_ids() {
+		alive := false
+		for l in listed do if l == id { alive = true; break }
+		if !alive do sandbox_vcs_unpersist(id)
+	}
+	sandbox_checkpoint_index_prune()
+	for id in listed {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
+		// A box still running keeps uncommitted work: checkpoint it first from
+		// the seed record the previous bridge run persisted (R3).
+		if st, has := sandbox_vcs_load_persisted(id); has && !st.review && sandbox_orphan_checkpointer != nil do sandbox_orphan_checkpointer(id, st)
+		sandbox_vcs_unpersist(id)
 		since_ms := bridge_sandbox_launch_since_ms(id)
 		if sandbox_container_reaper != nil do sandbox_container_reaper(id)
 		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
@@ -684,8 +756,23 @@ bridge_sandbox_mark_reaped_instance :: proc(instance_id: string) {
 	}
 }
 
+// sandbox_orphan_checkpointer checkpoints a leftover box before its reap (seam).
+sandbox_orphan_checkpointer: proc(instance_id: string, st: Sandbox_Vcs_State) = proc(instance_id: string, st: Sandbox_Vcs_State) {
+	_ = bridge_sandbox_checkpoint_now(instance_id, st, "before the bridge-restart reap")
+}
+
 bridge_sandbox_reap_orphans_async :: proc() {
 	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return
+	// Boxes with work to save (a persisted seed record) are checkpointed and
+	// reaped BEFORE the bridge reaches the hub (R3): the hub's reconnect check
+	// then finds them gone and its recovery relaunches them (R2). Checkpointing
+	// after that check would leave the hub believing they still run. With
+	// nothing to save, the reap stays off the start path.
+	if sandbox_vcs_persisted_any() {
+		bridge_sandbox_reap_orphans(bridge_config.daemon_id)
+		free_all(context.temp_allocator)
+		return
+	}
 	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
 	thread.run_with_poly_data(id, proc(id: string) {
 		bridge_sandbox_reap_orphans(id)

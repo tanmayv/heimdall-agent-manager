@@ -60,6 +60,7 @@ Bridge_Config :: struct {
 	// runtime via HEIMDALL_BRIDGE_PTY_HOST for A/B testing.
 	pty_host_runtime: bool,
 	sandbox_model_oauth: bool, // [bridge].sandbox_model_oauth (sandbox_boundary.odin)
+	sandbox_wall_clock_s: int, // [bridge].sandbox_wall_clock_s (sandbox_launcher.odin)
 	// [bridge].model_pricing_refresh_enabled (default off): model_pricing.odin
 	// refreshes LiteLLM prices at most every 24 h.
 	model_pricing_refresh_enabled: bool,
@@ -303,6 +304,8 @@ main :: proc() {
 	// Boxes from a previous bridge run lost their channel with it: finish and
 	// remove them (sandbox_launcher.odin), off the start path.
 	bridge_sandbox_reap_orphans_async()
+	// Timer and pre-wall-clock checkpoints of work boxes (sandbox_checkpoint.odin).
+	when ODIN_OS != .Windows do bridge_sandbox_checkpoint_sweep_start()
 	// Wake state must exist before the hub worker can run a launch, which
 	// records itself via bridge_task_wake_note_launched.
 	bridge_agent_wake_init()
@@ -650,6 +653,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		}
 		cfg.pty_host_runtime = loaded.config.bridge.pty_host_runtime
 		cfg.sandbox_model_oauth = loaded.config.bridge.sandbox_model_oauth
+		cfg.sandbox_wall_clock_s = loaded.config.bridge.sandbox_wall_clock_s
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
 		cfg.browser_binary = loaded.config.bridge.browser_binary
 		cfg.browser_headed = loaded.config.bridge.browser_headless_configured && !loaded.config.bridge.browser_headless

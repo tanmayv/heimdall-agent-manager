@@ -292,17 +292,35 @@ test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
 	saved_lister := sandbox_orphan_lister
 	defer sandbox_orphan_lister = saved_lister
 	@(static) asked: string
-	sandbox_orphan_lister = proc(bridge_id: string) -> []string {
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) {
 		asked = bridge_id
 		@(static) ids := [2]string{"inst_a", "inst_b"}
-		return ids[:]
+		return ids[:], true
 	}
+	// Leftover boxes are checkpointed from their persisted seed record first (R3).
+	saved_cp := sandbox_orphan_checkpointer
+	defer sandbox_orphan_checkpointer = saved_cp
+	saved_root := sandbox_vcs_root_override
+	defer sandbox_vcs_root_override = saved_root
+	sandbox_vcs_root_override = fmt.tprintf("/tmp/sbx-reap-ckpt-%d", os.get_pid())
+	defer os.remove_all(sandbox_vcs_root_override)
+	sandbox_vcs_persist("inst_a", Sandbox_Vcs_State{task_id = "task_a", repo = "/repo", start = "s"})
+	sandbox_vcs_persist("inst_b", Sandbox_Vcs_State{task_id = "task_b", review = true})
+	@(static) checkpointed: [dynamic]string
+	clear(&checkpointed)
+	sandbox_orphan_checkpointer = proc(id: string, st: Sandbox_Vcs_State) { append(&checkpointed, strings.concatenate({id, ":", st.task_id})) }
 	saved_ender := sandbox_orphan_session_ender
 	defer sandbox_orphan_session_ender = saved_ender
 	@(static) ended: [dynamic]string
 	clear(&ended)
 	sandbox_orphan_session_ender = proc(id: string) { append(&ended, id) }
 	bridge_sandbox_reap_orphans("brg_me")
+	testing.expect_value(t, strings.join(checkpointed[:], ",", context.temp_allocator), "inst_a:task_a") // a review box never exports
+	_, left := sandbox_vcs_load_persisted("inst_a")
+	testing.expect(t, !left, "the seed record is dropped with the box")
+	for c in checkpointed do delete(c)
+	delete(checkpointed)
+	checkpointed = nil
 	testing.expect_value(t, asked, "brg_me")
 	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_a,inst_b")
 	// Each reaped box's agent session is ended so the hub sees the exit (R2).
@@ -314,6 +332,88 @@ test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(reaped), 0)
 	ids := bridge_sandbox_instances_from_names("heimdall-inst_a\nsomeone-else\n\nheimdall-\nheimdall-inst_b\n")
 	testing.expect_value(t, strings.join(ids, ",", context.temp_allocator), "inst_a,inst_b")
+}
+
+// Box operations lock per instance: the same instance waits, another instance
+// on a different stripe does not.
+@(test)
+test_sandbox_box_ops_lock_is_per_instance :: proc(t: ^testing.T) {
+	a := sandbox_box_ops_lock("inst_lock_a")
+	again := sandbox_box_ops_lock_peek("inst_lock_a")
+	testing.expect(t, again == a && !sync.mutex_try_lock(again), "the same instance waits")
+	other := ""
+	for i in 0..<256 {
+		id := fmt.tprintf("inst_lock_%d", i)
+		if sandbox_box_ops_lock_peek(id) != a { other = id; break }
+	}
+	testing.expect(t, other != "", "another stripe exists")
+	b := sandbox_box_ops_lock_peek(other)
+	testing.expect(t, sync.mutex_try_lock(b), "another instance does not wait")
+	sync.mutex_unlock(b)
+	sync.mutex_unlock(a)
+}
+
+// A failed box listing (podman error, the VM still starting) is not "no boxes":
+// it is retried, and when it keeps failing every seed record survives and
+// nothing is reaped, so a still-running box keeps its unsaved work for the
+// next start. A listing that recovers on a retry proceeds normally.
+@(test)
+test_sandbox_reap_orphans_listing_failure_keeps_records :: proc(t: ^testing.T) {
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved := with_fake_reaper()
+	defer restore_reaper(saved)
+	saved_lister := sandbox_orphan_lister
+	defer sandbox_orphan_lister = saved_lister
+	saved_wait := sandbox_orphan_list_wait
+	defer sandbox_orphan_list_wait = saved_wait
+	@(static) waits: int
+	waits = 0
+	sandbox_orphan_list_wait = proc(ms: int) { waits += 1 }
+	saved_cp := sandbox_orphan_checkpointer
+	defer sandbox_orphan_checkpointer = saved_cp
+	@(static) checkpoints: int
+	checkpoints = 0
+	sandbox_orphan_checkpointer = proc(id: string, st: Sandbox_Vcs_State) { checkpoints += 1 }
+	saved_ender := sandbox_orphan_session_ender
+	defer sandbox_orphan_session_ender = saved_ender
+	sandbox_orphan_session_ender = proc(id: string) {}
+	saved_root := sandbox_vcs_root_override
+	defer sandbox_vcs_root_override = saved_root
+	sandbox_vcs_root_override = fmt.tprintf("/tmp/sbx-reap-listfail-%d", os.get_pid())
+	defer os.remove_all(sandbox_vcs_root_override)
+	sandbox_vcs_persist("inst_live", Sandbox_Vcs_State{task_id = "task_l", repo = "/repo", start = "s"})
+	sandbox_vcs_persist("inst_gone", Sandbox_Vcs_State{task_id = "task_g", repo = "/repo", start = "s"})
+
+	@(static) calls: int
+	calls = 0
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) { calls += 1; return nil, false }
+	bridge_sandbox_reap_orphans("brg_me")
+	testing.expect_value(t, calls, SANDBOX_ORPHAN_LIST_TRIES)
+	testing.expect_value(t, waits, SANDBOX_ORPHAN_LIST_TRIES - 1)
+	_, live_kept := sandbox_vcs_load_persisted("inst_live")
+	_, gone_kept := sandbox_vcs_load_persisted("inst_gone")
+	testing.expect(t, live_kept && gone_kept, "a failed listing keeps every seed record")
+	testing.expect_value(t, len(reaped), 0)
+	testing.expect_value(t, checkpoints, 0)
+
+	// The listing recovers on its second try: the live box is checkpointed and
+	// reaped, and the record of the box that is gone is dropped.
+	calls = 0
+	sandbox_orphan_lister = proc(bridge_id: string) -> ([]string, bool) {
+		calls += 1
+		if calls == 1 do return nil, false
+		@(static) ids := [1]string{"inst_live"}
+		return ids[:], true
+	}
+	bridge_sandbox_reap_orphans("brg_me")
+	testing.expect_value(t, calls, 2)
+	testing.expect_value(t, checkpoints, 1)
+	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_live")
+	_, live_left := sandbox_vcs_load_persisted("inst_live")
+	_, gone_left := sandbox_vcs_load_persisted("inst_gone")
+	testing.expect(t, !live_left && !gone_left, "records dropped once the listing is known")
+	clear(&reaped)
 }
 
 // Detection with a fake runtime: rootless + pinned image + matching label only.
