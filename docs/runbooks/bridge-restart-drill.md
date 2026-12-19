@@ -56,6 +56,10 @@ scripts/local-bridge.sh start --name drill --hub drill --auto-enroll --build non
   --port 49627 --local-endpoint-port 49628 --browser-binary "<chrome>"
 ```
 
+On macOS every piped child has a parent-death watchdog: a fork of the daemon that `ps` lists with the
+daemon's command line, as a child of the piped child (Chrome). Pick the daemon by its parent (the bridge),
+not by `grep 'ham-pty-host daemon'` alone.
+
 After enrolling, check for a daemon the enrollment left running (`ps -axo pid,pgid,command | grep 'ham-pty-host daemon'`,
 compare with the before list; F1) and kill only one whose environment is the drill's
 (`ps -E -p <pid>`).
@@ -110,7 +114,7 @@ of the drill.
 kills the bridge's process group). A daemon started by an **earlier** bridge process sits in that earlier
 bridge's group and survives: stop it with `"$DRILL_BIN/ham-pty-host" --socket <drill sock> stop` (then TERM if
 it is still there), and kill the drill's other leftovers, each checked first: Chrome on the drill profile
-(a piped child outlives its daemon, even its `Stop`), the viewer client. Confirm that
+(before the F4 fix a piped child outlived its daemon, even its `Stop`), the viewer client. Confirm that
 `ps` shows no process with the state root in its command line, that the installed stacks' process list
 matches the one recorded before, and keep `evidence/`.
 

@@ -54,6 +54,112 @@ fn spawn_pipe_child(mut cmd: Command) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+/// macOS stand-in for `PR_SET_PDEATHSIG(SIGTERM)`. Runs in the forked child before
+/// exec (process group already set): forks a watchdog that stays in the child's
+/// process group, holds no inherited descriptor, and waits on kqueue for the
+/// daemon and the child. Daemon first: SIGTERM to the child's process group, as
+/// the daemon's own `Close` sends. Child first: it just exits. Its membership
+/// keeps the group id from being reused while it can still signal it. The child
+/// execs only once the watch is armed; a daemon already gone fails the spawn
+/// (ESRCH), like the Linux path. Async-signal-safe calls only.
+#[cfg(target_os = "macos")]
+unsafe fn parent_death_watchdog(daemon: libc::pid_t) -> std::io::Result<()> {
+    let child = libc::getpid();
+    let mut ready = [0 as libc::c_int; 2];
+    if libc::pipe(ready.as_mut_ptr()) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let watchdog = libc::fork();
+    if watchdog < 0 {
+        let err = std::io::Error::last_os_error();
+        libc::close(ready[0]);
+        libc::close(ready[1]);
+        return Err(err);
+    }
+    if watchdog == 0 {
+        watchdog_run(daemon, child, ready[1]);
+    }
+    libc::close(ready[1]);
+    // The watchdog reports 0 once armed, else the errno that stopped it.
+    let mut status: libc::c_int = libc::EIO;
+    let mut got = 0usize;
+    let want = std::mem::size_of::<libc::c_int>();
+    while got < want {
+        let n = libc::read(ready[0], (&mut status as *mut libc::c_int as *mut u8).add(got) as *mut libc::c_void, want - got);
+        if n > 0 {
+            got += n as usize;
+        } else if n < 0 && *libc::__error() == libc::EINTR {
+            continue;
+        } else {
+            status = libc::EIO;
+            break;
+        }
+    }
+    libc::close(ready[0]);
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn watchdog_run(daemon: libc::pid_t, child: libc::pid_t, report: libc::c_int) -> ! {
+    // No inherited descriptor: the child's stdio pipes must close when it exits,
+    // and the daemon's sockets and listeners are none of the watchdog's business.
+    for fd in 0..libc::getdtablesize() {
+        if fd != report {
+            libc::close(fd);
+        }
+    }
+    let send = |status: libc::c_int| {
+        let _ = libc::write(report, &status as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>());
+        libc::close(report);
+    };
+    let kq = libc::kqueue();
+    if kq < 0 {
+        send(*libc::__error());
+        libc::_exit(0);
+    }
+    let watch = |pid: libc::pid_t| libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_RECEIPT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let changes = [watch(daemon), watch(child)];
+    let mut receipts: [libc::kevent; 2] = std::mem::zeroed();
+    if libc::kevent(kq, changes.as_ptr(), 2, receipts.as_mut_ptr(), 2, std::ptr::null()) != 2 {
+        send(*libc::__error());
+        libc::_exit(0);
+    }
+    // EV_RECEIPT: one EV_ERROR entry per change, data = errno (0 armed).
+    for r in &receipts {
+        if r.flags & libc::EV_ERROR != 0 && r.data != 0 {
+            // ESRCH for the daemon: it died before the child could exec.
+            send(r.data as libc::c_int);
+            libc::_exit(0);
+        }
+    }
+    send(0);
+    let mut event: libc::kevent = std::mem::zeroed();
+    loop {
+        let n = libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null());
+        if n == 1 {
+            break;
+        }
+        if n < 0 && *libc::__error() != libc::EINTR {
+            // Cannot watch any more; never signal on a guess.
+            libc::_exit(0);
+        }
+    }
+    if event.ident == daemon as libc::uintptr_t {
+        libc::killpg(child, libc::SIGTERM);
+    }
+    libc::_exit(0);
+}
+
 struct Owner {
     id: u64,
     sink: ReplySink,
@@ -190,6 +296,21 @@ impl PipeHost {
                             return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                         }
                         Ok(())
+                    });
+                }
+            }
+            // macOS has no PDEATHSIG: a piped child that ignores stdin EOF (Chrome) would
+            // outlive a killed daemon, re-parented to launchd and outside any roster (F4).
+            // A watchdog armed before exec gives it the Linux semantics.
+            #[cfg(target_os = "macos")]
+            {
+                let daemon = unsafe { libc::getpid() };
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::getppid() != daemon {
+                            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                        }
+                        parent_death_watchdog(daemon)
                     });
                 }
             }
@@ -1021,6 +1142,90 @@ mod tests {
         let state = h.shared.state.lock().unwrap();
         assert_eq!(state.input_bytes, STDIN_BYTES);
         assert!(!state.receipts.contains_key(&overflow));
+    }
+
+    /// Names the re-executed test binary that plays a daemon in
+    /// `pipe_child_dies_with_its_daemon`.
+    const DAEMON_STAND_IN_ENV: &str = "HAM_PTY_HOST_TEST_PIPE_DAEMON";
+
+    fn process_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn group_alive(pgid: i32) -> bool {
+        unsafe { libc::killpg(pgid, 0) == 0 }
+    }
+
+    /// The daemon in `pipe_child_dies_with_its_daemon`: hosts one piped child
+    /// that, like Chrome, ignores stdin EOF and SIGHUP, reports its pid and
+    /// waits to be killed.
+    #[test]
+    #[ignore]
+    fn pipe_daemon_stand_in() {
+        if std::env::var(DAEMON_STAND_IN_ENV).is_err() {
+            return;
+        }
+        let h = spawn("trap '' HUP; exec sleep 600");
+        println!("PIPE_CHILD_PID={}", h.pid());
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// F4: a piped child must not outlive its daemon (Linux: PDEATHSIG; macOS:
+    /// the kqueue watchdog), or it runs on outside any roster.
+    #[test]
+    fn pipe_child_dies_with_its_daemon() {
+        use std::io::BufRead;
+        let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["pipe_host::tests::pipe_daemon_stand_in", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(DAEMON_STAND_IN_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // libtest prints "test <name> ... " with no newline before the stand-in's
+        // own output, so the pid is searched for anywhere in a line.
+        let stdout = daemon.stdout.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                if let Some((_, pid)) = line.split_once("PIPE_CHILD_PID=") {
+                    let _ = send.send(pid.trim().parse::<i32>().unwrap());
+                }
+            }
+        });
+        let Ok(pid) = receive.recv_timeout(Duration::from_secs(10)) else {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("stand-in daemon never reported its piped child");
+        };
+        assert!(process_alive(pid), "piped child must run while its daemon does");
+        daemon.kill().unwrap(); // SIGKILL: no shutdown path runs
+        daemon.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(TICK);
+        }
+        let survived = process_alive(pid);
+        if survived {
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "piped child {pid} outlived its SIGKILLed daemon");
+        // Nothing of its process group (a watchdog) lingers either.
+        wait(|| !group_alive(pid));
+    }
+
+    /// The parent-death watch is the child's only: a child that exits on its own
+    /// leaves no process behind in its group, and its stdout still ends.
+    #[test]
+    fn pipe_child_exit_leaves_nothing_in_its_group() {
+        let h = spawn("echo done");
+        let pid = h.pid();
+        wait(|| h.exit_code().is_some());
+        assert_eq!(h.exit_code(), Some(0));
+        wait(|| !group_alive(pid));
     }
 
     #[test]
