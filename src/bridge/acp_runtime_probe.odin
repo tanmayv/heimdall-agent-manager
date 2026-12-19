@@ -87,7 +87,14 @@ bridge_acp_runtime_probe :: proc(trigger: ACP_Probe_Trigger) -> (outcome: ACP_Pr
 	sync.mutex_lock(&acp_probe_lock)
 	defer sync.mutex_unlock(&acp_probe_lock)
 
-	socket, daemon_ok := acp_probe_io.ensure_daemon()
+	// F5: at Hub_Connect the Hub is waiting for the hello (3 s). A daemon the pre-dial
+	// ensure_daemon just found silent is not pinged again here: that alone would take the
+	// whole ping deadline. The outcome is Daemon_Unavailable, as if it had been.
+	socket: string
+	daemon_ok: bool
+	if trigger != .Hub_Connect || !bridge_pty_host_daemon_known_silent() {
+		socket, daemon_ok = acp_probe_io.ensure_daemon()
+	}
 	probe: Pty_Host_Pipe_Probe
 	if daemon_ok {
 		probe = pty_host_probe_pipes(socket, acp_probe_io.request)
