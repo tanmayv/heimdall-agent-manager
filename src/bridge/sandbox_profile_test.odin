@@ -156,6 +156,9 @@ test_sandbox_profile_spawn_applies_profile :: proc(t: ^testing.T) {
 	defer sync.unlock(&sandbox_event_test_mu)
 	sync.lock(&registry_test_mu)
 	defer sync.unlock(&registry_test_mu)
+	saved_vm := sandbox_launch_in_vm
+	defer sandbox_launch_in_vm = saved_vm
+	sandbox_launch_in_vm = false
 	root := fmt.tprintf("/tmp/sbx-profile-%d", os.get_pid())
 	_ = os.remove_all(root)
 	defer os.remove_all(root)

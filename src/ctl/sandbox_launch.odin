@@ -46,17 +46,28 @@ foreign ctl_sandbox_libc {
 }
 
 ctl_sandbox_launch :: proc(args: []string) -> int {
-	instance := option_value(args, "--instance", "")
-	container := option_value(args, "--container", "")
-	log_dir := option_value(args, "--log-dir", "")
-	wall, _ := strconv.parse_int(option_value(args, "--wall-clock", "0"))
 	sep := -1
 	for a, i in args do if a == "--" { sep = i; break }
+	// Options come before "--"; everything after it is the podman command.
+	opts := args[:sep] if sep >= 0 else args
+	instance := option_value(opts, "--instance", "")
+	container := option_value(opts, "--container", "")
+	log_dir := option_value(opts, "--log-dir", "")
+	wall, _ := strconv.parse_int(option_value(opts, "--wall-clock", "0"))
 	if instance == "" || container == "" || sep < 0 || sep + 1 >= len(args) {
 		fmt.eprintln("usage: ham-ctl sandbox launch --instance ID --container NAME [--log-dir DIR] [--wall-clock SECS] -- podman run ...")
 		return 2
 	}
 	command := args[sep + 1:]
+	// macOS: the box runs in the Podman VM (sandbox_vm.odin).
+	if has_flag(args[:sep], "--vm-helper") {
+		vm, vm_ok := ctl_sandbox_vm_from_args(args[:sep])
+		if !vm_ok {
+			fmt.eprintln("usage: ham-ctl sandbox launch ... --vm-helper PATH --vm-ssh-port N --vm-ssh-user U --vm-ssh-identity FILE --vm-known-hosts FILE [--podman BIN] -- podman run ...")
+			return 2
+		}
+		return ctl_sandbox_launch_vm(vm, instance, container, log_dir, int(wall), command)
+	}
 	endpoint := os.get_env("HEIMDALL_BRIDGE_ENDPOINT", context.temp_allocator)
 	if !strings.has_prefix(endpoint, "unix:") {
 		fmt.eprintln("sandbox launch: HEIMDALL_BRIDGE_ENDPOINT must be a unix: endpoint")

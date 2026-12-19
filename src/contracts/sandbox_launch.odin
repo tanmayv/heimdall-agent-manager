@@ -17,3 +17,17 @@ sandbox_image_ref_select :: proc(release_ref, env_override: string) -> string {
 // Local method a sandbox wrapper calls once to turn its bridge connection into
 // the instance's channel (bridge sandbox_launcher.odin).
 SANDBOX_ATTACH_METHOD :: "agent.sandbox.attach"
+
+// macOS (Podman VM) launch path, docs/specs/sandboxed-agents.md §5.3 (MR2).
+// The Mac wrapper asks for the authenticated stream with
+// {"method":"agent.sandbox.attach","params":{"transport":"stream"}}; the bridge
+// replies {"stream":{"port":N,"instance":ID,"token_hash":H,"secret":HEX}} and
+// closes the connection.
+SANDBOX_ATTACH_TRANSPORT_STREAM :: "stream"
+// gvproxy's address for the Mac's 127.0.0.1, as seen from the Podman VM.
+SANDBOX_VM_GATEWAY :: "192.168.127.254"
+// known_hosts alias for the VM's pinned ssh host key (the forwarded port changes).
+SANDBOX_VM_HOST_KEY_ALIAS :: "heimdall-podman-vm"
+// First token of the line the wrapper writes to `ham-ctl sandbox vm-hold`'s stdin:
+//   HAMVM1 <port> <instance> <token_hash> <secret hex>
+SANDBOX_VM_HOLD_MAGIC :: "HAMVM1"

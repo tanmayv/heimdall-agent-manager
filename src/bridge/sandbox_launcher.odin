@@ -2,6 +2,7 @@
 package main
 
 import "base:runtime"
+import "core:crypto"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -161,6 +162,36 @@ bridge_sandbox_wrapped_argv :: proc(spec: Sandbox_Launch_Spec, ham_ctl_path, log
 		"--", "podman")
 	for x in bridge_sandbox_podman_run_args(spec, allocator) do append(&a, x)
 	return a[:]
+}
+
+// bridge_sandbox_wrapped_argv_vm is the macOS form (sandbox_vm.odin, ham-ctl
+// sandbox_vm.odin): the same hardened podman argv, run by the VM side over a
+// pinned ssh; the Mac wrapper stops and finishes the box with the Mac podman.
+bridge_sandbox_wrapped_argv_vm :: proc(spec: Sandbox_Launch_Spec, ham_ctl_path, log_dir: string, vm: Sandbox_VM, allocator := context.allocator) -> []string {
+	a := make([dynamic]string, allocator)
+	append(&a, ham_ctl_path, "sandbox", "launch", "--instance", spec.instance_id,
+		"--container", bridge_sandbox_container_name(spec.instance_id, allocator), "--log-dir", log_dir,
+		"--wall-clock", fmt.aprintf("%d", spec.wall_clock_s if spec.wall_clock_s > 0 else SANDBOX_DEFAULT_WALL_CLOCK_S, allocator = allocator),
+		"--podman", strings.clone(vm.podman, allocator),
+		"--vm-helper", strings.clone(vm.helper, allocator),
+		"--vm-ssh-port", fmt.aprintf("%d", vm.ssh_port, allocator = allocator),
+		"--vm-ssh-user", strings.clone(vm.ssh_user, allocator),
+		"--vm-ssh-identity", strings.clone(vm.identity, allocator),
+		"--vm-known-hosts", strings.clone(vm.known_hosts, allocator),
+		"--", "podman")
+	for x in bridge_sandbox_podman_run_args(spec, allocator) do append(&a, x)
+	return a[:]
+}
+
+// sandbox_launch_in_vm: boxes run in the Podman VM (macOS). Tests turn it on.
+sandbox_launch_in_vm := ODIN_OS == .Darwin
+
+// bridge_sandbox_vm_mounts_ok: every host path a macOS box mounts is under
+// $HOME (the only tree the VM shares at the same path).
+bridge_sandbox_vm_mounts_ok :: proc(spec: Sandbox_Launch_Spec, home: string) -> bool {
+	for p in ([]string{spec.run_dir, spec.shim_dir}) do if !bridge_sandbox_path_in_home(p, home) do return false
+	for p in ([]string{spec.host_objects, spec.out_dir, spec.settings_file}) do if p != "" && !bridge_sandbox_path_in_home(p, home) do return false
+	return true
 }
 
 // bridge_sandbox_box_argv turns the host provider argv into the box argv: the
@@ -441,6 +472,10 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 	if caller == nil || caller.transport != .Unix do return .Refused
 	rec, _, ok := caller_identity_authenticate(caller, "")
 	if !ok do return .Refused
+	transport := bridge_local_extract_json_string(line, "transport", "")
+	defer bridge_local_free_extracted(transport)
+	if transport == contracts.SANDBOX_ATTACH_TRANSPORT_STREAM do return bridge_sandbox_grant_stream(id, rec, client)
+	if transport != "" do return .Refused
 	if !bridge_sandbox_attach(client, rec) {
 		fmt.println("bridge sandbox: refused agent.sandbox.attach for instance", rec.agent_instance_id)
 		return .Refused
@@ -450,6 +485,51 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 	reply := strings.concatenate({bridge_local_response_data(id, `{"attached":true}`), "\n"}, context.temp_allocator)
 	if !sandboxchan.send_all(client, transmute([]byte)reply) do bridge_sandbox_channel_close(rec.agent_instance_id)
 	return .Attached
+}
+
+// sandbox_stream_grant_enabled: only the macOS bridge hands out the
+// authenticated stream (its boxes run in the Podman VM); Linux keeps the
+// socketpair. Tests turn it on.
+sandbox_stream_grant_enabled := ODIN_OS == .Darwin
+
+// bridge_sandbox_grant_stream answers the Mac wrapper's
+// agent.sandbox.attach {"transport":"stream"}: the caller (the launch root,
+// authenticated by process tree and this launch's key) gets the one-shot
+// listener's port and secret for its VM side (sandbox_stream.odin). The
+// connection is then closed; the channel is the stream, adopted only after the
+// VM side proves the secret.
+bridge_sandbox_grant_stream :: proc(id: string, rec: Bridge_Local_Agent_Token_Record, client: local_socket.Socket) -> Sandbox_Attach_Outcome {
+	if !sandbox_stream_grant_enabled do return .Refused
+	spec, pending := bridge_sandbox_pending_launch(rec.agent_instance_id)
+	if !pending || spec.token_hash != rec.token_hash {
+		fmt.println("bridge sandbox: refused the stream grant for instance", rec.agent_instance_id)
+		return .Refused
+	}
+	port, secret, opened := bridge_sandbox_stream_open(spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id)
+	defer sandboxchan.stream_secret_wipe(&secret)
+	if !opened do return .Refused
+	hex: sandboxchan.Stream_Secret_Hex
+	sandboxchan.stream_secret_to_hex(&secret, &hex)
+	defer sandboxchan.stream_secret_hex_wipe(&hex)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"v":1,"id":"`)
+	bridge_local_write_json_string(&b, id)
+	strings.write_string(&b, `","ok":true,"data":{"stream":{"port":`)
+	strings.write_int(&b, port)
+	strings.write_string(&b, `,"instance":"`)
+	bridge_local_write_json_string(&b, spec.instance_id)
+	strings.write_string(&b, `","token_hash":"`)
+	bridge_local_write_json_string(&b, spec.token_hash)
+	strings.write_string(&b, `","secret":"`)
+	strings.write_bytes(&b, hex[:])
+	strings.write_string(&b, `"}}}`)
+	strings.write_byte(&b, '\n')
+	if !sandboxchan.send_all(client, b.buf[:]) {
+		// Nobody got the secret: stop the listener now instead of at its deadline.
+		bridge_sandbox_stream_cancel(spec.instance_id)
+	}
+	crypto.zero_explicit(raw_data(b.buf), len(b.buf))
+	return .Granted
 }
 
 // ---- stop and reap ----------------------------------------------------------------
@@ -497,7 +577,9 @@ sandbox_container_reap_default :: proc(instance_id: string) {
 	defer delete(ctl)
 	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	if log_dir != "" do _ = os.make_directory_all(log_dir)
-	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", bridge_sandbox_container_name(instance_id, context.temp_allocator), "--log-dir", log_dir})
+	podman := "podman"
+	when ODIN_OS == .Darwin do podman = bridge_sandbox_vm_podman_path()
+	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", bridge_sandbox_container_name(instance_id, context.temp_allocator), "--log-dir", log_dir, "--podman", podman})
 	delete(out)
 }
 
@@ -531,10 +613,12 @@ sandbox_orphan_lister: proc(bridge_id: string) -> []string = sandbox_orphan_list
 
 @(private = "file")
 sandbox_orphan_list_default :: proc(bridge_id: string) -> []string {
-	when ODIN_OS != .Linux do return nil
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return nil
+	podman := "podman"
+	when ODIN_OS == .Darwin do podman = bridge_sandbox_vm_podman_path() // remote client: boxes in the VM
 	// `podman ps` exposes .Labels as a list, so list names (heimdall-<instance>,
 	// set by the launcher) of the boxes labelled with this bridge.
-	out, ok := vcs_run({"podman", "ps", "--all", "--filter", strings.concatenate({"label=", SANDBOX_LABEL_BRIDGE, "=", bridge_id}, context.temp_allocator), "--format", "{{.Names}}"})
+	out, ok := vcs_run({podman, "ps", "--all", "--filter", strings.concatenate({"label=", SANDBOX_LABEL_BRIDGE, "=", bridge_id}, context.temp_allocator), "--format", "{{.Names}}"})
 	defer delete(out)
 	if !ok do return nil
 	return bridge_sandbox_instances_from_names(out)
@@ -567,7 +651,7 @@ bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 }
 
 bridge_sandbox_reap_orphans_async :: proc() {
-	when ODIN_OS != .Linux do return
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return
 	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
 	thread.run_with_poly_data(id, proc(id: string) {
 		bridge_sandbox_reap_orphans(id)
@@ -636,16 +720,16 @@ sandbox_detect_runner: proc(args: []string) -> (string, bool) = vcs_run
 
 // bridge_sandbox_detect_run: rootless Podman and a digest-pinned image whose
 // org.heimdall.version equals this bridge's version (pulled if missing).
-bridge_sandbox_detect_run :: proc(ref: string) -> bool {
+bridge_sandbox_detect_run :: proc(ref: string, podman := "podman") -> bool {
 	if !bridge_sandbox_image_ref_pinned(ref) do return false
-	rootless, ok := sandbox_detect_runner({"podman", "info", "--format", "{{.Host.Security.Rootless}}"})
+	rootless, ok := sandbox_detect_runner({podman, "info", "--format", "{{.Host.Security.Rootless}}"})
 	defer delete(rootless)
 	if !ok || strings.trim_space(rootless) != "true" do return false
-	inspect := []string{"podman", "image", "inspect", "--format", `{{index .Labels "org.heimdall.version"}}`, "--", ref}
+	inspect := []string{podman, "image", "inspect", "--format", `{{index .Labels "org.heimdall.version"}}`, "--", ref}
 	label, have := sandbox_detect_runner(inspect)
 	defer delete(label)
 	if !have {
-		pulled_out, pulled := sandbox_detect_runner({"podman", "pull", "--quiet", "--", ref})
+		pulled_out, pulled := sandbox_detect_runner({podman, "pull", "--quiet", "--", ref})
 		delete(pulled_out)
 		if !pulled do return false
 		delete(label)
@@ -664,15 +748,24 @@ sandbox_detect_next_ns: i64
 // the hub loop call it) and retries every SANDBOX_DETECT_RETRY until it
 // succeeds. Success marks the feature list dirty so the bridge re-advertises
 // contracts.BRIDGE_FEATURE_SANDBOX_PODMAN. Until then sandbox launches fail
-// closed. macOS is out of M1 (S1: host sockets and fds do not cross the VM).
+// closed. On macOS the Podman VM comes first (sandbox_vm.odin): it is started
+// if needed, its host key pinned and the image's ham-ctl extracted into it.
 bridge_sandbox_detect :: proc() {
-	when ODIN_OS != .Linux do return
+	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return
 	if sync.atomic_load(&bridge_sandbox_launcher_available) do return
 	if time.to_unix_nanoseconds(time.now()) < sync.atomic_load(&sandbox_detect_next_ns) do return
 	if _, won := sync.atomic_compare_exchange_strong(&sandbox_detect_running, false, true); !won do return
 	thread.run(proc() {
 		ref := strings.clone(bridge_sandbox_image_ref_configured(), context.temp_allocator)
-		if bridge_sandbox_detect_run(ref) {
+		podman := "podman"
+		vm_ok := true
+		when ODIN_OS == .Darwin {
+			podman = bridge_sandbox_vm_podman_path()
+			// The image must be in the VM's store before the helper comes from it.
+			vm_ok = podman != "" && bridge_sandbox_vm_ensure_image(ref, podman)
+			if vm_ok do bridge_sandbox_vm_monitor_start()
+		}
+		if vm_ok && bridge_sandbox_detect_run(ref, podman) {
 			sync.atomic_store(&bridge_sandbox_launcher_available, true)
 			sync.atomic_store(&bridge_acp_features_dirty, true) // re-advertise features
 			fmt.println("bridge sandbox: Podman launcher available with", ref)
@@ -696,6 +789,12 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 	defer delete(chain_id)
 	project_id := extract_json_string(command_json, "project_id", "")
 	defer delete(project_id)
+	// macOS: fail closed while the Podman VM is down (never a host launch).
+	if sandbox_launch_in_vm && !sync.atomic_load(&sandbox_vm_healthy) {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
+		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "refused", "the Podman VM is not running")
+		return false
+	}
 	shim_dir := strings.concatenate({strings.trim_right(run_dir, "/"), ".sandbox-bin"}, context.temp_allocator)
 	if !bridge_sandbox_write_shim(shim_dir) do return false
 	hash := bridge_local_hash_token(agent_token)
@@ -781,7 +880,23 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 	bridge_sandbox_prune_logs(log_dir, time.now())
 	ctl := bridge_bootstrap_ham_ctl_path()
 	defer delete(ctl)
-	out := bridge_sandbox_wrapped_argv(spec, ctl, log_dir, context.temp_allocator)
+	out: []string
+	if sandbox_launch_in_vm {
+		vm, healthy := bridge_sandbox_vm_snapshot()
+		if !healthy || vm.helper == "" {
+			fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
+			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the Podman VM is not running")
+			return nil, .Refused
+		}
+		if !bridge_sandbox_vm_mounts_ok(spec, os.get_env("HOME", context.temp_allocator)) {
+			fmt.println("bridge sandbox: refused launch of", instance_id, "- a box mount is outside $HOME (the Podman VM shares only $HOME)")
+			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "a box mount is outside $HOME, which the Podman VM cannot see")
+			return nil, .Refused
+		}
+		out = bridge_sandbox_wrapped_argv_vm(spec, ctl, log_dir, vm, context.temp_allocator)
+	} else {
+		out = bridge_sandbox_wrapped_argv(spec, ctl, log_dir, context.temp_allocator)
+	}
 	cloned := make([]string, len(out), allocator)
 	for x, i in out do cloned[i] = strings.clone(x, allocator)
 	return cloned, .Wrapped
