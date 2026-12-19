@@ -54,6 +54,9 @@ export function mapAgent(agent: any) {
     status = 'stopping';
   } else if (runtimeStatus === 'failed') {
     status = 'startup_failed';
+  } else if (runtimeStatus === 'external') {
+    // Works outside Heimdall and pulls its inbox (docs/plans/external-agents.md): never offline/startable.
+    status = 'external';
   } else if (runtimeStatus === 'stopped' || runtimeStatus === 'unreachable') {
     status = 'offline';
   } else if (agent.connected) {

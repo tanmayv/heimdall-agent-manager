@@ -6,6 +6,7 @@
  *   idle     -> stop        (red, white square)
  *   stopped  -> start       (green, play)
  *   anything else (starting, stopping, switching, or stuck there) -> force_stop (orange, dark square; asks once)
+ *   external -> none: Heimdall never starts, stops or interrupts an external agent
  */
 export type ComposerRuntimeKind = 'interrupt' | 'stop' | 'start' | 'force_stop';
 
@@ -21,10 +22,12 @@ export interface ComposerRuntimeInput {
   /** A start, stop, restart or reconfigure request has not answered yet. */
   runtimeActionBusy: boolean;
   isWorking: boolean;
+  /** An external agent (docs/plans/external-agents.md): no runtime control at all. */
+  external?: boolean;
 }
 
 export function composerRuntimeAction(input: ComposerRuntimeInput): ComposerRuntimeKind | null {
-  if (!input.empty || !input.agentInstanceId) return null;
+  if (!input.empty || !input.agentInstanceId || input.external) return null;
   if (input.operationBlocksInput || input.isStarting || input.runtimeStopping || input.runtimeActionBusy) return 'force_stop';
   if (input.needsStart) return 'start';
   return input.isWorking ? 'interrupt' : 'stop';

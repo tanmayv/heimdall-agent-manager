@@ -227,6 +227,18 @@ Implemented in phase 1b (second slice), the inbox:
 - Both refuse unless the instance is attached and its `mcp_connection_id` is the calling grant
   (`conflict: external_not_bound`, `conflict: external_detached`).
 
+Implemented in phase 1b (third slice), the owner's view:
+
+- REST, a person's session only (`src/contracts/external_agent.odin`):
+  `GET /api/v1/agent-instances/{id}/external`, `PATCH` the same path with
+  `{expected_revision, label, conversation_url}`, and `POST .../external/detach {expected_revision}`
+  (reason `user`). Label and link are returned as stored; the browser opens them with its keyring and
+  seals an edit before sending it, so an edit needs an unlocked device.
+- UI: the runtime state `external` (RuntimeChip, tone info, label "External"); no composer runtime
+  button and no start/stop menu for an external agent; `ExternalAgentPanel` above the composer shows
+  the kind, the last check-in, "Open conversation" (https links only, new tab), "Edit link" and
+  "Detach" (asks once). Debug ids `conversation-external-*` (docs/ui-debug-ids.md).
+
 Still to come (claims):
 `claims.next`, `claims.get`, `claims.heartbeat`,
 `claims.report_push`, `claims.submit`, `claims.handoff`, `claims.block`.
