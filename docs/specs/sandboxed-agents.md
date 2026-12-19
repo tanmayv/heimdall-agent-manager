@@ -368,6 +368,9 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
   - A fresh box seeded for the same instance and task gets it back. The task branch moves to the checkpoint's parent (the box's own commits), and the working tree gets the checkpoint's files, left uncommitted.
   - Nothing is restored for another task, or when the checkpoint no longer descends from the task's seed point (a later handoff or rework).
   - The restore is a `checkpoint`/ok event (`{"type":"restored"}`).
+- **Verified on the Mac (2026-12-20, local stack, Podman VM):**
+  - Wall clock (`sandbox_wall_clock_s = 180`): the pre-stop checkpoint was taken 1 s before the stop. R2 relaunched the box 30 s later, and the new box had the local commit and the uncommitted file back.
+  - Bridge restart: the leftover box was checkpointed before the reap. R2 relaunched it 31 s later, and the new box again had the local commit and the uncommitted file.
 
 ### 5.8 Hardening and limits (G4, G5)
 - **Container flags:** `--userns=keep-id` (rootless; documented mapping), `--cap-drop=all`, `--security-opt no-new-privileges`, `--read-only` rootfs with tmpfs for `/tmp` and `$HOME`, no `--device`, the default seccomp profile, no Docker or Podman socket.
