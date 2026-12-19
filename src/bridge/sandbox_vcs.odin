@@ -219,12 +219,26 @@ bridge_sandbox_box_pack :: proc(pack_json: string) -> (string, bool) {
 
 @(private = "file")
 sandbox_box_pack_object :: proc(pack: ^json.Object) {
-	place, has := pack["placement"].(json.Object)
-	if !has do return
+	if place, has := pack["placement"].(json.Object); has {
+		sandbox_box_placement_object(&place)
+		pack["placement"] = place
+	}
+	// The hub repeats the placement in the lease object (pack.lease.placement):
+	// it carries the same host paths, so it is rewritten too.
+	if lease, has_lease := pack["lease"].(json.Object); has_lease {
+		if place, has := lease["placement"].(json.Object); has {
+			sandbox_box_placement_object(&place)
+			lease["placement"] = place
+			pack["lease"] = lease
+		}
+	}
+}
+
+@(private = "file")
+sandbox_box_placement_object :: proc(place: ^json.Object) {
 	place["workdir"] = json.String(SANDBOX_BOX_WORK)
 	place["directory_path"] = json.String(SANDBOX_BOX_WORK)
-	delete_key(&place, "repo")
-	pack["placement"] = place
+	delete_key(place, "repo")
 }
 
 // ---- seeding ----------------------------------------------------------------------

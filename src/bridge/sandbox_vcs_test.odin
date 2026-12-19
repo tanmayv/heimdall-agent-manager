@@ -131,10 +131,12 @@ vfx_pack :: proc(kind := "work", repo := false, task := "task_v", submitted := "
 
 // vfx_repo_pack: a pack as the hub sends it for a task with a repo (a git
 // chain folder auto-linked as a project repo): directory_path is only the
-// hub's folder hint, and there is no workdir, branch or destination_ref.
+// hub's folder hint, and there is no workdir, branch or destination_ref. The
+// hub repeats the placement in the lease object.
 @(private = "file")
 vfx_repo_pack :: proc(remote := "", task := "task_v") -> string {
-	return fmt.tprintf(`{{"task_id":"%s","lease":{{"kind":"work"}},"placement":{{"directory_path":%q,"repo":{{"repo_id":"repo_v","name":"host","vcs":"git","remote_url":%q,"clone_url":%q,"dest":"","branch":"heimdall/%s"}}}}}}`, task, vfx.host, remote, vfx.host, task)
+	place := fmt.tprintf(`{{"directory_path":%q,"repo":{{"repo_id":"repo_v","name":"host","vcs":"git","remote_url":%q,"clone_url":%q,"dest":"","branch":"heimdall/%s"}}}}`, vfx.host, remote, vfx.host, task)
+	return fmt.tprintf(`{{"task_id":"%s","lease":{{"kind":"work","placement":%s}},"placement":%s}}`, task, place, place)
 }
 
 @(private = "file")
@@ -251,6 +253,10 @@ test_sandbox_vcs_repo_placement_of_the_mounted_repo :: proc(t: ^testing.T) {
 	saved_home := sandbox_delivery_home
 	defer sandbox_delivery_home = saved_home
 	sandbox_delivery_home = vfx_delivery_home
+
+	// Launch/wake pack: both placements (pack and pack.lease) name /work only.
+	boxed, bok := bridge_sandbox_box_pack(vfx_repo_pack())
+	testing.expectf(t, bok && !strings.contains(boxed, vfx.host) && strings.count(boxed, `"workdir":"/work"`) == 2, "launch pack: %s", boxed)
 
 	reply := next_with(vfx_repo_pack())
 	testing.expectf(t, !strings.contains(reply, `"ok":false`), "repo next: %s", reply)
