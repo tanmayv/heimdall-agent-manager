@@ -129,6 +129,21 @@ vfx_pack :: proc(kind := "work", repo := false, task := "task_v", submitted := "
 	return fmt.tprintf(`{{"task_id":"%s","lease":{{"kind":"%s"}}%s,"placement":{{"directory_path":%q,"workdir":%q,"branch":"heimdall/%s","destination_ref":"main"%s}}}}`, task, kind, where_obj, vfx.host, vfx.host_wt, task, repo_obj)
 }
 
+// vfx_repo_pack: a pack as the hub sends it for a task with a repo (a git
+// chain folder auto-linked as a project repo): directory_path is only the
+// hub's folder hint, and there is no workdir, branch or destination_ref. The
+// hub repeats the placement in the lease object.
+@(private = "file")
+vfx_repo_pack :: proc(remote := "", task := "task_v") -> string {
+	place := fmt.tprintf(`{{"directory_path":%q,"repo":{{"repo_id":"repo_v","name":"host","vcs":"git","remote_url":%q,"clone_url":%q,"dest":"","branch":"heimdall/%s"}}}}`, vfx.host, remote, vfx.host, task)
+	return fmt.tprintf(`{{"task_id":"%s","lease":{{"kind":"work","placement":%s}},"placement":%s}}`, task, place, place)
+}
+
+@(private = "file")
+vfx_delivery_home :: proc() -> string {
+	return strings.concatenate({vfx.root, "/home"}, context.temp_allocator)
+}
+
 @(private = "file")
 next_with :: proc(pack: string) -> string {
 	return rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, pack))
@@ -222,8 +237,52 @@ test_sandbox_vcs_launch_next_submit_merge :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(git_out(vfx.host, "git log --format=%s -3"), "uncommitted work left"), "no stale worktree commit on top of the box's head")
 }
 
+// A repo placement whose clone is the mounted repo (a git chain folder the hub
+// auto-linked as a project repo) runs the directory flow: lease next seeds
+// /work with no host path and no host worktree, submit moves the host task
+// branch, and the repo merge (no worktree) lands the box's work.
+@(test)
+test_sandbox_vcs_repo_placement_of_the_mounted_repo :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "repo")
+	defer vfx_teardown(saved)
+	if !ok do return
+	saved_home := sandbox_delivery_home
+	defer sandbox_delivery_home = saved_home
+	sandbox_delivery_home = vfx_delivery_home
+
+	// Launch/wake pack: both placements (pack and pack.lease) name /work only.
+	boxed, bok := bridge_sandbox_box_pack(vfx_repo_pack())
+	testing.expectf(t, bok && !strings.contains(boxed, vfx.host) && strings.count(boxed, `"workdir":"/work"`) == 2, "launch pack: %s", boxed)
+
+	reply := next_with(vfx_repo_pack())
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "repo next: %s", reply)
+	testing.expectf(t, strings.contains(reply, `"workdir":"/work"`) && strings.contains(reply, `"directory_path":"/work"`), "box paths: %s", reply)
+	testing.expectf(t, !strings.contains(reply, vfx.host) && !strings.contains(reply, `"repo":`) && !strings.contains(reply, "clone_url"), "no host path: %s", reply)
+	testing.expect(t, !os.exists(strings.concatenate({vfx_delivery_home(), "/worktrees"}, context.temp_allocator)), "no host worktree")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), vfx.base)
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref HEAD"), "refs/heads/heimdall/task_v")
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse refs/heimdall/base"), vfx.base)
+
+	_, _ = vsh(vfx.work, "echo feature > f.txt && git add f.txt && git commit -q -m feature")
+	head := git_out(vfx.work, "git rev-parse HEAD")
+	accepted := rpc("agent.lease.submit", `{}`)
+	testing.expectf(t, !strings.contains(accepted, `"ok":false`), "submit: %s", accepted)
+	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_v"), head)
+	testing.expectf(t, strings.contains(fake_hub_sent, fmt.tprintf(`"head":"%s"`, head)), "relayed head: %s", fake_hub_sent)
+
+	// The hub's repo merge for this task (as delivery_handle_merge runs it).
+	spec := Delivery_Repo_Spec{repo_id = "repo_v", clone_url = vfx.host, branch = "heimdall/task_v"}
+	r := delivery_merge(WD_Git{run = wd_git_process}, vfx_delivery_home(), spec, "task_v", vfx.host, delivery_checked_out_at(WD_Git{run = wd_git_process}, vfx.host, spec.branch), head)
+	testing.expectf(t, r.ok, "repo merge: %s", r.detail)
+	testing.expect_value(t, git_out(vfx.host, "git show main:f.txt"), "feature")
+}
+
 // A review box is seeded at the submitted head and never exports or moves the
-// branch, whatever it does; a repo placement is refused for a box; heartbeat
+// branch, whatever it does; a repo placement for another repo is refused; heartbeat
 // checkpoints are rate-bounded.
 @(test)
 test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^testing.T) {
@@ -236,9 +295,13 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	if !ok do return
 	submitted := git_out(vfx.host, "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m submitted && git branch heimdall/task_v && git reset -q --hard HEAD~1 && git rev-parse heimdall/task_v")
 
-	// Repo placement: refused, nothing about the host leaks.
-	rr := rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_pack(repo = true)))
-	testing.expectf(t, strings.contains(rr, "repository placements are not supported") && !strings.contains(rr, vfx.host), "repo placement: %s", rr)
+	// Repo placement for ANOTHER repo (resolves to a clone that is not the
+	// mounted one): refused, nothing about the host leaks.
+	saved_home := sandbox_delivery_home
+	defer sandbox_delivery_home = saved_home
+	sandbox_delivery_home = vfx_delivery_home
+	rr := rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_repo_pack(remote = "git@example.com:other.git")))
+	testing.expectf(t, strings.contains(rr, "not the one mounted into the sandbox") && !strings.contains(rr, vfx.host), "repo placement: %s", rr)
 
 	// Review lease: seeded at the submitted head.
 	reply := next_with(vfx_pack(kind = "review", submitted = submitted))
