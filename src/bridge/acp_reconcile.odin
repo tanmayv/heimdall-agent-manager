@@ -93,8 +93,9 @@ acp_runtime_recovery_worker :: proc(data: rawptr) {
         return
     }
     same, alive, present := false, false, false
+    pid: i32
     for pipe in pipes.pipes {
-        if pipe.instance == r.instance { present = true; same = pipe.generation == r.generation; alive = pipe.alive }
+        if pipe.instance == r.instance { present = true; same = pipe.generation == r.generation; alive = pipe.alive; pid = pipe.pid }
     }
     lost_confirmed := !present && bridge_agent_roster_loss_confirmed(r.instance, r.rec.run_count)
     if !present && !lost_confirmed {
@@ -109,6 +110,8 @@ acp_runtime_recovery_worker :: proc(data: rawptr) {
     }
     if connected {
         acp_runtimes[r.instance] = r
+        // A re-attached live child keeps its pid; a recovery's spawn already bound the new one.
+        if same && alive && !job.force_load do _ = bridge_startup_bind_reattached(r.rec, pid)
         acp_runtime_publish_restored(r)
         work := ACP_RPC_Command{kind = .Runtime, a = "resume", runtime_work = acp_runtime_work, runtime_data = r}
         acp_rpc_call(r.client, &work)
@@ -476,6 +479,9 @@ acp_runtime_reconcile :: proc(socket: string, pipes: []Pty_Host_Pipe_Info, inten
                     // the reader. No initialize/new/load for this live child.
                     success = acp_runtime_io.connect(r, socket, saved.last_stdout_seq, string(raw))
                     if success {
+                        // Bind the child's pid and run, so its exit is published like a fresh child's
+                        // (N2): the hosted pass skips a child whose lifecycle lock this holds.
+                        _ = bridge_startup_bind_reattached(r.rec, pipe.pid)
                         acp_runtime_publish_restored(r)
                         work := ACP_RPC_Command{kind = .Runtime, a = "resume", runtime_work = acp_runtime_work, runtime_data = r}
                         acp_rpc_call(r.client, &work)
