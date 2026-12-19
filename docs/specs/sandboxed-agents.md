@@ -153,15 +153,16 @@ flowchart TB
 - **Superseding:** a superseded launch's token no longer resolves, and re-opening the channel for the instance closes the old one.
 - **macOS transport (MR1, `src/lib/sandboxchan/handshake.odin`, `src/bridge/sandbox_stream.odin`):**
   - **Why:** the box runs in the Podman VM, where no host fd or unix socket reaches it (S1 2A, `docs/spikes/macos-runtime-findings.md`). So the channel there is a TCP stream that a VM-side launcher dials (`Sandbox_Channel_Transport.Stream_Authenticated`; Linux keeps `.Socketpair`).
+  - **Selection:** the transport is recorded on the launch (default `.Socketpair`, so Linux launches are unchanged). Opening the stream listener selects `.Stream_Authenticated` for that pending launch; an attach over the other transport is refused.
   - **Listener:** the bridge opens a **per-launch, one-shot** listener on `127.0.0.1:<ephemeral>` with a fresh 32-byte secret.
   - **Handshake:** both sides prove the secret with HMAC-SHA256 over (instance, launch-key hash, both nonces); the bridge proves first. Only then does the bridge claim the launch and adopt the stream. After that the framing, profile, tunnels and audit are unchanged.
   - **Bounds:**
-    - The listener lives 30 s at most.
-    - Each handshake message has a 5 s limit.
+    - The listener lives 30 s at most and accepts one dialer at a time (non-blocking accept, so a reset in the queue cannot stall it).
+    - Each handshake has one absolute 5 s deadline for all its reads, capped at the listener's own deadline: a dialer dripping bytes gains no time, and nothing is adopted after the listener's deadline.
     - After 8 failed handshakes the launch fails; each failure is a `capability_refused` event.
     - The listener closes on the first success, so a second dialer is refused by the kernel.
-    - Agent stop or relaunch cancels a pending listener.
-  - **Where the secret goes:** it reaches the VM launcher only on stdin (64 hex characters), never argv, env or disk.
+    - Agent stop or relaunch removes the launch first and then cancels a pending listener, so a handshake finishing in between has no launch to claim.
+  - **Where the secret goes:** it reaches the VM launcher only on stdin (64 hex characters in a caller-owned buffer that is wiped after writing), never argv, env or disk.
   - **Why the handshake is required:** the Mac sees every VM connection as `127.0.0.1`, the same as any local process.
   - **What it doesn't give:** secrecy. That is acceptable on the loopback/gvproxy path; the M3 remote endpoint adds TLS-PSK.
 - **Nothing to impersonate:** there is no socket file, so there's no same-UID impersonation path and nothing on disk. No token is ever placed in the box.

@@ -71,27 +71,49 @@ stream_mac :: proc(dst: []byte, secret: []byte, label, instance_id, token_hash: 
 	hmac.final(&ctx, dst)
 }
 
+// stream_recv_until fills buf or fails once `deadline` passes. The deadline is
+// absolute for the whole handshake: a peer that drips one byte at a time gains
+// nothing (each recv waits only for the time that is left).
 @(private = "file")
-stream_set_timeout :: proc(s: local_socket.Socket, timeout: time.Duration) {
-	_ = local_socket.set_recv_timeout(s, timeout)
+stream_recv_until :: proc(s: local_socket.Socket, buf: []byte, deadline: time.Time) -> bool {
+	got := 0
+	for got < len(buf) {
+		left := time.diff(time.now(), deadline)
+		if left <= 0 do return false
+		ready, alive := local_socket.poll_readable(s, max(int(time.duration_milliseconds(left)), 1))
+		if !alive do return false
+		if !ready do continue
+		n, err := local_socket.recv_ex(s, buf[got:])
+		if err == .Interrupted || err == .Would_Block do continue
+		if n <= 0 do return false
+		got += n
+	}
+	return true
+}
+
+// stream_deadline: now + timeout, or not_after when that is earlier (the
+// bridge passes its listener's deadline so no handshake outlives it).
+stream_deadline :: proc(timeout: time.Duration, not_after: time.Time = {}) -> time.Time {
+	d := time.time_add(time.now(), timeout)
+	if not_after != (time.Time{}) && time.diff(not_after, d) > 0 do d = not_after
+	return d
 }
 
 // stream_handshake_server proves the secret to the dialer and checks its proof.
 // ok = true only when the dialer named instance_id and proved the same secret
-// for (instance_id, token_hash). The receive timeout is cleared again on
-// success; on failure the caller closes the socket.
-stream_handshake_server :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, timeout := STREAM_HANDSHAKE_TIMEOUT) -> (ok: bool, reason: string) {
+// for (instance_id, token_hash). The whole exchange must finish by `deadline`
+// (stream_deadline); on failure the caller closes the socket.
+stream_handshake_server :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, deadline: time.Time) -> (ok: bool, reason: string) {
 	if instance_id == "" || token_hash == "" do return false, "no launch to authenticate"
-	stream_set_timeout(s, timeout)
 	head: [len(STREAM_MAGIC) + 2]byte
-	if !recv_all(s, head[:]) do return false, "no hello (closed or timed out)"
+	if !stream_recv_until(s, head[:], deadline) do return false, "no hello (closed or timed out)"
 	if string(head[:len(STREAM_MAGIC)]) != STREAM_MAGIC do return false, "bad hello magic"
 	n := int(head[len(STREAM_MAGIC)]) << 8 | int(head[len(STREAM_MAGIC) + 1])
 	if n == 0 || n > STREAM_MAX_INSTANCE do return false, "bad instance length"
 	named: [STREAM_MAX_INSTANCE]byte
-	if !recv_all(s, named[:n]) do return false, "truncated hello"
+	if !stream_recv_until(s, named[:n], deadline) do return false, "truncated hello"
 	cn: [STREAM_NONCE_BYTES]byte
-	if !recv_all(s, cn[:]) do return false, "truncated hello"
+	if !stream_recv_until(s, cn[:], deadline) do return false, "truncated hello"
 	if crypto.compare_constant_time(named[:n], transmute([]byte)instance_id) != 1 do return false, "hello names another instance"
 	sn: [STREAM_NONCE_BYTES]byte
 	crypto.rand_bytes(sn[:])
@@ -100,22 +122,20 @@ stream_handshake_server :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 	stream_mac(reply[STREAM_NONCE_BYTES:], secret[:], STREAM_LABEL_SERVER, instance_id, token_hash, cn[:], sn[:])
 	if !send_all(s, reply[:]) do return false, "peer went away"
 	got: [STREAM_MAC_BYTES]byte
-	if !recv_all(s, got[:]) do return false, "no client proof (closed or timed out)"
+	if !stream_recv_until(s, got[:], deadline) do return false, "no client proof (closed or timed out)"
 	want: [STREAM_MAC_BYTES]byte
 	stream_mac(want[:], secret[:], STREAM_LABEL_CLIENT, instance_id, token_hash, cn[:], sn[:])
 	if crypto.compare_constant_time(got[:], want[:]) != 1 do return false, "client proof does not match"
 	ok_byte := [1]byte{STREAM_OK}
 	if !send_all(s, ok_byte[:]) do return false, "peer went away"
-	stream_set_timeout(s, 0)
 	return true, ""
 }
 
 // stream_handshake_client authenticates to the bridge's listener and checks the
 // bridge's proof first, so the launcher never hands a box to an impostor that
-// happens to hold the port.
-stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, timeout := STREAM_HANDSHAKE_TIMEOUT) -> (ok: bool, reason: string) {
+// happens to hold the port. The whole exchange must finish by `deadline`.
+stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, deadline: time.Time) -> (ok: bool, reason: string) {
 	if instance_id == "" || len(instance_id) > STREAM_MAX_INSTANCE || token_hash == "" do return false, "bad launch identity"
-	stream_set_timeout(s, timeout)
 	cn: [STREAM_NONCE_BYTES]byte
 	crypto.rand_bytes(cn[:])
 	hello := make([]byte, len(STREAM_MAGIC) + 2 + len(instance_id) + STREAM_NONCE_BYTES, context.temp_allocator)
@@ -126,7 +146,7 @@ stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 	copy(hello[len(STREAM_MAGIC) + 2 + len(instance_id):], cn[:])
 	if !send_all(s, hello) do return false, "bridge went away"
 	reply: [STREAM_NONCE_BYTES + STREAM_MAC_BYTES]byte
-	if !recv_all(s, reply[:]) do return false, "no bridge proof (closed or timed out)"
+	if !stream_recv_until(s, reply[:], deadline) do return false, "no bridge proof (closed or timed out)"
 	sn := reply[:STREAM_NONCE_BYTES]
 	want: [STREAM_MAC_BYTES]byte
 	stream_mac(want[:], secret[:], STREAM_LABEL_SERVER, instance_id, token_hash, cn[:], sn)
@@ -135,8 +155,7 @@ stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 	stream_mac(proof[:], secret[:], STREAM_LABEL_CLIENT, instance_id, token_hash, cn[:], sn)
 	if !send_all(s, proof[:]) do return false, "bridge went away"
 	ack: [1]byte
-	if !recv_all(s, ack[:]) || ack[0] != STREAM_OK do return false, "bridge refused the proof"
-	stream_set_timeout(s, 0)
+	if !stream_recv_until(s, ack[:], deadline) || ack[0] != STREAM_OK do return false, "bridge refused the proof"
 	return true, ""
 }
 
@@ -144,9 +163,10 @@ stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 // listener and authenticate. On success the fd is ready to become the box's
 // fd 3; on failure nothing is left open.
 stream_connect :: proc(ip: [4]u8, port: int, secret: ^Stream_Secret, instance_id, token_hash: string, timeout := STREAM_HANDSHAKE_TIMEOUT) -> (s: local_socket.Socket, ok: bool, reason: string) {
+	deadline := stream_deadline(timeout)
 	conn, dialed := stream_dial(ip, port, timeout)
 	if !dialed do return local_socket.INVALID_SOCKET, false, "cannot reach the bridge's stream listener"
-	authed, why := stream_handshake_client(conn, secret, instance_id, token_hash, timeout)
+	authed, why := stream_handshake_client(conn, secret, instance_id, token_hash, deadline)
 	if !authed {
 		local_socket.close(conn)
 		return local_socket.INVALID_SOCKET, false, why
@@ -155,15 +175,20 @@ stream_connect :: proc(ip: [4]u8, port: int, secret: ^Stream_Secret, instance_id
 }
 
 // The secret travels to the VM-side launcher as 64 lowercase hex characters on
-// its stdin (never argv, env or disk).
-stream_secret_to_hex :: proc(s: ^Stream_Secret, allocator := context.temp_allocator) -> string {
+// its stdin (never argv, env or disk). The caller owns `dst` and wipes it with
+// stream_secret_hex_wipe once the bytes are written.
+Stream_Secret_Hex :: [STREAM_SECRET_BYTES * 2]byte
+
+stream_secret_to_hex :: proc(s: ^Stream_Secret, dst: ^Stream_Secret_Hex) {
 	hex := "0123456789abcdef"
-	out := make([]byte, STREAM_SECRET_BYTES * 2, allocator)
 	for b, i in s {
-		out[2 * i] = hex[b >> 4]
-		out[2 * i + 1] = hex[b & 0xf]
+		dst[2 * i] = hex[b >> 4]
+		dst[2 * i + 1] = hex[b & 0xf]
 	}
-	return string(out)
+}
+
+stream_secret_hex_wipe :: proc(h: ^Stream_Secret_Hex) {
+	crypto.zero_explicit(h, size_of(Stream_Secret_Hex))
 }
 
 stream_secret_from_hex :: proc(text: string) -> (s: Stream_Secret, ok: bool) {

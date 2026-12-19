@@ -3,6 +3,7 @@ package sandboxchan
 
 import "core:crypto"
 import "core:crypto/hmac"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -16,12 +17,17 @@ Server_Run :: struct {
 	timeout:       time.Duration,
 	ok:            bool,
 	reason:        string,
+	took:          time.Duration,
+	done:          bool, // atomic
 }
 
 @(private = "file")
 server_start :: proc(r: ^Server_Run) -> ^thread.Thread {
 	return thread.create_and_start_with_poly_data(r, proc(r: ^Server_Run) {
-		r.ok, r.reason = stream_handshake_server(r.sock, &r.secret, r.instance, r.tok, r.timeout if r.timeout > 0 else STREAM_HANDSHAKE_TIMEOUT)
+		started := time.tick_now()
+		r.ok, r.reason = stream_handshake_server(r.sock, &r.secret, r.instance, r.tok, stream_deadline(r.timeout if r.timeout > 0 else STREAM_HANDSHAKE_TIMEOUT))
+		r.took = time.tick_since(started)
+		sync.atomic_store(&r.done, true)
 	})
 }
 
@@ -30,6 +36,9 @@ server_join :: proc(t: ^thread.Thread) {
 	thread.join(t)
 	thread.destroy(t)
 }
+
+@(private = "file")
+client_deadline :: proc() -> time.Time { return stream_deadline(STREAM_HANDSHAKE_TIMEOUT) }
 
 @(test)
 test_stream_handshake_ok_then_frames_flow :: proc(t: ^testing.T) {
@@ -40,7 +49,7 @@ test_stream_handshake_ok_then_frames_flow :: proc(t: ^testing.T) {
 	secret := stream_secret_new()
 	srv := Server_Run{sock = a, secret = secret, instance = "inst_a", tok = "hash_a"}
 	th := server_start(&srv)
-	ok, why := stream_handshake_client(b, &secret, "inst_a", "hash_a")
+	ok, why := stream_handshake_client(b, &secret, "inst_a", "hash_a", client_deadline())
 	server_join(th)
 	testing.expectf(t, ok, "client: %s", why)
 	testing.expectf(t, srv.ok, "server: %s", srv.reason)
@@ -59,7 +68,7 @@ test_stream_handshake_wrong_secret :: proc(t: ^testing.T) {
 	srv := Server_Run{sock = a, secret = stream_secret_new(), instance = "inst_a", tok = "hash_a"}
 	th := server_start(&srv)
 	other := stream_secret_new()
-	ok, why := stream_handshake_client(b, &other, "inst_a", "hash_a")
+	ok, why := stream_handshake_client(b, &other, "inst_a", "hash_a", client_deadline())
 	local_socket.shutdown(b, .Both) // the launcher gives up; the server sees EOF
 	server_join(th)
 	testing.expect(t, !ok && why == "bridge proof does not match", why)
@@ -73,7 +82,7 @@ test_stream_handshake_wrong_instance_or_launch :: proc(t: ^testing.T) {
 		a, b, _ := local_socket.pair()
 		srv := Server_Run{sock = a, secret = secret, instance = "inst_a", tok = "hash_a"}
 		th := server_start(&srv)
-		ok, _ := stream_handshake_client(b, &secret, "inst_b", "hash_a")
+		ok, _ := stream_handshake_client(b, &secret, "inst_b", "hash_a", client_deadline())
 		local_socket.shutdown(b, .Both)
 		server_join(th)
 		testing.expect(t, !ok, "client fails")
@@ -86,7 +95,7 @@ test_stream_handshake_wrong_instance_or_launch :: proc(t: ^testing.T) {
 		a, b, _ := local_socket.pair()
 		srv := Server_Run{sock = a, secret = secret, instance = "inst_a", tok = "hash_new"}
 		th := server_start(&srv)
-		ok, why := stream_handshake_client(b, &secret, "inst_a", "hash_old")
+		ok, why := stream_handshake_client(b, &secret, "inst_a", "hash_old", client_deadline())
 		local_socket.shutdown(b, .Both)
 		server_join(th)
 		testing.expect(t, !ok && why == "bridge proof does not match", why)
@@ -196,10 +205,12 @@ test_stream_tcp_listen_dial_accept :: proc(t: ^testing.T) {
 @(test)
 test_stream_connect_and_secret_hex :: proc(t: ^testing.T) {
 	secret := stream_secret_new()
-	hex := stream_secret_to_hex(&secret)
-	testing.expect_value(t, len(hex), 64)
-	back, ok := stream_secret_from_hex(hex)
+	hex: Stream_Secret_Hex
+	stream_secret_to_hex(&secret, &hex)
+	back, ok := stream_secret_from_hex(string(hex[:]))
 	testing.expect(t, ok && back == secret, "hex round trip")
+	stream_secret_hex_wipe(&hex)
+	testing.expect(t, hex == Stream_Secret_Hex{}, "hex copy wiped")
 	BAD_HEX :: [?]string{"", "00", "zz00000000000000000000000000000000000000000000000000000000000000", "ABCDEF0000000000000000000000000000000000000000000000000000000000"}
 	for bad in BAD_HEX {
 		_, bok := stream_secret_from_hex(bad)
@@ -214,7 +225,7 @@ test_stream_connect_and_secret_hex :: proc(t: ^testing.T) {
 		conn, ready, _ := stream_accept(l, 2 * time.Second)
 		if !ready do return
 		r.sock = conn
-		r.ok, r.reason = stream_handshake_server(conn, &r.secret, r.instance, r.tok)
+		r.ok, r.reason = stream_handshake_server(conn, &r.secret, r.instance, r.tok, stream_deadline(STREAM_HANDSHAKE_TIMEOUT))
 	})
 	c, cok, why := stream_connect({127, 0, 0, 1}, port, &back, "inst_c", "h")
 	server_join(th)
@@ -223,4 +234,58 @@ test_stream_connect_and_secret_hex :: proc(t: ^testing.T) {
 	if srv.sock != 0 do local_socket.close(srv.sock)
 	_, nok, nwhy := stream_connect({127, 0, 0, 1}, port, &back, "inst_c", "h", 300 * time.Millisecond)
 	testing.expectf(t, !nok, "nobody accepts: %s", nwhy)
+}
+
+// The handshake limit is one absolute deadline, not a per-recv timeout: a peer
+// without the secret that drips the hello one byte at a time is cut off when
+// the deadline passes, not after (bytes x timeout). Over TCP loopback, as the
+// bridge listener sees it.
+@(test)
+test_stream_handshake_dripped_hello_is_bounded :: proc(t: ^testing.T) {
+	l, port, listening := stream_listen_loopback()
+	if !testing.expect(t, listening, "listening") do return
+	defer local_socket.close(l)
+	c, dialed := stream_dial({127, 0, 0, 1}, port, time.Second)
+	if !testing.expect(t, dialed, "dialed") do return
+	defer local_socket.close(c)
+	conn, ready, _ := stream_accept(l, time.Second)
+	if !testing.expect(t, ready, "accepted") do return
+	defer local_socket.close(conn)
+	srv := Server_Run{sock = conn, secret = stream_secret_new(), instance = "inst_a", tok = "h", timeout = 300 * time.Millisecond}
+	th := server_start(&srv)
+	// 10 + 6 + 32 hello bytes at 50 ms each would take 2.4 s.
+	hello := "HAMSBX01\x00\x06inst_a"
+	sent := 0
+	for !sync.atomic_load(&srv.done) && sent < 48 {
+		b := [1]byte{hello[sent] if sent < len(hello) else 0}
+		if !send_all(c, b[:]) do break
+		sent += 1
+		time.sleep(50 * time.Millisecond)
+	}
+	server_join(th)
+	testing.expect(t, !srv.ok, "dripper refused")
+	testing.expectf(t, srv.took < 900 * time.Millisecond, "ended by the 300 ms deadline, took %v (%d bytes dripped)", srv.took, sent)
+	testing.expectf(t, sent < 20, "cut off mid-hello, %d bytes sent", sent)
+}
+
+// stream_deadline never extends past not_after (the bridge listener's own
+// deadline), and the client side is bounded the same way: a bridge that never
+// answers ends the client's handshake at its deadline.
+@(test)
+test_stream_deadline_caps_and_client_bound :: proc(t: ^testing.T) {
+	limit := time.time_add(time.now(), 200 * time.Millisecond)
+	d := stream_deadline(STREAM_HANDSHAKE_TIMEOUT, limit)
+	testing.expect(t, d == limit, "capped by not_after")
+	far := time.time_add(time.now(), time.Hour)
+	d2 := stream_deadline(100 * time.Millisecond, far)
+	testing.expect(t, time.diff(d2, far) > 0, "timeout wins when earlier")
+
+	a, b, _ := local_socket.pair()
+	defer local_socket.close(a)
+	defer local_socket.close(b)
+	secret := stream_secret_new()
+	started := time.tick_now()
+	ok, why := stream_handshake_client(b, &secret, "inst_a", "h", stream_deadline(STREAM_HANDSHAKE_TIMEOUT, limit))
+	testing.expect(t, !ok && why == "no bridge proof (closed or timed out)", why)
+	testing.expectf(t, time.tick_since(started) < 900 * time.Millisecond, "client bounded, took %v", time.tick_since(started))
 }

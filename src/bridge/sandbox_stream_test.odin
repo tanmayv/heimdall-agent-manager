@@ -60,7 +60,7 @@ LOOPBACK :: [4]u8{127, 0, 0, 1}
 stream_dial_and_prove :: proc(port: int, secret: ^sandboxchan.Stream_Secret, instance, tok: string) -> (local_socket.Socket, bool) {
 	c, dialed := sandboxchan.stream_dial(LOOPBACK, port, time.Second)
 	if !dialed do return local_socket.INVALID_SOCKET, false
-	ok, _ := sandboxchan.stream_handshake_client(c, secret, instance, tok, time.Second)
+	ok, _ := sandboxchan.stream_handshake_client(c, secret, instance, tok, sandboxchan.stream_deadline(time.Second))
 	if !ok {
 		local_socket.close(c)
 		return local_socket.INVALID_SOCKET, false
@@ -189,12 +189,16 @@ test_sandbox_stream_deadline_and_cancel :: proc(t: ^testing.T) {
 	sandbox_event_observer = stream_observe
 	stream_events_reset()
 
+	defer bridge_sandbox_forget_launch("inst_mr1_late")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_late", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
 	port, _, opened := bridge_sandbox_stream_open("inst_mr1_late", "k", "", "", deadline = 300 * time.Millisecond)
 	if !testing.expect(t, opened, "open") do return
 	testing.expect(t, stream_events_wait("launch_failed|inst_mr1_late|failed|", "never connected"), "deadline reported")
 	_, dialed := sandboxchan.stream_dial(LOOPBACK, port, 300 * time.Millisecond)
 	testing.expect(t, !dialed, "listener closed after the deadline")
 
+	defer bridge_sandbox_forget_launch("inst_mr1_stop")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_stop", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
 	port2, _, opened2 := bridge_sandbox_stream_open("inst_mr1_stop", "k", "", "")
 	if !testing.expect(t, opened2, "open 2") do return
 	bridge_sandbox_stream_cancel("inst_mr1_stop")
@@ -221,9 +225,10 @@ test_sandbox_stream_reopen_supersedes :: proc(t: ^testing.T) {
 	stream_events_reset()
 
 	defer bridge_sandbox_forget_launch("inst_mr1_re")
-	bridge_sandbox_register_launch({instance_id = "inst_mr1_re", token_hash = "k2", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
 	defer bridge_sandbox_channel_close("inst_mr1_re")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_re", token_hash = "k1", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
 	p1, s1, o1 := bridge_sandbox_stream_open("inst_mr1_re", "k1", "", "")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_re", token_hash = "k2", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
 	p2, s2, o2 := bridge_sandbox_stream_open("inst_mr1_re", "k2", "", "")
 	if !testing.expect(t, o1 && o2 && p1 != p2, "two listeners") do return
 	start := time.tick_now()
@@ -241,4 +246,78 @@ test_sandbox_stream_reopen_supersedes :: proc(t: ^testing.T) {
 	// Keep the launcher's end open: closing it ends the channel (EOF).
 	defer local_socket.close(c)
 	testing.expect(t, stream_wait_live("inst_mr1_re", true), "adopted")
+}
+
+// Late connection: a dialer accepted just before the listener's deadline gets
+// only the time that is left, so it can never be adopted after the deadline.
+// Here a connection made right away stalls (no hello); the listener still ends
+// at its 400 ms deadline (not the 5 s handshake limit), the launch fails, and a
+// genuine launcher arriving afterwards finds nothing to dial.
+@(test)
+test_sandbox_stream_late_connection_ends_at_the_deadline :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved := sandbox_event_observer
+	defer sandbox_event_observer = saved
+	sandbox_event_observer = stream_observe
+	stream_events_reset()
+
+	defer bridge_sandbox_forget_launch("inst_mr1_drip")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_drip", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
+	defer bridge_sandbox_channel_close("inst_mr1_drip")
+	started := time.tick_now()
+	port, secret, opened := bridge_sandbox_stream_open("inst_mr1_drip", "k", "", "", deadline = 400 * time.Millisecond)
+	if !testing.expect(t, opened, "open") do return
+	staller, dialed := sandboxchan.stream_dial(LOOPBACK, port, time.Second)
+	if !testing.expect(t, dialed, "staller connected") do return
+	defer local_socket.close(staller)
+	// Keep dripping bytes of a valid-looking hello: each byte must not buy time.
+	hello := "HAMSBX01\x00\x0dinst_mr1_drip"
+	for i in 0 ..< len(hello) {
+		if stream_events_count("launch_failed|inst_mr1_drip|", "") > 0 do break
+		b := [1]byte{hello[i]}
+		if !sandboxchan.send_all(staller, b[:]) do break
+		time.sleep(50 * time.Millisecond)
+	}
+	testing.expect(t, stream_events_wait("launch_failed|inst_mr1_drip|failed|", "", 2 * time.Second), "launch failed")
+	testing.expectf(t, time.tick_since(started) < 1500 * time.Millisecond, "listener ended by its deadline, took %v", time.tick_since(started))
+	testing.expect(t, stream_events_wait("capability_refused|inst_mr1_drip|refused|", "stream_handshake"), "stalled handshake audited")
+	_, late := stream_dial_and_prove(port, &secret, "inst_mr1_drip", "k")
+	testing.expect(t, !late, "nothing to dial after the deadline")
+	testing.expect(t, !bridge_sandbox_channel_live("inst_mr1_drip"), "no channel")
+}
+
+// The transport is part of the launch: a stream listener opens only for a
+// pending launch with this key, a socketpair attach cannot claim a launch that
+// selected the stream, and a stream attach cannot claim a socketpair launch.
+@(test)
+test_sandbox_stream_transport_is_selected_per_launch :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved := sandbox_event_observer
+	defer sandbox_event_observer = saved
+	sandbox_event_observer = stream_observe
+	stream_events_reset()
+
+	_, _, none := bridge_sandbox_stream_open("inst_mr1_none", "k", "", "")
+	testing.expect(t, !none, "no listener without a registered launch")
+
+	defer bridge_sandbox_forget_launch("inst_mr1_tp")
+	bridge_sandbox_register_launch({instance_id = "inst_mr1_tp", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
+	_, _, wrong_key := bridge_sandbox_stream_open("inst_mr1_tp", "other", "", "")
+	testing.expect(t, !wrong_key, "no listener for another launch key")
+	_, stream_on_pair := bridge_sandbox_claim_attach("inst_mr1_tp", "k", transport = .Stream_Authenticated)
+	testing.expect(t, !stream_on_pair, "a socketpair launch refuses a stream attach")
+
+	_, _, opened := bridge_sandbox_stream_open("inst_mr1_tp", "k", "", "")
+	if !testing.expect(t, opened, "open") do return
+	defer bridge_sandbox_stream_cancel("inst_mr1_tp")
+	_, pair_on_stream := bridge_sandbox_claim_attach("inst_mr1_tp", "k")
+	testing.expect(t, !pair_on_stream, "a stream launch refuses a socketpair attach")
+
+	// Stop: the launch goes before the listener, so a handshake finishing in
+	// between has nothing to claim.
+	bridge_sandbox_forget_launch("inst_mr1_tp")
+	_, after_stop := bridge_sandbox_claim_attach("inst_mr1_tp", "k", transport = .Stream_Authenticated)
+	testing.expect(t, !after_stop, "nothing to claim after stop")
 }

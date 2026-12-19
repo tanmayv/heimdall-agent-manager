@@ -25,9 +25,16 @@ import sandboxchan "odin_test:lib/sandboxchan"
 //                          (capability profile, tunnels, audit) is unchanged.
 //                          M3's remote endpoint reuses this with TLS-PSK.
 //
-// Bounds on the listener: it accepts until SANDBOX_STREAM_DEADLINE, handles one
-// dialer at a time (each with the handshake's own 5 s limit), gives up after
-// SANDBOX_STREAM_MAX_FAILURES failed handshakes, and closes for good after the
+// The transport is chosen per launch on its registry entry (zero value
+// .Socketpair, so Linux launches are unchanged); bridge_sandbox_stream_open
+// selects .Stream_Authenticated, and an attach over the other transport is
+// refused.
+//
+// Bounds on the listener: it lives until SANDBOX_STREAM_DEADLINE, handles one
+// dialer at a time, and each handshake must finish within
+// STREAM_HANDSHAKE_TIMEOUT as one absolute deadline that never extends past the
+// listener's own (a dialer dripping bytes gains nothing). It gives up after
+// SANDBOX_STREAM_MAX_FAILURES failed handshakes and closes for good after the
 // first success, so a second connection is refused by the kernel. Every failed
 // handshake is a capability_refused event; a listener that ends without a
 // channel is a launch_failed event.
@@ -57,12 +64,14 @@ sandbox_streams_mutex: sync.Mutex
 @(private = "file")
 sandbox_streams: map[string]^Sandbox_Stream_Listener
 
-// bridge_sandbox_stream_open starts the one-shot listener for a registered
-// launch and returns the port and the secret for the VM-side launcher. The
-// caller hands the secret over on the launcher's stdin and wipes its copy.
-// Opening again for the same instance cancels the earlier listener.
+// bridge_sandbox_stream_open selects the stream transport for a registered,
+// pending launch (this launch key), starts its one-shot listener and returns
+// the port and the secret for the VM-side launcher. The caller hands the
+// secret over on the launcher's stdin and wipes its copy. Opening again for the
+// same instance cancels the earlier listener. Fails when no such launch exists.
 bridge_sandbox_stream_open :: proc(instance_id, token_hash, chain_id, project_id: string, deadline := SANDBOX_STREAM_DEADLINE) -> (port: int, secret: sandboxchan.Stream_Secret, ok: bool) {
 	if instance_id == "" || token_hash == "" do return
+	if !bridge_sandbox_select_transport(instance_id, token_hash, .Stream_Authenticated) do return
 	listener, p, listening := sandboxchan.stream_listen_loopback()
 	if !listening do return
 	heap := runtime.heap_allocator()
@@ -121,7 +130,8 @@ sandbox_stream_serve :: proc(l: ^Sandbox_Stream_Listener) {
 			local_socket.close(conn)
 			break
 		}
-		authed, why := sandboxchan.stream_handshake_server(conn, &l.secret, l.instance_id, l.token_hash)
+		// One absolute deadline for the whole handshake, never past the listener's.
+		authed, why := sandboxchan.stream_handshake_server(conn, &l.secret, l.instance_id, l.token_hash, sandboxchan.stream_deadline(sandboxchan.STREAM_HANDSHAKE_TIMEOUT, l.deadline))
 		if !authed {
 			local_socket.close(conn)
 			l.failures += 1
@@ -137,7 +147,13 @@ sandbox_stream_serve :: proc(l: ^Sandbox_Stream_Listener) {
 		// can connect while (or after) it is adopted.
 		local_socket.close(l.listener)
 		l.listener = local_socket.INVALID_SOCKET
-		if bridge_sandbox_attach(conn, Bridge_Local_Agent_Token_Record{agent_instance_id = l.instance_id, token_hash = l.token_hash}) {
+		// A stop or relaunch may have landed during the handshake. forget_launch
+		// removes the launch before cancelling, so claim_attach below also refuses.
+		if sync.atomic_load(&l.cancelled) {
+			local_socket.close(conn)
+			break
+		}
+		if bridge_sandbox_attach(conn, Bridge_Local_Agent_Token_Record{agent_instance_id = l.instance_id, token_hash = l.token_hash}, .Stream_Authenticated) {
 			outcome = ""
 		} else {
 			local_socket.close(conn)

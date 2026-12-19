@@ -37,12 +37,16 @@ stream_parse_ip4 :: proc(s: string) -> (ip: [4]u8, ok: bool) {
 }
 
 // stream_listen_loopback binds 127.0.0.1:<ephemeral> with a backlog of one and
-// returns the listener and its port. The listener is close-on-exec.
+// returns the listener and its port. The listener is close-on-exec and
+// non-blocking: a queued connection reset between poll and accept must not
+// leave accept() blocked past the deadline (BSD/macOS drop it from the queue).
 stream_listen_loopback :: proc() -> (listener: local_socket.Socket, port: int, ok: bool) {
 	fd := posix.socket(.INET, .STREAM, .TCP)
 	if fd < 0 do return local_socket.INVALID_SOCKET, 0, false
 	defer if !ok do posix.close(fd)
 	_ = posix.fcntl(fd, .SETFD, posix.FD_CLOEXEC)
+	flags := posix.fcntl(fd, .GETFL)
+	if flags < 0 || posix.fcntl(fd, .SETFL, flags | i32(posix.O_NONBLOCK)) < 0 do return
 	sa := stream_sockaddr({127, 0, 0, 1}, 0)
 	if posix.bind(fd, (^posix.sockaddr)(&sa), posix.socklen_t(size_of(sa))) != .OK do return
 	if posix.listen(fd, 1) != .OK do return
@@ -63,8 +67,20 @@ stream_accept :: proc(listener: local_socket.Socket, timeout: time.Duration) -> 
 	if n == 0 do return local_socket.INVALID_SOCKET, false, true
 	if .NVAL in pfd.revents || .ERR in pfd.revents do return local_socket.INVALID_SOCKET, false, false
 	fd := posix.accept(listener, nil, nil)
-	if fd < 0 do return local_socket.INVALID_SOCKET, false, posix.errno() == .EINTR || posix.errno() == .ECONNABORTED
+	if fd < 0 {
+		#partial switch posix.errno() {
+		case .EAGAIN, .EINTR, .ECONNABORTED:
+			return local_socket.INVALID_SOCKET, false, true // the queued peer went away: not ready
+		}
+		return local_socket.INVALID_SOCKET, false, false
+	}
 	_ = posix.fcntl(fd, .SETFD, posix.FD_CLOEXEC)
+	// macOS accepted sockets inherit O_NONBLOCK from the listener; the channel
+	// code expects a blocking fd.
+	if flags := posix.fcntl(fd, .GETFL); flags < 0 || posix.fcntl(fd, .SETFL, flags & ~i32(posix.O_NONBLOCK)) < 0 {
+		posix.close(fd)
+		return local_socket.INVALID_SOCKET, false, true
+	}
 	return fd, true, true
 }
 
