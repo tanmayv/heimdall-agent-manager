@@ -452,7 +452,7 @@ ctl_sandbox_launch_vm :: proc(vm: Ctl_Sandbox_VM, instance, container, log_dir: 
 	_ = posix.signal(.SIGHUP, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
 	_ = posix.signal(.SIGINT, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
 	command := ctl_sandbox_vm_ssh_args(vm, true, ctl_sandbox_vm_launch_remote(vm, sock_name, podman_command))
-	stopper := Ctl_Sandbox_Stopper{podman = vm.podman, container = container}
+	stopper := Ctl_Sandbox_Stopper{podman = vm.podman, container = container, pre_stop = ctl_sandbox_pre_stop_request}
 	run := ctl_sandbox_run(command, wall, stopper = stopper)
 	// vm-hold exits once vm-launch took the channel (or after its own wait).
 	if state, werr := os.process_wait(hold, 2 * time.Second); werr != nil || !state.exited {

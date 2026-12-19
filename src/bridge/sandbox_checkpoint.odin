@@ -6,8 +6,8 @@ package main
 //   timer:      every SANDBOX_CHECKPOINT_TIMER_MS while a work box is seeded,
 //               only when /work changed (bridge_sandbox_box_checkpoint exits 3
 //               on an unchanged tree).
-//   wall clock: once, SANDBOX_CHECKPOINT_WALL_LEAD_MS before the launch's wall
-//               clock stops the box (the Mac/Linux wrapper owns the stop).
+//   wall clock: the wrapper asks the bridge (agent.sandbox.pre_stop) at its
+//               deadline and waits for this checkpoint before it stops the box.
 //   reap:       at bridge start, before a leftover box is reaped, from the VCS
 //               record persisted at seed time (the in-memory one died with the
 //               old bridge process).
@@ -32,7 +32,6 @@ import "core:time"
 
 SANDBOX_CHECKPOINT_TIMER_MS     :: i64(10 * 60_000)
 SANDBOX_CHECKPOINT_SWEEP_MS     :: i64(60_000)
-SANDBOX_CHECKPOINT_WALL_LEAD_MS :: i64(3 * 60_000)
 
 // ---- persisted records -----------------------------------------------------------
 
@@ -74,6 +73,11 @@ sandbox_write_json_atomic :: proc(path: string, v: any) -> bool {
 }
 
 sandbox_vcs_persist :: proc(instance_id: string, st: Sandbox_Vcs_State) {
+	// Only work boxes have anything to save; others leave no record.
+	if st.review || st.repo == "" {
+		sandbox_vcs_unpersist(instance_id)
+		return
+	}
 	_ = sandbox_write_json_atomic(sandbox_persist_path("sandbox-vcs", instance_id), Sandbox_Vcs_Persisted{
 		task_id = st.task_id, repo = st.repo, start = st.start, base = st.base, placement_workdir = st.placement_workdir, review = st.review,
 	})
@@ -81,6 +85,20 @@ sandbox_vcs_persist :: proc(instance_id: string, st: Sandbox_Vcs_State) {
 
 sandbox_vcs_unpersist :: proc(instance_id: string) {
 	if p := sandbox_persist_path("sandbox-vcs", instance_id); p != "" do _ = os.remove(p)
+}
+
+// sandbox_vcs_persisted_ids: instances with a seed record (temp).
+sandbox_vcs_persisted_ids :: proc() -> []string {
+	out := make([dynamic]string, context.temp_allocator)
+	dir := sandbox_vcs_root("sandbox-vcs")
+	if dir == "" do return out[:]
+	fd, err := os.open(dir)
+	if err != nil do return out[:]
+	defer os.close(fd)
+	entries, rerr := os.read_dir(fd, -1, context.temp_allocator)
+	if rerr != nil do return out[:]
+	for e in entries do if strings.has_suffix(e.name, ".json") do append(&out, strings.clone(e.name[:len(e.name) - len(".json")], context.temp_allocator))
+	return out[:]
 }
 
 // sandbox_vcs_persisted_any: a previous bridge run left at least one seed record.
@@ -160,6 +178,10 @@ bridge_sandbox_restore_checkpoint :: proc(instance_id, task_id, repo, tip: strin
 // nothing changed, a review box, or the box could not be reached).
 bridge_sandbox_checkpoint_now :: proc(instance_id: string, st: Sandbox_Vcs_State, reason: string) -> bool {
 	if st.review || st.repo == "" do return false
+	sync.mutex_lock(&sandbox_box_ops_mutex)
+	defer sync.mutex_unlock(&sandbox_box_ops_mutex)
+	// The box may have been switched to another task since st was read.
+	if cur, has := sandbox_vcs_state_get(instance_id); has && cur.task_id != st.task_id do return false
 	if !bridge_sandbox_box_checkpoint(instance_id) do return false
 	chain, project := bridge_sandbox_launch_scope(instance_id)
 	_, why := bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
@@ -170,43 +192,29 @@ bridge_sandbox_checkpoint_now :: proc(instance_id: string, st: Sandbox_Vcs_State
 
 // ---- the sweep ---------------------------------------------------------------------
 
-Sandbox_Checkpoint_Clock :: struct {
-	last_ms:   i64,  // last timer checkpoint (or first sighting)
-	wall_done: bool, // the pre-wall-clock checkpoint ran for this launch
-	launch_ms: i64,  // which launch wall_done belongs to
-}
+// Box git operations of one instance are serialized: a sweep checkpoint never
+// runs while a lease next is switching the box to another task (seed).
+sandbox_box_ops_mutex: sync.Mutex
 
 @(private = "file")
 sandbox_checkpoint_clock_mutex: sync.Mutex
 @(private = "file")
-sandbox_checkpoint_clocks: map[string]Sandbox_Checkpoint_Clock
+sandbox_checkpoint_clocks: map[string]i64 // instance -> last timer checkpoint (or first sighting)
 
-Sandbox_Checkpoint_Due :: enum { None, Timer, Wall_Clock }
-
-// sandbox_checkpoint_due decides (and claims) the next checkpoint for one box.
-// launch_ms/wall_s: the current launch's start and wall clock (0: unknown).
-sandbox_checkpoint_due :: proc(instance_id: string, now_ms, launch_ms: i64, wall_s: int) -> Sandbox_Checkpoint_Due {
+// sandbox_checkpoint_timer_due claims the instance's next timer checkpoint.
+sandbox_checkpoint_timer_due :: proc(instance_id: string, now_ms: i64) -> bool {
 	sync.mutex_lock(&sandbox_checkpoint_clock_mutex)
 	defer sync.mutex_unlock(&sandbox_checkpoint_clock_mutex)
 	heap := runtime.heap_allocator()
-	if sandbox_checkpoint_clocks == nil do sandbox_checkpoint_clocks = make(map[string]Sandbox_Checkpoint_Clock, heap)
-	c, seen := sandbox_checkpoint_clocks[instance_id]
+	if sandbox_checkpoint_clocks == nil do sandbox_checkpoint_clocks = make(map[string]i64, heap)
+	last, seen := sandbox_checkpoint_clocks[instance_id]
 	if !seen {
-		sandbox_checkpoint_clocks[strings.clone(instance_id, heap)] = Sandbox_Checkpoint_Clock{last_ms = now_ms, launch_ms = launch_ms}
-		c = sandbox_checkpoint_clocks[instance_id]
+		sandbox_checkpoint_clocks[strings.clone(instance_id, heap)] = now_ms
+		return false
 	}
-	if c.launch_ms != launch_ms do c.launch_ms, c.wall_done = launch_ms, false
-	due := Sandbox_Checkpoint_Due.None
-	if wall_s > 0 && launch_ms > 0 && !c.wall_done && now_ms >= launch_ms + i64(wall_s) * 1000 - SANDBOX_CHECKPOINT_WALL_LEAD_MS {
-		c.wall_done = true
-		c.last_ms = now_ms
-		due = .Wall_Clock
-	} else if now_ms - c.last_ms >= SANDBOX_CHECKPOINT_TIMER_MS {
-		c.last_ms = now_ms
-		due = .Timer
-	}
-	sandbox_checkpoint_clocks[instance_id] = c
-	return due
+	if now_ms - last < SANDBOX_CHECKPOINT_TIMER_MS do return false
+	sandbox_checkpoint_clocks[instance_id] = now_ms
+	return true
 }
 
 sandbox_checkpoint_clock_forget :: proc(instance_id: string) {
@@ -225,12 +233,7 @@ bridge_sandbox_checkpoint_sweep :: proc(now_ms: i64) {
 	for id in sandbox_vcs_instances() {
 		st, ok := sandbox_vcs_state_get(id)
 		if !ok || st.review || st.repo == "" do continue
-		launch_ms, wall_s, _ := bridge_sandbox_launch_wall_clock(id)
-		switch sandbox_checkpoint_due(id, now_ms, launch_ms, wall_s) {
-		case .None:
-		case .Timer:      _ = bridge_sandbox_checkpoint_now(id, st, "timer")
-		case .Wall_Clock: _ = bridge_sandbox_checkpoint_now(id, st, "before the wall clock")
-		}
+		if sandbox_checkpoint_timer_due(id, now_ms) do _ = bridge_sandbox_checkpoint_now(id, st, "timer")
 	}
 }
 

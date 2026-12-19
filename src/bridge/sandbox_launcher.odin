@@ -476,12 +476,19 @@ bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Age
 bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: local_socket.Socket) -> Sandbox_Attach_Outcome {
 	method := bridge_local_extract_json_string(line, "method", "")
 	defer bridge_local_free_extracted(method)
-	if method != contracts.SANDBOX_ATTACH_METHOD do return .Not_Attach
+	if method != contracts.SANDBOX_ATTACH_METHOD && method != contracts.SANDBOX_PRE_STOP_METHOD do return .Not_Attach
 	id := bridge_local_extract_json_string(line, "id", "")
 	defer bridge_local_free_extracted(id)
 	if caller == nil || caller.transport != .Unix do return .Refused
 	rec, _, ok := caller_identity_authenticate(caller, "")
 	if !ok do return .Refused
+	if method == contracts.SANDBOX_PRE_STOP_METHOD {
+		checkpointed, allowed := bridge_sandbox_pre_stop(rec.agent_instance_id, rec.token_hash)
+		if !allowed do return .Refused
+		reply := strings.concatenate({bridge_local_response_data(id, `{"checkpointed":true}` if checkpointed else `{"checkpointed":false}`), "\n"}, context.temp_allocator)
+		_ = sandboxchan.send_all(client, transmute([]byte)reply)
+		return .Granted // answered; the caller closes the connection
+	}
 	transport := bridge_local_extract_json_string(line, "transport", "")
 	defer bridge_local_free_extracted(transport)
 	if transport == contracts.SANDBOX_ATTACH_TRANSPORT_STREAM do return bridge_sandbox_grant_stream(id, rec, client)
@@ -495,6 +502,24 @@ bridge_sandbox_try_attach :: proc(line: string, caller: ^Caller_Conn, client: lo
 	reply := strings.concatenate({bridge_local_response_data(id, `{"attached":true}`), "\n"}, context.temp_allocator)
 	if !sandboxchan.send_all(client, transmute([]byte)reply) do bridge_sandbox_channel_close(rec.agent_instance_id)
 	return .Attached
+}
+
+// bridge_sandbox_pre_stop: the wrapper of this launch (process tree and launch
+// key, as for attach) reached its wall clock: checkpoint the box's work now,
+// before the stop (REQ-SBX-RES-3). allowed=false: not this instance's current
+// launch.
+bridge_sandbox_pre_stop :: proc(instance_id, token_hash: string) -> (checkpointed: bool, allowed: bool) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	entry, found := sandbox_launches[instance_id]
+	matches := found && entry.spec.token_hash == token_hash
+	sync.mutex_unlock(&sandbox_launches_mutex)
+	if !matches {
+		fmt.println("bridge sandbox: refused agent.sandbox.pre_stop for instance", instance_id)
+		return false, false
+	}
+	st, seeded := sandbox_vcs_state_get(instance_id)
+	if !seeded do return false, true
+	return bridge_sandbox_checkpoint_now(instance_id, st, "before the wall clock"), true
 }
 
 // sandbox_stream_grant_enabled: only the macOS bridge hands out the
@@ -661,7 +686,15 @@ bridge_sandbox_launch_wall_clock :: proc(instance_id: string) -> (launch_ms: i64
 // clears stale markers). Called once at bridge start, off the start path.
 bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 	if bridge_id == "" do return
-	for id in sandbox_orphan_lister(bridge_id) {
+	listed := sandbox_orphan_lister(bridge_id)
+	// Seed records whose box is already gone (a Mac reboot, a recreated VM)
+	// have nothing left to save: drop them, so later starts stay async.
+	for id in sandbox_vcs_persisted_ids() {
+		alive := false
+		for l in listed do if l == id { alive = true; break }
+		if !alive do sandbox_vcs_unpersist(id)
+	}
+	for id in listed {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
 		// A box still running keeps uncommitted work: checkpoint it first from
 		// the seed record the previous bridge run persisted (R3).
