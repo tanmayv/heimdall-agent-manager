@@ -371,6 +371,23 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Verified on the Mac (2026-12-20, local stack, Podman VM):**
   - Wall clock (`sandbox_wall_clock_s = 180`): the pre-stop checkpoint was taken 1 s before the stop. R2 relaunched the box 30 s later, and the new box had the local commit and the uncommitted file back.
   - Bridge restart: the leftover box was checkpointed before the reap. R2 relaunched it 31 s later, and the new box again had the local commit and the uncommitted file.
+- **Automatic relaunch (REQ-SBX-RES-1, R2):**
+  - When a sandboxed agent that holds a lease stops, the hub parks the lease as `agent_not_running` and decides by itself what happens next (`src/hub/service/taskv2/recovery_sandbox.odin`).
+  - The cause is read from the box's own events (`sandbox_events`, plaintext kind and decision), and only from the run that ended: events since the later of that run's `spawn` and the last automatic restart.
+  - **Restart with backoff:** `stop`/failed (crash), one `limit_hit`/killed (OOM), `limit_hit`/timeout (wall clock), and a reap after a bridge or VM restart. Up to **3 restarts in 30 minutes**, after 30 s, 2 min and 10 min. Host-mode agents keep the single restart after 2 min.
+  - **Wait for the bridge** on `launch_failed`/**unavailable** (the Podman VM is down or its helper is missing). This costs no budget, like an offline bridge. The bridge withdraws `sandbox.podman` while its VM is unhealthy and advertises it again when the VM is back. The hub re-checks every 30 s and restarts the agent once the feature is back; that restart is not counted.
+  - **To the user, with a fix card:**
+    - `launch_failed`/**refused** (credential, policy or mounts): it is deterministic, so it is never retried.
+    - A second OOM kill within 30 minutes.
+    - A spent budget.
+
+    The ticket is parked as `recovery_escalated` with reason `sandbox_launch_refused`, `sandbox_repeated_oom` or `sandbox_restarts_spent`, and the card names it.
+  - Each restart is a `recovery_restarted` task event carrying `sandbox_cause`, and for a counted restart also `sandbox_restart` and `sandbox_restarts_max`. The lost attempt does not count against the task's budget.
+  - **Soloists:** when the same durable agent also coordinates the chain from the host, the sandboxed work instance is still restarted itself. It is never treated as the coordinator's own outage.
+  - **Bridge restart:** the start-up reap of a leftover box closes that instance's PTY session (it survives in `ham-pty-host`) and reports the instance `stopped`. The hub then parks the lease and relaunches the agent.
+  - **Verified on the Mac (2026-12-20), with no user action:**
+    - Box killed: blocked in 2 s, restarted at 30 s, attempt 2 leased at 48 s.
+    - Bridge restarted: box reaped, restarted at 30 s, attempt 2 leased at 47 s.
 
 ### 5.8 Hardening and limits (G4, G5)
 - **Container flags:** `--userns=keep-id` (rootless; documented mapping), `--cap-drop=all`, `--security-opt no-new-privileges`, `--read-only` rootfs with tmpfs for `/tmp` and `$HOME`, no `--device`, the default seccomp profile, no Docker or Podman socket.
@@ -547,8 +564,9 @@ flowchart LR
   | Lease placement (`sandbox_required`, soloist leased to a sandboxed instance) | hub taskv2 tests (M1.1) |
 
 - **macOS smoke test:** `scripts/sandbox/smoke-onboarding.py` covers Linux only. On macOS the smoke is a real launch through the bridge, recorded in `docs/spikes/macos-security-checks.txt`. A sandbox-mode chain starts an agent, and it reaches `ready` with no onboarding, trust or login prompt. It runs `ham-ctl agent start-success` and `lease next` through Bash over the channel, and its model calls use the host login.
-- **Results on macOS / Podman VM (MR3, 2026-12-19):** 35/35 pass in each of 3 runs, against a live box launched by the bridge at `c0b8d84ed` (image `localhost/ham-sandbox@sha256:92e40c01…`, 0.5.161, Claude Code 2.1.352, VM 8 GiB). Evidence: `docs/spikes/macos-security-checks.txt`. The Linux results are part of M1.8.
-  - **Open availability bug:** the first egress-proxy request after the box has been idle for about 15–20 s gets no answer (it is never let through). The script retries it once and reports a WARN. Back-to-back requests, `ham-ctl` calls and the model endpoint are unaffected. It is tracked as `task_18f2b2ab54eecb4e`.
+- **Results on macOS / Podman VM (MR3, 2026-12-19; rerun 2026-12-20):** 36/36 pass in each of 3 runs, against a live box launched by the bridge at `5f3e7afb6` (rerun of 2026-12-20, box `inst_18f2beaa8d644e00`; the MR3 runs of 2026-12-19 were at `c0b8d84ed`) (image `localhost/ham-sandbox@sha256:92e40c01…`, 0.5.161, Claude Code 2.1.352, VM 8 GiB). Evidence: `docs/spikes/macos-security-checks.txt`. The Linux results are part of M1.8.
+  - **Unlisted hosts on port 443 are held, not refused.** An earlier run read this as a stall. It is the §5.12 approval flow: the request becomes a `boundary_access` card, and the stream waits up to 120 s for the user. With 3 asks already pending, the request is refused at once. The script checks the deterministic deny on port 80, and accepts held or 403 on 443. When an ask slot is free, the probe raises a **real** `boundary_access` card for the box's user and holds one of the 3 pending asks for up to 120 s: deny it or let it expire. An *always allow* answer would make later runs fail (the check then sees 200).
+  - **Finding: the provider's own background traffic asks too.** Claude Code in the box keeps trying `CONNECT` to `api.anthropic.com` (paths other than the model endpoint), `github.com`, `raw.githubusercontent.com` and `downloads.claude.ai`. Each attempt raises an approval card (at most 10 a minute and 3 pending per box), and those cards crowd out the agent's real requests. Follow-up: silence or route these (see §10).
 
 ## 9. Open decisions (for the user; not decided here)
 1. **Vault custody, before M3.**
@@ -575,6 +593,6 @@ flowchart LR
 | macOS: a same-UID process can race for a box's channel during the launch hand-off in the VM | Documented in §2; the hold is one-shot and at most 30 s; per-launch proof on the hand-off in M3 |
 | macOS: a dead VM kills every box and its unsaved `/work` | VM supervision restarts it; launches fail closed meanwhile; R2/R3 add auto-relaunch and timer checkpoints |
 | macOS: box memory caps exceed the VM's RAM | VM sized 8 GiB for 2–3 busy boxes; the VM's OOM killer may pick any box |
-| Egress-proxy requests hang after the box is idle (seen on macOS; Linux not yet checked) | Fails closed (nothing gets through); agents see a timeout; fix tracked in `task_18f2b2ab54eecb4e` |
+| The provider CLI's background traffic (update checks, telemetry, non-model API paths) raises a stream of approval cards and fills the 3 pending asks | Rate limits (10/min, 3 pending) bound it; follow-up to deny known provider background hosts without a card, or route them, is proposed to the user |
 | macOS: the host login expires during a long run | The bridge re-reads it near expiry; it fails with 401 (never a host fallback) if the host CLI has not refreshed it |
 | Performance (cold clone, image pull) | Alternates make the clone O(1); the image is pre-pulled at bridge start; measured in M1.8 |

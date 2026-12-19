@@ -24,7 +24,7 @@ sandbox_event_kind_valid :: proc(kind: string) -> bool {
 	return false
 }
 
-SANDBOX_EVENT_DECISIONS :: [?]string{"", "allow", "deny", "refused", "ok", "failed", "killed", "timeout", "asked", "revoked"}
+SANDBOX_EVENT_DECISIONS :: [?]string{"", "allow", "deny", "refused", "unavailable", "ok", "failed", "killed", "timeout", "asked", "revoked"}
 
 sandbox_event_decision_valid :: proc(decision: string) -> bool {
 	for d in SANDBOX_EVENT_DECISIONS do if d == decision do return true

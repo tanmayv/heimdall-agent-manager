@@ -370,13 +370,23 @@ sandbox_vm_extract_helper :: proc(vm: ^Sandbox_VM, image_ref: string) -> bool {
 	}
 	vm.helper, vm.helper_sha, vm.image_ref = f[0], f[1], image_ref
 	bridge_sandbox_vm_set(vm^)
-	sync.atomic_store(&sandbox_vm_healthy, true)
+	bridge_sandbox_vm_set_healthy(true)
 	fmt.println("bridge sandbox: Podman VM", vm.machine, "healthy; helper", vm.helper, "sha256", vm.helper_sha)
 	return true
 }
 
 @(private = "file")
 sandbox_vm_monitor_running: bool
+
+// bridge_sandbox_vm_set_healthy flips VM health and, on a change, has the
+// bridge re-advertise its features: sandbox.podman is withdrawn while the VM is
+// down and offered again once it is healthy (the hub's recovery waits for that,
+// REQ-SBX-RES-1). Returns the previous value.
+bridge_sandbox_vm_set_healthy :: proc(healthy: bool) -> bool {
+	was := sync.atomic_exchange(&sandbox_vm_healthy, healthy)
+	if was != healthy do sync.atomic_store(&bridge_acp_features_dirty, true)
+	return was
+}
 
 // bridge_sandbox_vm_monitor_start checks the VM every SANDBOX_VM_MONITOR_EVERY
 // (ssh with the pinned key). A failed check marks it unhealthy (launches fail
@@ -388,9 +398,9 @@ bridge_sandbox_vm_monitor_start :: proc() {
 			time.sleep(SANDBOX_VM_MONITOR_EVERY)
 			vm, _ := bridge_sandbox_vm_snapshot()
 			if vm.ssh_port > 0 && sandbox_vm_ssh_ok(vm) {
-				sync.atomic_store(&sandbox_vm_healthy, true)
+				bridge_sandbox_vm_set_healthy(true)
 			} else {
-				if sync.atomic_exchange(&sandbox_vm_healthy, false) do fmt.println("bridge sandbox: the Podman VM stopped answering; sandbox launches fail until it is back")
+				if bridge_sandbox_vm_set_healthy(false) do fmt.println("bridge sandbox: the Podman VM stopped answering; sandbox launches fail until it is back")
 				_ = bridge_sandbox_vm_ensure_image(vm.image_ref if vm.image_ref != "" else bridge_sandbox_image_ref_configured(), bridge_sandbox_vm_podman_path())
 			}
 			free_all(context.temp_allocator)

@@ -705,6 +705,40 @@ bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
 		// Its chain and project died with the old process; the stop still counts.
 		_ = bridge_sandbox_report_box_end(id, "", "", since_ms = since_ms)
+		// The wrapper's PTY session survived in ham-pty-host, so the start-up
+		// reconcile may keep the instance "running", and its exit (after the
+		// box is gone) is not published for a carried-over session. End the
+		// session and report the instance as exited: the hub then sees
+		// agent_not_running and its recovery relaunches it (REQ-SBX-RES-1).
+		if sandbox_orphan_session_ender != nil do sandbox_orphan_session_ender(id)
+	}
+}
+
+// sandbox_orphan_session_ender ends a reaped box's agent session (seam: tests).
+sandbox_orphan_session_ender: proc(instance_id: string) = sandbox_orphan_end_session_default
+
+@(private = "file")
+sandbox_orphan_end_session_default :: proc(instance_id: string) {
+	socket := pty_host_socket_path()
+	_ = bridge_pty_host_close(socket, instance_id)
+	bridge_sandbox_mark_reaped_instance(instance_id)
+}
+
+// bridge_sandbox_mark_reaped_instance: the instance's process is gone with its
+// box; publish it as stopped. ("failed" needs the PTY child's own exit proof,
+// which a carried-over session no longer has; the reap record is the proof
+// here.) The hub's terminal handling then parks the lease as agent_not_running
+// and its recovery restarts the agent unless a person stopped it.
+bridge_sandbox_mark_reaped_instance :: proc(instance_id: string) {
+	now := bridge_runtime_now_ms()
+	sync.mutex_lock(&bridge_runtime_mutex)
+	defer sync.mutex_unlock(&bridge_runtime_mutex)
+	for &inst in bridge_runtime_instances {
+		if inst.agent_instance_id != instance_id do continue
+		bridge_runtime_set_pty_process_alive_locked(instance_id, false)
+		bridge_runtime_set_status_locked(instance_id, "stopped", "idle", now, true, .pty_reconcile_no_live_child)
+		fmt.println("bridge sandbox: instance", instance_id, "stopped - its box was reaped after a bridge restart")
+		return
 	}
 }
 
@@ -865,7 +899,7 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 	// macOS: fail closed while the Podman VM is down (never a host launch).
 	if sandbox_launch_in_vm && !sync.atomic_load(&sandbox_vm_healthy) {
 		fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
-		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "refused", "the Podman VM is not running")
+		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "unavailable", "the Podman VM is not running")
 		return false
 	}
 	shim_dir := strings.concatenate({strings.trim_right(run_dir, "/"), ".sandbox-bin"}, context.temp_allocator)
@@ -958,12 +992,12 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 		vm, healthy := bridge_sandbox_vm_snapshot()
 		if !healthy {
 			fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
-			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the Podman VM is not running")
+			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "unavailable", "the Podman VM is not running")
 			return nil, .Refused
 		}
 		if vm.helper == "" {
 			fmt.println("bridge sandbox: refused launch of", instance_id, "- the sandbox helper is missing in the Podman VM (image not extracted)")
-			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the sandbox helper is missing in the Podman VM")
+			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "unavailable", "the sandbox helper is missing in the Podman VM")
 			return nil, .Refused
 		}
 		if !bridge_sandbox_vm_mounts_ok(spec, os.get_env("HOME", context.temp_allocator)) {

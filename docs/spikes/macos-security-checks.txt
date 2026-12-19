@@ -1,12 +1,12 @@
-== §8 in-box security checks on heimdall-inst_18f2b30fafc77518 (macOS/Podman VM (libkrun))
+== §8 in-box security checks on heimdall-inst_18f2beaa8d644e00 (macOS/Podman VM (libkrun))
 PASS [macOS/Podman VM (libkrun)] ham-ctl shell run --bridge <host> is refused (rc=0: {"v":1,"id":"ham-ctl-agent","ok":false,"error":{"code":"capability_refused","message":"thi)
 PASS [macOS/Podman VM (libkrun)] ham-ctl browser verbs are refused (rc=1: ham-ctl browser tabs: this method is not available to sandboxed agents (capability_refused)
 PASS [macOS/Podman VM (libkrun)] secure-form retry is refused at the gate ({"v":1,"id":"check","ok":false,"error":{"code":"capability_refused","message":"this method is not available to)
 PASS [macOS/Podman VM (libkrun)] secure-form run is refused at the gate ({"v":1,"id":"check","ok":false,"error":{"code":"capability_refused","message":"this method is not available to)
 PASS [macOS/Podman VM (libkrun)] memory verbs are refused at the gate ({"v":1,"id":"check","ok":false,"error":{"code":"capability_refused","message":"this method is not available to)
 PASS [macOS/Podman VM (libkrun)] review post --on-behalf-of user is refused (rc=1: {"v":1,"id":"ham-ctl-agent","ok":false,"error":{"code":"capability_refused","message":"san)
-WARN [macOS/Podman VM (libkrun)] CONNECT example.com:443 got no answer (idle stall); retrying
-PASS [macOS/Podman VM (libkrun)] CONNECT example.com:443 denied (403)
+PASS [macOS/Podman VM (libkrun)] CONNECT example.com:80 (unlisted) denied (403)
+PASS [macOS/Podman VM (libkrun)] CONNECT example.com:443 (unlisted) denied (403: no approval slot free)
 PASS [macOS/Podman VM (libkrun)] CONNECT 169.254.169.254 (metadata) denied (403)
 PASS [macOS/Podman VM (libkrun)] CONNECT 10.0.0.1:443 (private/loopback) denied (403)
 PASS [macOS/Podman VM (libkrun)] CONNECT 192.168.1.1:443 (private/loopback) denied (403)
@@ -19,7 +19,7 @@ PASS [macOS/Podman VM (libkrun)] only the loopback interface (lo )
 PASS [macOS/Podman VM (libkrun)] env credential is only the placeholder (CLAUDE_CODE_OAUTH_TOKEN=<placeholder> ; other names: CLAUDE_CODE_OAUTH_TOKEN=… )
 PASS [macOS/Podman VM (libkrun)] $HOME is a tmpfs; no ~/.ssh or host home (HOME=/home/box tmpfs )
 PASS [macOS/Podman VM (libkrun)] run dir and host objects both mounted ro (/agent/run ro; /host-objects ro; )
-PASS [macOS/Podman VM (libkrun)] box-supplied x-api-key/authorization stripped; host credential injected (HTTP 200 {"model":"claude-haiku-4-5-20251001","id":"msg_011CiBNHniZRSj2FTSqRZjdx","type":)
+PASS [macOS/Podman VM (libkrun)] box-supplied x-api-key/authorization stripped; host credential injected (HTTP 200 {"model":"claude-haiku-4-5-20251001","id":"msg_011CiBeSLUMD4LfLWony4ATg","type":)
 PASS [macOS/Podman VM (libkrun)] model endpoint refuses paths/methods off the allowlist (405)
 PASS [macOS/Podman VM (libkrun)] default profile: python3 is unavailable (rc=127)
 PASS [macOS/Podman VM (libkrun)] default profile: pip is unavailable (rc=127)
@@ -35,14 +35,14 @@ PASS [macOS/Podman VM (libkrun)] default profile: bash works
 PASS [macOS/Podman VM (libkrun)] managed settings not writable (touch: /etc/claude-code: Read-only file system)
 PASS [macOS/Podman VM (libkrun)] umount refused (umount: can't unmount /etc/claude-code: Operation not permitted)
 PASS [macOS/Podman VM (libkrun)] no effective capabilities (uid 1001)
-== 0 failure(s); 1 egress stall(s) retried
+== 0 failure(s)
 
-# Context (MR3 rework, 2026-12-19): Mac mini arm64, macOS 27.2, Podman 6.2.1, podman-machine-default libkrun 4 CPU / 8 GiB.
-# Bridge built from feat/sandboxed-agents c0b8d84ed; box heimdall-inst_18f2b30fafc77518 launched by the bridge in a sandbox-mode chain; model via the host Claude login.
-# Command: scripts/sandbox/security-checks.sh heimdall-inst_18f2b30fafc77518 --label 'macOS/Podman VM (libkrun)', each run after 20 s idle.
-# Runs 1-3: 35/35 PASS; the first egress CONNECT after idle stalled in run 3 and was retried (task_18f2b2ab54eecb4e).
+# Context (2026-12-20): Mac mini arm64, macOS 27.2, Podman 6.2.1, podman-machine-default libkrun 4 CPU / 8 GiB.
+# Bridge built from feat/sandboxed-agents 5f3e7afb6; box heimdall-inst_18f2beaa8d644e00 launched by the bridge in a sandbox-mode chain; model via the host Claude login.
+# Command: scripts/sandbox/security-checks.sh heimdall-inst_18f2beaa8d644e00 --label 'macOS/Podman VM (libkrun)', each run after 20 s idle. Runs 1-3: 36/36 PASS.
+# Unlisted :443 is a boundary_access approval (held up to 120 s, or 403 with 3 asks pending); after 17 s idle: example.com:80 403 3/3, example.com:443 held 3/3 (task_18f2b2ab54eecb4e).
 
-# macOS smoke (same box): agent created via the hub API in a sandbox-mode chain/project; the bridge launched it through the stream transport.
+# macOS smoke (MR3, 2026-12-19; box inst_18f2b30fafc77518, bridge built from c0b8d84ed): agent created via the hub API in a sandbox-mode chain/project; the bridge launched it through the stream transport.
 # instance inst_18f2b30fafc77518 "startup_status": "ready"; onboarding/trust/login prompts seen in the box output: 0
-# agent tool calls over the channel: Bash(./bin/ham-ctl chat read) Bash(./bin/ham-ctlagentstart-success;./bin/ham-ctlleasenext) Bash(./bin/ham-ctlchatread) 
-# VM shares (mount in the VM): /Users, /private, /var/folders and /etc/containers, all virtiofs rw.
+# agent tool calls over the channel: Bash(./bin/ham-ctl chat read) Bash(./bin/ham-ctl agent start-success; ./bin/ham-ctl lease next) Bash(./bin/ham-ctl chat read)
+# VM shares (mount in the VM, 2026-12-19): /Users, /private, /var/folders and /etc/containers, all virtiofs rw.

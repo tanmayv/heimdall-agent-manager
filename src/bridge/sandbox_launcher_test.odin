@@ -1,6 +1,7 @@
 #+build !windows
 package main
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
@@ -308,6 +309,11 @@ test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
 	@(static) checkpointed: [dynamic]string
 	clear(&checkpointed)
 	sandbox_orphan_checkpointer = proc(id: string, st: Sandbox_Vcs_State) { append(&checkpointed, strings.concatenate({id, ":", st.task_id})) }
+	saved_ender := sandbox_orphan_session_ender
+	defer sandbox_orphan_session_ender = saved_ender
+	@(static) ended: [dynamic]string
+	clear(&ended)
+	sandbox_orphan_session_ender = proc(id: string) { append(&ended, id) }
 	bridge_sandbox_reap_orphans("brg_me")
 	testing.expect_value(t, strings.join(checkpointed[:], ",", context.temp_allocator), "inst_a:task_a") // a review box never exports
 	_, left := sandbox_vcs_load_persisted("inst_a")
@@ -317,6 +323,10 @@ test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
 	checkpointed = nil
 	testing.expect_value(t, asked, "brg_me")
 	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_a,inst_b")
+	// Each reaped box's agent session is ended so the hub sees the exit (R2).
+	testing.expect_value(t, strings.join(ended[:], ",", context.temp_allocator), "inst_a,inst_b")
+	delete(ended)
+	ended = nil
 	clear(&reaped)
 	bridge_sandbox_reap_orphans("") // no bridge id: never lists or reaps another bridge's boxes
 	testing.expect_value(t, len(reaped), 0)
@@ -433,4 +443,48 @@ test_sandbox_launcher_args_golden_matches :: proc(t: ^testing.T) {
 		got, _ := json.marshal(args, {pretty = true}, context.temp_allocator)
 		testing.expectf(t, false, "scripts/sandbox/launcher-args.json is stale; replace it with:\n%s", string(got))
 	}
+}
+
+// A box reaped after a bridge restart takes its agent with it: the instance the
+// start-up reconcile may have kept "running" is published as stopped, so the
+// hub parks its lease and its recovery relaunches it (R2).
+@(test)
+test_sandbox_reaped_instance_is_reported_exited :: proc(t: ^testing.T) {
+	now := bridge_runtime_now_ms()
+	add :: proc(id: string, now: i64, stopping: bool) {
+		sync.mutex_lock(&bridge_runtime_mutex)
+		defer sync.mutex_unlock(&bridge_runtime_mutex)
+		if bridge_runtime_instances == nil do bridge_runtime_instances = make([dynamic]Bridge_Runtime_Instance, runtime.heap_allocator())
+		h := runtime.heap_allocator()
+		append(&bridge_runtime_instances, Bridge_Runtime_Instance{
+			agent_instance_id = strings.clone(id, h), state_seq = 1,
+			runtime_status = strings.clone("running", h), activity_status = strings.clone("idle", h),
+			activity_source = strings.clone("", h), activity_updated_unix_ms = now,
+			last_seen_unix_ms = now, start_success_seen = true, pty_process_alive = true,
+			stopped_intent_unix_ms = now if stopping else 0,
+		})
+	}
+	remove :: proc(id: string) {
+		sync.mutex_lock(&bridge_runtime_mutex)
+		defer sync.mutex_unlock(&bridge_runtime_mutex)
+		for i := len(bridge_runtime_instances) - 1; i >= 0; i -= 1 {
+			inst := bridge_runtime_instances[i]
+			if inst.agent_instance_id != id do continue
+			// runtime_status/activity_status now hold the setter's literals.
+			delete(inst.agent_instance_id, runtime.heap_allocator())
+			ordered_remove(&bridge_runtime_instances, i)
+		}
+	}
+	add("inst_r2_reaped", now, false)
+	add("inst_r2_stopping", now, true)
+	defer remove("inst_r2_reaped")
+	defer remove("inst_r2_stopping")
+	bridge_sandbox_mark_reaped_instance("inst_r2_reaped")
+	bridge_sandbox_mark_reaped_instance("inst_r2_stopping")
+	bridge_sandbox_mark_reaped_instance("inst_r2_unknown") // not tracked: nothing to do
+	a, _ := bridge_runtime_instance_snapshot("inst_r2_reaped")
+	testing.expect_value(t, a.runtime_status, "stopped")
+	testing.expect(t, !a.pty_process_alive, "process marked gone")
+	b, _ := bridge_runtime_instance_snapshot("inst_r2_stopping")
+	testing.expect_value(t, b.runtime_status, "stopped")
 }

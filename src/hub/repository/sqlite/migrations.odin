@@ -1035,6 +1035,7 @@ MIGRATION_389_EXECUTION_MODE :: #load("migrations/389_execution_mode.sql", strin
 MIGRATION_390_SANDBOX_EVENTS :: #load("migrations/390_sandbox_events.sql", string)
 MIGRATION_391_CONTENT_ORIGIN :: #load("migrations/391_content_origin.sql", string)
 MIGRATION_392_SANDBOX_ACCESS_DECISIONS :: #load("migrations/392_sandbox_access_decisions.sql", string)
+MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE :: #load("migrations/393_sandbox_events_unavailable.sql", string)
 
 migration_order :: [?]string {
 	"001_foundation.sql",
@@ -1488,6 +1489,7 @@ migration_order :: [?]string {
 	"390_sandbox_events.sql",
 	"391_content_origin.sql",
 	"392_sandbox_access_decisions.sql",
+	"393_sandbox_events_unavailable.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -2171,6 +2173,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "391_content_origin.sql" do return strings.clone(MIGRATION_391_CONTENT_ORIGIN)
 	if name == "390_sandbox_events.sql" do return strings.clone(MIGRATION_390_SANDBOX_EVENTS)
 	if name == "392_sandbox_access_decisions.sql" do return strings.clone(MIGRATION_392_SANDBOX_ACCESS_DECISIONS)
+	if name == "393_sandbox_events_unavailable.sql" do return strings.clone(MIGRATION_393_SANDBOX_EVENTS_UNAVAILABLE)
 	if name == "389_execution_mode.sql" do return strings.clone(MIGRATION_389_EXECUTION_MODE)
 	if name == "387_extension_version_sync_0_5_160.sql" do return strings.clone(MIGRATION_387_EXTENSION_VERSION_SYNC)
 	if name == "386_extension_version_sync_0_5_159.sql" do return strings.clone(MIGRATION_386_EXTENSION_VERSION_SYNC)

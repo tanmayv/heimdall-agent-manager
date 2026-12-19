@@ -136,7 +136,7 @@ test_sandbox_vm_launch_fails_closed :: proc(t: ^testing.T) {
 	sync.atomic_store(&bridge_sandbox_launcher_available, true)
 	sync.atomic_store(&sandbox_vm_healthy, false)
 	testing.expect(t, !bridge_sandbox_prepare_launch("inst_mr2_down", `{"chain_id":"c","project_id":"p"}`, "hlat_x", "/Users/me/run/x", "claude"), "VM down: prepare refused")
-	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_down|refused|the Podman VM is not running"), "audited")
+	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_down|unavailable|the Podman VM is not running"), "audited")
 
 	d, _ := contracts.provider_descriptor("claude")
 	env := []string{"ANTHROPIC_API_KEY=sk-ant-api03-TEST"}
@@ -144,7 +144,7 @@ test_sandbox_vm_launch_fails_closed :: proc(t: ^testing.T) {
 	defer bridge_sandbox_forget_launch("inst_mr2_spawn")
 	_, down := bridge_sandbox_spawn_argv("inst_mr2_spawn", []string{"claude"}, env, allocator = context.temp_allocator)
 	testing.expect_value(t, down, Sandbox_Spawn_Outcome.Refused)
-	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|refused|the Podman VM is not running"), "spawn refused while down")
+	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|unavailable|the Podman VM is not running"), "spawn refused while down")
 
 	// Healthy VM but no helper extracted from the image: its own audit detail.
 	no_helper := test_vm()
@@ -153,7 +153,7 @@ test_sandbox_vm_launch_fails_closed :: proc(t: ^testing.T) {
 	sync.atomic_store(&sandbox_vm_healthy, true)
 	_, nohelp := bridge_sandbox_spawn_argv("inst_mr2_spawn", []string{"claude"}, env, allocator = context.temp_allocator)
 	testing.expect_value(t, nohelp, Sandbox_Spawn_Outcome.Refused)
-	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|refused|the sandbox helper is missing in the Podman VM"), "helper missing audited")
+	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|unavailable|the sandbox helper is missing in the Podman VM"), "helper missing audited")
 	sync.atomic_store(&sandbox_vm_healthy, false)
 
 	bridge_sandbox_vm_set(test_vm())
@@ -239,4 +239,37 @@ test_sandbox_vm_stream_grant_end_to_end :: proc(t: ^testing.T) {
 test_sandbox_vm_helper_pattern_scoped_to_machine :: proc(t: ^testing.T) {
 	testing.expect_value(t, bridge_sandbox_vm_helper_pattern("podman-machine-default"), "(gvproxy|krunkit|vfkit) .*podman-machine-default")
 	testing.expect_value(t, bridge_sandbox_vm_helper_pattern("a.b+c"), `(gvproxy|krunkit|vfkit) .*a\.b\+c`)
+}
+
+// R2: sandbox.podman is advertised only while the VM is healthy, and a health
+// change has the bridge re-advertise its features (the hub's recovery waits for
+// the feature to come back after a VM restart).
+@(test)
+test_sandbox_vm_health_drives_the_advertised_feature :: proc(t: ^testing.T) {
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved_vm := sandbox_launch_in_vm
+	defer sandbox_launch_in_vm = saved_vm
+	saved_healthy := sync.atomic_load(&sandbox_vm_healthy)
+	defer sync.atomic_store(&sandbox_vm_healthy, saved_healthy)
+	saved_avail := sync.atomic_load(&bridge_sandbox_launcher_available)
+	defer sync.atomic_store(&bridge_sandbox_launcher_available, saved_avail)
+	saved_dirty := sync.atomic_load(&bridge_acp_features_dirty)
+	defer sync.atomic_store(&bridge_acp_features_dirty, saved_dirty)
+	sandbox_launch_in_vm = true
+	sync.atomic_store(&bridge_sandbox_launcher_available, true)
+	sync.atomic_store(&sandbox_vm_healthy, true)
+	testing.expect(t, bridge_sandbox_can_launch(), "healthy VM: advertised")
+	sync.atomic_store(&bridge_acp_features_dirty, false)
+	testing.expect(t, bridge_sandbox_vm_set_healthy(false), "was healthy")
+	testing.expect(t, !bridge_sandbox_can_launch(), "VM down: withdrawn")
+	testing.expect(t, sync.atomic_load(&bridge_acp_features_dirty), "a change re-advertises")
+	sync.atomic_store(&bridge_acp_features_dirty, false)
+	_ = bridge_sandbox_vm_set_healthy(false)
+	testing.expect(t, !sync.atomic_load(&bridge_acp_features_dirty), "no change, no re-advertise")
+	_ = bridge_sandbox_vm_set_healthy(true)
+	testing.expect(t, bridge_sandbox_can_launch() && sync.atomic_load(&bridge_acp_features_dirty), "back: advertised again")
+	sandbox_launch_in_vm = false
+	sync.atomic_store(&sandbox_vm_healthy, false)
+	testing.expect(t, bridge_sandbox_can_launch(), "Linux (no VM): the launcher alone decides")
 }
