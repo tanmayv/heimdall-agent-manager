@@ -403,7 +403,7 @@ ports: [dynamic]App_Port
 
 // app_port_free reports that nothing listens on the loopback port now.
 app_port_free :: proc(port: int) -> bool {
-	listener, err := net.listen_tcp({address = net.IP4_Loopback, port = port})
+	listener, err := bridge_listen_tcp({address = net.IP4_Loopback, port = port})
 	if err != nil do return false
 	net.close(listener)
 	return true
@@ -439,7 +439,7 @@ app_port_reserve :: proc(m: ^Bridge_Shell_Session_Map, run_id, process: string) 
 		unordered_remove(&ports, i)
 	}
 	search: for _ in 0 ..< APP_PORT_ATTEMPTS {
-		listener, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+		listener, err := bridge_listen_tcp({address = net.IP4_Loopback, port = 0})
 		if err != nil do continue
 		bound, bound_err := net.bound_endpoint(listener)
 		net.close(listener)

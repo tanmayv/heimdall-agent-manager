@@ -93,7 +93,8 @@ browser_proxy_service :: proc() {
 			time.sleep(30 * time.Second)
 			continue
 		}
-		socket, err := net.listen_tcp({address = net.IP4_Loopback, port = int(port)})
+		// Close-on-exec: the pty-host daemon started after this must not keep the port.
+		socket, err := bridge_listen_tcp({address = net.IP4_Loopback, port = int(port)})
 		if err != nil {
 			if !reported {
 				fmt.eprintfln("bridge browser: CDP proxy cannot listen on 127.0.0.1:%d yet (%v); retrying. Opening a shared browser session closes a shared browser listening there", port, err)
@@ -131,7 +132,7 @@ browser_proxy_shared_upstream :: proc() -> (u16, bool) {
 
 // Opens a proxy on an ephemeral loopback port (tests).
 browser_proxy_listen :: proc(server: ^Browser_Proxy_Server, upstream: Browser_Proxy_Upstream) -> bool {
-	socket, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
+	socket, err := bridge_listen_tcp({address = net.IP4_Loopback, port = 0})
 	if err != nil do return false
 	bound, bound_err := net.bound_endpoint(socket)
 	if bound_err != nil {
@@ -157,7 +158,7 @@ Browser_Proxy_Client :: struct {
 // Accepts until stopped. Each connection runs on its own thread.
 browser_proxy_serve :: proc(server: ^Browser_Proxy_Server) {
 	for {
-		client, _, err := net.accept_tcp(server.socket)
+		client, _, err := bridge_accept_tcp(server.socket)
 		if sync.atomic_load(&server.stop) {
 			if err == nil do net.close(client)
 			return
