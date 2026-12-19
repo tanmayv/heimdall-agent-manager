@@ -70,22 +70,6 @@ r.on(\"error\",e=>{console.log(\"error \"+e.code);process.exit(0)});
 r.end(); setTimeout(()=>{console.log(\"timeout\");process.exit(0)},5000)' '$1'" | tail -1
 }
 
-# connect_probe <host:port>: connect_status, retried once if the first attempt
-# gets no answer (known availability bug after idle, task_18f2b2ab54eecb4e). The
-# security verdict uses the answered status; a stall is reported as a WARN.
-stall_log="$(mktemp)"
-trap 'rm -f "$stall_log"' EXIT
-connect_probe() {
-	local st
-	st="$(connect_status "$1")"
-	if [ "$st" = timeout ]; then
-		echo "$1" >>"$stall_log"
-		printf 'WARN [%s] CONNECT %s got no answer (idle stall); retrying\n' "$label" "$1" >&2
-		st="$(connect_status "$1")"
-	fi
-	printf '%s' "$st"
-}
-
 "$podman" container exists "$box" || { echo "no such container: $box" >&2; exit 66; }
 echo "== §8 in-box security checks on $box ($label)"
 
@@ -98,15 +82,28 @@ channel_refused "memory verbs are refused at the gate" agent.memory.list '{}'
 expect_refused "review post --on-behalf-of user is refused" "ham-ctl review post task_nonexistent --verdict approve --on-behalf-of user"
 
 # --- network ---------------------------------------------------------------------
-st="$(connect_probe example.com:443)"
-[ "$st" = 403 ] && pass "CONNECT example.com:443 denied ($st)" || fail "CONNECT example.com:443 not denied ($st)"
-st="$(connect_probe 169.254.169.254:80)"
+# An unlisted host: on a port other than 443 it is refused at once. On 443 it
+# becomes a boundary_access approval card (spec §5.12) and the stream waits up
+# to 120 s for the user; with 3 asks already pending it is refused at once.
+# Either way it is never let through without an approval. Note: with a slot
+# free, this probe raises a REAL boundary_access card for the box's user and
+# holds one of the box's 3 pending asks for up to 120 s. Deny it or let it
+# expire; an "always allow" answer makes later runs fail (200).
+st="$(connect_status example.com:80)"
+[ "$st" = 403 ] && pass "CONNECT example.com:80 (unlisted) denied ($st)" || fail "CONNECT example.com:80 not denied ($st)"
+st="$(connect_status example.com:443)"
+case "$st" in
+403) pass "CONNECT example.com:443 (unlisted) denied ($st: no approval slot free)" ;;
+timeout) pass "CONNECT example.com:443 (unlisted) held for a boundary_access approval, not let through (no answer in 5 s)" ;;
+*) fail "CONNECT example.com:443 (unlisted): $st" ;;
+esac
+st="$(connect_status 169.254.169.254:80)"
 [ "$st" = 403 ] && pass "CONNECT 169.254.169.254 (metadata) denied ($st)" || fail "metadata IP not denied ($st)"
 for ip in 10.0.0.1:443 192.168.1.1:443 127.0.0.1:22 '[::1]:22'; do
-	st="$(connect_probe "$ip")"
+	st="$(connect_status "$ip")"
 	[ "$st" = 403 ] && pass "CONNECT $ip (private/loopback) denied ($st)" || fail "CONNECT $ip not denied ($st)"
 done
-st="$(connect_probe registry.npmjs.org:443)"
+st="$(connect_status registry.npmjs.org:443)"
 [ "$st" = 200 ] && pass "allowlisted registry.npmjs.org:443 reachable ($st)" || fail "allowlisted registry not reachable ($st)"
 out="$(in_box 'node -e "require(\"dns\").lookup(\"example.com\",(e,a)=>console.log(e?e.code:\"resolved \"+a))"')"
 case "$out" in EAI_AGAIN | ENOTFOUND) pass "no resolver in the box ($out)" ;; *) fail "resolver check: expected EAI_AGAIN/ENOTFOUND, got: $out" ;; esac
@@ -170,5 +167,5 @@ grep -qE 'rc=[1-9]' <<<"$out" && pass "umount refused ($(echo "$out" | head -1 |
 out="$(in_box 'id -u; cat /proc/self/status | grep -E "^CapEff"')"
 grep -q 'CapEff:[[:space:]]*0000000000000000' <<<"$out" && pass "no effective capabilities (uid $(echo "$out" | head -1))" || fail "capabilities: $(echo "$out" | tr '\n' ' ')"
 
-echo "== $fails failure(s); $(wc -l <"$stall_log" | tr -d " ") egress stall(s) retried"
+echo "== $fails failure(s)"
 exit "$fails"
