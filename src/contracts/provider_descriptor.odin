@@ -196,11 +196,34 @@ Provider_Sandbox_Model :: struct {
 	api_key_env:       string,
 	api_key_header:    string,
 	box_api_key_env:   string,
-	// User-approved for now, behind [bridge].sandbox_model_oauth: the host's
-	// OAuth token (oauth_env) replaces the box's placeholder of the same env as
-	// "Authorization: Bearer <token>".
+	// User-approved, behind [bridge].sandbox_model_oauth (default on): the
+	// host's OAuth token replaces the box's placeholder of oauth_env as
+	// "Authorization: Bearer <token>". Taken from oauth_env in the host launch
+	// env, else from the provider's existing host login (host_login).
 	oauth_env:         string,
 	oauth_placeholder: string,
+	host_login:        Provider_Sandbox_Host_Login,
+}
+
+// Provider_Sandbox_Host_Login says where the provider CLI keeps its own login
+// on the host, so a sandbox can use it with no extra setup. The bridge only
+// READS it (fresh near expiry) and never refreshes or writes it: the host CLI
+// owns the refresh. Empty token_path: the provider has no usable host login.
+Provider_Sandbox_Host_Login :: struct {
+	// The CLI's config dir: config_dir_env from the launch env (a provider
+	// profile), else $HOME/config_dir_default.
+	config_dir_env:      string,
+	config_dir_default:  string,
+	// macOS: a generic-password Keychain item (account = $USER). When
+	// config_dir_env is set, the service gets "-" + the first
+	// keychain_dir_hash_len hex chars of sha256(config dir).
+	keychain_service:      string,
+	keychain_dir_hash_len: int,
+	// Elsewhere (or no Keychain item): a JSON file in the config dir.
+	file:                string,
+	// JSON object paths of the access token and its expiry (epoch ms).
+	token_path:          []string,
+	expiry_path:         []string,
 }
 
 // SANDBOX_MODEL_PLACEHOLDER is what a box holds instead of a credential.
@@ -278,6 +301,14 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			strip_headers = {"authorization", "x-api-key"},
 			api_key_env = "ANTHROPIC_API_KEY", api_key_header = "x-api-key", box_api_key_env = "ANTHROPIC_AUTH_TOKEN",
 			oauth_env = "CLAUDE_CODE_OAUTH_TOKEN", oauth_placeholder = "sk-ant-oat01-PLACEHOLDER-not-a-secret",
+			// Claude Code 2.1.x: Keychain "Claude Code-credentials" (per config
+			// dir: "-<sha256[:8]>"), else <config dir>/.credentials.json.
+			host_login = {
+				config_dir_env = "CLAUDE_CONFIG_DIR", config_dir_default = ".claude",
+				keychain_service = "Claude Code-credentials", keychain_dir_hash_len = 8,
+				file = ".credentials.json",
+				token_path = {"claudeAiOauth", "accessToken"}, expiry_path = {"claudeAiOauth", "expiresAt"},
+			},
 		},
 		model_probe = .Claude_Control,
 		usage_input_excludes_cache = true,

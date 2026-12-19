@@ -841,7 +841,7 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 	if b != nil do mode = bridge_sandbox_boundary_set_credential(b, env, bridge_config.sandbox_model_oauth)
 	if mode == .None {
 		// No usable credential: the box could only stop at a login prompt.
-		fmt.println("bridge sandbox: refused launch of", instance_id, "- no model credential (set the provider's API key in its profile env, or enable [bridge].sandbox_model_oauth with an OAuth token)")
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- no model credential (log in with the provider CLI on this host, or set its API key in the profile env; [bridge].sandbox_model_oauth = false disables the login)")
 		bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "no model credential for the sandbox model endpoint")
 		return nil, .Refused
 	}

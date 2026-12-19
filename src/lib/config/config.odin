@@ -77,8 +77,9 @@ Bridge_Config :: struct {
 	// the HEIMDALL_BRIDGE_PTY_HOST env var.
 	pty_host_runtime: bool,
 	// [bridge].sandbox_model_oauth: the sandbox model endpoint may swap a box's
-	// placeholder for the host's subscription OAuth token (user-approved for now;
-	// API keys are the formal path). Default false.
+	// placeholder for the host's subscription OAuth token, from the launch env or
+	// the provider's existing host login (user decision 2026-12-19: on by
+	// default; API keys still win when set). Default true.
 	sandbox_model_oauth: bool,
 	// REQ-XM-4: serve the local HTTP proxy entry point on the bridge's local
 	// endpoint. ENABLED BY DEFAULT (user decision, 2026-09-21), so this pair
@@ -664,6 +665,7 @@ default_config :: proc() -> Config {
 	cfg.daemon.federation_poll_interval_seconds = 10
 	cfg.daemon.federation_advertised_agent_instance_ids = nil
 	cfg.bridge.fs_read_page_bytes = 16_000
+	cfg.bridge.sandbox_model_oauth = true
 
 	cfg.wrapper.daemon_url = "http://127.0.0.1:49322"
 	cfg.wrapper.credentials_path = "~/.local/share/heimdall/wrapper-credentials.json"

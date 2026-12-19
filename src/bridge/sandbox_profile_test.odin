@@ -108,10 +108,12 @@ test_sandbox_profile_catalog_matches_image :: proc(t: ^testing.T) {
 	testing.expect(t, len(catalog.tools) >= 5, "catalog lists the optional tools")
 	apk_line := ""
 	for line in strings.split_lines(SANDBOX_DOCKERFILE, context.temp_allocator) {
-		if strings.contains(line, "apk add --no-cache ca-certificates git tini") do apk_line = line
+		if strings.contains(line, "apk add --no-cache") && strings.contains(line, " tini ") do apk_line = line
 	}
 	testing.expect(t, apk_line != "", "runtime apk line found")
 	apk_words := strings.fields(apk_line, context.temp_allocator)
+	// Claude Code's Bash tool refuses busybox sh: the box needs bash.
+	testing.expect(t, contains_str(apk_words, "bash"), "the runtime image installs bash")
 	names := make(map[string]bool, context.temp_allocator)
 	for tool in catalog.tools {
 		testing.expectf(t, !(tool.name in names), "%s listed once", tool.name)
