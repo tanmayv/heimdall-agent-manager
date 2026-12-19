@@ -3,8 +3,8 @@
 This drill checks the hosted-process lifecycle ([hosted-processes.md](../hosted-processes.md),
 [shared-browser.md](../shared-browser.md) "Bridge restart") end to end against a real bridge, a real
 `ham-pty-host` and a real Hub, for PTY agents, ACP agents, apps and the shared browser. It was first run
-on 2026-12-18 (section 6) and re-run after the F1-F6 fixes on 2026-12-19 (section 7); the procedure
-below is the one the re-run used.
+on 2026-12-18 (section 6), re-run after the F1-F6 fixes on 2026-12-19 (section 7) and again after the
+N1-N3 fixes the same day (section 8); the procedure below is the one the latest re-run used.
 
 ## 0. Safety rules
 
@@ -33,7 +33,7 @@ below is the one the re-run used.
 | Checkout | a worktree of `main` with REQ-HP-1..7 (hosted core and apps, agents, browser, Hub budgets, spawn_collision, roster-loss hint). Record `git rev-parse HEAD`. |
 | `ham-pty-host` | built **from the same checkout** (REQ-HP-6: daemon identity, spawn meta, `exited_at`) and copied into the bin dir; never an installed one (`local-dev.sh` falls back to an installed bridge's binary when `--bin-dir` has none). |
 | Chrome | `--browser-binary "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`; its profile is derived from the sandbox `data_dir` (`bridge_browser_profile_dir`), and so is its CDP port (`stream_profile_port`). |
-| Ports | **check they are free** (`lsof -nP -iTCP -sTCP:LISTEN`): other local stacks commonly hold 28080-28090, 25173, 49527. The 2026-12-18 run used hub 38081, proxy 38080, UI 35173, OIDC 38090, bridge 49627, endpoint 49628; the 2026-12-19 re-run used 41081/41080/41173/41090 and 49927/49928 (state root `~/.cache/hp8r`). |
+| Ports | **check they are free** (`lsof -nP -iTCP -sTCP:LISTEN`): other local stacks commonly hold 28080-28090, 25173, 49527. The 2026-12-18 run used hub 38081, proxy 38080, UI 35173, OIDC 38090, bridge 49627, endpoint 49628; the 2026-12-19 re-runs used 41081/41080/41173/41090 and 49927/49928 (state root `~/.cache/hp8r`), then 43081/43080/43173/43090 and 49827/49828 (`~/.cache/hp8n`). The agent CDP port is derived from the data dir: read it from the bridge log (`CDP proxy listening on`). |
 | State root | `HEIMDALL_LOCAL_STATE_ROOT=$HOME/.cache/hp8-drill` (short: socket paths over 103 bytes fall back to a hashed `/tmp` path). |
 | Node deps | the approver and the drill client import `tests/` helpers and `ws`: link or install `node_modules` in the checkout (it is git-ignored). |
 
@@ -78,7 +78,7 @@ processes (`ps -axo pid,ppid,pgid,lstart,command | grep -E 'ham-bridge|ham-pty-h
 | Need | How |
 |---|---|
 | user REST calls | sign in like the UI: `hubLogin()` / `sessionHeaders()` from `tests/e2e/hubOidc.mjs` against the dev proxy, `Origin` = the hub's UI origin (CSRF) |
-| the person in the browser | a viewer WebSocket client: `POST /api/v1/me/ws-ticket`, connect `/api/v1/browser/sessions/<id>/view?ticket=…` with that `Origin`, send `{"type":"browser_viewer_control","protocol_version":1,"payload":{"action":"take"}}` and keep the socket open |
+| the person in the browser | a viewer WebSocket client: `POST /api/v1/me/ws-ticket`, connect `/api/v1/browser/sessions/<id>/view?ticket=…` with that `Origin`, send `{"type":"browser_viewer_control","protocol_version":1,"payload":{"action":"take"}}` and keep the socket open. A viewer started inside a `ham-ctl shell run` is killed when that run ends (even under the setsid shim), and the next restart then re-announces the session with holder `none`: start a fresh viewer, or keep the restarts and the viewer in one run |
 | project and provider | `POST /api/v1/projects {name, slug, repo_url: <bare origin>, vcs_kind: "git", default_path: <app checkout>}`, `PUT /api/v1/projects/<id>/bridge-paths/<brg> {path}`, and `POST /api/v1/bridges/<brg>/providers/discover` (until it runs the provider is "not enabled and present") |
 | PTY and ACP agents | `PUT /api/v1/bridges/<brg>/providers/claude {"transport":"pty"}`, `POST /api/v1/agent-instances {agent_id, bridge_id, provider, model, project_id}`; then `{"transport":"acp"}` (the first PUT installs the ACP adapter into the sandbox data dir; retry on `acp_installing`) and create the second. An instance without an override follows the bridge's transport on every start: pin the PTY one with `POST /agent-instances/<id>/reconfigurations {bridge_id, project_id, provider, model, idempotency_key, expected_revision: <configuration_revision>, "runtime_transport":"pty"}` (the full destination and the expected revision are required) |
 | agent commands (`ham-ctl app …`, `ham-ctl browser …`) | the bridge identifies agents by process ancestry, and `POST …/input` needs a vault-sealed payload, so type into the PTY agent through the **drill** daemon: `( printf '!'; sleep 0.8; printf '%s' './bin/ham-ctl <cmd> > out 2>&1'; sleep 0.5; printf '\r' ) \| script -q /dev/null "$DRILL_BIN/ham-pty-host" --socket <drill sock> attach --instance <pty inst>` (Claude Code `!` bash mode: runs as the agent's child, no model turn). The agent's `ham-ctl` is `./bin/ham-ctl` in its run directory (the bash-mode cwd), not on `PATH`. Always pass `--socket`: the default is the main bridge's |
@@ -101,10 +101,10 @@ the app run, its restarts and generation, and the tab holder.
 
 | Step | Action | Pass when |
 |---|---|---|
-| 1 bridge-only restart | `kill -TERM <bridge pid>`; `local-bridge.sh start` | daemon pid unchanged; roster identical (pids, rows); passes `adopted` every kind (an ACP agent the reconcile re-attached may count as `kept`); ACP agent stays `running/ready` (F2); nothing but the new bridge listens on the agent CDP port and `/json/version` answers through it (F3); Hub `run_count`, app run and restarts unchanged; session re-announced with holder `viewer`; a re-attached viewer gets control; agent `browser click`/`type` refused `human_control`, `snapshot` passes. Note the log order of `taking back a session tab` vs `hosted: agent pass`: take-back first can lose the session (iss_18f295096843451d) |
+| 1 bridge-only restart | `kill -TERM <bridge pid>`; `local-bridge.sh start` | daemon pid unchanged; roster identical (pids, rows); passes `adopted` every kind (an ACP agent the reconcile re-attached may count as `kept`); ACP agent stays `running/ready` (F2); nothing but the new bridge listens on the agent CDP port and `/json/version` answers through it (F3); Hub `run_count`, app run and restarts unchanged; session re-announced with holder `viewer`; a re-attached viewer gets control; agent `browser click`/`type` refused `human_control`, `snapshot` passes. Repeat it 5 or more times and note the log order of `taking back a session tab` vs the PTY agent's `agent_hosted_restore` transition (not the `hosted: agent pass` summary, which prints later): take-back first must still keep the session (before the N1 fix, iss_18f295096843451d, it was ended). The app run may read `degraded` for one Hub reconcile (~10 s) when that reconcile lands in the restart gap; restarts and generation must not change. The ACP agent may show `starting` for under a second while the live re-attach completes; `run_count` must not change |
 | 2 kill each | `kill -KILL` the PTY child, the ACP child, the app process, Chrome; poll the Hub | each exit on the Hub within ~1-2 s; `POST …/start` re-wakes each agent; the app restarts once with a new pid and generation, no `spawn_collision`; the next `browser open` launches exactly one Chrome. Kill them one at a time when timing exits: four kills at once delayed the app's exit to ~6 s. Kill the ACP child once after a fresh launch and once after a bridge-only restart: both exits reach the Hub in under a second (`child exited … code 137`, then `acp_error_child_closed`; before the N2 fix, iss_18f295097ebc0773, a re-attached child's exit was never reported) |
 | 3 daemon death | `kill -TERM <bridge>`, `kill -KILL <daemon>`, start the bridge | Chrome dies with the daemon within ~250 ms (F4); the first pass reports every old entry exited (PTY via the roster-loss hint and the Hub probe; the ACP agent `stopped`/`missing_from_pty_roster`, never `blocked`); the app restarts once; agents restart on `/start` with no collision; no `restart_budget_spent`; the next `browser open` launches exactly one Chrome under the new daemon |
-| 4 CDP stall | `kill -STOP` the roster's Chrome; agent `browser open`; `kill -CONT` | the open fails after ~3-4 s (`not launching another browser on its profile`); still one Chrome; after CONT the same Chrome serves. On macOS this stop leaves the daemon unable to signal that Chrome (iss_18f29509942b3855): see teardown |
+| 4 CDP stall | `kill -STOP` the roster's Chrome; agent `browser open`; `kill -CONT` | the open fails after ~3-4 s (`not launching another browser on its profile`); still one Chrome; after CONT the same Chrome serves. Leave that Chrome running: teardown checks that the daemon can still stop it (before the N3 fix, iss_18f29509942b3855, it could not on macOS) |
 | 5 reconcile window | restart the bridge and send SIGSTOP to the daemon **on the `bridge hub runtime ready` log line** (a tight tail loop), send an agent restart (PTY and ACP) and an app restart, `kill -CONT` after ~30 s | agent starts are **held** (`bridge agent start held until the first hosted pass … gate= bridge_reconciling`, F6) and launched once after CONT (`released … requeued= true`); the app restart is refused retriably (`bridge_reconciling`, then `pty_host_unreachable` after ~20 s) and completes after CONT; nothing is marked failed, no `last_error_json` |
 | 5b wedged daemon (F5) | `kill -STOP` the daemon **before** restarting the bridge; agent and app restarts; `kill -CONT` after ~40 s | the bridge is `online` on the Hub within seconds (log: `accepts connections but did not answer a ping within 2000 ms … not replacing it`); the agent start is held (F6), the app start refused with `pty_host_unreachable` after ~20 s; after CONT both complete (agent starts can wait up to ~30 s more for the dependency breaker's cooldown). Before the fix the bridge never reached the Hub |
 
@@ -122,9 +122,10 @@ bridge's group and survives: stop it with `"$DRILL_BIN/ham-pty-host" --socket <d
 it is still there, kill the drill's other leftovers, each checked first. That means the viewer client,
 and Chrome on the drill profile (`ps -ww` shows `--user-data-dir=$B/data/browser-profiles/...`).
 
-A Chrome that was SIGSTOPped in step 4 deadlocks the daemon's `Stop` on macOS (iss_18f29509942b3855).
-The daemon refuses connections but never exits until that Chrome does. `kill -TERM` the Chrome; the
-daemon, its watchdog and crashpad then exit within seconds. Confirm that
+The Chrome that was SIGSTOPped and continued in step 4 must go with the daemon's `stop` (2026-12-19
+after N3: `stop` returned in 0.009 s, daemon, watchdogs and Chrome gone in 1.4 s). If it does not, that is
+a regression of N3 (iss_18f29509942b3855, before the fix `Stop` deadlocked until the Chrome exited):
+record it, then `kill -TERM` that Chrome so the daemon, its watchdog and crashpad exit. Confirm that
 `ps` shows no process with the state root in its command line, that the installed stacks' process list
 matches the one recorded before, and keep `evidence/`.
 
@@ -175,3 +176,23 @@ issues are marked fixed with their commit and the re-drill evidence.
 - **N2** (iss_18f295097ebc0773) After the F2 live re-attach, the ACP child's death is not published (`startup.pty_pid` likely not restored); the Hub keeps `running/ready`.
 - **N3** (iss_18f29509942b3855, pre-existing) macOS `waitid(WEXITED|WNOWAIT)` returns for a stopped child; `pipe_host::wait_child` then blocks in `wait4` holding the child lock, so `signal`/`Stop` deadlock until the child exits.
 - O3 (minor) After step 5 the Hub row of the relaunched ACP agent kept the restore's reason text `pty_reconcile_live_child` although it went running through the new launch.
+
+## 8. Re-run of 2026-12-19 after the N1-N3 fixes (Mac mini, sandboxed local stack)
+
+Checkout `82b2e9af7` (main with N1 78b82e329, N2 6c8ee353e, N3 bdb02f64b + 0d79bf8ae; F1-F6 as in section 7);
+task_18f2a90fea85a407. Evidence: `~/.cache/hp8n/evidence/` on the Mac mini (one directory per step,
+`*.run.txt` transcripts; drill scripts in `~/.cache/hp8n/tools/`, step 1 scored by `score1.sh`). N1-N3 are
+marked fixed with their commits and this evidence. No new finding.
+
+| Step | Result | Findings |
+|---|---|---|
+| setup (F1) | PASS: `--auto-enroll` left only the bridge's own daemon, from `$DRILL_BIN`, in the bridge's group | – |
+| 1 bridge-only restart (x7) | PASS 7/7: daemon unchanged, roster identical, CDP proxy re-listens (F3), ACP `running/ready` with the same `run_count` (F2), app run unchanged; session kept 7/7 with take-back before the PTY restore in 4 runs (N1 fixed) | – |
+| 2 kill each | PASS: exits on the Hub in under 1 s for the PTY child and for the ACP child re-attached by step 1 (N2 fixed; also 0.44 s fresh and 0.45 s after another restart), app restarted once (new pid, gen 2), one Chrome for two opens, no `spawn_collision` | – |
+| 3 daemon death | PASS: Chrome gone within 250 ms (F4); PTY and ACP `stopped`/`missing_from_pty_roster` (F2); app restarted once; `/start` with no collision or budget spend; one Chrome under the new daemon | – |
+| 4 CDP stall | PASS: open refused while stalled, one Chrome, same Chrome serves after CONT | – |
+| 5 reconcile window | PASS: PTY and ACP restarts held and released (`requeued= true`), launched once (F6); app restart `bridge_reconciling`, then `pty_host_unreachable`, then completed; no `last_error_json` | – |
+| 5b wedged daemon | PASS: bridge online at +4.9 s with the daemon frozen (F5); starts completed after CONT | – |
+| teardown | PASS without any manual kill: daemon `stop` 0.009 s, daemon, watchdogs and the step-4 Chrome gone in 1.4 s (N3 fixed); no sandbox process or listener left; production bridges unchanged | – |
+
+- O4 (minor, by design) A Hub app reconcile that lands in a bridge-only restart gap reads every machine away and sets the run `degraded` (`src/hub/service/apps/reconcile.odin:508-513`) until the next pass (~10 s); seen once in 7 restarts, restarts and generation unchanged.
