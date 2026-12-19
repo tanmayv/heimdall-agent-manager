@@ -203,6 +203,10 @@ Sandbox_Launch_Entry :: struct {
 	attached: bool,
 	boundary: ^Sandbox_Boundary, // the registry's reference; the channel takes its own
 	registered_ms: i64, // a box record older than this belongs to an earlier launch
+	// How the box's channel reaches the bridge (sandbox_stream.odin). The zero
+	// value is the Linux socketpair attach; bridge_sandbox_stream_open selects
+	// the authenticated stream. Attach succeeds only over the selected transport.
+	transport: Sandbox_Channel_Transport,
 }
 
 @(private = "file")
@@ -275,15 +279,31 @@ bridge_sandbox_launch_since_ms :: proc(instance_id: string) -> i64 {
 	return 0
 }
 
-// bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch).
+// bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch)
+// and then any stream listener still waiting for its VM-side launcher. The
+// launch goes first so claim_attach is the single gate: a stream handshake
+// that finishes after this point finds no launch to claim.
 bridge_sandbox_forget_launch :: proc(instance_id: string) {
 	sync.mutex_lock(&sandbox_launches_mutex)
-	defer sync.mutex_unlock(&sandbox_launches_mutex)
 	if old, exists := sandbox_launches[instance_id]; exists {
 		delete_key(&sandbox_launches, instance_id)
 		sandbox_launch_spec_free(old.spec)
 		bridge_sandbox_boundary_release(old.boundary)
 	}
+	sync.mutex_unlock(&sandbox_launches_mutex)
+	bridge_sandbox_stream_cancel(instance_id)
+}
+
+// bridge_sandbox_select_transport marks the instance's pending launch (this
+// launch key, not attached yet) as using `transport`. false when there is no
+// such launch.
+bridge_sandbox_select_transport :: proc(instance_id, token_hash: string, transport: Sandbox_Channel_Transport) -> bool {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	entry, ok := &sandbox_launches[instance_id]
+	if !ok || entry.attached || token_hash == "" || entry.spec.token_hash != token_hash do return false
+	entry.transport = transport
+	return true
 }
 
 // bridge_sandbox_launch_boundary returns the pending launch's boundary (not
@@ -372,12 +392,13 @@ bridge_sandbox_pending_launch :: proc(instance_id: string, allocator := context.
 }
 
 // bridge_sandbox_claim_attach marks the launch attached when the caller holds
-// this launch's own key. One-shot: a second attach is refused.
-bridge_sandbox_claim_attach :: proc(instance_id, token_hash: string, allocator := context.temp_allocator) -> (Sandbox_Launch_Spec, bool) {
+// this launch's own key and arrives over the launch's transport. One-shot: a
+// second attach is refused.
+bridge_sandbox_claim_attach :: proc(instance_id, token_hash: string, allocator := context.temp_allocator, transport := Sandbox_Channel_Transport.Socketpair) -> (Sandbox_Launch_Spec, bool) {
 	sync.mutex_lock(&sandbox_launches_mutex)
 	defer sync.mutex_unlock(&sandbox_launches_mutex)
 	entry, ok := &sandbox_launches[instance_id]
-	if !ok || entry.attached || token_hash == "" || entry.spec.token_hash != token_hash do return {}, false
+	if !ok || entry.attached || token_hash == "" || entry.spec.token_hash != token_hash || entry.transport != transport do return {}, false
 	entry.attached = true
 	return sandbox_launch_spec_clone(entry.spec, allocator), true
 }
@@ -393,10 +414,11 @@ bridge_sandbox_retain_boundary :: proc(instance_id: string) -> ^Sandbox_Boundary
 }
 
 // bridge_sandbox_attach claims the caller's launch and adopts `client` as its
-// channel. The caller was authenticated by process tree (the launch root
-// pty-host spawned) and must hold this launch's own token.
-bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Agent_Token_Record) -> bool {
-	spec, ok := bridge_sandbox_claim_attach(rec.agent_instance_id, rec.token_hash)
+// channel. Over .Socketpair the caller was authenticated by process tree (the
+// launch root pty-host spawned); over .Stream_Authenticated by the stream
+// handshake. Either way it must hold this launch's own key.
+bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Agent_Token_Record, transport := Sandbox_Channel_Transport.Socketpair) -> bool {
+	spec, ok := bridge_sandbox_claim_attach(rec.agent_instance_id, rec.token_hash, transport = transport)
 	if !ok do return false
 	b := bridge_sandbox_retain_boundary(spec.instance_id)
 	defer bridge_sandbox_boundary_release(b)
