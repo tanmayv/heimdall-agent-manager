@@ -393,10 +393,14 @@ LAUNCHER_ARGS_GOLDEN :: #load("../../scripts/sandbox/launcher-args.json", string
 @(test)
 test_sandbox_launcher_args_golden_matches :: proc(t: ^testing.T) {
 	d, _ := contracts.provider_descriptor("claude")
+	// A project with no .ninjy/sandbox.json: the default tool profile's masks.
+	b := bridge_sandbox_boundary_new(d.sandbox_model)
+	defer bridge_sandbox_boundary_release(b)
 	spec := Sandbox_Launch_Spec{
 		instance_id = "@INSTANCE@", bridge_id = "@BRIDGE@", image_ref = "@IMAGE@", run_dir = "@RUN_DIR@", shim_dir = "@SHIM_DIR@",
 		seed_path = d.sandbox_seed.path, seed_content = d.sandbox_seed.content, provider_argv = TEST_BOX_ARGV,
 		box_env = bridge_sandbox_box_env(d.sandbox_model, .Api_Key, context.temp_allocator),
+		masked_paths = sandbox_test_masks(b),
 	}
 	args := bridge_sandbox_podman_run_args(spec, context.temp_allocator)
 	golden: []string

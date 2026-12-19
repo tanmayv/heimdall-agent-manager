@@ -211,3 +211,157 @@ test_sandbox_bundle_ingest_refs_all_or_nothing :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(reason, "nothing was written"), "transaction refused: %s", reason)
 	testing.expect(t, !ref_exists(f.host, "refs/sandbox/inst_t/heads/heimdall/task_t"), "the task ref was not written either")
 }
+
+// M2.1 (spec §5.11): the sandbox profile is user-owned. A box commit that adds,
+// changes, deletes or case-aliases .ninjy/sandbox.json is refused with nothing
+// written, even when a later commit reverts it; a symlinked .ninjy replacing the
+// file is refused too (and the loader refuses symlinks on the host).
+@(test)
+test_sandbox_bundle_ingest_refuses_policy_changes :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "policy")
+	if !ok do return
+	defer os.remove_all(f.root)
+	cases := []string{
+		"mkdir -p .ninjy && echo '{\"ham_ctl\":{\"allow\":[\"agent.artifact.create\"]}}' > .ninjy/sandbox.json && git add .ninjy",
+		"mkdir -p .NINJY && echo '{}' > .NINJY/Sandbox.JSON && git add .NINJY",
+		"mkdir -p .ninjy && echo '{}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=b -c user.email=b@b commit -q -m widen && git rm -q -r .ninjy && echo r > r.txt && git add r.txt",
+	}
+	for script, i in cases {
+		branch := fmt.tprintf("heimdall/task_p%d", i)
+		_, _ = sh(f.box, fmt.tprintf("git checkout -q -B %s %s", branch, f.base))
+		head := box_commit(f, script)
+		if !testing.expectf(t, head != "", "case %d committed", i) do continue
+		_, bok := sh(f.box, fmt.tprintf("git bundle create -q '%s/p%d.bundle' refs/heads/%s ^%s", f.out, i, branch, f.base))
+		if !testing.expect(t, bok, "bundle create") do continue
+		staged, reason := bridge_sandbox_bundle_take(f.out, fmt.tprintf("p%d.bundle", i), f.staging)
+		if !testing.expect(t, reason == "", reason) do continue
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_p", fmt.tprintf("task_p%d", i))
+		testing.expectf(t, strings.contains(ireason, ".ninjy/sandbox.json"), "case %d refused: %s", i, ireason)
+		testing.expectf(t, !ref_exists(f.host, fmt.tprintf("refs/sandbox/inst_p/heads/%s", branch)), "case %d: no ref written", i)
+	}
+}
+
+// What the guard must not block: other .ninjy files, and a box branch that
+// merges the USER's own policy change from the host (history the host has).
+// Replacing the user's policy with a symlinked .ninjy is still refused.
+@(test)
+test_sandbox_bundle_ingest_policy_guard_allows_host_history :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "policyok")
+	if !ok do return
+	defer os.remove_all(f.root)
+	ingest :: proc(f: Fixture, branch, bundle, task: string) -> string {
+		_, _ = sh(f.box, fmt.tprintf("git bundle create -q '%s/%s' refs/heads/%s ^%s", f.out, bundle, branch, f.base))
+		staged, reason := bridge_sandbox_bundle_take(f.out, bundle, f.staging)
+		if reason != "" do return reason
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_q", task)
+		return ireason
+	}
+	_, _ = sh(f.box, "git checkout -q -b heimdall/task_q1")
+	_ = box_commit(f, "mkdir -p .ninjy/apps && echo '{}' > .ninjy/apps/x.json && git add .ninjy")
+	r1 := ingest(f, "heimdall/task_q1", "q1.bundle", "task_q1")
+	testing.expectf(t, r1 == "", "another .ninjy file is ordinary work: %s", r1)
+	// The user changes the policy on the host; the box merges it in.
+	_, hok := sh(f.host, "mkdir -p .ninjy && echo '{\"tools\":{\"allow\":[]}}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=u -c user.email=u@u commit -q -m 'user policy'")
+	testing.expect(t, hok, "user commit on the host")
+	_, _ = sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_q2 %s", f.base))
+	_ = box_commit(f, "echo w > w.txt && git add w.txt")
+	_, mok := sh(f.box, "git fetch -q origin HEAD && git -c user.name=b -c user.email=b@b merge -q --no-edit FETCH_HEAD")
+	testing.expect(t, mok, "box merges the host branch")
+	r2 := ingest(f, "heimdall/task_q2", "q2.bundle", "task_q2")
+	testing.expectf(t, r2 == "", "merging the user's own policy change is accepted: %s", r2)
+	// Replacing the user's policy dir with a symlink deletes the file: refused.
+	_, _ = sh(f.box, "git checkout -q -b heimdall/task_q3 heimdall/task_q2")
+	_ = box_commit(f, "git rm -q -r .ninjy && ln -s /tmp .ninjy && git add .ninjy")
+	r3 := ingest(f, "heimdall/task_q3", "q3.bundle", "task_q3")
+	testing.expectf(t, strings.contains(r3, ".ninjy/sandbox.json"), "a symlinked .ninjy replacing the policy is refused: %s", r3)
+}
+
+// Review finding (blocker): history simplification let a merge take the policy
+// from a side branch off an OLDER host commit (a wider policy, or no policy at
+// all = defaults) with no commit listed. The state check refuses both.
+@(test)
+test_sandbox_bundle_ingest_refuses_policy_rollback_by_merge :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "rollback")
+	if !ok do return
+	defer os.remove_all(f.root)
+	// Host history: base (no policy) -> OLD (wide policy) -> BASE2 (user tightens).
+	_, hok := sh(f.host, "mkdir -p .ninjy && echo '{\"egress\":{\"allow\":[\"wide.example\"]}}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=u -c user.email=u@u commit -q -m old && echo '{\"egress\":{\"allow\":[]}}' > .ninjy/sandbox.json && git add .ninjy && git -c user.name=u -c user.email=u@u commit -q -m tighten")
+	testing.expect(t, hok, "host history")
+	old, _ := sh(f.host, "git rev-parse HEAD~1")
+	base2, _ := sh(f.host, "git rev-parse HEAD")
+	old, base2 = strings.trim_space(old), strings.trim_space(base2)
+	_, fok := sh(f.box, "git fetch -q origin HEAD")
+	testing.expect(t, fok, "box sees the host history (as /host-objects gives it)")
+	cases := []struct{ side_from, name: string }{{old, "wide"}, {f.base, "none"}}
+	for c, i in cases {
+		branch := fmt.tprintf("heimdall/task_rb%d", i)
+		script := fmt.tprintf("git checkout -q -B side%d %s && echo s > s%d.txt && git add s%d.txt && git -c user.name=b -c user.email=b@b commit -q -m side && git checkout -q -B %s %s && echo w > w%d.txt && git add w%d.txt && git -c user.name=b -c user.email=b@b commit -q -m work && git -c user.name=b -c user.email=b@b merge -q --no-commit -s ours side%d && (git checkout side%d -- .ninjy 2>/dev/null || git rm -q -r .ninjy) && git -c user.name=b -c user.email=b@b commit -q -m merge",
+			i, c.side_from, i, i, branch, base2, i, i, i, i)
+		_, made := sh(f.box, script)
+		if !testing.expectf(t, made, "case %s crafted", c.name) do continue
+		// The crafted merge really is invisible to the history check alone.
+		hidden, _ := sh(f.box, fmt.tprintf("git rev-list --max-count=1 %s --not %s -- ':(icase).ninjy/sandbox.json'", branch, base2))
+		testing.expectf(t, strings.trim_space(hidden) == "", "case %s: history alone sees nothing (%s)", c.name, hidden)
+		_, bok := sh(f.box, fmt.tprintf("git bundle create -q '%s/rb%d.bundle' refs/heads/%s ^%s", f.out, i, branch, base2))
+		if !testing.expect(t, bok, "bundle create") do continue
+		staged, reason := bridge_sandbox_bundle_take(f.out, fmt.tprintf("rb%d.bundle", i), f.staging)
+		if !testing.expect(t, reason == "", reason) do continue
+		_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_rb", fmt.tprintf("task_rb%d", i))
+		testing.expectf(t, strings.contains(ireason, ".ninjy/sandbox.json"), "case %s refused: %s", c.name, ireason)
+		testing.expectf(t, !ref_exists(f.host, fmt.tprintf("refs/sandbox/inst_rb/heads/%s", branch)), "case %s: no ref written", c.name)
+	}
+}
+
+// Review finding (blocker, round 2): two incomparable merge bases with
+// different policies. Host: R (wide) -> B on a branch tightens (OLDER date);
+// A on main is unrelated (NEWER date, still wide); host HEAD M = merge(A, B)
+// is tight. A box based on A merges B keeping A's wide policy: history and a
+// single merge base (A) both pass, but merging it into M would restore the wide
+// policy. Every base must match: refused. Merging the tight state is accepted.
+@(test)
+test_sandbox_bundle_ingest_policy_criss_cross_bases :: proc(t: ^testing.T) {
+	f, ok := fixture(t, "crisscross")
+	if !ok do return
+	defer os.remove_all(f.root)
+	// Built without fmt: the JSON braces would be read as format syntax.
+	script := `set -e
+g="git -c user.name=u -c user.email=u@u"
+main=$(git rev-parse --abbrev-ref HEAD)
+mkdir -p .ninjy && echo '{"egress":{"allow":["wide.example"]}}' > .ninjy/sandbox.json && git add .ninjy && $g commit -q -m R
+git checkout -q -b tighten
+echo '{"egress":{"allow":[]}}' > .ninjy/sandbox.json && git add .ninjy && GIT_COMMITTER_DATE="2001-01-01T00:00:00" GIT_AUTHOR_DATE="2001-01-01T00:00:00" $g commit -q -m B
+git checkout -q "$main"
+echo a > a.txt && git add a.txt && GIT_COMMITTER_DATE="2030-01-01T00:00:00" GIT_AUTHOR_DATE="2030-01-01T00:00:00" $g commit -q -m A
+$g merge -q --no-edit tighten
+test "$(cat .ninjy/sandbox.json)" = '{"egress":{"allow":[]}}'`
+	_, hok := sh(f.host, script)
+	if !testing.expect(t, hok, "host criss-cross history") do return
+	a, _ := sh(f.host, "git rev-parse HEAD^1")
+	b, _ := sh(f.host, "git rev-parse tighten")
+	a, b = strings.trim_space(a), strings.trim_space(b)
+	_, fok := sh(f.box, "git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'")
+	testing.expect(t, fok, "box sees the host history")
+	// Wide: work on A, merge B but keep A's policy.
+	_, wok := sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_cc1 %s && echo w > w.txt && git add w.txt && git -c user.name=b -c user.email=b@b commit -q -m work && git -c user.name=b -c user.email=b@b merge -q --no-commit %s; git checkout HEAD -- .ninjy && git -c user.name=b -c user.email=b@b commit -q -m merge", a, b))
+	testing.expect(t, wok, "box merge keeping the wide policy")
+	// The graph really has two merge bases (A wide, B tight) with host HEAD.
+	head, _ := sh(f.host, "git rev-parse HEAD")
+	nb, _ := sh(f.box, fmt.tprintf("git merge-base --all heimdall/task_cc1 %s | wc -l", strings.trim_space(head)))
+	testing.expectf(t, strings.trim_space(nb) == "2", "two merge bases (%s)", nb)
+	_, bok := sh(f.box, fmt.tprintf("git bundle create -q '%s/cc1.bundle' refs/heads/heimdall/task_cc1 ^%s", f.out, f.base))
+	if !testing.expect(t, bok, "bundle") do return
+	staged, reason := bridge_sandbox_bundle_take(f.out, "cc1.bundle", f.staging)
+	if !testing.expect(t, reason == "", reason) do return
+	_, ireason := bridge_sandbox_bundle_ingest(f.host, staged, "inst_cc", "task_cc1")
+	testing.expectf(t, strings.contains(ireason, ".ninjy/sandbox.json"), "criss-cross rollback refused: %s", ireason)
+	testing.expect(t, !ref_exists(f.host, "refs/sandbox/inst_cc/heads/heimdall/task_cc1"), "no ref written")
+	// Tight: the same shape, but the merge takes the user's tightened policy.
+	_, tok := sh(f.box, fmt.tprintf("git checkout -q -b heimdall/task_cc2 %s && echo w2 > w2.txt && git add w2.txt && git -c user.name=b -c user.email=b@b commit -q -m work && git -c user.name=b -c user.email=b@b merge -q --no-edit %s", a, b))
+	testing.expect(t, tok, "box merge taking the user's policy")
+	_, b2 := sh(f.box, fmt.tprintf("git bundle create -q '%s/cc2.bundle' refs/heads/heimdall/task_cc2 ^%s", f.out, f.base))
+	if !testing.expect(t, b2, "bundle") do return
+	staged2, reason2 := bridge_sandbox_bundle_take(f.out, "cc2.bundle", f.staging)
+	if !testing.expect(t, reason2 == "", reason2) do return
+	_, ireason2 := bridge_sandbox_bundle_ingest(f.host, staged2, "inst_cc", "task_cc2")
+	testing.expectf(t, ireason2 == "", "merging the user's tightened policy is accepted: %s", ireason2)
+}

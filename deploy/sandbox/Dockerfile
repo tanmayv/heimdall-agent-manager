@@ -8,8 +8,8 @@
 #
 # Contents: a static musl ham-ctl (built exactly like the Hub image and the
 # Nix-free release: pinned native libraries, pinned Odin, build-binaries.sh),
-# the provider CLI (Claude Code, version pinned by build arg), git and CA
-# certificates. It runs as the non-root user `box` (uid 1001). Nothing secret is
+# the provider CLI (Claude Code, version pinned by build arg), git, CA
+# certificates and the optional tools a project's tool profile may enable. It runs as the non-root user `box` (uid 1001). Nothing secret is
 # baked in; the launcher adds the run dir (read-only), the box clone, the
 # channel FDs and a non-secret ~/.claude.json seed at run time (S1 findings).
 #
@@ -56,13 +56,20 @@ ARG HAM_APP_VERSION=
 ARG CLAUDE_CODE_VERSION=2.1.352
 # git: the box clone and bundle export; ca-certificates: TLS through the egress
 # proxy; tini: reaps the CLI's children under `podman run -it`.
+# The optional tools (src/bridge/sandbox_tools.json: python3, ripgrep, jq, make;
+# npm comes with the base) are installed here, and a project's tool profile
+# decides which stay visible: the bridge masks the rest at launch (§5.11).
 # hadolint ignore=DL3018
-RUN apk add --no-cache ca-certificates git tini \
+RUN apk add --no-cache ca-certificates git tini python3 py3-pip ripgrep jq make \
     && npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force \
     && adduser -D -u 1001 -h /home/box -s /bin/sh box \
-    && mkdir -p /agent/run /work /out /host-objects /run/heimdall \
+    && mkdir -p /agent/run /work /out /host-objects /run/heimdall /etc/claude-code \
     && chown box:box /work /out
+# The build fails unless the catalog covers every copy of every optional tool.
+COPY src/bridge/sandbox_tools.json /etc/heimdall/sandbox-tools.json
+COPY scripts/sandbox/check-tools.js /tmp/check-tools.js
+RUN node /tmp/check-tools.js /etc/heimdall/sandbox-tools.json && rm /tmp/check-tools.js
 COPY --from=ctl-builder /out/ham-ctl /usr/local/bin/ham-ctl
 LABEL org.heimdall.version="${HAM_APP_VERSION}" \
       org.heimdall.claude_code="${CLAUDE_CODE_VERSION}" \

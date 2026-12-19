@@ -206,6 +206,49 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 			return nil, fmt.tprintf("tip %s of %s is not a commit in the host repo after indexing", r.sha[:12], r.name)
 		}
 	}
+	// The sandbox profile is user-owned (spec §5.11, REQ-SBX-14): no commit the
+	// box adds may touch the policy file, in any letter case (a case-insensitive
+	// host checkout would read .NINJY/Sandbox.json). History the host already
+	// has (every existing ref) is not re-judged; nothing is written on refusal.
+	// Two checks per tip. History: no new commit touches the file (refuses even
+	// add-then-revert). State (review finding): history simplification lets a
+	// merge take the file from a side branch off an OLDER host commit, so the
+	// policy entries at the tip must equal those at the tip's merge-base with
+	// the host's checked-out branch (where the work merges). That still allows a
+	// box branch that merged the user's own policy change.
+	policy_spec := strings.concatenate({":(icase)", SANDBOX_POLICY_FILE}, context.temp_allocator)
+	for r in list {
+		touched, ok := sandbox_jailed_git(repo, {"rev-list", "--max-count=1", r.sha, "--not", "--all", "--", policy_spec})
+		if !ok do return nil, "cannot check the bundle for sandbox policy changes"
+		if strings.trim_space(touched) != "" {
+			return nil, fmt.tprintf("commit %s changes %s: the sandbox profile is owned by the user and cannot be changed from a box", strings.trim_space(touched)[:12], SANDBOX_POLICY_FILE)
+		}
+		// State rule (review findings, rounds 1-2): merging the tip into the host
+		// branch cannot change the policy when the tip's policy state equals
+		// (a) the host branch's current state (both sides agree), or (b) the
+		// state at EVERY merge base (the box side did not change it; with
+		// criss-cross history git picks one base by date and a recursive merge
+		// uses a virtual base, so one base is not enough). Anything else is a
+		// rollback or a change and is refused.
+		got, gok := sandbox_policy_state(repo, r.sha)
+		head_state, hok := sandbox_policy_state(repo, "HEAD")
+		if !gok || !hok do return nil, "cannot check the bundle for sandbox policy changes"
+		bases, bok := sandbox_jailed_git(repo, {"merge-base", "--all", r.sha, "HEAD"})
+		nbases, bases_agree := 0, true
+		for line in strings.split_lines(bases, context.temp_allocator) {
+			base := strings.trim_space(line)
+			if base == "" do continue
+			if !sandbox_is_sha(base) do return nil, "cannot check the bundle for sandbox policy changes"
+			nbases += 1
+			want, wok := sandbox_policy_state(repo, base)
+			if !wok do return nil, "cannot check the bundle for sandbox policy changes"
+			if want != got do bases_agree = false
+		}
+		if !bok || nbases == 0 do return nil, fmt.tprintf("cannot check %s against the host branch: the tip shares no history with it", SANDBOX_POLICY_FILE)
+		if got != head_state && !bases_agree {
+			return nil, fmt.tprintf("tip %s of %s changes %s relative to the host branch: the sandbox profile is owned by the user and cannot be changed from a box", r.sha[:12], r.name, SANDBOX_POLICY_FILE)
+		}
+	}
 	// One transaction: every ref or none.
 	txn := strings.builder_make(context.temp_allocator)
 	strings.write_string(&txn, "start\n")
@@ -224,6 +267,43 @@ bridge_sandbox_bundle_ingest :: proc(repo, staged, instance_id, task_id: string,
 		}
 	}
 	return list[:], ""
+}
+
+// sandbox_policy_state describes, for commit, every top-level entry named
+// .ninjy in any letter case: a non-tree entry by its mode and object (a
+// symlink or file standing in for the dir), a tree by its sandbox.json entries
+// in any letter case. Two commits with equal states give the host loader the
+// same policy. Other .ninjy files do not count.
+@(private = "file")
+sandbox_policy_state :: proc(repo, commit: string) -> (state: string, ok: bool) {
+	top, tok := sandbox_jailed_git(repo, {"ls-tree", "-z", commit})
+	if !tok do return "", false
+	b := strings.builder_make(context.temp_allocator)
+	for entry in strings.split(top, "\x00", context.temp_allocator) {
+		mode, kind, oid, name, parsed := sandbox_ls_tree_entry(entry)
+		if !parsed || strings.to_lower(name, context.temp_allocator) != ".ninjy" do continue
+		if kind != "tree" {
+			fmt.sbprintf(&b, "%s %s %s %s;", name, mode, kind, oid)
+			continue
+		}
+		inner, iok := sandbox_jailed_git(repo, {"ls-tree", "-z", oid})
+		if !iok do return "", false
+		for e in strings.split(inner, "\x00", context.temp_allocator) {
+			m, k, o, n, p := sandbox_ls_tree_entry(e)
+			if p && strings.to_lower(n, context.temp_allocator) == "sandbox.json" do fmt.sbprintf(&b, "%s/%s %s %s %s;", name, n, m, k, o)
+		}
+	}
+	return strings.to_string(b), true
+}
+
+// sandbox_ls_tree_entry parses "<mode> <type> <oid>\t<name>".
+@(private = "file")
+sandbox_ls_tree_entry :: proc(line: string) -> (mode, kind, oid, name: string, ok: bool) {
+	tab := strings.index_byte(line, '\t')
+	if tab < 0 do return
+	fields := strings.fields(line[:tab], context.temp_allocator)
+	if len(fields) != 3 do return
+	return fields[0], fields[1], fields[2], line[tab + 1:], true
 }
 
 // sandbox_bundle_split_pack streams the pack part of a staged bundle (after the
