@@ -228,7 +228,15 @@ bridge_pty_host_bin :: proc() -> string {
 // the same bridge identity (e.g. across a bridge restart), never another bridge's
 // daemon. Adopting it is correct-by-identity: we never cross-wire two bridges to
 // one daemon, and each bridge owns exactly one daemon serving its own agent set.
+//
+// F1 (iss_18f2559e88918ab5): the `ham-bridge enroll` process never hosts anything.
+// Its short Hub session (vault-key delivery, atomic commit) runs the same hub loop,
+// whose Hub_Connect ACP probe, hello roster and heartbeat stats all come here; it used
+// to exec a ham-pty-host resolved from PATH (enroll is not given the configured
+// binary) and leave it running after the process exited. In that process every caller
+// gets "no host": no daemon is started, adopted, pinged or retired.
 bridge_pty_host_ensure_daemon :: proc() -> (string, bool) {
+	if bridge_hub_is_enroll_only_runtime() do return "", false
 	sync.mutex_lock(&pty_host_daemon_lock)
 	defer sync.mutex_unlock(&pty_host_daemon_lock)
 

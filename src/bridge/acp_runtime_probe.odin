@@ -187,6 +187,7 @@ acp_probe_log :: proc(trigger: ACP_Probe_Trigger, outcome: ACP_Probe_Outcome, pr
 // starts at most one background probe when the daemon epoch moved since the last
 // probe, or a scheduled retry is due. Cheap when nothing is due: three atomic loads.
 bridge_acp_runtime_probe_tick :: proc(now_ns: i64) {
+	if bridge_hub_is_enroll_only_runtime() do return
 	trigger, due := bridge_acp_runtime_probe_due(now_ns)
 	if !due do return
 	if _, swapped := sync.atomic_compare_exchange_strong(&acp_probe_running, false, true); !swapped do return
@@ -266,6 +267,8 @@ bridge_acp_features_drain :: proc(conn: ^ws.Connection) {
 // bridge_acp_runtime_probe_on_connect is the pre-hello probe of every hub connection.
 // The hello it precedes carries the result, so nothing is left to re-advertise.
 bridge_acp_runtime_probe_on_connect :: proc() {
+	// F1: the enroll process hosts nothing and never asks for a daemon (pty_host_runtime.odin).
+	if bridge_hub_is_enroll_only_runtime() do return
 	_, _ = bridge_acp_runtime_probe(.Hub_Connect)
 	sync.atomic_store(&bridge_acp_features_dirty, false)
 }
