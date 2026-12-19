@@ -875,6 +875,8 @@ MIGRATION_BUDGETS_002_ACCOUNT_USAGE :: #load("migrations/budgets_002_account_usa
 MIGRATION_ARTIFACTS_001_VERSIONS :: #load("migrations/artifacts_001_versions.sql", string)
 // Anchored artifact comment threads, replies and @mentions (REQ-ART-C1..C4).
 MIGRATION_ARTIFACTS_002_ANNOTATIONS :: #load("migrations/artifacts_002_annotations.sql", string)
+// External agents: external instances and their conversation links (docs/plans/external-agents.md).
+MIGRATION_EXTERNAL_AGENTS_001 :: #load("migrations/external_agents_001.sql", string)
 
 MIGRATION_299_EXTENSION_VERSION_SYNC :: #load("migrations/299_extension_version_sync_0_5_113.sql", string)
 
@@ -1480,6 +1482,7 @@ migration_order :: [?]string {
 	"artifacts_001_versions.sql",
 	"artifacts_002_annotations.sql",
 	"388_extension_version_sync_0_5_161.sql",
+	"external_agents_001.sql",
 }
 
 // stop_before is a TEST SEAM: when non-empty, the apply loop stops in front of
@@ -1581,6 +1584,11 @@ run_migrations :: proc(
 		}
 		// artifacts_002 commits atomically too; its trigger is its last object.
 		if name == "artifacts_002_annotations.sql" && sqlite_object_exists(conn, "artifact_comment_threads_artifact_gone") {
+			mark_migration_applied(conn, name)
+			continue
+		}
+		// external_agents_001 is transactional; its last object is the detach trigger.
+		if name == "external_agents_001.sql" && sqlite_object_exists(conn, "agent_instance_external_detach_final") {
 			mark_migration_applied(conn, name)
 			continue
 		}
@@ -2255,6 +2263,7 @@ migration_sql :: proc(name, migrations_dir: string) -> string {
 	if name == "budgets_002_account_usage.sql" do return strings.clone(MIGRATION_BUDGETS_002_ACCOUNT_USAGE)
 	if name == "artifacts_001_versions.sql" do return strings.clone(MIGRATION_ARTIFACTS_001_VERSIONS)
 	if name == "artifacts_002_annotations.sql" do return strings.clone(MIGRATION_ARTIFACTS_002_ANNOTATIONS)
+	if name == "external_agents_001.sql" do return strings.clone(MIGRATION_EXTERNAL_AGENTS_001)
 	if name == "budgets_001_quota_tables.sql" do return strings.clone(MIGRATION_BUDGETS_001_QUOTA_TABLES)
 	if name == "298_extension_version_sync_0_5_112.sql" do return strings.clone(MIGRATION_298_EXTENSION_VERSION_SYNC)
 	if name == "297_extension_version_sync_0_5_111.sql" do return strings.clone(MIGRATION_297_EXTENSION_VERSION_SYNC)

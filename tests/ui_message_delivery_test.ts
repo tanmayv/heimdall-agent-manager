@@ -21,3 +21,10 @@ test('messageDeliveryOf reads the send response and ignores unknown states', () 
   assert.equal(messageDeliveryOf({ delivery: { state: 'delivered' } }), undefined);
   assert.equal(messageDeliveryOf({ message_id: 'm' }), undefined);
 });
+
+test('an external agent pull reads as saved, not as a failure', async () => {
+  const { pendingMessageDeliveryNotice } = await import('../src/ui/api/messageDelivery.ts');
+  const notice = pendingMessageDeliveryNotice({ delivery: { state: 'pending', reason: 'external_pull' } });
+  assert.match(notice, /^Message saved\./);
+  assert.match(notice, /outside Heimdall/);
+});

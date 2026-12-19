@@ -25,6 +25,9 @@ MESSAGE_DELIVERY_REASON_PLACEMENT_UNAVAILABLE :: "placement_unavailable"
 MESSAGE_DELIVERY_REASON_BRIDGE_OFFLINE :: "bridge_offline"
 MESSAGE_DELIVERY_REASON_DELIVERY_UNAVAILABLE :: "delivery_unavailable"
 MESSAGE_DELIVERY_REASON_CONVERSATION_UNAVAILABLE :: "conversation_unavailable"
+// The addressee is an external agent (docs/plans/external-agents.md): it is
+// never nudged and reads the message when it next pulls its inbox.
+MESSAGE_DELIVERY_REASON_EXTERNAL_PULL :: "external_pull"
 
 Message_Delivery_Wire :: struct {
 	state:  string `json:"state"`,  // MESSAGE_DELIVERY_ACCEPTED | MESSAGE_DELIVERY_PENDING

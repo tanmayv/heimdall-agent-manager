@@ -24,7 +24,7 @@ Instance_Probe :: struct {
 }
 
 Agent_Liveness_State :: enum {Unknown, Alive, Exited}
-Agent_Liveness_Reason :: enum {not_observed, never_started, retired, stop_confirmed, previous_exit_confirmed, bridge_unavailable, probe_timed_out, invalid_probe, stale_process_generation, missing_from_pty_roster, orphan_reaped, pty_child_alive, pty_child_exited, launch_absence_verified}
+Agent_Liveness_Reason :: enum {not_observed, never_started, retired, stop_confirmed, previous_exit_confirmed, bridge_unavailable, probe_timed_out, invalid_probe, stale_process_generation, missing_from_pty_roster, orphan_reaped, pty_child_alive, pty_child_exited, launch_absence_verified, external_runtime}
 Agent_Liveness :: struct {
 	state: Agent_Liveness_State,
 	reason: Agent_Liveness_Reason,
@@ -71,6 +71,9 @@ agent_liveness :: proc(service: ^Agent_Service, inst: domain.Agent_Instance, for
 	// A legacy terminated tombstone is not a process report, and cannot
 	// authorize either wake or physical exit.
 	if inst.runtime_status == "terminated" do return {reason = .retired}
+	// X2: an external agent has no process Heimdall can observe. Unknown, never
+	// probed: nothing may launch, stop or revoke on this answer.
+	if domain.agent_instance_is_external(inst) do return {reason = .external_runtime}
 	if inst.run_count == 0 do return {reason = .never_started}
 	if inst.status_message == "pty_stop_confirmed" && inst.stopped_at != "" do return {state = .Exited, reason = .stop_confirmed}
 	// F5: the bridge stopped the PTY host for an update and verified this
