@@ -241,7 +241,7 @@ flowchart TB
 - **Mounts:** the launch's host repo objects dir (`<git common dir>/objects` of the project checkout) is mounted at `/host-objects:ro,z`, and a fresh per-instance host dir `sandbox-out/<instance>` (0700) at `/out:rw,Z`. `/work` stays a tmpfs; losing it on sleep is acceptable (§1). Work survives a stop through the checkpoint taken before the reap.
 - **Launch and wake with a pack, sandbox instance:** no delivery rewrite and **no host worktree**. TASK.md's pack names `/work`, and the placement's `repo` object is dropped.
 - **Lease next/switch/claim, box caller:**
-  - There is no delivery rewrite and **no host worktree**. Only directory placements are supported in M1; a repo placement is refused with a clear reason.
+  - There is no delivery rewrite and **no host worktree**. A git chain folder is auto-linked as a project repo, so its tasks carry a repo placement. The bridge resolves it as for a host agent (linked clone, the hub's folder hint, else the managed clone). When that clone is the repo mounted at launch, the task runs the directory flow on it; the repo merge needs no worktree. A repo placement of any other repo is refused with a clear reason (M1 mounts one repo per box).
   - The box clone is seeded through `podman exec`: `git init`, the alternates file pointing at `/host-objects`, then `update-ref heimdall/<task>` and checkout. A seed never resets an existing box branch.
   - The seed point is the host's `heimdall/<task>` tip when it exists (rework, review) or else the destination base.
   - `refs/heimdall/base` (the destination base) and `refs/heimdall/task-tip` (the host's current tip) are always updated, so a rework can merge or rebase in the box.
