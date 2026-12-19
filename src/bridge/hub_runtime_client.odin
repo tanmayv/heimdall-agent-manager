@@ -1322,6 +1322,9 @@ bridge_hub_cmd_launch_agent :: proc(conn: ^ws.Connection, text: string) {
 		command_id := extract_json_string(text, "command_id", "")
 		defer delete(command_id)
 		if cached, ok := bridge_runtime_cached_command(command_id); ok { _ = bridge_start_send_proc(conn, cached); return }
+		// Before the first hosted pass: held, and run when the gate opens (agent_start_hold.odin).
+		// Ahead of the cached "accepted" below, which would answer the released run as a duplicate.
+		if agent_start_hold("launch_agent", command_id, text) do return
 		accepted := bridge_command_result_json(command_id, "accepted", "")
 		defer delete(accepted)
 		bridge_runtime_cache_command(command_id, accepted)
@@ -1387,6 +1390,7 @@ bridge_hub_cmd_stop_agent :: proc(conn: ^ws.Connection, text: string) {
 		_ = bridge_hub_send(conn, accepted)
 		instance_id := extract_json_string(text, "agent_instance_id", "")
 		defer delete(instance_id)
+		agent_start_hold_drop(instance_id) // the stop came after a start still waiting for the gate
 		expected_run := extract_json_int(text, "expected_run_count", -1)
 		expected_pid := extract_json_int(text, "expected_process_pid", 0)
 		if expected_pid < 0 || expected_pid > 0x7fff_ffff {

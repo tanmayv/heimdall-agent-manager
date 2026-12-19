@@ -768,11 +768,17 @@ hosted_gate :: proc(kick: proc() = bridge_shell_session_reconcile_now, timeout :
 @(private = "file")
 hosted_gate_kicking: bool
 
-// hosted_gate_record is what a reconcile attempt tells the gate: completed opens it for good.
+// hosted_gate_record is what a reconcile attempt tells the gate: completed opens it for good. Opening
+// it releases the agent starts held while it was closed (agent_start_hold.odin).
 hosted_gate_record :: proc(completed, unreachable: bool) {
-	sync.mutex_guard(&hosted_gate_mu)
-	if completed do hosted_gate_state.reconciled = true
-	hosted_gate_state.unreachable = unreachable && !completed
+	opened: bool
+	{
+		sync.mutex_guard(&hosted_gate_mu)
+		opened = completed && !hosted_gate_state.reconciled
+		if completed do hosted_gate_state.reconciled = true
+		hosted_gate_state.unreachable = unreachable && !completed
+	}
+	if opened do agent_start_hold_release()
 }
 
 hosted_gate_open :: proc() -> bool {
