@@ -117,6 +117,17 @@ sandbox_vcs_state_set :: proc(instance_id: string, st: Sandbox_Vcs_State) {
 		break
 	}
 	sandbox_vcs_states[strings.clone(instance_id, heap)] = n
+	// Survives a bridge restart: the start-up reap checkpoints from it (R3).
+	sandbox_vcs_persist(instance_id, n)
+}
+
+// sandbox_vcs_instances: the instances with a seed record (temp copies).
+sandbox_vcs_instances :: proc() -> []string {
+	sync.mutex_lock(&sandbox_vcs_mutex)
+	defer sync.mutex_unlock(&sandbox_vcs_mutex)
+	out := make([dynamic]string, context.temp_allocator)
+	for k, _ in sandbox_vcs_states do append(&out, strings.clone(k, context.temp_allocator))
+	return out[:]
 }
 
 @(private = "file")
@@ -144,6 +155,8 @@ sandbox_vcs_checkpoint_due :: proc(instance_id: string, now_ms: i64) -> bool {
 // bridge_sandbox_vcs_forget drops an instance's record (stop).
 bridge_sandbox_vcs_forget :: proc(instance_id: string) {
 	heap := runtime.heap_allocator()
+	sandbox_vcs_unpersist(instance_id)
+	sandbox_checkpoint_clock_forget(instance_id)
 	sync.mutex_lock(&sandbox_vcs_mutex)
 	defer sync.mutex_unlock(&sandbox_vcs_mutex)
 	for k, v in sandbox_vcs_states {
@@ -171,7 +184,6 @@ bridge_sandbox_host_objects_dir :: proc(path: string) -> string {
 // bridge state dir (other tests change bridge_config concurrently).
 sandbox_vcs_root_override: string
 
-@(private = "file")
 sandbox_vcs_root :: proc(name: string) -> string {
 	if sandbox_vcs_root_override != "" {
 		p, _ := filepath.join({sandbox_vcs_root_override, name}, context.temp_allocator)
@@ -323,7 +335,11 @@ bridge_sandbox_lease_pack_for_box :: proc(instance_id, body: string) -> (out: st
 	}
 	if tip == "" do return "", "no base commit for the task in the host repo"
 	previous, had_previous := sandbox_vcs_state_get(instance_id)
+	// A box that already has the task branch keeps its own work; a fresh one
+	// (a relaunch) gets the latest checkpoint back after seeding (R3).
+	_, had_branch := sandbox_box_git(instance_id, {"rev-parse", "-q", "--verify", strings.concatenate({"refs/heads/heimdall/", string(task_id)}, context.temp_allocator)})
 	if ok, why := bridge_sandbox_seed_box(instance_id, string(task_id), tip, base, previous, had_previous, review); !ok do return "", why
+	if !review && !had_branch do _ = bridge_sandbox_restore_checkpoint(instance_id, string(task_id), string(repo), tip)
 	host_workdir, _ := place["workdir"].(json.String)
 	sandbox_vcs_state_set(instance_id, Sandbox_Vcs_State{
 		task_id = string(task_id), repo = string(repo), start = tip, base = base if base != "" else tip,
@@ -401,6 +417,8 @@ bridge_sandbox_export_and_ingest :: proc(instance_id: string, st: Sandbox_Vcs_St
 		bridge_sandbox_event_emit("checkpoint", instance_id, chain_id, project_id, "refused", fmt.tprintf("bundle %s refused: %s", name, ireason))
 		return "", ireason
 	}
+	// The latest checkpoint of this task: what a relaunched box restores (R3).
+	for r in ingested do if strings.has_prefix(r.name, "refs/checkpoints/") do sandbox_checkpoint_index_save(instance_id, st.task_id, st.repo, r.sha)
 	if !include_task do return "", ""
 	for r in ingested do if r.name == task_ref do return r.sha, ""
 	// git drops a ref with nothing beyond the prerequisite (a checkpoint kept the

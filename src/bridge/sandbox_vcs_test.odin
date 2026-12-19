@@ -310,3 +310,85 @@ test_sandbox_vcs_reseed_switch_unseeded_and_handoff :: proc(t: ^testing.T) {
 	testing.expectf(t, !strings.contains(hr, `"ok":false`), "handoff: %s", hr)
 	testing.expect_value(t, git_out(vfx.host, "git rev-parse heimdall/task_a"), handed)
 }
+
+// R3: the latest checkpoint survives the box. A fresh box seeded for the same
+// instance and task (a relaunch) gets the box's own commits back on its task
+// branch and the uncommitted files in its working tree; another task, or a task
+// that moved on, does not.
+@(test)
+test_sandbox_vcs_relaunch_restores_latest_checkpoint :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	sync.lock(&registry_test_mu)
+	defer sync.unlock(&registry_test_mu)
+	saved, ok := vfx_setup(t, "restore")
+	defer vfx_teardown(saved)
+	if !ok do return
+	reply := next_with(vfx_pack())
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "next: %s", reply)
+	// The agent commits once and leaves uncommitted work, then a checkpoint runs
+	// (the sweep's path).
+	_, _ = vsh(vfx.work, "echo one > c1.txt && git add c1.txt && git -c user.name=a -c user.email=a@a commit -q -m local && echo wip > wip.txt && echo changed > base.txt")
+	local := git_out(vfx.work, "git rev-parse HEAD")
+	st, has := sandbox_vcs_state_get("inst_v")
+	testing.expect(t, has, "seeded")
+	testing.expect(t, bridge_sandbox_checkpoint_now("inst_v", st, "test"), "checkpoint ingested")
+	idx, saved_idx := sandbox_checkpoint_index_load("inst_v")
+	testing.expect(t, saved_idx && idx.task_id == "task_v" && len(idx.sha) == 40, "checkpoint index saved")
+	// The seed record is on disk while the box is seeded.
+	persisted, on_disk := sandbox_vcs_load_persisted("inst_v")
+	testing.expect(t, on_disk && persisted.task_id == "task_v" && persisted.repo == vfx.host, "seed record persisted")
+
+	// The box dies: /work is gone. The relaunch seeds the same task again.
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	@(static) restored: string
+	restored = ""
+	saved_hook := sandbox_checkpoint_restored_hook
+	defer sandbox_checkpoint_restored_hook = saved_hook
+	sandbox_checkpoint_restored_hook = proc(instance_id, task_id, sha: string) { restored = strings.clone(sha, context.temp_allocator) }
+	reply = next_with(vfx_pack())
+	testing.expectf(t, !strings.contains(reply, `"ok":false`), "relaunch next: %s", reply)
+	testing.expect_value(t, restored, idx.sha)
+	testing.expect_value(t, git_out(vfx.work, "git rev-parse HEAD"), local)
+	testing.expect_value(t, git_out(vfx.work, "git symbolic-ref -q HEAD"), "refs/heads/heimdall/task_v")
+	wip, _ := os.read_entire_file(fmt.tprintf("%s/wip.txt", vfx.work), context.temp_allocator)
+	testing.expect_value(t, strings.trim_space(string(wip)), "wip")
+	changed, _ := os.read_entire_file(fmt.tprintf("%s/base.txt", vfx.work), context.temp_allocator)
+	testing.expect_value(t, strings.trim_space(string(changed)), "changed")
+	testing.expect(t, git_out(vfx.work, "git status --porcelain") != "", "the restored work is uncommitted")
+	testing.expect(t, slice_has_prefix(vfx_events[:], "checkpoint|ok|"), "a restored event")
+
+	// A fresh box for ANOTHER task gets nothing.
+	_ = os.remove_all(vfx.work)
+	_ = os.make_directory_all(vfx.work)
+	restored = ""
+	_ = next_with(vfx_pack(task = "task_other"))
+	testing.expect_value(t, restored, "")
+	testing.expect(t, !os.exists(fmt.tprintf("%s/wip.txt", vfx.work)), "no WIP of another task")
+}
+
+@(private = "file")
+slice_has_prefix :: proc(xs: []string, prefix: string) -> bool {
+	for x in xs do if strings.has_prefix(x, prefix) do return true
+	return false
+}
+
+// R3: the sweep's timing. A box gets a timer checkpoint every 10 min after it
+// is first seen, and one pre-wall-clock checkpoint per launch, 3 min before.
+@(test)
+test_sandbox_checkpoint_due_timer_and_wall_clock :: proc(t: ^testing.T) {
+	id := "inst_ckpt_due"
+	defer sandbox_checkpoint_clock_forget(id)
+	launch := i64(1_000_000)
+	wall := 3600 // 1 h
+	testing.expect_value(t, sandbox_checkpoint_due(id, launch + 1_000, launch, wall), Sandbox_Checkpoint_Due.None) // first sighting
+	testing.expect_value(t, sandbox_checkpoint_due(id, launch + 1_000 + SANDBOX_CHECKPOINT_TIMER_MS - 1, launch, wall), Sandbox_Checkpoint_Due.None)
+	testing.expect_value(t, sandbox_checkpoint_due(id, launch + 1_000 + SANDBOX_CHECKPOINT_TIMER_MS, launch, wall), Sandbox_Checkpoint_Due.Timer)
+	wall_at := launch + i64(wall) * 1000 - SANDBOX_CHECKPOINT_WALL_LEAD_MS
+	testing.expect_value(t, sandbox_checkpoint_due(id, wall_at, launch, wall), Sandbox_Checkpoint_Due.Wall_Clock)
+	testing.expect_value(t, sandbox_checkpoint_due(id, wall_at + 1_000, launch, wall), Sandbox_Checkpoint_Due.None) // once per launch
+	// A new launch re-arms the pre-wall-clock checkpoint.
+	launch2 := wall_at + 10_000
+	testing.expect_value(t, sandbox_checkpoint_due(id, launch2 + i64(wall) * 1000 - SANDBOX_CHECKPOINT_WALL_LEAD_MS, launch2, wall), Sandbox_Checkpoint_Due.Wall_Clock)
+}

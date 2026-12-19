@@ -296,7 +296,25 @@ test_sandbox_reap_orphans_at_start :: proc(t: ^testing.T) {
 		@(static) ids := [2]string{"inst_a", "inst_b"}
 		return ids[:]
 	}
+	// Leftover boxes are checkpointed from their persisted seed record first (R3).
+	saved_cp := sandbox_orphan_checkpointer
+	defer sandbox_orphan_checkpointer = saved_cp
+	saved_root := sandbox_vcs_root_override
+	defer sandbox_vcs_root_override = saved_root
+	sandbox_vcs_root_override = fmt.tprintf("/tmp/sbx-reap-ckpt-%d", os.get_pid())
+	defer os.remove_all(sandbox_vcs_root_override)
+	sandbox_vcs_persist("inst_a", Sandbox_Vcs_State{task_id = "task_a", repo = "/repo", start = "s"})
+	sandbox_vcs_persist("inst_b", Sandbox_Vcs_State{task_id = "task_b", review = true})
+	@(static) checkpointed: [dynamic]string
+	clear(&checkpointed)
+	sandbox_orphan_checkpointer = proc(id: string, st: Sandbox_Vcs_State) { append(&checkpointed, strings.concatenate({id, ":", st.task_id})) }
 	bridge_sandbox_reap_orphans("brg_me")
+	testing.expect_value(t, strings.join(checkpointed[:], ",", context.temp_allocator), "inst_a:task_a") // a review box never exports
+	_, left := sandbox_vcs_load_persisted("inst_a")
+	testing.expect(t, !left, "the seed record is dropped with the box")
+	for c in checkpointed do delete(c)
+	delete(checkpointed)
+	checkpointed = nil
 	testing.expect_value(t, asked, "brg_me")
 	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "inst_a,inst_b")
 	clear(&reaped)

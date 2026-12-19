@@ -303,6 +303,8 @@ main :: proc() {
 	// Boxes from a previous bridge run lost their channel with it: finish and
 	// remove them (sandbox_launcher.odin), off the start path.
 	bridge_sandbox_reap_orphans_async()
+	// Timer and pre-wall-clock checkpoints of work boxes (sandbox_checkpoint.odin).
+	when ODIN_OS != .Windows do bridge_sandbox_checkpoint_sweep_start()
 	// Wake state must exist before the hub worker can run a launch, which
 	// records itself via bridge_task_wake_note_launched.
 	bridge_agent_wake_init()

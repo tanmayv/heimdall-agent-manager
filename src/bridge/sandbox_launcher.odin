@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -281,10 +282,22 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	delete(s.masked_paths, heap)
 }
 
+// sandbox_wall_clock_override_s: HEIMDALL_SANDBOX_WALL_CLOCK_S from the BRIDGE's
+// own environment (tests and short demos). It can only shorten the default
+// (60 s .. SANDBOX_DEFAULT_WALL_CLOCK_S); anything else means the default.
+sandbox_wall_clock_override_s :: proc() -> int {
+	v := strings.trim_space(os.get_env("HEIMDALL_SANDBOX_WALL_CLOCK_S", context.temp_allocator))
+	if v == "" do return 0
+	n, ok := strconv.parse_int(v)
+	if !ok || n < 60 || n > SANDBOX_DEFAULT_WALL_CLOCK_S do return 0
+	return n
+}
+
 // bridge_sandbox_register_launch records (or replaces) the instance's launch.
 bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec, boundary: ^Sandbox_Boundary = nil) {
 	heap := runtime.heap_allocator()
 	c := sandbox_launch_spec_clone(spec, heap)
+	if c.wall_clock_s <= 0 do c.wall_clock_s = sandbox_wall_clock_override_s()
 	sync.mutex_lock(&sandbox_launches_mutex)
 	defer sync.mutex_unlock(&sandbox_launches_mutex)
 	if sandbox_launches == nil do sandbox_launches = make(map[string]Sandbox_Launch_Entry, heap)
@@ -636,18 +649,38 @@ bridge_sandbox_instances_from_names :: proc(out: string) -> []string {
 	return ids[:]
 }
 
+// bridge_sandbox_launch_wall_clock: the current launch's registration time and
+// wall clock (seconds; the default when unset). ok=false: no launch.
+bridge_sandbox_launch_wall_clock :: proc(instance_id: string) -> (launch_ms: i64, wall_s: int, ok: bool) {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	defer sync.mutex_unlock(&sandbox_launches_mutex)
+	entry, found := sandbox_launches[instance_id]
+	if !found do return 0, 0, false
+	wall := entry.spec.wall_clock_s if entry.spec.wall_clock_s > 0 else SANDBOX_DEFAULT_WALL_CLOCK_S
+	return entry.registered_ms, wall, true
+}
+
 // bridge_sandbox_reap_orphans finishes every box this bridge left behind (and
 // clears stale markers). Called once at bridge start, off the start path.
 bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 	if bridge_id == "" do return
 	for id in sandbox_orphan_lister(bridge_id) {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
+		// A box still running keeps uncommitted work: checkpoint it first from
+		// the seed record the previous bridge run persisted (R3).
+		if st, has := sandbox_vcs_load_persisted(id); has && !st.review && sandbox_orphan_checkpointer != nil do sandbox_orphan_checkpointer(id, st)
+		sandbox_vcs_unpersist(id)
 		since_ms := bridge_sandbox_launch_since_ms(id)
 		if sandbox_container_reaper != nil do sandbox_container_reaper(id)
 		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
 		// Its chain and project died with the old process; the stop still counts.
 		_ = bridge_sandbox_report_box_end(id, "", "", since_ms = since_ms)
 	}
+}
+
+// sandbox_orphan_checkpointer checkpoints a leftover box before its reap (seam).
+sandbox_orphan_checkpointer: proc(instance_id: string, st: Sandbox_Vcs_State) = proc(instance_id: string, st: Sandbox_Vcs_State) {
+	_ = bridge_sandbox_checkpoint_now(instance_id, st, "before the bridge-restart reap")
 }
 
 bridge_sandbox_reap_orphans_async :: proc() {
