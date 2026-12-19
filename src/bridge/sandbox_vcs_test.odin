@@ -255,6 +255,9 @@ test_sandbox_vcs_review_box_repo_placement_and_checkpoint_bound :: proc(t: ^test
 	// Work lease again (a different task would checkpoint+clean; same task here):
 	// heartbeat checkpoints happen at most once per interval.
 	_ = rpc("agent.lease.next", `{}`, hub_body = fmt.tprintf(`{{"data":{{"pack":%s}}}}`, vfx_pack()))
+	// A heartbeat with nothing new gives its slot back (R3): the next one with
+	// work still checkpoints at once.
+	_ = rpc("agent.lease.heartbeat", `{}`)
 	_, _ = vsh(vfx.work, "echo a > wip1.txt")
 	_ = rpc("agent.lease.heartbeat", `{}`)
 	first := git_out(vfx.host, "git rev-parse -q --verify refs/sandbox/inst_v/checkpoints/inst_v")

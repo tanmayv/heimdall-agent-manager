@@ -141,15 +141,27 @@ sandbox_vcs_next_seq :: proc(instance_id: string) -> int {
 }
 
 // sandbox_vcs_checkpoint_due claims a heartbeat checkpoint slot (rate bound).
+// previous: the slot's earlier value, to give it back when nothing changed.
 @(private = "file")
-sandbox_vcs_checkpoint_due :: proc(instance_id: string, now_ms: i64) -> bool {
+sandbox_vcs_checkpoint_due :: proc(instance_id: string, now_ms: i64) -> (due: bool, previous: i64) {
 	sync.mutex_lock(&sandbox_vcs_mutex)
 	defer sync.mutex_unlock(&sandbox_vcs_mutex)
 	st, ok := &sandbox_vcs_states[instance_id]
-	if !ok || st.review do return false
-	if st.last_checkpoint_ms != 0 && now_ms - st.last_checkpoint_ms < SANDBOX_CHECKPOINT_MIN_INTERVAL_MS do return false
+	if !ok || st.review do return false, 0
+	if st.last_checkpoint_ms != 0 && now_ms - st.last_checkpoint_ms < SANDBOX_CHECKPOINT_MIN_INTERVAL_MS do return false, 0
+	previous = st.last_checkpoint_ms
 	st.last_checkpoint_ms = now_ms
-	return true
+	return true, previous
+}
+
+// sandbox_vcs_checkpoint_release gives a heartbeat slot back: the box had
+// nothing new, so the next heartbeat may checkpoint at once (R3: an agent's
+// first heartbeat right after its lease must not block the next 5 minutes).
+@(private = "file")
+sandbox_vcs_checkpoint_release :: proc(instance_id: string, previous: i64) {
+	sync.mutex_lock(&sandbox_vcs_mutex)
+	defer sync.mutex_unlock(&sandbox_vcs_mutex)
+	if st, ok := &sandbox_vcs_states[instance_id]; ok do st.last_checkpoint_ms = previous
 }
 
 // bridge_sandbox_vcs_forget drops an instance's record (stop).
@@ -479,9 +491,13 @@ bridge_sandbox_enrich_lease_params :: proc(method, params, instance_id: string) 
 	if st.review || st.repo == "" do return strings.clone(params), "", {}
 	switch method {
 	case "agent.lease.heartbeat":
-		if sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()) && bridge_sandbox_box_checkpoint(instance_id) {
-			chain, project := bridge_sandbox_launch_scope(instance_id)
-			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
+		if due, previous := sandbox_vcs_checkpoint_due(instance_id, bridge_sandbox_now_ms()); due {
+			if bridge_sandbox_box_checkpoint(instance_id) {
+				chain, project := bridge_sandbox_launch_scope(instance_id)
+				_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
+			} else {
+				sandbox_vcs_checkpoint_release(instance_id, previous)
+			}
 		}
 		return strings.clone(params), "", {}
 	case "agent.lease.submit", "agent.lease.handoff":
