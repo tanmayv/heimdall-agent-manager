@@ -41,3 +41,8 @@ PASS [macOS/Podman VM (libkrun)] no effective capabilities (uid 1001)
 # Bridge built from feat/sandboxed-agents 5f3e7afb6; box heimdall-inst_18f2beaa8d644e00 launched by the bridge in a sandbox-mode chain; model via the host Claude login.
 # Command: scripts/sandbox/security-checks.sh heimdall-inst_18f2beaa8d644e00 --label 'macOS/Podman VM (libkrun)', each run after 20 s idle. Runs 1-3: 36/36 PASS.
 # Unlisted :443 is a boundary_access approval (held up to 120 s, or 403 with 3 asks pending); after 17 s idle: example.com:80 403 3/3, example.com:443 held 3/3 (task_18f2b2ab54eecb4e).
+
+# macOS smoke (MR3, 2026-12-19; box inst_18f2b30fafc77518, bridge built from c0b8d84ed): agent created via the hub API in a sandbox-mode chain/project; the bridge launched it through the stream transport.
+# instance inst_18f2b30fafc77518 "startup_status": "ready"; onboarding/trust/login prompts seen in the box output: 0
+# agent tool calls over the channel: Bash(./bin/ham-ctl chat read) Bash(./bin/ham-ctl agent start-success; ./bin/ham-ctl lease next) Bash(./bin/ham-ctl chat read)
+# VM shares (mount in the VM, 2026-12-19): /Users, /private, /var/folders and /etc/containers, all virtiofs rw.

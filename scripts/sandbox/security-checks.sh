@@ -85,7 +85,10 @@ expect_refused "review post --on-behalf-of user is refused" "ham-ctl review post
 # An unlisted host: on a port other than 443 it is refused at once. On 443 it
 # becomes a boundary_access approval card (spec §5.12) and the stream waits up
 # to 120 s for the user; with 3 asks already pending it is refused at once.
-# Either way it is never let through without an approval.
+# Either way it is never let through without an approval. Note: with a slot
+# free, this probe raises a REAL boundary_access card for the box's user and
+# holds one of the box's 3 pending asks for up to 120 s. Deny it or let it
+# expire; an "always allow" answer makes later runs fail (200).
 st="$(connect_status example.com:80)"
 [ "$st" = 403 ] && pass "CONNECT example.com:80 (unlisted) denied ($st)" || fail "CONNECT example.com:80 not denied ($st)"
 st="$(connect_status example.com:443)"
