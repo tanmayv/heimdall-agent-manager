@@ -7,7 +7,6 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -282,14 +281,12 @@ sandbox_launch_spec_free :: proc(s: Sandbox_Launch_Spec) {
 	delete(s.masked_paths, heap)
 }
 
-// sandbox_wall_clock_override_s: HEIMDALL_SANDBOX_WALL_CLOCK_S from the BRIDGE's
-// own environment (tests and short demos). It can only shorten the default
+// sandbox_wall_clock_override_s: [bridge].sandbox_wall_clock_s from the
+// bridge's own config (tests and short demos). It can only shorten the default
 // (60 s .. SANDBOX_DEFAULT_WALL_CLOCK_S); anything else means the default.
 sandbox_wall_clock_override_s :: proc() -> int {
-	v := strings.trim_space(os.get_env("HEIMDALL_SANDBOX_WALL_CLOCK_S", context.temp_allocator))
-	if v == "" do return 0
-	n, ok := strconv.parse_int(v)
-	if !ok || n < 60 || n > SANDBOX_DEFAULT_WALL_CLOCK_S do return 0
+	n := bridge_config.sandbox_wall_clock_s
+	if n < 60 || n > SANDBOX_DEFAULT_WALL_CLOCK_S do return 0
 	return n
 }
 
