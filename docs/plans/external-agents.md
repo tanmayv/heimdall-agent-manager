@@ -210,9 +210,25 @@ Implemented in phase 1b (first slice):
   also names the current revision.
 - `mcp_connection_id` is the calling grant; the link history records `mcp:<grant>` as the editor.
 
-Still to come (inbox, then claims):
-`instances.attach_external`, `instances.update_external`, `instances.detach_external`,
-`inbox.read`, `inbox.send`, `claims.next`, `claims.get`, `claims.heartbeat`,
+Implemented in phase 1b (second slice), the inbox:
+
+- `inbox.read(agent_instance_id, unread_only = true, limit <= 100, cursor)` lists the agent's
+  conversation oldest first as `inbox_message` records (`vault.CONTROL_FIELDS_INBOX_MESSAGE`; only
+  `body` is sealed). The device or hosted keyring opens the bodies like any read. The unread incoming
+  messages it returned are marked read, and `last_seen_at` touched, only after the opened result
+  passed `control_result_ok`; a failed read leaves them unread (at least once, never lost).
+  `unread_only = false` pages the whole conversation, including what the agent sent;
+  `next_cursor` is the last `created_at`.
+- `inbox.send(request_id, agent_instance_id, body)` seals the body (`seal_message`, as
+  `chains.message`) and stores it as an `agent_to_user` message from the external instance in its
+  own conversation (`content.send_external_agent_message`, which takes the owner's auth, never an
+  instance token, and checks the instance is the owner's, external and not detached). The receipt
+  and the message commit together; a reused `request_id` replays before anything is sealed.
+- Both refuse unless the instance is attached and its `mcp_connection_id` is the calling grant
+  (`conflict: external_not_bound`, `conflict: external_detached`).
+
+Still to come (claims):
+`claims.next`, `claims.get`, `claims.heartbeat`,
 `claims.report_push`, `claims.submit`, `claims.handoff`, `claims.block`.
 Claims reuse `grant_in_uow`, `heartbeat_in_uow` and `release_in_uow` with an external holder; the
 holder must be attached and bound to the calling connection.

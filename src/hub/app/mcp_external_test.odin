@@ -9,6 +9,7 @@ import contracts "odin_test:contracts"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import content "odin_test:hub/service/content"
 import mcp "odin_test:hub/service/mcp"
 import http "odin_test:hub/transport/http"
 
@@ -102,6 +103,8 @@ mcp_external_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Han
 		"label" = json.String("x"), "conversation_url" = json.String("https://claude.ai/x")}
 	testing.expect(t, strings.contains(mcp_apps_test_error(t, call(h, headers, "instances.update_external", missing)), "not_found"))
 
+	mcp_external_inbox_test(t, g, h, headers, view, instance_id)
+
 	// Detach: the Hub's own reasons cannot be claimed; client is the default.
 	detach := json.Object{"request_id" = json.String("detach_1"), "agent_instance_id" = json.String(instance_id), "expected_revision" = json.Integer(2), "reason" = json.String("takeover")}
 	refused = call(h, headers, "instances.detach_external", detach)
@@ -112,4 +115,66 @@ mcp_external_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Han
 	testing.expect_value(t, gone["detached_reason"].(json.String), json.String(domain.EXTERNAL_DETACH_CLIENT))
 	update["request_id"] = json.String("update_4");update["expected_revision"] = json.Integer(3)
 	testing.expect(t, strings.contains(mcp_apps_test_error(t, call(h, headers, "instances.update_external", update)), "external_detached"))
+	// A detached agent's inbox is closed.
+	testing.expect(t, strings.contains(mcp_apps_test_error(t, call(h, headers, "inbox.read", json.Object{"agent_instance_id" = json.String(instance_id)})), "external_detached"))
+}
+
+// inbox.read and inbox.send: a user's message waits for the pull, comes back
+// opened once and is then read; what the agent sends is stored sealed, as it,
+// in its own conversation, and a reused request_id replays.
+mcp_external_inbox_test :: proc(t: ^testing.T, g: ^App_Graph, h: ^http.MCP_Control_Handlers, headers: []contracts.HTTP_Header, view: mcp.Access_View, instance_id: string) {
+	h.inbox_read = mcp_inbox_read;h.inbox_ack = mcp_inbox_ack;h.inbox_send = mcp_inbox_send
+	owner := view.owner
+	g.content = content.new_content_service(&g.repos.content, &g.repos.agents, &g.repos.bridges, &g.repos.projects, &g.repos.taskchains, &g.clock, &g.ids)
+	g.content.uow_factory = &g.uow_factory
+	// No event bus here: the after-commit hints are no-ops.
+	g.content_handlers = {content = &g.content, agents = &g.agents}
+	records :: proc(t: ^testing.T, out: json.Object) -> json.Array {
+		if out == nil do return nil
+		testing.expect_value(t, out["records_kind"].(json.String), json.String("inbox_message"))
+		rows, _ := out["records"].(json.Array)
+		return rows
+	}
+	body_of :: proc(row: json.Value) -> string {obj, _ := row.(json.Object);text, _ := obj["body"].(json.String);return string(text)}
+	conv, conv_found, _ := iface.content_conversation_by_instance(&g.repos.content, domain.User_ID(owner), instance_id)
+	if !testing.expect(t, conv_found, "inbox conversation") do return
+	_, saved, perr := content.persist_user_message(&g.content, mcp.control_auth(owner), conv.conversation_id, {body = "Please rebase on main", message_type = "text"})
+	if !testing.expectf(t, saved, "user message: %v", perr) do return
+
+	pull := json.Object{"agent_instance_id" = json.String(instance_id)}
+	first := records(t, mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.read", pull)))
+	testing.expect_value(t, len(first), 1)
+	if len(first) == 1 {
+		testing.expect_value(t, body_of(first[0]), "Please rebase on main")
+		row, _ := first[0].(json.Object)
+		testing.expect_value(t, row["direction"].(json.String), json.String("user_to_agent"))
+		_, owner_present := row["owner_user_id"]
+		testing.expect(t, !owner_present, "the projection drops owner_user_id")
+	}
+	// Returned once: the next unread pull is empty, the history still has it.
+	testing.expect_value(t, len(records(t, mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.read", pull)))), 0)
+	ext, _, _ := g.repos.external_agents.get(g.repos.external_agents.ctx, owner, instance_id)
+	testing.expect(t, ext.last_seen_at != "", "a pull records last_seen_at")
+
+	send := json.Object{"request_id" = json.String("send_1"), "agent_instance_id" = json.String(instance_id), "body" = json.String("Rebased, pushing now")}
+	sent := mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.send", send));if sent == nil do return
+	message_id := string(sent["message_id"].(json.String))
+	stored, stored_found, _ := iface.content_get_message(&g.repos.content, message_id)
+	testing.expect(t, stored_found && domain.is_vault_armored(stored.body), "stored sealed")
+	testing.expect_value(t, stored.direction, "agent_to_user")
+	testing.expect_value(t, stored.sender_agent_instance_id, instance_id)
+	testing.expect_value(t, stored.conversation_id, conv.conversation_id)
+	replayed := mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.send", send))
+	if replayed != nil do testing.expect_value(t, replayed["message_id"].(json.String), json.String(message_id))
+	send["body"] = json.String("Something else")
+	testing.expect(t, strings.contains(mcp_apps_test_error(t, mcp_task_test_call(h, headers, "inbox.send", send)), "idempotency_conflict"))
+
+	history := records(t, mcp_task_test_output(t, mcp_task_test_call(h, headers, "inbox.read", json.Object{"agent_instance_id" = json.String(instance_id), "unread_only" = json.Boolean(false)})))
+	testing.expect_value(t, len(history), 2)
+	if len(history) == 2 do testing.expect_value(t, body_of(history[1]), "Rebased, pushing now")
+
+	// Only an external agent's inbox; arguments are checked first.
+	testing.expect(t, strings.contains(mcp_apps_test_error(t, mcp_task_test_call(h, headers, "inbox.read", json.Object{"agent_instance_id" = json.String("inst_nobody")})), "not_found"))
+	bad := mcp_task_test_call(h, headers, "inbox.read", json.Object{"agent_instance_id" = json.String(instance_id), "limit" = json.Integer(500)})
+	testing.expectf(t, strings.contains(bad.body, "limit"), "limit refused: %s", bad.body)
 }

@@ -310,6 +310,15 @@ send_agent_message :: proc(s:^Content_Service, auth:contracts.Auth_Context, inst
 
 send_agent_message_with_id :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	if auth.kind != .Instance_Token || auth.agent_instance_id == "" || auth.agent_instance_id != instance_id do return {}, false, domain.domain_error(.Forbidden, "instance token is required")
+	return save_agent_message_as(s, auth, instance_id, input, message_id, expected, proof, replayed)
+}
+
+// save_agent_message_as stores input as a message the instance wrote to its
+// own conversation. Callers have already proved who the writer is: an instance
+// token (send_agent_message_with_id) or an owned external agent
+// (send_external_agent_message).
+@(private)
+save_agent_message_as :: proc(s: ^Content_Service, auth: contracts.Auth_Context, instance_id: string, input: Message_Input, message_id: string, expected: ^domain.Agent_Instance = nil, proof: Reply_Source_Proof = {}, replayed: ^bool = nil) -> (domain.Chat_Message, bool, domain.Domain_Error) {
 	c, ok, err := get_conversation_by_instance(s, auth, instance_id)
 	if !ok do return {}, false, err
 	if msg_ok, msg_err := validate_initial_message_for_owner(s, c.owner_user_id, input); !msg_ok do return {}, false, msg_err

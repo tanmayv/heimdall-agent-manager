@@ -38,6 +38,9 @@ MCP_Control_Handlers :: struct {
 	apps:mcp.Apps_Proc,
 	mutate_apps:mcp.Apps_Write_Proc,
 	mutate_external:mcp.External_Write_Proc,
+	inbox_read:mcp.External_Inbox_Read_Proc,
+	inbox_ack:mcp.External_Inbox_Ack_Proc,
+	inbox_send:mcp.External_Inbox_Send_Proc,
 	// Optional approved enrolled-bridge transport. It receives no client token.
 	bridge_ctx:rawptr,
 	bridge_transform:proc(ctx:rawptr,job:vault.Control_Job)->(string,bool),
@@ -83,6 +86,7 @@ mcp_arguments :: proc(name:string,value:json.Value)->(mcp.Control_Arguments,bool
 	if mcp.resource_tool(name) do return mcp_resource_arguments(name,value)
 	if mcp.apps_tool(name) || mcp.apps_write(name) do return mcp_apps_arguments(name,value)
 	if mcp.external_tool(name) do return mcp_external_arguments(name,value)
+	if mcp.inbox_tool(name) do return mcp_inbox_arguments(name,value)
 	if mcp.runtime_tool(name) do return mcp_runtime_arguments(name,value)
 	if mcp.catalog_tool(name) do return mcp_catalog_arguments(name,value)
 	if name=="tasks.create" || name=="tasks.update" || name=="tasks.control" || name=="chains.configure" || name=="chains.update" do return mcp_task_write_arguments(name,value)
@@ -291,6 +295,7 @@ mcp_control_handler :: proc(ctx:rawptr,req:Request)->(response:Response) {
 	if mcp.resource_write(string(name)) do return mcp_resource_write_call(h,id,raw,view,string(name),args.resource,handle,started)
 	if mcp.apps_write(string(name)) do return mcp_apps_write_call(h,id,raw,view,string(name),args.apps,handle,started)
 	if mcp.external_tool(string(name)) do return mcp_external_call(h,id,raw,view,string(name),args.external,handle,started)
+	if mcp.inbox_tool(string(name)) do return mcp_inbox_call(h,id,raw,view,string(name),args.external,handle,started)
 	if mcp.runtime_tool(string(name)) {
 		if h.runtime==nil do return mcp_tool_result(id,"request_failed",true)
 		cancellation:=MCP_Runtime_Cancellation{h=h,handle=handle,started=started}

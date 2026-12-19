@@ -22,7 +22,7 @@ MCP_FIELD_NAMES := [?]string{
 	"provider_group_id","provider_group_strategy",
 	"base_version","change_summary","thread_id","artifact_version","anchor_kind","anchor","mentions","resolved_in_version","reopen",
 	"text_quote","prefix","suffix",
-	"kind","label","conversation_url","member_role",
+	"kind","label","conversation_url","member_role","unread_only",
 }
 mcp_refuse :: proc(refusal:string)->(mcp.Control_Arguments,bool) {
 	return {refusal=strings.concatenate({MCP_INVALID_ARGUMENTS,": ",refusal},context.temp_allocator)},false

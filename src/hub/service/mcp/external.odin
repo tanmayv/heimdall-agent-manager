@@ -14,6 +14,11 @@ External_Arguments :: struct {
 	expected_revision: int,
 	// fields: the plaintext label/conversation_url to seal, only those sent.
 	fields: json.Object,
+	// inbox.read: include_read lists read messages too (unread_only=false);
+	// limit and cursor page oldest first. inbox.send: body, sealed before storing.
+	include_read: bool,
+	limit: int,
+	cursor, body: string,
 }
 
 External_Command :: struct {tool, digest: string, args: External_Arguments, sealed: json.Object, replay_only: bool}
@@ -51,5 +56,29 @@ external_write_digest :: proc(tool: string, a: External_Arguments) -> string {
 		has_label, has_url:                                                                bool,
 	}{1, tool, a.request_id, a.agent_id, a.chain_id, a.kind, a.member_role, a.agent_instance_id, a.reason, a.expected_revision,
 		resource_text(a.fields, "label"), resource_text(a.fields, "conversation_url"), has_label, has_url}, allocator = context.temp_allocator)
+	return auth.sha256_hex(string(encoded))
+}
+
+// inbox.read and inbox.send (scope mcp:claims): an external agent pulls the
+// messages for it and writes back in its own conversation. Both need the
+// instance to be attached and bound to the calling connection.
+inbox_tool :: proc(tool: string) -> bool {return tool == "inbox.read" || tool == "inbox.send"}
+
+// Lists the instance's messages as inbox_message records for the decrypting
+// party to open, and names the unread incoming ones it returned: they are
+// marked read (External_Inbox_Ack_Proc) only after the read succeeded.
+External_Inbox_Read_Proc :: proc(ctx: rawptr, raw: string, view: Access_View, args: External_Arguments) -> (data: Control_Data, unread_ids: []string, code: string)
+External_Inbox_Ack_Proc :: proc(ctx: rawptr, view: Access_View, instance_id: string, ids: []string)
+// Stores a sealed body; a reused request_id replays its stored result.
+External_Inbox_Send_Proc :: proc(ctx: rawptr, raw: string, view: Access_View, args: External_Arguments, digest, sealed_body: string) -> (string, string)
+
+INBOX_READ_LIMIT_DEFAULT :: 50
+INBOX_READ_LIMIT_MAX :: 100
+
+// The result of inbox.send. Its receipt records the stored message only.
+External_Inbox_Send_Result :: struct {agent_instance_id, conversation_id, message_id, created_at: string}
+
+inbox_send_digest :: proc(a: External_Arguments) -> string {
+	encoded, _ := json.marshal(struct {v: int, agent_instance_id, body: string}{1, a.agent_instance_id, a.body}, allocator = context.temp_allocator)
 	return auth.sha256_hex(string(encoded))
 }
