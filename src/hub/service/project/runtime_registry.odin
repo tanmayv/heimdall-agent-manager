@@ -69,6 +69,14 @@ Bridge_Runtime_Connection :: struct {
 	task_chain_search_ready: bool,
 	task_chain_search_stale: bool,
 	task_chain_search_revision: i64,
+	// Search health (REQ-SR-4, contracts/bridge.odin BRIDGE_HEARTBEAT_*), all under
+	// writer_mutex with the tuple above. recall_ready_known is false until a
+	// heartbeat carries recall_ready: an older Bridge never sends it.
+	recall_ready_known: bool,
+	recall_ready: bool,
+	task_chain_search_skipped: i64,
+	task_chain_search_last_error: [BRIDGE_SEARCH_LAST_ERROR_MAX]u8,
+	task_chain_search_last_error_len: int,
 	references: int, // registry.metadata_mutex
 	retired: bool, // atomic
 	// Retirement notice has been sent; reject buffered inbound frames too.
@@ -588,14 +596,56 @@ bridge_runtime_registry_unseal_identity :: proc(r: ^Bridge_Runtime_Registry, id:
 	}, true
 }
 
-bridge_runtime_registry_set_task_chain_search_status :: proc(r: ^Bridge_Runtime_Registry, id: string, generation: int, ready, stale: bool, revision: i64) {
+// BRIDGE_SEARCH_LAST_ERROR_MAX bounds the stored task_chain_search_last_error. The
+// contract values are short tokens (longest: fetch_status_<code>), so anything
+// longer is not one of them and is stored as BRIDGE_SEARCH_LAST_ERROR_UNKNOWN.
+BRIDGE_SEARCH_LAST_ERROR_MAX :: 48
+// Stored in place of a last_error that is not a contract token (too long, or a
+// character outside [a-z0-9_]); receivers treat it as a generic error.
+BRIDGE_SEARCH_LAST_ERROR_UNKNOWN :: "unknown"
+
+// Bridge_Search_Status is one connection's search health as its latest heartbeat
+// reported it (REQ-SR-4). last_error is borrowed from the caller's input on set and
+// caller-owned (allocator) on read.
+Bridge_Search_Status :: struct {
+	ready: bool,
+	stale: bool,
+	revision: i64,
+	// recall_ready_known is false when the Bridge never sent recall_ready (older
+	// build): recall then falls back to connected + unlocked.
+	recall_ready_known: bool,
+	recall_ready: bool,
+	skipped: i64,
+	last_error: string,
+}
+
+// bridge_search_last_error_token returns value when it is a plausible contract
+// token (non-empty [a-z0-9_], at most BRIDGE_SEARCH_LAST_ERROR_MAX bytes), "" for
+// "", and BRIDGE_SEARCH_LAST_ERROR_UNKNOWN otherwise, so free text or an
+// oversized value from a Bridge is never stored or served.
+bridge_search_last_error_token :: proc(value: string) -> string {
+	if value == "" do return ""
+	if len(value) > BRIDGE_SEARCH_LAST_ERROR_MAX do return BRIDGE_SEARCH_LAST_ERROR_UNKNOWN
+	for i in 0 ..< len(value) {
+		ch := value[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') do return BRIDGE_SEARCH_LAST_ERROR_UNKNOWN
+	}
+	return value
+}
+
+bridge_runtime_registry_set_task_chain_search_status :: proc(r: ^Bridge_Runtime_Registry, id: string, generation: int, status: Bridge_Search_Status) {
 	c := bridge_runtime_connection_acquire(r, id, generation)
 	if c == nil do return
 	defer bridge_runtime_connection_release(r, c)
+	token := bridge_search_last_error_token(status.last_error)
 	sync.lock(&c.writer_mutex); defer sync.unlock(&c.writer_mutex)
-	c.task_chain_search_ready = ready
-	c.task_chain_search_stale = stale
-	c.task_chain_search_revision = revision
+	c.task_chain_search_ready = status.ready
+	c.task_chain_search_stale = status.stale
+	c.task_chain_search_revision = status.revision
+	c.recall_ready_known = status.recall_ready_known
+	c.recall_ready = status.recall_ready_known && status.recall_ready
+	c.task_chain_search_skipped = max(status.skipped, 0)
+	c.task_chain_search_last_error_len = copy(c.task_chain_search_last_error[:], token)
 }
 
 // bridge_runtime_registry_set_telemetry_enabled caches the owner's telemetry
@@ -608,12 +658,23 @@ bridge_runtime_registry_set_telemetry_enabled :: proc(r: ^Bridge_Runtime_Registr
 	sync.atomic_store(&c.telemetry_enabled, enabled)
 }
 
-bridge_runtime_registry_task_chain_search_status :: proc(r: ^Bridge_Runtime_Registry, id: string) -> (ready, stale: bool, revision: i64) {
+// bridge_runtime_registry_task_chain_search_status reads a live connection's search
+// health; found is false (and status zero) when the bridge has no live connection.
+// status.last_error is allocated with allocator.
+bridge_runtime_registry_task_chain_search_status :: proc(r: ^Bridge_Runtime_Registry, id: string, allocator := context.allocator) -> (status: Bridge_Search_Status, found: bool) {
 	c := bridge_runtime_connection_acquire(r, id)
-	if c == nil do return false, false, 0
+	if c == nil do return {}, false
 	defer bridge_runtime_connection_release(r, c)
 	sync.lock(&c.writer_mutex); defer sync.unlock(&c.writer_mutex)
-	return c.task_chain_search_ready, c.task_chain_search_stale, c.task_chain_search_revision
+	return Bridge_Search_Status{
+		ready = c.task_chain_search_ready,
+		stale = c.task_chain_search_stale,
+		revision = c.task_chain_search_revision,
+		recall_ready_known = c.recall_ready_known,
+		recall_ready = c.recall_ready,
+		skipped = c.task_chain_search_skipped,
+		last_error = strings.clone(string(c.task_chain_search_last_error[:c.task_chain_search_last_error_len]), allocator),
+	}, true
 }
 bridge_runtime_registry_has_path_validation_adapter :: proc(r: ^Bridge_Runtime_Registry, id: string) -> bool {
 	c := bridge_runtime_connection_acquire(r, id)
