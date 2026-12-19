@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Icon, IconButton, Menu, Text } from '@ui';
+import { Button, ButtonLink, Icon, IconButton, Menu, Text } from '@ui';
 import { useCallManager, useCallSnapshot } from './CallProvider';
 import { useVoiceCallProfile } from '../../api/endpoints/voiceCall';
 import { copyTextToClipboard } from '../../utils/artifactAnnotations';
-import type { CallTarget, TranscriptCaption } from '../../services/voice/CallManager';
+import { buildRouteHash } from '../../utils/appLocation';
+import type { CallTarget, SpeakerEnrollmentProblem, SpeakerLockNotice, TranscriptCaption } from '../../services/voice/CallManager';
 
 const states = { waking: 'Waking', listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', paused: 'Paused' };
 const muteLabel = 'Mute speech to agent (voice commands stay on)';
@@ -137,6 +138,40 @@ function SpeechCaption({ caption }: { caption: TranscriptCaption }) {
   </p>;
 }
 
+/** Settings > Voice, scrolled to the Speaker lock section. */
+export const SPEAKER_LOCK_SETTINGS_HREF = buildRouteHash('/settings/voice', 'section=speaker-lock');
+const speakerProblem: Record<SpeakerEnrollmentProblem, string> = {
+  'missing embedding': 'no voice is enrolled',
+  'model mismatch': 'it was recorded with a different voice model',
+  'dimension mismatch': 'it was recorded with a different voice model',
+  'invalid threshold': 'its match threshold is invalid',
+};
+
+/** Speaker lock feedback: a rejected utterance, or an enrollment this call cannot use. */
+function SpeakerLockCaption({ notice, onTurnOff, onDismiss }: { notice: SpeakerLockNotice; onTurnOff: () => void; onDismiss: () => void }) {
+  const unusable = notice.kind === 'unusable';
+  const text = unusable
+    ? 'Speaker lock is off for this call: ' + speakerProblem[notice.reason] + '. Re-enroll to use it again.'
+    : notice.reason === 'below threshold' ? 'Speaker lock didn’t recognise your voice, so that wasn’t sent.'
+      : 'Speaker lock couldn’t check your voice, so that wasn’t sent.';
+  return <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1" data-debug-id="voice-speaker-lock-notice"
+    data-kind={notice.kind}>
+    <p role={unusable ? 'alert' : 'status'} className={'min-w-0 flex-1 basis-48 break-words text-body-sm ' + (unusable ? 'text-warning' : 'text-muted')}
+      data-debug-id="voice-speaker-lock-text">
+      <Icon name="mic" size="sm" className="mr-1 inline-block align-[-2px]" />{text}
+    </p>
+    <span className="flex shrink-0 flex-wrap items-center gap-1">
+      <ButtonLink href={SPEAKER_LOCK_SETTINGS_HREF} size="sm" variant="secondary" className={callAction}
+        data-debug-id="voice-speaker-lock-reenroll">Re-enroll</ButtonLink>
+      {unusable
+        ? <IconButton icon="close" label="Dismiss" size="sm" className={callAction} onClick={onDismiss}
+          data-debug-id="voice-speaker-lock-dismiss" />
+        : <Button size="sm" variant="ghost" className={callAction} onClick={onTurnOff}
+          data-debug-id="voice-speaker-lock-off">Turn off for this call</Button>}
+    </span>
+  </div>;
+}
+
 const HINTS = ['Computer, mute', 'Computer, unmute', 'Computer, end call'];
 const WALKIE_HINTS = ['over', 'over and out', 'Computer, mute'];
 
@@ -259,9 +294,11 @@ export function CallStrip({ conversationId }: { conversationId: string }) {
           onClick={manager.hangup} data-debug-id="voice-call-hangup-btn" aria-label="Hang up">End</Button>
       </div>
     </div>}
-    {(active?.caption && here) || (here && active?.transcript) || copyResult || manual ? <div className="border-t border-subtle px-4 pb-2">
+    {(active?.caption && here) || (here && active?.transcript) || (here && active?.speakerNotice) || copyResult || manual ? <div className="border-t border-subtle px-4 pb-2">
       {active?.caption && here && <p role="status" className="mt-2 break-words text-body-sm text-muted" data-debug-id="voice-call-caption">{active.caption}</p>}
       {here && active?.transcript && <SpeechCaption caption={active.transcript} />}
+      {here && active?.speakerNotice && <SpeakerLockCaption notice={active.speakerNotice}
+        onTurnOff={manager.disableSpeakerLock} onDismiss={manager.dismissSpeakerNotice} />}
       {copyResult && <p role="status" className="mt-2 text-caption text-muted">{copyResult}</p>}
       {manual && <textarea readOnly value={manual} aria-label="Voice diagnostics"
         className="mt-1 w-full rounded-[var(--radius-md)] border border-subtle bg-surface p-2 text-body-sm text-primary"

@@ -14,6 +14,7 @@ import { STATUS_BAR_MODULES } from '../../src/ui/components/shell/statusBar/modu
 import { CallManager, type CallEnvironment, type CallFocus, type CallTarget, type VoiceInput } from '../../src/ui/services/voice/CallManager';
 import { openCapture, openPlayback, type CaptureEvents } from '../../src/ui/services/voice/browserAudio';
 import { encodeOggOpus, supportsOggOpus } from '../../src/ui/services/voice/oggOpus';
+import { SPEAKER_DIM, SPEAKER_MODEL, SPEAKER_THRESHOLD } from '../../src/ui/services/voice/speakerModelConfig';
 import '../../src/ui/styles.css';
 
 const targets: Record<string, CallTarget> = {
@@ -46,6 +47,9 @@ const drainedSegments = new Set<string>();
 let capture: CaptureEvents | undefined;
 const sockets = new Map<string, FakeSocket>();
 const frame = new Float32Array(512).fill(0.4);
+const speakerReference = (axis: number) => Float32Array.from({ length: SPEAKER_DIM }, (_, i) => Number(i === axis));
+let speakerAxis = 0;
+let speakerChecks = 0;
 
 class FakeSocket {
   readyState = 0;
@@ -252,6 +256,11 @@ function makeDevice(device: string) {
     },
     decrypt: async input => input,
     speakStatus: () => () => {},
+    // A stub speaker model: the browser test chooses whether the voice matches.
+    speakerModel: {
+      async warm() {},
+      async embed() { speakerChecks++; return { embedding: speakerReference(speakerAxis), ms: 5 }; },
+    },
   };
   manager = new CallManager(env);
   return { manager, post };
@@ -312,6 +321,21 @@ Object.assign(window, {
     heldPrefixDrained: () => !!heldTurn && drainedSegments.has(heldTurn.turn_id + 'first'),
     heldTailAudible: () => !!heldTurn && !!segmentStarts.get(heldTurn.turn_id + 'second')?.(),
     activeDevice: () => focus?.device_id,
+    // Speaker lock: start a locked call on the laptop and choose the stub score.
+    speakerMatch: (match: boolean) => { speakerAxis = match ? 0 : 1; },
+    speakerChecks: () => speakerChecks,
+    startSpeakerLockCall: (lock: 'valid' | 'unusable') => devices.laptop.manager.start(targets.scout, {
+      enabled: true, stt_provider_id: 'stt', tts_provider_id: 'tts',
+      speaker_lock: { enabled: true, threshold: SPEAKER_THRESHOLD, model: SPEAKER_MODEL, dim: SPEAKER_DIM,
+        embedding: lock === 'valid' ? Array.from(speakerReference(0)) : null },
+    }),
+    // 1.5 s of voiced PCM: enough for a speaker check.
+    speakLong: () => {
+      capture?.start();
+      for (let i = 0; i < 47; i++) capture?.frame(frame, true);
+      capture?.end(true);
+    },
+    laptopDiagnostics: () => devices.laptop.manager.diagnosticsText(),
     async probeSilero() {
       evaluateMic = new AbortController();
       const playback = openPlayback(() => {});
