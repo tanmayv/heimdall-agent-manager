@@ -146,6 +146,16 @@ test_sandbox_vm_launch_fails_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, down, Sandbox_Spawn_Outcome.Refused)
 	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|refused|the Podman VM is not running"), "spawn refused while down")
 
+	// Healthy VM but no helper extracted from the image: its own audit detail.
+	no_helper := test_vm()
+	no_helper.helper = ""
+	bridge_sandbox_vm_set(no_helper)
+	sync.atomic_store(&sandbox_vm_healthy, true)
+	_, nohelp := bridge_sandbox_spawn_argv("inst_mr2_spawn", []string{"claude"}, env, allocator = context.temp_allocator)
+	testing.expect_value(t, nohelp, Sandbox_Spawn_Outcome.Refused)
+	testing.expect(t, strings.contains(vm_events_take(), "launch_failed|inst_mr2_spawn|refused|the sandbox helper is missing in the Podman VM"), "helper missing audited")
+	sync.atomic_store(&sandbox_vm_healthy, false)
+
 	bridge_sandbox_vm_set(test_vm())
 	sync.atomic_store(&sandbox_vm_healthy, true)
 	_, outside := bridge_sandbox_spawn_argv("inst_mr2_spawn", []string{"claude"}, env, allocator = context.temp_allocator)
@@ -223,4 +233,10 @@ test_sandbox_vm_stream_grant_end_to_end :: proc(t: ^testing.T) {
 	testing.expect(t, live, "adopted as the channel")
 	// The launch is claimed: a second grant (or a socketpair attach) is refused.
 	testing.expect_value(t, bridge_sandbox_grant_stream("q", {agent_instance_id = "inst_mr2_grant", token_hash = "k1"}, a), Sandbox_Attach_Outcome.Refused)
+}
+
+@(test)
+test_sandbox_vm_helper_pattern_scoped_to_machine :: proc(t: ^testing.T) {
+	testing.expect_value(t, bridge_sandbox_vm_helper_pattern("podman-machine-default"), "(gvproxy|krunkit|vfkit) .*podman-machine-default")
+	testing.expect_value(t, bridge_sandbox_vm_helper_pattern("a.b+c"), `(gvproxy|krunkit|vfkit) .*a\.b\+c`)
 }

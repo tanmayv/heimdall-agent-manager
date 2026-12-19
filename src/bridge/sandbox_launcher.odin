@@ -883,9 +883,14 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 	out: []string
 	if sandbox_launch_in_vm {
 		vm, healthy := bridge_sandbox_vm_snapshot()
-		if !healthy || vm.helper == "" {
+		if !healthy {
 			fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
 			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the Podman VM is not running")
+			return nil, .Refused
+		}
+		if vm.helper == "" {
+			fmt.println("bridge sandbox: refused launch of", instance_id, "- the sandbox helper is missing in the Podman VM (image not extracted)")
+			bridge_sandbox_event_emit("launch_failed", instance_id, spec.chain_id, spec.project_id, "refused", "the sandbox helper is missing in the Podman VM")
 			return nil, .Refused
 		}
 		if !bridge_sandbox_vm_mounts_ok(spec, os.get_env("HOME", context.temp_allocator)) {

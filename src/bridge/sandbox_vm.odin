@@ -186,15 +186,27 @@ sandbox_vm_inspect :: proc(podman, machine: string) -> (Sandbox_VM_Inspect, bool
 	return vi, parsed
 }
 
-// sandbox_vm_helpers_alive: a previous VM's gvproxy/krunkit is still exiting.
+// sandbox_vm_helpers_alive: a previous run of THIS machine's gvproxy/krunkit/
+// vfkit is still exiting. Matched on the command line, which names the machine
+// (gvproxy's socket and pid files, krunkit's EFI store), so another VM on the
+// same Mac does not hold this one back.
 @(private = "file")
-sandbox_vm_helpers_alive :: proc() -> bool {
-	for name in ([]string{"gvproxy", "krunkit", "vfkit"}) {
-		out, found := sandbox_vm_runner({"/usr/bin/pgrep", "-x", name})
-		delete(out)
-		if found do return true
+sandbox_vm_helpers_alive :: proc(machine: string) -> bool {
+	out, found := sandbox_vm_runner({"/usr/bin/pgrep", "-f", "--", bridge_sandbox_vm_helper_pattern(machine)})
+	delete(out)
+	return found
+}
+
+// bridge_sandbox_vm_helper_pattern: the pgrep -f (extended regex) pattern for
+// this machine's VM helpers; regex metacharacters in the name are escaped.
+bridge_sandbox_vm_helper_pattern :: proc(machine: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "(gvproxy|krunkit|vfkit) .*")
+	for c in machine {
+		if strings.contains_rune(`\.^$|?*+()[]{}`, c) do strings.write_byte(&b, '\\')
+		strings.write_rune(&b, c)
 	}
-	return false
+	return strings.to_string(b)
 }
 
 // sandbox_vm_start_detached starts the machine in its own session with output
@@ -207,17 +219,27 @@ sandbox_vm_start_detached :: proc(podman, machine, log_path: string) -> bool {
 		strings.clone_to_cstring(machine, context.temp_allocator), nil,
 	}
 	clog := strings.clone_to_cstring(log_path, context.temp_allocator)
+	// The VM helpers (gvproxy, krunkit) outlive the bridge: they must inherit
+	// none of its fds (hub connection, listeners, sockets). The fd bound is read
+	// before fork; the child only makes async-signal-safe calls.
+	max_fd := sandbox_vm_child_fd_bound()
 	pid := posix.fork()
 	if pid < 0 do return false
 	if pid == 0 {
 		_ = posix.setsid()
+		_ = posix.chdir("/") // never pin the bridge's cwd
 		null := posix.open("/dev/null", {})
 		if null >= 0 do posix.dup2(null, 0)
 		out := posix.open(clog, {.WRONLY, .CREAT, .APPEND}, {.IRUSR, .IWUSR})
 		if out >= 0 {
 			posix.dup2(out, 1)
 			posix.dup2(out, 2)
+		} else if null >= 0 {
+			posix.dup2(null, 1)
+			posix.dup2(null, 2)
 		}
+		// Every fd above stderr, including null/out themselves.
+		for fd in 3..<max_fd do posix.close(posix.FD(fd))
 		posix.execv(argv[0], raw_data(argv))
 		posix._exit(127)
 	}
@@ -227,6 +249,16 @@ sandbox_vm_start_detached :: proc(podman, machine, log_path: string) -> bool {
 		for posix.waitpid(posix.pid_t(pid), &status, {}) < 0 && posix.errno() == .EINTR {}
 	})
 	return true
+}
+
+// sandbox_vm_child_fd_bound: one past the highest fd the start child closes:
+// the soft RLIMIT_NOFILE, capped so an "unlimited" limit stays a short loop.
+@(private = "file")
+sandbox_vm_child_fd_bound :: proc() -> int {
+	SANDBOX_VM_CHILD_FD_CAP :: 65536
+	rl: posix.rlimit
+	if posix.getrlimit(.NOFILE, &rl) != .OK || rl.rlim_cur == posix.RLIM_INFINITY || rl.rlim_cur > SANDBOX_VM_CHILD_FD_CAP do return SANDBOX_VM_CHILD_FD_CAP
+	return max(int(rl.rlim_cur), 3)
 }
 
 // sandbox_vm_ssh_ok: the VM answers ssh with the pinned key.
@@ -298,7 +330,7 @@ sandbox_vm_ensure_running :: proc(podman: string) -> (vm: Sandbox_VM, ok: bool) 
 		// MR0 rule 5: a start while the old helpers are still exiting rolls back
 		// yet reports running. Wait for them to be gone first.
 		deadline := time.time_add(time.now(), SANDBOX_VM_HELPERS_WAIT)
-		for sandbox_vm_helpers_alive() {
+		for sandbox_vm_helpers_alive(machine) {
 			if time.diff(time.now(), deadline) <= 0 {
 				fmt.println("bridge sandbox: the previous Podman VM helpers did not exit; not starting the VM")
 				return
@@ -317,7 +349,7 @@ sandbox_vm_ensure_running :: proc(podman: string) -> (vm: Sandbox_VM, ok: bool) 
 			if again.state == "running" && sandbox_vm_pin_host_key(vm) && sandbox_vm_ssh_ok(vm) do break
 		}
 		if time.diff(time.now(), boot_deadline) <= 0 {
-			fmt.println("bridge sandbox: the Podman VM did not answer ssh with its pinned host key")
+			fmt.println("bridge sandbox: the Podman VM did not answer ssh with its pinned host key; if the machine was recreated, remove", vm.known_hosts, "so the bridge pins the new key")
 			return
 		}
 		time.sleep(time.Second)
