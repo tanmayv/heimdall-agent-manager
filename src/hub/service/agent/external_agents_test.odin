@@ -128,6 +128,22 @@ test_external_instance_refuses_every_lifecycle_command :: proc(t: ^testing.T) {
 		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
 		_, ok, err = get_instance_pane(&h.service, auth, id, "", 80, 10)
 		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, ok, err = start_instance_confirmed(&h.service, auth, id, .User_Start)
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, ok, err = force_stop_instance(&h.service, auth, id)
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, ok, err = force_restart_instance(&h.service, auth, id)
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, ok, err = begin_instance_reconfiguration(&h.service, auth, id, {provider = "codex", model = "gpt-6.1-sol", expected_revision = 1})
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, err = cancel_turn(&h.service, auth, id, {reason = "user"})
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, err = send_pty_input(&h.service, auth, id, "hi")
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		_, err = send_pty_resize(&h.service, auth, id, 24, 80)
+		testing.expect_value(t, err.details_json, domain.EXTERNAL_ERR_RUNTIME)
+		testing.expect(t, instance_is_external(&h.service, id))
+		testing.expect(t, !instance_is_external(&h.service, "inst"))
 
 		// No bridge ever minted a token for it, so none verifies.
 		_, _, ok, err = verify_instance_token(&h.service, strings.concatenate({"hit_", id}, context.temp_allocator))
@@ -170,7 +186,11 @@ test_external_link_edit_and_detach :: proc(t: ^testing.T) {
 		_, eok, eerr = update_external_instance(&h.service, start_test_auth(), "inst", {expected_revision = 1, label = "x", conversation_url = "https://claude.ai/x"})
 		testing.expect_value(t, eerr.code, domain.Error_Code.Not_Found)
 
-		detached, dok, derr := detach_external_instance(&h.service, start_test_auth(), id, 2, domain.EXTERNAL_DETACH_USER)
+		// A caller cannot claim the hub's own detach reasons.
+		_, dok, derr := detach_external_instance(&h.service, start_test_auth(), id, 2, domain.EXTERNAL_DETACH_TAKEOVER)
+		testing.expect_value(t, derr.code, domain.Error_Code.Validation_Failed)
+		detached: External_Instance
+		detached, dok, derr = detach_external_instance(&h.service, start_test_auth(), id, 2, domain.EXTERNAL_DETACH_USER)
 		if !testing.expect(t, dok, derr.message) do return
 		testing.expect_value(t, detached.external.state, domain.EXTERNAL_STATE_DETACHED)
 		testing.expect(t, domain.agent_instance_is_external(detached.instance))

@@ -195,6 +195,7 @@ begin_instance_reconfiguration :: proc(service: ^Agent_Service, auth: contracts.
 	inst, found, err := get_instance(service, auth, instance_id)
 	if !found do return {}, false, err
 	defer domain.agent_instance_destroy(&inst)
+	if e := refuse_external(inst); e.code != .None do return {}, false, e
 	input := input
 	group_id, group_strategy, group_select, group_err := reconfiguration_destination_group(inst, input)
 	if group_err.code != .None do return {}, false, group_err

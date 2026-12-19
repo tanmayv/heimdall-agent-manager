@@ -1211,6 +1211,10 @@ shell_pty_input_command_json :: agent_pty_input_command_json
 agent_service_send_pty_input :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, data: string, enc_b64: string = "", wait_for_result := false) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 
 	if strings.trim_space(inst.bridge_id) == "" {
 		return false, domain.domain_error(.Bridge_Offline, "agent instance has no bridge")
@@ -1239,6 +1243,10 @@ send_pty_input :: agent_service_send_pty_input
 cancel_turn :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: contracts.Agent_Turn_Cancel_Input) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 	if strings.trim_space(input.reason) == "" || len(input.reason) > 80 {
 		return false, domain.domain_error(.Validation_Failed, "reason must be between 1 and 80 bytes")
 	}
@@ -1309,6 +1317,10 @@ shell_pty_resize_command_json :: agent_pty_resize_command_json
 agent_service_send_pty_resize :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, rows, cols: int) -> (bool, domain.Domain_Error) {
 	inst, ok, err := get_instance(service, auth, instance_id)
 	if !ok do return false, err
+	if e := refuse_external(inst); e.code != .None {
+		domain.agent_instance_destroy(&inst)
+		return false, e
+	}
 	defer domain.agent_instance_destroy(&inst)
 
 	if strings.trim_space(inst.bridge_id) == "" {

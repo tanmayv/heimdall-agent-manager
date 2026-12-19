@@ -98,6 +98,8 @@ start_begin :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, insta
 }
 
 start_begin_impl :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, req: Start_Request) -> (t: Start_Ticket, err: domain.Domain_Error) {
+	// Every start path, confirmed or not, refuses an external runtime first (X2).
+	if e := refuse_external_id(service, instance_id); e.code != .None do return {}, e
 	if req.guard != nil {
 		if guard_err := req.guard(req.guard_ctx); guard_err.code != .None do return {}, guard_err
 	}

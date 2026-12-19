@@ -103,11 +103,25 @@ attach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 		if gerr.code == .None do gerr = domain.domain_error(.Internal_Error, "external instance vanished after create")
 		return {}, false, gerr
 	}
-	// The inbox: the same conversation every agent instance has.
-	if _, conv_ok, conv_err := ensure_instance_conversation(service, saved, label); !conv_ok do return {}, false, conv_err
+	// The inbox: the same conversation every agent instance has. The side row
+	// is already committed, so a failure here detaches it again: a retry must
+	// not meet an attached instance with no inbox or membership (X4).
+	if _, conv_ok, conv_err := ensure_instance_conversation(service, saved, label); !conv_ok {
+		external_attach_rollback(service, repo, &saved, saved_ext)
+		return {}, false, conv_err
+	}
 	member := domain.Task_Chain_Member{chain_id = domain.Task_Chain_ID(chain_id), agent_instance_id = instance_id, agent_id = agent.agent_id, owner_user_id = owner, role = role, created_at = now}
-	if _, member_ok, member_err := iface.taskchain_save_member(service.taskchains, member); !member_ok do return {}, false, member_err
+	if _, member_ok, member_err := iface.taskchain_save_member(service.taskchains, member); !member_ok {
+		external_attach_rollback(service, repo, &saved, saved_ext)
+		return {}, false, member_err
+	}
 	return External_Instance{instance = saved, external = saved_ext}, true, {}
+}
+
+@(private = "file")
+external_attach_rollback :: proc(service: ^Agent_Service, repo: ^iface.External_Agent_Repository, saved: ^domain.Agent_Instance, ext: domain.Agent_Instance_External) {
+	_, _ = repo.detach(repo.ctx, ext.owner_user_id, ext.agent_instance_id, ext.revision, domain.EXTERNAL_DETACH_CLIENT, platform.clock_now(service.clock))
+	domain.agent_instance_destroy(saved)
 }
 
 // get_external_instance reads an external instance and its side row.
@@ -127,13 +141,18 @@ get_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Cont
 update_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, input: Update_External_Input, mcp_connection_id := "") -> (External_Instance, bool, domain.Domain_Error) {
 	current, ok, err := get_external_instance(service, auth, instance_id)
 	if !ok do return {}, false, err
+	defer domain.agent_instance_destroy(&current.instance)
 	if auth.kind == .Instance_Token do return {}, false, domain.domain_error(.Forbidden, "an agent cannot edit an external instance")
 	label := strings.trim_space(input.label)
 	url := strings.trim_space(input.conversation_url)
 	now := platform.clock_now(service.clock)
 	saved, uerr := service.externals.update_link(service.externals.ctx, current.external.owner_user_id, instance_id, input.expected_revision, label, url, external_changed_by(auth, mcp_connection_id), now)
 	if uerr.code != .None do return {}, false, uerr
-	inst, _, _ := iface.agent_get_instance(service.agents, instance_id)
+	inst, found, gerr := iface.agent_get_instance(service.agents, instance_id)
+	if !found {
+		if gerr.code == .None do gerr = domain.domain_error(.Internal_Error, "external instance vanished")
+		return {}, false, gerr
+	}
 	return External_Instance{instance = inst, external = saved}, true, {}
 }
 
@@ -141,13 +160,21 @@ update_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_C
 // holds are untouched here: elapsed time and detach never revoke a claim
 // (X7); the owner or coordinator moves them by takeover (phase 4).
 detach_external_instance :: proc(service: ^Agent_Service, auth: contracts.Auth_Context, instance_id: string, expected_revision: int, reason: string) -> (External_Instance, bool, domain.Domain_Error) {
+	// Callers detach for themselves; takeover and connection revocation are
+	// recorded by the hub's own paths, never claimed by a caller.
+	if reason != domain.EXTERNAL_DETACH_USER && reason != domain.EXTERNAL_DETACH_CLIENT do return {}, false, domain.domain_error(.Validation_Failed, "detach reason must be user or client")
 	current, ok, err := get_external_instance(service, auth, instance_id)
 	if !ok do return {}, false, err
+	defer domain.agent_instance_destroy(&current.instance)
 	if auth.kind == .Instance_Token do return {}, false, domain.domain_error(.Forbidden, "an agent cannot detach an external instance")
 	now := platform.clock_now(service.clock)
 	saved, derr := service.externals.detach(service.externals.ctx, current.external.owner_user_id, instance_id, expected_revision, reason, now)
 	if derr.code != .None do return {}, false, derr
-	inst, _, _ := iface.agent_get_instance(service.agents, instance_id)
+	inst, found, gerr := iface.agent_get_instance(service.agents, instance_id)
+	if !found {
+		if gerr.code == .None do gerr = domain.domain_error(.Internal_Error, "external instance vanished")
+		return {}, false, gerr
+	}
 	return External_Instance{instance = inst, external = saved}, true, {}
 }
 
@@ -172,4 +199,11 @@ refuse_external_id :: proc(service: ^Agent_Service, instance_id: string) -> doma
 	if !ok do return {}
 	defer domain.agent_instance_destroy(&inst)
 	return refuse_external(inst)
+}
+
+// instance_is_external reports whether the instance runs outside Heimdall.
+// Message paths use it to skip the restart-before-send step: an external
+// agent is never started, it pulls its inbox (X5).
+instance_is_external :: proc(service: ^Agent_Service, instance_id: string) -> bool {
+	return refuse_external_id(service, instance_id).code != .None
 }
