@@ -14,6 +14,8 @@ export interface TaskEventWire {
   actor_id?: string;
   ts_ms?: number;
   payload?: any;
+  /** 'sandbox' when a sandboxed agent wrote the event (hub-stamped); '' otherwise. */
+  origin?: string;
 }
 
 export interface DescribedEvent {

@@ -202,6 +202,7 @@ Sandbox_Launch_Entry :: struct {
 	spec:     Sandbox_Launch_Spec, // heap-owned strings
 	attached: bool,
 	boundary: ^Sandbox_Boundary, // the registry's reference; the channel takes its own
+	registered_ms: i64, // a box record older than this belongs to an earlier launch
 }
 
 @(private = "file")
@@ -257,7 +258,21 @@ bridge_sandbox_register_launch :: proc(spec: Sandbox_Launch_Spec, boundary: ^San
 		sandbox_launch_spec_free(old.spec)
 		bridge_sandbox_boundary_release(old.boundary)
 	}
-	sandbox_launches[c.instance_id] = Sandbox_Launch_Entry{spec = c, boundary = boundary}
+	sandbox_launches[c.instance_id] = Sandbox_Launch_Entry{spec = c, boundary = boundary, registered_ms = bridge_sandbox_now_ms()}
+}
+
+// bridge_sandbox_launch_since_ms: when the instance's current launch began: the
+// registry entry, or (after a bridge restart) its launch marker's mtime; 0 if
+// neither exists. Box records older than this are an earlier launch's.
+bridge_sandbox_launch_since_ms :: proc(instance_id: string) -> i64 {
+	sync.mutex_lock(&sandbox_launches_mutex)
+	entry, ok := sandbox_launches[instance_id]
+	sync.mutex_unlock(&sandbox_launches_mutex)
+	if ok do return entry.registered_ms
+	if m := sandbox_launch_marker(instance_id); m != "" {
+		if info, err := os.stat(m, context.temp_allocator); err == nil do return time.to_unix_nanoseconds(info.modification_time) / 1_000_000
+	}
+	return 0
 }
 
 // bridge_sandbox_forget_launch drops the instance's launch (stop, host-mode launch).
@@ -385,7 +400,9 @@ bridge_sandbox_attach :: proc(client: local_socket.Socket, rec: Bridge_Local_Age
 	if !ok do return false
 	b := bridge_sandbox_retain_boundary(spec.instance_id)
 	defer bridge_sandbox_boundary_release(b)
-	return bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, b)
+	if !bridge_sandbox_channel_adopt(client, spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, b) do return false
+	bridge_sandbox_event_emit("ready", spec.instance_id, spec.chain_id, spec.project_id, "ok", sandbox_ready_detail(spec.image_ref))
+	return true
 }
 
 // bridge_sandbox_try_attach handles agent.sandbox.attach on a bridge.sock
@@ -475,12 +492,16 @@ bridge_sandbox_on_stop :: proc(instance_id: string) {
 			_, _ = bridge_sandbox_export_and_ingest(instance_id, st, false, chain, project)
 		}
 	}
+	chain_id, project_id := bridge_sandbox_launch_scope(instance_id)
+	since_ms := bridge_sandbox_launch_since_ms(instance_id)
 	bridge_sandbox_vcs_forget(instance_id)
 	bridge_sandbox_forget_launch(instance_id)
 	bridge_sandbox_channel_close(instance_id)
 	if !sandboxed do return
 	if sandbox_container_reaper != nil do sandbox_container_reaper(instance_id)
 	if marker != "" do _ = os.remove(marker)
+	// The reap wrote the box's record: report its end (once per box, §5.10).
+	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id, since_ms = since_ms)
 }
 
 // sandbox_orphan_lister lists this bridge's boxes (fake in tests).
@@ -515,8 +536,11 @@ bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
 	if bridge_id == "" do return
 	for id in sandbox_orphan_lister(bridge_id) {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
+		since_ms := bridge_sandbox_launch_since_ms(id)
 		if sandbox_container_reaper != nil do sandbox_container_reaper(id)
 		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
+		// Its chain and project died with the old process; the stop still counts.
+		_ = bridge_sandbox_report_box_end(id, "", "", since_ms = since_ms)
 	}
 }
 

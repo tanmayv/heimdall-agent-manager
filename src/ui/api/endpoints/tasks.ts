@@ -291,6 +291,8 @@ function normalizeTaskComments(comment: any) {
     // (clickable) or, for user-authored comments, the owner user id.
     authorDisplayName: comment.author_display_name || '',
     authorUserId: comment.author_user_id || '',
+    // M1.9: 'sandbox' when a sandboxed agent wrote the comment (hub-stamped).
+    origin: comment.origin === 'sandbox' ? 'sandbox' : '',
     body: comment.body || '',
     resolved: Boolean(comment.resolved),
     createdUnixMs: Number(comment.created_unix_ms || 0),

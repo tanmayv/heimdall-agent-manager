@@ -5,7 +5,7 @@ import domain "odin_test:hub/domain"
 
 task_comment_get_sqlite :: proc(ctx:rawptr,id:string,owner:domain.User_ID)->(domain.Task_Comment,bool,domain.Domain_Error) {
 	impl:=(^Taskchain_Repo_SQLite)(ctx)
-	query:="SELECT comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,'',created_at,updated_at,delegated_client_id,delegated_grant_id FROM task_comments WHERE comment_id=? AND owner_user_id=?;"
+	query:="SELECT comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,'',created_at,updated_at,delegated_client_id,delegated_grant_id,content_origin FROM task_comments WHERE comment_id=? AND owner_user_id=?;"
 	stmt:sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db,strings.clone_to_cstring(query,context.temp_allocator),-1,&stmt,nil)!=SQLITE_OK do return {},false,domain.domain_error(.Internal_Error,"cannot read comment attribution")
 	defer sqlite3_finalize(stmt)
@@ -17,7 +17,7 @@ task_comment_get_sqlite :: proc(ctx:rawptr,id:string,owner:domain.User_ID)->(dom
 // Read only the selected page, and never materialize an oversized body in RAM.
 task_comment_page_sqlite :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.User_ID,after_created,after_id:string,limit,max_body_bytes,max_page_bytes:int)->([]domain.Task_Comment_Page_Item,domain.Domain_Error) {
 	impl:=(^Taskchain_Repo_SQLite)(ctx)
-	query:="SELECT comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,CASE WHEN length(CAST(body AS BLOB))<=? THEN body ELSE '' END,created_at,updated_at,delegated_client_id,delegated_grant_id,length(CAST(body AS BLOB)) FROM task_comments WHERE task_id=? AND owner_user_id=? AND (created_at>? OR (created_at=? AND comment_id>?)) ORDER BY created_at,comment_id LIMIT ?;"
+	query:="SELECT comment_id,task_id,chain_id,owner_user_id,author_agent_instance_id,CASE WHEN length(CAST(body AS BLOB))<=? THEN body ELSE '' END,created_at,updated_at,delegated_client_id,delegated_grant_id,content_origin,length(CAST(body AS BLOB)) FROM task_comments WHERE task_id=? AND owner_user_id=? AND (created_at>? OR (created_at=? AND comment_id>?)) ORDER BY created_at,comment_id LIMIT ?;"
 	stmt:sqlite3_stmt
 	if sqlite3_prepare_v2(impl.conn.db,strings.clone_to_cstring(query,context.temp_allocator),-1,&stmt,nil)!=SQLITE_OK do return nil,domain.domain_error(.Internal_Error,"cannot prepare comment page")
 	defer sqlite3_finalize(stmt)
@@ -28,7 +28,7 @@ task_comment_page_sqlite :: proc(ctx:rawptr,task_id:domain.Task_ID,owner:domain.
 		rc:=sqlite3_step(stmt)
 		if rc==SQLITE_DONE do break
 		if rc!=SQLITE_ROW do return nil,domain.domain_error(.Internal_Error,"cannot read comment page")
-		size:=int(sqlite3_column_int64(stmt,10))
+		size:=int(sqlite3_column_int64(stmt,11))
 		if size<=max_body_bytes && body_bytes+size>max_page_bytes {
 			// One metadata-only lookahead preserves has-more without copying the
 			// body which belongs to the next page. The projector stops before it.

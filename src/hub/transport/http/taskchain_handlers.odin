@@ -357,6 +357,8 @@ Task_Comment_Wire :: struct {
 	author_user_id:           string `json:"author_user_id"`,
 	body:                     string `json:"body"`,
 	created_at:               string `json:"created_at"`,
+	// origin: "sandbox" when a sandboxed agent wrote it, else "" (M1.9).
+	origin:                   string `json:"origin"`,
 }
 
 Task_Comment_Response_Wire :: struct {
@@ -368,6 +370,7 @@ Task_Comment_Response_Wire :: struct {
 	author_user_id:           string   `json:"author_user_id"`,
 	body:                     string   `json:"body"`,
 	created_at:               string   `json:"created_at"`,
+	origin:                   string   `json:"origin"`,
 	notified:                 []string `json:"notified"`,
 }
 
@@ -711,6 +714,7 @@ make_task_comment_wire :: proc(c: domain.Task_Comment, author_display_name: stri
 		author_user_id           = string(c.owner_user_id),
 		body                     = c.body,
 		created_at               = c.created_at,
+		origin                   = c.content_origin,
 	}
 }
 
@@ -728,6 +732,7 @@ make_task_comment_response_wire :: proc(c: domain.Task_Comment, author_display_n
 		author_user_id           = string(c.owner_user_id),
 		body                     = c.body,
 		created_at               = c.created_at,
+		origin                   = c.content_origin,
 		notified                 = notified_slice,
 	}
 }
@@ -2096,6 +2101,7 @@ list_task_events_handler :: proc(ctx: rawptr, req: Request) -> Response {
 		taskv2.json_str(&o, "actor_id", e.actor_id)
 		taskv2.json_int(&o, "ts_ms", e.ts_ms)
 		taskv2.json_raw(&o, "payload", e.payload_json)
+		taskv2.json_str(&o, "origin", e.content_origin)
 		strings.write_string(&b, taskv2.json_end(&o))
 	}
 	strings.write_byte(&b, ']')

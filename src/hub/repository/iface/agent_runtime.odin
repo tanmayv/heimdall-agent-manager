@@ -29,3 +29,20 @@ agent_instance_launch_mode :: proc(repo: ^Agent_Repository, inst: domain.Agent_I
 	if !found || err.code != .None || run_count != inst.run_count || mode != domain.EXECUTION_MODE_SANDBOX do return domain.EXECUTION_MODE_HOST
 	return domain.EXECUTION_MODE_SANDBOX
 }
+
+// agent_instance_content_origin is the provenance stamp for content `inst`
+// writes (M1.9): "sandbox" exactly when agent_instance_launch_mode says so,
+// "" otherwise. The only sandbox signal; never taken from the request.
+agent_instance_content_origin :: proc(repo: ^Agent_Repository, inst: domain.Agent_Instance) -> string {
+	if agent_instance_launch_mode(repo, inst) == domain.EXECUTION_MODE_SANDBOX do return domain.CONTENT_ORIGIN_SANDBOX
+	return domain.CONTENT_ORIGIN_HOST
+}
+
+// agent_instance_id_content_origin resolves the instance first; an unknown
+// instance (or none) reads as host.
+agent_instance_id_content_origin :: proc(repo: ^Agent_Repository, instance_id: string) -> string {
+	if repo == nil || instance_id == "" do return domain.CONTENT_ORIGIN_HOST
+	inst, found, _ := agent_get_instance(repo, instance_id)
+	if !found do return domain.CONTENT_ORIGIN_HOST
+	return agent_instance_content_origin(repo, inst)
+}

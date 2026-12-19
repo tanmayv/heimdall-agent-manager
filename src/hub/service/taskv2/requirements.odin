@@ -115,7 +115,9 @@ requirements_record :: proc(repo: ^iface.Taskchain_Repository, clock: ^platform.
 	json_raw(&payload, "after", requirements_snapshot(after_brief, requirements_system_brief(before)))
 	json_str(&payload, "reason", reason)
 	json_str(&payload, "request_id", request_id)
-	_, ok, append_err := append_event(repo, clock, before, actor, EV_REQUIREMENTS_CHANGED, json_end(&payload))
+	// Requirement changes are authoring (task.update), never available to a
+	// sandboxed box (spec §5.3), so the row is host provenance.
+	_, ok, append_err := append_event(repo, clock, before, actor, EV_REQUIREMENTS_CHANGED, json_end(&payload), domain.CONTENT_ORIGIN_HOST)
 	if !ok do return append_err
 	return {}
 }

@@ -3,6 +3,8 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -57,6 +59,7 @@ sandbox_event_observer: proc(kind, instance_id, decision, detail: string)
 
 bridge_sandbox_event_emit :: proc(kind, instance_id, chain_id, project_id, decision, detail: string) {
 	if sandbox_event_observer != nil do sandbox_event_observer(kind, instance_id, decision, detail)
+	if sandbox_event_is_lifecycle(kind) do sandbox_event_local_append(kind, instance_id, chain_id, project_id, decision, detail)
 	heap := runtime.heap_allocator()
 	sealed := ""
 	detail := detail
@@ -161,4 +164,62 @@ bridge_sandbox_events_drain :: proc(conn: ^ws.Connection) {
 	}
 	for &e in batch do sandbox_event_entry_free(&e)
 	delete(batch)
+}
+
+// ---- bridge-local lifecycle log (M1.9) -------------------------------------------
+
+// Lifecycle kinds also go, in plaintext, to <run>/sandbox-logs/events-<date>.jsonl
+// (0600, host only): "why did it die" stays answerable with the hub unreachable
+// or the vault locked. Daily files fall under the sandbox-logs retention (14
+// days, 200 MB; bridge_sandbox_prune_logs). Boundary events (egress, search,
+// capability_refused) are not copied: they are numerous and carry box input.
+SANDBOX_LIFECYCLE_KINDS :: []string{"spawn", "ready", "stop", "limit_hit", "launch_failed"}
+
+// Tests only: the directory for the local log ("" = the bridge's sandbox-logs).
+sandbox_event_local_dir_override: string
+
+@(private = "file")
+sandbox_event_local_mutex: sync.Mutex
+
+sandbox_event_is_lifecycle :: proc(kind: string) -> bool {
+	for k in SANDBOX_LIFECYCLE_KINDS do if k == kind do return true
+	return false
+}
+
+sandbox_event_local_dir :: proc() -> string {
+	if sandbox_event_local_dir_override != "" do return sandbox_event_local_dir_override
+	root := strings.trim_right(bridge_config.local_endpoint_run_dir, "/")
+	if root == "" do return ""
+	dir, _ := filepath.join({root, "sandbox-logs"}, context.temp_allocator)
+	return dir
+}
+
+sandbox_event_local_file :: proc(dir: string, now: time.Time) -> string {
+	y, m, d := time.date(now)
+	path, _ := filepath.join({dir, fmt.tprintf("events-%04d-%02d-%02d.jsonl", y, int(m), d)}, context.temp_allocator)
+	return path
+}
+
+@(private = "file")
+sandbox_event_local_append :: proc(kind, instance_id, chain_id, project_id, decision, detail: string) {
+	dir := sandbox_event_local_dir()
+	if dir == "" do return
+	now := time.now()
+	Local_Line :: struct {
+		ts_ms: i64,
+		kind, instance, chain, project, decision, detail: string,
+	}
+	line, err := json.marshal(Local_Line{
+		ts_ms = time.to_unix_nanoseconds(now) / 1_000_000, kind = kind, instance = instance_id,
+		chain = chain_id, project = project_id, decision = decision, detail = detail,
+	}, allocator = context.temp_allocator)
+	if err != nil do return
+	sync.mutex_lock(&sandbox_event_local_mutex)
+	defer sync.mutex_unlock(&sandbox_event_local_mutex)
+	_ = os.make_directory_all(dir)
+	f, oerr := os.open(sandbox_event_local_file(dir, now), {.Write, .Create, .Append}, {.Read_User, .Write_User})
+	if oerr != nil do return
+	defer os.close(f)
+	_, _ = os.write(f, line)
+	_, _ = os.write(f, transmute([]byte)string("\n"))
 }

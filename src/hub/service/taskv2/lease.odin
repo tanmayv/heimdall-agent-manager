@@ -543,7 +543,7 @@ heartbeat_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease, actor
 			p := json_begin()
 			json_str(&p, "lease_id", lease.lease_id)
 			json_str(&p, "note", note)
-			_, _, _ = append_event(svc.repo, svc.clock, task, actor, EV_HEARTBEAT, json_end(&p))
+			_, _, _ = append_event(svc.repo, svc.clock, task, actor, EV_HEARTBEAT, json_end(&p), actor_content_origin(svc, actor))
 			effect_publish_task(u, task, "heartbeat")
 		}
 	}
@@ -563,7 +563,7 @@ confirm_in_uow :: proc(svc: ^Service, u: ^Uow, lease: domain.Task_Lease) -> bool
 	if task, tok, _ := iface.taskchain_get_task(svc.repo, lease.task_id); tok {
 		p := json_begin()
 		json_str(&p, "lease_id", lease.lease_id)
-		_, _, _ = append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_LEASE_CONFIRMED, json_end(&p))
+		_, _, _ = append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_LEASE_CONFIRMED, json_end(&p), actor_content_origin(svc, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}))
 		effect_publish_task(u, task, "lease_confirmed")
 	}
 	return true
@@ -751,7 +751,7 @@ on_instance_user_stopped :: proc(svc: ^Service, instance_id: string) {
 		deleted, _ := delete_claim(svc, lease)
 		if deleted {
 			p := json_begin(); json_str(&p, "lease_id", lease.lease_id); json_str(&p, "kind", lease.kind); json_str(&p, "reason", EXPIRE_USER_STOPPED)
-			_, saved, _ := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_USER}, EV_CLAIM_RELEASED, json_end(&p))
+			_, saved, _ := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_USER}, EV_CLAIM_RELEASED, json_end(&p), actor_content_origin(svc, Actor{kind = ACTOR_USER}))
 			if !saved { _, _ = end_uow(svc, &u, false); return }
 			mark_instance_idle(svc, &u, lease.holder_instance_id, platform.clock_now(svc.clock))
 			effect_publish_task(&u, task, EV_CLAIM_RELEASED)

@@ -207,7 +207,7 @@ record_attempt_started :: proc(svc: ^Service, task: domain.Task, lease: domain.T
 	json_int(&p, "attempt_no", i64(lease.attempt_no))
 	json_str(&p, "lease_id", lease.lease_id)
 	json_str(&p, "vcs_base", strings.trim_space(vcs_base))
-	_, appended, _ := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_ATTEMPT_STARTED, json_end(&p))
+	_, appended, _ := append_event(svc.repo, svc.clock, task, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}, EV_ATTEMPT_STARTED, json_end(&p), actor_content_origin(svc, Actor{kind = ACTOR_AGENT, id = lease.holder_instance_id}))
 	return appended
 }
 

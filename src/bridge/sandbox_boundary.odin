@@ -81,6 +81,10 @@ Sandbox_Boundary :: struct {
 	deny_window_start:   i64,
 	deny_window_count:   int,
 	deny_suppressed:     int,
+	// search events (one per admitted recall/search) have their own gate.
+	search_window_start: i64,
+	search_window_count: int,
+	search_suppressed:   int,
 	// The tool profile (sandbox_profile.odin, M2.1): heap-owned.
 	tools_allow:       []string, // optional image tools left visible
 	ham_ctl_allow:     []string, // optional channel methods enabled
@@ -414,17 +418,31 @@ bridge_sandbox_deny_event_gate :: proc(b: ^Sandbox_Boundary, now_ms: i64) -> (em
 	if b == nil do return true, 0
 	sync.mutex_lock(&b.mutex)
 	defer sync.mutex_unlock(&b.mutex)
-	if now_ms - b.deny_window_start >= 60_000 {
-		b.deny_window_start = now_ms
-		b.deny_window_count = 0
-		suppressed = b.deny_suppressed
-		b.deny_suppressed = 0
+	return sandbox_event_window(&b.deny_window_start, &b.deny_window_count, &b.deny_suppressed, now_ms)
+}
+
+// bridge_sandbox_search_event_gate: the same bound for search events, counted
+// separately so searches never use up the refusal budget (or the reverse).
+bridge_sandbox_search_event_gate :: proc(b: ^Sandbox_Boundary, now_ms: i64) -> (emit: bool, suppressed: int) {
+	if b == nil do return true, 0
+	sync.mutex_lock(&b.mutex)
+	defer sync.mutex_unlock(&b.mutex)
+	return sandbox_event_window(&b.search_window_start, &b.search_window_count, &b.search_suppressed, now_ms)
+}
+
+@(private = "file")
+sandbox_event_window :: proc(start: ^i64, count, suppressed_acc: ^int, now_ms: i64) -> (emit: bool, suppressed: int) {
+	if now_ms - start^ >= 60_000 {
+		start^ = now_ms
+		count^ = 0
+		suppressed = suppressed_acc^
+		suppressed_acc^ = 0
 	}
-	if b.deny_window_count >= SANDBOX_DENY_EVENTS_PER_MIN {
-		b.deny_suppressed += 1
+	if count^ >= SANDBOX_DENY_EVENTS_PER_MIN {
+		suppressed_acc^ += 1
 		return false, suppressed
 	}
-	b.deny_window_count += 1
+	count^ += 1
 	return true, suppressed
 }
 

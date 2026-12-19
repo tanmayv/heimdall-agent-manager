@@ -1020,6 +1020,8 @@ bridge_pty_host_publish_agent_exit :: proc(instance: string, event_code: i32, ob
 	if proof.state != "exited" || !has_code || code != event_code do return
 	fmt.println("bridge pty-host: child exited", instance, "pid", proof.pid, "code", code)
 	bridge_runtime_child_exited(instance)
+	// A sandbox launch's child is the wrapper: report how its box ended (§5.10).
+	bridge_sandbox_on_box_exit(instance)
 	// bridge_log relay: an agent that dies within BLOG_EARLY_EXIT_WINDOW of its
 	// launch (the launch record still has the tick) is almost always a provider
 	// CLI problem — not logged in, bad model flag, missing binary — and is the
