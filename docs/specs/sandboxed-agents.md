@@ -351,6 +351,19 @@ Today `bridge_taskv2_enrich_lease_params` (`src/bridge/agent_taskv2_vcs.odin:256
 - **Persisted before removal:** container stdout/stderr, exit code, OOM/limit flags and the egress log. They're kept under the bridge state dir. Proposed retention: **14 days or 200 MB per bridge**, whichever is hit first (**open: user to confirm**).
 - **Diagnosability:** the `sandbox_events` timeline (§5.10) answers "why hasn't my agent picked it up / why did it die".
 
+- **Checkpoint triggers (REQ-SBX-RES-3, R3; `src/bridge/sandbox_checkpoint.odin`):**
+  - Agent heartbeat: at most every 5 min. A heartbeat with nothing new gives its slot back, so the next one with work checkpoints at once.
+  - Task switch and graceful stop: unchanged.
+  - **Bridge timer:** a 60 s sweep checkpoints each seeded work box every **10 min**, only when `/work` changed.
+  - **Before the wall clock:** once per launch, 3 min before the box's wall clock ends. `[bridge].sandbox_wall_clock_s` (60 s .. 8 h, shorten only) sets a shorter wall clock for tests and demos.
+  - **Before the bridge-restart reap:** the seed record (`sandbox-vcs/<instance>.json`, host-side, removed on stop) survives the old bridge process. A leftover box with work is checkpointed from it and reaped **before** the bridge connects to the hub, so the hub's reconnect check finds it gone and relaunches it (§5.7 auto-relaunch). Without work to save, the reap stays off the start path.
+- **Restore on relaunch:**
+  - The latest ingested checkpoint of each instance is indexed (`sandbox-checkpoints/<instance>.json`: task, repo, commit) and kept across stops.
+  - A fresh box seeded for the same instance and task gets it back. The task branch moves to the checkpoint's parent (the box's own commits), and the working tree gets the checkpoint's files, left uncommitted.
+  - Nothing is restored for another task, or when the checkpoint no longer descends from the task's seed point (a later handoff or rework).
+  - The restore is a `checkpoint`/ok event (`{"type":"restored"}`).
+- **Verified on the Mac (2026-12-20):** the bridge-restart checkpoint ran on live boxes three times (ingested to `refs/sandbox/<instance>/checkpoints/*` and indexed). The restore is covered by a bridge test with real git. The full live chain (box killed or bridge restarted, then relaunch, then restore) is part of the M1.8a demo.
+
 ### 5.8 Hardening and limits (G4, G5)
 - **Container flags:** `--userns=keep-id` (rootless; documented mapping), `--cap-drop=all`, `--security-opt no-new-privileges`, `--read-only` rootfs with tmpfs for `/tmp` and `$HOME`, no `--device`, the default seccomp profile, no Docker or Podman socket.
 - **Limits:** `--cpus`, `--memory` (no swap), `--pids-limit`, and a **wall-clock cap** per launch enforced by the launcher. The defaults are in `.ninjy/sandbox.json` with user-set maximums.
