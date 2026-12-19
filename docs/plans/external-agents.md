@@ -193,7 +193,24 @@ mcp_connection_id})`
 
 ### 6.3 Pull, inbox and claims (phases 1b and 2)
 
-MCP tools, all under scope `mcp:claims`, all owner-scoped, all touching `last_seen_at`:
+Implemented in phase 1b (first slice):
+
+- Scope `mcp:claims` is appended to `vault.CONTROL_SCOPE_CAPABILITIES` (append-only, so existing
+  signed grants keep their meaning). The consent page lists it as "Work on chains as an external agent".
+- `instances.attach_external`, `instances.update_external`, `instances.detach_external` and the
+  read `instances.get_external`. Writes take a `request_id` and replay through `mcp_mutation_receipts`;
+  an attach writes the instance, side row, inbox conversation and chain membership in one unit of work.
+- **Sealing.** `label` and `conversation_url` are checked as plaintext at the MCP boundary, then sealed
+  by the device or hosted keyring (`seal_resource`, `vault.CONTROL_SEAL_EXTERNAL`) before the Hub
+  stores them, exactly like an app's name. The instance's `display_name` holds the sealed label, so
+  every existing reader opens it like any sealed display name. The Hub accepts either a `vault:v2:`
+  envelope or validated plaintext (UI and tests); the column checks allow both.
+- `instances.get_external` returns only plain fields (kind, state, revision, ids, `last_seen_at`), so it
+  needs no decrypting party; it is where a caller reads `expected_revision`, and a revision conflict
+  also names the current revision.
+- `mcp_connection_id` is the calling grant; the link history records `mcp:<grant>` as the editor.
+
+Still to come (inbox, then claims):
 `instances.attach_external`, `instances.update_external`, `instances.detach_external`,
 `inbox.read`, `inbox.send`, `claims.next`, `claims.get`, `claims.heartbeat`,
 `claims.report_push`, `claims.submit`, `claims.handoff`, `claims.block`.

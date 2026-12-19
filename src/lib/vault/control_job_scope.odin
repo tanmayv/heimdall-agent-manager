@@ -15,6 +15,7 @@ control_job_scope_ok :: proc(scope,tool,operation:string)->bool {
 	case "apps.list","apps.get":return operation=="read" && control_scope_has(scope,"mcp:apps:read")
 	// Only the name and description of apps.create/apps.update are sealed.
 	case "apps.create","apps.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:apps:write")
+	case "instances.attach_external","instances.update_external":return operation=="seal_resource" && control_scope_has(scope,"mcp:claims")
 	case "memories.create","memories.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:memories:write")
 	case "projects.create","projects.update":return operation=="seal_resource" && control_scope_has(scope,"mcp:projects:write")
 	case "issues.create","issues.update","issues.comment":return operation=="seal_resource" && control_scope_has(scope,"mcp:issues:write")

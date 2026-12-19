@@ -13,8 +13,11 @@ CREATE TABLE agent_instance_external (
   agent_id TEXT NOT NULL,
   chain_id TEXT NOT NULL DEFAULT '',
   external_kind TEXT NOT NULL CHECK (external_kind IN ('claude_cloud', 'mcp_client')),
-  label TEXT NOT NULL CHECK (length(trim(label)) > 0 AND length(CAST(label AS BLOB)) <= 200),
-  conversation_url TEXT NOT NULL CHECK (substr(conversation_url, 1, 8) = 'https://' AND length(CAST(conversation_url AS BLOB)) <= 2048),
+  -- label and conversation_url are vault envelopes (sealed by the caller's
+  -- device or hosted keyring) or, from older callers and tests, plain text the
+  -- service validated before storing.
+  label TEXT NOT NULL CHECK (length(trim(label)) > 0 AND length(CAST(label AS BLOB)) <= 16384),
+  conversation_url TEXT NOT NULL CHECK ((substr(conversation_url, 1, 8) = 'https://' OR substr(conversation_url, 1, 9) = 'vault:v2:') AND length(CAST(conversation_url AS BLOB)) <= 16384),
   mcp_connection_id TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL DEFAULT 'attached' CHECK (state IN ('attached', 'detached')),
   detached_reason TEXT NOT NULL DEFAULT '' CHECK (detached_reason IN ('', 'user', 'takeover', 'connection_revoked', 'client')),

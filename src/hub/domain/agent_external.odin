@@ -116,9 +116,26 @@ external_label_valid :: proc(label: string) -> bool {
 // instance. Messages never echo the input.
 external_ref_validate :: proc(kind, label, url: string) -> Domain_Error {
 	if !external_kind_valid(kind) do return domain_error(.Validation_Failed, "external kind must be claude_cloud or mcp_client", EXTERNAL_ERR_REF_INVALID)
-	if !external_label_valid(label) do return domain_error(.Validation_Failed, "label must be 1 to 200 bytes of text", EXTERNAL_ERR_REF_INVALID)
-	if !external_url_valid(url) do return domain_error(.Validation_Failed, "conversation link must be an https URL of at most 2048 bytes", EXTERNAL_ERR_REF_INVALID)
+	if !external_sealed_valid(label) && !external_label_valid(label) do return domain_error(.Validation_Failed, "label must be 1 to 200 bytes of text", EXTERNAL_ERR_REF_INVALID)
+	if !external_sealed_valid(url) && !external_url_valid(url) do return domain_error(.Validation_Failed, "conversation link must be an https URL of at most 2048 bytes", EXTERNAL_ERR_REF_INVALID)
 	return {}
+}
+
+// EXTERNAL_SEALED_PREFIX is lib/vault's VAULT_V2_PREFIX: a label or link that
+// the caller's device or hosted keyring sealed (vault.CONTROL_SEAL_EXTERNAL).
+// The sealer checked the plaintext's shape first; the Hub stores the opaque
+// token and readers open it like any sealed display name.
+EXTERNAL_SEALED_PREFIX :: "vault:v2:"
+EXTERNAL_SEALED_MAX_BYTES :: 16384
+
+external_sealed_valid :: proc(text: string) -> bool {
+	if len(text) <= len(EXTERNAL_SEALED_PREFIX) || len(text) > EXTERNAL_SEALED_MAX_BYTES do return false
+	if !strings.has_prefix(text, EXTERNAL_SEALED_PREFIX) do return false
+	for i in 0 ..< len(text) {
+		c := text[i]
+		if c <= 0x20 || c >= 0x7f do return false
+	}
+	return true
 }
 
 external_runtime_error :: proc() -> Domain_Error {
