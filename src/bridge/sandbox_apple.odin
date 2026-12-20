@@ -646,3 +646,22 @@ bridge_sandbox_apple_channel_cleanup :: proc(instance_id: string) {
 		_ = os.remove_all(dir)
 	}
 }
+
+// bridge_sandbox_apple_sweep_channel_leftovers runs once at bridge start: every
+// dialer lived in the previous bridge process, so any secret file or socket
+// directory still on disk belongs to a launch that can never complete (its
+// box is reaped by bridge_sandbox_reap_orphans). Remove them all.
+bridge_sandbox_apple_sweep_channel_leftovers :: proc() {
+	when ODIN_OS != .Darwin do return // the Apple runtime exists only on macOS
+	if state := bridge_sandbox_state_dir("sandbox-apple"); state != "" {
+		dir, _ := filepath.join({state, "launch"}, context.temp_allocator)
+		_ = os.remove_all(dir)
+	}
+	if root := bridge_sandbox_apple_sock_root(); root != "" && os.exists(root) && bridge_sandbox_apple_owned_dir(root) {
+		handle, err := os.open(root)
+		if err != nil do return
+		defer os.close(handle)
+		entries, _ := os.read_dir(handle, -1, context.temp_allocator)
+		for e in entries do _ = os.remove_all(e.fullpath)
+	}
+}

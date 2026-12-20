@@ -104,6 +104,9 @@ bridge_sandbox_stream_cancel :: proc(instance_id: string) {
 	defer sync.mutex_unlock(&sandbox_streams_mutex)
 	if l, exists := sandbox_streams[instance_id]; exists {
 		sync.atomic_store(&l.cancelled, true)
+		// The dialer no longer owns the path once it is unregistered: remove
+		// its secret file here, while no newer launch can have written it.
+		if l.secret_file != "" do _ = os.remove(l.secret_file)
 		delete_key(&sandbox_streams, instance_id)
 	}
 }
@@ -172,7 +175,7 @@ sandbox_stream_serve :: proc(l: ^Sandbox_Stream_Listener) {
 @(private = "file")
 sandbox_stream_finish :: proc(l: ^Sandbox_Stream_Listener) {
 	sandboxchan.stream_secret_wipe(&l.secret)
-	if l.secret_file != "" do _ = os.remove(l.secret_file)
+	sandbox_stream_remove_secret_owned(l)
 	sandbox_stream_forget(l)
 	heap := runtime.heap_allocator()
 	delete(l.instance_id, heap); delete(l.token_hash, heap); delete(l.chain_id, heap); delete(l.project_id, heap)
@@ -180,11 +183,28 @@ sandbox_stream_finish :: proc(l: ^Sandbox_Stream_Listener) {
 	free(l, heap)
 }
 
+// sandbox_stream_remove_secret_owned removes a dialer's secret file only while
+// that dialer is still the instance's registered entry. The path is per
+// instance: a newer launch (which replaced this entry and wrote its own file
+// under the same mutex) must never lose its secret to an older dialer ending.
+@(private = "file")
+sandbox_stream_remove_secret_owned :: proc(l: ^Sandbox_Stream_Listener) {
+	if l.secret_file == "" do return
+	sync.mutex_lock(&sandbox_streams_mutex)
+	defer sync.mutex_unlock(&sandbox_streams_mutex)
+	if cur, exists := sandbox_streams[l.instance_id]; exists && cur == l do _ = os.remove(l.secret_file)
+}
+
 // sandbox_stream_register replaces (cancels) any earlier entry of the instance.
 @(private = "file")
 sandbox_stream_register :: proc(l: ^Sandbox_Stream_Listener) {
 	sync.mutex_lock(&sandbox_streams_mutex)
 	defer sync.mutex_unlock(&sandbox_streams_mutex)
+	sandbox_stream_register_locked(l)
+}
+
+@(private = "file")
+sandbox_stream_register_locked :: proc(l: ^Sandbox_Stream_Listener) {
 	if sandbox_streams == nil do sandbox_streams = make(map[string]^Sandbox_Stream_Listener, runtime.heap_allocator())
 	if old, exists := sandbox_streams[l.instance_id]; exists {
 		sync.atomic_store(&old.cancelled, true)
@@ -218,11 +238,21 @@ bridge_sandbox_stream_dial_open :: proc(instance_id, token_hash, chain_id, proje
 	l.listener = local_socket.INVALID_SOCKET
 	l.secret = sandboxchan.stream_secret_new()
 	l.deadline = time.time_add(time.now(), deadline)
-	if !sandbox_stream_write_secret_file(l) {
+	// Replace any earlier entry and write this launch's file under one lock, so
+	// an older dialer ending concurrently can neither see itself as the owner nor
+	// remove the new file (sandbox_stream_remove_secret_owned).
+	sync.mutex_lock(&sandbox_streams_mutex)
+	sandbox_stream_register_locked(l)
+	written := sandbox_stream_write_secret_file(l)
+	if !written {
+		_ = os.remove(l.secret_file) // never leave an older launch's secret behind
+		delete_key(&sandbox_streams, l.instance_id)
+	}
+	sync.mutex_unlock(&sandbox_streams_mutex)
+	if !written {
 		sandbox_stream_finish(l)
 		return false
 	}
-	sandbox_stream_register(l)
 	thread.run_with_poly_data(l, sandbox_stream_dial_serve)
 	return true
 }
@@ -275,7 +305,7 @@ sandbox_stream_dial_serve :: proc(l: ^Sandbox_Stream_Listener) {
 			continue
 		}
 		// The box has read the secret: remove it before the channel is adopted.
-		_ = os.remove(l.secret_file)
+		sandbox_stream_remove_secret_owned(l)
 		if sync.atomic_load(&l.cancelled) {
 			local_socket.close(conn)
 			break

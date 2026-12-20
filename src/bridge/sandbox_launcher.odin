@@ -688,6 +688,7 @@ bridge_sandbox_reap_orphans_async :: proc() {
 	when ODIN_OS != .Linux && ODIN_OS != .Darwin do return
 	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
 	thread.run_with_poly_data(id, proc(id: string) {
+		bridge_sandbox_apple_sweep_channel_leftovers()
 		bridge_sandbox_reap_orphans(id)
 		delete(id, runtime.heap_allocator())
 		free_all(context.temp_allocator)

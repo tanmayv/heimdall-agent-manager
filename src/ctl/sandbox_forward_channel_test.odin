@@ -4,6 +4,7 @@ package main
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -41,6 +42,10 @@ fwd_dialer_run :: proc(d: ^Fwd_Dialer) {
 
 @(test)
 test_sandbox_forward_accept_channel :: proc(t: ^testing.T) {
+	// The in-process launch tests dup2 onto fd 3 and close it later (same mutex
+	// as sandbox_forward_test.odin): run apart so no socket here sits on fd 3.
+	sync.mutex_lock(&vault_test_mutex)
+	defer sync.mutex_unlock(&vault_test_mutex)
 	dir := fmt.tprintf("/tmp/hfc-%d", os.get_pid())
 	_ = os.remove_all(dir)
 	_ = os.make_directory_all(dir)
@@ -88,4 +93,9 @@ test_sandbox_forward_accept_channel :: proc(t: ^testing.T) {
 	thread.join(th2)
 	thread.destroy(th2)
 	testing.expect(t, !ok5 && !wrong.ok, why5)
+
+	// No reason, on any path, carries the secret.
+	hex: sandboxchan.Stream_Secret_Hex
+	sandboxchan.stream_secret_to_hex(&d.secret, &hex)
+	for r in ([]string{why, why2, why3, why4, why5}) do testing.expectf(t, !strings.contains(r, string(hex[:])), "secret in reason %q", r)
 }
