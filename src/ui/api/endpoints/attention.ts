@@ -172,6 +172,8 @@ type AttentionItemBase = {
   plan_stale?: boolean;
   tool_input_preview?: string;
   tool_input_preview_incomplete?: boolean;
+  /** Light view of a boundary_access blocker: what the sandbox asks to reach (target is vault text). */
+  boundary?: { resource: string; target_sealed: string };
   link_task_chains?: Record<string, string>;
   memory_group?: string;
   card_id: string;

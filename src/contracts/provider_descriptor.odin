@@ -203,6 +203,10 @@ Provider_Sandbox_Model :: struct {
 	oauth_env:         string,
 	oauth_placeholder: string,
 	host_login:        Provider_Sandbox_Host_Login,
+	// Fixed NAME=value env every box gets, e.g. switches that stop the CLI's own
+	// background traffic (telemetry, update checks): in a box each such connection
+	// would raise a boundary_access card and use up the ask limits (§5.12).
+	box_env:           []string,
 }
 
 // Provider_Sandbox_Host_Login says where the provider CLI keeps its own login
@@ -301,6 +305,9 @@ provider_descriptor_table := [?]Provider_Descriptor{
 			strip_headers = {"authorization", "x-api-key"},
 			api_key_env = "ANTHROPIC_API_KEY", api_key_header = "x-api-key", box_api_key_env = "ANTHROPIC_AUTH_TOKEN",
 			oauth_env = "CLAUDE_CODE_OAUTH_TOKEN", oauth_placeholder = "sk-ant-oat01-PLACEHOLDER-not-a-secret",
+			// No telemetry, error reporting, update checks or other non-model
+			// calls to api.anthropic.com: the box reaches the model only here.
+			box_env = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"},
 			// Claude Code 2.1.x: Keychain "Claude Code-credentials" (per config
 			// dir: "-<sha256[:8]>"), else <config dir>/.credentials.json.
 			host_login = {

@@ -58,6 +58,15 @@ export function boundaryAccessInput(input: Record<string, unknown> | undefined):
   return { resource, resourceLabel: resource ? BOUNDARY_RESOURCE_LABELS[resource] : 'Outside access', targetSealed: sealed };
 }
 
+/**
+ * What a boundary_access card asks to reach. The deck's light view carries it as
+ * `boundary` (it has no details); the full view and the blockers feed as details.input.
+ */
+export function boundaryAccessOf(item: { boundary?: Record<string, unknown>; details?: { input?: Record<string, unknown> } }): ReturnType<typeof boundaryAccessInput> {
+  const full = boundaryAccessInput(item.details?.input);
+  return full.resource ? full : boundaryAccessInput(item.boundary);
+}
+
 export interface AgentBlocker {
   blocker_id: string;
   kind: BlockerKind;

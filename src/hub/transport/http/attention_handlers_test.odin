@@ -6,6 +6,7 @@ import "core:testing"
 import domain "odin_test:hub/domain"
 import iface "odin_test:hub/repository/iface"
 import sqlite "odin_test:hub/repository/sqlite"
+import agent_service "odin_test:hub/service/agent"
 import card_service "odin_test:hub/service/card"
 
 // Golden wire contract for the attention API, one item per provider. The UI
@@ -327,4 +328,30 @@ test_attention_body_endpoint_access_and_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, read(&handlers, &f, id, "").status, 400)
 	testing.expect_value(t, read(&handlers, &f, "crd_unknown", "request_key=other").status, 404)
 	testing.expect_value(t, read(&handlers, &f, id, "request_key=other", anonymous = true).status, 401)
+}
+
+// The deck reads view=light, which has no details: a sandbox's boundary_access
+// card still needs what it asks to reach, or it shows "(sealed)" and seals an
+// Allow the bridge refuses (M1.8b). The target stays vault text.
+@(test)
+test_attention_light_wire_carries_the_boundary_target :: proc(t: ^testing.T) {
+	blk := agent_service.Owner_Blocker{
+		agent_instance_id = "inst_box", chain_id = "chain_box", blocker_id = "bxa_1", kind = agent_service.AGENT_BLOCKER_KIND_BOUNDARY_ACCESS,
+		json = `{"tool_name":"host","input":{"resource":"host","target_sealed":"vault:v2:k:e1:abc","target_key":"00ff","chain_id":"chain_box","project_id":"prj"},"created_at":"2026-12-20T09:00:00Z"}`,
+	}
+	item := card_service.attention_blocker_item(blk)
+	b := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&b, item, true)
+	row := strings.to_string(b)
+	testing.expect(t, strings.contains(row, `"boundary":{"resource":"host","target_sealed":"vault:v2:k:e1:abc"}`), row)
+	testing.expect(t, !strings.contains(row, `"details"`) && !strings.contains(row, "target_key"), "light keeps only resource and sealed target")
+
+	full := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&full, item, false)
+	testing.expect(t, !strings.contains(strings.to_string(full), `"boundary":`), "the full view has details.input instead")
+
+	blk.kind = agent_service.AGENT_BLOCKER_KIND_PERMISSION
+	perm := strings.builder_make(context.temp_allocator)
+	write_attention_item_json(&perm, card_service.attention_blocker_item(blk), true)
+	testing.expect(t, !strings.contains(strings.to_string(perm), `"boundary":`), "other blockers carry no boundary field")
 }

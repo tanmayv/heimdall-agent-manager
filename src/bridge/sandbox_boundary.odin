@@ -428,13 +428,15 @@ bridge_sandbox_boundary_credential :: proc(b: ^Sandbox_Boundary) -> (header, val
 }
 
 // bridge_sandbox_box_env is the env a box gets for its routes out: the proxy
-// (with the loopback model endpoint exempt), the model base URL and a
-// NON-SECRET placeholder matching the credential mode. Never a real credential.
+// (with the loopback model endpoint exempt), the model base URL, the provider's
+// fixed box_env and a NON-SECRET placeholder matching the credential mode.
+// Never a real credential.
 bridge_sandbox_box_env :: proc(m: contracts.Provider_Sandbox_Model, mode: Sandbox_Credential_Mode, allocator := context.allocator) -> []string {
 	out := make([dynamic]string, allocator)
 	for name in ([]string{"HTTPS_PROXY", "https_proxy"}) do append(&out, strings.concatenate({name, "=", SANDBOX_BOX_EGRESS_PROXY}, allocator))
 	for name in ([]string{"NO_PROXY", "no_proxy"}) do append(&out, strings.concatenate({name, "=127.0.0.1,localhost"}, allocator))
 	if m.base_url_env != "" do append(&out, strings.concatenate({m.base_url_env, "=", SANDBOX_BOX_MODEL_URL}, allocator))
+	for kv in m.box_env do append(&out, strings.clone(kv, allocator))
 	switch mode {
 	case .Api_Key:
 		if m.box_api_key_env != "" do append(&out, strings.concatenate({m.box_api_key_env, "=", contracts.SANDBOX_MODEL_PLACEHOLDER}, allocator))
