@@ -72,10 +72,9 @@ SANDBOX_APPLE_PINS_FILE       :: "image-pins"
 // the A4 end-to-end validation passes (plan: the default flips only then).
 sandbox_auto_prefers_apple := false
 
-// sandbox_apple_launch_ready: the Apple launcher (argv, channel, reap) exists.
-// Until A3 lands an Apple-selected bridge verifies its runtime and image but
-// does not advertise sandbox launches, so the hub never routes one here.
-sandbox_apple_launch_ready := false
+// sandbox_apple_launch_ready: the Apple launcher (argv, channel, reap) exists
+// (A3). Tests turn it off to check detection without launches.
+sandbox_apple_launch_ready := true
 
 // Command budgets. Probes are short; the service start outlives its own
 // --timeout; image transfers move a ~264 MB OCI archive (S2 image) and get minutes.
@@ -517,6 +516,7 @@ sandbox_apple_pin_record :: proc(pins_path, ref, digest: string) -> bool {
 bridge_sandbox_apple_ensure_image :: proc(image_ref, container: string) -> bool {
 	digest, why := sandbox_apple_verify(image_ref, container)
 	ok := why == ""
+	sandbox_apple_pin_set(digest if ok else "")
 	was := bridge_sandbox_apple_set_healthy(ok)
 	sandbox_apple_log_refusal_once(why)
 	if ok && !was do fmt.println("bridge sandbox: Apple container runtime healthy with", image_ref, "(", digest, ")")
@@ -664,4 +664,244 @@ bridge_sandbox_apple_sweep_channel_leftovers :: proc() {
 		entries, _ := os.read_dir(handle, -1, context.temp_allocator)
 		for e in entries do _ = os.remove_all(e.fullpath)
 	}
+}
+
+// ---- the Apple launcher (REQ-SBX-APL-6..9, A3) ------------------------------------
+
+// sandbox_launch_on_apple: this bridge launches boxes with Apple's container
+// (set by detection when the Apple runtime is selected and healthy).
+sandbox_launch_on_apple: bool // atomic
+
+// The image's system paths, read-only in every box (Apple's --read-only-path).
+// The rootfs stays writable and throwaway (--publish-socket needs a socket on it,
+// S2); the in-box start script refuses to run if any of these is not mounted ro.
+SANDBOX_APPLE_RO_PATHS :: [?]string{"/usr", "/etc", "/bin", "/sbin", "/lib", "/opt"}
+
+// The in-box start script for the Apple runtime: check the read-only system
+// paths in the mount table (exit 71 otherwise), start the forwarder in
+// listen-channel mode (the bridge dials the published socket), wait for the
+// agent socket (it exists only once the channel is authenticated), seed the
+// provider's first-run config, then exec the provider CLI. Fixed text; nothing
+// is interpolated into it.
+SANDBOX_APPLE_BOX_START_SCRIPT :: `for p in /usr /etc /bin /sbin /lib /opt; do awk -v p="$p" '$5 == p && $6 ~ /(^|,)ro(,|$)/ { f = 1 } END { exit !f }' /proc/self/mountinfo || { echo "heimdall: $p is not read-only in the box" >&2; exit 71; }; done
+mkdir -p /home/box/.heimdall
+ham-ctl sandbox forward --listen-channel /home/box/.heimdall/ch.sock --channel-secret-file /run/heimdall-channel/channel --listen /run/heimdall/agent.sock &
+i=0; while [ ! -S /run/heimdall/agent.sock ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+if [ ! -S /run/heimdall/agent.sock ]; then echo "heimdall: the sandbox channel did not come up" >&2; exit 70; fi
+if [ -n "$HEIMDALL_SEED_PATH" ]; then mkdir -p "$(dirname "$HOME/$HEIMDALL_SEED_PATH")" && printf '%s' "$HEIMDALL_SEED" > "$HOME/$HEIMDALL_SEED_PATH"; fi
+unset HEIMDALL_SEED HEIMDALL_SEED_PATH
+exec "$@"`
+
+// bridge_sandbox_apple_mount_path_ok: a host path that can go into a
+// --mount/--publish-socket spec (commas and colons would split it).
+bridge_sandbox_apple_mount_path_ok :: proc(p: string) -> bool {
+	return strings.has_prefix(p, "/") && !strings.contains_any(p, ",:=\n\r\t")
+}
+
+// Apple-only host paths of a launch (A3).
+//   settings_dir: Apple's container can bind-mount directories only, never a
+//   single file, so the provider settings go in their own directory under the
+//   managed file's basename and that directory is mounted read-only over the
+//   managed path's directory ("" = no settings).
+Sandbox_Apple_Paths :: struct {
+	sock_path, secret_dir, settings_dir: string,
+}
+
+// bridge_sandbox_apple_mounts_ok: every host path this launch passes to the
+// container CLI parses as one field.
+bridge_sandbox_apple_mounts_ok :: proc(spec: Sandbox_Launch_Spec, paths: Sandbox_Apple_Paths) -> bool {
+	for p in ([]string{spec.run_dir, spec.shim_dir, paths.sock_path, paths.secret_dir}) do if !bridge_sandbox_apple_mount_path_ok(p) do return false
+	for p in ([]string{spec.host_objects, spec.out_dir, paths.settings_dir}) do if p != "" && !bridge_sandbox_apple_mount_path_ok(p) do return false
+	for m in spec.masked_paths do if !bridge_sandbox_apple_mount_path_ok(m) do return false
+	return true
+}
+
+// bridge_sandbox_apple_memory: Podman-style "4g" as the container CLI's "4G".
+bridge_sandbox_apple_memory :: proc(m: string, allocator := context.allocator) -> string {
+	return strings.to_upper(m if m != "" else SANDBOX_DEFAULT_MEMORY, allocator)
+}
+
+// bridge_sandbox_apple_run_args returns everything after `container`: one
+// micro-VM per box with no network (only lo), no capabilities, the box uid,
+// limits, read-only system paths, tmpfs /tmp and agent-socket dir, the run dir,
+// shim, secret dir, objects and settings read-only, /out read-write, the tool
+// masks, the published channel socket, and the same env as the Podman box.
+// Golden: scripts/sandbox/launcher-args-apple.json.
+bridge_sandbox_apple_run_args :: proc(spec: Sandbox_Launch_Spec, paths: Sandbox_Apple_Paths, allocator := context.allocator) -> []string {
+	a := make([dynamic]string, allocator)
+	add :: proc(a: ^[dynamic]string, args: ..string) { for x in args do append(a, x) }
+	mount :: proc(a: ^[dynamic]string, source, target: string, readonly: bool, allocator: runtime.Allocator) {
+		append(a, "--mount", strings.concatenate({"type=bind,source=", source, ",target=", target, ",readonly" if readonly else ""}, allocator))
+	}
+	add(&a, "run", "-t", "-i", "--init", "--progress", "none")
+	add(&a, "--name", bridge_sandbox_container_name(spec.instance_id, allocator))
+	add(&a, "--label", strings.concatenate({SANDBOX_LABEL_BRIDGE, "=", spec.bridge_id}, allocator))
+	add(&a, "--label", strings.concatenate({SANDBOX_LABEL_INSTANCE, "=", spec.instance_id}, allocator))
+	add(&a, "--network", "none", "--cap-drop", "ALL")
+	add(&a, "--uid", fmt.aprintf("%d", SANDBOX_BOX_UID, allocator = allocator), "--gid", fmt.aprintf("%d", SANDBOX_BOX_UID, allocator = allocator))
+	add(&a, "--cpus", spec.cpus if spec.cpus != "" else SANDBOX_DEFAULT_CPUS)
+	add(&a, "--memory", bridge_sandbox_apple_memory(spec.memory, allocator))
+	pids := spec.pids if spec.pids > 0 else SANDBOX_DEFAULT_PIDS
+	add(&a, "--ulimit", fmt.aprintf("nproc=%d:%d", pids, pids, allocator = allocator))
+	ro := SANDBOX_APPLE_RO_PATHS
+	for p in ro do add(&a, "--read-only-path", p)
+	add(&a, "--tmpfs", "/tmp", "--tmpfs", SANDBOX_BOX_CHANNEL_DIR)
+	mount(&a, spec.run_dir, SANDBOX_BOX_RUN_DIR, true, allocator)
+	mount(&a, spec.shim_dir, SANDBOX_BOX_RUN_DIR + "/bin", true, allocator)
+	mount(&a, paths.secret_dir, contracts.SANDBOX_APPLE_BOX_SECRET_DIR, true, allocator)
+	if spec.host_objects != "" && spec.out_dir != "" {
+		mount(&a, spec.host_objects, SANDBOX_BOX_OBJECTS, true, allocator)
+		mount(&a, spec.out_dir, SANDBOX_BOX_OUT, false, allocator)
+	}
+	for m in spec.masked_paths do add(&a, "--masked-path", strings.clone(m, allocator))
+	if paths.settings_dir != "" && contracts.sandbox_managed_settings_path_valid(spec.managed_settings) {
+		mount(&a, paths.settings_dir, strings.clone(filepath.dir(spec.managed_settings), allocator), true, allocator)
+	}
+	add(&a, "--publish-socket", strings.concatenate({paths.sock_path, ":", contracts.SANDBOX_APPLE_BOX_CHANNEL_SOCK}, allocator))
+	add(&a, "-e", "HOME=" + SANDBOX_BOX_HOME, "-e", "TERM=xterm-256color")
+	add(&a, "-e", "HEIMDALL_BRIDGE_ENDPOINT=unix:" + SANDBOX_BOX_AGENT_SOCKET)
+	add(&a, "-e", strings.concatenate({"HEIMDALL_AGENT_INSTANCE_ID=", spec.instance_id}, allocator))
+	for kv in spec.box_env do add(&a, "-e", strings.clone(kv, allocator))
+	if spec.seed_path != "" && contracts.sandbox_seed_path_valid(spec.seed_path) {
+		add(&a, "-e", strings.concatenate({"HEIMDALL_SEED_PATH=", spec.seed_path}, allocator))
+		add(&a, "-e", strings.concatenate({"HEIMDALL_SEED=", spec.seed_content}, allocator))
+	}
+	add(&a, "-w", SANDBOX_BOX_RUN_DIR, "--entrypoint", "/bin/sh")
+	// The image ref is digest-pinned and never starts with '-' (image check);
+	// the container CLI takes the first positional argument as the image.
+	add(&a, spec.image_ref, "-c", SANDBOX_APPLE_BOX_START_SCRIPT, "sh")
+	for x in spec.provider_argv do append(&a, x)
+	return a[:]
+}
+
+// bridge_sandbox_wrapped_argv_apple is what pty-host spawns for an Apple launch.
+bridge_sandbox_wrapped_argv_apple :: proc(spec: Sandbox_Launch_Spec, ham_ctl_path, log_dir, container_cli: string, paths: Sandbox_Apple_Paths, allocator := context.allocator) -> []string {
+	a := make([dynamic]string, allocator)
+	append(&a, ham_ctl_path, "sandbox", "launch", "--runtime", "apple", "--instance", spec.instance_id,
+		"--container", bridge_sandbox_container_name(spec.instance_id, allocator), "--log-dir", log_dir,
+		"--wall-clock", fmt.aprintf("%d", spec.wall_clock_s if spec.wall_clock_s > 0 else SANDBOX_DEFAULT_WALL_CLOCK_S, allocator = allocator),
+		"--", strings.clone(container_cli, allocator))
+	for x in bridge_sandbox_apple_run_args(spec, paths, allocator) do append(&a, x)
+	return a[:]
+}
+
+// bridge_sandbox_apple_parse_container_image reads `container inspect NAME`:
+// the image index digest the running container was created from.
+bridge_sandbox_apple_parse_container_image :: proc(out, name: string) -> (digest: string, ok: bool) {
+	Entry :: struct {
+		configuration: struct {
+			id:    string,
+			image: struct { descriptor: struct { digest: string } },
+		},
+	}
+	entries: []Entry
+	if json.unmarshal_string(out, &entries, allocator = context.temp_allocator) != nil do return
+	for e in entries {
+		if e.configuration.id != name do continue
+		d := e.configuration.image.descriptor.digest
+		return d, bridge_sandbox_apple_digest_valid(d)
+	}
+	return
+}
+
+// bridge_sandbox_apple_container_image_matches: the named container runs the
+// pinned image. The container CLI cannot launch by digest (only by name), so
+// the bridge checks the running box before it adopts the box's channel.
+bridge_sandbox_apple_container_image_matches :: proc(container_name, pinned_digest: string) -> bool {
+	if !bridge_sandbox_apple_digest_valid(pinned_digest) do return false
+	out, ok := sandbox_apple_runner({bridge_sandbox_apple_container_path(), "inspect", container_name}, SANDBOX_APPLE_PROBE_TIMEOUT)
+	defer delete(out)
+	if !ok do return false
+	got, parsed := bridge_sandbox_apple_parse_container_image(strings.clone(out, context.temp_allocator), container_name)
+	return parsed && got == pinned_digest
+}
+
+// bridge_sandbox_apple_parse_list maps `container list --all --format json` to
+// the instance ids of the boxes labelled with this bridge (temp strings).
+bridge_sandbox_apple_parse_list :: proc(out, bridge_id: string) -> []string {
+	Entry :: struct { configuration: struct { id: string, labels: map[string]string } }
+	entries: []Entry
+	ids := make([dynamic]string, context.temp_allocator)
+	if bridge_id == "" || json.unmarshal_string(out, &entries, allocator = context.temp_allocator) != nil do return ids[:]
+	for e in entries {
+		if e.configuration.labels[SANDBOX_LABEL_BRIDGE] != bridge_id do continue
+		name := e.configuration.id
+		if !strings.has_prefix(name, "heimdall-") || len(name) == len("heimdall-") do continue
+		append(&ids, strings.clone(name[len("heimdall-"):], context.temp_allocator))
+	}
+	return ids[:]
+}
+
+@(private = "file")
+sandbox_apple_pin_mutex: sync.Mutex
+@(private = "file")
+sandbox_apple_pin: string // heap; the index digest of the healthy image
+
+// bridge_sandbox_apple_current_pin: the pinned index digest of the image the
+// last successful ensure verified (temp string; "" when none).
+bridge_sandbox_apple_current_pin :: proc() -> string {
+	sync.mutex_lock(&sandbox_apple_pin_mutex)
+	defer sync.mutex_unlock(&sandbox_apple_pin_mutex)
+	return strings.clone(sandbox_apple_pin, context.temp_allocator)
+}
+
+@(private = "file")
+sandbox_apple_pin_set :: proc(d: string) {
+	sync.mutex_lock(&sandbox_apple_pin_mutex)
+	defer sync.mutex_unlock(&sandbox_apple_pin_mutex)
+	delete(sandbox_apple_pin, runtime.heap_allocator())
+	sandbox_apple_pin = strings.clone(d, runtime.heap_allocator())
+}
+
+// sandbox_spawn_apple_argv prepares an Apple launch: the runtime and pinned
+// image must be healthy, the channel paths bridge-owned, every host path
+// parseable; then the dialer is started (it writes the box's secret file) and
+// the wrapper argv returned. refused = true: never a host launch.
+sandbox_spawn_apple_argv :: proc(spec: Sandbox_Launch_Spec, ctl, log_dir: string) -> (argv: []string, refused: bool) {
+	fail :: proc(spec: Sandbox_Launch_Spec, decision, why: string) -> ([]string, bool) {
+		fmt.println("bridge sandbox: refused launch of", spec.instance_id, "-", why)
+		bridge_sandbox_event_emit("launch_failed", spec.instance_id, spec.chain_id, spec.project_id, decision, why)
+		return nil, true
+	}
+	if !sync.atomic_load(&sandbox_apple_healthy) do return fail(spec, "unavailable", "the Apple container runtime is not healthy")
+	pin := bridge_sandbox_apple_current_pin()
+	if pin == "" do return fail(spec, "unavailable", "the sandbox image is not pinned in Apple's container store")
+	cli := bridge_sandbox_apple_container_path()
+	if cli == "" do return fail(spec, "unavailable", "Apple's container CLI was not found")
+	sock, secret_dir, secret_file, paths_ok := bridge_sandbox_apple_channel_paths(spec.instance_id)
+	if !paths_ok do return fail(spec, "refused", "cannot prepare bridge-owned channel paths for the box")
+	// The shim is mounted at /agent/run/bin, inside the read-only run-dir mount:
+	// Apple's runtime cannot create that mountpoint there (EROFS), so it must
+	// already exist in the host run dir.
+	shim_point, _ := filepath.join({spec.run_dir, "bin"}, context.temp_allocator)
+	if !os.is_dir(shim_point) && os.make_directory_all(shim_point) != nil do return fail(spec, "refused", "cannot prepare the shim mountpoint in the run dir")
+	paths := Sandbox_Apple_Paths{sock_path = sock, secret_dir = secret_dir}
+	if spec.settings_file != "" {
+		dir, settings_ok := bridge_sandbox_apple_settings_dir(spec)
+		if !settings_ok do return fail(spec, "refused", "cannot prepare the provider settings directory for the box")
+		paths.settings_dir = dir
+	}
+	if !bridge_sandbox_apple_mounts_ok(spec, paths) do return fail(spec, "refused", "a box mount path cannot be passed to the container CLI")
+	name := bridge_sandbox_container_name(spec.instance_id, context.temp_allocator)
+	if !bridge_sandbox_stream_dial_open(spec.instance_id, spec.token_hash, spec.chain_id, spec.project_id, sock, secret_file, verify_container = name, verify_digest = pin) {
+		bridge_sandbox_apple_channel_cleanup(spec.instance_id)
+		return fail(spec, "refused", "cannot start the channel dialer for the box")
+	}
+	return bridge_sandbox_wrapped_argv_apple(spec, ctl, log_dir, cli, paths, context.temp_allocator), false
+}
+
+// bridge_sandbox_apple_settings_dir writes the provider settings (from the
+// profile's settings file) as <run_dir>.sandbox-etc-apple/<managed basename>,
+// alone in that directory (0755 dir, 0644 file: the box user reads it through
+// a read-only mount, nobody in the box writes it).
+bridge_sandbox_apple_settings_dir :: proc(spec: Sandbox_Launch_Spec) -> (dir: string, ok: bool) {
+	if !contracts.sandbox_managed_settings_path_valid(spec.managed_settings) do return
+	content, err := os.read_entire_file(spec.settings_file, context.temp_allocator)
+	if err != nil do return
+	dir = strings.concatenate({strings.trim_right(spec.run_dir, "/"), ".sandbox-etc-apple"}, context.temp_allocator)
+	_ = os.remove_all(dir) // only this launch's file may be in it
+	if os.make_directory_all(dir, {.Read_User, .Write_User, .Execute_User, .Read_Group, .Execute_Group, .Read_Other, .Execute_Other}) != nil do return "", false
+	file, _ := filepath.join({dir, filepath.base(spec.managed_settings)}, context.temp_allocator)
+	if os.write_entire_file(file, content) != nil do return "", false
+	return dir, true
 }

@@ -60,6 +60,7 @@ SANDBOX_STREAM_POLL :: 250 * time.Millisecond
 Sandbox_Stream_Listener :: struct {
 	instance_id, token_hash, chain_id, project_id: string, // heap-owned
 	dial_path, secret_file: string, // heap-owned; dialer mode only (Apple runtime)
+	verify_container, verify_digest: string, // heap-owned; dialer: the box must run this image
 	listener:  local_socket.Socket,
 	secret:    sandboxchan.Stream_Secret,
 	deadline:  time.Time,
@@ -157,6 +158,11 @@ sandbox_stream_serve :: proc(l: ^Sandbox_Stream_Listener) {
 			local_socket.close(conn)
 			break
 		}
+		if l.verify_container != "" && !sandbox_stream_verifier(l.verify_container, l.verify_digest) {
+			local_socket.close(conn)
+			outcome = "the box does not run the pinned sandbox image"
+			break
+		}
 		if bridge_sandbox_attach(conn, Bridge_Local_Agent_Token_Record{agent_instance_id = l.instance_id, token_hash = l.token_hash}, .Stream_Authenticated) {
 			outcome = ""
 		} else {
@@ -180,6 +186,7 @@ sandbox_stream_finish :: proc(l: ^Sandbox_Stream_Listener) {
 	heap := runtime.heap_allocator()
 	delete(l.instance_id, heap); delete(l.token_hash, heap); delete(l.chain_id, heap); delete(l.project_id, heap)
 	delete(l.dial_path, heap); delete(l.secret_file, heap)
+	delete(l.verify_container, heap); delete(l.verify_digest, heap)
 	free(l, heap)
 }
 
@@ -215,6 +222,10 @@ sandbox_stream_register_locked :: proc(l: ^Sandbox_Stream_Listener) {
 
 SANDBOX_STREAM_DIAL_RETRY :: 100 * time.Millisecond
 
+// sandbox_stream_verifier checks the running box's image before adoption
+// (fake in tests).
+sandbox_stream_verifier: proc(container, digest: string) -> bool = bridge_sandbox_apple_container_image_matches
+
 // bridge_sandbox_stream_dial_open selects the stream transport for a pending
 // launch, mints its secret, writes the box's secret file (0600, atomically;
 // its directory must be bridge-owned 0700 and is mounted read-only into the
@@ -223,7 +234,10 @@ SANDBOX_STREAM_DIAL_RETRY :: 100 * time.Millisecond
 // (the relay before the box listens) are retried without counting, failed
 // handshakes count toward SANDBOX_STREAM_MAX_FAILURES. The secret file is
 // removed when the dialer ends, whatever the outcome.
-bridge_sandbox_stream_dial_open :: proc(instance_id, token_hash, chain_id, project_id, sock_path, secret_file: string, deadline := SANDBOX_STREAM_DEADLINE) -> bool {
+// verify_container/verify_digest (Apple launches): before the channel is
+// adopted, the named container must be running the pinned image index digest
+// (the container CLI launches by name only).
+bridge_sandbox_stream_dial_open :: proc(instance_id, token_hash, chain_id, project_id, sock_path, secret_file: string, deadline := SANDBOX_STREAM_DEADLINE, verify_container := "", verify_digest := "") -> bool {
 	if instance_id == "" || token_hash == "" || sock_path == "" || secret_file == "" do return false
 	if !local_socket.path_fits(sock_path) do return false
 	if !bridge_sandbox_select_transport(instance_id, token_hash, .Stream_Authenticated) do return false
@@ -235,6 +249,8 @@ bridge_sandbox_stream_dial_open :: proc(instance_id, token_hash, chain_id, proje
 	l.project_id = strings.clone(project_id, heap)
 	l.dial_path = strings.clone(sock_path, heap)
 	l.secret_file = strings.clone(secret_file, heap)
+	l.verify_container = strings.clone(verify_container, heap)
+	l.verify_digest = strings.clone(verify_digest, heap)
 	l.listener = local_socket.INVALID_SOCKET
 	l.secret = sandboxchan.stream_secret_new()
 	l.deadline = time.time_add(time.now(), deadline)

@@ -26,6 +26,14 @@ import sandboxchan "odin_test:lib/sandboxchan"
 // from pty-host) stop the CONTAINER with `podman stop`, not just the podman
 // client. Once the client exits it finishes the box (ctl_sandbox_finish).
 //
+// Apple container runtime (REQ-SBX-APL-6..8): with `--runtime apple` the command
+// is `container run ...` (Apple's CLI). There is no fd to hand over: the box's
+// forwarder listens on a published socket and the bridge dials it (sandboxchan
+// stream_unix.odin), so the wrapper neither attaches nor touches fd 3. Stop,
+// finish and reap use the container CLI's verbs (ctl_sandbox_cli_*). Apple's
+// inspect has no exit code or OOM flag: the client's exit code, which
+// `container run` propagates from the box, is recorded as the box's exit.
+//
 // `ham-ctl sandbox reap` is the bridge's half: on agent stop (before the PTY
 // close, which kills the wrapper 750 ms after SIGTERM) and for orphans at bridge
 // start it stops the container and finishes it. Finishing runs under a
@@ -60,6 +68,9 @@ ctl_sandbox_launch :: proc(args: []string) -> int {
 		return 2
 	}
 	command := args[sep + 1:]
+	if option_value(args[:sep], "--runtime", "podman") == "apple" {
+		return ctl_sandbox_launch_apple(instance, container, log_dir, int(wall), command)
+	}
 	// macOS: the box runs in the Podman VM (sandbox_vm.odin).
 	if has_flag(args[:sep], "--vm-helper") {
 		vm, vm_ok := ctl_sandbox_vm_from_args(args[:sep])
@@ -92,13 +103,27 @@ ctl_sandbox_launch :: proc(args: []string) -> int {
 		posix.close(sock)
 	}
 	posix.fcntl(3, .SETFD, 0) // inheritable across exec
-	_ = posix.signal(.SIGTERM, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
-	_ = posix.signal(.SIGHUP, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
-	_ = posix.signal(.SIGINT, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
+	ctl_sandbox_install_stop_handlers()
 	podman := command[0]
 	stopper := Ctl_Sandbox_Stopper{podman = podman, container = container}
 	run := ctl_sandbox_run(command, wall, close_after_fork = 3, stopper = stopper)
 	rec, finished := ctl_sandbox_finish(podman, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = run.exit_code, timed_out = run.timed_out, stopped = run.stopped})
+	return rec.box_exit if finished && rec.inspected else run.exit_code
+}
+
+ctl_sandbox_install_stop_handlers :: proc() {
+	_ = posix.signal(.SIGTERM, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
+	_ = posix.signal(.SIGHUP, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
+	_ = posix.signal(.SIGINT, proc "c"(_: posix.Signal) { sync.atomic_store(&ctl_sandbox_stop_requested, true) })
+}
+
+// ctl_sandbox_launch_apple runs `container run ...` on this terminal, enforces
+// the wall clock and stop signals with `container stop`, then finishes the box.
+ctl_sandbox_launch_apple :: proc(instance, container, log_dir: string, wall: int, command: []string) -> int {
+	cli := Ctl_Sandbox_CLI{bin = command[0], apple = true}
+	ctl_sandbox_install_stop_handlers()
+	run := ctl_sandbox_run(command, wall, stopper = Ctl_Sandbox_Stopper{podman = cli.bin, container = container, apple = true})
+	rec, finished := ctl_sandbox_finish_cli(cli, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = run.exit_code, timed_out = run.timed_out, stopped = run.stopped})
 	return rec.box_exit if finished && rec.inspected else run.exit_code
 }
 
@@ -111,18 +136,64 @@ ctl_sandbox_reap :: proc(args: []string) -> int {
 	log_dir := option_value(args, "--log-dir", "")
 	podman := option_value(args, "--podman", "podman")
 	if instance == "" || container == "" {
-		fmt.eprintln("usage: ham-ctl sandbox reap --instance ID --container NAME [--log-dir DIR] [--podman BIN]")
+		fmt.eprintln("usage: ham-ctl sandbox reap --instance ID --container NAME [--log-dir DIR] [--podman BIN | --runtime apple --container-cli BIN]")
 		return 2
 	}
-	if !ctl_sandbox_container_exists(podman, container) do return 0
+	cli := Ctl_Sandbox_CLI{bin = podman}
+	if option_value(args, "--runtime", "podman") == "apple" do cli = Ctl_Sandbox_CLI{bin = option_value(args, "--container-cli", "container"), apple = true}
+	if !ctl_sandbox_cli_exists(cli, container) do return 0
 	// Tell whichever side finishes that this box was stopped on purpose.
 	if log_dir != "" {
 		f, err := os.open(ctl_sandbox_stop_marker(log_dir, container), {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
 		if err == nil do os.close(f)
 	}
-	_, _ = ctl_sandbox_exec({podman, "stop", "--time", fmt.tprintf("%d", CTL_SANDBOX_STOP_GRACE_S), "--", container})
-	_, _ = ctl_sandbox_finish(podman, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = -1, stopped = true, reaped = true})
+	ctl_sandbox_cli_stop(cli, container)
+	_, _ = ctl_sandbox_finish_cli(cli, instance, container, log_dir, Ctl_Sandbox_Record{client_exit = -1, stopped = true, reaped = true})
 	return 0
+}
+
+// The container runtime CLI the wrapper and reaper drive: Podman (Linux, the
+// macOS Podman VM through the remote client) or Apple's `container`.
+Ctl_Sandbox_CLI :: struct {
+	bin:   string,
+	apple: bool,
+}
+
+ctl_sandbox_cli_exists :: proc(cli: Ctl_Sandbox_CLI, container: string) -> bool {
+	if !cli.apple do return ctl_sandbox_container_exists(cli.bin, container)
+	out, ok := ctl_sandbox_exec({cli.bin, "inspect", container})
+	if !ok do return false
+	_, _, found := ctl_sandbox_parse_apple_inspect(out, container)
+	return found
+}
+
+ctl_sandbox_cli_stop :: proc(cli: Ctl_Sandbox_CLI, container: string) {
+	grace := fmt.tprintf("%d", CTL_SANDBOX_STOP_GRACE_S)
+	if cli.apple {
+		_, _ = ctl_sandbox_exec({cli.bin, "stop", "--time", grace, container})
+	} else {
+		_, _ = ctl_sandbox_exec({cli.bin, "stop", "--time", grace, "--", container})
+	}
+}
+
+// ctl_sandbox_parse_apple_inspect reads `container inspect NAME` (a JSON array):
+// found when an entry has configuration.id == name; started_ms from
+// status.startedDate (RFC 3339) when present.
+ctl_sandbox_parse_apple_inspect :: proc(out, name: string) -> (state: string, started_ms: i64, found: bool) {
+	Entry :: struct {
+		configuration: struct { id: string },
+		status:        struct { state, startedDate: string },
+	}
+	entries: []Entry
+	if json.unmarshal_string(out, &entries, allocator = context.temp_allocator) != nil do return
+	for e in entries {
+		if e.configuration.id != name do continue
+		if e.status.startedDate != "" {
+			if t, consumed := time.rfc3339_to_time_utc(e.status.startedDate); consumed > 0 do started_ms = time.to_unix_nanoseconds(t) / 1_000_000
+		}
+		return e.status.state, started_ms, true
+	}
+	return
 }
 
 ctl_sandbox_container_exists :: proc(podman, container: string) -> bool {
@@ -139,6 +210,11 @@ ctl_sandbox_stop_marker :: proc(log_dir, container: string) -> string {
 // lock on <log-dir>/<container>.lock. finished = false when the container was
 // already gone (the other side finished it).
 ctl_sandbox_finish :: proc(podman, instance, container, log_dir: string, base: Ctl_Sandbox_Record) -> (rec: Ctl_Sandbox_Record, finished: bool) {
+	return ctl_sandbox_finish_cli(Ctl_Sandbox_CLI{bin = podman}, instance, container, log_dir, base)
+}
+
+ctl_sandbox_finish_cli :: proc(cli: Ctl_Sandbox_CLI, instance, container, log_dir: string, base: Ctl_Sandbox_Record) -> (rec: Ctl_Sandbox_Record, finished: bool) {
+	podman := cli.bin
 	rec = base
 	rec.instance, rec.container = instance, container
 	lock_fd: posix.FD = -1
@@ -150,7 +226,7 @@ ctl_sandbox_finish :: proc(podman, instance, container, log_dir: string, base: C
 		if lock_fd >= 0 do for ctl_sandbox_flock(c.int(lock_fd), CTL_SANDBOX_LOCK_EX) < 0 && posix.errno() == .EINTR {}
 	}
 	defer if lock_fd >= 0 do posix.close(lock_fd) // releases the lock
-	if !ctl_sandbox_container_exists(podman, container) do return rec, false
+	if !ctl_sandbox_cli_exists(cli, container) do return rec, false
 	if log_dir != "" {
 		marker := ctl_sandbox_stop_marker(log_dir, container)
 		if os.exists(marker) {
@@ -159,13 +235,25 @@ ctl_sandbox_finish :: proc(podman, instance, container, log_dir: string, base: C
 		}
 	}
 	started_ms: i64
-	rec.box_exit, rec.oom_killed, started_ms, rec.inspected = ctl_sandbox_inspect(podman, container)
+	if cli.apple {
+		// No exit code in Apple's inspect: the client's own exit is the box's
+		// (`container run` propagates it) unless the client never finished it.
+		if out, ok := ctl_sandbox_exec({podman, "inspect", container}); ok do _, started_ms, _ = ctl_sandbox_parse_apple_inspect(out, container)
+		// (A client the wrapper had to SIGKILL reports 137 here as well.)
+		if !rec.reaped && rec.client_exit >= 0 do rec.box_exit, rec.inspected = rec.client_exit, true
+	} else {
+		rec.box_exit, rec.oom_killed, started_ms, rec.inspected = ctl_sandbox_inspect(podman, container)
+	}
 	rec.started = time.unix(0, started_ms * 1_000_000) if started_ms > 0 else time.now()
 	if log_dir != "" {
 		rec.log_file = fmt.tprintf("%s/%s-%d.log", strings.trim_right(log_dir, "/"), instance, time.to_unix_nanoseconds(rec.started) / 1_000_000)
-		if !ctl_sandbox_save_logs(podman, container, rec.log_file) do rec.log_file = ""
+		if !ctl_sandbox_save_logs(podman, container, rec.log_file, cli.apple) do rec.log_file = ""
 	}
-	_, _ = ctl_sandbox_exec({podman, "rm", "--force", "--ignore", "--", container})
+	if cli.apple {
+		_, _ = ctl_sandbox_exec({podman, "delete", "--force", container})
+	} else {
+		_, _ = ctl_sandbox_exec({podman, "rm", "--force", "--ignore", "--", container})
+	}
 	ctl_sandbox_record(log_dir, rec)
 	return rec, true
 }
@@ -188,6 +276,7 @@ ctl_sandbox_attach :: proc(sock: local_socket.Socket) -> bool {
 // How the box is stopped: `podman stop` on the container (the fake runs in tests).
 Ctl_Sandbox_Stopper :: struct {
 	podman, container: string,
+	apple:             bool, // podman is Apple's container CLI
 	fake:              proc(pid: posix.pid_t),
 }
 
@@ -200,7 +289,7 @@ ctl_sandbox_stop_box :: proc(s: Ctl_Sandbox_Stopper, pid: posix.pid_t) {
 		posix.kill(pid, .SIGTERM)
 		return
 	}
-	_, _ = ctl_sandbox_exec({s.podman, "stop", "--time", fmt.tprintf("%d", CTL_SANDBOX_STOP_GRACE_S), "--", s.container})
+	ctl_sandbox_cli_stop(Ctl_Sandbox_CLI{bin = s.podman, apple = s.apple}, s.container)
 }
 
 Ctl_Sandbox_Run :: struct {
@@ -294,11 +383,12 @@ ctl_sandbox_parse_state :: proc(out: string) -> (exit_code: int, oom_killed: boo
 
 // ctl_sandbox_save_logs copies the box's output (podman logs: stdout and stderr
 // of the TTY session) to path before the container is removed.
-ctl_sandbox_save_logs :: proc(podman, container, path: string) -> bool {
+ctl_sandbox_save_logs :: proc(podman, container, path: string, apple := false) -> bool {
 	f, err := os.open(path, {.Write, .Create, .Trunc}, {.Read_User, .Write_User})
 	if err != nil do return false
 	defer os.close(f)
-	p, perr := os.process_start({command = {podman, "logs", "--", container}, stdout = f, stderr = f})
+	cmd := []string{podman, "logs", container} if apple else []string{podman, "logs", "--", container}
+	p, perr := os.process_start({command = cmd, stdout = f, stderr = f})
 	if perr != nil do return false
 	state, werr := os.process_wait(p)
 	return werr == nil && state.exited && state.exit_code == 0
