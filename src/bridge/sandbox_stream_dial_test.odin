@@ -381,3 +381,57 @@ test_sandbox_apple_channel_paths :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(secret_dir), "cleanup removes the secret dir")
 	testing.expect(t, !os.exists(strings.concatenate({base, "/t/ham-sbx/inst_apl2_paths"}, context.temp_allocator)), "cleanup removes the socket dir")
 }
+
+@(private = "file")
+dial_verify_result: bool
+@(private = "file")
+dial_stopped: [dynamic]string
+
+// Apple launches: the pin is enforced when the channel is adopted. A box whose
+// container runs another image is never adopted, is stopped at once, and the
+// launch fails with the image reason; the right image is adopted.
+@(test)
+test_sandbox_stream_dial_enforces_pinned_image :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_event_test_mu)
+	defer sync.unlock(&sandbox_event_test_mu)
+	saved := sandbox_event_observer
+	defer sandbox_event_observer = saved
+	sandbox_event_observer = dial_observe
+	saved_verifier, saved_stopper := sandbox_stream_verifier, sandbox_stream_box_stopper
+	defer { sandbox_stream_verifier, sandbox_stream_box_stopper = saved_verifier, saved_stopper }
+	sandbox_stream_verifier = proc(container, digest: string) -> bool {
+		return dial_verify_result && container == "heimdall-inst_apl2_img" && digest == "sha256:pinned"
+	}
+	sandbox_stream_box_stopper = proc(container: string) { append(&dial_stopped, strings.clone(container, runtime.heap_allocator())) }
+	defer { for s in dial_stopped do delete(s, runtime.heap_allocator()); delete(dial_stopped); dial_stopped = nil }
+
+	for want_ok in ([]bool{false, true}) {
+		dial_events_reset()
+		dial_verify_result = want_ok
+		dir, sock, secret_file := dial_paths("img")
+		defer os.remove_all(dir)
+		bridge_sandbox_register_launch({instance_id = "inst_apl2_img", token_hash = "k", image_ref = DIGEST_REF, run_dir = "/r", shim_dir = "/s"})
+		box := new(Fake_Box)
+		box^ = {sock_path = sock, secret_file = secret_file}
+		th := thread.create_and_start_with_poly_data(box, fake_box_run)
+		testing.expect(t, bridge_sandbox_stream_dial_open("inst_apl2_img", "k", "", "", sock, secret_file, verify_container = "heimdall-inst_apl2_img", verify_digest = "sha256:pinned"), "open")
+		thread.join(th)
+		thread.destroy(th)
+		testing.expect(t, box.ok, box.reason) // the box proved the secret either way
+		if want_ok {
+			testing.expect(t, dial_wait(proc(i: string) -> bool { return bridge_sandbox_channel_live(i) }, "inst_apl2_img"), "the pinned image is adopted")
+			testing.expect_value(t, len(dial_stopped), 1) // only the earlier mismatch was stopped
+		} else {
+			testing.expect(t, dial_wait(proc(_: string) -> bool { return dial_events_count("launch_failed|inst_apl2_img|failed|", "does not run the pinned sandbox image") == 1 }, ""), "launch failed with the image reason")
+			testing.expect(t, !bridge_sandbox_channel_live("inst_apl2_img"), "nothing adopted")
+			testing.expect(t, len(dial_stopped) == 1 && dial_stopped[0] == "heimdall-inst_apl2_img", fmt.tprint(dial_stopped))
+			testing.expect_value(t, dial_events_count("ready|inst_apl2_img|", ""), 0)
+		}
+		testing.expect(t, dial_wait(proc(p: string) -> bool { return !os.exists(p) }, secret_file), "secret removed")
+		if box.ok do local_socket.close(box.conn)
+		bridge_sandbox_channel_close("inst_apl2_img")
+		bridge_sandbox_forget_launch("inst_apl2_img")
+		delete(box.secret_hex, runtime.heap_allocator()); delete(box.reason, runtime.heap_allocator())
+		free(box)
+	}
+}

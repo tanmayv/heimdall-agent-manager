@@ -767,8 +767,10 @@ bridge_sandbox_apple_run_args :: proc(spec: Sandbox_Launch_Spec, paths: Sandbox_
 		add(&a, "-e", strings.concatenate({"HEIMDALL_SEED=", spec.seed_content}, allocator))
 	}
 	add(&a, "-w", SANDBOX_BOX_RUN_DIR, "--entrypoint", "/bin/sh")
-	// The image ref is digest-pinned and never starts with '-' (image check);
-	// the container CLI takes the first positional argument as the image.
+	// The container CLI resolves the image by this name (it refuses digest
+	// references), so the pin is enforced when the box's channel is adopted
+	// (bridge_sandbox_apple_container_image_matches in the dialer). The ref
+	// never starts with '-' (image check); the first positional is the image.
 	add(&a, spec.image_ref, "-c", SANDBOX_APPLE_BOX_START_SCRIPT, "sh")
 	for x in spec.provider_argv do append(&a, x)
 	return a[:]
@@ -814,6 +816,14 @@ bridge_sandbox_apple_container_image_matches :: proc(container_name, pinned_dige
 	if !ok do return false
 	got, parsed := bridge_sandbox_apple_parse_container_image(strings.clone(out, context.temp_allocator), container_name)
 	return parsed && got == pinned_digest
+}
+
+// bridge_sandbox_apple_stop_box stops a named box at once (no grace: it never
+// got a channel, so it has nothing to save).
+bridge_sandbox_apple_stop_box :: proc(container_name: string) {
+	out, _ := sandbox_apple_runner({bridge_sandbox_apple_container_path(), "stop", "--time", "0", container_name}, SANDBOX_APPLE_PROBE_TIMEOUT)
+	delete(out)
+	fmt.println("bridge sandbox: stopped", container_name, "- it does not run the pinned sandbox image")
 }
 
 // bridge_sandbox_apple_parse_list maps `container list --all --format json` to

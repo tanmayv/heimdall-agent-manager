@@ -1,0 +1,32 @@
+$ python3 sigprobe.py
+SIGTERM: box before=running after_3s=running client_wait=(0, 0) out=b'-s option or set the environment variable TINI_SUBREAPER to register Tini as a child subreaper, or run Tini as PID 1.\r\r\n'
+SIGINT: box before=running after_3s=running client_wait=(0, 0) out=b'-s option or set the environment variable TINI_SUBREAPER to register Tini as a child subreaper, or run Tini as PID 1.\r\r\n'
+SIGHUP: box before=running after_3s=running client_wait=(43674, 1) out=b''
+SIGKILL: box before=running after_3s=running client_wait=(43685, 9) out=b''
+ctrl-c-bytes: box before=running after_3s=running client_wait=(0, 0) out=b'ronment variable TINI_SUBREAPER to register Tini as a child subreaper, or run Tini as PID 1.\r\r\n^Cgot-int\r\r\nafter-wait\r\r\n'
+
+$ python3 orphan.py
+SIGKILL before running
+  t+0s: running
+  t+1s: running
+  t+3s: running
+  t+6s: running
+  t+10s: running
+SIGHUP before running
+  t+0s: running
+  t+1s: running
+  t+3s: running
+  t+6s: running
+  t+10s: running
+
+$ python3 wrapprobe.py   # HAM-CTL: a darwin ham-ctl built from this branch at ~/.cache/a3/ham-ctl-darwin
+1 SIGTERM wrapper: exited 143 after 0.3s, box exists=False
+  record={"instance":"inst_a3w","container":"heimdall-inst_a3w","started_ms":1797777017000,"duration_ms":4885,"exit_code":143,"client_exit_code":143,"oom_killed":false,"timed_out":false,"stopped":true,"reaped":false,"log_file":"/Users/tanmayvijayvargiya/.cache/a3/wlogs/inst_a3w-1797777017000.log"}
+2 wall clock: exited 143 after 2.5s, box exists=False
+  record={"instance":"inst_a3c","container":"heimdall-inst_a3c","started_ms":1797777022000,"duration_ms":2376,"exit_code":143,"client_exit_code":143,"oom_killed":false,"timed_out":true,"stopped":false,"reaped":false,"log_file":"/Users/tanmayvijayvargiya/.cache/a3/wlogs/inst_a3c-1797777022000.log"}
+  log: hello-from-box
+3 orphan: box running after client SIGKILL=True
+  listed by label: ['heimdall-inst_a3o']
+  reap rc=0 in 0.1s, box exists=False
+  record={"instance":"inst_a3o","container":"heimdall-inst_a3o","started_ms":1797777024000,"duration_ms":4737,"exit_code":null,"client_exit_code":null,"oom_killed":false,"timed_out":false,"stopped":true,"reaped":true,"log_file":"/Users/tanmayvijayvargiya/.cache/a3/wlogs/inst_a3o-1797777024000.log"}
+  second reap rc= 0 records= 1

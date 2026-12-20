@@ -4,9 +4,11 @@ package main
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:time"
 import contracts "odin_test:contracts"
 
 // scripts/sandbox/launcher-args-apple.json is the Apple launcher's exact argv
@@ -131,4 +133,88 @@ test_sandbox_apple_spawn_refusals :: proc(t: ^testing.T) {
 	_, refused2 := sandbox_spawn_apple_argv(spec, "/ham-ctl", "/logs")
 	testing.expect(t, refused2, "no pinned image refused")
 	testing.expect(t, len(seen) == 2 && strings.has_prefix(seen[0], "launch_failed|unavailable|") && strings.contains(seen[1], "not pinned"), fmt.tprint(seen))
+}
+
+@(private = "file")
+APL_PIN :: "sha256:117b722d2f02377ed86563c479a9f94c1bdb342af6e4fff14fe52b6caba82fbf"
+
+// The matcher reads the running container's image digest: an existing
+// container with another digest never matches; the pinned one does.
+@(test)
+test_sandbox_apple_container_image_matcher :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_apple_test_mu)
+	defer sync.unlock(&sandbox_apple_test_mu)
+	saved := sandbox_apple_runner
+	defer sandbox_apple_runner = saved
+	@(static) stored: string
+	sandbox_apple_runner = proc(args: []string, _: time.Duration) -> (string, bool) {
+		if len(args) == 3 && args[1] == "inspect" && args[2] == "heimdall-inst_m" {
+			return strings.concatenate({`[{"configuration":{"id":"heimdall-inst_m","image":{"descriptor":{"digest":"`, stored, `"}}}}]`}), true
+		}
+		return strings.clone("Error: container not found"), false
+	}
+	stored = APL_PIN
+	testing.expect(t, bridge_sandbox_apple_container_image_matches("heimdall-inst_m", APL_PIN), "pinned image matches")
+	stored = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	testing.expect(t, !bridge_sandbox_apple_container_image_matches("heimdall-inst_m", APL_PIN), "another digest never matches")
+	stored = "sha256:XYZ"
+	testing.expect(t, !bridge_sandbox_apple_container_image_matches("heimdall-inst_m", "sha256:XYZ"), "a malformed digest never matches")
+	testing.expect(t, !bridge_sandbox_apple_container_image_matches("heimdall-other", APL_PIN), "a missing container never matches")
+	testing.expect(t, !bridge_sandbox_apple_container_image_matches("heimdall-inst_m", ""), "no pin never matches")
+}
+
+// The in-box read-only self-check, on fixture mount tables (CI-safe): every
+// path ro passes; one rw path or a missing mount exits 71 naming it.
+@(test)
+test_sandbox_apple_ro_self_check_fixture :: proc(t: ^testing.T) {
+	script_all := SANDBOX_APPLE_BOX_START_SCRIPT
+	first := script_all[:strings.index_byte(script_all, '\n')]
+	dir := fmt.tprintf("/tmp/hro-%d", os.get_pid())
+	_ = os.make_directory_all(dir)
+	defer os.remove_all(dir)
+	line :: proc(p, opts: string) -> string { return fmt.tprintf("42 45 254:16 %s %s %s,relatime - ext4 /dev/vdb rw\n", p, p, opts) }
+	all_ro := strings.concatenate({line("/usr", "ro"), line("/etc", "ro"), line("/bin", "ro"), line("/sbin", "ro"), line("/lib", "ro"), line("/opt", "ro"), "49 45 0:31 / /tmp rw,relatime - tmpfs tmpfs rw\n"}, context.temp_allocator)
+	opt_rw, _ := strings.replace(all_ro, "/opt /opt ro,", "/opt /opt rw,", 1, context.temp_allocator)
+	no_lib, _ := strings.replace(all_ro, line("/lib", "ro"), "", 1, context.temp_allocator)
+	Case :: struct { table: string, code: int, says: string }
+	for c in ([]Case{{all_ro, 0, ""}, {opt_rw, 71, "/opt is not read-only"}, {no_lib, 71, "/lib is not read-only"}}) {
+		fixture := fmt.tprintf("%s/mountinfo", dir)
+		_ = os.write_entire_file(fixture, c.table)
+		script, _ := strings.replace(first, "/proc/self/mountinfo", fixture, 1, context.temp_allocator)
+		state, _, stderr, err := os.process_exec({command = {"/bin/sh", "-c", script}}, context.temp_allocator)
+		testing.expectf(t, err == nil && state.exit_code == c.code && strings.contains(string(stderr), c.says), "want %d %q, got %d %q", c.code, c.says, state.exit_code, string(stderr))
+	}
+}
+
+// Start-up reap on macOS covers both stores whatever runtime is selected.
+@(test)
+test_sandbox_reap_orphans_all_covers_both_stores :: proc(t: ^testing.T) {
+	when ODIN_OS != .Darwin do return
+	@(static) reaped: [dynamic]string
+	saved_l, saved_r := sandbox_orphan_lister, sandbox_container_reaper
+	saved_al, saved_ar := sandbox_apple_orphan_lister, sandbox_apple_orphan_reaper
+	saved_ender := sandbox_orphan_session_ender
+	defer {
+		sandbox_orphan_lister, sandbox_container_reaper = saved_l, saved_r
+		sandbox_apple_orphan_lister, sandbox_apple_orphan_reaper = saved_al, saved_ar
+		sandbox_orphan_session_ender = saved_ender
+		for r in reaped do delete(r, runtime.heap_allocator()); delete(reaped); reaped = nil
+	}
+	sandbox_orphan_lister = proc(_: string) -> []string {
+		ids := make([]string, 1, context.temp_allocator)
+		ids[0] = "inst_pod"
+		return ids
+	}
+	sandbox_container_reaper = proc(id: string) { append(&reaped, strings.clone(strings.concatenate({"podman:", id}, context.temp_allocator), runtime.heap_allocator())) }
+	sandbox_apple_orphan_lister = proc(_: string) -> []string {
+		ids := make([]string, 1, context.temp_allocator)
+		ids[0] = "inst_apl"
+		return ids
+	}
+	sandbox_apple_orphan_reaper = proc(id: string) { append(&reaped, strings.clone(strings.concatenate({"apple:", id}, context.temp_allocator), runtime.heap_allocator())) }
+	sandbox_orphan_session_ender = proc(_: string) {}
+	sync.atomic_store(&sandbox_launch_on_apple, true) // the selection must not matter
+	defer sync.atomic_store(&sandbox_launch_on_apple, false)
+	bridge_sandbox_reap_orphans_all("brg_x")
+	testing.expect_value(t, strings.join(reaped[:], ",", context.temp_allocator), "podman:inst_pod,apple:inst_apl")
 }

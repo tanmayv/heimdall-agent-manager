@@ -147,6 +147,9 @@ test_sandbox_apple_real_launch :: proc(t: ^testing.T) {
 	name := bridge_sandbox_container_name(inst, context.temp_allocator)
 	ids := real_list_ids("brg_a3real")
 	testing.expect(t, len(ids) == 1 && ids[0] == inst, fmt.tprint("orphan lister sees the stopped box by label:", ids))
+	// The adoption check against the real container record.
+	testing.expect(t, bridge_sandbox_apple_container_image_matches(name, pin), "the real box runs the pinned image")
+	testing.expect(t, !bridge_sandbox_apple_container_image_matches(name, "sha256:1111111111111111111111111111111111111111111111111111111111111111"), "another pin does not match the real box")
 	_, _ = real_run({cli, "delete", "--force", name})
 }
 

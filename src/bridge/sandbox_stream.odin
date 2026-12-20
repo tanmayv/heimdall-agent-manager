@@ -158,11 +158,6 @@ sandbox_stream_serve :: proc(l: ^Sandbox_Stream_Listener) {
 			local_socket.close(conn)
 			break
 		}
-		if l.verify_container != "" && !sandbox_stream_verifier(l.verify_container, l.verify_digest) {
-			local_socket.close(conn)
-			outcome = "the box does not run the pinned sandbox image"
-			break
-		}
 		if bridge_sandbox_attach(conn, Bridge_Local_Agent_Token_Record{agent_instance_id = l.instance_id, token_hash = l.token_hash}, .Stream_Authenticated) {
 			outcome = ""
 		} else {
@@ -225,6 +220,10 @@ SANDBOX_STREAM_DIAL_RETRY :: 100 * time.Millisecond
 // sandbox_stream_verifier checks the running box's image before adoption
 // (fake in tests).
 sandbox_stream_verifier: proc(container, digest: string) -> bool = bridge_sandbox_apple_container_image_matches
+
+// sandbox_stream_box_stopper stops a box that failed the image check (fake in
+// tests). The wrapper then sees its client exit and finishes the box.
+sandbox_stream_box_stopper: proc(container: string) = bridge_sandbox_apple_stop_box
 
 // bridge_sandbox_stream_dial_open selects the stream transport for a pending
 // launch, mints its secret, writes the box's secret file (0600, atomically;
@@ -324,6 +323,15 @@ sandbox_stream_dial_serve :: proc(l: ^Sandbox_Stream_Listener) {
 		sandbox_stream_remove_secret_owned(l)
 		if sync.atomic_load(&l.cancelled) {
 			local_socket.close(conn)
+			break
+		}
+		// Apple launches: the container CLI launches by name only, so the pin is
+		// enforced here. A box running any other image gets no channel and is
+		// stopped at once (it must not keep the run dir, objects and /out).
+		if l.verify_container != "" && !sandbox_stream_verifier(l.verify_container, l.verify_digest) {
+			local_socket.close(conn)
+			if sandbox_stream_box_stopper != nil do sandbox_stream_box_stopper(l.verify_container)
+			outcome = "the box does not run the pinned sandbox image"
 			break
 		}
 		if bridge_sandbox_attach(conn, Bridge_Local_Agent_Token_Record{agent_instance_id = l.instance_id, token_hash = l.token_hash}, .Stream_Authenticated) {
