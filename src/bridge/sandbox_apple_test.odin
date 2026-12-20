@@ -19,6 +19,10 @@ APL_REGISTRY_DIGEST :: "sha256:5784c438da98de6eb7de3352e48548da308dc7d6ccafb9d20
 @(private = "file")
 APL_REGISTRY_REF :: "ghcr.io/example/ham-sandbox@" + APL_REGISTRY_DIGEST
 
+// sandbox_apple_test_mu serialises tests that swap bridge_config's run dir,
+// the Apple runner seam or the Apple health flag.
+sandbox_apple_test_mu: sync.Mutex
+
 // Every selection rule: Linux is Podman, explicit apple never falls back,
 // auto picks Apple only when preferred, eligible and healthy.
 @(test)
@@ -189,6 +193,8 @@ apl_calls_joined :: proc() -> string {
 // and bridge_config's run dir).
 @(test)
 test_sandbox_apple_ensure_image_fake_runtime :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_apple_test_mu)
+	defer sync.unlock(&sandbox_apple_test_mu)
 	old_runner := sandbox_apple_runner
 	old_root := bridge_config.local_endpoint_run_dir
 	old_podman := os.get_env("HEIMDALL_PODMAN", context.temp_allocator)
@@ -319,6 +325,8 @@ test_sandbox_runtime_resolve_sticky :: proc(t: ^testing.T) {
 // start the services if they are down, load the image if missing, pin it.
 @(test)
 test_sandbox_apple_real_runtime :: proc(t: ^testing.T) {
+	sync.lock(&sandbox_apple_test_mu)
+	defer sync.unlock(&sandbox_apple_test_mu)
 	if os.get_env("HEIMDALL_TEST_APPLE_REAL", context.temp_allocator) != "1" do return
 	old_root := bridge_config.local_endpoint_run_dir
 	defer bridge_config.local_endpoint_run_dir = old_root

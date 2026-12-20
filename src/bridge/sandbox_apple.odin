@@ -9,8 +9,11 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:thread"
 import "core:time"
+import contracts "odin_test:contracts"
+import local_socket "odin_test:lib/local_socket"
 
 // Sandbox runtime selection and the Apple Containerization runtime (approved
 // plan task_18f2f1845df8f7ed, REQ-SBX-APL-1..3; S2 report
@@ -569,4 +572,77 @@ sandbox_apple_verify :: proc(image_ref, container: string) -> (digest: string, w
 		return "", fmt.tprint("refused", image_ref, "-", bridge_sandbox_image_refusal_text(r))
 	}
 	return img.index_digest, ""
+}
+
+// ---- reverse channel paths (REQ-SBX-APL-4/5) --------------------------------------
+
+// The published host socket must fit a unix sun_path (104 bytes on macOS), and
+// the bridge state dir is usually too deep for that. Sockets therefore live
+// under a short bridge-owned root, $TMPDIR/ham-sbx (macOS gives every user a
+// private 0700 $TMPDIR), one 0700 directory per instance. The secret file lives
+// in a separate 0700 directory under the state dir, mounted read-only into the
+// box at contracts.SANDBOX_APPLE_BOX_SECRET_DIR.
+
+SANDBOX_APPLE_SOCK_ROOT_NAME :: "ham-sbx"
+
+// bridge_sandbox_apple_owned_dir makes dir (mode 0700) and checks it is a real
+// directory owned by this user with no group/other access: a pre-planted
+// directory or symlink is refused.
+bridge_sandbox_apple_owned_dir :: proc(dir: string) -> bool {
+	_ = os.make_directory_all(dir)
+	cdir := strings.clone_to_cstring(dir, context.temp_allocator)
+	st: posix.stat_t
+	if posix.lstat(cdir, &st) != .OK do return false
+	if !posix.S_ISDIR(st.st_mode) || st.st_uid != posix.getuid() do return false
+	if posix.chmod(cdir, {.IRUSR, .IWUSR, .IXUSR}) != .OK do return false
+	return true
+}
+
+// bridge_sandbox_apple_sock_root: $TMPDIR/ham-sbx, or /private/tmp/ham-sbx-<uid>
+// when TMPDIR is unset (a launchd job may not have it). Either way the
+// directory must pass bridge_sandbox_apple_owned_dir before use.
+bridge_sandbox_apple_sock_root :: proc() -> string {
+	tmp := strings.trim_right(strings.trim_space(os.get_env("TMPDIR", context.temp_allocator)), "/")
+	if strings.has_prefix(tmp, "/") {
+		root, _ := filepath.join({tmp, SANDBOX_APPLE_SOCK_ROOT_NAME}, context.temp_allocator)
+		return root
+	}
+	return fmt.tprintf("/private/tmp/%s-%d", SANDBOX_APPLE_SOCK_ROOT_NAME, posix.getuid())
+}
+
+// bridge_sandbox_apple_channel_paths prepares an instance's channel paths: the
+// host path the box's socket is published to, and the secret directory and
+// file. ok = false (launch refused) when any directory is not bridge-owned or
+// the socket path does not fit.
+bridge_sandbox_apple_channel_paths :: proc(instance_id: string) -> (sock_path, secret_dir, secret_file: string, ok: bool) {
+	if instance_id == "" || strings.contains_any(instance_id, "/\\. \t\n") do return
+	root := bridge_sandbox_apple_sock_root()
+	state := bridge_sandbox_state_dir("sandbox-apple")
+	if root == "" || state == "" do return
+	sock_dir, _ := filepath.join({root, instance_id}, context.temp_allocator)
+	sock_path, _ = filepath.join({sock_dir, "ch.sock"}, context.temp_allocator)
+	if !local_socket.path_fits(sock_path) do return
+	launches, _ := filepath.join({state, "launch"}, context.temp_allocator)
+	secret_dir, _ = filepath.join({launches, instance_id}, context.temp_allocator)
+	secret_file, _ = filepath.join({secret_dir, contracts.SANDBOX_APPLE_SECRET_FILE_NAME}, context.temp_allocator)
+	for d in ([]string{state, root, sock_dir, launches, secret_dir}) do if !bridge_sandbox_apple_owned_dir(d) do return
+	// A stale socket from an earlier run of this instance would make the
+	// publish fail; the directory is ours, so clear it.
+	_ = os.remove(sock_path)
+	return sock_path, secret_dir, secret_file, true
+}
+
+// bridge_sandbox_apple_channel_cleanup removes an instance's channel paths
+// (stop, reap): the secret file (if the dialer did not already), the secret
+// and socket directories.
+bridge_sandbox_apple_channel_cleanup :: proc(instance_id: string) {
+	if instance_id == "" || strings.contains_any(instance_id, "/\\. \t\n") do return
+	if state := bridge_sandbox_state_dir("sandbox-apple"); state != "" {
+		dir, _ := filepath.join({state, "launch", instance_id}, context.temp_allocator)
+		_ = os.remove_all(dir)
+	}
+	if root := bridge_sandbox_apple_sock_root(); root != "" {
+		dir, _ := filepath.join({root, instance_id}, context.temp_allocator)
+		_ = os.remove_all(dir)
+	}
 }
