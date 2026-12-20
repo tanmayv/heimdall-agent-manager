@@ -72,6 +72,10 @@ COPY src/bridge/sandbox_tools.json /etc/heimdall/sandbox-tools.json
 COPY scripts/sandbox/check-tools.js /tmp/check-tools.js
 RUN node /tmp/check-tools.js /etc/heimdall/sandbox-tools.json && rm /tmp/check-tools.js
 COPY --from=ctl-builder /out/ham-ctl /usr/local/bin/ham-ctl
+# No setuid/setgid binaries (REQ-SBX-APL-7): Apple's runtime has no
+# no-new-privileges flag, so nothing in the image may raise privileges.
+RUN found="$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f 2>/dev/null)"; \
+    if [ -n "$found" ]; then echo "setuid/setgid binaries in the image:" >&2; echo "$found" >&2; exit 1; fi
 LABEL org.heimdall.version="${HAM_APP_VERSION}" \
       org.heimdall.claude_code="${CLAUDE_CODE_VERSION}" \
       org.opencontainers.image.title="ham-sandbox" \

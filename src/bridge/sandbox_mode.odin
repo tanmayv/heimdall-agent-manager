@@ -22,6 +22,9 @@ bridge_sandbox_can_launch :: proc() -> bool {
 	when ODIN_OS == .Windows {
 		return true
 	} else {
+		// Apple runtime: withdrawn while its services or the pinned image are
+		// unhealthy, as for the Podman VM.
+		if sync.atomic_load(&sandbox_launch_on_apple) do return sync.atomic_load(&sandbox_apple_healthy)
 		return !sandbox_launch_in_vm || sync.atomic_load(&sandbox_vm_healthy)
 	}
 }

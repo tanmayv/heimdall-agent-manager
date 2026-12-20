@@ -499,7 +499,8 @@ sandbox_stream_grant_enabled := ODIN_OS == .Darwin
 // connection is then closed; the channel is the stream, adopted only after the
 // VM side proves the secret.
 bridge_sandbox_grant_stream :: proc(id: string, rec: Bridge_Local_Agent_Token_Record, client: local_socket.Socket) -> Sandbox_Attach_Outcome {
-	if !sandbox_stream_grant_enabled do return .Refused
+	// Apple launches get their channel from the bridge's dialer, never a grant.
+	if !sandbox_stream_grant_enabled || sync.atomic_load(&sandbox_launch_on_apple) do return .Refused
 	spec, pending := bridge_sandbox_pending_launch(rec.agent_instance_id)
 	if !pending || spec.token_hash != rec.token_hash {
 		fmt.println("bridge sandbox: refused the stream grant for instance", rec.agent_instance_id)
@@ -577,10 +578,27 @@ sandbox_container_reap_default :: proc(instance_id: string) {
 	defer delete(ctl)
 	log_dir := bridge_sandbox_state_dir("sandbox-logs")
 	if log_dir != "" do _ = os.make_directory_all(log_dir)
+	name := bridge_sandbox_container_name(instance_id, context.temp_allocator)
+	if sync.atomic_load(&sandbox_launch_on_apple) {
+		sandbox_container_reap_apple(instance_id)
+		return
+	}
 	podman := "podman"
 	when ODIN_OS == .Darwin do podman = bridge_sandbox_vm_podman_path()
-	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", bridge_sandbox_container_name(instance_id, context.temp_allocator), "--log-dir", log_dir, "--podman", podman})
+	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", name, "--log-dir", log_dir, "--podman", podman})
 	delete(out)
+}
+
+// sandbox_container_reap_apple finishes an Apple box (live stop or orphan) and
+// removes its channel paths.
+sandbox_container_reap_apple :: proc(instance_id: string) {
+	ctl := bridge_bootstrap_ham_ctl_path()
+	defer delete(ctl)
+	log_dir := bridge_sandbox_state_dir("sandbox-logs")
+	if log_dir != "" do _ = os.make_directory_all(log_dir)
+	out, _ := vcs_run({ctl, "sandbox", "reap", "--instance", instance_id, "--container", bridge_sandbox_container_name(instance_id, context.temp_allocator), "--log-dir", log_dir, "--runtime", "apple", "--container-cli", bridge_sandbox_apple_container_path()})
+	delete(out)
+	bridge_sandbox_apple_channel_cleanup(instance_id)
 }
 
 // bridge_sandbox_on_stop runs on agent stop BEFORE the PTY close: a sandboxed
@@ -639,11 +657,40 @@ bridge_sandbox_instances_from_names :: proc(out: string) -> []string {
 // bridge_sandbox_reap_orphans finishes every box this bridge left behind (and
 // clears stale markers). Called once at bridge start, off the start path.
 bridge_sandbox_reap_orphans :: proc(bridge_id: string) {
-	if bridge_id == "" do return
-	for id in sandbox_orphan_lister(bridge_id) {
+	bridge_sandbox_reap_orphans_with(bridge_id, sandbox_orphan_lister, sandbox_container_reaper)
+}
+
+// sandbox_apple_orphan_lister lists this bridge's boxes in Apple's store (fake
+// in tests). Empty when the container CLI or its services are absent.
+sandbox_apple_orphan_lister: proc(bridge_id: string) -> []string = sandbox_apple_orphan_list_default
+sandbox_apple_orphan_reaper: proc(instance_id: string) = sandbox_container_reap_apple
+
+@(private = "file")
+sandbox_apple_orphan_list_default :: proc(bridge_id: string) -> []string {
+	when ODIN_OS != .Darwin do return nil
+	cli := bridge_sandbox_apple_container_path()
+	if cli == "" do return nil
+	out, ok := sandbox_apple_runner({cli, "list", "--all", "--format", "json"}, SANDBOX_APPLE_PROBE_TIMEOUT)
+	defer delete(out)
+	if !ok do return nil
+	return bridge_sandbox_apple_parse_list(strings.clone(out, context.temp_allocator), bridge_id)
+}
+
+// bridge_sandbox_reap_orphans_all: at bridge start, both stores on macOS. The
+// runtime is chosen later, and a previous run may have used either, so the
+// Podman and the Apple pass each reap with their own CLI, independent of the
+// current selection.
+bridge_sandbox_reap_orphans_all :: proc(bridge_id: string) {
+	bridge_sandbox_reap_orphans(bridge_id)
+	when ODIN_OS == .Darwin do bridge_sandbox_reap_orphans_with(bridge_id, sandbox_apple_orphan_lister, sandbox_apple_orphan_reaper)
+}
+
+bridge_sandbox_reap_orphans_with :: proc(bridge_id: string, lister: proc(bridge_id: string) -> []string, reaper: proc(instance_id: string)) {
+	if bridge_id == "" || lister == nil do return
+	for id in lister(bridge_id) {
 		fmt.println("bridge sandbox: reaping box left by a previous bridge run:", id)
 		since_ms := bridge_sandbox_launch_since_ms(id)
-		if sandbox_container_reaper != nil do sandbox_container_reaper(id)
+		if reaper != nil do reaper(id)
 		if m := sandbox_launch_marker(id); m != "" do _ = os.remove(m)
 		// Its chain and project died with the old process; the stop still counts.
 		_ = bridge_sandbox_report_box_end(id, "", "", since_ms = since_ms)
@@ -689,7 +736,7 @@ bridge_sandbox_reap_orphans_async :: proc() {
 	id := strings.clone(bridge_config.daemon_id, runtime.heap_allocator())
 	thread.run_with_poly_data(id, proc(id: string) {
 		bridge_sandbox_apple_sweep_channel_leftovers()
-		bridge_sandbox_reap_orphans(id)
+		bridge_sandbox_reap_orphans_all(id)
 		delete(id, runtime.heap_allocator())
 		free_all(context.temp_allocator)
 	})
@@ -819,6 +866,9 @@ sandbox_detect_once :: proc() -> bool {
 			fmt.println("bridge sandbox: Apple container runtime verified, but its launcher is not in this build yet; sandbox launches stay off")
 			return false
 		}
+		// Boxes run in Apple micro-VMs, not the Podman VM.
+		sandbox_launch_in_vm = false
+		sync.atomic_store(&sandbox_launch_on_apple, true)
 		fmt.println("bridge sandbox: Apple container launcher available with", ref)
 		return true
 	case .Podman:
@@ -849,6 +899,11 @@ bridge_sandbox_prepare_launch :: proc(instance_id, command_json, agent_token, ru
 	project_id := extract_json_string(command_json, "project_id", "")
 	defer delete(project_id)
 	// macOS: fail closed while the Podman VM is down (never a host launch).
+	if sync.atomic_load(&sandbox_launch_on_apple) && !sync.atomic_load(&sandbox_apple_healthy) {
+		fmt.println("bridge sandbox: refused launch of", instance_id, "- Apple container services or the pinned image are not healthy")
+		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "unavailable", "the Apple container runtime is not healthy")
+		return false
+	}
 	if sandbox_launch_in_vm && !sync.atomic_load(&sandbox_vm_healthy) {
 		fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
 		bridge_sandbox_event_emit("launch_failed", instance_id, chain_id, project_id, "unavailable", "the Podman VM is not running")
@@ -940,7 +995,11 @@ bridge_sandbox_spawn_argv :: proc(instance_id: string, agent_argv: []string, env
 	ctl := bridge_bootstrap_ham_ctl_path()
 	defer delete(ctl)
 	out: []string
-	if sandbox_launch_in_vm {
+	if sync.atomic_load(&sandbox_launch_on_apple) {
+		apple, refused := sandbox_spawn_apple_argv(spec, ctl, log_dir)
+		if refused do return nil, .Refused
+		out = apple
+	} else if sandbox_launch_in_vm {
 		vm, healthy := bridge_sandbox_vm_snapshot()
 		if !healthy {
 			fmt.println("bridge sandbox: refused launch of", instance_id, "- the Podman VM is not running")
