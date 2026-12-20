@@ -60,6 +60,7 @@ Bridge_Config :: struct {
 	// runtime via HEIMDALL_BRIDGE_PTY_HOST for A/B testing.
 	pty_host_runtime: bool,
 	sandbox_model_oauth: bool, // [bridge].sandbox_model_oauth (sandbox_boundary.odin)
+	sandbox_runtime: string, // [bridge].sandbox_runtime: auto|apple|podman (sandbox_apple.odin)
 	// [bridge].model_pricing_refresh_enabled (default off): model_pricing.odin
 	// refreshes LiteLLM prices at most every 24 h.
 	model_pricing_refresh_enabled: bool,
@@ -650,6 +651,7 @@ bridge_config_from_args :: proc(args: []string) -> Bridge_Config {
 		}
 		cfg.pty_host_runtime = loaded.config.bridge.pty_host_runtime
 		cfg.sandbox_model_oauth = loaded.config.bridge.sandbox_model_oauth
+		cfg.sandbox_runtime = loaded.config.bridge.sandbox_runtime
 		cfg.browser_cdp_port = loaded.config.bridge.browser_cdp_port
 		cfg.browser_binary = loaded.config.bridge.browser_binary
 		cfg.browser_headed = loaded.config.bridge.browser_headless_configured && !loaded.config.bridge.browser_headless

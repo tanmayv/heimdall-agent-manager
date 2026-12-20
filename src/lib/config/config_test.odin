@@ -85,3 +85,15 @@ test_parse_config_model_pricing_refresh :: proc(t: ^testing.T) {
 	parse_config("[bridge]\nmodel_pricing_refresh_enabled = true\n", &cfg)
 	testing.expect(t, cfg.bridge.model_pricing_refresh_enabled)
 }
+
+// [bridge] sandbox_runtime (REQ-SBX-APL-1): absent = "" (the bridge reads it as auto).
+@(test)
+test_parse_config_sandbox_runtime :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	cfg := default_config()
+	parse_config("[bridge]\nsandbox_model_oauth = true\n", &cfg)
+	testing.expect_value(t, cfg.bridge.sandbox_runtime, "")
+	cfg = default_config()
+	parse_config("[bridge]\nsandbox_runtime = \"apple\"\n", &cfg)
+	testing.expect_value(t, cfg.bridge.sandbox_runtime, "apple")
+}

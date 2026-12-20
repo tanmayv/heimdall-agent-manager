@@ -790,25 +790,49 @@ bridge_sandbox_detect :: proc() {
 	if time.to_unix_nanoseconds(time.now()) < sync.atomic_load(&sandbox_detect_next_ns) do return
 	if _, won := sync.atomic_compare_exchange_strong(&sandbox_detect_running, false, true); !won do return
 	thread.run(proc() {
-		ref := strings.clone(bridge_sandbox_image_ref_configured(), context.temp_allocator)
-		podman := "podman"
-		vm_ok := true
-		when ODIN_OS == .Darwin {
-			podman = bridge_sandbox_vm_podman_path()
-			// The image must be in the VM's store before the helper comes from it.
-			vm_ok = podman != "" && bridge_sandbox_vm_ensure_image(ref, podman)
-			if vm_ok do bridge_sandbox_vm_monitor_start()
-		}
-		if vm_ok && bridge_sandbox_detect_run(ref, podman) {
+		if sandbox_detect_once() {
 			sync.atomic_store(&bridge_sandbox_launcher_available, true)
 			sync.atomic_store(&bridge_acp_features_dirty, true) // re-advertise features
-			fmt.println("bridge sandbox: Podman launcher available with", ref)
 		} else {
 			sync.atomic_store(&sandbox_detect_next_ns, time.to_unix_nanoseconds(time.time_add(time.now(), SANDBOX_DETECT_RETRY)))
 		}
 		free_all(context.temp_allocator)
 		sync.atomic_store(&sandbox_detect_running, false)
 	})
+}
+
+// sandbox_detect_once: one detection pass for the selected runtime
+// (sandbox_apple.odin). True when sandbox launches may be advertised.
+@(private = "file")
+sandbox_detect_once :: proc() -> bool {
+	rt, _ := bridge_sandbox_runtime_resolve()
+	ref := strings.clone(bridge_sandbox_image_ref_configured(), context.temp_allocator)
+	switch rt {
+	case .None:
+		return false
+	case .Apple:
+		container := bridge_sandbox_apple_container_path()
+		if !bridge_sandbox_apple_ensure_image(ref, container) do return false
+		bridge_sandbox_apple_monitor_start()
+		if !sync.atomic_load(&sandbox_apple_launch_ready) {
+			fmt.println("bridge sandbox: Apple container runtime verified, but its launcher is not in this build yet; sandbox launches stay off")
+			return false
+		}
+		fmt.println("bridge sandbox: Apple container launcher available with", ref)
+		return true
+	case .Podman:
+		podman := "podman"
+		when ODIN_OS == .Darwin {
+			podman = bridge_sandbox_vm_podman_path()
+			// The image must be in the VM's store before the helper comes from it.
+			if podman == "" || !bridge_sandbox_vm_ensure_image(ref, podman) do return false
+			bridge_sandbox_vm_monitor_start()
+		}
+		if !bridge_sandbox_detect_run(ref, podman) do return false
+		fmt.println("bridge sandbox: Podman launcher available with", ref)
+		return true
+	}
+	return false
 }
 
 // ---- launch -----------------------------------------------------------------------

@@ -115,8 +115,10 @@ bridge_sandbox_on_box_exit :: proc(instance_id: string) {
 	_ = bridge_sandbox_report_box_end(instance_id, chain_id, project_id, since_ms = bridge_sandbox_launch_since_ms(instance_id))
 }
 
-// sandbox_ready_detail: typed detail for the ready event.
+// sandbox_ready_detail: typed detail for the ready event, with the runtime the
+// box runs in and why that runtime was chosen (REQ-SBX-APL-1).
 sandbox_ready_detail :: proc(image_ref: string) -> string {
-	out, _ := json.marshal(struct{type, image: string}{"box_ready", image_ref}, allocator = context.temp_allocator)
+	rt, reason := bridge_sandbox_runtime_current()
+	out, _ := json.marshal(struct{type, image, runtime, runtime_reason: string}{"box_ready", image_ref, bridge_sandbox_runtime_name(rt), reason}, allocator = context.temp_allocator)
 	return string(out)
 }
