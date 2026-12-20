@@ -31,3 +31,14 @@ SANDBOX_VM_HOST_KEY_ALIAS :: "heimdall-podman-vm"
 // First token of the line the wrapper writes to `ham-ctl sandbox vm-hold`'s stdin:
 //   HAMVM1 <port> <instance> <token_hash> <secret hex>
 SANDBOX_VM_HOLD_MAGIC :: "HAMVM1"
+
+// Apple container runtime (REQ-SBX-APL-4/5): the box's forwarder listens on
+// SANDBOX_APPLE_BOX_CHANNEL_SOCK (on the box's own writable rootfs: Apple's
+// --publish-socket does not relay sockets on tmpfs or virtiofs, S2) and reads
+// its one-time channel secret from SANDBOX_APPLE_BOX_SECRET_FILE, inside a
+// read-only mount of a bridge-owned 0700 directory. The bridge deletes the file
+// on the host once the channel exists or the launch gives up.
+SANDBOX_APPLE_BOX_CHANNEL_SOCK :: "/home/box/.heimdall/ch.sock"
+SANDBOX_APPLE_BOX_SECRET_DIR   :: "/run/heimdall-channel"
+SANDBOX_APPLE_BOX_SECRET_FILE  :: "/run/heimdall-channel/channel"
+SANDBOX_APPLE_SECRET_FILE_NAME :: "channel"

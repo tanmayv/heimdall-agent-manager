@@ -10,6 +10,7 @@ import "core:strings"
 import "core:sync"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 import local_socket "odin_test:lib/local_socket"
 import sandboxchan "odin_test:lib/sandboxchan"
 
@@ -29,6 +30,14 @@ import sandboxchan "odin_test:lib/sandboxchan"
 //   ham-ctl sandbox forward [--fd 3] [--listen /run/heimdall/agent.sock]
 //                           [--egress 127.0.0.1:3128] [--model 127.0.0.1:8080]
 //                           [--browser 127.0.0.1:9222|off]
+//                           [--listen-channel PATH --channel-secret-file FILE]
+//
+// Apple container runtime (REQ-SBX-APL-4): no fd can be inherited across the
+// box's VM boundary, so with --listen-channel the forwarder listens on PATH
+// (published to the bridge by `container run --publish-socket`), accepts the
+// first dialer that proves the launch secret from FILE (sandboxchan
+// stream_accept_authenticated), stops listening and uses that stream as the
+// channel instead of --fd.
 //
 // M2.2 (spec §5.12): the shared browser (CDP) on --browser, and each host
 // service the user declared, from HEIMDALL_SANDBOX_SERVICES="name=port,...",
@@ -81,7 +90,16 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 		os.exit(2)
 	}
 	listen_path := option_value(args, "--listen", SANDBOX_FORWARD_DEFAULT_LISTEN)
-	fwd := sandbox_forwarder_make(local_socket.Socket(fd))
+	channel := local_socket.Socket(fd)
+	if channel_path := option_value(args, "--listen-channel", ""); channel_path != "" {
+		conn, ok, why := sandbox_forward_accept_channel(channel_path, option_value(args, "--channel-secret-file", ""))
+		if !ok {
+			fmt.eprintln("sandbox forward: no channel to the bridge -", why)
+			os.exit(1)
+		}
+		channel = conn
+	}
+	fwd := sandbox_forwarder_make(channel)
 	for route in ([][2]string{{"--egress", SANDBOX_FORWARD_DEFAULT_EGRESS}, {"--model", SANDBOX_FORWARD_DEFAULT_MODEL}}) {
 		addr := option_value(args, route[0], route[1])
 		kind := sandboxchan.TUNNEL_KIND_EGRESS if route[0] == "--egress" else sandboxchan.TUNNEL_KIND_MODEL
@@ -103,6 +121,31 @@ ctl_sandbox_command :: proc(cmd: []string, args: []string) {
 		fmt.eprintln("sandbox forward: cannot listen on", listen_path)
 		os.exit(1)
 	}
+}
+
+// sandbox_forward_accept_channel: the Apple runtime's reverse channel. Reads
+// the launch secret file (identity + secret), listens on path (0600), accepts
+// one authenticated bridge connection, then closes and removes the listener so
+// nothing else can connect. The secret is wiped from memory afterwards.
+sandbox_forward_accept_channel :: proc(path, secret_file: string, deadline_after := sandboxchan.CHANNEL_LISTEN_DEADLINE) -> (conn: local_socket.Socket, ok: bool, reason: string) {
+	if secret_file == "" do return local_socket.INVALID_SOCKET, false, "--listen-channel needs --channel-secret-file"
+	raw, read_err := os.read_entire_file(secret_file, context.allocator)
+	if read_err != nil do return local_socket.INVALID_SOCKET, false, "cannot read the channel secret file"
+	defer {
+		for &b in raw do b = 0
+		delete(raw)
+	}
+	secret, instance_id, token_hash, parsed := sandboxchan.channel_secret_parse(string(raw))
+	defer sandboxchan.stream_secret_wipe(&secret)
+	if !parsed do return local_socket.INVALID_SOCKET, false, "the channel secret file is malformed"
+	if dir := path[:max(strings.last_index_byte(path, '/'), 0)]; dir != "" do _ = os.make_directory_all(dir)
+	listener, listening := sandboxchan.stream_listen_unix(path)
+	if !listening do return local_socket.INVALID_SOCKET, false, "cannot listen on the channel socket"
+	defer {
+		local_socket.close(listener)
+		local_socket.remove_path(path)
+	}
+	return sandboxchan.stream_accept_authenticated(listener, &secret, instance_id, token_hash, time.time_add(time.now(), deadline_after))
 }
 
 sandbox_forwarder_make :: proc(channel: local_socket.Socket) -> ^Sandbox_Forwarder {

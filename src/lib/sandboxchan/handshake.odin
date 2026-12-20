@@ -76,19 +76,27 @@ stream_mac :: proc(dst: []byte, secret: []byte, label, instance_id, token_hash: 
 // nothing (each recv waits only for the time that is left).
 @(private = "file")
 stream_recv_until :: proc(s: local_socket.Socket, buf: []byte, deadline: time.Time) -> bool {
-	got := 0
+	ok, _ := stream_recv_until_counted(s, buf, deadline)
+	return ok
+}
+
+// stream_recv_until_counted also reports how many bytes arrived, so a dialer
+// can tell a peer that closed without a word (a relay whose far end is not
+// listening yet) from one that spoke and failed.
+@(private = "file")
+stream_recv_until_counted :: proc(s: local_socket.Socket, buf: []byte, deadline: time.Time) -> (ok: bool, got: int) {
 	for got < len(buf) {
 		left := time.diff(time.now(), deadline)
-		if left <= 0 do return false
+		if left <= 0 do return false, got
 		ready, alive := local_socket.poll_readable(s, max(int(time.duration_milliseconds(left)), 1))
-		if !alive do return false
+		if !alive do return false, got
 		if !ready do continue
 		n, err := local_socket.recv_ex(s, buf[got:])
 		if err == .Interrupted || err == .Would_Block do continue
-		if n <= 0 do return false
+		if n <= 0 do return false, got
 		got += n
 	}
-	return true
+	return true, got
 }
 
 // stream_deadline: now + timeout, or not_after when that is earlier (the
@@ -135,7 +143,17 @@ stream_handshake_server :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 // bridge's proof first, so the launcher never hands a box to an impostor that
 // happens to hold the port. The whole exchange must finish by `deadline`.
 stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, deadline: time.Time) -> (ok: bool, reason: string) {
-	if instance_id == "" || len(instance_id) > STREAM_MAX_INSTANCE || token_hash == "" do return false, "bad launch identity"
+	ok, reason, _ = stream_handshake_client_ex(s, secret, instance_id, token_hash, deadline)
+	return
+}
+
+// stream_handshake_client_ex is stream_handshake_client that also reports
+// (reasons name the listening side "bridge", as in MR1; on the Apple runtime the
+// listening side is the box)
+// whether the peer sent anything at all (spoke = false: it closed or stayed
+// silent before its first byte, i.e. nothing that could have been a proof).
+stream_handshake_client_ex :: proc(s: local_socket.Socket, secret: ^Stream_Secret, instance_id, token_hash: string, deadline: time.Time) -> (ok: bool, reason: string, spoke: bool) {
+	if instance_id == "" || len(instance_id) > STREAM_MAX_INSTANCE || token_hash == "" do return false, "bad launch identity", false
 	cn: [STREAM_NONCE_BYTES]byte
 	crypto.rand_bytes(cn[:])
 	hello := make([]byte, len(STREAM_MAGIC) + 2 + len(instance_id) + STREAM_NONCE_BYTES, context.temp_allocator)
@@ -144,19 +162,19 @@ stream_handshake_client :: proc(s: local_socket.Socket, secret: ^Stream_Secret, 
 	hello[len(STREAM_MAGIC) + 1] = byte(len(instance_id))
 	copy(hello[len(STREAM_MAGIC) + 2:], instance_id)
 	copy(hello[len(STREAM_MAGIC) + 2 + len(instance_id):], cn[:])
-	if !send_all(s, hello) do return false, "bridge went away"
+	if !send_all(s, hello) do return false, "bridge went away", false
 	reply: [STREAM_NONCE_BYTES + STREAM_MAC_BYTES]byte
-	if !stream_recv_until(s, reply[:], deadline) do return false, "no bridge proof (closed or timed out)"
+	if got_reply, n := stream_recv_until_counted(s, reply[:], deadline); !got_reply do return false, "no bridge proof (closed or timed out)", n > 0
 	sn := reply[:STREAM_NONCE_BYTES]
 	want: [STREAM_MAC_BYTES]byte
 	stream_mac(want[:], secret[:], STREAM_LABEL_SERVER, instance_id, token_hash, cn[:], sn)
-	if crypto.compare_constant_time(reply[STREAM_NONCE_BYTES:], want[:]) != 1 do return false, "bridge proof does not match"
+	if crypto.compare_constant_time(reply[STREAM_NONCE_BYTES:], want[:]) != 1 do return false, "bridge proof does not match", true
 	proof: [STREAM_MAC_BYTES]byte
 	stream_mac(proof[:], secret[:], STREAM_LABEL_CLIENT, instance_id, token_hash, cn[:], sn)
-	if !send_all(s, proof[:]) do return false, "bridge went away"
+	if !send_all(s, proof[:]) do return false, "bridge went away", true
 	ack: [1]byte
-	if !stream_recv_until(s, ack[:], deadline) || ack[0] != STREAM_OK do return false, "bridge refused the proof"
-	return true, ""
+	if !stream_recv_until(s, ack[:], deadline) || ack[0] != STREAM_OK do return false, "bridge refused the proof", true
+	return true, "", true
 }
 
 // stream_connect is the VM-side launcher's half in one call: dial the bridge's
