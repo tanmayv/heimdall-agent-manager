@@ -81,6 +81,9 @@ Bridge_Config :: struct {
 	// the provider's existing host login (user decision 2026-12-19: on by
 	// default; API keys still win when set). Default true.
 	sandbox_model_oauth: bool,
+	// [bridge].sandbox_runtime: auto | apple | podman (sandbox_apple.odin;
+	// env HEIMDALL_SANDBOX_RUNTIME wins). Empty means auto.
+	sandbox_runtime: string,
 	// REQ-XM-4: serve the local HTTP proxy entry point on the bridge's local
 	// endpoint. ENABLED BY DEFAULT (user decision, 2026-09-21), so this pair
 	// follows the nudge_configured idiom rather than a bare bool: the zero value
@@ -452,6 +455,8 @@ parse_bridge_key :: proc(key, value: string, cfg: ^Bridge_Config) {
 		cfg.pty_host_runtime = parse_bool(value)
 	case "sandbox_model_oauth":
 		cfg.sandbox_model_oauth = parse_bool(value)
+	case "sandbox_runtime":
+		cfg.sandbox_runtime = parse_string(value)
 	case "browser_cdp_port":
 		if port, ok := strconv.parse_int(value); ok && port > 0 && port <= 65535 do cfg.browser_cdp_port = u16(port)
 	case "browser_binary":
