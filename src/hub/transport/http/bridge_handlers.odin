@@ -2645,10 +2645,9 @@ bridge_ws_process_frame :: proc(h: ^Bridge_Handlers, bridge_id: string, connecti
 		   !project_service.bridge_diagnostics_owns_generation(bridge_id, connection_generation) {
 			bridge_apply_heartbeat_reliability(bridge_id, text)
 		}
+		search_status := bridge_heartbeat_search_status(text, context.temp_allocator)
 		project_service.bridge_runtime_registry_set_task_chain_search_status(
-			h.bridge_runtime_registry, bridge_id, connection_generation,
-			json_bool_value(text, "task_chain_search_ready"), json_bool_value(text, "task_chain_search_stale"),
-			i64(json_int(text, "task_chain_search_revision", 0)),
+			h.bridge_runtime_registry, bridge_id, connection_generation, search_status,
 		)
 		// Durable liveness on EVERY accepted heartbeat, metadata or not (plan T1): it
 		// used to ride on the capabilities save, so a beat without "capabilities" left
@@ -3603,13 +3602,12 @@ write_bridge_json :: proc(b: ^strings.Builder, br: domain.Bridge, agents: ^agent
 	// enrolled; the UI shows it as "Enrolling…" and never offers it as a target.
 	strings.write_string(b, "\",\"enrollment_state\":\""); strings.write_string(b, "pending" if domain.bridge_is_pending(br) else "enrolled")
 	strings.write_string(b, "\",\"enrollment_pending_until\":\""); write_handler_json_string(b, br.enrollment_pending_until)
-	search_ready, search_stale, search_revision := false, false, i64(0)
+	search: project_service.Bridge_Search_Status
 	if agents != nil && agents.bridge_runtime_registry != nil {
-		search_ready, search_stale, search_revision = project_service.bridge_runtime_registry_task_chain_search_status(agents.bridge_runtime_registry, br.bridge_id)
+		search, _ = project_service.bridge_runtime_registry_task_chain_search_status(agents.bridge_runtime_registry, br.bridge_id, context.temp_allocator)
 	}
-	strings.write_string(b, `","task_chain_search_ready":`); strings.write_string(b, "true" if search_ready else "false")
-	strings.write_string(b, `,"task_chain_search_stale":`); strings.write_string(b, "true" if search_stale else "false")
-	strings.write_string(b, `,"task_chain_search_revision":`); strings.write_string(b, fmt.tprintf("%d", search_revision))
+	strings.write_string(b, `"`)
+	write_bridge_search_status_fields(b, search)
 	pub_key := ""
 	unseal: project_service.Bridge_Unseal_Identity
 	defer project_service.bridge_unseal_identity_destroy(&unseal)
@@ -3661,6 +3659,40 @@ bridge_capabilities_json :: proc(br: domain.Bridge) -> string {
 
 json_key_present :: proc(body, key: string) -> bool {
 	return jsonx.has_key(body, key)
+}
+
+// bridge_heartbeat_search_status reads the search health members of a
+// bridge_heartbeat (REQ-SR-4). recall_ready counts as known only when it is a
+// JSON boolean, so an older Bridge (no member) keeps the connected + unlocked
+// fallback. last_error is allocated with allocator; the registry stores a
+// sanitised copy.
+bridge_heartbeat_search_status :: proc(text: string, allocator := context.allocator) -> project_service.Bridge_Search_Status {
+	recall_ready, recall_known := json_bool_literal(text, contracts.BRIDGE_HEARTBEAT_RECALL_READY)
+	return project_service.Bridge_Search_Status{
+		ready = json_bool_value(text, "task_chain_search_ready"),
+		stale = json_bool_value(text, "task_chain_search_stale"),
+		revision = i64(json_int(text, "task_chain_search_revision", 0)),
+		recall_ready_known = recall_known,
+		recall_ready = recall_known && recall_ready,
+		skipped = i64(max(json_int(text, contracts.BRIDGE_HEARTBEAT_SEARCH_SKIPPED, 0), 0)),
+		last_error = json_string(text, contracts.BRIDGE_HEARTBEAT_SEARCH_LAST_ERROR, allocator),
+	}
+}
+
+// write_bridge_search_status_fields writes the bridge row's search health members,
+// each prefixed by a comma. recall_ready is omitted when the Bridge never reported
+// it (older build, or no live connection), so the UI can apply the fallback;
+// skipped and last_error are always present (0 and "" when healthy or unknown).
+write_bridge_search_status_fields :: proc(b: ^strings.Builder, s: project_service.Bridge_Search_Status) {
+	strings.write_string(b, `,"task_chain_search_ready":`); strings.write_string(b, "true" if s.ready else "false")
+	strings.write_string(b, `,"task_chain_search_stale":`); strings.write_string(b, "true" if s.stale else "false")
+	strings.write_string(b, `,"task_chain_search_revision":`); strings.write_i64(b, s.revision)
+	if s.recall_ready_known {
+		strings.write_string(b, `,"recall_ready":`); strings.write_string(b, "true" if s.recall_ready else "false")
+	}
+	strings.write_string(b, `,"task_chain_search_skipped":`); strings.write_i64(b, s.skipped)
+	strings.write_string(b, `,"task_chain_search_last_error":"`); write_handler_json_string(b, s.last_error)
+	strings.write_string(b, `"`)
 }
 
 // BRIDGE_HEARTBEAT_INTERVAL_SECONDS is the heartbeat cadence bridge_ready asks for

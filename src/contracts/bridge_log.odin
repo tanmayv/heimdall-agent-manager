@@ -216,6 +216,10 @@ Bridge_Log_Sym :: enum u8 {
 	bridge_busy,
 	// agent scaffolding drift (appended): which compiled copy the Hub's differed from
 	agents_template, skill,
+	// task-chain search refresh (appended, REQ-SR-2): stage = the step that failed.
+	// fetch carries hub_status (0 = no response) and a reason; decrypt and parse of
+	// one document name its chain id on the local stderr line only, never on the wire.
+	fetch, parse, decrypt, apply, generation,
 }
 
 BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
@@ -299,6 +303,11 @@ BRIDGE_LOG_SYM_NAMES :: [Bridge_Log_Sym]string{
 	.bridge_busy      = "bridge_busy",
 	.agents_template  = "agents_template",
 	.skill            = "skill",
+	.fetch            = "fetch",
+	.parse            = "parse",
+	.decrypt          = "decrypt",
+	.apply            = "apply",
+	.generation       = "generation",
 }
 
 // Name -> enum lookups (linear over small tables; only the hub's validator and
