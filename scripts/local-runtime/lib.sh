@@ -107,11 +107,15 @@ lr_owned_pid() { # <dir> <svc> -> prints pid when the recorded process is ours
 # point it at the installed one: `ham-bridge enroll` then tried to restart the
 # installed service and reported the local enrollment as failed. Only this runtime's
 # own knobs survive; every variable a launched process needs is set explicitly.
+# The sandbox runtime knobs (dev image override, podman binary and machine; see
+# docs/specs/sandboxed-agents.md §5.2) are bridge settings, not session state, so
+# they survive too: a local bridge can then run sandbox-mode agents.
 lr_scrub_session_env() {
   local v
   for v in $(compgen -e); do
     case "$v" in
       HEIMDALL_LOCAL_*|HEIMDALL_E2E_NATS_BIN|HEIMDALL_TEST_NATS_BIN) ;;
+      HEIMDALL_SANDBOX_IMAGE|HEIMDALL_PODMAN|HEIMDALL_PODMAN_MACHINE) ;;
       HEIMDALL_*) unset "$v" ;;
     esac
   done
